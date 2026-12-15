@@ -129,30 +129,33 @@ export function findPodmanExecutable() {
   return findOnPath(['podman']);
 }
 
-export function findDockerExecutable() {
-  if (process.platform === 'win32') {
-    return findOnPath(['docker.exe']);
-  }
-  for (const c of ['/usr/bin/docker', '/usr/local/bin/docker']) {
+export function findNerdctlExecutable() {
+  if (process.platform === 'win32') return null;
+  for (const c of ['/usr/bin/nerdctl', '/usr/local/bin/nerdctl']) {
     if (existsSync(c)) return c;
   }
-  return findOnPath(['docker']);
+  return findOnPath(['nerdctl']);
 }
 
+// OSS OCI runtime discovery (zero Docker dependency): Podman primary across all platforms,
+// with optional rootless `nerdctl` support on Linux when explicitly configured or present.
 export function findOciExecutable({ engine = 'auto', platform = process.platform } = {}) {
+  if (engine === 'docker') {
+    throw new Error('Docker is unsupported (use OSS OCI runtime: podman or nerdctl)');
+  }
   if (engine === 'podman') {
     const p = findPodmanExecutable();
     return p ? { engine: 'podman', path: p } : null;
   }
-  if (engine === 'docker') {
-    const d = findDockerExecutable();
-    return d ? { engine: 'docker', path: d } : null;
+  if (engine === 'nerdctl') {
+    const n = findNerdctlExecutable();
+    return n ? { engine: 'nerdctl', path: n } : null;
   }
   const p = findPodmanExecutable();
   if (p) return { engine: 'podman', path: p };
   if (platform === 'linux') {
-    const d = findDockerExecutable();
-    if (d) return { engine: 'docker', path: d };
+    const n = findNerdctlExecutable();
+    if (n) return { engine: 'nerdctl', path: n };
   }
   return null;
 }
@@ -160,10 +163,10 @@ export function findOciExecutable({ engine = 'auto', platform = process.platform
 export function createDefaultRunner({ podmanPath = null, provider = null, engine = 'auto' } = {}) {
   return (args, { timeoutMs = 120_000, providerOverride = null } = {}) => {
     const resolved = podmanPath
-      ? { engine: /docker(?:\.exe)?$/iu.test(podmanPath) ? 'docker' : 'podman', path: podmanPath }
+      ? { engine: /nerdctl$/iu.test(podmanPath) ? 'nerdctl' : 'podman', path: podmanPath }
       : findOciExecutable({ engine });
     if (!resolved) {
-      throw new Error('Podman executable not found (Windows: winget install --id RedHat.Podman -e; Linux: install podman or docker)');
+      throw new Error('OSS OCI runtime not found (Windows: winget install --id RedHat.Podman -e; Linux: sudo apt-get install -y podman)');
     }
     const exe = resolved.path;
     const extraEnv = {};

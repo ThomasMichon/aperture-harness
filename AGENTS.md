@@ -26,4 +26,5 @@ Aperture Harness is a Switchframe-managed suite of composable tools, services, a
   node tools/test-gateway.mjs
   node tools/test-ssh-and-broker.mjs
   node tools/test-containers.mjs
+  node tools/test-citadel.mjs
   ```

@@ -64,8 +64,8 @@ export function computeGatewayRoleConfigHash({
   return h.digest('hex').slice(0, 16);
 }
 
-// Remote/local Linux OCI reconciler script executed via `python3 -` with JSON payload on stdin.
-// Zero secrets in argv/env; prefers Podman and cleanly falls back to Docker when Podman is absent.
+// Remote/local Linux OSS OCI reconciler script executed via `python3 -` with JSON payload on stdin.
+// Zero secrets in argv/env; targets Podman (primary) or rootless nerdctl — never Docker.
 export const REMOTE_GATEWAY_RECONCILER_PY = String.raw`
 import json, os, shutil, subprocess, sys, time, urllib.request
 
@@ -76,16 +76,18 @@ port = int(payload["port"])
 gw_path = payload.get("path", "/gw")
 
 def detect_engine(preferred):
-    if preferred in ("podman", "docker"):
+    if preferred == "docker":
+        raise RuntimeError("Docker is unsupported; install an OSS OCI engine (Podman: sudo apt-get install -y podman)")
+    if preferred in ("podman", "nerdctl"):
         p = shutil.which(preferred)
         if not p:
-            raise RuntimeError(f"Requested OCI engine not found: {preferred}")
+            raise RuntimeError(f"Requested OSS OCI engine not found: {preferred} (on Linux: sudo apt-get install -y podman)")
         return preferred, p
-    for cand in ("podman", "docker"):
+    for cand in ("podman", "nerdctl"):
         p = shutil.which(cand)
         if p:
             return cand, p
-    raise RuntimeError("No OCI container engine found (expected podman or docker)")
+    raise RuntimeError("No OSS OCI container engine found (expected podman or nerdctl; install via host gate: sudo apt-get install -y podman)")
 
 engine_name, engine_bin = detect_engine(payload.get("engine", "auto"))
 

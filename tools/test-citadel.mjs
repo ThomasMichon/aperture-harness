@@ -94,7 +94,7 @@ try {
         status: 0,
         stdout: JSON.stringify({
           event: isSecond ? 'unchanged' : 'deployed',
-          engine: 'docker',
+          engine: 'podman',
           containerName: deployedPayload.containerName,
           containerId: 'cid-abc123',
           configHash: deployedPayload.configHash,
@@ -155,13 +155,13 @@ try {
   assert.ok(existsSync(khPath));
   assert.match(readFileSync(khPath, 'utf8'), /^node-1 ecdsa-sha2-nistp256 /u);
 
-  // 5. Native-Linux Docker NDJSON parsing compatibility in Container Manager.
-  const dockerCalls = [];
-  const dockerMgr = createContainerManager({
+  // 5. Native-Linux OSS OCI NDJSON parsing (`nerdctl`) + explicit Docker refusal in Container Manager.
+  const ociCalls = [];
+  const ociMgr = createContainerManager({
     platform: 'linux',
-    engine: 'docker',
+    engine: 'nerdctl',
     runner(args) {
-      dockerCalls.push(args);
+      ociCalls.push(args);
       if (args[0] === 'ps') {
         return {
           status: 0,
@@ -174,10 +174,11 @@ try {
       return { status: 0, stdout: '', stderr: '' };
     },
   });
-  const managed = dockerMgr.listManaged();
+  const managed = ociMgr.listManaged();
   assert.equal(managed.length, 1);
   assert.equal(managed[0].name, 'aperture-gateway');
   assert.equal(managed[0].configHash, 'h1');
+  assert.throws(() => createContainerManager({ platform: 'linux', engine: 'docker' }).status(), /Docker is unsupported/u);
 
   // 6. Cloudflare Tunnel & Authelia pluggable stubs.
   const cf = normalizeCloudflareTunnelConfig({
@@ -320,7 +321,7 @@ try {
     passed: true,
     tests: [
       'azure-bastion-validation', 'gateway-hash', 'reconcile-fleet', 'known-hosts',
-      'docker-ndjson', 'cloudflare-authelia-stubs', 'stdio-ws-carrier-e2e',
+      'oss-oci-ndjson-and-no-docker', 'cloudflare-authelia-stubs', 'stdio-ws-carrier-e2e',
       'opportunistic-suite-config-pickup', 'standby-invalid-config-and-ondemand-auth',
     ],
   }));
