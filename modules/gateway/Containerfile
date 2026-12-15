@@ -1,0 +1,12 @@
+# Minimal rootless OCI container image for Aperture Gateway Tunnel Hub.
+# Zero external npm packages; inspectable source on official Node runtime.
+FROM docker.io/library/node:22-alpine
+
+WORKDIR /app
+COPY modules/gateway /app/modules/gateway
+
+# Run strictly as an unprivileged user inside the container.
+USER node
+
+# Config path is mounted read-only at runtime (no secrets baked into layers).
+ENTRYPOINT ["node", "/app/modules/gateway/cli.mjs", "serve", "--config", "/etc/aperture-gateway/gateway-hub.json"]

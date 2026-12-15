@@ -1,0 +1,42 @@
+{
+  "schemaVersion": 1,
+  "suiteId": "aperture-harness",
+  "manifestDir": "manifest",
+  "release": {
+    "version": "0.2.0",
+    "promotedAt": "2026-12-15T00:38:07.457Z"
+  },
+  "budgets": {
+    "maxFileCount": 500,
+    "totalBytes": 143442,
+    "fileCount": 13
+  },
+  "apps": [
+    {
+      "id": "gateway",
+      "kind": "command",
+      "runtime": "node",
+      "entrypoint": "modules/gateway/cli.mjs",
+      "commands": [
+        "gateway"
+      ]
+    },
+    {
+      "id": "gateway-connector",
+      "kind": "service",
+      "runtime": "node",
+      "entrypoint": "modules/gateway/cli.mjs",
+      "args": [
+        "connect"
+      ],
+      "service": {
+        "switchoverMode": "peer-restart",
+        "drainGraceSec": 15,
+        "readiness": {
+          "kind": "heartbeat-file",
+          "timeoutSec": 15
+        }
+      }
+    }
+  ]
+}
