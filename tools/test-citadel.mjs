@@ -1,0 +1,329 @@
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  allocateEphemeralLoopbackPort, buildBastionTunnelArgs, buildVmResourceId,
+} from '../modules/citadel/azure-bastion.mjs';
+import {
+  collectGatewayBuildFiles, computeGatewayRoleConfigHash, createDriverRegistry,
+  deployGatewayRole, discoverSwitchframeSuiteDrivers, reconcileFleet, writePinnedKnownHosts,
+} from '../modules/citadel/fleet.mjs';
+import { normalizeCloudflareTunnelConfig, planCloudflareTunnelSidecar } from '../modules/citadel/tunnels.mjs';
+import { createAutheliaVerifier, createStaticTokenVerifier } from '../modules/gateway/auth.mjs';
+import { openStdioCommandCarrier } from '../modules/gateway/carriers.mjs';
+import { resolveConnectorAuthOnDemand, waitForValidConfig, watchConfigFiles } from '../modules/gateway/cli.mjs';
+import { createGatewayConnector } from '../modules/gateway/connector.mjs';
+import { createGatewayHub } from '../modules/gateway/server.mjs';
+import { createContainerManager } from '../modules/containers/manager.mjs';
+
+const workDir = mkdtempSync(join(tmpdir(), 'aperture-citadel-test-'));
+
+try {
+  // 1. Azure Bastion resource & argument validation (strict anti-injection checks).
+  const vmId = buildVmResourceId({
+    subscriptionId: '11111111-2222-3333-4444-555555555555',
+    resourceGroupName: 'rg-fleet-prod',
+    vmName: 'linux-host-01',
+  });
+  assert.equal(
+    vmId,
+    '/subscriptions/11111111-2222-3333-4444-555555555555/resourceGroups/rg-fleet-prod/providers/Microsoft.Compute/virtualMachines/linux-host-01',
+  );
+  const tunnelArgs = buildBastionTunnelArgs({
+    bastionName: 'fleet-bastion',
+    bastionResourceGroup: 'rg-fleet-prod',
+    subscriptionId: '11111111-2222-3333-4444-555555555555',
+    targetResourceId: vmId,
+    remotePort: 8797,
+    localPort: 45123,
+  });
+  assert.deepEqual(tunnelArgs.slice(0, 3), ['network', 'bastion', 'tunnel']);
+  assert.ok(tunnelArgs.includes('--resource-port') && tunnelArgs.includes('8797'));
+  assert.throws(() => buildBastionTunnelArgs({
+    bastionName: 'bad;rm -rf /',
+    bastionResourceGroup: 'rg',
+    subscriptionId: '11111111-2222-3333-4444-555555555555',
+    targetResourceId: vmId,
+    remotePort: 22,
+    localPort: 2222,
+  }), /Invalid Azure Bastion name/u);
+
+  const freePort = await allocateEphemeralLoopbackPort();
+  assert.ok(freePort > 0 && freePort <= 65535);
+
+  // 2. Gateway build context collection & deterministic configHash.
+  const files = collectGatewayBuildFiles();
+  assert.ok(files['Containerfile']);
+  assert.ok(files['modules/gateway/cli.mjs']);
+  assert.ok(files['modules/gateway/server.mjs']);
+  const h1 = computeGatewayRoleConfigHash({
+    containerName: 'aperture-gateway',
+    port: 8797,
+    hubConfigJson: '{"port":8797}\n',
+    files,
+  });
+  const h2 = computeGatewayRoleConfigHash({
+    containerName: 'aperture-gateway',
+    port: 8797,
+    hubConfigJson: '{"port":8797}\n',
+    files,
+  });
+  const h3 = computeGatewayRoleConfigHash({
+    containerName: 'aperture-gateway',
+    port: 8798,
+    hubConfigJson: '{"port":8798}\n',
+    files,
+  });
+  assert.equal(h1, h2);
+  assert.notEqual(h1, h3);
+
+  // 3. Pluggable machine driver + declarative fleet reconciliation (mock driver).
+  let ensuredCount = 0;
+  let deployedPayload = null;
+  const mockDriver = {
+    id: 'mock-cloud',
+    kind: 'custom',
+    list() { return [{ id: 'node-1', status: 'Ready', os: 'Linux' }]; },
+    inspect(t) { return { id: t, status: 'Ready', os: 'Linux' }; },
+    ensure(m) { ensuredCount++; return { event: 'already-running', id: m.target }; },
+    exec(_m, { stdinText }) {
+      deployedPayload = JSON.parse(stdinText);
+      const isSecond = deployedPayload.dedupeKey === 'repeat-key' && ensuredCount >= 3;
+      return {
+        status: 0,
+        stdout: JSON.stringify({
+          event: isSecond ? 'unchanged' : 'deployed',
+          engine: 'docker',
+          containerName: deployedPayload.containerName,
+          containerId: 'cid-abc123',
+          configHash: deployedPayload.configHash,
+          dedupeKey: deployedPayload.dedupeKey,
+          port: deployedPayload.port,
+          path: deployedPayload.path,
+          healthz: { ok: true, protocol: 'aperture-gw/1' },
+        }),
+        stderr: '',
+      };
+    },
+  };
+  const registry = createDriverRegistry({ customDrivers: { 'mock-cloud': mockDriver } });
+  assert.ok(registry.has('local') && registry.has('ssh') && registry.has('mock-cloud'));
+
+  const spec = {
+    schemaVersion: 1,
+    namespace: 'test-fleet',
+    machines: [{ id: 'gw-host', driver: 'mock-cloud', target: 'node-1' }],
+    roles: [{
+      id: 'gateway',
+      kind: 'gateway',
+      machine: 'gw-host',
+      port: 8797,
+      dedupeKey: 'repeat-key',
+      auth: { scheme: 'static-tokens', tokens: { 'tok-1': { principal: 'op', roles: ['authority'] } } },
+    }],
+  };
+
+  const dry = reconcileFleet({ spec, registry, dryRun: true });
+  assert.equal(dry.roles[0].event, 'dry-run');
+  assert.equal(ensuredCount, 0);
+
+  const first = reconcileFleet({ spec, registry });
+  assert.equal(first.roles[0].event, 'deployed');
+  assert.equal(first.roles[0].healthz.protocol, 'aperture-gw/1');
+  assert.equal(deployedPayload.action, 'deploy');
+  assert.equal(deployedPayload.namespace, 'test-fleet');
+  assert.equal(deployedPayload.containerName, 'aperture-gateway-test-fleet');
+  assert.ok(deployedPayload.files['Containerfile']);
+
+  // Verify omitting explicit auth fails closed rather than generating a non-deterministic token.
+  assert.throws(() => deployGatewayRole({
+    driver: mockDriver,
+    machineSpec: { id: 'gw-host', driver: 'mock-cloud', target: 'node-1' },
+    roleSpec: { id: 'gateway', kind: 'gateway', port: 8797 },
+  }), /requires explicit "auth"/u);
+
+  const second = reconcileFleet({ spec, registry });
+  assert.equal(second.roles[0].event, 'unchanged');
+
+  // 4. Pinned known_hosts helper.
+  const khPath = writePinnedKnownHosts({
+    targetAlias: 'node-1',
+    hostPublicKey: 'ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTY=',
+    stateDir: join(workDir, 'kh'),
+  });
+  assert.ok(existsSync(khPath));
+  assert.match(readFileSync(khPath, 'utf8'), /^node-1 ecdsa-sha2-nistp256 /u);
+
+  // 5. Native-Linux Docker NDJSON parsing compatibility in Container Manager.
+  const dockerCalls = [];
+  const dockerMgr = createContainerManager({
+    platform: 'linux',
+    engine: 'docker',
+    runner(args) {
+      dockerCalls.push(args);
+      if (args[0] === 'ps') {
+        return {
+          status: 0,
+          stdout: [
+            JSON.stringify({ ID: 'c1', Names: 'aperture-gateway', Image: 'aperture-gateway:1', Labels: 'aperture.managed=true,aperture.configHash=h1' }),
+          ].join('\n'),
+          stderr: '',
+        };
+      }
+      return { status: 0, stdout: '', stderr: '' };
+    },
+  });
+  const managed = dockerMgr.listManaged();
+  assert.equal(managed.length, 1);
+  assert.equal(managed[0].name, 'aperture-gateway');
+  assert.equal(managed[0].configHash, 'h1');
+
+  // 6. Cloudflare Tunnel & Authelia pluggable stubs.
+  const cf = normalizeCloudflareTunnelConfig({
+    hostname: 'gw.example.org',
+    internalUrl: 'wss://gw.lan.example.org/gw',
+  });
+  assert.deepEqual(cf.orderedEndpoints, ['wss://gw.lan.example.org/gw', 'wss://gw.example.org/gw']);
+  const cfPlan = planCloudflareTunnelSidecar({ hostname: 'gw.example.org' });
+  assert.equal(cfPlan.implemented, false);
+
+  const autheliaStub = createAutheliaVerifier({
+    issuer: 'https://auth.example.org',
+    audience: 'aperture-gateway',
+  });
+  const authRes = await autheliaStub({ auth: { scheme: 'jwt', token: 'x.y.z' } });
+  assert.equal(authRes.ok, false);
+  assert.equal(authRes.code, 'authelia-jwks-stub');
+
+  // 7. End-to-end stdio-cmd carrier -> runStdioToWebSocketBridge -> Gateway Hub test!
+  const hub = createGatewayHub({
+    verifyAuth: createStaticTokenVerifier({ 'bridge-tok': { principal: 'tester', roles: ['provider', 'user'] } }),
+  });
+  const addr = await hub.listen(0, '127.0.0.1');
+  try {
+    const bridgeScript = `
+      import { runStdioToWebSocketBridge } from ${JSON.stringify(new URL('../modules/gateway/carriers.mjs', import.meta.url).href)};
+      await runStdioToWebSocketBridge({ wsUrl: ${JSON.stringify(`ws://127.0.0.1:${addr.port}/gw`)} });
+    `;
+    const connector = createGatewayConnector({
+      machineId: 'stdio-client',
+      openCarrier: async () => {
+        const c = openStdioCommandCarrier(process.execPath, ['--input-type=module', '-e', bridgeScript]);
+        await c.ready;
+        return c;
+      },
+      auth: { scheme: 'bearer', token: 'bridge-tok' },
+      pipePath: process.platform === 'win32' ? null : join(workDir, 'stdio-client.sock'),
+    });
+    await connector.start();
+    const providers = await connector.discover();
+    assert.deepEqual(providers, []);
+    await connector.close();
+  } finally {
+    await hub.close();
+  }
+
+  // 8. Opportunistic Switchframe suite driver discovery + live cutover & config watch!
+  const fakeSfDir = join(workDir, 'sf');
+  const fakeHarnessRoot = join(workDir, 'citadel-harness');
+  const slot1 = join(fakeHarnessRoot, 'slots', 'slot-1');
+  const slot2 = join(fakeHarnessRoot, 'slots', 'slot-2');
+  mkdirSync(join(slot1, 'suite'), { recursive: true });
+  mkdirSync(join(slot2, 'suite'), { recursive: true });
+  mkdirSync(fakeSfDir, { recursive: true });
+  writeFileSync(join(slot1, 'suite', 'citadel-drivers.json'), JSON.stringify({
+    schemaVersion: 1,
+    drivers: { cde: { binCommand: 'citadel', prefixArgs: ['driver'] } },
+  }));
+  writeFileSync(join(slot2, 'suite', 'citadel-drivers.json'), JSON.stringify({
+    schemaVersion: 1,
+    drivers: { cde: { binCommand: 'citadel', prefixArgs: ['driver', '--v2'] } },
+  }));
+  writeFileSync(join(fakeHarnessRoot, 'current.json'), JSON.stringify({ generation: 1, slotDir: slot1 }));
+  const sfCfg = join(fakeSfDir, 'config.json');
+  writeFileSync(sfCfg, JSON.stringify({ suites: [{ suiteId: 'citadel-harness', rootDir: fakeHarnessRoot }] }));
+
+  const d1 = discoverSwitchframeSuiteDrivers({ switchframeConfigPath: sfCfg });
+  assert.ok(d1.cde && d1.cde.sourceSuite === 'citadel-harness');
+  assert.deepEqual(d1.cde.prefixArgs, ['driver']);
+  // Simulate Switchframe cutover of consuming harness -> next tool call picks up slot-2 immediately!
+  writeFileSync(join(fakeHarnessRoot, 'current.json'), JSON.stringify({ generation: 2, slotDir: slot2 }));
+  const d2 = discoverSwitchframeSuiteDrivers({ switchframeConfigPath: sfCfg });
+  assert.deepEqual(d2.cde.prefixArgs, ['driver', '--v2']);
+
+  // Verify watchConfigFiles detects config file updates promptly.
+  const watchedCfg = join(workDir, 'connector.json');
+  writeFileSync(watchedCfg, '{"v":1}\n');
+  const changedHit = await new Promise((resolvePromise, reject) => {
+    const t = setTimeout(() => reject(new Error('watchConfigFiles timed out')), 4000);
+    const stop = watchConfigFiles([watchedCfg], p => { clearTimeout(t); stop(); resolvePromise(p); }, { backupIntervalMs: 100 });
+    setTimeout(() => writeFileSync(watchedCfg, '{"v":2}\n'), 80);
+  });
+  assert.equal(changedHit, watchedCfg);
+
+  // 9. Service invariants: standby on missing/invalid config + on-demand auth recovery!
+  const standbyCfg = join(workDir, 'standby-connector.json');
+  writeFileSync(standbyCfg, '{ invalid json');
+  const waitPromise = waitForValidConfig({
+    cfgPath: standbyCfg,
+    appId: 'gateway-connector',
+    backupIntervalMs: 60,
+    validate(c) { if (!c.machineId) throw new Error('machineId required'); },
+  });
+  setTimeout(() => writeFileSync(standbyCfg, JSON.stringify({ machineId: 'recovered-host' })), 120);
+  const loadedCfg = await waitPromise;
+  assert.equal(loadedCfg.machineId, 'recovered-host');
+
+  // On-demand auth: connector starts cleanly even when auth fails on attempt 1, then succeeds on reconnect!
+  const tokenFile = join(workDir, 'live-token.txt');
+  const authCfgPath = join(workDir, 'auth-connector.json');
+  writeFileSync(authCfgPath, JSON.stringify({ auth: { scheme: 'bearer', tokenFile } }));
+  assert.throws(() => resolveConnectorAuthOnDemand(authCfgPath), /tokenFile not found/u);
+
+  const hub2 = createGatewayHub({
+    verifyAuth: createStaticTokenVerifier({ 'fresh-tok': { principal: 'on-demand-user', roles: ['user'] } }),
+  });
+  const addr2 = await hub2.listen(0, '127.0.0.1');
+  try {
+    let authCalls = 0;
+    const resilient = createGatewayConnector({
+      machineId: 'resilient-client',
+      endpoints: [`ws://127.0.0.1:${addr2.port}/gw`],
+      getAuth: () => {
+        authCalls++;
+        if (authCalls === 1) throw new Error('auth-not-ready-yet');
+        writeFileSync(tokenFile, 'fresh-tok\n');
+        return resolveConnectorAuthOnDemand(authCfgPath);
+      },
+      allowOfflineStart: true,
+      minReconnectMs: 80,
+      maxReconnectMs: 150,
+    });
+    await resilient.start();
+    assert.equal(resilient.connected, false);
+    assert.match(resilient.lastError, /auth-not-ready-yet/u);
+    // Wait for reconnect to pull fresh on-demand auth and connect cleanly!
+    const deadline = Date.now() + 4000;
+    while (!resilient.connected && Date.now() < deadline) {
+      await new Promise(r => setTimeout(r, 50));
+    }
+    assert.equal(resilient.connected, true);
+    assert.equal(resilient.lastError, null);
+    assert.ok(authCalls >= 2);
+    await resilient.close();
+  } finally {
+    await hub2.close();
+  }
+
+  console.log(JSON.stringify({
+    passed: true,
+    tests: [
+      'azure-bastion-validation', 'gateway-hash', 'reconcile-fleet', 'known-hosts',
+      'docker-ndjson', 'cloudflare-authelia-stubs', 'stdio-ws-carrier-e2e',
+      'opportunistic-suite-config-pickup', 'standby-invalid-config-and-ondemand-auth',
+    ],
+  }));
+} finally {
+  rmSync(workDir, { recursive: true, force: true });
+}

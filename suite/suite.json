@@ -3,12 +3,21 @@
   "suiteId": "aperture-harness",
   "manifestDir": "manifest",
   "release": {
-    "version": "0.3.0"
+    "version": "0.4.0"
   },
   "budgets": {
     "maxFileCount": 500
   },
   "apps": [
+    {
+      "id": "citadel",
+      "kind": "command",
+      "runtime": "node",
+      "entrypoint": "modules/citadel/cli.mjs",
+      "commands": [
+        "citadel"
+      ]
+    },
     {
       "id": "gateway",
       "kind": "command",

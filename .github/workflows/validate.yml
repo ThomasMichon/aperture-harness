@@ -27,3 +27,5 @@ jobs:
         run: node tools/test-ssh-and-broker.mjs
       - name: Podman Container Manager tests
         run: node tools/test-containers.mjs
+      - name: Citadel fleet manager, Azure Bastion & tunnel stubs tests
+        run: node tools/test-citadel.mjs
