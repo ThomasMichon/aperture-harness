@@ -5,7 +5,7 @@ A Switchframe-managed suite of composable tools, services, and plugins for conta
 ## Modules
 
 - **Aperture Gateway (`modules/gateway/`)** — a tunnel-service container where providers broadcast named capabilities and roles (`authority`, `proxy`, `provider`, `user`, `admin`), paired with a thin host-native connector, zero static localhost ports (per-user Named Pipe / Unix domain socket), pluggable carriers & auth verifiers, parallel namespaced SSH config with multi-harness conflict detection (`60-aperture-gw-<namespace>.conf`), and dual-tier SSH with local-desktop UAC admin-grant brokering.
-- **Container Manager** *(planned)* — lightweight Podman / rootless OCI lifecycle wrapper for host and remote service containers.
+- **Container Manager (`modules/containers/`)** — lightweight Podman / rootless OCI lifecycle wrapper (native Linux, Windows Hyper-V preferred / WSL supported, macOS) with repeat-safe `deploy` (`configHash` + caller-supplied `dedupeKey`), scoped `aperture.managed=true` ownership, and bounded container/image pruning.
 - **Bridge** *(planned)* — agent-to-agent and container-hosted Copilot SDK 2.0 (AHP-serving) session communication, task dispatch, and baton handoffs.
 - **Vault** *(planned)* — local credential management, short-lived host-station credential brokering/pushing into containers, and authenticated MCP proxying.
 - **Chamber** *(planned)* — isolated Git worktrees and containerized workspaces for checkouts, builds, tests, and PR lifecycle.
