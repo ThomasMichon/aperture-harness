@@ -3,13 +3,13 @@
   "suiteId": "aperture-harness",
   "manifestDir": "manifest",
   "release": {
-    "version": "0.2.0",
-    "promotedAt": "2026-12-15T01:00:14.162Z"
+    "version": "0.3.0",
+    "promotedAt": "2026-12-15T03:46:25.463Z"
   },
   "budgets": {
     "maxFileCount": 500,
-    "totalBytes": 143442,
-    "fileCount": 13
+    "totalBytes": 171183,
+    "fileCount": 15
   },
   "apps": [
     {
@@ -19,6 +19,15 @@
       "entrypoint": "modules/gateway/cli.mjs",
       "commands": [
         "gateway"
+      ]
+    },
+    {
+      "id": "containers",
+      "kind": "command",
+      "runtime": "node",
+      "entrypoint": "modules/containers/cli.mjs",
+      "commands": [
+        "containers"
       ]
     },
     {
