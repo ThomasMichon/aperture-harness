@@ -1,12 +1,13 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
 // Thin, zero-dependency Podman / rootless OCI Container Manager for Aperture Harness.
-// - Prefers Podman (native Linux, Windows Hyper-V preferred / WSL supported, macOS)
+// - Prefers Podman (native Linux, Windows Hyper-V preferred / WSL supported, macOS AppleHV)
 //   so Windows-mode Docker stays completely unencumbered.
-// - Repeat-safe, idempotent operations with deterministic configHash & caller-supplied dedupeKey.
+// - Repeat-safe, idempotent operations with deterministic configHash (including envFile bytes
+//   and resolved image ID) & caller-supplied dedupeKey.
 // - Strict minimal environment on every subprocess launch and scoped `aperture.managed=true` ownership.
 
 const SAFE_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/iu;
@@ -17,6 +18,12 @@ const SAFE_OS_ENV = [
   'ProgramFiles', 'ProgramFiles(x86)', 'ProgramW6432', 'TEMP', 'TMP',
   'USERNAME', 'USERDOMAIN', 'COMPUTERNAME', 'HOME', 'XDG_RUNTIME_DIR', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME',
 ];
+
+export function defaultProviderForPlatform(platform = process.platform) {
+  if (platform === 'win32') return 'hyperv';
+  if (platform === 'darwin') return 'applehv';
+  return null;
+}
 
 export function buildCleanEnv(extraPath = [], extraEnv = {}) {
   const env = {};
@@ -58,12 +65,30 @@ export function validateMount(mount) {
   return { source: mount.source, target: mount.target, readOnly: ro };
 }
 
-export function computeServiceConfigHash({ name, image, mounts = [], envFile = null, ports = [], network = null, args = [], restart = 'unless-stopped' }) {
+export function computeServiceConfigHash({
+  name,
+  image,
+  imageId = null,
+  mounts = [],
+  envFile = null,
+  envFileContentHash = null,
+  ports = [],
+  network = null,
+  args = [],
+  restart = 'unless-stopped',
+}) {
+  let envHash = envFileContentHash;
+  if (envFile && !envHash) {
+    if (!existsSync(envFile)) throw new Error(`Container envFile not found: ${envFile}`);
+    envHash = createHash('sha256').update(readFileSync(envFile)).digest('hex');
+  }
   const normalized = {
     name,
     image,
+    imageId: imageId || null,
     mounts: mounts.map(validateMount).sort((a, b) => a.target.localeCompare(b.target)),
     envFile: envFile || null,
+    envFileSha256: envHash || null,
     ports: [...ports].map(String).sort(),
     network: network || null,
     args: args.map(String),
@@ -128,15 +153,43 @@ export function createDefaultRunner({ podmanPath = null, provider = null } = {})
   };
 }
 
+function isMissingObjectError(stderr, stdout) {
+  return /(?:no such (?:container|object|image)|unable to find|not found)/iu.test(`${stderr}\n${stdout}`);
+}
+
 export function createContainerManager({
   runner = null,
   podmanPath = null,
   platform = process.platform,
-  preferredProvider = 'hyperv',
+  preferredProvider = undefined,
+  machineName = null,
 } = {}) {
-  const exec = runner || createDefaultRunner({ podmanPath, provider: platform === 'win32' ? preferredProvider : null });
+  const effectiveProvider = preferredProvider !== undefined ? preferredProvider : defaultProviderForPlatform(platform);
+  const exec = runner || createDefaultRunner({ podmanPath, provider: effectiveProvider });
+  let activeConnection = machineName ? assertContainerName(machineName) : null;
 
-  function execOrThrow(args, opts) {
+  // Bind engine operations to the selected Podman machine connection on non-Linux without
+  // mutating the user's global default Podman connection.
+  function withConnection(args) {
+    if (platform !== 'linux' && activeConnection) {
+      return ['--connection', activeConnection, ...args];
+    }
+    return args;
+  }
+
+  function execEngine(args, opts) {
+    return exec(withConnection(args), opts);
+  }
+
+  function execEngineOrThrow(args, opts) {
+    const r = execEngine(args, opts);
+    if (r.status !== 0) {
+      throw new Error(`podman ${args[0]} failed (${r.status}): ${r.stderr || r.stdout}`);
+    }
+    return r.stdout;
+  }
+
+  function execHostOrThrow(args, opts) {
     const r = exec(args, opts);
     if (r.status !== 0) {
       throw new Error(`podman ${args[0]} failed (${r.status}): ${r.stderr || r.stdout}`);
@@ -146,35 +199,58 @@ export function createContainerManager({
 
   function inspectContainer(name) {
     assertContainerName(name);
-    const r = exec(['inspect', '--type', 'container', '--format', 'json', name], { timeoutMs: 15_000 });
-    if (r.status !== 0 || !r.stdout) return null;
-    try {
-      const parsed = JSON.parse(r.stdout);
-      const item = Array.isArray(parsed) ? parsed[0] : parsed;
-      if (!item || typeof item !== 'object') return null;
-      const labels = item.Config?.Labels || {};
-      return {
-        id: item.Id || null,
-        name: (item.Name || name).replace(/^\//u, ''),
-        image: item.Config?.Image || item.ImageName || null,
-        running: Boolean(item.State?.Running),
-        status: item.State?.Status || 'unknown',
-        startedAt: item.State?.StartedAt || null,
-        managed: labels['aperture.managed'] === 'true',
-        configHash: labels['aperture.configHash'] || null,
-        dedupeKey: labels['aperture.dedupeKey'] || null,
-        labels,
-      };
-    } catch {
-      return null;
+    const r = execEngine(['inspect', '--type', 'container', '--format', 'json', name], { timeoutMs: 15_000 });
+    if (r.status !== 0) {
+      if (isMissingObjectError(r.stderr, r.stdout)) return null;
+      throw new Error(`podman inspect failed (${r.status}): ${r.stderr || r.stdout}`);
     }
+    if (!r.stdout) throw new Error(`podman inspect returned empty output for "${name}"`);
+    let parsed;
+    try { parsed = JSON.parse(r.stdout); }
+    catch (err) { throw new Error(`Malformed podman inspect JSON for "${name}": ${err.message}`); }
+    const item = Array.isArray(parsed) ? parsed[0] : parsed;
+    if (!item || typeof item !== 'object') return null;
+    const labels = item.Config?.Labels || {};
+    return {
+      id: item.Id || null,
+      name: (item.Name || name).replace(/^\//u, ''),
+      image: item.Config?.Image || item.ImageName || null,
+      imageId: item.Image || null,
+      running: Boolean(item.State?.Running),
+      status: item.State?.Status || 'unknown',
+      startedAt: item.State?.StartedAt || null,
+      managed: labels['aperture.managed'] === 'true',
+      configHash: labels['aperture.configHash'] || null,
+      dedupeKey: labels['aperture.dedupeKey'] || null,
+      labels,
+    };
+  }
+
+  // Ensures the target image exists locally (pulling if absent) and returns its immutable image ID.
+  function ensureAndResolveImage(image, { pull = 'missing' } = {}) {
+    assertImageRef(image);
+    const inspectId = () => {
+      const r = execEngine(['image', 'inspect', '--format', '{{.Id}}', image], { timeoutMs: 15_000 });
+      if (r.status === 0 && r.stdout) return r.stdout.split(/\r?\n/u)[0].trim();
+      if (isMissingObjectError(r.stderr, r.stdout)) return null;
+      throw new Error(`podman image inspect failed (${r.status}): ${r.stderr || r.stdout}`);
+    };
+    let imageId = pull === 'always' ? null : inspectId();
+    if (!imageId) {
+      execEngineOrThrow(['pull', image], { timeoutMs: 300_000 });
+      imageId = inspectId();
+      if (!imageId) throw new Error(`Unable to resolve image ID after pulling "${image}"`);
+    }
+    return imageId;
   }
 
   return {
+    get connection() { return activeConnection; },
+
     status() {
       const ver = exec(['--version'], { timeoutMs: 10_000 });
       if (ver.status !== 0) {
-        return { available: false, platform, preferredProvider, error: ver.stderr || ver.stdout };
+        return { available: false, platform, preferredProvider: effectiveProvider, error: ver.stderr || ver.stdout };
       }
       if (platform === 'linux') {
         return { available: true, platform, mode: 'native-rootless', version: ver.stdout };
@@ -187,7 +263,8 @@ export function createContainerManager({
       return {
         available: true,
         platform,
-        preferredProvider,
+        preferredProvider: effectiveProvider,
+        connection: activeConnection,
         mode: 'podman-machine',
         version: ver.stdout,
         machines: machines.map(m => ({
@@ -199,8 +276,8 @@ export function createContainerManager({
       };
     },
 
-    ensureMachine({ machineName = 'aperture-vm', provider = preferredProvider, cpus = 4, memoryMb = 4096, diskGb = 40 } = {}) {
-      assertContainerName(machineName);
+    ensureMachine({ machineName: targetVm = activeConnection || 'aperture-vm', provider = effectiveProvider, cpus = 4, memoryMb = 4096, diskGb = 40 } = {}) {
+      assertContainerName(targetVm);
       if (platform === 'linux') {
         return { event: 'native-linux', running: true };
       }
@@ -212,27 +289,31 @@ export function createContainerManager({
       }
       const st = this.status();
       if (!st.available) throw new Error(st.error || 'Podman is not available');
-      const existing = st.machines.find(m => m.name === machineName || m.name === `${machineName}*`);
+      const existing = st.machines.find(m => m.name === targetVm || m.name === `${targetVm}*`);
+      activeConnection = targetVm;
       if (existing && existing.running) {
-        return { event: 'already-running', machineName, provider: existing.vmType || provider };
+        return { event: 'already-running', machineName: targetVm, connection: activeConnection, provider: existing.vmType || provider };
       }
       if (!existing) {
-        execOrThrow([
+        execHostOrThrow([
           'machine', 'init',
           '--cpus', String(cpus),
           '--memory', String(memoryMb),
           '--disk-size', String(diskGb),
-          machineName,
+          targetVm,
         ], { timeoutMs: 300_000, providerOverride: provider });
       }
-      execOrThrow(['machine', 'start', machineName], { timeoutMs: 180_000, providerOverride: provider });
-      return { event: existing ? 'started' : 'initialized-and-started', machineName, provider };
+      execHostOrThrow(['machine', 'start', targetVm], { timeoutMs: 180_000, providerOverride: provider });
+      return { event: existing ? 'started' : 'initialized-and-started', machineName: targetVm, connection: activeConnection, provider };
     },
 
-    buildImage({ tag, contextDir, containerfile = 'Containerfile' }) {
+    buildImage({ tag, contextDir, containerfile = 'Containerfile', service = null }) {
       assertImageRef(tag);
       if (typeof contextDir !== 'string' || !contextDir.trim()) throw new Error('buildImage requires contextDir');
-      execOrThrow(['build', '-t', tag, '-f', containerfile, contextDir], { timeoutMs: 300_000 });
+      const buildArgs = ['build', '-t', tag, '--label', 'aperture.managed=true'];
+      if (service) buildArgs.push('--label', `aperture.service=${assertContainerName(service)}`);
+      buildArgs.push('-f', containerfile, contextDir);
+      execEngineOrThrow(buildArgs, { timeoutMs: 300_000 });
       return { event: 'image-built', tag, contextDir, containerfile };
     },
 
@@ -247,6 +328,7 @@ export function createContainerManager({
       restart = 'unless-stopped',
       dedupeKey = null,
       replace = false,
+      pull = 'missing',
       stopTimeoutSec = 10,
     }) {
       assertContainerName(name);
@@ -264,13 +346,27 @@ export function createContainerManager({
         throw new Error(`Invalid dedupeKey: "${dedupeKey}"`);
       }
 
-      const configHash = computeServiceConfigHash({ name, image, mounts: validMounts, envFile, ports, network, args, restart });
+      // 1. Acquire & resolve immutable image ID BEFORE touching any healthy running container!
+      const resolvedImageId = ensureAndResolveImage(image, { pull });
+      const configHash = computeServiceConfigHash({
+        name,
+        image,
+        imageId: resolvedImageId,
+        mounts: validMounts,
+        envFile,
+        ports,
+        network,
+        args,
+        restart,
+      });
+
       const existing = inspectContainer(name);
       if (existing) {
         if (!existing.managed) {
           throw new Error(`Refusing to modify unmanaged container "${name}" (missing label aperture.managed=true)`);
         }
-        const sameConfig = existing.running && existing.configHash === configHash;
+        const imageMatches = !existing.imageId || existing.imageId === resolvedImageId;
+        const sameConfig = existing.running && existing.configHash === configHash && imageMatches;
         const sameDedupe = dedupeKey && existing.running && existing.dedupeKey === dedupeKey;
         if (!replace && (sameConfig || sameDedupe)) {
           return {
@@ -278,15 +374,22 @@ export function createContainerManager({
             name,
             containerId: existing.id,
             image: existing.image,
+            imageId: resolvedImageId,
             configHash: existing.configHash,
             dedupeKey: existing.dedupeKey,
             matchedBy: sameDedupe ? 'dedupeKey' : 'configHash',
           };
         }
+      }
+
+      // 2. Rename-aside replacement: stop & move existing container aside so if `run` fails,
+      // we can restore & restart the previous working container instead of stranding the service!
+      const backupName = existing ? `${name}.prev-${Date.now()}` : null;
+      if (existing) {
         if (existing.running) {
-          exec(['stop', '-t', String(stopTimeoutSec), name], { timeoutMs: (stopTimeoutSec + 15) * 1000 });
+          execEngine(['stop', '-t', String(stopTimeoutSec), name], { timeoutMs: (stopTimeoutSec + 15) * 1000 });
         }
-        execOrThrow(['rm', '-f', name], { timeoutMs: 30_000 });
+        execEngineOrThrow(['rename', name, backupName], { timeoutMs: 15_000 });
       }
 
       const runArgs = [
@@ -306,25 +409,44 @@ export function createContainerManager({
       for (const p of ports) runArgs.push('-p', p);
       runArgs.push(image, ...args.map(String));
 
-      const containerId = execOrThrow(runArgs, { timeoutMs: 60_000 }).split(/\r?\n/u)[0].trim();
+      let containerId;
+      try {
+        containerId = execEngineOrThrow(runArgs, { timeoutMs: 60_000 }).split(/\r?\n/u)[0].trim();
+      } catch (err) {
+        if (backupName) {
+          // Best-effort rollback to previous container so service stays available.
+          try {
+            execEngine(['rm', '-f', name], { timeoutMs: 15_000 });
+            execEngine(['rename', backupName, name], { timeoutMs: 15_000 });
+            if (existing.running) execEngine(['start', name], { timeoutMs: 30_000 });
+          } catch { /* Preserve original deployment error. */ }
+        }
+        throw err;
+      }
+
+      if (backupName) {
+        execEngine(['rm', '-f', backupName], { timeoutMs: 30_000 });
+      }
       return {
         event: existing ? 'redeployed' : 'deployed',
         name,
         containerId,
         image,
+        imageId: resolvedImageId,
         configHash,
         dedupeKey,
       };
     },
 
     listManaged() {
-      const raw = execOrThrow(['ps', '-a', '--filter', 'label=aperture.managed=true', '--format', 'json'], { timeoutMs: 15_000 });
+      const raw = execEngineOrThrow(['ps', '-a', '--filter', 'label=aperture.managed=true', '--format', 'json'], { timeoutMs: 15_000 });
       if (!raw) return [];
       const rows = JSON.parse(raw);
       return (Array.isArray(rows) ? rows : []).map(r => ({
         id: r.Id || null,
         name: Array.isArray(r.Names) ? r.Names[0] : (r.Names || null),
         image: r.Image || null,
+        imageId: r.ImageID || null,
         state: r.State || null,
         status: r.Status || null,
         configHash: r.Labels?.['aperture.configHash'] || null,
@@ -337,7 +459,7 @@ export function createContainerManager({
       if (!existing) return { event: 'not-found', name };
       if (!existing.managed) throw new Error(`Refusing to stop unmanaged container "${name}"`);
       if (!existing.running) return { event: 'already-stopped', name, containerId: existing.id };
-      execOrThrow(['stop', '-t', String(stopTimeoutSec), name], { timeoutMs: (stopTimeoutSec + 15) * 1000 });
+      execEngineOrThrow(['stop', '-t', String(stopTimeoutSec), name], { timeoutMs: (stopTimeoutSec + 15) * 1000 });
       return { event: 'stopped', name, containerId: existing.id };
     },
 
@@ -346,16 +468,49 @@ export function createContainerManager({
       if (!existing) return { event: 'not-found', name };
       if (!existing.managed) throw new Error(`Refusing to remove unmanaged container "${name}"`);
       if (existing.running) {
-        exec(['stop', '-t', String(stopTimeoutSec), name], { timeoutMs: (stopTimeoutSec + 15) * 1000 });
+        execEngine(['stop', '-t', String(stopTimeoutSec), name], { timeoutMs: (stopTimeoutSec + 15) * 1000 });
       }
-      execOrThrow(['rm', '-f', name], { timeoutMs: 30_000 });
+      execEngineOrThrow(['rm', '-f', name], { timeoutMs: 30_000 });
       return { event: 'removed', name, containerId: existing.id };
     },
 
-    pruneUnused() {
-      const cOut = execOrThrow(['container', 'prune', '-f', '--filter', 'label=aperture.managed=true'], { timeoutMs: 30_000 });
-      const iOut = execOrThrow(['image', 'prune', '-f'], { timeoutMs: 60_000 });
-      return { event: 'pruned', containersOutput: cOut, imagesOutput: iOut };
+    // Bounded disk hygiene scoped strictly to Aperture-managed resources:
+    // 1. Removes exited Aperture-managed containers.
+    // 2. Removes superseded unused `aperture.managed=true` tagged images (keeping active + newest `keepImagesPerService`).
+    // 3. Never runs unfiltered `image prune --all` (preserves all non-Aperture user images).
+    pruneUnused({ keepImagesPerService = 2 } = {}) {
+      const cOut = execEngineOrThrow(['container', 'prune', '-f', '--filter', 'label=aperture.managed=true'], { timeoutMs: 30_000 });
+      const activeContainers = this.listManaged();
+      const inUseImageIds = new Set(activeContainers.map(c => c.imageId).filter(Boolean));
+      const inUseImageRefs = new Set(activeContainers.map(c => c.image).filter(Boolean));
+
+      const removedImages = [];
+      const imgListRaw = execEngineOrThrow(['images', '--filter', 'label=aperture.managed=true', '--format', 'json'], { timeoutMs: 15_000 });
+      if (imgListRaw) {
+        const imgs = JSON.parse(imgListRaw);
+        const byService = new Map();
+        for (const img of (Array.isArray(imgs) ? imgs : [])) {
+          const svc = img.Labels?.['aperture.service'] || '_default';
+          if (!byService.has(svc)) byService.set(svc, []);
+          byService.get(svc).push({
+            id: img.Id,
+            names: Array.isArray(img.Names) ? img.Names : [],
+            created: Number(img.Created || 0),
+          });
+        }
+        for (const group of byService.values()) {
+          group.sort((a, b) => b.created - a.created);
+          const keepIds = new Set(group.slice(0, Math.max(1, keepImagesPerService)).map(g => g.id));
+          for (const g of group) {
+            if (keepIds.has(g.id) || inUseImageIds.has(g.id) || g.names.some(n => inUseImageRefs.has(n))) continue;
+            const r = execEngine(['rmi', g.id], { timeoutMs: 30_000 });
+            if (r.status === 0) removedImages.push(g.id);
+          }
+        }
+      }
+      const iOut = execEngineOrThrow(['image', 'prune', '-f', '--filter', 'label=aperture.managed=true'], { timeoutMs: 60_000 });
+      return { event: 'pruned', containersOutput: cOut, imagesOutput: iOut, removedImages };
     },
   };
 }
+

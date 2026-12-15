@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createContainerManager } from './manager.mjs';
+import { createContainerManager, defaultProviderForPlatform } from './manager.mjs';
 
 export function parseArgs(argv) {
   const positional = [];
@@ -28,9 +28,13 @@ export function parseArgs(argv) {
 export async function main(argv) {
   const { positional, flags } = parseArgs(argv);
   const [command] = positional;
+  const defaultProvider = defaultProviderForPlatform(process.platform);
+  const provider = typeof flags.provider === 'string' ? flags.provider : defaultProvider;
+  const machineName = typeof flags.machine === 'string' ? flags.machine : (typeof flags.connection === 'string' ? flags.connection : null);
   const mgr = createContainerManager({
     podmanPath: typeof flags.podman === 'string' ? flags.podman : null,
-    preferredProvider: typeof flags.provider === 'string' ? flags.provider : 'hyperv',
+    preferredProvider: provider,
+    machineName,
   });
 
   if (command === 'status') {
@@ -40,8 +44,8 @@ export async function main(argv) {
 
   if (command === 'ensure-machine') {
     console.log(JSON.stringify(mgr.ensureMachine({
-      machineName: typeof flags.name === 'string' ? flags.name : 'aperture-vm',
-      provider: typeof flags.provider === 'string' ? flags.provider : 'hyperv',
+      machineName: typeof flags.name === 'string' ? flags.name : (machineName || 'aperture-vm'),
+      provider,
       ...(flags.cpus ? { cpus: Number(flags.cpus) } : {}),
       ...(flags.memory ? { memoryMb: Number(flags.memory) } : {}),
       ...(flags.disk ? { diskGb: Number(flags.disk) } : {}),
@@ -51,12 +55,13 @@ export async function main(argv) {
 
   if (command === 'build') {
     if (!flags.tag || !flags.context) {
-      throw new Error('Usage: containers build --tag <image:tag> --context <dir> [--file Containerfile]');
+      throw new Error('Usage: containers build --tag <image:tag> --context <dir> [--file Containerfile] [--service <name>] [--machine <vm>]');
     }
     console.log(JSON.stringify(mgr.buildImage({
       tag: flags.tag,
       contextDir: resolve(flags.context),
       containerfile: typeof flags.file === 'string' ? flags.file : 'Containerfile',
+      service: typeof flags.service === 'string' ? flags.service : null,
     })));
     return;
   }
@@ -68,7 +73,7 @@ export async function main(argv) {
       spec = JSON.parse(readFileSync(resolve(flags.spec), 'utf8'));
     } else {
       if (!flags.name || !flags.image) {
-        throw new Error('Usage: containers deploy --spec <service.json> | --name <svc> --image <ref> [--dedupe-key <key>] [--replace]');
+        throw new Error('Usage: containers deploy --spec <service.json> | --name <svc> --image <ref> [--dedupe-key <key>] [--pull missing|always] [--replace] [--machine <vm>]');
       }
       spec = {
         name: flags.name,
@@ -78,6 +83,7 @@ export async function main(argv) {
       };
     }
     if (typeof flags['dedupe-key'] === 'string') spec.dedupeKey = flags['dedupe-key'];
+    if (typeof flags.pull === 'string') spec.pull = flags.pull;
     if (flags.replace) spec.replace = true;
     console.log(JSON.stringify(mgr.deployService(spec)));
     return;
@@ -90,20 +96,22 @@ export async function main(argv) {
 
   if (command === 'stop') {
     const name = flags.name || positional[1];
-    if (!name) throw new Error('Usage: containers stop <name>');
+    if (!name) throw new Error('Usage: containers stop <name> [--machine <vm>]');
     console.log(JSON.stringify(mgr.stopService({ name })));
     return;
   }
 
   if (command === 'remove') {
     const name = flags.name || positional[1];
-    if (!name) throw new Error('Usage: containers remove <name>');
+    if (!name) throw new Error('Usage: containers remove <name> [--machine <vm>]');
     console.log(JSON.stringify(mgr.removeService({ name })));
     return;
   }
 
   if (command === 'prune') {
-    console.log(JSON.stringify(mgr.pruneUnused()));
+    console.log(JSON.stringify(mgr.pruneUnused({
+      ...(flags['keep-images'] ? { keepImagesPerService: Number(flags['keep-images']) } : {}),
+    })));
     return;
   }
 
