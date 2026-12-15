@@ -142,6 +142,7 @@ export async function main(argv) {
     const auth = flags['auth-file'] ? JSON.parse(readFileSync(resolve(flags['auth-file']), 'utf8')) : null;
     const res = deployGatewayRole({
       driver: drv,
+      namespace: typeof flags.namespace === 'string' ? flags.namespace : 'default',
       machineSpec: {
         id: flags['machine-id'] || target,
         driver: driverId,
@@ -152,8 +153,9 @@ export async function main(argv) {
       roleSpec: {
         id: typeof flags.id === 'string' ? flags.id : 'gateway',
         kind: 'gateway',
-        containerName: typeof flags['container-name'] === 'string' ? flags['container-name'] : 'aperture-gateway',
+        containerName: typeof flags['container-name'] === 'string' ? flags['container-name'] : undefined,
         port: flags.port ? Number(flags.port) : 8797,
+        bindHost: typeof flags['bind-host'] === 'string' ? flags['bind-host'] : '127.0.0.1',
         path: typeof flags.path === 'string' ? flags.path : '/gw',
         engine: typeof flags.engine === 'string' ? flags.engine : 'auto',
         dedupeKey: typeof flags['dedupe-key'] === 'string' ? flags['dedupe-key'] : null,

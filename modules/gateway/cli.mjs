@@ -251,7 +251,7 @@ export function waitForValidConfig({
 
 function buildAuthCmdCleanEnv(extraPath = []) {
   const env = {};
-  for (const k of ['SYSTEMROOT', 'WINDIR', 'COMSPEC', 'LOCALAPPDATA', 'APPDATA', 'USERPROFILE', 'ProgramFiles', 'ProgramFiles(x86)', 'ProgramW6432', 'ProgramData', 'SystemDrive', 'TEMP', 'TMP', 'HOME', 'XDG_RUNTIME_DIR']) {
+  for (const k of ['SYSTEMROOT', 'WINDIR', 'COMSPEC', 'LOCALAPPDATA', 'APPDATA', 'USERPROFILE', 'ProgramFiles', 'ProgramFiles(x86)', 'ProgramW6432', 'ProgramData', 'SystemDrive', 'TEMP', 'TMP', 'HOME', 'XDG_RUNTIME_DIR', 'AZURE_CONFIG_DIR', 'AZURE_EXTENSION_DIR', 'REQUESTS_CA_BUNDLE', 'SSL_CERT_FILE', 'SSH_AUTH_SOCK']) {
     if (typeof process.env[k] === 'string' && process.env[k]) env[k] = process.env[k];
   }
   const sysPath = process.platform === 'win32'
@@ -358,132 +358,183 @@ export async function main(argv) {
   if (command === 'serve') {
     const cfgPath = flags.config || (dataDir ? join(dataDir, 'gateway-hub.json') : null);
     if (!cfgPath) throw new Error('Usage: gateway serve --config <gateway-hub.json>');
-    const cfg = await waitForValidConfig({
-      cfgPath,
-      runtimeDir,
-      appId: 'gateway-hub',
-      generation,
-      selectionFile,
-      validate(c) {
-        if (!c || typeof c !== 'object') throw new Error('gateway-hub.json must be an object');
-        buildVerifierFromConfig(c.auth);
-      },
-    });
-    const hub = createGatewayHub({
-      verifyAuth: buildVerifierFromConfig(cfg.auth),
-      heartbeatTimeoutMs: cfg.heartbeatTimeoutMs ?? 90_000,
-      path: cfg.path || '/gw',
-    });
-    const addr = await hub.listen(cfg.port ?? 0, cfg.host || '127.0.0.1');
-    writePeerHeartbeat(runtimeDir, 'gateway-hub', generation, 'ready', { host: addr.address, port: addr.port });
-    console.log(JSON.stringify({ event: 'gateway-hub-listening', host: addr.address, port: addr.port, path: cfg.path || '/gw' }));
 
-    let retiring = false;
-    const retire = (reason = 'retired') => {
-      if (retiring) return;
-      retiring = true;
-      stopConfigWatch();
+    let terminating = false;
+    let activeClose = null;
+    const shutdown = (reason = 'retired') => {
+      if (terminating) return;
+      terminating = true;
       writePeerHeartbeat(runtimeDir, 'gateway-hub', generation, 'retired', { reason });
-      hub.close().then(() => process.exit(0));
+      Promise.resolve(activeClose?.()).finally(() => process.exit(0));
     };
-    const stopConfigWatch = watchConfigFiles([cfgPath], changedPath => {
-      console.log(JSON.stringify({ event: 'gateway-hub-config-changed', path: changedPath }));
-      retire('config-changed');
-    });
-    watchSwitchframeGeneration(selectionFile, generation, () => retire('generation-retired'));
-    process.on('SIGTERM', () => retire('sigterm'));
-    process.on('SIGINT', () => retire('sigint'));
+    const genTimer = watchSwitchframeGeneration(selectionFile, generation, () => shutdown('generation-retired'));
+    process.on('SIGTERM', () => shutdown('sigterm'));
+    process.on('SIGINT', () => shutdown('sigint'));
+
+    // In-process reload loop: config edits cleanly restart or enter standby without exiting!
+    while (!terminating) {
+      const cfg = await waitForValidConfig({
+        cfgPath,
+        runtimeDir,
+        appId: 'gateway-hub',
+        generation,
+        selectionFile,
+        onRetired: () => shutdown('generation-retired'),
+        validate(c) {
+          if (!c || typeof c !== 'object') throw new Error('gateway-hub.json must be an object');
+          if (c.port !== undefined) {
+            const p = Number(c.port);
+            if (!Number.isSafeInteger(p) || p < 0 || p > 65535) throw new Error(`Invalid gateway-hub port: ${c.port}`);
+          }
+          if (c.path !== undefined && (typeof c.path !== 'string' || !c.path.startsWith('/'))) {
+            throw new Error(`Invalid gateway-hub path: ${c.path}`);
+          }
+          buildVerifierFromConfig(c.auth);
+        },
+      });
+      if (terminating) break;
+
+      const hub = createGatewayHub({
+        verifyAuth: buildVerifierFromConfig(cfg.auth),
+        heartbeatTimeoutMs: cfg.heartbeatTimeoutMs ?? 90_000,
+        path: cfg.path || '/gw',
+      });
+      const addr = await hub.listen(cfg.port ?? 0, cfg.host || '127.0.0.1');
+      writePeerHeartbeat(runtimeDir, 'gateway-hub', generation, 'ready', { host: addr.address, port: addr.port });
+      console.log(JSON.stringify({ event: 'gateway-hub-listening', host: addr.address, port: addr.port, path: cfg.path || '/gw' }));
+
+      await new Promise(resolveReload => {
+        let done = false;
+        const closeHub = async () => {
+          if (done) return;
+          done = true;
+          stopConfigWatch();
+          await hub.close();
+          resolveReload();
+        };
+        activeClose = closeHub;
+        const stopConfigWatch = watchConfigFiles([cfgPath], changedPath => {
+          console.log(JSON.stringify({ event: 'gateway-hub-config-changed', path: changedPath }));
+          closeHub();
+        });
+      });
+      activeClose = null;
+    }
+    if (genTimer) clearInterval(genTimer);
     return;
   }
 
   if (command === 'connect') {
     const cfgPath = flags.config || (dataDir ? join(dataDir, 'gateway-connector.json') : null);
     if (!cfgPath) throw new Error('Usage: gateway connect --config <gateway-connector.json>');
-    const cfg = await waitForValidConfig({
-      cfgPath,
-      runtimeDir,
-      appId: 'gateway-connector',
-      generation,
-      selectionFile,
-      validate(c) {
-        if (!c || typeof c !== 'object') throw new Error('gateway-connector.json must be an object');
-        assertValidName(c.machineId, 'machineId');
-        const hasEndpoints = Array.isArray(c.endpoints) && c.endpoints.length > 0;
-        const hasCarrier = c.carrier && c.carrier.type === 'stdio-cmd' && typeof c.carrier.command === 'string' && c.carrier.command.trim();
-        if (!hasEndpoints && !hasCarrier) throw new Error('gateway-connector.json requires endpoints or a stdio-cmd carrier');
-      },
-    });
-    const ns = flags.namespace || cfg.namespace ? assertValidNamespace(flags.namespace || cfg.namespace) : null;
-    const pipeScope = ns ? `${ns}:${cfg.machineId}` : cfg.machineId;
-    // Generation- and namespace-scoped pipe prevents collisions during peer-restart AND parallel harnesses!
-    const pipePath = cfg.pipePath || defaultConnectorPipe(pipeScope, runtimeDir, generation);
-    const drainGraceMs = Number.isSafeInteger(cfg.drainGraceSec) ? cfg.drainGraceSec * 1000 : 15_000;
-    let openCarrier = null;
-    if (cfg.carrier) {
-      if (cfg.carrier.type !== 'stdio-cmd' || typeof cfg.carrier.command !== 'string' || !cfg.carrier.command.trim()) {
-        throw new Error('gateway-connector.json carrier must be { type: "stdio-cmd", command: "<exe>", args?: [...] }');
-      }
-      const cmd = cfg.carrier.command;
-      const cmdArgs = Array.isArray(cfg.carrier.args) ? cfg.carrier.args.map(String) : [];
-      openCarrier = async () => {
-        const c = openStdioCommandCarrier(cmd, cmdArgs);
-        await c.ready;
-        return c;
-      };
-    }
-    const connector = createGatewayConnector({
-      machineId: cfg.machineId,
-      endpoints: cfg.endpoints,
-      openCarrier,
-      getAuth: () => resolveConnectorAuthOnDemand(cfgPath, cfg.auth),
-      pipePath,
-      allowOfflineStart: true,
-    });
-    await connector.start();
-    if (cfg.ssh) {
-      await registerDualTierSshProviders(connector, {
-        machineId: cfg.machineId,
-        generation,
-        userTarget: cfg.ssh.userPort ? { port: cfg.ssh.userPort } : null,
-        adminTarget: cfg.ssh.adminPort ? { port: cfg.ssh.adminPort } : null,
-        trustedAdminKeys: cfg.ssh.trustedAdminKeys || {},
-        allowWildcardTarget: Boolean(cfg.ssh.allowWildcardTarget),
-      });
-    }
-    if (runtimeDir) {
-      const ptrInfo = {
-        machineId: cfg.machineId,
-        namespace: ns,
-        generation,
-        pid: process.pid,
-        pipePath,
-        updatedAt: new Date().toISOString(),
-      };
-      if (ns) atomicWriteJson(join(runtimeDir, `active-connector-${ns}.json`), ptrInfo);
-      else atomicWriteJson(join(runtimeDir, 'active-connector.json'), ptrInfo);
-    }
-    writePeerHeartbeat(runtimeDir, 'gateway-connector', generation, 'ready', { pipePath, machineId: cfg.machineId, namespace: ns });
-    console.log(JSON.stringify({ event: 'gateway-connector-ready', machineId: cfg.machineId, namespace: ns, generation, pipePath, endpoint: connector.endpoint }));
 
-    let retiring = false;
-    const retire = (reason = 'retired') => {
-      if (retiring) return;
-      retiring = true;
-      stopConfigWatch();
-      writePeerHeartbeat(runtimeDir, 'gateway-connector', generation, 'draining', { pipePath, activeStreams: connector.activeStreamCount, reason });
-      connector.drain({ graceMs: drainGraceMs }).then(() => {
-        writePeerHeartbeat(runtimeDir, 'gateway-connector', generation, 'retired', { pipePath, reason });
+    let terminating = false;
+    let activeDrain = null;
+    const shutdown = (reason = 'retired') => {
+      if (terminating) return;
+      terminating = true;
+      Promise.resolve(activeDrain?.(reason)).finally(() => {
+        writePeerHeartbeat(runtimeDir, 'gateway-connector', generation, 'retired', { reason });
         process.exit(0);
       });
     };
-    const watchTargets = [cfgPath, ...(Array.isArray(cfg.watchFiles) ? cfg.watchFiles : [])];
-    const stopConfigWatch = watchConfigFiles(watchTargets, changedPath => {
-      console.log(JSON.stringify({ event: 'gateway-connector-config-changed', path: changedPath }));
-      retire('config-changed');
-    });
-    watchSwitchframeGeneration(selectionFile, generation, () => retire('generation-retired'));
-    process.on('SIGTERM', () => retire('sigterm'));
-    process.on('SIGINT', () => retire('sigint'));
+    const genTimer = watchSwitchframeGeneration(selectionFile, generation, () => shutdown('generation-retired'));
+    process.on('SIGTERM', () => shutdown('sigterm'));
+    process.on('SIGINT', () => shutdown('sigint'));
+
+    // In-process reload loop: config or suite-cutover changes drain and re-enter standby/connect without exiting!
+    while (!terminating) {
+      const cfg = await waitForValidConfig({
+        cfgPath,
+        runtimeDir,
+        appId: 'gateway-connector',
+        generation,
+        selectionFile,
+        onRetired: () => shutdown('generation-retired'),
+        validate(c) {
+          if (!c || typeof c !== 'object') throw new Error('gateway-connector.json must be an object');
+          assertValidName(c.machineId, 'machineId');
+          if (flags.namespace || c.namespace) assertValidNamespace(flags.namespace || c.namespace);
+          const hasEndpoints = Array.isArray(c.endpoints) && c.endpoints.length > 0;
+          if (c.carrier !== undefined && c.carrier !== null) {
+            if (typeof c.carrier !== 'object' || c.carrier.type !== 'stdio-cmd' || typeof c.carrier.command !== 'string' || !c.carrier.command.trim()) {
+              throw new Error('gateway-connector.json carrier must be { type: "stdio-cmd", command: "<exe>", args?: [...] }');
+            }
+          }
+          if (!hasEndpoints && !c.carrier) throw new Error('gateway-connector.json requires endpoints or a stdio-cmd carrier');
+        },
+      });
+      if (terminating) break;
+
+      const ns = flags.namespace || cfg.namespace ? assertValidNamespace(flags.namespace || cfg.namespace) : null;
+      const pipeScope = ns ? `${ns}:${cfg.machineId}` : cfg.machineId;
+      // Generation- and namespace-scoped pipe prevents collisions during peer-restart AND parallel harnesses!
+      const pipePath = cfg.pipePath || defaultConnectorPipe(pipeScope, runtimeDir, generation);
+      const drainGraceMs = Number.isSafeInteger(cfg.drainGraceSec) ? cfg.drainGraceSec * 1000 : 15_000;
+      let openCarrier = null;
+      if (cfg.carrier) {
+        const cmd = cfg.carrier.command;
+        const cmdArgs = Array.isArray(cfg.carrier.args) ? cfg.carrier.args.map(String) : [];
+        openCarrier = async () => {
+          const c = openStdioCommandCarrier(cmd, cmdArgs, { env: buildAuthCmdCleanEnv([dirname(cmd)]) });
+          await c.ready;
+          return c;
+        };
+      }
+      const connector = createGatewayConnector({
+        machineId: cfg.machineId,
+        endpoints: cfg.endpoints,
+        openCarrier,
+        getAuth: () => resolveConnectorAuthOnDemand(cfgPath, cfg.auth),
+        pipePath,
+        allowOfflineStart: true,
+      });
+      await connector.start();
+      if (cfg.ssh) {
+        await registerDualTierSshProviders(connector, {
+          machineId: cfg.machineId,
+          generation,
+          userTarget: cfg.ssh.userPort ? { port: cfg.ssh.userPort } : null,
+          adminTarget: cfg.ssh.adminPort ? { port: cfg.ssh.adminPort } : null,
+          trustedAdminKeys: cfg.ssh.trustedAdminKeys || {},
+          allowWildcardTarget: Boolean(cfg.ssh.allowWildcardTarget),
+        });
+      }
+      if (runtimeDir) {
+        const ptrInfo = {
+          machineId: cfg.machineId,
+          namespace: ns,
+          generation,
+          pid: process.pid,
+          pipePath,
+          updatedAt: new Date().toISOString(),
+        };
+        if (ns) atomicWriteJson(join(runtimeDir, `active-connector-${ns}.json`), ptrInfo);
+        else atomicWriteJson(join(runtimeDir, 'active-connector.json'), ptrInfo);
+      }
+      writePeerHeartbeat(runtimeDir, 'gateway-connector', generation, 'ready', { pipePath, machineId: cfg.machineId, namespace: ns });
+      console.log(JSON.stringify({ event: 'gateway-connector-ready', machineId: cfg.machineId, namespace: ns, generation, pipePath, endpoint: connector.endpoint }));
+
+      await new Promise(resolveReload => {
+        let done = false;
+        const drainConn = async (reason = 'config-changed') => {
+          if (done) return;
+          done = true;
+          stopConfigWatch();
+          writePeerHeartbeat(runtimeDir, 'gateway-connector', generation, 'draining', { pipePath, activeStreams: connector.activeStreamCount, reason });
+          await connector.drain({ graceMs: drainGraceMs });
+          resolveReload();
+        };
+        activeDrain = drainConn;
+        const watchTargets = [cfgPath, ...(Array.isArray(cfg.watchFiles) ? cfg.watchFiles : [])];
+        const stopConfigWatch = watchConfigFiles(watchTargets, changedPath => {
+          console.log(JSON.stringify({ event: 'gateway-connector-config-changed', path: changedPath }));
+          drainConn('config-changed');
+        });
+      });
+      activeDrain = null;
+    }
+    if (genTimer) clearInterval(genTimer);
     return;
   }
 

@@ -132,7 +132,16 @@ try {
   assert.equal(first.roles[0].event, 'deployed');
   assert.equal(first.roles[0].healthz.protocol, 'aperture-gw/1');
   assert.equal(deployedPayload.action, 'deploy');
+  assert.equal(deployedPayload.namespace, 'test-fleet');
+  assert.equal(deployedPayload.containerName, 'aperture-gateway-test-fleet');
   assert.ok(deployedPayload.files['Containerfile']);
+
+  // Verify omitting explicit auth fails closed rather than generating a non-deterministic token.
+  assert.throws(() => deployGatewayRole({
+    driver: mockDriver,
+    machineSpec: { id: 'gw-host', driver: 'mock-cloud', target: 'node-1' },
+    roleSpec: { id: 'gateway', kind: 'gateway', port: 8797 },
+  }), /requires explicit "auth"/u);
 
   const second = reconcileFleet({ spec, registry });
   assert.equal(second.roles[0].event, 'unchanged');

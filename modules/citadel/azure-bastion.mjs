@@ -225,7 +225,19 @@ export async function openBastionTunnel({
   child.once('error', err => { spawnErr = err; exited = true; });
   child.once('exit', code => { exitCode = code; exited = true; });
 
+  let cleanedUp = false;
+  const onParentSignal = () => {
+    close();
+    process.exit(0);
+  };
+  process.once('SIGTERM', onParentSignal);
+  process.once('SIGINT', onParentSignal);
+
   const close = () => {
+    if (cleanedUp) return;
+    cleanedUp = true;
+    process.removeListener('SIGTERM', onParentSignal);
+    process.removeListener('SIGINT', onParentSignal);
     if (!exited) {
       try { child.kill(); } catch {}
     }
@@ -278,6 +290,11 @@ export async function runBastionStdioTcpProxy(opts) {
   }
 }
 
+// Opens an ephemeral Azure Bastion tunnel to a VM's private VNet port and bridges length-prefixed
+// `aperture-gw/1` frames over WebSocket to stdin/stdout.
+// Note: direct Bastion port-tunneling connects to the VM's private VNet NIC, so the Gateway container
+// must be explicitly published on that private interface (with NSG restrictions). For strictly
+// loopback-bound Gateways (`127.0.0.1`), carry an SSH local forward over port-22 Bastion instead.
 export async function runBastionGatewayCarrier(opts) {
   const gwPath = typeof opts.path === 'string' && opts.path.startsWith('/') ? opts.path : '/gw';
   const tunnel = await openBastionTunnel({ ...opts, remotePort: opts.remotePort ?? 8797 });

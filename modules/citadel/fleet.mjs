@@ -120,6 +120,7 @@ def inspect_container(name):
         "running": bool(state.get("Running")),
         "status": state.get("Status") or "unknown",
         "managed": labels.get("aperture.managed") == "true",
+        "namespace": labels.get("aperture.namespace"),
         "configHash": labels.get("aperture.configHash"),
         "dedupeKey": labels.get("aperture.dedupeKey"),
     }
@@ -129,11 +130,13 @@ def probe_healthz(p, timeout_s=3):
     try:
         with urllib.request.urlopen(url, timeout=timeout_s) as resp:
             body = json.loads(resp.read().decode("utf-8"))
-            return resp.status == 200 and body.get("ok") is True, body
+            ok = resp.status == 200 and body.get("ok") is True and body.get("protocol") == "aperture-gw/1"
+            return ok, body
     except Exception as exc:
         return False, {"ok": False, "error": str(exc)}
 
 existing = inspect_container(container_name)
+namespace = payload.get("namespace") or "default"
 
 if action == "inspect":
     healthy, hbody = probe_healthz(port, timeout_s=2) if (existing and existing["running"]) else (False, None)
@@ -148,6 +151,11 @@ if action == "inspect":
 if existing and not existing["managed"]:
     raise RuntimeError(f"Refusing to modify unmanaged container '{container_name}' (missing label aperture.managed=true)")
 
+if existing:
+    existing_ns = existing.get("namespace")
+    if existing_ns and existing_ns != namespace:
+        raise RuntimeError(f"Refusing to modify container '{container_name}' owned by namespace '{existing_ns}' (requested '{namespace}')")
+
 config_hash = payload["configHash"]
 dedupe_key = payload.get("dedupeKey")
 replace = bool(payload.get("replace", False))
@@ -160,6 +168,7 @@ if existing and existing["running"] and not replace:
             print(json.dumps({
                 "event": "unchanged",
                 "engine": engine_name,
+                "namespace": namespace,
                 "containerName": container_name,
                 "containerId": existing["id"],
                 "image": existing["image"],
@@ -173,7 +182,7 @@ if existing and existing["running"] and not replace:
             }))
             sys.exit(0)
 
-role_dir = os.path.expanduser(f"~/.aperture/citadel/roles/{payload['roleId']}")
+role_dir = os.path.expanduser(f"~/.aperture/citadel/namespaces/{namespace}/roles/{payload['roleId']}")
 ctx_dir = os.path.join(role_dir, "context")
 os.makedirs(ctx_dir, mode=0o700, exist_ok=True)
 os.chmod(role_dir, 0o700)
@@ -188,7 +197,8 @@ for rel, content in payload["files"].items():
         fh.write(content)
     os.chmod(dst, 0o644)
 
-cfg_path = os.path.join(role_dir, "gateway-hub.json")
+# Per-revision config path keeps the existing container's mounted config intact so rollback restores original settings!
+cfg_path = os.path.join(role_dir, f"gateway-hub-{config_hash}.json")
 cfg_tmp = f"{cfg_path}.tmp.{os.getpid()}"
 fd = os.open(cfg_tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
 with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
@@ -200,6 +210,7 @@ image_tag = f"aperture-gateway:{config_hash}"
 run_oci_ok([
     "build", "-t", image_tag,
     "--label", "aperture.managed=true",
+    "--label", f"aperture.namespace={namespace}",
     "--label", f"aperture.service={container_name}",
     "-f", os.path.join(ctx_dir, "Containerfile"),
     ctx_dir,
@@ -208,11 +219,13 @@ image_id = run_oci_ok(["image", "inspect", "--format", "{{.Id}}", image_tag], ti
 
 backup_name = f"{container_name}.prev-{int(time.time())}" if existing else None
 restart_policy = payload.get("restart", "unless-stopped")
+bind_host = payload.get("bindHost", "127.0.0.1")
 create_args = [
     "create",
     "--name", container_name,
     "--restart", restart_policy,
     "--label", "aperture.managed=true",
+    "--label", f"aperture.namespace={namespace}",
     "--label", f"aperture.service={container_name}",
     "--label", f"aperture.configHash={config_hash}",
 ]
@@ -223,7 +236,7 @@ if engine_name == "podman":
 else:
     create_args += ["--user", f"{os.getuid()}:{os.getgid()}"]
 create_args += [
-    "-p", f"127.0.0.1:{port}:{port}",
+    "-p", f"{bind_host}:{port}:{port}",
     "-v", f"{cfg_path}:/etc/aperture-gateway/gateway-hub.json:ro",
     image_id,
 ]
@@ -245,7 +258,7 @@ try:
     healthy, hbody = False, None
     while time.monotonic() < deadline:
         healthy, hbody = probe_healthz(port, timeout_s=2)
-        if healthy and hbody.get("protocol") == "aperture-gw/1":
+        if healthy:
             break
         time.sleep(0.3)
     if not healthy:
@@ -254,6 +267,11 @@ try:
 except Exception:
     if created_id:
         run_oci(["rm", "-f", created_id], timeout=20)
+    try:
+        if cfg_path != (existing or {}).get("configFile"):
+            os.remove(cfg_path)
+    except OSError:
+        pass
     if existing:
         restored = not renamed_existing
         if renamed_existing:
@@ -265,6 +283,16 @@ except Exception:
 
 if backup_name:
     run_oci(["rm", "-f", backup_name], timeout=30)
+
+# Prune obsolete revision config files now that the new revision passed /healthz.
+for fname in os.listdir(role_dir):
+    if fname.startswith("gateway-hub-") and fname.endswith(".json"):
+        full = os.path.join(role_dir, fname)
+        if os.path.abspath(full) != os.path.abspath(cfg_path):
+            try:
+                os.remove(full)
+            except OSError:
+                pass
 
 # Scoped bounded-disk cleanup: prune only superseded aperture.managed=true images for this service.
 keep = max(1, int(payload.get("keepImagesPerService", 2)))
@@ -436,9 +464,22 @@ export function createSshDriver() {
       return { event: 'already-running', machine: this.inspect(machineSpec.target || machineSpec.id, machineSpec) };
     },
     exec(machineSpec, { remoteCommand, pythonScript = null, stdinText = null, timeoutMs = 360_000 }) {
-      const cmd = pythonScript
-        ? `python3 -c ${JSON.stringify(pythonScript)}`
-        : remoteCommand;
+      if (pythonScript) {
+        // Pipe `{ script, stdin }` cleanly over stdin so no shell quoting touches multiline Python!
+        const pyRunner = 'python3 -c "import io,json,sys; d=json.loads(sys.stdin.read()); sys.stdin=io.StringIO(d[\'stdin\']); exec(compile(d[\'script\'],\'<citadel>\',\'exec\'),{\'__name__\':\'__main__\'})"';
+        return runSshCommand({
+          host: machineSpec.host || machineSpec.target,
+          user: machineSpec.user || null,
+          port: machineSpec.port || 22,
+          identityFile: machineSpec.identityFile || null,
+          knownHostsFile: machineSpec.knownHostsFile || null,
+          hostKeyAlias: machineSpec.hostKeyAlias || null,
+          proxyCommand: machineSpec.proxyCommand || null,
+          remoteCommand: pyRunner,
+          stdinText: JSON.stringify({ script: pythonScript, stdin: stdinText || '' }),
+          timeoutMs,
+        });
+      }
       return runSshCommand({
         host: machineSpec.host || machineSpec.target,
         user: machineSpec.user || null,
@@ -447,7 +488,7 @@ export function createSshDriver() {
         knownHostsFile: machineSpec.knownHostsFile || null,
         hostKeyAlias: machineSpec.hostKeyAlias || null,
         proxyCommand: machineSpec.proxyCommand || null,
-        remoteCommand: cmd,
+        remoteCommand,
         stdinText,
         timeoutMs,
       });
@@ -641,20 +682,30 @@ export function deployGatewayRole({
   driver,
   machineSpec,
   roleSpec,
+  namespace = 'default',
   gatewaySourceDir = defaultGatewaySourceDir(),
   dryRun = false,
 }) {
+  const ns = assertValidName(roleSpec.namespace || namespace || 'default', 'namespace');
   const roleId = assertValidName(roleSpec.id || 'gateway', 'role.id');
-  const containerName = assertContainerName(roleSpec.containerName || 'aperture-gateway');
+  const defaultContainerName = ns === 'default' ? 'aperture-gateway' : `aperture-gateway-${ns}`;
+  const containerName = assertContainerName(roleSpec.containerName || defaultContainerName);
   const port = Number(roleSpec.port ?? 8797);
   if (!Number.isSafeInteger(port) || port < 1 || port > 65535) {
     throw new Error(`Invalid Gateway port: ${roleSpec.port}`);
   }
   const gwPath = typeof roleSpec.path === 'string' && roleSpec.path.startsWith('/') ? roleSpec.path : '/gw';
   const restart = roleSpec.restart || 'unless-stopped';
+  const bindHost = roleSpec.bindHost || '127.0.0.1';
+  if (!['127.0.0.1', '0.0.0.0', '::1'].includes(bindHost)) {
+    throw new Error(`Invalid Gateway bindHost: "${bindHost}" (allowed: 127.0.0.1, ::1, 0.0.0.0)`);
+  }
   const dedupeKey = roleSpec.dedupeKey ?? null;
   if (dedupeKey !== null && !SAFE_DEDUPE_RE.test(String(dedupeKey))) {
     throw new Error(`Invalid dedupeKey: "${dedupeKey}"`);
+  }
+  if (!roleSpec.auth || typeof roleSpec.auth !== 'object') {
+    throw new Error('Gateway role requires explicit "auth" configuration so configHash stays deterministic across reconciliations');
   }
 
   const files = collectGatewayBuildFiles(gatewaySourceDir);
@@ -662,14 +713,14 @@ export function deployGatewayRole({
     port,
     path: gwPath,
     heartbeatTimeoutMs: roleSpec.heartbeatTimeoutMs ?? 90_000,
-    auth: roleSpec.auth || null,
+    auth: roleSpec.auth,
   });
   const hubConfigJson = `${JSON.stringify(hubConfig, null, 2)}\n`;
   const configHash = computeGatewayRoleConfigHash({
     containerName,
     port,
     path: gwPath,
-    restart,
+    restart: `${restart}:${bindHost}:${ns}`,
     hubConfigJson,
     files,
   });
@@ -677,11 +728,13 @@ export function deployGatewayRole({
   if (dryRun) {
     return {
       event: 'dry-run',
+      namespace: ns,
       roleId,
       machineId: machineSpec.id,
       driver: driver.id,
       containerName,
       port,
+      bindHost,
       path: gwPath,
       configHash,
       dedupeKey,
@@ -693,9 +746,11 @@ export function deployGatewayRole({
 
   const payload = {
     action: 'deploy',
+    namespace: ns,
     roleId,
     containerName,
     port,
+    bindHost,
     path: gwPath,
     restart,
     engine: roleSpec.engine || 'auto',
@@ -773,6 +828,7 @@ export function reconcileFleet({
         driver: entry.driver,
         machineSpec: entry.spec,
         roleSpec: role,
+        namespace: spec.namespace || 'default',
         gatewaySourceDir,
         dryRun,
       }));

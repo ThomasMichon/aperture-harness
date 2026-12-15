@@ -148,6 +148,8 @@ export function openStdioCommandCarrier(command, args = [], { env = undefined, c
   };
 }
 
+const MAX_STDIO_OUTBOUND_QUEUE_BYTES = 4 * 1024 * 1024;
+
 // Bridges length-prefixed `aperture-gw/1` frames on stdin/stdout to a WebSocket endpoint.
 // Used by companion stdio-cmd carriers (for example Azure Bastion or SSH tunnel wrappers)
 // so `openStdioCommandCarrier` works cleanly with zero static ports.
@@ -163,55 +165,64 @@ export async function runStdioToWebSocketBridge({
   let wsReady = false;
   let wsCarrier = null;
   const earlyFrames = [];
-  let finishRef = null;
-
-  const parser = createLengthPrefixedParser(frame => {
-    if (finished) return;
-    if (wsReady && wsCarrier) {
-      try { wsCarrier.send(frame); }
-      catch { finishRef?.(); }
-    } else {
-      earlyFrames.push(Buffer.from(frame));
-    }
-  });
-  input.on('data', chunk => {
-    try { parser(chunk); }
-    catch { finishRef?.(); }
-  });
-
-  wsCarrier = openWebSocketCarrier(wsUrl, { headers, connectTimeoutMs });
-  await wsCarrier.ready;
-  wsReady = true;
-
   let resolveDone;
   const done = new Promise(r => { resolveDone = r; });
 
   const finish = () => {
     if (finished) return;
     finished = true;
-    wsCarrier.close();
+    try { wsCarrier?.close(); } catch {}
     try { input.pause?.(); } catch {}
     try { onClose?.(); } catch {}
     resolveDone();
   };
-  finishRef = finish;
+
+  const parser = createLengthPrefixedParser(frame => {
+    if (finished) return;
+    if (wsReady && wsCarrier) {
+      try { wsCarrier.send(frame); }
+      catch { finish(); }
+    } else {
+      earlyFrames.push(Buffer.from(frame));
+    }
+  });
+  input.on('data', chunk => {
+    try { parser(chunk); }
+    catch { finish(); }
+  });
+  // Register EOF/error handlers BEFORE async connect so pre-handshake closes never hang!
+  input.on('end', () => finish());
+  input.on('error', () => finish());
+  output.on('error', () => finish());
+
+  try {
+    wsCarrier = openWebSocketCarrier(wsUrl, { headers, connectTimeoutMs });
+    await wsCarrier.ready;
+  } catch (err) {
+    finish();
+    throw err;
+  }
+  if (finished) return;
+  wsReady = true;
 
   wsCarrier.onFrame(frameBuf => {
     if (finished || !output.writable) return;
-    try { output.write(packLengthPrefixed(frameBuf)); }
+    const packed = packLengthPrefixed(frameBuf);
+    if ((output.writableLength || 0) + packed.length > MAX_STDIO_OUTBOUND_QUEUE_BYTES) {
+      finish();
+      return;
+    }
+    try { output.write(packed); }
     catch { finish(); }
   });
   wsCarrier.onClose(() => finish());
   wsCarrier.onError(() => finish());
 
   for (const frame of earlyFrames.splice(0, earlyFrames.length)) {
+    if (finished) break;
     try { wsCarrier.send(frame); }
     catch { finish(); break; }
   }
-
-  input.on('end', () => finish());
-  input.on('error', () => finish());
-  output.on('error', () => finish());
 
   await done;
 }
