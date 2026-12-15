@@ -30,7 +30,12 @@ Push every PR toward **simplicity, directness, and minimal state**:
 - **Performance & hygiene:** Flag tight polling loops (keep idle CPU ~0%), unbounded buffers/maps, unchunked large transfers, slow per-item shell-outs, or anything threatening Switchframe's ≤ 1 min prepare / < 5 s switchover ceilings.
 - **Clean boundaries:** Verify minimal environments on child spawns, zero persistent config env vars, and local-desktop-only elevation (never triggering UAC on headless/remote targets or during silent updates).
 
-## 5. Cleanliness, public hygiene, and focused tests
+## 5. Keep Visions pure should-be for write-fresh-in-place revisions
+
+- **`visions/*.md` are the authoritative formal requirements.** Any PR that introduces or changes a contract, invariant, or user-visible behavior must update the matching vision in place so any module can be rewritten fresh from its vision without reconstructing old PR history.
+- **No execution logs in `visions/`:** Reject progress checklists, gap lists, session notes, or private effort plans inside `visions/` (execution tracking lives outside public repos in the operator's private knowledge repo).
+
+## 6. Cleanliness, public hygiene, and focused tests
 
 - **Public hygiene:** Reject any organization-specific names, hardcoded user paths, machine names, credentials, private LAN IPs, or literal private-identifier denylists.
 - **Focused regression tests:** Require targeted tests covering new behavior, security boundaries, and fixed bugs (without padding coverage on trivial getters/constants), with guaranteed resource cleanup in `finally` blocks.

@@ -30,6 +30,8 @@ jobs:
         run: node tools/test-gateway.mjs
       - name: Parallel SSH config, multi-harness conflict & UAC broker tests
         run: node tools/test-ssh-and-broker.mjs
+      - name: Podman Container Manager tests
+        run: node tools/test-containers.mjs
 
   promote-main:
     needs: [validate]

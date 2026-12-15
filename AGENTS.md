@@ -14,6 +14,7 @@ Aperture Harness is a Switchframe-managed suite of composable tools, services, a
    - Never assume hardcoded version paths, global `PATH` mutations, inherited `SSH_*`/`COPILOT_*` env vars, or persistent config env vars.
    - Multiple harnesses must coexist cleanly on one machine via isolated namespaces (`60-aperture-gw-<ns>.conf`) and explicit conflict detection.
 5. **Public hygiene & portability.** Keep every file organization-neutral, with zero hardcoded user paths, machine names, credentials, private LAN IPs, or literal private-identifier denylists.
+6. **Formal requirements live in pure should-be `visions/`.** Keep `visions/*.md` accurate, timeless, and implementation-neutral so any module can be rewritten fresh in place from its vision. Revise visions in place when behavior or invariants change; never commit execution logs, gap lists, or personal effort tracking into public repos.
 
 ## Workflow & validation
 
@@ -24,4 +25,5 @@ Aperture Harness is a Switchframe-managed suite of composable tools, services, a
   node tools/hygiene-lint.mjs
   node tools/test-gateway.mjs
   node tools/test-ssh-and-broker.mjs
+  node tools/test-containers.mjs
   ```

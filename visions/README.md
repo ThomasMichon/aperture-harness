@@ -16,3 +16,4 @@ An operator can connect machines, run persistent containerized agent sessions, b
 ## Related visions
 
 - [Aperture Gateway](gateway.md)
+- [Aperture Container Manager](containers.md)

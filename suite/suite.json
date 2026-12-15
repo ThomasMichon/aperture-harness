@@ -3,7 +3,7 @@
   "suiteId": "aperture-harness",
   "manifestDir": "manifest",
   "release": {
-    "version": "0.2.0"
+    "version": "0.3.0"
   },
   "budgets": {
     "maxFileCount": 500
@@ -16,6 +16,15 @@
       "entrypoint": "modules/gateway/cli.mjs",
       "commands": [
         "gateway"
+      ]
+    },
+    {
+      "id": "containers",
+      "kind": "command",
+      "runtime": "node",
+      "entrypoint": "modules/containers/cli.mjs",
+      "commands": [
+        "containers"
       ]
     },
     {
