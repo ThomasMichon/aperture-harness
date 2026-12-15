@@ -137,36 +137,67 @@ export function findNerdctlExecutable() {
   return findOnPath(['nerdctl']);
 }
 
-// OSS OCI runtime discovery (zero Docker dependency): Podman primary across all platforms,
-// with optional rootless `nerdctl` support on Linux when explicitly configured or present.
-export function findOciExecutable({ engine = 'auto', platform = process.platform } = {}) {
-  if (engine === 'docker') {
-    throw new Error('Docker is unsupported (use OSS OCI runtime: podman or nerdctl)');
+export function findDockerExecutable() {
+  if (process.platform === 'win32') return findOnPath(['docker.exe']);
+  for (const c of ['/usr/bin/docker', '/usr/local/bin/docker']) {
+    if (existsSync(c)) return c;
   }
-  if (engine === 'podman') {
-    const p = findPodmanExecutable();
-    return p ? { engine: 'podman', path: p } : null;
+  return findOnPath(['docker']);
+}
+
+export const SUPPORTED_OCI_ENGINES = ['podman', 'nerdctl', 'docker'];
+
+// Configurable OCI runtime discovery: supports Podman (default preferred), nerdctl, and Docker.
+// Consuming harnesses (such as enterprise fleets without Docker licensing) can restrict engines
+// cleanly via `allowedEngines` (e.g. `['podman', 'nerdctl']`) without imposing that upstream.
+export function findOciExecutable({
+  engine = 'auto',
+  allowedEngines = SUPPORTED_OCI_ENGINES,
+  platform = process.platform,
+} = {}) {
+  const allowed = Array.isArray(allowedEngines) && allowedEngines.length
+    ? allowedEngines.filter(e => SUPPORTED_OCI_ENGINES.includes(e))
+    : SUPPORTED_OCI_ENGINES;
+  if (!allowed.length) {
+    throw new Error(`No supported OCI engines in allowedEngines policy (supported: ${SUPPORTED_OCI_ENGINES.join(', ')})`);
   }
-  if (engine === 'nerdctl') {
-    const n = findNerdctlExecutable();
-    return n ? { engine: 'nerdctl', path: n } : null;
+  const lookup = name => {
+    if (name === 'podman') return findPodmanExecutable();
+    if (name === 'nerdctl') return findNerdctlExecutable();
+    if (name === 'docker') return findDockerExecutable();
+    return null;
+  };
+  if (engine !== 'auto') {
+    if (!SUPPORTED_OCI_ENGINES.includes(engine)) {
+      throw new Error(`Unsupported OCI engine "${engine}" (supported: ${SUPPORTED_OCI_ENGINES.join(', ')})`);
+    }
+    if (!allowed.includes(engine)) {
+      throw new Error(`OCI engine "${engine}" is disallowed by configuration policy (allowed: ${allowed.join(', ')})`);
+    }
+    const p = lookup(engine);
+    return p ? { engine, path: p } : null;
   }
-  const p = findPodmanExecutable();
-  if (p) return { engine: 'podman', path: p };
-  if (platform === 'linux') {
-    const n = findNerdctlExecutable();
-    if (n) return { engine: 'nerdctl', path: n };
+  for (const cand of allowed) {
+    if (cand !== 'podman' && platform !== 'linux') continue;
+    const p = lookup(cand);
+    if (p) return { engine: cand, path: p };
   }
   return null;
 }
 
-export function createDefaultRunner({ podmanPath = null, provider = null, engine = 'auto' } = {}) {
+export function createDefaultRunner({ podmanPath = null, provider = null, engine = 'auto', allowedEngines = SUPPORTED_OCI_ENGINES } = {}) {
   return (args, { timeoutMs = 120_000, providerOverride = null } = {}) => {
     const resolved = podmanPath
-      ? { engine: /nerdctl$/iu.test(podmanPath) ? 'nerdctl' : 'podman', path: podmanPath }
-      : findOciExecutable({ engine });
+      ? {
+          engine: /docker(?:\.exe)?$/iu.test(podmanPath) ? 'docker' : (/nerdctl$/iu.test(podmanPath) ? 'nerdctl' : 'podman'),
+          path: podmanPath,
+        }
+      : findOciExecutable({ engine, allowedEngines });
     if (!resolved) {
-      throw new Error('OSS OCI runtime not found (Windows: winget install --id RedHat.Podman -e; Linux: sudo apt-get install -y podman)');
+      throw new Error(`No allowed OCI runtime found (allowed: ${allowedEngines.join(', ')}; Windows: winget install --id RedHat.Podman -e; Linux: sudo apt-get install -y podman)`);
+    }
+    if (!allowedEngines.includes(resolved.engine)) {
+      throw new Error(`OCI engine "${resolved.engine}" is disallowed by configuration policy (allowed: ${allowedEngines.join(', ')})`);
     }
     const exe = resolved.path;
     const extraEnv = {};
@@ -220,12 +251,13 @@ export function createContainerManager({
   runner = null,
   podmanPath = null,
   engine = 'auto',
+  allowedEngines = SUPPORTED_OCI_ENGINES,
   platform = process.platform,
   preferredProvider = undefined,
   machineName = undefined,
 } = {}) {
   const effectiveProvider = preferredProvider !== undefined ? preferredProvider : defaultProviderForPlatform(platform);
-  const exec = runner || createDefaultRunner({ podmanPath, provider: effectiveProvider, engine });
+  const exec = runner || createDefaultRunner({ podmanPath, provider: effectiveProvider, engine, allowedEngines });
   const defaultMachine = platform === 'linux' ? null : 'aperture-vm';
   const resolvedMachine = machineName !== undefined ? machineName : defaultMachine;
   let activeConnection = resolvedMachine ? assertContainerName(resolvedMachine) : null;

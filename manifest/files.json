@@ -1,14 +1,14 @@
 {
   "format": 1,
   "fileCount": 16,
-  "totalBytes": 244620,
+  "totalBytes": 248494,
   "files": {
     "modules/citadel/azure-bastion.mjs": "97f079d8eda9921cda3e390cc58967bf6b09eb0ec48c834b874757fa3555835f",
-    "modules/citadel/cli.mjs": "73993cd622dd488b76502ead8e8addd10a0e66c6700fc6e054ac78ee1ced432a",
-    "modules/citadel/fleet.mjs": "4e4d83d088a10b712ca3de3f3bc21e29161ec8f6c89f2505cfeb6761bc4515e1",
+    "modules/citadel/cli.mjs": "f490193fb813b6f6054ce95efe4fb9d30389fe90fc6d3d4d49c96cf4f121869d",
+    "modules/citadel/fleet.mjs": "6a3cfadf9d3068327ba18035162b59ed2118057357174530307fb6d5f78d5959",
     "modules/citadel/tunnels.mjs": "06a3b0305a0ac4bde8620a0a244db8c932f6dcb2b3f3a742f2bee5af6233a285",
     "modules/containers/cli.mjs": "1ac410c2b651a56d89a328edc11c65149cbe7ce6c509156e1854d923819aee4a",
-    "modules/containers/manager.mjs": "01adf4a562ade4f611c04e19b37ff72426b966a0690285761feb6da6bd00194c",
+    "modules/containers/manager.mjs": "cb1cba096ad7ae04aeabc89cf27d2874942a5383e254c47f6e7af2495bc77c13",
     "modules/gateway/Containerfile": "ab055db54746125951e820957d2c622f9207f2b7560856d5ae0923d3a25dd650",
     "modules/gateway/admin-broker.mjs": "31794ba45b9125b1e586f0e65204f72a15964fe15903d30da072c88fe2f2d71d",
     "modules/gateway/auth.mjs": "7d042285a4057aaf18aed008455ea385a1dbb9680a55ad429e1f04288acea587",
