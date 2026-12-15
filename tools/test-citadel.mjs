@@ -7,7 +7,7 @@ import {
 } from '../modules/citadel/azure-bastion.mjs';
 import {
   collectGatewayBuildFiles, computeGatewayRoleConfigHash, createDriverRegistry,
-  deployGatewayRole, discoverSwitchframeSuiteDrivers, reconcileFleet, writePinnedKnownHosts,
+  deployGatewayRole, discoverSwitchframeSuiteOverlays, reconcileFleet, writePinnedKnownHosts,
 } from '../modules/citadel/fleet.mjs';
 import { normalizeCloudflareTunnelConfig, planCloudflareTunnelSidecar } from '../modules/citadel/tunnels.mjs';
 import { createAutheliaVerifier, createStaticTokenVerifier } from '../modules/gateway/auth.mjs';
@@ -155,11 +155,12 @@ try {
   assert.ok(existsSync(khPath));
   assert.match(readFileSync(khPath, 'utf8'), /^node-1 ecdsa-sha2-nistp256 /u);
 
-  // 5. Native-Linux OSS OCI NDJSON parsing (`nerdctl`) + explicit Docker refusal in Container Manager.
+  // 5. Configurable OCI engine policy (NDJSON parsing + harness-configured allowedEngines enforcement).
   const ociCalls = [];
   const ociMgr = createContainerManager({
     platform: 'linux',
-    engine: 'nerdctl',
+    engine: 'docker',
+    allowedEngines: ['podman', 'nerdctl', 'docker'],
     runner(args) {
       ociCalls.push(args);
       if (args[0] === 'ps') {
@@ -178,7 +179,12 @@ try {
   assert.equal(managed.length, 1);
   assert.equal(managed[0].name, 'aperture-gateway');
   assert.equal(managed[0].configHash, 'h1');
-  assert.throws(() => createContainerManager({ platform: 'linux', engine: 'docker' }).status(), /Docker is unsupported/u);
+  // When a consuming harness restricts allowedEngines (e.g. work fleet without Docker), docker is rejected!
+  assert.throws(() => createContainerManager({
+    platform: 'linux',
+    engine: 'docker',
+    allowedEngines: ['podman', 'nerdctl'],
+  }).status(), /disallowed by configuration policy/u);
 
   // 6. Cloudflare Tunnel & Authelia pluggable stubs.
   const cf = normalizeCloudflareTunnelConfig({
@@ -225,7 +231,7 @@ try {
     await hub.close();
   }
 
-  // 8. Opportunistic Switchframe suite driver discovery (`suite-v1` `v/<slotId>` layout) + live cutover & config watch!
+  // 8. Opportunistic Switchframe suite driver + containerPolicy discovery (`suite-v1` `v/<slotId>` layout) + live cutover & config watch!
   const fakeSfDir = join(workDir, 'sf');
   const fakeHarnessRoot = join(workDir, 'citadel-harness');
   const slot1 = join(fakeHarnessRoot, 'v', 'slot-1');
@@ -235,23 +241,27 @@ try {
   mkdirSync(fakeSfDir, { recursive: true });
   writeFileSync(join(slot1, 'citadel-drivers.json'), JSON.stringify({
     schemaVersion: 1,
+    containerPolicy: { preferredEngine: 'podman', allowedEngines: ['podman', 'nerdctl'] },
     drivers: { cde: { binCommand: 'citadel', prefixArgs: ['driver'] } },
   }));
   writeFileSync(join(slot2, 'citadel-drivers.json'), JSON.stringify({
     schemaVersion: 1,
+    containerPolicy: { preferredEngine: 'podman', allowedEngines: ['podman'] },
     drivers: { cde: { binCommand: 'citadel', prefixArgs: ['driver', '--v2'] } },
   }));
   writeFileSync(join(fakeHarnessRoot, 'current.json'), JSON.stringify({ format: 'suite-v1', slotLayout: 'v', generation: 1, slotId: 'slot-1' }));
   const sfCfg = join(fakeSfDir, 'config.json');
   writeFileSync(sfCfg, JSON.stringify({ suites: { 'citadel-harness': { mode: 'git-main', rootDir: fakeHarnessRoot } } }));
 
-  const d1 = discoverSwitchframeSuiteDrivers({ switchframeConfigPath: sfCfg });
-  assert.ok(d1.cde && d1.cde.sourceSuite === 'citadel-harness');
-  assert.deepEqual(d1.cde.prefixArgs, ['driver']);
+  const o1 = discoverSwitchframeSuiteOverlays({ switchframeConfigPath: sfCfg });
+  assert.ok(o1.drivers.cde && o1.drivers.cde.sourceSuite === 'citadel-harness');
+  assert.deepEqual(o1.drivers.cde.prefixArgs, ['driver']);
+  assert.deepEqual(o1.containerPolicy.allowedEngines, ['podman', 'nerdctl']);
   // Simulate Switchframe cutover of consuming harness -> next tool call picks up slot-2 immediately!
   writeFileSync(join(fakeHarnessRoot, 'current.json'), JSON.stringify({ format: 'suite-v1', slotLayout: 'v', generation: 2, slotId: 'slot-2' }));
-  const d2 = discoverSwitchframeSuiteDrivers({ switchframeConfigPath: sfCfg });
-  assert.deepEqual(d2.cde.prefixArgs, ['driver', '--v2']);
+  const o2 = discoverSwitchframeSuiteOverlays({ switchframeConfigPath: sfCfg });
+  assert.deepEqual(o2.drivers.cde.prefixArgs, ['driver', '--v2']);
+  assert.deepEqual(o2.containerPolicy.allowedEngines, ['podman']);
 
   // Verify watchConfigFiles detects config file updates promptly.
   const watchedCfg = join(workDir, 'connector.json');

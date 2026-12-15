@@ -64,8 +64,8 @@ export function computeGatewayRoleConfigHash({
   return h.digest('hex').slice(0, 16);
 }
 
-// Remote/local Linux OSS OCI reconciler script executed via `python3 -` with JSON payload on stdin.
-// Zero secrets in argv/env; targets Podman (primary) or rootless nerdctl — never Docker.
+// Remote/local Linux OCI reconciler script executed via `python3 -` with JSON payload on stdin.
+// Zero secrets in argv/env; respects configurable `allowedEngines` policy (default: podman, nerdctl, docker).
 export const REMOTE_GATEWAY_RECONCILER_PY = String.raw`
 import json, os, shutil, subprocess, sys, time, urllib.request
 
@@ -75,21 +75,24 @@ container_name = payload["containerName"]
 port = int(payload["port"])
 gw_path = payload.get("path", "/gw")
 
-def detect_engine(preferred):
-    if preferred == "docker":
-        raise RuntimeError("Docker is unsupported; install an OSS OCI engine (Podman: sudo apt-get install -y podman)")
-    if preferred in ("podman", "nerdctl"):
+def detect_engine(preferred, allowed):
+    valid = [e for e in (allowed or ["podman", "nerdctl", "docker"]) if e in ("podman", "nerdctl", "docker")]
+    if not valid:
+        raise RuntimeError("No supported OCI engines in allowedEngines policy")
+    if preferred and preferred != "auto":
+        if preferred not in valid:
+            raise RuntimeError(f"OCI engine '{preferred}' is disallowed by configuration policy (allowed: {', '.join(valid)})")
         p = shutil.which(preferred)
         if not p:
-            raise RuntimeError(f"Requested OSS OCI engine not found: {preferred} (on Linux: sudo apt-get install -y podman)")
+            raise RuntimeError(f"Requested OCI engine not found: {preferred} (install via host gate, e.g. sudo apt-get install -y podman)")
         return preferred, p
-    for cand in ("podman", "nerdctl"):
+    for cand in valid:
         p = shutil.which(cand)
         if p:
             return cand, p
-    raise RuntimeError("No OSS OCI container engine found (expected podman or nerdctl; install via host gate: sudo apt-get install -y podman)")
+    raise RuntimeError(f"No allowed OCI container engine found (allowed: {', '.join(valid)}; e.g. install Podman via host gate: sudo apt-get install -y podman)")
 
-engine_name, engine_bin = detect_engine(payload.get("engine", "auto"))
+engine_name, engine_bin = detect_engine(payload.get("engine", "auto"), payload.get("allowedEngines"))
 
 def run_oci(args, timeout=300):
     r = subprocess.run([engine_bin, *args], capture_output=True, text=True, timeout=timeout)
@@ -594,20 +597,21 @@ export function defaultSwitchframeConfigPath() {
   return join(homedir(), '.local', 'share', 'aperture', 'switchframe', 'config.json');
 }
 
-// Opportunistically discovers driver manifests (`suite/citadel-drivers.json`) from every
-// Switchframe-registered suite's active slot (`current.json`). Resolves `binCommand` through
-// the suite's stable outer `bin/` stub so driver invocations stay version-blind across cutovers.
-export function discoverSwitchframeSuiteDrivers({ switchframeConfigPath = null } = {}) {
+// Opportunistically discovers companion suite overlays (`citadel-drivers.json`: external drivers
+// plus optional `containerPolicy` such as `allowedEngines` / `preferredEngine`) from every
+// Switchframe-registered suite's active slot (`current.json`).
+export function discoverSwitchframeSuiteOverlays({ switchframeConfigPath = null } = {}) {
   const sfCfgPath = switchframeConfigPath || defaultSwitchframeConfigPath();
-  if (!existsSync(sfCfgPath)) return {};
+  if (!existsSync(sfCfgPath)) return { drivers: {}, containerPolicy: null };
   let sfCfg;
   try { sfCfg = JSON.parse(readFileSync(sfCfgPath, 'utf8')); }
-  catch { return {}; }
+  catch { return { drivers: {}, containerPolicy: null }; }
 
   const suites = Array.isArray(sfCfg.suites)
     ? sfCfg.suites
     : (sfCfg.suites && typeof sfCfg.suites === 'object' ? Object.entries(sfCfg.suites).map(([id, s]) => ({ suiteId: id, ...s })) : []);
-  const discovered = {};
+  const drivers = {};
+  let containerPolicy = null;
   for (const s of suites) {
     const suiteId = s.suiteId || s.id;
     if (!suiteId) continue;
@@ -638,7 +642,7 @@ export function discoverSwitchframeSuiteDrivers({ switchframeConfigPath = null }
           command = join(suiteRoot, 'bin', `${spec.binCommand}${ext}`);
         }
         if (command) {
-          discovered[drvId] = {
+          drivers[drvId] = {
             command,
             prefixArgs: Array.isArray(spec.prefixArgs) ? spec.prefixArgs.map(String) : [],
             sourceSuite: suiteId,
@@ -646,9 +650,35 @@ export function discoverSwitchframeSuiteDrivers({ switchframeConfigPath = null }
           };
         }
       }
+      if (parsed?.containerPolicy && typeof parsed.containerPolicy === 'object') {
+        const cp = parsed.containerPolicy;
+        const allowed = Array.isArray(cp.allowedEngines) ? cp.allowedEngines.map(String) : null;
+        if (!containerPolicy) {
+          containerPolicy = {
+            preferredEngine: typeof cp.preferredEngine === 'string' ? cp.preferredEngine : null,
+            allowedEngines: allowed,
+            sourceSuites: [suiteId],
+          };
+        } else {
+          // Intersect allowedEngines across multiple consuming harnesses so the strictest policy holds!
+          if (allowed) {
+            containerPolicy.allowedEngines = containerPolicy.allowedEngines
+              ? containerPolicy.allowedEngines.filter(e => allowed.includes(e))
+              : allowed;
+          }
+          if (!containerPolicy.preferredEngine && typeof cp.preferredEngine === 'string') {
+            containerPolicy.preferredEngine = cp.preferredEngine;
+          }
+          containerPolicy.sourceSuites.push(suiteId);
+        }
+      }
     } catch { /* Skip malformed suite manifest without breaking other suites. */ }
   }
-  return discovered;
+  return { drivers, containerPolicy };
+}
+
+export function discoverSwitchframeSuiteDrivers({ switchframeConfigPath = null } = {}) {
+  return discoverSwitchframeSuiteOverlays({ switchframeConfigPath }).drivers;
 }
 
 export function loadExternalDriverConfig(configPath = null, { switchframeConfigPath = null } = {}) {
@@ -762,6 +792,7 @@ export function deployGatewayRole({
     path: gwPath,
     restart,
     engine: roleSpec.engine || 'auto',
+    allowedEngines: Array.isArray(roleSpec.allowedEngines) ? roleSpec.allowedEngines : ['podman', 'nerdctl', 'docker'],
     configHash,
     dedupeKey,
     replace: Boolean(roleSpec.replace),
@@ -832,10 +863,13 @@ export function reconcileFleet({
     const entry = machineMap.get(role.machine);
     if (!entry) throw new Error(`Role "${role.id}" references unknown machine "${role.machine}"`);
     if (role.kind === 'gateway') {
+      const mergedRole = (!role.allowedEngines && spec.containerPolicy?.allowedEngines)
+        ? { ...role, allowedEngines: spec.containerPolicy.allowedEngines }
+        : role;
       roleResults.push(deployGatewayRole({
         driver: entry.driver,
         machineSpec: entry.spec,
-        roleSpec: role,
+        roleSpec: mergedRole,
         namespace: spec.namespace || 'default',
         gatewaySourceDir,
         dryRun,
