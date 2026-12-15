@@ -232,8 +232,9 @@ export function waitForValidConfig({
         watchers.push(w);
       } catch { /* Backup interval handles watching. */ }
     }
+    // Keep pollTimer ref'd while in standby so the service stays alive waiting for valid config;
+    // cleanup() clears it immediately once valid config loads or Switchframe retires this generation.
     const pollTimer = setInterval(attempt, backupIntervalMs);
-    pollTimer.unref();
 
     genTimer = watchSwitchframeGeneration(selectionFile, generation, () => {
       if (settled) return;
