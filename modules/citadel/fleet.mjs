@@ -511,11 +511,13 @@ export function createExternalCliDriver({ id, command, prefixArgs = [], spawnSyn
 
   function invoke(args, { stdinText = undefined, timeoutMs = 360_000, expectJson = true } = {}) {
     const isWinCmd = process.platform === 'win32' && /\.(?:cmd|bat)$/iu.test(command);
-    const r = spawnSyncFn(command, [...baseArgs, ...args], {
+    const execCmd = isWinCmd ? (process.env.COMSPEC || 'cmd.exe') : command;
+    const execArgs = isWinCmd ? ['/d', '/c', command, ...baseArgs, ...args] : [...baseArgs, ...args];
+    const r = spawnSyncFn(execCmd, execArgs, {
       input: stdinText,
       env: buildCleanEnv([dirname(command)]),
       windowsHide: true,
-      shell: isWinCmd,
+      shell: false,
       encoding: 'utf8',
       timeout: timeoutMs,
       maxBuffer: 16 * 1024 * 1024,
@@ -615,9 +617,13 @@ export function discoverSwitchframeSuiteDrivers({ switchframeConfigPath = null }
     let cur;
     try { cur = JSON.parse(readFileSync(curPath, 'utf8')); }
     catch { continue; }
-    const slotDir = cur.slotDir || (cur.slot ? join(suiteRoot, 'slots', cur.slot) : null);
+    const slotDir = cur.slotDir
+      || (cur.slotId ? join(suiteRoot, cur.slotLayout || 'v', cur.slotId) : null)
+      || (cur.slot ? join(suiteRoot, 'slots', cur.slot) : null);
     if (!slotDir) continue;
-    const drvManifest = join(slotDir, 'suite', 'citadel-drivers.json');
+    const drvManifest = existsSync(join(slotDir, 'citadel-drivers.json'))
+      ? join(slotDir, 'citadel-drivers.json')
+      : join(slotDir, 'suite', 'citadel-drivers.json');
     if (!existsSync(drvManifest)) continue;
     try {
       const parsed = JSON.parse(readFileSync(drvManifest, 'utf8'));
