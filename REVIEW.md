@@ -29,7 +29,9 @@ Push every PR toward **simplicity, directness, and minimal state**:
   - Version-blind `ProxyCommand` / outer `PATH` stubs (never embedding versioned slot paths).
 - **Multi-harness coexistence:** Verify new config/SSH/connector code isolates namespaces cleanly and detects cross-harness conflicts explicitly rather than silently overwriting another harness or legacy SSH layer.
 - **Performance & hygiene:** Flag tight polling loops (keep idle CPU ~0%), unbounded buffers/maps, unchunked large transfers, slow per-item shell-outs, or anything threatening Switchframe's ≤ 1 min prepare / < 5 s switchover ceilings.
-- **Clean boundaries:** Verify minimal environments on child spawns, zero persistent config env vars, and local-desktop-only elevation (never triggering UAC on headless/remote targets or during silent updates).
+- **Zero Docker dependency (OSS OCI only):** Reject any code or config that introduces a Docker dependency or falls back to `docker`. Target rootless Podman (primary) or compatible OSS OCI runtimes (such as `nerdctl`).
+- **Resilient service startup, on-demand auth, and dynamic layered config:** Verify long-running services always start cleanly when config is missing/invalid (or elected dormant) and when auth is unavailable/expired, pull credentials on-demand per connection/request (never frozen upfront or from ambient env vars), tolerate unknown config/protocol fields, and reload cleanly when suite/harness/config-repo layers change.
+- **Clean boundaries & sequenced gates:** Verify minimal environments on child spawns, zero persistent config env vars, zero caller `PATH`/env mutation requirements, local-desktop-only elevation, and explicit sequenced gates for elevated (UAC), loadout-altering, or work-disrupting changes.
 
 ## 5. Keep Visions pure should-be for write-fresh-in-place revisions
 
