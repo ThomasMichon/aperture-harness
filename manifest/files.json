@@ -3,12 +3,12 @@
   "fileCount": 10,
   "totalBytes": 143442,
   "files": {
+    "modules/gateway/Containerfile": "ab055db54746125951e820957d2c622f9207f2b7560856d5ae0923d3a25dd650",
     "modules/gateway/admin-broker.mjs": "31794ba45b9125b1e586f0e65204f72a15964fe15903d30da072c88fe2f2d71d",
     "modules/gateway/auth.mjs": "ebcf7dce8a2ab7b71a0c207cc394e8206821101c4ab234e29768e5fad9bb8c48",
     "modules/gateway/carriers.mjs": "2e6f5a33b1ffb4cc8a2055958b0a508ca88cdd4cfd63003afa6628b14caacd65",
     "modules/gateway/cli.mjs": "b9cc1908e68406013493ce1a58e0dcb0f6073eda3a4f81871529f281912f345b",
     "modules/gateway/connector.mjs": "8abd076d264fadcad5080c88452a76c5f41677860a16e32881260a46059b8577",
-    "modules/gateway/Containerfile": "ab055db54746125951e820957d2c622f9207f2b7560856d5ae0923d3a25dd650",
     "modules/gateway/protocol.mjs": "9398c5d09551da3942eeac075e4a9efd8a00d9842847274d51ca687c2ba90929",
     "modules/gateway/server.mjs": "7559d4a73251432a6547333e7cbb3523502771fb5c6da34a5fc881014a4eb2a6",
     "modules/gateway/ssh-bridge.mjs": "19be96dae8b1708b979bb28f9129c235c243d1109e24347d63875e9802a93a66",
