@@ -88,12 +88,17 @@ function makeMockPodman({ platform = 'win32', machines = [], failPullFor = new S
       return { status: 0, stdout: to, stderr: '' };
     }
     if (cmd === 'start') {
-      const name = args[args.length - 1];
-      const c = containers.get(name);
-      if (c) { c.State.Running = true; c.State.Status = 'running'; }
-      return { status: 0, stdout: name, stderr: '' };
+      const target = args[args.length - 1];
+      const c = containers.get(target) || [...containers.values()].find(v => v.Id === target);
+      if (!c) return { status: 125, stdout: '', stderr: `no such container ${target}` };
+      if (failRunFor.has(c.Config.Image) || failRunFor.has(c.Image)) {
+        return { status: 125, stdout: '', stderr: `Error: start failed for ${c.Config.Image}` };
+      }
+      c.State.Running = true;
+      c.State.Status = 'running';
+      return { status: 0, stdout: target, stderr: '' };
     }
-    if (cmd === 'run') {
+    if (cmd === 'create' || cmd === 'run') {
       const labels = {};
       let name = null;
       for (let i = 0; i < args.length; i++) {
@@ -107,12 +112,10 @@ function makeMockPodman({ platform = 'win32', machines = [], failPullFor = new S
       const imageRefOrId = args.find((a, idx) => idx > 0 && !a.startsWith('-') && !['--name', '--restart', '--label', '--network', '--env-file', '-v', '-p'].includes(args[idx - 1]));
       const matchedImg = images.get(imageRefOrId) || [...images.values()].find(v => v.Id === imageRefOrId);
       const imageName = matchedImg ? matchedImg.Names[0] : imageRefOrId;
-      if (failRunFor.has(imageName) || failRunFor.has(imageRefOrId)) {
-        return { status: 125, stdout: '', stderr: `Error: run failed for ${imageName}` };
-      }
       const imgObj = matchedImg || ensureImg(imageRefOrId);
       const id = `cid-${seq++}`;
-      containers.set(name, { Id: id, Name: `/${name}`, Image: imgObj.Id, Config: { Image: imageName, Labels: labels }, State: { Running: true, Status: 'running' }, _conn: conn, _ranImageArg: imageRefOrId });
+      const isRun = cmd === 'run';
+      containers.set(name, { Id: id, Name: `/${name}`, Image: imgObj.Id, Config: { Image: imageName, Labels: labels }, State: { Running: isRun, Status: isRun ? 'running' : 'created' }, _conn: conn, _ranImageArg: imageRefOrId });
       return { status: 0, stdout: id, stderr: '' };
     }
     if (cmd === 'stop') {
@@ -122,9 +125,11 @@ function makeMockPodman({ platform = 'win32', machines = [], failPullFor = new S
       return { status: 0, stdout: name, stderr: '' };
     }
     if (cmd === 'rm') {
-      const name = args[args.length - 1];
-      containers.delete(name);
-      return { status: 0, stdout: name, stderr: '' };
+      const target = args[args.length - 1];
+      if (!containers.delete(target)) {
+        for (const [k, v] of containers.entries()) { if (v.Id === target) containers.delete(k); }
+      }
+      return { status: 0, stdout: target, stderr: '' };
     }
     if (cmd === 'ps') {
       const rows = [...containers.values()]
@@ -226,9 +231,9 @@ try {
   assert.equal(winMock.containers.get('aperture-gateway').Id, beforeId, 'Failed pull must not remove healthy container');
   assert.equal(winMock.containers.get('aperture-gateway').State.Running, true);
 
-  // 7. Failed replacement `run` rolls back and restarts previous container!
-  assert.throws(() => winMock.mgr.deployService({ name: 'aperture-gateway', image: 'localhost/bad-entrypoint:1.0.0' }), /run failed/u);
-  assert.equal(winMock.containers.get('aperture-gateway').Id, beforeId, 'Failed run must restore previous container');
+  // 7. Failed replacement `start` removes only the created replacement container ID and restores previous container!
+  assert.throws(() => winMock.mgr.deployService({ name: 'aperture-gateway', image: 'localhost/bad-entrypoint:1.0.0' }), /start failed/u);
+  assert.equal(winMock.containers.get('aperture-gateway').Id, beforeId, 'Failed start must remove created replacement and restore previous container');
   assert.equal(winMock.containers.get('aperture-gateway').State.Running, true);
 
   // 8. Backend inspection errors propagate instead of masquerading as not-found!

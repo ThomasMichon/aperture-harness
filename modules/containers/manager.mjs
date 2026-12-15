@@ -390,29 +390,29 @@ export function createContainerManager({
         }
       }
 
-      // 2. Rename-aside replacement: stop & move existing container aside, run the exact
-      // resolved immutable image ID, and restore the previous container if cutover fails.
+      // 2. Rename-aside replacement: stop & move existing container aside, create+start the
+      // resolved immutable image ID, and remove only our exact `createdId` on rollback.
       const backupName = existing ? `${name}.prev-${Date.now()}` : null;
-      const runArgs = [
-        'run', '-d',
+      const createArgs = [
+        'create',
         '--name', name,
         '--restart', restart,
         '--label', 'aperture.managed=true',
         '--label', `aperture.service=${name}`,
         '--label', `aperture.configHash=${configHash}`,
       ];
-      if (dedupeKey) runArgs.push('--label', `aperture.dedupeKey=${dedupeKey}`);
-      if (network) runArgs.push('--network', network);
-      if (envFile) runArgs.push('--env-file', envFile);
+      if (dedupeKey) createArgs.push('--label', `aperture.dedupeKey=${dedupeKey}`);
+      if (network) createArgs.push('--network', network);
+      if (envFile) createArgs.push('--env-file', envFile);
       for (const m of validMounts) {
-        runArgs.push('-v', `${m.source}:${m.target}${m.readOnly ? ':ro' : ''}`);
+        createArgs.push('-v', `${m.source}:${m.target}${m.readOnly ? ':ro' : ''}`);
       }
-      for (const p of ports) runArgs.push('-p', p);
-      runArgs.push(resolvedImageId, ...args.map(String));
+      for (const p of ports) createArgs.push('-p', p);
+      createArgs.push(resolvedImageId, ...args.map(String));
 
       let stoppedExisting = false;
       let renamedExisting = false;
-      let containerId;
+      let createdId = null;
       try {
         if (existing) {
           if (existing.running) {
@@ -422,13 +422,20 @@ export function createContainerManager({
           execEngineOrThrow(['rename', name, backupName], { timeoutMs: 15_000 });
           renamedExisting = true;
         }
-        containerId = execEngineOrThrow(runArgs, { timeoutMs: 60_000 }).split(/\r?\n/u)[0].trim();
+        createdId = execEngineOrThrow(createArgs, { timeoutMs: 60_000 }).split(/\r?\n/u)[0].trim();
+        execEngineOrThrow(['start', createdId], { timeoutMs: 60_000 });
       } catch (err) {
+        if (createdId) {
+          try { execEngine(['rm', '-f', createdId], { timeoutMs: 15_000 }); } catch {}
+        }
         if (existing) {
-          // Never force-delete `name` (another process may own it); only restore our backup container!
           try {
-            if (renamedExisting) execEngine(['rename', backupName, name], { timeoutMs: 15_000 });
-            if (stoppedExisting) execEngine(['start', name], { timeoutMs: 30_000 });
+            let restored = !renamedExisting;
+            if (renamedExisting) {
+              const rn = execEngine(['rename', backupName, name], { timeoutMs: 15_000 });
+              restored = rn.status === 0;
+            }
+            if (stoppedExisting && restored) execEngine(['start', name], { timeoutMs: 30_000 });
           } catch { /* Preserve original deployment error. */ }
         }
         throw err;
@@ -440,7 +447,7 @@ export function createContainerManager({
       return {
         event: existing ? 'redeployed' : 'deployed',
         name,
-        containerId,
+        containerId: createdId,
         image,
         imageId: resolvedImageId,
         configHash,
