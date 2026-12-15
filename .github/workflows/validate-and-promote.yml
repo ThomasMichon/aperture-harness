@@ -1,0 +1,76 @@
+name: Validate and Promote
+
+on:
+  push:
+    branches: [dev]
+  workflow_dispatch:
+
+concurrency:
+  group: promote-main
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  validate:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Public hygiene lint
+        run: node tools/hygiene-lint.mjs
+      - name: Gateway protocol, dual-tier SSH & audit regression tests
+        run: node tools/test-gateway.mjs
+      - name: Parallel SSH config, multi-harness conflict & UAC broker tests
+        run: node tools/test-ssh-and-broker.mjs
+
+  promote-main:
+    needs: [validate]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: dev-src
+      - uses: actions/checkout@v4
+        with:
+          repository: ThomasMichon/aperture-switchframe
+          ref: main
+          path: switchframe
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          path: main-out
+          fetch-depth: 1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Promote suite-v1 footprint to main
+        run: |
+          set -euo pipefail
+          DEV_SHA=$(git -C dev-src rev-parse --short HEAD)
+          node dev-src/tools/promote-suite.mjs "$RUNNER_TEMP/draft"
+          node switchframe/runtime/cli.mjs promote "$RUNNER_TEMP/draft" "$RUNNER_TEMP/promoted"
+
+          find main-out -mindepth 1 -maxdepth 1 ! -name '.git' -exec rm -rf {} +
+          cp -a "$RUNNER_TEMP/promoted/." main-out/
+          cp dev-src/README.md dev-src/LICENSE main-out/
+
+          cd main-out
+          git config core.autocrlf false
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add --all
+          if git diff --cached --quiet; then
+            echo "Promoted suite-v1 footprint unchanged for dev $DEV_SHA; skipping push."
+            exit 0
+          fi
+          git commit -m "Promote aperture-harness suite-v1 from dev $DEV_SHA"
+          git push origin HEAD:refs/heads/main
+          echo "Promoted aperture-harness from dev $DEV_SHA -> main."

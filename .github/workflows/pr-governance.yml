@@ -1,0 +1,54 @@
+name: PR Governance
+
+on:
+  pull_request:
+    branches: [dev, main]
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  workflow-lockdown:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Restrict workflow and CODEOWNERS edits to maintainer
+        env:
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          CHANGED=$(git diff --name-only "$BASE_SHA" "$HEAD_SHA")
+          if echo "$CHANGED" | grep -Eq '^\.github/(workflows/|actions/|CODEOWNERS$)'; then
+            if [ "$PR_AUTHOR" != "ThomasMichon" ]; then
+              echo "::error::Only @ThomasMichon may modify .github/workflows/, .github/actions/, or .github/CODEOWNERS (PR author: $PR_AUTHOR)."
+              exit 1
+            fi
+          fi
+          echo "Workflow lockdown check passed (author: $PR_AUTHOR)."
+
+  request-copilot-review:
+    if: github.event.pull_request.base.ref == 'dev' && github.event.pull_request.draft == false && github.event.pull_request.user.login == 'ThomasMichon'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Request Copilot Code Review on maintainer PRs to dev
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const pull_number = context.payload.pull_request.number;
+            try {
+              await github.rest.pulls.requestReviewers({
+                owner,
+                repo,
+                pull_number,
+                reviewers: ['copilot-pull-request-reviewer[bot]'],
+              });
+              core.info('Requested Copilot Code Review.');
+            } catch (err) {
+              core.info(`Copilot review request skipped or already present: ${err.message}`);
+            }
