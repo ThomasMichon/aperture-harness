@@ -7,7 +7,7 @@ import {
 } from './azure-bastion.mjs';
 import {
   createDriverRegistry, defaultGatewaySourceDir, deployGatewayRole,
-  loadExternalDriverConfig, reconcileFleet,
+  discoverSwitchframeSuiteOverlays, loadExternalDriverConfig, reconcileFleet,
 } from './fleet.mjs';
 
 export const CITADEL_CORE_VERSION = '0.4.0';
@@ -65,6 +65,7 @@ export async function main(argv) {
   const { positional, flags } = parseArgs(argv);
   const [command] = positional;
 
+  const suiteOverlays = discoverSwitchframeSuiteOverlays();
   const externalDrivers = loadExternalDriverConfig(flags['drivers-config'] ? resolve(flags['drivers-config']) : null);
   const registry = createDriverRegistry({ externalDrivers });
 
@@ -75,6 +76,7 @@ export async function main(argv) {
       version: CITADEL_CORE_VERSION,
       platform: `${process.platform}-${process.arch}`,
       drivers: registry.list(),
+      containerPolicy: suiteOverlays.containerPolicy,
       azureCli: { ok: Boolean(az), command: az?.command || null },
     }));
     return;
@@ -123,6 +125,9 @@ export async function main(argv) {
       throw new Error('Usage: citadel reconcile --spec <fleet.json> [--gateway-source <dir>] [--drivers-config <json>] [--dry-run]');
     }
     const spec = JSON.parse(readFileSync(resolve(flags.spec), 'utf8'));
+    if (!spec.containerPolicy && suiteOverlays.containerPolicy) {
+      spec.containerPolicy = suiteOverlays.containerPolicy;
+    }
     const extraDrivers = spec.drivers && typeof spec.drivers === 'object' ? spec.drivers : {};
     const mergedRegistry = createDriverRegistry({ externalDrivers: { ...externalDrivers, ...extraDrivers } });
     const result = reconcileFleet({
@@ -157,7 +162,8 @@ export async function main(argv) {
         port: flags.port ? Number(flags.port) : 8797,
         bindHost: typeof flags['bind-host'] === 'string' ? flags['bind-host'] : '127.0.0.1',
         path: typeof flags.path === 'string' ? flags.path : '/gw',
-        engine: typeof flags.engine === 'string' ? flags.engine : 'auto',
+        engine: typeof flags.engine === 'string' ? flags.engine : (suiteOverlays.containerPolicy?.preferredEngine || 'auto'),
+        allowedEngines: suiteOverlays.containerPolicy?.allowedEngines || undefined,
         dedupeKey: typeof flags['dedupe-key'] === 'string' ? flags['dedupe-key'] : null,
         replace: Boolean(flags.replace),
         auth,
