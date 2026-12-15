@@ -62,7 +62,7 @@ function makeMockPodman({ platform = 'win32', machines = [], failPullFor = new S
     if (cmd === 'image' && sub === 'inspect') {
       const ref = args[args.length - 1];
       const img = images.get(ref);
-      if (!img) return { status: 125, stdout: '', stderr: `Error: unable to find image ${ref}` };
+      if (!img) return { status: 125, stdout: '', stderr: `Error: ${ref}: image not known` };
       return { status: 0, stdout: img.Id, stderr: '' };
     }
     if (cmd === 'pull') {
@@ -104,11 +104,15 @@ function makeMockPodman({ platform = 'win32', machines = [], failPullFor = new S
           labels[kv.slice(0, eq)] = kv.slice(eq + 1);
         }
       }
-      const image = args.find((a, idx) => idx > 0 && !a.startsWith('-') && !['--name', '--restart', '--label', '--network', '--env-file', '-v', '-p'].includes(args[idx - 1]));
-      if (failRunFor.has(image)) return { status: 125, stdout: '', stderr: `Error: run failed for ${image}` };
-      const imgObj = ensureImg(image);
+      const imageRefOrId = args.find((a, idx) => idx > 0 && !a.startsWith('-') && !['--name', '--restart', '--label', '--network', '--env-file', '-v', '-p'].includes(args[idx - 1]));
+      const matchedImg = images.get(imageRefOrId) || [...images.values()].find(v => v.Id === imageRefOrId);
+      const imageName = matchedImg ? matchedImg.Names[0] : imageRefOrId;
+      if (failRunFor.has(imageName) || failRunFor.has(imageRefOrId)) {
+        return { status: 125, stdout: '', stderr: `Error: run failed for ${imageName}` };
+      }
+      const imgObj = matchedImg || ensureImg(imageRefOrId);
       const id = `cid-${seq++}`;
-      containers.set(name, { Id: id, Name: `/${name}`, Image: imgObj.Id, Config: { Image: image, Labels: labels }, State: { Running: true, Status: 'running' }, _conn: conn });
+      containers.set(name, { Id: id, Name: `/${name}`, Image: imgObj.Id, Config: { Image: imageName, Labels: labels }, State: { Running: true, Status: 'running' }, _conn: conn, _ranImageArg: imageRefOrId });
       return { status: 0, stdout: id, stderr: '' };
     }
     if (cmd === 'stop') {
@@ -231,15 +235,18 @@ try {
   const brokenMock = makeMockPodman({ platform: 'linux', failInspect: true });
   assert.throws(() => brokenMock.mgr.stopService({ name: 'aperture-gateway' }), /cannot connect to Podman socket/u);
 
-  // 9. Scoped prune removes superseded Aperture-managed tagged images without touching unrelated images!
+  // 9. Scoped prune validates keepImagesPerService and removes superseded Aperture-managed images without touching unrelated images!
+  assert.throws(() => winMock.mgr.pruneUnused({ keepImagesPerService: Number.NaN }), /Invalid keepImagesPerService/u);
   winMock.images.set('docker.io/library/postgres:16', { Id: 'sha256:foreign', Names: ['docker.io/library/postgres:16'], Labels: {}, Created: 1 });
-  winMock.mgr.buildImage({ tag: 'localhost/aperture-gateway:0.3.1', contextDir: tmpDir, service: 'aperture-gateway' });
-  winMock.mgr.buildImage({ tag: 'localhost/aperture-gateway:0.3.2', contextDir: tmpDir, service: 'aperture-gateway' });
-  winMock.mgr.buildImage({ tag: 'localhost/aperture-gateway:0.3.3', contextDir: tmpDir, service: 'aperture-gateway' });
+  const builtDerived = winMock.mgr.buildImage({ tag: 'localhost/aperture-gateway:0.3.1', contextDir: tmpDir });
+  assert.equal(builtDerived.service, 'aperture-gateway', 'buildImage must derive service label from tag when omitted');
+  winMock.mgr.buildImage({ tag: 'localhost/aperture-gateway:0.3.2', contextDir: tmpDir });
+  winMock.mgr.buildImage({ tag: 'localhost/aperture-gateway:0.3.3', contextDir: tmpDir });
   const pr = winMock.mgr.pruneUnused({ keepImagesPerService: 2 });
   assert.equal(pr.event, 'pruned');
   assert.ok(pr.removedImages.length >= 1, 'Expected superseded Aperture-managed tagged image to be pruned');
   assert.ok(winMock.images.has('docker.io/library/postgres:16'), 'Unrelated non-Aperture image must never be pruned');
+  assert.ok(winMock.containers.get('aperture-gateway')._ranImageArg.startsWith('sha256:'), 'podman run must execute resolved immutable image ID');
 
   // 10. Ownership guard, repeat-safe stop/remove, validation, and minimal env!
   winMock.containers.set('foreign-db', { Id: 'cid-99', Name: '/foreign-db', Config: { Image: 'postgres:16', Labels: {} }, State: { Running: true, Status: 'running' } });

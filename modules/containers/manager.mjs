@@ -154,7 +154,7 @@ export function createDefaultRunner({ podmanPath = null, provider = null } = {})
 }
 
 function isMissingObjectError(stderr, stdout) {
-  return /(?:no such (?:container|object|image)|unable to find|not found)/iu.test(`${stderr}\n${stdout}`);
+  return /(?:no such (?:container|object|image)|unable to find|not found|image not known)/iu.test(`${stderr}\n${stdout}`);
 }
 
 export function createContainerManager({
@@ -162,11 +162,13 @@ export function createContainerManager({
   podmanPath = null,
   platform = process.platform,
   preferredProvider = undefined,
-  machineName = null,
+  machineName = undefined,
 } = {}) {
   const effectiveProvider = preferredProvider !== undefined ? preferredProvider : defaultProviderForPlatform(platform);
   const exec = runner || createDefaultRunner({ podmanPath, provider: effectiveProvider });
-  let activeConnection = machineName ? assertContainerName(machineName) : null;
+  const defaultMachine = platform === 'linux' ? null : 'aperture-vm';
+  const resolvedMachine = machineName !== undefined ? machineName : defaultMachine;
+  let activeConnection = resolvedMachine ? assertContainerName(resolvedMachine) : null;
 
   // Bind engine operations to the selected Podman machine connection on non-Linux without
   // mutating the user's global default Podman connection.
@@ -310,11 +312,17 @@ export function createContainerManager({
     buildImage({ tag, contextDir, containerfile = 'Containerfile', service = null }) {
       assertImageRef(tag);
       if (typeof contextDir !== 'string' || !contextDir.trim()) throw new Error('buildImage requires contextDir');
-      const buildArgs = ['build', '-t', tag, '--label', 'aperture.managed=true'];
-      if (service) buildArgs.push('--label', `aperture.service=${assertContainerName(service)}`);
-      buildArgs.push('-f', containerfile, contextDir);
+      const derivedService = service || tag.split('/').pop().split('@')[0].split(':')[0];
+      const serviceName = assertContainerName(derivedService);
+      const buildArgs = [
+        'build', '-t', tag,
+        '--label', 'aperture.managed=true',
+        '--label', `aperture.service=${serviceName}`,
+        '-f', containerfile,
+        contextDir,
+      ];
       execEngineOrThrow(buildArgs, { timeoutMs: 300_000 });
-      return { event: 'image-built', tag, contextDir, containerfile };
+      return { event: 'image-built', tag, service: serviceName, contextDir, containerfile };
     },
 
     deployService({
@@ -374,7 +382,7 @@ export function createContainerManager({
             name,
             containerId: existing.id,
             image: existing.image,
-            imageId: resolvedImageId,
+            imageId: existing.imageId || resolvedImageId,
             configHash: existing.configHash,
             dedupeKey: existing.dedupeKey,
             matchedBy: sameDedupe ? 'dedupeKey' : 'configHash',
@@ -382,16 +390,9 @@ export function createContainerManager({
         }
       }
 
-      // 2. Rename-aside replacement: stop & move existing container aside so if `run` fails,
-      // we can restore & restart the previous working container instead of stranding the service!
+      // 2. Rename-aside replacement: stop & move existing container aside, run the exact
+      // resolved immutable image ID, and restore the previous container if cutover fails.
       const backupName = existing ? `${name}.prev-${Date.now()}` : null;
-      if (existing) {
-        if (existing.running) {
-          execEngine(['stop', '-t', String(stopTimeoutSec), name], { timeoutMs: (stopTimeoutSec + 15) * 1000 });
-        }
-        execEngineOrThrow(['rename', name, backupName], { timeoutMs: 15_000 });
-      }
-
       const runArgs = [
         'run', '-d',
         '--name', name,
@@ -407,18 +408,27 @@ export function createContainerManager({
         runArgs.push('-v', `${m.source}:${m.target}${m.readOnly ? ':ro' : ''}`);
       }
       for (const p of ports) runArgs.push('-p', p);
-      runArgs.push(image, ...args.map(String));
+      runArgs.push(resolvedImageId, ...args.map(String));
 
+      let stoppedExisting = false;
+      let renamedExisting = false;
       let containerId;
       try {
+        if (existing) {
+          if (existing.running) {
+            execEngineOrThrow(['stop', '-t', String(stopTimeoutSec), name], { timeoutMs: (stopTimeoutSec + 15) * 1000 });
+            stoppedExisting = true;
+          }
+          execEngineOrThrow(['rename', name, backupName], { timeoutMs: 15_000 });
+          renamedExisting = true;
+        }
         containerId = execEngineOrThrow(runArgs, { timeoutMs: 60_000 }).split(/\r?\n/u)[0].trim();
       } catch (err) {
-        if (backupName) {
-          // Best-effort rollback to previous container so service stays available.
+        if (existing) {
+          // Never force-delete `name` (another process may own it); only restore our backup container!
           try {
-            execEngine(['rm', '-f', name], { timeoutMs: 15_000 });
-            execEngine(['rename', backupName, name], { timeoutMs: 15_000 });
-            if (existing.running) execEngine(['start', name], { timeoutMs: 30_000 });
+            if (renamedExisting) execEngine(['rename', backupName, name], { timeoutMs: 15_000 });
+            if (stoppedExisting) execEngine(['start', name], { timeoutMs: 30_000 });
           } catch { /* Preserve original deployment error. */ }
         }
         throw err;
@@ -476,9 +486,12 @@ export function createContainerManager({
 
     // Bounded disk hygiene scoped strictly to Aperture-managed resources:
     // 1. Removes exited Aperture-managed containers.
-    // 2. Removes superseded unused `aperture.managed=true` tagged images (keeping active + newest `keepImagesPerService`).
-    // 3. Never runs unfiltered `image prune --all` (preserves all non-Aperture user images).
+    // 2. Removes superseded unused `aperture.managed=true` images (keeping active + newest `keepImagesPerService`).
+    // 3. Preserves retained rollback images (including untagged/dangling ones) and never touches unrelated user images.
     pruneUnused({ keepImagesPerService = 2 } = {}) {
+      if (!Number.isSafeInteger(keepImagesPerService) || keepImagesPerService < 1) {
+        throw new Error(`Invalid keepImagesPerService: expected positive integer, got ${keepImagesPerService}`);
+      }
       const cOut = execEngineOrThrow(['container', 'prune', '-f', '--filter', 'label=aperture.managed=true'], { timeoutMs: 30_000 });
       const activeContainers = this.listManaged();
       const inUseImageIds = new Set(activeContainers.map(c => c.imageId).filter(Boolean));
@@ -500,7 +513,7 @@ export function createContainerManager({
         }
         for (const group of byService.values()) {
           group.sort((a, b) => b.created - a.created);
-          const keepIds = new Set(group.slice(0, Math.max(1, keepImagesPerService)).map(g => g.id));
+          const keepIds = new Set(group.slice(0, keepImagesPerService).map(g => g.id));
           for (const g of group) {
             if (keepIds.has(g.id) || inUseImageIds.has(g.id) || g.names.some(n => inUseImageRefs.has(n))) continue;
             const r = execEngine(['rmi', g.id], { timeoutMs: 30_000 });
@@ -508,8 +521,7 @@ export function createContainerManager({
           }
         }
       }
-      const iOut = execEngineOrThrow(['image', 'prune', '-f', '--filter', 'label=aperture.managed=true'], { timeoutMs: 60_000 });
-      return { event: 'pruned', containersOutput: cOut, imagesOutput: iOut, removedImages };
+      return { event: 'pruned', containersOutput: cOut, removedImages };
     },
   };
 }

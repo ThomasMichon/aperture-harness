@@ -14,6 +14,7 @@ Push every PR toward **simplicity, directness, and minimal state**:
 - **Reject bureaucratic machinery:** Flag and push back on qualification receipts, provenance chains, custody ledgers, capability-negotiation matrices, lock-supervision wrappers, or layered preflight verifiers where a simple atomic write, Ed25519/SHA-256 verification, or idempotent operation suffices.
 - **Keep dependencies and footprint lean:** Prefer zero external runtime dependencies (or locked prebuilt wheels/tarballs when genuinely required), inspectable source, and small single-purpose modules. Avoid speculative abstractions with a single caller.
 - **Prefer removing fragile state over guarding it:** If an edge case exists because two components duplicate state or hold static ports, push to eliminate the duplication rather than adding repair/reconciliation layers.
+- **Stay proportional (avoid over-defensiveness):** Flag concrete bugs, data loss, security flaws, or invariant violations — do not demand speculative multi-actor locking, redundant fallback layers, or ceremony beyond the component's real operational scope.
 
 ## 3. Enforce repeat-safe message protocols & CLIs
 

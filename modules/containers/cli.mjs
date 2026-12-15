@@ -30,7 +30,9 @@ export async function main(argv) {
   const [command] = positional;
   const defaultProvider = defaultProviderForPlatform(process.platform);
   const provider = typeof flags.provider === 'string' ? flags.provider : defaultProvider;
-  const machineName = typeof flags.machine === 'string' ? flags.machine : (typeof flags.connection === 'string' ? flags.connection : null);
+  const machineName = typeof flags.machine === 'string'
+    ? flags.machine
+    : (typeof flags.connection === 'string' ? flags.connection : undefined);
   const mgr = createContainerManager({
     podmanPath: typeof flags.podman === 'string' ? flags.podman : null,
     preferredProvider: provider,
