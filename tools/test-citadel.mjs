@@ -224,31 +224,31 @@ try {
     await hub.close();
   }
 
-  // 8. Opportunistic Switchframe suite driver discovery + live cutover & config watch!
+  // 8. Opportunistic Switchframe suite driver discovery (`suite-v1` `v/<slotId>` layout) + live cutover & config watch!
   const fakeSfDir = join(workDir, 'sf');
   const fakeHarnessRoot = join(workDir, 'citadel-harness');
-  const slot1 = join(fakeHarnessRoot, 'slots', 'slot-1');
-  const slot2 = join(fakeHarnessRoot, 'slots', 'slot-2');
-  mkdirSync(join(slot1, 'suite'), { recursive: true });
-  mkdirSync(join(slot2, 'suite'), { recursive: true });
+  const slot1 = join(fakeHarnessRoot, 'v', 'slot-1');
+  const slot2 = join(fakeHarnessRoot, 'v', 'slot-2');
+  mkdirSync(slot1, { recursive: true });
+  mkdirSync(slot2, { recursive: true });
   mkdirSync(fakeSfDir, { recursive: true });
-  writeFileSync(join(slot1, 'suite', 'citadel-drivers.json'), JSON.stringify({
+  writeFileSync(join(slot1, 'citadel-drivers.json'), JSON.stringify({
     schemaVersion: 1,
     drivers: { cde: { binCommand: 'citadel', prefixArgs: ['driver'] } },
   }));
-  writeFileSync(join(slot2, 'suite', 'citadel-drivers.json'), JSON.stringify({
+  writeFileSync(join(slot2, 'citadel-drivers.json'), JSON.stringify({
     schemaVersion: 1,
     drivers: { cde: { binCommand: 'citadel', prefixArgs: ['driver', '--v2'] } },
   }));
-  writeFileSync(join(fakeHarnessRoot, 'current.json'), JSON.stringify({ generation: 1, slotDir: slot1 }));
+  writeFileSync(join(fakeHarnessRoot, 'current.json'), JSON.stringify({ format: 'suite-v1', slotLayout: 'v', generation: 1, slotId: 'slot-1' }));
   const sfCfg = join(fakeSfDir, 'config.json');
-  writeFileSync(sfCfg, JSON.stringify({ suites: [{ suiteId: 'citadel-harness', rootDir: fakeHarnessRoot }] }));
+  writeFileSync(sfCfg, JSON.stringify({ suites: { 'citadel-harness': { mode: 'git-main', rootDir: fakeHarnessRoot } } }));
 
   const d1 = discoverSwitchframeSuiteDrivers({ switchframeConfigPath: sfCfg });
   assert.ok(d1.cde && d1.cde.sourceSuite === 'citadel-harness');
   assert.deepEqual(d1.cde.prefixArgs, ['driver']);
   // Simulate Switchframe cutover of consuming harness -> next tool call picks up slot-2 immediately!
-  writeFileSync(join(fakeHarnessRoot, 'current.json'), JSON.stringify({ generation: 2, slotDir: slot2 }));
+  writeFileSync(join(fakeHarnessRoot, 'current.json'), JSON.stringify({ format: 'suite-v1', slotLayout: 'v', generation: 2, slotId: 'slot-2' }));
   const d2 = discoverSwitchframeSuiteDrivers({ switchframeConfigPath: sfCfg });
   assert.deepEqual(d2.cde.prefixArgs, ['driver', '--v2']);
 
