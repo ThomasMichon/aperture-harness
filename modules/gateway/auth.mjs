@@ -110,6 +110,39 @@ export function createJwtVerifier({
   };
 }
 
+// Pluggable Authelia verifier hook.
+// When a static OIDC signing key (`publicKeyPem`) is supplied, delegates immediately to `createJwtVerifier`
+// with Authelia defaults (`rolesClaim: 'groups'`). Live JWKS discovery / forward-auth introspection
+// remains an explicit stub so fleet configs can declare `scheme: "authelia"` cleanly today.
+export function createAutheliaVerifier({
+  issuer,
+  audience,
+  jwksUri = null,
+  publicKeyPem = null,
+  requiredGroup = null,
+  groupsClaim = 'groups',
+  subjectClaim = 'preferred_username',
+} = {}) {
+  if (typeof issuer !== 'string' || !issuer.startsWith('https://')) {
+    throw new Error('Authelia verifier requires an https:// issuer URL');
+  }
+  if (publicKeyPem) {
+    return createJwtVerifier({
+      publicKeyPem,
+      issuer,
+      audience,
+      requiredRole: requiredGroup,
+      rolesClaim: groupsClaim,
+      subjectClaim,
+    });
+  }
+  return async () => ({
+    ok: false,
+    code: 'authelia-jwks-stub',
+    message: `Authelia live JWKS verifier is a stub (issuer=${issuer}, jwksUri=${jwksUri || 'unset'}); supply publicKeyPem or complete JWKS wiring.`,
+  });
+}
+
 // --- Dual-tier Admin SSH Ed25519 Elevation Assertions ---
 // Private signing keys live under local OS Administrator ACLs on the operator's workstation;
 // Gateway never possesses admin private keys. Target hosts independently verify each grant.

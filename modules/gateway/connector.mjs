@@ -30,8 +30,10 @@ export function createGatewayConnector({
   instanceId = randomUUID(),
   endpoints = [],
   openCarrier = null,
-  auth,
+  auth = null,
+  getAuth = null,
   pipePath = null,
+  helloTimeoutMs = 45_000,
   pingIntervalMs = 25_000,
   minReconnectMs = 500,
   maxReconnectMs = 30_000,
@@ -45,6 +47,7 @@ export function createGatewayConnector({
   let principal = null;
   let connectionId = null;
   let activeEndpoint = null;
+  let lastError = null;
   const oddIdState = { next: 1 };
   let reconnectAttempt = 0;
   let reconnectTimer = null;
@@ -204,6 +207,19 @@ export function createGatewayConnector({
 
   async function connectOnce() {
     if (closed) return;
+    // Acquire credentials on-demand per connection attempt (never frozen as startup constants).
+    let resolvedAuth;
+    try {
+      const provider = typeof getAuth === 'function' ? getAuth : (typeof auth === 'function' ? auth : null);
+      resolvedAuth = provider ? await provider() : auth;
+      if (!resolvedAuth || typeof resolvedAuth !== 'object') {
+        throw new Error('Auth provider returned no credentials');
+      }
+    } catch (err) {
+      lastError = err.message;
+      throw err;
+    }
+
     const c = openCarrier
       ? await openCarrier()
       : await openOrderedWebSocketCarrier(endpoints);
@@ -221,7 +237,7 @@ export function createGatewayConnector({
       const helloTimer = setTimeout(() => {
         c.close();
         finish(false, new Error('Gateway hello timeout'));
-      }, 10_000);
+      }, helloTimeoutMs);
       helloTimer.unref();
 
       c.onFrame(rawBuf => {
@@ -233,6 +249,7 @@ export function createGatewayConnector({
           const msg = frame.message;
           if (msg.op === 'hello-ok') {
             connected = true;
+            lastError = null;
             principal = msg.principal;
             connectionId = msg.connectionId;
             reconnectAttempt = 0;
@@ -331,7 +348,7 @@ export function createGatewayConnector({
         protocols: [PROTOCOL_V1],
         machineId,
         instanceId,
-        auth,
+        auth: resolvedAuth,
       }));
     });
 
@@ -339,6 +356,7 @@ export function createGatewayConnector({
       await helloDone;
       await registerAllLocalProviders();
     } catch (err) {
+      lastError = err.message;
       c.close();
       handleCarrierClosed(c);
       throw err;
@@ -484,6 +502,7 @@ export function createGatewayConnector({
 
   const api = {
     get connected() { return connected; },
+    get lastError() { return lastError; },
     get principal() { return principal; },
     get endpoint() { return activeEndpoint; },
     get pipePath() { return pipePath; },

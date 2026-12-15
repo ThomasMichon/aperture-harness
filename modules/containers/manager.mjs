@@ -15,7 +15,7 @@ const SAFE_IMAGE_RE = /^[a-z0-9][a-z0-9._/:@-]{0,255}$/iu;
 const SAFE_PORT_RE = /^(?:(?:127\.0\.0\.1|::1):)?[0-9]{1,5}:[0-9]{1,5}(?:\/(?:tcp|udp))?$/u;
 const SAFE_OS_ENV = [
   'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'LOCALAPPDATA', 'APPDATA', 'USERPROFILE',
-  'ProgramFiles', 'ProgramFiles(x86)', 'ProgramW6432', 'TEMP', 'TMP',
+  'ProgramFiles', 'ProgramFiles(x86)', 'ProgramW6432', 'ProgramData', 'SystemDrive', 'TEMP', 'TMP',
   'USERNAME', 'USERDOMAIN', 'COMPUTERNAME', 'HOME', 'XDG_RUNTIME_DIR', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME',
 ];
 
@@ -129,15 +129,46 @@ export function findPodmanExecutable() {
   return findOnPath(['podman']);
 }
 
-export function createDefaultRunner({ podmanPath = null, provider = null } = {}) {
+export function findDockerExecutable() {
+  if (process.platform === 'win32') {
+    return findOnPath(['docker.exe']);
+  }
+  for (const c of ['/usr/bin/docker', '/usr/local/bin/docker']) {
+    if (existsSync(c)) return c;
+  }
+  return findOnPath(['docker']);
+}
+
+export function findOciExecutable({ engine = 'auto', platform = process.platform } = {}) {
+  if (engine === 'podman') {
+    const p = findPodmanExecutable();
+    return p ? { engine: 'podman', path: p } : null;
+  }
+  if (engine === 'docker') {
+    const d = findDockerExecutable();
+    return d ? { engine: 'docker', path: d } : null;
+  }
+  const p = findPodmanExecutable();
+  if (p) return { engine: 'podman', path: p };
+  if (platform === 'linux') {
+    const d = findDockerExecutable();
+    if (d) return { engine: 'docker', path: d };
+  }
+  return null;
+}
+
+export function createDefaultRunner({ podmanPath = null, provider = null, engine = 'auto' } = {}) {
   return (args, { timeoutMs = 120_000, providerOverride = null } = {}) => {
-    const exe = podmanPath || findPodmanExecutable();
-    if (!exe) {
-      throw new Error('Podman executable not found (Windows: winget install --id RedHat.Podman -e; Linux: install podman)');
+    const resolved = podmanPath
+      ? { engine: /docker(?:\.exe)?$/iu.test(podmanPath) ? 'docker' : 'podman', path: podmanPath }
+      : findOciExecutable({ engine });
+    if (!resolved) {
+      throw new Error('Podman executable not found (Windows: winget install --id RedHat.Podman -e; Linux: install podman or docker)');
     }
+    const exe = resolved.path;
     const extraEnv = {};
     const effectiveProvider = providerOverride || provider;
-    if (effectiveProvider && process.platform !== 'linux') {
+    if (resolved.engine === 'podman' && effectiveProvider && process.platform !== 'linux') {
       extraEnv.CONTAINERS_MACHINE_PROVIDER = effectiveProvider;
     }
     const r = spawnSync(exe, args, {
@@ -153,6 +184,31 @@ export function createDefaultRunner({ podmanPath = null, provider = null } = {})
   };
 }
 
+function parseJsonRows(raw) {
+  if (!raw || !raw.trim()) return [];
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('[')) {
+    const arr = JSON.parse(trimmed);
+    return Array.isArray(arr) ? arr : [];
+  }
+  // Docker CLI `--format json` emits one JSON object per line (NDJSON).
+  return trimmed.split(/\r?\n/u).map(l => l.trim()).filter(Boolean).map(l => JSON.parse(l));
+}
+
+function parseLabels(rawLabels) {
+  if (!rawLabels) return {};
+  if (typeof rawLabels === 'object' && !Array.isArray(rawLabels)) return rawLabels;
+  if (typeof rawLabels === 'string') {
+    const out = {};
+    for (const part of rawLabels.split(',')) {
+      const idx = part.indexOf('=');
+      if (idx > 0) out[part.slice(0, idx).trim()] = part.slice(idx + 1).trim();
+    }
+    return out;
+  }
+  return {};
+}
+
 function isMissingObjectError(stderr, stdout) {
   return /(?:no such (?:container|object|image)|unable to find|not found|image not known)/iu.test(`${stderr}\n${stdout}`);
 }
@@ -160,12 +216,13 @@ function isMissingObjectError(stderr, stdout) {
 export function createContainerManager({
   runner = null,
   podmanPath = null,
+  engine = 'auto',
   platform = process.platform,
   preferredProvider = undefined,
   machineName = undefined,
 } = {}) {
   const effectiveProvider = preferredProvider !== undefined ? preferredProvider : defaultProviderForPlatform(platform);
-  const exec = runner || createDefaultRunner({ podmanPath, provider: effectiveProvider });
+  const exec = runner || createDefaultRunner({ podmanPath, provider: effectiveProvider, engine });
   const defaultMachine = platform === 'linux' ? null : 'aperture-vm';
   const resolvedMachine = machineName !== undefined ? machineName : defaultMachine;
   let activeConnection = resolvedMachine ? assertContainerName(resolvedMachine) : null;
@@ -458,17 +515,20 @@ export function createContainerManager({
     listManaged() {
       const raw = execEngineOrThrow(['ps', '-a', '--filter', 'label=aperture.managed=true', '--format', 'json'], { timeoutMs: 15_000 });
       if (!raw) return [];
-      const rows = JSON.parse(raw);
-      return (Array.isArray(rows) ? rows : []).map(r => ({
-        id: r.Id || null,
-        name: Array.isArray(r.Names) ? r.Names[0] : (r.Names || null),
-        image: r.Image || null,
-        imageId: r.ImageID || null,
-        state: r.State || null,
-        status: r.Status || null,
-        configHash: r.Labels?.['aperture.configHash'] || null,
-        dedupeKey: r.Labels?.['aperture.dedupeKey'] || null,
-      }));
+      const rows = parseJsonRows(raw);
+      return rows.map(r => {
+        const labels = parseLabels(r.Labels);
+        return {
+          id: r.Id || r.ID || null,
+          name: Array.isArray(r.Names) ? r.Names[0] : (r.Names || null),
+          image: r.Image || null,
+          imageId: r.ImageID || null,
+          state: r.State || null,
+          status: r.Status || null,
+          configHash: labels['aperture.configHash'] || null,
+          dedupeKey: labels['aperture.dedupeKey'] || null,
+        };
+      });
     },
 
     stopService({ name, stopTimeoutSec = 10 }) {
@@ -507,16 +567,20 @@ export function createContainerManager({
       const removedImages = [];
       const imgListRaw = execEngineOrThrow(['images', '--filter', 'label=aperture.managed=true', '--format', 'json'], { timeoutMs: 15_000 });
       if (imgListRaw) {
-        const imgs = JSON.parse(imgListRaw);
+        const imgs = parseJsonRows(imgListRaw);
         const byService = new Map();
-        for (const img of (Array.isArray(imgs) ? imgs : [])) {
-          const svc = img.Labels?.['aperture.service'] || '_default';
+        for (const img of imgs) {
+          const labels = parseLabels(img.Labels);
+          const svc = labels['aperture.service'] || '_default';
           if (!byService.has(svc)) byService.set(svc, []);
-          byService.get(svc).push({
-            id: img.Id,
-            names: Array.isArray(img.Names) ? img.Names : [],
-            created: Number(img.Created || 0),
-          });
+          const id = img.Id || img.ID;
+          const names = Array.isArray(img.Names)
+            ? img.Names
+            : (img.Repository && img.Tag ? [`${img.Repository}:${img.Tag}`] : []);
+          const created = typeof img.Created === 'number'
+            ? img.Created
+            : (img.CreatedAt ? Date.parse(img.CreatedAt) || 0 : Number(img.Created || 0));
+          byService.get(svc).push({ id, names, created });
         }
         for (const group of byService.values()) {
           group.sort((a, b) => b.created - a.created);
