@@ -1,0 +1,149 @@
+import { spawn } from 'node:child_process';
+import { createLengthPrefixedParser, packLengthPrefixed } from './protocol.mjs';
+
+// Pluggable outbound carriers for Aperture Gateway connectors.
+// Every carrier exposes the exact same minimal event interface:
+//   { send(frameBuf), close(), onFrame(fn), onClose(fn), onError(fn), ready: Promise<void> }
+//
+// Supported built-in carriers:
+// - `direct-ws`: WebSocket (wss:// or ws://) over direct internal DNS or HTTPS tunnel (e.g. Cloudflare Tunnel)
+// - `fallback-ws`: tries ordered list of URLs (e.g., direct internal LAN DNS first, then external tunnel URL)
+// - `stdio-cmd`: runs an external tunnel command (configured by host/companion suite) speaking length-prefixed frames
+
+export function openWebSocketCarrier(url, { headers = {}, connectTimeoutMs = 10_000 } = {}) {
+  const frameListeners = [];
+  const closeListeners = [];
+  const errorListeners = [];
+  let ws;
+  let closed = false;
+
+  const ready = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      try { ws?.close(); } catch {}
+      reject(new Error(`WebSocket carrier connect timeout (${connectTimeoutMs}ms): ${url}`));
+    }, connectTimeoutMs);
+    timer.unref();
+
+    ws = new WebSocket(url, { headers });
+    ws.binaryType = 'arraybuffer';
+
+    ws.addEventListener('open', () => {
+      clearTimeout(timer);
+      resolve();
+    });
+    ws.addEventListener('message', ev => {
+      const buf = Buffer.from(ev.data instanceof ArrayBuffer ? new Uint8Array(ev.data) : ev.data);
+      for (const fn of frameListeners) fn(buf);
+    });
+    ws.addEventListener('close', () => {
+      clearTimeout(timer);
+      if (closed) return;
+      closed = true;
+      for (const fn of closeListeners) fn();
+    });
+    ws.addEventListener('error', ev => {
+      clearTimeout(timer);
+      const err = new Error(ev?.message || `WebSocket carrier error for ${url}`);
+      reject(err);
+      for (const fn of errorListeners) fn(err);
+    });
+  });
+
+  return {
+    url,
+    ready,
+    send(frameBuf) {
+      if (closed || ws.readyState !== WebSocket.OPEN) throw new Error('WebSocket carrier not open');
+      ws.send(frameBuf);
+    },
+    close() {
+      if (closed) return;
+      closed = true;
+      try { ws.close(); } catch {}
+    },
+    onFrame(fn) { frameListeners.push(fn); },
+    onClose(fn) { closeListeners.push(fn); },
+    onError(fn) { errorListeners.push(fn); },
+  };
+}
+
+// Tries each configured endpoint in order (e.g. direct internal DNS first, then external HTTPS tunnel).
+export async function openOrderedWebSocketCarrier(urls, opts = {}) {
+  const list = Array.isArray(urls) ? urls : [urls];
+  const errors = [];
+  for (const url of list) {
+    const carrier = openWebSocketCarrier(url, opts);
+    try {
+      await carrier.ready;
+      return carrier;
+    } catch (err) {
+      carrier.close();
+      errors.push(`${url}: ${err.message}`);
+    }
+  }
+  throw new Error(`All Gateway endpoints unreachable: ${errors.join('; ')}`);
+}
+
+// External stdio tunnel carrier (for custom tunnel bridges supplied by external suites).
+export function openStdioCommandCarrier(command, args = [], { env = undefined, cwd = undefined, onStderr = null } = {}) {
+  const frameListeners = [];
+  const closeListeners = [];
+  const errorListeners = [];
+  let closed = false;
+
+  const child = spawn(command, args, {
+    cwd,
+    env,
+    windowsHide: true,
+    shell: false,
+    stdio: ['pipe', 'pipe', onStderr ? 'pipe' : 'ignore'],
+  });
+  const emitCloseOnce = () => {
+    if (closed) return;
+    closed = true;
+    for (const fn of closeListeners) fn();
+  };
+  const parser = createLengthPrefixedParser(frame => {
+    for (const fn of frameListeners) fn(frame);
+  });
+
+  if (child.stderr && onStderr) {
+    child.stderr.on('data', chunk => { try { onStderr(chunk); } catch {} });
+  }
+  child.stdin.on('error', err => {
+    for (const fn of errorListeners) fn(err);
+    emitCloseOnce();
+  });
+  child.stdout.on('data', chunk => {
+    try { parser(chunk); }
+    catch (err) { for (const fn of errorListeners) fn(err); child.kill(); emitCloseOnce(); }
+  });
+
+  const ready = new Promise((resolve, reject) => {
+    child.once('spawn', () => resolve());
+    child.once('error', err => {
+      reject(err);
+      for (const fn of errorListeners) fn(err);
+      emitCloseOnce();
+    });
+  });
+  child.on('close', () => emitCloseOnce());
+
+  return {
+    url: `stdio://${command}`,
+    ready,
+    send(frameBuf) {
+      if (closed || !child.stdin.writable) throw new Error('Stdio carrier not open');
+      child.stdin.write(packLengthPrefixed(frameBuf));
+    },
+    close() {
+      if (closed) return;
+      closed = true;
+      try { child.stdin.end(); } catch {}
+      try { child.kill(); } catch {}
+    },
+    onFrame(fn) { frameListeners.push(fn); },
+    onClose(fn) { closeListeners.push(fn); },
+    onError(fn) { errorListeners.push(fn); },
+  };
+}

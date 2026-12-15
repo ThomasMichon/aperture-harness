@@ -1,0 +1,29 @@
+name: Validate
+
+on:
+  pull_request:
+    branches: [dev, main]
+  push:
+    branches: [dev, main]
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Public hygiene lint
+        run: node tools/hygiene-lint.mjs
+      - name: Gateway protocol, dual-tier SSH & audit regression tests
+        run: node tools/test-gateway.mjs
+      - name: Parallel SSH config, multi-harness conflict & UAC broker tests
+        run: node tools/test-ssh-and-broker.mjs

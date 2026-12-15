@@ -1,0 +1,441 @@
+import assert from 'node:assert/strict';
+import { generateKeyPairSync, sign as cryptoSign } from 'node:crypto';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer as createTcpServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
+import { setTimeout as sleep } from 'node:timers/promises';
+import {
+  canonicalJson, createAdminGrantVerifier, createJwtVerifier,
+  createStaticTokenVerifier, generateAdminKeyPair, signAdminGrant,
+} from '../modules/gateway/auth.mjs';
+import { parseArgs, watchSwitchframeGeneration } from '../modules/gateway/cli.mjs';
+import { createGatewayConnector, defaultConnectorPipe } from '../modules/gateway/connector.mjs';
+import {
+  createLengthPrefixedParser, encodeControl, encodeData, packLengthPrefixed,
+} from '../modules/gateway/protocol.mjs';
+import { createGatewayHub } from '../modules/gateway/server.mjs';
+import { openPipeStream, registerDualTierSshProviders, sendLocalGatewayIpc } from '../modules/gateway/ssh-bridge.mjs';
+
+function makeSignedJwt(privateKeyObj, claims, alg = 'EdDSA') {
+  const header = Buffer.from(JSON.stringify({ alg, typ: 'JWT' })).toString('base64url');
+  const payload = Buffer.from(JSON.stringify(claims)).toString('base64url');
+  const input = Buffer.from(`${header}.${payload}`, 'utf8');
+  const sig = cryptoSign(alg === 'RS256' ? 'sha256' : null, input, privateKeyObj).toString('base64url');
+  return `${header}.${payload}.${sig}`;
+}
+
+function collectOnce(stream, expectedLen) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    const t = setTimeout(() => reject(new Error('Timed out reading stream')), 5000);
+    stream.onData(buf => {
+      chunks.push(buf);
+      total += buf.length;
+      if (total >= expectedLen) { clearTimeout(t); resolve(Buffer.concat(chunks)); }
+    });
+    stream.onClose(() => { clearTimeout(t); resolve(Buffer.concat(chunks)); });
+  });
+}
+
+async function runTests() {
+  // 1. Verify pluggable JWT OIDC verifier (valid, expired, wrong role, bad signature)
+  const oidcPair = generateKeyPairSync('ed25519');
+  const jwtVerifier = createJwtVerifier({
+    publicKeyPem: oidcPair.publicKey.export({ type: 'spki', format: 'pem' }).toString(),
+    issuer: 'https://auth.example.org',
+    audience: 'aperture-gateway',
+    requiredRole: 'gateway-client',
+  });
+  const nowSec = Math.floor(Date.now() / 1000);
+  const goodJwt = makeSignedJwt(oidcPair.privateKey, {
+    iss: 'https://auth.example.org',
+    aud: 'aperture-gateway',
+    sub: 'op@example.org',
+    roles: ['gateway-client'],
+    exp: nowSec + 300,
+  });
+  assert.equal((await jwtVerifier({ auth: { scheme: 'jwt', token: goodJwt } })).ok, true);
+  const missingRoleJwt = makeSignedJwt(oidcPair.privateKey, {
+    iss: 'https://auth.example.org',
+    aud: 'aperture-gateway',
+    sub: 'op@example.org',
+    roles: ['viewer'],
+    exp: nowSec + 300,
+  });
+  assert.equal((await jwtVerifier({ auth: { scheme: 'jwt', token: missingRoleJwt } })).code, 'jwt-role-missing');
+  const expiredJwt = makeSignedJwt(oidcPair.privateKey, {
+    iss: 'https://auth.example.org',
+    aud: 'aperture-gateway',
+    sub: 'op@example.org',
+    roles: ['gateway-client'],
+    exp: nowSec - 120,
+  });
+  assert.equal((await jwtVerifier({ auth: { scheme: 'jwt', token: expiredJwt } })).code, 'jwt-expired');
+
+  // 2. Boot Aperture Gateway Hub (container-ready RFC 6455 WebSocket + stdio server)
+  const verifyToken = createStaticTokenVerifier({
+    'tok-hub-master': { principal: 'operator@example.org', roles: ['gateway-client'] },
+    'tok-edge-a': { principal: 'operator@example.org', roles: ['gateway-client'] },
+    'tok-edge-b': { principal: 'operator@example.org', roles: ['gateway-client'] },
+    'tok-other-user': { principal: 'other@example.org', roles: ['gateway-client'] },
+  });
+  const hub = createGatewayHub({ verifyAuth: verifyToken });
+  const addr = await hub.listen(0, '127.0.0.1');
+  const wsUrl = `ws://127.0.0.1:${addr.port}/gw`;
+
+  // Mock local TCP SSH backends on target machine B (user tier vs admin tier)
+  const userSshBackend = createTcpServer(sock => {
+    sock.on('data', d => sock.write(Buffer.concat([Buffer.from('USER-SSH:'), d])));
+  });
+  const adminSshBackend = createTcpServer(sock => {
+    sock.on('data', d => sock.write(Buffer.concat([Buffer.from('ADMIN-SSH:'), d])));
+  });
+  await new Promise(r => userSshBackend.listen(0, '127.0.0.1', r));
+  await new Promise(r => adminSshBackend.listen(0, '127.0.0.1', r));
+
+  const adminKeys = generateAdminKeyPair();
+  const pipeA = defaultConnectorPipe(`test-edge-a-${Date.now()}`);
+
+  // Authoritative service host (master) + Edge A (client with local Named Pipe) + Edge B (target with dual-tier SSH)
+  const masterConn = createGatewayConnector({
+    machineId: 'master-01',
+    endpoints: [wsUrl],
+    auth: { scheme: 'bearer', token: 'tok-hub-master' },
+  });
+  // Test ordered endpoint fallback: first URL is unreachable, second is live!
+  const edgeAConn = createGatewayConnector({
+    machineId: 'workstation-a',
+    endpoints: ['ws://127.0.0.1:1/gw', wsUrl],
+    auth: { scheme: 'bearer', token: 'tok-edge-a' },
+    pipePath: pipeA,
+  });
+  const edgeBConn = createGatewayConnector({
+    machineId: 'workstation-b',
+    endpoints: [wsUrl],
+    auth: { scheme: 'bearer', token: 'tok-edge-b' },
+  });
+
+  try {
+    await masterConn.start();
+    await edgeAConn.start();
+    await edgeBConn.start();
+    assert.equal(edgeAConn.endpoint, wsUrl, 'Expected ordered fallback to reach secondary endpoint');
+
+    // 3. Uniform provider broadcast: authority on master-01 vs proxy on workstation-b
+    await masterConn.registerProvider({
+      service: 'chamber-roster',
+      role: 'authority',
+      generation: 1,
+      onStream(stream) {
+        stream.onData(d => { stream.write(Buffer.concat([Buffer.from('AUTH-GEN1:'), d])); });
+        return { ok: true };
+      },
+    });
+    await edgeBConn.registerProvider({
+      service: 'chamber-roster',
+      role: 'proxy',
+      generation: 1,
+      onStream(stream) {
+        stream.onData(d => { stream.write(Buffer.concat([Buffer.from('PROXY:'), d])); });
+        return { ok: true };
+      },
+    });
+
+    // Consumer opening without role automatically gets authority!
+    const openGen1 = await edgeAConn.openStream({ service: 'chamber-roster' });
+    assert.equal(openGen1.meta.providerRole, 'authority');
+    assert.equal(openGen1.meta.providerGeneration, 1);
+
+    // 4. Zero-downtime generation handover: register Gen 2 while Gen 1 stream is STILL OPEN!
+    await masterConn.registerProvider({
+      service: 'chamber-roster',
+      role: 'authority',
+      generation: 2,
+      onStream(stream) {
+        stream.onData(d => { stream.write(Buffer.concat([Buffer.from('AUTH-GEN2:'), d])); });
+        return { ok: true };
+      },
+    });
+    const openGen2 = await edgeAConn.openStream({ service: 'chamber-roster' });
+    assert.equal(openGen2.meta.providerGeneration, 2, 'New stream must immediately route to Gen 2');
+
+    // Verify existing Gen 1 stream STILL drains on Gen 1 while Gen 2 serves new work!
+    const p1 = collectOnce(openGen1.stream, 'AUTH-GEN1:old-req'.length);
+    openGen1.stream.write('old-req');
+    assert.equal((await p1).toString('utf8'), 'AUTH-GEN1:old-req');
+    openGen1.stream.end();
+
+    const p2 = collectOnce(openGen2.stream, 'AUTH-GEN2:new-req'.length);
+    openGen2.stream.write('new-req');
+    assert.equal((await p2).toString('utf8'), 'AUTH-GEN2:new-req');
+    openGen2.stream.end();
+
+    // 5. Dual-tier SSH on workstation-b (user-interactive vs Ed25519 admin-grant-gated)
+    await registerDualTierSshProviders(edgeBConn, {
+      machineId: 'workstation-b',
+      generation: 1,
+      userTarget: { port: userSshBackend.address().port },
+      adminTarget: { port: adminSshBackend.address().port },
+      trustedAdminKeys: { 'op-admin-key': adminKeys.publicKeyPem },
+    });
+
+    // 5a. Local Named Pipe discovery & status (zero static localhost ports!)
+    const ipcStatus = await sendLocalGatewayIpc(pipeA, { cmd: 'status' });
+    assert.equal(ipcStatus.ok, true);
+    assert.equal(ipcStatus.connected, true);
+    const disc = await sendLocalGatewayIpc(pipeA, { cmd: 'discover', filter: { service: 'ssh', machineId: 'workstation-b' } });
+    assert.equal(disc.ok, true);
+    assert.equal(disc.providers.length, 2, 'Expected both user and admin SSH providers');
+
+    // 5b. User-tier SSH over Named Pipe succeeds with no admin grant
+    const userPipe = await openPipeStream(pipeA, { service: 'ssh', role: 'user', machineId: 'workstation-b' });
+    const userEcho = await new Promise(resolve => {
+      userPipe.socket.once('data', d => resolve(d.toString('utf8')));
+      userPipe.socket.write('hello-user');
+    });
+    assert.equal(userEcho, 'USER-SSH:hello-user');
+    userPipe.socket.end();
+
+    // 5c. Admin-tier SSH REJECTS missing grant
+    await assert.rejects(
+      () => openPipeStream(pipeA, { service: 'ssh', role: 'admin', machineId: 'workstation-b' }),
+      /grant-missing/u,
+    );
+
+    // 5d. Admin-tier SSH REJECTS wrong target machine grant
+    const wrongTargetGrant = signAdminGrant({
+      privateKeyPem: adminKeys.privateKeyPem,
+      keyId: 'op-admin-key',
+      principal: 'operator@example.org',
+      targetMachine: 'workstation-c',
+      scope: 'single',
+      ttlSec: 120,
+    });
+    await assert.rejects(
+      () => openPipeStream(pipeA, { service: 'ssh', role: 'admin', machineId: 'workstation-b', grant: wrongTargetGrant }),
+      /grant-target-mismatch/u,
+    );
+
+    // 5e. Admin-tier SSH ACCEPTS valid single-use Ed25519 grant once, then REJECTS replay!
+    const singleGrant = signAdminGrant({
+      privateKeyPem: adminKeys.privateKeyPem,
+      keyId: 'op-admin-key',
+      principal: 'operator@example.org',
+      targetMachine: 'workstation-b',
+      scope: 'single',
+      ttlSec: 120,
+    });
+    const adminPipe = await openPipeStream(pipeA, { service: 'ssh', role: 'admin', machineId: 'workstation-b', grant: singleGrant });
+    const adminEcho = await new Promise(resolve => {
+      adminPipe.socket.once('data', d => resolve(d.toString('utf8')));
+      adminPipe.socket.write('hello-admin');
+    });
+    assert.equal(adminEcho, 'ADMIN-SSH:hello-admin');
+    adminPipe.socket.end();
+
+    await assert.rejects(
+      () => openPipeStream(pipeA, { service: 'ssh', role: 'admin', machineId: 'workstation-b', grant: singleGrant }),
+      /grant-replayed/u,
+    );
+
+    // 5f. Bounded session grant (`scope: "session"`) works across multiple admin hops without UAC fatigue!
+    const sessionGrant = signAdminGrant({
+      privateKeyPem: adminKeys.privateKeyPem,
+      keyId: 'op-admin-key',
+      principal: 'operator@example.org',
+      targetMachine: 'workstation-b',
+      scope: 'session',
+      ttlSec: 600,
+    });
+    for (const msg of ['task-1', 'task-2']) {
+      const sPipe = await openPipeStream(pipeA, { service: 'ssh', role: 'admin', machineId: 'workstation-b', grant: sessionGrant });
+      const out = await new Promise(resolve => {
+        sPipe.socket.once('data', d => resolve(d.toString('utf8')));
+        sPipe.socket.write(msg);
+      });
+      assert.equal(out, `ADMIN-SSH:${msg}`);
+      sPipe.socket.end();
+    }
+
+    // 6. Pluggable stdio carrier (simulating external Bastion/SSH/tunnel command)
+    const c2s = new PassThrough();
+    const s2c = new PassThrough();
+    hub.attachStdio(c2s, s2c);
+    const stdioConn = createGatewayConnector({
+      machineId: 'stdio-node',
+      auth: { scheme: 'bearer', token: 'tok-edge-a' },
+      openCarrier: async () => {
+        const frameL = [];
+        const closeL = [];
+        const parser = createLengthPrefixedParser(f => frameL.forEach(fn => fn(f)));
+        s2c.on('data', parser);
+        s2c.on('close', () => closeL.forEach(fn => fn()));
+        return {
+          url: 'stdio://mock-tunnel',
+          ready: Promise.resolve(),
+          send: buf => c2s.write(packLengthPrefixed(buf)),
+          close: () => { c2s.end(); s2c.end(); },
+          onFrame: fn => frameL.push(fn),
+          onClose: fn => closeL.push(fn),
+          onError: () => {},
+        };
+      },
+    });
+    await stdioConn.start();
+    const stdioDisc = await stdioConn.discover({ service: 'chamber-roster' });
+    assert.ok(stdioDisc.length >= 2, 'Stdio carrier must see full Hub service registry');
+    await stdioConn.close();
+
+    // 7. Reject unauthenticated client cleanly
+    const badConn = createGatewayConnector({
+      machineId: 'intruder',
+      endpoints: [wsUrl],
+      auth: { scheme: 'bearer', token: 'wrong-token' },
+    });
+    await assert.rejects(() => badConn.start(), /auth-invalid/u);
+    await badConn.close();
+
+    // 8. Regression: bidirectional streamId parity (nodeB handles inbound stream AND opens outbound stream simultaneously!)
+    const inboundHold = await edgeAConn.openStream({ service: 'ssh', role: 'user', machineId: 'workstation-b' });
+    const outboundFromB = await edgeBConn.openStream({ service: 'chamber-roster' });
+    const outBReply = collectOnce(outboundFromB.stream, 'AUTH-GEN2:from-b'.length);
+    outboundFromB.stream.write('from-b');
+    assert.equal((await outBReply).toString('utf8'), 'AUTH-GEN2:from-b');
+    const inAReply = collectOnce(inboundHold.stream, 'USER-SSH:still-alive'.length);
+    inboundHold.stream.write('still-alive');
+    assert.equal((await inAReply).toString('utf8'), 'USER-SSH:still-alive');
+    outboundFromB.stream.end();
+    inboundHold.stream.end();
+
+    // 9. Regression: consumer CANNOT spoof open-ok to bypass provider rejection and inject DATA!
+    let spoofReceivedData = false;
+    await edgeBConn.registerProvider({
+      service: 'strict-deny',
+      role: 'admin',
+      generation: 1,
+      async onStream(stream) {
+        stream.onData(() => { spoofReceivedData = true; });
+        await sleep(80);
+        return { ok: false, code: 'denied', message: 'nope' };
+      },
+    });
+    const rawWs = new WebSocket(wsUrl);
+    rawWs.binaryType = 'arraybuffer';
+    await new Promise(r => rawWs.addEventListener('open', r, { once: true }));
+    rawWs.send(encodeControl({ op: 'hello', protocols: ['aperture-gw/1'], machineId: 'spoof-client', auth: { scheme: 'bearer', token: 'tok-edge-a' } }));
+    await sleep(60);
+    rawWs.send(encodeControl({ op: 'open', streamId: 1, service: 'strict-deny', role: 'admin', machineId: 'workstation-b' }));
+    rawWs.send(encodeControl({ op: 'open-ok', streamId: 1 }));
+    rawWs.send(encodeData(1, Buffer.from('BYPASSED-DATA')));
+    await sleep(160);
+    rawWs.close();
+    assert.equal(spoofReceivedData, false, 'Consumer spoofed open-ok must never deliver DATA to provider');
+
+    // 10. Regression: immediate provider banner (pre-onData buffering) + >1 MiB chunked transfer!
+    const bannerSvc = createTcpServer(sock => { sock.write('SSH-2.0-APERTURE-BANNER\r\n'); });
+    await new Promise(r => bannerSvc.listen(0, '127.0.0.1', r));
+    await registerDualTierSshProviders(edgeBConn, {
+      machineId: 'workstation-b',
+      generation: 2,
+      userTarget: { port: bannerSvc.address().port },
+    });
+    const bannerStream = await edgeAConn.openStream({ service: 'ssh', role: 'user', machineId: 'workstation-b' });
+    await sleep(40); // Deliberately attach onData AFTER banner arrived!
+    const bannerGot = await collectOnce(bannerStream.stream, 'SSH-2.0-APERTURE-BANNER\r\n'.length);
+    assert.equal(bannerGot.toString('utf8'), 'SSH-2.0-APERTURE-BANNER\r\n', 'Pre-onData SSH banner must be buffered');
+    bannerStream.stream.end();
+    bannerSvc.close();
+
+    // >1 MiB payload auto-chunking over stream.write
+    await masterConn.registerProvider({
+      service: 'bulk-echo',
+      role: 'authority',
+      generation: 1,
+      onStream(stream) {
+        stream.onData(d => stream.write(d));
+        return { ok: true };
+      },
+    });
+    const bulkOpen = await edgeAConn.openStream({ service: 'bulk-echo' });
+    const bigBuf = Buffer.alloc(1_500_000, 0x61);
+    const bulkReply = collectOnce(bulkOpen.stream, bigBuf.length);
+    bulkOpen.stream.write(bigBuf);
+    assert.equal((await bulkReply).length, bigBuf.length, 'Expected >1 MiB chunked echo to succeed');
+    bulkOpen.stream.end();
+
+    // 11. Regression: canonicalJson undefined handling, inverted admin grant rejection, parseArgs --k=v,
+    // generation-scoped pipe non-collision, and Switchframe Gen N+1 watcher safety!
+    assert.equal(canonicalJson({ b: 2, a: 1, skip: undefined, arr: [1, undefined] }), '{"a":1,"arr":[1,null],"b":2}');
+    const vCheck = createAdminGrantVerifier({ trustedPublicKeys: { k1: adminKeys.publicKeyPem }, localMachineId: 'host-x' });
+    const nowIso = new Date(Date.now() + 20_000).toISOString();
+    const earlierIso = new Date(Date.now() + 5_000).toISOString();
+    const badWinPayload = { version: 1, kind: 'admin-ssh-grant', principal: 'op', targetMachine: 'host-x', scope: 'single', issuedAt: nowIso, expiresAt: earlierIso, nonce: '0123456789abcdef' };
+    const badWinSig = cryptoSign(null, Buffer.from(canonicalJson(badWinPayload), 'utf8'), adminKeys.privateKeyPem).toString('base64');
+    assert.equal(vCheck({ payload: badWinPayload, signatureB64: badWinSig, keyId: 'k1' }).code, 'grant-expired');
+
+    const parsed = parseArgs(['connect', '--config=/tmp/a.json', '--generation=3']);
+    assert.equal(parsed.flags.config, '/tmp/a.json');
+    assert.equal(parsed.flags.generation, '3');
+
+    assert.notEqual(defaultConnectorPipe('box-1', null, 1), defaultConnectorPipe('box-1', null, 2));
+
+    const tmpSelDir = mkdtempSync(join(tmpdir(), 'gw-sel-'));
+    try {
+      const selPath = join(tmpSelDir, 'current.json');
+      writeFileSync(selPath, JSON.stringify({ generation: 1 }));
+      let gen2Retired = false;
+      const w2 = watchSwitchframeGeneration(selPath, 2, () => { gen2Retired = true; }, { intervalMs: 30 });
+      await sleep(100);
+      assert.equal(gen2Retired, false, 'Gen 2 must NOT retire while selectionFile still reports Gen 1');
+      writeFileSync(selPath, JSON.stringify({ generation: 2 }));
+      await sleep(70);
+      assert.equal(gen2Retired, false, 'Gen 2 stays active when selectionFile moves to Gen 2');
+      writeFileSync(selPath, JSON.stringify({ generation: 3 }));
+      await sleep(100);
+      assert.equal(gen2Retired, true, 'Gen 2 must retire when selectionFile advances to Gen 3');
+      clearInterval(w2);
+    } finally {
+      rmSync(tmpSelDir, { recursive: true, force: true });
+    }
+
+    // 12. Regression: connector.close() sets connected=false and fires active stream onClose!
+    const closeCheckConn = createGatewayConnector({
+      machineId: 'close-check',
+      endpoints: [wsUrl],
+      auth: { scheme: 'bearer', token: 'tok-edge-a' },
+    });
+    await closeCheckConn.start();
+    const sClose = await closeCheckConn.openStream({ service: 'bulk-echo' });
+    let closedFired = false;
+    sClose.stream.onClose(() => { closedFired = true; });
+    await closeCheckConn.close();
+    assert.equal(closeCheckConn.connected, false);
+    assert.equal(closedFired, true);
+
+    console.log(JSON.stringify({
+      passed: true,
+      jwtAuthVerified: true,
+      orderedEndpointFallbackVerified: true,
+      authorityPreferenceVerified: true,
+      zeroDowntimeGenerationDrainVerified: true,
+      namedPipeZeroStaticPortsVerified: true,
+      dualTierSshAndEd25519GrantsVerified: true,
+      sessionGrantReuseVerified: true,
+      stdioCarrierVerified: true,
+      auditRegressionsVerified: true,
+    }));
+  } finally {
+    await edgeAConn.close();
+    await edgeBConn.close();
+    await masterConn.close();
+    await hub.close();
+    userSshBackend.close();
+    adminSshBackend.close();
+    await sleep(50);
+  }
+}
+
+await runTests();
