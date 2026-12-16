@@ -243,7 +243,7 @@ try {
     const echoCmd = join(workDir, 'echo-carrier.cmd');
     writeFileSync(
       echoCmd,
-      `@echo off\r\n"${process.execPath}" -e "const a=JSON.stringify(process.argv.slice(1)); const b=Buffer.from(a); const h=Buffer.alloc(4); h.writeUInt32BE(b.length,0); process.stdout.write(Buffer.concat([h,b])); process.stdin.pipe(process.stdout)" %*\r\n`,
+      `@echo off\r\n"${process.execPath}" -e "const a=JSON.stringify(process.argv.slice(1)); const b=Buffer.from(a); const h=Buffer.alloc(4); h.writeUInt32BE(b.length,0); process.stdout.write(Buffer.concat([h,b])); process.stdin.pipe(process.stdout)" -- %*\r\n`,
     );
     const cmdCarrier = openStdioCommandCarrier(echoCmd, ['--label', '', '--mode', 'stdio']);
     let echoTimer = null;
