@@ -106,7 +106,7 @@ export function openStdioCommandCarrier(command, args = [], { env = undefined, c
         throw new Error(`Unsafe argument for Windows batch carrier: "${a}"`);
       }
     }
-    const quoteCmd = s => (/\s/u.test(s) ? `"${s}"` : s);
+    const quoteCmd = s => (s === '' || /\s/u.test(s) ? `"${s}"` : s);
     spawnExe = process.env.ComSpec || 'cmd.exe';
     spawnArgs = ['/d', '/s', '/c', `"${[quoteCmd(command), ...spawnArgs.map(quoteCmd)].join(' ')}"`];
     spawnExtra = { windowsVerbatimArguments: true };
