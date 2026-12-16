@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createLengthPrefixedParser, packLengthPrefixed } from './protocol.mjs';
 
 // Pluggable outbound carriers for Aperture Gateway connectors.
@@ -120,6 +120,22 @@ export function openStdioCommandCarrier(command, args = [], { env = undefined, c
     stdio: ['pipe', 'pipe', onStderr ? 'pipe' : 'ignore'],
     ...spawnExtra,
   });
+  const terminateChild = () => {
+    try { child.stdin?.end(); } catch {}
+    try { child.stdin?.destroy(); } catch {}
+    try { child.stdout?.destroy(); } catch {}
+    if (isWinCmd && child.pid && child.exitCode === null) {
+      try {
+        spawnSync('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], {
+          windowsHide: true,
+          shell: false,
+          stdio: 'ignore',
+          timeout: 3000,
+        });
+      } catch {}
+    }
+    try { child.kill(); } catch {}
+  };
   const emitCloseOnce = () => {
     if (closed) return;
     closed = true;
@@ -134,11 +150,16 @@ export function openStdioCommandCarrier(command, args = [], { env = undefined, c
   }
   child.stdin.on('error', err => {
     for (const fn of errorListeners) fn(err);
+    terminateChild();
     emitCloseOnce();
   });
   child.stdout.on('data', chunk => {
     try { parser(chunk); }
-    catch (err) { for (const fn of errorListeners) fn(err); child.kill(); emitCloseOnce(); }
+    catch (err) {
+      for (const fn of errorListeners) fn(err);
+      terminateChild();
+      emitCloseOnce();
+    }
   });
 
   const ready = new Promise((resolve, reject) => {
@@ -159,10 +180,8 @@ export function openStdioCommandCarrier(command, args = [], { env = undefined, c
       child.stdin.write(packLengthPrefixed(frameBuf));
     },
     close() {
-      if (closed) return;
-      closed = true;
-      try { child.stdin.end(); } catch {}
-      try { child.kill(); } catch {}
+      terminateChild();
+      emitCloseOnce();
     },
     onFrame(fn) { frameListeners.push(fn); },
     onClose(fn) { closeListeners.push(fn); },
