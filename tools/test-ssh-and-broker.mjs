@@ -331,6 +331,17 @@ async function runTests() {
     assert.equal(cliNoAcl.status, 0, cliNoAcl.stderr);
     assert.equal(JSON.parse(cliNoAcl.stdout).acl.mode, 'unprivileged-dir');
 
+    // 7g. On Windows, emitted 60-aperture-gw-*.conf must strip OWNER RIGHTS (S-1-3-4) for strict OpenSSH!
+    if (process.platform === 'win32') {
+      const emittedConf = join(configD, '60-aperture-gw-work.conf');
+      assert.ok(existsSync(emittedConf));
+      const ic = spawnSync(join(process.env.SYSTEMROOT || 'C:\\Windows', 'System32', 'icacls.exe'), [emittedConf], {
+        windowsHide: true, shell: false, encoding: 'utf8', timeout: 10_000,
+      });
+      assert.equal(ic.status, 0);
+      assert.doesNotMatch(ic.stdout || '', /OWNER RIGHTS|S-1-3-4/iu, `Windows SSH config retained OWNER RIGHTS: ${ic.stdout}`);
+    }
+
     console.log(JSON.stringify({
       passed: true,
       parallelSshLayerPreserved: true,

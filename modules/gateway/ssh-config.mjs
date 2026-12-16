@@ -1,7 +1,8 @@
+import { spawnSync } from 'node:child_process';
 import {
   existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync,
 } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, userInfo } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { assertValidName } from './protocol.mjs';
 
@@ -631,11 +632,50 @@ export function renderNamespaceSshFragment({
   return `${lines.join('\n')}`;
 }
 
+function hardenWindowsSshFileAcl(filePath) {
+  if (process.platform !== 'win32') return;
+  const sysRoot = process.env.SYSTEMROOT || process.env.WINDIR || 'C:\\Windows';
+  const icacls = join(sysRoot, 'System32', 'icacls.exe');
+  if (!existsSync(icacls)) return;
+  let user = '';
+  try { user = userInfo().username || ''; } catch {}
+  if (!user) user = process.env.USERNAME || '';
+  if (!user || /[\r\n\0"&|<>^%!]/u.test(user)) return;
+  const domain = process.env.USERDOMAIN && !/[\r\n\0"&|<>^%!]/u.test(process.env.USERDOMAIN)
+    ? `${process.env.USERDOMAIN}\\${user}`
+    : user;
+  const cleanEnv = { SYSTEMROOT: sysRoot, WINDIR: sysRoot, PATH: join(sysRoot, 'System32') };
+  // Strip inherited ACEs and OWNER RIGHTS (S-1-3-4), granting strict owner + SYSTEM + Administrators access.
+  // Locale-independent well-known SIDs: *S-1-5-18 (SYSTEM), *S-1-5-32-544 (Administrators).
+  const r = spawnSync(icacls, [
+    filePath, '/inheritance:r', '/grant:r', `${domain}:(F)`, '*S-1-5-18:(F)', '*S-1-5-32-544:(F)',
+  ], {
+    env: cleanEnv,
+    windowsHide: true,
+    shell: false,
+    stdio: 'ignore',
+    timeout: 10_000,
+  });
+  if (r.error || r.status !== 0) {
+    // Fallback to bare username if USERDOMAIN does not resolve on a non-domain/local account.
+    spawnSync(icacls, [
+      filePath, '/inheritance:r', '/grant:r', `${user}:(F)`, '*S-1-5-18:(F)', '*S-1-5-32-544:(F)',
+    ], {
+      env: cleanEnv,
+      windowsHide: true,
+      shell: false,
+      stdio: 'ignore',
+      timeout: 10_000,
+    });
+  }
+}
+
 function atomicWriteText(targetPath, text) {
   mkdirSync(dirname(targetPath), { recursive: true, mode: 0o700 });
   const tmp = `${targetPath}.tmp.${process.pid}`;
   try {
     writeFileSync(tmp, text, { encoding: 'utf8', mode: 0o600 });
+    hardenWindowsSshFileAcl(tmp);
     renameSync(tmp, targetPath);
   } catch (err) {
     try { rmSync(tmp, { force: true }); } catch {}
