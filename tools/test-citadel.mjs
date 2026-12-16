@@ -87,8 +87,11 @@ try {
     list() { return [{ id: 'node-1', status: 'Ready', os: 'Linux' }]; },
     inspect(t) { return { id: t, status: 'Ready', os: 'Linux' }; },
     ensure(m) { ensuredCount++; return { event: 'already-running', id: m.target }; },
-    exec(_m, { stdinText }) {
+    exec(_m, { pythonScript, stdinText }) {
       deployedPayload = JSON.parse(stdinText);
+      if (pythonScript) {
+        assert.match(pythonScript, /if engine_name == "podman":\s+create_args \+= \["--userns=keep-id"\]\s+create_args \+= \["--user", f"\{os\.getuid\(\)\}:\{os\.getgid\(\)\}"\]/u);
+      }
       const isSecond = deployedPayload.dedupeKey === 'repeat-key' && ensuredCount >= 3;
       return {
         status: 0,
