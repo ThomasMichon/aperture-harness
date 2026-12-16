@@ -1,4 +1,4 @@
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { createLengthPrefixedParser, packLengthPrefixed } from './protocol.mjs';
 
 // Pluggable outbound carriers for Aperture Gateway connectors.
@@ -120,21 +120,37 @@ export function openStdioCommandCarrier(command, args = [], { env = undefined, c
     stdio: ['pipe', 'pipe', onStderr ? 'pipe' : 'ignore'],
     ...spawnExtra,
   });
+  let terminating = false;
   const terminateChild = () => {
+    if (terminating) return;
+    terminating = true;
     try { child.stdin?.end(); } catch {}
     try { child.stdin?.destroy(); } catch {}
     try { child.stdout?.destroy(); } catch {}
     if (isWinCmd && child.pid && child.exitCode === null) {
       try {
-        spawnSync('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], {
+        const killer = spawn('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], {
           windowsHide: true,
           shell: false,
           stdio: 'ignore',
-          timeout: 3000,
         });
+        const t = setTimeout(() => {
+          try { killer.kill(); } catch {}
+          if (child.exitCode === null) { try { child.kill(); } catch {} }
+        }, 3000);
+        t.unref();
+        killer.once('exit', () => {
+          clearTimeout(t);
+          if (child.exitCode === null) { try { child.kill(); } catch {} }
+        });
+        killer.once('error', () => {
+          clearTimeout(t);
+          if (child.exitCode === null) { try { child.kill(); } catch {} }
+        });
+        return;
       } catch {}
     }
-    try { child.kill(); } catch {}
+    if (child.exitCode === null) { try { child.kill(); } catch {} }
   };
   const emitCloseOnce = () => {
     if (closed) return;
@@ -180,8 +196,12 @@ export function openStdioCommandCarrier(command, args = [], { env = undefined, c
       child.stdin.write(packLengthPrefixed(frameBuf));
     },
     close() {
+      if (closed) {
+        terminateChild();
+        return;
+      }
+      closed = true;
       terminateChild();
-      emitCloseOnce();
     },
     onFrame(fn) { frameListeners.push(fn); },
     onClose(fn) { closeListeners.push(fn); },
