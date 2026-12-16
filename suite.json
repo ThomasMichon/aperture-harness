@@ -4,11 +4,11 @@
   "manifestDir": "manifest",
   "release": {
     "version": "0.4.0",
-    "promotedAt": "2026-12-16T19:16:08.562Z"
+    "promotedAt": "2026-12-16T19:19:46.459Z"
   },
   "budgets": {
     "maxFileCount": 500,
-    "totalBytes": 250805,
+    "totalBytes": 253136,
     "fileCount": 19
   },
   "apps": [

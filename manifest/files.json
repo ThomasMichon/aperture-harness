@@ -1,7 +1,7 @@
 {
   "format": 1,
   "fileCount": 16,
-  "totalBytes": 250805,
+  "totalBytes": 253136,
   "files": {
     "modules/citadel/azure-bastion.mjs": "97f079d8eda9921cda3e390cc58967bf6b09eb0ec48c834b874757fa3555835f",
     "modules/citadel/cli.mjs": "f490193fb813b6f6054ce95efe4fb9d30389fe90fc6d3d4d49c96cf4f121869d",
@@ -18,6 +18,6 @@
     "modules/gateway/protocol.mjs": "9398c5d09551da3942eeac075e4a9efd8a00d9842847274d51ca687c2ba90929",
     "modules/gateway/server.mjs": "7559d4a73251432a6547333e7cbb3523502771fb5c6da34a5fc881014a4eb2a6",
     "modules/gateway/ssh-bridge.mjs": "19be96dae8b1708b979bb28f9129c235c243d1109e24347d63875e9802a93a66",
-    "modules/gateway/ssh-config.mjs": "b976678ea6fabc91a42631b1791b6a56bce15480176169c4da62a118ca440044"
+    "modules/gateway/ssh-config.mjs": "9aa1ffa0e45a3a5cc1c1d8a2d708cfc1b463deb2f5361e9f0b1f8b7015a35a4d"
   }
 }
