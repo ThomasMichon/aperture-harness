@@ -107,7 +107,7 @@ export function openStdioCommandCarrier(command, args = [], { env = undefined, c
         throw new Error(`Unsafe argument for Windows batch carrier: "${a}"`);
       }
     }
-    const quoteCmd = s => (s === '' || /\s/u.test(s) ? `"${s.replace(/\\+$/u, m => m + m)}"` : s);
+    const quoteCmd = s => (s === '' || /[\s,;=]/u.test(s) ? `"${s.replace(/\\+$/u, m => m + m)}"` : s);
     const sysRoot = env?.SYSTEMROOT || env?.WINDIR || process.env.SYSTEMROOT || process.env.WINDIR || 'C:\\Windows';
     spawnExe = join(sysRoot, 'System32', 'cmd.exe');
     spawnArgs = ['/d', '/s', '/c', `"${[quoteCmd(command), ...spawnArgs.map(quoteCmd)].join(' ')}"`];
