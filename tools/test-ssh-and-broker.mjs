@@ -333,7 +333,21 @@ async function runTests() {
 
     // 7g. On Windows, emitted 60-aperture-gw-*.conf must strip inherited OWNER RIGHTS (S-1-3-4) for strict OpenSSH!
     if (process.platform === 'win32') {
-      const icaclsExe = join(process.env.SYSTEMROOT || 'C:\\Windows', 'System32', 'icacls.exe');
+      const sysRoot = process.env.SYSTEMROOT || 'C:\\Windows';
+      const icaclsExe = join(sysRoot, 'System32', 'icacls.exe');
+      const readSddl = p => {
+        const sddlFile = `${p}.sddl`;
+        rmSync(sddlFile, { force: true });
+        const res = spawnSync(icaclsExe, [p, '/save', sddlFile], {
+          windowsHide: true, shell: false, encoding: 'utf8', timeout: 10_000,
+        });
+        assert.equal(res.status, 0, res.stderr || res.stdout);
+        try {
+          return readFileSync(sddlFile, 'utf16le');
+        } finally {
+          rmSync(sddlFile, { force: true });
+        }
+      };
       const aclSshDir = join(root, 'acl-test-ssh');
       const aclConfigD = join(aclSshDir, 'config.d');
       mkdirSync(aclConfigD, { recursive: true });
@@ -341,11 +355,10 @@ async function runTests() {
         windowsHide: true, shell: false, encoding: 'utf8', timeout: 10_000,
       });
       assert.equal(seed.status, 0, seed.stderr || seed.stdout);
-      // Confirm an unhardened file inside aclConfigD genuinely inherits OWNER RIGHTS before testing emit!
+      // Confirm via locale-independent SDDL that an unhardened file inherits S-1-3-4 (OWNER RIGHTS)!
       const probeFile = join(aclConfigD, 'probe.tmp');
       writeFileSync(probeFile, 'probe\n', 'utf8');
-      const probeIc = spawnSync(icaclsExe, [probeFile], { windowsHide: true, shell: false, encoding: 'utf8', timeout: 10_000 });
-      assert.match(probeIc.stdout || '', /OWNER RIGHTS|S-1-3-4/iu, 'Expected precondition OWNER RIGHTS ACE on probe file');
+      assert.match(readSddl(probeFile), /;(?:OW|S-1-3-4)\)/u, 'Expected precondition OWNER RIGHTS (OW / S-1-3-4) ACE in probe file SDDL');
 
       emitSshConfigFragments({
         manifests: [workManifest],
@@ -356,11 +369,8 @@ async function runTests() {
       });
       const emittedConf = join(aclConfigD, '60-aperture-gw-work.conf');
       assert.ok(existsSync(emittedConf));
-      const ic = spawnSync(icaclsExe, [emittedConf], {
-        windowsHide: true, shell: false, encoding: 'utf8', timeout: 10_000,
-      });
-      assert.equal(ic.status, 0);
-      assert.doesNotMatch(ic.stdout || '', /OWNER RIGHTS|S-1-3-4/iu, `Windows SSH config retained OWNER RIGHTS: ${ic.stdout}`);
+      const emittedSddl = readSddl(emittedConf);
+      assert.doesNotMatch(emittedSddl, /;(?:OW|S-1-3-4)\)/u, `Windows SSH config retained OWNER RIGHTS in SDDL: ${emittedSddl}`);
     }
 
     console.log(JSON.stringify({

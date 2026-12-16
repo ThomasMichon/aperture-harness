@@ -632,6 +632,21 @@ export function renderNamespaceSshFragment({
   return `${lines.join('\n')}`;
 }
 
+function resolveCurrentWindowsUserSid(sysRoot, cleanEnv) {
+  const whoami = join(sysRoot, 'System32', 'whoami.exe');
+  if (!existsSync(whoami)) return null;
+  const r = spawnSync(whoami, ['/user', '/fo', 'csv', '/nh'], {
+    env: cleanEnv,
+    windowsHide: true,
+    shell: false,
+    encoding: 'utf8',
+    timeout: 5_000,
+  });
+  if (r.error || r.status !== 0) return null;
+  const m = /"(S-1-[0-9-]+)"/u.exec(r.stdout || '');
+  return m ? m[1] : null;
+}
+
 function hardenWindowsSshFileAcl(filePath) {
   if (process.platform !== 'win32') return;
   const sysRoot = process.env.SYSTEMROOT || process.env.WINDIR || 'C:\\Windows';
@@ -639,15 +654,21 @@ function hardenWindowsSshFileAcl(filePath) {
   if (!existsSync(icacls)) {
     throw new Error(`Windows ACL hardening requires ${icacls}`);
   }
-  let user = '';
-  try { user = userInfo().username || ''; } catch {}
-  if (!user) user = process.env.USERNAME || '';
-  if (!user || /[\r\n\0:]/u.test(user)) {
-    throw new Error('Unable to resolve a valid Windows username for SSH config ACL hardening');
-  }
-  const hasDomain = Boolean(process.env.USERDOMAIN && !/[\r\n\0:]/u.test(process.env.USERDOMAIN));
-  const candidates = hasDomain ? [`${process.env.USERDOMAIN}\\${user}`, user] : [user];
   const cleanEnv = { SYSTEMROOT: sysRoot, WINDIR: sysRoot, PATH: join(sysRoot, 'System32') };
+  // Prefer the current process token's exact SID (immune to runas /env USERDOMAIN mismatches and locale).
+  const userSid = resolveCurrentWindowsUserSid(sysRoot, cleanEnv);
+  const candidates = [];
+  if (userSid) {
+    candidates.push(`*${userSid}`);
+  } else {
+    let user = '';
+    try { user = userInfo().username || ''; } catch {}
+    if (!user) user = process.env.USERNAME || '';
+    if (!user || /[\r\n\0:]/u.test(user)) {
+      throw new Error('Unable to resolve current Windows user SID or username for SSH config ACL hardening');
+    }
+    candidates.push(user);
+  }
   // Strip inherited ACEs and OWNER RIGHTS (S-1-3-4), granting strict owner + SYSTEM + Administrators access.
   // Locale-independent well-known SIDs: *S-1-5-18 (SYSTEM), *S-1-5-32-544 (Administrators).
   let lastErr = null;
