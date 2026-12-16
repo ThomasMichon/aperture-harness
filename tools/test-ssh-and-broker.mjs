@@ -331,11 +331,32 @@ async function runTests() {
     assert.equal(cliNoAcl.status, 0, cliNoAcl.stderr);
     assert.equal(JSON.parse(cliNoAcl.stdout).acl.mode, 'unprivileged-dir');
 
-    // 7g. On Windows, emitted 60-aperture-gw-*.conf must strip OWNER RIGHTS (S-1-3-4) for strict OpenSSH!
+    // 7g. On Windows, emitted 60-aperture-gw-*.conf must strip inherited OWNER RIGHTS (S-1-3-4) for strict OpenSSH!
     if (process.platform === 'win32') {
-      const emittedConf = join(configD, '60-aperture-gw-work.conf');
+      const icaclsExe = join(process.env.SYSTEMROOT || 'C:\\Windows', 'System32', 'icacls.exe');
+      const aclSshDir = join(root, 'acl-test-ssh');
+      const aclConfigD = join(aclSshDir, 'config.d');
+      mkdirSync(aclConfigD, { recursive: true });
+      const seed = spawnSync(icaclsExe, [aclConfigD, '/grant', '*S-1-3-4:(OI)(CI)(R)'], {
+        windowsHide: true, shell: false, encoding: 'utf8', timeout: 10_000,
+      });
+      assert.equal(seed.status, 0, seed.stderr || seed.stdout);
+      // Confirm an unhardened file inside aclConfigD genuinely inherits OWNER RIGHTS before testing emit!
+      const probeFile = join(aclConfigD, 'probe.tmp');
+      writeFileSync(probeFile, 'probe\n', 'utf8');
+      const probeIc = spawnSync(icaclsExe, [probeFile], { windowsHide: true, shell: false, encoding: 'utf8', timeout: 10_000 });
+      assert.match(probeIc.stdout || '', /OWNER RIGHTS|S-1-3-4/iu, 'Expected precondition OWNER RIGHTS ACE on probe file');
+
+      emitSshConfigFragments({
+        manifests: [workManifest],
+        sshDir: aclSshDir,
+        gatewayStubPath: stubPath,
+        policy: { conflictPolicy: 'namespace-only' },
+        apply: true,
+      });
+      const emittedConf = join(aclConfigD, '60-aperture-gw-work.conf');
       assert.ok(existsSync(emittedConf));
-      const ic = spawnSync(join(process.env.SYSTEMROOT || 'C:\\Windows', 'System32', 'icacls.exe'), [emittedConf], {
+      const ic = spawnSync(icaclsExe, [emittedConf], {
         windowsHide: true, shell: false, encoding: 'utf8', timeout: 10_000,
       });
       assert.equal(ic.status, 0);
