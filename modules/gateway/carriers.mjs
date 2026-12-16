@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { join } from 'node:path';
 import { createLengthPrefixedParser, packLengthPrefixed } from './protocol.mjs';
 
 // Pluggable outbound carriers for Aperture Gateway connectors.
@@ -107,7 +108,8 @@ export function openStdioCommandCarrier(command, args = [], { env = undefined, c
       }
     }
     const quoteCmd = s => (s === '' || /\s/u.test(s) ? `"${s}"` : s);
-    spawnExe = process.env.ComSpec || 'cmd.exe';
+    const sysRoot = env?.SYSTEMROOT || env?.WINDIR || process.env.SYSTEMROOT || process.env.WINDIR || 'C:\\Windows';
+    spawnExe = join(sysRoot, 'System32', 'cmd.exe');
     spawnArgs = ['/d', '/s', '/c', `"${[quoteCmd(command), ...spawnArgs.map(quoteCmd)].join(' ')}"`];
     spawnExtra = { windowsVerbatimArguments: true };
   }
@@ -129,7 +131,9 @@ export function openStdioCommandCarrier(command, args = [], { env = undefined, c
     try { child.stdout?.destroy(); } catch {}
     if (isWinCmd && child.pid && child.exitCode === null) {
       try {
-        const killer = spawn('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], {
+        const sysRoot = env?.SYSTEMROOT || env?.WINDIR || process.env.SYSTEMROOT || process.env.WINDIR || 'C:\\Windows';
+        const killer = spawn(join(sysRoot, 'System32', 'taskkill.exe'), ['/PID', String(child.pid), '/T', '/F'], {
+          env,
           windowsHide: true,
           shell: false,
           stdio: 'ignore',
