@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { join } from 'node:path';
 import { createLengthPrefixedParser, packLengthPrefixed } from './protocol.mjs';
 
 // Pluggable outbound carriers for Aperture Gateway connectors.
@@ -85,19 +86,76 @@ export async function openOrderedWebSocketCarrier(urls, opts = {}) {
 }
 
 // External stdio tunnel carrier (for custom tunnel bridges supplied by external suites).
+const UNSAFE_WIN_CMD_RE = /[\r\n\0"&|<>^%!]/u;
+
 export function openStdioCommandCarrier(command, args = [], { env = undefined, cwd = undefined, onStderr = null } = {}) {
   const frameListeners = [];
   const closeListeners = [];
   const errorListeners = [];
   let closed = false;
 
-  const child = spawn(command, args, {
+  const isWinCmd = process.platform === 'win32' && /\.(?:cmd|bat)$/iu.test(command);
+  let spawnExe = command;
+  let spawnArgs = args.map(String);
+  let spawnExtra = {};
+  if (isWinCmd) {
+    if (UNSAFE_WIN_CMD_RE.test(command)) {
+      throw new Error(`Unsafe Windows batch carrier command path: "${command}"`);
+    }
+    for (const a of spawnArgs) {
+      if (UNSAFE_WIN_CMD_RE.test(a)) {
+        throw new Error(`Unsafe argument for Windows batch carrier: "${a}"`);
+      }
+    }
+    const quoteCmd = s => (s === '' || /[\s,;=]/u.test(s) ? `"${s.replace(/\\+$/u, m => m + m)}"` : s);
+    const sysRoot = env?.SYSTEMROOT || env?.WINDIR || process.env.SYSTEMROOT || process.env.WINDIR || 'C:\\Windows';
+    spawnExe = join(sysRoot, 'System32', 'cmd.exe');
+    spawnArgs = ['/d', '/s', '/c', `"${[quoteCmd(command), ...spawnArgs.map(quoteCmd)].join(' ')}"`];
+    spawnExtra = { windowsVerbatimArguments: true };
+  }
+
+  const child = spawn(spawnExe, spawnArgs, {
     cwd,
     env,
     windowsHide: true,
     shell: false,
     stdio: ['pipe', 'pipe', onStderr ? 'pipe' : 'ignore'],
+    ...spawnExtra,
   });
+  let terminating = false;
+  const terminateChild = () => {
+    if (terminating) return;
+    terminating = true;
+    try { child.stdin?.end(); } catch {}
+    try { child.stdin?.destroy(); } catch {}
+    try { child.stdout?.destroy(); } catch {}
+    if (isWinCmd && child.pid && child.exitCode === null) {
+      try {
+        const sysRoot = env?.SYSTEMROOT || env?.WINDIR || process.env.SYSTEMROOT || process.env.WINDIR || 'C:\\Windows';
+        const killer = spawn(join(sysRoot, 'System32', 'taskkill.exe'), ['/PID', String(child.pid), '/T', '/F'], {
+          env,
+          windowsHide: true,
+          shell: false,
+          stdio: 'ignore',
+        });
+        const t = setTimeout(() => {
+          try { killer.kill(); } catch {}
+          if (child.exitCode === null) { try { child.kill(); } catch {} }
+        }, 3000);
+        t.unref();
+        killer.once('exit', () => {
+          clearTimeout(t);
+          if (child.exitCode === null) { try { child.kill(); } catch {} }
+        });
+        killer.once('error', () => {
+          clearTimeout(t);
+          if (child.exitCode === null) { try { child.kill(); } catch {} }
+        });
+        return;
+      } catch {}
+    }
+    if (child.exitCode === null) { try { child.kill(); } catch {} }
+  };
   const emitCloseOnce = () => {
     if (closed) return;
     closed = true;
@@ -112,11 +170,16 @@ export function openStdioCommandCarrier(command, args = [], { env = undefined, c
   }
   child.stdin.on('error', err => {
     for (const fn of errorListeners) fn(err);
+    terminateChild();
     emitCloseOnce();
   });
   child.stdout.on('data', chunk => {
     try { parser(chunk); }
-    catch (err) { for (const fn of errorListeners) fn(err); child.kill(); emitCloseOnce(); }
+    catch (err) {
+      for (const fn of errorListeners) fn(err);
+      terminateChild();
+      emitCloseOnce();
+    }
   });
 
   const ready = new Promise((resolve, reject) => {
@@ -137,10 +200,12 @@ export function openStdioCommandCarrier(command, args = [], { env = undefined, c
       child.stdin.write(packLengthPrefixed(frameBuf));
     },
     close() {
-      if (closed) return;
+      if (closed) {
+        terminateChild();
+        return;
+      }
       closed = true;
-      try { child.stdin.end(); } catch {}
-      try { child.kill(); } catch {}
+      terminateChild();
     },
     onFrame(fn) { frameListeners.push(fn); },
     onClose(fn) { closeListeners.push(fn); },

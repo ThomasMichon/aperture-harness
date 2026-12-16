@@ -234,6 +234,39 @@ try {
     await hub.close();
   }
 
+  // 7b. Windows .cmd stdio carrier safety & execution regression test (Node 22+ EINVAL avoidance).
+  if (process.platform === 'win32') {
+    assert.throws(
+      () => openStdioCommandCarrier('C:\\fake\\carrier.cmd', ['ok', 'bad&whoami']),
+      /Unsafe argument for Windows batch carrier/u,
+    );
+    const echoCmd = join(workDir, 'echo-carrier.cmd');
+    writeFileSync(
+      echoCmd,
+      `@echo off\r\n"${process.execPath}" -e "const a=JSON.stringify(process.argv.slice(1)); const b=Buffer.from(a); const h=Buffer.alloc(4); h.writeUInt32BE(b.length,0); process.stdout.write(Buffer.concat([h,b])); process.stdin.pipe(process.stdout)" -- %*\r\n`,
+    );
+    const cmdCarrier = openStdioCommandCarrier(echoCmd, ['--label', '', '--mode', 'stdio']);
+    let echoTimer = null;
+    try {
+      await cmdCarrier.ready;
+      const frames = await new Promise((resolvePromise, rejectPromise) => {
+        const seen = [];
+        echoTimer = setTimeout(() => rejectPromise(new Error('.cmd carrier echo timed out')), 5000);
+        cmdCarrier.onFrame(f => {
+          seen.push(f.toString('utf8'));
+          if (seen.length === 2) resolvePromise(seen);
+        });
+        cmdCarrier.onError(e => rejectPromise(e));
+        cmdCarrier.send(Buffer.from('win-cmd-ok', 'utf8'));
+      });
+      assert.deepEqual(JSON.parse(frames[0]), ['--label', '', '--mode', 'stdio']);
+      assert.equal(frames[1], 'win-cmd-ok');
+    } finally {
+      if (echoTimer) clearTimeout(echoTimer);
+      cmdCarrier.close();
+    }
+  }
+
   // 8. Opportunistic Switchframe suite driver + containerPolicy discovery (`suite-v1` `v/<slotId>` layout) + live cutover & config watch!
   const fakeSfDir = join(workDir, 'sf');
   const fakeHarnessRoot = join(workDir, 'citadel-harness');
