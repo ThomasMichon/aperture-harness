@@ -85,18 +85,40 @@ export async function openOrderedWebSocketCarrier(urls, opts = {}) {
 }
 
 // External stdio tunnel carrier (for custom tunnel bridges supplied by external suites).
+const UNSAFE_WIN_CMD_RE = /[\r\n\0"&|<>^%!]/u;
+
 export function openStdioCommandCarrier(command, args = [], { env = undefined, cwd = undefined, onStderr = null } = {}) {
   const frameListeners = [];
   const closeListeners = [];
   const errorListeners = [];
   let closed = false;
 
-  const child = spawn(command, args, {
+  const isWinCmd = process.platform === 'win32' && /\.(?:cmd|bat)$/iu.test(command);
+  let spawnExe = command;
+  let spawnArgs = args.map(String);
+  let spawnExtra = {};
+  if (isWinCmd) {
+    if (UNSAFE_WIN_CMD_RE.test(command)) {
+      throw new Error(`Unsafe Windows batch carrier command path: "${command}"`);
+    }
+    for (const a of spawnArgs) {
+      if (UNSAFE_WIN_CMD_RE.test(a)) {
+        throw new Error(`Unsafe argument for Windows batch carrier: "${a}"`);
+      }
+    }
+    const quoteCmd = s => (/\s/u.test(s) ? `"${s}"` : s);
+    spawnExe = process.env.ComSpec || 'cmd.exe';
+    spawnArgs = ['/d', '/s', '/c', `"${[quoteCmd(command), ...spawnArgs.map(quoteCmd)].join(' ')}"`];
+    spawnExtra = { windowsVerbatimArguments: true };
+  }
+
+  const child = spawn(spawnExe, spawnArgs, {
     cwd,
     env,
     windowsHide: true,
     shell: false,
     stdio: ['pipe', 'pipe', onStderr ? 'pipe' : 'ignore'],
+    ...spawnExtra,
   });
   const emitCloseOnce = () => {
     if (closed) return;
