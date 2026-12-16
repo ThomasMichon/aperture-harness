@@ -238,8 +238,7 @@ if dedupe_key:
     create_args += ["--label", f"aperture.dedupeKey={dedupe_key}"]
 if engine_name == "podman":
     create_args += ["--userns=keep-id"]
-else:
-    create_args += ["--user", f"{os.getuid()}:{os.getgid()}"]
+create_args += ["--user", f"{os.getuid()}:{os.getgid()}"]
 create_args += [
     "-p", f"{bind_host}:{port}:{port}",
     "-v", f"{cfg_path}:/etc/aperture-gateway/gateway-hub.json:ro",

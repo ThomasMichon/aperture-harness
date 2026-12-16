@@ -1,11 +1,11 @@
 {
   "format": 1,
   "fileCount": 16,
-  "totalBytes": 248494,
+  "totalBytes": 248483,
   "files": {
     "modules/citadel/azure-bastion.mjs": "97f079d8eda9921cda3e390cc58967bf6b09eb0ec48c834b874757fa3555835f",
     "modules/citadel/cli.mjs": "f490193fb813b6f6054ce95efe4fb9d30389fe90fc6d3d4d49c96cf4f121869d",
-    "modules/citadel/fleet.mjs": "6a3cfadf9d3068327ba18035162b59ed2118057357174530307fb6d5f78d5959",
+    "modules/citadel/fleet.mjs": "0e24ffe70569eb9fe1c720bfe082a6f6b205a7d4df99ddfd0b43ec25b69bdd8d",
     "modules/citadel/tunnels.mjs": "06a3b0305a0ac4bde8620a0a244db8c932f6dcb2b3f3a742f2bee5af6233a285",
     "modules/containers/cli.mjs": "1ac410c2b651a56d89a328edc11c65149cbe7ce6c509156e1854d923819aee4a",
     "modules/containers/manager.mjs": "cb1cba096ad7ae04aeabc89cf27d2874942a5383e254c47f6e7af2495bc77c13",
