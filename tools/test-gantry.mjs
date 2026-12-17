@@ -380,7 +380,7 @@ describe('gantry fleet manager, Bastion, carriers, and state contracts', () => {
 
   test('cross-release state contract: N-1 legacy read, N+1 nested unknown-field preservation, and breaking v2 refusal in production loader', async () => {
     const legacyPath = join(COMPAT_FIXTURES, 'n-minus-1-legacy-connector.json');
-    const legacy = await waitForValidConfig(legacyPath, () => true, { pollMs: 20 });
+    const legacy = await waitForValidConfig({ cfgPath: legacyPath, appId: 'gateway-connector', backupIntervalMs: 50, validate() {} });
     assert.equal(legacy.schemaVersion, 1);
     assert.equal(legacy.machineId, 'workstation-01');
 
@@ -388,7 +388,7 @@ describe('gantry fleet manager, Bastion, carriers, and state contracts', () => {
     const futureSrc = JSON.parse(readFileSync(join(COMPAT_FIXTURES, 'n-plus-1-future-connector.json'), 'utf8'));
     futureSrc.auth = { ...futureSrc.auth, futureTokenHint: 'keep-nested' };
     writeFileSync(futureCopy, JSON.stringify(futureSrc, null, 2));
-    const future = await waitForValidConfig(futureCopy, () => true, { pollMs: 20 });
+    const future = await waitForValidConfig({ cfgPath: futureCopy, appId: 'gateway-connector', backupIntervalMs: 50, validate() {} });
     assert.equal(future.schemaVersion, 1);
     const updated = mergeVersionedState(future, { namespace: 'fleet-v2', auth: { tokenFile: '/tmp/rotated.token' } }, { label: 'connector.json' });
     writeVersionedStateAtomic(futureCopy, updated, { label: 'connector.json' });
