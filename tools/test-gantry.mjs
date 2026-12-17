@@ -1,24 +1,29 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { after, describe, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import {
   allocateEphemeralLoopbackPort, buildBastionTunnelArgs, buildVmResourceId,
-} from '../modules/citadel/azure-bastion.mjs';
+} from '../modules/gantry/azure-bastion.mjs';
 import {
   collectGatewayBuildFiles, computeGatewayRoleConfigHash, createDriverRegistry,
   deployGatewayRole, discoverSwitchframeSuiteOverlays, reconcileFleet, writePinnedKnownHosts,
-} from '../modules/citadel/fleet.mjs';
-import { normalizeCloudflareTunnelConfig, planCloudflareTunnelSidecar } from '../modules/citadel/tunnels.mjs';
+} from '../modules/gantry/fleet.mjs';
+import { normalizeCloudflareTunnelConfig, planCloudflareTunnelSidecar } from '../modules/gantry/tunnels.mjs';
 import { createAutheliaVerifier, createStaticTokenVerifier } from '../modules/gateway/auth.mjs';
 import { openStdioCommandCarrier } from '../modules/gateway/carriers.mjs';
 import { resolveConnectorAuthOnDemand, waitForValidConfig, watchConfigFiles } from '../modules/gateway/cli.mjs';
 import { createGatewayConnector } from '../modules/gateway/connector.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
 import { createContainerManager } from '../modules/containers/manager.mjs';
+import { mergeVersionedState, readVersionedState, writeVersionedStateAtomic } from '../modules/state-contract.mjs';
 
-describe('citadel fleet manager, Bastion, carriers, and config invariants', () => {
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const COMPAT_FIXTURES = join(REPO_ROOT, 'fixtures', 'state-compat');
+
+describe('gantry fleet manager, Bastion, carriers, and state contracts', () => {
   const workDir = mkdtempSync(join(tmpdir(), 'aperture-citadel-test-'));
   after(() => rmSync(workDir, { recursive: true, force: true }));
 
@@ -274,20 +279,22 @@ describe('citadel fleet manager, Bastion, carriers, and config invariants', () =
   });
 
   test('opportunistic Switchframe overlay discovery, standby on invalid config, and on-demand auth recovery', async () => {
-  // 8. Opportunistic Switchframe suite driver + containerPolicy discovery (`suite-v1` `v/<slotId>` layout) + live cutover & config watch!
+  // 8. Opportunistic Switchframe suite driver + containerPolicy discovery (`gantry-drivers.json` primary + legacy `citadel-drivers.json` fallback) + live cutover & config watch!
   const fakeSfDir = join(workDir, 'sf');
-  const fakeHarnessRoot = join(workDir, 'citadel-harness');
+  const fakeHarnessRoot = join(workDir, 'org-harness');
   const slot1 = join(fakeHarnessRoot, 'v', 'slot-1');
   const slot2 = join(fakeHarnessRoot, 'v', 'slot-2');
   mkdirSync(slot1, { recursive: true });
   mkdirSync(slot2, { recursive: true });
   mkdirSync(fakeSfDir, { recursive: true });
+  // Slot 1 uses legacy citadel-drivers.json (verifies backward compatibility during rolling upgrades).
   writeFileSync(join(slot1, 'citadel-drivers.json'), JSON.stringify({
     schemaVersion: 1,
     containerPolicy: { preferredEngine: 'podman', allowedEngines: ['podman', 'nerdctl'] },
     drivers: { cde: { binCommand: 'citadel', prefixArgs: ['driver'] } },
   }));
-  writeFileSync(join(slot2, 'citadel-drivers.json'), JSON.stringify({
+  // Slot 2 uses the primary gantry-drivers.json manifest (proves seamless cutover from legacy citadel-drivers.json).
+  writeFileSync(join(slot2, 'gantry-drivers.json'), JSON.stringify({
     schemaVersion: 1,
     containerPolicy: { preferredEngine: 'podman', allowedEngines: ['podman'] },
     drivers: { cde: { binCommand: 'citadel', prefixArgs: ['driver', '--v2'] } },
@@ -369,5 +376,33 @@ describe('citadel fleet manager, Bastion, carriers, and config invariants', () =
   } finally {
     await hub2.close();
   }
+  });
+
+  test('cross-release state contract: N-1 legacy read, N+1 nested unknown-field preservation, and breaking v2 refusal in production loader', async () => {
+    const legacyPath = join(COMPAT_FIXTURES, 'n-minus-1-legacy-connector.json');
+    const legacy = await waitForValidConfig({ cfgPath: legacyPath, appId: 'gateway-connector', backupIntervalMs: 50, validate() {} });
+    assert.equal(legacy.schemaVersion, 1);
+    assert.equal(legacy.machineId, 'workstation-01');
+
+    const futureCopy = join(workDir, 'future-connector.json');
+    const futureSrc = JSON.parse(readFileSync(join(COMPAT_FIXTURES, 'n-plus-1-future-connector.json'), 'utf8'));
+    futureSrc.auth = { ...futureSrc.auth, futureTokenHint: 'keep-nested' };
+    writeFileSync(futureCopy, JSON.stringify(futureSrc, null, 2));
+    const future = await waitForValidConfig({ cfgPath: futureCopy, appId: 'gateway-connector', backupIntervalMs: 50, validate() {} });
+    assert.equal(future.schemaVersion, 1);
+    const updated = mergeVersionedState(future, { namespace: 'fleet-v2', auth: { tokenFile: '/tmp/rotated.token' } }, { label: 'connector.json' });
+    writeVersionedStateAtomic(futureCopy, updated, { label: 'connector.json' });
+    const reread = readVersionedState(futureCopy);
+    assert.equal(reread.namespace, 'fleet-v2');
+    assert.equal(reread.auth.tokenFile, '/tmp/rotated.token');
+    assert.equal(reread.auth.futureTokenHint, 'keep-nested', 'Nested unknown N+1 fields must be preserved on RMW');
+    assert.deepEqual(reread.futureRelayHints, future.futureRelayHints, 'Top-level unknown N+1 fields must be preserved verbatim on RMW');
+
+    // Production connector loader refuses breaking schemaVersion 2!
+    const v2Path = join(COMPAT_FIXTURES, 'breaking-v2-connector.json');
+    assert.throws(
+      () => resolveConnectorAuthOnDemand(v2Path),
+      /Unsupported schemaVersion 2/u,
+    );
   });
 });

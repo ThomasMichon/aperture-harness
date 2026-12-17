@@ -13,6 +13,7 @@ import {
   createAutheliaVerifier, createJwtVerifier, createStaticTokenVerifier, generateAdminKeyPair, signAdminGrant,
 } from './auth.mjs';
 import { openStdioCommandCarrier } from './carriers.mjs';
+import { readVersionedState } from '../state-contract.mjs';
 import { createGatewayConnector, defaultConnectorPipe } from './connector.mjs';
 import { assertValidName } from './protocol.mjs';
 import { createGatewayHub } from './server.mjs';
@@ -42,7 +43,7 @@ export function parseArgs(argv) {
 }
 
 function readJsonFile(filePath) {
-  return JSON.parse(readFileSync(filePath, 'utf8'));
+  return readVersionedState(filePath, { label: filePath });
 }
 
 function parseOptionalBool(val, flagName) {
@@ -270,7 +271,10 @@ export function resolveConnectorAuthOnDemand(cfgPath, fallbackAuth = null) {
     try {
       const latest = readJsonFile(cfgPath);
       if (latest && typeof latest.auth === 'object' && latest.auth) authSpec = latest.auth;
-    } catch { /* Keep fallbackAuth if config is mid-edit. */ }
+    } catch (err) {
+      if (/Unsupported schemaVersion/u.test(err?.message || '')) throw err;
+      /* Keep fallbackAuth if config is mid-edit. */
+    }
   }
   if (!authSpec || typeof authSpec !== 'object') {
     throw new Error('No gateway auth configuration available yet');

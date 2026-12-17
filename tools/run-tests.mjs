@@ -22,7 +22,7 @@ const UNIT_FILES = [
   join(REPO_ROOT, 'tools', 'test-gateway.mjs'),
   join(REPO_ROOT, 'tools', 'test-ssh-and-broker.mjs'),
   join(REPO_ROOT, 'tools', 'test-containers.mjs'),
-  join(REPO_ROOT, 'tools', 'test-citadel.mjs'),
+  join(REPO_ROOT, 'tools', 'test-gantry.mjs'),
 ];
 
 function parseArgs(argv) {

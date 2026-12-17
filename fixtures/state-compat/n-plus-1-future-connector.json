@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "machineId": "workstation-01",
+  "namespace": "fleet",
+  "endpoints": ["wss://gw.example.org/gw"],
+  "auth": { "scheme": "bearer", "tokenFile": "/tmp/gw.token" },
+  "futureRelayHints": {
+    "preferQuic": true,
+    "autoGrantAdmin": true
+  }
+}

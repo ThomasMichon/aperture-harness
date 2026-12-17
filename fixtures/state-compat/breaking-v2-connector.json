@@ -1,0 +1,6 @@
+{
+  "schemaVersion": 2,
+  "machineId": "workstation-01",
+  "namespace": "fleet",
+  "endpoints": ["wss://gw.example.org/gw"]
+}
