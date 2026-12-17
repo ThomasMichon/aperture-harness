@@ -323,7 +323,7 @@ export function buildBastionSshForwardArgs({
   if (!Number.isSafeInteger(remotePort) || remotePort < 1 || remotePort > 65535) {
     throw new Error(`Invalid remotePort: ${remotePort}`);
   }
-  if (typeof knownHostsFile !== 'string' || !knownHostsFile.trim() || /[\r\n\0]/u.test(knownHostsFile)) {
+  if (typeof knownHostsFile !== 'string' || !knownHostsFile.trim() || /[\r\n\0"]/u.test(knownHostsFile)) {
     throw new Error('Bastion SSH gateway carrier requires a pinned knownHostsFile');
   }
   if (hostKeyAlias !== null && hostKeyAlias !== undefined && (typeof hostKeyAlias !== 'string' || !SAFE_AZ_NAME_RE.test(hostKeyAlias))) {
@@ -332,7 +332,9 @@ export function buildBastionSshForwardArgs({
   if (identityFile !== null && identityFile !== undefined && (typeof identityFile !== 'string' || !identityFile.trim() || /[\r\n\0]/u.test(identityFile))) {
     throw new Error(`Invalid identityFile: "${identityFile}"`);
   }
+  const resolvedKnownHosts = resolve(knownHostsFile.trim());
   const args = [
+    '-F', 'none',
     '-N',
     '-o', 'BatchMode=yes',
     '-o', 'ExitOnForwardFailure=yes',
@@ -341,7 +343,9 @@ export function buildBastionSshForwardArgs({
     '-o', 'ServerAliveCountMax=3',
     '-o', 'StrictHostKeyChecking=yes',
     '-o', 'UpdateHostKeys=no',
-    '-o', `UserKnownHostsFile=${resolve(knownHostsFile.trim())}`,
+    '-o', 'GlobalKnownHostsFile=none',
+    '-o', 'KnownHostsCommand=none',
+    '-o', `UserKnownHostsFile="${resolvedKnownHosts}"`,
     '-p', String(bastionLocalPort),
     '-L', `127.0.0.1:${localForwardPort}:127.0.0.1:${remotePort}`,
   ];
