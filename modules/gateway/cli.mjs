@@ -271,7 +271,10 @@ export function resolveConnectorAuthOnDemand(cfgPath, fallbackAuth = null) {
     try {
       const latest = readJsonFile(cfgPath);
       if (latest && typeof latest.auth === 'object' && latest.auth) authSpec = latest.auth;
-    } catch { /* Keep fallbackAuth if config is mid-edit. */ }
+    } catch (err) {
+      if (/Unsupported schemaVersion/u.test(err?.message || '')) throw err;
+      /* Keep fallbackAuth if config is mid-edit. */
+    }
   }
   if (!authSpec || typeof authSpec !== 'object') {
     throw new Error('No gateway auth configuration available yet');
