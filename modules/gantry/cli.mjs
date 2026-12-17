@@ -109,6 +109,11 @@ export async function main(argv) {
       remotePort: flags['remote-port'] ? Number(flags['remote-port']) : 8797,
       path: typeof flags.path === 'string' ? flags.path : '/gw',
       timeoutMs: flags['timeout-ms'] ? Number(flags['timeout-ms']) : 45_000,
+      sshUser: typeof flags['ssh-user'] === 'string' ? flags['ssh-user'] : null,
+      sshPort: flags['ssh-port'] ? Number(flags['ssh-port']) : 22,
+      identityFile: typeof flags['ssh-identity'] === 'string' ? flags['ssh-identity'] : null,
+      knownHostsFile: typeof flags['known-hosts'] === 'string' ? flags['known-hosts'] : null,
+      hostKeyAlias: typeof flags['host-key-alias'] === 'string' ? flags['host-key-alias'] : null,
     });
     return;
   }
