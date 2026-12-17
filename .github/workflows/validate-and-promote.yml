@@ -61,28 +61,31 @@ jobs:
           git -C out fetch --no-tags origin main:refs/remotes/origin/main
 
           # Reject stale delayed dev runs and make exact-SHA retries repeat-safe (no duplicate promotedAt commit).
-          # Prefer refs/aperture/last-promoted-dev watermark (updated even on unchanged footprints); fall back to commit trailer.
+          # Check BOTH refs/aperture/last-promoted-dev watermark and commit trailer so neither can allow a stale run.
           WATERMARK_REF="refs/aperture/last-promoted-dev"
-          LAST_DEV=$(git -C dev-src ls-remote origin "$WATERMARK_REF" | awk '{print $1}' | head -n1)
-          if [ -z "$LAST_DEV" ]; then
-            LAST_DEV=$(git -C out log -1 --format='%(trailers:key=Source-Dev-SHA,valueonly)' | tr -d '[:space:]')
-          fi
-          if [ -n "$LAST_DEV" ]; then
-            if [ "$LAST_DEV" = "$DEV_SHA" ]; then
-              EXISTING_SHA=$(git -C out rev-parse HEAD)
-              MAIN_SHA=$(git -C out rev-parse origin/main)
-              if [ "$CUR_RC" -eq 0 ] && [ "$EXISTING_SHA" = "$MAIN_SHA" ]; then
-                echo "dev $DEV_SHORT was already promoted ($EXISTING_SHA) and current==main; skipping duplicate promotion."
-                exit 0
-              fi
-              echo "dev $DEV_SHORT was already promoted ($EXISTING_SHA); repairing current/main alias atomically."
-              git -C out push --atomic origin "$EXISTING_SHA:refs/heads/current" "$EXISTING_SHA:refs/heads/main"
-              exit 0
-            fi
-            if ! git -C dev-src merge-base --is-ancestor "$LAST_DEV" "$DEV_SHA"; then
-              echo "::error::Refusing stale promotion: $LAST_DEV is not an ancestor of $DEV_SHA."
+          WM_DEV=$(git -C dev-src ls-remote origin "$WATERMARK_REF" | awk '{print $1}' | head -n1)
+          TRAILER_DEV=$(git -C out log -1 --format='%(trailers:key=Source-Dev-SHA,valueonly)' | tr -d '[:space:]')
+          for PREV_DEV in "$WM_DEV" "$TRAILER_DEV"; do
+            [ -z "$PREV_DEV" ] && continue
+            if ! git -C dev-src merge-base --is-ancestor "$PREV_DEV" "$DEV_SHA"; then
+              echo "::error::Refusing stale promotion: $PREV_DEV is not an ancestor of $DEV_SHA."
               exit 1
             fi
+          done
+          if [ "$WM_DEV" = "$DEV_SHA" ] || [ "$TRAILER_DEV" = "$DEV_SHA" ]; then
+            EXISTING_SHA=$(git -C out rev-parse HEAD)
+            MAIN_SHA=$(git -C out rev-parse origin/main)
+            if [ "$CUR_RC" -eq 0 ] && [ "$EXISTING_SHA" = "$MAIN_SHA" ] && [ "$WM_DEV" = "$DEV_SHA" ]; then
+              echo "dev $DEV_SHORT was already promoted ($EXISTING_SHA) and current==main; skipping duplicate promotion."
+              exit 0
+            fi
+            echo "dev $DEV_SHORT was already promoted ($EXISTING_SHA); repairing current/main/watermark atomically."
+            git -C out fetch --no-tags ../dev-src "$DEV_SHA"
+            git -C out push --atomic origin \
+              "$EXISTING_SHA:refs/heads/current" \
+              "$EXISTING_SHA:refs/heads/main" \
+              "+$DEV_SHA:$WATERMARK_REF"
+            exit 0
           fi
 
           node dev-src/tools/promote-suite.mjs "$RUNNER_TEMP/draft"
@@ -105,15 +108,16 @@ jobs:
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git add --all
 
+          git fetch --no-tags ../dev-src "$DEV_SHA"
           if git diff --cached --quiet; then
             PROMOTED_SHA=$(git rev-parse HEAD)
             MAIN_SHA=$(git rev-parse origin/main)
             if [ "$CUR_RC" -eq 0 ] && [ "$PROMOTED_SHA" = "$MAIN_SHA" ]; then
-              git -C ../dev-src push --force origin "$DEV_SHA:$WATERMARK_REF"
+              git push --atomic origin "+$DEV_SHA:$WATERMARK_REF"
               echo "Promoted suite-v1 footprint unchanged for dev $DEV_SHORT and current==main ($PROMOTED_SHA); advanced watermark only."
               exit 0
             fi
-            echo "Footprint unchanged; aligning current and main atomically to $PROMOTED_SHA."
+            echo "Footprint unchanged; aligning current, main, and watermark atomically to $PROMOTED_SHA."
           else
             git commit -m "Promote aperture-harness suite-v1 from dev $DEV_SHORT" \
               --trailer "Source-Dev-SHA: $DEV_SHA" \
@@ -129,6 +133,6 @@ jobs:
           git push --atomic origin \
             "$PROMOTED_SHA:refs/heads/current" \
             "$PROMOTED_SHA:refs/heads/main" \
-            "refs/tags/$TAG"
-          git -C ../dev-src push --force origin "$DEV_SHA:$WATERMARK_REF"
-          echo "Atomically promoted dev $DEV_SHORT -> current & main ($PROMOTED_SHA), tag $TAG."
+            "refs/tags/$TAG" \
+            "+$DEV_SHA:$WATERMARK_REF"
+          echo "Atomically promoted dev $DEV_SHORT -> current, main & watermark ($PROMOTED_SHA), tag $TAG."
