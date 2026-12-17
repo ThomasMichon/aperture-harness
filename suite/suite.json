@@ -10,12 +10,12 @@
   },
   "apps": [
     {
-      "id": "citadel",
+      "id": "gantry",
       "kind": "command",
       "runtime": "node",
-      "entrypoint": "modules/citadel/cli.mjs",
+      "entrypoint": "modules/gantry/cli.mjs",
       "commands": [
-        "citadel"
+        "gantry"
       ]
     },
     {
