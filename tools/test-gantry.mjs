@@ -69,11 +69,16 @@ describe('gantry fleet manager, Bastion, carriers, and state contracts', () => {
     bastionLocalPort: 45123,
     localForwardPort: 45124,
     remotePort: 8797,
-    knownHostsFile: join(workDir, 'pinned_hosts'),
+    knownHostsFile: join(workDir, 'dir with space', 'pinned_hosts'),
     identityFile: join(workDir, 'id_ed25519'),
     hostKeyAlias: 'gateway-vm-1',
   });
+  assert.equal(sshFwdArgs[0], '-F');
+  assert.equal(sshFwdArgs[1], 'none');
   assert.ok(sshFwdArgs.includes('StrictHostKeyChecking=yes'));
+  assert.ok(sshFwdArgs.includes('GlobalKnownHostsFile=none'));
+  assert.ok(sshFwdArgs.includes('KnownHostsCommand=none'));
+  assert.ok(sshFwdArgs.includes(`UserKnownHostsFile="${resolve(join(workDir, 'dir with space', 'pinned_hosts'))}"`));
   assert.ok(sshFwdArgs.includes('IdentitiesOnly=yes'));
   assert.ok(sshFwdArgs.includes('127.0.0.1:45124:127.0.0.1:8797'));
   assert.ok(sshFwdArgs.includes('HostKeyAlias=gateway-vm-1'));
