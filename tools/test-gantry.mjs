@@ -7,7 +7,7 @@ import { dirname, join, resolve } from 'node:path';
 import { after, describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
-  allocateEphemeralLoopbackPort, buildBastionTunnelArgs, buildVmResourceId,
+  allocateEphemeralLoopbackPort, buildBastionSshForwardArgs, buildBastionTunnelArgs, buildVmResourceId,
 } from '../modules/gantry/azure-bastion.mjs';
 import {
   collectGatewayBuildFiles, computeGatewayRoleConfigHash, createDriverRegistry,
@@ -63,6 +63,32 @@ describe('gantry fleet manager, Bastion, carriers, and state contracts', () => {
 
   const freePort = await allocateEphemeralLoopbackPort();
   assert.ok(freePort > 0 && freePort <= 65535);
+
+  const sshFwdArgs = buildBastionSshForwardArgs({
+    sshUser: 'operator',
+    bastionLocalPort: 45123,
+    localForwardPort: 45124,
+    remotePort: 8797,
+    knownHostsFile: join(workDir, 'pinned_hosts'),
+    identityFile: join(workDir, 'id_ed25519'),
+    hostKeyAlias: 'gateway-vm-1',
+  });
+  assert.ok(sshFwdArgs.includes('StrictHostKeyChecking=yes'));
+  assert.ok(sshFwdArgs.includes('IdentitiesOnly=yes'));
+  assert.ok(sshFwdArgs.includes('127.0.0.1:45124:127.0.0.1:8797'));
+  assert.ok(sshFwdArgs.includes('HostKeyAlias=gateway-vm-1'));
+  assert.equal(sshFwdArgs[sshFwdArgs.length - 1], 'operator@127.0.0.1');
+  assert.throws(() => buildBastionSshForwardArgs({
+    sshUser: 'bad;user',
+    bastionLocalPort: 45123,
+    localForwardPort: 45124,
+    knownHostsFile: '/tmp/kh',
+  }), /Invalid SSH user/u);
+  assert.throws(() => buildBastionSshForwardArgs({
+    sshUser: 'operator',
+    bastionLocalPort: 45123,
+    localForwardPort: 45124,
+  }), /requires a pinned knownHostsFile/u);
 
   // 2. Gateway build context collection & deterministic configHash.
   const files = collectGatewayBuildFiles();

@@ -1,7 +1,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { createConnection, createServer } from 'node:net';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { buildCleanEnv } from '../containers/manager.mjs';
 import { runStdioToWebSocketBridge } from '../gateway/carriers.mjs';
 
@@ -11,6 +11,7 @@ import { runStdioToWebSocketBridge } from '../gateway/carriers.mjs';
 
 const SAFE_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 const SAFE_AZ_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
+const SAFE_SSH_USER_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u;
 const SAFE_VM_ID_RE = /^\/subscriptions\/[0-9a-f-]{36}\/resourceGroups\/[A-Za-z0-9._()-]{1,90}\/providers\/Microsoft\.Compute\/virtualMachines\/[A-Za-z0-9._-]{1,128}$/iu;
 
 function findOnPath(names) {
@@ -290,24 +291,168 @@ export async function runBastionStdioTcpProxy(opts) {
   }
 }
 
-// Opens an ephemeral Azure Bastion tunnel to a VM's private VNet port and bridges length-prefixed
-// `aperture-gw/1` frames over WebSocket to stdin/stdout.
-// Note: direct Bastion port-tunneling connects to the VM's private VNet NIC, so the Gateway container
-// must be explicitly published on that private interface (with NSG restrictions). For strictly
-// loopback-bound Gateways (`127.0.0.1`), carry an SSH local forward over port-22 Bastion instead.
+function findSshExecutable() {
+  if (process.platform === 'win32') {
+    const sys32 = join(process.env.SYSTEMROOT || 'C:\\Windows', 'System32', 'OpenSSH', 'ssh.exe');
+    if (existsSync(sys32)) return sys32;
+  }
+  for (const c of ['/usr/bin/ssh', '/usr/local/bin/ssh']) {
+    if (existsSync(c)) return c;
+  }
+  return 'ssh';
+}
+
+export function buildBastionSshForwardArgs({
+  sshUser,
+  bastionLocalPort,
+  localForwardPort,
+  remotePort = 8797,
+  knownHostsFile,
+  identityFile = null,
+  hostKeyAlias = null,
+} = {}) {
+  if (typeof sshUser !== 'string' || !SAFE_SSH_USER_RE.test(sshUser)) {
+    throw new Error(`Invalid SSH user for Bastion gateway carrier: "${sshUser}"`);
+  }
+  if (!Number.isSafeInteger(bastionLocalPort) || bastionLocalPort < 1 || bastionLocalPort > 65535) {
+    throw new Error(`Invalid bastionLocalPort: ${bastionLocalPort}`);
+  }
+  if (!Number.isSafeInteger(localForwardPort) || localForwardPort < 1 || localForwardPort > 65535) {
+    throw new Error(`Invalid localForwardPort: ${localForwardPort}`);
+  }
+  if (!Number.isSafeInteger(remotePort) || remotePort < 1 || remotePort > 65535) {
+    throw new Error(`Invalid remotePort: ${remotePort}`);
+  }
+  if (typeof knownHostsFile !== 'string' || !knownHostsFile.trim() || /[\r\n\0]/u.test(knownHostsFile)) {
+    throw new Error('Bastion SSH gateway carrier requires a pinned knownHostsFile');
+  }
+  if (hostKeyAlias !== null && hostKeyAlias !== undefined && (typeof hostKeyAlias !== 'string' || !SAFE_AZ_NAME_RE.test(hostKeyAlias))) {
+    throw new Error(`Invalid hostKeyAlias: "${hostKeyAlias}"`);
+  }
+  if (identityFile !== null && identityFile !== undefined && (typeof identityFile !== 'string' || !identityFile.trim() || /[\r\n\0]/u.test(identityFile))) {
+    throw new Error(`Invalid identityFile: "${identityFile}"`);
+  }
+  const args = [
+    '-N',
+    '-o', 'BatchMode=yes',
+    '-o', 'ExitOnForwardFailure=yes',
+    '-o', 'ConnectTimeout=30',
+    '-o', 'ServerAliveInterval=20',
+    '-o', 'ServerAliveCountMax=3',
+    '-o', 'StrictHostKeyChecking=yes',
+    '-o', 'UpdateHostKeys=no',
+    '-o', `UserKnownHostsFile=${resolve(knownHostsFile.trim())}`,
+    '-p', String(bastionLocalPort),
+    '-L', `127.0.0.1:${localForwardPort}:127.0.0.1:${remotePort}`,
+  ];
+  if (hostKeyAlias) args.push('-o', `HostKeyAlias=${hostKeyAlias}`);
+  if (identityFile) args.push('-i', resolve(identityFile.trim()), '-o', 'IdentitiesOnly=yes');
+  args.push(`${sshUser}@127.0.0.1`);
+  return args;
+}
+
+// Opens an ephemeral Azure Bastion tunnel and bridges length-prefixed `aperture-gw/1` frames
+// over WebSocket to stdin/stdout.
+// - Without `sshUser`: connects directly through Bastion to `remotePort` (VM private VNet NIC).
+// - With `sshUser` + `knownHostsFile`: tunnels port-22 Bastion and establishes a pinned SSH local
+//   forward to `127.0.0.1:<remotePort>` so the Gateway stays strictly loopback-only on the VM.
 export async function runBastionGatewayCarrier(opts) {
   const gwPath = typeof opts.path === 'string' && opts.path.startsWith('/') ? opts.path : '/gw';
-  const tunnel = await openBastionTunnel({ ...opts, remotePort: opts.remotePort ?? 8797 });
+  const targetGwPort = opts.remotePort ?? 8797;
+  const timeoutMs = opts.timeoutMs ?? 45_000;
+
+  if (!opts.sshUser) {
+    const tunnel = await openBastionTunnel({ ...opts, remotePort: targetGwPort, timeoutMs });
+    try {
+      await runStdioToWebSocketBridge({
+        wsUrl: `ws://127.0.0.1:${tunnel.localPort}${gwPath}`,
+        headers: opts.headers || {},
+        connectTimeoutMs: opts.connectTimeoutMs ?? 15_000,
+        input: opts.input || process.stdin,
+        output: opts.output || process.stdout,
+        onClose: () => tunnel.close(),
+      });
+    } finally {
+      tunnel.close();
+    }
+    return;
+  }
+
+  const khPath = typeof opts.knownHostsFile === 'string' && opts.knownHostsFile.trim() ? resolve(opts.knownHostsFile.trim()) : '';
+  if (!khPath || !existsSync(khPath)) {
+    throw new Error(`Pinned knownHostsFile not found: ${opts.knownHostsFile || '(unset)'}`);
+  }
+  const sshPort = opts.sshPort ?? 22;
+  const tunnel = await openBastionTunnel({ ...opts, remotePort: sshPort, timeoutMs });
+  let sshChild = null;
+  let cleanedUp = false;
+  const closeAll = () => {
+    if (cleanedUp) return;
+    cleanedUp = true;
+    if (sshChild) {
+      try { sshChild.kill(); } catch {}
+      sshChild = null;
+    }
+    tunnel.close();
+  };
   try {
+    const localWsPort = await allocateEphemeralLoopbackPort();
+    const ssh = opts.sshPath || findSshExecutable();
+    const sshArgs = buildBastionSshForwardArgs({
+      sshUser: opts.sshUser,
+      bastionLocalPort: tunnel.localPort,
+      localForwardPort: localWsPort,
+      remotePort: targetGwPort,
+      knownHostsFile: khPath,
+      identityFile: opts.identityFile || null,
+      hostKeyAlias: opts.hostKeyAlias || null,
+    });
+    const extraEnv = {};
+    if (process.env.SSH_AUTH_SOCK) extraEnv.SSH_AUTH_SOCK = process.env.SSH_AUTH_SOCK;
+    sshChild = (opts.spawnFn || spawn)(ssh, sshArgs, {
+      env: buildCleanEnv([dirname(ssh)], extraEnv),
+      windowsHide: true,
+      shell: false,
+      stdio: ['ignore', 'ignore', 'pipe'],
+    });
+    let sshStderr = '';
+    let sshExited = false;
+    let sshExitCode = null;
+    let sshSpawnErr = null;
+    if (sshChild.stderr) {
+      sshChild.stderr.on('data', chunk => {
+        if (sshStderr.length < 16_384) sshStderr += String(chunk);
+      });
+    }
+    sshChild.once('error', err => { sshSpawnErr = err; sshExited = true; });
+    sshChild.once('exit', code => { sshExitCode = code; sshExited = true; });
+
+    const deadline = Date.now() + timeoutMs;
+    let ready = false;
+    while (Date.now() < deadline) {
+      if (sshSpawnErr) throw new Error(`Failed to launch ssh for Bastion carrier: ${sshSpawnErr.message}`);
+      if (sshExited) {
+        throw new Error(`Bastion SSH forward exited early (${sshExitCode}): ${sshStderr.trim() || 'no stderr'}`);
+      }
+      if (await probeLoopbackPort(localWsPort, 300)) {
+        ready = true;
+        break;
+      }
+      await new Promise(r => setTimeout(r, 200));
+    }
+    if (!ready) {
+      throw new Error(`Timed out waiting ${timeoutMs}ms for Bastion SSH forward on 127.0.0.1:${localWsPort}: ${sshStderr.trim() || 'no stderr'}`);
+    }
+
     await runStdioToWebSocketBridge({
-      wsUrl: `ws://127.0.0.1:${tunnel.localPort}${gwPath}`,
+      wsUrl: `ws://127.0.0.1:${localWsPort}${gwPath}`,
       headers: opts.headers || {},
       connectTimeoutMs: opts.connectTimeoutMs ?? 15_000,
       input: opts.input || process.stdin,
       output: opts.output || process.stdout,
-      onClose: () => tunnel.close(),
+      onClose: closeAll,
     });
   } finally {
-    tunnel.close();
+    closeAll();
   }
 }
