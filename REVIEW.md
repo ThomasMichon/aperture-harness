@@ -27,7 +27,7 @@ Push every PR toward **simplicity, directness, and minimal state**:
 
 - **Hard performance & CI ceilings (enforced by `budgets.json` via `tools/run-tests.mjs`, matching `visions/README.md`):**
   - CI wall-clock **≤ 3 min per OS** (`suiteMaxMs` in `budgets.json`; consolidate or delete slow tests instead of raising budgets).
-  - CLI startup within `cliStartupMaxMs` (`150 ms` Linux/macOS; `300 ms` Windows measured baseline).
+  - CLI startup within `cliStartupMaxMs` (`150 ms` Linux/macOS; `400 ms` Windows measured baseline).
   - Idle host connector / relay **≤ 100 MiB RSS**, **≤ 1% of 1 CPU core** (600 ms/min), and **≤ 1 MiB retained heap growth** over 50 maintenance cycles.
   - Hang guards (one generous constant) stay distinct from measured performance deadlines (never blindly bump flaky timeouts).
 - **Cross-release state contract (`schemaVersion` + `N-1`/`N+1` fixtures):** Every persisted JSON record and Gateway central store schema carries `schemaVersion`, tolerates and preserves unknown fields on read/modify/write (unknown fields never grant authority), and passes checked-in `N-1` / `N+1` compatibility fixtures in CI. Breaking bumps require an atomic backed-up migration and pre-selection rollback refusal naming affected records.

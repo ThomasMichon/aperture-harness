@@ -100,23 +100,39 @@ jobs:
           CANDIDATE_EPOCH=0
           CANDIDATE_TAG=""
 
-          while IFS= read -r tag; do
-            [ -z "$tag" ] && continue
-            base="${tag#promoted/current/}"
-            epoch="${base%%-*}"
-            if ! [[ "$epoch" =~ ^[0-9]+$ ]]; then
-              continue
+          # Collect all promoted/current/* tags whose commit is on origin/current, ordered chronologically by epoch.
+          # Measure ACTUAL unbroken residency on current: from this tag's promotion epoch until the next promotion epoch (or NOW if latest).
+          TAGS_SORTED=()
+          while IFS= read -r line; do
+            [ -z "$line" ] && continue
+            TAGS_SORTED+=("$line")
+          done < <(
+            git tag -l 'promoted/current/*' | while IFS= read -r tag; do
+              [ -z "$tag" ] && continue
+              base="${tag#promoted/current/}"
+              epoch="${base%%-*}"
+              if ! [[ "$epoch" =~ ^[0-9]+$ ]]; then continue; fi
+              sha=$(git rev-parse "${tag}^{commit}" 2>/dev/null || true)
+              [ -z "$sha" ] && continue
+              if ! git merge-base --is-ancestor "$sha" origin/current; then continue; fi
+              printf '%s %s %s\n' "$epoch" "$sha" "$tag"
+            done | sort -n -k1,1
+          )
+
+          COUNT=${#TAGS_SORTED[@]}
+          for ((i = 0; i < COUNT; i++)); do
+            read -r epoch sha tag <<< "${TAGS_SORTED[$i]}"
+            if [ "$((i + 1))" -lt "$COUNT" ]; then
+              read -r next_epoch _ _ <<< "${TAGS_SORTED[$((i + 1))]}"
+              end_epoch="$next_epoch"
+            else
+              end_epoch="$NOW"
             fi
-            sha=$(git rev-parse "${tag}^{commit}" 2>/dev/null || true)
-            [ -z "$sha" ] && continue
-            if ! git merge-base --is-ancestor "$sha" origin/current; then
-              continue
-            fi
+            soak_sec=$((end_epoch - epoch))
             if [ "$SOURCE_REF" != "current" ] && [ "$sha" != "$SOURCE_REF" ]; then
               continue
             fi
-            age=$((NOW - epoch))
-            if [ "$age" -lt "$MIN_SOAK_SEC" ]; then
+            if [ "$soak_sec" -lt "$MIN_SOAK_SEC" ]; then
               continue
             fi
             if [ "$epoch" -ge "$CANDIDATE_EPOCH" ]; then
@@ -124,7 +140,7 @@ jobs:
               CANDIDATE="$sha"
               CANDIDATE_TAG="$tag"
             fi
-          done < <(git tag -l 'promoted/current/*' | sort)
+          done
 
           if [ -z "$CANDIDATE" ]; then
             if [ "$SOURCE_REF" = "current" ]; then

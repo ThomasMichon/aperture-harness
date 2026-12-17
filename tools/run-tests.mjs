@@ -39,13 +39,21 @@ function parseArgs(argv) {
   return opts;
 }
 
+const ALLOWED_OS_ENV_KEYS = new Set([
+  'PATH', 'PATHEXT', 'SYSTEMROOT', 'SYSTEMDRIVE', 'WINDIR', 'COMSPEC',
+  'PROGRAMDATA', 'PROGRAMFILES', 'PROGRAMFILES(X86)', 'COMMONPROGRAMFILES',
+  'NUMBER_OF_PROCESSORS', 'PROCESSOR_ARCHITECTURE', 'OS',
+  'LANG', 'LC_ALL', 'TERM', 'TZ', 'CI', 'GITHUB_ACTIONS',
+]);
+
 function buildSandboxedEnv(sandboxRoot) {
   const home = join(sandboxRoot, 'home');
   const localAppData = join(sandboxRoot, 'localappdata');
   const appData = join(sandboxRoot, 'appdata');
+  const runtimeDir = join(sandboxRoot, 'run');
   const tmp = join(sandboxRoot, 'tmp');
   const gitConfig = join(sandboxRoot, 'gitconfig');
-  for (const d of [home, localAppData, appData, tmp]) mkdirSync(d, { recursive: true });
+  for (const d of [home, localAppData, appData, runtimeDir, tmp]) mkdirSync(d, { recursive: true });
   writeFileSync(gitConfig, '[core]\n  autocrlf = false\n');
 
   const overrides = {
@@ -56,6 +64,7 @@ function buildSandboxedEnv(sandboxRoot) {
     XDG_CONFIG_HOME: join(home, '.config'),
     XDG_STATE_HOME: join(home, '.local', 'state'),
     XDG_DATA_HOME: join(home, '.local', 'share'),
+    XDG_RUNTIME_DIR: runtimeDir,
     TEMP: tmp,
     TMP: tmp,
     TMPDIR: tmp,
@@ -64,11 +73,13 @@ function buildSandboxedEnv(sandboxRoot) {
     APERTURE_TEST_SANDBOX: sandboxRoot,
   };
 
+  // Inherit only required OS runtime variables so caller credentials (AZURE_CONFIG_DIR, SSH_AUTH_SOCK, etc.) never leak.
   const overrideUpper = new Set(Object.keys(overrides).map(k => k.toUpperCase()));
   const env = {};
   for (const [k, v] of Object.entries(process.env)) {
     if (v === undefined) continue;
-    if (overrideUpper.has(k.toUpperCase())) continue;
+    const upper = k.toUpperCase();
+    if (!ALLOWED_OS_ENV_KEYS.has(upper) || overrideUpper.has(upper)) continue;
     env[k] = v;
   }
   Object.assign(env, overrides);
@@ -132,6 +143,7 @@ function runInContainer(opts) {
     'node:22-alpine',
     'node', 'tools/run-tests.mjs', '--tier', 'unit', '--in-container',
     ...(opts.ci ? ['--ci'] : []),
+    ...(opts.skipStartup ? ['--no-startup-check'] : []),
   ];
   const res = spawnSync('podman', args, { stdio: 'inherit', windowsHide: true });
   if (res.error) {

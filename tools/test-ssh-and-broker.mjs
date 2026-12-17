@@ -40,8 +40,17 @@ describe('ssh-config and admin-broker', () => {
   const stubPath = join(root, 'aperture-harness', 'bin', 'gateway.cmd');
   const keyDir = join(root, 'admin-keys');
   const cacheDir = join(root, 'admin-grant-cache');
-  let ext;
-  let initRes;
+  const ext = scanExternalSshAliases(sshDir);
+
+  function ensureKey(keyId) {
+    if (!existsSync(adminKeyPaths(keyDir, keyId).privatePath)) {
+      return initAdminKey({ keyDir, keyId, allowUac: false, lockAcl: false });
+    }
+    return {
+      event: 'already-initialized',
+      publicKeyPem: readFileSync(adminKeyPaths(keyDir, keyId).publicPath, 'utf8'),
+    };
+  }
 
   const workManifest = {
     schemaVersion: 1,
@@ -88,10 +97,10 @@ describe('ssh-config and admin-broker', () => {
   };
 
   test('external SSH alias scan and fail-closed cross-harness conflict detection', () => {
-    ext = scanExternalSshAliases(sshDir);
-    assert.ok(ext.has('legacy-box'));
-    assert.ok(ext.has('box-shared'));
-    assert.ok(ext.has('personal-direct'));
+    const scanned = scanExternalSshAliases(sshDir);
+    assert.ok(scanned.has('legacy-box'));
+    assert.ok(scanned.has('box-shared'));
+    assert.ok(scanned.has('personal-direct'));
 
     const failPlan = resolveHarnessFleets([workManifest, homeManifest], { conflictPolicy: 'fail', externalAliases: ext });
     assert.equal(failPlan.ok, false);
@@ -182,7 +191,7 @@ describe('ssh-config and admin-broker', () => {
   });
 
   test('admin grant broker init, session caching, single-use nonce, and tamper eviction', () => {
-    initRes = initAdminKey({ keyDir, keyId: 'work-adm', allowUac: false, lockAcl: false });
+    const initRes = initAdminKey({ keyDir, keyId: 'work-adm', allowUac: false, lockAcl: false });
     assert.equal(initRes.event, 'admin-key-initialized');
     assert.ok(existsSync(adminKeyPaths(keyDir, 'work-adm').privatePath));
     assert.ok(existsSync(adminKeyPaths(keyDir, 'work-adm').publicPath));
@@ -253,6 +262,7 @@ describe('ssh-config and admin-broker', () => {
   });
 
   test('[os-boundary] CLI admin-grant, admin-revoke, admin-init, and ssh-config audit', () => {
+    ensureKey('work-adm');
     const cliGrant = runCli([
       'admin-grant', '--target', 'laptop1', '--principal', 'alice@example.org',
       '--namespace', 'work', '--scope', 'session', '--key-id', 'work-adm',
@@ -306,7 +316,8 @@ describe('ssh-config and admin-broker', () => {
       policy: { conflictPolicy: 'namespace-only' },
     }), /disallowed character/u);
 
-    const initHome = initAdminKey({ keyDir, keyId: 'home-adm', allowUac: false, lockAcl: false });
+    ensureKey('work-adm');
+    const initHome = ensureKey('home-adm');
     const homeWild = requestAdminGrant({ keyDir, keyId: 'home-adm', cacheDir, namespace: 'home', principal: 'alice@example.org', targetMachine: '*', scope: 'session', ttlSec: 600, allowUac: false });
     const homeExact = requestAdminGrant({ keyDir, keyId: 'home-adm', cacheDir, namespace: 'home', principal: 'alice@example.org', targetMachine: 'nas', scope: 'session', ttlSec: 600, allowUac: false });
     const workSaved = requestAdminGrant({ keyDir, keyId: 'work-adm', cacheDir, namespace: 'work', principal: 'alice@example.org', targetMachine: 'laptop1', scope: 'session', ttlSec: 600, allowUac: false });

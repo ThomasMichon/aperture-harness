@@ -274,6 +274,12 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
   });
 
   test('pluggable stdio carrier and unauthenticated client rejection', async () => {
+    await masterConn.registerProvider({
+      service: 'stdio-probe-svc',
+      role: 'authority',
+      generation: 1,
+      onStream() { return { ok: true }; },
+    });
     const c2s = new PassThrough();
     const s2c = new PassThrough();
     hub.attachStdio(c2s, s2c);
@@ -298,8 +304,8 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
       },
     });
     await stdioConn.start();
-    const stdioDisc = await stdioConn.discover({ service: 'chamber-roster' });
-    assert.ok(stdioDisc.length >= 2, 'Stdio carrier must see full Hub service registry');
+    const stdioDisc = await stdioConn.discover({ service: 'stdio-probe-svc' });
+    assert.ok(stdioDisc.length >= 1, 'Stdio carrier must see full Hub service registry');
     await stdioConn.close();
 
     // 7. Reject unauthenticated client cleanly
@@ -313,9 +319,27 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
   });
 
   test('stream parity, open-ok spoof guard, >1 MiB chunked transfer, CLI helpers, and close()', async () => {
+    await masterConn.registerProvider({
+      service: 'parity-roster',
+      role: 'authority',
+      generation: 2,
+      onStream(stream) {
+        stream.onData(d => { stream.write(Buffer.concat([Buffer.from('AUTH-GEN2:'), d])); });
+        return { ok: true };
+      },
+    });
+    await edgeBConn.registerProvider({
+      service: 'parity-ssh',
+      role: 'user',
+      generation: 1,
+      onStream(stream) {
+        stream.onData(d => { stream.write(Buffer.concat([Buffer.from('USER-SSH:'), d])); });
+        return { ok: true };
+      },
+    });
     // 8. Regression: bidirectional streamId parity (nodeB handles inbound stream AND opens outbound stream simultaneously!)
-    const inboundHold = await edgeAConn.openStream({ service: 'ssh', role: 'user', machineId: 'workstation-b' });
-    const outboundFromB = await edgeBConn.openStream({ service: 'chamber-roster' });
+    const inboundHold = await edgeAConn.openStream({ service: 'parity-ssh', role: 'user', machineId: 'workstation-b' });
+    const outboundFromB = await edgeBConn.openStream({ service: 'parity-roster' });
     const outBReply = collectOnce(outboundFromB.stream, 'AUTH-GEN2:from-b'.length);
     outboundFromB.stream.write('from-b');
     assert.equal((await outBReply).toString('utf8'), 'AUTH-GEN2:from-b');

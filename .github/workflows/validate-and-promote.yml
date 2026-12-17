@@ -60,9 +60,20 @@ jobs:
           git clone --depth=50 --branch "$SEED_REF" "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" out
           git -C out fetch --no-tags origin main:refs/remotes/origin/main
 
-          # Reject stale delayed dev runs so an older commit cannot roll back current.
+          # Reject stale delayed dev runs and make exact-SHA retries repeat-safe (no duplicate promotedAt commit).
           LAST_DEV=$(git -C out log -1 --format='%(trailers:key=Source-Dev-SHA,valueonly)' | tr -d '[:space:]')
           if [ -n "$LAST_DEV" ]; then
+            if [ "$LAST_DEV" = "$DEV_SHA" ]; then
+              EXISTING_SHA=$(git -C out rev-parse HEAD)
+              MAIN_SHA=$(git -C out rev-parse origin/main)
+              if [ "$CUR_RC" -eq 0 ] && [ "$EXISTING_SHA" = "$MAIN_SHA" ]; then
+                echo "dev $DEV_SHORT was already promoted ($EXISTING_SHA) and current==main; skipping duplicate promotion."
+                exit 0
+              fi
+              echo "dev $DEV_SHORT was already promoted ($EXISTING_SHA); repairing current/main alias atomically."
+              git -C out push --atomic origin "$EXISTING_SHA:refs/heads/current" "$EXISTING_SHA:refs/heads/main"
+              exit 0
+            fi
             if ! git -C dev-src merge-base --is-ancestor "$LAST_DEV" "$DEV_SHA"; then
               echo "::error::Refusing stale promotion: $LAST_DEV is not an ancestor of $DEV_SHA."
               exit 1
