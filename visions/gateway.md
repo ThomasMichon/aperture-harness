@@ -1,4 +1,4 @@
-# Aperture Gateway: Named Tunnel Hub & Dual-Tier Fleet SSH
+# Aperture Gateway: Named Tunnel Hub, Global State & Dual-Tier Fleet SSH
 
 Part of the [Aperture Harness vision](README.md).
 
@@ -11,6 +11,14 @@ Aperture Gateway is a **tunnel-service container** where every service in the fl
 - **`machineId` & `generation`**: owning machine and Switchframe/container generation number.
 
 Consumers never memorize IP addresses or static localhost ports. A CLI, SSH `ProxyCommand`, or container client opens a named stream through its local Gateway connector over a per-user **Named Pipe** (Windows) or **Unix domain socket** (macOS/Linux), and Gateway routes the multiplexed binary stream to the matching registered provider.
+
+## Centralized global state & stateless satellites
+
+Gateway is the fleet's single authoritative store for global state so containerized satellites (Bridge, Chamber, MCP proxies, Search/Chronicle) remain stateless and replaceable:
+
+- **What Gateway owns centrally:** Fleet presence and capability rosters, active agent sessions, task/ask routing, handoff batons, and the **global catalog of machine-resident durable assets** (Git worktrees, product checkouts, build artifacts, and prototypes tracked by `(machineId, path, repo, branch, owner, lease)`).
+- **Disk vs. Gateway boundary:** Actual Git worktrees, source repositories, artifacts, and prototypes stay on real machine disks—never inside ephemeral container layers or Switchframe slots. Disk is the source of truth for files and Git refs; Gateway owns global discovery, ownership, and leases reconciled from stateless host probes rather than fragile duplicated registries on every workstation.
+- **Version-over-version state contract:** Gateway's durable store (versioned JSON or single embedded `node:sqlite` database) carries an explicit `schemaVersion`, uses strictly additive schema evolution within a version, takes an automatic pre-migration snapshot backup before any version bump, closes cleanly on container stop/upgrade, and passes checked-in `N-1` / `N+1` compatibility fixtures in CI. Breaking bumps refuse incompatible rollback **before** activation, naming affected records and the backup path.
 
 ## Zero-downtime generation handover
 

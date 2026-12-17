@@ -2,28 +2,44 @@
 
 An operator can connect machines, run persistent containerized agent sessions, broker credentials safely, and isolate workspaces across a personal or enterprise fleet—without manual daemon repairs, hardcoded localhost ports, or organization-specific assumptions baked into the core suite.
 
-## Container-first, federated execution
+## Four on the host; everything else in containers
 
-- **Pluggable OCI runtimes with configurable engine policy:** Support multiple OCI runtimes (**Podman** preferred by default for rootless operation and zero Desktop conflicts, alongside **`nerdctl`** and **Docker** as selectable options). Consuming harnesses or machine configs can restrict allowed engines (for example disallowing Docker on enterprise fleets without Docker licensing) without imposing that restriction upstream on personal/home fleets.
-- **Thin host substrate:** Host machines run only the minimal native connectors required to integrate with the OS: **Switchframe** (installer and Supervisor), the **Gateway Host Connector** (outbound tunnel, local IPC pipe/socket, dual-tier SSH bridge), the **Container Manager** (Podman / OSS OCI lifecycle), and the **Vault Auth Relay** (interactive OS/keychain credential brokering). Suite tools ship through Switchframe's stable outer `PATH` binstubs with isolated runtimes so host Python (such as 3.9) and global `PATH` stay untouched and callers never need to adjust env vars.
-- **Containerized services everywhere:** The Gateway tunnel hub, Bridge (including container-hosted Copilot SDK 2.0 AHP servers), Chamber workspace runners, and supporting services run in rootless OCI containers—updated cleanly by redeploying container images or by running Switchframe inside long-lived containers.
-- **Authority vs. proxy federation:** Always-on hosts run authoritative (`authority`) service instances that hold canonical fleet rosters and durable state. Developer workstations and laptops run thin `proxy` instances that defer to `authority` when online and continue local work with explicit stale-state markers when disconnected.
+Host machines stay minimal, predictable, and boring. Only **four** components run natively on any user machine:
 
-## Strict portability, layered config, and schema evolution
+1. **Switchframe** — atomic per-user auto-updater and single Supervisor.
+2. **Gantry** — OCI container manager (**Podman** preferred by default, with **`nerdctl`** and **Docker** selectable under layered `allowedEngines` policy) and multi-machine compute/driver manager.
+3. **SSH / Relay (Gateway Host Connector)** — outbound tunnel, per-user Named Pipe / Unix socket IPC, parallel `60-aperture-gw-<ns>.conf` SSH layer, and dual-tier user/admin SSH.
+4. **Vault (Host Auth Relay)** — thin bridge to user-space credentials (OS keychain, credential managers, identity brokers) issuing short-lived, scope-bound tokens on demand without ever exporting reusable secrets into images or config repos.
 
-- **Zero hardcoded ownership or org assumptions:** Repository URLs, domains, DNS names, and authentication providers come strictly from layered configuration or external companion suites.
-- **Four-layer dynamic config propagation:** Every suite app and service resolves effective configuration in predictable precedence order: **(1) base suite defaults → (2) consuming harness overlay → (3) operator knowledge/config repository → (4) machine-local overrides**. After any upstream promotion or config-repo update, one-off CLI invocations pick up the updated merged config immediately at startup, and long-running services watch layer change pointers (`fs.watch` plus a backup check) and reload in-process.
-- **Atomic whole-suite install + config-driven app self-election:** Switchframe installs complete suites atomically. Individual apps and services elect whether to run or remain dormant based on the machine's layered loadout configuration—avoiding partial-suite install complexity while giving per-machine control.
-- **Versioned contracts & forward tolerance:** Every wire protocol (`aperture-gw/1`), suite manifest (`suite-v1`), and configuration file decouples schema version from release version and ignores or warns on unknown fields so machines at mixed versions coexist smoothly during rolling promotions.
+No fifth host daemon, host-side agent orchestrator, or host-side Python/npm package tree is permitted. Host-native tools stay **zero-dependency** (inspectable JS on the bundled runtime or single binaries) exposed through Switchframe's stable outer `PATH` stubs.
+
+**Everything past those four runs in replaceable OCI containers** — the Aperture Gateway hub, Bridge (containerized agent/AHP hosts, dispatch, peer messaging, handoffs), Chamber (isolated build/test/worktree workspaces), authenticated MCP proxies, and search/chronicle workers. Containing complex and fast-evolving workloads keeps messiness and failure isolated to disposable containers whose rollback is reverting a single immutable image digest.
+
+## Centralized global state in Gateway, stateless satellites, and tracked machine assets
+
+- **Central state authority in Gateway:** Global fleet state lives centrally in the authoritative **Aperture Gateway** container inside a single schema-versioned store: machine/container presence, agent sessions, task/ask routing, handoff batons, and the global catalog of machine-resident durable assets.
+- **Stateless/replaceable satellites:** Containerized services operate as satellites against Gateway rather than duplicating local databases across workstations.
+- **Machine-resident durable assets:** Git worktrees, product repositories, build artifacts, and prototypes live on actual machine disks (never inside ephemeral container layers or Switchframe slots). Disk remains the source of truth for Git/files; Gateway holds global tracking, ownership, and leases reconciled from stateless host probes.
+
+## Strict portability, layered config, and cross-release state contracts
+
+- **Zero hardcoded ownership or org assumptions:** Repository URLs, domains, DNS names, cloud compute drivers, and authentication providers come strictly from layered configuration or consuming harnesses.
+- **Four-layer dynamic config propagation:** Every suite app and service resolves effective configuration in predictable precedence order: **(1) base suite defaults → (2) consuming harness overlay → (3) operator knowledge/config repository → (4) machine-local overrides**. Consuming harnesses act as consumers and configurators behind the scenes while users and agents invoke `aperture-harness` and `switchframe` directly on `PATH`.
+- **Atomic whole-suite install + config-driven app self-election:** Switchframe installs complete suites atomically. Individual apps and services elect whether to run or remain dormant based on layered configuration.
+- **Cross-release state contract:** Every persisted JSON file and Gateway store schema carries an explicit `schemaVersion`. Readers validate known fields, tolerate unknown fields at every level, and preserve them on read/modify/write (unknown fields never grant authority). Release `N` reads both `N-1` and `N+1` records within the same schema version, guarded in CI by checked-in fixtures. Breaking schema bumps require an atomic backed-up migration and a pre-selection rollback refusal naming affected records. Rollback selects a prior Switchframe slot or container image digest — never accumulating per-bugfix legacy-behavior environment variable flags.
+- **Two-track release train:** `dev` promotes automatically to **`current`** for dogfood/pilot hosts, and cuts weekly (plus qualified hotfixes) to **`stable`** for ordinary installations.
 
 ## Operational invariants for services and tooling
 
-- **Standby on missing or invalid config:** Long-running services always start cleanly even when configuration is absent or invalid (or when the machine's loadout elects them dormant). Instead of crash-looping, they report `awaiting-config` or `dormant`, watch for changes via `fs.watch` plus a backup check, and activate automatically once enabled with valid config.
-- **On-demand authentication (zero ambient secrets):** Services always start cleanly even when credentials are unavailable or expired. Authentication is pulled on-demand per connection or request from an explicit configured provider (token file, credential command, or local broker), never frozen as upfront startup constants, stored in config repos, baked into container images, or read from ambient environment variables.
-- **Explicit sequenced gates (for elevated, loadout-altering, or disruptive steps):** Routine updates run hands-off without user prompts. On-machine steps that require Windows UAC (or elevated host privilege), alter machine loadouts, or risk shutting down or disrupting active work sit behind explicit, sequenced gates. Downstream work accumulates cleanly behind the gate until an authorized agent or the user running a single activation command releases it.
+- **Guard real harm only:** Every refusal or check must name the concrete harm it prevents (wrong machine, credential/data leak, unverified code, crossing OS user/account boundaries, deleting unowned files). Run operations and report native failure causes instead of chains of brittle pre-assertions.
+- **Standby on missing or invalid config:** Long-running services always start cleanly even when configuration is absent or invalid (or when elected dormant), reporting `awaiting-config` or `dormant` and self-activating via `fs.watch` + backup check once valid.
+- **On-demand authentication (zero ambient secrets):** Services always start cleanly even when credentials are unavailable or expired. Credentials are pulled on-demand per connection or request from an explicit configured provider — never frozen at startup, stored in config repos, baked into images, or read from ambient env vars.
+- **Explicit sequenced gates:** Routine updates run hands-off. Elevated host steps (Windows UAC / Linux `sudo`), loadout changes, or destructive teardowns wait behind explicit sequenced gates until activated.
+- **Lean by default — everything earns its cost:** Every mechanism, option, dependency, and test requires an agreed need and stays within hard budgets: CLI cold startup ≤ 150 ms, idle host connector/relay ≤ 100 MiB RSS / ≤ 1% of 1 CPU core (600 ms/min) / ≤ 1 MiB retained heap growth over 50 maintenance cycles, and CI wall-clock ≤ 3 min per OS. Deterministic work lives in tested commands; skills hold judgment only.
 
 ## Related visions
 
-- [Citadel: Fleet Manager & Auto-Deployer](citadel.md)
-- [Aperture Gateway](gateway.md)
+- [Gantry: Multi-Machine & Container Fleet Manager](gantry.md)
+- [Aperture Gateway: Named Tunnel Hub, Global State & Dual-Tier SSH](gateway.md)
+- [Aperture Vault: Thin Host Auth Relay](vault.md)
 - [Aperture Container Manager](containers.md)

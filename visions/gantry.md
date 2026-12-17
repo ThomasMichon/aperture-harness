@@ -1,0 +1,41 @@
+# Gantry: Multi-Machine & Container Fleet Manager
+
+Part of the [Aperture Harness vision](README.md).
+
+## Four-layer platform model
+
+Aperture separates installation, container/machine orchestration, service routing/global state, and compute/transport plumbing into four clean layers:
+
+1. **Switchframe** keeps **Gantry** (and the rest of the 4-piece host substrate) updated atomically across host machines using immutable slots, short Windows `MAX_PATH`-safe roots, zero-dependency host suites, and zero-UAC silent updates.
+2. **Gantry** is the multi-machine and container fleet manager and auto-deployer—a lightweight, declarative orchestrator that keeps machines reachable and containerized roles (Gateway, Bridge, Chamber, MCP proxies, Search/Chronicle) running at their desired immutable image digests across selectable OCI runtimes (**Podman** preferred, **`nerdctl`**, or **Docker**, governed by layered `allowedEngines` policy).
+3. **Aperture Gateway** is the **primary role** created, deployed, and managed by Gantry—hosting the fleet's named tunnel hub and central global state store (`authority`) on an always-on Linux machine while connecting operator workstations (`gateway connect`).
+4. **Machine drivers, machine configurators, and transport carriers** plug into Gantry so cloud compute provisioning, machine lifecycle, and network traversal stay decoupled from Gantry's core reconciler and from any single organization.
+
+## Pluggable machine drivers & transport carriers
+
+Gantry keeps **compute provisioning** separate from **network transport**:
+
+- **Machine / compute drivers** implement a compact, repeat-safe lifecycle contract (`list`, `inspect`, `ensure`, `start`, `stop`, `create`, `delete`, `exec`):
+  - **Built-in public drivers:** `local` (current host) and `ssh` (standard OpenSSH Linux host with strict host-key verification).
+  - **External CLI drivers & machine configurators:** Consuming harnesses (such as organization-specific cloud dev-environment suites) supply external JSON-over-stdout drivers discovered opportunistically from Switchframe's active suite slots—keeping org-specific CLIs completely outside public `aperture-harness` while letting users and agents invoke Gantry directly.
+- **Transport / ingress carriers** traverse private networks with zero static localhost ports:
+  - Direct TLS / internal LAN DNS with external HTTPS tunnel fallback (such as **Cloudflare Tunnel**),
+  - Public **Azure Bastion** ephemeral-port tunnels (`az network bastion tunnel`) and pinned SSH local forwards for loopback-only targets,
+  - Any companion `stdio-cmd` carrier speaking length-prefixed `aperture-gw/1` frames.
+
+## Declarative fleet reconciliation & safe container cutover
+
+An operator describes machines, namespaces, and desired containerized roles in a declarative fleet specification (layered from the consuming harness overlay and operator knowledge/config repo):
+
+- **One-shot and optional continuous sweep modes:** Operators and agents run explicit one-shot reconciliation (with `--dry-run` planning), or enable an optional resident sweep on controller-role machines that reacts to upstream harness/config-repo updates.
+- **Machine readiness & OCI runtime policy gate:** Gantry ensures each target machine is running through its driver before container operations, and enforces the active `allowedEngines` policy. When no allowed OCI runtime is installed on a host, installing one surfaces as an explicit sequenced gate (such as Linux `sudo` installation).
+- **Deterministic idempotency & immutable image-digest pinning:** Before touching any healthy container, Gantry hashes the role's image digest, runtime configuration, mounts, ports, and namespace. Re-running reconciliation when the live container already matches returns `unchanged`. Managed resources carry namespace ownership so distinct harnesses never overwrite each other's containers or configs.
+- **Safe cutover with instant image rollback:** Replacement images are built or pulled before stopping the running container, and runtime configuration is written per revision so rollback restores the previous container and untouched config immediately if startup or live `/healthz` verification fails.
+- **Non-destructive auto-convergence vs. gated disruption:** Routine non-destructive convergence (image updates, config refreshes, bounded managed-image pruning) runs hands-off; destructive or disruptive actions (deleting machines/VMs, wiping durable volumes, elevated host setup, or disruptive loadout changes) wait behind explicit sequenced gates until activated.
+
+## Dynamic config pickup across Switchframe suites, harnesses, and knowledge repos
+
+When Switchframe manages `aperture-harness` alongside a consuming harness and an operator's knowledge/config repo:
+
+- **One-off tool calls** discover registered Switchframe suites and read their active slot's declared overlays opportunistically at startup, invoking companion drivers through each suite's stable outer `bin/` stub (never versioned slot paths, never requiring callers to alter `PATH`).
+- **Long-running services** watch their configuration files and upstream suite/config-repo pointers via `fs.watch` plus a backup check, reloading in-process (or entering standby if temporarily invalid or elected dormant) without manual restarts.
