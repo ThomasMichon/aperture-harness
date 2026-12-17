@@ -4,16 +4,18 @@ This file guides automated (Copilot) and human pull-request reviews for `apertur
 
 ## 1. Branch & governance checks
 
-- **Target branch:** Flag any human/feature PR targeting `main` directly. Routine changes must target `dev`; `main` holds promoted Switchframe `suite-v1` footprints generated automatically by `.github/workflows/validate-and-promote.yml`.
+- **Target branch:** Flag any human/feature PR targeting `main`, `current`, or `stable` directly. Routine changes must target `dev`; release tracks (`current` / `main` and weekly/hotfix `stable`) hold promoted Switchframe `suite-v1` footprints generated automatically by `.github/workflows/validate-and-promote.yml`.
 - **Workflow & CODEOWNERS lockdown:** Changes to `.github/workflows/`, `.github/actions/`, or `.github/CODEOWNERS` are restricted to `@ThomasMichon`.
 
-## 2. Guard fiercely against over-engineering
+## 2. Guard fiercely against over-engineering & enforce the 4-host-piece cap
 
 Push every PR toward **simplicity, directness, and minimal state**:
 
+- **Hard 4-piece host boundary:** Only **Switchframe**, **Gantry** (containers + compute drivers), **SSH/Relay** (Gateway host connector), and **Vault** (thin host auth relay) may run natively on user machines. Reject any fifth host daemon, host-side agent orchestrator, or host-side Python/npm package dependency — everything past those four ships as a replaceable OCI container.
 - **Reject bureaucratic machinery:** Flag and push back on qualification receipts, provenance chains, custody ledgers, capability-negotiation matrices, lock-supervision wrappers, or layered preflight verifiers where a simple atomic write, Ed25519/SHA-256 verification, or idempotent operation suffices.
-- **Keep dependencies and footprint lean:** Prefer zero external runtime dependencies (or locked prebuilt wheels/tarballs when genuinely required), inspectable source, and small single-purpose modules. Avoid speculative abstractions with a single caller.
-- **Prefer removing fragile state over guarding it:** If an edge case exists because two components duplicate state or hold static ports, push to eliminate the duplication rather than adding repair/reconciliation layers.
+- **Guard real harm only:** Every refusal or check must name the concrete harm it prevents (wrong machine, credential/data leak, unverified code, crossing OS user/account boundaries, deleting unowned files). Prefer running the operation and reporting native errors over brittle chains of preemptive assertions.
+- **No per-bugfix killswitch env-var flags:** Rollback happens at the immutable Switchframe slot or container image digest level, never by accumulating `DISABLE_*_FIX` environment variables.
+- **Keep dependencies and footprint lean:** Host-native modules stay strictly zero-dependency inspectable JS (or single binaries) with small single-purpose files (flag files exceeding ~1,000 LOC for cohesive decomposition). Prefer deleting/consolidating code and redundant tests over adding guards around duplicated state.
 - **Stay proportional (avoid over-defensiveness):** Flag concrete bugs, data loss, security flaws, or invariant violations — do not demand speculative multi-actor locking, redundant fallback layers, or ceremony beyond the component's real operational scope.
 
 ## 3. Enforce repeat-safe message protocols & CLIs
@@ -21,24 +23,29 @@ Push every PR toward **simplicity, directness, and minimal state**:
 - **Consumer-side idempotency:** Every wire operation, RPC, and IPC message must tolerate duplicate delivery, reconnects, and stale generations cleanly at the consumer (via generation numbers, stream-ID parity, replay-checked nonces, or caller-supplied deduplication/idempotency keys). Never rely on fragile distributed "exactly-once" assumptions.
 - **Repeat-safe, transparent CLIs:** Calling a CLI command twice (`ssh-config`, `admin-init`, `admin-grant`, `admin-revoke`, `connect`, etc.) must be safe and report clearly what already exists (`cached: true`, `unchanged`, `already initialized`) — supporting caller-supplied dedupe keys for any retriable state mutation.
 
-## 4. Protect performance and Switchframe auto-update compatibility
+## 4. Protect performance, CI budgets, and cross-release state compatibility
 
+- **Hard performance & CI ceilings (tracked in `budgets.json`):**
+  - CI wall-clock **≤ 3 min per OS** (consolidate or delete slow tests instead of raising budgets).
+  - CLI cold startup **≤ 150 ms**.
+  - Idle host connector / relay **≤ 100 MiB RSS**, **≤ 1% of 1 CPU core** (600 ms/min), and **≤ 1 MiB retained heap growth** over 50 maintenance cycles.
+  - Hang guards (one generous constant) stay distinct from measured performance deadlines (never blindly bump flaky timeouts).
+- **Cross-release state contract (`schemaVersion` + `N-1`/`N+1` fixtures):** Every persisted JSON record and Gateway central store schema carries `schemaVersion`, tolerates and preserves unknown fields on read/modify/write (unknown fields never grant authority), and passes checked-in `N-1` / `N+1` compatibility fixtures in CI. Breaking bumps require an atomic backed-up migration and pre-selection rollback refusal naming affected records.
 - **Auto-update & peer handover:** Every service must work cleanly under Switchframe's immutable slots and `peer-restart` lifecycle:
   - Generation- and namespace-scoped local Named Pipes / `0600` Unix sockets (zero static localhost ports, zero `EADDRINUSE` during Gen `N` → `N+1` overlap).
   - Graceful drain of active streams on retirement without abruptly killing live sessions, and safe rollback as a fresh generation.
   - Version-blind `ProxyCommand` / outer `PATH` stubs (never embedding versioned slot paths).
 - **Multi-harness coexistence:** Verify new config/SSH/connector code isolates namespaces cleanly and detects cross-harness conflicts explicitly rather than silently overwriting another harness or legacy SSH layer.
-- **Performance & hygiene:** Flag tight polling loops (keep idle CPU ~0%), unbounded buffers/maps, unchunked large transfers, slow per-item shell-outs, or anything threatening Switchframe's ≤ 1 min prepare / < 5 s switchover ceilings.
 - **Configurable OCI runtime policy (never hardcode Docker):** Keep Podman as the default preferred runtime while supporting selectable OCI engines (`podman`, `nerdctl`, `docker`) governed by layered `allowedEngines` policy so enterprise harnesses can disallow Docker cleanly without imposing that restriction on personal fleets.
 - **Resilient service startup, on-demand auth, and dynamic layered config:** Verify long-running services always start cleanly when config is missing/invalid (or elected dormant) and when auth is unavailable/expired, pull credentials on-demand per connection/request (never frozen upfront or from ambient env vars), tolerate unknown config/protocol fields, and reload cleanly when suite/harness/config-repo layers change.
 - **Clean boundaries & sequenced gates:** Verify minimal environments on child spawns, zero persistent config env vars, zero caller `PATH`/env mutation requirements, local-desktop-only elevation, and explicit sequenced gates for elevated (UAC), loadout-altering, or work-disrupting changes.
 
 ## 5. Keep Visions pure should-be for write-fresh-in-place revisions
 
-- **`visions/*.md` are the authoritative formal requirements.** Any PR that introduces or changes a contract, invariant, or user-visible behavior must update the matching vision in place so any module can be rewritten fresh from its vision without reconstructing old PR history.
+- **`visions/*.md` are the authoritative formal requirements.** Any PR that introduces or changes a contract, invariant, or user-visible behavior must update the matching vision in place so any module can be rewritten fresh from its vision without reconstructing old PR history. Reject silent weakening of a vision invariant or non-goal.
 - **No execution logs in `visions/`:** Reject progress checklists, gap lists, session notes, or private effort plans inside `visions/` (execution tracking lives outside public repos in the operator's private knowledge repo).
 
-## 6. Cleanliness, public hygiene, and focused tests
+## 6. Cleanliness, public hygiene, and justified tests
 
 - **Public hygiene:** Reject any organization-specific names, hardcoded user paths, machine names, credentials, private LAN IPs, or literal private-identifier denylists.
-- **Focused regression tests:** Require targeted tests covering new behavior, security boundaries, and fixed bugs (without padding coverage on trivial getters/constants), with guaranteed resource cleanup in `finally` blocks.
+- **Everything earns its cost — including tests:** Every added test must cover a real behavior or proven bug (must fail without the fix). Extend an existing test file before adding a new one; prefer in-process checks and spawn child processes or containers only when that boundary is the contract under test. Any single test exceeding 1 s needs a clear consumer-boundary justification. Reject tests of constants, re-exports, types, or prose, and delete redundant tests. Guarantee resource cleanup in `finally` blocks.
