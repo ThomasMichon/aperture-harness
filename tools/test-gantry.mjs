@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import { generateKeyPairSync, sign as cryptoSign } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { after, describe, test } from 'node:test';
@@ -11,7 +13,9 @@ import {
   collectGatewayBuildFiles, computeGatewayRoleConfigHash, createDriverRegistry,
   deployGatewayRole, discoverSwitchframeSuiteOverlays, reconcileFleet, writePinnedKnownHosts,
 } from '../modules/gantry/fleet.mjs';
-import { normalizeCloudflareTunnelConfig, planCloudflareTunnelSidecar } from '../modules/gantry/tunnels.mjs';
+import {
+  deployCloudflareTunnelSidecar, normalizeCloudflareTunnelConfig, planCloudflareTunnelSidecar,
+} from '../modules/gantry/tunnels.mjs';
 import { createAutheliaVerifier, createStaticTokenVerifier } from '../modules/gateway/auth.mjs';
 import { openStdioCommandCarrier } from '../modules/gateway/carriers.mjs';
 import { resolveConnectorAuthOnDemand, waitForValidConfig, watchConfigFiles } from '../modules/gateway/cli.mjs';
@@ -197,22 +201,489 @@ describe('gantry fleet manager, Bastion, carriers, and state contracts', () => {
     allowedEngines: ['podman', 'nerdctl'],
   }).status(), /disallowed by configuration policy/u);
 
-  // 6. Cloudflare Tunnel & Authelia pluggable stubs.
+  // 6. Cloudflare Tunnel normalization sanity check (full sidecar + Authelia JWKS suite runs in dedicated tests below).
   const cf = normalizeCloudflareTunnelConfig({
     hostname: 'gw.example.org',
     internalUrl: 'wss://gw.lan.example.org/gw',
   });
   assert.deepEqual(cf.orderedEndpoints, ['wss://gw.lan.example.org/gw', 'wss://gw.example.org/gw']);
   const cfPlan = planCloudflareTunnelSidecar({ hostname: 'gw.example.org' });
-  assert.equal(cfPlan.implemented, false);
-
-  const autheliaStub = createAutheliaVerifier({
-    issuer: 'https://auth.example.org',
-    audience: 'aperture-gateway',
+  assert.equal(cfPlan.implemented, true);
+  assert.equal(cfPlan.readyToDeploy, false);
   });
-  const authRes = await autheliaStub({ auth: { scheme: 'jwt', token: 'x.y.z' } });
-  assert.equal(authRes.ok, false);
-  assert.equal(authRes.code, 'authelia-jwks-stub');
+
+  test('Cloudflare Tunnel sidecar planning, secret hygiene, and repeat-safe OCI deployment', () => {
+    // Reject inline token secrets so they never enter container argv, env, or inspect metadata.
+    assert.throws(
+      () => planCloudflareTunnelSidecar({ hostname: 'gw.example.org', token: 'inline-secret' }),
+      /Refusing inline Cloudflare Tunnel token/u,
+    );
+    // Reject unused originUrl on container CLI, non-loopback metrics binding, and partial locally-managed credentials.
+    assert.throws(
+      () => planCloudflareTunnelSidecar({ hostname: 'gw.example.org', originUrl: 'http://127.0.0.1:8797' }),
+      /does not accept originUrl/u,
+    );
+    assert.throws(
+      () => planCloudflareTunnelSidecar({ hostname: 'gw.example.org', metricsAddr: '0.0.0.0:20241' }),
+      /must bind loopback/u,
+    );
+    assert.throws(
+      () => planCloudflareTunnelSidecar({ hostname: 'gw.example.org', credentialsFile: '/tmp/creds.json' }),
+      /requires both credentialsFile and configFile/u,
+    );
+
+    // Credentials-file locally-managed tunnel plan always pins loopback metrics (default or explicit)
+    // and passes explicit --credentials-file + absolute normalized mount paths.
+    const localPlan = planCloudflareTunnelSidecar({
+      hostname: 'gw.home.example.org',
+      namespace: 'home',
+      credentialsFile: 'relative-creds.json',
+      configFile: 'relative-config.yml',
+      protocol: 'http2',
+      metricsAddr: '127.0.0.1:20241',
+    });
+    assert.equal(localPlan.readyToDeploy, true);
+    assert.equal(localPlan.secretMode, 'credentials-file');
+    assert.equal(localPlan.serviceSpec.name, 'aperture-cloudflared-home');
+    assert.equal(localPlan.serviceSpec.keepId, true);
+    assert.equal(localPlan.serviceSpec.mounts.length, 2);
+    assert.ok(localPlan.serviceSpec.mounts.every(m => m.readOnly === true && m.source === resolve(m.source)));
+    assert.deepEqual(localPlan.serviceSpec.args, [
+      'tunnel', '--no-autoupdate', '--metrics', '127.0.0.1:20241', '--protocol', 'http2',
+      '--config', '/etc/cloudflared/config.yml', 'run', '--credentials-file', '/etc/cloudflared/credentials.json',
+    ]);
+
+    // Token-file deployment via mock OCI container manager (repeat-safe, immutable revision rollback, readiness probe, zero secrets in argv).
+    const secretVal = 'cf-tunnel-secret-value-never-in-argv';
+    const tokenFile = join(workDir, 'cloudflared.token');
+    writeFileSync(tokenFile, `${secretVal}\n`, { mode: 0o600 });
+
+    const missingDry = deployCloudflareTunnelSidecar(
+      { hostname: 'gw.example.org', tokenFile: join(workDir, 'does-not-exist.token') },
+      { dryRun: true },
+    );
+    assert.equal(missingDry.event, 'dry-run');
+    assert.equal(missingDry.filesPresent, false);
+    assert.throws(
+      () => deployCloudflareTunnelSidecar({ hostname: 'gw.example.org', tokenFile: join(workDir, 'does-not-exist.token') }),
+      /required file not found/u,
+    );
+
+    const containers = new Map();
+    let seq = 0;
+    let nextCreateRunning = true;
+    let nextLogsOutput = 'INF Registered tunnel connection connIndex=0\n';
+    const ociCalls = [];
+    const mockMgr = createContainerManager({
+      platform: 'linux',
+      engine: 'podman',
+      allowedEngines: ['podman', 'nerdctl'],
+      runner(args) {
+        ociCalls.push(args);
+        if (args[0] === 'image' && args[1] === 'inspect') {
+          return { status: 0, stdout: 'sha256:cfimage111', stderr: '' };
+        }
+        if (args[0] === 'inspect') {
+          const name = args[args.length - 1];
+          const c = containers.get(name);
+          if (!c) return { status: 1, stdout: '', stderr: 'no such object' };
+          return { status: 0, stdout: JSON.stringify([c]), stderr: '' };
+        }
+        if (args[0] === 'stop') {
+          const c = containers.get(args[args.length - 1]);
+          if (c) { c.State.Running = false; c.State.Status = 'exited'; }
+          return { status: 0, stdout: '', stderr: '' };
+        }
+        if (args[0] === 'rename') {
+          const [oldName, newName] = [args[1], args[2]];
+          const c = containers.get(oldName);
+          if (!c) return { status: 1, stdout: '', stderr: 'no such container' };
+          containers.delete(oldName);
+          c.Name = `/${newName}`;
+          containers.set(newName, c);
+          return { status: 0, stdout: '', stderr: '' };
+        }
+        if (args[0] === 'rm') {
+          const tgt = args[args.length - 1];
+          for (const [k, v] of containers.entries()) {
+            if (k === tgt || v.Id === tgt) containers.delete(k);
+          }
+          return { status: 0, stdout: '', stderr: '' };
+        }
+        if (args[0] === 'create') {
+          const labels = {};
+          let name = '';
+          const mounts = [];
+          for (let i = 0; i < args.length; i++) {
+            if (args[i] === '--name') name = args[i + 1];
+            if (args[i] === '-v') mounts.push(args[i + 1]);
+            if (args[i] === '--label') {
+              const eq = args[i + 1].indexOf('=');
+              labels[args[i + 1].slice(0, eq)] = args[i + 1].slice(eq + 1);
+            }
+          }
+          const cid = `cid-cf-${++seq}`;
+          containers.set(name, {
+            Id: cid,
+            Name: `/${name}`,
+            Image: 'sha256:cfimage111',
+            Mounts: mounts,
+            Config: { Image: 'docker.io/cloudflare/cloudflared:2025.6.0', Labels: labels },
+            State: { Running: false, Status: 'created' },
+          });
+          return { status: 0, stdout: cid, stderr: '' };
+        }
+        if (args[0] === 'start') {
+          const tgt = args[1];
+          for (const c of containers.values()) {
+            if (c.Id === tgt || c.Name === `/${tgt}`) {
+              c.State.Running = nextCreateRunning;
+              c.State.Status = nextCreateRunning ? 'running' : 'exited';
+            }
+          }
+          return { status: 0, stdout: tgt, stderr: '' };
+        }
+        if (args[0] === 'logs') {
+          return { status: 0, stdout: nextLogsOutput, stderr: '' };
+        }
+        return { status: 0, stdout: '', stderr: '' };
+      },
+    });
+
+    const d1 = deployCloudflareTunnelSidecar(
+      { hostname: 'gw.personal.example.org', namespace: 'personal', tokenFile, network: 'host' },
+      { containerManager: mockMgr, dedupeKey: 'fleet-rev-1' },
+    );
+    assert.equal(d1.event, 'deployed');
+    assert.equal(d1.name, 'aperture-cloudflared-personal');
+    assert.equal(d1.secretMode, 'token-file');
+    assert.ok(d1.secretFingerprint && d1.secretFingerprint.length === 16);
+    assert.ok(ociCalls.every(argv => !argv.join(' ').includes(secretVal)), 'Secret token must never appear in OCI command argv');
+    const createCall = ociCalls.find(a => a[0] === 'create');
+    assert.ok(createCall.includes('--userns=keep-id'), 'Podman Linux deployment must map host UID for 0600 secret mounts');
+    assert.ok(createCall.includes('--metrics') && createCall.includes('127.0.0.1:0'), 'Default metrics must bind ephemeral loopback port 0');
+    assert.ok(createCall.includes('-v') && createCall.some(a => a.includes(d1.secretFingerprint) && a.endsWith(':/run/secrets/cloudflared.token:ro')));
+    assert.ok(createCall.includes('--token-file') && createCall.includes('/run/secrets/cloudflared.token'));
+
+    // Non-Podman engine (docker) must NOT receive Podman-only --userns=keep-id.
+    const dockerCalls = [];
+    const dockerMgr = createContainerManager({
+      platform: 'linux',
+      engine: 'docker',
+      allowedEngines: ['podman', 'nerdctl', 'docker'],
+      runner(args) {
+        dockerCalls.push(args);
+        if (args[0] === 'image' && args[1] === 'inspect') return { status: 0, stdout: 'sha256:cfimage111', stderr: '' };
+        if (args[0] === 'inspect') return { status: 1, stdout: '', stderr: 'no such object' };
+        if (args[0] === 'create') return { status: 0, stdout: 'cid-dk-1', stderr: '' };
+        return { status: 0, stdout: '', stderr: '' };
+      },
+    });
+    deployCloudflareTunnelSidecar(
+      { hostname: 'gw.personal.example.org', namespace: 'dk', tokenFile },
+      { containerManager: dockerMgr, verifyRunning: false },
+    );
+    const dkCreate = dockerCalls.find(a => a[0] === 'create');
+    assert.ok(dkCreate && !dkCreate.includes('--userns=keep-id'), 'Docker engine must not receive --userns=keep-id');
+
+    // Second reconciliation with identical inputs is repeat-safe unchanged.
+    const d2 = deployCloudflareTunnelSidecar(
+      { hostname: 'gw.personal.example.org', namespace: 'personal', tokenFile, network: 'host' },
+      { containerManager: mockMgr, dedupeKey: 'fleet-rev-1' },
+    );
+    assert.equal(d2.event, 'unchanged');
+
+    // Rotating the secret file in place at the same path triggers redeployment even with the same caller dedupeKey!
+    writeFileSync(tokenFile, 'cf-tunnel-secret-rotated-v2\n', { mode: 0o600 });
+    let probeCalls = 0;
+    const d3 = deployCloudflareTunnelSidecar(
+      { hostname: 'gw.personal.example.org', namespace: 'personal', tokenFile, network: 'host' },
+      {
+        containerManager: mockMgr,
+        dedupeKey: 'fleet-rev-1',
+        readinessPollIntervalMs: 10,
+        readinessTimeoutMs: 500,
+        readinessProbe: () => (++probeCalls >= 2),
+      },
+    );
+    assert.equal(d3.event, 'redeployed');
+    assert.equal(probeCalls, 2);
+    assert.notEqual(d3.secretFingerprint, d1.secretFingerprint);
+    const healthyId = d3.containerId;
+    const healthyRevFile = join(d3.secretRevisionDir, 'cloudflared.token');
+    assert.equal(readFileSync(healthyRevFile, 'utf8').trim(), 'cf-tunnel-secret-rotated-v2');
+
+    // A replacement that fails readiness rolls back AND the restored backup STILL mounts the prior immutable secret revision!
+    writeFileSync(tokenFile, 'cf-tunnel-secret-broken-v3\n', { mode: 0o600 });
+    assert.throws(
+      () => deployCloudflareTunnelSidecar(
+        { hostname: 'gw.personal.example.org', namespace: 'personal', tokenFile, network: 'host' },
+        {
+          containerManager: mockMgr,
+          readinessTimeoutMs: 30,
+          readinessPollIntervalMs: 10,
+          readinessProbe: () => 'no active edge connections',
+        },
+      ),
+      /failed readiness within 30ms: no active edge connections/u,
+    );
+    const restored = containers.get('aperture-cloudflared-personal');
+    assert.ok(restored && restored.Id === healthyId, 'Prior working container must be restored on readiness failure');
+    assert.equal(readFileSync(healthyRevFile, 'utf8').trim(), 'cf-tunnel-secret-rotated-v2', 'Backup immutable secret revision must remain intact for rollback');
+    assert.equal(containers.size, 1);
+
+    // Also verify default readiness probe rejects a running-but-disconnected container (and preserves active revision dir on failed unchanged-secret redeploy).
+    nextLogsOutput = 'WRN Retrying connection in 2s\n';
+    const sharedRevBase = join(workDir, 'shared-revs');
+    const unrelatedDir = join(sharedRevBase, 'keep-me');
+    mkdirSync(unrelatedDir, { recursive: true });
+    assert.throws(
+      () => deployCloudflareTunnelSidecar(
+        { hostname: 'gw.personal.example.org', namespace: 'personal', tokenFile, network: 'host' },
+        { containerManager: mockMgr, replace: true, readinessTimeoutMs: 25, readinessPollIntervalMs: 10 },
+      ),
+      /awaiting cloudflared Registered tunnel connection/u,
+    );
+    nextLogsOutput = 'INF Registered tunnel connection connIndex=0\n';
+    assert.equal(containers.get('aperture-cloudflared-personal')?.Id, healthyId);
+    assert.ok(existsSync(healthyRevFile), 'Failed redeploy must preserve existing revision directory');
+    const d4 = deployCloudflareTunnelSidecar(
+      { hostname: 'gw.personal.example.org', namespace: 'personal', tokenFile, network: 'host' },
+      { containerManager: mockMgr, revisionsDir: sharedRevBase },
+    );
+    assert.ok(existsSync(unrelatedDir), 'Pruning under caller revisionsDir must never delete unrelated folders');
+
+    // Also verify immediate container exit triggers rollback cleanly.
+    writeFileSync(tokenFile, 'cf-tunnel-secret-exit-v4\n', { mode: 0o600 });
+    nextCreateRunning = false;
+    assert.throws(
+      () => deployCloudflareTunnelSidecar(
+        { hostname: 'gw.personal.example.org', namespace: 'personal', tokenFile, network: 'host' },
+        { containerManager: mockMgr },
+      ),
+      /exited during startup readiness/u,
+    );
+    nextCreateRunning = true;
+    assert.equal(containers.get('aperture-cloudflared-personal')?.Id, d4.containerId);
+
+    // Enforces allowedEngines policy when no custom containerManager is injected.
+    assert.throws(
+      () => deployCloudflareTunnelSidecar(
+        { hostname: 'gw.personal.example.org', tokenFile },
+        { engine: 'docker', allowedEngines: ['podman', 'nerdctl'], platform: 'linux' },
+      ),
+      /disallowed by configuration policy/u,
+    );
+  });
+
+  test('Authelia live JWKS verifier: OIDC discovery, caching, key rotation, RS256/EdDSA, and strict HTTPS policy', async () => {
+    // Production policy enforces https:// issuer/jwksUri and non-empty audience.
+    assert.throws(() => createAutheliaVerifier({ issuer: 'https://auth.example.org' }), /non-empty audience/u);
+    assert.throws(() => createAutheliaVerifier({ issuer: 'http://auth.example.org', audience: 'gw' }), /must use https:\/\//u);
+    assert.throws(
+      () => createAutheliaVerifier({ issuer: 'https://auth.example.org', audience: 'gw', jwksUri: 'http://auth.example.org/jwks.json' }),
+      /must use https:\/\//u,
+    );
+    assert.throws(
+      () => createAutheliaVerifier({ issuer: 'http://auth.example.org', audience: 'gw', allowInsecureHttp: true }),
+      /must use https:\/\//u,
+    );
+
+    const signJwt = ({ header, claims, privateKey, alg }) => {
+      const h = Buffer.from(JSON.stringify(header)).toString('base64url');
+      const p = Buffer.from(JSON.stringify(claims)).toString('base64url');
+      const sig = cryptoSign(alg === 'RS256' ? 'sha256' : null, Buffer.from(`${h}.${p}`, 'utf8'), privateKey).toString('base64url');
+      return `${h}.${p}.${sig}`;
+    };
+
+    const ed1 = generateKeyPairSync('ed25519');
+    const ed2 = generateKeyPairSync('ed25519');
+    const rsa1 = generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const ed1Jwk = { ...ed1.publicKey.export({ format: 'jwk' }), kid: 'ed-k1', use: 'sig', alg: 'EdDSA' };
+    const ed2Jwk = { ...ed2.publicKey.export({ format: 'jwk' }), kid: 'ed-k2', use: 'sig', alg: 'EdDSA' };
+    const rsa1Jwk = { ...rsa1.publicKey.export({ format: 'jwk' }), kid: 'rsa-k1', use: 'sig', alg: 'RS256' };
+
+    let activeKeys = [ed1Jwk, rsa1Jwk];
+    let discoveryFailOnce = true;
+    let jwksDelayMs = 0;
+    let oversizedMode = false;
+    let discoveryHits = 0;
+    let jwksHits = 0;
+
+    const server = createServer((req, res) => {
+      if (req.url === '/.well-known/openid-configuration') {
+        discoveryHits++;
+        if (discoveryFailOnce) {
+          discoveryFailOnce = false;
+          res.writeHead(503).end('transient outage');
+          return;
+        }
+        const port = server.address().port;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ jwks_uri: `http://127.0.0.1:${port}/oidc/jwks.json` }));
+        return;
+      }
+      if (req.url === '/oidc/jwks.json') {
+        jwksHits++;
+        const send = () => {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          if (oversizedMode) {
+            res.end(`{"pad":"${'A'.repeat(1024 * 1024 + 128)}"}`);
+            return;
+          }
+          res.end(JSON.stringify({ keys: activeKeys }));
+        };
+        if (jwksDelayMs > 0) setTimeout(send, jwksDelayMs);
+        else send();
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    await new Promise(r => server.listen(0, '127.0.0.1', r));
+    const issuer = `http://127.0.0.1:${server.address().port}`;
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    try {
+      const verifier = createAutheliaVerifier({
+        issuer,
+        audience: 'aperture-gateway',
+        requiredGroup: 'fleet-ops',
+        jwksCacheTtlMs: 60_000,
+        jwksRefreshCooldownMs: 60_000,
+        allowInsecureHttp: true,
+      });
+
+      const tokEd1 = signJwt({
+        header: { alg: 'EdDSA', typ: 'JWT', kid: 'ed-k1' },
+        claims: { iss: issuer, aud: 'aperture-gateway', preferred_username: 'alice', groups: ['fleet-ops', 'users'], exp: nowSec + 300 },
+        privateKey: ed1.privateKey,
+        alg: 'EdDSA',
+      });
+
+      // 0. Transient discovery 503 fails closed without permanently pinning `/jwks.json`; next login recovers!
+      const rTransient = await verifier({ auth: { scheme: 'jwt', token: tokEd1 } });
+      assert.equal(rTransient.ok, false);
+      assert.equal(rTransient.code, 'jwks-fetch-failed');
+      assert.equal(discoveryHits, 1);
+      assert.equal(jwksHits, 0);
+
+      // 1. Valid EdDSA token succeeds once discovery recovers and caches JWKS.
+      const r1 = await verifier({ auth: { scheme: 'jwt', token: tokEd1 } });
+      assert.equal(r1.ok, true);
+      assert.equal(r1.principal, 'alice');
+      assert.deepEqual(r1.roles, ['fleet-ops', 'users']);
+      assert.equal(discoveryHits, 2);
+      assert.equal(jwksHits, 1);
+
+      // 2. Valid RS256 token uses cached JWKS with zero extra HTTP fetches.
+      const tokRsa1 = signJwt({
+        header: { alg: 'RS256', typ: 'JWT', kid: 'rsa-k1' },
+        claims: { iss: issuer, aud: ['other', 'aperture-gateway'], preferred_username: 'bob', groups: ['fleet-ops'], exp: nowSec + 300 },
+        privateKey: rsa1.privateKey,
+        alg: 'RS256',
+      });
+      const r2 = await verifier({ auth: { scheme: 'jwt', token: tokRsa1 } });
+      assert.equal(r2.ok, true);
+      assert.equal(r2.principal, 'bob');
+      assert.equal(jwksHits, 1);
+
+      // 3. Concurrent key rotation: two logins arrive simultaneously for new kid `ed-k2` during delayed refresh;
+      // both share the single in-flight refresh and BOTH succeed!
+      activeKeys = [ed2Jwk, rsa1Jwk];
+      jwksDelayMs = 40;
+      const tokEd2 = signJwt({
+        header: { alg: 'EdDSA', typ: 'JWT', kid: 'ed-k2' },
+        claims: { iss: issuer, aud: 'aperture-gateway', preferred_username: 'carol', groups: ['fleet-ops'], exp: nowSec + 300 },
+        privateKey: ed2.privateKey,
+        alg: 'EdDSA',
+      });
+      const [r3a, r3b] = await Promise.all([
+        verifier({ auth: { scheme: 'jwt', token: tokEd2 } }),
+        verifier({ auth: { scheme: 'jwt', token: tokEd2 } }),
+      ]);
+      jwksDelayMs = 0;
+      assert.equal(r3a.ok, true);
+      assert.equal(r3b.ok, true);
+      assert.equal(r3a.principal, 'carol');
+      assert.equal(jwksHits, 2);
+
+      // 4. Unknown bogus kid within refresh cooldown fails closed without hitting the JWKS endpoint again!
+      const tokBogusKid = signJwt({
+        header: { alg: 'EdDSA', typ: 'JWT', kid: 'bogus-kid' },
+        claims: { iss: issuer, aud: 'aperture-gateway', preferred_username: 'mallory', groups: ['fleet-ops'], exp: nowSec + 300 },
+        privateKey: ed2.privateKey,
+        alg: 'EdDSA',
+      });
+      const rBogus = await verifier({ auth: { scheme: 'jwt', token: tokBogusKid } });
+      assert.equal(rBogus.ok, false);
+      assert.equal(rBogus.code, 'jwt-unknown-kid');
+      assert.equal(jwksHits, 2);
+
+      // 5. Rejects bad signature, missing group, expired token, wrong audience, and unsupported alg.
+      const tokBadSig = `${tokEd2.slice(0, -4)}AAAA`;
+      assert.equal((await verifier({ auth: { scheme: 'jwt', token: tokBadSig } })).code, 'jwt-signature-invalid');
+
+      const tokNoGroup = signJwt({
+        header: { alg: 'EdDSA', typ: 'JWT', kid: 'ed-k2' },
+        claims: { iss: issuer, aud: 'aperture-gateway', preferred_username: 'dave', groups: ['readonly'], exp: nowSec + 300 },
+        privateKey: ed2.privateKey,
+        alg: 'EdDSA',
+      });
+      assert.equal((await verifier({ auth: { scheme: 'jwt', token: tokNoGroup } })).code, 'jwt-role-missing');
+
+      const tokExpired = signJwt({
+        header: { alg: 'EdDSA', typ: 'JWT', kid: 'ed-k2' },
+        claims: { iss: issuer, aud: 'aperture-gateway', preferred_username: 'dave', groups: ['fleet-ops'], exp: nowSec - 120 },
+        privateKey: ed2.privateKey,
+        alg: 'EdDSA',
+      });
+      assert.equal((await verifier({ auth: { scheme: 'jwt', token: tokExpired } })).code, 'jwt-expired');
+
+      const tokBadAud = signJwt({
+        header: { alg: 'EdDSA', typ: 'JWT', kid: 'ed-k2' },
+        claims: { iss: issuer, aud: 'wrong-aud', preferred_username: 'dave', groups: ['fleet-ops'], exp: nowSec + 300 },
+        privateKey: ed2.privateKey,
+        alg: 'EdDSA',
+      });
+      assert.equal((await verifier({ auth: { scheme: 'jwt', token: tokBadAud } })).code, 'jwt-audience-mismatch');
+
+      const hs256Header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
+      const hs256Body = Buffer.from(JSON.stringify({ sub: 'x' })).toString('base64url');
+      assert.equal((await verifier({ auth: { scheme: 'jwt', token: `${hs256Header}.${hs256Body}.sig` } })).code, 'jwt-alg-unsupported');
+
+      // 6. Streaming size bound rejects >1 MiB JWKS responses cleanly.
+      oversizedMode = true;
+      const bigVerifier = createAutheliaVerifier({
+        issuer,
+        audience: 'aperture-gateway',
+        jwksUri: `${issuer}/oidc/jwks.json`,
+        allowInsecureHttp: true,
+      });
+      const rBig = await bigVerifier({ auth: { scheme: 'jwt', token: tokEd2 } });
+      oversizedMode = false;
+      assert.equal(rBig.ok, false);
+      assert.equal(rBig.code, 'jwks-fetch-failed');
+      assert.match(rBig.message, /exceeded maximum size/u);
+
+      // 7. Static publicKeyPem override works with zero network calls.
+      const staticVerifier = createAutheliaVerifier({
+        issuer: 'https://auth.static.example.org',
+        audience: 'aperture-gateway',
+        publicKeyPem: ed1.publicKey.export({ type: 'spki', format: 'pem' }).toString(),
+        requiredGroup: 'fleet-ops',
+      });
+      const tokStatic = signJwt({
+        header: { alg: 'EdDSA', typ: 'JWT' },
+        claims: { iss: 'https://auth.static.example.org', aud: 'aperture-gateway', preferred_username: 'static-op', groups: ['fleet-ops'], exp: nowSec + 300 },
+        privateKey: ed1.privateKey,
+        alg: 'EdDSA',
+      });
+      const rStatic = await staticVerifier({ auth: { scheme: 'jwt', token: tokStatic } });
+      assert.equal(rStatic.ok, true);
+      assert.equal(rStatic.principal, 'static-op');
+    } finally {
+      await new Promise(r => server.close(r));
+    }
   });
 
   test('[os-boundary] stdio-cmd carrier bridge and Windows .cmd carrier safety', async () => {
