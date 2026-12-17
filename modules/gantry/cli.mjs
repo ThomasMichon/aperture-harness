@@ -72,7 +72,7 @@ export async function main(argv) {
   if (!command || command === 'status') {
     const az = findAzInvocation();
     console.log(JSON.stringify({
-      module: 'citadel',
+      module: 'gantry',
       version: CITADEL_CORE_VERSION,
       platform: `${process.platform}-${process.arch}`,
       drivers: registry.list(),
@@ -122,7 +122,7 @@ export async function main(argv) {
 
   if (command === 'reconcile') {
     if (typeof flags.spec !== 'string' || !existsSync(flags.spec)) {
-      throw new Error('Usage: citadel reconcile --spec <fleet.json> [--gateway-source <dir>] [--drivers-config <json>] [--dry-run]');
+      throw new Error('Usage: gantry reconcile --spec <fleet.json> [--gateway-source <dir>] [--drivers-config <json>] [--dry-run]');
     }
     const spec = JSON.parse(readFileSync(resolve(flags.spec), 'utf8'));
     if (!spec.containerPolicy && suiteOverlays.containerPolicy) {

@@ -4,21 +4,21 @@
   "manifestDir": "manifest",
   "release": {
     "version": "0.4.0",
-    "promotedAt": "2026-12-17T09:18:03.256Z"
+    "promotedAt": "2026-12-17T19:28:43.615Z"
   },
   "budgets": {
     "maxFileCount": 500,
-    "totalBytes": 253136,
-    "fileCount": 19
+    "totalBytes": 257175,
+    "fileCount": 20
   },
   "apps": [
     {
-      "id": "citadel",
+      "id": "gantry",
       "kind": "command",
       "runtime": "node",
-      "entrypoint": "modules/citadel/cli.mjs",
+      "entrypoint": "modules/gantry/cli.mjs",
       "commands": [
-        "citadel"
+        "gantry"
       ]
     },
     {

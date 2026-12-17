@@ -1,23 +1,24 @@
 {
   "format": 1,
-  "fileCount": 16,
-  "totalBytes": 253136,
+  "fileCount": 17,
+  "totalBytes": 257175,
   "files": {
-    "modules/citadel/azure-bastion.mjs": "97f079d8eda9921cda3e390cc58967bf6b09eb0ec48c834b874757fa3555835f",
-    "modules/citadel/cli.mjs": "f490193fb813b6f6054ce95efe4fb9d30389fe90fc6d3d4d49c96cf4f121869d",
-    "modules/citadel/fleet.mjs": "0e24ffe70569eb9fe1c720bfe082a6f6b205a7d4df99ddfd0b43ec25b69bdd8d",
-    "modules/citadel/tunnels.mjs": "06a3b0305a0ac4bde8620a0a244db8c932f6dcb2b3f3a742f2bee5af6233a285",
     "modules/containers/cli.mjs": "1ac410c2b651a56d89a328edc11c65149cbe7ce6c509156e1854d923819aee4a",
     "modules/containers/manager.mjs": "cb1cba096ad7ae04aeabc89cf27d2874942a5383e254c47f6e7af2495bc77c13",
+    "modules/gantry/azure-bastion.mjs": "97f079d8eda9921cda3e390cc58967bf6b09eb0ec48c834b874757fa3555835f",
+    "modules/gantry/cli.mjs": "5d8483f90fbbd008cabac62f55f06602218d079ca83d6cf5b7551ff864575092",
+    "modules/gantry/fleet.mjs": "546b147f9c48086423405ac4a1b083dfa812b76a4b2cd607f28b98d3c013a860",
+    "modules/gantry/tunnels.mjs": "06a3b0305a0ac4bde8620a0a244db8c932f6dcb2b3f3a742f2bee5af6233a285",
     "modules/gateway/Containerfile": "ab055db54746125951e820957d2c622f9207f2b7560856d5ae0923d3a25dd650",
     "modules/gateway/admin-broker.mjs": "31794ba45b9125b1e586f0e65204f72a15964fe15903d30da072c88fe2f2d71d",
     "modules/gateway/auth.mjs": "7d042285a4057aaf18aed008455ea385a1dbb9680a55ad429e1f04288acea587",
     "modules/gateway/carriers.mjs": "ddd477ad00ae16be5a966bee5e31c47dee2d6d32d9875f8c002f57ab9b685407",
-    "modules/gateway/cli.mjs": "e38fab44b4c53060e690cb921da6b4c9db373c81f23b12ef327b0a1fcc8c4a6c",
+    "modules/gateway/cli.mjs": "24517c27324898e6114e2ff52009b400bcf0c4d617ae3e1aee49bd90a1b8a1a6",
     "modules/gateway/connector.mjs": "47b733daa9a30cc91c15ae6fd5df0e43be1346ffcc025ca9c7e5f52ea0b627b9",
     "modules/gateway/protocol.mjs": "9398c5d09551da3942eeac075e4a9efd8a00d9842847274d51ca687c2ba90929",
     "modules/gateway/server.mjs": "7559d4a73251432a6547333e7cbb3523502771fb5c6da34a5fc881014a4eb2a6",
     "modules/gateway/ssh-bridge.mjs": "19be96dae8b1708b979bb28f9129c235c243d1109e24347d63875e9802a93a66",
-    "modules/gateway/ssh-config.mjs": "9aa1ffa0e45a3a5cc1c1d8a2d708cfc1b463deb2f5361e9f0b1f8b7015a35a4d"
+    "modules/gateway/ssh-config.mjs": "9aa1ffa0e45a3a5cc1c1d8a2d708cfc1b463deb2f5361e9f0b1f8b7015a35a4d",
+    "modules/state-contract.mjs": "a9075addcc7e0a2b556bf64a901c37ae3821472d7b668f89e81f82014fbed98c"
   }
 }

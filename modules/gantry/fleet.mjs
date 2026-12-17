@@ -187,7 +187,7 @@ if existing and existing["running"] and not replace:
             }))
             sys.exit(0)
 
-role_dir = os.path.expanduser(f"~/.aperture/citadel/namespaces/{namespace}/roles/{payload['roleId']}")
+role_dir = os.path.expanduser(f"~/.aperture/gantry/namespaces/{namespace}/roles/{payload['roleId']}")
 ctx_dir = os.path.join(role_dir, "context")
 os.makedirs(ctx_dir, mode=0o700, exist_ok=True)
 os.chmod(role_dir, 0o700)
@@ -470,7 +470,7 @@ export function createSshDriver() {
     exec(machineSpec, { remoteCommand, pythonScript = null, stdinText = null, timeoutMs = 360_000 }) {
       if (pythonScript) {
         // Pipe `{ script, stdin }` cleanly over stdin so no shell quoting touches multiline Python!
-        const pyRunner = 'python3 -c "import io,json,sys; d=json.loads(sys.stdin.read()); sys.stdin=io.StringIO(d[\'stdin\']); exec(compile(d[\'script\'],\'<citadel>\',\'exec\'),{\'__name__\':\'__main__\'})"';
+        const pyRunner = 'python3 -c "import io,json,sys; d=json.loads(sys.stdin.read()); sys.stdin=io.StringIO(d[\'stdin\']); exec(compile(d[\'script\'],\'<gantry>\',\'exec\'),{\'__name__\':\'__main__\'})"';
         return runSshCommand({
           host: machineSpec.host || machineSpec.target,
           user: machineSpec.user || null,
@@ -596,7 +596,9 @@ export function defaultSwitchframeConfigPath() {
   return join(homedir(), '.local', 'share', 'aperture', 'switchframe', 'config.json');
 }
 
-// Opportunistically discovers companion suite overlays (`citadel-drivers.json`: external drivers
+// Opportunistically discovers companion suite overlays (`gantry-drivers.json`, with legacy
+// `citadel-drivers.json` fallback during rolling upgrades: external drivers and containerPolicy)
+// from Switchframe-managed suites installed alongside aperture-harness.
 // plus optional `containerPolicy` such as `allowedEngines` / `preferredEngine`) from every
 // Switchframe-registered suite's active slot (`current.json`).
 export function discoverSwitchframeSuiteOverlays({ switchframeConfigPath = null } = {}) {
@@ -626,9 +628,12 @@ export function discoverSwitchframeSuiteOverlays({ switchframeConfigPath = null 
       || (cur.slotId ? join(suiteRoot, cur.slotLayout || 'v', cur.slotId) : null)
       || (cur.slot ? join(suiteRoot, 'slots', cur.slot) : null);
     if (!slotDir) continue;
-    const drvManifest = existsSync(join(slotDir, 'citadel-drivers.json'))
-      ? join(slotDir, 'citadel-drivers.json')
-      : join(slotDir, 'suite', 'citadel-drivers.json');
+    const drvManifest = [
+      join(slotDir, 'gantry-drivers.json'),
+      join(slotDir, 'suite', 'gantry-drivers.json'),
+      join(slotDir, 'citadel-drivers.json'),
+      join(slotDir, 'suite', 'citadel-drivers.json'),
+    ].find(p => existsSync(p)) || join(slotDir, 'gantry-drivers.json');
     if (!existsSync(drvManifest)) continue;
     try {
       const parsed = JSON.parse(readFileSync(drvManifest, 'utf8'));
@@ -682,7 +687,9 @@ export function discoverSwitchframeSuiteDrivers({ switchframeConfigPath = null }
 
 export function loadExternalDriverConfig(configPath = null, { switchframeConfigPath = null } = {}) {
   const fromSuites = discoverSwitchframeSuiteDrivers({ switchframeConfigPath });
-  const path = configPath || join(homedir(), '.aperture', 'citadel-drivers.json');
+  const defaultGantryPath = join(homedir(), '.aperture', 'gantry-drivers.json');
+  const legacyCitadelPath = join(homedir(), '.aperture', 'citadel-drivers.json');
+  const path = configPath || (existsSync(defaultGantryPath) ? defaultGantryPath : (existsSync(legacyCitadelPath) ? legacyCitadelPath : defaultGantryPath));
   if (!existsSync(path)) return fromSuites;
   const parsed = JSON.parse(readFileSync(path, 'utf8'));
   const localDrivers = parsed?.drivers && typeof parsed.drivers === 'object' ? parsed.drivers : {};
@@ -698,7 +705,7 @@ export function buildDefaultGatewayHubConfig({
   const resolvedAuth = auth || {
     scheme: 'static-tokens',
     tokens: {
-      [`citadel-${randomBytes(24).toString('hex')}`]: {
+      [`gantry-${randomBytes(24).toString('hex')}`]: {
         principal: 'fleet-operator',
         roles: ['authority', 'provider', 'user', 'admin'],
       },
