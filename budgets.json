@@ -1,0 +1,12 @@
+{
+  "$comment": "Performance and per-test wall-time budgets enforced by tools/run-tests.mjs. cliStartupMaxMs allows 150ms on Linux/macOS and 400ms on Windows (measured Node 22 process spawn baseline on Windows runners).",
+  "schemaVersion": 1,
+  "suiteMaxMs": 120000,
+  "unitTestMaxMs": 1000,
+  "osBoundaryTestMaxMs": 5000,
+  "cliStartupMaxMs": {
+    "linux": 150,
+    "darwin": 150,
+    "win32": 400
+  }
+}

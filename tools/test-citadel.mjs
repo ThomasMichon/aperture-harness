@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { after, describe, test } from 'node:test';
 import {
   allocateEphemeralLoopbackPort, buildBastionTunnelArgs, buildVmResourceId,
 } from '../modules/citadel/azure-bastion.mjs';
@@ -17,10 +18,12 @@ import { createGatewayConnector } from '../modules/gateway/connector.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
 import { createContainerManager } from '../modules/containers/manager.mjs';
 
-const workDir = mkdtempSync(join(tmpdir(), 'aperture-citadel-test-'));
+describe('citadel fleet manager, Bastion, carriers, and config invariants', () => {
+  const workDir = mkdtempSync(join(tmpdir(), 'aperture-citadel-test-'));
+  after(() => rmSync(workDir, { recursive: true, force: true }));
 
-try {
-  // 1. Azure Bastion resource & argument validation (strict anti-injection checks).
+  test('Azure Bastion validation, Gateway hash, fleet reconciliation, known_hosts, and OCI engine policy', async () => {
+    // 1. Azure Bastion resource & argument validation (strict anti-injection checks).
   const vmId = buildVmResourceId({
     subscriptionId: '11111111-2222-3333-4444-555555555555',
     resourceGroupName: 'rg-fleet-prod',
@@ -205,7 +208,9 @@ try {
   const authRes = await autheliaStub({ auth: { scheme: 'jwt', token: 'x.y.z' } });
   assert.equal(authRes.ok, false);
   assert.equal(authRes.code, 'authelia-jwks-stub');
+  });
 
+  test('[os-boundary] stdio-cmd carrier bridge and Windows .cmd carrier safety', async () => {
   // 7. End-to-end stdio-cmd carrier -> runStdioToWebSocketBridge -> Gateway Hub test!
   const hub = createGatewayHub({
     verifyAuth: createStaticTokenVerifier({ 'bridge-tok': { principal: 'tester', roles: ['provider', 'user'] } }),
@@ -266,7 +271,9 @@ try {
       cmdCarrier.close();
     }
   }
+  });
 
+  test('opportunistic Switchframe overlay discovery, standby on invalid config, and on-demand auth recovery', async () => {
   // 8. Opportunistic Switchframe suite driver + containerPolicy discovery (`suite-v1` `v/<slotId>` layout) + live cutover & config watch!
   const fakeSfDir = join(workDir, 'sf');
   const fakeHarnessRoot = join(workDir, 'citadel-harness');
@@ -362,15 +369,5 @@ try {
   } finally {
     await hub2.close();
   }
-
-  console.log(JSON.stringify({
-    passed: true,
-    tests: [
-      'azure-bastion-validation', 'gateway-hash', 'reconcile-fleet', 'known-hosts',
-      'oss-oci-ndjson-and-no-docker', 'cloudflare-authelia-stubs', 'stdio-ws-carrier-e2e',
-      'opportunistic-suite-config-pickup', 'standby-invalid-config-and-ondemand-auth',
-    ],
-  }));
-} finally {
-  rmSync(workDir, { recursive: true, force: true });
-}
+  });
+});

@@ -2,7 +2,8 @@ name: Validate
 
 on:
   pull_request:
-    branches: [dev, main]
+    branches: [dev, main, current, stable]
+  workflow_call:
 
 permissions:
   contents: read
@@ -19,13 +20,5 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Public hygiene lint
-        run: node tools/hygiene-lint.mjs
-      - name: Gateway protocol, dual-tier SSH & audit regression tests
-        run: node tools/test-gateway.mjs
-      - name: Parallel SSH config, multi-harness conflict & UAC broker tests
-        run: node tools/test-ssh-and-broker.mjs
-      - name: Podman Container Manager tests
-        run: node tools/test-containers.mjs
-      - name: Citadel fleet manager, Azure Bastion & tunnel stubs tests
-        run: node tools/test-citadel.mjs
+      - name: Run timed unit validation, hygiene lint & startup budget checks
+        run: node tools/run-tests.mjs --ci
