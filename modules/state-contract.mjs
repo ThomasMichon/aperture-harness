@@ -1,6 +1,23 @@
-import { readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { chmodSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 
 export const SUPPORTED_STATE_SCHEMA_VERSION = 1;
+
+function isPlainObject(v) {
+  return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+}
+
+function deepMergePreservingUnknown(base, patch) {
+  const out = { ...base };
+  for (const [k, v] of Object.entries(patch || {})) {
+    if (v === undefined) continue;
+    if (isPlainObject(v) && isPlainObject(out[k])) {
+      out[k] = deepMergePreservingUnknown(out[k], v);
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
 
 /**
  * Reads a persisted JSON record under Aperture's cross-release state contract:
@@ -30,23 +47,26 @@ export function readVersionedState(filePath, { supportedVersion = SUPPORTED_STAT
 }
 
 /**
- * Merges a patch onto an existing versioned record while preserving unknown N+1 fields verbatim.
+ * Recursively merges a patch onto an existing versioned record while preserving unknown N+1 fields at every object level.
  */
 export function mergeVersionedState(existing, patch, { supportedVersion = SUPPORTED_STATE_SCHEMA_VERSION, label = 'state' } = {}) {
-  const base = existing && typeof existing === 'object' && !Array.isArray(existing) ? existing : {};
+  const base = isPlainObject(existing) ? existing : {};
   const existingVer = base.schemaVersion ?? 1;
   if (!Number.isInteger(existingVer) || existingVer < 1 || existingVer > supportedVersion) {
     throw new Error(`Refusing write over incompatible schemaVersion ${String(existingVer)} in ${label} (supports <= ${supportedVersion})`);
   }
-  return { ...base, ...patch, schemaVersion: supportedVersion };
+  return { ...deepMergePreservingUnknown(base, patch), schemaVersion: supportedVersion };
 }
 
-export function writeVersionedStateAtomic(filePath, doc, { supportedVersion = SUPPORTED_STATE_SCHEMA_VERSION, label = null } = {}) {
+export function writeVersionedStateAtomic(filePath, doc, { supportedVersion = SUPPORTED_STATE_SCHEMA_VERSION, label = null, mode = 0o600 } = {}) {
   const ver = doc?.schemaVersion ?? supportedVersion;
   if (!Number.isInteger(ver) || ver < 1 || ver > supportedVersion) {
     throw new Error(`Refusing atomic write with unsupported schemaVersion ${String(ver)} in ${label || filePath}`);
   }
-  const tmp = `${filePath}.tmp.${process.pid}`;
-  writeFileSync(tmp, `${JSON.stringify({ ...doc, schemaVersion: ver }, null, 2)}\n`, 'utf8');
+  const tmp = `${filePath}.tmp.${process.pid}.${Date.now().toString(36)}`;
+  writeFileSync(tmp, `${JSON.stringify({ ...doc, schemaVersion: ver }, null, 2)}\n`, { encoding: 'utf8', mode, flag: 'wx' });
+  if (process.platform !== 'win32') {
+    try { chmodSync(tmp, mode); } catch { /* Best-effort POSIX tightening. */ }
+  }
   renameSync(tmp, filePath);
 }

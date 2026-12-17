@@ -13,6 +13,7 @@ import {
   createAutheliaVerifier, createJwtVerifier, createStaticTokenVerifier, generateAdminKeyPair, signAdminGrant,
 } from './auth.mjs';
 import { openStdioCommandCarrier } from './carriers.mjs';
+import { readVersionedState } from '../state-contract.mjs';
 import { createGatewayConnector, defaultConnectorPipe } from './connector.mjs';
 import { assertValidName } from './protocol.mjs';
 import { createGatewayHub } from './server.mjs';
@@ -42,7 +43,7 @@ export function parseArgs(argv) {
 }
 
 function readJsonFile(filePath) {
-  return JSON.parse(readFileSync(filePath, 'utf8'));
+  return readVersionedState(filePath, { label: filePath });
 }
 
 function parseOptionalBool(val, flagName) {

@@ -378,24 +378,31 @@ describe('gantry fleet manager, Bastion, carriers, and state contracts', () => {
   }
   });
 
-  test('cross-release state contract: N-1 legacy read, N+1 unknown-field preservation, and breaking v2 refusal', () => {
-    const legacy = readVersionedState(join(COMPAT_FIXTURES, 'n-minus-1-legacy-connector.json'));
+  test('cross-release state contract: N-1 legacy read, N+1 nested unknown-field preservation, and breaking v2 refusal in production loader', async () => {
+    const legacyPath = join(COMPAT_FIXTURES, 'n-minus-1-legacy-connector.json');
+    const legacy = await waitForValidConfig(legacyPath, () => true, { pollMs: 20 });
     assert.equal(legacy.schemaVersion, 1);
     assert.equal(legacy.machineId, 'workstation-01');
 
     const futureCopy = join(workDir, 'future-connector.json');
-    copyFileSync(join(COMPAT_FIXTURES, 'n-plus-1-future-connector.json'), futureCopy);
-    const future = readVersionedState(futureCopy);
+    const futureSrc = JSON.parse(readFileSync(join(COMPAT_FIXTURES, 'n-plus-1-future-connector.json'), 'utf8'));
+    futureSrc.auth = { ...futureSrc.auth, futureTokenHint: 'keep-nested' };
+    writeFileSync(futureCopy, JSON.stringify(futureSrc, null, 2));
+    const future = await waitForValidConfig(futureCopy, () => true, { pollMs: 20 });
     assert.equal(future.schemaVersion, 1);
-    const updated = mergeVersionedState(future, { namespace: 'fleet-v2' }, { label: 'connector.json' });
+    const updated = mergeVersionedState(future, { namespace: 'fleet-v2', auth: { tokenFile: '/tmp/rotated.token' } }, { label: 'connector.json' });
     writeVersionedStateAtomic(futureCopy, updated, { label: 'connector.json' });
     const reread = readVersionedState(futureCopy);
     assert.equal(reread.namespace, 'fleet-v2');
-    assert.deepEqual(reread.futureRelayHints, future.futureRelayHints, 'Unknown N+1 fields must be preserved verbatim on RMW');
+    assert.equal(reread.auth.tokenFile, '/tmp/rotated.token');
+    assert.equal(reread.auth.futureTokenHint, 'keep-nested', 'Nested unknown N+1 fields must be preserved on RMW');
+    assert.deepEqual(reread.futureRelayHints, future.futureRelayHints, 'Top-level unknown N+1 fields must be preserved verbatim on RMW');
 
+    // Production connector loader refuses breaking schemaVersion 2!
+    const v2Path = join(COMPAT_FIXTURES, 'breaking-v2-connector.json');
     assert.throws(
-      () => readVersionedState(join(COMPAT_FIXTURES, 'breaking-v2-connector.json'), { label: 'connector.json' }),
-      /Unsupported schemaVersion 2 in connector\.json/u,
+      () => resolveConnectorAuthOnDemand(v2Path),
+      /Unsupported schemaVersion 2/u,
     );
   });
 });
