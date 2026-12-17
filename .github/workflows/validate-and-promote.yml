@@ -61,7 +61,12 @@ jobs:
           git -C out fetch --no-tags origin main:refs/remotes/origin/main
 
           # Reject stale delayed dev runs and make exact-SHA retries repeat-safe (no duplicate promotedAt commit).
-          LAST_DEV=$(git -C out log -1 --format='%(trailers:key=Source-Dev-SHA,valueonly)' | tr -d '[:space:]')
+          # Prefer refs/aperture/last-promoted-dev watermark (updated even on unchanged footprints); fall back to commit trailer.
+          WATERMARK_REF="refs/aperture/last-promoted-dev"
+          LAST_DEV=$(git -C dev-src ls-remote origin "$WATERMARK_REF" | awk '{print $1}' | head -n1)
+          if [ -z "$LAST_DEV" ]; then
+            LAST_DEV=$(git -C out log -1 --format='%(trailers:key=Source-Dev-SHA,valueonly)' | tr -d '[:space:]')
+          fi
           if [ -n "$LAST_DEV" ]; then
             if [ "$LAST_DEV" = "$DEV_SHA" ]; then
               EXISTING_SHA=$(git -C out rev-parse HEAD)
@@ -104,7 +109,8 @@ jobs:
             PROMOTED_SHA=$(git rev-parse HEAD)
             MAIN_SHA=$(git rev-parse origin/main)
             if [ "$CUR_RC" -eq 0 ] && [ "$PROMOTED_SHA" = "$MAIN_SHA" ]; then
-              echo "Promoted suite-v1 footprint unchanged for dev $DEV_SHORT and current==main ($PROMOTED_SHA); skipping push."
+              git -C ../dev-src push --force origin "$DEV_SHA:$WATERMARK_REF"
+              echo "Promoted suite-v1 footprint unchanged for dev $DEV_SHORT and current==main ($PROMOTED_SHA); advanced watermark only."
               exit 0
             fi
             echo "Footprint unchanged; aligning current and main atomically to $PROMOTED_SHA."
@@ -124,4 +130,5 @@ jobs:
             "$PROMOTED_SHA:refs/heads/current" \
             "$PROMOTED_SHA:refs/heads/main" \
             "refs/tags/$TAG"
+          git -C ../dev-src push --force origin "$DEV_SHA:$WATERMARK_REF"
           echo "Atomically promoted dev $DEV_SHORT -> current & main ($PROMOTED_SHA), tag $TAG."

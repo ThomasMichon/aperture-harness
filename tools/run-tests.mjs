@@ -259,7 +259,7 @@ async function main() {
     }
     console.log(`Total: ${totalMs} ms / ${budgets.suiteMaxMs} ms (${leafCases.length} checks)`);
     if (startup) {
-      console.log(`CLI cold/warm startup (best of ${startup.samples.length}): ${startup.bestMs} ms / ${startupLimit} ms (samples: ${startup.samples.join(', ')} ms)`);
+      console.log(`CLI warm startup (best of ${startup.samples.length}): ${startup.bestMs} ms / ${startupLimit} ms (samples: ${startup.samples.join(', ')} ms)`);
     }
 
     const report = {
