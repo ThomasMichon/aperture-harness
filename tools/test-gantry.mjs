@@ -232,12 +232,13 @@ describe('gantry fleet manager, Bastion, carriers, and state contracts', () => {
       /requires both credentialsFile and configFile/u,
     );
 
-    // Credentials-file locally-managed tunnel plan always pins loopback metrics (default or explicit).
+    // Credentials-file locally-managed tunnel plan always pins loopback metrics (default or explicit)
+    // and passes explicit --credentials-file + absolute normalized mount paths.
     const localPlan = planCloudflareTunnelSidecar({
       hostname: 'gw.home.example.org',
       namespace: 'home',
-      credentialsFile: '/var/lib/cf/creds.json',
-      configFile: '/var/lib/cf/config.yml',
+      credentialsFile: 'relative-creds.json',
+      configFile: 'relative-config.yml',
       protocol: 'http2',
       metricsAddr: '127.0.0.1:20241',
     });
@@ -246,13 +247,13 @@ describe('gantry fleet manager, Bastion, carriers, and state contracts', () => {
     assert.equal(localPlan.serviceSpec.name, 'aperture-cloudflared-home');
     assert.equal(localPlan.serviceSpec.keepId, true);
     assert.equal(localPlan.serviceSpec.mounts.length, 2);
-    assert.ok(localPlan.serviceSpec.mounts.every(m => m.readOnly === true));
+    assert.ok(localPlan.serviceSpec.mounts.every(m => m.readOnly === true && m.source === resolve(m.source)));
     assert.deepEqual(localPlan.serviceSpec.args, [
       'tunnel', '--no-autoupdate', '--metrics', '127.0.0.1:20241', '--protocol', 'http2',
-      '--config', '/etc/cloudflared/config.yml', 'run',
+      '--config', '/etc/cloudflared/config.yml', 'run', '--credentials-file', '/etc/cloudflared/credentials.json',
     ]);
 
-    // Token-file deployment via mock OCI container manager (repeat-safe, same-path rotation, rollback, zero secrets in argv).
+    // Token-file deployment via mock OCI container manager (repeat-safe, immutable revision rollback, readiness probe, zero secrets in argv).
     const secretVal = 'cf-tunnel-secret-value-never-in-argv';
     const tokenFile = join(workDir, 'cloudflared.token');
     writeFileSync(tokenFile, `${secretVal}\n`, { mode: 0o600 });
@@ -311,8 +312,10 @@ describe('gantry fleet manager, Bastion, carriers, and state contracts', () => {
         if (args[0] === 'create') {
           const labels = {};
           let name = '';
+          const mounts = [];
           for (let i = 0; i < args.length; i++) {
             if (args[i] === '--name') name = args[i + 1];
+            if (args[i] === '-v') mounts.push(args[i + 1]);
             if (args[i] === '--label') {
               const eq = args[i + 1].indexOf('=');
               labels[args[i + 1].slice(0, eq)] = args[i + 1].slice(eq + 1);
@@ -323,6 +326,7 @@ describe('gantry fleet manager, Bastion, carriers, and state contracts', () => {
             Id: cid,
             Name: `/${name}`,
             Image: 'sha256:cfimage111',
+            Mounts: mounts,
             Config: { Image: 'docker.io/cloudflare/cloudflared:2025.6.0', Labels: labels },
             State: { Running: false, Status: 'created' },
           });
@@ -353,9 +357,30 @@ describe('gantry fleet manager, Bastion, carriers, and state contracts', () => {
     assert.ok(ociCalls.every(argv => !argv.join(' ').includes(secretVal)), 'Secret token must never appear in OCI command argv');
     const createCall = ociCalls.find(a => a[0] === 'create');
     assert.ok(createCall.includes('--userns=keep-id'), 'Podman Linux deployment must map host UID for 0600 secret mounts');
-    assert.ok(createCall.includes('--metrics') && createCall.includes('127.0.0.1:20241'), 'Loopback metrics must always be pinned');
-    assert.ok(createCall.includes('-v') && createCall.some(a => a.endsWith(':/run/secrets/cloudflared.token:ro')));
+    assert.ok(createCall.includes('--metrics') && createCall.includes('127.0.0.1:0'), 'Default metrics must bind ephemeral loopback port 0');
+    assert.ok(createCall.includes('-v') && createCall.some(a => a.includes(d1.secretFingerprint) && a.endsWith(':/run/secrets/cloudflared.token:ro')));
     assert.ok(createCall.includes('--token-file') && createCall.includes('/run/secrets/cloudflared.token'));
+
+    // Non-Podman engine (docker) must NOT receive Podman-only --userns=keep-id.
+    const dockerCalls = [];
+    const dockerMgr = createContainerManager({
+      platform: 'linux',
+      engine: 'docker',
+      allowedEngines: ['podman', 'nerdctl', 'docker'],
+      runner(args) {
+        dockerCalls.push(args);
+        if (args[0] === 'image' && args[1] === 'inspect') return { status: 0, stdout: 'sha256:cfimage111', stderr: '' };
+        if (args[0] === 'inspect') return { status: 1, stdout: '', stderr: 'no such object' };
+        if (args[0] === 'create') return { status: 0, stdout: 'cid-dk-1', stderr: '' };
+        return { status: 0, stdout: '', stderr: '' };
+      },
+    });
+    deployCloudflareTunnelSidecar(
+      { hostname: 'gw.personal.example.org', namespace: 'dk', tokenFile },
+      { containerManager: dockerMgr, verifyRunning: false },
+    );
+    const dkCreate = dockerCalls.find(a => a[0] === 'create');
+    assert.ok(dkCreate && !dkCreate.includes('--userns=keep-id'), 'Docker engine must not receive --userns=keep-id');
 
     // Second reconciliation with identical inputs is repeat-safe unchanged.
     const d2 = deployCloudflareTunnelSidecar(
@@ -366,28 +391,54 @@ describe('gantry fleet manager, Bastion, carriers, and state contracts', () => {
 
     // Rotating the secret file in place at the same path triggers redeployment even with the same caller dedupeKey!
     writeFileSync(tokenFile, 'cf-tunnel-secret-rotated-v2\n', { mode: 0o600 });
+    let probeCalls = 0;
     const d3 = deployCloudflareTunnelSidecar(
       { hostname: 'gw.personal.example.org', namespace: 'personal', tokenFile, network: 'host' },
-      { containerManager: mockMgr, dedupeKey: 'fleet-rev-1' },
+      {
+        containerManager: mockMgr,
+        dedupeKey: 'fleet-rev-1',
+        readinessPollIntervalMs: 10,
+        readinessTimeoutMs: 500,
+        readinessProbe: () => (++probeCalls >= 2),
+      },
     );
     assert.equal(d3.event, 'redeployed');
+    assert.equal(probeCalls, 2);
     assert.notEqual(d3.secretFingerprint, d1.secretFingerprint);
     const healthyId = d3.containerId;
+    const healthyRevFile = join(d3.secretRevisionDir, 'cloudflared.token');
+    assert.equal(readFileSync(healthyRevFile, 'utf8').trim(), 'cf-tunnel-secret-rotated-v2');
 
-    // A replacement that exits immediately rolls back and restores the prior working container!
+    // A replacement that fails readiness rolls back AND the restored backup STILL mounts the prior immutable secret revision!
     writeFileSync(tokenFile, 'cf-tunnel-secret-broken-v3\n', { mode: 0o600 });
+    assert.throws(
+      () => deployCloudflareTunnelSidecar(
+        { hostname: 'gw.personal.example.org', namespace: 'personal', tokenFile, network: 'host' },
+        {
+          containerManager: mockMgr,
+          readinessTimeoutMs: 30,
+          readinessPollIntervalMs: 10,
+          readinessProbe: () => 'no active edge connections',
+        },
+      ),
+      /failed readiness within 30ms: no active edge connections/u,
+    );
+    const restored = containers.get('aperture-cloudflared-personal');
+    assert.ok(restored && restored.Id === healthyId, 'Prior working container must be restored on readiness failure');
+    assert.equal(readFileSync(healthyRevFile, 'utf8').trim(), 'cf-tunnel-secret-rotated-v2', 'Backup immutable secret revision must remain intact for rollback');
+    assert.equal(containers.size, 1);
+
+    // Also verify immediate container exit triggers rollback cleanly.
     nextCreateRunning = false;
     assert.throws(
       () => deployCloudflareTunnelSidecar(
         { hostname: 'gw.personal.example.org', namespace: 'personal', tokenFile, network: 'host' },
         { containerManager: mockMgr },
       ),
-      /exited immediately after start/u,
+      /exited during startup readiness/u,
     );
     nextCreateRunning = true;
-    const restored = containers.get('aperture-cloudflared-personal');
-    assert.ok(restored && restored.Id === healthyId, 'Prior working container must be restored on replacement failure');
-    assert.equal(containers.size, 1);
+    assert.equal(containers.get('aperture-cloudflared-personal')?.Id, healthyId);
 
     // Enforces allowedEngines policy when no custom containerManager is injected.
     assert.throws(

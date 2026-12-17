@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { assertContainerName, assertImageRef, createContainerManager } from '../containers/manager.mjs';
 
 // Pluggable ingress / tunnel orchestration for Gantry-deployed Gateways.
@@ -8,7 +9,9 @@ import { assertContainerName, assertImageRef, createContainerManager } from '../
 // so personal/home fleets and enterprise fleets share the exact same schema.
 
 export const DEFAULT_CLOUDFLARED_IMAGE = 'docker.io/cloudflare/cloudflared:2025.6.0';
-export const DEFAULT_CLOUDFLARED_METRICS_ADDR = '127.0.0.1:20241';
+// Ephemeral loopback port prevents multi-namespace host-network collisions and preserves
+// Gantry's zero-static-localhost-port invariant while avoiding cloudflared's 0.0.0.0 default.
+export const DEFAULT_CLOUDFLARED_METRICS_ADDR = '127.0.0.1:0';
 
 const SAFE_HOSTNAME_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/iu;
 const SAFE_PROTOCOLS = new Set(['auto', 'quic', 'http2']);
@@ -19,7 +22,8 @@ function assertSafePathString(value, label) {
   if (typeof value !== 'string' || !value.trim() || /[\r\n\0]/u.test(value)) {
     throw new Error(`Invalid ${label}: must be a non-empty path without control characters`);
   }
-  return value.trim();
+  // Normalize to an absolute path so OCI bind mounts are never interpreted as named volumes.
+  return resolve(value.trim());
 }
 
 function assertAllowedUrl(value, allowedProtocols, label) {
@@ -86,14 +90,14 @@ export function normalizeCloudflareTunnelConfig(cfg = {}) {
     protocol = p;
   }
 
-  // Always bind cloudflared diagnostics/metrics strictly to loopback (default 127.0.0.1:20241)
+  // Always bind cloudflared diagnostics/metrics strictly to loopback (default 127.0.0.1:0)
   // because the container image otherwise binds 0.0.0.0:2000 on host networking.
   const rawMetrics = cfg.metricsAddr !== undefined && cfg.metricsAddr !== null && String(cfg.metricsAddr).trim()
     ? String(cfg.metricsAddr).trim()
     : DEFAULT_CLOUDFLARED_METRICS_ADDR;
   const metricsMatch = SAFE_METRICS_ADDR_RE.exec(rawMetrics);
-  const metricsPort = metricsMatch ? Number(metricsMatch[1]) : 0;
-  if (!metricsMatch || !Number.isSafeInteger(metricsPort) || metricsPort < 1 || metricsPort > 65535) {
+  const metricsPort = metricsMatch ? Number(metricsMatch[1]) : -1;
+  if (!metricsMatch || !Number.isSafeInteger(metricsPort) || metricsPort < 0 || metricsPort > 65535) {
     throw new Error(`Invalid Cloudflare Tunnel metricsAddr "${cfg.metricsAddr}": must bind loopback (127.0.0.1:<port> or [::1]:<port>)`);
   }
   const metricsAddr = rawMetrics;
@@ -169,7 +173,12 @@ export function planCloudflareTunnelSidecar(cfg = {}) {
       { source: normalized.credentialsFile, target: '/etc/cloudflared/credentials.json', readOnly: true },
       { source: normalized.configFile, target: '/etc/cloudflared/config.yml', readOnly: true },
     );
-    args.push(...commonFlags, '--config', '/etc/cloudflared/config.yml', 'run');
+    args.push(
+      ...commonFlags,
+      '--config', '/etc/cloudflared/config.yml',
+      'run',
+      '--credentials-file', '/etc/cloudflared/credentials.json',
+    );
   }
 
   const readyToDeploy = normalized.secretMode !== 'unconfigured';
@@ -192,8 +201,9 @@ export function planCloudflareTunnelSidecar(cfg = {}) {
   };
 }
 
-function hashRequiredSecretFiles(mounts) {
+function readRequiredSecretFiles(mounts) {
   const h = createHash('sha256');
+  const entries = [];
   for (const m of mounts) {
     if (!existsSync(m.source)) {
       throw new Error(`Cloudflare Tunnel required file not found: ${m.source}`);
@@ -210,15 +220,57 @@ function hashRequiredSecretFiles(mounts) {
     h.update('\0');
     h.update(bytes);
     h.update('\0');
+    entries.push({ mount: m, bytes });
   }
-  return h.digest('hex').slice(0, 16);
+  return { secretFingerprint: h.digest('hex').slice(0, 16), entries };
+}
+
+function stageImmutableSecretRevision({ entries, secretFingerprint, revisionsDir }) {
+  mkdirSync(revisionsDir, { recursive: true, mode: 0o700 });
+  const revDir = join(revisionsDir, secretFingerprint);
+  mkdirSync(revDir, { recursive: true, mode: 0o700 });
+  const stagedMounts = entries.map(({ mount, bytes }, idx) => {
+    const base = mount.target.split('/').filter(Boolean).pop() || `secret-${idx}`;
+    const stagedPath = join(revDir, base);
+    if (!existsSync(stagedPath)) {
+      writeFileSync(stagedPath, bytes, { mode: 0o600 });
+    }
+    return { source: stagedPath, target: mount.target, readOnly: true };
+  });
+  return { revDir, stagedMounts };
+}
+
+function pruneOldSecretRevisions(revisionsDir, keepFingerprints = [], maxKeep = 2) {
+  if (!existsSync(revisionsDir)) return;
+  const keepSet = new Set(keepFingerprints.filter(Boolean));
+  const dirs = readdirSync(revisionsDir, { withFileTypes: true })
+    .filter(d => d.isDirectory())
+    .map(d => {
+      const full = join(revisionsDir, d.name);
+      let mtimeMs = 0;
+      try { mtimeMs = statSync(full).mtimeMs; } catch {}
+      return { name: d.name, full, mtimeMs };
+    })
+    .sort((a, b) => b.mtimeMs - a.mtimeMs);
+  let kept = 0;
+  for (const d of dirs) {
+    if (keepSet.has(d.name) || kept < maxKeep) {
+      kept++;
+      continue;
+    }
+    try { rmSync(d.full, { recursive: true, force: true }); } catch {}
+  }
+}
+
+function sleepSyncMs(ms) {
+  if (ms <= 0) return;
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
 // Repeat-safe OCI `cloudflared` sidecar deployment helper using `createContainerManager`.
-// Honors `allowedEngines` policy, verifies secret files exist on disk without ever passing
-// secret values into argv/env, detects in-place secret rotations via `configSalt`, maps
-// host UID via `keepId` for `0600` secret mounts, and verifies running state before
-// discarding any prior working container backup.
+// Honors `allowedEngines` policy, stages immutable 0600 per-revision secret copies so rollback
+// never reads a broken in-place rotation, maps host UID on Podman via `keepId`, and runs a
+// bounded readiness probe before discarding any prior working container backup.
 export function deployCloudflareTunnelSidecar(cfg, {
   containerManager = null,
   engine = 'auto',
@@ -228,7 +280,11 @@ export function deployCloudflareTunnelSidecar(cfg, {
   replace = false,
   pull = 'missing',
   dedupeKey = null,
+  revisionsDir = null,
+  readinessProbe = null,
   readinessCheck = null,
+  readinessTimeoutMs = 5_000,
+  readinessPollIntervalMs = 250,
   verifyRunning = true,
   stopTimeoutSec = 10,
 } = {}) {
@@ -248,7 +304,15 @@ export function deployCloudflareTunnelSidecar(cfg, {
       plan,
     };
   }
-  const secretFingerprint = hashRequiredSecretFiles(plan.serviceSpec.mounts);
+  const { secretFingerprint, entries } = readRequiredSecretFiles(plan.serviceSpec.mounts);
+  const resolvedRevisionsDir = revisionsDir
+    ? resolve(revisionsDir)
+    : join(dirname(plan.serviceSpec.mounts[0].source), '.aperture-revisions', plan.containerName);
+  const { revDir, stagedMounts } = stageImmutableSecretRevision({
+    entries,
+    secretFingerprint,
+    revisionsDir: resolvedRevisionsDir,
+  });
   const effectiveDedupeKey = dedupeKey ? `${dedupeKey}:${secretFingerprint}` : null;
   const mgr = containerManager || createContainerManager({
     engine,
@@ -256,25 +320,58 @@ export function deployCloudflareTunnelSidecar(cfg, {
     platform,
   });
   const combinedReadiness = (ctx) => {
-    if (verifyRunning) {
-      const inspected = ctx.inspectContainer(ctx.name);
-      if (!inspected || !inspected.running) {
-        throw new Error(`Cloudflare Tunnel container "${ctx.name}" exited immediately after start (status: ${inspected?.status || 'missing'})`);
+    const deadline = Date.now() + Math.max(0, Number(readinessTimeoutMs) || 0);
+    const interval = Math.max(10, Number(readinessPollIntervalMs) || 250);
+    let probePassed = typeof readinessProbe !== 'function';
+    let lastProbeReason = null;
+    while (true) {
+      if (verifyRunning) {
+        const inspected = ctx.inspectContainer(ctx.name);
+        if (!inspected || !inspected.running) {
+          throw new Error(`Cloudflare Tunnel container "${ctx.name}" exited during startup readiness (status: ${inspected?.status || 'missing'})`);
+        }
       }
+      if (!probePassed) {
+        try {
+          const ok = readinessProbe(ctx);
+          if (ok === true) {
+            probePassed = true;
+          } else {
+            lastProbeReason = typeof ok === 'string' ? ok : 'readiness probe returned not-ready';
+          }
+        } catch (err) {
+          lastProbeReason = err?.message || String(err);
+        }
+      }
+      if (probePassed) break;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        throw new Error(`Cloudflare Tunnel container "${ctx.name}" failed readiness within ${readinessTimeoutMs}ms: ${lastProbeReason || 'timeout'}`);
+      }
+      sleepSyncMs(Math.min(interval, remaining));
     }
     if (typeof readinessCheck === 'function') {
       readinessCheck(ctx);
     }
   };
-  const deployed = mgr.deployService({
-    ...plan.serviceSpec,
-    configSalt: secretFingerprint,
-    dedupeKey: effectiveDedupeKey,
-    readinessCheck: combinedReadiness,
-    replace,
-    pull,
-    stopTimeoutSec,
-  });
+  let deployed;
+  try {
+    deployed = mgr.deployService({
+      ...plan.serviceSpec,
+      mounts: stagedMounts,
+      configSalt: secretFingerprint,
+      dedupeKey: effectiveDedupeKey,
+      readinessCheck: combinedReadiness,
+      replace,
+      pull,
+      stopTimeoutSec,
+    });
+  } catch (err) {
+    // Keep prior revisions intact for rollback; prune only the failed revision if unused.
+    try { rmSync(revDir, { recursive: true, force: true }); } catch {}
+    throw err;
+  }
+  pruneOldSecretRevisions(resolvedRevisionsDir, [secretFingerprint], 2);
   return {
     ...deployed,
     provider: 'cloudflare-tunnel',
@@ -282,5 +379,6 @@ export function deployCloudflareTunnelSidecar(cfg, {
     orderedEndpoints: plan.orderedEndpoints,
     secretMode: plan.secretMode,
     secretFingerprint,
+    secretRevisionDir: revDir,
   };
 }

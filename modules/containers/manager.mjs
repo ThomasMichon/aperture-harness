@@ -262,6 +262,18 @@ export function createContainerManager({
 } = {}) {
   const effectiveProvider = preferredProvider !== undefined ? preferredProvider : defaultProviderForPlatform(platform);
   const exec = runner || createDefaultRunner({ podmanPath, provider: effectiveProvider, engine, allowedEngines });
+  function resolveActiveEngineName() {
+    if (podmanPath) {
+      if (/docker(?:\.exe)?$/iu.test(podmanPath)) return 'docker';
+      if (/nerdctl$/iu.test(podmanPath)) return 'nerdctl';
+      return 'podman';
+    }
+    if (engine !== 'auto') return engine;
+    if (runner) {
+      return Array.isArray(allowedEngines) && allowedEngines.length ? allowedEngines[0] : 'podman';
+    }
+    return findOciExecutable({ engine, allowedEngines, platform })?.engine || null;
+  }
   const defaultMachine = platform === 'linux' ? null : 'aperture-vm';
   const resolvedMachine = machineName !== undefined ? machineName : defaultMachine;
   let activeConnection = resolvedMachine ? assertContainerName(resolvedMachine) : null;
@@ -504,10 +516,12 @@ export function createContainerManager({
       ];
       if (dedupeKey) createArgs.push('--label', `aperture.dedupeKey=${dedupeKey}`);
       if (keepId && platform === 'linux') {
-        const isPodman = engine === 'podman' || (engine === 'auto' && (!podmanPath || /podman/iu.test(podmanPath)));
-        if (isPodman) createArgs.push('--userns=keep-id');
-        if (typeof process.getuid === 'function' && typeof process.getgid === 'function') {
-          createArgs.push('--user', `${process.getuid()}:${process.getgid()}`);
+        const activeEngine = resolveActiveEngineName();
+        if (activeEngine === 'podman') {
+          createArgs.push('--userns=keep-id');
+          if (typeof process.getuid === 'function' && typeof process.getgid === 'function') {
+            createArgs.push('--user', `${process.getuid()}:${process.getgid()}`);
+          }
         }
       }
       if (network) createArgs.push('--network', network);
