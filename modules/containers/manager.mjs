@@ -76,6 +76,8 @@ export function computeServiceConfigHash({
   network = null,
   args = [],
   restart = 'unless-stopped',
+  configSalt = null,
+  keepId = false,
 }) {
   let envHash = envFileContentHash;
   if (envFile && !envHash) {
@@ -93,6 +95,8 @@ export function computeServiceConfigHash({
     network: network || null,
     args: args.map(String),
     restart,
+    ...(configSalt ? { configSalt: String(configSalt) } : {}),
+    ...(keepId ? { keepId: true } : {}),
   };
   return createHash('sha256').update(JSON.stringify(normalized)).digest('hex').slice(0, 16);
 }
@@ -427,6 +431,9 @@ export function createContainerManager({
       args = [],
       restart = 'unless-stopped',
       dedupeKey = null,
+      configSalt = null,
+      keepId = false,
+      readinessCheck = null,
       replace = false,
       pull = 'missing',
       stopTimeoutSec = 10,
@@ -458,6 +465,8 @@ export function createContainerManager({
         network,
         args,
         restart,
+        configSalt,
+        keepId,
       });
 
       const existing = inspectContainer(name);
@@ -483,7 +492,7 @@ export function createContainerManager({
       }
 
       // 2. Rename-aside replacement: stop & move existing container aside, create+start the
-      // resolved immutable image ID, and remove only our exact `createdId` on rollback.
+      // resolved immutable image ID, run optional readinessCheck, and restore backup on failure.
       const backupName = existing ? `${name}.prev-${Date.now()}` : null;
       const createArgs = [
         'create',
@@ -494,6 +503,13 @@ export function createContainerManager({
         '--label', `aperture.configHash=${configHash}`,
       ];
       if (dedupeKey) createArgs.push('--label', `aperture.dedupeKey=${dedupeKey}`);
+      if (keepId && platform === 'linux') {
+        const isPodman = engine === 'podman' || (engine === 'auto' && (!podmanPath || /podman/iu.test(podmanPath)));
+        if (isPodman) createArgs.push('--userns=keep-id');
+        if (typeof process.getuid === 'function' && typeof process.getgid === 'function') {
+          createArgs.push('--user', `${process.getuid()}:${process.getgid()}`);
+        }
+      }
       if (network) createArgs.push('--network', network);
       if (envFile) createArgs.push('--env-file', envFile);
       for (const m of validMounts) {
@@ -516,6 +532,9 @@ export function createContainerManager({
         }
         createdId = execEngineOrThrow(createArgs, { timeoutMs: 60_000 }).split(/\r?\n/u)[0].trim();
         execEngineOrThrow(['start', createdId], { timeoutMs: 60_000 });
+        if (typeof readinessCheck === 'function') {
+          readinessCheck({ containerId: createdId, name, inspectContainer, execEngine });
+        }
       } catch (err) {
         if (createdId) {
           try { execEngine(['rm', '-f', createdId], { timeoutMs: 15_000 }); } catch {}

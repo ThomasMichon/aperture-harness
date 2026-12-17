@@ -37,6 +37,87 @@ export function createStaticTokenVerifier(tokensMap) {
   };
 }
 
+function parseJwt(token) {
+  const parts = token.split('.');
+  if (parts.length !== 3 || parts.some(p => !p)) {
+    return { ok: false, code: 'jwt-malformed', message: 'Malformed JWT' };
+  }
+  try {
+    const header = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8'));
+    const claims = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+    if (!header || typeof header !== 'object' || Array.isArray(header) || !claims || typeof claims !== 'object' || Array.isArray(claims)) {
+      return { ok: false, code: 'jwt-malformed', message: 'Malformed JWT JSON structure' };
+    }
+    const sig = Buffer.from(parts[2], 'base64url');
+    const signingInput = Buffer.from(`${parts[0]}.${parts[1]}`, 'utf8');
+    return { ok: true, header, claims, sig, signingInput };
+  } catch (err) {
+    return { ok: false, code: 'jwt-invalid', message: err.message };
+  }
+}
+
+function verifyParsedJwt({
+  header,
+  claims,
+  sig,
+  signingInput,
+  keyObj,
+  expectedKeyAlg = null,
+  issuer,
+  audience,
+  requiredRole = null,
+  rolesClaim = 'roles',
+  subjectClaim = 'sub',
+  clockSkewSec = 30,
+}) {
+  if (expectedKeyAlg && expectedKeyAlg !== header.alg) {
+    return { ok: false, code: 'jwt-key-mismatch', message: `JWK alg "${expectedKeyAlg}" does not match JWT alg "${header.alg}"` };
+  }
+  let alg = null;
+  if (header.alg === 'RS256') {
+    if (keyObj.asymmetricKeyType !== 'rsa') {
+      return { ok: false, code: 'jwt-key-mismatch', message: 'RS256 requires an RSA public key' };
+    }
+    alg = 'sha256';
+  } else if (header.alg === 'EdDSA') {
+    if (!['ed25519', 'ed448'].includes(keyObj.asymmetricKeyType)) {
+      return { ok: false, code: 'jwt-key-mismatch', message: 'EdDSA requires an Ed25519/Ed448 public key' };
+    }
+    alg = null;
+  } else {
+    return { ok: false, code: 'jwt-alg-unsupported', message: `Unsupported JWT alg: ${header.alg}` };
+  }
+
+  const validSig = cryptoVerify(alg, signingInput, keyObj, sig);
+  if (!validSig) return { ok: false, code: 'jwt-signature-invalid', message: 'JWT signature invalid' };
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (typeof claims.exp !== 'number' || nowSec > claims.exp + clockSkewSec) {
+    return { ok: false, code: 'jwt-expired', message: 'JWT expired' };
+  }
+  if (typeof claims.nbf === 'number' && nowSec + clockSkewSec < claims.nbf) {
+    return { ok: false, code: 'jwt-not-yet-valid', message: 'JWT not yet valid' };
+  }
+  if (issuer && claims.iss !== issuer) {
+    return { ok: false, code: 'jwt-issuer-mismatch', message: 'JWT issuer mismatch' };
+  }
+  if (audience) {
+    const audList = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
+    if (!audList.includes(audience)) {
+      return { ok: false, code: 'jwt-audience-mismatch', message: 'JWT audience mismatch' };
+    }
+  }
+  const roles = Array.isArray(claims[rolesClaim]) ? claims[rolesClaim] : [];
+  if (requiredRole && !roles.includes(requiredRole)) {
+    return { ok: false, code: 'jwt-role-missing', message: `Missing required role: ${requiredRole}` };
+  }
+  const principal = claims[subjectClaim] || claims.preferred_username || claims.email;
+  if (typeof principal !== 'string' || !principal) {
+    return { ok: false, code: 'jwt-subject-missing', message: 'JWT subject missing' };
+  }
+  return { ok: true, principal, roles };
+}
+
 // Generic RS256/EdDSA JWT verifier factory for OIDC providers (Authelia, Cloudflare Access,
 // GitHub OIDC, enterprise OIDC). Accepts caller-supplied public key PEM + issuer/audience/role claim rules.
 export function createJwtVerifier({
@@ -53,67 +134,78 @@ export function createJwtVerifier({
     if (!auth || auth.scheme !== 'jwt' || typeof auth.token !== 'string') {
       return { ok: false, code: 'auth-missing', message: 'Expected JWT auth' };
     }
-    const parts = auth.token.split('.');
-    if (parts.length !== 3) return { ok: false, code: 'jwt-malformed', message: 'Malformed JWT' };
+    const parsed = parseJwt(auth.token);
+    if (!parsed.ok) return parsed;
     try {
-      const header = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8'));
-      const claims = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
-      const sig = Buffer.from(parts[2], 'base64url');
-      const signingInput = Buffer.from(`${parts[0]}.${parts[1]}`, 'utf8');
-
-      let alg = null;
-      if (header.alg === 'RS256') {
-        if (keyObj.asymmetricKeyType !== 'rsa') {
-          return { ok: false, code: 'jwt-key-mismatch', message: 'RS256 requires an RSA public key' };
-        }
-        alg = 'sha256';
-      } else if (header.alg === 'EdDSA') {
-        if (!['ed25519', 'ed448'].includes(keyObj.asymmetricKeyType)) {
-          return { ok: false, code: 'jwt-key-mismatch', message: 'EdDSA requires an Ed25519/Ed448 public key' };
-        }
-        alg = null;
-      } else {
-        return { ok: false, code: 'jwt-alg-unsupported', message: `Unsupported JWT alg: ${header.alg}` };
-      }
-
-      const validSig = cryptoVerify(alg, signingInput, keyObj, sig);
-      if (!validSig) return { ok: false, code: 'jwt-signature-invalid', message: 'JWT signature invalid' };
-
-      const nowSec = Math.floor(Date.now() / 1000);
-      if (typeof claims.exp !== 'number' || nowSec > claims.exp + clockSkewSec) {
-        return { ok: false, code: 'jwt-expired', message: 'JWT expired' };
-      }
-      if (typeof claims.nbf === 'number' && nowSec + clockSkewSec < claims.nbf) {
-        return { ok: false, code: 'jwt-not-yet-valid', message: 'JWT not yet valid' };
-      }
-      if (issuer && claims.iss !== issuer) {
-        return { ok: false, code: 'jwt-issuer-mismatch', message: 'JWT issuer mismatch' };
-      }
-      if (audience) {
-        const audList = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
-        if (!audList.includes(audience)) {
-          return { ok: false, code: 'jwt-audience-mismatch', message: 'JWT audience mismatch' };
-        }
-      }
-      const roles = Array.isArray(claims[rolesClaim]) ? claims[rolesClaim] : [];
-      if (requiredRole && !roles.includes(requiredRole)) {
-        return { ok: false, code: 'jwt-role-missing', message: `Missing required role: ${requiredRole}` };
-      }
-      const principal = claims[subjectClaim] || claims.preferred_username || claims.email;
-      if (typeof principal !== 'string' || !principal) {
-        return { ok: false, code: 'jwt-subject-missing', message: 'JWT subject missing' };
-      }
-      return { ok: true, principal, roles };
+      return verifyParsedJwt({
+        ...parsed,
+        keyObj,
+        issuer,
+        audience,
+        requiredRole,
+        rolesClaim,
+        subjectClaim,
+        clockSkewSec,
+      });
     } catch (err) {
       return { ok: false, code: 'jwt-invalid', message: err.message };
     }
   };
 }
 
-// Pluggable Authelia verifier hook.
-// When a static OIDC signing key (`publicKeyPem`) is supplied, delegates immediately to `createJwtVerifier`
-// with Authelia defaults (`rolesClaim: 'groups'`). Live JWKS discovery / forward-auth introspection
-// remains an explicit stub so fleet configs can declare `scheme: "authelia"` cleanly today.
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
+const MAX_JWKS_BYTES = 1024 * 1024;
+
+function assertAllowedAuthUrl(rawUrl, label, { allowInsecureHttp = false } = {}) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
+    throw new Error(`${label} requires a valid https:// URL`);
+  }
+  let parsed;
+  try { parsed = new URL(rawUrl.trim()); }
+  catch { throw new Error(`${label} is not a valid URL: "${rawUrl}"`); }
+  if (parsed.protocol === 'https:') return parsed.href;
+  if (parsed.protocol === 'http:' && allowInsecureHttp && LOOPBACK_HOSTS.has(parsed.hostname)) {
+    return parsed.href;
+  }
+  throw new Error(`${label} must use https:// (got "${rawUrl}")`);
+}
+
+function keyMatchesJwtAlg(keyObj, jwtAlg) {
+  if (jwtAlg === 'RS256') return keyObj.asymmetricKeyType === 'rsa';
+  if (jwtAlg === 'EdDSA') return keyObj.asymmetricKeyType === 'ed25519' || keyObj.asymmetricKeyType === 'ed448';
+  return false;
+}
+
+function parseJwksDocument(doc) {
+  if (!doc || typeof doc !== 'object' || !Array.isArray(doc.keys)) {
+    throw new Error('JWKS response must contain a "keys" array');
+  }
+  const entries = [];
+  for (const jwk of doc.keys) {
+    if (!jwk || typeof jwk !== 'object') continue;
+    if (jwk.use && jwk.use !== 'sig') continue;
+    if (jwk.kty !== 'RSA' && jwk.kty !== 'OKP') continue;
+    try {
+      const keyObj = createPublicKey({ key: jwk, format: 'jwk' });
+      if (!['rsa', 'ed25519', 'ed448'].includes(keyObj.asymmetricKeyType)) continue;
+      entries.push({
+        kid: typeof jwk.kid === 'string' && jwk.kid ? jwk.kid : null,
+        alg: typeof jwk.alg === 'string' && jwk.alg ? jwk.alg : null,
+        keyObj,
+      });
+    } catch {
+      /* Ignore unsupported or malformed individual JWK entries. */
+    }
+  }
+  if (!entries.length) {
+    throw new Error('JWKS endpoint returned no usable RS256/EdDSA signing keys');
+  }
+  return entries;
+}
+
+// Live Authelia / OIDC JWT verifier with HTTPS JWKS fetching, TTL caching, OIDC discovery fallback,
+// and automatic `kid`-miss key-rotation refresh (zero external dependencies).
+// When a static `publicKeyPem` is supplied, delegates immediately to `createJwtVerifier`.
 export function createAutheliaVerifier({
   issuer,
   audience,
@@ -122,25 +214,221 @@ export function createAutheliaVerifier({
   requiredGroup = null,
   groupsClaim = 'groups',
   subjectClaim = 'preferred_username',
+  clockSkewSec = 30,
+  jwksCacheTtlMs = 300_000,
+  jwksRefreshCooldownMs = 10_000,
+  fetchTimeoutMs = 10_000,
+  fetchImpl = null,
+  allowInsecureHttp = false,
 } = {}) {
-  if (typeof issuer !== 'string' || !issuer.startsWith('https://')) {
-    throw new Error('Authelia verifier requires an https:// issuer URL');
+  const expectedIssuer = typeof issuer === 'string' ? issuer.trim() : '';
+  assertAllowedAuthUrl(expectedIssuer, 'Authelia verifier issuer', { allowInsecureHttp });
+  const expectedAudience = typeof audience === 'string' ? audience.trim() : '';
+  if (!expectedAudience) {
+    throw new Error('Authelia verifier requires a non-empty audience');
   }
+  const issuerBaseUrl = expectedIssuer.replace(/\/+$/u, '');
+  const normalizedJwksUri = jwksUri
+    ? assertAllowedAuthUrl(jwksUri, 'Authelia verifier jwksUri', { allowInsecureHttp })
+    : null;
+  if (!Number.isFinite(jwksCacheTtlMs) || jwksCacheTtlMs <= 0) {
+    throw new Error('jwksCacheTtlMs must be a positive finite number');
+  }
+  if (!Number.isFinite(jwksRefreshCooldownMs) || jwksRefreshCooldownMs < 0) {
+    throw new Error('jwksRefreshCooldownMs must be a non-negative finite number');
+  }
+  if (!Number.isFinite(fetchTimeoutMs) || fetchTimeoutMs <= 0) {
+    throw new Error('fetchTimeoutMs must be a positive finite number');
+  }
+
   if (publicKeyPem) {
     return createJwtVerifier({
       publicKeyPem,
-      issuer,
-      audience,
+      issuer: expectedIssuer,
+      audience: expectedAudience,
       requiredRole: requiredGroup,
       rolesClaim: groupsClaim,
       subjectClaim,
+      clockSkewSec,
     });
   }
-  return async () => ({
-    ok: false,
-    code: 'authelia-jwks-stub',
-    message: `Authelia live JWKS verifier is a stub (issuer=${issuer}, jwksUri=${jwksUri || 'unset'}); supply publicKeyPem or complete JWKS wiring.`,
-  });
+
+  const doFetch = fetchImpl || globalThis.fetch;
+  if (typeof doFetch !== 'function') {
+    throw new Error('Authelia live JWKS verifier requires Node 22+ fetch or a custom fetchImpl');
+  }
+
+  let discoveredJwksUri = normalizedJwksUri;
+  let cachedKeys = null;
+  let cacheExpiresAt = 0;
+  let lastForcedRefreshMs = 0;
+  let inFlight = null;
+
+  async function readBoundedText(res) {
+    if (res.body && typeof res.body.getReader === 'function') {
+      const reader = res.body.getReader();
+      const chunks = [];
+      let total = 0;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          const chunk = value instanceof Uint8Array ? value : Buffer.from(value);
+          total += chunk.byteLength;
+          if (total > MAX_JWKS_BYTES) {
+            try { await reader.cancel(); } catch {}
+            throw new Error(`JWKS response exceeded maximum size (${MAX_JWKS_BYTES} bytes)`);
+          }
+          chunks.push(chunk);
+        }
+      } finally {
+        try { reader.releaseLock(); } catch {}
+      }
+      return Buffer.concat(chunks, total).toString('utf8');
+    }
+    const text = await res.text();
+    if (Buffer.byteLength(text, 'utf8') > MAX_JWKS_BYTES) {
+      throw new Error(`JWKS response exceeded maximum size (${MAX_JWKS_BYTES} bytes)`);
+    }
+    return text;
+  }
+
+  async function fetchJson(url) {
+    const signal = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+      ? AbortSignal.timeout(fetchTimeoutMs)
+      : undefined;
+    const res = await doFetch(url, {
+      method: 'GET',
+      headers: { accept: 'application/json' },
+      redirect: 'error',
+      ...(signal ? { signal } : {}),
+    });
+    if (!res || !res.ok) {
+      const status = res?.status ?? 'unknown';
+      try { await res?.body?.cancel?.(); } catch {}
+      const err = new Error(`HTTP ${status} fetching ${url}`);
+      err.httpStatus = status;
+      throw err;
+    }
+    const text = await readBoundedText(res);
+    return JSON.parse(text);
+  }
+
+  async function resolveJwksUrl() {
+    if (discoveredJwksUri) return { url: discoveredJwksUri, cacheable: true };
+    const discoveryUrl = `${issuerBaseUrl}/.well-known/openid-configuration`;
+    try {
+      const meta = await fetchJson(discoveryUrl);
+      if (meta && typeof meta.jwks_uri === 'string' && meta.jwks_uri.trim()) {
+        const verified = assertAllowedAuthUrl(meta.jwks_uri, 'Discovered jwks_uri', { allowInsecureHttp });
+        return { url: verified, cacheable: true };
+      }
+      return { url: `${issuerBaseUrl}/jwks.json`, cacheable: false };
+    } catch (err) {
+      // Only fall back to `/jwks.json` when OIDC discovery is explicitly absent (404/405).
+      // Transient 5xx / timeout / network errors fail closed so discovery recovers on next attempt.
+      if (err && (err.httpStatus === 404 || err.httpStatus === 405)) {
+        return { url: `${issuerBaseUrl}/jwks.json`, cacheable: false };
+      }
+      throw err;
+    }
+  }
+
+  async function loadJwks({ forceRefresh = false } = {}) {
+    const now = Date.now();
+    if (!forceRefresh && cachedKeys && now < cacheExpiresAt) {
+      return cachedKeys;
+    }
+    if (inFlight) return inFlight;
+    if (forceRefresh) lastForcedRefreshMs = now;
+    inFlight = (async () => {
+      const { url, cacheable } = await resolveJwksUrl();
+      const doc = await fetchJson(url);
+      const entries = parseJwksDocument(doc);
+      if (cacheable) discoveredJwksUri = url;
+      cachedKeys = entries;
+      cacheExpiresAt = Date.now() + jwksCacheTtlMs;
+      return entries;
+    })();
+    try {
+      return await inFlight;
+    } finally {
+      inFlight = null;
+    }
+  }
+
+  function pickKey(entries, kid, jwtAlg) {
+    if (typeof kid === 'string' && kid) {
+      const exact = entries.find(e => e.kid === kid);
+      return exact ? { status: 'found', entry: exact } : { status: 'not-found' };
+    }
+    const compatible = entries.filter(e => keyMatchesJwtAlg(e.keyObj, jwtAlg) && (!e.alg || e.alg === jwtAlg));
+    if (compatible.length === 1) return { status: 'found', entry: compatible[0] };
+    if (compatible.length > 1) return { status: 'ambiguous' };
+    return { status: 'not-found' };
+  }
+
+  return async ({ auth }) => {
+    if (!auth || auth.scheme !== 'jwt' || typeof auth.token !== 'string') {
+      return { ok: false, code: 'auth-missing', message: 'Expected JWT auth' };
+    }
+    const parsed = parseJwt(auth.token);
+    if (!parsed.ok) return parsed;
+    if (parsed.header.alg !== 'RS256' && parsed.header.alg !== 'EdDSA') {
+      return { ok: false, code: 'jwt-alg-unsupported', message: `Unsupported JWT alg: ${parsed.header.alg}` };
+    }
+
+    let entries;
+    try {
+      entries = await loadJwks({ forceRefresh: false });
+    } catch (err) {
+      return { ok: false, code: 'jwks-fetch-failed', message: err.message };
+    }
+
+    let picked = pickKey(entries, parsed.header.kid, parsed.header.alg);
+    if (picked.status === 'not-found' && typeof parsed.header.kid === 'string' && parsed.header.kid) {
+      if (inFlight) {
+        // Join an already-running refresh cleanly before consulting the cooldown window.
+        try {
+          entries = await inFlight;
+          picked = pickKey(entries, parsed.header.kid, parsed.header.alg);
+        } catch (err) {
+          return { ok: false, code: 'jwks-fetch-failed', message: err.message };
+        }
+      }
+      if (picked.status === 'not-found' && Date.now() - lastForcedRefreshMs >= jwksRefreshCooldownMs) {
+        try {
+          entries = await loadJwks({ forceRefresh: true });
+          picked = pickKey(entries, parsed.header.kid, parsed.header.alg);
+        } catch (err) {
+          return { ok: false, code: 'jwks-fetch-failed', message: err.message };
+        }
+      }
+    }
+
+    if (picked.status === 'ambiguous') {
+      return { ok: false, code: 'jwt-kid-missing', message: 'JWT missing kid header with multiple matching JWKS keys' };
+    }
+    if (picked.status !== 'found') {
+      return { ok: false, code: 'jwt-unknown-kid', message: `Unknown JWKS signing key: ${parsed.header.kid || '(none)'}` };
+    }
+
+    try {
+      return verifyParsedJwt({
+        ...parsed,
+        keyObj: picked.entry.keyObj,
+        expectedKeyAlg: picked.entry.alg,
+        issuer: expectedIssuer,
+        audience: expectedAudience,
+        requiredRole: requiredGroup,
+        rolesClaim: groupsClaim,
+        subjectClaim,
+        clockSkewSec,
+      });
+    } catch (err) {
+      return { ok: false, code: 'jwt-invalid', message: err.message };
+    }
+  };
 }
 
 // --- Dual-tier Admin SSH Ed25519 Elevation Assertions ---
