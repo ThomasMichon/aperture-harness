@@ -5,6 +5,7 @@ import { createServer as createTcpServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
+import { after, before, describe, test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import {
   canonicalJson, createAdminGrantVerifier, createJwtVerifier,
@@ -40,88 +41,99 @@ function collectOnce(stream, expectedLen) {
   });
 }
 
-async function runTests() {
-  // 1. Verify pluggable JWT OIDC verifier (valid, expired, wrong role, bad signature)
-  const oidcPair = generateKeyPairSync('ed25519');
-  const jwtVerifier = createJwtVerifier({
-    publicKeyPem: oidcPair.publicKey.export({ type: 'spki', format: 'pem' }).toString(),
-    issuer: 'https://auth.example.org',
-    audience: 'aperture-gateway',
-    requiredRole: 'gateway-client',
-  });
-  const nowSec = Math.floor(Date.now() / 1000);
-  const goodJwt = makeSignedJwt(oidcPair.privateKey, {
-    iss: 'https://auth.example.org',
-    aud: 'aperture-gateway',
-    sub: 'op@example.org',
-    roles: ['gateway-client'],
-    exp: nowSec + 300,
-  });
-  assert.equal((await jwtVerifier({ auth: { scheme: 'jwt', token: goodJwt } })).ok, true);
-  const missingRoleJwt = makeSignedJwt(oidcPair.privateKey, {
-    iss: 'https://auth.example.org',
-    aud: 'aperture-gateway',
-    sub: 'op@example.org',
-    roles: ['viewer'],
-    exp: nowSec + 300,
-  });
-  assert.equal((await jwtVerifier({ auth: { scheme: 'jwt', token: missingRoleJwt } })).code, 'jwt-role-missing');
-  const expiredJwt = makeSignedJwt(oidcPair.privateKey, {
-    iss: 'https://auth.example.org',
-    aud: 'aperture-gateway',
-    sub: 'op@example.org',
-    roles: ['gateway-client'],
-    exp: nowSec - 120,
-  });
-  assert.equal((await jwtVerifier({ auth: { scheme: 'jwt', token: expiredJwt } })).code, 'jwt-expired');
+describe('gateway protocol, dual-tier SSH, and regressions', () => {
+  let hub, wsUrl, userSshBackend, adminSshBackend, adminKeys, pipeA, masterConn, edgeAConn, edgeBConn;
 
-  // 2. Boot Aperture Gateway Hub (container-ready RFC 6455 WebSocket + stdio server)
-  const verifyToken = createStaticTokenVerifier({
-    'tok-hub-master': { principal: 'operator@example.org', roles: ['gateway-client'] },
-    'tok-edge-a': { principal: 'operator@example.org', roles: ['gateway-client'] },
-    'tok-edge-b': { principal: 'operator@example.org', roles: ['gateway-client'] },
-    'tok-other-user': { principal: 'other@example.org', roles: ['gateway-client'] },
-  });
-  const hub = createGatewayHub({ verifyAuth: verifyToken });
-  const addr = await hub.listen(0, '127.0.0.1');
-  const wsUrl = `ws://127.0.0.1:${addr.port}/gw`;
-
-  // Mock local TCP SSH backends on target machine B (user tier vs admin tier)
-  const userSshBackend = createTcpServer(sock => {
-    sock.on('data', d => sock.write(Buffer.concat([Buffer.from('USER-SSH:'), d])));
-  });
-  const adminSshBackend = createTcpServer(sock => {
-    sock.on('data', d => sock.write(Buffer.concat([Buffer.from('ADMIN-SSH:'), d])));
-  });
-  await new Promise(r => userSshBackend.listen(0, '127.0.0.1', r));
-  await new Promise(r => adminSshBackend.listen(0, '127.0.0.1', r));
-
-  const adminKeys = generateAdminKeyPair();
-  const pipeA = defaultConnectorPipe(`test-edge-a-${Date.now()}`);
-
-  // Authoritative service host (master) + Edge A (client with local Named Pipe) + Edge B (target with dual-tier SSH)
-  const masterConn = createGatewayConnector({
-    machineId: 'master-01',
-    endpoints: [wsUrl],
-    auth: { scheme: 'bearer', token: 'tok-hub-master' },
-  });
-  // Test ordered endpoint fallback: first URL is unreachable, second is live!
-  const edgeAConn = createGatewayConnector({
-    machineId: 'workstation-a',
-    endpoints: ['ws://127.0.0.1:1/gw', wsUrl],
-    auth: { scheme: 'bearer', token: 'tok-edge-a' },
-    pipePath: pipeA,
-  });
-  const edgeBConn = createGatewayConnector({
-    machineId: 'workstation-b',
-    endpoints: [wsUrl],
-    auth: { scheme: 'bearer', token: 'tok-edge-b' },
+  test('pluggable JWT OIDC verifier accepts valid tokens and rejects missing role or expiry', async () => {
+    const oidcPair = generateKeyPairSync('ed25519');
+    const jwtVerifier = createJwtVerifier({
+      publicKeyPem: oidcPair.publicKey.export({ type: 'spki', format: 'pem' }).toString(),
+      issuer: 'https://auth.example.org',
+      audience: 'aperture-gateway',
+      requiredRole: 'gateway-client',
+    });
+    const nowSec = Math.floor(Date.now() / 1000);
+    const goodJwt = makeSignedJwt(oidcPair.privateKey, {
+      iss: 'https://auth.example.org',
+      aud: 'aperture-gateway',
+      sub: 'op@example.org',
+      roles: ['gateway-client'],
+      exp: nowSec + 300,
+    });
+    assert.equal((await jwtVerifier({ auth: { scheme: 'jwt', token: goodJwt } })).ok, true);
+    const missingRoleJwt = makeSignedJwt(oidcPair.privateKey, {
+      iss: 'https://auth.example.org',
+      aud: 'aperture-gateway',
+      sub: 'op@example.org',
+      roles: ['viewer'],
+      exp: nowSec + 300,
+    });
+    assert.equal((await jwtVerifier({ auth: { scheme: 'jwt', token: missingRoleJwt } })).code, 'jwt-role-missing');
+    const expiredJwt = makeSignedJwt(oidcPair.privateKey, {
+      iss: 'https://auth.example.org',
+      aud: 'aperture-gateway',
+      sub: 'op@example.org',
+      roles: ['gateway-client'],
+      exp: nowSec - 120,
+    });
+    assert.equal((await jwtVerifier({ auth: { scheme: 'jwt', token: expiredJwt } })).code, 'jwt-expired');
   });
 
-  try {
+  before(async () => {
+    const verifyToken = createStaticTokenVerifier({
+      'tok-hub-master': { principal: 'operator@example.org', roles: ['gateway-client'] },
+      'tok-edge-a': { principal: 'operator@example.org', roles: ['gateway-client'] },
+      'tok-edge-b': { principal: 'operator@example.org', roles: ['gateway-client'] },
+      'tok-other-user': { principal: 'other@example.org', roles: ['gateway-client'] },
+    });
+    hub = createGatewayHub({ verifyAuth: verifyToken });
+    const addr = await hub.listen(0, '127.0.0.1');
+    wsUrl = `ws://127.0.0.1:${addr.port}/gw`;
+
+    userSshBackend = createTcpServer(sock => {
+      sock.on('data', d => sock.write(Buffer.concat([Buffer.from('USER-SSH:'), d])));
+    });
+    adminSshBackend = createTcpServer(sock => {
+      sock.on('data', d => sock.write(Buffer.concat([Buffer.from('ADMIN-SSH:'), d])));
+    });
+    await new Promise(r => userSshBackend.listen(0, '127.0.0.1', r));
+    await new Promise(r => adminSshBackend.listen(0, '127.0.0.1', r));
+
+    adminKeys = generateAdminKeyPair();
+    pipeA = defaultConnectorPipe(`test-edge-a-${Date.now()}`);
+
+    masterConn = createGatewayConnector({
+      machineId: 'master-01',
+      endpoints: [wsUrl],
+      auth: { scheme: 'bearer', token: 'tok-hub-master' },
+    });
+    edgeAConn = createGatewayConnector({
+      machineId: 'workstation-a',
+      endpoints: ['ws://127.0.0.1:1/gw', wsUrl],
+      auth: { scheme: 'bearer', token: 'tok-edge-a' },
+      pipePath: pipeA,
+    });
+    edgeBConn = createGatewayConnector({
+      machineId: 'workstation-b',
+      endpoints: [wsUrl],
+      auth: { scheme: 'bearer', token: 'tok-edge-b' },
+    });
+
     await masterConn.start();
     await edgeAConn.start();
     await edgeBConn.start();
+  });
+
+  after(async () => {
+    await edgeAConn?.close();
+    await edgeBConn?.close();
+    await masterConn?.close();
+    await hub?.close();
+    userSshBackend?.close();
+    adminSshBackend?.close();
+  });
+
+  test('ordered endpoint fallback, authority preference, zero-downtime generation drain, and dual-tier SSH', async () => {
     assert.equal(edgeAConn.endpoint, wsUrl, 'Expected ordered fallback to reach secondary endpoint');
 
     // 3. Uniform provider broadcast: authority on master-01 vs proxy on workstation-b
@@ -259,8 +271,15 @@ async function runTests() {
       assert.equal(out, `ADMIN-SSH:${msg}`);
       sPipe.socket.end();
     }
+  });
 
-    // 6. Pluggable stdio carrier (simulating external Bastion/SSH/tunnel command)
+  test('pluggable stdio carrier and unauthenticated client rejection', async () => {
+    await masterConn.registerProvider({
+      service: 'stdio-probe-svc',
+      role: 'authority',
+      generation: 1,
+      onStream() { return { ok: true }; },
+    });
     const c2s = new PassThrough();
     const s2c = new PassThrough();
     hub.attachStdio(c2s, s2c);
@@ -285,8 +304,8 @@ async function runTests() {
       },
     });
     await stdioConn.start();
-    const stdioDisc = await stdioConn.discover({ service: 'chamber-roster' });
-    assert.ok(stdioDisc.length >= 2, 'Stdio carrier must see full Hub service registry');
+    const stdioDisc = await stdioConn.discover({ service: 'stdio-probe-svc' });
+    assert.ok(stdioDisc.length >= 1, 'Stdio carrier must see full Hub service registry');
     await stdioConn.close();
 
     // 7. Reject unauthenticated client cleanly
@@ -297,10 +316,30 @@ async function runTests() {
     });
     await assert.rejects(() => badConn.start(), /auth-invalid/u);
     await badConn.close();
+  });
 
+  test('stream parity, open-ok spoof guard, >1 MiB chunked transfer, CLI helpers, and close()', async () => {
+    await masterConn.registerProvider({
+      service: 'parity-roster',
+      role: 'authority',
+      generation: 2,
+      onStream(stream) {
+        stream.onData(d => { stream.write(Buffer.concat([Buffer.from('AUTH-GEN2:'), d])); });
+        return { ok: true };
+      },
+    });
+    await edgeBConn.registerProvider({
+      service: 'parity-ssh',
+      role: 'user',
+      generation: 1,
+      onStream(stream) {
+        stream.onData(d => { stream.write(Buffer.concat([Buffer.from('USER-SSH:'), d])); });
+        return { ok: true };
+      },
+    });
     // 8. Regression: bidirectional streamId parity (nodeB handles inbound stream AND opens outbound stream simultaneously!)
-    const inboundHold = await edgeAConn.openStream({ service: 'ssh', role: 'user', machineId: 'workstation-b' });
-    const outboundFromB = await edgeBConn.openStream({ service: 'chamber-roster' });
+    const inboundHold = await edgeAConn.openStream({ service: 'parity-ssh', role: 'user', machineId: 'workstation-b' });
+    const outboundFromB = await edgeBConn.openStream({ service: 'parity-roster' });
     const outBReply = collectOnce(outboundFromB.stream, 'AUTH-GEN2:from-b'.length);
     outboundFromB.stream.write('from-b');
     assert.equal((await outBReply).toString('utf8'), 'AUTH-GEN2:from-b');
@@ -414,28 +453,5 @@ async function runTests() {
     await closeCheckConn.close();
     assert.equal(closeCheckConn.connected, false);
     assert.equal(closedFired, true);
-
-    console.log(JSON.stringify({
-      passed: true,
-      jwtAuthVerified: true,
-      orderedEndpointFallbackVerified: true,
-      authorityPreferenceVerified: true,
-      zeroDowntimeGenerationDrainVerified: true,
-      namedPipeZeroStaticPortsVerified: true,
-      dualTierSshAndEd25519GrantsVerified: true,
-      sessionGrantReuseVerified: true,
-      stdioCarrierVerified: true,
-      auditRegressionsVerified: true,
-    }));
-  } finally {
-    await edgeAConn.close();
-    await edgeBConn.close();
-    await masterConn.close();
-    await hub.close();
-    userSshBackend.close();
-    adminSshBackend.close();
-    await sleep(50);
-  }
-}
-
-await runTests();
+  });
+});

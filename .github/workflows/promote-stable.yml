@@ -1,0 +1,172 @@
+name: Promote Stable (current -> stable)
+
+on:
+  schedule:
+    # Weekly stable cut: Fridays at 18:00 UTC.
+    - cron: '0 18 * * 5'
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: "'current' (newest soaked promoted commit) or an exact 40-char commit SHA previously promoted to current"
+        required: false
+        default: 'current'
+        type: string
+      min_soak_hours:
+        description: "Minimum observed soak hours on current (default 24; 0 requires hotfix_reason)"
+        required: false
+        default: '24'
+        type: string
+      hotfix_reason:
+        description: "Required justification when min_soak_hours is 0 (urgent hotfix cut)"
+        required: false
+        default: ''
+        type: string
+
+concurrency:
+  group: promote-stable
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  promote-stable:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Reflect soaked current release onto stable (zero rebuild)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_SOURCE_REF: ${{ inputs.source_ref }}
+          INPUT_MIN_SOAK_HOURS: ${{ inputs.min_soak_hours }}
+          INPUT_HOTFIX_REASON: ${{ inputs.hotfix_reason }}
+        run: |
+          set -euo pipefail
+
+          SOURCE_REF="${INPUT_SOURCE_REF:-current}"
+          MIN_SOAK_HOURS="${INPUT_MIN_SOAK_HOURS:-24}"
+          if [ "$EVENT_NAME" = "schedule" ]; then
+            SOURCE_REF="current"
+            MIN_SOAK_HOURS="24"
+          fi
+
+          if ! [[ "$MIN_SOAK_HOURS" =~ ^[0-9]{1,6}$ ]]; then
+            echo "::error::min_soak_hours must be an integer between 0 and 999999 (got '$MIN_SOAK_HOURS')."
+            exit 1
+          fi
+          MIN_SOAK_HOURS=$((10#$MIN_SOAK_HOURS))
+          if [ "$MIN_SOAK_HOURS" -eq 0 ] && [ -z "${INPUT_HOTFIX_REASON// /}" ]; then
+            echo "::error::min_soak_hours=0 requires a non-empty hotfix_reason."
+            exit 1
+          fi
+          if [ "$SOURCE_REF" != "current" ] && ! [[ "$SOURCE_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::source_ref must be 'current' or a 40-character lowercase hex commit SHA (got '$SOURCE_REF')."
+            exit 1
+          fi
+
+          set +e
+          git ls-remote --exit-code --heads origin current >/dev/null 2>&1
+          CUR_RC=$?
+          set -e
+          if [ "$CUR_RC" -eq 2 ]; then
+            echo "origin/current does not exist yet; nothing to reflect to stable."
+            exit 0
+          elif [ "$CUR_RC" -ne 0 ]; then
+            echo "::error::Failed to query origin/current (exit $CUR_RC)."
+            exit "$CUR_RC"
+          fi
+
+          git fetch --no-tags origin current:refs/remotes/origin/current
+          git fetch origin '+refs/tags/promoted/current/*:refs/tags/promoted/current/*'
+
+          set +e
+          git ls-remote --exit-code --heads origin stable >/dev/null 2>&1
+          STABLE_RC=$?
+          set -e
+          HAS_STABLE=0
+          if [ "$STABLE_RC" -eq 0 ]; then
+            git fetch --no-tags origin stable:refs/remotes/origin/stable
+            HAS_STABLE=1
+          elif [ "$STABLE_RC" -ne 2 ]; then
+            echo "::error::Failed to query origin/stable (exit $STABLE_RC)."
+            exit "$STABLE_RC"
+          fi
+
+          NOW=$(date -u +%s)
+          MIN_SOAK_SEC=$((MIN_SOAK_HOURS * 3600))
+          CANDIDATE=""
+          CANDIDATE_EPOCH=0
+          CANDIDATE_TAG=""
+
+          # Collect all promoted/current/* tags whose commit is on origin/current, ordered chronologically by epoch.
+          # Measure ACTUAL unbroken residency on current: from this tag's promotion epoch until the next promotion epoch (or NOW if latest).
+          TAGS_SORTED=()
+          while IFS= read -r line; do
+            [ -z "$line" ] && continue
+            TAGS_SORTED+=("$line")
+          done < <(
+            git tag -l 'promoted/current/*' | while IFS= read -r tag; do
+              [ -z "$tag" ] && continue
+              base="${tag#promoted/current/}"
+              epoch="${base%%-*}"
+              if ! [[ "$epoch" =~ ^[0-9]+$ ]]; then continue; fi
+              sha=$(git rev-parse "${tag}^{commit}" 2>/dev/null || true)
+              [ -z "$sha" ] && continue
+              if ! git merge-base --is-ancestor "$sha" origin/current; then continue; fi
+              printf '%s %s %s\n' "$epoch" "$sha" "$tag"
+            done | sort -n -k1,1
+          )
+
+          COUNT=${#TAGS_SORTED[@]}
+          for ((i = 0; i < COUNT; i++)); do
+            read -r epoch sha tag <<< "${TAGS_SORTED[$i]}"
+            if [ "$((i + 1))" -lt "$COUNT" ]; then
+              read -r next_epoch _ _ <<< "${TAGS_SORTED[$((i + 1))]}"
+              end_epoch="$next_epoch"
+            else
+              end_epoch="$NOW"
+            fi
+            soak_sec=$((end_epoch - epoch))
+            if [ "$SOURCE_REF" != "current" ] && [ "$sha" != "$SOURCE_REF" ]; then
+              continue
+            fi
+            if [ "$soak_sec" -lt "$MIN_SOAK_SEC" ]; then
+              continue
+            fi
+            if [ "$epoch" -ge "$CANDIDATE_EPOCH" ]; then
+              CANDIDATE_EPOCH="$epoch"
+              CANDIDATE="$sha"
+              CANDIDATE_TAG="$tag"
+            fi
+          done
+
+          if [ -z "$CANDIDATE" ]; then
+            if [ "$SOURCE_REF" = "current" ]; then
+              echo "No promoted/current/* release meets the ${MIN_SOAK_HOURS}h soak requirement yet; skipping stable cut."
+              exit 0
+            fi
+            echo "::error::Explicit SHA $SOURCE_REF has no eligible promoted/current/* tag on origin/current meeting ${MIN_SOAK_HOURS}h soak."
+            exit 1
+          fi
+
+          if [ "$HAS_STABLE" -eq 1 ]; then
+            if git merge-base --is-ancestor "$CANDIDATE" origin/stable; then
+              echo "stable is already at or ahead of $CANDIDATE ($CANDIDATE_TAG); nothing to do."
+              exit 0
+            fi
+            if ! git merge-base --is-ancestor origin/stable "$CANDIDATE"; then
+              echo "::error::Refusing non-fast-forward update from origin/stable to $CANDIDATE."
+              exit 1
+            fi
+          fi
+
+          SHORT=$(git rev-parse --short "$CANDIDATE")
+          STABLE_TAG="promoted/stable/${NOW}-${SHORT}"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git tag -a "$STABLE_TAG" "$CANDIDATE" -m "Reflected $CANDIDATE_TAG onto stable (soak >= ${MIN_SOAK_HOURS}h${INPUT_HOTFIX_REASON:+; hotfix: $INPUT_HOTFIX_REASON})"
+
+          git push --atomic origin "$CANDIDATE:refs/heads/stable" "refs/tags/$STABLE_TAG"
+          echo "Reflected $CANDIDATE ($CANDIDATE_TAG) -> stable ($STABLE_TAG) with zero rebuild."

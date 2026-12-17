@@ -1,4 +1,4 @@
-name: Validate and Promote
+name: Validate and Promote (dev -> current)
 
 on:
   push:
@@ -6,73 +6,133 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: promote-main
+  group: promote-current
   cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   validate:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-      - name: Public hygiene lint
-        run: node tools/hygiene-lint.mjs
-      - name: Gateway protocol, dual-tier SSH & audit regression tests
-        run: node tools/test-gateway.mjs
-      - name: Parallel SSH config, multi-harness conflict & UAC broker tests
-        run: node tools/test-ssh-and-broker.mjs
-      - name: Podman Container Manager tests
-        run: node tools/test-containers.mjs
+    uses: ./.github/workflows/validate.yml
 
-  promote-main:
+  promote-current:
+    if: github.ref == 'refs/heads/dev'
     needs: [validate]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.sha }}
           path: dev-src
+          fetch-depth: 0
       - uses: actions/checkout@v4
         with:
           repository: ThomasMichon/aperture-switchframe
           ref: main
           path: switchframe
-      - uses: actions/checkout@v4
-        with:
-          ref: main
-          path: main-out
           fetch-depth: 1
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Promote suite-v1 footprint to main
+      - name: Promote suite-v1 footprint to current (and main alias)
         run: |
           set -euo pipefail
-          DEV_SHA=$(git -C dev-src rev-parse --short HEAD)
+          DEV_SHA=$(git -C dev-src rev-parse HEAD)
+          DEV_SHORT=$(git -C dev-src rev-parse --short HEAD)
+          SF_SHA=$(git -C switchframe rev-parse --short HEAD)
+
+          set +e
+          git -C dev-src ls-remote --exit-code --heads origin current >/dev/null 2>&1
+          CUR_RC=$?
+          set -e
+          if [ "$CUR_RC" -eq 0 ]; then
+            SEED_REF="current"
+          elif [ "$CUR_RC" -eq 2 ]; then
+            SEED_REF="main"
+          else
+            echo "::error::Failed to query origin/current (exit $CUR_RC)."
+            exit "$CUR_RC"
+          fi
+
+          git clone --depth=50 --branch "$SEED_REF" "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" out
+          git -C out fetch --no-tags origin main:refs/remotes/origin/main
+
+          # Reject stale delayed dev runs and make exact-SHA retries repeat-safe (no duplicate promotedAt commit).
+          # Check BOTH refs/aperture/last-promoted-dev watermark and commit trailer so neither can allow a stale run.
+          WATERMARK_REF="refs/aperture/last-promoted-dev"
+          WM_DEV=$(git -C dev-src ls-remote origin "$WATERMARK_REF" | awk '{print $1}' | head -n1)
+          TRAILER_DEV=$(git -C out log -1 --format='%(trailers:key=Source-Dev-SHA,valueonly)' | tr -d '[:space:]')
+          for PREV_DEV in "$WM_DEV" "$TRAILER_DEV"; do
+            [ -z "$PREV_DEV" ] && continue
+            if ! git -C dev-src merge-base --is-ancestor "$PREV_DEV" "$DEV_SHA"; then
+              echo "::error::Refusing stale promotion: $PREV_DEV is not an ancestor of $DEV_SHA."
+              exit 1
+            fi
+          done
+          if [ "$WM_DEV" = "$DEV_SHA" ] || [ "$TRAILER_DEV" = "$DEV_SHA" ]; then
+            EXISTING_SHA=$(git -C out rev-parse HEAD)
+            MAIN_SHA=$(git -C out rev-parse origin/main)
+            if [ "$CUR_RC" -eq 0 ] && [ "$EXISTING_SHA" = "$MAIN_SHA" ] && [ "$WM_DEV" = "$DEV_SHA" ]; then
+              echo "dev $DEV_SHORT was already promoted ($EXISTING_SHA) and current==main; skipping duplicate promotion."
+              exit 0
+            fi
+            echo "dev $DEV_SHORT was already promoted ($EXISTING_SHA); repairing current/main/watermark atomically."
+            git -C out fetch --no-tags ../dev-src "$DEV_SHA"
+            git -C out push --atomic origin \
+              "$EXISTING_SHA:refs/heads/current" \
+              "$EXISTING_SHA:refs/heads/main" \
+              "+$DEV_SHA:$WATERMARK_REF"
+            exit 0
+          fi
+
           node dev-src/tools/promote-suite.mjs "$RUNNER_TEMP/draft"
           node switchframe/runtime/cli.mjs promote "$RUNNER_TEMP/draft" "$RUNNER_TEMP/promoted"
 
-          find main-out -mindepth 1 -maxdepth 1 ! -name '.git' -exec rm -rf {} +
-          cp -a "$RUNNER_TEMP/promoted/." main-out/
-          cp dev-src/README.md dev-src/LICENSE main-out/
+          find out -mindepth 1 -maxdepth 1 ! -name '.git' -exec rm -rf {} +
+          cp -a "$RUNNER_TEMP/promoted/." out/
+          cp dev-src/README.md dev-src/LICENSE out/
 
-          cd main-out
+          # Verify promoted candidate before committing/pushing.
+          node -e "
+            const fs = require('node:fs');
+            const s = JSON.parse(fs.readFileSync('out/suite.json', 'utf8'));
+            if (s.schemaVersion !== 1 || s.suiteId !== 'aperture-harness') throw new Error('Invalid promoted suite.json');
+          "
+
+          cd out
           git config core.autocrlf false
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git add --all
+
+          git fetch --no-tags ../dev-src "$DEV_SHA"
           if git diff --cached --quiet; then
-            echo "Promoted suite-v1 footprint unchanged for dev $DEV_SHA; skipping push."
-            exit 0
+            PROMOTED_SHA=$(git rev-parse HEAD)
+            MAIN_SHA=$(git rev-parse origin/main)
+            if [ "$CUR_RC" -eq 0 ] && [ "$PROMOTED_SHA" = "$MAIN_SHA" ]; then
+              git push --atomic origin "+$DEV_SHA:$WATERMARK_REF"
+              echo "Promoted suite-v1 footprint unchanged for dev $DEV_SHORT and current==main ($PROMOTED_SHA); advanced watermark only."
+              exit 0
+            fi
+            echo "Footprint unchanged; aligning current, main, and watermark atomically to $PROMOTED_SHA."
+          else
+            git commit -m "Promote aperture-harness suite-v1 from dev $DEV_SHORT" \
+              --trailer "Source-Dev-SHA: $DEV_SHA" \
+              --trailer "Switchframe-Promoter-SHA: $SF_SHA"
+            PROMOTED_SHA=$(git rev-parse HEAD)
           fi
-          git commit -m "Promote aperture-harness suite-v1 from dev $DEV_SHA"
-          git push origin HEAD:refs/heads/main
-          echo "Promoted aperture-harness from dev $DEV_SHA -> main."
+
+          EPOCH=$(date -u +%s)
+          PROMOTED_SHORT=$(git rev-parse --short "$PROMOTED_SHA")
+          TAG="promoted/current/${EPOCH}-${PROMOTED_SHORT}"
+          git tag -a "$TAG" "$PROMOTED_SHA" -m "Promoted aperture-harness to current at epoch $EPOCH from dev $DEV_SHA"
+
+          git push --atomic origin \
+            "$PROMOTED_SHA:refs/heads/current" \
+            "$PROMOTED_SHA:refs/heads/main" \
+            "refs/tags/$TAG" \
+            "+$DEV_SHA:$WATERMARK_REF"
+          echo "Atomically promoted dev $DEV_SHORT -> current, main & watermark ($PROMOTED_SHA), tag $TAG."

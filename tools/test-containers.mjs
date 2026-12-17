@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { after, describe, test } from 'node:test';
 import {
   assertContainerName, assertImageRef, buildCleanEnv, computeServiceConfigHash,
   createContainerManager, defaultProviderForPlatform,
@@ -154,128 +155,132 @@ function makeMockPodman({ platform = 'win32', machines = [], failPullFor = new S
   return { runner, containers, images, calls, mgr: createContainerManager({ runner, platform }) };
 }
 
-// 1. Platform-appropriate default providers (win32 -> hyperv, darwin -> applehv, linux -> null)
-assert.equal(defaultProviderForPlatform('win32'), 'hyperv');
-assert.equal(defaultProviderForPlatform('darwin'), 'applehv');
-assert.equal(defaultProviderForPlatform('linux'), null);
+describe('containers', () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'aperture-cnt-test-'));
+  after(() => rmSync(tmpDir, { recursive: true, force: true }));
 
-const linuxMock = makeMockPodman({ platform: 'linux' });
-assert.equal(linuxMock.mgr.status().mode, 'native-rootless');
-assert.equal(linuxMock.mgr.ensureMachine().event, 'native-linux');
+  function makeDeployedWinMock(envName = 'svc.env') {
+    const mock = makeMockPodman({
+      platform: 'win32',
+      failPullFor: new Set(['localhost/missing:9.9.9']),
+      failRunFor: new Set(['localhost/bad-entrypoint:1.0.0']),
+    });
+    mock.mgr.ensureMachine({ machineName: 'aperture-vm', provider: 'hyperv' });
+    const envFile = join(tmpDir, envName);
+    writeFileSync(envFile, 'TOKEN=v1\n', 'utf8');
+    mock.mgr.deployService({
+      name: 'aperture-gateway',
+      image: 'localhost/aperture-gateway:0.3.0',
+      envFile,
+      mounts: [{ source: '/etc/aperture', target: '/etc/aperture-gateway', readOnly: true }],
+      ports: ['127.0.0.1:8443:8443'],
+      dedupeKey: 'rollout-a',
+    });
+    return { mock, envFile };
+  }
 
-// 2. Windows VM ensureMachine binds subsequent engine calls via --connection <machine>!
-const winMock = makeMockPodman({
-  platform: 'win32',
-  failPullFor: new Set(['localhost/missing:9.9.9']),
-  failRunFor: new Set(['localhost/bad-entrypoint:1.0.0']),
+  test('platform default providers and native Linux mode', () => {
+    assert.equal(defaultProviderForPlatform('win32'), 'hyperv');
+    assert.equal(defaultProviderForPlatform('darwin'), 'applehv');
+    assert.equal(defaultProviderForPlatform('linux'), null);
+
+    const linuxMock = makeMockPodman({ platform: 'linux' });
+    assert.equal(linuxMock.mgr.status().mode, 'native-rootless');
+    assert.equal(linuxMock.mgr.ensureMachine().event, 'native-linux');
+  });
+
+  test('Windows VM ensureMachine binds subsequent engine calls via --connection', () => {
+    const winMock = makeMockPodman({ platform: 'win32' });
+    const vm1 = winMock.mgr.ensureMachine({ machineName: 'aperture-vm', provider: 'hyperv' });
+    assert.equal(vm1.event, 'initialized-and-started');
+    assert.equal(winMock.mgr.connection, 'aperture-vm');
+    assert.equal(winMock.mgr.ensureMachine({ machineName: 'aperture-vm' }).event, 'already-running');
+  });
+
+  test('repeat-safe deploy with dedupeKey and --connection binding', () => {
+    const { mock: winMock, envFile } = makeDeployedWinMock('repeat.env');
+    assert.equal(winMock.containers.get('aperture-gateway')._conn, 'aperture-vm', 'Engine ops must bind explicitly to selected --connection');
+
+    const d2 = winMock.mgr.deployService({
+      name: 'aperture-gateway',
+      image: 'localhost/aperture-gateway:0.3.0',
+      envFile,
+      mounts: [{ source: '/etc/aperture', target: '/etc/aperture-gateway', readOnly: true }],
+      ports: ['127.0.0.1:8443:8443'],
+      dedupeKey: 'rollout-a',
+    });
+    assert.equal(d2.event, 'unchanged');
+    assert.equal(d2.matchedBy, 'dedupeKey');
+  });
+
+  test('editing envFile contents or rebuilding tag triggers redeployment', () => {
+    const { mock: winMock, envFile } = makeDeployedWinMock('redeploy.env');
+    writeFileSync(envFile, 'TOKEN=v2-rotated\n', 'utf8');
+    const dEnv = winMock.mgr.deployService({
+      name: 'aperture-gateway',
+      image: 'localhost/aperture-gateway:0.3.0',
+      envFile,
+      mounts: [{ source: '/etc/aperture', target: '/etc/aperture-gateway', readOnly: true }],
+      ports: ['127.0.0.1:8443:8443'],
+    });
+    assert.equal(dEnv.event, 'redeployed', 'Editing envFile contents must trigger redeployment');
+
+    winMock.mgr.buildImage({ tag: 'localhost/aperture-gateway:0.3.0', contextDir: tmpDir, service: 'aperture-gateway' });
+    const dRebuilt = winMock.mgr.deployService({
+      name: 'aperture-gateway',
+      image: 'localhost/aperture-gateway:0.3.0',
+      envFile,
+      mounts: [{ source: '/etc/aperture', target: '/etc/aperture-gateway', readOnly: true }],
+      ports: ['127.0.0.1:8443:8443'],
+    });
+    assert.equal(dRebuilt.event, 'redeployed', 'Rebuilding existing tag with new image ID must redeploy');
+  });
+
+  test('failed pull or replacement start preserves healthy container', () => {
+    const { mock: winMock } = makeDeployedWinMock('rollback.env');
+    const beforeId = winMock.containers.get('aperture-gateway').Id;
+    assert.throws(() => winMock.mgr.deployService({ name: 'aperture-gateway', image: 'localhost/missing:9.9.9' }), /pull failed/u);
+    assert.equal(winMock.containers.get('aperture-gateway').Id, beforeId, 'Failed pull must not remove healthy container');
+    assert.equal(winMock.containers.get('aperture-gateway').State.Running, true);
+
+    assert.throws(() => winMock.mgr.deployService({ name: 'aperture-gateway', image: 'localhost/bad-entrypoint:1.0.0' }), /start failed/u);
+    assert.equal(winMock.containers.get('aperture-gateway').Id, beforeId, 'Failed start must remove created replacement and restore previous container');
+    assert.equal(winMock.containers.get('aperture-gateway').State.Running, true);
+  });
+
+  test('backend inspection errors propagate instead of masquerading as not-found', () => {
+    const brokenMock = makeMockPodman({ platform: 'linux', failInspect: true });
+    assert.throws(() => brokenMock.mgr.stopService({ name: 'aperture-gateway' }), /cannot connect to Podman socket/u);
+  });
+
+  test('scoped image prune preserves unrelated images and validates retention count', () => {
+    const { mock: winMock } = makeDeployedWinMock('prune.env');
+    assert.throws(() => winMock.mgr.pruneUnused({ keepImagesPerService: Number.NaN }), /Invalid keepImagesPerService/u);
+    winMock.images.set('docker.io/library/postgres:16', { Id: 'sha256:foreign', Names: ['docker.io/library/postgres:16'], Labels: {}, Created: 1 });
+    const builtDerived = winMock.mgr.buildImage({ tag: 'localhost/aperture-gateway:0.3.1', contextDir: tmpDir });
+    assert.equal(builtDerived.service, 'aperture-gateway', 'buildImage must derive service label from tag when omitted');
+    winMock.mgr.buildImage({ tag: 'localhost/aperture-gateway:0.3.2', contextDir: tmpDir });
+    winMock.mgr.buildImage({ tag: 'localhost/aperture-gateway:0.3.3', contextDir: tmpDir });
+    const pr = winMock.mgr.pruneUnused({ keepImagesPerService: 2 });
+    assert.equal(pr.event, 'pruned');
+    assert.ok(pr.removedImages.length >= 1, 'Expected superseded Aperture-managed tagged image to be pruned');
+    assert.ok(winMock.images.has('docker.io/library/postgres:16'), 'Unrelated non-Aperture image must never be pruned');
+    assert.ok(winMock.containers.get('aperture-gateway')._ranImageArg.startsWith('sha256:'), 'podman run must execute resolved immutable image ID');
+  });
+
+  test('ownership guard, repeat-safe stop/remove, input validation, and clean env', () => {
+    const { mock: winMock } = makeDeployedWinMock('guard.env');
+    winMock.containers.set('foreign-db', { Id: 'cid-99', Name: '/foreign-db', Config: { Image: 'postgres:16', Labels: {} }, State: { Running: true, Status: 'running' } });
+    assert.throws(() => winMock.mgr.stopService({ name: 'foreign-db' }), /unmanaged container/u);
+    assert.equal(winMock.mgr.stopService({ name: 'aperture-gateway' }).event, 'stopped');
+    assert.equal(winMock.mgr.stopService({ name: 'aperture-gateway' }).event, 'already-stopped');
+    assert.equal(winMock.mgr.removeService({ name: 'aperture-gateway' }).event, 'removed');
+    assert.equal(winMock.mgr.removeService({ name: 'aperture-gateway' }).event, 'not-found');
+    assert.throws(() => assertContainerName('../bad;rm'), /Invalid container/u);
+    assert.throws(() => assertImageRef('--privileged'), /Invalid OCI image/u);
+    assert.equal(Object.keys(buildCleanEnv([], {})).some(k => /^(SSH_|COPILOT_|SWITCHFRAME_)/u.test(k)), false);
+    assert.equal(computeServiceConfigHash({ name: 'a', image: 'x:1' }).length, 16);
+    assert.equal(parseArgs(['deploy', '--name=gw', '--image=node:22', '--replace']).flags.replace, true);
+  });
 });
-const vm1 = winMock.mgr.ensureMachine({ machineName: 'aperture-vm', provider: 'hyperv' });
-assert.equal(vm1.event, 'initialized-and-started');
-assert.equal(winMock.mgr.connection, 'aperture-vm');
-assert.equal(winMock.mgr.ensureMachine({ machineName: 'aperture-vm' }).event, 'already-running');
-
-const tmpDir = mkdtempSync(join(tmpdir(), 'aperture-cnt-test-'));
-try {
-  const envFile = join(tmpDir, 'svc.env');
-  writeFileSync(envFile, 'TOKEN=v1\n', 'utf8');
-
-  // 3. Repeat-safe deploy + --connection binding!
-  const d1 = winMock.mgr.deployService({
-    name: 'aperture-gateway',
-    image: 'localhost/aperture-gateway:0.3.0',
-    envFile,
-    mounts: [{ source: '/etc/aperture', target: '/etc/aperture-gateway', readOnly: true }],
-    ports: ['127.0.0.1:8443:8443'],
-    dedupeKey: 'rollout-a',
-  });
-  assert.equal(d1.event, 'deployed');
-  assert.equal(winMock.containers.get('aperture-gateway')._conn, 'aperture-vm', 'Engine ops must bind explicitly to selected --connection');
-
-  // Repeat call returns unchanged
-  const d2 = winMock.mgr.deployService({
-    name: 'aperture-gateway',
-    image: 'localhost/aperture-gateway:0.3.0',
-    envFile,
-    mounts: [{ source: '/etc/aperture', target: '/etc/aperture-gateway', readOnly: true }],
-    ports: ['127.0.0.1:8443:8443'],
-    dedupeKey: 'rollout-a',
-  });
-  assert.equal(d2.event, 'unchanged');
-  assert.equal(d2.matchedBy, 'dedupeKey');
-
-  // 4. Editing envFile contents at the SAME path triggers redeployment!
-  writeFileSync(envFile, 'TOKEN=v2-rotated\n', 'utf8');
-  const dEnv = winMock.mgr.deployService({
-    name: 'aperture-gateway',
-    image: 'localhost/aperture-gateway:0.3.0',
-    envFile,
-    mounts: [{ source: '/etc/aperture', target: '/etc/aperture-gateway', readOnly: true }],
-    ports: ['127.0.0.1:8443:8443'],
-  });
-  assert.equal(dEnv.event, 'redeployed', 'Editing envFile contents must trigger redeployment');
-
-  // 5. Rebuilding the SAME tag produces a new image ID and triggers redeployment!
-  winMock.mgr.buildImage({ tag: 'localhost/aperture-gateway:0.3.0', contextDir: tmpDir, service: 'aperture-gateway' });
-  const dRebuilt = winMock.mgr.deployService({
-    name: 'aperture-gateway',
-    image: 'localhost/aperture-gateway:0.3.0',
-    envFile,
-    mounts: [{ source: '/etc/aperture', target: '/etc/aperture-gateway', readOnly: true }],
-    ports: ['127.0.0.1:8443:8443'],
-  });
-  assert.equal(dRebuilt.event, 'redeployed', 'Rebuilding existing tag with new image ID must redeploy');
-
-  // 6. Failed pull leaves healthy container running untouched!
-  const beforeId = winMock.containers.get('aperture-gateway').Id;
-  assert.throws(() => winMock.mgr.deployService({ name: 'aperture-gateway', image: 'localhost/missing:9.9.9' }), /pull failed/u);
-  assert.equal(winMock.containers.get('aperture-gateway').Id, beforeId, 'Failed pull must not remove healthy container');
-  assert.equal(winMock.containers.get('aperture-gateway').State.Running, true);
-
-  // 7. Failed replacement `start` removes only the created replacement container ID and restores previous container!
-  assert.throws(() => winMock.mgr.deployService({ name: 'aperture-gateway', image: 'localhost/bad-entrypoint:1.0.0' }), /start failed/u);
-  assert.equal(winMock.containers.get('aperture-gateway').Id, beforeId, 'Failed start must remove created replacement and restore previous container');
-  assert.equal(winMock.containers.get('aperture-gateway').State.Running, true);
-
-  // 8. Backend inspection errors propagate instead of masquerading as not-found!
-  const brokenMock = makeMockPodman({ platform: 'linux', failInspect: true });
-  assert.throws(() => brokenMock.mgr.stopService({ name: 'aperture-gateway' }), /cannot connect to Podman socket/u);
-
-  // 9. Scoped prune validates keepImagesPerService and removes superseded Aperture-managed images without touching unrelated images!
-  assert.throws(() => winMock.mgr.pruneUnused({ keepImagesPerService: Number.NaN }), /Invalid keepImagesPerService/u);
-  winMock.images.set('docker.io/library/postgres:16', { Id: 'sha256:foreign', Names: ['docker.io/library/postgres:16'], Labels: {}, Created: 1 });
-  const builtDerived = winMock.mgr.buildImage({ tag: 'localhost/aperture-gateway:0.3.1', contextDir: tmpDir });
-  assert.equal(builtDerived.service, 'aperture-gateway', 'buildImage must derive service label from tag when omitted');
-  winMock.mgr.buildImage({ tag: 'localhost/aperture-gateway:0.3.2', contextDir: tmpDir });
-  winMock.mgr.buildImage({ tag: 'localhost/aperture-gateway:0.3.3', contextDir: tmpDir });
-  const pr = winMock.mgr.pruneUnused({ keepImagesPerService: 2 });
-  assert.equal(pr.event, 'pruned');
-  assert.ok(pr.removedImages.length >= 1, 'Expected superseded Aperture-managed tagged image to be pruned');
-  assert.ok(winMock.images.has('docker.io/library/postgres:16'), 'Unrelated non-Aperture image must never be pruned');
-  assert.ok(winMock.containers.get('aperture-gateway')._ranImageArg.startsWith('sha256:'), 'podman run must execute resolved immutable image ID');
-
-  // 10. Ownership guard, repeat-safe stop/remove, validation, and minimal env!
-  winMock.containers.set('foreign-db', { Id: 'cid-99', Name: '/foreign-db', Config: { Image: 'postgres:16', Labels: {} }, State: { Running: true, Status: 'running' } });
-  assert.throws(() => winMock.mgr.stopService({ name: 'foreign-db' }), /unmanaged container/u);
-  assert.equal(winMock.mgr.stopService({ name: 'aperture-gateway' }).event, 'stopped');
-  assert.equal(winMock.mgr.stopService({ name: 'aperture-gateway' }).event, 'already-stopped');
-  assert.equal(winMock.mgr.removeService({ name: 'aperture-gateway' }).event, 'removed');
-  assert.equal(winMock.mgr.removeService({ name: 'aperture-gateway' }).event, 'not-found');
-  assert.throws(() => assertContainerName('../bad;rm'), /Invalid container/u);
-  assert.throws(() => assertImageRef('--privileged'), /Invalid OCI image/u);
-  assert.equal(Object.keys(buildCleanEnv([], {})).some(k => /^(SSH_|COPILOT_|SWITCHFRAME_)/u.test(k)), false);
-  assert.equal(computeServiceConfigHash({ name: 'a', image: 'x:1' }).length, 16);
-  assert.equal(parseArgs(['deploy', '--name=gw', '--image=node:22', '--replace']).flags.replace, true);
-
-  console.log(JSON.stringify({
-    passed: true,
-    connectionBindingVerified: true,
-    pullBeforeTeardownAndRollbackVerified: true,
-    envFileAndImageIdHashingVerified: true,
-    inspectErrorPropagationVerified: true,
-    scopedImageRetentionVerified: true,
-    platformDefaultProvidersVerified: true,
-  }));
-} finally {
-  rmSync(tmpDir, { recursive: true, force: true });
-}
 
