@@ -119,6 +119,9 @@ function measureCliStartup(env, sandboxRoot, runs = 3) {
 }
 
 function runInContainer(opts) {
+  if (opts.report) {
+    throw new Error('--report is not supported with --tier container (read-only workspace mount)');
+  }
   const args = [
     'run', '--rm', '--network=none',
     '-v', `${REPO_ROOT}:/workspace:ro`,
@@ -161,14 +164,31 @@ async function main() {
     const leafCases = [runHygieneLint(sandboxEnv)];
     const suiteFailures = [];
     const expectedFiles = new Map(UNIT_FILES.map(f => [relative(REPO_ROOT, f).replaceAll('\\', '/'), 0]));
+    const activeStacks = new Map();
     const stream = runNodeTests({
       files: UNIT_FILES,
       timeout: budgets.suiteMaxMs,
     });
 
     for await (const ev of stream) {
-      if (ev.type === 'test:pass' || ev.type === 'test:fail') {
-        const isSuite = ev.data.details?.type === 'suite';
+      if (ev.type === 'test:start') {
+        const fKey = ev.data.file || '(unknown)';
+        const stack = activeStacks.get(fKey) || [];
+        const top = stack[stack.length - 1];
+        if (top && ev.data.nesting > top.nesting) top.hasSubtests = true;
+        stack.push({ name: ev.data.name, nesting: ev.data.nesting, hasSubtests: false });
+        activeStacks.set(fKey, stack);
+      } else if (ev.type === 'test:pass' || ev.type === 'test:fail') {
+        const fKey = ev.data.file || '(unknown)';
+        const stack = activeStacks.get(fKey) || [];
+        let entry = null;
+        for (let idx = stack.length - 1; idx >= 0; idx--) {
+          if (stack[idx].name === ev.data.name && stack[idx].nesting === ev.data.nesting) {
+            entry = stack.splice(idx, 1)[0];
+            break;
+          }
+        }
+        const isSuite = ev.data.details?.type === 'suite' || Boolean(entry?.hasSubtests);
         const isFileWrapper = ev.data.file && ev.data.name === ev.data.file;
         const ms = Number((ev.data.details?.duration_ms ?? 0).toFixed(2));
         const fileRel = ev.data.file ? relative(REPO_ROOT, ev.data.file).replaceAll('\\', '/') : '(unknown)';
@@ -198,8 +218,8 @@ async function main() {
       if (count === 0) suiteFailures.push({ name: fRel, file: fRel, error: 'executed 0 real non-skipped leaf tests' });
     }
 
-    const totalMs = Number((performance.now() - startedAt).toFixed(2));
     const startup = opts.skipStartup ? null : measureCliStartup(sandboxEnv, sandboxRoot, 3);
+    const totalMs = Number((performance.now() - startedAt).toFixed(2));
     const startupLimit = budgets.cliStartupMaxMs?.[process.platform] ?? 300;
     const osBoundaryMax = budgets.osBoundaryTestMaxMs ?? 5000;
 
