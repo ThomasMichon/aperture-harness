@@ -240,13 +240,15 @@ function stageImmutableSecretRevision({ entries, secretFingerprint, revisionsDir
   return { revDir, stagedMounts };
 }
 
-function pruneOldSecretRevisions(revisionsDir, keepFingerprints = [], maxKeep = 2) {
-  if (!existsSync(revisionsDir)) return;
+const SAFE_REV_DIR_RE = /^[a-f0-9]{16}$/u;
+
+function pruneOldSecretRevisions(scopedRevisionsDir, keepFingerprints = [], maxKeep = 2) {
+  if (!existsSync(scopedRevisionsDir)) return;
   const keepSet = new Set(keepFingerprints.filter(Boolean));
-  const dirs = readdirSync(revisionsDir, { withFileTypes: true })
-    .filter(d => d.isDirectory())
+  const dirs = readdirSync(scopedRevisionsDir, { withFileTypes: true })
+    .filter(d => d.isDirectory() && SAFE_REV_DIR_RE.test(d.name))
     .map(d => {
-      const full = join(revisionsDir, d.name);
+      const full = join(scopedRevisionsDir, d.name);
       let mtimeMs = 0;
       try { mtimeMs = statSync(full).mtimeMs; } catch {}
       return { name: d.name, full, mtimeMs };
@@ -260,6 +262,16 @@ function pruneOldSecretRevisions(revisionsDir, keepFingerprints = [], maxKeep = 
     }
     try { rmSync(d.full, { recursive: true, force: true }); } catch {}
   }
+}
+
+function defaultTunnelReadinessProbe(ctx) {
+  const r = ctx.execEngine(['logs', '--tail', '100', ctx.containerId], { timeoutMs: 10_000 });
+  const combined = `${r.stdout || ''}\n${r.stderr || ''}`;
+  if (/Registered tunnel connection/iu.test(combined)) return true;
+  if (/(?:unauthorized|invalid tunnel token|failed to parse|error parsing)/iu.test(combined)) {
+    throw new Error(`cloudflared reported startup error: ${combined.trim().slice(0, 200)}`);
+  }
+  return 'awaiting cloudflared Registered tunnel connection';
 }
 
 function sleepSyncMs(ms) {
@@ -305,13 +317,12 @@ export function deployCloudflareTunnelSidecar(cfg, {
     };
   }
   const { secretFingerprint, entries } = readRequiredSecretFiles(plan.serviceSpec.mounts);
-  const resolvedRevisionsDir = revisionsDir
-    ? resolve(revisionsDir)
-    : join(dirname(plan.serviceSpec.mounts[0].source), '.aperture-revisions', plan.containerName);
+  const baseRevisionsParent = revisionsDir ? resolve(revisionsDir) : dirname(plan.serviceSpec.mounts[0].source);
+  const scopedRevisionsDir = join(baseRevisionsParent, '.aperture-revisions', plan.containerName);
   const { revDir, stagedMounts } = stageImmutableSecretRevision({
     entries,
     secretFingerprint,
-    revisionsDir: resolvedRevisionsDir,
+    revisionsDir: scopedRevisionsDir,
   });
   const effectiveDedupeKey = dedupeKey ? `${dedupeKey}:${secretFingerprint}` : null;
   const mgr = containerManager || createContainerManager({
@@ -319,10 +330,13 @@ export function deployCloudflareTunnelSidecar(cfg, {
     ...(allowedEngines !== undefined ? { allowedEngines } : {}),
     platform,
   });
+  const activeProbe = typeof readinessProbe === 'function'
+    ? readinessProbe
+    : (verifyRunning ? defaultTunnelReadinessProbe : null);
   const combinedReadiness = (ctx) => {
     const deadline = Date.now() + Math.max(0, Number(readinessTimeoutMs) || 0);
     const interval = Math.max(10, Number(readinessPollIntervalMs) || 250);
-    let probePassed = typeof readinessProbe !== 'function';
+    let probePassed = typeof activeProbe !== 'function';
     let lastProbeReason = null;
     while (true) {
       if (verifyRunning) {
@@ -332,15 +346,11 @@ export function deployCloudflareTunnelSidecar(cfg, {
         }
       }
       if (!probePassed) {
-        try {
-          const ok = readinessProbe(ctx);
-          if (ok === true) {
-            probePassed = true;
-          } else {
-            lastProbeReason = typeof ok === 'string' ? ok : 'readiness probe returned not-ready';
-          }
-        } catch (err) {
-          lastProbeReason = err?.message || String(err);
+        const ok = activeProbe(ctx);
+        if (ok === true) {
+          probePassed = true;
+        } else {
+          lastProbeReason = typeof ok === 'string' ? ok : 'readiness probe returned not-ready';
         }
       }
       if (probePassed) break;
@@ -354,24 +364,19 @@ export function deployCloudflareTunnelSidecar(cfg, {
       readinessCheck(ctx);
     }
   };
-  let deployed;
-  try {
-    deployed = mgr.deployService({
-      ...plan.serviceSpec,
-      mounts: stagedMounts,
-      configSalt: secretFingerprint,
-      dedupeKey: effectiveDedupeKey,
-      readinessCheck: combinedReadiness,
-      replace,
-      pull,
-      stopTimeoutSec,
-    });
-  } catch (err) {
-    // Keep prior revisions intact for rollback; prune only the failed revision if unused.
-    try { rmSync(revDir, { recursive: true, force: true }); } catch {}
-    throw err;
-  }
-  pruneOldSecretRevisions(resolvedRevisionsDir, [secretFingerprint], 2);
+  // Preserve staged revisions on deployment failure so an active or restored container
+  // never loses its bind-mount source; cleanup runs only after a successful deployment.
+  const deployed = mgr.deployService({
+    ...plan.serviceSpec,
+    mounts: stagedMounts,
+    configSalt: secretFingerprint,
+    dedupeKey: effectiveDedupeKey,
+    readinessCheck: combinedReadiness,
+    replace,
+    pull,
+    stopTimeoutSec,
+  });
+  pruneOldSecretRevisions(scopedRevisionsDir, [secretFingerprint], 2);
   return {
     ...deployed,
     provider: 'cloudflare-tunnel',

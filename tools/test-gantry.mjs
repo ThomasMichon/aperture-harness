@@ -272,6 +272,7 @@ describe('gantry fleet manager, Bastion, carriers, and state contracts', () => {
     const containers = new Map();
     let seq = 0;
     let nextCreateRunning = true;
+    let nextLogsOutput = 'INF Registered tunnel connection connIndex=0\n';
     const ociCalls = [];
     const mockMgr = createContainerManager({
       platform: 'linux',
@@ -341,6 +342,9 @@ describe('gantry fleet manager, Bastion, carriers, and state contracts', () => {
             }
           }
           return { status: 0, stdout: tgt, stderr: '' };
+        }
+        if (args[0] === 'logs') {
+          return { status: 0, stdout: nextLogsOutput, stderr: '' };
         }
         return { status: 0, stdout: '', stderr: '' };
       },
@@ -428,7 +432,29 @@ describe('gantry fleet manager, Bastion, carriers, and state contracts', () => {
     assert.equal(readFileSync(healthyRevFile, 'utf8').trim(), 'cf-tunnel-secret-rotated-v2', 'Backup immutable secret revision must remain intact for rollback');
     assert.equal(containers.size, 1);
 
+    // Also verify default readiness probe rejects a running-but-disconnected container (and preserves active revision dir on failed unchanged-secret redeploy).
+    nextLogsOutput = 'WRN Retrying connection in 2s\n';
+    const sharedRevBase = join(workDir, 'shared-revs');
+    const unrelatedDir = join(sharedRevBase, 'keep-me');
+    mkdirSync(unrelatedDir, { recursive: true });
+    assert.throws(
+      () => deployCloudflareTunnelSidecar(
+        { hostname: 'gw.personal.example.org', namespace: 'personal', tokenFile, network: 'host' },
+        { containerManager: mockMgr, replace: true, readinessTimeoutMs: 25, readinessPollIntervalMs: 10 },
+      ),
+      /awaiting cloudflared Registered tunnel connection/u,
+    );
+    nextLogsOutput = 'INF Registered tunnel connection connIndex=0\n';
+    assert.equal(containers.get('aperture-cloudflared-personal')?.Id, healthyId);
+    assert.ok(existsSync(healthyRevFile), 'Failed redeploy must preserve existing revision directory');
+    const d4 = deployCloudflareTunnelSidecar(
+      { hostname: 'gw.personal.example.org', namespace: 'personal', tokenFile, network: 'host' },
+      { containerManager: mockMgr, revisionsDir: sharedRevBase },
+    );
+    assert.ok(existsSync(unrelatedDir), 'Pruning under caller revisionsDir must never delete unrelated folders');
+
     // Also verify immediate container exit triggers rollback cleanly.
+    writeFileSync(tokenFile, 'cf-tunnel-secret-exit-v4\n', { mode: 0o600 });
     nextCreateRunning = false;
     assert.throws(
       () => deployCloudflareTunnelSidecar(
@@ -438,7 +464,7 @@ describe('gantry fleet manager, Bastion, carriers, and state contracts', () => {
       /exited during startup readiness/u,
     );
     nextCreateRunning = true;
-    assert.equal(containers.get('aperture-cloudflared-personal')?.Id, healthyId);
+    assert.equal(containers.get('aperture-cloudflared-personal')?.Id, d4.containerId);
 
     // Enforces allowedEngines policy when no custom containerManager is injected.
     assert.throws(

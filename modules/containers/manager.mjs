@@ -519,9 +519,9 @@ export function createContainerManager({
         const activeEngine = resolveActiveEngineName();
         if (activeEngine === 'podman') {
           createArgs.push('--userns=keep-id');
-          if (typeof process.getuid === 'function' && typeof process.getgid === 'function') {
-            createArgs.push('--user', `${process.getuid()}:${process.getgid()}`);
-          }
+        }
+        if (typeof process.getuid === 'function' && typeof process.getgid === 'function') {
+          createArgs.push('--user', `${process.getuid()}:${process.getgid()}`);
         }
       }
       if (network) createArgs.push('--network', network);
