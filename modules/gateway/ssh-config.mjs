@@ -620,7 +620,8 @@ export function renderNamespaceSshFragment({
       proxyArgs.push('--grant-cache', `"${safeGrantCache}"`);
     }
     lines.push(`Host ${b.acceptedAliases.join(' ')}`);
-    lines.push(`    HostName ${b.machineId}.aperture-gw.${namespace}.invalid`);
+    const hostSuffix = b.role === 'admin' ? `.admin.aperture-gw.${namespace}.invalid` : `.aperture-gw.${namespace}.invalid`;
+    lines.push(`    HostName ${b.machineId}${hostSuffix}`);
     lines.push(`    User ${b.user}`);
     lines.push(`    ProxyCommand ${proxyArgs.join(' ')}`);
     lines.push('    IdentitiesOnly yes');
