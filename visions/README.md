@@ -34,12 +34,13 @@ No fifth host daemon, host-side agent orchestrator, or host-side Python/npm pack
 - **Guard real harm only:** Every refusal or check must name the concrete harm it prevents (wrong machine, credential/data leak, unverified code, crossing OS user/account boundaries, deleting unowned files). Run operations and report native failure causes instead of chains of brittle pre-assertions.
 - **Standby on missing or invalid config:** Long-running services always start cleanly even when configuration is absent or invalid (or when elected dormant), reporting `awaiting-config` or `dormant` and self-activating via `fs.watch` + backup check once valid.
 - **On-demand authentication (zero ambient secrets):** Services always start cleanly even when credentials are unavailable or expired. Credentials are pulled on-demand per connection or request from an explicit configured provider — never frozen at startup, stored in config repos, baked into images, or read from ambient env vars.
-- **Explicit sequenced gates:** Routine updates run hands-off. Elevated host steps (Windows UAC / Linux `sudo`), loadout changes, or destructive teardowns wait behind explicit sequenced gates until activated.
+- **Explicit sequenced gates & one-command batched maintenance:** Routine updates and safe non-admin declarative queue items run hands-off. Elevated host steps (Windows UAC / Linux `sudo`), disruptive loadout changes, bootstrap/recovery tasks, and Switchframe sequenced gates accumulate per machine in the operator's trusted file-sync root (OneDrive on Windows by default, or an equivalent configured sync folder) and drain through **one non-admin local command per machine** with **at most one elevation prompt per batch**. See [Unified Machine Setup & Maintenance](maintenance.md).
 - **Lean by default — everything earns its cost:** Every mechanism, option, dependency, and test requires an agreed need and stays within hard budgets: CLI startup ≤ 150 ms on Linux/macOS (≤ 400 ms on Windows, reflecting Windows Node process spawn overhead), idle host connector/relay ≤ 100 MiB RSS / ≤ 1% of 1 CPU core (600 ms/min) / ≤ 1 MiB retained heap growth over 50 maintenance cycles, and CI wall-clock ≤ 3 min per OS. Deterministic work lives in tested commands; skills hold judgment only.
 
 ## Related visions
 
 - [Gantry: Multi-Machine & Container Fleet Manager](gantry.md)
+- [Unified Machine Setup & Maintenance](maintenance.md)
 - [Aperture Gateway: Named Tunnel Hub, Global State & Dual-Tier SSH](gateway.md)
 - [Aperture Vault: Thin Host Auth Relay](vault.md)
 - [Aperture Container Manager](containers.md)
