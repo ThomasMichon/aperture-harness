@@ -150,8 +150,8 @@ describe('ssh-config and admin-broker', () => {
 
     const workConf = readFileSync(join(configD, '60-aperture-gw-work.conf'), 'utf8');
     const homeConf = readFileSync(join(configD, '60-aperture-gw-home.conf'), 'utf8');
-    assert.match(workConf, /Host agw\.work\.laptop1\r?\n/u);
-    assert.match(workConf, /Host agw\.work\.laptop1\.admin\r?\n/u);
+    assert.match(workConf, /Host agw\.work\.laptop1\r?\n\s+HostName laptop1\.aperture-gw\.work\.invalid\r?\n/u);
+    assert.match(workConf, /Host agw\.work\.laptop1\.admin\r?\n\s+HostName laptop1\.admin\.aperture-gw\.work\.invalid\r?\n/u);
     assert.match(homeConf, /Host agw\.home\.laptop1\r?\n/u);
     assert.doesNotMatch(workConf, /\bbox-shared\b/u);
     assert.doesNotMatch(workConf, /\bagw\.laptop1\b/u);
