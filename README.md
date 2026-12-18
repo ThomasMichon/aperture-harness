@@ -4,11 +4,11 @@ A Switchframe-managed suite of composable tools, services, and plugins for conta
 
 ## Modules
 
-- **Aperture Gateway (`modules/gateway/`)** — a tunnel-service container where providers broadcast named capabilities and roles (`authority`, `proxy`, `provider`, `user`, `admin`), paired with a thin host-native connector, zero static localhost ports (per-user Named Pipe / Unix domain socket), pluggable carriers & auth verifiers, parallel namespaced SSH config with multi-harness conflict detection (`60-aperture-gw-<namespace>.conf`), and dual-tier SSH with local-desktop UAC admin-grant brokering.
-- **Container Manager (`modules/containers/`)** — lightweight Podman / rootless OCI lifecycle wrapper (native Linux, Windows Hyper-V preferred / WSL supported, macOS) with repeat-safe `deploy` (`configHash` + caller-supplied `dedupeKey`), scoped `aperture.managed=true` ownership, and bounded container/image pruning.
-- **Bridge** *(planned)* — agent-to-agent and container-hosted Copilot SDK 2.0 (AHP-serving) session communication, task dispatch, and baton handoffs.
-- **Vault** *(planned)* — local credential management, short-lived host-station credential brokering/pushing into containers, and authenticated MCP proxying.
-- **Chamber** *(planned)* — isolated Git worktrees and containerized workspaces for checkouts, builds, tests, and PR lifecycle.
+- **Gantry (`modules/gantry/`)** — declarative multi-machine & container fleet manager and auto-deployer, pluggable machine drivers (`local`, `ssh`, external CLI drivers via Switchframe overlays), Azure Bastion & Cloudflare Tunnel carriers, and unified sync-backed machine maintenance (`maintain`).
+- **Aperture Gateway (`modules/gateway/`)** — a tunnel-service container where providers broadcast named capabilities and roles (`authority`, `proxy`, `provider`, `user`, `admin`), paired with a thin host-native connector, zero static localhost ports (per-user Named Pipe / Unix domain socket), pluggable carriers & auth verifiers (including live Authelia/OIDC JWKS), parallel namespaced SSH config with conflict detection (`60-aperture-gw-<namespace>.conf`), and dual-tier SSH with local-desktop UAC admin-grant brokering.
+- **Container Manager (`modules/containers/`)** — lightweight Podman / rootless OCI lifecycle wrapper (native Linux, Windows Hyper-V preferred / WSL supported, macOS) with layered `allowedEngines` policy, repeat-safe `deploy`, scoped `aperture.managed=true` ownership, and bounded pruning.
+- **Vault** *(Phase 2B)* — thin host auth relay brokering short-lived, scope-bound credentials on demand into Gateway and containerized MCP proxies.
+- **Bridge & Chamber** *(Phase 3 — containerized satellites)* — replaceable OCI containers for agent sessions, dispatch, messaging, handoffs, and isolated build/test/worktree workspaces backed by Gateway's central state store.
 
 ## Design principles
 
@@ -20,14 +20,16 @@ A Switchframe-managed suite of composable tools, services, and plugins for conta
 ## Quick start (local verification)
 
 ```bash
-node tools/hygiene-lint.mjs
-node tools/test-gateway.mjs
-node tools/test-ssh-and-broker.mjs
+node tools/run-tests.mjs --tier unit
 ```
 
 ## Documentation
 
+- [Roadmap](ROADMAP.md)
 - [Aperture Harness Vision](visions/README.md)
+- [Gantry Fleet Manager Vision](visions/gantry.md)
+- [Unified Machine Setup & Maintenance Vision](visions/maintenance.md)
 - [Aperture Gateway Vision](visions/gateway.md)
+- [Aperture Vault Vision](visions/vault.md)
 - [Wire Protocol Specification (`aperture-gw/1`)](docs/gateway-protocol-v1.md)
 - [Contributing](CONTRIBUTING.md)
