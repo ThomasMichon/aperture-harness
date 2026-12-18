@@ -1,7 +1,7 @@
 {
   "format": 1,
   "fileCount": 17,
-  "totalBytes": 289485,
+  "totalBytes": 289590,
   "files": {
     "modules/containers/cli.mjs": "1ac410c2b651a56d89a328edc11c65149cbe7ce6c509156e1854d923819aee4a",
     "modules/containers/manager.mjs": "4264fc797a1ccb395a50e61e795b96ec1b26d8d87835cd8646996a8c556ab515",
@@ -18,7 +18,7 @@
     "modules/gateway/protocol.mjs": "9398c5d09551da3942eeac075e4a9efd8a00d9842847274d51ca687c2ba90929",
     "modules/gateway/server.mjs": "7559d4a73251432a6547333e7cbb3523502771fb5c6da34a5fc881014a4eb2a6",
     "modules/gateway/ssh-bridge.mjs": "19be96dae8b1708b979bb28f9129c235c243d1109e24347d63875e9802a93a66",
-    "modules/gateway/ssh-config.mjs": "9aa1ffa0e45a3a5cc1c1d8a2d708cfc1b463deb2f5361e9f0b1f8b7015a35a4d",
+    "modules/gateway/ssh-config.mjs": "0cc699c750b2a9fa1c0fe934daf4f84a6a705c1a2f9d1cec0df413297f44bd02",
     "modules/state-contract.mjs": "a9075addcc7e0a2b556bf64a901c37ae3821472d7b668f89e81f82014fbed98c"
   }
 }
