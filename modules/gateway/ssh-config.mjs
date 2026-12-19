@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync,
 } from 'node:fs';
@@ -808,7 +809,10 @@ export function emitSshConfigFragments({
     conflicts: plan.conflicts,
     warnings: plan.warnings,
     resolutions: plan.resolutions,
-    plannedFiles: Object.fromEntries(Object.entries(plannedFiles).map(([ns, f]) => [ns, { path: f.path, hostBlocks: f.hostBlocks }])),
+    plannedFiles: Object.fromEntries(Object.entries(plannedFiles).map(([ns, f]) => [
+      ns,
+      { path: f.path, hostBlocks: f.hostBlocks, contentSha256: createHash('sha256').update(f.content).digest('hex') },
+    ])),
     written,
     pruned,
     includeAdded,

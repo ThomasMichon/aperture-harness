@@ -5,11 +5,13 @@ import { dirname, join, resolve } from 'node:path';
 import { after, describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
-  buildSwitchframeGateReleaseArgs, createBuiltinMaintenanceHandlers, enqueueMaintenanceTask,
-  executeMaintenanceBatchPayload, parseSwitchframeGateList, planMachineMaintenance,
-  readFleetMaintenanceStatus, reconcileSshdConfigLoopback, resolveLocalMachineId, resolveSyncRoot,
-  runElevatedBatchWorkerFromFile, runMachineMaintenance, sha256Hex,
-  writeMachineReceipt, writeMachineStatus,
+  buildSwitchframeGateReleaseArgs, createBuiltinMaintenanceHandlers, deriveFleetMaintenanceTasks,
+  enqueueMaintenanceTask, executeMaintenanceBatchPayload, expandLeadingTilde,
+  isMachineAdminReadyFromReceipts, normalizeFleetIntent, parseSwitchframeGateList,
+  planMachineMaintenance, readFleetMaintenanceStatus, reconcileFleetIntentQueues,
+  reconcileFleetSshConfigs, reconcileSshdConfigLoopback, resolveFleetIntent,
+  resolveLocalMachineId, resolveSyncRoot, runElevatedBatchWorkerFromFile, runMachineMaintenance,
+  sha256Hex, writeMachineReceipt, writeMachineStatus,
 } from '../modules/gantry/maintenance.mjs';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -418,5 +420,229 @@ describe('gantry maintain: sync-backed queues, single-UAC batching, and state co
       () => planMachineMaintenance({ syncRoot: v2Root, machineId: 'workstation-01', switchframeGatesFn: () => [] }),
       /Unsupported schemaVersion 2/u,
     );
+  });
+
+  test('closed-loop declarative fleet.json: knowledge-repo discovery, single-writer queue derivation, and receipt-driven SSH config convergence', () => {
+    const fakeHome = join(workDir, 'fleet-home');
+    const syncRoot = join(workDir, 'fleet-sync');
+    const sshDir = join(fakeHome, '.ssh');
+    const sfRoot = join(workDir, 'fleet-sf');
+    const sfCfgPath = join(sfRoot, 'config.json');
+    const connPath = join(workDir, 'fleet-conn-a.json');
+    const trustedStub = join(workDir, 'fleet-gw.cmd');
+    const grantCache = join(workDir, 'fleet-grants');
+    mkdirSync(join(sfRoot, 'sources', 'loadout'), { recursive: true });
+    mkdirSync(syncRoot, { recursive: true });
+    writeFileSync(connPath, JSON.stringify({ schemaVersion: 1, machineId: 'host-a', namespace: 'work', ssh: { userPort: 2223 } }));
+    writeFileSync(sfCfgPath, JSON.stringify({
+      format: 1,
+      loadout: {
+        machineId: 'host-a',
+        source: {
+          mode: 'git-main',
+          repo: 'https://example.invalid/operator/knowledge-repo',
+          branch: 'main',
+          file: 'config/aperture/loadout.json',
+        },
+      },
+    }));
+
+    const keyA = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKsijUdszxgVLpxnFk5PGuamdx5g6M8yZXBRmHG5U1cZ op@host-a';
+    const keyB = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIP3M/+/kIB17VdX8JraWO1gvITqtaDc2fQjLLfsJ8v7z op@host-b';
+    const keyC = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBcGIrXDy0j+6bYWfIkisC0yLjMRaVOIWP8wWBdbM44L op@host-c';
+
+    const fleetDoc = {
+      schemaVersion: 1,
+      harnessId: 'work-harness',
+      namespace: 'work',
+      futureFleetFlag: 'preserve-me',
+      defaults: {
+        user: 'alice',
+        identityFile: '~/.gateway-ssh-mesh/config/client_ed25519',
+        roles: ['user', 'admin'],
+        sshd: { listenAddress: '127.0.0.1', port: 22, allowFirewall: false },
+      },
+      machines: {
+        'host-a': { platform: 'win32', sshPublicKey: keyA },
+        'host-b': { platform: 'win32', sshPublicKey: keyB },
+      },
+    };
+
+    // 1. Discover fleet.json automatically from Switchframe's bound git loadout mirror (`refs/switchframe/main:config/aperture/fleet.json`).
+    let gitArgSeen = null;
+    const mockGit = (_dir, args) => {
+      gitArgSeen = args.join(' ');
+      return { status: 0, stdout: JSON.stringify(fleetDoc), stderr: '' };
+    };
+    const disc = resolveFleetIntent({
+      maintenanceConfigPath: join(fakeHome, 'missing-maint.json'),
+      switchframeConfigPath: sfCfgPath,
+      switchframeRoot: sfRoot,
+      homeDir: fakeHome,
+      gitRunner: mockGit,
+    });
+    assert.equal(disc.found, true);
+    assert.equal(disc.source, 'switchframe-git-loadout');
+    assert.equal(gitArgSeen, 'show refs/switchframe/main:config/aperture/fleet.json');
+    assert.equal(disc.fleets[0].machines['host-a'].identityFile, expandLeadingTilde('~/.gateway-ssh-mesh/config/client_ed25519', fakeHome));
+    assert.equal(disc.fleets[0].futureFleetFlag, 'preserve-me');
+
+    // N-1 (missing schemaVersion) allowed; breaking schemaVersion 2 & private keys rejected.
+    const legacyNormalized = normalizeFleetIntent({ harnessId: 'h', namespace: 'ns', machines: { m1: { user: 'u' } } }, { homeDir: fakeHome });
+    assert.equal(legacyNormalized[0].schemaVersion, 1);
+    assert.throws(() => normalizeFleetIntent({ schemaVersion: 2, harnessId: 'h', namespace: 'ns', machines: {} }), /Unsupported schemaVersion 2/u);
+    assert.throws(
+      () => normalizeFleetIntent({ schemaVersion: 1, harnessId: 'h', namespace: 'ns', machines: { m1: { user: 'u', sshPublicKey: `${'-----BEGIN '}PRIVATE KEY-----` } } }),
+      /Refusing to write private key material/u,
+    );
+
+    // 2. Background `--auto-non-admin` on host-a derives ONLY host-a's single-writer queue (never host-b!)
+    //    and writes initial `60-aperture-gw-work.conf` with ONLY `user` roles (neither host admin-ready yet).
+    let sshdDone = false;
+    let keysDone = false;
+    const mockHandlers = {
+      ...createBuiltinMaintenanceHandlers(),
+      'ensure-system-sshd': {
+        elevated: true,
+        check: () => ({ satisfied: sshdDone, detail: sshdDone ? 'gh-sshd ok' : 'needs gh-sshd' }),
+        apply: () => { sshdDone = true; return { detail: 'installed gh-sshd' }; },
+      },
+      'sync-admin-authorized-keys': {
+        elevated: true,
+        check: () => ({ satisfied: keysDone, detail: keysDone ? 'keys ok' : 'needs keys' }),
+        apply: () => { keysDone = true; return { detail: 'synced keys' }; },
+      },
+    };
+    const bg1 = runMachineMaintenance({
+      syncRoot,
+      machineId: 'host-a',
+      platform: 'win32',
+      autoNonAdmin: true,
+      maintenanceConfigPath: join(fakeHome, 'missing-maint.json'),
+      switchframeConfigPath: sfCfgPath,
+      switchframeRoot: sfRoot,
+      sshDir,
+      gatewayStubPath: trustedStub,
+      grantCacheDir: grantCache,
+      gitRunner: mockGit,
+      handlerRegistry: mockHandlers,
+      switchframeGatesFn: () => [],
+      connectorConfigPath: connPath,
+      homeDir: fakeHome,
+    });
+    assert.equal(bg1.ok, true);
+    assert.equal(bg1.fleetReconcile.found, true);
+    assert.equal(bg1.fleetReconcile.queues.created.length, 3);
+    assert.equal(existsSync(join(syncRoot, 'queues', 'host-b')), false, 'Single-writer auto reconcile must not write peer host queues');
+    const confPath = join(sshDir, 'config.d', '60-aperture-gw-work.conf');
+    assert.ok(existsSync(confPath));
+    const conf1 = readFileSync(confPath, 'utf8');
+    assert.ok(conf1.includes('Host agw.work.host-a'));
+    assert.ok(conf1.includes('Host agw.work.host-b'));
+    assert.ok(!conf1.includes('agw.work.host-a.admin'), 'host-a admin alias must wait until receipts converge');
+    assert.ok(!conf1.includes('agw.work.host-b.admin'), 'host-b admin alias must wait until receipts converge');
+
+    // Repeat background run with unchanged fleet.json is a strict no-op (zero queue writes, zero SSH config rewrites).
+    const bg2 = runMachineMaintenance({
+      syncRoot,
+      machineId: 'host-a',
+      platform: 'win32',
+      autoNonAdmin: true,
+      maintenanceConfigPath: join(fakeHome, 'missing-maint.json'),
+      switchframeConfigPath: sfCfgPath,
+      switchframeRoot: sfRoot,
+      sshDir,
+      gatewayStubPath: trustedStub,
+      grantCacheDir: grantCache,
+      gitRunner: mockGit,
+      handlerRegistry: mockHandlers,
+      switchframeGatesFn: () => [],
+      connectorConfigPath: connPath,
+      homeDir: fakeHome,
+    });
+    assert.equal(bg2.fleetReconcile.queues.created.length, 0);
+    assert.equal(bg2.fleetReconcile.queues.updated.length, 0);
+    assert.equal(bg2.fleetReconcile.queues.unchanged.length, 3);
+    assert.equal(bg2.fleetReconcile.sshConfigs[0].changed, false);
+    assert.equal(bg2.fleetReconcile.sshConfigs[0].upToDate, true);
+
+    // 3. Attended `aperture maintain` on host-a runs all 3 derived tasks in one batch and immediately
+    //    adds `agw.work.host-a.admin` (with --grant-cache!) while keeping host-b user-only.
+    const att = runMachineMaintenance({
+      syncRoot,
+      machineId: 'host-a',
+      platform: 'win32',
+      autoNonAdmin: false,
+      maintenanceConfigPath: join(fakeHome, 'missing-maint.json'),
+      switchframeConfigPath: sfCfgPath,
+      switchframeRoot: sfRoot,
+      sshDir,
+      gatewayStubPath: trustedStub,
+      grantCacheDir: grantCache,
+      gitRunner: mockGit,
+      handlerRegistry: mockHandlers,
+      switchframeGatesFn: () => [],
+      elevateBatchFn: payload => executeMaintenanceBatchPayload(payload, { handlerRegistry: mockHandlers }),
+      connectorConfigPath: connPath,
+      homeDir: fakeHome,
+    });
+    assert.equal(att.ok, true);
+    assert.equal(att.applied.length, 3);
+    const conf2 = readFileSync(confPath, 'utf8');
+    assert.ok(conf2.includes('agw.work.host-a.admin'), 'host-a admin profile must appear immediately after convergence');
+    assert.ok(conf2.includes('--grant-cache'), 'admin profile must wire local grant cache automatically');
+    assert.ok(!conf2.includes('agw.work.host-b.admin'), 'host-b still lacks passing receipts');
+
+    // 4. Once host-b finishes maintenance and OneDrive syncs host-b's receipts, host-a's next
+    //    background `--auto-non-admin` automatically emits `agw.work.host-b.admin` with ZERO UAC!
+    reconcileFleetIntentQueues({ syncRoot, machineId: 'host-b', fleets: disc.fleets });
+    const hostBPlan = planMachineMaintenance({ syncRoot, machineId: 'host-b', platform: 'win32', handlerRegistry: mockHandlers, switchframeGatesFn: () => [] });
+    for (const item of [...hostBPlan.pendingElevated, ...hostBPlan.pendingNonAdmin, ...hostBPlan.alreadySatisfied]) {
+      writeMachineReceipt(syncRoot, 'host-b', {
+        taskId: item.task.taskId,
+        revision: item.task.revision,
+        taskSha256: item.taskSha256,
+        machineId: 'host-b',
+        status: 'applied',
+        completedAt: new Date().toISOString(),
+      });
+    }
+    assert.equal(isMachineAdminReadyFromReceipts(syncRoot, 'host-b', disc.fleets[0]), true);
+
+    const bg3 = runMachineMaintenance({
+      syncRoot,
+      machineId: 'host-a',
+      platform: 'win32',
+      autoNonAdmin: true,
+      maintenanceConfigPath: join(fakeHome, 'missing-maint.json'),
+      switchframeConfigPath: sfCfgPath,
+      switchframeRoot: sfRoot,
+      sshDir,
+      gatewayStubPath: trustedStub,
+      grantCacheDir: grantCache,
+      gitRunner: mockGit,
+      handlerRegistry: mockHandlers,
+      switchframeGatesFn: () => [],
+      connectorConfigPath: connPath,
+      homeDir: fakeHome,
+    });
+    assert.equal(bg3.elevationUsed, false);
+    assert.equal(bg3.fleetReconcile.sshConfigs[0].changed, true);
+    const conf3 = readFileSync(confPath, 'utf8');
+    assert.ok(conf3.includes('agw.work.host-b.admin'), 'Peer host-b admin profile must appear automatically on receipt convergence');
+
+    // 5. Adding a 3rd machine's key in fleet.json bumps ONLY `02-sync-admin-authorized-keys` to revision 2!
+    const updatedFleets = normalizeFleetIntent({
+      ...fleetDoc,
+      machines: { ...fleetDoc.machines, 'host-c': { platform: 'win32', sshPublicKey: keyC } },
+    }, { homeDir: fakeHome });
+    const qBump = reconcileFleetIntentQueues({ syncRoot, machineId: 'host-a', fleets: updatedFleets });
+    assert.deepEqual(qBump.updated.map(u => `${u.taskId}@${u.revision}`), ['fleet-work-02-sync-admin-authorized-keys@2']);
+    assert.equal(qBump.unchanged.length, 2);
+
+    // 6. Verify ensure-system-sshd uses Microsoft GitHub Win32-OpenSSH (zero Add-WindowsCapability).
+    const maintSource = readFileSync(join(REPO_ROOT, 'modules', 'gantry', 'maintenance.mjs'), 'utf8');
+    assert.ok(!maintSource.includes('Add-WindowsCapability'), 'ensure-system-sshd must use GitHub Win32-OpenSSH instead of Add-WindowsCapability');
+    assert.ok(maintSource.includes('PowerShell/Win32-OpenSSH'), 'ensure-system-sshd must reference PowerShell/Win32-OpenSSH');
   });
 });

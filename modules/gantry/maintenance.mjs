@@ -482,11 +482,64 @@ function windowsPowerShellExe() {
   return join(process.env.SYSTEMROOT || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
 }
 
-function runPowerShell(script, { timeoutMs = 120_000 } = {}) {
+export function resolveWingetExecutable({
+  localAppData = process.env.LOCALAPPDATA,
+  programFiles = process.env.ProgramFiles || 'C:\\Program Files',
+  homeDir = homedir(),
+  platform = process.platform,
+} = {}) {
+  if (platform !== 'win32') return null;
+  const local = localAppData || join(homeDir, 'AppData', 'Local');
+  const candidates = [
+    join(local, 'Microsoft', 'WindowsApps', 'winget.exe'),
+    join(homeDir, 'AppData', 'Local', 'Microsoft', 'WindowsApps', 'winget.exe'),
+  ];
+  for (const c of candidates) {
+    if (existsSync(c)) return c;
+  }
+  const winApps = join(programFiles, 'WindowsApps');
+  if (existsSync(winApps)) {
+    try {
+      const dirs = listChildDirs(winApps)
+        .filter(n => /^Microsoft\.DesktopAppInstaller_/iu.test(n))
+        .sort()
+        .reverse();
+      for (const d of dirs) {
+        const exe = join(winApps, d, 'winget.exe');
+        if (existsSync(exe)) return exe;
+      }
+    } catch { /* WindowsApps may be ACL-restricted for non-admin reads. */ }
+  }
+  return null;
+}
+
+export function findGitExecutable({ platform = process.platform, env = process.env } = {}) {
+  const candidates = platform === 'win32'
+    ? [
+        join(env.ProgramFiles || 'C:\\Program Files', 'Git', 'cmd', 'git.exe'),
+        join(env.ProgramFiles || 'C:\\Program Files', 'Git', 'mingw64', 'bin', 'git.exe'),
+        join(env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Git', 'cmd', 'git.exe'),
+        join(env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local'), 'Programs', 'Git', 'cmd', 'git.exe'),
+      ]
+    : ['/usr/bin/git', '/usr/local/bin/git', '/opt/homebrew/bin/git'];
+  for (const c of candidates) {
+    if (existsSync(c)) return c;
+  }
+  const pathSep = platform === 'win32' ? ';' : ':';
+  const exeName = platform === 'win32' ? 'git.exe' : 'git';
+  for (const dir of String(env.PATH || '').split(pathSep)) {
+    if (!dir) continue;
+    const c = join(dir, exeName);
+    if (existsSync(c)) return c;
+  }
+  return null;
+}
+
+function runPowerShell(script, { timeoutMs = 120_000, extraPath = [] } = {}) {
   const enc = Buffer.from(script, 'utf16le').toString('base64');
   const psExe = windowsPowerShellExe();
   const r = spawnSync(psExe, ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', enc], {
-    env: buildCleanEnv([dirname(psExe)]),
+    env: buildCleanEnv([dirname(psExe), ...extraPath]),
     windowsHide: true,
     shell: false,
     encoding: 'utf8',
@@ -593,13 +646,17 @@ export function createBuiltinMaintenanceHandlers() {
           : '127.0.0.1';
         const port = params?.port !== undefined ? Number(params.port) : 22;
         const allowFirewall = Boolean(params?.allowFirewall);
+        const allowInboxOpenSsh = Boolean(params?.allowInboxOpenSsh);
         reconcileSshdConfigLoopback('', { listenAddress, port });
         const sshdCfgPath = join(process.env.ProgramData || 'C:\\ProgramData', 'ssh', 'sshd_config');
 
         const r = runPowerShell(`
           $s = Get-Service sshd -ErrorAction SilentlyContinue
           if (-not $s) { Write-Output 'MISSING'; exit 0 }
-          $st = (Get-CimInstance Win32_Service -Filter "Name='sshd'" -ErrorAction SilentlyContinue).StartMode
+          $cim = Get-CimInstance Win32_Service -Filter "Name='sshd'" -ErrorAction SilentlyContinue
+          $st = if ($cim) { $cim.StartMode } else { 'Unknown' }
+          $bin = if ($cim) { [string]$cim.PathName } else { '' }
+          $isWin32Gh = $bin -match 'Program Files\\\\OpenSSH\\\\sshd\\.exe'
           $fwOpen = @(Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object {
             ($_.Name -like '*OpenSSH*' -or $_.DisplayName -like '*OpenSSH*') -and
             $_.Direction -eq 'Inbound' -and $_.Action -eq 'Allow' -and $_.Enabled -eq 'True'
@@ -607,10 +664,13 @@ export function createBuiltinMaintenanceHandlers() {
           $nonLoop = @(Get-NetTCPConnection -LocalPort ${port} -State Listen -ErrorAction SilentlyContinue | Where-Object {
             $_.LocalAddress -notin @('127.0.0.1', '::1')
           }).Count
-          Write-Output ($s.Status.ToString() + '|' + $st + '|FW=' + $fwOpen + '|NONLOOP=' + $nonLoop)
+          Write-Output ($s.Status.ToString() + '|' + $st + '|GH=' + $isWin32Gh + '|FW=' + $fwOpen + '|NONLOOP=' + $nonLoop)
         `, { timeoutMs: 15_000 });
         if (r.status !== 0 || !r.stdout.startsWith('Running|Auto|')) {
           return { satisfied: false, detail: `sshd state is "${r.stdout || 'unknown'}" (desired Running|Auto)` };
+        }
+        if (!allowInboxOpenSsh && !r.stdout.includes('|GH=True|')) {
+          return { satisfied: false, detail: `sshd is not running Microsoft GitHub Win32-OpenSSH (${r.stdout}); will install PowerShell/Win32-OpenSSH` };
         }
         if (!allowFirewall && !r.stdout.includes('|FW=0|')) {
           return { satisfied: false, detail: `Inbound OpenSSH Windows Firewall rule is enabled (${r.stdout}); must stay disabled for tunnel-only SSH` };
@@ -625,7 +685,7 @@ export function createBuiltinMaintenanceHandlers() {
         if (cfgCheck.changed) {
           return { satisfied: false, detail: `${sshdCfgPath} does not pin ListenAddress ${listenAddress} Port ${port}` };
         }
-        return { satisfied: true, detail: `Windows OpenSSH Server (sshd) is Running/Auto on ${listenAddress}:${port} with inbound firewall closed` };
+        return { satisfied: true, detail: `GitHub Win32-OpenSSH Server (sshd) is Running/Auto on ${listenAddress}:${port} with inbound firewall closed` };
       },
       apply(params, ctx) {
         if (ctx.platform !== 'win32') return { detail: 'No-op on non-Windows host' };
@@ -637,13 +697,82 @@ export function createBuiltinMaintenanceHandlers() {
         // Validate params before invoking elevation commands.
         reconcileSshdConfigLoopback('', { listenAddress, port });
         const sshdCfgPath = join(process.env.ProgramData || 'C:\\ProgramData', 'ssh', 'sshd_config');
+        const programFiles = process.env.ProgramFiles || 'C:\\Program Files';
+        const ghSshdDir = join(programFiles, 'OpenSSH');
+        const ghSshdExe = join(ghSshdDir, 'sshd.exe');
+        const wingetExe = resolveWingetExecutable({ localAppData: ctx.localAppData, homeDir: ctx.homeDir, platform: ctx.platform });
+        const extraPath = wingetExe ? [dirname(wingetExe)] : [];
 
-        // 1. Install capability if absent and IMMEDIATELY disable inbound firewall rules BEFORE starting sshd!
+        // 1. Install Microsoft's GitHub Win32-OpenSSH (PowerShell/Win32-OpenSSH via winget
+        //    Microsoft.OpenSSH.Preview MSI, falling back directly to the official GitHub Releases MSI)
+        //    rather than the slower inbox Windows optional capability.
+        const psQuote = s => `'${String(s).replaceAll("'", "''")}'`;
         const prep = runPowerShell(`
           $ErrorActionPreference = 'Stop'
-          if (-not (Get-Service sshd -ErrorAction SilentlyContinue)) {
-            Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0 | Out-Null
+          $ghDir = ${psQuote(ghSshdDir)}
+          $ghExe = ${psQuote(ghSshdExe)}
+          $winget = ${wingetExe ? psQuote(wingetExe) : '$null'}
+
+          if (-not (Test-Path -LiteralPath $ghExe)) {
+            $installed = $false
+            if ($winget -and (Test-Path -LiteralPath $winget)) {
+              try {
+                & $winget install --id Microsoft.OpenSSH.Preview -e --silent --accept-source-agreements --accept-package-agreements --override '/qn /norestart ADDLOCAL=Client,Server' 2>$null | Out-Null
+              } catch {}
+              if (Test-Path -LiteralPath $ghExe) { $installed = $true }
+            }
+            if (-not $installed) {
+              [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+              $archPat = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { '^OpenSSH-ARM64-v.*\\.msi$' } else { '^OpenSSH-Win64-v.*\\.msi$' }
+              $rels = @(Invoke-RestMethod -Uri 'https://api.github.com/repos/PowerShell/Win32-OpenSSH/releases?per_page=10' -Headers @{ 'User-Agent' = 'aperture-harness' } -TimeoutSec 30)
+              $asset = $null
+              foreach ($rel in $rels) {
+                $hit = @($rel.assets | Where-Object { $_.name -match $archPat })[0]
+                if ($hit) { $asset = $hit; break }
+              }
+              if (-not $asset) { throw "No matching Win32-OpenSSH MSI asset found for pattern $archPat" }
+              $msiPath = Join-Path $env:TEMP ("win32-openssh-" + [Guid]::NewGuid().ToString('N') + ".msi")
+              try {
+                Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $msiPath -UseBasicParsing -TimeoutSec 120
+                $p = Start-Process -FilePath (Join-Path $env:SYSTEMROOT 'System32\\msiexec.exe') -ArgumentList @('/i', $msiPath, '/qn', '/norestart', 'ADDLOCAL=Client,Server') -Wait -PassThru -WindowStyle Hidden
+                if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) {
+                  throw "Win32-OpenSSH MSI install failed (exit $($p.ExitCode))"
+                }
+              } finally {
+                Remove-Item -LiteralPath $msiPath -Force -ErrorAction SilentlyContinue
+              }
+            }
+            if (-not (Test-Path -LiteralPath $ghExe)) {
+              throw "Win32-OpenSSH install finished but $ghExe was not found"
+            }
           }
+
+          # Ensure the sshd service points to GitHub Win32-OpenSSH (C:\\Program Files\\OpenSSH\\sshd.exe) rather than inbox System32.
+          $cim = Get-CimInstance Win32_Service -Filter "Name='sshd'" -ErrorAction SilentlyContinue
+          if (-not $cim -or ($cim.PathName -notmatch 'Program Files\\\\OpenSSH\\\\sshd\\.exe')) {
+            if ($cim -and $cim.State -eq 'Running') {
+              Stop-Service -Name sshd -Force -ErrorAction SilentlyContinue
+            }
+            $installScript = Join-Path $ghDir 'install-sshd.ps1'
+            if (Test-Path -LiteralPath $installScript) {
+              & $installScript | Out-Null
+            } elseif ($cim) {
+              & (Join-Path $env:SYSTEMROOT 'System32\\sc.exe') config sshd binPath= ('"' + $ghExe + '"') | Out-Null
+            } else {
+              throw "Missing $installScript and sshd service is not registered"
+            }
+          }
+
+          # Wait briefly for SCM to expose sshd after MSI/install-sshd registration.
+          for ($i = 0; $i -lt 15; $i++) {
+            if (Get-Service sshd -ErrorAction SilentlyContinue) { break }
+            Start-Sleep -Seconds 1
+          }
+          if (-not (Get-Service sshd -ErrorAction SilentlyContinue)) {
+            throw 'sshd service was not registered after Win32-OpenSSH installation'
+          }
+
+          # Immediately disable inbound OpenSSH firewall rules BEFORE starting sshd!
           if (-not $${allowFirewall ? 'true' : 'false'}) {
             Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object {
               ($_.Name -like '*OpenSSH*' -or $_.DisplayName -like '*OpenSSH*') -and
@@ -652,7 +781,7 @@ export function createBuiltinMaintenanceHandlers() {
           }
           Set-Service -Name sshd -StartupType Automatic
           Write-Output 'PREP_OK'
-        `, { timeoutMs: 300_000 });
+        `, { timeoutMs: 300_000, extraPath });
         if (prep.status !== 0) throw new Error(`ensure-system-sshd prep failed: ${prep.stderr || prep.stdout}`);
 
         // 2. Pin ListenAddress (default 127.0.0.1) in sshd_config before starting/restarting sshd!
@@ -688,7 +817,7 @@ export function createBuiltinMaintenanceHandlers() {
           Write-Output 'SSHD_LOOPBACK_VERIFIED'
         `, { timeoutMs: 60_000 });
         if (finish.status !== 0) throw new Error(`ensure-system-sshd verify failed: ${finish.stderr || finish.stdout}`);
-        return { detail: `Configured Windows OpenSSH Server (sshd) on ${listenAddress}:${port} (Running/Auto, inbound firewall ${allowFirewall ? 'allowed' : 'disabled'})` };
+        return { detail: `Configured GitHub Win32-OpenSSH Server (sshd) on ${listenAddress}:${port} (Running/Auto, inbound firewall ${allowFirewall ? 'allowed' : 'disabled'})` };
       },
     },
 
@@ -824,10 +953,11 @@ export function createBuiltinMaintenanceHandlers() {
           throw new Error(`Automated OCI runtime installation supports podman, which is not in allowedEngines (${allowed.join(', ')})`);
         }
         if (ctx.platform === 'win32') {
-          const r = spawnSync('winget.exe', [
+          const wingetExe = resolveWingetExecutable({ localAppData: ctx.localAppData, homeDir: ctx.homeDir, platform: ctx.platform }) || 'winget.exe';
+          const r = spawnSync(wingetExe, [
             'install', '--id', 'RedHat.Podman', '-e',
             '--accept-source-agreements', '--accept-package-agreements', '--silent',
-          ], { env: buildCleanEnv(), windowsHide: true, shell: false, encoding: 'utf8', timeout: 300_000 });
+          ], { env: buildCleanEnv(wingetExe.includes('\\') ? [dirname(wingetExe)] : []), windowsHide: true, shell: false, encoding: 'utf8', timeout: 300_000 });
           if (r.error || r.status !== 0) {
             throw new Error(`winget RedHat.Podman install failed (${r.status}): ${r.stderr || r.stdout || r.error?.message}`);
           }
@@ -897,7 +1027,7 @@ export function createBuiltinMaintenanceHandlers() {
         if (!targetConf || !existsSync(targetConf)) {
           return { satisfied: false, detail: `SSH config fragment not yet written (${targetConf || ns})` };
         }
-        if (res.plannedFiles?.[ns]?.content && readFileSync(targetConf, 'utf8') === res.plannedFiles[ns].content) {
+        if (res.plannedFiles?.[ns]?.contentSha256 && sha256Hex(readFileSync(targetConf, 'utf8')) === res.plannedFiles[ns].contentSha256) {
           return { satisfied: true, detail: `SSH config fragment ${targetConf} already up to date` };
         }
         return { satisfied: false, detail: `SSH config fragment ${targetConf} requires refresh` };
@@ -1462,7 +1592,7 @@ export function defaultRunElevatedBatch(payload, { platform = process.platform, 
         windowsHide: true,
         shell: false,
         encoding: 'utf8',
-        timeout: 600_000,
+        timeout: 1_200_000,
       });
       if (r.error || r.status !== 0) {
         const detail = (r.stderr || r.error?.message || '').trim();
@@ -1523,12 +1653,624 @@ export function defaultRunElevatedBatch(payload, { platform = process.platform, 
   }
 }
 
+export function expandLeadingTilde(value, homeDir = homedir()) {
+  if (typeof value !== 'string') return value;
+  const trimmed = value.trim();
+  if (!trimmed) return '';
+  if (trimmed === '~') return homeDir;
+  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
+    return join(homeDir, trimmed.slice(2));
+  }
+  return trimmed;
+}
+
+const SAFE_NAMESPACE_RE = /^[a-z0-9][a-z0-9-]{0,31}$/u;
+
+function normalizeSingleFleet(raw, { homeDir = homedir(), label = 'fleet.json' } = {}) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error(`Invalid ${label}: expected fleet JSON object`);
+  }
+  const ver = raw.schemaVersion === undefined ? 1 : raw.schemaVersion;
+  if (!Number.isInteger(ver) || ver < 1 || ver > MAINTENANCE_SCHEMA_VERSION) {
+    throw new Error(`Unsupported schemaVersion ${String(ver)} in ${label} (supports <= ${MAINTENANCE_SCHEMA_VERSION})`);
+  }
+  assertNoPrivateKeySecrets(raw, label);
+
+  const namespace = typeof raw.namespace === 'string' && SAFE_NAMESPACE_RE.test(raw.namespace)
+    ? raw.namespace
+    : (() => { throw new Error(`Invalid namespace in ${label}: "${raw.namespace}"`); })();
+  const harnessId = typeof raw.harnessId === 'string' && SAFE_ID_RE.test(raw.harnessId)
+    ? raw.harnessId
+    : namespace;
+  if (!raw.machines || typeof raw.machines !== 'object' || Array.isArray(raw.machines)) {
+    throw new Error(`Invalid ${label}: expected "machines" object`);
+  }
+
+  const defaults = raw.defaults && typeof raw.defaults === 'object' && !Array.isArray(raw.defaults) ? raw.defaults : {};
+  const sshdDef = defaults.sshd && typeof defaults.sshd === 'object' ? defaults.sshd : {};
+  const defaultSshd = {
+    listenAddress: typeof sshdDef.listenAddress === 'string' && sshdDef.listenAddress.trim() ? sshdDef.listenAddress.trim() : '127.0.0.1',
+    port: sshdDef.port !== undefined ? Number(sshdDef.port) : 22,
+    allowFirewall: Boolean(sshdDef.allowFirewall),
+  };
+  reconcileSshdConfigLoopback('', { listenAddress: defaultSshd.listenAddress, port: defaultSshd.port });
+
+  const keySet = new Set();
+  const addKey = k => {
+    if (typeof k !== 'string' || !k.trim()) return;
+    const clean = k.trim();
+    assertNoPrivateKeySecrets(clean, `${label} SSH public key`);
+    if (!SAFE_PUBKEY_RE.test(clean)) {
+      throw new Error(`Invalid SSH public key in ${label}: "${clean.slice(0, 40)}"`);
+    }
+    keySet.add(clean);
+  };
+  if (Array.isArray(raw.authorizedPublicKeys)) {
+    for (const k of raw.authorizedPublicKeys) addKey(k);
+  }
+
+  const machines = {};
+  for (const [mId, mRaw] of Object.entries(raw.machines)) {
+    assertValidMachineId(mId);
+    if (!mRaw || typeof mRaw !== 'object' || Array.isArray(mRaw)) {
+      throw new Error(`Invalid machine spec "${mId}" in ${label}`);
+    }
+    const user = typeof mRaw.user === 'string' && mRaw.user.trim()
+      ? mRaw.user.trim()
+      : (typeof defaults.user === 'string' && defaults.user.trim() ? defaults.user.trim() : null);
+    if (!user) throw new Error(`Machine "${mId}" in ${label} requires "user" (or defaults.user)`);
+    const adminUser = typeof mRaw.adminUser === 'string' && mRaw.adminUser.trim()
+      ? mRaw.adminUser.trim()
+      : (typeof defaults.adminUser === 'string' && defaults.adminUser.trim() ? defaults.adminUser.trim() : user);
+    const rolesSrc = Array.isArray(mRaw.roles) && mRaw.roles.length
+      ? mRaw.roles
+      : (Array.isArray(defaults.roles) && defaults.roles.length ? defaults.roles : ['user']);
+    const roles = [...new Set(rolesSrc.map(r => {
+      if (r !== 'user' && r !== 'admin') throw new Error(`Unsupported SSH role "${r}" for "${mId}" in ${label}`);
+      return r;
+    }))];
+    const platSrc = Array.isArray(mRaw.platforms) && mRaw.platforms.length
+      ? mRaw.platforms.map(String)
+      : (typeof mRaw.platform === 'string' && mRaw.platform.trim()
+          ? [mRaw.platform.trim()]
+          : (typeof defaults.platform === 'string' && defaults.platform.trim() ? [defaults.platform.trim()] : null));
+    const idFileRaw = typeof mRaw.identityFile === 'string' && mRaw.identityFile.trim()
+      ? mRaw.identityFile.trim()
+      : (typeof defaults.identityFile === 'string' && defaults.identityFile.trim() ? defaults.identityFile.trim() : '');
+    const identityFile = idFileRaw ? expandLeadingTilde(idFileRaw, homeDir) : null;
+    const mSshdRaw = mRaw.sshd && typeof mRaw.sshd === 'object' ? mRaw.sshd : {};
+    const mSshd = {
+      listenAddress: typeof mSshdRaw.listenAddress === 'string' && mSshdRaw.listenAddress.trim()
+        ? mSshdRaw.listenAddress.trim()
+        : defaultSshd.listenAddress,
+      port: mSshdRaw.port !== undefined
+        ? Number(mSshdRaw.port)
+        : (mRaw.adminPort !== undefined ? Number(mRaw.adminPort) : defaultSshd.port),
+      allowFirewall: mSshdRaw.allowFirewall !== undefined ? Boolean(mSshdRaw.allowFirewall) : defaultSshd.allowFirewall,
+    };
+    reconcileSshdConfigLoopback('', { listenAddress: mSshd.listenAddress, port: mSshd.port });
+
+    if (typeof mRaw.sshPublicKey === 'string') addKey(mRaw.sshPublicKey);
+    if (Array.isArray(mRaw.sshPublicKeys)) {
+      for (const k of mRaw.sshPublicKeys) addKey(k);
+    }
+
+    machines[mId] = {
+      machineId: mId,
+      user,
+      adminUser,
+      roles,
+      platforms: platSrc,
+      identityFile,
+      shortAlias: mRaw.shortAlias !== undefined ? Boolean(mRaw.shortAlias) : (defaults.shortAlias !== false),
+      aliases: Array.isArray(mRaw.aliases) ? mRaw.aliases.map(String) : [],
+      management: mRaw.management === 'consumer' ? 'consumer' : (defaults.management === 'consumer' ? 'consumer' : 'owner'),
+      hostFingerprint: typeof mRaw.hostFingerprint === 'string' && mRaw.hostFingerprint.trim() ? mRaw.hostFingerprint.trim() : null,
+      trustedAdminKeys: mRaw.trustedAdminKeys && typeof mRaw.trustedAdminKeys === 'object'
+        ? mRaw.trustedAdminKeys
+        : (defaults.trustedAdminKeys && typeof defaults.trustedAdminKeys === 'object' ? defaults.trustedAdminKeys : {}),
+      sshd: mSshd,
+      ...(mRaw.gateway ? { gateway: mRaw.gateway } : {}),
+    };
+  }
+
+  return {
+    ...raw,
+    schemaVersion: ver,
+    harnessId,
+    namespace,
+    policy: typeof raw.policy === 'string' ? raw.policy : (typeof defaults.policy === 'string' ? defaults.policy : 'namespace-only'),
+    eagerAdminAliases: Boolean(raw.eagerAdminAliases),
+    authorizedPublicKeys: [...keySet].sort(),
+    machines,
+  };
+}
+
+export function normalizeFleetIntent(raw, { homeDir = homedir(), label = 'fleet.json' } = {}) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error(`Invalid ${label}: expected JSON object`);
+  }
+  const ver = raw.schemaVersion === undefined ? 1 : raw.schemaVersion;
+  if (!Number.isInteger(ver) || ver < 1 || ver > MAINTENANCE_SCHEMA_VERSION) {
+    throw new Error(`Unsupported schemaVersion ${String(ver)} in ${label} (supports <= ${MAINTENANCE_SCHEMA_VERSION})`);
+  }
+  assertNoPrivateKeySecrets(raw, label);
+  if (Array.isArray(raw.fleets)) {
+    return raw.fleets.map((f, idx) => normalizeSingleFleet({ schemaVersion: f?.schemaVersion ?? ver, ...f }, { homeDir, label: `${label}#fleets[${idx}]` }));
+  }
+  return [normalizeSingleFleet(raw, { homeDir, label })];
+}
+
+function defaultFleetRelPathFromLoadoutFile(loadoutFile) {
+  const clean = String(loadoutFile || 'config/aperture/loadout.json').replaceAll('\\', '/').replace(/^\/+/u, '');
+  const idx = clean.lastIndexOf('/');
+  return idx === -1 ? 'fleet.json' : `${clean.slice(0, idx)}/fleet.json`;
+}
+
+// Generic, org-neutral discovery of declarative fleet SSH intent (`fleet.json`) from:
+//   1. Explicit `--fleet-spec <path>`
+//   2. `~/.aperture/maintenance.json` (`fleetSpecPath` or `knowledgeRepoPath` + `fleetSpecRelPath`)
+//   3. Switchframe's bound knowledge-repo mirror (`loadout.source` local-path or git-main mirror)
+export function resolveFleetIntent({
+  explicitSpecPath = null,
+  maintenanceConfigPath = null,
+  switchframeConfigPath = null,
+  switchframeRoot = null,
+  homeDir = homedir(),
+  platform = process.platform,
+  gitRunner = null,
+} = {}) {
+  if (typeof explicitSpecPath === 'string' && explicitSpecPath.trim()) {
+    const abs = resolve(explicitSpecPath.trim());
+    if (!existsSync(abs)) throw new Error(`Fleet spec file not found: ${abs}`);
+    const raw = readVersionedState(abs, { label: abs });
+    return { found: true, source: 'explicit', specPath: abs, fleets: normalizeFleetIntent(raw, { homeDir, label: abs }) };
+  }
+
+  const maintCfgPath = maintenanceConfigPath || defaultMaintenanceConfigPath({ homeDir });
+  if (existsSync(maintCfgPath)) {
+    const cfg = readVersionedState(maintCfgPath, { label: maintCfgPath });
+    if (typeof cfg.fleetSpecPath === 'string' && cfg.fleetSpecPath.trim()) {
+      const abs = resolve(expandLeadingTilde(cfg.fleetSpecPath.trim(), homeDir));
+      if (existsSync(abs)) {
+        const raw = readVersionedState(abs, { label: abs });
+        return { found: true, source: 'maintenance-config', specPath: abs, fleets: normalizeFleetIntent(raw, { homeDir, label: abs }) };
+      }
+    }
+    if (typeof cfg.knowledgeRepoPath === 'string' && cfg.knowledgeRepoPath.trim()) {
+      const repoDir = resolve(expandLeadingTilde(cfg.knowledgeRepoPath.trim(), homeDir));
+      const rel = typeof cfg.fleetSpecRelPath === 'string' && cfg.fleetSpecRelPath.trim()
+        ? cfg.fleetSpecRelPath.trim()
+        : 'config/aperture/fleet.json';
+      const candidate = resolveContainedPath(repoDir, rel);
+      if (existsSync(candidate)) {
+        const raw = readVersionedState(candidate, { label: candidate });
+        return { found: true, source: 'knowledge-repo-path', specPath: candidate, fleets: normalizeFleetIntent(raw, { homeDir, label: candidate }) };
+      }
+    }
+  }
+
+  const sfCfgPath = switchframeConfigPath || defaultSwitchframeConfigPath();
+  if (existsSync(sfCfgPath)) {
+    let sfCfg;
+    try { sfCfg = JSON.parse(readFileSync(sfCfgPath, 'utf8')); } catch { sfCfg = null; }
+    const src = sfCfg?.loadout?.source;
+    if (src && typeof src === 'object') {
+      const fleetRel = typeof src.fleetFile === 'string' && src.fleetFile.trim()
+        ? src.fleetFile.trim().replaceAll('\\', '/').replace(/^\/+/u, '')
+        : defaultFleetRelPathFromLoadoutFile(src.file);
+
+      // Local-path loadout source (direct filesystem knowledge repo).
+      const localDir = typeof src.path === 'string' && src.path.trim()
+        ? src.path.trim()
+        : (src.mode === 'local-path' && typeof src.repo === 'string' && existsSync(src.repo) ? src.repo : null);
+      if (localDir && existsSync(localDir)) {
+        const candidate = resolveContainedPath(localDir, fleetRel);
+        if (existsSync(candidate)) {
+          const raw = readVersionedState(candidate, { label: candidate });
+          return { found: true, source: 'switchframe-local-loadout', specPath: candidate, fleets: normalizeFleetIntent(raw, { homeDir, label: candidate }) };
+        }
+      }
+
+      // Git-backed Switchframe loadout mirror (`<switchframeRoot>/sources/loadout` at `refs/switchframe/<branch>`).
+      const sfRoot = switchframeRoot ? resolve(switchframeRoot) : dirname(sfCfgPath);
+      const mirrorDir = join(sfRoot, 'sources', 'loadout');
+      const branch = typeof src.branch === 'string' && src.branch.trim() ? src.branch.trim() : 'main';
+      if (existsSync(mirrorDir)) {
+        const refSpec = `refs/switchframe/${branch}:${fleetRel}`;
+        let outText = null;
+        if (typeof gitRunner === 'function') {
+          const r = gitRunner(mirrorDir, ['show', refSpec]);
+          if (r && r.status === 0 && r.stdout) outText = r.stdout;
+        } else {
+          const gitExe = findGitExecutable({ platform });
+          if (gitExe) {
+            const r = spawnSync(gitExe, ['-C', mirrorDir, 'show', refSpec], {
+              env: buildCleanEnv([dirname(gitExe)]),
+              windowsHide: true,
+              shell: false,
+              encoding: 'utf8',
+              timeout: 10_000,
+            });
+            if (!r.error && r.status === 0 && r.stdout) outText = r.stdout;
+          }
+        }
+        if (outText) {
+          const parsed = JSON.parse(outText);
+          return {
+            found: true,
+            source: 'switchframe-git-loadout',
+            specPath: `${mirrorDir}#${refSpec}`,
+            fleets: normalizeFleetIntent(parsed, { homeDir, label: refSpec }),
+          };
+        }
+      }
+    }
+  }
+
+  return { found: false, source: null, specPath: null, fleets: [] };
+}
+
+export function deriveFleetMaintenanceTasks(fleet, { machineId = null, targetAllMachines = false } = {}) {
+  const ns = fleet.namespace;
+  const prefix = `fleet-${ns}`;
+  const targets = targetAllMachines
+    ? Object.keys(fleet.machines).sort()
+    : (machineId && fleet.machines[machineId] ? [machineId] : []);
+  const out = [];
+
+  for (const mId of targets) {
+    const spec = fleet.machines[mId];
+    if (!spec.roles.includes('admin')) continue;
+    const isWin = !spec.platforms || spec.platforms.includes('win32');
+    const sshdTaskId = `${prefix}-01-ensure-system-sshd`;
+    const keysTaskId = `${prefix}-02-sync-admin-authorized-keys`;
+    const portTaskId = `${prefix}-03-enable-connector-admin-port`;
+
+    if (isWin) {
+      out.push({
+        target: mId,
+        taskId: sshdTaskId,
+        handler: 'ensure-system-sshd',
+        elevated: true,
+        disruptive: false,
+        platforms: ['win32'],
+        dependsOn: [],
+        title: `Ensure GitHub Win32-OpenSSH Server (${spec.sshd.listenAddress}:${spec.sshd.port}, firewall ${spec.sshd.allowFirewall ? 'allowed' : 'closed'})`,
+        params: {
+          listenAddress: spec.sshd.listenAddress,
+          port: spec.sshd.port,
+          allowFirewall: spec.sshd.allowFirewall,
+        },
+      });
+    }
+
+    const keysDeps = isWin ? [sshdTaskId] : [];
+    const hasKeys = Array.isArray(fleet.authorizedPublicKeys) && fleet.authorizedPublicKeys.length > 0;
+    if (hasKeys) {
+      out.push({
+        target: mId,
+        taskId: keysTaskId,
+        handler: 'sync-admin-authorized-keys',
+        elevated: true,
+        disruptive: false,
+        platforms: spec.platforms || null,
+        dependsOn: keysDeps,
+        title: `Sync ${fleet.authorizedPublicKeys.length} fleet SSH public key(s) into admin authorized_keys`,
+        params: {
+          mode: 'merge',
+          publicKeys: fleet.authorizedPublicKeys,
+        },
+      });
+    }
+
+    out.push({
+      target: mId,
+      taskId: portTaskId,
+      handler: 'reconcile-gateway-connector',
+      elevated: false,
+      disruptive: false,
+      platforms: spec.platforms || null,
+      dependsOn: hasKeys ? [keysTaskId] : keysDeps,
+      title: `Enable ssh.adminPort=${spec.sshd.port} in local Gateway connector config`,
+      params: {
+        patch: { ssh: { adminPort: spec.sshd.port } },
+      },
+    });
+  }
+  return out;
+}
+
+function canonicalDerivedSpec(t) {
+  return JSON.stringify({
+    kind: 'declarative',
+    handler: t.handler,
+    elevated: Boolean(t.elevated),
+    disruptive: Boolean(t.disruptive),
+    platforms: Array.isArray(t.platforms) ? [...t.platforms].sort() : null,
+    dependsOn: Array.isArray(t.dependsOn) ? [...t.dependsOn].sort() : [],
+    params: t.params ?? {},
+  });
+}
+
+export function reconcileFleetIntentQueues({
+  syncRoot,
+  machineId,
+  fleets,
+  targetAllMachines = false,
+  dryRun = false,
+} = {}) {
+  if (!syncRoot || !Array.isArray(fleets) || fleets.length === 0) {
+    return { created: [], updated: [], unchanged: [], migratedReceipts: [] };
+  }
+  const root = resolve(syncRoot);
+  const created = [];
+  const updated = [];
+  const unchanged = [];
+  const migratedReceipts = [];
+
+  // Index any completed `_all` tasks on this machine so migrating from earlier ad-hoc
+  // broadcast tasks with identical handler+params avoids redundant UAC prompts!
+  const localReceipts = machineId ? loadMachineReceipts(root, machineId) : new Map();
+  const broadcastTasks = readQueueDir(join(root, 'queues', '_all'), '_all');
+  const completedBroadcastBySig = new Map();
+  if (machineId) {
+    for (const item of broadcastTasks) {
+      const rec = localReceipts.get(item.task.taskId);
+      if (
+        rec
+        && (rec.status === 'applied' || rec.status === 'already-satisfied')
+        && rec.revision === item.task.revision
+        && rec.taskSha256 === item.taskSha256
+        && item.task.kind === 'declarative'
+        // Never carry over inbox ensure-system-sshd receipts blindly; let check() verify GitHub Win32-OpenSSH!
+        && item.task.handler !== 'ensure-system-sshd'
+      ) {
+        const sig = JSON.stringify({ handler: item.task.handler, params: item.task.params ?? {} });
+        completedBroadcastBySig.set(sig, item.task.taskId);
+      }
+    }
+  }
+
+  for (const fleet of fleets) {
+    const desiredList = deriveFleetMaintenanceTasks(fleet, { machineId, targetAllMachines });
+    for (const desired of desiredList) {
+      const qPath = join(root, 'queues', desired.target, `${desired.taskId}.json`);
+      let existing = null;
+      if (existsSync(qPath)) {
+        existing = readVersionedState(qPath, { label: qPath });
+      }
+      if (existing && canonicalDerivedSpec(existing) === canonicalDerivedSpec(desired)) {
+        unchanged.push({ target: desired.target, taskId: desired.taskId, revision: existing.revision });
+        continue;
+      }
+      const nextRev = existing ? Number(existing.revision || 1) + 1 : 1;
+      if (dryRun) {
+        (existing ? updated : created).push({ target: desired.target, taskId: desired.taskId, revision: nextRev });
+        continue;
+      }
+      const enq = enqueueMaintenanceTask({
+        syncRoot: root,
+        target: desired.target,
+        taskId: desired.taskId,
+        revision: nextRev,
+        kind: 'declarative',
+        handler: desired.handler,
+        params: desired.params,
+        title: desired.title,
+        elevated: desired.elevated,
+        disruptive: desired.disruptive,
+        platforms: desired.platforms,
+        dependsOn: desired.dependsOn,
+      });
+      (existing ? updated : created).push({ target: desired.target, taskId: desired.taskId, revision: enq.revision });
+
+      // If this machine already completed an identical broadcast task with the exact same handler+params,
+      // record an honest `already-satisfied` receipt so the operator is not prompted for duplicate UAC.
+      if (desired.target === machineId) {
+        const curRec = localReceipts.get(desired.taskId);
+        const alreadyDone = curRec && curRec.revision === enq.revision && curRec.taskSha256 === enq.taskSha256;
+        const sig = JSON.stringify({ handler: desired.handler, params: desired.params ?? {} });
+        const priorTaskId = completedBroadcastBySig.get(sig);
+        if (!alreadyDone && priorTaskId) {
+          const rec = {
+            taskId: desired.taskId,
+            revision: enq.revision,
+            taskSha256: enq.taskSha256,
+            machineId,
+            status: 'already-satisfied',
+            detail: `Satisfied by completed task "${priorTaskId}" with identical handler and params`,
+            completedAt: new Date().toISOString(),
+          };
+          writeMachineReceipt(root, machineId, rec);
+          localReceipts.set(desired.taskId, rec);
+          migratedReceipts.push({ taskId: desired.taskId, priorTaskId });
+        }
+      }
+    }
+  }
+
+  return { created, updated, unchanged, migratedReceipts };
+}
+
+// Determines from synced per-machine receipts whether `<machineId>` has converged its
+// admin-SSH prerequisites so peer machines can automatically emit its `.admin` SSH profile.
+export function isMachineAdminReadyFromReceipts(syncRoot, machineId, fleet) {
+  if (!syncRoot || !existsSync(syncRoot)) return false;
+  const root = resolve(syncRoot);
+  const spec = fleet?.machines?.[machineId];
+  if (!spec || !spec.roles.includes('admin')) return false;
+  const receipts = loadMachineReceipts(root, machineId);
+  if (receipts.size === 0) return false;
+
+  const ns = fleet.namespace;
+  const portTaskId = `fleet-${ns}-03-enable-connector-admin-port`;
+  const portQueuePath = join(root, 'queues', machineId, `${portTaskId}.json`);
+  if (existsSync(portQueuePath)) {
+    try {
+      const qTask = validateMaintenanceTask(readVersionedState(portQueuePath, { label: portQueuePath }), { defaultTarget: machineId });
+      const rec = receipts.get(portTaskId);
+      if (rec && (rec.status === 'applied' || rec.status === 'already-satisfied') && rec.taskSha256 === computeTaskFingerprint(qTask)) {
+        return true;
+      }
+    } catch { /* Fall through to handler-level receipt inspection. */ }
+  }
+
+  // Fallback for rolling upgrades / broadcast-queued tasks: require passing receipts for
+  // all required admin prerequisite handlers with zero failed receipts on those handlers.
+  const allItems = readQueueDir(join(root, 'queues', '_all'), '_all');
+  const hostItems = readQueueDir(join(root, 'queues', machineId), machineId);
+  const byId = new Map();
+  for (const it of [...allItems, ...hostItems]) byId.set(it.task.taskId, it);
+
+  const isWin = !spec.platforms || spec.platforms.includes('win32');
+  const passedHandlers = new Set();
+  const failedHandlers = new Set();
+
+  for (const [taskId, rec] of receipts.entries()) {
+    const item = byId.get(taskId);
+    const handler = item?.task?.handler
+      || (taskId.includes('ensure-system-sshd') ? 'ensure-system-sshd'
+          : (taskId.includes('sync-admin-authorized-keys') ? 'sync-admin-authorized-keys'
+              : (taskId.includes('enable-connector-admin-port') ? 'reconcile-gateway-connector' : null)));
+    if (!handler) continue;
+    if (rec.status === 'applied' || rec.status === 'already-satisfied') {
+      if (handler !== 'reconcile-gateway-connector' || !item || item.task.params?.patch?.ssh?.adminPort !== undefined) {
+        passedHandlers.add(handler);
+      }
+    } else if (rec.status === 'failed') {
+      failedHandlers.add(handler);
+    }
+  }
+
+  const required = isWin
+    ? ['ensure-system-sshd', 'sync-admin-authorized-keys', 'reconcile-gateway-connector']
+    : ['sync-admin-authorized-keys', 'reconcile-gateway-connector'];
+  return required.every(h => passedHandlers.has(h) && !failedHandlers.has(h));
+}
+
+export function defaultGrantCacheDir({ localAppData = process.env.LOCALAPPDATA, homeDir = homedir(), platform = process.platform } = {}) {
+  if (platform === 'win32') {
+    return join(localAppData || join(homeDir, 'AppData', 'Local'), 'aperture-harness', 'runtime', 'admin-grants');
+  }
+  return join(homeDir, '.local', 'share', 'aperture-harness', 'runtime', 'admin-grants');
+}
+
+export function reconcileFleetSshConfigs({
+  syncRoot,
+  fleets,
+  sshDir = null,
+  gatewayStubPath = null,
+  grantCacheDir = null,
+  homeDir = homedir(),
+  localAppData = process.env.LOCALAPPDATA,
+  platform = process.platform,
+  dryRun = false,
+} = {}) {
+  if (!Array.isArray(fleets) || fleets.length === 0) return [];
+  const targetSshDir = sshDir || join(homeDir, '.ssh');
+  const localGatewayStub = gatewayStubPath || (platform === 'win32'
+    ? join(localAppData || join(homeDir, 'AppData', 'Local'), 'aperture-harness', 'bin', 'gateway.cmd')
+    : join(homeDir, '.local', 'share', 'aperture-harness', 'bin', 'gateway'));
+  const localGrantCache = grantCacheDir !== undefined && grantCacheDir !== null
+    ? grantCacheDir
+    : defaultGrantCacheDir({ localAppData, homeDir, platform });
+
+  const outcomes = [];
+  for (const fleet of fleets) {
+    const filteredMachines = {};
+    const adminReadyMachines = [];
+    const userOnlyMachines = [];
+
+    for (const [mId, spec] of Object.entries(fleet.machines)) {
+      const wantsAdmin = spec.roles.includes('admin');
+      const adminReady = wantsAdmin && (fleet.eagerAdminAliases || isMachineAdminReadyFromReceipts(syncRoot, mId, fleet));
+      const activeRoles = spec.roles.filter(r => r !== 'admin' || adminReady);
+      if (activeRoles.length === 0) continue;
+      if (adminReady) adminReadyMachines.push(mId);
+      else userOnlyMachines.push(mId);
+      filteredMachines[mId] = {
+        user: spec.user,
+        adminUser: spec.adminUser,
+        roles: activeRoles,
+        management: spec.management,
+        ...(spec.hostFingerprint ? { hostFingerprint: spec.hostFingerprint } : {}),
+        ...(spec.identityFile ? { identityFile: spec.identityFile } : {}),
+        shortAlias: spec.shortAlias,
+        ...(spec.aliases?.length ? { aliases: spec.aliases } : {}),
+        ...(spec.trustedAdminKeys && Object.keys(spec.trustedAdminKeys).length ? { trustedAdminKeys: spec.trustedAdminKeys } : {}),
+        ...(spec.gateway ? { gateway: spec.gateway } : {}),
+      };
+    }
+
+    const manifest = {
+      schemaVersion: 1,
+      harnessId: fleet.harnessId,
+      namespace: fleet.namespace,
+      ...(fleet.gateway ? { gateway: fleet.gateway } : {}),
+      machines: filteredMachines,
+    };
+    const policy = { conflictPolicy: fleet.policy || 'namespace-only' };
+    const preview = emitSshConfigFragments({
+      manifests: [manifest],
+      sshDir: targetSshDir,
+      gatewayStubPath: localGatewayStub,
+      grantCacheDir: localGrantCache,
+      policy,
+      apply: false,
+      ensureInclude: true,
+    });
+    const planned = preview.plannedFiles?.[fleet.namespace];
+    const targetConf = planned?.path || null;
+    const upToDate = Boolean(
+      preview.ok
+      && targetConf
+      && existsSync(targetConf)
+      && planned?.contentSha256
+      && sha256Hex(readFileSync(targetConf, 'utf8')) === planned.contentSha256,
+    );
+    let changed = false;
+    if (preview.ok && !upToDate && !dryRun) {
+      emitSshConfigFragments({
+        manifests: [manifest],
+        sshDir: targetSshDir,
+        gatewayStubPath: localGatewayStub,
+        grantCacheDir: localGrantCache,
+        policy,
+        apply: true,
+        ensureInclude: true,
+      });
+      changed = true;
+    }
+    outcomes.push({
+      namespace: fleet.namespace,
+      ok: preview.ok,
+      changed,
+      upToDate,
+      path: targetConf,
+      adminReadyMachines,
+      userOnlyMachines,
+      ...(preview.ok ? {} : { conflicts: preview.conflicts }),
+    });
+  }
+  return outcomes;
+}
+
 export function runMachineMaintenance({
   syncRoot,
   machineId,
   platform = process.platform,
   dryRun = false,
   autoNonAdmin = false,
+  reconcileFleet = true,
+  fleetSpecPath = null,
+  fleetIntent = null,
+  maintenanceConfigPath = null,
+  switchframeRoot = null,
+  sshDir = null,
+  gatewayStubPath = null,
+  grantCacheDir = null,
+  gitRunner = null,
   handlerRegistry = null,
   switchframeGatesFn = null,
   releaseGatesFn = null,
@@ -1538,9 +2280,44 @@ export function runMachineMaintenance({
   homeDir = homedir(),
   localAppData = process.env.LOCALAPPDATA,
 } = {}) {
+  const validMachine = assertValidMachineId(machineId);
+  let fleetDiscovery = { found: false, source: null, specPath: null, fleets: [] };
+  let fleetQueueSync = null;
+  let fleetReconcileError = null;
+
+  // Step 0: Before planning, discover declarative fleet SSH intent (`fleet.json`) from the
+  // operator's bound knowledge repo and derive any missing/updated per-machine prerequisite tasks
+  // into this machine's own single-writer queue (`queues/<machineId>/`).
+  if (reconcileFleet && syncRoot && existsSync(syncRoot)) {
+    try {
+      fleetDiscovery = fleetIntent
+        ? { found: true, source: 'injected', specPath: null, fleets: normalizeFleetIntent(fleetIntent, { homeDir }) }
+        : resolveFleetIntent({
+            explicitSpecPath: fleetSpecPath,
+            maintenanceConfigPath,
+            switchframeConfigPath,
+            switchframeRoot,
+            homeDir,
+            platform,
+            gitRunner,
+          });
+      if (fleetDiscovery.found && fleetDiscovery.fleets.length > 0) {
+        fleetQueueSync = reconcileFleetIntentQueues({
+          syncRoot,
+          machineId: validMachine,
+          fleets: fleetDiscovery.fleets,
+          targetAllMachines: false,
+          dryRun,
+        });
+      }
+    } catch (err) {
+      fleetReconcileError = err?.message || String(err);
+    }
+  }
+
   const plan = planMachineMaintenance({
     syncRoot,
-    machineId,
+    machineId: validMachine,
     platform,
     handlerRegistry,
     switchframeGatesFn,
@@ -1566,6 +2343,24 @@ export function runMachineMaintenance({
   }
 
   if (dryRun) {
+    let previewSshConfigs = [];
+    if (reconcileFleet && fleetDiscovery.found && fleetDiscovery.fleets.length > 0) {
+      try {
+        previewSshConfigs = reconcileFleetSshConfigs({
+          syncRoot: plan.syncRoot,
+          fleets: fleetDiscovery.fleets,
+          sshDir,
+          gatewayStubPath,
+          grantCacheDir,
+          homeDir,
+          localAppData,
+          platform,
+          dryRun: true,
+        });
+      } catch (err) {
+        fleetReconcileError = fleetReconcileError || (err?.message || String(err));
+      }
+    }
     return {
       schemaVersion: MAINTENANCE_SCHEMA_VERSION,
       event: 'dry-run',
@@ -1578,6 +2373,16 @@ export function runMachineMaintenance({
       completedByReceipt: plan.completedByReceipt,
       blocked: plan.blocked || [],
       switchframeGates: plan.switchframeGates,
+      ...(fleetDiscovery.found || fleetReconcileError ? {
+        fleetReconcile: {
+          found: fleetDiscovery.found,
+          source: fleetDiscovery.source,
+          specPath: fleetDiscovery.specPath,
+          queues: fleetQueueSync,
+          sshConfigs: previewSshConfigs,
+          ...(fleetReconcileError ? { error: fleetReconcileError } : {}),
+        },
+      } : {}),
     };
   }
 
@@ -1694,6 +2499,27 @@ export function runMachineMaintenance({
   };
   writeMachineStatus(plan.syncRoot, plan.machineId, statusRecord);
 
+  // 4. Reconcile local `~/.ssh/config.d/60-aperture-gw-<ns>.conf` automatically from fleet.json
+  //    plus synced fleet receipts so every machine picks up newly admin-ready peers hands-off!
+  let fleetSshConfigs = [];
+  if (reconcileFleet && fleetDiscovery.found && fleetDiscovery.fleets.length > 0) {
+    try {
+      fleetSshConfigs = reconcileFleetSshConfigs({
+        syncRoot: plan.syncRoot,
+        fleets: fleetDiscovery.fleets,
+        sshDir,
+        gatewayStubPath,
+        grantCacheDir,
+        homeDir,
+        localAppData,
+        platform,
+        dryRun: false,
+      });
+    } catch (err) {
+      fleetReconcileError = fleetReconcileError || (err?.message || String(err));
+    }
+  }
+
   const ok = failed.length === 0 && !elevationCanceled && !elevationError && gateResults.every(g => g.status === 'released');
   return {
     schemaVersion: MAINTENANCE_SCHEMA_VERSION,
@@ -1709,6 +2535,16 @@ export function runMachineMaintenance({
     failed,
     blocked: plan.blocked || [],
     gateResults,
+    ...(fleetDiscovery.found || fleetReconcileError ? {
+      fleetReconcile: {
+        found: fleetDiscovery.found,
+        source: fleetDiscovery.source,
+        specPath: fleetDiscovery.specPath,
+        queues: fleetQueueSync,
+        sshConfigs: fleetSshConfigs,
+        ...(fleetReconcileError ? { error: fleetReconcileError } : {}),
+      },
+    } : {}),
     status: statusRecord,
   };
 }
