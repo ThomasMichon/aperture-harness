@@ -1,14 +1,21 @@
 {
   "schemaVersion": 1,
   "suiteId": "aperture-harness",
+  "rootCommand": "aperture",
+  "aliases": {
+    "maintain": [
+      "gantry",
+      "maintain"
+    ]
+  },
   "manifestDir": "manifest",
   "release": {
     "version": "0.4.0",
-    "promotedAt": "2026-12-19T01:22:34.380Z"
+    "promotedAt": "2026-12-19T01:54:15.024Z"
   },
   "budgets": {
     "maxFileCount": 500,
-    "totalBytes": 364832,
+    "totalBytes": 364920,
     "fileCount": 21
   },
   "apps": [
