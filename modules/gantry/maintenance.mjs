@@ -1096,6 +1096,9 @@ export function createBuiltinMaintenanceHandlers() {
         if (!existsSync(sfPath)) return { satisfied: false, detail: `Switchframe config missing: ${sfPath}` };
         const patch = params.patch && typeof params.patch === 'object' ? params.patch : {};
         const cur = readVersionedState(sfPath, { label: sfPath });
+        if (cur.loadout && typeof cur.loadout === 'object' && !cur.loadout.machineId) {
+          return { satisfied: false, detail: `Switchframe config loadout is missing machineId (${sfPath})` };
+        }
         if (shallowSubsetMatches(cur, patch)) {
           return { satisfied: true, detail: `Switchframe config already matches desired fields (${sfPath})` };
         }
@@ -1106,6 +1109,18 @@ export function createBuiltinMaintenanceHandlers() {
         const patch = params.patch && typeof params.patch === 'object' ? params.patch : {};
         const cur = readVersionedState(sfPath, { label: sfPath });
         const next = mergeVersionedState(cur, patch, { label: sfPath });
+        // Switchframe requires `loadout.machineId` whenever `loadout` is non-null; populate from local machineId if absent.
+        if (next.loadout && typeof next.loadout === 'object' && !Array.isArray(next.loadout)) {
+          if (typeof next.loadout.machineId !== 'string' || !next.loadout.machineId.trim()) {
+            next.loadout = {
+              machineId: ctx.machineId || resolveLocalMachineId({ switchframeConfigPath: sfPath }),
+              ...next.loadout,
+            };
+          }
+          if (next.loadout.allowedSuites === undefined) {
+            next.loadout = { ...next.loadout, allowedSuites: {} };
+          }
+        }
         writeVersionedStateAtomic(sfPath, next, { label: sfPath, mode: 0o644 });
         return { detail: `Updated Switchframe config at ${sfPath}` };
       },
@@ -1899,7 +1914,7 @@ export function resolveFleetIntent({
   const sfCfgPath = switchframeConfigPath || defaultSwitchframeConfigPath();
   if (existsSync(sfCfgPath)) {
     let sfCfg;
-    try { sfCfg = JSON.parse(readFileSync(sfCfgPath, 'utf8')); } catch { sfCfg = null; }
+    try { sfCfg = JSON.parse(readFileSync(sfCfgPath, 'utf8').replace(/^\uFEFF/u, '')); } catch { sfCfg = null; }
     const src = sfCfg?.loadout?.source;
     if (src && typeof src === 'object') {
       const fleetRel = typeof src.fleetFile === 'string' && src.fleetFile.trim()
