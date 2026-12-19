@@ -27,7 +27,7 @@ function deepMergePreservingUnknown(base, patch) {
  * - Higher breaking schema versions are refused before selection/rollback with a clear error.
  */
 export function readVersionedState(filePath, { supportedVersion = SUPPORTED_STATE_SCHEMA_VERSION, label = null } = {}) {
-  const doc = JSON.parse(readFileSync(filePath, 'utf8'));
+  const doc = JSON.parse(readFileSync(filePath, 'utf8').replace(/^\uFEFF/u, ''));
   if (!doc || typeof doc !== 'object' || Array.isArray(doc)) {
     throw new Error(`Invalid JSON object in ${label || filePath}`);
   }
