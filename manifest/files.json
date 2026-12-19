@@ -1,14 +1,14 @@
 {
   "format": 1,
   "fileCount": 18,
-  "totalBytes": 364920,
+  "totalBytes": 372266,
   "files": {
     "modules/containers/cli.mjs": "1ac410c2b651a56d89a328edc11c65149cbe7ce6c509156e1854d923819aee4a",
     "modules/containers/manager.mjs": "4264fc797a1ccb395a50e61e795b96ec1b26d8d87835cd8646996a8c556ab515",
     "modules/gantry/azure-bastion.mjs": "5d85bc920887f1fca900d037be28300b91b3231d88de5155d40646b3c7ae268a",
     "modules/gantry/cli.mjs": "bda4cd4a677af668f77109085712a76c371f537cb70000c6fa1b7bd311e68c5d",
     "modules/gantry/fleet.mjs": "546b147f9c48086423405ac4a1b083dfa812b76a4b2cd607f28b98d3c013a860",
-    "modules/gantry/maintenance.mjs": "2418343a2819a6205b37e971ec2edd3a22d6d782896eab9f0dfec4e566fea25e",
+    "modules/gantry/maintenance.mjs": "debbbe1192e701e030d23eb559d252535801a795c0c97012b901f3a8db62c6e7",
     "modules/gantry/tunnels.mjs": "f73c26ea3ab92ee39f287ff1158bcd6db3ebfdf6da666625674fbef2f5f7fb02",
     "modules/gateway/Containerfile": "ab055db54746125951e820957d2c622f9207f2b7560856d5ae0923d3a25dd650",
     "modules/gateway/admin-broker.mjs": "31794ba45b9125b1e586f0e65204f72a15964fe15903d30da072c88fe2f2d71d",

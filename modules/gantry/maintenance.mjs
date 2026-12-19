@@ -525,41 +525,170 @@ function validatePublicKeysList(keys) {
   });
 }
 
+const SAFE_LISTEN_ADDR_RE = /^(?:127\.0\.0\.1|::1|0\.0\.0\.0|::|[0-9]{1,3}(?:\.[0-9]{1,3}){3})$/u;
+
+// Reconciles OpenSSH `sshd_config` so `ListenAddress` (default strictly loopback `127.0.0.1`)
+// and `Port` are declared globally BEFORE any `Match` block, preventing unintended LAN/VNet
+// port-22 exposure when SSH is carried over Aperture Gateway tunnels.
+export function reconcileSshdConfigLoopback(rawText, { listenAddress = '127.0.0.1', port = 22 } = {}) {
+  if (typeof listenAddress !== 'string' || !SAFE_LISTEN_ADDR_RE.test(listenAddress.trim())) {
+    throw new Error(`Invalid sshd listenAddress: "${listenAddress}"`);
+  }
+  const addr = listenAddress.trim();
+  const p = Number(port);
+  if (!Number.isSafeInteger(p) || p < 1 || p > 65535) {
+    throw new Error(`Invalid sshd port: ${port}`);
+  }
+  const eol = rawText.includes('\r\n') ? '\r\n' : '\n';
+  const lines = rawText.split(/\r?\n/u);
+  const kept = [];
+  let inMatch = false;
+  const activeListenAddrs = [];
+  const activePorts = [];
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (/^Match\s+/iu.test(trimmed)) inMatch = true;
+    if (!inMatch && /^ListenAddress\s+/iu.test(trimmed)) {
+      const val = trimmed.replace(/^ListenAddress\s+/iu, '').trim();
+      activeListenAddrs.push(val);
+      continue;
+    }
+    if (!inMatch && /^Port\s+/iu.test(trimmed)) {
+      const val = trimmed.replace(/^Port\s+/iu, '').trim();
+      activePorts.push(val);
+      continue;
+    }
+    if (!inMatch && /^#\s*managed-by:\s*aperture-maintain-sshd\b/iu.test(trimmed)) {
+      continue;
+    }
+    kept.push(line);
+  }
+
+  const alreadyExact = activeListenAddrs.length === 1
+    && activeListenAddrs[0] === addr
+    && (activePorts.length === 0 ? p === 22 : (activePorts.length === 1 && activePorts[0] === String(p)));
+
+  const header = [
+    '# managed-by: aperture-maintain-sshd (tunnel-only loopback binding)',
+    `ListenAddress ${addr}`,
+    `Port ${p}`,
+  ];
+  const body = kept.join(eol).replace(/^(?:\r?\n)+/u, '');
+  const content = `${header.join(eol)}${eol}${body}${body.endsWith(eol) || !body ? '' : eol}`;
+  return { changed: !alreadyExact, content, listenAddress: addr, port: p };
+}
+
 // Built-in declarative maintenance handlers (idempotent check + apply).
 export function createBuiltinMaintenanceHandlers() {
   return {
     'ensure-system-sshd': {
       elevated: true,
-      check(_params, ctx) {
+      check(params, ctx) {
         if (ctx.platform !== 'win32') {
           return { satisfied: true, detail: 'Non-Windows host; system sshd check skipped' };
         }
+        const listenAddress = typeof params?.listenAddress === 'string' && params.listenAddress.trim()
+          ? params.listenAddress.trim()
+          : '127.0.0.1';
+        const port = params?.port !== undefined ? Number(params.port) : 22;
+        const allowFirewall = Boolean(params?.allowFirewall);
+        reconcileSshdConfigLoopback('', { listenAddress, port });
+        const sshdCfgPath = join(process.env.ProgramData || 'C:\\ProgramData', 'ssh', 'sshd_config');
+
         const r = runPowerShell(`
           $s = Get-Service sshd -ErrorAction SilentlyContinue
           if (-not $s) { Write-Output 'MISSING'; exit 0 }
           $st = (Get-CimInstance Win32_Service -Filter "Name='sshd'" -ErrorAction SilentlyContinue).StartMode
-          Write-Output ($s.Status.ToString() + '|' + $st)
+          $fwOpen = @(Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object {
+            ($_.Name -like '*OpenSSH*' -or $_.DisplayName -like '*OpenSSH*') -and
+            $_.Direction -eq 'Inbound' -and $_.Action -eq 'Allow' -and $_.Enabled -eq 'True'
+          }).Count
+          $nonLoop = @(Get-NetTCPConnection -LocalPort ${port} -State Listen -ErrorAction SilentlyContinue | Where-Object {
+            $_.LocalAddress -notin @('127.0.0.1', '::1')
+          }).Count
+          Write-Output ($s.Status.ToString() + '|' + $st + '|FW=' + $fwOpen + '|NONLOOP=' + $nonLoop)
         `, { timeoutMs: 15_000 });
-        if (r.status === 0 && r.stdout === 'Running|Auto') {
-          return { satisfied: true, detail: 'Windows OpenSSH Server (sshd) is Running and Automatic' };
+        if (r.status !== 0 || !r.stdout.startsWith('Running|Auto|')) {
+          return { satisfied: false, detail: `sshd state is "${r.stdout || 'unknown'}" (desired Running|Auto)` };
         }
-        return { satisfied: false, detail: `sshd state is "${r.stdout || 'unknown'}" (desired Running|Auto)` };
+        if (!allowFirewall && !r.stdout.includes('|FW=0|')) {
+          return { satisfied: false, detail: `Inbound OpenSSH Windows Firewall rule is enabled (${r.stdout}); must stay disabled for tunnel-only SSH` };
+        }
+        if ((listenAddress === '127.0.0.1' || listenAddress === '::1') && !r.stdout.endsWith('|NONLOOP=0')) {
+          return { satisfied: false, detail: `sshd is listening on a non-loopback interface (${r.stdout}); desired ListenAddress ${listenAddress}` };
+        }
+        if (!existsSync(sshdCfgPath)) {
+          return { satisfied: false, detail: `Missing ${sshdCfgPath}` };
+        }
+        const cfgCheck = reconcileSshdConfigLoopback(readFileSync(sshdCfgPath, 'utf8'), { listenAddress, port });
+        if (cfgCheck.changed) {
+          return { satisfied: false, detail: `${sshdCfgPath} does not pin ListenAddress ${listenAddress} Port ${port}` };
+        }
+        return { satisfied: true, detail: `Windows OpenSSH Server (sshd) is Running/Auto on ${listenAddress}:${port} with inbound firewall closed` };
       },
-      apply(_params, ctx) {
+      apply(params, ctx) {
         if (ctx.platform !== 'win32') return { detail: 'No-op on non-Windows host' };
-        const r = runPowerShell(`
+        const listenAddress = typeof params?.listenAddress === 'string' && params.listenAddress.trim()
+          ? params.listenAddress.trim()
+          : '127.0.0.1';
+        const port = params?.port !== undefined ? Number(params.port) : 22;
+        const allowFirewall = Boolean(params?.allowFirewall);
+        // Validate params before invoking elevation commands.
+        reconcileSshdConfigLoopback('', { listenAddress, port });
+        const sshdCfgPath = join(process.env.ProgramData || 'C:\\ProgramData', 'ssh', 'sshd_config');
+
+        // 1. Install capability if absent and IMMEDIATELY disable inbound firewall rules BEFORE starting sshd!
+        const prep = runPowerShell(`
           $ErrorActionPreference = 'Stop'
           if (-not (Get-Service sshd -ErrorAction SilentlyContinue)) {
             Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0 | Out-Null
           }
+          if (-not $${allowFirewall ? 'true' : 'false'}) {
+            Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object {
+              ($_.Name -like '*OpenSSH*' -or $_.DisplayName -like '*OpenSSH*') -and
+              $_.Direction -eq 'Inbound' -and $_.Action -eq 'Allow' -and $_.Enabled -eq 'True'
+            } | Disable-NetFirewallRule -ErrorAction SilentlyContinue | Out-Null
+          }
           Set-Service -Name sshd -StartupType Automatic
-          Start-Service -Name sshd
+          Write-Output 'PREP_OK'
+        `, { timeoutMs: 300_000 });
+        if (prep.status !== 0) throw new Error(`ensure-system-sshd prep failed: ${prep.stderr || prep.stdout}`);
+
+        // 2. Pin ListenAddress (default 127.0.0.1) in sshd_config before starting/restarting sshd!
+        mkdirSync(dirname(sshdCfgPath), { recursive: true });
+        assertNotSymlink(sshdCfgPath);
+        const existingCfg = existsSync(sshdCfgPath) ? readFileSync(sshdCfgPath, 'utf8') : '';
+        const reconciled = reconcileSshdConfigLoopback(existingCfg, { listenAddress, port });
+        if (reconciled.changed || !existsSync(sshdCfgPath)) {
+          writeFileSync(sshdCfgPath, reconciled.content, { encoding: 'utf8' });
+        }
+
+        // 3. Restart/start sshd so loopback binding takes effect, then verify zero non-loopback listeners & firewall disabled!
+        const finish = runPowerShell(`
+          $ErrorActionPreference = 'Stop'
+          if ((Get-Service sshd).Status -eq 'Running') { Restart-Service -Name sshd -Force } else { Start-Service -Name sshd }
+          Start-Sleep -Seconds 1
           $s = Get-Service sshd
           if ($s.Status -ne 'Running') { throw "sshd failed to start (status: $($s.Status))" }
-          Write-Output 'SSHD_RUNNING_AUTO'
-        `, { timeoutMs: 300_000 });
-        if (r.status !== 0) throw new Error(`ensure-system-sshd failed: ${r.stderr || r.stdout}`);
-        return { detail: 'Installed/started Windows OpenSSH Server (sshd) with Automatic startup' };
+          if (-not $${allowFirewall ? 'true' : 'false'}) {
+            Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object {
+              ($_.Name -like '*OpenSSH*' -or $_.DisplayName -like '*OpenSSH*') -and
+              $_.Direction -eq 'Inbound' -and $_.Action -eq 'Allow' -and $_.Enabled -eq 'True'
+            } | Disable-NetFirewallRule -ErrorAction SilentlyContinue | Out-Null
+          }
+          if ('${listenAddress}' -in @('127.0.0.1', '::1')) {
+            $nonLoop = @(Get-NetTCPConnection -LocalPort ${port} -State Listen -ErrorAction SilentlyContinue | Where-Object {
+              $_.LocalAddress -notin @('127.0.0.1', '::1')
+            })
+            if ($nonLoop.Count -gt 0) {
+              throw ("sshd bound non-loopback address: " + (($nonLoop | Select-Object -ExpandProperty LocalAddress) -join ','))
+            }
+          }
+          Write-Output 'SSHD_LOOPBACK_VERIFIED'
+        `, { timeoutMs: 60_000 });
+        if (finish.status !== 0) throw new Error(`ensure-system-sshd verify failed: ${finish.stderr || finish.stdout}`);
+        return { detail: `Configured Windows OpenSSH Server (sshd) on ${listenAddress}:${port} (Running/Auto, inbound firewall ${allowFirewall ? 'allowed' : 'disabled'})` };
       },
     },
 
