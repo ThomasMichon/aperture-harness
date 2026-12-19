@@ -1,0 +1,11 @@
+{
+  "taskId": "legacy-reconcile-connector",
+  "target": "workstation-01",
+  "handler": "reconcile-gateway-connector",
+  "title": "Legacy N-1 maintenance task without explicit schemaVersion or revision",
+  "params": {
+    "patch": {
+      "namespace": "fleet"
+    }
+  }
+}
