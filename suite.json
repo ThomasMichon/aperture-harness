@@ -4,12 +4,12 @@
   "manifestDir": "manifest",
   "release": {
     "version": "0.4.0",
-    "promotedAt": "2026-12-18T23:17:41.813Z"
+    "promotedAt": "2026-12-19T01:13:41.255Z"
   },
   "budgets": {
     "maxFileCount": 500,
-    "totalBytes": 289590,
-    "fileCount": 20
+    "totalBytes": 364113,
+    "fileCount": 21
   },
   "apps": [
     {
@@ -54,6 +54,21 @@
           "kind": "heartbeat-file",
           "timeoutSec": 15
         }
+      }
+    },
+    {
+      "id": "gantry-maintain-auto",
+      "kind": "job",
+      "runtime": "node",
+      "entrypoint": "modules/gantry/cli.mjs",
+      "args": [
+        "maintain",
+        "--auto-non-admin"
+      ],
+      "job": {
+        "intervalSec": 300,
+        "overlap": "skip",
+        "timeoutSec": 120
       }
     }
   ]
