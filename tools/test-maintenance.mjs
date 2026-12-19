@@ -556,7 +556,26 @@ describe('gantry maintain: sync-backed queues, single-UAC batching, and state co
     assert.equal(qRetire.retired.length, 3);
     assert.equal(existsSync(join(syncRoot, 'queues', 'host-a', 'unrelated-custom.json')), true, 'Unrelated task must be preserved');
 
-    // 8. Verify ensure-system-sshd uses Microsoft GitHub Win32-OpenSSH (zero Add-WindowsCapability).
+    // 8. sync-switchframe-config auto-populates loadout.machineId + allowedSuites when patching null loadout, and tolerates UTF-8 BOM.
+    const bomSfPath = join(workDir, 'bom-sf-config.json');
+    writeFileSync(bomSfPath, `\uFEFF${JSON.stringify({ format: 1, suites: { 'aperture-harness': { mode: 'git-main' } }, loadout: null })}`);
+    const builtinsForSf = createBuiltinMaintenanceHandlers();
+    builtinsForSf['sync-switchframe-config'].apply(
+      { configPath: bomSfPath, patch: { loadout: { source: { mode: 'git-main', repo: 'https://example.invalid/op/k', branch: 'main', file: 'config/aperture/loadout.json' } } } },
+      { machineId: 'box-z' },
+    );
+    const patchedSf = JSON.parse(readFileSync(bomSfPath, 'utf8'));
+    assert.equal(patchedSf.loadout.machineId, 'box-z');
+    assert.deepEqual(patchedSf.loadout.allowedSuites, {});
+    assert.equal(
+      builtinsForSf['sync-switchframe-config'].check(
+        { configPath: bomSfPath, patch: { loadout: { source: { mode: 'git-main', repo: 'https://example.invalid/op/k', branch: 'main', file: 'config/aperture/loadout.json' } } } },
+        { machineId: 'box-z' },
+      ).satisfied,
+      true,
+    );
+
+    // 9. Verify ensure-system-sshd uses Microsoft GitHub Win32-OpenSSH (zero Add-WindowsCapability).
     const maintSource = readFileSync(join(REPO_ROOT, 'modules', 'gantry', 'maintenance.mjs'), 'utf8');
     assert.ok(!maintSource.includes('Add-WindowsCapability'), 'ensure-system-sshd must use GitHub Win32-OpenSSH instead of Add-WindowsCapability');
     assert.ok(maintSource.includes('PowerShell/Win32-OpenSSH'), 'ensure-system-sshd must reference PowerShell/Win32-OpenSSH');
