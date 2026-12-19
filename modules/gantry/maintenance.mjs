@@ -95,6 +95,30 @@ export function defaultMaintenanceConfigPath({ homeDir = homedir() } = {}) {
   return join(homeDir, '.aperture', 'maintenance.json');
 }
 
+function listChildDirs(parentDir) {
+  if (!existsSync(parentDir)) return [];
+  const out = [];
+  for (const name of readdirSync(parentDir)) {
+    try {
+      const st = lstatSync(join(parentDir, name));
+      if (st.isDirectory() && !st.isSymbolicLink()) out.push(name);
+    } catch { /* Skip inaccessible entries. */ }
+  }
+  return out;
+}
+
+function listChildFiles(parentDir) {
+  if (!existsSync(parentDir)) return [];
+  const out = [];
+  for (const name of readdirSync(parentDir)) {
+    try {
+      const st = lstatSync(join(parentDir, name));
+      if (st.isFile() && !st.isSymbolicLink()) out.push(name);
+    } catch { /* Skip inaccessible entries. */ }
+  }
+  return out;
+}
+
 // Auto-discovers the operator's trusted sync root (`<OneDrive>/Apps/Aperture` on Windows by default)
 // without spawning subprocesses, working cleanly even inside Switchframe's minimal job environment.
 export function resolveSyncRoot({
@@ -129,15 +153,17 @@ export function resolveSyncRoot({
   }
   if (platform === 'win32' && existsSync(homeDir)) {
     try {
-      const entries = readdirSync(homeDir, { withFileTypes: true })
-        .filter(d => d.isDirectory() && (/^OneDrive\s+-/iu.test(d.name) || /^OneDrive$/iu.test(d.name)))
+      // Use lstatSync via listChildDirs because Windows OneDrive Cloud Files reparse points
+      // report Dirent.isDirectory() === false in readdirSync({ withFileTypes: true }).
+      const entries = listChildDirs(homeDir)
+        .filter(name => /^OneDrive\s+-/iu.test(name) || /^OneDrive$/iu.test(name))
         .sort((a, b) => {
-          const aBiz = /^OneDrive\s+-/iu.test(a.name) ? 0 : 1;
-          const bBiz = /^OneDrive\s+-/iu.test(b.name) ? 0 : 1;
-          return aBiz - bBiz || a.name.localeCompare(b.name);
+          const aBiz = /^OneDrive\s+-/iu.test(a) ? 0 : 1;
+          const bBiz = /^OneDrive\s+-/iu.test(b) ? 0 : 1;
+          return aBiz - bBiz || a.localeCompare(b);
         });
-      for (const e of entries) {
-        const p = join(homeDir, e.name);
+      for (const name of entries) {
+        const p = join(homeDir, name);
         if (!candidates.includes(p)) candidates.push(p);
       }
     } catch { /* Ignore unreadable home directory. */ }
@@ -145,10 +171,8 @@ export function resolveSyncRoot({
     const cloudStorage = join(homeDir, 'Library', 'CloudStorage');
     if (existsSync(cloudStorage)) {
       try {
-        for (const e of readdirSync(cloudStorage, { withFileTypes: true })) {
-          if (e.isDirectory() && /^OneDrive/iu.test(e.name)) {
-            candidates.push(join(cloudStorage, e.name));
-          }
+        for (const name of listChildDirs(cloudStorage)) {
+          if (/^OneDrive/iu.test(name)) candidates.push(join(cloudStorage, name));
         }
       } catch {}
     }
@@ -371,9 +395,9 @@ export function enqueueMaintenanceTask({
 function readQueueDir(dir, defaultTarget) {
   if (!existsSync(dir)) return [];
   const tasks = [];
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
-    const full = join(dir, entry.name);
+  for (const name of listChildFiles(dir)) {
+    if (!name.endsWith('.json')) continue;
+    const full = join(dir, name);
     const raw = readVersionedState(full, { label: full });
     const task = validateMaintenanceTask(raw, { defaultTarget, label: full });
     tasks.push({ task, filePath: full, taskSha256: computeTaskFingerprint(task) });
@@ -385,9 +409,9 @@ export function loadMachineReceipts(syncRoot, machineId) {
   const receiptsDir = join(resolve(syncRoot), 'receipts', assertValidMachineId(machineId));
   const map = new Map();
   if (!existsSync(receiptsDir)) return map;
-  for (const entry of readdirSync(receiptsDir, { withFileTypes: true })) {
-    if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
-    const full = join(receiptsDir, entry.name);
+  for (const name of listChildFiles(receiptsDir)) {
+    if (!name.endsWith('.json')) continue;
+    const full = join(receiptsDir, name);
     try {
       const rec = readVersionedState(full, { label: full });
       if (typeof rec.taskId === 'string') map.set(rec.taskId, rec);
@@ -1565,15 +1589,11 @@ export function readFleetMaintenanceStatus({ syncRoot, machineId = null } = {}) 
   if (machineId) {
     machineSet.add(assertValidMachineId(machineId));
   } else {
-    if (existsSync(stateDir)) {
-      for (const e of readdirSync(stateDir, { withFileTypes: true })) {
-        if (e.isDirectory() && SAFE_ID_RE.test(e.name)) machineSet.add(e.name);
-      }
+    for (const name of listChildDirs(stateDir)) {
+      if (SAFE_ID_RE.test(name)) machineSet.add(name);
     }
-    if (existsSync(queuesDir)) {
-      for (const e of readdirSync(queuesDir, { withFileTypes: true })) {
-        if (e.isDirectory() && e.name !== '_all' && SAFE_ID_RE.test(e.name)) machineSet.add(e.name);
-      }
+    for (const name of listChildDirs(queuesDir)) {
+      if (name !== '_all' && SAFE_ID_RE.test(name)) machineSet.add(name);
     }
   }
   const machines = {};
