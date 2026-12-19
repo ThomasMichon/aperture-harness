@@ -593,7 +593,10 @@ export function defaultSwitchframeConfigPath() {
   if (process.platform === 'win32') {
     return join(process.env.LOCALAPPDATA || homedir(), '.aperture', 'switchframe', 'config.json');
   }
-  return join(homedir(), '.local', 'share', 'aperture', 'switchframe', 'config.json');
+  const primary = join(homedir(), '.aperture', 'switchframe', 'config.json');
+  if (existsSync(primary)) return primary;
+  const legacy = join(homedir(), '.local', 'share', 'aperture', 'switchframe', 'config.json');
+  return existsSync(legacy) ? legacy : primary;
 }
 
 // Opportunistically discovers companion suite overlays (`gantry-drivers.json`, with legacy
