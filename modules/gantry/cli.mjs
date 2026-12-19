@@ -11,6 +11,7 @@ import {
 } from './fleet.mjs';
 import {
   enqueueMaintenanceTask, planMachineMaintenance, readFleetMaintenanceStatus,
+  reconcileFleetIntentQueues, reconcileFleetSshConfigs, resolveFleetIntent,
   resolveLocalMachineId, resolveSyncRoot, runElevatedBatchWorkerFromFile, runMachineMaintenance,
 } from './maintenance.mjs';
 
@@ -255,10 +256,46 @@ export async function main(argv) {
       return;
     }
 
+    const fleetSpecPath = typeof flags['fleet-spec'] === 'string' ? resolve(flags['fleet-spec']) : null;
+
+    if (sub === 'sync-fleet') {
+      const discovery = resolveFleetIntent({ explicitSpecPath: fleetSpecPath });
+      if (!discovery.found) {
+        throw new Error('No declarative fleet.json found in --fleet-spec, ~/.aperture/maintenance.json, or Switchframe loadout source');
+      }
+      const dryRun = Boolean(flags['dry-run']);
+      const queues = reconcileFleetIntentQueues({
+        syncRoot,
+        machineId,
+        fleets: discovery.fleets,
+        targetAllMachines: Boolean(flags['all-machines']),
+        dryRun,
+      });
+      const sshConfigs = reconcileFleetSshConfigs({
+        syncRoot,
+        fleets: discovery.fleets,
+        dryRun,
+      });
+      const ok = sshConfigs.every(c => c.ok);
+      console.log(JSON.stringify({
+        event: dryRun ? 'sync-fleet-dry-run' : 'sync-fleet-complete',
+        ok,
+        machineId,
+        syncRoot,
+        source: discovery.source,
+        specPath: discovery.specPath,
+        queues,
+        sshConfigs,
+      }, null, 2));
+      if (!ok) process.exitCode = 1;
+      return;
+    }
+
     if (sub === 'plan' || flags['dry-run']) {
       const plan = runMachineMaintenance({
         syncRoot,
         machineId,
+        fleetSpecPath,
         dryRun: true,
       });
       console.log(JSON.stringify(plan, null, 2));
@@ -268,7 +305,7 @@ export async function main(argv) {
     if (!flags['auto-non-admin']) {
       // Print the exact reviewable plan to stderr before running or prompting elevation
       // so the operator always sees every pending task/script/gate before approving UAC/sudo.
-      const preview = runMachineMaintenance({ syncRoot, machineId, dryRun: true });
+      const preview = runMachineMaintenance({ syncRoot, machineId, fleetSpecPath, dryRun: true });
       if (preview.event === 'dry-run' && (preview.pendingNonAdmin.length > 0 || preview.pendingElevated.length > 0 || preview.switchframeGates.length > 0 || preview.blocked.length > 0)) {
         const lines = [`[gantry maintain] Plan for "${machineId}" (${preview.syncRoot}):`];
         for (const t of preview.pendingNonAdmin) lines.push(`  [user]     ${t.taskId} (rev ${t.revision}): ${t.title}`);
@@ -287,6 +324,7 @@ export async function main(argv) {
     const res = runMachineMaintenance({
       syncRoot,
       machineId,
+      fleetSpecPath,
       autoNonAdmin: Boolean(flags['auto-non-admin']),
       dryRun: false,
     });

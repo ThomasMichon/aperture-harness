@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync,
 } from 'node:fs';
@@ -759,6 +760,9 @@ export function emitSshConfigFragments({
   const written = [];
   const pruned = [];
   let includeAdded = false;
+  const mainCfg = join(resolvedSshDir, 'config');
+  const existingMain = existsSync(mainCfg) ? readFileSync(mainCfg, 'utf8') : '';
+  let includeMissing = Boolean(ensureInclude && !hasTopLevelApertureInclude(existingMain));
 
   if (apply) {
     if (!plan.ok) {
@@ -787,15 +791,12 @@ export function emitSshConfigFragments({
         } catch { /* Leave untouched if unreadable. */ }
       }
     }
-    if (ensureInclude) {
-      const mainCfg = join(resolvedSshDir, 'config');
+    if (ensureInclude && includeMissing) {
       // Scoped Include pulls ONLY Aperture-managed fragments without reordering unrelated config.d files.
       const includeLine = 'Include ~/.ssh/config.d/60-aperture-gw-*.conf';
-      const existing = existsSync(mainCfg) ? readFileSync(mainCfg, 'utf8') : '';
-      if (!hasTopLevelApertureInclude(existing)) {
-        atomicWriteText(mainCfg, `${includeLine}\n\n${existing}`);
-        includeAdded = true;
-      }
+      atomicWriteText(mainCfg, `${includeLine}\n\n${existingMain}`);
+      includeAdded = true;
+      includeMissing = false;
     }
   }
 
@@ -808,10 +809,14 @@ export function emitSshConfigFragments({
     conflicts: plan.conflicts,
     warnings: plan.warnings,
     resolutions: plan.resolutions,
-    plannedFiles: Object.fromEntries(Object.entries(plannedFiles).map(([ns, f]) => [ns, { path: f.path, hostBlocks: f.hostBlocks }])),
+    plannedFiles: Object.fromEntries(Object.entries(plannedFiles).map(([ns, f]) => [
+      ns,
+      { path: f.path, hostBlocks: f.hostBlocks, contentSha256: createHash('sha256').update(f.content).digest('hex') },
+    ])),
     written,
     pruned,
     includeAdded,
+    includeMissing,
     externalAliasCount: externalAliases.size,
   };
 }
