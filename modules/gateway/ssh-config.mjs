@@ -760,6 +760,9 @@ export function emitSshConfigFragments({
   const written = [];
   const pruned = [];
   let includeAdded = false;
+  const mainCfg = join(resolvedSshDir, 'config');
+  const existingMain = existsSync(mainCfg) ? readFileSync(mainCfg, 'utf8') : '';
+  let includeMissing = Boolean(ensureInclude && !hasTopLevelApertureInclude(existingMain));
 
   if (apply) {
     if (!plan.ok) {
@@ -788,15 +791,12 @@ export function emitSshConfigFragments({
         } catch { /* Leave untouched if unreadable. */ }
       }
     }
-    if (ensureInclude) {
-      const mainCfg = join(resolvedSshDir, 'config');
+    if (ensureInclude && includeMissing) {
       // Scoped Include pulls ONLY Aperture-managed fragments without reordering unrelated config.d files.
       const includeLine = 'Include ~/.ssh/config.d/60-aperture-gw-*.conf';
-      const existing = existsSync(mainCfg) ? readFileSync(mainCfg, 'utf8') : '';
-      if (!hasTopLevelApertureInclude(existing)) {
-        atomicWriteText(mainCfg, `${includeLine}\n\n${existing}`);
-        includeAdded = true;
-      }
+      atomicWriteText(mainCfg, `${includeLine}\n\n${existingMain}`);
+      includeAdded = true;
+      includeMissing = false;
     }
   }
 
@@ -816,6 +816,7 @@ export function emitSshConfigFragments({
     written,
     pruned,
     includeAdded,
+    includeMissing,
     externalAliasCount: externalAliases.size,
   };
 }

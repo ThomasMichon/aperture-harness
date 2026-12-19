@@ -9,7 +9,7 @@ import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 
 import { fileURLToPath } from 'node:url';
 import { buildCleanEnv, findOciExecutable } from '../containers/manager.mjs';
 import {
-  defaultAdminKeyDir, initAdminKeyDirect, isWindowsAdmin, win32QuoteArg,
+  defaultAdminKeyDir, defaultGrantCacheDir, initAdminKeyDirect, isWindowsAdmin, win32QuoteArg,
 } from '../gateway/admin-broker.mjs';
 import { emitSshConfigFragments } from '../gateway/ssh-config.mjs';
 import {
@@ -632,6 +632,44 @@ export function reconcileSshdConfigLoopback(rawText, { listenAddress = '127.0.0.
   return { changed: !alreadyExact, content, listenAddress: addr, port: p };
 }
 
+export function reconcileManagedAuthorizedKeys(existingText, keys, { mode = 'merge', sectionId = null } = {}) {
+  const uniqueKeys = [...new Set(keys)];
+  const rawLines = existingText ? existingText.split(/\r?\n/u).map(l => l.trim()).filter(Boolean) : [];
+  if (mode === 'exact') {
+    const nextText = `${uniqueKeys.join('\n')}\n`;
+    const changed = rawLines.length !== uniqueKeys.length || rawLines.some((l, i) => l !== uniqueKeys[i]);
+    return { changed, content: nextText, count: uniqueKeys.length };
+  }
+  if (mode === 'managed-section' && sectionId) {
+    const startMarker = `# aperture-managed:${sectionId}:start`;
+    const endMarker = `# aperture-managed:${sectionId}:end`;
+    const outside = [];
+    let inSection = false;
+    let foundSection = false;
+    const prevSectionKeys = [];
+    for (const line of rawLines) {
+      if (line === startMarker) { inSection = true; foundSection = true; continue; }
+      if (line === endMarker) { inSection = false; continue; }
+      if (inSection) prevSectionKeys.push(line);
+      else outside.push(line);
+    }
+    const desiredSet = new Set(uniqueKeys);
+    // Keep unrelated operator keys outside the managed section, removing duplicates now owned by the section.
+    const preservedOutside = outside.filter(l => !desiredSet.has(l));
+    const managedBlock = [startMarker, ...uniqueKeys, endMarker];
+    const finalLines = [...preservedOutside, ...managedBlock];
+    const changed = !foundSection
+      || prevSectionKeys.length !== uniqueKeys.length
+      || prevSectionKeys.some((k, i) => k !== uniqueKeys[i])
+      || preservedOutside.length !== outside.length;
+    return { changed, content: `${finalLines.join('\n')}\n`, count: uniqueKeys.length };
+  }
+  const existingSet = new Set(rawLines);
+  const finalLines = [...rawLines, ...uniqueKeys.filter(k => !existingSet.has(k))];
+  const changed = finalLines.length !== rawLines.length;
+  return { changed, content: `${finalLines.join('\n')}\n`, count: finalLines.length };
+}
+
 // Built-in declarative maintenance handlers (idempotent check + apply).
 export function createBuiltinMaintenanceHandlers() {
   return {
@@ -723,7 +761,7 @@ export function createBuiltinMaintenanceHandlers() {
             }
             if (-not $installed) {
               [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-              $archPat = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { '^OpenSSH-ARM64-v.*\\.msi$' } else { '^OpenSSH-Win64-v.*\\.msi$' }
+              $archPat = ${process.arch === 'arm64' ? "'^OpenSSH-ARM64-v.*\\\\.msi$'" : "'^OpenSSH-Win64-v.*\\\\.msi$'"}
               $rels = @(Invoke-RestMethod -Uri 'https://api.github.com/repos/PowerShell/Win32-OpenSSH/releases?per_page=10' -Headers @{ 'User-Agent' = 'aperture-harness' } -TimeoutSec 30)
               $asset = $null
               foreach ($rel in $rels) {
@@ -734,7 +772,8 @@ export function createBuiltinMaintenanceHandlers() {
               $msiPath = Join-Path $env:TEMP ("win32-openssh-" + [Guid]::NewGuid().ToString('N') + ".msi")
               try {
                 Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $msiPath -UseBasicParsing -TimeoutSec 120
-                $p = Start-Process -FilePath (Join-Path $env:SYSTEMROOT 'System32\\msiexec.exe') -ArgumentList @('/i', $msiPath, '/qn', '/norestart', 'ADDLOCAL=Client,Server') -Wait -PassThru -WindowStyle Hidden
+                $msiQuoted = '"' + $msiPath + '"'
+                $p = Start-Process -FilePath (Join-Path $env:SYSTEMROOT 'System32\\msiexec.exe') -ArgumentList @('/i', $msiQuoted, '/qn', '/norestart', 'ADDLOCAL=Client,Server') -Wait -PassThru -WindowStyle Hidden
                 if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) {
                   throw "Win32-OpenSSH MSI install failed (exit $($p.ExitCode))"
                 }
@@ -825,7 +864,8 @@ export function createBuiltinMaintenanceHandlers() {
       elevated: true,
       check(params, ctx) {
         const keys = validatePublicKeysList(params.publicKeys);
-        const mode = params.mode === 'exact' ? 'exact' : 'merge';
+        const mode = params.mode === 'exact' ? 'exact' : (params.mode === 'managed-section' ? 'managed-section' : 'merge');
+        const sectionId = typeof params.sectionId === 'string' && SAFE_ID_RE.test(params.sectionId) ? params.sectionId : null;
         const targetFile = params.targetPath
           ? resolve(params.targetPath)
           : (ctx.platform === 'win32'
@@ -834,9 +874,9 @@ export function createBuiltinMaintenanceHandlers() {
         if (!existsSync(targetFile)) {
           return { satisfied: false, detail: `Missing ${targetFile}` };
         }
-        let existing;
+        let rawText;
         try {
-          existing = readFileSync(targetFile, 'utf8').split(/\r?\n/u).map(l => l.trim()).filter(Boolean);
+          rawText = readFileSync(targetFile, 'utf8');
         } catch {
           // On Windows, standard users intentionally cannot read Administrators-only administrators_authorized_keys!
           return { satisfied: false, detail: `Requires elevation to inspect and reconcile ${targetFile}` };
@@ -852,19 +892,16 @@ export function createBuiltinMaintenanceHandlers() {
             return { satisfied: false, detail: `ACL/owner mismatch on ${targetFile} (${aclCheck.stdout || aclCheck.stderr})` };
           }
         }
-        const existingSet = new Set(existing);
-        const missing = keys.filter(k => !existingSet.has(k));
-        if (missing.length > 0) {
-          return { satisfied: false, detail: `${missing.length} public key(s) missing from ${targetFile}` };
+        const rec = reconcileManagedAuthorizedKeys(rawText, keys, { mode, sectionId });
+        if (rec.changed) {
+          return { satisfied: false, detail: `${targetFile} requires authorized-keys reconciliation (${mode})` };
         }
-        if (mode === 'exact' && existing.length !== keys.length) {
-          return { satisfied: false, detail: `${targetFile} has ${existing.length} keys (exact mode expects ${keys.length})` };
-        }
-        return { satisfied: true, detail: `All ${keys.length} admin SSH public key(s) present in ${targetFile} with verified ACL` };
+        return { satisfied: true, detail: `All ${keys.length} admin SSH public key(s) reconciled in ${targetFile} with verified ACL` };
       },
       apply(params, ctx) {
         const keys = validatePublicKeysList(params.publicKeys);
-        const mode = params.mode === 'exact' ? 'exact' : 'merge';
+        const mode = params.mode === 'exact' ? 'exact' : (params.mode === 'managed-section' ? 'managed-section' : 'merge');
+        const sectionId = typeof params.sectionId === 'string' && SAFE_ID_RE.test(params.sectionId) ? params.sectionId : null;
         const targetFile = params.targetPath
           ? resolve(params.targetPath)
           : (ctx.platform === 'win32'
@@ -872,16 +909,12 @@ export function createBuiltinMaintenanceHandlers() {
               : '/root/.ssh/authorized_keys');
         mkdirSync(dirname(targetFile), { recursive: true });
         assertNotSymlink(targetFile);
-        const existing = existsSync(targetFile)
-          ? readFileSync(targetFile, 'utf8').split(/\r?\n/u).map(l => l.trim()).filter(Boolean)
-          : [];
-        const finalKeys = mode === 'exact'
-          ? [...new Set(keys)]
-          : [...new Set([...existing, ...keys])];
+        const existingText = existsSync(targetFile) ? readFileSync(targetFile, 'utf8') : '';
+        const rec = reconcileManagedAuthorizedKeys(existingText, keys, { mode, sectionId });
         // Write to a fresh temp file, lock owner + exact DACL before moving into place (zero stale ACEs).
         const tmpFile = `${targetFile}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`;
         try {
-          writeFileSync(tmpFile, `${finalKeys.join('\n')}\n`, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+          writeFileSync(tmpFile, rec.content, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
           if (ctx.platform === 'win32') {
             const own = spawnSync('icacls.exe', [tmpFile, '/setowner', '*S-1-5-32-544'], {
               env: buildCleanEnv(), windowsHide: true, shell: false, encoding: 'utf8', timeout: 15_000,
@@ -903,7 +936,7 @@ export function createBuiltinMaintenanceHandlers() {
           try { rmSync(tmpFile, { force: true }); } catch {}
           throw err;
         }
-        return { detail: `Synced ${finalKeys.length} key(s) into ${targetFile} with Administrators/SYSTEM-only ACL` };
+        return { detail: `Synced ${rec.count} key(s) into ${targetFile} (${mode}) with Administrators/SYSTEM-only ACL` };
       },
     },
 
@@ -1026,6 +1059,9 @@ export function createBuiltinMaintenanceHandlers() {
         const targetConf = res.plannedFiles?.[ns]?.path;
         if (!targetConf || !existsSync(targetConf)) {
           return { satisfied: false, detail: `SSH config fragment not yet written (${targetConf || ns})` };
+        }
+        if (res.includeMissing) {
+          return { satisfied: false, detail: `SSH config ~/.ssh/config is missing Aperture Include directive for ${targetConf}` };
         }
         if (res.plannedFiles?.[ns]?.contentSha256 && sha256Hex(readFileSync(targetConf, 'utf8')) === res.plannedFiles[ns].contentSha256) {
           return { satisfied: true, detail: `SSH config fragment ${targetConf} already up to date` };
@@ -1237,6 +1273,7 @@ export function planMachineMaintenance({
   syncRoot,
   machineId,
   platform = process.platform,
+  queueOverlay = null,
   handlerRegistry = null,
   switchframeGatesFn = null,
   connectorConfigPath = null,
@@ -1264,12 +1301,21 @@ export function planMachineMaintenance({
   const handlers = handlerRegistry || createBuiltinMaintenanceHandlers();
   const receipts = loadMachineReceipts(root, validMachine);
 
-  // Merge `_all` broadcast queue and `<machineId>` queue (machine-specific wins on identical taskId).
+  // Merge `_all` broadcast queue and `<machineId>` queue (machine-specific wins on identical taskId),
+  // applying any in-memory dry-run overlay (proposed additions/updates and retirements).
   const allItems = readQueueDir(join(root, 'queues', '_all'), '_all');
   const hostItems = readQueueDir(join(root, 'queues', validMachine), validMachine);
   const mergedMap = new Map();
   for (const it of allItems) mergedMap.set(it.task.taskId, it);
   for (const it of hostItems) mergedMap.set(it.task.taskId, it);
+  if (queueOverlay) {
+    if (Array.isArray(queueOverlay.removeTaskIds)) {
+      for (const id of queueOverlay.removeTaskIds) mergedMap.delete(id);
+    }
+    if (Array.isArray(queueOverlay.addOrReplace)) {
+      for (const it of queueOverlay.addOrReplace) mergedMap.set(it.task.taskId, it);
+    }
+  }
   const ordered = topologicalOrderTasks([...mergedMap.values()]);
 
   const ctx = {
@@ -1860,10 +1906,12 @@ export function resolveFleetIntent({
         ? src.fleetFile.trim().replaceAll('\\', '/').replace(/^\/+/u, '')
         : defaultFleetRelPathFromLoadoutFile(src.file);
 
-      // Local-path loadout source (direct filesystem knowledge repo).
-      const localDir = typeof src.path === 'string' && src.path.trim()
-        ? src.path.trim()
-        : (src.mode === 'local-path' && typeof src.repo === 'string' && existsSync(src.repo) ? src.repo : null);
+      // Local-folder / local-path loadout source (Switchframe uses `folder`; also accept `path`).
+      const localDir = typeof src.folder === 'string' && src.folder.trim()
+        ? src.folder.trim()
+        : (typeof src.path === 'string' && src.path.trim()
+            ? src.path.trim()
+            : ((src.mode === 'local-folder' || src.mode === 'local-path') && typeof src.repo === 'string' && existsSync(src.repo) ? src.repo : null));
       if (localDir && existsSync(localDir)) {
         const candidate = resolveContainedPath(localDir, fleetRel);
         if (existsSync(candidate)) {
@@ -1958,7 +2006,8 @@ export function deriveFleetMaintenanceTasks(fleet, { machineId = null, targetAll
         dependsOn: keysDeps,
         title: `Sync ${fleet.authorizedPublicKeys.length} fleet SSH public key(s) into admin authorized_keys`,
         params: {
-          mode: 'merge',
+          mode: 'managed-section',
+          sectionId: `fleet-${ns}`,
           publicKeys: fleet.authorizedPublicKeys,
         },
       });
@@ -1981,16 +2030,24 @@ export function deriveFleetMaintenanceTasks(fleet, { machineId = null, targetAll
   return out;
 }
 
-function canonicalDerivedSpec(t) {
-  return JSON.stringify({
-    kind: 'declarative',
-    handler: t.handler,
-    elevated: Boolean(t.elevated),
-    disruptive: Boolean(t.disruptive),
-    platforms: Array.isArray(t.platforms) ? [...t.platforms].sort() : null,
-    dependsOn: Array.isArray(t.dependsOn) ? [...t.dependsOn].sort() : [],
-    params: t.params ?? {},
-  });
+function sameSortedStrings(a, b) {
+  const sa = Array.isArray(a) ? [...a].map(String).sort() : null;
+  const sb = Array.isArray(b) ? [...b].map(String).sort() : null;
+  if (sa === null && sb === null) return true;
+  if (sa === null || sb === null || sa.length !== sb.length) return false;
+  return sa.every((v, i) => v === sb[i]);
+}
+
+// Compares understood desired fields against an existing task while tolerating unknown N+1 fields
+// inside `existing` and `existing.params` so compatible cross-release records never spin revisions.
+function derivedTaskMatchesExisting(existing, desired) {
+  if (!existing || existing.kind !== 'declarative') return false;
+  if (existing.handler !== desired.handler) return false;
+  if (Boolean(existing.elevated) !== Boolean(desired.elevated)) return false;
+  if (Boolean(existing.disruptive) !== Boolean(desired.disruptive)) return false;
+  if (!sameSortedStrings(existing.platforms ?? null, desired.platforms ?? null)) return false;
+  if (!sameSortedStrings(existing.dependsOn ?? [], desired.dependsOn ?? [])) return false;
+  return shallowSubsetMatches(existing.params ?? {}, desired.params ?? {});
 }
 
 export function reconcileFleetIntentQueues({
@@ -2001,13 +2058,16 @@ export function reconcileFleetIntentQueues({
   dryRun = false,
 } = {}) {
   if (!syncRoot || !Array.isArray(fleets) || fleets.length === 0) {
-    return { created: [], updated: [], unchanged: [], migratedReceipts: [] };
+    return { created: [], updated: [], unchanged: [], retired: [], migratedReceipts: [], queueOverlay: { addOrReplace: [], removeTaskIds: [] } };
   }
   const root = resolve(syncRoot);
   const created = [];
   const updated = [];
   const unchanged = [];
+  const retired = [];
   const migratedReceipts = [];
+  const overlayAdd = [];
+  const overlayRemove = [];
 
   // Index any completed `_all` tasks on this machine so migrating from earlier ad-hoc
   // broadcast tasks with identical handler+params avoids redundant UAC prompts!
@@ -2023,7 +2083,7 @@ export function reconcileFleetIntentQueues({
         && rec.revision === item.task.revision
         && rec.taskSha256 === item.taskSha256
         && item.task.kind === 'declarative'
-        // Never carry over inbox ensure-system-sshd receipts blindly; let check() verify GitHub Win32-OpenSSH!
+        // Never carry over inbox ensure-system-sshd or merge-only keys blindly; let managed-section reconcile!
         && item.task.handler !== 'ensure-system-sshd'
       ) {
         const sig = JSON.stringify({ handler: item.task.handler, params: item.task.params ?? {} });
@@ -2032,20 +2092,51 @@ export function reconcileFleetIntentQueues({
     }
   }
 
+  const desiredByTarget = new Map();
+  const managedPrefixes = new Set(fleets.map(f => `fleet-${f.namespace}-`));
+  const targetsToAudit = new Set();
+  if (machineId) targetsToAudit.add(machineId);
+
   for (const fleet of fleets) {
+    if (targetAllMachines) {
+      for (const mId of Object.keys(fleet.machines)) targetsToAudit.add(mId);
+    }
     const desiredList = deriveFleetMaintenanceTasks(fleet, { machineId, targetAllMachines });
     for (const desired of desiredList) {
+      targetsToAudit.add(desired.target);
+      if (!desiredByTarget.has(desired.target)) desiredByTarget.set(desired.target, new Set());
+      desiredByTarget.get(desired.target).add(desired.taskId);
+
       const qPath = join(root, 'queues', desired.target, `${desired.taskId}.json`);
       let existing = null;
       if (existsSync(qPath)) {
         existing = readVersionedState(qPath, { label: qPath });
       }
-      if (existing && canonicalDerivedSpec(existing) === canonicalDerivedSpec(desired)) {
+      if (existing && derivedTaskMatchesExisting(existing, desired)) {
         unchanged.push({ target: desired.target, taskId: desired.taskId, revision: existing.revision });
         continue;
       }
       const nextRev = existing ? Number(existing.revision || 1) + 1 : 1;
       if (dryRun) {
+        const previewTask = validateMaintenanceTask({
+          ...(existing || {}),
+          schemaVersion: MAINTENANCE_SCHEMA_VERSION,
+          taskId: desired.taskId,
+          revision: nextRev,
+          target: desired.target,
+          kind: 'declarative',
+          handler: desired.handler,
+          params: existing?.params ? { ...existing.params, ...desired.params } : desired.params,
+          title: desired.title,
+          elevated: desired.elevated,
+          disruptive: desired.disruptive,
+          platforms: desired.platforms,
+          dependsOn: desired.dependsOn,
+          derivedBy: 'fleet-intent',
+        }, { defaultTarget: desired.target });
+        if (desired.target === machineId) {
+          overlayAdd.push({ task: previewTask, filePath: qPath, taskSha256: computeTaskFingerprint(previewTask) });
+        }
         (existing ? updated : created).push({ target: desired.target, taskId: desired.taskId, revision: nextRev });
         continue;
       }
@@ -2090,11 +2181,37 @@ export function reconcileFleetIntentQueues({
     }
   }
 
-  return { created, updated, unchanged, migratedReceipts };
+  // Retire stale fleet-derived tasks (`fleet-<ns>-*`) for audited targets when a host is removed
+  // from fleet.json or no longer requests the `admin` role, preserving unrelated queued work.
+  for (const tgt of targetsToAudit) {
+    const qDir = join(root, 'queues', tgt);
+    if (!existsSync(qDir)) continue;
+    const keepIds = desiredByTarget.get(tgt) || new Set();
+    for (const item of readQueueDir(qDir, tgt)) {
+      const id = item.task.taskId;
+      const isOwnedDerived = [...managedPrefixes].some(p => id.startsWith(p));
+      if (!isOwnedDerived || keepIds.has(id)) continue;
+      if (dryRun) {
+        if (tgt === machineId) overlayRemove.push(id);
+      } else {
+        rmSync(item.filePath, { force: true });
+      }
+      retired.push({ target: tgt, taskId: id });
+    }
+  }
+
+  return {
+    created,
+    updated,
+    unchanged,
+    retired,
+    migratedReceipts,
+    queueOverlay: { addOrReplace: overlayAdd, removeTaskIds: overlayRemove },
+  };
 }
 
-// Determines from synced per-machine receipts whether `<machineId>` has converged its
-// admin-SSH prerequisites so peer machines can automatically emit its `.admin` SSH profile.
+// Determines from synced per-machine receipts whether `<machineId>` has converged ALL currently
+// desired admin-SSH prerequisites so peer machines can automatically emit its `.admin` SSH profile.
 export function isMachineAdminReadyFromReceipts(syncRoot, machineId, fleet) {
   if (!syncRoot || !existsSync(syncRoot)) return false;
   const root = resolve(syncRoot);
@@ -2103,57 +2220,53 @@ export function isMachineAdminReadyFromReceipts(syncRoot, machineId, fleet) {
   const receipts = loadMachineReceipts(root, machineId);
   if (receipts.size === 0) return false;
 
-  const ns = fleet.namespace;
-  const portTaskId = `fleet-${ns}-03-enable-connector-admin-port`;
-  const portQueuePath = join(root, 'queues', machineId, `${portTaskId}.json`);
-  if (existsSync(portQueuePath)) {
-    try {
-      const qTask = validateMaintenanceTask(readVersionedState(portQueuePath, { label: portQueuePath }), { defaultTarget: machineId });
-      const rec = receipts.get(portTaskId);
-      if (rec && (rec.status === 'applied' || rec.status === 'already-satisfied') && rec.taskSha256 === computeTaskFingerprint(qTask)) {
-        return true;
-      }
-    } catch { /* Fall through to handler-level receipt inspection. */ }
-  }
+  const desiredTasks = deriveFleetMaintenanceTasks(fleet, { machineId });
+  if (desiredTasks.length === 0) return false;
 
-  // Fallback for rolling upgrades / broadcast-queued tasks: require passing receipts for
-  // all required admin prerequisite handlers with zero failed receipts on those handlers.
-  const allItems = readQueueDir(join(root, 'queues', '_all'), '_all');
   const hostItems = readQueueDir(join(root, 'queues', machineId), machineId);
-  const byId = new Map();
-  for (const it of [...allItems, ...hostItems]) byId.set(it.task.taskId, it);
+  const hostById = new Map(hostItems.map(it => [it.task.taskId, it]));
+  const broadcastItems = readQueueDir(join(root, 'queues', '_all'), '_all');
 
-  const isWin = !spec.platforms || spec.platforms.includes('win32');
-  const passedHandlers = new Set();
-  const failedHandlers = new Set();
-
-  for (const [taskId, rec] of receipts.entries()) {
-    const item = byId.get(taskId);
-    const handler = item?.task?.handler
-      || (taskId.includes('ensure-system-sshd') ? 'ensure-system-sshd'
-          : (taskId.includes('sync-admin-authorized-keys') ? 'sync-admin-authorized-keys'
-              : (taskId.includes('enable-connector-admin-port') ? 'reconcile-gateway-connector' : null)));
-    if (!handler) continue;
-    if (rec.status === 'applied' || rec.status === 'already-satisfied') {
-      if (handler !== 'reconcile-gateway-connector' || !item || item.task.params?.patch?.ssh?.adminPort !== undefined) {
-        passedHandlers.add(handler);
+  for (const desired of desiredTasks) {
+    let satisfied = false;
+    const hostItem = hostById.get(desired.taskId);
+    if (hostItem && derivedTaskMatchesExisting(hostItem.task, desired)) {
+      const rec = receipts.get(desired.taskId);
+      if (
+        rec
+        && (rec.status === 'applied' || rec.status === 'already-satisfied')
+        && rec.revision === hostItem.task.revision
+        && rec.taskSha256 === hostItem.taskSha256
+      ) {
+        satisfied = true;
       }
-    } else if (rec.status === 'failed') {
-      failedHandlers.add(handler);
     }
+    if (!satisfied) {
+      // Accept an active broadcast `_all` receipt ONLY when handler, desired params, revision,
+      // and taskSha256 all match the current desired prerequisite (allowing merge-mode keys with identical publicKeys during rolling upgrade).
+      for (const bItem of broadcastItems) {
+        if (bItem.task.kind !== 'declarative' || bItem.task.handler !== desired.handler) continue;
+        const bRec = receipts.get(bItem.task.taskId);
+        if (
+          !bRec
+          || (bRec.status !== 'applied' && bRec.status !== 'already-satisfied')
+          || bRec.revision !== bItem.task.revision
+          || bRec.taskSha256 !== bItem.taskSha256
+        ) {
+          continue;
+        }
+        const paramsOk = desired.handler === 'sync-admin-authorized-keys'
+          ? sameSortedStrings(bItem.task.params?.publicKeys, desired.params?.publicKeys)
+          : shallowSubsetMatches(bItem.task.params ?? {}, desired.params ?? {});
+        if (paramsOk) {
+          satisfied = true;
+          break;
+        }
+      }
+    }
+    if (!satisfied) return false;
   }
-
-  const required = isWin
-    ? ['ensure-system-sshd', 'sync-admin-authorized-keys', 'reconcile-gateway-connector']
-    : ['sync-admin-authorized-keys', 'reconcile-gateway-connector'];
-  return required.every(h => passedHandlers.has(h) && !failedHandlers.has(h));
-}
-
-export function defaultGrantCacheDir({ localAppData = process.env.LOCALAPPDATA, homeDir = homedir(), platform = process.platform } = {}) {
-  if (platform === 'win32') {
-    return join(localAppData || join(homeDir, 'AppData', 'Local'), 'aperture-harness', 'runtime', 'admin-grants');
-  }
-  return join(homeDir, '.local', 'share', 'aperture-harness', 'runtime', 'admin-grants');
+  return true;
 }
 
 export function reconcileFleetSshConfigs({
@@ -2174,9 +2287,11 @@ export function reconcileFleetSshConfigs({
     : join(homeDir, '.local', 'share', 'aperture-harness', 'bin', 'gateway'));
   const localGrantCache = grantCacheDir !== undefined && grantCacheDir !== null
     ? grantCacheDir
-    : defaultGrantCacheDir({ localAppData, homeDir, platform });
+    : defaultGrantCacheDir();
 
-  const outcomes = [];
+  // Build all fleet manifests first so `emitSshConfigFragments` runs full cross-fleet conflict
+  // detection (duplicate namespaces, alias collisions, management ownership, admin-key clashes).
+  const built = [];
   for (const fleet of fleets) {
     const filteredMachines = {};
     const adminReadyMachines = [];
@@ -2203,57 +2318,75 @@ export function reconcileFleetSshConfigs({
       };
     }
 
-    const manifest = {
-      schemaVersion: 1,
-      harnessId: fleet.harnessId,
-      namespace: fleet.namespace,
-      ...(fleet.gateway ? { gateway: fleet.gateway } : {}),
-      machines: filteredMachines,
-    };
-    const policy = { conflictPolicy: fleet.policy || 'namespace-only' };
-    const preview = emitSshConfigFragments({
-      manifests: [manifest],
-      sshDir: targetSshDir,
-      gatewayStubPath: localGatewayStub,
-      grantCacheDir: localGrantCache,
-      policy,
-      apply: false,
-      ensureInclude: true,
+    built.push({
+      fleet,
+      adminReadyMachines,
+      userOnlyMachines,
+      manifest: {
+        schemaVersion: 1,
+        harnessId: fleet.harnessId,
+        namespace: fleet.namespace,
+        ...(fleet.gateway ? { gateway: fleet.gateway } : {}),
+        machines: filteredMachines,
+      },
     });
-    const planned = preview.plannedFiles?.[fleet.namespace];
+  }
+
+  // Strictest conflictPolicy across fleets wins (`fail` > `priority` > `namespace-only`).
+  const policies = fleets.map(f => f.policy || 'namespace-only');
+  const effectivePolicy = policies.includes('fail')
+    ? 'fail'
+    : (policies.includes('priority') ? 'priority' : 'namespace-only');
+
+  const preview = emitSshConfigFragments({
+    manifests: built.map(b => b.manifest),
+    sshDir: targetSshDir,
+    gatewayStubPath: localGatewayStub,
+    grantCacheDir: localGrantCache,
+    policy: { conflictPolicy: effectivePolicy },
+    apply: false,
+    ensureInclude: true,
+  });
+
+  let anyNeedsApply = Boolean(preview.ok && preview.includeMissing);
+  const perFleetState = built.map(b => {
+    const planned = preview.plannedFiles?.[b.fleet.namespace];
     const targetConf = planned?.path || null;
-    const upToDate = Boolean(
+    const fileUpToDate = Boolean(
       preview.ok
       && targetConf
       && existsSync(targetConf)
       && planned?.contentSha256
       && sha256Hex(readFileSync(targetConf, 'utf8')) === planned.contentSha256,
     );
-    let changed = false;
-    if (preview.ok && !upToDate && !dryRun) {
-      emitSshConfigFragments({
-        manifests: [manifest],
-        sshDir: targetSshDir,
-        gatewayStubPath: localGatewayStub,
-        grantCacheDir: localGrantCache,
-        policy,
-        apply: true,
-        ensureInclude: true,
-      });
-      changed = true;
-    }
-    outcomes.push({
-      namespace: fleet.namespace,
-      ok: preview.ok,
-      changed,
-      upToDate,
-      path: targetConf,
-      adminReadyMachines,
-      userOnlyMachines,
-      ...(preview.ok ? {} : { conflicts: preview.conflicts }),
+    const upToDate = fileUpToDate && !preview.includeMissing;
+    if (preview.ok && !upToDate) anyNeedsApply = true;
+    return { ...b, targetConf, upToDate, fileUpToDate };
+  });
+
+  if (preview.ok && anyNeedsApply && !dryRun) {
+    emitSshConfigFragments({
+      manifests: built.map(b => b.manifest),
+      sshDir: targetSshDir,
+      gatewayStubPath: localGatewayStub,
+      grantCacheDir: localGrantCache,
+      policy: { conflictPolicy: effectivePolicy },
+      apply: true,
+      ensureInclude: true,
     });
   }
-  return outcomes;
+
+  return perFleetState.map(s => ({
+    namespace: s.fleet.namespace,
+    ok: preview.ok,
+    changed: Boolean(preview.ok && !s.upToDate && !dryRun),
+    upToDate: s.upToDate,
+    includeMissing: Boolean(preview.includeMissing),
+    path: s.targetConf,
+    adminReadyMachines: s.adminReadyMachines,
+    userOnlyMachines: s.userOnlyMachines,
+    ...(preview.ok ? {} : { conflicts: preview.conflicts }),
+  }));
 }
 
 export function runMachineMaintenance({
@@ -2319,6 +2452,7 @@ export function runMachineMaintenance({
     syncRoot,
     machineId: validMachine,
     platform,
+    queueOverlay: dryRun ? fleetQueueSync?.queueOverlay || null : null,
     handlerRegistry,
     switchframeGatesFn,
     connectorConfigPath,
@@ -2361,10 +2495,11 @@ export function runMachineMaintenance({
         fleetReconcileError = fleetReconcileError || (err?.message || String(err));
       }
     }
+    const dryRunOk = !fleetReconcileError && previewSshConfigs.every(c => c.ok);
     return {
       schemaVersion: MAINTENANCE_SCHEMA_VERSION,
       event: 'dry-run',
-      ok: true,
+      ok: dryRunOk,
       machineId: plan.machineId,
       syncRoot: plan.syncRoot,
       pendingNonAdmin: plan.pendingNonAdmin.map(i => ({ taskId: i.task.taskId, revision: i.task.revision, kind: i.task.kind, title: i.task.title, detail: i.checkDetail })),
@@ -2520,7 +2655,12 @@ export function runMachineMaintenance({
     }
   }
 
-  const ok = failed.length === 0 && !elevationCanceled && !elevationError && gateResults.every(g => g.status === 'released');
+  const ok = failed.length === 0
+    && !elevationCanceled
+    && !elevationError
+    && !fleetReconcileError
+    && fleetSshConfigs.every(c => c.ok)
+    && gateResults.every(g => g.status === 'released');
   return {
     schemaVersion: MAINTENANCE_SCHEMA_VERSION,
     event: autoNonAdmin ? 'auto-non-admin-complete' : (elevationCanceled ? 'elevation-canceled' : (ok ? 'maintain-complete' : 'maintain-partial-failure')),

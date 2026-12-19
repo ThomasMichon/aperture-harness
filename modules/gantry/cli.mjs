@@ -276,9 +276,10 @@ export async function main(argv) {
         fleets: discovery.fleets,
         dryRun,
       });
+      const ok = sshConfigs.every(c => c.ok);
       console.log(JSON.stringify({
         event: dryRun ? 'sync-fleet-dry-run' : 'sync-fleet-complete',
-        ok: sshConfigs.every(c => c.ok),
+        ok,
         machineId,
         syncRoot,
         source: discovery.source,
@@ -286,6 +287,7 @@ export async function main(argv) {
         queues,
         sshConfigs,
       }, null, 2));
+      if (!ok) process.exitCode = 1;
       return;
     }
 
