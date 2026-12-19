@@ -478,10 +478,15 @@ function topologicalOrderTasks(items) {
   return ordered;
 }
 
+function windowsPowerShellExe() {
+  return join(process.env.SYSTEMROOT || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+}
+
 function runPowerShell(script, { timeoutMs = 120_000 } = {}) {
   const enc = Buffer.from(script, 'utf16le').toString('base64');
-  const r = spawnSync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', enc], {
-    env: buildCleanEnv(),
+  const psExe = windowsPowerShellExe();
+  const r = spawnSync(psExe, ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', enc], {
+    env: buildCleanEnv([dirname(psExe)]),
     windowsHide: true,
     shell: false,
     encoding: 'utf8',
@@ -842,7 +847,7 @@ function executeTrustedScript(task, { syncRoot, platform = process.platform }) {
       cmd = process.execPath;
       argv = [stagedPath, ...extraArgs];
     } else if (ext === '.ps1' && platform === 'win32') {
-      cmd = 'powershell.exe';
+      cmd = windowsPowerShellExe();
       argv = ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', stagedPath, ...extraArgs];
     } else if (ext === '.sh' && platform !== 'win32') {
       cmd = '/bin/sh';
@@ -1322,8 +1327,9 @@ export function defaultRunElevatedBatch(payload, { platform = process.platform, 
         [pscustomobject]@{ exitCode = [int]$p.ExitCode } | ConvertTo-Json -Compress
       `;
       const enc = Buffer.from(ps, 'utf16le').toString('base64');
-      const r = spawnSync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', enc], {
-        env: buildCleanEnv([dirname(nodeExe)]),
+      const psExe = windowsPowerShellExe();
+      const r = spawnSync(psExe, ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', enc], {
+        env: buildCleanEnv([dirname(nodeExe), dirname(psExe)]),
         windowsHide: true,
         shell: false,
         encoding: 'utf8',
