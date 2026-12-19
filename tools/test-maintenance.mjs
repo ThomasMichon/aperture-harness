@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import {
   buildSwitchframeGateReleaseArgs, createBuiltinMaintenanceHandlers, enqueueMaintenanceTask,
   executeMaintenanceBatchPayload, parseSwitchframeGateList, planMachineMaintenance,
-  readFleetMaintenanceStatus, resolveLocalMachineId, resolveSyncRoot,
+  readFleetMaintenanceStatus, reconcileSshdConfigLoopback, resolveLocalMachineId, resolveSyncRoot,
   runElevatedBatchWorkerFromFile, runMachineMaintenance, sha256Hex,
   writeMachineReceipt, writeMachineStatus,
 } from '../modules/gantry/maintenance.mjs';
@@ -335,6 +335,17 @@ describe('gantry maintain: sync-backed queues, single-UAC batching, and state co
     const emitted = readFileSync(join(sshTestDir, 'config.d', '60-aperture-gw-testns.conf'), 'utf8');
     assert.ok(emitted.includes(trustedStub), 'Emitted SSH config must use trusted local gateway stub');
     assert.ok(!emitted.includes('injected.cmd'), 'Synced params.gatewayStubPath must be ignored');
+
+    // 6. sshd_config loopback reconciliation pins ListenAddress 127.0.0.1 globally BEFORE any Match block and stays idempotent.
+    const defaultCfg = '#Port 22\r\nListenAddress 0.0.0.0\r\nPubkeyAuthentication yes\r\nMatch Group administrators\r\n  AuthorizedKeysFile __PROGRAMDATA__/ssh/administrators_authorized_keys\r\n';
+    const r1 = reconcileSshdConfigLoopback(defaultCfg);
+    assert.equal(r1.changed, true);
+    assert.ok(r1.content.indexOf('ListenAddress 127.0.0.1') < r1.content.indexOf('Match Group administrators'));
+    assert.ok(!r1.content.includes('ListenAddress 0.0.0.0'));
+    assert.ok(r1.content.includes('AuthorizedKeysFile __PROGRAMDATA__/ssh/administrators_authorized_keys'));
+    const r2 = reconcileSshdConfigLoopback(r1.content);
+    assert.equal(r2.changed, false, 'Reconciled loopback sshd_config must be idempotent');
+    assert.throws(() => reconcileSshdConfigLoopback(defaultCfg, { listenAddress: 'bad;addr' }), /Invalid sshd listenAddress/u);
   });
 
   test('UAC cancel preservation, partial failure recovery, cycle rejection, and N-1/N+1/v2 state contract', () => {
