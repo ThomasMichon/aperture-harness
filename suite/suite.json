@@ -52,6 +52,21 @@
           "timeoutSec": 15
         }
       }
+    },
+    {
+      "id": "gantry-maintain-auto",
+      "kind": "job",
+      "runtime": "node",
+      "entrypoint": "modules/gantry/cli.mjs",
+      "args": [
+        "maintain",
+        "--auto-non-admin"
+      ],
+      "job": {
+        "intervalSec": 300,
+        "overlap": "skip",
+        "timeoutSec": 120
+      }
     }
   ]
 }

@@ -9,6 +9,10 @@ import {
   createDriverRegistry, defaultGatewaySourceDir, deployGatewayRole,
   discoverSwitchframeSuiteOverlays, loadExternalDriverConfig, reconcileFleet,
 } from './fleet.mjs';
+import {
+  enqueueMaintenanceTask, planMachineMaintenance, readFleetMaintenanceStatus,
+  resolveLocalMachineId, resolveSyncRoot, runElevatedBatchWorkerFromFile, runMachineMaintenance,
+} from './maintenance.mjs';
 
 export const CITADEL_CORE_VERSION = '0.4.0';
 
@@ -180,7 +184,118 @@ export async function main(argv) {
     return;
   }
 
-  throw new Error('Commands: status | drivers | machines | reconcile | deploy-gateway | bastion-check | bastion-ssh-proxy | bastion-gateway-carrier');
+  if (command === 'maintain') {
+    if (flags['elevated-batch']) {
+      if (typeof flags['elevated-batch'] !== 'string' || typeof flags['elevated-result'] !== 'string' || typeof flags['expected-sha256'] !== 'string') {
+        throw new Error('Usage: gantry maintain --elevated-batch <req.json> --elevated-result <res.json> --expected-sha256 <sha256>');
+      }
+      const res = runElevatedBatchWorkerFromFile({
+        reqFile: resolve(flags['elevated-batch']),
+        resFile: resolve(flags['elevated-result']),
+        expectedSha256: String(flags['expected-sha256']),
+      });
+      if (!res.ok) process.exitCode = 1;
+      return;
+    }
+
+    const sub = positional[1] || null;
+    const syncRoot = resolveSyncRoot({
+      explicitRoot: typeof flags['sync-root'] === 'string' ? flags['sync-root'] : null,
+    });
+    const machineId = resolveLocalMachineId({
+      explicitMachineId: typeof flags.machine === 'string' ? flags.machine : null,
+    });
+
+    if (sub === 'status') {
+      const res = readFleetMaintenanceStatus({
+        syncRoot,
+        machineId: flags.all ? null : machineId,
+      });
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+
+    if (sub === 'enqueue') {
+      const target = typeof flags.target === 'string' ? flags.target : (typeof flags.machine === 'string' ? flags.machine : null);
+      const taskId = typeof flags.id === 'string' ? flags.id : (typeof flags['task-id'] === 'string' ? flags['task-id'] : null);
+      if (!target || !taskId) {
+        throw new Error('Usage: gantry maintain enqueue --target <machineId|_all> --id <taskId> (--handler <name> [--params-json <json> | --params-file <path>] | --script <path>) [--title <text>] [--elevated] [--disruptive] [--platforms win32,linux] [--depends-on a,b] [--revision 1] [--sync-root <dir>]');
+      }
+      let params = {};
+      if (typeof flags['params-file'] === 'string') {
+        params = JSON.parse(readFileSync(resolve(flags['params-file']), 'utf8'));
+      } else if (typeof flags['params-json'] === 'string') {
+        params = JSON.parse(flags['params-json']);
+      }
+      const kind = typeof flags.script === 'string' ? 'script' : 'declarative';
+      const platforms = typeof flags.platforms === 'string'
+        ? flags.platforms.split(',').map(s => s.trim()).filter(Boolean)
+        : null;
+      const dependsOn = typeof flags['depends-on'] === 'string'
+        ? flags['depends-on'].split(',').map(s => s.trim()).filter(Boolean)
+        : [];
+      const res = enqueueMaintenanceTask({
+        syncRoot,
+        target,
+        taskId,
+        revision: flags.revision ? Number(flags.revision) : 1,
+        kind,
+        handler: typeof flags.handler === 'string' ? flags.handler : null,
+        params,
+        scriptSourcePath: typeof flags.script === 'string' ? resolve(flags.script) : null,
+        scriptName: typeof flags['script-name'] === 'string' ? flags['script-name'] : null,
+        args: typeof flags['script-args'] === 'string' ? JSON.parse(flags['script-args']) : [],
+        title: typeof flags.title === 'string' ? flags.title : null,
+        elevated: Boolean(flags.elevated),
+        disruptive: Boolean(flags.disruptive),
+        platforms,
+        dependsOn,
+      });
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+
+    if (sub === 'plan' || flags['dry-run']) {
+      const plan = runMachineMaintenance({
+        syncRoot,
+        machineId,
+        dryRun: true,
+      });
+      console.log(JSON.stringify(plan, null, 2));
+      return;
+    }
+
+    if (!flags['auto-non-admin']) {
+      // Print the exact reviewable plan to stderr before running or prompting elevation
+      // so the operator always sees every pending task/script/gate before approving UAC/sudo.
+      const preview = runMachineMaintenance({ syncRoot, machineId, dryRun: true });
+      if (preview.event === 'dry-run' && (preview.pendingNonAdmin.length > 0 || preview.pendingElevated.length > 0 || preview.switchframeGates.length > 0 || preview.blocked.length > 0)) {
+        const lines = [`[gantry maintain] Plan for "${machineId}" (${preview.syncRoot}):`];
+        for (const t of preview.pendingNonAdmin) lines.push(`  [user]     ${t.taskId} (rev ${t.revision}): ${t.title}`);
+        for (const t of preview.pendingElevated) {
+          const hashNote = t.scriptSha256 ? ` [sha256:${t.scriptSha256.slice(0, 12)}]` : '';
+          lines.push(`  [elevated] ${t.taskId} (rev ${t.revision}): ${t.title}${hashNote}`);
+        }
+        for (const g of preview.switchframeGates) {
+          lines.push(`  [sf-gate]  ${g.kind === 'loadout-gate' ? `loadout (${g.revision || 'pending'})` : `${g.suiteId} (${g.count} gate(s))`}`);
+        }
+        for (const b of preview.blocked) lines.push(`  [blocked]  ${b.taskId}: ${b.reason}`);
+        process.stderr.write(`${lines.join('\n')}\n`);
+      }
+    }
+
+    const res = runMachineMaintenance({
+      syncRoot,
+      machineId,
+      autoNonAdmin: Boolean(flags['auto-non-admin']),
+      dryRun: false,
+    });
+    console.log(JSON.stringify(res, null, 2));
+    if (!res.ok) process.exitCode = 1;
+    return;
+  }
+
+  throw new Error('Commands: status | drivers | machines | reconcile | deploy-gateway | maintain | bastion-check | bastion-ssh-proxy | bastion-gateway-carrier');
 }
 
 function isInvokedDirectly() {

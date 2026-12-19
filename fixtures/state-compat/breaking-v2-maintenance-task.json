@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 2,
+  "taskId": "breaking-v2-task",
+  "revision": 1,
+  "target": "workstation-01",
+  "kind": "declarative",
+  "handler": "reconcile-gateway-connector"
+}

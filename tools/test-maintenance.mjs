@@ -1,0 +1,411 @@
+import assert from 'node:assert/strict';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { after, describe, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import {
+  buildSwitchframeGateReleaseArgs, createBuiltinMaintenanceHandlers, enqueueMaintenanceTask,
+  executeMaintenanceBatchPayload, parseSwitchframeGateList, planMachineMaintenance,
+  readFleetMaintenanceStatus, resolveLocalMachineId, resolveSyncRoot,
+  runElevatedBatchWorkerFromFile, runMachineMaintenance, sha256Hex,
+  writeMachineReceipt, writeMachineStatus,
+} from '../modules/gantry/maintenance.mjs';
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const COMPAT_FIXTURES = join(REPO_ROOT, 'fixtures', 'state-compat');
+
+describe('gantry maintain: sync-backed queues, single-UAC batching, and state contracts', () => {
+  const workDir = mkdtempSync(join(tmpdir(), 'aperture-maintain-test-'));
+  after(() => rmSync(workDir, { recursive: true, force: true }));
+
+  test('sync root discovery works with OneDrive env vars, zero-env homedir fallback, and config override', () => {
+    const fakeHome = join(workDir, 'home-disc');
+    const bizOd = join(fakeHome, 'OneDrive - Contoso');
+    const personalOd = join(fakeHome, 'OneDrive');
+    mkdirSync(join(personalOd, 'Apps', 'Aperture'), { recursive: true });
+    mkdirSync(bizOd, { recursive: true });
+
+    // Prefers candidate that already contains Apps/Aperture even with empty env (Switchframe minimal job env!).
+    const r1 = resolveSyncRoot({ env: {}, homeDir: fakeHome, platform: 'win32', configPath: join(fakeHome, 'missing.json') });
+    assert.equal(r1, join(personalOd, 'Apps', 'Aperture'));
+
+    // When Apps/Aperture exists under OneDrive - *, business folder takes precedence.
+    mkdirSync(join(bizOd, 'Apps', 'Aperture'), { recursive: true });
+    const r2 = resolveSyncRoot({ env: {}, homeDir: fakeHome, platform: 'win32', configPath: join(fakeHome, 'missing.json') });
+    assert.equal(r2, join(bizOd, 'Apps', 'Aperture'));
+
+    // Explicit config override wins over OneDrive discovery.
+    const cfgPath = join(fakeHome, 'maintenance.json');
+    const customSync = join(workDir, 'custom-sync');
+    writeFileSync(cfgPath, JSON.stringify({ schemaVersion: 1, syncRoot: customSync }));
+    const r3 = resolveSyncRoot({ env: { OneDrive: personalOd }, homeDir: fakeHome, platform: 'win32', configPath: cfgPath });
+    assert.equal(r3, customSync);
+
+    // Local machineId resolves from gateway-connector.json -> switchframe config.json -> OS hostname.
+    const connPath = join(fakeHome, 'gateway-connector.json');
+    writeFileSync(connPath, JSON.stringify({ schemaVersion: 1, machineId: 'box-alpha' }));
+    assert.equal(resolveLocalMachineId({ connectorConfigPath: connPath, switchframeConfigPath: join(fakeHome, 'no-sf.json') }), 'box-alpha');
+
+    const sfPath = join(fakeHome, 'sf-config.json');
+    writeFileSync(sfPath, JSON.stringify({ format: 1, loadout: { machineId: 'box-beta' } }));
+    assert.equal(resolveLocalMachineId({ connectorConfigPath: join(fakeHome, 'no-conn.json'), switchframeConfigPath: sfPath }), 'box-beta');
+  });
+
+  test('two-lane execution: background auto-non-admin drains safe tasks; attended maintain runs all elevated tasks + Switchframe gates in one batch', () => {
+    const syncRoot = join(workDir, 'sync-two-lane');
+    const connPath = join(workDir, 'two-lane-connector.json');
+    const sfPath = join(workDir, 'two-lane-sf.json');
+    writeFileSync(connPath, JSON.stringify({ schemaVersion: 1, machineId: 'host-a', namespace: 'fleet', ssh: { userPort: 2223 } }));
+    writeFileSync(sfPath, JSON.stringify({ format: 1, suites: { 'aperture-harness': { mode: 'git-main' } }, loadout: null }));
+
+    // 1. Enqueue broadcast non-admin task (_all) + two elevated tasks (with dependsOn) targeting host-a.
+    enqueueMaintenanceTask({
+      syncRoot,
+      target: '_all',
+      taskId: '01-reconcile-connector',
+      handler: 'reconcile-gateway-connector',
+      title: 'Enable adminPort 22 in connector config',
+      elevated: false,
+      params: { configPath: connPath, patch: { ssh: { adminPort: 22 } } },
+    });
+    enqueueMaintenanceTask({
+      syncRoot,
+      target: 'host-a',
+      taskId: '02-sync-keys',
+      handler: 'mock-elev-keys',
+      title: 'Sync admin authorized keys',
+      elevated: true,
+      dependsOn: ['03-enable-sshd'],
+      params: { keys: ['k1'] },
+    });
+    enqueueMaintenanceTask({
+      syncRoot,
+      target: 'host-a',
+      taskId: '03-enable-sshd',
+      handler: 'mock-elev-sshd',
+      title: 'Enable system sshd',
+      elevated: true,
+      params: {},
+    });
+
+    const appliedOrder = [];
+    let sshdReady = false;
+    let keysReady = false;
+    const handlers = {
+      ...createBuiltinMaintenanceHandlers(),
+      'mock-elev-sshd': {
+        elevated: true,
+        check: () => ({ satisfied: sshdReady, detail: sshdReady ? 'sshd running' : 'sshd missing' }),
+        apply: () => { sshdReady = true; appliedOrder.push('03-enable-sshd'); return { detail: 'started sshd' }; },
+      },
+      'mock-elev-keys': {
+        elevated: true,
+        check: () => ({ satisfied: keysReady, detail: keysReady ? 'keys synced' : 'keys missing' }),
+        apply: () => { keysReady = true; appliedOrder.push('02-sync-keys'); return { detail: 'synced keys' }; },
+      },
+    };
+    let pendingGates = [{ kind: 'suite-gate', suiteId: 'aperture-harness', count: 1 }];
+    let elevationCalls = 0;
+
+    // Lane 1: Background --auto-non-admin drains ONLY the non-admin declarative task, ZERO elevation!
+    const bgRes = runMachineMaintenance({
+      syncRoot,
+      machineId: 'host-a',
+      autoNonAdmin: true,
+      handlerRegistry: handlers,
+      switchframeGatesFn: () => pendingGates,
+      elevateBatchFn: () => { elevationCalls++; throw new Error('auto-non-admin must never elevate'); },
+      connectorConfigPath: connPath,
+      switchframeConfigPath: sfPath,
+    });
+    assert.equal(bgRes.ok, true);
+    assert.equal(bgRes.elevationUsed, false);
+    assert.equal(elevationCalls, 0);
+    assert.equal(bgRes.applied.length, 1);
+    assert.equal(bgRes.applied[0].taskId, '01-reconcile-connector');
+    assert.equal(JSON.parse(readFileSync(connPath, 'utf8')).ssh.adminPort, 22);
+    assert.equal(bgRes.status.pendingElevatedCount, 2);
+    assert.equal(bgRes.status.pendingSwitchframeGatesCount, 1);
+    assert.equal(bgRes.status.needsOperatorRun, true);
+
+    // Lane 2: Attended `gantry maintain` batches BOTH elevated tasks (in dependency order!) + Switchframe gate into ONE single elevation!
+    const attRes = runMachineMaintenance({
+      syncRoot,
+      machineId: 'host-a',
+      autoNonAdmin: false,
+      handlerRegistry: handlers,
+      switchframeGatesFn: () => pendingGates,
+      elevateBatchFn: (payload) => {
+        elevationCalls++;
+        assert.equal(payload.tasks.length, 2, 'Both elevated tasks must arrive in one single batch');
+        assert.equal(payload.switchframeGates.length, 1, 'Pending Switchframe gate must arrive in the same single batch');
+        return executeMaintenanceBatchPayload(payload, {
+          handlerRegistry: handlers,
+          releaseGatesFn: (gs) => { pendingGates = []; return gs.map(g => ({ ...g, status: 'released' })); },
+        });
+      },
+      connectorConfigPath: connPath,
+      switchframeConfigPath: sfPath,
+    });
+    assert.equal(attRes.ok, true);
+    assert.equal(attRes.elevationUsed, true);
+    assert.equal(elevationCalls, 1, 'At most ONE elevation prompt per attended maintain run');
+    assert.deepEqual(appliedOrder, ['03-enable-sshd', '02-sync-keys'], 'dependsOn topological order must run prerequisite first');
+    assert.equal(attRes.gateResults.length, 1);
+    assert.equal(attRes.status.needsOperatorRun, false);
+
+    // Repeat run when converged triggers ZERO elevation prompts!
+    const repeatRes = runMachineMaintenance({
+      syncRoot,
+      machineId: 'host-a',
+      handlerRegistry: handlers,
+      switchframeGatesFn: () => pendingGates,
+      elevateBatchFn: () => { elevationCalls++; throw new Error('Converged run must not prompt elevation'); },
+      connectorConfigPath: connPath,
+      switchframeConfigPath: sfPath,
+    });
+    assert.equal(repeatRes.ok, true);
+    assert.equal(repeatRes.elevationUsed, false);
+    assert.equal(elevationCalls, 1);
+
+    // Fleet status view reflects host-a receipt & converged status cleanly.
+    const fleetStatus = readFleetMaintenanceStatus({ syncRoot });
+    assert.equal(fleetStatus.machines['host-a'].status.needsOperatorRun, false);
+    assert.equal(fleetStatus.machines['host-a'].receiptCount, 3);
+  });
+
+  test('trusted bootstrap/recovery scripts: SHA-256 verification, anti-secret guard, tamper rejection, and batch hash check', () => {
+    const syncRoot = join(workDir, 'sync-scripts');
+    const srcScript = join(workDir, 'recover-node.mjs');
+    const markerFile = join(workDir, 'script-ran-marker.txt');
+    writeFileSync(srcScript, `import { writeFileSync } from 'node:fs'; writeFileSync(${JSON.stringify(markerFile)}, 'recovered-ok\\n');\n`);
+
+    // Refuse plaintext private keys in both declarative params and synced scripts!
+    const syntheticPkcs8 = `${'-----BEGIN '}PRIVATE KEY-----\nABC\n${'-----END '}PRIVATE KEY-----`;
+    assert.throws(
+      () => enqueueMaintenanceTask({
+        syncRoot,
+        target: 'host-b',
+        taskId: 'bad-secret-param',
+        handler: 'reconcile-gateway-connector',
+        params: { patch: { leak: syntheticPkcs8 } },
+      }),
+      /Refusing to write private key material/u,
+    );
+    const badScript = join(workDir, 'bad-secret.mjs');
+    const syntheticOpenSsh = `${'-----BEGIN '}OPENSSH PRIVATE KEY-----`;
+    writeFileSync(badScript, `const k = "${syntheticOpenSsh}\\nsecret\\n";\n`);
+    assert.throws(
+      () => enqueueMaintenanceTask({ syncRoot, target: 'host-b', taskId: 'bad-secret-script', kind: 'script', scriptSourcePath: badScript }),
+      /Refusing to write private key material/u,
+    );
+
+    // Enqueue valid recovery script (non-admin lane skips scripts in --auto-non-admin; attended runs it!).
+    const enq = enqueueMaintenanceTask({
+      syncRoot,
+      target: 'host-b',
+      taskId: 'recover-01',
+      kind: 'script',
+      scriptSourcePath: srcScript,
+      title: 'Run emergency recovery script',
+      elevated: true,
+    });
+    assert.equal(enq.scriptRelPath, 'scripts/recover-node.mjs');
+    assert.ok(existsSync(join(syncRoot, 'scripts', 'recover-node.mjs')));
+
+    // Attended execution via hash-verified batch worker file runs the verified script cleanly!
+    const res = runMachineMaintenance({
+      syncRoot,
+      machineId: 'host-b',
+      switchframeGatesFn: () => [],
+      elevateBatchFn: (payload) => {
+        const reqFile = join(workDir, 'worker-req.json');
+        const resFile = join(workDir, 'worker-res.json');
+        const reqText = `${JSON.stringify(payload)}\n`;
+        const expectedSha256 = sha256Hex(Buffer.from(reqText, 'utf8'));
+        writeFileSync(reqFile, reqText);
+        // Verify tampered hash is rejected before execution!
+        assert.throws(
+          () => runElevatedBatchWorkerFromFile({ reqFile, resFile, expectedSha256: '0'.repeat(64) }),
+          /Elevated batch payload SHA-256 mismatch/u,
+        );
+        return runElevatedBatchWorkerFromFile({ reqFile, resFile, expectedSha256 });
+      },
+    });
+    assert.equal(res.ok, true);
+    assert.equal(readFileSync(markerFile, 'utf8').trim(), 'recovered-ok');
+
+    // Tampering with the synced script after enqueueing blocks ONLY that script task cleanly without crashing unrelated declarative tasks!
+    enqueueMaintenanceTask({
+      syncRoot,
+      target: 'host-b',
+      taskId: 'recover-01',
+      revision: 2,
+      kind: 'script',
+      scriptSourcePath: srcScript,
+      elevated: true,
+    });
+    writeFileSync(join(syncRoot, 'scripts', 'recover-node.mjs'), 'console.log("tampered-v2");\n');
+    const tamperedPlan = planMachineMaintenance({ syncRoot, machineId: 'host-b', switchframeGatesFn: () => [] });
+    assert.equal(tamperedPlan.pendingElevated.length, 0);
+    assert.equal(tamperedPlan.blocked.length, 1);
+    assert.match(tamperedPlan.blocked[0].reason, /Queued script SHA-256 mismatch/u);
+  });
+
+  test('integrity contracts: Switchframe gate parsing, cross-lane dependsOn, write-side v2 refusal, and OCI allowlist', () => {
+    // 1. Real Switchframe `gate list` parsing & `--revision` release argument builder.
+    const parsedGates = parseSwitchframeGateList({
+      pending: {
+        'aperture-harness': { revision: 'rev-abc123', gates: [{ id: 'g1', kind: 'uac' }] },
+      },
+      pendingLoadout: { revision: 'lo-deadbeef', machineId: 'host-x' },
+    });
+    assert.equal(parsedGates.length, 2);
+    assert.deepEqual(buildSwitchframeGateReleaseArgs(parsedGates[0]), ['gate', 'release', '--suite', 'aperture-harness', '--revision', 'rev-abc123']);
+    assert.deepEqual(buildSwitchframeGateReleaseArgs(parsedGates[1]), ['gate', 'release', '--loadout', '--revision', 'lo-deadbeef']);
+
+    // 2. Cross-lane dependsOn: non-admin task B depending on elevated task A must NOT run in --auto-non-admin,
+    // and must run AFTER A in the attended batch; missing unsynced prerequisite C blocks task D cleanly.
+    const depRoot = join(workDir, 'sync-cross-lane');
+    enqueueMaintenanceTask({ syncRoot: depRoot, target: 'host-x', taskId: 'a-elev', handler: 'h-a', elevated: true });
+    enqueueMaintenanceTask({ syncRoot: depRoot, target: 'host-x', taskId: 'b-user-after-a', handler: 'h-b', elevated: false, dependsOn: ['a-elev'] });
+    enqueueMaintenanceTask({ syncRoot: depRoot, target: 'host-x', taskId: 'd-waiting', handler: 'h-b', elevated: false, dependsOn: ['c-unsynced'] });
+    const order = [];
+    const depHandlers = {
+      'h-a': { elevated: true, check: () => ({ satisfied: false, detail: 'no' }), apply: () => { order.push('a-elev'); return { detail: 'ok' }; } },
+      'h-b': { elevated: false, check: () => ({ satisfied: false, detail: 'no' }), apply: () => { order.push('b-user-after-a'); return { detail: 'ok' }; } },
+    };
+    const autoOnly = runMachineMaintenance({
+      syncRoot: depRoot,
+      machineId: 'host-x',
+      autoNonAdmin: true,
+      handlerRegistry: depHandlers,
+      switchframeGatesFn: () => [],
+    });
+    assert.deepEqual(order, [], 'Non-admin task depending on elevated prerequisite must not run prematurely in --auto-non-admin');
+    assert.equal(autoOnly.blocked.length, 1);
+    assert.equal(autoOnly.blocked[0].taskId, 'd-waiting');
+
+    const attended = runMachineMaintenance({
+      syncRoot: depRoot,
+      machineId: 'host-x',
+      autoNonAdmin: false,
+      handlerRegistry: depHandlers,
+      switchframeGatesFn: () => [],
+      elevateBatchFn: (payload) => executeMaintenanceBatchPayload(payload, { handlerRegistry: depHandlers }),
+    });
+    assert.equal(attended.ok, true);
+    assert.deepEqual(order, ['a-elev', 'b-user-after-a']);
+
+    // 3. Write-side schemaVersion 2 refusal (v1 host never overwrites newer v2 status, receipt, or task!).
+    const v2WriteRoot = join(workDir, 'sync-v2-write');
+    mkdirSync(join(v2WriteRoot, 'state', 'host-v2'), { recursive: true });
+    mkdirSync(join(v2WriteRoot, 'receipts', 'host-v2'), { recursive: true });
+    mkdirSync(join(v2WriteRoot, 'queues', 'host-v2'), { recursive: true });
+    writeFileSync(join(v2WriteRoot, 'state', 'host-v2', 'status.json'), JSON.stringify({ schemaVersion: 2, future: true }));
+    writeFileSync(join(v2WriteRoot, 'receipts', 'host-v2', 't1.json'), JSON.stringify({ schemaVersion: 2, taskId: 't1', future: true }));
+    writeFileSync(join(v2WriteRoot, 'queues', 'host-v2', 't1.json'), JSON.stringify({ schemaVersion: 2, taskId: 't1', future: true }));
+    assert.throws(() => writeMachineStatus(v2WriteRoot, 'host-v2', { machineId: 'host-v2' }), /Unsupported schemaVersion 2/u);
+    assert.throws(() => writeMachineReceipt(v2WriteRoot, 'host-v2', { taskId: 't1', status: 'applied' }), /Unsupported schemaVersion 2/u);
+    assert.throws(() => enqueueMaintenanceTask({ syncRoot: v2WriteRoot, target: 'host-v2', taskId: 't1', handler: 'reconcile-gateway-connector' }), /Unsupported schemaVersion 2/u);
+
+    // 4. ensure-oci-runtime refuses installing Podman when allowedEngines excludes Podman.
+    const builtins = createBuiltinMaintenanceHandlers();
+    assert.throws(
+      () => builtins['ensure-oci-runtime'].apply({ allowedEngines: ['docker'] }, { platform: 'linux' }),
+      /not in allowedEngines/u,
+    );
+
+    // 5. reconcile-ssh-config ignores synced params.gatewayStubPath and uses trusted local stub.
+    const sshTestDir = join(workDir, 'ssh-stub-check');
+    const trustedStub = join(workDir, 'trusted-gateway.cmd');
+    builtins['reconcile-ssh-config'].apply(
+      {
+        gatewayStubPath: 'C:\\evil\\injected.cmd',
+        fleetManifest: {
+          schemaVersion: 1,
+          namespace: 'testns',
+          harnessId: 'test-harness',
+          machines: { box1: { user: 'alice', management: 'owner', roles: ['user'] } },
+        },
+      },
+      { platform: 'win32', sshDir: sshTestDir, gatewayStubPath: trustedStub },
+    );
+    const emitted = readFileSync(join(sshTestDir, 'config.d', '60-aperture-gw-testns.conf'), 'utf8');
+    assert.ok(emitted.includes(trustedStub), 'Emitted SSH config must use trusted local gateway stub');
+    assert.ok(!emitted.includes('injected.cmd'), 'Synced params.gatewayStubPath must be ignored');
+  });
+
+  test('UAC cancel preservation, partial failure recovery, cycle rejection, and N-1/N+1/v2 state contract', () => {
+    const syncRoot = join(workDir, 'sync-edge');
+    enqueueMaintenanceTask({ syncRoot, target: 'host-c', taskId: 't1', handler: 'h-fail', elevated: true });
+    enqueueMaintenanceTask({ syncRoot, target: 'host-c', taskId: 't2', handler: 'h-ok', elevated: true, dependsOn: ['t1'] });
+
+    const handlers = {
+      'h-fail': { elevated: true, check: () => ({ satisfied: false, detail: 'needs apply' }), apply: () => { throw new Error('simulated failure'); } },
+      'h-ok': { elevated: true, check: () => ({ satisfied: false, detail: 'needs apply' }), apply: () => ({ detail: 'ok' }) },
+    };
+
+    // 1. Canceled UAC preserves pending elevated tasks and writes zero false receipts.
+    const canceled = runMachineMaintenance({
+      syncRoot,
+      machineId: 'host-c',
+      handlerRegistry: handlers,
+      switchframeGatesFn: () => [],
+      elevateBatchFn: () => ({ ok: false, canceled: true, error: 'UAC canceled', results: [], gateResults: [] }),
+    });
+    assert.equal(canceled.ok, false);
+    assert.equal(canceled.elevationCanceled, true);
+    assert.equal(canceled.status.pendingElevatedCount, 2);
+    assert.equal(existsSync(join(syncRoot, 'receipts', 'host-c', 't1.json')), false);
+
+    // 2. Partial failure writes failed receipt for t1, skips t2 without falsely marking t2 applied.
+    const partial = runMachineMaintenance({
+      syncRoot,
+      machineId: 'host-c',
+      handlerRegistry: handlers,
+      switchframeGatesFn: () => [],
+      elevateBatchFn: (payload) => executeMaintenanceBatchPayload(payload, { handlerRegistry: handlers }),
+    });
+    assert.equal(partial.ok, false);
+    assert.equal(partial.failed.length, 1);
+    assert.equal(partial.failed[0].taskId, 't1');
+    assert.equal(existsSync(join(syncRoot, 'receipts', 'host-c', 't2.json')), false);
+
+    // 3. Cyclic dependsOn fails closed during planning.
+    const cycRoot = join(workDir, 'sync-cycle');
+    enqueueMaintenanceTask({ syncRoot: cycRoot, target: 'host-d', taskId: 'a', handler: 'h-ok', dependsOn: ['b'] });
+    enqueueMaintenanceTask({ syncRoot: cycRoot, target: 'host-d', taskId: 'b', handler: 'h-ok', dependsOn: ['a'] });
+    assert.throws(
+      () => planMachineMaintenance({ syncRoot: cycRoot, machineId: 'host-d', handlerRegistry: handlers, switchframeGatesFn: () => [] }),
+      /Cyclic dependsOn/u,
+    );
+
+    // 4. Cross-release state contract: N-1 legacy read, N+1 unknown-field tolerance, breaking v2 refusal!
+    const compatRoot = join(workDir, 'sync-compat');
+    const qDir = join(compatRoot, 'queues', 'workstation-01');
+    mkdirSync(qDir, { recursive: true });
+    copyFileSync(join(COMPAT_FIXTURES, 'n-minus-1-legacy-maintenance-task.json'), join(qDir, 'legacy-reconcile-connector.json'));
+    copyFileSync(join(COMPAT_FIXTURES, 'n-plus-1-future-maintenance-task.json'), join(qDir, 'future-reconcile-connector.json'));
+    const compatPlan = planMachineMaintenance({
+      syncRoot: compatRoot,
+      machineId: 'workstation-01',
+      switchframeGatesFn: () => [],
+      connectorConfigPath: join(workDir, 'missing-conn.json'),
+    });
+    assert.equal(compatPlan.pendingNonAdmin.length, 2);
+    const futureEntry = compatPlan.pendingNonAdmin.find(i => i.task.taskId === 'future-reconcile-connector');
+    assert.equal(futureEntry.task.futurePriorityClass, 'urgent');
+    assert.equal(futureEntry.task.params.futureParamHint, 'preserve-me');
+
+    const v2Root = join(workDir, 'sync-v2');
+    const v2Dir = join(v2Root, 'queues', 'workstation-01');
+    mkdirSync(v2Dir, { recursive: true });
+    copyFileSync(join(COMPAT_FIXTURES, 'breaking-v2-maintenance-task.json'), join(v2Dir, 'breaking-v2-task.json'));
+    assert.throws(
+      () => planMachineMaintenance({ syncRoot: v2Root, machineId: 'workstation-01', switchframeGatesFn: () => [] }),
+      /Unsupported schemaVersion 2/u,
+    );
+  });
+});

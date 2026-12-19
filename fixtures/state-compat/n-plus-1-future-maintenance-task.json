@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "taskId": "future-reconcile-connector",
+  "revision": 2,
+  "target": "workstation-01",
+  "kind": "declarative",
+  "handler": "reconcile-gateway-connector",
+  "title": "Future N+1 maintenance task with unknown fields",
+  "elevated": false,
+  "params": {
+    "patch": {
+      "namespace": "fleet"
+    },
+    "futureParamHint": "preserve-me"
+  },
+  "futurePriorityClass": "urgent"
+}
