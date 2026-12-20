@@ -743,14 +743,24 @@ export function createGatewayHub({
       }
       connections.clear();
       registrations.clear();
+      let storeErr = null;
       if (activeStateStore && !activeStateStore.closed) {
         for (const machineId of departedMachines) {
           syncMachinePresence(machineId);
         }
-        if (shouldCloseStore) activeStateStore.close();
-        else activeStateStore.flush();
+        try {
+          if (shouldCloseStore) activeStateStore.close();
+          else activeStateStore.flush();
+        } catch (err) {
+          storeErr = err;
+        }
       }
-      return new Promise(resolve => server.close(() => resolve()));
+      return new Promise((resolve, reject) => {
+        server.close(() => {
+          if (storeErr) reject(storeErr);
+          else resolve();
+        });
+      });
     },
   };
 }

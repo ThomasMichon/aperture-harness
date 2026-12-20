@@ -227,15 +227,28 @@ function isLockExpired(holder, now, lockFilePath = null, lockTtlMs = DEFAULT_LOC
   return true;
 }
 
-function writeLockHeartbeat(lockPath, ownerId, ttlMs, nowMsFn) {
-  const now = nowMsFn();
-  const payload = {
-    ownerId,
-    acquiredAt: new Date(now).toISOString(),
-    heartbeatAt: new Date(now).toISOString(),
-    expiresAtMs: now + ttlMs,
-  };
-  atomicWriteJsonSecure(lockPath, payload, 0o600);
+function renewExclusiveStoreLock(statePath, lockPath, ownerId, lockTtlMs, nowMsFn) {
+  const reclaimPath = `${statePath}.lock.reclaim`;
+  if (!tryAcquireReclaimMutex(reclaimPath, ownerId, lockTtlMs, nowMsFn)) {
+    return false;
+  }
+  try {
+    const now = nowMsFn();
+    const holder = readLockFile(lockPath);
+    if (!holder || holder.ownerId !== ownerId || isLockExpired(holder, now, lockPath, lockTtlMs)) {
+      return false;
+    }
+    const payload = {
+      ownerId,
+      acquiredAt: holder.acquiredAt || new Date(now).toISOString(),
+      heartbeatAt: new Date(now).toISOString(),
+      expiresAtMs: now + lockTtlMs,
+    };
+    atomicWriteJsonSecure(lockPath, payload, 0o600);
+    return true;
+  } finally {
+    try { rmSync(reclaimPath, { force: true }); } catch {}
+  }
 }
 
 function tryAcquireReclaimMutex(reclaimPath, ownerId, lockTtlMs, nowMs) {
@@ -489,30 +502,25 @@ export function createGatewayStateStore({
   const currentIso = () => new Date(nowMs()).toISOString();
 
   function refreshLockIfDue() {
-    if (!lockPath) return;
+    if (!lockPath || !resolvedPath) return;
     const now = lockNowMs();
     if (now - lastLockRefreshMs < Math.max(250, Math.floor(lockTtlMs / 3))) return;
     try {
-      const holder = readLockFile(lockPath);
-      if (holder?.ownerId === lockOwnerId && !isLockExpired(holder, now)) {
-        writeLockHeartbeat(lockPath, lockOwnerId, lockTtlMs, lockNowMs);
+      if (renewExclusiveStoreLock(resolvedPath, lockPath, lockOwnerId, lockTtlMs, lockNowMs)) {
         lastLockRefreshMs = now;
       }
     } catch { /* Next write verifies lock ownership explicitly. */ }
   }
 
   function startLockHeartbeat() {
-    if (!lockPath || lockTimer) return;
+    if (!lockPath || !resolvedPath || lockTimer) return;
     lastLockRefreshMs = lockNowMs();
     const intervalMs = Math.max(250, Math.floor(lockTtlMs / 3));
     lockTimer = setInterval(() => {
       if (closed || !lockPath) return;
       try {
-        const now = lockNowMs();
-        const holder = readLockFile(lockPath);
-        if (holder?.ownerId === lockOwnerId && !isLockExpired(holder, now, lockPath, lockTtlMs)) {
-          writeLockHeartbeat(lockPath, lockOwnerId, lockTtlMs, lockNowMs);
-          lastLockRefreshMs = now;
+        if (renewExclusiveStoreLock(resolvedPath, lockPath, lockOwnerId, lockTtlMs, lockNowMs)) {
+          lastLockRefreshMs = lockNowMs();
           return;
         }
         // Lock expired (e.g. after host sleep) or was superseded by another writer:
@@ -788,13 +796,14 @@ export function createGatewayStateStore({
   }
 
   function flush() {
-    if (resolvedPath && dirty && !readOnly && !inStandby) {
+    if (resolvedPath && dirty) {
       assertWritable();
       writeFileFn(resolvedPath, doc, 0o600);
       refreshLockIfDue();
       dirty = false;
+      return { flushed: true, revision: doc.revision };
     }
-    return { flushed: Boolean(resolvedPath && !readOnly && !inStandby), revision: doc.revision };
+    return { flushed: false, revision: doc.revision };
   }
 
   function close() {

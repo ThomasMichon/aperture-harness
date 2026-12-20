@@ -139,6 +139,9 @@ export function createGatewayStateClient({
 
   async function call(op, params = {}) {
     const t = await ensureTransport();
+    if (closed || transport !== t) {
+      throw new GatewayStateClientError('client-closed', 'Gateway state client is closed');
+    }
     const id = randomUUID();
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
