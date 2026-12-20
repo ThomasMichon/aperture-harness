@@ -465,6 +465,27 @@ describe('gateway central state store: schema contracts, backups, and domain inv
     );
     try { recovered.close(); } catch { /* close() refuses flushing dirty state after lock expiry. */ }
 
+    // Clean store whose lock expired (e.g. host sleep) can reacquire & reload via promoteToWriter()
+    const sleepPath = join(workDir, 'sleep-recover.json');
+    const sleepStore = createGatewayStateStore({ statePath: sleepPath, lockTtlMs: 5000, lockNowMs: () => lockClock });
+    lockClock += 6000;
+    assert.throws(
+      () => sleepStore.createTask({ title: 'Fenced until reacquired' }),
+      err => err instanceof StateStoreError && err.code === 'concurrent-writer',
+    );
+    sleepStore.promoteToWriter();
+    assert.ok(sleepStore.createTask({ title: 'Recovered after sleep' }).taskId);
+    sleepStore.close();
+
+    // Newly-created empty/partial lockfile is treated as busy (not immediately reclaimed as expired)
+    const partialPath = join(workDir, 'partial-lock.json');
+    writeFileSync(partialPath, JSON.stringify({ schemaVersion: 1, machines: {}, sessions: {}, tasks: {}, handoffs: {}, assets: {} }));
+    writeFileSync(`${partialPath}.lock`, '');
+    assert.throws(
+      () => createGatewayStateStore({ statePath: partialPath, lockTtlMs: 5000 }),
+      err => err instanceof StateStoreError && err.code === 'concurrent-writer',
+    );
+
     // 6. Failed disk write rolls back in-memory state & revision so idempotent retries never lie
     let failWrites = false;
     const failPath = join(workDir, 'rollback-state.json');
@@ -911,7 +932,10 @@ describe('gateway hub built-in gateway-state provider, presence sync, authorizat
       },
     });
     const errHub = createGatewayHub({
-      verifyAuth: createStaticTokenVerifier({ 'tok-e': { principal: 'op@example.org', roles: ['gateway-client'] } }),
+      verifyAuth: createStaticTokenVerifier({
+        'tok-e': { principal: 'op@example.org', roles: ['gateway-client'] },
+        'tok-e2': { principal: 'other@example.org', roles: ['gateway-client'] },
+      }),
       stateStore: errStore,
       closeStateStore: true,
       onStateError: (err, ctx) => {
@@ -926,6 +950,14 @@ describe('gateway hub built-in gateway-state provider, presence sync, authorizat
       auth: { scheme: 'bearer', token: 'tok-e' },
     });
     await errConn.start();
+    // Even if presence persistence fails (or Hub is in standby), another principal cannot hijack a live machineId!
+    const hijackLive = createGatewayConnector({
+      machineId: 'edge-err',
+      endpoints: [`ws://127.0.0.1:${errAddr.port}/gw`],
+      auth: { scheme: 'bearer', token: 'tok-e2' },
+    });
+    await assert.rejects(() => hijackLive.start(), /machine-unauthorized/u);
+    await hijackLive.close();
     failPresence = true;
     await errConn.close();
     await errSeen;

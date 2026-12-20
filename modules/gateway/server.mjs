@@ -106,10 +106,17 @@ export function createGatewayHub({
       if (!owners.includes(principal)) {
         return { ok: false, message: `Machine "${machineId}" is restricted to authorized principal(s)` };
       }
-    } else if (!admin && activeStateStore && !activeStateStore.closed) {
-      const existing = activeStateStore.getMachine(machineId);
-      if (existing?.principal && existing.principal !== principal) {
-        return { ok: false, message: `Machine "${machineId}" is already bound to principal "${existing.principal}"` };
+    } else if (!admin) {
+      for (const c of connections.values()) {
+        if (c.authenticated && c.machineId === machineId && c.principal && c.principal !== principal) {
+          return { ok: false, message: `Machine "${machineId}" already has a live connection owned by "${c.principal}"` };
+        }
+      }
+      if (activeStateStore && !activeStateStore.closed) {
+        const existing = activeStateStore.getMachine(machineId);
+        if (existing?.principal && existing.principal !== principal) {
+          return { ok: false, message: `Machine "${machineId}" is already bound to principal "${existing.principal}"` };
+        }
       }
     }
     return { ok: true };

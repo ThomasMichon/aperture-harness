@@ -207,8 +207,20 @@ function readLockFile(lockPath) {
   }
 }
 
-function isLockExpired(holder, now) {
-  if (!holder) return true;
+function isLockExpired(holder, now, lockFilePath = null, lockTtlMs = DEFAULT_LOCK_TTL_MS) {
+  if (!holder) {
+    // Treat empty/partially written lock files as busy during their initialization window;
+    // only reclaim corrupt/unreadable locks after lockTtlMs has elapsed since creation/modification.
+    if (lockFilePath) {
+      try {
+        const st = statSync(lockFilePath);
+        if (now - st.mtimeMs < lockTtlMs) return false;
+      } catch {
+        return true;
+      }
+    }
+    return true;
+  }
   if (typeof holder.expiresAtMs === 'number' && Number.isFinite(holder.expiresAtMs)) {
     return now >= holder.expiresAtMs;
   }
@@ -235,7 +247,7 @@ function tryAcquireReclaimMutex(reclaimPath, ownerId, lockTtlMs, nowMs) {
     } catch (err) {
       if (err?.code !== 'EEXIST') return false;
       const holder = readLockFile(reclaimPath);
-      if (isLockExpired(holder, now)) {
+      if (isLockExpired(holder, now, reclaimPath, lockTtlMs)) {
         const tomb = `${reclaimPath}.stale.${randomBytes(4).toString('hex')}`;
         try {
           renameSync(reclaimPath, tomb);
@@ -274,11 +286,12 @@ function acquireExclusiveStoreLock(statePath, ownerId, { lockTtlMs = DEFAULT_LOC
     } catch (err) {
       if (err?.code !== 'EEXIST') throw err;
       const holder = readLockFile(lockPath);
-      if (holder && holder.ownerId === ownerId && !isLockExpired(holder, now)) return lockPath;
-      if (!isLockExpired(holder, now)) {
+      if (holder && holder.ownerId === ownerId && !isLockExpired(holder, now, lockPath, lockTtlMs)) return lockPath;
+      if (!isLockExpired(holder, now, lockPath, lockTtlMs)) {
+        const expDesc = typeof holder?.expiresAtMs === 'number' ? new Date(holder.expiresAtMs).toISOString() : 'initializing';
         throw new StateStoreError(
           'concurrent-writer',
-          `Gateway state ${statePath} is locked by active writer (owner=${holder?.ownerId ?? 'unknown'}, expiresAt=${new Date(holder.expiresAtMs).toISOString()}); drain the previous Hub generation or open in standby mode before promoting`,
+          `Gateway state ${statePath} is locked by active writer (owner=${holder?.ownerId ?? 'initializing'}, expiresAt=${expDesc}); drain the previous Hub generation or open in standby mode before promoting`,
           { lockPath, holder },
         );
       }
@@ -290,10 +303,10 @@ function acquireExclusiveStoreLock(statePath, ownerId, { lockTtlMs = DEFAULT_LOC
       try {
         const recheckedNow = nowMs();
         const rechecked = readLockFile(lockPath);
-        if (rechecked && !isLockExpired(rechecked, recheckedNow)) {
+        if (existsSync(lockPath) && !isLockExpired(rechecked, recheckedNow, lockPath, lockTtlMs)) {
           throw new StateStoreError(
             'concurrent-writer',
-            `Gateway state ${statePath} was acquired by another writer (owner=${rechecked.ownerId}) during reclamation`,
+            `Gateway state ${statePath} was acquired by another writer (owner=${rechecked?.ownerId ?? 'initializing'}) during reclamation`,
             { lockPath, holder: rechecked },
           );
         }
@@ -497,10 +510,24 @@ export function createGatewayStateStore({
       try {
         const now = lockNowMs();
         const holder = readLockFile(lockPath);
-        if (holder?.ownerId === lockOwnerId && !isLockExpired(holder, now)) {
+        if (holder?.ownerId === lockOwnerId && !isLockExpired(holder, now, lockPath, lockTtlMs)) {
           writeLockHeartbeat(lockPath, lockOwnerId, lockTtlMs, lockNowMs);
           lastLockRefreshMs = now;
+          return;
         }
+        // Lock expired (e.g. after host sleep) or was superseded by another writer:
+        // safely reacquire + reload from disk if clean, or step down to standby if another live writer owns it.
+        if (!dirty && resolvedPath) {
+          try {
+            lockPath = acquireExclusiveStoreLock(resolvedPath, lockOwnerId, { lockTtlMs, nowMs: lockNowMs });
+            loadSnapshotFromDisk({ allowPersist: true });
+            lastLockRefreshMs = lockNowMs();
+            return;
+          } catch { /* Another active writer holds the lock; step down to standby below. */ }
+        }
+        inStandby = true;
+        stopLockHeartbeat();
+        lockPath = null;
       } catch { /* Next write verifies lock ownership explicitly. */ }
     }, intervalMs);
     lockTimer.unref();
@@ -625,7 +652,15 @@ export function createGatewayStateStore({
   function promoteToWriter() {
     assertOpen();
     if (readOnly) throw new StateStoreError('read-only', 'Cannot promote a read-only Gateway state store');
-    if (!inStandby) return { promoted: true, revision: doc.revision };
+    if (dirty) {
+      throw new StateStoreError('conflict', 'Cannot reacquire writer lock while unflushed dirty state exists');
+    }
+    if (!inStandby && lockPath) {
+      const holder = readLockFile(lockPath);
+      if (holder?.ownerId === lockOwnerId && !isLockExpired(holder, lockNowMs(), lockPath, lockTtlMs)) {
+        return { promoted: true, revision: doc.revision };
+      }
+    }
     if (resolvedPath) {
       lockPath = acquireExclusiveStoreLock(resolvedPath, lockOwnerId, { lockTtlMs, nowMs: lockNowMs });
     }
@@ -658,7 +693,7 @@ export function createGatewayStateStore({
     }
     if (lockPath) {
       const holder = readLockFile(lockPath);
-      if (!holder || holder.ownerId !== lockOwnerId || isLockExpired(holder, lockNowMs())) {
+      if (!holder || holder.ownerId !== lockOwnerId || isLockExpired(holder, lockNowMs(), lockPath, lockTtlMs)) {
         throw new StateStoreError(
           'concurrent-writer',
           `Gateway state writer lock is missing, expired, or owned by another writer (owner=${holder?.ownerId ?? 'none'})`,
@@ -725,6 +760,7 @@ export function createGatewayStateStore({
       schemaVersion: doc.schemaVersion,
       storeId: doc.storeId,
       revision: doc.revision,
+      standby: inStandby,
       updatedAt: doc.updatedAt,
       counts: {
         machines: Object.keys(doc.machines).length,
