@@ -1,0 +1,293 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { createGatewayStateClient } from './state-client.mjs';
+import { createGatewayStateStore } from './state-store.mjs';
+
+function parseOptionalJson(raw, flagName) {
+  if (raw === undefined || raw === null) return undefined;
+  try {
+    return JSON.parse(String(raw));
+  } catch (err) {
+    throw new Error(`Invalid JSON for --${flagName}: ${err.message}`);
+  }
+}
+
+function parseOptionalInt(raw, flagName) {
+  if (raw === undefined || raw === null) return undefined;
+  const n = Number(raw);
+  if (!Number.isInteger(n)) throw new Error(`Invalid integer for --${flagName}: ${raw}`);
+  return n;
+}
+
+function parseCsv(raw) {
+  if (!raw || typeof raw !== 'string') return undefined;
+  return raw.split(',').map(s => s.trim()).filter(Boolean);
+}
+
+/**
+ * Runs `aperture gateway state <subcommand> ...` either against a live Gateway Hub
+ * (via local connector Named Pipe / Unix socket) or directly against `--state-file`
+ * for offline inspection/backup.
+ */
+export async function runGatewayStateCli(subArgs, flags, { resolvePipe }) {
+  const [sub] = subArgs;
+  if (!sub) {
+    throw new Error(
+      'Usage: gateway state <summary|machines|sessions|session-upsert|tasks|task-create|task-claim|task-renew|task-release|task-complete|task-fail|task-cancel|handoffs|handoff-create|handoff-claim|handoff-consume|handoff-cancel|assets|asset-upsert|asset-reconcile|asset-lease|asset-renew|asset-release|backup>',
+    );
+  }
+
+  let client = null;
+  let localStore = null;
+
+  if (flags['state-file']) {
+    localStore = createGatewayStateStore({
+      statePath: resolve(flags['state-file']),
+      backupDir: flags['backup-dir'] ? resolve(flags['backup-dir']) : null,
+      autoMigrate: flags['no-migrate'] ? false : true,
+    });
+  } else {
+    const pipePath = resolvePipe();
+    client = createGatewayStateClient({
+      pipePath,
+      machineId: flags['hub-machine'] || null,
+      timeoutMs: parseOptionalInt(flags.timeout, 'timeout') ?? 15_000,
+    });
+  }
+
+  const target = localStore || client;
+
+  try {
+    let output;
+    switch (sub) {
+      case 'summary':
+        output = await target.summary();
+        break;
+
+      case 'backup':
+        output = await target.createBackup(flags.reason || 'cli');
+        break;
+
+      case 'machines':
+        output = await target.listMachines({
+          ...(flags.status ? { status: flags.status } : {}),
+          ...(flags.principal ? { principal: flags.principal } : {}),
+          ...(flags.capability ? { capability: flags.capability } : {}),
+          ...(flags.service ? { service: flags.service } : {}),
+        });
+        break;
+
+      case 'sessions':
+        output = await target.listSessions({
+          ...(flags.machine ? { machineId: flags.machine } : {}),
+          ...(flags.status ? { status: flags.status } : {}),
+          ...(flags.owner ? { owner: flags.owner } : {}),
+          ...(flags.provider ? { provider: flags.provider } : {}),
+        });
+        break;
+
+      case 'session-upsert':
+        output = await target.upsertSession({
+          sessionId: flags.id || subArgs[1],
+          machineId: flags.machine,
+          owner: flags.owner ?? null,
+          provider: flags.provider || 'bridge',
+          status: flags.status || 'active',
+          ...(flags.title !== undefined ? { title: flags.title } : {}),
+          ...(flags.activity !== undefined ? { activity: flags.activity } : {}),
+          ...(flags['worktree-asset'] !== undefined ? { worktreeAssetId: flags['worktree-asset'] } : {}),
+          ...(flags['container-id'] !== undefined ? { containerId: flags['container-id'] } : {}),
+          ...(flags['metadata-json'] ? { metadata: parseOptionalJson(flags['metadata-json'], 'metadata-json') } : {}),
+          ...(flags['expected-revision'] !== undefined ? { expectedRevision: parseOptionalInt(flags['expected-revision'], 'expected-revision') } : {}),
+        });
+        break;
+
+      case 'tasks':
+        output = await target.listTasks({
+          ...(flags.status ? { status: flags.status } : {}),
+          ...(flags.kind ? { kind: flags.kind } : {}),
+          ...(flags.machine ? { targetMachineId: flags.machine } : {}),
+        });
+        break;
+
+      case 'task-create':
+        output = await target.createTask({
+          taskId: flags.id || null,
+          kind: flags.kind || 'task',
+          title: flags.title || subArgs[1],
+          targetMachineId: flags.machine || null,
+          createdBy: flags.owner || null,
+          requiredCapabilities: parseCsv(flags.capabilities) || [],
+          payload: parseOptionalJson(flags['payload-json'], 'payload-json') || {},
+          metadata: parseOptionalJson(flags['metadata-json'], 'metadata-json') || {},
+          idempotencyKey: flags['idempotency-key'] || null,
+        });
+        break;
+
+      case 'task-claim':
+        output = await target.claimTask(flags.id || subArgs[1], {
+          owner: flags.owner || 'operator',
+          machineId: flags.machine,
+          sessionId: flags.session || null,
+          ttlSec: parseOptionalInt(flags.ttl, 'ttl') ?? 300,
+          expectedRevision: parseOptionalInt(flags['expected-revision'], 'expected-revision'),
+        });
+        break;
+
+      case 'task-renew':
+        output = await target.renewTaskLease(flags.id || subArgs[1], {
+          leaseId: flags['lease-id'],
+          ttlSec: parseOptionalInt(flags.ttl, 'ttl') ?? 300,
+          ...(flags.status ? { status: flags.status } : {}),
+        });
+        break;
+
+      case 'task-release':
+        output = await target.releaseTask(flags.id || subArgs[1], {
+          leaseId: flags['lease-id'] || null,
+          force: Boolean(flags.force),
+          reason: flags.reason || null,
+        });
+        break;
+
+      case 'task-complete':
+        output = await target.completeTask(flags.id || subArgs[1], {
+          leaseId: flags['lease-id'] || null,
+          force: Boolean(flags.force),
+          result: parseOptionalJson(flags['result-json'], 'result-json') ?? null,
+        });
+        break;
+
+      case 'task-fail':
+        output = await target.failTask(flags.id || subArgs[1], {
+          leaseId: flags['lease-id'] || null,
+          force: Boolean(flags.force),
+          error: flags.error || 'Task failed',
+        });
+        break;
+
+      case 'task-cancel':
+        output = await target.cancelTask(flags.id || subArgs[1], {
+          force: Boolean(flags.force),
+          error: flags.reason || null,
+        });
+        break;
+
+      case 'handoffs':
+        output = await target.listHandoffs({
+          ...(flags.status ? { status: flags.status } : {}),
+          ...(flags['source-machine'] ? { sourceMachineId: flags['source-machine'] } : {}),
+          ...(flags['target-machine'] ? { targetMachineId: flags['target-machine'] } : {}),
+        });
+        break;
+
+      case 'handoff-create':
+        output = await target.createHandoff({
+          handoffId: flags.id || null,
+          title: flags.title || subArgs[1],
+          sourceMachineId: flags['source-machine'] || flags.machine,
+          sourceSessionId: flags['source-session'] || null,
+          targetMachineId: flags['target-machine'] || null,
+          worktreeAssetId: flags['worktree-asset'] || null,
+          createdBy: flags.owner || null,
+          ttlSec: parseOptionalInt(flags.ttl, 'ttl') ?? null,
+          payload: parseOptionalJson(flags['payload-json'], 'payload-json') || {},
+          metadata: parseOptionalJson(flags['metadata-json'], 'metadata-json') || {},
+        });
+        break;
+
+      case 'handoff-claim':
+        output = await target.claimHandoff(flags.id || subArgs[1], {
+          principal: flags.principal || flags.owner || 'operator',
+          machineId: flags.machine,
+          sessionId: flags.session || null,
+        });
+        break;
+
+      case 'handoff-consume':
+        output = await target.consumeHandoff(flags.id || subArgs[1], {
+          principal: flags.principal || flags.owner || 'operator',
+          machineId: flags.machine,
+          sessionId: flags.session || null,
+        });
+        break;
+
+      case 'handoff-cancel':
+        output = await target.cancelHandoff(flags.id || subArgs[1]);
+        break;
+
+      case 'assets':
+        output = await target.listAssets({
+          ...(flags.machine ? { machineId: flags.machine } : {}),
+          ...(flags.kind ? { kind: flags.kind } : {}),
+          ...(flags.repo ? { repo: flags.repo } : {}),
+          ...(flags.branch ? { branch: flags.branch } : {}),
+          ...(flags.owner ? { owner: flags.owner } : {}),
+          ...(flags.status ? { status: flags.status } : {}),
+          ...(flags.leased === true ? { leased: true } : {}),
+        });
+        break;
+
+      case 'asset-upsert':
+        output = await target.upsertAsset({
+          assetId: flags.id || null,
+          kind: flags.kind || 'worktree',
+          machineId: flags.machine,
+          path: flags.path,
+          ...(flags.repo !== undefined ? { repo: flags.repo } : {}),
+          ...(flags.branch !== undefined ? { branch: flags.branch } : {}),
+          ...(flags['head-sha'] !== undefined ? { headSha: flags['head-sha'] } : {}),
+          ...(flags.owner !== undefined ? { owner: flags.owner } : {}),
+          ...(flags.status ? { status: flags.status } : {}),
+          ...(flags['metadata-json'] ? { metadata: parseOptionalJson(flags['metadata-json'], 'metadata-json') } : {}),
+          ...(flags['expected-revision'] !== undefined ? { expectedRevision: parseOptionalInt(flags['expected-revision'], 'expected-revision') } : {}),
+        });
+        break;
+
+      case 'asset-reconcile': {
+        if (!flags.file) throw new Error('Usage: gateway state asset-reconcile --machine <id> --file <probe.json> [--kind <kind>] [--root-path <path>]');
+        const raw = JSON.parse(readFileSync(resolve(flags.file), 'utf8').replace(/^\uFEFF/u, ''));
+        const observed = Array.isArray(raw) ? raw : raw.observed;
+        output = await target.reconcileAssets({
+          machineId: flags.machine || raw.machineId,
+          observed,
+          scopeKind: flags.kind || raw.scopeKind || null,
+          rootPath: flags['root-path'] || raw.rootPath || null,
+          defaultOwner: flags.owner || null,
+        });
+        break;
+      }
+
+      case 'asset-lease':
+        output = await target.acquireAssetLease(flags.id || subArgs[1], {
+          holder: flags.holder || flags.owner || 'operator',
+          sessionId: flags.session || null,
+          purpose: flags.purpose || 'work',
+          ttlSec: parseOptionalInt(flags.ttl, 'ttl') ?? 900,
+          expectedRevision: parseOptionalInt(flags['expected-revision'], 'expected-revision'),
+        });
+        break;
+
+      case 'asset-renew':
+        output = await target.renewAssetLease(flags.id || subArgs[1], {
+          leaseId: flags['lease-id'],
+          ttlSec: parseOptionalInt(flags.ttl, 'ttl') ?? 900,
+        });
+        break;
+
+      case 'asset-release':
+        output = await target.releaseAssetLease(flags.id || subArgs[1], {
+          leaseId: flags['lease-id'] || null,
+          force: Boolean(flags.force),
+        });
+        break;
+
+      default:
+        throw new Error(`Unknown gateway state subcommand: ${sub}`);
+    }
+    console.log(JSON.stringify(output));
+  } finally {
+    client?.close();
+    localStore?.close();
+  }
+}

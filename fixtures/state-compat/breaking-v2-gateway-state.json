@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 2,
+  "storeId": "breaking-v2-store",
+  "revision": 42,
+  "machines": {
+    "node-v2-alpha": {
+      "machineId": "node-v2-alpha",
+      "status": "online"
+    }
+  },
+  "assets": {
+    "asset-v2-worktree": {
+      "assetId": "asset-v2-worktree",
+      "kind": "worktree",
+      "machineId": "node-v2-alpha",
+      "path": "/srv/worktrees/v2-only"
+    }
+  }
+}

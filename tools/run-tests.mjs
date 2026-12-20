@@ -20,6 +20,7 @@ const HYGIENE_SCRIPT = join(REPO_ROOT, 'tools', 'hygiene-lint.mjs');
 const CLI_ENTRY = join(REPO_ROOT, 'modules', 'gateway', 'cli.mjs');
 const UNIT_FILES = [
   join(REPO_ROOT, 'tools', 'test-gateway.mjs'),
+  join(REPO_ROOT, 'tools', 'test-gateway-state.mjs'),
   join(REPO_ROOT, 'tools', 'test-ssh-and-broker.mjs'),
   join(REPO_ROOT, 'tools', 'test-containers.mjs'),
   join(REPO_ROOT, 'tools', 'test-gantry.mjs'),

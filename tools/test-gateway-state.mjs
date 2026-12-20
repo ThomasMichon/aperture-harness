@@ -1,0 +1,511 @@
+import assert from 'node:assert/strict';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { request as httpRequest } from 'node:http';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { after, before, describe, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { createStaticTokenVerifier } from '../modules/gateway/auth.mjs';
+import { main as gatewayCliMain } from '../modules/gateway/cli.mjs';
+import { createGatewayConnector, defaultConnectorPipe } from '../modules/gateway/connector.mjs';
+import { createGatewayHub } from '../modules/gateway/server.mjs';
+import { GatewayStateClientError, createGatewayStateClient } from '../modules/gateway/state-client.mjs';
+import { GATEWAY_STATE_SERVICE } from '../modules/gateway/state-service.mjs';
+import {
+  GATEWAY_STATE_SCHEMA_VERSION, StateStoreError, canonicalAssetPathKey,
+  createGatewayStateStore, deriveAssetId,
+} from '../modules/gateway/state-store.mjs';
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const FIXTURES_DIR = join(REPO_ROOT, 'fixtures', 'state-compat');
+
+function httpGetJson(url) {
+  return new Promise((resolvePromise, reject) => {
+    const req = httpRequest(url, res => {
+      const chunks = [];
+      res.on('data', c => chunks.push(c));
+      res.on('end', () => {
+        try { resolvePromise({ status: res.statusCode, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) }); }
+        catch (err) { reject(err); }
+      });
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+describe('gateway central state store: schema contracts, backups, and domain invariants', () => {
+  let workDir;
+
+  before(() => {
+    workDir = mkdtempSync(join(tmpdir(), 'aperture-gw-state-unit-'));
+  });
+
+  after(() => {
+    rmSync(workDir, { recursive: true, force: true });
+  });
+
+  test('N-1 legacy fixture migrates atomically with automatic pre-migration backup', () => {
+    const statePath = join(workDir, 'legacy-state.json');
+    const backupDir = join(workDir, 'legacy-backups');
+    copyFileSync(join(FIXTURES_DIR, 'n-minus-1-legacy-gateway-state.json'), statePath);
+
+    const store = createGatewayStateStore({ statePath, backupDir });
+    assert.equal(store.schemaVersion, GATEWAY_STATE_SCHEMA_VERSION);
+    assert.ok(store.lastMigration, 'Expected automatic legacy migration record');
+    assert.equal(store.lastMigration.fromVersion, 0);
+    assert.equal(store.lastMigration.toVersion, 1);
+    assert.ok(existsSync(store.lastMigration.backupPath), 'Expected pre-migration backup snapshot on disk');
+
+    const backupDoc = JSON.parse(readFileSync(store.lastMigration.backupPath, 'utf8'));
+    assert.equal(backupDoc.schemaVersion, undefined, 'Backup must preserve exact pre-migration contents');
+
+    const machine = store.getMachine('workstation-a');
+    assert.equal(machine.status, 'online');
+    assert.equal(machine.revision, 1);
+    const asset = store.getAsset('asset-legacy-wt');
+    assert.equal(asset.repo, 'example-org/demo-repo');
+
+    const persisted = JSON.parse(readFileSync(statePath, 'utf8'));
+    assert.equal(persisted.schemaVersion, 1);
+    store.close();
+  });
+
+  test('N+1 future fixture tolerates and preserves unknown fields at root and across all 5 collections on RMW', () => {
+    const statePath = join(workDir, 'future-state.json');
+    copyFileSync(join(FIXTURES_DIR, 'n-plus-1-future-gateway-state.json'), statePath);
+
+    const store = createGatewayStateStore({ statePath });
+    store.upsertMachine({ machineId: 'workstation-a', status: 'draining' });
+    store.updateSessionStatus('sess-future-1', { status: 'idle', activity: 'paused' });
+    store.claimTask('task-future-1', { owner: 'operator@example.org', machineId: 'workstation-a', ttlSec: 120 });
+    store.claimHandoff('handoff-future-1', { principal: 'operator@example.org', machineId: 'workstation-a' });
+    store.upsertAsset({
+      assetId: 'asset-future-1',
+      machineId: 'workstation-a',
+      path: '/srv/worktrees/future-wt',
+      branch: 'feat/updated',
+    });
+    store.close();
+
+    const persisted = JSON.parse(readFileSync(statePath, 'utf8'));
+    assert.deepEqual(persisted.futureTopLevelCluster, { region: 'west', replicaEpoch: 7 });
+    assert.deepEqual(persisted.machines['workstation-a'].futureMachineMeta, { gpuClass: 'a100', tier: 2 });
+    assert.equal(persisted.sessions['sess-future-1'].futureSessionFlag, true);
+    assert.equal(persisted.tasks['task-future-1'].futureTaskPriority, 99);
+    assert.equal(persisted.handoffs['handoff-future-1'].futureHandoffTag, 'alpha');
+    assert.deepEqual(persisted.assets['asset-future-1'].futureAssetChecksums, { tree: 'abc123' });
+  });
+
+  test('breaking v2 fixture refuses activation before opening and names affected records and backup path', () => {
+    const statePath = join(workDir, 'breaking-v2.json');
+    const backupDir = join(workDir, 'v2-backups');
+    mkdirSync(backupDir, { recursive: true });
+    const fakeBackup = join(backupDir, 'breaking-v2.pre-migrate-v1-to-v2-2026-06-01.json');
+    writeFileSync(fakeBackup, '{"schemaVersion":1}\n');
+    copyFileSync(join(FIXTURES_DIR, 'breaking-v2-gateway-state.json'), statePath);
+
+    assert.throws(
+      () => createGatewayStateStore({ statePath, backupDir }),
+      err => {
+        assert.ok(err instanceof StateStoreError);
+        assert.equal(err.code, 'unsupported-schema-version');
+        assert.match(err.message, /schemaVersion 2/u);
+        assert.match(err.message, /machines=1/u);
+        assert.match(err.message, /assets=1/u);
+        assert.match(err.message, /machines\/node-v2-alpha/u);
+        assert.match(err.message, /assets\/asset-v2-worktree/u);
+        assert.ok(err.message.includes(fakeBackup), 'Refusal must name latest pre-migration backup path');
+        return true;
+      },
+    );
+  });
+
+  test('sessions CAS, tasks lease claim/renew/expiry/reclaim, and handoffs exactly-once consume', () => {
+    let clock = Date.parse('2026-07-01T00:00:00.000Z');
+    const store = createGatewayStateStore({
+      statePath: join(workDir, 'domain-state.json'),
+      nowMs: () => clock,
+    });
+
+    // Sessions CAS
+    const s1 = store.upsertSession({ sessionId: 'sess-1', machineId: 'node-a', owner: 'op@example.org', title: 'Build' });
+    assert.equal(s1.revision, 1);
+    assert.throws(
+      () => store.updateSessionStatus('sess-1', { status: 'idle', expectedRevision: 99 }),
+      err => err instanceof StateStoreError && err.code === 'conflict',
+    );
+    const s2 = store.updateSessionStatus('sess-1', { status: 'idle', expectedRevision: 1 });
+    assert.equal(s2.revision, 2);
+
+    // Tasks: idempotent create, atomic claim, double-claim rejection, renew, expiry reclaim, complete
+    const tA = store.createTask({ title: 'Run tests', idempotencyKey: 'idem-1', createdBy: 'op@example.org' });
+    const tB = store.createTask({ title: 'Run tests', idempotencyKey: 'idem-1', createdBy: 'op@example.org' });
+    assert.equal(tA.taskId, tB.taskId);
+
+    const claim1 = store.claimTask(tA.taskId, { owner: 'worker-1', machineId: 'node-a', ttlSec: 30 });
+    assert.equal(claim1.task.status, 'claimed');
+    assert.throws(
+      () => store.claimTask(tA.taskId, { owner: 'worker-2', machineId: 'node-b', ttlSec: 30 }),
+      err => err instanceof StateStoreError && err.code === 'lease-conflict',
+    );
+    const renewed = store.renewTaskLease(tA.taskId, { leaseId: claim1.lease.leaseId, ttlSec: 60, status: 'running' });
+    assert.equal(renewed.task.status, 'running');
+
+    // Advance clock past lease expiry -> worker-2 can reclaim atomically
+    clock += 61_000;
+    const claim2 = store.claimTask(tA.taskId, { owner: 'worker-2', machineId: 'node-b', ttlSec: 60 });
+    assert.equal(claim2.lease.owner, 'worker-2');
+    assert.notEqual(claim2.lease.leaseId, claim1.lease.leaseId);
+
+    // Stale leaseId cannot complete
+    assert.throws(
+      () => store.completeTask(tA.taskId, { leaseId: claim1.lease.leaseId, result: { ok: true } }),
+      err => err instanceof StateStoreError && err.code === 'lease-conflict',
+    );
+    const done = store.completeTask(tA.taskId, { leaseId: claim2.lease.leaseId, result: { passed: 10 } });
+    assert.equal(done.status, 'completed');
+    assert.equal(done.claim, null);
+
+    // Handoffs: exactly-once consume & TTL expiry
+    const h = store.createHandoff({
+      title: 'Continue step 3',
+      sourceMachineId: 'node-a',
+      createdBy: 'op@example.org',
+      payload: { next: 'build' },
+      ttlSec: 120,
+    });
+    const claimed = store.claimHandoff(h.handoffId, { principal: 'op@example.org', machineId: 'node-b', sessionId: 'sess-2' });
+    assert.equal(claimed.status, 'claimed');
+    // Different session/machine cannot steal claimed handoff
+    assert.throws(
+      () => store.consumeHandoff(h.handoffId, { principal: 'other@example.org', machineId: 'node-c' }),
+      err => err instanceof StateStoreError && err.code === 'handoff-claimed',
+    );
+    const consumed = store.consumeHandoff(h.handoffId, { principal: 'op@example.org', machineId: 'node-b', sessionId: 'sess-2' });
+    assert.equal(consumed.status, 'consumed');
+    assert.throws(
+      () => store.consumeHandoff(h.handoffId, { principal: 'op@example.org', machineId: 'node-b', sessionId: 'sess-2' }),
+      err => err instanceof StateStoreError && err.code === 'handoff-already-consumed',
+    );
+
+    const expH = store.createHandoff({ title: 'Short baton', sourceMachineId: 'node-a', ttlSec: 5 });
+    clock += 6_000;
+    assert.throws(
+      () => store.consumeHandoff(expH.handoffId, { principal: 'op@example.org', machineId: 'node-b' }),
+      err => err instanceof StateStoreError && err.code === 'handoff-expired',
+    );
+
+    store.close();
+    assert.throws(
+      () => store.summary(),
+      err => err instanceof StateStoreError && err.code === 'store-closed',
+    );
+  });
+
+  test('machine-resident assets: deterministic IDs, stateless probe reconcile preserving owner/lease, and lease contention', () => {
+    let clock = Date.parse('2026-07-02T00:00:00.000Z');
+    const store = createGatewayStateStore({
+      statePath: join(workDir, 'assets-state.json'),
+      nowMs: () => clock,
+    });
+
+    assert.equal(deriveAssetId('node-a', 'D:\\src\\repo\\'), deriveAssetId('node-a', 'd:\\src\\repo'));
+    assert.equal(canonicalAssetPathKey('D:\\Src\\Repo\\'), 'd:/src/repo');
+
+    // Initial disk probe discovers two worktrees under D:\src\worktrees
+    const r1 = store.reconcileAssets({
+      machineId: 'node-a',
+      scopeKind: 'worktree',
+      rootPath: 'D:\\src\\worktrees',
+      defaultOwner: 'op@example.org',
+      observed: [
+        { path: 'D:\\src\\worktrees\\wt-1', repo: 'example-org/app', branch: 'feat/a', headSha: 'aaa111' },
+        { path: 'D:\\src\\worktrees\\wt-2', repo: 'example-org/app', branch: 'feat/b', headSha: 'bbb222' },
+      ],
+    });
+    assert.equal(r1.created.length, 2);
+    const wt1Id = deriveAssetId('node-a', 'D:\\src\\worktrees\\wt-1');
+    const wt2Id = deriveAssetId('node-a', 'D:\\src\\worktrees\\wt-2');
+
+    // Acquire leases on both worktrees; verify contention from another holder
+    const lease1 = store.acquireAssetLease(wt1Id, { holder: 'op@example.org', sessionId: 'sess-1', ttlSec: 600 });
+    store.acquireAssetLease(wt2Id, { holder: 'op@example.org', sessionId: 'sess-2', ttlSec: 600 });
+    assert.throws(
+      () => store.acquireAssetLease(wt1Id, { holder: 'other@example.org', sessionId: 'sess-3', ttlSec: 600 }),
+      err => err instanceof StateStoreError && err.code === 'lease-conflict',
+    );
+
+    // Second disk probe: wt-1 moved to new branch/headSha; wt-2 disappeared from disk!
+    const r2 = store.reconcileAssets({
+      machineId: 'node-a',
+      scopeKind: 'worktree',
+      rootPath: 'D:\\src\\worktrees',
+      observed: [
+        { path: 'D:\\src\\worktrees\\wt-1', repo: 'example-org/app', branch: 'feat/a-v2', headSha: 'ccc333' },
+      ],
+    });
+    assert.deepEqual(r2.updated, [wt1Id]);
+    assert.deepEqual(r2.markedMissing, [wt2Id]);
+    assert.equal(r2.missingWithActiveLease.length, 1);
+    assert.equal(r2.missingWithActiveLease[0].assetId, wt2Id);
+
+    const wt1 = store.getAsset(wt1Id);
+    assert.equal(wt1.branch, 'feat/a-v2');
+    assert.equal(wt1.owner, 'op@example.org', 'Probe reconcile must preserve Gateway-owned owner');
+    assert.equal(wt1.lease.leaseId, lease1.lease.leaseId, 'Probe reconcile must preserve live lease');
+    assert.equal(store.getAsset(wt2Id).status, 'missing');
+
+    // Invalid batch (second item outside rootPath) must NOT partially mutate state!
+    const revBeforeBad = store.revision;
+    assert.throws(
+      () => store.reconcileAssets({
+        machineId: 'node-a',
+        scopeKind: 'worktree',
+        rootPath: 'D:\\src\\worktrees',
+        observed: [
+          { path: 'D:\\src\\worktrees\\wt-3', repo: 'example-org/app', branch: 'feat/c' },
+          { path: 'D:\\other\\escape', repo: 'example-org/app', branch: 'main' },
+        ],
+      }),
+      err => err instanceof StateStoreError && err.code === 'invalid-input',
+    );
+    assert.equal(store.revision, revBeforeBad);
+    assert.equal(store.getAsset(deriveAssetId('node-a', 'D:\\src\\worktrees\\wt-3')), null);
+
+    // Release lease & verify expiry takeover
+    const released = store.releaseAssetLease(wt1Id, { leaseId: lease1.lease.leaseId });
+    assert.equal(released.lease, null);
+    clock += 601_000;
+    const takeover = store.acquireAssetLease(wt2Id, { holder: 'other@example.org', sessionId: 'sess-9', ttlSec: 120 });
+    assert.equal(takeover.lease.holder, 'other@example.org');
+
+    store.close();
+  });
+});
+
+describe('gateway hub built-in gateway-state provider, presence sync, authorization, and CLI', () => {
+  let workDir, statePath, hub, wsUrl, pipeA, connA, connB, connReadOnly, connAdmin;
+
+  before(async () => {
+    workDir = mkdtempSync(join(tmpdir(), 'aperture-gw-state-e2e-'));
+    statePath = join(workDir, 'hub-state.json');
+    const verifyAuth = createStaticTokenVerifier({
+      'tok-a': { principal: 'operator@example.org', roles: ['gateway-client'] },
+      'tok-b': { principal: 'operator@example.org', roles: ['gateway-client'] },
+      'tok-other': { principal: 'other@example.org', roles: ['gateway-client'] },
+      'tok-ro': { principal: 'viewer@example.org', roles: ['state-reader'] },
+      'tok-admin': { principal: 'admin@example.org', roles: ['gateway-client', 'gateway-admin'] },
+    });
+    hub = createGatewayHub({
+      verifyAuth,
+      statePath,
+      hubMachineId: 'hub-primary',
+      hubGeneration: 3,
+    });
+    const addr = await hub.listen(0, '127.0.0.1');
+    wsUrl = `ws://127.0.0.1:${addr.port}/gw`;
+    pipeA = defaultConnectorPipe(`gw-state-test-${Date.now()}`);
+
+    connA = createGatewayConnector({
+      machineId: 'edge-a',
+      endpoints: [wsUrl],
+      auth: { scheme: 'bearer', token: 'tok-a' },
+      pipePath: pipeA,
+    });
+    connB = createGatewayConnector({
+      machineId: 'edge-b',
+      endpoints: [wsUrl],
+      auth: { scheme: 'bearer', token: 'tok-b' },
+    });
+    connReadOnly = createGatewayConnector({
+      machineId: 'edge-ro',
+      endpoints: [wsUrl],
+      auth: { scheme: 'bearer', token: 'tok-ro' },
+    });
+    connAdmin = createGatewayConnector({
+      machineId: 'edge-admin',
+      endpoints: [wsUrl],
+      auth: { scheme: 'bearer', token: 'tok-admin' },
+    });
+    await Promise.all([connA.start(), connB.start(), connReadOnly.start(), connAdmin.start()]);
+  });
+
+  after(async () => {
+    await Promise.all([
+      connA?.close(),
+      connB?.close(),
+      connReadOnly?.close(),
+      connAdmin?.close(),
+    ]);
+    await hub?.close();
+    rmSync(workDir, { recursive: true, force: true });
+  });
+
+  test('discover exposes built-in gateway-state authority, blocks hijacking, and /healthz reports state summary', async () => {
+    const providers = await connA.discover({ service: GATEWAY_STATE_SERVICE });
+    assert.equal(providers.length, 1);
+    assert.equal(providers[0].role, 'authority');
+    assert.equal(providers[0].machineId, 'hub-primary');
+    assert.equal(providers[0].generation, 3);
+
+    await assert.rejects(
+      () => connB.registerProvider({
+        service: GATEWAY_STATE_SERVICE,
+        role: 'authority',
+        generation: 99,
+        onStream: () => ({ ok: true }),
+      }),
+      /reserved by the Gateway Hub/u,
+    );
+
+    const health = await httpGetJson(wsUrl.replace('ws://', 'http://').replace('/gw', '/healthz'));
+    assert.equal(health.status, 200);
+    assert.equal(health.body.ok, true);
+    assert.equal(health.body.state.schemaVersion, 1);
+    assert.ok(health.body.state.counts.onlineMachines >= 4);
+  });
+
+  test('live fleet presence tracks peer-switchover without false offline flicker', async () => {
+    const client = createGatewayStateClient({ connector: connA });
+    try {
+      // Simulate Gen N+1 connector for edge-b joining alongside Gen N
+      const connBGen2 = createGatewayConnector({
+        machineId: 'edge-b',
+        endpoints: [wsUrl],
+        auth: { scheme: 'bearer', token: 'tok-b' },
+      });
+      await connBGen2.start();
+      await connBGen2.registerProvider({
+        service: 'ssh',
+        role: 'user',
+        generation: 2,
+        onStream: () => ({ ok: true }),
+      });
+
+      // Gen N disconnects while Gen N+1 stays live -> edge-b MUST stay online!
+      await connB.close();
+      connB = null;
+      const mid = await client.getMachine('edge-b');
+      assert.equal(mid.status, 'online');
+      assert.equal(mid.generation, 2);
+      assert.equal(mid.providers.length, 1);
+
+      // Now Gen N+1 closes -> edge-b transitions cleanly to offline
+      await connBGen2.close();
+      const afterClose = await client.getMachine('edge-b');
+      assert.equal(afterClose.status, 'offline');
+      assert.deepEqual(afterClose.providers, []);
+    } finally {
+      client.close();
+    }
+  });
+
+  test('end-to-end Named Pipe client, principal/machine authorization, and persistence across restart', async () => {
+    const pipeClient = createGatewayStateClient({ pipePath: pipeA });
+    const roClient = createGatewayStateClient({ connector: connReadOnly });
+    const adminClient = createGatewayStateClient({ connector: connAdmin });
+
+    try {
+      // edge-a reconciles its own worktrees over local Named Pipe; Hub stamps authenticated principal
+      const rec = await pipeClient.reconcileAssets({
+        machineId: 'edge-a',
+        observed: [{ path: '/srv/worktrees/live-wt', kind: 'worktree', repo: 'example-org/hub', branch: 'main' }],
+      });
+      assert.equal(rec.created.length, 1);
+      const asset = await pipeClient.getAsset(rec.created[0]);
+      assert.equal(asset.owner, 'operator@example.org');
+
+      // Non-admin edge-a CANNOT forge another machine's disk probe (concrete harm: wrong machine)
+      await assert.rejects(
+        () => pipeClient.reconcileAssets({
+          machineId: 'edge-b',
+          observed: [{ path: '/srv/worktrees/forged', kind: 'worktree' }],
+        }),
+        err => err instanceof GatewayStateClientError && err.code === 'forbidden',
+      );
+
+      // Read-only role can read summary/assets, CANNOT mutate
+      const roSummary = await roClient.summary();
+      assert.ok(roSummary.counts.assets >= 1);
+      await assert.rejects(
+        () => roClient.createTask({ title: 'Unauthorized write' }),
+        err => err instanceof GatewayStateClientError && err.code === 'forbidden',
+      );
+
+      // Admin role can create backup and manage cross-machine state without clobbering existing asset owner
+      const backup = await adminClient.createBackup('pre-upgrade');
+      assert.ok(existsSync(backup.backupPath));
+      const updatedByAdmin = await adminClient.upsertAsset({
+        assetId: asset.assetId,
+        machineId: 'edge-a',
+        path: '/srv/worktrees/live-wt',
+        branch: 'feat/admin-check',
+      });
+      assert.equal(updatedByAdmin.owner, 'operator@example.org', 'Partial upsert without owner must preserve existing owner');
+
+      const task = await pipeClient.createTask({ title: 'Check satellite', payload: { target: 'bridge' } });
+      assert.equal(task.createdBy, 'operator@example.org');
+      const claimed = await pipeClient.claimTask(task.taskId, { sessionId: 'sess-edge-a', ttlSec: 60 });
+      assert.equal(claimed.lease.machineId, 'edge-a');
+      assert.equal(claimed.lease.owner, 'operator@example.org');
+
+      // Another non-admin principal cannot steal/release/complete edge-a's task or asset lease even if it knows leaseId
+      const leaseOnAsset = await pipeClient.acquireAssetLease(asset.assetId, { sessionId: 'sess-edge-a', ttlSec: 300 });
+      const verifyOther = createGatewayConnector({
+        machineId: 'edge-other',
+        endpoints: [wsUrl],
+        auth: { scheme: 'bearer', token: 'tok-other' },
+      });
+      await verifyOther.start();
+      const otherClient = createGatewayStateClient({ connector: verifyOther });
+      try {
+        await assert.rejects(
+          () => otherClient.completeTask(task.taskId, { leaseId: claimed.lease.leaseId, result: { stolen: true } }),
+          err => err instanceof GatewayStateClientError && err.code === 'forbidden',
+        );
+        await assert.rejects(
+          () => otherClient.releaseAssetLease(asset.assetId, { leaseId: leaseOnAsset.lease.leaseId }),
+          err => err instanceof GatewayStateClientError && err.code === 'forbidden',
+        );
+      } finally {
+        otherClient.close();
+        await verifyOther.close();
+      }
+
+      // CLI `gateway state` subcommands work live via --pipe and offline via --state-file
+      const origLog = console.log;
+      const lines = [];
+      console.log = s => lines.push(s);
+      try {
+        await gatewayCliMain(['state', 'summary', '--pipe', pipeA]);
+        await gatewayCliMain(['state', 'assets', '--state-file', statePath, '--machine', 'edge-a']);
+      } finally {
+        console.log = origLog;
+      }
+      const cliSummary = JSON.parse(lines[0]);
+      assert.equal(cliSummary.schemaVersion, 1);
+      assert.ok(cliSummary.counts.tasks >= 1);
+      const cliAssets = JSON.parse(lines[1]);
+      assert.equal(cliAssets.length, 1);
+      assert.equal(cliAssets[0].path, '/srv/worktrees/live-wt');
+    } finally {
+      pipeClient.close();
+      roClient.close();
+      adminClient.close();
+    }
+
+    // Close Hub cleanly and verify persisted state reloads intact from disk
+    await connA.close();
+    await connReadOnly.close();
+    await connAdmin.close();
+    connA = connReadOnly = connAdmin = null;
+    await hub.close();
+    assert.equal(hub.stateStore.closed, true);
+
+    const reloaded = createGatewayStateStore({ statePath });
+    assert.equal(reloaded.listAssets({ machineId: 'edge-a' }).length, 1);
+    assert.equal(reloaded.listTasks().length, 1);
+    reloaded.close();
+  });
+});
