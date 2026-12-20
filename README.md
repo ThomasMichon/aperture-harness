@@ -7,8 +7,9 @@ A Switchframe-managed suite of composable tools, services, and plugins for conta
 - **Gantry (`modules/gantry/`)** — declarative multi-machine & container fleet manager and auto-deployer, pluggable machine drivers (`local`, `ssh`, external CLI drivers via Switchframe overlays), Azure Bastion & Cloudflare Tunnel carriers, and unified sync-backed machine maintenance (`maintain`).
 - **Aperture Gateway (`modules/gateway/`)** — a tunnel-service container where providers broadcast named capabilities and roles (`authority`, `proxy`, `provider`, `user`, `admin`), paired with a thin host-native connector, zero static localhost ports (per-user Named Pipe / Unix domain socket), pluggable carriers & auth verifiers (including live Authelia/OIDC JWKS), parallel namespaced SSH config with conflict detection (`60-aperture-gw-<namespace>.conf`), and dual-tier SSH with local-desktop UAC admin-grant brokering.
 - **Container Manager (`modules/containers/`)** — lightweight Podman / rootless OCI lifecycle wrapper (native Linux, Windows Hyper-V preferred / WSL supported, macOS) with layered `allowedEngines` policy, repeat-safe `deploy`, scoped `aperture.managed=true` ownership, and bounded pruning.
-- **Vault** *(Phase 2B)* — thin host auth relay brokering short-lived, scope-bound credentials on demand into Gateway and containerized MCP proxies.
-- **Bridge & Chamber** *(Phase 3 — containerized satellites)* — replaceable OCI containers for agent sessions, dispatch, messaging, handoffs, and isolated build/test/worktree workspaces backed by Gateway's central state store.
+- **Vault (`modules/vault/`)** — thin host auth relay brokering short-lived, scope-bound credentials on demand into Gateway and containerized MCP proxies.
+- **Bridge (`modules/bridge/`)** — stateless, replaceable OCI container satellite hosting pluggable agent session backends (`stdio-ndjson` AHP/SDK workers and headless command adapters), queued task dispatch, cross-machine peer messaging/asks, and exactly-once handoff batons backed solely by Gateway's central `gateway-state` store.
+- **Chamber** *(Phase 3C — containerized satellite)* — replaceable OCI containers for isolated build/test/worktree workspaces mounting tracked host paths.
 
 ## Design principles
 
