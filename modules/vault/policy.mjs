@@ -30,10 +30,18 @@ export function defaultVaultRuntimeDir({ localAppData = process.env.LOCALAPPDATA
 }
 
 export function defaultVaultPipe(scopeKey = 'default', runtimeDir = null, generation = null) {
-  const hash = createHash('sha256').update(String(scopeKey)).digest('hex').slice(0, 16);
+  const resolvedRuntime = runtimeDir || defaultVaultRuntimeDir();
   const genSuffix = Number.isSafeInteger(generation) && generation > 0 ? `-g${generation}` : '';
-  if (process.platform === 'win32') return `\\\\.\\pipe\\aperture-vault-${hash}${genSuffix}`;
-  const baseDir = runtimeDir || process.env.XDG_RUNTIME_DIR || join(tmpdir(), `aperture-vault-${process.getuid?.() ?? 'u'}`);
+  if (process.platform === 'win32') {
+    const userKey = String(process.env.USERNAME || process.env.USER || homedir()).toLowerCase();
+    const hash = createHash('sha256')
+      .update(JSON.stringify([userKey, resolvedRuntime.toLowerCase(), String(scopeKey)]))
+      .digest('hex')
+      .slice(0, 16);
+    return `\\\\.\\pipe\\aperture-vault-${hash}${genSuffix}`;
+  }
+  const hash = createHash('sha256').update(String(scopeKey)).digest('hex').slice(0, 16);
+  const baseDir = runtimeDir || defaultVaultRuntimeDir() || process.env.XDG_RUNTIME_DIR || join(tmpdir(), `aperture-vault-${process.getuid?.() ?? 'u'}`);
   return join(baseDir, `aperture-vault-${hash}${genSuffix}.sock`);
 }
 
@@ -157,6 +165,7 @@ export function validateVaultBinding(raw, { label = 'vault binding' } = {}) {
     ? null
     : String(raw.account).trim() || null;
   const allowInsecureLoopback = Boolean(raw.allowInsecureLoopback);
+  const allowReusableHeader = Boolean(raw.allowReusableHeader);
   const params = raw.params && typeof raw.params === 'object' && !Array.isArray(raw.params)
     ? { ...raw.params }
     : {};
@@ -176,8 +185,29 @@ export function validateVaultBinding(raw, { label = 'vault binding' } = {}) {
     maxTtlSec,
     account,
     allowInsecureLoopback,
+    allowReusableHeader,
     params,
   };
+}
+
+function normalizeBindingsMap(rawBindings, { label = 'vault config', validate = false } = {}) {
+  const out = {};
+  if (Array.isArray(rawBindings)) {
+    for (const entry of rawBindings) {
+      if (!entry || typeof entry !== 'object') continue;
+      const item = validate ? validateVaultBinding(entry, { label: `${label} binding` }) : entry;
+      const key = item.id;
+      if (typeof key === 'string' && key.trim()) out[key.trim()] = item;
+    }
+  } else if (rawBindings && typeof rawBindings === 'object') {
+    for (const [key, entry] of Object.entries(rawBindings)) {
+      if (!entry || typeof entry !== 'object') continue;
+      const merged = { id: entry.id || key, ...entry };
+      const item = validate ? validateVaultBinding(merged, { label: `${label} binding "${key}"` }) : merged;
+      out[item.id || key] = item;
+    }
+  }
+  return out;
 }
 
 export function loadVaultConfig(configPath = defaultVaultConfigPath()) {
@@ -192,19 +222,7 @@ export function loadVaultConfig(configPath = defaultVaultConfigPath()) {
   const raw = readVersionedState(configPath, { supportedVersion: VAULT_SCHEMA_VERSION, label: configPath });
   assertNoInlineSecrets(raw, configPath);
 
-  const bindingsOut = {};
-  const rawBindings = raw.bindings;
-  if (Array.isArray(rawBindings)) {
-    for (const entry of rawBindings) {
-      const v = validateVaultBinding(entry, { label: `${configPath} binding` });
-      bindingsOut[v.id] = v;
-    }
-  } else if (rawBindings && typeof rawBindings === 'object') {
-    for (const [key, entry] of Object.entries(rawBindings)) {
-      const v = validateVaultBinding({ id: entry?.id || key, ...entry }, { label: `${configPath} binding "${key}"` });
-      bindingsOut[v.id] = v;
-    }
-  }
+  const bindingsOut = normalizeBindingsMap(raw.bindings, { label: configPath, validate: true });
 
   return {
     ...raw,
@@ -225,7 +243,8 @@ export function saveVaultConfig(configPath, configObj) {
   let finalDoc = { schemaVersion: VAULT_SCHEMA_VERSION, ...toPersist };
   if (existsSync(configPath)) {
     const existing = readVersionedState(configPath, { supportedVersion: VAULT_SCHEMA_VERSION, label: configPath });
-    finalDoc = mergeVersionedState(existing, finalDoc, { supportedVersion: VAULT_SCHEMA_VERSION, label: configPath });
+    const normalizedExisting = { ...existing, bindings: normalizeBindingsMap(existing.bindings, { label: configPath }) };
+    finalDoc = mergeVersionedState(normalizedExisting, finalDoc, { supportedVersion: VAULT_SCHEMA_VERSION, label: configPath });
   }
   writeVersionedStateAtomic(configPath, finalDoc, {
     supportedVersion: VAULT_SCHEMA_VERSION,
@@ -240,11 +259,9 @@ export function upsertVaultBinding(configPath, rawBinding) {
   const existing = existsSync(configPath)
     ? readVersionedState(configPath, { supportedVersion: VAULT_SCHEMA_VERSION, label: configPath })
     : { schemaVersion: VAULT_SCHEMA_VERSION, bindings: {} };
-  const currentBindings = existing.bindings && typeof existing.bindings === 'object' && !Array.isArray(existing.bindings)
-    ? { ...existing.bindings }
-    : {};
+  const currentBindings = normalizeBindingsMap(existing.bindings, { label: configPath });
   currentBindings[binding.id] = binding;
-  const merged = mergeVersionedState(existing, { bindings: currentBindings }, {
+  const merged = mergeVersionedState({ ...existing, bindings: currentBindings }, { bindings: currentBindings }, {
     supportedVersion: VAULT_SCHEMA_VERSION,
     label: configPath,
   });
@@ -262,9 +279,7 @@ export function removeVaultBinding(configPath, bindingId) {
   const id = assertValidVaultId(bindingId, 'binding id');
   if (!existsSync(configPath)) return { removed: false, id };
   const existing = readVersionedState(configPath, { supportedVersion: VAULT_SCHEMA_VERSION, label: configPath });
-  const currentBindings = existing.bindings && typeof existing.bindings === 'object' && !Array.isArray(existing.bindings)
-    ? { ...existing.bindings }
-    : {};
+  const currentBindings = normalizeBindingsMap(existing.bindings, { label: configPath });
   if (!Object.prototype.hasOwnProperty.call(currentBindings, id)) return { removed: false, id };
   delete currentBindings[id];
   const updated = { ...existing, bindings: currentBindings, schemaVersion: VAULT_SCHEMA_VERSION };
@@ -354,14 +369,26 @@ export function evaluateAccessPolicy(config, request = {}) {
     binding = candidates[0];
   }
 
-  // Enforce URL binding when targetUrl is supplied OR binding is host-scoped.
+  // Enforce URL binding strictly:
+  // - If targetUrl is supplied, the binding MUST declare allowedHosts and match it (audience-only
+  //   bindings cannot authorize arbitrary target URLs).
+  // - If the binding declares allowedHosts or allowedPathPrefixes, targetUrl is ALWAYS required
+  //   (adding allowedAudiences never bypasses URL restrictions).
   let normalizedHost = null;
+  const hasUrlRestrictions = binding.allowedHosts.length > 0 || binding.allowedPathPrefixes.length > 0;
   if (reqUrl) {
+    if (binding.allowedHosts.length === 0) {
+      return vaultRefusal(
+        'policy_denied',
+        `Audience-only binding "${binding.id}" declares no allowedHosts and cannot authorize targetUrl "${reqUrl}"`,
+        { provider: binding.provider, bindingId: binding.id },
+      );
+    }
     const parsed = parseTargetUrl(reqUrl, { allowInsecureLoopback: binding.allowInsecureLoopback });
     if (!parsed.ok) {
       return vaultRefusal('policy_denied', parsed.error, { provider: binding.provider, bindingId: binding.id });
     }
-    if (binding.allowedHosts.length > 0 && !binding.allowedHosts.some(p => hostMatchesPattern(parsed.host, p))) {
+    if (!binding.allowedHosts.some(p => hostMatchesPattern(parsed.host, p))) {
       return vaultRefusal(
         'policy_denied',
         `Host "${parsed.host}" is outside allowedHosts for binding "${binding.id}"`,
@@ -376,10 +403,10 @@ export function evaluateAccessPolicy(config, request = {}) {
       );
     }
     normalizedHost = parsed.host;
-  } else if (binding.allowedHosts.length > 0 && binding.allowedAudiences.length === 0) {
+  } else if (hasUrlRestrictions) {
     return vaultRefusal(
       'policy_denied',
-      `Host-bound vault binding "${binding.id}" requires an explicit targetUrl`,
+      `URL-restricted vault binding "${binding.id}" requires an explicit targetUrl`,
       { provider: binding.provider, bindingId: binding.id, hint: 'Pass --url https://<allowed-host>/...' },
     );
   }
@@ -440,10 +467,17 @@ export function evaluateAccessPolicy(config, request = {}) {
 }
 
 export function formatAuthorizationHeader(token, scheme = 'Bearer') {
-  const cleanToken = String(token || '').replace(/[\r\n]+/gu, '').trim();
+  const cleanScheme = String(scheme || 'Bearer').trim();
+  if (!ALLOWED_SCHEME_RE.test(cleanScheme)) {
+    throw new Error(`Invalid authorization scheme "${cleanScheme}"`);
+  }
+  const cleanToken = String(token || '').trim();
   if (!cleanToken) throw new Error('Provider returned an empty token');
-  if (scheme === 'raw') return cleanToken;
-  return `${scheme} ${cleanToken}`;
+  if (/[^\x21-\x7E]/u.test(cleanToken)) {
+    throw new Error('Provider returned a token with invalid HTTP header characters');
+  }
+  if (cleanScheme === 'raw') return cleanToken;
+  return `${cleanScheme} ${cleanToken}`;
 }
 
 export function redactVaultObject(obj) {

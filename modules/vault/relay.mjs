@@ -1,6 +1,8 @@
-import { chmodSync, mkdirSync, rmSync, statSync } from 'node:fs';
-import { createServer as createNetServer } from 'node:net';
+import { createHash } from 'node:crypto';
+import { chmodSync, lstatSync, mkdirSync, rmSync, statSync } from 'node:fs';
+import { createConnection, createServer as createNetServer } from 'node:net';
 import { dirname } from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import {
   DEFAULT_MAX_TTL_SEC, VAULT_SCHEMA_VERSION, defaultVaultConfigPath, defaultVaultPipe,
   evaluateAccessPolicy, formatAuthorizationHeader, loadVaultConfig, vaultRefusal,
@@ -10,7 +12,31 @@ import { buildVaultProviderRegistry } from './providers.mjs';
 const MAX_IPC_REQUEST_BYTES = 64 * 1024;
 const MAX_CACHE_ENTRIES = 256;
 const EXPIRY_SKEW_MS = 15_000;
-const IDLE_SOCKET_TIMEOUT_MS = 15_000;
+const IDLE_SOCKET_TIMEOUT_MS = 25_000;
+
+function probeUnixSocketAlive(socketPath, timeoutMs = 500) {
+  return new Promise(resolveProbe => {
+    let settled = false;
+    const done = result => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { sock.destroy(); } catch {}
+      resolveProbe(result);
+    };
+    const sock = createConnection(socketPath);
+    const timer = setTimeout(() => done({ alive: true, reason: 'probe-timeout' }), timeoutMs);
+    timer.unref();
+    sock.once('connect', () => done({ alive: true, reason: 'connected' }));
+    sock.once('error', err => {
+      if (err && (err.code === 'ECONNREFUSED' || err.code === 'ENOENT')) {
+        done({ alive: false, code: err.code });
+      } else {
+        done({ alive: true, code: err?.code || 'error' });
+      }
+    });
+  });
+}
 
 /**
  * Thin zero-dependency host Aperture Vault relay.
@@ -22,19 +48,22 @@ const IDLE_SOCKET_TIMEOUT_MS = 15_000;
 export function createVaultRelay({
   configPath = defaultVaultConfigPath(),
   config = null,
-  pipePath = defaultVaultPipe('default'),
+  pipePath = null,
+  runtimeDir = null,
+  scopeKey = 'default',
   generation = 1,
   providerRegistry = null,
   externalProvidersConfigPath = null,
   switchframeConfigPath = null,
   nowFn = () => Date.now(),
 } = {}) {
+  const resolvedPipePath = pipePath || defaultVaultPipe(scopeKey, runtimeDir, generation);
   let server = null;
   let ownedSocketIno = null;
   let closed = false;
   let startedAt = null;
   const activeSockets = new Set();
-  const tokenCache = new Map(); // cacheKey -> { token, headerName, scheme, authorization, account, expiresAtMs, provider, bindingId }
+  const tokenCache = new Map();
 
   let cachedConfig = config ? { ...config } : null;
   let cachedProviders = providerRegistry ? { ...providerRegistry } : null;
@@ -53,9 +82,22 @@ export function createVaultRelay({
   }
 
   function makeCacheKey(evalRes) {
+    const bindingHash = createHash('sha256')
+      .update(JSON.stringify({
+        provider: evalRes.binding.provider,
+        headerName: evalRes.binding.headerName,
+        scheme: evalRes.binding.scheme,
+        maxTtlSec: evalRes.binding.maxTtlSec,
+        account: evalRes.binding.account,
+        allowReusableHeader: evalRes.binding.allowReusableHeader,
+        params: evalRes.binding.params,
+      }))
+      .digest('hex')
+      .slice(0, 16);
     return JSON.stringify([
       evalRes.binding.id,
-      evalRes.normalizedHost || '',
+      bindingHash,
+      evalRes.targetUrl || '',
       evalRes.audience || '',
       evalRes.scopes,
       evalRes.account || '',
@@ -64,7 +106,7 @@ export function createVaultRelay({
 
   function pruneCache(now) {
     for (const [k, v] of tokenCache.entries()) {
-      if (v.expiresAtMs - EXPIRY_SKEW_MS <= now) tokenCache.delete(k);
+      if (v.cacheUntilMs <= now) tokenCache.delete(k);
     }
     while (tokenCache.size > MAX_CACHE_ENTRIES) {
       const oldestKey = tokenCache.keys().next().value;
@@ -72,7 +114,7 @@ export function createVaultRelay({
     }
   }
 
-  function handleRequest(req) {
+  async function handleRequest(req, { transport = 'local' } = {}) {
     if (!req || typeof req !== 'object' || Array.isArray(req)) {
       return vaultRefusal('invalid_request', 'Request must be a JSON object');
     }
@@ -89,8 +131,9 @@ export function createVaultRelay({
           schemaVersion: VAULT_SCHEMA_VERSION,
           standby: true,
           configError: err.message,
+          scope: scopeKey,
           generation,
-          pipePath,
+          pipePath: resolvedPipePath,
           startedAt,
           bindingIds: [],
           cacheEntries: tokenCache.size,
@@ -101,8 +144,9 @@ export function createVaultRelay({
         ok: true,
         schemaVersion: VAULT_SCHEMA_VERSION,
         standby: Boolean(cfg._missing),
+        scope: scopeKey,
         generation,
-        pipePath,
+        pipePath: resolvedPipePath,
         startedAt,
         bindingIds: Object.keys(cfg.bindings || {}).sort(),
         providers: Object.keys(provs).sort(),
@@ -116,7 +160,7 @@ export function createVaultRelay({
       for (const id of Object.keys(provs).sort()) {
         const p = provs[id];
         let st;
-        try { st = p.status ? p.status() : { state: 'ready', detail: 'ok' }; }
+        try { st = p.status ? await p.status() : { state: 'ready', detail: 'ok' }; }
         catch (err) { st = { state: 'unavailable', detail: err.message }; }
         list.push({
           id,
@@ -154,7 +198,14 @@ export function createVaultRelay({
       const bypassCache = Boolean(req.noCache);
       if (!bypassCache) {
         const hit = tokenCache.get(cacheKey);
-        if (hit && hit.expiresAtMs - EXPIRY_SKEW_MS > now) {
+        if (hit && hit.cacheUntilMs > now) {
+          if (hit.reusable && !(transport === 'local' && op === 'authorize' && req.headerOnly && evalRes.binding.allowReusableHeader)) {
+            return vaultRefusal(
+              'policy_denied',
+              `Binding "${evalRes.binding.id}" resolves to a reusable host credential and cannot be exported as a short-lived token`,
+              { provider: hit.provider, bindingId: hit.bindingId },
+            );
+          }
           return {
             ok: true,
             bindingId: hit.bindingId,
@@ -164,7 +215,8 @@ export function createVaultRelay({
             authorization: hit.authorization,
             ...(op === 'token' && !req.headerOnly ? { token: hit.token } : {}),
             account: hit.account,
-            expiresAt: new Date(hit.expiresAtMs).toISOString(),
+            expiresAt: hit.expiresAtMs ? new Date(hit.expiresAtMs).toISOString() : null,
+            reusable: Boolean(hit.reusable),
             cached: true,
           };
         }
@@ -181,7 +233,7 @@ export function createVaultRelay({
       }
 
       let issued;
-      try { issued = provider.getToken(evalRes); }
+      try { issued = await provider.getToken(evalRes); }
       catch (err) {
         return vaultRefusal('provider_unavailable', `Provider "${evalRes.binding.provider}" threw: ${err.message}`, {
           provider: evalRes.binding.provider,
@@ -197,18 +249,44 @@ export function createVaultRelay({
             });
       }
 
-      // Never silently switch accounts when a binding pins an account!
-      const issuedAccount = issued.account || evalRes.account || null;
-      if (evalRes.binding.account && issued.account && issued.account.toLowerCase() !== evalRes.binding.account.toLowerCase()) {
+      // Never silently switch accounts — or release an unidentified account — when a binding pins an account!
+      const issuedAccount = issued.account || null;
+      if (evalRes.binding.account && (!issuedAccount || issuedAccount.toLowerCase() !== evalRes.binding.account.toLowerCase())) {
         return vaultRefusal(
           'account_mismatch',
-          `Provider "${evalRes.binding.provider}" returned account "${issued.account}" instead of pinned "${evalRes.binding.account}"`,
+          issuedAccount
+            ? `Provider "${evalRes.binding.provider}" returned account "${issuedAccount}" instead of pinned "${evalRes.binding.account}"`
+            : `Provider "${evalRes.binding.provider}" did not confirm an account to satisfy pinned "${evalRes.binding.account}"`,
           {
             provider: evalRes.binding.provider,
             bindingId: evalRes.binding.id,
             hint: `Sign in to "${evalRes.binding.account}" in ${evalRes.binding.provider} without switching accounts`,
           },
         );
+      }
+
+      // Enforce visions/vault.md short-lived credential contract:
+      // Reusable secrets (no provider expiry or marked reusable) must never be exported as raw tokens,
+      // over Gateway, or disguised with a fabricated short expiresAt. Host-local URL-bound header
+      // injection is permitted only when the binding explicitly sets `allowReusableHeader: true`.
+      const hasExplicitExpiry = Boolean(issued.expiresAt) || (Number.isSafeInteger(issued.ttlSec) && issued.ttlSec > 0);
+      const isReusable = Boolean(issued.reusable) || !hasExplicitExpiry;
+      if (isReusable) {
+        const allowedLocalHeader = transport === 'local'
+          && op === 'authorize'
+          && Boolean(req.headerOnly)
+          && Boolean(evalRes.binding.allowReusableHeader);
+        if (!allowedLocalHeader) {
+          return vaultRefusal(
+            'policy_denied',
+            `Provider "${evalRes.binding.provider}" returned a reusable/non-expiring credential; Aperture Vault only issues genuinely short-lived credentials`,
+            {
+              provider: evalRes.binding.provider,
+              bindingId: evalRes.binding.id,
+              hint: 'Use a short-lived token provider (e.g. Entra/OIDC broker or expiring token helper), or set allowReusableHeader: true for host-local URL-bound header injection only',
+            },
+          );
+        }
       }
 
       const scheme = issued.scheme || evalRes.binding.scheme || 'Bearer';
@@ -222,20 +300,28 @@ export function createVaultRelay({
       }
 
       const maxTtlMs = (evalRes.binding.maxTtlSec || DEFAULT_MAX_TTL_SEC) * 1000;
-      let expiresAtMs = now + maxTtlMs;
-      if (issued.expiresAt) {
-        const parsedExp = Date.parse(issued.expiresAt);
-        if (Number.isFinite(parsedExp)) expiresAtMs = Math.min(expiresAtMs, parsedExp);
-      } else if (Number.isSafeInteger(issued.ttlSec) && issued.ttlSec > 0) {
-        expiresAtMs = Math.min(expiresAtMs, now + issued.ttlSec * 1000);
-      }
-
-      if (expiresAtMs <= now) {
-        return vaultRefusal('sign_in_required', `Provider "${evalRes.binding.provider}" returned an already-expired credential`, {
-          provider: evalRes.binding.provider,
-          bindingId: evalRes.binding.id,
-          retryable: true,
-        });
+      let expiresAtMs = null;
+      let cacheUntilMs;
+      if (isReusable) {
+        // Never fabricate a fake expiresAt for a reusable credential; bound in-memory cache only.
+        cacheUntilMs = now + Math.min(maxTtlMs, 60_000);
+      } else {
+        let providerExpMs = null;
+        if (issued.expiresAt) {
+          const parsedExp = Date.parse(issued.expiresAt);
+          if (Number.isFinite(parsedExp)) providerExpMs = parsedExp;
+        } else if (Number.isSafeInteger(issued.ttlSec) && issued.ttlSec > 0) {
+          providerExpMs = now + issued.ttlSec * 1000;
+        }
+        if (providerExpMs === null || providerExpMs <= now) {
+          return vaultRefusal('sign_in_required', `Provider "${evalRes.binding.provider}" returned an already-expired credential`, {
+            provider: evalRes.binding.provider,
+            bindingId: evalRes.binding.id,
+            retryable: true,
+          });
+        }
+        expiresAtMs = providerExpMs;
+        cacheUntilMs = Math.min(providerExpMs - EXPIRY_SKEW_MS, now + maxTtlMs);
       }
 
       const entry = {
@@ -247,8 +333,10 @@ export function createVaultRelay({
         authorization,
         account: issuedAccount,
         expiresAtMs,
+        cacheUntilMs,
+        reusable: isReusable,
       };
-      if (expiresAtMs - EXPIRY_SKEW_MS > now) {
+      if (cacheUntilMs > now) {
         tokenCache.set(cacheKey, entry);
       }
 
@@ -261,7 +349,8 @@ export function createVaultRelay({
         authorization: entry.authorization,
         ...(op === 'token' && !req.headerOnly ? { token: entry.token } : {}),
         account: entry.account,
-        expiresAt: new Date(entry.expiresAtMs).toISOString(),
+        expiresAt: entry.expiresAtMs ? new Date(entry.expiresAtMs).toISOString() : null,
+        reusable: isReusable,
         cached: false,
       };
     }
@@ -269,13 +358,15 @@ export function createVaultRelay({
     return vaultRefusal('invalid_request', `Unsupported vault operation: "${op}"`);
   }
 
-  function wireStreamProtocol(stream) {
+  function wireLocalSocket(sock) {
+    sock.setEncoding('utf8');
     let buf = '';
-    const onData = chunk => {
-      buf += chunk.toString('utf8');
+    let chain = Promise.resolve();
+    sock.on('data', chunk => {
+      buf += chunk;
       if (Buffer.byteLength(buf, 'utf8') > MAX_IPC_REQUEST_BYTES) {
-        try { stream.write(`${JSON.stringify(vaultRefusal('invalid_request', 'Vault IPC request exceeded 64 KiB limit'))}\n`); } catch {}
-        stream.end();
+        try { sock.write(`${JSON.stringify(vaultRefusal('invalid_request', 'Vault IPC request exceeded 64 KiB limit'))}\n`); } catch {}
+        sock.end();
         return;
       }
       let idx;
@@ -283,17 +374,19 @@ export function createVaultRelay({
         const line = buf.slice(0, idx).trim();
         buf = buf.slice(idx + 1);
         if (!line) continue;
-        let reply;
-        try { reply = handleRequest(JSON.parse(line)); }
-        catch { reply = vaultRefusal('invalid_request', 'Malformed JSON request'); }
-        try { stream.write(`${JSON.stringify(reply)}\n`); } catch {}
+        chain = chain.then(async () => {
+          let reply;
+          try { reply = await handleRequest(JSON.parse(line), { transport: 'local' }); }
+          catch { reply = vaultRefusal('invalid_request', 'Malformed JSON request'); }
+          try { sock.write(`${JSON.stringify(reply)}\n`); } catch {}
+        });
       }
-    };
-    return onData;
+    });
   }
 
   return {
-    pipePath,
+    pipePath: resolvedPipePath,
+    scopeKey,
     handleRequest,
     reload({ config: nextConfig = null, providerRegistry: nextProviders = null } = {}) {
       cachedConfig = nextConfig ? { ...nextConfig } : null;
@@ -302,32 +395,44 @@ export function createVaultRelay({
     },
     async listen() {
       if (closed) throw new Error('Vault relay is closed');
-      if (server) return pipePath;
+      if (server) return resolvedPipePath;
       if (process.platform !== 'win32') {
-        mkdirSync(dirname(pipePath), { recursive: true, mode: 0o700 });
-        try { rmSync(pipePath, { force: true }); } catch {}
+        mkdirSync(dirname(resolvedPipePath), { recursive: true, mode: 0o700 });
+        const existingSt = lstatSync(resolvedPipePath, { throwIfNoEntry: false });
+        if (existingSt) {
+          if (!existingSt.isSocket()) {
+            throw new Error(`Refusing to overwrite non-socket path: ${resolvedPipePath}`);
+          }
+          if (typeof process.getuid === 'function' && existingSt.uid !== process.getuid()) {
+            throw new Error(`Refusing to remove unowned socket path: ${resolvedPipePath}`);
+          }
+          const probe = await probeUnixSocketAlive(resolvedPipePath);
+          if (probe.alive) {
+            throw new Error(`Vault relay is already listening at ${resolvedPipePath}`);
+          }
+          rmSync(resolvedPipePath, { force: true });
+        }
       }
       server = createNetServer(sock => {
         activeSockets.add(sock);
         sock.setTimeout(IDLE_SOCKET_TIMEOUT_MS, () => { try { sock.destroy(); } catch {} });
-        const onData = wireStreamProtocol(sock);
-        sock.on('data', onData);
+        wireLocalSocket(sock);
         sock.on('error', () => {});
         sock.on('close', () => activeSockets.delete(sock));
       });
       await new Promise((resolveListen, rejectListen) => {
         server.once('error', rejectListen);
-        server.listen(pipePath, () => {
+        server.listen(resolvedPipePath, () => {
           server.removeListener('error', rejectListen);
           resolveListen();
         });
       });
       if (process.platform !== 'win32') {
-        try { chmodSync(pipePath, 0o600); } catch {}
-        try { ownedSocketIno = statSync(pipePath).ino; } catch {}
+        try { chmodSync(resolvedPipePath, 0o600); } catch {}
+        try { ownedSocketIno = statSync(resolvedPipePath).ino; } catch {}
       }
       startedAt = new Date(nowFn()).toISOString();
-      return pipePath;
+      return resolvedPipePath;
     },
     async close() {
       closed = true;
@@ -344,25 +449,63 @@ export function createVaultRelay({
       }
       if (process.platform !== 'win32' && ownedSocketIno !== null) {
         try {
-          if (statSync(pipePath).ino === ownedSocketIno) rmSync(pipePath, { force: true });
+          if (statSync(resolvedPipePath).ino === ownedSocketIno) rmSync(resolvedPipePath, { force: true });
         } catch {}
         ownedSocketIno = null;
       }
     },
     /**
-     * Optionally registers this Vault relay as a scoped `vault` provider on an Aperture Gateway Connector
-     * so remote/containerized satellites can pull short-lived tokens over the encrypted Gateway tunnel.
+     * Optionally registers this Vault relay as a scoped `vault` provider on an Aperture Gateway Connector.
+     * Requires an explicit non-empty `allowedPrincipals` allowlist (and optional `allowedMachines`) so
+     * other authenticated Gateway principals can never access this host user's Vault bindings.
      */
-    registerOnGateway(connector, { role = 'user', service = 'vault', capabilities = ['authorize', 'token', 'providers', 'status'] } = {}) {
+    registerOnGateway(connector, {
+      role = 'user',
+      service = 'vault',
+      allowedPrincipals = [],
+      allowedMachines = null,
+      capabilities = ['authorize', 'token', 'providers', 'status'],
+    } = {}) {
+      const principalAllow = new Set(
+        (Array.isArray(allowedPrincipals) ? allowedPrincipals : [])
+          .map(p => String(p || '').trim())
+          .filter(Boolean),
+      );
+      if (principalAllow.size === 0) {
+        throw new Error('registerOnGateway requires a non-empty allowedPrincipals allowlist');
+      }
+      const machineAllow = Array.isArray(allowedMachines) && allowedMachines.length > 0
+        ? new Set(allowedMachines.map(m => String(m || '').trim()).filter(Boolean))
+        : null;
+
       return connector.registerProvider({
         service,
         role,
         generation,
         capabilities,
-        onStream(stream) {
+        onStream(stream, meta = {}) {
+          const consumerPrincipal = typeof meta?.consumerPrincipal === 'string' ? meta.consumerPrincipal.trim() : '';
+          const consumerMachineId = typeof meta?.consumerMachineId === 'string' ? meta.consumerMachineId.trim() : '';
+          if (!consumerPrincipal || !principalAllow.has(consumerPrincipal)) {
+            return {
+              ok: false,
+              code: 'unauthorized-principal',
+              message: `Gateway principal "${consumerPrincipal || '(unknown)'}" is not authorized for host Vault`,
+            };
+          }
+          if (machineAllow && (!consumerMachineId || !machineAllow.has(consumerMachineId))) {
+            return {
+              ok: false,
+              code: 'unauthorized-machine',
+              message: `Gateway machine "${consumerMachineId || '(unknown)'}" is not authorized for host Vault`,
+            };
+          }
+
+          const decoder = new StringDecoder('utf8');
           let buf = '';
+          let chain = Promise.resolve();
           stream.onData(chunk => {
-            buf += chunk.toString('utf8');
+            buf += decoder.write(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
             if (Buffer.byteLength(buf, 'utf8') > MAX_IPC_REQUEST_BYTES) {
               try { stream.write(Buffer.from(`${JSON.stringify(vaultRefusal('invalid_request', 'Vault request exceeded 64 KiB limit'))}\n`, 'utf8')); } catch {}
               stream.end(1009, 'request-too-large');
@@ -373,12 +516,16 @@ export function createVaultRelay({
               const line = buf.slice(0, idx).trim();
               buf = buf.slice(idx + 1);
               if (!line) continue;
-              let reply;
-              try { reply = handleRequest(JSON.parse(line)); }
-              catch { reply = vaultRefusal('invalid_request', 'Malformed JSON request'); }
-              try { stream.write(Buffer.from(`${JSON.stringify(reply)}\n`, 'utf8')); } catch {}
+              chain = chain.then(async () => {
+                let reply;
+                try { reply = await handleRequest(JSON.parse(line), { transport: 'gateway' }); }
+                catch { reply = vaultRefusal('invalid_request', 'Malformed JSON request'); }
+                try { stream.write(Buffer.from(`${JSON.stringify(reply)}\n`, 'utf8')); } catch {}
+              });
             }
           });
+          stream.onClose(() => { try { decoder.end(); } catch {} });
+          return { ok: true };
         },
       });
     },

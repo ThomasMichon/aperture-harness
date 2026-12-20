@@ -33,6 +33,7 @@ export function createVaultMcpProxy({
   account = null,
   pipePath = null,
   runtimeDir = null,
+  scopeKey = 'default',
   allowInsecureLoopback = false,
   upstreamTimeoutMs = DEFAULT_UPSTREAM_TIMEOUT_MS,
   authorizeFn = null,
@@ -42,16 +43,26 @@ export function createVaultMcpProxy({
     throw new Error(`Invalid MCP proxy upstreamUrl: ${parsedUpstream.error}`);
   }
   const baseUrl = parsedUpstream.url;
-  const doAuthorize = authorizeFn || (req => authorizeTarget(req, { pipePath, runtimeDir }));
+  const doAuthorize = authorizeFn || (req => authorizeTarget(req, { pipePath, runtimeDir, scopeKey }));
 
   function buildTargetUrl(reqUrlPath) {
     const rawPath = String(reqUrlPath || '/');
     const rel = rawPath.startsWith('/') ? rawPath : `/${rawPath}`;
+    const reqParsed = new URL(rel, 'http://placeholder.invalid');
     const basePath = baseUrl.pathname.endsWith('/') ? baseUrl.pathname.slice(0, -1) : baseUrl.pathname;
-    const joined = new URL(`${baseUrl.origin}${basePath}${rel}`);
+    const joined = new URL(`${baseUrl.origin}${basePath}${reqParsed.pathname}`);
     // Guard against path traversal escaping the pinned upstream origin.
     if (joined.origin !== baseUrl.origin) {
       throw new Error('Request path attempted to escape pinned upstream origin');
+    }
+    // Preserve pinned upstream query parameters first; append non-colliding caller query params.
+    const pinnedKeys = new Set();
+    for (const [k, v] of baseUrl.searchParams.entries()) {
+      pinnedKeys.add(k);
+      joined.searchParams.append(k, v);
+    }
+    for (const [k, v] of reqParsed.searchParams.entries()) {
+      if (!pinnedKeys.has(k)) joined.searchParams.append(k, v);
     }
     return joined;
   }
@@ -81,21 +92,41 @@ export function createVaultMcpProxy({
       return;
     }
 
+    let clientClosed = false;
+    let activeUpstream = null;
+    const markClosed = () => {
+      if (clientClosed) return;
+      clientClosed = true;
+      if (activeUpstream) {
+        try { activeUpstream.destroy(); } catch {}
+        activeUpstream = null;
+      }
+    };
+    req.on('aborted', markClosed);
+    res.on('close', () => {
+      if (!res.writableEnded) markClosed();
+    });
+
     let target;
     try { target = buildTargetUrl(req.url); }
     catch (err) {
-      res.writeHead(400, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ ok: false, code: 'invalid_request', error: err.message }));
+      if (!clientClosed) {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, code: 'invalid_request', error: err.message }));
+      }
       return;
     }
 
     let body;
     try { body = await readRequestBody(req); }
     catch (err) {
-      res.writeHead(413, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ ok: false, code: 'payload_too_large', error: err.message }));
+      if (!clientClosed && !res.headersSent) {
+        res.writeHead(413, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, code: 'payload_too_large', error: err.message }));
+      }
       return;
     }
+    if (clientClosed) return;
 
     const authRes = await doAuthorize({
       bindingId,
@@ -104,6 +135,7 @@ export function createVaultMcpProxy({
       scopes,
       account,
     });
+    if (clientClosed) return;
     if (!authRes || !authRes.ok || !authRes.authorization) {
       const code = authRes?.code || 'provider_unavailable';
       res.writeHead(statusForRefusalCode(code), { 'content-type': 'application/json' });
@@ -131,29 +163,47 @@ export function createVaultMcpProxy({
     if (body.length > 0) outHeaders['content-length'] = String(body.length);
 
     const requestFn = target.protocol === 'https:' ? httpsRequest : httpRequest;
-    const upstreamReq = requestFn(target, {
-      method: req.method || 'GET',
-      headers: outHeaders,
-      timeout: upstreamTimeoutMs,
-    }, upstreamRes => {
-      const respHeaders = {};
-      for (const [k, v] of Object.entries(upstreamRes.headers || {})) {
-        if (!HOP_BY_HOP_HEADERS.has(k.toLowerCase()) && v !== undefined) respHeaders[k] = v;
+    let upstreamReq;
+    try {
+      upstreamReq = requestFn(target, {
+        method: req.method || 'GET',
+        headers: outHeaders,
+        timeout: upstreamTimeoutMs,
+      }, upstreamRes => {
+        if (clientClosed) {
+          upstreamRes.resume();
+          return;
+        }
+        const respHeaders = {};
+        for (const [k, v] of Object.entries(upstreamRes.headers || {})) {
+          if (!HOP_BY_HOP_HEADERS.has(k.toLowerCase()) && v !== undefined) respHeaders[k] = v;
+        }
+        res.writeHead(upstreamRes.statusCode || 502, respHeaders);
+        upstreamRes.pipe(res);
+      });
+    } catch (err) {
+      if (!clientClosed && !res.headersSent) {
+        res.writeHead(502, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, code: 'upstream_error', error: `Failed to construct upstream request: ${err.message}` }));
       }
-      res.writeHead(upstreamRes.statusCode || 502, respHeaders);
-      upstreamRes.pipe(res);
-    });
+      return;
+    }
+    activeUpstream = upstreamReq;
 
     upstreamReq.on('timeout', () => {
       upstreamReq.destroy(new Error(`Upstream MCP request timed out after ${upstreamTimeoutMs} ms`));
     });
     upstreamReq.on('error', err => {
+      if (clientClosed) return;
       if (!res.headersSent) {
         res.writeHead(502, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ ok: false, code: 'upstream_error', error: err.message }));
       } else {
         try { res.end(); } catch {}
       }
+    });
+    upstreamReq.on('close', () => {
+      if (activeUpstream === upstreamReq) activeUpstream = null;
     });
 
     if (body.length > 0) upstreamReq.write(body);

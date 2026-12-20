@@ -1,33 +1,43 @@
 import { existsSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { join } from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import { readVersionedState } from '../state-contract.mjs';
-import { defaultVaultPipe, defaultVaultRuntimeDir, vaultRefusal } from './policy.mjs';
+import { assertValidVaultId, defaultVaultPipe, defaultVaultRuntimeDir, vaultRefusal } from './policy.mjs';
 
-const DEFAULT_CLIENT_TIMEOUT_MS = 10_000;
+const DEFAULT_CLIENT_TIMEOUT_MS = 20_000;
 const MAX_RESPONSE_BYTES = 128 * 1024;
+
+export function activeVaultPointerPath(runtimeDir, scopeKey = 'default') {
+  const safeScope = assertValidVaultId(scopeKey || 'default', 'scope');
+  return join(runtimeDir, safeScope === 'default' ? 'active-vault.json' : `active-vault-${safeScope}.json`);
+}
 
 export function resolveVaultPipePath({ pipePath = null, runtimeDir = null, scopeKey = 'default' } = {}) {
   if (typeof pipePath === 'string' && pipePath.trim()) return pipePath.trim();
+  const safeScope = assertValidVaultId(scopeKey || 'default', 'scope');
   const rt = runtimeDir || defaultVaultRuntimeDir();
   if (rt) {
-    const ptr = join(rt, 'active-vault.json');
+    const ptr = activeVaultPointerPath(rt, safeScope);
     if (existsSync(ptr)) {
       try {
         const info = readVersionedState(ptr, { label: ptr });
-        if (typeof info.pipePath === 'string' && info.pipePath.trim()) return info.pipePath.trim();
+        const ptrScope = typeof info.scope === 'string' && info.scope.trim() ? info.scope.trim() : 'default';
+        if (ptrScope === safeScope && typeof info.pipePath === 'string' && info.pipePath.trim()) {
+          return info.pipePath.trim();
+        }
       } catch { /* Fall through to deterministic pipe name. */ }
     }
   }
-  return defaultVaultPipe(scopeKey, rt);
+  return defaultVaultPipe(safeScope, rt);
 }
 
 /**
  * Sends a single newline-delimited JSON request to a local host Vault relay over its
  * per-user Named Pipe (Windows) or 0600 Unix domain socket (POSIX).
  */
-export function requestVaultRelay(req, { pipePath = null, runtimeDir = null, timeoutMs = DEFAULT_CLIENT_TIMEOUT_MS } = {}) {
-  const targetPipe = resolveVaultPipePath({ pipePath, runtimeDir });
+export function requestVaultRelay(req, { pipePath = null, runtimeDir = null, scopeKey = 'default', timeoutMs = DEFAULT_CLIENT_TIMEOUT_MS } = {}) {
+  const targetPipe = resolveVaultPipePath({ pipePath, runtimeDir, scopeKey });
   return new Promise(resolvePromise => {
     let settled = false;
     let buf = '';
@@ -40,6 +50,7 @@ export function requestVaultRelay(req, { pipePath = null, runtimeDir = null, tim
     };
 
     const sock = createConnection(targetPipe);
+    sock.setEncoding('utf8');
     const timer = setTimeout(() => {
       finish(vaultRefusal('provider_unavailable', `Vault relay timed out after ${timeoutMs} ms`, {
         hint: 'Check `vault status` or ensure the Switchframe vault-relay service is running',
@@ -56,7 +67,7 @@ export function requestVaultRelay(req, { pipePath = null, runtimeDir = null, tim
     });
 
     sock.on('data', chunk => {
-      buf += chunk.toString('utf8');
+      buf += chunk;
       if (Buffer.byteLength(buf, 'utf8') > MAX_RESPONSE_BYTES) {
         finish(vaultRefusal('provider_unavailable', 'Vault relay response exceeded size limit'));
         return;
@@ -91,6 +102,7 @@ export function requestVaultOverGatewayStream(stream, req, { timeoutMs = DEFAULT
   return new Promise(resolvePromise => {
     let settled = false;
     let buf = '';
+    const decoder = new StringDecoder('utf8');
     const finish = result => {
       if (settled) return;
       settled = true;
@@ -104,7 +116,7 @@ export function requestVaultOverGatewayStream(stream, req, { timeoutMs = DEFAULT
     timer.unref();
 
     stream.onData(chunk => {
-      buf += chunk.toString('utf8');
+      buf += decoder.write(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
       if (Buffer.byteLength(buf, 'utf8') > MAX_RESPONSE_BYTES) {
         finish(vaultRefusal('provider_unavailable', 'Gateway Vault response exceeded size limit'));
         return;
@@ -116,6 +128,11 @@ export function requestVaultOverGatewayStream(stream, req, { timeoutMs = DEFAULT
       }
     });
     stream.onClose(() => {
+      buf += decoder.end();
+      const nl = buf.indexOf('\n');
+      if (!settled && nl !== -1) {
+        try { finish(JSON.parse(buf.slice(0, nl).trim())); return; } catch {}
+      }
       if (!settled) finish(vaultRefusal('provider_unavailable', 'Gateway Vault stream closed before reply', { retryable: true }));
     });
     try { stream.write(Buffer.from(`${JSON.stringify(req)}\n`, 'utf8')); }

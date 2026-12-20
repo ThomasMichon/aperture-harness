@@ -4,7 +4,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readVersionedState } from '../state-contract.mjs';
 import {
-  authorizeTarget, evictVaultCache, getVaultStatus, listVaultProviders, requestVaultToken,
+  activeVaultPointerPath, authorizeTarget, evictVaultCache, getVaultStatus, listVaultProviders, requestVaultToken,
 } from './client.mjs';
 import { createVaultMcpProxy } from './mcp-proxy.mjs';
 import {
@@ -136,6 +136,9 @@ export async function main(argv) {
     throw new Error(`Invalid --generation value: ${flags.generation}`);
   }
   const pipeOpt = typeof flags.pipe === 'string' ? flags.pipe : null;
+  const relayScope = typeof flags['relay-scope'] === 'string'
+    ? flags['relay-scope']
+    : (command === 'serve' && typeof flags.scope === 'string' ? flags.scope : 'default');
 
   if (!command || command === 'help' || command === '--help' || flags.help) {
     console.log([
@@ -156,11 +159,13 @@ export async function main(argv) {
   }
 
   if (command === 'serve') {
-    const scopeKey = typeof flags.scope === 'string' ? flags.scope : 'default';
+    const scopeKey = relayScope;
     const pipePath = pipeOpt || defaultVaultPipe(scopeKey, runtimeDir, generation);
     const relay = createVaultRelay({
       configPath,
       pipePath,
+      runtimeDir,
+      scopeKey,
       generation,
       externalProvidersConfigPath: typeof flags['providers-config'] === 'string' ? flags['providers-config'] : null,
       switchframeConfigPath: typeof flags['switchframe-config'] === 'string' ? flags['switchframe-config'] : null,
@@ -168,8 +173,9 @@ export async function main(argv) {
     await relay.listen();
 
     if (runtimeDir) {
-      atomicWriteJson(join(runtimeDir, 'active-vault.json'), {
+      atomicWriteJson(activeVaultPointerPath(runtimeDir, scopeKey), {
         schemaVersion: VAULT_SCHEMA_VERSION,
+        scope: scopeKey,
         generation,
         pipePath,
         configPath,
@@ -177,8 +183,8 @@ export async function main(argv) {
         updatedAt: new Date().toISOString(),
       });
     }
-    writePeerHeartbeat(runtimeDir, 'vault-relay', generation, 'ready', { pipePath, configPath });
-    console.log(JSON.stringify({ event: 'vault-relay-listening', generation, pipePath, configPath }));
+    writePeerHeartbeat(runtimeDir, 'vault-relay', generation, 'ready', { scope: scopeKey, pipePath, configPath });
+    console.log(JSON.stringify({ event: 'vault-relay-listening', scope: scopeKey, generation, pipePath, configPath }));
 
     const cfgDir = dirname(resolve(configPath));
     const watchers = [];
@@ -207,7 +213,7 @@ export async function main(argv) {
   }
 
   if (command === 'status') {
-    const res = await getVaultStatus({ pipePath: pipeOpt, runtimeDir });
+    const res = await getVaultStatus({ pipePath: pipeOpt, runtimeDir, scopeKey: relayScope });
     if (!res.ok) {
       const cfg = loadVaultConfig(configPath);
       console.log(JSON.stringify({
@@ -224,14 +230,14 @@ export async function main(argv) {
   }
 
   if (command === 'providers') {
-    const res = await listVaultProviders({ pipePath: pipeOpt, runtimeDir });
+    const res = await listVaultProviders({ pipePath: pipeOpt, runtimeDir, scopeKey: relayScope });
     if (res.ok) {
       console.log(JSON.stringify(res, null, 2));
       return;
     }
     // Offline fallback: enumerate local provider registry directly without requiring the daemon.
-    const localRelay = createVaultRelay({ configPath });
-    console.log(JSON.stringify(localRelay.handleRequest({ op: 'providers' }), null, 2));
+    const localRelay = createVaultRelay({ configPath, runtimeDir, scopeKey: relayScope });
+    console.log(JSON.stringify(await localRelay.handleRequest({ op: 'providers' }), null, 2));
     return;
   }
 
@@ -253,6 +259,7 @@ export async function main(argv) {
       ...(typeof flags.account === 'string' ? { account: flags.account } : {}),
       ...(flags['max-ttl'] !== undefined ? { maxTtlSec: Number(flags['max-ttl']) } : {}),
       ...(flags['allow-insecure-loopback'] ? { allowInsecureLoopback: true } : {}),
+      ...(flags['allow-reusable-header'] ? { allowReusableHeader: true } : {}),
       params: parseParamFlags(flags.param),
     });
     console.log(JSON.stringify({ event: 'vault-bound', configPath, binding: redactVaultObject(saved) }, null, 2));
@@ -277,7 +284,7 @@ export async function main(argv) {
       noCache: Boolean(flags['no-cache']),
     };
     const fn = command === 'authorize' ? authorizeTarget : requestVaultToken;
-    const res = await fn(req, { pipePath: pipeOpt, runtimeDir });
+    const res = await fn(req, { pipePath: pipeOpt, runtimeDir, scopeKey: relayScope });
     if (!res.ok) {
       console.error(JSON.stringify(res, null, 2));
       process.exitCode = 1;
@@ -292,7 +299,7 @@ export async function main(argv) {
   }
 
   if (command === 'evict') {
-    const res = await evictVaultCache({ bindingId: typeof flags.binding === 'string' ? flags.binding : null }, { pipePath: pipeOpt, runtimeDir });
+    const res = await evictVaultCache({ bindingId: typeof flags.binding === 'string' ? flags.binding : null }, { pipePath: pipeOpt, runtimeDir, scopeKey: relayScope });
     console.log(JSON.stringify(res, null, 2));
     if (!res.ok) process.exitCode = 1;
     return;
@@ -313,6 +320,7 @@ export async function main(argv) {
       account: typeof flags.account === 'string' ? flags.account : null,
       pipePath: pipeOpt,
       runtimeDir,
+      scopeKey: relayScope,
       allowInsecureLoopback: Boolean(flags['allow-insecure-loopback']),
     });
     const addr = await proxy.listen(port, host);

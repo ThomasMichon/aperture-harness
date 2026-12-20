@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -6,6 +6,25 @@ import { readVersionedState } from '../state-contract.mjs';
 import { VAULT_SCHEMA_VERSION, assertValidVaultId, vaultRefusal } from './policy.mjs';
 
 const PROVIDER_EXEC_TIMEOUT_MS = 15_000;
+const MAX_PROVIDER_OUTPUT_BYTES = 1024 * 1024;
+const MAX_CONCURRENT_PROVIDER_SPAWNS = 4;
+
+let activeProviderSpawns = 0;
+const spawnWaitQueue = [];
+
+function acquireSpawnSlot() {
+  if (activeProviderSpawns < MAX_CONCURRENT_PROVIDER_SPAWNS) {
+    activeProviderSpawns++;
+    return Promise.resolve();
+  }
+  return new Promise(resolveSlot => spawnWaitQueue.push(resolveSlot));
+}
+
+function releaseSpawnSlot() {
+  const next = spawnWaitQueue.shift();
+  if (next) next();
+  else activeProviderSpawns = Math.max(0, activeProviderSpawns - 1);
+}
 
 export function defaultSwitchframeConfigPath({
   localAppData = process.env.LOCALAPPDATA,
@@ -41,19 +60,73 @@ export function buildProviderCleanEnv(extraEnv = {}) {
   return env;
 }
 
-function runProviderCommand(command, args, { input = null, timeoutMs = PROVIDER_EXEC_TIMEOUT_MS, env = null } = {}) {
+async function runProviderCommand(command, args, { input = null, timeoutMs = PROVIDER_EXEC_TIMEOUT_MS, env = null } = {}) {
   const cmdStr = String(command || '');
   const isWinCmd = process.platform === 'win32' && /\.(?:cmd|bat)$/iu.test(cmdStr);
+  if (isWinCmd) {
+    for (const a of args) {
+      if (/[&|<>^%!"\r\n]/u.test(String(a))) {
+        return { error: new Error('Rejected unsafe Windows batch argument'), status: 1, stdout: '', stderr: '' };
+      }
+    }
+  }
   const spawnCmd = isWinCmd ? (process.env.COMSPEC || 'cmd.exe') : cmdStr;
   const spawnArgs = isWinCmd ? ['/d', '/s', '/c', cmdStr, ...args] : args;
-  return spawnSync(spawnCmd, spawnArgs, {
-    input: input ?? undefined,
-    encoding: 'utf8',
-    env: env || buildProviderCleanEnv(),
-    windowsHide: true,
-    timeout: timeoutMs,
-    maxBuffer: 1024 * 1024,
-  });
+
+  await acquireSpawnSlot();
+  try {
+    return await new Promise(resolveExec => {
+      let settled = false;
+      let stdoutBytes = 0;
+      let stderrBytes = 0;
+      const outChunks = [];
+      const errChunks = [];
+      const finish = res => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolveExec(res);
+      };
+
+      const child = spawn(spawnCmd, spawnArgs, {
+        env: env || buildProviderCleanEnv(),
+        windowsHide: true,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+
+      const timer = setTimeout(() => {
+        try { child.kill(); } catch {}
+        finish({ error: Object.assign(new Error(`Provider timed out after ${timeoutMs} ms`), { code: 'ETIMEDOUT' }), status: null, stdout: '', stderr: 'timeout' });
+      }, timeoutMs);
+      timer.unref();
+
+      child.stdout.on('data', chunk => {
+        stdoutBytes += chunk.length;
+        if (stdoutBytes <= MAX_PROVIDER_OUTPUT_BYTES) outChunks.push(chunk);
+        else { try { child.kill(); } catch {} }
+      });
+      child.stderr.on('data', chunk => {
+        stderrBytes += chunk.length;
+        if (stderrBytes <= MAX_PROVIDER_OUTPUT_BYTES) errChunks.push(chunk);
+      });
+      child.on('error', err => finish({ error: err, status: null, stdout: '', stderr: '' }));
+      child.on('close', code => {
+        finish({
+          error: null,
+          status: code,
+          stdout: Buffer.concat(outChunks).toString('utf8'),
+          stderr: Buffer.concat(errChunks).toString('utf8'),
+        });
+      });
+
+      if (input !== null && input !== undefined) {
+        try { child.stdin.write(String(input)); } catch {}
+      }
+      try { child.stdin.end(); } catch {}
+    });
+  } finally {
+    releaseSpawnSlot();
+  }
 }
 
 function classifyProviderFailure(providerId, bindingId, stderr, fallbackHint) {
@@ -196,9 +269,9 @@ export function createExternalVaultProviderAdapter(spec, { execFn = runProviderC
     kind: 'external',
     sourceSuite: spec.sourceSuite || 'external',
     description: spec.description || `External provider ${spec.id}`,
-    status() {
+    async status() {
       const payload = JSON.stringify({ schemaVersion: VAULT_SCHEMA_VERSION, action: 'status', provider: spec.id });
-      const res = execFn(spec.command, [...(spec.prefixArgs || []), 'status'], { input: payload });
+      const res = await execFn(spec.command, [...(spec.prefixArgs || []), 'status'], { input: payload });
       if (res.error) {
         return { state: 'unavailable', detail: `External provider binary not reachable: ${res.error.code || res.error.message}` };
       }
@@ -216,7 +289,7 @@ export function createExternalVaultProviderAdapter(spec, { execFn = runProviderC
         return { state: 'unavailable', detail: 'External provider returned invalid JSON status' };
       }
     },
-    getToken(ctx) {
+    async getToken(ctx) {
       const payload = JSON.stringify({
         schemaVersion: VAULT_SCHEMA_VERSION,
         action: 'token',
@@ -229,7 +302,7 @@ export function createExternalVaultProviderAdapter(spec, { execFn = runProviderC
         account: ctx.account,
         params: ctx.binding.params || {},
       });
-      const res = execFn(spec.command, [...(spec.prefixArgs || []), 'token'], { input: payload });
+      const res = await execFn(spec.command, [...(spec.prefixArgs || []), 'token'], { input: payload });
       if (res.error) {
         return vaultRefusal('provider_unavailable', `External provider "${spec.id}" could not launch (${res.error.code || res.error.message})`, {
           provider: spec.id,
@@ -255,6 +328,7 @@ export function createExternalVaultProviderAdapter(spec, { execFn = runProviderC
         token: parsed.token.trim(),
         expiresAt: typeof parsed.expiresAt === 'string' ? parsed.expiresAt : null,
         ttlSec: Number.isSafeInteger(parsed.ttlSec) ? parsed.ttlSec : null,
+        reusable: Boolean(parsed.reusable) || (!parsed.expiresAt && !Number.isSafeInteger(parsed.ttlSec)),
         account: typeof parsed.account === 'string' ? parsed.account.trim() : null,
         scheme: typeof parsed.scheme === 'string' ? parsed.scheme.trim() : null,
       };
@@ -267,11 +341,11 @@ export function createBuiltinVaultProviders({ execFn = runProviderCommand } = {}
     'token-file': {
       id: 'token-file',
       kind: 'builtin',
-      description: 'Reads a local protected token file (raw or JSON) on demand',
-      status() {
+      description: 'Reads a local protected short-lived token file (raw or JSON) on demand',
+      async status() {
         return { state: 'ready', detail: 'Built-in token-file provider active' };
       },
-      getToken(ctx) {
+      async getToken(ctx) {
         const filePath = typeof ctx.binding.params?.path === 'string' ? ctx.binding.params.path.trim() : '';
         if (!filePath) {
           return vaultRefusal('provider_unavailable', `Binding "${ctx.binding.id}" is missing params.path`, {
@@ -323,7 +397,7 @@ export function createBuiltinVaultProviders({ execFn = runProviderCommand } = {}
             retryable: true,
           });
         }
-        return parsed;
+        return { ...parsed, reusable: !parsed.expiresAt };
       },
     },
 
@@ -331,10 +405,10 @@ export function createBuiltinVaultProviders({ execFn = runProviderCommand } = {}
       id: 'command',
       kind: 'builtin',
       description: 'Invokes an explicitly configured host credential helper command on demand',
-      status() {
+      async status() {
         return { state: 'ready', detail: 'Built-in command credential helper provider active' };
       },
-      getToken(ctx) {
+      async getToken(ctx) {
         const cmd = typeof ctx.binding.params?.command === 'string' ? ctx.binding.params.command.trim() : '';
         if (!cmd) {
           return vaultRefusal('provider_unavailable', `Binding "${ctx.binding.id}" is missing params.command`, {
@@ -343,7 +417,7 @@ export function createBuiltinVaultProviders({ execFn = runProviderCommand } = {}
           });
         }
         const args = Array.isArray(ctx.binding.params?.args) ? ctx.binding.params.args.map(String) : [];
-        const res = execFn(cmd, args);
+        const res = await execFn(cmd, args);
         if (res.error) {
           return vaultRefusal('provider_unavailable', `Credential helper "${cmd}" failed to launch (${res.error.code || res.error.message})`, {
             provider: 'command',
@@ -362,7 +436,7 @@ export function createBuiltinVaultProviders({ execFn = runProviderCommand } = {}
         if (!parsed.ok) {
           return vaultRefusal('provider_unavailable', parsed.error, { provider: 'command', bindingId: ctx.binding.id });
         }
-        return parsed;
+        return { ...parsed, reusable: !parsed.expiresAt };
       },
     },
 
@@ -370,13 +444,13 @@ export function createBuiltinVaultProviders({ execFn = runProviderCommand } = {}
       id: 'gcm',
       kind: 'builtin',
       description: 'Bridges Git Credential Manager (`git credential fill`) for exact bound HTTPS hosts',
-      status() {
-        const probe = execFn('git', ['--version'], { timeoutMs: 3000 });
+      async status() {
+        const probe = await execFn('git', ['--version'], { timeoutMs: 3000 });
         return probe.status === 0
           ? { state: 'ready', detail: 'git credential helper available' }
           : { state: 'unavailable', detail: 'git CLI not found on host PATH' };
       },
-      getToken(ctx) {
+      async getToken(ctx) {
         const host = ctx.normalizedHost || ctx.binding.params?.host;
         if (!host) {
           return vaultRefusal('invalid_request', 'GCM provider requires a bound targetUrl or params.host', {
@@ -386,7 +460,7 @@ export function createBuiltinVaultProviders({ execFn = runProviderCommand } = {}
         }
         const lines = [`protocol=https`, `host=${host}`];
         if (ctx.account) lines.push(`username=${ctx.account}`);
-        const res = execFn('git', ['credential', 'fill'], { input: `${lines.join('\n')}\n\n` });
+        const res = await execFn('git', ['credential', 'fill'], { input: `${lines.join('\n')}\n\n` });
         if (res.error || res.status !== 0) {
           return classifyProviderFailure(
             'gcm',
@@ -408,11 +482,16 @@ export function createBuiltinVaultProviders({ execFn = runProviderCommand } = {}
             retryable: true,
           });
         }
+        let expiresAt = null;
+        if (kv.password_expiry_utc && /^\d+$/u.test(kv.password_expiry_utc)) {
+          expiresAt = new Date(Number(kv.password_expiry_utc) * 1000).toISOString();
+        }
+        const reusable = !expiresAt;
         if (ctx.binding.scheme === 'Basic') {
           const basic = Buffer.from(`${kv.username || 'x-access-token'}:${kv.password}`, 'utf8').toString('base64');
-          return { ok: true, token: basic, scheme: 'Basic', account: kv.username || null };
+          return { ok: true, token: basic, scheme: 'Basic', account: kv.username || null, expiresAt, reusable };
         }
-        return { ok: true, token: kv.password, account: kv.username || null };
+        return { ok: true, token: kv.password, account: kv.username || null, expiresAt, reusable };
       },
     },
 
@@ -420,18 +499,18 @@ export function createBuiltinVaultProviders({ execFn = runProviderCommand } = {}
       id: 'keychain',
       kind: 'builtin',
       description: 'Reads per-user OS keychain entries (macOS Keychain, Linux Secret Service, Windows Credential Manager)',
-      status() {
+      async status() {
         if (process.platform === 'darwin') {
-          const r = execFn('security', ['help'], { timeoutMs: 3000 });
+          const r = await execFn('security', ['help'], { timeoutMs: 3000 });
           return r.error ? { state: 'unavailable', detail: 'macOS security CLI unavailable' } : { state: 'ready', detail: 'macOS Keychain available' };
         }
         if (process.platform === 'linux') {
-          const r = execFn('secret-tool', ['--version'], { timeoutMs: 3000 });
+          const r = await execFn('secret-tool', ['--version'], { timeoutMs: 3000 });
           return r.error ? { state: 'unavailable', detail: 'secret-tool (libsecret) not installed' } : { state: 'ready', detail: 'Linux Secret Service available' };
         }
         return { state: 'ready', detail: 'Windows user credential store available' };
       },
-      getToken(ctx) {
+      async getToken(ctx) {
         const service = typeof ctx.binding.params?.service === 'string' ? ctx.binding.params.service.trim() : '';
         const account = ctx.account || (typeof ctx.binding.params?.account === 'string' ? ctx.binding.params.account.trim() : '');
         if (!service) {
@@ -443,16 +522,18 @@ export function createBuiltinVaultProviders({ execFn = runProviderCommand } = {}
         if (process.platform === 'darwin') {
           const args = ['find-generic-password', '-s', service, '-w'];
           if (account) args.push('-a', account);
-          const r = execFn('security', args);
+          const r = await execFn('security', args);
           if (r.error || r.status !== 0) return classifyProviderFailure('keychain', ctx.binding.id, r.stderr, 'Unlock macOS Keychain and verify the entry exists');
-          return parseTokenPayload(r.stdout);
+          const parsed = parseTokenPayload(r.stdout);
+          return parsed.ok ? { ...parsed, account: account || null, reusable: true } : parsed;
         }
         if (process.platform === 'linux') {
           const args = ['lookup', 'service', service];
           if (account) args.push('account', account);
-          const r = execFn('secret-tool', args);
+          const r = await execFn('secret-tool', args);
           if (r.error || r.status !== 0) return classifyProviderFailure('keychain', ctx.binding.id, r.stderr, 'Unlock the desktop keyring and verify the secret-tool entry exists');
-          return parseTokenPayload(r.stdout);
+          const parsed = parseTokenPayload(r.stdout);
+          return parsed.ok ? { ...parsed, account: account || null, reusable: true } : parsed;
         }
         return vaultRefusal('provider_unavailable', 'Windows Credential Manager lookup requires an external or command credential helper on this host', {
           provider: 'keychain',
@@ -466,13 +547,13 @@ export function createBuiltinVaultProviders({ execFn = runProviderCommand } = {}
       id: 'keepassxc',
       kind: 'builtin',
       description: 'Reads entries on demand from a local KeePassXC database via keepassxc-cli',
-      status() {
-        const r = execFn('keepassxc-cli', ['--version'], { timeoutMs: 3000 });
+      async status() {
+        const r = await execFn('keepassxc-cli', ['--version'], { timeoutMs: 3000 });
         return !r.error && r.status === 0
           ? { state: 'ready', detail: 'keepassxc-cli available' }
           : { state: 'unavailable', detail: 'keepassxc-cli not found on PATH' };
       },
-      getToken(ctx) {
+      async getToken(ctx) {
         const db = typeof ctx.binding.params?.database === 'string' ? ctx.binding.params.database.trim() : '';
         const entry = typeof ctx.binding.params?.entry === 'string' ? ctx.binding.params.entry.trim() : '';
         const keyFile = typeof ctx.binding.params?.keyFile === 'string' ? ctx.binding.params.keyFile.trim() : '';
@@ -491,11 +572,12 @@ export function createBuiltinVaultProviders({ execFn = runProviderCommand } = {}
             retryable: true,
           });
         }
-        const r = execFn('keepassxc-cli', ['show', '--no-password', '-k', keyFile, '-s', '-a', attr, db, entry]);
+        const r = await execFn('keepassxc-cli', ['show', '--no-password', '-k', keyFile, '-s', '-a', attr, db, entry]);
         if (r.error || r.status !== 0) {
           return classifyProviderFailure('keepassxc', ctx.binding.id, r.stderr, `Unlock KeePassXC database ${db} and retry`);
         }
-        return parseTokenPayload(r.stdout);
+        const parsed = parseTokenPayload(r.stdout);
+        return parsed.ok ? { ...parsed, reusable: true } : parsed;
       },
     },
   };

@@ -9,8 +9,8 @@ import { createStaticTokenVerifier } from '../modules/gateway/auth.mjs';
 import { createGatewayConnector } from '../modules/gateway/connector.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
 import {
-  authorizeTarget, evictVaultCache, getVaultStatus, listVaultProviders,
-  requestVaultOverGatewayStream, requestVaultToken,
+  activeVaultPointerPath, authorizeTarget, evictVaultCache, getVaultStatus, listVaultProviders,
+  requestVaultOverGatewayStream, requestVaultToken, resolveVaultPipePath,
 } from '../modules/vault/client.mjs';
 import { createVaultMcpProxy } from '../modules/vault/mcp-proxy.mjs';
 import {
@@ -92,6 +92,39 @@ describe('aperture vault: thin host auth relay, policy, overlays & MCP proxy', (
     assert.equal(evaluateAccessPolicy(cfg, { bindingId: 'mcp-api', targetUrl: 'https://mcp.example.org/v1/x', scopes: ['read', 'admin'] }).code, 'policy_denied');
     assert.equal(evaluateAccessPolicy(cfg, { bindingId: 'mcp-api', targetUrl: 'https://mcp.example.org/v1/x', account: 'bob@example.org' }).code, 'account_mismatch');
 
+    // URL-restricted binding with allowedAudiences MUST still require targetUrl!
+    assert.equal(evaluateAccessPolicy(cfg, { bindingId: 'mcp-api', audience: 'https://mcp.example.org' }).code, 'policy_denied');
+
+    // Audience-only binding refuses targetUrl because it has no allowedHosts!
+    const audOnlyCfg = {
+      schemaVersion: 1,
+      bindings: {
+        'aud-only': validateVaultBinding({
+          id: 'aud-only',
+          provider: 'token-file',
+          allowedAudiences: ['https://graph.example.org'],
+        }),
+      },
+    };
+    assert.equal(evaluateAccessPolicy(audOnlyCfg, { bindingId: 'aud-only', audience: 'https://graph.example.org' }).ok, true);
+    assert.equal(
+      evaluateAccessPolicy(audOnlyCfg, { bindingId: 'aud-only', audience: 'https://graph.example.org', targetUrl: 'https://evil.example.net/' }).code,
+      'policy_denied',
+    );
+
+    // Distinct runtime dirs produce distinct default pipe names; scoped pointers stay isolated.
+    assert.notEqual(
+      defaultVaultPipe('default', join(workDir, 'rt-a')),
+      defaultVaultPipe('default', join(workDir, 'rt-b')),
+    );
+    const scopeRt = join(workDir, 'rt-scopes');
+    mkdirSync(scopeRt, { recursive: true });
+    writeFileSync(activeVaultPointerPath(scopeRt, 'team-b'), JSON.stringify({
+      schemaVersion: 1, scope: 'team-b', pipePath: 'pipe-team-b',
+    }));
+    assert.equal(resolveVaultPipePath({ runtimeDir: scopeRt, scopeKey: 'team-b' }), 'pipe-team-b');
+    assert.notEqual(resolveVaultPipePath({ runtimeDir: scopeRt, scopeKey: 'default' }), 'pipe-team-b');
+
     const redacted = redactVaultObject({ ok: true, token: 'tok-123', authorization: 'Bearer tok-123', nested: { password: 'pw' } });
     assert.equal(redacted.token, '[REDACTED]');
     assert.equal(redacted.authorization, '[REDACTED]');
@@ -126,6 +159,23 @@ describe('aperture vault: thin host auth relay, policy, overlays & MCP proxy', (
       () => loadVaultConfig(join(COMPAT_FIXTURES, 'breaking-v2-vault.json')),
       /Unsupported schemaVersion 2/u,
     );
+
+    // Array-form bindings are normalized before upsert/remove (never wiped or ignored).
+    const arrayCfgPath = join(workDir, 'array-vault.json');
+    writeFileSync(arrayCfgPath, JSON.stringify({
+      schemaVersion: 1,
+      bindings: [
+        { id: 'first-api', provider: 'token-file', allowedHosts: ['first.example.org'], params: { path: 'a.txt' } },
+      ],
+    }));
+    upsertVaultBinding(arrayCfgPath, {
+      id: 'second-api', provider: 'token-file', allowedHosts: ['second.example.org'], params: { path: 'b.txt' },
+    });
+    const afterArrayUpsert = loadVaultConfig(arrayCfgPath);
+    assert.ok(afterArrayUpsert.bindings['first-api']);
+    assert.ok(afterArrayUpsert.bindings['second-api']);
+    assert.equal(removeVaultBinding(arrayCfgPath, 'first-api').removed, true);
+    assert.equal(loadVaultConfig(arrayCfgPath).bindings['first-api'], undefined);
   });
 
   test('local IPC relay: standby startup, TTL caching, evict, account pinning, and structured refusals', async () => {
@@ -148,6 +198,12 @@ describe('aperture vault: thin host auth relay, policy, overlays & MCP proxy', (
           }
           if (mode === 'wrong-account') {
             return { ok: true, token: 'tok-wrong', account: 'other@example.org', ttlSec: 60 };
+          }
+          if (mode === 'unknown-account') {
+            return { ok: true, token: 'tok-unknown', ttlSec: 60 };
+          }
+          if (mode === 'reusable') {
+            return { ok: true, token: 'static-secret', account: 'alice@example.org', reusable: true };
           }
           return { ok: true, token: `tok-${calls}`, account: ctx.account || 'alice@example.org', ttlSec: 60 };
         },
@@ -188,7 +244,7 @@ describe('aperture vault: thin host auth relay, policy, overlays & MCP proxy', (
       assert.equal(t1.authorization, 'Bearer tok-1');
       assert.equal(t1.cached, false);
 
-      // Authorize returns header only (no raw token field) and hits cache.
+      // Authorize returns header only (no raw token field) and hits cache for exact same URL.
       const a1 = await authorizeTarget({ bindingId: 'svc-a', targetUrl: 'https://svc.example.org/mcp' }, { pipePath });
       assert.equal(a1.ok, true);
       assert.equal(a1.authorization, 'Bearer tok-1');
@@ -196,24 +252,56 @@ describe('aperture vault: thin host auth relay, policy, overlays & MCP proxy', (
       assert.equal(a1.cached, true);
       assert.equal(calls, 1);
 
+      // Different path on same host does NOT reuse the previous URL's cache entry.
+      const diffPath = await authorizeTarget({ bindingId: 'svc-a', targetUrl: 'https://svc.example.org/other' }, { pipePath });
+      assert.equal(diffPath.ok, true);
+      assert.equal(diffPath.cached, false);
+      assert.equal(diffPath.authorization, 'Bearer tok-2');
+
       // Cache eviction forces fresh issue.
       const ev = await evictVaultCache({ bindingId: 'svc-a' }, { pipePath });
       assert.equal(ev.ok, true);
-      assert.equal(ev.removed, 1);
+      assert.equal(ev.removed, 2);
       const t2 = await requestVaultToken({ bindingId: 'svc-a', targetUrl: 'https://svc.example.org/mcp' }, { pipePath });
-      assert.equal(t2.token, 'tok-2');
+      assert.equal(t2.token, 'tok-3');
       assert.equal(t2.cached, false);
 
       // Advance clock past TTL skew -> refreshes automatically.
       now += 50_000;
       const t3 = await requestVaultToken({ bindingId: 'svc-a', targetUrl: 'https://svc.example.org/mcp' }, { pipePath });
-      assert.equal(t3.token, 'tok-3');
+      assert.equal(t3.token, 'tok-4');
 
-      // Account mismatch fails closed without caching.
+      // Reusable credentials are refused by default (never disguised as short-lived).
+      mode = 'reusable';
+      const reuseDeny = await requestVaultToken({ bindingId: 'svc-a', targetUrl: 'https://svc.example.org/mcp', noCache: true }, { pipePath });
+      assert.equal(reuseDeny.ok, false);
+      assert.equal(reuseDeny.code, 'policy_denied');
+      // Explicit allowReusableHeader permits host-local header-only authorize (reporting expiresAt: null, reusable: true).
+      upsertVaultBinding(cfgPath, {
+        id: 'svc-a',
+        provider: 'mock-idp',
+        allowedHosts: ['svc.example.org'],
+        allowedAudiences: ['https://svc.example.org'],
+        account: 'alice@example.org',
+        allowReusableHeader: true,
+        maxTtlSec: 120,
+      });
+      const reuseHeader = await authorizeTarget({ bindingId: 'svc-a', targetUrl: 'https://svc.example.org/mcp', noCache: true }, { pipePath });
+      assert.equal(reuseHeader.ok, true);
+      assert.equal(reuseHeader.reusable, true);
+      assert.equal(reuseHeader.expiresAt, null);
+      assert.equal(reuseHeader.token, undefined);
+
+      // Account mismatch and unknown account both fail closed without caching.
       mode = 'wrong-account';
       const mismatch = await requestVaultToken({ bindingId: 'svc-a', targetUrl: 'https://svc.example.org/mcp', noCache: true }, { pipePath });
       assert.equal(mismatch.ok, false);
       assert.equal(mismatch.code, 'account_mismatch');
+
+      mode = 'unknown-account';
+      const unknown = await requestVaultToken({ bindingId: 'svc-a', targetUrl: 'https://svc.example.org/mcp', noCache: true }, { pipePath });
+      assert.equal(unknown.ok, false);
+      assert.equal(unknown.code, 'account_mismatch');
 
       // Locked provider returns structured refusal with hint.
       mode = 'locked';
@@ -226,7 +314,7 @@ describe('aperture vault: thin host auth relay, policy, overlays & MCP proxy', (
     }
   });
 
-  test('built-in providers (token-file, command, gcm, keepassxc) and Switchframe vault-providers.json overlay discovery', () => {
+  test('built-in providers (token-file, command, gcm, keepassxc) and Switchframe vault-providers.json overlay discovery', async () => {
     const tokFile = join(workDir, 'short-token.json');
     writeFileSync(tokFile, JSON.stringify({
       accessToken: 'file-tok-abc',
@@ -235,12 +323,12 @@ describe('aperture vault: thin host auth relay, policy, overlays & MCP proxy', (
     }), { mode: 0o600 });
 
     const builtins = createBuiltinVaultProviders({
-      execFn(cmd, args) {
+      async execFn(cmd, args) {
         if (cmd === 'git' && args[0] === 'credential') {
           return { status: 0, stdout: 'protocol=https\nhost=git.example.org\nusername=octo\npassword=gcm-secret\n', stderr: '' };
         }
         if (cmd === 'helper-ok') {
-          return { status: 0, stdout: JSON.stringify({ token: 'cmd-tok-1', account: 'alice@example.org' }), stderr: '' };
+          return { status: 0, stdout: JSON.stringify({ token: 'cmd-tok-1', account: 'alice@example.org', expiresAt: new Date(Date.now() + 120_000).toISOString() }), stderr: '' };
         }
         if (cmd === 'helper-expired') {
           return { status: 1, stdout: '', stderr: 'AADSTS50076: interactive sign-in required' };
@@ -249,35 +337,38 @@ describe('aperture vault: thin host auth relay, policy, overlays & MCP proxy', (
       },
     });
 
-    const tfRes = builtins['token-file'].getToken({
+    const tfRes = await builtins['token-file'].getToken({
       binding: { id: 'b1', params: { path: tokFile, format: 'json' } },
     });
     assert.equal(tfRes.ok, true);
     assert.equal(tfRes.token, 'file-tok-abc');
+    assert.equal(tfRes.reusable, false);
     assert.equal(tfRes.account, 'user@example.org');
 
-    const cmdOk = builtins.command.getToken({
+    const cmdOk = await builtins.command.getToken({
       binding: { id: 'b2', params: { command: 'helper-ok', format: 'json' } },
     });
     assert.equal(cmdOk.ok, true);
     assert.equal(cmdOk.token, 'cmd-tok-1');
+    assert.equal(cmdOk.reusable, false);
 
-    const cmdSignIn = builtins.command.getToken({
+    const cmdSignIn = await builtins.command.getToken({
       binding: { id: 'b3', params: { command: 'helper-expired', signInHint: 'Run helper login' } },
     });
     assert.equal(cmdSignIn.ok, false);
     assert.equal(cmdSignIn.code, 'sign_in_required');
     assert.equal(cmdSignIn.hint, 'Run helper login');
 
-    const gcmRes = builtins.gcm.getToken({
+    const gcmRes = await builtins.gcm.getToken({
       normalizedHost: 'git.example.org',
       account: 'octo',
       binding: { id: 'b4', scheme: 'Bearer', params: {} },
     });
     assert.equal(gcmRes.ok, true);
     assert.equal(gcmRes.token, 'gcm-secret');
+    assert.equal(gcmRes.reusable, true);
 
-    const kpLocked = builtins.keepassxc.getToken({
+    const kpLocked = await builtins.keepassxc.getToken({
       binding: { id: 'b5', params: { database: 'vault.kdbx', entry: 'api' } },
     });
     assert.equal(kpLocked.ok, false);
@@ -311,13 +402,13 @@ describe('aperture vault: thin host auth relay, policy, overlays & MCP proxy', (
     const registry = buildVaultProviderRegistry({
       switchframeConfigPath: sfCfgPath,
       externalConfigPath: join(workDir, 'nonexistent-providers.json'),
-      execFn(_cmd, args) {
+      async execFn(_cmd, args) {
         if (args.at(-1) === 'status') return { status: 0, stdout: JSON.stringify({ ok: true, state: 'ready', detail: 'sso ready' }), stderr: '' };
         return { status: 0, stdout: JSON.stringify({ ok: true, token: 'sso-short-lived', account: 'alice@example.org', ttlSec: 300 }), stderr: '' };
       },
     });
-    assert.equal(registry['corp-sso'].status().state, 'ready');
-    const extTok = registry['corp-sso'].getToken({
+    assert.equal((await registry['corp-sso'].status()).state, 'ready');
+    const extTok = await registry['corp-sso'].getToken({
       binding: { id: 'corp-mcp', params: {} },
       targetUrl: 'https://mcp.example.org',
       normalizedHost: 'mcp.example.org',
@@ -327,6 +418,7 @@ describe('aperture vault: thin host auth relay, policy, overlays & MCP proxy', (
     });
     assert.equal(extTok.ok, true);
     assert.equal(extTok.token, 'sso-short-lived');
+    assert.equal(extTok.reusable, false);
   });
 
   test('authenticated HTTP MCP proxy injects fresh Vault headers, strips caller auth, and forwards refusals', async () => {
@@ -378,7 +470,7 @@ describe('aperture vault: thin host auth relay, policy, overlays & MCP proxy', (
     await relay.listen();
 
     const proxy = createVaultMcpProxy({
-      upstreamUrl: `http://127.0.0.1:${upPort}/mcp`,
+      upstreamUrl: `http://127.0.0.1:${upPort}/mcp?api-version=1`,
       bindingId: 'local-mcp',
       audience: 'https://mcp.example.org',
       pipePath,
@@ -390,8 +482,9 @@ describe('aperture vault: thin host auth relay, policy, overlays & MCP proxy', (
       const health = await httpCall(proxyAddr.port, '/_aperture/health');
       assert.equal(health.status, 200);
 
-      // Caller supplies a spoofed Authorization header -> proxy MUST strip it and inject Vault's token!
-      const resp = await httpCall(proxyAddr.port, '/tools/list', {
+      // Caller supplies a spoofed Authorization header + colliding query param ->
+      // proxy MUST strip caller auth, inject Vault's token, and preserve pinned upstream query!
+      const resp = await httpCall(proxyAddr.port, '/tools/list?api-version=999&limit=5', {
         method: 'POST',
         headers: {
           'content-type': 'application/json',
@@ -404,7 +497,7 @@ describe('aperture vault: thin host auth relay, policy, overlays & MCP proxy', (
       assert.equal(seenHeaders.authorization, 'Bearer vault-injected-tok');
       assert.equal(seenHeaders['x-trace-id'], 'trace-1');
       assert.match(seenBody, /tools\/list/u);
-      assert.equal(JSON.parse(resp.body).path, '/mcp/tools/list');
+      assert.equal(JSON.parse(resp.body).path, '/mcp/tools/list?api-version=1&limit=5');
 
       // Evict cache & lock provider -> proxy returns structured HTTP 503 with actionable hint!
       await evictVaultCache({}, { pipePath });
@@ -421,10 +514,11 @@ describe('aperture vault: thin host auth relay, policy, overlays & MCP proxy', (
     }
   });
 
-  test('Vault relay registers cleanly as a scoped Gateway provider for remote/containerized satellites', async () => {
+  test('Vault relay registers cleanly as a scoped Gateway provider with strict consumer principal authorization', async () => {
     const hub = createGatewayHub({
       verifyAuth: createStaticTokenVerifier({
         'gw-tok': { principal: 'operator', roles: ['provider', 'user'] },
+        'other-tok': { principal: 'other-user', roles: ['user'] },
       }),
     });
     const addr = await hub.listen(0, '127.0.0.1');
@@ -439,6 +533,11 @@ describe('aperture vault: thin host auth relay, policy, overlays & MCP proxy', (
       machineId: 'sat-container',
       endpoints: [url],
       auth: { scheme: 'bearer', token: 'gw-tok' },
+    });
+    const otherConn = createGatewayConnector({
+      machineId: 'other-box',
+      endpoints: [url],
+      auth: { scheme: 'bearer', token: 'other-tok' },
     });
 
     const relay = createVaultRelay({
@@ -461,9 +560,19 @@ describe('aperture vault: thin host auth relay, policy, overlays & MCP proxy', (
       },
     });
 
+    // Empty allowedPrincipals is refused at registration time!
+    assert.throws(() => relay.registerOnGateway(hostConn), /allowedPrincipals/u);
+
     try {
-      await Promise.all([hostConn.start(), satConn.start()]);
-      await relay.registerOnGateway(hostConn);
+      await Promise.all([hostConn.start(), satConn.start(), otherConn.start()]);
+      await relay.registerOnGateway(hostConn, { allowedPrincipals: ['operator'] });
+
+      // Unauthorized Gateway principal is rejected BEFORE open-ok!
+      await assert.rejects(
+        () => otherConn.openStream({ targetMachine: 'host-vault', service: 'vault', role: 'user' }),
+        /unauthorized-principal/u,
+      );
+
       const { stream } = await satConn.openStream({ targetMachine: 'host-vault', service: 'vault', role: 'user' });
       const auth = await requestVaultOverGatewayStream(stream, {
         op: 'authorize',
@@ -486,6 +595,7 @@ describe('aperture vault: thin host auth relay, policy, overlays & MCP proxy', (
       assert.equal(denied.ok, false);
       assert.equal(denied.code, 'policy_denied');
     } finally {
+      await otherConn.close();
       await satConn.close();
       await hostConn.close();
       await hub.close();
