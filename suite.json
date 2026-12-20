@@ -11,12 +11,12 @@
   "manifestDir": "manifest",
   "release": {
     "version": "0.4.0",
-    "promotedAt": "2026-12-20T06:50:49.032Z"
+    "promotedAt": "2026-12-20T07:27:29.338Z"
   },
   "budgets": {
     "maxFileCount": 500,
-    "totalBytes": 796311,
-    "fileCount": 40
+    "totalBytes": 906168,
+    "fileCount": 46
   },
   "apps": [
     {
@@ -62,6 +62,15 @@
       "entrypoint": "modules/bridge/cli.mjs",
       "commands": [
         "bridge"
+      ]
+    },
+    {
+      "id": "chamber",
+      "kind": "command",
+      "runtime": "node",
+      "entrypoint": "modules/chamber/cli.mjs",
+      "commands": [
+        "chamber"
       ]
     },
     {

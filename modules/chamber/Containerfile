@@ -1,0 +1,20 @@
+# Minimal rootless OCI container image for Aperture Chamber (Containerized Satellite).
+# Zero external npm packages; zero durable local state (disk holds Git worktrees/repos;
+# Gateway's central `gateway-state` Hub owns discovery, ownership, and exclusive leases).
+# Mount dedicated config directory read-only at `/etc/aperture-chamber`.
+FROM docker.io/library/node:22-alpine
+
+RUN apk add --no-cache git
+
+WORKDIR /app
+COPY modules/state-contract.mjs /app/modules/state-contract.mjs
+COPY modules/containers /app/modules/containers
+COPY modules/gateway /app/modules/gateway
+COPY modules/vault /app/modules/vault
+COPY modules/chamber /app/modules/chamber
+
+# Default to unprivileged user; overridden to host UID:GID under `--userns=keep-id`.
+USER node
+
+ENTRYPOINT ["node", "/app/modules/chamber/cli.mjs"]
+CMD ["serve", "--config", "/etc/aperture-chamber/chamber.json"]

@@ -1,7 +1,7 @@
 {
   "format": 1,
-  "fileCount": 37,
-  "totalBytes": 796311,
+  "fileCount": 43,
+  "totalBytes": 906168,
   "files": {
     "modules/bridge/Containerfile": "b10e56d7f1f78dcc5342f80d505562a055d626ef08c2878665a5a7609e46d4de",
     "modules/bridge/backends.mjs": "dc721b8a819fa11410d965ee3b35b0be36985100008aba4d7399f8b794a60ad2",
@@ -9,6 +9,12 @@
     "modules/bridge/client.mjs": "dd6bc29e52a5676e494d9d0f0bc76ba04ea105c06f7b2b6b5fa593cb35a984a5",
     "modules/bridge/protocol.mjs": "8331baa5b41d065b107b0bb0ef44eeb9e8138da22bd438ddaf8e91dbbb27e9aa",
     "modules/bridge/satellite.mjs": "7e8a7e5c3583c11aa910b68108067ddc90d278e81b946149270bd39b9d1d6c3b",
+    "modules/chamber/Containerfile": "c88a7280fd7c1ce3513026970ea716279e0c846bc5ae0eaf8bc6fe852a3f4312",
+    "modules/chamber/cli.mjs": "b12797056b4c914d63f06a6ecd11b9c07c11cf0217b413c074340d2a53490173",
+    "modules/chamber/client.mjs": "059e3fab3eb39cbd7f905838d9fcde112b609e2b595bf2cf1d29ed8702e07549",
+    "modules/chamber/probe.mjs": "4632c400397194588e7c8fd49c1f10cd9e94da03105cf2c932429e5a5909db54",
+    "modules/chamber/protocol.mjs": "6afff191eb61eebb672a6030d7ae42a7c6d496596ecf036128fff8160cd87d08",
+    "modules/chamber/satellite.mjs": "152e6b41b7cfabecc61af470f3bd5f3f1fe88396abfd9841f9cdc73b0765a27d",
     "modules/containers/cli.mjs": "1ac410c2b651a56d89a328edc11c65149cbe7ce6c509156e1854d923819aee4a",
     "modules/containers/manager.mjs": "717a3b58179ca43960788ccaecac527bce8beec167ce59c406c9ca36da288d83",
     "modules/gantry/azure-bastion.mjs": "5d85bc920887f1fca900d037be28300b91b3231d88de5155d40646b3c7ae268a",
