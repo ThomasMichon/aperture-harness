@@ -12,7 +12,7 @@ import {
   activeVaultPointerPath, authorizeTarget, evictVaultCache, getVaultStatus, listVaultProviders,
   requestVaultOverGatewayStream, requestVaultToken, resolveVaultPipePath,
 } from '../modules/vault/client.mjs';
-import { createVaultMcpProxy } from '../modules/vault/mcp-proxy.mjs';
+import { buildVaultMcpProxyContainerSpec, createVaultMcpProxy } from '../modules/vault/mcp-proxy.mjs';
 import {
   assertNoInlineSecrets, defaultVaultPipe, evaluateAccessPolicy, loadVaultConfig,
   redactVaultObject, removeVaultBinding, upsertVaultBinding, validateVaultBinding,
@@ -47,6 +47,14 @@ describe('aperture vault: thin host auth relay, policy, overlays & MCP proxy', (
     assert.throws(() => validateVaultBinding({ id: 'empty', provider: 'token-file' }), /at least one allowedHosts/u);
     assert.throws(
       () => assertNoInlineSecrets({ bindings: { x: { params: { clientSecret: 'inline-nope' } } } }),
+      /inline secret field/u,
+    );
+    assert.throws(
+      () => assertNoInlineSecrets({ bindings: { x: { params: { token: 'inline-tok' } } } }),
+      /inline secret field/u,
+    );
+    assert.throws(
+      () => assertNoInlineSecrets({ bindings: { x: { params: { authorization: 'Bearer inline' } } } }),
       /inline secret field/u,
     );
     const fakePem = ['-----BEGIN', 'OPENSSH PRIVATE KEY-----\nabc'].join(' ');
@@ -144,6 +152,14 @@ describe('aperture vault: thin host auth relay, policy, overlays & MCP proxy', (
       allowedHosts: ['added.example.org'],
       params: { path: 'added.txt' },
     });
+    // Rebinding an existing N+1 entry MUST preserve its unknown nested fields!
+    upsertVaultBinding(workFuture, {
+      id: 'future-api',
+      provider: 'token-file',
+      allowedHosts: ['api.example.org', 'api2.example.org'],
+      allowedAudiences: ['https://api.example.org'],
+      params: { path: 'token-v2.txt' },
+    });
     const rawAfter = JSON.parse(readFileSync(workFuture, 'utf8'));
     assert.equal(rawAfter.futureTopLevelFlag, 'preserve-me');
     assert.deepEqual(rawAfter.bindings['future-api'].futureNested, { auditTag: 'v1-plus-alpha', weight: 42 });
@@ -204,6 +220,9 @@ describe('aperture vault: thin host auth relay, policy, overlays & MCP proxy', (
           }
           if (mode === 'reusable') {
             return { ok: true, token: 'static-secret', account: 'alice@example.org', reusable: true };
+          }
+          if (mode === 'overlong-ttl') {
+            return { ok: true, token: 'tok-overlong', account: 'alice@example.org', ttlSec: 3600 };
           }
           return { ok: true, token: `tok-${calls}`, account: ctx.account || 'alice@example.org', ttlSec: 60 };
         },
@@ -271,26 +290,36 @@ describe('aperture vault: thin host auth relay, policy, overlays & MCP proxy', (
       const t3 = await requestVaultToken({ bindingId: 'svc-a', targetUrl: 'https://svc.example.org/mcp' }, { pipePath });
       assert.equal(t3.token, 'tok-4');
 
-      // Reusable credentials are refused by default (never disguised as short-lived).
+      // Reusable credentials are refused on all client RPCs (never exported to containers or disguised as short-lived).
       mode = 'reusable';
       const reuseDeny = await requestVaultToken({ bindingId: 'svc-a', targetUrl: 'https://svc.example.org/mcp', noCache: true }, { pipePath });
       assert.equal(reuseDeny.ok, false);
       assert.equal(reuseDeny.code, 'policy_denied');
-      // Explicit allowReusableHeader permits host-local header-only authorize (reporting expiresAt: null, reusable: true).
+      const reuseAuthDeny = await authorizeTarget({ bindingId: 'svc-a', targetUrl: 'https://svc.example.org/mcp', noCache: true }, { pipePath });
+      assert.equal(reuseAuthDeny.ok, false);
+      assert.equal(reuseAuthDeny.code, 'policy_denied');
+
+      // Overlong provider TTL exceeding binding maxTtlSec (120s) is refused rather than silently clamped.
+      mode = 'overlong-ttl';
+      const overlong = await requestVaultToken({ bindingId: 'svc-a', targetUrl: 'https://svc.example.org/mcp', noCache: true }, { pipePath });
+      assert.equal(overlong.ok, false);
+      assert.equal(overlong.code, 'policy_denied');
+
+      // Even on an unpinned binding, caller-requested account must match provider-confirmed account!
       upsertVaultBinding(cfgPath, {
-        id: 'svc-a',
+        id: 'svc-unpinned',
         provider: 'mock-idp',
-        allowedHosts: ['svc.example.org'],
-        allowedAudiences: ['https://svc.example.org'],
-        account: 'alice@example.org',
-        allowReusableHeader: true,
+        allowedHosts: ['unpinned.example.org'],
         maxTtlSec: 120,
       });
-      const reuseHeader = await authorizeTarget({ bindingId: 'svc-a', targetUrl: 'https://svc.example.org/mcp', noCache: true }, { pipePath });
-      assert.equal(reuseHeader.ok, true);
-      assert.equal(reuseHeader.reusable, true);
-      assert.equal(reuseHeader.expiresAt, null);
-      assert.equal(reuseHeader.token, undefined);
+      mode = 'wrong-account';
+      const unpinnedMismatch = await requestVaultToken({
+        bindingId: 'svc-unpinned',
+        targetUrl: 'https://unpinned.example.org/api',
+        account: 'alice@example.org',
+      }, { pipePath });
+      assert.equal(unpinnedMismatch.ok, false);
+      assert.equal(unpinnedMismatch.code, 'account_mismatch');
 
       // Account mismatch and unknown account both fail closed without caching.
       mode = 'wrong-account';
@@ -419,6 +448,30 @@ describe('aperture vault: thin host auth relay, policy, overlays & MCP proxy', (
     assert.equal(extTok.ok, true);
     assert.equal(extTok.token, 'sso-short-lived');
     assert.equal(extTok.reusable, false);
+
+    // Malformed local vault-providers.json does NOT break built-in providers; surfaces overlayErrors in status/providers.
+    const badOverlay = join(workDir, 'bad-vault-providers.json');
+    writeFileSync(badOverlay, '{ not-valid-json');
+    const diagRelay = createVaultRelay({
+      configPath: join(workDir, 'missing-vault-diag.json'),
+      externalProvidersConfigPath: badOverlay,
+      switchframeConfigPath: sfCfgPath,
+    });
+    const diagStatus = await diagRelay.handleRequest({ op: 'status' });
+    assert.equal(diagStatus.ok, true);
+    assert.ok(diagStatus.providers.includes('token-file'));
+    assert.equal(diagStatus.overlayErrors.length, 1);
+
+    // Rootless Podman MCP proxy container spec preserves host UID via keepId: true for 0600 socket access.
+    const podSpec = buildVaultMcpProxyContainerSpec({
+      upstreamUrl: 'https://mcp.example.org/v1',
+      bindingId: 'corp-mcp',
+      hostSocketPath: '/run/user/1000/aperture-vault.sock',
+      hostListenPort: 8798,
+    });
+    assert.equal(podSpec.keepId, true);
+    assert.equal(podSpec.readOnly, true);
+    assert.equal(podSpec.mounts[0].source, '/run/user/1000/aperture-vault.sock');
   });
 
   test('authenticated HTTP MCP proxy injects fresh Vault headers, strips caller auth, and forwards refusals', async () => {

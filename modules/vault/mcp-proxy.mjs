@@ -178,6 +178,9 @@ export function createVaultMcpProxy({
         for (const [k, v] of Object.entries(upstreamRes.headers || {})) {
           if (!HOP_BY_HOP_HEADERS.has(k.toLowerCase()) && v !== undefined) respHeaders[k] = v;
         }
+        upstreamRes.on('error', err => {
+          if (!res.destroyed) res.destroy(err);
+        });
         res.writeHead(upstreamRes.statusCode || 502, respHeaders);
         upstreamRes.pipe(res);
       });
@@ -225,5 +228,55 @@ export function createVaultMcpProxy({
     async close() {
       await new Promise(resolveClose => server.close(() => resolveClose()));
     },
+  };
+}
+
+/**
+ * Builds a rootless Podman container deployment specification (for `modules/containers/manager.mjs`)
+ * that preserves the host UID via `keepId: true` (`--userns=keep-id`) so the unprivileged container
+ * can access the bind-mounted `0600` host Vault Unix socket without loosening socket permissions.
+ */
+export function buildVaultMcpProxyContainerSpec({
+  name = 'aperture-vault-mcp-proxy',
+  image = 'aperture-vault-mcp-proxy:local',
+  upstreamUrl,
+  bindingId = null,
+  audience = null,
+  scopes = [],
+  hostSocketPath,
+  containerSocketPath = '/run/aperture-vault/vault.sock',
+  listenPort = 8798,
+  hostListenPort = null,
+} = {}) {
+  const parsed = parseTargetUrl(upstreamUrl);
+  if (!parsed.ok) throw new Error(`Invalid upstreamUrl: ${parsed.error}`);
+  if (!hostSocketPath || typeof hostSocketPath !== 'string') {
+    throw new Error('hostSocketPath is required to mount the 0600 host Vault socket');
+  }
+  const args = [
+    '--upstream', parsed.url.toString(),
+    '--pipe', containerSocketPath,
+    '--listen', `0.0.0.0:${Number(listenPort)}`,
+  ];
+  if (bindingId) args.push('--binding', String(bindingId));
+  if (audience) args.push('--audience', String(audience));
+  for (const sc of scopes || []) args.push('--scope', String(sc));
+
+  const uid = typeof process.getuid === 'function' ? process.getuid() : 1000;
+  const gid = typeof process.getgid === 'function' ? process.getgid() : 1000;
+
+  return {
+    name,
+    image,
+    keepId: true,
+    user: `${uid}:${gid}`,
+    readOnly: true,
+    mounts: [
+      { source: hostSocketPath, target: containerSocketPath, readOnly: false },
+    ],
+    ports: hostListenPort
+      ? [{ hostIp: '127.0.0.1', hostPort: Number(hostListenPort), containerPort: Number(listenPort) }]
+      : [],
+    args,
   };
 }

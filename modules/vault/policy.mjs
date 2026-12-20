@@ -7,12 +7,12 @@ import {
 } from '../state-contract.mjs';
 
 export const VAULT_SCHEMA_VERSION = SUPPORTED_STATE_SCHEMA_VERSION;
-export const DEFAULT_MAX_TTL_SEC = 300;
+export const DEFAULT_MAX_TTL_SEC = 3600;
 export const HARD_MAX_TTL_SEC = 3600;
 export const SAFE_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/iu;
 
 const PRIVATE_KEY_RE = /-----BEGIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----/u;
-const INLINE_SECRET_PARAM_RE = /(?:^|[_-])(secret|password|passphrase|privatekey|refresh_?token|client_?secret|api_?key|raw_?token|access_?token)$/iu;
+const INLINE_SECRET_PARAM_RE = /(?:^|[_-])(secret|password|passphrase|privatekey|refresh_?token|client_?secret|api_?key|raw_?token|access_?token|token|authorization)$/iu;
 
 const ALLOWED_HEADER_NAME_RE = /^[A-Za-z0-9-]{1,64}$/u;
 const ALLOWED_SCHEME_RE = /^(?:Bearer|Basic|Token|raw|[A-Za-z][A-Za-z0-9._-]{0,31})$/u;
@@ -165,7 +165,6 @@ export function validateVaultBinding(raw, { label = 'vault binding' } = {}) {
     ? null
     : String(raw.account).trim() || null;
   const allowInsecureLoopback = Boolean(raw.allowInsecureLoopback);
-  const allowReusableHeader = Boolean(raw.allowReusableHeader);
   const params = raw.params && typeof raw.params === 'object' && !Array.isArray(raw.params)
     ? { ...raw.params }
     : {};
@@ -185,7 +184,6 @@ export function validateVaultBinding(raw, { label = 'vault binding' } = {}) {
     maxTtlSec,
     account,
     allowInsecureLoopback,
-    allowReusableHeader,
     params,
   };
 }
@@ -260,11 +258,12 @@ export function upsertVaultBinding(configPath, rawBinding) {
     ? readVersionedState(configPath, { supportedVersion: VAULT_SCHEMA_VERSION, label: configPath })
     : { schemaVersion: VAULT_SCHEMA_VERSION, bindings: {} };
   const currentBindings = normalizeBindingsMap(existing.bindings, { label: configPath });
-  currentBindings[binding.id] = binding;
-  const merged = mergeVersionedState({ ...existing, bindings: currentBindings }, { bindings: currentBindings }, {
-    supportedVersion: VAULT_SCHEMA_VERSION,
-    label: configPath,
-  });
+  // Merge the new binding onto any existing entry so unknown N+1 nested fields are preserved on rebind!
+  const merged = mergeVersionedState(
+    { ...existing, bindings: currentBindings },
+    { bindings: { [binding.id]: binding } },
+    { supportedVersion: VAULT_SCHEMA_VERSION, label: configPath },
+  );
   const dir = dirname(configPath);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   writeVersionedStateAtomic(configPath, merged, {
@@ -272,7 +271,7 @@ export function upsertVaultBinding(configPath, rawBinding) {
     label: configPath,
     mode: 0o600,
   });
-  return binding;
+  return merged.bindings[binding.id];
 }
 
 export function removeVaultBinding(configPath, bindingId) {

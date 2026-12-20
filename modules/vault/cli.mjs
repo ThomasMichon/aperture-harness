@@ -201,8 +201,8 @@ export async function main(argv) {
       if (terminating) return;
       terminating = true;
       for (const w of watchers) { try { w.close(); } catch {} }
+      await relay.close({ drainGraceMs: 10_000 });
       writePeerHeartbeat(runtimeDir, 'vault-relay', generation, 'retired', { reason });
-      await relay.close();
       process.exit(0);
     };
     watchSwitchframeGeneration(selectionFile, generation, () => { shutdown('generation-retired'); });
@@ -259,7 +259,6 @@ export async function main(argv) {
       ...(typeof flags.account === 'string' ? { account: flags.account } : {}),
       ...(flags['max-ttl'] !== undefined ? { maxTtlSec: Number(flags['max-ttl']) } : {}),
       ...(flags['allow-insecure-loopback'] ? { allowInsecureLoopback: true } : {}),
-      ...(flags['allow-reusable-header'] ? { allowReusableHeader: true } : {}),
       params: parseParamFlags(flags.param),
     });
     console.log(JSON.stringify({ event: 'vault-bound', configPath, binding: redactVaultObject(saved) }, null, 2));

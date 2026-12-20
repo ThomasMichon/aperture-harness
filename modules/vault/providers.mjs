@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -60,6 +60,28 @@ export function buildProviderCleanEnv(extraEnv = {}) {
   return env;
 }
 
+function terminateProcessTree(child) {
+  if (!child || !child.pid) return;
+  if (process.platform === 'win32') {
+    try {
+      spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+        windowsHide: true,
+        timeout: 3000,
+      });
+    } catch {
+      try { child.kill(); } catch {}
+    }
+    return;
+  }
+  try { process.kill(-child.pid, 'SIGTERM'); }
+  catch { try { child.kill('SIGTERM'); } catch {} }
+  const killTimer = setTimeout(() => {
+    try { process.kill(-child.pid, 'SIGKILL'); }
+    catch { try { child.kill('SIGKILL'); } catch {} }
+  }, 500);
+  killTimer.unref();
+}
+
 async function runProviderCommand(command, args, { input = null, timeoutMs = PROVIDER_EXEC_TIMEOUT_MS, env = null } = {}) {
   const cmdStr = String(command || '');
   const isWinCmd = process.platform === 'win32' && /\.(?:cmd|bat)$/iu.test(cmdStr);
@@ -77,33 +99,49 @@ async function runProviderCommand(command, args, { input = null, timeoutMs = PRO
   try {
     return await new Promise(resolveExec => {
       let settled = false;
+      let timedOut = false;
+      let stdinErr = null;
       let stdoutBytes = 0;
       let stderrBytes = 0;
       const outChunks = [];
       const errChunks = [];
+      let hardCloseTimer = null;
       const finish = res => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        if (hardCloseTimer) clearTimeout(hardCloseTimer);
         resolveExec(res);
       };
 
       const child = spawn(spawnCmd, spawnArgs, {
         env: env || buildProviderCleanEnv(),
         windowsHide: true,
+        detached: process.platform !== 'win32',
         stdio: ['pipe', 'pipe', 'pipe'],
       });
 
       const timer = setTimeout(() => {
-        try { child.kill(); } catch {}
-        finish({ error: Object.assign(new Error(`Provider timed out after ${timeoutMs} ms`), { code: 'ETIMEDOUT' }), status: null, stdout: '', stderr: 'timeout' });
+        timedOut = true;
+        terminateProcessTree(child);
+        // Wait for process close before releasing the concurrency slot (bounded 2s hard cap).
+        hardCloseTimer = setTimeout(() => {
+          finish({
+            error: Object.assign(new Error(`Provider timed out after ${timeoutMs} ms`), { code: 'ETIMEDOUT' }),
+            status: null,
+            stdout: '',
+            stderr: 'timeout',
+          });
+        }, 2000);
+        hardCloseTimer.unref();
       }, timeoutMs);
       timer.unref();
 
+      child.stdin.on('error', err => { stdinErr = err; });
       child.stdout.on('data', chunk => {
         stdoutBytes += chunk.length;
         if (stdoutBytes <= MAX_PROVIDER_OUTPUT_BYTES) outChunks.push(chunk);
-        else { try { child.kill(); } catch {} }
+        else terminateProcessTree(child);
       });
       child.stderr.on('data', chunk => {
         stderrBytes += chunk.length;
@@ -111,16 +149,26 @@ async function runProviderCommand(command, args, { input = null, timeoutMs = PRO
       });
       child.on('error', err => finish({ error: err, status: null, stdout: '', stderr: '' }));
       child.on('close', code => {
+        if (timedOut) {
+          finish({
+            error: Object.assign(new Error(`Provider timed out after ${timeoutMs} ms`), { code: 'ETIMEDOUT' }),
+            status: code,
+            stdout: '',
+            stderr: 'timeout',
+          });
+          return;
+        }
+        const stderrText = Buffer.concat(errChunks).toString('utf8');
         finish({
-          error: null,
+          error: code === 0 ? null : (stdinErr && code === null ? stdinErr : null),
           status: code,
           stdout: Buffer.concat(outChunks).toString('utf8'),
-          stderr: Buffer.concat(errChunks).toString('utf8'),
+          stderr: stdinErr ? `${stderrText}${stderrText ? '\n' : ''}stdin: ${stdinErr.code || stdinErr.message}` : stderrText,
         });
       });
 
       if (input !== null && input !== undefined) {
-        try { child.stdin.write(String(input)); } catch {}
+        try { child.stdin.write(String(input)); } catch (err) { stdinErr = err; }
       }
       try { child.stdin.end(); } catch {}
     });
@@ -242,25 +290,40 @@ export function discoverSwitchframeVaultProviders({ switchframeConfigPath = null
   return discovered;
 }
 
-export function loadExternalVaultProviderConfig(configPath = null, { switchframeConfigPath = null, homeDir = homedir() } = {}) {
+export function loadExternalVaultProviderConfigWithDiagnostics(configPath = null, { switchframeConfigPath = null, homeDir = homedir() } = {}) {
   const fromSuites = discoverSwitchframeVaultProviders({ switchframeConfigPath });
   const localPath = configPath || join(homeDir, '.aperture', 'vault-providers.json');
-  if (!existsSync(localPath)) return fromSuites;
-  const parsed = readVersionedState(localPath, { supportedVersion: VAULT_SCHEMA_VERSION, label: localPath });
+  const overlayErrors = [];
+  if (!existsSync(localPath)) return { providers: fromSuites, overlayErrors };
+  let parsed;
+  try {
+    parsed = readVersionedState(localPath, { supportedVersion: VAULT_SCHEMA_VERSION, label: localPath });
+  } catch (err) {
+    overlayErrors.push({ path: localPath, error: err.message });
+    return { providers: fromSuites, overlayErrors };
+  }
   const entries = parsed?.providers && typeof parsed.providers === 'object' ? parsed.providers : {};
   const merged = { ...fromSuites };
   for (const [provId, spec] of Object.entries(entries)) {
     if (!spec || typeof spec !== 'object' || typeof spec.command !== 'string' || !spec.command.trim()) continue;
-    const safeId = assertValidVaultId(provId, 'provider id');
-    merged[safeId] = {
-      id: safeId,
-      command: spec.command.trim(),
-      prefixArgs: Array.isArray(spec.prefixArgs) ? spec.prefixArgs.map(String) : [],
-      description: typeof spec.description === 'string' ? spec.description : 'User-configured external Vault provider',
-      sourceSuite: 'local-config',
-    };
+    try {
+      const safeId = assertValidVaultId(provId, 'provider id');
+      merged[safeId] = {
+        id: safeId,
+        command: spec.command.trim(),
+        prefixArgs: Array.isArray(spec.prefixArgs) ? spec.prefixArgs.map(String) : [],
+        description: typeof spec.description === 'string' ? spec.description : 'User-configured external Vault provider',
+        sourceSuite: 'local-config',
+      };
+    } catch (err) {
+      overlayErrors.push({ path: localPath, provider: provId, error: err.message });
+    }
   }
-  return merged;
+  return { providers: merged, overlayErrors };
+}
+
+export function loadExternalVaultProviderConfig(configPath = null, opts = {}) {
+  return loadExternalVaultProviderConfigWithDiagnostics(configPath, opts).providers;
 }
 
 export function createExternalVaultProviderAdapter(spec, { execFn = runProviderCommand } = {}) {
@@ -300,6 +363,7 @@ export function createExternalVaultProviderAdapter(spec, { execFn = runProviderC
         audience: ctx.audience,
         scopes: ctx.scopes,
         account: ctx.account,
+        maxTtlSec: ctx.binding.maxTtlSec,
         params: ctx.binding.params || {},
       });
       const res = await execFn(spec.command, [...(spec.prefixArgs || []), 'token'], { input: payload });
@@ -583,7 +647,7 @@ export function createBuiltinVaultProviders({ execFn = runProviderCommand } = {}
   };
 }
 
-export function buildVaultProviderRegistry({
+export function buildVaultProviderRegistryWithDiagnostics({
   externalConfigPath = null,
   switchframeConfigPath = null,
   homeDir = homedir(),
@@ -591,7 +655,10 @@ export function buildVaultProviderRegistry({
   execFn = runProviderCommand,
 } = {}) {
   const registry = { ...createBuiltinVaultProviders({ execFn }) };
-  const externalSpecs = loadExternalVaultProviderConfig(externalConfigPath, { switchframeConfigPath, homeDir });
+  const { providers: externalSpecs, overlayErrors } = loadExternalVaultProviderConfigWithDiagnostics(
+    externalConfigPath,
+    { switchframeConfigPath, homeDir },
+  );
   for (const [id, spec] of Object.entries(externalSpecs)) {
     registry[id] = createExternalVaultProviderAdapter(spec, { execFn });
   }
@@ -600,5 +667,9 @@ export function buildVaultProviderRegistry({
       registry[id] = prov;
     }
   }
-  return registry;
+  return { providers: registry, overlayErrors };
+}
+
+export function buildVaultProviderRegistry(opts = {}) {
+  return buildVaultProviderRegistryWithDiagnostics(opts).providers;
 }
