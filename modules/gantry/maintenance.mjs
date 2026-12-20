@@ -670,6 +670,10 @@ export function reconcileManagedAuthorizedKeys(existingText, keys, { mode = 'mer
   return { changed, content: `${finalLines.join('\n')}\n`, count: finalLines.length };
 }
 
+export function win32OpenSshMsiAssetPattern(arch = process.arch) {
+  return arch === 'arm64' ? '^OpenSSH-ARM64-v.*\\.msi$' : '^OpenSSH-Win64-v.*\\.msi$';
+}
+
 // Built-in declarative maintenance handlers (idempotent check + apply).
 export function createBuiltinMaintenanceHandlers() {
   return {
@@ -747,6 +751,7 @@ export function createBuiltinMaintenanceHandlers() {
         const psQuote = s => `'${String(s).replaceAll("'", "''")}'`;
         const prep = runPowerShell(`
           $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
           $ghDir = ${psQuote(ghSshdDir)}
           $ghExe = ${psQuote(ghSshdExe)}
           $winget = ${wingetExe ? psQuote(wingetExe) : '$null'}
@@ -761,7 +766,7 @@ export function createBuiltinMaintenanceHandlers() {
             }
             if (-not $installed) {
               [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-              $archPat = ${process.arch === 'arm64' ? "'^OpenSSH-ARM64-v.*\\\\.msi$'" : "'^OpenSSH-Win64-v.*\\\\.msi$'"}
+              $archPat = ${psQuote(win32OpenSshMsiAssetPattern(process.arch))}
               $rels = @(Invoke-RestMethod -Uri 'https://api.github.com/repos/PowerShell/Win32-OpenSSH/releases?per_page=10' -Headers @{ 'User-Agent' = 'aperture-harness' } -TimeoutSec 30)
               $asset = $null
               foreach ($rel in $rels) {
