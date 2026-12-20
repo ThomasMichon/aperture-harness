@@ -1,0 +1,24 @@
+{
+  "machineId": "workstation-a",
+  "gateway": {
+    "endpoints": ["wss://gateway.example.com/gw"],
+    "auth": {
+      "kind": "token-file",
+      "tokenFile": "/run/aperture-chamber-auth/token"
+    }
+  },
+  "roots": [
+    {
+      "id": "src-worktrees",
+      "hostPath": "/srv/worktrees",
+      "containerPath": "/workspaces/worktrees",
+      "kind": "worktree"
+    }
+  ],
+  "repoAccounts": {
+    "example-org/*": {
+      "account": "alice-work",
+      "mergePolicy": "squash"
+    }
+  }
+}

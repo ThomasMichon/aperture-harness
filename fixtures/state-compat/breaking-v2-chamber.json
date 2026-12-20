@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 2,
+  "machineId": "workstation-c",
+  "gateway": {
+    "endpoints": ["wss://gateway.example.com/gw"],
+    "auth": {
+      "kind": "token-file",
+      "tokenFile": "/run/aperture-chamber-auth/token"
+    }
+  },
+  "roots": [],
+  "v2IncompatibleField": true
+}
