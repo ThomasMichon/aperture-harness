@@ -12,7 +12,7 @@ import {
   reconcileFleetSshConfigs, reconcileManagedAuthorizedKeys, reconcileSshdConfigLoopback,
   resolveFleetIntent,
   resolveLocalMachineId, resolveSyncRoot, runElevatedBatchWorkerFromFile, runMachineMaintenance,
-  sha256Hex, writeMachineReceipt, writeMachineStatus,
+  sha256Hex, win32OpenSshMsiAssetPattern, writeMachineReceipt, writeMachineStatus,
 } from '../modules/gantry/maintenance.mjs';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -716,5 +716,24 @@ describe('gantry maintain: sync-backed queues, single-UAC batching, and state co
     assert.equal(bg3.elevationUsed, false);
     assert.equal(bg3.fleetReconcile.sshConfigs[0].changed, true);
     assert.ok(readFileSync(confPath, 'utf8').includes('agw.work.host-b.admin'));
+  });
+
+  test('win32OpenSshMsiAssetPattern matches official PowerShell/Win32-OpenSSH MSI release assets', () => {
+    const x64Pat = win32OpenSshMsiAssetPattern('x64');
+    const arm64Pat = win32OpenSshMsiAssetPattern('arm64');
+    assert.equal(x64Pat, '^OpenSSH-Win64-v.*\\.msi$');
+    assert.equal(arm64Pat, '^OpenSSH-ARM64-v.*\\.msi$');
+
+    const x64Re = new RegExp(x64Pat, 'i');
+    assert.equal(x64Re.test('OpenSSH-Win64-v10.4.0.0.msi'), true);
+    assert.equal(x64Re.test('OpenSSH-Win64-v9.8.3.0.msi'), true);
+    assert.equal(x64Re.test('OpenSSH-ARM64-v10.4.0.0.msi'), false);
+    assert.equal(x64Re.test('OpenSSH-Win32-v10.4.0.0.msi'), false);
+    assert.equal(x64Re.test('OpenSSH-Win64-v10.4.0.0.zip'), false);
+    assert.equal(x64Re.test('OpenSSH-Win64-v10.4.0.0Xmsi'), false);
+
+    const arm64Re = new RegExp(arm64Pat, 'i');
+    assert.equal(arm64Re.test('OpenSSH-ARM64-v10.4.0.0.msi'), true);
+    assert.equal(arm64Re.test('OpenSSH-Win64-v10.4.0.0.msi'), false);
   });
 });
