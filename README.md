@@ -9,7 +9,7 @@ A Switchframe-managed suite of composable tools, services, and plugins for conta
 - **Container Manager (`modules/containers/`)** — lightweight Podman / rootless OCI lifecycle wrapper (native Linux, Windows Hyper-V preferred / WSL supported, macOS) with layered `allowedEngines` policy, repeat-safe `deploy`, scoped `aperture.managed=true` ownership, and bounded pruning.
 - **Vault (`modules/vault/`)** — thin host auth relay brokering short-lived, scope-bound credentials on demand into Gateway and containerized MCP proxies.
 - **Bridge (`modules/bridge/`)** — stateless, replaceable OCI container satellite hosting pluggable agent session backends (`stdio-ndjson` AHP/SDK workers and headless command adapters), queued task dispatch, cross-machine peer messaging/asks, and exactly-once handoff batons backed solely by Gateway's central `gateway-state` store.
-- **Chamber** *(Phase 3C — containerized satellite)* — replaceable OCI containers for isolated build/test/worktree workspaces mounting tracked host paths.
+- **Chamber (`modules/chamber/`)** — stateless, replaceable OCI container satellite for isolated build/test/worktree workspaces bind-mounting tracked host paths, stateless Git asset probing into Gateway `assets`, per-repo account scoping, PR lifecycle plans/publication, and exclusive Gateway-tracked asset leases.
 
 ## Design principles
 

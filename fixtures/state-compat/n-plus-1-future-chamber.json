@@ -1,0 +1,56 @@
+{
+  "schemaVersion": 1,
+  "machineId": "workstation-b",
+  "generation": 3,
+  "containerId": "chamber-pod-03",
+  "gateway": {
+    "endpoints": ["wss://gateway.example.com/gw"],
+    "hubMachineId": "gateway-hub",
+    "auth": {
+      "kind": "vault",
+      "bindingId": "gateway-chamber"
+    },
+    "futureTransportOptions": {
+      "keepaliveSec": 20
+    }
+  },
+  "roots": [
+    {
+      "id": "worktrees",
+      "hostPath": "/srv/worktrees",
+      "containerPath": "/workspaces/worktrees",
+      "kind": "worktree",
+      "readOnly": false,
+      "futureWatchMode": "inotify"
+    }
+  ],
+  "repoAccounts": {
+    "example-org/demo-repo": {
+      "account": "alice-work",
+      "vaultBindingId": "github-work",
+      "gitUserName": "Alice Example",
+      "gitUserEmail": "alice@example.com",
+      "mergePolicy": "squash",
+      "futureSigningMode": "ssh"
+    },
+    "*": {
+      "account": "alice-personal",
+      "mergePolicy": "pr-only"
+    }
+  },
+  "workspaceDefaults": {
+    "image": "ghcr.io/example/chamber-workspace@sha256:0123456789abcdef",
+    "network": "none",
+    "maxWorkspaces": 8,
+    "defaultLeaseTtlSec": 300,
+    "maxExecTimeoutMs": 120000,
+    "allowedCommands": ["git", "node", "npm"]
+  },
+  "policy": {
+    "allowedPrincipals": ["alice", "ops-admin"],
+    "adminRoles": ["admin"]
+  },
+  "futureTopLevelFeature": {
+    "sandboxProfile": "strict"
+  }
+}

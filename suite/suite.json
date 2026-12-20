@@ -59,6 +59,15 @@
       ]
     },
     {
+      "id": "chamber",
+      "kind": "command",
+      "runtime": "node",
+      "entrypoint": "modules/chamber/cli.mjs",
+      "commands": [
+        "chamber"
+      ]
+    },
+    {
       "id": "gateway-connector",
       "kind": "service",
       "runtime": "node",
