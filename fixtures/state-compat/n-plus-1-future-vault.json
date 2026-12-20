@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "futureTopLevelFlag": "preserve-me",
+  "bindings": {
+    "future-api": {
+      "id": "future-api",
+      "provider": "token-file",
+      "allowedHosts": ["api.example.org"],
+      "allowedAudiences": ["https://api.example.org"],
+      "futureNested": {
+        "auditTag": "v1-plus-alpha",
+        "weight": 42
+      },
+      "params": {
+        "path": "token.txt"
+      }
+    }
+  }
+}

@@ -1,0 +1,16 @@
+# Minimal rootless OCI container image for Aperture Vault Authenticated MCP Proxy.
+# Zero external npm packages; zero secrets baked into layers; pulls short-lived tokens
+# on demand from the host Aperture Vault relay over a bind-mounted 0600 Unix socket.
+# Launch with rootless Podman `--userns=keep-id --user "$(id -u):$(id -g)"` (see
+# `buildVaultMcpProxyContainerSpec()` in `modules/vault/mcp-proxy.mjs`) so the container
+# process matches the host UID owning the 0600 Vault socket without loosening permissions.
+FROM docker.io/library/node:22-alpine
+
+WORKDIR /app
+COPY modules/state-contract.mjs /app/modules/state-contract.mjs
+COPY modules/vault /app/modules/vault
+
+# Default to unprivileged user; overridden to host UID:GID under `--userns=keep-id`.
+USER node
+
+ENTRYPOINT ["node", "/app/modules/vault/cli.mjs", "mcp-proxy"]

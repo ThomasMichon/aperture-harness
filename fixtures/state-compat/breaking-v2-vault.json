@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 2,
+  "bindings": {
+    "v2-only": {
+      "id": "v2-only",
+      "provider": "token-file",
+      "allowedHosts": ["api.example.org"]
+    }
+  }
+}
