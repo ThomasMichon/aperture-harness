@@ -23,8 +23,18 @@ export function resolveVaultPipePath({ pipePath = null, runtimeDir = null, scope
       try {
         const info = readVersionedState(ptr, { label: ptr });
         const ptrScope = typeof info.scope === 'string' && info.scope.trim() ? info.scope.trim() : 'default';
-        if (ptrScope === safeScope && typeof info.pipePath === 'string' && info.pipePath.trim()) {
-          return info.pipePath.trim();
+        if (ptrScope === safeScope) {
+          // On POSIX, prefer runtime-relative `socketName` so containerized clients mounting the
+          // host runtime directory at `/run/aperture-vault` resolve the active generation socket
+          // inside their own mount path rather than the host's absolute path.
+          if (process.platform !== 'win32'
+            && typeof info.socketName === 'string'
+            && /^[a-z0-9][a-z0-9._-]{0,127}$/iu.test(info.socketName.trim())) {
+            return join(rt, info.socketName.trim());
+          }
+          if (typeof info.pipePath === 'string' && info.pipePath.trim()) {
+            return info.pipePath.trim();
+          }
         }
       } catch { /* Fall through to deterministic pipe name. */ }
     }

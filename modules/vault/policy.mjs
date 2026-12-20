@@ -164,7 +164,10 @@ export function validateVaultBinding(raw, { label = 'vault binding' } = {}) {
   const account = raw.account === undefined || raw.account === null
     ? null
     : String(raw.account).trim() || null;
-  const allowInsecureLoopback = Boolean(raw.allowInsecureLoopback);
+  if (raw.allowInsecureLoopback !== undefined && raw.allowInsecureLoopback !== null && typeof raw.allowInsecureLoopback !== 'boolean') {
+    throw new Error(`Binding "${id}" allowInsecureLoopback must be a boolean`);
+  }
+  const allowInsecureLoopback = raw.allowInsecureLoopback === true;
   const params = raw.params && typeof raw.params === 'object' && !Array.isArray(raw.params)
     ? { ...raw.params }
     : {};
@@ -411,30 +414,29 @@ export function evaluateAccessPolicy(config, request = {}) {
     );
   }
 
-  // Enforce audience binding.
+  // Enforce audience binding (fail closed whenever a caller supplies an audience not explicitly allowlisted).
   let effectiveAudience = reqAudience;
-  if (binding.allowedAudiences.length > 0) {
-    if (!effectiveAudience) {
-      if (binding.allowedAudiences.length === 1) effectiveAudience = binding.allowedAudiences[0];
-      else {
-        return vaultRefusal(
-          'policy_denied',
-          `Binding "${binding.id}" allows multiple audiences; specify --audience explicitly`,
-          { provider: binding.provider, bindingId: binding.id },
-        );
-      }
-    } else if (!binding.allowedAudiences.includes(effectiveAudience)) {
+  if (effectiveAudience) {
+    if (!binding.allowedAudiences.includes(effectiveAudience)) {
       return vaultRefusal(
         'policy_denied',
         `Audience "${effectiveAudience}" is not permitted for binding "${binding.id}"`,
         { provider: binding.provider, bindingId: binding.id },
       );
     }
+  } else if (binding.allowedAudiences.length === 1) {
+    effectiveAudience = binding.allowedAudiences[0];
+  } else if (binding.allowedAudiences.length > 1) {
+    return vaultRefusal(
+      'policy_denied',
+      `Binding "${binding.id}" allows multiple audiences; specify --audience explicitly`,
+      { provider: binding.provider, bindingId: binding.id },
+    );
   }
 
-  // Enforce scope allowlist (requested scopes must be a subset of allowedScopes when configured).
+  // Enforce scope allowlist strictly (even when allowedScopes is empty, caller-selected scopes are refused).
   const effectiveScopes = reqScopes.length > 0 ? reqScopes : [...binding.allowedScopes];
-  if (binding.allowedScopes.length > 0) {
+  if (effectiveScopes.length > 0) {
     const allowed = new Set(binding.allowedScopes);
     const forbidden = effectiveScopes.filter(s => !allowed.has(s));
     if (forbidden.length > 0) {

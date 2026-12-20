@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, watch, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readVersionedState } from '../state-contract.mjs';
 import {
@@ -115,8 +115,8 @@ function watchSwitchframeGeneration(selectionFile, generation, { onSelected = nu
       if (!Number.isSafeInteger(curGen)) return;
       if (curGen === generation) {
         if (!seenSelfActive) {
-          seenSelfActive = true;
           onSelected?.();
+          seenSelfActive = true;
         }
         return;
       }
@@ -182,11 +182,15 @@ export async function main(argv) {
 
     const publishActivePointer = () => {
       if (!runtimeDir) return;
+      const socketName = process.platform !== 'win32' && dirname(resolve(pipePath)) === resolve(runtimeDir)
+        ? basename(pipePath)
+        : null;
       atomicWriteJson(activeVaultPointerPath(runtimeDir, scopeKey), {
         schemaVersion: VAULT_SCHEMA_VERSION,
         scope: scopeKey,
         generation,
         pipePath,
+        ...(socketName ? { socketName } : {}),
         configPath,
         pid: process.pid,
         updatedAt: new Date().toISOString(),

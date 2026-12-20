@@ -138,6 +138,19 @@ describe('aperture vault: thin host auth relay, policy, overlays & MCP proxy', (
     assert.equal(resolveVaultPipePath({ runtimeDir: scopeRt, scopeKey: 'team-b' }), 'pipe-team-b');
     assert.notEqual(resolveVaultPipePath({ runtimeDir: scopeRt, scopeKey: 'default' }), 'pipe-team-b');
 
+    assert.throws(
+      () => validateVaultBinding({ id: 'bad-bool', provider: 'token-file', allowedHosts: ['127.0.0.1'], allowInsecureLoopback: 'false' }),
+      /must be a boolean/u,
+    );
+    const emptyListsCfg = {
+      schemaVersion: 1,
+      bindings: {
+        'host-only': validateVaultBinding({ id: 'host-only', provider: 'token-file', allowedHosts: ['only.example.org'] }),
+      },
+    };
+    assert.equal(evaluateAccessPolicy(emptyListsCfg, { bindingId: 'host-only', targetUrl: 'https://only.example.org/a', audience: 'https://other.example.org' }).code, 'policy_denied');
+    assert.equal(evaluateAccessPolicy(emptyListsCfg, { bindingId: 'host-only', targetUrl: 'https://only.example.org/a', scopes: ['admin'] }).code, 'policy_denied');
+
     const redacted = redactVaultObject({ ok: true, token: 'tok-123', authorization: 'Bearer tok-123', nested: { password: 'pw' } });
     assert.equal(redacted.token, '[REDACTED]');
     assert.equal(redacted.authorization, '[REDACTED]');
@@ -480,6 +493,7 @@ describe('aperture vault: thin host auth relay, policy, overlays & MCP proxy', (
     assert.equal(podSpec.readOnly, true);
     assert.equal(podSpec.mounts[0].source, '/run/user/1000/aperture');
     assert.equal(podSpec.mounts[0].target, '/run/aperture-vault');
+    assert.equal(podSpec.mounts[0].readOnly, true);
     assert.equal(podSpec.mounts[1].readOnly, true);
     assert.deepEqual(podSpec.ports, ['127.0.0.1:8798:8798']);
     assert.ok(podSpec.args.includes('--runtime-dir'));

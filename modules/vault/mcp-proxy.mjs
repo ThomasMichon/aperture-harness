@@ -174,13 +174,18 @@ export function createVaultMcpProxy({
     }
     if (clientClosed) return;
 
-    const authRes = await doAuthorize({
-      bindingId,
-      targetUrl: target.toString(),
-      audience,
-      scopes,
-      account,
-    });
+    let authRes;
+    try {
+      authRes = await doAuthorize({
+        bindingId,
+        targetUrl: target.toString(),
+        audience,
+        scopes,
+        account,
+      });
+    } catch (err) {
+      authRes = { ok: false, code: 'provider_unavailable', error: `Vault authorization failed: ${err?.message || String(err)}`, retryable: true };
+    }
     if (clientClosed) return;
     if (!authRes || !authRes.ok || !authRes.authorization) {
       const code = authRes?.code || 'provider_unavailable';
@@ -336,7 +341,7 @@ export function buildVaultMcpProxyContainerSpec({
     keepId: true,
     readOnly: true,
     mounts: [
-      { source: hostRuntimeDir, target: containerRuntimeDir, readOnly: false },
+      { source: hostRuntimeDir, target: containerRuntimeDir, readOnly: true },
       { source: ingressTokenFile, target: containerIngressTokenFile, readOnly: true },
     ],
     ports: hostListenPort
