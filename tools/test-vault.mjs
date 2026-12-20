@@ -13,6 +13,7 @@ import {
   activeVaultPointerPath, authorizeTarget, evictVaultCache, getVaultStatus, listVaultProviders,
   requestVaultOverGatewayStream, requestVaultToken, resolveVaultPipePath,
 } from '../modules/vault/client.mjs';
+import { parseArgs, parseBoolFlag } from '../modules/vault/cli.mjs';
 import { buildVaultMcpProxyContainerSpec, createVaultMcpProxy } from '../modules/vault/mcp-proxy.mjs';
 import {
   assertNoInlineSecrets, defaultVaultPipe, evaluateAccessPolicy, loadVaultConfig,
@@ -142,6 +143,10 @@ describe('aperture vault: thin host auth relay, policy, overlays & MCP proxy', (
       () => validateVaultBinding({ id: 'bad-bool', provider: 'token-file', allowedHosts: ['127.0.0.1'], allowInsecureLoopback: 'false' }),
       /must be a boolean/u,
     );
+    const parsedFalse = parseArgs(['bind', '--allow-insecure-loopback=false']);
+    assert.equal(parseBoolFlag(parsedFalse.flags['allow-insecure-loopback'], 'allow-insecure-loopback'), false);
+    assert.equal(parseBoolFlag(parseArgs(['bind', '--allow-insecure-loopback']).flags['allow-insecure-loopback'], 'allow-insecure-loopback'), true);
+    assert.throws(() => parseBoolFlag('maybe', 'allow-insecure-loopback'), /Invalid boolean value/u);
     const emptyListsCfg = {
       schemaVersion: 1,
       bindings: {

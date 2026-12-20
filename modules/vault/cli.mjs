@@ -50,6 +50,16 @@ function asArray(val) {
   return String(val).split(',').map(s => s.trim()).filter(Boolean);
 }
 
+export function parseBoolFlag(val, flagName) {
+  if (val === undefined || val === null) return false;
+  if (val === true) return true;
+  if (val === false) return false;
+  const s = String(val).trim().toLowerCase();
+  if (s === 'true' || s === '1' || s === 'yes') return true;
+  if (s === 'false' || s === '0' || s === 'no') return false;
+  throw new Error(`Invalid boolean value for --${flagName}: "${val}"`);
+}
+
 function parseParamFlags(val) {
   const out = {};
   const list = Array.isArray(val) ? val : (val !== undefined && val !== true ? [val] : []);
@@ -277,7 +287,9 @@ export async function main(argv) {
       ...(typeof flags.scheme === 'string' ? { scheme: flags.scheme } : {}),
       ...(typeof flags.account === 'string' ? { account: flags.account } : {}),
       ...(flags['max-ttl'] !== undefined ? { maxTtlSec: Number(flags['max-ttl']) } : {}),
-      ...(flags['allow-insecure-loopback'] ? { allowInsecureLoopback: true } : {}),
+      ...(flags['allow-insecure-loopback'] !== undefined
+        ? { allowInsecureLoopback: parseBoolFlag(flags['allow-insecure-loopback'], 'allow-insecure-loopback') }
+        : {}),
       params: parseParamFlags(flags.param),
     });
     console.log(JSON.stringify({ event: 'vault-bound', configPath, binding: redactVaultObject(saved) }, null, 2));
@@ -299,7 +311,7 @@ export async function main(argv) {
       audience: typeof flags.audience === 'string' ? flags.audience : null,
       scopes: asArray(flags.scope),
       account: typeof flags.account === 'string' ? flags.account : null,
-      noCache: Boolean(flags['no-cache']),
+      noCache: parseBoolFlag(flags['no-cache'], 'no-cache'),
     };
     const fn = command === 'authorize' ? authorizeTarget : requestVaultToken;
     const res = await fn(req, { pipePath: pipeOpt, runtimeDir, scopeKey: relayScope });
@@ -341,7 +353,7 @@ export async function main(argv) {
       runtimeDir,
       scopeKey: relayScope,
       ingressToken,
-      allowInsecureLoopback: Boolean(flags['allow-insecure-loopback']),
+      allowInsecureLoopback: parseBoolFlag(flags['allow-insecure-loopback'], 'allow-insecure-loopback'),
     });
     let addr;
     if (socketOpt) {
