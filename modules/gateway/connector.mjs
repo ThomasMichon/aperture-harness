@@ -307,6 +307,7 @@ export function createGatewayConnector({
               service: msg.service,
               role: msg.role,
               consumerPrincipal: msg.consumerPrincipal,
+              consumerRoles: Array.isArray(msg.consumerRoles) ? msg.consumerRoles : [],
               consumerMachineId: msg.consumerMachineId,
               grant: msg.grant ?? null,
               metadata: msg.metadata ?? {},
