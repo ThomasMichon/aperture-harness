@@ -1,0 +1,494 @@
+import assert from 'node:assert/strict';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer as createHttpServer, request as httpRequest } from 'node:http';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { after, describe, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { createStaticTokenVerifier } from '../modules/gateway/auth.mjs';
+import { createGatewayConnector } from '../modules/gateway/connector.mjs';
+import { createGatewayHub } from '../modules/gateway/server.mjs';
+import {
+  authorizeTarget, evictVaultCache, getVaultStatus, listVaultProviders,
+  requestVaultOverGatewayStream, requestVaultToken,
+} from '../modules/vault/client.mjs';
+import { createVaultMcpProxy } from '../modules/vault/mcp-proxy.mjs';
+import {
+  assertNoInlineSecrets, defaultVaultPipe, evaluateAccessPolicy, loadVaultConfig,
+  redactVaultObject, removeVaultBinding, upsertVaultBinding, validateVaultBinding,
+} from '../modules/vault/policy.mjs';
+import {
+  buildVaultProviderRegistry, createBuiltinVaultProviders, discoverSwitchframeVaultProviders,
+} from '../modules/vault/providers.mjs';
+import { createVaultRelay } from '../modules/vault/relay.mjs';
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const COMPAT_FIXTURES = join(REPO_ROOT, 'fixtures', 'state-compat');
+
+function httpCall(port, path, { method = 'GET', headers = {}, body = null } = {}) {
+  return new Promise((resolveCall, rejectCall) => {
+    const req = httpRequest({ hostname: '127.0.0.1', port, path, method, headers }, res => {
+      const chunks = [];
+      res.on('data', c => chunks.push(c));
+      res.on('end', () => resolveCall({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks).toString('utf8') }));
+    });
+    req.on('error', rejectCall);
+    if (body) req.write(body);
+    req.end();
+  });
+}
+
+describe('aperture vault: thin host auth relay, policy, overlays & MCP proxy', () => {
+  const workDir = mkdtempSync(join(tmpdir(), 'aperture-vault-test-'));
+  after(() => rmSync(workDir, { recursive: true, force: true }));
+
+  test('policy enforces HTTPS-only URL/host/path/audience/scope allowlists, pinned account, and anti-secret guard', () => {
+    assert.throws(() => validateVaultBinding({ id: 'bad', provider: 'token-file', allowedHosts: ['*'] }), /broad wildcard/u);
+    assert.throws(() => validateVaultBinding({ id: 'empty', provider: 'token-file' }), /at least one allowedHosts/u);
+    assert.throws(
+      () => assertNoInlineSecrets({ bindings: { x: { params: { clientSecret: 'inline-nope' } } } }),
+      /inline secret field/u,
+    );
+    const fakePem = ['-----BEGIN', 'OPENSSH PRIVATE KEY-----\nabc'].join(' ');
+    assert.throws(
+      () => assertNoInlineSecrets({ bindings: { x: { params: { note: fakePem } } } }),
+      /private key material/u,
+    );
+
+    const cfg = {
+      schemaVersion: 1,
+      bindings: {
+        'mcp-api': validateVaultBinding({
+          id: 'mcp-api',
+          provider: 'token-file',
+          allowedHosts: ['mcp.example.org', '*.api.example.org'],
+          allowedPathPrefixes: ['/v1/'],
+          allowedAudiences: ['https://mcp.example.org'],
+          allowedScopes: ['read', 'write'],
+          account: 'alice@example.org',
+          maxTtlSec: 120,
+        }),
+      },
+    };
+
+    const ok = evaluateAccessPolicy(cfg, {
+      targetUrl: 'https://sub.api.example.org/v1/tools',
+      scopes: ['read'],
+    });
+    assert.equal(ok.ok, true);
+    assert.equal(ok.binding.id, 'mcp-api');
+    assert.equal(ok.audience, 'https://mcp.example.org');
+    assert.equal(ok.account, 'alice@example.org');
+
+    // Non-HTTPS refused.
+    const httpDeny = evaluateAccessPolicy(cfg, { bindingId: 'mcp-api', targetUrl: 'http://mcp.example.org/v1/tools' });
+    assert.equal(httpDeny.ok, false);
+    assert.equal(httpDeny.code, 'policy_denied');
+
+    // Unapproved host, path, audience, scope, and account mismatch all fail closed.
+    assert.equal(evaluateAccessPolicy(cfg, { bindingId: 'mcp-api', targetUrl: 'https://evil.example.net/v1/tools' }).code, 'policy_denied');
+    assert.equal(evaluateAccessPolicy(cfg, { bindingId: 'mcp-api', targetUrl: 'https://mcp.example.org/admin/secret' }).code, 'policy_denied');
+    assert.equal(evaluateAccessPolicy(cfg, { bindingId: 'mcp-api', targetUrl: 'https://mcp.example.org/v1/x', audience: 'https://other.example.org' }).code, 'policy_denied');
+    assert.equal(evaluateAccessPolicy(cfg, { bindingId: 'mcp-api', targetUrl: 'https://mcp.example.org/v1/x', scopes: ['read', 'admin'] }).code, 'policy_denied');
+    assert.equal(evaluateAccessPolicy(cfg, { bindingId: 'mcp-api', targetUrl: 'https://mcp.example.org/v1/x', account: 'bob@example.org' }).code, 'account_mismatch');
+
+    const redacted = redactVaultObject({ ok: true, token: 'tok-123', authorization: 'Bearer tok-123', nested: { password: 'pw' } });
+    assert.equal(redacted.token, '[REDACTED]');
+    assert.equal(redacted.authorization, '[REDACTED]');
+    assert.equal(redacted.nested.password, '[REDACTED]');
+  });
+
+  test('cross-release state contract: N-1 legacy read, N+1 unknown-field preservation on RMW, and breaking v2 refusal', () => {
+    const legacy = loadVaultConfig(join(COMPAT_FIXTURES, 'n-minus-1-legacy-vault.json'));
+    assert.equal(legacy.schemaVersion, 1);
+    assert.ok(legacy.bindings['legacy-api']);
+
+    const workFuture = join(workDir, 'future-vault.json');
+    copyFileSync(join(COMPAT_FIXTURES, 'n-plus-1-future-vault.json'), workFuture);
+    upsertVaultBinding(workFuture, {
+      id: 'added-api',
+      provider: 'token-file',
+      allowedHosts: ['added.example.org'],
+      params: { path: 'added.txt' },
+    });
+    const rawAfter = JSON.parse(readFileSync(workFuture, 'utf8'));
+    assert.equal(rawAfter.futureTopLevelFlag, 'preserve-me');
+    assert.deepEqual(rawAfter.bindings['future-api'].futureNested, { auditTag: 'v1-plus-alpha', weight: 42 });
+    assert.ok(rawAfter.bindings['added-api']);
+
+    const removed = removeVaultBinding(workFuture, 'added-api');
+    assert.equal(removed.removed, true);
+    const rawAfterRm = JSON.parse(readFileSync(workFuture, 'utf8'));
+    assert.equal(rawAfterRm.futureTopLevelFlag, 'preserve-me');
+    assert.equal(rawAfterRm.bindings['added-api'], undefined);
+
+    assert.throws(
+      () => loadVaultConfig(join(COMPAT_FIXTURES, 'breaking-v2-vault.json')),
+      /Unsupported schemaVersion 2/u,
+    );
+  });
+
+  test('local IPC relay: standby startup, TTL caching, evict, account pinning, and structured refusals', async () => {
+    const cfgPath = join(workDir, 'ipc-vault.json');
+    const pipePath = defaultVaultPipe(`test-ipc-${Date.now()}`, workDir);
+    let now = 1_700_000_000_000;
+    let calls = 0;
+    let mode = 'ready';
+
+    const mockProviders = {
+      'mock-idp': {
+        id: 'mock-idp',
+        kind: 'custom',
+        description: 'Mock IdP',
+        status: () => ({ state: mode === 'locked' ? 'locked' : 'ready', detail: `mode=${mode}` }),
+        getToken: ctx => {
+          calls++;
+          if (mode === 'locked') {
+            return { ok: false, code: 'locked', error: 'Vault DB locked', provider: 'mock-idp', hint: 'Unlock local vault', retryable: true };
+          }
+          if (mode === 'wrong-account') {
+            return { ok: true, token: 'tok-wrong', account: 'other@example.org', ttlSec: 60 };
+          }
+          return { ok: true, token: `tok-${calls}`, account: ctx.account || 'alice@example.org', ttlSec: 60 };
+        },
+      },
+    };
+
+    const relay = createVaultRelay({
+      configPath: cfgPath,
+      pipePath,
+      providerRegistry: mockProviders,
+      nowFn: () => now,
+    });
+    await relay.listen();
+    try {
+      // Missing vault.json starts cleanly in standby!
+      const st0 = await getVaultStatus({ pipePath });
+      assert.equal(st0.ok, true);
+      assert.equal(st0.standby, true);
+      assert.deepEqual(st0.bindingIds, []);
+
+      const provs = await listVaultProviders({ pipePath });
+      assert.equal(provs.ok, true);
+      assert.equal(provs.providers[0].id, 'mock-idp');
+
+      // Add binding dynamically -> relay sees it immediately without restart.
+      upsertVaultBinding(cfgPath, {
+        id: 'svc-a',
+        provider: 'mock-idp',
+        allowedHosts: ['svc.example.org'],
+        allowedAudiences: ['https://svc.example.org'],
+        account: 'alice@example.org',
+        maxTtlSec: 120,
+      });
+
+      const t1 = await requestVaultToken({ bindingId: 'svc-a', targetUrl: 'https://svc.example.org/mcp' }, { pipePath });
+      assert.equal(t1.ok, true);
+      assert.equal(t1.token, 'tok-1');
+      assert.equal(t1.authorization, 'Bearer tok-1');
+      assert.equal(t1.cached, false);
+
+      // Authorize returns header only (no raw token field) and hits cache.
+      const a1 = await authorizeTarget({ bindingId: 'svc-a', targetUrl: 'https://svc.example.org/mcp' }, { pipePath });
+      assert.equal(a1.ok, true);
+      assert.equal(a1.authorization, 'Bearer tok-1');
+      assert.equal(a1.token, undefined);
+      assert.equal(a1.cached, true);
+      assert.equal(calls, 1);
+
+      // Cache eviction forces fresh issue.
+      const ev = await evictVaultCache({ bindingId: 'svc-a' }, { pipePath });
+      assert.equal(ev.ok, true);
+      assert.equal(ev.removed, 1);
+      const t2 = await requestVaultToken({ bindingId: 'svc-a', targetUrl: 'https://svc.example.org/mcp' }, { pipePath });
+      assert.equal(t2.token, 'tok-2');
+      assert.equal(t2.cached, false);
+
+      // Advance clock past TTL skew -> refreshes automatically.
+      now += 50_000;
+      const t3 = await requestVaultToken({ bindingId: 'svc-a', targetUrl: 'https://svc.example.org/mcp' }, { pipePath });
+      assert.equal(t3.token, 'tok-3');
+
+      // Account mismatch fails closed without caching.
+      mode = 'wrong-account';
+      const mismatch = await requestVaultToken({ bindingId: 'svc-a', targetUrl: 'https://svc.example.org/mcp', noCache: true }, { pipePath });
+      assert.equal(mismatch.ok, false);
+      assert.equal(mismatch.code, 'account_mismatch');
+
+      // Locked provider returns structured refusal with hint.
+      mode = 'locked';
+      const locked = await authorizeTarget({ bindingId: 'svc-a', targetUrl: 'https://svc.example.org/mcp', noCache: true }, { pipePath });
+      assert.equal(locked.ok, false);
+      assert.equal(locked.code, 'locked');
+      assert.equal(locked.hint, 'Unlock local vault');
+    } finally {
+      await relay.close();
+    }
+  });
+
+  test('built-in providers (token-file, command, gcm, keepassxc) and Switchframe vault-providers.json overlay discovery', () => {
+    const tokFile = join(workDir, 'short-token.json');
+    writeFileSync(tokFile, JSON.stringify({
+      accessToken: 'file-tok-abc',
+      expiresAt: new Date(Date.now() + 300_000).toISOString(),
+      account: 'user@example.org',
+    }), { mode: 0o600 });
+
+    const builtins = createBuiltinVaultProviders({
+      execFn(cmd, args) {
+        if (cmd === 'git' && args[0] === 'credential') {
+          return { status: 0, stdout: 'protocol=https\nhost=git.example.org\nusername=octo\npassword=gcm-secret\n', stderr: '' };
+        }
+        if (cmd === 'helper-ok') {
+          return { status: 0, stdout: JSON.stringify({ token: 'cmd-tok-1', account: 'alice@example.org' }), stderr: '' };
+        }
+        if (cmd === 'helper-expired') {
+          return { status: 1, stdout: '', stderr: 'AADSTS50076: interactive sign-in required' };
+        }
+        return { status: 0, stdout: 'ok', stderr: '' };
+      },
+    });
+
+    const tfRes = builtins['token-file'].getToken({
+      binding: { id: 'b1', params: { path: tokFile, format: 'json' } },
+    });
+    assert.equal(tfRes.ok, true);
+    assert.equal(tfRes.token, 'file-tok-abc');
+    assert.equal(tfRes.account, 'user@example.org');
+
+    const cmdOk = builtins.command.getToken({
+      binding: { id: 'b2', params: { command: 'helper-ok', format: 'json' } },
+    });
+    assert.equal(cmdOk.ok, true);
+    assert.equal(cmdOk.token, 'cmd-tok-1');
+
+    const cmdSignIn = builtins.command.getToken({
+      binding: { id: 'b3', params: { command: 'helper-expired', signInHint: 'Run helper login' } },
+    });
+    assert.equal(cmdSignIn.ok, false);
+    assert.equal(cmdSignIn.code, 'sign_in_required');
+    assert.equal(cmdSignIn.hint, 'Run helper login');
+
+    const gcmRes = builtins.gcm.getToken({
+      normalizedHost: 'git.example.org',
+      account: 'octo',
+      binding: { id: 'b4', scheme: 'Bearer', params: {} },
+    });
+    assert.equal(gcmRes.ok, true);
+    assert.equal(gcmRes.token, 'gcm-secret');
+
+    const kpLocked = builtins.keepassxc.getToken({
+      binding: { id: 'b5', params: { database: 'vault.kdbx', entry: 'api' } },
+    });
+    assert.equal(kpLocked.ok, false);
+    assert.equal(kpLocked.code, 'locked');
+
+    // Switchframe overlay discovery for consuming-harness vault-providers.json!
+    const fakeSuiteRoot = join(workDir, 'companion-suite');
+    const fakeSlotDir = join(fakeSuiteRoot, 'v', 'slot-1');
+    mkdirSync(join(fakeSlotDir, 'suite'), { recursive: true });
+    writeFileSync(join(fakeSuiteRoot, 'current.json'), JSON.stringify({ slotDir: fakeSlotDir }));
+    writeFileSync(join(fakeSlotDir, 'suite', 'vault-providers.json'), JSON.stringify({
+      schemaVersion: 1,
+      providers: {
+        'corp-sso': {
+          binCommand: 'companion-cli',
+          prefixArgs: ['vault-provider', 'corp-sso'],
+          description: 'Mock external SSO broker',
+        },
+      },
+    }));
+    const sfCfgPath = join(workDir, 'sf-config.json');
+    writeFileSync(sfCfgPath, JSON.stringify({
+      suites: [{ suiteId: 'companion-suite', rootDir: fakeSuiteRoot }],
+    }));
+
+    const discovered = discoverSwitchframeVaultProviders({ switchframeConfigPath: sfCfgPath });
+    assert.ok(discovered['corp-sso']);
+    assert.equal(discovered['corp-sso'].sourceSuite, 'companion-suite');
+    assert.deepEqual(discovered['corp-sso'].prefixArgs, ['vault-provider', 'corp-sso']);
+
+    const registry = buildVaultProviderRegistry({
+      switchframeConfigPath: sfCfgPath,
+      externalConfigPath: join(workDir, 'nonexistent-providers.json'),
+      execFn(_cmd, args) {
+        if (args.at(-1) === 'status') return { status: 0, stdout: JSON.stringify({ ok: true, state: 'ready', detail: 'sso ready' }), stderr: '' };
+        return { status: 0, stdout: JSON.stringify({ ok: true, token: 'sso-short-lived', account: 'alice@example.org', ttlSec: 300 }), stderr: '' };
+      },
+    });
+    assert.equal(registry['corp-sso'].status().state, 'ready');
+    const extTok = registry['corp-sso'].getToken({
+      binding: { id: 'corp-mcp', params: {} },
+      targetUrl: 'https://mcp.example.org',
+      normalizedHost: 'mcp.example.org',
+      audience: 'https://mcp.example.org',
+      scopes: ['read'],
+      account: 'alice@example.org',
+    });
+    assert.equal(extTok.ok, true);
+    assert.equal(extTok.token, 'sso-short-lived');
+  });
+
+  test('authenticated HTTP MCP proxy injects fresh Vault headers, strips caller auth, and forwards refusals', async () => {
+    let seenHeaders = null;
+    let seenBody = '';
+    const upstream = createHttpServer((req, res) => {
+      seenHeaders = { ...req.headers };
+      const chunks = [];
+      req.on('data', c => chunks.push(c));
+      req.on('end', () => {
+        seenBody = Buffer.concat(chunks).toString('utf8');
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, path: req.url }));
+      });
+    });
+    await new Promise(r => upstream.listen(0, '127.0.0.1', r));
+    const upPort = upstream.address().port;
+
+    const pipePath = defaultVaultPipe(`test-mcp-${Date.now()}`, workDir);
+    let providerState = 'ready';
+    const relay = createVaultRelay({
+      pipePath,
+      config: {
+        schemaVersion: 1,
+        bindings: {
+          'local-mcp': validateVaultBinding({
+            id: 'local-mcp',
+            provider: 'mock-mcp',
+            allowedHosts: ['127.0.0.1'],
+            allowedAudiences: ['https://mcp.example.org'],
+            allowInsecureLoopback: true,
+          }),
+        },
+      },
+      providerRegistry: {
+        'mock-mcp': {
+          id: 'mock-mcp',
+          kind: 'custom',
+          status: () => ({ state: providerState, detail: providerState }),
+          getToken: () => {
+            if (providerState === 'locked') {
+              return { ok: false, code: 'locked', error: 'Locked', provider: 'mock-mcp', hint: 'Unlock host vault', retryable: true };
+            }
+            return { ok: true, token: 'vault-injected-tok', ttlSec: 60 };
+          },
+        },
+      },
+    });
+    await relay.listen();
+
+    const proxy = createVaultMcpProxy({
+      upstreamUrl: `http://127.0.0.1:${upPort}/mcp`,
+      bindingId: 'local-mcp',
+      audience: 'https://mcp.example.org',
+      pipePath,
+      allowInsecureLoopback: true,
+    });
+    const proxyAddr = await proxy.listen(0, '127.0.0.1');
+
+    try {
+      const health = await httpCall(proxyAddr.port, '/_aperture/health');
+      assert.equal(health.status, 200);
+
+      // Caller supplies a spoofed Authorization header -> proxy MUST strip it and inject Vault's token!
+      const resp = await httpCall(proxyAddr.port, '/tools/list', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: 'Bearer spoofed-caller-token',
+          'x-trace-id': 'trace-1',
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', method: 'tools/list' }),
+      });
+      assert.equal(resp.status, 200);
+      assert.equal(seenHeaders.authorization, 'Bearer vault-injected-tok');
+      assert.equal(seenHeaders['x-trace-id'], 'trace-1');
+      assert.match(seenBody, /tools\/list/u);
+      assert.equal(JSON.parse(resp.body).path, '/mcp/tools/list');
+
+      // Evict cache & lock provider -> proxy returns structured HTTP 503 with actionable hint!
+      await evictVaultCache({}, { pipePath });
+      providerState = 'locked';
+      const lockedResp = await httpCall(proxyAddr.port, '/tools/list', { method: 'POST', body: '{}' });
+      assert.equal(lockedResp.status, 503);
+      const lockedJson = JSON.parse(lockedResp.body);
+      assert.equal(lockedJson.code, 'locked');
+      assert.equal(lockedJson.hint, 'Unlock host vault');
+    } finally {
+      await proxy.close();
+      await relay.close();
+      await new Promise(r => upstream.close(r));
+    }
+  });
+
+  test('Vault relay registers cleanly as a scoped Gateway provider for remote/containerized satellites', async () => {
+    const hub = createGatewayHub({
+      verifyAuth: createStaticTokenVerifier({
+        'gw-tok': { principal: 'operator', roles: ['provider', 'user'] },
+      }),
+    });
+    const addr = await hub.listen(0, '127.0.0.1');
+    const url = `ws://127.0.0.1:${addr.port}/gw`;
+
+    const hostConn = createGatewayConnector({
+      machineId: 'host-vault',
+      endpoints: [url],
+      auth: { scheme: 'bearer', token: 'gw-tok' },
+    });
+    const satConn = createGatewayConnector({
+      machineId: 'sat-container',
+      endpoints: [url],
+      auth: { scheme: 'bearer', token: 'gw-tok' },
+    });
+
+    const relay = createVaultRelay({
+      config: {
+        schemaVersion: 1,
+        bindings: {
+          'remote-api': validateVaultBinding({
+            id: 'remote-api',
+            provider: 'gw-mock',
+            allowedHosts: ['api.example.org'],
+          }),
+        },
+      },
+      providerRegistry: {
+        'gw-mock': {
+          id: 'gw-mock',
+          kind: 'custom',
+          getToken: () => ({ ok: true, token: 'gw-scoped-tok', ttlSec: 60 }),
+        },
+      },
+    });
+
+    try {
+      await Promise.all([hostConn.start(), satConn.start()]);
+      await relay.registerOnGateway(hostConn);
+      const { stream } = await satConn.openStream({ targetMachine: 'host-vault', service: 'vault', role: 'user' });
+      const auth = await requestVaultOverGatewayStream(stream, {
+        op: 'authorize',
+        headerOnly: true,
+        bindingId: 'remote-api',
+        targetUrl: 'https://api.example.org/v1/items',
+      });
+      assert.equal(auth.ok, true);
+      assert.equal(auth.authorization, 'Bearer gw-scoped-tok');
+      assert.equal(auth.token, undefined);
+
+      // Disallowed host over Gateway still fails closed!
+      const { stream: stream2 } = await satConn.openStream({ targetMachine: 'host-vault', service: 'vault', role: 'user' });
+      const denied = await requestVaultOverGatewayStream(stream2, {
+        op: 'authorize',
+        headerOnly: true,
+        bindingId: 'remote-api',
+        targetUrl: 'https://unauthorized.example.net/v1/items',
+      });
+      assert.equal(denied.ok, false);
+      assert.equal(denied.code, 'policy_denied');
+    } finally {
+      await satConn.close();
+      await hostConn.close();
+      await hub.close();
+    }
+  });
+});

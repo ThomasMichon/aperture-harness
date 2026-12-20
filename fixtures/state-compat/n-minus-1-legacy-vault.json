@@ -1,0 +1,12 @@
+{
+  "bindings": {
+    "legacy-api": {
+      "id": "legacy-api",
+      "provider": "token-file",
+      "allowedHosts": ["api.example.org"],
+      "params": {
+        "path": "token.txt"
+      }
+    }
+  }
+}
