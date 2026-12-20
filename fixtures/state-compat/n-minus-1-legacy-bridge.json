@@ -1,0 +1,18 @@
+{
+  "machineId": "workstation-a",
+  "gateway": {
+    "endpoints": ["wss://gateway.example.com/gw"],
+    "auth": {
+      "kind": "token-file",
+      "tokenFile": "/run/aperture-bridge-auth/token"
+    }
+  },
+  "defaultBackend": "ahp-default",
+  "backends": {
+    "ahp-default": {
+      "kind": "stdio-ndjson",
+      "command": "node",
+      "args": ["/opt/ahp-worker/index.mjs"]
+    }
+  }
+}

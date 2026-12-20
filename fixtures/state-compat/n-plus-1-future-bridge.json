@@ -1,0 +1,45 @@
+{
+  "schemaVersion": 1,
+  "machineId": "workstation-b",
+  "generation": 4,
+  "containerId": "bridge-pod-04",
+  "gateway": {
+    "endpoints": ["wss://gateway.example.com/gw"],
+    "hubMachineId": "gateway-hub",
+    "auth": {
+      "kind": "vault",
+      "bindingId": "gateway-bridge"
+    },
+    "futureTransportHint": {
+      "compression": "zstd",
+      "priority": 2
+    }
+  },
+  "defaultBackend": "sdk-stdio",
+  "backends": {
+    "sdk-stdio": {
+      "kind": "stdio-ndjson",
+      "command": "node",
+      "args": ["/opt/agent-host/worker.mjs", "--session", "{sessionId}"],
+      "envAllowlist": ["NODE_ENV"],
+      "timeoutMs": 60000,
+      "futureModelHints": ["fast", "reasoning"]
+    }
+  },
+  "dispatch": {
+    "enabled": true,
+    "pollIntervalMs": 2000,
+    "leaseTtlSec": 120,
+    "maxConcurrentTasks": 4,
+    "capabilities": ["linux", "node22"]
+  },
+  "policy": {
+    "allowedPrincipals": ["alice"],
+    "maxSessions": 16,
+    "maxTurnTimeoutMs": 90000,
+    "maxTranscriptEvents": 250
+  },
+  "futureTopLevelExtension": {
+    "telemetrySampling": 0.1
+  }
+}

@@ -1,0 +1,16 @@
+# Minimal rootless OCI container image for Aperture Bridge (Containerized Satellite).
+# Zero external npm packages; zero durable local state (all sessions, task dispatch,
+# peer asks, and handoff batons live in Aperture Gateway's central `gateway-state` Hub).
+# Mount config read-only at `/etc/aperture-bridge/bridge.json` (zero secrets baked in).
+FROM docker.io/library/node:22-alpine
+
+WORKDIR /app
+COPY modules/state-contract.mjs /app/modules/state-contract.mjs
+COPY modules/gateway /app/modules/gateway
+COPY modules/vault /app/modules/vault
+COPY modules/bridge /app/modules/bridge
+
+# Default to unprivileged user; overridden to host UID:GID under `--userns=keep-id`.
+USER node
+
+ENTRYPOINT ["node", "/app/modules/bridge/cli.mjs", "serve", "--config", "/etc/aperture-bridge/bridge.json"]

@@ -50,6 +50,15 @@
       ]
     },
     {
+      "id": "bridge",
+      "kind": "command",
+      "runtime": "node",
+      "entrypoint": "modules/bridge/cli.mjs",
+      "commands": [
+        "bridge"
+      ]
+    },
+    {
       "id": "gateway-connector",
       "kind": "service",
       "runtime": "node",

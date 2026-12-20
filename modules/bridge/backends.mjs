@@ -1,0 +1,342 @@
+import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { createNdjsonLineParser } from '../gateway/state-store.mjs';
+import {
+  BridgeError, DEFAULT_MAX_OUTPUT_CHARS, DEFAULT_TURN_TIMEOUT_MS,
+  assertValidBackendName, validateBackendSpec,
+} from './protocol.mjs';
+
+const SAFE_OS_ENV_KEYS = new Set([
+  'PATH', 'PATHEXT', 'SYSTEMROOT', 'SYSTEMDRIVE', 'WINDIR', 'COMSPEC',
+  'TEMP', 'TMP', 'TMPDIR', 'LANG', 'LC_ALL', 'TERM', 'TZ', 'HOME', 'USERPROFILE',
+]);
+
+const MAX_STDERR_BYTES = 8 * 1024;
+const MAX_WORKER_LINE_BYTES = 4 * 1024 * 1024;
+
+/**
+ * Builds a minimal, credential-free subprocess environment for Bridge agent backends.
+ * Never inherits ambient host tokens (GITHUB_TOKEN, AZURE_*, AWS_*, SSH_AUTH_SOCK, etc.);
+ * callers explicitly allowlist non-secret keys via `envAllowlist`.
+ */
+export function buildBackendEnv(envAllowlist = [], extraEnv = {}) {
+  const allowed = new Set([...SAFE_OS_ENV_KEYS, ...(Array.isArray(envAllowlist) ? envAllowlist : [])]);
+  const allowedUpper = new Set([...allowed].map(k => String(k).toUpperCase()));
+  const env = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (v === undefined) continue;
+    if (allowed.has(k) || allowedUpper.has(k.toUpperCase())) env[k] = v;
+  }
+  for (const [k, v] of Object.entries(extraEnv || {})) {
+    if (v !== undefined && v !== null) env[k] = String(v);
+  }
+  return env;
+}
+
+function appendBoundedText(current, chunkStr, maxChars) {
+  if (current.length >= maxChars) return { text: current, truncated: true };
+  const remaining = maxChars - current.length;
+  if (chunkStr.length <= remaining) return { text: current + chunkStr, truncated: false };
+  return { text: current + chunkStr.slice(0, remaining), truncated: true };
+}
+
+function killProcessBestEffort(child) {
+  if (!child || child.killed || child.exitCode !== null) return;
+  try { child.kill('SIGTERM'); } catch {}
+  const forceTimer = setTimeout(() => {
+    if (child.exitCode === null) {
+      try { child.kill('SIGKILL'); } catch {}
+    }
+  }, 1500);
+  forceTimer.unref();
+}
+
+/**
+ * Persistent NDJSON stdio worker backend (AHP / Copilot SDK stdio host contract):
+ * - Request frames (Bridge -> worker stdin):
+ *   `{"id":"<turnId>","op":"prompt","sessionId":"<id>","prompt":"...","metadata":{...}}\n`
+ *   `{"op":"cancel","turnId":"<turnId>"}\n`
+ *   `{"op":"close"}\n`
+ * - Response frames (worker stdout -> Bridge):
+ *   `{"id":"<turnId>","ok":true,"output":"...","metadata":{...}}\n`
+ *   `{"id":"<turnId>","ok":false,"code":"...","error":"..."}\n`
+ */
+export function createStdioNdjsonBackend(spec, { sessionId, metadata = {}, maxOutputChars = DEFAULT_MAX_OUTPUT_CHARS } = {}) {
+  const env = buildBackendEnv(spec.envAllowlist, {
+    APERTURE_BRIDGE_SESSION_ID: sessionId,
+  });
+  const args = (spec.args || []).map(a => a.replaceAll('{sessionId}', sessionId));
+  const child = spawn(spec.command, args, {
+    cwd: spec.cwd || undefined,
+    env,
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+
+  let closed = false;
+  let stderrTail = '';
+  const pending = new Map(); // turnId -> { resolve, reject, timer }
+
+  function failAll(err) {
+    for (const [id, entry] of pending.entries()) {
+      clearTimeout(entry.timer);
+      entry.reject(err);
+      pending.delete(id);
+    }
+  }
+
+  const parser = createNdjsonLineParser({
+    maxLineBytes: MAX_WORKER_LINE_BYTES,
+    onOversized() {
+      const err = new BridgeError('backend-output-too-large', `Backend worker output exceeded ${MAX_WORKER_LINE_BYTES} bytes`);
+      failAll(err);
+      killProcessBestEffort(child);
+    },
+    onLine(lineBuf) {
+      const line = lineBuf.toString('utf8').trim();
+      if (!line) return;
+      let msg;
+      try { msg = JSON.parse(line); }
+      catch { return; }
+      const entry = pending.get(msg.id);
+      if (!entry) return;
+      clearTimeout(entry.timer);
+      pending.delete(msg.id);
+      if (msg.ok === false) {
+        entry.reject(new BridgeError(msg.code || 'backend-error', msg.error || msg.message || 'Backend turn failed', msg.detail));
+      } else {
+        const rawOut = typeof msg.output === 'string' ? msg.output : (msg.output === undefined ? '' : JSON.stringify(msg.output));
+        const bounded = appendBoundedText('', rawOut, maxOutputChars);
+        entry.resolve({
+          output: bounded.text,
+          truncated: bounded.truncated,
+          metadata: msg.metadata && typeof msg.metadata === 'object' ? msg.metadata : {},
+        });
+      }
+    },
+  });
+
+  child.stdout.on('data', chunk => parser.push(chunk));
+  child.stderr.on('data', chunk => {
+    stderrTail += chunk.toString('utf8');
+    if (stderrTail.length > MAX_STDERR_BYTES) {
+      stderrTail = stderrTail.slice(stderrTail.length - MAX_STDERR_BYTES);
+    }
+  });
+  child.on('error', err => {
+    closed = true;
+    parser.halt();
+    failAll(new BridgeError('backend-spawn-error', `Backend worker error: ${err.message}`));
+  });
+  child.on('close', (code, signal) => {
+    closed = true;
+    parser.halt();
+    const detail = stderrTail.trim() ? `: ${stderrTail.trim().slice(-400)}` : '';
+    failAll(new BridgeError('backend-exited', `Backend worker exited (code=${code}, signal=${signal})${detail}`));
+  });
+
+  // Optional session init notification (workers may ignore unknown ops or initialize state).
+  try {
+    child.stdin.write(`${JSON.stringify({ op: 'init', sessionId, metadata })}\n`);
+  } catch { /* Handled by error/close listeners. */ }
+
+  return {
+    kind: 'stdio-ndjson',
+    get closed() { return closed; },
+
+    async send({ turnId = randomUUID(), prompt, metadata: turnMeta = {}, timeoutMs = spec.timeoutMs ?? DEFAULT_TURN_TIMEOUT_MS }) {
+      if (closed) throw new BridgeError('backend-closed', 'Session backend worker is closed');
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          pending.delete(turnId);
+          try { child.stdin.write(`${JSON.stringify({ op: 'cancel', turnId })}\n`); } catch {}
+          reject(new BridgeError('turn-timeout', `Turn ${turnId} timed out after ${timeoutMs}ms`));
+        }, timeoutMs);
+        timer.unref();
+        pending.set(turnId, { resolve, reject, timer });
+        try {
+          child.stdin.write(`${JSON.stringify({ id: turnId, op: 'prompt', sessionId, prompt: String(prompt), metadata: turnMeta })}\n`);
+        } catch (err) {
+          clearTimeout(timer);
+          pending.delete(turnId);
+          reject(new BridgeError('backend-write-error', `Failed to send prompt to worker: ${err.message}`));
+        }
+      });
+    },
+
+    async cancel(turnId) {
+      const entry = pending.get(turnId);
+      if (entry) {
+        clearTimeout(entry.timer);
+        pending.delete(turnId);
+        entry.reject(new BridgeError('turn-cancelled', `Turn ${turnId} was cancelled`));
+      }
+      if (!closed) {
+        try { child.stdin.write(`${JSON.stringify({ op: 'cancel', turnId })}\n`); } catch {}
+      }
+    },
+
+    async close() {
+      if (closed) return;
+      closed = true;
+      failAll(new BridgeError('backend-closed', 'Session backend closed'));
+      try { child.stdin.write(`${JSON.stringify({ op: 'close' })}\n`); } catch {}
+      try { child.stdin.end(); } catch {}
+      await new Promise(resolveClose => {
+        if (child.exitCode !== null) { resolveClose(); return; }
+        const t = setTimeout(() => {
+          killProcessBestEffort(child);
+          resolveClose();
+        }, 500);
+        t.unref();
+        child.once('close', () => {
+          clearTimeout(t);
+          resolveClose();
+        });
+      });
+    },
+  };
+}
+
+/**
+ * One-shot headless command adapter backend: spawns the configured command per turn,
+ * delivers the prompt on stdin, captures bounded stdout/stderr, and supports cancellation.
+ */
+export function createCommandBackend(spec, { sessionId, maxOutputChars = DEFAULT_MAX_OUTPUT_CHARS } = {}) {
+  let closed = false;
+  const activeChildren = new Map(); // turnId -> { child, finish }
+
+  return {
+    kind: 'command',
+    get closed() { return closed; },
+
+    async send({ turnId = randomUUID(), prompt, timeoutMs = spec.timeoutMs ?? DEFAULT_TURN_TIMEOUT_MS }) {
+      if (closed) throw new BridgeError('backend-closed', 'Session backend is closed');
+      const env = buildBackendEnv(spec.envAllowlist, {
+        APERTURE_BRIDGE_SESSION_ID: sessionId,
+        APERTURE_BRIDGE_TURN_ID: turnId,
+      });
+      const args = (spec.args || []).map(a => a.replaceAll('{sessionId}', sessionId));
+      return new Promise((resolve, reject) => {
+        const child = spawn(spec.command, args, {
+          cwd: spec.cwd || undefined,
+          env,
+          stdio: ['pipe', 'pipe', 'pipe'],
+          windowsHide: true,
+        });
+        let settled = false;
+        let outText = '';
+        let outTruncated = false;
+        let errText = '';
+
+        const finish = (ok, val) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          activeChildren.delete(turnId);
+          if (ok) resolve(val); else reject(val);
+        };
+
+        const timer = setTimeout(() => {
+          killProcessBestEffort(child);
+          finish(false, new BridgeError('turn-timeout', `Command turn ${turnId} timed out after ${timeoutMs}ms`));
+        }, timeoutMs);
+        timer.unref();
+
+        activeChildren.set(turnId, { child, finish });
+
+        child.stdout.on('data', chunk => {
+          const next = appendBoundedText(outText, chunk.toString('utf8'), maxOutputChars);
+          outText = next.text;
+          if (next.truncated) outTruncated = true;
+        });
+        child.stderr.on('data', chunk => {
+          errText += chunk.toString('utf8');
+          if (errText.length > MAX_STDERR_BYTES) errText = errText.slice(errText.length - MAX_STDERR_BYTES);
+        });
+        child.on('error', err => finish(false, new BridgeError('backend-spawn-error', err.message)));
+        child.on('close', (code, signal) => {
+          if (code === 0) {
+            finish(true, {
+              output: outText,
+              truncated: outTruncated,
+              metadata: { exitCode: 0, ...(errText.trim() ? { stderr: errText.trim().slice(-400) } : {}) },
+            });
+          } else {
+            const detail = errText.trim() ? `: ${errText.trim().slice(-400)}` : '';
+            finish(false, new BridgeError('backend-error', `Backend command exited with code=${code} signal=${signal}${detail}`));
+          }
+        });
+        try {
+          child.stdin.end(String(prompt), 'utf8');
+        } catch { /* Handled by error/close listeners. */ }
+      });
+    },
+
+    async cancel(turnId) {
+      const entry = activeChildren.get(turnId);
+      if (!entry) return;
+      killProcessBestEffort(entry.child);
+      entry.finish(false, new BridgeError('turn-cancelled', `Turn ${turnId} was cancelled`));
+    },
+
+    async close() {
+      closed = true;
+      for (const [turnId, entry] of [...activeChildren.entries()]) {
+        killProcessBestEffort(entry.child);
+        entry.finish(false, new BridgeError('backend-closed', `Backend closed during turn ${turnId}`));
+      }
+    },
+  };
+}
+
+/**
+ * Registry of pluggable Bridge session backends (declarative config specs + programmatic JS factories).
+ */
+export function createBackendRegistry(configuredBackends = {}, customFactories = {}) {
+  const specs = new Map();
+  const factories = new Map();
+
+  for (const [name, spec] of Object.entries(configuredBackends || {})) {
+    specs.set(name, validateBackendSpec(name, spec));
+  }
+  for (const [name, fn] of Object.entries(customFactories || {})) {
+    assertValidBackendName(name);
+    if (typeof fn !== 'function') throw new BridgeError('invalid-config', `Custom backend factory "${name}" must be a function`);
+    factories.set(name, fn);
+  }
+
+  return {
+    register(name, factory) {
+      assertValidBackendName(name);
+      if (typeof factory !== 'function') throw new BridgeError('invalid-config', `Backend factory "${name}" must be a function`);
+      factories.set(name, factory);
+    },
+    has(name) {
+      return factories.has(name) || specs.has(name);
+    },
+    list() {
+      const names = new Set([...specs.keys(), ...factories.keys()]);
+      return [...names].sort().map(name => ({
+        name,
+        kind: factories.has(name) ? 'custom' : specs.get(name).kind,
+      }));
+    },
+    defaultName(preferred = null) {
+      if (preferred && (factories.has(preferred) || specs.has(preferred))) return preferred;
+      const all = this.list();
+      return all.length ? all[0].name : null;
+    },
+    async create(name, ctx) {
+      if (factories.has(name)) {
+        return await factories.get(name)(ctx);
+      }
+      if (specs.has(name)) {
+        const spec = specs.get(name);
+        if (spec.kind === 'stdio-ndjson') return createStdioNdjsonBackend(spec, ctx);
+        if (spec.kind === 'command') return createCommandBackend(spec, ctx);
+      }
+      throw new BridgeError('unknown-backend', `Unknown Bridge backend "${String(name)}" (available: ${this.list().map(b => b.name).join(', ') || 'none'})`);
+    },
+  };
+}
