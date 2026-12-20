@@ -404,6 +404,16 @@ describe('gateway central state store: schema contracts, backups, and domain inv
       () => store.upsertAsset({ assetId: 'alias-wt-id', machineId: 'node-a', path: '/srv/wt/legacy' }),
       err => err instanceof StateStoreError && err.code === 'conflict',
     );
+    assert.throws(
+      () => store.reconcileAssets({
+        machineId: 'node-a',
+        observed: [
+          { assetId: 'dup-a', path: '/srv/wt/dup-path' },
+          { assetId: 'dup-b', path: '/srv/wt//dup-path/' },
+        ],
+      }),
+      err => err instanceof StateStoreError && err.code === 'invalid-input',
+    );
 
     // 4c. Live lease reacquire preserves unknown N+1 lease fields
     const l1 = store.acquireAssetLease('legacy-wt-id', { holder: 'op@example.org', sessionId: 's-1', ttlSec: 300 });
@@ -826,6 +836,15 @@ describe('gateway hub built-in gateway-state provider, presence sync, authorizat
         const rImp = dispatchStateRpc(hub.stateStore, { op: 'assets.reconcile', params: { machineId: 'edge-a', observed: [] } }, sharedActor, {});
         assert.equal(rImp.ok, false);
         assert.equal(rImp.code, 'forbidden');
+        // A state-reader carrying unrelated extra roles remains strictly read-only
+        const rViewerExtra = dispatchStateRpc(
+          hub.stateStore,
+          { op: 'tasks.create', params: { title: 'Blocked viewer write' } },
+          { principal: 'viewer@example.org', roles: ['state-reader', 'org-member'], machineId: 'edge-ro' },
+          {},
+        );
+        assert.equal(rViewerExtra.ok, false);
+        assert.equal(rViewerExtra.code, 'forbidden');
       } finally {
         otherClient.close();
         await verifyOther.close();

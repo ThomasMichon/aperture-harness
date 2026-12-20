@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import {
-  chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync,
+  chmodSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync,
   renameSync, rmSync, statSync, writeFileSync,
 } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -227,6 +227,67 @@ function isLockExpired(holder, now, lockFilePath = null, lockTtlMs = DEFAULT_LOC
   return true;
 }
 
+// Atomically publishes a complete JSON file exclusively (zero empty/partial initialization window).
+function writeExclusiveFileAtomic(targetPath, obj, mode = 0o600) {
+  const tmp = `${targetPath}.init.${process.pid}.${randomBytes(4).toString('hex')}`;
+  try {
+    writeFileSync(tmp, `${JSON.stringify(obj)}\n`, { encoding: 'utf8', mode, flag: 'wx' });
+    if (process.platform !== 'win32') {
+      try { chmodSync(tmp, mode); } catch {}
+    }
+    try {
+      linkSync(tmp, targetPath);
+    } catch (err) {
+      if (err?.code === 'EEXIST') throw err;
+      // Fallback for filesystems without hard-link support (e.g., certain virtual mounts).
+      writeFileSync(targetPath, `${JSON.stringify(obj)}\n`, { encoding: 'utf8', mode, flag: 'wx' });
+    }
+  } finally {
+    try { rmSync(tmp, { force: true }); } catch {}
+  }
+}
+
+function releaseReclaimMutex(reclaimPath, ownerId) {
+  if (!reclaimPath || !existsSync(reclaimPath)) return;
+  try {
+    const holder = readLockFile(reclaimPath);
+    if (holder?.ownerId === ownerId) {
+      rmSync(reclaimPath, { force: true });
+    }
+  } catch { /* Best-effort reclaim mutex cleanup. */ }
+}
+
+function tryAcquireReclaimMutex(reclaimPath, ownerId, lockTtlMs, nowMs) {
+  for (let i = 0; i < 2; i++) {
+    const now = nowMs();
+    try {
+      writeExclusiveFileAtomic(reclaimPath, { ownerId, expiresAtMs: now + lockTtlMs }, 0o600);
+      return true;
+    } catch (err) {
+      if (err?.code !== 'EEXIST') return false;
+      const holder = readLockFile(reclaimPath);
+      if (isLockExpired(holder, now, reclaimPath, lockTtlMs)) {
+        const tomb = `${reclaimPath}.stale.${randomBytes(4).toString('hex')}`;
+        try {
+          renameSync(reclaimPath, tomb);
+        } catch {
+          return false;
+        }
+        // Re-verify the renamed file was genuinely expired; restore immediately if a live holder raced in!
+        const tombHolder = readLockFile(tomb);
+        if (!isLockExpired(tombHolder, nowMs(), tomb, lockTtlMs)) {
+          try { renameSync(tomb, reclaimPath); } catch {}
+          return false;
+        }
+        try { rmSync(tomb, { force: true }); } catch {}
+        continue;
+      }
+      return false;
+    }
+  }
+  return false;
+}
+
 function renewExclusiveStoreLock(statePath, lockPath, ownerId, lockTtlMs, nowMsFn) {
   const reclaimPath = `${statePath}.lock.reclaim`;
   if (!tryAcquireReclaimMutex(reclaimPath, ownerId, lockTtlMs, nowMsFn)) {
@@ -247,33 +308,8 @@ function renewExclusiveStoreLock(statePath, lockPath, ownerId, lockTtlMs, nowMsF
     atomicWriteJsonSecure(lockPath, payload, 0o600);
     return true;
   } finally {
-    try { rmSync(reclaimPath, { force: true }); } catch {}
+    releaseReclaimMutex(reclaimPath, ownerId);
   }
-}
-
-function tryAcquireReclaimMutex(reclaimPath, ownerId, lockTtlMs, nowMs) {
-  for (let i = 0; i < 2; i++) {
-    const now = nowMs();
-    try {
-      writeFileSync(reclaimPath, JSON.stringify({ ownerId, expiresAtMs: now + lockTtlMs }), { encoding: 'utf8', mode: 0o600, flag: 'wx' });
-      return true;
-    } catch (err) {
-      if (err?.code !== 'EEXIST') return false;
-      const holder = readLockFile(reclaimPath);
-      if (isLockExpired(holder, now, reclaimPath, lockTtlMs)) {
-        const tomb = `${reclaimPath}.stale.${randomBytes(4).toString('hex')}`;
-        try {
-          renameSync(reclaimPath, tomb);
-          rmSync(tomb, { force: true });
-          continue;
-        } catch {
-          return false;
-        }
-      }
-      return false;
-    }
-  }
-  return false;
 }
 
 function acquireExclusiveStoreLock(statePath, ownerId, { lockTtlMs = DEFAULT_LOCK_TTL_MS, nowMs = () => Date.now() } = {}) {
@@ -287,14 +323,14 @@ function acquireExclusiveStoreLock(statePath, ownerId, { lockTtlMs = DEFAULT_LOC
 
   for (let attempt = 0; attempt < 3; attempt++) {
     const now = nowMs();
-    const payload = `${JSON.stringify({
+    const payload = {
       ownerId,
       acquiredAt: new Date(now).toISOString(),
       heartbeatAt: new Date(now).toISOString(),
       expiresAtMs: now + lockTtlMs,
-    })}\n`;
+    };
     try {
-      writeFileSync(lockPath, payload, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+      writeExclusiveFileAtomic(lockPath, payload, 0o600);
       return lockPath;
     } catch (err) {
       if (err?.code !== 'EEXIST') throw err;
@@ -324,30 +360,37 @@ function acquireExclusiveStoreLock(statePath, ownerId, { lockTtlMs = DEFAULT_LOC
           );
         }
         try { rmSync(lockPath, { force: true }); } catch {}
-        const freshPayload = `${JSON.stringify({
+        const freshPayload = {
           ownerId,
           acquiredAt: new Date(recheckedNow).toISOString(),
           heartbeatAt: new Date(recheckedNow).toISOString(),
           expiresAtMs: recheckedNow + lockTtlMs,
-        })}\n`;
-        writeFileSync(lockPath, freshPayload, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+        };
+        writeExclusiveFileAtomic(lockPath, freshPayload, 0o600);
         return lockPath;
       } finally {
-        try { rmSync(reclaimPath, { force: true }); } catch {}
+        releaseReclaimMutex(reclaimPath, ownerId);
       }
     }
   }
   throw new StateStoreError('concurrent-writer', `Failed to acquire exclusive writer lock for ${statePath}`);
 }
 
-function releaseExclusiveStoreLock(lockPath, ownerId) {
-  if (!lockPath || !existsSync(lockPath)) return;
+function releaseExclusiveStoreLock(statePath, lockPath, ownerId, lockTtlMs = DEFAULT_LOCK_TTL_MS, nowMs = () => Date.now()) {
+  if (!lockPath || !statePath || !existsSync(lockPath)) return;
+  const reclaimPath = `${statePath}.lock.reclaim`;
+  if (!tryAcquireReclaimMutex(reclaimPath, ownerId, lockTtlMs, nowMs)) {
+    return;
+  }
   try {
     const holder = readLockFile(lockPath);
     if (holder?.ownerId === ownerId) {
       rmSync(lockPath, { force: true });
     }
   } catch { /* Best-effort lock cleanup. */ }
+  finally {
+    releaseReclaimMutex(reclaimPath, ownerId);
+  }
 }
 
 /**
@@ -649,7 +692,7 @@ export function createGatewayStateStore({
       if (lockPath) startLockHeartbeat();
     } catch (err) {
       stopLockHeartbeat();
-      releaseExclusiveStoreLock(lockPath, lockOwnerId);
+      releaseExclusiveStoreLock(resolvedPath, lockPath, lockOwnerId, lockTtlMs, lockNowMs);
       lockPath = null;
       throw err;
     }
@@ -679,7 +722,7 @@ export function createGatewayStateStore({
       return { promoted: true, revision: doc.revision };
     } catch (err) {
       stopLockHeartbeat();
-      releaseExclusiveStoreLock(lockPath, lockOwnerId);
+      releaseExclusiveStoreLock(resolvedPath, lockPath, lockOwnerId, lockTtlMs, lockNowMs);
       lockPath = null;
       throw err;
     }
@@ -813,7 +856,7 @@ export function createGatewayStateStore({
     } finally {
       closed = true;
       stopLockHeartbeat();
-      releaseExclusiveStoreLock(lockPath, lockOwnerId);
+      releaseExclusiveStoreLock(resolvedPath, lockPath, lockOwnerId, lockTtlMs, lockNowMs);
       lockPath = null;
     }
     return { closed: true, revision: doc.revision };

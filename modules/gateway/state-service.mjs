@@ -88,7 +88,7 @@ export function authorizeStateRequest({ op, params = {}, actor, policy = {} }) {
     if (!admin && !roles.some(r => policy.writeRoles.includes(r))) {
       throw new StateStoreError('forbidden', `Principal "${actor.principal}" lacks a required gateway-state write role`);
     }
-  } else if (!admin && roles.length > 0 && roles.every(r => readOnlyRoles.includes(r))) {
+  } else if (!admin && roles.some(r => readOnlyRoles.includes(r))) {
     throw new StateStoreError('forbidden', `Read-only principal "${actor.principal}" cannot invoke write operation "${op}"`);
   }
 

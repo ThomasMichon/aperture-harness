@@ -236,11 +236,18 @@ export function createAssetCatalogOps({
     // Pre-validate and coerce EVERY field up front so malformed batches never partially mutate state.
     const doc = getDoc();
     const prepared = [];
+    const batchIds = new Set();
+    const batchPathKeys = new Set();
     for (const item of observed) {
       if (!isPlainObject(item)) {
         throw new StateStoreError('invalid-input', 'Each observed asset must be an object');
       }
       const normPath = normalizeAssetPath(item.path, StateStoreError);
+      const pathKey = canonicalAssetPathKey(normPath, StateStoreError);
+      if (batchPathKeys.has(pathKey)) {
+        throw new StateStoreError('invalid-input', `Duplicate asset path in observed batch: "${normPath}"`);
+      }
+      batchPathKeys.add(pathKey);
       const kind = item.kind ?? scopeKind ?? 'worktree';
       assertValidEnum(kind, ASSET_KINDS, 'asset kind');
       if (scopeKind && kind !== scopeKind) {
@@ -263,6 +270,10 @@ export function createAssetCatalogOps({
       } else {
         id = existingByPath ? existingByPath.assetId : deriveAssetId(machineId, normPath, StateStoreError);
       }
+      if (batchIds.has(id)) {
+        throw new StateStoreError('invalid-input', `Duplicate assetId in observed batch: "${id}"`);
+      }
+      batchIds.add(id);
       const existing = Object.hasOwn(doc.assets, id) ? doc.assets[id] : null;
       if (existing && existing.machineId !== machineId) {
         throw new StateStoreError(
