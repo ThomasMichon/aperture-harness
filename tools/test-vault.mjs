@@ -552,7 +552,8 @@ describe('aperture vault: thin host auth relay, policy, overlays & MCP proxy', (
     });
     await relay.listen();
 
-    // Unauthenticated TCP listener is refused by default!
+    // Unauthenticated TCP listener is refused by default, and allowUnauthenticatedLoopback
+    // still refuses non-loopback binds (e.g. 0.0.0.0)!
     const unauthProxy = createVaultMcpProxy({
       upstreamUrl: `http://127.0.0.1:${upPort}/mcp?api-version=1`,
       bindingId: 'local-mcp',
@@ -560,6 +561,15 @@ describe('aperture vault: thin host auth relay, policy, overlays & MCP proxy', (
       allowInsecureLoopback: true,
     });
     await assert.rejects(() => unauthProxy.listen(0, '127.0.0.1'), /ingressToken/u);
+
+    const nonLoopbackUnauthProxy = createVaultMcpProxy({
+      upstreamUrl: `http://127.0.0.1:${upPort}/mcp?api-version=1`,
+      bindingId: 'local-mcp',
+      pipePath,
+      allowInsecureLoopback: true,
+      allowUnauthenticatedLoopback: true,
+    });
+    await assert.rejects(() => nonLoopbackUnauthProxy.listen(0, '0.0.0.0'), /ingressToken/u);
 
     const proxy = createVaultMcpProxy({
       upstreamUrl: `http://127.0.0.1:${upPort}/mcp?api-version=1`,

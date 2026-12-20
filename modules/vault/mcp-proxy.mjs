@@ -7,6 +7,7 @@ import { parseTargetUrl } from './policy.mjs';
 
 const MAX_REQUEST_BODY_BYTES = 10 * 1024 * 1024;
 const DEFAULT_UPSTREAM_TIMEOUT_MS = 30_000;
+const LOOPBACK_BIND_HOSTS = new Set(['127.0.0.1', '::1', 'localhost']);
 
 const HOP_BY_HOP_HEADERS = new Set([
   'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
@@ -268,8 +269,9 @@ export function createVaultMcpProxy({
     server,
     async listen(portOrSocket = 0, host = '127.0.0.1') {
       const isSocketPath = typeof portOrSocket === 'string';
-      if (!isSocketPath && !requiredIngressToken && !allowUnauthenticatedLoopback) {
-        throw new Error('TCP MCP proxy listener requires ingressToken (or listen on a per-user 0600 socket) so other OS users cannot access Vault credentials');
+      const isLoopbackBind = !isSocketPath && LOOPBACK_BIND_HOSTS.has(String(host || '').trim().toLowerCase());
+      if (!isSocketPath && !requiredIngressToken && !(allowUnauthenticatedLoopback === true && isLoopbackBind)) {
+        throw new Error('TCP MCP proxy listener requires ingressToken (or listen on a per-user 0600 socket; allowUnauthenticatedLoopback is restricted to loopback hosts only)');
       }
       await new Promise((resolveListen, rejectListen) => {
         server.once('error', rejectListen);
