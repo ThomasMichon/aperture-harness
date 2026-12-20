@@ -21,6 +21,7 @@ import {
 } from '../modules/vault/policy.mjs';
 import {
   buildVaultProviderRegistry, createBuiltinVaultProviders, discoverSwitchframeVaultProviders,
+  resolveGitExecutable,
 } from '../modules/vault/providers.mjs';
 import { createVaultRelay } from '../modules/vault/relay.mjs';
 
@@ -376,7 +377,7 @@ describe('aperture vault: thin host auth relay, policy, overlays & MCP proxy', (
 
     const builtins = createBuiltinVaultProviders({
       async execFn(cmd, args) {
-        if (cmd === 'git' && args[0] === 'credential') {
+        if ((cmd === 'git' || /(?:^|[\\/])git(?:\.exe)?$/iu.test(cmd)) && args[0] === 'credential') {
           return { status: 0, stdout: 'protocol=https\nhost=git.example.org\nusername=octo\npassword=gcm-secret\n', stderr: '' };
         }
         if (cmd === 'helper-ok') {
@@ -419,6 +420,16 @@ describe('aperture vault: thin host auth relay, policy, overlays & MCP proxy', (
     assert.equal(gcmRes.ok, true);
     assert.equal(gcmRes.token, 'gcm-secret');
     assert.equal(gcmRes.reusable, true);
+
+    // resolveGitExecutable falls back to standard Windows/POSIX install paths under minimal service PATH.
+    assert.equal(
+      resolveGitExecutable({
+        platform: 'win32',
+        env: { PATH: 'C:\\Windows\\System32', ProgramFiles: 'C:\\Program Files' },
+        existsFn: p => p.toLowerCase().endsWith('\\git\\cmd\\git.exe'),
+      }),
+      join('C:\\Program Files', 'Git', 'cmd', 'git.exe'),
+    );
 
     const kpLocked = await builtins.keepassxc.getToken({
       binding: { id: 'b5', params: { database: 'vault.kdbx', entry: 'api' } },

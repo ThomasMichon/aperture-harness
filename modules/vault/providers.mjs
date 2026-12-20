@@ -9,6 +9,33 @@ const PROVIDER_EXEC_TIMEOUT_MS = 15_000;
 const MAX_PROVIDER_OUTPUT_BYTES = 1024 * 1024;
 const MAX_CONCURRENT_PROVIDER_SPAWNS = 4;
 
+/**
+ * Resolves the `git` executable even inside Switchframe's minimal service environment where
+ * Windows `Program Files\Git\cmd` or POSIX `/usr/local/bin` may not be in the inherited `PATH`.
+ */
+export function resolveGitExecutable({ platform = process.platform, env = process.env, existsFn = existsSync } = {}) {
+  const pathRaw = env?.PATH || env?.Path || '';
+  const sep = platform === 'win32' ? ';' : ':';
+  const exeName = platform === 'win32' ? 'git.exe' : 'git';
+  for (const dir of pathRaw.split(sep)) {
+    const clean = dir.trim().replace(/^"|"$/gu, '');
+    if (!clean) continue;
+    const candidate = join(clean, exeName);
+    if (existsFn(candidate)) return candidate;
+  }
+  const fallbacks = platform === 'win32'
+    ? [
+        join(env?.ProgramFiles || env?.PROGRAMFILES || 'C:\\Program Files', 'Git', 'cmd', 'git.exe'),
+        join(env?.['ProgramFiles(x86)'] || env?.['PROGRAMFILES(X86)'] || 'C:\\Program Files (x86)', 'Git', 'cmd', 'git.exe'),
+        join(env?.LOCALAPPDATA || join(homedir(), 'AppData', 'Local'), 'Programs', 'Git', 'cmd', 'git.exe'),
+      ]
+    : ['/usr/bin/git', '/usr/local/bin/git', '/opt/homebrew/bin/git'];
+  for (const p of fallbacks) {
+    if (existsFn(p)) return p;
+  }
+  return 'git';
+}
+
 let activeProviderSpawns = 0;
 const spawnWaitQueue = [];
 
@@ -521,7 +548,8 @@ export function createBuiltinVaultProviders({ execFn = runProviderCommand } = {}
       kind: 'builtin',
       description: 'Bridges Git Credential Manager (`git credential fill`) for exact bound HTTPS hosts',
       async status() {
-        const probe = await execFn('git', ['--version'], { timeoutMs: 3000 });
+        const gitExe = resolveGitExecutable();
+        const probe = await execFn(gitExe, ['--version'], { timeoutMs: 3000 });
         return probe.status === 0
           ? { state: 'ready', detail: 'git credential helper available' }
           : { state: 'unavailable', detail: 'git CLI not found on host PATH' };
@@ -534,9 +562,10 @@ export function createBuiltinVaultProviders({ execFn = runProviderCommand } = {}
             bindingId: ctx.binding.id,
           });
         }
+        const gitExe = resolveGitExecutable();
         const lines = [`protocol=https`, `host=${host}`];
         if (ctx.account) lines.push(`username=${ctx.account}`);
-        const res = await execFn('git', ['credential', 'fill'], { input: `${lines.join('\n')}\n\n` });
+        const res = await execFn(gitExe, ['credential', 'fill'], { input: `${lines.join('\n')}\n\n` });
         if (res.error || res.status !== 0) {
           return classifyProviderFailure(
             'gcm',
