@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { openPipeStream } from '../gateway/ssh-bridge.mjs';
 import { createNdjsonLineParser } from '../gateway/state-store.mjs';
-import { BRIDGE_SERVICE, MAX_BRIDGE_REPLY_BYTES } from './protocol.mjs';
+import { BRIDGE_SERVICE, DEFAULT_TURN_TIMEOUT_MS, MAX_BRIDGE_REPLY_BYTES } from './protocol.mjs';
 
 export class BridgeClientError extends Error {
   constructor(code, message, detail = null) {
@@ -169,24 +169,42 @@ export function createBridgeClient({
     createSession: (data = {}) => call('sessions.create', data),
     listSessions: (filter = {}) => call('sessions.list', { filter }),
     getSession: sessionId => call('sessions.get', { sessionId }),
-    send: (sessionId, prompt, opts = {}) => call('sessions.send', { sessionId, prompt, ...opts }, {
-      callTimeoutMs: Math.max(timeoutMs, (opts.timeoutMs || 0) + 5000),
-    }),
+    send: (sessionId, prompt, opts = {}) => {
+      const wait = opts.wait !== false;
+      const turnBudget = Number.isInteger(opts.timeoutMs) && opts.timeoutMs > 0 ? opts.timeoutMs : DEFAULT_TURN_TIMEOUT_MS;
+      return call('sessions.send', { sessionId, prompt, ...opts }, {
+        callTimeoutMs: wait ? Math.max(timeoutMs, turnBudget + 5000) : timeoutMs,
+      });
+    },
     read: (sessionId, opts = {}) => call('sessions.read', { sessionId, ...opts }),
     cancel: (sessionId, opts = {}) => call('sessions.cancel', { sessionId, ...opts }),
     stopSession: (sessionId, opts = {}) => call('sessions.stop', { sessionId, ...opts }),
 
-    sendMessage: (data = {}) => call('messages.send', data, {
-      callTimeoutMs: Math.max(timeoutMs, (data.timeoutMs || 0) + 5000),
-    }),
-    ask: (data = {}) => call('messages.ask', data, {
-      callTimeoutMs: Math.max(timeoutMs, (data.timeoutMs || 0) + 5000),
-    }),
+    sendMessage: (data = {}) => {
+      const wait = data.wait !== false;
+      const turnBudget = Number.isInteger(data.timeoutMs) && data.timeoutMs > 0 ? data.timeoutMs : DEFAULT_TURN_TIMEOUT_MS;
+      return call('messages.send', data, {
+        callTimeoutMs: wait ? Math.max(timeoutMs, turnBudget + 5000) : timeoutMs,
+      });
+    },
+    ask: (data = {}) => {
+      const turnBudget = Number.isInteger(data.timeoutMs) && data.timeoutMs > 0 ? data.timeoutMs : DEFAULT_TURN_TIMEOUT_MS;
+      return call('messages.ask', data, {
+        callTimeoutMs: Math.max(timeoutMs, turnBudget + 5000),
+      });
+    },
 
     pollDispatch: (opts = {}) => call('dispatch.pollOnce', opts),
 
     createHandoff: (data = {}) => call('handoffs.create', data),
-    resumeHandoff: (handoffId, opts = {}) => call('handoffs.resume', { handoffId, ...opts }),
+    resumeHandoff: (handoffId, opts = {}) => {
+      const hasPrompt = typeof opts.initialPrompt === 'string' && opts.initialPrompt.trim().length > 0;
+      const wait = opts.wait !== false;
+      const turnBudget = Number.isInteger(opts.timeoutMs) && opts.timeoutMs > 0 ? opts.timeoutMs : DEFAULT_TURN_TIMEOUT_MS;
+      return call('handoffs.resume', { handoffId, ...opts }, {
+        callTimeoutMs: hasPrompt && wait ? Math.max(timeoutMs, turnBudget + 5000) : timeoutMs,
+      });
+    },
 
     close() {
       closed = true;

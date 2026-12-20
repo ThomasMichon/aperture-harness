@@ -215,32 +215,41 @@ export function loadBridgeConfig(filePath) {
 export function buildBridgeContainerSpec({
   name = 'aperture-bridge',
   image = 'aperture-bridge:local',
-  hostConfigFile,
-  containerConfigFile = '/etc/aperture-bridge/bridge.json',
+  hostConfigDir = null,
+  configFileName = 'bridge.json',
+  containerConfigDir = '/etc/aperture-bridge',
   hostVaultRuntimeDir = null,
   containerVaultRuntimeDir = '/run/aperture-vault',
-  hostTokenFile = null,
-  containerTokenFile = '/run/aperture-bridge-auth/token',
+  hostTokenDir = null,
+  containerTokenDir = '/run/aperture-bridge-auth',
   workspaces = [],
   network = null,
   restart = 'unless-stopped',
   containerId = null,
 } = {}) {
-  if (!hostConfigFile || typeof hostConfigFile !== 'string') {
-    throw new BridgeError('invalid-input', 'hostConfigFile is required to launch the containerized Bridge satellite');
+  if (!hostConfigDir || typeof hostConfigDir !== 'string') {
+    throw new BridgeError('invalid-input', 'hostConfigDir is required to mount a dedicated read-only config directory (supports atomic config replacement)');
   }
-  if (!containerConfigFile || !containerConfigFile.startsWith('/')) {
-    throw new BridgeError('invalid-input', 'containerConfigFile must be an absolute container path');
+  if (!containerConfigDir || !containerConfigDir.startsWith('/')) {
+    throw new BridgeError('invalid-input', 'containerConfigDir must be an absolute container path');
+  }
+  if (!configFileName || typeof configFileName !== 'string' || /[/\\\0]/u.test(configFileName) || configFileName === '.' || configFileName === '..') {
+    throw new BridgeError('invalid-input', `Invalid configFileName: "${String(configFileName)}"`);
   }
 
+  const normalizedConfigDir = containerConfigDir.endsWith('/') && containerConfigDir.length > 1
+    ? containerConfigDir.slice(0, -1)
+    : containerConfigDir;
+  const containerConfigFile = `${normalizedConfigDir}/${configFileName}`;
+
   const mounts = [
-    { source: hostConfigFile, target: containerConfigFile, readOnly: true },
+    { source: hostConfigDir, target: normalizedConfigDir, readOnly: true },
   ];
   if (hostVaultRuntimeDir) {
     mounts.push({ source: String(hostVaultRuntimeDir), target: containerVaultRuntimeDir, readOnly: true });
   }
-  if (hostTokenFile) {
-    mounts.push({ source: String(hostTokenFile), target: containerTokenFile, readOnly: true });
+  if (hostTokenDir) {
+    mounts.push({ source: String(hostTokenDir), target: containerTokenDir, readOnly: true });
   }
   for (const ws of workspaces || []) {
     if (!ws || typeof ws.source !== 'string' || typeof ws.target !== 'string' || !ws.target.startsWith('/')) {

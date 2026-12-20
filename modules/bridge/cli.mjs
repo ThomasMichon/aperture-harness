@@ -140,7 +140,7 @@ export async function main(argv = process.argv.slice(2)) {
     console.log(JSON.stringify({
       commands: [
         'serve --config <bridge.json> [--container-id <id>]',
-        'container-spec --config <host-bridge.json> [--name <name>] [--image <ref>] [--vault-runtime-dir <dir>] [--token-file <path>] [--workspace <host:container[:ro]>]',
+        'container-spec --config-dir <host-dir> [--config-file <bridge.json>] [--name <name>] [--image <ref>] [--vault-runtime-dir <dir>] [--token-dir <dir>] [--workspace <host:container[:ro]>]',
         'status | sessions | create | send | read | cancel | stop | message | ask | dispatch-poll | handoff-create | handoff-resume',
       ],
     }, null, 2));
@@ -159,10 +159,11 @@ export async function main(argv = process.argv.slice(2)) {
     const spec = buildBridgeContainerSpec({
       name: flags.name || 'aperture-bridge',
       image: flags.image || 'aperture-bridge:local',
-      hostConfigFile: flags.config || flags['host-config'],
-      containerConfigFile: flags['container-config'] || '/etc/aperture-bridge/bridge.json',
+      hostConfigDir: flags['config-dir'] || flags['host-config-dir'],
+      configFileName: flags['config-file'] || 'bridge.json',
+      containerConfigDir: flags['container-config-dir'] || '/etc/aperture-bridge',
       hostVaultRuntimeDir: flags['vault-runtime-dir'] || null,
-      hostTokenFile: flags['token-file'] || null,
+      hostTokenDir: flags['token-dir'] || null,
       workspaces,
       network: flags.network || null,
       restart: flags.restart || 'unless-stopped',
@@ -246,9 +247,12 @@ export async function main(argv = process.argv.slice(2)) {
 
         await new Promise(resolveReload => {
           let done = false;
+          // Keep the Node event loop alive during offline-start / auth-recovery standby until drained.
+          const keepalive = setInterval(() => {}, 60_000);
           const drainAll = async (reason = 'config-changed') => {
             if (done) return;
             done = true;
+            clearInterval(keepalive);
             stopWatch();
             console.log(JSON.stringify({ event: 'bridge-satellite-draining', machineId: cfg.machineId, generation: satellite.generation, reason }));
             await satellite.drain({ graceMs: cfg.drainGraceMs });
@@ -261,6 +265,8 @@ export async function main(argv = process.argv.slice(2)) {
             console.log(JSON.stringify({ event: 'bridge-satellite-config-changed', path: changedPath }));
             drainAll('config-changed');
           });
+          // Honor SIGTERM/SIGINT received while connector.start() or satellite.start() was still running.
+          if (terminating) drainAll('signal-during-startup');
         });
         activeDrain = null;
       }

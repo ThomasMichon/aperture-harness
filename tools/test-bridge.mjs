@@ -128,13 +128,14 @@ describe('bridge satellite: config contracts & stateless rootless OCI container 
     );
   });
 
-  test('buildBridgeContainerSpec produces read-only rootless Podman spec compatible with Container Manager', () => {
+  test('buildBridgeContainerSpec produces read-only rootless Podman spec with directory mounts for atomic config/token reload', () => {
     const spec = buildBridgeContainerSpec({
       name: 'aperture-bridge-a',
       image: 'ghcr.io/example/aperture-bridge@sha256:0123456789abcdef',
-      hostConfigFile: '/srv/aperture/bridge.json',
+      hostConfigDir: '/srv/aperture/bridge-config',
+      configFileName: 'bridge.json',
       hostVaultRuntimeDir: '/run/user/1000/aperture-vault',
-      hostTokenFile: '/srv/aperture/token',
+      hostTokenDir: '/srv/aperture/bridge-auth',
       workspaces: [{ source: '/srv/worktrees/wt1', target: '/workspace/wt1', readOnly: false }],
       containerId: 'bridge-a-01',
     });
@@ -142,8 +143,10 @@ describe('bridge satellite: config contracts & stateless rootless OCI container 
     assert.equal(spec.readOnly, true);
     assert.deepEqual(spec.ports, []);
     assert.equal(spec.mounts.length, 4);
+    assert.equal(spec.mounts[0].target, '/etc/aperture-bridge');
     assert.equal(spec.mounts[0].readOnly, true);
     assert.equal(spec.mounts[1].readOnly, true);
+    assert.equal(spec.mounts[2].target, '/run/aperture-bridge-auth');
     assert.equal(spec.mounts[2].readOnly, true);
     assert.equal(spec.mounts[3].target, '/workspace/wt1');
     assert.equal(spec.mounts[3].readOnly, false);
@@ -534,7 +537,10 @@ describe('bridge satellite: end-to-end sessions, peer messaging/asks, dispatch, 
       assert.equal(resumed.session.sessionId, 'sess-dst');
       assert.equal(resumed.session.worktreeAssetId, 'wt-bridge-01');
       assert.equal(resumed.session.metadata.resumedFromHandoffId, baton.handoffId);
-      assert.equal(resumed.initialTurn.output, 'echo(sess-dst): Continue step 2');
+      assert.match(resumed.initialTurn.output, /\[Handoff Context:/);
+      assert.match(resumed.initialTurn.output, /Completed step 1 cleanly/);
+      assert.match(resumed.initialTurn.output, /Run step 2 verification/);
+      assert.match(resumed.initialTurn.output, /Continue step 2/);
 
       const dstLog = await c2.read('sess-dst');
       assert.equal(dstLog.events[0].role, 'handoff');
@@ -664,10 +670,12 @@ describe('bridge satellite: end-to-end sessions, peer messaging/asks, dispatch, 
       assert.equal(sent.output, 'echo(sess-cli-1): hello from cli');
 
       const specOut = JSON.parse(await captureConsoleLog(() => bridgeCliMain([
-        'container-spec', '--config', '/srv/bridge.json', '--workspace', '/srv/wt:/workspace/wt:ro',
+        'container-spec', '--config-dir', '/srv/bridge-cfg', '--token-dir', '/srv/bridge-auth', '--workspace', '/srv/wt:/workspace/wt:ro',
       ])));
       assert.equal(specOut.readOnly, true);
-      assert.equal(specOut.mounts[1].readOnly, true);
+      assert.equal(specOut.mounts[0].target, '/etc/aperture-bridge');
+      assert.equal(specOut.mounts[1].target, '/run/aperture-bridge-auth');
+      assert.equal(specOut.mounts[2].readOnly, true);
 
       await captureConsoleLog(() => bridgeCliMain(['stop', 'sess-cli-1', '--pipe', pipePath, '--machine', 'ws-cli']));
       assert.equal(stateStore.getSession('sess-cli-1').status, 'closed');
@@ -816,6 +824,91 @@ describe('bridge satellite: end-to-end sessions, peer messaging/asks, dispatch, 
       });
       assert.equal(hugeBaton.status, 'pending');
       assert.ok(Buffer.byteLength(JSON.stringify(hugeBaton.payload), 'utf8') <= 128 * 1024);
+
+      // 9. Unknown explicit backend MUST be rejected (never silently falling back to another backend).
+      await assert.rejects(
+        () => aliceA.createSession({ sessionId: 'alice-bad-be', backend: 'typo-backend' }),
+        err => err instanceof BridgeClientError && err.code === 'unknown-backend',
+      );
+
+      // 10. Idempotent turn replay on sessions.send avoids re-executing backend mutations.
+      let sendCount = 0;
+      satA.registry.register('counted', async ({ sessionId }) => ({
+        kind: 'custom',
+        closed: false,
+        async send({ prompt }) {
+          sendCount += 1;
+          return { output: `run#${sendCount}(${sessionId}):${prompt}`, truncated: false, metadata: {} };
+        },
+        async cancel() {},
+        async close() {},
+      }));
+      await aliceA.createSession({ sessionId: 'alice-idemp', backend: 'counted' });
+      const firstSend = await aliceA.send('alice-idemp', 'apply patch', { idempotencyKey: 'turn-key-1' });
+      const replaySend = await aliceA.send('alice-idemp', 'apply patch', { idempotencyKey: 'turn-key-1' });
+      assert.equal(sendCount, 1, 'Idempotent retry must not re-execute backend');
+      assert.equal(replaySend.idempotentReplay, true);
+      assert.equal(replaySend.output, firstSend.output);
+
+      // 11. Concurrent sessions.create burst cannot exceed policy.maxSessions.
+      const capConn = await connectAs('ws-cap', 'tok-bridge-a');
+      const capSat = createBridgeSatellite({
+        machineId: 'ws-cap',
+        connector: capConn,
+        backendFactories: {
+          slowInit: async () => {
+            await new Promise(r => setTimeout(r, 15));
+            return { kind: 'custom', closed: false, async send({ prompt }) { return { output: prompt, truncated: false, metadata: {} }; }, async cancel() {}, async close() {} };
+          },
+        },
+        defaultBackend: 'slowInit',
+        policy: { maxSessions: 2 },
+      });
+      await capSat.start();
+      const capClient = createBridgeClient({ connector: aliceConn, machineId: 'ws-cap' });
+      try {
+        const burst = await Promise.allSettled([
+          capClient.createSession({ sessionId: 'cap-1' }),
+          capClient.createSession({ sessionId: 'cap-2' }),
+          capClient.createSession({ sessionId: 'cap-3' }),
+          capClient.createSession({ sessionId: 'cap-4' }),
+        ]);
+        const okCount = burst.filter(r => r.status === 'fulfilled').length;
+        const capErrCount = burst.filter(r => r.status === 'rejected' && r.reason?.code === 'capacity-exceeded').length;
+        assert.equal(okCount, 2, 'Exactly maxSessions=2 concurrent creates may succeed');
+        assert.equal(capErrCount, 2, 'Excess concurrent creates must fail with capacity-exceeded');
+      } finally {
+        capClient.close();
+        await capSat.drain({ graceMs: 200 });
+        await capConn.close();
+      }
+
+      // 12. Expired claimed/running task from a crashed container is reclaimed by pollDispatchOnce.
+      let fakeNow = Date.now();
+      const expStore = createGatewayStateStore({ nowMs: () => fakeNow });
+      const expTask = expStore.createTask({
+        title: 'Task from crashed container',
+        targetMachineId: 'ws-exp',
+        payload: { prompt: 'recover-me' },
+      });
+      expStore.claimTask(expTask.taskId, { owner: 'dead-bridge', machineId: 'ws-exp', ttlSec: 5 });
+      assert.equal(expStore.getTask(expTask.taskId).status, 'claimed');
+      fakeNow += 10_000; // Lease expired!
+      const expSat = createBridgeSatellite({
+        machineId: 'ws-exp',
+        connector: { principal: 'bridge-exp', async registerProvider() { return { registrationId: 'r', async deregister() {} }; } },
+        stateClient: expStore,
+        backendFactories: {
+          fast: async () => ({ kind: 'custom', closed: false, async send({ prompt }) { return { output: `reclaimed:${prompt}`, truncated: false, metadata: {} }; }, async cancel() {}, async close() {} }),
+        },
+        defaultBackend: 'fast',
+        nowMs: () => fakeNow,
+      });
+      const reclaimRes = await expSat.pollDispatchOnce();
+      assert.equal(reclaimRes.claimed, 1);
+      assert.equal(expStore.getTask(expTask.taskId).status, 'completed');
+      assert.equal(expStore.getTask(expTask.taskId).result.output, 'reclaimed:recover-me');
+      expStore.close();
     } finally {
       aliceA.close(); aliceB.close(); bobA.close(); eveA.close(); eveB.close(); adminA.close();
       eveState.close(); adminState.close();
@@ -924,7 +1017,7 @@ describe('bridge backends: real subprocess adapters & credential-free environmen
       args: ['-e', 'process.exit(1)'],
     }, { sessionId: 'sess-early-cmd' });
     try {
-      await assert.rejects(() => cmdEarly.send({ prompt: bigPrompt, timeoutMs: 4000 }), /exited/);
+      await assert.rejects(() => cmdEarly.send({ prompt: bigPrompt, timeoutMs: 4000 }), /exited|stdin error/);
     } finally {
       await cmdEarly.close();
     }

@@ -72,9 +72,6 @@ export function createStdioNdjsonBackend(spec, { sessionId, metadata = {}, maxOu
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
   });
-  // Guard against async EPIPE/EOF if the worker exits before draining stdin.
-  child.stdin.on('error', () => {});
-
   let closed = false;
   let stderrTail = '';
   const pending = new Map(); // turnId -> { resolve, reject, timer }
@@ -86,6 +83,13 @@ export function createStdioNdjsonBackend(spec, { sessionId, metadata = {}, maxOu
       pending.delete(id);
     }
   }
+
+  // Handle async EPIPE/EOF on stdin without crashing the satellite process.
+  child.stdin.on('error', err => {
+    closed = true;
+    failAll(new BridgeError('backend-write-error', `Backend worker stdin error: ${err.message}`));
+    killProcessBestEffort(child);
+  });
 
   const parser = createNdjsonLineParser({
     maxLineBytes: MAX_WORKER_LINE_BYTES,
@@ -226,8 +230,6 @@ export function createCommandBackend(spec, { sessionId, maxOutputChars = DEFAULT
           stdio: ['pipe', 'pipe', 'pipe'],
           windowsHide: true,
         });
-        // Guard against async EPIPE/EOF if the command exits before draining stdin.
-        child.stdin.on('error', () => {});
         let settled = false;
         let outText = '';
         let outTruncated = false;
@@ -240,6 +242,12 @@ export function createCommandBackend(spec, { sessionId, maxOutputChars = DEFAULT
           activeChildren.delete(turnId);
           if (ok) resolve(val); else reject(val);
         };
+
+        // Handle async EPIPE/EOF on stdin without crashing the satellite process.
+        child.stdin.on('error', err => {
+          killProcessBestEffort(child);
+          finish(false, new BridgeError('backend-write-error', `Backend command stdin error: ${err.message}`));
+        });
 
         const timer = setTimeout(() => {
           killProcessBestEffort(child);
@@ -326,10 +334,32 @@ export function createBackendRegistry(configuredBackends = {}, customFactories =
         kind: factories.has(name) ? 'custom' : specs.get(name).kind,
       }));
     },
-    defaultName(preferred = null) {
-      if (preferred && (factories.has(preferred) || specs.has(preferred))) return preferred;
+    resolveName(requested = null, fallback = null) {
+      if (requested !== undefined && requested !== null && String(requested).trim() !== '') {
+        const name = String(requested).trim();
+        if (!factories.has(name) && !specs.has(name)) {
+          throw new BridgeError(
+            'unknown-backend',
+            `Unknown Bridge backend "${name}" (available: ${this.list().map(b => b.name).join(', ') || 'none'})`,
+          );
+        }
+        return name;
+      }
+      if (fallback !== undefined && fallback !== null && String(fallback).trim() !== '') {
+        const name = String(fallback).trim();
+        if (!factories.has(name) && !specs.has(name)) {
+          throw new BridgeError(
+            'unknown-backend',
+            `Configured default Bridge backend "${name}" is not registered (available: ${this.list().map(b => b.name).join(', ') || 'none'})`,
+          );
+        }
+        return name;
+      }
       const all = this.list();
       return all.length ? all[0].name : null;
+    },
+    defaultName(preferred = null) {
+      return this.resolveName(preferred, null);
     },
     async create(name, ctx) {
       if (factories.has(name)) {
