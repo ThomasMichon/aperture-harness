@@ -30,6 +30,7 @@ export function createGatewayHub({
   hubMachineId = 'gateway-hub',
   hubGeneration = 1,
   closeStateStore = null,
+  onStateError = null,
 } = {}) {
   if (typeof verifyAuth !== 'function') {
     throw new Error('createGatewayHub requires a pluggable verifyAuth callback');
@@ -57,20 +58,45 @@ export function createGatewayHub({
 
   const connections = new Map(); // connId -> conn
   const registrations = new Map(); // regId -> { registrationId, connId, service, role, machineId, generation, capabilities, metadata, registeredAt }
+  const pendingPresenceResync = new Set();
 
-  // Reconcile any stale "online" machine presence left over from a prior Hub crash/restart.
-  if (activeStateStore && !activeStateStore.closed) {
-    for (const stale of activeStateStore.listMachines({ status: 'online' })) {
-      activeStateStore.upsertMachine({
-        machineId: stale.machineId,
-        status: 'offline',
-        providers: [],
-      });
+  function reportStateError(err, ctx) {
+    if (err?.code === 'standby-writer') return;
+    if (typeof onStateError === 'function') {
+      try { onStateError(err, ctx); } catch {}
+    }
+  }
+
+  function reconcileLivePresence() {
+    if (!activeStateStore || activeStateStore.closed || activeStateStore.standby || activeStateStore.readOnly) return;
+    const liveMachineIds = new Set();
+    for (const c of connections.values()) {
+      if (c.authenticated && c.machineId) liveMachineIds.add(c.machineId);
+    }
+    try {
+      for (const stale of activeStateStore.listMachines({ status: 'online' })) {
+        if (!liveMachineIds.has(stale.machineId)) {
+          activeStateStore.upsertMachine({
+            machineId: stale.machineId,
+            status: 'offline',
+            providers: [],
+          });
+        }
+      }
+    } catch (err) {
+      reportStateError(err, { op: 'reconcileLivePresence' });
+    }
+    for (const machineId of liveMachineIds) {
+      syncMachinePresence(machineId);
     }
   }
 
   function syncMachinePresence(targetMachineId) {
-    if (!activeStateStore || activeStateStore.closed || !targetMachineId) return;
+    if (!activeStateStore || activeStateStore.closed || activeStateStore.readOnly || !targetMachineId) return;
+    if (activeStateStore.standby) {
+      pendingPresenceResync.add(targetMachineId);
+      return;
+    }
     const liveConns = [];
     for (const c of connections.values()) {
       if (c.authenticated && c.machineId === targetMachineId) liveConns.push(c);
@@ -87,25 +113,34 @@ export function createGatewayHub({
         capabilities: [...reg.capabilities],
       });
     }
-    if (liveConns.length > 0) {
-      const latest = liveConns[liveConns.length - 1];
-      const roles = [...new Set(liveConns.flatMap(c => c.roles || []))];
-      activeStateStore.upsertMachine({
-        machineId: targetMachineId,
-        principal: latest.principal,
-        status: 'online',
-        roles,
-        providers,
-        generation: maxGen,
-      });
-    } else if (activeStateStore.getMachine(targetMachineId)) {
-      activeStateStore.upsertMachine({
-        machineId: targetMachineId,
-        status: 'offline',
-        providers: [],
-      });
+    try {
+      if (liveConns.length > 0) {
+        const latest = liveConns[liveConns.length - 1];
+        const roles = [...new Set(liveConns.flatMap(c => c.roles || []))];
+        activeStateStore.upsertMachine({
+          machineId: targetMachineId,
+          principal: latest.principal,
+          status: 'online',
+          roles,
+          providers,
+          generation: maxGen,
+        });
+      } else if (activeStateStore.getMachine(targetMachineId)) {
+        activeStateStore.upsertMachine({
+          machineId: targetMachineId,
+          status: 'offline',
+          providers: [],
+        });
+      }
+      pendingPresenceResync.delete(targetMachineId);
+    } catch (err) {
+      pendingPresenceResync.add(targetMachineId);
+      reportStateError(err, { op: 'syncMachinePresence', machineId: targetMachineId });
     }
   }
+
+  // Reconcile any stale "online" machine presence left over from a prior Hub crash/restart.
+  reconcileLivePresence();
 
   function matchesFilter(reg, filter) {
     if (filter.service && reg.service !== filter.service) return false;
@@ -607,12 +642,18 @@ export function createGatewayHub({
         conn.destroy();
       }
     }
+    if (pendingPresenceResync.size > 0 && activeStateStore && !activeStateStore.closed && !activeStateStore.standby) {
+      for (const machineId of [...pendingPresenceResync]) {
+        syncMachinePresence(machineId);
+      }
+    }
   }, Math.min(30_000, Math.max(5_000, Math.floor(heartbeatTimeoutMs / 3))));
   sweepTimer.unref();
 
   return {
     server,
     stateStore: activeStateStore,
+    reconcileLivePresence,
     listProviders,
     attachStdio(readable, writable) {
       const attached = attachConnection({

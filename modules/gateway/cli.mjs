@@ -414,11 +414,21 @@ export async function main(argv) {
       let stateStore = null;
       if (statePath) {
         const { createGatewayStateStore } = await import('./state-store.mjs');
-        stateStore = createGatewayStateStore({
+        const storeOpts = {
           statePath: resolve(statePath),
           backupDir: stateBackupDir ? resolve(stateBackupDir) : null,
           autoMigrate: stateCfg?.autoMigrate !== false,
-        });
+        };
+        try {
+          stateStore = createGatewayStateStore(storeOpts);
+        } catch (err) {
+          // During Switchframe peer-restart handover, Gen N+1 opens in standby until Gen N retires and releases the writer lock.
+          if (err?.code === 'concurrent-writer' && selectionFile) {
+            stateStore = createGatewayStateStore({ ...storeOpts, standby: true });
+          } else {
+            throw err;
+          }
+        }
       }
 
       const hub = createGatewayHub({
@@ -430,19 +440,44 @@ export async function main(argv) {
         hubMachineId: stateCfg?.machineId || 'gateway-hub',
         hubGeneration: generation,
         closeStateStore: true,
+        onStateError(err, ctx) {
+          console.error(JSON.stringify({ event: 'gateway-state-error', ...ctx, code: err?.code || 'error', message: err?.message || String(err) }));
+        },
       });
       const addr = await hub.listen(cfg.port ?? 0, cfg.host || '127.0.0.1');
+      let promoteTimer = null;
+      if (stateStore?.standby) {
+        promoteTimer = setInterval(() => {
+          if (terminating || !stateStore || stateStore.closed || !stateStore.standby) {
+            clearInterval(promoteTimer);
+            promoteTimer = null;
+            return;
+          }
+          try {
+            stateStore.promoteToWriter();
+            hub.reconcileLivePresence();
+            clearInterval(promoteTimer);
+            promoteTimer = null;
+            console.log(JSON.stringify({ event: 'gateway-state-writer-promoted', generation, revision: stateStore.revision }));
+          } catch (err) {
+            if (err?.code !== 'concurrent-writer') {
+              console.error(JSON.stringify({ event: 'gateway-state-promote-error', code: err?.code || 'error', message: err?.message || String(err) }));
+            }
+          }
+        }, 500);
+        promoteTimer.unref();
+      }
       writePeerHeartbeat(runtimeDir, 'gateway-hub', generation, 'ready', {
         host: addr.address,
         port: addr.port,
-        ...(stateStore ? { statePath: stateStore.statePath, stateSchemaVersion: stateStore.schemaVersion } : {}),
+        ...(stateStore ? { statePath: stateStore.statePath, stateSchemaVersion: stateStore.schemaVersion, stateStandby: stateStore.standby } : {}),
       });
       console.log(JSON.stringify({
         event: 'gateway-hub-listening',
         host: addr.address,
         port: addr.port,
         path: cfg.path || '/gw',
-        ...(stateStore ? { statePath: stateStore.statePath, stateRevision: stateStore.revision } : {}),
+        ...(stateStore ? { statePath: stateStore.statePath, stateRevision: stateStore.revision, stateStandby: stateStore.standby } : {}),
       }));
 
       await new Promise(resolveReload => {
@@ -450,6 +485,7 @@ export async function main(argv) {
         const closeHub = async () => {
           if (done) return;
           done = true;
+          if (promoteTimer) { clearInterval(promoteTimer); promoteTimer = null; }
           stopConfigWatch();
           await hub.close();
           resolveReload();

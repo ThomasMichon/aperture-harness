@@ -11,6 +11,7 @@ const TASK_KINDS = new Set(['task', 'ask', 'review', 'maintenance']);
 export function createWorkRoutingOps({
   getDoc,
   assertOpen,
+  assertWritable,
   commitMutation,
   nowMs,
   currentIso,
@@ -42,7 +43,7 @@ export function createWorkRoutingOps({
     metadata = {},
     idempotencyKey = null,
   }) {
-    assertOpen();
+    assertWritable();
     assertValidEnum(kind, TASK_KINDS, 'task kind');
     if (typeof title !== 'string' || !title.trim()) {
       throw new StateStoreError('invalid-input', 'Task title is required');
@@ -95,7 +96,7 @@ export function createWorkRoutingOps({
     claimKey = null,
     expectedRevision = undefined,
   }) {
-    assertOpen();
+    assertWritable();
     assertValidId(taskId, 'taskId');
     if (typeof owner !== 'string' || !owner.trim()) {
       throw new StateStoreError('invalid-input', 'claimTask requires owner');
@@ -145,22 +146,25 @@ export function createWorkRoutingOps({
       owner: normOwner,
       machineId,
       sessionId: normSession,
-      ...(normClaimKey ? { claimKey: normClaimKey } : {}),
+      claimKey: normClaimKey,
       acquiredAt: nowIso,
       expiresAt: new Date(now + ttl * 1000).toISOString(),
     };
-    doc.tasks[taskId] = deepMergePreservingUnknown(existing, {
-      status: 'claimed',
+    // Replace claim wholesale so expired lease fields (such as an old claimKey) never bleed into the new lease.
+    doc.tasks[taskId] = {
+      ...deepMergePreservingUnknown(existing, {
+        status: 'claimed',
+        updatedAt: nowIso,
+        revision: existing.revision + 1,
+      }),
       claim: lease,
-      updatedAt: nowIso,
-      revision: existing.revision + 1,
-    });
+    };
     commitMutation(() => { doc.tasks[taskId] = existing; });
     return { task: structuredClone(doc.tasks[taskId]), lease: structuredClone(lease) };
   }
 
   function renewTaskLease(taskId, { leaseId, ttlSec = 300, status = undefined }) {
-    assertOpen();
+    assertWritable();
     assertValidId(taskId, 'taskId');
     const doc = getDoc();
     const existing = doc.tasks[taskId];
@@ -189,7 +193,7 @@ export function createWorkRoutingOps({
   }
 
   function releaseTask(taskId, { leaseId = null, force = false, reason = null } = {}) {
-    assertOpen();
+    assertWritable();
     assertValidId(taskId, 'taskId');
     const doc = getDoc();
     const existing = doc.tasks[taskId];
@@ -213,7 +217,7 @@ export function createWorkRoutingOps({
   }
 
   function finishTask(taskId, terminalStatus, { leaseId = null, force = false, result = null, error = null } = {}) {
-    assertOpen();
+    assertWritable();
     assertValidId(taskId, 'taskId');
     assertValidEnum(terminalStatus, new Set(['completed', 'failed', 'cancelled']), 'terminal task status');
     const doc = getDoc();
@@ -280,7 +284,7 @@ export function createWorkRoutingOps({
     ttlSec = null,
     metadata = {},
   }) {
-    assertOpen();
+    assertWritable();
     if (typeof title !== 'string' || !title.trim()) {
       throw new StateStoreError('invalid-input', 'Handoff title is required');
     }
@@ -358,7 +362,7 @@ export function createWorkRoutingOps({
   }
 
   function claimHandoff(handoffId, { principal, machineId, sessionId = null }) {
-    assertOpen();
+    assertWritable();
     assertValidId(handoffId, 'handoffId');
     if (typeof principal !== 'string' || !principal.trim()) {
       throw new StateStoreError('invalid-input', 'claimHandoff requires principal');
@@ -406,7 +410,7 @@ export function createWorkRoutingOps({
   }
 
   function consumeHandoff(handoffId, { principal, machineId, sessionId = null }) {
-    assertOpen();
+    assertWritable();
     assertValidId(handoffId, 'handoffId');
     if (typeof principal !== 'string' || !principal.trim()) {
       throw new StateStoreError('invalid-input', 'consumeHandoff requires principal');
@@ -465,7 +469,7 @@ export function createWorkRoutingOps({
   }
 
   function cancelHandoff(handoffId) {
-    assertOpen();
+    assertWritable();
     assertValidId(handoffId, 'handoffId');
     const doc = getDoc();
     const existing = doc.handoffs[handoffId];

@@ -322,21 +322,34 @@ describe('gateway central state store: schema contracts, backups, and domain inv
       nowMs: () => clock,
     });
 
-    // 1c. Exclusive writer lock prevents concurrent Hub generation clobber while readOnly succeeds
+    // 1c. Exclusive writer lock prevents concurrent Hub generation clobber while readOnly & standby handover succeed
     assert.throws(
-      () => createGatewayStateStore({ statePath: regPath }),
+      () => createGatewayStateStore({ statePath: regPath, nowMs: () => clock }),
       err => err instanceof StateStoreError && err.code === 'concurrent-writer',
     );
     const roView = createGatewayStateStore({ statePath: regPath, readOnly: true });
     assert.equal(roView.schemaVersion, 1);
+    assert.throws(
+      () => roView.createTask({ title: 'Should not stage on readOnly' }),
+      err => err instanceof StateStoreError && err.code === 'read-only',
+    );
+    assert.equal(roView.listTasks().length, 0, 'Rejected read-only mutation must leave in-memory collections untouched');
     roView.close();
+
+    // Standby Gen N+1 opens alongside active Gen N, reloads Gen N's final writes on promoteToWriter()
+    const standbyStore = createGatewayStateStore({ statePath: regPath, standby: true, nowMs: () => clock });
+    assert.equal(standbyStore.standby, true);
+    assert.throws(
+      () => standbyStore.createTask({ title: 'Blocked in standby' }),
+      err => err instanceof StateStoreError && err.code === 'standby-writer',
+    );
 
     // 2. Object.prototype names ("toString", "constructor") do not throw DataCloneError or false conflicts
     assert.equal(store.getMachine('toString'), null);
     const protoTask = store.createTask({ taskId: 'constructor', title: 'Valid ID' });
     assert.equal(protoTask.taskId, 'constructor');
 
-    // 3. Task in "waiting" status is reclaimable after lease expiry; expired lease cannot complete/fail; idempotent claimKey
+    // 3. Task in "waiting" status is reclaimable after lease expiry; expired lease cannot complete/fail; idempotent claimKey cleared on keyless reclaim
     const wtTask = store.createTask({ title: 'Waiting task' });
     const c1 = store.claimTask(wtTask.taskId, { owner: 'w1', machineId: 'node-a', sessionId: 's-1', ttlSec: 30, claimKey: 'ck-1' });
     const c1Retry = store.claimTask(wtTask.taskId, { owner: 'w1', machineId: 'node-a', sessionId: 's-1', ttlSec: 30, claimKey: 'ck-1' });
@@ -347,11 +360,15 @@ describe('gateway central state store: schema contracts, backups, and domain inv
       () => store.completeTask(wtTask.taskId, { leaseId: c1.lease.leaseId, result: { late: true } }),
       err => err instanceof StateStoreError && err.code === 'lease-expired',
     );
-    const c2 = store.claimTask(wtTask.taskId, { owner: 'w2', machineId: 'node-b', ttlSec: 30 });
-    assert.equal(c2.lease.owner, 'w2');
+    const c2 = store.claimTask(wtTask.taskId, { owner: 'w1', machineId: 'node-a', sessionId: 's-1', ttlSec: 30 });
+    assert.equal(c2.lease.claimKey, null, 'Reclaiming without claimKey must clear expired lease claimKey');
+    assert.throws(
+      () => store.claimTask(wtTask.taskId, { owner: 'w1', machineId: 'node-a', sessionId: 's-1', ttlSec: 30, claimKey: 'ck-1' }),
+      err => err instanceof StateStoreError && err.code === 'lease-conflict',
+    );
     assert.equal(store.listTasks({ limit: 1, offset: 1 }).length, 1);
 
-    // 4. Canonical paths collapse // and . segments and block .. traversal past rootPath
+    // 4. Canonical paths collapse // and . segments, block .. traversal, and reject non-string repo/branch before mutating
     assert.equal(deriveAssetId('node-a', '/srv/wt/a'), deriveAssetId('node-a', '/srv/wt//./a/'));
     assert.throws(
       () => store.reconcileAssets({
@@ -362,6 +379,17 @@ describe('gateway central state store: schema contracts, backups, and domain inv
       }),
       err => err instanceof StateStoreError && err.code === 'invalid-input',
     );
+    assert.throws(
+      () => store.reconcileAssets({
+        machineId: 'node-a',
+        observed: [
+          { path: '/srv/wt/first-valid', repo: 'example-org/ok' },
+          { path: '/srv/wt/second-bad', repo: { toString: null } },
+        ],
+      }),
+      err => err instanceof StateStoreError && err.code === 'invalid-input',
+    );
+    assert.equal(store.getAsset(deriveAssetId('node-a', '/srv/wt/first-valid')), null);
 
     // 5. Idempotent handoff creation, strict session-bound consume, and post-expiry consumed error
     const h = store.createHandoff({ handoffId: 'ho-idem-1', title: 'Once only', sourceMachineId: 'node-a', ttlSec: 60, payload: { k: 1 } });
@@ -384,6 +412,20 @@ describe('gateway central state store: schema contracts, backups, and domain inv
     );
 
     store.close();
+
+    // Standby Gen N+1 promotes cleanly after Gen N closes, picking up Gen N's final state
+    standbyStore.promoteToWriter();
+    assert.equal(standbyStore.standby, false);
+    assert.equal(standbyStore.getTask('constructor')?.title, 'Valid ID');
+    standbyStore.close();
+
+    // Stale expired lockfile (e.g. crashed PID-1 container) is reclaimed automatically by TTL
+    const stalePath = join(workDir, 'stale-lock-state.json');
+    writeFileSync(stalePath, JSON.stringify({ schemaVersion: 1, machines: {}, sessions: {}, tasks: {}, handoffs: {}, assets: {} }));
+    writeFileSync(`${stalePath}.lock`, JSON.stringify({ ownerId: 'dead-container', expiresAtMs: clock - 1000 }));
+    const recovered = createGatewayStateStore({ statePath: stalePath, nowMs: () => clock });
+    assert.equal(recovered.schemaVersion, 1);
+    recovered.close();
 
     // 6. Failed disk write rolls back in-memory state & revision so idempotent retries never lie
     let failWrites = false;
@@ -716,6 +758,17 @@ describe('gateway hub built-in gateway-state provider, presence sync, authorizat
           () => sameHostOtherClient.updateSessionStatus('sess-shared-check', { status: 'closed' }),
           err => err instanceof GatewayStateClientError && err.code === 'forbidden',
         );
+        // Same-machine different principal omitting assetId cannot overwrite operator's asset OR mark it missing
+        await assert.rejects(
+          () => sameHostOtherClient.reconcileAssets({
+            machineId: 'edge-a',
+            observed: [{ path: '/srv/worktrees/live-wt', branch: 'hijacked' }],
+          }),
+          err => err instanceof GatewayStateClientError && err.code === 'forbidden',
+        );
+        const emptyRec = await sameHostOtherClient.reconcileAssets({ machineId: 'edge-a', observed: [] });
+        assert.deepEqual(emptyRec.markedMissing, []);
+        assert.equal((await pipeClient.getAsset(asset.assetId)).status, 'active');
       } finally {
         otherClient.close();
         sameHostOtherClient.close();
@@ -803,5 +856,40 @@ describe('gateway hub built-in gateway-state provider, presence sync, authorizat
       await bigConn.close();
       await bigHub.close();
     }
+
+    // Presence persistence failure during connection teardown is contained via onStateError without crashing Hub
+    let failPresence = false;
+    const stateErrors = [];
+    let resolveErrSeen;
+    const errSeen = new Promise(r => { resolveErrSeen = r; });
+    const errStore = createGatewayStateStore({
+      statePath: join(workDir, 'presence-err.json'),
+      writeFileFn: (p, d) => {
+        if (failPresence) throw new Error('disk full');
+        writeFileSync(p, JSON.stringify(d));
+      },
+    });
+    const errHub = createGatewayHub({
+      verifyAuth: createStaticTokenVerifier({ 'tok-e': { principal: 'op@example.org', roles: ['gateway-client'] } }),
+      stateStore: errStore,
+      closeStateStore: true,
+      onStateError: (err, ctx) => {
+        stateErrors.push({ message: err.message, ctx });
+        resolveErrSeen();
+      },
+    });
+    const errAddr = await errHub.listen(0, '127.0.0.1');
+    const errConn = createGatewayConnector({
+      machineId: 'edge-err',
+      endpoints: [`ws://127.0.0.1:${errAddr.port}/gw`],
+      auth: { scheme: 'bearer', token: 'tok-e' },
+    });
+    await errConn.start();
+    failPresence = true;
+    await errConn.close();
+    await errSeen;
+    failPresence = false;
+    await errHub.close();
+    assert.ok(stateErrors.some(e => e.message.includes('disk full')));
   });
 });

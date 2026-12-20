@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { openPipeStream } from './ssh-bridge.mjs';
 import { GATEWAY_STATE_SERVICE, MAX_STATE_REPLY_BYTES } from './state-service.mjs';
+import { createNdjsonLineParser } from './state-store.mjs';
 
 export class GatewayStateClientError extends Error {
   constructor(code, message, detail = null) {
@@ -28,10 +29,9 @@ export function createGatewayStateClient({
     throw new Error('createGatewayStateClient requires either connector or pipePath');
   }
 
-  let transport = null; // { write(buf), close() }
+  let transport = null; // { write(buf), close(), parser }
   let opening = null;
   let closed = false;
-  let readBuf = Buffer.alloc(0);
   const pending = new Map(); // id -> { resolve, reject, timer }
 
   function failAllPending(err) {
@@ -42,54 +42,40 @@ export function createGatewayStateClient({
     }
   }
 
-  function failOversizedReply(activeT) {
-    const err = new GatewayStateClientError('reply-too-large', `Gateway state reply exceeds limit (${maxReplyBytes} bytes)`);
-    transport = null;
-    readBuf = Buffer.alloc(0);
-    failAllPending(err);
-    activeT.close();
-  }
-
-  function onIncomingData(activeT, chunk) {
-    if (transport !== activeT) return;
-    const incoming = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    if (incoming.indexOf(0x0a) === -1 && readBuf.length + incoming.length > maxReplyBytes) {
-      failOversizedReply(activeT);
-      return;
-    }
-    readBuf = readBuf.length ? Buffer.concat([readBuf, incoming]) : incoming;
-    let nl;
-    while (transport === activeT && (nl = readBuf.indexOf(0x0a)) !== -1) {
-      const lineBuf = readBuf.subarray(0, nl);
-      readBuf = readBuf.subarray(nl + 1);
-      if (lineBuf.length > maxReplyBytes) {
-        failOversizedReply(activeT);
-        return;
-      }
-      const line = lineBuf.toString('utf8').trim();
-      if (!line) continue;
-      let msg;
-      try { msg = JSON.parse(line); }
-      catch { continue; }
-      const entry = pending.get(msg.id);
-      if (!entry) continue;
-      clearTimeout(entry.timer);
-      pending.delete(msg.id);
-      if (msg.ok) {
-        entry.resolve(msg.result);
-      } else {
-        entry.reject(new GatewayStateClientError(msg.code || 'state-error', msg.message || 'Gateway state error', msg.detail ?? null));
-      }
-    }
-    if (transport === activeT && readBuf.length > maxReplyBytes) {
-      failOversizedReply(activeT);
-    }
+  function makeTransportParser(activeT) {
+    return createNdjsonLineParser({
+      maxLineBytes: maxReplyBytes,
+      onOversized() {
+        if (transport !== activeT) return;
+        const err = new GatewayStateClientError('reply-too-large', `Gateway state reply exceeds limit (${maxReplyBytes} bytes)`);
+        transport = null;
+        failAllPending(err);
+        activeT.close();
+      },
+      onLine(lineBuf) {
+        if (transport !== activeT) return;
+        const line = lineBuf.toString('utf8').trim();
+        if (!line) return;
+        let msg;
+        try { msg = JSON.parse(line); }
+        catch { return; }
+        const entry = pending.get(msg.id);
+        if (!entry) return;
+        clearTimeout(entry.timer);
+        pending.delete(msg.id);
+        if (msg.ok) {
+          entry.resolve(msg.result);
+        } else {
+          entry.reject(new GatewayStateClientError(msg.code || 'state-error', msg.message || 'Gateway state error', msg.detail ?? null));
+        }
+      },
+    });
   }
 
   function onTransportClosed(activeT) {
     if (transport !== activeT) return;
     transport = null;
-    readBuf = Buffer.alloc(0);
+    activeT.parser.halt();
     failAllPending(new GatewayStateClientError('stream-closed', 'Gateway state stream closed'));
   }
 
@@ -114,9 +100,11 @@ export function createGatewayStateClient({
           const t = {
             write: buf => stream.write(buf),
             close: () => stream.end(0, 'client-close'),
+            parser: null,
           };
+          t.parser = makeTransportParser(t);
           transport = t;
-          stream.onData(chunk => onIncomingData(t, chunk));
+          stream.onData(chunk => { if (transport === t) t.parser.push(chunk); });
           stream.onClose(() => onTransportClosed(t));
           return t;
         }
@@ -133,12 +121,14 @@ export function createGatewayStateClient({
         const t = {
           write: buf => socket.write(buf),
           close: () => { try { socket.end(); } catch {} },
+          parser: null,
         };
+        t.parser = makeTransportParser(t);
         transport = t;
-        socket.on('data', chunk => onIncomingData(t, chunk));
+        socket.on('data', chunk => { if (transport === t) t.parser.push(chunk); });
         socket.on('close', () => onTransportClosed(t));
         socket.on('error', () => onTransportClosed(t));
-        if (initialData?.length) onIncomingData(t, initialData);
+        if (initialData?.length && transport === t) t.parser.push(initialData);
         return t;
       } finally {
         opening = null;

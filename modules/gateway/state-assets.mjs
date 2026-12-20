@@ -71,6 +71,7 @@ function isPathWithinRoot(candidatePath, rootPath, StateStoreError) {
 export function createAssetCatalogOps({
   getDoc,
   assertOpen,
+  assertWritable,
   commitMutation,
   nowMs,
   currentIso,
@@ -89,6 +90,15 @@ export function createAssetCatalogOps({
     applyPagination,
   } = helpers;
 
+  function coerceOptionalString(val, fieldName) {
+    if (val === undefined) return undefined;
+    if (val === null) return null;
+    if (typeof val !== 'string') {
+      throw new StateStoreError('invalid-input', `Asset ${fieldName} must be a string or null`);
+    }
+    return val;
+  }
+
   function upsertAsset({
     assetId = null,
     kind = 'worktree',
@@ -103,10 +113,15 @@ export function createAssetCatalogOps({
     metadata = undefined,
     expectedRevision = undefined,
   }) {
-    assertOpen();
+    assertWritable();
     assertValidName(machineId, 'machineId');
     assertValidEnum(kind, ASSET_KINDS, 'asset kind');
     assertValidEnum(status, ASSET_STATUSES, 'asset status');
+    const normRepo = coerceOptionalString(repo, 'repo');
+    const normBranch = coerceOptionalString(branch, 'branch');
+    const normHeadSha = coerceOptionalString(headSha, 'headSha');
+    const normOwner = coerceOptionalString(owner, 'owner');
+    const normMeta = metadata !== undefined ? assertBoundedJson(metadata, 'metadata') : undefined;
     const doc = getDoc();
     const normalizedPath = normalizeAssetPath(path, StateStoreError);
     const id = assetId ? assertValidId(assetId, 'assetId') : deriveAssetId(machineId, normalizedPath, StateStoreError);
@@ -129,11 +144,11 @@ export function createAssetCatalogOps({
       machineId,
       path: normalizedPath,
       status,
-      ...(repo !== undefined ? { repo: repo === null ? null : String(repo) } : {}),
-      ...(branch !== undefined ? { branch: branch === null ? null : String(branch) } : {}),
-      ...(headSha !== undefined ? { headSha: headSha === null ? null : String(headSha) } : {}),
-      ...(owner !== undefined ? { owner: owner === null ? null : String(owner) } : {}),
-      ...(metadata !== undefined ? { metadata: assertBoundedJson(metadata, 'metadata') } : {}),
+      ...(normRepo !== undefined ? { repo: normRepo } : {}),
+      ...(normBranch !== undefined ? { branch: normBranch } : {}),
+      ...(normHeadSha !== undefined ? { headSha: normHeadSha } : {}),
+      ...(normOwner !== undefined ? { owner: normOwner } : {}),
+      ...(normMeta !== undefined ? { metadata: normMeta } : {}),
       lastProbedAt: nowIso,
       updatedAt: nowIso,
       revision: (existing?.revision ?? 0) + 1,
@@ -171,8 +186,9 @@ export function createAssetCatalogOps({
     scopeKind = null,
     rootPath = null,
     defaultOwner = null,
+    ownerFilter = null,
   }) {
-    assertOpen();
+    assertWritable();
     assertValidName(machineId, 'machineId');
     if (scopeKind !== null && scopeKind !== undefined) {
       assertValidEnum(scopeKind, ASSET_KINDS, 'scopeKind');
@@ -185,7 +201,7 @@ export function createAssetCatalogOps({
       throw new StateStoreError('invalid-input', `observed exceeds maximum batch size of ${MAX_RECONCILE_ITEMS}`);
     }
 
-    // Pre-validate every entry so malformed batches never partially mutate in-memory state.
+    // Pre-validate and coerce EVERY field up front so malformed batches never partially mutate state.
     const doc = getDoc();
     const prepared = [];
     for (const item of observed) {
@@ -209,8 +225,17 @@ export function createAssetCatalogOps({
           `Observed assetId "${id}" belongs to machine "${existing.machineId}", not "${machineId}"`,
         );
       }
+      if (ownerFilter && existing && existing.owner && existing.owner !== ownerFilter) {
+        throw new StateStoreError(
+          'forbidden',
+          `Refusing reconcile overwrite of asset "${id}" owned by another principal`,
+        );
+      }
+      const repo = coerceOptionalString(item.repo, 'repo');
+      const branch = coerceOptionalString(item.branch, 'branch');
+      const headSha = coerceOptionalString(item.headSha, 'headSha');
       const metadata = item.metadata !== undefined ? assertBoundedJson(item.metadata, 'metadata') : undefined;
-      prepared.push({ item, normPath, kind, id, metadata });
+      prepared.push({ normPath, kind, id, repo, branch, headSha, metadata });
     }
 
     const now = nowMs();
@@ -224,7 +249,7 @@ export function createAssetCatalogOps({
       if (!prevEntries.has(id)) prevEntries.set(id, Object.hasOwn(doc.assets, id) ? doc.assets[id] : undefined);
     };
 
-    for (const { item, normPath, kind, id, metadata } of prepared) {
+    for (const { normPath, kind, id, repo, branch, headSha, metadata } of prepared) {
       seenIds.add(id);
       recordPrev(id);
       const existing = Object.hasOwn(doc.assets, id) ? doc.assets[id] : null;
@@ -234,9 +259,9 @@ export function createAssetCatalogOps({
         machineId,
         path: normPath,
         status: existing?.status === 'archived' ? 'archived' : 'active',
-        ...(item.repo !== undefined ? { repo: item.repo === null ? null : String(item.repo) } : {}),
-        ...(item.branch !== undefined ? { branch: item.branch === null ? null : String(item.branch) } : {}),
-        ...(item.headSha !== undefined ? { headSha: item.headSha === null ? null : String(item.headSha) } : {}),
+        ...(repo !== undefined ? { repo } : {}),
+        ...(branch !== undefined ? { branch } : {}),
+        ...(headSha !== undefined ? { headSha } : {}),
         ...(metadata !== undefined ? { metadata } : {}),
         lastProbedAt: nowIso,
         updatedAt: nowIso,
@@ -252,9 +277,9 @@ export function createAssetCatalogOps({
           kind,
           machineId,
           path: normPath,
-          repo: item.repo ?? null,
-          branch: item.branch ?? null,
-          headSha: item.headSha ?? null,
+          repo: repo ?? null,
+          branch: branch ?? null,
+          headSha: headSha ?? null,
           owner: defaultOwner ? String(defaultOwner) : null,
           status: 'active',
           lease: null,
@@ -275,6 +300,7 @@ export function createAssetCatalogOps({
       if (asset.machineId !== machineId) continue;
       if (scopeKind && asset.kind !== scopeKind) continue;
       if (normalizedRoot && !isPathWithinRoot(asset.path, normalizedRoot, StateStoreError)) continue;
+      if (ownerFilter && asset.owner && asset.owner !== ownerFilter) continue;
       totalInScope += 1;
       if (seenIds.has(id)) continue;
       if (asset.status !== 'missing' && asset.status !== 'archived') {
@@ -321,7 +347,7 @@ export function createAssetCatalogOps({
     ttlSec = 900,
     expectedRevision = undefined,
   }) {
-    assertOpen();
+    assertWritable();
     assertValidId(assetId, 'assetId');
     if (typeof holder !== 'string' || !holder.trim()) {
       throw new StateStoreError('invalid-input', 'acquireAssetLease requires holder');
@@ -355,17 +381,20 @@ export function createAssetCatalogOps({
       acquiredAt: isLeaseLive(existing.lease, now) ? existing.lease.acquiredAt : nowIso,
       expiresAt: new Date(now + ttl * 1000).toISOString(),
     };
-    doc.assets[assetId] = deepMergePreservingUnknown(existing, {
+    // Replace lease wholesale so expired lease fields never bleed into the new lease.
+    doc.assets[assetId] = {
+      ...deepMergePreservingUnknown(existing, {
+        updatedAt: nowIso,
+        revision: existing.revision + 1,
+      }),
       lease,
-      updatedAt: nowIso,
-      revision: existing.revision + 1,
-    });
+    };
     commitMutation(() => { doc.assets[assetId] = existing; });
     return { asset: structuredClone(doc.assets[assetId]), lease: structuredClone(lease) };
   }
 
   function renewAssetLease(assetId, { leaseId, ttlSec = 900 }) {
-    assertOpen();
+    assertWritable();
     assertValidId(assetId, 'assetId');
     const doc = getDoc();
     const existing = doc.assets[assetId];
@@ -380,17 +409,19 @@ export function createAssetCatalogOps({
     const ttl = parseTtlSec(ttlSec, 900);
     const nowIso = new Date(now).toISOString();
     const lease = { ...existing.lease, expiresAt: new Date(now + ttl * 1000).toISOString() };
-    doc.assets[assetId] = deepMergePreservingUnknown(existing, {
+    doc.assets[assetId] = {
+      ...deepMergePreservingUnknown(existing, {
+        updatedAt: nowIso,
+        revision: existing.revision + 1,
+      }),
       lease,
-      updatedAt: nowIso,
-      revision: existing.revision + 1,
-    });
+    };
     commitMutation(() => { doc.assets[assetId] = existing; });
     return { asset: structuredClone(doc.assets[assetId]), lease: structuredClone(lease) };
   }
 
   function releaseAssetLease(assetId, { leaseId = null, force = false } = {}) {
-    assertOpen();
+    assertWritable();
     assertValidId(assetId, 'assetId');
     const doc = getDoc();
     const existing = doc.assets[assetId];

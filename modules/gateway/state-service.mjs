@@ -1,4 +1,4 @@
-import { StateStoreError, deriveAssetId } from './state-store.mjs';
+import { StateStoreError, createNdjsonLineParser, deriveAssetId } from './state-store.mjs';
 
 export const GATEWAY_STATE_SERVICE = 'gateway-state';
 export const GATEWAY_STATE_PROTOCOL = 'gateway-state/1';
@@ -344,10 +344,15 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}) {
         }
         const sanitizedObserved = params.observed.map(item => {
           if (!isPlainObject(item)) return item;
-          if (!admin && typeof item.assetId === 'string' && item.assetId) {
-            const existing = stateStore.getAsset(item.assetId);
-            if (existing && (existing.machineId !== actor.machineId || (existing.owner && existing.owner !== actor.principal))) {
-              throw new StateStoreError('forbidden', `Refusing reconcile overwrite of asset "${item.assetId}" owned by another machine/principal`);
+          if (!admin) {
+            const candidateId = typeof item.assetId === 'string' && item.assetId
+              ? item.assetId
+              : (typeof item.path === 'string' && item.path.trim() ? deriveAssetId(machineId, item.path) : null);
+            if (candidateId) {
+              const existing = stateStore.getAsset(candidateId);
+              if (existing && (existing.machineId !== actor.machineId || (existing.owner && existing.owner !== actor.principal))) {
+                throw new StateStoreError('forbidden', `Refusing reconcile overwrite of asset "${candidateId}" owned by another machine/principal`);
+              }
             }
           }
           if (!admin && item.owner !== undefined) {
@@ -363,6 +368,7 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}) {
           scopeKind: params.scopeKind ?? null,
           rootPath: params.rootPath ?? null,
           defaultOwner: resolvePrincipalField(params.defaultOwner, actor, admin),
+          ownerFilter: admin ? null : actor.principal,
         });
         break;
       }
@@ -421,64 +427,50 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}) {
  * Attaches an NDJSON RPC stream session to an in-Hub virtual `gateway-state` stream.
  */
 export function createGatewayStateStreamSession({ stateStore, actor, policy = {}, sendData, closeStream }) {
-  let buf = Buffer.alloc(0);
   let closed = false;
-
-  function failOversized() {
-    closed = true;
-    sendData(Buffer.from(`${JSON.stringify({ id: null, ok: false, code: 'message-too-large', message: `Message exceeds ${MAX_STATE_MESSAGE_BYTES} bytes` })}\n`, 'utf8'));
-    closeStream(1009, 'message-too-large');
-  }
+  const parser = createNdjsonLineParser({
+    maxLineBytes: MAX_STATE_MESSAGE_BYTES,
+    onOversized() {
+      if (closed) return;
+      closed = true;
+      sendData(Buffer.from(`${JSON.stringify({ id: null, ok: false, code: 'message-too-large', message: `Message exceeds ${MAX_STATE_MESSAGE_BYTES} bytes` })}\n`, 'utf8'));
+      closeStream(1009, 'message-too-large');
+    },
+    onLine(lineBuf) {
+      if (closed) return;
+      const line = lineBuf.toString('utf8').trim();
+      if (!line) return;
+      let req;
+      try {
+        req = JSON.parse(line);
+      } catch (err) {
+        sendData(Buffer.from(`${JSON.stringify({ id: null, ok: false, code: 'bad-json', message: err.message })}\n`, 'utf8'));
+        return;
+      }
+      const reply = dispatchStateRpc(stateStore, req, actor, policy);
+      const payload = { id: req?.id ?? null, ...reply };
+      const encoded = Buffer.from(`${JSON.stringify(payload)}\n`, 'utf8');
+      if (encoded.length > MAX_STATE_REPLY_BYTES) {
+        const tooLarge = {
+          id: req?.id ?? null,
+          ok: false,
+          code: 'reply-too-large',
+          message: `Reply exceeds ${MAX_STATE_REPLY_BYTES} bytes; use filter or limit/offset pagination`,
+        };
+        sendData(Buffer.from(`${JSON.stringify(tooLarge)}\n`, 'utf8'));
+        return;
+      }
+      sendData(encoded);
+    },
+  });
 
   return {
     onData(chunk) {
-      if (closed) return;
-      const incoming = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      // Fast-reject single un-delimited chunks that already exceed per-line limit.
-      if (incoming.indexOf(0x0a) === -1 && buf.length + incoming.length > MAX_STATE_MESSAGE_BYTES) {
-        failOversized();
-        return;
-      }
-      buf = buf.length ? Buffer.concat([buf, incoming]) : incoming;
-      let nl;
-      while (!closed && (nl = buf.indexOf(0x0a)) !== -1) {
-        const lineBuf = buf.subarray(0, nl);
-        buf = buf.subarray(nl + 1);
-        if (lineBuf.length > MAX_STATE_MESSAGE_BYTES) {
-          failOversized();
-          return;
-        }
-        const line = lineBuf.toString('utf8').trim();
-        if (!line) continue;
-        let req;
-        try {
-          req = JSON.parse(line);
-        } catch (err) {
-          sendData(Buffer.from(`${JSON.stringify({ id: null, ok: false, code: 'bad-json', message: err.message })}\n`, 'utf8'));
-          continue;
-        }
-        const reply = dispatchStateRpc(stateStore, req, actor, policy);
-        const payload = { id: req?.id ?? null, ...reply };
-        const encoded = Buffer.from(`${JSON.stringify(payload)}\n`, 'utf8');
-        if (encoded.length > MAX_STATE_REPLY_BYTES) {
-          const tooLarge = {
-            id: req?.id ?? null,
-            ok: false,
-            code: 'reply-too-large',
-            message: `Reply exceeds ${MAX_STATE_REPLY_BYTES} bytes; use filter or limit/offset pagination`,
-          };
-          sendData(Buffer.from(`${JSON.stringify(tooLarge)}\n`, 'utf8'));
-          continue;
-        }
-        sendData(encoded);
-      }
-      if (!closed && buf.length > MAX_STATE_MESSAGE_BYTES) {
-        failOversized();
-      }
+      if (!closed) parser.push(chunk);
     },
     onClose() {
       closed = true;
-      buf = Buffer.alloc(0);
+      parser.halt();
     },
   };
 }

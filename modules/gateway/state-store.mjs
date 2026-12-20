@@ -196,39 +196,65 @@ function findLatestBackup(backupDir, baseName) {
   }
 }
 
-function isPidAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
+const DEFAULT_LOCK_TTL_MS = 15_000;
+
+function readLockFile(lockPath) {
   try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return err?.code === 'EPERM';
+    const parsed = JSON.parse(readFileSync(lockPath, 'utf8'));
+    return isPlainObject(parsed) ? parsed : null;
+  } catch {
+    return null;
   }
 }
 
-function acquireExclusiveStoreLock(statePath, ownerId) {
+function isLockExpired(holder, now) {
+  if (!holder) return true;
+  if (typeof holder.expiresAtMs === 'number' && Number.isFinite(holder.expiresAtMs)) {
+    return now >= holder.expiresAtMs;
+  }
+  return true;
+}
+
+function writeLockHeartbeat(lockPath, ownerId, ttlMs, nowMsFn) {
+  const now = nowMsFn();
+  const payload = {
+    ownerId,
+    acquiredAt: new Date(now).toISOString(),
+    heartbeatAt: new Date(now).toISOString(),
+    expiresAtMs: now + ttlMs,
+  };
+  atomicWriteJsonSecure(lockPath, payload, 0o600);
+}
+
+function acquireExclusiveStoreLock(statePath, ownerId, { lockTtlMs = DEFAULT_LOCK_TTL_MS, nowMs = () => Date.now() } = {}) {
   const lockPath = `${statePath}.lock`;
   const dir = dirname(lockPath);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   assertNotSymlink(dir, 'lock directory');
   assertNotSymlink(lockPath, 'lock file');
 
-  const payload = `${JSON.stringify({ ownerId, pid: process.pid, acquiredAt: new Date().toISOString() })}\n`;
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const now = nowMs();
+    const payload = `${JSON.stringify({
+      ownerId,
+      acquiredAt: new Date(now).toISOString(),
+      heartbeatAt: new Date(now).toISOString(),
+      expiresAtMs: now + lockTtlMs,
+    })}\n`;
     try {
       writeFileSync(lockPath, payload, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
       return lockPath;
     } catch (err) {
       if (err?.code !== 'EEXIST') throw err;
-      let holder = null;
-      try { holder = JSON.parse(readFileSync(lockPath, 'utf8')); } catch {}
-      if (holder && Number.isInteger(holder.pid) && !isPidAlive(holder.pid)) {
+      const holder = readLockFile(lockPath);
+      if (holder && holder.ownerId === ownerId) return lockPath;
+      if (isLockExpired(holder, now)) {
         try { rmSync(lockPath, { force: true }); } catch {}
         continue;
       }
       throw new StateStoreError(
         'concurrent-writer',
-        `Gateway state ${statePath} is locked by active writer (pid=${holder?.pid ?? 'unknown'}, owner=${holder?.ownerId ?? 'unknown'}); stop or drain the previous Hub generation before activating a new writer`,
+        `Gateway state ${statePath} is locked by active writer (owner=${holder?.ownerId ?? 'unknown'}, expiresAt=${new Date(holder.expiresAtMs).toISOString()}); drain the previous Hub generation or open in standby mode before promoting`,
         { lockPath, holder },
       );
     }
@@ -239,11 +265,63 @@ function acquireExclusiveStoreLock(statePath, ownerId) {
 function releaseExclusiveStoreLock(lockPath, ownerId) {
   if (!lockPath || !existsSync(lockPath)) return;
   try {
-    const holder = JSON.parse(readFileSync(lockPath, 'utf8'));
+    const holder = readLockFile(lockPath);
     if (holder?.ownerId === ownerId) {
       rmSync(lockPath, { force: true });
     }
   } catch { /* Best-effort lock cleanup. */ }
+}
+
+/**
+ * Streaming per-line NDJSON parser that enforces `maxLineBytes` strictly per line
+ * (and on any incomplete line tail) without rejecting coalesced chunks of valid lines.
+ */
+export function createNdjsonLineParser({ maxLineBytes, onLine, onOversized }) {
+  let tail = Buffer.alloc(0);
+  let halted = false;
+
+  return {
+    push(chunk) {
+      if (halted) return;
+      const incoming = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      let offset = 0;
+      while (!halted && offset < incoming.length) {
+        const nl = incoming.indexOf(0x0a, offset);
+        if (nl === -1) {
+          const remLen = incoming.length - offset;
+          if (tail.length + remLen > maxLineBytes) {
+            halted = true;
+            tail = Buffer.alloc(0);
+            onOversized();
+            return;
+          }
+          const slice = incoming.subarray(offset);
+          tail = tail.length ? Buffer.concat([tail, slice]) : Buffer.from(slice);
+          return;
+        }
+        const segLen = nl - offset;
+        if (tail.length + segLen > maxLineBytes) {
+          halted = true;
+          tail = Buffer.alloc(0);
+          onOversized();
+          return;
+        }
+        const seg = incoming.subarray(offset, nl);
+        const lineBuf = tail.length ? Buffer.concat([tail, seg]) : seg;
+        tail = Buffer.alloc(0);
+        offset = nl + 1;
+        onLine(lineBuf);
+      }
+    },
+    reset() {
+      tail = Buffer.alloc(0);
+      halted = false;
+    },
+    halt() {
+      halted = true;
+      tail = Buffer.alloc(0);
+    },
+  };
 }
 
 function applyPagination(items, filter = {}) {
@@ -322,6 +400,8 @@ export function createGatewayStateStore({
   migrations = {},
   flushMode = 'sync',
   readOnly = false,
+  standby = false,
+  lockTtlMs = DEFAULT_LOCK_TTL_MS,
   writeFileFn = atomicWriteJsonSecure,
   nowMs = () => Date.now(),
 } = {}) {
@@ -331,6 +411,9 @@ export function createGatewayStateStore({
     : (resolvedPath ? join(dirname(resolvedPath), 'backups') : null);
   const lockOwnerId = randomUUID();
   let lockPath = null;
+  let lockTimer = null;
+  let lastLockRefreshMs = 0;
+  let inStandby = Boolean(standby && !readOnly);
 
   let closed = false;
   let dirty = false;
@@ -338,6 +421,40 @@ export function createGatewayStateStore({
   let doc;
 
   const currentIso = () => new Date(nowMs()).toISOString();
+
+  function refreshLockIfDue() {
+    if (!lockPath) return;
+    const now = nowMs();
+    if (now - lastLockRefreshMs < Math.max(250, Math.floor(lockTtlMs / 3))) return;
+    try {
+      writeLockHeartbeat(lockPath, lockOwnerId, lockTtlMs, nowMs);
+      lastLockRefreshMs = now;
+    } catch { /* Next write verifies lock ownership explicitly. */ }
+  }
+
+  function startLockHeartbeat() {
+    if (!lockPath || lockTimer) return;
+    lastLockRefreshMs = nowMs();
+    const intervalMs = Math.max(250, Math.floor(lockTtlMs / 3));
+    lockTimer = setInterval(() => {
+      if (closed || !lockPath) return;
+      try {
+        const holder = readLockFile(lockPath);
+        if (holder?.ownerId === lockOwnerId) {
+          writeLockHeartbeat(lockPath, lockOwnerId, lockTtlMs, nowMs);
+          lastLockRefreshMs = nowMs();
+        }
+      } catch { /* Next write verifies lock ownership explicitly. */ }
+    }, intervalMs);
+    lockTimer.unref();
+  }
+
+  function stopLockHeartbeat() {
+    if (lockTimer) {
+      clearInterval(lockTimer);
+      lockTimer = null;
+    }
+  }
 
   function writeBackupSnapshot(sourceDoc, tag) {
     if (!resolvedBackupDir) return null;
@@ -349,91 +466,97 @@ export function createGatewayStateStore({
     return outPath;
   }
 
-  function loadInitial() {
+  function loadSnapshotFromDisk({ allowPersist }) {
     const nowIso = currentIso();
-    if (resolvedPath && !readOnly) {
-      lockPath = acquireExclusiveStoreLock(resolvedPath, lockOwnerId);
+    if (!resolvedPath || !existsSync(resolvedPath)) {
+      doc = makeEmptyStore(nowIso, supportedVersion);
+      if (resolvedPath && allowPersist) writeFileFn(resolvedPath, doc, 0o600);
+      return;
     }
+    assertNotSymlink(resolvedPath, 'state file');
+    const text = readFileSync(resolvedPath, 'utf8').replace(/^\uFEFF/u, '');
+    let parsed;
     try {
-      if (!resolvedPath || !existsSync(resolvedPath)) {
-        doc = makeEmptyStore(nowIso, supportedVersion);
-        if (resolvedPath && !readOnly) writeFileFn(resolvedPath, doc, 0o600);
-        return;
-      }
-      assertNotSymlink(resolvedPath, 'state file');
-      const text = readFileSync(resolvedPath, 'utf8').replace(/^\uFEFF/u, '');
-      let parsed;
-      try {
-        parsed = JSON.parse(text);
-      } catch (err) {
-        throw new StateStoreError('corrupt-state', `Failed to parse Gateway state file ${resolvedPath}: ${err.message}`);
-      }
-      if (!isPlainObject(parsed)) {
-        throw new StateStoreError('corrupt-state', `Invalid JSON object in Gateway state file ${resolvedPath}`);
-      }
+      parsed = JSON.parse(text);
+    } catch (err) {
+      throw new StateStoreError('corrupt-state', `Failed to parse Gateway state file ${resolvedPath}: ${err.message}`);
+    }
+    if (!isPlainObject(parsed)) {
+      throw new StateStoreError('corrupt-state', `Invalid JSON object in Gateway state file ${resolvedPath}`);
+    }
 
-      const rawVer = parsed.schemaVersion;
-      if (rawVer !== undefined && rawVer !== null && (!Number.isInteger(rawVer) || rawVer < 1)) {
-        throw new StateStoreError('corrupt-state', `Invalid schemaVersion (${String(rawVer)}) in ${resolvedPath}`);
-      }
+    const rawVer = parsed.schemaVersion;
+    if (rawVer !== undefined && rawVer !== null && (!Number.isInteger(rawVer) || rawVer < 1)) {
+      throw new StateStoreError('corrupt-state', `Invalid schemaVersion (${String(rawVer)}) in ${resolvedPath}`);
+    }
 
-      const effectiveVer = rawVer ?? 0;
-      if (effectiveVer > supportedVersion) {
-        const affected = summarizeAffectedRecords(parsed);
-        const base = basename(resolvedPath, '.json');
-        const latestBackup = findLatestBackup(resolvedBackupDir, base);
-        const affectedDesc = Object.keys(affected.counts).length
-          ? Object.entries(affected.counts).map(([k, v]) => `${k}=${v}`).join(', ')
-          : 'no records';
-        const sampleDesc = affected.sampleIds.length ? ` [${affected.sampleIds.join(', ')}]` : '';
-        const backupHint = latestBackup
-          ? `Restore pre-migration backup: ${latestBackup}`
-          : `No backup found in ${resolvedBackupDir || dirname(resolvedPath)}`;
+    const effectiveVer = rawVer ?? 0;
+    if (effectiveVer > supportedVersion) {
+      const affected = summarizeAffectedRecords(parsed);
+      const base = basename(resolvedPath, '.json');
+      const latestBackup = findLatestBackup(resolvedBackupDir, base);
+      const affectedDesc = Object.keys(affected.counts).length
+        ? Object.entries(affected.counts).map(([k, v]) => `${k}=${v}`).join(', ')
+        : 'no records';
+      const sampleDesc = affected.sampleIds.length ? ` [${affected.sampleIds.join(', ')}]` : '';
+      const backupHint = latestBackup
+        ? `Restore pre-migration backup: ${latestBackup}`
+        : `No backup found in ${resolvedBackupDir || dirname(resolvedPath)}`;
+      throw new StateStoreError(
+        'unsupported-schema-version',
+        `Refusing activation: Gateway state ${resolvedPath} uses schemaVersion ${effectiveVer} (this release supports <= ${supportedVersion}). Affected records: ${affectedDesc}${sampleDesc}. ${backupHint}`,
+        {
+          filePath: resolvedPath,
+          schemaVersion: effectiveVer,
+          supportedVersion,
+          affected,
+          backupPath: latestBackup,
+          backupDir: resolvedBackupDir,
+        },
+      );
+    }
+
+    let working = parsed;
+    if (effectiveVer < supportedVersion) {
+      if (!autoMigrate) {
         throw new StateStoreError(
-          'unsupported-schema-version',
-          `Refusing activation: Gateway state ${resolvedPath} uses schemaVersion ${effectiveVer} (this release supports <= ${supportedVersion}). Affected records: ${affectedDesc}${sampleDesc}. ${backupHint}`,
-          {
-            filePath: resolvedPath,
-            schemaVersion: effectiveVer,
-            supportedVersion,
-            affected,
-            backupPath: latestBackup,
-            backupDir: resolvedBackupDir,
-          },
+          'migration-required',
+          `Gateway state ${resolvedPath} requires migration from v${effectiveVer} to v${supportedVersion} (autoMigrate=false)`,
         );
       }
-
-      let working = parsed;
-      if (effectiveVer < supportedVersion) {
-        if (!autoMigrate) {
-          throw new StateStoreError(
-            'migration-required',
-            `Gateway state ${resolvedPath} requires migration from v${effectiveVer} to v${supportedVersion} (autoMigrate=false)`,
-          );
-        }
-        if (readOnly) {
-          for (let v = effectiveVer; v < supportedVersion; v++) {
-            if (typeof migrations[v] === 'function') {
-              working = migrations[v](structuredClone(working));
-            }
-          }
-          doc = normalizeLoadedStore(working, nowIso, supportedVersion);
-          return;
-        }
-        const backupPath = writeBackupSnapshot(parsed, `pre-migrate-v${effectiveVer}-to-v${supportedVersion}`);
+      if (!allowPersist) {
         for (let v = effectiveVer; v < supportedVersion; v++) {
           if (typeof migrations[v] === 'function') {
             working = migrations[v](structuredClone(working));
           }
         }
         doc = normalizeLoadedStore(working, nowIso, supportedVersion);
-        writeFileFn(resolvedPath, doc, 0o600);
-        lastMigration = { fromVersion: effectiveVer, toVersion: supportedVersion, backupPath };
         return;
       }
-
+      const backupPath = writeBackupSnapshot(parsed, `pre-migrate-v${effectiveVer}-to-v${supportedVersion}`);
+      for (let v = effectiveVer; v < supportedVersion; v++) {
+        if (typeof migrations[v] === 'function') {
+          working = migrations[v](structuredClone(working));
+        }
+      }
       doc = normalizeLoadedStore(working, nowIso, supportedVersion);
+      writeFileFn(resolvedPath, doc, 0o600);
+      lastMigration = { fromVersion: effectiveVer, toVersion: supportedVersion, backupPath };
+      return;
+    }
+
+    doc = normalizeLoadedStore(working, nowIso, supportedVersion);
+  }
+
+  function loadInitial() {
+    if (resolvedPath && !readOnly && !inStandby) {
+      lockPath = acquireExclusiveStoreLock(resolvedPath, lockOwnerId, { lockTtlMs, nowMs });
+    }
+    try {
+      loadSnapshotFromDisk({ allowPersist: !readOnly && !inStandby });
+      if (lockPath) startLockHeartbeat();
     } catch (err) {
+      stopLockHeartbeat();
       releaseExclusiveStoreLock(lockPath, lockOwnerId);
       lockPath = null;
       throw err;
@@ -441,6 +564,26 @@ export function createGatewayStateStore({
   }
 
   loadInitial();
+
+  function promoteToWriter() {
+    assertOpen();
+    if (readOnly) throw new StateStoreError('read-only', 'Cannot promote a read-only Gateway state store');
+    if (!inStandby) return { promoted: true, revision: doc.revision };
+    if (resolvedPath) {
+      lockPath = acquireExclusiveStoreLock(resolvedPath, lockOwnerId, { lockTtlMs, nowMs });
+    }
+    try {
+      loadSnapshotFromDisk({ allowPersist: true });
+      inStandby = false;
+      if (lockPath) startLockHeartbeat();
+      return { promoted: true, revision: doc.revision };
+    } catch (err) {
+      stopLockHeartbeat();
+      releaseExclusiveStoreLock(lockPath, lockOwnerId);
+      lockPath = null;
+      throw err;
+    }
+  }
 
   function assertOpen() {
     if (closed) {
@@ -453,10 +596,26 @@ export function createGatewayStateStore({
     if (readOnly) {
       throw new StateStoreError('read-only', 'Gateway state store was opened read-only');
     }
+    if (inStandby) {
+      throw new StateStoreError('standby-writer', 'Gateway state store is in standby mode awaiting writer handover');
+    }
+    if (lockPath) {
+      const holder = readLockFile(lockPath);
+      if (holder && holder.ownerId !== lockOwnerId) {
+        throw new StateStoreError('concurrent-writer', `Gateway state writer lock lost to owner=${holder.ownerId}`);
+      }
+    }
   }
 
   function commitMutation(rollback = null) {
-    assertWritable();
+    try {
+      assertWritable();
+    } catch (err) {
+      if (typeof rollback === 'function') {
+        try { rollback(); } catch {}
+      }
+      throw err;
+    }
     const prevRevision = doc.revision;
     const prevUpdatedAt = doc.updatedAt;
     doc.revision += 1;
@@ -465,6 +624,7 @@ export function createGatewayStateStore({
     if (resolvedPath && flushMode === 'sync') {
       try {
         writeFileFn(resolvedPath, doc, 0o600);
+        refreshLockIfDue();
         dirty = false;
       } catch (err) {
         doc.revision = prevRevision;
@@ -532,11 +692,11 @@ export function createGatewayStateStore({
   }
 
   function flush() {
-    if (resolvedPath && dirty && !readOnly) {
+    if (resolvedPath && dirty && !readOnly && !inStandby) {
       writeFileFn(resolvedPath, doc, 0o600);
       dirty = false;
     }
-    return { flushed: Boolean(resolvedPath && !readOnly), revision: doc.revision };
+    return { flushed: Boolean(resolvedPath && !readOnly && !inStandby), revision: doc.revision };
   }
 
   function close() {
@@ -545,6 +705,7 @@ export function createGatewayStateStore({
       flush();
     } finally {
       closed = true;
+      stopLockHeartbeat();
       releaseExclusiveStoreLock(lockPath, lockOwnerId);
       lockPath = null;
     }
@@ -565,7 +726,7 @@ export function createGatewayStateStore({
     metadata = undefined,
     expectedRevision = undefined,
   }) {
-    assertOpen();
+    assertWritable();
     assertValidName(machineId, 'machineId');
     assertValidEnum(status, MACHINE_STATUSES, 'machine status');
     const existing = doc.machines[machineId] || null;
@@ -650,7 +811,7 @@ export function createGatewayStateStore({
     metadata = undefined,
     expectedRevision = undefined,
   }) {
-    assertOpen();
+    assertWritable();
     assertValidId(sessionId, 'sessionId');
     assertValidName(machineId, 'machineId');
     assertValidEnum(status, SESSION_STATUSES, 'session status');
@@ -711,7 +872,7 @@ export function createGatewayStateStore({
     metadata = undefined,
     expectedRevision = undefined,
   }) {
-    assertOpen();
+    assertWritable();
     assertValidId(sessionId, 'sessionId');
     assertValidEnum(status, SESSION_STATUSES, 'session status');
     const existing = doc.sessions[sessionId];
@@ -769,6 +930,7 @@ export function createGatewayStateStore({
   const opsCtx = {
     getDoc: () => doc,
     assertOpen,
+    assertWritable,
     commitMutation,
     nowMs,
     currentIso,
@@ -784,9 +946,12 @@ export function createGatewayStateStore({
     get revision() { return doc.revision; },
     get lastMigration() { return lastMigration ? structuredClone(lastMigration) : null; },
     get closed() { return closed; },
+    get standby() { return inStandby; },
+    get readOnly() { return readOnly; },
 
     summary,
     createBackup,
+    promoteToWriter,
     flush,
     close,
 
