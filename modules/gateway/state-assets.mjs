@@ -164,6 +164,12 @@ export function createAssetCatalogOps({
         `Asset "${id}" already belongs to machine "${existing.machineId}" and cannot be reassigned to "${machineId}"`,
       );
     }
+    if (existing && canonicalAssetPathKey(existing.path, StateStoreError) !== canonicalAssetPathKey(normalizedPath, StateStoreError)) {
+      throw new StateStoreError(
+        'conflict',
+        `Asset "${id}" is already bound to path "${existing.path}" and cannot be reassigned to "${normalizedPath}"`,
+      );
+    }
     if (existing) checkExpectedRevision(existing, expectedRevision, `assets/${id}`);
     else if (expectedRevision !== undefined && expectedRevision !== 0) {
       checkExpectedRevision(null, expectedRevision, `assets/${id}`);
@@ -279,6 +285,12 @@ export function createAssetCatalogOps({
         throw new StateStoreError(
           'conflict',
           `Observed assetId "${id}" belongs to machine "${existing.machineId}", not "${machineId}"`,
+        );
+      }
+      if (existing && canonicalAssetPathKey(existing.path, StateStoreError) !== pathKey) {
+        throw new StateStoreError(
+          'conflict',
+          `Observed assetId "${id}" is already bound to path "${existing.path}", not "${normPath}"`,
         );
       }
       if (ownerFilter && existing && existing.owner && existing.owner !== ownerFilter) {

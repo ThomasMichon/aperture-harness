@@ -753,6 +753,44 @@ export function createGatewayStateStore({
     }
   }
 
+  function writePersistedStateFenced() {
+    if (!resolvedPath) return;
+    if (!lockPath) {
+      writeFileFn(resolvedPath, doc, 0o600);
+      return;
+    }
+    // Serialize the final ownership check + disk write under the reclaim mutex so an expired
+    // writer cannot overwrite a successor's committed snapshot during or after synchronous I/O.
+    const reclaimPath = `${resolvedPath}.lock.reclaim`;
+    if (!tryAcquireReclaimMutex(reclaimPath, lockOwnerId, lockTtlMs, lockNowMs)) {
+      throw new StateStoreError('concurrent-writer', `Gateway state ${resolvedPath} lock takeover is in progress`);
+    }
+    try {
+      const now = lockNowMs();
+      const holder = readLockFile(lockPath);
+      if (!holder || holder.ownerId !== lockOwnerId || isLockExpired(holder, now, lockPath, lockTtlMs)) {
+        throw new StateStoreError(
+          'concurrent-writer',
+          `Gateway state writer lock expired or was superseded before persistence (owner=${holder?.ownerId ?? 'none'})`,
+        );
+      }
+      writeFileFn(resolvedPath, doc, 0o600);
+      if (now - lastLockRefreshMs >= Math.max(250, Math.floor(lockTtlMs / 3))) {
+        try {
+          atomicWriteJsonSecure(lockPath, {
+            ownerId: lockOwnerId,
+            acquiredAt: holder.acquiredAt || new Date(now).toISOString(),
+            heartbeatAt: new Date(now).toISOString(),
+            expiresAtMs: now + lockTtlMs,
+          }, 0o600);
+          lastLockRefreshMs = now;
+        } catch { /* Next write verifies lock ownership explicitly. */ }
+      }
+    } finally {
+      releaseReclaimMutex(reclaimPath, lockOwnerId);
+    }
+  }
+
   function commitMutation(rollback = null) {
     try {
       assertWritable();
@@ -769,8 +807,7 @@ export function createGatewayStateStore({
     dirty = true;
     if (resolvedPath && flushMode === 'sync') {
       try {
-        writeFileFn(resolvedPath, doc, 0o600);
-        refreshLockIfDue();
+        writePersistedStateFenced();
         dirty = false;
       } catch (err) {
         doc.revision = prevRevision;
@@ -841,8 +878,7 @@ export function createGatewayStateStore({
   function flush() {
     if (resolvedPath && dirty) {
       assertWritable();
-      writeFileFn(resolvedPath, doc, 0o600);
-      refreshLockIfDue();
+      writePersistedStateFenced();
       dirty = false;
       return { flushed: true, revision: doc.revision };
     }

@@ -405,6 +405,10 @@ describe('gateway central state store: schema contracts, backups, and domain inv
       err => err instanceof StateStoreError && err.code === 'conflict',
     );
     assert.throws(
+      () => store.upsertAsset({ assetId: 'legacy-wt-id', machineId: 'node-a', path: '/srv/wt/moved-elsewhere' }),
+      err => err instanceof StateStoreError && err.code === 'conflict',
+    );
+    assert.throws(
       () => store.reconcileAssets({
         machineId: 'node-a',
         observed: [
@@ -732,7 +736,7 @@ describe('gateway hub built-in gateway-state provider, presence sync, authorizat
     }
   });
 
-  test('end-to-end Named Pipe client, principal/machine authorization, and persistence across restart', async () => {
+  test('[os-boundary] end-to-end Named Pipe client, principal/machine authorization, and persistence across restart', async () => {
     const pipeClient = createGatewayStateClient({ pipePath: pipeA });
     const roClient = createGatewayStateClient({ connector: connReadOnly });
     const adminClient = createGatewayStateClient({ connector: connAdmin });
@@ -836,12 +840,12 @@ describe('gateway hub built-in gateway-state provider, presence sync, authorizat
         const rImp = dispatchStateRpc(hub.stateStore, { op: 'assets.reconcile', params: { machineId: 'edge-a', observed: [] } }, sharedActor, {});
         assert.equal(rImp.ok, false);
         assert.equal(rImp.code, 'forbidden');
-        // A state-reader carrying unrelated extra roles remains strictly read-only
+        // A state-reader carrying unrelated extra roles (or even an allowed writeRole) remains strictly read-only
         const rViewerExtra = dispatchStateRpc(
           hub.stateStore,
           { op: 'tasks.create', params: { title: 'Blocked viewer write' } },
-          { principal: 'viewer@example.org', roles: ['state-reader', 'org-member'], machineId: 'edge-ro' },
-          {},
+          { principal: 'viewer@example.org', roles: ['state-reader', 'gateway-client'], machineId: 'edge-ro' },
+          { writeRoles: ['gateway-client'] },
         );
         assert.equal(rViewerExtra.ok, false);
         assert.equal(rViewerExtra.code, 'forbidden');
