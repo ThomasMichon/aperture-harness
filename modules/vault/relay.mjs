@@ -301,25 +301,26 @@ export function createVaultRelay({
         });
       }
 
+      const issuedAt = nowFn();
       const maxTtlMs = (evalRes.binding.maxTtlSec || DEFAULT_MAX_TTL_SEC) * 1000;
       let providerExpMs = null;
       if (issued.expiresAt) {
         const parsedExp = Date.parse(issued.expiresAt);
         if (Number.isFinite(parsedExp)) providerExpMs = parsedExp;
       } else if (Number.isSafeInteger(issued.ttlSec) && issued.ttlSec > 0) {
-        providerExpMs = now + issued.ttlSec * 1000;
+        providerExpMs = issuedAt + issued.ttlSec * 1000;
       }
-      if (providerExpMs === null || providerExpMs <= now) {
+      if (providerExpMs === null || providerExpMs <= issuedAt) {
         return vaultRefusal('sign_in_required', `Provider "${evalRes.binding.provider}" returned an already-expired credential`, {
           provider: evalRes.binding.provider,
           bindingId: evalRes.binding.id,
           retryable: true,
         });
       }
-      if (providerExpMs - now > maxTtlMs) {
+      if (providerExpMs - issuedAt > maxTtlMs) {
         return vaultRefusal(
           'policy_denied',
-          `Provider "${evalRes.binding.provider}" issued a credential valid for ${Math.ceil((providerExpMs - now) / 1000)}s, exceeding binding maxTtlSec (${evalRes.binding.maxTtlSec}s)`,
+          `Provider "${evalRes.binding.provider}" issued a credential valid for ${Math.ceil((providerExpMs - issuedAt) / 1000)}s, exceeding binding maxTtlSec (${evalRes.binding.maxTtlSec}s)`,
           {
             provider: evalRes.binding.provider,
             bindingId: evalRes.binding.id,
@@ -340,8 +341,9 @@ export function createVaultRelay({
         expiresAtMs: providerExpMs,
         cacheUntilMs,
       };
-      if (cacheUntilMs > now) {
+      if (cacheUntilMs > issuedAt) {
         tokenCache.set(cacheKey, entry);
+        pruneCache(issuedAt);
       }
 
       return {

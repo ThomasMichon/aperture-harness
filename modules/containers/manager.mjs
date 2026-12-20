@@ -78,6 +78,7 @@ export function computeServiceConfigHash({
   restart = 'unless-stopped',
   configSalt = null,
   keepId = false,
+  readOnly = false,
 }) {
   let envHash = envFileContentHash;
   if (envFile && !envHash) {
@@ -97,6 +98,7 @@ export function computeServiceConfigHash({
     restart,
     ...(configSalt ? { configSalt: String(configSalt) } : {}),
     ...(keepId ? { keepId: true } : {}),
+    ...(readOnly ? { readOnly: true } : {}),
   };
   return createHash('sha256').update(JSON.stringify(normalized)).digest('hex').slice(0, 16);
 }
@@ -445,6 +447,7 @@ export function createContainerManager({
       dedupeKey = null,
       configSalt = null,
       keepId = false,
+      readOnly = false,
       readinessCheck = null,
       replace = false,
       pull = 'missing',
@@ -479,6 +482,7 @@ export function createContainerManager({
         restart,
         configSalt,
         keepId,
+        readOnly,
       });
 
       const existing = inspectContainer(name);
@@ -515,6 +519,7 @@ export function createContainerManager({
         '--label', `aperture.configHash=${configHash}`,
       ];
       if (dedupeKey) createArgs.push('--label', `aperture.dedupeKey=${dedupeKey}`);
+      if (readOnly) createArgs.push('--read-only');
       if (keepId && platform === 'linux') {
         const activeEngine = resolveActiveEngineName();
         if (activeEngine === 'podman') {

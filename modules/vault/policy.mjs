@@ -169,7 +169,8 @@ export function validateVaultBinding(raw, { label = 'vault binding' } = {}) {
     ? { ...raw.params }
     : {};
 
-  assertNoInlineSecrets(params, `binding "${id}" params`);
+  // Validate the entire binding object (not just params) so top-level secret fields can never persist!
+  assertNoInlineSecrets(raw, `binding "${id}"`);
 
   return {
     ...raw,

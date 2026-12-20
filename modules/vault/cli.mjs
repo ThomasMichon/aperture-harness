@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, renameSync, rmSync, watch, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, watch, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readVersionedState } from '../state-contract.mjs';
@@ -103,25 +103,33 @@ function writePeerHeartbeat(runtimeDir, appId, generation, status, extra = {}) {
   });
 }
 
-function watchSwitchframeGeneration(selectionFile, generation, onRetired, { intervalMs = 500 } = {}) {
+function watchSwitchframeGeneration(selectionFile, generation, { onSelected = null, onRetired = null, intervalMs = 500 } = {}) {
   if (!selectionFile) return null;
   let seenSelfActive = false;
-  let fired = false;
-  const timer = setInterval(() => {
-    if (fired || !existsSync(selectionFile)) return;
+  let retiredFired = false;
+  const check = () => {
+    if (retiredFired || !existsSync(selectionFile)) return;
     try {
       const cur = readVersionedState(selectionFile, { label: selectionFile });
       const curGen = Number(cur.generation);
       if (!Number.isSafeInteger(curGen)) return;
-      if (curGen === generation) { seenSelfActive = true; return; }
+      if (curGen === generation) {
+        if (!seenSelfActive) {
+          seenSelfActive = true;
+          onSelected?.();
+        }
+        return;
+      }
       if (curGen > generation || (seenSelfActive && curGen !== generation)) {
-        fired = true;
+        retiredFired = true;
         clearInterval(timer);
-        onRetired();
+        onRetired?.();
       }
     } catch { /* Retry next tick. */ }
-  }, intervalMs);
+  };
+  const timer = setInterval(check, intervalMs);
   timer.unref();
+  check();
   return timer;
 }
 
@@ -172,7 +180,8 @@ export async function main(argv) {
     });
     await relay.listen();
 
-    if (runtimeDir) {
+    const publishActivePointer = () => {
+      if (!runtimeDir) return;
       atomicWriteJson(activeVaultPointerPath(runtimeDir, scopeKey), {
         schemaVersion: VAULT_SCHEMA_VERSION,
         scope: scopeKey,
@@ -182,7 +191,10 @@ export async function main(argv) {
         pid: process.pid,
         updatedAt: new Date().toISOString(),
       });
-    }
+    };
+    // Standalone (no Switchframe selectionFile): publish immediately.
+    // Under Switchframe peer-restart: publish ONLY once selectionFile selects this generation!
+    if (!selectionFile) publishActivePointer();
     writePeerHeartbeat(runtimeDir, 'vault-relay', generation, 'ready', { scope: scopeKey, pipePath, configPath });
     console.log(JSON.stringify({ event: 'vault-relay-listening', scope: scopeKey, generation, pipePath, configPath }));
 
@@ -205,7 +217,10 @@ export async function main(argv) {
       writePeerHeartbeat(runtimeDir, 'vault-relay', generation, 'retired', { reason });
       process.exit(0);
     };
-    watchSwitchframeGeneration(selectionFile, generation, () => { shutdown('generation-retired'); });
+    watchSwitchframeGeneration(selectionFile, generation, {
+      onSelected: publishActivePointer,
+      onRetired: () => { shutdown('generation-retired'); },
+    });
     process.on('SIGTERM', () => { shutdown('sigterm'); });
     process.on('SIGINT', () => { shutdown('sigint'); });
     await new Promise(() => {});
@@ -306,11 +321,12 @@ export async function main(argv) {
 
   if (command === 'mcp-proxy') {
     const upstreamUrl = typeof flags.upstream === 'string' ? flags.upstream : null;
-    if (!upstreamUrl) throw new Error('Usage: vault mcp-proxy --upstream <https://...> [--binding <id>] [--listen 127.0.0.1:8798] [--pipe <pipe>]');
-    const listenSpec = typeof flags.listen === 'string' ? flags.listen : '127.0.0.1:8798';
-    const lastColon = listenSpec.lastIndexOf(':');
-    const host = lastColon > 0 ? listenSpec.slice(0, lastColon) : '127.0.0.1';
-    const port = lastColon > 0 ? Number(listenSpec.slice(lastColon + 1)) : Number(listenSpec);
+    if (!upstreamUrl) throw new Error('Usage: vault mcp-proxy --upstream <https://...> [--binding <id>] [--socket <path> | --listen <host:port> --ingress-token-file <file>] [--pipe <pipe>]');
+    const socketOpt = typeof flags.socket === 'string' ? flags.socket : null;
+    let ingressToken = null;
+    if (typeof flags['ingress-token-file'] === 'string') {
+      ingressToken = readFileSync(resolve(flags['ingress-token-file']), 'utf8').trim();
+    }
     const proxy = createVaultMcpProxy({
       upstreamUrl,
       bindingId: typeof flags.binding === 'string' ? flags.binding : null,
@@ -320,10 +336,21 @@ export async function main(argv) {
       pipePath: pipeOpt,
       runtimeDir,
       scopeKey: relayScope,
+      ingressToken,
       allowInsecureLoopback: Boolean(flags['allow-insecure-loopback']),
     });
-    const addr = await proxy.listen(port, host);
-    console.log(JSON.stringify({ event: 'vault-mcp-proxy-listening', host: addr.address, port: addr.port, upstreamUrl, bindingId: flags.binding || null }));
+    let addr;
+    if (socketOpt) {
+      addr = await proxy.listen(socketOpt);
+      console.log(JSON.stringify({ event: 'vault-mcp-proxy-listening', socket: socketOpt, upstreamUrl, bindingId: flags.binding || null }));
+    } else {
+      const listenSpec = typeof flags.listen === 'string' ? flags.listen : '127.0.0.1:8798';
+      const lastColon = listenSpec.lastIndexOf(':');
+      const host = lastColon > 0 ? listenSpec.slice(0, lastColon) : '127.0.0.1';
+      const port = lastColon > 0 ? Number(listenSpec.slice(lastColon + 1)) : Number(listenSpec);
+      addr = await proxy.listen(port, host);
+      console.log(JSON.stringify({ event: 'vault-mcp-proxy-listening', host: addr.address, port: addr.port, upstreamUrl, bindingId: flags.binding || null }));
+    }
     const shutdown = async () => { await proxy.close(); process.exit(0); };
     process.on('SIGTERM', shutdown);
     process.on('SIGINT', shutdown);

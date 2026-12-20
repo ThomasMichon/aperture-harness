@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { after, describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { computeServiceConfigHash } from '../modules/containers/manager.mjs';
 import { createStaticTokenVerifier } from '../modules/gateway/auth.mjs';
 import { createGatewayConnector } from '../modules/gateway/connector.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
@@ -55,6 +56,10 @@ describe('aperture vault: thin host auth relay, policy, overlays & MCP proxy', (
     );
     assert.throws(
       () => assertNoInlineSecrets({ bindings: { x: { params: { authorization: 'Bearer inline' } } } }),
+      /inline secret field/u,
+    );
+    assert.throws(
+      () => validateVaultBinding({ id: 'bad-top', provider: 'token-file', allowedHosts: ['api.example.org'], token: 'top-level-secret' }),
       /inline secret field/u,
     );
     const fakePem = ['-----BEGIN', 'OPENSSH PRIVATE KEY-----\nabc'].join(' ');
@@ -462,19 +467,30 @@ describe('aperture vault: thin host auth relay, policy, overlays & MCP proxy', (
     assert.ok(diagStatus.providers.includes('token-file'));
     assert.equal(diagStatus.overlayErrors.length, 1);
 
-    // Rootless Podman MCP proxy container spec preserves host UID via keepId: true for 0600 socket access.
+    // Rootless Podman MCP proxy container spec mounts the runtime directory (for generation handovers),
+    // preserves host UID via keepId: true, enforces readOnly: true, and uses manager.mjs string ports.
     const podSpec = buildVaultMcpProxyContainerSpec({
       upstreamUrl: 'https://mcp.example.org/v1',
       bindingId: 'corp-mcp',
-      hostSocketPath: '/run/user/1000/aperture-vault.sock',
+      hostRuntimeDir: '/run/user/1000/aperture',
+      ingressTokenFile: '/run/user/1000/aperture/mcp-ingress.token',
       hostListenPort: 8798,
     });
     assert.equal(podSpec.keepId, true);
     assert.equal(podSpec.readOnly, true);
-    assert.equal(podSpec.mounts[0].source, '/run/user/1000/aperture-vault.sock');
+    assert.equal(podSpec.mounts[0].source, '/run/user/1000/aperture');
+    assert.equal(podSpec.mounts[0].target, '/run/aperture-vault');
+    assert.equal(podSpec.mounts[1].readOnly, true);
+    assert.deepEqual(podSpec.ports, ['127.0.0.1:8798:8798']);
+    assert.ok(podSpec.args.includes('--runtime-dir'));
+    assert.ok(podSpec.args.includes('--ingress-token-file'));
+    assert.notEqual(
+      computeServiceConfigHash({ ...podSpec, readOnly: true }),
+      computeServiceConfigHash({ ...podSpec, readOnly: false }),
+    );
   });
 
-  test('authenticated HTTP MCP proxy injects fresh Vault headers, strips caller auth, and forwards refusals', async () => {
+  test('authenticated HTTP MCP proxy authenticates callers, injects Vault headers, strips caller auth, and forwards refusals', async () => {
     let seenHeaders = null;
     let seenBody = '';
     const upstream = createHttpServer((req, res) => {
@@ -522,11 +538,21 @@ describe('aperture vault: thin host auth relay, policy, overlays & MCP proxy', (
     });
     await relay.listen();
 
+    // Unauthenticated TCP listener is refused by default!
+    const unauthProxy = createVaultMcpProxy({
+      upstreamUrl: `http://127.0.0.1:${upPort}/mcp?api-version=1`,
+      bindingId: 'local-mcp',
+      pipePath,
+      allowInsecureLoopback: true,
+    });
+    await assert.rejects(() => unauthProxy.listen(0, '127.0.0.1'), /ingressToken/u);
+
     const proxy = createVaultMcpProxy({
       upstreamUrl: `http://127.0.0.1:${upPort}/mcp?api-version=1`,
       bindingId: 'local-mcp',
       audience: 'https://mcp.example.org',
       pipePath,
+      ingressToken: 'proxy-caller-secret',
       allowInsecureLoopback: true,
     });
     const proxyAddr = await proxy.listen(0, '127.0.0.1');
@@ -535,12 +561,19 @@ describe('aperture vault: thin host auth relay, policy, overlays & MCP proxy', (
       const health = await httpCall(proxyAddr.port, '/_aperture/health');
       assert.equal(health.status, 200);
 
-      // Caller supplies a spoofed Authorization header + colliding query param ->
-      // proxy MUST strip caller auth, inject Vault's token, and preserve pinned upstream query!
+      // Missing/wrong caller ingress token returns 401 BEFORE contacting Vault or upstream!
+      const unauthCall = await httpCall(proxyAddr.port, '/tools/list', { method: 'POST', body: '{}' });
+      assert.equal(unauthCall.status, 401);
+      assert.equal(JSON.parse(unauthCall.body).code, 'unauthorized_caller');
+
+      // Caller supplies valid ingress token + spoofed Authorization header + colliding query param ->
+      // proxy authenticates caller, strips both ingress & spoofed auth headers, injects Vault's token,
+      // and preserves pinned upstream query!
       const resp = await httpCall(proxyAddr.port, '/tools/list?api-version=999&limit=5', {
         method: 'POST',
         headers: {
           'content-type': 'application/json',
+          'x-aperture-proxy-token': 'proxy-caller-secret',
           authorization: 'Bearer spoofed-caller-token',
           'x-trace-id': 'trace-1',
         },
@@ -548,6 +581,7 @@ describe('aperture vault: thin host auth relay, policy, overlays & MCP proxy', (
       });
       assert.equal(resp.status, 200);
       assert.equal(seenHeaders.authorization, 'Bearer vault-injected-tok');
+      assert.equal(seenHeaders['x-aperture-proxy-token'], undefined);
       assert.equal(seenHeaders['x-trace-id'], 'trace-1');
       assert.match(seenBody, /tools\/list/u);
       assert.equal(JSON.parse(resp.body).path, '/mcp/tools/list?api-version=1&limit=5');
@@ -555,7 +589,11 @@ describe('aperture vault: thin host auth relay, policy, overlays & MCP proxy', (
       // Evict cache & lock provider -> proxy returns structured HTTP 503 with actionable hint!
       await evictVaultCache({}, { pipePath });
       providerState = 'locked';
-      const lockedResp = await httpCall(proxyAddr.port, '/tools/list', { method: 'POST', body: '{}' });
+      const lockedResp = await httpCall(proxyAddr.port, '/tools/list', {
+        method: 'POST',
+        headers: { 'x-aperture-proxy-token': 'proxy-caller-secret' },
+        body: '{}',
+      });
       assert.equal(lockedResp.status, 503);
       const lockedJson = JSON.parse(lockedResp.body);
       assert.equal(lockedJson.code, 'locked');

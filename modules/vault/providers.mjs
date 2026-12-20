@@ -96,85 +96,97 @@ async function runProviderCommand(command, args, { input = null, timeoutMs = PRO
   const spawnArgs = isWinCmd ? ['/d', '/s', '/c', cmdStr, ...args] : args;
 
   await acquireSpawnSlot();
-  try {
-    return await new Promise(resolveExec => {
-      let settled = false;
-      let timedOut = false;
-      let stdinErr = null;
-      let stdoutBytes = 0;
-      let stderrBytes = 0;
-      const outChunks = [];
-      const errChunks = [];
-      let hardCloseTimer = null;
-      const finish = res => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        if (hardCloseTimer) clearTimeout(hardCloseTimer);
-        resolveExec(res);
-      };
+  let slotReleased = false;
+  const releaseOnce = () => {
+    if (slotReleased) return;
+    slotReleased = true;
+    releaseSpawnSlot();
+  };
 
-      const child = spawn(spawnCmd, spawnArgs, {
+  return await new Promise(resolveExec => {
+    let settled = false;
+    let timedOut = false;
+    let stdinErr = null;
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    const outChunks = [];
+    const errChunks = [];
+    let hardTimeoutTimer = null;
+    const finish = (res, { releaseNow = false } = {}) => {
+      if (releaseNow) releaseOnce();
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (hardTimeoutTimer) clearTimeout(hardTimeoutTimer);
+      resolveExec(res);
+    };
+
+    let child;
+    try {
+      child = spawn(spawnCmd, spawnArgs, {
         env: env || buildProviderCleanEnv(),
         windowsHide: true,
         detached: process.platform !== 'win32',
         stdio: ['pipe', 'pipe', 'pipe'],
       });
+    } catch (err) {
+      finish({ error: err, status: null, stdout: '', stderr: '' }, { releaseNow: true });
+      return;
+    }
 
-      const timer = setTimeout(() => {
-        timedOut = true;
-        terminateProcessTree(child);
-        // Wait for process close before releasing the concurrency slot (bounded 2s hard cap).
-        hardCloseTimer = setTimeout(() => {
-          finish({
-            error: Object.assign(new Error(`Provider timed out after ${timeoutMs} ms`), { code: 'ETIMEDOUT' }),
-            status: null,
-            stdout: '',
-            stderr: 'timeout',
-          });
-        }, 2000);
-        hardCloseTimer.unref();
-      }, timeoutMs);
-      timer.unref();
-
-      child.stdin.on('error', err => { stdinErr = err; });
-      child.stdout.on('data', chunk => {
-        stdoutBytes += chunk.length;
-        if (stdoutBytes <= MAX_PROVIDER_OUTPUT_BYTES) outChunks.push(chunk);
-        else terminateProcessTree(child);
-      });
-      child.stderr.on('data', chunk => {
-        stderrBytes += chunk.length;
-        if (stderrBytes <= MAX_PROVIDER_OUTPUT_BYTES) errChunks.push(chunk);
-      });
-      child.on('error', err => finish({ error: err, status: null, stdout: '', stderr: '' }));
-      child.on('close', code => {
-        if (timedOut) {
-          finish({
-            error: Object.assign(new Error(`Provider timed out after ${timeoutMs} ms`), { code: 'ETIMEDOUT' }),
-            status: code,
-            stdout: '',
-            stderr: 'timeout',
-          });
-          return;
-        }
-        const stderrText = Buffer.concat(errChunks).toString('utf8');
+    const timer = setTimeout(() => {
+      timedOut = true;
+      terminateProcessTree(child);
+      // Respond to the caller promptly after bounded escalation, while holding the concurrency
+      // slot until the child actually emits 'close' or 'error' so live helpers never exceed the bound!
+      hardTimeoutTimer = setTimeout(() => {
         finish({
-          error: code === 0 ? null : (stdinErr && code === null ? stdinErr : null),
-          status: code,
-          stdout: Buffer.concat(outChunks).toString('utf8'),
-          stderr: stdinErr ? `${stderrText}${stderrText ? '\n' : ''}stdin: ${stdinErr.code || stdinErr.message}` : stderrText,
+          error: Object.assign(new Error(`Provider timed out after ${timeoutMs} ms`), { code: 'ETIMEDOUT' }),
+          status: null,
+          stdout: '',
+          stderr: 'timeout',
         });
-      });
+      }, 2000);
+      hardTimeoutTimer.unref();
+    }, timeoutMs);
+    timer.unref();
 
-      if (input !== null && input !== undefined) {
-        try { child.stdin.write(String(input)); } catch (err) { stdinErr = err; }
-      }
-      try { child.stdin.end(); } catch {}
+    child.stdin.on('error', err => { stdinErr = err; });
+    child.stdout.on('data', chunk => {
+      stdoutBytes += chunk.length;
+      if (stdoutBytes <= MAX_PROVIDER_OUTPUT_BYTES) outChunks.push(chunk);
+      else terminateProcessTree(child);
     });
-  } finally {
-    releaseSpawnSlot();
-  }
+    child.stderr.on('data', chunk => {
+      stderrBytes += chunk.length;
+      if (stderrBytes <= MAX_PROVIDER_OUTPUT_BYTES) errChunks.push(chunk);
+    });
+    child.once('error', err => finish({ error: err, status: null, stdout: '', stderr: '' }, { releaseNow: true }));
+    child.once('close', code => {
+      releaseOnce();
+      if (timedOut) {
+        finish({
+          error: Object.assign(new Error(`Provider timed out after ${timeoutMs} ms`), { code: 'ETIMEDOUT' }),
+          status: code,
+          stdout: '',
+          stderr: 'timeout',
+        });
+        return;
+      }
+      const stderrText = Buffer.concat(errChunks).toString('utf8');
+      finish({
+        error: code === 0 ? null : (stdinErr && code === null ? stdinErr : null),
+        status: code,
+        stdout: Buffer.concat(outChunks).toString('utf8'),
+        stderr: stdinErr ? `${stderrText}${stderrText ? '\n' : ''}stdin: ${stdinErr.code || stdinErr.message}` : stderrText,
+      });
+    });
+
+    if (input !== null && input !== undefined) {
+      try { child.stdin.write(String(input)); } catch (err) { stdinErr = err; }
+    }
+    try { child.stdin.end(); } catch {}
+  });
 }
 
 function classifyProviderFailure(providerId, bindingId, stderr, fallbackHint) {

@@ -1,3 +1,5 @@
+import { timingSafeEqual } from 'node:crypto';
+import { chmodSync } from 'node:fs';
 import { createServer as createHttpServer, request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { authorizeTarget } from './client.mjs';
@@ -11,6 +13,13 @@ const HOP_BY_HOP_HEADERS = new Set([
   'te', 'trailers', 'transfer-encoding', 'upgrade', 'host', 'content-length',
 ]);
 
+function constantTimeTokenEquals(a, b) {
+  const ba = Buffer.from(String(a || ''), 'utf8');
+  const bb = Buffer.from(String(b || ''), 'utf8');
+  if (ba.length === 0 || ba.length !== bb.length) return false;
+  return timingSafeEqual(ba, bb);
+}
+
 function statusForRefusalCode(code) {
   if (code === 'sign_in_required') return 401;
   if (code === 'policy_denied' || code === 'account_mismatch') return 403;
@@ -21,9 +30,10 @@ function statusForRefusalCode(code) {
 /**
  * Replaceable authenticated HTTP MCP proxy backed by the host Aperture Vault relay.
  * - Never stores static credentials in container images, env vars, or disk.
+ * - Authenticates callers on TCP listeners via `ingressToken` (or listens on a per-user 0600 socket)
+ *   before ever requesting Vault credentials.
  * - Pulls a fresh short-lived URL/audience-bound Authorization header from Vault per request.
- * - Strips any caller-supplied Authorization header (and binding headerName) before forwarding.
- * - Refuses redirects (`redirect` responses are returned raw without following to unapproved hosts).
+ * - Strips caller-supplied Authorization and proxy-auth headers before forwarding.
  */
 export function createVaultMcpProxy({
   upstreamUrl,
@@ -34,6 +44,8 @@ export function createVaultMcpProxy({
   pipePath = null,
   runtimeDir = null,
   scopeKey = 'default',
+  ingressToken = null,
+  allowUnauthenticatedLoopback = false,
   allowInsecureLoopback = false,
   upstreamTimeoutMs = DEFAULT_UPSTREAM_TIMEOUT_MS,
   authorizeFn = null,
@@ -44,6 +56,7 @@ export function createVaultMcpProxy({
   }
   const baseUrl = parsedUpstream.url;
   const doAuthorize = authorizeFn || (req => authorizeTarget(req, { pipePath, runtimeDir, scopeKey }));
+  const requiredIngressToken = typeof ingressToken === 'string' && ingressToken.trim() ? ingressToken.trim() : null;
 
   function buildTargetUrl(reqUrlPath) {
     const rawPath = String(reqUrlPath || '/');
@@ -71,24 +84,57 @@ export function createVaultMcpProxy({
     return new Promise((resolveBody, rejectBody) => {
       const chunks = [];
       let total = 0;
+      let tooLarge = false;
       req.on('data', chunk => {
+        if (tooLarge) return;
         total += chunk.length;
         if (total > MAX_REQUEST_BODY_BYTES) {
-          rejectBody(new Error('Request body exceeded 10 MiB proxy limit'));
-          req.destroy();
+          tooLarge = true;
+          chunks.length = 0;
+          // Do NOT destroy `req` here so the handler can cleanly transmit HTTP 413!
+          rejectBody(Object.assign(new Error('Request body exceeded 10 MiB proxy limit'), { code: 'PAYLOAD_TOO_LARGE' }));
           return;
         }
         chunks.push(chunk);
       });
-      req.on('end', () => resolveBody(Buffer.concat(chunks)));
-      req.on('error', rejectBody);
+      req.on('end', () => {
+        if (!tooLarge) resolveBody(Buffer.concat(chunks));
+      });
+      req.on('error', err => {
+        if (!tooLarge) rejectBody(err);
+      });
     });
+  }
+
+  function checkCallerIngressAuth(req) {
+    if (!requiredIngressToken) return true;
+    const hdrToken = typeof req.headers?.['x-aperture-proxy-token'] === 'string'
+      ? req.headers['x-aperture-proxy-token'].trim()
+      : '';
+    if (hdrToken && constantTimeTokenEquals(hdrToken, requiredIngressToken)) return true;
+    const authHdr = typeof req.headers?.authorization === 'string' ? req.headers.authorization.trim() : '';
+    if (authHdr.toLowerCase().startsWith('bearer ')) {
+      const bearer = authHdr.slice(7).trim();
+      if (bearer && constantTimeTokenEquals(bearer, requiredIngressToken)) return true;
+    }
+    return false;
   }
 
   const server = createHttpServer(async (req, res) => {
     if (req.url === '/_aperture/health' && req.method === 'GET') {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ ok: true, service: 'vault-mcp-proxy', upstreamOrigin: baseUrl.origin, bindingId }));
+      return;
+    }
+
+    if (!checkCallerIngressAuth(req)) {
+      res.writeHead(401, { 'content-type': 'application/json', connection: 'close' });
+      res.end(JSON.stringify({
+        ok: false,
+        code: 'unauthorized_caller',
+        error: 'Missing or invalid MCP proxy ingress token',
+        hint: 'Supply X-Aperture-Proxy-Token (or Authorization: Bearer <ingress-token>)',
+      }));
       return;
     }
 
@@ -121,7 +167,7 @@ export function createVaultMcpProxy({
     try { body = await readRequestBody(req); }
     catch (err) {
       if (!clientClosed && !res.headersSent) {
-        res.writeHead(413, { 'content-type': 'application/json' });
+        res.writeHead(413, { 'content-type': 'application/json', connection: 'close' });
         res.end(JSON.stringify({ ok: false, code: 'payload_too_large', error: err.message }));
       }
       return;
@@ -156,7 +202,7 @@ export function createVaultMcpProxy({
     const outHeaders = {};
     for (const [k, v] of Object.entries(req.headers || {})) {
       const lower = k.toLowerCase();
-      if (HOP_BY_HOP_HEADERS.has(lower) || lower === 'authorization' || lower === headerNameLower) continue;
+      if (HOP_BY_HOP_HEADERS.has(lower) || lower === 'authorization' || lower === 'x-aperture-proxy-token' || lower === headerNameLower) continue;
       if (v !== undefined) outHeaders[k] = v;
     }
     outHeaders[headerName] = authRes.authorization;
@@ -215,14 +261,23 @@ export function createVaultMcpProxy({
 
   return {
     server,
-    async listen(port = 0, host = '127.0.0.1') {
+    async listen(portOrSocket = 0, host = '127.0.0.1') {
+      const isSocketPath = typeof portOrSocket === 'string';
+      if (!isSocketPath && !requiredIngressToken && !allowUnauthenticatedLoopback) {
+        throw new Error('TCP MCP proxy listener requires ingressToken (or listen on a per-user 0600 socket) so other OS users cannot access Vault credentials');
+      }
       await new Promise((resolveListen, rejectListen) => {
         server.once('error', rejectListen);
-        server.listen(port, host, () => {
+        const onReady = () => {
           server.removeListener('error', rejectListen);
           resolveListen();
-        });
+        };
+        if (isSocketPath) server.listen(portOrSocket, onReady);
+        else server.listen(portOrSocket, host, onReady);
       });
+      if (isSocketPath && process.platform !== 'win32') {
+        try { chmodSync(portOrSocket, 0o600); } catch {}
+      }
       return server.address();
     },
     async close() {
@@ -233,8 +288,13 @@ export function createVaultMcpProxy({
 
 /**
  * Builds a rootless Podman container deployment specification (for `modules/containers/manager.mjs`)
- * that preserves the host UID via `keepId: true` (`--userns=keep-id`) so the unprivileged container
- * can access the bind-mounted `0600` host Vault Unix socket without loosening socket permissions.
+ * that:
+ * - Preserves the host UID via `keepId: true` (`--userns=keep-id` + `--user <uid>:<gid>`) so the
+ *   container matches the host UID owning the `0600` Vault socket without loosening permissions.
+ * - Mounts the Vault runtime directory (not a single socket inode) so generation handovers resolve
+ *   dynamically via `active-vault*.json`.
+ * - Enforces a read-only root filesystem (`readOnly: true`) and authenticated TCP ingress via a
+ *   read-only mounted ingress token file.
  */
 export function buildVaultMcpProxyContainerSpec({
   name = 'aperture-vault-mcp-proxy',
@@ -243,39 +303,44 @@ export function buildVaultMcpProxyContainerSpec({
   bindingId = null,
   audience = null,
   scopes = [],
-  hostSocketPath,
-  containerSocketPath = '/run/aperture-vault/vault.sock',
+  hostRuntimeDir,
+  containerRuntimeDir = '/run/aperture-vault',
+  scopeKey = 'default',
+  ingressTokenFile,
+  containerIngressTokenFile = '/run/aperture-vault-ingress/token',
   listenPort = 8798,
   hostListenPort = null,
 } = {}) {
   const parsed = parseTargetUrl(upstreamUrl);
   if (!parsed.ok) throw new Error(`Invalid upstreamUrl: ${parsed.error}`);
-  if (!hostSocketPath || typeof hostSocketPath !== 'string') {
-    throw new Error('hostSocketPath is required to mount the 0600 host Vault socket');
+  if (!hostRuntimeDir || typeof hostRuntimeDir !== 'string') {
+    throw new Error('hostRuntimeDir is required so the container follows Vault relay socket generations');
+  }
+  if (!ingressTokenFile || typeof ingressTokenFile !== 'string') {
+    throw new Error('ingressTokenFile is required to authenticate callers to the containerized MCP proxy');
   }
   const args = [
     '--upstream', parsed.url.toString(),
-    '--pipe', containerSocketPath,
+    '--runtime-dir', containerRuntimeDir,
+    '--relay-scope', String(scopeKey || 'default'),
+    '--ingress-token-file', containerIngressTokenFile,
     '--listen', `0.0.0.0:${Number(listenPort)}`,
   ];
   if (bindingId) args.push('--binding', String(bindingId));
   if (audience) args.push('--audience', String(audience));
   for (const sc of scopes || []) args.push('--scope', String(sc));
 
-  const uid = typeof process.getuid === 'function' ? process.getuid() : 1000;
-  const gid = typeof process.getgid === 'function' ? process.getgid() : 1000;
-
   return {
     name,
     image,
     keepId: true,
-    user: `${uid}:${gid}`,
     readOnly: true,
     mounts: [
-      { source: hostSocketPath, target: containerSocketPath, readOnly: false },
+      { source: hostRuntimeDir, target: containerRuntimeDir, readOnly: false },
+      { source: ingressTokenFile, target: containerIngressTokenFile, readOnly: true },
     ],
     ports: hostListenPort
-      ? [{ hostIp: '127.0.0.1', hostPort: Number(hostListenPort), containerPort: Number(listenPort) }]
+      ? [`127.0.0.1:${Number(hostListenPort)}:${Number(listenPort)}`]
       : [],
     args,
   };
