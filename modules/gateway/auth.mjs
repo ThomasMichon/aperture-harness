@@ -30,6 +30,7 @@ export function createStaticTokenVerifier(tokensMap) {
           ok: true,
           principal: identity.principal,
           roles: Array.isArray(identity.roles) ? [...identity.roles] : ['gateway-client'],
+          ...(Array.isArray(identity.allowedMachines) ? { allowedMachines: [...identity.allowedMachines] } : {}),
         };
       }
     }

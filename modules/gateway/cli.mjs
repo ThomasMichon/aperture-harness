@@ -393,25 +393,99 @@ export async function main(argv) {
           if (c.path !== undefined && (typeof c.path !== 'string' || !c.path.startsWith('/'))) {
             throw new Error(`Invalid gateway-hub path: ${c.path}`);
           }
+          if (c.state !== undefined && c.state !== null) {
+            if (typeof c.state !== 'string' && typeof c.state !== 'object') {
+              throw new Error('gateway-hub state must be a file path string or object { path, backupDir?, autoMigrate?, policy?, machineId? }');
+            }
+            if (typeof c.state === 'object' && c.state.path !== undefined && (typeof c.state.path !== 'string' || !c.state.path.trim())) {
+              throw new Error('gateway-hub state.path must be a non-empty string');
+            }
+          }
           buildVerifierFromConfig(c.auth);
         },
       });
       if (terminating) break;
 
+      const stateCfg = typeof cfg.state === 'string'
+        ? { path: cfg.state }
+        : (cfg.state && typeof cfg.state === 'object' ? cfg.state : null);
+      const statePath = flags['state-file'] || stateCfg?.path || null;
+      const stateBackupDir = flags['backup-dir'] || stateCfg?.backupDir || null;
+      let stateStore = null;
+      if (statePath) {
+        const { createGatewayStateStore } = await import('./state-store.mjs');
+        const storeOpts = {
+          statePath: resolve(statePath),
+          backupDir: stateBackupDir ? resolve(stateBackupDir) : null,
+          autoMigrate: stateCfg?.autoMigrate !== false,
+        };
+        try {
+          stateStore = createGatewayStateStore(storeOpts);
+        } catch (err) {
+          // During Switchframe peer-restart handover, Gen N+1 opens in standby until Gen N retires and releases the writer lock.
+          if (err?.code === 'concurrent-writer' && selectionFile) {
+            stateStore = createGatewayStateStore({ ...storeOpts, standby: true });
+          } else {
+            throw err;
+          }
+        }
+      }
+
       const hub = createGatewayHub({
         verifyAuth: buildVerifierFromConfig(cfg.auth),
         heartbeatTimeoutMs: cfg.heartbeatTimeoutMs ?? 90_000,
         path: cfg.path || '/gw',
+        stateStore,
+        statePolicy: stateCfg?.policy || {},
+        hubMachineId: stateCfg?.machineId || 'gateway-hub',
+        hubGeneration: generation,
+        closeStateStore: true,
+        onStateError(err, ctx) {
+          console.error(JSON.stringify({ event: 'gateway-state-error', ...ctx, code: err?.code || 'error', message: err?.message || String(err) }));
+        },
       });
       const addr = await hub.listen(cfg.port ?? 0, cfg.host || '127.0.0.1');
-      writePeerHeartbeat(runtimeDir, 'gateway-hub', generation, 'ready', { host: addr.address, port: addr.port });
-      console.log(JSON.stringify({ event: 'gateway-hub-listening', host: addr.address, port: addr.port, path: cfg.path || '/gw' }));
+      let promoteTimer = null;
+      if (stateStore?.standby) {
+        promoteTimer = setInterval(() => {
+          if (terminating || !stateStore || stateStore.closed || !stateStore.standby) {
+            clearInterval(promoteTimer);
+            promoteTimer = null;
+            return;
+          }
+          try {
+            stateStore.promoteToWriter();
+            hub.reconcileLivePresence();
+            clearInterval(promoteTimer);
+            promoteTimer = null;
+            console.log(JSON.stringify({ event: 'gateway-state-writer-promoted', generation, revision: stateStore.revision }));
+          } catch (err) {
+            if (err?.code !== 'concurrent-writer') {
+              console.error(JSON.stringify({ event: 'gateway-state-promote-error', code: err?.code || 'error', message: err?.message || String(err) }));
+            }
+          }
+        }, 500);
+        promoteTimer.unref();
+      }
+      writePeerHeartbeat(runtimeDir, 'gateway-hub', generation, 'ready', {
+        host: addr.address,
+        port: addr.port,
+        ...(stateStore ? { statePath: stateStore.statePath, stateSchemaVersion: stateStore.schemaVersion, stateStandby: stateStore.standby } : {}),
+      });
+      console.log(JSON.stringify({
+        event: 'gateway-hub-listening',
+        host: addr.address,
+        port: addr.port,
+        path: cfg.path || '/gw',
+        ...(stateStore ? { statePath: stateStore.statePath, stateRevision: stateStore.revision, stateStandby: stateStore.standby } : {}),
+      }));
 
       await new Promise(resolveReload => {
         let done = false;
         const closeHub = async () => {
           if (done) return;
           done = true;
+          if (promoteTimer) { clearInterval(promoteTimer); promoteTimer = null; }
           stopConfigWatch();
           await hub.close();
           resolveReload();
@@ -548,6 +622,14 @@ export async function main(argv) {
       ? { cmd: 'status' }
       : { cmd: 'discover', filter: { ...(flags.service ? { service: flags.service } : {}), ...(flags.role ? { role: flags.role } : {}), ...(flags.machine ? { machineId: flags.machine } : {}) } };
     console.log(JSON.stringify(await sendLocalGatewayIpc(pipePath, req)));
+    return;
+  }
+
+  if (command === 'state') {
+    const { runGatewayStateCli } = await import('./state-cli.mjs');
+    await runGatewayStateCli(positional.slice(1), flags, {
+      resolvePipe: () => resolveClientPipe(flags, runtimeDir),
+    });
     return;
   }
 
@@ -764,7 +846,7 @@ export async function main(argv) {
     return;
   }
 
-  throw new Error('Commands: serve | connect | status | discover | proxy-ssh | ssh-config | admin-init | admin-grant | admin-revoke | keygen-admin | sign-admin-grant');
+  throw new Error('Commands: serve | connect | status | discover | state | proxy-ssh | ssh-config | admin-init | admin-grant | admin-revoke | keygen-admin | sign-admin-grant');
 }
 
 function isInvokedDirectly() {

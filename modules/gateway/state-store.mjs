@@ -1,0 +1,1156 @@
+import { randomBytes, randomUUID } from 'node:crypto';
+import {
+  chmodSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync,
+  renameSync, rmSync, statSync, writeFileSync,
+} from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
+import { SUPPORTED_STATE_SCHEMA_VERSION } from '../state-contract.mjs';
+import { assertValidName } from './protocol.mjs';
+import {
+  canonicalAssetPathKey as canonicalAssetPathKeyImpl,
+  createAssetCatalogOps,
+  deriveAssetId as deriveAssetIdImpl,
+  normalizeAssetPath as normalizeAssetPathImpl,
+} from './state-assets.mjs';
+import { createWorkRoutingOps } from './state-work.mjs';
+
+export const GATEWAY_STATE_SCHEMA_VERSION = SUPPORTED_STATE_SCHEMA_VERSION;
+export const COLLECTIONS = Object.freeze(['machines', 'sessions', 'tasks', 'handoffs', 'assets']);
+
+const MACHINE_STATUSES = new Set(['online', 'offline', 'draining', 'unknown']);
+const SESSION_STATUSES = new Set(['starting', 'active', 'idle', 'suspended', 'draining', 'closed']);
+
+const ID_RE = /^[a-z0-9][a-z0-9._:-]{0,127}$/iu;
+const MAX_PAYLOAD_BYTES = 128 * 1024;
+const MIN_LEASE_TTL_SEC = 1;
+const MAX_LEASE_TTL_SEC = 86_400;
+
+export class StateStoreError extends Error {
+  constructor(code, message, detail = null) {
+    super(message);
+    this.name = 'StateStoreError';
+    this.code = code;
+    if (detail !== null) this.detail = detail;
+  }
+}
+
+function isPlainObject(v) {
+  return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+}
+
+function deepMergePreservingUnknown(base, patch) {
+  const out = { ...base };
+  for (const [k, v] of Object.entries(patch || {})) {
+    if (v === undefined) continue;
+    if (isPlainObject(v) && isPlainObject(out[k])) {
+      out[k] = deepMergePreservingUnknown(out[k], v);
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function assertValidId(value, label = 'id') {
+  if (typeof value !== 'string' || !ID_RE.test(value)) {
+    throw new StateStoreError('invalid-input', `Invalid ${label}: ${String(value)}`);
+  }
+  return value;
+}
+
+function assertValidEnum(value, allowed, label) {
+  if (typeof value !== 'string' || !allowed.has(value)) {
+    throw new StateStoreError('invalid-input', `Invalid ${label} "${String(value)}"; expected one of: ${[...allowed].join(', ')}`);
+  }
+  return value;
+}
+
+function assertBoundedJson(value, label, maxBytes = MAX_PAYLOAD_BYTES) {
+  if (value === undefined || value === null) return {};
+  if (!isPlainObject(value)) {
+    throw new StateStoreError('invalid-input', `${label} must be a JSON object`);
+  }
+  const size = Buffer.byteLength(JSON.stringify(value), 'utf8');
+  if (size > maxBytes) {
+    throw new StateStoreError('invalid-input', `${label} exceeds maximum size of ${maxBytes} bytes`);
+  }
+  return structuredClone(value);
+}
+
+function parseTtlSec(raw, defaultSec) {
+  const val = raw === undefined || raw === null ? defaultSec : Number(raw);
+  if (!Number.isInteger(val) || val < MIN_LEASE_TTL_SEC || val > MAX_LEASE_TTL_SEC) {
+    throw new StateStoreError('invalid-input', `ttlSec must be an integer between ${MIN_LEASE_TTL_SEC} and ${MAX_LEASE_TTL_SEC}`);
+  }
+  return val;
+}
+
+function normalizeStringList(arr, maxItems = 128) {
+  if (!Array.isArray(arr)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const item of arr) {
+    const s = String(item).trim();
+    if (!s || seen.has(s)) continue;
+    seen.add(s);
+    out.push(s);
+    if (out.length >= maxItems) break;
+  }
+  return out;
+}
+
+export function normalizeAssetPath(rawPath) {
+  return normalizeAssetPathImpl(rawPath, StateStoreError);
+}
+
+export function canonicalAssetPathKey(rawPath) {
+  return canonicalAssetPathKeyImpl(rawPath, StateStoreError);
+}
+
+export function deriveAssetId(machineId, rawPath) {
+  return deriveAssetIdImpl(machineId, rawPath, StateStoreError);
+}
+
+function isLeaseLive(lease, nowMs) {
+  if (!lease || typeof lease !== 'object' || typeof lease.expiresAt !== 'string') return false;
+  const expMs = Date.parse(lease.expiresAt);
+  return Number.isFinite(expMs) && expMs > nowMs;
+}
+
+function checkExpectedRevision(record, expectedRevision, label) {
+  if (expectedRevision === undefined || expectedRevision === null) return;
+  const expected = Number(expectedRevision);
+  if (!Number.isInteger(expected) || expected < 0) {
+    throw new StateStoreError('invalid-input', `Invalid expectedRevision for ${label}`);
+  }
+  const actual = Number(record?.revision ?? 0);
+  if (actual !== expected) {
+    throw new StateStoreError(
+      'conflict',
+      `Revision conflict on ${label}: expected ${expected}, actual ${actual}`,
+      { expectedRevision: expected, actualRevision: actual },
+    );
+  }
+}
+
+function assertNotSymlink(targetPath, label) {
+  const st = lstatSync(targetPath, { throwIfNoEntry: false });
+  if (st?.isSymbolicLink()) {
+    throw new StateStoreError('unsafe-path', `Refusing symlink ${label}: ${targetPath}`);
+  }
+}
+
+function atomicWriteJsonSecure(targetPath, doc, mode = 0o600) {
+  const dir = dirname(targetPath);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  assertNotSymlink(dir, 'directory');
+  assertNotSymlink(targetPath, 'target');
+  const tmp = `${targetPath}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`;
+  try {
+    writeFileSync(tmp, `${JSON.stringify(doc, null, 2)}\n`, { encoding: 'utf8', mode, flag: 'wx' });
+    if (process.platform !== 'win32') {
+      try { chmodSync(tmp, mode); } catch { /* Best-effort POSIX tightening. */ }
+    }
+    let lastErr;
+    for (let i = 0; i < 8; i++) {
+      try {
+        renameSync(tmp, targetPath);
+        return;
+      } catch (err) {
+        lastErr = err;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+      }
+    }
+    throw lastErr;
+  } catch (err) {
+    try { rmSync(tmp, { force: true }); } catch {}
+    throw err;
+  }
+}
+
+function extractBackupTimestamp(fileName) {
+  const m = fileName.match(/(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z)/u);
+  return m ? m[1] : '';
+}
+
+function findLatestBackup(backupDir, baseName) {
+  if (!backupDir || !existsSync(backupDir)) return null;
+  try {
+    const prefix = `${baseName}.`;
+    const candidates = readdirSync(backupDir)
+      .filter(f => f.startsWith(prefix) && f.endsWith('.json'))
+      .map(f => {
+        const full = join(backupDir, f);
+        let mtimeMs = 0;
+        try { mtimeMs = statSync(full).mtimeMs; } catch {}
+        return { full, ts: extractBackupTimestamp(f), mtimeMs };
+      })
+      .sort((a, b) => {
+        if (a.ts !== b.ts) return b.ts.localeCompare(a.ts);
+        if (a.mtimeMs !== b.mtimeMs) return b.mtimeMs - a.mtimeMs;
+        return b.full.localeCompare(a.full);
+      });
+    return candidates.length ? candidates[0].full : null;
+  } catch {
+    return null;
+  }
+}
+
+const DEFAULT_LOCK_TTL_MS = 15_000;
+
+function readLockFile(lockPath) {
+  try {
+    const parsed = JSON.parse(readFileSync(lockPath, 'utf8'));
+    return isPlainObject(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function isLockExpired(holder, now, lockFilePath = null, lockTtlMs = DEFAULT_LOCK_TTL_MS) {
+  if (!holder) {
+    // Treat empty/partially written lock files as busy during their initialization window;
+    // only reclaim corrupt/unreadable locks after lockTtlMs has elapsed since creation/modification.
+    if (lockFilePath) {
+      try {
+        const st = statSync(lockFilePath);
+        if (now - st.mtimeMs < lockTtlMs) return false;
+      } catch {
+        return true;
+      }
+    }
+    return true;
+  }
+  if (typeof holder.expiresAtMs === 'number' && Number.isFinite(holder.expiresAtMs)) {
+    return now >= holder.expiresAtMs;
+  }
+  return true;
+}
+
+// Atomically publishes a complete JSON file exclusively (zero empty/partial initialization window).
+function writeExclusiveFileAtomic(targetPath, obj, mode = 0o600) {
+  const tmp = `${targetPath}.init.${process.pid}.${randomBytes(4).toString('hex')}`;
+  try {
+    writeFileSync(tmp, `${JSON.stringify(obj)}\n`, { encoding: 'utf8', mode, flag: 'wx' });
+    if (process.platform !== 'win32') {
+      try { chmodSync(tmp, mode); } catch {}
+    }
+    try {
+      linkSync(tmp, targetPath);
+    } catch (err) {
+      if (err?.code === 'EEXIST') throw err;
+      // Fallback for filesystems without hard-link support (e.g., certain virtual mounts).
+      writeFileSync(targetPath, `${JSON.stringify(obj)}\n`, { encoding: 'utf8', mode, flag: 'wx' });
+    }
+  } finally {
+    try { rmSync(tmp, { force: true }); } catch {}
+  }
+}
+
+function releaseReclaimMutex(reclaimPath, ownerId) {
+  if (!reclaimPath || !existsSync(reclaimPath)) return;
+  try {
+    const holder = readLockFile(reclaimPath);
+    if (holder?.ownerId === ownerId) {
+      rmSync(reclaimPath, { force: true });
+    }
+  } catch { /* Best-effort reclaim mutex cleanup. */ }
+}
+
+function tryAcquireReclaimMutex(reclaimPath, ownerId, lockTtlMs, nowMs) {
+  for (let i = 0; i < 2; i++) {
+    const now = nowMs();
+    try {
+      writeExclusiveFileAtomic(reclaimPath, { ownerId, expiresAtMs: now + lockTtlMs }, 0o600);
+      return true;
+    } catch (err) {
+      if (err?.code !== 'EEXIST') return false;
+      const holder = readLockFile(reclaimPath);
+      if (isLockExpired(holder, now, reclaimPath, lockTtlMs)) {
+        const tomb = `${reclaimPath}.stale.${randomBytes(4).toString('hex')}`;
+        try {
+          renameSync(reclaimPath, tomb);
+        } catch {
+          return false;
+        }
+        // Re-verify the renamed file was genuinely expired; restore immediately if a live holder raced in!
+        const tombHolder = readLockFile(tomb);
+        if (!isLockExpired(tombHolder, nowMs(), tomb, lockTtlMs)) {
+          try { renameSync(tomb, reclaimPath); } catch {}
+          return false;
+        }
+        try { rmSync(tomb, { force: true }); } catch {}
+        continue;
+      }
+      return false;
+    }
+  }
+  return false;
+}
+
+function renewExclusiveStoreLock(statePath, lockPath, ownerId, lockTtlMs, nowMsFn) {
+  const reclaimPath = `${statePath}.lock.reclaim`;
+  if (!tryAcquireReclaimMutex(reclaimPath, ownerId, lockTtlMs, nowMsFn)) {
+    return false;
+  }
+  try {
+    const now = nowMsFn();
+    const holder = readLockFile(lockPath);
+    if (!holder || holder.ownerId !== ownerId || isLockExpired(holder, now, lockPath, lockTtlMs)) {
+      return false;
+    }
+    const payload = {
+      ownerId,
+      acquiredAt: holder.acquiredAt || new Date(now).toISOString(),
+      heartbeatAt: new Date(now).toISOString(),
+      expiresAtMs: now + lockTtlMs,
+    };
+    atomicWriteJsonSecure(lockPath, payload, 0o600);
+    return true;
+  } finally {
+    releaseReclaimMutex(reclaimPath, ownerId);
+  }
+}
+
+function acquireExclusiveStoreLock(statePath, ownerId, { lockTtlMs = DEFAULT_LOCK_TTL_MS, nowMs = () => Date.now() } = {}) {
+  const lockPath = `${statePath}.lock`;
+  const reclaimPath = `${statePath}.lock.reclaim`;
+  const dir = dirname(lockPath);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  assertNotSymlink(dir, 'lock directory');
+  assertNotSymlink(lockPath, 'lock file');
+  assertNotSymlink(reclaimPath, 'reclaim lock file');
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const now = nowMs();
+    const payload = {
+      ownerId,
+      acquiredAt: new Date(now).toISOString(),
+      heartbeatAt: new Date(now).toISOString(),
+      expiresAtMs: now + lockTtlMs,
+    };
+    try {
+      writeExclusiveFileAtomic(lockPath, payload, 0o600);
+      return lockPath;
+    } catch (err) {
+      if (err?.code !== 'EEXIST') throw err;
+      const holder = readLockFile(lockPath);
+      if (holder && holder.ownerId === ownerId && !isLockExpired(holder, now, lockPath, lockTtlMs)) return lockPath;
+      if (!isLockExpired(holder, now, lockPath, lockTtlMs)) {
+        const expDesc = typeof holder?.expiresAtMs === 'number' ? new Date(holder.expiresAtMs).toISOString() : 'initializing';
+        throw new StateStoreError(
+          'concurrent-writer',
+          `Gateway state ${statePath} is locked by active writer (owner=${holder?.ownerId ?? 'initializing'}, expiresAt=${expDesc}); drain the previous Hub generation or open in standby mode before promoting`,
+          { lockPath, holder },
+        );
+      }
+      // Serialize expired-lock reclamation under an exclusive reclaim mutex so two racing
+      // candidates can never delete each other's newly acquired lock.
+      if (!tryAcquireReclaimMutex(reclaimPath, ownerId, lockTtlMs, nowMs)) {
+        throw new StateStoreError('concurrent-writer', `Gateway state ${statePath} lock reclamation already in progress`);
+      }
+      try {
+        const recheckedNow = nowMs();
+        const rechecked = readLockFile(lockPath);
+        if (existsSync(lockPath) && !isLockExpired(rechecked, recheckedNow, lockPath, lockTtlMs)) {
+          throw new StateStoreError(
+            'concurrent-writer',
+            `Gateway state ${statePath} was acquired by another writer (owner=${rechecked?.ownerId ?? 'initializing'}) during reclamation`,
+            { lockPath, holder: rechecked },
+          );
+        }
+        try { rmSync(lockPath, { force: true }); } catch {}
+        const freshPayload = {
+          ownerId,
+          acquiredAt: new Date(recheckedNow).toISOString(),
+          heartbeatAt: new Date(recheckedNow).toISOString(),
+          expiresAtMs: recheckedNow + lockTtlMs,
+        };
+        writeExclusiveFileAtomic(lockPath, freshPayload, 0o600);
+        return lockPath;
+      } finally {
+        releaseReclaimMutex(reclaimPath, ownerId);
+      }
+    }
+  }
+  throw new StateStoreError('concurrent-writer', `Failed to acquire exclusive writer lock for ${statePath}`);
+}
+
+function releaseExclusiveStoreLock(statePath, lockPath, ownerId, lockTtlMs = DEFAULT_LOCK_TTL_MS, nowMs = () => Date.now()) {
+  if (!lockPath || !statePath || !existsSync(lockPath)) return;
+  const reclaimPath = `${statePath}.lock.reclaim`;
+  if (!tryAcquireReclaimMutex(reclaimPath, ownerId, lockTtlMs, nowMs)) {
+    return;
+  }
+  try {
+    const holder = readLockFile(lockPath);
+    if (holder?.ownerId === ownerId) {
+      rmSync(lockPath, { force: true });
+    }
+  } catch { /* Best-effort lock cleanup. */ }
+  finally {
+    releaseReclaimMutex(reclaimPath, ownerId);
+  }
+}
+
+/**
+ * Streaming per-line NDJSON parser that enforces `maxLineBytes` strictly per line
+ * (and on any incomplete line tail) without rejecting coalesced chunks of valid lines.
+ */
+export function createNdjsonLineParser({ maxLineBytes, onLine, onOversized }) {
+  let tail = Buffer.alloc(0);
+  let halted = false;
+
+  return {
+    push(chunk) {
+      if (halted) return;
+      const incoming = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      let offset = 0;
+      while (!halted && offset < incoming.length) {
+        const nl = incoming.indexOf(0x0a, offset);
+        if (nl === -1) {
+          const remLen = incoming.length - offset;
+          if (tail.length + remLen > maxLineBytes) {
+            halted = true;
+            tail = Buffer.alloc(0);
+            onOversized();
+            return;
+          }
+          const slice = incoming.subarray(offset);
+          tail = tail.length ? Buffer.concat([tail, slice]) : Buffer.from(slice);
+          return;
+        }
+        const segLen = nl - offset;
+        if (tail.length + segLen > maxLineBytes) {
+          halted = true;
+          tail = Buffer.alloc(0);
+          onOversized();
+          return;
+        }
+        const seg = incoming.subarray(offset, nl);
+        const lineBuf = tail.length ? Buffer.concat([tail, seg]) : seg;
+        tail = Buffer.alloc(0);
+        offset = nl + 1;
+        onLine(lineBuf);
+      }
+    },
+    reset() {
+      tail = Buffer.alloc(0);
+      halted = false;
+    },
+    halt() {
+      halted = true;
+      tail = Buffer.alloc(0);
+    },
+  };
+}
+
+function applyPagination(items, filter = {}) {
+  const offset = Number.isInteger(filter.offset) && filter.offset > 0 ? filter.offset : 0;
+  const limit = Number.isInteger(filter.limit) && filter.limit > 0 ? filter.limit : null;
+  if (offset === 0 && limit === null) return items;
+  return limit === null ? items.slice(offset) : items.slice(offset, offset + limit);
+}
+
+function summarizeAffectedRecords(doc) {
+  const summary = {};
+  const sampleIds = [];
+  for (const col of COLLECTIONS) {
+    const bucket = doc?.[col];
+    if (!isPlainObject(bucket)) continue;
+    const keys = Object.keys(bucket);
+    if (!keys.length) continue;
+    summary[col] = keys.length;
+    for (const id of keys.slice(0, 5)) {
+      sampleIds.push(`${col}/${id}`);
+    }
+  }
+  return { counts: summary, sampleIds: sampleIds.slice(0, 15) };
+}
+
+function makeEmptyStore(nowIso, version = GATEWAY_STATE_SCHEMA_VERSION) {
+  return {
+    schemaVersion: version,
+    storeId: randomUUID(),
+    revision: 0,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+    machines: Object.create(null),
+    sessions: Object.create(null),
+    tasks: Object.create(null),
+    handoffs: Object.create(null),
+    assets: Object.create(null),
+  };
+}
+
+function normalizeLoadedStore(rawDoc, nowIso, version = GATEWAY_STATE_SCHEMA_VERSION) {
+  // Preserve every unknown top-level field (N+1 contract) while ensuring required fields exist.
+  const doc = { ...rawDoc };
+  doc.schemaVersion = version;
+  if (typeof doc.storeId !== 'string' || !doc.storeId) doc.storeId = randomUUID();
+  if (!Number.isInteger(doc.revision) || doc.revision < 0) doc.revision = 0;
+  if (typeof doc.createdAt !== 'string' || !doc.createdAt) doc.createdAt = nowIso;
+  if (typeof doc.updatedAt !== 'string' || !doc.updatedAt) doc.updatedAt = nowIso;
+
+  for (const col of COLLECTIONS) {
+    const normalized = Object.create(null);
+    if (isPlainObject(doc[col])) {
+      for (const [id, rec] of Object.entries(doc[col])) {
+        if (!isPlainObject(rec)) continue;
+        const copy = structuredClone(rec);
+        if (!Number.isInteger(copy.revision) || copy.revision < 1) copy.revision = 1;
+        normalized[id] = copy;
+      }
+    }
+    doc[col] = normalized;
+  }
+  return doc;
+}
+
+/**
+ * Authoritative central state store for Aperture Gateway.
+ * Persists fleet presence/rosters, active sessions, tasks/asks, handoff batons,
+ * and machine-resident durable assets in a single schema-versioned atomic store
+ * with pre-migration snapshot backups and N-1 / N+1 compatibility preservation.
+ */
+export function createGatewayStateStore({
+  statePath = null,
+  backupDir = null,
+  supportedVersion = GATEWAY_STATE_SCHEMA_VERSION,
+  autoMigrate = true,
+  migrations = {},
+  flushMode = 'sync',
+  readOnly = false,
+  standby = false,
+  lockTtlMs = DEFAULT_LOCK_TTL_MS,
+  lockNowMs = () => Date.now(),
+  writeFileFn = atomicWriteJsonSecure,
+  nowMs = () => Date.now(),
+} = {}) {
+  const resolvedPath = statePath ? resolve(statePath) : null;
+  const resolvedBackupDir = backupDir
+    ? resolve(backupDir)
+    : (resolvedPath ? join(dirname(resolvedPath), 'backups') : null);
+  const lockOwnerId = randomUUID();
+  let lockPath = null;
+  let lockTimer = null;
+  let lastLockRefreshMs = 0;
+  let inStandby = Boolean(standby && !readOnly);
+
+  let closed = false;
+  let dirty = false;
+  let lastMigration = null;
+  let doc;
+
+  const currentIso = () => new Date(nowMs()).toISOString();
+
+  function refreshLockIfDue() {
+    if (!lockPath || !resolvedPath) return;
+    const now = lockNowMs();
+    if (now - lastLockRefreshMs < Math.max(250, Math.floor(lockTtlMs / 3))) return;
+    try {
+      if (renewExclusiveStoreLock(resolvedPath, lockPath, lockOwnerId, lockTtlMs, lockNowMs)) {
+        lastLockRefreshMs = now;
+      }
+    } catch { /* Next write verifies lock ownership explicitly. */ }
+  }
+
+  function startLockHeartbeat() {
+    if (!lockPath || !resolvedPath || lockTimer) return;
+    lastLockRefreshMs = lockNowMs();
+    const intervalMs = Math.max(250, Math.floor(lockTtlMs / 3));
+    lockTimer = setInterval(() => {
+      if (closed || !lockPath) return;
+      try {
+        if (renewExclusiveStoreLock(resolvedPath, lockPath, lockOwnerId, lockTtlMs, lockNowMs)) {
+          lastLockRefreshMs = lockNowMs();
+          return;
+        }
+        // Lock expired (e.g. after host sleep) or was superseded by another writer:
+        // safely reacquire + reload from disk if clean, or step down to standby if another live writer owns it.
+        if (!dirty && resolvedPath) {
+          try {
+            lockPath = acquireExclusiveStoreLock(resolvedPath, lockOwnerId, { lockTtlMs, nowMs: lockNowMs });
+            loadSnapshotFromDisk({ allowPersist: true });
+            lastLockRefreshMs = lockNowMs();
+            return;
+          } catch { /* Another active writer holds the lock; step down to standby below. */ }
+        }
+        inStandby = true;
+        stopLockHeartbeat();
+        lockPath = null;
+      } catch { /* Next write verifies lock ownership explicitly. */ }
+    }, intervalMs);
+    lockTimer.unref();
+  }
+
+  function stopLockHeartbeat() {
+    if (lockTimer) {
+      clearInterval(lockTimer);
+      lockTimer = null;
+    }
+  }
+
+  function writeBackupSnapshot(sourceDoc, tag) {
+    if (!resolvedBackupDir) return null;
+    const base = resolvedPath ? basename(resolvedPath, '.json') : 'gateway-state';
+    const stamp = new Date(nowMs()).toISOString().replaceAll(/[:.]/gu, '-');
+    const safeTag = String(tag || 'snapshot').replaceAll(/[^a-zA-Z0-9._-]/gu, '-');
+    const outPath = join(resolvedBackupDir, `${base}.${safeTag}-${stamp}-${randomBytes(3).toString('hex')}.json`);
+    writeFileFn(outPath, sourceDoc, 0o600);
+    return outPath;
+  }
+
+  function loadSnapshotFromDisk({ allowPersist }) {
+    const nowIso = currentIso();
+    if (!resolvedPath || !existsSync(resolvedPath)) {
+      doc = makeEmptyStore(nowIso, supportedVersion);
+      if (resolvedPath && allowPersist) writeFileFn(resolvedPath, doc, 0o600);
+      return;
+    }
+    assertNotSymlink(resolvedPath, 'state file');
+    const text = readFileSync(resolvedPath, 'utf8').replace(/^\uFEFF/u, '');
+    let parsed;
+    try {
+      parsed = JSON.parse(text);
+    } catch (err) {
+      throw new StateStoreError('corrupt-state', `Failed to parse Gateway state file ${resolvedPath}: ${err.message}`);
+    }
+    if (!isPlainObject(parsed)) {
+      throw new StateStoreError('corrupt-state', `Invalid JSON object in Gateway state file ${resolvedPath}`);
+    }
+
+    const rawVer = parsed.schemaVersion;
+    if (rawVer !== undefined && rawVer !== null && (!Number.isInteger(rawVer) || rawVer < 1)) {
+      throw new StateStoreError('corrupt-state', `Invalid schemaVersion (${String(rawVer)}) in ${resolvedPath}`);
+    }
+
+    const effectiveVer = rawVer ?? 0;
+    if (effectiveVer > supportedVersion) {
+      const affected = summarizeAffectedRecords(parsed);
+      const base = basename(resolvedPath, '.json');
+      const latestBackup = findLatestBackup(resolvedBackupDir, base);
+      const affectedDesc = Object.keys(affected.counts).length
+        ? Object.entries(affected.counts).map(([k, v]) => `${k}=${v}`).join(', ')
+        : 'no records';
+      const sampleDesc = affected.sampleIds.length ? ` [${affected.sampleIds.join(', ')}]` : '';
+      const backupHint = latestBackup
+        ? `Restore pre-migration backup: ${latestBackup}`
+        : `No backup found in ${resolvedBackupDir || dirname(resolvedPath)}`;
+      throw new StateStoreError(
+        'unsupported-schema-version',
+        `Refusing activation: Gateway state ${resolvedPath} uses schemaVersion ${effectiveVer} (this release supports <= ${supportedVersion}). Affected records: ${affectedDesc}${sampleDesc}. ${backupHint}`,
+        {
+          filePath: resolvedPath,
+          schemaVersion: effectiveVer,
+          supportedVersion,
+          affected,
+          backupPath: latestBackup,
+          backupDir: resolvedBackupDir,
+        },
+      );
+    }
+
+    let working = parsed;
+    if (effectiveVer < supportedVersion) {
+      if (!autoMigrate) {
+        throw new StateStoreError(
+          'migration-required',
+          `Gateway state ${resolvedPath} requires migration from v${effectiveVer} to v${supportedVersion} (autoMigrate=false)`,
+        );
+      }
+      if (!allowPersist) {
+        for (let v = effectiveVer; v < supportedVersion; v++) {
+          if (typeof migrations[v] === 'function') {
+            working = migrations[v](structuredClone(working));
+          }
+        }
+        doc = normalizeLoadedStore(working, nowIso, supportedVersion);
+        return;
+      }
+      const backupPath = writeBackupSnapshot(parsed, `pre-migrate-v${effectiveVer}-to-v${supportedVersion}`);
+      for (let v = effectiveVer; v < supportedVersion; v++) {
+        if (typeof migrations[v] === 'function') {
+          working = migrations[v](structuredClone(working));
+        }
+      }
+      doc = normalizeLoadedStore(working, nowIso, supportedVersion);
+      writeFileFn(resolvedPath, doc, 0o600);
+      lastMigration = { fromVersion: effectiveVer, toVersion: supportedVersion, backupPath };
+      return;
+    }
+
+    doc = normalizeLoadedStore(working, nowIso, supportedVersion);
+  }
+
+  function loadInitial() {
+    if (resolvedPath && !readOnly && !inStandby) {
+      lockPath = acquireExclusiveStoreLock(resolvedPath, lockOwnerId, { lockTtlMs, nowMs: lockNowMs });
+    }
+    try {
+      loadSnapshotFromDisk({ allowPersist: !readOnly && !inStandby });
+      if (lockPath) startLockHeartbeat();
+    } catch (err) {
+      stopLockHeartbeat();
+      releaseExclusiveStoreLock(resolvedPath, lockPath, lockOwnerId, lockTtlMs, lockNowMs);
+      lockPath = null;
+      throw err;
+    }
+  }
+
+  loadInitial();
+
+  function promoteToWriter() {
+    assertOpen();
+    if (readOnly) throw new StateStoreError('read-only', 'Cannot promote a read-only Gateway state store');
+    if (dirty) {
+      throw new StateStoreError('conflict', 'Cannot reacquire writer lock while unflushed dirty state exists');
+    }
+    if (!inStandby && lockPath) {
+      const holder = readLockFile(lockPath);
+      if (holder?.ownerId === lockOwnerId && !isLockExpired(holder, lockNowMs(), lockPath, lockTtlMs)) {
+        return { promoted: true, revision: doc.revision };
+      }
+    }
+    if (resolvedPath) {
+      lockPath = acquireExclusiveStoreLock(resolvedPath, lockOwnerId, { lockTtlMs, nowMs: lockNowMs });
+    }
+    try {
+      loadSnapshotFromDisk({ allowPersist: true });
+      inStandby = false;
+      if (lockPath) startLockHeartbeat();
+      return { promoted: true, revision: doc.revision };
+    } catch (err) {
+      stopLockHeartbeat();
+      releaseExclusiveStoreLock(resolvedPath, lockPath, lockOwnerId, lockTtlMs, lockNowMs);
+      lockPath = null;
+      throw err;
+    }
+  }
+
+  function assertOpen() {
+    if (closed) {
+      throw new StateStoreError('store-closed', 'Gateway state store is closed');
+    }
+  }
+
+  function assertWritable() {
+    assertOpen();
+    if (readOnly) {
+      throw new StateStoreError('read-only', 'Gateway state store was opened read-only');
+    }
+    if (inStandby) {
+      throw new StateStoreError('standby-writer', 'Gateway state store is in standby mode awaiting writer handover');
+    }
+    if (lockPath) {
+      const holder = readLockFile(lockPath);
+      if (!holder || holder.ownerId !== lockOwnerId || isLockExpired(holder, lockNowMs(), lockPath, lockTtlMs)) {
+        throw new StateStoreError(
+          'concurrent-writer',
+          `Gateway state writer lock is missing, expired, or owned by another writer (owner=${holder?.ownerId ?? 'none'})`,
+        );
+      }
+    }
+  }
+
+  function writePersistedStateFenced() {
+    if (!resolvedPath) return;
+    if (!lockPath) {
+      writeFileFn(resolvedPath, doc, 0o600);
+      return;
+    }
+    // Serialize the final ownership check + disk write under the reclaim mutex so an expired
+    // writer cannot overwrite a successor's committed snapshot during or after synchronous I/O.
+    const reclaimPath = `${resolvedPath}.lock.reclaim`;
+    if (!tryAcquireReclaimMutex(reclaimPath, lockOwnerId, lockTtlMs, lockNowMs)) {
+      throw new StateStoreError('concurrent-writer', `Gateway state ${resolvedPath} lock takeover is in progress`);
+    }
+    try {
+      const now = lockNowMs();
+      const holder = readLockFile(lockPath);
+      if (!holder || holder.ownerId !== lockOwnerId || isLockExpired(holder, now, lockPath, lockTtlMs)) {
+        throw new StateStoreError(
+          'concurrent-writer',
+          `Gateway state writer lock expired or was superseded before persistence (owner=${holder?.ownerId ?? 'none'})`,
+        );
+      }
+      writeFileFn(resolvedPath, doc, 0o600);
+      if (now - lastLockRefreshMs >= Math.max(250, Math.floor(lockTtlMs / 3))) {
+        try {
+          atomicWriteJsonSecure(lockPath, {
+            ownerId: lockOwnerId,
+            acquiredAt: holder.acquiredAt || new Date(now).toISOString(),
+            heartbeatAt: new Date(now).toISOString(),
+            expiresAtMs: now + lockTtlMs,
+          }, 0o600);
+          lastLockRefreshMs = now;
+        } catch { /* Next write verifies lock ownership explicitly. */ }
+      }
+    } finally {
+      releaseReclaimMutex(reclaimPath, lockOwnerId);
+    }
+  }
+
+  function commitMutation(rollback = null) {
+    try {
+      assertWritable();
+    } catch (err) {
+      if (typeof rollback === 'function') {
+        try { rollback(); } catch {}
+      }
+      throw err;
+    }
+    const prevRevision = doc.revision;
+    const prevUpdatedAt = doc.updatedAt;
+    doc.revision += 1;
+    doc.updatedAt = currentIso();
+    dirty = true;
+    if (resolvedPath && flushMode === 'sync') {
+      try {
+        writePersistedStateFenced();
+        dirty = false;
+      } catch (err) {
+        doc.revision = prevRevision;
+        doc.updatedAt = prevUpdatedAt;
+        dirty = false;
+        if (typeof rollback === 'function') {
+          try { rollback(); } catch {}
+        }
+        throw err;
+      }
+    }
+  }
+
+  // --- Summary & Lifecycle ---
+
+  function summary() {
+    assertOpen();
+    const now = nowMs();
+    let onlineMachines = 0;
+    for (const m of Object.values(doc.machines)) {
+      if (m.status === 'online') onlineMachines += 1;
+    }
+    let activeLeasedAssets = 0;
+    for (const a of Object.values(doc.assets)) {
+      if (isLeaseLive(a.lease, now)) activeLeasedAssets += 1;
+    }
+    let queuedTasks = 0;
+    let activeTasks = 0;
+    for (const t of Object.values(doc.tasks)) {
+      if (t.status === 'queued') queuedTasks += 1;
+      else if (t.status === 'claimed' || t.status === 'running' || t.status === 'waiting') activeTasks += 1;
+    }
+    let pendingHandoffs = 0;
+    for (const h of Object.values(doc.handoffs)) {
+      if (h.status === 'pending' || h.status === 'claimed') pendingHandoffs += 1;
+    }
+    return {
+      schemaVersion: doc.schemaVersion,
+      storeId: doc.storeId,
+      revision: doc.revision,
+      standby: inStandby,
+      updatedAt: doc.updatedAt,
+      counts: {
+        machines: Object.keys(doc.machines).length,
+        onlineMachines,
+        sessions: Object.keys(doc.sessions).length,
+        tasks: Object.keys(doc.tasks).length,
+        queuedTasks,
+        activeTasks,
+        handoffs: Object.keys(doc.handoffs).length,
+        pendingHandoffs,
+        assets: Object.keys(doc.assets).length,
+        activeLeasedAssets,
+      },
+      lastMigration: lastMigration ? structuredClone(lastMigration) : null,
+    };
+  }
+
+  function createBackup(reason = 'manual') {
+    assertOpen();
+    if (!resolvedBackupDir) {
+      throw new StateStoreError('invalid-input', 'Backup requires a persistent statePath or backupDir');
+    }
+    const backupPath = writeBackupSnapshot(doc, `backup-${reason}`);
+    return { backupPath, schemaVersion: doc.schemaVersion, revision: doc.revision, createdAt: currentIso() };
+  }
+
+  function flush() {
+    if (resolvedPath && dirty) {
+      assertWritable();
+      writePersistedStateFenced();
+      dirty = false;
+      return { flushed: true, revision: doc.revision };
+    }
+    return { flushed: false, revision: doc.revision };
+  }
+
+  function close() {
+    if (closed) return { closed: true, revision: doc.revision };
+    try {
+      flush();
+    } finally {
+      closed = true;
+      stopLockHeartbeat();
+      releaseExclusiveStoreLock(resolvedPath, lockPath, lockOwnerId, lockTtlMs, lockNowMs);
+      lockPath = null;
+    }
+    return { closed: true, revision: doc.revision };
+  }
+
+  // --- Machines (Fleet Presence & Capability Rosters) ---
+
+  function upsertMachine({
+    machineId,
+    principal = null,
+    status = 'online',
+    roles = undefined,
+    capabilities = undefined,
+    providers = undefined,
+    platform = undefined,
+    generation = undefined,
+    metadata = undefined,
+    expectedRevision = undefined,
+  }) {
+    assertWritable();
+    assertValidName(machineId, 'machineId');
+    assertValidEnum(status, MACHINE_STATUSES, 'machine status');
+    const existing = doc.machines[machineId] || null;
+    if (existing) checkExpectedRevision(existing, expectedRevision, `machines/${machineId}`);
+    else if (expectedRevision !== undefined && expectedRevision !== 0) {
+      checkExpectedRevision(null, expectedRevision, `machines/${machineId}`);
+    }
+
+    const nowIso = currentIso();
+    const patch = {
+      machineId,
+      status,
+      ...(principal !== null ? { principal: String(principal) } : {}),
+      ...(roles !== undefined ? { roles: normalizeStringList(roles) } : {}),
+      ...(capabilities !== undefined ? { capabilities: normalizeStringList(capabilities) } : {}),
+      ...(providers !== undefined ? { providers: Array.isArray(providers) ? structuredClone(providers) : [] } : {}),
+      ...(platform !== undefined ? { platform: isPlainObject(platform) ? structuredClone(platform) : null } : {}),
+      ...(generation !== undefined ? { generation: Number.isSafeInteger(generation) && generation >= 1 ? generation : 1 } : {}),
+      ...(metadata !== undefined ? { metadata: assertBoundedJson(metadata, 'metadata') } : {}),
+      lastSeenAt: nowIso,
+      updatedAt: nowIso,
+      revision: (existing?.revision ?? 0) + 1,
+    };
+
+    const base = existing || {
+      machineId,
+      principal: principal ? String(principal) : null,
+      status,
+      roles: [],
+      capabilities: [],
+      providers: [],
+      platform: null,
+      generation: 1,
+      metadata: {},
+      firstSeenAt: nowIso,
+      lastSeenAt: nowIso,
+      updatedAt: nowIso,
+      revision: 0,
+    };
+    const prevRecord = existing;
+    doc.machines[machineId] = deepMergePreservingUnknown(base, patch);
+    commitMutation(() => {
+      if (prevRecord) doc.machines[machineId] = prevRecord;
+      else delete doc.machines[machineId];
+    });
+    return structuredClone(doc.machines[machineId]);
+  }
+
+  function getMachine(machineId) {
+    assertOpen();
+    assertValidName(machineId, 'machineId');
+    return doc.machines[machineId] ? structuredClone(doc.machines[machineId]) : null;
+  }
+
+  function listMachines(filter = {}) {
+    assertOpen();
+    const out = [];
+    for (const m of Object.values(doc.machines)) {
+      if (filter.status && m.status !== filter.status) continue;
+      if (filter.principal && m.principal !== filter.principal) continue;
+      if (filter.capability && !(Array.isArray(m.capabilities) && m.capabilities.includes(filter.capability))) continue;
+      if (filter.service && !(Array.isArray(m.providers) && m.providers.some(p => p.service === filter.service))) continue;
+      out.push(structuredClone(m));
+    }
+    out.sort((a, b) => a.machineId.localeCompare(b.machineId));
+    return applyPagination(out, filter);
+  }
+
+  // --- Sessions (Active Agent Sessions) ---
+
+  function upsertSession({
+    sessionId,
+    machineId,
+    owner = null,
+    provider = 'bridge',
+    status = 'active',
+    title = undefined,
+    activity = undefined,
+    worktreeAssetId = undefined,
+    containerId = undefined,
+    generation = undefined,
+    metadata = undefined,
+    expectedRevision = undefined,
+  }) {
+    assertWritable();
+    assertValidId(sessionId, 'sessionId');
+    assertValidName(machineId, 'machineId');
+    assertValidEnum(status, SESSION_STATUSES, 'session status');
+    const existing = doc.sessions[sessionId] || null;
+    if (existing) checkExpectedRevision(existing, expectedRevision, `sessions/${sessionId}`);
+    else if (expectedRevision !== undefined && expectedRevision !== 0) {
+      checkExpectedRevision(null, expectedRevision, `sessions/${sessionId}`);
+    }
+
+    const nowIso = currentIso();
+    const patch = {
+      sessionId,
+      machineId,
+      provider: String(provider || existing?.provider || 'bridge'),
+      status,
+      ...(owner !== null ? { owner: String(owner) } : {}),
+      ...(title !== undefined ? { title: String(title) } : {}),
+      ...(activity !== undefined ? { activity: activity === null ? null : String(activity) } : {}),
+      ...(worktreeAssetId !== undefined ? { worktreeAssetId: worktreeAssetId === null ? null : assertValidId(worktreeAssetId, 'worktreeAssetId') } : {}),
+      ...(containerId !== undefined ? { containerId: containerId === null ? null : String(containerId) } : {}),
+      ...(generation !== undefined ? { generation: Number.isSafeInteger(generation) && generation >= 1 ? generation : 1 } : {}),
+      ...(metadata !== undefined ? { metadata: assertBoundedJson(metadata, 'metadata') } : {}),
+      lastHeartbeatAt: nowIso,
+      updatedAt: nowIso,
+      revision: (existing?.revision ?? 0) + 1,
+    };
+
+    const base = existing || {
+      sessionId,
+      machineId,
+      owner: owner ? String(owner) : null,
+      provider: String(provider || 'bridge'),
+      status,
+      title: '',
+      activity: null,
+      worktreeAssetId: null,
+      containerId: null,
+      generation: 1,
+      metadata: {},
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      lastHeartbeatAt: nowIso,
+      revision: 0,
+    };
+    const prevRecord = existing;
+    doc.sessions[sessionId] = deepMergePreservingUnknown(base, patch);
+    commitMutation(() => {
+      if (prevRecord) doc.sessions[sessionId] = prevRecord;
+      else delete doc.sessions[sessionId];
+    });
+    return structuredClone(doc.sessions[sessionId]);
+  }
+
+  function updateSessionStatus(sessionId, {
+    status,
+    activity = undefined,
+    title = undefined,
+    metadata = undefined,
+    expectedRevision = undefined,
+  }) {
+    assertWritable();
+    assertValidId(sessionId, 'sessionId');
+    assertValidEnum(status, SESSION_STATUSES, 'session status');
+    const existing = doc.sessions[sessionId];
+    if (!existing) throw new StateStoreError('not-found', `Session not found: ${sessionId}`);
+    checkExpectedRevision(existing, expectedRevision, `sessions/${sessionId}`);
+
+    const nowIso = currentIso();
+    const patch = {
+      status,
+      ...(activity !== undefined ? { activity: activity === null ? null : String(activity) } : {}),
+      ...(title !== undefined ? { title: String(title) } : {}),
+      ...(metadata !== undefined ? { metadata: assertBoundedJson(metadata, 'metadata') } : {}),
+      lastHeartbeatAt: nowIso,
+      updatedAt: nowIso,
+      revision: existing.revision + 1,
+    };
+    doc.sessions[sessionId] = deepMergePreservingUnknown(existing, patch);
+    commitMutation(() => { doc.sessions[sessionId] = existing; });
+    return structuredClone(doc.sessions[sessionId]);
+  }
+
+  function getSession(sessionId) {
+    assertOpen();
+    assertValidId(sessionId, 'sessionId');
+    return doc.sessions[sessionId] ? structuredClone(doc.sessions[sessionId]) : null;
+  }
+
+  function listSessions(filter = {}) {
+    assertOpen();
+    const out = [];
+    for (const s of Object.values(doc.sessions)) {
+      if (filter.machineId && s.machineId !== filter.machineId) continue;
+      if (filter.status && s.status !== filter.status) continue;
+      if (filter.owner && s.owner !== filter.owner) continue;
+      if (filter.provider && s.provider !== filter.provider) continue;
+      out.push(structuredClone(s));
+    }
+    out.sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
+    return applyPagination(out, filter);
+  }
+
+  const sharedHelpers = {
+    StateStoreError,
+    isPlainObject,
+    deepMergePreservingUnknown,
+    assertValidId,
+    assertValidEnum,
+    assertBoundedJson,
+    parseTtlSec,
+    normalizeStringList,
+    isLeaseLive,
+    checkExpectedRevision,
+    applyPagination,
+  };
+  const opsCtx = {
+    getDoc: () => doc,
+    assertOpen,
+    assertWritable,
+    commitMutation,
+    nowMs,
+    currentIso,
+    helpers: sharedHelpers,
+  };
+  const workOps = createWorkRoutingOps(opsCtx);
+  const assetOps = createAssetCatalogOps(opsCtx);
+
+  return {
+    get statePath() { return resolvedPath; },
+    get backupDir() { return resolvedBackupDir; },
+    get schemaVersion() { return doc.schemaVersion; },
+    get revision() { return doc.revision; },
+    get lastMigration() { return lastMigration ? structuredClone(lastMigration) : null; },
+    get closed() { return closed; },
+    get standby() { return inStandby; },
+    get readOnly() { return readOnly; },
+
+    summary,
+    createBackup,
+    promoteToWriter,
+    flush,
+    close,
+
+    upsertMachine,
+    getMachine,
+    listMachines,
+
+    upsertSession,
+    updateSessionStatus,
+    getSession,
+    listSessions,
+
+    ...workOps,
+    ...assetOps,
+  };
+}

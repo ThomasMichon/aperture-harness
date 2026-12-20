@@ -1,0 +1,498 @@
+import { StateStoreError, createNdjsonLineParser, deriveAssetId } from './state-store.mjs';
+
+export const GATEWAY_STATE_SERVICE = 'gateway-state';
+export const GATEWAY_STATE_PROTOCOL = 'gateway-state/1';
+export const MAX_STATE_MESSAGE_BYTES = 512 * 1024;
+export const MAX_STATE_REPLY_BYTES = 16 * 1024 * 1024;
+
+const READ_OPS = new Set([
+  'summary',
+  'machines.list',
+  'machines.get',
+  'sessions.list',
+  'sessions.get',
+  'tasks.list',
+  'tasks.get',
+  'handoffs.list',
+  'handoffs.get',
+  'assets.list',
+  'assets.get',
+]);
+
+const WRITE_OPS = new Set([
+  'machines.heartbeat',
+  'sessions.upsert',
+  'sessions.updateStatus',
+  'tasks.create',
+  'tasks.claim',
+  'tasks.renewLease',
+  'tasks.release',
+  'tasks.complete',
+  'tasks.fail',
+  'tasks.cancel',
+  'handoffs.create',
+  'handoffs.claim',
+  'handoffs.consume',
+  'handoffs.cancel',
+  'assets.upsert',
+  'assets.reconcile',
+  'assets.acquireLease',
+  'assets.renewLease',
+  'assets.releaseLease',
+  'backup.create',
+]);
+
+const ADMIN_ONLY_OPS = new Set(['backup.create']);
+
+function isPlainObject(v) {
+  return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+}
+
+export function isAdminActor(actor, policy = {}) {
+  const adminRoles = Array.isArray(policy.adminRoles) && policy.adminRoles.length
+    ? policy.adminRoles
+    : ['admin', 'gateway-admin'];
+  const roles = Array.isArray(actor?.roles) ? actor.roles : [];
+  return roles.some(r => adminRoles.includes(r));
+}
+
+export function authorizeStateRequest({ op, params = {}, actor, policy = {} }) {
+  if (typeof op !== 'string' || (!READ_OPS.has(op) && !WRITE_OPS.has(op))) {
+    throw new StateStoreError('unknown-op', `Unknown gateway-state operation: ${String(op)}`);
+  }
+  if (!actor || typeof actor.principal !== 'string' || !actor.principal) {
+    throw new StateStoreError('unauthorized', 'Authenticated principal is required for gateway-state');
+  }
+  if (Array.isArray(policy.allowedPrincipals) && policy.allowedPrincipals.length > 0) {
+    if (!policy.allowedPrincipals.includes(actor.principal)) {
+      throw new StateStoreError(
+        'forbidden',
+        `Principal "${actor.principal}" is not in gateway-state allowedPrincipals`,
+      );
+    }
+  }
+
+  const admin = isAdminActor(actor, policy);
+  if (READ_OPS.has(op)) return { admin };
+
+  if (ADMIN_ONLY_OPS.has(op) && !admin) {
+    throw new StateStoreError('forbidden', `Operation "${op}" requires an admin role`);
+  }
+
+  const roles = Array.isArray(actor.roles) ? actor.roles : [];
+  const readOnlyRoles = Array.isArray(policy.readOnlyRoles) && policy.readOnlyRoles.length
+    ? policy.readOnlyRoles
+    : ['state-reader', 'readonly'];
+
+  if (!admin && roles.some(r => readOnlyRoles.includes(r))) {
+    throw new StateStoreError('forbidden', `Read-only principal "${actor.principal}" cannot invoke write operation "${op}"`);
+  }
+  if (Array.isArray(policy.writeRoles) && policy.writeRoles.length > 0) {
+    if (!admin && !roles.some(r => policy.writeRoles.includes(r))) {
+      throw new StateStoreError('forbidden', `Principal "${actor.principal}" lacks a required gateway-state write role`);
+    }
+  }
+
+  if (params.force === true && !admin) {
+    throw new StateStoreError('forbidden', `Force override on "${op}" requires an admin role`);
+  }
+
+  return { admin };
+}
+
+function resolveTargetMachine(stateStore, requestedMachineId, actor, admin, policy = {}, fieldName = 'machineId') {
+  const target = requestedMachineId || actor.machineId;
+  if (!admin && target !== actor.machineId) {
+    throw new StateStoreError(
+      'forbidden',
+      `Refusing cross-machine write (${fieldName}="${target}") from authenticated machine "${actor.machineId}" (prevents forging another machine's state)`,
+    );
+  }
+  if (!admin) {
+    const configuredOwner = policy?.machineOwners && Object.hasOwn(policy.machineOwners, target)
+      ? policy.machineOwners[target]
+      : null;
+    if (configuredOwner) {
+      const owners = Array.isArray(configuredOwner) ? configuredOwner : [configuredOwner];
+      if (!owners.includes(actor.principal)) {
+        throw new StateStoreError('forbidden', `Principal "${actor.principal}" is not authorized for machine "${target}"`);
+      }
+    } else {
+      const existingMachine = target ? stateStore.getMachine(target) : null;
+      if (existingMachine?.principal && existingMachine.principal !== actor.principal) {
+        throw new StateStoreError(
+          'forbidden',
+          `Machine "${target}" is bound to principal "${existingMachine.principal}" (refusing impersonation by "${actor.principal}")`,
+        );
+      }
+    }
+  }
+  return target;
+}
+
+function resolvePrincipalField(requestedPrincipal, actor, admin) {
+  if (admin && typeof requestedPrincipal === 'string' && requestedPrincipal.trim()) {
+    return requestedPrincipal.trim();
+  }
+  return actor.principal;
+}
+
+export function dispatchStateRpc(stateStore, request, actor, policy = {}) {
+  try {
+    if (!isPlainObject(request)) {
+      throw new StateStoreError('invalid-input', 'Request must be a JSON object');
+    }
+    const { op } = request;
+    const params = request.params === undefined ? {} : request.params;
+    if (!isPlainObject(params)) {
+      throw new StateStoreError('invalid-input', 'Request params must be a JSON object');
+    }
+
+    const { admin } = authorizeStateRequest({ op, params, actor, policy });
+    let result;
+
+    switch (op) {
+      case 'summary':
+        result = stateStore.summary();
+        break;
+      case 'backup.create':
+        result = stateStore.createBackup(params.reason || 'rpc');
+        break;
+
+      case 'machines.list':
+        result = stateStore.listMachines(params.filter || params);
+        break;
+      case 'machines.get':
+        result = stateStore.getMachine(params.machineId);
+        break;
+      case 'machines.heartbeat': {
+        const machineId = resolveTargetMachine(stateStore, params.machineId, actor, admin, policy);
+        result = stateStore.upsertMachine({
+          machineId,
+          principal: resolvePrincipalField(params.principal, actor, admin),
+          status: params.status ?? 'online',
+          roles: params.roles,
+          capabilities: params.capabilities,
+          platform: params.platform,
+          generation: params.generation,
+          metadata: params.metadata,
+          expectedRevision: params.expectedRevision,
+        });
+        break;
+      }
+
+      case 'sessions.list':
+        result = stateStore.listSessions(params.filter || params);
+        break;
+      case 'sessions.get':
+        result = stateStore.getSession(params.sessionId);
+        break;
+      case 'sessions.upsert': {
+        const machineId = resolveTargetMachine(stateStore, params.machineId, actor, admin, policy);
+        const existing = typeof params.sessionId === 'string' ? stateStore.getSession(params.sessionId) : null;
+        if (existing && !admin && (existing.machineId !== actor.machineId || (existing.owner && existing.owner !== actor.principal))) {
+          throw new StateStoreError('forbidden', `Refusing overwrite of session "${params.sessionId}" owned by another machine/principal`);
+        }
+        result = stateStore.upsertSession({
+          ...params,
+          machineId,
+          owner: resolvePrincipalField(params.owner, actor, admin),
+        });
+        break;
+      }
+      case 'sessions.updateStatus': {
+        const existing = stateStore.getSession(params.sessionId);
+        if (existing && !admin && (existing.machineId !== actor.machineId || (existing.owner && existing.owner !== actor.principal))) {
+          throw new StateStoreError(
+            'forbidden',
+            `Refusing update to session "${params.sessionId}" owned by another machine/principal`,
+          );
+        }
+        result = stateStore.updateSessionStatus(params.sessionId, params);
+        break;
+      }
+
+      case 'tasks.list':
+        result = stateStore.listTasks(params.filter || params);
+        break;
+      case 'tasks.get':
+        result = stateStore.getTask(params.taskId);
+        break;
+      case 'tasks.create':
+        result = stateStore.createTask({
+          ...params,
+          createdBy: resolvePrincipalField(params.createdBy, actor, admin),
+        });
+        break;
+      case 'tasks.claim': {
+        const machineId = resolveTargetMachine(stateStore, params.machineId, actor, admin, policy);
+        result = stateStore.claimTask(params.taskId, {
+          owner: resolvePrincipalField(params.owner, actor, admin),
+          machineId,
+          sessionId: params.sessionId ?? null,
+          ttlSec: params.ttlSec,
+          claimKey: params.claimKey ?? null,
+          expectedRevision: params.expectedRevision,
+        });
+        break;
+      }
+      case 'tasks.renewLease': {
+        const existing = stateStore.getTask(params.taskId);
+        if (existing?.claim && !admin && (existing.claim.owner !== actor.principal || existing.claim.machineId !== actor.machineId)) {
+          throw new StateStoreError('forbidden', `Refusing lease renewal on task "${params.taskId}" held by another owner/machine`);
+        }
+        result = stateStore.renewTaskLease(params.taskId, params);
+        break;
+      }
+      case 'tasks.release': {
+        const existing = stateStore.getTask(params.taskId);
+        if (existing?.claim && !admin && (existing.claim.owner !== actor.principal || existing.claim.machineId !== actor.machineId)) {
+          throw new StateStoreError('forbidden', `Refusing lease release on task "${params.taskId}" held by another owner/machine`);
+        }
+        result = stateStore.releaseTask(params.taskId, {
+          leaseId: params.leaseId ?? null,
+          force: admin && Boolean(params.force),
+          reason: params.reason ?? null,
+        });
+        break;
+      }
+      case 'tasks.complete': {
+        const existing = stateStore.getTask(params.taskId);
+        if (existing?.claim && !admin && (existing.claim.owner !== actor.principal || existing.claim.machineId !== actor.machineId)) {
+          throw new StateStoreError('forbidden', `Refusing completion on task "${params.taskId}" held by another owner/machine`);
+        }
+        result = stateStore.completeTask(params.taskId, {
+          leaseId: params.leaseId ?? null,
+          force: admin && Boolean(params.force),
+          result: params.result ?? null,
+        });
+        break;
+      }
+      case 'tasks.fail': {
+        const existing = stateStore.getTask(params.taskId);
+        if (existing?.claim && !admin && (existing.claim.owner !== actor.principal || existing.claim.machineId !== actor.machineId)) {
+          throw new StateStoreError('forbidden', `Refusing failure transition on task "${params.taskId}" held by another owner/machine`);
+        }
+        result = stateStore.failTask(params.taskId, {
+          leaseId: params.leaseId ?? null,
+          force: admin && Boolean(params.force),
+          error: params.error ?? 'Task failed',
+        });
+        break;
+      }
+      case 'tasks.cancel': {
+        const existing = stateStore.getTask(params.taskId);
+        if (existing && !admin && existing.createdBy !== actor.principal && existing.claim?.owner !== actor.principal) {
+          throw new StateStoreError('forbidden', `Refusing cancel on task "${params.taskId}" created/held by another principal`);
+        }
+        result = stateStore.cancelTask(params.taskId, {
+          force: admin && Boolean(params.force),
+          error: params.reason ?? params.error ?? null,
+        });
+        break;
+      }
+
+      case 'handoffs.list':
+        result = stateStore.listHandoffs(params.filter || params);
+        break;
+      case 'handoffs.get':
+        result = stateStore.getHandoff(params.handoffId);
+        break;
+      case 'handoffs.create': {
+        const sourceMachineId = resolveTargetMachine(stateStore, params.sourceMachineId, actor, admin, policy, 'sourceMachineId');
+        result = stateStore.createHandoff({
+          ...params,
+          sourceMachineId,
+          createdBy: resolvePrincipalField(params.createdBy, actor, admin),
+        });
+        break;
+      }
+      case 'handoffs.claim': {
+        const machineId = resolveTargetMachine(stateStore, params.machineId, actor, admin, policy);
+        result = stateStore.claimHandoff(params.handoffId, {
+          principal: resolvePrincipalField(params.principal, actor, admin),
+          machineId,
+          sessionId: params.sessionId ?? null,
+        });
+        break;
+      }
+      case 'handoffs.consume': {
+        const machineId = resolveTargetMachine(stateStore, params.machineId, actor, admin, policy);
+        result = stateStore.consumeHandoff(params.handoffId, {
+          principal: resolvePrincipalField(params.principal, actor, admin),
+          machineId,
+          sessionId: params.sessionId ?? null,
+        });
+        break;
+      }
+      case 'handoffs.cancel': {
+        const existing = stateStore.getHandoff(params.handoffId);
+        if (existing && !admin && existing.createdBy !== actor.principal && existing.claimedBy?.principal !== actor.principal) {
+          throw new StateStoreError('forbidden', `Refusing cancel on handoff "${params.handoffId}" owned by another principal`);
+        }
+        result = stateStore.cancelHandoff(params.handoffId);
+        break;
+      }
+
+      case 'assets.list':
+        result = stateStore.listAssets(params.filter || params);
+        break;
+      case 'assets.get':
+        result = stateStore.getAsset(params.assetId);
+        break;
+      case 'assets.upsert': {
+        const machineId = resolveTargetMachine(stateStore, params.machineId, actor, admin, policy);
+        const existingById = typeof params.assetId === 'string' && params.assetId ? stateStore.getAsset(params.assetId) : null;
+        const existingByPath = typeof params.path === 'string' && params.path.trim()
+          ? stateStore.findAssetByPath(machineId, params.path)
+          : null;
+        for (const existing of [existingById, existingByPath]) {
+          if (existing && !admin && (existing.machineId !== actor.machineId || (existing.owner && existing.owner !== actor.principal))) {
+            throw new StateStoreError('forbidden', `Refusing overwrite of asset "${existing.assetId}" owned by another machine/principal`);
+          }
+        }
+        result = stateStore.upsertAsset({
+          ...params,
+          machineId,
+          owner: params.owner === undefined ? undefined : resolvePrincipalField(params.owner, actor, admin),
+          defaultOwner: actor.principal,
+        });
+        break;
+      }
+      case 'assets.reconcile': {
+        const machineId = resolveTargetMachine(stateStore, params.machineId, actor, admin, policy);
+        if (!Array.isArray(params.observed)) {
+          throw new StateStoreError('invalid-input', 'observed must be an array');
+        }
+        const sanitizedObserved = params.observed.map(item => {
+          if (!isPlainObject(item)) return item;
+          if (!admin) {
+            const existingById = typeof item.assetId === 'string' && item.assetId ? stateStore.getAsset(item.assetId) : null;
+            const existingByPath = typeof item.path === 'string' && item.path.trim()
+              ? stateStore.findAssetByPath(machineId, item.path)
+              : null;
+            for (const existing of [existingById, existingByPath]) {
+              if (existing && (existing.machineId !== actor.machineId || (existing.owner && existing.owner !== actor.principal))) {
+                throw new StateStoreError('forbidden', `Refusing reconcile overwrite of asset "${existing.assetId}" owned by another machine/principal`);
+              }
+            }
+          }
+          if (!admin && item.owner !== undefined) {
+            const copy = { ...item };
+            delete copy.owner;
+            return copy;
+          }
+          return item;
+        });
+        result = stateStore.reconcileAssets({
+          machineId,
+          observed: sanitizedObserved,
+          scopeKind: params.scopeKind ?? null,
+          rootPath: params.rootPath ?? null,
+          defaultOwner: resolvePrincipalField(params.defaultOwner, actor, admin),
+          ownerFilter: admin ? null : actor.principal,
+        });
+        break;
+      }
+      case 'assets.acquireLease':
+        result = stateStore.acquireAssetLease(params.assetId, {
+          holder: resolvePrincipalField(params.holder, actor, admin),
+          sessionId: params.sessionId ?? null,
+          purpose: params.purpose,
+          ttlSec: params.ttlSec,
+          expectedRevision: params.expectedRevision,
+        });
+        break;
+      case 'assets.renewLease': {
+        const existing = stateStore.getAsset(params.assetId);
+        if (existing?.lease && !admin && existing.lease.holder !== actor.principal) {
+          throw new StateStoreError('forbidden', `Refusing lease renewal on asset "${params.assetId}" held by another principal`);
+        }
+        result = stateStore.renewAssetLease(params.assetId, params);
+        break;
+      }
+      case 'assets.releaseLease': {
+        const existing = stateStore.getAsset(params.assetId);
+        if (existing?.lease && !admin && existing.lease.holder !== actor.principal) {
+          throw new StateStoreError('forbidden', `Refusing lease release on asset "${params.assetId}" held by another principal`);
+        }
+        result = stateStore.releaseAssetLease(params.assetId, {
+          leaseId: params.leaseId ?? null,
+          force: admin && Boolean(params.force),
+        });
+        break;
+      }
+
+      default:
+        throw new StateStoreError('unknown-op', `Unknown gateway-state operation: ${op}`);
+    }
+
+    return { ok: true, result };
+  } catch (err) {
+    if (err instanceof StateStoreError) {
+      return {
+        ok: false,
+        code: err.code,
+        message: err.message,
+        ...(err.detail !== undefined ? { detail: err.detail } : {}),
+      };
+    }
+    return {
+      ok: false,
+      code: 'internal-error',
+      message: err?.message || String(err),
+    };
+  }
+}
+
+/**
+ * Attaches an NDJSON RPC stream session to an in-Hub virtual `gateway-state` stream.
+ */
+export function createGatewayStateStreamSession({ stateStore, actor, policy = {}, sendData, closeStream }) {
+  let closed = false;
+  const parser = createNdjsonLineParser({
+    maxLineBytes: MAX_STATE_MESSAGE_BYTES,
+    onOversized() {
+      if (closed) return;
+      closed = true;
+      sendData(Buffer.from(`${JSON.stringify({ id: null, ok: false, code: 'message-too-large', message: `Message exceeds ${MAX_STATE_MESSAGE_BYTES} bytes` })}\n`, 'utf8'));
+      closeStream(1009, 'message-too-large');
+    },
+    onLine(lineBuf) {
+      if (closed) return;
+      const line = lineBuf.toString('utf8').trim();
+      if (!line) return;
+      let req;
+      try {
+        req = JSON.parse(line);
+      } catch (err) {
+        sendData(Buffer.from(`${JSON.stringify({ id: null, ok: false, code: 'bad-json', message: err.message })}\n`, 'utf8'));
+        return;
+      }
+      const reply = dispatchStateRpc(stateStore, req, actor, policy);
+      const payload = { id: req?.id ?? null, ...reply };
+      const encoded = Buffer.from(`${JSON.stringify(payload)}\n`, 'utf8');
+      if (encoded.length > MAX_STATE_REPLY_BYTES) {
+        const tooLarge = {
+          id: req?.id ?? null,
+          ok: false,
+          code: 'reply-too-large',
+          message: `Reply exceeds ${MAX_STATE_REPLY_BYTES} bytes; use filter or limit/offset pagination`,
+        };
+        sendData(Buffer.from(`${JSON.stringify(tooLarge)}\n`, 'utf8'));
+        return;
+      }
+      sendData(encoded);
+    },
+  });
+
+  return {
+    onData(chunk) {
+      if (!closed) parser.push(chunk);
+    },
+    onClose() {
+      closed = true;
+      parser.halt();
+    },
+  };
+}
