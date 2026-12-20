@@ -521,6 +521,7 @@ export function createGatewayHub({
             role: providerReg.role,
             registrationId: providerReg.registrationId,
             consumerPrincipal: conn.principal,
+            consumerRoles: Array.isArray(conn.roles) ? conn.roles : [],
             consumerMachineId: conn.machineId,
             grant: msg.grant ?? null,
             metadata: msg.metadata ?? {},

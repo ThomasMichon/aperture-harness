@@ -72,6 +72,8 @@ export function createStdioNdjsonBackend(spec, { sessionId, metadata = {}, maxOu
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
   });
+  // Guard against async EPIPE/EOF if the worker exits before draining stdin.
+  child.stdin.on('error', () => {});
 
   let closed = false;
   let stderrTail = '';
@@ -224,6 +226,8 @@ export function createCommandBackend(spec, { sessionId, maxOutputChars = DEFAULT
           stdio: ['pipe', 'pipe', 'pipe'],
           windowsHide: true,
         });
+        // Guard against async EPIPE/EOF if the command exits before draining stdin.
+        child.stdin.on('error', () => {});
         let settled = false;
         let outText = '';
         let outTruncated = false;

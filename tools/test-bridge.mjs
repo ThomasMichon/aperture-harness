@@ -174,6 +174,16 @@ describe('bridge satellite: config contracts & stateless rootless OCI container 
       rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  test('Containerfile separates ENTRYPOINT from CMD so buildBridgeContainerSpec args never duplicate --config', async () => {
+    const cf = readFileSync(join(REPO_ROOT, 'modules', 'bridge', 'Containerfile'), 'utf8');
+    assert.match(cf, /^ENTRYPOINT \["node", "\/app\/modules\/bridge\/cli\.mjs"\]$/mu);
+    assert.match(cf, /^CMD \["serve", "--config", "\/etc\/aperture-bridge\/bridge\.json"\]$/mu);
+    await assert.rejects(
+      () => bridgeCliMain(['serve', '--config', '/a.json', '--config', '/b.json']),
+      /Duplicate --config/,
+    );
+  });
 });
 
 describe('bridge satellite: end-to-end sessions, peer messaging/asks, dispatch, handoffs, and drain over Gateway', () => {
@@ -667,6 +677,154 @@ describe('bridge satellite: end-to-end sessions, peer messaging/asks, dispatch, 
       await bridgeConn.close();
     }
   });
+
+  test('security & concurrency regressions: session hijack, dispatch injection, handoff theft, ask replay, turn TOCTOU, adminRoles, and >128 KiB output bounds', async () => {
+    const slowMock = createMockBackendFactory({ delayMs: 40 });
+    const hugeFactory = async ({ sessionId }) => ({
+      kind: 'custom',
+      closed: false,
+      async send() {
+        return { output: 'X'.repeat(145 * 1024), truncated: false, metadata: { sid: sessionId } };
+      },
+      async cancel() {},
+      async close() {},
+    });
+    const connA = await connectAs('ws-sec-a', 'tok-bridge-a');
+    const connB = await connectAs('ws-sec-b', 'tok-bridge-b');
+    const satA = createBridgeSatellite({
+      machineId: 'ws-sec-a',
+      connector: connA,
+      backendFactories: { slow: slowMock.factory, huge: hugeFactory },
+      defaultBackend: 'slow',
+      policy: { trustedPeerPrincipals: ['bridge-a', 'bridge-b'] },
+    });
+    const satB = createBridgeSatellite({
+      machineId: 'ws-sec-b',
+      connector: connB,
+      backendFactories: { slow: slowMock.factory },
+      defaultBackend: 'slow',
+      policy: { trustedPeerPrincipals: ['bridge-a', 'bridge-b'] },
+    });
+    await satA.start();
+    await satB.start();
+
+    const aliceConn = await connectAs('sec-alice', 'tok-alice');
+    const bobConn = await connectAs('sec-bob', 'tok-bob');
+    const eveConn = await connectAs('sec-eve', 'tok-eve');
+    const adminConn = await connectAs('sec-admin', 'tok-admin');
+
+    const aliceA = createBridgeClient({ connector: aliceConn, machineId: 'ws-sec-a' });
+    const aliceB = createBridgeClient({ connector: aliceConn, machineId: 'ws-sec-b' });
+    const bobA = createBridgeClient({ connector: bobConn, machineId: 'ws-sec-a' });
+    const eveA = createBridgeClient({ connector: eveConn, machineId: 'ws-sec-a' });
+    const eveB = createBridgeClient({ connector: eveConn, machineId: 'ws-sec-b' });
+    const adminA = createBridgeClient({ connector: adminConn, machineId: 'ws-sec-a' });
+    const eveState = createGatewayStateClient({ connector: eveConn });
+    const adminState = createGatewayStateClient({ connector: adminConn });
+
+    try {
+      await aliceA.createSession({ sessionId: 'alice-priv', title: 'Private on A', allowPeerPrincipals: ['bob'] });
+      await aliceB.createSession({ sessionId: 'alice-on-b', title: 'Private on B' });
+
+      // 1. Live Gateway forwards consumerRoles -> role-based ops-admin can inspect Alice's session.
+      const adminView = await adminA.getSession('alice-priv');
+      assert.equal(adminView.sessionId, 'alice-priv');
+
+      // 2. Cross-principal session hijack via sessions.create on another machine MUST fail with conflict.
+      await assert.rejects(
+        () => eveA.createSession({ sessionId: 'alice-on-b', allowPeerPrincipals: ['alice'] }),
+        err => err instanceof BridgeClientError && err.code === 'conflict',
+      );
+      assert.equal(stateStore.getSession('alice-on-b').owner, 'alice');
+      assert.equal(stateStore.getSession('alice-on-b').machineId, 'ws-sec-b');
+
+      // 3. Concurrent turns on same session: synchronous slot reservation rejects second with session-busy.
+      const [r1, r2] = await Promise.allSettled([
+        aliceA.send('alice-priv', 'turn-one'),
+        aliceA.send('alice-priv', 'turn-two'),
+      ]);
+      const fulfilled = [r1, r2].filter(r => r.status === 'fulfilled');
+      const rejected = [r1, r2].filter(r => r.status === 'rejected');
+      assert.equal(fulfilled.length, 1);
+      assert.equal(rejected.length, 1);
+      assert.equal(rejected[0].reason.code, 'session-busy');
+
+      // 4. Unauthorized non-admin dispatch.pollOnce MUST be refused.
+      await assert.rejects(
+        () => eveA.pollDispatch(),
+        err => err instanceof BridgeClientError && err.code === 'forbidden',
+      );
+
+      // 5. Cross-principal session injection via queued task payload.sessionId MUST fail with forbidden.
+      const injectTask = await eveState.createTask({
+        title: 'Inject into Alice',
+        targetMachineId: 'ws-sec-a',
+        payload: { sessionId: 'alice-priv', prompt: 'STEAL_SECRET' },
+      });
+      await adminA.pollDispatch();
+      const storedInject = stateStore.getTask(injectTask.taskId);
+      assert.equal(storedInject.status, 'failed');
+      assert.match(storedInject.error, /not authorized/i);
+
+      // 6. Cross-principal idempotencyKey replay on messages.ask MUST NOT leak Bob's reply to Eve.
+      const bobAsk = await bobA.ask({
+        targetSessionId: 'alice-priv',
+        question: 'bob-private-q',
+        idempotencyKey: 'shared-key-42',
+      });
+      assert.equal(bobAsk.askTask.status, 'completed');
+      await assert.rejects(
+        () => eveA.ask({
+          targetSessionId: 'alice-priv',
+          question: 'eve-probe',
+          idempotencyKey: 'shared-key-42',
+        }),
+        err => err instanceof BridgeClientError && err.code === 'forbidden',
+      );
+
+      // 7. Cross-principal handoff baton theft MUST be refused; owner can still resume it.
+      const baton = await aliceA.createHandoff({
+        sourceSessionId: 'alice-priv',
+        targetMachineId: 'ws-sec-b',
+        summary: 'Confidential summary',
+      });
+      await assert.rejects(
+        () => eveB.resumeHandoff(baton.handoffId),
+        err => err instanceof BridgeClientError && err.code === 'forbidden',
+      );
+      assert.equal(stateStore.getHandoff(baton.handoffId).status, 'pending');
+      const resumed = await aliceB.resumeHandoff(baton.handoffId, { sessionId: 'alice-resumed-b' });
+      assert.equal(resumed.handoff.status, 'consumed');
+
+      // 8. >128 KiB backend output on dispatched task & handoff transcriptTail is bounded safely inside Gateway's 128 KiB cap.
+      const hugeTask = await adminState.createTask({
+        title: 'Huge output task',
+        targetMachineId: 'ws-sec-a',
+        payload: { backend: 'huge', prompt: 'emit-145kb' },
+      });
+      await adminA.pollDispatch();
+      const storedHuge = stateStore.getTask(hugeTask.taskId);
+      assert.equal(storedHuge.status, 'completed');
+      assert.equal(storedHuge.result.truncated, true);
+      assert.ok(Buffer.byteLength(JSON.stringify(storedHuge.result), 'utf8') <= 128 * 1024);
+
+      await aliceA.createSession({ sessionId: 'alice-huge', backend: 'huge', title: 'Huge transcript' });
+      await aliceA.send('alice-huge', 'produce-huge-tail');
+      const hugeBaton = await aliceA.createHandoff({
+        sourceSessionId: 'alice-huge',
+        summary: 'Huge session handoff',
+      });
+      assert.equal(hugeBaton.status, 'pending');
+      assert.ok(Buffer.byteLength(JSON.stringify(hugeBaton.payload), 'utf8') <= 128 * 1024);
+    } finally {
+      aliceA.close(); aliceB.close(); bobA.close(); eveA.close(); eveB.close(); adminA.close();
+      eveState.close(); adminState.close();
+      await satA.drain({ graceMs: 500 });
+      await satB.drain({ graceMs: 500 });
+      await aliceConn.close(); await bobConn.close(); await eveConn.close(); await adminConn.close();
+      await connA.close(); await connB.close();
+    }
+  });
 });
 
 describe('bridge backends: real subprocess adapters & credential-free environment', () => {
@@ -755,6 +913,31 @@ describe('bridge backends: real subprocess adapters & credential-free environmen
       }
     } finally {
       if (prevSecret === undefined) delete process.env.APERTURE_TEST_SECRET_TOKEN; else process.env.APERTURE_TEST_SECRET_TOKEN = prevSecret;
+    }
+  });
+
+  test('[os-boundary] early-exiting backend subprocess with large stdin prompt never crashes parent via unhandled EPIPE/EOF', async () => {
+    const bigPrompt = 'Z'.repeat(256 * 1024);
+    const cmdEarly = createCommandBackend({
+      kind: 'command',
+      command: process.execPath,
+      args: ['-e', 'process.exit(1)'],
+    }, { sessionId: 'sess-early-cmd' });
+    try {
+      await assert.rejects(() => cmdEarly.send({ prompt: bigPrompt, timeoutMs: 4000 }), /exited/);
+    } finally {
+      await cmdEarly.close();
+    }
+
+    const ndjsonEarly = createStdioNdjsonBackend({
+      kind: 'stdio-ndjson',
+      command: process.execPath,
+      args: ['-e', 'process.exit(0)'],
+    }, { sessionId: 'sess-early-ndjson' });
+    try {
+      await assert.rejects(() => ndjsonEarly.send({ prompt: bigPrompt, timeoutMs: 4000 }), /exited|closed|write/);
+    } finally {
+      await ndjsonEarly.close();
     }
   });
 });

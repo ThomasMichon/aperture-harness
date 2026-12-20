@@ -40,6 +40,64 @@ function extractPrincipalName(raw) {
   return null;
 }
 
+const GATEWAY_SAFE_PAYLOAD_BYTES = 112 * 1024; // Comfortably inside Gateway state-store's 128 KiB MAX_PAYLOAD_BYTES.
+
+function fitTextToUtf8Bytes(text, maxBytes) {
+  const s = String(text ?? '');
+  const buf = Buffer.from(s, 'utf8');
+  if (buf.length <= maxBytes) return { text: s, truncated: false };
+  if (maxBytes <= 0) return { text: '', truncated: true };
+  let end = maxBytes;
+  // Avoid slicing in the middle of a multi-byte UTF-8 sequence.
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) end -= 1;
+  return { text: buf.subarray(0, end).toString('utf8'), truncated: true };
+}
+
+function boundGatewayTaskResult(resultObj, maxBytes = GATEWAY_SAFE_PAYLOAD_BYTES) {
+  const copy = { ...resultObj };
+  if (Buffer.byteLength(JSON.stringify(copy), 'utf8') <= maxBytes) return copy;
+  const overhead = Buffer.byteLength(JSON.stringify({ ...copy, output: '', truncated: true, metadata: {} }), 'utf8');
+  const budgetForOutput = Math.max(0, maxBytes - overhead - 256);
+  const fitted = fitTextToUtf8Bytes(copy.output || '', budgetForOutput);
+  copy.output = fitted.text;
+  copy.truncated = true;
+  if (Buffer.byteLength(JSON.stringify(copy), 'utf8') > maxBytes) {
+    copy.metadata = {};
+  }
+  return copy;
+}
+
+function boundHandoffPayload(payload, maxBytes = GATEWAY_SAFE_PAYLOAD_BYTES) {
+  const copy = structuredClone(payload);
+  if (Buffer.byteLength(JSON.stringify(copy), 'utf8') <= maxBytes) return copy;
+  if (Array.isArray(copy.transcriptTail)) {
+    // First bound individual transcript event texts, then drop oldest events until within budget.
+    copy.transcriptTail = copy.transcriptTail.map(ev => {
+      if (!ev || typeof ev !== 'object') return ev;
+      if (typeof ev.text === 'string' && Buffer.byteLength(ev.text, 'utf8') > 4096) {
+        const fitted = fitTextToUtf8Bytes(ev.text, 4096);
+        return { ...ev, text: fitted.text, truncated: true };
+      }
+      return ev;
+    });
+    while (copy.transcriptTail.length > 0 && Buffer.byteLength(JSON.stringify(copy), 'utf8') > maxBytes) {
+      copy.transcriptTail.shift();
+      copy.transcriptTailTruncated = true;
+    }
+  }
+  if (Buffer.byteLength(JSON.stringify(copy), 'utf8') > maxBytes && typeof copy.summary === 'string') {
+    const fitted = fitTextToUtf8Bytes(copy.summary, Math.floor(maxBytes / 3));
+    copy.summary = fitted.text;
+    copy.truncated = true;
+  }
+  if (Buffer.byteLength(JSON.stringify(copy), 'utf8') > maxBytes && typeof copy.nextSteps === 'string') {
+    const fitted = fitTextToUtf8Bytes(copy.nextSteps, Math.floor(maxBytes / 3));
+    copy.nextSteps = fitted.text;
+    copy.truncated = true;
+  }
+  return copy;
+}
+
 function normalizeCaps(list) {
   if (!Array.isArray(list)) return [];
   const out = [];
@@ -124,8 +182,16 @@ export function createBridgeSatellite({
 
   const hostedSessions = new Map(); // sessionId -> ephemeral session entry
   const activeTurns = new Set(); // Promise<void> for graceful drain
+  const inflightOps = new Set(); // Promise<void> barrier for create/resume/dispatch lifecycle ops
   const activeTaskLeases = new Map(); // taskId -> { leaseId, sessionId, renewTimer, released }
   const openRpcStreams = new Set(); // active inbound Gateway stream handles
+
+  function trackInflight(promise) {
+    const settled = promise.then(() => {}, () => {});
+    inflightOps.add(settled);
+    settled.finally(() => inflightOps.delete(settled));
+    return promise;
+  }
 
   function reportError(err, ctx) {
     if (typeof onError === 'function') {
@@ -200,86 +266,106 @@ export function createBridgeSatellite({
   }
 
   async function createHostedSession(params, actor) {
-    if (draining || closed) {
-      throw new BridgeError('satellite-draining', `Bridge satellite on "${machineId}" (gen ${generation}) is draining; route new sessions to the active generation`);
-    }
-    if (hostedSessions.size >= maxSessions) {
-      throw new BridgeError('capacity-exceeded', `Bridge satellite reached maxSessions limit (${maxSessions})`);
-    }
-    const backendName = registry.defaultName(params.backend || defaultBackend);
-    if (!backendName) {
-      throw new BridgeError('no-backend', 'No Bridge session backend is configured on this satellite');
-    }
-    const sessionId = params.sessionId
-      ? assertValidBridgeId(params.sessionId, 'sessionId')
-      : `sess-${randomUUID().slice(0, 12)}`;
-    if (hostedSessions.has(sessionId)) {
-      throw new BridgeError('conflict', `Session "${sessionId}" is already hosted on this satellite`);
-    }
+    return trackInflight((async () => {
+      if (draining || closed) {
+        throw new BridgeError('satellite-draining', `Bridge satellite on "${machineId}" (gen ${generation}) is draining; route new sessions to the active generation`);
+      }
+      if (hostedSessions.size >= maxSessions) {
+        throw new BridgeError('capacity-exceeded', `Bridge satellite reached maxSessions limit (${maxSessions})`);
+      }
+      const backendName = registry.defaultName(params.backend || defaultBackend);
+      if (!backendName) {
+        throw new BridgeError('no-backend', 'No Bridge session backend is configured on this satellite');
+      }
+      const sessionId = params.sessionId
+        ? assertValidBridgeId(params.sessionId, 'sessionId')
+        : `sess-${randomUUID().slice(0, 12)}`;
+      if (hostedSessions.has(sessionId)) {
+        throw new BridgeError('conflict', `Session "${sessionId}" is already hosted on this satellite`);
+      }
 
-    const title = typeof params.title === 'string' ? params.title.trim() : '';
-    const worktreeAssetId = params.worktreeAssetId ? assertValidBridgeId(params.worktreeAssetId, 'worktreeAssetId') : null;
-    const allowPeerPrincipals = Array.isArray(params.allowPeerPrincipals)
-      ? params.allowPeerPrincipals.map(String).filter(Boolean)
-      : [];
-    const userMetadata = isPlainObject(params.metadata) ? structuredClone(params.metadata) : {};
-    const metaForGateway = {
-      ...userMetadata,
-      backend: backendName,
-      callerPrincipal: actor.principal,
-      ...(allowPeerPrincipals.length ? { allowPeerPrincipals } : {}),
-    };
+      const title = typeof params.title === 'string' ? params.title.trim() : '';
+      const worktreeAssetId = params.worktreeAssetId ? assertValidBridgeId(params.worktreeAssetId, 'worktreeAssetId') : null;
+      const allowPeerPrincipals = Array.isArray(params.allowPeerPrincipals)
+        ? params.allowPeerPrincipals.map(String).filter(Boolean)
+        : [];
+      const userMetadata = isPlainObject(params.metadata) ? structuredClone(params.metadata) : {};
+      const metaForGateway = {
+        ...userMetadata,
+        backend: backendName,
+        callerPrincipal: actor.principal,
+        ...(allowPeerPrincipals.length ? { allowPeerPrincipals } : {}),
+      };
 
-    const backend = await registry.create(backendName, {
-      sessionId,
-      machineId,
-      title,
-      worktreeAssetId,
-      metadata: metaForGateway,
-      maxOutputChars,
-    });
-
-    let gwRecord;
-    try {
-      gwRecord = await gwState.upsertSession({
+      const backend = await registry.create(backendName, {
         sessionId,
         machineId,
-        owner: actor.principal,
-        provider: BRIDGE_SERVICE,
-        status: 'idle',
+        title,
+        worktreeAssetId,
+        metadata: metaForGateway,
+        maxOutputChars,
+      });
+
+      if (draining || closed) {
+        try { await backend.close(); } catch {}
+        throw new BridgeError('satellite-draining', `Bridge satellite on "${machineId}" began draining during session creation`);
+      }
+
+      let gwRecord;
+      try {
+        // expectedRevision: 0 atomically prevents overwriting an existing session owned by another principal or machine!
+        gwRecord = await gwState.upsertSession({
+          sessionId,
+          machineId,
+          owner: actor.principal,
+          provider: BRIDGE_SERVICE,
+          status: 'idle',
+          title,
+          activity: null,
+          worktreeAssetId,
+          containerId,
+          generation,
+          metadata: metaForGateway,
+          expectedRevision: 0,
+        });
+      } catch (err) {
+        try { await backend.close(); } catch {}
+        if (err?.code === 'conflict') {
+          throw new BridgeError('conflict', `Session "${sessionId}" already exists in Gateway state`);
+        }
+        throw err;
+      }
+
+      if (draining || closed) {
+        try { await backend.close(); } catch {}
+        try {
+          await gwState.updateSessionStatus(sessionId, { status: 'suspended', activity: 'satellite-drained' });
+        } catch {}
+        throw new BridgeError('satellite-draining', `Bridge satellite on "${machineId}" began draining during session registration`);
+      }
+
+      const nowIso = currentIso();
+      const entry = {
+        sessionId,
+        backendName,
+        backend,
+        owner: gwRecord.owner || actor.principal,
+        callerPrincipal: actor.principal,
+        allowPeerPrincipals,
         title,
         activity: null,
         worktreeAssetId,
-        containerId,
-        generation,
+        status: 'idle',
+        activeTurn: null,
+        transcript: [],
+        nextSeq: 1,
+        createdAt: gwRecord.createdAt || nowIso,
+        updatedAt: gwRecord.updatedAt || nowIso,
         metadata: metaForGateway,
-      });
-    } catch (err) {
-      try { await backend.close(); } catch {}
-      throw err;
-    }
-
-    const nowIso = currentIso();
-    const entry = {
-      sessionId,
-      backendName,
-      backend,
-      owner: gwRecord.owner || actor.principal,
-      callerPrincipal: actor.principal,
-      allowPeerPrincipals,
-      title,
-      activity: null,
-      worktreeAssetId,
-      status: 'idle',
-      activeTurn: null,
-      transcript: [],
-      nextSeq: 1,
-      createdAt: gwRecord.createdAt || nowIso,
-      updatedAt: gwRecord.updatedAt || nowIso,
-      metadata: metaForGateway,
-    };
-    hostedSessions.set(sessionId, entry);
-    return { ...gwRecord, ...summarizeLocalSession(entry) };
+      };
+      hostedSessions.set(sessionId, entry);
+      return { ...gwRecord, ...summarizeLocalSession(entry) };
+    })());
   }
 
   async function executeTurn(entry, { prompt, metadata = {}, activity = 'running-turn', timeoutMs = undefined, wait = true, kind = 'user' }) {
@@ -301,6 +387,10 @@ export function createBridgeSatellite({
       maxTurnTimeoutMs,
     );
 
+    // Synchronously reserve the turn slot BEFORE any await to prevent concurrent TOCTOU overlap.
+    const turnSlot = { turnId, promise: null, startedAt: currentIso() };
+    entry.activeTurn = turnSlot;
+
     const userEvent = appendTranscript(entry, {
       turnId,
       role: kind === 'peer-message' ? 'peer' : 'user',
@@ -312,17 +402,21 @@ export function createBridgeSatellite({
     entry.activity = String(activity || 'running-turn');
     entry.updatedAt = currentIso();
 
-    try {
-      await gwState.updateSessionStatus(entry.sessionId, {
-        status: 'active',
-        activity: entry.activity,
-      });
-    } catch (err) {
-      reportError(err, { op: 'sessions.updateStatus', sessionId: entry.sessionId, status: 'active' });
-    }
-
     const turnPromise = (async () => {
       try {
+        try {
+          await gwState.updateSessionStatus(entry.sessionId, {
+            status: 'active',
+            activity: entry.activity,
+          });
+        } catch (err) {
+          reportError(err, { op: 'sessions.updateStatus', sessionId: entry.sessionId, status: 'active' });
+        }
+
+        if (draining || closed || !hostedSessions.has(entry.sessionId)) {
+          throw new BridgeError('satellite-draining', `Session "${entry.sessionId}" was drained or stopped before turn execution`);
+        }
+
         const res = await entry.backend.send({
           turnId,
           prompt,
@@ -379,17 +473,16 @@ export function createBridgeSatellite({
         }
         throw err;
       } finally {
-        if (entry.activeTurn?.turnId === turnId) {
+        if (entry.activeTurn === turnSlot) {
           entry.activeTurn = null;
         }
       }
     })();
 
+    turnSlot.promise = turnPromise;
     const settledTracker = turnPromise.then(() => {}, () => {});
     activeTurns.add(settledTracker);
     settledTracker.finally(() => activeTurns.delete(settledTracker));
-
-    entry.activeTurn = { turnId, promise: turnPromise, startedAt: currentIso() };
 
     if (!wait) {
       return {
@@ -512,9 +605,14 @@ export function createBridgeSatellite({
       ? params.title.trim()
       : `Ask ${targetSessionId}: ${question.slice(0, 80)}`;
 
+    const scopedIdempotencyKey = params.idempotencyKey
+      ? `${actor.principal}:${String(params.idempotencyKey)}`
+      : null;
+
     const askTask = await gwState.createTask({
       kind: 'ask',
       title,
+      createdBy: actor.principal,
       targetMachineId: null,
       payload: {
         targetSessionId,
@@ -524,14 +622,20 @@ export function createBridgeSatellite({
         fromMachineId: params.fromMachineId || actor.machineId || machineId,
       },
       metadata: {
+        ...(isPlainObject(params.metadata) ? params.metadata : {}),
         protocol: BRIDGE_PROTOCOL,
         callerPrincipal: actor.principal,
-        ...(isPlainObject(params.metadata) ? params.metadata : {}),
       },
-      idempotencyKey: params.idempotencyKey || null,
+      idempotencyKey: scopedIdempotencyKey,
     });
 
-    if (params.idempotencyKey && askTask.status === 'completed') {
+    if (scopedIdempotencyKey && askTask.status === 'completed') {
+      const sameOwner = admin
+        || askTask.metadata?.callerPrincipal === actor.principal
+        || askTask.createdBy === actor.principal;
+      if (!sameOwner || askTask.payload?.targetSessionId !== targetSessionId) {
+        throw new BridgeError('forbidden', `Refusing cross-principal or mismatched idempotency replay for ask "${askTask.taskId}"`);
+      }
       return { askTask, reply: askTask.result, idempotentReplay: true };
     }
 
@@ -551,18 +655,18 @@ export function createBridgeSatellite({
         fromMachineId: params.fromMachineId || actor.machineId || machineId,
         wait: true,
         timeoutMs: params.timeoutMs,
-        metadata: { askTaskId: askTask.taskId, ...(isPlainObject(params.metadata) ? params.metadata : {}) },
+        metadata: { ...(isPlainObject(params.metadata) ? params.metadata : {}), askTaskId: askTask.taskId },
       }, actor, { admin });
 
       const completedTask = await gwState.completeTask(askTask.taskId, {
         leaseId: claimed.lease.leaseId,
-        result: {
+        result: boundGatewayTaskResult({
           targetSessionId,
           targetMachineId: reply.targetMachineId || targetRec.machineId,
           turnId: reply.turnId,
           output: reply.output,
           truncated: Boolean(reply.truncated),
-        },
+        }),
       });
       return { askTask: completedTask, reply };
     } catch (err) {
@@ -589,11 +693,11 @@ export function createBridgeSatellite({
     return true;
   }
 
-  async function runClaimedTask(task, lease, actor) {
+  async function runClaimedTask(task, lease, actor, existingTracker = null) {
     const taskId = task.taskId;
     const leaseId = lease.leaseId;
     let renewTimer = null;
-    const leaseTracker = { leaseId, sessionId: null, renewTimer: null, released: false };
+    const leaseTracker = existingTracker || { leaseId, sessionId: null, renewTimer: null, released: false };
     activeTaskLeases.set(taskId, leaseTracker);
 
     const renewIntervalMs = Math.max(500, Math.floor((dispatchCfg.leaseTtlSec * 1000) / 3));
@@ -614,14 +718,34 @@ export function createBridgeSatellite({
         ? payload.prompt
         : `${task.title}${Object.keys(payload).length ? `\n\n${JSON.stringify(payload)}` : ''}`;
 
-      let targetEntry = payload.sessionId ? hostedSessions.get(payload.sessionId) : null;
+      const taskCreatorPrincipal = typeof task.createdBy === 'string' && task.createdBy.trim()
+        ? task.createdBy.trim()
+        : null;
+      const taskOwnerActor = {
+        principal: taskCreatorPrincipal || actor.principal,
+        roles: [],
+        machineId,
+      };
+
+      let targetEntry = null;
+      if (payload.sessionId) {
+        const sid = assertValidBridgeId(payload.sessionId, 'payload.sessionId');
+        const candidate = hostedSessions.get(sid);
+        if (candidate) {
+          if (!taskCreatorPrincipal) {
+            throw new BridgeError('forbidden', `Refusing dispatched task "${taskId}" targeting live session "${sid}" without an authenticated task.createdBy principal`);
+          }
+          assertSessionAccess(candidate, { principal: taskCreatorPrincipal, roles: [] }, { admin: false });
+          targetEntry = candidate;
+        }
+      }
       if (!targetEntry) {
         const created = await createHostedSession({
           backend: payload.backend || dispatchCfg.defaultBackend || defaultBackend,
           title: `Task ${taskId}: ${task.title}`,
           worktreeAssetId: payload.worktreeAssetId || null,
           metadata: { dispatchTaskId: taskId, taskKind: task.kind },
-        }, actor);
+        }, taskOwnerActor);
         targetEntry = hostedSessions.get(created.sessionId);
         ephemeralSession = targetEntry;
       }
@@ -640,13 +764,13 @@ export function createBridgeSatellite({
       }
       const completed = await gwState.completeTask(taskId, {
         leaseId,
-        result: {
+        result: boundGatewayTaskResult({
           sessionId: targetEntry.sessionId,
           turnId: turnRes.turnId,
           output: turnRes.output,
           truncated: Boolean(turnRes.truncated),
           metadata: turnRes.metadata,
-        },
+        }),
       });
       leaseTracker.released = true;
       return { taskId, status: completed.status, result: completed.result };
@@ -680,50 +804,63 @@ export function createBridgeSatellite({
   }
 
   async function pollDispatchOnce({ limit = null, actor = null } = {}) {
-    if (draining || closed) {
-      throw new BridgeError('satellite-draining', 'Bridge satellite is draining');
-    }
-    if (polling) return { claimed: 0, results: [], skipped: 'already-polling' };
-    polling = true;
-    try {
-      const availableSlots = Math.max(0, dispatchCfg.maxConcurrentTasks - activeTaskLeases.size);
-      const maxToClaim = Number.isInteger(limit) && limit > 0 ? Math.min(limit, availableSlots) : availableSlots;
-      if (maxToClaim <= 0) return { claimed: 0, results: [] };
+    return trackInflight((async () => {
+      if (draining || closed) {
+        throw new BridgeError('satellite-draining', 'Bridge satellite is draining');
+      }
+      if (polling) return { claimed: 0, results: [], skipped: 'already-polling' };
+      polling = true;
+      try {
+        const availableSlots = Math.max(0, dispatchCfg.maxConcurrentTasks - activeTaskLeases.size);
+        const maxToClaim = Number.isInteger(limit) && limit > 0 ? Math.min(limit, availableSlots) : availableSlots;
+        if (maxToClaim <= 0) return { claimed: 0, results: [] };
 
-      const queued = await gwState.listTasks({ status: 'queued' });
-      const eligible = queued.filter(isTaskEligibleForSatellite).slice(0, maxToClaim);
-      const dispatchActor = actor || {
-        principal: extractPrincipalName(connector.principal) || `bridge-${machineId}`,
-        roles: Array.isArray(connector.principal?.roles) ? connector.principal.roles : [],
-        machineId,
-      };
+        const queued = await gwState.listTasks({ status: 'queued' });
+        if (draining || closed) return { claimed: 0, results: [] };
+        const eligible = queued.filter(isTaskEligibleForSatellite).slice(0, maxToClaim);
+        const dispatchActor = actor || {
+          principal: extractPrincipalName(connector.principal) || `bridge-${machineId}`,
+          roles: Array.isArray(connector.principal?.roles) ? connector.principal.roles : [],
+          machineId,
+        };
 
-      const claimedPairs = [];
-      for (const t of eligible) {
-        if (draining || closed) break;
-        try {
-          const { task, lease } = await gwState.claimTask(t.taskId, {
-            owner: dispatchActor.principal,
-            machineId,
-            ttlSec: dispatchCfg.leaseTtlSec,
-            claimKey: `bridge-${machineId}-g${generation}-${t.taskId}`,
-          });
-          claimedPairs.push({ task, lease });
-        } catch (err) {
-          // Concurrent claim conflict from another satellite is normal; skip cleanly.
-          if (err?.code !== 'lease-conflict' && err?.code !== 'conflict') {
-            reportError(err, { op: 'dispatch.claimTask', taskId: t.taskId });
+        const claimedPairs = [];
+        for (const t of eligible) {
+          if (draining || closed) break;
+          try {
+            const { task, lease } = await gwState.claimTask(t.taskId, {
+              owner: dispatchActor.principal,
+              machineId,
+              ttlSec: dispatchCfg.leaseTtlSec,
+              claimKey: `bridge-${machineId}-g${generation}-${t.taskId}`,
+            });
+            if (draining || closed) {
+              try {
+                await gwState.releaseTask(task.taskId, { leaseId: lease.leaseId, reason: 'satellite-drained' });
+              } catch (relErr) {
+                reportError(relErr, { op: 'dispatch.releaseAfterClaimOnDrain', taskId: task.taskId });
+              }
+              break;
+            }
+            const tracker = { leaseId: lease.leaseId, sessionId: null, renewTimer: null, released: false };
+            activeTaskLeases.set(task.taskId, tracker);
+            claimedPairs.push({ task, lease, tracker });
+          } catch (err) {
+            // Concurrent claim conflict from another satellite is normal; skip cleanly.
+            if (err?.code !== 'lease-conflict' && err?.code !== 'conflict') {
+              reportError(err, { op: 'dispatch.claimTask', taskId: t.taskId });
+            }
           }
         }
-      }
 
-      const results = await Promise.all(
-        claimedPairs.map(({ task, lease }) => runClaimedTask(task, lease, dispatchActor)),
-      );
-      return { claimed: claimedPairs.length, results };
-    } finally {
-      polling = false;
-    }
+        const results = await Promise.all(
+          claimedPairs.map(({ task, lease, tracker }) => runClaimedTask(task, lease, dispatchActor, tracker)),
+        );
+        return { claimed: claimedPairs.length, results };
+      } finally {
+        polling = false;
+      }
+    })());
   }
 
   async function createHandoffFromSession(params, actor, { admin }) {
@@ -754,13 +891,17 @@ export function createBridgeSatellite({
       || sourceRec?.title
       || `Handoff from ${sourceSessionId || machineId}`;
 
-    const handoffPayload = {
+    const handoffPayload = boundHandoffPayload({
       ...(isPlainObject(params.payload) ? params.payload : {}),
       summary: typeof params.summary === 'string' ? params.summary : (params.payload?.summary || ''),
       nextSteps: typeof params.nextSteps === 'string' ? params.nextSteps : (params.payload?.nextSteps || ''),
       backend: params.backend || localEntry?.backendName || sourceRec?.metadata?.backend || null,
       transcriptTail,
-    };
+    });
+
+    const allowPrincipals = Array.isArray(params.allowPrincipals)
+      ? params.allowPrincipals.map(String).filter(Boolean)
+      : [];
 
     const baton = await gwState.createHandoff({
       handoffId: params.handoffId || null,
@@ -769,12 +910,15 @@ export function createBridgeSatellite({
       sourceSessionId,
       targetMachineId: params.targetMachineId || null,
       worktreeAssetId: params.worktreeAssetId ?? localEntry?.worktreeAssetId ?? sourceRec?.worktreeAssetId ?? null,
+      createdBy: actor.principal,
       payload: handoffPayload,
       ttlSec: params.ttlSec ?? null,
       metadata: {
+        ...(isPlainObject(params.metadata) ? params.metadata : {}),
         protocol: BRIDGE_PROTOCOL,
         sourceGeneration: generation,
-        ...(isPlainObject(params.metadata) ? params.metadata : {}),
+        callerPrincipal: actor.principal,
+        ...(allowPrincipals.length ? { allowPrincipals } : {}),
       },
     });
 
@@ -788,108 +932,129 @@ export function createBridgeSatellite({
     return baton;
   }
 
-  async function resumeHandoffIntoSession(params, actor) {
-    if (draining || closed) {
-      throw new BridgeError('satellite-draining', 'Bridge satellite is draining; cannot resume handoff');
-    }
-    const handoffId = assertValidBridgeId(params.handoffId, 'handoffId');
-    const precheck = await gwState.getHandoff(handoffId);
-    if (!precheck) {
-      throw new BridgeError('not-found', `Handoff not found: ${handoffId}`);
-    }
-    if (hostedSessions.size >= maxSessions) {
-      throw new BridgeError('capacity-exceeded', `Bridge satellite reached maxSessions limit (${maxSessions})`);
-    }
-    const precheckPayload = isPlainObject(precheck.payload) ? precheck.payload : {};
-    const resolvedBackend = registry.defaultName(params.backend || precheckPayload.backend || defaultBackend);
-    if (!resolvedBackend) {
-      throw new BridgeError('no-backend', 'No Bridge session backend is configured on this satellite');
-    }
+  async function resumeHandoffIntoSession(params, actor, { admin = false } = {}) {
+    return trackInflight((async () => {
+      if (draining || closed) {
+        throw new BridgeError('satellite-draining', 'Bridge satellite is draining; cannot resume handoff');
+      }
+      const handoffId = assertValidBridgeId(params.handoffId, 'handoffId');
+      const precheck = await gwState.getHandoff(handoffId);
+      if (!precheck) {
+        throw new BridgeError('not-found', `Handoff not found: ${handoffId}`);
+      }
+      const allowedRecipients = Array.isArray(precheck.metadata?.allowPrincipals) ? precheck.metadata.allowPrincipals : [];
+      const batonOwner = precheck.metadata?.callerPrincipal || precheck.createdBy || null;
+      const authorizedForBaton = admin
+        || (batonOwner && batonOwner === actor.principal)
+        || (precheck.createdBy && precheck.createdBy === actor.principal)
+        || allowedRecipients.includes(actor.principal);
+      if (!authorizedForBaton) {
+        throw new BridgeError(
+          'forbidden',
+          `Principal "${actor.principal}" is not authorized to resume handoff "${handoffId}" owned by "${batonOwner || 'unknown'}"`,
+        );
+      }
+      if (hostedSessions.size >= maxSessions) {
+        throw new BridgeError('capacity-exceeded', `Bridge satellite reached maxSessions limit (${maxSessions})`);
+      }
+      const precheckPayload = isPlainObject(precheck.payload) ? precheck.payload : {};
+      const resolvedBackend = registry.defaultName(params.backend || precheckPayload.backend || defaultBackend);
+      if (!resolvedBackend) {
+        throw new BridgeError('no-backend', 'No Bridge session backend is configured on this satellite');
+      }
 
-    const newSessionId = params.sessionId
-      ? assertValidBridgeId(params.sessionId, 'sessionId')
-      : `sess-${randomUUID().slice(0, 12)}`;
-    if (hostedSessions.has(newSessionId)) {
-      throw new BridgeError('conflict', `Session "${newSessionId}" is already hosted on this satellite`);
-    }
+      const newSessionId = params.sessionId
+        ? assertValidBridgeId(params.sessionId, 'sessionId')
+        : `sess-${randomUUID().slice(0, 12)}`;
+      if (hostedSessions.has(newSessionId)) {
+        throw new BridgeError('conflict', `Session "${newSessionId}" is already hosted on this satellite`);
+      }
 
-    // Step 1: Claim the baton bound to the new successor sessionId.
-    const claimed = await gwState.claimHandoff(handoffId, {
-      principal: actor.principal,
-      machineId,
-      sessionId: newSessionId,
-    });
-
-    // Step 2: Spawn the replacement Bridge session carrying baton metadata & worktreeAssetId.
-    const batonPayload = isPlainObject(claimed.payload) ? claimed.payload : {};
-    let session;
-    try {
-      session = await createHostedSession({
-        sessionId: newSessionId,
-        backend: resolvedBackend,
-        title: params.title || claimed.title,
-        worktreeAssetId: params.worktreeAssetId ?? claimed.worktreeAssetId ?? null,
-        allowPeerPrincipals: params.allowPeerPrincipals,
-        metadata: {
-          ...(isPlainObject(params.metadata) ? params.metadata : {}),
-          resumedFromHandoffId: handoffId,
-          sourceSessionId: claimed.sourceSessionId,
-          sourceMachineId: claimed.sourceMachineId,
-        },
-      }, actor);
-    } catch (err) {
-      throw new BridgeError(
-        err?.code || 'handoff-resume-failed',
-        `Failed to create replacement session "${newSessionId}" after claiming handoff "${handoffId}": ${err?.message || String(err)}`,
-        { handoffId, sessionId: newSessionId },
-      );
-    }
-
-    const entry = hostedSessions.get(newSessionId);
-
-    // Step 3: Atomically consume the baton in Gateway (strictly session-bound, exactly once).
-    let consumed;
-    try {
-      consumed = await gwState.consumeHandoff(handoffId, {
+      // Step 1: Claim the baton bound to the new successor sessionId.
+      const claimed = await gwState.claimHandoff(handoffId, {
         principal: actor.principal,
         machineId,
         sessionId: newSessionId,
       });
-    } catch (err) {
-      if (entry) {
-        await stopHostedSession(entry, { status: 'closed', reason: 'handoff-consume-failed' });
+
+      if (draining || closed) {
+        throw new BridgeError('satellite-draining', 'Bridge satellite began draining after claiming handoff; baton remains unconsumed');
       }
-      throw err;
-    }
 
-    // Seed the ephemeral transcript with the handoff context so `sessions.read` shows full lineage.
-    appendTranscript(entry, {
-      role: 'handoff',
-      handoffId,
-      title: consumed.title,
-      sourceMachineId: consumed.sourceMachineId,
-      sourceSessionId: consumed.sourceSessionId,
-      text: batonPayload.summary || consumed.title,
-      nextSteps: batonPayload.nextSteps || '',
-      payload: batonPayload,
-    });
+      // Step 2: Spawn the replacement Bridge session carrying baton metadata & worktreeAssetId.
+      const batonPayload = isPlainObject(claimed.payload) ? claimed.payload : {};
+      try {
+        await createHostedSession({
+          sessionId: newSessionId,
+          backend: resolvedBackend,
+          title: params.title || claimed.title,
+          worktreeAssetId: params.worktreeAssetId ?? claimed.worktreeAssetId ?? null,
+          allowPeerPrincipals: params.allowPeerPrincipals,
+          metadata: {
+            ...(isPlainObject(params.metadata) ? params.metadata : {}),
+            resumedFromHandoffId: handoffId,
+            sourceSessionId: claimed.sourceSessionId,
+            sourceMachineId: claimed.sourceMachineId,
+          },
+        }, actor);
+      } catch (err) {
+        throw new BridgeError(
+          err?.code || 'handoff-resume-failed',
+          `Failed to create replacement session "${newSessionId}" after claiming handoff "${handoffId}": ${err?.message || String(err)}`,
+          { handoffId, sessionId: newSessionId },
+        );
+      }
 
-    let initialTurn = null;
-    if (typeof params.initialPrompt === 'string' && params.initialPrompt.trim()) {
-      initialTurn = await executeTurn(entry, {
-        prompt: params.initialPrompt,
-        metadata: { resumedFromHandoffId: handoffId },
-        activity: 'resuming-handoff',
-        timeoutMs: params.timeoutMs,
-        wait: params.wait !== false,
+      const entry = hostedSessions.get(newSessionId);
+      if (draining || closed || !entry) {
+        if (entry) await stopHostedSession(entry, { status: 'closed', reason: 'handoff-aborted-on-drain' });
+        throw new BridgeError('satellite-draining', 'Bridge satellite began draining before handoff consumption; baton remains unconsumed');
+      }
+
+      // Step 3: Atomically consume the baton in Gateway (strictly session-bound, exactly once).
+      let consumed;
+      try {
+        consumed = await gwState.consumeHandoff(handoffId, {
+          principal: actor.principal,
+          machineId,
+          sessionId: newSessionId,
+        });
+      } catch (err) {
+        if (entry) {
+          await stopHostedSession(entry, { status: 'closed', reason: 'handoff-consume-failed' });
+        }
+        throw err;
+      }
+
+      // Seed the ephemeral transcript with the handoff context so `sessions.read` shows full lineage.
+      appendTranscript(entry, {
+        role: 'handoff',
+        handoffId,
+        title: consumed.title,
+        sourceMachineId: consumed.sourceMachineId,
+        sourceSessionId: consumed.sourceSessionId,
+        text: batonPayload.summary || consumed.title,
+        nextSteps: batonPayload.nextSteps || '',
+        payload: batonPayload,
       });
-    }
 
-    return {
-      session: summarizeLocalSession(entry),
-      handoff: consumed,
-      ...(initialTurn ? { initialTurn } : {}),
-    };
+      let initialTurn = null;
+      if (typeof params.initialPrompt === 'string' && params.initialPrompt.trim()) {
+        initialTurn = await executeTurn(entry, {
+          prompt: params.initialPrompt,
+          metadata: { resumedFromHandoffId: handoffId },
+          activity: 'resuming-handoff',
+          timeoutMs: params.timeoutMs,
+          wait: params.wait !== false,
+        });
+      }
+
+      return {
+        session: summarizeLocalSession(entry),
+        handoff: consumed,
+        ...(initialTurn ? { initialTurn } : {}),
+      };
+    })());
   }
 
   async function dispatchBridgeRpc(req, actor) {
@@ -1035,16 +1200,21 @@ export function createBridgeSatellite({
           result = await executePeerAsk(params, actor, { admin });
           break;
 
-        case 'dispatch.pollOnce':
+        case 'dispatch.pollOnce': {
+          const satellitePrincipal = extractPrincipalName(connector.principal);
+          if (!admin && (!satellitePrincipal || actor.principal !== satellitePrincipal)) {
+            throw new BridgeError('forbidden', `Principal "${actor.principal}" requires an admin role (or satellite principal) to trigger dispatch.pollOnce`);
+          }
           result = await pollDispatchOnce({ limit: params.limit, actor });
           break;
+        }
 
         case 'handoffs.create':
           result = await createHandoffFromSession(params, actor, { admin });
           break;
 
         case 'handoffs.resume':
-          result = await resumeHandoffIntoSession(params, actor);
+          result = await resumeHandoffIntoSession(params, actor, { admin });
           break;
 
         default:
@@ -1187,12 +1357,13 @@ export function createBridgeSatellite({
         try { await reg.deregister(); } catch (err) { reportError(err, { op: 'drain.deregister' }); }
       }
 
-      // Wait up to graceMs for in-flight turns to finish cleanly.
-      if (activeTurns.size > 0 && graceMs > 0) {
+      // Wait up to graceMs for in-flight turns and lifecycle operations (create/resume/dispatch claim) to finish cleanly.
+      const pendingWork = [...activeTurns, ...inflightOps];
+      if (pendingWork.length > 0 && graceMs > 0) {
         let graceTimer = null;
         try {
           await Promise.race([
-            Promise.allSettled([...activeTurns]),
+            Promise.allSettled(pendingWork),
             new Promise(resolveGrace => {
               graceTimer = setTimeout(resolveGrace, graceMs);
               graceTimer.unref();
@@ -1218,6 +1389,31 @@ export function createBridgeSatellite({
       activeTaskLeases.clear();
 
       // Suspend all remaining hosted sessions in Gateway and stop their ephemeral backend processes.
+      for (const entry of [...hostedSessions.values()]) {
+        await stopHostedSession(entry, { status: 'suspended', reason: 'satellite-drained' });
+      }
+
+      // Final settle for any lifecycle op that was unwinding during session stop (bounded short wait).
+      if (inflightOps.size > 0) {
+        let settleTimer = null;
+        try {
+          await Promise.race([
+            Promise.allSettled([...inflightOps]),
+            new Promise(r => { settleTimer = setTimeout(r, 200); settleTimer.unref(); }),
+          ]);
+        } finally {
+          if (settleTimer) clearTimeout(settleTimer);
+        }
+      }
+      // Clean up any straggler lease/session registered while unwinding.
+      for (const [taskId, tracker] of [...activeTaskLeases.entries()]) {
+        if (tracker.renewTimer) clearInterval(tracker.renewTimer);
+        if (!tracker.released) {
+          tracker.released = true;
+          try { await gwState.releaseTask(taskId, { leaseId: tracker.leaseId, reason: 'satellite-drained' }); } catch {}
+        }
+      }
+      activeTaskLeases.clear();
       for (const entry of [...hostedSessions.values()]) {
         await stopHostedSession(entry, { status: 'suspended', reason: 'satellite-drained' });
       }

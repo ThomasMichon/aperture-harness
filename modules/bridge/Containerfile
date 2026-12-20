@@ -13,4 +13,5 @@ COPY modules/bridge /app/modules/bridge
 # Default to unprivileged user; overridden to host UID:GID under `--userns=keep-id`.
 USER node
 
-ENTRYPOINT ["node", "/app/modules/bridge/cli.mjs", "serve", "--config", "/etc/aperture-bridge/bridge.json"]
+ENTRYPOINT ["node", "/app/modules/bridge/cli.mjs"]
+CMD ["serve", "--config", "/etc/aperture-bridge/bridge.json"]

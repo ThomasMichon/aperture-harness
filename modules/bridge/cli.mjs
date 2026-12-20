@@ -173,7 +173,10 @@ export async function main(argv = process.argv.slice(2)) {
   }
 
   if (command === 'serve') {
-    const cfgPath = flags.config ? resolve(flags.config) : null;
+    if (Array.isArray(flags.config)) {
+      throw new Error('Duplicate --config flag passed to bridge serve (specify --config once)');
+    }
+    const cfgPath = typeof flags.config === 'string' && flags.config.trim() ? resolve(flags.config) : null;
     if (!cfgPath) throw new Error('Usage: bridge serve --config <bridge.json> [--container-id <id>]');
     const containerId = flags['container-id'] || null;
 
