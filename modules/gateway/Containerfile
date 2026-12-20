@@ -3,6 +3,7 @@
 FROM docker.io/library/node:22-alpine
 
 WORKDIR /app
+COPY modules/state-contract.mjs /app/modules/state-contract.mjs
 COPY modules/gateway /app/modules/gateway
 
 # Run strictly as an unprivileged user inside the container.

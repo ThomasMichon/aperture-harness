@@ -1,0 +1,32 @@
+{
+  "storeId": "legacy-store-001",
+  "revision": 4,
+  "createdAt": "2026-01-01T00:00:00.000Z",
+  "updatedAt": "2026-01-02T00:00:00.000Z",
+  "machines": {
+    "workstation-a": {
+      "machineId": "workstation-a",
+      "principal": "operator@example.org",
+      "status": "online",
+      "roles": ["gateway-client"],
+      "capabilities": ["podman"],
+      "providers": [],
+      "firstSeenAt": "2026-01-01T00:00:00.000Z",
+      "lastSeenAt": "2026-01-02T00:00:00.000Z",
+      "updatedAt": "2026-01-02T00:00:00.000Z"
+    }
+  },
+  "assets": {
+    "asset-legacy-wt": {
+      "assetId": "asset-legacy-wt",
+      "kind": "worktree",
+      "machineId": "workstation-a",
+      "path": "/srv/worktrees/demo-wt",
+      "repo": "example-org/demo-repo",
+      "branch": "feat/legacy",
+      "owner": "operator@example.org",
+      "status": "active",
+      "lease": null
+    }
+  }
+}

@@ -1,0 +1,78 @@
+{
+  "schemaVersion": 1,
+  "storeId": "future-store-001",
+  "revision": 12,
+  "createdAt": "2026-06-01T00:00:00.000Z",
+  "updatedAt": "2026-06-02T00:00:00.000Z",
+  "futureTopLevelCluster": {
+    "region": "west",
+    "replicaEpoch": 7
+  },
+  "machines": {
+    "workstation-a": {
+      "machineId": "workstation-a",
+      "principal": "operator@example.org",
+      "status": "online",
+      "roles": ["gateway-client"],
+      "capabilities": ["podman"],
+      "providers": [],
+      "futureMachineMeta": { "gpuClass": "a100", "tier": 2 },
+      "revision": 3
+    }
+  },
+  "sessions": {
+    "sess-future-1": {
+      "sessionId": "sess-future-1",
+      "machineId": "workstation-a",
+      "owner": "operator@example.org",
+      "provider": "bridge",
+      "status": "active",
+      "title": "Future session",
+      "futureSessionFlag": true,
+      "revision": 2
+    }
+  },
+  "tasks": {
+    "task-future-1": {
+      "taskId": "task-future-1",
+      "kind": "task",
+      "status": "queued",
+      "title": "Future task",
+      "payload": { "step": 1 },
+      "createdBy": "operator@example.org",
+      "claim": null,
+      "futureTaskPriority": 99,
+      "revision": 1
+    }
+  },
+  "handoffs": {
+    "handoff-future-1": {
+      "handoffId": "handoff-future-1",
+      "status": "pending",
+      "title": "Future baton",
+      "sourceMachineId": "workstation-a",
+      "createdBy": "operator@example.org",
+      "payload": { "brief": "keep going" },
+      "claimedBy": null,
+      "consumedAt": null,
+      "expiresAt": null,
+      "futureHandoffTag": "alpha",
+      "revision": 1
+    }
+  },
+  "assets": {
+    "asset-future-1": {
+      "assetId": "asset-future-1",
+      "kind": "worktree",
+      "machineId": "workstation-a",
+      "path": "/srv/worktrees/future-wt",
+      "repo": "example-org/demo-repo",
+      "branch": "feat/n-plus-1",
+      "owner": "operator@example.org",
+      "status": "active",
+      "lease": null,
+      "futureAssetChecksums": { "tree": "abc123" },
+      "revision": 5
+    }
+  }
+}

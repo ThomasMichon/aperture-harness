@@ -2,11 +2,15 @@ import { randomUUID } from 'node:crypto';
 import { createServer as createHttpServer } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
 import {
-  FRAME_CLOSE, FRAME_CONTROL, FRAME_DATA, PROTOCOL_V1,
+  FRAME_CLOSE, FRAME_CONTROL, FRAME_DATA, MAX_DATA_CHUNK_BYTES, PROTOCOL_V1,
   allocateStreamId, assertValidName, assertValidRole, computeWebSocketAccept,
   createLengthPrefixedParser, createWsServerFrameParser, decodeFrame, encodeClose,
   encodeControl, encodeData, encodeWsFrame, packLengthPrefixed,
 } from './protocol.mjs';
+import {
+  GATEWAY_STATE_PROTOCOL, GATEWAY_STATE_SERVICE, createGatewayStateStreamSession, isAdminActor,
+} from './state-service.mjs';
+import { createGatewayStateStore } from './state-store.mjs';
 
 // Aperture Gateway Tunnel Hub (container-ready, zero external dependencies).
 // Providers—including authoritative services co-located on the Gateway host—dial in and
@@ -19,25 +23,187 @@ export function createGatewayHub({
   tls = null,
   heartbeatTimeoutMs = 90_000,
   path = '/gw',
+  stateStore = null,
+  statePath = null,
+  stateBackupDir = null,
+  statePolicy = {},
+  hubMachineId = 'gateway-hub',
+  hubGeneration = 1,
+  closeStateStore = null,
+  onStateError = null,
 } = {}) {
   if (typeof verifyAuth !== 'function') {
     throw new Error('createGatewayHub requires a pluggable verifyAuth callback');
   }
 
+  const ownsStateStore = !stateStore && Boolean(statePath);
+  const activeStateStore = stateStore || (statePath
+    ? createGatewayStateStore({ statePath, backupDir: stateBackupDir })
+    : null);
+  const shouldCloseStore = closeStateStore ?? ownsStateStore;
+
+  const builtinStateProvider = activeStateStore ? {
+    registrationId: 'builtin-gateway-state',
+    connId: null,
+    builtin: GATEWAY_STATE_SERVICE,
+    service: GATEWAY_STATE_SERVICE,
+    role: 'authority',
+    machineId: assertValidName(hubMachineId, 'hubMachineId'),
+    generation: Number.isSafeInteger(hubGeneration) && hubGeneration >= 1 ? hubGeneration : 1,
+    capabilities: [GATEWAY_STATE_PROTOCOL, 'machines', 'sessions', 'tasks', 'handoffs', 'assets'],
+    metadata: { schemaVersion: activeStateStore.schemaVersion },
+    registeredAt: new Date().toISOString(),
+    registeredAtMs: Date.now(),
+  } : null;
+
   const connections = new Map(); // connId -> conn
   const registrations = new Map(); // regId -> { registrationId, connId, service, role, machineId, generation, capabilities, metadata, registeredAt }
+  const pendingPresenceResync = new Set();
+
+  function reportStateError(err, ctx) {
+    if (err?.code === 'standby-writer') return;
+    if (typeof onStateError === 'function') {
+      try { onStateError(err, ctx); } catch {}
+    }
+  }
+
+  function reconcileLivePresence() {
+    if (!activeStateStore || activeStateStore.closed || activeStateStore.standby || activeStateStore.readOnly) return;
+    const liveMachineIds = new Set();
+    for (const c of connections.values()) {
+      if (c.authenticated && c.machineId) liveMachineIds.add(c.machineId);
+    }
+    try {
+      for (const stale of activeStateStore.listMachines({ status: 'online' })) {
+        if (!liveMachineIds.has(stale.machineId)) {
+          activeStateStore.upsertMachine({
+            machineId: stale.machineId,
+            status: 'offline',
+            providers: [],
+          });
+        }
+      }
+    } catch (err) {
+      reportStateError(err, { op: 'reconcileLivePresence' });
+    }
+    for (const machineId of liveMachineIds) {
+      syncMachinePresence(machineId);
+    }
+  }
+
+  function isMachineAuthorizedForPrincipal({ machineId, principal, roles, allowedMachines = null }) {
+    if (Array.isArray(allowedMachines) && allowedMachines.length > 0 && !allowedMachines.includes('*')) {
+      if (!allowedMachines.includes(machineId)) {
+        return { ok: false, message: `Identity "${principal}" is not authorized for machineId "${machineId}"` };
+      }
+    }
+    const admin = isAdminActor({ principal, roles }, statePolicy);
+    const configuredOwner = statePolicy?.machineOwners && Object.hasOwn(statePolicy.machineOwners, machineId)
+      ? statePolicy.machineOwners[machineId]
+      : null;
+    if (!admin && configuredOwner) {
+      const owners = Array.isArray(configuredOwner) ? configuredOwner : [configuredOwner];
+      if (!owners.includes(principal)) {
+        return { ok: false, message: `Machine "${machineId}" is restricted to authorized principal(s)` };
+      }
+    } else if (!admin) {
+      for (const c of connections.values()) {
+        if (c.authenticated && c.machineId === machineId && c.principal && c.principal !== principal) {
+          return { ok: false, message: `Machine "${machineId}" already has a live connection owned by "${c.principal}"` };
+        }
+      }
+      if (activeStateStore && !activeStateStore.closed) {
+        const existing = activeStateStore.getMachine(machineId);
+        if (existing?.principal && existing.principal !== principal) {
+          return { ok: false, message: `Machine "${machineId}" is already bound to principal "${existing.principal}"` };
+        }
+      }
+    }
+    return { ok: true };
+  }
+
+  function syncMachinePresence(targetMachineId) {
+    if (!activeStateStore || activeStateStore.closed || activeStateStore.readOnly || !targetMachineId) return;
+    if (activeStateStore.standby) {
+      pendingPresenceResync.add(targetMachineId);
+      return;
+    }
+    const liveConns = [];
+    for (const c of connections.values()) {
+      if (c.authenticated && c.machineId === targetMachineId) liveConns.push(c);
+    }
+    const providers = [];
+    let maxGen = 1;
+    for (const reg of registrations.values()) {
+      if (reg.machineId !== targetMachineId || !connections.has(reg.connId)) continue;
+      if (reg.generation > maxGen) maxGen = reg.generation;
+      providers.push({
+        service: reg.service,
+        role: reg.role,
+        generation: reg.generation,
+        capabilities: [...reg.capabilities],
+      });
+    }
+    try {
+      if (liveConns.length > 0) {
+        const latest = liveConns[liveConns.length - 1];
+        const existing = activeStateStore.getMachine(targetMachineId);
+        const ownerCheck = isMachineAuthorizedForPrincipal({
+          machineId: targetMachineId,
+          principal: latest.principal,
+          roles: latest.roles,
+          allowedMachines: latest.allowedMachines,
+        });
+        if (!ownerCheck.ok) return;
+        const roles = [...new Set(liveConns.flatMap(c => c.roles || []))];
+        activeStateStore.upsertMachine({
+          machineId: targetMachineId,
+          principal: existing?.principal || latest.principal,
+          status: 'online',
+          roles,
+          providers,
+          generation: maxGen,
+        });
+      } else if (activeStateStore.getMachine(targetMachineId)) {
+        activeStateStore.upsertMachine({
+          machineId: targetMachineId,
+          status: 'offline',
+          providers: [],
+        });
+      }
+      pendingPresenceResync.delete(targetMachineId);
+    } catch (err) {
+      pendingPresenceResync.add(targetMachineId);
+      reportStateError(err, { op: 'syncMachinePresence', machineId: targetMachineId });
+    }
+  }
+
+  // Reconcile any stale "online" machine presence left over from a prior Hub crash/restart.
+  reconcileLivePresence();
+
+  function matchesFilter(reg, filter) {
+    if (filter.service && reg.service !== filter.service) return false;
+    if (filter.role && reg.role !== filter.role) return false;
+    if (filter.machineId && reg.machineId !== filter.machineId) return false;
+    return true;
+  }
 
   function findProvider({ service, role = null, machineId = null }) {
     const matches = [];
+    if (builtinStateProvider && matchesFilter(builtinStateProvider, { service, role, machineId })) {
+      matches.push(builtinStateProvider);
+    }
     for (const reg of registrations.values()) {
-      if (reg.service !== service) continue;
-      if (role && reg.role !== role) continue;
-      if (machineId && reg.machineId !== machineId) continue;
+      if (!matchesFilter(reg, { service, role, machineId })) continue;
       if (!connections.has(reg.connId)) continue;
       matches.push(reg);
     }
     if (!matches.length) return null;
     matches.sort((a, b) => {
+      // Built-in Hub authority always wins when matching service/role.
+      const aBuiltin = a.builtin ? 1 : 0;
+      const bBuiltin = b.builtin ? 1 : 0;
+      if (aBuiltin !== bBuiltin) return bBuiltin - aBuiltin;
       // When role is unspecified, prefer authoritative masters first.
       if (!role) {
         const aAuth = a.role === 'authority' ? 1 : 0;
@@ -52,11 +218,21 @@ export function createGatewayHub({
 
   function listProviders(filter = {}) {
     const out = [];
+    if (builtinStateProvider && matchesFilter(builtinStateProvider, filter)) {
+      out.push({
+        registrationId: builtinStateProvider.registrationId,
+        service: builtinStateProvider.service,
+        role: builtinStateProvider.role,
+        machineId: builtinStateProvider.machineId,
+        generation: builtinStateProvider.generation,
+        capabilities: builtinStateProvider.capabilities,
+        metadata: builtinStateProvider.metadata,
+        registeredAt: builtinStateProvider.registeredAt,
+      });
+    }
     for (const reg of registrations.values()) {
       if (!connections.has(reg.connId)) continue;
-      if (filter.service && reg.service !== filter.service) continue;
-      if (filter.role && reg.role !== filter.role) continue;
-      if (filter.machineId && reg.machineId !== filter.machineId) continue;
+      if (!matchesFilter(reg, filter)) continue;
       out.push({
         registrationId: reg.registrationId,
         service: reg.service,
@@ -101,16 +277,20 @@ export function createGatewayHub({
 
     function teardown() {
       if (!connections.has(connId)) return;
+      const departedMachineId = conn.authenticated ? conn.machineId : null;
       connections.delete(connId);
       for (const regId of conn.regIds) registrations.delete(regId);
       conn.regIds.clear();
       for (const [localId, splice] of conn.streams.entries()) {
         conn.streams.delete(localId);
-        if (splice.peerConn && splice.peerConn.streams.has(splice.peerStreamId)) {
+        if (splice.builtinSession) {
+          splice.builtinSession.onClose();
+        } else if (splice.peerConn && splice.peerConn.streams.has(splice.peerStreamId)) {
           splice.peerConn.streams.delete(splice.peerStreamId);
           splice.peerConn.sendFrame(encodeClose(splice.peerStreamId, 1001, 'peer-disconnected'));
         }
       }
+      if (departedMachineId) syncMachinePresence(departedMachineId);
     }
 
     async function processFrame(rawBuf) {
@@ -161,11 +341,25 @@ export function createGatewayHub({
             conn.destroy();
             return;
           }
+          const machineCheck = isMachineAuthorizedForPrincipal({
+            machineId: msg.machineId,
+            principal: verdict.principal,
+            roles: verdict.roles || [],
+            allowedMachines: verdict.allowedMachines || null,
+          });
+          if (!machineCheck.ok) {
+            conn.sendFrame(encodeControl({ op: 'hello-err', code: 'machine-unauthorized', message: machineCheck.message }));
+            teardown();
+            conn.destroy();
+            return;
+          }
           conn.authenticated = true;
           conn.principal = verdict.principal;
           conn.roles = verdict.roles || [];
+          conn.allowedMachines = Array.isArray(verdict.allowedMachines) ? [...verdict.allowedMachines] : null;
           conn.machineId = msg.machineId;
           conn.instanceId = String(msg.instanceId || connId);
+          syncMachinePresence(conn.machineId);
           conn.sendFrame(encodeControl({
             op: 'hello-ok',
             protocol: PROTOCOL_V1,
@@ -180,6 +374,9 @@ export function createGatewayHub({
           try {
             const service = assertValidName(msg.service, 'service');
             const role = assertValidRole(msg.role);
+            if (builtinStateProvider && service === GATEWAY_STATE_SERVICE && role === 'authority') {
+              throw new Error(`Service "${GATEWAY_STATE_SERVICE}" role "authority" is reserved by the Gateway Hub`);
+            }
             const machineId = msg.machineId ? assertValidName(msg.machineId, 'machineId') : conn.machineId;
             if (machineId !== conn.machineId) {
               throw new Error(`Provider may only register for its authenticated machineId (${conn.machineId})`);
@@ -200,6 +397,7 @@ export function createGatewayHub({
               registeredAtMs: nowMs,
             });
             conn.regIds.add(registrationId);
+            syncMachinePresence(machineId);
             conn.sendFrame(encodeControl({ op: 'register-ok', reqId: msg.reqId ?? null, registrationId, service, role, generation }));
           } catch (err) {
             conn.sendFrame(encodeControl({ op: 'register-err', reqId: msg.reqId ?? null, code: 'invalid-register', message: err.message }));
@@ -211,6 +409,7 @@ export function createGatewayHub({
           if (typeof msg.registrationId === 'string' && conn.regIds.has(msg.registrationId)) {
             conn.regIds.delete(msg.registrationId);
             registrations.delete(msg.registrationId);
+            syncMachinePresence(conn.machineId);
           }
           conn.sendFrame(encodeControl({ op: 'deregister-ok', reqId: msg.reqId ?? null, registrationId: msg.registrationId }));
           return;
@@ -253,6 +452,51 @@ export function createGatewayHub({
             }));
             return;
           }
+          if (providerReg.builtin === GATEWAY_STATE_SERVICE && activeStateStore) {
+            if (Array.isArray(statePolicy?.allowedPrincipals) && statePolicy.allowedPrincipals.length > 0 &&
+                !statePolicy.allowedPrincipals.includes(conn.principal)) {
+              conn.sendFrame(encodeControl({
+                op: 'open-err',
+                streamId: consumerStreamId,
+                code: 'forbidden',
+                message: `Principal "${conn.principal}" is not authorized for ${GATEWAY_STATE_SERVICE}`,
+              }));
+              return;
+            }
+            const builtinSession = createGatewayStateStreamSession({
+              stateStore: activeStateStore,
+              actor: { principal: conn.principal, roles: conn.roles, machineId: conn.machineId },
+              policy: statePolicy,
+              sendData: buf => {
+                const raw = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
+                for (let offset = 0; offset < raw.length; offset += MAX_DATA_CHUNK_BYTES) {
+                  const slice = raw.subarray(offset, Math.min(raw.length, offset + MAX_DATA_CHUNK_BYTES));
+                  conn.sendFrame(encodeData(consumerStreamId, slice));
+                }
+              },
+              closeStream: (code, reason) => {
+                if (conn.streams.has(consumerStreamId)) {
+                  conn.streams.delete(consumerStreamId);
+                  conn.sendFrame(encodeClose(consumerStreamId, code, reason));
+                }
+              },
+            });
+            conn.streams.set(consumerStreamId, {
+              side: 'consumer',
+              builtinSession,
+              providerReg,
+              pending: false,
+            });
+            conn.sendFrame(encodeControl({
+              op: 'open-ok',
+              streamId: consumerStreamId,
+              providerMachineId: providerReg.machineId,
+              providerRole: providerReg.role,
+              providerGeneration: providerReg.generation,
+            }));
+            return;
+          }
+
           const providerConn = connections.get(providerReg.connId);
           // Hub-initiated provider streams use even uint32 IDs (2, 4, 6, ...), isolated from consumer IDs.
           const providerStreamId = allocateStreamId(providerConn.evenIdState, 0, providerConn.streams);
@@ -321,6 +565,10 @@ export function createGatewayHub({
       if (frame.type === FRAME_DATA) {
         const splice = conn.streams.get(frame.streamId);
         if (!splice || splice.pending) return;
+        if (splice.builtinSession) {
+          splice.builtinSession.onData(frame.data);
+          return;
+        }
         splice.peerConn.sendFrame(encodeData(splice.peerStreamId, frame.data));
         return;
       }
@@ -329,6 +577,10 @@ export function createGatewayHub({
         const splice = conn.streams.get(frame.streamId);
         if (!splice) return;
         conn.streams.delete(frame.streamId);
+        if (splice.builtinSession) {
+          splice.builtinSession.onClose();
+          return;
+        }
         splice.peerConn.streams.delete(splice.peerStreamId);
         splice.peerConn.sendFrame(encodeClose(splice.peerStreamId, frame.code, frame.reason));
       }
@@ -351,7 +603,8 @@ export function createGatewayHub({
         ok: true,
         protocol: PROTOCOL_V1,
         connections: connections.size,
-        providers: registrations.size,
+        providers: registrations.size + (builtinStateProvider ? 1 : 0),
+        state: activeStateStore && !activeStateStore.closed ? activeStateStore.summary() : null,
       }));
       return;
     }
@@ -423,18 +676,27 @@ export function createGatewayHub({
     for (const conn of [...connections.values()]) {
       if (now - conn.lastSeenMs > heartbeatTimeoutMs) {
         const cId = conn.id;
+        const departedMachineId = conn.authenticated ? conn.machineId : null;
         // Evict registrations & close peer streams immediately even if TCP socket is half-open.
         connections.delete(cId);
         for (const regId of conn.regIds) registrations.delete(regId);
         conn.regIds.clear();
         for (const [localId, splice] of conn.streams.entries()) {
           conn.streams.delete(localId);
-          if (splice.peerConn && splice.peerConn.streams.has(splice.peerStreamId)) {
+          if (splice.builtinSession) {
+            splice.builtinSession.onClose();
+          } else if (splice.peerConn && splice.peerConn.streams.has(splice.peerStreamId)) {
             splice.peerConn.streams.delete(splice.peerStreamId);
             splice.peerConn.sendFrame(encodeClose(splice.peerStreamId, 1001, 'peer-timeout'));
           }
         }
+        if (departedMachineId) syncMachinePresence(departedMachineId);
         conn.destroy();
+      }
+    }
+    if (pendingPresenceResync.size > 0 && activeStateStore && !activeStateStore.closed && !activeStateStore.standby) {
+      for (const machineId of [...pendingPresenceResync]) {
+        syncMachinePresence(machineId);
       }
     }
   }, Math.min(30_000, Math.max(5_000, Math.floor(heartbeatTimeoutMs / 3))));
@@ -442,6 +704,8 @@ export function createGatewayHub({
 
   return {
     server,
+    stateStore: activeStateStore,
+    reconcileLivePresence,
     listProviders,
     attachStdio(readable, writable) {
       const attached = attachConnection({
@@ -468,12 +732,35 @@ export function createGatewayHub({
     },
     close() {
       clearInterval(sweepTimer);
+      const departedMachines = new Set();
       for (const conn of [...connections.values()]) {
+        if (conn.authenticated && conn.machineId) departedMachines.add(conn.machineId);
+        for (const splice of conn.streams.values()) {
+          if (splice.builtinSession) splice.builtinSession.onClose();
+        }
+        conn.streams.clear();
         conn.destroy();
       }
       connections.clear();
       registrations.clear();
-      return new Promise(resolve => server.close(() => resolve()));
+      let storeErr = null;
+      if (activeStateStore && !activeStateStore.closed) {
+        for (const machineId of departedMachines) {
+          syncMachinePresence(machineId);
+        }
+        try {
+          if (shouldCloseStore) activeStateStore.close();
+          else activeStateStore.flush();
+        } catch (err) {
+          storeErr = err;
+        }
+      }
+      return new Promise((resolve, reject) => {
+        server.close(() => {
+          if (storeErr) reject(storeErr);
+          else resolve();
+        });
+      });
     },
   };
 }
