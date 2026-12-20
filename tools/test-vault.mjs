@@ -426,7 +426,7 @@ describe('aperture vault: thin host auth relay, policy, overlays & MCP proxy', (
       resolveGitExecutable({
         platform: 'win32',
         env: { PATH: 'C:\\Windows\\System32', ProgramFiles: 'C:\\Program Files' },
-        existsFn: p => p.toLowerCase().endsWith('\\git\\cmd\\git.exe'),
+        existsFn: p => p.replaceAll('\\', '/').toLowerCase().endsWith('/git/cmd/git.exe'),
       }),
       join('C:\\Program Files', 'Git', 'cmd', 'git.exe'),
     );
