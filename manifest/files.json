@@ -1,10 +1,10 @@
 {
   "format": 1,
-  "fileCount": 18,
-  "totalBytes": 419134,
+  "fileCount": 25,
+  "totalBytes": 534963,
   "files": {
     "modules/containers/cli.mjs": "1ac410c2b651a56d89a328edc11c65149cbe7ce6c509156e1854d923819aee4a",
-    "modules/containers/manager.mjs": "4264fc797a1ccb395a50e61e795b96ec1b26d8d87835cd8646996a8c556ab515",
+    "modules/containers/manager.mjs": "717a3b58179ca43960788ccaecac527bce8beec167ce59c406c9ca36da288d83",
     "modules/gantry/azure-bastion.mjs": "5d85bc920887f1fca900d037be28300b91b3231d88de5155d40646b3c7ae268a",
     "modules/gantry/cli.mjs": "245b20fd64b1e8e8621dc68614a35f1b635e63a983095ac248588c3931dcaf02",
     "modules/gantry/fleet.mjs": "d20833b768a436c9c95b2fcfbb14606600e51c5ce157fc571d06cde3141cfcff",
@@ -20,6 +20,13 @@
     "modules/gateway/server.mjs": "7559d4a73251432a6547333e7cbb3523502771fb5c6da34a5fc881014a4eb2a6",
     "modules/gateway/ssh-bridge.mjs": "19be96dae8b1708b979bb28f9129c235c243d1109e24347d63875e9802a93a66",
     "modules/gateway/ssh-config.mjs": "1e0802448acf79493ef2b64ac520a6023d56ea114fe13bf7c8c251da5a80a11c",
-    "modules/state-contract.mjs": "15e14fe0e6b7c24d23d5118d36a0844c046f49a90966f9145010cc7c5c11df2f"
+    "modules/state-contract.mjs": "15e14fe0e6b7c24d23d5118d36a0844c046f49a90966f9145010cc7c5c11df2f",
+    "modules/vault/Containerfile": "63888dccf9dd819c82ac2a4df881ef46605c39bb9f234c2a3016871402f6847e",
+    "modules/vault/cli.mjs": "99a6f3633eb4dbfb1672b5eebb51f84f6e4402a884e1c9ea60cda24629e4fef2",
+    "modules/vault/client.mjs": "99a2edf3dbb766096a93362410bc20aee4f1fdb359677e8c14e544d591704a55",
+    "modules/vault/mcp-proxy.mjs": "48dd92fa008e43ede0e33f80d6e4940f9c5cedebaa5134cc17482237ed85d62f",
+    "modules/vault/policy.mjs": "526b84c9d2703e7b10709c86f91a37ab1b3c572e28a418a7ef83d3e34c100a89",
+    "modules/vault/providers.mjs": "f128cc24ae7e666bd77af82af05d4b29132842129713ea58917b645618f0733d",
+    "modules/vault/relay.mjs": "b09f34abafbe0b68667a0d93fe5629b8968db500163f61cb65fb1dbbf7e5bf92"
   }
 }

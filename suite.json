@@ -11,12 +11,12 @@
   "manifestDir": "manifest",
   "release": {
     "version": "0.4.0",
-    "promotedAt": "2026-12-20T01:58:12.202Z"
+    "promotedAt": "2026-12-20T03:35:51.527Z"
   },
   "budgets": {
     "maxFileCount": 500,
-    "totalBytes": 419134,
-    "fileCount": 21
+    "totalBytes": 534963,
+    "fileCount": 28
   },
   "apps": [
     {
@@ -47,6 +47,15 @@
       ]
     },
     {
+      "id": "vault",
+      "kind": "command",
+      "runtime": "node",
+      "entrypoint": "modules/vault/cli.mjs",
+      "commands": [
+        "vault"
+      ]
+    },
+    {
       "id": "gateway-connector",
       "kind": "service",
       "runtime": "node",
@@ -57,6 +66,23 @@
       "service": {
         "switchoverMode": "peer-restart",
         "drainGraceSec": 15,
+        "readiness": {
+          "kind": "heartbeat-file",
+          "timeoutSec": 15
+        }
+      }
+    },
+    {
+      "id": "vault-relay",
+      "kind": "service",
+      "runtime": "node",
+      "entrypoint": "modules/vault/cli.mjs",
+      "args": [
+        "serve"
+      ],
+      "service": {
+        "switchoverMode": "peer-restart",
+        "drainGraceSec": 10,
         "readiness": {
           "kind": "heartbeat-file",
           "timeoutSec": 15
