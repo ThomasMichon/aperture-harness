@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { createServer as createHttpServer } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
 import {
-  FRAME_CLOSE, FRAME_CONTROL, FRAME_DATA, PROTOCOL_V1,
+  FRAME_CLOSE, FRAME_CONTROL, FRAME_DATA, MAX_DATA_CHUNK_BYTES, PROTOCOL_V1,
   allocateStreamId, assertValidName, assertValidRole, computeWebSocketAccept,
   createLengthPrefixedParser, createWsServerFrameParser, decodeFrame, encodeClose,
   encodeControl, encodeData, encodeWsFrame, packLengthPrefixed,
@@ -57,6 +57,17 @@ export function createGatewayHub({
 
   const connections = new Map(); // connId -> conn
   const registrations = new Map(); // regId -> { registrationId, connId, service, role, machineId, generation, capabilities, metadata, registeredAt }
+
+  // Reconcile any stale "online" machine presence left over from a prior Hub crash/restart.
+  if (activeStateStore && !activeStateStore.closed) {
+    for (const stale of activeStateStore.listMachines({ status: 'online' })) {
+      activeStateStore.upsertMachine({
+        machineId: stale.machineId,
+        status: 'offline',
+        providers: [],
+      });
+    }
+  }
 
   function syncMachinePresence(targetMachineId) {
     if (!activeStateStore || activeStateStore.closed || !targetMachineId) return;
@@ -369,7 +380,13 @@ export function createGatewayHub({
               stateStore: activeStateStore,
               actor: { principal: conn.principal, roles: conn.roles, machineId: conn.machineId },
               policy: statePolicy,
-              sendData: buf => conn.sendFrame(encodeData(consumerStreamId, buf)),
+              sendData: buf => {
+                const raw = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
+                for (let offset = 0; offset < raw.length; offset += MAX_DATA_CHUNK_BYTES) {
+                  const slice = raw.subarray(offset, Math.min(raw.length, offset + MAX_DATA_CHUNK_BYTES));
+                  conn.sendFrame(encodeData(consumerStreamId, slice));
+                }
+              },
               closeStream: (code, reason) => {
                 if (conn.streams.has(consumerStreamId)) {
                   conn.streams.delete(consumerStreamId);
@@ -622,7 +639,9 @@ export function createGatewayHub({
     },
     close() {
       clearInterval(sweepTimer);
+      const departedMachines = new Set();
       for (const conn of [...connections.values()]) {
+        if (conn.authenticated && conn.machineId) departedMachines.add(conn.machineId);
         for (const splice of conn.streams.values()) {
           if (splice.builtinSession) splice.builtinSession.onClose();
         }
@@ -632,6 +651,9 @@ export function createGatewayHub({
       connections.clear();
       registrations.clear();
       if (activeStateStore && !activeStateStore.closed) {
+        for (const machineId of departedMachines) {
+          syncMachinePresence(machineId);
+        }
         if (shouldCloseStore) activeStateStore.close();
         else activeStateStore.flush();
       }

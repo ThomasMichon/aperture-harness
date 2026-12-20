@@ -282,6 +282,226 @@ describe('gateway central state store: schema contracts, backups, and domain inv
 
     store.close();
   });
+  test('review regressions: v2 migration version stamp, waiting-task reclaim, prototype IDs, canonical paths, and post-expiry consumed handoff', () => {
+    let clock = Date.parse('2026-07-03T00:00:00.000Z');
+
+    // 1. Forward migration persists supportedVersion (not hardcoded 1)
+    const migPath = join(workDir, 'migrate-v1-to-v2.json');
+    const migBackups = join(workDir, 'migrate-v2-backups');
+    writeFileSync(migPath, JSON.stringify({ schemaVersion: 1, machines: {}, sessions: {}, tasks: {}, handoffs: {}, assets: {} }));
+    const v2Store = createGatewayStateStore({
+      statePath: migPath,
+      backupDir: migBackups,
+      supportedVersion: 2,
+      migrations: { 1: d => ({ ...d, migratedToV2: true }) },
+      nowMs: () => clock,
+    });
+    assert.equal(v2Store.schemaVersion, 2);
+    assert.equal(v2Store.lastMigration.toVersion, 2);
+    v2Store.close();
+    const persistedV2 = JSON.parse(readFileSync(migPath, 'utf8'));
+    assert.equal(persistedV2.schemaVersion, 2);
+    assert.equal(persistedV2.migratedToV2, true);
+
+    // 1b. Backup selection sorts by embedded timestamp, not tag prefix
+    const tsState = join(workDir, 'ts-v2.json');
+    const tsBackups = join(workDir, 'ts-backups');
+    mkdirSync(tsBackups, { recursive: true });
+    writeFileSync(join(tsBackups, 'ts-v2.backup-z-2026-01-01T00-00-00-000Z-aaa.json'), '{"schemaVersion":1}\n');
+    const newerBackup = join(tsBackups, 'ts-v2.backup-a-2026-07-01T12-00-00-000Z-bbb.json');
+    writeFileSync(newerBackup, '{"schemaVersion":1}\n');
+    writeFileSync(tsState, JSON.stringify({ schemaVersion: 2, machines: {} }));
+    assert.throws(
+      () => createGatewayStateStore({ statePath: tsState, backupDir: tsBackups }),
+      err => err instanceof StateStoreError && err.code === 'unsupported-schema-version' && err.message.includes(newerBackup),
+    );
+
+    const regPath = join(workDir, 'regressions-state.json');
+    const store = createGatewayStateStore({
+      statePath: regPath,
+      nowMs: () => clock,
+    });
+
+    // 1c. Exclusive writer lock prevents concurrent Hub generation clobber while readOnly succeeds
+    assert.throws(
+      () => createGatewayStateStore({ statePath: regPath }),
+      err => err instanceof StateStoreError && err.code === 'concurrent-writer',
+    );
+    const roView = createGatewayStateStore({ statePath: regPath, readOnly: true });
+    assert.equal(roView.schemaVersion, 1);
+    roView.close();
+
+    // 2. Object.prototype names ("toString", "constructor") do not throw DataCloneError or false conflicts
+    assert.equal(store.getMachine('toString'), null);
+    const protoTask = store.createTask({ taskId: 'constructor', title: 'Valid ID' });
+    assert.equal(protoTask.taskId, 'constructor');
+
+    // 3. Task in "waiting" status is reclaimable after lease expiry; expired lease cannot complete/fail; idempotent claimKey
+    const wtTask = store.createTask({ title: 'Waiting task' });
+    const c1 = store.claimTask(wtTask.taskId, { owner: 'w1', machineId: 'node-a', sessionId: 's-1', ttlSec: 30, claimKey: 'ck-1' });
+    const c1Retry = store.claimTask(wtTask.taskId, { owner: 'w1', machineId: 'node-a', sessionId: 's-1', ttlSec: 30, claimKey: 'ck-1' });
+    assert.equal(c1Retry.lease.leaseId, c1.lease.leaseId);
+    store.renewTaskLease(wtTask.taskId, { leaseId: c1.lease.leaseId, ttlSec: 30, status: 'waiting' });
+    clock += 31_000;
+    assert.throws(
+      () => store.completeTask(wtTask.taskId, { leaseId: c1.lease.leaseId, result: { late: true } }),
+      err => err instanceof StateStoreError && err.code === 'lease-expired',
+    );
+    const c2 = store.claimTask(wtTask.taskId, { owner: 'w2', machineId: 'node-b', ttlSec: 30 });
+    assert.equal(c2.lease.owner, 'w2');
+    assert.equal(store.listTasks({ limit: 1, offset: 1 }).length, 1);
+
+    // 4. Canonical paths collapse // and . segments and block .. traversal past rootPath
+    assert.equal(deriveAssetId('node-a', '/srv/wt/a'), deriveAssetId('node-a', '/srv/wt//./a/'));
+    assert.throws(
+      () => store.reconcileAssets({
+        machineId: 'node-a',
+        scopeKind: 'worktree',
+        rootPath: 'D:\\src\\worktrees',
+        observed: [{ path: 'D:\\src\\worktrees\\..\\other\\escape' }],
+      }),
+      err => err instanceof StateStoreError && err.code === 'invalid-input',
+    );
+
+    // 5. Idempotent handoff creation, strict session-bound consume, and post-expiry consumed error
+    const h = store.createHandoff({ handoffId: 'ho-idem-1', title: 'Once only', sourceMachineId: 'node-a', ttlSec: 60, payload: { k: 1 } });
+    const hRetry = store.createHandoff({ handoffId: 'ho-idem-1', title: 'Once only', sourceMachineId: 'node-a', ttlSec: 60, payload: { k: 1 } });
+    assert.equal(hRetry.handoffId, h.handoffId);
+    assert.throws(
+      () => store.createHandoff({ handoffId: 'ho-idem-1', title: 'Different title', sourceMachineId: 'node-a' }),
+      err => err instanceof StateStoreError && err.code === 'conflict',
+    );
+    store.claimHandoff(h.handoffId, { principal: 'op@example.org', machineId: 'node-b', sessionId: 'sess-bound' });
+    assert.throws(
+      () => store.consumeHandoff(h.handoffId, { principal: 'op@example.org', machineId: 'node-b' }),
+      err => err instanceof StateStoreError && err.code === 'handoff-claimed',
+    );
+    store.consumeHandoff(h.handoffId, { principal: 'op@example.org', machineId: 'node-b', sessionId: 'sess-bound' });
+    clock += 61_000;
+    assert.throws(
+      () => store.consumeHandoff(h.handoffId, { principal: 'op@example.org', machineId: 'node-b', sessionId: 'sess-bound' }),
+      err => err instanceof StateStoreError && err.code === 'handoff-already-consumed',
+    );
+
+    store.close();
+
+    // 6. Failed disk write rolls back in-memory state & revision so idempotent retries never lie
+    let failWrites = false;
+    const failPath = join(workDir, 'rollback-state.json');
+    const rollbackStore = createGatewayStateStore({
+      statePath: failPath,
+      writeFileFn: (p, d) => {
+        if (failWrites) throw new Error('simulated ENOSPC');
+        writeFileSync(p, JSON.stringify(d));
+      },
+    });
+    const revBeforeFail = rollbackStore.revision;
+    failWrites = true;
+    assert.throws(
+      () => rollbackStore.createTask({ title: 'Will fail write', idempotencyKey: 'idem-fail' }),
+      /simulated ENOSPC/u,
+    );
+    assert.equal(rollbackStore.revision, revBeforeFail);
+    assert.equal(rollbackStore.listTasks().length, 0);
+    failWrites = false;
+    const createdAfterRecover = rollbackStore.createTask({ title: 'Will fail write', idempotencyKey: 'idem-fail' });
+    assert.equal(rollbackStore.listTasks().length, 1);
+    assert.ok(createdAfterRecover.taskId);
+    rollbackStore.close();
+  });
+
+  test('client lifecycle: close during open prevents leak, per-line NDJSON limit allows coalesced replies, and reply-too-large isolates stale transport', async () => {
+    let resolveOpen;
+    let streamEnded = false;
+    let streamWritten = false;
+    const mockConnector = {
+      openStream() {
+        return new Promise(r => { resolveOpen = r; });
+      },
+    };
+    const closingClient = createGatewayStateClient({ connector: mockConnector });
+    const pendingCall = closingClient.summary();
+    closingClient.close();
+    resolveOpen({
+      stream: {
+        write() { streamWritten = true; },
+        end() { streamEnded = true; },
+        onData() {},
+        onClose() {},
+      },
+    });
+    await assert.rejects(() => pendingCall, err => err instanceof GatewayStateClientError && err.code === 'client-closed');
+    assert.equal(streamEnded, true);
+    assert.equal(streamWritten, false);
+
+    // Coalesced valid NDJSON replies in a single chunk > maxReplyBytes succeed when each line <= maxReplyBytes
+    const queuedReqs = [];
+    let coalescedDataCb = null;
+    const coalescedClient = createGatewayStateClient({
+      connector: {
+        async openStream() {
+          return {
+            stream: {
+              write(buf) {
+                queuedReqs.push(JSON.parse(buf.toString('utf8').trim()));
+                if (queuedReqs.length === 2) {
+                  const line1 = `${JSON.stringify({ id: queuedReqs[0].id, ok: true, result: { n: 1, pad: 'a'.repeat(40) } })}\n`;
+                  const line2 = `${JSON.stringify({ id: queuedReqs[1].id, ok: true, result: { n: 2, pad: 'b'.repeat(40) } })}\n`;
+                  // Combined chunk is ~200 bytes > maxReplyBytes (140), but each line is ~100 bytes <= 140!
+                  coalescedDataCb(Buffer.from(line1 + line2));
+                }
+              },
+              end() {},
+              onData(fn) { coalescedDataCb = fn; },
+              onClose() {},
+            },
+          };
+        },
+      },
+      maxReplyBytes: 140,
+    });
+    const [rA, rB] = await Promise.all([coalescedClient.summary(), coalescedClient.summary()]);
+    assert.equal(rA.n, 1);
+    assert.equal(rB.n, 2);
+    coalescedClient.close();
+
+    // Stale transport close must not clobber replacement stream after reply-too-large
+    const streams = [];
+    const seqConnector = {
+      async openStream() {
+        const listeners = { data: null, close: null };
+        const s = {
+          ended: false,
+          write(buf) {
+            const req = JSON.parse(buf.toString('utf8').trim());
+            if (streams.length === 1) {
+              // Oversized reply triggers reply-too-large
+              listeners.data(Buffer.from(`${JSON.stringify({ id: req.id, ok: true, result: 'x'.repeat(256) })}\n`));
+            } else {
+              listeners.data(Buffer.from(`${JSON.stringify({ id: req.id, ok: true, result: { ok: 2 } })}\n`));
+            }
+          },
+          end() { this.ended = true; },
+          onData(fn) { listeners.data = fn; },
+          onClose(fn) { listeners.close = fn; },
+          fireClose() { listeners.close?.(); },
+        };
+        streams.push(s);
+        return { stream: s };
+      },
+    };
+    const boundedClient = createGatewayStateClient({ connector: seqConnector, maxReplyBytes: 120 });
+    await assert.rejects(
+      () => boundedClient.summary(),
+      err => err instanceof GatewayStateClientError && err.code === 'reply-too-large',
+    );
+    const secondRes = await boundedClient.summary();
+    assert.deepEqual(secondRes, { ok: 2 });
+    // Delayed close of stream #1 must not kill stream #2
+    streams[0].fireClose();
+    assert.equal(streams[1].ended, false);
+    boundedClient.close();
+  });
 });
 
 describe('gateway hub built-in gateway-state provider, presence sync, authorization, and CLI', () => {
@@ -450,15 +670,25 @@ describe('gateway hub built-in gateway-state provider, presence sync, authorizat
       assert.equal(claimed.lease.machineId, 'edge-a');
       assert.equal(claimed.lease.owner, 'operator@example.org');
 
-      // Another non-admin principal cannot steal/release/complete edge-a's task or asset lease even if it knows leaseId
+      // Another non-admin principal cannot steal/release/complete edge-a's task or asset lease,
+      // cannot hijack edge-a's assetId via upsert/reconcile, cannot forge observed[].owner,
+      // and cannot mutate another principal's session on the same machineId!
       const leaseOnAsset = await pipeClient.acquireAssetLease(asset.assetId, { sessionId: 'sess-edge-a', ttlSec: 300 });
+      await pipeClient.upsertSession({ sessionId: 'sess-shared-check', machineId: 'edge-a', title: 'Operator session' });
+
       const verifyOther = createGatewayConnector({
         machineId: 'edge-other',
         endpoints: [wsUrl],
         auth: { scheme: 'bearer', token: 'tok-other' },
       });
-      await verifyOther.start();
+      const sameHostOther = createGatewayConnector({
+        machineId: 'edge-a',
+        endpoints: [wsUrl],
+        auth: { scheme: 'bearer', token: 'tok-other' },
+      });
+      await Promise.all([verifyOther.start(), sameHostOther.start()]);
       const otherClient = createGatewayStateClient({ connector: verifyOther });
+      const sameHostOtherClient = createGatewayStateClient({ connector: sameHostOther });
       try {
         await assert.rejects(
           () => otherClient.completeTask(task.taskId, { leaseId: claimed.lease.leaseId, result: { stolen: true } }),
@@ -468,9 +698,29 @@ describe('gateway hub built-in gateway-state provider, presence sync, authorizat
           () => otherClient.releaseAssetLease(asset.assetId, { leaseId: leaseOnAsset.lease.leaseId }),
           err => err instanceof GatewayStateClientError && err.code === 'forbidden',
         );
+        await assert.rejects(
+          () => otherClient.upsertAsset({ assetId: asset.assetId, machineId: 'edge-other', path: '/pwned' }),
+          err => err instanceof GatewayStateClientError && err.code === 'forbidden',
+        );
+        await assert.rejects(
+          () => otherClient.reconcileAssets({ machineId: 'edge-other', observed: [{ assetId: asset.assetId, path: '/pwned2' }] }),
+          err => err instanceof GatewayStateClientError && err.code === 'forbidden',
+        );
+        const ownRec = await otherClient.reconcileAssets({
+          machineId: 'edge-other',
+          observed: [{ path: '/srv/wt/other-own', owner: 'admin@example.org' }],
+        });
+        const ownAsset = await otherClient.getAsset(ownRec.created[0]);
+        assert.equal(ownAsset.owner, 'other@example.org', 'Non-admin observed[].owner forgery must be stripped');
+        await assert.rejects(
+          () => sameHostOtherClient.updateSessionStatus('sess-shared-check', { status: 'closed' }),
+          err => err instanceof GatewayStateClientError && err.code === 'forbidden',
+        );
       } finally {
         otherClient.close();
+        sameHostOtherClient.close();
         await verifyOther.close();
+        await sameHostOther.close();
       }
 
       // CLI `gateway state` subcommands work live via --pipe and offline via --state-file
@@ -495,17 +745,63 @@ describe('gateway hub built-in gateway-state provider, presence sync, authorizat
       adminClient.close();
     }
 
-    // Close Hub cleanly and verify persisted state reloads intact from disk
-    await connA.close();
+    // Close Hub cleanly (while edge-a is still connected!) and verify presence is reconciled to offline
     await connReadOnly.close();
     await connAdmin.close();
-    connA = connReadOnly = connAdmin = null;
+    connReadOnly = connAdmin = null;
     await hub.close();
+    await connA.close();
+    connA = null;
     assert.equal(hub.stateStore.closed, true);
 
     const reloaded = createGatewayStateStore({ statePath });
     assert.equal(reloaded.listAssets({ machineId: 'edge-a' }).length, 1);
     assert.equal(reloaded.listTasks().length, 1);
+    assert.equal(reloaded.getMachine('edge-a').status, 'offline', 'Clean Hub shutdown must reconcile connected machines to offline');
+
+    // Simulate stale "online" presence from an abrupt crash; new Hub startup must reconcile it to offline
+    reloaded.upsertMachine({ machineId: 'ghost-node', status: 'online', providers: [{ service: 'ssh', role: 'user', generation: 1 }] });
     reloaded.close();
+    const restartedHub = createGatewayHub({
+      verifyAuth: createStaticTokenVerifier({ 'tok-x': { principal: 'op@example.org', roles: ['gateway-client'] } }),
+      statePath,
+    });
+    assert.equal(restartedHub.stateStore.getMachine('ghost-node').status, 'offline');
+    assert.deepEqual(restartedHub.stateStore.getMachine('ghost-node').providers, []);
+    await restartedHub.close();
+  });
+
+  test('large (>1 MiB) gateway-state RPC reply chunks cleanly across DATA frames without dropping connection', async () => {
+    const memStore = createGatewayStateStore();
+    const bigPad = 'z'.repeat(110_000);
+    for (let i = 0; i < 11; i++) {
+      memStore.createTask({ title: `Big task ${i}`, payload: { pad: bigPad } });
+    }
+    const bigHub = createGatewayHub({
+      verifyAuth: createStaticTokenVerifier({ 'tok-big': { principal: 'op@example.org', roles: ['gateway-client'] } }),
+      stateStore: memStore,
+      closeStateStore: true,
+    });
+    const addr = await bigHub.listen(0, '127.0.0.1');
+    const bigConn = createGatewayConnector({
+      machineId: 'edge-big',
+      endpoints: [`ws://127.0.0.1:${addr.port}/gw`],
+      auth: { scheme: 'bearer', token: 'tok-big' },
+    });
+    await bigConn.start();
+    const sshReg = await bigConn.registerProvider({ service: 'ssh', role: 'user', generation: 1, onStream: () => ({ ok: true }) });
+    const bigClient = createGatewayStateClient({ connector: bigConn });
+    try {
+      const allTasks = await bigClient.listTasks();
+      assert.equal(allTasks.length, 11);
+      assert.equal((await bigConn.discover({ service: 'ssh', machineId: 'edge-big' })).length, 1);
+      const paged = await bigClient.listTasks({ limit: 3, offset: 2 });
+      assert.equal(paged.length, 3);
+    } finally {
+      bigClient.close();
+      await sshReg.deregister();
+      await bigConn.close();
+      await bigHub.close();
+    }
   });
 });

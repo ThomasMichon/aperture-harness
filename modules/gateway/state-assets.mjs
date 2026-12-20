@@ -1,29 +1,48 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { posix as posixPath, win32 as win32Path } from 'node:path';
 import { assertValidName } from './protocol.mjs';
 
 const ASSET_KINDS = new Set(['worktree', 'repo', 'artifact', 'prototype']);
 const ASSET_STATUSES = new Set(['active', 'idle', 'missing', 'archived']);
 const MAX_RECONCILE_ITEMS = 2000;
 
+function isWindowsStylePath(p) {
+  return /^[A-Za-z]:/u.test(p) || p.startsWith('\\\\') || /^\/\/[^/]/u.test(p);
+}
+
 export function normalizeAssetPath(rawPath, StateStoreError) {
   if (typeof rawPath !== 'string') {
     throw new StateStoreError('invalid-input', 'Asset path must be a non-empty string');
   }
-  const trimmed = rawPath.trim();
+  let trimmed = rawPath.trim();
   if (!trimmed || trimmed.length > 1024) {
     throw new StateStoreError('invalid-input', 'Asset path must be 1..1024 characters');
   }
-  if (/^[A-Za-z]:[\\/]*$/u.test(trimmed)) {
-    return `${trimmed[0].toUpperCase()}:\\`;
+  if (trimmed.startsWith('\\\\?\\UNC\\')) {
+    trimmed = `\\\\${trimmed.slice(8)}`;
+  } else if (trimmed.startsWith('\\\\?\\')) {
+    trimmed = trimmed.slice(4);
   }
-  if (/^\/+$/u.test(trimmed)) return '/';
-  return trimmed.replace(/[\\/]+$/u, '');
+
+  if (isWindowsStylePath(trimmed)) {
+    const winRaw = trimmed.replaceAll('/', '\\');
+    const normalized = win32Path.normalize(winRaw);
+    if (/^[A-Za-z]:\\*$/u.test(normalized)) {
+      return `${normalized[0].toUpperCase()}:\\`;
+    }
+    const clean = normalized.replace(/\\+$/u, '');
+    return /^[A-Za-z]:/u.test(clean) ? `${clean[0].toUpperCase()}${clean.slice(1)}` : clean;
+  }
+
+  const normalized = posixPath.normalize(trimmed.replaceAll('\\', '/'));
+  if (normalized === '/' || /^\/+$/u.test(normalized)) return '/';
+  return normalized.replace(/\/+$/u, '');
 }
 
 export function canonicalAssetPathKey(rawPath, StateStoreError) {
   const norm = normalizeAssetPath(rawPath, StateStoreError);
   const slash = norm.replaceAll('\\', '/');
-  if (/^[A-Za-z]:\//u.test(slash) || /^[A-Za-z]:$/u.test(slash)) {
+  if (/^[A-Za-z]:\//u.test(slash) || /^[A-Za-z]:$/u.test(slash) || slash.startsWith('//')) {
     return slash.toLowerCase();
   }
   return slash;
@@ -67,6 +86,7 @@ export function createAssetCatalogOps({
     parseTtlSec,
     isLeaseLive,
     checkExpectedRevision,
+    applyPagination,
   } = helpers;
 
   function upsertAsset({
@@ -90,7 +110,13 @@ export function createAssetCatalogOps({
     const doc = getDoc();
     const normalizedPath = normalizeAssetPath(path, StateStoreError);
     const id = assetId ? assertValidId(assetId, 'assetId') : deriveAssetId(machineId, normalizedPath, StateStoreError);
-    const existing = doc.assets[id] || null;
+    const existing = Object.hasOwn(doc.assets, id) ? doc.assets[id] : null;
+    if (existing && existing.machineId !== machineId) {
+      throw new StateStoreError(
+        'conflict',
+        `Asset "${id}" already belongs to machine "${existing.machineId}" and cannot be reassigned to "${machineId}"`,
+      );
+    }
     if (existing) checkExpectedRevision(existing, expectedRevision, `assets/${id}`);
     else if (expectedRevision !== undefined && expectedRevision !== 0) {
       checkExpectedRevision(null, expectedRevision, `assets/${id}`);
@@ -130,8 +156,12 @@ export function createAssetCatalogOps({
       updatedAt: nowIso,
       revision: 0,
     };
+    const prevRecord = existing;
     doc.assets[id] = deepMergePreservingUnknown(base, patch);
-    commitMutation();
+    commitMutation(() => {
+      if (prevRecord) doc.assets[id] = prevRecord;
+      else delete doc.assets[id];
+    });
     return structuredClone(doc.assets[id]);
   }
 
@@ -156,6 +186,7 @@ export function createAssetCatalogOps({
     }
 
     // Pre-validate every entry so malformed batches never partially mutate in-memory state.
+    const doc = getDoc();
     const prepared = [];
     for (const item of observed) {
       if (!isPlainObject(item)) {
@@ -171,20 +202,32 @@ export function createAssetCatalogOps({
         throw new StateStoreError('invalid-input', `Observed asset path "${normPath}" outside rootPath "${normalizedRoot}"`);
       }
       const id = item.assetId ? assertValidId(item.assetId, 'assetId') : deriveAssetId(machineId, normPath, StateStoreError);
+      const existing = Object.hasOwn(doc.assets, id) ? doc.assets[id] : null;
+      if (existing && existing.machineId !== machineId) {
+        throw new StateStoreError(
+          'conflict',
+          `Observed assetId "${id}" belongs to machine "${existing.machineId}", not "${machineId}"`,
+        );
+      }
       const metadata = item.metadata !== undefined ? assertBoundedJson(item.metadata, 'metadata') : undefined;
       prepared.push({ item, normPath, kind, id, metadata });
     }
 
-    const doc = getDoc();
     const now = nowMs();
     const nowIso = new Date(now).toISOString();
     const seenIds = new Set();
     const created = [];
     const updated = [];
 
+    const prevEntries = new Map();
+    const recordPrev = id => {
+      if (!prevEntries.has(id)) prevEntries.set(id, Object.hasOwn(doc.assets, id) ? doc.assets[id] : undefined);
+    };
+
     for (const { item, normPath, kind, id, metadata } of prepared) {
       seenIds.add(id);
-      const existing = doc.assets[id] || null;
+      recordPrev(id);
+      const existing = Object.hasOwn(doc.assets, id) ? doc.assets[id] : null;
       const patch = {
         assetId: id,
         kind,
@@ -203,6 +246,7 @@ export function createAssetCatalogOps({
         doc.assets[id] = deepMergePreservingUnknown(existing, patch);
         updated.push(id);
       } else {
+        // Disk probes never assert Gateway ownership; initialize strictly from Gateway-authorized defaultOwner.
         doc.assets[id] = {
           assetId: id,
           kind,
@@ -211,7 +255,7 @@ export function createAssetCatalogOps({
           repo: item.repo ?? null,
           branch: item.branch ?? null,
           headSha: item.headSha ?? null,
-          owner: item.owner ?? (defaultOwner ? String(defaultOwner) : null),
+          owner: defaultOwner ? String(defaultOwner) : null,
           status: 'active',
           lease: null,
           metadata: metadata ?? {},
@@ -234,6 +278,7 @@ export function createAssetCatalogOps({
       totalInScope += 1;
       if (seenIds.has(id)) continue;
       if (asset.status !== 'missing' && asset.status !== 'archived') {
+        recordPrev(id);
         doc.assets[id] = deepMergePreservingUnknown(asset, {
           status: 'missing',
           updatedAt: nowIso,
@@ -250,7 +295,12 @@ export function createAssetCatalogOps({
       }
     }
 
-    commitMutation();
+    commitMutation(() => {
+      for (const [id, prev] of prevEntries.entries()) {
+        if (prev === undefined) delete doc.assets[id];
+        else doc.assets[id] = prev;
+      }
+    });
     return {
       machineId,
       scopeKind: scopeKind || null,
@@ -310,7 +360,7 @@ export function createAssetCatalogOps({
       updatedAt: nowIso,
       revision: existing.revision + 1,
     });
-    commitMutation();
+    commitMutation(() => { doc.assets[assetId] = existing; });
     return { asset: structuredClone(doc.assets[assetId]), lease: structuredClone(lease) };
   }
 
@@ -335,7 +385,7 @@ export function createAssetCatalogOps({
       updatedAt: nowIso,
       revision: existing.revision + 1,
     });
-    commitMutation();
+    commitMutation(() => { doc.assets[assetId] = existing; });
     return { asset: structuredClone(doc.assets[assetId]), lease: structuredClone(lease) };
   }
 
@@ -354,7 +404,7 @@ export function createAssetCatalogOps({
       updatedAt: currentIso(),
       revision: existing.revision + 1,
     });
-    commitMutation();
+    commitMutation(() => { doc.assets[assetId] = existing; });
     return structuredClone(doc.assets[assetId]);
   }
 
@@ -382,7 +432,7 @@ export function createAssetCatalogOps({
       out.push(structuredClone(a));
     }
     out.sort((a, b) => a.machineId.localeCompare(b.machineId) || a.path.localeCompare(b.path));
-    return out;
+    return applyPagination(out, filter);
   }
 
   return {

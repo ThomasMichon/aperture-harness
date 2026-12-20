@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { openPipeStream } from './ssh-bridge.mjs';
-import { GATEWAY_STATE_SERVICE, MAX_STATE_MESSAGE_BYTES } from './state-service.mjs';
+import { GATEWAY_STATE_SERVICE, MAX_STATE_REPLY_BYTES } from './state-service.mjs';
 
 export class GatewayStateClientError extends Error {
   constructor(code, message, detail = null) {
@@ -22,6 +22,7 @@ export function createGatewayStateClient({
   pipePath = null,
   machineId = null,
   timeoutMs = 15_000,
+  maxReplyBytes = MAX_STATE_REPLY_BYTES,
 } = {}) {
   if (!connector && !pipePath) {
     throw new Error('createGatewayStateClient requires either connector or pipePath');
@@ -41,19 +42,31 @@ export function createGatewayStateClient({
     }
   }
 
-  function onIncomingData(chunk) {
-    if (readBuf.length + chunk.length > MAX_STATE_MESSAGE_BYTES) {
-      const err = new GatewayStateClientError('reply-too-large', 'Gateway state reply exceeds limit');
-      transport?.close();
-      transport = null;
-      failAllPending(err);
+  function failOversizedReply(activeT) {
+    const err = new GatewayStateClientError('reply-too-large', `Gateway state reply exceeds limit (${maxReplyBytes} bytes)`);
+    transport = null;
+    readBuf = Buffer.alloc(0);
+    failAllPending(err);
+    activeT.close();
+  }
+
+  function onIncomingData(activeT, chunk) {
+    if (transport !== activeT) return;
+    const incoming = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    if (incoming.indexOf(0x0a) === -1 && readBuf.length + incoming.length > maxReplyBytes) {
+      failOversizedReply(activeT);
       return;
     }
-    readBuf = readBuf.length ? Buffer.concat([readBuf, chunk]) : Buffer.from(chunk);
+    readBuf = readBuf.length ? Buffer.concat([readBuf, incoming]) : incoming;
     let nl;
-    while ((nl = readBuf.indexOf(0x0a)) !== -1) {
-      const line = readBuf.subarray(0, nl).toString('utf8').trim();
+    while (transport === activeT && (nl = readBuf.indexOf(0x0a)) !== -1) {
+      const lineBuf = readBuf.subarray(0, nl);
       readBuf = readBuf.subarray(nl + 1);
+      if (lineBuf.length > maxReplyBytes) {
+        failOversizedReply(activeT);
+        return;
+      }
+      const line = lineBuf.toString('utf8').trim();
       if (!line) continue;
       let msg;
       try { msg = JSON.parse(line); }
@@ -68,9 +81,13 @@ export function createGatewayStateClient({
         entry.reject(new GatewayStateClientError(msg.code || 'state-error', msg.message || 'Gateway state error', msg.detail ?? null));
       }
     }
+    if (transport === activeT && readBuf.length > maxReplyBytes) {
+      failOversizedReply(activeT);
+    }
   }
 
-  function onTransportClosed() {
+  function onTransportClosed(activeT) {
+    if (transport !== activeT) return;
     transport = null;
     readBuf = Buffer.alloc(0);
     failAllPending(new GatewayStateClientError('stream-closed', 'Gateway state stream closed'));
@@ -90,13 +107,17 @@ export function createGatewayStateClient({
             machineId,
             timeoutMs,
           });
+          if (closed) {
+            stream.end(0, 'client-closed-during-open');
+            throw new GatewayStateClientError('client-closed', 'Gateway state client is closed');
+          }
           const t = {
             write: buf => stream.write(buf),
             close: () => stream.end(0, 'client-close'),
           };
-          stream.onData(onIncomingData);
-          stream.onClose(onTransportClosed);
           transport = t;
+          stream.onData(chunk => onIncomingData(t, chunk));
+          stream.onClose(() => onTransportClosed(t));
           return t;
         }
         const { socket, initialData } = await openPipeStream(pipePath, {
@@ -105,15 +126,19 @@ export function createGatewayStateClient({
           machineId,
           timeoutMs,
         });
+        if (closed) {
+          try { socket.end(); } catch {}
+          throw new GatewayStateClientError('client-closed', 'Gateway state client is closed');
+        }
         const t = {
           write: buf => socket.write(buf),
           close: () => { try { socket.end(); } catch {} },
         };
-        socket.on('data', onIncomingData);
-        socket.on('close', onTransportClosed);
-        socket.on('error', () => onTransportClosed());
         transport = t;
-        if (initialData?.length) onIncomingData(initialData);
+        socket.on('data', chunk => onIncomingData(t, chunk));
+        socket.on('close', () => onTransportClosed(t));
+        socket.on('error', () => onTransportClosed(t));
+        if (initialData?.length) onIncomingData(t, initialData);
         return t;
       } finally {
         opening = null;

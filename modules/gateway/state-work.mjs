@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { canonicalJson } from './auth.mjs';
 import { assertValidName } from './protocol.mjs';
 
 const TASK_KINDS = new Set(['task', 'ask', 'review', 'maintenance']);
@@ -25,6 +26,7 @@ export function createWorkRoutingOps({
     normalizeStringList,
     isLeaseLive,
     checkExpectedRevision,
+    applyPagination,
   } = helpers;
 
   // --- Tasks / Asks ---
@@ -81,7 +83,7 @@ export function createWorkRoutingOps({
       revision: 1,
     };
     doc.tasks[id] = rec;
-    commitMutation();
+    commitMutation(() => { delete doc.tasks[id]; });
     return structuredClone(rec);
   }
 
@@ -90,6 +92,7 @@ export function createWorkRoutingOps({
     machineId,
     sessionId = null,
     ttlSec = 300,
+    claimKey = null,
     expectedRevision = undefined,
   }) {
     assertOpen();
@@ -98,10 +101,24 @@ export function createWorkRoutingOps({
       throw new StateStoreError('invalid-input', 'claimTask requires owner');
     }
     assertValidName(machineId, 'machineId');
+    const normOwner = owner.trim();
+    const normSession = sessionId ? assertValidId(sessionId, 'sessionId') : null;
+    const normClaimKey = claimKey ? String(claimKey).trim() : null;
     const ttl = parseTtlSec(ttlSec, 300);
     const doc = getDoc();
     const existing = doc.tasks[taskId];
     if (!existing) throw new StateStoreError('not-found', `Task not found: ${taskId}`);
+
+    const now = nowMs();
+    const liveClaim = isLeaseLive(existing.claim, now);
+    // Repeat-safe retry of an already-succeeded claim when caller provides a matching claimKey.
+    if (normClaimKey && liveClaim && existing.claim.claimKey === normClaimKey
+      && existing.claim.owner === normOwner
+      && existing.claim.machineId === machineId
+      && existing.claim.sessionId === normSession) {
+      return { task: structuredClone(existing), lease: structuredClone(existing.claim) };
+    }
+
     checkExpectedRevision(existing, expectedRevision, `tasks/${taskId}`);
 
     if (existing.targetMachineId && existing.targetMachineId !== machineId) {
@@ -111,10 +128,8 @@ export function createWorkRoutingOps({
       );
     }
 
-    const now = nowMs();
-    const liveClaim = isLeaseLive(existing.claim, now);
     if (existing.status !== 'queued') {
-      const reclaimable = (existing.status === 'claimed' || existing.status === 'running') && !liveClaim;
+      const reclaimable = (existing.status === 'claimed' || existing.status === 'running' || existing.status === 'waiting') && !liveClaim;
       if (!reclaimable) {
         throw new StateStoreError(
           'lease-conflict',
@@ -127,9 +142,10 @@ export function createWorkRoutingOps({
     const nowIso = new Date(now).toISOString();
     const lease = {
       leaseId: `lease-${randomUUID().slice(0, 12)}`,
-      owner: owner.trim(),
+      owner: normOwner,
       machineId,
-      sessionId: sessionId ? assertValidId(sessionId, 'sessionId') : null,
+      sessionId: normSession,
+      ...(normClaimKey ? { claimKey: normClaimKey } : {}),
       acquiredAt: nowIso,
       expiresAt: new Date(now + ttl * 1000).toISOString(),
     };
@@ -139,7 +155,7 @@ export function createWorkRoutingOps({
       updatedAt: nowIso,
       revision: existing.revision + 1,
     });
-    commitMutation();
+    commitMutation(() => { doc.tasks[taskId] = existing; });
     return { task: structuredClone(doc.tasks[taskId]), lease: structuredClone(lease) };
   }
 
@@ -168,7 +184,7 @@ export function createWorkRoutingOps({
       updatedAt: nowIso,
       revision: existing.revision + 1,
     });
-    commitMutation();
+    commitMutation(() => { doc.tasks[taskId] = existing; });
     return { task: structuredClone(doc.tasks[taskId]), lease: structuredClone(updatedClaim) };
   }
 
@@ -192,7 +208,7 @@ export function createWorkRoutingOps({
       updatedAt: nowIso,
       revision: existing.revision + 1,
     });
-    commitMutation();
+    commitMutation(() => { doc.tasks[taskId] = existing; });
     return structuredClone(doc.tasks[taskId]);
   }
 
@@ -206,12 +222,16 @@ export function createWorkRoutingOps({
     if (['completed', 'failed', 'cancelled'].includes(existing.status)) {
       throw new StateStoreError('conflict', `Task ${taskId} is already terminal (status="${existing.status}")`);
     }
+    const now = nowMs();
     if (terminalStatus !== 'cancelled' && !force) {
       if (!existing.claim || existing.claim.leaseId !== leaseId) {
         throw new StateStoreError('lease-conflict', `Task ${taskId} requires matching active leaseId to transition to ${terminalStatus}`);
       }
+      if (!isLeaseLive(existing.claim, now)) {
+        throw new StateStoreError('lease-expired', `Task ${taskId} lease ${leaseId} has expired; reclaim before marking ${terminalStatus}`);
+      }
     }
-    const nowIso = currentIso();
+    const nowIso = new Date(now).toISOString();
     doc.tasks[taskId] = deepMergePreservingUnknown(existing, {
       status: terminalStatus,
       claim: null,
@@ -220,7 +240,7 @@ export function createWorkRoutingOps({
       updatedAt: nowIso,
       revision: existing.revision + 1,
     });
-    commitMutation();
+    commitMutation(() => { doc.tasks[taskId] = existing; });
     return structuredClone(doc.tasks[taskId]);
   }
 
@@ -243,7 +263,7 @@ export function createWorkRoutingOps({
       out.push(structuredClone(t));
     }
     out.sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')));
-    return out;
+    return applyPagination(out, filter);
   }
 
   // --- Handoffs ---
@@ -269,9 +289,29 @@ export function createWorkRoutingOps({
       assertValidName(targetMachineId, 'targetMachineId');
     }
     const doc = getDoc();
+    const normTitle = title.trim();
+    const normSourceSession = sourceSessionId ? assertValidId(sourceSessionId, 'sourceSessionId') : null;
+    const normTarget = targetMachineId || null;
+    const normAsset = worktreeAssetId ? assertValidId(worktreeAssetId, 'worktreeAssetId') : null;
+    const normCreatedBy = createdBy ? String(createdBy) : null;
+    const normPayload = assertBoundedJson(payload, 'payload');
+    const normMetadata = assertBoundedJson(metadata, 'metadata');
+
     const id = handoffId ? assertValidId(handoffId, 'handoffId') : `handoff-${randomUUID().slice(0, 12)}`;
-    if (doc.handoffs[id]) {
-      throw new StateStoreError('conflict', `Handoff already exists: ${id}`);
+    const existing = doc.handoffs[id];
+    if (existing) {
+      // Caller-supplied handoffId is repeat-safe when creation parameters match verbatim.
+      const sameParams = Boolean(handoffId)
+        && existing.title === normTitle
+        && existing.sourceMachineId === sourceMachineId
+        && (existing.sourceSessionId ?? null) === normSourceSession
+        && (existing.targetMachineId ?? null) === normTarget
+        && (existing.worktreeAssetId ?? null) === normAsset
+        && (existing.createdBy ?? null) === normCreatedBy
+        && canonicalJson(existing.payload ?? {}) === canonicalJson(normPayload)
+        && canonicalJson(existing.metadata ?? {}) === canonicalJson(normMetadata);
+      if (sameParams) return structuredClone(existing);
+      throw new StateStoreError('conflict', `Handoff already exists with different parameters: ${id}`);
     }
     const now = nowMs();
     const nowIso = new Date(now).toISOString();
@@ -282,23 +322,23 @@ export function createWorkRoutingOps({
     const rec = {
       handoffId: id,
       status: 'pending',
-      title: title.trim(),
+      title: normTitle,
       sourceMachineId,
-      sourceSessionId: sourceSessionId ? assertValidId(sourceSessionId, 'sourceSessionId') : null,
-      targetMachineId: targetMachineId || null,
-      worktreeAssetId: worktreeAssetId ? assertValidId(worktreeAssetId, 'worktreeAssetId') : null,
-      createdBy: createdBy ? String(createdBy) : null,
-      payload: assertBoundedJson(payload, 'payload'),
+      sourceSessionId: normSourceSession,
+      targetMachineId: normTarget,
+      worktreeAssetId: normAsset,
+      createdBy: normCreatedBy,
+      payload: normPayload,
       claimedBy: null,
       consumedAt: null,
       expiresAt,
-      metadata: assertBoundedJson(metadata, 'metadata'),
+      metadata: normMetadata,
       createdAt: nowIso,
       updatedAt: nowIso,
       revision: 1,
     };
     doc.handoffs[id] = rec;
-    commitMutation();
+    commitMutation(() => { delete doc.handoffs[id]; });
     return structuredClone(rec);
   }
 
@@ -311,7 +351,7 @@ export function createWorkRoutingOps({
           updatedAt: new Date(now).toISOString(),
           revision: existing.revision + 1,
         });
-        commitMutation();
+        commitMutation(() => { doc.handoffs[existing.handoffId] = existing; });
       }
       throw new StateStoreError('handoff-expired', `Handoff ${existing.handoffId} expired at ${existing.expiresAt}`);
     }
@@ -327,17 +367,20 @@ export function createWorkRoutingOps({
     const doc = getDoc();
     const existing = doc.handoffs[handoffId];
     if (!existing) throw new StateStoreError('not-found', `Handoff not found: ${handoffId}`);
-    const now = nowMs();
-    checkHandoffExpiry(existing, now);
-    if (existing.targetMachineId && existing.targetMachineId !== machineId) {
-      throw new StateStoreError('target-mismatch', `Handoff ${handoffId} targets "${existing.targetMachineId}", not "${machineId}"`);
-    }
     if (existing.status === 'consumed') {
       throw new StateStoreError(
         'handoff-already-consumed',
         `Handoff ${handoffId} was already consumed at ${existing.consumedAt} by ${existing.claimedBy?.principal || 'unknown'}`,
         { claimedBy: existing.claimedBy, consumedAt: existing.consumedAt },
       );
+    }
+    if (existing.status === 'cancelled') {
+      throw new StateStoreError('conflict', `Handoff ${handoffId} is already cancelled`);
+    }
+    const now = nowMs();
+    checkHandoffExpiry(existing, now);
+    if (existing.targetMachineId && existing.targetMachineId !== machineId) {
+      throw new StateStoreError('target-mismatch', `Handoff ${handoffId} targets "${existing.targetMachineId}", not "${machineId}"`);
     }
     if (existing.status !== 'pending') {
       throw new StateStoreError(
@@ -358,7 +401,7 @@ export function createWorkRoutingOps({
       updatedAt: nowIso,
       revision: existing.revision + 1,
     });
-    commitMutation();
+    commitMutation(() => { doc.handoffs[handoffId] = existing; });
     return structuredClone(doc.handoffs[handoffId]);
   }
 
@@ -372,11 +415,6 @@ export function createWorkRoutingOps({
     const doc = getDoc();
     const existing = doc.handoffs[handoffId];
     if (!existing) throw new StateStoreError('not-found', `Handoff not found: ${handoffId}`);
-    const now = nowMs();
-    checkHandoffExpiry(existing, now);
-    if (existing.targetMachineId && existing.targetMachineId !== machineId) {
-      throw new StateStoreError('target-mismatch', `Handoff ${handoffId} targets "${existing.targetMachineId}", not "${machineId}"`);
-    }
     if (existing.status === 'consumed') {
       throw new StateStoreError(
         'handoff-already-consumed',
@@ -384,10 +422,19 @@ export function createWorkRoutingOps({
         { claimedBy: existing.claimedBy, consumedAt: existing.consumedAt },
       );
     }
+    if (existing.status === 'cancelled') {
+      throw new StateStoreError('conflict', `Handoff ${handoffId} cannot be consumed (status="cancelled")`);
+    }
+    const now = nowMs();
+    checkHandoffExpiry(existing, now);
+    if (existing.targetMachineId && existing.targetMachineId !== machineId) {
+      throw new StateStoreError('target-mismatch', `Handoff ${handoffId} targets "${existing.targetMachineId}", not "${machineId}"`);
+    }
+    const normSession = sessionId ? assertValidId(sessionId, 'sessionId') : null;
     if (existing.status === 'claimed') {
       const sameClaimant = existing.claimedBy?.principal === principal.trim()
         && existing.claimedBy?.machineId === machineId
-        && (!existing.claimedBy?.sessionId || !sessionId || existing.claimedBy.sessionId === sessionId);
+        && (!existing.claimedBy?.sessionId || existing.claimedBy.sessionId === normSession);
       if (!sameClaimant) {
         throw new StateStoreError(
           'handoff-claimed',
@@ -403,7 +450,7 @@ export function createWorkRoutingOps({
     const claimant = existing.claimedBy || {
       principal: principal.trim(),
       machineId,
-      sessionId: sessionId ? assertValidId(sessionId, 'sessionId') : null,
+      sessionId: normSession,
       claimedAt: nowIso,
     };
     doc.handoffs[handoffId] = deepMergePreservingUnknown(existing, {
@@ -413,7 +460,7 @@ export function createWorkRoutingOps({
       updatedAt: nowIso,
       revision: existing.revision + 1,
     });
-    commitMutation();
+    commitMutation(() => { doc.handoffs[handoffId] = existing; });
     return structuredClone(doc.handoffs[handoffId]);
   }
 
@@ -431,7 +478,7 @@ export function createWorkRoutingOps({
       updatedAt: currentIso(),
       revision: existing.revision + 1,
     });
-    commitMutation();
+    commitMutation(() => { doc.handoffs[handoffId] = existing; });
     return structuredClone(doc.handoffs[handoffId]);
   }
 
@@ -454,7 +501,7 @@ export function createWorkRoutingOps({
       out.push(structuredClone(h));
     }
     out.sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
-    return out;
+    return applyPagination(out, filter);
   }
 
   return {

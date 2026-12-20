@@ -40,11 +40,14 @@ export async function runGatewayStateCli(subArgs, flags, { resolvePipe }) {
   let client = null;
   let localStore = null;
 
+  const READ_ONLY_SUBCOMMANDS = new Set(['summary', 'machines', 'sessions', 'tasks', 'handoffs', 'assets']);
+
   if (flags['state-file']) {
     localStore = createGatewayStateStore({
       statePath: resolve(flags['state-file']),
       backupDir: flags['backup-dir'] ? resolve(flags['backup-dir']) : null,
       autoMigrate: flags['no-migrate'] ? false : true,
+      readOnly: READ_ONLY_SUBCOMMANDS.has(sub),
     });
   } else {
     const pipePath = resolvePipe();
@@ -56,6 +59,10 @@ export async function runGatewayStateCli(subArgs, flags, { resolvePipe }) {
   }
 
   const target = localStore || client;
+  const pageFlags = {
+    ...(flags.limit !== undefined ? { limit: parseOptionalInt(flags.limit, 'limit') } : {}),
+    ...(flags.offset !== undefined ? { offset: parseOptionalInt(flags.offset, 'offset') } : {}),
+  };
 
   try {
     let output;
@@ -74,6 +81,7 @@ export async function runGatewayStateCli(subArgs, flags, { resolvePipe }) {
           ...(flags.principal ? { principal: flags.principal } : {}),
           ...(flags.capability ? { capability: flags.capability } : {}),
           ...(flags.service ? { service: flags.service } : {}),
+          ...pageFlags,
         });
         break;
 
@@ -83,6 +91,7 @@ export async function runGatewayStateCli(subArgs, flags, { resolvePipe }) {
           ...(flags.status ? { status: flags.status } : {}),
           ...(flags.owner ? { owner: flags.owner } : {}),
           ...(flags.provider ? { provider: flags.provider } : {}),
+          ...pageFlags,
         });
         break;
 
@@ -107,6 +116,7 @@ export async function runGatewayStateCli(subArgs, flags, { resolvePipe }) {
           ...(flags.status ? { status: flags.status } : {}),
           ...(flags.kind ? { kind: flags.kind } : {}),
           ...(flags.machine ? { targetMachineId: flags.machine } : {}),
+          ...pageFlags,
         });
         break;
 
@@ -130,6 +140,7 @@ export async function runGatewayStateCli(subArgs, flags, { resolvePipe }) {
           machineId: flags.machine,
           sessionId: flags.session || null,
           ttlSec: parseOptionalInt(flags.ttl, 'ttl') ?? 300,
+          claimKey: flags['claim-key'] || null,
           expectedRevision: parseOptionalInt(flags['expected-revision'], 'expected-revision'),
         });
         break;
@@ -178,6 +189,7 @@ export async function runGatewayStateCli(subArgs, flags, { resolvePipe }) {
           ...(flags.status ? { status: flags.status } : {}),
           ...(flags['source-machine'] ? { sourceMachineId: flags['source-machine'] } : {}),
           ...(flags['target-machine'] ? { targetMachineId: flags['target-machine'] } : {}),
+          ...pageFlags,
         });
         break;
 
@@ -225,6 +237,7 @@ export async function runGatewayStateCli(subArgs, flags, { resolvePipe }) {
           ...(flags.owner ? { owner: flags.owner } : {}),
           ...(flags.status ? { status: flags.status } : {}),
           ...(flags.leased === true ? { leased: true } : {}),
+          ...pageFlags,
         });
         break;
 
