@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { existsSync, lstatSync, readdirSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import { ChamberError, isPathWithinRoot } from './protocol.mjs';
 
@@ -89,6 +89,20 @@ export function runGitCommand(cwd, args, { timeoutMs = 10_000, extraEnv = {} } =
   });
 }
 
+function readLinkedWorktreeGitDir(dotGitPath, dirPath) {
+  try {
+    const raw = readFileSync(dotGitPath, 'utf8').trim();
+    const m = /^gitdir:\s*(.+)$/imu.exec(raw);
+    if (!m) return null;
+    const rawTarget = m[1].trim();
+    return rawTarget.startsWith('/') || /^[A-Za-z]:/u.test(rawTarget)
+      ? rawTarget
+      : resolve(dirPath, rawTarget);
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Inspects a single Git repo or linked worktree directory without mutating disk state.
  */
@@ -98,19 +112,25 @@ export async function inspectGitWorkspace(dirPath, { timeoutMs = 10_000 } = {}) 
   if (!st) return null;
 
   const isLinkedWorktree = st.isFile();
-  const [branchRes, shaRes, remoteRes, statusRes] = await Promise.all([
+  const linkedGitDir = isLinkedWorktree ? readLinkedWorktreeGitDir(dotGit, dirPath) : null;
+  const [branchRes, shaRes, remoteRes, statusRes, commonDirRes] = await Promise.all([
     runGitCommand(dirPath, ['rev-parse', '--abbrev-ref', 'HEAD'], { timeoutMs }),
     runGitCommand(dirPath, ['rev-parse', 'HEAD'], { timeoutMs }),
     runGitCommand(dirPath, ['remote', 'get-url', 'origin'], { timeoutMs }),
     runGitCommand(dirPath, ['status', '--porcelain'], { timeoutMs }),
+    isLinkedWorktree
+      ? runGitCommand(dirPath, ['rev-parse', '--path-format=absolute', '--git-common-dir'], { timeoutMs })
+      : Promise.resolve({ ok: false, stdout: '' }),
   ]);
 
   const branch = branchRes.ok && branchRes.stdout ? branchRes.stdout : null;
   const headSha = shaRes.ok && shaRes.stdout ? shaRes.stdout : null;
   const parsedRemote = remoteRes.ok ? parseGitRemoteSlug(remoteRes.stdout) : null;
-  const porcelainLines = statusRes.ok && statusRes.stdout
+  const statusKnown = statusRes.ok;
+  const porcelainLines = statusKnown && statusRes.stdout
     ? statusRes.stdout.split(/\r?\n/u).filter(Boolean)
     : [];
+  const gitCommonDir = commonDirRes.ok && commonDirRes.stdout ? commonDirRes.stdout : null;
 
   return {
     kind: isLinkedWorktree ? 'worktree' : 'repo',
@@ -118,9 +138,13 @@ export async function inspectGitWorkspace(dirPath, { timeoutMs = 10_000 } = {}) 
     remoteHost: parsedRemote?.host ?? null,
     branch,
     headSha,
-    dirty: porcelainLines.length > 0,
-    changedFileCount: porcelainLines.length,
+    statusKnown,
+    statusError: statusKnown ? null : (statusRes.stderr || `git status exited ${statusRes.exitCode}`),
+    dirty: statusKnown ? porcelainLines.length > 0 : null,
+    changedFileCount: statusKnown ? porcelainLines.length : null,
     isLinkedWorktree,
+    ...(linkedGitDir ? { gitDir: linkedGitDir } : {}),
+    ...(gitCommonDir ? { gitCommonDir } : {}),
   };
 }
 
@@ -175,20 +199,36 @@ export async function probeWorkspaceRoot({
         branch: gitInfo.branch,
         headSha: gitInfo.headSha,
         metadata: {
+          statusKnown: gitInfo.statusKnown,
           dirty: gitInfo.dirty,
           changedFileCount: gitInfo.changedFileCount,
           isLinkedWorktree: gitInfo.isLinkedWorktree,
           ...(gitInfo.remoteHost ? { remoteHost: gitInfo.remoteHost } : {}),
+          ...(gitInfo.gitDir ? { gitDir: gitInfo.gitDir } : {}),
+          ...(gitInfo.gitCommonDir ? { gitCommonDir: gitInfo.gitCommonDir } : {}),
         },
       });
       // Do not descend inside a discovered Git repo/worktree (avoids scanning submodules/nested build dirs).
       return;
     }
 
-    if (depth >= safeMaxDepth) return;
     let entries;
     try { entries = readdirSync(currentDir, { withFileTypes: true }); }
-    catch { return; }
+    catch {
+      // Unreadable subtree means the scan is incomplete; prevent destructive missing-sweep.
+      truncated = true;
+      return;
+    }
+    if (depth >= safeMaxDepth) {
+      for (const entry of entries) {
+        if (SKIP_SCAN_DIRS.has(entry.name)) continue;
+        if (entry.isDirectory()) {
+          truncated = true;
+          break;
+        }
+      }
+      return;
+    }
     for (const entry of entries) {
       if (observed.length >= safeMaxItems) {
         truncated = true;

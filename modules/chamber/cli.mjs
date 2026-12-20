@@ -13,13 +13,22 @@ import {
   buildChamberContainerSpec, buildWorkspaceContainerSpec,
   loadChamberConfig, validateChamberConfig,
 } from './protocol.mjs';
-import { createChamberSatellite } from './satellite.mjs';
+import { createChamberSatellite, createOciWorkspaceExecRunner } from './satellite.mjs';
 
 export function parseArgs(argv) {
   const positional = [];
   const flags = {};
+  let passthrough = false;
   for (let i = 0; i < argv.length; i++) {
     const t = argv[i];
+    if (passthrough) {
+      positional.push(t);
+      continue;
+    }
+    if (t === '--') {
+      passthrough = true;
+      continue;
+    }
     if (t.startsWith('--')) {
       const body = t.slice(2);
       const eq = body.indexOf('=');
@@ -230,6 +239,13 @@ export async function main(argv = process.argv.slice(2)) {
         });
         await connector.start();
 
+        const execRunner = cfg.policy?.allowHostExec === true
+          ? null
+          : createOciWorkspaceExecRunner({
+            engine: cfg.workspaceDefaults?.ociEngine || 'auto',
+            allowedEngines: cfg.workspaceDefaults?.allowedEngines,
+          });
+
         const satellite = createChamberSatellite({
           machineId: cfg.machineId,
           generation: parseOptionalInt(flags.generation, 'generation') ?? cfg.generation,
@@ -243,6 +259,7 @@ export async function main(argv = process.argv.slice(2)) {
           capabilities: cfg.capabilities || [],
           policy: cfg.policy || {},
           drainGraceMs: cfg.drainGraceMs,
+          execRunner,
           onError(err, ctx) {
             console.error(JSON.stringify({ event: 'chamber-satellite-error', ...ctx, code: err?.code || 'error', message: err?.message || String(err) }));
           },

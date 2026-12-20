@@ -365,6 +365,8 @@ export function buildWorkspaceContainerSpec({
   hostPath,
   containerWorkspacePath = '/workspace',
   readOnlyWorkspace = false,
+  gitCommonDir = null,
+  containerGitCommonDir = null,
   hostVaultRuntimeDir = null,
   containerVaultRuntimeDir = '/run/aperture-vault',
   network = 'none',
@@ -381,6 +383,12 @@ export function buildWorkspaceContainerSpec({
   const mounts = [
     { source: hostPath, target: containerWorkspacePath, readOnly: readOnlyWorkspace === true },
   ];
+  if (gitCommonDir && typeof gitCommonDir === 'string') {
+    const targetGitDir = containerGitCommonDir && containerGitCommonDir.startsWith('/')
+      ? containerGitCommonDir
+      : (gitCommonDir.startsWith('/') ? gitCommonDir : '/workspace-git-common');
+    mounts.push({ source: gitCommonDir, target: targetGitDir, readOnly: readOnlyWorkspace === true });
+  }
   if (hostVaultRuntimeDir) {
     mounts.push({ source: String(hostVaultRuntimeDir), target: containerVaultRuntimeDir, readOnly: true });
   }

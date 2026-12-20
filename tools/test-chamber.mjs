@@ -125,14 +125,16 @@ describe('chamber satellite: config contracts, per-repo account scoping, remote 
       workspaceId: 'ws-demo-1',
       image: 'ghcr.io/example/chamber-workspace@sha256:fedcba9876543210',
       hostPath: '/srv/worktrees/wt-1',
+      gitCommonDir: '/srv/repos/demo/.git',
       network: 'none',
       hostVaultRuntimeDir: '/run/user/1000/aperture-vault',
     });
     assert.equal(wsSpec.keepId, true);
     assert.equal(wsSpec.readOnly, true);
     assert.equal(wsSpec.network, 'none');
-    assert.equal(wsSpec.mounts.length, 2);
+    assert.equal(wsSpec.mounts.length, 3);
     assert.equal(wsSpec.mounts[0].target, '/workspace');
+    assert.equal(wsSpec.mounts[1].source, '/srv/repos/demo/.git');
     assert.equal(computeServiceConfigHash(wsSpec).length, 16);
 
     // Containerfile separates ENTRYPOINT from CMD and serve rejects duplicate --config.
@@ -230,6 +232,7 @@ describe('chamber satellite: end-to-end probe, Gateway leases, isolated exec, PR
     assert.equal(byBranch['main'].kind, 'repo');
     assert.equal(byBranch['feat/chamber-test'].kind, 'worktree');
     assert.equal(byBranch['feat/chamber-test'].metadata.isLinkedWorktree, true);
+    assert.ok(byBranch['feat/chamber-test'].metadata.gitCommonDir, 'Linked worktree probe must expose gitCommonDir for container mounts');
 
     const satConn = await connectAs('ws-probe', 'tok-chamber');
     const sat = createChamberSatellite({
@@ -266,14 +269,16 @@ describe('chamber satellite: end-to-end probe, Gateway leases, isolated exec, PR
         err => err instanceof ChamberClientError && err.code === 'invalid-input',
       );
 
-      const probeRes = await admin.probeAssets({ defaultOwner: 'alice' });
-      assert.equal(probeRes.rootsProbed, 1);
-      assert.equal(probeRes.results[0].observedCount, 2);
-
-      // Truncated probe (maxItems: 1) skips destructive missing-sweep so unseen assets stay active!
+      // Truncated first probe (maxItems: 1) honors admin defaultOwner ('alice') on newly discovered asset!
       const truncProbe = await admin.probeAssets({ maxItems: 1, defaultOwner: 'alice' });
       assert.equal(truncProbe.results[0].truncated, true);
       assert.equal(truncProbe.results[0].reconciled.skippedMissingSweep, true);
+      const firstCreatedId = truncProbe.results[0].reconciled.upserted[0];
+      assert.equal(stateStore.getAsset(firstCreatedId).owner, 'alice');
+
+      const probeRes = await admin.probeAssets({ defaultOwner: 'alice' });
+      assert.equal(probeRes.rootsProbed, 1);
+      assert.equal(probeRes.results[0].observedCount, 2);
 
       const assets = await alice.listAssets();
       assert.equal(assets.length, 2);
@@ -292,6 +297,13 @@ describe('chamber satellite: end-to-end probe, Gateway leases, isolated exec, PR
       assert.equal(acq.workspace.workspaceId, 'ws-feat-1');
       assert.equal(acq.workspace.repoAccount.account, 'alice-work');
       assert.equal(acq.workspace.containerSpec.mounts[0].source, wtAsset.path);
+      assert.ok(acq.workspace.containerSpec.mounts.length >= 2, 'Linked worktree containerSpec must mount gitCommonDir');
+
+      // Without execRunner and without policy.allowHostExec, workspaces.exec fails closed!
+      await assert.rejects(
+        () => alice.exec('ws-feat-1', 'git', { args: ['status'] }),
+        err => err instanceof ChamberClientError && err.code === 'isolated-runner-required',
+      );
 
       await assert.rejects(
         () => alice.acquireWorkspace({ assetId: wtAsset.assetId, workspaceId: 'ws-feat-dup' }),
@@ -329,6 +341,9 @@ describe('chamber satellite: end-to-end probe, Gateway leases, isolated exec, PR
 
       await alice.releaseWorkspace('ws-feat-1');
       assert.equal(stateStore.getAsset(wtAsset.assetId).lease, null);
+      // Duplicate release by the same owner replays cleanly instead of workspace-not-found!
+      const dupRel = await alice.releaseWorkspace('ws-feat-1');
+      assert.equal(dupRel.alreadyReleased, true);
     } finally {
       alice.close(); bob.close(); admin.close();
       await sat.drain({ graceMs: 500 });
@@ -356,6 +371,7 @@ describe('chamber satellite: end-to-end probe, Gateway leases, isolated exec, PR
         allowedCommands: [process.execPath, 'node', 'git'],
         maxWorkspaces: 2,
       },
+      policy: { allowHostExec: true },
       async prPublisher(ctx) {
         publishedCalls.push(ctx);
         return { url: 'https://github.com/example-org/demo-repo/pull/42', number: 42 };
@@ -428,16 +444,27 @@ describe('chamber satellite: end-to-end probe, Gateway leases, isolated exec, PR
       assert.equal(featPlan.ready, true);
       assert.equal(featPlan.repoAccount.account, 'alice-work');
 
-      // 5. PR publish invokes scoped publisher and persists PR record in Gateway asset metadata!
+      // 5. PR publish invokes scoped publisher, persists PR record in Gateway metadata, and replays idempotently!
       const pubRes = await alice.prPublish('ws-run-1', {
         title: 'Add Chamber containerized satellite',
         body: 'Test body',
         baseBranch: 'main',
+        idempotencyKey: 'pr-pub-001',
       });
       assert.equal(pubRes.pr.number, 42);
       assert.equal(pubRes.pr.account, 'alice-work');
       assert.equal(publishedCalls.length, 1);
       assert.equal(stateStore.getAsset(wtAsset.assetId).metadata.lastPr.number, 42);
+
+      const pubReplay = await alice.prPublish('ws-run-1', {
+        title: 'Add Chamber containerized satellite',
+        body: 'Test body',
+        baseBranch: 'main',
+        idempotencyKey: 'pr-pub-001',
+      });
+      assert.equal(pubReplay.idempotentReplay, true);
+      assert.equal(pubReplay.pr.number, 42);
+      assert.equal(publishedCalls.length, 1, 'Idempotent PR publish retry must not invoke publisher again');
 
       await alice.releaseWorkspace('ws-run-1');
       await alice.releaseWorkspace('ws-main-1');
@@ -506,10 +533,22 @@ describe('chamber satellite: end-to-end probe, Gateway leases, isolated exec, PR
         generation: 2,
         connector: connGen2,
         roots: [{ id: 'wt-root', hostPath: rootsDir, kind: 'worktree' }],
+        policy: { allowHostExec: true },
       });
       await sat2.start();
 
       try {
+        // Overlapping Gen 2 MUST NOT receive Gen 1's live lease while Gen 1 is still active!
+        const c2Overlap = createChamberClient({ connector: deskConn, machineId: 'ws-ch-up' });
+        try {
+          await assert.rejects(
+            () => c2Overlap.acquireWorkspace({ assetId: asset.assetId, workspaceId: 'ws-overlap' }),
+            err => err instanceof ChamberClientError && err.code === 'lease-conflict',
+          );
+        } finally {
+          c2Overlap.close();
+        }
+
         await sat1.drain({ graceMs: 10 });
         await execP;
         assert.equal(cancelExecDone, true, 'Running exec MUST be stopped before lease release');
@@ -526,16 +565,16 @@ describe('chamber satellite: end-to-end probe, Gateway leases, isolated exec, PR
         assert.equal(wsSpecOut.readOnly, true);
         assert.equal(wsSpecOut.network, 'none');
 
-        // Gen 2 can immediately acquire the released worktree lease and run `--workspace <id> <cmd> <args>`!
+        // Gen 2 can immediately acquire the released worktree lease and pass child long options via `--`!
         const acq2 = JSON.parse(await captureConsoleLog(() => chamberCliMain([
           'acquire', asset.assetId, '--id', 'ws-gen2', '--pipe', pipePath, '--machine', 'ws-ch-up',
         ])));
         assert.equal(acq2.workspace.workspaceId, 'ws-gen2');
         const execOut = JSON.parse(await captureConsoleLog(() => chamberCliMain([
-          'exec', '--workspace', 'ws-gen2', process.execPath, '-e', 'console.log("cli-exec-ok")', '--pipe', pipePath, '--machine', 'ws-ch-up',
+          'exec', '--workspace', 'ws-gen2', '--pipe', pipePath, '--machine', 'ws-ch-up', '--', 'git', '--version',
         ])));
         assert.equal(execOut.ok, true);
-        assert.equal(execOut.stdout.trim(), 'cli-exec-ok');
+        assert.match(execOut.stdout, /git version/i);
         await captureConsoleLog(() => chamberCliMain(['release', 'ws-gen2', '--pipe', pipePath, '--machine', 'ws-ch-up']));
       } finally {
         await sat2.drain({ graceMs: 500 });

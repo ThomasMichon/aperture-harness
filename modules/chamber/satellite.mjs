@@ -1,7 +1,8 @@
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, realpathSync } from 'node:fs';
-import { basename, join, relative, resolve } from 'node:path';
+import { resolve } from 'node:path';
+import { findOciExecutable } from '../containers/manager.mjs';
 import { assertValidName } from '../gateway/protocol.mjs';
 import { createGatewayStateClient } from '../gateway/state-client.mjs';
 import { createNdjsonLineParser } from '../gateway/state-store.mjs';
@@ -46,14 +47,33 @@ function appendBoundedText(current, chunkStr, maxChars) {
   return { text: current + chunkStr.slice(0, remaining), truncated: true };
 }
 
-function killProcessBestEffort(child) {
+function killProcessTree(child) {
   if (!child || child.exitCode !== null || child.signalCode !== null) return;
-  try { child.kill('SIGTERM'); } catch {}
-  const t = setTimeout(() => {
-    if (child.exitCode === null && child.signalCode === null) {
-      try { child.kill('SIGKILL'); } catch {}
+  const pid = child.pid;
+  const sendTerm = () => {
+    if (process.platform === 'win32' && pid) {
+      // Terminate exact numeric PID tree on Windows so build/test descendants never outlive the lease.
+      try { spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, timeout: 3000 }); return; }
+      catch { /* Fall back to child.kill below. */ }
     }
-  }, 1500);
+    if (process.platform !== 'win32' && pid) {
+      try { process.kill(-pid, 'SIGTERM'); return; } catch {}
+    }
+    try { child.kill('SIGTERM'); } catch {}
+  };
+  const sendKill = () => {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    if (process.platform === 'win32' && pid) {
+      try { spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, timeout: 3000 }); return; }
+      catch {}
+    }
+    if (process.platform !== 'win32' && pid) {
+      try { process.kill(-pid, 'SIGKILL'); return; } catch {}
+    }
+    try { child.kill('SIGKILL'); } catch {}
+  };
+  sendTerm();
+  const t = setTimeout(sendKill, 1500);
   t.unref();
   child.once('exit', () => clearTimeout(t));
 }
@@ -63,13 +83,15 @@ function defaultSubprocessExec({ command, args = [], cwd, env, stdin = null, tim
     const child = spawn(command, args, {
       cwd,
       env,
+      detached: process.platform !== 'win32',
       stdio: [stdin !== null && stdin !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'],
       windowsHide: true,
     });
-    if (typeof onSpawn === 'function') onSpawn(child);
+    if (typeof onSpawn === 'function') onSpawn(() => killProcessTree(child));
 
     let settled = false;
     let timedOut = false;
+    let stdinErr = null;
     let hardKillTimer = null;
     let stdout = '';
     let stderr = '';
@@ -84,22 +106,26 @@ function defaultSubprocessExec({ command, args = [], cwd, env, stdin = null, tim
       if (ok) resolvePromise(val); else reject(val);
     };
 
+    const armHardStop = makeErr => {
+      if (hardKillTimer) return;
+      hardKillTimer = setTimeout(() => finish(false, makeErr()), 2500);
+      hardKillTimer.unref();
+    };
+
     if (child.stdin) {
       child.stdin.on('error', err => {
-        killProcessBestEffort(child);
-        finish(false, new ChamberError('exec-stdin-error', `Workspace command stdin error: ${err.message}`));
+        // Record error, kill process tree, and wait for confirmed exit before settling
+        // so the workspace lease is never released while the child or descendants still run.
+        if (!stdinErr) stdinErr = err;
+        killProcessTree(child);
+        armHardStop(() => new ChamberError('exec-stdin-error', `Workspace command stdin error: ${stdinErr.message}`));
       });
     }
 
     const timer = setTimeout(() => {
       timedOut = true;
-      killProcessBestEffort(child);
-      // Wait for child close (up to bounded safety cap) before settling so the caller
-      // never releases the workspace lease while the timed-out process is still writing to disk.
-      hardKillTimer = setTimeout(() => {
-        finish(false, new ChamberError('exec-timeout', `Workspace command "${command}" timed out after ${timeoutMs}ms`));
-      }, 2500);
-      hardKillTimer.unref();
+      killProcessTree(child);
+      armHardStop(() => new ChamberError('exec-timeout', `Workspace command "${command}" timed out after ${timeoutMs}ms`));
     }, timeoutMs);
     timer.unref();
 
@@ -119,6 +145,10 @@ function defaultSubprocessExec({ command, args = [], cwd, env, stdin = null, tim
         finish(false, new ChamberError('exec-timeout', `Workspace command "${command}" timed out after ${timeoutMs}ms`));
         return;
       }
+      if (stdinErr) {
+        finish(false, new ChamberError('exec-stdin-error', `Workspace command stdin error: ${stdinErr.message}`));
+        return;
+      }
       finish(true, {
         ok: code === 0,
         exitCode: code,
@@ -133,6 +163,67 @@ function defaultSubprocessExec({ command, args = [], cwd, env, stdin = null, tim
       try { child.stdin.end(String(stdin), 'utf8'); } catch {}
     }
   });
+}
+
+/**
+ * Isolated OCI workspace container command runner (production default for `chamber serve`).
+ * Executes each workspace command inside a disposable rootless Podman/OCI container using
+ * `containerSpec` (mounting ONLY the leased host worktree, `:ro` Vault runtime if configured,
+ * read-only rootfs, `--userns=keep-id`, and `network: 'none'` by default). On cancel/timeout,
+ * `rm -f` terminates the entire container PID namespace atomically before releasing the lease.
+ */
+export function createOciWorkspaceExecRunner({ engine = 'auto', allowedEngines = undefined } = {}) {
+  return async function runInWorkspaceContainer({
+    command,
+    args = [],
+    env = {},
+    stdin = null,
+    timeoutMs,
+    maxOutputChars,
+    containerSpec,
+    onSpawn,
+  }) {
+    const detected = findOciExecutable({ engine, ...(allowedEngines ? { allowedEngines } : {}) });
+    if (!detected?.executable) {
+      throw new ChamberError(
+        'oci-runtime-unavailable',
+        'No allowed OCI container engine (Podman/nerdctl/Docker) found to run isolated Chamber workspace container',
+      );
+    }
+    const execName = `${containerSpec.name}-${randomUUID().slice(0, 8)}`.slice(0, 64);
+    const ociArgs = ['run', '--rm', '--name', execName];
+    if (containerSpec.readOnly) ociArgs.push('--read-only');
+    if (containerSpec.keepId && detected.engine === 'podman') ociArgs.push('--userns=keep-id');
+    if (containerSpec.network) ociArgs.push('--network', String(containerSpec.network));
+    for (const m of containerSpec.mounts || []) {
+      ociArgs.push('-v', `${m.source}:${m.target}${m.readOnly ? ':ro' : ''}`);
+    }
+    ociArgs.push('-w', '/workspace');
+    for (const [k, v] of Object.entries(env || {})) {
+      if (k === 'PATH' || k === 'HOME' || k === 'USERPROFILE' || k === 'TEMP' || k === 'TMP' || k === 'TMPDIR') continue;
+      if (v !== undefined && v !== null) ociArgs.push('-e', `${k}=${v}`);
+    }
+    if (stdin !== null && stdin !== undefined) ociArgs.push('-i');
+    ociArgs.push(containerSpec.image, command, ...args);
+
+    return defaultSubprocessExec({
+      command: detected.executable,
+      args: ociArgs,
+      cwd: undefined,
+      env: buildCleanGitEnv(),
+      stdin,
+      timeoutMs,
+      maxOutputChars,
+      onSpawn(killWrapper) {
+        if (typeof onSpawn === 'function') {
+          onSpawn(() => {
+            try { spawnSync(detected.executable, ['rm', '-f', execName], { windowsHide: true, timeout: 5000 }); } catch {}
+            killWrapper();
+          });
+        }
+      },
+    });
+  };
 }
 
 /**
@@ -225,7 +316,9 @@ export function createChamberSatellite({
   let closed = false;
 
   const activeWorkspaces = new Map(); // workspaceId -> ephemeral workspace entry
-  const activeAssetIds = new Set(); // synchronous exclusivity guard per assetId
+  const releasingWorkspaces = new Map(); // workspaceId -> entry undergoing/retrying Gateway release
+  const completedReleases = new Map(); // workspaceId -> { owner, result } (bounded idempotent replay)
+  const activeAssetIds = new Map(); // assetId -> entry (identity-guarded exclusivity)
   const pendingWorkspaceIds = new Set(); // synchronous reservation for maxWorkspaces
   const pendingAssetIds = new Set(); // synchronous reservation for concurrent acquire on same assetId
   const activeExecs = new Set(); // Promise<void> for graceful drain
@@ -367,9 +460,13 @@ export function createChamberSatellite({
         const observed = Array.isArray(probeOut) ? probeOut : (probeOut?.observed || []);
         const truncated = Array.isArray(probeOut) ? false : Boolean(probeOut?.truncated);
         if (truncated) {
-          // Never run destructive missing-reconciliation on a truncated scan; upsert observed assets only.
+          // Never run destructive missing-reconciliation on a truncated/incomplete scan;
+          // upsert observed assets while honoring admin defaultOwner ONLY for newly discovered assets.
+          const existingAssets = await gwState.listAssets({ machineId });
+          const existingPaths = new Set(existingAssets.map(a => canonicalPathKey(a.path)));
           const upsertedIds = [];
           for (const item of observed) {
+            const isNew = !existingPaths.has(canonicalPathKey(item.path));
             const rec = await gwState.upsertAsset({
               machineId,
               path: item.path,
@@ -378,7 +475,7 @@ export function createChamberSatellite({
               branch: item.branch,
               headSha: item.headSha,
               metadata: item.metadata,
-              defaultOwner: effectiveDefaultOwner,
+              ...(isNew ? { owner: effectiveDefaultOwner } : {}),
             });
             upsertedIds.push(rec.assetId);
           }
@@ -417,8 +514,16 @@ export function createChamberSatellite({
     }
     entry.releasing = true;
     entry.released = true;
-    activeWorkspaces.delete(entry.workspaceId);
-    activeAssetIds.delete(entry.assetId);
+    // Identity-guarded removal: a stale renewal rejection must never evict a replacement workspace!
+    if (activeWorkspaces.get(entry.workspaceId) === entry) {
+      activeWorkspaces.delete(entry.workspaceId);
+    }
+    if (releasingWorkspaces.get(entry.workspaceId) === entry) {
+      releasingWorkspaces.delete(entry.workspaceId);
+    }
+    if (activeAssetIds.get(entry.assetId) === entry) {
+      activeAssetIds.delete(entry.assetId);
+    }
     if (entry.activeExec) {
       cancelWorkspaceExec(entry).catch(() => {});
     }
@@ -452,8 +557,8 @@ export function createChamberSatellite({
       const workspaceId = params.workspaceId
         ? assertValidChamberId(params.workspaceId, 'workspaceId')
         : `ws-${randomUUID().slice(0, 12)}`;
-      if (activeWorkspaces.has(workspaceId) || pendingWorkspaceIds.has(workspaceId)) {
-        throw new ChamberError('conflict', `Workspace "${workspaceId}" is already active or starting`);
+      if (activeWorkspaces.has(workspaceId) || releasingWorkspaces.has(workspaceId) || pendingWorkspaceIds.has(workspaceId)) {
+        throw new ChamberError('conflict', `Workspace "${workspaceId}" is already active, releasing, or starting`);
       }
       if (activeAssetIds.has(assetId) || pendingAssetIds.has(assetId)) {
         throw new ChamberError('lease-conflict', `Asset "${assetId}" is already leased or being acquired on "${machineId}"`);
@@ -505,9 +610,12 @@ export function createChamberSatellite({
           ? params.purpose.trim()
           : `chamber-workspace:${workspaceId}`;
 
+        // Unique Chamber-acquisition session ID prevents overlapping Gen N / Gen N+1 satellites
+        // from ever sharing one Gateway leaseId for the same (holder, null) session!
+        const leaseSessionId = `chamber:${machineId}:g${generation}:${workspaceId}`;
         const leaseRes = await gwState.acquireAssetLease(assetId, {
           holder: actor.principal,
-          sessionId: params.sessionId || null,
+          sessionId: leaseSessionId,
           purpose,
           ttlSec,
         });
@@ -525,6 +633,7 @@ export function createChamberSatellite({
           image: params.image || defaultWorkspaceImage,
           hostPath: asset.path,
           readOnlyWorkspace: readOnly,
+          gitCommonDir: asset.metadata?.gitCommonDir || null,
           hostVaultRuntimeDir: vault?.hostRuntimeDir || null,
           network: params.network ?? defaultWorkspaceNetwork,
         });
@@ -541,6 +650,7 @@ export function createChamberSatellite({
           holder: lease.holder || actor.principal,
           callerPrincipal: actor.principal,
           sessionId: params.sessionId || null,
+          leaseSessionId,
           purpose,
           leaseId: lease.leaseId,
           leaseExpiresAt: lease.expiresAt,
@@ -557,12 +667,25 @@ export function createChamberSatellite({
 
         const renewMs = Math.max(500, Math.floor((ttlSec * 1000) / 3));
         entry.renewTimer = setInterval(() => {
-          if (entry.releasing || entry.released || draining || closed) return;
+          if (entry.released || closed) return;
+          // Local lease-expiry watchdog: if renewal couldn't confirm extension (e.g. Gateway outage),
+          // stop running work BEFORE it can overlap a new holder after expiry!
+          if (entry.leaseExpiresAt && Date.parse(entry.leaseExpiresAt) <= nowMs()) {
+            evictLostLeaseWorkspace(entry, 'lease-expired');
+            return;
+          }
+          // Keep renewing even while draining/releasing IF an active exec is still shutting down!
+          if ((entry.releasing || draining) && !entry.activeExec) return;
           gwState.renewAssetLease(assetId, { leaseId: entry.leaseId, ttlSec })
-            .then(r => { if (r?.lease?.expiresAt) entry.leaseExpiresAt = r.lease.expiresAt; })
+            .then(r => {
+              if (!entry.released && r?.lease?.expiresAt) entry.leaseExpiresAt = r.lease.expiresAt;
+            })
             .catch(err => {
+              if (entry.released) return;
               if (['lease-expired', 'lease-conflict', 'not-found'].includes(err?.code)) {
                 evictLostLeaseWorkspace(entry, err.code);
+              } else if (entry.leaseExpiresAt && Date.parse(entry.leaseExpiresAt) <= nowMs()) {
+                evictLostLeaseWorkspace(entry, 'lease-expired');
               } else {
                 reportError(err, { op: 'workspaces.renewAssetLease', workspaceId, assetId });
               }
@@ -571,7 +694,8 @@ export function createChamberSatellite({
         entry.renewTimer.unref();
 
         activeWorkspaces.set(workspaceId, entry);
-        activeAssetIds.add(assetId);
+        activeAssetIds.set(assetId, entry);
+        completedReleases.delete(workspaceId);
         return {
           workspace: summarizeWorkspace(entry),
           asset: leaseRes.asset,
@@ -613,6 +737,12 @@ export function createChamberSatellite({
       throw new ChamberError('satellite-draining', 'Chamber satellite is draining; cannot start new workspace command');
     }
     assertWorkspaceLeaseLive(entry);
+    if (typeof execRunner !== 'function' && policy.allowHostExec !== true) {
+      throw new ChamberError(
+        'isolated-runner-required',
+        'Chamber refuses in-process host command execution by default; supply an isolated OCI execRunner or explicitly opt into policy.allowHostExec',
+      );
+    }
     if (entry.readOnly && typeof execRunner !== 'function') {
       throw new ChamberError(
         'read-only-workspace',
@@ -726,8 +856,8 @@ export function createChamberSatellite({
         `Requested repo "${params.repo}" does not match workspace origin remote "${gitInfo.repo}"`,
       );
     }
-    const repo = gitInfo.repo || (typeof params.repo === 'string' && params.repo.trim() ? params.repo.trim() : null) || entry.repo;
-    // Fail-closed: always resolve fresh from repoAccounts (never fall back to stale acquire-time entry.repoAccount!).
+    // Fail-closed: always require freshly inspected origin slug (never fall back to caller input or stale acquire-time repo).
+    const repo = gitInfo.repo || null;
     const fullRepoAccount = resolveRepoAccount(repo, repoAccounts);
     const baseBranch = typeof params.baseBranch === 'string' && params.baseBranch.trim() ? params.baseBranch.trim() : 'main';
     const branch = gitInfo.branch;
@@ -741,7 +871,9 @@ export function createChamberSatellite({
     if (branch && branch === baseBranch) {
       blockers.push({ code: 'same-base-branch', message: `Head branch "${branch}" matches base branch "${baseBranch}"` });
     }
-    if (gitInfo.dirty && params.allowDirty !== true) {
+    if (gitInfo.statusKnown === false) {
+      blockers.push({ code: 'git-status-failed', message: `Could not verify worktree cleanliness: ${gitInfo.statusError || 'git status failed'}` });
+    } else if (gitInfo.dirty && params.allowDirty !== true) {
       blockers.push({ code: 'dirty-worktree', message: `Worktree has ${gitInfo.changedFileCount} uncommitted change(s); commit or pass allowDirty` });
     }
     if (!repo) {
@@ -808,6 +940,22 @@ export function createChamberSatellite({
       }
       const body = typeof params.body === 'string' ? params.body : '';
       const draft = params.draft === true;
+      const scopedPubKey = typeof params.idempotencyKey === 'string' && params.idempotencyKey.trim()
+        ? `${actor.principal}:${params.idempotencyKey.trim()}`
+        : null;
+
+      // Repeat-safe PR publication replay backed by Gateway asset metadata.
+      let existingPublishedMap = {};
+      if (scopedPubKey) {
+        const curAsset = await gwState.getAsset(entry.assetId);
+        if (isPlainObject(curAsset?.metadata?.publishedPrs)) {
+          existingPublishedMap = { ...curAsset.metadata.publishedPrs };
+          const hit = existingPublishedMap[scopedPubKey];
+          if (hit && hit.branch === plan.branch && hit.baseBranch === plan.baseBranch && hit.headSha === plan.headSha) {
+            return { plan, pr: hit, idempotentReplay: true };
+          }
+        }
+      }
 
       let published;
       if (typeof prPublisher === 'function') {
@@ -861,6 +1009,15 @@ export function createChamberSatellite({
         publishedAt: currentIso(),
       };
 
+      const nextPublishedPrs = { ...existingPublishedMap };
+      if (scopedPubKey) {
+        nextPublishedPrs[scopedPubKey] = prRecord;
+        const keys = Object.keys(nextPublishedPrs);
+        while (keys.length > 10) {
+          delete nextPublishedPrs[keys.shift()];
+        }
+      }
+
       try {
         await gwState.upsertAsset({
           assetId: entry.assetId,
@@ -869,7 +1026,10 @@ export function createChamberSatellite({
           repo: plan.repo,
           branch: plan.branch,
           headSha: plan.headSha,
-          metadata: { lastPr: prRecord },
+          metadata: {
+            lastPr: prRecord,
+            ...(scopedPubKey ? { publishedPrs: nextPublishedPrs } : {}),
+          },
         });
       } catch (err) {
         reportError(err, { op: 'workspaces.prPublish.upsertAsset', assetId: entry.assetId });
@@ -879,35 +1039,62 @@ export function createChamberSatellite({
     })());
   }
 
-  async function releaseWorkspaceEntry(entry, { reason = 'released' } = {}) {
+  async function releaseWorkspaceEntry(entry, { reason = 'released', swallowGatewayError = false } = {}) {
     if (entry.releasePromise) return entry.releasePromise;
-    // Synchronously mark releasing & remove from activeWorkspaces BEFORE any await so no
-    // concurrent workspaces.exec can slip in while the running command is stopping.
+    // Synchronously mark releasing & move to releasingWorkspaces BEFORE any await so no
+    // concurrent workspaces.exec can slip in, while callers can still await/retry release!
     entry.releasing = true;
-    if (entry.renewTimer) {
-      clearInterval(entry.renewTimer);
-      entry.renewTimer = null;
+    if (activeWorkspaces.get(entry.workspaceId) === entry) {
+      activeWorkspaces.delete(entry.workspaceId);
     }
-    activeWorkspaces.delete(entry.workspaceId);
+    releasingWorkspaces.set(entry.workspaceId, entry);
 
     entry.releasePromise = trackInflight((async () => {
-      try {
-        // Always stop running commands FIRST before releasing the Gateway asset lease!
-        if (entry.activeExec) {
-          await cancelWorkspaceExec(entry);
-        }
-        if (!entry.released) {
+      // Stop running commands FIRST (keep renewTimer alive until command exits!).
+      if (entry.activeExec) {
+        await cancelWorkspaceExec(entry);
+      }
+      if (entry.renewTimer) {
+        clearInterval(entry.renewTimer);
+        entry.renewTimer = null;
+      }
+      if (!entry.released) {
+        try {
+          await gwState.releaseAssetLease(entry.assetId, { leaseId: entry.leaseId });
           entry.released = true;
-          try {
-            await gwState.releaseAssetLease(entry.assetId, { leaseId: entry.leaseId });
-          } catch (err) {
+        } catch (err) {
+          if (err?.code === 'not-found' || err?.code === 'lease-expired') {
+            entry.released = true;
+          } else {
             reportError(err, { op: 'workspaces.releaseAssetLease', workspaceId: entry.workspaceId, assetId: entry.assetId });
+            // Clear releasePromise so the caller can retry workspaces.release cleanly!
+            entry.releasePromise = null;
+            if (swallowGatewayError) {
+              return { workspaceId: entry.workspaceId, assetId: entry.assetId, released: false, reason, error: err?.message || String(err) };
+            }
+            throw new ChamberError(
+              err?.code || 'release-failed',
+              `Failed to release Gateway asset lease for workspace "${entry.workspaceId}": ${err?.message || String(err)}`,
+            );
           }
         }
-        return { workspaceId: entry.workspaceId, assetId: entry.assetId, released: true, reason };
-      } finally {
+      }
+      if (releasingWorkspaces.get(entry.workspaceId) === entry) {
+        releasingWorkspaces.delete(entry.workspaceId);
+      }
+      if (activeAssetIds.get(entry.assetId) === entry) {
         activeAssetIds.delete(entry.assetId);
       }
+      const res = { workspaceId: entry.workspaceId, assetId: entry.assetId, released: true, reason };
+      completedReleases.set(entry.workspaceId, {
+        holder: entry.holder,
+        callerPrincipal: entry.callerPrincipal,
+        result: res,
+      });
+      if (completedReleases.size > 64) {
+        completedReleases.delete(completedReleases.keys().next().value);
+      }
+      return res;
     })());
     return entry.releasePromise;
   }
@@ -1036,11 +1223,21 @@ export function createChamberSatellite({
 
         case 'workspaces.release': {
           const wid = assertValidChamberId(params.workspaceId, 'workspaceId');
-          const entry = activeWorkspaces.get(wid);
-          if (!entry) throw new ChamberError('workspace-not-found', `Workspace "${wid}" is not active on "${machineId}"`);
-          assertWorkspaceAccess(entry, actor, { admin });
-          result = await releaseWorkspaceEntry(entry, { reason: params.reason || 'released-by-caller' });
-          break;
+          const entry = activeWorkspaces.get(wid) || releasingWorkspaces.get(wid);
+          if (entry) {
+            assertWorkspaceAccess(entry, actor, { admin });
+            result = await releaseWorkspaceEntry(entry, { reason: params.reason || 'released-by-caller' });
+            break;
+          }
+          const done = completedReleases.get(wid);
+          if (done) {
+            if (!admin && done.callerPrincipal !== actor.principal && done.holder !== actor.principal) {
+              throw new ChamberError('forbidden', `Principal "${actor.principal}" is not authorized for workspace "${wid}"`);
+            }
+            result = { ...done.result, alreadyReleased: true };
+            break;
+          }
+          throw new ChamberError('workspace-not-found', `Workspace "${wid}" is not active on "${machineId}"`);
         }
 
         default:
@@ -1173,9 +1370,9 @@ export function createChamberSatellite({
         }
       }
 
-      // Release every active workspace (stop/kill any running exec FIRST, THEN release Gateway asset lease!).
-      for (const entry of [...activeWorkspaces.values()]) {
-        await releaseWorkspaceEntry(entry, { reason: 'satellite-drained' });
+      // Release every active or pending-release workspace (stop/kill any running exec FIRST, THEN release Gateway lease!).
+      for (const entry of [...activeWorkspaces.values(), ...releasingWorkspaces.values()]) {
+        await releaseWorkspaceEntry(entry, { reason: 'satellite-drained', swallowGatewayError: true });
       }
 
       // Final settle for any unwinding acquire/probe op, then clean up any straggler workspace.
@@ -1190,8 +1387,8 @@ export function createChamberSatellite({
           if (settleTimer) clearTimeout(settleTimer);
         }
       }
-      for (const entry of [...activeWorkspaces.values()]) {
-        await releaseWorkspaceEntry(entry, { reason: 'satellite-drained' });
+      for (const entry of [...activeWorkspaces.values(), ...releasingWorkspaces.values()]) {
+        await releaseWorkspaceEntry(entry, { reason: 'satellite-drained', swallowGatewayError: true });
       }
 
       for (const st of [...openRpcStreams]) {
