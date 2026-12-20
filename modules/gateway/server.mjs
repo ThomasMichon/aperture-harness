@@ -8,7 +8,7 @@ import {
   encodeControl, encodeData, encodeWsFrame, packLengthPrefixed,
 } from './protocol.mjs';
 import {
-  GATEWAY_STATE_PROTOCOL, GATEWAY_STATE_SERVICE, createGatewayStateStreamSession,
+  GATEWAY_STATE_PROTOCOL, GATEWAY_STATE_SERVICE, createGatewayStateStreamSession, isAdminActor,
 } from './state-service.mjs';
 import { createGatewayStateStore } from './state-store.mjs';
 
@@ -91,6 +91,30 @@ export function createGatewayHub({
     }
   }
 
+  function isMachineAuthorizedForPrincipal({ machineId, principal, roles, allowedMachines = null }) {
+    if (Array.isArray(allowedMachines) && allowedMachines.length > 0 && !allowedMachines.includes('*')) {
+      if (!allowedMachines.includes(machineId)) {
+        return { ok: false, message: `Identity "${principal}" is not authorized for machineId "${machineId}"` };
+      }
+    }
+    const admin = isAdminActor({ principal, roles }, statePolicy);
+    const configuredOwner = statePolicy?.machineOwners && Object.hasOwn(statePolicy.machineOwners, machineId)
+      ? statePolicy.machineOwners[machineId]
+      : null;
+    if (!admin && configuredOwner) {
+      const owners = Array.isArray(configuredOwner) ? configuredOwner : [configuredOwner];
+      if (!owners.includes(principal)) {
+        return { ok: false, message: `Machine "${machineId}" is restricted to authorized principal(s)` };
+      }
+    } else if (!admin && activeStateStore && !activeStateStore.closed) {
+      const existing = activeStateStore.getMachine(machineId);
+      if (existing?.principal && existing.principal !== principal) {
+        return { ok: false, message: `Machine "${machineId}" is already bound to principal "${existing.principal}"` };
+      }
+    }
+    return { ok: true };
+  }
+
   function syncMachinePresence(targetMachineId) {
     if (!activeStateStore || activeStateStore.closed || activeStateStore.readOnly || !targetMachineId) return;
     if (activeStateStore.standby) {
@@ -116,10 +140,18 @@ export function createGatewayHub({
     try {
       if (liveConns.length > 0) {
         const latest = liveConns[liveConns.length - 1];
+        const existing = activeStateStore.getMachine(targetMachineId);
+        const ownerCheck = isMachineAuthorizedForPrincipal({
+          machineId: targetMachineId,
+          principal: latest.principal,
+          roles: latest.roles,
+          allowedMachines: latest.allowedMachines,
+        });
+        if (!ownerCheck.ok) return;
         const roles = [...new Set(liveConns.flatMap(c => c.roles || []))];
         activeStateStore.upsertMachine({
           machineId: targetMachineId,
-          principal: latest.principal,
+          principal: existing?.principal || latest.principal,
           status: 'online',
           roles,
           providers,
@@ -302,9 +334,22 @@ export function createGatewayHub({
             conn.destroy();
             return;
           }
+          const machineCheck = isMachineAuthorizedForPrincipal({
+            machineId: msg.machineId,
+            principal: verdict.principal,
+            roles: verdict.roles || [],
+            allowedMachines: verdict.allowedMachines || null,
+          });
+          if (!machineCheck.ok) {
+            conn.sendFrame(encodeControl({ op: 'hello-err', code: 'machine-unauthorized', message: machineCheck.message }));
+            teardown();
+            conn.destroy();
+            return;
+          }
           conn.authenticated = true;
           conn.principal = verdict.principal;
           conn.roles = verdict.roles || [];
+          conn.allowedMachines = Array.isArray(verdict.allowedMachines) ? [...verdict.allowedMachines] : null;
           conn.machineId = msg.machineId;
           conn.instanceId = String(msg.instanceId || connId);
           syncMachinePresence(conn.machineId);

@@ -37,10 +37,16 @@ export async function runGatewayStateCli(subArgs, flags, { resolvePipe }) {
     );
   }
 
+  const READ_ONLY_SUBCOMMANDS = new Set(['summary', 'machines', 'sessions', 'tasks', 'handoffs', 'assets']);
+  // Parse all common CLI flags BEFORE opening a writable store so invalid flags never leak a writer lock.
+  const pageFlags = {
+    ...(flags.limit !== undefined ? { limit: parseOptionalInt(flags.limit, 'limit') } : {}),
+    ...(flags.offset !== undefined ? { offset: parseOptionalInt(flags.offset, 'offset') } : {}),
+  };
+  const timeoutMs = parseOptionalInt(flags.timeout, 'timeout') ?? 15_000;
+
   let client = null;
   let localStore = null;
-
-  const READ_ONLY_SUBCOMMANDS = new Set(['summary', 'machines', 'sessions', 'tasks', 'handoffs', 'assets']);
 
   if (flags['state-file']) {
     localStore = createGatewayStateStore({
@@ -54,15 +60,11 @@ export async function runGatewayStateCli(subArgs, flags, { resolvePipe }) {
     client = createGatewayStateClient({
       pipePath,
       machineId: flags['hub-machine'] || null,
-      timeoutMs: parseOptionalInt(flags.timeout, 'timeout') ?? 15_000,
+      timeoutMs,
     });
   }
 
   const target = localStore || client;
-  const pageFlags = {
-    ...(flags.limit !== undefined ? { limit: parseOptionalInt(flags.limit, 'limit') } : {}),
-    ...(flags.offset !== undefined ? { offset: parseOptionalInt(flags.offset, 'offset') } : {}),
-  };
 
   try {
     let output;

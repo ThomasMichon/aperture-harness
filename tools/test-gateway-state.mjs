@@ -10,7 +10,7 @@ import { main as gatewayCliMain } from '../modules/gateway/cli.mjs';
 import { createGatewayConnector, defaultConnectorPipe } from '../modules/gateway/connector.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
 import { GatewayStateClientError, createGatewayStateClient } from '../modules/gateway/state-client.mjs';
-import { GATEWAY_STATE_SERVICE } from '../modules/gateway/state-service.mjs';
+import { GATEWAY_STATE_SERVICE, dispatchStateRpc } from '../modules/gateway/state-service.mjs';
 import {
   GATEWAY_STATE_SCHEMA_VERSION, StateStoreError, canonicalAssetPathKey,
   createGatewayStateStore, deriveAssetId,
@@ -391,27 +391,55 @@ describe('gateway central state store: schema contracts, backups, and domain inv
     );
     assert.equal(store.getAsset(deriveAssetId('node-a', '/srv/wt/first-valid')), null);
 
-    // 5. Idempotent handoff creation, strict session-bound consume, and post-expiry consumed error
-    const h = store.createHandoff({ handoffId: 'ho-idem-1', title: 'Once only', sourceMachineId: 'node-a', ttlSec: 60, payload: { k: 1 } });
-    const hRetry = store.createHandoff({ handoffId: 'ho-idem-1', title: 'Once only', sourceMachineId: 'node-a', ttlSec: 60, payload: { k: 1 } });
-    assert.equal(hRetry.handoffId, h.handoffId);
+    // 4b. Canonical (machineId, path) identity preserves legacy assetId on probe reconcile and rejects alias IDs
+    const legacyRec = store.upsertAsset({ assetId: 'legacy-wt-id', machineId: 'node-a', path: '/srv/wt/legacy', owner: 'op@example.org', branch: 'old' });
+    assert.equal(legacyRec.assetId, 'legacy-wt-id');
+    const recLegacy = store.reconcileAssets({
+      machineId: 'node-a',
+      observed: [{ path: '/srv/wt/legacy', branch: 'new' }],
+    });
+    assert.deepEqual(recLegacy.updated, ['legacy-wt-id']);
+    assert.equal(store.getAsset('legacy-wt-id').branch, 'new');
     assert.throws(
-      () => store.createHandoff({ handoffId: 'ho-idem-1', title: 'Different title', sourceMachineId: 'node-a' }),
+      () => store.upsertAsset({ assetId: 'alias-wt-id', machineId: 'node-a', path: '/srv/wt/legacy' }),
       err => err instanceof StateStoreError && err.code === 'conflict',
     );
-    store.claimHandoff(h.handoffId, { principal: 'op@example.org', machineId: 'node-b', sessionId: 'sess-bound' });
+
+    // 4c. Live lease reacquire preserves unknown N+1 lease fields
+    const l1 = store.acquireAssetLease('legacy-wt-id', { holder: 'op@example.org', sessionId: 's-1', ttlSec: 300 });
+    // Inject an N+1 field on the persisted live lease and reload to verify reacquire preserves it
+    store.close();
+    const rawDoc = JSON.parse(readFileSync(regPath, 'utf8'));
+    rawDoc.assets['legacy-wt-id'].lease.futureLeaseTag = 'preserve-me';
+    writeFileSync(regPath, JSON.stringify(rawDoc));
+    const store2 = createGatewayStateStore({ statePath: regPath, nowMs: () => clock });
+    const l2 = store2.acquireAssetLease('legacy-wt-id', { holder: 'op@example.org', sessionId: 's-1', ttlSec: 600 });
+    assert.equal(l2.lease.leaseId, l1.lease.leaseId);
+    assert.equal(l2.lease.futureLeaseTag, 'preserve-me');
+
+    // 5. Idempotent handoff creation & claim retry, strict session-bound consume, and post-expiry consumed error
+    const h = store2.createHandoff({ handoffId: 'ho-idem-1', title: 'Once only', sourceMachineId: 'node-a', ttlSec: 60, payload: { k: 1 } });
+    const hRetry = store2.createHandoff({ handoffId: 'ho-idem-1', title: 'Once only', sourceMachineId: 'node-a', ttlSec: 60, payload: { k: 1 } });
+    assert.equal(hRetry.handoffId, h.handoffId);
     assert.throws(
-      () => store.consumeHandoff(h.handoffId, { principal: 'op@example.org', machineId: 'node-b' }),
+      () => store2.createHandoff({ handoffId: 'ho-idem-1', title: 'Different title', sourceMachineId: 'node-a' }),
+      err => err instanceof StateStoreError && err.code === 'conflict',
+    );
+    const hc1 = store2.claimHandoff(h.handoffId, { principal: 'op@example.org', machineId: 'node-b', sessionId: 'sess-bound' });
+    const hcRetry = store2.claimHandoff(h.handoffId, { principal: 'op@example.org', machineId: 'node-b', sessionId: 'sess-bound' });
+    assert.equal(hcRetry.revision, hc1.revision);
+    assert.throws(
+      () => store2.consumeHandoff(h.handoffId, { principal: 'op@example.org', machineId: 'node-b' }),
       err => err instanceof StateStoreError && err.code === 'handoff-claimed',
     );
-    store.consumeHandoff(h.handoffId, { principal: 'op@example.org', machineId: 'node-b', sessionId: 'sess-bound' });
+    store2.consumeHandoff(h.handoffId, { principal: 'op@example.org', machineId: 'node-b', sessionId: 'sess-bound' });
     clock += 61_000;
     assert.throws(
-      () => store.consumeHandoff(h.handoffId, { principal: 'op@example.org', machineId: 'node-b', sessionId: 'sess-bound' }),
+      () => store2.consumeHandoff(h.handoffId, { principal: 'op@example.org', machineId: 'node-b', sessionId: 'sess-bound' }),
       err => err instanceof StateStoreError && err.code === 'handoff-already-consumed',
     );
 
-    store.close();
+    store2.close();
 
     // Standby Gen N+1 promotes cleanly after Gen N closes, picking up Gen N's final state
     standbyStore.promoteToWriter();
@@ -419,13 +447,23 @@ describe('gateway central state store: schema contracts, backups, and domain inv
     assert.equal(standbyStore.getTask('constructor')?.title, 'Valid ID');
     standbyStore.close();
 
-    // Stale expired lockfile (e.g. crashed PID-1 container) is reclaimed automatically by TTL
+    // Stale expired lockfile (e.g. crashed PID-1 container) is reclaimed atomically; expired lock fails closed on write & flush
+    let lockClock = Date.parse('2026-07-04T00:00:00.000Z');
     const stalePath = join(workDir, 'stale-lock-state.json');
     writeFileSync(stalePath, JSON.stringify({ schemaVersion: 1, machines: {}, sessions: {}, tasks: {}, handoffs: {}, assets: {} }));
-    writeFileSync(`${stalePath}.lock`, JSON.stringify({ ownerId: 'dead-container', expiresAtMs: clock - 1000 }));
-    const recovered = createGatewayStateStore({ statePath: stalePath, nowMs: () => clock });
-    assert.equal(recovered.schemaVersion, 1);
-    recovered.close();
+    writeFileSync(`${stalePath}.lock`, JSON.stringify({ ownerId: 'dead-container', expiresAtMs: lockClock - 1000 }));
+    const recovered = createGatewayStateStore({ statePath: stalePath, flushMode: 'manual', lockTtlMs: 5000, lockNowMs: () => lockClock });
+    recovered.createTask({ title: 'Dirty before expiry' });
+    lockClock += 6000;
+    assert.throws(
+      () => recovered.createTask({ title: 'Must reject after lock expiry' }),
+      err => err instanceof StateStoreError && err.code === 'concurrent-writer',
+    );
+    assert.throws(
+      () => recovered.flush(),
+      err => err instanceof StateStoreError && err.code === 'concurrent-writer',
+    );
+    try { recovered.close(); } catch { /* close() refuses flushing dirty state after lock expiry. */ }
 
     // 6. Failed disk write rolls back in-memory state & revision so idempotent retries never lie
     let failWrites = false;
@@ -712,25 +750,27 @@ describe('gateway hub built-in gateway-state provider, presence sync, authorizat
       assert.equal(claimed.lease.machineId, 'edge-a');
       assert.equal(claimed.lease.owner, 'operator@example.org');
 
-      // Another non-admin principal cannot steal/release/complete edge-a's task or asset lease,
-      // cannot hijack edge-a's assetId via upsert/reconcile, cannot forge observed[].owner,
-      // and cannot mutate another principal's session on the same machineId!
+      // Another non-admin principal cannot impersonate edge-a (machine-unauthorized at hello),
+      // cannot steal/release/complete edge-a's task or asset lease, cannot hijack edge-a's assetId,
+      // and on a shared host cannot mutate another principal's session or assets!
       const leaseOnAsset = await pipeClient.acquireAssetLease(asset.assetId, { sessionId: 'sess-edge-a', ttlSec: 300 });
       await pipeClient.upsertSession({ sessionId: 'sess-shared-check', machineId: 'edge-a', title: 'Operator session' });
+
+      const impersonator = createGatewayConnector({
+        machineId: 'edge-a',
+        endpoints: [wsUrl],
+        auth: { scheme: 'bearer', token: 'tok-other' },
+      });
+      await assert.rejects(() => impersonator.start(), /machine-unauthorized/u);
+      await impersonator.close();
 
       const verifyOther = createGatewayConnector({
         machineId: 'edge-other',
         endpoints: [wsUrl],
         auth: { scheme: 'bearer', token: 'tok-other' },
       });
-      const sameHostOther = createGatewayConnector({
-        machineId: 'edge-a',
-        endpoints: [wsUrl],
-        auth: { scheme: 'bearer', token: 'tok-other' },
-      });
-      await Promise.all([verifyOther.start(), sameHostOther.start()]);
+      await verifyOther.start();
       const otherClient = createGatewayStateClient({ connector: verifyOther });
-      const sameHostOtherClient = createGatewayStateClient({ connector: sameHostOther });
       try {
         await assert.rejects(
           () => otherClient.completeTask(task.taskId, { leaseId: claimed.lease.leaseId, result: { stolen: true } }),
@@ -754,27 +794,28 @@ describe('gateway hub built-in gateway-state provider, presence sync, authorizat
         });
         const ownAsset = await otherClient.getAsset(ownRec.created[0]);
         assert.equal(ownAsset.owner, 'other@example.org', 'Non-admin observed[].owner forgery must be stripped');
-        await assert.rejects(
-          () => sameHostOtherClient.updateSessionStatus('sess-shared-check', { status: 'closed' }),
-          err => err instanceof GatewayStateClientError && err.code === 'forbidden',
-        );
-        // Same-machine different principal omitting assetId cannot overwrite operator's asset OR mark it missing
-        await assert.rejects(
-          () => sameHostOtherClient.reconcileAssets({
-            machineId: 'edge-a',
-            observed: [{ path: '/srv/worktrees/live-wt', branch: 'hijacked' }],
-          }),
-          err => err instanceof GatewayStateClientError && err.code === 'forbidden',
-        );
-        const emptyRec = await sameHostOtherClient.reconcileAssets({ machineId: 'edge-a', observed: [] });
-        assert.deepEqual(emptyRec.markedMissing, []);
-        assert.equal((await pipeClient.getAsset(asset.assetId)).status, 'active');
+
+        // Shared-host authorization checks (when machineOwners allows both principals on a multi-user host)
+        const sharedPolicy = { machineOwners: { 'edge-a': ['operator@example.org', 'other@example.org'] } };
+        const sharedActor = { principal: 'other@example.org', roles: ['gateway-client'], machineId: 'edge-a' };
+        const rSess = dispatchStateRpc(hub.stateStore, { op: 'sessions.updateStatus', params: { sessionId: 'sess-shared-check', status: 'closed' } }, sharedActor, sharedPolicy);
+        assert.equal(rSess.ok, false);
+        assert.equal(rSess.code, 'forbidden');
+        // Direct RPC without machineOwners override still blocks impersonation of edge-a bound to operator@example.org
+        const rImp = dispatchStateRpc(hub.stateStore, { op: 'assets.reconcile', params: { machineId: 'edge-a', observed: [] } }, sharedActor, {});
+        assert.equal(rImp.ok, false);
+        assert.equal(rImp.code, 'forbidden');
       } finally {
         otherClient.close();
-        sameHostOtherClient.close();
         await verifyOther.close();
-        await sameHostOther.close();
       }
+
+      // Invalid CLI --limit must fail BEFORE opening writable store (never leaking writer lock)
+      await assert.rejects(
+        () => gatewayCliMain(['state', 'task-create', '--state-file', join(workDir, 'cli-flag-check.json'), '--title', 'Bad', '--limit', 'not-a-number']),
+        /Invalid integer for --limit/u,
+      );
+      assert.equal(existsSync(join(workDir, 'cli-flag-check.json.lock')), false);
 
       // CLI `gateway state` subcommands work live via --pipe and offline via --state-file
       const origLog = console.log;

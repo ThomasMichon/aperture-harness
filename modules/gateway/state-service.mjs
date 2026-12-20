@@ -99,13 +99,32 @@ export function authorizeStateRequest({ op, params = {}, actor, policy = {} }) {
   return { admin };
 }
 
-function resolveTargetMachine(requestedMachineId, actor, admin, fieldName = 'machineId') {
+function resolveTargetMachine(stateStore, requestedMachineId, actor, admin, policy = {}, fieldName = 'machineId') {
   const target = requestedMachineId || actor.machineId;
   if (!admin && target !== actor.machineId) {
     throw new StateStoreError(
       'forbidden',
       `Refusing cross-machine write (${fieldName}="${target}") from authenticated machine "${actor.machineId}" (prevents forging another machine's state)`,
     );
+  }
+  if (!admin) {
+    const configuredOwner = policy?.machineOwners && Object.hasOwn(policy.machineOwners, target)
+      ? policy.machineOwners[target]
+      : null;
+    if (configuredOwner) {
+      const owners = Array.isArray(configuredOwner) ? configuredOwner : [configuredOwner];
+      if (!owners.includes(actor.principal)) {
+        throw new StateStoreError('forbidden', `Principal "${actor.principal}" is not authorized for machine "${target}"`);
+      }
+    } else {
+      const existingMachine = target ? stateStore.getMachine(target) : null;
+      if (existingMachine?.principal && existingMachine.principal !== actor.principal) {
+        throw new StateStoreError(
+          'forbidden',
+          `Machine "${target}" is bound to principal "${existingMachine.principal}" (refusing impersonation by "${actor.principal}")`,
+        );
+      }
+    }
   }
   return target;
 }
@@ -146,7 +165,7 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}) {
         result = stateStore.getMachine(params.machineId);
         break;
       case 'machines.heartbeat': {
-        const machineId = resolveTargetMachine(params.machineId, actor, admin);
+        const machineId = resolveTargetMachine(stateStore, params.machineId, actor, admin, policy);
         result = stateStore.upsertMachine({
           machineId,
           principal: resolvePrincipalField(params.principal, actor, admin),
@@ -168,7 +187,7 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}) {
         result = stateStore.getSession(params.sessionId);
         break;
       case 'sessions.upsert': {
-        const machineId = resolveTargetMachine(params.machineId, actor, admin);
+        const machineId = resolveTargetMachine(stateStore, params.machineId, actor, admin, policy);
         const existing = typeof params.sessionId === 'string' ? stateStore.getSession(params.sessionId) : null;
         if (existing && !admin && (existing.machineId !== actor.machineId || (existing.owner && existing.owner !== actor.principal))) {
           throw new StateStoreError('forbidden', `Refusing overwrite of session "${params.sessionId}" owned by another machine/principal`);
@@ -205,7 +224,7 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}) {
         });
         break;
       case 'tasks.claim': {
-        const machineId = resolveTargetMachine(params.machineId, actor, admin);
+        const machineId = resolveTargetMachine(stateStore, params.machineId, actor, admin, policy);
         result = stateStore.claimTask(params.taskId, {
           owner: resolvePrincipalField(params.owner, actor, admin),
           machineId,
@@ -279,7 +298,7 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}) {
         result = stateStore.getHandoff(params.handoffId);
         break;
       case 'handoffs.create': {
-        const sourceMachineId = resolveTargetMachine(params.sourceMachineId, actor, admin, 'sourceMachineId');
+        const sourceMachineId = resolveTargetMachine(stateStore, params.sourceMachineId, actor, admin, policy, 'sourceMachineId');
         result = stateStore.createHandoff({
           ...params,
           sourceMachineId,
@@ -288,7 +307,7 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}) {
         break;
       }
       case 'handoffs.claim': {
-        const machineId = resolveTargetMachine(params.machineId, actor, admin);
+        const machineId = resolveTargetMachine(stateStore, params.machineId, actor, admin, policy);
         result = stateStore.claimHandoff(params.handoffId, {
           principal: resolvePrincipalField(params.principal, actor, admin),
           machineId,
@@ -297,7 +316,7 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}) {
         break;
       }
       case 'handoffs.consume': {
-        const machineId = resolveTargetMachine(params.machineId, actor, admin);
+        const machineId = resolveTargetMachine(stateStore, params.machineId, actor, admin, policy);
         result = stateStore.consumeHandoff(params.handoffId, {
           principal: resolvePrincipalField(params.principal, actor, admin),
           machineId,
@@ -321,13 +340,15 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}) {
         result = stateStore.getAsset(params.assetId);
         break;
       case 'assets.upsert': {
-        const machineId = resolveTargetMachine(params.machineId, actor, admin);
-        const candidateId = typeof params.assetId === 'string' && params.assetId
-          ? params.assetId
-          : (typeof params.path === 'string' && params.path.trim() ? deriveAssetId(machineId, params.path) : null);
-        const existing = candidateId ? stateStore.getAsset(candidateId) : null;
-        if (existing && !admin && (existing.machineId !== actor.machineId || (existing.owner && existing.owner !== actor.principal))) {
-          throw new StateStoreError('forbidden', `Refusing overwrite of asset "${candidateId}" owned by another machine/principal`);
+        const machineId = resolveTargetMachine(stateStore, params.machineId, actor, admin, policy);
+        const existingById = typeof params.assetId === 'string' && params.assetId ? stateStore.getAsset(params.assetId) : null;
+        const existingByPath = typeof params.path === 'string' && params.path.trim()
+          ? stateStore.findAssetByPath(machineId, params.path)
+          : null;
+        for (const existing of [existingById, existingByPath]) {
+          if (existing && !admin && (existing.machineId !== actor.machineId || (existing.owner && existing.owner !== actor.principal))) {
+            throw new StateStoreError('forbidden', `Refusing overwrite of asset "${existing.assetId}" owned by another machine/principal`);
+          }
         }
         result = stateStore.upsertAsset({
           ...params,
@@ -338,20 +359,20 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}) {
         break;
       }
       case 'assets.reconcile': {
-        const machineId = resolveTargetMachine(params.machineId, actor, admin);
+        const machineId = resolveTargetMachine(stateStore, params.machineId, actor, admin, policy);
         if (!Array.isArray(params.observed)) {
           throw new StateStoreError('invalid-input', 'observed must be an array');
         }
         const sanitizedObserved = params.observed.map(item => {
           if (!isPlainObject(item)) return item;
           if (!admin) {
-            const candidateId = typeof item.assetId === 'string' && item.assetId
-              ? item.assetId
-              : (typeof item.path === 'string' && item.path.trim() ? deriveAssetId(machineId, item.path) : null);
-            if (candidateId) {
-              const existing = stateStore.getAsset(candidateId);
+            const existingById = typeof item.assetId === 'string' && item.assetId ? stateStore.getAsset(item.assetId) : null;
+            const existingByPath = typeof item.path === 'string' && item.path.trim()
+              ? stateStore.findAssetByPath(machineId, item.path)
+              : null;
+            for (const existing of [existingById, existingByPath]) {
               if (existing && (existing.machineId !== actor.machineId || (existing.owner && existing.owner !== actor.principal))) {
-                throw new StateStoreError('forbidden', `Refusing reconcile overwrite of asset "${candidateId}" owned by another machine/principal`);
+                throw new StateStoreError('forbidden', `Refusing reconcile overwrite of asset "${existing.assetId}" owned by another machine/principal`);
               }
             }
           }

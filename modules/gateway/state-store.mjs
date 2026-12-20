@@ -226,12 +226,39 @@ function writeLockHeartbeat(lockPath, ownerId, ttlMs, nowMsFn) {
   atomicWriteJsonSecure(lockPath, payload, 0o600);
 }
 
+function tryAcquireReclaimMutex(reclaimPath, ownerId, lockTtlMs, nowMs) {
+  for (let i = 0; i < 2; i++) {
+    const now = nowMs();
+    try {
+      writeFileSync(reclaimPath, JSON.stringify({ ownerId, expiresAtMs: now + lockTtlMs }), { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+      return true;
+    } catch (err) {
+      if (err?.code !== 'EEXIST') return false;
+      const holder = readLockFile(reclaimPath);
+      if (isLockExpired(holder, now)) {
+        const tomb = `${reclaimPath}.stale.${randomBytes(4).toString('hex')}`;
+        try {
+          renameSync(reclaimPath, tomb);
+          rmSync(tomb, { force: true });
+          continue;
+        } catch {
+          return false;
+        }
+      }
+      return false;
+    }
+  }
+  return false;
+}
+
 function acquireExclusiveStoreLock(statePath, ownerId, { lockTtlMs = DEFAULT_LOCK_TTL_MS, nowMs = () => Date.now() } = {}) {
   const lockPath = `${statePath}.lock`;
+  const reclaimPath = `${statePath}.lock.reclaim`;
   const dir = dirname(lockPath);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   assertNotSymlink(dir, 'lock directory');
   assertNotSymlink(lockPath, 'lock file');
+  assertNotSymlink(reclaimPath, 'reclaim lock file');
 
   for (let attempt = 0; attempt < 3; attempt++) {
     const now = nowMs();
@@ -247,16 +274,41 @@ function acquireExclusiveStoreLock(statePath, ownerId, { lockTtlMs = DEFAULT_LOC
     } catch (err) {
       if (err?.code !== 'EEXIST') throw err;
       const holder = readLockFile(lockPath);
-      if (holder && holder.ownerId === ownerId) return lockPath;
-      if (isLockExpired(holder, now)) {
-        try { rmSync(lockPath, { force: true }); } catch {}
-        continue;
+      if (holder && holder.ownerId === ownerId && !isLockExpired(holder, now)) return lockPath;
+      if (!isLockExpired(holder, now)) {
+        throw new StateStoreError(
+          'concurrent-writer',
+          `Gateway state ${statePath} is locked by active writer (owner=${holder?.ownerId ?? 'unknown'}, expiresAt=${new Date(holder.expiresAtMs).toISOString()}); drain the previous Hub generation or open in standby mode before promoting`,
+          { lockPath, holder },
+        );
       }
-      throw new StateStoreError(
-        'concurrent-writer',
-        `Gateway state ${statePath} is locked by active writer (owner=${holder?.ownerId ?? 'unknown'}, expiresAt=${new Date(holder.expiresAtMs).toISOString()}); drain the previous Hub generation or open in standby mode before promoting`,
-        { lockPath, holder },
-      );
+      // Serialize expired-lock reclamation under an exclusive reclaim mutex so two racing
+      // candidates can never delete each other's newly acquired lock.
+      if (!tryAcquireReclaimMutex(reclaimPath, ownerId, lockTtlMs, nowMs)) {
+        throw new StateStoreError('concurrent-writer', `Gateway state ${statePath} lock reclamation already in progress`);
+      }
+      try {
+        const recheckedNow = nowMs();
+        const rechecked = readLockFile(lockPath);
+        if (rechecked && !isLockExpired(rechecked, recheckedNow)) {
+          throw new StateStoreError(
+            'concurrent-writer',
+            `Gateway state ${statePath} was acquired by another writer (owner=${rechecked.ownerId}) during reclamation`,
+            { lockPath, holder: rechecked },
+          );
+        }
+        try { rmSync(lockPath, { force: true }); } catch {}
+        const freshPayload = `${JSON.stringify({
+          ownerId,
+          acquiredAt: new Date(recheckedNow).toISOString(),
+          heartbeatAt: new Date(recheckedNow).toISOString(),
+          expiresAtMs: recheckedNow + lockTtlMs,
+        })}\n`;
+        writeFileSync(lockPath, freshPayload, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+        return lockPath;
+      } finally {
+        try { rmSync(reclaimPath, { force: true }); } catch {}
+      }
     }
   }
   throw new StateStoreError('concurrent-writer', `Failed to acquire exclusive writer lock for ${statePath}`);
@@ -402,6 +454,7 @@ export function createGatewayStateStore({
   readOnly = false,
   standby = false,
   lockTtlMs = DEFAULT_LOCK_TTL_MS,
+  lockNowMs = () => Date.now(),
   writeFileFn = atomicWriteJsonSecure,
   nowMs = () => Date.now(),
 } = {}) {
@@ -424,25 +477,29 @@ export function createGatewayStateStore({
 
   function refreshLockIfDue() {
     if (!lockPath) return;
-    const now = nowMs();
+    const now = lockNowMs();
     if (now - lastLockRefreshMs < Math.max(250, Math.floor(lockTtlMs / 3))) return;
     try {
-      writeLockHeartbeat(lockPath, lockOwnerId, lockTtlMs, nowMs);
-      lastLockRefreshMs = now;
+      const holder = readLockFile(lockPath);
+      if (holder?.ownerId === lockOwnerId && !isLockExpired(holder, now)) {
+        writeLockHeartbeat(lockPath, lockOwnerId, lockTtlMs, lockNowMs);
+        lastLockRefreshMs = now;
+      }
     } catch { /* Next write verifies lock ownership explicitly. */ }
   }
 
   function startLockHeartbeat() {
     if (!lockPath || lockTimer) return;
-    lastLockRefreshMs = nowMs();
+    lastLockRefreshMs = lockNowMs();
     const intervalMs = Math.max(250, Math.floor(lockTtlMs / 3));
     lockTimer = setInterval(() => {
       if (closed || !lockPath) return;
       try {
+        const now = lockNowMs();
         const holder = readLockFile(lockPath);
-        if (holder?.ownerId === lockOwnerId) {
-          writeLockHeartbeat(lockPath, lockOwnerId, lockTtlMs, nowMs);
-          lastLockRefreshMs = nowMs();
+        if (holder?.ownerId === lockOwnerId && !isLockExpired(holder, now)) {
+          writeLockHeartbeat(lockPath, lockOwnerId, lockTtlMs, lockNowMs);
+          lastLockRefreshMs = now;
         }
       } catch { /* Next write verifies lock ownership explicitly. */ }
     }, intervalMs);
@@ -550,7 +607,7 @@ export function createGatewayStateStore({
 
   function loadInitial() {
     if (resolvedPath && !readOnly && !inStandby) {
-      lockPath = acquireExclusiveStoreLock(resolvedPath, lockOwnerId, { lockTtlMs, nowMs });
+      lockPath = acquireExclusiveStoreLock(resolvedPath, lockOwnerId, { lockTtlMs, nowMs: lockNowMs });
     }
     try {
       loadSnapshotFromDisk({ allowPersist: !readOnly && !inStandby });
@@ -570,7 +627,7 @@ export function createGatewayStateStore({
     if (readOnly) throw new StateStoreError('read-only', 'Cannot promote a read-only Gateway state store');
     if (!inStandby) return { promoted: true, revision: doc.revision };
     if (resolvedPath) {
-      lockPath = acquireExclusiveStoreLock(resolvedPath, lockOwnerId, { lockTtlMs, nowMs });
+      lockPath = acquireExclusiveStoreLock(resolvedPath, lockOwnerId, { lockTtlMs, nowMs: lockNowMs });
     }
     try {
       loadSnapshotFromDisk({ allowPersist: true });
@@ -601,8 +658,11 @@ export function createGatewayStateStore({
     }
     if (lockPath) {
       const holder = readLockFile(lockPath);
-      if (holder && holder.ownerId !== lockOwnerId) {
-        throw new StateStoreError('concurrent-writer', `Gateway state writer lock lost to owner=${holder.ownerId}`);
+      if (!holder || holder.ownerId !== lockOwnerId || isLockExpired(holder, lockNowMs())) {
+        throw new StateStoreError(
+          'concurrent-writer',
+          `Gateway state writer lock is missing, expired, or owned by another writer (owner=${holder?.ownerId ?? 'none'})`,
+        );
       }
     }
   }
@@ -693,7 +753,9 @@ export function createGatewayStateStore({
 
   function flush() {
     if (resolvedPath && dirty && !readOnly && !inStandby) {
+      assertWritable();
       writeFileFn(resolvedPath, doc, 0o600);
+      refreshLockIfDue();
       dirty = false;
     }
     return { flushed: Boolean(resolvedPath && !readOnly && !inStandby), revision: doc.revision };

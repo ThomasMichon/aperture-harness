@@ -386,6 +386,15 @@ export function createWorkRoutingOps({
     if (existing.targetMachineId && existing.targetMachineId !== machineId) {
       throw new StateStoreError('target-mismatch', `Handoff ${handoffId} targets "${existing.targetMachineId}", not "${machineId}"`);
     }
+    const normPrincipal = principal.trim();
+    const normSession = sessionId ? assertValidId(sessionId, 'sessionId') : null;
+    if (existing.status === 'claimed') {
+      // Identical claimant retrying after a lost reply gets the existing claim idempotently.
+      const sameClaimant = existing.claimedBy?.principal === normPrincipal
+        && existing.claimedBy?.machineId === machineId
+        && (existing.claimedBy?.sessionId ?? null) === normSession;
+      if (sameClaimant) return structuredClone(existing);
+    }
     if (existing.status !== 'pending') {
       throw new StateStoreError(
         'handoff-claimed',
@@ -397,9 +406,9 @@ export function createWorkRoutingOps({
     doc.handoffs[handoffId] = deepMergePreservingUnknown(existing, {
       status: 'claimed',
       claimedBy: {
-        principal: principal.trim(),
+        principal: normPrincipal,
         machineId,
-        sessionId: sessionId ? assertValidId(sessionId, 'sessionId') : null,
+        sessionId: normSession,
         claimedAt: nowIso,
       },
       updatedAt: nowIso,

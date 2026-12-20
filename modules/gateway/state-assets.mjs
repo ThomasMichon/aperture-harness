@@ -99,6 +99,24 @@ export function createAssetCatalogOps({
     return val;
   }
 
+  function findAssetByCanonicalPath(doc, machineId, rawPath) {
+    const key = canonicalAssetPathKey(rawPath, StateStoreError);
+    for (const asset of Object.values(doc.assets)) {
+      if (asset.machineId !== machineId) continue;
+      if (canonicalAssetPathKey(asset.path, StateStoreError) === key) {
+        return asset;
+      }
+    }
+    return null;
+  }
+
+  function findAssetByPath(machineId, rawPath) {
+    assertOpen();
+    assertValidName(machineId, 'machineId');
+    const found = findAssetByCanonicalPath(getDoc(), machineId, rawPath);
+    return found ? structuredClone(found) : null;
+  }
+
   function upsertAsset({
     assetId = null,
     kind = 'worktree',
@@ -124,7 +142,21 @@ export function createAssetCatalogOps({
     const normMeta = metadata !== undefined ? assertBoundedJson(metadata, 'metadata') : undefined;
     const doc = getDoc();
     const normalizedPath = normalizeAssetPath(path, StateStoreError);
-    const id = assetId ? assertValidId(assetId, 'assetId') : deriveAssetId(machineId, normalizedPath, StateStoreError);
+    const existingByPath = findAssetByCanonicalPath(doc, machineId, normalizedPath);
+    let id;
+    if (assetId) {
+      id = assertValidId(assetId, 'assetId');
+      if (existingByPath && existingByPath.assetId !== id) {
+        throw new StateStoreError(
+          'conflict',
+          `Asset at (${machineId}, "${normalizedPath}") already exists under assetId "${existingByPath.assetId}"`,
+          { existingAssetId: existingByPath.assetId },
+        );
+      }
+    } else {
+      // Reuse existing canonical (machineId, path) record (including legacy N-1 IDs) instead of duplicating.
+      id = existingByPath ? existingByPath.assetId : deriveAssetId(machineId, normalizedPath, StateStoreError);
+    }
     const existing = Object.hasOwn(doc.assets, id) ? doc.assets[id] : null;
     if (existing && existing.machineId !== machineId) {
       throw new StateStoreError(
@@ -217,7 +249,20 @@ export function createAssetCatalogOps({
       if (normalizedRoot && !isPathWithinRoot(normPath, normalizedRoot, StateStoreError)) {
         throw new StateStoreError('invalid-input', `Observed asset path "${normPath}" outside rootPath "${normalizedRoot}"`);
       }
-      const id = item.assetId ? assertValidId(item.assetId, 'assetId') : deriveAssetId(machineId, normPath, StateStoreError);
+      const existingByPath = findAssetByCanonicalPath(doc, machineId, normPath);
+      let id;
+      if (item.assetId) {
+        id = assertValidId(item.assetId, 'assetId');
+        if (existingByPath && existingByPath.assetId !== id) {
+          throw new StateStoreError(
+            'conflict',
+            `Observed asset at (${machineId}, "${normPath}") already exists under assetId "${existingByPath.assetId}"`,
+            { existingAssetId: existingByPath.assetId },
+          );
+        }
+      } else {
+        id = existingByPath ? existingByPath.assetId : deriveAssetId(machineId, normPath, StateStoreError);
+      }
       const existing = Object.hasOwn(doc.assets, id) ? doc.assets[id] : null;
       if (existing && existing.machineId !== machineId) {
         throw new StateStoreError(
@@ -300,7 +345,7 @@ export function createAssetCatalogOps({
       if (asset.machineId !== machineId) continue;
       if (scopeKind && asset.kind !== scopeKind) continue;
       if (normalizedRoot && !isPathWithinRoot(asset.path, normalizedRoot, StateStoreError)) continue;
-      if (ownerFilter && asset.owner && asset.owner !== ownerFilter) continue;
+      if (ownerFilter && asset.owner !== ownerFilter) continue;
       totalInScope += 1;
       if (seenIds.has(id)) continue;
       if (asset.status !== 'missing' && asset.status !== 'archived') {
@@ -373,24 +418,28 @@ export function createAssetCatalogOps({
     }
 
     const nowIso = new Date(now).toISOString();
-    const lease = {
-      leaseId: isLeaseLive(existing.lease, now) ? existing.lease.leaseId : `lease-${randomUUID().slice(0, 12)}`,
+    const continuingLive = isLeaseLive(existing.lease, now);
+    const leasePatch = {
+      leaseId: continuingLive ? existing.lease.leaseId : `lease-${randomUUID().slice(0, 12)}`,
       holder: normHolder,
       sessionId: normSession,
       purpose: String(purpose || 'work'),
-      acquiredAt: isLeaseLive(existing.lease, now) ? existing.lease.acquiredAt : nowIso,
+      acquiredAt: continuingLive ? existing.lease.acquiredAt : nowIso,
       expiresAt: new Date(now + ttl * 1000).toISOString(),
     };
-    // Replace lease wholesale so expired lease fields never bleed into the new lease.
+    // Preserve N+1 unknown fields when extending the same live lease; discard expired lease fields wholesale.
+    const nextLease = continuingLive
+      ? deepMergePreservingUnknown(existing.lease, leasePatch)
+      : leasePatch;
     doc.assets[assetId] = {
       ...deepMergePreservingUnknown(existing, {
         updatedAt: nowIso,
         revision: existing.revision + 1,
       }),
-      lease,
+      lease: nextLease,
     };
     commitMutation(() => { doc.assets[assetId] = existing; });
-    return { asset: structuredClone(doc.assets[assetId]), lease: structuredClone(lease) };
+    return { asset: structuredClone(doc.assets[assetId]), lease: structuredClone(nextLease) };
   }
 
   function renewAssetLease(assetId, { leaseId, ttlSec = 900 }) {
@@ -473,6 +522,7 @@ export function createAssetCatalogOps({
     renewAssetLease,
     releaseAssetLease,
     getAsset,
+    findAssetByPath,
     listAssets,
   };
 }
