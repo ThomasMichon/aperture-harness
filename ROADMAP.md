@@ -31,7 +31,7 @@ No fifth host daemon, no host-side agent orchestrator, and no host-side Python v
 1. **Zero org-specific assumptions:** Keep public `aperture-harness` 100% organization-neutral; cloud compute CLIs, corporate identity brokers, and work-fleet policies plug in via consuming-harness overlays.
 2. **Hard budgets (`budgets.json`):** CI `≤ 3 min/OS`, CLI warm startup `≤ 150 ms` on Linux/macOS (`≤ 400 ms` on Windows), idle host connector/relay `≤ 100 MiB RSS` / `≤ 1%` of 1 CPU core (600 ms/min) / `≤ 1 MiB` heap growth per 50 cycles.
 3. **Two-tier test isolation:** Tests are strictly **Tier 1 pure unit** (`< 1 s` per leaf test, sandboxed env, zero host mutation) or **Tier 2 containerized** (disposable rootless Podman container, repo `:ro`). Reserve live host E2E for high-confidence OS-specific verification via Switchframe local overrides.
-4. **Cross-release state contract:** Every persisted JSON/DB schema carries `schemaVersion`, tolerates and preserves unknown fields, and passes checked-in `N-1`/`N+1` fixtures. No per-bugfix legacy env-var flags.
+4. **Cross-release state contract & Desired-State Ledger:** Every persisted JSON/DB schema carries `schemaVersion`, tolerates and preserves unknown fields, and passes checked-in `N-1`/`N+1` fixtures (no per-bugfix legacy env-var flags). Every suite declares its owned `resources` (`stateDirs`, `systemDeps`, `containers`) and optional `retirements[]` in `suite/suite.json` so Switchframe reconciles upgrades, rollbacks, and withdrawals via `applied-ledger.json` without leaving cruft behind.
 5. **Code over instructions:** Deterministic work lives in tested commands; skills hold judgment only.
 
 ---
