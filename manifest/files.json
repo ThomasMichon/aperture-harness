@@ -1,7 +1,7 @@
 {
   "format": 1,
   "fileCount": 43,
-  "totalBytes": 906168,
+  "totalBytes": 907771,
   "files": {
     "modules/bridge/Containerfile": "b10e56d7f1f78dcc5342f80d505562a055d626ef08c2878665a5a7609e46d4de",
     "modules/bridge/backends.mjs": "dc721b8a819fa11410d965ee3b35b0be36985100008aba4d7399f8b794a60ad2",

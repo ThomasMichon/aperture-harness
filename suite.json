@@ -11,12 +11,66 @@
   "manifestDir": "manifest",
   "release": {
     "version": "0.4.0",
-    "promotedAt": "2026-12-20T07:27:29.338Z"
+    "promotedAt": "2026-12-21T09:37:22.778Z"
   },
   "budgets": {
     "maxFileCount": 500,
-    "totalBytes": 906168,
+    "totalBytes": 907771,
     "fileCount": 46
+  },
+  "resources": {
+    "stateDirs": [
+      {
+        "id": "gateway-connector-runtime",
+        "path": "gateway-connector",
+        "class": "runtime",
+        "scope": "suite-runtime",
+        "description": "Ephemeral Gateway connector generation pointers and peer heartbeats"
+      },
+      {
+        "id": "vault-relay-runtime",
+        "path": "vault-relay",
+        "class": "runtime",
+        "scope": "suite-runtime",
+        "description": "Ephemeral Vault relay socket pointers and peer heartbeats"
+      },
+      {
+        "id": "operator-config",
+        "path": "config",
+        "class": "durable",
+        "scope": "user-home",
+        "description": "Operator-owned ~/.aperture configuration and key material"
+      }
+    ],
+    "systemDeps": [
+      {
+        "id": "openssh-server",
+        "kind": "service",
+        "description": "Host OpenSSH Server for dual-tier user/admin Gateway SSH"
+      },
+      {
+        "id": "oci-runtime",
+        "kind": "tool",
+        "description": "Rootless OCI container runtime (Podman preferred; nerdctl/Docker via allowedEngines)"
+      }
+    ],
+    "containers": [
+      {
+        "id": "gateway",
+        "name": "aperture-gateway",
+        "description": "Aperture Gateway tunnel hub and central state store container"
+      },
+      {
+        "id": "bridge",
+        "name": "aperture-bridge",
+        "description": "Stateless Bridge containerized agent satellite"
+      },
+      {
+        "id": "chamber",
+        "name": "aperture-chamber",
+        "description": "Stateless Chamber containerized workspace satellite"
+      }
+    ]
   },
   "apps": [
     {
