@@ -265,12 +265,29 @@ export async function main(argv = process.argv.slice(2)) {
           },
         });
         await satellite.start();
+        let lastAnnouncedRegId = null;
+        const announceIfRegistered = () => {
+          const rid = satellite.registrationId;
+          if (satellite.registered && rid && rid !== lastAnnouncedRegId) {
+            lastAnnouncedRegId = rid;
+            console.log(JSON.stringify({
+              event: 'chamber-satellite-registered',
+              machineId: cfg.machineId,
+              generation: satellite.generation,
+              registrationId: rid,
+            }));
+          }
+        };
+        announceIfRegistered();
+        const regPoll = setInterval(announceIfRegistered, 250);
+        regPoll.unref?.();
         console.log(JSON.stringify({
           event: 'chamber-satellite-ready',
           machineId: cfg.machineId,
           generation: satellite.generation,
           containerId: containerId || cfg.containerId || null,
           roots: cfg.roots.map(r => r.id),
+          registered: satellite.registered,
           stateless: true,
         }));
 
@@ -281,6 +298,7 @@ export async function main(argv = process.argv.slice(2)) {
             if (done) return;
             done = true;
             clearInterval(keepalive);
+            clearInterval(regPoll);
             stopWatch();
             console.log(JSON.stringify({ event: 'chamber-satellite-draining', machineId: cfg.machineId, generation: satellite.generation, reason }));
             await satellite.drain({ graceMs: cfg.drainGraceMs });

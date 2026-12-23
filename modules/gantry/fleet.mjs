@@ -82,7 +82,9 @@ port = int(payload["port"])
 gw_path = payload.get("path", "/gw")
 
 def detect_engine(preferred, allowed):
-    valid = [e for e in (allowed or ["podman", "nerdctl", "docker"]) if e in ("podman", "nerdctl", "docker")]
+    if allowed is None:
+        allowed = ["podman", "nerdctl", "docker"]
+    valid = [e for e in allowed if e in ("podman", "nerdctl", "docker")]
     if not valid:
         raise RuntimeError("No supported OCI engines in allowedEngines policy")
     if preferred and preferred != "auto":

@@ -110,7 +110,9 @@ config_hash = payload["configHash"]
 dedupe_key = payload.get("dedupeKey")
 
 def detect_engine(preferred, allowed):
-    valid = [e for e in (allowed or ["podman", "nerdctl", "docker"]) if e in ("podman", "nerdctl", "docker")]
+    if allowed is None:
+        allowed = ["podman", "nerdctl", "docker"]
+    valid = [e for e in allowed if e in ("podman", "nerdctl", "docker")]
     if not valid:
         raise RuntimeError("No supported OCI engines in allowedEngines policy")
     if preferred and preferred != "auto":
@@ -172,26 +174,90 @@ def inspect_container(name):
         "mountSources": mount_sources,
     }
 
-def verify_running(name, cid):
-    probe_sec = float(payload.get("readinessDelaySec", 2.0))
+def list_orphan_prev_containers():
+    rc, out, _ = run_oci([
+        "ps", "-a",
+        "--filter", "label=aperture.managed=true",
+        "--filter", f"label=aperture.namespace={namespace}",
+        "--filter", f"label=aperture.service={container_name}",
+        "--format", "{{.Names}}",
+    ], timeout=20)
+    if rc != 0 or not out:
+        return []
+    prefix = f"{container_name}.prev-"
+    peers = []
+    for raw in out.splitlines():
+        nm = raw.strip().lstrip("/")
+        if nm.startswith(prefix):
+            info = inspect_container(nm)
+            if info and info["managed"] and info.get("namespace") == namespace:
+                peers.append(info)
+    return peers
+
+def retire_containers(peers, fallback_drain_sec):
+    for p in peers:
+        if p.get("running"):
+            t_sec = max(fallback_drain_sec, p.get("drainGraceSec", 0)) + 10
+            run_oci(["stop", "-t", str(t_sec), p["name"]], timeout=t_sec + 25)
+        run_oci(["rm", "-f", p["name"]], timeout=30)
+
+def check_registered_in_logs(cid, expected_gen, expected_machine):
+    expected_event = f"{kind}-satellite-registered"
+    _, logs_out, _ = run_oci(["logs", "--tail", "120", cid], timeout=10)
+    for line in (logs_out or "").splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            ev = json.loads(line)
+        except Exception:
+            continue
+        if (
+            ev.get("event") == expected_event
+            and ev.get("machineId") == expected_machine
+            and int(ev.get("generation") or 0) == int(expected_gen)
+            and bool(ev.get("registrationId"))
+        ):
+            return True
+    return False
+
+def verify_running(name, cid, expected_gen, expected_machine):
+    probe_sec = float(payload.get("readinessTimeoutSec", 15.0))
     deadline = time.monotonic() + probe_sec
+    registered = False
     while time.monotonic() < deadline:
         st = inspect_container(name)
         if not st or not st["running"]:
             _, logs_out, logs_err = run_oci(["logs", "--tail", "40", cid], timeout=10)
             raise RuntimeError(f"Satellite '{name}' exited during startup ({st['status'] if st else 'missing'}): {(logs_err or logs_out)[-600:]}")
-        time.sleep(0.25)
+        if check_registered_in_logs(cid, expected_gen, expected_machine):
+            registered = True
+            break
+        time.sleep(0.3)
     final_st = inspect_container(name)
     if not final_st or not final_st["running"]:
         _, logs_out, logs_err = run_oci(["logs", "--tail", "40", cid], timeout=10)
         raise RuntimeError(f"Satellite '{name}' not running after readiness check: {(logs_err or logs_out)[-600:]}")
+    if not registered and not check_registered_in_logs(cid, expected_gen, expected_machine):
+        _, logs_out, logs_err = run_oci(["logs", "--tail", "40", cid], timeout=10)
+        raise RuntimeError(f"Satellite '{name}' did not register generation {expected_gen} with Gateway within {probe_sec}s: {(logs_err or logs_out)[-600:]}")
     return final_st
 
+expected_machine_id = payload["machineId"]
+drain_grace_sec = max(15, int(payload.get("drainGraceSec", 15)))
 existing = inspect_container(container_name)
 if existing and not existing["managed"]:
     raise RuntimeError(f"Refusing to manage non-Aperture container '{container_name}'")
 if existing and existing.get("namespace") != namespace:
     raise RuntimeError(f"Refusing to manage container '{container_name}' owned by namespace '{existing.get('namespace')}' (requested '{namespace}')")
+
+orphan_prevs = list_orphan_prev_containers()
+if not existing and orphan_prevs:
+    # Interrupted handover left only a renamed .prev-* peer: adopt newest running one back as existing.
+    orphan_prevs.sort(key=lambda p: (1 if p.get("running") else 0, p.get("generation", 0)), reverse=True)
+    recovered = orphan_prevs.pop(0)
+    run_oci_ok(["rename", recovered["name"], container_name], timeout=20)
+    existing = inspect_container(container_name)
 
 if existing and not payload.get("replace"):
     same_hash = existing["configHash"] == config_hash
@@ -199,7 +265,9 @@ if existing and not payload.get("replace"):
     if same_hash or same_dedupe:
         if not existing["running"]:
             run_oci_ok(["start", container_name], timeout=30)
-            existing = verify_running(container_name, existing["id"])
+            existing = verify_running(container_name, existing["id"], existing.get("generation", 1), expected_machine_id)
+        if orphan_prevs:
+            retire_containers(orphan_prevs, drain_grace_sec)
         print(json.dumps({
             "event": "unchanged",
             "engine": engine_name,
@@ -208,6 +276,7 @@ if existing and not payload.get("replace"):
             "containerId": existing["id"],
             "imageId": existing["imageId"],
             "configHash": existing["configHash"],
+            "generation": existing.get("generation", 1),
             "dedupeKey": existing["dedupeKey"],
             "status": existing["status"],
         }))
@@ -230,10 +299,15 @@ for rel, content in payload["files"].items():
         fh.write(content)
     os.chmod(dst, 0o644)
 
-# Bump satellite generation monotonically across overlapping handovers so the incoming
-# peer registers a strictly higher generation before the outgoing peer begins draining.
+# Bump satellite generation monotonically across existing + any orphaned .prev-* peers
+# so the incoming peer registers a strictly higher generation before any outgoing peer drains.
 requested_gen = max(1, int(payload.get("generation", 1)))
-next_gen = max(requested_gen, (existing.get("generation", 1) + 1) if existing else requested_gen)
+known_gens = [requested_gen]
+if existing:
+    known_gens.append(existing.get("generation", 1) + 1)
+for op in orphan_prevs:
+    known_gens.append(op.get("generation", 1) + 1)
+next_gen = max(known_gens)
 cfg_obj = json.loads(payload["configJson"])
 cfg_obj["generation"] = next_gen
 effective_cfg_json = json.dumps(cfg_obj, indent=2) + "\n"
@@ -275,7 +349,6 @@ image_id = run_oci_ok(["image", "inspect", "--format", "{{.Id}}", image_tag], ti
 
 backup_name = f"{container_name}.prev-{int(time.time())}" if existing else None
 restart_policy = payload.get("restart", "unless-stopped")
-drain_grace_sec = max(15, int(payload.get("drainGraceSec", 15)))
 existing_drain_sec = max(drain_grace_sec, existing.get("drainGraceSec", 0) if existing else 0)
 stop_timeout_sec = existing_drain_sec + 10
 create_args = [
@@ -322,7 +395,7 @@ try:
         renamed_existing = True
     created_id = run_oci_ok(create_args, timeout=60).splitlines()[0].strip()
     run_oci_ok(["start", created_id], timeout=60)
-    final_st = verify_running(container_name, created_id)
+    final_st = verify_running(container_name, created_id, next_gen, expected_machine_id)
 except Exception:
     if created_id:
         run_oci(["rm", "-f", created_id], timeout=20)
@@ -338,6 +411,8 @@ if backup_name:
     if existing and existing["running"]:
         run_oci(["stop", "-t", str(stop_timeout_sec), backup_name], timeout=stop_timeout_sec + 25)
     run_oci(["rm", "-f", backup_name], timeout=30)
+if orphan_prevs:
+    retire_containers(orphan_prevs, drain_grace_sec)
 
 # Prune superseded per-revision config/auth directories now that the new revision is healthy.
 for entry in os.listdir(base_dir):
@@ -438,6 +513,9 @@ export function deploySatelliteRole({
   const tokenHash = tokenContent ? createHash('sha256').update(tokenContent).digest('hex').slice(0, 16) : null;
 
   const normalizedArgs = Array.isArray(roleSpec.args) ? roleSpec.args.map(String) : null;
+  if (normalizedArgs && normalizedArgs.some(a => a === '--generation' || a.startsWith('--generation='))) {
+    throw new Error(`Satellite role "${roleId}" must not pass --generation in args (reconciler manages generation monotonically via config)`);
+  }
   const rawDrainMs = Number(validatedConfig.drainGraceMs ?? 15_000);
   const drainGraceSec = Number.isFinite(rawDrainMs) && rawDrainMs > 0
     ? Math.min(600, Math.max(15, Math.ceil(rawDrainMs / 1000)))
@@ -493,7 +571,8 @@ export function deploySatelliteRole({
     dedupeKey,
     replace: Boolean(roleSpec.replace),
     keepImagesPerService: roleSpec.keepImagesPerService ?? 2,
-    readinessDelaySec: roleSpec.readinessDelaySec ?? 2.0,
+    readinessTimeoutSec: roleSpec.readinessTimeoutSec ?? 15.0,
+    machineId: validatedConfig.machineId,
     generation: validatedConfig.generation || 1,
     drainGraceSec,
     imagePrefix: spec.imagePrefix,

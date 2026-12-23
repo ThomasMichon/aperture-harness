@@ -1320,6 +1320,8 @@ export function createChamberSatellite({
   return {
     get machineId() { return machineId; },
     get generation() { return generation; },
+    get registered() { return Boolean(connector.connected && registration?.registrationId); },
+    get registrationId() { return registration?.registrationId || null; },
     get draining() { return draining; },
     get closed() { return closed; },
     get activeWorkspaceCount() { return activeWorkspaces.size; },

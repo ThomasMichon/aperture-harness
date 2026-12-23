@@ -333,8 +333,11 @@ describe('gantry fleet manager, Bastion, carriers, and state contracts', () => {
         assert.match(pythonScript, /"--read-only"/u);
         assert.match(pythonScript, /"--userns=keep-id"/u);
         assert.match(pythonScript, /owned by namespace/u);
-        assert.match(pythonScript, /verify_running\(container_name, existing\["id"\]\)/u);
+        assert.match(pythonScript, /verify_running\(container_name, existing\["id"\], existing\.get\("generation", 1\), expected_machine_id\)/u);
         assert.match(pythonScript, /not in existing_mounts/u);
+        assert.match(pythonScript, /check_registered_in_logs/u);
+        assert.match(pythonScript, /list_orphan_prev_containers/u);
+        assert.match(pythonScript, /if allowed is None:/u);
         return {
           status: 0,
           stdout: JSON.stringify({
@@ -408,6 +411,16 @@ describe('gantry fleet manager, Bastion, carriers, and state contracts', () => {
       machineSpec: { id: 'sat-host', target: 'linux-1' },
       roleSpec: { id: 'bridge', kind: 'bridge', config: {} },
     }), /machineId/u);
+    assert.throws(() => deploySatelliteRole({
+      driver: mockDriver,
+      machineSpec: { id: 'sat-host', target: 'linux-1' },
+      roleSpec: {
+        id: 'bridge',
+        kind: 'bridge',
+        args: ['serve', '--generation', '99'],
+        config: { schemaVersion: 1, machineId: 'linux-1', gateway: { endpoints: ['ws://127.0.0.1:8797/gw'] } },
+      },
+    }), /must not pass --generation/u);
     assert.ok(seenTimeouts.every(t => t >= 1_200_000), 'Driver hang guard must cover build + max 600s drain + rollback');
   });
 
