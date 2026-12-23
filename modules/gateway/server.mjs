@@ -531,6 +531,11 @@ export function createGatewayHub({
             providerReg,
             pending: true,
           });
+          const consumerStateAllowed = !(
+            Array.isArray(statePolicy?.allowedPrincipals)
+            && statePolicy.allowedPrincipals.length > 0
+            && !statePolicy.allowedPrincipals.includes(conn.principal)
+          );
           providerConn.sendFrame(encodeControl({
             op: 'open',
             streamId: providerStreamId,
@@ -540,6 +545,7 @@ export function createGatewayHub({
             consumerPrincipal: conn.principal,
             consumerRoles: Array.isArray(conn.roles) ? conn.roles : [],
             consumerMachineId: conn.machineId,
+            consumerStateAllowed,
             grant: msg.grant ?? null,
             metadata: msg.metadata ?? {},
           }));

@@ -35,6 +35,23 @@ function maybeRedact(text, enabled) {
   return enabled ? redactSecretsText(s) : s;
 }
 
+function redactRepoDisplay(rawRepo, enabled) {
+  if (!rawRepo) return null;
+  let out = String(rawRepo);
+  if (enabled) {
+    try {
+      const parsed = new URL(out);
+      if (parsed.username || parsed.password) {
+        parsed.username = '';
+        parsed.password = '';
+        out = parsed.toString();
+      }
+    } catch { /* Non-URL repo slug (e.g. owner/repo) stays intact. */ }
+    out = redactSecretsText(out);
+  }
+  return out;
+}
+
 function clipText(text, maxChars) {
   const s = String(text ?? '');
   if (s.length <= maxChars) return s;
@@ -351,7 +368,7 @@ export function collateSessionDigest({
     machineId: maybeRedact(a.machineId || '', redactSecrets),
     kind: a.kind || 'worktree',
     path: maybeRedact(a.path || '', redactSecrets),
-    repo: a.repo ? maybeRedact(a.repo, redactSecrets) : null,
+    repo: redactRepoDisplay(a.repo, redactSecrets),
     branch: a.branch ? maybeRedact(a.branch, redactSecrets) : null,
     leaseActive: isLiveLease(a.lease, nowMs),
   }));

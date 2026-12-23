@@ -198,10 +198,10 @@ export function validateChronicleConfig(raw) {
   const policy = isPlainObject(raw.policy) ? { ...raw.policy } : {};
   for (const listKey of ['allowedPrincipals', 'adminPrincipals', 'adminRoles', 'sessionLogAllowedPrincipals']) {
     if (policy[listKey] !== undefined && policy[listKey] !== null) {
-      if (!Array.isArray(policy[listKey]) || policy[listKey].some(v => typeof v !== 'string' || !v.trim())) {
-        throw new ChronicleError('invalid-config', `policy.${listKey} must be an array of non-empty strings`);
+      if (!Array.isArray(policy[listKey]) || policy[listKey].some(v => typeof v !== 'string' || !v || v !== v.trim())) {
+        throw new ChronicleError('invalid-config', `policy.${listKey} must be an array of exact non-empty strings without surrounding whitespace`);
       }
-      policy[listKey] = [...new Set(policy[listKey].map(v => v.trim()))];
+      policy[listKey] = [...new Set(policy[listKey])];
     }
   }
   const redactSecrets = policy.redactSecrets !== false;

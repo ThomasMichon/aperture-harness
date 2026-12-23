@@ -158,7 +158,7 @@ describe('aperture chronicle: stateless session digest, ramp-up & quota OCI sate
           machineId: 'box-1',
           kind: 'worktree',
           path: `/src/demo-${fakePat}`,
-          repo: `https://user:${fakePat}@example.org/org/demo`,
+          repo: 'https://alice:plainPassword99@example.org/org/demo',
           branch: `feat/${fakePat}`,
           lease: { holder: 'alice', sessionId: 'sess-01', expiresAt: '2099-01-01T00:00:00Z' },
         },
@@ -185,6 +185,8 @@ describe('aperture chronicle: stateless session digest, ramp-up & quota OCI sate
     assert.equal(digest.counts.handoffs, 1);
     assert.equal(digest.counts.assets, 2, 'Must include both lease.sessionId and session.worktreeAssetId assets');
     assert.ok(!JSON.stringify(digest).includes(fakePat), 'Secret token must be redacted across all digest fields, sourceFile, and markdown');
+    assert.ok(!JSON.stringify(digest).includes('plainPassword99'), 'Embedded repository URL password must be stripped even when not matching token patterns');
+    assert.equal(digest.assets[0].repo, 'https://example.org/org/demo');
     assert.match(digest.markdown, /# Session Digest: sess-01/u);
 
     // maxBytes is enforced against the complete serialized response including markdown.

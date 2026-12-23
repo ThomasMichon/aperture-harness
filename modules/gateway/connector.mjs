@@ -161,53 +161,94 @@ export function createGatewayConnector({
 
   const REQUIRE_PROVIDER_AUTH_SERVICES = new Set(['search', 'chronicle']);
 
-  async function registerAllLocalProviders() {
-    for (const [key, p] of [...localProviders.entries()]) {
-      // Skip providers deregistered while an earlier replay call was in flight.
-      if (!localProviders.has(key)) continue;
-      if (REQUIRE_PROVIDER_AUTH_SERVICES.has(p.service) && !hubCapabilities.has('provider-auth-v1')) {
-        p.registrationId = null;
-        p.lastRefusal = `Gateway Hub does not advertise provider-auth-v1 required for service "${p.service}"`;
-        continue;
-      }
-      if (typeof p.beforeRegister === 'function') {
-        try {
-          await p.beforeRegister();
-        } catch (err) {
-          p.registrationId = null;
-          p.lastRefusal = err?.message || String(err);
-          continue;
-        }
-        if (!localProviders.has(key) || !connected) continue;
-      }
-      try {
-        const res = await sendControlReq('register', {
-          service: p.service,
-          role: p.role,
-          machineId,
-          generation: p.generation,
-          capabilities: p.capabilities,
-          metadata: p.metadata,
-        });
-        if (!localProviders.has(key)) {
-          // Provider was removed while register was in flight: immediately deregister on Hub.
-          if (connected && res.registrationId) {
-            sendControlReq('deregister', { registrationId: res.registrationId }).catch(() => {});
-          }
-          continue;
-        }
-        p.registrationId = res.registrationId;
-        p.lastRefusal = null;
-      } catch (err) {
-        // Keep policy-refused registrations pending for future reconnects without tearing down
-        // the shared carrier; rethrow transport errors so the connector retries cleanly.
-        if (err?.code === 'invalid-register') {
-          p.registrationId = null;
-          p.lastRefusal = err.message;
-          continue;
-        }
+  function clearProviderRetryTimer(p) {
+    if (p?.retryTimer) {
+      clearTimeout(p.retryTimer);
+      p.retryTimer = null;
+    }
+  }
+
+  function scheduleProviderReadinessRetry(key, p, expectedCarrier) {
+    if (closed || !connected || carrier !== expectedCarrier || !localProviders.has(key)) return;
+    clearProviderRetryTimer(p);
+    const delayMs = Math.min(30_000, 1000 * (2 ** Math.min(p.readinessAttempts || 0, 5)));
+    p.readinessAttempts = (p.readinessAttempts || 0) + 1;
+    p.retryTimer = setTimeout(() => {
+      p.retryTimer = null;
+      if (closed || !connected || carrier !== expectedCarrier || !localProviders.has(key)) return;
+      registerSingleProvider(key, p, expectedCarrier, { throwOnFailure: false }).catch(() => {});
+    }, delayMs);
+    p.retryTimer.unref?.();
+  }
+
+  async function registerSingleProvider(key, p, expectedCarrier, { throwOnFailure = false } = {}) {
+    if (!connected || carrier !== expectedCarrier || !localProviders.has(key)) return;
+    if (REQUIRE_PROVIDER_AUTH_SERVICES.has(p.service) && !hubCapabilities.has('provider-auth-v1')) {
+      p.registrationId = null;
+      p.lastRefusal = `Gateway Hub does not advertise provider-auth-v1 required for service "${p.service}"`;
+      if (throwOnFailure) {
+        localProviders.delete(key);
+        const err = new Error(p.lastRefusal);
+        err.code = 'hub-unsupported';
         throw err;
       }
+      return;
+    }
+    if (typeof p.beforeRegister === 'function') {
+      try {
+        await p.beforeRegister();
+      } catch (err) {
+        p.registrationId = null;
+        p.lastRefusal = err?.message || String(err);
+        if (throwOnFailure) {
+          localProviders.delete(key);
+          throw err;
+        }
+        // Retry failed readiness check with bounded backoff on the active carrier.
+        scheduleProviderReadinessRetry(key, p, expectedCarrier);
+        return;
+      }
+      if (!connected || carrier !== expectedCarrier || !localProviders.has(key)) return;
+    }
+    try {
+      const res = await sendControlReq('register', {
+        service: p.service,
+        role: p.role,
+        machineId,
+        generation: p.generation,
+        capabilities: p.capabilities,
+        metadata: p.metadata,
+      });
+      if (!localProviders.has(key) || carrier !== expectedCarrier) {
+        // Provider was removed or carrier changed while register was in flight: immediately deregister.
+        if (connected && carrier === expectedCarrier && res.registrationId) {
+          sendControlReq('deregister', { registrationId: res.registrationId }).catch(() => {});
+        }
+        return;
+      }
+      p.registrationId = res.registrationId;
+      p.lastRefusal = null;
+      p.readinessAttempts = 0;
+      clearProviderRetryTimer(p);
+    } catch (err) {
+      if (err?.code === 'invalid-register') {
+        p.registrationId = null;
+        p.lastRefusal = err.message;
+        if (throwOnFailure) {
+          localProviders.delete(key);
+          throw err;
+        }
+        return;
+      }
+      throw err;
+    }
+  }
+
+  async function registerAllLocalProviders() {
+    const activeCarrier = carrier;
+    for (const [key, p] of [...localProviders.entries()]) {
+      if (!connected || carrier !== activeCarrier) break;
+      await registerSingleProvider(key, p, activeCarrier, { throwOnFailure: false });
     }
   }
 
@@ -217,7 +258,11 @@ export function createGatewayConnector({
     connected = false;
     carrier = null;
     hubCapabilities = new Set();
-    for (const p of localProviders.values()) p.registrationId = null;
+    for (const p of localProviders.values()) {
+      p.registrationId = null;
+      p.readinessAttempts = 0;
+      clearProviderRetryTimer(p);
+    }
     if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
     for (const [reqId, p] of pendingReqs.entries()) {
       clearTimeout(p.timer);
@@ -356,6 +401,7 @@ export function createGatewayConnector({
               consumerPrincipal: msg.consumerPrincipal,
               consumerRoles: Array.isArray(msg.consumerRoles) ? msg.consumerRoles : [],
               consumerMachineId: msg.consumerMachineId,
+              consumerStateAllowed: msg.consumerStateAllowed,
               grant: msg.grant ?? null,
               metadata: msg.metadata ?? {},
             })).then(verdict => {
@@ -586,29 +632,18 @@ export function createGatewayConnector({
         beforeRegister: typeof beforeRegister === 'function' ? beforeRegister : null,
         registrationId: null,
         lastRefusal: null,
+        retryTimer: null,
+        readinessAttempts: 0,
       };
       localProviders.set(key, entry);
-      if (connected) {
-        if (REQUIRE_PROVIDER_AUTH_SERVICES.has(service) && !hubCapabilities.has('provider-auth-v1')) {
-          localProviders.delete(key);
-          const err = new Error(`Gateway Hub does not advertise provider-auth-v1 required for service "${service}"`);
-          err.code = 'hub-unsupported';
-          throw err;
-        }
-        try {
-          const res = await sendControlReq('register', { service, role, machineId, generation, capabilities, metadata });
-          entry.registrationId = res.registrationId;
-        } catch (err) {
-          if (err?.code === 'invalid-register') {
-            localProviders.delete(key);
-          }
-          throw err;
-        }
+      if (connected && carrier) {
+        await registerSingleProvider(key, entry, carrier, { throwOnFailure: true });
       }
       return {
         key,
         get registrationId() { return entry.registrationId; },
         async deregister() {
+          clearProviderRetryTimer(entry);
           localProviders.delete(key);
           if (connected && entry.registrationId) {
             await sendControlReq('deregister', { registrationId: entry.registrationId });

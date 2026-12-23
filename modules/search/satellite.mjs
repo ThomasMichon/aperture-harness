@@ -13,10 +13,10 @@ function isPlainObject(v) {
 }
 
 function extractPrincipalName(raw) {
-  if (typeof raw === 'string') return raw.trim() || null;
+  if (typeof raw === 'string') return raw.length > 0 ? raw : null;
   if (raw && typeof raw === 'object') {
-    const p = raw.principal || raw.sub;
-    return typeof p === 'string' ? p.trim() || null : null;
+    const p = raw.principal ?? raw.sub;
+    return typeof p === 'string' && p.length > 0 ? p : null;
   }
   return null;
 }
@@ -151,6 +151,8 @@ export function createSearchSatellite({
   }
 
   function canAccessGatewayState(actor) {
+    // Honor Gateway Hub's own statePolicy.allowedPrincipals for the original caller first.
+    if (actor?.consumerStateAllowed === false) return false;
     if (isAdminPrincipal(actor, policy)) return true;
     const stateAllow = Array.isArray(policy.gatewayStateAllowedPrincipals)
       ? policy.gatewayStateAllowedPrincipals
@@ -470,6 +472,7 @@ export function createSearchSatellite({
         ? ctx.consumerPrincipal.roles
         : (Array.isArray(ctx.consumerRoles) ? ctx.consumerRoles : (Array.isArray(ctx.roles) ? ctx.roles : [])),
       sourceMachineId: ctx.consumerMachineId || ctx.sourceMachineId || null,
+      consumerStateAllowed: ctx.consumerStateAllowed !== false,
     };
 
     const sendReply = payload => {

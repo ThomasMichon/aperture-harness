@@ -23,10 +23,10 @@ function isPlainObject(v) {
 }
 
 function extractPrincipalName(raw) {
-  if (typeof raw === 'string') return raw.trim() || null;
+  if (typeof raw === 'string') return raw.length > 0 ? raw : null;
   if (raw && typeof raw === 'object') {
-    const p = raw.principal || raw.sub;
-    return typeof p === 'string' ? p.trim() || null : null;
+    const p = raw.principal ?? raw.sub;
+    return typeof p === 'string' && p.length > 0 ? p : null;
   }
   return null;
 }
@@ -85,9 +85,12 @@ export function createChronicleSatellite({
   let draining = false;
   let closed = false;
 
-  function authorizeCaller(actor) {
+  function authorizeCaller(actor, { requiresGatewayState = true } = {}) {
     if (!actor || typeof actor.principal !== 'string' || !actor.principal) {
       throw new ChronicleError('unauthorized', 'Authenticated Gateway principal is required for Chronicle operations');
+    }
+    if (requiresGatewayState && actor.consumerStateAllowed === false) {
+      throw new ChronicleError('forbidden', `Principal "${actor.principal}" is excluded by Gateway state read policy`);
     }
     if (isAdminPrincipal(actor, policy)) return { admin: true };
     if (Array.isArray(policy.allowedPrincipals) && policy.allowedPrincipals.length > 0) {
@@ -285,8 +288,9 @@ export function createChronicleSatellite({
     if (!isPlainObject(params)) {
       throw new ChronicleError('invalid-input', 'params must be a JSON object');
     }
-    authorizeCaller(actor);
+    authorizeCaller(actor, { requiresGatewayState: op !== 'status' && op !== 'quota' });
     const allowedLogs = canReadSessionLogs(actor);
+    const allowedGatewayState = actor?.consumerStateAllowed !== false;
 
     switch (op) {
       case 'status':
@@ -362,7 +366,9 @@ export function createChronicleSatellite({
         });
       }
       case 'quota': {
-        const state = await fetchGatewaySnapshot({ optional: true, sessionsOnly: true });
+        const state = allowedGatewayState
+          ? await fetchGatewaySnapshot({ optional: true, sessionsOnly: true })
+          : { machines: [], sessions: [], tasks: [], handoffs: [], assets: [] };
         const filteredProviders = params.providerId
           ? quotaProviders.filter(p => p.id === params.providerId)
           : quotaProviders;
@@ -390,6 +396,7 @@ export function createChronicleSatellite({
         ? ctx.consumerPrincipal.roles
         : (Array.isArray(ctx.consumerRoles) ? ctx.consumerRoles : (Array.isArray(ctx.roles) ? ctx.roles : [])),
       sourceMachineId: ctx.consumerMachineId || ctx.sourceMachineId || null,
+      consumerStateAllowed: ctx.consumerStateAllowed !== false,
     };
     activeStreams.add(stream);
 
