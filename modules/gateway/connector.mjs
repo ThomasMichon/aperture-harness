@@ -46,6 +46,7 @@ export function createGatewayConnector({
   let closed = false;
   let principal = null;
   let connectionId = null;
+  let hubCapabilities = new Set();
   let activeEndpoint = null;
   let lastError = null;
   const oddIdState = { next: 1 };
@@ -158,8 +159,58 @@ export function createGatewayConnector({
     });
   }
 
-  async function registerAllLocalProviders() {
-    for (const p of localProviders.values()) {
+  const REQUIRE_PROVIDER_AUTH_SERVICES = new Set(['search', 'chronicle']);
+
+  function clearProviderRetryTimer(p) {
+    if (p?.retryTimer) {
+      clearTimeout(p.retryTimer);
+      p.retryTimer = null;
+    }
+  }
+
+  function scheduleProviderReadinessRetry(key, p, expectedCarrier) {
+    if (closed || !connected || carrier !== expectedCarrier || !localProviders.has(key)) return;
+    clearProviderRetryTimer(p);
+    const delayMs = Math.min(30_000, 1000 * (2 ** Math.min(p.readinessAttempts || 0, 5)));
+    p.readinessAttempts = (p.readinessAttempts || 0) + 1;
+    p.retryTimer = setTimeout(() => {
+      p.retryTimer = null;
+      if (closed || !connected || carrier !== expectedCarrier || !localProviders.has(key)) return;
+      registerSingleProvider(key, p, expectedCarrier, { throwOnFailure: false }).catch(() => {});
+    }, delayMs);
+    p.retryTimer.unref?.();
+  }
+
+  async function registerSingleProvider(key, p, expectedCarrier, { throwOnFailure = false } = {}) {
+    if (!connected || carrier !== expectedCarrier || !localProviders.has(key)) return;
+    if (REQUIRE_PROVIDER_AUTH_SERVICES.has(p.service) && !hubCapabilities.has('provider-auth-v1')) {
+      p.registrationId = null;
+      p.lastRefusal = `Gateway Hub does not advertise provider-auth-v1 required for service "${p.service}"`;
+      if (throwOnFailure) {
+        localProviders.delete(key);
+        const err = new Error(p.lastRefusal);
+        err.code = 'hub-unsupported';
+        throw err;
+      }
+      return;
+    }
+    if (typeof p.beforeRegister === 'function') {
+      try {
+        await p.beforeRegister();
+      } catch (err) {
+        p.registrationId = null;
+        p.lastRefusal = err?.message || String(err);
+        if (throwOnFailure) {
+          localProviders.delete(key);
+          throw err;
+        }
+        // Retry failed readiness check with bounded backoff on the active carrier.
+        scheduleProviderReadinessRetry(key, p, expectedCarrier);
+        return;
+      }
+      if (!connected || carrier !== expectedCarrier || !localProviders.has(key)) return;
+    }
+    try {
       const res = await sendControlReq('register', {
         service: p.service,
         role: p.role,
@@ -168,7 +219,36 @@ export function createGatewayConnector({
         capabilities: p.capabilities,
         metadata: p.metadata,
       });
+      if (!localProviders.has(key) || carrier !== expectedCarrier) {
+        // Provider was removed or carrier changed while register was in flight: immediately deregister.
+        if (connected && carrier === expectedCarrier && res.registrationId) {
+          sendControlReq('deregister', { registrationId: res.registrationId }).catch(() => {});
+        }
+        return;
+      }
       p.registrationId = res.registrationId;
+      p.lastRefusal = null;
+      p.readinessAttempts = 0;
+      clearProviderRetryTimer(p);
+    } catch (err) {
+      if (err?.code === 'invalid-register') {
+        p.registrationId = null;
+        p.lastRefusal = err.message;
+        if (throwOnFailure) {
+          localProviders.delete(key);
+          throw err;
+        }
+        return;
+      }
+      throw err;
+    }
+  }
+
+  async function registerAllLocalProviders() {
+    const activeCarrier = carrier;
+    for (const [key, p] of [...localProviders.entries()]) {
+      if (!connected || carrier !== activeCarrier) break;
+      await registerSingleProvider(key, p, activeCarrier, { throwOnFailure: false });
     }
   }
 
@@ -177,6 +257,12 @@ export function createGatewayConnector({
     const wasConnected = connected;
     connected = false;
     carrier = null;
+    hubCapabilities = new Set();
+    for (const p of localProviders.values()) {
+      p.registrationId = null;
+      p.readinessAttempts = 0;
+      clearProviderRetryTimer(p);
+    }
     if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
     for (const [reqId, p] of pendingReqs.entries()) {
       clearTimeout(p.timer);
@@ -252,6 +338,7 @@ export function createGatewayConnector({
             lastError = null;
             principal = msg.principal;
             connectionId = msg.connectionId;
+            hubCapabilities = new Set(Array.isArray(msg.hubCapabilities) ? msg.hubCapabilities.map(String) : []);
             reconnectAttempt = 0;
             finish(true, msg);
             return;
@@ -271,8 +358,13 @@ export function createGatewayConnector({
             const p = pendingReqs.get(msg.reqId);
             clearTimeout(p.timer);
             pendingReqs.delete(msg.reqId);
-            if (msg.op.endsWith('-err')) p.reject(new Error(`${msg.code}: ${msg.message}`));
-            else p.resolve(msg);
+            if (msg.op.endsWith('-err')) {
+              const err = new Error(`${msg.code}: ${msg.message}`);
+              err.code = msg.code || 'gateway-error';
+              p.reject(err);
+            } else {
+              p.resolve(msg);
+            }
             return;
           }
 
@@ -309,6 +401,7 @@ export function createGatewayConnector({
               consumerPrincipal: msg.consumerPrincipal,
               consumerRoles: Array.isArray(msg.consumerRoles) ? msg.consumerRoles : [],
               consumerMachineId: msg.consumerMachineId,
+              consumerStateAllowed: msg.consumerStateAllowed,
               grant: msg.grant ?? null,
               metadata: msg.metadata ?? {},
             })).then(verdict => {
@@ -355,6 +448,14 @@ export function createGatewayConnector({
 
     try {
       await helloDone;
+      // Start keepalive heartbeats immediately after hello-ok so long provider readiness
+      // warm-up hooks never let the Gateway Hub reap an otherwise healthy carrier.
+      pingTimer = setInterval(() => {
+        if (connected && carrier === c) {
+          try { c.send(encodeControl({ op: 'ping', ts: Date.now() })); } catch {}
+        }
+      }, pingIntervalMs);
+      pingTimer.unref();
       await registerAllLocalProviders();
     } catch (err) {
       lastError = err.message;
@@ -362,13 +463,6 @@ export function createGatewayConnector({
       handleCarrierClosed(c);
       throw err;
     }
-
-    pingTimer = setInterval(() => {
-      if (connected && carrier === c) {
-        try { c.send(encodeControl({ op: 'ping', ts: Date.now() })); } catch {}
-      }
-    }, pingIntervalMs);
-    pingTimer.unref();
   }
 
   function startLocalIpc(resolvedPipePath) {
@@ -524,21 +618,33 @@ export function createGatewayConnector({
       return api;
     },
 
-    async registerProvider({ service, role, generation = 1, capabilities = [], metadata = {}, onStream }) {
+    async registerProvider({ service, role, generation = 1, capabilities = [], metadata = {}, onStream, beforeRegister = null }) {
       assertValidName(service, 'service');
       assertValidRole(role);
       if (typeof onStream !== 'function') throw new Error('registerProvider requires onStream handler');
       const key = `${service}:${role}:${generation}:${randomUUID().slice(0, 8)}`;
-      const entry = { service, role, generation, capabilities, metadata, onStream, registrationId: null };
+      const entry = {
+        service,
+        role,
+        generation,
+        capabilities,
+        metadata,
+        onStream,
+        beforeRegister: typeof beforeRegister === 'function' ? beforeRegister : null,
+        registrationId: null,
+        lastRefusal: null,
+        retryTimer: null,
+        readinessAttempts: 0,
+      };
       localProviders.set(key, entry);
-      if (connected) {
-        const res = await sendControlReq('register', { service, role, machineId, generation, capabilities, metadata });
-        entry.registrationId = res.registrationId;
+      if (connected && carrier) {
+        await registerSingleProvider(key, entry, carrier, { throwOnFailure: true });
       }
       return {
         key,
         get registrationId() { return entry.registrationId; },
         async deregister() {
+          clearProviderRetryTimer(entry);
           localProviders.delete(key);
           if (connected && entry.registrationId) {
             await sendControlReq('deregister', { registrationId: entry.registrationId });

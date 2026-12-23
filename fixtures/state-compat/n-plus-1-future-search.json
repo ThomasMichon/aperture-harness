@@ -1,0 +1,29 @@
+{
+  "schemaVersion": 1,
+  "machineId": "search-node-01",
+  "generation": 2,
+  "futureRankingProfile": "hybrid-v2",
+  "gateway": {
+    "endpoints": ["wss://gateway.example.org/gw"],
+    "auth": {
+      "kind": "token-file",
+      "tokenFile": "/run/aperture-search-auth/gateway.token"
+    }
+  },
+  "corpora": [
+    {
+      "id": "docs",
+      "containerPath": "/corpora/docs",
+      "futureWeight": 1.5
+    }
+  ],
+  "embeddings": {
+    "mode": "hash-ngram",
+    "dimensions": 128,
+    "futureQuantization": "int8"
+  },
+  "index": {
+    "chunkLines": 60,
+    "futureTokenizer": "code-aware-v2"
+  }
+}

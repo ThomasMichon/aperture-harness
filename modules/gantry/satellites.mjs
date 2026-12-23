@@ -6,9 +6,11 @@ import { assertContainerName } from '../containers/manager.mjs';
 import { assertValidName } from '../gateway/protocol.mjs';
 import { validateBridgeConfig } from '../bridge/protocol.mjs';
 import { validateChamberConfig } from '../chamber/protocol.mjs';
+import { validateChronicleConfig } from '../chronicle/protocol.mjs';
+import { validateSearchConfig } from '../search/protocol.mjs';
 
 // Declarative deployer for stateless/replaceable Aperture OCI satellites
-// (`bridge`, `chamber`, and future Phase 4 satellites such as `search`/`chronicle`)
+// (`bridge`, `chamber`, `search`, `chronicle`)
 // executed over any Gantry machine driver (`local`, `ssh`, external CLI drivers).
 
 const SAFE_DEDUPE_RE = /^[A-Za-z0-9._:-]{1,128}$/u;
@@ -34,6 +36,29 @@ export const SATELLITE_SPECS = Object.freeze({
     defaultNamePrefix: 'aperture-chamber',
     imagePrefix: 'aperture-chamber',
     validateConfig: validateChamberConfig,
+  },
+  search: {
+    moduleDirs: ['gateway', 'vault', 'search'],
+    configDir: '/etc/aperture-search',
+    configFile: 'search.json',
+    tokenDir: '/run/aperture-search-auth',
+    tokenFile: 'gateway.token',
+    defaultNamePrefix: 'aperture-search',
+    imagePrefix: 'aperture-search',
+    forceReadOnlyMounts: true,
+    startupProbeSec: 30,
+    validateConfig: validateSearchConfig,
+  },
+  chronicle: {
+    moduleDirs: ['gateway', 'vault', 'chronicle'],
+    configDir: '/etc/aperture-chronicle',
+    configFile: 'chronicle.json',
+    tokenDir: '/run/aperture-chronicle-auth',
+    tokenFile: 'gateway.token',
+    defaultNamePrefix: 'aperture-chronicle',
+    imagePrefix: 'aperture-chronicle',
+    forceReadOnlyMounts: true,
+    validateConfig: validateChronicleConfig,
   },
 });
 
@@ -521,7 +546,11 @@ export function deploySatelliteRole({
     if (!m || typeof m.source !== 'string' || !m.source.trim() || typeof m.target !== 'string' || !m.target.startsWith('/')) {
       throw new Error(`Satellite role "${roleId}" mount requires non-empty "source" and absolute container "target"`);
     }
-    mounts.push({ source: m.source, target: m.target, readOnly: m.readOnly === true });
+    mounts.push({
+      source: m.source,
+      target: m.target,
+      readOnly: spec.forceReadOnlyMounts ? true : m.readOnly === true,
+    });
   }
 
   let tokenContent = null;
@@ -593,7 +622,7 @@ export function deploySatelliteRole({
     dedupeKey,
     replace: Boolean(roleSpec.replace),
     keepImagesPerService: roleSpec.keepImagesPerService ?? 2,
-    readinessTimeoutSec: roleSpec.readinessTimeoutSec ?? 15.0,
+    readinessTimeoutSec: roleSpec.readinessTimeoutSec ?? spec.startupProbeSec ?? 15.0,
     machineId: validatedConfig.machineId,
     generation: validatedConfig.generation || 1,
     drainGraceSec,

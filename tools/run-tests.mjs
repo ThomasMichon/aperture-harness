@@ -28,6 +28,8 @@ const UNIT_FILES = [
   join(REPO_ROOT, 'tools', 'test-vault.mjs'),
   join(REPO_ROOT, 'tools', 'test-bridge.mjs'),
   join(REPO_ROOT, 'tools', 'test-chamber.mjs'),
+  join(REPO_ROOT, 'tools', 'test-search.mjs'),
+  join(REPO_ROOT, 'tools', 'test-chronicle.mjs'),
 ];
 
 function parseArgs(argv) {

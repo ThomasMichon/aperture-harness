@@ -63,6 +63,16 @@
         "id": "chamber",
         "name": "aperture-chamber",
         "description": "Stateless Chamber containerized workspace satellite"
+      },
+      {
+        "id": "search",
+        "name": "aperture-search",
+        "description": "Stateless Search hybrid lexical/semantic OCI satellite"
+      },
+      {
+        "id": "chronicle",
+        "name": "aperture-chronicle",
+        "description": "Stateless Chronicle session digest, ramp-up, and quota OCI satellite"
       }
     ]
   },
@@ -119,6 +129,24 @@
       "entrypoint": "modules/chamber/cli.mjs",
       "commands": [
         "chamber"
+      ]
+    },
+    {
+      "id": "search",
+      "kind": "command",
+      "runtime": "node",
+      "entrypoint": "modules/search/cli.mjs",
+      "commands": [
+        "search"
+      ]
+    },
+    {
+      "id": "chronicle",
+      "kind": "command",
+      "runtime": "node",
+      "entrypoint": "modules/chronicle/cli.mjs",
+      "commands": [
+        "chronicle"
       ]
     },
     {

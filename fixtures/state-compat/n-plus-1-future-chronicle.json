@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 1,
+  "machineId": "chronicle-node-01",
+  "generation": 2,
+  "futureRetentionPolicy": "digest-only",
+  "gateway": {
+    "endpoints": ["wss://gateway.example.org/gw"],
+    "auth": {
+      "kind": "token-file",
+      "tokenFile": "/run/aperture-chronicle-auth/gateway.token"
+    }
+  },
+  "sessionRoots": [
+    {
+      "id": "primary",
+      "containerPath": "/sessions/primary",
+      "futureFormat": "jsonl-v2"
+    }
+  ],
+  "quota": {
+    "futureAlertThresholdPct": 85,
+    "providers": [
+      {
+        "id": "monthly-pool",
+        "kind": "static",
+        "unit": "credits",
+        "used": 250,
+        "limit": 1000,
+        "futureCategory": "premium"
+      }
+    ]
+  },
+  "limits": {
+    "maxDigestBytes": 32768,
+    "futureSummaryTokens": 500
+  }
+}
