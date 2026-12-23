@@ -165,6 +165,7 @@ def inspect_container(name):
         "imageId": item.get("Image"),
         "running": bool(state.get("Running")),
         "status": state.get("Status") or "unknown",
+        "startedAt": state.get("StartedAt") or None,
         "managed": labels.get("aperture.managed") == "true",
         "namespace": labels.get("aperture.namespace"),
         "configHash": labels.get("aperture.configHash"),
@@ -201,9 +202,13 @@ def retire_containers(peers, fallback_drain_sec):
             run_oci(["stop", "-t", str(t_sec), p["name"]], timeout=t_sec + 25)
         run_oci(["rm", "-f", p["name"]], timeout=30)
 
-def check_registered_in_logs(cid, expected_gen, expected_machine):
+def check_registered_in_logs(cid, expected_gen, expected_machine, since_ts=None):
     expected_event = f"{kind}-satellite-registered"
-    _, logs_out, _ = run_oci(["logs", "--tail", "120", cid], timeout=10)
+    log_args = ["logs", "--tail", "120"]
+    if since_ts:
+        log_args += ["--since", since_ts]
+    log_args.append(cid)
+    _, logs_out, _ = run_oci(log_args, timeout=10)
     for line in (logs_out or "").splitlines():
         line = line.strip()
         if not line.startswith("{"):
@@ -225,12 +230,14 @@ def verify_running(name, cid, expected_gen, expected_machine):
     probe_sec = float(payload.get("readinessTimeoutSec", 15.0))
     deadline = time.monotonic() + probe_sec
     registered = False
+    started_at = None
     while time.monotonic() < deadline:
         st = inspect_container(name)
         if not st or not st["running"]:
             _, logs_out, logs_err = run_oci(["logs", "--tail", "40", cid], timeout=10)
             raise RuntimeError(f"Satellite '{name}' exited during startup ({st['status'] if st else 'missing'}): {(logs_err or logs_out)[-600:]}")
-        if check_registered_in_logs(cid, expected_gen, expected_machine):
+        started_at = st.get("startedAt") or started_at
+        if check_registered_in_logs(cid, expected_gen, expected_machine, since_ts=started_at):
             registered = True
             break
         time.sleep(0.3)
@@ -238,7 +245,8 @@ def verify_running(name, cid, expected_gen, expected_machine):
     if not final_st or not final_st["running"]:
         _, logs_out, logs_err = run_oci(["logs", "--tail", "40", cid], timeout=10)
         raise RuntimeError(f"Satellite '{name}' not running after readiness check: {(logs_err or logs_out)[-600:]}")
-    if not registered and not check_registered_in_logs(cid, expected_gen, expected_machine):
+    started_at = final_st.get("startedAt") or started_at
+    if not registered and not check_registered_in_logs(cid, expected_gen, expected_machine, since_ts=started_at):
         _, logs_out, logs_err = run_oci(["logs", "--tail", "40", cid], timeout=10)
         raise RuntimeError(f"Satellite '{name}' did not register generation {expected_gen} with Gateway within {probe_sec}s: {(logs_err or logs_out)[-600:]}")
     return final_st
@@ -265,6 +273,9 @@ if existing and not payload.get("replace"):
     if same_hash or same_dedupe:
         if not existing["running"]:
             run_oci_ok(["start", container_name], timeout=30)
+            existing = verify_running(container_name, existing["id"], existing.get("generation", 1), expected_machine_id)
+        elif orphan_prevs:
+            # Verify the replacement is registered with Gateway before retiring any interrupted-handover predecessor!
             existing = verify_running(container_name, existing["id"], existing.get("generation", 1), expected_machine_id)
         if orphan_prevs:
             retire_containers(orphan_prevs, drain_grace_sec)
