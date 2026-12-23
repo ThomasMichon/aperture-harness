@@ -790,7 +790,33 @@ describe('gantry maintain: sync-backed queues, single-UAC batching, and state co
     });
     assert.ok(failedDrain.every(r => r.status === 'failed' && /drift/u.test(r.error)));
 
-    // N-1 fallback: `gate export` unsupported -> falls back to `gate list` and per-gate `gate release`.
+    // Invalid/missing planHash from a successful `gate export` MUST fail closed (never downgrade to `gate list`).
+    const badHashCalls = [];
+    assert.throws(
+      () => discoverPendingSwitchframeGates({
+        runner(_bin, args) {
+          badHashCalls.push(args);
+          return { status: 0, stdout: JSON.stringify({ schemaVersion: 1, items: [] }), stderr: '' };
+        },
+      }),
+      /missing valid SHA-256 planHash/u,
+    );
+    assert.deepEqual(badHashCalls, [['gate', 'export']]);
+
+    // Real execution failures from `gate export` MUST surface instead of silently falling back to `gate list`.
+    const execFailCalls = [];
+    assert.throws(
+      () => discoverPendingSwitchframeGates({
+        runner(_bin, args) {
+          execFailCalls.push(args);
+          return { status: 1, stdout: '', stderr: 'Error: failed to read pending-gates.json (EACCES)' };
+        },
+      }),
+      /Switchframe "gate export" failed/u,
+    );
+    assert.deepEqual(execFailCalls, [['gate', 'export']]);
+
+    // N-1 fallback: `gate export` explicitly unsupported -> falls back to `gate list` and per-gate `gate release`.
     const fallbackCalls = [];
     const legacyDiscovered = discoverPendingSwitchframeGates({
       runner(_bin, args) {

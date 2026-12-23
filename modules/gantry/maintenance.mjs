@@ -1284,6 +1284,18 @@ export function buildSwitchframeGateDrainArgs(gates, { dedupeKey = null } = {}) 
   ];
 }
 
+function isUnsupportedGateExportResult(res) {
+  if (!res || res.error || res.status === 0) return false;
+  const combined = `${res.stderr || ''}\n${res.stdout || ''}`.trim();
+  if (!combined) return false;
+  // N-1 Switchframe prints `Usage: gate <list|release> ...` (without `export`).
+  if (/Usage:\s*gate\s*<[^>]*\blist\b[^>]*>/iu.test(combined) && !/\bexport\b/iu.test(combined)) {
+    return true;
+  }
+  return /\b(?:unknown|unsupported|unrecognized)\b[^\n]*\b(?:sub)?command\b/iu.test(combined)
+    || /\bunknown\b[^\n]*\bexport\b/iu.test(combined);
+}
+
 export function discoverPendingSwitchframeGates({
   switchframeBin = null,
   platform = process.platform,
@@ -1307,21 +1319,38 @@ export function discoverPendingSwitchframeGates({
     });
   };
 
-  // Prefer Switchframe's canonical SHA-256 planHash-bound `gate export` contract; fall back to `gate list` on N-1 Switchframe slots.
+  // Prefer Switchframe's canonical SHA-256 planHash-bound `gate export` contract.
+  // Only fall back to N-1 `gate list` when Switchframe explicitly reports `gate export` unsupported;
+  // surface execution errors or invalid/missing planHash payloads instead of silently dropping drift checks.
   const exp = runSf(['gate', 'export']);
-  if (!exp.error && exp.status === 0 && exp.stdout) {
+  if (!exp.error && exp.status === 0) {
+    let rawExport;
     try {
-      const parsed = parseSwitchframeGateExport(JSON.parse(exp.stdout.trim()));
-      if (parsed) return parsed;
-    } catch { /* Fall through to N-1 `gate list`. */ }
+      rawExport = JSON.parse(String(exp.stdout || '').trim());
+    } catch (err) {
+      throw new Error(`Invalid JSON from Switchframe "gate export": ${err.message}`);
+    }
+    const parsed = parseSwitchframeGateExport(rawExport);
+    if (!parsed) {
+      throw new Error('Invalid Switchframe "gate export" response: missing valid SHA-256 planHash or items array');
+    }
+    return parsed;
+  }
+
+  if (!isUnsupportedGateExportResult(exp)) {
+    const detail = (exp.stderr || exp.stdout || exp.error?.message || `exit ${exp.status}`).trim();
+    throw new Error(`Switchframe "gate export" failed: ${detail}`);
   }
 
   const r = runSf(['gate', 'list']);
-  if (r.error || r.status !== 0 || !r.stdout) return [];
+  if (r.error || r.status !== 0 || !r.stdout) {
+    const detail = (r.stderr || r.stdout || r.error?.message || `exit ${r.status}`).trim();
+    throw new Error(`Switchframe N-1 "gate list" fallback failed: ${detail}`);
+  }
   try {
     return parseSwitchframeGateList(JSON.parse(r.stdout.trim()));
-  } catch {
-    return [];
+  } catch (err) {
+    throw new Error(`Invalid JSON from Switchframe "gate list": ${err.message}`);
   }
 }
 

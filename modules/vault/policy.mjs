@@ -8,6 +8,9 @@ import {
 
 export const VAULT_SCHEMA_VERSION = SUPPORTED_STATE_SCHEMA_VERSION;
 export const DEFAULT_MAX_TTL_SEC = 3600;
+// Legacy schemaVersion 1 ceiling enforced by N-1 releases during loadVaultConfig().
+// Bindings opting into >3600s persist maxTtlSec=3600 alongside extendedMaxTtlSec so rollback stays valid.
+export const LEGACY_MAX_TTL_SEC = 3600;
 // Allows explicit opt-in up to 2h for standard OIDC/Entra 60-90m access tokens while keeping credentials strictly short-lived.
 export const HARD_MAX_TTL_SEC = 7200;
 export const SAFE_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/iu;
@@ -158,10 +161,24 @@ export function validateVaultBinding(raw, { label = 'vault binding' } = {}) {
   if (!ALLOWED_SCHEME_RE.test(scheme)) {
     throw new Error(`Binding "${id}" has invalid scheme "${scheme}"`);
   }
-  const maxTtlSec = raw.maxTtlSec === undefined ? DEFAULT_MAX_TTL_SEC : Number(raw.maxTtlSec);
-  if (!Number.isSafeInteger(maxTtlSec) || maxTtlSec < 1 || maxTtlSec > HARD_MAX_TTL_SEC) {
+  const rawMaxTtlSec = raw.maxTtlSec === undefined ? DEFAULT_MAX_TTL_SEC : Number(raw.maxTtlSec);
+  if (!Number.isSafeInteger(rawMaxTtlSec) || rawMaxTtlSec < 1 || rawMaxTtlSec > HARD_MAX_TTL_SEC) {
     throw new Error(`Binding "${id}" maxTtlSec must be between 1 and ${HARD_MAX_TTL_SEC} (got ${raw.maxTtlSec})`);
   }
+  let extendedMaxTtlSec = null;
+  if (raw.extendedMaxTtlSec !== undefined && raw.extendedMaxTtlSec !== null) {
+    extendedMaxTtlSec = Number(raw.extendedMaxTtlSec);
+    if (!Number.isSafeInteger(extendedMaxTtlSec) || extendedMaxTtlSec < 1 || extendedMaxTtlSec > HARD_MAX_TTL_SEC) {
+      throw new Error(`Binding "${id}" extendedMaxTtlSec must be between 1 and ${HARD_MAX_TTL_SEC} (got ${raw.extendedMaxTtlSec})`);
+    }
+  }
+  // Honor rollback-safe extendedMaxTtlSec when maxTtlSec is at the legacy 3600s ceiling (or omitted),
+  // while respecting any explicit tightening below 3600s (e.g. edited under an N-1 release).
+  const maxTtlSec = rawMaxTtlSec > LEGACY_MAX_TTL_SEC
+    ? rawMaxTtlSec
+    : (extendedMaxTtlSec !== null && extendedMaxTtlSec > LEGACY_MAX_TTL_SEC && (raw.maxTtlSec === undefined || rawMaxTtlSec === LEGACY_MAX_TTL_SEC)
+      ? extendedMaxTtlSec
+      : rawMaxTtlSec);
   const account = raw.account === undefined || raw.account === null
     ? null
     : String(raw.account).trim() || null;
@@ -176,7 +193,7 @@ export function validateVaultBinding(raw, { label = 'vault binding' } = {}) {
   // Validate the entire binding object (not just params) so top-level secret fields can never persist!
   assertNoInlineSecrets(raw, `binding "${id}"`);
 
-  return {
+  const normalized = {
     ...raw,
     id,
     provider,
@@ -191,6 +208,23 @@ export function validateVaultBinding(raw, { label = 'vault binding' } = {}) {
     allowInsecureLoopback,
     params,
   };
+  if (maxTtlSec > LEGACY_MAX_TTL_SEC) {
+    normalized.extendedMaxTtlSec = maxTtlSec;
+  } else {
+    delete normalized.extendedMaxTtlSec;
+  }
+  return normalized;
+}
+
+function serializeBindingForStorage(validatedBinding) {
+  const out = { ...validatedBinding };
+  if (validatedBinding.maxTtlSec > LEGACY_MAX_TTL_SEC) {
+    out.maxTtlSec = LEGACY_MAX_TTL_SEC;
+    out.extendedMaxTtlSec = validatedBinding.maxTtlSec;
+  } else {
+    delete out.extendedMaxTtlSec;
+  }
+  return out;
 }
 
 function normalizeBindingsMap(rawBindings, { label = 'vault config', validate = false } = {}) {
@@ -243,11 +277,23 @@ export function saveVaultConfig(configPath, configObj) {
   const toPersist = { ...configObj };
   delete toPersist._missing;
 
+  const validatedBindings = normalizeBindingsMap(toPersist.bindings, { label: configPath, validate: true });
+  const serializedBindings = {};
+  for (const [id, b] of Object.entries(validatedBindings)) {
+    serializedBindings[id] = serializeBindingForStorage(b);
+  }
+  toPersist.bindings = serializedBindings;
+
   let finalDoc = { schemaVersion: VAULT_SCHEMA_VERSION, ...toPersist };
   if (existsSync(configPath)) {
     const existing = readVersionedState(configPath, { supportedVersion: VAULT_SCHEMA_VERSION, label: configPath });
     const normalizedExisting = { ...existing, bindings: normalizeBindingsMap(existing.bindings, { label: configPath }) };
     finalDoc = mergeVersionedState(normalizedExisting, finalDoc, { supportedVersion: VAULT_SCHEMA_VERSION, label: configPath });
+    for (const [id, b] of Object.entries(validatedBindings)) {
+      if (b.maxTtlSec <= LEGACY_MAX_TTL_SEC && finalDoc.bindings?.[id]) {
+        delete finalDoc.bindings[id].extendedMaxTtlSec;
+      }
+    }
   }
   writeVersionedStateAtomic(configPath, finalDoc, {
     supportedVersion: VAULT_SCHEMA_VERSION,
@@ -259,6 +305,7 @@ export function saveVaultConfig(configPath, configObj) {
 
 export function upsertVaultBinding(configPath, rawBinding) {
   const binding = validateVaultBinding(rawBinding);
+  const storedBinding = serializeBindingForStorage(binding);
   const existing = existsSync(configPath)
     ? readVersionedState(configPath, { supportedVersion: VAULT_SCHEMA_VERSION, label: configPath })
     : { schemaVersion: VAULT_SCHEMA_VERSION, bindings: {} };
@@ -266,9 +313,12 @@ export function upsertVaultBinding(configPath, rawBinding) {
   // Merge the new binding onto any existing entry so unknown N+1 nested fields are preserved on rebind!
   const merged = mergeVersionedState(
     { ...existing, bindings: currentBindings },
-    { bindings: { [binding.id]: binding } },
+    { bindings: { [binding.id]: storedBinding } },
     { supportedVersion: VAULT_SCHEMA_VERSION, label: configPath },
   );
+  if (binding.maxTtlSec <= LEGACY_MAX_TTL_SEC && merged.bindings?.[binding.id]) {
+    delete merged.bindings[binding.id].extendedMaxTtlSec;
+  }
   const dir = dirname(configPath);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   writeVersionedStateAtomic(configPath, merged, {
@@ -276,7 +326,7 @@ export function upsertVaultBinding(configPath, rawBinding) {
     label: configPath,
     mode: 0o600,
   });
-  return merged.bindings[binding.id];
+  return validateVaultBinding(merged.bindings[binding.id]);
 }
 
 export function removeVaultBinding(configPath, bindingId) {
