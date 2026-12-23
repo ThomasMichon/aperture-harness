@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { after, describe, test } from 'node:test';
@@ -735,5 +735,46 @@ describe('gantry maintain: sync-backed queues, single-UAC batching, and state co
     const arm64Re = new RegExp(arm64Pat, 'i');
     assert.equal(arm64Re.test('OpenSSH-ARM64-v10.4.0.0.msi'), true);
     assert.equal(arm64Re.test('OpenSSH-Win64-v10.4.0.0.msi'), false);
+  });
+
+  test('writeVersionedStateAtomic retries transient Windows EPERM/EBUSY rename errors and cleans temp files on failure', async () => {
+    const { writeVersionedStateAtomic } = await import('../modules/state-contract.mjs');
+    const dir = mkdtempSync(join(tmpdir(), 'aperture-atomic-retry-'));
+    try {
+      const target = join(dir, 'gateway-connector.json');
+      let attempts = 0;
+      writeVersionedStateAtomic(target, { schemaVersion: 1, machineId: 'cloud4' }, {
+        retryBaseMs: 5,
+        renameFn(src, dst) {
+          attempts += 1;
+          if (attempts < 3) {
+            const err = new Error('transient Windows AV/watcher lock');
+            err.code = attempts === 1 ? 'EPERM' : 'EBUSY';
+            throw err;
+          }
+          renameSync(src, dst);
+        },
+      });
+      assert.equal(attempts, 3);
+      assert.equal(JSON.parse(readFileSync(target, 'utf8')).machineId, 'cloud4');
+      assert.deepEqual(readdirSync(dir), ['gateway-connector.json']);
+
+      // Persistent failure removes temp file instead of leaking `.tmp.*` artifacts.
+      assert.throws(
+        () => writeVersionedStateAtomic(target, { schemaVersion: 1, machineId: 'fail' }, {
+          maxRenameAttempts: 2,
+          retryBaseMs: 1,
+          renameFn() {
+            const err = new Error('persistent EPERM');
+            err.code = 'EPERM';
+            throw err;
+          },
+        }),
+        /persistent EPERM/,
+      );
+      assert.deepEqual(readdirSync(dir), ['gateway-connector.json']);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

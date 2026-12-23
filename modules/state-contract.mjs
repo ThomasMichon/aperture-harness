@@ -1,4 +1,5 @@
-import { chmodSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { chmodSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 
 export const SUPPORTED_STATE_SCHEMA_VERSION = 1;
 
@@ -58,15 +59,48 @@ export function mergeVersionedState(existing, patch, { supportedVersion = SUPPOR
   return { ...deepMergePreservingUnknown(base, patch), schemaVersion: supportedVersion };
 }
 
-export function writeVersionedStateAtomic(filePath, doc, { supportedVersion = SUPPORTED_STATE_SCHEMA_VERSION, label = null, mode = 0o600 } = {}) {
+const TRANSIENT_RENAME_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
+
+function sleepSyncMs(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+export function writeVersionedStateAtomic(filePath, doc, {
+  supportedVersion = SUPPORTED_STATE_SCHEMA_VERSION,
+  label = null,
+  mode = 0o600,
+  renameFn = renameSync,
+  maxRenameAttempts = 12,
+  retryBaseMs = 25,
+} = {}) {
   const ver = doc?.schemaVersion ?? supportedVersion;
   if (!Number.isInteger(ver) || ver < 1 || ver > supportedVersion) {
     throw new Error(`Refusing atomic write with unsupported schemaVersion ${String(ver)} in ${label || filePath}`);
   }
-  const tmp = `${filePath}.tmp.${process.pid}.${Date.now().toString(36)}`;
-  writeFileSync(tmp, `${JSON.stringify({ ...doc, schemaVersion: ver }, null, 2)}\n`, { encoding: 'utf8', mode, flag: 'wx' });
-  if (process.platform !== 'win32') {
-    try { chmodSync(tmp, mode); } catch { /* Best-effort POSIX tightening. */ }
+  const tmp = `${filePath}.tmp.${process.pid}.${Date.now().toString(36)}.${randomBytes(4).toString('hex')}`;
+  try {
+    writeFileSync(tmp, `${JSON.stringify({ ...doc, schemaVersion: ver }, null, 2)}\n`, { encoding: 'utf8', mode, flag: 'wx' });
+    if (process.platform !== 'win32') {
+      try { chmodSync(tmp, mode); } catch { /* Best-effort POSIX tightening. */ }
+    }
+    const attempts = Math.max(1, Number.isInteger(maxRenameAttempts) ? maxRenameAttempts : 12);
+    let lastErr;
+    for (let i = 0; i < attempts; i++) {
+      try {
+        renameFn(tmp, filePath);
+        return;
+      } catch (err) {
+        lastErr = err;
+        if (i + 1 < attempts && TRANSIENT_RENAME_CODES.has(err?.code)) {
+          sleepSyncMs(Math.min(150, retryBaseMs * (i + 1)));
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw lastErr;
+  } catch (err) {
+    try { rmSync(tmp, { force: true }); } catch { /* Best-effort temp cleanup. */ }
+    throw err;
   }
-  renameSync(tmp, filePath);
 }
