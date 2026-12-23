@@ -226,11 +226,29 @@ describe('aperture chronicle: stateless session digest, ramp-up & quota OCI sate
   });
 
   test('collectQuotaSnapshot preserves unavailable vs zero semantics across static, file, HTTP, and Gateway usage', async () => {
-    // Empty config + no session usage reports unavailable (never 0).
+    // Empty config + no session usage reports unavailable; Gateway-only usage sets overall status to ok.
     const emptySnap = await collectQuotaSnapshot({ providers: [], state: { sessions: [] } });
     assert.equal(emptySnap.status, 'unavailable');
     assert.equal(emptySnap.gatewayUsage.status, 'unavailable');
     assert.equal(emptySnap.gatewayUsage.totalRequests, null);
+
+    const gwOnlySnap = await collectQuotaSnapshot({
+      providers: [],
+      state: { sessions: [{ sessionId: 's0', metadata: { usage: { requests: 0 } } }] },
+    });
+    assert.equal(gwOnlySnap.status, 'ok');
+    assert.equal(gwOnlySnap.gatewayUsage.totalRequests, 0);
+
+    // Direct programmatic non-HTTPS HTTP quota provider is refused BEFORE calling getAuthHeader.
+    let authCalledForHttp = false;
+    const nonHttpsSnap = await collectQuotaSnapshot({
+      providers: [{ id: 'bad-http', kind: 'http', endpoint: 'http://quota.example.org/v1', vaultBindingId: 'b1', unit: 'requests' }],
+      getAuthHeader: async () => { authCalledForHttp = true; return { headerName: 'Authorization', headerValue: 'Bearer leak' }; },
+      fetchImpl: async () => { throw new Error('must not fetch'); },
+    });
+    assert.equal(authCalledForHttp, false);
+    assert.equal(nonHttpsSnap.providers[0].status, 'unavailable');
+    assert.equal(nonHttpsSnap.providers[0].reason, 'quota-http-non-https-refused');
 
     const quotaFile = join(workDir, 'quota.json');
     writeFileSync(quotaFile, JSON.stringify({ used: 40, limit: 200, unit: 'credits', resetAt: '2027-01-01T00:00:00Z' }));

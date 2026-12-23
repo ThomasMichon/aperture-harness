@@ -731,6 +731,7 @@ export function buildDefaultGatewayHubConfig({
   heartbeatTimeoutMs = 90_000,
   auth = null,
   state = null,
+  providerPolicy = null,
 } = {}) {
   const resolvedAuth = auth || {
     scheme: 'static-tokens',
@@ -747,6 +748,7 @@ export function buildDefaultGatewayHubConfig({
     path,
     heartbeatTimeoutMs,
     auth: resolvedAuth,
+    ...(providerPolicy && typeof providerPolicy === 'object' ? { providerPolicy } : {}),
   };
   if (state === true) {
     cfg.state = {
@@ -809,6 +811,7 @@ export function deployGatewayRole({
     heartbeatTimeoutMs: roleSpec.heartbeatTimeoutMs ?? 90_000,
     auth: roleSpec.auth,
     state: stateOpt || null,
+    providerPolicy: roleSpec.providerPolicy || null,
   });
   const hubConfigJson = `${JSON.stringify(hubConfig, null, 2)}\n`;
   const configHash = computeGatewayRoleConfigHash({

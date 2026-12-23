@@ -159,16 +159,27 @@ export function createGatewayConnector({
   }
 
   async function registerAllLocalProviders() {
-    for (const p of localProviders.values()) {
-      const res = await sendControlReq('register', {
-        service: p.service,
-        role: p.role,
-        machineId,
-        generation: p.generation,
-        capabilities: p.capabilities,
-        metadata: p.metadata,
-      });
-      p.registrationId = res.registrationId;
+    for (const [key, p] of [...localProviders.entries()]) {
+      try {
+        const res = await sendControlReq('register', {
+          service: p.service,
+          role: p.role,
+          machineId,
+          generation: p.generation,
+          capabilities: p.capabilities,
+          metadata: p.metadata,
+        });
+        p.registrationId = res.registrationId;
+      } catch (err) {
+        // Drop definitively policy-refused registrations without tearing down the shared carrier;
+        // rethrow transport errors so the connector retries cleanly.
+        if (err?.code === 'invalid-register') {
+          localProviders.delete(key);
+          p.registrationId = null;
+          continue;
+        }
+        throw err;
+      }
     }
   }
 
@@ -272,8 +283,13 @@ export function createGatewayConnector({
             const p = pendingReqs.get(msg.reqId);
             clearTimeout(p.timer);
             pendingReqs.delete(msg.reqId);
-            if (msg.op.endsWith('-err')) p.reject(new Error(`${msg.code}: ${msg.message}`));
-            else p.resolve(msg);
+            if (msg.op.endsWith('-err')) {
+              const err = new Error(`${msg.code}: ${msg.message}`);
+              err.code = msg.code || 'gateway-error';
+              p.reject(err);
+            } else {
+              p.resolve(msg);
+            }
             return;
           }
 
@@ -533,8 +549,15 @@ export function createGatewayConnector({
       const entry = { service, role, generation, capabilities, metadata, onStream, registrationId: null };
       localProviders.set(key, entry);
       if (connected) {
-        const res = await sendControlReq('register', { service, role, machineId, generation, capabilities, metadata });
-        entry.registrationId = res.registrationId;
+        try {
+          const res = await sendControlReq('register', { service, role, machineId, generation, capabilities, metadata });
+          entry.registrationId = res.registrationId;
+        } catch (err) {
+          if (err?.code === 'invalid-register') {
+            localProviders.delete(key);
+          }
+          throw err;
+        }
       }
       return {
         key,

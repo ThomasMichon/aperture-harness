@@ -156,10 +156,7 @@ export function createSearchSatellite({
     if (stateAllow) {
       return Boolean(actor?.principal && stateAllow.includes(actor.principal));
     }
-    if (Array.isArray(policy.allowedPrincipals) && policy.allowedPrincipals.length > 0) {
-      return Boolean(actor?.principal && policy.allowedPrincipals.includes(actor.principal));
-    }
-    // Fail closed by default for non-admin callers unless policy explicitly opens Gateway state reads.
+    // Never inherit general Search `allowedPrincipals` for Gateway-state access; require an explicit grant.
     return policy.allowNonAdminGatewayState === true;
   }
 
@@ -197,39 +194,60 @@ export function createSearchSatellite({
     return nonGwIds.length > 0 ? nonGwIds : ['__no_authorized_corpora__'];
   }
 
-  async function listAllPaginated(listFn, key, pageSize = 200, maxItems = 10_000) {
-    const all = [];
-    let offset = 0;
-    let currentLimit = pageSize;
-    while (all.length < maxItems) {
-      const remaining = maxItems - all.length;
-      const reqLimit = Math.min(currentLimit, remaining);
-      let res;
-      try {
-        res = await listFn({ limit: reqLimit, offset });
-      } catch (err) {
-        if (err?.code === 'reply-too-large' && currentLimit > 1) {
-          currentLimit = Math.max(1, Math.floor(currentLimit / 2));
-          continue;
+  const maxConcurrentOps = Number.isInteger(policy.maxConcurrentOps) && policy.maxConcurrentOps > 0
+    ? policy.maxConcurrentOps
+    : 16;
+
+  async function listAllPaginated(listFn, key, idField = null, pageSize = 200, maxItems = 10_000) {
+    const readOnce = async () => {
+      const startRev = (await gwState.summary().catch(() => null))?.revision ?? null;
+      const all = [];
+      const seenIds = idField ? new Set() : null;
+      let offset = 0;
+      let currentLimit = pageSize;
+      let pages = 0;
+      let truncated = false;
+      while (all.length < maxItems) {
+        const remaining = maxItems - all.length;
+        const reqLimit = Math.min(currentLimit, remaining);
+        let res;
+        try {
+          res = await listFn({ limit: reqLimit, offset });
+        } catch (err) {
+          if (err?.code === 'reply-too-large' && currentLimit > 1) {
+            currentLimit = Math.max(1, Math.floor(currentLimit / 2));
+            continue;
+          }
+          throw err;
         }
-        throw err;
+        pages += 1;
+        const items = asList(res, key);
+        for (const item of items) {
+          if (seenIds && item?.[idField]) {
+            if (seenIds.has(item[idField])) continue;
+            seenIds.add(item[idField]);
+          }
+          all.push(item);
+        }
+        offset += items.length;
+        if (items.length < reqLimit) break;
+        if (all.length >= maxItems) {
+          try {
+            const probe = await listFn({ limit: 1, offset });
+            truncated = asList(probe, key).length > 0;
+          } catch {
+            truncated = true;
+          }
+        }
       }
-      const items = asList(res, key);
-      all.push(...items);
-      offset += items.length;
-      if (items.length < reqLimit) {
-        return { items: all, truncated: false };
-      }
-    }
-    // Probe whether at least 1 additional record exists beyond maxItems.
-    let extra = [];
-    try {
-      const probe = await listFn({ limit: 1, offset });
-      extra = asList(probe, key);
-    } catch {
-      return { items: all, truncated: true };
-    }
-    return { items: all, truncated: extra.length > 0 };
+      const endRev = pages > 1 ? ((await gwState.summary().catch(() => null))?.revision ?? null) : startRev;
+      const shifted = pages > 1 && startRev !== null && endRev !== null && startRev !== endRev;
+      return { items: all, truncated, shifted };
+    };
+    const first = await readOnce();
+    if (!first.shifted) return { items: first.items, truncated: first.truncated };
+    const retry = await readOnce();
+    return { items: retry.items, truncated: retry.truncated || retry.shifted };
   }
 
   async function reindexAll({ corpusIds = null, includeGateway = includeGatewayState, throwOnGatewayError = false } = {}) {
@@ -243,10 +261,10 @@ export function createSearchSatellite({
       if (includeGateway && (!filter || filter.has(RESERVED_GATEWAY_CORPUS_ID))) {
         try {
           const [assetsP, tasksP, sessionsP, handoffsP] = await Promise.all([
-            listAllPaginated(f => gwState.listAssets(f), 'assets'),
-            listAllPaginated(f => gwState.listTasks(f), 'tasks'),
-            listAllPaginated(f => gwState.listSessions(f), 'sessions'),
-            listAllPaginated(f => gwState.listHandoffs(f), 'handoffs'),
+            listAllPaginated(f => gwState.listAssets(f), 'assets', 'assetId'),
+            listAllPaginated(f => gwState.listTasks(f), 'tasks', 'taskId'),
+            listAllPaginated(f => gwState.listSessions(f), 'sessions', 'sessionId'),
+            listAllPaginated(f => gwState.listHandoffs(f), 'handoffs', 'handoffId'),
           ]);
           const truncatedCollections = [];
           if (assetsP.truncated) truncatedCollections.push('assets');
@@ -392,7 +410,9 @@ export function createSearchSatellite({
         });
       }
       case 'similar': {
-        if (!allowedGw && typeof params.docId === 'string' && params.docId.startsWith(`${RESERVED_GATEWAY_CORPUS_ID}:`)) {
+        const storedCorpus = typeof params.docId === 'string' ? engine.getDocCorpusId(params.docId) : null;
+        if (!allowedGw && (storedCorpus === RESERVED_GATEWAY_CORPUS_ID
+          || (typeof params.docId === 'string' && params.docId.startsWith(`${RESERVED_GATEWAY_CORPUS_ID}:`)))) {
           throw new SearchError('forbidden', 'Principal is not authorized to query Gateway central state');
         }
         const scopedCorpora = scopeCorpusIdsForActor(params.corpusIds || null, actor);
@@ -475,6 +495,10 @@ export function createSearchSatellite({
           sendReply({ id, ok: false, code: 'draining', message: 'Search satellite is draining' });
           return;
         }
+        if (inFlight.size >= maxConcurrentOps) {
+          sendReply({ id, ok: false, code: 'busy', message: 'Search satellite is busy; retry later', detail: { retryable: true } });
+          return;
+        }
         const task = (async () => {
           try {
             const result = await dispatchOp(req.op, req.params || {}, actor);
@@ -505,18 +529,23 @@ export function createSearchSatellite({
   async function start({ initialReindex = true } = {}) {
     if (closed) throw new SearchError('closed', 'Search satellite is already closed');
     if (initialReindex) {
-      // Warm configured local corpora AND Gateway state (when already connected) BEFORE registering
-      // so the previous generation continues serving traffic until this replacement is ready.
+      // Warm configured local corpora AND Gateway state (when connected) BEFORE registering
+      // so the previous generation keeps serving until this candidate has a usable index.
       for (const spec of corpora) {
-        try { await engine.indexDirectoryCorpus(spec); }
-        catch (err) { onError?.(err, { phase: 'initial-corpus-index', corpusId: spec.id }); }
+        try {
+          await engine.indexDirectoryCorpus(spec);
+        } catch (err) {
+          onError?.(err, { phase: 'initial-corpus-index', corpusId: spec.id });
+          // Fall back to lexical-only indexing if remote embeddings are unavailable at startup.
+          await engine.indexDirectoryCorpus(spec, { skipEmbeddings: true });
+        }
       }
       if (includeGatewayState && connector.connected) {
-        try {
-          await reindexAll({ corpusIds: [RESERVED_GATEWAY_CORPUS_ID], includeGateway: true });
-        } catch (err) {
-          onError?.(err, { phase: 'initial-gateway-index' });
-        }
+        await reindexAll({
+          corpusIds: [RESERVED_GATEWAY_CORPUS_ID],
+          includeGateway: true,
+          throwOnGatewayError: true,
+        });
       }
     }
     registration = await connector.registerProvider({

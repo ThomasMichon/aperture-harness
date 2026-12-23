@@ -57,7 +57,8 @@ export function hashEmbedText(text, dimensions = DEFAULT_EMBEDDING_DIMENSIONS) {
       h2 = (Math.imul(h2, 33) ^ c) >>> 0;
     }
     const idx = h1 % dimensions;
-    const sign = (h2 & 1) === 0 ? 1 : -1;
+    // Use an upper mixed bit of h2 so sign is decorrelated from idx's low bits for power-of-two dimensions.
+    const sign = ((h2 >>> 16) & 1) === 0 ? 1 : -1;
     vec[idx] += sign * weight;
   };
 
@@ -111,9 +112,50 @@ export function cosineSimilarity(a, b) {
   return dot;
 }
 
+async function readBoundedJsonResponse(res, maxBytes, errorCode = 'embedder-error') {
+  if (!res.body || typeof res.body.getReader !== 'function') {
+    const data = await res.json();
+    const serialized = JSON.stringify(data);
+    if (Buffer.byteLength(serialized, 'utf8') > maxBytes) {
+      throw new SearchError(errorCode, `HTTP response exceeded ${maxBytes} bytes`);
+    }
+    return data;
+  }
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const buf = Buffer.from(value);
+      total += buf.length;
+      if (total > maxBytes) {
+        try { await reader.cancel(); } catch {}
+        throw new SearchError(errorCode, `HTTP response exceeded ${maxBytes} bytes`);
+      }
+      chunks.push(buf);
+    }
+  } finally {
+    try { reader.releaseLock(); } catch {}
+  }
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  } catch {
+    throw new SearchError(errorCode, 'Embedding response contained invalid JSON');
+  }
+}
+
+export function formatSearchDocId(corpusId, relPath, startLine = 1, endLine = 1, fragment = 0) {
+  const c = encodeURIComponent(String(corpusId));
+  const p = encodeURIComponent(String(relPath));
+  return fragment > 0 ? `${c}::${p}::${startLine}-${endLine}#${fragment}` : `${c}::${p}::${startLine}-${endLine}`;
+}
+
 /**
  * Builds an OpenAI-compatible HTTP embedder using on-demand auth (e.g. Vault token),
- * rejecting redirects (`redirect: 'error'`) and batching inputs by count & payload size.
+ * enforcing HTTPS-only endpoints, rejecting redirects, bounding response sizes,
+ * and batching inputs by count & serialized JSON payload size.
  */
 export function createHttpEmbedder({
   endpoint,
@@ -122,11 +164,19 @@ export function createHttpEmbedder({
   timeoutMs = 15_000,
   maxBatchItems = 64,
   maxBatchBytes = 256 * 1024,
+  maxResponseBytes = 4 * 1024 * 1024,
   maxConcurrency = 2,
   getAuthHeader = null,
   fetchImpl = globalThis.fetch,
 } = {}) {
-  if (!endpoint) throw new SearchError('invalid-config', 'HTTP embedder requires endpoint');
+  if (!endpoint || typeof endpoint !== 'string') throw new SearchError('invalid-config', 'HTTP embedder requires endpoint');
+  let parsedEndpoint;
+  try { parsedEndpoint = new URL(endpoint.trim()); }
+  catch { throw new SearchError('invalid-config', 'HTTP embedder endpoint must be a valid URL'); }
+  if (parsedEndpoint.protocol !== 'https:') {
+    throw new SearchError('invalid-config', `HTTP embedder endpoint must use https:// (got "${parsedEndpoint.origin}")`);
+  }
+  const safeEndpoint = parsedEndpoint.toString();
   if (typeof fetchImpl !== 'function') throw new SearchError('embedder-error', 'Global fetch is unavailable');
 
   async function requestBatch(batchTexts, authHeaders) {
@@ -134,12 +184,16 @@ export function createHttpEmbedder({
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     timer.unref?.();
     try {
-      const body = { input: batchTexts };
-      if (model) body.model = model;
-      const res = await fetchImpl(endpoint, {
+      const bodyObj = { input: batchTexts };
+      if (model) bodyObj.model = model;
+      const bodyJson = JSON.stringify(bodyObj);
+      if (Buffer.byteLength(bodyJson, 'utf8') > maxBatchBytes) {
+        throw new SearchError('embedder-error', `Embedding request batch exceeds maxBatchBytes (${maxBatchBytes})`);
+      }
+      const res = await fetchImpl(safeEndpoint, {
         method: 'POST',
         headers: authHeaders,
-        body: JSON.stringify(body),
+        body: bodyJson,
         redirect: 'error',
         signal: controller.signal,
       });
@@ -148,14 +202,15 @@ export function createHttpEmbedder({
         try { await res.body?.cancel?.(); } catch {}
         throw new SearchError('embedder-error', `Embedding HTTP ${res.status}`);
       }
-      const data = await res.json();
+      const data = await readBoundedJsonResponse(res, maxResponseBytes, 'embedder-error');
       const rows = Array.isArray(data?.data) ? data.data : (Array.isArray(data?.embeddings) ? data.embeddings : null);
       if (!rows || rows.length !== batchTexts.length) {
         throw new SearchError('embedder-error', `Embedding response count mismatch (expected ${batchTexts.length})`);
       }
       const anyIndexed = rows.some(r => r && typeof r === 'object' && !Array.isArray(r) && r.index !== undefined);
+      let vectors;
       if (anyIndexed) {
-        const ordered = new Array(batchTexts.length);
+        vectors = new Array(batchTexts.length);
         const seen = new Set();
         for (const row of rows) {
           if (!row || typeof row !== 'object' || Array.isArray(row) || !Number.isInteger(row.index)
@@ -163,11 +218,17 @@ export function createHttpEmbedder({
             throw new SearchError('embedder-error', 'Embedding response contains invalid, missing, or duplicate index');
           }
           seen.add(row.index);
-          ordered[row.index] = normalizeVector(row.embedding, dimensions);
+          vectors[row.index] = normalizeVector(row.embedding, dimensions);
         }
-        return ordered;
+      } else {
+        vectors = rows.map(row => normalizeVector(Array.isArray(row) ? row : row?.embedding, dimensions));
       }
-      return rows.map(row => normalizeVector(Array.isArray(row) ? row : row?.embedding, dimensions));
+      // Enforce consistent vector length across the batch even when dimensions were inferred.
+      const inferredDim = dimensions ?? (vectors[0]?.length || 0);
+      if (inferredDim <= 0 || vectors.some(v => !v || v.length !== inferredDim)) {
+        throw new SearchError('embedder-error', 'Embedding response returned inconsistent or empty vector dimensions');
+      }
+      return vectors;
     } finally {
       clearTimeout(timer);
     }
@@ -175,6 +236,27 @@ export function createHttpEmbedder({
 
   return async function embedBatch(texts) {
     if (!texts.length) return [];
+    const envelopeBytes = Buffer.byteLength(JSON.stringify(model ? { input: [], model } : { input: [] }), 'utf8');
+    const batches = [];
+    let current = [];
+    let currentBytes = envelopeBytes;
+    for (const raw of texts) {
+      const text = String(raw ?? '');
+      const itemBytes = Buffer.byteLength(JSON.stringify(text), 'utf8') + (current.length > 0 ? 1 : 0);
+      if (envelopeBytes + Buffer.byteLength(JSON.stringify(text), 'utf8') > maxBatchBytes) {
+        throw new SearchError('embedder-error', `Single embedding input exceeds maxBatchBytes (${maxBatchBytes})`);
+      }
+      if (current.length > 0 && (current.length >= maxBatchItems || currentBytes + itemBytes > maxBatchBytes)) {
+        batches.push(current);
+        current = [];
+        currentBytes = envelopeBytes;
+      }
+      const sepBytes = current.length > 0 ? 1 : 0;
+      current.push(text);
+      currentBytes += Buffer.byteLength(JSON.stringify(text), 'utf8') + sepBytes;
+    }
+    if (current.length > 0) batches.push(current);
+
     const headers = { 'content-type': 'application/json' };
     if (typeof getAuthHeader === 'function') {
       const auth = await getAuthHeader();
@@ -182,22 +264,6 @@ export function createHttpEmbedder({
         headers[auth.headerName] = auth.headerValue;
       }
     }
-
-    const batches = [];
-    let current = [];
-    let currentBytes = 0;
-    for (const raw of texts) {
-      const text = String(raw ?? '');
-      const textBytes = Buffer.byteLength(text, 'utf8') + 16;
-      if (current.length > 0 && (current.length >= maxBatchItems || currentBytes + textBytes > maxBatchBytes)) {
-        batches.push(current);
-        current = [];
-        currentBytes = 0;
-      }
-      current.push(text);
-      currentBytes += textBytes;
-    }
-    if (current.length > 0) batches.push(current);
 
     const results = new Array(batches.length);
     const workers = Math.max(1, Math.min(maxConcurrency, batches.length));
@@ -429,7 +495,7 @@ export function createSearchEngine({
       const termFreqs = new Map();
       for (const tok of tokens) termFreqs.set(tok, (termFreqs.get(tok) || 0) + 1);
       const sha256 = createHash('sha256').update(text, 'utf8').digest('hex').slice(0, 16);
-      const docId = item.docId || `${corpusId}:${item.path || 'doc'}:${item.startLine || 1}-${item.endLine || 1}`;
+      const docId = item.docId || formatSearchDocId(corpusId, item.path || 'doc', item.startLine || 1, item.endLine || 1, item.fragment || 0);
       staged.push({
         docId,
         corpusId,
@@ -484,7 +550,7 @@ export function createSearchEngine({
    * Walks a mounted read-only directory safely (rejecting symlink escapes outside root,
    * skipping binary files and excluded dirs) and indexes line-bounded chunks.
    */
-  async function indexDirectoryCorpus(corpusSpec) {
+  async function indexDirectoryCorpus(corpusSpec, { skipEmbeddings = false } = {}) {
     const corpusId = corpusSpec.id;
     const rootDir = resolve(corpusSpec.containerPath);
     if (!existsSync(rootDir)) {
@@ -532,11 +598,16 @@ export function createSearchEngine({
         catch { skippedFiles += 1; continue; }
 
         if (lstat.isSymbolicLink()) {
-          // Never follow symlinks escaping the mounted corpus root.
+          // Never follow symlinks escaping the mounted corpus root or pointing into excluded directories.
           let targetReal;
           try { targetReal = realpathSync(full); }
           catch { skippedFiles += 1; continue; }
           if (!isContainedInRoot(targetReal, realRoot)) {
+            skippedFiles += 1;
+            continue;
+          }
+          const targetRelSegments = relative(realRoot, targetReal).split(/[\\/]+/u);
+          if (targetRelSegments.slice(0, -1).some(seg => excludeSet.has(seg))) {
             skippedFiles += 1;
             continue;
           }
@@ -584,9 +655,7 @@ export function createSearchEngine({
             break;
           }
           collectedDocs.push({
-            docId: ch.fragment > 0
-              ? `${corpusId}:${relPath}:${ch.startLine}-${ch.endLine}#${ch.fragment}`
-              : `${corpusId}:${relPath}:${ch.startLine}-${ch.endLine}`,
+            docId: formatSearchDocId(corpusId, relPath, ch.startLine, ch.endLine, ch.fragment),
             path: relPath,
             title: relPath,
             startLine: ch.startLine,
@@ -604,6 +673,7 @@ export function createSearchEngine({
       fileCount,
       skippedFiles,
       truncatedByMaxDocs: hitDocBudget,
+      skipEmbeddings,
       replaceCorpus: true,
     });
     stats.available = true;
@@ -677,7 +747,7 @@ export function createSearchEngine({
   }
 
   function bm25ScoreAll(queryTerms, corpusFilter) {
-    if (docs.size === 0 || queryTerms.length === 0) return { scores: new Map(), visibleDocCount: 0 };
+    if (docs.size === 0) return { scores: new Map(), visibleDocCount: 0 };
     // Scope N, avgdl, and df strictly to visible corpora so hidden corpora never affect scores or counts.
     let visibleDocCount = 0;
     let visibleTokens = 0;
@@ -691,7 +761,7 @@ export function createSearchEngine({
         visibleTokens += doc.tokenCount;
       }
     }
-    if (visibleDocCount === 0) return { scores: new Map(), visibleDocCount: 0 };
+    if (visibleDocCount === 0 || queryTerms.length === 0) return { scores: new Map(), visibleDocCount };
     const avgdl = visibleTokens / visibleDocCount || 1;
     const uniqueTerms = [...new Set(queryTerms)];
     const scores = new Map();
@@ -749,10 +819,19 @@ export function createSearchEngine({
     const corpusFilter = Array.isArray(corpusIds) && corpusIds.length > 0 ? new Set(corpusIds.map(String)) : null;
     const queryTerms = tokenize(query);
 
+    // Skip calling the embedding provider when no visible document has a vector (e.g. lexical-only Gateway corpus).
+    let hasVisibleVectors = false;
+    if ((mode === 'hybrid' || mode === 'semantic') && embeddingMode !== 'none') {
+      for (const doc of docs.values()) {
+        if (corpusFilter && !corpusFilter.has(doc.corpusId)) continue;
+        if (doc.vector && doc.vector.length > 0) { hasVisibleVectors = true; break; }
+      }
+    }
+
     // Compute query embedding BEFORE reading the index so lexical BM25 and semantic cosine
     // always evaluate the exact same consistent index snapshot without an intervening await.
     let qVec = null;
-    if ((mode === 'hybrid' || mode === 'semantic') && embeddingMode !== 'none') {
+    if (hasVisibleVectors) {
       const [vec] = await computeVectors([query]);
       qVec = vec || null;
     }
@@ -1017,11 +1096,16 @@ export function createSearchEngine({
     };
   }
 
+  function getDocCorpusId(docId) {
+    return docs.get(docId)?.corpusId ?? null;
+  }
+
   return {
     upsertDocuments,
     clearCorpus,
     indexDirectoryCorpus,
     indexGatewayState,
+    getDocCorpusId,
     search,
     similar,
     clusters,

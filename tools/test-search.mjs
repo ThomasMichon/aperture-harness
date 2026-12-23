@@ -212,6 +212,12 @@ describe('aperture search: stateless hybrid lexical/semantic OCI satellite', () 
     });
     assert.equal(cancelled, true);
 
+    // Factory enforces HTTPS directly even for programmatic callers bypassing config validation.
+    assert.throws(
+      () => createHttpEmbedder({ endpoint: 'http://embeddings.example.org/v1/embeddings', fetchImpl: async () => ({ ok: true }) }),
+      /must use https:\/\//u,
+    );
+
     const badEmbedder = createHttpEmbedder({
       endpoint: 'https://embeddings.example.org/v1/embeddings',
       dimensions: 8,

@@ -1,6 +1,6 @@
 import {
   closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, openSync,
-  readFileSync, readSync, realpathSync, statSync,
+  readSync, realpathSync,
 } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import {
@@ -371,7 +371,9 @@ export function collateSessionDigest({
         sessionId: session.sessionId,
         machineId: session.machineId || null,
         status: session.status || 'unknown',
-        provider: session.provider || session.backend || null,
+        provider: (session.provider || session.backend)
+          ? clipText(maybeRedact(session.provider || session.backend, redactSecrets), 80)
+          : null,
         worktreeAssetId: session.worktreeAssetId || null,
         title: clipText(maybeRedact(session.title || '', redactSecrets), 240),
         activity: clipText(maybeRedact(session.activity || '', redactSecrets), 300),
@@ -588,114 +590,202 @@ function normalizeQuotaNumbers(raw, fallbackUnit = 'requests') {
   };
 }
 
+const MAX_QUOTA_PAYLOAD_BYTES = 256 * 1024;
+
+function readBoundedQuotaFile(filePath, maxBytes = MAX_QUOTA_PAYLOAD_BYTES) {
+  const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW || 0) | (fsConstants.O_NONBLOCK || 0);
+  let fd;
+  try {
+    fd = openSync(filePath, openFlags);
+  } catch (err) {
+    return { ok: false, reason: err?.code === 'ENOENT' ? 'quota-file-not-found' : 'quota-file-unreadable' };
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) return { ok: false, reason: 'quota-file-not-regular' };
+    if (st.size > maxBytes) return { ok: false, reason: 'quota-file-too-large' };
+    const cap = maxBytes + 1;
+    const buf = Buffer.allocUnsafe(Math.min(st.size + 1, cap));
+    let total = 0;
+    while (total < buf.length) {
+      const n = readSync(fd, buf, total, buf.length - total, total);
+      if (n <= 0) break;
+      total += n;
+    }
+    if (total > maxBytes) return { ok: false, reason: 'quota-file-too-large' };
+    try {
+      const parsed = JSON.parse(buf.subarray(0, total).toString('utf8'));
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return { ok: false, reason: 'quota-file-invalid-json' };
+      }
+      return { ok: true, data: parsed };
+    } catch {
+      return { ok: false, reason: 'quota-file-invalid-json' };
+    }
+  } finally {
+    closeSync(fd);
+  }
+}
+
+async function readBoundedQuotaHttpJson(res, maxBytes = MAX_QUOTA_PAYLOAD_BYTES) {
+  if (!res.body || typeof res.body.getReader !== 'function') {
+    let parsed;
+    try { parsed = await res.json(); }
+    catch { return { ok: false, reason: 'quota-http-invalid-json' }; }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { ok: false, reason: 'quota-http-invalid-json' };
+    }
+    if (Buffer.byteLength(JSON.stringify(parsed), 'utf8') > maxBytes) {
+      return { ok: false, reason: 'quota-http-response-too-large' };
+    }
+    return { ok: true, data: parsed };
+  }
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const buf = Buffer.from(value);
+      total += buf.length;
+      if (total > maxBytes) {
+        try { await reader.cancel(); } catch {}
+        return { ok: false, reason: 'quota-http-response-too-large' };
+      }
+      chunks.push(buf);
+    }
+  } catch {
+    return { ok: false, reason: 'quota-http-read-failed' };
+  } finally {
+    try { reader.releaseLock(); } catch {}
+  }
+  try {
+    const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { ok: false, reason: 'quota-http-invalid-json' };
+    }
+    return { ok: true, data: parsed };
+  } catch {
+    return { ok: false, reason: 'quota-http-invalid-json' };
+  }
+}
+
+function unavailableQuotaEntry(prov, reason, observedAt) {
+  return {
+    providerId: prov.id,
+    kind: prov.kind,
+    status: 'unavailable',
+    reason,
+    unit: prov.unit,
+    used: null,
+    limit: null,
+    remaining: null,
+    utilizationPct: null,
+    resetAt: null,
+    observedAt,
+  };
+}
+
 /**
  * Collects usage and quota snapshots from explicitly configured providers (`static`, `file`, `http`)
- * plus Gateway session usage metadata. Strictly preserves `status: "unavailable"` whenever quota
- * evidence is absent or unreachable — never reporting `unavailable` as zero.
+ * plus Gateway session usage metadata. Queries providers concurrently under a shared snapshot deadline,
+ * enforces HTTPS-only before credential acquisition, and never reports unavailable as zero.
  */
 export async function collectQuotaSnapshot({
   providers = [],
   state = {},
   getAuthHeader = null,
   fetchImpl = globalThis.fetch,
+  snapshotTimeoutMs = 15_000,
+  maxConcurrency = 4,
   nowIso = () => new Date().toISOString(),
 } = {}) {
   const observedAt = nowIso();
-  const entries = [];
+  const deadlineMs = Date.now() + Math.max(500, Number.isInteger(snapshotTimeoutMs) ? snapshotTimeoutMs : 15_000);
 
-  for (const prov of providers) {
+  async function querySingleProvider(prov) {
     if (prov.kind === 'static') {
       const norm = normalizeQuotaNumbers(prov, prov.unit);
-      entries.push({ providerId: prov.id, kind: 'static', ...norm, observedAt });
-      continue;
+      return { providerId: prov.id, kind: 'static', ...norm, observedAt };
     }
 
     if (prov.kind === 'file') {
-      try {
-        if (!existsSync(prov.path)) {
-          entries.push({
-            providerId: prov.id,
-            kind: 'file',
-            status: 'unavailable',
-            reason: `Quota file not present: ${prov.path}`,
-            unit: prov.unit,
-            used: null,
-            limit: null,
-            remaining: null,
-            utilizationPct: null,
-            resetAt: null,
-            observedAt,
-          });
-          continue;
-        }
-        const qst = statSync(prov.path);
-        if (!qst.isFile() || qst.size > 256 * 1024) {
-          throw new Error(`Quota file must be a regular file <= 256 KiB: ${prov.path}`);
-        }
-        const parsed = JSON.parse(readFileSync(prov.path, 'utf8'));
-        const norm = normalizeQuotaNumbers(parsed, prov.unit);
-        entries.push({ providerId: prov.id, kind: 'file', ...norm, observedAt });
-      } catch (err) {
-        entries.push({
-          providerId: prov.id,
-          kind: 'file',
-          status: 'unavailable',
-          reason: err.message,
-          unit: prov.unit,
-          used: null,
-          limit: null,
-          remaining: null,
-          utilizationPct: null,
-          resetAt: null,
-          observedAt,
-        });
+      if (typeof prov.path !== 'string' || !prov.path.trim()) {
+        return unavailableQuotaEntry(prov, 'quota-file-invalid-path', observedAt);
       }
-      continue;
+      const res = readBoundedQuotaFile(prov.path.trim());
+      if (!res.ok) return unavailableQuotaEntry(prov, res.reason, observedAt);
+      const norm = normalizeQuotaNumbers(res.data, prov.unit);
+      return { providerId: prov.id, kind: 'file', ...norm, observedAt };
     }
 
     if (prov.kind === 'http') {
-      try {
-        if (typeof fetchImpl !== 'function') throw new Error('Global fetch is unavailable');
-        const headers = { accept: 'application/json' };
-        if (prov.vaultBindingId && typeof getAuthHeader === 'function') {
-          const auth = await getAuthHeader(prov);
-          if (auth?.headerName && auth?.headerValue) headers[auth.headerName] = auth.headerValue;
-        }
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), prov.timeoutMs || 10_000);
-        timer.unref?.();
+      if (typeof fetchImpl !== 'function') {
+        return unavailableQuotaEntry(prov, 'quota-http-unavailable', observedAt);
+      }
+      let parsedUrl;
+      try { parsedUrl = new URL(String(prov.endpoint || '').trim()); }
+      catch { return unavailableQuotaEntry(prov, 'quota-http-invalid-endpoint', observedAt); }
+      if (parsedUrl.protocol !== 'https:') {
+        return unavailableQuotaEntry(prov, 'quota-http-non-https-refused', observedAt);
+      }
+
+      const remainingMs = deadlineMs - Date.now();
+      if (remainingMs <= 0) {
+        return unavailableQuotaEntry(prov, 'quota-snapshot-timeout', observedAt);
+      }
+
+      const headers = { accept: 'application/json' };
+      if (prov.vaultBindingId && typeof getAuthHeader === 'function') {
         try {
-          const res = await fetchImpl(prov.endpoint, {
-            method: 'GET',
-            headers,
-            redirect: 'error',
-            signal: controller.signal,
-          });
-          if (!res.ok) {
-            throw new Error(`HTTP ${res.status}`);
-          }
-          const data = await res.json();
-          const norm = normalizeQuotaNumbers(data, prov.unit);
-          entries.push({ providerId: prov.id, kind: 'http', ...norm, observedAt });
-        } finally {
-          clearTimeout(timer);
+          const auth = await getAuthHeader({ ...prov, endpoint: parsedUrl.toString() });
+          if (auth?.headerName && auth?.headerValue) headers[auth.headerName] = auth.headerValue;
+        } catch {
+          return unavailableQuotaEntry(prov, 'quota-auth-unavailable', observedAt);
         }
-      } catch (err) {
-        entries.push({
-          providerId: prov.id,
-          kind: 'http',
-          status: 'unavailable',
-          reason: err.message,
-          unit: prov.unit,
-          used: null,
-          limit: null,
-          remaining: null,
-          utilizationPct: null,
-          resetAt: null,
-          observedAt,
+      }
+
+      const effectiveTimeout = Math.max(100, Math.min(prov.timeoutMs || 10_000, Math.max(100, deadlineMs - Date.now())));
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), effectiveTimeout);
+      timer.unref?.();
+      try {
+        const res = await fetchImpl(parsedUrl.toString(), {
+          method: 'GET',
+          headers,
+          redirect: 'error',
+          signal: controller.signal,
         });
+        if (!res.ok) {
+          try { await res.body?.cancel?.(); } catch {}
+          return unavailableQuotaEntry(prov, `quota-http-${res.status}`, observedAt);
+        }
+        const parsed = await readBoundedQuotaHttpJson(res);
+        if (!parsed.ok) return unavailableQuotaEntry(prov, parsed.reason, observedAt);
+        const norm = normalizeQuotaNumbers(parsed.data, prov.unit);
+        return { providerId: prov.id, kind: 'http', ...norm, observedAt };
+      } catch (err) {
+        const reason = err?.name === 'AbortError' ? 'quota-http-timeout' : 'quota-http-request-failed';
+        return unavailableQuotaEntry(prov, reason, observedAt);
+      } finally {
+        clearTimeout(timer);
       }
     }
+
+    return unavailableQuotaEntry(prov, 'quota-unsupported-provider', observedAt);
+  }
+
+  const entries = new Array(providers.length);
+  if (providers.length > 0) {
+    let cursor = 0;
+    const workers = Math.max(1, Math.min(maxConcurrency, providers.length));
+    await Promise.all(Array.from({ length: workers }, async () => {
+      while (cursor < providers.length) {
+        const idx = cursor++;
+        entries[idx] = await querySingleProvider(providers[idx]);
+      }
+    }));
   }
 
   // Aggregate any recorded usage telemetry on Gateway sessions, tracking evidence per counter
@@ -718,42 +808,55 @@ export async function collectQuotaSnapshot({
     if (counted) sessionsWithUsage += 1;
   }
 
-  const overallStatus = entries.length === 0
-    ? 'unavailable'
-    : (entries.some(e => e.status === 'ok')
-      ? (entries.every(e => e.status === 'ok') ? 'ok' : 'partial')
-      : 'unavailable');
+  const gatewayUsage = state?.gatewayUnavailable
+    ? {
+      status: 'unavailable',
+      reason: 'gateway-state-unavailable',
+      sessionsWithUsage: null,
+      totalInputTokens: null,
+      totalOutputTokens: null,
+      totalRequests: null,
+    }
+    : (sessionsWithUsage > 0
+      ? {
+        status: state?.incomplete ? 'partial' : 'ok',
+        ...(state?.incomplete ? { incomplete: true } : {}),
+        sessionsWithUsage,
+        totalInputTokens: hasInputTokens ? totalInputTokens : null,
+        totalOutputTokens: hasOutputTokens ? totalOutputTokens : null,
+        totalRequests: hasRequests ? totalRequests : null,
+      }
+      : {
+        status: 'unavailable',
+        ...(state?.incomplete ? { incomplete: true } : {}),
+        sessionsWithUsage: 0,
+        totalInputTokens: null,
+        totalOutputTokens: null,
+        totalRequests: null,
+      });
+
+  // Compute overall status from BOTH configured quota providers AND Gateway session usage.
+  let overallStatus = 'unavailable';
+  if (entries.length === 0) {
+    overallStatus = gatewayUsage.status;
+  } else {
+    const provOk = entries.filter(e => e.status === 'ok').length;
+    const provAllOk = provOk === entries.length;
+    const gwHasData = gatewayUsage.status === 'ok' || gatewayUsage.status === 'partial';
+    if (provAllOk && gatewayUsage.status !== 'partial' && !state?.gatewayUnavailable) {
+      overallStatus = 'ok';
+    } else if (provOk > 0 || gwHasData) {
+      overallStatus = 'partial';
+    } else {
+      overallStatus = 'unavailable';
+    }
+  }
 
   return {
     schemaVersion: CHRONICLE_SCHEMA_VERSION,
     observedAt,
     status: overallStatus,
     providers: entries,
-    gatewayUsage: state?.gatewayUnavailable
-      ? {
-        status: 'unavailable',
-        reason: state.gatewayUnavailable,
-        sessionsWithUsage: null,
-        totalInputTokens: null,
-        totalOutputTokens: null,
-        totalRequests: null,
-      }
-      : (sessionsWithUsage > 0
-        ? {
-          status: state?.incomplete ? 'partial' : 'ok',
-          ...(state?.incomplete ? { incomplete: true } : {}),
-          sessionsWithUsage,
-          totalInputTokens: hasInputTokens ? totalInputTokens : null,
-          totalOutputTokens: hasOutputTokens ? totalOutputTokens : null,
-          totalRequests: hasRequests ? totalRequests : null,
-        }
-        : {
-          status: 'unavailable',
-          ...(state?.incomplete ? { incomplete: true } : {}),
-          sessionsWithUsage: 0,
-          totalInputTokens: null,
-          totalOutputTokens: null,
-          totalRequests: null,
-        }),
+    gatewayUsage,
   };
 }

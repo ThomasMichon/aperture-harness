@@ -190,7 +190,7 @@ export async function main(argv = process.argv.slice(2)) {
         });
         if (terminating || !rawCfg) break;
 
-        const cfg = loadSearchConfig(cfgPath);
+        const cfg = validateSearchConfig(rawCfg);
         const tokenWatch = cfg.gateway.auth?.tokenFile
           ? [resolve(dirname(cfgPath), cfg.gateway.auth.tokenFile)]
           : [];
@@ -206,11 +206,15 @@ export async function main(argv = process.argv.slice(2)) {
 
         let openCarrier = null;
         if (Array.isArray(cfg.gateway.carrierCommand) && cfg.gateway.carrierCommand.length) {
-          openCarrier = () => openStdioCommandCarrier(
-            cfg.gateway.carrierCommand[0],
-            cfg.gateway.carrierCommand.slice(1),
-            { env: buildAuthCmdCleanEnv() },
-          );
+          openCarrier = async () => {
+            const carrier = openStdioCommandCarrier(
+              cfg.gateway.carrierCommand[0],
+              cfg.gateway.carrierCommand.slice(1),
+              { env: buildAuthCmdCleanEnv() },
+            );
+            await carrier.ready;
+            return carrier;
+          };
         }
 
         const connector = createGatewayConnector({
