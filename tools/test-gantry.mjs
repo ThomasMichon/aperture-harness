@@ -201,6 +201,22 @@ describe('gantry fleet manager, Bastion, carriers, and state contracts', () => {
   assert.equal(noStateDry.stateMount, false);
   assert.notEqual(noStateDry.configHash, dry.roles[0].configHash);
 
+  // Reject Gateway state paths escaping the persistent /var/lib/aperture-gateway mount!
+  assert.throws(() => deployGatewayRole({
+    driver: mockDriver,
+    machineSpec: { id: 'gw-host', driver: 'mock-cloud', target: 'node-1' },
+    roleSpec: { ...spec.roles[0], state: { path: '/tmp/ephemeral.json' } },
+    namespace: 'test-fleet',
+    dryRun: true,
+  }), /must reside inside persistent mount/u);
+  assert.throws(() => deployGatewayRole({
+    driver: mockDriver,
+    machineSpec: { id: 'gw-host', driver: 'mock-cloud', target: 'node-1' },
+    roleSpec: { ...spec.roles[0], state: { backupDir: '/var/lib/aperture-gateway/../escape' } },
+    namespace: 'test-fleet',
+    dryRun: true,
+  }), /must reside inside persistent mount/u);
+
   // Verify omitting explicit auth fails closed rather than generating a non-deterministic token.
   assert.throws(() => deployGatewayRole({
     driver: mockDriver,
@@ -356,7 +372,7 @@ describe('gantry fleet manager, Bastion, carriers, and state contracts', () => {
           network: 'host',
           tokenContent: 'gw-test-token',
           mounts: [{ source: '~/src', target: '/workspaces', readOnly: false }],
-          config: { schemaVersion: 1, machineId: 'linux-1', gateway: { endpoints: ['ws://127.0.0.1:8797/gw'], auth: { tokenFile: '/run/aperture-chamber-auth/gateway.token' } }, roots: [{ id: 'src', path: '/workspaces' }] },
+          config: { schemaVersion: 1, machineId: 'linux-1', gateway: { endpoints: ['ws://127.0.0.1:8797/gw'], auth: { tokenFile: '/run/aperture-chamber-auth/gateway.token' } }, roots: [{ id: 'src', hostPath: '/workspaces', containerPath: '/workspaces' }] },
         },
       ],
     };
@@ -387,6 +403,12 @@ describe('gantry fleet manager, Bastion, carriers, and state contracts', () => {
       machineSpec: { id: 'sat-host', target: 'linux-1' },
       roleSpec: { id: 'bridge', kind: 'bridge' },
     }), /requires an explicit "config" object/u);
+    assert.throws(() => deploySatelliteRole({
+      driver: mockDriver,
+      machineSpec: { id: 'sat-host', target: 'linux-1' },
+      roleSpec: { id: 'bridge', kind: 'bridge', config: {} },
+    }), /machineId/u);
+    assert.ok(seenTimeouts.every(t => t >= 1_200_000), 'Driver hang guard must cover build + max 600s drain + rollback');
   });
 
   test('Cloudflare Tunnel sidecar planning, secret hygiene, and repeat-safe OCI deployment', () => {

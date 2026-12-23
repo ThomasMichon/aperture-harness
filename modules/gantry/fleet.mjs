@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, posix as posixPath, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { assertContainerName, buildCleanEnv } from '../containers/manager.mjs';
 import { assertValidName } from '../gateway/protocol.mjs';
@@ -710,6 +710,19 @@ export function loadExternalDriverConfig(configPath = null, { switchframeConfigP
   return { ...fromSuites, ...localDrivers };
 }
 
+const GATEWAY_STATE_MOUNT_DIR = '/var/lib/aperture-gateway';
+
+function assertGatewayStateContainerPath(rawPath, label) {
+  if (typeof rawPath !== 'string' || !rawPath.trim().startsWith('/')) {
+    throw new Error(`Gateway ${label} must be an absolute container path under ${GATEWAY_STATE_MOUNT_DIR} (got "${String(rawPath)}")`);
+  }
+  const normalized = posixPath.resolve(rawPath.trim());
+  if (normalized !== GATEWAY_STATE_MOUNT_DIR && !normalized.startsWith(`${GATEWAY_STATE_MOUNT_DIR}/`)) {
+    throw new Error(`Gateway ${label} ("${rawPath}") must reside inside persistent mount ${GATEWAY_STATE_MOUNT_DIR}`);
+  }
+  return normalized;
+}
+
 export function buildDefaultGatewayHubConfig({
   port = 8797,
   path = '/gw',
@@ -735,14 +748,16 @@ export function buildDefaultGatewayHubConfig({
   };
   if (state === true) {
     cfg.state = {
-      path: '/var/lib/aperture-gateway/state.json',
-      backupDir: '/var/lib/aperture-gateway/backups',
+      path: `${GATEWAY_STATE_MOUNT_DIR}/state.json`,
+      backupDir: `${GATEWAY_STATE_MOUNT_DIR}/backups`,
       autoMigrate: true,
     };
   } else if (state && typeof state === 'object') {
+    const statePath = assertGatewayStateContainerPath(state.path || `${GATEWAY_STATE_MOUNT_DIR}/state.json`, 'state.path');
+    const backupDir = assertGatewayStateContainerPath(state.backupDir || `${GATEWAY_STATE_MOUNT_DIR}/backups`, 'state.backupDir');
     cfg.state = {
-      path: state.path || '/var/lib/aperture-gateway/state.json',
-      backupDir: state.backupDir || '/var/lib/aperture-gateway/backups',
+      path: statePath,
+      backupDir,
       autoMigrate: state.autoMigrate !== false,
       ...(state.policy ? { policy: state.policy } : {}),
       ...(state.machineId ? { machineId: state.machineId } : {}),

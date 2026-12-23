@@ -4,6 +4,8 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { assertContainerName } from '../containers/manager.mjs';
 import { assertValidName } from '../gateway/protocol.mjs';
+import { validateBridgeConfig } from '../bridge/protocol.mjs';
+import { validateChamberConfig } from '../chamber/protocol.mjs';
 
 // Declarative deployer for stateless/replaceable Aperture OCI satellites
 // (`bridge`, `chamber`, and future Phase 4 satellites such as `search`/`chronicle`)
@@ -21,6 +23,7 @@ export const SATELLITE_SPECS = Object.freeze({
     tokenFile: 'gateway.token',
     defaultNamePrefix: 'aperture-bridge',
     imagePrefix: 'aperture-bridge',
+    validateConfig: validateBridgeConfig,
   },
   chamber: {
     moduleDirs: ['containers', 'gateway', 'vault', 'chamber'],
@@ -30,6 +33,7 @@ export const SATELLITE_SPECS = Object.freeze({
     tokenFile: 'gateway.token',
     defaultNamePrefix: 'aperture-chamber',
     imagePrefix: 'aperture-chamber',
+    validateConfig: validateChamberConfig,
   },
 });
 
@@ -163,6 +167,7 @@ def inspect_container(name):
         "namespace": labels.get("aperture.namespace"),
         "configHash": labels.get("aperture.configHash"),
         "dedupeKey": labels.get("aperture.dedupeKey"),
+        "generation": int(labels["aperture.generation"]) if str(labels.get("aperture.generation", "")).isdigit() else 1,
         "drainGraceSec": int(labels["aperture.drainGraceSec"]) if str(labels.get("aperture.drainGraceSec", "")).isdigit() else 0,
         "mountSources": mount_sources,
     }
@@ -225,20 +230,28 @@ for rel, content in payload["files"].items():
         fh.write(content)
     os.chmod(dst, 0o644)
 
+# Bump satellite generation monotonically across overlapping handovers so the incoming
+# peer registers a strictly higher generation before the outgoing peer begins draining.
+requested_gen = max(1, int(payload.get("generation", 1)))
+next_gen = max(requested_gen, (existing.get("generation", 1) + 1) if existing else requested_gen)
+cfg_obj = json.loads(payload["configJson"])
+cfg_obj["generation"] = next_gen
+effective_cfg_json = json.dumps(cfg_obj, indent=2) + "\n"
+
 # Dedicated per-revision read-only config directory keeps rollback intact!
-cfg_dir = os.path.join(base_dir, f"config-{config_hash}")
+cfg_dir = os.path.join(base_dir, f"config-{config_hash}-g{next_gen}")
 os.makedirs(cfg_dir, mode=0o700, exist_ok=True)
 cfg_file = os.path.join(cfg_dir, payload["configFile"])
 cfg_tmp = f"{cfg_file}.tmp.{os.getpid()}"
 fd = os.open(cfg_tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
 with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-    fh.write(payload["configJson"])
+    fh.write(effective_cfg_json)
 os.chmod(cfg_tmp, 0o600)
 os.replace(cfg_tmp, cfg_file)
 
 token_dir_host = None
 if payload.get("tokenContent") is not None:
-    token_dir_host = os.path.join(base_dir, f"auth-{config_hash}")
+    token_dir_host = os.path.join(base_dir, f"auth-{config_hash}-g{next_gen}")
     os.makedirs(token_dir_host, mode=0o700, exist_ok=True)
     tok_file = os.path.join(token_dir_host, payload["tokenFile"])
     tok_tmp = f"{tok_file}.tmp.{os.getpid()}"
@@ -276,6 +289,7 @@ create_args = [
     "--label", f"aperture.service={container_name}",
     "--label", f"aperture.satellite={kind}",
     "--label", f"aperture.configHash={config_hash}",
+    "--label", f"aperture.generation={next_gen}",
     "--label", f"aperture.drainGraceSec={drain_grace_sec}",
 ]
 if dedupe_key:
@@ -296,15 +310,14 @@ create_args.append(image_id)
 if payload.get("args"):
     create_args += payload["args"]
 
-stopped_existing = False
+# Zero-downtime overlapping generation handover:
+# Rename the running outgoing container aside, start & verify the higher-generation incoming
+# container while the outgoing one keeps serving, then gracefully drain/stop the outgoing one.
 renamed_existing = False
 created_id = None
 existing_mounts = existing.get("mountSources", set()) if existing else set()
 try:
     if existing:
-        if existing["running"]:
-            run_oci_ok(["stop", "-t", str(stop_timeout_sec), container_name], timeout=stop_timeout_sec + 25)
-            stopped_existing = True
         run_oci_ok(["rename", container_name, backup_name], timeout=20)
         renamed_existing = True
     created_id = run_oci_ok(create_args, timeout=60).splitlines()[0].strip()
@@ -317,16 +330,13 @@ except Exception:
         shutil.rmtree(cfg_dir, ignore_errors=True)
     if token_dir_host and os.path.abspath(token_dir_host) not in existing_mounts:
         shutil.rmtree(token_dir_host, ignore_errors=True)
-    if existing:
-        restored = not renamed_existing
-        if renamed_existing:
-            rc, _, _ = run_oci(["rename", backup_name, container_name], timeout=20)
-            restored = (rc == 0)
-        if stopped_existing and restored:
-            run_oci(["start", container_name], timeout=30)
+    if existing and renamed_existing:
+        run_oci(["rename", backup_name, container_name], timeout=20)
     raise
 
 if backup_name:
+    if existing and existing["running"]:
+        run_oci(["stop", "-t", str(stop_timeout_sec), backup_name], timeout=stop_timeout_sec + 25)
     run_oci(["rm", "-f", backup_name], timeout=30)
 
 # Prune superseded per-revision config/auth directories now that the new revision is healthy.
@@ -366,6 +376,7 @@ print(json.dumps({
     "imageTag": image_tag,
     "imageId": image_id,
     "configHash": config_hash,
+    "generation": next_gen,
     "dedupeKey": dedupe_key,
     "status": final_st["status"],
     "removedImages": removed_images,
@@ -406,6 +417,7 @@ export function deploySatelliteRole({
   if (!roleSpec.config || typeof roleSpec.config !== 'object') {
     throw new Error(`Satellite role "${roleId}" (${kind}) requires an explicit "config" object`);
   }
+  const validatedConfig = spec.validateConfig(roleSpec.config);
 
   const mounts = [];
   for (const m of roleSpec.mounts || []) {
@@ -426,7 +438,7 @@ export function deploySatelliteRole({
   const tokenHash = tokenContent ? createHash('sha256').update(tokenContent).digest('hex').slice(0, 16) : null;
 
   const normalizedArgs = Array.isArray(roleSpec.args) ? roleSpec.args.map(String) : null;
-  const rawDrainMs = Number(roleSpec.config?.drainGraceMs ?? 15_000);
+  const rawDrainMs = Number(validatedConfig.drainGraceMs ?? 15_000);
   const drainGraceSec = Number.isFinite(rawDrainMs) && rawDrainMs > 0
     ? Math.min(600, Math.max(15, Math.ceil(rawDrainMs / 1000)))
     : 15;
@@ -457,6 +469,7 @@ export function deploySatelliteRole({
       network,
       mounts,
       args: normalizedArgs,
+      generation: validatedConfig.generation || 1,
       drainGraceSec,
       hasTokenMount: Boolean(tokenContent),
       configHash,
@@ -481,6 +494,7 @@ export function deploySatelliteRole({
     replace: Boolean(roleSpec.replace),
     keepImagesPerService: roleSpec.keepImagesPerService ?? 2,
     readinessDelaySec: roleSpec.readinessDelaySec ?? 2.0,
+    generation: validatedConfig.generation || 1,
     drainGraceSec,
     imagePrefix: spec.imagePrefix,
     containerConfigDir: spec.configDir,
@@ -493,8 +507,8 @@ export function deploySatelliteRole({
     files,
   };
 
-  // Generous hang guard covers up to max allowed existing drainGraceSec (600s) + build/start overhead.
-  const driverTimeoutMs = Math.max(780_000, (drainGraceSec + 180) * 1000);
+  // Full hang-guard budget: 300s build + 600s max existing drain + 300s start/verify/rollback overhead.
+  const driverTimeoutMs = Math.max(1_200_000, (drainGraceSec + 600) * 1000);
   const execRes = driver.exec(machineSpec, {
     pythonScript: REMOTE_SATELLITE_RECONCILER_PY,
     stdinText: JSON.stringify(payload),
