@@ -1,0 +1,779 @@
+import { createHash } from 'node:crypto';
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { extname, join, relative, resolve, sep } from 'node:path';
+import {
+  DEFAULT_CHUNK_LINES, DEFAULT_CHUNK_OVERLAP_LINES, DEFAULT_EMBEDDING_DIMENSIONS,
+  DEFAULT_MAX_CHUNK_CHARS, DEFAULT_MAX_DOCS, DEFAULT_MAX_FILE_BYTES,
+  DEFAULT_MAX_FILES_PER_CORPUS, SearchError,
+} from './protocol.mjs';
+
+const DEFAULT_EXCLUDE_DIRS = new Set(['.git', 'node_modules', 'dist', 'build', '.venv', '__pycache__', '.next', 'target']);
+const STOP_WORDS = new Set([
+  'the', 'and', 'for', 'that', 'this', 'with', 'from', 'are', 'was', 'were',
+  'have', 'has', 'had', 'not', 'but', 'you', 'your', 'its', 'into', 'than',
+  'then', 'they', 'them', 'there', 'their', 'what', 'when', 'where', 'which',
+  'while', 'will', 'would', 'could', 'should', 'can', 'all', 'any', 'each',
+]);
+
+/**
+ * Code- and prose-aware tokenizer: splits camelCase, PascalCase, snake_case,
+ * kebab-case, and punctuation into normalized lowercase terms.
+ */
+export function tokenize(text) {
+  if (typeof text !== 'string' || !text) return [];
+  const expanded = text
+    .replace(/([a-z0-9])([A-Z])/gu, '$1 $2')
+    .replace(/([A-Z]+)([A-Z][a-z])/gu, '$1 $2')
+    .toLowerCase();
+  const raw = expanded.match(/[a-z0-9]{2,}/gu);
+  if (!raw) return [];
+  const out = [];
+  for (const tok of raw) {
+    if (STOP_WORDS.has(tok)) continue;
+    out.push(tok);
+  }
+  return out;
+}
+
+/**
+ * Deterministic zero-dependency feature-hashing vector embedder (token + char 3-gram projection).
+ * Provides fast, offline semantic/fuzzy cosine similarity and topic clustering without native
+ * bindings or external packages; external HTTP embedding endpoints can override it when configured.
+ */
+export function hashEmbedText(text, dimensions = DEFAULT_EMBEDDING_DIMENSIONS) {
+  const vec = new Float32Array(dimensions);
+  const tokens = tokenize(text);
+  if (tokens.length === 0) return vec;
+
+  const project = (feature, weight) => {
+    let h1 = 2166136261;
+    let h2 = 5381;
+    for (let i = 0; i < feature.length; i++) {
+      const c = feature.charCodeAt(i);
+      h1 = Math.imul(h1 ^ c, 16777619) >>> 0;
+      h2 = (Math.imul(h2, 33) ^ c) >>> 0;
+    }
+    const idx = h1 % dimensions;
+    const sign = (h2 & 1) === 0 ? 1 : -1;
+    vec[idx] += sign * weight;
+  };
+
+  for (const tok of tokens) {
+    project(`t:${tok}`, 2.0);
+    if (tok.length >= 4) {
+      const padded = `^${tok}$`;
+      for (let i = 0; i <= padded.length - 3; i++) {
+        project(`g:${padded.slice(i, i + 3)}`, 0.5);
+      }
+    }
+  }
+
+  let normSq = 0;
+  for (let i = 0; i < dimensions; i++) normSq += vec[i] * vec[i];
+  if (normSq > 0) {
+    const inv = 1 / Math.sqrt(normSq);
+    for (let i = 0; i < dimensions; i++) vec[i] *= inv;
+  }
+  return vec;
+}
+
+export function normalizeVector(raw, expectedDims = null) {
+  if (!Array.isArray(raw) && !(raw instanceof Float32Array)) {
+    throw new SearchError('embedder-error', 'Embedding provider returned a non-vector result');
+  }
+  if (expectedDims !== null && raw.length !== expectedDims) {
+    throw new SearchError('embedder-error', `Embedding dimension mismatch: expected ${expectedDims}, got ${raw.length}`);
+  }
+  const vec = new Float32Array(raw.length);
+  let normSq = 0;
+  for (let i = 0; i < raw.length; i++) {
+    const v = Number(raw[i]);
+    if (!Number.isFinite(v)) {
+      throw new SearchError('embedder-error', 'Embedding vector contains non-finite value');
+    }
+    vec[i] = v;
+    normSq += v * v;
+  }
+  if (normSq > 0) {
+    const inv = 1 / Math.sqrt(normSq);
+    for (let i = 0; i < vec.length; i++) vec[i] *= inv;
+  }
+  return vec;
+}
+
+export function cosineSimilarity(a, b) {
+  if (!a || !b || a.length !== b.length || a.length === 0) return 0;
+  let dot = 0;
+  for (let i = 0; i < a.length; i++) dot += a[i] * b[i];
+  return dot;
+}
+
+/**
+ * Builds an OpenAI-compatible HTTP embedder using on-demand auth (e.g. Vault token).
+ */
+export function createHttpEmbedder({
+  endpoint,
+  model = null,
+  dimensions = null,
+  timeoutMs = 15_000,
+  getAuthHeader = null,
+  fetchImpl = globalThis.fetch,
+} = {}) {
+  if (!endpoint) throw new SearchError('invalid-config', 'HTTP embedder requires endpoint');
+  if (typeof fetchImpl !== 'function') throw new SearchError('embedder-error', 'Global fetch is unavailable');
+  return async function embedBatch(texts) {
+    if (!texts.length) return [];
+    const headers = { 'content-type': 'application/json' };
+    if (typeof getAuthHeader === 'function') {
+      const auth = await getAuthHeader();
+      if (auth?.headerName && auth?.headerValue) {
+        headers[auth.headerName] = auth.headerValue;
+      }
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    timer.unref?.();
+    try {
+      const body = { input: texts };
+      if (model) body.model = model;
+      const res = await fetchImpl(endpoint, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        const msg = await res.text().catch(() => '');
+        throw new SearchError('embedder-error', `Embedding HTTP ${res.status}: ${msg.slice(0, 200)}`);
+      }
+      const data = await res.json();
+      const rows = Array.isArray(data?.data) ? data.data : (Array.isArray(data?.embeddings) ? data.embeddings : null);
+      if (!rows || rows.length !== texts.length) {
+        throw new SearchError('embedder-error', `Embedding response count mismatch (expected ${texts.length})`);
+      }
+      return rows.map(row => normalizeVector(Array.isArray(row) ? row : row?.embedding, dimensions));
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+}
+
+function isBinaryBuffer(buf) {
+  const sample = Math.min(buf.length, 4096);
+  for (let i = 0; i < sample; i++) {
+    if (buf[i] === 0) return true;
+  }
+  return false;
+}
+
+function isContainedInRoot(realCandidate, realRoot) {
+  if (realCandidate === realRoot) return true;
+  const prefix = realRoot.endsWith(sep) ? realRoot : `${realRoot}${sep}`;
+  return realCandidate.startsWith(prefix);
+}
+
+export function chunkTextByLines(text, {
+  chunkLines = DEFAULT_CHUNK_LINES,
+  chunkOverlapLines = DEFAULT_CHUNK_OVERLAP_LINES,
+  maxChunkChars = DEFAULT_MAX_CHUNK_CHARS,
+} = {}) {
+  const lines = String(text || '').split(/\r?\n/u);
+  if (lines.length === 0) return [];
+  const step = Math.max(1, chunkLines - chunkOverlapLines);
+  const chunks = [];
+  for (let start = 0; start < lines.length; start += step) {
+    const end = Math.min(lines.length, start + chunkLines);
+    let body = lines.slice(start, end).join('\n');
+    if (body.length > maxChunkChars) body = body.slice(0, maxChunkChars);
+    if (body.trim()) {
+      chunks.push({
+        startLine: start + 1,
+        endLine: end,
+        text: body,
+      });
+    }
+    if (end >= lines.length) break;
+  }
+  return chunks;
+}
+
+function makeSnippet(text, queryTerms, maxChars = 240) {
+  const lines = String(text || '').split(/\r?\n/u);
+  const termSet = new Set(queryTerms);
+  let bestIdx = 0;
+  let bestHits = -1;
+  for (let i = 0; i < lines.length; i++) {
+    const toks = tokenize(lines[i]);
+    let hits = 0;
+    for (const t of toks) if (termSet.has(t)) hits += 1;
+    if (hits > bestHits) {
+      bestHits = hits;
+      bestIdx = i;
+    }
+  }
+  const slice = lines.slice(Math.max(0, bestIdx - 1), Math.min(lines.length, bestIdx + 3)).join('\n').trim();
+  if (slice.length <= maxChars) return slice;
+  return `${slice.slice(0, Math.max(0, maxChars - 1))}…`;
+}
+
+/**
+ * Ephemeral, in-memory hybrid BM25 + semantic vector search engine.
+ * Holds zero durable disk state; rebuilt deterministically from read-only corpus mounts
+ * and/or Gateway central state on startup or explicit `reindex`.
+ */
+export function createSearchEngine({
+  chunkLines = DEFAULT_CHUNK_LINES,
+  chunkOverlapLines = DEFAULT_CHUNK_OVERLAP_LINES,
+  maxDocs = DEFAULT_MAX_DOCS,
+  maxChunkChars = DEFAULT_MAX_CHUNK_CHARS,
+  embeddingMode = 'hash-ngram',
+  embeddingDimensions = DEFAULT_EMBEDDING_DIMENSIONS,
+  embedder = null,
+  k1 = 1.5,
+  b = 0.75,
+  nowIso = () => new Date().toISOString(),
+} = {}) {
+  const docs = new Map(); // docId -> { docId, corpusId, path, title, startLine, endLine, sha256, text, tokenCount, termFreqs, vector, metadata }
+  const postings = new Map(); // term -> Map(docId -> tf)
+  const corpusStats = new Map(); // corpusId -> { corpusId, kind, docCount, fileCount, skippedFiles, indexedAt, rootPath? }
+  let totalTokens = 0;
+  let lastIndexedAt = null;
+  let activeEmbedDims = embeddingMode === 'none' ? 0 : embeddingDimensions;
+
+  async function computeVectors(texts) {
+    if (embeddingMode === 'none' || texts.length === 0) return texts.map(() => null);
+    if (typeof embedder === 'function') {
+      const vecs = await embedder(texts);
+      if (vecs.length > 0 && vecs[0]) activeEmbedDims = vecs[0].length;
+      return vecs;
+    }
+    if (embeddingMode === 'hash-ngram') {
+      return texts.map(t => hashEmbedText(t, embeddingDimensions));
+    }
+    return texts.map(() => null);
+  }
+
+  function removeDocInternal(docId) {
+    const prev = docs.get(docId);
+    if (!prev) return;
+    totalTokens = Math.max(0, totalTokens - prev.tokenCount);
+    for (const term of prev.termFreqs.keys()) {
+      const post = postings.get(term);
+      if (post) {
+        post.delete(docId);
+        if (post.size === 0) postings.delete(term);
+      }
+    }
+    docs.delete(docId);
+  }
+
+  function clearCorpus(corpusId) {
+    for (const [docId, doc] of docs.entries()) {
+      if (doc.corpusId === corpusId) removeDocInternal(docId);
+    }
+    corpusStats.delete(corpusId);
+  }
+
+  async function upsertDocuments(corpusId, rawDocs, { kind = 'custom', rootPath = null, fileCount = null, skippedFiles = 0, replaceCorpus = true } = {}) {
+    if (replaceCorpus) clearCorpus(corpusId);
+
+    const remainingCapacity = Math.max(0, maxDocs - docs.size);
+    const bounded = rawDocs.slice(0, remainingCapacity);
+    const textsToEmbed = bounded.map(d => `${d.title || ''} ${d.path || ''}\n${d.text || ''}`);
+    const vectors = await computeVectors(textsToEmbed);
+
+    let added = 0;
+    for (let i = 0; i < bounded.length; i++) {
+      const item = bounded[i];
+      const text = String(item.text || '');
+      const tokens = tokenize(`${item.title || ''} ${item.path || ''} ${text}`);
+      const termFreqs = new Map();
+      for (const tok of tokens) termFreqs.set(tok, (termFreqs.get(tok) || 0) + 1);
+
+      const sha256 = createHash('sha256').update(text, 'utf8').digest('hex').slice(0, 16);
+      const docId = item.docId || `${corpusId}:${item.path || 'doc'}:${item.startLine || 1}-${item.endLine || 1}`;
+      removeDocInternal(docId);
+
+      const record = {
+        docId,
+        corpusId,
+        path: item.path || docId,
+        title: item.title || null,
+        startLine: item.startLine || 1,
+        endLine: item.endLine || 1,
+        sha256,
+        text,
+        tokenCount: tokens.length,
+        termFreqs,
+        vector: vectors[i] || null,
+        metadata: item.metadata && typeof item.metadata === 'object' ? { ...item.metadata } : {},
+      };
+      docs.set(docId, record);
+      totalTokens += record.tokenCount;
+      for (const [term, tf] of termFreqs.entries()) {
+        let post = postings.get(term);
+        if (!post) {
+          post = new Map();
+          postings.set(term, post);
+        }
+        post.set(docId, tf);
+      }
+      added += 1;
+    }
+
+    const indexedAt = nowIso();
+    lastIndexedAt = indexedAt;
+    const stats = {
+      corpusId,
+      kind,
+      docCount: added,
+      fileCount: fileCount ?? added,
+      skippedFiles,
+      truncatedByMaxDocs: rawDocs.length > bounded.length,
+      indexedAt,
+      ...(rootPath ? { rootPath } : {}),
+    };
+    corpusStats.set(corpusId, stats);
+    return stats;
+  }
+
+  /**
+   * Walks a mounted read-only directory safely (rejecting symlink escapes outside root,
+   * skipping binary files and excluded dirs) and indexes line-bounded chunks.
+   */
+  async function indexDirectoryCorpus(corpusSpec) {
+    const corpusId = corpusSpec.id;
+    const rootDir = resolve(corpusSpec.containerPath);
+    if (!existsSync(rootDir)) {
+      clearCorpus(corpusId);
+      const missing = {
+        corpusId,
+        kind: 'directory',
+        rootPath: rootDir,
+        available: false,
+        docCount: 0,
+        fileCount: 0,
+        skippedFiles: 0,
+        indexedAt: nowIso(),
+      };
+      corpusStats.set(corpusId, missing);
+      return missing;
+    }
+    const realRoot = realpathSync(rootDir);
+    const excludeSet = new Set(Array.isArray(corpusSpec.excludeDirs) && corpusSpec.excludeDirs.length ? corpusSpec.excludeDirs : DEFAULT_EXCLUDE_DIRS);
+    const allowedExts = Array.isArray(corpusSpec.extensions) && corpusSpec.extensions.length
+      ? new Set(corpusSpec.extensions.map(e => e.toLowerCase()))
+      : null;
+    const maxFileBytes = corpusSpec.maxFileBytes || DEFAULT_MAX_FILE_BYTES;
+    const maxFiles = corpusSpec.maxFiles || DEFAULT_MAX_FILES_PER_CORPUS;
+
+    const collectedDocs = [];
+    let fileCount = 0;
+    let skippedFiles = 0;
+    const stack = [realRoot];
+
+    while (stack.length > 0 && fileCount < maxFiles) {
+      const current = stack.pop();
+      let entries;
+      try { entries = readdirSync(current, { withFileTypes: true }); }
+      catch { skippedFiles += 1; continue; }
+      entries.sort((a, b) => a.name.localeCompare(b.name));
+
+      for (const entry of entries) {
+        if (fileCount >= maxFiles) break;
+        const full = join(current, entry.name);
+        let lstat;
+        try { lstat = lstatSync(full); }
+        catch { skippedFiles += 1; continue; }
+
+        if (lstat.isSymbolicLink()) {
+          // Never follow symlinks escaping the mounted corpus root.
+          let targetReal;
+          try { targetReal = realpathSync(full); }
+          catch { skippedFiles += 1; continue; }
+          if (!isContainedInRoot(targetReal, realRoot)) {
+            skippedFiles += 1;
+            continue;
+          }
+          // Skip symlinked directories to avoid cycles.
+          try {
+            if (statSync(targetReal).isDirectory()) { skippedFiles += 1; continue; }
+          } catch { skippedFiles += 1; continue; }
+        }
+
+        if (lstat.isDirectory()) {
+          if (excludeSet.has(entry.name)) continue;
+          stack.push(full);
+          continue;
+        }
+        if (!lstat.isFile() && !lstat.isSymbolicLink()) continue;
+
+        const ext = extname(entry.name).toLowerCase();
+        if (allowedExts && !allowedExts.has(ext)) {
+          skippedFiles += 1;
+          continue;
+        }
+        let fstat;
+        try { fstat = statSync(full); }
+        catch { skippedFiles += 1; continue; }
+        if (!fstat.isFile() || fstat.size === 0 || fstat.size > maxFileBytes) {
+          skippedFiles += 1;
+          continue;
+        }
+
+        let buf;
+        try { buf = readFileSync(full); }
+        catch { skippedFiles += 1; continue; }
+        if (isBinaryBuffer(buf)) {
+          skippedFiles += 1;
+          continue;
+        }
+
+        fileCount += 1;
+        const relPath = relative(realRoot, full).replaceAll('\\', '/');
+        const text = buf.toString('utf8');
+        const chunks = chunkTextByLines(text, { chunkLines, chunkOverlapLines, maxChunkChars });
+        for (const ch of chunks) {
+          collectedDocs.push({
+            docId: `${corpusId}:${relPath}:${ch.startLine}-${ch.endLine}`,
+            path: relPath,
+            title: relPath,
+            startLine: ch.startLine,
+            endLine: ch.endLine,
+            text: ch.text,
+            metadata: { ext: ext || null, bytes: fstat.size },
+          });
+        }
+      }
+    }
+
+    const stats = await upsertDocuments(corpusId, collectedDocs, {
+      kind: 'directory',
+      rootPath: realRoot,
+      fileCount,
+      skippedFiles,
+      replaceCorpus: true,
+    });
+    stats.available = true;
+    return stats;
+  }
+
+  /**
+   * Indexes Gateway central state entities (assets, tasks, sessions, handoffs)
+   * into the synthetic `gateway-state` corpus so agents can query fleet context alongside files.
+   */
+  async function indexGatewayState({ assets = [], tasks = [], sessions = [], handoffs = [] } = {}) {
+    const gwDocs = [];
+    for (const a of assets) {
+      gwDocs.push({
+        docId: `gateway-state:asset:${a.assetId}`,
+        path: `assets/${a.machineId}/${a.path || a.assetId}`,
+        title: `asset ${a.kind || 'workspace'} ${a.repo || a.path || a.assetId}`,
+        text: JSON.stringify({
+          assetId: a.assetId, machineId: a.machineId, kind: a.kind, path: a.path,
+          repo: a.repo, branch: a.branch, owner: a.owner, tags: a.tags, metadata: a.metadata,
+        }),
+        metadata: { entityKind: 'asset', assetId: a.assetId, machineId: a.machineId, repo: a.repo || null },
+      });
+    }
+    for (const t of tasks) {
+      gwDocs.push({
+        docId: `gateway-state:task:${t.taskId}`,
+        path: `tasks/${t.taskId}`,
+        title: t.title || t.taskId,
+        text: `${t.title || ''}\n${t.description || ''}\nstatus: ${t.status} capabilities: ${(t.requiredCapabilities || []).join(' ')}`,
+        metadata: { entityKind: 'task', taskId: t.taskId, status: t.status },
+      });
+    }
+    for (const s of sessions) {
+      gwDocs.push({
+        docId: `gateway-state:session:${s.sessionId}`,
+        path: `sessions/${s.sessionId}`,
+        title: s.title || s.sessionId,
+        text: `${s.title || ''}\n${s.activity || ''}\nmachine: ${s.machineId} status: ${s.status} backend: ${s.backend || ''}`,
+        metadata: { entityKind: 'session', sessionId: s.sessionId, machineId: s.machineId, status: s.status },
+      });
+    }
+    for (const h of handoffs) {
+      gwDocs.push({
+        docId: `gateway-state:handoff:${h.handoffId}`,
+        path: `handoffs/${h.handoffId}`,
+        title: h.summary || h.handoffId,
+        text: `${h.summary || ''}\n${h.payload?.nextSteps || ''}\nstatus: ${h.status} from: ${h.fromSessionId || ''}`,
+        metadata: { entityKind: 'handoff', handoffId: h.handoffId, status: h.status },
+      });
+    }
+    return upsertDocuments('gateway-state', gwDocs, {
+      kind: 'gateway-state',
+      fileCount: gwDocs.length,
+      replaceCorpus: true,
+    });
+  }
+
+  function bm25ScoreAll(queryTerms, corpusFilter) {
+    const N = docs.size;
+    if (N === 0 || queryTerms.length === 0) return new Map();
+    const avgdl = totalTokens / N || 1;
+    const uniqueTerms = [...new Set(queryTerms)];
+    const scores = new Map();
+
+    for (const term of uniqueTerms) {
+      const post = postings.get(term);
+      if (!post || post.size === 0) continue;
+      const df = post.size;
+      const idf = Math.log(1 + (N - df + 0.5) / (df + 0.5));
+      for (const [docId, tf] of post.entries()) {
+        const doc = docs.get(docId);
+        if (!doc) continue;
+        if (corpusFilter && !corpusFilter.has(doc.corpusId)) continue;
+        const denom = tf + k1 * (1 - b + b * (doc.tokenCount / avgdl));
+        const s = idf * ((tf * (k1 + 1)) / (denom || 1));
+        const cur = scores.get(docId) || { score: 0, matchedTerms: [] };
+        cur.score += s;
+        cur.matchedTerms.push(term);
+        scores.set(docId, cur);
+      }
+    }
+    return scores;
+  }
+
+  async function search({
+    query,
+    mode = 'hybrid',
+    corpusIds = null,
+    limit = 10,
+    minScore = 0,
+    minSemanticScore = 0.08,
+    includeText = false,
+  } = {}) {
+    if (typeof query !== 'string' || !query.trim()) {
+      throw new SearchError('invalid-input', 'search query must be a non-empty string');
+    }
+    if (!['hybrid', 'lexical', 'semantic'].includes(mode)) {
+      throw new SearchError('invalid-input', `Invalid search mode "${String(mode)}" (expected: hybrid | lexical | semantic)`);
+    }
+    const maxHits = Math.max(1, Math.min(100, Number.isInteger(limit) ? limit : 10));
+    const corpusFilter = Array.isArray(corpusIds) && corpusIds.length > 0 ? new Set(corpusIds.map(String)) : null;
+    const queryTerms = tokenize(query);
+
+    const lexMap = mode === 'semantic' ? new Map() : bm25ScoreAll(queryTerms, corpusFilter);
+    const lexRanked = [...lexMap.entries()].sort((a, b) => b[1].score - a[1].score);
+
+    const semMap = new Map();
+    let usedSemantic = false;
+    if ((mode === 'hybrid' || mode === 'semantic') && embeddingMode !== 'none') {
+      const [qVec] = await computeVectors([query]);
+      if (qVec) {
+        usedSemantic = true;
+        for (const doc of docs.values()) {
+          if (corpusFilter && !corpusFilter.has(doc.corpusId)) continue;
+          if (!doc.vector || doc.vector.length !== qVec.length) continue;
+          const sim = cosineSimilarity(qVec, doc.vector);
+          if (sim >= minSemanticScore) semMap.set(doc.docId, sim);
+        }
+      }
+    }
+    const semRanked = [...semMap.entries()].sort((a, b) => b[1] - a[1]);
+
+    // Fuse lexical and semantic rankings using Reciprocal Rank Fusion (RRF, k=60).
+    const rrfK = 60;
+    const fused = new Map();
+    if (mode === 'lexical' || !usedSemantic) {
+      for (const [docId, info] of lexRanked) {
+        fused.set(docId, {
+          score: info.score,
+          lexicalScore: info.score,
+          semanticScore: 0,
+          matchedTerms: info.matchedTerms,
+        });
+      }
+    } else if (mode === 'semantic') {
+      for (const [docId, sim] of semRanked) {
+        fused.set(docId, {
+          score: sim,
+          lexicalScore: 0,
+          semanticScore: sim,
+          matchedTerms: [],
+        });
+      }
+    } else {
+      for (let r = 0; r < lexRanked.length; r++) {
+        const [docId, info] = lexRanked[r];
+        const cur = fused.get(docId) || { score: 0, lexicalScore: 0, semanticScore: 0, matchedTerms: [] };
+        cur.score += 1 / (rrfK + r + 1);
+        cur.lexicalScore = info.score;
+        cur.matchedTerms = info.matchedTerms;
+        fused.set(docId, cur);
+      }
+      for (let r = 0; r < semRanked.length; r++) {
+        const [docId, sim] = semRanked[r];
+        const cur = fused.get(docId) || { score: 0, lexicalScore: 0, semanticScore: 0, matchedTerms: [] };
+        cur.score += 1 / (rrfK + r + 1);
+        cur.semanticScore = sim;
+        fused.set(docId, cur);
+      }
+    }
+
+    const hits = [...fused.entries()]
+      .filter(([, s]) => s.score >= minScore)
+      .sort((a, b) => b[1].score - a[1].score || b[1].lexicalScore - a[1].lexicalScore || a[0].localeCompare(b[0]))
+      .slice(0, maxHits)
+      .map(([docId, s]) => {
+        const doc = docs.get(docId);
+        return {
+          docId: doc.docId,
+          corpusId: doc.corpusId,
+          path: doc.path,
+          title: doc.title,
+          startLine: doc.startLine,
+          endLine: doc.endLine,
+          score: Number(s.score.toFixed(6)),
+          lexicalScore: Number(s.lexicalScore.toFixed(6)),
+          semanticScore: Number(s.semanticScore.toFixed(6)),
+          matchedTerms: s.matchedTerms,
+          snippet: makeSnippet(doc.text, queryTerms),
+          metadata: doc.metadata,
+          ...(includeText ? { text: doc.text } : {}),
+        };
+      });
+
+    return {
+      query,
+      mode,
+      effectiveMode: mode === 'hybrid' && !usedSemantic ? 'lexical' : mode,
+      totalIndexedDocs: docs.size,
+      hits,
+    };
+  }
+
+  function similar({ docId, corpusIds = null, limit = 5 } = {}) {
+    const target = docs.get(docId);
+    if (!target) throw new SearchError('not-found', `Unknown indexed docId "${String(docId)}"`);
+    const maxHits = Math.max(1, Math.min(50, Number.isInteger(limit) ? limit : 5));
+    const corpusFilter = Array.isArray(corpusIds) && corpusIds.length > 0 ? new Set(corpusIds.map(String)) : null;
+
+    const scored = [];
+    for (const candidate of docs.values()) {
+      if (candidate.docId === target.docId) continue;
+      if (corpusFilter && !corpusFilter.has(candidate.corpusId)) continue;
+      let sim = 0;
+      if (target.vector && candidate.vector && target.vector.length === candidate.vector.length) {
+        sim = cosineSimilarity(target.vector, candidate.vector);
+      } else {
+        // Fallback Jaccard overlap over normalized terms when vectors are disabled.
+        let inter = 0;
+        for (const t of target.termFreqs.keys()) if (candidate.termFreqs.has(t)) inter += 1;
+        const union = target.termFreqs.size + candidate.termFreqs.size - inter;
+        sim = union > 0 ? inter / union : 0;
+      }
+      if (sim > 0) scored.push({ doc: candidate, score: sim });
+    }
+    scored.sort((a, b) => b.score - a.score || a.doc.docId.localeCompare(b.doc.docId));
+
+    return {
+      docId: target.docId,
+      hits: scored.slice(0, maxHits).map(({ doc, score }) => ({
+        docId: doc.docId,
+        corpusId: doc.corpusId,
+        path: doc.path,
+        startLine: doc.startLine,
+        endLine: doc.endLine,
+        score: Number(score.toFixed(6)),
+        snippet: makeSnippet(doc.text, [...target.termFreqs.keys()].slice(0, 12)),
+      })),
+    };
+  }
+
+  function clusters({ corpusId = null, maxClusters = 12, similarityThreshold = 0.35, minSize = 1 } = {}) {
+    const cap = Math.max(1, Math.min(100, Number.isInteger(maxClusters) ? maxClusters : 12));
+    const candidates = [...docs.values()]
+      .filter(d => !corpusId || d.corpusId === corpusId)
+      .sort((a, b) => a.docId.localeCompare(b.docId));
+
+    const groups = []; // { representative, members: [] }
+    for (const doc of candidates) {
+      let bestGroup = null;
+      let bestSim = -1;
+      for (const g of groups) {
+        let sim = 0;
+        if (doc.vector && g.representative.vector && doc.vector.length === g.representative.vector.length) {
+          sim = cosineSimilarity(doc.vector, g.representative.vector);
+        } else {
+          let inter = 0;
+          for (const t of doc.termFreqs.keys()) if (g.representative.termFreqs.has(t)) inter += 1;
+          const union = doc.termFreqs.size + g.representative.termFreqs.size - inter;
+          sim = union > 0 ? inter / union : 0;
+        }
+        if (sim >= similarityThreshold && sim > bestSim) {
+          bestSim = sim;
+          bestGroup = g;
+        }
+      }
+      if (bestGroup) {
+        bestGroup.members.push(doc);
+      } else {
+        groups.push({ representative: doc, members: [doc] });
+      }
+    }
+
+    const result = groups
+      .filter(g => g.members.length >= minSize)
+      .sort((a, b) => b.members.length - a.members.length || a.representative.docId.localeCompare(b.representative.docId))
+      .slice(0, cap)
+      .map((g, idx) => {
+        const termTotals = new Map();
+        for (const m of g.members) {
+          for (const [t, tf] of m.termFreqs.entries()) termTotals.set(t, (termTotals.get(t) || 0) + tf);
+        }
+        const topTerms = [...termTotals.entries()]
+          .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+          .slice(0, 6)
+          .map(([t]) => t);
+        return {
+          clusterId: `cluster-${idx + 1}`,
+          size: g.members.length,
+          topTerms,
+          representative: {
+            docId: g.representative.docId,
+            corpusId: g.representative.corpusId,
+            path: g.representative.path,
+          },
+          members: g.members.slice(0, 20).map(m => ({
+            docId: m.docId,
+            corpusId: m.corpusId,
+            path: m.path,
+          })),
+        };
+      });
+
+    return {
+      corpusId,
+      totalDocs: candidates.length,
+      clusters: result,
+    };
+  }
+
+  function status() {
+    return {
+      stateless: true,
+      totalDocs: docs.size,
+      vocabTerms: postings.size,
+      totalTokens,
+      embeddingMode,
+      embeddingDimensions: activeEmbedDims,
+      lastIndexedAt,
+      corpora: [...corpusStats.values()],
+    };
+  }
+
+  return {
+    upsertDocuments,
+    clearCorpus,
+    indexDirectoryCorpus,
+    indexGatewayState,
+    search,
+    similar,
+    clusters,
+    status,
+  };
+}

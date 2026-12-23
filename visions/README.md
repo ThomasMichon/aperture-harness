@@ -44,3 +44,5 @@ No fifth host daemon, host-side agent orchestrator, or host-side Python/npm pack
 - [Aperture Gateway: Named Tunnel Hub, Global State & Dual-Tier SSH](gateway.md)
 - [Aperture Vault: Thin Host Auth Relay](vault.md)
 - [Aperture Container Manager](containers.md)
+- [Aperture Search: Stateless Hybrid Search Satellite](search.md)
+- [Aperture Chronicle: Stateless Session Digest, Ramp-Up & Quota Satellite](chronicle.md)

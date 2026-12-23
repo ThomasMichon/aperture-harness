@@ -1,0 +1,17 @@
+# Minimal rootless OCI container image for Aperture Search (Containerized Satellite).
+# Zero external npm packages; zero durable local state (in-memory hybrid BM25 + vector index
+# rebuilt from read-only corpus mounts and Gateway central state).
+# Mount dedicated config directory read-only at `/etc/aperture-search`.
+FROM docker.io/library/node:22-alpine
+
+WORKDIR /app
+COPY modules/state-contract.mjs /app/modules/state-contract.mjs
+COPY modules/gateway /app/modules/gateway
+COPY modules/vault /app/modules/vault
+COPY modules/search /app/modules/search
+
+# Default to unprivileged user; overridden to host UID:GID under `--userns=keep-id`.
+USER node
+
+ENTRYPOINT ["node", "/app/modules/search/cli.mjs"]
+CMD ["serve", "--config", "/etc/aperture-search/search.json"]

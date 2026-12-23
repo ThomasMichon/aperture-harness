@@ -1,0 +1,18 @@
+# Minimal rootless OCI container image for Aperture Chronicle (Containerized Satellite).
+# Zero external npm packages; zero durable local state (collates session digests, takeover
+# ramp-up briefings, activity logs, and quota snapshots from Gateway central state and
+# optional read-only session log mounts).
+# Mount dedicated config directory read-only at `/etc/aperture-chronicle`.
+FROM docker.io/library/node:22-alpine
+
+WORKDIR /app
+COPY modules/state-contract.mjs /app/modules/state-contract.mjs
+COPY modules/gateway /app/modules/gateway
+COPY modules/vault /app/modules/vault
+COPY modules/chronicle /app/modules/chronicle
+
+# Default to unprivileged user; overridden to host UID:GID under `--userns=keep-id`.
+USER node
+
+ENTRYPOINT ["node", "/app/modules/chronicle/cli.mjs"]
+CMD ["serve", "--config", "/etc/aperture-chronicle/chronicle.json"]

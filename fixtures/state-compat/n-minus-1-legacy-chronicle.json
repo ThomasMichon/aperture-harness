@@ -1,0 +1,21 @@
+{
+  "machineId": "chronicle-node-01",
+  "gateway": {
+    "endpoints": ["wss://gateway.example.org/gw"],
+    "auth": {
+      "kind": "token-file",
+      "tokenFile": "/run/aperture-chronicle-auth/gateway.token"
+    }
+  },
+  "quota": {
+    "providers": [
+      {
+        "id": "monthly-pool",
+        "kind": "static",
+        "unit": "credits",
+        "used": 120,
+        "limit": 1000
+      }
+    ]
+  }
+}

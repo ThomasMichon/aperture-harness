@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 2,
+  "machineId": "search-node-01",
+  "gateway": {
+    "endpoints": ["wss://gateway.example.org/gw"],
+    "auth": {
+      "kind": "token-file",
+      "tokenFile": "/run/aperture-search-auth/gateway.token"
+    }
+  }
+}
