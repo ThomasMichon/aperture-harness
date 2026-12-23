@@ -394,7 +394,7 @@ export function collateSessionDigest({
     handoffs: relatedHandoffs,
     assets: relatedAssets,
     timeline,
-    sourceFile,
+    sourceFile: redactOpt(sourceFile),
     truncated: Boolean(eventsTruncated),
     ...(state.incomplete ? { incomplete: true, incompleteCollections: state.incompleteCollections || [] } : {}),
     markdown: '',

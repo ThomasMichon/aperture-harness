@@ -540,23 +540,24 @@ export function createSearchSatellite({
 
   async function start({ initialReindex = true } = {}) {
     if (closed) throw new SearchError('closed', 'Search satellite is already closed');
+    const requireInitialGw = includeGatewayState && (generation > 1 || corpora.length === 0);
     if (initialReindex) {
       // Warm configured local corpora AND Gateway state (when connected) BEFORE registering
       // so the previous generation keeps serving until this candidate has a usable index.
       for (const spec of corpora) {
+        let stats;
         try {
-          await engine.indexDirectoryCorpus(spec);
+          stats = await engine.indexDirectoryCorpus(spec);
         } catch (err) {
           onError?.(err, { phase: 'initial-corpus-index', corpusId: spec.id });
           // Fall back to lexical-only indexing if remote embeddings are unavailable at startup.
-          await engine.indexDirectoryCorpus(spec, { skipEmbeddings: true });
+          stats = await engine.indexDirectoryCorpus(spec, { skipEmbeddings: true });
+        }
+        if (generation > 1 && stats?.available === false) {
+          throw new SearchError('corpus-unavailable', `Configured corpus "${spec.id}" mount is unavailable (${spec.containerPath})`);
         }
       }
       if (includeGatewayState && connector.connected) {
-        // Replacement generations (>1) require a healthy initial Gateway state warm-up so Gantry
-        // keeps the previous generation serving; cold starts (gen 1) may serve ready local corpora
-        // while reporting and retrying Gateway state refresh.
-        const requireInitialGw = generation > 1 || corpora.length === 0;
         await reindexAll({
           corpusIds: [RESERVED_GATEWAY_CORPUS_ID],
           includeGateway: true,
@@ -575,6 +576,17 @@ export function createSearchSatellite({
         corpora: corpora.map(c => c.id),
         stateless: true,
       },
+      beforeRegister: (initialReindex && requireInitialGw)
+        ? async () => {
+          if (lastGatewayRefreshMs === 0) {
+            await reindexAll({
+              corpusIds: [RESERVED_GATEWAY_CORPUS_ID],
+              includeGateway: true,
+              throwOnGatewayError: true,
+            });
+          }
+        }
+        : null,
       onStream: handleStream,
     });
     if (includeGatewayState && registration?.registrationId && lastGatewayRefreshMs > 0) {

@@ -464,12 +464,15 @@ export function createChronicleSatellite({
     // Verify Gateway state read access BEFORE registering when connected (unless explicitly quota-only)
     // so Gantry never retires a healthy generation for a replacement lacking state read permission.
     const quotaOnly = policy.quotaOnly === true;
-    if (connector.connected && !quotaOnly) {
+    const verifyGatewayReadable = async () => {
       try {
         await gwState.summary();
       } catch (err) {
         throw new ChronicleError('gateway-unavailable', `Chronicle cannot read Gateway state before registration: ${err?.message || String(err)}`);
       }
+    };
+    if (connector.connected && !quotaOnly) {
+      await verifyGatewayReadable();
     }
     registration = await connector.registerProvider({
       service: CHRONICLE_SERVICE,
@@ -482,6 +485,7 @@ export function createChronicleSatellite({
         quotaOnly,
         stateless: true,
       },
+      beforeRegister: !quotaOnly ? verifyGatewayReadable : null,
       onStream: handleStream,
     });
     return {

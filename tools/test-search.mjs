@@ -58,6 +58,14 @@ describe('aperture search: stateless hybrid lexical/semantic OCI satellite', () 
       corpora: [{ id: 'gateway-state', containerPath: '/corpora/spoof' }],
     }), /reserved for Gateway central state/u);
 
+    // Malformed allowlists (e.g. a bare string instead of an array) are rejected instead of falling back to open access.
+    assert.throws(() => validateSearchConfig({
+      schemaVersion: 1,
+      machineId: 'search-node-01',
+      gateway: { endpoints: ['wss://gw.example.org/gw'], auth: { kind: 'token-file', tokenFile: 't' } },
+      policy: { allowedPrincipals: 'alice' },
+    }), /policy\.allowedPrincipals must be an array/u);
+
     const spec = buildSearchContainerSpec({
       hostConfigDir: '/srv/search-cfg',
       hostTokenDir: '/srv/search-auth',

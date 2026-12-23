@@ -206,7 +206,18 @@ export function validateSearchConfig(raw) {
     : validatePositiveInt(idxRaw.maxChunkChars, 'index.maxChunkChars', { min: 256, max: 65_536 });
 
   const embeddings = validateEmbeddingsConfig(raw.embeddings);
+  if (raw.policy !== undefined && raw.policy !== null && !isPlainObject(raw.policy)) {
+    throw new SearchError('invalid-config', 'policy must be an object');
+  }
   const policy = isPlainObject(raw.policy) ? { ...raw.policy } : {};
+  for (const listKey of ['allowedPrincipals', 'adminPrincipals', 'adminRoles', 'gatewayStateAllowedPrincipals', 'stateAllowedPrincipals']) {
+    if (policy[listKey] !== undefined && policy[listKey] !== null) {
+      if (!Array.isArray(policy[listKey]) || policy[listKey].some(v => typeof v !== 'string' || !v.trim())) {
+        throw new SearchError('invalid-config', `policy.${listKey} must be an array of non-empty strings`);
+      }
+      policy[listKey] = [...new Set(policy[listKey].map(v => v.trim()))];
+    }
+  }
 
   return {
     ...raw,

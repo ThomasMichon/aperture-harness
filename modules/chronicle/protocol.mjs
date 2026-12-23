@@ -192,7 +192,18 @@ export function validateChronicleConfig(raw) {
     ? DEFAULT_MAX_SESSIONS_PER_LOG
     : validatePositiveInt(limRaw.maxSessionsPerLog, 'limits.maxSessionsPerLog', { min: 1, max: 500 });
 
+  if (raw.policy !== undefined && raw.policy !== null && !isPlainObject(raw.policy)) {
+    throw new ChronicleError('invalid-config', 'policy must be an object');
+  }
   const policy = isPlainObject(raw.policy) ? { ...raw.policy } : {};
+  for (const listKey of ['allowedPrincipals', 'adminPrincipals', 'adminRoles', 'sessionLogAllowedPrincipals']) {
+    if (policy[listKey] !== undefined && policy[listKey] !== null) {
+      if (!Array.isArray(policy[listKey]) || policy[listKey].some(v => typeof v !== 'string' || !v.trim())) {
+        throw new ChronicleError('invalid-config', `policy.${listKey} must be an array of non-empty strings`);
+      }
+      policy[listKey] = [...new Set(policy[listKey].map(v => v.trim()))];
+    }
+  }
   const redactSecrets = policy.redactSecrets !== false;
 
   return {

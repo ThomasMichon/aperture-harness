@@ -376,7 +376,7 @@ export function createGatewayHub({
           try {
             const service = assertValidName(msg.service, 'service');
             const role = assertValidRole(msg.role);
-            if (builtinStateProvider && service === GATEWAY_STATE_SERVICE && role === 'authority') {
+            if (service === GATEWAY_STATE_SERVICE && role === 'authority') {
               throw new Error(`Service "${GATEWAY_STATE_SERVICE}" role "authority" is reserved by the Gateway Hub`);
             }
             const svcPolicy = providerPolicy && typeof providerPolicy === 'object' ? providerPolicy[service] : null;

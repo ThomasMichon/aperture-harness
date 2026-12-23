@@ -177,14 +177,14 @@ describe('aperture chronicle: stateless session digest, ramp-up & quota OCI sate
       sessionId: 'sess-01',
       state: sampleState,
       localEvents: readOk.events,
-      sourceFile: readOk.sourceFile,
+      sourceFile: `primary:sess-${fakePat}`,
     });
     assert.equal(digest.schemaVersion, 1);
     assert.equal(digest.counts.tasks, 1);
     assert.equal(digest.counts.openTasks, 1, 'Gateway waiting status must count as open');
     assert.equal(digest.counts.handoffs, 1);
     assert.equal(digest.counts.assets, 2, 'Must include both lease.sessionId and session.worktreeAssetId assets');
-    assert.ok(!JSON.stringify(digest).includes(fakePat), 'Secret token must be redacted across all digest fields and markdown');
+    assert.ok(!JSON.stringify(digest).includes(fakePat), 'Secret token must be redacted across all digest fields, sourceFile, and markdown');
     assert.match(digest.markdown, /# Session Digest: sess-01/u);
 
     // maxBytes is enforced against the complete serialized response including markdown.
