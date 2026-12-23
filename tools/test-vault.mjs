@@ -70,6 +70,61 @@ describe('aperture vault: thin host auth relay, policy, overlays & MCP proxy', (
       /private key material/u,
     );
 
+    // Allows explicit opt-in up to 7200s (2h) for standard 60-90m OIDC/Entra tokens, while rejecting >7200s.
+    const oidc7200 = validateVaultBinding({
+      id: 'oidc-2h',
+      provider: 'command',
+      allowedHosts: ['graph.example.org'],
+      maxTtlSec: 7200,
+    });
+    assert.equal(oidc7200.maxTtlSec, 7200);
+    assert.throws(() => validateVaultBinding({
+      id: 'oidc-too-long',
+      provider: 'command',
+      allowedHosts: ['graph.example.org'],
+      maxTtlSec: 7201,
+    }), /maxTtlSec must be between 1 and 7200/u);
+
+    // Rollback-safe persistence: >3600s writes maxTtlSec=3600 + extendedMaxTtlSec=7200 under schemaVersion 1
+    // so N-1 releases still load all bindings cleanly on rollback, and lowering <=3600s clears extendedMaxTtlSec.
+    const ttlCfgPath = join(workDir, 'vault-ttl-rollback.json');
+    const saved7200 = upsertVaultBinding(ttlCfgPath, {
+      id: 'oidc-2h',
+      provider: 'command',
+      allowedHosts: ['graph.example.org'],
+      maxTtlSec: 7200,
+    });
+    assert.equal(saved7200.maxTtlSec, 7200);
+    const rawDisk = JSON.parse(readFileSync(ttlCfgPath, 'utf8'));
+    assert.equal(rawDisk.schemaVersion, 1);
+    assert.equal(rawDisk.bindings['oidc-2h'].maxTtlSec, 3600, 'on-disk maxTtlSec must stay <=3600 for N-1 rollback compatibility');
+    assert.equal(rawDisk.bindings['oidc-2h'].extendedMaxTtlSec, 7200);
+    const reloaded = loadVaultConfig(ttlCfgPath);
+    assert.equal(reloaded.bindings['oidc-2h'].maxTtlSec, 7200);
+    assert.equal(reloaded.bindings['oidc-2h'].extendedMaxTtlSec, undefined, 'extendedMaxTtlSec must stay storage-only on normalized bindings');
+    // Lowering a loaded 7200s binding back to 3600s via RMW must not be undone by stale extendedMaxTtlSec.
+    const loweredTo3600 = upsertVaultBinding(ttlCfgPath, { ...reloaded.bindings['oidc-2h'], maxTtlSec: 3600 });
+    assert.equal(loweredTo3600.maxTtlSec, 3600);
+    assert.equal(JSON.parse(readFileSync(ttlCfgPath, 'utf8')).bindings['oidc-2h'].extendedMaxTtlSec, undefined);
+    // Explicit tightening below 3600s (e.g. edited under N-1 which preserves extendedMaxTtlSec) must win.
+    assert.equal(validateVaultBinding({
+      id: 'oidc-tightened',
+      provider: 'command',
+      allowedHosts: ['graph.example.org'],
+      maxTtlSec: 900,
+      extendedMaxTtlSec: 7200,
+    }).maxTtlSec, 900);
+    // Rebinding <=3600s clears extendedMaxTtlSec on disk.
+    upsertVaultBinding(ttlCfgPath, {
+      id: 'oidc-2h',
+      provider: 'command',
+      allowedHosts: ['graph.example.org'],
+      maxTtlSec: 1800,
+    });
+    const loweredDisk = JSON.parse(readFileSync(ttlCfgPath, 'utf8'));
+    assert.equal(loweredDisk.bindings['oidc-2h'].maxTtlSec, 1800);
+    assert.equal(loweredDisk.bindings['oidc-2h'].extendedMaxTtlSec, undefined);
+
     const cfg = {
       schemaVersion: 1,
       bindings: {

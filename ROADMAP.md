@@ -40,9 +40,6 @@ No fifth host daemon, no host-side agent orchestrator, and no host-side Python v
 
 ## Next Build-Out Phases
 
-### Phase 3D — Switchframe Gate Handoff Integration (`drain-switchframe-gates`) *(Active Next)*
-- Wire `drain-switchframe-gates` into `modules/gantry/maintenance.mjs` consuming Switchframe's machine-readable gate export/release contract so pending Switchframe sequenced gates drain inside `aperture maintain`'s single reviewable plan and single batched UAC/`sudo` elevation.
-
 ### Phase 4 — Search, Chronicle & Quota Satellites *(Active Next)*
 - **Search (`modules/search/`):** Stateless/replaceable OCI satellite providing hybrid lexical (zero-dep BM25) + pluggable semantic vector search over tracked Gateway assets and mounted corpora, registered as a Gateway provider (`service: "search"`).
 - **Chronicle (`modules/chronicle/`):** Stateless/replaceable OCI satellite providing session digest collation, compact takeover ramp-up briefings, and usage/quota snapshots backed by Gateway central state, registered as a Gateway provider (`service: "chronicle"`).
