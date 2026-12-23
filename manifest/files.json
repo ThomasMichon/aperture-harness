@@ -1,7 +1,7 @@
 {
   "format": 1,
   "fileCount": 43,
-  "totalBytes": 907771,
+  "totalBytes": 908721,
   "files": {
     "modules/bridge/Containerfile": "b10e56d7f1f78dcc5342f80d505562a055d626ef08c2878665a5a7609e46d4de",
     "modules/bridge/backends.mjs": "dc721b8a819fa11410d965ee3b35b0be36985100008aba4d7399f8b794a60ad2",
@@ -38,7 +38,7 @@
     "modules/gateway/state-service.mjs": "e2226fbe4419280be76537f747964567a08d4d36a117cf8c48ad232655f6db09",
     "modules/gateway/state-store.mjs": "b4c49d1fbe056cbc57d2619e006e0a3670e169da61fd1584af79087e3ae7bc39",
     "modules/gateway/state-work.mjs": "6817e43467577cbbbabdaa56a1f0c6fa7797f9e491d0e40617ef8aade2193f68",
-    "modules/state-contract.mjs": "15e14fe0e6b7c24d23d5118d36a0844c046f49a90966f9145010cc7c5c11df2f",
+    "modules/state-contract.mjs": "b14ab79f4256e87fb9a7950d1e6d05563e3967bcb574b1f8cd146235eaa49cad",
     "modules/vault/Containerfile": "63888dccf9dd819c82ac2a4df881ef46605c39bb9f234c2a3016871402f6847e",
     "modules/vault/cli.mjs": "99a6f3633eb4dbfb1672b5eebb51f84f6e4402a884e1c9ea60cda24629e4fef2",
     "modules/vault/client.mjs": "99a2edf3dbb766096a93362410bc20aee4f1fdb359677e8c14e544d591704a55",
