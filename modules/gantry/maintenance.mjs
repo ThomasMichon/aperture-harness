@@ -1230,7 +1230,7 @@ export function parseSwitchframeGateExport(exported) {
   if (!planHash) return null;
   const gates = [];
   for (const item of exported.items) {
-    if (!item || typeof item !== 'object') continue;
+    if (!item || typeof item !== 'object') return null;
     if (item.kind === 'loadout-gate') {
       gates.push({
         kind: 'loadout-gate',
@@ -1241,19 +1241,22 @@ export function parseSwitchframeGateExport(exported) {
         planHash,
         detail: item,
       });
-    } else if (item.kind === 'suite-gate' && typeof item.suiteId === 'string' && item.suiteId) {
+    } else if (item.kind === 'suite-gate' && typeof item.suiteId === 'string' && item.suiteId.trim()) {
       gates.push({
         kind: 'suite-gate',
-        suiteId: item.suiteId,
+        suiteId: item.suiteId.trim(),
         gateId: typeof item.gateId === 'string' ? item.gateId : null,
         gateKind: typeof item.gateKind === 'string' ? item.gateKind : 'disruptive',
-        title: item.title || `${item.suiteId}: ${item.gateId || 'gate'}`,
+        title: item.title || `${item.suiteId.trim()}: ${item.gateId || 'gate'}`,
         requiresElevation: Boolean(item.requiresElevation),
         revision: typeof item.revision === 'string' ? item.revision : null,
         planHash,
         count: 1,
         gates: [item],
       });
+    } else {
+      // Never omit unrepresentable items while keeping the full planHash; fail closed instead.
+      return null;
     }
   }
   return gates;

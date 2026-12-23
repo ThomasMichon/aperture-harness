@@ -754,6 +754,9 @@ describe('gantry maintain: sync-backed queues, single-UAC batching, and state co
     assert.equal(parsed[0].requiresElevation, true);
     assert.equal(parsed[1].kind, 'loadout-gate');
     assert.equal(parseSwitchframeGateExport({ schemaVersion: 1, items: [] }), null);
+    // Reject exports containing any unrecognized item kind or suite-gate missing suiteId.
+    assert.equal(parseSwitchframeGateExport({ schemaVersion: 1, planHash: sampleHash, items: [{ kind: 'unknown-gate' }] }), null);
+    assert.equal(parseSwitchframeGateExport({ schemaVersion: 1, planHash: sampleHash, items: [{ kind: 'suite-gate', suiteId: '' }] }), null);
 
     // Primary path: `gate export` succeeds -> `releaseSwitchframeGates` invokes single atomic `gate drain --plan-hash --include-loadout`.
     const primaryCalls = [];

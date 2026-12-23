@@ -208,11 +208,8 @@ export function validateVaultBinding(raw, { label = 'vault binding' } = {}) {
     allowInsecureLoopback,
     params,
   };
-  if (maxTtlSec > LEGACY_MAX_TTL_SEC) {
-    normalized.extendedMaxTtlSec = maxTtlSec;
-  } else {
-    delete normalized.extendedMaxTtlSec;
-  }
+  // Keep extendedMaxTtlSec strictly storage-only so read/modify/write callers can lower maxTtlSec to <=3600 cleanly.
+  delete normalized.extendedMaxTtlSec;
   return normalized;
 }
 

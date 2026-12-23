@@ -101,6 +101,11 @@ describe('aperture vault: thin host auth relay, policy, overlays & MCP proxy', (
     assert.equal(rawDisk.bindings['oidc-2h'].extendedMaxTtlSec, 7200);
     const reloaded = loadVaultConfig(ttlCfgPath);
     assert.equal(reloaded.bindings['oidc-2h'].maxTtlSec, 7200);
+    assert.equal(reloaded.bindings['oidc-2h'].extendedMaxTtlSec, undefined, 'extendedMaxTtlSec must stay storage-only on normalized bindings');
+    // Lowering a loaded 7200s binding back to 3600s via RMW must not be undone by stale extendedMaxTtlSec.
+    const loweredTo3600 = upsertVaultBinding(ttlCfgPath, { ...reloaded.bindings['oidc-2h'], maxTtlSec: 3600 });
+    assert.equal(loweredTo3600.maxTtlSec, 3600);
+    assert.equal(JSON.parse(readFileSync(ttlCfgPath, 'utf8')).bindings['oidc-2h'].extendedMaxTtlSec, undefined);
     // Explicit tightening below 3600s (e.g. edited under N-1 which preserves extendedMaxTtlSec) must win.
     assert.equal(validateVaultBinding({
       id: 'oidc-tightened',
