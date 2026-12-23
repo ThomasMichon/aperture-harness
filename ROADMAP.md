@@ -1,6 +1,6 @@
 # Aperture Harness Roadmap
 
-Last updated: 2026-12-18
+Last updated: 2026-12-23
 
 Authoritative intent lives in [visions/README.md](visions/README.md). This roadmap lays out what is already shipped, the hard engineering constraints every contributor and agent must uphold, and the concrete next build-out phases ready for parallel contribution.
 
@@ -18,11 +18,13 @@ No fifth host daemon, no host-side agent orchestrator, and no host-side Python v
 
 ---
 
-## Shipped Foundation (Live on `current` / `main`)
+## Shipped Foundation (Live on `stable` / `current` / `main`)
 
-- **Gantry (`modules/gantry/`, `modules/containers/`):** Pluggable machine drivers (`local`, `ssh`, external CLI drivers discovered opportunistically via Switchframe `gantry-drivers.json` overlays), layered `allowedEngines` OCI policy, repeat-safe container deployments (`configHash`, `dedupeKey`, immutable secret revisions, bounded readiness rollback, scoped pruning), public Azure Bastion direct & pinned SSH-over-Bastion carriers, and Cloudflare Tunnel (`cloudflared`) OCI sidecar planning/deployment.
-- **Aperture Gateway & Dual-Tier SSH (`modules/gateway/`):** Multiplexed `aperture-gw/1` tunnel hub container and zero-downtime generation-draining host connector, static-token / RS256 / EdDSA JWT + live HTTPS Authelia/OIDC JWKS verifier (discovery, TTL cache, concurrent `kid`-rotation refresh, streaming 1 MiB cap), parallel namespaced `60-aperture-gw-<ns>.conf` SSH emitter with distinct `.admin` hostnames and conflict auditing, and local-desktop UAC Ed25519 admin-grant broker (`admin-init`, `admin-grant`, `admin-revoke`).
-- **State Contracts & Quality Gates:** `modules/state-contract.mjs` (`schemaVersion`, mode `0600`, nested unknown-field RMW preservation, checked-in `N-1`/`N+1` fixtures), timed two-tier test runner (`budgets.json`), public hygiene lint, and `dev -> current -> stable` promotion pipelines.
+- **Gantry & Unified Sync-Backed Maintenance (`modules/gantry/`, `modules/containers/`):** Pluggable machine drivers (`local`, `ssh`, external CLI drivers via Switchframe `gantry-drivers.json` overlays), layered `allowedEngines` OCI policy, repeat-safe container & satellite deployments (`gateway`, `bridge`, `chamber` with `configHash`, `dedupeKey`, persistent Gateway state volume, rollback, scoped pruning), Azure Bastion direct & pinned SSH-over-Bastion carriers, Cloudflare Tunnel (`cloudflared`) sidecars, and one-command sync-backed maintenance (`aperture maintain` with OneDrive/sync-root queues, per-machine receipts, loopback-only Win32-OpenSSH, fleet intent reconciliation, and single batched UAC/`sudo` elevation).
+- **Aperture Gateway, Central State Hub & Dual-Tier SSH (`modules/gateway/`):** Multiplexed `aperture-gw/1` tunnel hub container with built-in `gateway-state` central authority (`state-{store,work,assets,service,client,cli}.mjs`), zero-downtime generation-draining host connector, static-token / RS256 / EdDSA JWT + live HTTPS Authelia/OIDC JWKS verifier, parallel namespaced `60-aperture-gw-<ns>.conf` SSH emitter with distinct `.admin` hostnames, and local-desktop UAC Ed25519 admin-grant broker.
+- **Aperture Vault & Authenticated MCP Proxy (`modules/vault/`):** Thin zero-dep host auth relay (Windows Named Pipe / `0600` POSIX socket) with built-in `keychain`, `gcm`, `keepassxc`, `token-file`, and `command` providers, Switchframe `vault-providers.json` overlay discovery (for consuming-harness brokers such as Entra/WAM), and replaceable OCI MCP proxy (`mcp-proxy.mjs` + `Containerfile`).
+- **Containerized Satellites (`modules/bridge/`, `modules/chamber/`):** Stateless, read-only rootless Podman OCI satellites for **Bridge** (sessions, task dispatch, peer asks, handoffs) and **Chamber** (stateless host Git worktree probing, per-repo account scoping, PR lifecycle, exclusive Gateway leases) — zero fifth host daemon.
+- **State Contracts, Desired-State Ledger & Two-Track Release Train:** `modules/state-contract.mjs` (`schemaVersion`, mode `0600`, Windows `EPERM`/`EBUSY` atomic rename retry, nested unknown-field RMW preservation, `N-1`/`N+1`/`v2` fixtures), `suite/suite.json` Desired-State Ledger `resources`, timed two-tier test runner (`budgets.json`), public hygiene lint, `dev -> current` auto-promotion, and post-soak `stable` baseline (`776cf03`).
 
 ---
 
@@ -36,30 +38,12 @@ No fifth host daemon, no host-side agent orchestrator, and no host-side Python v
 
 ---
 
-## Build-Out Phases (Ready for Parallel Contribution)
+## Next Build-Out Phases
 
-### Phase 2A — Unified Sync-Backed Machine Setup & Maintenance (`gantry maintain`) *(Priority Next)*
-See [visions/maintenance.md](visions/maintenance.md). Eliminates per-host manual setup and repeated UAC prompts by consolidating host setup and elevated maintenance into **one non-admin local command per machine** with **at most one UAC/`sudo` prompt per batch**:
-1. **Sync root & single-writer queue/receipt store (`modules/gantry/maintenance.mjs`):** Auto-discover the operator's trusted sync root (OneDrive `<OneDrive>/Apps/Aperture` on Windows by default; configurable sync root on macOS/Linux) with single-writer immutable task files (`queues/<machineId>/<taskId>.json` + cohort/all targeting) and target-owned receipts (`receipts/<machineId>/<taskId>.json`, `state/<machineId>/status.json`), guarded by `schemaVersion` and `N-1`/`N+1` fixtures.
-2. **Declarative built-in handlers + trusted bootstrap/recovery scripts:**
-   - Standard idempotent declarative handlers: `ensure-system-sshd`, `sync-admin-authorized-keys`, `init-admin-signing-key`, `ensure-oci-runtime` (respecting `allowedEngines`), `reconcile-gateway-connector`, `reconcile-ssh-config`, and `drain-switchframe-gates`.
-   - Support full self-bootstrapping and emergency recovery scripts inside the trusted operator sync folder (always surfaced explicitly in the reviewable plan and SHA-256 hash-bound before elevation).
-3. **Two-lane execution:**
-   - Background hands-off auto-drain for safe, non-elevated declarative queue items.
-   - Local non-admin `gantry maintain [--dry-run] [--machine <id>]` command showing one plain-language plan, running all non-admin steps first, and executing **all** pending elevated steps + Switchframe gates in **one single hash-bound UAC (Windows) or `sudo` (POSIX) worker**.
-   - Companion controller commands (`gantry maintain enqueue`, `gantry maintain status`) for queueing fleet-wide prerequisites once and observing per-machine receipts as sync completes.
+### Phase 3D — Switchframe Gate Handoff Integration (`drain-switchframe-gates`) *(Active Next)*
+- Wire `drain-switchframe-gates` into `modules/gantry/maintenance.mjs` consuming Switchframe's machine-readable gate export/release contract so pending Switchframe sequenced gates drain inside `aperture maintain`'s single reviewable plan and single batched UAC/`sudo` elevation.
 
-### Phase 2B — Aperture Vault (Host Piece #4 of 4)
-See [visions/vault.md](visions/vault.md).
-1. **Thin zero-dep host auth relay (`modules/vault/`):** Per-user Named Pipe (Windows) / `0600` Unix socket (POSIX) + optional scoped Gateway provider, issuing short-lived, audience/URL-bound tokens on demand with zero ambient env secrets and resilient standby when locked.
-2. **Pluggable auth providers:** Built-in OS keychain, Git Credential Manager, KeePassXC, and token-file/command providers; Switchframe overlay discovery for consuming-harness identity brokers.
-3. **Containerized Vault client & authenticated MCP proxy:** Replaceable OCI container image bridging authenticated HTTP/stdio MCP servers using short-lived Vault tokens.
-
-### Phase 3 — Gateway Central State Hub & Containerized Satellites
-See [visions/gateway.md](visions/gateway.md).
-1. **Gateway Central State Store:** Single schema-versioned store (`node:sqlite` or versioned atomic store with pre-migration backups and `N-1`/`N+1` CI fixtures) tracking fleet presence, active sessions, task/ask routing, handoffs, and the global catalog of machine-resident durable assets (Git worktrees, product repos, build artifacts, prototypes reconciled from stateless host probes).
-2. **Bridge (Containerized Satellite):** Replaceable OCI container hosting Copilot SDK agent sessions, queued task dispatch, peer messaging, and handoff batons against Gateway's central state store.
-3. **Chamber (Containerized Satellite):** Replaceable Podman workspace containers bind-mounting tracked host Git worktrees/repos, per-repo account scoping, PR lifecycle, and Gateway-tracked claims.
-
-### Phase 4 — Search, Chronicle & Lean Skills
-- Containerized semantic/lexical search index, session chronicle/ramp-up, usage/quota snapshots, and lean markdown-only judgment skills.
+### Phase 4 — Search, Chronicle & Quota Satellites *(Active Next)*
+- **Search (`modules/search/`):** Stateless/replaceable OCI satellite providing hybrid lexical (zero-dep BM25) + pluggable semantic vector search over tracked Gateway assets and mounted corpora, registered as a Gateway provider (`service: "search"`).
+- **Chronicle (`modules/chronicle/`):** Stateless/replaceable OCI satellite providing session digest collation, compact takeover ramp-up briefings, and usage/quota snapshots backed by Gateway central state, registered as a Gateway provider (`service: "chronicle"`).
+- **Lean judgment skills:** Zero-daemon markdown skills invoking tested Aperture commands directly.

@@ -14,6 +14,9 @@ import {
   deployGatewayRole, discoverSwitchframeSuiteOverlays, reconcileFleet, writePinnedKnownHosts,
 } from '../modules/gantry/fleet.mjs';
 import {
+  collectSatelliteBuildFiles, computeSatelliteConfigHash, deploySatelliteRole,
+} from '../modules/gantry/satellites.mjs';
+import {
   deployCloudflareTunnelSidecar, normalizeCloudflareTunnelConfig, planCloudflareTunnelSidecar,
 } from '../modules/gantry/tunnels.mjs';
 import { createAutheliaVerifier, createStaticTokenVerifier } from '../modules/gateway/auth.mjs';
@@ -95,11 +98,13 @@ describe('gantry fleet manager, Bastion, carriers, and state contracts', () => {
     localForwardPort: 45124,
   }), /requires a pinned knownHostsFile/u);
 
-  // 2. Gateway build context collection & deterministic configHash.
+  // 2. Gateway build context collection & deterministic configHash (includes state-contract.mjs!).
   const files = collectGatewayBuildFiles();
   assert.ok(files['Containerfile']);
+  assert.ok(files['modules/state-contract.mjs']);
   assert.ok(files['modules/gateway/cli.mjs']);
   assert.ok(files['modules/gateway/server.mjs']);
+  assert.ok(files['modules/gateway/state-store.mjs']);
   const h1 = computeGatewayRoleConfigHash({
     containerName: 'aperture-gateway',
     port: 8797,
@@ -180,7 +185,21 @@ describe('gantry fleet manager, Bastion, carriers, and state contracts', () => {
   assert.equal(deployedPayload.action, 'deploy');
   assert.equal(deployedPayload.namespace, 'test-fleet');
   assert.equal(deployedPayload.containerName, 'aperture-gateway-test-fleet');
+  assert.equal(deployedPayload.stateMount, true);
+  assert.equal(JSON.parse(deployedPayload.hubConfigJson).state.path, '/var/lib/aperture-gateway/state.json');
   assert.ok(deployedPayload.files['Containerfile']);
+  assert.ok(deployedPayload.files['modules/state-contract.mjs']);
+
+  // Opting out of Gateway state omits stateMount and changes configHash cleanly.
+  const noStateDry = deployGatewayRole({
+    driver: mockDriver,
+    machineSpec: { id: 'gw-host', driver: 'mock-cloud', target: 'node-1' },
+    roleSpec: { ...spec.roles[0], state: false },
+    namespace: 'test-fleet',
+    dryRun: true,
+  });
+  assert.equal(noStateDry.stateMount, false);
+  assert.notEqual(noStateDry.configHash, dry.roles[0].configHash);
 
   // Verify omitting explicit auth fails closed rather than generating a non-deterministic token.
   assert.throws(() => deployGatewayRole({
@@ -241,6 +260,119 @@ describe('gantry fleet manager, Bastion, carriers, and state contracts', () => {
   const cfPlan = planCloudflareTunnelSidecar({ hostname: 'gw.example.org' });
   assert.equal(cfPlan.implemented, true);
   assert.equal(cfPlan.readyToDeploy, false);
+  });
+
+  test('Gantry declarative Bridge and Chamber OCI satellite deployment', () => {
+    const bridgeFiles = collectSatelliteBuildFiles('bridge');
+    assert.ok(bridgeFiles['Containerfile']);
+    assert.ok(bridgeFiles['modules/state-contract.mjs']);
+    assert.ok(bridgeFiles['modules/bridge/cli.mjs']);
+    assert.ok(bridgeFiles['modules/gateway/state-client.mjs']);
+    assert.ok(bridgeFiles['modules/vault/client.mjs']);
+
+    const chamberFiles = collectSatelliteBuildFiles('chamber');
+    assert.ok(chamberFiles['Containerfile']);
+    assert.ok(chamberFiles['modules/state-contract.mjs']);
+    assert.ok(chamberFiles['modules/chamber/cli.mjs']);
+    assert.ok(chamberFiles['modules/containers/manager.mjs']);
+
+    const h1 = computeSatelliteConfigHash({
+      kind: 'bridge',
+      containerName: 'aperture-bridge-test',
+      namespace: 'test',
+      configJson: '{"schemaVersion":1}\n',
+      files: bridgeFiles,
+    });
+    const h2 = computeSatelliteConfigHash({
+      kind: 'bridge',
+      containerName: 'aperture-bridge-test',
+      namespace: 'test',
+      configJson: '{"schemaVersion":1}\n',
+      tokenHash: 'abcd',
+      files: bridgeFiles,
+    });
+    assert.notEqual(h1, h2);
+
+    const seenPayloads = [];
+    const mockDriver = {
+      id: 'mock-sat',
+      kind: 'custom',
+      list() { return []; },
+      inspect(t) { return { id: t, status: 'Ready' }; },
+      ensure(m) { return { event: 'already-running', id: m.target }; },
+      exec(_m, { pythonScript, stdinText }) {
+        const p = JSON.parse(stdinText);
+        seenPayloads.push(p);
+        assert.match(pythonScript, /"--read-only"/u);
+        assert.match(pythonScript, /"--userns=keep-id"/u);
+        return {
+          status: 0,
+          stdout: JSON.stringify({
+            event: 'deployed',
+            engine: 'podman',
+            kind: p.kind,
+            containerName: p.containerName,
+            containerId: `cid-${p.kind}`,
+            configHash: p.configHash,
+            status: 'running',
+          }),
+          stderr: '',
+        };
+      },
+    };
+    const registry = createDriverRegistry({ customDrivers: { 'mock-sat': mockDriver } });
+    const satSpec = {
+      schemaVersion: 1,
+      namespace: 'alpha',
+      containerPolicy: { allowedEngines: ['podman', 'nerdctl'] },
+      machines: [{ id: 'sat-host', driver: 'mock-sat', target: 'linux-1' }],
+      roles: [
+        {
+          id: 'bridge',
+          kind: 'bridge',
+          machine: 'sat-host',
+          network: 'host',
+          tokenContent: 'gw-test-token',
+          config: { schemaVersion: 1, machineId: 'linux-1', gateway: { endpoints: ['ws://127.0.0.1:8797/gw'], auth: { tokenFile: '/run/aperture-bridge-auth/gateway.token' } } },
+        },
+        {
+          id: 'chamber',
+          kind: 'chamber',
+          machine: 'sat-host',
+          network: 'host',
+          tokenContent: 'gw-test-token',
+          mounts: [{ source: '~/src', target: '/workspaces', readOnly: false }],
+          config: { schemaVersion: 1, machineId: 'linux-1', gateway: { endpoints: ['ws://127.0.0.1:8797/gw'], auth: { tokenFile: '/run/aperture-chamber-auth/gateway.token' } }, roots: [{ id: 'src', path: '/workspaces' }] },
+        },
+      ],
+    };
+
+    const dry = reconcileFleet({ spec: satSpec, registry, dryRun: true });
+    assert.equal(dry.roles.length, 2);
+    assert.equal(dry.roles[0].containerName, 'aperture-bridge-alpha');
+    assert.equal(dry.roles[0].hasTokenMount, true);
+    assert.equal(dry.roles[1].containerName, 'aperture-chamber-alpha');
+    assert.equal(dry.roles[1].mounts.length, 1);
+
+    const live = reconcileFleet({ spec: satSpec, registry });
+    assert.equal(live.roles[0].event, 'deployed');
+    assert.equal(live.roles[1].event, 'deployed');
+    assert.deepEqual(seenPayloads[0].allowedEngines, ['podman', 'nerdctl']);
+    assert.equal(seenPayloads[0].containerConfigDir, '/etc/aperture-bridge');
+    assert.equal(seenPayloads[0].containerTokenDir, '/run/aperture-bridge-auth');
+    assert.equal(seenPayloads[1].containerConfigDir, '/etc/aperture-chamber');
+    assert.equal(seenPayloads[1].mounts[0].target, '/workspaces');
+
+    assert.throws(() => deploySatelliteRole({
+      driver: mockDriver,
+      machineSpec: { id: 'sat-host', target: 'linux-1' },
+      roleSpec: { id: 'bad', kind: 'unknown-sat', config: {} },
+    }), /Unsupported Aperture satellite kind/u);
+    assert.throws(() => deploySatelliteRole({
+      driver: mockDriver,
+      machineSpec: { id: 'sat-host', target: 'linux-1' },
+      roleSpec: { id: 'bridge', kind: 'bridge' },
+    }), /requires an explicit "config" object/u);
   });
 
   test('Cloudflare Tunnel sidecar planning, secret hygiene, and repeat-safe OCI deployment', () => {

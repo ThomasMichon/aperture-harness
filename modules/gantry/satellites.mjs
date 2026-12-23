@@ -1,0 +1,492 @@
+import { createHash } from 'node:crypto';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { assertContainerName } from '../containers/manager.mjs';
+import { assertValidName } from '../gateway/protocol.mjs';
+
+// Declarative deployer for stateless/replaceable Aperture OCI satellites
+// (`bridge`, `chamber`, and future Phase 4 satellites such as `search`/`chronicle`)
+// executed over any Gantry machine driver (`local`, `ssh`, external CLI drivers).
+
+const SAFE_DEDUPE_RE = /^[A-Za-z0-9._:-]{1,128}$/u;
+const SAFE_NETWORK_RE = /^[a-zA-Z0-9._:-]{1,64}$/u;
+
+export const SATELLITE_SPECS = Object.freeze({
+  bridge: {
+    moduleDirs: ['gateway', 'vault', 'bridge'],
+    configDir: '/etc/aperture-bridge',
+    configFile: 'bridge.json',
+    tokenDir: '/run/aperture-bridge-auth',
+    tokenFile: 'gateway.token',
+    defaultNamePrefix: 'aperture-bridge',
+    imagePrefix: 'aperture-bridge',
+  },
+  chamber: {
+    moduleDirs: ['containers', 'gateway', 'vault', 'chamber'],
+    configDir: '/etc/aperture-chamber',
+    configFile: 'chamber.json',
+    tokenDir: '/run/aperture-chamber-auth',
+    tokenFile: 'gateway.token',
+    defaultNamePrefix: 'aperture-chamber',
+    imagePrefix: 'aperture-chamber',
+  },
+});
+
+export function defaultModulesRoot() {
+  return resolve(dirname(fileURLToPath(import.meta.url)), '..');
+}
+
+export function collectSatelliteBuildFiles(kind, modulesRoot = defaultModulesRoot()) {
+  const spec = SATELLITE_SPECS[kind];
+  if (!spec) {
+    throw new Error(`Unsupported Aperture satellite kind "${kind}" (supported: ${Object.keys(SATELLITE_SPECS).join(', ')})`);
+  }
+  const root = resolve(modulesRoot);
+  const stateContractPath = join(root, 'state-contract.mjs');
+  if (!existsSync(stateContractPath)) {
+    throw new Error(`Missing modules/state-contract.mjs under ${root}`);
+  }
+  const primaryDir = join(root, kind);
+  const containerfilePath = join(primaryDir, 'Containerfile');
+  if (!existsSync(containerfilePath)) {
+    throw new Error(`Missing Containerfile for satellite "${kind}": ${containerfilePath}`);
+  }
+
+  const files = {};
+  files['Containerfile'] = readFileSync(containerfilePath, 'utf8');
+  files['modules/state-contract.mjs'] = readFileSync(stateContractPath, 'utf8');
+  for (const modName of spec.moduleDirs) {
+    const modDir = join(root, modName);
+    if (!existsSync(modDir)) {
+      throw new Error(`Missing required module directory "${modName}" for satellite "${kind}": ${modDir}`);
+    }
+    for (const entry of readdirSync(modDir, { withFileTypes: true })) {
+      if (!entry.isFile() || !entry.name.endsWith('.mjs')) continue;
+      files[`modules/${modName}/${entry.name}`] = readFileSync(join(modDir, entry.name), 'utf8');
+    }
+  }
+  return files;
+}
+
+export function computeSatelliteConfigHash({
+  kind,
+  containerName,
+  namespace,
+  restart = 'unless-stopped',
+  network = null,
+  mounts = [],
+  configJson,
+  tokenHash = null,
+  files,
+}) {
+  const h = createHash('sha256');
+  h.update(JSON.stringify({ kind, containerName, namespace, restart, network, mounts, tokenHash }));
+  h.update('\0cfg\0');
+  h.update(configJson);
+  for (const rel of Object.keys(files).sort()) {
+    h.update('\0file\0');
+    h.update(rel);
+    h.update('\0');
+    h.update(files[rel]);
+  }
+  return h.digest('hex').slice(0, 16);
+}
+
+export const REMOTE_SATELLITE_RECONCILER_PY = String.raw`
+import json, os, shutil, subprocess, sys, time
+
+payload = json.loads(sys.stdin.read())
+kind = payload["kind"]
+container_name = payload["containerName"]
+namespace = payload["namespace"]
+role_id = payload["roleId"]
+config_hash = payload["configHash"]
+dedupe_key = payload.get("dedupeKey")
+
+def detect_engine(preferred, allowed):
+    valid = [e for e in (allowed or ["podman", "nerdctl", "docker"]) if e in ("podman", "nerdctl", "docker")]
+    if not valid:
+        raise RuntimeError("No supported OCI engines in allowedEngines policy")
+    if preferred and preferred != "auto":
+        if preferred not in valid:
+            raise RuntimeError(f"OCI engine '{preferred}' is disallowed by configuration policy (allowed: {', '.join(valid)})")
+        p = shutil.which(preferred)
+        if not p:
+            raise RuntimeError(f"Requested OCI engine not found: {preferred}")
+        return preferred, p
+    for cand in valid:
+        p = shutil.which(cand)
+        if p:
+            return cand, p
+    raise RuntimeError(f"No allowed OCI container engine found (allowed: {', '.join(valid)})")
+
+engine_name, engine_bin = detect_engine(payload.get("engine", "auto"), payload.get("allowedEngines"))
+
+def run_oci(args, timeout=300):
+    r = subprocess.run([engine_bin, *args], capture_output=True, text=True, timeout=timeout)
+    return r.returncode, (r.stdout or "").strip(), (r.stderr or "").strip()
+
+def run_oci_ok(args, timeout=300):
+    rc, out, err = run_oci(args, timeout=timeout)
+    if rc != 0:
+        raise RuntimeError(f"{engine_name} {args[0]} failed ({rc}): {err or out}")
+    return out
+
+def inspect_container(name):
+    rc, out, err = run_oci(["inspect", "--type", "container", "--format", "json", name], timeout=20)
+    if rc != 0:
+        combined = f"{err}\n{out}".lower()
+        if any(k in combined for k in ("no such", "not found", "unable to find")):
+            return None
+        raise RuntimeError(f"{engine_name} inspect failed ({rc}): {err or out}")
+    data = json.loads(out)
+    item = data[0] if isinstance(data, list) else data
+    if not isinstance(item, dict):
+        return None
+    labels = (item.get("Config") or {}).get("Labels") or {}
+    state = item.get("State") or {}
+    return {
+        "id": item.get("Id"),
+        "name": (item.get("Name") or name).lstrip("/"),
+        "image": (item.get("Config") or {}).get("Image"),
+        "imageId": item.get("Image"),
+        "running": bool(state.get("Running")),
+        "status": state.get("Status") or "unknown",
+        "managed": labels.get("aperture.managed") == "true",
+        "namespace": labels.get("aperture.namespace"),
+        "configHash": labels.get("aperture.configHash"),
+        "dedupeKey": labels.get("aperture.dedupeKey"),
+    }
+
+existing = inspect_container(container_name)
+if existing and not existing["managed"]:
+    raise RuntimeError(f"Refusing to manage non-Aperture container '{container_name}'")
+
+if existing and not payload.get("replace"):
+    same_hash = existing["configHash"] == config_hash
+    same_dedupe = dedupe_key and existing["dedupeKey"] == dedupe_key
+    if same_hash or same_dedupe:
+        if not existing["running"]:
+            run_oci_ok(["start", container_name], timeout=30)
+            existing = inspect_container(container_name)
+        print(json.dumps({
+            "event": "unchanged",
+            "engine": engine_name,
+            "kind": kind,
+            "containerName": container_name,
+            "containerId": existing["id"],
+            "imageId": existing["imageId"],
+            "configHash": existing["configHash"],
+            "dedupeKey": existing["dedupeKey"],
+            "status": existing["status"],
+        }))
+        sys.exit(0)
+
+base_dir = os.path.expanduser(f"~/.aperture/citadel/namespaces/{namespace}/roles/{role_id}")
+os.makedirs(base_dir, mode=0o700, exist_ok=True)
+ctx_dir = os.path.join(base_dir, "build-context")
+if os.path.exists(ctx_dir):
+    shutil.rmtree(ctx_dir)
+os.makedirs(ctx_dir, mode=0o700, exist_ok=True)
+
+for rel, content in payload["files"].items():
+    norm = os.path.normpath(rel)
+    if norm.startswith("..") or os.path.isabs(norm):
+        raise RuntimeError(f"Unsafe build file path: {rel}")
+    dst = os.path.join(ctx_dir, norm)
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    with open(dst, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(content)
+    os.chmod(dst, 0o644)
+
+# Dedicated per-revision read-only config directory keeps rollback intact!
+cfg_dir = os.path.join(base_dir, f"config-{config_hash}")
+os.makedirs(cfg_dir, mode=0o700, exist_ok=True)
+cfg_file = os.path.join(cfg_dir, payload["configFile"])
+cfg_tmp = f"{cfg_file}.tmp.{os.getpid()}"
+fd = os.open(cfg_tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+    fh.write(payload["configJson"])
+os.chmod(cfg_tmp, 0o600)
+os.replace(cfg_tmp, cfg_file)
+
+token_dir_host = None
+if payload.get("tokenContent") is not None:
+    token_dir_host = os.path.join(base_dir, f"auth-{config_hash}")
+    os.makedirs(token_dir_host, mode=0o700, exist_ok=True)
+    tok_file = os.path.join(token_dir_host, payload["tokenFile"])
+    tok_tmp = f"{tok_file}.tmp.{os.getpid()}"
+    tfd = os.open(tok_tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(tfd, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(payload["tokenContent"])
+    os.chmod(tok_tmp, 0o600)
+    os.replace(tok_tmp, tok_file)
+
+image_tag = f"{payload['imagePrefix']}:{config_hash}"
+run_oci_ok([
+    "build", "-t", image_tag,
+    "--label", "aperture.managed=true",
+    "--label", f"aperture.namespace={namespace}",
+    "--label", f"aperture.service={container_name}",
+    "--label", f"aperture.satellite={kind}",
+    "-f", os.path.join(ctx_dir, "Containerfile"),
+    ctx_dir,
+], timeout=300)
+image_id = run_oci_ok(["image", "inspect", "--format", "{{.Id}}", image_tag], timeout=20).splitlines()[0].strip()
+
+backup_name = f"{container_name}.prev-{int(time.time())}" if existing else None
+restart_policy = payload.get("restart", "unless-stopped")
+create_args = [
+    "create",
+    "--name", container_name,
+    "--restart", restart_policy,
+    "--read-only",
+    "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",
+    "--label", "aperture.managed=true",
+    "--label", f"aperture.namespace={namespace}",
+    "--label", f"aperture.service={container_name}",
+    "--label", f"aperture.satellite={kind}",
+    "--label", f"aperture.configHash={config_hash}",
+]
+if dedupe_key:
+    create_args += ["--label", f"aperture.dedupeKey={dedupe_key}"]
+if payload.get("network"):
+    create_args += ["--network", payload["network"]]
+if engine_name == "podman":
+    create_args += ["--userns=keep-id"]
+create_args += ["--user", f"{os.getuid()}:{os.getgid()}"]
+create_args += ["-v", f"{cfg_dir}:{payload['containerConfigDir']}:ro"]
+if token_dir_host:
+    create_args += ["-v", f"{token_dir_host}:{payload['containerTokenDir']}:ro"]
+for m in payload.get("mounts") or []:
+    src = os.path.expanduser(m["source"])
+    mode = "ro" if m.get("readOnly") else "rw"
+    create_args += ["-v", f"{src}:{m['target']}:{mode}"]
+create_args.append(image_id)
+if payload.get("args"):
+    create_args += payload["args"]
+
+stopped_existing = False
+renamed_existing = False
+created_id = None
+try:
+    if existing:
+        if existing["running"]:
+            run_oci_ok(["stop", "-t", "10", container_name], timeout=30)
+            stopped_existing = True
+        run_oci_ok(["rename", container_name, backup_name], timeout=20)
+        renamed_existing = True
+    created_id = run_oci_ok(create_args, timeout=60).splitlines()[0].strip()
+    run_oci_ok(["start", created_id], timeout=60)
+
+    # Verify the satellite stays up through initial startup and does not exit/crash-loop.
+    probe_sec = float(payload.get("readinessDelaySec", 2.0))
+    deadline = time.monotonic() + probe_sec
+    while time.monotonic() < deadline:
+        st = inspect_container(container_name)
+        if not st or not st["running"]:
+            _, logs_out, logs_err = run_oci(["logs", "--tail", "40", created_id], timeout=10)
+            raise RuntimeError(f"Satellite '{container_name}' exited during startup ({st['status'] if st else 'missing'}): {(logs_err or logs_out)[-600:]}")
+        time.sleep(0.25)
+    final_st = inspect_container(container_name)
+    if not final_st or not final_st["running"]:
+        _, logs_out, logs_err = run_oci(["logs", "--tail", "40", created_id], timeout=10)
+        raise RuntimeError(f"Satellite '{container_name}' not running after readiness check: {(logs_err or logs_out)[-600:]}")
+except Exception:
+    if created_id:
+        run_oci(["rm", "-f", created_id], timeout=20)
+    shutil.rmtree(cfg_dir, ignore_errors=True)
+    if token_dir_host:
+        shutil.rmtree(token_dir_host, ignore_errors=True)
+    if existing:
+        restored = not renamed_existing
+        if renamed_existing:
+            rc, _, _ = run_oci(["rename", backup_name, container_name], timeout=20)
+            restored = (rc == 0)
+        if stopped_existing and restored:
+            run_oci(["start", container_name], timeout=30)
+    raise
+
+if backup_name:
+    run_oci(["rm", "-f", backup_name], timeout=30)
+
+# Prune superseded per-revision config/auth directories now that the new revision is healthy.
+for entry in os.listdir(base_dir):
+    full = os.path.join(base_dir, entry)
+    if entry.startswith("config-") and os.path.abspath(full) != os.path.abspath(cfg_dir):
+        shutil.rmtree(full, ignore_errors=True)
+    elif entry.startswith("auth-") and (not token_dir_host or os.path.abspath(full) != os.path.abspath(token_dir_host)):
+        shutil.rmtree(full, ignore_errors=True)
+
+keep = max(1, int(payload.get("keepImagesPerService", 2)))
+removed_images = []
+rc, img_raw, _ = run_oci([
+    "images", "--filter", "label=aperture.managed=true",
+    "--filter", f"label=aperture.service={container_name}",
+    "--format", "{{.ID}}",
+], timeout=20)
+if rc == 0 and img_raw:
+    seen = []
+    for line in img_raw.splitlines():
+        iid = line.strip()
+        if iid and iid not in seen:
+            seen.append(iid)
+    for iid in seen[keep:]:
+        if iid == image_id or image_id.startswith(f"sha256:{iid}"):
+            continue
+        r_rm, _, _ = run_oci(["rmi", iid], timeout=30)
+        if r_rm == 0:
+            removed_images.append(iid)
+
+print(json.dumps({
+    "event": "redeployed" if existing else "deployed",
+    "engine": engine_name,
+    "kind": kind,
+    "containerName": container_name,
+    "containerId": created_id,
+    "imageTag": image_tag,
+    "imageId": image_id,
+    "configHash": config_hash,
+    "dedupeKey": dedupe_key,
+    "status": final_st["status"],
+    "removedImages": removed_images,
+}))
+`;
+
+/**
+ * Declaratively builds, cuts over, verifies startup, and prunes a stateless
+ * Aperture OCI satellite (`bridge`, `chamber`, ...) on any machine reached through
+ * a Gantry machine driver.
+ */
+export function deploySatelliteRole({
+  driver,
+  machineSpec,
+  roleSpec,
+  namespace = 'default',
+  modulesRoot = defaultModulesRoot(),
+  dryRun = false,
+}) {
+  const kind = String(roleSpec?.kind || '');
+  const spec = SATELLITE_SPECS[kind];
+  if (!spec) {
+    throw new Error(`Unsupported Aperture satellite kind "${kind}" (supported: ${Object.keys(SATELLITE_SPECS).join(', ')})`);
+  }
+  const ns = assertValidName(roleSpec.namespace || namespace || 'default', 'namespace');
+  const roleId = assertValidName(roleSpec.id || kind, 'role.id');
+  const defaultName = ns === 'default' ? spec.defaultNamePrefix : `${spec.defaultNamePrefix}-${ns}`;
+  const containerName = assertContainerName(roleSpec.containerName || defaultName);
+  const restart = roleSpec.restart || 'unless-stopped';
+  const network = roleSpec.network ? String(roleSpec.network) : null;
+  if (network && !SAFE_NETWORK_RE.test(network)) {
+    throw new Error(`Invalid satellite container network: "${network}"`);
+  }
+  const dedupeKey = roleSpec.dedupeKey ?? null;
+  if (dedupeKey !== null && !SAFE_DEDUPE_RE.test(String(dedupeKey))) {
+    throw new Error(`Invalid dedupeKey: "${dedupeKey}"`);
+  }
+  if (!roleSpec.config || typeof roleSpec.config !== 'object') {
+    throw new Error(`Satellite role "${roleId}" (${kind}) requires an explicit "config" object`);
+  }
+
+  const mounts = [];
+  for (const m of roleSpec.mounts || []) {
+    if (!m || typeof m.source !== 'string' || !m.source.trim() || typeof m.target !== 'string' || !m.target.startsWith('/')) {
+      throw new Error(`Satellite role "${roleId}" mount requires non-empty "source" and absolute container "target"`);
+    }
+    mounts.push({ source: m.source, target: m.target, readOnly: m.readOnly === true });
+  }
+
+  let tokenContent = null;
+  if (typeof roleSpec.tokenFile === 'string' && roleSpec.tokenFile.trim()) {
+    const tf = resolve(roleSpec.tokenFile);
+    if (!existsSync(tf)) throw new Error(`Satellite tokenFile not found: ${tf}`);
+    tokenContent = `${readFileSync(tf, 'utf8').trim()}\n`;
+  } else if (typeof roleSpec.tokenContent === 'string' && roleSpec.tokenContent.trim()) {
+    tokenContent = `${roleSpec.tokenContent.trim()}\n`;
+  }
+  const tokenHash = tokenContent ? createHash('sha256').update(tokenContent).digest('hex').slice(0, 16) : null;
+
+  const files = collectSatelliteBuildFiles(kind, modulesRoot);
+  const configJson = `${JSON.stringify(roleSpec.config, null, 2)}\n`;
+  const configHash = computeSatelliteConfigHash({
+    kind,
+    containerName,
+    namespace: ns,
+    restart,
+    network,
+    mounts,
+    configJson,
+    tokenHash,
+    files,
+  });
+
+  if (dryRun) {
+    return {
+      event: 'dry-run',
+      kind,
+      namespace: ns,
+      roleId,
+      machineId: machineSpec.id,
+      driver: driver.id,
+      containerName,
+      network,
+      mounts,
+      hasTokenMount: Boolean(tokenContent),
+      configHash,
+      dedupeKey,
+      fileCount: Object.keys(files).length,
+    };
+  }
+
+  const ensured = driver.ensure(machineSpec);
+  const payload = {
+    kind,
+    namespace: ns,
+    roleId,
+    containerName,
+    restart,
+    network,
+    mounts,
+    engine: roleSpec.engine || 'auto',
+    allowedEngines: Array.isArray(roleSpec.allowedEngines) ? roleSpec.allowedEngines : ['podman', 'nerdctl', 'docker'],
+    configHash,
+    dedupeKey,
+    replace: Boolean(roleSpec.replace),
+    keepImagesPerService: roleSpec.keepImagesPerService ?? 2,
+    readinessDelaySec: roleSpec.readinessDelaySec ?? 2.0,
+    imagePrefix: spec.imagePrefix,
+    containerConfigDir: spec.configDir,
+    configFile: spec.configFile,
+    containerTokenDir: spec.tokenDir,
+    tokenFile: spec.tokenFile,
+    configJson,
+    tokenContent,
+    args: Array.isArray(roleSpec.args) ? roleSpec.args.map(String) : null,
+    files,
+  };
+
+  const execRes = driver.exec(machineSpec, {
+    pythonScript: REMOTE_SATELLITE_RECONCILER_PY,
+    stdinText: JSON.stringify(payload),
+    timeoutMs: 360_000,
+  });
+  if (execRes.status !== 0) {
+    throw new Error(`Satellite "${kind}" deployment failed on "${machineSpec.id}" (exit ${execRes.status}): ${execRes.stderr || execRes.stdout}`);
+  }
+  let deployed;
+  try {
+    const lines = execRes.stdout.split(/\r?\n/u).filter(Boolean);
+    deployed = JSON.parse(lines[lines.length - 1]);
+  } catch (err) {
+    throw new Error(`Malformed satellite deploy output from "${machineSpec.id}": ${err.message} | raw: ${execRes.stdout.slice(0, 400)}`);
+  }
+
+  return {
+    ...deployed,
+    roleId,
+    machineId: machineSpec.id,
+    driver: driver.id,
+    machineEnsureEvent: ensured?.event || 'ready',
+  };
+}
