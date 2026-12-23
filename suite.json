@@ -11,12 +11,12 @@
   "manifestDir": "manifest",
   "release": {
     "version": "0.4.0",
-    "promotedAt": "2026-12-23T08:24:32.254Z"
+    "promotedAt": "2026-12-23T10:56:02.554Z"
   },
   "budgets": {
     "maxFileCount": 500,
-    "totalBytes": 949698,
-    "fileCount": 47
+    "totalBytes": 1158699,
+    "fileCount": 59
   },
   "resources": {
     "stateDirs": [
@@ -69,6 +69,16 @@
         "id": "chamber",
         "name": "aperture-chamber",
         "description": "Stateless Chamber containerized workspace satellite"
+      },
+      {
+        "id": "search",
+        "name": "aperture-search",
+        "description": "Stateless Search hybrid lexical/semantic OCI satellite"
+      },
+      {
+        "id": "chronicle",
+        "name": "aperture-chronicle",
+        "description": "Stateless Chronicle session digest, ramp-up, and quota OCI satellite"
       }
     ]
   },
@@ -125,6 +135,24 @@
       "entrypoint": "modules/chamber/cli.mjs",
       "commands": [
         "chamber"
+      ]
+    },
+    {
+      "id": "search",
+      "kind": "command",
+      "runtime": "node",
+      "entrypoint": "modules/search/cli.mjs",
+      "commands": [
+        "search"
+      ]
+    },
+    {
+      "id": "chronicle",
+      "kind": "command",
+      "runtime": "node",
+      "entrypoint": "modules/chronicle/cli.mjs",
+      "commands": [
+        "chronicle"
       ]
     },
     {
