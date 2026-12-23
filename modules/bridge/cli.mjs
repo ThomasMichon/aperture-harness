@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { openStdioCommandCarrier } from '../gateway/carriers.mjs';
@@ -236,12 +236,44 @@ export async function main(argv = process.argv.slice(2)) {
           },
         });
         await satellite.start();
+        const readyReceiptPath = '/tmp/aperture-satellite-ready.json';
+        let lastAnnouncedRegId = null;
+        let lastReceiptMs = 0;
+        const syncRegistrationReceipt = () => {
+          const rid = satellite.registrationId;
+          if (satellite.registered && !satellite.draining && rid) {
+            const nowMs = Date.now();
+            if (rid !== lastAnnouncedRegId || nowMs - lastReceiptMs >= 1000) {
+              const receipt = {
+                event: 'bridge-satellite-registered',
+                machineId: cfg.machineId,
+                generation: satellite.generation,
+                registrationId: rid,
+                pid: process.pid,
+                observedAtMs: nowMs,
+              };
+              try { writeFileSync(readyReceiptPath, `${JSON.stringify(receipt)}\n`, { mode: 0o600 }); } catch {}
+              lastReceiptMs = nowMs;
+              if (rid !== lastAnnouncedRegId) {
+                lastAnnouncedRegId = rid;
+                console.log(JSON.stringify(receipt));
+              }
+            }
+          } else {
+            lastAnnouncedRegId = null;
+            try { rmSync(readyReceiptPath, { force: true }); } catch {}
+          }
+        };
+        syncRegistrationReceipt();
+        const regPoll = setInterval(syncRegistrationReceipt, 250);
+        regPoll.unref?.();
         console.log(JSON.stringify({
           event: 'bridge-satellite-ready',
           machineId: cfg.machineId,
           generation: satellite.generation,
           containerId: containerId || cfg.containerId || null,
           backends: satellite.registry.list().map(b => b.name),
+          registered: satellite.registered,
           stateless: true,
         }));
 
@@ -253,6 +285,8 @@ export async function main(argv = process.argv.slice(2)) {
             if (done) return;
             done = true;
             clearInterval(keepalive);
+            clearInterval(regPoll);
+            try { rmSync(readyReceiptPath, { force: true }); } catch {}
             stopWatch();
             console.log(JSON.stringify({ event: 'bridge-satellite-draining', machineId: cfg.machineId, generation: satellite.generation, reason }));
             await satellite.drain({ graceMs: cfg.drainGraceMs });

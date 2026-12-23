@@ -2,10 +2,11 @@ import { spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, posix as posixPath, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { assertContainerName, buildCleanEnv } from '../containers/manager.mjs';
 import { assertValidName } from '../gateway/protocol.mjs';
+import { deploySatelliteRole, SATELLITE_SPECS } from './satellites.mjs';
 
 // Citadel Core: Kubernetes-esque Multi-Machine + Container Fleet Manager & Auto-Deployer.
 // - Pluggable machine drivers (`local`, `ssh`, `azure-bastion`, and external CLI drivers such as CDE).
@@ -32,8 +33,13 @@ export function collectGatewayBuildFiles(gatewaySourceDir = defaultGatewaySource
   if (!existsSync(join(srcDir, 'Containerfile')) || !existsSync(join(srcDir, 'cli.mjs'))) {
     throw new Error(`Invalid Gateway source directory (expected Containerfile and cli.mjs): ${srcDir}`);
   }
+  const stateContractPath = join(srcDir, '..', 'state-contract.mjs');
+  if (!existsSync(stateContractPath)) {
+    throw new Error(`Missing modules/state-contract.mjs alongside Gateway source directory: ${stateContractPath}`);
+  }
   const files = {};
   files['Containerfile'] = readFileSync(join(srcDir, 'Containerfile'), 'utf8');
+  files['modules/state-contract.mjs'] = readFileSync(stateContractPath, 'utf8');
   for (const entry of readdirSync(srcDir, { withFileTypes: true })) {
     if (!entry.isFile()) continue;
     if (entry.name.endsWith('.mjs')) {
@@ -76,7 +82,9 @@ port = int(payload["port"])
 gw_path = payload.get("path", "/gw")
 
 def detect_engine(preferred, allowed):
-    valid = [e for e in (allowed or ["podman", "nerdctl", "docker"]) if e in ("podman", "nerdctl", "docker")]
+    if allowed is None:
+        allowed = ["podman", "nerdctl", "docker"]
+    valid = [e for e in allowed if e in ("podman", "nerdctl", "docker")]
     if not valid:
         raise RuntimeError("No supported OCI engines in allowedEngines policy")
     if preferred and preferred != "auto":
@@ -242,8 +250,13 @@ create_args += ["--user", f"{os.getuid()}:{os.getgid()}"]
 create_args += [
     "-p", f"{bind_host}:{port}:{port}",
     "-v", f"{cfg_path}:/etc/aperture-gateway/gateway-hub.json:ro",
-    image_id,
 ]
+if payload.get("stateMount"):
+    state_dir = os.path.join(role_dir, "state")
+    os.makedirs(state_dir, mode=0o700, exist_ok=True)
+    os.makedirs(os.path.join(state_dir, "backups"), mode=0o700, exist_ok=True)
+    create_args += ["-v", f"{state_dir}:/var/lib/aperture-gateway:rw"]
+create_args += [image_id]
 
 stopped_existing = False
 renamed_existing = False
@@ -699,11 +712,25 @@ export function loadExternalDriverConfig(configPath = null, { switchframeConfigP
   return { ...fromSuites, ...localDrivers };
 }
 
+const GATEWAY_STATE_MOUNT_DIR = '/var/lib/aperture-gateway';
+
+function assertGatewayStateContainerPath(rawPath, label) {
+  if (typeof rawPath !== 'string' || !rawPath.trim().startsWith('/')) {
+    throw new Error(`Gateway ${label} must be an absolute container path under ${GATEWAY_STATE_MOUNT_DIR} (got "${String(rawPath)}")`);
+  }
+  const normalized = posixPath.resolve(rawPath.trim());
+  if (normalized !== GATEWAY_STATE_MOUNT_DIR && !normalized.startsWith(`${GATEWAY_STATE_MOUNT_DIR}/`)) {
+    throw new Error(`Gateway ${label} ("${rawPath}") must reside inside persistent mount ${GATEWAY_STATE_MOUNT_DIR}`);
+  }
+  return normalized;
+}
+
 export function buildDefaultGatewayHubConfig({
   port = 8797,
   path = '/gw',
   heartbeatTimeoutMs = 90_000,
   auth = null,
+  state = null,
 } = {}) {
   const resolvedAuth = auth || {
     scheme: 'static-tokens',
@@ -714,13 +741,31 @@ export function buildDefaultGatewayHubConfig({
       },
     },
   };
-  return {
+  const cfg = {
     host: '0.0.0.0',
     port: Number(port),
     path,
     heartbeatTimeoutMs,
     auth: resolvedAuth,
   };
+  if (state === true) {
+    cfg.state = {
+      path: `${GATEWAY_STATE_MOUNT_DIR}/state.json`,
+      backupDir: `${GATEWAY_STATE_MOUNT_DIR}/backups`,
+      autoMigrate: true,
+    };
+  } else if (state && typeof state === 'object') {
+    const statePath = assertGatewayStateContainerPath(state.path || `${GATEWAY_STATE_MOUNT_DIR}/state.json`, 'state.path');
+    const backupDir = assertGatewayStateContainerPath(state.backupDir || `${GATEWAY_STATE_MOUNT_DIR}/backups`, 'state.backupDir');
+    cfg.state = {
+      path: statePath,
+      backupDir,
+      autoMigrate: state.autoMigrate !== false,
+      ...(state.policy ? { policy: state.policy } : {}),
+      ...(state.machineId ? { machineId: state.machineId } : {}),
+    };
+  }
+  return cfg;
 }
 
 // Primary role deployer: declaratively builds, cuts over, verifies `/healthz`, and prunes
@@ -756,18 +801,21 @@ export function deployGatewayRole({
   }
 
   const files = collectGatewayBuildFiles(gatewaySourceDir);
+  const stateOpt = roleSpec.state === undefined ? true : roleSpec.state;
+  const stateMount = Boolean(stateOpt);
   const hubConfig = buildDefaultGatewayHubConfig({
     port,
     path: gwPath,
     heartbeatTimeoutMs: roleSpec.heartbeatTimeoutMs ?? 90_000,
     auth: roleSpec.auth,
+    state: stateOpt || null,
   });
   const hubConfigJson = `${JSON.stringify(hubConfig, null, 2)}\n`;
   const configHash = computeGatewayRoleConfigHash({
     containerName,
     port,
     path: gwPath,
-    restart: `${restart}:${bindHost}:${ns}`,
+    restart: `${restart}:${bindHost}:${ns}:${stateMount ? 'state' : 'nostate'}`,
     hubConfigJson,
     files,
   });
@@ -783,6 +831,7 @@ export function deployGatewayRole({
       port,
       bindHost,
       path: gwPath,
+      stateMount,
       configHash,
       dedupeKey,
       fileCount: Object.keys(files).length,
@@ -800,6 +849,7 @@ export function deployGatewayRole({
     bindHost,
     path: gwPath,
     restart,
+    stateMount,
     engine: roleSpec.engine || 'auto',
     allowedEngines: Array.isArray(roleSpec.allowedEngines) ? roleSpec.allowedEngines : ['podman', 'nerdctl', 'docker'],
     configHash,
@@ -871,10 +921,10 @@ export function reconcileFleet({
   for (const role of roles) {
     const entry = machineMap.get(role.machine);
     if (!entry) throw new Error(`Role "${role.id}" references unknown machine "${role.machine}"`);
+    const mergedRole = (!role.allowedEngines && spec.containerPolicy?.allowedEngines)
+      ? { ...role, allowedEngines: spec.containerPolicy.allowedEngines }
+      : role;
     if (role.kind === 'gateway') {
-      const mergedRole = (!role.allowedEngines && spec.containerPolicy?.allowedEngines)
-        ? { ...role, allowedEngines: spec.containerPolicy.allowedEngines }
-        : role;
       roleResults.push(deployGatewayRole({
         driver: entry.driver,
         machineSpec: entry.spec,
@@ -883,8 +933,18 @@ export function reconcileFleet({
         gatewaySourceDir,
         dryRun,
       }));
+    } else if (SATELLITE_SPECS[role.kind]) {
+      roleResults.push(deploySatelliteRole({
+        driver: entry.driver,
+        machineSpec: entry.spec,
+        roleSpec: mergedRole,
+        namespace: spec.namespace || 'default',
+        modulesRoot: resolve(gatewaySourceDir, '..'),
+        dryRun,
+      }));
     } else {
-      throw new Error(`Unsupported Citadel role kind "${role.kind}" (supported: gateway)`);
+      const supported = ['gateway', ...Object.keys(SATELLITE_SPECS)].join(', ');
+      throw new Error(`Unsupported Gantry role kind "${role.kind}" (supported: ${supported})`);
     }
   }
 
