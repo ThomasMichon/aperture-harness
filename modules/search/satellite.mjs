@@ -131,7 +131,9 @@ export function createSearchSatellite({
   let refreshTimer = null;
   let lastSeenRegId = null;
   let lastGatewayRefreshMs = 0;
+  let lastGatewayAttemptMs = 0;
   let lastGatewayError = null;
+  let lastCappedCollections = [];
   const gatewayRefreshIntervalMs = Number.isInteger(index.gatewayRefreshIntervalMs) && index.gatewayRefreshIntervalMs >= 1000
     ? index.gatewayRefreshIntervalMs
     : 60_000;
@@ -245,9 +247,9 @@ export function createSearchSatellite({
       return { items: all, truncated, shifted };
     };
     const first = await readOnce();
-    if (!first.shifted) return { items: first.items, truncated: first.truncated };
+    if (!first.shifted) return { items: first.items, capped: first.truncated, shifted: false };
     const retry = await readOnce();
-    return { items: retry.items, truncated: retry.truncated || retry.shifted };
+    return { items: retry.items, capped: retry.truncated, shifted: retry.shifted };
   }
 
   async function reindexAll({ corpusIds = null, includeGateway = includeGatewayState, throwOnGatewayError = false } = {}) {
@@ -259,6 +261,7 @@ export function createSearchSatellite({
         results.push(await engine.indexDirectoryCorpus(spec));
       }
       if (includeGateway && (!filter || filter.has(RESERVED_GATEWAY_CORPUS_ID))) {
+        lastGatewayAttemptMs = Date.now();
         try {
           const [assetsP, tasksP, sessionsP, handoffsP] = await Promise.all([
             listAllPaginated(f => gwState.listAssets(f), 'assets', 'assetId'),
@@ -266,25 +269,32 @@ export function createSearchSatellite({
             listAllPaginated(f => gwState.listSessions(f), 'sessions', 'sessionId'),
             listAllPaginated(f => gwState.listHandoffs(f), 'handoffs', 'handoffId'),
           ]);
-          const truncatedCollections = [];
-          if (assetsP.truncated) truncatedCollections.push('assets');
-          if (tasksP.truncated) truncatedCollections.push('tasks');
-          if (sessionsP.truncated) truncatedCollections.push('sessions');
-          if (handoffsP.truncated) truncatedCollections.push('handoffs');
-          if (truncatedCollections.length > 0) {
+          const shiftedCollections = [];
+          if (assetsP.shifted) shiftedCollections.push('assets');
+          if (tasksP.shifted) shiftedCollections.push('tasks');
+          if (sessionsP.shifted) shiftedCollections.push('sessions');
+          if (handoffsP.shifted) shiftedCollections.push('handoffs');
+          if (shiftedCollections.length > 0) {
             throw new SearchError(
-              'gateway-truncated',
-              `Gateway central state exceeded pagination cap (${truncatedCollections.join(', ')}); retaining previous snapshot`,
+              'gateway-inconsistent',
+              `Gateway central state shifted during multi-page scan (${shiftedCollections.join(', ')}); retaining previous snapshot`,
             );
           }
+          const cappedCollections = [];
+          if (assetsP.capped) cappedCollections.push('assets');
+          if (tasksP.capped) cappedCollections.push('tasks');
+          if (sessionsP.capped) cappedCollections.push('sessions');
+          if (handoffsP.capped) cappedCollections.push('handoffs');
           const gwStats = await engine.indexGatewayState({
             assets: assetsP.items,
             tasks: tasksP.items,
             sessions: sessionsP.items,
             handoffs: handoffsP.items,
           }, { skipEmbeddings: skipGatewayEmbeddings });
+          if (cappedCollections.length > 0) gwStats.cappedCollections = cappedCollections;
           lastGatewayRefreshMs = Date.now();
           lastGatewayError = null;
+          lastCappedCollections = cappedCollections;
           results.push(gwStats);
         } catch (err) {
           lastGatewayError = err?.message || String(err);
@@ -329,10 +339,11 @@ export function createSearchSatellite({
     }
     const now = Date.now();
     const reconnected = rid !== lastSeenRegId;
-    const stale = lastGatewayRefreshMs === 0 || (now - lastGatewayRefreshMs) >= gatewayRefreshIntervalMs;
-    if ((reconnected || stale) && !indexingPromise) {
+    // Pace repeated attempts using lastGatewayAttemptMs so persistent failures do not hammer Gateway every 2s.
+    const due = lastGatewayAttemptMs === 0 || (now - lastGatewayAttemptMs) >= gatewayRefreshIntervalMs;
+    if ((reconnected || due) && !indexingPromise) {
       lastSeenRegId = rid;
-      reindexAll({ corpusIds: ['gateway-state'], includeGateway: true }).catch(() => {});
+      reindexAll({ corpusIds: [RESERVED_GATEWAY_CORPUS_ID], includeGateway: true }).catch(() => {});
     }
   }
 
@@ -357,6 +368,7 @@ export function createSearchSatellite({
           registered: isCurrentlyRegistered(),
           registrationId: isCurrentlyRegistered() ? registration.registrationId : null,
           ...(allowedGw && lastGatewayError ? { gatewayRefreshError: lastGatewayError } : {}),
+          ...(allowedGw && lastCappedCollections.length > 0 ? { gatewayCappedCollections: lastCappedCollections } : {}),
           ...st,
         };
       }
@@ -541,10 +553,14 @@ export function createSearchSatellite({
         }
       }
       if (includeGatewayState && connector.connected) {
+        // Replacement generations (>1) require a healthy initial Gateway state warm-up so Gantry
+        // keeps the previous generation serving; cold starts (gen 1) may serve ready local corpora
+        // while reporting and retrying Gateway state refresh.
+        const requireInitialGw = generation > 1 || corpora.length === 0;
         await reindexAll({
           corpusIds: [RESERVED_GATEWAY_CORPUS_ID],
           includeGateway: true,
-          throwOnGatewayError: true,
+          throwOnGatewayError: requireInitialGw,
         });
       }
     }

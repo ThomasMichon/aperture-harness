@@ -13,7 +13,7 @@ const SECRET_PATTERNS = [
   /-----BEGIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----[\s\S]*?-----END [^-]+-----/gu,
   /(["']?Authorization["']?\s*:\s*["']?(?:Bearer|Basic|Token)\s+)[^\s"',;\\}]+/giu,
   /(["']?Cookie["']?\s*:\s*["']?)[^\r\n"'}]+/giu,
-  /\b(Bearer\s+)[A-Za-z0-9._~+/-]{16,}=*/gu,
+  /\b(Bearer\s+)[A-Za-z0-9._~+/-]{16,}=*/giu,
   /\b(gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{12,})\b/gu,
 ];
 
@@ -328,26 +328,27 @@ export function collateSessionDigest({
     throw new ChronicleError('not-found', `Session "${safeId}" not found in Gateway state or mounted session roots`);
   }
 
+  const redactOpt = val => (val === undefined || val === null ? null : maybeRedact(val, redactSecrets));
   const nowMs = parseTimeMs(nowIso());
   const relatedTasks = tasks.filter(t => taskMatchesSession(t, safeId)).map(t => ({
-    taskId: t.taskId,
+    taskId: maybeRedact(t.taskId, redactSecrets),
     title: clipText(maybeRedact(t.title || t.taskId, redactSecrets), 200),
     status: t.status,
     updatedAt: normalizeTimestamp(t.updatedAt || t.createdAt),
   }));
 
   const relatedHandoffs = handoffs.filter(h => handoffMatchesSession(h, safeId)).map(h => ({
-    handoffId: h.handoffId,
+    handoffId: maybeRedact(h.handoffId, redactSecrets),
     status: h.status,
-    sourceSessionId: h.sourceSessionId || h.fromSessionId || null,
-    claimedBySessionId: h.claimedBy?.sessionId || h.toSessionId || null,
+    sourceSessionId: redactOpt(h.sourceSessionId || h.fromSessionId || null),
+    claimedBySessionId: redactOpt(h.claimedBy?.sessionId || h.toSessionId || null),
     summary: handoffDisplaySummary(h, redactSecrets),
     updatedAt: normalizeTimestamp(h.updatedAt || h.createdAt),
   }));
 
   const relatedAssets = assets.filter(a => assetMatchesSession(a, safeId, session)).map(a => ({
-    assetId: a.assetId,
-    machineId: a.machineId,
+    assetId: maybeRedact(a.assetId, redactSecrets),
+    machineId: maybeRedact(a.machineId || '', redactSecrets),
     kind: a.kind || 'worktree',
     path: maybeRedact(a.path || '', redactSecrets),
     repo: a.repo ? maybeRedact(a.repo, redactSecrets) : null,
@@ -361,26 +362,27 @@ export function collateSessionDigest({
     summary: clipText(maybeRedact(ev.summary || '', redactSecrets), 300),
   }));
 
+  const displaySessionId = maybeRedact(safeId, redactSecrets);
   const digest = {
     schemaVersion: CHRONICLE_SCHEMA_VERSION,
     generatedAt: nowIso(),
     stateless: true,
-    sessionId: safeId,
+    sessionId: displaySessionId,
     session: session
       ? {
-        sessionId: session.sessionId,
-        machineId: session.machineId || null,
+        sessionId: maybeRedact(session.sessionId, redactSecrets),
+        machineId: redactOpt(session.machineId || null),
         status: session.status || 'unknown',
         provider: (session.provider || session.backend)
           ? clipText(maybeRedact(session.provider || session.backend, redactSecrets), 80)
           : null,
-        worktreeAssetId: session.worktreeAssetId || null,
+        worktreeAssetId: redactOpt(session.worktreeAssetId || null),
         title: clipText(maybeRedact(session.title || '', redactSecrets), 240),
         activity: clipText(maybeRedact(session.activity || '', redactSecrets), 300),
         createdAt: normalizeTimestamp(session.createdAt),
         updatedAt: normalizeTimestamp(session.updatedAt),
       }
-      : { sessionId: safeId, status: 'local-only' },
+      : { sessionId: displaySessionId, status: 'local-only' },
     counts: {
       tasks: relatedTasks.length,
       openTasks: relatedTasks.filter(t => OPEN_TASK_STATUSES.has(t.status)).length,
@@ -428,11 +430,12 @@ export function buildRampUpBriefing({
     .filter(a => (!machineId || a.machineId === machineId)
       && (!sessionId || assetMatchesSession(a, sessionId, primarySession)));
 
+  const redactOpt = val => (val === undefined || val === null ? null : maybeRedact(val, redactSecrets));
   const openTasks = tasks
     .filter(t => OPEN_TASK_STATUSES.has(t.status) || !['completed', 'cancelled', 'failed'].includes(t.status))
     .slice(0, 15)
     .map(t => ({
-      taskId: t.taskId,
+      taskId: maybeRedact(t.taskId, redactSecrets),
       status: t.status,
       title: clipText(maybeRedact(t.title || t.taskId, redactSecrets), 180),
     }));
@@ -440,7 +443,7 @@ export function buildRampUpBriefing({
     .filter(h => (h.status === 'pending' || h.status === 'claimed') && (!h.expiresAt || parseTimeMs(h.expiresAt) > nowMs))
     .slice(0, 10)
     .map(h => ({
-      handoffId: h.handoffId,
+      handoffId: maybeRedact(h.handoffId, redactSecrets),
       status: h.status,
       summary: handoffDisplaySummary(h, redactSecrets),
       nextSteps: clipText(maybeRedact(h.payload?.nextSteps || '', redactSecrets), 240),
@@ -450,11 +453,11 @@ export function buildRampUpBriefing({
     .filter(a => isLiveLease(a.lease, nowMs))
     .slice(0, 15)
     .map(a => ({
-      assetId: a.assetId,
-      machineId: a.machineId,
+      assetId: maybeRedact(a.assetId, redactSecrets),
+      machineId: maybeRedact(a.machineId || '', redactSecrets),
       path: maybeRedact(a.path || '', redactSecrets),
-      holder: a.lease?.holder || null,
-      sessionId: a.lease?.sessionId || null,
+      holder: redactOpt(a.lease?.holder || null),
+      sessionId: redactOpt(a.lease?.sessionId || null),
       expiresAt: normalizeTimestamp(a.lease?.expiresAt),
     }));
 
@@ -478,15 +481,15 @@ export function buildRampUpBriefing({
   const briefing = {
     schemaVersion: CHRONICLE_SCHEMA_VERSION,
     generatedAt: nowIso(),
-    scope: { sessionId: sessionId || null, machineId: machineId || null },
+    scope: { sessionId: redactOpt(sessionId), machineId: redactOpt(machineId) },
     goal: primarySession?.title ? clipText(maybeRedact(primarySession.title, redactSecrets), 240) : null,
     currentActivity: primarySession?.activity ? clipText(maybeRedact(primarySession.activity, redactSecrets), 240) : null,
     activeSessions: sessions
       .filter(s => s.status !== 'closed')
       .slice(0, 10)
       .map(s => ({
-        sessionId: s.sessionId,
-        machineId: s.machineId || null,
+        sessionId: maybeRedact(s.sessionId, redactSecrets),
+        machineId: redactOpt(s.machineId || null),
         status: s.status,
         title: clipText(maybeRedact(s.title || '', redactSecrets), 160),
       })),
@@ -531,8 +534,8 @@ export function prepareActivityLog({
     .sort((a, b) => parseTimeMs(b.updatedAt || b.createdAt) - parseTimeMs(a.updatedAt || a.createdAt))
     .slice(0, cap)
     .map(s => ({
-      sessionId: s.sessionId,
-      machineId: s.machineId || null,
+      sessionId: maybeRedact(s.sessionId, redactSecrets),
+      machineId: s.machineId ? maybeRedact(s.machineId, redactSecrets) : null,
       status: s.status,
       title: clipText(maybeRedact(s.title || '', redactSecrets), 200),
       updatedAt: normalizeTimestamp(s.updatedAt || s.createdAt),
@@ -543,7 +546,7 @@ export function prepareActivityLog({
     .sort((a, b) => parseTimeMs(b.updatedAt || b.createdAt) - parseTimeMs(a.updatedAt || a.createdAt))
     .slice(0, cap)
     .map(t => ({
-      taskId: t.taskId,
+      taskId: maybeRedact(t.taskId, redactSecrets),
       status: t.status,
       title: clipText(maybeRedact(t.title || t.taskId, redactSecrets), 200),
       updatedAt: normalizeTimestamp(t.updatedAt || t.createdAt),
@@ -601,16 +604,21 @@ function readBoundedQuotaFile(filePath, maxBytes = MAX_QUOTA_PAYLOAD_BYTES) {
     return { ok: false, reason: err?.code === 'ENOENT' ? 'quota-file-not-found' : 'quota-file-unreadable' };
   }
   try {
-    const st = fstatSync(fd);
-    if (!st.isFile()) return { ok: false, reason: 'quota-file-not-regular' };
-    if (st.size > maxBytes) return { ok: false, reason: 'quota-file-too-large' };
-    const cap = maxBytes + 1;
-    const buf = Buffer.allocUnsafe(Math.min(st.size + 1, cap));
+    let buf;
     let total = 0;
-    while (total < buf.length) {
-      const n = readSync(fd, buf, total, buf.length - total, total);
-      if (n <= 0) break;
-      total += n;
+    try {
+      const st = fstatSync(fd);
+      if (!st.isFile()) return { ok: false, reason: 'quota-file-not-regular' };
+      if (st.size > maxBytes) return { ok: false, reason: 'quota-file-too-large' };
+      const cap = maxBytes + 1;
+      buf = Buffer.allocUnsafe(Math.min(st.size + 1, cap));
+      while (total < buf.length) {
+        const n = readSync(fd, buf, total, buf.length - total, total);
+        if (n <= 0) break;
+        total += n;
+      }
+    } catch {
+      return { ok: false, reason: 'quota-file-unreadable' };
     }
     if (total > maxBytes) return { ok: false, reason: 'quota-file-too-large' };
     try {
@@ -739,14 +747,18 @@ export async function collectQuotaSnapshot({
       const headers = { accept: 'application/json' };
       if (prov.vaultBindingId && typeof getAuthHeader === 'function') {
         try {
-          const auth = await getAuthHeader({ ...prov, endpoint: parsedUrl.toString() });
+          const auth = await getAuthHeader({ ...prov, endpoint: parsedUrl.toString() }, { timeoutMs: remainingMs });
           if (auth?.headerName && auth?.headerValue) headers[auth.headerName] = auth.headerValue;
         } catch {
           return unavailableQuotaEntry(prov, 'quota-auth-unavailable', observedAt);
         }
       }
 
-      const effectiveTimeout = Math.max(100, Math.min(prov.timeoutMs || 10_000, Math.max(100, deadlineMs - Date.now())));
+      const afterAuthRemainingMs = deadlineMs - Date.now();
+      if (afterAuthRemainingMs <= 0) {
+        return unavailableQuotaEntry(prov, 'quota-snapshot-timeout', observedAt);
+      }
+      const effectiveTimeout = Math.min(prov.timeoutMs || 10_000, afterAuthRemainingMs);
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), effectiveTimeout);
       timer.unref?.();
@@ -843,7 +855,7 @@ export async function collectQuotaSnapshot({
     const provOk = entries.filter(e => e.status === 'ok').length;
     const provAllOk = provOk === entries.length;
     const gwHasData = gatewayUsage.status === 'ok' || gatewayUsage.status === 'partial';
-    if (provAllOk && gatewayUsage.status !== 'partial' && !state?.gatewayUnavailable) {
+    if (provAllOk && gatewayUsage.status !== 'partial' && !state?.incomplete && !state?.gatewayUnavailable) {
       overallStatus = 'ok';
     } else if (provOk > 0 || gwHasData) {
       overallStatus = 'partial';

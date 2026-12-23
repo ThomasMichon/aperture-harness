@@ -99,7 +99,7 @@ function validateEmbeddingsConfig(raw) {
   if (!VALID_EMBEDDING_MODES.has(mode)) {
     throw new SearchError('invalid-config', `Unsupported embeddings.mode "${String(mode)}" (expected: none | hash-ngram | http)`);
   }
-  const dimensions = raw.dimensions === undefined
+  const dimensions = (raw.dimensions === undefined || (raw.dimensions === null && mode === 'http'))
     ? (mode === 'http' ? null : DEFAULT_EMBEDDING_DIMENSIONS)
     : validatePositiveInt(raw.dimensions, 'embeddings.dimensions', { min: 16, max: 4096 });
   const timeoutMs = raw.timeoutMs === undefined

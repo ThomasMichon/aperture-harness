@@ -94,10 +94,11 @@ describe('aperture chronicle: stateless session digest, ramp-up & quota OCI sate
     assert.ok(!scrubbed.includes('superSecretJwtToken1234567890'));
     assert.ok(!scrubbed.includes(fakePat));
     assert.ok(!scrubbed.includes('OPENSSH PRIVATE KEY'));
-    // JSON-serialized Authorization and Cookie headers are also redacted.
-    const jsonScrubbed = redactSecretsText('{"headers":{"Authorization":"Basic dXNlcjpzZWNyZXQ=","Cookie":"sid=secretSessionCookie123"}}');
+    // JSON-serialized Authorization/Cookie headers and case-insensitive standalone bearer tokens are redacted.
+    const jsonScrubbed = redactSecretsText('{"headers":{"Authorization":"Basic dXNlcjpzZWNyZXQ=","Cookie":"sid=secretSessionCookie123"}} and bearer lowerCaseSecretToken9876543210');
     assert.ok(!jsonScrubbed.includes('dXNlcjpzZWNyZXQ='));
     assert.ok(!jsonScrubbed.includes('secretSessionCookie123'));
+    assert.ok(!jsonScrubbed.includes('lowerCaseSecretToken9876543210'));
 
     const sessionsDir = join(workDir, 'sessions');
     const outsideDir = join(workDir, 'outside');
@@ -393,6 +394,17 @@ describe('aperture chronicle: stateless session digest, ramp-up & quota OCI sate
       assert.equal(quota.status, 'ok');
       assert.equal(quota.providers[0].remaining, 225);
       assert.equal(quota.gatewayUsage.totalRequests, 3);
+
+      // Chronicle client refuses older Gateway Hubs that do not advertise providerAuthEnforced.
+      const legacyChronicle = createChronicleClient({
+        connector: {
+          async openStream() {
+            return { stream: { write() {}, onData() {}, onClose() {}, end() {} }, meta: { op: 'open-ok' } };
+          },
+        },
+      });
+      await assert.rejects(() => legacyChronicle.status(), /does not advertise provider authorization enforcement/u);
+      legacyChronicle.close();
 
       await sat.drain({ graceMs: 1000 });
       assert.equal(sat.draining, true);

@@ -181,13 +181,19 @@ export async function main(argv = process.argv.slice(2)) {
 
     try {
       while (!terminating) {
-        const rawCfg = await waitForValidConfig({
-          cfgPath,
-          validate: doc => validateChronicleConfig(doc),
-          runtimeDir,
-          appId: 'chronicle-satellite',
-          generation: parseOptionalInt(flags.generation, 'generation') ?? 1,
-        });
+        let rawCfg;
+        try {
+          rawCfg = await waitForValidConfig({
+            cfgPath,
+            validate: doc => validateChronicleConfig(doc),
+            runtimeDir,
+            appId: 'chronicle-satellite',
+            generation: parseOptionalInt(flags.generation, 'generation') ?? 1,
+          });
+        } catch (err) {
+          if (terminating) break;
+          throw err;
+        }
         if (terminating || !rawCfg) break;
 
         const cfg = validateChronicleConfig(rawCfg);

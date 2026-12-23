@@ -82,12 +82,19 @@ export function createChronicleClient({
     opening = (async () => {
       try {
         if (connector) {
-          const { stream } = await connector.openStream({
+          const { stream, meta } = await connector.openStream({
             service: CHRONICLE_SERVICE,
             role: 'provider',
             machineId,
             timeoutMs,
           });
+          if (meta?.providerAuthEnforced !== true) {
+            stream.end(0, 'hub-provider-auth-unsupported');
+            throw new ChronicleClientError(
+              'hub-unsupported',
+              'Gateway Hub does not advertise provider authorization enforcement; upgrade Gateway before using Chronicle',
+            );
+          }
           if (closed) {
             stream.end(0, 'client-closed-during-open');
             throw new ChronicleClientError('client-closed', 'Chronicle client is closed');
@@ -99,12 +106,19 @@ export function createChronicleClient({
           stream.onClose(() => onTransportClosed(t));
           return t;
         }
-        const { socket, initialData } = await openPipeStream(pipePath, {
+        const { socket, meta, initialData } = await openPipeStream(pipePath, {
           service: CHRONICLE_SERVICE,
           role: 'provider',
           machineId,
           timeoutMs,
         });
+        if (meta?.providerAuthEnforced !== true) {
+          try { socket.end(); } catch {}
+          throw new ChronicleClientError(
+            'hub-unsupported',
+            'Gateway Hub does not advertise provider authorization enforcement; upgrade Gateway before using Chronicle',
+          );
+        }
         if (closed) {
           try { socket.end(); } catch {}
           throw new ChronicleClientError('client-closed', 'Chronicle client is closed');

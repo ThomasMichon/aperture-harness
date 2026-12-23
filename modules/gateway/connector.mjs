@@ -160,6 +160,8 @@ export function createGatewayConnector({
 
   async function registerAllLocalProviders() {
     for (const [key, p] of [...localProviders.entries()]) {
+      // Skip providers deregistered while an earlier replay call was in flight.
+      if (!localProviders.has(key)) continue;
       try {
         const res = await sendControlReq('register', {
           service: p.service,
@@ -169,13 +171,21 @@ export function createGatewayConnector({
           capabilities: p.capabilities,
           metadata: p.metadata,
         });
+        if (!localProviders.has(key)) {
+          // Provider was removed while register was in flight: immediately deregister on Hub.
+          if (connected && res.registrationId) {
+            sendControlReq('deregister', { registrationId: res.registrationId }).catch(() => {});
+          }
+          continue;
+        }
         p.registrationId = res.registrationId;
+        p.lastRefusal = null;
       } catch (err) {
-        // Drop definitively policy-refused registrations without tearing down the shared carrier;
-        // rethrow transport errors so the connector retries cleanly.
+        // Keep policy-refused registrations pending for future reconnects without tearing down
+        // the shared carrier; rethrow transport errors so the connector retries cleanly.
         if (err?.code === 'invalid-register') {
-          localProviders.delete(key);
           p.registrationId = null;
+          p.lastRefusal = err.message;
           continue;
         }
         throw err;

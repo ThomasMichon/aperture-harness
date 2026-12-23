@@ -366,6 +366,7 @@ export function createGatewayHub({
             protocol: PROTOCOL_V1,
             principal: conn.principal,
             connectionId: connId,
+            hubCapabilities: ['provider-auth-v1'],
             serverTime: new Date().toISOString(),
           }));
           return;
@@ -508,6 +509,7 @@ export function createGatewayHub({
               providerMachineId: providerReg.machineId,
               providerRole: providerReg.role,
               providerGeneration: providerReg.generation,
+              providerAuthEnforced: true,
             }));
             return;
           }
@@ -557,6 +559,7 @@ export function createGatewayHub({
             providerMachineId: splice.providerReg.machineId,
             providerRole: splice.providerReg.role,
             providerGeneration: splice.providerReg.generation,
+            providerAuthEnforced: true,
           }));
           return;
         }

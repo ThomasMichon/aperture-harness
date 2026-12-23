@@ -279,6 +279,13 @@ export function createHttpEmbedder({
     for (const part of results) {
       for (const vec of part) flattened.push(vec);
     }
+    // Enforce one consistent vector dimension across ALL batches even when dimensions were inferred.
+    if (flattened.length > 0) {
+      const expectedDim = dimensions ?? flattened[0].length;
+      if (expectedDim <= 0 || flattened.some(v => !v || v.length !== expectedDim)) {
+        throw new SearchError('embedder-error', 'Embedding batches returned inconsistent vector dimensions');
+      }
+    }
     return flattened;
   };
 }
@@ -353,35 +360,37 @@ function isContainedInRoot(realCandidate, realRoot) {
   return realCandidate.startsWith(prefix);
 }
 
-export function chunkTextByLines(text, {
+export function* iterateChunksByLines(text, {
   chunkLines = DEFAULT_CHUNK_LINES,
   chunkOverlapLines = DEFAULT_CHUNK_OVERLAP_LINES,
   maxChunkChars = DEFAULT_MAX_CHUNK_CHARS,
 } = {}) {
   const lines = String(text || '').split(/\r?\n/u);
-  if (lines.length === 0) return [];
+  if (lines.length === 0) return;
   const step = Math.max(1, chunkLines - chunkOverlapLines);
-  const chunks = [];
   for (let start = 0; start < lines.length; start += step) {
     const end = Math.min(lines.length, start + chunkLines);
     const body = lines.slice(start, end).join('\n');
     if (body.trim()) {
       if (body.length <= maxChunkChars) {
-        chunks.push({ startLine: start + 1, endLine: end, fragment: 0, text: body });
+        yield { startLine: start + 1, endLine: end, fragment: 0, text: body };
       } else {
-        // Split oversized line windows into sequential bounded fragments without dropping content.
+        // Yield bounded fragments lazily without materializing unbounded chunks.
         let fragIdx = 0;
         for (let off = 0; off < body.length; off += maxChunkChars) {
           const slice = body.slice(off, off + maxChunkChars);
           if (slice.trim()) {
-            chunks.push({ startLine: start + 1, endLine: end, fragment: fragIdx++, text: slice });
+            yield { startLine: start + 1, endLine: end, fragment: fragIdx++, text: slice };
           }
         }
       }
     }
     if (end >= lines.length) break;
   }
-  return chunks;
+}
+
+export function chunkTextByLines(text, opts = {}) {
+  return [...iterateChunksByLines(text, opts)];
 }
 
 function makeSnippet(text, queryTerms, maxChars = 240) {
@@ -577,13 +586,18 @@ export function createSearchEngine({
     const maxFiles = corpusSpec.maxFiles || DEFAULT_MAX_FILES_PER_CORPUS;
 
     const docBudget = computeAvailableCapacity(corpusId, true);
+    const maxVisitedEntries = corpusSpec.maxVisitedEntries || Math.max(maxFiles * 10, 5000);
+    const maxReadBytes = corpusSpec.maxReadBytes || Math.max(maxFiles * 32 * 1024, 32 * 1024 * 1024);
     const collectedDocs = [];
     let fileCount = 0;
     let skippedFiles = 0;
+    let visitedEntries = 0;
+    let totalReadBytes = 0;
     let hitDocBudget = false;
+    let scanBudgetReached = false;
     const stack = [realRoot];
 
-    while (stack.length > 0 && fileCount < maxFiles && !hitDocBudget) {
+    while (stack.length > 0 && fileCount < maxFiles && !hitDocBudget && !scanBudgetReached) {
       const current = stack.pop();
       let entries;
       try { entries = readdirSync(current, { withFileTypes: true }); }
@@ -592,6 +606,11 @@ export function createSearchEngine({
 
       for (const entry of entries) {
         if (fileCount >= maxFiles || hitDocBudget) break;
+        if (visitedEntries >= maxVisitedEntries || totalReadBytes >= maxReadBytes) {
+          scanBudgetReached = true;
+          break;
+        }
+        visitedEntries += 1;
         const full = join(current, entry.name);
         let lstat;
         try { lstat = lstatSync(full); }
@@ -640,6 +659,7 @@ export function createSearchEngine({
           skippedFiles += 1;
           continue;
         }
+        totalReadBytes += readRes.bytes;
         if (isBinaryBuffer(readRes.buf)) {
           skippedFiles += 1;
           continue;
@@ -648,8 +668,7 @@ export function createSearchEngine({
         fileCount += 1;
         const relPath = relative(realRoot, full).replaceAll('\\', '/');
         const text = readRes.buf.toString('utf8');
-        const chunks = chunkTextByLines(text, { chunkLines, chunkOverlapLines, maxChunkChars });
-        for (const ch of chunks) {
+        for (const ch of iterateChunksByLines(text, { chunkLines, chunkOverlapLines, maxChunkChars })) {
           if (collectedDocs.length >= docBudget) {
             hitDocBudget = true;
             break;
@@ -677,6 +696,7 @@ export function createSearchEngine({
       replaceCorpus: true,
     });
     stats.available = true;
+    if (scanBudgetReached) stats.scanBudgetReached = true;
     return stats;
   }
 
@@ -830,10 +850,18 @@ export function createSearchEngine({
 
     // Compute query embedding BEFORE reading the index so lexical BM25 and semantic cosine
     // always evaluate the exact same consistent index snapshot without an intervening await.
+    // For hybrid queries, fall back to BM25 if the remote embedder is temporarily unavailable;
+    // explicitly semantic queries still surface the embedder error.
     let qVec = null;
+    let semanticFallback = false;
     if (hasVisibleVectors) {
-      const [vec] = await computeVectors([query]);
-      qVec = vec || null;
+      try {
+        const [vec] = await computeVectors([query]);
+        qVec = vec || null;
+      } catch (err) {
+        if (mode === 'semantic') throw err;
+        semanticFallback = true;
+      }
     }
 
     let visibleDocCount = 0;
@@ -930,6 +958,7 @@ export function createSearchEngine({
       query,
       mode,
       effectiveMode: mode === 'hybrid' && !usedSemantic ? 'lexical' : mode,
+      ...(semanticFallback ? { semanticFallback: true } : {}),
       totalIndexedDocs: visibleDocCount,
       hits,
     };

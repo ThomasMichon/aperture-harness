@@ -92,7 +92,7 @@ describe('aperture search: stateless hybrid lexical/semantic OCI satellite', () 
     assert.equal(dry.event, 'dry-run');
     assert.equal(dry.containerName, 'aperture-search-demo');
 
-    // HTTP embedding mode leaves dimensions null unless explicitly configured so any native model size works.
+    // HTTP embedding mode leaves dimensions null unless explicitly configured and round-trips cleanly through re-validation.
     const httpCfg = validateSearchConfig({
       schemaVersion: 1,
       machineId: 'search-node-01',
@@ -100,6 +100,7 @@ describe('aperture search: stateless hybrid lexical/semantic OCI satellite', () 
       embeddings: { mode: 'http', endpoint: 'https://embeddings.example.org/v1/embeddings' },
     });
     assert.equal(httpCfg.embeddings.dimensions, null);
+    assert.equal(validateSearchConfig(httpCfg).embeddings.dimensions, null);
   });
 
   test('hybrid BM25 + semantic engine tokenizes code identifiers, guards symlinks/binaries, and supports search/similar/clusters', async () => {
@@ -241,6 +242,23 @@ describe('aperture search: stateless hybrid lexical/semantic OCI satellite', () 
     const stillThere = await atomicEngine.search({ query: 'retained searchable', mode: 'lexical' });
     assert.equal(stillThere.hits.length, 1);
     assert.equal(stillThere.hits[0].path, 'a.md');
+    // Hybrid search falls back to BM25 while embedder is down; explicit semantic mode still surfaces the error.
+    const hybridFallback = await atomicEngine.search({ query: 'retained searchable', mode: 'hybrid' });
+    assert.equal(hybridFallback.effectiveMode, 'lexical');
+    assert.equal(hybridFallback.semanticFallback, true);
+    assert.equal(hybridFallback.hits.length, 1);
+    await assert.rejects(() => atomicEngine.search({ query: 'retained searchable', mode: 'semantic' }), /outage/u);
+
+    // Search client refuses older Gateway Hubs that do not advertise providerAuthEnforced.
+    const legacyClient = createSearchClient({
+      connector: {
+        async openStream() {
+          return { stream: { write() {}, onData() {}, onClose() {}, end() {} }, meta: { op: 'open-ok' } };
+        },
+      },
+    });
+    await assert.rejects(() => legacyClient.status(), /does not advertise provider authorization enforcement/u);
+    legacyClient.close();
   });
 
   test('Search satellite registers on Gateway, indexes corpora + Gateway state, enforces admin reindex, and drains cleanly', async () => {

@@ -82,12 +82,19 @@ export function createSearchClient({
     opening = (async () => {
       try {
         if (connector) {
-          const { stream } = await connector.openStream({
+          const { stream, meta } = await connector.openStream({
             service: SEARCH_SERVICE,
             role: 'provider',
             machineId,
             timeoutMs,
           });
+          if (meta?.providerAuthEnforced !== true) {
+            stream.end(0, 'hub-provider-auth-unsupported');
+            throw new SearchClientError(
+              'hub-unsupported',
+              'Gateway Hub does not advertise provider authorization enforcement; upgrade Gateway before using Search',
+            );
+          }
           if (closed) {
             stream.end(0, 'client-closed-during-open');
             throw new SearchClientError('client-closed', 'Search client is closed');
@@ -99,12 +106,19 @@ export function createSearchClient({
           stream.onClose(() => onTransportClosed(t));
           return t;
         }
-        const { socket, initialData } = await openPipeStream(pipePath, {
+        const { socket, meta, initialData } = await openPipeStream(pipePath, {
           service: SEARCH_SERVICE,
           role: 'provider',
           machineId,
           timeoutMs,
         });
+        if (meta?.providerAuthEnforced !== true) {
+          try { socket.end(); } catch {}
+          throw new SearchClientError(
+            'hub-unsupported',
+            'Gateway Hub does not advertise provider authorization enforcement; upgrade Gateway before using Search',
+          );
+        }
         if (closed) {
           try { socket.end(); } catch {}
           throw new SearchClientError('client-closed', 'Search client is closed');

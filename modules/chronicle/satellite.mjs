@@ -168,7 +168,7 @@ export function createChronicleSatellite({
     return { items: retry.items, truncated: retry.truncated || retry.shifted };
   }
 
-  async function fetchGatewaySnapshot({ optional = false, sessionsOnly = false, singleSessionId = null } = {}) {
+  async function fetchGatewaySnapshot({ optional = false, sessionsOnly = false, logOnly = false, singleSessionId = null } = {}) {
     try {
       if (sessionsOnly) {
         const sessionsP = await listAllPaginated(f => gwState.listSessions(f), 'sessions', 'sessionId');
@@ -180,6 +180,26 @@ export function createChronicleSatellite({
           assets: [],
           incomplete: sessionsP.truncated,
           incompleteCollections: sessionsP.truncated ? ['sessions'] : [],
+        };
+      }
+      if (logOnly) {
+        const [machinesP, sessionsP, tasksP] = await Promise.all([
+          listAllPaginated(f => gwState.listMachines(f), 'machines', 'machineId'),
+          listAllPaginated(f => gwState.listSessions(f), 'sessions', 'sessionId'),
+          listAllPaginated(f => gwState.listTasks(f), 'tasks', 'taskId'),
+        ]);
+        const incompleteCollections = [];
+        if (machinesP.truncated) incompleteCollections.push('machines');
+        if (sessionsP.truncated) incompleteCollections.push('sessions');
+        if (tasksP.truncated) incompleteCollections.push('tasks');
+        return {
+          machines: machinesP.items,
+          sessions: sessionsP.items,
+          tasks: tasksP.items,
+          handoffs: [],
+          assets: [],
+          incomplete: incompleteCollections.length > 0,
+          incompleteCollections,
         };
       }
       if (singleSessionId) {
@@ -234,7 +254,7 @@ export function createChronicleSatellite({
     }
   }
 
-  async function getQuotaAuthHeader(prov) {
+  async function getQuotaAuthHeader(prov, { timeoutMs = 10_000 } = {}) {
     if (!prov.vaultBindingId) return null;
     const res = await authorizeTarget({
       bindingId: prov.vaultBindingId,
@@ -243,6 +263,7 @@ export function createChronicleSatellite({
       pipePath: vault?.pipePath || null,
       runtimeDir: vault?.runtimeDir || null,
       scopeKey: vault?.scopeKey || 'default',
+      timeoutMs: Math.max(100, Math.min(timeoutMs, 15_000)),
     });
     const headerValue = res?.authorization || res?.headerValue || null;
     if (!res?.ok || !headerValue) {
@@ -330,7 +351,7 @@ export function createChronicleSatellite({
         });
       }
       case 'log': {
-        const state = await fetchGatewaySnapshot();
+        const state = await fetchGatewaySnapshot({ logOnly: true });
         return prepareActivityLog({
           state,
           sinceIso: params.sinceIso || null,
@@ -440,6 +461,16 @@ export function createChronicleSatellite({
 
   async function start() {
     if (closed) throw new ChronicleError('closed', 'Chronicle satellite is already closed');
+    // Verify Gateway state read access BEFORE registering when connected (unless explicitly quota-only)
+    // so Gantry never retires a healthy generation for a replacement lacking state read permission.
+    const quotaOnly = policy.quotaOnly === true;
+    if (connector.connected && !quotaOnly) {
+      try {
+        await gwState.summary();
+      } catch (err) {
+        throw new ChronicleError('gateway-unavailable', `Chronicle cannot read Gateway state before registration: ${err?.message || String(err)}`);
+      }
+    }
     registration = await connector.registerProvider({
       service: CHRONICLE_SERVICE,
       role: 'provider',
@@ -448,6 +479,7 @@ export function createChronicleSatellite({
         protocol: CHRONICLE_PROTOCOL,
         containerId,
         quotaProviders: quotaProviders.map(p => p.id),
+        quotaOnly,
         stateless: true,
       },
       onStream: handleStream,
