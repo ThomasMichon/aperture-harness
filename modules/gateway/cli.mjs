@@ -250,7 +250,7 @@ export function waitForValidConfig({
   });
 }
 
-function buildAuthCmdCleanEnv(extraPath = []) {
+export function buildAuthCmdCleanEnv(extraPath = []) {
   const env = {};
   for (const k of ['SYSTEMROOT', 'WINDIR', 'COMSPEC', 'LOCALAPPDATA', 'APPDATA', 'USERPROFILE', 'ProgramFiles', 'ProgramFiles(x86)', 'ProgramW6432', 'ProgramData', 'SystemDrive', 'TEMP', 'TMP', 'HOME', 'XDG_RUNTIME_DIR', 'AZURE_CONFIG_DIR', 'AZURE_EXTENSION_DIR', 'REQUESTS_CA_BUNDLE', 'SSL_CERT_FILE', 'SSH_AUTH_SOCK']) {
     if (typeof process.env[k] === 'string' && process.env[k]) env[k] = process.env[k];

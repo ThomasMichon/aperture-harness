@@ -45,6 +45,7 @@ export const SATELLITE_SPECS = Object.freeze({
     tokenFile: 'gateway.token',
     defaultNamePrefix: 'aperture-search',
     imagePrefix: 'aperture-search',
+    forceReadOnlyMounts: true,
     validateConfig: validateSearchConfig,
   },
   chronicle: {
@@ -55,6 +56,7 @@ export const SATELLITE_SPECS = Object.freeze({
     tokenFile: 'gateway.token',
     defaultNamePrefix: 'aperture-chronicle',
     imagePrefix: 'aperture-chronicle',
+    forceReadOnlyMounts: true,
     validateConfig: validateChronicleConfig,
   },
 });
@@ -543,7 +545,11 @@ export function deploySatelliteRole({
     if (!m || typeof m.source !== 'string' || !m.source.trim() || typeof m.target !== 'string' || !m.target.startsWith('/')) {
       throw new Error(`Satellite role "${roleId}" mount requires non-empty "source" and absolute container "target"`);
     }
-    mounts.push({ source: m.source, target: m.target, readOnly: m.readOnly === true });
+    mounts.push({
+      source: m.source,
+      target: m.target,
+      readOnly: spec.forceReadOnlyMounts ? true : m.readOnly === true,
+    });
   }
 
   let tokenContent = null;

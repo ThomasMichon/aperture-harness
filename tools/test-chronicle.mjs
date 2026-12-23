@@ -100,19 +100,26 @@ describe('aperture chronicle: stateless session digest, ramp-up & quota OCI sate
     mkdirSync(join(sessionsDir, 'sess-01'), { recursive: true });
     mkdirSync(outsideDir, { recursive: true });
     writeFileSync(join(sessionsDir, 'sess-01', 'events.jsonl'), [
-      JSON.stringify({ type: 'user.message', timestamp: '2026-12-23T08:00:00Z', content: `Run with Bearer abcdefghijklmnopqrstuvwxyz1234` }),
+      JSON.stringify({ type: `tool:${fakePat}`, timestamp: 'not-a-valid-date', content: `Run with Bearer abcdefghijklmnopqrstuvwxyz1234` }),
       JSON.stringify({ type: 'assistant.message', timestamp: '2026-12-23T08:01:00Z', content: 'Completed unit tests cleanly.' }),
       'not-json-line-ignored',
     ].join('\n'));
     writeFileSync(join(outsideDir, 'escape.jsonl'), `${JSON.stringify({ type: 'secret', content: 'escaped' })}\n`);
+    writeFileSync(join(outsideDir, 'events.jsonl'), `${JSON.stringify({ type: 'secret', content: 'dir-escaped' })}\n`);
     try { symlinkSync(join(outsideDir, 'escape.jsonl'), join(sessionsDir, 'escape-sess.jsonl')); } catch {}
+    try { symlinkSync(outsideDir, join(sessionsDir, 'escape-dir'), 'junction'); } catch {}
 
     const readOk = readBoundedSessionEvents('sess-01', [{ id: 'primary', containerPath: sessionsDir }]);
     assert.equal(readOk.events.length, 2);
     assert.ok(!readOk.events[0].summary.includes('abcdefghijklmnopqrstuvwxyz1234'));
+    assert.ok(!readOk.events[0].type.includes(fakePat), 'Event type must be redacted');
+    assert.equal(readOk.events[0].timestamp, null, 'Invalid timestamp must normalize to null');
+    assert.equal(readOk.events[1].timestamp, '2026-12-23T08:01:00.000Z');
 
     const readEscape = readBoundedSessionEvents('escape-sess', [{ id: 'primary', containerPath: sessionsDir }]);
     assert.equal(readEscape.events.length, 0, 'Symlink escaping sessionRoot must never be read');
+    const readDirEscape = readBoundedSessionEvents('escape-dir', [{ id: 'primary', containerPath: sessionsDir }]);
+    assert.equal(readDirEscape.events.length, 0, 'Symlinked session directory escaping sessionRoot must never be read');
 
     const sampleState = {
       machines: [{ machineId: 'box-1', status: 'online' }],
@@ -120,21 +127,45 @@ describe('aperture chronicle: stateless session digest, ramp-up & quota OCI sate
         sessionId: 'sess-01',
         machineId: 'box-1',
         status: 'active',
+        worktreeAssetId: 'asset-linked',
         title: `Refactor pipeline (${fakePat})`,
         activity: 'Verifying CI',
         updatedAt: '2026-12-23T08:05:00Z',
       }],
-      tasks: [{ taskId: 'task-1', sessionId: 'sess-01', title: 'Land PR', status: 'running', updatedAt: '2026-12-23T08:04:00Z' }],
-      handoffs: [{ handoffId: 'ho-1', fromSessionId: 'sess-01', status: 'pending', summary: 'Ready for merge', payload: { nextSteps: 'Merge after green CI' } }],
-      assets: [{
-        assetId: 'asset-1',
-        machineId: 'box-1',
-        kind: 'worktree',
-        path: '/src/demo',
-        branch: 'feat/demo',
-        owner: 'sess-01',
-        lease: { holder: 'sess-01', expiresAt: '2099-01-01T00:00:00Z' },
+      tasks: [{
+        taskId: 'task-1',
+        title: 'Land PR',
+        status: 'waiting',
+        claim: { owner: 'alice', machineId: 'box-1', sessionId: 'sess-01' },
+        updatedAt: '2026-12-23T08:04:00Z',
       }],
+      handoffs: [{
+        handoffId: 'ho-1',
+        sourceSessionId: 'sess-01',
+        sourceMachineId: 'box-1',
+        status: 'pending',
+        title: 'PR merge baton',
+        payload: { summary: 'Ready for merge', nextSteps: 'Merge after green CI' },
+      }],
+      assets: [
+        {
+          assetId: 'asset-1',
+          machineId: 'box-1',
+          kind: 'worktree',
+          path: `/src/demo-${fakePat}`,
+          repo: `https://user:${fakePat}@example.org/org/demo`,
+          branch: `feat/${fakePat}`,
+          lease: { holder: 'alice', sessionId: 'sess-01', expiresAt: '2099-01-01T00:00:00Z' },
+        },
+        {
+          assetId: 'asset-linked',
+          machineId: 'box-1',
+          kind: 'worktree',
+          path: '/src/linked-wt',
+          branch: 'main',
+          lease: null,
+        },
+      ],
     };
 
     const digest = collateSessionDigest({
@@ -145,18 +176,31 @@ describe('aperture chronicle: stateless session digest, ramp-up & quota OCI sate
     });
     assert.equal(digest.schemaVersion, 1);
     assert.equal(digest.counts.tasks, 1);
+    assert.equal(digest.counts.openTasks, 1, 'Gateway waiting status must count as open');
     assert.equal(digest.counts.handoffs, 1);
-    assert.equal(digest.counts.assets, 1);
-    assert.ok(!digest.session.title.includes(fakePat));
+    assert.equal(digest.counts.assets, 2, 'Must include both lease.sessionId and session.worktreeAssetId assets');
+    assert.ok(!JSON.stringify(digest).includes(fakePat), 'Secret token must be redacted across all digest fields and markdown');
     assert.match(digest.markdown, /# Session Digest: sess-01/u);
 
-    const briefing = buildRampUpBriefing({ sessionId: 'sess-01', state: sampleState, localEvents: readOk.events });
+    // maxBytes is enforced against the complete serialized response including markdown.
+    const tinyDigest = collateSessionDigest({
+      sessionId: 'sess-01',
+      state: sampleState,
+      localEvents: readOk.events,
+      maxBytes: 1200,
+    });
+    assert.ok(Buffer.byteLength(JSON.stringify(tinyDigest), 'utf8') <= 1200);
+    assert.equal(tinyDigest.truncated, true);
+
+    const briefing = buildRampUpBriefing({ sessionId: 'sess-01', machineId: 'box-1', state: sampleState, localEvents: readOk.events });
     assert.equal(briefing.openTasks.length, 1);
     assert.equal(briefing.pendingHandoffs.length, 1);
+    assert.equal(briefing.pendingHandoffs[0].summary, 'Ready for merge');
     assert.equal(briefing.activeLeases.length, 1);
+    assert.ok(!JSON.stringify(briefing).includes(fakePat), 'Leased path in ramp-up must be redacted');
     assert.ok(briefing.nextActions.some(a => a.includes('ho-1')));
 
-    const log = prepareActivityLog({ state: sampleState, sinceIso: '2026-12-23T00:00:00Z' });
+    const log = prepareActivityLog({ state: sampleState, machineId: 'box-1', sinceIso: '2026-12-23T00:00:00Z' });
     assert.equal(log.fleetSummary.onlineMachines, 1);
     assert.equal(log.sessions.length, 1);
     assert.equal(log.tasks.length, 1);
@@ -173,6 +217,7 @@ describe('aperture chronicle: stateless session digest, ramp-up & quota OCI sate
     writeFileSync(quotaFile, JSON.stringify({ used: 40, limit: 200, unit: 'credits', resetAt: '2027-01-01T00:00:00Z' }));
 
     const authHeadersSeen = [];
+    const redirectModes = [];
     const snap = await collectQuotaSnapshot({
       providers: [
         { id: 'local-file', kind: 'file', path: quotaFile, unit: 'credits' },
@@ -182,15 +227,16 @@ describe('aperture chronicle: stateless session digest, ramp-up & quota OCI sate
       ],
       state: {
         sessions: [
-          { sessionId: 's1', metadata: { usage: { inputTokens: 1200, outputTokens: 300, requests: 4 } } },
-          { sessionId: 's2', metadata: { usage: { inputTokens: 800, outputTokens: 200, requests: 2 } } },
+          { sessionId: 's1', metadata: { usage: { inputTokens: 1200 } } },
+          { sessionId: 's2', metadata: { usage: { inputTokens: 800, requests: 0 } } },
         ],
       },
       getAuthHeader: async prov => {
         authHeadersSeen.push(prov.id);
         return { headerName: 'Authorization', headerValue: 'Bearer quota-tok' };
       },
-      fetchImpl: async url => {
+      fetchImpl: async (url, init) => {
+        redirectModes.push(init.redirect);
         if (url.includes('down.example.org')) return { ok: false, status: 503 };
         return { ok: true, async json() { return { used: 150, limit: 500, unit: 'requests' }; } };
       },
@@ -198,6 +244,7 @@ describe('aperture chronicle: stateless session digest, ramp-up & quota OCI sate
 
     assert.equal(snap.status, 'partial');
     assert.deepEqual(authHeadersSeen, ['remote-ok']);
+    assert.ok(redirectModes.every(r => r === 'error'), 'Quota HTTP requests must reject redirects');
     const byId = Object.fromEntries(snap.providers.map(p => [p.providerId, p]));
     assert.equal(byId['local-file'].status, 'ok');
     assert.equal(byId['local-file'].remaining, 160);
@@ -211,14 +258,15 @@ describe('aperture chronicle: stateless session digest, ramp-up & quota OCI sate
     assert.equal(snap.gatewayUsage.status, 'ok');
     assert.equal(snap.gatewayUsage.sessionsWithUsage, 2);
     assert.equal(snap.gatewayUsage.totalInputTokens, 2000);
-    assert.equal(snap.gatewayUsage.totalOutputTokens, 500);
-    assert.equal(snap.gatewayUsage.totalRequests, 6);
+    assert.equal(snap.gatewayUsage.totalOutputTokens, null, 'Unobserved outputTokens must stay null, never 0');
+    assert.equal(snap.gatewayUsage.totalRequests, 0, 'Explicitly reported 0 requests must stay 0');
   });
 
-  test('Chronicle satellite registers on Gateway, serves digest/ramp-up/log/quota over Gateway streams, and drains cleanly', async () => {
+  test('Chronicle satellite registers on Gateway, enforces consumer auth, serves digest/ramp-up/log/quota, and drains cleanly', async () => {
     const stateFile = join(workDir, 'gw-chronicle-state.json');
     const verifyAuth = createStaticTokenVerifier({
       'tok-admin': { principal: 'admin-node', roles: ['admin'] },
+      'tok-unauth': { principal: 'untrusted-node', roles: ['user'] },
     });
     const stateStore = createGatewayStateStore({ filePath: stateFile });
     const hub = createGatewayHub({ verifyAuth, stateStore });
@@ -234,6 +282,11 @@ describe('aperture chronicle: stateless session digest, ramp-up & quota OCI sate
       endpoints: [`ws://127.0.0.1:${port}/gw`],
       getAuth: async () => ({ scheme: 'bearer', token: 'tok-admin' }),
     });
+    const unauthConn = createGatewayConnector({
+      machineId: 'client-unauth',
+      endpoints: [`ws://127.0.0.1:${port}/gw`],
+      getAuth: async () => ({ scheme: 'bearer', token: 'tok-unauth' }),
+    });
 
     const sat = createChronicleSatellite({
       machineId: 'chronicle-sat-1',
@@ -244,10 +297,11 @@ describe('aperture chronicle: stateless session digest, ramp-up & quota OCI sate
       },
     });
     const client = createChronicleClient({ connector: cliConn, machineId: 'chronicle-sat-1' });
+    const unauthClient = createChronicleClient({ connector: unauthConn, machineId: 'chronicle-sat-1' });
     const stateClient = createGatewayStateClient({ connector: cliConn });
 
     try {
-      await Promise.all([satConn.start(), cliConn.start()]);
+      await Promise.all([satConn.start(), cliConn.start(), unauthConn.start()]);
       await stateClient.upsertSession({
         sessionId: 'sess-live-1',
         machineId: 'workstation-01',
@@ -256,25 +310,41 @@ describe('aperture chronicle: stateless session digest, ramp-up & quota OCI sate
         activity: 'Running unit tests',
         metadata: { usage: { inputTokens: 500, outputTokens: 120, requests: 3 } },
       });
-      await stateClient.createTask({
+      const createdTask = await stateClient.createTask({
         title: 'Verify Chronicle digest',
+        payload: { description: 'Claimed task test' },
+      });
+      await stateClient.claimTask(createdTask.taskId, {
+        owner: 'admin-node',
+        machineId: 'workstation-01',
         sessionId: 'sess-live-1',
       });
 
       await sat.start();
+      assert.equal(sat.registered, true);
+      assert.ok(sat.registrationId);
+
+      // Non-admin caller not in allowedPrincipals is refused.
+      await assert.rejects(() => unauthClient.log(), /require an admin or explicitly allowed principal/u);
+
       const st = await client.status();
       assert.equal(st.service, 'chronicle');
       assert.equal(st.stateless, true);
+      assert.equal(st.registered, true);
+      assert.ok(st.registrationId);
 
       const digest = await client.digest('sess-live-1');
       assert.equal(digest.session.title, 'Ship Phase 4 satellites');
+      assert.equal(digest.counts.tasks, 1, 'Claimed Gateway task must link via task.claim.sessionId');
       assert.match(digest.markdown, /Ship Phase 4 satellites/u);
 
       const ramp = await client.rampUp({ sessionId: 'sess-live-1' });
       assert.equal(ramp.goal, 'Ship Phase 4 satellites');
+      assert.equal(ramp.openTasks.length, 1);
 
       const log = await client.log({ machineId: 'workstation-01' });
       assert.equal(log.sessions.length, 1);
+      assert.equal(log.tasks.length, 1);
 
       const quota = await client.quota();
       assert.equal(quota.status, 'ok');
@@ -283,11 +353,13 @@ describe('aperture chronicle: stateless session digest, ramp-up & quota OCI sate
 
       await sat.drain({ graceMs: 1000 });
       assert.equal(sat.draining, true);
+      assert.equal(sat.registered, false);
     } finally {
       client.close();
+      unauthClient.close();
       stateClient.close();
       await sat.drain({ graceMs: 500 });
-      await Promise.all([satConn.close(), cliConn.close()]);
+      await Promise.all([satConn.close(), cliConn.close(), unauthConn.close()]);
       await hub.close();
     }
   });

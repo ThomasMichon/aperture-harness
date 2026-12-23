@@ -1,6 +1,9 @@
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { extname, join, relative, resolve, sep } from 'node:path';
+import {
+  closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, openSync,
+  readdirSync, readSync, realpathSync, statSync,
+} from 'node:fs';
+import { dirname, extname, join, relative, resolve, sep } from 'node:path';
 import {
   DEFAULT_CHUNK_LINES, DEFAULT_CHUNK_OVERLAP_LINES, DEFAULT_EMBEDDING_DIMENSIONS,
   DEFAULT_MAX_CHUNK_CHARS, DEFAULT_MAX_DOCS, DEFAULT_MAX_FILE_BYTES,
@@ -109,18 +112,52 @@ export function cosineSimilarity(a, b) {
 }
 
 /**
- * Builds an OpenAI-compatible HTTP embedder using on-demand auth (e.g. Vault token).
+ * Builds an OpenAI-compatible HTTP embedder using on-demand auth (e.g. Vault token),
+ * rejecting redirects (`redirect: 'error'`) and batching inputs by count & payload size.
  */
 export function createHttpEmbedder({
   endpoint,
   model = null,
   dimensions = null,
   timeoutMs = 15_000,
+  maxBatchItems = 64,
+  maxBatchBytes = 256 * 1024,
+  maxConcurrency = 2,
   getAuthHeader = null,
   fetchImpl = globalThis.fetch,
 } = {}) {
   if (!endpoint) throw new SearchError('invalid-config', 'HTTP embedder requires endpoint');
   if (typeof fetchImpl !== 'function') throw new SearchError('embedder-error', 'Global fetch is unavailable');
+
+  async function requestBatch(batchTexts, authHeaders) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    timer.unref?.();
+    try {
+      const body = { input: batchTexts };
+      if (model) body.model = model;
+      const res = await fetchImpl(endpoint, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify(body),
+        redirect: 'error',
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        const msg = await res.text().catch(() => '');
+        throw new SearchError('embedder-error', `Embedding HTTP ${res.status}: ${msg.slice(0, 200)}`);
+      }
+      const data = await res.json();
+      const rows = Array.isArray(data?.data) ? data.data : (Array.isArray(data?.embeddings) ? data.embeddings : null);
+      if (!rows || rows.length !== batchTexts.length) {
+        throw new SearchError('embedder-error', `Embedding response count mismatch (expected ${batchTexts.length})`);
+      }
+      return rows.map(row => normalizeVector(Array.isArray(row) ? row : row?.embedding, dimensions));
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   return async function embedBatch(texts) {
     if (!texts.length) return [];
     const headers = { 'content-type': 'application/json' };
@@ -130,32 +167,67 @@ export function createHttpEmbedder({
         headers[auth.headerName] = auth.headerValue;
       }
     }
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    timer.unref?.();
-    try {
-      const body = { input: texts };
-      if (model) body.model = model;
-      const res = await fetchImpl(endpoint, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(body),
-        signal: controller.signal,
-      });
-      if (!res.ok) {
-        const msg = await res.text().catch(() => '');
-        throw new SearchError('embedder-error', `Embedding HTTP ${res.status}: ${msg.slice(0, 200)}`);
+
+    const batches = [];
+    let current = [];
+    let currentBytes = 0;
+    for (const raw of texts) {
+      const text = String(raw ?? '');
+      const textBytes = Buffer.byteLength(text, 'utf8') + 16;
+      if (current.length > 0 && (current.length >= maxBatchItems || currentBytes + textBytes > maxBatchBytes)) {
+        batches.push(current);
+        current = [];
+        currentBytes = 0;
       }
-      const data = await res.json();
-      const rows = Array.isArray(data?.data) ? data.data : (Array.isArray(data?.embeddings) ? data.embeddings : null);
-      if (!rows || rows.length !== texts.length) {
-        throw new SearchError('embedder-error', `Embedding response count mismatch (expected ${texts.length})`);
-      }
-      return rows.map(row => normalizeVector(Array.isArray(row) ? row : row?.embedding, dimensions));
-    } finally {
-      clearTimeout(timer);
+      current.push(text);
+      currentBytes += textBytes;
     }
+    if (current.length > 0) batches.push(current);
+
+    const results = new Array(batches.length);
+    const workers = Math.max(1, Math.min(maxConcurrency, batches.length));
+    let cursor = 0;
+    await Promise.all(Array.from({ length: workers }, async () => {
+      while (cursor < batches.length) {
+        const idx = cursor++;
+        results[idx] = await requestBatch(batches[idx], headers);
+      }
+    }));
+
+    const flattened = [];
+    for (const part of results) {
+      for (const vec of part) flattened.push(vec);
+    }
+    return flattened;
   };
+}
+
+function readRegularFileBounded(targetPath, realRoot, maxFileBytes) {
+  const realTarget = realpathSync(targetPath);
+  if (!isContainedInRoot(realTarget, realRoot)) return null;
+  const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW || 0);
+  let fd;
+  try {
+    fd = openSync(realTarget, flags);
+  } catch {
+    return null;
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size === 0 || st.size > maxFileBytes) return null;
+    const cap = maxFileBytes + 1;
+    const buf = Buffer.allocUnsafe(Math.min(st.size + 1, cap));
+    let total = 0;
+    while (total < buf.length) {
+      const n = readSync(fd, buf, total, buf.length - total, total);
+      if (n <= 0) break;
+      total += n;
+    }
+    if (total === 0 || total > maxFileBytes) return null;
+    return { buf: buf.subarray(0, total), bytes: total };
+  } finally {
+    closeSync(fd);
+  }
 }
 
 function isBinaryBuffer(buf) {
@@ -274,27 +346,30 @@ export function createSearchEngine({
     corpusStats.delete(corpusId);
   }
 
-  async function upsertDocuments(corpusId, rawDocs, { kind = 'custom', rootPath = null, fileCount = null, skippedFiles = 0, replaceCorpus = true } = {}) {
-    if (replaceCorpus) clearCorpus(corpusId);
-
-    const remainingCapacity = Math.max(0, maxDocs - docs.size);
-    const bounded = rawDocs.slice(0, remainingCapacity);
+  async function upsertDocuments(corpusId, rawDocs, { kind = 'custom', rootPath = null, fileCount = null, skippedFiles = 0, truncatedByMaxDocs = false, replaceCorpus = true } = {}) {
+    // Compute vectors and build replacement records BEFORE mutating the live index
+    // so a failed embedding call never erases previously searchable documents.
+    let existingCorpusCount = 0;
+    if (replaceCorpus) {
+      for (const doc of docs.values()) {
+        if (doc.corpusId === corpusId) existingCorpusCount += 1;
+      }
+    }
+    const availableCapacity = Math.max(0, maxDocs - (docs.size - existingCorpusCount));
+    const bounded = rawDocs.slice(0, availableCapacity);
     const textsToEmbed = bounded.map(d => `${d.title || ''} ${d.path || ''}\n${d.text || ''}`);
     const vectors = await computeVectors(textsToEmbed);
 
-    let added = 0;
+    const staged = [];
     for (let i = 0; i < bounded.length; i++) {
       const item = bounded[i];
       const text = String(item.text || '');
       const tokens = tokenize(`${item.title || ''} ${item.path || ''} ${text}`);
       const termFreqs = new Map();
       for (const tok of tokens) termFreqs.set(tok, (termFreqs.get(tok) || 0) + 1);
-
       const sha256 = createHash('sha256').update(text, 'utf8').digest('hex').slice(0, 16);
       const docId = item.docId || `${corpusId}:${item.path || 'doc'}:${item.startLine || 1}-${item.endLine || 1}`;
-      removeDocInternal(docId);
-
-      const record = {
+      staged.push({
         docId,
         corpusId,
         path: item.path || docId,
@@ -307,16 +382,23 @@ export function createSearchEngine({
         termFreqs,
         vector: vectors[i] || null,
         metadata: item.metadata && typeof item.metadata === 'object' ? { ...item.metadata } : {},
-      };
-      docs.set(docId, record);
+      });
+    }
+
+    // Commit synchronously with zero intervening await.
+    if (replaceCorpus) clearCorpus(corpusId);
+    let added = 0;
+    for (const record of staged) {
+      removeDocInternal(record.docId);
+      docs.set(record.docId, record);
       totalTokens += record.tokenCount;
-      for (const [term, tf] of termFreqs.entries()) {
+      for (const [term, tf] of record.termFreqs.entries()) {
         let post = postings.get(term);
         if (!post) {
           post = new Map();
           postings.set(term, post);
         }
-        post.set(docId, tf);
+        post.set(record.docId, tf);
       }
       added += 1;
     }
@@ -329,7 +411,7 @@ export function createSearchEngine({
       docCount: added,
       fileCount: fileCount ?? added,
       skippedFiles,
-      truncatedByMaxDocs: rawDocs.length > bounded.length,
+      truncatedByMaxDocs: Boolean(truncatedByMaxDocs) || rawDocs.length > bounded.length,
       indexedAt,
       ...(rootPath ? { rootPath } : {}),
     };
@@ -367,12 +449,18 @@ export function createSearchEngine({
     const maxFileBytes = corpusSpec.maxFileBytes || DEFAULT_MAX_FILE_BYTES;
     const maxFiles = corpusSpec.maxFiles || DEFAULT_MAX_FILES_PER_CORPUS;
 
+    let existingCorpusCount = 0;
+    for (const d of docs.values()) {
+      if (d.corpusId === corpusId) existingCorpusCount += 1;
+    }
+    const docBudget = Math.max(0, maxDocs - (docs.size - existingCorpusCount));
     const collectedDocs = [];
     let fileCount = 0;
     let skippedFiles = 0;
+    let hitDocBudget = false;
     const stack = [realRoot];
 
-    while (stack.length > 0 && fileCount < maxFiles) {
+    while (stack.length > 0 && fileCount < maxFiles && !hitDocBudget) {
       const current = stack.pop();
       let entries;
       try { entries = readdirSync(current, { withFileTypes: true }); }
@@ -380,7 +468,7 @@ export function createSearchEngine({
       entries.sort((a, b) => a.name.localeCompare(b.name));
 
       for (const entry of entries) {
-        if (fileCount >= maxFiles) break;
+        if (fileCount >= maxFiles || hitDocBudget) break;
         const full = join(current, entry.name);
         let lstat;
         try { lstat = lstatSync(full); }
@@ -403,7 +491,11 @@ export function createSearchEngine({
 
         if (lstat.isDirectory()) {
           if (excludeSet.has(entry.name)) continue;
-          stack.push(full);
+          let dirReal;
+          try { dirReal = realpathSync(full); }
+          catch { skippedFiles += 1; continue; }
+          if (!isContainedInRoot(dirReal, realRoot)) { skippedFiles += 1; continue; }
+          stack.push(dirReal);
           continue;
         }
         if (!lstat.isFile() && !lstat.isSymbolicLink()) continue;
@@ -413,27 +505,27 @@ export function createSearchEngine({
           skippedFiles += 1;
           continue;
         }
-        let fstat;
-        try { fstat = statSync(full); }
-        catch { skippedFiles += 1; continue; }
-        if (!fstat.isFile() || fstat.size === 0 || fstat.size > maxFileBytes) {
+        let readRes;
+        try { readRes = readRegularFileBounded(full, realRoot, maxFileBytes); }
+        catch { readRes = null; }
+        if (!readRes) {
           skippedFiles += 1;
           continue;
         }
-
-        let buf;
-        try { buf = readFileSync(full); }
-        catch { skippedFiles += 1; continue; }
-        if (isBinaryBuffer(buf)) {
+        if (isBinaryBuffer(readRes.buf)) {
           skippedFiles += 1;
           continue;
         }
 
         fileCount += 1;
         const relPath = relative(realRoot, full).replaceAll('\\', '/');
-        const text = buf.toString('utf8');
+        const text = readRes.buf.toString('utf8');
         const chunks = chunkTextByLines(text, { chunkLines, chunkOverlapLines, maxChunkChars });
         for (const ch of chunks) {
+          if (collectedDocs.length >= docBudget) {
+            hitDocBudget = true;
+            break;
+          }
           collectedDocs.push({
             docId: `${corpusId}:${relPath}:${ch.startLine}-${ch.endLine}`,
             path: relPath,
@@ -441,7 +533,7 @@ export function createSearchEngine({
             startLine: ch.startLine,
             endLine: ch.endLine,
             text: ch.text,
-            metadata: { ext: ext || null, bytes: fstat.size },
+            metadata: { ext: ext || null, bytes: readRes.bytes },
           });
         }
       }
@@ -452,6 +544,7 @@ export function createSearchEngine({
       rootPath: realRoot,
       fileCount,
       skippedFiles,
+      truncatedByMaxDocs: hitDocBudget,
       replaceCorpus: true,
     });
     stats.available = true;
@@ -477,12 +570,21 @@ export function createSearchEngine({
       });
     }
     for (const t of tasks) {
+      const payload = t.payload && typeof t.payload === 'object' ? t.payload : {};
+      const payloadParts = [];
+      for (const field of ['description', 'prompt', 'summary', 'body', 'question', 'details', 'instructions']) {
+        if (typeof payload[field] === 'string' && payload[field].trim()) payloadParts.push(payload[field].trim());
+      }
+      if (payloadParts.length === 0 && Object.keys(payload).length > 0) {
+        payloadParts.push(JSON.stringify(payload).slice(0, 2048));
+      }
+      const descText = [t.description, ...payloadParts].filter(Boolean).join('\n');
       gwDocs.push({
         docId: `gateway-state:task:${t.taskId}`,
         path: `tasks/${t.taskId}`,
         title: t.title || t.taskId,
-        text: `${t.title || ''}\n${t.description || ''}\nstatus: ${t.status} capabilities: ${(t.requiredCapabilities || []).join(' ')}`,
-        metadata: { entityKind: 'task', taskId: t.taskId, status: t.status },
+        text: `${t.title || ''}\n${descText}\nstatus: ${t.status} capabilities: ${(t.requiredCapabilities || []).join(' ')}`,
+        metadata: { entityKind: 'task', taskId: t.taskId, status: t.status, targetMachineId: t.targetMachineId || null },
       });
     }
     for (const s of sessions) {
@@ -490,17 +592,21 @@ export function createSearchEngine({
         docId: `gateway-state:session:${s.sessionId}`,
         path: `sessions/${s.sessionId}`,
         title: s.title || s.sessionId,
-        text: `${s.title || ''}\n${s.activity || ''}\nmachine: ${s.machineId} status: ${s.status} backend: ${s.backend || ''}`,
+        text: `${s.title || ''}\n${s.activity || ''}\nmachine: ${s.machineId} status: ${s.status} provider: ${s.provider || s.backend || ''}`,
         metadata: { entityKind: 'session', sessionId: s.sessionId, machineId: s.machineId, status: s.status },
       });
     }
     for (const h of handoffs) {
+      const hTitle = h.title || h.payload?.summary || h.summary || h.handoffId;
+      const hSummary = h.payload?.summary || h.summary || '';
+      const hNext = h.payload?.nextSteps || '';
+      const srcSession = h.sourceSessionId || h.fromSessionId || '';
       gwDocs.push({
         docId: `gateway-state:handoff:${h.handoffId}`,
         path: `handoffs/${h.handoffId}`,
-        title: h.summary || h.handoffId,
-        text: `${h.summary || ''}\n${h.payload?.nextSteps || ''}\nstatus: ${h.status} from: ${h.fromSessionId || ''}`,
-        metadata: { entityKind: 'handoff', handoffId: h.handoffId, status: h.status },
+        title: hTitle,
+        text: `${hTitle}\n${hSummary}\n${hNext}\nstatus: ${h.status} from: ${srcSession} sourceMachine: ${h.sourceMachineId || ''} targetMachine: ${h.targetMachineId || ''}`,
+        metadata: { entityKind: 'handoff', handoffId: h.handoffId, status: h.status, sourceSessionId: srcSession || null },
       });
     }
     return upsertDocuments('gateway-state', gwDocs, {
@@ -556,21 +662,26 @@ export function createSearchEngine({
     const corpusFilter = Array.isArray(corpusIds) && corpusIds.length > 0 ? new Set(corpusIds.map(String)) : null;
     const queryTerms = tokenize(query);
 
+    // Compute query embedding BEFORE reading the index so lexical BM25 and semantic cosine
+    // always evaluate the exact same consistent index snapshot without an intervening await.
+    let qVec = null;
+    if ((mode === 'hybrid' || mode === 'semantic') && embeddingMode !== 'none') {
+      const [vec] = await computeVectors([query]);
+      qVec = vec || null;
+    }
+
     const lexMap = mode === 'semantic' ? new Map() : bm25ScoreAll(queryTerms, corpusFilter);
     const lexRanked = [...lexMap.entries()].sort((a, b) => b[1].score - a[1].score);
 
     const semMap = new Map();
     let usedSemantic = false;
-    if ((mode === 'hybrid' || mode === 'semantic') && embeddingMode !== 'none') {
-      const [qVec] = await computeVectors([query]);
-      if (qVec) {
-        usedSemantic = true;
-        for (const doc of docs.values()) {
-          if (corpusFilter && !corpusFilter.has(doc.corpusId)) continue;
-          if (!doc.vector || doc.vector.length !== qVec.length) continue;
-          const sim = cosineSimilarity(qVec, doc.vector);
-          if (sim >= minSemanticScore) semMap.set(doc.docId, sim);
-        }
+    if (qVec) {
+      usedSemantic = true;
+      for (const doc of docs.values()) {
+        if (corpusFilter && !corpusFilter.has(doc.corpusId)) continue;
+        if (!doc.vector || doc.vector.length !== qVec.length) continue;
+        const sim = cosineSimilarity(qVec, doc.vector);
+        if (sim >= minSemanticScore) semMap.set(doc.docId, sim);
       }
     }
     const semRanked = [...semMap.entries()].sort((a, b) => b[1] - a[1]);
@@ -684,13 +795,28 @@ export function createSearchEngine({
     };
   }
 
-  function clusters({ corpusId = null, maxClusters = 12, similarityThreshold = 0.35, minSize = 1 } = {}) {
+  function clusters({
+    corpusId = null,
+    corpusIds = null,
+    maxClusters = 12,
+    similarityThreshold = 0.35,
+    minSize = 1,
+    maxCandidates = 500,
+  } = {}) {
     const cap = Math.max(1, Math.min(100, Number.isInteger(maxClusters) ? maxClusters : 12));
-    const candidates = [...docs.values()]
-      .filter(d => !corpusId || d.corpusId === corpusId)
+    const candidateCap = Math.max(1, Math.min(2000, Number.isInteger(maxCandidates) ? maxCandidates : 500));
+    const maxGroups = Math.max(cap * 4, 64);
+    const corpusFilter = Array.isArray(corpusIds) && corpusIds.length > 0
+      ? new Set(corpusIds.map(String))
+      : (corpusId ? new Set([String(corpusId)]) : null);
+    const allCandidates = [...docs.values()]
+      .filter(d => !corpusFilter || corpusFilter.has(d.corpusId))
       .sort((a, b) => a.docId.localeCompare(b.docId));
+    const sampled = allCandidates.length > candidateCap;
+    const candidates = sampled ? allCandidates.slice(0, candidateCap) : allCandidates;
 
     const groups = []; // { representative, members: [] }
+    let groupsCapped = false;
     for (const doc of candidates) {
       let bestGroup = null;
       let bestSim = -1;
@@ -711,8 +837,10 @@ export function createSearchEngine({
       }
       if (bestGroup) {
         bestGroup.members.push(doc);
-      } else {
+      } else if (groups.length < maxGroups) {
         groups.push({ representative: doc, members: [doc] });
+      } else {
+        groupsCapped = true;
       }
     }
 
@@ -748,7 +876,9 @@ export function createSearchEngine({
 
     return {
       corpusId,
-      totalDocs: candidates.length,
+      totalDocs: allCandidates.length,
+      evaluatedDocs: candidates.length,
+      sampled: sampled || groupsCapped,
       clusters: result,
     };
   }

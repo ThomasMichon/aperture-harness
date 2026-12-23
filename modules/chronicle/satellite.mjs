@@ -22,6 +22,25 @@ function isPlainObject(v) {
   return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
 }
 
+function extractPrincipalName(raw) {
+  if (typeof raw === 'string') return raw.trim() || null;
+  if (raw && typeof raw === 'object') {
+    const p = raw.principal || raw.sub;
+    return typeof p === 'string' ? p.trim() || null : null;
+  }
+  return null;
+}
+
+function isAdminPrincipal(actor, policy = {}) {
+  const adminRoles = Array.isArray(policy.adminRoles) && policy.adminRoles.length
+    ? policy.adminRoles
+    : ['admin', 'gateway-admin'];
+  const roles = Array.isArray(actor?.roles) ? actor.roles : [];
+  if (roles.some(r => adminRoles.includes(r))) return true;
+  const adminPrincipals = Array.isArray(policy.adminPrincipals) ? policy.adminPrincipals : [];
+  return Boolean(actor?.principal && adminPrincipals.includes(actor.principal));
+}
+
 /**
  * Stateless, replaceable containerized Aperture Chronicle satellite.
  * - Registers on Aperture Gateway as `(service: "chronicle", role: "provider", generation)`.
@@ -66,21 +85,62 @@ export function createChronicleSatellite({
   let draining = false;
   let closed = false;
 
-  async function fetchGatewaySnapshot() {
-    const [machinesRes, sessionsRes, tasksRes, handoffsRes, assetsRes] = await Promise.all([
-      gwState.listMachines().catch(() => []),
-      gwState.listSessions().catch(() => []),
-      gwState.listTasks().catch(() => []),
-      gwState.listHandoffs().catch(() => []),
-      gwState.listAssets().catch(() => []),
-    ]);
-    return {
-      machines: asList(machinesRes, 'machines'),
-      sessions: asList(sessionsRes, 'sessions'),
-      tasks: asList(tasksRes, 'tasks'),
-      handoffs: asList(handoffsRes, 'handoffs'),
-      assets: asList(assetsRes, 'assets'),
-    };
+  function authorizeCaller(actor) {
+    if (!actor || typeof actor.principal !== 'string' || !actor.principal) {
+      throw new ChronicleError('unauthorized', 'Authenticated Gateway principal is required for Chronicle operations');
+    }
+    if (isAdminPrincipal(actor, policy)) return { admin: true };
+    if (Array.isArray(policy.allowedPrincipals) && policy.allowedPrincipals.length > 0) {
+      if (!policy.allowedPrincipals.includes(actor.principal)) {
+        throw new ChronicleError('forbidden', `Principal "${actor.principal}" is not in Chronicle allowedPrincipals`);
+      }
+      return { admin: false };
+    }
+    if (policy.allowNonAdminReads === true) return { admin: false };
+    throw new ChronicleError('forbidden', 'Chronicle fleet state operations require an admin or explicitly allowed principal');
+  }
+
+  function canReadSessionLogs(actor) {
+    if (isAdminPrincipal(actor, policy)) return true;
+    if (Array.isArray(policy.sessionLogAllowedPrincipals) && policy.sessionLogAllowedPrincipals.length > 0) {
+      return Boolean(actor?.principal && policy.sessionLogAllowedPrincipals.includes(actor.principal));
+    }
+    return policy.allowNonAdminSessionLogs === true;
+  }
+
+  function isCurrentlyRegistered() {
+    return Boolean(!draining && !closed && connector.connected && registration?.registrationId);
+  }
+
+  async function listAllPaginated(listFn, key, pageSize = 200, maxPages = 50) {
+    const all = [];
+    for (let page = 0; page < maxPages; page++) {
+      const offset = page * pageSize;
+      const res = await listFn({ limit: pageSize, offset });
+      const items = asList(res, key);
+      all.push(...items);
+      if (items.length < pageSize) break;
+    }
+    return all;
+  }
+
+  async function fetchGatewaySnapshot({ optional = false } = {}) {
+    try {
+      const [machines, sessions, tasks, handoffs, assets] = await Promise.all([
+        listAllPaginated(f => gwState.listMachines(f), 'machines'),
+        listAllPaginated(f => gwState.listSessions(f), 'sessions'),
+        listAllPaginated(f => gwState.listTasks(f), 'tasks'),
+        listAllPaginated(f => gwState.listHandoffs(f), 'handoffs'),
+        listAllPaginated(f => gwState.listAssets(f), 'assets'),
+      ]);
+      return { machines, sessions, tasks, handoffs, assets };
+    } catch (err) {
+      const msg = err?.message || String(err);
+      if (optional) {
+        return { machines: [], sessions: [], tasks: [], handoffs: [], assets: [], gatewayUnavailable: msg };
+      }
+      throw new ChronicleError('gateway-unavailable', `Failed to read Gateway central state: ${msg}`);
+    }
   }
 
   async function getQuotaAuthHeader(prov) {
@@ -93,25 +153,29 @@ export function createChronicleSatellite({
       runtimeDir: vault?.runtimeDir || null,
       scopeKey: vault?.scopeKey || 'default',
     });
-    if (!res?.ok || !res.headerValue) {
+    const headerValue = res?.authorization || res?.headerValue || null;
+    if (!res?.ok || !headerValue) {
       throw new ChronicleError('vault-refused', `Vault refused quota auth (${res?.code || 'unavailable'}): ${res?.error || 'no token'}`);
     }
-    return { headerName: res.headerName || 'Authorization', headerValue: res.headerValue };
+    return { headerName: res.headerName || 'Authorization', headerValue };
   }
 
-function clampPositiveInt(raw, maxAllowed) {
-  if (raw === undefined || raw === null) return maxAllowed;
-  const n = Number(raw);
-  if (!Number.isInteger(n) || n < 1) {
-    throw new ChronicleError('invalid-input', `Expected positive integer (got ${String(raw)})`);
+  function clampPositiveInt(raw, maxAllowed) {
+    if (raw === undefined || raw === null) return maxAllowed;
+    const n = Number(raw);
+    if (!Number.isInteger(n) || n < 1) {
+      throw new ChronicleError('invalid-input', `Expected positive integer (got ${String(raw)})`);
+    }
+    return Math.min(n, maxAllowed);
   }
-  return Math.min(n, maxAllowed);
-}
 
-  async function dispatchOp(op, params) {
+  async function dispatchOp(op, params, actor) {
     if (!isPlainObject(params)) {
       throw new ChronicleError('invalid-input', 'params must be a JSON object');
     }
+    authorizeCaller(actor);
+    const allowedLogs = canReadSessionLogs(actor);
+
     switch (op) {
       case 'status':
         return {
@@ -121,19 +185,24 @@ function clampPositiveInt(raw, maxAllowed) {
           generation,
           containerId,
           draining,
-          registered: Boolean(registration?.registered),
+          registered: isCurrentlyRegistered(),
+          registrationId: isCurrentlyRegistered() ? registration.registrationId : null,
           stateless: true,
           redactSecrets,
-          sessionRoots: sessionRoots.map(r => ({ id: r.id, containerPath: r.containerPath, readOnly: true })),
+          sessionRoots: allowedLogs
+            ? sessionRoots.map(r => ({ id: r.id, containerPath: r.containerPath, readOnly: true }))
+            : [],
           quotaProviders: quotaProviders.map(p => ({ id: p.id, kind: p.kind, unit: p.unit })),
         };
       case 'digest': {
         if (!params.sessionId) throw new ChronicleError('invalid-input', 'digest requires params.sessionId');
         const state = await fetchGatewaySnapshot();
-        const local = readBoundedSessionEvents(params.sessionId, sessionRoots, {
-          maxEvents: clampPositiveInt(params.maxEvents, maxEventsPerSession),
-          redactSecrets,
-        });
+        const local = allowedLogs
+          ? readBoundedSessionEvents(params.sessionId, sessionRoots, {
+            maxEvents: clampPositiveInt(params.maxEvents, maxEventsPerSession),
+            redactSecrets,
+          })
+          : { events: [], sourceFile: null, truncated: false };
         return collateSessionDigest({
           sessionId: params.sessionId,
           state,
@@ -147,7 +216,7 @@ function clampPositiveInt(raw, maxAllowed) {
       }
       case 'ramp-up': {
         const state = await fetchGatewaySnapshot();
-        const local = params.sessionId
+        const local = (params.sessionId && allowedLogs)
           ? readBoundedSessionEvents(params.sessionId, sessionRoots, {
             maxEvents: clampPositiveInt(params.maxEvents, maxEventsPerSession),
             redactSecrets,
@@ -175,7 +244,7 @@ function clampPositiveInt(raw, maxAllowed) {
         });
       }
       case 'quota': {
-        const state = await fetchGatewaySnapshot();
+        const state = await fetchGatewaySnapshot({ optional: true });
         const filteredProviders = params.providerId
           ? quotaProviders.filter(p => p.id === params.providerId)
           : quotaProviders;
@@ -192,11 +261,18 @@ function clampPositiveInt(raw, maxAllowed) {
     }
   }
 
-  function handleStream(stream) {
+  function handleStream(stream, ctx = {}) {
     if (draining || closed) {
       stream.end(0, 'satellite-draining');
       return;
     }
+    const actor = {
+      principal: extractPrincipalName(ctx.consumerPrincipal) || extractPrincipalName(ctx),
+      roles: Array.isArray(ctx.consumerPrincipal?.roles)
+        ? ctx.consumerPrincipal.roles
+        : (Array.isArray(ctx.consumerRoles) ? ctx.consumerRoles : (Array.isArray(ctx.roles) ? ctx.roles : [])),
+      sourceMachineId: ctx.consumerMachineId || ctx.sourceMachineId || null,
+    };
     activeStreams.add(stream);
 
     const sendReply = payload => {
@@ -236,7 +312,7 @@ function clampPositiveInt(raw, maxAllowed) {
         }
         const task = (async () => {
           try {
-            const result = await dispatchOp(req.op, req.params || {});
+            const result = await dispatchOp(req.op, req.params || {}, actor);
             sendReply({ id, ok: true, result });
           } catch (err) {
             if (err?.name !== 'ChronicleError') onError?.(err, { op: req?.op });
@@ -278,14 +354,20 @@ function clampPositiveInt(raw, maxAllowed) {
     return {
       machineId,
       generation,
-      registered: Boolean(registration?.registered),
+      registered: isCurrentlyRegistered(),
+      registrationId: isCurrentlyRegistered() ? registration.registrationId : null,
     };
   }
 
   async function drain({ graceMs = drainGraceMs } = {}) {
     if (closed) return;
     draining = true;
-    try { await registration?.drain?.(); } catch {}
+    // Deregister BEFORE waiting for in-flight work so Gateway stops routing new streams immediately.
+    if (registration) {
+      const reg = registration;
+      registration = null;
+      try { await reg.deregister?.(); } catch (err) { onError?.(err, { phase: 'drain.deregister' }); }
+    }
     const deadline = Date.now() + Math.max(0, graceMs);
     while (inFlight.size > 0 && Date.now() < deadline) {
       await Promise.race([
@@ -297,7 +379,6 @@ function clampPositiveInt(raw, maxAllowed) {
       try { s.end(0, 'satellite-closed'); } catch {}
     }
     activeStreams.clear();
-    try { await registration?.unregister?.(); } catch {}
     if (ownsStateClient) {
       try { gwState.close(); } catch {}
     }
@@ -309,7 +390,7 @@ function clampPositiveInt(raw, maxAllowed) {
     drain,
     get generation() { return generation; },
     get draining() { return draining; },
-    get registered() { return Boolean(registration?.registered); },
-    get registrationId() { return registration?.registrationId || null; },
+    get registered() { return isCurrentlyRegistered(); },
+    get registrationId() { return isCurrentlyRegistered() ? registration.registrationId : null; },
   };
 }

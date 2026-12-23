@@ -3,7 +3,7 @@ import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { openStdioCommandCarrier } from '../gateway/carriers.mjs';
-import { waitForValidConfig, watchConfigFiles } from '../gateway/cli.mjs';
+import { buildAuthCmdCleanEnv, waitForValidConfig, watchConfigFiles } from '../gateway/cli.mjs';
 import { createGatewayConnector, defaultConnectorPipe } from '../gateway/connector.mjs';
 import { assertValidNamespace } from '../gateway/ssh-config.mjs';
 import { readVersionedState } from '../state-contract.mjs';
@@ -104,6 +104,7 @@ export async function resolveChronicleGatewayAuth(cfgPath, authCfg, vaultCfg = n
   if (authCfg.kind === 'command' && Array.isArray(authCfg.command) && authCfg.command.length) {
     const res = spawnSync(authCfg.command[0], authCfg.command.slice(1), {
       encoding: 'utf8',
+      env: buildAuthCmdCleanEnv(),
       windowsHide: true,
       timeout: authCfg.timeoutMs || 15_000,
     });
@@ -192,7 +193,11 @@ export async function main(argv = process.argv.slice(2)) {
         const cfg = loadChronicleConfig(cfgPath);
         let openCarrier = null;
         if (Array.isArray(cfg.gateway.carrierCommand) && cfg.gateway.carrierCommand.length) {
-          openCarrier = () => openStdioCommandCarrier(cfg.gateway.carrierCommand[0], cfg.gateway.carrierCommand.slice(1));
+          openCarrier = () => openStdioCommandCarrier(
+            cfg.gateway.carrierCommand[0],
+            cfg.gateway.carrierCommand.slice(1),
+            { env: buildAuthCmdCleanEnv() },
+          );
         }
 
         const connector = createGatewayConnector({
@@ -280,7 +285,10 @@ export async function main(argv = process.argv.slice(2)) {
             resolveReload();
           };
           activeDrain = drainAll;
-          const watchTargets = [cfgPath, ...(Array.isArray(cfg.watchFiles) ? cfg.watchFiles : [])];
+          const tokenWatch = cfg.gateway.auth?.tokenFile
+            ? [resolve(dirname(cfgPath), cfg.gateway.auth.tokenFile)]
+            : [];
+          const watchTargets = [...new Set([cfgPath, ...tokenWatch, ...(Array.isArray(cfg.watchFiles) ? cfg.watchFiles : [])])];
           const stopWatch = watchConfigFiles(watchTargets, changedPath => {
             console.log(JSON.stringify({ event: 'chronicle-satellite-config-changed', path: changedPath }));
             drainAll('config-changed');

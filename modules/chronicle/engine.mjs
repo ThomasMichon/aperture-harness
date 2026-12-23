@@ -1,4 +1,7 @@
-import { closeSync, existsSync, lstatSync, openSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
+import {
+  closeSync, constants as fsConstants, existsSync, fstatSync, openSync, readFileSync,
+  readSync, realpathSync, statSync,
+} from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import {
   CHRONICLE_SCHEMA_VERSION, ChronicleError, DEFAULT_MAX_DIGEST_BYTES,
@@ -13,6 +16,8 @@ const SECRET_PATTERNS = [
   /\b(Bearer\s+)[A-Za-z0-9._~+/-]{16,}=*/gu,
   /\b(gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{12,})\b/gu,
 ];
+
+const OPEN_TASK_STATUSES = new Set(['queued', 'claimed', 'running', 'waiting', 'suspended']);
 
 export function redactSecretsText(text) {
   if (typeof text !== 'string' || !text) return String(text ?? '');
@@ -36,6 +41,13 @@ function clipText(text, maxChars) {
   return `${s.slice(0, Math.max(0, maxChars - 1))}…`;
 }
 
+function normalizeTimestamp(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  const ms = Date.parse(raw);
+  if (!Number.isFinite(ms)) return null;
+  return new Date(ms).toISOString();
+}
+
 function isContainedInRoot(realCandidate, realRoot) {
   if (realCandidate === realRoot) return true;
   const prefix = realRoot.endsWith(sep) ? realRoot : `${realRoot}${sep}`;
@@ -44,7 +56,7 @@ function isContainedInRoot(realCandidate, realRoot) {
 
 /**
  * Safely reads bounded NDJSON events for a session from configured `:ro` sessionRoots,
- * enforcing path containment and byte/event caps without ever escaping the mounted root.
+ * resolving full realpaths (catching parent-dir symlinks) and opening with O_NOFOLLOW + fstat.
  */
 export function readBoundedSessionEvents(sessionId, sessionRoots = [], {
   maxEvents = DEFAULT_MAX_EVENTS_PER_SESSION,
@@ -68,28 +80,25 @@ export function readBoundedSessionEvents(sessionId, sessionRoots = [], {
       join(realRoot, `${safeId}.jsonl`),
     ];
     for (const cand of candidates) {
-      if (!existsSync(cand)) continue;
-      let lst;
-      try { lst = lstatSync(cand); }
+      let realCand;
+      try { realCand = realpathSync(cand); }
       catch { continue; }
-      if (lst.isSymbolicLink()) {
-        let target;
-        try { target = realpathSync(cand); }
-        catch { continue; }
-        if (!isContainedInRoot(target, realRoot)) continue;
-      }
-      let st;
-      try { st = statSync(cand); }
-      catch { continue; }
-      if (!st.isFile()) continue;
+      if (!isContainedInRoot(realCand, realRoot)) continue;
 
-      sourceFile = `${root.id}:${safeId}`;
-      const startOffset = st.size > maxFileBytes ? st.size - maxFileBytes : 0;
-      const readLen = Math.min(st.size, maxFileBytes);
-      const buf = Buffer.allocUnsafe(readLen);
-      const fd = openSync(cand, 'r');
+      const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW || 0);
+      let fd;
+      try { fd = openSync(realCand, openFlags); }
+      catch { continue; }
+
       let bytesRead = 0;
+      let startOffset = 0;
+      let buf;
       try {
+        const st = fstatSync(fd);
+        if (!st.isFile()) continue;
+        startOffset = st.size > maxFileBytes ? st.size - maxFileBytes : 0;
+        const readLen = Math.min(st.size, maxFileBytes);
+        buf = Buffer.allocUnsafe(readLen);
         while (bytesRead < readLen) {
           const n = readSync(fd, buf, bytesRead, readLen - bytesRead, startOffset + bytesRead);
           if (n <= 0) break;
@@ -98,10 +107,11 @@ export function readBoundedSessionEvents(sessionId, sessionRoots = [], {
       } finally {
         closeSync(fd);
       }
+
+      sourceFile = `${root.id}:${safeId}`;
       let boundedRaw = buf.subarray(0, bytesRead).toString('utf8');
       if (startOffset > 0) {
         truncated = true;
-        // Drop potentially partial first line when seeking into the tail of a large file.
         const nl = boundedRaw.indexOf('\n');
         boundedRaw = nl === -1 ? '' : boundedRaw.slice(nl + 1);
       }
@@ -112,8 +122,8 @@ export function readBoundedSessionEvents(sessionId, sessionRoots = [], {
           const obj = JSON.parse(line);
           if (!obj || typeof obj !== 'object') continue;
           events.push({
-            type: String(obj.type || obj.kind || 'event'),
-            timestamp: obj.timestamp || obj.at || obj.createdAt || null,
+            type: clipText(maybeRedact(obj.type || obj.kind || 'event', redactSecrets), 80),
+            timestamp: normalizeTimestamp(obj.timestamp || obj.at || obj.createdAt),
             summary: clipText(
               maybeRedact(
                 obj.summary || obj.message || obj.content || obj.text || obj.toolName || '',
@@ -140,6 +150,108 @@ function parseTimeMs(iso) {
 function isLiveLease(lease, nowMs) {
   if (!lease || typeof lease !== 'object' || !lease.expiresAt) return false;
   return parseTimeMs(lease.expiresAt) > nowMs;
+}
+
+function taskMatchesSession(t, sessionId) {
+  return t.sessionId === sessionId
+    || t.claim?.sessionId === sessionId
+    || t.claimedBy === sessionId
+    || t.ownerSessionId === sessionId
+    || t.metadata?.sessionId === sessionId;
+}
+
+function taskMatchesMachine(t, machineId) {
+  return t.targetMachineId === machineId
+    || t.claim?.machineId === machineId
+    || t.machineId === machineId;
+}
+
+function handoffMatchesSession(h, sessionId) {
+  return h.sourceSessionId === sessionId
+    || h.claimedBy?.sessionId === sessionId
+    || h.fromSessionId === sessionId
+    || h.toSessionId === sessionId
+    || h.claimedBy === sessionId;
+}
+
+function handoffMatchesMachine(h, machineId) {
+  return h.sourceMachineId === machineId
+    || h.targetMachineId === machineId
+    || h.claimedBy?.machineId === machineId;
+}
+
+function assetMatchesSession(a, sessionId, session = null) {
+  return a.lease?.sessionId === sessionId
+    || (session?.worktreeAssetId && a.assetId === session.worktreeAssetId)
+    || a.owner === sessionId
+    || a.lease?.holder === sessionId;
+}
+
+function handoffDisplaySummary(h, redactSecrets) {
+  const raw = h.payload?.summary || h.title || h.summary || '';
+  return clipText(maybeRedact(raw, redactSecrets), 300);
+}
+
+function renderDigestMarkdown(digest) {
+  const mdLines = [
+    `# Session Digest: ${digest.sessionId}`,
+    `- Status: ${digest.session.status}${digest.session.machineId ? ` (${digest.session.machineId})` : ''}`,
+    ...(digest.session.title ? [`- Title: ${digest.session.title}`] : []),
+    ...(digest.session.activity ? [`- Activity: ${digest.session.activity}`] : []),
+    `- Counts: ${digest.counts.tasks} tasks (${digest.counts.openTasks} open), ${digest.counts.handoffs} handoffs, ${digest.counts.assets} assets, ${digest.timeline.length} timeline events`,
+  ];
+  if (digest.tasks.length) {
+    mdLines.push('', '## Tasks', ...digest.tasks.slice(0, 20).map(t => `- [${t.status}] ${t.taskId}: ${t.title}`));
+  }
+  if (digest.handoffs.length) {
+    mdLines.push('', '## Handoffs', ...digest.handoffs.slice(0, 10).map(h => `- [${h.status}] ${h.handoffId}: ${h.summary}`));
+  }
+  if (digest.assets.length) {
+    mdLines.push('', '## Assets', ...digest.assets.slice(0, 20).map(a => `- ${a.machineId}:${a.path}${a.branch ? ` (${a.branch})` : ''}${a.leaseActive ? ' [leased]' : ''}`));
+  }
+  return mdLines.join('\n');
+}
+
+function renderRampUpMarkdown(briefing) {
+  const { sessionId, machineId } = briefing.scope;
+  const md = [
+    `# Ramp-Up Briefing${sessionId ? `: ${sessionId}` : (machineId ? `: ${machineId}` : ' (Fleet)')}`,
+    ...(briefing.goal ? [`- Goal: ${briefing.goal}`] : []),
+    ...(briefing.currentActivity ? [`- Current activity: ${briefing.currentActivity}`] : []),
+    `- Active sessions: ${briefing.activeSessions.length} · Open tasks: ${briefing.openTasks.length} · Pending handoffs: ${briefing.pendingHandoffs.length} · Active leases: ${briefing.activeLeases.length}`,
+    '',
+    '## Next Actions',
+    ...briefing.nextActions.map(a => `- ${a}`),
+  ];
+  return md.join('\n');
+}
+
+function fitResponseToMaxBytes(doc, renderMd, trimOrder, maxBytes, label) {
+  doc.markdown = renderMd(doc);
+  const measure = () => Buffer.byteLength(JSON.stringify(doc), 'utf8');
+  if (measure() <= maxBytes) return doc;
+
+  for (const field of trimOrder) {
+    while (Array.isArray(doc[field]) && doc[field].length > 0 && measure() > maxBytes) {
+      if (field === 'timeline' || field === 'recentEvents') doc[field].shift();
+      else doc[field].pop();
+      doc.truncated = true;
+      doc.markdown = renderMd(doc);
+    }
+    if (measure() <= maxBytes) return doc;
+  }
+
+  // Final pass: shrink markdown itself while preserving structure.
+  while (doc.markdown.length > 0 && measure() > maxBytes) {
+    const excess = measure() - maxBytes;
+    const cut = Math.max(16, Math.min(doc.markdown.length, excess + 16));
+    doc.markdown = doc.markdown.length > cut ? `${doc.markdown.slice(0, doc.markdown.length - cut)}…` : '';
+    doc.truncated = true;
+  }
+  if (measure() > maxBytes) {
+    throw new ChronicleError('budget-exceeded', `${label} minimum response exceeds maxBytes (${maxBytes})`);
+  }
+  return doc;
 }
 
 /**
@@ -169,46 +281,35 @@ export function collateSessionDigest({
   }
 
   const nowMs = parseTimeMs(nowIso());
-  const relatedTasks = tasks.filter(t =>
-    t.sessionId === safeId
-    || t.claimedBy === safeId
-    || t.ownerSessionId === safeId
-    || t.metadata?.sessionId === safeId,
-  ).map(t => ({
+  const relatedTasks = tasks.filter(t => taskMatchesSession(t, safeId)).map(t => ({
     taskId: t.taskId,
     title: clipText(maybeRedact(t.title || t.taskId, redactSecrets), 200),
     status: t.status,
-    updatedAt: t.updatedAt || t.createdAt || null,
+    updatedAt: normalizeTimestamp(t.updatedAt || t.createdAt),
   }));
 
-  const relatedHandoffs = handoffs.filter(h =>
-    h.fromSessionId === safeId || h.toSessionId === safeId || h.claimedBy === safeId,
-  ).map(h => ({
+  const relatedHandoffs = handoffs.filter(h => handoffMatchesSession(h, safeId)).map(h => ({
     handoffId: h.handoffId,
     status: h.status,
-    fromSessionId: h.fromSessionId || null,
-    toSessionId: h.toSessionId || null,
-    summary: clipText(maybeRedact(h.summary || '', redactSecrets), 300),
-    updatedAt: h.updatedAt || h.createdAt || null,
+    sourceSessionId: h.sourceSessionId || h.fromSessionId || null,
+    claimedBySessionId: h.claimedBy?.sessionId || h.toSessionId || null,
+    summary: handoffDisplaySummary(h, redactSecrets),
+    updatedAt: normalizeTimestamp(h.updatedAt || h.createdAt),
   }));
 
-  const relatedAssets = assets.filter(a =>
-    a.owner === safeId
-    || a.lease?.holder === safeId
-    || (session?.machineId && a.machineId === session.machineId && a.lease?.holder === session.sessionId),
-  ).map(a => ({
+  const relatedAssets = assets.filter(a => assetMatchesSession(a, safeId, session)).map(a => ({
     assetId: a.assetId,
     machineId: a.machineId,
     kind: a.kind || 'worktree',
-    path: a.path,
-    repo: a.repo || null,
-    branch: a.branch || null,
+    path: maybeRedact(a.path || '', redactSecrets),
+    repo: a.repo ? maybeRedact(a.repo, redactSecrets) : null,
+    branch: a.branch ? maybeRedact(a.branch, redactSecrets) : null,
     leaseActive: isLiveLease(a.lease, nowMs),
   }));
 
   const timeline = localEvents.map(ev => ({
-    type: ev.type,
-    timestamp: ev.timestamp || null,
+    type: clipText(maybeRedact(ev.type || 'event', redactSecrets), 80),
+    timestamp: normalizeTimestamp(ev.timestamp),
     summary: clipText(maybeRedact(ev.summary || '', redactSecrets), 300),
   }));
 
@@ -222,16 +323,17 @@ export function collateSessionDigest({
         sessionId: session.sessionId,
         machineId: session.machineId || null,
         status: session.status || 'unknown',
-        backend: session.backend || null,
+        provider: session.provider || session.backend || null,
+        worktreeAssetId: session.worktreeAssetId || null,
         title: clipText(maybeRedact(session.title || '', redactSecrets), 240),
         activity: clipText(maybeRedact(session.activity || '', redactSecrets), 300),
-        createdAt: session.createdAt || null,
-        updatedAt: session.updatedAt || null,
+        createdAt: normalizeTimestamp(session.createdAt),
+        updatedAt: normalizeTimestamp(session.updatedAt),
       }
       : { sessionId: safeId, status: 'local-only' },
     counts: {
       tasks: relatedTasks.length,
-      openTasks: relatedTasks.filter(t => ['queued', 'claimed', 'running', 'suspended'].includes(t.status)).length,
+      openTasks: relatedTasks.filter(t => OPEN_TASK_STATUSES.has(t.status)).length,
       handoffs: relatedHandoffs.length,
       assets: relatedAssets.length,
       events: timeline.length,
@@ -242,32 +344,10 @@ export function collateSessionDigest({
     timeline,
     sourceFile,
     truncated: Boolean(eventsTruncated),
+    markdown: '',
   };
 
-  // Enforce hard byte budget on returned digest by dropping oldest timeline entries first.
-  while (digest.timeline.length > 0 && Buffer.byteLength(JSON.stringify(digest), 'utf8') > maxBytes) {
-    digest.timeline.shift();
-    digest.truncated = true;
-  }
-
-  const mdLines = [
-    `# Session Digest: ${digest.sessionId}`,
-    `- Status: ${digest.session.status}${digest.session.machineId ? ` (${digest.session.machineId})` : ''}`,
-    ...(digest.session.title ? [`- Title: ${digest.session.title}`] : []),
-    ...(digest.session.activity ? [`- Activity: ${digest.session.activity}`] : []),
-    `- Counts: ${digest.counts.tasks} tasks (${digest.counts.openTasks} open), ${digest.counts.handoffs} handoffs, ${digest.counts.assets} assets, ${digest.timeline.length} timeline events`,
-  ];
-  if (digest.tasks.length) {
-    mdLines.push('', '## Tasks', ...digest.tasks.slice(0, 20).map(t => `- [${t.status}] ${t.taskId}: ${t.title}`));
-  }
-  if (digest.handoffs.length) {
-    mdLines.push('', '## Handoffs', ...digest.handoffs.slice(0, 10).map(h => `- [${h.status}] ${h.handoffId}: ${h.summary}`));
-  }
-  if (digest.assets.length) {
-    mdLines.push('', '## Assets', ...digest.assets.slice(0, 20).map(a => `- ${a.machineId}:${a.path}${a.branch ? ` (${a.branch})` : ''}${a.leaseActive ? ' [leased]' : ''}`));
-  }
-  digest.markdown = mdLines.join('\n');
-  return digest;
+  return fitResponseToMaxBytes(digest, renderDigestMarkdown, ['timeline', 'assets', 'handoffs', 'tasks'], maxBytes, 'Session digest');
 }
 
 /**
@@ -283,20 +363,22 @@ export function buildRampUpBriefing({
   nowIso = () => new Date().toISOString(),
 } = {}) {
   const nowMs = parseTimeMs(nowIso());
-  const sessions = (Array.isArray(state.sessions) ? state.sessions : [])
-    .filter(s => (!sessionId || s.sessionId === sessionId) && (!machineId || s.machineId === machineId));
+  const allSessions = Array.isArray(state.sessions) ? state.sessions : [];
+  const sessions = allSessions.filter(s => (!sessionId || s.sessionId === sessionId) && (!machineId || s.machineId === machineId));
+  const primarySession = sessionId ? sessions[0] || null : null;
+
   const tasks = (Array.isArray(state.tasks) ? state.tasks : [])
-    .filter(t => (!sessionId || t.sessionId === sessionId || t.claimedBy === sessionId || t.ownerSessionId === sessionId)
-      && (!machineId || t.targetMachineId === machineId || t.machineId === machineId));
+    .filter(t => (!sessionId || taskMatchesSession(t, sessionId))
+      && (!machineId || taskMatchesMachine(t, machineId)));
   const handoffs = (Array.isArray(state.handoffs) ? state.handoffs : [])
-    .filter(h => (!sessionId || h.fromSessionId === sessionId || h.toSessionId === sessionId));
+    .filter(h => (!sessionId || handoffMatchesSession(h, sessionId))
+      && (!machineId || handoffMatchesMachine(h, machineId)));
   const assets = (Array.isArray(state.assets) ? state.assets : [])
     .filter(a => (!machineId || a.machineId === machineId)
-      && (!sessionId || a.owner === sessionId || a.lease?.holder === sessionId));
+      && (!sessionId || assetMatchesSession(a, sessionId, primarySession)));
 
-  const primarySession = sessionId ? sessions[0] || null : null;
   const openTasks = tasks
-    .filter(t => !['completed', 'cancelled', 'failed'].includes(t.status))
+    .filter(t => OPEN_TASK_STATUSES.has(t.status) || !['completed', 'cancelled', 'failed'].includes(t.status))
     .slice(0, 15)
     .map(t => ({
       taskId: t.taskId,
@@ -309,7 +391,7 @@ export function buildRampUpBriefing({
     .map(h => ({
       handoffId: h.handoffId,
       status: h.status,
-      summary: clipText(maybeRedact(h.summary || '', redactSecrets), 240),
+      summary: handoffDisplaySummary(h, redactSecrets),
       nextSteps: clipText(maybeRedact(h.payload?.nextSteps || '', redactSecrets), 240),
     }));
   const activeLeases = assets
@@ -318,9 +400,10 @@ export function buildRampUpBriefing({
     .map(a => ({
       assetId: a.assetId,
       machineId: a.machineId,
-      path: a.path,
+      path: maybeRedact(a.path || '', redactSecrets),
       holder: a.lease?.holder || null,
-      expiresAt: a.lease?.expiresAt || null,
+      sessionId: a.lease?.sessionId || null,
+      expiresAt: normalizeTimestamp(a.lease?.expiresAt),
     }));
 
   const nextActions = [];
@@ -335,8 +418,8 @@ export function buildRampUpBriefing({
   }
 
   const recentEvents = localEvents.slice(-10).map(ev => ({
-    type: ev.type,
-    timestamp: ev.timestamp || null,
+    type: clipText(maybeRedact(ev.type || 'event', redactSecrets), 80),
+    timestamp: normalizeTimestamp(ev.timestamp),
     summary: clipText(maybeRedact(ev.summary || '', redactSecrets), 200),
   }));
 
@@ -358,24 +441,10 @@ export function buildRampUpBriefing({
     recentEvents,
     nextActions: nextActions.slice(0, 10),
     truncated: false,
+    markdown: '',
   };
 
-  while (briefing.recentEvents.length > 0 && Buffer.byteLength(JSON.stringify(briefing), 'utf8') > maxBytes) {
-    briefing.recentEvents.shift();
-    briefing.truncated = true;
-  }
-
-  const md = [
-    `# Ramp-Up Briefing${sessionId ? `: ${sessionId}` : (machineId ? `: ${machineId}` : ' (Fleet)')}`,
-    ...(briefing.goal ? [`- Goal: ${briefing.goal}`] : []),
-    ...(briefing.currentActivity ? [`- Current activity: ${briefing.currentActivity}`] : []),
-    `- Active sessions: ${briefing.activeSessions.length} · Open tasks: ${briefing.openTasks.length} · Pending handoffs: ${briefing.pendingHandoffs.length} · Active leases: ${briefing.activeLeases.length}`,
-    '',
-    '## Next Actions',
-    ...briefing.nextActions.map(a => `- ${a}`),
-  ];
-  briefing.markdown = md.join('\n');
-  return briefing;
+  return fitResponseToMaxBytes(briefing, renderRampUpMarkdown, ['recentEvents', 'activeLeases', 'activeSessions', 'openTasks', 'pendingHandoffs'], maxBytes, 'Ramp-up briefing');
 }
 
 /**
@@ -404,18 +473,18 @@ export function prepareActivityLog({
       machineId: s.machineId || null,
       status: s.status,
       title: clipText(maybeRedact(s.title || '', redactSecrets), 200),
-      updatedAt: s.updatedAt || s.createdAt || null,
+      updatedAt: normalizeTimestamp(s.updatedAt || s.createdAt),
     }));
 
   const tasks = (Array.isArray(state.tasks) ? state.tasks : [])
-    .filter(t => (!machineId || t.targetMachineId === machineId || t.machineId === machineId) && parseTimeMs(t.updatedAt || t.createdAt) >= sinceMs)
+    .filter(t => (!machineId || taskMatchesMachine(t, machineId)) && parseTimeMs(t.updatedAt || t.createdAt) >= sinceMs)
     .sort((a, b) => parseTimeMs(b.updatedAt || b.createdAt) - parseTimeMs(a.updatedAt || a.createdAt))
     .slice(0, cap)
     .map(t => ({
       taskId: t.taskId,
       status: t.status,
       title: clipText(maybeRedact(t.title || t.taskId, redactSecrets), 200),
-      updatedAt: t.updatedAt || t.createdAt || null,
+      updatedAt: normalizeTimestamp(t.updatedAt || t.createdAt),
     }));
 
   const machines = Array.isArray(state.machines) ? state.machines : [];
@@ -535,7 +604,12 @@ export async function collectQuotaSnapshot({
         const timer = setTimeout(() => controller.abort(), prov.timeoutMs || 10_000);
         timer.unref?.();
         try {
-          const res = await fetchImpl(prov.endpoint, { method: 'GET', headers, signal: controller.signal });
+          const res = await fetchImpl(prov.endpoint, {
+            method: 'GET',
+            headers,
+            redirect: 'error',
+            signal: controller.signal,
+          });
           if (!res.ok) {
             throw new Error(`HTTP ${res.status}`);
           }
@@ -563,19 +637,23 @@ export async function collectQuotaSnapshot({
     }
   }
 
-  // Aggregate any recorded usage telemetry on Gateway sessions without inventing 0 when absent.
-  const sessions = Array.isArray(state.sessions) ? state.sessions : [];
+  // Aggregate any recorded usage telemetry on Gateway sessions, tracking evidence per counter
+  // so missing counters remain `null` while explicit `0` values remain `0`.
+  const sessions = Array.isArray(state?.sessions) ? state.sessions : [];
   let sessionsWithUsage = 0;
   let totalInputTokens = 0;
   let totalOutputTokens = 0;
   let totalRequests = 0;
+  let hasInputTokens = false;
+  let hasOutputTokens = false;
+  let hasRequests = false;
   for (const s of sessions) {
     const u = s?.metadata?.usage;
     if (!u || typeof u !== 'object') continue;
     let counted = false;
-    if (typeof u.inputTokens === 'number' && Number.isFinite(u.inputTokens)) { totalInputTokens += u.inputTokens; counted = true; }
-    if (typeof u.outputTokens === 'number' && Number.isFinite(u.outputTokens)) { totalOutputTokens += u.outputTokens; counted = true; }
-    if (typeof u.requests === 'number' && Number.isFinite(u.requests)) { totalRequests += u.requests; counted = true; }
+    if (typeof u.inputTokens === 'number' && Number.isFinite(u.inputTokens)) { totalInputTokens += u.inputTokens; hasInputTokens = true; counted = true; }
+    if (typeof u.outputTokens === 'number' && Number.isFinite(u.outputTokens)) { totalOutputTokens += u.outputTokens; hasOutputTokens = true; counted = true; }
+    if (typeof u.requests === 'number' && Number.isFinite(u.requests)) { totalRequests += u.requests; hasRequests = true; counted = true; }
     if (counted) sessionsWithUsage += 1;
   }
 
@@ -590,20 +668,29 @@ export async function collectQuotaSnapshot({
     observedAt,
     status: overallStatus,
     providers: entries,
-    gatewayUsage: sessionsWithUsage > 0
+    gatewayUsage: state?.gatewayUnavailable
       ? {
-        status: 'ok',
-        sessionsWithUsage,
-        totalInputTokens,
-        totalOutputTokens,
-        totalRequests,
-      }
-      : {
         status: 'unavailable',
-        sessionsWithUsage: 0,
+        reason: state.gatewayUnavailable,
+        sessionsWithUsage: null,
         totalInputTokens: null,
         totalOutputTokens: null,
         totalRequests: null,
-      },
+      }
+      : (sessionsWithUsage > 0
+        ? {
+          status: 'ok',
+          sessionsWithUsage,
+          totalInputTokens: hasInputTokens ? totalInputTokens : null,
+          totalOutputTokens: hasOutputTokens ? totalOutputTokens : null,
+          totalRequests: hasRequests ? totalRequests : null,
+        }
+        : {
+          status: 'unavailable',
+          sessionsWithUsage: 0,
+          totalInputTokens: null,
+          totalOutputTokens: null,
+          totalRequests: null,
+        }),
   };
 }

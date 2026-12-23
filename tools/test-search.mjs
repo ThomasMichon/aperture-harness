@@ -71,6 +71,7 @@ describe('aperture search: stateless hybrid lexical/semantic OCI satellite', () 
       machineSpec: { id: 'node-1', oci: { allowedEngines: ['podman'] } },
       roleSpec: {
         kind: 'search',
+        mounts: [{ source: '/srv/docs', target: '/corpora/docs', readOnly: false }],
         config: {
           schemaVersion: 1,
           machineId: 'search-node-01',
@@ -82,6 +83,15 @@ describe('aperture search: stateless hybrid lexical/semantic OCI satellite', () 
     });
     assert.equal(dry.event, 'dry-run');
     assert.equal(dry.containerName, 'aperture-search-demo');
+
+    // HTTP embedding mode leaves dimensions null unless explicitly configured so any native model size works.
+    const httpCfg = validateSearchConfig({
+      schemaVersion: 1,
+      machineId: 'search-node-01',
+      gateway: { endpoints: ['wss://gw.example.org/gw'], auth: { kind: 'token-file', tokenFile: 't' } },
+      embeddings: { mode: 'http', endpoint: 'https://embeddings.example.org/v1/embeddings' },
+    });
+    assert.equal(httpCfg.embeddings.dimensions, null);
   });
 
   test('hybrid BM25 + semantic engine tokenizes code identifiers, guards symlinks/binaries, and supports search/similar/clusters', async () => {
@@ -133,32 +143,33 @@ describe('aperture search: stateless hybrid lexical/semantic OCI satellite', () 
     assert.ok(cl.clusters[0].topTerms.length > 0);
   });
 
-  test('pluggable HTTP embedder injects on-demand auth header and validates dimensions', async () => {
+  test('pluggable HTTP embedder rejects redirects, batches inputs, injects auth header, and preserves index on failure', async () => {
     const calls = [];
     const embedder = createHttpEmbedder({
       endpoint: 'https://embeddings.example.org/v1/embeddings',
       model: 'text-embed-test',
       dimensions: 4,
+      maxBatchItems: 2,
       getAuthHeader: async () => ({ headerName: 'Authorization', headerValue: 'Bearer short-lived-token' }),
       fetchImpl: async (url, init) => {
-        calls.push({ url, headers: init.headers, body: JSON.parse(init.body) });
+        calls.push({ url, headers: init.headers, redirect: init.redirect, body: JSON.parse(init.body) });
+        const inputs = JSON.parse(init.body).input;
         return {
           ok: true,
           async json() {
             return {
-              data: [
-                { embedding: [3, 4, 0, 0] },
-                { embedding: [0, 0, 1, 0] },
-              ],
+              data: inputs.map((_, i) => ({ embedding: i === 0 ? [3, 4, 0, 0] : [0, 0, 1, 0] })),
             };
           },
         };
       },
     });
-    const vecs = await embedder(['hello', 'world']);
-    assert.equal(calls.length, 1);
+    const vecs = await embedder(['hello', 'world', 'third']);
+    assert.equal(calls.length, 2, '3 inputs with maxBatchItems=2 must produce 2 batches');
+    assert.equal(calls[0].redirect, 'error');
     assert.equal(calls[0].headers.Authorization, 'Bearer short-lived-token');
     assert.equal(calls[0].body.model, 'text-embed-test');
+    assert.equal(vecs.length, 3);
     assert.ok(Math.abs(vecs[0][0] - 0.6) < 1e-5 && Math.abs(vecs[0][1] - 0.8) < 1e-5);
 
     const badEmbedder = createHttpEmbedder({
@@ -167,6 +178,23 @@ describe('aperture search: stateless hybrid lexical/semantic OCI satellite', () 
       fetchImpl: async () => ({ ok: true, async json() { return { data: [{ embedding: [1, 2] }] }; } }),
     });
     await assert.rejects(() => badEmbedder(['x']), /dimension mismatch/u);
+
+    // Atomic index swap: failed re-embedding keeps previously searchable corpus intact.
+    let shouldFail = false;
+    const atomicEngine = createSearchEngine({
+      embeddingMode: 'http',
+      embeddingDimensions: 2,
+      embedder: async texts => {
+        if (shouldFail) throw new Error('upstream embedding outage');
+        return texts.map(() => new Float32Array([1, 0]));
+      },
+    });
+    await atomicEngine.upsertDocuments('c1', [{ path: 'a.md', text: 'retained searchable document' }]);
+    shouldFail = true;
+    await assert.rejects(() => atomicEngine.upsertDocuments('c1', [{ path: 'b.md', text: 'replacement' }]), /outage/u);
+    const stillThere = await atomicEngine.search({ query: 'retained searchable', mode: 'lexical' });
+    assert.equal(stillThere.hits.length, 1);
+    assert.equal(stillThere.hits[0].path, 'a.md');
   });
 
   test('Search satellite registers on Gateway, indexes corpora + Gateway state, enforces admin reindex, and drains cleanly', async () => {
@@ -225,31 +253,53 @@ describe('aperture search: stateless hybrid lexical/semantic OCI satellite', () 
       });
       await stateClient.createTask({
         title: 'Investigate search ranking calibration',
-        description: 'Check BM25 and cosine RRF weights.',
+        payload: { description: 'Check BM25 and cosine RRF weights.', prompt: 'Verify quantumRrfCalibrator knob.' },
         requiredCapabilities: ['search'],
+      });
+      await stateClient.createHandoff({
+        title: 'Handoff baton for rollout',
+        sourceMachineId: 'workstation-01',
+        sourceSessionId: 'sess-alpha',
+        payload: { summary: 'Cutover checklist zebraMarker ready.', nextSteps: 'Monitor receipts.' },
       });
 
       await sat.start();
+      assert.equal(sat.registered, true, 'registered getter must reflect live registrationId');
+      assert.ok(sat.registrationId, 'registrationId must be populated after start()');
+
       const st = await adminClient.status();
       assert.equal(st.service, 'search');
       assert.equal(st.stateless, true);
+      assert.equal(st.registered, true);
+      assert.ok(st.registrationId);
 
-      // Non-admin caller cannot trigger mutating reindex.
+      // Non-admin caller cannot trigger mutating reindex or query Gateway central state directly.
       await assert.rejects(() => userClient.reindex(), /requires an admin principal/u);
+      await assert.rejects(() => userClient.search('zebraMarker', { corpusIds: ['gateway-state'] }), /not authorized to query Gateway central state/u);
 
-      // Admin reindex pulls both mounted corpus and live Gateway state!
+      // Admin reindex pulls both mounted corpus and live Gateway state (including task payload & handoff title/summary)!
       const reidx = await adminClient.reindex({ includeGateway: true });
-      assert.ok(reidx.status.totalDocs >= 3);
+      assert.ok(reidx.status.totalDocs >= 4);
 
       const fileHit = await userClient.search('Gateway State Hub', { corpusIds: ['guides'] });
       assert.equal(fileHit.hits[0].path, 'guide.md');
 
-      const gwHit = await userClient.search('ranking calibration', { corpusIds: ['gateway-state'] });
-      assert.ok(gwHit.hits.length >= 1);
-      assert.equal(gwHit.hits[0].metadata.entityKind, 'task');
+      // Non-admin default search must never leak Gateway central state records.
+      const userDefaultHit = await userClient.search('quantumRrfCalibrator', { mode: 'lexical' });
+      assert.equal(userDefaultHit.hits.length, 0);
+
+      // Admin finds task payload term (not in title) and handoff payload.summary!
+      const payloadHit = await adminClient.search('quantumRrfCalibrator', { corpusIds: ['gateway-state'], mode: 'lexical' });
+      assert.equal(payloadHit.hits.length, 1);
+      assert.equal(payloadHit.hits[0].metadata.entityKind, 'task');
+
+      const handoffHit = await adminClient.search('zebraMarker', { corpusIds: ['gateway-state'], mode: 'lexical' });
+      assert.equal(handoffHit.hits.length, 1);
+      assert.equal(handoffHit.hits[0].metadata.entityKind, 'handoff');
 
       await sat.drain({ graceMs: 1000 });
       assert.equal(sat.draining, true);
+      assert.equal(sat.registered, false);
     } finally {
       adminClient.close();
       userClient.close();
