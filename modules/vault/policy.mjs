@@ -8,7 +8,8 @@ import {
 
 export const VAULT_SCHEMA_VERSION = SUPPORTED_STATE_SCHEMA_VERSION;
 export const DEFAULT_MAX_TTL_SEC = 3600;
-export const HARD_MAX_TTL_SEC = 3600;
+// Allows explicit opt-in up to 2h for standard OIDC/Entra 60-90m access tokens while keeping credentials strictly short-lived.
+export const HARD_MAX_TTL_SEC = 7200;
 export const SAFE_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/iu;
 
 const PRIVATE_KEY_RE = /-----BEGIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----/u;

@@ -1222,6 +1222,43 @@ export function parseSwitchframeGateList(parsed) {
   return gates;
 }
 
+export function parseSwitchframeGateExport(exported) {
+  if (!exported || typeof exported !== 'object' || !Array.isArray(exported.items)) return null;
+  const planHash = typeof exported.planHash === 'string' && /^[0-9a-f]{64}$/iu.test(exported.planHash)
+    ? exported.planHash.toLowerCase()
+    : null;
+  if (!planHash) return null;
+  const gates = [];
+  for (const item of exported.items) {
+    if (!item || typeof item !== 'object') continue;
+    if (item.kind === 'loadout-gate') {
+      gates.push({
+        kind: 'loadout-gate',
+        gateId: item.gateId || 'loadout-membership',
+        title: item.title || 'Loadout membership change',
+        requiresElevation: Boolean(item.requiresElevation),
+        revision: typeof item.revision === 'string' ? item.revision : null,
+        planHash,
+        detail: item,
+      });
+    } else if (item.kind === 'suite-gate' && typeof item.suiteId === 'string' && item.suiteId) {
+      gates.push({
+        kind: 'suite-gate',
+        suiteId: item.suiteId,
+        gateId: typeof item.gateId === 'string' ? item.gateId : null,
+        gateKind: typeof item.gateKind === 'string' ? item.gateKind : 'disruptive',
+        title: item.title || `${item.suiteId}: ${item.gateId || 'gate'}`,
+        requiresElevation: Boolean(item.requiresElevation),
+        revision: typeof item.revision === 'string' ? item.revision : null,
+        planHash,
+        count: 1,
+        gates: [item],
+      });
+    }
+  }
+  return gates;
+}
+
 export function buildSwitchframeGateReleaseArgs(gate) {
   if (gate.kind === 'loadout-gate') {
     if (!gate.revision) throw new Error('Switchframe loadout gate release requires an exact revision digest');
@@ -1229,25 +1266,57 @@ export function buildSwitchframeGateReleaseArgs(gate) {
   }
   return [
     'gate', 'release', '--suite', gate.suiteId,
+    ...(gate.gateId ? ['--gate', gate.gateId] : []),
     ...(gate.revision ? ['--revision', gate.revision] : []),
   ];
 }
 
-export function discoverPendingSwitchframeGates({ switchframeBin = null, platform = process.platform } = {}) {
+export function buildSwitchframeGateDrainArgs(gates, { dedupeKey = null } = {}) {
+  if (!Array.isArray(gates) || gates.length === 0) return null;
+  const planHashes = [...new Set(gates.map(g => g?.planHash).filter(h => typeof h === 'string' && /^[0-9a-f]{64}$/iu.test(h)))];
+  if (planHashes.length !== 1 || !gates.every(g => g?.planHash === planHashes[0])) return null;
+  const includeLoadout = gates.some(g => g.kind === 'loadout-gate');
+  return [
+    'gate', 'drain', '--plan-hash', planHashes[0],
+    ...(includeLoadout ? ['--include-loadout'] : []),
+    ...(dedupeKey ? ['--dedupe-key', String(dedupeKey)] : []),
+    '--by', 'maintain',
+  ];
+}
+
+export function discoverPendingSwitchframeGates({
+  switchframeBin = null,
+  platform = process.platform,
+  runner = null,
+} = {}) {
   const sfBin = switchframeBin || (platform === 'win32'
     ? join(process.env.LOCALAPPDATA || homedir(), '.aperture', 'switchframe', 'bin', 'switchframe.cmd')
     : join(homedir(), '.local', 'share', 'aperture', 'switchframe', 'bin', 'switchframe'));
-  if (!existsSync(sfBin)) return [];
+  if (!runner && !existsSync(sfBin)) return [];
   const isWinCmd = platform === 'win32' && /\.(?:cmd|bat)$/iu.test(sfBin);
-  const cmd = isWinCmd ? (process.env.COMSPEC || 'cmd.exe') : sfBin;
-  const args = isWinCmd ? ['/d', '/c', sfBin, 'gate', 'list'] : ['gate', 'list'];
-  const r = spawnSync(cmd, args, {
-    env: buildCleanEnv([dirname(sfBin)]),
-    windowsHide: true,
-    shell: false,
-    encoding: 'utf8',
-    timeout: 15_000,
-  });
+  const runSf = subArgs => {
+    if (runner) return runner(sfBin, subArgs);
+    const cmd = isWinCmd ? (process.env.COMSPEC || 'cmd.exe') : sfBin;
+    const args = isWinCmd ? ['/d', '/c', sfBin, ...subArgs] : subArgs;
+    return spawnSync(cmd, args, {
+      env: buildCleanEnv([dirname(sfBin)]),
+      windowsHide: true,
+      shell: false,
+      encoding: 'utf8',
+      timeout: 15_000,
+    });
+  };
+
+  // Prefer Switchframe's canonical SHA-256 planHash-bound `gate export` contract; fall back to `gate list` on N-1 Switchframe slots.
+  const exp = runSf(['gate', 'export']);
+  if (!exp.error && exp.status === 0 && exp.stdout) {
+    try {
+      const parsed = parseSwitchframeGateExport(JSON.parse(exp.stdout.trim()));
+      if (parsed) return parsed;
+    } catch { /* Fall through to N-1 `gate list`. */ }
+  }
+
+  const r = runSf(['gate', 'list']);
   if (r.error || r.status !== 0 || !r.stdout) return [];
   try {
     return parseSwitchframeGateList(JSON.parse(r.stdout.trim()));
@@ -1256,12 +1325,42 @@ export function discoverPendingSwitchframeGates({ switchframeBin = null, platfor
   }
 }
 
-export function releaseSwitchframeGates(gates, { switchframeBin = null, platform = process.platform } = {}) {
+export function releaseSwitchframeGates(gates, {
+  switchframeBin = null,
+  platform = process.platform,
+  dedupeKey = null,
+  runner = null,
+} = {}) {
   if (!gates?.length) return [];
   const sfBin = switchframeBin || (platform === 'win32'
     ? join(process.env.LOCALAPPDATA || homedir(), '.aperture', 'switchframe', 'bin', 'switchframe.cmd')
     : join(homedir(), '.local', 'share', 'aperture', 'switchframe', 'bin', 'switchframe'));
   const isWinCmd = platform === 'win32' && /\.(?:cmd|bat)$/iu.test(sfBin);
+  const runSf = subArgs => {
+    if (runner) return runner(sfBin, subArgs);
+    const cmd = isWinCmd ? (process.env.COMSPEC || 'cmd.exe') : sfBin;
+    const args = isWinCmd ? ['/d', '/c', sfBin, ...subArgs] : subArgs;
+    return spawnSync(cmd, args, {
+      env: buildCleanEnv([dirname(sfBin)]),
+      windowsHide: true,
+      shell: false,
+      encoding: 'utf8',
+      timeout: 120_000,
+    });
+  };
+
+  // Atomic planHash-bound drain when gates came from Switchframe's `gate export` contract!
+  const drainArgs = buildSwitchframeGateDrainArgs(gates, { dedupeKey });
+  if (drainArgs) {
+    const r = runSf(drainArgs);
+    if (!r.error && r.status === 0) {
+      return gates.map(g => ({ ...g, status: 'released', via: 'gate-drain' }));
+    }
+    const errMsg = (r.stderr || r.stdout || r.error?.message || 'gate drain failed').trim();
+    return gates.map(g => ({ ...g, status: 'failed', via: 'gate-drain', error: errMsg }));
+  }
+
+  // N-1 Switchframe fallback: release each gate sequentially.
   const results = [];
   for (const g of gates) {
     let sub;
@@ -1271,15 +1370,7 @@ export function releaseSwitchframeGates(gates, { switchframeBin = null, platform
       results.push({ ...g, status: 'failed', error: err.message });
       continue;
     }
-    const cmd = isWinCmd ? (process.env.COMSPEC || 'cmd.exe') : sfBin;
-    const args = isWinCmd ? ['/d', '/c', sfBin, ...sub] : sub;
-    const r = spawnSync(cmd, args, {
-      env: buildCleanEnv([dirname(sfBin)]),
-      windowsHide: true,
-      shell: false,
-      encoding: 'utf8',
-      timeout: 120_000,
-    });
+    const r = runSf(sub);
     if (r.error || r.status !== 0) {
       results.push({ ...g, status: 'failed', error: (r.stderr || r.stdout || r.error?.message || 'gate release failed').trim() });
     } else {

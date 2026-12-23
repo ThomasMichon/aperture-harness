@@ -5,12 +5,13 @@ import { dirname, join, resolve } from 'node:path';
 import { after, describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
-  buildSwitchframeGateReleaseArgs, createBuiltinMaintenanceHandlers, deriveFleetMaintenanceTasks,
-  enqueueMaintenanceTask, executeMaintenanceBatchPayload, expandLeadingTilde,
-  isMachineAdminReadyFromReceipts, normalizeFleetIntent, parseSwitchframeGateList,
+  buildSwitchframeGateDrainArgs, buildSwitchframeGateReleaseArgs, createBuiltinMaintenanceHandlers,
+  deriveFleetMaintenanceTasks, discoverPendingSwitchframeGates, enqueueMaintenanceTask,
+  executeMaintenanceBatchPayload, expandLeadingTilde, isMachineAdminReadyFromReceipts,
+  normalizeFleetIntent, parseSwitchframeGateExport, parseSwitchframeGateList,
   planMachineMaintenance, readFleetMaintenanceStatus, reconcileFleetIntentQueues,
   reconcileFleetSshConfigs, reconcileManagedAuthorizedKeys, reconcileSshdConfigLoopback,
-  resolveFleetIntent,
+  releaseSwitchframeGates, resolveFleetIntent,
   resolveLocalMachineId, resolveSyncRoot, runElevatedBatchWorkerFromFile, runMachineMaintenance,
   sha256Hex, win32OpenSshMsiAssetPattern, writeMachineReceipt, writeMachineStatus,
 } from '../modules/gantry/maintenance.mjs';
@@ -735,6 +736,81 @@ describe('gantry maintain: sync-backed queues, single-UAC batching, and state co
     const arm64Re = new RegExp(arm64Pat, 'i');
     assert.equal(arm64Re.test('OpenSSH-ARM64-v10.4.0.0.msi'), true);
     assert.equal(arm64Re.test('OpenSSH-Win64-v10.4.0.0.msi'), false);
+  });
+
+  test('Switchframe unified gate handoff prefers planHash-bound gate export/drain and falls back to N-1 gate list/release', () => {
+    const sampleHash = 'a'.repeat(64);
+    const exported = {
+      schemaVersion: 1,
+      planHash: sampleHash,
+      items: [
+        { kind: 'suite-gate', suiteId: 'core', gateId: 'host-uac', gateKind: 'elevated', title: 'Host step', requiresElevation: true, revision: 'rev-1' },
+        { kind: 'loadout-gate', gateId: 'loadout-membership', gateKind: 'loadout', title: 'Add suite', requiresElevation: false, revision: 'lo-rev-1' },
+      ],
+    };
+    const parsed = parseSwitchframeGateExport(exported);
+    assert.equal(parsed.length, 2);
+    assert.equal(parsed[0].planHash, sampleHash);
+    assert.equal(parsed[0].requiresElevation, true);
+    assert.equal(parsed[1].kind, 'loadout-gate');
+    assert.equal(parseSwitchframeGateExport({ schemaVersion: 1, items: [] }), null);
+
+    // Primary path: `gate export` succeeds -> `releaseSwitchframeGates` invokes single atomic `gate drain --plan-hash --include-loadout`.
+    const primaryCalls = [];
+    const discovered = discoverPendingSwitchframeGates({
+      runner(_bin, args) {
+        primaryCalls.push(args);
+        if (args[0] === 'gate' && args[1] === 'export') {
+          return { status: 0, stdout: JSON.stringify(exported), stderr: '' };
+        }
+        return { status: 1, stdout: '', stderr: 'unexpected' };
+      },
+    });
+    assert.equal(discovered.length, 2);
+    assert.deepEqual(primaryCalls, [['gate', 'export']]);
+
+    const drainArgs = buildSwitchframeGateDrainArgs(discovered, { dedupeKey: 'batch-1' });
+    assert.deepEqual(drainArgs, ['gate', 'drain', '--plan-hash', sampleHash, '--include-loadout', '--dedupe-key', 'batch-1', '--by', 'maintain']);
+
+    const drainCalls = [];
+    const drained = releaseSwitchframeGates(discovered, {
+      dedupeKey: 'batch-1',
+      runner(_bin, args) {
+        drainCalls.push(args);
+        return { status: 0, stdout: JSON.stringify({ event: 'drained' }), stderr: '' };
+      },
+    });
+    assert.equal(drainCalls.length, 1);
+    assert.deepEqual(drainCalls[0], drainArgs);
+    assert.ok(drained.every(r => r.status === 'released' && r.via === 'gate-drain'));
+
+    // Drift error from `gate drain` fails closed across the batch!
+    const failedDrain = releaseSwitchframeGates(discovered, {
+      runner() { return { status: 1, stdout: '', stderr: 'Gate plan drift detected' }; },
+    });
+    assert.ok(failedDrain.every(r => r.status === 'failed' && /drift/u.test(r.error)));
+
+    // N-1 fallback: `gate export` unsupported -> falls back to `gate list` and per-gate `gate release`.
+    const fallbackCalls = [];
+    const legacyDiscovered = discoverPendingSwitchframeGates({
+      runner(_bin, args) {
+        fallbackCalls.push(args);
+        if (args[1] === 'export') return { status: 1, stdout: '', stderr: 'Usage: gate <list|release>' };
+        return { status: 0, stdout: JSON.stringify({ pending: { core: { revision: 'rev-legacy', gates: [{ id: 'g1' }] } } }), stderr: '' };
+      },
+    });
+    assert.equal(legacyDiscovered.length, 1);
+    assert.equal(legacyDiscovered[0].planHash, undefined);
+    assert.deepEqual(fallbackCalls, [['gate', 'export'], ['gate', 'list']]);
+    const legacyReleaseCalls = [];
+    const legacyRes = releaseSwitchframeGates(legacyDiscovered, {
+      runner(_bin, args) {
+        legacyReleaseCalls.push(args);
+        return { status: 0, stdout: '{}', stderr: '' };
+      },
+    });
+    assert.equal(legacyRes[0].status, 'released');
+    assert.deepEqual(legacyReleaseCalls, [['gate', 'release', '--suite', 'core', '--revision', 'rev-legacy']]);
   });
 
   test('writeVersionedStateAtomic retries transient Windows EPERM/EBUSY rename errors and cleans temp files on failure', async () => {

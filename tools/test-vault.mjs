@@ -70,6 +70,21 @@ describe('aperture vault: thin host auth relay, policy, overlays & MCP proxy', (
       /private key material/u,
     );
 
+    // Allows explicit opt-in up to 7200s (2h) for standard 60-90m OIDC/Entra tokens, while rejecting >7200s.
+    const oidc7200 = validateVaultBinding({
+      id: 'oidc-2h',
+      provider: 'command',
+      allowedHosts: ['graph.example.org'],
+      maxTtlSec: 7200,
+    });
+    assert.equal(oidc7200.maxTtlSec, 7200);
+    assert.throws(() => validateVaultBinding({
+      id: 'oidc-too-long',
+      provider: 'command',
+      allowedHosts: ['graph.example.org'],
+      maxTtlSec: 7201,
+    }), /maxTtlSec must be between 1 and 7200/u);
+
     const cfg = {
       schemaVersion: 1,
       bindings: {
