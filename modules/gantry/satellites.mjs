@@ -76,12 +76,13 @@ export function computeSatelliteConfigHash({
   restart = 'unless-stopped',
   network = null,
   mounts = [],
+  args = null,
   configJson,
   tokenHash = null,
   files,
 }) {
   const h = createHash('sha256');
-  h.update(JSON.stringify({ kind, containerName, namespace, restart, network, mounts, tokenHash }));
+  h.update(JSON.stringify({ kind, containerName, namespace, restart, network, mounts, args: args || null, tokenHash }));
   h.update('\0cfg\0');
   h.update(configJson);
   for (const rel of Object.keys(files).sort()) {
@@ -146,6 +147,11 @@ def inspect_container(name):
         return None
     labels = (item.get("Config") or {}).get("Labels") or {}
     state = item.get("State") or {}
+    mount_sources = set()
+    for m in item.get("Mounts") or []:
+        src = m.get("Source")
+        if src:
+            mount_sources.add(os.path.abspath(src))
     return {
         "id": item.get("Id"),
         "name": (item.get("Name") or name).lstrip("/"),
@@ -157,11 +163,30 @@ def inspect_container(name):
         "namespace": labels.get("aperture.namespace"),
         "configHash": labels.get("aperture.configHash"),
         "dedupeKey": labels.get("aperture.dedupeKey"),
+        "drainGraceSec": int(labels["aperture.drainGraceSec"]) if str(labels.get("aperture.drainGraceSec", "")).isdigit() else 0,
+        "mountSources": mount_sources,
     }
+
+def verify_running(name, cid):
+    probe_sec = float(payload.get("readinessDelaySec", 2.0))
+    deadline = time.monotonic() + probe_sec
+    while time.monotonic() < deadline:
+        st = inspect_container(name)
+        if not st or not st["running"]:
+            _, logs_out, logs_err = run_oci(["logs", "--tail", "40", cid], timeout=10)
+            raise RuntimeError(f"Satellite '{name}' exited during startup ({st['status'] if st else 'missing'}): {(logs_err or logs_out)[-600:]}")
+        time.sleep(0.25)
+    final_st = inspect_container(name)
+    if not final_st or not final_st["running"]:
+        _, logs_out, logs_err = run_oci(["logs", "--tail", "40", cid], timeout=10)
+        raise RuntimeError(f"Satellite '{name}' not running after readiness check: {(logs_err or logs_out)[-600:]}")
+    return final_st
 
 existing = inspect_container(container_name)
 if existing and not existing["managed"]:
     raise RuntimeError(f"Refusing to manage non-Aperture container '{container_name}'")
+if existing and existing.get("namespace") != namespace:
+    raise RuntimeError(f"Refusing to manage container '{container_name}' owned by namespace '{existing.get('namespace')}' (requested '{namespace}')")
 
 if existing and not payload.get("replace"):
     same_hash = existing["configHash"] == config_hash
@@ -169,7 +194,7 @@ if existing and not payload.get("replace"):
     if same_hash or same_dedupe:
         if not existing["running"]:
             run_oci_ok(["start", container_name], timeout=30)
-            existing = inspect_container(container_name)
+            existing = verify_running(container_name, existing["id"])
         print(json.dumps({
             "event": "unchanged",
             "engine": engine_name,
@@ -237,6 +262,9 @@ image_id = run_oci_ok(["image", "inspect", "--format", "{{.Id}}", image_tag], ti
 
 backup_name = f"{container_name}.prev-{int(time.time())}" if existing else None
 restart_policy = payload.get("restart", "unless-stopped")
+drain_grace_sec = max(15, int(payload.get("drainGraceSec", 15)))
+existing_drain_sec = max(drain_grace_sec, existing.get("drainGraceSec", 0) if existing else 0)
+stop_timeout_sec = existing_drain_sec + 10
 create_args = [
     "create",
     "--name", container_name,
@@ -248,6 +276,7 @@ create_args = [
     "--label", f"aperture.service={container_name}",
     "--label", f"aperture.satellite={kind}",
     "--label", f"aperture.configHash={config_hash}",
+    "--label", f"aperture.drainGraceSec={drain_grace_sec}",
 ]
 if dedupe_key:
     create_args += ["--label", f"aperture.dedupeKey={dedupe_key}"]
@@ -270,34 +299,23 @@ if payload.get("args"):
 stopped_existing = False
 renamed_existing = False
 created_id = None
+existing_mounts = existing.get("mountSources", set()) if existing else set()
 try:
     if existing:
         if existing["running"]:
-            run_oci_ok(["stop", "-t", "10", container_name], timeout=30)
+            run_oci_ok(["stop", "-t", str(stop_timeout_sec), container_name], timeout=stop_timeout_sec + 25)
             stopped_existing = True
         run_oci_ok(["rename", container_name, backup_name], timeout=20)
         renamed_existing = True
     created_id = run_oci_ok(create_args, timeout=60).splitlines()[0].strip()
     run_oci_ok(["start", created_id], timeout=60)
-
-    # Verify the satellite stays up through initial startup and does not exit/crash-loop.
-    probe_sec = float(payload.get("readinessDelaySec", 2.0))
-    deadline = time.monotonic() + probe_sec
-    while time.monotonic() < deadline:
-        st = inspect_container(container_name)
-        if not st or not st["running"]:
-            _, logs_out, logs_err = run_oci(["logs", "--tail", "40", created_id], timeout=10)
-            raise RuntimeError(f"Satellite '{container_name}' exited during startup ({st['status'] if st else 'missing'}): {(logs_err or logs_out)[-600:]}")
-        time.sleep(0.25)
-    final_st = inspect_container(container_name)
-    if not final_st or not final_st["running"]:
-        _, logs_out, logs_err = run_oci(["logs", "--tail", "40", created_id], timeout=10)
-        raise RuntimeError(f"Satellite '{container_name}' not running after readiness check: {(logs_err or logs_out)[-600:]}")
+    final_st = verify_running(container_name, created_id)
 except Exception:
     if created_id:
         run_oci(["rm", "-f", created_id], timeout=20)
-    shutil.rmtree(cfg_dir, ignore_errors=True)
-    if token_dir_host:
+    if os.path.abspath(cfg_dir) not in existing_mounts:
+        shutil.rmtree(cfg_dir, ignore_errors=True)
+    if token_dir_host and os.path.abspath(token_dir_host) not in existing_mounts:
         shutil.rmtree(token_dir_host, ignore_errors=True)
     if existing:
         restored = not renamed_existing
@@ -407,6 +425,11 @@ export function deploySatelliteRole({
   }
   const tokenHash = tokenContent ? createHash('sha256').update(tokenContent).digest('hex').slice(0, 16) : null;
 
+  const normalizedArgs = Array.isArray(roleSpec.args) ? roleSpec.args.map(String) : null;
+  const rawDrainMs = Number(roleSpec.config?.drainGraceMs ?? 15_000);
+  const drainGraceSec = Number.isFinite(rawDrainMs) && rawDrainMs > 0
+    ? Math.min(600, Math.max(15, Math.ceil(rawDrainMs / 1000)))
+    : 15;
   const files = collectSatelliteBuildFiles(kind, modulesRoot);
   const configJson = `${JSON.stringify(roleSpec.config, null, 2)}\n`;
   const configHash = computeSatelliteConfigHash({
@@ -416,6 +439,7 @@ export function deploySatelliteRole({
     restart,
     network,
     mounts,
+    args: normalizedArgs,
     configJson,
     tokenHash,
     files,
@@ -432,6 +456,8 @@ export function deploySatelliteRole({
       containerName,
       network,
       mounts,
+      args: normalizedArgs,
+      drainGraceSec,
       hasTokenMount: Boolean(tokenContent),
       configHash,
       dedupeKey,
@@ -455,6 +481,7 @@ export function deploySatelliteRole({
     replace: Boolean(roleSpec.replace),
     keepImagesPerService: roleSpec.keepImagesPerService ?? 2,
     readinessDelaySec: roleSpec.readinessDelaySec ?? 2.0,
+    drainGraceSec,
     imagePrefix: spec.imagePrefix,
     containerConfigDir: spec.configDir,
     configFile: spec.configFile,
@@ -462,14 +489,16 @@ export function deploySatelliteRole({
     tokenFile: spec.tokenFile,
     configJson,
     tokenContent,
-    args: Array.isArray(roleSpec.args) ? roleSpec.args.map(String) : null,
+    args: normalizedArgs,
     files,
   };
 
+  // Generous hang guard covers up to max allowed existing drainGraceSec (600s) + build/start overhead.
+  const driverTimeoutMs = Math.max(780_000, (drainGraceSec + 180) * 1000);
   const execRes = driver.exec(machineSpec, {
     pythonScript: REMOTE_SATELLITE_RECONCILER_PY,
     stdinText: JSON.stringify(payload),
-    timeoutMs: 360_000,
+    timeoutMs: driverTimeoutMs,
   });
   if (execRes.status !== 0) {
     throw new Error(`Satellite "${kind}" deployment failed on "${machineSpec.id}" (exit ${execRes.status}): ${execRes.stderr || execRes.stdout}`);

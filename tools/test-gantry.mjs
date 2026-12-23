@@ -291,20 +291,34 @@ describe('gantry fleet manager, Bastion, carriers, and state contracts', () => {
       tokenHash: 'abcd',
       files: bridgeFiles,
     });
+    const h3 = computeSatelliteConfigHash({
+      kind: 'bridge',
+      containerName: 'aperture-bridge-test',
+      namespace: 'test',
+      args: ['serve', '--config', '/etc/aperture-bridge/bridge.json', '--generation', '2'],
+      configJson: '{"schemaVersion":1}\n',
+      files: bridgeFiles,
+    });
     assert.notEqual(h1, h2);
+    assert.notEqual(h1, h3);
 
     const seenPayloads = [];
+    const seenTimeouts = [];
     const mockDriver = {
       id: 'mock-sat',
       kind: 'custom',
       list() { return []; },
       inspect(t) { return { id: t, status: 'Ready' }; },
       ensure(m) { return { event: 'already-running', id: m.target }; },
-      exec(_m, { pythonScript, stdinText }) {
+      exec(_m, { pythonScript, stdinText, timeoutMs }) {
         const p = JSON.parse(stdinText);
         seenPayloads.push(p);
+        seenTimeouts.push(timeoutMs);
         assert.match(pythonScript, /"--read-only"/u);
         assert.match(pythonScript, /"--userns=keep-id"/u);
+        assert.match(pythonScript, /owned by namespace/u);
+        assert.match(pythonScript, /verify_running\(container_name, existing\["id"\]\)/u);
+        assert.match(pythonScript, /not in existing_mounts/u);
         return {
           status: 0,
           stdout: JSON.stringify({
