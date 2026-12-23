@@ -429,20 +429,20 @@ protected_dirs = {os.path.abspath(cfg_dir)}
 if token_dir_host:
     protected_dirs.add(os.path.abspath(token_dir_host))
 rc_all, all_names, _ = run_oci(["ps", "-a", "--format", "{{.Names}}"], timeout=20)
-if rc_all == 0 and all_names:
-    for raw_nm in all_names.splitlines():
+if rc_all == 0:
+    for raw_nm in (all_names or "").splitlines():
         nm = raw_nm.strip().lstrip("/")
         if not nm:
             continue
         cinfo = inspect_container(nm)
         if cinfo:
             protected_dirs.update(cinfo.get("mountSources", set()))
-for entry in os.listdir(base_dir):
-    full = os.path.abspath(os.path.join(base_dir, entry))
-    if full in protected_dirs:
-        continue
-    if entry.startswith("config-") or entry.startswith("auth-"):
-        shutil.rmtree(full, ignore_errors=True)
+    for entry in os.listdir(base_dir):
+        full = os.path.abspath(os.path.join(base_dir, entry))
+        if full in protected_dirs:
+            continue
+        if entry.startswith("config-") or entry.startswith("auth-"):
+            shutil.rmtree(full, ignore_errors=True)
 
 keep = max(1, int(payload.get("keepImagesPerService", 2)))
 removed_images = []
