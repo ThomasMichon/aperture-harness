@@ -202,57 +202,37 @@ def retire_containers(peers, fallback_drain_sec):
             run_oci_ok(["stop", "-t", str(t_sec), p["name"]], timeout=t_sec + 25)
         run_oci_ok(["rm", "-f", p["name"]], timeout=30)
 
-def check_registered_in_container(cid, expected_gen, expected_machine, since_ts=None):
+def check_registered_in_container(cid, expected_gen, expected_machine):
     expected_event = f"{kind}-satellite-registered"
-    # Primary: read ephemeral tmpfs receipt (survives log rotation, auto-cleared on container restart).
+    # Require a live, freshness-bounded tmpfs receipt (refreshed every 1s while connected, removed on disconnect/drain).
     rc_exec, exec_out, _ = run_oci(["exec", cid, "cat", "/tmp/aperture-satellite-ready.json"], timeout=10)
-    if rc_exec == 0 and exec_out:
-        try:
-            ev = json.loads(exec_out.strip())
-            if (
-                ev.get("event") == expected_event
-                and ev.get("machineId") == expected_machine
-                and int(ev.get("generation") or 0) == int(expected_gen)
-                and bool(ev.get("registrationId"))
-            ):
-                return True
-        except Exception:
-            pass
-    # Fallback: bounded log scan scoped strictly to current StartedAt timestamp.
-    log_args = ["logs"]
-    if since_ts:
-        log_args += ["--since", since_ts]
-    log_args.append(cid)
-    _, logs_out, _ = run_oci(log_args, timeout=10)
-    for line in (logs_out or "").splitlines():
-        line = line.strip()
-        if not line.startswith("{"):
-            continue
-        try:
-            ev = json.loads(line)
-        except Exception:
-            continue
-        if (
+    if rc_exec != 0 or not exec_out:
+        return False
+    try:
+        ev = json.loads(exec_out.strip())
+        obs_ms = float(ev.get("observedAtMs") or 0)
+        age_sec = abs((time.time() * 1000.0) - obs_ms) / 1000.0
+        return (
             ev.get("event") == expected_event
             and ev.get("machineId") == expected_machine
             and int(ev.get("generation") or 0) == int(expected_gen)
             and bool(ev.get("registrationId"))
-        ):
-            return True
-    return False
+            and obs_ms > 0
+            and age_sec <= 5.0
+        )
+    except Exception:
+        return False
 
 def verify_running(name, cid, expected_gen, expected_machine):
     probe_sec = float(payload.get("readinessTimeoutSec", 15.0))
     deadline = time.monotonic() + probe_sec
     registered = False
-    started_at = None
     while time.monotonic() < deadline:
         st = inspect_container(name)
         if not st or not st["running"]:
             _, logs_out, logs_err = run_oci(["logs", "--tail", "40", cid], timeout=10)
             raise RuntimeError(f"Satellite '{name}' exited during startup ({st['status'] if st else 'missing'}): {(logs_err or logs_out)[-600:]}")
-        started_at = st.get("startedAt") or started_at
-        if check_registered_in_container(cid, expected_gen, expected_machine, since_ts=started_at):
+        if check_registered_in_container(cid, expected_gen, expected_machine):
             registered = True
             break
         time.sleep(0.3)
@@ -260,10 +240,9 @@ def verify_running(name, cid, expected_gen, expected_machine):
     if not final_st or not final_st["running"]:
         _, logs_out, logs_err = run_oci(["logs", "--tail", "40", cid], timeout=10)
         raise RuntimeError(f"Satellite '{name}' not running after readiness check: {(logs_err or logs_out)[-600:]}")
-    started_at = final_st.get("startedAt") or started_at
-    if not registered and not check_registered_in_container(cid, expected_gen, expected_machine, since_ts=started_at):
+    if not registered and not check_registered_in_container(cid, expected_gen, expected_machine):
         _, logs_out, logs_err = run_oci(["logs", "--tail", "40", cid], timeout=10)
-        raise RuntimeError(f"Satellite '{name}' did not register generation {expected_gen} with Gateway within {probe_sec}s: {(logs_err or logs_out)[-600:]}")
+        raise RuntimeError(f"Satellite '{name}' did not register live generation {expected_gen} with Gateway within {probe_sec}s: {(logs_err or logs_out)[-600:]}")
     return final_st
 
 expected_machine_id = payload["machineId"]
@@ -444,12 +423,20 @@ if backup_name:
 if orphan_prevs:
     retire_containers(orphan_prevs, drain_grace_sec)
 
-# Prune superseded per-revision config/auth directories only if not referenced by any surviving container.
+# Prune superseded per-revision config/auth directories only if not referenced by ANY surviving container
+# (protects renamed or alternate-containerName deployments sharing the same role directory).
 protected_dirs = {os.path.abspath(cfg_dir)}
 if token_dir_host:
     protected_dirs.add(os.path.abspath(token_dir_host))
-for surviving in list_orphan_prev_containers():
-    protected_dirs.update(surviving.get("mountSources", set()))
+rc_all, all_names, _ = run_oci(["ps", "-a", "--format", "{{.Names}}"], timeout=20)
+if rc_all == 0 and all_names:
+    for raw_nm in all_names.splitlines():
+        nm = raw_nm.strip().lstrip("/")
+        if not nm:
+            continue
+        cinfo = inspect_container(nm)
+        if cinfo:
+            protected_dirs.update(cinfo.get("mountSources", set()))
 for entry in os.listdir(base_dir):
     full = os.path.abspath(os.path.join(base_dir, entry))
     if full in protected_dirs:

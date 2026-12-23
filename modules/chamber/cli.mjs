@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { openStdioCommandCarrier } from '../gateway/carriers.mjs';
@@ -267,24 +267,34 @@ export async function main(argv = process.argv.slice(2)) {
         await satellite.start();
         const readyReceiptPath = '/tmp/aperture-satellite-ready.json';
         let lastAnnouncedRegId = null;
-        const announceIfRegistered = () => {
+        let lastReceiptMs = 0;
+        const syncRegistrationReceipt = () => {
           const rid = satellite.registrationId;
-          if (satellite.registered && rid && rid !== lastAnnouncedRegId) {
-            lastAnnouncedRegId = rid;
-            const receipt = {
-              event: 'chamber-satellite-registered',
-              machineId: cfg.machineId,
-              generation: satellite.generation,
-              registrationId: rid,
-              pid: process.pid,
-              registeredAt: new Date().toISOString(),
-            };
-            try { writeFileSync(readyReceiptPath, `${JSON.stringify(receipt)}\n`, { mode: 0o600 }); } catch {}
-            console.log(JSON.stringify(receipt));
+          if (satellite.registered && !satellite.draining && rid) {
+            const nowMs = Date.now();
+            if (rid !== lastAnnouncedRegId || nowMs - lastReceiptMs >= 1000) {
+              const receipt = {
+                event: 'chamber-satellite-registered',
+                machineId: cfg.machineId,
+                generation: satellite.generation,
+                registrationId: rid,
+                pid: process.pid,
+                observedAtMs: nowMs,
+              };
+              try { writeFileSync(readyReceiptPath, `${JSON.stringify(receipt)}\n`, { mode: 0o600 }); } catch {}
+              lastReceiptMs = nowMs;
+              if (rid !== lastAnnouncedRegId) {
+                lastAnnouncedRegId = rid;
+                console.log(JSON.stringify(receipt));
+              }
+            }
+          } else {
+            lastAnnouncedRegId = null;
+            try { rmSync(readyReceiptPath, { force: true }); } catch {}
           }
         };
-        announceIfRegistered();
-        const regPoll = setInterval(announceIfRegistered, 250);
+        syncRegistrationReceipt();
+        const regPoll = setInterval(syncRegistrationReceipt, 250);
         regPoll.unref?.();
         console.log(JSON.stringify({
           event: 'chamber-satellite-ready',
@@ -304,6 +314,7 @@ export async function main(argv = process.argv.slice(2)) {
             done = true;
             clearInterval(keepalive);
             clearInterval(regPoll);
+            try { rmSync(readyReceiptPath, { force: true }); } catch {}
             stopWatch();
             console.log(JSON.stringify({ event: 'chamber-satellite-draining', machineId: cfg.machineId, generation: satellite.generation, reason }));
             await satellite.drain({ graceMs: cfg.drainGraceMs });
