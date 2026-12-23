@@ -448,6 +448,14 @@ export function createGatewayConnector({
 
     try {
       await helloDone;
+      // Start keepalive heartbeats immediately after hello-ok so long provider readiness
+      // warm-up hooks never let the Gateway Hub reap an otherwise healthy carrier.
+      pingTimer = setInterval(() => {
+        if (connected && carrier === c) {
+          try { c.send(encodeControl({ op: 'ping', ts: Date.now() })); } catch {}
+        }
+      }, pingIntervalMs);
+      pingTimer.unref();
       await registerAllLocalProviders();
     } catch (err) {
       lastError = err.message;
@@ -455,13 +463,6 @@ export function createGatewayConnector({
       handleCarrierClosed(c);
       throw err;
     }
-
-    pingTimer = setInterval(() => {
-      if (connected && carrier === c) {
-        try { c.send(encodeControl({ op: 'ping', ts: Date.now() })); } catch {}
-      }
-    }, pingIntervalMs);
-    pingTimer.unref();
   }
 
   function startLocalIpc(resolvedPipePath) {

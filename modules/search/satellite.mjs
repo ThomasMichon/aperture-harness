@@ -389,7 +389,7 @@ export function createSearchSatellite({
         };
       }
       case 'reindex': {
-        if (policy.allowNonAdminReindex !== true && !isAdminPrincipal(actor, policy)) {
+        if (!isAdminPrincipal(actor, policy)) {
           throw new SearchError('forbidden', 'reindex requires an admin principal');
         }
         const reqCorpora = validateCorpusIdList(params.corpusIds, 'corpusIds');

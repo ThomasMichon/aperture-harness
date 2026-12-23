@@ -562,22 +562,38 @@ export function createSearchEngine({
   async function indexDirectoryCorpus(corpusSpec, { skipEmbeddings = false } = {}) {
     const corpusId = corpusSpec.id;
     const rootDir = resolve(corpusSpec.containerPath);
-    if (!existsSync(rootDir)) {
-      clearCorpus(corpusId);
-      const missing = {
+    const unavailableResult = reason => {
+      const prev = corpusStats.get(corpusId);
+      const retained = Boolean(prev && prev.docCount > 0);
+      const rec = {
         corpusId,
         kind: 'directory',
         rootPath: rootDir,
         available: false,
-        docCount: 0,
-        fileCount: 0,
+        error: reason,
+        retainedPreviousSnapshot: retained,
+        docCount: retained ? prev.docCount : 0,
+        fileCount: retained ? prev.fileCount : 0,
         skippedFiles: 0,
         indexedAt: nowIso(),
       };
-      corpusStats.set(corpusId, missing);
-      return missing;
+      if (!retained) corpusStats.set(corpusId, rec);
+      return rec;
+    };
+    if (!existsSync(rootDir)) {
+      return unavailableResult('root-not-found');
     }
-    const realRoot = realpathSync(rootDir);
+    let realRoot;
+    try {
+      realRoot = realpathSync(rootDir);
+      if (!statSync(realRoot).isDirectory()) {
+        return unavailableResult('root-not-directory');
+      }
+      // Verify the configured root directory itself is readable before replacing any existing index.
+      readdirSync(realRoot, { withFileTypes: true });
+    } catch {
+      return unavailableResult('root-unreadable');
+    }
     const excludeSet = new Set(Array.isArray(corpusSpec.excludeDirs) && corpusSpec.excludeDirs.length ? corpusSpec.excludeDirs : DEFAULT_EXCLUDE_DIRS);
     const allowedExts = Array.isArray(corpusSpec.extensions) && corpusSpec.extensions.length
       ? new Set(corpusSpec.extensions.map(e => e.toLowerCase()))
