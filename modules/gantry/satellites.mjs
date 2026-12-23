@@ -199,12 +199,27 @@ def retire_containers(peers, fallback_drain_sec):
     for p in peers:
         if p.get("running"):
             t_sec = max(fallback_drain_sec, p.get("drainGraceSec", 0)) + 10
-            run_oci(["stop", "-t", str(t_sec), p["name"]], timeout=t_sec + 25)
-        run_oci(["rm", "-f", p["name"]], timeout=30)
+            run_oci_ok(["stop", "-t", str(t_sec), p["name"]], timeout=t_sec + 25)
+        run_oci_ok(["rm", "-f", p["name"]], timeout=30)
 
-def check_registered_in_logs(cid, expected_gen, expected_machine, since_ts=None):
+def check_registered_in_container(cid, expected_gen, expected_machine, since_ts=None):
     expected_event = f"{kind}-satellite-registered"
-    log_args = ["logs", "--tail", "120"]
+    # Primary: read ephemeral tmpfs receipt (survives log rotation, auto-cleared on container restart).
+    rc_exec, exec_out, _ = run_oci(["exec", cid, "cat", "/tmp/aperture-satellite-ready.json"], timeout=10)
+    if rc_exec == 0 and exec_out:
+        try:
+            ev = json.loads(exec_out.strip())
+            if (
+                ev.get("event") == expected_event
+                and ev.get("machineId") == expected_machine
+                and int(ev.get("generation") or 0) == int(expected_gen)
+                and bool(ev.get("registrationId"))
+            ):
+                return True
+        except Exception:
+            pass
+    # Fallback: bounded log scan scoped strictly to current StartedAt timestamp.
+    log_args = ["logs"]
     if since_ts:
         log_args += ["--since", since_ts]
     log_args.append(cid)
@@ -237,7 +252,7 @@ def verify_running(name, cid, expected_gen, expected_machine):
             _, logs_out, logs_err = run_oci(["logs", "--tail", "40", cid], timeout=10)
             raise RuntimeError(f"Satellite '{name}' exited during startup ({st['status'] if st else 'missing'}): {(logs_err or logs_out)[-600:]}")
         started_at = st.get("startedAt") or started_at
-        if check_registered_in_logs(cid, expected_gen, expected_machine, since_ts=started_at):
+        if check_registered_in_container(cid, expected_gen, expected_machine, since_ts=started_at):
             registered = True
             break
         time.sleep(0.3)
@@ -246,7 +261,7 @@ def verify_running(name, cid, expected_gen, expected_machine):
         _, logs_out, logs_err = run_oci(["logs", "--tail", "40", cid], timeout=10)
         raise RuntimeError(f"Satellite '{name}' not running after readiness check: {(logs_err or logs_out)[-600:]}")
     started_at = final_st.get("startedAt") or started_at
-    if not registered and not check_registered_in_logs(cid, expected_gen, expected_machine, since_ts=started_at):
+    if not registered and not check_registered_in_container(cid, expected_gen, expected_machine, since_ts=started_at):
         _, logs_out, logs_err = run_oci(["logs", "--tail", "40", cid], timeout=10)
         raise RuntimeError(f"Satellite '{name}' did not register generation {expected_gen} with Gateway within {probe_sec}s: {(logs_err or logs_out)[-600:]}")
     return final_st
@@ -381,8 +396,12 @@ if dedupe_key:
 if payload.get("network"):
     create_args += ["--network", payload["network"]]
 if engine_name == "podman":
-    create_args += ["--userns=keep-id"]
-create_args += ["--user", f"{os.getuid()}:{os.getgid()}"]
+    create_args += ["--userns=keep-id", "--user", f"{os.getuid()}:{os.getgid()}"]
+else:
+    # Rootless Docker/nerdctl maps the invoking host UID to container UID 0; rootful daemons use host UID:GID.
+    rc_info, info_out, _ = run_oci(["info", "--format", "{{json .SecurityOptions}}"], timeout=10)
+    is_rootless = rc_info == 0 and "rootless" in (info_out or "").lower()
+    create_args += ["--user", "0:0" if is_rootless else f"{os.getuid()}:{os.getgid()}"]
 create_args += ["-v", f"{cfg_dir}:{payload['containerConfigDir']}:ro"]
 if token_dir_host:
     create_args += ["-v", f"{token_dir_host}:{payload['containerTokenDir']}:ro"]
@@ -420,17 +439,22 @@ except Exception:
 
 if backup_name:
     if existing and existing["running"]:
-        run_oci(["stop", "-t", str(stop_timeout_sec), backup_name], timeout=stop_timeout_sec + 25)
-    run_oci(["rm", "-f", backup_name], timeout=30)
+        run_oci_ok(["stop", "-t", str(stop_timeout_sec), backup_name], timeout=stop_timeout_sec + 25)
+    run_oci_ok(["rm", "-f", backup_name], timeout=30)
 if orphan_prevs:
     retire_containers(orphan_prevs, drain_grace_sec)
 
-# Prune superseded per-revision config/auth directories now that the new revision is healthy.
+# Prune superseded per-revision config/auth directories only if not referenced by any surviving container.
+protected_dirs = {os.path.abspath(cfg_dir)}
+if token_dir_host:
+    protected_dirs.add(os.path.abspath(token_dir_host))
+for surviving in list_orphan_prev_containers():
+    protected_dirs.update(surviving.get("mountSources", set()))
 for entry in os.listdir(base_dir):
-    full = os.path.join(base_dir, entry)
-    if entry.startswith("config-") and os.path.abspath(full) != os.path.abspath(cfg_dir):
-        shutil.rmtree(full, ignore_errors=True)
-    elif entry.startswith("auth-") and (not token_dir_host or os.path.abspath(full) != os.path.abspath(token_dir_host)):
+    full = os.path.abspath(os.path.join(base_dir, entry))
+    if full in protected_dirs:
+        continue
+    if entry.startswith("config-") or entry.startswith("auth-"):
         shutil.rmtree(full, ignore_errors=True)
 
 keep = max(1, int(payload.get("keepImagesPerService", 2)))

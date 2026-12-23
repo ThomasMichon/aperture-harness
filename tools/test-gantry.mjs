@@ -335,7 +335,7 @@ describe('gantry fleet manager, Bastion, carriers, and state contracts', () => {
         assert.match(pythonScript, /owned by namespace/u);
         assert.match(pythonScript, /verify_running\(container_name, existing\["id"\], existing\.get\("generation", 1\), expected_machine_id\)/u);
         assert.match(pythonScript, /not in existing_mounts/u);
-        assert.match(pythonScript, /check_registered_in_logs/u);
+        assert.match(pythonScript, /check_registered_in_container/u);
         assert.match(pythonScript, /list_orphan_prev_containers/u);
         assert.match(pythonScript, /if allowed is None:/u);
         return {

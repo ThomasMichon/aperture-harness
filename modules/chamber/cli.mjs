@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { openStdioCommandCarrier } from '../gateway/carriers.mjs';
@@ -265,17 +265,22 @@ export async function main(argv = process.argv.slice(2)) {
           },
         });
         await satellite.start();
+        const readyReceiptPath = '/tmp/aperture-satellite-ready.json';
         let lastAnnouncedRegId = null;
         const announceIfRegistered = () => {
           const rid = satellite.registrationId;
           if (satellite.registered && rid && rid !== lastAnnouncedRegId) {
             lastAnnouncedRegId = rid;
-            console.log(JSON.stringify({
+            const receipt = {
               event: 'chamber-satellite-registered',
               machineId: cfg.machineId,
               generation: satellite.generation,
               registrationId: rid,
-            }));
+              pid: process.pid,
+              registeredAt: new Date().toISOString(),
+            };
+            try { writeFileSync(readyReceiptPath, `${JSON.stringify(receipt)}\n`, { mode: 0o600 }); } catch {}
+            console.log(JSON.stringify(receipt));
           }
         };
         announceIfRegistered();
