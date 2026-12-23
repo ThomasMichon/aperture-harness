@@ -437,6 +437,7 @@ export async function main(argv) {
         path: cfg.path || '/gw',
         stateStore,
         statePolicy: stateCfg?.policy || {},
+        providerPolicy: cfg.providerPolicy || {},
         hubMachineId: stateCfg?.machineId || 'gateway-hub',
         hubGeneration: generation,
         closeStateStore: true,

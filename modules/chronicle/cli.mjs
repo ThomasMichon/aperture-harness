@@ -191,6 +191,19 @@ export async function main(argv = process.argv.slice(2)) {
         if (terminating || !rawCfg) break;
 
         const cfg = loadChronicleConfig(cfgPath);
+        const tokenWatch = cfg.gateway.auth?.tokenFile
+          ? [resolve(dirname(cfgPath), cfg.gateway.auth.tokenFile)]
+          : [];
+        const watchTargets = [...new Set([cfgPath, ...tokenWatch, ...(Array.isArray(cfg.watchFiles) ? cfg.watchFiles : [])])];
+        let reloadRequestedDuringStartup = false;
+        let onConfigChanged = null;
+        // Start watching BEFORE connector/satellite startup so edits made during startup are never lost.
+        const stopWatch = watchConfigFiles(watchTargets, changedPath => {
+          console.log(JSON.stringify({ event: 'chronicle-satellite-config-changed', path: changedPath }));
+          if (onConfigChanged) onConfigChanged('config-changed');
+          else reloadRequestedDuringStartup = true;
+        });
+
         let openCarrier = null;
         if (Array.isArray(cfg.gateway.carrierCommand) && cfg.gateway.carrierCommand.length) {
           openCarrier = () => openStdioCommandCarrier(
@@ -207,25 +220,32 @@ export async function main(argv = process.argv.slice(2)) {
           getAuth: () => resolveChronicleGatewayAuth(cfgPath, cfg.gateway.auth, cfg.vault || null),
           allowOfflineStart: true,
         });
-        await connector.start();
-
-        const satellite = createChronicleSatellite({
-          machineId: cfg.machineId,
-          generation: parseOptionalInt(flags.generation, 'generation') ?? cfg.generation,
-          containerId: containerId || cfg.containerId || null,
-          connector,
-          hubMachineId: cfg.gateway.hubMachineId || null,
-          sessionRoots: cfg.sessionRoots,
-          quota: cfg.quota,
-          limits: cfg.limits,
-          vault: cfg.vault || null,
-          policy: cfg.policy || {},
-          drainGraceMs: cfg.drainGraceMs,
-          onError(err, ctx) {
-            console.error(JSON.stringify({ event: 'chronicle-satellite-error', ...ctx, code: err?.code || 'error', message: err?.message || String(err) }));
-          },
-        });
-        await satellite.start();
+        let satellite = null;
+        try {
+          await connector.start();
+          satellite = createChronicleSatellite({
+            machineId: cfg.machineId,
+            generation: parseOptionalInt(flags.generation, 'generation') ?? cfg.generation,
+            containerId: containerId || cfg.containerId || null,
+            connector,
+            hubMachineId: cfg.gateway.hubMachineId || null,
+            sessionRoots: cfg.sessionRoots,
+            quota: cfg.quota,
+            limits: cfg.limits,
+            vault: cfg.vault || null,
+            policy: cfg.policy || {},
+            drainGraceMs: cfg.drainGraceMs,
+            onError(err, ctx) {
+              console.error(JSON.stringify({ event: 'chronicle-satellite-error', ...ctx, code: err?.code || 'error', message: err?.message || String(err) }));
+            },
+          });
+          await satellite.start();
+        } catch (err) {
+          stopWatch();
+          try { await satellite?.drain({ graceMs: cfg.drainGraceMs }); } catch {}
+          try { await connector.close(); } catch {}
+          throw err;
+        }
 
         const readyReceiptPath = '/tmp/aperture-satellite-ready.json';
         let lastAnnouncedRegId = null;
@@ -285,15 +305,9 @@ export async function main(argv = process.argv.slice(2)) {
             resolveReload();
           };
           activeDrain = drainAll;
-          const tokenWatch = cfg.gateway.auth?.tokenFile
-            ? [resolve(dirname(cfgPath), cfg.gateway.auth.tokenFile)]
-            : [];
-          const watchTargets = [...new Set([cfgPath, ...tokenWatch, ...(Array.isArray(cfg.watchFiles) ? cfg.watchFiles : [])])];
-          const stopWatch = watchConfigFiles(watchTargets, changedPath => {
-            console.log(JSON.stringify({ event: 'chronicle-satellite-config-changed', path: changedPath }));
-            drainAll('config-changed');
-          });
+          onConfigChanged = drainAll;
           if (terminating) drainAll('signal-during-startup');
+          else if (reloadRequestedDuringStartup) drainAll('config-changed-during-startup');
         });
         activeDrain = null;
       }

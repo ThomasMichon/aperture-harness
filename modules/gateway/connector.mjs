@@ -177,6 +177,7 @@ export function createGatewayConnector({
     const wasConnected = connected;
     connected = false;
     carrier = null;
+    for (const p of localProviders.values()) p.registrationId = null;
     if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
     for (const [reqId, p] of pendingReqs.entries()) {
       clearTimeout(p.timer);

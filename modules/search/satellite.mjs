@@ -4,8 +4,8 @@ import { createNdjsonLineParser } from '../gateway/state-store.mjs';
 import { authorizeTarget } from '../vault/client.mjs';
 import { createHttpEmbedder, createSearchEngine } from './engine.mjs';
 import {
-  DEFAULT_DRAIN_GRACE_MS, MAX_SEARCH_MESSAGE_BYTES, MAX_SEARCH_REPLY_BYTES,
-  SEARCH_PROTOCOL, SEARCH_SERVICE, SearchError,
+  DEFAULT_DRAIN_GRACE_MS, DEFAULT_MAX_DOCS, MAX_SEARCH_MESSAGE_BYTES, MAX_SEARCH_REPLY_BYTES,
+  RESERVED_GATEWAY_CORPUS_ID, SEARCH_PROTOCOL, SEARCH_SERVICE, SearchError,
 } from './protocol.mjs';
 
 function isPlainObject(v) {
@@ -66,10 +66,21 @@ export function createSearchSatellite({
   if (!connector || typeof connector.registerProvider !== 'function') {
     throw new SearchError('invalid-config', 'createSearchSatellite requires a Gateway connector');
   }
+  for (const c of corpora) {
+    if (c?.id === RESERVED_GATEWAY_CORPUS_ID) {
+      throw new SearchError('invalid-config', `Corpus id "${RESERVED_GATEWAY_CORPUS_ID}" is reserved for Gateway central state`);
+    }
+  }
 
   const ownsStateClient = !stateClient;
   const gwState = stateClient || createGatewayStateClient({ connector, machineId: hubMachineId });
   const embeddingMode = embeddings.mode || 'hash-ngram';
+  const allowRemoteGatewayState = embeddings.allowRemoteGatewayState === true;
+  const skipGatewayEmbeddings = embeddingMode === 'http' && !allowRemoteGatewayState;
+  const effectiveMaxDocs = Number.isInteger(index.maxDocs) && index.maxDocs > 0 ? index.maxDocs : DEFAULT_MAX_DOCS;
+  const gatewayReservedDocs = includeGatewayState
+    ? Math.max(1, Math.min(Math.floor(effectiveMaxDocs * 0.2), Math.floor(effectiveMaxDocs / 2)))
+    : 0;
 
   let resolvedEmbedder = embedder;
   if (!resolvedEmbedder && embeddingMode === 'http') {
@@ -102,7 +113,8 @@ export function createSearchSatellite({
   const engine = createSearchEngine({
     chunkLines: index.chunkLines,
     chunkOverlapLines: index.chunkOverlapLines,
-    maxDocs: index.maxDocs,
+    maxDocs: effectiveMaxDocs,
+    gatewayReservedDocs,
     maxChunkChars: index.maxChunkChars,
     embeddingMode,
     embeddingDimensions: embeddings.dimensions ?? undefined,
@@ -151,31 +163,73 @@ export function createSearchSatellite({
     return policy.allowNonAdminGatewayState === true;
   }
 
+  function validateCorpusIdList(raw, fieldName = 'corpusIds') {
+    if (raw === undefined || raw === null) return null;
+    if (!Array.isArray(raw)) throw new SearchError('invalid-input', `${fieldName} must be an array of non-empty strings`);
+    const out = [];
+    for (const item of raw) {
+      if (typeof item !== 'string' || !item.trim()) {
+        throw new SearchError('invalid-input', `${fieldName} entries must be non-empty strings`);
+      }
+      out.push(item.trim());
+    }
+    return out;
+  }
+
+  function visibleCorpusIdsForActor(actor) {
+    const allowedGw = canAccessGatewayState(actor);
+    const ids = corpora.map(c => c.id).filter(id => id !== RESERVED_GATEWAY_CORPUS_ID);
+    if (allowedGw) return null;
+    return ids;
+  }
+
   function scopeCorpusIdsForActor(requestedCorpusIds, actor) {
     const allowedGw = canAccessGatewayState(actor);
-    const nonGwIds = corpora.map(c => c.id);
-    if (Array.isArray(requestedCorpusIds) && requestedCorpusIds.length > 0) {
-      const normalized = requestedCorpusIds.map(String);
-      if (!allowedGw && normalized.includes('gateway-state')) {
+    const nonGwIds = corpora.map(c => c.id).filter(id => id !== RESERVED_GATEWAY_CORPUS_ID);
+    const validated = validateCorpusIdList(requestedCorpusIds, 'corpusIds');
+    if (validated && validated.length > 0) {
+      if (!allowedGw && validated.includes(RESERVED_GATEWAY_CORPUS_ID)) {
         throw new SearchError('forbidden', 'Principal is not authorized to query Gateway central state');
       }
-      return normalized;
+      return validated;
     }
     if (allowedGw) return null;
-    // Exclude synthetic gateway-state corpus when caller lacks Gateway-state read permission.
     return nonGwIds.length > 0 ? nonGwIds : ['__no_authorized_corpora__'];
   }
 
-  async function listAllPaginated(listFn, key, pageSize = 200, maxPages = 50) {
+  async function listAllPaginated(listFn, key, pageSize = 200, maxItems = 10_000) {
     const all = [];
-    for (let page = 0; page < maxPages; page++) {
-      const offset = page * pageSize;
-      const res = await listFn({ limit: pageSize, offset });
+    let offset = 0;
+    let currentLimit = pageSize;
+    while (all.length < maxItems) {
+      const remaining = maxItems - all.length;
+      const reqLimit = Math.min(currentLimit, remaining);
+      let res;
+      try {
+        res = await listFn({ limit: reqLimit, offset });
+      } catch (err) {
+        if (err?.code === 'reply-too-large' && currentLimit > 1) {
+          currentLimit = Math.max(1, Math.floor(currentLimit / 2));
+          continue;
+        }
+        throw err;
+      }
       const items = asList(res, key);
       all.push(...items);
-      if (items.length < pageSize) break;
+      offset += items.length;
+      if (items.length < reqLimit) {
+        return { items: all, truncated: false };
+      }
     }
-    return all;
+    // Probe whether at least 1 additional record exists beyond maxItems.
+    let extra = [];
+    try {
+      const probe = await listFn({ limit: 1, offset });
+      extra = asList(probe, key);
+    } catch {
+      return { items: all, truncated: true };
+    }
+    return { items: all, truncated: extra.length > 0 };
   }
 
   async function reindexAll({ corpusIds = null, includeGateway = includeGatewayState, throwOnGatewayError = false } = {}) {
@@ -186,28 +240,43 @@ export function createSearchSatellite({
         if (filter && !filter.has(spec.id)) continue;
         results.push(await engine.indexDirectoryCorpus(spec));
       }
-      if (includeGateway && (!filter || filter.has('gateway-state'))) {
+      if (includeGateway && (!filter || filter.has(RESERVED_GATEWAY_CORPUS_ID))) {
         try {
-          const [assets, tasks, sessions, handoffs] = await Promise.all([
+          const [assetsP, tasksP, sessionsP, handoffsP] = await Promise.all([
             listAllPaginated(f => gwState.listAssets(f), 'assets'),
             listAllPaginated(f => gwState.listTasks(f), 'tasks'),
             listAllPaginated(f => gwState.listSessions(f), 'sessions'),
             listAllPaginated(f => gwState.listHandoffs(f), 'handoffs'),
           ]);
-          const gwStats = await engine.indexGatewayState({ assets, tasks, sessions, handoffs });
+          const truncatedCollections = [];
+          if (assetsP.truncated) truncatedCollections.push('assets');
+          if (tasksP.truncated) truncatedCollections.push('tasks');
+          if (sessionsP.truncated) truncatedCollections.push('sessions');
+          if (handoffsP.truncated) truncatedCollections.push('handoffs');
+          if (truncatedCollections.length > 0) {
+            throw new SearchError(
+              'gateway-truncated',
+              `Gateway central state exceeded pagination cap (${truncatedCollections.join(', ')}); retaining previous snapshot`,
+            );
+          }
+          const gwStats = await engine.indexGatewayState({
+            assets: assetsP.items,
+            tasks: tasksP.items,
+            sessions: sessionsP.items,
+            handoffs: handoffsP.items,
+          }, { skipEmbeddings: skipGatewayEmbeddings });
           lastGatewayRefreshMs = Date.now();
           lastGatewayError = null;
           results.push(gwStats);
         } catch (err) {
-          // Preserve the last complete Gateway snapshot on read error instead of wiping indexed records.
           lastGatewayError = err?.message || String(err);
           onError?.(err, { phase: 'index-gateway-state' });
           if (throwOnGatewayError) {
-            throw new SearchError('gateway-unavailable', `Failed to refresh Gateway central state: ${lastGatewayError}`);
+            throw new SearchError(err?.code || 'gateway-unavailable', `Failed to refresh Gateway central state: ${lastGatewayError}`);
           }
           results.push({
-            corpusId: 'gateway-state',
-            kind: 'gateway-state',
+            corpusId: RESERVED_GATEWAY_CORPUS_ID,
+            kind: RESERVED_GATEWAY_CORPUS_ID,
             ok: false,
             error: lastGatewayError,
             retainedPreviousSnapshot: true,
@@ -258,7 +327,8 @@ export function createSearchSatellite({
 
     switch (op) {
       case 'status': {
-        const st = engine.status();
+        const visibleIds = visibleCorpusIdsForActor(actor);
+        const st = engine.status({ corpusIds: visibleIds });
         return {
           protocol: SEARCH_PROTOCOL,
           service: SEARCH_SERVICE,
@@ -268,13 +338,13 @@ export function createSearchSatellite({
           draining,
           registered: isCurrentlyRegistered(),
           registrationId: isCurrentlyRegistered() ? registration.registrationId : null,
-          ...(lastGatewayError ? { gatewayRefreshError: lastGatewayError } : {}),
+          ...(allowedGw && lastGatewayError ? { gatewayRefreshError: lastGatewayError } : {}),
           ...st,
-          corpora: allowedGw ? st.corpora : st.corpora.filter(c => c.corpusId !== 'gateway-state'),
         };
       }
       case 'corpora': {
-        const st = engine.status();
+        const visibleIds = visibleCorpusIdsForActor(actor);
+        const st = engine.status({ corpusIds: visibleIds });
         return {
           corpora: corpora.map(c => ({
             id: c.id,
@@ -283,18 +353,32 @@ export function createSearchSatellite({
             readOnly: true,
           })),
           includeGatewayState: includeGatewayState && allowedGw,
-          indexed: allowedGw ? st.corpora : st.corpora.filter(c => c.corpusId !== 'gateway-state'),
+          indexed: st.corpora,
         };
       }
       case 'reindex': {
         if (policy.allowNonAdminReindex !== true && !isAdminPrincipal(actor, policy)) {
           throw new SearchError('forbidden', 'reindex requires an admin principal');
         }
-        return reindexAll({
-          corpusIds: params.corpusIds || null,
-          includeGateway: params.includeGateway === undefined ? includeGatewayState : Boolean(params.includeGateway),
-          throwOnGatewayError: Array.isArray(params.corpusIds) && params.corpusIds.length === 1 && params.corpusIds[0] === 'gateway-state',
+        const reqCorpora = validateCorpusIdList(params.corpusIds, 'corpusIds');
+        if (!allowedGw) {
+          if (params.includeGateway === true || (reqCorpora && reqCorpora.includes(RESERVED_GATEWAY_CORPUS_ID))) {
+            throw new SearchError('forbidden', 'Principal is not authorized to reindex Gateway central state');
+          }
+        }
+        const effectiveIncludeGw = allowedGw
+          ? (params.includeGateway === undefined ? includeGatewayState : Boolean(params.includeGateway))
+          : false;
+        const res = await reindexAll({
+          corpusIds: reqCorpora,
+          includeGateway: effectiveIncludeGw,
+          throwOnGatewayError: Boolean(reqCorpora && reqCorpora.length === 1 && reqCorpora[0] === RESERVED_GATEWAY_CORPUS_ID),
         });
+        const visibleIds = visibleCorpusIdsForActor(actor);
+        return {
+          reindexed: allowedGw ? res.reindexed : res.reindexed.filter(r => r.corpusId !== RESERVED_GATEWAY_CORPUS_ID),
+          status: engine.status({ corpusIds: visibleIds }),
+        };
       }
       case 'search': {
         const scopedCorpora = scopeCorpusIdsForActor(params.corpusIds || null, actor);
@@ -308,7 +392,7 @@ export function createSearchSatellite({
         });
       }
       case 'similar': {
-        if (!allowedGw && typeof params.docId === 'string' && params.docId.startsWith('gateway-state:')) {
+        if (!allowedGw && typeof params.docId === 'string' && params.docId.startsWith(`${RESERVED_GATEWAY_CORPUS_ID}:`)) {
           throw new SearchError('forbidden', 'Principal is not authorized to query Gateway central state');
         }
         const scopedCorpora = scopeCorpusIdsForActor(params.corpusIds || null, actor);
@@ -319,14 +403,17 @@ export function createSearchSatellite({
         });
       }
       case 'clusters': {
-        if (!allowedGw && params.corpusId === 'gateway-state') {
-          throw new SearchError('forbidden', 'Principal is not authorized to query Gateway central state');
+        let singleCorpus = null;
+        if (params.corpusId !== undefined && params.corpusId !== null) {
+          if (typeof params.corpusId !== 'string' || !params.corpusId.trim()) {
+            throw new SearchError('invalid-input', 'clusters corpusId must be a non-empty string');
+          }
+          singleCorpus = params.corpusId.trim();
         }
-        const scopedCorpora = params.corpusId
-          ? [String(params.corpusId)]
-          : scopeCorpusIdsForActor(params.corpusIds || null, actor);
+        const requestedList = singleCorpus ? [singleCorpus] : (params.corpusIds || null);
+        const scopedCorpora = scopeCorpusIdsForActor(requestedList, actor);
         return engine.clusters({
-          corpusId: params.corpusId || null,
+          corpusId: singleCorpus,
           corpusIds: scopedCorpora,
           maxClusters: params.maxClusters,
           similarityThreshold: params.similarityThreshold ?? 0.35,
@@ -418,10 +505,18 @@ export function createSearchSatellite({
   async function start({ initialReindex = true } = {}) {
     if (closed) throw new SearchError('closed', 'Search satellite is already closed');
     if (initialReindex) {
-      // Index local read-only corpora immediately; Gateway state refresh runs non-blockingly once connected.
+      // Warm configured local corpora AND Gateway state (when already connected) BEFORE registering
+      // so the previous generation continues serving traffic until this replacement is ready.
       for (const spec of corpora) {
         try { await engine.indexDirectoryCorpus(spec); }
         catch (err) { onError?.(err, { phase: 'initial-corpus-index', corpusId: spec.id }); }
+      }
+      if (includeGatewayState && connector.connected) {
+        try {
+          await reindexAll({ corpusIds: [RESERVED_GATEWAY_CORPUS_ID], includeGateway: true });
+        } catch (err) {
+          onError?.(err, { phase: 'initial-gateway-index' });
+        }
       }
     }
     registration = await connector.registerProvider({
@@ -437,8 +532,8 @@ export function createSearchSatellite({
       },
       onStream: handleStream,
     });
-    if (initialReindex && includeGatewayState) {
-      maybeRefreshGatewayState();
+    if (includeGatewayState && registration?.registrationId && lastGatewayRefreshMs > 0) {
+      lastSeenRegId = registration.registrationId;
     }
     if (includeGatewayState && !refreshTimer) {
       refreshTimer = setInterval(maybeRefreshGatewayState, Math.min(2000, gatewayRefreshIntervalMs));

@@ -112,28 +112,74 @@ export function createChronicleSatellite({
     return Boolean(!draining && !closed && connector.connected && registration?.registrationId);
   }
 
-  async function listAllPaginated(listFn, key, pageSize = 200, maxPages = 50) {
+  async function listAllPaginated(listFn, key, pageSize = 200, maxItems = 10_000) {
     const all = [];
-    for (let page = 0; page < maxPages; page++) {
-      const offset = page * pageSize;
-      const res = await listFn({ limit: pageSize, offset });
+    let offset = 0;
+    let currentLimit = pageSize;
+    while (all.length < maxItems) {
+      const remaining = maxItems - all.length;
+      const reqLimit = Math.min(currentLimit, remaining);
+      let res;
+      try {
+        res = await listFn({ limit: reqLimit, offset });
+      } catch (err) {
+        if (err?.code === 'reply-too-large' && currentLimit > 1) {
+          currentLimit = Math.max(1, Math.floor(currentLimit / 2));
+          continue;
+        }
+        throw err;
+      }
       const items = asList(res, key);
       all.push(...items);
-      if (items.length < pageSize) break;
+      offset += items.length;
+      if (items.length < reqLimit) {
+        return { items: all, truncated: false };
+      }
     }
-    return all;
+    try {
+      const probe = await listFn({ limit: 1, offset });
+      return { items: all, truncated: asList(probe, key).length > 0 };
+    } catch {
+      return { items: all, truncated: true };
+    }
   }
 
-  async function fetchGatewaySnapshot({ optional = false } = {}) {
+  async function fetchGatewaySnapshot({ optional = false, sessionsOnly = false } = {}) {
     try {
-      const [machines, sessions, tasks, handoffs, assets] = await Promise.all([
+      if (sessionsOnly) {
+        const sessionsP = await listAllPaginated(f => gwState.listSessions(f), 'sessions');
+        return {
+          machines: [],
+          sessions: sessionsP.items,
+          tasks: [],
+          handoffs: [],
+          assets: [],
+          incomplete: sessionsP.truncated,
+          incompleteCollections: sessionsP.truncated ? ['sessions'] : [],
+        };
+      }
+      const [machinesP, sessionsP, tasksP, handoffsP, assetsP] = await Promise.all([
         listAllPaginated(f => gwState.listMachines(f), 'machines'),
         listAllPaginated(f => gwState.listSessions(f), 'sessions'),
         listAllPaginated(f => gwState.listTasks(f), 'tasks'),
         listAllPaginated(f => gwState.listHandoffs(f), 'handoffs'),
         listAllPaginated(f => gwState.listAssets(f), 'assets'),
       ]);
-      return { machines, sessions, tasks, handoffs, assets };
+      const incompleteCollections = [];
+      if (machinesP.truncated) incompleteCollections.push('machines');
+      if (sessionsP.truncated) incompleteCollections.push('sessions');
+      if (tasksP.truncated) incompleteCollections.push('tasks');
+      if (handoffsP.truncated) incompleteCollections.push('handoffs');
+      if (assetsP.truncated) incompleteCollections.push('assets');
+      return {
+        machines: machinesP.items,
+        sessions: sessionsP.items,
+        tasks: tasksP.items,
+        handoffs: handoffsP.items,
+        assets: assetsP.items,
+        incomplete: incompleteCollections.length > 0,
+        incompleteCollections,
+      };
     } catch (err) {
       const msg = err?.message || String(err);
       if (optional) {
@@ -244,7 +290,7 @@ export function createChronicleSatellite({
         });
       }
       case 'quota': {
-        const state = await fetchGatewaySnapshot({ optional: true });
+        const state = await fetchGatewaySnapshot({ optional: true, sessionsOnly: true });
         const filteredProviders = params.providerId
           ? quotaProviders.filter(p => p.id === params.providerId)
           : quotaProviders;

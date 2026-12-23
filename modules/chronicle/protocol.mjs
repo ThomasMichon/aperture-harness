@@ -14,7 +14,6 @@ export const DEFAULT_MAX_SESSIONS_PER_LOG = 50;
 
 const SAFE_ID_RE = /^[a-z0-9][a-z0-9._:-]{0,127}$/iu;
 const VALID_QUOTA_KINDS = new Set(['static', 'file', 'http']);
-const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', '[::1]', 'localhost']);
 
 export class ChronicleError extends Error {
   constructor(code, message, detail = undefined) {
@@ -77,10 +76,7 @@ function validateQuotaProvider(prov, idx) {
     let parsed;
     try { parsed = new URL(prov.endpoint.trim()); }
     catch { throw new ChronicleError('invalid-config', `Invalid quota.providers[${idx}].endpoint URL: "${prov.endpoint}"`); }
-    const allowLoopback = prov.allowInsecureLoopback === true;
-    const isHttps = parsed.protocol === 'https:';
-    const isAllowedLoopback = parsed.protocol === 'http:' && allowLoopback && LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase());
-    if (!isHttps && !isAllowedLoopback) {
+    if (parsed.protocol !== 'https:') {
       throw new ChronicleError('invalid-config', `quota.providers[${idx}].endpoint must use https:// (got "${parsed.origin}")`);
     }
     endpoint = parsed.toString();
@@ -102,7 +98,6 @@ function validateQuotaProvider(prov, idx) {
     path: kind === 'file' ? prov.path.trim() : null,
     unit: typeof prov.unit === 'string' && prov.unit.trim() ? prov.unit.trim() : 'requests',
     vaultBindingId: typeof prov.vaultBindingId === 'string' && prov.vaultBindingId.trim() ? prov.vaultBindingId.trim() : null,
-    allowInsecureLoopback: prov.allowInsecureLoopback === true,
     timeoutMs,
   };
 }

@@ -94,6 +94,10 @@ describe('aperture chronicle: stateless session digest, ramp-up & quota OCI sate
     assert.ok(!scrubbed.includes('superSecretJwtToken1234567890'));
     assert.ok(!scrubbed.includes(fakePat));
     assert.ok(!scrubbed.includes('OPENSSH PRIVATE KEY'));
+    // JSON-serialized Authorization and Cookie headers are also redacted.
+    const jsonScrubbed = redactSecretsText('{"headers":{"Authorization":"Basic dXNlcjpzZWNyZXQ=","Cookie":"sid=secretSessionCookie123"}}');
+    assert.ok(!jsonScrubbed.includes('dXNlcjpzZWNyZXQ='));
+    assert.ok(!jsonScrubbed.includes('secretSessionCookie123'));
 
     const sessionsDir = join(workDir, 'sessions');
     const outsideDir = join(workDir, 'outside');
@@ -192,13 +196,28 @@ describe('aperture chronicle: stateless session digest, ramp-up & quota OCI sate
     assert.ok(Buffer.byteLength(JSON.stringify(tinyDigest), 'utf8') <= 1200);
     assert.equal(tinyDigest.truncated, true);
 
-    const briefing = buildRampUpBriefing({ sessionId: 'sess-01', machineId: 'box-1', state: sampleState, localEvents: readOk.events });
+    // Closed sessions and expired handoffs are excluded from ramp-up activeSessions and pendingHandoffs.
+    const withExpired = {
+      ...sampleState,
+      sessions: [
+        { sessionId: 'sess-closed', machineId: 'box-1', status: 'closed', title: 'Old closed', updatedAt: '2026-12-23T09:00:00Z' },
+        ...sampleState.sessions,
+      ],
+      handoffs: [
+        ...sampleState.handoffs,
+        { handoffId: 'ho-expired', sourceSessionId: 'sess-01', sourceMachineId: 'box-1', status: 'pending', expiresAt: '2020-01-01T00:00:00Z', title: 'Expired baton' },
+      ],
+    };
+    const briefing = buildRampUpBriefing({ sessionId: 'sess-01', machineId: 'box-1', state: withExpired, localEvents: readOk.events });
+    assert.equal(briefing.activeSessions.every(s => s.status !== 'closed'), true);
     assert.equal(briefing.openTasks.length, 1);
     assert.equal(briefing.pendingHandoffs.length, 1);
+    assert.equal(briefing.pendingHandoffs[0].handoffId, 'ho-1');
     assert.equal(briefing.pendingHandoffs[0].summary, 'Ready for merge');
     assert.equal(briefing.activeLeases.length, 1);
     assert.ok(!JSON.stringify(briefing).includes(fakePat), 'Leased path in ramp-up must be redacted');
     assert.ok(briefing.nextActions.some(a => a.includes('ho-1')));
+    assert.ok(!briefing.nextActions.some(a => a.includes('ho-expired')));
 
     const log = prepareActivityLog({ state: sampleState, machineId: 'box-1', sinceIso: '2026-12-23T00:00:00Z' });
     assert.equal(log.fleetSummary.onlineMachines, 1);
@@ -323,6 +342,12 @@ describe('aperture chronicle: stateless session digest, ramp-up & quota OCI sate
       await sat.start();
       assert.equal(sat.registered, true);
       assert.ok(sat.registrationId);
+
+      // Untrusted non-admin principal cannot register as a `chronicle` provider at Gateway Hub.
+      await assert.rejects(
+        () => unauthConn.registerProvider({ service: 'chronicle', role: 'provider', generation: 99, onStream() {} }),
+        /not authorized to register provider/u,
+      );
 
       // Non-admin caller not in allowedPrincipals is refused.
       await assert.rejects(() => unauthClient.log(), /require an admin or explicitly allowed principal/u);

@@ -1,6 +1,6 @@
 import {
-  closeSync, constants as fsConstants, existsSync, fstatSync, openSync, readFileSync,
-  readSync, realpathSync, statSync,
+  closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, openSync,
+  readFileSync, readSync, realpathSync, statSync,
 } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import {
@@ -11,8 +11,8 @@ import {
 
 const SECRET_PATTERNS = [
   /-----BEGIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----[\s\S]*?-----END [^-]+-----/gu,
-  /(Authorization\s*:\s*(?:Bearer|Basic|Token)\s+)[^\s"',;]+/giu,
-  /(Cookie\s*:\s*)[^\r\n]+/giu,
+  /(["']?Authorization["']?\s*:\s*["']?(?:Bearer|Basic|Token)\s+)[^\s"',;\\}]+/giu,
+  /(["']?Cookie["']?\s*:\s*["']?)[^\r\n"'}]+/giu,
   /\b(Bearer\s+)[A-Za-z0-9._~+/-]{16,}=*/gu,
   /\b(gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{12,})\b/gu,
 ];
@@ -84,8 +84,12 @@ export function readBoundedSessionEvents(sessionId, sessionRoots = [], {
       try { realCand = realpathSync(cand); }
       catch { continue; }
       if (!isContainedInRoot(realCand, realRoot)) continue;
+      let preStat;
+      try { preStat = lstatSync(realCand); }
+      catch { continue; }
+      if (!preStat.isFile()) continue;
 
-      const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW || 0);
+      const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW || 0) | (fsConstants.O_NONBLOCK || 0);
       let fd;
       try { fd = openSync(realCand, openFlags); }
       catch { continue; }
@@ -93,20 +97,32 @@ export function readBoundedSessionEvents(sessionId, sessionRoots = [], {
       let bytesRead = 0;
       let startOffset = 0;
       let buf;
+      let validFile = false;
       try {
         const st = fstatSync(fd);
-        if (!st.isFile()) continue;
-        startOffset = st.size > maxFileBytes ? st.size - maxFileBytes : 0;
-        const readLen = Math.min(st.size, maxFileBytes);
-        buf = Buffer.allocUnsafe(readLen);
-        while (bytesRead < readLen) {
-          const n = readSync(fd, buf, bytesRead, readLen - bytesRead, startOffset + bytesRead);
-          if (n <= 0) break;
-          bytesRead += n;
+        let fdContained = true;
+        if (process.platform === 'linux') {
+          try { fdContained = isContainedInRoot(realpathSync(`/proc/self/fd/${fd}`), realRoot); }
+          catch { fdContained = false; }
+        } else {
+          try { fdContained = isContainedInRoot(realpathSync(realCand), realRoot); }
+          catch { fdContained = false; }
+        }
+        if (st.isFile() && st.ino === preStat.ino && st.dev === preStat.dev && fdContained) {
+          startOffset = st.size > maxFileBytes ? st.size - maxFileBytes : 0;
+          const readLen = Math.min(st.size, maxFileBytes);
+          buf = Buffer.allocUnsafe(readLen);
+          while (bytesRead < readLen) {
+            const n = readSync(fd, buf, bytesRead, readLen - bytesRead, startOffset + bytesRead);
+            if (n <= 0) break;
+            bytesRead += n;
+          }
+          validFile = true;
         }
       } finally {
         closeSync(fd);
       }
+      if (!validFile) continue;
 
       sourceFile = `${root.id}:${safeId}`;
       let boundedRaw = buf.subarray(0, bytesRead).toString('utf8');
@@ -231,22 +247,51 @@ function fitResponseToMaxBytes(doc, renderMd, trimOrder, maxBytes, label) {
   const measure = () => Buffer.byteLength(JSON.stringify(doc), 'utf8');
   if (measure() <= maxBytes) return doc;
 
+  // Binary-search each trimmable array in O(log N) serializations instead of item-by-item.
   for (const field of trimOrder) {
-    while (Array.isArray(doc[field]) && doc[field].length > 0 && measure() > maxBytes) {
-      if (field === 'timeline' || field === 'recentEvents') doc[field].shift();
-      else doc[field].pop();
-      doc.truncated = true;
-      doc.markdown = renderMd(doc);
+    if (!Array.isArray(doc[field]) || doc[field].length === 0) continue;
+    const orig = doc[field];
+    const keepTail = field === 'timeline' || field === 'recentEvents';
+
+    doc[field] = [];
+    doc.truncated = true;
+    doc.markdown = renderMd(doc);
+    if (measure() > maxBytes) {
+      // Even clearing this entire section isn't enough; proceed to the next section.
+      continue;
     }
+
+    // Binary search for the largest count of items from `orig` that fits within `maxBytes`.
+    let lo = 0;
+    let hi = orig.length;
+    while (lo < hi) {
+      const mid = Math.ceil((lo + hi) / 2);
+      doc[field] = keepTail ? orig.slice(orig.length - mid) : orig.slice(0, mid);
+      doc.markdown = renderMd(doc);
+      if (measure() <= maxBytes) lo = mid;
+      else hi = mid - 1;
+    }
+    doc[field] = keepTail ? orig.slice(orig.length - lo) : orig.slice(0, lo);
+    doc.markdown = renderMd(doc);
     if (measure() <= maxBytes) return doc;
   }
 
-  // Final pass: shrink markdown itself while preserving structure.
-  while (doc.markdown.length > 0 && measure() > maxBytes) {
-    const excess = measure() - maxBytes;
-    const cut = Math.max(16, Math.min(doc.markdown.length, excess + 16));
-    doc.markdown = doc.markdown.length > cut ? `${doc.markdown.slice(0, doc.markdown.length - cut)}…` : '';
+  // Binary-search markdown length if still over budget.
+  if (doc.markdown.length > 0 && measure() > maxBytes) {
+    const origMd = doc.markdown;
     doc.truncated = true;
+    doc.markdown = '';
+    if (measure() <= maxBytes) {
+      let lo = 0;
+      let hi = origMd.length;
+      while (lo < hi) {
+        const mid = Math.ceil((lo + hi) / 2);
+        doc.markdown = mid < origMd.length ? `${origMd.slice(0, mid)}…` : origMd;
+        if (measure() <= maxBytes) lo = mid;
+        else hi = mid - 1;
+      }
+      doc.markdown = lo === 0 ? '' : (lo < origMd.length ? `${origMd.slice(0, lo)}…` : origMd);
+    }
   }
   if (measure() > maxBytes) {
     throw new ChronicleError('budget-exceeded', `${label} minimum response exceeds maxBytes (${maxBytes})`);
@@ -277,6 +322,9 @@ export function collateSessionDigest({
 
   const session = sessions.find(s => s.sessionId === safeId) || null;
   if (!session && localEvents.length === 0) {
+    if (state.incomplete) {
+      throw new ChronicleError('gateway-incomplete', `Gateway state was truncated before finding session "${safeId}"`);
+    }
     throw new ChronicleError('not-found', `Session "${safeId}" not found in Gateway state or mounted session roots`);
   }
 
@@ -344,6 +392,7 @@ export function collateSessionDigest({
     timeline,
     sourceFile,
     truncated: Boolean(eventsTruncated),
+    ...(state.incomplete ? { incomplete: true, incompleteCollections: state.incompleteCollections || [] } : {}),
     markdown: '',
   };
 
@@ -386,13 +435,14 @@ export function buildRampUpBriefing({
       title: clipText(maybeRedact(t.title || t.taskId, redactSecrets), 180),
     }));
   const pendingHandoffs = handoffs
-    .filter(h => h.status === 'pending' || h.status === 'claimed')
+    .filter(h => (h.status === 'pending' || h.status === 'claimed') && (!h.expiresAt || parseTimeMs(h.expiresAt) > nowMs))
     .slice(0, 10)
     .map(h => ({
       handoffId: h.handoffId,
       status: h.status,
       summary: handoffDisplaySummary(h, redactSecrets),
       nextSteps: clipText(maybeRedact(h.payload?.nextSteps || '', redactSecrets), 240),
+      ...(h.expiresAt ? { expiresAt: normalizeTimestamp(h.expiresAt) } : {}),
     }));
   const activeLeases = assets
     .filter(a => isLiveLease(a.lease, nowMs))
@@ -429,22 +479,32 @@ export function buildRampUpBriefing({
     scope: { sessionId: sessionId || null, machineId: machineId || null },
     goal: primarySession?.title ? clipText(maybeRedact(primarySession.title, redactSecrets), 240) : null,
     currentActivity: primarySession?.activity ? clipText(maybeRedact(primarySession.activity, redactSecrets), 240) : null,
-    activeSessions: sessions.slice(0, 10).map(s => ({
-      sessionId: s.sessionId,
-      machineId: s.machineId || null,
-      status: s.status,
-      title: clipText(maybeRedact(s.title || '', redactSecrets), 160),
-    })),
+    activeSessions: sessions
+      .filter(s => s.status !== 'closed')
+      .slice(0, 10)
+      .map(s => ({
+        sessionId: s.sessionId,
+        machineId: s.machineId || null,
+        status: s.status,
+        title: clipText(maybeRedact(s.title || '', redactSecrets), 160),
+      })),
     openTasks,
     pendingHandoffs,
     activeLeases,
     recentEvents,
     nextActions: nextActions.slice(0, 10),
     truncated: false,
+    ...(state.incomplete ? { incomplete: true, incompleteCollections: state.incompleteCollections || [] } : {}),
     markdown: '',
   };
 
-  return fitResponseToMaxBytes(briefing, renderRampUpMarkdown, ['recentEvents', 'activeLeases', 'activeSessions', 'openTasks', 'pendingHandoffs'], maxBytes, 'Ramp-up briefing');
+  return fitResponseToMaxBytes(
+    briefing,
+    renderRampUpMarkdown,
+    ['recentEvents', 'activeLeases', 'activeSessions', 'openTasks', 'pendingHandoffs', 'nextActions'],
+    maxBytes,
+    'Ramp-up briefing',
+  );
 }
 
 /**
@@ -495,6 +555,7 @@ export function prepareActivityLog({
     generatedAt: nowIso(),
     sinceIso: sinceIso || null,
     machineId: machineId || null,
+    ...(state.incomplete ? { incomplete: true, incompleteCollections: state.incompleteCollections || [] } : {}),
     fleetSummary: {
       totalMachines: machines.length,
       onlineMachines,
@@ -679,7 +740,8 @@ export async function collectQuotaSnapshot({
       }
       : (sessionsWithUsage > 0
         ? {
-          status: 'ok',
+          status: state?.incomplete ? 'partial' : 'ok',
+          ...(state?.incomplete ? { incomplete: true } : {}),
           sessionsWithUsage,
           totalInputTokens: hasInputTokens ? totalInputTokens : null,
           totalOutputTokens: hasOutputTokens ? totalOutputTokens : null,
@@ -687,6 +749,7 @@ export async function collectQuotaSnapshot({
         }
         : {
           status: 'unavailable',
+          ...(state?.incomplete ? { incomplete: true } : {}),
           sessionsWithUsage: 0,
           totalInputTokens: null,
           totalOutputTokens: null,

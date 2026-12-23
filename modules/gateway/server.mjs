@@ -27,6 +27,7 @@ export function createGatewayHub({
   statePath = null,
   stateBackupDir = null,
   statePolicy = {},
+  providerPolicy = {},
   hubMachineId = 'gateway-hub',
   hubGeneration = 1,
   closeStateStore = null,
@@ -376,6 +377,20 @@ export function createGatewayHub({
             const role = assertValidRole(msg.role);
             if (builtinStateProvider && service === GATEWAY_STATE_SERVICE && role === 'authority') {
               throw new Error(`Service "${GATEWAY_STATE_SERVICE}" role "authority" is reserved by the Gateway Hub`);
+            }
+            const svcPolicy = providerPolicy && typeof providerPolicy === 'object' ? providerPolicy[service] : null;
+            const restrictedDefault = service === 'search' || service === 'chronicle';
+            if (svcPolicy || restrictedDefault) {
+              const actor = { principal: conn.principal, roles: conn.roles || [] };
+              const allowedPrincipals = Array.isArray(svcPolicy?.allowedPrincipals) ? svcPolicy.allowedPrincipals : null;
+              const allowedRoles = Array.isArray(svcPolicy?.allowedRoles) ? svcPolicy.allowedRoles : null;
+              const allowAny = svcPolicy?.allowAnyPrincipal === true;
+              const okByPrincipal = Boolean(allowedPrincipals && allowedPrincipals.includes(actor.principal));
+              const okByRole = Boolean(allowedRoles && actor.roles.some(r => allowedRoles.includes(r)));
+              const okByAdmin = isAdminActor(actor, statePolicy);
+              if (!allowAny && !okByPrincipal && !okByRole && !okByAdmin) {
+                throw new Error(`Principal "${actor.principal}" is not authorized to register provider for service "${service}"`);
+              }
             }
             const machineId = msg.machineId ? assertValidName(msg.machineId, 'machineId') : conn.machineId;
             if (machineId !== conn.machineId) {

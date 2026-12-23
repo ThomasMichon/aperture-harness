@@ -42,13 +42,21 @@ describe('aperture search: stateless hybrid lexical/semantic OCI satellite', () 
       /Unsupported schemaVersion 2/u,
     );
 
-    // Non-HTTPS HTTP embedding endpoint is rejected unless explicit loopback opt-in is set.
+    // Non-HTTPS HTTP embedding endpoint is strictly rejected (including loopback).
     assert.throws(() => validateSearchConfig({
       schemaVersion: 1,
       machineId: 'search-node-01',
       gateway: { endpoints: ['wss://gw.example.org/gw'], auth: { kind: 'token-file', tokenFile: 't' } },
-      embeddings: { mode: 'http', endpoint: 'http://embeddings.example.org/v1/embeddings' },
+      embeddings: { mode: 'http', endpoint: 'http://127.0.0.1:8080/v1/embeddings', allowInsecureLoopback: true },
     }), /must use https:\/\//u);
+
+    // Reserved `gateway-state` corpus ID is rejected in config validation.
+    assert.throws(() => validateSearchConfig({
+      schemaVersion: 1,
+      machineId: 'search-node-01',
+      gateway: { endpoints: ['wss://gw.example.org/gw'], auth: { kind: 'token-file', tokenFile: 't' } },
+      corpora: [{ id: 'gateway-state', containerPath: '/corpora/spoof' }],
+    }), /reserved for Gateway central state/u);
 
     const spec = buildSearchContainerSpec({
       hostConfigDir: '/srv/search-cfg',
@@ -172,6 +180,38 @@ describe('aperture search: stateless hybrid lexical/semantic OCI satellite', () 
     assert.equal(vecs.length, 3);
     assert.ok(Math.abs(vecs[0][0] - 0.6) < 1e-5 && Math.abs(vecs[0][1] - 0.8) < 1e-5);
 
+    // Out-of-order OpenAI `index` rows are reordered cleanly; upstream error bodies are never echoed.
+    const indexedEmbedder = createHttpEmbedder({
+      endpoint: 'https://embeddings.example.org/v1/embeddings',
+      dimensions: 2,
+      fetchImpl: async () => ({
+        ok: true,
+        async json() {
+          return { data: [{ index: 1, embedding: [0, 1] }, { index: 0, embedding: [1, 0] }] };
+        },
+      }),
+    });
+    const reordered = await indexedEmbedder(['first', 'second']);
+    assert.equal(reordered[0][0], 1);
+    assert.equal(reordered[1][1], 1);
+
+    let cancelled = false;
+    const errEmbedder = createHttpEmbedder({
+      endpoint: 'https://embeddings.example.org/v1/embeddings',
+      fetchImpl: async () => ({
+        ok: false,
+        status: 502,
+        body: { cancel: async () => { cancelled = true; } },
+        async text() { return 'PRIVATE_CORPUS_ECHO'; },
+      }),
+    });
+    await assert.rejects(() => errEmbedder(['secret']), err => {
+      assert.match(err.message, /Embedding HTTP 502/u);
+      assert.ok(!err.message.includes('PRIVATE_CORPUS_ECHO'));
+      return true;
+    });
+    assert.equal(cancelled, true);
+
     const badEmbedder = createHttpEmbedder({
       endpoint: 'https://embeddings.example.org/v1/embeddings',
       dimensions: 8,
@@ -284,9 +324,20 @@ describe('aperture search: stateless hybrid lexical/semantic OCI satellite', () 
       const fileHit = await userClient.search('Gateway State Hub', { corpusIds: ['guides'] });
       assert.equal(fileHit.hits[0].path, 'guide.md');
 
+      // Untrusted non-admin principal is refused provider registration for `search` at Gateway Hub!
+      await assert.rejects(
+        () => userConn.registerProvider({ service: 'search', role: 'provider', generation: 99, onStream() {} }),
+        /not authorized to register provider/u,
+      );
+
+      // Non-admin status & search counts stay strictly scoped to visible corpora (never leaking Gateway doc counts).
+      const userStatus = await userClient.status();
+      assert.equal(userStatus.totalDocs, 1, 'Non-admin status must count only visible corpora');
+      assert.ok(userStatus.corpora.every(c => c.corpusId !== 'gateway-state'));
       // Non-admin default search must never leak Gateway central state records.
       const userDefaultHit = await userClient.search('quantumRrfCalibrator', { mode: 'lexical' });
       assert.equal(userDefaultHit.hits.length, 0);
+      assert.equal(userDefaultHit.totalIndexedDocs, 1);
 
       // Admin finds task payload term (not in title) and handoff payload.summary!
       const payloadHit = await adminClient.search('quantumRrfCalibrator', { corpusIds: ['gateway-state'], mode: 'lexical' });

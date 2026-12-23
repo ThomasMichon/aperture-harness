@@ -15,9 +15,9 @@ export const DEFAULT_MAX_DOCS = 20_000;
 export const DEFAULT_MAX_CHUNK_CHARS = 8192;
 export const DEFAULT_EMBEDDING_DIMENSIONS = 128;
 
+export const RESERVED_GATEWAY_CORPUS_ID = 'gateway-state';
 const SAFE_ID_RE = /^[a-z0-9][a-z0-9._:-]{0,127}$/iu;
 const VALID_EMBEDDING_MODES = new Set(['none', 'hash-ngram', 'http']);
-const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', '[::1]', 'localhost']);
 
 export class SearchError extends Error {
   constructor(code, message, detail = undefined) {
@@ -51,6 +51,9 @@ function validateCorpusSpec(corpus, idx) {
     throw new SearchError('invalid-config', `corpora[${idx}] must be an object`);
   }
   const id = corpus.id ? assertValidSearchId(corpus.id, `corpora[${idx}].id`) : `corpus-${idx + 1}`;
+  if (id === RESERVED_GATEWAY_CORPUS_ID) {
+    throw new SearchError('invalid-config', `corpora[${idx}].id "${RESERVED_GATEWAY_CORPUS_ID}" is reserved for Gateway central state`);
+  }
   if (typeof corpus.containerPath !== 'string' || !corpus.containerPath.trim() || /[\r\n\0]/u.test(corpus.containerPath)) {
     throw new SearchError('invalid-config', `corpora[${idx}].containerPath must be a valid non-empty path`);
   }
@@ -111,10 +114,7 @@ function validateEmbeddingsConfig(raw) {
     let parsed;
     try { parsed = new URL(raw.endpoint.trim()); }
     catch { throw new SearchError('invalid-config', `Invalid embeddings.endpoint URL: "${raw.endpoint}"`); }
-    const allowLoopback = raw.allowInsecureLoopback === true;
-    const isHttps = parsed.protocol === 'https:';
-    const isAllowedLoopback = parsed.protocol === 'http:' && allowLoopback && LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase());
-    if (!isHttps && !isAllowedLoopback) {
+    if (parsed.protocol !== 'https:') {
       throw new SearchError('invalid-config', `embeddings.endpoint must use https:// (got "${parsed.origin}")`);
     }
     endpoint = parsed.toString();
@@ -128,7 +128,7 @@ function validateEmbeddingsConfig(raw) {
     endpoint,
     model: typeof raw.model === 'string' && raw.model.trim() ? raw.model.trim() : null,
     vaultBindingId: typeof raw.vaultBindingId === 'string' && raw.vaultBindingId.trim() ? raw.vaultBindingId.trim() : null,
-    allowInsecureLoopback: raw.allowInsecureLoopback === true,
+    allowRemoteGatewayState: raw.allowRemoteGatewayState === true,
   };
 }
 

@@ -46,6 +46,7 @@ export const SATELLITE_SPECS = Object.freeze({
     defaultNamePrefix: 'aperture-search',
     imagePrefix: 'aperture-search',
     forceReadOnlyMounts: true,
+    startupProbeSec: 30,
     validateConfig: validateSearchConfig,
   },
   chronicle: {
@@ -621,7 +622,7 @@ export function deploySatelliteRole({
     dedupeKey,
     replace: Boolean(roleSpec.replace),
     keepImagesPerService: roleSpec.keepImagesPerService ?? 2,
-    readinessTimeoutSec: roleSpec.readinessTimeoutSec ?? 15.0,
+    readinessTimeoutSec: roleSpec.readinessTimeoutSec ?? spec.startupProbeSec ?? 15.0,
     machineId: validatedConfig.machineId,
     generation: validatedConfig.generation || 1,
     drainGraceSec,
