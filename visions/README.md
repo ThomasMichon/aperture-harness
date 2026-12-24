@@ -46,3 +46,4 @@ No fifth host daemon, host-side agent orchestrator, or host-side Python/npm pack
 - [Aperture Container Manager](containers.md)
 - [Aperture Search: Stateless Hybrid Search Satellite](search.md)
 - [Aperture Chronicle: Stateless Session Digest, Ramp-Up & Quota Satellite](chronicle.md)
+- [Aperture AHP Hosts, Venues & Windows](ahp-hosts-and-venues.md)
