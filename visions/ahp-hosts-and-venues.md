@@ -9,7 +9,7 @@ Aperture replaces backend-agnostic ACP wrappers with native **`@microsoft/copilo
 | Role | Execution Home | Responsibility |
 |---|---|---|
 | **AHP Host (Bridge evolution)** | Replaceable rootless OCI container (Linux or Windows Podman) | Runs `@microsoft/copilot-sdk` (`startAhpHost`) to own the agent loop, inference, session/chat state, authoritative durable transcripts, and host-side venue orchestration tools (`venue_*`). |
-| **Venue (Chamber evolution)** | Static host directory (`~/`, singleton checkout) or dynamic OCI container (fresh worktree + sidecars) on any machine | Runs a lightweight AHP client + **tools-only** `@microsoft/copilot-sdk` runtime (zero model inference) projecting prefixed workspace tools (`<venue>_bash`, `<venue>_view`, `<venue>_edit`, `<venue>_grep`, `<venue>_powershell`) into one or more Host sessions. |
+| **Venue (Chamber evolution)** | Replaceable OCI adapter container on any machine, mounting either a static host directory (`~/`, singleton checkout) or a dynamic durable managed worktree + sidecars | Runs a lightweight AHP client + **tools-only** `@microsoft/copilot-sdk` runtime (zero model inference) projecting prefixed workspace tools (`<venue>_bash`, `<venue>_view`, `<venue>_edit`, `<venue>_grep`, `<venue>_powershell`) into one or more Host sessions without installing a host-native SDK package tree. |
 | **Window (Chat-Only Client)** | Any operator workstation or mobile/web device | Connects chat-only over Gateway's local connector relay (`copilot` CLI direct AHP connection, VS Code, Copilot app, or `aperture` session picker) to discover all Host sessions, send prompts, and inspect attached venues—contributing zero tools and keeping no duplicate transcript archive. |
 
 ## Host Boot Substrate vs. Projected Venues
@@ -30,8 +30,8 @@ A Host container stays minimal and harness-agnostic by separating **boot substra
 
 All venues register centrally in Aperture Gateway's authoritative **`gateway-state`** store with explicit lifecycle states (`available` → `assigned` → `claimed` → `proved-usable` → `draining`) and exclusive leases:
 
-- **Static venues:** Declared long-lived locations—such as a user machine's bare `~/`, a singleton product repo checkout, or a dedicated pre-warmed container—discoverable and attachable by policy.
-- **Dynamic venues:** On-demand workspaces provisioned via Chamber + Gantry (for example, a fresh Git worktree inside a newly allocated rootless container with supporting sidecar services) and destroyed cleanly when released.
+- **Static venues:** Declared long-lived host workspaces—such as a user machine's bare `~/`, a singleton product repo checkout, or a pre-warmed shared workspace—mounted into a replaceable OCI Venue adapter container so the host stays within the four-component boundary (`visions/README.md`) while keeping the workspace discoverable and attachable by policy.
+- **Dynamic venues:** On-demand workspaces provisioned via Chamber + Gantry by creating a durable managed Git worktree on machine disk (`visions/gateway.md`) and mounting it into a newly allocated rootless OCI container with supporting sidecar services. Ordinary release tears down only the ephemeral container and adapter while preserving durable worktree state on disk; deleting owned workspace data remains a separate explicit cleanup action.
 - **Multi-venue 1-to-N attachment:** One Host session can attach and detach multiple venues across its lifetime (serially or concurrently), either assigned explicitly by the operator via CLI/API or self-orchestrated by the Host via `venue_*` tools.
 
 ## Prefixed Tool Projection & Runtime Contracts
