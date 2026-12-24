@@ -323,6 +323,7 @@ function isPlainObject(v) {
 export function createControlPlane({
   stateStore,
   listLiveProviders,
+  openHubStream = null,
   statePolicy = {},
   onEvent = null,
 }) {
@@ -406,7 +407,7 @@ export function createControlPlane({
     const attachments = store.listAttachments({});
     const sessions = store.listSessions(filter.machineId ? { machineId: filter.machineId } : {}).map(s => ({
       ...s,
-      attachments: attachments.filter(a => a.sessionId === s.sessionId && a.status === 'attached'),
+      attachments: attachments.filter(a => a.sessionId === s.sessionId && (a.status === 'pending' || a.status === 'attached')),
     }));
 
     return {
@@ -425,7 +426,24 @@ export function createControlPlane({
     };
   }
 
-  function dispatch(request, actor) {
+  async function probeProviderStream({ service, role = null, machineId = null, actor, timeoutMs = 3000 }) {
+    if (typeof openHubStream !== 'function') {
+      return { ok: false, code: 'probe-unavailable', message: 'Hub stream probing is unavailable' };
+    }
+    const opened = await openHubStream({ service, role, machineId, actor, timeoutMs });
+    if (!opened?.ok) {
+      return { ok: false, code: opened?.code || 'stream-rejected', message: opened?.message || 'Provider rejected probe stream' };
+    }
+    try { opened.stream.end(0, 'probe-ok'); } catch {}
+    return {
+      ok: true,
+      providerMachineId: opened.providerMachineId,
+      providerRole: opened.providerRole,
+      providerGeneration: opened.providerGeneration,
+    };
+  }
+
+  async function dispatch(request, actor) {
     try {
       if (!isPlainObject(request)) {
         throw new StateStoreError('invalid-input', 'Control request must be a JSON object');
@@ -514,7 +532,7 @@ export function createControlPlane({
           const attachments = store.listAttachments({});
           result = store.listSessions(params).map(s => ({
             ...s,
-            attachments: attachments.filter(a => a.sessionId === s.sessionId && a.status === 'attached'),
+            attachments: attachments.filter(a => a.sessionId === s.sessionId && (a.status === 'pending' || a.status === 'attached')),
           }));
           break;
         }
@@ -524,36 +542,85 @@ export function createControlPlane({
           }
           const host = store.getHost(params.hostId);
           if (!host) throw new StateStoreError('not-found', `AHP Host not found: ${params.hostId}`);
+          assertOwnedOrAdmin(host, actor, admin, `host "${host.hostId}"`);
           if (host.status === 'offline' || host.status === 'draining') {
             throw new StateStoreError('conflict', `AHP Host "${host.hostId}" is ${host.status} and cannot instantiate new sessions`);
           }
-          // Idempotent retry protection: reuse an existing session matching idempotencyKey!
+
+          // Ownership check if caller specified an existing sessionId (prevents non-admin session takeover!).
+          const requestedSessionId = typeof params.sessionId === 'string' && params.sessionId.trim()
+            ? params.sessionId.trim()
+            : null;
+          if (requestedSessionId) {
+            const existingById = store.getSession(requestedSessionId);
+            if (existingById) {
+              assertOwnedOrAdmin(existingById, actor, admin, `session "${requestedSessionId}"`);
+            }
+          }
+
+          // Idempotent retry protection: reuse an existing session matching (owner, idempotencyKey)!
           if (typeof params.idempotencyKey === 'string' && params.idempotencyKey.trim()) {
             const key = params.idempotencyKey.trim();
             const existingSession = store.listSessions({}).find(
               s => s.metadata?.idempotencyKey === key && s.owner === actor.principal,
             );
             if (existingSession) {
-              const attached = store.listAttachments({ sessionId: existingSession.sessionId, status: 'attached' });
+              const attached = store.listAttachments({ sessionId: existingSession.sessionId })
+                .filter(a => a.status === 'pending' || a.status === 'attached');
               result = {
                 session: existingSession,
                 host,
                 attachments: attached,
                 deduplicated: true,
+                hostAcknowledged: Boolean(existingSession.metadata?.hostAcknowledged),
                 ahpProxyPath: `/api/v1/hosts/${encodeURIComponent(host.hostId)}/ahp`,
               };
               break;
             }
           }
-          const sessionId = typeof params.sessionId === 'string' && params.sessionId.trim()
-            ? params.sessionId.trim()
-            : `sess-${randomUUID().slice(0, 12)}`;
+
+          // Atomic pre-validation: verify every requested venue BEFORE writing any session or lease!
+          const venueIds = Array.isArray(params.venueIds) ? [...new Set(params.venueIds.map(String))] : [];
+          const seenPrefixes = new Set();
+          for (const vid of venueIds) {
+            const v = store.getVenue(vid);
+            if (!v) throw new StateStoreError('not-found', `Venue not found: ${vid}`);
+            assertOwnedOrAdmin(v, actor, admin, `venue "${vid}"`);
+            if (v.state === 'draining') {
+              throw new StateStoreError('conflict', `Venue "${vid}" is draining and cannot be attached`);
+            }
+            const liveLease = v.lease?.expiresAt && Date.parse(v.lease.expiresAt) > Date.now();
+            if (liveLease && v.lease.sessionId && v.lease.sessionId !== requestedSessionId) {
+              throw new StateStoreError('conflict', `Venue "${vid}" holds an active lease for session "${v.lease.sessionId}"`);
+            }
+            if (seenPrefixes.has(v.prefix)) {
+              throw new StateStoreError('conflict', `Duplicate venue prefix "${v.prefix}" in sessions.instantiate request`);
+            }
+            seenPrefixes.add(v.prefix);
+          }
+
+          // Verify live Host provider reachability via Hub stream handshake BEFORE creating the session!
+          const hostProbe = await probeProviderStream({
+            service: host.service,
+            role: host.role,
+            machineId: host.machineId,
+            actor,
+            timeoutMs: 3000,
+          });
+          if (!hostProbe.ok) {
+            throw new StateStoreError(
+              'host-unreachable',
+              `AHP Host "${host.hostId}" (${host.service}/${host.role} on ${host.machineId}) did not acknowledge stream handshake: ${hostProbe.message}`,
+            );
+          }
+
+          const sessionId = requestedSessionId || `sess-${randomUUID().slice(0, 12)}`;
           const session = store.upsertSession({
             sessionId,
             machineId: host.machineId,
             owner: actor.principal,
             provider: 'ahp',
-            status: 'active',
+            status: 'starting',
             title: typeof params.title === 'string' && params.title.trim() ? params.title.trim() : `Session on ${host.hostId}`,
             metadata: {
               ...(isPlainObject(params.metadata) ? params.metadata : {}),
@@ -561,6 +628,7 @@ export function createControlPlane({
               computeId: host.computeId,
               hostService: host.service,
               hostRole: host.role,
+              hostAcknowledged: true,
               model: typeof params.model === 'string' ? params.model : null,
               sessionUri: `ahp-session:/${sessionId}`,
               ...(typeof params.idempotencyKey === 'string' && params.idempotencyKey.trim()
@@ -568,21 +636,33 @@ export function createControlPlane({
                 : {}),
             },
           });
+
           const attachments = [];
-          const venueIds = Array.isArray(params.venueIds) ? params.venueIds : [];
-          for (const vid of venueIds) {
-            attachments.push(store.attachVenue({
-              sessionId: session.sessionId,
-              hostId: host.hostId,
-              venueId: String(vid),
-              owner: actor.principal,
-            }));
+          try {
+            for (const vid of venueIds) {
+              attachments.push(store.attachVenue({
+                sessionId: session.sessionId,
+                hostId: host.hostId,
+                venueId: vid,
+                owner: actor.principal,
+                runtimeConfirmed: false,
+              }));
+            }
+          } catch (err) {
+            // Roll back partial attachments & mark session closed so a retry never strands leases.
+            for (const created of attachments) {
+              try { store.detachVenue({ attachmentId: created.attachmentId, reason: 'instantiate-rollback' }); } catch {}
+            }
+            try { store.updateSessionStatus(session.sessionId, { status: 'closed' }); } catch {}
+            throw err;
           }
+
           result = {
             session,
             host,
             attachments,
             deduplicated: false,
+            hostAcknowledged: true,
             ahpProxyPath: `/api/v1/hosts/${encodeURIComponent(host.hostId)}/ahp`,
           };
           emitChange('session.instantiated', { sessionId: session.sessionId, hostId: host.hostId, venueCount: attachments.length });
@@ -594,24 +674,25 @@ export function createControlPlane({
         case 'venues.attach': {
           const session = typeof params.sessionId === 'string' ? store.getSession(params.sessionId) : null;
           assertOwnedOrAdmin(session, actor, admin, `session "${params.sessionId}"`);
+          const venue = typeof params.venueId === 'string' ? store.getVenue(params.venueId) : null;
+          assertOwnedOrAdmin(venue, actor, admin, `venue "${params.venueId}"`);
+          // Report `pending` until runtime confirms projection (or `attached` when caller supplies confirmed=true after runtime ack).
           result = store.attachVenue({
             ...params,
             owner: actor.principal,
+            runtimeConfirmed: params.runtimeConfirmed === true,
           });
           emitChange('venue.attached', {
             attachmentId: result.attachmentId,
             sessionId: result.sessionId,
             venueId: result.venueId,
             prefix: result.prefix,
+            status: result.status,
           });
           break;
         }
         case 'venues.detach': {
-          const existingAtt = typeof params.attachmentId === 'string'
-            ? store.listAttachments({}).find(a => a.attachmentId === params.attachmentId)
-            : (typeof params.sessionId === 'string' && typeof params.venueId === 'string'
-              ? store.listAttachments({ sessionId: params.sessionId, venueId: params.venueId, status: 'attached' })[0]
-              : null);
+          const existingAtt = store.findAttachmentForDetach(params);
           assertOwnedOrAdmin(existingAtt, actor, admin, 'venue attachment');
           result = store.detachVenue(params);
           emitChange('venue.detached', {
@@ -650,40 +731,58 @@ export function createControlPlane({
           }
 
           if (params.requireVault || targetHost) {
-            const vaultProv = providers.find(p => p.service === 'vault');
+            const vaultProbe = await probeProviderStream({ service: 'vault', actor, timeoutMs: 3000 });
             checks.push({
               hop: 'vault-provider',
-              ok: Boolean(vaultProv),
-              detail: vaultProv
-                ? `machine=${vaultProv.machineId} role=${vaultProv.role} gen=${vaultProv.generation}`
-                : 'No live Vault provider registered on Gateway',
+              ok: vaultProbe.ok,
+              detail: vaultProbe.ok
+                ? `Live stream acknowledged by vault/${vaultProbe.providerRole} on ${vaultProbe.providerMachineId} (gen=${vaultProbe.providerGeneration})`
+                : `Vault stream probe failed: ${vaultProbe.message}`,
             });
           }
 
           if (params.hostId) {
-            const liveHostProv = targetHost
-              ? providers.find(p => p.service === targetHost.service && p.role === targetHost.role && p.machineId === targetHost.machineId)
-              : null;
-            checks.push({
-              hop: `host:${params.hostId}`,
-              ok: Boolean(targetHost && targetHost.status === 'online' && liveHostProv),
-              detail: !targetHost
-                ? 'Host record not found'
-                : (!liveHostProv
-                  ? `Host status=${targetHost.status}, but provider ${targetHost.service}/${targetHost.role} is offline on ${targetHost.machineId}`
-                  : `Live provider ${liveHostProv.service}/${liveHostProv.role} on ${liveHostProv.machineId} (harnessMode=${targetHost.harnessMode})`),
-            });
+            if (!targetHost) {
+              checks.push({ hop: `host:${params.hostId}`, ok: false, detail: 'Host record not found' });
+            } else {
+              const hostProbe = await probeProviderStream({
+                service: targetHost.service,
+                role: targetHost.role,
+                machineId: targetHost.machineId,
+                actor,
+                timeoutMs: 3000,
+              });
+              checks.push({
+                hop: `host:${params.hostId}`,
+                ok: targetHost.status === 'online' && hostProbe.ok,
+                detail: hostProbe.ok
+                  ? `Live stream acknowledged by ${targetHost.service}/${targetHost.role} on ${targetHost.machineId} (harnessMode=${targetHost.harnessMode})`
+                  : `Host status=${targetHost.status}, stream probe failed: ${hostProbe.message}`,
+              });
+            }
           }
 
           if (params.venueId) {
-            const venueMachine = targetVenue ? store.getMachine(targetVenue.machineId) : null;
-            checks.push({
-              hop: `venue:${params.venueId}`,
-              ok: Boolean(targetVenue && targetVenue.state !== 'draining' && targetVenue.venueModelRequests === 0 && venueMachine?.status === 'online'),
-              detail: !targetVenue
-                ? 'Venue record not found'
-                : `state=${targetVenue.state} prefix=${targetVenue.prefix} machineStatus=${venueMachine?.status || 'unknown'} modelRequests=${targetVenue.venueModelRequests}`,
-            });
+            if (!targetVenue) {
+              checks.push({ hop: `venue:${params.venueId}`, ok: false, detail: 'Venue record not found' });
+            } else {
+              const venueService = typeof targetVenue.metadata?.service === 'string' ? targetVenue.metadata.service : 'venue';
+              const venueRole = typeof targetVenue.metadata?.role === 'string' ? targetVenue.metadata.role : 'provider';
+              const venueProbe = await probeProviderStream({
+                service: venueService,
+                role: venueRole,
+                machineId: targetVenue.machineId,
+                actor,
+                timeoutMs: 3000,
+              });
+              checks.push({
+                hop: `venue:${params.venueId}`,
+                ok: targetVenue.state !== 'draining' && targetVenue.venueModelRequests === 0 && venueProbe.ok,
+                detail: venueProbe.ok
+                  ? `Live stream acknowledged by ${venueService}/${venueRole} on ${targetVenue.machineId} (state=${targetVenue.state}, prefix=${targetVenue.prefix}, modelRequests=${targetVenue.venueModelRequests})`
+                  : `Venue state=${targetVenue.state}, stream probe failed: ${venueProbe.message}`,
+              });
+            }
           }
 
           const allOk = checks.every(c => c.ok);
@@ -715,6 +814,7 @@ export function createControlPlane({
 
   function createStreamSession({ actor, sendData, closeStream }) {
     let closed = false;
+    let chain = Promise.resolve();
     const parser = createNdjsonLineParser({
       maxLineBytes: MAX_CONTROL_RPC_BYTES,
       onOversized() {
@@ -737,13 +837,17 @@ export function createControlPlane({
           } catch {}
           return;
         }
-        const reply = dispatch(req, actor);
-        try {
-          sendData(Buffer.from(`${JSON.stringify(reply)}\n`, 'utf8'));
-        } catch {
-          closed = true;
-          closeStream(1011, 'write-failed');
-        }
+        chain = chain.then(async () => {
+          if (closed) return;
+          const reply = await dispatch(req, actor);
+          if (closed) return;
+          try {
+            sendData(Buffer.from(`${JSON.stringify(reply)}\n`, 'utf8'));
+          } catch {
+            closed = true;
+            closeStream(1011, 'write-failed');
+          }
+        });
       },
     });
     return {

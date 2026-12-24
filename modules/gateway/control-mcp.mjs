@@ -73,12 +73,16 @@ export function createControlMcpHandler({ controlClient }) {
       }
       try {
         const result = await controlClient.call(spec.op, params?.arguments || {});
+        // MCP structuredContent MUST always be a JSON object (never a bare array or primitive).
+        const structuredContent = (result !== null && typeof result === 'object' && !Array.isArray(result))
+          ? result
+          : { items: result };
         return {
           jsonrpc: '2.0',
           id,
           result: {
             content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
-            structuredContent: result,
+            structuredContent,
           },
         };
       } catch (err) {

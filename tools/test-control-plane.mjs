@@ -29,8 +29,8 @@ async function startFixtureHub(tmp) {
   return { hub, wsUrl: `ws://127.0.0.1:${addr.port}/gw` };
 }
 
-test('Service-API-First gateway-control/1: full Observatory, idempotent session instantiation, 1-to-N venue attachment, and multi-hop connection validation', async () => {
-  const tmp = makeTempDir('ap-ctrl-');
+test('Service-API-First gateway-control/1: Observatory, authorization, zero-inference & prefix invariants', async () => {
+  const tmp = makeTempDir('ap-ctrl-obs-');
   const { hub, wsUrl } = await startFixtureHub(tmp);
   const hostConn = createGatewayConnector({
     machineId: 'win-host-1',
@@ -56,12 +56,18 @@ test('Service-API-First gateway-control/1: full Observatory, idempotent session 
   try {
     await Promise.all([hostConn.start(), venueConn.start(), opConn.start(), roConn.start()]);
 
-    // Register live AHP Host provider on win-host-1 and Vault provider on workstation-1
     await hostConn.registerProvider({
       service: 'ahp-host',
       role: 'provider',
       generation: 2,
       capabilities: ['ahp/1.0'],
+      async onStream() { return { ok: true }; },
+    });
+    await venueConn.registerProvider({
+      service: 'venue',
+      role: 'provider',
+      generation: 1,
+      capabilities: ['tools-only'],
       async onStream() { return { ok: true }; },
     });
     await opConn.registerProvider({
@@ -72,7 +78,6 @@ test('Service-API-First gateway-control/1: full Observatory, idempotent session 
       async onStream() { return { ok: true }; },
     });
 
-    // Seed a tracked repo & worktree via gateway-state
     const stateClient = createGatewayStateClient({ connector: venueConn });
     await stateClient.call('assets.upsert', {
       machineId: 'linux-venue-1',
@@ -101,7 +106,6 @@ test('Service-API-First gateway-control/1: full Observatory, idempotent session 
       err => err.code === 'forbidden',
     );
 
-    // Register Host, VenueSource, and two Venues (static + dynamic)
     const host = await ctrl.call('hosts.upsert', {
       hostId: 'host-win-1',
       machineId: 'win-host-1',
@@ -123,7 +127,6 @@ test('Service-API-First gateway-control/1: full Observatory, idempotent session 
       defaultPrefix: 'linux_wt',
       platform: 'linux',
     });
-
     const v1 = await ctrl.call('venues.upsert', {
       venueId: 'venue-linux-1',
       sourceId: 'src-linux-wt',
@@ -147,53 +150,7 @@ test('Service-API-First gateway-control/1: full Observatory, idempotent session 
       err => err.code === 'invalid-input',
     );
 
-    // Idempotent session instantiation with initial Venue attached
-    const inst1 = await ctrl.instantiateSession({
-      hostId: 'host-win-1',
-      title: 'Control Plane Integration',
-      model: 'auto',
-      venueIds: ['venue-linux-1'],
-      idempotencyKey: 'idem-sess-1',
-    });
-    assert.equal(inst1.deduplicated, false);
-    assert.equal(inst1.attachments.length, 1);
-    assert.equal(inst1.attachments[0].prefix, 'linux_wt');
-
-    // Retry with same idempotencyKey must NOT create a duplicate session!
-    const inst2 = await ctrl.instantiateSession({
-      hostId: 'host-win-1',
-      title: 'Control Plane Integration',
-      venueIds: ['venue-linux-1'],
-      idempotencyKey: 'idem-sess-1',
-    });
-    assert.equal(inst2.deduplicated, true);
-    assert.equal(inst2.session.sessionId, inst1.session.sessionId);
-
-    // Prefix collision check when attaching a second Venue with colliding prefix
-    await ctrl.call('venues.upsert', {
-      venueId: 'venue-win-2',
-      machineId: 'workstation-1',
-      kind: 'static',
-      prefix: 'win_home',
-      platform: 'win32',
-      workspace: 'C:\\work',
-      tools: ['win_home_view', 'win_home_powershell'],
-    });
-    await assert.rejects(
-      () => ctrl.attachVenue({ sessionId: inst1.session.sessionId, venueId: 'venue-win-2', prefix: 'linux_wt' }),
-      err => err.code === 'conflict',
-    );
-
-    // 1-to-N attachment with distinct prefix succeeds
-    const att2 = await ctrl.attachVenue({
-      sessionId: inst1.session.sessionId,
-      venueId: 'venue-win-2',
-      idempotencyKey: 'idem-att-2',
-    });
-    assert.equal(att2.status, 'attached');
-    assert.equal(att2.prefix, 'win_home');
-
-    // Multi-hop connection validation passes end-to-end
+    // Multi-hop connection validation actively probes Vault, Host, and Venue streams end-to-end
     const valOk = await ctrl.validateConnections({
       hostId: 'host-win-1',
       venueId: 'venue-linux-1',
@@ -204,29 +161,116 @@ test('Service-API-First gateway-control/1: full Observatory, idempotent session 
     assert.ok(valOk.checks.some(c => c.hop === 'host:host-win-1' && c.ok));
     assert.ok(valOk.checks.some(c => c.hop === 'venue:venue-linux-1' && c.ok));
 
-    // Full Observatory snapshot reflects every entity cleanly
     const snap = await ctrl.observatory();
     assert.equal(snap.hosts.length, 1);
     assert.equal(snap.hosts[0].liveProvider, true);
-    assert.equal(snap.venues.length, 2);
+    assert.equal(snap.venues.length, 1);
     assert.equal(snap.venueSources.length, 1);
     assert.equal(snap.repos.length, 1);
     assert.equal(snap.worktrees.length, 1);
-    assert.equal(snap.sessions.length, 1);
-    assert.equal(snap.sessions[0].attachments.length, 2);
-
-    // Detach releases venue lease back to available
-    const det = await ctrl.detachVenue({ attachmentId: att2.attachmentId, reason: 'done' });
-    assert.equal(det.status, 'detached');
-    const venuesAfter = await ctrl.call('venues.list', {});
-    const v2After = venuesAfter.find(v => v.venueId === 'venue-win-2');
-    assert.equal(v2After.state, 'available');
-    assert.equal(v2After.leaseActive, false);
 
     ctrl.close();
     roCtrl.close();
   } finally {
     await Promise.all([hostConn.close(), venueConn.close(), opConn.close(), roConn.close()]);
+    await hub.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Service-API-First gateway-control/1: atomic idempotent session instantiation, 1-to-N attachments, lease exclusivity, and idempotent detach', async () => {
+  const tmp = makeTempDir('ap-ctrl-life-');
+  const { hub, wsUrl } = await startFixtureHub(tmp);
+  const hostConn = createGatewayConnector({
+    machineId: 'win-host-1',
+    endpoints: [wsUrl],
+    auth: { scheme: 'bearer', token: 'tok-op' },
+  });
+  const opConn = createGatewayConnector({
+    machineId: 'workstation-1',
+    endpoints: [wsUrl],
+    auth: { scheme: 'bearer', token: 'tok-op' },
+  });
+
+  try {
+    await Promise.all([hostConn.start(), opConn.start()]);
+    await hostConn.registerProvider({
+      service: 'ahp-host',
+      role: 'provider',
+      generation: 1,
+      capabilities: ['ahp/1.0'],
+      async onStream() { return { ok: true }; },
+    });
+
+    const ctrl = createGatewayControlClient({ connector: opConn });
+    await ctrl.call('hosts.upsert', { hostId: 'host-win-1', machineId: 'win-host-1', service: 'ahp-host', role: 'provider' });
+    await ctrl.call('venues.upsert', { venueId: 'venue-linux-1', machineId: 'win-host-1', kind: 'dynamic', prefix: 'linux_wt', platform: 'linux', tools: ['linux_wt_view'] });
+    await ctrl.call('venues.upsert', { venueId: 'venue-win-2', machineId: 'workstation-1', kind: 'static', prefix: 'win_home', platform: 'win32', tools: ['win_home_view'] });
+
+    // Atomic instantiation pre-validation: missing venue fails BEFORE creating a dangling session!
+    await assert.rejects(
+      () => ctrl.instantiateSession({ hostId: 'host-win-1', venueIds: ['venue-missing-999'], idempotencyKey: 'idem-atomic-fail' }),
+      err => err.code === 'not-found',
+    );
+    assert.equal((await ctrl.call('sessions.list', {})).length, 0);
+
+    // Idempotent session instantiation with initial Venue attached (pending until runtime confirmation)
+    const inst1 = await ctrl.instantiateSession({
+      hostId: 'host-win-1',
+      title: 'Control Plane Integration',
+      model: 'auto',
+      venueIds: ['venue-linux-1'],
+      idempotencyKey: 'idem-sess-1',
+    });
+    assert.equal(inst1.deduplicated, false);
+    assert.equal(inst1.hostAcknowledged, true);
+    assert.equal(inst1.attachments.length, 1);
+    assert.equal(inst1.attachments[0].status, 'pending');
+
+    const inst2 = await ctrl.instantiateSession({
+      hostId: 'host-win-1',
+      title: 'Control Plane Integration',
+      venueIds: ['venue-linux-1'],
+      idempotencyKey: 'idem-sess-1',
+    });
+    assert.equal(inst2.deduplicated, true);
+    assert.equal(inst2.session.sessionId, inst1.session.sessionId);
+
+    // Prefix collision rejected
+    await assert.rejects(
+      () => ctrl.attachVenue({ sessionId: inst1.session.sessionId, venueId: 'venue-win-2', prefix: 'linux_wt' }),
+      err => err.code === 'conflict',
+    );
+
+    // 1-to-N attach starts pending, rejects mismatched idempotencyKey reuse, then confirms attached
+    const att2 = await ctrl.attachVenue({ sessionId: inst1.session.sessionId, venueId: 'venue-win-2', idempotencyKey: 'idem-att-2' });
+    assert.equal(att2.status, 'pending');
+    await assert.rejects(
+      () => ctrl.attachVenue({ sessionId: inst1.session.sessionId, venueId: 'venue-linux-1', idempotencyKey: 'idem-att-2' }),
+      err => err.code === 'conflict',
+    );
+    const att2Confirmed = await ctrl.attachVenue({ sessionId: inst1.session.sessionId, venueId: 'venue-win-2', runtimeConfirmed: true });
+    assert.equal(att2Confirmed.status, 'attached');
+
+    // Lease exclusivity: venues.transition refuses clearing to available while attached
+    await assert.rejects(
+      () => ctrl.call('venues.transition', { venueId: 'venue-win-2', state: 'available' }),
+      err => err.code === 'conflict',
+    );
+
+    // Detach releases venue lease back to available, and repeated detach is idempotent
+    const det = await ctrl.detachVenue({ attachmentId: att2.attachmentId, reason: 'done' });
+    assert.equal(det.status, 'detached');
+    const detAgain = await ctrl.detachVenue({ sessionId: inst1.session.sessionId, venueId: 'venue-win-2' });
+    assert.equal(detAgain.status, 'detached');
+    assert.equal(detAgain.attachmentId, att2.attachmentId);
+    const v2After = (await ctrl.call('venues.list', {})).find(v => v.venueId === 'venue-win-2');
+    assert.equal(v2After.state, 'available');
+    assert.equal(v2After.leaseActive, false);
+
+    ctrl.close();
+  } finally {
+    await Promise.all([hostConn.close(), opConn.close()]);
     await hub.close();
     rmSync(tmp, { recursive: true, force: true });
   }
@@ -340,7 +384,30 @@ test('Gateway-served HTTP API, SSE events, /ui/ HTML, localhost reverse proxy se
     });
     assert.equal(callReply.result.isError, undefined);
     assert.equal(callReply.result.structuredContent.hosts[0].hostId, 'host-via-proxy');
+
+    // MCP list tool wraps array result in an object for structuredContent compliance!
+    const listHostsReply = await mcp({
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'tools/call',
+      params: { name: 'aperture_hosts_list', arguments: {} },
+    });
+    assert.equal(Array.isArray(listHostsReply.result.structuredContent), false);
+    assert.equal(Array.isArray(listHostsReply.result.structuredContent.items), true);
+    assert.equal(listHostsReply.result.structuredContent.items[0].hostId, 'host-via-proxy');
+
+    // Open SSE stream does NOT stall hub.close() during retirement!
+    const sseAbort = new AbortController();
+    const sseRes = await fetch(`${httpBase}/api/v1/events`, {
+      headers: { Authorization: 'Bearer tok-op' },
+      signal: sseAbort.signal,
+    });
+    assert.equal(sseRes.status, 200);
+    const reader = sseRes.body.getReader();
+    const firstChunk = await reader.read();
+    assert.match(new TextDecoder().decode(firstChunk.value), /event: connected/u);
     ctrlClient.close();
+    sseAbort.abort();
   } finally {
     if (uiProxy) await uiProxy.close();
     await opConn.close();

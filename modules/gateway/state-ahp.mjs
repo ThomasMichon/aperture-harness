@@ -347,6 +347,41 @@ export function createAhpControlOps({
     return structuredClone(venues[venueId]);
   }
 
+  function reconcileExpiredAttachmentsForVenue(venueId, now, nowIso) {
+    const venues = ensureCollection('venues');
+    const attachments = ensureCollection('attachments');
+    const venue = venues[venueId];
+    if (!venue) return;
+    const leaseLive = isLeaseLive(venue.lease, now);
+    const activeLeaseSession = leaseLive ? venue.lease?.sessionId : null;
+    for (const att of Object.values(attachments)) {
+      if (att.venueId !== venueId) continue;
+      if (att.status !== 'pending' && att.status !== 'attached') continue;
+      if (!leaseLive || (activeLeaseSession && att.sessionId !== activeLeaseSession)) {
+        attachments[att.attachmentId] = deepMergePreservingUnknown(att, {
+          status: 'detached',
+          detachedAt: nowIso,
+          detachReason: 'lease-expired',
+          updatedAt: nowIso,
+          revision: att.revision + 1,
+        });
+      }
+    }
+  }
+
+  function hasLiveActiveAttachments(venueId, now, excludeSessionId = null) {
+    const venues = ensureCollection('venues');
+    const attachments = ensureCollection('attachments');
+    const venue = venues[venueId];
+    if (!venue || !isLeaseLive(venue.lease, now)) return false;
+    return Object.values(attachments).some(a =>
+      a.venueId === venueId
+      && (a.status === 'pending' || a.status === 'attached')
+      && (!excludeSessionId || a.sessionId !== excludeSessionId)
+      && (!venue.lease?.sessionId || a.sessionId === venue.lease.sessionId),
+    );
+  }
+
   function transitionVenueState(venueId, {
     state,
     leaseOwner = null,
@@ -364,16 +399,42 @@ export function createAhpControlOps({
 
     const now = nowMs();
     const nowIso = currentIso();
-    let nextLease = existing.lease || null;
+    const liveLease = isLeaseLive(existing.lease, now);
+
+    // Preserve attachment exclusivity: never transfer a live lease to another session or
+    // clear it to `available` while an active attachment still references this venue!
+    if (state === 'available' && hasLiveActiveAttachments(venueId, now)) {
+      throw new StateStoreError(
+        'conflict',
+        `Venue "${venueId}" has active attachment(s); detach before transitioning to "available"`,
+      );
+    }
+    if (sessionId) {
+      assertValidId(sessionId, 'sessionId');
+      if (liveLease && existing.lease.sessionId && existing.lease.sessionId !== sessionId) {
+        throw new StateStoreError(
+          'conflict',
+          `Venue "${venueId}" already holds an active lease for session "${existing.lease.sessionId}"`,
+        );
+      }
+      if (hasLiveActiveAttachments(venueId, now, sessionId)) {
+        throw new StateStoreError(
+          'conflict',
+          `Venue "${venueId}" is attached to another session; detach before reassigning`,
+        );
+      }
+    }
+
+    let nextLease = liveLease ? existing.lease : null;
     if (state === 'available') {
       nextLease = null;
     } else if (leaseOwner || sessionId) {
       const ttl = parseTtlSec(ttlSec, 1800);
       nextLease = {
-        leaseId: existing.lease?.leaseId || `vlease-${randomUUID().slice(0, 12)}`,
+        leaseId: (liveLease && existing.lease?.leaseId) || `vlease-${randomUUID().slice(0, 12)}`,
         owner: leaseOwner ? String(leaseOwner) : (existing.lease?.owner || existing.owner || null),
-        sessionId: sessionId ? assertValidId(sessionId, 'sessionId') : (existing.lease?.sessionId || null),
-        acquiredAt: existing.lease?.acquiredAt || nowIso,
+        sessionId: sessionId || (liveLease ? existing.lease?.sessionId : null) || null,
+        acquiredAt: (liveLease && existing.lease?.acquiredAt) || nowIso,
         expiresAt: new Date(now + ttl * 1000).toISOString(),
       };
     }
@@ -424,6 +485,7 @@ export function createAhpControlOps({
     idempotencyKey = null,
     owner = null,
     ttlSec = 1800,
+    runtimeConfirmed = false,
     metadata = undefined,
   }) {
     assertWritable();
@@ -440,17 +502,77 @@ export function createAhpControlOps({
       throw new StateStoreError('conflict', `Venue "${venueId}" is draining and cannot be attached`);
     }
 
+    const now = nowMs();
+    const nowIso = currentIso();
+    const effectiveOwner = owner ? String(owner) : (session.owner || null);
+    const effectivePrefix = assertValidVenuePrefix(prefix || venue.prefix, StateStoreError);
     const attachments = ensureCollection('attachments');
-    if (idempotencyKey) {
-      const existingByKey = Object.values(attachments).find(a => a.idempotencyKey === idempotencyKey);
-      if (existingByKey) return structuredClone(existingByKey);
+
+    // Snapshot attachments before reconciling expired ones so rollback stays clean.
+    const prevAttachmentsSnapshot = new Map();
+    const liveLease = isLeaseLive(venue.lease, now);
+    for (const att of Object.values(attachments)) {
+      if (att.venueId === venueId && (att.status === 'pending' || att.status === 'attached')) {
+        if (!liveLease || (venue.lease?.sessionId && att.sessionId !== venue.lease.sessionId)) {
+          prevAttachmentsSnapshot.set(att.attachmentId, att);
+        }
+      }
     }
 
-    const effectivePrefix = assertValidVenuePrefix(prefix || venue.prefix, StateStoreError);
-    // Reject prefix collision with any other active attachment on this session.
+    // Scope idempotency keys to the owner and reject reuse with mismatched session/venue/prefix!
+    if (idempotencyKey) {
+      const keyStr = String(idempotencyKey);
+      const existingByKey = Object.values(attachments).find(
+        a => a.idempotencyKey === keyStr && (a.owner || null) === effectiveOwner,
+      );
+      if (existingByKey) {
+        if (
+          existingByKey.sessionId !== sessionId
+          || existingByKey.venueId !== venueId
+          || existingByKey.prefix !== effectivePrefix
+        ) {
+          throw new StateStoreError(
+            'conflict',
+            `Idempotency key "${keyStr}" was already used for a different attachment (${existingByKey.sessionId}/${existingByKey.venueId}/${existingByKey.prefix})`,
+          );
+        }
+        // Only return cached active attachment if its lease is still live and owned by this session!
+        if (
+          (existingByKey.status === 'pending' || existingByKey.status === 'attached')
+          && liveLease
+          && venue.lease?.sessionId === sessionId
+        ) {
+          return structuredClone(existingByKey);
+        }
+      }
+    }
+
+    // Check active attachments on this session (ignoring any whose venue lease has expired).
     for (const att of Object.values(attachments)) {
       if (att.sessionId !== sessionId || att.status === 'detached' || att.status === 'failed') continue;
+      const attVenue = venues[att.venueId];
+      const attLive = Boolean(attVenue && isLeaseLive(attVenue.lease, now) && (!attVenue.lease?.sessionId || attVenue.lease.sessionId === sessionId));
+      if (!attLive) continue;
       if (att.venueId === venueId) {
+        if (runtimeConfirmed && att.status === 'pending') {
+          const prevAtt = att;
+          attachments[att.attachmentId] = deepMergePreservingUnknown(att, {
+            status: 'attached',
+            updatedAt: nowIso,
+            revision: att.revision + 1,
+          });
+          const prevVenue = venue;
+          venues[venueId] = deepMergePreservingUnknown(venue, {
+            state: 'claimed',
+            updatedAt: nowIso,
+            revision: venue.revision + 1,
+          });
+          commitMutation(() => {
+            attachments[att.attachmentId] = prevAtt;
+            venues[venueId] = prevVenue;
+          });
+          return structuredClone(attachments[att.attachmentId]);
+        }
         return structuredClone(att);
       }
       if (att.prefix === effectivePrefix) {
@@ -462,15 +584,16 @@ export function createAhpControlOps({
     }
 
     // Enforce exclusive lease if another live session currently holds this venue.
-    const now = nowMs();
-    if (isLeaseLive(venue.lease, now) && venue.lease.sessionId && venue.lease.sessionId !== sessionId) {
+    if (liveLease && venue.lease.sessionId && venue.lease.sessionId !== sessionId) {
       throw new StateStoreError(
         'conflict',
         `Venue "${venueId}" holds an active lease for session "${venue.lease.sessionId}"`,
       );
     }
 
-    const nowIso = currentIso();
+    // Retire expired attachments on this venue before reassigning it so two sessions never both show active.
+    reconcileExpiredAttachmentsForVenue(venueId, now, nowIso);
+
     const attachmentId = `att-${randomUUID().slice(0, 12)}`;
     const resolvedHostId = hostId || session.metadata?.hostId || session.machineId;
     const ttl = parseTtlSec(ttlSec, 1800);
@@ -481,9 +604,9 @@ export function createAhpControlOps({
       hostId: String(resolvedHostId),
       venueId,
       prefix: effectivePrefix,
-      status: 'attached',
+      status: runtimeConfirmed ? 'attached' : 'pending',
       idempotencyKey: idempotencyKey ? String(idempotencyKey) : null,
-      owner: owner ? String(owner) : (session.owner || null),
+      owner: effectiveOwner,
       metadata: assertBoundedJson(metadata, 'metadata'),
       createdAt: nowIso,
       updatedAt: nowIso,
@@ -493,9 +616,9 @@ export function createAhpControlOps({
     const prevVenue = venue;
     attachments[attachmentId] = record;
     venues[venueId] = deepMergePreservingUnknown(venue, {
-      state: 'assigned',
+      state: runtimeConfirmed ? 'claimed' : 'assigned',
       lease: {
-        leaseId: venue.lease?.leaseId || `vlease-${randomUUID().slice(0, 12)}`,
+        leaseId: (liveLease && venue.lease?.leaseId) || `vlease-${randomUUID().slice(0, 12)}`,
         owner: record.owner,
         sessionId,
         acquiredAt: nowIso,
@@ -507,30 +630,41 @@ export function createAhpControlOps({
 
     commitMutation(() => {
       delete attachments[attachmentId];
+      for (const [id, oldAtt] of prevAttachmentsSnapshot.entries()) attachments[id] = oldAtt;
       venues[venueId] = prevVenue;
     });
     return structuredClone(record);
   }
 
-  function detachVenue({ attachmentId = null, sessionId = null, venueId = null, reason = null }) {
-    assertWritable();
+  function findAttachmentForDetach({ attachmentId = null, sessionId = null, venueId = null }) {
     const attachments = ensureCollection('attachments');
-    let target = null;
     if (attachmentId) {
       assertValidId(attachmentId, 'attachmentId');
-      target = attachments[attachmentId] || null;
-    } else if (sessionId && venueId) {
+      return attachments[attachmentId] || null;
+    }
+    if (sessionId && venueId) {
       assertValidId(sessionId, 'sessionId');
       assertValidId(venueId, 'venueId');
-      target = Object.values(attachments).find(
-        a => a.sessionId === sessionId && a.venueId === venueId && a.status !== 'detached',
-      ) || null;
-    } else {
-      throw new StateStoreError('invalid-input', 'detachVenue requires attachmentId or (sessionId, venueId)');
+      const matches = Object.values(attachments)
+        .filter(a => a.sessionId === sessionId && a.venueId === venueId)
+        .sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
+      return matches.find(a => a.status === 'pending' || a.status === 'attached') || matches[0] || null;
     }
-    if (!target) throw new StateStoreError('not-found', 'Venue attachment not found');
+    throw new StateStoreError('invalid-input', 'detachVenue requires attachmentId or (sessionId, venueId)');
+  }
 
+  function detachVenue({ attachmentId = null, sessionId = null, venueId = null, reason = null }) {
+    assertWritable();
+    const target = findAttachmentForDetach({ attachmentId, sessionId, venueId });
+    if (!target) throw new StateStoreError('not-found', 'Venue attachment not found');
+    // Idempotent repeated detach: return already-detached record unchanged without touching newer venue leases!
+    if (target.status === 'detached') {
+      return structuredClone(target);
+    }
+
+    const now = nowMs();
     const nowIso = currentIso();
+    const attachments = ensureCollection('attachments');
     const prevAtt = target;
     const venues = ensureCollection('venues');
     const prevVenue = venues[target.venueId] || null;
@@ -543,12 +677,17 @@ export function createAhpControlOps({
       revision: target.revision + 1,
     });
 
-    // Release venue lease if no other active attachments reference it.
+    // Release venue lease ONLY if the venue's current lease belongs to this detached session and no other active attachment uses it.
     if (prevVenue) {
       const stillUsed = Object.values(attachments).some(
-        a => a.attachmentId !== target.attachmentId && a.venueId === target.venueId && a.status === 'attached',
+        a => a.attachmentId !== target.attachmentId
+          && a.venueId === target.venueId
+          && (a.status === 'pending' || a.status === 'attached')
+          && isLeaseLive(prevVenue.lease, now)
+          && (!prevVenue.lease?.sessionId || a.sessionId === prevVenue.lease.sessionId),
       );
-      if (!stillUsed) {
+      const leaseOwnedByDetached = !prevVenue.lease?.sessionId || prevVenue.lease.sessionId === target.sessionId;
+      if (!stillUsed && leaseOwnedByDetached) {
         venues[target.venueId] = deepMergePreservingUnknown(prevVenue, {
           state: prevVenue.state === 'draining' ? 'draining' : 'available',
           lease: null,
@@ -568,13 +707,25 @@ export function createAhpControlOps({
   function listAttachments(filter = {}) {
     assertOpen();
     const attachments = ensureCollection('attachments');
+    const venues = ensureCollection('venues');
+    const now = nowMs();
     const out = [];
     for (const a of Object.values(attachments)) {
-      if (filter.sessionId && a.sessionId !== filter.sessionId) continue;
-      if (filter.hostId && a.hostId !== filter.hostId) continue;
-      if (filter.venueId && a.venueId !== filter.venueId) continue;
-      if (filter.status && a.status !== filter.status) continue;
-      out.push(structuredClone(a));
+      const copy = structuredClone(a);
+      // Reflect expired venue leases honestly so stale attachments never report as active!
+      if (copy.status === 'pending' || copy.status === 'attached') {
+        const v = venues[copy.venueId];
+        const live = Boolean(v && isLeaseLive(v.lease, now) && (!v.lease?.sessionId || v.lease.sessionId === copy.sessionId));
+        if (!live) {
+          copy.status = 'detached';
+          copy.detachReason = copy.detachReason || 'lease-expired';
+        }
+      }
+      if (filter.sessionId && copy.sessionId !== filter.sessionId) continue;
+      if (filter.hostId && copy.hostId !== filter.hostId) continue;
+      if (filter.venueId && copy.venueId !== filter.venueId) continue;
+      if (filter.status && copy.status !== filter.status) continue;
+      out.push(copy);
     }
     out.sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
     return applyPagination(out, filter);
@@ -592,6 +743,7 @@ export function createAhpControlOps({
     getVenue,
     listVenues,
     attachVenue,
+    findAttachmentForDetach,
     detachVenue,
     listAttachments,
   };

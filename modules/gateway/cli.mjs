@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, watch, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -928,20 +928,71 @@ export async function main(argv) {
 
   if (command === 'attach') {
     const sessionId = positional[1] || flags.session;
-    const service = flags.service || 'ahp-host';
-    const role = flags.role || 'provider';
-    const targetMachine = flags.machine || null;
     const pipePath = resolveClientPipe(flags, runtimeDir);
+    let service = flags.service || null;
+    let role = flags.role || null;
+    let targetMachine = flags.machine || null;
+
+    // Resolve the session's owning Host from gateway-control and reject conflicting overrides!
+    if (sessionId) {
+      const { createGatewayControlClient } = await import('./control-api.mjs');
+      const ctrl = createGatewayControlClient({ pipePath });
+      try {
+        const sessions = await ctrl.call('sessions.list', {});
+        const matched = sessions.find(s => s.sessionId === sessionId);
+        if (!matched) {
+          throw new Error(`Session "${sessionId}" not found in gateway-control`);
+        }
+        const resolvedMachine = matched.machineId;
+        const resolvedService = matched.metadata?.hostService || 'ahp-host';
+        const resolvedRole = matched.metadata?.hostRole || 'provider';
+        if (targetMachine && targetMachine !== resolvedMachine) {
+          throw new Error(`Conflicting --machine "${targetMachine}" for session "${sessionId}" (owned by "${resolvedMachine}")`);
+        }
+        if (service && service !== resolvedService) {
+          throw new Error(`Conflicting --service "${service}" for session "${sessionId}" (owned by "${resolvedService}")`);
+        }
+        if (role && role !== resolvedRole) {
+          throw new Error(`Conflicting --role "${role}" for session "${sessionId}" (owned by "${resolvedRole}")`);
+        }
+        targetMachine = resolvedMachine;
+        service = resolvedService;
+        role = resolvedRole;
+      } finally {
+        ctrl.close();
+      }
+    } else {
+      service = service || 'ahp-host';
+      role = role || 'provider';
+    }
+
     const { createServer: createHttpServer } = await import('node:http');
     const { timingSafeEqual } = await import('node:crypto');
     const launchSecret = randomBytes(24).toString('hex');
     const listenPort = flags.port !== undefined ? Number(flags.port) : 0;
     let boundPort = listenPort;
+    const activePairs = new Set();
+
     const relaySrv = createHttpServer((_req, res) => {
       res.writeHead(426, { 'Content-Type': 'text/plain' });
       res.end('WebSocket Upgrade Required');
     });
     relaySrv.on('upgrade', async (req, socket, head) => {
+      let closed = false;
+      let gwSock = null;
+      const pair = {
+        close() {
+          if (closed) return;
+          closed = true;
+          activePairs.delete(pair);
+          if (gwSock && !gwSock.destroyed) { try { gwSock.destroy(); } catch {} }
+          if (!socket.destroyed) { try { socket.destroy(); } catch {} }
+        },
+      };
+      activePairs.add(pair);
+      socket.on('error', () => pair.close());
+      socket.on('close', () => pair.close());
+
       const expectedPath = `/${launchSecret}`;
       const providedPath = (req.url || '/').split('?')[0];
       const hostOk = req.headers.host === `127.0.0.1:${boundPort}` || req.headers.host === `localhost:${boundPort}`;
@@ -950,24 +1001,32 @@ export async function main(argv) {
       const secretOk = a.length === b.length && timingSafeEqual(a, b);
       if (!hostOk || !secretOk) {
         socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
-        socket.destroy();
+        pair.close();
         return;
       }
       try {
-        const { socket: gwSock, initialData } = await openPipeStream(pipePath, { service, role, machineId: targetMachine });
+        const opened = await openPipeStream(pipePath, { service, role, machineId: targetMachine });
+        if (closed || socket.destroyed) { opened.socket.destroy(); return; }
+        gwSock = opened.socket;
+        gwSock.on('error', () => pair.close());
+        gwSock.on('close', () => pair.close());
         const upgradeReq = `GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: ${req.headers['sec-websocket-version'] || '13'}\r\nSec-WebSocket-Key: ${req.headers['sec-websocket-key'] || ''}\r\n\r\n`;
         gwSock.write(Buffer.from(upgradeReq, 'utf8'));
         if (head?.length) gwSock.write(head);
-        if (initialData?.length) socket.write(initialData);
+        if (opened.initialData?.length) socket.write(opened.initialData);
         socket.pipe(gwSock);
         gwSock.pipe(socket);
-        socket.on('error', () => gwSock.destroy());
-        gwSock.on('error', () => socket.destroy());
       } catch {
-        socket.write('HTTP/1.1 502 Bad Gateway\r\n\r\n');
-        socket.destroy();
+        if (!socket.destroyed) { try { socket.write('HTTP/1.1 502 Bad Gateway\r\n\r\n'); } catch {} }
+        pair.close();
       }
     });
+
+    const closeAllRelays = () => new Promise(resolveClose => {
+      for (const p of [...activePairs]) p.close();
+      relaySrv.close(() => resolveClose());
+    });
+
     await new Promise((res, rej) => {
       relaySrv.once('error', rej);
       relaySrv.listen(listenPort, '127.0.0.1', () => { relaySrv.removeListener('error', rej); res(); });
@@ -985,13 +1044,29 @@ export async function main(argv) {
       copilotCommand: `copilot ${copilotArgs.join(' ')}`,
     }));
     if (flags['launch-copilot']) {
-      const child = spawnSync('copilot', copilotArgs, { stdio: 'inherit' });
-      relaySrv.close();
-      process.exitCode = child.status ?? 0;
+      // Spawn asynchronously so the event loop stays free to serve relaySrv WebSocket upgrades!
+      const exitCode = await new Promise((resolveExit, rejectExit) => {
+        const child = spawn('copilot', copilotArgs, { stdio: 'inherit' });
+        const onSig = () => { try { child.kill('SIGTERM'); } catch {} };
+        process.once('SIGINT', onSig);
+        process.once('SIGTERM', onSig);
+        child.once('error', err => {
+          process.removeListener('SIGINT', onSig);
+          process.removeListener('SIGTERM', onSig);
+          rejectExit(err);
+        });
+        child.once('exit', code => {
+          process.removeListener('SIGINT', onSig);
+          process.removeListener('SIGTERM', onSig);
+          resolveExit(code ?? 0);
+        });
+      });
+      await closeAllRelays();
+      process.exitCode = exitCode;
       return;
     }
     await new Promise(resolveExit => {
-      const stop = () => { relaySrv.close(() => resolveExit()); };
+      const stop = () => { closeAllRelays().finally(resolveExit); };
       process.once('SIGINT', stop);
       process.once('SIGTERM', stop);
     });

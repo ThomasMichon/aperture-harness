@@ -125,7 +125,8 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory' } =
   <script type="module">
     const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
     const launchToken = hashParams.get('token') || '';
-    if (launchToken) {
+    let directBearer = hashParams.get('bearer') || '';
+    if (launchToken || directBearer) {
       history.replaceState(null, '', window.location.pathname + window.location.search);
     }
     const logEl = document.getElementById('event-log');
@@ -135,7 +136,15 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory' } =
     async function rpc(op, params = {}) {
       const headers = { 'Content-Type': 'application/json', 'X-Aperture-CSRF': '1' };
       if (launchToken) headers['X-Aperture-Launch-Token'] = launchToken;
+      else if (directBearer) headers['Authorization'] = 'Bearer ' + directBearer;
       const res = await fetch('/api/v1/rpc', { method: 'POST', headers, body: JSON.stringify({ op, params }) });
+      if (res.status === 401 && !launchToken && !directBearer) {
+        const entered = window.prompt('Enter Gateway Bearer token (kept in memory only):') || '';
+        if (entered.trim()) {
+          directBearer = entered.trim();
+          return rpc(op, params);
+        }
+      }
       const data = await res.json();
       if (!res.ok || !data.ok) throw new Error(data.message || ('HTTP ' + res.status));
       return data.result;
@@ -333,11 +342,34 @@ export async function startLocalUiProxy({
     res.end(JSON.stringify({ ok: false, code: 'not-found', message: 'Not found' }));
   });
 
+  // Track active upgraded WebSocket pairs so proxy.close() tears down every downstream & upstream socket cleanly.
+  const activeWsPairs = new Set();
+
   // WebSocket proxy for off-the-shelf AHP chat UX: `/api/v1/hosts/:hostId/ahp`
   server.on('upgrade', async (req, socket, head) => {
+    // Register error handler BEFORE first await so early resets never emit unhandled socket errors!
+    let cleaned = false;
+    let upstreamCleanup = null;
+    const pair = {
+      close() {
+        if (cleaned) return;
+        cleaned = true;
+        activeWsPairs.delete(pair);
+        if (upstreamCleanup) { try { upstreamCleanup(); } catch {} }
+        if (!socket.destroyed) { try { socket.destroy(); } catch {} }
+      },
+    };
+    activeWsPairs.add(pair);
+    socket.on('error', () => pair.close());
+    socket.on('close', () => pair.close());
+
     const reqUrl = new URL(req.url || '/', `http://127.0.0.1:${boundPort}`);
     const match = reqUrl.pathname.match(/^\/api\/v1\/hosts\/([^/]+)\/ahp$/u);
-    const providedToken = req.headers['x-aperture-launch-token'] || reqUrl.searchParams.get('token');
+    const wsProtoHeader = String(req.headers['sec-websocket-protocol'] || '');
+    const protoTokenMatch = wsProtoHeader.split(',').map(s => s.trim()).find(s => s.startsWith('aperture-token.'));
+    const providedToken = req.headers['x-aperture-launch-token']
+      || (protoTokenMatch ? protoTokenMatch.slice('aperture-token.'.length) : null)
+      || reqUrl.searchParams.get('token');
     if (
       !match
       || !isValidHostHeader(req.headers.host)
@@ -345,25 +377,27 @@ export async function startLocalUiProxy({
       || !safeTokenEqual(providedToken, launchToken)
     ) {
       socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
-      socket.destroy();
+      pair.close();
       return;
     }
     const hostId = decodeURIComponent(match[1]);
     try {
       const hosts = await controlClient.call('hosts.list', {});
+      if (cleaned || socket.destroyed) return;
       const host = hosts.find(h => h.hostId === hostId);
       if (!host) {
         socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
-        socket.destroy();
+        pair.close();
         return;
       }
       const upgradeLine = `GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: ${req.headers['sec-websocket-version'] || '13'}\r\nSec-WebSocket-Key: ${req.headers['sec-websocket-key'] || ''}\r\n\r\n`;
       if (connector) {
         const { stream } = await connector.openStream({ service: host.service, role: host.role, machineId: host.machineId });
+        if (cleaned || socket.destroyed) { stream.end(0, 'client-closed-early'); return; }
+        upstreamCleanup = () => stream.end(0, 'proxy-closed');
         stream.onData(chunk => { if (!socket.destroyed) socket.write(chunk); });
-        stream.onClose(() => { if (!socket.destroyed) socket.end(); });
-        socket.on('data', chunk => { try { stream.write(chunk); } catch { socket.destroy(); } });
-        socket.on('close', () => stream.end(0, 'ws-closed'));
+        stream.onClose(() => pair.close());
+        socket.on('data', chunk => { try { stream.write(chunk); } catch { pair.close(); } });
         stream.write(Buffer.from(upgradeLine, 'utf8'));
         if (head?.length) stream.write(head);
       } else {
@@ -372,6 +406,10 @@ export async function startLocalUiProxy({
           role: host.role,
           machineId: host.machineId,
         });
+        if (cleaned || socket.destroyed) { gwSock.destroy(); return; }
+        upstreamCleanup = () => { if (!gwSock.destroyed) gwSock.destroy(); };
+        gwSock.on('error', () => pair.close());
+        gwSock.on('close', () => pair.close());
         if (initialData?.length) socket.write(initialData);
         gwSock.write(Buffer.from(upgradeLine, 'utf8'));
         if (head?.length) gwSock.write(head);
@@ -379,8 +417,8 @@ export async function startLocalUiProxy({
         gwSock.pipe(socket);
       }
     } catch {
-      socket.write('HTTP/1.1 502 Bad Gateway\r\n\r\n');
-      socket.destroy();
+      if (!socket.destroyed) { try { socket.write('HTTP/1.1 502 Bad Gateway\r\n\r\n'); } catch {} }
+      pair.close();
     }
   });
 
@@ -399,6 +437,7 @@ export async function startLocalUiProxy({
     baseUrl: `http://127.0.0.1:${boundPort}`,
     launchUrl: `http://127.0.0.1:${boundPort}/ui#token=${launchToken}`,
     async close() {
+      for (const pair of [...activeWsPairs]) pair.close();
       controlClient.close();
       await new Promise(resolveClose => server.close(() => resolveClose()));
     },
