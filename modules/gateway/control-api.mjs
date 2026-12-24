@@ -1,0 +1,908 @@
+import { randomUUID } from 'node:crypto';
+import { openPipeStream } from './ssh-bridge.mjs';
+import { isAdminActor } from './state-service.mjs';
+import { StateStoreError, createNdjsonLineParser } from './state-store.mjs';
+
+export const GATEWAY_CONTROL_SERVICE = 'gateway-control';
+export const GATEWAY_CONTROL_PROTOCOL = 'gateway-control/1';
+export const MAX_CONTROL_RPC_BYTES = 512 * 1024;
+export const MAX_CONTROL_REPLY_BYTES = 16 * 1024 * 1024;
+
+// Single canonical operation catalog consumed identically by:
+//   - Gateway stream RPC (`service: "gateway-control", role: "authority"`)
+//   - Gateway authenticated HTTP API (`/api/v1/*`)
+//   - Thin CLI (`gateway api <op>`, `gateway observatory`)
+//   - Schema-driven MCP toolset (`gateway mcp`)
+export const CONTROL_OPERATIONS = Object.freeze([
+  {
+    op: 'observatory.snapshot',
+    mcpName: 'aperture_observatory_snapshot',
+    mutating: false,
+    description: 'Return the complete fleet observatory snapshot: machines, live roles/providers, AHP hosts, venue sources, venues, repos, worktrees, sessions, attachments, and summary counts.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        machineId: { type: 'string', description: 'Optional machineId filter.' },
+      },
+    },
+  },
+  {
+    op: 'machines.list',
+    mcpName: 'aperture_machines_list',
+    mutating: false,
+    description: 'List tracked fleet machines and their live Gateway connection status.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        status: { type: 'string', enum: ['online', 'offline', 'draining', 'unknown'] },
+        service: { type: 'string' },
+      },
+    },
+  },
+  {
+    op: 'roles.list',
+    mcpName: 'aperture_roles_list',
+    mutating: false,
+    description: 'List live Gateway service/role provider registrations across the fleet.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        service: { type: 'string' },
+        role: { type: 'string' },
+        machineId: { type: 'string' },
+      },
+    },
+  },
+  {
+    op: 'hosts.list',
+    mcpName: 'aperture_hosts_list',
+    mutating: false,
+    description: 'List registered AHP Hosts, including live Gateway provider correlation.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        machineId: { type: 'string' },
+        status: { type: 'string', enum: ['online', 'starting', 'draining', 'offline'] },
+        harnessMode: { type: 'string', enum: ['ro-slot', 'resident-sidecar', 'checkout-free'] },
+      },
+    },
+  },
+  {
+    op: 'hosts.upsert',
+    mcpName: 'aperture_hosts_upsert',
+    mutating: true,
+    description: 'Register or update an AHP Host record (computeId, runtime, harnessMode, stateVolume, workspace).',
+    inputSchema: {
+      type: 'object',
+      required: ['hostId', 'machineId'],
+      properties: {
+        hostId: { type: 'string' },
+        machineId: { type: 'string' },
+        computeId: { type: 'string' },
+        service: { type: 'string' },
+        role: { type: 'string' },
+        status: { type: 'string', enum: ['online', 'starting', 'draining', 'offline'] },
+        runtime: { type: 'string' },
+        harnessMode: { type: 'string', enum: ['ro-slot', 'resident-sidecar', 'checkout-free'] },
+        stateVolume: { type: 'string' },
+        workspace: { type: 'string' },
+        capabilities: { type: 'array', items: { type: 'string' } },
+        metadata: { type: 'object' },
+      },
+    },
+  },
+  {
+    op: 'venueSources.list',
+    mcpName: 'aperture_venue_sources_list',
+    mutating: false,
+    description: 'List declared Venue sources (static directories, singleton repos, worktree roots, container templates).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        machineId: { type: 'string' },
+        kind: { type: 'string', enum: ['static-dir', 'singleton-repo', 'worktree-root', 'container-template'] },
+        repo: { type: 'string' },
+      },
+    },
+  },
+  {
+    op: 'venueSources.upsert',
+    mcpName: 'aperture_venue_sources_upsert',
+    mutating: true,
+    description: 'Register or update a Venue source eligible for static or dynamic Venue allocation.',
+    inputSchema: {
+      type: 'object',
+      required: ['sourceId', 'machineId'],
+      properties: {
+        sourceId: { type: 'string' },
+        machineId: { type: 'string' },
+        kind: { type: 'string', enum: ['static-dir', 'singleton-repo', 'worktree-root', 'container-template'] },
+        path: { type: 'string' },
+        repo: { type: 'string' },
+        template: { type: 'string' },
+        defaultPrefix: { type: 'string' },
+        platform: { type: 'string' },
+        capabilities: { type: 'array', items: { type: 'string' } },
+        policy: { type: 'object' },
+        metadata: { type: 'object' },
+      },
+    },
+  },
+  {
+    op: 'venues.list',
+    mcpName: 'aperture_venues_list',
+    mutating: false,
+    description: 'List static and dynamic Venues with lifecycle state, prefix, offered tools, and lease status.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        machineId: { type: 'string' },
+        sourceId: { type: 'string' },
+        kind: { type: 'string', enum: ['static', 'dynamic'] },
+        state: { type: 'string', enum: ['available', 'assigned', 'claimed', 'proved-usable', 'draining'] },
+      },
+    },
+  },
+  {
+    op: 'venues.upsert',
+    mcpName: 'aperture_venues_upsert',
+    mutating: true,
+    description: 'Register or update a zero-inference Venue adapter instance with a validated collision-free tool prefix.',
+    inputSchema: {
+      type: 'object',
+      required: ['venueId', 'machineId', 'prefix'],
+      properties: {
+        venueId: { type: 'string' },
+        sourceId: { type: 'string' },
+        machineId: { type: 'string' },
+        kind: { type: 'string', enum: ['static', 'dynamic'] },
+        prefix: { type: 'string' },
+        platform: { type: 'string' },
+        workspace: { type: 'string' },
+        tools: { type: 'array', items: { type: 'string' } },
+        state: { type: 'string', enum: ['available', 'assigned', 'claimed', 'proved-usable', 'draining'] },
+        venueModelRequests: { type: 'integer' },
+        metadata: { type: 'object' },
+      },
+    },
+  },
+  {
+    op: 'venues.transition',
+    mcpName: 'aperture_venues_transition',
+    mutating: true,
+    description: 'Transition a Venue lifecycle state (available, assigned, claimed, proved-usable, draining).',
+    inputSchema: {
+      type: 'object',
+      required: ['venueId', 'state'],
+      properties: {
+        venueId: { type: 'string' },
+        state: { type: 'string', enum: ['available', 'assigned', 'claimed', 'proved-usable', 'draining'] },
+        sessionId: { type: 'string' },
+        ttlSec: { type: 'integer' },
+      },
+    },
+  },
+  {
+    op: 'repos.list',
+    mcpName: 'aperture_repos_list',
+    mutating: false,
+    description: 'List tracked durable repositories across machines from Gateway asset state.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        machineId: { type: 'string' },
+        repo: { type: 'string' },
+      },
+    },
+  },
+  {
+    op: 'worktrees.list',
+    mcpName: 'aperture_worktrees_list',
+    mutating: false,
+    description: 'List tracked durable Git worktrees across machines with branch, lease, and owner metadata.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        machineId: { type: 'string' },
+        repo: { type: 'string' },
+        status: { type: 'string', enum: ['active', 'idle', 'missing', 'archived'] },
+      },
+    },
+  },
+  {
+    op: 'sessions.list',
+    mcpName: 'aperture_sessions_list',
+    mutating: false,
+    description: 'List AHP and Bridge agent sessions across the fleet with their attached Venues.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        machineId: { type: 'string' },
+        status: { type: 'string', enum: ['starting', 'active', 'idle', 'suspended', 'draining', 'closed'] },
+        provider: { type: 'string' },
+      },
+    },
+  },
+  {
+    op: 'sessions.instantiate',
+    mcpName: 'aperture_sessions_instantiate',
+    mutating: true,
+    description: 'Idempotently instantiate an agent session on an available AHP Host and optionally attach initial Venues.',
+    inputSchema: {
+      type: 'object',
+      required: ['hostId'],
+      properties: {
+        hostId: { type: 'string' },
+        sessionId: { type: 'string' },
+        title: { type: 'string' },
+        model: { type: 'string' },
+        venueIds: { type: 'array', items: { type: 'string' } },
+        idempotencyKey: { type: 'string' },
+        metadata: { type: 'object' },
+      },
+    },
+  },
+  {
+    op: 'attachments.list',
+    mcpName: 'aperture_attachments_list',
+    mutating: false,
+    description: 'List 1-to-N Host session <-> Venue attachments.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string' },
+        hostId: { type: 'string' },
+        venueId: { type: 'string' },
+        status: { type: 'string', enum: ['pending', 'attached', 'detached', 'failed'] },
+      },
+    },
+  },
+  {
+    op: 'venues.attach',
+    mcpName: 'aperture_venues_attach',
+    mutating: true,
+    description: 'Idempotently attach a Venue to a Host session with prefix-collision and exclusive-lease validation.',
+    inputSchema: {
+      type: 'object',
+      required: ['sessionId', 'venueId'],
+      properties: {
+        sessionId: { type: 'string' },
+        venueId: { type: 'string' },
+        hostId: { type: 'string' },
+        prefix: { type: 'string' },
+        idempotencyKey: { type: 'string' },
+        ttlSec: { type: 'integer' },
+        metadata: { type: 'object' },
+      },
+    },
+  },
+  {
+    op: 'venues.detach',
+    mcpName: 'aperture_venues_detach',
+    mutating: true,
+    description: 'Detach a Venue from a Host session and release its lease when unreferenced.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        attachmentId: { type: 'string' },
+        sessionId: { type: 'string' },
+        venueId: { type: 'string' },
+        reason: { type: 'string' },
+      },
+    },
+  },
+  {
+    op: 'connections.validate',
+    mcpName: 'aperture_connections_validate',
+    mutating: false,
+    description: 'Validate live multi-hop connectivity across Gateway Hub, State Store, Machine presence, Vault, AHP Host, and Venue.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        machineId: { type: 'string' },
+        hostId: { type: 'string' },
+        venueId: { type: 'string' },
+        sessionId: { type: 'string' },
+        requireVault: { type: 'boolean' },
+      },
+    },
+  },
+]);
+
+const OP_MAP = new Map(CONTROL_OPERATIONS.map(entry => [entry.op, entry]));
+
+function isPlainObject(v) {
+  return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+}
+
+/**
+ * Authoritative Gateway Control Plane (`gateway-control/1`).
+ * Runs inside `createGatewayHub` and serves every management read/mutation identically across
+ * multiplexed Gateway streams, authenticated HTTP/SSE routes, CLI, and MCP.
+ */
+export function createControlPlane({
+  stateStore,
+  listLiveProviders,
+  statePolicy = {},
+  onEvent = null,
+}) {
+  const sseListeners = new Set();
+
+  function emitChange(type, detail = {}) {
+    const ev = { type, timestamp: new Date().toISOString(), ...detail };
+    for (const fn of sseListeners) {
+      try { fn(ev); } catch {}
+    }
+    if (typeof onEvent === 'function') {
+      try { onEvent(ev); } catch {}
+    }
+  }
+
+  function subscribeEvents(fn) {
+    sseListeners.add(fn);
+    return () => sseListeners.delete(fn);
+  }
+
+  function authorizeControlRequest({ op, actor }) {
+    const spec = OP_MAP.get(op);
+    if (!spec) {
+      throw new StateStoreError('unknown-op', `Unknown gateway-control operation: ${String(op)}`);
+    }
+    if (!actor || typeof actor.principal !== 'string' || !actor.principal) {
+      throw new StateStoreError('unauthorized', 'Authenticated principal is required for gateway-control');
+    }
+    if (Array.isArray(statePolicy.allowedPrincipals) && statePolicy.allowedPrincipals.length > 0) {
+      if (!statePolicy.allowedPrincipals.includes(actor.principal)) {
+        throw new StateStoreError('forbidden', `Principal "${actor.principal}" is not authorized for gateway-control`);
+      }
+    }
+    const admin = isAdminActor(actor, statePolicy);
+    if (!spec.mutating) return { admin, spec };
+
+    const roles = Array.isArray(actor.roles) ? actor.roles : [];
+    const readOnlyRoles = Array.isArray(statePolicy.readOnlyRoles) && statePolicy.readOnlyRoles.length
+      ? statePolicy.readOnlyRoles
+      : ['state-reader', 'readonly'];
+    if (!admin && roles.some(r => readOnlyRoles.includes(r))) {
+      throw new StateStoreError('forbidden', `Read-only principal "${actor.principal}" cannot invoke mutating operation "${op}"`);
+    }
+    if (Array.isArray(statePolicy.writeRoles) && statePolicy.writeRoles.length > 0) {
+      if (!admin && !roles.some(r => statePolicy.writeRoles.includes(r))) {
+        throw new StateStoreError('forbidden', `Principal "${actor.principal}" lacks a required write role`);
+      }
+    }
+    return { admin, spec };
+  }
+
+  function assertOwnedOrAdmin(record, actor, admin, label) {
+    if (!record || admin) return;
+    if (record.owner && record.owner !== actor.principal) {
+      throw new StateStoreError('forbidden', `Refusing modification of ${label} owned by "${record.owner}"`);
+    }
+  }
+
+  function requireStore() {
+    if (!stateStore || stateStore.closed) {
+      throw new StateStoreError('store-unavailable', 'Gateway central state store is unavailable');
+    }
+    return stateStore;
+  }
+
+  function buildObservatorySnapshot(filter = {}) {
+    const store = requireStore();
+    const providers = listLiveProviders(filter.machineId ? { machineId: filter.machineId } : {});
+    const machines = store.listMachines(filter.machineId ? { machineId: filter.machineId } : {});
+    const filteredMachines = filter.machineId
+      ? machines.filter(m => m.machineId === filter.machineId)
+      : machines;
+    const hosts = store.listHosts(filter.machineId ? { machineId: filter.machineId } : {}).map(h => ({
+      ...h,
+      liveProvider: providers.some(p => p.service === h.service && p.role === h.role && p.machineId === h.machineId),
+    }));
+    const venueSources = store.listVenueSources(filter.machineId ? { machineId: filter.machineId } : {});
+    const venues = store.listVenues(filter.machineId ? { machineId: filter.machineId } : {});
+    const repos = store.listAssets({ kind: 'repo', ...(filter.machineId ? { machineId: filter.machineId } : {}) });
+    const worktrees = store.listAssets({ kind: 'worktree', ...(filter.machineId ? { machineId: filter.machineId } : {}) });
+    const attachments = store.listAttachments({});
+    const sessions = store.listSessions(filter.machineId ? { machineId: filter.machineId } : {}).map(s => ({
+      ...s,
+      attachments: attachments.filter(a => a.sessionId === s.sessionId && a.status === 'attached'),
+    }));
+
+    return {
+      protocol: GATEWAY_CONTROL_PROTOCOL,
+      observedAt: new Date().toISOString(),
+      summary: store.summary(),
+      machines: filteredMachines,
+      roles: providers,
+      hosts,
+      venueSources,
+      venues,
+      repos,
+      worktrees,
+      sessions,
+      attachments,
+    };
+  }
+
+  function dispatch(request, actor) {
+    try {
+      if (!isPlainObject(request)) {
+        throw new StateStoreError('invalid-input', 'Control request must be a JSON object');
+      }
+      const { op } = request;
+      const params = request.params === undefined ? {} : request.params;
+      if (!isPlainObject(params)) {
+        throw new StateStoreError('invalid-input', 'Control request params must be a JSON object');
+      }
+
+      const { admin } = authorizeControlRequest({ op, actor });
+      const store = requireStore();
+      let result;
+
+      switch (op) {
+        case 'observatory.snapshot':
+          result = buildObservatorySnapshot(params);
+          break;
+        case 'machines.list':
+          result = store.listMachines(params);
+          break;
+        case 'roles.list':
+          result = listLiveProviders(params);
+          break;
+        case 'hosts.list': {
+          const providers = listLiveProviders({});
+          result = store.listHosts(params).map(h => ({
+            ...h,
+            liveProvider: providers.some(p => p.service === h.service && p.role === h.role && p.machineId === h.machineId),
+          }));
+          break;
+        }
+        case 'hosts.upsert': {
+          const existing = typeof params.hostId === 'string' ? store.getHost(params.hostId) : null;
+          assertOwnedOrAdmin(existing, actor, admin, `host "${params.hostId}"`);
+          result = store.upsertHost({
+            ...params,
+            owner: admin && params.owner ? params.owner : actor.principal,
+          });
+          emitChange('host.upserted', { hostId: result.hostId, machineId: result.machineId });
+          break;
+        }
+        case 'venueSources.list':
+          result = store.listVenueSources(params);
+          break;
+        case 'venueSources.upsert': {
+          const existing = typeof params.sourceId === 'string' ? store.getVenueSource(params.sourceId) : null;
+          assertOwnedOrAdmin(existing, actor, admin, `venueSource "${params.sourceId}"`);
+          result = store.upsertVenueSource({
+            ...params,
+            owner: admin && params.owner ? params.owner : actor.principal,
+          });
+          emitChange('venueSource.upserted', { sourceId: result.sourceId, machineId: result.machineId });
+          break;
+        }
+        case 'venues.list':
+          result = store.listVenues(params);
+          break;
+        case 'venues.upsert': {
+          const existing = typeof params.venueId === 'string' ? store.getVenue(params.venueId) : null;
+          assertOwnedOrAdmin(existing, actor, admin, `venue "${params.venueId}"`);
+          result = store.upsertVenue({
+            ...params,
+            owner: admin && params.owner ? params.owner : actor.principal,
+          });
+          emitChange('venue.upserted', { venueId: result.venueId, machineId: result.machineId });
+          break;
+        }
+        case 'venues.transition': {
+          const existing = typeof params.venueId === 'string' ? store.getVenue(params.venueId) : null;
+          assertOwnedOrAdmin(existing, actor, admin, `venue "${params.venueId}"`);
+          result = store.transitionVenueState(params.venueId, {
+            ...params,
+            leaseOwner: params.leaseOwner || actor.principal,
+          });
+          emitChange('venue.transitioned', { venueId: result.venueId, state: result.state });
+          break;
+        }
+        case 'repos.list':
+          result = store.listAssets({ ...params, kind: 'repo' });
+          break;
+        case 'worktrees.list':
+          result = store.listAssets({ ...params, kind: 'worktree' });
+          break;
+        case 'sessions.list': {
+          const attachments = store.listAttachments({});
+          result = store.listSessions(params).map(s => ({
+            ...s,
+            attachments: attachments.filter(a => a.sessionId === s.sessionId && a.status === 'attached'),
+          }));
+          break;
+        }
+        case 'sessions.instantiate': {
+          if (typeof params.hostId !== 'string' || !params.hostId.trim()) {
+            throw new StateStoreError('invalid-input', 'sessions.instantiate requires hostId');
+          }
+          const host = store.getHost(params.hostId);
+          if (!host) throw new StateStoreError('not-found', `AHP Host not found: ${params.hostId}`);
+          if (host.status === 'offline' || host.status === 'draining') {
+            throw new StateStoreError('conflict', `AHP Host "${host.hostId}" is ${host.status} and cannot instantiate new sessions`);
+          }
+          // Idempotent retry protection: reuse an existing session matching idempotencyKey!
+          if (typeof params.idempotencyKey === 'string' && params.idempotencyKey.trim()) {
+            const key = params.idempotencyKey.trim();
+            const existingSession = store.listSessions({}).find(
+              s => s.metadata?.idempotencyKey === key && s.owner === actor.principal,
+            );
+            if (existingSession) {
+              const attached = store.listAttachments({ sessionId: existingSession.sessionId, status: 'attached' });
+              result = {
+                session: existingSession,
+                host,
+                attachments: attached,
+                deduplicated: true,
+                ahpProxyPath: `/api/v1/hosts/${encodeURIComponent(host.hostId)}/ahp`,
+              };
+              break;
+            }
+          }
+          const sessionId = typeof params.sessionId === 'string' && params.sessionId.trim()
+            ? params.sessionId.trim()
+            : `sess-${randomUUID().slice(0, 12)}`;
+          const session = store.upsertSession({
+            sessionId,
+            machineId: host.machineId,
+            owner: actor.principal,
+            provider: 'ahp',
+            status: 'active',
+            title: typeof params.title === 'string' && params.title.trim() ? params.title.trim() : `Session on ${host.hostId}`,
+            metadata: {
+              ...(isPlainObject(params.metadata) ? params.metadata : {}),
+              hostId: host.hostId,
+              computeId: host.computeId,
+              hostService: host.service,
+              hostRole: host.role,
+              model: typeof params.model === 'string' ? params.model : null,
+              sessionUri: `ahp-session:/${sessionId}`,
+              ...(typeof params.idempotencyKey === 'string' && params.idempotencyKey.trim()
+                ? { idempotencyKey: params.idempotencyKey.trim() }
+                : {}),
+            },
+          });
+          const attachments = [];
+          const venueIds = Array.isArray(params.venueIds) ? params.venueIds : [];
+          for (const vid of venueIds) {
+            attachments.push(store.attachVenue({
+              sessionId: session.sessionId,
+              hostId: host.hostId,
+              venueId: String(vid),
+              owner: actor.principal,
+            }));
+          }
+          result = {
+            session,
+            host,
+            attachments,
+            deduplicated: false,
+            ahpProxyPath: `/api/v1/hosts/${encodeURIComponent(host.hostId)}/ahp`,
+          };
+          emitChange('session.instantiated', { sessionId: session.sessionId, hostId: host.hostId, venueCount: attachments.length });
+          break;
+        }
+        case 'attachments.list':
+          result = store.listAttachments(params);
+          break;
+        case 'venues.attach': {
+          const session = typeof params.sessionId === 'string' ? store.getSession(params.sessionId) : null;
+          assertOwnedOrAdmin(session, actor, admin, `session "${params.sessionId}"`);
+          result = store.attachVenue({
+            ...params,
+            owner: actor.principal,
+          });
+          emitChange('venue.attached', {
+            attachmentId: result.attachmentId,
+            sessionId: result.sessionId,
+            venueId: result.venueId,
+            prefix: result.prefix,
+          });
+          break;
+        }
+        case 'venues.detach': {
+          const existingAtt = typeof params.attachmentId === 'string'
+            ? store.listAttachments({}).find(a => a.attachmentId === params.attachmentId)
+            : (typeof params.sessionId === 'string' && typeof params.venueId === 'string'
+              ? store.listAttachments({ sessionId: params.sessionId, venueId: params.venueId, status: 'attached' })[0]
+              : null);
+          assertOwnedOrAdmin(existingAtt, actor, admin, 'venue attachment');
+          result = store.detachVenue(params);
+          emitChange('venue.detached', {
+            attachmentId: result.attachmentId,
+            sessionId: result.sessionId,
+            venueId: result.venueId,
+          });
+          break;
+        }
+        case 'connections.validate': {
+          const providers = listLiveProviders({});
+          const checks = [];
+          checks.push({
+            hop: 'gateway-hub',
+            ok: true,
+            detail: `Live provider count: ${providers.length}`,
+          });
+          checks.push({
+            hop: 'gateway-state',
+            ok: !store.closed && !store.standby,
+            detail: store.standby ? 'State store is in standby' : `revision=${store.revision}`,
+          });
+
+          const targetHost = typeof params.hostId === 'string' ? store.getHost(params.hostId) : null;
+          const targetVenue = typeof params.venueId === 'string' ? store.getVenue(params.venueId) : null;
+          const targetSession = typeof params.sessionId === 'string' ? store.getSession(params.sessionId) : null;
+          const targetMachineId = params.machineId || targetHost?.machineId || targetVenue?.machineId || targetSession?.machineId || null;
+
+          if (targetMachineId) {
+            const machine = store.getMachine(targetMachineId);
+            checks.push({
+              hop: `machine:${targetMachineId}`,
+              ok: Boolean(machine && machine.status === 'online'),
+              detail: machine ? `status=${machine.status}, generation=${machine.generation}` : 'Machine not registered',
+            });
+          }
+
+          if (params.requireVault || targetHost) {
+            const vaultProv = providers.find(p => p.service === 'vault');
+            checks.push({
+              hop: 'vault-provider',
+              ok: Boolean(vaultProv),
+              detail: vaultProv
+                ? `machine=${vaultProv.machineId} role=${vaultProv.role} gen=${vaultProv.generation}`
+                : 'No live Vault provider registered on Gateway',
+            });
+          }
+
+          if (params.hostId) {
+            const liveHostProv = targetHost
+              ? providers.find(p => p.service === targetHost.service && p.role === targetHost.role && p.machineId === targetHost.machineId)
+              : null;
+            checks.push({
+              hop: `host:${params.hostId}`,
+              ok: Boolean(targetHost && targetHost.status === 'online' && liveHostProv),
+              detail: !targetHost
+                ? 'Host record not found'
+                : (!liveHostProv
+                  ? `Host status=${targetHost.status}, but provider ${targetHost.service}/${targetHost.role} is offline on ${targetHost.machineId}`
+                  : `Live provider ${liveHostProv.service}/${liveHostProv.role} on ${liveHostProv.machineId} (harnessMode=${targetHost.harnessMode})`),
+            });
+          }
+
+          if (params.venueId) {
+            const venueMachine = targetVenue ? store.getMachine(targetVenue.machineId) : null;
+            checks.push({
+              hop: `venue:${params.venueId}`,
+              ok: Boolean(targetVenue && targetVenue.state !== 'draining' && targetVenue.venueModelRequests === 0 && venueMachine?.status === 'online'),
+              detail: !targetVenue
+                ? 'Venue record not found'
+                : `state=${targetVenue.state} prefix=${targetVenue.prefix} machineStatus=${venueMachine?.status || 'unknown'} modelRequests=${targetVenue.venueModelRequests}`,
+            });
+          }
+
+          const allOk = checks.every(c => c.ok);
+          result = {
+            ok: allOk,
+            validatedAt: new Date().toISOString(),
+            checks,
+          };
+          emitChange('connection.validated', { ok: allOk, hops: checks.length });
+          break;
+        }
+        default:
+          throw new StateStoreError('unknown-op', `Unhandled gateway-control operation: ${op}`);
+      }
+
+      return { ok: true, id: request.id ?? null, op, result };
+    } catch (err) {
+      const code = err instanceof StateStoreError ? err.code : 'internal-error';
+      return {
+        ok: false,
+        id: request?.id ?? null,
+        op: request?.op ?? null,
+        code,
+        message: err?.message || 'Gateway control error',
+        ...(err?.detail !== undefined ? { detail: err.detail } : {}),
+      };
+    }
+  }
+
+  function createStreamSession({ actor, sendData, closeStream }) {
+    let closed = false;
+    const parser = createNdjsonLineParser({
+      maxLineBytes: MAX_CONTROL_RPC_BYTES,
+      onOversized() {
+        if (closed) return;
+        closed = true;
+        try {
+          sendData(Buffer.from(`${JSON.stringify({ ok: false, id: null, code: 'frame-too-large', message: 'Control request exceeds size limit' })}\n`, 'utf8'));
+        } catch {}
+        closeStream(1009, 'frame-too-large');
+      },
+      onLine(lineBuf) {
+        if (closed) return;
+        const text = lineBuf.toString('utf8').trim();
+        if (!text) return;
+        let req;
+        try { req = JSON.parse(text); }
+        catch {
+          try {
+            sendData(Buffer.from(`${JSON.stringify({ ok: false, id: null, code: 'invalid-json', message: 'Malformed JSON control request' })}\n`, 'utf8'));
+          } catch {}
+          return;
+        }
+        const reply = dispatch(req, actor);
+        try {
+          sendData(Buffer.from(`${JSON.stringify(reply)}\n`, 'utf8'));
+        } catch {
+          closed = true;
+          closeStream(1011, 'write-failed');
+        }
+      },
+    });
+    return {
+      onData(chunk) { if (!closed) parser.push(chunk); },
+      onClose() { closed = true; parser.halt(); },
+    };
+  }
+
+  return {
+    operations: CONTROL_OPERATIONS,
+    dispatch,
+    createStreamSession,
+    subscribeEvents,
+    buildObservatorySnapshot,
+  };
+}
+
+/**
+ * Consumer client for `gateway-control/1` over either an in-process `connector` or a host-local
+ * Gateway Connector Named Pipe / Unix domain socket (`pipePath`).
+ */
+export function createGatewayControlClient({
+  connector = null,
+  pipePath = null,
+  timeoutMs = 15_000,
+  maxReplyBytes = MAX_CONTROL_REPLY_BYTES,
+} = {}) {
+  if (!connector && !pipePath) {
+    throw new Error('createGatewayControlClient requires either connector or pipePath');
+  }
+
+  let transport = null;
+  let opening = null;
+  let closed = false;
+  const pending = new Map();
+
+  function failAll(err) {
+    for (const [id, entry] of pending.entries()) {
+      clearTimeout(entry.timer);
+      entry.reject(err);
+      pending.delete(id);
+    }
+  }
+
+  function makeParser(activeT) {
+    return createNdjsonLineParser({
+      maxLineBytes: maxReplyBytes,
+      onOversized() {
+        if (transport !== activeT) return;
+        transport = null;
+        failAll(new Error(`Gateway control reply exceeds limit (${maxReplyBytes} bytes)`));
+        activeT.close();
+      },
+      onLine(lineBuf) {
+        if (transport !== activeT) return;
+        const text = lineBuf.toString('utf8').trim();
+        if (!text) return;
+        let msg;
+        try { msg = JSON.parse(text); } catch { return; }
+        const entry = pending.get(msg.id);
+        if (!entry) return;
+        clearTimeout(entry.timer);
+        pending.delete(msg.id);
+        if (msg.ok) entry.resolve(msg.result);
+        else {
+          const err = new Error(msg.message || 'Gateway control error');
+          err.code = msg.code || 'control-error';
+          if (msg.detail !== undefined) err.detail = msg.detail;
+          entry.reject(err);
+        }
+      },
+    });
+  }
+
+  function onClosed(activeT) {
+    if (transport !== activeT) return;
+    transport = null;
+    activeT.parser.halt();
+    failAll(new Error('Gateway control stream closed'));
+  }
+
+  async function ensureTransport() {
+    if (closed) throw new Error('Gateway control client is closed');
+    if (transport) return transport;
+    if (opening) return opening;
+
+    opening = (async () => {
+      try {
+        if (connector) {
+          const { stream } = await connector.openStream({
+            service: GATEWAY_CONTROL_SERVICE,
+            role: 'authority',
+            timeoutMs,
+          });
+          const t = { write: buf => stream.write(buf), close: () => stream.end(0, 'close'), parser: null };
+          t.parser = makeParser(t);
+          transport = t;
+          stream.onData(chunk => { if (transport === t) t.parser.push(chunk); });
+          stream.onClose(() => onClosed(t));
+          return t;
+        }
+        const { socket, initialData } = await openPipeStream(pipePath, {
+          service: GATEWAY_CONTROL_SERVICE,
+          role: 'authority',
+          timeoutMs,
+        });
+        const t = { write: buf => socket.write(buf), close: () => { try { socket.end(); } catch {} }, parser: null };
+        t.parser = makeParser(t);
+        transport = t;
+        socket.on('data', chunk => { if (transport === t) t.parser.push(chunk); });
+        socket.on('close', () => onClosed(t));
+        socket.on('error', () => onClosed(t));
+        if (initialData?.length) t.parser.push(initialData);
+        return t;
+      } finally {
+        opening = null;
+      }
+    })();
+    return opening;
+  }
+
+  async function call(op, params = {}) {
+    const t = await ensureTransport();
+    const id = randomUUID();
+    const payload = Buffer.from(`${JSON.stringify({ id, op, params })}\n`, 'utf8');
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error(`Gateway control "${op}" timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      timer.unref();
+      pending.set(id, { resolve, reject, timer });
+      try { t.write(payload); }
+      catch (err) {
+        clearTimeout(timer);
+        pending.delete(id);
+        reject(err);
+      }
+    });
+  }
+
+  function close() {
+    closed = true;
+    const t = transport;
+    transport = null;
+    if (t) {
+      t.parser.halt();
+      t.close();
+    }
+    failAll(new Error('Gateway control client closed'));
+  }
+
+  return {
+    call,
+    close,
+    observatory: (params = {}) => call('observatory.snapshot', params),
+    validateConnections: (params = {}) => call('connections.validate', params),
+    instantiateSession: (params) => call('sessions.instantiate', params),
+    attachVenue: (params) => call('venues.attach', params),
+    detachVenue: (params) => call('venues.detach', params),
+  };
+}

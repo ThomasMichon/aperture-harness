@@ -8,9 +8,13 @@ import {
   encodeControl, encodeData, encodeWsFrame, packLengthPrefixed,
 } from './protocol.mjs';
 import {
+  GATEWAY_CONTROL_PROTOCOL, GATEWAY_CONTROL_SERVICE, createControlPlane,
+} from './control-api.mjs';
+import {
   GATEWAY_STATE_PROTOCOL, GATEWAY_STATE_SERVICE, createGatewayStateStreamSession, isAdminActor,
 } from './state-service.mjs';
 import { createGatewayStateStore } from './state-store.mjs';
+import { renderObservatoryHtml } from './web-ui.mjs';
 
 // Aperture Gateway Tunnel Hub (container-ready, zero external dependencies).
 // Providers—including authoritative services co-located on the Gateway host—dial in and
@@ -57,9 +61,28 @@ export function createGatewayHub({
     registeredAtMs: Date.now(),
   } : null;
 
+  const builtinControlProvider = activeStateStore ? {
+    registrationId: 'builtin-gateway-control',
+    connId: null,
+    builtin: GATEWAY_CONTROL_SERVICE,
+    service: GATEWAY_CONTROL_SERVICE,
+    role: 'authority',
+    machineId: assertValidName(hubMachineId, 'hubMachineId'),
+    generation: Number.isSafeInteger(hubGeneration) && hubGeneration >= 1 ? hubGeneration : 1,
+    capabilities: [GATEWAY_CONTROL_PROTOCOL, 'observatory', 'hosts', 'venues', 'sessions', 'connections'],
+    metadata: { schemaVersion: activeStateStore.schemaVersion },
+    registeredAt: new Date().toISOString(),
+    registeredAtMs: Date.now(),
+  } : null;
+
   const connections = new Map(); // connId -> conn
   const registrations = new Map(); // regId -> { registrationId, connId, service, role, machineId, generation, capabilities, metadata, registeredAt }
   const pendingPresenceResync = new Set();
+  const controlPlane = activeStateStore ? createControlPlane({
+    stateStore: activeStateStore,
+    listLiveProviders: filter => listProviders(filter),
+    statePolicy,
+  }) : null;
 
   function reportStateError(err, ctx) {
     if (err?.code === 'standby-writer') return;
@@ -194,6 +217,9 @@ export function createGatewayHub({
     if (builtinStateProvider && matchesFilter(builtinStateProvider, { service, role, machineId })) {
       matches.push(builtinStateProvider);
     }
+    if (builtinControlProvider && matchesFilter(builtinControlProvider, { service, role, machineId })) {
+      matches.push(builtinControlProvider);
+    }
     for (const reg of registrations.values()) {
       if (!matchesFilter(reg, { service, role, machineId })) continue;
       if (!connections.has(reg.connId)) continue;
@@ -219,17 +245,19 @@ export function createGatewayHub({
 
   function listProviders(filter = {}) {
     const out = [];
-    if (builtinStateProvider && matchesFilter(builtinStateProvider, filter)) {
-      out.push({
-        registrationId: builtinStateProvider.registrationId,
-        service: builtinStateProvider.service,
-        role: builtinStateProvider.role,
-        machineId: builtinStateProvider.machineId,
-        generation: builtinStateProvider.generation,
-        capabilities: builtinStateProvider.capabilities,
-        metadata: builtinStateProvider.metadata,
-        registeredAt: builtinStateProvider.registeredAt,
-      });
+    for (const bp of [builtinStateProvider, builtinControlProvider]) {
+      if (bp && matchesFilter(bp, filter)) {
+        out.push({
+          registrationId: bp.registrationId,
+          service: bp.service,
+          role: bp.role,
+          machineId: bp.machineId,
+          generation: bp.generation,
+          capabilities: bp.capabilities,
+          metadata: bp.metadata,
+          registeredAt: bp.registeredAt,
+        });
+      }
     }
     for (const reg of registrations.values()) {
       if (!connections.has(reg.connId)) continue;
@@ -376,8 +404,8 @@ export function createGatewayHub({
           try {
             const service = assertValidName(msg.service, 'service');
             const role = assertValidRole(msg.role);
-            if (service === GATEWAY_STATE_SERVICE && role === 'authority') {
-              throw new Error(`Service "${GATEWAY_STATE_SERVICE}" role "authority" is reserved by the Gateway Hub`);
+            if ((service === GATEWAY_STATE_SERVICE || service === GATEWAY_CONTROL_SERVICE) && role === 'authority') {
+              throw new Error(`Service "${service}" role "authority" is reserved by the Gateway Hub`);
             }
             const svcPolicy = providerPolicy && typeof providerPolicy === 'object' ? providerPolicy[service] : null;
             const restrictedDefault = service === 'search' || service === 'chronicle';
@@ -468,35 +496,40 @@ export function createGatewayHub({
             }));
             return;
           }
-          if (providerReg.builtin === GATEWAY_STATE_SERVICE && activeStateStore) {
+          if ((providerReg.builtin === GATEWAY_STATE_SERVICE || providerReg.builtin === GATEWAY_CONTROL_SERVICE) && activeStateStore) {
             if (Array.isArray(statePolicy?.allowedPrincipals) && statePolicy.allowedPrincipals.length > 0 &&
                 !statePolicy.allowedPrincipals.includes(conn.principal)) {
               conn.sendFrame(encodeControl({
                 op: 'open-err',
                 streamId: consumerStreamId,
                 code: 'forbidden',
-                message: `Principal "${conn.principal}" is not authorized for ${GATEWAY_STATE_SERVICE}`,
+                message: `Principal "${conn.principal}" is not authorized for ${providerReg.builtin}`,
               }));
               return;
             }
-            const builtinSession = createGatewayStateStreamSession({
-              stateStore: activeStateStore,
-              actor: { principal: conn.principal, roles: conn.roles, machineId: conn.machineId },
-              policy: statePolicy,
-              sendData: buf => {
-                const raw = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
-                for (let offset = 0; offset < raw.length; offset += MAX_DATA_CHUNK_BYTES) {
-                  const slice = raw.subarray(offset, Math.min(raw.length, offset + MAX_DATA_CHUNK_BYTES));
-                  conn.sendFrame(encodeData(consumerStreamId, slice));
-                }
-              },
-              closeStream: (code, reason) => {
-                if (conn.streams.has(consumerStreamId)) {
-                  conn.streams.delete(consumerStreamId);
-                  conn.sendFrame(encodeClose(consumerStreamId, code, reason));
-                }
-              },
-            });
+            const sendStreamData = buf => {
+              const raw = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
+              for (let offset = 0; offset < raw.length; offset += MAX_DATA_CHUNK_BYTES) {
+                const slice = raw.subarray(offset, Math.min(raw.length, offset + MAX_DATA_CHUNK_BYTES));
+                conn.sendFrame(encodeData(consumerStreamId, slice));
+              }
+            };
+            const closeBuiltInStream = (code, reason) => {
+              if (conn.streams.has(consumerStreamId)) {
+                conn.streams.delete(consumerStreamId);
+                conn.sendFrame(encodeClose(consumerStreamId, code, reason));
+              }
+            };
+            const actor = { principal: conn.principal, roles: conn.roles, machineId: conn.machineId };
+            const builtinSession = providerReg.builtin === GATEWAY_CONTROL_SERVICE
+              ? controlPlane.createStreamSession({ actor, sendData: sendStreamData, closeStream: closeBuiltInStream })
+              : createGatewayStateStreamSession({
+                  stateStore: activeStateStore,
+                  actor,
+                  policy: statePolicy,
+                  sendData: sendStreamData,
+                  closeStream: closeBuiltInStream,
+                });
             conn.streams.set(consumerStreamId, {
               side: 'consumer',
               builtinSession,
@@ -621,20 +654,147 @@ export function createGatewayHub({
     return { connId, handleFrame, teardown, destroy: () => conn.destroy() };
   }
 
-  const requestHandler = (req, res) => {
-    if (req.url === '/healthz') {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({
+  const observatoryHtml = renderObservatoryHtml();
+
+  async function authenticateHttpActor(req) {
+    const authHeader = String(req.headers.authorization || '');
+    const m = authHeader.match(/^Bearer\s+(.+)$/iu);
+    if (!m) return { ok: false, status: 401, message: 'Missing Authorization: Bearer token' };
+    try {
+      const verdict = await verifyAuth({
+        auth: { scheme: 'bearer', token: m[1].trim() },
+        machineId: hubMachineId,
+        instanceId: 'http-api',
+      });
+      if (!verdict || !verdict.ok) {
+        return { ok: false, status: 401, message: verdict?.reason || 'Authentication rejected' };
+      }
+      return {
         ok: true,
-        protocol: PROTOCOL_V1,
-        connections: connections.size,
-        providers: registrations.size + (builtinStateProvider ? 1 : 0),
-        state: activeStateStore && !activeStateStore.closed ? activeStateStore.summary() : null,
-      }));
-      return;
+        actor: {
+          principal: verdict.principal,
+          roles: Array.isArray(verdict.roles) ? verdict.roles : [],
+          machineId: hubMachineId,
+        },
+      };
+    } catch (err) {
+      return { ok: false, status: 401, message: err?.message || 'Auth verification failed' };
     }
-    res.writeHead(404);
-    res.end('Not found');
+  }
+
+  function readHttpJsonBody(req, maxBytes = 256 * 1024) {
+    return new Promise((resolveBody, rejectBody) => {
+      const chunks = [];
+      let total = 0;
+      req.on('data', chunk => {
+        total += chunk.length;
+        if (total > maxBytes) {
+          rejectBody(new Error(`Request body exceeds ${maxBytes} bytes`));
+          req.destroy();
+          return;
+        }
+        chunks.push(chunk);
+      });
+      req.on('end', () => {
+        try { resolveBody(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')); }
+        catch (err) { rejectBody(err); }
+      });
+      req.on('error', rejectBody);
+    });
+  }
+
+  const requestHandler = (req, res) => {
+    Promise.resolve((async () => {
+      const reqPath = (req.url || '/').split('?')[0];
+      if (reqPath === '/healthz') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          ok: true,
+          protocol: PROTOCOL_V1,
+          connections: connections.size,
+          providers: registrations.size + (builtinStateProvider ? 1 : 0) + (builtinControlProvider ? 1 : 0),
+          state: activeStateStore && !activeStateStore.closed ? activeStateStore.summary() : null,
+        }));
+        return;
+      }
+      if (controlPlane && req.method === 'GET' && (reqPath === '/ui' || reqPath === '/ui/')) {
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'X-Frame-Options': 'DENY',
+          'Content-Security-Policy': "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self' ws: wss:;",
+        });
+        res.end(observatoryHtml);
+        return;
+      }
+      if (controlPlane && reqPath === '/api/v1/observatory' && req.method === 'GET') {
+        const authRes = await authenticateHttpActor(req);
+        if (!authRes.ok) {
+          res.writeHead(authRes.status, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, code: 'unauthorized', message: authRes.message }));
+          return;
+        }
+        const reply = controlPlane.dispatch({ op: 'observatory.snapshot', params: {} }, authRes.actor);
+        res.writeHead(reply.ok ? 200 : (reply.code === 'forbidden' ? 403 : 400), { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify(reply));
+        return;
+      }
+      if (controlPlane && reqPath === '/api/v1/rpc' && req.method === 'POST') {
+        const authRes = await authenticateHttpActor(req);
+        if (!authRes.ok) {
+          res.writeHead(authRes.status, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, code: 'unauthorized', message: authRes.message }));
+          return;
+        }
+        let body;
+        try { body = await readHttpJsonBody(req); }
+        catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, code: 'invalid-json', message: err.message }));
+          return;
+        }
+        const reply = controlPlane.dispatch(body, authRes.actor);
+        const status = reply.ok ? 200 : (reply.code === 'forbidden' ? 403 : (reply.code === 'not-found' ? 404 : (reply.code === 'conflict' ? 409 : 400)));
+        res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify(reply));
+        return;
+      }
+      if (controlPlane && reqPath === '/api/v1/events' && req.method === 'GET') {
+        const authRes = await authenticateHttpActor(req);
+        if (!authRes.ok) {
+          res.writeHead(authRes.status, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, code: 'unauthorized', message: authRes.message }));
+          return;
+        }
+        const authCheck = controlPlane.dispatch({ op: 'machines.list', params: { limit: 1 } }, authRes.actor);
+        if (!authCheck.ok) {
+          res.writeHead(403, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(authCheck));
+          return;
+        }
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache, no-store',
+          Connection: 'keep-alive',
+        });
+        res.write(`event: connected\ndata: ${JSON.stringify({ protocol: GATEWAY_CONTROL_PROTOCOL, timestamp: new Date().toISOString() })}\n\n`);
+        const unsub = controlPlane.subscribeEvents(ev => {
+          if (!res.writableEnded) res.write(`event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`);
+        });
+        req.on('close', unsub);
+        res.on('close', unsub);
+        return;
+      }
+      res.writeHead(404);
+      res.end('Not found');
+    })()).catch(err => {
+      if (!res.headersSent) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, code: 'internal-error', message: err?.message || 'Internal error' }));
+      } else if (!res.writableEnded) {
+        res.end();
+      }
+    });
   };
 
   const server = tls

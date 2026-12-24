@@ -1,0 +1,598 @@
+import { randomUUID } from 'node:crypto';
+import { assertValidName } from './protocol.mjs';
+
+export const HOST_STATUSES = new Set(['online', 'starting', 'draining', 'offline']);
+export const HARNESS_MODES = new Set(['ro-slot', 'resident-sidecar', 'checkout-free']);
+export const VENUE_SOURCE_KINDS = new Set(['static-dir', 'singleton-repo', 'worktree-root', 'container-template']);
+export const VENUE_KINDS = new Set(['static', 'dynamic']);
+export const VENUE_STATES = new Set(['available', 'assigned', 'claimed', 'proved-usable', 'draining']);
+export const ATTACHMENT_STATUSES = new Set(['pending', 'attached', 'detached', 'failed']);
+
+// Core tool names reserved by Copilot AHP hosts (visions/ahp-hosts-and-venues.md).
+export const RESERVED_CORE_TOOLS = new Set([
+  'bash', 'powershell', 'read_powershell', 'view', 'create',
+  'edit', 'apply_patch', 'grep', 'rg', 'glob',
+]);
+
+const PREFIX_RE = /^[a-z][a-z0-9_]{1,31}$/u;
+
+export function assertValidVenuePrefix(prefix, StateStoreError) {
+  if (typeof prefix !== 'string' || !PREFIX_RE.test(prefix)) {
+    throw new StateStoreError(
+      'invalid-input',
+      `Invalid venue prefix "${String(prefix)}"; expected 2..32 lowercase ASCII letters, digits, or underscores starting with a letter`,
+    );
+  }
+  if (RESERVED_CORE_TOOLS.has(prefix)) {
+    throw new StateStoreError(
+      'invalid-input',
+      `Venue prefix "${prefix}" collides with a reserved core Copilot tool name`,
+    );
+  }
+  return prefix;
+}
+
+/**
+ * Additive Control Plane & AHP Host/Venue collections inside `gateway-state` (schemaVersion 1):
+ * - `hosts`: containerized AHP Hosts (`computeId`, `harnessMode`, `stateVolume`, health)
+ * - `venueSources`: declared static dirs, singleton checkouts, worktree roots, container templates
+ * - `venues`: live static/dynamic Venue instances (`available -> assigned -> claimed -> proved-usable -> draining`)
+ * - `attachments`: explicit 1-to-N Host session <-> Venue links with prefix collision & idempotency protection
+ */
+export function createAhpControlOps({
+  getDoc,
+  assertOpen,
+  assertWritable,
+  commitMutation,
+  nowMs,
+  currentIso,
+  helpers,
+}) {
+  const {
+    StateStoreError,
+    deepMergePreservingUnknown,
+    assertValidId,
+    assertValidEnum,
+    assertBoundedJson,
+    parseTtlSec,
+    normalizeStringList,
+    isLeaseLive,
+    checkExpectedRevision,
+    applyPagination,
+  } = helpers;
+
+  function ensureCollection(name) {
+    const doc = getDoc();
+    if (!doc[name] || typeof doc[name] !== 'object' || Array.isArray(doc[name])) {
+      doc[name] = {};
+    }
+    return doc[name];
+  }
+
+  // --- AHP Hosts ---
+
+  function upsertHost({
+    hostId,
+    machineId,
+    computeId = null,
+    service = 'ahp-host',
+    role = 'provider',
+    status = 'online',
+    runtime = 'podman',
+    harnessMode = 'ro-slot',
+    stateVolume = null,
+    workspace = null,
+    capabilities = undefined,
+    owner = null,
+    metadata = undefined,
+    expectedRevision = undefined,
+  }) {
+    assertWritable();
+    assertValidId(hostId, 'hostId');
+    assertValidName(machineId, 'machineId');
+    assertValidName(service, 'service');
+    assertValidEnum(status, HOST_STATUSES, 'host status');
+    assertValidEnum(harnessMode, HARNESS_MODES, 'harnessMode');
+
+    const hosts = ensureCollection('hosts');
+    const existing = hosts[hostId] || null;
+    if (existing) checkExpectedRevision(existing, expectedRevision, `hosts/${hostId}`);
+    else if (expectedRevision !== undefined && expectedRevision !== 0) {
+      checkExpectedRevision(null, expectedRevision, `hosts/${hostId}`);
+    }
+
+    const nowIso = currentIso();
+    const patch = {
+      hostId,
+      machineId,
+      service,
+      role: String(role || 'provider'),
+      status,
+      runtime: String(runtime || 'podman'),
+      harnessMode,
+      ...(computeId !== null ? { computeId: String(computeId) } : {}),
+      ...(stateVolume !== null ? { stateVolume: String(stateVolume) } : {}),
+      ...(workspace !== null ? { workspace: String(workspace) } : {}),
+      ...(capabilities !== undefined ? { capabilities: normalizeStringList(capabilities) } : {}),
+      ...(owner !== null ? { owner: String(owner) } : {}),
+      ...(metadata !== undefined ? { metadata: assertBoundedJson(metadata, 'metadata') } : {}),
+      updatedAt: nowIso,
+      revision: (existing?.revision ?? 0) + 1,
+    };
+
+    const base = existing || {
+      hostId,
+      machineId,
+      computeId: computeId ? String(computeId) : hostId,
+      service,
+      role: String(role || 'provider'),
+      status,
+      runtime: String(runtime || 'podman'),
+      harnessMode,
+      stateVolume: stateVolume ? String(stateVolume) : null,
+      workspace: workspace ? String(workspace) : null,
+      capabilities: [],
+      owner: owner ? String(owner) : null,
+      metadata: {},
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      revision: 0,
+    };
+
+    hosts[hostId] = deepMergePreservingUnknown(base, patch);
+    commitMutation(() => {
+      if (existing) hosts[hostId] = existing;
+      else delete hosts[hostId];
+    });
+    return structuredClone(hosts[hostId]);
+  }
+
+  function getHost(hostId) {
+    assertOpen();
+    assertValidId(hostId, 'hostId');
+    const hosts = ensureCollection('hosts');
+    return hosts[hostId] ? structuredClone(hosts[hostId]) : null;
+  }
+
+  function listHosts(filter = {}) {
+    assertOpen();
+    const hosts = ensureCollection('hosts');
+    const out = [];
+    for (const h of Object.values(hosts)) {
+      if (filter.machineId && h.machineId !== filter.machineId) continue;
+      if (filter.status && h.status !== filter.status) continue;
+      if (filter.harnessMode && h.harnessMode !== filter.harnessMode) continue;
+      if (filter.owner && h.owner !== filter.owner) continue;
+      out.push(structuredClone(h));
+    }
+    out.sort((a, b) => a.hostId.localeCompare(b.hostId));
+    return applyPagination(out, filter);
+  }
+
+  // --- Venue Sources ---
+
+  function upsertVenueSource({
+    sourceId,
+    machineId,
+    kind = 'static-dir',
+    path = null,
+    repo = null,
+    template = null,
+    defaultPrefix = null,
+    platform = null,
+    capabilities = undefined,
+    policy = undefined,
+    owner = null,
+    metadata = undefined,
+    expectedRevision = undefined,
+  }) {
+    assertWritable();
+    assertValidId(sourceId, 'sourceId');
+    assertValidName(machineId, 'machineId');
+    assertValidEnum(kind, VENUE_SOURCE_KINDS, 'venue source kind');
+    if (defaultPrefix !== null && defaultPrefix !== undefined) {
+      assertValidVenuePrefix(defaultPrefix, StateStoreError);
+    }
+
+    const sources = ensureCollection('venueSources');
+    const existing = sources[sourceId] || null;
+    if (existing) checkExpectedRevision(existing, expectedRevision, `venueSources/${sourceId}`);
+    else if (expectedRevision !== undefined && expectedRevision !== 0) {
+      checkExpectedRevision(null, expectedRevision, `venueSources/${sourceId}`);
+    }
+
+    const nowIso = currentIso();
+    const patch = {
+      sourceId,
+      machineId,
+      kind,
+      ...(path !== null ? { path: String(path) } : {}),
+      ...(repo !== null ? { repo: String(repo) } : {}),
+      ...(template !== null ? { template: String(template) } : {}),
+      ...(defaultPrefix !== null ? { defaultPrefix } : {}),
+      ...(platform !== null ? { platform: String(platform) } : {}),
+      ...(capabilities !== undefined ? { capabilities: normalizeStringList(capabilities) } : {}),
+      ...(policy !== undefined ? { policy: assertBoundedJson(policy, 'policy') } : {}),
+      ...(owner !== null ? { owner: String(owner) } : {}),
+      ...(metadata !== undefined ? { metadata: assertBoundedJson(metadata, 'metadata') } : {}),
+      updatedAt: nowIso,
+      revision: (existing?.revision ?? 0) + 1,
+    };
+
+    const base = existing || {
+      sourceId,
+      machineId,
+      kind,
+      path: path ? String(path) : null,
+      repo: repo ? String(repo) : null,
+      template: template ? String(template) : null,
+      defaultPrefix: defaultPrefix || null,
+      platform: platform ? String(platform) : null,
+      capabilities: [],
+      policy: {},
+      owner: owner ? String(owner) : null,
+      metadata: {},
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      revision: 0,
+    };
+
+    sources[sourceId] = deepMergePreservingUnknown(base, patch);
+    commitMutation(() => {
+      if (existing) sources[sourceId] = existing;
+      else delete sources[sourceId];
+    });
+    return structuredClone(sources[sourceId]);
+  }
+
+  function getVenueSource(sourceId) {
+    assertOpen();
+    assertValidId(sourceId, 'sourceId');
+    const sources = ensureCollection('venueSources');
+    return sources[sourceId] ? structuredClone(sources[sourceId]) : null;
+  }
+
+  function listVenueSources(filter = {}) {
+    assertOpen();
+    const sources = ensureCollection('venueSources');
+    const out = [];
+    for (const s of Object.values(sources)) {
+      if (filter.machineId && s.machineId !== filter.machineId) continue;
+      if (filter.kind && s.kind !== filter.kind) continue;
+      if (filter.repo && s.repo !== filter.repo) continue;
+      if (filter.owner && s.owner !== filter.owner) continue;
+      out.push(structuredClone(s));
+    }
+    out.sort((a, b) => a.sourceId.localeCompare(b.sourceId));
+    return applyPagination(out, filter);
+  }
+
+  // --- Venues ---
+
+  function upsertVenue({
+    venueId,
+    sourceId = null,
+    machineId,
+    kind = 'static',
+    prefix,
+    platform = 'linux',
+    workspace = null,
+    tools = undefined,
+    state = 'available',
+    venueModelRequests = 0,
+    owner = null,
+    metadata = undefined,
+    expectedRevision = undefined,
+  }) {
+    assertWritable();
+    assertValidId(venueId, 'venueId');
+    assertValidName(machineId, 'machineId');
+    assertValidEnum(kind, VENUE_KINDS, 'venue kind');
+    assertValidEnum(state, VENUE_STATES, 'venue state');
+    assertValidVenuePrefix(prefix, StateStoreError);
+    if (sourceId !== null && sourceId !== undefined) assertValidId(sourceId, 'sourceId');
+    if (!Number.isInteger(venueModelRequests) || venueModelRequests !== 0) {
+      throw new StateStoreError('policy-violation', 'Venue runtime must maintain zero model inference (venueModelRequests === 0)');
+    }
+
+    const venues = ensureCollection('venues');
+    const existing = venues[venueId] || null;
+    if (existing) checkExpectedRevision(existing, expectedRevision, `venues/${venueId}`);
+    else if (expectedRevision !== undefined && expectedRevision !== 0) {
+      checkExpectedRevision(null, expectedRevision, `venues/${venueId}`);
+    }
+
+    const nowIso = currentIso();
+    const patch = {
+      venueId,
+      machineId,
+      kind,
+      prefix,
+      platform: String(platform || 'linux'),
+      state,
+      venueModelRequests: 0,
+      ...(sourceId !== null ? { sourceId } : {}),
+      ...(workspace !== null ? { workspace: String(workspace) } : {}),
+      ...(tools !== undefined ? { tools: normalizeStringList(tools) } : {}),
+      ...(owner !== null ? { owner: String(owner) } : {}),
+      ...(metadata !== undefined ? { metadata: assertBoundedJson(metadata, 'metadata') } : {}),
+      updatedAt: nowIso,
+      revision: (existing?.revision ?? 0) + 1,
+    };
+
+    const base = existing || {
+      venueId,
+      sourceId: sourceId || null,
+      machineId,
+      kind,
+      prefix,
+      platform: String(platform || 'linux'),
+      workspace: workspace ? String(workspace) : null,
+      tools: [],
+      state,
+      venueModelRequests: 0,
+      lease: null,
+      owner: owner ? String(owner) : null,
+      metadata: {},
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      revision: 0,
+    };
+
+    venues[venueId] = deepMergePreservingUnknown(base, patch);
+    commitMutation(() => {
+      if (existing) venues[venueId] = existing;
+      else delete venues[venueId];
+    });
+    return structuredClone(venues[venueId]);
+  }
+
+  function transitionVenueState(venueId, {
+    state,
+    leaseOwner = null,
+    sessionId = null,
+    ttlSec = undefined,
+    expectedRevision = undefined,
+  }) {
+    assertWritable();
+    assertValidId(venueId, 'venueId');
+    assertValidEnum(state, VENUE_STATES, 'venue state');
+    const venues = ensureCollection('venues');
+    const existing = venues[venueId];
+    if (!existing) throw new StateStoreError('not-found', `Venue not found: ${venueId}`);
+    checkExpectedRevision(existing, expectedRevision, `venues/${venueId}`);
+
+    const now = nowMs();
+    const nowIso = currentIso();
+    let nextLease = existing.lease || null;
+    if (state === 'available') {
+      nextLease = null;
+    } else if (leaseOwner || sessionId) {
+      const ttl = parseTtlSec(ttlSec, 1800);
+      nextLease = {
+        leaseId: existing.lease?.leaseId || `vlease-${randomUUID().slice(0, 12)}`,
+        owner: leaseOwner ? String(leaseOwner) : (existing.lease?.owner || existing.owner || null),
+        sessionId: sessionId ? assertValidId(sessionId, 'sessionId') : (existing.lease?.sessionId || null),
+        acquiredAt: existing.lease?.acquiredAt || nowIso,
+        expiresAt: new Date(now + ttl * 1000).toISOString(),
+      };
+    }
+
+    venues[venueId] = deepMergePreservingUnknown(existing, {
+      state,
+      lease: nextLease,
+      updatedAt: nowIso,
+      revision: existing.revision + 1,
+    });
+    commitMutation(() => { venues[venueId] = existing; });
+    return structuredClone(venues[venueId]);
+  }
+
+  function getVenue(venueId) {
+    assertOpen();
+    assertValidId(venueId, 'venueId');
+    const venues = ensureCollection('venues');
+    return venues[venueId] ? structuredClone(venues[venueId]) : null;
+  }
+
+  function listVenues(filter = {}) {
+    assertOpen();
+    const venues = ensureCollection('venues');
+    const now = nowMs();
+    const out = [];
+    for (const v of Object.values(venues)) {
+      if (filter.machineId && v.machineId !== filter.machineId) continue;
+      if (filter.sourceId && v.sourceId !== filter.sourceId) continue;
+      if (filter.kind && v.kind !== filter.kind) continue;
+      if (filter.state && v.state !== filter.state) continue;
+      if (filter.owner && v.owner !== filter.owner) continue;
+      const copy = structuredClone(v);
+      copy.leaseActive = isLeaseLive(copy.lease, now);
+      out.push(copy);
+    }
+    out.sort((a, b) => a.venueId.localeCompare(b.venueId));
+    return applyPagination(out, filter);
+  }
+
+  // --- 1-to-N Session <-> Venue Attachments (with prefix-collision & idempotency checks) ---
+
+  function attachVenue({
+    sessionId,
+    venueId,
+    hostId = null,
+    prefix = null,
+    idempotencyKey = null,
+    owner = null,
+    ttlSec = 1800,
+    metadata = undefined,
+  }) {
+    assertWritable();
+    assertValidId(sessionId, 'sessionId');
+    assertValidId(venueId, 'venueId');
+
+    const doc = getDoc();
+    const session = doc.sessions[sessionId];
+    if (!session) throw new StateStoreError('not-found', `Session not found: ${sessionId}`);
+    const venues = ensureCollection('venues');
+    const venue = venues[venueId];
+    if (!venue) throw new StateStoreError('not-found', `Venue not found: ${venueId}`);
+    if (venue.state === 'draining') {
+      throw new StateStoreError('conflict', `Venue "${venueId}" is draining and cannot be attached`);
+    }
+
+    const attachments = ensureCollection('attachments');
+    if (idempotencyKey) {
+      const existingByKey = Object.values(attachments).find(a => a.idempotencyKey === idempotencyKey);
+      if (existingByKey) return structuredClone(existingByKey);
+    }
+
+    const effectivePrefix = assertValidVenuePrefix(prefix || venue.prefix, StateStoreError);
+    // Reject prefix collision with any other active attachment on this session.
+    for (const att of Object.values(attachments)) {
+      if (att.sessionId !== sessionId || att.status === 'detached' || att.status === 'failed') continue;
+      if (att.venueId === venueId) {
+        return structuredClone(att);
+      }
+      if (att.prefix === effectivePrefix) {
+        throw new StateStoreError(
+          'conflict',
+          `Prefix "${effectivePrefix}" is already attached to session "${sessionId}" by venue "${att.venueId}"`,
+        );
+      }
+    }
+
+    // Enforce exclusive lease if another live session currently holds this venue.
+    const now = nowMs();
+    if (isLeaseLive(venue.lease, now) && venue.lease.sessionId && venue.lease.sessionId !== sessionId) {
+      throw new StateStoreError(
+        'conflict',
+        `Venue "${venueId}" holds an active lease for session "${venue.lease.sessionId}"`,
+      );
+    }
+
+    const nowIso = currentIso();
+    const attachmentId = `att-${randomUUID().slice(0, 12)}`;
+    const resolvedHostId = hostId || session.metadata?.hostId || session.machineId;
+    const ttl = parseTtlSec(ttlSec, 1800);
+
+    const record = {
+      attachmentId,
+      sessionId,
+      hostId: String(resolvedHostId),
+      venueId,
+      prefix: effectivePrefix,
+      status: 'attached',
+      idempotencyKey: idempotencyKey ? String(idempotencyKey) : null,
+      owner: owner ? String(owner) : (session.owner || null),
+      metadata: assertBoundedJson(metadata, 'metadata'),
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      revision: 1,
+    };
+
+    const prevVenue = venue;
+    attachments[attachmentId] = record;
+    venues[venueId] = deepMergePreservingUnknown(venue, {
+      state: 'assigned',
+      lease: {
+        leaseId: venue.lease?.leaseId || `vlease-${randomUUID().slice(0, 12)}`,
+        owner: record.owner,
+        sessionId,
+        acquiredAt: nowIso,
+        expiresAt: new Date(now + ttl * 1000).toISOString(),
+      },
+      updatedAt: nowIso,
+      revision: venue.revision + 1,
+    });
+
+    commitMutation(() => {
+      delete attachments[attachmentId];
+      venues[venueId] = prevVenue;
+    });
+    return structuredClone(record);
+  }
+
+  function detachVenue({ attachmentId = null, sessionId = null, venueId = null, reason = null }) {
+    assertWritable();
+    const attachments = ensureCollection('attachments');
+    let target = null;
+    if (attachmentId) {
+      assertValidId(attachmentId, 'attachmentId');
+      target = attachments[attachmentId] || null;
+    } else if (sessionId && venueId) {
+      assertValidId(sessionId, 'sessionId');
+      assertValidId(venueId, 'venueId');
+      target = Object.values(attachments).find(
+        a => a.sessionId === sessionId && a.venueId === venueId && a.status !== 'detached',
+      ) || null;
+    } else {
+      throw new StateStoreError('invalid-input', 'detachVenue requires attachmentId or (sessionId, venueId)');
+    }
+    if (!target) throw new StateStoreError('not-found', 'Venue attachment not found');
+
+    const nowIso = currentIso();
+    const prevAtt = target;
+    const venues = ensureCollection('venues');
+    const prevVenue = venues[target.venueId] || null;
+
+    attachments[target.attachmentId] = deepMergePreservingUnknown(target, {
+      status: 'detached',
+      detachedAt: nowIso,
+      detachReason: reason ? String(reason) : null,
+      updatedAt: nowIso,
+      revision: target.revision + 1,
+    });
+
+    // Release venue lease if no other active attachments reference it.
+    if (prevVenue) {
+      const stillUsed = Object.values(attachments).some(
+        a => a.attachmentId !== target.attachmentId && a.venueId === target.venueId && a.status === 'attached',
+      );
+      if (!stillUsed) {
+        venues[target.venueId] = deepMergePreservingUnknown(prevVenue, {
+          state: prevVenue.state === 'draining' ? 'draining' : 'available',
+          lease: null,
+          updatedAt: nowIso,
+          revision: prevVenue.revision + 1,
+        });
+      }
+    }
+
+    commitMutation(() => {
+      attachments[target.attachmentId] = prevAtt;
+      if (prevVenue) venues[target.venueId] = prevVenue;
+    });
+    return structuredClone(attachments[target.attachmentId]);
+  }
+
+  function listAttachments(filter = {}) {
+    assertOpen();
+    const attachments = ensureCollection('attachments');
+    const out = [];
+    for (const a of Object.values(attachments)) {
+      if (filter.sessionId && a.sessionId !== filter.sessionId) continue;
+      if (filter.hostId && a.hostId !== filter.hostId) continue;
+      if (filter.venueId && a.venueId !== filter.venueId) continue;
+      if (filter.status && a.status !== filter.status) continue;
+      out.push(structuredClone(a));
+    }
+    out.sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
+    return applyPagination(out, filter);
+  }
+
+  return {
+    upsertHost,
+    getHost,
+    listHosts,
+    upsertVenueSource,
+    getVenueSource,
+    listVenueSources,
+    upsertVenue,
+    transitionVenueState,
+    getVenue,
+    listVenues,
+    attachVenue,
+    detachVenue,
+    listAttachments,
+  };
+}
