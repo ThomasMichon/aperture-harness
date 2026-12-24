@@ -16,6 +16,29 @@ function makeTempDir(prefix) {
   return mkdtempSync(join(tmpdir(), prefix));
 }
 
+function makeJsonRpcProviderHandler(responder) {
+  return async function onStream(gwStream) {
+    let buf = '';
+    gwStream.onData(chunk => {
+      buf += (Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)).toString('utf8');
+      let nl;
+      while ((nl = buf.indexOf('\n')) !== -1) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        try {
+          const req = JSON.parse(line);
+          const reply = responder(req);
+          gwStream.write(Buffer.from(`${JSON.stringify(reply)}\n`, 'utf8'));
+        } catch (err) {
+          gwStream.write(Buffer.from(`${JSON.stringify({ ok: false, message: err.message })}\n`, 'utf8'));
+        }
+      }
+    });
+    return { ok: true };
+  };
+}
+
 async function startFixtureHub(tmp) {
   const tokens = {
     'tok-op': { principal: 'operator@example.com', roles: ['admin'] },
@@ -61,21 +84,29 @@ test('Service-API-First gateway-control/1: Observatory, authorization, zero-infe
       role: 'provider',
       generation: 2,
       capabilities: ['ahp/1.0'],
-      async onStream() { return { ok: true }; },
+      onStream: makeJsonRpcProviderHandler(req => {
+        if (req.op === 'ping') return { ok: true, ahpVersion: '1.0.0' };
+        if (req.op === 'session.create') return { ok: true, sessionId: req.sessionId || 'host-sess-obs', sessionUri: `ahp-session:/${req.sessionId || 'host-sess-obs'}` };
+        return { ok: false, message: `Unsupported op: ${req.op}` };
+      }),
     });
     await venueConn.registerProvider({
       service: 'venue',
       role: 'provider',
       generation: 1,
       capabilities: ['tools-only'],
-      async onStream() { return { ok: true }; },
+      onStream: makeJsonRpcProviderHandler(req => {
+        if (req.op === 'status') return { ok: true, venueModelRequests: 0, tools: ['linux_wt_view'] };
+        if (req.op === 'venue.attach' || req.op === 'venue.detach') return { ok: true };
+        return { ok: false, message: `Unsupported op: ${req.op}` };
+      }),
     });
     await opConn.registerProvider({
       service: 'vault',
       role: 'user',
       generation: 1,
       capabilities: ['token'],
-      async onStream() { return { ok: true }; },
+      onStream: makeJsonRpcProviderHandler(req => (req.op === 'status' ? { ok: true, standby: false } : { ok: false })),
     });
 
     const stateClient = createGatewayStateClient({ connector: venueConn });
@@ -194,12 +225,20 @@ test('Service-API-First gateway-control/1: atomic idempotent session instantiati
 
   try {
     await Promise.all([hostConn.start(), opConn.start()]);
+    let hostSeq = 0;
     await hostConn.registerProvider({
       service: 'ahp-host',
       role: 'provider',
       generation: 1,
       capabilities: ['ahp/1.0'],
-      async onStream() { return { ok: true }; },
+      onStream: makeJsonRpcProviderHandler(req => {
+        if (req.op === 'session.create') {
+          hostSeq += 1;
+          const sid = req.sessionId || `host-ack-sess-${hostSeq}`;
+          return { ok: true, sessionId: sid, sessionUri: `ahp-session:/${sid}` };
+        }
+        return { ok: true };
+      }),
     });
 
     const ctrl = createGatewayControlClient({ connector: opConn });

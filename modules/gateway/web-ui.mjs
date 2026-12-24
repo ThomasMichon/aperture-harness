@@ -31,6 +31,41 @@ function safeTokenEqual(provided, expected) {
   return timingSafeEqual(a, b);
 }
 
+// Helper that injects the negotiated Sec-WebSocket-Protocol into the upstream 101 response
+// so browser subprotocol authentication succeeds while keeping secrets out of the Host handshake.
+export function createWs101SubprotocolInjector(selectedProtocol, onChunk) {
+  if (!selectedProtocol) return onChunk;
+  let injected = false;
+  let headerBuf = Buffer.alloc(0);
+  return chunk => {
+    if (injected) {
+      onChunk(chunk);
+      return;
+    }
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    headerBuf = headerBuf.length ? Buffer.concat([headerBuf, buf]) : buf;
+    const sep = headerBuf.indexOf('\r\n\r\n');
+    if (sep === -1) {
+      if (headerBuf.length > 16384) {
+        injected = true;
+        onChunk(headerBuf);
+        headerBuf = Buffer.alloc(0);
+      }
+      return;
+    }
+    injected = true;
+    const headText = headerBuf.subarray(0, sep).toString('utf8');
+    const tail = headerBuf.subarray(sep + 4);
+    headerBuf = Buffer.alloc(0);
+    const hasProto = /\r\nsec-websocket-protocol:/iu.test(headText);
+    const rewritten = (/^HTTP\/1\.1 101\b/u.test(headText) && !hasProto)
+      ? `${headText}\r\nSec-WebSocket-Protocol: ${selectedProtocol}\r\n\r\n`
+      : `${headText}\r\n\r\n`;
+    onChunk(Buffer.from(rewritten, 'utf8'));
+    if (tail.length) onChunk(tail);
+  };
+}
+
 /**
  * Self-contained Gateway-served Web Observatory & Control Plane UI.
  * - Zero external build step or host-side npm tree.
@@ -390,12 +425,16 @@ export async function startLocalUiProxy({
         pair.close();
         return;
       }
+      const forwardUpstreamToClient = createWs101SubprotocolInjector(
+        protoTokenMatch || null,
+        chunk => { if (!socket.destroyed) socket.write(chunk); },
+      );
       const upgradeLine = `GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: ${req.headers['sec-websocket-version'] || '13'}\r\nSec-WebSocket-Key: ${req.headers['sec-websocket-key'] || ''}\r\n\r\n`;
       if (connector) {
         const { stream } = await connector.openStream({ service: host.service, role: host.role, machineId: host.machineId });
         if (cleaned || socket.destroyed) { stream.end(0, 'client-closed-early'); return; }
         upstreamCleanup = () => stream.end(0, 'proxy-closed');
-        stream.onData(chunk => { if (!socket.destroyed) socket.write(chunk); });
+        stream.onData(forwardUpstreamToClient);
         stream.onClose(() => pair.close());
         socket.on('data', chunk => { try { stream.write(chunk); } catch { pair.close(); } });
         stream.write(Buffer.from(upgradeLine, 'utf8'));
@@ -410,11 +449,11 @@ export async function startLocalUiProxy({
         upstreamCleanup = () => { if (!gwSock.destroyed) gwSock.destroy(); };
         gwSock.on('error', () => pair.close());
         gwSock.on('close', () => pair.close());
-        if (initialData?.length) socket.write(initialData);
+        gwSock.on('data', forwardUpstreamToClient);
+        socket.on('data', chunk => { if (!gwSock.destroyed) gwSock.write(chunk); });
+        if (initialData?.length) forwardUpstreamToClient(initialData);
         gwSock.write(Buffer.from(upgradeLine, 'utf8'));
         if (head?.length) gwSock.write(head);
-        socket.pipe(gwSock);
-        gwSock.pipe(socket);
       }
     } catch {
       if (!socket.destroyed) { try { socket.write('HTTP/1.1 502 Bad Gateway\r\n\r\n'); } catch {} }

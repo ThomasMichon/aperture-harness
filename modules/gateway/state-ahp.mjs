@@ -278,7 +278,7 @@ export function createAhpControlOps({
     platform = 'linux',
     workspace = null,
     tools = undefined,
-    state = 'available',
+    state = undefined,
     venueModelRequests = 0,
     owner = null,
     metadata = undefined,
@@ -288,7 +288,6 @@ export function createAhpControlOps({
     assertValidId(venueId, 'venueId');
     assertValidName(machineId, 'machineId');
     assertValidEnum(kind, VENUE_KINDS, 'venue kind');
-    assertValidEnum(state, VENUE_STATES, 'venue state');
     assertValidVenuePrefix(prefix, StateStoreError);
     if (sourceId !== null && sourceId !== undefined) assertValidId(sourceId, 'sourceId');
     if (!Number.isInteger(venueModelRequests) || venueModelRequests !== 0) {
@@ -302,6 +301,15 @@ export function createAhpControlOps({
       checkExpectedRevision(null, expectedRevision, `venues/${venueId}`);
     }
 
+    const effectiveState = state !== undefined ? state : (existing?.state || 'available');
+    assertValidEnum(effectiveState, VENUE_STATES, 'venue state');
+    if (existing && state === 'available' && hasLiveActiveAttachments(venueId, nowMs())) {
+      throw new StateStoreError(
+        'conflict',
+        `Venue "${venueId}" has active attachment(s); detach before transitioning to "available"`,
+      );
+    }
+
     const nowIso = currentIso();
     const patch = {
       venueId,
@@ -309,7 +317,7 @@ export function createAhpControlOps({
       kind,
       prefix,
       platform: String(platform || 'linux'),
-      state,
+      state: effectiveState,
       venueModelRequests: 0,
       ...(sourceId !== null ? { sourceId } : {}),
       ...(workspace !== null ? { workspace: String(workspace) } : {}),
@@ -329,7 +337,7 @@ export function createAhpControlOps({
       platform: String(platform || 'linux'),
       workspace: workspace ? String(workspace) : null,
       tools: [],
-      state,
+      state: effectiveState,
       venueModelRequests: 0,
       lease: null,
       owner: owner ? String(owner) : null,
@@ -536,11 +544,16 @@ export function createAhpControlOps({
             `Idempotency key "${keyStr}" was already used for a different attachment (${existingByKey.sessionId}/${existingByKey.venueId}/${existingByKey.prefix})`,
           );
         }
-        // Only return cached active attachment if its lease is still live and owned by this session!
+        // Delayed retry after a completed detach must return the detached record unchanged
+        // rather than reclaiming an already-released Venue!
+        if (existingByKey.status === 'detached') {
+          return structuredClone(existingByKey);
+        }
+        // If confirming a pending attachment (`runtimeConfirmed: true`), let it fall through to transition!
         if (
-          (existingByKey.status === 'pending' || existingByKey.status === 'attached')
-          && liveLease
+          liveLease
           && venue.lease?.sessionId === sessionId
+          && (existingByKey.status === 'attached' || (existingByKey.status === 'pending' && !runtimeConfirmed))
         ) {
           return structuredClone(existingByKey);
         }

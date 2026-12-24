@@ -14,7 +14,7 @@ import {
   GATEWAY_STATE_PROTOCOL, GATEWAY_STATE_SERVICE, createGatewayStateStreamSession, isAdminActor,
 } from './state-service.mjs';
 import { createGatewayStateStore } from './state-store.mjs';
-import { renderObservatoryHtml } from './web-ui.mjs';
+import { createWs101SubprotocolInjector, renderObservatoryHtml } from './web-ui.mjs';
 
 // Aperture Gateway Tunnel Hub (container-ready, zero external dependencies).
 // Providers—including authoritative services co-located on the Gateway host—dial in and
@@ -797,26 +797,35 @@ export function createGatewayHub({
     const authHeader = String(req.headers.authorization || '');
     const m = authHeader.match(/^Bearer\s+(.+)$/iu);
     if (!m) return { ok: false, status: 401, message: 'Missing Authorization: Bearer token' };
-    try {
-      const verdict = await verifyAuth({
-        auth: { scheme: 'bearer', token: m[1].trim() },
-        machineId: hubMachineId,
-        instanceId: 'http-api',
-      });
-      if (!verdict || !verdict.ok) {
-        return { ok: false, status: 401, message: verdict?.reason || 'Authentication rejected' };
-      }
-      return {
-        ok: true,
-        actor: {
-          principal: verdict.principal,
-          roles: Array.isArray(verdict.roles) ? verdict.roles : [],
+    const token = m[1].trim();
+    // Try both JWT (`scheme: 'jwt'` for JWT/Authelia verifiers) and static bearer (`scheme: 'bearer'`)
+    // so HTTP/SSE/WS endpoints support every verifier configuration identically to Gateway streams!
+    const looksJwt = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/u.test(token);
+    const schemes = looksJwt ? ['jwt', 'bearer'] : ['bearer', 'jwt'];
+    let lastReason = 'Authentication rejected';
+    for (const scheme of schemes) {
+      try {
+        const verdict = await verifyAuth({
+          auth: { scheme, token },
           machineId: hubMachineId,
-        },
-      };
-    } catch (err) {
-      return { ok: false, status: 401, message: err?.message || 'Auth verification failed' };
+          instanceId: 'http-api',
+        });
+        if (verdict && verdict.ok) {
+          return {
+            ok: true,
+            actor: {
+              principal: verdict.principal,
+              roles: Array.isArray(verdict.roles) ? verdict.roles : [],
+              machineId: hubMachineId,
+            },
+          };
+        }
+        if (verdict?.reason) lastReason = verdict.reason;
+      } catch (err) {
+        lastReason = err?.message || lastReason;
+      }
     }
+    return { ok: false, status: 401, message: lastReason };
   }
 
   function readHttpJsonBody(req, maxBytes = 256 * 1024) {
@@ -1008,7 +1017,11 @@ export function createGatewayHub({
           return;
         }
         streamCleanup = () => opened.stream.end(0, 'hub-proxy-closed');
-        opened.stream.onData(chunk => { if (!socket.destroyed) socket.write(chunk); });
+        const forwardToClient = createWs101SubprotocolInjector(
+          bearerProto || null,
+          chunk => { if (!socket.destroyed) socket.write(chunk); },
+        );
+        opened.stream.onData(forwardToClient);
         opened.stream.onClose(() => entry.close());
         socket.on('data', chunk => { try { opened.stream.write(chunk); } catch { entry.close(); } });
         const upgradeReq = `GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: ${req.headers['sec-websocket-version'] || '13'}\r\nSec-WebSocket-Key: ${wsKey}\r\n\r\n`;

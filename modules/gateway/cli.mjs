@@ -1044,25 +1044,29 @@ export async function main(argv) {
       copilotCommand: `copilot ${copilotArgs.join(' ')}`,
     }));
     if (flags['launch-copilot']) {
-      // Spawn asynchronously so the event loop stays free to serve relaySrv WebSocket upgrades!
-      const exitCode = await new Promise((resolveExit, rejectExit) => {
-        const child = spawn('copilot', copilotArgs, { stdio: 'inherit' });
-        const onSig = () => { try { child.kill('SIGTERM'); } catch {} };
-        process.once('SIGINT', onSig);
-        process.once('SIGTERM', onSig);
-        child.once('error', err => {
-          process.removeListener('SIGINT', onSig);
-          process.removeListener('SIGTERM', onSig);
-          rejectExit(err);
+      // Spawn asynchronously so the event loop stays free to serve relaySrv WebSocket upgrades,
+      // and always close the relay in `finally` even if spawning fails (e.g. copilot not installed)!
+      try {
+        const exitCode = await new Promise((resolveExit, rejectExit) => {
+          const child = spawn('copilot', copilotArgs, { stdio: 'inherit' });
+          const onSig = () => { try { child.kill('SIGTERM'); } catch {} };
+          process.once('SIGINT', onSig);
+          process.once('SIGTERM', onSig);
+          child.once('error', err => {
+            process.removeListener('SIGINT', onSig);
+            process.removeListener('SIGTERM', onSig);
+            rejectExit(err);
+          });
+          child.once('exit', code => {
+            process.removeListener('SIGINT', onSig);
+            process.removeListener('SIGTERM', onSig);
+            resolveExit(code ?? 0);
+          });
         });
-        child.once('exit', code => {
-          process.removeListener('SIGINT', onSig);
-          process.removeListener('SIGTERM', onSig);
-          resolveExit(code ?? 0);
-        });
-      });
-      await closeAllRelays();
-      process.exitCode = exitCode;
+        process.exitCode = exitCode;
+      } finally {
+        await closeAllRelays();
+      }
       return;
     }
     await new Promise(resolveExit => {
