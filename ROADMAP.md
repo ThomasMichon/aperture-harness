@@ -40,6 +40,7 @@ No fifth host daemon, no host-side agent orchestrator, and no host-side Python v
 
 ## Next Build-Out Phases
 
-### Phase 5 — Lean Judgment Skills & Cross-Harness Consumption *(Active Next)*
-- **Lean judgment skills:** Zero-daemon markdown skills invoking tested Aperture commands (`gantry`, `gateway`, `vault`, `bridge`, `chamber`, `search`, `chronicle`) directly, keeping deterministic logic strictly in code.
-- **Consuming-harness adoption:** Wire organization-specific overlays (identity brokers, cloud compute drivers, connective-tissue MCP bridges, and curated discovery skills) into consuming harnesses without leaking org assumptions into `aperture-harness`.
+### Phase 5 — Copilot SDK AHP Hosts, Static/Dynamic Venues & Gateway Relay *(Active Next)*
+- **AHP Host & Venue vision (`visions/ahp-hosts-and-venues.md`):** Standardize on `@microsoft/copilot-sdk` + `@microsoft/agent-host-protocol` (retiring generic ACP wrappers) with containerized AHP Hosts, tools-only SDK Venues projecting collision-free prefixed toolsets over Gateway, and chat-only Windows (Copilot CLI / App / VS Code).
+- **Master Venue Registry & Host Control Tools:** Track static (`~/`, singleton checkouts) and dynamic (containerized worktree + sidecar) venues in `gateway-state` (`available` → `assigned` → `claimed` → `proved-usable` → `draining`), expose `venue_*` tools on Hosts, and relay user-authorized Copilot & venue credentials via Aperture Vault.
+- **Lean judgment skills & consuming-harness adoption:** Zero-daemon markdown skills invoking tested Aperture commands (`gantry`, `gateway`, `vault`, `bridge`, `chamber`, `search`, `chronicle`) directly, plus organization-specific overlays in consuming harnesses without leaking org assumptions into `aperture-harness`.
