@@ -317,71 +317,87 @@ export async function startLocalUiProxy({
     return originHeader === `http://127.0.0.1:${boundPort}` || originHeader === `http://localhost:${boundPort}`;
   }
 
-  const server = createHttpServer(async (req, res) => {
-    const reqUrl = new URL(req.url || '/', `http://127.0.0.1:${boundPort}`);
-    if (!isValidHostHeader(req.headers.host)) {
-      res.writeHead(403, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: false, code: 'forbidden-host', message: 'Rejected invalid Host header' }));
-      return;
-    }
-
-    // Serve the static UI shell at `/` or `/ui` (contains zero privileged data until token-authorized API fetch).
-    if (req.method === 'GET' && (reqUrl.pathname === '/' || reqUrl.pathname === '/ui' || reqUrl.pathname === '/ui/')) {
-      res.writeHead(200, {
-        'Content-Type': 'text/html; charset=utf-8',
-        'Cache-Control': 'no-store',
-        'X-Frame-Options': 'DENY',
-        'Content-Security-Policy': "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self' ws:;",
-      });
-      res.end(html);
-      return;
-    }
-
-    if (reqUrl.pathname === '/api/v1/rpc' && req.method === 'POST') {
-      if (!isValidOriginHeader(req.headers.origin)) {
-        res.writeHead(403, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: false, code: 'forbidden-origin', message: 'Rejected cross-origin request' }));
-        return;
-      }
-      if (req.headers['x-aperture-csrf'] !== '1') {
-        res.writeHead(403, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: false, code: 'csrf-required', message: 'Missing X-Aperture-CSRF header' }));
-        return;
-      }
-      if (!safeTokenEqual(req.headers['x-aperture-launch-token'], launchToken)) {
-        res.writeHead(401, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: false, code: 'unauthorized', message: 'Invalid or missing per-launch token' }));
-        return;
-      }
-      let body;
+  const server = createHttpServer((req, res) => {
+    Promise.resolve((async () => {
+      let reqUrl;
       try {
-        body = JSON.parse(await readRequestBody(req));
-      } catch (err) {
+        reqUrl = new URL(req.url || '/', `http://127.0.0.1:${boundPort}`);
+      } catch {
         res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: false, code: 'invalid-json', message: err.message }));
+        res.end(JSON.stringify({ ok: false, code: 'bad-request', message: 'Malformed request URL' }));
         return;
       }
-      try {
-        const result = await controlClient.call(body.op, body.params || {});
-        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-        res.end(JSON.stringify({ ok: true, op: body.op, result }));
-      } catch (err) {
-        const status = err.code === 'forbidden' ? 403 : (err.code === 'not-found' ? 404 : (err.code === 'conflict' ? 409 : 400));
-        res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-        res.end(JSON.stringify({ ok: false, code: err.code || 'rpc-error', message: err.message }));
+      if (!isValidHostHeader(req.headers.host)) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, code: 'forbidden-host', message: 'Rejected invalid Host header' }));
+        return;
       }
-      return;
-    }
 
-    res.writeHead(404, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ ok: false, code: 'not-found', message: 'Not found' }));
+      // Serve the static UI shell at `/` or `/ui` (contains zero privileged data until token-authorized API fetch).
+      if (req.method === 'GET' && (reqUrl.pathname === '/' || reqUrl.pathname === '/ui' || reqUrl.pathname === '/ui/')) {
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'X-Frame-Options': 'DENY',
+          'Content-Security-Policy': "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self' ws:;",
+        });
+        res.end(html);
+        return;
+      }
+
+      if (reqUrl.pathname === '/api/v1/rpc' && req.method === 'POST') {
+        if (!isValidOriginHeader(req.headers.origin)) {
+          res.writeHead(403, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, code: 'forbidden-origin', message: 'Rejected cross-origin request' }));
+          return;
+        }
+        if (req.headers['x-aperture-csrf'] !== '1') {
+          res.writeHead(403, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, code: 'csrf-required', message: 'Missing X-Aperture-CSRF header' }));
+          return;
+        }
+        if (!safeTokenEqual(req.headers['x-aperture-launch-token'], launchToken)) {
+          res.writeHead(401, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, code: 'unauthorized', message: 'Invalid or missing per-launch token' }));
+          return;
+        }
+        let body;
+        try {
+          body = JSON.parse(await readRequestBody(req));
+        } catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, code: 'invalid-json', message: err.message }));
+          return;
+        }
+        try {
+          const result = await controlClient.call(body.op, body.params || {});
+          res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: true, op: body.op, result }));
+        } catch (err) {
+          const status = err.code === 'forbidden' ? 403 : (err.code === 'not-found' ? 404 : (err.code === 'conflict' ? 409 : 400));
+          res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: err.code || 'rpc-error', message: err.message }));
+        }
+        return;
+      }
+
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, code: 'not-found', message: 'Not found' }));
+    })()).catch(err => {
+      if (!res.headersSent) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, code: 'bad-request', message: err?.message || 'Bad request' }));
+      } else if (!res.writableEnded) {
+        res.end();
+      }
+    });
   });
 
   // Track active upgraded WebSocket pairs so proxy.close() tears down every downstream & upstream socket cleanly.
   const activeWsPairs = new Set();
 
   // WebSocket proxy for off-the-shelf AHP chat UX: `/api/v1/hosts/:hostId/ahp`
-  server.on('upgrade', async (req, socket, head) => {
+  server.on('upgrade', (req, socket, head) => {
     // Register error handler BEFORE first await so early resets never emit unhandled socket errors!
     let cleaned = false;
     let upstreamCleanup = null;
@@ -398,25 +414,39 @@ export async function startLocalUiProxy({
     socket.on('error', () => pair.close());
     socket.on('close', () => pair.close());
 
-    const reqUrl = new URL(req.url || '/', `http://127.0.0.1:${boundPort}`);
-    const match = reqUrl.pathname.match(/^\/api\/v1\/hosts\/([^/]+)\/ahp$/u);
-    const wsProtoHeader = String(req.headers['sec-websocket-protocol'] || '');
-    const protoTokenMatch = wsProtoHeader.split(',').map(s => s.trim()).find(s => s.startsWith('aperture-token.'));
-    const providedToken = req.headers['x-aperture-launch-token']
-      || (protoTokenMatch ? protoTokenMatch.slice('aperture-token.'.length) : null)
-      || reqUrl.searchParams.get('token');
-    if (
-      !match
-      || !isValidHostHeader(req.headers.host)
-      || !isValidOriginHeader(req.headers.origin)
-      || !safeTokenEqual(providedToken, launchToken)
-    ) {
-      socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
-      pair.close();
-      return;
-    }
-    const hostId = decodeURIComponent(match[1]);
-    try {
+    Promise.resolve((async () => {
+      let reqUrl;
+      try {
+        reqUrl = new URL(req.url || '/', `http://127.0.0.1:${boundPort}`);
+      } catch {
+        socket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
+        pair.close();
+        return;
+      }
+      const match = reqUrl.pathname.match(/^\/api\/v1\/hosts\/([^/]+)\/ahp$/u);
+      const wsProtoHeader = String(req.headers['sec-websocket-protocol'] || '');
+      const protoTokenMatch = wsProtoHeader.split(',').map(s => s.trim()).find(s => s.startsWith('aperture-token.'));
+      const providedToken = req.headers['x-aperture-launch-token']
+        || (protoTokenMatch ? protoTokenMatch.slice('aperture-token.'.length) : null)
+        || reqUrl.searchParams.get('token');
+      if (
+        !match
+        || !isValidHostHeader(req.headers.host)
+        || !isValidOriginHeader(req.headers.origin)
+        || !safeTokenEqual(providedToken, launchToken)
+      ) {
+        socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+        pair.close();
+        return;
+      }
+      let hostId;
+      try {
+        hostId = decodeURIComponent(match[1]);
+      } catch {
+        socket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
+        pair.close();
+        return;
+      }
       const hosts = await controlClient.call('hosts.list', {});
       if (cleaned || socket.destroyed) return;
       const host = hosts.find(h => h.hostId === hostId);
@@ -455,10 +485,10 @@ export async function startLocalUiProxy({
         gwSock.write(Buffer.from(upgradeLine, 'utf8'));
         if (head?.length) gwSock.write(head);
       }
-    } catch {
+    })()).catch(() => {
       if (!socket.destroyed) { try { socket.write('HTTP/1.1 502 Bad Gateway\r\n\r\n'); } catch {} }
       pair.close();
-    }
+    });
   });
 
   await new Promise((resolveListen, rejectListen) => {

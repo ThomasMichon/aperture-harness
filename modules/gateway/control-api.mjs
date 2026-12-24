@@ -383,6 +383,30 @@ export function createControlPlane({
     }
   }
 
+  function assertMachineAuthorized(machineId, actor, admin) {
+    if (!machineId) return;
+    if (Array.isArray(actor?.allowedMachines) && actor.allowedMachines.length > 0 && !actor.allowedMachines.includes('*')) {
+      if (!actor.allowedMachines.includes(machineId)) {
+        throw new StateStoreError('forbidden', `Principal "${actor.principal}" is not authorized for machine "${machineId}"`);
+      }
+    }
+    if (admin) return;
+    const configuredOwner = statePolicy?.machineOwners && Object.hasOwn(statePolicy.machineOwners, machineId)
+      ? statePolicy.machineOwners[machineId]
+      : null;
+    if (configuredOwner) {
+      const owners = Array.isArray(configuredOwner) ? configuredOwner : [configuredOwner];
+      if (!owners.includes(actor.principal)) {
+        throw new StateStoreError('forbidden', `Principal "${actor.principal}" is not authorized for machine "${machineId}"`);
+      }
+      return;
+    }
+    const existingMachine = requireStore().getMachine(machineId);
+    if (existingMachine?.principal && existingMachine.principal !== actor.principal) {
+      throw new StateStoreError('forbidden', `Machine "${machineId}" is bound to principal "${existingMachine.principal}"`);
+    }
+  }
+
   function requireStore() {
     if (!stateStore || stateStore.closed) {
       throw new StateStoreError('store-unavailable', 'Gateway central state store is unavailable');
@@ -440,7 +464,8 @@ export function createControlPlane({
     }
     return new Promise(resolveRpc => {
       let settled = false;
-      let buf = '';
+      const chunks = [];
+      let totalBytes = 0;
       const finish = val => {
         if (settled) return;
         settled = true;
@@ -453,45 +478,44 @@ export function createControlPlane({
       }, timeoutMs);
       timer.unref();
 
+      const decodeAndFinish = rawBuf => {
+        const nl = rawBuf.indexOf(0x0a);
+        const lineBuf = nl !== -1 ? rawBuf.subarray(0, nl) : rawBuf;
+        const text = lineBuf.toString('utf8').trim();
+        if (!text) {
+          finish({ ok: false, code: 'stream-closed', message: `Provider "${service}" closed stream without application reply` });
+          return;
+        }
+        try {
+          const parsed = JSON.parse(text);
+          finish({
+            ...parsed,
+            ok: parsed?.ok === true,
+            providerMachineId: opened.providerMachineId,
+            providerRole: opened.providerRole,
+            providerGeneration: opened.providerGeneration,
+          });
+        } catch {
+          finish({ ok: false, code: 'invalid-reply', message: `Provider "${service}" returned non-JSON reply` });
+        }
+      };
+
       opened.stream.onData(chunk => {
-        buf += (Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)).toString('utf8');
-        if (Buffer.byteLength(buf, 'utf8') > 128 * 1024) {
+        if (settled) return;
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        totalBytes += buf.length;
+        if (totalBytes > 128 * 1024) {
           finish({ ok: false, code: 'reply-too-large', message: `Provider "${service}" reply exceeded 128 KiB` });
           return;
         }
-        const nl = buf.indexOf('\n');
-        if (nl !== -1) {
-          try {
-            const parsed = JSON.parse(buf.slice(0, nl).trim());
-            finish({
-              ...parsed,
-              ok: parsed?.ok === true,
-              providerMachineId: opened.providerMachineId,
-              providerRole: opened.providerRole,
-              providerGeneration: opened.providerGeneration,
-            });
-          } catch {
-            finish({ ok: false, code: 'invalid-reply', message: `Provider "${service}" returned non-JSON reply` });
-          }
+        chunks.push(buf);
+        if (buf.includes(0x0a)) {
+          decodeAndFinish(Buffer.concat(chunks));
         }
       });
       opened.stream.onClose(() => {
         if (!settled) {
-          const trimmed = buf.trim();
-          if (trimmed) {
-            try {
-              const parsed = JSON.parse(trimmed.split('\n')[0]);
-              finish({
-                ...parsed,
-                ok: parsed?.ok === true,
-                providerMachineId: opened.providerMachineId,
-                providerRole: opened.providerRole,
-                providerGeneration: opened.providerGeneration,
-              });
-              return;
-            } catch {}
-          }
-          finish({ ok: false, code: 'stream-closed', message: `Provider "${service}" closed stream without application reply` });
+          decodeAndFinish(chunks.length ? Buffer.concat(chunks) : Buffer.alloc(0));
         }
       });
       try {
@@ -536,6 +560,7 @@ export function createControlPlane({
           break;
         }
         case 'hosts.upsert': {
+          assertMachineAuthorized(params.machineId, actor, admin);
           const existing = typeof params.hostId === 'string' ? store.getHost(params.hostId) : null;
           assertOwnedOrAdmin(existing, actor, admin, `host "${params.hostId}"`);
           result = store.upsertHost({
@@ -549,6 +574,7 @@ export function createControlPlane({
           result = store.listVenueSources(params);
           break;
         case 'venueSources.upsert': {
+          assertMachineAuthorized(params.machineId, actor, admin);
           const existing = typeof params.sourceId === 'string' ? store.getVenueSource(params.sourceId) : null;
           assertOwnedOrAdmin(existing, actor, admin, `venueSource "${params.sourceId}"`);
           result = store.upsertVenueSource({
@@ -562,6 +588,7 @@ export function createControlPlane({
           result = store.listVenues(params);
           break;
         case 'venues.upsert': {
+          assertMachineAuthorized(params.machineId, actor, admin);
           const existing = typeof params.venueId === 'string' ? store.getVenue(params.venueId) : null;
           assertOwnedOrAdmin(existing, actor, admin, `venue "${params.venueId}"`);
           result = store.upsertVenue({
@@ -624,6 +651,7 @@ export function createControlPlane({
             const existingSession = store.listSessions({}).find(
               s => s.metadata?.idempotencyKey === idemKey
                 && s.owner === actor.principal
+                && s.metadata?.instantiationComplete === true
                 && s.metadata?.instantiationFailed !== true,
             );
             if (!existingSession) return null;
@@ -650,6 +678,18 @@ export function createControlPlane({
               ahpProxyPath: `/api/v1/hosts/${encodeURIComponent(host.hostId)}/ahp`,
             };
           };
+
+          // Await any shared in-flight instantiation BEFORE checking the persisted store so concurrent
+          // callers never observe a partial state before initial venue attachments finish!
+          const flightKey = idemKey ? `${actor.principal}\0${idemKey}` : null;
+          if (flightKey && inFlightInstantiations.has(flightKey)) {
+            const firstRes = await inFlightInstantiations.get(flightKey);
+            if (firstRes.host.hostId !== host.hostId || (requestedSessionId && firstRes.session.sessionId !== requestedSessionId)) {
+              throw new StateStoreError('conflict', `Concurrent idempotency key "${idemKey}" conflict`);
+            }
+            result = { ...firstRes, deduplicated: true };
+            break;
+          }
 
           const cachedEarly = findCachedByIdem();
           if (cachedEarly) {
@@ -681,7 +721,7 @@ export function createControlPlane({
               seenPrefixes.add(v.prefix);
             }
 
-            // Ask the AHP Host control service to actually create/publish the session and return its acknowledged sessionId!
+            // Send a stable owner-scoped deduplication key to the Host so retries never create duplicate Host sessions!
             const hostControlService = typeof host.metadata?.controlService === 'string' && host.metadata.controlService.trim()
               ? host.metadata.controlService.trim()
               : host.service;
@@ -693,6 +733,7 @@ export function createControlPlane({
               request: {
                 op: 'session.create',
                 sessionId: requestedSessionId,
+                idempotencyKey: idemKey ? `${actor.principal}:${idemKey}` : null,
                 title: typeof params.title === 'string' && params.title.trim() ? params.title.trim() : `Session on ${host.hostId}`,
                 model: typeof params.model === 'string' ? params.model : null,
                 owner: actor.principal,
@@ -706,7 +747,6 @@ export function createControlPlane({
               );
             }
 
-            // Recheck idempotency key after await to prevent concurrent duplicate creation!
             const cachedAfterAck = findCachedByIdem();
             if (cachedAfterAck) return cachedAfterAck;
 
@@ -716,12 +756,13 @@ export function createControlPlane({
               assertOwnedOrAdmin(existingAfterAck, actor, admin, `session "${sessionId}"`);
             }
 
-            const session = store.upsertSession({
+            // Persist session with `instantiationComplete: false` until ALL initial venue attachments succeed!
+            let session = store.upsertSession({
               sessionId,
               machineId: host.machineId,
               owner: actor.principal,
               provider: 'ahp',
-              status: 'active',
+              status: 'starting',
               title: typeof params.title === 'string' && params.title.trim() ? params.title.trim() : `Session on ${host.hostId}`,
               metadata: {
                 ...(isPlainObject(params.metadata) ? params.metadata : {}),
@@ -730,6 +771,7 @@ export function createControlPlane({
                 hostService: host.service,
                 hostRole: host.role,
                 hostAcknowledged: true,
+                instantiationComplete: false,
                 instantiationFailed: false,
                 model: typeof params.model === 'string' ? params.model : null,
                 sessionUri: typeof hostReply.sessionUri === 'string' ? hostReply.sessionUri : `ahp-session:/${sessionId}`,
@@ -737,9 +779,20 @@ export function createControlPlane({
               },
             });
 
-            const attachments = [];
+            // Reserve-first two-phase attachment: reserve each attachment/lease authoritatively in Gateway
+            // BEFORE asking the Venue provider to project tools, and compensate upstream if any step fails!
+            const reserved = [];
+            const confirmedRuntimeVenues = new Set();
             try {
               for (const vid of venueIds) {
+                const att = store.attachVenue({
+                  sessionId: session.sessionId,
+                  hostId: host.hostId,
+                  venueId: vid,
+                  owner: actor.principal,
+                  runtimeConfirmed: false,
+                });
+                reserved.push(att);
                 const v = store.getVenue(vid);
                 const venueSvc = typeof v?.metadata?.service === 'string' ? v.metadata.service : 'venue';
                 const venueRole = typeof v?.metadata?.role === 'string' ? v.metadata.role : 'provider';
@@ -748,29 +801,64 @@ export function createControlPlane({
                   role: venueRole,
                   machineId: v.machineId,
                   actor,
-                  request: { op: 'venue.attach', sessionId: session.sessionId, venueId: vid, prefix: v.prefix },
+                  request: { op: 'venue.attach', sessionId: session.sessionId, venueId: vid, prefix: att.prefix },
                   timeoutMs: 3000,
                 });
-                attachments.push(store.attachVenue({
-                  sessionId: session.sessionId,
-                  hostId: host.hostId,
-                  venueId: vid,
-                  owner: actor.principal,
-                  runtimeConfirmed: venueAck.ok === true,
-                }));
+                if (venueAck.ok === true) {
+                  confirmedRuntimeVenues.add(att.attachmentId);
+                  reserved[reserved.length - 1] = store.attachVenue({
+                    sessionId: session.sessionId,
+                    hostId: host.hostId,
+                    venueId: vid,
+                    owner: actor.principal,
+                    runtimeConfirmed: true,
+                  });
+                }
               }
             } catch (err) {
-              for (const created of attachments) {
-                try { store.detachVenue({ attachmentId: created.attachmentId, reason: 'instantiate-rollback' }); } catch {}
+              // Compensate upstream runtime attachments and Host session; retain draining/cleanupPending if compensation fails!
+              let cleanupPending = false;
+              for (const created of reserved) {
+                if (confirmedRuntimeVenues.has(created.attachmentId)) {
+                  const v = store.getVenue(created.venueId);
+                  const venueSvc = typeof v?.metadata?.service === 'string' ? v.metadata.service : 'venue';
+                  const venueRole = typeof v?.metadata?.role === 'string' ? v.metadata.role : 'provider';
+                  const detAck = await requestProviderJsonRpc({
+                    service: venueSvc,
+                    role: venueRole,
+                    machineId: v.machineId,
+                    actor,
+                    request: { op: 'venue.detach', sessionId: created.sessionId, venueId: created.venueId },
+                    timeoutMs: 2000,
+                  });
+                  if (detAck.ok === true) {
+                    try { store.detachVenue({ attachmentId: created.attachmentId, reason: 'instantiate-rollback' }); } catch {}
+                  } else {
+                    cleanupPending = true;
+                    try { store.transitionVenueState(created.venueId, { state: 'draining' }); } catch {}
+                  }
+                } else {
+                  try { store.detachVenue({ attachmentId: created.attachmentId, reason: 'instantiate-rollback' }); } catch {}
+                }
               }
-              // Mark rolled-back session as failed and clear idempotencyKey so retries run cleanly instead of deduplicating a failed attempt!
+              const hostCloseAck = await requestProviderJsonRpc({
+                service: hostControlService,
+                role: host.role,
+                machineId: host.machineId,
+                actor,
+                request: { op: 'session.close', sessionId: session.sessionId },
+                timeoutMs: 2000,
+              });
+              if (!hostCloseAck.ok) cleanupPending = true;
               try {
                 store.updateSessionStatus(session.sessionId, {
-                  status: 'closed',
+                  status: cleanupPending ? 'draining' : 'closed',
                   metadata: {
                     ...session.metadata,
                     hostAcknowledged: false,
+                    instantiationComplete: false,
                     instantiationFailed: true,
+                    cleanupPending,
                     idempotencyKey: null,
                   },
                 });
@@ -778,31 +866,31 @@ export function createControlPlane({
               throw err;
             }
 
-            emitChange('session.instantiated', { sessionId: session.sessionId, hostId: host.hostId, venueCount: attachments.length });
+            session = store.updateSessionStatus(session.sessionId, {
+              status: 'active',
+              metadata: {
+                ...session.metadata,
+                instantiationComplete: true,
+                instantiationFailed: false,
+              },
+            });
+
+            emitChange('session.instantiated', { sessionId: session.sessionId, hostId: host.hostId, venueCount: reserved.length });
             return {
               session,
               host,
-              attachments,
+              attachments: reserved,
               deduplicated: false,
               hostAcknowledged: true,
               ahpProxyPath: `/api/v1/hosts/${encodeURIComponent(host.hostId)}/ahp`,
             };
           };
 
-          if (idemKey) {
-            const flightKey = `${actor.principal}\0${idemKey}`;
-            if (inFlightInstantiations.has(flightKey)) {
-              const firstRes = await inFlightInstantiations.get(flightKey);
-              if (firstRes.host.hostId !== host.hostId || (requestedSessionId && firstRes.session.sessionId !== requestedSessionId)) {
-                throw new StateStoreError('conflict', `Concurrent idempotency key "${idemKey}" conflict`);
-              }
-              result = { ...firstRes, deduplicated: true };
-            } else {
-              const p = runInstantiation();
-              inFlightInstantiations.set(flightKey, p);
-              try { result = await p; }
-              finally { inFlightInstantiations.delete(flightKey); }
-            }
+          if (flightKey) {
+            const p = runInstantiation();
+            inFlightInstantiations.set(flightKey, p);
+            try { result = await p; }
+            finally { inFlightInstantiations.delete(flightKey); }
           } else {
             result = await runInstantiation();
           }
@@ -816,30 +904,56 @@ export function createControlPlane({
           assertOwnedOrAdmin(session, actor, admin, `session "${params.sessionId}"`);
           const venue = typeof params.venueId === 'string' ? store.getVenue(params.venueId) : null;
           assertOwnedOrAdmin(venue, actor, admin, `venue "${params.venueId}"`);
-          let runtimeConfirmed = params.runtimeConfirmed === true;
-          if (!runtimeConfirmed && venue) {
-            const venueSvc = typeof venue.metadata?.service === 'string' ? venue.metadata.service : 'venue';
-            const venueRole = typeof venue.metadata?.role === 'string' ? venue.metadata.role : 'provider';
-            const ack = await requestProviderJsonRpc({
-              service: venueSvc,
-              role: venueRole,
-              machineId: venue.machineId,
-              actor,
-              request: {
-                op: 'venue.attach',
-                sessionId: params.sessionId,
-                venueId: params.venueId,
-                prefix: params.prefix || venue.prefix,
-              },
-              timeoutMs: 3000,
-            });
-            if (ack.ok === true) runtimeConfirmed = true;
-          }
-          result = store.attachVenue({
+
+          // Reserve-first: authoritatively validate prefix collisions, exclusive leases, and idempotency
+          // BEFORE contacting the Venue provider!
+          const reserved = store.attachVenue({
             ...params,
             owner: actor.principal,
-            runtimeConfirmed,
+            runtimeConfirmed: params.runtimeConfirmed === true,
           });
+          // Completed detached or already-attached results return immediately without touching the provider!
+          if (reserved.status === 'detached' || reserved.status === 'attached') {
+            result = reserved;
+          } else if (venue) {
+            const venueSvc = typeof venue.metadata?.service === 'string' ? venue.metadata.service : 'venue';
+            const venueRole = typeof venue.metadata?.role === 'string' ? venue.metadata.role : 'provider';
+            const liveVenueProv = listLiveProviders({ service: venueSvc, role: venueRole, machineId: venue.machineId })[0];
+            if (liveVenueProv) {
+              const ack = await requestProviderJsonRpc({
+                service: venueSvc,
+                role: venueRole,
+                machineId: venue.machineId,
+                actor,
+                request: {
+                  op: 'venue.attach',
+                  sessionId: reserved.sessionId,
+                  venueId: reserved.venueId,
+                  prefix: reserved.prefix,
+                },
+                timeoutMs: 3000,
+              });
+              if (ack.ok === true) {
+                result = store.attachVenue({
+                  ...params,
+                  owner: actor.principal,
+                  runtimeConfirmed: true,
+                });
+              } else {
+                // Provider explicitly rejected or timed out: release the unconfirmed pending reservation and report failure!
+                try { store.detachVenue({ attachmentId: reserved.attachmentId, reason: 'runtime-attach-failed' }); } catch {}
+                throw new StateStoreError(
+                  'venue-attach-failed',
+                  `Venue "${reserved.venueId}" did not confirm runtime attachment: ${ack.message || 'no reply'}`,
+                );
+              }
+            } else {
+              // No live runtime provider yet — honestly remains `pending` (assigned) until runtime confirmation!
+              result = reserved;
+            }
+          } else {
+            result = reserved;
+          }
           emitChange('venue.attached', {
             attachmentId: result.attachmentId,
             sessionId: result.sessionId,
@@ -857,14 +971,25 @@ export function createControlPlane({
             if (v) {
               const venueSvc = typeof v.metadata?.service === 'string' ? v.metadata.service : 'venue';
               const venueRole = typeof v.metadata?.role === 'string' ? v.metadata.role : 'provider';
-              await requestProviderJsonRpc({
-                service: venueSvc,
-                role: venueRole,
-                machineId: v.machineId,
-                actor,
-                request: { op: 'venue.detach', sessionId: existingAtt.sessionId, venueId: existingAtt.venueId },
-                timeoutMs: 2000,
-              }).catch(() => {});
+              const liveVenueProv = listLiveProviders({ service: venueSvc, role: venueRole, machineId: v.machineId })[0];
+              if (liveVenueProv && existingAtt.status === 'attached') {
+                const detAck = await requestProviderJsonRpc({
+                  service: venueSvc,
+                  role: venueRole,
+                  machineId: v.machineId,
+                  actor,
+                  request: { op: 'venue.detach', sessionId: existingAtt.sessionId, venueId: existingAtt.venueId },
+                  timeoutMs: 3000,
+                });
+                if (detAck.ok !== true) {
+                  // Do NOT release the lease while runtime detachment is unconfirmed; mark Venue draining instead!
+                  try { store.transitionVenueState(v.venueId, { state: 'draining' }); } catch {}
+                  throw new StateStoreError(
+                    'detach-unconfirmed',
+                    `Venue "${v.venueId}" did not confirm runtime detach (retained lease and marked draining): ${detAck.message || 'no reply'}`,
+                  );
+                }
+              }
             }
           }
           result = store.detachVenue(params);
@@ -893,6 +1018,16 @@ export function createControlPlane({
           const targetVenue = typeof params.venueId === 'string' ? store.getVenue(params.venueId) : null;
           const targetSession = typeof params.sessionId === 'string' ? store.getSession(params.sessionId) : null;
           const targetMachineId = params.machineId || targetHost?.machineId || targetVenue?.machineId || targetSession?.machineId || null;
+
+          if (params.sessionId) {
+            checks.push({
+              hop: `session:${params.sessionId}`,
+              ok: Boolean(targetSession && targetSession.status !== 'closed'),
+              detail: !targetSession
+                ? 'Session record not found'
+                : `status=${targetSession.status} machine=${targetSession.machineId}`,
+            });
+          }
 
           if (targetMachineId) {
             const machine = store.getMachine(targetMachineId);
@@ -923,8 +1058,11 @@ export function createControlPlane({
             if (!targetHost) {
               checks.push({ hop: `host:${params.hostId}`, ok: false, detail: 'Host record not found' });
             } else {
+              const hostControlService = typeof targetHost.metadata?.controlService === 'string' && targetHost.metadata.controlService.trim()
+                ? targetHost.metadata.controlService.trim()
+                : targetHost.service;
               const hostProbe = await requestProviderJsonRpc({
-                service: targetHost.service,
+                service: hostControlService,
                 role: targetHost.role,
                 machineId: targetHost.machineId,
                 actor,
@@ -935,8 +1073,8 @@ export function createControlPlane({
                 hop: `host:${params.hostId}`,
                 ok: targetHost.status === 'online' && hostProbe.ok === true,
                 detail: hostProbe.ok
-                  ? `Host application readiness verified on ${targetHost.machineId} (harnessMode=${targetHost.harnessMode})`
-                  : `Host status=${targetHost.status}, readiness probe failed: ${hostProbe.message || 'no reply'}`,
+                  ? `Host application readiness verified on ${targetHost.machineId} via ${hostControlService} (harnessMode=${targetHost.harnessMode})`
+                  : `Host status=${targetHost.status}, readiness probe failed on ${hostControlService}: ${hostProbe.message || 'no reply'}`,
               });
             }
           }

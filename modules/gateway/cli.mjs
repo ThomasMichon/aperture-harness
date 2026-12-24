@@ -1047,8 +1047,12 @@ export async function main(argv) {
       // Spawn asynchronously so the event loop stays free to serve relaySrv WebSocket upgrades,
       // and always close the relay in `finally` even if spawning fails (e.g. copilot not installed)!
       try {
+        const copilotEnv = buildAuthCmdCleanEnv([]);
+        for (const k of ['TERM', 'COLORTERM', 'NO_COLOR', 'LANG', 'LC_ALL']) {
+          if (typeof process.env[k] === 'string' && process.env[k]) copilotEnv[k] = process.env[k];
+        }
         const exitCode = await new Promise((resolveExit, rejectExit) => {
-          const child = spawn('copilot', copilotArgs, { stdio: 'inherit' });
+          const child = spawn('copilot', copilotArgs, { stdio: 'inherit', env: copilotEnv });
           const onSig = () => { try { child.kill('SIGTERM'); } catch {} };
           process.once('SIGINT', onSig);
           process.once('SIGTERM', onSig);

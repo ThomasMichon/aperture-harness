@@ -92,6 +92,15 @@ export function createGatewayHub({
         message: `No live provider for service="${service}"${role ? ` role="${role}"` : ''}${machineId ? ` machine="${machineId}"` : ''}`,
       });
     }
+    if (Array.isArray(actor?.allowedMachines) && actor.allowedMachines.length > 0 && !actor.allowedMachines.includes('*')) {
+      if (!actor.allowedMachines.includes(providerReg.machineId)) {
+        return Promise.resolve({
+          ok: false,
+          code: 'forbidden',
+          message: `Principal "${actor.principal}" is not authorized to reach machine "${providerReg.machineId}"`,
+        });
+      }
+    }
     const providerConn = connections.get(providerReg.connId);
     if (!providerConn) {
       return Promise.resolve({ ok: false, code: 'provider-offline', message: `Provider connection for "${service}" is offline` });
@@ -188,7 +197,7 @@ export function createGatewayHub({
         registrationId: providerReg.registrationId,
         consumerPrincipal: actor?.principal || hubMachineId,
         consumerRoles: Array.isArray(actor?.roles) ? actor.roles : [],
-        consumerMachineId: actor?.machineId || hubMachineId,
+        consumerMachineId: actor?.machineId ?? null,
         consumerStateAllowed: true,
         grant: null,
         metadata: { via: 'hub-control' },
@@ -816,7 +825,8 @@ export function createGatewayHub({
             actor: {
               principal: verdict.principal,
               roles: Array.isArray(verdict.roles) ? verdict.roles : [],
-              machineId: hubMachineId,
+              allowedMachines: Array.isArray(verdict.allowedMachines) ? [...verdict.allowedMachines] : null,
+              machineId: null,
             },
           };
         }
@@ -989,7 +999,14 @@ export function createGatewayHub({
           entry.close();
           return;
         }
-        const hostId = decodeURIComponent(ahpMatch[1]);
+        let hostId;
+        try {
+          hostId = decodeURIComponent(ahpMatch[1]);
+        } catch {
+          socket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
+          entry.close();
+          return;
+        }
         const hostsReply = await controlPlane.dispatch({ op: 'hosts.list', params: {} }, authRes.actor);
         if (cleaned || socket.destroyed) return;
         if (!hostsReply.ok) {

@@ -118,6 +118,7 @@ export async function runControlMcpStdio({
 } = {}) {
   const controlClient = createGatewayControlClient({ pipePath, connector });
   const handle = createControlMcpHandler({ controlClient });
+  const inFlight = new Set();
 
   const parser = createNdjsonLineParser({
     maxLineBytes: 512 * 1024,
@@ -133,27 +134,29 @@ export async function runControlMcpStdio({
         output.write(`${JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } })}\n`);
         return;
       }
-      Promise.resolve(handle(parsed)).then(reply => {
+      const p = Promise.resolve(handle(parsed)).then(reply => {
         if (reply !== null && reply !== undefined) {
           output.write(`${JSON.stringify(reply)}\n`);
         }
       }).catch(err => {
         output.write(`${JSON.stringify({ jsonrpc: '2.0', id: parsed?.id ?? null, error: { code: -32603, message: err.message } })}\n`);
+      }).finally(() => {
+        inFlight.delete(p);
       });
+      inFlight.add(p);
     },
   });
 
   await new Promise(resolveDone => {
+    const finish = async () => {
+      parser.halt();
+      // Drain every in-flight MCP tool call before tearing down the upstream control client on stdin EOF!
+      if (inFlight.size > 0) await Promise.allSettled([...inFlight]);
+      controlClient.close();
+      resolveDone();
+    };
     input.on('data', chunk => parser.push(chunk));
-    input.once('end', () => {
-      parser.halt();
-      controlClient.close();
-      resolveDone();
-    });
-    input.once('error', () => {
-      parser.halt();
-      controlClient.close();
-      resolveDone();
-    });
+    input.once('end', () => { finish(); });
+    input.once('error', () => { finish(); });
   });
 }

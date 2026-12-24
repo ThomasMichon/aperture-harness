@@ -514,6 +514,9 @@ export function createAhpControlOps({
     const nowIso = currentIso();
     const effectiveOwner = owner ? String(owner) : (session.owner || null);
     const effectivePrefix = assertValidVenuePrefix(prefix || venue.prefix, StateStoreError);
+    // Validate TTL and metadata BEFORE any state reconciliation so invalid inputs never mutate records!
+    const ttl = parseTtlSec(ttlSec, 1800);
+    const validatedMetadata = assertBoundedJson(metadata, 'metadata');
     const attachments = ensureCollection('attachments');
 
     // Snapshot attachments before reconciling expired ones so rollback stays clean.
@@ -549,12 +552,23 @@ export function createAhpControlOps({
         if (existingByKey.status === 'detached') {
           return structuredClone(existingByKey);
         }
+        const keyStillLive = liveLease && (!venue.lease?.sessionId || venue.lease.sessionId === sessionId);
+        // Treat an expired or superseded lease on a keyed attachment as a completed detached result
+        // rather than silently reacquiring the Venue with a stale idempotency key!
+        if (!keyStillLive) {
+          const prevExpired = existingByKey;
+          attachments[existingByKey.attachmentId] = deepMergePreservingUnknown(existingByKey, {
+            status: 'detached',
+            detachedAt: nowIso,
+            detachReason: existingByKey.detachReason || 'lease-expired',
+            updatedAt: nowIso,
+            revision: existingByKey.revision + 1,
+          });
+          commitMutation(() => { attachments[existingByKey.attachmentId] = prevExpired; });
+          return structuredClone(attachments[existingByKey.attachmentId]);
+        }
         // If confirming a pending attachment (`runtimeConfirmed: true`), let it fall through to transition!
-        if (
-          liveLease
-          && venue.lease?.sessionId === sessionId
-          && (existingByKey.status === 'attached' || (existingByKey.status === 'pending' && !runtimeConfirmed))
-        ) {
+        if (existingByKey.status === 'attached' || (existingByKey.status === 'pending' && !runtimeConfirmed)) {
           return structuredClone(existingByKey);
         }
       }
@@ -609,7 +623,6 @@ export function createAhpControlOps({
 
     const attachmentId = `att-${randomUUID().slice(0, 12)}`;
     const resolvedHostId = hostId || session.metadata?.hostId || session.machineId;
-    const ttl = parseTtlSec(ttlSec, 1800);
 
     const record = {
       attachmentId,
@@ -620,7 +633,7 @@ export function createAhpControlOps({
       status: runtimeConfirmed ? 'attached' : 'pending',
       idempotencyKey: idempotencyKey ? String(idempotencyKey) : null,
       owner: effectiveOwner,
-      metadata: assertBoundedJson(metadata, 'metadata'),
+      metadata: validatedMetadata,
       createdAt: nowIso,
       updatedAt: nowIso,
       revision: 1,
