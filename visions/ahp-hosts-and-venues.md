@@ -14,17 +14,33 @@ Aperture replaces backend-agnostic ACP wrappers with native **`@microsoft/copilo
 
 ## Host Boot Substrate vs. Projected Venues
 
-A Host container stays minimal and harness-agnostic by separating **boot substrate** from **writable workspaces**:
+Live multi-node spikes across Linux rootless Podman, Windows Podman Machine, and stock `copilot --ahp` established a clear boundary between **boot substrate** and **projected Venues**:
 
-1. **Required on the Host at boot:**
-   - `@microsoft/copilot-sdk` AHP host runtime (`startAhpHost` + `createSession`/`resumeSession`/`publishSession`).
-   - Persistent host-mounted storage outside ephemeral container layers for effective Copilot home, runtime session state (`events.jsonl` segments, checkpoints, assets), and the durable AHP catalog (one writer per catalog). AHP synchronizes state; it is not an archive.
-   - Host-side venue control tools (`venue_list`, `venue_create`, `venue_attach`, `venue_detach`, `venue_destroy`) plus a minimal bootstrap system prompt.
+1. **Irreducible Host boot substrate (required on the Host):**
+   - `@microsoft/copilot-sdk` AHP host runtime (`startAhpHost` + `createSession`/`resumeSession`/`publishSession`), binding `localServer: { hostname: "127.0.0.1", port, requireConnectionToken: false }` strictly on loopback behind authenticated Aperture Gateway streams.
+   - **Durable POSIX `0700` Host storage** outside ephemeral container layers for effective Copilot home, runtime session state (`events.jsonl` segments, checkpoints, assets), and the durable AHP catalog (one writer per catalog). AHP synchronizes state; it is not an archive.
+   - Host-side venue control tools (`venue_list`, `venue_create`, `venue_attach`, `venue_detach`, `venue_destroy`)—backed by the central [Gateway Control Plane API](control-plane-and-ui.md)—plus a minimal bootstrap system prompt.
    - On-demand **Aperture Vault** credential acquisition for inference and host-side connective-tissue tools.
-2. **Read-only harness guidance (skills, rules, agents, MCP pointers):**
-   - May boot from an immutable read-only harness mount (zero writable checkout on the Host) **or** be projected dynamically at runtime via AHP `SessionActiveClient.customizations` (`ClientPluginCustomization` in Open Plugins shape, including virtual in-memory plugins carrying `Agent`, `Skill`, `Prompt`, `Rule`, `Hook`, and `McpServer` children) once qualified against the target SDK runtime.
+2. **Harness guidance (skills, rules, agents, MCP pointers) — hybrid model:**
+   - **Empirically verified:** A completely checkout-free Host (`pluginDir: null`) can receive virtual in-memory Open Plugins via AHP `SessionActiveClient.customizations` (`ClientPluginCustomization`, requiring `name`, `id`, `type: "plugin"`, `uri`, `nonce`), which the Host crawls over bidirectional AHP `resourceList`/`resourceRead` and materializes into live session skills.
+   - **Cold-resume invariant:** On cold session resume (or before a contributing Venue reconnects), client-contributed plugins surface in `load: { kind: "degraded" }` until the contributing Venue re-attaches and re-publishes its plugin.
+   - **Recommended split:** Mount an immutable **read-only Switchframe/OCI harness slot** (`/harness:ro`, zero writable Git checkout on the Host) *or* run a co-located resident local Harness Venue sidecar for always-on baseline guidance that must exist immediately on cold resume; project repo-specific, team-overlay, and Knowledge Repo skills/rules dynamically via `ClientPluginCustomization` from attached Venues.
 3. **Always Venues (never coupled to the Host):**
-   - Personal knowledge repositories, product repositories, host home directories, and even writable harness-development worktrees live strictly as **Venues**.
+   - Personal knowledge repositories, product repositories, host home directories, and writable harness-development worktrees live strictly as **Venues**.
+
+## Empirically Verified Invariants & Known AHP / Runtime Limitations
+
+Phase 5 implementations must enforce these invariants proven in live cross-OS spikes:
+
+1. **Windows Podman `0700` state volume invariant:** `@microsoft/copilot-sdk` enforces strict `0700` owner-only permissions on its AHP client data directory (`client data directories must be owner-only (0700)`). Windows NTFS bind mounts (`drvfs`/`9p`) expose `0777` mode and fail Host startup. On Windows Podman, durable Host `/state` **must** live in an **ext4 Podman named volume** (`-v <volume>:/state`), while workspaces and `:ro` harness bundles bind-mount directly from the Windows host filesystem.
+2. **Windows Podman Machine networking invariant:** Inside Windows Podman Machine (WSL2 backend), `host.containers.internal` (`169.254.1.2`) reaches the Podman WSL VM rather than the Windows host's loopback directly. Gantry on Windows must provide a managed local bridge (Unix socket or local Podman Machine loopback forward) connecting Host/Venue containers to the Windows host's Gateway Connector and Vault Relay without requiring Windows Firewall exceptions.
+3. **Zero-inference Venue invariant:** Venue adapters configure a tools-only `@microsoft/copilot-sdk` session (`filesystem: { workingDirectory }` + dummy local BYOK `inference.providers`/`inference.models`) and assert zero outbound model requests (`venueModelRequests === 0`). Venue disconnects mid-turn fail only the in-flight tool calls cleanly without falling back to the Host shell.
+4. **Gateway provider drain invariant:** Abruptly terminated Gateway provider processes leave a bounded heartbeat drain window (~30 s) during which new streams may still route to the dead registration. Host and Venue containers must deregister cleanly on `SIGTERM` (and bump `generation` on restarts) so Gateway switches new streams immediately.
+5. **Known AHP / CLI limitations to track:**
+   - **Quiet-boundary tool convergence:** Active client tool changes apply only between turns; attachment receipts must never block mid-turn waiting for newly projected `<venue>_*` tools.
+   - **Stock `copilot --ahp` model-list advertisement:** Stock `copilot --ahp ws://127.0.0.1:<port> --resume <id>` works out of the box as a zero-tool chat Window, but currently logs a non-fatal `session.model.list` warning ("The host has not advertised any models for this session") while still executing turns on the Host's configured model. Track model-catalog advertisement parity and evaluate a lightweight SDK/AHP CLI client where launcher UX requires richer host integration.
+   - **Client plugin schema & cold-resume reload:** `ClientPluginCustomization` requires `name` per `CustomizationBase`, and Venues must re-publish customizations after reconnect/cold resume to clear `degraded` load states.
+   - **Vault Copilot token hardening:** Short-lived Vault leases (`extendedMaxTtlSec: 7200`) prove cross-node Copilot auth projection without disk secrets; production hardening must proxy token minting host-side (or mint genuinely short-lived session tokens via `GitHubTokenProvider`) so long-lived OAuth tokens never leave the operator's host.
 
 ## Static and Dynamic Venues
 
