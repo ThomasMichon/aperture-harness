@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { generateApertureCodename, isApertureCodename } from '../ahp/codenames.mjs';
+import { generateApertureCodename, isApertureCodename } from './codenames.mjs';
 import { openPipeStream } from './ssh-bridge.mjs';
 import { assertValidVenuePrefix } from './state-ahp.mjs';
 import { isAdminActor } from './state-service.mjs';
