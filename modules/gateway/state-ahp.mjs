@@ -302,10 +302,17 @@ export function createAhpControlOps({
       throw new StateStoreError('policy-violation', 'Venue runtime must maintain zero model inference (venueModelRequests === 0)');
     }
     if (Array.isArray(tools)) {
+      const expectedPrefix = `${prefix}_`;
       for (const t of tools) {
         const cleanTool = String(t || '').trim();
         if (RESERVED_CORE_TOOLS.has(cleanTool)) {
           throw new StateStoreError('invalid-input', `Venue tool "${cleanTool}" collides with a reserved core Copilot tool name`);
+        }
+        if (cleanTool && !cleanTool.startsWith(expectedPrefix)) {
+          throw new StateStoreError(
+            'invalid-input',
+            `Venue tool "${cleanTool}" must stay within the Venue's declared "${expectedPrefix}*" namespace`,
+          );
         }
       }
     }
@@ -604,6 +611,14 @@ export function createAhpControlOps({
       }
     }
 
+    // Reject new reservations for terminal/draining sessions (after idempotency replay check above, before any mutation!).
+    if (session.status === 'closed' || session.status === 'draining') {
+      throw new StateStoreError(
+        'conflict',
+        `Session "${sessionId}" is "${session.status}" and cannot reserve new venue attachments`,
+      );
+    }
+
     // Check active attachments on this session (ignoring any whose venue lease has expired).
     for (const att of Object.values(attachments)) {
       if (att.sessionId !== sessionId || att.status === 'detached' || att.status === 'failed') continue;
@@ -659,6 +674,8 @@ export function createAhpControlOps({
 
     const attachmentId = `att-${randomUUID().slice(0, 12)}`;
     const resolvedHostId = hostId || session.metadata?.hostId || session.machineId;
+    const leaseId = (liveLease && venue.lease?.leaseId) || `vlease-${randomUUID().slice(0, 12)}`;
+    const leaseExpiresAt = new Date(now + ttl * 1000).toISOString();
 
     const record = {
       attachmentId,
@@ -666,6 +683,8 @@ export function createAhpControlOps({
       hostId: String(resolvedHostId),
       venueId,
       prefix: effectivePrefix,
+      leaseId,
+      leaseExpiresAt,
       status: runtimeConfirmed ? 'attached' : 'pending',
       idempotencyKey: idempotencyKey ? String(idempotencyKey) : null,
       owner: effectiveOwner,
@@ -680,11 +699,11 @@ export function createAhpControlOps({
     venues[venueId] = deepMergePreservingUnknown(venue, {
       state: runtimeConfirmed ? 'claimed' : 'assigned',
       lease: {
-        leaseId: (liveLease && venue.lease?.leaseId) || `vlease-${randomUUID().slice(0, 12)}`,
+        leaseId,
         owner: record.owner,
         sessionId,
         acquiredAt: nowIso,
-        expiresAt: new Date(now + ttl * 1000).toISOString(),
+        expiresAt: leaseExpiresAt,
       },
       updatedAt: nowIso,
       revision: venue.revision + 1,
