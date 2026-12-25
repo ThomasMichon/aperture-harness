@@ -496,8 +496,35 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
         const v = venuesById.get(a.venueId);
         const repoLabel = v?.metadata?.repo || v?.sourceId || a.prefix;
         const branchLabel = v?.metadata?.branch ? (' · ' + v.metadata.branch) : '';
+        const health = a.connectivity?.health || (a.status === 'attached' ? 'connected' : 'reconnecting');
+        const healthCls = health === 'connected' ? 'ok' : (health === 'reconnecting' ? 'warn' : 'bad');
         const chip = el('div', '', 'wt-chip');
-        chip.append(el('div', repoLabel + branchLabel + ' [' + a.prefix + '_*]', 'wt-name'));
+        const topRow = el('div', '', 'wt-name');
+        topRow.style.display = 'flex';
+        topRow.style.alignItems = 'center';
+        topRow.style.gap = '6px';
+        topRow.append(
+          el('span', repoLabel + branchLabel + ' [' + a.prefix + '_*]'),
+          el('span', health, 'pill ' + healthCls),
+        );
+        const detachBtn = el('button', 'Detach', 'small');
+        detachBtn.type = 'button';
+        detachBtn.style.padding = '1px 6px';
+        detachBtn.style.fontSize = '11px';
+        detachBtn.addEventListener('click', async () => {
+          if (!window.confirm('Detach worktree ' + repoLabel + ' (' + a.prefix + ') from this session?')) return;
+          detachBtn.disabled = true;
+          try {
+            await rpc('venues.detach', { attachmentId: a.attachmentId, reason: 'operator-detach' });
+            appendChatMsg('tool', '', 'Detached ' + repoLabel + ' (' + a.prefix + ') from session.');
+            await refresh();
+          } catch (err) {
+            showAlert('chat-error', 'Detach failed: ' + err.message);
+            detachBtn.disabled = false;
+          }
+        });
+        topRow.append(detachBtn);
+        chip.append(topRow);
         if (v?.workspace) chip.append(el('div', v.workspace, 'wt-path'));
         return chip;
       });

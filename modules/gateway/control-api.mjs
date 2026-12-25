@@ -314,6 +314,25 @@ export const CONTROL_OPERATIONS = Object.freeze([
     },
   },
   {
+    op: 'venues.renew',
+    mcpName: 'aperture_venues_renew',
+    mutating: true,
+    description: 'Renew an active Venue attachment lease and report live connectivity health (connected, reconnecting, degraded) so deliberate attachments stay alive across long sessions.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        attachmentId: { type: 'string' },
+        venueId: { type: 'string' },
+        sessionId: { type: 'string' },
+        leaseId: { type: 'string' },
+        ttlSec: { type: 'integer' },
+        health: { type: 'string', enum: ['connected', 'reconnecting', 'degraded', 'detached'] },
+        reconnectCount: { type: 'integer' },
+        lastError: { type: 'string' },
+      },
+    },
+  },
+  {
     op: 'connections.validate',
     mcpName: 'aperture_connections_validate',
     mutating: false,
@@ -1593,6 +1612,41 @@ export function createControlPlane({
             attachmentId: result.attachmentId,
             sessionId: result.sessionId,
             venueId: result.venueId,
+          });
+          break;
+        }
+        case 'venues.renew': {
+          const initialAtt = typeof params.attachmentId === 'string' && params.attachmentId.trim()
+            ? store.findAttachmentForDetach({ attachmentId: params.attachmentId.trim() })
+            : store.findAttachmentForDetach({ sessionId: params.sessionId, venueId: params.venueId });
+          const lockVenueId = initialAtt?.venueId || params.venueId || '';
+          result = await withVenueLock(lockVenueId, async () => {
+            const existingAtt = initialAtt
+              ? store.findAttachmentForDetach({ attachmentId: initialAtt.attachmentId })
+              : store.findAttachmentForDetach({ sessionId: params.sessionId, venueId: params.venueId });
+            if (!existingAtt) {
+              throw new StateStoreError('not-found', 'Active venue attachment not found for renewal');
+            }
+            assertOwnedOrAdmin(existingAtt, actor, admin, 'venue attachment');
+            const attSession = store.getSession(existingAtt.sessionId);
+            if (attSession) assertMachineAuthorized(attSession.machineId, actor, admin);
+            const v = store.getVenue(existingAtt.venueId);
+            if (v) assertMachineAuthorized(v.machineId, actor, admin);
+            return store.renewAttachmentLease({
+              attachmentId: existingAtt.attachmentId,
+              leaseId: typeof params.leaseId === 'string' ? params.leaseId : null,
+              ttlSec: params.ttlSec,
+              health: typeof params.health === 'string' ? params.health : 'connected',
+              reconnectCount: params.reconnectCount,
+              lastError: typeof params.lastError === 'string' ? params.lastError : undefined,
+            });
+          });
+          emitChange('venue.health', {
+            attachmentId: result.attachmentId,
+            sessionId: result.sessionId,
+            venueId: result.venueId,
+            health: result.connectivity?.health || 'connected',
+            leaseExpiresAt: result.leaseExpiresAt,
           });
           break;
         }
