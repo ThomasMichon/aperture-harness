@@ -20,8 +20,13 @@ export function resolveEsmSpecifierInDir(baseDir, specifier) {
   if (existsSync(pkgJsonPath)) {
     const pkg = JSON.parse(readFileSync(pkgJsonPath, 'utf8'));
     let relTarget = null;
-    if (pkg.exports && typeof pkg.exports === 'object') {
-      const entry = Object.hasOwn(pkg.exports, subpath) ? pkg.exports[subpath] : null;
+    if (typeof pkg.exports === 'string' && subpath === '.') {
+      relTarget = pkg.exports;
+    } else if (pkg.exports && typeof pkg.exports === 'object') {
+      const hasSubpathKeys = Object.keys(pkg.exports).some(k => k.startsWith('.'));
+      const entry = hasSubpathKeys
+        ? (Object.hasOwn(pkg.exports, subpath) ? pkg.exports[subpath] : null)
+        : (subpath === '.' ? pkg.exports : null);
       if (typeof entry === 'string') relTarget = entry;
       else if (entry && typeof entry === 'object') {
         relTarget = entry.import || entry.node || entry.default || null;
