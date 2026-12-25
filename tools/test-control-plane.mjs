@@ -700,10 +700,50 @@ test('[os-boundary] venues.provision + createWorktreeAllocator: creates real mul
       err => err.code === 'forbidden',
     );
 
-    // Web UI shell includes worktree-session form, live AHP Chat panel, and configured namespace CLI command
+    // Central ownership claim was automatically recorded on venues.provision and survives detach!
+    assert.ok(provAlpha.claim);
+    assert.equal(provAlpha.claim.resourceKind, 'worktree');
+    assert.equal(provAlpha.claim.sessionId, 'sess-two-repo');
+    assert.equal(provAlpha.claim.dirtyState, 'clean');
+
+    // Marking a worktree claim dirty blocks silent release (requires-settlement) until settled or explicitly forced
+    const dirtyClaim = await ctrl.call('claims.upsert', {
+      claimId: provAlpha.claim.claimId,
+      sessionId: 'sess-two-repo',
+      resourceKind: 'worktree',
+      resourceId: provAlpha.worktree.assetId,
+      machineId: 'workstation-alloc',
+      dirtyState: 'dirty',
+    });
+    assert.equal(dirtyClaim.status, 'requires-settlement');
+    await assert.rejects(
+      () => ctrl.call('claims.release', { claimId: dirtyClaim.claimId }),
+      err => err.code === 'requires-settlement',
+    );
+
+    // Clean claim releases cleanly; dirty claim can be transferred to another live session or force-released with reason
+    const settledClaim = await ctrl.call('claims.upsert', {
+      claimId: provAlpha.claim.claimId,
+      sessionId: 'sess-two-repo',
+      resourceKind: 'worktree',
+      resourceId: provAlpha.worktree.assetId,
+      machineId: 'workstation-alloc',
+      dirtyState: 'clean',
+    });
+    assert.equal(settledClaim.status, 'active');
+    const released = await ctrl.call('claims.release', { claimId: settledClaim.claimId, reason: 'merged-and-cleaned' });
+    assert.equal(released.status, 'released');
+
+    const snapWithClaims = await ctrl.observatory();
+    assert.ok(Array.isArray(snapWithClaims.claims));
+
+    // Web UI shell includes worktree-session form, live AHP Chat panel, Topology A/B/C toggle, and configured namespace CLI command
     const html = renderObservatoryHtml({ title: 'Test Observatory', namespace: 'demo-ns' });
     assert.match(html, /form-worktree-session/u);
     assert.match(html, /chat-transcript/u);
+    assert.match(html, /topo-mode-a/u);
+    assert.match(html, /topo-mode-b/u);
+    assert.match(html, /topo-mode-c/u);
     assert.match(html, /demo-ns/u);
 
     ctrl.close();

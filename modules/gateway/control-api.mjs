@@ -333,6 +333,74 @@ export const CONTROL_OPERATIONS = Object.freeze([
     },
   },
   {
+    op: 'claims.list',
+    mcpName: 'aperture_claims_list',
+    mutating: false,
+    description: 'List durable ownership claims connecting sessions to allocated worktrees, containers, Codespaces, and PRs.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string' },
+        machineId: { type: 'string' },
+        resourceKind: { type: 'string', enum: ['worktree', 'container', 'codespace', 'pr', 'venue', 'external'] },
+        status: { type: 'string', enum: ['active', 'requires-settlement', 'released', 'transferred'] },
+      },
+    },
+  },
+  {
+    op: 'claims.upsert',
+    mcpName: 'aperture_claims_upsert',
+    mutating: true,
+    description: 'Create or update an ownership claim (including clean/dirty/ahead settlement state or external Codespace/PR resources).',
+    inputSchema: {
+      type: 'object',
+      required: ['sessionId', 'resourceId'],
+      properties: {
+        claimId: { type: 'string' },
+        sessionId: { type: 'string' },
+        resourceKind: { type: 'string', enum: ['worktree', 'container', 'codespace', 'pr', 'venue', 'external'] },
+        resourceId: { type: 'string' },
+        machineId: { type: 'string' },
+        repo: { type: 'string' },
+        branch: { type: 'string' },
+        path: { type: 'string' },
+        venueId: { type: 'string' },
+        dirtyState: { type: 'string', enum: ['clean', 'dirty', 'ahead', 'unknown'] },
+        metadata: { type: 'object' },
+      },
+    },
+  },
+  {
+    op: 'claims.release',
+    mcpName: 'aperture_claims_release',
+    mutating: true,
+    description: 'Release an ownership claim once clean/settled; refuses modified/dirty worktrees unless force is explicitly confirmed with a reason.',
+    inputSchema: {
+      type: 'object',
+      required: ['claimId'],
+      properties: {
+        claimId: { type: 'string' },
+        force: { type: 'boolean' },
+        reason: { type: 'string' },
+      },
+    },
+  },
+  {
+    op: 'claims.transfer',
+    mcpName: 'aperture_claims_transfer',
+    mutating: true,
+    description: 'Transfer an open resource ownership claim atomically from one session to another live session.',
+    inputSchema: {
+      type: 'object',
+      required: ['claimId', 'toSessionId'],
+      properties: {
+        claimId: { type: 'string' },
+        toSessionId: { type: 'string' },
+        reason: { type: 'string' },
+      },
+    },
+  },
+  {
     op: 'connections.validate',
     mcpName: 'aperture_connections_validate',
     mutating: false,
@@ -508,6 +576,10 @@ export function createControlPlane({
     const attachments = filter.machineId
       ? allAttachments.filter(a => sessionIdSet.has(a.sessionId) || venueIdSet.has(a.venueId))
       : allAttachments;
+    const allClaims = typeof store.listClaims === 'function' ? store.listClaims({}) : [];
+    const claims = filter.machineId
+      ? allClaims.filter(c => c.machineId === filter.machineId || sessionIdSet.has(c.sessionId))
+      : allClaims;
 
     return {
       protocol: GATEWAY_CONTROL_PROTOCOL,
@@ -522,6 +594,7 @@ export function createControlPlane({
       worktrees,
       sessions,
       attachments,
+      claims,
     };
   }
 
@@ -1413,6 +1486,23 @@ export function createControlPlane({
               });
             }
 
+            let claim = null;
+            if (targetSession && worktreeAsset && typeof store.upsertClaim === 'function') {
+              claim = store.upsertClaim({
+                sessionId: targetSession.sessionId,
+                resourceKind: 'worktree',
+                resourceId: worktreeAsset.assetId,
+                machineId: source.machineId,
+                repo: worktreeAsset.repo || source.repo || null,
+                branch: worktreeAsset.branch || null,
+                path: worktreeAsset.path || null,
+                venueId: venue.venueId,
+                dirtyState: 'clean',
+                owner: actor.principal,
+                metadata: { sourceId: source.sourceId, prefix: venue.prefix },
+              });
+            }
+
             emitChange('venue.provisioned', {
               sourceId: source.sourceId,
               venueId: venue.venueId,
@@ -1420,12 +1510,14 @@ export function createControlPlane({
               prefix: venue.prefix,
               sessionId: targetSession?.sessionId || null,
               attached: Boolean(attachment && attachment.status === 'attached'),
+              claimId: claim?.claimId || null,
             });
             const finalResult = {
               source,
               worktree: worktreeAsset,
               venue: store.getVenue(venue.venueId),
               attachment,
+              claim,
             };
             if (scopedIdemKey) {
               completedProvisions.set(scopedIdemKey, { fingerprint: provFingerprint, result: finalResult });
@@ -1648,6 +1740,49 @@ export function createControlPlane({
             health: result.connectivity?.health || 'connected',
             leaseExpiresAt: result.leaseExpiresAt,
           });
+          break;
+        }
+        case 'claims.list':
+          result = store.listClaims(params);
+          break;
+        case 'claims.upsert': {
+          const sess = typeof params.sessionId === 'string' ? store.getSession(params.sessionId) : null;
+          if (!sess) throw new StateStoreError('not-found', `Session not found: ${params.sessionId}`);
+          assertMachineAuthorized(sess.machineId, actor, admin);
+          assertOwnedOrAdmin(sess, actor, admin, `session "${params.sessionId}"`);
+          if (params.machineId) assertMachineAuthorized(params.machineId, actor, admin);
+          result = store.upsertClaim({
+            ...params,
+            owner: admin && params.owner ? params.owner : actor.principal,
+          });
+          emitChange('claim.upserted', { claimId: result.claimId, sessionId: result.sessionId, status: result.status });
+          break;
+        }
+        case 'claims.release': {
+          const existing = typeof params.claimId === 'string' ? store.getClaim(params.claimId) : null;
+          if (!existing) throw new StateStoreError('not-found', `Claim not found: ${params.claimId}`);
+          assertOwnedOrAdmin(existing, actor, admin, `claim "${params.claimId}"`);
+          if (existing.machineId) assertMachineAuthorized(existing.machineId, actor, admin);
+          result = store.releaseClaim(params.claimId, {
+            force: Boolean(params.force),
+            reason: typeof params.reason === 'string' ? params.reason : null,
+          });
+          emitChange('claim.released', { claimId: result.claimId, sessionId: result.sessionId });
+          break;
+        }
+        case 'claims.transfer': {
+          const existing = typeof params.claimId === 'string' ? store.getClaim(params.claimId) : null;
+          if (!existing) throw new StateStoreError('not-found', `Claim not found: ${params.claimId}`);
+          assertOwnedOrAdmin(existing, actor, admin, `claim "${params.claimId}"`);
+          const targetSess = typeof params.toSessionId === 'string' ? store.getSession(params.toSessionId) : null;
+          if (!targetSess) throw new StateStoreError('not-found', `Target session not found: ${params.toSessionId}`);
+          assertMachineAuthorized(targetSess.machineId, actor, admin);
+          assertOwnedOrAdmin(targetSess, actor, admin, `session "${params.toSessionId}"`);
+          result = store.transferClaim(params.claimId, {
+            toSessionId: params.toSessionId,
+            reason: typeof params.reason === 'string' ? params.reason : null,
+          });
+          emitChange('claim.transferred', { fromClaimId: params.claimId, toClaimId: result.claim.claimId, toSessionId: params.toSessionId });
           break;
         }
         case 'connections.validate': {
