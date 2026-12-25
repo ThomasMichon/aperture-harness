@@ -150,6 +150,15 @@
       ]
     },
     {
+      "id": "ahp",
+      "kind": "command",
+      "runtime": "node",
+      "entrypoint": "modules/ahp/cli.mjs",
+      "commands": [
+        "ahp"
+      ]
+    },
+    {
       "id": "gateway-connector",
       "kind": "service",
       "runtime": "node",
