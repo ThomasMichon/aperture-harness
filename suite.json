@@ -11,12 +11,12 @@
   "manifestDir": "manifest",
   "release": {
     "version": "0.4.0",
-    "promotedAt": "2026-12-25T00:55:41.746Z"
+    "promotedAt": "2026-12-25T05:02:55.956Z"
   },
   "budgets": {
     "maxFileCount": 500,
-    "totalBytes": 1322522,
-    "fileCount": 63
+    "totalBytes": 1451797,
+    "fileCount": 67
   },
   "resources": {
     "stateDirs": [
@@ -153,6 +153,15 @@
       "entrypoint": "modules/chronicle/cli.mjs",
       "commands": [
         "chronicle"
+      ]
+    },
+    {
+      "id": "ahp",
+      "kind": "command",
+      "runtime": "node",
+      "entrypoint": "modules/ahp/cli.mjs",
+      "commands": [
+        "ahp"
       ]
     },
     {

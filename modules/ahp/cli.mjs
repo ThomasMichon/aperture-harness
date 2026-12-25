@@ -1,0 +1,334 @@
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { hostname, homedir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { openStdioCommandCarrier } from '../gateway/carriers.mjs';
+import { resolveConnectorAuthOnDemand } from '../gateway/cli.mjs';
+import { createGatewayConnector } from '../gateway/connector.mjs';
+import { createGatewayControlClient } from '../gateway/control-api.mjs';
+import { startProductionAhpHost } from './host-runtime.mjs';
+import { startVenueRuntime } from './venue-runtime.mjs';
+import { createWorktreeAllocator, registerWorktreeAllocatorOnGateway } from './worktree-allocator.mjs';
+
+function isRunningInOciContainer() {
+  return Boolean(
+    process.env.container === 'podman'
+    || process.env.container === 'oci'
+    || existsSync('/run/.containerenv')
+    || existsSync('/.dockerenv'),
+  );
+}
+
+function parseArgs(argv) {
+  const positional = [];
+  const flags = {};
+  for (let i = 0; i < argv.length; i++) {
+    const t = argv[i];
+    if (t.startsWith('--')) {
+      const body = t.slice(2);
+      const eq = body.indexOf('=');
+      if (eq !== -1) flags[body.slice(0, eq)] = body.slice(eq + 1);
+      else {
+        const next = argv[i + 1];
+        if (!next || next.startsWith('--')) flags[body] = true;
+        else { flags[body] = next; i++; }
+      }
+    } else {
+      positional.push(t);
+    }
+  }
+  return { positional, flags };
+}
+
+function defaultConnectorConfigPath() {
+  return process.platform === 'win32'
+    ? join(process.env.LOCALAPPDATA || homedir(), 'aperture-harness', 'state', 'gateway-connector', 'gateway-connector.json')
+    : join(homedir(), '.local', 'share', 'aperture-harness', 'state', 'gateway-connector', 'gateway-connector.json');
+}
+
+function resolveConnectorOptions(flags, fallbackMachineId) {
+  const machineId = typeof flags.machine === 'string' && flags.machine.trim() ? flags.machine.trim() : fallbackMachineId;
+  if (typeof flags['gateway-ws'] === 'string' && flags['gateway-ws'].trim()) {
+    const tokFile = typeof flags['gateway-token-file'] === 'string' ? resolve(flags['gateway-token-file']) : null;
+    const tokEnv = typeof flags['gateway-token-env'] === 'string' ? flags['gateway-token-env'].trim() : null;
+    if (!tokFile && !tokEnv) {
+      throw new Error('Direct --gateway-ws mode requires --gateway-token-file or --gateway-token-env');
+    }
+    const getAuth = () => {
+      const token = tokFile
+        ? readFileSync(tokFile, 'utf8').trim()
+        : String(process.env[tokEnv] || '').trim();
+      if (!token) throw new Error('Direct Gateway auth token source is empty');
+      return { scheme: 'bearer', token };
+    };
+    getAuth(); // Fail fast on missing startup token while re-reading fresh on every reconnect.
+    return {
+      machineId,
+      endpoints: [flags['gateway-ws'].trim()],
+      getAuth,
+    };
+  }
+  const cfgPath = typeof flags['connector-config'] === 'string' ? resolve(flags['connector-config']) : defaultConnectorConfigPath();
+  if (!existsSync(cfgPath)) {
+    throw new Error(`No --gateway-ws specified and connector config not found: ${cfgPath}`);
+  }
+  const raw = JSON.parse(readFileSync(cfgPath, 'utf8'));
+  const getAuth = () => resolveConnectorAuthOnDemand(cfgPath, raw.auth || null);
+  let openCarrier = null;
+  if (raw.carrier && typeof raw.carrier === 'object') {
+    if (raw.carrier.type === 'stdio-cmd' && typeof raw.carrier.command === 'string') {
+      const cmd = raw.carrier.command;
+      const cmdArgs = Array.isArray(raw.carrier.args) ? raw.carrier.args.map(String) : [];
+      openCarrier = async () => {
+        const c = openStdioCommandCarrier(cmd, cmdArgs);
+        await c.ready;
+        return c;
+      };
+    } else {
+      throw new Error(`Unsupported connector carrier type in ${cfgPath}: ${String(raw.carrier.type)}`);
+    }
+  }
+  return {
+    machineId,
+    ...(raw.endpoints ? { endpoints: raw.endpoints } : {}),
+    ...(openCarrier ? { openCarrier } : {}),
+    getAuth,
+  };
+}
+
+function waitForShutdown(onShutdown) {
+  const keepAlive = setInterval(() => {}, 60_000);
+  let shuttingDown = false;
+  const run = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    clearInterval(keepAlive);
+    try { await onShutdown(); } catch {}
+    process.exit(0);
+  };
+  process.once('SIGINT', run);
+  process.once('SIGTERM', run);
+}
+
+export async function main(argv) {
+  const { positional, flags } = parseArgs(argv);
+  const [command] = positional;
+
+  if (!command || command === 'help' || flags.help) {
+    console.log('Usage: aperture ahp <host|allocator|venue> [options]');
+    console.log('  host       --host-id <id> --workspace <dir> --base-dir <dir> [--gateway-ws <url> --gateway-token-file <f> | --connector-config <f>] [--model <m>] [--sdk-dir <d>]');
+    console.log('  allocator  --sources-file <json> --worktrees-root <dir> [--machine <id>] [--gateway-ws <url> --gateway-token-file <f> | --connector-config <f>] [--sdk-dir <d>]');
+    console.log('  venue      --venue-id <id> --prefix <p> --workspace <dir> [--gateway-ws <url> --gateway-token-file <f> | --connector-config <f>] [--sdk-dir <d>]');
+    return;
+  }
+
+  const sdkDir = typeof flags['sdk-dir'] === 'string' ? resolve(flags['sdk-dir']) : null;
+  const log = ev => console.log(JSON.stringify(ev));
+
+  if (command === 'host') {
+    const inContainer = isRunningInOciContainer();
+    if (!inContainer && !flags['allow-native-host']) {
+      throw new Error('AHP Host runs inside an OCI container by default (visions/ahp-hosts-and-venues.md). Launch inside rootless Podman or pass --allow-native-host explicitly for local debugging.');
+    }
+    const machineId = typeof flags.machine === 'string' ? flags.machine : `${hostname().toLowerCase()}-ahp-host`;
+    const hostId = typeof flags['host-id'] === 'string' ? flags['host-id'] : machineId;
+    const workspace = typeof flags.workspace === 'string' ? flags.workspace : resolve(join(homedir(), '.aperture', 'ahp-host', 'workspace'));
+    const baseDir = typeof flags['base-dir'] === 'string' ? flags['base-dir'] : resolve(join(homedir(), '.aperture', 'ahp-host', 'state'));
+    const connOpts = resolveConnectorOptions(flags, machineId);
+    const connector = createGatewayConnector(connOpts);
+    await connector.start();
+
+    const host = await startProductionAhpHost({
+      connector,
+      hostId,
+      machineId: connOpts.machineId,
+      computeId: typeof flags['compute-id'] === 'string' ? flags['compute-id'] : hostId,
+      service: typeof flags.service === 'string' ? flags.service : 'ahp-host',
+      controlService: typeof flags['control-service'] === 'string' ? flags['control-service'] : 'ahp-host-control',
+      role: typeof flags.role === 'string' ? flags.role : 'provider',
+      generation: flags.generation ? Number(flags.generation) : Math.floor(Date.now() / 1000),
+      workspace,
+      baseDir,
+      pluginDir: typeof flags['plugin-dir'] === 'string' ? flags['plugin-dir'] : null,
+      harnessMode: typeof flags['harness-mode'] === 'string' ? flags['harness-mode'] : null,
+      stateVolume: typeof flags['state-volume'] === 'string' ? flags['state-volume'] : null,
+      runtime: typeof flags.runtime === 'string' ? flags.runtime : (inContainer ? 'podman' : 'native'),
+      model: typeof flags.model === 'string' ? flags.model : 'claude-haiku-5.5',
+      githubTokenEnv: typeof flags['github-token-env'] === 'string' ? flags['github-token-env'] : null,
+      sdkDir,
+      onLog: log,
+    });
+
+    waitForShutdown(async () => {
+      await host.dispose();
+      await connector.close();
+    });
+    return;
+  }
+
+  if (command === 'allocator') {
+    if (!isRunningInOciContainer() && !flags['allow-native-venue']) {
+      throw new Error('Worktree Venue Allocator defaults to OCI container execution (visions/ahp-hosts-and-venues.md). Run inside a container with mounted repositories or pass --allow-native-venue for an explicit workstation-resident Venue.');
+    }
+    if (typeof flags['sources-file'] !== 'string' || typeof flags['worktrees-root'] !== 'string') {
+      throw new Error('aperture ahp allocator requires --sources-file <json> and --worktrees-root <dir>');
+    }
+    const sourcesDoc = JSON.parse(readFileSync(resolve(flags['sources-file']), 'utf8'));
+    const sources = Array.isArray(sourcesDoc) ? sourcesDoc : (Array.isArray(sourcesDoc.sources) ? sourcesDoc.sources : []);
+    const machineId = typeof flags.machine === 'string' ? flags.machine : `${hostname().toLowerCase()}-allocator`;
+    const connOpts = resolveConnectorOptions(flags, machineId);
+    const connector = createGatewayConnector(connOpts);
+    await connector.start();
+    const controlClient = createGatewayControlClient({ connector });
+
+    const allocator = createWorktreeAllocator({
+      machineId: connOpts.machineId,
+      worktreesRoot: resolve(flags['worktrees-root']),
+      sources,
+      launchVenue: ({ venueId, prefix, workspace, repo, branch }) => startVenueRuntime({
+        venueId,
+        prefix,
+        workspace,
+        repo,
+        branch,
+        sdkDir,
+        connector,
+        onLog: log,
+      }),
+    });
+
+    const reg = await registerWorktreeAllocatorOnGateway({
+      connector,
+      allocator,
+      controlClient,
+      registerSources: flags['no-register-sources'] ? false : true,
+      generation: flags.generation ? Number(flags.generation) : Math.floor(Date.now() / 1000),
+    });
+    log({
+      event: 'venue-allocator-ready',
+      machineId: connOpts.machineId,
+      worktreesRoot: allocator.worktreesRoot,
+      registeredSources: reg.registeredSources.map(s => ({ sourceId: s.sourceId, repo: s.repo, defaultPrefix: s.defaultPrefix })),
+    });
+
+    waitForShutdown(async () => {
+      await allocator.disposeAll();
+      controlClient.close();
+      await connector.close();
+    });
+    return;
+  }
+
+  if (command === 'venue') {
+    if (!isRunningInOciContainer() && !flags['allow-native-venue']) {
+      throw new Error('Standalone Venue runtime defaults to OCI container execution (visions/ahp-hosts-and-venues.md). Run inside a container or pass --allow-native-venue for an explicit workstation-resident Venue.');
+    }
+    if (typeof flags.prefix !== 'string' || typeof flags.workspace !== 'string') {
+      throw new Error('aperture ahp venue requires --prefix <p> and --workspace <dir>');
+    }
+    const venueId = typeof flags['venue-id'] === 'string' ? flags['venue-id'] : `venue-${flags.prefix}-${process.pid}`;
+    const machineId = typeof flags.machine === 'string' ? flags.machine : `${hostname().toLowerCase()}-venue`;
+    const connOpts = resolveConnectorOptions(flags, machineId);
+    const connector = createGatewayConnector(connOpts);
+    await connector.start();
+    const controlClient = createGatewayControlClient({ connector });
+
+    const runtime = await startVenueRuntime({
+      venueId,
+      prefix: flags.prefix,
+      workspace: resolve(flags.workspace),
+      repo: typeof flags.repo === 'string' ? flags.repo : null,
+      branch: typeof flags.branch === 'string' ? flags.branch : null,
+      sdkDir,
+      connector,
+      onLog: log,
+    });
+
+    const venueService = typeof flags.service === 'string' ? flags.service : 'venue';
+    const venueRole = typeof flags.role === 'string' ? flags.role : 'provider';
+    await connector.registerProvider({
+      service: venueService,
+      role: venueRole,
+      generation: flags.generation ? Number(flags.generation) : Math.floor(Date.now() / 1000),
+      capabilities: ['tools-only', 'ahp/1.0', 'zero-inference'],
+      metadata: { venueId, prefix: flags.prefix },
+      async onStream(gwStream, streamMeta) {
+        if (streamMeta?.metadata?.via !== 'hub-control') {
+          return { ok: false, code: 'forbidden', message: 'Venue provider requires Hub gateway-control/1 mediation' };
+        }
+        let buf = '';
+        let chain = Promise.resolve();
+        gwStream.onData(chunk => {
+          buf += (Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)).toString('utf8');
+          let nl;
+          while ((nl = buf.indexOf('\n')) !== -1) {
+            const line = buf.slice(0, nl).trim();
+            buf = buf.slice(nl + 1);
+            if (!line) continue;
+            chain = chain.then(async () => {
+              let req;
+              try { req = JSON.parse(line); } catch (err) {
+                gwStream.write(Buffer.from(`${JSON.stringify({ ok: false, message: err.message })}\n`, 'utf8'));
+                return;
+              }
+              let reply;
+              try {
+                if (req.op === 'status') reply = await runtime.status();
+                else if (req.op === 'venue.attach') reply = { ok: true, ...(await runtime.attach(req)) };
+                else if (req.op === 'venue.detach') { await runtime.detach(req); reply = { ok: true, detached: true }; }
+                else reply = { ok: false, message: `Unsupported op: ${req.op}` };
+              } catch (err) {
+                reply = { ok: false, message: err.message };
+              }
+              gwStream.write(Buffer.from(`${JSON.stringify(reply)}\n`, 'utf8'));
+            }).catch(() => {});
+          }
+        });
+        return { ok: true };
+      },
+    });
+
+    await controlClient.call('venues.upsert', {
+      venueId,
+      machineId: connOpts.machineId,
+      kind: 'static',
+      prefix: flags.prefix,
+      platform: process.platform === 'win32' ? 'windows' : (process.platform === 'darwin' ? 'macos' : 'linux'),
+      workspace: resolve(flags.workspace),
+      tools: runtime.tools,
+      state: 'available',
+      venueModelRequests: 0,
+      metadata: { service: venueService, role: venueRole },
+    });
+
+    log({ event: 'standalone-venue-ready', venueId, machineId: connOpts.machineId, prefix: flags.prefix, tools: runtime.tools });
+    waitForShutdown(async () => {
+      await runtime.dispose();
+      controlClient.close();
+      await connector.close();
+    });
+    return;
+  }
+
+  throw new Error(`Unknown ahp command: ${command}`);
+}
+
+function isInvokedDirectly() {
+  if (!process.argv[1]) return false;
+  try {
+    const selfPath = realpathSync(fileURLToPath(import.meta.url));
+    const entryPath = realpathSync(process.argv[1]);
+    return process.platform === 'win32'
+      ? selfPath.toLowerCase() === entryPath.toLowerCase()
+      : selfPath === entryPath;
+  } catch {
+    return false;
+  }
+}
+
+if (isInvokedDirectly()) {
+  main(process.argv.slice(2)).catch(err => {
+    console.error(err.message);
+    process.exitCode = 1;
+  });
+}
