@@ -1,21 +1,52 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer as createHttpServer } from 'node:http';
-import { mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { hostname, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { openPipeStream } from '../gateway/ssh-bridge.mjs';
 
+export function resolveEsmSpecifierInDir(baseDir, specifier) {
+  const parts = specifier.split('/');
+  const isScoped = specifier.startsWith('@');
+  const pkgName = isScoped ? `${parts[0]}/${parts[1]}` : parts[0];
+  const subpath = isScoped
+    ? (parts.length > 2 ? `./${parts.slice(2).join('/')}` : '.')
+    : (parts.length > 1 ? `./${parts.slice(1).join('/')}` : '.');
+
+  const pkgDir = join(resolve(baseDir), 'node_modules', ...pkgName.split('/'));
+  const pkgJsonPath = join(pkgDir, 'package.json');
+  if (existsSync(pkgJsonPath)) {
+    const pkg = JSON.parse(readFileSync(pkgJsonPath, 'utf8'));
+    let relTarget = null;
+    if (pkg.exports && typeof pkg.exports === 'object') {
+      const entry = Object.hasOwn(pkg.exports, subpath) ? pkg.exports[subpath] : null;
+      if (typeof entry === 'string') relTarget = entry;
+      else if (entry && typeof entry === 'object') {
+        relTarget = entry.import || entry.node || entry.default || null;
+        if (relTarget && typeof relTarget === 'object') relTarget = relTarget.default || relTarget.import || null;
+      }
+    }
+    if (!relTarget && subpath === '.') {
+      relTarget = pkg.module || pkg.main || './index.js';
+    }
+    if (typeof relTarget === 'string') {
+      return pathToFileURL(resolve(pkgDir, relTarget)).href;
+    }
+  }
+  const req = createRequire(join(resolve(baseDir), 'package.json'));
+  return pathToFileURL(req.resolve(specifier)).href;
+}
+
 export async function loadAhpSdkPackages({ sdkDir = null } = {}) {
   const dir = sdkDir || process.env.APERTURE_AHP_SDK_DIR || null;
-  const resolvePkg = specifier => {
-    if (dir) {
-      const req = createRequire(join(resolve(dir), 'package.json'));
-      return pathToFileURL(req.resolve(specifier)).href;
-    }
-    return specifier;
-  };
+  if (dir && process.env.COPILOT_CLI_PATH) {
+    // Prevent an ambient parent Copilot CLI shim path (for example a WinGet link) from overriding
+    // the bundled runtime artifacts inside the explicitly configured --sdk-dir.
+    delete process.env.COPILOT_CLI_PATH;
+  }
+  const resolvePkg = specifier => (dir ? resolveEsmSpecifierInDir(dir, specifier) : specifier);
   const [sdkMod, ahpClientMod, ahpWsMod] = await Promise.all([
     import(resolvePkg('@microsoft/copilot-sdk')),
     import(resolvePkg('@microsoft/agent-host-protocol/client')),
@@ -100,6 +131,7 @@ export async function startVenueRuntime({
     }
 
     venueSession = await venueSdk.createSession({
+      workingDirectory: workspace,
       filesystem: { workingDirectory: workspace },
       model: 'zero/dummy',
       inference: {
