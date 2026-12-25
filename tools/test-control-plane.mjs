@@ -366,9 +366,14 @@ test('Gateway-served HTTP API, SSE events, /ui/ HTML, localhost reverse proxy se
     });
     assert.equal(roHttpMut.status, 403);
 
-    // 2) Localhost reverse proxy enforces per-launch token, Host/Origin, and CSRF headers
+    // 2) Localhost reverse proxy enforces per-launch token, Host/Origin, and CSRF headers, and embeds
+    // the launch token in same-origin localhost /ui HTML (frame-ancestors 'none') so refresh/direct visits never prompt.
     uiProxy = await startLocalUiProxy({ connector: opConn, port: 0 });
     assert.ok(uiProxy.launchUrl.includes(`#token=${uiProxy.launchToken}`));
+    const localUiRes = await fetch(`${uiProxy.baseUrl}/ui`);
+    assert.equal(localUiRes.status, 200);
+    assert.match(localUiRes.headers.get('content-security-policy') || '', /frame-ancestors 'none'/u);
+    assert.ok((await localUiRes.text()).includes(uiProxy.launchToken));
 
     // Missing CSRF rejected
     const noCsrf = await fetch(`${uiProxy.baseUrl}/api/v1/rpc`, {
