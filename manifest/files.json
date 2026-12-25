@@ -1,10 +1,10 @@
 {
   "format": 1,
   "fileCount": 64,
-  "totalBytes": 1487105,
+  "totalBytes": 1491607,
   "files": {
     "modules/ahp/cli.mjs": "ffd0d7f9223ad5081da10dda3afad2737477ca32f24c75024b0f141a4792e144",
-    "modules/ahp/host-runtime.mjs": "6fa10e1c1380061ab841e9dcdf83e10cf3c52b31cc41bc628c1710438a6d59f0",
+    "modules/ahp/host-runtime.mjs": "4ecb441a0eb4af2ab35badb94d76f826e5e49c489f04ac3121f32b67c87514a1",
     "modules/ahp/venue-runtime.mjs": "bbf4a105e6a040cec237c619c702b353bdd9c738f51573e05082ef9db2a74bcd",
     "modules/ahp/worktree-allocator.mjs": "b7930b934aad75a6a3da9f9f20767192d341dbc3620802bf27d481124514c487",
     "modules/bridge/Containerfile": "b10e56d7f1f78dcc5342f80d505562a055d626ef08c2878665a5a7609e46d4de",
@@ -52,7 +52,7 @@
     "modules/gateway/state-service.mjs": "e2226fbe4419280be76537f747964567a08d4d36a117cf8c48ad232655f6db09",
     "modules/gateway/state-store.mjs": "d73a1d03586d42192049532df32bd29e0a7c012b55dc0823cb469a9bafd0fe7c",
     "modules/gateway/state-work.mjs": "6817e43467577cbbbabdaa56a1f0c6fa7797f9e491d0e40617ef8aade2193f68",
-    "modules/gateway/web-ui.mjs": "b01c9815c566f13aea6db319e877f859b22a3b37bddb11572e96f2eea197e07c",
+    "modules/gateway/web-ui.mjs": "0a2f56d5dd784583b7495095e51eb6eebfe3bc80f519e1dfa40365289d8eca03",
     "modules/search/Containerfile": "8a494c71ef6d0a6362e30574cf5bfe3c3ea0566b86be6c938f9ecb65071199bf",
     "modules/search/cli.mjs": "6328139357bfbc10b792e50b7c5dc5a4c0327be86b8dcea6e2c861ec2c9f22dc",
     "modules/search/client.mjs": "fa39b36af0f882f7c760e32a8986eb62e554398505ab36f786d1678ae3c4a02d",

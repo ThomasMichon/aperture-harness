@@ -458,6 +458,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
     let clientSeq = 1;
     let activeWsCleanup = null;
     const partNodes = new Map();
+    const seenTurnIds = new Set();
 
     const transcriptEl = document.getElementById('chat-transcript');
     const wsStatusEl = document.getElementById('chat-ws-status');
@@ -550,6 +551,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
 
       if (activeWsCleanup) { activeWsCleanup('Session switched'); activeWsCleanup = null; }
       partNodes.clear();
+      seenTurnIds.clear();
       chatSessionId = sessionId;
       chatHostId = hostId;
       chatUri = null;
@@ -615,9 +617,17 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
             appendChatMsg('system', 'Session Ready', 'Your workspace is live. Ask the agent to inspect or edit files in the attached worktree(s), or ask it to connect another repository (for example: "Connect odsp-web-harness to this session") to dynamically create and attach a second worktree.');
           } else {
             for (const t of turns) {
-              if (t.userMessage?.text) appendChatMsg('user', 'You', t.userMessage.text);
+              if (t.id) seenTurnIds.add(t.id);
+              if (t.turnId) seenTurnIds.add(t.turnId);
+              const promptText = t.message?.text || t.userMessage?.text || '';
+              if (promptText) appendChatMsg('user', 'You', promptText);
               for (const p of (t.responseParts || [])) {
                 if (p.kind === 'markdown' && p.content) appendChatMsg('assistant', 'Agent', p.content);
+                else if (p.kind === 'toolCall') {
+                  const tcName = p.toolName || p.name || 'tool';
+                  const tcMsg = p.pastTenseMessage || p.invocationMessage || ('Ran ' + tcName);
+                  appendChatMsg('tool', '', '✓ ' + tcMsg);
+                }
               }
             }
           }
@@ -647,7 +657,14 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
         }
         if (msg.method === 'action' && msg.params?.action) {
           const action = msg.params.action;
-          if (action.type === 'chat/responsePart' && action.part?.kind === 'markdown') {
+          if (action.type === 'chat/turnStarted') {
+            const tid = action.turnId;
+            if (!tid || !seenTurnIds.has(tid)) {
+              if (tid) seenTurnIds.add(tid);
+              const txt = action.message?.text || '';
+              if (txt) appendChatMsg('user', 'You', txt);
+            }
+          } else if (action.type === 'chat/responsePart' && action.part?.kind === 'markdown') {
             const key = action.turnId + ':' + action.part.id;
             const body = appendChatMsg('assistant', 'Agent', action.part.content || '');
             partNodes.set(key, body);
@@ -693,6 +710,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       chatInputEl.value = '';
       appendChatMsg('user', 'You', text);
       const turnId = 'turn-' + Date.now() + '-' + Math.random().toString(16).slice(2, 6);
+      seenTurnIds.add(turnId);
       chatWs.send(JSON.stringify({
         jsonrpc: '2.0',
         method: 'dispatchAction',

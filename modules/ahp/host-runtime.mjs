@@ -46,7 +46,8 @@ const AGENT_TOOL_OPS = [
     name: 'aperture_venues_provision',
     op: 'venues.provision',
     defaultSessionId: true,
-    description: 'Create a real durable Git worktree from a declared repository Venue source, launch its zero-inference tool adapter, and attach its prefixed tools (<prefix>_view, <prefix>_grep, <prefix>_glob, <prefix>_edit, <prefix>_create, <prefix>_powershell or <prefix>_bash) directly to this live session. Call aperture_venue_sources_list first if unsure of available sourceId/repo names.',
+    isTerminal: true,
+    description: 'Create a real durable Git worktree from a declared repository Venue source, launch its zero-inference tool adapter, and attach its prefixed tools (<prefix>_view, <prefix>_grep, <prefix>_glob, <prefix>_edit, <prefix>_create, <prefix>_powershell or <prefix>_bash) directly to this live session. Terminal turn-boundary tool: calling it ends the current turn immediately and the Host automatically starts the next turn once the new tools are active in your callable catalog.',
     parameters: {
       type: 'object',
       properties: {
@@ -64,7 +65,8 @@ const AGENT_TOOL_OPS = [
     name: 'aperture_venues_attach',
     op: 'venues.attach',
     defaultSessionId: true,
-    description: 'Attach an existing Venue to this live session so its prefixed tools become callable.',
+    isTerminal: true,
+    description: 'Attach an existing Venue to this live session so its prefixed tools become callable. Terminal turn-boundary tool: calling it ends the current turn immediately and the Host automatically starts the next turn once the new tools are active in your callable catalog.',
     parameters: {
       type: 'object',
       required: ['venueId'],
@@ -111,24 +113,90 @@ const HOST_SYSTEM_GUIDANCE = [
   'Repository workspaces and host filesystems are projected onto this session as zero-inference AHP Venues with collision-free prefixed tools such as `<prefix>_view`, `<prefix>_grep`, `<prefix>_glob`, `<prefix>_edit`, `<prefix>_create`, and `<prefix>_powershell` or `<prefix>_bash`.',
   'When the user asks you to connect another repository or create a worktree for another repo:',
   '1. Call `aperture_venue_sources_list` if you need to see declared repository sources.',
-  '2. Call `aperture_venues_provision` with `repo` (or `sourceId`). `sessionId` defaults to your current live session, so the new durable Git worktree is created and its prefixed tools are attached immediately.',
-  '3. Note that AHP refreshes the model callable tool catalog between turns: if you attach a new Venue mid-turn, confirm the new worktree path, branch, and tool prefix so the user can immediately use those tools on the next turn (or invoke them directly once they appear in your active tool list).',
+  '2. Call `aperture_venues_provision` with `repo` (or `sourceId`). `sessionId` defaults to your current live session.',
+  '3. `aperture_venues_provision` and `aperture_venues_attach` are terminal turn-boundary tools (`isTerminal: true`): calling them immediately ends the current turn while the Host finishes connecting the Venue, and then the Host automatically starts a new turn telling you the newly attached `<prefix>_*` tools are live so you can immediately use them to finish the user request.',
 ].join('\n');
 
-function buildControlToolsForSession({ defineTool, controlClient, getSessionId, onLog }) {
+function schedulePostIdleContinuation({ session, sessionId, prompt, onLog }) {
+  if (!session || typeof session.on !== 'function' || typeof session.send !== 'function') return;
+  let fired = false;
+  let unsub = null;
+  const trigger = () => {
+    if (fired) return;
+    fired = true;
+    if (typeof unsub === 'function') { try { unsub(); } catch {} }
+    clearTimeout(guardTimer);
+    // Allow one brief tick for AHP turn completion + active-client tool refresh before starting the next turn.
+    const nextTurnTimer = setTimeout(() => {
+      if (typeof onLog === 'function') onLog({ event: 'host-venue-auto-continue', sessionId });
+      session.send({ prompt }).catch(err => {
+        if (typeof onLog === 'function') onLog({ event: 'host-venue-auto-continue-error', sessionId, error: err.message });
+      });
+    }, 200);
+    nextTurnTimer.unref();
+  };
+  unsub = session.on('session.idle', trigger);
+  const guardTimer = setTimeout(() => {
+    if (!fired && typeof unsub === 'function') { try { unsub(); } catch {} }
+  }, 15_000);
+  guardTimer.unref();
+}
+
+function buildControlToolsForSession({ defineTool, controlClient, getSessionId, getSession, onLog }) {
   return AGENT_TOOL_OPS.map(spec => defineTool(spec.name, {
     description: spec.description,
     parameters: spec.parameters,
     skipPermission: true,
+    ...(spec.isTerminal ? { isTerminal: true } : {}),
     handler: async rawArgs => {
       const args = rawArgs && typeof rawArgs === 'object' ? { ...rawArgs } : {};
-      if (spec.defaultSessionId && !args.sessionId) {
-        const sid = getSessionId();
-        if (sid) args.sessionId = sid;
+      const currentSid = getSessionId();
+      if (spec.defaultSessionId && !args.sessionId && currentSid) {
+        args.sessionId = currentSid;
       }
       if (typeof onLog === 'function') onLog({ event: 'host-control-tool-call', tool: spec.name, args });
-      const res = await controlClient.call(spec.op, args);
-      return JSON.stringify(res, null, 2);
+
+      if (!spec.isTerminal) {
+        const res = await controlClient.call(spec.op, args);
+        return JSON.stringify(res, null, 2);
+      }
+
+      const session = typeof getSession === 'function' ? getSession() : null;
+      const targetsThisSession = Boolean(currentSid && (!args.sessionId || args.sessionId === currentSid));
+      try {
+        const res = await controlClient.call(spec.op, args);
+        if (targetsThisSession && session) {
+          const venue = res?.venue || null;
+          const att = res?.attachment || (res?.attachmentId ? res : null);
+          const prefix = venue?.prefix || att?.prefix || args.prefix || 'venue';
+          const repo = venue?.metadata?.repo || venue?.sourceId || args.repo || args.sourceId || '';
+          const workspace = venue?.workspace || '';
+          const toolsList = Array.isArray(venue?.tools) && venue.tools.length > 0 ? venue.tools.join(', ') : `${prefix}_*`;
+          const details = [
+            repo ? `repo=${repo}` : null,
+            workspace ? `worktree=${workspace}` : null,
+            `prefix=${prefix}`,
+            `tools=[${toolsList}]`,
+          ].filter(Boolean).join(', ');
+          schedulePostIdleContinuation({
+            session,
+            sessionId: currentSid,
+            prompt: `[Aperture Host] Venue "${prefix}" is now attached (${details}) and its prefixed tools are live in your callable tool catalog. Continue fulfilling the user's request now using these tools.`,
+            onLog,
+          });
+        }
+        return JSON.stringify(res, null, 2);
+      } catch (err) {
+        if (targetsThisSession && session) {
+          schedulePostIdleContinuation({
+            session,
+            sessionId: currentSid,
+            prompt: `[Aperture Host] Venue attachment via ${spec.name} failed: ${err.message}. Report this error clearly to the user.`,
+            onLog,
+          });
+        }
+        return JSON.stringify({ ok: false, error: err.message }, null, 2);
+      }
     },
   }));
 }
@@ -217,11 +285,13 @@ export async function startProductionAhpHost({
 
   async function createManagedSession({ sessionId = null, title = null, modelOverride = null, config = {} } = {}) {
     await ensureHostReady();
+    let boundSession = null;
     let boundSessionId = sessionId || null;
     const tools = buildControlToolsForSession({
       defineTool: sdkPackages.defineTool,
       controlClient,
       getSessionId: () => boundSessionId,
+      getSession: () => boundSession,
       onLog: log,
     });
     const session = await client.createSession({
@@ -240,6 +310,7 @@ export async function startProductionAhpHost({
       },
       permissions: { onRequest: approveAll },
     });
+    boundSession = session;
     boundSessionId = session.sessionId;
     return session;
   }
@@ -307,13 +378,15 @@ export async function startProductionAhpHost({
         allowCreatingNewSessions: true,
         createSession: async ({ config }) => createManagedSession({ config }),
         resumeSession: async ({ sessionId, config }) => {
+          let resumedRef = null;
           const tools = buildControlToolsForSession({
             defineTool: sdkPackages.defineTool,
             controlClient,
             getSessionId: () => sessionId,
+            getSession: () => resumedRef,
             onLog: log,
           });
-          return client.resumeSession(sessionId, {
+          resumedRef = await client.resumeSession(sessionId, {
             ...config,
             tools: {
               ...(config.tools || {}),
@@ -322,6 +395,7 @@ export async function startProductionAhpHost({
             systemMessage: { mode: 'append', content: HOST_SYSTEM_GUIDANCE },
             permissions: { onRequest: approveAll },
           });
+          return resumedRef;
         },
         onExit: exit => log({ event: 'ahp-host-exit', hostId, exit }),
       });
