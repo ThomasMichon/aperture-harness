@@ -489,7 +489,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
             type: 'chat/turnStarted',
             turnId,
             startedAt: new Date().toISOString(),
-            message: { text },
+            message: { text, origin: { kind: 'user' } },
           },
         },
       }));

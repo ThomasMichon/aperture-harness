@@ -112,7 +112,7 @@ const HOST_SYSTEM_GUIDANCE = [
   'When the user asks you to connect another repository or create a worktree for another repo:',
   '1. Call `aperture_venue_sources_list` if you need to see declared repository sources.',
   '2. Call `aperture_venues_provision` with `repo` (or `sourceId`). `sessionId` defaults to your current live session, so the new durable Git worktree is created and its prefixed tools are attached immediately.',
-  '3. Once `aperture_venues_provision` succeeds, immediately inspect or drive the new repository using its newly attached `<prefix>_*` tools.',
+  '3. Note that AHP refreshes the model callable tool catalog between turns: if you attach a new Venue mid-turn, confirm the new worktree path, branch, and tool prefix so the user can immediately use those tools on the next turn (or invoke them directly once they appear in your active tool list).',
 ].join('\n');
 
 function buildControlToolsForSession({ defineTool, controlClient, getSessionId, onLog }) {
