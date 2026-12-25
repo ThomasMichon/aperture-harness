@@ -8,9 +8,13 @@ import {
   encodeControl, encodeData, encodeWsFrame, packLengthPrefixed,
 } from './protocol.mjs';
 import {
+  GATEWAY_CONTROL_PROTOCOL, GATEWAY_CONTROL_SERVICE, createControlPlane,
+} from './control-api.mjs';
+import {
   GATEWAY_STATE_PROTOCOL, GATEWAY_STATE_SERVICE, createGatewayStateStreamSession, isAdminActor,
 } from './state-service.mjs';
 import { createGatewayStateStore } from './state-store.mjs';
+import { createWs101SubprotocolInjector, renderObservatoryHtml } from './web-ui.mjs';
 
 // Aperture Gateway Tunnel Hub (container-ready, zero external dependencies).
 // Providers—including authoritative services co-located on the Gateway host—dial in and
@@ -57,9 +61,156 @@ export function createGatewayHub({
     registeredAtMs: Date.now(),
   } : null;
 
+  const builtinControlProvider = activeStateStore ? {
+    registrationId: 'builtin-gateway-control',
+    connId: null,
+    builtin: GATEWAY_CONTROL_SERVICE,
+    service: GATEWAY_CONTROL_SERVICE,
+    role: 'authority',
+    machineId: assertValidName(hubMachineId, 'hubMachineId'),
+    generation: Number.isSafeInteger(hubGeneration) && hubGeneration >= 1 ? hubGeneration : 1,
+    capabilities: [GATEWAY_CONTROL_PROTOCOL, 'observatory', 'hosts', 'venues', 'sessions', 'connections'],
+    metadata: { schemaVersion: activeStateStore.schemaVersion },
+    registeredAt: new Date().toISOString(),
+    registeredAtMs: Date.now(),
+  } : null;
+
   const connections = new Map(); // connId -> conn
   const registrations = new Map(); // regId -> { registrationId, connId, service, role, machineId, generation, capabilities, metadata, registeredAt }
   const pendingPresenceResync = new Set();
+  const activeSseClients = new Set(); // { res, unsub }
+  const activeAhpProxies = new Set(); // { close() }
+
+  // Opens a Hub-initiated multiplexed stream to a live registered provider (used for
+  // active connection probing, Host acknowledgement, and direct Hub AHP WebSocket proxying).
+  function openHubStream({ service, role = null, machineId = null, actor = null, timeoutMs = 5000 }) {
+    const providerReg = findProvider({ service, role, machineId });
+    if (!providerReg || providerReg.builtin) {
+      return Promise.resolve({
+        ok: false,
+        code: 'provider-not-found',
+        message: `No live provider for service="${service}"${role ? ` role="${role}"` : ''}${machineId ? ` machine="${machineId}"` : ''}`,
+      });
+    }
+    if (Array.isArray(actor?.allowedMachines) && actor.allowedMachines.length > 0 && !actor.allowedMachines.includes('*')) {
+      if (!actor.allowedMachines.includes(providerReg.machineId)) {
+        return Promise.resolve({
+          ok: false,
+          code: 'forbidden',
+          message: `Principal "${actor.principal}" is not authorized to reach machine "${providerReg.machineId}"`,
+        });
+      }
+    }
+    const providerConn = connections.get(providerReg.connId);
+    if (!providerConn) {
+      return Promise.resolve({ ok: false, code: 'provider-offline', message: `Provider connection for "${service}" is offline` });
+    }
+    const providerStreamId = allocateStreamId(providerConn.evenIdState, 0, providerConn.streams);
+    return new Promise(resolveOpen => {
+      let settled = false;
+      let streamClosed = false;
+      const dataListeners = [];
+      const closeListeners = [];
+      const buffered = [];
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        providerConn.streams.delete(providerStreamId);
+        try { providerConn.sendFrame(encodeClose(providerStreamId, 1008, 'open-timeout')); } catch {}
+        resolveOpen({ ok: false, code: 'open-timeout', message: `Provider "${service}" timed out (${timeoutMs}ms)` });
+      }, timeoutMs);
+      timer.unref();
+
+      const streamHandle = {
+        write(chunk) {
+          if (streamClosed || !connections.has(providerConn.id)) return;
+          const raw = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          for (let offset = 0; offset < raw.length; offset += MAX_DATA_CHUNK_BYTES) {
+            providerConn.sendFrame(encodeData(providerStreamId, raw.subarray(offset, Math.min(raw.length, offset + MAX_DATA_CHUNK_BYTES))));
+          }
+        },
+        end(code = 0, reason = '') {
+          if (streamClosed) return;
+          streamClosed = true;
+          providerConn.streams.delete(providerStreamId);
+          try { providerConn.sendFrame(encodeClose(providerStreamId, code, reason)); } catch {}
+          for (const fn of closeListeners) { try { fn({ code, reason }); } catch {} }
+        },
+        onData(fn) {
+          dataListeners.push(fn);
+          if (dataListeners.length === 1 && buffered.length) {
+            for (const b of buffered.splice(0, buffered.length)) fn(b);
+          }
+        },
+        onClose(fn) {
+          closeListeners.push(fn);
+          if (streamClosed) { try { fn({ code: 0, reason: 'closed' }); } catch {} }
+        },
+      };
+
+      providerConn.streams.set(providerStreamId, {
+        side: 'provider',
+        pending: true,
+        providerReg,
+        hubConsumer: {
+          onOpenOk() {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolveOpen({
+              ok: true,
+              stream: streamHandle,
+              providerMachineId: providerReg.machineId,
+              providerRole: providerReg.role,
+              providerGeneration: providerReg.generation,
+            });
+          },
+          onOpenErr(code, message) {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolveOpen({ ok: false, code: code || 'provider-rejected', message: message || 'Provider rejected stream' });
+          },
+          onData(buf) {
+            if (dataListeners.length === 0) buffered.push(buf);
+            else for (const fn of dataListeners) { try { fn(buf); } catch {} }
+          },
+          onClose(info) {
+            if (!settled) {
+              settled = true;
+              clearTimeout(timer);
+              resolveOpen({ ok: false, code: 'provider-closed', message: info?.reason || 'Provider closed before open-ok' });
+            }
+            if (!streamClosed) {
+              streamClosed = true;
+              for (const fn of closeListeners) { try { fn(info || { code: 0, reason: 'closed' }); } catch {} }
+            }
+          },
+        },
+      });
+
+      providerConn.sendFrame(encodeControl({
+        op: 'open',
+        streamId: providerStreamId,
+        service: providerReg.service,
+        role: providerReg.role,
+        registrationId: providerReg.registrationId,
+        consumerPrincipal: actor?.principal || hubMachineId,
+        consumerRoles: Array.isArray(actor?.roles) ? actor.roles : [],
+        consumerMachineId: actor?.machineId ?? null,
+        consumerStateAllowed: true,
+        grant: null,
+        metadata: { via: 'hub-control' },
+      }));
+    });
+  }
+
+  const controlPlane = activeStateStore ? createControlPlane({
+    stateStore: activeStateStore,
+    listLiveProviders: filter => listProviders(filter),
+    openHubStream,
+    statePolicy,
+  }) : null;
 
   function reportStateError(err, ctx) {
     if (err?.code === 'standby-writer') return;
@@ -194,6 +345,9 @@ export function createGatewayHub({
     if (builtinStateProvider && matchesFilter(builtinStateProvider, { service, role, machineId })) {
       matches.push(builtinStateProvider);
     }
+    if (builtinControlProvider && matchesFilter(builtinControlProvider, { service, role, machineId })) {
+      matches.push(builtinControlProvider);
+    }
     for (const reg of registrations.values()) {
       if (!matchesFilter(reg, { service, role, machineId })) continue;
       if (!connections.has(reg.connId)) continue;
@@ -219,17 +373,19 @@ export function createGatewayHub({
 
   function listProviders(filter = {}) {
     const out = [];
-    if (builtinStateProvider && matchesFilter(builtinStateProvider, filter)) {
-      out.push({
-        registrationId: builtinStateProvider.registrationId,
-        service: builtinStateProvider.service,
-        role: builtinStateProvider.role,
-        machineId: builtinStateProvider.machineId,
-        generation: builtinStateProvider.generation,
-        capabilities: builtinStateProvider.capabilities,
-        metadata: builtinStateProvider.metadata,
-        registeredAt: builtinStateProvider.registeredAt,
-      });
+    for (const bp of [builtinStateProvider, builtinControlProvider]) {
+      if (bp && matchesFilter(bp, filter)) {
+        out.push({
+          registrationId: bp.registrationId,
+          service: bp.service,
+          role: bp.role,
+          machineId: bp.machineId,
+          generation: bp.generation,
+          capabilities: bp.capabilities,
+          metadata: bp.metadata,
+          registeredAt: bp.registeredAt,
+        });
+      }
     }
     for (const reg of registrations.values()) {
       if (!connections.has(reg.connId)) continue;
@@ -286,6 +442,8 @@ export function createGatewayHub({
         conn.streams.delete(localId);
         if (splice.builtinSession) {
           splice.builtinSession.onClose();
+        } else if (splice.hubConsumer) {
+          splice.hubConsumer.onClose({ code: 1001, reason: 'peer-disconnected' });
         } else if (splice.peerConn && splice.peerConn.streams.has(splice.peerStreamId)) {
           splice.peerConn.streams.delete(splice.peerStreamId);
           splice.peerConn.sendFrame(encodeClose(splice.peerStreamId, 1001, 'peer-disconnected'));
@@ -376,8 +534,8 @@ export function createGatewayHub({
           try {
             const service = assertValidName(msg.service, 'service');
             const role = assertValidRole(msg.role);
-            if (service === GATEWAY_STATE_SERVICE && role === 'authority') {
-              throw new Error(`Service "${GATEWAY_STATE_SERVICE}" role "authority" is reserved by the Gateway Hub`);
+            if ((service === GATEWAY_STATE_SERVICE || service === GATEWAY_CONTROL_SERVICE) && role === 'authority') {
+              throw new Error(`Service "${service}" role "authority" is reserved by the Gateway Hub`);
             }
             const svcPolicy = providerPolicy && typeof providerPolicy === 'object' ? providerPolicy[service] : null;
             const restrictedDefault = service === 'search' || service === 'chronicle';
@@ -468,35 +626,45 @@ export function createGatewayHub({
             }));
             return;
           }
-          if (providerReg.builtin === GATEWAY_STATE_SERVICE && activeStateStore) {
+          if ((providerReg.builtin === GATEWAY_STATE_SERVICE || providerReg.builtin === GATEWAY_CONTROL_SERVICE) && activeStateStore) {
             if (Array.isArray(statePolicy?.allowedPrincipals) && statePolicy.allowedPrincipals.length > 0 &&
                 !statePolicy.allowedPrincipals.includes(conn.principal)) {
               conn.sendFrame(encodeControl({
                 op: 'open-err',
                 streamId: consumerStreamId,
                 code: 'forbidden',
-                message: `Principal "${conn.principal}" is not authorized for ${GATEWAY_STATE_SERVICE}`,
+                message: `Principal "${conn.principal}" is not authorized for ${providerReg.builtin}`,
               }));
               return;
             }
-            const builtinSession = createGatewayStateStreamSession({
-              stateStore: activeStateStore,
-              actor: { principal: conn.principal, roles: conn.roles, machineId: conn.machineId },
-              policy: statePolicy,
-              sendData: buf => {
-                const raw = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
-                for (let offset = 0; offset < raw.length; offset += MAX_DATA_CHUNK_BYTES) {
-                  const slice = raw.subarray(offset, Math.min(raw.length, offset + MAX_DATA_CHUNK_BYTES));
-                  conn.sendFrame(encodeData(consumerStreamId, slice));
-                }
-              },
-              closeStream: (code, reason) => {
-                if (conn.streams.has(consumerStreamId)) {
-                  conn.streams.delete(consumerStreamId);
-                  conn.sendFrame(encodeClose(consumerStreamId, code, reason));
-                }
-              },
-            });
+            const sendStreamData = buf => {
+              const raw = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
+              for (let offset = 0; offset < raw.length; offset += MAX_DATA_CHUNK_BYTES) {
+                const slice = raw.subarray(offset, Math.min(raw.length, offset + MAX_DATA_CHUNK_BYTES));
+                conn.sendFrame(encodeData(consumerStreamId, slice));
+              }
+            };
+            const closeBuiltInStream = (code, reason) => {
+              if (conn.streams.has(consumerStreamId)) {
+                conn.streams.delete(consumerStreamId);
+                conn.sendFrame(encodeClose(consumerStreamId, code, reason));
+              }
+            };
+            const actor = {
+              principal: conn.principal,
+              roles: conn.roles,
+              machineId: conn.machineId,
+              allowedMachines: conn.allowedMachines,
+            };
+            const builtinSession = providerReg.builtin === GATEWAY_CONTROL_SERVICE
+              ? controlPlane.createStreamSession({ actor, sendData: sendStreamData, closeStream: closeBuiltInStream })
+              : createGatewayStateStreamSession({
+                  stateStore: activeStateStore,
+                  actor,
+                  policy: statePolicy,
+                  sendData: sendStreamData,
+                  closeStream: closeBuiltInStream,
+                });
             conn.streams.set(consumerStreamId, {
               side: 'consumer',
               builtinSession,
@@ -512,6 +680,32 @@ export function createGatewayHub({
               providerAuthEnforced: true,
             }));
             return;
+          }
+
+          // Enforce Host tunnel authorization (write role, Host ownership, machine allowlist) on raw Gateway
+          // stream opens targeting any registered AHP Host so local proxies & `gateway attach` cannot bypass Hub ACLs!
+          if (controlPlane && activeStateStore && !activeStateStore.closed) {
+            const matchedHost = activeStateStore.listHosts({ machineId: providerReg.machineId }).find(
+              h => h.service === providerReg.service && h.role === providerReg.role,
+            );
+            if (matchedHost) {
+              const tunnelActor = {
+                principal: conn.principal,
+                roles: conn.roles,
+                machineId: conn.machineId,
+                allowedMachines: conn.allowedMachines,
+              };
+              const tunnelVerdict = controlPlane.authorizeHostTunnel(matchedHost, tunnelActor);
+              if (!tunnelVerdict.ok) {
+                conn.sendFrame(encodeControl({
+                  op: 'open-err',
+                  streamId: consumerStreamId,
+                  code: 'forbidden',
+                  message: tunnelVerdict.message,
+                }));
+                return;
+              }
+            }
           }
 
           const providerConn = connections.get(providerReg.connId);
@@ -557,6 +751,10 @@ export function createGatewayHub({
           // Only the provider side may approve a pending stream!
           if (!splice || splice.side !== 'provider' || !splice.pending) return;
           splice.pending = false;
+          if (splice.hubConsumer) {
+            splice.hubConsumer.onOpenOk();
+            return;
+          }
           const peerSplice = splice.peerConn.streams.get(splice.peerStreamId);
           if (peerSplice) peerSplice.pending = false;
           splice.peerConn.sendFrame(encodeControl({
@@ -575,6 +773,10 @@ export function createGatewayHub({
           // Only the provider side may reject via open-err!
           if (!splice || splice.side !== 'provider' || !splice.pending) return;
           conn.streams.delete(msg.streamId);
+          if (splice.hubConsumer) {
+            splice.hubConsumer.onOpenErr(msg.code, msg.message);
+            return;
+          }
           splice.peerConn.streams.delete(splice.peerStreamId);
           splice.peerConn.sendFrame(encodeControl({
             op: 'open-err',
@@ -594,6 +796,10 @@ export function createGatewayHub({
           splice.builtinSession.onData(frame.data);
           return;
         }
+        if (splice.hubConsumer) {
+          splice.hubConsumer.onData(frame.data);
+          return;
+        }
         splice.peerConn.sendFrame(encodeData(splice.peerStreamId, frame.data));
         return;
       }
@@ -604,6 +810,10 @@ export function createGatewayHub({
         conn.streams.delete(frame.streamId);
         if (splice.builtinSession) {
           splice.builtinSession.onClose();
+          return;
+        }
+        if (splice.hubConsumer) {
+          splice.hubConsumer.onClose({ code: frame.code, reason: frame.reason });
           return;
         }
         splice.peerConn.streams.delete(splice.peerStreamId);
@@ -621,20 +831,163 @@ export function createGatewayHub({
     return { connId, handleFrame, teardown, destroy: () => conn.destroy() };
   }
 
-  const requestHandler = (req, res) => {
-    if (req.url === '/healthz') {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({
-        ok: true,
-        protocol: PROTOCOL_V1,
-        connections: connections.size,
-        providers: registrations.size + (builtinStateProvider ? 1 : 0),
-        state: activeStateStore && !activeStateStore.closed ? activeStateStore.summary() : null,
-      }));
-      return;
+  const observatoryHtml = renderObservatoryHtml();
+
+  async function authenticateHttpActor(req) {
+    const authHeader = String(req.headers.authorization || '');
+    const m = authHeader.match(/^Bearer\s+(.+)$/iu);
+    if (!m) return { ok: false, status: 401, message: 'Missing Authorization: Bearer token' };
+    const token = m[1].trim();
+    // Try both JWT (`scheme: 'jwt'` for JWT/Authelia verifiers) and static bearer (`scheme: 'bearer'`)
+    // so HTTP/SSE/WS endpoints support every verifier configuration identically to Gateway streams!
+    const looksJwt = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/u.test(token);
+    const schemes = looksJwt ? ['jwt', 'bearer'] : ['bearer', 'jwt'];
+    let lastReason = 'Authentication rejected';
+    for (const scheme of schemes) {
+      try {
+        const verdict = await verifyAuth({
+          auth: { scheme, token },
+          machineId: hubMachineId,
+          instanceId: 'http-api',
+        });
+        if (verdict && verdict.ok) {
+          return {
+            ok: true,
+            actor: {
+              principal: verdict.principal,
+              roles: Array.isArray(verdict.roles) ? verdict.roles : [],
+              allowedMachines: Array.isArray(verdict.allowedMachines) ? [...verdict.allowedMachines] : null,
+              machineId: null,
+            },
+          };
+        }
+        if (verdict?.reason) lastReason = verdict.reason;
+      } catch (err) {
+        lastReason = err?.message || lastReason;
+      }
     }
-    res.writeHead(404);
-    res.end('Not found');
+    return { ok: false, status: 401, message: lastReason };
+  }
+
+  function readHttpJsonBody(req, maxBytes = 256 * 1024) {
+    return new Promise((resolveBody, rejectBody) => {
+      const chunks = [];
+      let total = 0;
+      req.on('data', chunk => {
+        total += chunk.length;
+        if (total > maxBytes) {
+          rejectBody(new Error(`Request body exceeds ${maxBytes} bytes`));
+          req.destroy();
+          return;
+        }
+        chunks.push(chunk);
+      });
+      req.on('end', () => {
+        try { resolveBody(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')); }
+        catch (err) { rejectBody(err); }
+      });
+      req.on('error', rejectBody);
+    });
+  }
+
+  const requestHandler = (req, res) => {
+    Promise.resolve((async () => {
+      const reqPath = (req.url || '/').split('?')[0];
+      if (reqPath === '/healthz') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          ok: true,
+          protocol: PROTOCOL_V1,
+          connections: connections.size,
+          providers: registrations.size + (builtinStateProvider ? 1 : 0) + (builtinControlProvider ? 1 : 0),
+          state: activeStateStore && !activeStateStore.closed ? activeStateStore.summary() : null,
+        }));
+        return;
+      }
+      if (controlPlane && req.method === 'GET' && (reqPath === '/ui' || reqPath === '/ui/')) {
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'X-Frame-Options': 'DENY',
+          'Content-Security-Policy': "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self' ws: wss:;",
+        });
+        res.end(observatoryHtml);
+        return;
+      }
+      if (controlPlane && reqPath === '/api/v1/observatory' && req.method === 'GET') {
+        const authRes = await authenticateHttpActor(req);
+        if (!authRes.ok) {
+          res.writeHead(authRes.status, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, code: 'unauthorized', message: authRes.message }));
+          return;
+        }
+        const reply = await controlPlane.dispatch({ op: 'observatory.snapshot', params: {} }, authRes.actor);
+        res.writeHead(reply.ok ? 200 : (reply.code === 'forbidden' ? 403 : 400), { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify(reply));
+        return;
+      }
+      if (controlPlane && reqPath === '/api/v1/rpc' && req.method === 'POST') {
+        const authRes = await authenticateHttpActor(req);
+        if (!authRes.ok) {
+          res.writeHead(authRes.status, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, code: 'unauthorized', message: authRes.message }));
+          return;
+        }
+        let body;
+        try { body = await readHttpJsonBody(req); }
+        catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, code: 'invalid-json', message: err.message }));
+          return;
+        }
+        const reply = await controlPlane.dispatch(body, authRes.actor);
+        const status = reply.ok ? 200 : (reply.code === 'forbidden' ? 403 : (reply.code === 'not-found' ? 404 : (reply.code === 'conflict' ? 409 : 400)));
+        res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify(reply));
+        return;
+      }
+      if (controlPlane && reqPath === '/api/v1/events' && req.method === 'GET') {
+        const authRes = await authenticateHttpActor(req);
+        if (!authRes.ok) {
+          res.writeHead(authRes.status, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, code: 'unauthorized', message: authRes.message }));
+          return;
+        }
+        const authCheck = await controlPlane.dispatch({ op: 'machines.list', params: { limit: 1 } }, authRes.actor);
+        if (!authCheck.ok) {
+          res.writeHead(403, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(authCheck));
+          return;
+        }
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache, no-store',
+          Connection: 'keep-alive',
+        });
+        res.write(`event: connected\ndata: ${JSON.stringify({ protocol: GATEWAY_CONTROL_PROTOCOL, timestamp: new Date().toISOString() })}\n\n`);
+        const unsub = controlPlane.subscribeEvents(ev => {
+          if (!res.writableEnded) res.write(`event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`);
+        });
+        const sseEntry = { res, unsub };
+        activeSseClients.add(sseEntry);
+        const cleanupSse = () => {
+          activeSseClients.delete(sseEntry);
+          unsub();
+        };
+        req.on('close', cleanupSse);
+        res.on('close', cleanupSse);
+        return;
+      }
+      res.writeHead(404);
+      res.end('Not found');
+    })()).catch(err => {
+      if (!res.headersSent) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, code: 'internal-error', message: err?.message || 'Internal error' }));
+      } else if (!res.writableEnded) {
+        res.end();
+      }
+    });
   };
 
   const server = tls
@@ -645,6 +998,97 @@ export function createGatewayHub({
     const reqPath = (req.url || '/').split('?')[0];
     const wsKey = req.headers['sec-websocket-key'];
     const upgrade = String(req.headers.upgrade || '').toLowerCase();
+
+    // Authenticated direct Hub AHP WebSocket proxy: `/api/v1/hosts/:hostId/ahp`
+    const ahpMatch = controlPlane ? reqPath.match(/^\/api\/v1\/hosts\/([^/]+)\/ahp$/u) : null;
+    if (ahpMatch && upgrade === 'websocket' && typeof wsKey === 'string') {
+      let cleaned = false;
+      let streamCleanup = null;
+      const entry = {
+        close() {
+          if (cleaned) return;
+          cleaned = true;
+          activeAhpProxies.delete(entry);
+          if (streamCleanup) { try { streamCleanup(); } catch {} }
+          if (!socket.destroyed) { try { socket.destroy(); } catch {} }
+        },
+      };
+      activeAhpProxies.add(entry);
+      socket.on('error', () => entry.close());
+      socket.on('close', () => entry.close());
+
+      Promise.resolve((async () => {
+        const wsProto = String(req.headers['sec-websocket-protocol'] || '');
+        const bearerProto = wsProto.split(',').map(s => s.trim()).find(s => s.startsWith('aperture-bearer.'));
+        const synthReq = bearerProto && !req.headers.authorization
+          ? { headers: { authorization: `Bearer ${bearerProto.slice('aperture-bearer.'.length)}` } }
+          : req;
+        const authRes = await authenticateHttpActor(synthReq);
+        if (cleaned || socket.destroyed) return;
+        if (!authRes.ok) {
+          socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+          entry.close();
+          return;
+        }
+        let hostId;
+        try {
+          hostId = decodeURIComponent(ahpMatch[1]);
+        } catch {
+          socket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
+          entry.close();
+          return;
+        }
+        const hostsReply = await controlPlane.dispatch({ op: 'hosts.list', params: {} }, authRes.actor);
+        if (cleaned || socket.destroyed) return;
+        if (!hostsReply.ok) {
+          socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+          entry.close();
+          return;
+        }
+        const host = (hostsReply.result || []).find(h => h.hostId === hostId);
+        if (!host) {
+          socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
+          entry.close();
+          return;
+        }
+        // Opaque AHP tunnel can drive mutating agent turns: enforce write role, Host ownership, and machine authorization!
+        const authCheck = controlPlane.authorizeHostTunnel(host, authRes.actor);
+        if (!authCheck.ok) {
+          socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+          entry.close();
+          return;
+        }
+        const opened = await openHubStream({
+          service: host.service,
+          role: host.role,
+          machineId: host.machineId,
+          actor: authRes.actor,
+          timeoutMs: 10_000,
+        });
+        if (cleaned || socket.destroyed) { if (opened.ok) opened.stream.end(0, 'client-closed'); return; }
+        if (!opened.ok) {
+          socket.write('HTTP/1.1 502 Bad Gateway\r\n\r\n');
+          entry.close();
+          return;
+        }
+        streamCleanup = () => opened.stream.end(0, 'hub-proxy-closed');
+        const forwardToClient = createWs101SubprotocolInjector(
+          bearerProto || null,
+          chunk => { if (!socket.destroyed) socket.write(chunk); },
+        );
+        opened.stream.onData(forwardToClient);
+        opened.stream.onClose(() => entry.close());
+        socket.on('data', chunk => { try { opened.stream.write(chunk); } catch { entry.close(); } });
+        const upgradeReq = `GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: ${req.headers['sec-websocket-version'] || '13'}\r\nSec-WebSocket-Key: ${wsKey}\r\n\r\n`;
+        opened.stream.write(Buffer.from(upgradeReq, 'utf8'));
+        if (head?.length) opened.stream.write(head);
+      })()).catch(() => {
+        if (!socket.destroyed) { try { socket.write('HTTP/1.1 500 Internal Server Error\r\n\r\n'); } catch {} }
+        entry.close();
+      });
+      return;
+    }
+
     if (reqPath !== path || upgrade !== 'websocket' || typeof wsKey !== 'string') {
       socket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
       socket.destroy();
@@ -757,6 +1201,14 @@ export function createGatewayHub({
     },
     close() {
       clearInterval(sweepTimer);
+      for (const sse of [...activeSseClients]) {
+        activeSseClients.delete(sse);
+        try { sse.unsub(); } catch {}
+        try { if (!sse.res.writableEnded) sse.res.end(); } catch {}
+      }
+      for (const proxy of [...activeAhpProxies]) {
+        try { proxy.close(); } catch {}
+      }
       const departedMachines = new Set();
       for (const conn of [...connections.values()]) {
         if (conn.authenticated && conn.machineId) departedMachines.add(conn.machineId);

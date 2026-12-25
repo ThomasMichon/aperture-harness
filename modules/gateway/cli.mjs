@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, watch, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -847,7 +847,265 @@ export async function main(argv) {
     return;
   }
 
-  throw new Error('Commands: serve | connect | status | discover | state | proxy-ssh | ssh-config | admin-init | admin-grant | admin-revoke | keygen-admin | sign-admin-grant');
+  if (command === 'api') {
+    const op = positional[1];
+    if (!op) {
+      const { CONTROL_OPERATIONS } = await import('./control-api.mjs');
+      console.log(JSON.stringify({ operations: CONTROL_OPERATIONS.map(o => ({ op: o.op, mcpName: o.mcpName, mutating: o.mutating, description: o.description })) }, null, 2));
+      return;
+    }
+    const pipePath = resolveClientPipe(flags, runtimeDir);
+    const params = typeof flags.params === 'string' ? JSON.parse(flags.params) : {};
+    const { createGatewayControlClient } = await import('./control-api.mjs');
+    const client = createGatewayControlClient({ pipePath });
+    try {
+      const result = await client.call(op, params);
+      console.log(JSON.stringify({ ok: true, op, result }, null, 2));
+    } finally {
+      client.close();
+    }
+    return;
+  }
+
+  if (command === 'observatory') {
+    const pipePath = resolveClientPipe(flags, runtimeDir);
+    const { createGatewayControlClient } = await import('./control-api.mjs');
+    const client = createGatewayControlClient({ pipePath });
+    try {
+      const snap = await client.observatory(flags.machine ? { machineId: flags.machine } : {});
+      if (flags.format === 'table') {
+        const lines = [
+          `Aperture Observatory (${snap.observedAt}) — rev ${snap.summary?.revision ?? 0}`,
+          `  Machines: ${snap.machines.length} (${snap.summary?.counts?.onlineMachines ?? 0} online) | Live Roles: ${snap.roles.length}`,
+          `  AHP Hosts: ${snap.hosts.length} | Venues: ${snap.venues.length} (Sources: ${snap.venueSources.length})`,
+          `  Repos: ${snap.repos.length} | Worktrees: ${snap.worktrees.length} | Sessions: ${snap.sessions.length}`,
+        ];
+        for (const h of snap.hosts) {
+          lines.push(`  [host] ${h.hostId} @ ${h.machineId} (${h.harnessMode}, live=${h.liveProvider})`);
+        }
+        for (const v of snap.venues) {
+          lines.push(`  [venue] ${v.venueId} @ ${v.machineId} prefix=${v.prefix} state=${v.state} tools=${(v.tools || []).length}`);
+        }
+        for (const s of snap.sessions) {
+          const att = (s.attachments || []).map(a => `${a.venueId}:${a.prefix}`).join(', ') || 'none';
+          lines.push(`  [session] ${s.sessionId} @ ${s.metadata?.hostId || s.machineId} status=${s.status} venues=${att}`);
+        }
+        console.log(lines.join('\n'));
+      } else {
+        console.log(JSON.stringify(snap, null, 2));
+      }
+    } finally {
+      client.close();
+    }
+    return;
+  }
+
+  if (command === 'mcp') {
+    const pipePath = resolveClientPipe(flags, runtimeDir);
+    const { runControlMcpStdio } = await import('./control-mcp.mjs');
+    await runControlMcpStdio({ pipePath });
+    return;
+  }
+
+  if (command === 'ui') {
+    const pipePath = resolveClientPipe(flags, runtimeDir);
+    const { startLocalUiProxy } = await import('./web-ui.mjs');
+    const port = flags.port !== undefined ? Number(flags.port) : 0;
+    const proxy = await startLocalUiProxy({ pipePath, port });
+    console.log(JSON.stringify({
+      event: 'gateway-ui-ready',
+      baseUrl: proxy.baseUrl,
+      launchUrl: proxy.launchUrl,
+      port: proxy.port,
+    }));
+    await new Promise(resolveExit => {
+      const stop = () => { proxy.close().finally(resolveExit); };
+      process.once('SIGINT', stop);
+      process.once('SIGTERM', stop);
+    });
+    return;
+  }
+
+  if (command === 'attach') {
+    const sessionId = positional[1] || flags.session;
+    const pipePath = resolveClientPipe(flags, runtimeDir);
+    let service = flags.service || null;
+    let role = flags.role || null;
+    let targetMachine = flags.machine || null;
+
+    // Resolve the session's owning Host from gateway-control and reject conflicting overrides!
+    if (sessionId) {
+      const { createGatewayControlClient } = await import('./control-api.mjs');
+      const ctrl = createGatewayControlClient({ pipePath });
+      try {
+        const sessions = await ctrl.call('sessions.list', {});
+        const matched = sessions.find(s => s.sessionId === sessionId);
+        if (!matched) {
+          throw new Error(`Session "${sessionId}" not found in gateway-control`);
+        }
+        const resolvedMachine = matched.machineId;
+        const resolvedService = matched.metadata?.hostService || 'ahp-host';
+        const resolvedRole = matched.metadata?.hostRole || 'provider';
+        if (targetMachine && targetMachine !== resolvedMachine) {
+          throw new Error(`Conflicting --machine "${targetMachine}" for session "${sessionId}" (owned by "${resolvedMachine}")`);
+        }
+        if (service && service !== resolvedService) {
+          throw new Error(`Conflicting --service "${service}" for session "${sessionId}" (owned by "${resolvedService}")`);
+        }
+        if (role && role !== resolvedRole) {
+          throw new Error(`Conflicting --role "${role}" for session "${sessionId}" (owned by "${resolvedRole}")`);
+        }
+        targetMachine = resolvedMachine;
+        service = resolvedService;
+        role = resolvedRole;
+      } finally {
+        ctrl.close();
+      }
+    } else {
+      service = service || 'ahp-host';
+      role = role || 'provider';
+    }
+
+    const { createServer: createHttpServer } = await import('node:http');
+    const { timingSafeEqual } = await import('node:crypto');
+    const launchSecret = randomBytes(24).toString('hex');
+    const listenPort = flags.port !== undefined ? Number(flags.port) : 0;
+    let boundPort = listenPort;
+    const activePairs = new Set();
+
+    const relaySrv = createHttpServer((_req, res) => {
+      res.writeHead(426, { 'Content-Type': 'text/plain' });
+      res.end('WebSocket Upgrade Required');
+    });
+    relaySrv.on('upgrade', async (req, socket, head) => {
+      let closed = false;
+      let gwSock = null;
+      const pair = {
+        close() {
+          if (closed) return;
+          closed = true;
+          activePairs.delete(pair);
+          if (gwSock && !gwSock.destroyed) { try { gwSock.destroy(); } catch {} }
+          if (!socket.destroyed) { try { socket.destroy(); } catch {} }
+        },
+      };
+      activePairs.add(pair);
+      socket.on('error', () => pair.close());
+      socket.on('close', () => pair.close());
+
+      const expectedPath = `/${launchSecret}`;
+      const providedPath = (req.url || '/').split('?')[0];
+      const hostOk = req.headers.host === `127.0.0.1:${boundPort}` || req.headers.host === `localhost:${boundPort}`;
+      const originOk = req.headers.origin === undefined
+        || req.headers.origin === `http://127.0.0.1:${boundPort}`
+        || req.headers.origin === `http://localhost:${boundPort}`;
+      const a = Buffer.from(providedPath, 'utf8');
+      const b = Buffer.from(expectedPath, 'utf8');
+      const secretOk = a.length === b.length && timingSafeEqual(a, b);
+      if (!hostOk || !originOk || !secretOk) {
+        socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+        pair.close();
+        return;
+      }
+      try {
+        const opened = await openPipeStream(pipePath, { service, role, machineId: targetMachine });
+        if (closed || socket.destroyed) { opened.socket.destroy(); return; }
+        gwSock = opened.socket;
+        gwSock.on('error', () => pair.close());
+        gwSock.on('close', () => pair.close());
+        const upgradeReq = `GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: ${req.headers['sec-websocket-version'] || '13'}\r\nSec-WebSocket-Key: ${req.headers['sec-websocket-key'] || ''}\r\n\r\n`;
+        gwSock.write(Buffer.from(upgradeReq, 'utf8'));
+        if (head?.length) gwSock.write(head);
+        if (opened.initialData?.length) socket.write(opened.initialData);
+        socket.pipe(gwSock);
+        gwSock.pipe(socket);
+      } catch {
+        if (!socket.destroyed) { try { socket.write('HTTP/1.1 502 Bad Gateway\r\n\r\n'); } catch {} }
+        pair.close();
+      }
+    });
+
+    const closeAllRelays = () => new Promise(resolveClose => {
+      for (const p of [...activePairs]) p.close();
+      relaySrv.close(() => resolveClose());
+    });
+
+    await new Promise((res, rej) => {
+      relaySrv.once('error', rej);
+      relaySrv.listen(listenPort, '127.0.0.1', () => { relaySrv.removeListener('error', rej); res(); });
+    });
+    boundPort = relaySrv.address().port;
+    const ahpUrl = `ws://127.0.0.1:${boundPort}/${launchSecret}`;
+    const copilotArgs = ['--ahp', ahpUrl, ...(sessionId ? ['--resume', sessionId] : [])];
+    console.log(JSON.stringify({
+      event: 'gateway-attach-ready',
+      ahpUrl,
+      service,
+      role,
+      machineId: targetMachine,
+      sessionId: sessionId || null,
+      copilotCommand: `copilot ${copilotArgs.join(' ')}`,
+    }));
+    if (flags['launch-copilot']) {
+      // Spawn asynchronously so the event loop stays free to serve relaySrv WebSocket upgrades,
+      // and always close the relay in `finally` even if spawning fails (e.g. copilot not installed)!
+      try {
+        // Resolve an explicit executable path from caller PATH before constructing the minimal child env!
+        const pathSep = process.platform === 'win32' ? ';' : ':';
+        const candidates = process.platform === 'win32' ? ['copilot.exe', 'copilot.cmd', 'copilot'] : ['copilot'];
+        let copilotExe = 'copilot';
+        for (const dir of String(process.env.PATH || process.env.Path || '').split(pathSep)) {
+          const clean = dir.trim().replace(/^"|"$/gu, '');
+          if (!clean) continue;
+          const hit = candidates.map(c => join(clean, c)).find(p => existsSync(p));
+          if (hit) { copilotExe = hit; break; }
+        }
+        const extraDirs = copilotExe !== 'copilot' ? [dirname(copilotExe)] : [];
+        const copilotEnv = buildAuthCmdCleanEnv(extraDirs);
+        for (const k of ['TERM', 'COLORTERM', 'NO_COLOR', 'LANG', 'LC_ALL']) {
+          if (typeof process.env[k] === 'string' && process.env[k]) copilotEnv[k] = process.env[k];
+        }
+        const isWinBatch = process.platform === 'win32' && /\.(?:cmd|bat)$/iu.test(copilotExe);
+        if (isWinBatch) {
+          for (const arg of copilotArgs) {
+            if (/[&|<>^%!"\r\n]/u.test(String(arg))) {
+              throw new Error(`Refusing unsafe Windows batch argument for copilot launcher: ${arg}`);
+            }
+          }
+        }
+        const spawnExe = isWinBatch ? (process.env.COMSPEC || 'cmd.exe') : copilotExe;
+        const spawnArgs = isWinBatch ? ['/d', '/s', '/c', copilotExe, ...copilotArgs] : copilotArgs;
+        const exitCode = await new Promise((resolveExit, rejectExit) => {
+          const child = spawn(spawnExe, spawnArgs, { stdio: 'inherit', env: copilotEnv });
+          const onSig = () => { try { child.kill('SIGTERM'); } catch {} };
+          process.once('SIGINT', onSig);
+          process.once('SIGTERM', onSig);
+          child.once('error', err => {
+            process.removeListener('SIGINT', onSig);
+            process.removeListener('SIGTERM', onSig);
+            rejectExit(err);
+          });
+          child.once('exit', code => {
+            process.removeListener('SIGINT', onSig);
+            process.removeListener('SIGTERM', onSig);
+            resolveExit(code ?? 0);
+          });
+        });
+        process.exitCode = exitCode;
+      } finally {
+        await closeAllRelays();
+      }
+      return;
+    }
+    await new Promise(resolveExit => {
+      const stop = () => { closeAllRelays().finally(resolveExit); };
+      process.once('SIGINT', stop);
+      process.once('SIGTERM', stop);
+    });
+    return;
+  }
+
+  throw new Error('Commands: serve | connect | status | discover | state | api | observatory | mcp | ui | attach | proxy-ssh | ssh-config | admin-init | admin-grant | admin-revoke | keygen-admin | sign-admin-grant');
 }
 
 function isInvokedDirectly() {
