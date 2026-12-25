@@ -1065,8 +1065,18 @@ export async function main(argv) {
         for (const k of ['TERM', 'COLORTERM', 'NO_COLOR', 'LANG', 'LC_ALL']) {
           if (typeof process.env[k] === 'string' && process.env[k]) copilotEnv[k] = process.env[k];
         }
+        const isWinBatch = process.platform === 'win32' && /\.(?:cmd|bat)$/iu.test(copilotExe);
+        if (isWinBatch) {
+          for (const arg of copilotArgs) {
+            if (/[&|<>^%!"\r\n]/u.test(String(arg))) {
+              throw new Error(`Refusing unsafe Windows batch argument for copilot launcher: ${arg}`);
+            }
+          }
+        }
+        const spawnExe = isWinBatch ? (process.env.COMSPEC || 'cmd.exe') : copilotExe;
+        const spawnArgs = isWinBatch ? ['/d', '/s', '/c', copilotExe, ...copilotArgs] : copilotArgs;
         const exitCode = await new Promise((resolveExit, rejectExit) => {
-          const child = spawn(copilotExe, copilotArgs, { stdio: 'inherit', env: copilotEnv });
+          const child = spawn(spawnExe, spawnArgs, { stdio: 'inherit', env: copilotEnv });
           const onSig = () => { try { child.kill('SIGTERM'); } catch {} };
           process.once('SIGINT', onSig);
           process.once('SIGTERM', onSig);

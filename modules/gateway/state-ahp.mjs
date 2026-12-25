@@ -29,6 +29,14 @@ export function assertValidVenuePrefix(prefix, StateStoreError) {
       `Venue prefix "${prefix}" collides with a reserved core Copilot tool name`,
     );
   }
+  for (const coreTool of RESERVED_CORE_TOOLS) {
+    if (RESERVED_CORE_TOOLS.has(`${prefix}_${coreTool}`)) {
+      throw new StateStoreError(
+        'invalid-input',
+        `Venue prefix "${prefix}" produces reserved core tool name "${prefix}_${coreTool}"`,
+      );
+    }
+  }
   return prefix;
 }
 
@@ -293,6 +301,14 @@ export function createAhpControlOps({
     if (!Number.isInteger(venueModelRequests) || venueModelRequests !== 0) {
       throw new StateStoreError('policy-violation', 'Venue runtime must maintain zero model inference (venueModelRequests === 0)');
     }
+    if (Array.isArray(tools)) {
+      for (const t of tools) {
+        const cleanTool = String(t || '').trim();
+        if (RESERVED_CORE_TOOLS.has(cleanTool)) {
+          throw new StateStoreError('invalid-input', `Venue tool "${cleanTool}" collides with a reserved core Copilot tool name`);
+        }
+      }
+    }
 
     const venues = ensureCollection('venues');
     const existing = venues[venueId] || null;
@@ -314,6 +330,12 @@ export function createAhpControlOps({
         throw new StateStoreError(
           'conflict',
           `Venue "${venueId}" has active attachment(s) on "${existing.machineId}"; detach before relocating to "${machineId}"`,
+        );
+      }
+      if (existing.prefix !== prefix) {
+        throw new StateStoreError(
+          'conflict',
+          `Venue "${venueId}" has active attachment(s) using prefix "${existing.prefix}"; detach before changing prefix to "${prefix}"`,
         );
       }
     }
@@ -589,6 +611,12 @@ export function createAhpControlOps({
       const attLive = Boolean(attVenue && isLeaseLive(attVenue.lease, now) && (!attVenue.lease?.sessionId || attVenue.lease.sessionId === sessionId));
       if (!attLive) continue;
       if (att.venueId === venueId) {
+        if (idempotencyKey && att.idempotencyKey !== String(idempotencyKey)) {
+          throw new StateStoreError(
+            'conflict',
+            `Venue "${venueId}" is already attached to session "${sessionId}" under a different idempotency key`,
+          );
+        }
         if (runtimeConfirmed && att.status === 'pending') {
           const prevAtt = att;
           attachments[att.attachmentId] = deepMergePreservingUnknown(att, {

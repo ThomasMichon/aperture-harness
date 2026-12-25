@@ -722,6 +722,27 @@ export function createControlPlane({
             const cachedAfterQueue = findCachedByIdem();
             if (cachedAfterQueue) return cachedAfterQueue;
 
+            // Compute deterministic session ID ONCE before pre-validation so retries after Hub restarts
+            // recognize their own existing reservation/lease rather than conflicting with themselves!
+            const deterministicSessionId = requestedSessionId || (
+              idemKey
+                ? `sess-${createHash('sha256').update(`${actor.principal}:${host.hostId}:${idemKey}`).digest('hex').slice(0, 12)}`
+                : null
+            );
+            const preExistingSession = deterministicSessionId ? store.getSession(deterministicSessionId) : null;
+            if (preExistingSession) {
+              assertOwnedOrAdmin(preExistingSession, actor, admin, `session "${deterministicSessionId}"`);
+              if (
+                preExistingSession.machineId !== host.machineId
+                || (preExistingSession.metadata?.hostId && preExistingSession.metadata.hostId !== host.hostId)
+              ) {
+                throw new StateStoreError(
+                  'conflict',
+                  `Session "${deterministicSessionId}" already belongs to host "${preExistingSession.metadata?.hostId || preExistingSession.machineId}"`,
+                );
+              }
+            }
+
             // Atomic pre-validation: verify every requested venue's machine & ownership BEFORE contacting Host!
             const venueIds = Array.isArray(params.venueIds) ? [...new Set(params.venueIds.map(String))] : [];
             const seenPrefixes = new Set();
@@ -734,7 +755,7 @@ export function createControlPlane({
                 throw new StateStoreError('conflict', `Venue "${vid}" is draining and cannot be attached`);
               }
               const liveLease = v.lease?.expiresAt && Date.parse(v.lease.expiresAt) > Date.now();
-              if (liveLease && v.lease.sessionId && v.lease.sessionId !== requestedSessionId) {
+              if (liveLease && v.lease.sessionId && v.lease.sessionId !== deterministicSessionId) {
                 throw new StateStoreError('conflict', `Venue "${vid}" holds an active lease for session "${v.lease.sessionId}"`);
               }
               if (seenPrefixes.has(v.prefix)) {
@@ -742,14 +763,6 @@ export function createControlPlane({
               }
               seenPrefixes.add(v.prefix);
             }
-
-            // Derive a deterministic session ID when idempotencyKey is supplied so retries across dropped replies
-            // always target the exact same Host session!
-            const deterministicSessionId = requestedSessionId || (
-              idemKey
-                ? `sess-${createHash('sha256').update(`${actor.principal}:${host.hostId}:${idemKey}`).digest('hex').slice(0, 12)}`
-                : null
-            );
 
             const hostControlService = typeof host.metadata?.controlService === 'string' && host.metadata.controlService.trim()
               ? host.metadata.controlService.trim()
@@ -780,24 +793,23 @@ export function createControlPlane({
             if (cachedAfterAck) return cachedAfterAck;
 
             const sessionId = hostReply.sessionId.trim();
+            const existingAfterAck = store.getSession(sessionId);
+            if (existingAfterAck) {
+              assertOwnedOrAdmin(existingAfterAck, actor, admin, `session "${sessionId}"`);
+              if (
+                existingAfterAck.machineId !== host.machineId
+                || (existingAfterAck.metadata?.hostId && existingAfterAck.metadata.hostId !== host.hostId)
+              ) {
+                throw new StateStoreError('conflict', `Host returned sessionId "${sessionId}" belonging to a different host`);
+              }
+            }
+            // Only compensate by closing the Host session if THIS request actually created it (never close a pre-existing session!).
+            const createdHostSession = !existingAfterAck;
             const reserved = [];
             const runtimeActiveOrUncertain = new Set();
             let session = null;
 
-            // Wrap ALL post-Host persistence & attachment writes in one compensation handler so any failure
-            // closes the live Host session and compensates upstream venue attachments!
             try {
-              const existingAfterAck = store.getSession(sessionId);
-              if (existingAfterAck) {
-                assertOwnedOrAdmin(existingAfterAck, actor, admin, `session "${sessionId}"`);
-                if (
-                  existingAfterAck.machineId !== host.machineId
-                  || (existingAfterAck.metadata?.hostId && existingAfterAck.metadata.hostId !== host.hostId)
-                ) {
-                  throw new StateStoreError('conflict', `Host returned sessionId "${sessionId}" belonging to a different host`);
-                }
-              }
-
               session = store.upsertSession({
                 sessionId,
                 machineId: host.machineId,
@@ -833,7 +845,7 @@ export function createControlPlane({
                 const venueSvc = typeof v?.metadata?.service === 'string' ? v.metadata.service : 'venue';
                 const venueRole = typeof v?.metadata?.role === 'string' ? v.metadata.role : 'provider';
                 const liveVenueProv = listLiveProviders({ service: venueSvc, role: venueRole, machineId: v.machineId })[0];
-                if (!liveVenueProv) continue; // Intentionally stays `pending` until a Venue runtime registers
+                if (!liveVenueProv) continue;
                 const venueAck = await requestProviderJsonRpc({
                   service: venueSvc,
                   role: venueRole,
@@ -847,7 +859,6 @@ export function createControlPlane({
                   try {
                     reserved[reserved.length - 1] = store.confirmAttachment(att.attachmentId);
                   } catch (confirmErr) {
-                    // Concurrent detach cancelled our reservation while awaiting provider ack: compensate runtime!
                     await requestProviderJsonRpc({
                       service: venueSvc,
                       role: venueRole,
@@ -861,7 +872,6 @@ export function createControlPlane({
                 } else if (venueAck.explicitRejection) {
                   throw new StateStoreError('venue-attach-rejected', `Venue "${vid}" rejected attachment: ${venueAck.message || 'rejected'}`);
                 } else {
-                  // Timeout / lost reply: runtime state is unknown — mark uncertain so compensation confirms detach before freeing lease!
                   runtimeActiveOrUncertain.add(att.attachmentId);
                   throw new StateStoreError('venue-attach-uncertain', `Venue "${vid}" attachment outcome unknown: ${venueAck.message || 'timeout'}`);
                 }
@@ -900,29 +910,31 @@ export function createControlPlane({
                   try { store.detachVenue({ attachmentId: created.attachmentId, reason: 'instantiate-rollback' }); } catch {}
                 }
               }
-              const hostCloseAck = await requestProviderJsonRpc({
-                service: hostControlService,
-                role: host.role,
-                machineId: host.machineId,
-                actor,
-                request: { op: 'session.close', sessionId },
-                timeoutMs: 2000,
-              });
-              if (!hostCloseAck.ok) cleanupPending = true;
-              if (session) {
-                try {
-                  store.updateSessionStatus(session.sessionId, {
-                    status: cleanupPending ? 'draining' : 'closed',
-                    metadata: {
-                      ...session.metadata,
-                      hostAcknowledged: false,
-                      instantiationComplete: false,
-                      instantiationFailed: true,
-                      cleanupPending,
-                      idempotencyKey: null,
-                    },
-                  });
-                } catch {}
+              if (createdHostSession) {
+                const hostCloseAck = await requestProviderJsonRpc({
+                  service: hostControlService,
+                  role: host.role,
+                  machineId: host.machineId,
+                  actor,
+                  request: { op: 'session.close', sessionId },
+                  timeoutMs: 2000,
+                });
+                if (!hostCloseAck.ok) cleanupPending = true;
+                if (session) {
+                  try {
+                    store.updateSessionStatus(session.sessionId, {
+                      status: cleanupPending ? 'draining' : 'closed',
+                      metadata: {
+                        ...session.metadata,
+                        hostAcknowledged: false,
+                        instantiationComplete: false,
+                        instantiationFailed: true,
+                        cleanupPending,
+                        idempotencyKey: null,
+                      },
+                    });
+                  } catch {}
+                }
               }
               throw err;
             }
@@ -1046,8 +1058,11 @@ export function createControlPlane({
             const v = store.getVenue(existingAtt.venueId);
             if (v) assertMachineAuthorized(v.machineId, actor, admin);
 
-            // For confirmed `attached` venues, NEVER release the lease unless runtime detachment is confirmed!
-            if (existingAtt.status === 'attached' && v) {
+            // For confirmed `attached` OR uncertain/draining `pending` attachments (e.g. after a timed-out attach),
+            // NEVER release the lease unless runtime detachment is confirmed!
+            const requiresRuntimeCleanup = existingAtt.status === 'attached'
+              || (existingAtt.status === 'pending' && v?.state === 'draining');
+            if (requiresRuntimeCleanup && v) {
               const venueSvc = typeof v.metadata?.service === 'string' ? v.metadata.service : 'venue';
               const venueRole = typeof v.metadata?.role === 'string' ? v.metadata.role : 'provider';
               const liveVenueProv = listLiveProviders({ service: venueSvc, role: venueRole, machineId: v.machineId })[0];
@@ -1214,8 +1229,11 @@ export function createControlPlane({
     }
   }
 
+  const MAX_QUEUED_STREAM_REQUESTS = 32;
+
   function createStreamSession({ actor, sendData, closeStream }) {
     let closed = false;
+    let queued = 0;
     let chain = Promise.resolve();
     const parser = createNdjsonLineParser({
       maxLineBytes: MAX_CONTROL_RPC_BYTES,
@@ -1239,7 +1257,15 @@ export function createControlPlane({
           } catch {}
           return;
         }
+        if (queued >= MAX_QUEUED_STREAM_REQUESTS) {
+          try {
+            sendData(Buffer.from(`${JSON.stringify({ ok: false, id: req?.id ?? null, op: req?.op ?? null, code: 'too-many-requests', message: `Control stream exceeded ${MAX_QUEUED_STREAM_REQUESTS} queued requests` })}\n`, 'utf8'));
+          } catch {}
+          return;
+        }
+        queued += 1;
         chain = chain.then(async () => {
+          queued = Math.max(0, queued - 1);
           if (closed) return;
           const reply = await dispatch(req, actor);
           if (closed) return;
