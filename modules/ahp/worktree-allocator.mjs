@@ -1,8 +1,8 @@
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, realpathSync } from 'node:fs';
-import { hostname } from 'node:os';
-import { basename, isAbsolute, join, relative, resolve } from 'node:path';
+import { homedir, hostname } from 'node:os';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { assertValidVenuePrefix } from '../gateway/state-ahp.mjs';
 import { StateStoreError } from '../gateway/state-store.mjs';
 
@@ -14,10 +14,55 @@ const CLEAN_GIT_ENV_KEYS = [
   'HOME', 'USERPROFILE', 'TMP', 'TEMP', 'TMPDIR', 'LANG', 'LC_ALL', 'TZ',
 ];
 
-export function buildCleanGitEnv(baseEnv = process.env) {
+// Resolves the `git` binary even when invoked under Switchframe's sanitized `suite-cmd` PATH.
+export function resolveGitExecutable({
+  env = process.env,
+  platform = process.platform,
+  homeDir = homedir(),
+  fileExists = existsSync,
+} = {}) {
+  const pathSep = platform === 'win32' ? ';' : ':';
+  const exeName = platform === 'win32' ? 'git.exe' : 'git';
+  const searchDirs = [];
+  for (const dir of String(env.PATH || env.Path || '').split(pathSep)) {
+    const clean = dir.trim().replace(/^"|"$/gu, '');
+    if (clean) searchDirs.push(clean);
+  }
+  if (platform === 'win32') {
+    const progFiles = env.ProgramFiles || env.PROGRAMFILES || join(env.SystemDrive || 'C:', 'Program Files');
+    const progFiles86 = env['ProgramFiles(x86)'] || join(env.SystemDrive || 'C:', 'Program Files (x86)');
+    const localAppData = env.LOCALAPPDATA || join(homeDir, 'AppData', 'Local');
+    searchDirs.push(
+      join(progFiles, 'Git', 'cmd'),
+      join(progFiles, 'Git', 'bin'),
+      join(progFiles86, 'Git', 'cmd'),
+      join(localAppData, 'Programs', 'Git', 'cmd'),
+    );
+  } else {
+    searchDirs.push('/usr/bin', '/usr/local/bin', '/opt/homebrew/bin');
+  }
+  const seen = new Set();
+  for (const dir of searchDirs) {
+    const norm = platform === 'win32' ? dir.toLowerCase() : dir;
+    if (seen.has(norm)) continue;
+    seen.add(norm);
+    const candidate = join(dir, exeName);
+    if (fileExists(candidate)) return candidate;
+  }
+  return 'git';
+}
+
+export function buildCleanGitEnv(baseEnv = process.env, { extraPath = [] } = {}) {
   const env = {};
   for (const key of CLEAN_GIT_ENV_KEYS) {
     if (typeof baseEnv[key] === 'string' && baseEnv[key].length > 0) env[key] = baseEnv[key];
+  }
+  const extras = extraPath.filter(Boolean);
+  if (extras.length > 0) {
+    const sep = process.platform === 'win32' ? ';' : ':';
+    const existing = env.PATH || env.Path || '';
+    env.PATH = [...extras, ...(existing ? [existing] : [])].join(sep);
+    delete env.Path;
   }
   env.GIT_TERMINAL_PROMPT = '0';
   env.GIT_CONFIG_NOSYSTEM = '1';
@@ -58,10 +103,12 @@ export function assertContainedPath(rootDir, targetPath) {
 }
 
 function defaultGitRunner(args, { cwd = null, timeoutMs = 30_000 } = {}) {
+  const gitExe = resolveGitExecutable();
+  const extraPath = gitExe !== 'git' ? [dirname(gitExe)] : [];
   return new Promise(resolveGit => {
-    const child = spawn('git', args, {
+    const child = spawn(gitExe, args, {
       ...(cwd ? { cwd } : {}),
-      env: buildCleanGitEnv(),
+      env: buildCleanGitEnv(process.env, { extraPath }),
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
