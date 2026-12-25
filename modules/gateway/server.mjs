@@ -766,6 +766,10 @@ export function createGatewayHub({
             && statePolicy.allowedPrincipals.length > 0
             && !statePolicy.allowedPrincipals.includes(conn.principal)
           );
+          const safeConsumerMetadata = (msg.metadata && typeof msg.metadata === 'object' && !Array.isArray(msg.metadata))
+            ? { ...msg.metadata }
+            : {};
+          delete safeConsumerMetadata.via;
           providerConn.sendFrame(encodeControl({
             op: 'open',
             streamId: providerStreamId,
@@ -777,7 +781,7 @@ export function createGatewayHub({
             consumerMachineId: conn.machineId,
             consumerStateAllowed,
             grant: msg.grant ?? null,
-            metadata: msg.metadata ?? {},
+            metadata: safeConsumerMetadata,
           }));
           return;
         }

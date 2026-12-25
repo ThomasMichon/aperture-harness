@@ -268,16 +268,17 @@ export async function startProductionAhpHost({
   }
 
   async function ensureHostReady() {
-    // Refresh proactively if the Vault credential is within 120s of expiry and no sessions are active.
+    // Only recycle the SDK client for proactive credential refresh when NO sessions are active so
+    // live chats and Venue transports are never interrupted mid-session.
     const nearExpiry = tokenExpiresAtMs > 0 && Date.now() >= (tokenExpiresAtMs - 120_000);
-    if (host && client && !nearExpiry) return;
+    if (host && client && (!nearExpiry || sessionCache.size > 0)) return;
     if (initPromise) return initPromise;
 
     initPromise = (async () => {
       const copilotToken = await acquireCopilotToken();
       if (!sdkPackages) sdkPackages = await loadAhpSdkPackages({ sdkDir });
 
-      // If refreshing an expired credential on an already-started Host, restart cleanly with the fresh token.
+      // Recycle idle client cleanly and clear stale session/idempotency caches.
       if (host || client) {
         try { await host?.dispose?.(); } catch {}
         try { await client?.stop?.(); } catch {}
@@ -285,6 +286,8 @@ export async function startProductionAhpHost({
         client = null;
         ahpHost = null;
         ahpPort = null;
+        sessionCache.clear();
+        idempotencyMap.clear();
       }
 
       const nextClient = new sdkPackages.CopilotClient({

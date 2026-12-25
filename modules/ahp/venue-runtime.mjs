@@ -83,8 +83,8 @@ export async function startVenueRuntime({
 
     const listedTools = await venueSdk.rpc.tools.list({});
     const nativeCandidates = process.platform === 'win32'
-      ? ['view', 'grep', 'glob', 'edit', 'create', 'powershell']
-      : ['view', 'grep', 'glob', 'edit', 'create', 'bash'];
+      ? ['view', 'grep', 'glob', 'edit', 'create', 'powershell', 'read_powershell']
+      : ['view', 'grep', 'glob', 'edit', 'create', 'bash', 'read_bash'];
 
     for (const tool of listedTools.tools || []) {
       if (!nativeCandidates.includes(tool.name)) continue;
@@ -133,7 +133,17 @@ export async function startVenueRuntime({
     venueModelRequests,
   });
 
-  const activeAttachments = new Map(); // sessionId -> { ahp, transport, subscription, relayServer, sessionUri, clientId, leaseId, expiresAtMs, expiryTimer }
+  const activeAttachments = new Map(); // sessionId -> { ahp, transport, subscription, relayServer, sessionUri, clientId, leaseId, expiresAtMs, expiryTimer, prefix, hostService, hostRole, hostMachineId, disconnected, explicitlyDetached }
+  const toolCallCache = new Map(); // `${sessionId}:${leaseId || ''}:${toolCallId}` -> { promise, result }
+  const MAX_TOOL_CACHE_ENTRIES = 500;
+
+  function cacheToolCall(key, entry) {
+    if (toolCallCache.size >= MAX_TOOL_CACHE_ENTRIES) {
+      const oldest = toolCallCache.keys().next().value;
+      if (oldest !== undefined) toolCallCache.delete(oldest);
+    }
+    toolCallCache.set(key, entry);
+  }
 
   async function detach({ sessionId, leaseId = null, force = false } = {}) {
     const keys = sessionId ? [sessionId] : [...activeAttachments.keys()];
@@ -145,6 +155,7 @@ export async function startVenueRuntime({
         log({ event: 'venue-detach-ignored-superseded', venueId, sessionId: sid, requestedLeaseId: leaseId, activeLeaseId: att.leaseId });
         continue;
       }
+      att.explicitlyDetached = true;
       activeAttachments.delete(sid);
       if (att.expiryTimer) clearTimeout(att.expiryTimer);
       try {
@@ -175,15 +186,36 @@ export async function startVenueRuntime({
     if (expiresAtMs !== null && Date.now() >= expiresAtMs) {
       throw new Error(`Refusing attachment with already-expired lease "${leaseId || ''}" (${req.expiresAt})`);
     }
-    if (activeAttachments.has(sessionId)) {
-      await detach({ sessionId, force: true });
-    }
 
     const hostService = req.hostService || 'ahp-host';
     const hostRole = req.hostRole || 'provider';
     const hostMachineId = req.hostMachineId || null;
     const requestedSessionUri = req.sessionUri || `ahp-session:/${sessionId}`;
     const effectivePrefix = typeof req.prefix === 'string' && req.prefix.trim() ? req.prefix.trim() : prefix;
+
+    // Idempotent replay: return existing healthy attachment without interrupting live calls when lease/prefix/route match.
+    const existing = activeAttachments.get(sessionId);
+    if (
+      existing
+      && !existing.disconnected
+      && existing.leaseId === leaseId
+      && existing.prefix === effectivePrefix
+      && existing.hostService === hostService
+      && existing.hostRole === hostRole
+      && existing.hostMachineId === hostMachineId
+    ) {
+      return {
+        sessionUri: existing.sessionUri,
+        clientId: existing.clientId,
+        prefix: existing.prefix,
+        tools: existing.tools,
+        venueModelRequests,
+        deduplicated: true,
+      };
+    }
+    if (existing) {
+      await detach({ sessionId, force: true });
+    }
     const clientId = `aperture-venue-${venueId}-${process.pid}`;
 
     // Build projected tool list for the requested prefix (normally matches venue prefix).
@@ -267,14 +299,30 @@ export async function startVenueRuntime({
       const subOut = await ahp.subscribe(sessionUri);
       subscription = subOut.subscription;
 
-      const handledCalls = new Set();
       async function handleExecutionRequest(execReq) {
         const callId = execReq.toolCall?.toolCallId;
-        if (!callId || handledCalls.has(callId)) return;
+        if (!callId) return;
         const toolName = execReq.toolCall?.toolName;
         const mapped = activeNativeMap.get(toolName);
         if (!mapped) return;
-        handledCalls.add(callId);
+
+        const cacheKey = `${sessionId}:${leaseId || ''}:${callId}`;
+        const existingCall = toolCallCache.get(cacheKey);
+        if (existingCall) {
+          // Replay completed result (or await in-flight completion) across reconnects without repeating side effects.
+          const replayResult = existingCall.result || (await existingCall.promise);
+          if (replayResult) {
+            try {
+              ahp.dispatch(execReq.chat, {
+                type: 'chat/toolCallComplete',
+                turnId: execReq.turnId,
+                toolCallId: callId,
+                result: replayResult,
+              });
+            } catch {}
+          }
+          return;
+        }
 
         // Enforce attachment lease deadline at tool admission before running any workspace command.
         if (expiresAtMs !== null && Date.now() >= expiresAtMs) {
@@ -306,55 +354,103 @@ export async function startVenueRuntime({
           }
         }
 
-        log({ event: 'venue-tool-executing', venueId, toolName, nativeName: mapped.nativeName, venueModelRequests });
-        try {
-          const execRes = await venueSession.rpc.tools.execute({
-            name: mapped.nativeName,
-            arguments: parsedArgs,
-            toolCallId: callId,
-          });
-          const text = typeof execRes?.textResultForLlm === 'string'
-            ? execRes.textResultForLlm
-            : JSON.stringify(execRes);
-          const isSuccess = execRes?.resultType !== 'failure' && execRes?.resultType !== 'rejected';
-          ahp.dispatch(execReq.chat, {
-            type: 'chat/toolCallComplete',
-            turnId: execReq.turnId,
-            toolCallId: callId,
-            result: {
+        const entry = { promise: null, result: null };
+        entry.promise = (async () => {
+          log({ event: 'venue-tool-executing', venueId, toolName, nativeName: mapped.nativeName, venueModelRequests });
+          try {
+            const execRes = await venueSession.rpc.tools.execute({
+              name: mapped.nativeName,
+              arguments: parsedArgs,
+              toolCallId: callId,
+            });
+            const text = typeof execRes?.textResultForLlm === 'string'
+              ? execRes.textResultForLlm
+              : JSON.stringify(execRes);
+            const isSuccess = execRes?.resultType !== 'failure' && execRes?.resultType !== 'rejected';
+            entry.result = {
               success: isSuccess,
               pastTenseMessage: `Executed ${toolName} on venue ${effectivePrefix} (${hostname()})`,
               content: [{ type: 'text', text }],
-            },
-          });
-          log({ event: 'venue-tool-completed', venueId, toolName, success: isSuccess, venueModelRequests });
-        } catch (err) {
+            };
+            log({ event: 'venue-tool-completed', venueId, toolName, success: isSuccess, venueModelRequests });
+          } catch (err) {
+            entry.result = {
+              success: false,
+              pastTenseMessage: `Failed ${toolName} on venue ${effectivePrefix}`,
+              error: { message: err.message },
+            };
+            log({ event: 'venue-tool-error', venueId, toolName, error: err.message });
+          }
+          return entry.result;
+        })();
+        cacheToolCall(cacheKey, entry);
+
+        const finalResult = await entry.promise;
+        try {
           ahp.dispatch(execReq.chat, {
             type: 'chat/toolCallComplete',
             turnId: execReq.turnId,
             toolCallId: callId,
-            result: {
-              success: false,
-              pastTenseMessage: `Failed ${toolName} on venue ${effectivePrefix}`,
-              error: { message: err.message },
-            },
+            result: finalResult,
           });
-          log({ event: 'venue-tool-error', venueId, toolName, error: err.message });
-        }
+        } catch {}
       }
 
       let confirmResolve;
       const confirmedPromise = new Promise(r => { confirmResolve = r; });
 
-      // Start consumer loop BEFORE dispatching activeClientSet so we catch confirmation immediately.
+      const attRecord = {
+        ahp,
+        transport,
+        subscription,
+        relayServer,
+        sessionUri,
+        clientId,
+        prefix: effectivePrefix,
+        tools: activeTools.map(t => t.name),
+        hostService,
+        hostRole,
+        hostMachineId,
+        leaseId,
+        expiresAtMs,
+        expiryTimer: null,
+        disconnected: false,
+        explicitlyDetached: false,
+      };
+
+      // Start consumer loop BEFORE dispatching activeClientSet so we catch confirmation immediately,
+      // and handle unexpected disconnects by attempting bounded reconnect within the live lease.
       (async () => {
-        for await (const ev of subscription) {
-          if (ev.type === 'action') {
-            const action = ev.params?.action;
-            if (action?.type === 'session/activeClientSet' && action.activeClient?.clientId === clientId) {
-              confirmResolve(true);
-            } else if (action?.type === 'session/inputNeededSet' && action.request?.kind === 'toolClientExecution') {
-              handleExecutionRequest(action.request).catch(err => log({ event: 'venue-exec-error', venueId, error: err.message }));
+        try {
+          for await (const ev of subscription) {
+            if (ev.type === 'action') {
+              const action = ev.params?.action;
+              if (action?.type === 'session/activeClientSet' && action.activeClient?.clientId === clientId) {
+                confirmResolve(true);
+              } else if (action?.type === 'session/inputNeededSet' && action.request?.kind === 'toolClientExecution') {
+                handleExecutionRequest(action.request).catch(err => log({ event: 'venue-exec-error', venueId, error: err.message }));
+              }
+            }
+          }
+        } catch (loopErr) {
+          log({ event: 'venue-subscription-ended', venueId, sessionId, error: loopErr.message });
+        } finally {
+          if (!attRecord.explicitlyDetached && activeAttachments.get(sessionId) === attRecord) {
+            attRecord.disconnected = true;
+            if (expiresAtMs === null || Date.now() < expiresAtMs) {
+              log({ event: 'venue-reconnecting', venueId, sessionId });
+              attach(req).catch(reErr => {
+                log({ event: 'venue-reconnect-failed', venueId, sessionId, error: reErr.message });
+                if (activeAttachments.get(sessionId) === attRecord) {
+                  activeAttachments.delete(sessionId);
+                  if (attRecord.expiryTimer) clearTimeout(attRecord.expiryTimer);
+                  try { relayServer.close(); } catch {}
+                }
+              });
+            } else {
+              activeAttachments.delete(sessionId);
+              if (attRecord.expiryTimer) clearTimeout(attRecord.expiryTimer);
+              try { relayServer.close(); } catch {}
             }
           }
         }
@@ -383,28 +479,16 @@ export async function startVenueRuntime({
         throw new Error(`AHP Host did not confirm session/activeClientSet for venue "${venueId}" within 8s`);
       }
 
-      let expiryTimer = null;
       if (expiresAtMs !== null) {
         const delayMs = Math.max(0, expiresAtMs - Date.now());
-        expiryTimer = setTimeout(() => {
+        attRecord.expiryTimer = setTimeout(() => {
           log({ event: 'venue-lease-expired', venueId, sessionId, leaseId });
           detach({ sessionId, leaseId }).catch(() => {});
         }, Math.min(delayMs, 2_147_483_647));
-        expiryTimer.unref();
+        attRecord.expiryTimer.unref();
       }
 
-      activeAttachments.set(sessionId, {
-        ahp,
-        transport,
-        subscription,
-        relayServer,
-        sessionUri,
-        clientId,
-        prefix: effectivePrefix,
-        leaseId,
-        expiresAtMs,
-        expiryTimer,
-      });
+      activeAttachments.set(sessionId, attRecord);
       log({ event: 'venue-attached', venueId, sessionId, sessionUri, prefix: effectivePrefix, tools: activeTools.map(t => t.name) });
       return {
         sessionUri,

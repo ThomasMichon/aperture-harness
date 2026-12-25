@@ -288,7 +288,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
     let chatUri = null;
     let rpcSeq = 1;
     let clientSeq = 1;
-    const pendingReqs = new Map();
+    let activeWsCleanup = null;
     const partNodes = new Map();
 
     const transcriptEl = document.getElementById('chat-transcript');
@@ -341,21 +341,8 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       banner.replaceChildren(el('div', 'Open in Copilot CLI TUI:', 'who'), box);
     }
 
-    function ahpSendRequest(method, params) {
-      return new Promise((resolveReq, rejectReq) => {
-        if (!chatWs || chatWs.readyState !== WebSocket.OPEN) {
-          rejectReq(new Error('AHP WebSocket is not connected'));
-          return;
-        }
-        const id = rpcSeq++;
-        pendingReqs.set(id, { resolve: resolveReq, reject: rejectReq });
-        chatWs.send(JSON.stringify({ jsonrpc: '2.0', id, method, params }));
-      });
-    }
-
     async function connectChatSession(sessionId, hostId, authoritativeSessionUri = null) {
-      if (chatWs) { try { chatWs.close(); } catch {} chatWs = null; }
-      pendingReqs.clear();
+      if (activeWsCleanup) { activeWsCleanup('Session switched'); activeWsCleanup = null; }
       partNodes.clear();
       chatSessionId = sessionId;
       chatHostId = hostId;
@@ -374,22 +361,45 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
         ? ['aperture-token.' + launchToken]
         : (directBearer ? ['aperture-bearer.' + directBearer] : []);
       const ws = new WebSocket(wsUrl, protocols);
+      const wsPending = new Map();
+      const rejectAllWsPending = reason => {
+        for (const [, entry] of wsPending) entry.reject(new Error(reason));
+        wsPending.clear();
+      };
+      const sendWsRequest = (method, params) => new Promise((resolveReq, rejectReq) => {
+        if (chatWs !== ws || ws.readyState !== WebSocket.OPEN) {
+          rejectReq(new Error('AHP WebSocket is not active'));
+          return;
+        }
+        const id = rpcSeq++;
+        wsPending.set(id, { resolve: resolveReq, reject: rejectReq });
+        ws.send(JSON.stringify({ jsonrpc: '2.0', id, method, params }));
+      });
       chatWs = ws;
+      activeWsCleanup = reason => {
+        rejectAllWsPending(reason);
+        if (chatWs === ws) chatWs = null;
+        try { ws.close(); } catch {}
+      };
 
       ws.addEventListener('open', async () => {
+        if (chatWs !== ws) return;
         try {
           setWsStatus('Initializing AHP...', null);
-          await ahpSendRequest('initialize', {
+          await sendWsRequest('initialize', {
             channel: 'ahp-root://',
             clientId: 'aperture-web-ui-' + Math.random().toString(16).slice(2, 8),
             protocolVersions: ['1.0.0'],
           });
+          if (chatWs !== ws) return;
           const sessionUri = authoritativeSessionUri || ('ahp-session:/' + sessionId);
-          const sessSub = await ahpSendRequest('subscribe', { channel: sessionUri });
+          const sessSub = await sendWsRequest('subscribe', { channel: sessionUri });
+          if (chatWs !== ws) return;
           renderActiveClients(sessSub?.snapshot?.state?.activeClients || []);
           const defaultChat = sessSub?.snapshot?.state?.defaultChat || ('ahp-chat:/' + sessionId + '/default');
           chatUri = defaultChat;
-          const chatSub = await ahpSendRequest('subscribe', { channel: defaultChat });
+          const chatSub = await sendWsRequest('subscribe', { channel: defaultChat });
+          if (chatWs !== ws) return;
           const turns = chatSub?.snapshot?.state?.turns || [];
           for (const t of turns) {
             if (t.userMessage?.text) appendChatMsg('user', 'You', t.userMessage.text);
@@ -402,6 +412,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
           chatSendBtn.disabled = false;
           log('Connected AHP WebSocket to ' + sessionId + ' via host ' + hostId);
         } catch (err) {
+          if (chatWs !== ws) return;
           setWsStatus('Init failed', false);
           appendChatMsg('tool', 'Error', err.message);
           log('AHP chat init error: ' + err.message);
@@ -409,11 +420,12 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       });
 
       ws.addEventListener('message', ev => {
+        if (chatWs !== ws) return;
         let msg;
         try { msg = JSON.parse(String(ev.data)); } catch { return; }
-        if (msg.id !== undefined && pendingReqs.has(msg.id)) {
-          const entry = pendingReqs.get(msg.id);
-          pendingReqs.delete(msg.id);
+        if (msg.id !== undefined && wsPending.has(msg.id)) {
+          const entry = wsPending.get(msg.id);
+          wsPending.delete(msg.id);
           if (msg.error) entry.reject(new Error(msg.error.message || 'AHP RPC error'));
           else entry.resolve(msg.result);
           return;
@@ -450,7 +462,9 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       });
 
       ws.addEventListener('close', () => {
+        rejectAllWsPending('AHP WebSocket closed');
         if (chatWs === ws) {
+          chatWs = null;
           setWsStatus('Disconnected', false);
           chatInputEl.disabled = true;
           chatSendBtn.disabled = true;

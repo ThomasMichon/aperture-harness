@@ -3,6 +3,7 @@ import { hostname, homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { openStdioCommandCarrier } from '../gateway/carriers.mjs';
+import { resolveConnectorAuthOnDemand } from '../gateway/cli.mjs';
 import { createGatewayConnector } from '../gateway/connector.mjs';
 import { createGatewayControlClient } from '../gateway/control-api.mjs';
 import { startProductionAhpHost } from './host-runtime.mjs';
@@ -49,12 +50,22 @@ function resolveConnectorOptions(flags, fallbackMachineId) {
   const machineId = typeof flags.machine === 'string' && flags.machine.trim() ? flags.machine.trim() : fallbackMachineId;
   if (typeof flags['gateway-ws'] === 'string' && flags['gateway-ws'].trim()) {
     const tokFile = typeof flags['gateway-token-file'] === 'string' ? resolve(flags['gateway-token-file']) : null;
-    const token = tokFile ? readFileSync(tokFile, 'utf8').trim() : (typeof flags['gateway-token-env'] === 'string' ? String(process.env[flags['gateway-token-env']] || '').trim() : '');
-    if (!token) throw new Error('Direct --gateway-ws mode requires --gateway-token-file or --gateway-token-env');
+    const tokEnv = typeof flags['gateway-token-env'] === 'string' ? flags['gateway-token-env'].trim() : null;
+    if (!tokFile && !tokEnv) {
+      throw new Error('Direct --gateway-ws mode requires --gateway-token-file or --gateway-token-env');
+    }
+    const getAuth = () => {
+      const token = tokFile
+        ? readFileSync(tokFile, 'utf8').trim()
+        : String(process.env[tokEnv] || '').trim();
+      if (!token) throw new Error('Direct Gateway auth token source is empty');
+      return { scheme: 'bearer', token };
+    };
+    getAuth(); // Fail fast on missing startup token while re-reading fresh on every reconnect.
     return {
       machineId,
       endpoints: [flags['gateway-ws'].trim()],
-      auth: { scheme: 'bearer', token },
+      getAuth,
     };
   }
   const cfgPath = typeof flags['connector-config'] === 'string' ? resolve(flags['connector-config']) : defaultConnectorConfigPath();
@@ -62,10 +73,7 @@ function resolveConnectorOptions(flags, fallbackMachineId) {
     throw new Error(`No --gateway-ws specified and connector config not found: ${cfgPath}`);
   }
   const raw = JSON.parse(readFileSync(cfgPath, 'utf8'));
-  const auth = { ...(raw.auth || {}) };
-  if (auth.tokenFile && !auth.token) {
-    auth.token = readFileSync(resolve(auth.tokenFile), 'utf8').trim();
-  }
+  const getAuth = () => resolveConnectorAuthOnDemand(cfgPath, raw.auth || null);
   let openCarrier = null;
   if (raw.carrier && typeof raw.carrier === 'object') {
     if (raw.carrier.type === 'stdio-cmd' && typeof raw.carrier.command === 'string') {
@@ -84,7 +92,7 @@ function resolveConnectorOptions(flags, fallbackMachineId) {
     machineId,
     ...(raw.endpoints ? { endpoints: raw.endpoints } : {}),
     ...(openCarrier ? { openCarrier } : {}),
-    auth,
+    getAuth,
   };
 }
 
@@ -159,6 +167,9 @@ export async function main(argv) {
   }
 
   if (command === 'allocator') {
+    if (!isRunningInOciContainer() && !flags['allow-native-venue']) {
+      throw new Error('Worktree Venue Allocator defaults to OCI container execution (visions/ahp-hosts-and-venues.md). Run inside a container with mounted repositories or pass --allow-native-venue for an explicit workstation-resident Venue.');
+    }
     if (typeof flags['sources-file'] !== 'string' || typeof flags['worktrees-root'] !== 'string') {
       throw new Error('aperture ahp allocator requires --sources-file <json> and --worktrees-root <dir>');
     }
@@ -209,6 +220,9 @@ export async function main(argv) {
   }
 
   if (command === 'venue') {
+    if (!isRunningInOciContainer() && !flags['allow-native-venue']) {
+      throw new Error('Standalone Venue runtime defaults to OCI container execution (visions/ahp-hosts-and-venues.md). Run inside a container or pass --allow-native-venue for an explicit workstation-resident Venue.');
+    }
     if (typeof flags.prefix !== 'string' || typeof flags.workspace !== 'string') {
       throw new Error('aperture ahp venue requires --prefix <p> and --workspace <dir>');
     }
