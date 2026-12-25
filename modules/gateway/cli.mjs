@@ -911,7 +911,8 @@ export async function main(argv) {
     const pipePath = resolveClientPipe(flags, runtimeDir);
     const { startLocalUiProxy } = await import('./web-ui.mjs');
     const port = flags.port !== undefined ? Number(flags.port) : 0;
-    const proxy = await startLocalUiProxy({ pipePath, port });
+    const namespace = typeof flags.namespace === 'string' ? flags.namespace : '';
+    const proxy = await startLocalUiProxy({ pipePath, port, namespace });
     console.log(JSON.stringify({
       event: 'gateway-ui-ready',
       baseUrl: proxy.baseUrl,

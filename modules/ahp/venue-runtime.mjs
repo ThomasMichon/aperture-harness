@@ -1,0 +1,393 @@
+import { createServer as createHttpServer } from 'node:http';
+import { createServer as createNetServer } from 'node:net';
+import { mkdirSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { hostname, tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { openPipeStream } from '../gateway/ssh-bridge.mjs';
+
+export async function loadAhpSdkPackages({ sdkDir = null } = {}) {
+  const dir = sdkDir || process.env.APERTURE_AHP_SDK_DIR || null;
+  const resolvePkg = specifier => {
+    if (dir) {
+      const req = createRequire(join(resolve(dir), 'package.json'));
+      return pathToFileURL(req.resolve(specifier)).href;
+    }
+    return specifier;
+  };
+  const [sdkMod, ahpClientMod, ahpWsMod] = await Promise.all([
+    import(resolvePkg('@microsoft/copilot-sdk')),
+    import(resolvePkg('@microsoft/agent-host-protocol/client')),
+    import(resolvePkg('@microsoft/agent-host-protocol/ws')),
+  ]);
+  return {
+    CopilotClient: sdkMod.CopilotClient,
+    RuntimeConnection: sdkMod.RuntimeConnection,
+    defineTool: sdkMod.defineTool,
+    AhpClient: ahpClientMod.AhpClient,
+    WebSocketTransport: ahpWsMod.WebSocketTransport,
+  };
+}
+
+/**
+ * Starts a zero-inference tools-only `@microsoft/copilot-sdk` Venue adapter bound to `workspace`.
+ * - Enforces `venueModelRequests === 0` via a counting loopback 503 dummy provider (zero Copilot auth!).
+ * - Exposes `<prefix>_{view,grep,glob,edit,create,bash|powershell}` over AHP 1.0 `session/activeClientSet`.
+ * - Supports dynamic `attach(...)` and `detach(...)` driven by Gateway Control Plane `venues.provision` / `venues.attach`.
+ */
+export async function startVenueRuntime({
+  venueId,
+  prefix,
+  workspace,
+  repo = null,
+  branch = null,
+  baseDir = null,
+  sdkDir = null,
+  connector = null,
+  pipePath = null,
+  onLog = null,
+} = {}) {
+  if (!venueId || !prefix || !workspace) {
+    throw new Error('startVenueRuntime requires venueId, prefix, and workspace');
+  }
+  const log = ev => { if (typeof onLog === 'function') onLog(ev); };
+  const stateDir = resolve(baseDir || join(tmpdir(), `aperture-venue-state-${venueId}-${process.pid}`));
+  mkdirSync(workspace, { recursive: true });
+  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+
+  const { CopilotClient, RuntimeConnection, AhpClient, WebSocketTransport } = await loadAhpSdkPackages({ sdkDir });
+
+  // Zero-inference proof server: any unexpected model call increments venueModelRequests and fails closed with 503.
+  let venueModelRequests = 0;
+  const dummyServer = createHttpServer((_req, res) => {
+    venueModelRequests += 1;
+    res.writeHead(503, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: 'Venue runtime must never make model requests' }));
+  });
+  await new Promise(resolveListen => dummyServer.listen(0, '127.0.0.1', resolveListen));
+  const dummyPort = dummyServer.address().port;
+
+  const approveAll = async () => ({ kind: 'approved' });
+  const venueSdk = new CopilotClient({
+    mode: 'coding-agent',
+    runtime: RuntimeConnection.forDefault({ baseDirectory: stateDir }),
+    github: { useLoggedInUser: false },
+  });
+  await venueSdk.start();
+
+  const listedTools = await venueSdk.rpc.tools.list({});
+  const nativeCandidates = process.platform === 'win32'
+    ? ['view', 'grep', 'glob', 'edit', 'create', 'powershell']
+    : ['view', 'grep', 'glob', 'edit', 'create', 'bash'];
+
+  const nativeMap = new Map();
+  const projectedTools = [];
+  for (const tool of listedTools.tools || []) {
+    if (!nativeCandidates.includes(tool.name)) continue;
+    const prefixed = `${prefix}_${tool.name}`;
+    nativeMap.set(prefixed, { nativeName: tool.name, tool });
+    const repoTag = repo ? ` repo=${repo}` : '';
+    const branchTag = branch ? ` branch=${branch}` : '';
+    projectedTools.push({
+      name: prefixed,
+      description: `[Venue ${prefix} on ${hostname()} (${process.platform}),${repoTag}${branchTag} cwd=${workspace}] ${tool.description || ''}`,
+      inputSchema: tool.parameters || { type: 'object', properties: {} },
+    });
+  }
+
+  const venueSession = await venueSdk.createSession({
+    filesystem: { workingDirectory: workspace },
+    model: 'zero/dummy',
+    inference: {
+      providers: [
+        {
+          name: 'zero',
+          type: 'openai',
+          baseUrl: `http://127.0.0.1:${dummyPort}/v1`,
+          apiKey: 'venue-zero-inference-unused',
+        },
+      ],
+      models: [{ id: 'dummy', provider: 'zero' }],
+    },
+    permissions: { onRequest: approveAll },
+  });
+  await venueSession.rpc.tools.initializeAndValidate();
+
+  log({
+    event: 'venue-runtime-ready',
+    venueId,
+    prefix,
+    workspace,
+    repo,
+    branch,
+    tools: projectedTools.map(t => t.name),
+    venueModelRequests,
+  });
+
+  const activeAttachments = new Map(); // sessionId -> { ahp, transport, relayServer, sessionUri, clientId }
+
+  async function detach({ sessionId } = {}) {
+    const keys = sessionId ? [sessionId] : [...activeAttachments.keys()];
+    for (const sid of keys) {
+      const att = activeAttachments.get(sid);
+      if (!att) continue;
+      activeAttachments.delete(sid);
+      try {
+        att.ahp.dispatch(att.sessionUri, {
+          type: 'session/activeClientSet',
+          activeClient: {
+            clientId: att.clientId,
+            displayName: `Aperture Venue (${prefix} detaching)`,
+            tools: [],
+          },
+        });
+      } catch {}
+      try { await att.subscription?.close?.(); } catch {}
+      try { await att.ahp?.close?.(); } catch {}
+      try { await att.transport?.close?.(); } catch {}
+      try { await new Promise(r => att.relayServer.close(() => r())); } catch {}
+      log({ event: 'venue-detached', venueId, sessionId: sid });
+    }
+  }
+
+  async function attach(req) {
+    const sessionId = String(req.sessionId || '').trim();
+    if (!sessionId) throw new Error('venue.attach requires sessionId');
+    if (activeAttachments.has(sessionId)) {
+      await detach({ sessionId });
+    }
+
+    const hostService = req.hostService || 'ahp-host';
+    const hostRole = req.hostRole || 'provider';
+    const hostMachineId = req.hostMachineId || null;
+    const requestedSessionUri = req.sessionUri || `ahp-session:/${sessionId}`;
+    const effectivePrefix = typeof req.prefix === 'string' && req.prefix.trim() ? req.prefix.trim() : prefix;
+    const clientId = `aperture-venue-${venueId}-${process.pid}`;
+
+    // Build projected tool list for the requested prefix (normally matches venue prefix).
+    const activeNativeMap = new Map();
+    const activeTools = [];
+    for (const [, entry] of nativeMap) {
+      const toolName = `${effectivePrefix}_${entry.nativeName}`;
+      activeNativeMap.set(toolName, entry);
+      const repoTag = repo ? ` repo=${repo}` : '';
+      const branchTag = branch ? ` branch=${branch}` : '';
+      activeTools.push({
+        name: toolName,
+        description: `[Venue ${effectivePrefix} on ${hostname()} (${process.platform}),${repoTag}${branchTag} cwd=${workspace}] ${entry.tool.description || ''}`,
+        inputSchema: entry.tool.parameters || { type: 'object', properties: {} },
+      });
+    }
+
+    const relayServer = createNetServer(sock => {
+      sock.pause();
+      Promise.resolve((async () => {
+        if (connector) {
+          const { stream } = await connector.openStream({
+            service: hostService,
+            role: hostRole,
+            ...(hostMachineId ? { machineId: hostMachineId } : {}),
+          });
+          stream.onData(chunk => { if (!sock.destroyed) sock.write(chunk); });
+          stream.onClose(() => { if (!sock.destroyed) sock.end(); });
+          sock.on('data', chunk => { try { stream.write(chunk); } catch { sock.destroy(); } });
+          sock.on('close', () => stream.end(0, 'venue-closed'));
+          sock.on('error', () => stream.end(1, 'venue-error'));
+          sock.resume();
+        } else if (pipePath) {
+          const { socket: gwSock, initialData } = await openPipeStream(pipePath, {
+            service: hostService,
+            role: hostRole,
+            ...(hostMachineId ? { machineId: hostMachineId } : {}),
+          });
+          gwSock.on('error', () => { if (!sock.destroyed) sock.destroy(); });
+          gwSock.on('close', () => { if (!sock.destroyed) sock.end(); });
+          sock.on('error', () => { if (!gwSock.destroyed) gwSock.destroy(); });
+          sock.on('close', () => { if (!gwSock.destroyed) gwSock.end(); });
+          if (initialData?.length && !sock.destroyed) sock.write(initialData);
+          sock.pipe(gwSock);
+          gwSock.pipe(sock);
+          sock.resume();
+        } else {
+          throw new Error('Venue runtime has neither Gateway connector nor local connector pipePath');
+        }
+      })()).catch(err => {
+        log({ event: 'venue-relay-error', venueId, error: err.message });
+        if (!sock.destroyed) sock.destroy();
+      });
+    });
+
+    await new Promise((resolveListen, rejectListen) => {
+      relayServer.once('error', rejectListen);
+      relayServer.listen(0, '127.0.0.1', () => {
+        relayServer.removeListener('error', rejectListen);
+        resolveListen();
+      });
+    });
+
+    const localUrl = `ws://127.0.0.1:${relayServer.address().port}`;
+    let transport = null;
+    let ahp = null;
+    let subscription = null;
+
+    try {
+      transport = await WebSocketTransport.connect(localUrl);
+      ahp = new AhpClient(transport);
+      ahp.connect();
+      await ahp.initialize({ clientId, protocolVersions: ['1.0.0'] });
+
+      let sessionUri = requestedSessionUri;
+      const sessionsRes = await ahp.request('listSessions', { channel: 'ahp-root://' });
+      const items = sessionsRes?.items || sessionsRes?.sessions || [];
+      const matched = items.find(s => s.resource === requestedSessionUri || s.resource?.endsWith(`/${sessionId}`));
+      if (matched?.resource) sessionUri = matched.resource;
+
+      const subOut = await ahp.subscribe(sessionUri);
+      subscription = subOut.subscription;
+
+      const handledCalls = new Set();
+      async function handleExecutionRequest(execReq) {
+        const callId = execReq.toolCall?.toolCallId;
+        if (!callId || handledCalls.has(callId)) return;
+        const toolName = execReq.toolCall?.toolName;
+        const mapped = activeNativeMap.get(toolName);
+        if (!mapped) return;
+        handledCalls.add(callId);
+
+        let parsedArgs = {};
+        const rawInput = execReq.toolCall?.toolInput;
+        if (typeof rawInput === 'string') {
+          try { parsedArgs = JSON.parse(rawInput); } catch { parsedArgs = {}; }
+        } else if (rawInput && typeof rawInput === 'object') {
+          if (typeof rawInput.inline === 'string') {
+            try { parsedArgs = JSON.parse(rawInput.inline); } catch { parsedArgs = {}; }
+          } else if (typeof rawInput.value === 'string') {
+            try { parsedArgs = JSON.parse(rawInput.value); } catch { parsedArgs = {}; }
+          } else {
+            parsedArgs = rawInput;
+          }
+        }
+
+        log({ event: 'venue-tool-executing', venueId, toolName, nativeName: mapped.nativeName, venueModelRequests });
+        try {
+          const execRes = await venueSession.rpc.tools.execute({
+            name: mapped.nativeName,
+            arguments: parsedArgs,
+            toolCallId: callId,
+          });
+          const text = typeof execRes?.textResultForLlm === 'string'
+            ? execRes.textResultForLlm
+            : JSON.stringify(execRes);
+          const isSuccess = execRes?.resultType !== 'failure' && execRes?.resultType !== 'rejected';
+          ahp.dispatch(execReq.chat, {
+            type: 'chat/toolCallComplete',
+            turnId: execReq.turnId,
+            toolCallId: callId,
+            result: {
+              success: isSuccess,
+              pastTenseMessage: `Executed ${toolName} on venue ${effectivePrefix} (${hostname()})`,
+              content: [{ type: 'text', text }],
+            },
+          });
+          log({ event: 'venue-tool-completed', venueId, toolName, success: isSuccess, venueModelRequests });
+        } catch (err) {
+          ahp.dispatch(execReq.chat, {
+            type: 'chat/toolCallComplete',
+            turnId: execReq.turnId,
+            toolCallId: callId,
+            result: {
+              success: false,
+              pastTenseMessage: `Failed ${toolName} on venue ${effectivePrefix}`,
+              error: { message: err.message },
+            },
+          });
+          log({ event: 'venue-tool-error', venueId, toolName, error: err.message });
+        }
+      }
+
+      let confirmResolve;
+      const confirmedPromise = new Promise(r => { confirmResolve = r; });
+
+      // Start consumer loop BEFORE dispatching activeClientSet so we catch confirmation immediately.
+      (async () => {
+        for await (const ev of subscription) {
+          if (ev.type === 'action') {
+            const action = ev.params?.action;
+            if (action?.type === 'session/activeClientSet' && action.activeClient?.clientId === clientId) {
+              confirmResolve(true);
+            } else if (action?.type === 'session/inputNeededSet' && action.request?.kind === 'toolClientExecution') {
+              handleExecutionRequest(action.request).catch(err => log({ event: 'venue-exec-error', venueId, error: err.message }));
+            }
+          }
+        }
+      })().catch(() => {});
+
+      for (const pending of subOut?.result?.snapshot?.state?.inputNeeded || []) {
+        if (pending.kind === 'toolClientExecution') {
+          handleExecutionRequest(pending).catch(() => {});
+        }
+      }
+
+      ahp.dispatch(sessionUri, {
+        type: 'session/activeClientSet',
+        activeClient: {
+          clientId,
+          displayName: `Aperture Venue (${effectivePrefix}${repo ? ` · ${repo}` : ''} @ ${hostname()})`,
+          tools: activeTools,
+        },
+      });
+
+      const confirmed = await Promise.race([
+        confirmedPromise,
+        new Promise(r => setTimeout(() => r(false), 8000)),
+      ]);
+      if (!confirmed) {
+        throw new Error(`AHP Host did not confirm session/activeClientSet for venue "${venueId}" within 8s`);
+      }
+
+      activeAttachments.set(sessionId, { ahp, transport, subscription, relayServer, sessionUri, clientId, prefix: effectivePrefix });
+      log({ event: 'venue-attached', venueId, sessionId, sessionUri, prefix: effectivePrefix, tools: activeTools.map(t => t.name) });
+      return {
+        sessionUri,
+        clientId,
+        prefix: effectivePrefix,
+        tools: activeTools.map(t => t.name),
+        venueModelRequests,
+      };
+    } catch (err) {
+      try { await subscription?.close?.(); } catch {}
+      try { await ahp?.close?.(); } catch {}
+      try { await transport?.close?.(); } catch {}
+      try { await new Promise(r => relayServer.close(() => r())); } catch {}
+      throw err;
+    }
+  }
+
+  return {
+    venueId,
+    prefix,
+    workspace,
+    tools: projectedTools.map(t => t.name),
+    attach,
+    detach,
+    async status() {
+      return {
+        ok: true,
+        venueId,
+        prefix,
+        workspace,
+        repo,
+        branch,
+        tools: projectedTools.map(t => t.name),
+        venueModelRequests,
+        attachedSessions: [...activeAttachments.keys()],
+      };
+    },
+    async dispose() {
+      await detach({});
+      try { await venueSdk.stop(); } catch {}
+      try { await new Promise(r => dummyServer.close(() => r())); } catch {}
+    },
+  };
+}

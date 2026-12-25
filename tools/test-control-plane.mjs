@@ -1,16 +1,18 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { createWorktreeAllocator, registerWorktreeAllocatorOnGateway } from '../modules/ahp/worktree-allocator.mjs';
 import { createStaticTokenVerifier } from '../modules/gateway/auth.mjs';
 import { createGatewayConnector } from '../modules/gateway/connector.mjs';
 import { CONTROL_OPERATIONS, createGatewayControlClient } from '../modules/gateway/control-api.mjs';
 import { createControlMcpHandler, listControlMcpTools } from '../modules/gateway/control-mcp.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
 import { createGatewayStateClient } from '../modules/gateway/state-client.mjs';
-import { startLocalUiProxy } from '../modules/gateway/web-ui.mjs';
+import { renderObservatoryHtml, startLocalUiProxy } from '../modules/gateway/web-ui.mjs';
 
 function makeTempDir(prefix) {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -478,3 +480,230 @@ test('Gateway-served HTTP API, SSE events, /ui/ HTML, localhost reverse proxy se
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+function initTempGitRepo(dir, fileName, content) {
+  mkdirSync(dir, { recursive: true });
+  const runGit = args => {
+    const res = spawnSync('git', ['-C', dir, ...args], { encoding: 'utf8', windowsHide: true });
+    assert.equal(res.status, 0, `git ${args.join(' ')} failed: ${res.stderr || res.stdout}`);
+  };
+  runGit(['init', '-q']);
+  writeFileSync(join(dir, fileName), content, 'utf8');
+  runGit(['add', fileName]);
+  runGit(['-c', 'user.email=test@example.com', '-c', 'user.name=Aperture Test', 'commit', '-q', '-m', 'Initial commit']);
+}
+
+test('[os-boundary] venues.provision + createWorktreeAllocator: creates real multi-repo Git worktrees and attaches Host-routed zero-inference Venues', async () => {
+  const tmp = makeTempDir('ap-ctrl-prov-');
+  const repoAlpha = join(tmp, 'anchors', 'repo-alpha');
+  const worktreesRoot = join(tmp, 'worktrees');
+  initTempGitRepo(repoAlpha, 'README.md', '# Repo Alpha\n');
+  const repoBeta = join(tmp, 'anchors', 'repo-beta');
+  const cloneRes = spawnSync('git', ['clone', '-q', repoAlpha, repoBeta], { encoding: 'utf8', windowsHide: true });
+  assert.equal(cloneRes.status, 0, `git clone failed: ${cloneRes.stderr || cloneRes.stdout}`);
+
+  const { hub, wsUrl } = await startFixtureHub(tmp);
+  const hostConn = createGatewayConnector({
+    machineId: 'ahp-host-box',
+    endpoints: [wsUrl],
+    auth: { scheme: 'bearer', token: 'tok-op' },
+  });
+  const allocConn = createGatewayConnector({
+    machineId: 'workstation-alloc',
+    endpoints: [wsUrl],
+    auth: { scheme: 'bearer', token: 'tok-op' },
+  });
+  const roConn = createGatewayConnector({
+    machineId: 'viewer-alloc',
+    endpoints: [wsUrl],
+    auth: { scheme: 'bearer', token: 'tok-ro' },
+  });
+
+  const attachPayloads = [];
+  let allocator = null;
+
+  try {
+    await Promise.all([hostConn.start(), allocConn.start(), roConn.start()]);
+
+    await hostConn.registerProvider({
+      service: 'ahp-host-control',
+      role: 'provider',
+      generation: 1,
+      capabilities: ['ahp-host-control/1'],
+      onStream: makeJsonRpcProviderHandler(req => {
+        if (req.op === 'ping') return { ok: true, ahpVersion: '1.0.0' };
+        if (req.op === 'session.create') {
+          const sid = req.sessionId || 'sess-two-repo';
+          return { ok: true, sessionId: sid, sessionUri: `ahp-session:/${sid}` };
+        }
+        if (req.op === 'session.close') return { ok: true };
+        return { ok: false, message: `Unsupported op: ${req.op}` };
+      }),
+    });
+
+    const ctrl = createGatewayControlClient({ connector: allocConn });
+    const roCtrl = createGatewayControlClient({ connector: roConn });
+
+    await ctrl.call('hosts.upsert', {
+      hostId: 'host-primary',
+      machineId: 'ahp-host-box',
+      service: 'ahp-host',
+      role: 'provider',
+      harnessMode: 'ro-slot',
+      metadata: { controlService: 'ahp-host-control' },
+    });
+
+    allocator = createWorktreeAllocator({
+      machineId: 'workstation-alloc',
+      worktreesRoot,
+      sources: [
+        { sourceId: 'src-alpha', repo: 'org/repo-alpha', path: repoAlpha, kind: 'worktree-root', defaultPrefix: 'repo_alpha' },
+        { sourceId: 'src-beta', repo: 'org/repo-beta', path: repoBeta, kind: 'worktree-root', defaultPrefix: 'repo_beta' },
+      ],
+      launchVenue: async ({ venueId, prefix, workspace }) => ({
+        tools: [`${prefix}_view`, `${prefix}_grep`, `${prefix}_glob`],
+        async status() {
+          return { ok: true, venueId, prefix, workspace, tools: [`${prefix}_view`, `${prefix}_grep`, `${prefix}_glob`], venueModelRequests: 0 };
+        },
+        async attach(req) {
+          attachPayloads.push(req);
+          return { sessionUri: req.sessionUri, prefix: req.prefix, tools: [`${req.prefix}_view`] };
+        },
+        async detach() {},
+        async dispose() {},
+      }),
+    });
+
+    const reg = await registerWorktreeAllocatorOnGateway({
+      connector: allocConn,
+      allocator,
+      controlClient: ctrl,
+    });
+    assert.equal(reg.registeredSources.length, 2);
+
+    // MCP catalog exposes aperture_venues_provision
+    assert.ok(listControlMcpTools().some(t => t.name === 'aperture_venues_provision'));
+
+    // Read-only caller cannot provision worktrees
+    await assert.rejects(
+      () => roCtrl.call('venues.provision', { repo: 'repo-alpha' }),
+      err => err.code === 'forbidden',
+    );
+
+    // Instantiate Host session, then provision & attach repo-alpha and repo-beta into the same live session
+    const inst = await ctrl.call('sessions.instantiate', {
+      hostId: 'host-primary',
+      sessionId: 'sess-two-repo',
+      title: 'Two-repo dynamic worktree session',
+    });
+    assert.equal(inst.session.sessionId, 'sess-two-repo');
+
+    const provAlpha = await ctrl.call('venues.provision', {
+      repo: 'repo-alpha',
+      sessionId: 'sess-two-repo',
+    });
+    assert.equal(provAlpha.venue.prefix, 'repo_alpha');
+    assert.equal(provAlpha.attachment.status, 'attached');
+    assert.ok(existsSync(join(provAlpha.venue.workspace, 'README.md')));
+    assert.equal(provAlpha.worktree.kind, 'worktree');
+
+    const provBeta = await ctrl.call('venues.provision', {
+      repo: 'org/repo-beta',
+      sessionId: 'sess-two-repo',
+    });
+    assert.equal(provBeta.venue.prefix, 'repo_beta');
+    assert.equal(provBeta.attachment.status, 'attached');
+    assert.ok(existsSync(join(provBeta.venue.workspace, 'README.md')));
+
+    // Verify Host routing fields arrived on venue.attach RPC!
+    assert.equal(attachPayloads.length, 2);
+    assert.equal(attachPayloads[0].hostId, 'host-primary');
+    assert.equal(attachPayloads[0].hostService, 'ahp-host');
+    assert.equal(attachPayloads[0].hostMachineId, 'ahp-host-box');
+    assert.equal(attachPayloads[0].sessionUri, 'ahp-session:/sess-two-repo');
+
+    // Explicit colliding prefix fails fast BEFORE provisioning an orphan worktree
+    await assert.rejects(
+      () => ctrl.call('venues.provision', { repo: 'repo-alpha', sessionId: 'sess-two-repo', prefix: 'repo_alpha' }),
+      err => err.code === 'prefix-collision',
+    );
+    assert.equal(allocator.managedVenues.size, 2);
+
+    const snap = await ctrl.observatory();
+    assert.equal(snap.worktrees.length, 2);
+    const liveSess = snap.sessions.find(s => s.sessionId === 'sess-two-repo');
+    assert.equal(liveSess.attachments.length, 2);
+
+    // Web UI shell includes worktree-session form, live AHP Chat panel, and configured namespace CLI command
+    const html = renderObservatoryHtml({ title: 'Test Observatory', namespace: 'demo-ns' });
+    assert.match(html, /form-worktree-session/u);
+    assert.match(html, /chat-transcript/u);
+    assert.match(html, /demo-ns/u);
+
+    ctrl.close();
+    roCtrl.close();
+  } finally {
+    if (allocator) await allocator.disposeAll();
+    await Promise.all([
+      hostConn.close().catch(() => {}),
+      allocConn.close().catch(() => {}),
+      roConn.close().catch(() => {}),
+    ]);
+    await hub.close().catch(() => {});
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('venues.provision guards: auto-disambiguates default prefixes, rejects invalid branches, and enforces zero-inference', async () => {
+  const tmp = makeTempDir('ap-ctrl-prov-unit-');
+  const repoPath = join(tmp, 'anchor');
+  const worktreesRoot = join(tmp, 'worktrees');
+  mkdirSync(repoPath, { recursive: true });
+  let failZeroInf = false;
+  const allocator = createWorktreeAllocator({
+    machineId: 'unit-alloc',
+    worktreesRoot,
+    sources: [{ sourceId: 'src-u', repo: 'org/unit-repo', path: repoPath, kind: 'worktree-root', defaultPrefix: 'unit_repo' }],
+    gitRunner: args => {
+      const dst = args[args.length - 2];
+      if (args.includes('add') && dst) mkdirSync(dst, { recursive: true });
+      return { status: 0, stdout: '', stderr: '' };
+    },
+    launchVenue: async ({ venueId, prefix, workspace }) => ({
+      tools: [`${prefix}_view`],
+      async status() {
+        return { ok: true, venueId, prefix, workspace, tools: [`${prefix}_view`], venueModelRequests: failZeroInf ? 1 : 0 };
+      },
+      async attach(req) { return { sessionUri: req.sessionUri }; },
+      async detach() {},
+      async dispose() {},
+    }),
+  });
+  try {
+    const p1 = await allocator.handleAllocatorRpc({ op: 'venue.provision', sourceId: 'src-u', idempotencyKey: 'idem-u1' });
+    assert.equal(p1.ok, true);
+    assert.equal(p1.prefix, 'unit_repo');
+    assert.equal(p1.venueModelRequests, 0);
+
+    // Idempotent replay returns same venue without creating a second worktree
+    const p1Replay = await allocator.handleAllocatorRpc({ op: 'venue.provision', sourceId: 'src-u', idempotencyKey: 'idem-u1' });
+    assert.equal(p1Replay.ok, true);
+    assert.equal(p1Replay.venueId, p1.venueId);
+    assert.equal(p1Replay.deduplicated, true);
+
+    // Reject invalid traversal branch names
+    const badBranch = await allocator.handleAllocatorRpc({ op: 'venue.provision', sourceId: 'src-u', branch: '../bad-branch' });
+    assert.equal(badBranch.ok, false);
+    assert.equal(badBranch.code, 'invalid-input');
+
+    // Reject zero-inference violations
+    failZeroInf = true;
+    const badInf = await allocator.handleAllocatorRpc({ op: 'venue.provision', sourceId: 'src-u' });
+    assert.equal(badInf.ok, false);
+    assert.equal(badInf.code, 'zero-inference-violation');
+  } finally {
+    await allocator.disposeAll();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+

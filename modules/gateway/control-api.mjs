@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { openPipeStream } from './ssh-bridge.mjs';
+import { assertValidVenuePrefix } from './state-ahp.mjs';
 import { isAdminActor } from './state-service.mjs';
 import { StateStoreError, createNdjsonLineParser } from './state-store.mjs';
 
@@ -254,6 +255,27 @@ export const CONTROL_OPERATIONS = Object.freeze([
         hostId: { type: 'string' },
         venueId: { type: 'string' },
         status: { type: 'string', enum: ['pending', 'attached', 'detached', 'failed'] },
+      },
+    },
+  },
+  {
+    op: 'venues.provision',
+    mcpName: 'aperture_venues_provision',
+    mutating: true,
+    description: 'Provision a dynamic Venue (creating a durable Git worktree from a declared Venue source and starting its zero-inference tool adapter) and optionally attach it directly to an AHP Host session.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sourceId: { type: 'string', description: 'Declared venueSource ID (optional when repo is specified).' },
+        repo: { type: 'string', description: 'Repository slug or owner/repo matching a declared venueSource.' },
+        machineId: { type: 'string', description: 'Optional machineId filter when resolving by repo.' },
+        branch: { type: 'string', description: 'Optional Git branch name to create for the worktree.' },
+        baseRef: { type: 'string', description: 'Optional base Git ref (for example HEAD or origin/dev).' },
+        prefix: { type: 'string', description: 'Optional collision-free tool prefix (2..32 lowercase alphanumeric/underscore).' },
+        sessionId: { type: 'string', description: 'Optional AHP Host sessionId to immediately attach the provisioned Venue to.' },
+        ttlSec: { type: 'integer', description: 'Optional attachment lease TTL in seconds.' },
+        idempotencyKey: { type: 'string', description: 'Optional idempotency key for safe retries.' },
+        metadata: { type: 'object', description: 'Optional extra metadata passed to the allocator.' },
       },
     },
   },
@@ -894,8 +916,13 @@ export function createControlPlane({
                       prefix: resAtt.prefix,
                       leaseId: resAtt.leaseId,
                       expiresAt: resAtt.leaseExpiresAt,
+                      hostId: host.hostId,
+                      hostService: host.service,
+                      hostRole: host.role,
+                      hostMachineId: host.machineId,
+                      sessionUri: session.metadata?.sessionUri || `ahp-session:/${session.sessionId}`,
                     },
-                    timeoutMs: 3000,
+                    timeoutMs: 15_000,
                   });
                   if (venueAck.ok === true) {
                     if (isNewForAttempt) runtimeActiveOrUncertain.add(resAtt.attachmentId);
@@ -1018,6 +1045,242 @@ export function createControlPlane({
         case 'attachments.list':
           result = store.listAttachments(params);
           break;
+        case 'venues.provision': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing Venue provisioning');
+          }
+          const reqSourceId = typeof params.sourceId === 'string' && params.sourceId.trim() ? params.sourceId.trim() : null;
+          const reqRepo = typeof params.repo === 'string' && params.repo.trim() ? params.repo.trim() : null;
+          const reqMachineId = typeof params.machineId === 'string' && params.machineId.trim() ? params.machineId.trim() : null;
+          let source = null;
+          if (reqSourceId) {
+            source = store.getVenueSource(reqSourceId);
+            if (!source) throw new StateStoreError('not-found', `Venue source not found: ${reqSourceId}`);
+            if (reqMachineId && source.machineId !== reqMachineId) {
+              throw new StateStoreError('conflict', `Venue source "${reqSourceId}" belongs to machine "${source.machineId}", not "${reqMachineId}"`);
+            }
+          } else if (reqRepo) {
+            const needle = reqRepo.toLowerCase();
+            const candidates = store.listVenueSources(reqMachineId ? { machineId: reqMachineId } : {}).filter(s => {
+              const sRepo = typeof s.repo === 'string' ? s.repo.toLowerCase() : '';
+              const sId = typeof s.sourceId === 'string' ? s.sourceId.toLowerCase() : '';
+              return sRepo === needle || sId === needle || (sRepo && sRepo.endsWith(`/${needle}`));
+            });
+            if (candidates.length === 0) {
+              throw new StateStoreError('not-found', `No declared Venue source matches repo "${reqRepo}"`);
+            }
+            if (candidates.length > 1) {
+              throw new StateStoreError(
+                'conflict',
+                `Multiple Venue sources match repo "${reqRepo}" (${candidates.map(c => c.sourceId).join(', ')}); pass an explicit sourceId`,
+              );
+            }
+            source = candidates[0];
+          } else {
+            throw new StateStoreError('invalid-input', 'venues.provision requires sourceId or repo');
+          }
+
+          assertMachineAuthorized(source.machineId, actor, admin);
+          assertOwnedOrAdmin(source, actor, admin, `venueSource "${source.sourceId}"`);
+
+          const targetSessionId = typeof params.sessionId === 'string' && params.sessionId.trim() ? params.sessionId.trim() : null;
+          let targetSession = null;
+          if (targetSessionId) {
+            targetSession = store.getSession(targetSessionId);
+            if (!targetSession) throw new StateStoreError('not-found', `Target session not found: ${targetSessionId}`);
+            if (targetSession.status === 'closed') {
+              throw new StateStoreError('conflict', `Target session "${targetSessionId}" is closed`);
+            }
+            assertMachineAuthorized(targetSession.machineId, actor, admin);
+            assertOwnedOrAdmin(targetSession, actor, admin, `session "${targetSessionId}"`);
+          }
+
+          let requestedPrefix = typeof params.prefix === 'string' && params.prefix.trim() ? params.prefix.trim() : null;
+          if (requestedPrefix) {
+            assertValidVenuePrefix(requestedPrefix, StateStoreError);
+          } else if (typeof source.defaultPrefix === 'string' && source.defaultPrefix.trim()) {
+            requestedPrefix = source.defaultPrefix.trim();
+          }
+
+          if (targetSession && requestedPrefix) {
+            const activePrefixes = new Set(
+              store.listAttachments({ sessionId: targetSession.sessionId })
+                .filter(a => a.status === 'pending' || a.status === 'attached')
+                .map(a => a.prefix),
+            );
+            if (activePrefixes.has(requestedPrefix)) {
+              if (typeof params.prefix === 'string' && params.prefix.trim()) {
+                throw new StateStoreError(
+                  'prefix-collision',
+                  `Tool prefix "${requestedPrefix}" is already attached to session "${targetSession.sessionId}"`,
+                );
+              }
+              // Auto-disambiguate default prefix when attaching a second worktree from the same source.
+              let suffix = 2;
+              while (activePrefixes.has(`${requestedPrefix}_${suffix}`) && suffix < 100) suffix++;
+              requestedPrefix = `${requestedPrefix}_${suffix}`;
+            }
+          }
+
+          const allocatorSvc = typeof source.metadata?.allocatorService === 'string' && source.metadata.allocatorService.trim()
+            ? source.metadata.allocatorService.trim()
+            : 'venue-allocator';
+          const allocatorRole = typeof source.metadata?.allocatorRole === 'string' && source.metadata.allocatorRole.trim()
+            ? source.metadata.allocatorRole.trim()
+            : 'provider';
+          const liveAllocator = listLiveProviders({ service: allocatorSvc, role: allocatorRole, machineId: source.machineId })[0];
+          if (!liveAllocator) {
+            throw new StateStoreError(
+              'allocator-unreachable',
+              `No live "${allocatorSvc}" (${allocatorRole}) provider registered on machine "${source.machineId}"`,
+            );
+          }
+
+          const allocReply = await requestProviderJsonRpc({
+            service: allocatorSvc,
+            role: allocatorRole,
+            machineId: source.machineId,
+            actor,
+            request: {
+              op: 'venue.provision',
+              sourceId: source.sourceId,
+              repo: source.repo || reqRepo || null,
+              path: source.path || null,
+              kind: source.kind,
+              branch: typeof params.branch === 'string' && params.branch.trim() ? params.branch.trim() : null,
+              baseRef: typeof params.baseRef === 'string' && params.baseRef.trim() ? params.baseRef.trim() : null,
+              prefix: requestedPrefix,
+              sessionId: targetSessionId,
+              owner: actor.principal,
+              idempotencyKey: typeof params.idempotencyKey === 'string' ? params.idempotencyKey.trim() : null,
+              sourceMetadata: source.metadata || {},
+              metadata: isPlainObject(params.metadata) ? params.metadata : {},
+            },
+            timeoutMs: 45_000,
+          });
+          if (!allocReply.ok || typeof allocReply.venueId !== 'string' || !allocReply.venueId.trim()) {
+            throw new StateStoreError(
+              'provision-failed',
+              `Venue allocator on "${source.machineId}" failed to provision "${source.sourceId}": ${allocReply.message || 'missing venueId'}`,
+            );
+          }
+          if (allocReply.venueModelRequests !== undefined && allocReply.venueModelRequests !== 0) {
+            throw new StateStoreError(
+              'zero-inference-violation',
+              `Provisioned Venue "${allocReply.venueId}" violated zero-inference invariant (venueModelRequests=${allocReply.venueModelRequests})`,
+            );
+          }
+
+          const finalPrefix = assertValidVenuePrefix(String(allocReply.prefix || requestedPrefix || ''), StateStoreError);
+          let worktreeAsset = null;
+          if (typeof allocReply.workspace === 'string' && allocReply.workspace.trim() && (source.kind === 'worktree-root' || allocReply.kind === 'worktree')) {
+            worktreeAsset = store.upsertAsset({
+              ...(typeof allocReply.worktreeAssetId === 'string' && allocReply.worktreeAssetId.trim() ? { assetId: allocReply.worktreeAssetId.trim() } : {}),
+              machineId: source.machineId,
+              kind: 'worktree',
+              path: allocReply.workspace.trim(),
+              repo: allocReply.repo || source.repo || null,
+              branch: allocReply.branch || null,
+              owner: actor.principal,
+              status: 'active',
+              metadata: {
+                sourceId: source.sourceId,
+                venueId: allocReply.venueId.trim(),
+                prefix: finalPrefix,
+              },
+            });
+          }
+
+          const venue = store.upsertVenue({
+            venueId: allocReply.venueId.trim(),
+            sourceId: source.sourceId,
+            machineId: source.machineId,
+            kind: 'dynamic',
+            prefix: finalPrefix,
+            platform: typeof allocReply.platform === 'string' ? allocReply.platform : (source.platform || 'linux'),
+            workspace: typeof allocReply.workspace === 'string' ? allocReply.workspace.trim() : null,
+            tools: Array.isArray(allocReply.tools) ? allocReply.tools.map(String) : [],
+            state: 'available',
+            venueModelRequests: 0,
+            owner: actor.principal,
+            metadata: {
+              service: typeof allocReply.service === 'string' && allocReply.service.trim() ? allocReply.service.trim() : 'venue',
+              role: typeof allocReply.role === 'string' && allocReply.role.trim() ? allocReply.role.trim() : 'provider',
+              repo: allocReply.repo || source.repo || null,
+              branch: allocReply.branch || null,
+              worktreeAssetId: worktreeAsset?.assetId || null,
+              ...(isPlainObject(allocReply.metadata) ? allocReply.metadata : {}),
+            },
+          });
+
+          let attachment = null;
+          if (targetSession) {
+            attachment = await withVenueLock(venue.venueId, async () => {
+              const reserved = store.attachVenue({
+                sessionId: targetSession.sessionId,
+                venueId: venue.venueId,
+                hostId: targetSession.metadata?.hostId ?? null,
+                prefix: finalPrefix,
+                idempotencyKey: typeof params.idempotencyKey === 'string' ? `${params.idempotencyKey.trim()}:attach` : null,
+                ttlSec: params.ttlSec,
+                metadata: isPlainObject(params.metadata) ? params.metadata : undefined,
+                owner: actor.principal,
+                runtimeConfirmed: false,
+              });
+              if (reserved.status === 'attached') return reserved;
+              const venueSvc = typeof venue.metadata?.service === 'string' ? venue.metadata.service : 'venue';
+              const venueRole = typeof venue.metadata?.role === 'string' ? venue.metadata.role : 'provider';
+              const liveVenueProv = listLiveProviders({ service: venueSvc, role: venueRole, machineId: venue.machineId })[0];
+              if (!liveVenueProv) return reserved;
+              const hostRec = targetSession.metadata?.hostId ? store.getHost(targetSession.metadata.hostId) : null;
+              const ack = await requestProviderJsonRpc({
+                service: venueSvc,
+                role: venueRole,
+                machineId: venue.machineId,
+                actor,
+                request: {
+                  op: 'venue.attach',
+                  sessionId: reserved.sessionId,
+                  venueId: reserved.venueId,
+                  prefix: reserved.prefix,
+                  leaseId: reserved.leaseId,
+                  expiresAt: reserved.leaseExpiresAt,
+                  hostId: hostRec?.hostId || targetSession.metadata?.hostId || null,
+                  hostService: hostRec?.service || targetSession.metadata?.hostService || null,
+                  hostRole: hostRec?.role || targetSession.metadata?.hostRole || 'provider',
+                  hostMachineId: hostRec?.machineId || targetSession.machineId || null,
+                  sessionUri: targetSession.metadata?.sessionUri || `ahp-session:/${reserved.sessionId}`,
+                },
+                timeoutMs: 15_000,
+              });
+              if (ack.ok === true) {
+                return store.confirmAttachment(reserved.attachmentId);
+              }
+              if (ack.explicitRejection) {
+                try { store.detachVenue({ attachmentId: reserved.attachmentId, reason: 'runtime-attach-rejected' }); } catch {}
+                throw new StateStoreError('venue-attach-failed', `Provisioned Venue "${venue.venueId}" rejected attachment: ${ack.message || 'rejected'}`);
+              }
+              try { store.transitionVenueState(reserved.venueId, { state: 'draining' }); } catch {}
+              throw new StateStoreError('venue-attach-uncertain', `Provisioned Venue "${venue.venueId}" attachment outcome unknown: ${ack.message || 'timeout'}`);
+            });
+          }
+
+          emitChange('venue.provisioned', {
+            sourceId: source.sourceId,
+            venueId: venue.venueId,
+            machineId: venue.machineId,
+            prefix: venue.prefix,
+            sessionId: targetSession?.sessionId || null,
+            attached: Boolean(attachment && attachment.status === 'attached'),
+          });
+          result = {
+            source,
+            worktree: worktreeAsset,
+            venue: store.getVenue(venue.venueId),
+            attachment,
+          };
+          break;
+        }
         case 'venues.attach': {
           result = await withVenueLock(params.venueId, async () => {
             const session = typeof params.sessionId === 'string' ? store.getSession(params.sessionId) : null;
@@ -1050,6 +1313,9 @@ export function createControlPlane({
               // No live provider yet — honestly stays `pending` (assigned) until runtime confirmation!
               return reserved;
             }
+            const hostRec = (params.hostId || session?.metadata?.hostId)
+              ? store.getHost(params.hostId || session.metadata.hostId)
+              : null;
             const ack = await requestProviderJsonRpc({
               service: venueSvc,
               role: venueRole,
@@ -1062,8 +1328,13 @@ export function createControlPlane({
                 prefix: reserved.prefix,
                 leaseId: reserved.leaseId,
                 expiresAt: reserved.leaseExpiresAt,
+                hostId: hostRec?.hostId || params.hostId || session?.metadata?.hostId || null,
+                hostService: hostRec?.service || session?.metadata?.hostService || null,
+                hostRole: hostRec?.role || session?.metadata?.hostRole || 'provider',
+                hostMachineId: hostRec?.machineId || session?.machineId || null,
+                sessionUri: session?.metadata?.sessionUri || `ahp-session:/${reserved.sessionId}`,
               },
-              timeoutMs: 3000,
+              timeoutMs: 15_000,
             });
             if (ack.ok === true) {
               try {
