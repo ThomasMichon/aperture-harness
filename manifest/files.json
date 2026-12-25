@@ -1,12 +1,12 @@
 {
   "format": 1,
   "fileCount": 64,
-  "totalBytes": 1455543,
+  "totalBytes": 1471784,
   "files": {
     "modules/ahp/cli.mjs": "2b2608e4d537edb65959aec42f2ad6b472028eda2813f9853713c9e59c651efa",
     "modules/ahp/host-runtime.mjs": "6fa10e1c1380061ab841e9dcdf83e10cf3c52b31cc41bc628c1710438a6d59f0",
     "modules/ahp/venue-runtime.mjs": "3af69ba41e5a2197a7440d4fe3ef2e0c226bfb6dd288ff1638d7b7db9b1137f6",
-    "modules/ahp/worktree-allocator.mjs": "f59034dded3368ef6709516db4d79b4f9beec4ee8c17efee19d9c35b4fd1f7dd",
+    "modules/ahp/worktree-allocator.mjs": "b7930b934aad75a6a3da9f9f20767192d341dbc3620802bf27d481124514c487",
     "modules/bridge/Containerfile": "b10e56d7f1f78dcc5342f80d505562a055d626ef08c2878665a5a7609e46d4de",
     "modules/bridge/backends.mjs": "dc721b8a819fa11410d965ee3b35b0be36985100008aba4d7399f8b794a60ad2",
     "modules/bridge/cli.mjs": "bde2f27a7b9a9ba1cbf9e6d7c95ee2e845c3a1211a8b6cd6e145d7a6c63b0bc5",
@@ -52,7 +52,7 @@
     "modules/gateway/state-service.mjs": "e2226fbe4419280be76537f747964567a08d4d36a117cf8c48ad232655f6db09",
     "modules/gateway/state-store.mjs": "d73a1d03586d42192049532df32bd29e0a7c012b55dc0823cb469a9bafd0fe7c",
     "modules/gateway/state-work.mjs": "6817e43467577cbbbabdaa56a1f0c6fa7797f9e491d0e40617ef8aade2193f68",
-    "modules/gateway/web-ui.mjs": "65f6199f2cec355ecd66db5e22fc3e2890b9943445a04d774609a408e7a33f62",
+    "modules/gateway/web-ui.mjs": "57536ea70bf6786f2af2f03b5c07248ae9718e859cdbabd0917ce25f34b8c1f2",
     "modules/search/Containerfile": "8a494c71ef6d0a6362e30574cf5bfe3c3ea0566b86be6c938f9ecb65071199bf",
     "modules/search/cli.mjs": "6328139357bfbc10b792e50b7c5dc5a4c0327be86b8dcea6e2c861ec2c9f22dc",
     "modules/search/client.mjs": "fa39b36af0f882f7c760e32a8986eb62e554398505ab36f786d1678ae3c4a02d",
