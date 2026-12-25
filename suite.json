@@ -11,11 +11,11 @@
   "manifestDir": "manifest",
   "release": {
     "version": "0.4.0",
-    "promotedAt": "2026-12-25T10:07:51.035Z"
+    "promotedAt": "2026-12-25T10:30:31.723Z"
   },
   "budgets": {
     "maxFileCount": 500,
-    "totalBytes": 1492016,
+    "totalBytes": 1537143,
     "fileCount": 67
   },
   "resources": {
