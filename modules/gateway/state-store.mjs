@@ -12,10 +12,14 @@ import {
   deriveAssetId as deriveAssetIdImpl,
   normalizeAssetPath as normalizeAssetPathImpl,
 } from './state-assets.mjs';
+import { createAhpControlOps } from './state-ahp.mjs';
 import { createWorkRoutingOps } from './state-work.mjs';
 
 export const GATEWAY_STATE_SCHEMA_VERSION = SUPPORTED_STATE_SCHEMA_VERSION;
-export const COLLECTIONS = Object.freeze(['machines', 'sessions', 'tasks', 'handoffs', 'assets']);
+export const COLLECTIONS = Object.freeze([
+  'machines', 'sessions', 'tasks', 'handoffs', 'assets',
+  'hosts', 'venueSources', 'venues', 'attachments',
+]);
 
 const MACHINE_STATUSES = new Set(['online', 'offline', 'draining', 'unknown']);
 const SESSION_STATUSES = new Set(['starting', 'active', 'idle', 'suspended', 'draining', 'closed']);
@@ -480,6 +484,10 @@ function makeEmptyStore(nowIso, version = GATEWAY_STATE_SCHEMA_VERSION) {
     tasks: Object.create(null),
     handoffs: Object.create(null),
     assets: Object.create(null),
+    hosts: Object.create(null),
+    venueSources: Object.create(null),
+    venues: Object.create(null),
+    attachments: Object.create(null),
   };
 }
 
@@ -861,6 +869,14 @@ export function createGatewayStateStore({
         pendingHandoffs,
         assets: Object.keys(doc.assets).length,
         activeLeasedAssets,
+        hosts: Object.keys(doc.hosts || {}).length,
+        venueSources: Object.keys(doc.venueSources || {}).length,
+        venues: Object.keys(doc.venues || {}).length,
+        attachments: Object.values(doc.attachments || {}).filter(a => {
+          if (a.status !== 'attached') return false;
+          const v = (doc.venues || {})[a.venueId];
+          return Boolean(v && isLeaseLive(v.lease, now) && (!v.lease?.sessionId || v.lease.sessionId === a.sessionId));
+        }).length,
       },
       lastMigration: lastMigration ? structuredClone(lastMigration) : null,
     };
@@ -1124,6 +1140,7 @@ export function createGatewayStateStore({
   };
   const workOps = createWorkRoutingOps(opsCtx);
   const assetOps = createAssetCatalogOps(opsCtx);
+  const ahpOps = createAhpControlOps(opsCtx);
 
   return {
     get statePath() { return resolvedPath; },
@@ -1152,5 +1169,6 @@ export function createGatewayStateStore({
 
     ...workOps,
     ...assetOps,
+    ...ahpOps,
   };
 }
