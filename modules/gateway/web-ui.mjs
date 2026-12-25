@@ -183,7 +183,55 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
     .composer { padding: 12px 18px; border-top: 1px solid var(--border); background: var(--panel); display: flex; gap: 10px; align-items: flex-end; flex-shrink: 0; }
     .composer textarea { flex: 1; resize: none; min-height: 42px; max-height: 140px; }
 
-    /* Tab 2: Fleet Observatory */
+    /* Tab 2: Interactive Fleet Topology (Designs A, B, C) */
+    #view-topology { flex: 1; min-height: 0; display: none; flex-direction: column; overflow: hidden; }
+    #view-topology.active { display: flex; }
+    .topo-bar { padding: 10px 18px; border-bottom: 1px solid var(--border); background: var(--panel); display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; flex-shrink: 0; }
+    .topo-controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .seg { display: inline-flex; background: var(--bg); padding: 3px; border-radius: 8px; border: 1px solid var(--border); gap: 2px; }
+    .seg button { background: transparent; border: none; color: var(--muted); padding: 4px 10px; border-radius: 6px; font-size: 12px; cursor: pointer; }
+    .seg button.active { background: var(--panel2); color: var(--fg); font-weight: 500; }
+    .topo-legend { display: flex; align-items: center; gap: 12px; font-size: 11px; color: var(--muted); flex-wrap: wrap; }
+    .leg-item { display: inline-flex; align-items: center; gap: 5px; }
+    .leg-line { width: 22px; height: 0; border-top: 2px solid var(--ok); }
+    .leg-line.dashed { border-top-style: dashed; border-top-color: var(--warn); }
+    .leg-line.dotted { border-top-style: dotted; border-top-color: #f778ba; }
+    .topo-stage { flex: 1; overflow: auto; position: relative; padding: 18px 22px; }
+    .topo-svg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 2; overflow: visible; }
+    .topo-edge { fill: none; stroke-width: 2.2; opacity: 0.78; transition: opacity 0.14s, stroke-width 0.14s; }
+    .topo-edge.dim { opacity: 0.1; }
+    .topo-edge.lit { opacity: 1; stroke-width: 3.2; }
+    .topo-node { position: relative; z-index: 3; transition: opacity 0.14s, border-color 0.14s, transform 0.12s; }
+    .topo-node.dim { opacity: 0.25; }
+    .topo-node.lit { border-color: var(--accent) !important; box-shadow: 0 0 0 1px var(--accent); }
+
+    /* Design B: Split Machine Tree + Center Tendril Rail */
+    .topo-split { position: relative; z-index: 3; display: grid; grid-template-columns: minmax(290px, 1fr) 150px minmax(310px, 1fr); gap: 0; align-items: start; min-height: 460px; }
+    @media (max-width: 960px) { .topo-split { grid-template-columns: 1fr; gap: 16px; } }
+    .topo-col { display: grid; gap: 12px; }
+    .topo-col-title { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); padding: 0 4px; font-weight: 600; }
+    .machine-box { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; display: grid; gap: 8px; }
+    .machine-box.external { border-style: dashed; background: #121721; }
+    .machine-hdr { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; font-weight: 600; color: var(--fg); }
+    .container-box { background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; display: grid; gap: 6px; }
+    .container-hdr { font-size: 11px; color: var(--muted); display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+    .entity-pill { background: var(--panel2); border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: 7px; padding: 7px 10px; display: grid; gap: 3px; cursor: pointer; font-size: 12px; }
+    .entity-pill:hover { border-color: #58a6ffaa; }
+    .entity-pill .ep-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-weight: 600; }
+    .entity-pill .ep-sub { font-size: 11px; color: var(--muted); font-family: ui-monospace, Consolas, monospace; word-break: break-all; }
+
+    /* Design A: Spatial Machine Swimlanes */
+    .topo-lanes { position: relative; z-index: 3; display: flex; gap: 28px; align-items: flex-start; min-height: 460px; flex-wrap: nowrap; }
+    .lane-card { min-width: 300px; max-width: 360px; flex: 1 0 300px; }
+
+    /* Design C: Session Focus Orbit */
+    .topo-orbit-wrap { position: relative; z-index: 3; display: grid; gap: 18px; max-width: 1160px; margin: 0 auto; }
+    .orbit-grid { display: grid; grid-template-columns: minmax(220px, 0.9fr) minmax(240px, 1fr) minmax(300px, 1.3fr); gap: 36px; align-items: center; min-height: 260px; }
+    @media (max-width: 900px) { .orbit-grid { grid-template-columns: 1fr; gap: 16px; } }
+    .orbit-hub { background: #132036; border: 2px solid var(--accent); border-radius: 12px; padding: 16px; display: grid; gap: 8px; }
+    .orbit-obligations { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px; display: grid; gap: 10px; }
+
+    /* Tab 3: Fleet Observatory */
     #view-observatory { flex: 1; overflow: auto; padding: 16px 20px; display: none; gap: 16px; max-width: 1480px; width: 100%; margin: 0 auto; }
     #view-observatory.active { display: grid; align-content: start; }
     .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px; }
@@ -205,6 +253,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       <h1>Aperture Workbench</h1>
       <nav class="tabs" aria-label="Workbench views">
         <button type="button" class="tab active" id="tab-workbench">Workspaces &amp; Chat</button>
+        <button type="button" class="tab" id="tab-topology">Topology</button>
         <button type="button" class="tab" id="tab-observatory">Fleet Observatory</button>
       </nav>
     </div>
@@ -308,6 +357,32 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
         </form>
       </div>
     </main>
+  </div>
+
+  <div id="view-topology">
+    <div class="topo-bar">
+      <div class="topo-controls">
+        <div class="seg" role="group" aria-label="Topology layout">
+          <button type="button" id="topo-mode-b" class="active">B · Split Tree + Rails</button>
+          <button type="button" id="topo-mode-a">A · Machine Swimlanes</button>
+          <button type="button" id="topo-mode-c">C · Session Focus Orbit</button>
+        </div>
+        <div class="seg" role="group" aria-label="Color coding">
+          <button type="button" id="topo-color-repo" class="active">Color by Repo</button>
+          <button type="button" id="topo-color-session">Color by Session</button>
+        </div>
+        <select id="topo-focus-session" aria-label="Focused session for Orbit view" style="display:none;padding:4px 8px;font-size:12px;"></select>
+      </div>
+      <div class="topo-legend">
+        <span class="leg-item"><span class="leg-line"></span>Live Venue</span>
+        <span class="leg-item"><span class="leg-line dashed"></span>Reconnecting / Degraded</span>
+        <span class="leg-item"><span class="leg-line dotted"></span>Owned (Detached / Unsettled)</span>
+      </div>
+    </div>
+    <div class="topo-stage" id="topo-stage">
+      <svg class="topo-svg" id="topo-svg" aria-hidden="true"></svg>
+      <div id="topo-canvas"></div>
+    </div>
   </div>
 
   <div id="view-observatory">
@@ -424,17 +499,24 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
 
     // --- Tab switching ---
     const tabWb = document.getElementById('tab-workbench');
+    const tabTopo = document.getElementById('tab-topology');
     const tabObs = document.getElementById('tab-observatory');
     const viewWb = document.getElementById('view-workbench');
+    const viewTopo = document.getElementById('view-topology');
     const viewObs = document.getElementById('view-observatory');
+    let activeTab = 'workbench';
     function selectTab(which) {
-      const isWb = which === 'workbench';
-      tabWb.classList.toggle('active', isWb);
-      tabObs.classList.toggle('active', !isWb);
-      viewWb.style.display = isWb ? 'grid' : 'none';
-      viewObs.classList.toggle('active', !isWb);
+      activeTab = which;
+      tabWb.classList.toggle('active', which === 'workbench');
+      tabTopo.classList.toggle('active', which === 'topology');
+      tabObs.classList.toggle('active', which === 'observatory');
+      viewWb.style.display = which === 'workbench' ? 'grid' : 'none';
+      viewTopo.classList.toggle('active', which === 'topology');
+      viewObs.classList.toggle('active', which === 'observatory');
+      if (which === 'topology') renderTopology();
     }
     tabWb.addEventListener('click', () => selectTab('workbench'));
+    tabTopo.addEventListener('click', () => selectTab('topology'));
     tabObs.addEventListener('click', () => selectTab('observatory'));
 
     // --- Create drawer toggle ---
@@ -890,6 +972,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
 
         renderSessionList();
         renderSelectedWorktrees(snap);
+        if (activeTab === 'topology') renderTopology();
 
         // Observatory diagnostics tab
         const stats = [
@@ -930,6 +1013,472 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
         log('Refresh error: ' + err.message);
       }
     }
+
+    // --- Interactive Fleet Topology (Designs A, B, C) ---
+    let topoMode = 'b'; // 'b' (Split Tree + Rails), 'a' (Machine Swimlanes), 'c' (Session Focus Orbit)
+    let topoColorMode = 'repo'; // 'repo' | 'session'
+    let topoFocusSessionId = null;
+    let currentTopoEdges = [];
+
+    const PALETTE = ['#58a6ff', '#3fb950', '#d2a8ff', '#f0883e', '#56d4dd', '#f778ba', '#e3b341', '#79c0ff'];
+    function stableColor(key) {
+      const s = String(key || 'default');
+      let h = 0;
+      for (let i = 0; i < s.length; i++) h = ((h << 5) - h + s.charCodeAt(i)) | 0;
+      return PALETTE[Math.abs(h) % PALETTE.length];
+    }
+
+    function setTopoMode(m) {
+      topoMode = m;
+      document.getElementById('topo-mode-b').classList.toggle('active', m === 'b');
+      document.getElementById('topo-mode-a').classList.toggle('active', m === 'a');
+      document.getElementById('topo-mode-c').classList.toggle('active', m === 'c');
+      document.getElementById('topo-focus-session').style.display = m === 'c' ? 'inline-block' : 'none';
+      renderTopology();
+    }
+    function setTopoColorMode(cm) {
+      topoColorMode = cm;
+      document.getElementById('topo-color-repo').classList.toggle('active', cm === 'repo');
+      document.getElementById('topo-color-session').classList.toggle('active', cm === 'session');
+      renderTopology();
+    }
+    document.getElementById('topo-mode-b').addEventListener('click', () => setTopoMode('b'));
+    document.getElementById('topo-mode-a').addEventListener('click', () => setTopoMode('a'));
+    document.getElementById('topo-mode-c').addEventListener('click', () => setTopoMode('c'));
+    document.getElementById('topo-color-repo').addEventListener('click', () => setTopoColorMode('repo'));
+    document.getElementById('topo-color-session').addEventListener('click', () => setTopoColorMode('session'));
+    document.getElementById('topo-focus-session').addEventListener('change', e => {
+      topoFocusSessionId = e.target.value;
+      renderTopology();
+    });
+
+    function buildTopologyModel(snap) {
+      const ahpSessions = (snap.sessions || []).filter(s => s.provider === 'ahp' && s.status !== 'closed')
+        .sort((a, b) => Date.parse(b.createdAt || 0) - Date.parse(a.createdAt || 0));
+      const hostsById = new Map((snap.hosts || []).map(h => [h.hostId, h]));
+      const venuesById = new Map((snap.venues || []).map(v => [v.venueId, v]));
+      const claims = (snap.claims || []).filter(c => c.status === 'active' || c.status === 'requires-settlement');
+      const liveAttachments = [];
+      for (const s of ahpSessions) {
+        for (const a of (s.attachments || [])) {
+          if (a.status === 'attached' || a.status === 'pending') liveAttachments.push(a);
+        }
+      }
+      // Build unified resource targets (Venues, Worktrees, Bare-machine static dirs, Codespaces/PR claims)
+      const resources = new Map();
+      const addRes = (id, item) => {
+        if (!resources.has(id)) resources.set(id, item);
+        else Object.assign(resources.get(id), item);
+      };
+      for (const v of (snap.venues || [])) {
+        const isBare = v.kind === 'static';
+        addRes('venue:' + v.venueId, {
+          nodeId: 'venue:' + v.venueId,
+          kind: isBare ? 'bare-venue' : 'worktree-venue',
+          machineId: v.machineId,
+          title: (v.metadata?.repo || v.sourceId || v.prefix) + (isBare ? ' (bare)' : ''),
+          subtitle: (v.metadata?.branch ? v.metadata.branch + ' · ' : '') + (v.workspace || v.venueId),
+          repo: v.metadata?.repo || v.sourceId || v.prefix,
+          prefix: v.prefix,
+          venue: v,
+          dirtyState: null,
+          external: false,
+        });
+      }
+      for (const c of claims) {
+        const isExternal = c.resourceKind === 'codespace' || c.resourceKind === 'pr' || c.resourceKind === 'external';
+        const targetId = c.venueId && resources.has('venue:' + c.venueId) ? ('venue:' + c.venueId) : ('claim:' + c.claimId);
+        if (resources.has(targetId)) {
+          const existing = resources.get(targetId);
+          existing.claim = c;
+          existing.dirtyState = c.dirtyState;
+        } else {
+          addRes(targetId, {
+            nodeId: targetId,
+            kind: c.resourceKind,
+            machineId: isExternal ? '__cloud__' : (c.machineId || 'unknown'),
+            title: (c.repo || c.resourceId) + ' (' + c.resourceKind + ')',
+            subtitle: (c.branch ? c.branch + ' · ' : '') + (c.path || c.resourceId),
+            repo: c.repo || c.resourceId,
+            prefix: c.metadata?.prefix || c.resourceKind,
+            claim: c,
+            dirtyState: c.dirtyState,
+            external: isExternal,
+          });
+        }
+      }
+
+      // Compute edges: live attachment tendrils + detached ownership tethers
+      const edges = [];
+      const attachedPairs = new Set();
+      for (const a of liveAttachments) {
+        const targetNodeId = 'venue:' + a.venueId;
+        if (!resources.has(targetNodeId)) continue;
+        const v = venuesById.get(a.venueId);
+        const health = a.connectivity?.health || (a.status === 'attached' ? 'connected' : 'reconnecting');
+        const repoKey = v?.metadata?.repo || v?.sourceId || a.prefix;
+        attachedPairs.add(a.sessionId + '->' + targetNodeId);
+        edges.push({
+          id: 'att:' + a.attachmentId,
+          fromNodeId: 'sess:' + a.sessionId,
+          toNodeId: targetNodeId,
+          kind: health === 'connected' ? 'live' : 'reconnecting',
+          color: stableColor(topoColorMode === 'repo' ? repoKey : a.sessionId),
+          label: a.prefix + ' (' + health + ')',
+          sessionId: a.sessionId,
+        });
+      }
+      for (const c of claims) {
+        const targetNodeId = c.venueId && resources.has('venue:' + c.venueId) ? ('venue:' + c.venueId) : ('claim:' + c.claimId);
+        if (!resources.has(targetNodeId)) continue;
+        if (attachedPairs.has(c.sessionId + '->' + targetNodeId)) continue;
+        edges.push({
+          id: 'own:' + c.claimId,
+          fromNodeId: 'sess:' + c.sessionId,
+          toNodeId: targetNodeId,
+          kind: 'owned-detached',
+          color: '#f778ba',
+          label: 'owned (' + (c.dirtyState || c.status) + ')',
+          sessionId: c.sessionId,
+        });
+      }
+
+      return { ahpSessions, hostsById, venuesById, claims, resources: [...resources.values()], edges };
+    }
+
+    function applyHoverIsolation(focusNodeId) {
+      const stage = document.getElementById('topo-stage');
+      const nodes = stage.querySelectorAll('[data-topo-node]');
+      const paths = document.querySelectorAll('#topo-svg .topo-edge');
+      if (!focusNodeId) {
+        nodes.forEach(n => n.classList.remove('dim', 'lit'));
+        paths.forEach(p => p.classList.remove('dim', 'lit'));
+        return;
+      }
+      const relatedNodes = new Set([focusNodeId]);
+      const relatedEdges = new Set();
+      for (const e of currentTopoEdges) {
+        if (e.fromNodeId === focusNodeId || e.toNodeId === focusNodeId) {
+          relatedNodes.add(e.fromNodeId);
+          relatedNodes.add(e.toNodeId);
+          relatedEdges.add(e.id);
+        }
+      }
+      nodes.forEach(n => {
+        const nid = n.getAttribute('data-topo-node');
+        n.classList.toggle('lit', relatedNodes.has(nid));
+        n.classList.toggle('dim', !relatedNodes.has(nid));
+      });
+      paths.forEach(p => {
+        const eid = p.getAttribute('data-edge-id');
+        p.classList.toggle('lit', relatedEdges.has(eid));
+        p.classList.toggle('dim', !relatedEdges.has(eid));
+      });
+    }
+
+    function drawTopoTendrils() {
+      const svg = document.getElementById('topo-svg');
+      const stage = document.getElementById('topo-stage');
+      svg.replaceChildren();
+      if (!stage || currentTopoEdges.length === 0) return;
+      const stageRect = stage.getBoundingClientRect();
+      const scrollLeft = stage.scrollLeft;
+      const scrollTop = stage.scrollTop;
+      svg.setAttribute('width', String(stage.scrollWidth));
+      svg.setAttribute('height', String(stage.scrollHeight));
+
+      const ns = 'http://www.w3.org/2000/svg';
+      for (const e of currentTopoEdges) {
+        const fromEl = stage.querySelector('[data-topo-node="' + CSS.escape(e.fromNodeId) + '"]');
+        const toEl = stage.querySelector('[data-topo-node="' + CSS.escape(e.toNodeId) + '"]');
+        if (!fromEl || !toEl) continue;
+        const fr = fromEl.getBoundingClientRect();
+        const tr = toEl.getBoundingClientRect();
+        const x1 = fr.right - stageRect.left + scrollLeft;
+        const y1 = fr.top + fr.height / 2 - stageRect.top + scrollTop;
+        const x2 = tr.left - stageRect.left + scrollLeft;
+        const y2 = tr.top + tr.height / 2 - stageRect.top + scrollTop;
+        const dx = Math.max(48, Math.abs(x2 - x1) * 0.45);
+        const d = x2 >= x1
+          ? ('M ' + x1 + ' ' + y1 + ' C ' + (x1 + dx) + ' ' + y1 + ', ' + (x2 - dx) + ' ' + y2 + ', ' + x2 + ' ' + y2)
+          : ('M ' + (fr.left - stageRect.left + scrollLeft) + ' ' + y1 + ' C ' + (fr.left - stageRect.left + scrollLeft - dx) + ' ' + y1 + ', ' + (tr.right - stageRect.left + scrollLeft + dx) + ' ' + y2 + ', ' + (tr.right - stageRect.left + scrollLeft) + ' ' + y2);
+
+        const path = document.createElementNS(ns, 'path');
+        path.setAttribute('d', d);
+        path.setAttribute('class', 'topo-edge');
+        path.setAttribute('data-edge-id', e.id);
+        path.setAttribute('stroke', e.kind === 'reconnecting' ? '#d29922' : e.color);
+        if (e.kind === 'reconnecting') path.setAttribute('stroke-dasharray', '6 4');
+        else if (e.kind === 'owned-detached') path.setAttribute('stroke-dasharray', '2 5');
+        svg.append(path);
+      }
+    }
+
+    function makeSessionNode(s) {
+      const node = el('div', '', 'entity-pill topo-node');
+      node.setAttribute('data-topo-node', 'sess:' + s.sessionId);
+      const primaryAtt = (s.attachments || [])[0];
+      const accentKey = topoColorMode === 'repo' ? (primaryAtt?.prefix || s.sessionId) : s.sessionId;
+      node.style.borderLeftColor = stableColor(accentKey);
+      const top = el('div', '', 'ep-top');
+      top.append(
+        el('span', s.title || ('Session ' + s.sessionId.slice(0, 8))),
+        el('span', s.status, 'pill ' + (s.status === 'active' ? 'ok' : '')),
+      );
+      const sub = el('div', s.sessionId.slice(0, 8) + ' · ' + ((s.attachments || []).length) + ' live venue(s)', 'ep-sub');
+      node.append(top, sub);
+      node.addEventListener('mouseenter', () => applyHoverIsolation('sess:' + s.sessionId));
+      node.addEventListener('mouseleave', () => applyHoverIsolation(null));
+      node.addEventListener('click', () => {
+        if (topoMode === 'c') {
+          topoFocusSessionId = s.sessionId;
+          renderTopology();
+        } else {
+          selectTab('workbench');
+          connectChatSession(s);
+        }
+      });
+      return node;
+    }
+
+    function makeResourceNode(r) {
+      const node = el('div', '', 'entity-pill topo-node');
+      node.setAttribute('data-topo-node', r.nodeId);
+      node.style.borderLeftColor = stableColor(r.repo);
+      const top = el('div', '', 'ep-top');
+      top.append(el('span', r.title));
+      const badgeText = r.dirtyState === 'dirty' || r.dirtyState === 'ahead'
+        ? ('DIRTY · owned')
+        : (r.claim ? (r.dirtyState || 'owned') : r.kind);
+      const badgeCls = (r.dirtyState === 'dirty' || r.dirtyState === 'ahead') ? 'bad' : (r.venue?.state === 'claimed' ? 'ok' : 'accent');
+      top.append(el('span', badgeText, 'pill ' + badgeCls));
+      node.append(top, el('div', r.subtitle, 'ep-sub'));
+      node.addEventListener('mouseenter', () => applyHoverIsolation(r.nodeId));
+      node.addEventListener('mouseleave', () => applyHoverIsolation(null));
+      return node;
+    }
+
+    function renderTopology() {
+      const canvas = document.getElementById('topo-canvas');
+      if (!activeSnap) { canvas.replaceChildren(el('div', 'Loading fleet topology...', 'pill')); return; }
+      const model = buildTopologyModel(activeSnap);
+      currentTopoEdges = model.edges;
+
+      // Sync Focus Orbit session picker
+      const focusSel = document.getElementById('topo-focus-session');
+      populateSelect('topo-focus-session', model.ahpSessions, s => (s.title || s.sessionId.slice(0, 8)) + ' (' + s.sessionId.slice(0, 8) + ')', s => s.sessionId);
+      if (!topoFocusSessionId || !model.ahpSessions.some(s => s.sessionId === topoFocusSessionId)) {
+        topoFocusSessionId = chatSessionId && model.ahpSessions.some(s => s.sessionId === chatSessionId)
+          ? chatSessionId
+          : (model.ahpSessions[0]?.sessionId || null);
+      }
+      if (topoFocusSessionId) focusSel.value = topoFocusSessionId;
+
+      if (topoMode === 'b') {
+        // DESIGN B: Split Machine Tree (Left: Host Compute) + Center Tendril Rail + (Right: Target Venues & Cloud)
+        const grid = el('div', '', 'topo-split');
+        const leftCol = el('div', '', 'topo-col');
+        leftCol.append(el('div', 'Host Machines → Containers → Agent Sessions', 'topo-col-title'));
+
+        const hostMachines = new Map();
+        for (const h of (activeSnap.hosts || [])) {
+          if (!hostMachines.has(h.machineId)) hostMachines.set(h.machineId, { hosts: [], sessions: [] });
+          hostMachines.get(h.machineId).hosts.push(h);
+        }
+        for (const s of model.ahpSessions) {
+          const mid = s.machineId || 'unknown';
+          if (!hostMachines.has(mid)) hostMachines.set(mid, { hosts: [], sessions: [] });
+          hostMachines.get(mid).sessions.push(s);
+        }
+        if (hostMachines.size === 0) {
+          leftCol.append(el('div', 'No active AHP Hosts yet.', 'pill'));
+        }
+        for (const [mid, grp] of hostMachines.entries()) {
+          const mBox = el('div', '', 'machine-box');
+          mBox.append(el('div', '🖥 Machine: ' + mid, 'machine-hdr'));
+          const hostIds = grp.hosts.length ? grp.hosts : [{ hostId: mid, runtime: 'podman', status: 'online' }];
+          for (const h of hostIds) {
+            const cBox = el('div', '', 'container-box');
+            const cHdr = el('div', '', 'container-hdr');
+            cHdr.append(el('span', '📦 Container: ' + h.hostId), el('span', h.runtime || 'podman', 'pill ok'));
+            cBox.append(cHdr);
+            const hSessions = grp.sessions.filter(s => (s.metadata?.hostId || s.machineId) === h.hostId);
+            if (hSessions.length === 0) cBox.append(el('div', 'No active sessions', 'ep-sub'));
+            for (const s of hSessions) cBox.append(makeSessionNode(s));
+            mBox.append(cBox);
+          }
+          leftCol.append(mBox);
+        }
+
+        const gutter = el('div', '');
+        const rightCol = el('div', '', 'topo-col');
+        rightCol.append(el('div', 'Target Machines & Cloud → Venues / Worktrees / Claims', 'topo-col-title'));
+
+        const resByMachine = new Map();
+        for (const r of model.resources) {
+          const key = r.external ? '__cloud__' : (r.machineId || 'unknown');
+          if (!resByMachine.has(key)) resByMachine.set(key, []);
+          resByMachine.get(key).push(r);
+        }
+        for (const src of (activeSnap.venueSources || [])) {
+          if (!resByMachine.has(src.machineId)) resByMachine.set(src.machineId, []);
+        }
+        for (const [mid, items] of resByMachine.entries()) {
+          if (mid === '__cloud__') continue;
+          const mBox = el('div', '', 'machine-box');
+          const hdr = el('div', '', 'machine-hdr');
+          hdr.append(el('span', '💻 Machine: ' + mid), el('span', items.length + ' venue(s)', 'pill'));
+          mBox.append(hdr);
+          if (items.length === 0) mBox.append(el('div', 'Declared repo sources ready for dynamic worktrees', 'ep-sub'));
+          for (const r of items) mBox.append(makeResourceNode(r));
+          rightCol.append(mBox);
+        }
+        const cloudBox = el('div', '', 'machine-box external');
+        cloudBox.append(el('div', '☁ Cloud / External (Codespaces & PRs)', 'machine-hdr'));
+        const cloudItems = resByMachine.get('__cloud__') || [];
+        if (cloudItems.length === 0) {
+          cloudBox.append(el('div', 'Codespaces and claimed pull requests outside local machines appear here.', 'ep-sub'));
+        } else {
+          for (const r of cloudItems) cloudBox.append(makeResourceNode(r));
+        }
+        rightCol.append(cloudBox);
+
+        grid.append(leftCol, gutter, rightCol);
+        canvas.replaceChildren(grid);
+      } else if (topoMode === 'a') {
+        // DESIGN A: Spatial Machine Swimlanes + Curved SVG Tendrils
+        const lanes = el('div', '', 'topo-lanes');
+        const allMachines = new Set([
+          ...(activeSnap.hosts || []).map(h => h.machineId),
+          ...model.resources.filter(r => !r.external).map(r => r.machineId),
+        ]);
+        for (const mid of allMachines) {
+          const lane = el('div', '', 'machine-box lane-card');
+          const mRec = (activeSnap.machines || []).find(m => m.machineId === mid);
+          const hdr = el('div', '', 'machine-hdr');
+          hdr.append(el('span', '🖥 ' + mid), el('span', mRec?.status || 'online', 'pill ok'));
+          lane.append(hdr);
+
+          const mHosts = (activeSnap.hosts || []).filter(h => h.machineId === mid);
+          for (const h of mHosts) {
+            const cBox = el('div', '', 'container-box');
+            cBox.append(el('div', '📦 Container: ' + h.hostId + ' (' + h.harnessMode + ')', 'container-hdr'));
+            for (const s of model.ahpSessions.filter(sess => (sess.metadata?.hostId || sess.machineId) === h.hostId)) {
+              cBox.append(makeSessionNode(s));
+            }
+            lane.append(cBox);
+          }
+
+          const mResources = model.resources.filter(r => !r.external && r.machineId === mid);
+          if (mResources.length > 0) {
+            const vBox = el('div', '', 'container-box');
+            vBox.append(el('div', '📂 Worktrees & Bare-Machine Venues', 'container-hdr'));
+            for (const r of mResources) vBox.append(makeResourceNode(r));
+            lane.append(vBox);
+          }
+          lanes.append(lane);
+        }
+        const cloudLane = el('div', '', 'machine-box external lane-card');
+        cloudLane.append(el('div', '☁ Cloud / External (Codespaces & PRs)', 'machine-hdr'));
+        const cloudItems = model.resources.filter(r => r.external);
+        if (cloudItems.length === 0) cloudLane.append(el('div', 'External Codespaces & PR claims render in this lane.', 'ep-sub'));
+        else for (const r of cloudItems) cloudLane.append(makeResourceNode(r));
+        lanes.append(cloudLane);
+        canvas.replaceChildren(lanes);
+      } else {
+        // DESIGN C: Session-Centric Focus Orbit + Unsettled Obligations
+        const focused = model.ahpSessions.find(s => s.sessionId === topoFocusSessionId) || model.ahpSessions[0];
+        if (!focused) {
+          canvas.replaceChildren(el('div', 'No active AHP sessions to inspect. Create one in Workspaces & Chat first.', 'pill'));
+          currentTopoEdges = [];
+        } else {
+          const wrap = el('div', '', 'topo-orbit-wrap');
+          const grid = el('div', '', 'orbit-grid');
+          const hostId = focused.metadata?.hostId || focused.machineId;
+          const hostRec = model.hostsById.get(hostId);
+
+          const lineageBox = el('div', '', 'machine-box topo-node');
+          lineageBox.setAttribute('data-topo-node', 'host:' + hostId);
+          lineageBox.append(
+            el('div', '🖥 Machine: ' + (hostRec?.machineId || focused.machineId), 'machine-hdr'),
+            el('div', '📦 Container: ' + hostId + ' (' + (hostRec?.runtime || 'podman') + ')', 'ep-sub'),
+          );
+
+          const hubCard = el('div', '', 'orbit-hub topo-node');
+          hubCard.setAttribute('data-topo-node', 'sess:' + focused.sessionId);
+          hubCard.append(
+            el('div', focused.title || ('Session ' + focused.sessionId.slice(0, 8)), 'machine-hdr'),
+            el('div', focused.sessionId, 'ep-sub'),
+          );
+          const hubBtns = el('div', '');
+          hubBtns.style.display = 'flex';
+          hubBtns.style.gap = '8px';
+          const openChatBtn = el('button', 'Open Chat', 'primary small');
+          openChatBtn.type = 'button';
+          openChatBtn.addEventListener('click', () => { selectTab('workbench'); connectChatSession(focused); });
+          hubBtns.append(openChatBtn);
+          hubCard.append(hubBtns);
+
+          const rightBox = el('div', '', 'topo-col');
+          rightBox.append(el('div', 'Live Attached Venues', 'topo-col-title'));
+          const liveAtts = (focused.attachments || []).filter(a => a.status === 'attached' || a.status === 'pending');
+          if (liveAtts.length === 0) rightBox.append(el('div', 'No live Venues attached.', 'pill warn'));
+          for (const a of liveAtts) {
+            const r = model.resources.find(item => item.nodeId === 'venue:' + a.venueId);
+            if (r) rightBox.append(makeResourceNode(r));
+          }
+
+          currentTopoEdges = [
+            { id: 'lin:' + hostId, fromNodeId: 'host:' + hostId, toNodeId: 'sess:' + focused.sessionId, kind: 'live', color: '#58a6ff', sessionId: focused.sessionId },
+            ...model.edges.filter(e => e.sessionId === focused.sessionId && e.kind !== 'owned-detached'),
+          ];
+          grid.append(lineageBox, hubCard, rightBox);
+          wrap.append(grid);
+
+          // Owned claims / unsettled obligations drawer directly below orbit
+          const sessClaims = model.claims.filter(c => c.sessionId === focused.sessionId);
+          const oblBox = el('div', '', 'orbit-obligations');
+          oblBox.append(el('div', 'Owned Resources & Settlement Claims (' + sessClaims.length + ')', 'machine-hdr'));
+          if (sessClaims.length === 0) {
+            oblBox.append(el('div', 'No active resource ownership claims on this session.', 'ep-sub'));
+          } else {
+            for (const c of sessClaims) {
+              const row = el('div', '', 'entity-pill');
+              row.style.borderLeftColor = (c.dirtyState === 'dirty' || c.dirtyState === 'ahead') ? '#f85149' : '#3fb950';
+              const top = el('div', '', 'ep-top');
+              top.append(
+                el('span', (c.repo || c.resourceId) + ' (' + c.resourceKind + ')'),
+                el('span', c.dirtyState + ' · ' + c.status, 'pill ' + ((c.dirtyState === 'dirty' || c.dirtyState === 'ahead') ? 'bad' : 'ok')),
+              );
+              const acts = el('div', '');
+              acts.style.display = 'flex';
+              acts.style.gap = '6px';
+              acts.style.marginTop = '4px';
+              const relBtn = el('button', 'Release Claim', 'small');
+              relBtn.type = 'button';
+              relBtn.addEventListener('click', async () => {
+                try {
+                  await rpc('claims.release', { claimId: c.claimId, reason: 'operator-release' });
+                  await refresh();
+                } catch (err) {
+                  window.alert('Cannot release claim: ' + err.message);
+                }
+              });
+              acts.append(relBtn);
+              row.append(top, el('div', (c.branch ? c.branch + ' · ' : '') + (c.path || c.resourceId), 'ep-sub'), acts);
+              oblBox.append(row);
+            }
+          }
+          wrap.append(oblBox);
+          canvas.replaceChildren(wrap);
+        }
+      }
+
+      requestAnimationFrame(() => drawTopoTendrils());
+    }
+
+    window.addEventListener('resize', () => { if (activeTab === 'topology') drawTopoTendrils(); });
+    document.getElementById('topo-stage').addEventListener('scroll', () => { if (activeTab === 'topology') drawTopoTendrils(); });
 
     document.getElementById('btn-refresh').addEventListener('click', refresh);
     document.getElementById('btn-validate').addEventListener('click', async () => {

@@ -8,6 +8,9 @@ export const VENUE_KINDS = new Set(['static', 'dynamic']);
 export const VENUE_STATES = new Set(['available', 'assigned', 'claimed', 'proved-usable', 'draining']);
 export const ATTACHMENT_STATUSES = new Set(['pending', 'attached', 'detached', 'failed']);
 export const VENUE_HEALTH_STATES = new Set(['connected', 'reconnecting', 'degraded', 'detached']);
+export const CLAIM_RESOURCE_KINDS = new Set(['worktree', 'container', 'codespace', 'pr', 'venue', 'external']);
+export const CLAIM_DIRTY_STATES = new Set(['clean', 'dirty', 'ahead', 'unknown']);
+export const CLAIM_STATUSES = new Set(['active', 'requires-settlement', 'released', 'transferred']);
 
 // Core tool names reserved by Copilot AHP hosts (visions/ahp-hosts-and-venues.md).
 export const RESERVED_CORE_TOOLS = new Set([
@@ -971,6 +974,203 @@ export function createAhpControlOps({
     return applyPagination(out, filter);
   }
 
+  // --- Central Resource Ownership & Claims ---
+
+  function upsertClaim({
+    claimId = null,
+    sessionId,
+    resourceKind = 'worktree',
+    resourceId,
+    machineId = null,
+    repo = null,
+    branch = null,
+    path = null,
+    venueId = null,
+    dirtyState = 'unknown',
+    status = undefined,
+    owner = null,
+    metadata = undefined,
+  }) {
+    assertWritable();
+    assertValidId(sessionId, 'sessionId');
+    assertValidEnum(resourceKind, CLAIM_RESOURCE_KINDS, 'claim resourceKind');
+    assertValidId(resourceId, 'resourceId');
+    assertValidEnum(dirtyState, CLAIM_DIRTY_STATES, 'claim dirtyState');
+    if (machineId) assertValidName(machineId, 'machineId');
+
+    const claims = ensureCollection('claims');
+    let existing = null;
+    if (claimId) {
+      assertValidId(claimId, 'claimId');
+      existing = claims[claimId] || null;
+    } else {
+      existing = Object.values(claims).find(
+        c => c.sessionId === sessionId && c.resourceKind === resourceKind && c.resourceId === resourceId
+          && (c.status === 'active' || c.status === 'requires-settlement'),
+      ) || null;
+    }
+
+    const id = existing?.claimId || claimId || `claim-${randomUUID().slice(0, 12)}`;
+    const nowIso = currentIso();
+    const computedStatus = status !== undefined
+      ? (assertValidEnum(status, CLAIM_STATUSES, 'claim status'), status)
+      : ((dirtyState === 'dirty' || dirtyState === 'ahead') ? 'requires-settlement' : 'active');
+
+    const base = existing || {
+      claimId: id,
+      sessionId,
+      resourceKind,
+      resourceId,
+      machineId: machineId || null,
+      repo: repo ? String(repo) : null,
+      branch: branch ? String(branch) : null,
+      path: path ? String(path) : null,
+      venueId: venueId ? String(venueId) : null,
+      dirtyState,
+      status: computedStatus,
+      owner: owner ? String(owner) : null,
+      metadata: {},
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      revision: 0,
+    };
+
+    const patch = {
+      sessionId,
+      resourceKind,
+      resourceId,
+      ...(machineId !== null ? { machineId } : {}),
+      ...(repo !== null ? { repo: String(repo) } : {}),
+      ...(branch !== null ? { branch: String(branch) } : {}),
+      ...(path !== null ? { path: String(path) } : {}),
+      ...(venueId !== null ? { venueId: String(venueId) } : {}),
+      dirtyState,
+      status: computedStatus,
+      ...(owner !== null ? { owner: String(owner) } : {}),
+      ...(metadata !== undefined ? { metadata: assertBoundedJson(metadata, 'metadata') } : {}),
+      updatedAt: nowIso,
+      revision: (existing?.revision ?? 0) + 1,
+    };
+
+    claims[id] = deepMergePreservingUnknown(base, patch);
+    commitMutation(() => {
+      if (existing) claims[id] = existing;
+      else delete claims[id];
+    });
+    return structuredClone(claims[id]);
+  }
+
+  function getClaim(claimId) {
+    assertOpen();
+    assertValidId(claimId, 'claimId');
+    const claims = ensureCollection('claims');
+    return claims[claimId] ? structuredClone(claims[claimId]) : null;
+  }
+
+  function listClaims(filter = {}) {
+    assertOpen();
+    const claims = ensureCollection('claims');
+    const out = [];
+    for (const c of Object.values(claims)) {
+      if (filter.sessionId && c.sessionId !== filter.sessionId) continue;
+      if (filter.machineId && c.machineId !== filter.machineId) continue;
+      if (filter.resourceKind && c.resourceKind !== filter.resourceKind) continue;
+      if (filter.resourceId && c.resourceId !== filter.resourceId) continue;
+      if (filter.status && c.status !== filter.status) continue;
+      if (filter.owner && c.owner !== filter.owner) continue;
+      out.push(structuredClone(c));
+    }
+    out.sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
+    return applyPagination(out, filter);
+  }
+
+  function releaseClaim(claimId, { force = false, reason = null } = {}) {
+    assertWritable();
+    assertValidId(claimId, 'claimId');
+    const claims = ensureCollection('claims');
+    const existing = claims[claimId];
+    if (!existing) throw new StateStoreError('not-found', `Claim not found: ${claimId}`);
+    if (existing.status === 'released' || existing.status === 'transferred') {
+      return structuredClone(existing);
+    }
+    const needsSettlement = existing.dirtyState === 'dirty' || existing.dirtyState === 'ahead' || existing.status === 'requires-settlement';
+    if (needsSettlement && !force) {
+      throw new StateStoreError(
+        'requires-settlement',
+        `Claim "${claimId}" (${existing.resourceKind}:${existing.resourceId}) has dirtyState="${existing.dirtyState}"; reattach and settle changes before releasing (or pass force with an explicit reason)`,
+      );
+    }
+    const nowIso = currentIso();
+    claims[claimId] = deepMergePreservingUnknown(existing, {
+      status: 'released',
+      settledAt: nowIso,
+      settlementReason: reason ? String(reason).slice(0, 512) : (force ? 'forced-release' : 'clean-release'),
+      updatedAt: nowIso,
+      revision: existing.revision + 1,
+    });
+    commitMutation(() => { claims[claimId] = existing; });
+    return structuredClone(claims[claimId]);
+  }
+
+  function transferClaim(claimId, { toSessionId, reason = null } = {}) {
+    assertWritable();
+    assertValidId(claimId, 'claimId');
+    assertValidId(toSessionId, 'toSessionId');
+    const claims = ensureCollection('claims');
+    const sessions = ensureCollection('sessions');
+    const existing = claims[claimId];
+    if (!existing) throw new StateStoreError('not-found', `Claim not found: ${claimId}`);
+    if (existing.status === 'released' || existing.status === 'transferred') {
+      throw new StateStoreError('conflict', `Claim "${claimId}" is already "${existing.status}" and cannot be transferred`);
+    }
+    const targetSession = sessions[toSessionId];
+    if (!targetSession || targetSession.status === 'closed') {
+      throw new StateStoreError('not-found', `Target session "${toSessionId}" not found or closed`);
+    }
+    const nowIso = currentIso();
+    const nextClaimId = `claim-${randomUUID().slice(0, 12)}`;
+    const nextRecord = {
+      claimId: nextClaimId,
+      sessionId: toSessionId,
+      resourceKind: existing.resourceKind,
+      resourceId: existing.resourceId,
+      machineId: existing.machineId || null,
+      repo: existing.repo || null,
+      branch: existing.branch || null,
+      path: existing.path || null,
+      venueId: existing.venueId || null,
+      dirtyState: existing.dirtyState || 'unknown',
+      status: existing.status,
+      owner: targetSession.owner || existing.owner || null,
+      metadata: {
+        ...(existing.metadata || {}),
+        transferredFromClaimId: claimId,
+        transferredFromSessionId: existing.sessionId,
+      },
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      revision: 1,
+    };
+    claims[claimId] = deepMergePreservingUnknown(existing, {
+      status: 'transferred',
+      transferredToSessionId: toSessionId,
+      transferredToClaimId: nextClaimId,
+      settlementReason: reason ? String(reason).slice(0, 512) : 'transferred',
+      settledAt: nowIso,
+      updatedAt: nowIso,
+      revision: existing.revision + 1,
+    });
+    claims[nextClaimId] = nextRecord;
+    commitMutation(() => {
+      claims[claimId] = existing;
+      delete claims[nextClaimId];
+    });
+    return {
+      previousClaim: structuredClone(claims[claimId]),
+      claim: structuredClone(claims[nextClaimId]),
+    };
+  }
+
   return {
     upsertHost,
     getHost,
@@ -988,5 +1188,10 @@ export function createAhpControlOps({
     findAttachmentForDetach,
     detachVenue,
     listAttachments,
+    upsertClaim,
+    getClaim,
+    listClaims,
+    releaseClaim,
+    transferClaim,
   };
 }
