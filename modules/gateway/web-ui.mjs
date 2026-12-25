@@ -121,6 +121,16 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
     .pill.bad { color: var(--bad); border-color: rgba(248,81,73,0.5); background: rgba(248,81,73,0.08); }
     .pill.warn { color: var(--warn); border-color: rgba(210,153,34,0.5); background: rgba(210,153,34,0.08); }
     .pill.accent { color: var(--accent); border-color: rgba(88,166,255,0.45); background: rgba(88,166,255,0.08); }
+    .copy-pill { display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 999px; font-size: 11px; font-family: ui-monospace, Consolas, monospace; border: 1px solid var(--border); background: var(--bg); color: var(--muted); cursor: pointer; line-height: 1.4; }
+    .copy-pill:hover { border-color: var(--accent); color: var(--fg); }
+    .copy-pill.copied { border-color: var(--ok); color: var(--ok); background: rgba(63,185,80,0.1); }
+    .id-strip { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    button.danger { background: rgba(248,81,73,0.12); border-color: rgba(248,81,73,0.5); color: #ffb4ae; }
+    button.warn-btn { background: rgba(210,153,34,0.14); border-color: rgba(210,153,34,0.55); color: #f2cc60; }
+    .lifecycle-banner { padding: 10px 14px; border-radius: 8px; border: 1px solid var(--border); font-size: 13px; display: none; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+    .lifecycle-banner.show { display: flex; }
+    .lifecycle-banner.suspended { background: rgba(210,153,34,0.1); border-color: rgba(210,153,34,0.55); color: #f2cc60; }
+    .lifecycle-banner.closed { background: rgba(139,148,158,0.1); border-color: var(--border); color: var(--muted); }
 
     /* Tab 1: Clean Workspace & Chat two-pane layout */
     #view-workbench { flex: 1; min-height: 0; display: grid; grid-template-columns: 330px 1fr; }
@@ -332,13 +342,20 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
           <div class="session-header-row">
             <div class="session-title-group">
               <h2 id="chat-title">Session</h2>
+              <span id="chat-lifecycle-pill" class="pill">active</span>
               <span id="chat-ws-status" class="pill">Disconnected</span>
               <span id="chat-host-pill" class="pill"></span>
             </div>
-            <div style="display:flex;gap:8px;align-items:center;">
-              <button type="button" class="small" id="btn-copy-cli">Copy Copilot CLI Command</button>
+            <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+              <button type="button" class="small" id="btn-copy-debug" title="Copy session, host, venue, and claim IDs as JSON for bug reports">Copy Debug JSON</button>
+              <button type="button" class="small" id="btn-copy-cli">Copy CLI</button>
+              <button type="button" class="small primary" id="btn-resume-session" style="display:none;">Resume Session</button>
+              <button type="button" class="small warn-btn" id="btn-stop-session" style="display:none;" title="Suspend session (detaches live Venues, preserves transcripts & claims, 100% resumable)">Stop (Suspend)</button>
+              <button type="button" class="small danger" id="btn-close-session" style="display:none;" title="Finalize and archive session (gated on settled claims)">Close Session</button>
             </div>
           </div>
+          <div class="id-strip" id="chat-id-strip"></div>
+          <div class="lifecycle-banner" id="chat-lifecycle-banner"></div>
           <div class="worktree-bar">
             <div id="chat-worktrees" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;"></div>
             <form class="connect-repo-inline" id="form-quick-attach">
@@ -497,6 +514,75 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       node.classList.add('show');
     }
 
+    // --- Stateless non-secret UI state & F5 draft cache (NEVER stores auth tokens!) ---
+    const UI_PREFIX = 'aperture.ui.';
+    function uiGet(key, fallback = '') {
+      try { const v = window.localStorage.getItem(UI_PREFIX + key); return v === null ? fallback : v; }
+      catch { return fallback; }
+    }
+    function uiSet(key, val) {
+      try {
+        if (val === null || val === undefined || val === '') window.localStorage.removeItem(UI_PREFIX + key);
+        else window.localStorage.setItem(UI_PREFIX + key, String(val));
+      } catch {}
+    }
+
+    function copyText(text, btn, copiedLabel = 'Copied!') {
+      const str = String(text ?? '');
+      if (!str) return;
+      const done = () => {
+        if (!btn) return;
+        const orig = btn.dataset.origLabel || btn.textContent;
+        btn.dataset.origLabel = orig;
+        btn.textContent = copiedLabel;
+        btn.classList.add('copied');
+        clearTimeout(btn._copyTimer);
+        btn._copyTimer = setTimeout(() => {
+          btn.textContent = orig;
+          btn.classList.remove('copied');
+        }, 1600);
+      };
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        navigator.clipboard.writeText(str).then(done).catch(() => {
+          try {
+            const ta = document.createElement('textarea');
+            ta.value = str;
+            ta.style.position = 'fixed';
+            ta.style.opacity = '0';
+            document.body.appendChild(ta);
+            ta.select();
+            document.execCommand('copy');
+            ta.remove();
+            done();
+          } catch {}
+        });
+      } else {
+        try {
+          const ta = document.createElement('textarea');
+          ta.value = str;
+          ta.style.position = 'fixed';
+          ta.style.opacity = '0';
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand('copy');
+          ta.remove();
+          done();
+        } catch {}
+      }
+    }
+
+    function makeCopyPill(label, value, tooltip) {
+      const btn = el('button', label, 'copy-pill');
+      btn.type = 'button';
+      btn.title = tooltip || ('Copy ' + value);
+      btn.addEventListener('click', e => {
+        e.stopPropagation();
+        copyText(value, btn);
+        log('Copied ' + value);
+      });
+      return btn;
+    }
+
     // --- Tab switching ---
     const tabWb = document.getElementById('tab-workbench');
     const tabTopo = document.getElementById('tab-topology');
@@ -504,9 +590,11 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
     const viewWb = document.getElementById('view-workbench');
     const viewTopo = document.getElementById('view-topology');
     const viewObs = document.getElementById('view-observatory');
-    let activeTab = 'workbench';
+    let activeTab = uiGet('activeTab', 'workbench');
+    if (!['workbench', 'topology', 'observatory'].includes(activeTab)) activeTab = 'workbench';
     function selectTab(which) {
       activeTab = which;
+      uiSet('activeTab', which);
       tabWb.classList.toggle('active', which === 'workbench');
       tabTopo.classList.toggle('active', which === 'topology');
       tabObs.classList.toggle('active', which === 'observatory');
@@ -519,33 +607,63 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
     tabTopo.addEventListener('click', () => selectTab('topology'));
     tabObs.addEventListener('click', () => selectTab('observatory'));
 
-    // --- Create drawer toggle ---
+    // --- Create drawer toggle & F5 draft persistence ---
     const createDrawer = document.getElementById('form-worktree-session');
-    function openCreateDrawer(open) {
+    function saveCreateDraft() {
+      uiSet('createDraft', JSON.stringify({
+        open: createDrawer.classList.contains('open'),
+        sourceId: document.getElementById('sel-source').value || '',
+        title: document.getElementById('inp-wt-title').value || '',
+        branch: document.getElementById('inp-wt-branch').value || '',
+        prefix: document.getElementById('inp-wt-prefix').value || '',
+      }));
+    }
+    function restoreCreateDraft() {
+      try {
+        const raw = uiGet('createDraft', '');
+        if (!raw) return;
+        const d = JSON.parse(raw);
+        if (d.title) document.getElementById('inp-wt-title').value = d.title;
+        if (d.branch) document.getElementById('inp-wt-branch').value = d.branch;
+        if (d.prefix) document.getElementById('inp-wt-prefix').value = d.prefix;
+        if (d.open) openCreateDrawer(true, true);
+      } catch {}
+    }
+    function openCreateDrawer(open, skipSave = false) {
       createDrawer.classList.toggle('open', open);
       if (open) {
         showAlert('create-error', '');
         document.getElementById('create-steps').classList.remove('show');
       }
+      if (!skipSave) saveCreateDraft();
     }
     document.getElementById('btn-toggle-create').addEventListener('click', () => openCreateDrawer(!createDrawer.classList.contains('open')));
     document.getElementById('btn-empty-create').addEventListener('click', () => openCreateDrawer(true));
     document.getElementById('btn-cancel-create').addEventListener('click', () => openCreateDrawer(false));
+    for (const id of ['sel-source', 'inp-wt-title', 'inp-wt-branch', 'inp-wt-prefix']) {
+      document.getElementById(id).addEventListener('input', saveCreateDraft);
+      document.getElementById(id).addEventListener('change', saveCreateDraft);
+    }
 
     // --- State & Live AHP 1.0 WebSocket Chat ---
     let activeSnap = null;
     let chatWs = null;
     let chatSessionId = null;
+    let chatSessionStatus = null;
     let chatHostId = null;
     let chatUri = null;
     let rpcSeq = 1;
     let clientSeq = 1;
     let activeWsCleanup = null;
+    let restoredSelectionOnce = false;
     const partNodes = new Map();
     const seenTurnIds = new Set();
 
     const transcriptEl = document.getElementById('chat-transcript');
     const wsStatusEl = document.getElementById('chat-ws-status');
+    const lifecyclePillEl = document.getElementById('chat-lifecycle-pill');
+    const lifecycleBannerEl = document.getElementById('chat-lifecycle-banner');
+    const chatIdStripEl = document.getElementById('chat-id-strip');
     const chatTitleEl = document.getElementById('chat-title');
     const chatHostPillEl = document.getElementById('chat-host-pill');
     const chatWorktreesEl = document.getElementById('chat-worktrees');
@@ -553,6 +671,15 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
     const chatSendBtn = document.getElementById('btn-chat-send');
     const quickAttachBtn = document.getElementById('btn-quick-attach');
     const copyCliBtn = document.getElementById('btn-copy-cli');
+    const copyDebugBtn = document.getElementById('btn-copy-debug');
+    const stopSessionBtn = document.getElementById('btn-stop-session');
+    const resumeSessionBtn = document.getElementById('btn-resume-session');
+    const closeSessionBtn = document.getElementById('btn-close-session');
+
+    // Live-cache prompt drafts per session so F5 refreshes never lose unsent text.
+    chatInputEl.addEventListener('input', () => {
+      if (chatSessionId) uiSet('draft.' + chatSessionId, chatInputEl.value);
+    });
 
     function setWsStatus(text, cls) {
       wsStatusEl.textContent = text;
@@ -568,18 +695,71 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       return body;
     }
 
+    function renderSessionHeaderState(snap) {
+      if (!chatSessionId || !snap) return;
+      const sess = (snap.sessions || []).find(s => s.sessionId === chatSessionId);
+      if (!sess) return;
+      chatSessionStatus = sess.status;
+      const hostId = sess.metadata?.hostId || sess.machineId;
+      const codename = sess.metadata?.codename || '';
+      chatTitleEl.textContent = sess.title || (codename || ('Session ' + sess.sessionId.slice(0, 8)));
+      chatHostPillEl.textContent = 'Host: ' + hostId;
+
+      const statusCls = sess.status === 'active' ? 'ok' : (sess.status === 'suspended' ? 'warn' : (sess.status === 'closed' ? '' : 'accent'));
+      lifecyclePillEl.textContent = sess.status;
+      lifecyclePillEl.className = 'pill ' + statusCls;
+
+      // 1-click Copy ID strip (Codename, Session ID, Host ID)
+      const idPills = [];
+      if (codename) idPills.push(makeCopyPill('codename: ' + codename, codename, 'Copy Aperture codename'));
+      idPills.push(makeCopyPill('session: ' + sess.sessionId, sess.sessionId, 'Copy full Session ID'));
+      idPills.push(makeCopyPill('host: ' + hostId, hostId, 'Copy Host ID'));
+      chatIdStripEl.replaceChildren(...idPills);
+
+      const isActive = sess.status === 'active' || sess.status === 'idle' || sess.status === 'starting';
+      const isSuspended = sess.status === 'suspended';
+      const isClosed = sess.status === 'closed';
+      stopSessionBtn.style.display = isActive ? 'inline-block' : 'none';
+      resumeSessionBtn.style.display = isSuspended ? 'inline-block' : 'none';
+      closeSessionBtn.style.display = (isActive || isSuspended) ? 'inline-block' : 'none';
+      quickAttachBtn.disabled = !isActive;
+
+      if (isSuspended) {
+        const saved = Array.isArray(sess.metadata?.suspendedVenueIds) ? sess.metadata.suspendedVenueIds : [];
+        lifecycleBannerEl.className = 'lifecycle-banner show suspended';
+        lifecycleBannerEl.textContent = 'Session is stopped (suspended). Durable transcripts and open ownership claims are preserved'
+          + (saved.length ? (' (' + saved.length + ' saved worktree Venue(s) ready to reattach)') : '')
+          + '. Viewing this session does not resume it — click "Resume Session" when ready.';
+      } else if (isClosed) {
+        lifecycleBannerEl.className = 'lifecycle-banner show closed';
+        lifecycleBannerEl.textContent = 'Session is closed (archived). Read-only — create a new worktree session for further work.';
+      } else {
+        lifecycleBannerEl.className = 'lifecycle-banner';
+        lifecycleBannerEl.textContent = '';
+      }
+    }
+
     function renderSelectedWorktrees(snap) {
       if (!chatSessionId || !snap) return;
+      renderSessionHeaderState(snap);
       const sess = snap.sessions.find(s => s.sessionId === chatSessionId);
       const venuesById = new Map((snap.venues || []).map(v => [v.venueId, v]));
+      const claimsByVenue = new Map((snap.claims || []).filter(c => c.sessionId === chatSessionId && (c.status === 'active' || c.status === 'requires-settlement')).map(c => [c.venueId, c]));
       const activeAtts = (sess?.attachments || []).filter(a => a.status === 'attached' || a.status === 'pending');
       if (activeAtts.length === 0) {
-        chatWorktreesEl.replaceChildren(el('span', 'No repo worktree attached yet — connect one on the right or ask the agent to connect a repo.', 'pill warn'));
+        const msg = sess?.status === 'suspended'
+          ? 'Live Venues detached while suspended — click Resume Session to reattach.'
+          : (sess?.status === 'closed'
+            ? 'No active Venues (session closed).'
+            : 'No repo worktree attached yet — connect one on the right or ask the agent to connect a repo.');
+        chatWorktreesEl.replaceChildren(el('span', msg, 'pill ' + (sess?.status === 'closed' ? '' : 'warn')));
         return;
       }
       const chips = activeAtts.map(a => {
         const v = venuesById.get(a.venueId);
+        const claim = claimsByVenue.get(a.venueId);
         const repoLabel = v?.metadata?.repo || v?.sourceId || a.prefix;
+        const codename = v?.metadata?.codename || '';
         const branchLabel = v?.metadata?.branch ? (' · ' + v.metadata.branch) : '';
         const health = a.connectivity?.health || (a.status === 'attached' ? 'connected' : 'reconnecting');
         const healthCls = health === 'connected' ? 'ok' : (health === 'reconnecting' ? 'warn' : 'bad');
@@ -588,10 +768,13 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
         topRow.style.display = 'flex';
         topRow.style.alignItems = 'center';
         topRow.style.gap = '6px';
+        topRow.style.flexWrap = 'wrap';
         topRow.append(
-          el('span', repoLabel + branchLabel + ' [' + a.prefix + '_*]'),
+          el('span', repoLabel + (codename ? (' (' + codename + ')') : '') + branchLabel + ' [' + a.prefix + '_*]'),
           el('span', health, 'pill ' + healthCls),
+          makeCopyPill('venue: ' + a.venueId, a.venueId, 'Copy Venue ID'),
         );
+        if (claim) topRow.append(makeCopyPill('claim: ' + claim.claimId, claim.claimId, 'Copy Claim ID'));
         const detachBtn = el('button', 'Detach', 'small');
         detachBtn.type = 'button';
         detachBtn.style.padding = '1px 6px';
@@ -610,7 +793,14 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
         });
         topRow.append(detachBtn);
         chip.append(topRow);
-        if (v?.workspace) chip.append(el('div', v.workspace, 'wt-path'));
+        if (v?.workspace) {
+          const pathRow = el('div', '', 'wt-path');
+          pathRow.style.display = 'flex';
+          pathRow.style.alignItems = 'center';
+          pathRow.style.gap = '6px';
+          pathRow.append(el('span', v.workspace), makeCopyPill('copy path', v.workspace, 'Copy worktree directory path'));
+          chip.append(pathRow);
+        }
         return chip;
       });
       chatWorktreesEl.replaceChildren(...chips);
@@ -620,13 +810,105 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       if (!chatSessionId) return;
       const nsFlag = defaultNamespace ? ('--namespace ' + defaultNamespace + ' ') : '';
       const cmd = 'aperture gateway attach ' + nsFlag + '--session ' + chatSessionId + ' --launch-copilot';
-      navigator.clipboard?.writeText(cmd).catch(() => {});
-      const prev = copyCliBtn.textContent;
-      copyCliBtn.textContent = 'Copied CLI Command!';
-      setTimeout(() => { copyCliBtn.textContent = prev; }, 2000);
+      copyText(cmd, copyCliBtn, 'Copied CLI!');
       log('Copied CLI attach command: ' + cmd);
     });
 
+    copyDebugBtn.addEventListener('click', () => {
+      if (!chatSessionId || !activeSnap) return;
+      const sess = (activeSnap.sessions || []).find(s => s.sessionId === chatSessionId);
+      if (!sess) return;
+      const venuesById = new Map((activeSnap.venues || []).map(v => [v.venueId, v]));
+      const sessClaims = (activeSnap.claims || []).filter(c => c.sessionId === chatSessionId);
+      const bundle = {
+        sessionId: sess.sessionId,
+        codename: sess.metadata?.codename || null,
+        title: sess.title || null,
+        status: sess.status,
+        hostId: sess.metadata?.hostId || sess.machineId,
+        machineId: sess.machineId,
+        attachments: (sess.attachments || []).map(a => {
+          const v = venuesById.get(a.venueId);
+          return {
+            attachmentId: a.attachmentId,
+            venueId: a.venueId,
+            codename: v?.metadata?.codename || null,
+            prefix: a.prefix,
+            status: a.status,
+            health: a.connectivity?.health || null,
+            repo: v?.metadata?.repo || null,
+            branch: v?.metadata?.branch || null,
+            workspace: v?.workspace || null,
+          };
+        }),
+        claims: sessClaims.map(c => ({
+          claimId: c.claimId,
+          resourceKind: c.resourceKind,
+          resourceId: c.resourceId,
+          dirtyState: c.dirtyState,
+          status: c.status,
+        })),
+      };
+      copyText(JSON.stringify(bundle, null, 2), copyDebugBtn, 'Copied JSON!');
+      log('Copied debug bundle for session ' + sess.sessionId);
+    });
+
+    stopSessionBtn.addEventListener('click', async () => {
+      if (!chatSessionId) return;
+      if (!window.confirm('Stop (suspend) this session? Live Venues will detach, while durable transcripts and worktree ownership claims stay preserved so you can Resume anytime.')) return;
+      stopSessionBtn.disabled = true;
+      showAlert('chat-error', '');
+      try {
+        await rpc('sessions.stop', { sessionId: chatSessionId, reason: 'operator-stop' });
+        if (activeWsCleanup) { activeWsCleanup('Session suspended'); activeWsCleanup = null; }
+        await refresh();
+        const updated = activeSnap?.sessions?.find(s => s.sessionId === chatSessionId);
+        if (updated) await connectChatSession(updated);
+      } catch (err) {
+        showAlert('chat-error', 'Stop failed: ' + err.message);
+      } finally {
+        stopSessionBtn.disabled = false;
+      }
+    });
+
+    resumeSessionBtn.addEventListener('click', async () => {
+      if (!chatSessionId) return;
+      resumeSessionBtn.disabled = true;
+      showAlert('chat-error', '');
+      try {
+        const res = await rpc('sessions.resume', { sessionId: chatSessionId, reattachVenues: true, ttlSec: INTERACTIVE_LEASE_TTL_SEC });
+        if (res.reattachErrors?.length) {
+          showAlert('chat-error', 'Session resumed, but some Venues need manual reattach: ' + res.reattachErrors.map(e => e.venueId + ' (' + e.message + ')').join('; '));
+        }
+        await refresh();
+        const updated = activeSnap?.sessions?.find(s => s.sessionId === chatSessionId);
+        if (updated) await connectChatSession(updated);
+      } catch (err) {
+        showAlert('chat-error', 'Resume failed: ' + err.message);
+      } finally {
+        resumeSessionBtn.disabled = false;
+      }
+    });
+
+    closeSessionBtn.addEventListener('click', async () => {
+      if (!chatSessionId) return;
+      if (!window.confirm('Close (finalize) this session permanently? Clean worktree claims will be released; dirty/ahead claims will block closing until settled.')) return;
+      closeSessionBtn.disabled = true;
+      showAlert('chat-error', '');
+      try {
+        await rpc('sessions.close', { sessionId: chatSessionId, releaseCleanClaims: true, reason: 'operator-close' });
+        if (activeWsCleanup) { activeWsCleanup('Session closed'); activeWsCleanup = null; }
+        await refresh();
+        const updated = activeSnap?.sessions?.find(s => s.sessionId === chatSessionId);
+        if (updated) await connectChatSession(updated);
+      } catch (err) {
+        showAlert('chat-error', 'Cannot close session: ' + err.message);
+      } finally {
+        closeSessionBtn.disabled = false;
+      }
+    });
+
+    // Strictly READ-ONLY view switcher: viewing a session NEVER mutates server state (never resumes or attaches!).
     async function connectChatSession(session) {
       if (!session || session.provider !== 'ahp') return;
       const sessionId = session.sessionId;
@@ -637,20 +919,34 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       partNodes.clear();
       seenTurnIds.clear();
       chatSessionId = sessionId;
+      chatSessionStatus = session.status;
       chatHostId = hostId;
       chatUri = null;
+      uiSet('selectedSessionId', sessionId);
       showAlert('chat-error', '');
       document.getElementById('empty-state').style.display = 'none';
       document.getElementById('chat-shell').classList.add('active');
-      chatTitleEl.textContent = session.title || ('Session ' + sessionId.slice(0, 8));
-      chatHostPillEl.textContent = 'Host: ' + hostId;
       transcriptEl.replaceChildren();
-      setWsStatus('Connecting...', '');
+      chatInputEl.value = uiGet('draft.' + sessionId, '');
       chatInputEl.disabled = true;
       chatSendBtn.disabled = true;
-      quickAttachBtn.disabled = false;
       renderSessionList();
       renderSelectedWorktrees(activeSnap);
+
+      // Viewing a suspended or closed session is strictly read-only — never connect/resume implicitly!
+      if (session.status === 'suspended') {
+        setWsStatus('Stopped (Resumable)', 'warn');
+        appendChatMsg('system', 'Session Suspended', 'This session is stopped. Its transcripts and worktree ownership claims are preserved. Click "Resume Session" above to restore it and reconnect its worktrees.');
+        return;
+      }
+      if (session.status === 'closed') {
+        setWsStatus('Closed (Archived)', '');
+        appendChatMsg('system', 'Session Closed', 'This session has been finalized and archived. Viewing it is read-only.');
+        return;
+      }
+
+      setWsStatus('Connecting...', '');
+      quickAttachBtn.disabled = false;
 
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const wsUrl = proto + '//' + window.location.host + '/api/v1/hosts/' + encodeURIComponent(hostId) + '/ahp';
@@ -704,7 +1000,8 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
               if (t.id) seenTurnIds.add(t.id);
               if (t.turnId) seenTurnIds.add(t.turnId);
               const promptText = t.message?.text || t.userMessage?.text || '';
-              if (promptText) appendChatMsg('user', 'You', promptText);
+              const isHostCont = promptText.startsWith('[Aperture Host]');
+              if (promptText) appendChatMsg(isHostCont ? 'system' : 'user', isHostCont ? 'Aperture Host' : 'You', promptText);
               for (const p of (t.responseParts || [])) {
                 if (p.kind === 'markdown' && p.content) appendChatMsg('assistant', 'Agent', p.content);
                 else if (p.kind === 'toolCall') {
@@ -746,7 +1043,8 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
             if (!tid || !seenTurnIds.has(tid)) {
               if (tid) seenTurnIds.add(tid);
               const txt = action.message?.text || '';
-              if (txt) appendChatMsg('user', 'You', txt);
+              const isHostCont = Boolean(action._meta?.['aperture.hostContinuation']) || txt.startsWith('[Aperture Host]');
+              if (txt) appendChatMsg(isHostCont ? 'system' : 'user', isHostCont ? 'Aperture Host' : 'You', txt);
             }
           } else if (action.type === 'chat/responsePart' && action.part?.kind === 'markdown') {
             const key = action.turnId + ':' + action.part.id;
@@ -792,6 +1090,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       const text = chatInputEl.value.trim();
       if (!text || !chatWs || chatWs.readyState !== WebSocket.OPEN || !chatUri) return;
       chatInputEl.value = '';
+      if (chatSessionId) uiSet('draft.' + chatSessionId, '');
       appendChatMsg('user', 'You', text);
       const turnId = 'turn-' + Date.now() + '-' + Math.random().toString(16).slice(2, 6);
       seenTurnIds.add(turnId);
@@ -859,6 +1158,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
         document.getElementById('inp-wt-title').value = '';
         document.getElementById('inp-wt-branch').value = '';
         document.getElementById('inp-wt-prefix').value = '';
+        uiSet('createDraft', '');
         await refresh();
         const createdSess = activeSnap?.sessions?.find(s => s.sessionId === sid) || inst.session;
         await connectChatSession(createdSess);
@@ -901,52 +1201,72 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       const showAll = document.getElementById('chk-show-all-sessions').checked;
       const venuesById = new Map((activeSnap.venues || []).map(v => [v.venueId, v]));
       const allSessions = [...(activeSnap.sessions || [])].sort((a, b) => Date.parse(b.createdAt || 0) - Date.parse(a.createdAt || 0));
-      const ahpActive = allSessions.filter(s => s.provider === 'ahp' && s.status !== 'closed');
-      const hiddenCount = allSessions.length - ahpActive.length;
+      const ahpVisible = allSessions.filter(s => s.provider === 'ahp' && s.status !== 'closed');
+      const hiddenCount = allSessions.length - ahpVisible.length;
       document.getElementById('lbl-hidden-count').textContent = hiddenCount > 0
-        ? ('Show older/non-AHP sessions (' + hiddenCount + ')')
-        : 'Show older/non-AHP sessions';
+        ? ('Show closed/non-AHP sessions (' + hiddenCount + ')')
+        : 'Show closed/non-AHP sessions';
 
-      const visible = showAll ? allSessions : ahpActive;
+      const visible = showAll ? allSessions : ahpVisible;
       if (visible.length === 0) {
         listEl.replaceChildren(el('div', 'No active worktree sessions yet. Click "+ New Worktree Session" above to start one.', 'pill'));
         return;
       }
       listEl.replaceChildren(...visible.map(s => {
         const isAhp = s.provider === 'ahp';
-        const card = el('button', '', 'session-card' + (s.sessionId === chatSessionId ? ' selected' : ''));
-        card.type = 'button';
-        card.disabled = !isAhp;
+        const card = el('div', '', 'session-card' + (s.sessionId === chatSessionId ? ' selected' : ''));
+        card.setAttribute('role', 'button');
+        card.tabIndex = isAhp ? 0 : -1;
+        if (!isAhp) card.style.opacity = '0.55';
         const titleRow = el('div', '', 'title');
-        titleRow.append(el('span', s.title || ('Session ' + s.sessionId.slice(0, 8))));
-        titleRow.append(el('span', isAhp ? s.status : s.provider, 'pill ' + (isAhp && s.status === 'active' ? 'ok' : '')));
+        const codename = s.metadata?.codename || '';
+        const statusCls = isAhp
+          ? (s.status === 'active' ? 'ok' : (s.status === 'suspended' ? 'warn' : ''))
+          : '';
+        titleRow.append(el('span', s.title || codename || ('Session ' + s.sessionId.slice(0, 8))));
+        titleRow.append(el('span', isAhp ? s.status : s.provider, 'pill ' + statusCls));
         card.append(titleRow);
 
         const activeAtts = (s.attachments || []).filter(a => a.status === 'attached' || a.status === 'pending');
         const reposRow = el('div', '', 'repos');
+        if (codename) reposRow.append(makeCopyPill(codename, codename, 'Copy Aperture codename'));
         if (activeAtts.length > 0) {
           for (const a of activeAtts) {
             const v = venuesById.get(a.venueId);
             const name = v?.sourceId || a.prefix;
-            reposRow.append(el('span', name, 'pill ok'));
+            const h = a.connectivity?.health || (a.status === 'attached' ? 'connected' : 'reconnecting');
+            const hCls = h === 'connected' ? 'ok' : (h === 'reconnecting' ? 'warn' : 'bad');
+            reposRow.append(el('span', name + (h !== 'connected' ? (' · ' + h) : ''), 'pill ' + hCls));
           }
-        } else if (isAhp) {
+        } else if (isAhp && s.status === 'suspended') {
+          const savedCnt = Array.isArray(s.metadata?.suspendedVenueIds) ? s.metadata.suspendedVenueIds.length : 0;
+          reposRow.append(el('span', savedCnt ? (savedCnt + ' saved worktree(s)') : 'Suspended', 'pill warn'));
+        } else if (isAhp && s.status !== 'closed') {
           reposRow.append(el('span', 'No repo attached', 'pill warn'));
         }
         card.append(reposRow);
 
         const meta = el('div', '', 'meta');
+        meta.style.alignItems = 'center';
         meta.append(
           el('span', s.metadata?.hostId || s.machineId),
-          el('span', s.sessionId.slice(0, 8)),
+          makeCopyPill(s.sessionId.slice(0, 8), s.sessionId, 'Copy full Session ID: ' + s.sessionId),
           el('span', relativeTime(s.createdAt)),
         );
         card.append(meta);
-        if (isAhp) card.addEventListener('click', () => connectChatSession(s));
+        if (isAhp) {
+          card.addEventListener('click', () => connectChatSession(s));
+          card.addEventListener('keydown', ev => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); connectChatSession(s); } });
+        }
         return card;
       }));
     }
-    document.getElementById('chk-show-all-sessions').addEventListener('change', renderSessionList);
+    const showAllChk = document.getElementById('chk-show-all-sessions');
+    showAllChk.checked = uiGet('showAllSessions', '') === '1';
+    showAllChk.addEventListener('change', () => {
+      uiSet('showAllSessions', showAllChk.checked ? '1' : '');
+      renderSessionList();
+    });
 
     async function refresh() {
       try {
@@ -1015,9 +1335,11 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
     }
 
     // --- Interactive Fleet Topology (Designs A, B, C) ---
-    let topoMode = 'b'; // 'b' (Split Tree + Rails), 'a' (Machine Swimlanes), 'c' (Session Focus Orbit)
-    let topoColorMode = 'repo'; // 'repo' | 'session'
-    let topoFocusSessionId = null;
+    let topoMode = uiGet('topoMode', 'b');
+    if (!['a', 'b', 'c'].includes(topoMode)) topoMode = 'b';
+    let topoColorMode = uiGet('topoColorMode', 'repo');
+    if (!['repo', 'session'].includes(topoColorMode)) topoColorMode = 'repo';
+    let topoFocusSessionId = uiGet('topoFocusSessionId', '') || null;
     let currentTopoEdges = [];
 
     const PALETTE = ['#58a6ff', '#3fb950', '#d2a8ff', '#f0883e', '#56d4dd', '#f778ba', '#e3b341', '#79c0ff'];
@@ -1030,6 +1352,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
 
     function setTopoMode(m) {
       topoMode = m;
+      uiSet('topoMode', m);
       document.getElementById('topo-mode-b').classList.toggle('active', m === 'b');
       document.getElementById('topo-mode-a').classList.toggle('active', m === 'a');
       document.getElementById('topo-mode-c').classList.toggle('active', m === 'c');
@@ -1038,6 +1361,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
     }
     function setTopoColorMode(cm) {
       topoColorMode = cm;
+      uiSet('topoColorMode', cm);
       document.getElementById('topo-color-repo').classList.toggle('active', cm === 'repo');
       document.getElementById('topo-color-session').classList.toggle('active', cm === 'session');
       renderTopology();
@@ -1049,6 +1373,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
     document.getElementById('topo-color-session').addEventListener('click', () => setTopoColorMode('session'));
     document.getElementById('topo-focus-session').addEventListener('change', e => {
       topoFocusSessionId = e.target.value;
+      uiSet('topoFocusSessionId', topoFocusSessionId);
       renderTopology();
     });
 
@@ -1220,18 +1545,29 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       const primaryAtt = (s.attachments || [])[0];
       const accentKey = topoColorMode === 'repo' ? (primaryAtt?.prefix || s.sessionId) : s.sessionId;
       node.style.borderLeftColor = stableColor(accentKey);
+      const codename = s.metadata?.codename || '';
       const top = el('div', '', 'ep-top');
       top.append(
-        el('span', s.title || ('Session ' + s.sessionId.slice(0, 8))),
-        el('span', s.status, 'pill ' + (s.status === 'active' ? 'ok' : '')),
+        el('span', s.title || codename || ('Session ' + s.sessionId.slice(0, 8))),
+        el('span', s.status, 'pill ' + (s.status === 'active' ? 'ok' : (s.status === 'suspended' ? 'warn' : ''))),
       );
-      const sub = el('div', s.sessionId.slice(0, 8) + ' · ' + ((s.attachments || []).length) + ' live venue(s)', 'ep-sub');
+      const sub = el('div', '', 'ep-sub');
+      sub.style.display = 'flex';
+      sub.style.alignItems = 'center';
+      sub.style.gap = '6px';
+      sub.style.flexWrap = 'wrap';
+      if (codename) sub.append(makeCopyPill(codename, codename, 'Copy codename'));
+      sub.append(
+        makeCopyPill(s.sessionId.slice(0, 8), s.sessionId, 'Copy full Session ID: ' + s.sessionId),
+        el('span', ((s.attachments || []).length) + ' live venue(s)'),
+      );
       node.append(top, sub);
       node.addEventListener('mouseenter', () => applyHoverIsolation('sess:' + s.sessionId));
       node.addEventListener('mouseleave', () => applyHoverIsolation(null));
       node.addEventListener('click', () => {
         if (topoMode === 'c') {
           topoFocusSessionId = s.sessionId;
+          uiSet('topoFocusSessionId', s.sessionId);
           renderTopology();
         } else {
           selectTab('workbench');
@@ -1246,13 +1582,21 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       node.setAttribute('data-topo-node', r.nodeId);
       node.style.borderLeftColor = stableColor(r.repo);
       const top = el('div', '', 'ep-top');
-      top.append(el('span', r.title));
+      const codename = r.venue?.metadata?.codename || r.claim?.metadata?.codename || '';
+      top.append(el('span', r.title + (codename ? (' · ' + codename) : '')));
       const badgeText = r.dirtyState === 'dirty' || r.dirtyState === 'ahead'
         ? ('DIRTY · owned')
         : (r.claim ? (r.dirtyState || 'owned') : r.kind);
       const badgeCls = (r.dirtyState === 'dirty' || r.dirtyState === 'ahead') ? 'bad' : (r.venue?.state === 'claimed' ? 'ok' : 'accent');
       top.append(el('span', badgeText, 'pill ' + badgeCls));
-      node.append(top, el('div', r.subtitle, 'ep-sub'));
+      const idsRow = el('div', '', 'ep-sub');
+      idsRow.style.display = 'flex';
+      idsRow.style.alignItems = 'center';
+      idsRow.style.gap = '6px';
+      idsRow.style.flexWrap = 'wrap';
+      if (r.venue?.venueId) idsRow.append(makeCopyPill('venue: ' + r.venue.venueId, r.venue.venueId, 'Copy Venue ID'));
+      if (r.claim?.claimId) idsRow.append(makeCopyPill('claim: ' + r.claim.claimId, r.claim.claimId, 'Copy Claim ID'));
+      node.append(top, el('div', r.subtitle, 'ep-sub'), idsRow);
       node.addEventListener('mouseenter', () => applyHoverIsolation(r.nodeId));
       node.addEventListener('mouseleave', () => applyHoverIsolation(null));
       return node;
@@ -1496,7 +1840,46 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
         log('Validate error: ' + err.message);
       }
     });
-    refresh();
+
+    // Restore saved non-secret UI view state + unsent F5 drafts cleanly without mutating server state.
+    let autoRefreshTimer = null;
+    function scheduleAdaptiveRefresh() {
+      clearTimeout(autoRefreshTimer);
+      const hasTransient = Boolean(activeSnap?.attachments?.some(a =>
+        a.status === 'pending'
+        || a.connectivity?.health === 'reconnecting'
+        || a.connectivity?.health === 'degraded',
+      ));
+      const delayMs = hasTransient ? 3000 : 15000;
+      autoRefreshTimer = setTimeout(async () => {
+        if (!document.hidden) await refresh();
+        scheduleAdaptiveRefresh();
+      }, delayMs);
+    }
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) refresh();
+    });
+
+    restoreCreateDraft();
+    document.getElementById('topo-mode-b').classList.toggle('active', topoMode === 'b');
+    document.getElementById('topo-mode-a').classList.toggle('active', topoMode === 'a');
+    document.getElementById('topo-mode-c').classList.toggle('active', topoMode === 'c');
+    document.getElementById('topo-focus-session').style.display = topoMode === 'c' ? 'inline-block' : 'none';
+    document.getElementById('topo-color-repo').classList.toggle('active', topoColorMode === 'repo');
+    document.getElementById('topo-color-session').classList.toggle('active', topoColorMode === 'session');
+    selectTab(activeTab);
+
+    refresh().then(() => {
+      if (!restoredSelectionOnce && activeSnap) {
+        restoredSelectionOnce = true;
+        const savedSid = uiGet('selectedSessionId', '');
+        if (savedSid) {
+          const found = (activeSnap.sessions || []).find(s => s.sessionId === savedSid && s.provider === 'ahp');
+          if (found) connectChatSession(found);
+        }
+      }
+      scheduleAdaptiveRefresh();
+    });
   </script>
 </body>
 </html>

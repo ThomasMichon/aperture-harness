@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { generateApertureCodename, isApertureCodename } from '../ahp/codenames.mjs';
 import { openPipeStream } from './ssh-bridge.mjs';
 import { assertValidVenuePrefix } from './state-ahp.mjs';
 import { isAdminActor } from './state-service.mjs';
@@ -228,18 +229,65 @@ export const CONTROL_OPERATIONS = Object.freeze([
     op: 'sessions.instantiate',
     mcpName: 'aperture_sessions_instantiate',
     mutating: true,
-    description: 'Idempotently instantiate an agent session on an available AHP Host and optionally attach initial Venues.',
+    description: 'Idempotently instantiate an agent session on an available AHP Host (assigning an Aperture codename) and optionally attach initial Venues.',
     inputSchema: {
       type: 'object',
       required: ['hostId'],
       properties: {
         hostId: { type: 'string' },
         sessionId: { type: 'string' },
+        codename: { type: 'string' },
         title: { type: 'string' },
         model: { type: 'string' },
         venueIds: { type: 'array', items: { type: 'string' } },
         idempotencyKey: { type: 'string' },
         metadata: { type: 'object' },
+      },
+    },
+  },
+  {
+    op: 'sessions.stop',
+    mcpName: 'aperture_sessions_stop',
+    mutating: true,
+    description: 'Stop (suspend) an active agent session: gracefully detaches live Venue projections while preserving durable transcripts and open ownership claims. 100% resumable via sessions.resume.',
+    inputSchema: {
+      type: 'object',
+      required: ['sessionId'],
+      properties: {
+        sessionId: { type: 'string' },
+        reason: { type: 'string' },
+      },
+    },
+  },
+  {
+    op: 'sessions.resume',
+    mcpName: 'aperture_sessions_resume',
+    mutating: true,
+    description: 'Resume a suspended (or cold-restarted Host) agent session and optionally reattach its saved or specified Venues.',
+    inputSchema: {
+      type: 'object',
+      required: ['sessionId'],
+      properties: {
+        sessionId: { type: 'string' },
+        reattachVenues: { type: 'boolean', description: 'Reattach previously attached Venues (default true).' },
+        venueIds: { type: 'array', items: { type: 'string' } },
+        ttlSec: { type: 'integer' },
+      },
+    },
+  },
+  {
+    op: 'sessions.close',
+    mcpName: 'aperture_sessions_close',
+    mutating: true,
+    description: 'Terminal close/finalize for an agent session. Gated on ownership claims: refuses closing when any claim is dirty/ahead/requires-settlement unless force=true with reason. Releases clean claims and detaches live Venues.',
+    inputSchema: {
+      type: 'object',
+      required: ['sessionId'],
+      properties: {
+        sessionId: { type: 'string' },
+        releaseCleanClaims: { type: 'boolean', description: 'Automatically release clean/active claims on close (default true).' },
+        force: { type: 'boolean', description: 'Force-release dirty/ahead claims on close (requires reason).' },
+        reason: { type: 'string' },
       },
     },
   },
@@ -968,6 +1016,14 @@ export function createControlPlane({
             let session = null;
 
             try {
+              const existingCodenames = new Set(
+                store.listSessions({}).map(s => s.metadata?.codename).filter(Boolean),
+              );
+              const codename = (typeof params.codename === 'string' && isApertureCodename(params.codename))
+                ? params.codename.trim()
+                : (typeof existingAfterAck?.metadata?.codename === 'string' && existingAfterAck.metadata.codename
+                  ? existingAfterAck.metadata.codename
+                  : generateApertureCodename({ existing: existingCodenames }));
               session = store.upsertSession({
                 sessionId,
                 machineId: host.machineId,
@@ -977,6 +1033,7 @@ export function createControlPlane({
                 title: typeof params.title === 'string' && params.title.trim() ? params.title.trim() : `Session on ${host.hostId}`,
                 metadata: {
                   ...(isPlainObject(params.metadata) ? params.metadata : {}),
+                  codename,
                   hostId: host.hostId,
                   computeId: host.computeId,
                   hostService: host.service,
@@ -1019,6 +1076,11 @@ export function createControlPlane({
                       prefix: resAtt.prefix,
                       leaseId: resAtt.leaseId,
                       expiresAt: resAtt.leaseExpiresAt,
+                      workspace: v.workspace || null,
+                      sourceId: v.sourceId || null,
+                      repo: v.metadata?.repo || null,
+                      branch: v.metadata?.branch || null,
+                      codename: v.metadata?.codename || null,
                       hostId: host.hostId,
                       hostService: host.service,
                       hostRole: host.role,
@@ -1143,6 +1205,325 @@ export function createControlPlane({
           } else {
             result = await runInstantiation();
           }
+          break;
+        }
+        case 'sessions.stop': {
+          if (typeof params.sessionId !== 'string' || !params.sessionId.trim()) {
+            throw new StateStoreError('invalid-input', 'sessions.stop requires sessionId');
+          }
+          const sid = params.sessionId.trim();
+          const sess = store.getSession(sid);
+          if (!sess) throw new StateStoreError('not-found', `Session not found: ${sid}`);
+          assertMachineAuthorized(sess.machineId, actor, admin);
+          assertOwnedOrAdmin(sess, actor, admin, `session "${sid}"`);
+          if (sess.status === 'closed') {
+            throw new StateStoreError('conflict', `Session "${sid}" is already closed and cannot be suspended`);
+          }
+          if (sess.status === 'suspended') {
+            result = { session: sess, detachedVenueIds: [], preservedClaims: store.listClaims({ sessionId: sid }).filter(c => c.status === 'active' || c.status === 'requires-settlement'), resumable: true, deduplicated: true };
+            break;
+          }
+
+          const activeAtts = store.listAttachments({ sessionId: sid }).filter(a => a.status === 'attached' || a.status === 'pending');
+          const detachedVenueIds = [];
+          const detachWarnings = [];
+          for (const att of activeAtts) {
+            await withVenueLock(att.venueId, async () => {
+              const v = store.getVenue(att.venueId);
+              if (v) {
+                const venueSvc = typeof v.metadata?.service === 'string' ? v.metadata.service : 'venue';
+                const venueRole = typeof v.metadata?.role === 'string' ? v.metadata.role : 'provider';
+                const liveVenueProv = listLiveProviders({ service: venueSvc, role: venueRole, machineId: v.machineId })[0];
+                if (liveVenueProv) {
+                  const detAck = await requestProviderJsonRpc({
+                    service: venueSvc,
+                    role: venueRole,
+                    machineId: v.machineId,
+                    actor,
+                    request: { op: 'venue.detach', sessionId: sid, venueId: att.venueId, leaseId: att.leaseId },
+                    timeoutMs: 4000,
+                  });
+                  if (!detAck.ok) detachWarnings.push(`venue ${att.venueId}: ${detAck.message || 'detach unconfirmed'}`);
+                }
+              }
+              try {
+                store.detachVenue({ attachmentId: att.attachmentId, reason: 'session-suspended' });
+                detachedVenueIds.push(att.venueId);
+              } catch (err) {
+                detachWarnings.push(`store detach ${att.venueId}: ${err.message}`);
+              }
+            });
+          }
+
+          const hostId = typeof sess.metadata?.hostId === 'string' ? sess.metadata.hostId.trim() : null;
+          const hostRec = hostId ? store.getHost(hostId) : null;
+          let hostSuspended = false;
+          if (hostRec) {
+            const hostControlService = typeof hostRec.metadata?.controlService === 'string' && hostRec.metadata.controlService.trim()
+              ? hostRec.metadata.controlService.trim()
+              : hostRec.service;
+            const suspAck = await requestProviderJsonRpc({
+              service: hostControlService,
+              role: hostRec.role,
+              machineId: hostRec.machineId,
+              actor,
+              request: { op: 'session.suspend', sessionId: sid },
+              timeoutMs: 5000,
+            });
+            hostSuspended = suspAck.ok === true;
+          }
+
+          const priorSaved = Array.isArray(sess.metadata?.suspendedVenueIds) ? sess.metadata.suspendedVenueIds : [];
+          const savedVenueIds = detachedVenueIds.length > 0 ? [...new Set(detachedVenueIds)] : priorSaved;
+          const updatedSess = store.updateSessionStatus(sid, {
+            status: 'suspended',
+            metadata: {
+              ...(sess.metadata || {}),
+              suspendedAt: new Date().toISOString(),
+              suspendReason: typeof params.reason === 'string' && params.reason.trim() ? params.reason.trim().slice(0, 256) : 'operator-stop',
+              suspendedVenueIds: savedVenueIds,
+            },
+          });
+          const preservedClaims = typeof store.listClaims === 'function'
+            ? store.listClaims({ sessionId: sid }).filter(c => c.status === 'active' || c.status === 'requires-settlement')
+            : [];
+          emitChange('session.suspended', { sessionId: sid, detachedVenueIds: savedVenueIds, preservedClaimCount: preservedClaims.length });
+          result = {
+            session: updatedSess,
+            hostSuspended,
+            detachedVenueIds: savedVenueIds,
+            detachWarnings,
+            preservedClaims,
+            resumable: true,
+          };
+          break;
+        }
+        case 'sessions.resume': {
+          if (typeof params.sessionId !== 'string' || !params.sessionId.trim()) {
+            throw new StateStoreError('invalid-input', 'sessions.resume requires sessionId');
+          }
+          const sid = params.sessionId.trim();
+          const sess = store.getSession(sid);
+          if (!sess) throw new StateStoreError('not-found', `Session not found: ${sid}`);
+          assertMachineAuthorized(sess.machineId, actor, admin);
+          assertOwnedOrAdmin(sess, actor, admin, `session "${sid}"`);
+          if (sess.status === 'closed') {
+            throw new StateStoreError('conflict', `Session "${sid}" is closed (terminal) and cannot be resumed; start a new session instead`);
+          }
+          const hostId = typeof sess.metadata?.hostId === 'string' ? sess.metadata.hostId.trim() : null;
+          const hostRec = hostId ? store.getHost(hostId) : null;
+          if (!hostRec) {
+            throw new StateStoreError('not-found', `AHP Host not found for session "${sid}" (hostId=${hostId || 'none'})`);
+          }
+          assertMachineAuthorized(hostRec.machineId, actor, admin);
+          assertOwnedOrAdmin(hostRec, actor, admin, `host "${hostRec.hostId}"`);
+
+          const hostControlService = typeof hostRec.metadata?.controlService === 'string' && hostRec.metadata.controlService.trim()
+            ? hostRec.metadata.controlService.trim()
+            : hostRec.service;
+          const resumeAck = await requestProviderJsonRpc({
+            service: hostControlService,
+            role: hostRec.role,
+            machineId: hostRec.machineId,
+            actor,
+            request: { op: 'session.resume', sessionId: sid },
+            timeoutMs: 10_000,
+          });
+          if (!resumeAck.ok) {
+            throw new StateStoreError('host-unreachable', `AHP Host "${hostRec.hostId}" failed to resume session "${sid}": ${resumeAck.message || 'unknown error'}`);
+          }
+
+          const updatedSess = store.updateSessionStatus(sid, {
+            status: 'active',
+            metadata: {
+              ...(sess.metadata || {}),
+              resumedAt: new Date().toISOString(),
+              sessionUri: typeof resumeAck.sessionUri === 'string' ? resumeAck.sessionUri : (sess.metadata?.sessionUri || `ahp-session:/${sid}`),
+            },
+          });
+
+          const shouldReattach = params.reattachVenues !== false;
+          const requestedVenueIds = Array.isArray(params.venueIds)
+            ? [...new Set(params.venueIds.map(String))]
+            : (shouldReattach && Array.isArray(sess.metadata?.suspendedVenueIds) ? [...new Set(sess.metadata.suspendedVenueIds.map(String))] : []);
+          const attachments = [];
+          const reattachErrors = [];
+
+          for (const vid of requestedVenueIds) {
+            try {
+              const att = await withVenueLock(vid, async () => {
+                const v = store.getVenue(vid);
+                if (!v) throw new StateStoreError('not-found', `Venue not found: ${vid}`);
+                assertMachineAuthorized(v.machineId, actor, admin);
+                assertOwnedOrAdmin(v, actor, admin, `venue "${vid}"`);
+                const reserved = store.attachVenue({
+                  sessionId: sid,
+                  hostId: hostRec.hostId,
+                  venueId: vid,
+                  owner: actor.principal,
+                  ttlSec: params.ttlSec || 14400,
+                  runtimeConfirmed: false,
+                });
+                if (reserved.status === 'attached') return reserved;
+                const venueSvc = typeof v.metadata?.service === 'string' ? v.metadata.service : 'venue';
+                const venueRole = typeof v.metadata?.role === 'string' ? v.metadata.role : 'provider';
+                const liveVenueProv = listLiveProviders({ service: venueSvc, role: venueRole, machineId: v.machineId })[0];
+                if (!liveVenueProv) return reserved;
+                const ack = await requestProviderJsonRpc({
+                  service: venueSvc,
+                  role: venueRole,
+                  machineId: v.machineId,
+                  actor,
+                  request: {
+                    op: 'venue.attach',
+                    sessionId: sid,
+                    venueId: vid,
+                    prefix: reserved.prefix,
+                    leaseId: reserved.leaseId,
+                    expiresAt: reserved.leaseExpiresAt,
+                    workspace: v.workspace || null,
+                    sourceId: v.sourceId || null,
+                    repo: v.metadata?.repo || null,
+                    branch: v.metadata?.branch || null,
+                    codename: v.metadata?.codename || null,
+                    hostId: hostRec.hostId,
+                    hostService: hostRec.service,
+                    hostRole: hostRec.role,
+                    hostMachineId: hostRec.machineId,
+                    sessionUri: updatedSess.metadata?.sessionUri || `ahp-session:/${sid}`,
+                  },
+                  timeoutMs: 15_000,
+                });
+                if (ack.ok === true) return store.confirmAttachment(reserved.attachmentId);
+                try { store.detachVenue({ attachmentId: reserved.attachmentId, reason: 'resume-reattach-failed' }); } catch {}
+                throw new StateStoreError('venue-attach-failed', `Venue "${vid}" failed to reattach: ${ack.message || 'rejected'}`);
+              });
+              attachments.push(att);
+            } catch (err) {
+              reattachErrors.push({ venueId: vid, code: err.code || 'reattach-error', message: err.message });
+            }
+          }
+
+          emitChange('session.resumed', { sessionId: sid, hostId: hostRec.hostId, reattachedCount: attachments.length });
+          result = {
+            session: updatedSess,
+            host: hostRec,
+            attachments,
+            reattachErrors,
+            ahpProxyPath: `/api/v1/hosts/${encodeURIComponent(hostRec.hostId)}/ahp`,
+          };
+          break;
+        }
+        case 'sessions.close': {
+          if (typeof params.sessionId !== 'string' || !params.sessionId.trim()) {
+            throw new StateStoreError('invalid-input', 'sessions.close requires sessionId');
+          }
+          const sid = params.sessionId.trim();
+          const sess = store.getSession(sid);
+          if (!sess) throw new StateStoreError('not-found', `Session not found: ${sid}`);
+          assertMachineAuthorized(sess.machineId, actor, admin);
+          assertOwnedOrAdmin(sess, actor, admin, `session "${sid}"`);
+          if (sess.status === 'closed') {
+            result = { session: sess, closed: true, deduplicated: true, releasedClaims: [], detachedVenueIds: [] };
+            break;
+          }
+
+          const force = Boolean(params.force);
+          const reason = typeof params.reason === 'string' && params.reason.trim()
+            ? params.reason.trim().slice(0, 256)
+            : (force ? 'operator-force-close' : 'session-closed');
+          if (force && (!params.reason || !String(params.reason).trim())) {
+            throw new StateStoreError('invalid-input', 'Force-closing a session with unsettled claims requires an explicit reason');
+          }
+
+          const openClaims = typeof store.listClaims === 'function'
+            ? store.listClaims({ sessionId: sid }).filter(c => c.status === 'active' || c.status === 'requires-settlement')
+            : [];
+          const blockingClaims = openClaims.filter(
+            c => c.dirtyState === 'dirty' || c.dirtyState === 'ahead' || c.status === 'requires-settlement',
+          );
+          if (blockingClaims.length > 0 && !force) {
+            const labels = blockingClaims.map(c => `${c.claimId} (${c.repo || c.resourceId}: ${c.dirtyState})`).join(', ');
+            throw new StateStoreError(
+              'requires-settlement',
+              `Cannot close session "${sid}" while ${blockingClaims.length} ownership claim(s) require settlement: ${labels}. Reattach and settle or transfer claims first (or pass force=true with a reason).`,
+              { blockingClaims },
+            );
+          }
+
+          // Detach any remaining live Venues cleanly before marking closed.
+          const activeAtts = store.listAttachments({ sessionId: sid }).filter(a => a.status === 'attached' || a.status === 'pending');
+          const detachedVenueIds = [];
+          for (const att of activeAtts) {
+            await withVenueLock(att.venueId, async () => {
+              const v = store.getVenue(att.venueId);
+              if (v) {
+                const venueSvc = typeof v.metadata?.service === 'string' ? v.metadata.service : 'venue';
+                const venueRole = typeof v.metadata?.role === 'string' ? v.metadata.role : 'provider';
+                const liveVenueProv = listLiveProviders({ service: venueSvc, role: venueRole, machineId: v.machineId })[0];
+                if (liveVenueProv) {
+                  await requestProviderJsonRpc({
+                    service: venueSvc,
+                    role: venueRole,
+                    machineId: v.machineId,
+                    actor,
+                    request: { op: 'venue.detach', sessionId: sid, venueId: att.venueId, leaseId: att.leaseId },
+                    timeoutMs: 4000,
+                  }).catch(() => {});
+                }
+              }
+              try {
+                store.detachVenue({ attachmentId: att.attachmentId, reason: 'session-closed' });
+                detachedVenueIds.push(att.venueId);
+              } catch {}
+            });
+          }
+
+          // Release clean claims (or all claims when force=true).
+          const releaseClean = params.releaseCleanClaims !== false;
+          const releasedClaims = [];
+          for (const c of openClaims) {
+            if (force || releaseClean) {
+              try {
+                const rel = store.releaseClaim(c.claimId, { force, reason });
+                releasedClaims.push(rel);
+              } catch {}
+            }
+          }
+
+          // Notify Host to tear down in-memory session handle.
+          const hostId = typeof sess.metadata?.hostId === 'string' ? sess.metadata.hostId.trim() : null;
+          const hostRec = hostId ? store.getHost(hostId) : null;
+          if (hostRec) {
+            const hostControlService = typeof hostRec.metadata?.controlService === 'string' && hostRec.metadata.controlService.trim()
+              ? hostRec.metadata.controlService.trim()
+              : hostRec.service;
+            await requestProviderJsonRpc({
+              service: hostControlService,
+              role: hostRec.role,
+              machineId: hostRec.machineId,
+              actor,
+              request: { op: 'session.close', sessionId: sid },
+              timeoutMs: 4000,
+            }).catch(() => {});
+          }
+
+          const closedSess = store.updateSessionStatus(sid, {
+            status: 'closed',
+            metadata: {
+              ...(sess.metadata || {}),
+              closedAt: new Date().toISOString(),
+              closeReason: reason,
+              suspendedVenueIds: [],
+            },
+          });
+          emitChange('session.closed', { sessionId: sid, detachedVenueIds, releasedClaimCount: releasedClaims.length });
+          result = {
+            session: closedSess,
+            closed: true,
+            detachedVenueIds,
+            releasedClaims,
+          };
           break;
         }
         case 'attachments.list':
@@ -1366,6 +1747,9 @@ export function createControlPlane({
 
             const finalPrefix = assertValidVenuePrefix(String(allocReply.prefix || requestedPrefix || ''), StateStoreError);
             const venueId = allocReply.venueId.trim();
+            const worktreeCodename = typeof allocReply.codename === 'string' && allocReply.codename.trim()
+              ? allocReply.codename.trim()
+              : (typeof allocReply.metadata?.codename === 'string' ? allocReply.metadata.codename.trim() : null);
             let worktreeAsset = null;
             if (typeof allocReply.workspace === 'string' && allocReply.workspace.trim() && (source.kind === 'worktree-root' || allocReply.kind === 'worktree')) {
               worktreeAsset = store.upsertAsset({
@@ -1381,6 +1765,7 @@ export function createControlPlane({
                   sourceId: source.sourceId,
                   venueId,
                   prefix: finalPrefix,
+                  ...(worktreeCodename ? { codename: worktreeCodename } : {}),
                 },
               });
             }
@@ -1414,6 +1799,7 @@ export function createControlPlane({
                     role: typeof allocReply.role === 'string' && allocReply.role.trim() ? allocReply.role.trim() : 'provider',
                     repo: allocReply.repo || source.repo || null,
                     branch: allocReply.branch || null,
+                    ...(worktreeCodename ? { codename: worktreeCodename } : {}),
                     worktreeAssetId: worktreeAsset?.assetId || null,
                     ...(provIdemKey ? { provisionIdempotencyKey: provIdemKey, provisionFingerprint: provFingerprint } : {}),
                     ...(isPlainObject(allocReply.metadata) ? allocReply.metadata : {}),
@@ -1451,6 +1837,11 @@ export function createControlPlane({
                     prefix: reserved.prefix,
                     leaseId: reserved.leaseId,
                     expiresAt: reserved.leaseExpiresAt,
+                    workspace: venue.workspace || null,
+                    sourceId: venue.sourceId || null,
+                    repo: venue.metadata?.repo || null,
+                    branch: venue.metadata?.branch || null,
+                    codename: venue.metadata?.codename || worktreeCodename || null,
                     hostId: resolvedHost?.hostId || null,
                     hostService: resolvedHost?.service || null,
                     hostRole: resolvedHost?.role || 'provider',
@@ -1499,7 +1890,11 @@ export function createControlPlane({
                 venueId: venue.venueId,
                 dirtyState: 'clean',
                 owner: actor.principal,
-                metadata: { sourceId: source.sourceId, prefix: venue.prefix },
+                metadata: {
+                  sourceId: source.sourceId,
+                  prefix: venue.prefix,
+                  ...(worktreeCodename ? { codename: worktreeCodename } : {}),
+                },
               });
             }
 
@@ -1606,6 +2001,11 @@ export function createControlPlane({
                 prefix: reserved.prefix,
                 leaseId: reserved.leaseId,
                 expiresAt: reserved.leaseExpiresAt,
+                workspace: venue.workspace || null,
+                sourceId: venue.sourceId || null,
+                repo: venue.metadata?.repo || null,
+                branch: venue.metadata?.branch || null,
+                codename: venue.metadata?.codename || null,
                 hostId: hostRec?.hostId || null,
                 hostService: hostRec?.service || null,
                 hostRole: hostRec?.role || 'provider',
@@ -1890,8 +2290,17 @@ export function createControlPlane({
                 role: venueRole,
                 machineId: targetVenue.machineId,
                 actor,
-                request: { op: 'status', venueId: targetVenue.venueId },
-                timeoutMs: 3000,
+                request: {
+                  op: 'status',
+                  venueId: targetVenue.venueId,
+                  workspace: targetVenue.workspace || null,
+                  prefix: targetVenue.prefix || null,
+                  sourceId: targetVenue.sourceId || null,
+                  repo: targetVenue.metadata?.repo || null,
+                  branch: targetVenue.metadata?.branch || null,
+                  codename: targetVenue.metadata?.codename || null,
+                },
+                timeoutMs: 10_000,
               });
               const zeroInfOk = venueProbe.venueModelRequests === undefined || venueProbe.venueModelRequests === 0;
               checks.push({
@@ -2124,7 +2533,7 @@ export function createGatewayControlClient({
     const id = randomUUID();
     const defaultOpTimeout = op === 'venues.provision'
       ? Math.max(timeoutMs, 65_000)
-      : (op === 'venues.attach' || op === 'sessions.instantiate' ? Math.max(timeoutMs, 25_000) : timeoutMs);
+      : (['venues.attach', 'sessions.instantiate', 'sessions.resume', 'sessions.stop', 'sessions.close'].includes(op) ? Math.max(timeoutMs, 25_000) : timeoutMs);
     const effectiveTimeoutMs = Number.isFinite(callOpts.timeoutMs) ? callOpts.timeoutMs : defaultOpTimeout;
     const payload = Buffer.from(`${JSON.stringify({ id, op, params })}\n`, 'utf8');
     return new Promise((resolve, reject) => {

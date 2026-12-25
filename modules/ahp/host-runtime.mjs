@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { chmodSync, mkdirSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { hostname } from 'node:os';
@@ -117,8 +118,108 @@ const HOST_SYSTEM_GUIDANCE = [
   '3. `aperture_venues_provision` and `aperture_venues_attach` are terminal turn-boundary tools (`isTerminal: true`): calling them immediately ends the current turn while the Host finishes connecting the Venue, and then the Host automatically starts a new turn telling you the newly attached `<prefix>_*` tools are live so you can immediately use them to finish the user request.',
 ].join('\n');
 
-function schedulePostIdleContinuation({ session, sessionId, prompt, onLog }) {
-  if (!session || typeof session.on !== 'function' || typeof session.send !== 'function') return;
+/**
+ * Dispatches a single AHP `chat/turnStarted` action to the Host's own loopback WebSocket
+ * so Copilot's AHP Host runs its standard turn-start pipeline (syncing `activeClients[].tools`
+ * into the model's callable tool catalog before inference begins).
+ */
+export async function dispatchAhpContinuationTurn({
+  hostUrl,
+  sessionId,
+  sessionUri = null,
+  prompt,
+  AhpClient,
+  WebSocketTransport,
+  clientId = null,
+  onLog = null,
+} = {}) {
+  if (!hostUrl || !sessionId || !prompt || !AhpClient || !WebSocketTransport) {
+    throw new Error('dispatchAhpContinuationTurn requires hostUrl, sessionId, prompt, AhpClient, and WebSocketTransport');
+  }
+  const targetSessionUri = sessionUri || `ahp-session:/${sessionId}`;
+  const effectiveClientId = clientId || `aperture-host-cont-${randomBytes(4).toString('hex')}`;
+  let transport = null;
+  let ahp = null;
+  let sessSub = null;
+  let chatSub = null;
+  try {
+    transport = await WebSocketTransport.connect(hostUrl);
+    ahp = new AhpClient(transport);
+    ahp.connect();
+    await ahp.initialize({ clientId: effectiveClientId, protocolVersions: ['1.0.0'] });
+    const sessOut = await ahp.subscribe(targetSessionUri);
+    sessSub = sessOut?.subscription || null;
+    const defaultChat = sessOut?.result?.snapshot?.state?.defaultChat || `ahp-chat:/${sessionId}/default`;
+    const chatOut = await ahp.subscribe(defaultChat);
+    chatSub = chatOut?.subscription || null;
+
+    const turnId = `host-cont-${Date.now()}-${randomBytes(3).toString('hex')}`;
+    let confirmResolve;
+    const confirmed = new Promise(r => { confirmResolve = r; });
+    if (chatSub) {
+      (async () => {
+        try {
+          for await (const ev of chatSub) {
+            if (ev?.type === 'action' && ev.params?.action?.type === 'chat/turnStarted' && ev.params.action.turnId === turnId) {
+              confirmResolve(true);
+              break;
+            }
+          }
+        } catch {}
+      })().catch(() => {});
+    }
+
+    ahp.dispatch(defaultChat, {
+      type: 'chat/turnStarted',
+      turnId,
+      startedAt: new Date().toISOString(),
+      message: {
+        text: prompt,
+        origin: { kind: 'user' },
+      },
+      _meta: { 'aperture.hostContinuation': true },
+    });
+
+    await Promise.race([
+      confirmed,
+      new Promise(r => setTimeout(() => r(false), 3000)),
+    ]);
+    if (typeof onLog === 'function') {
+      onLog({ event: 'host-venue-auto-continue-dispatched', sessionId, defaultChat, turnId });
+    }
+    return { ok: true, turnId, defaultChat };
+  } finally {
+    try { await chatSub?.close?.(); } catch {}
+    try { await sessSub?.close?.(); } catch {}
+    try { await ahp?.close?.(); } catch {}
+    try { await transport?.close?.(); } catch {}
+  }
+}
+
+const pendingContinuations = new Map(); // sessionId -> { notes: string[], scheduled: boolean }
+
+/**
+ * Coalesces one or more terminal venue tool notifications into ONE post-idle continuation turn
+ * dispatched over loopback AHP `chat/turnStarted` (never raw `session.send`, which bypasses
+ * AHP `activeClients[].tools` synchronization).
+ */
+export function schedulePostIdleContinuation({
+  session,
+  sessionId,
+  prompt,
+  dispatchTurn,
+  onLog,
+}) {
+  if (!session || !sessionId || !prompt || typeof session.on !== 'function' || typeof dispatchTurn !== 'function') return;
+  let state = pendingContinuations.get(sessionId);
+  if (!state) {
+    state = { notes: [], scheduled: false };
+    pendingContinuations.set(sessionId, state);
+  }
+  state.notes.push(String(prompt));
+  if (state.scheduled) return;
+  state.scheduled = true;
+
   let fired = false;
   let unsub = null;
   const trigger = () => {
@@ -126,23 +227,36 @@ function schedulePostIdleContinuation({ session, sessionId, prompt, onLog }) {
     fired = true;
     if (typeof unsub === 'function') { try { unsub(); } catch {} }
     clearTimeout(guardTimer);
-    // Allow one brief tick for AHP turn completion + active-client tool refresh before starting the next turn.
+    // Allow a brief settle tick for AHP turn completion + activeClientSet confirmation before starting the next turn.
     const nextTurnTimer = setTimeout(() => {
-      if (typeof onLog === 'function') onLog({ event: 'host-venue-auto-continue', sessionId });
-      session.send({ prompt }).catch(err => {
-        if (typeof onLog === 'function') onLog({ event: 'host-venue-auto-continue-error', sessionId, error: err.message });
+      const current = pendingContinuations.get(sessionId);
+      pendingContinuations.delete(sessionId);
+      const combinedPrompt = current?.notes?.length ? current.notes.join('\n') : String(prompt);
+      if (typeof onLog === 'function') onLog({ event: 'host-venue-auto-continue', sessionId, coalescedCount: current?.notes?.length || 1 });
+      Promise.resolve(dispatchTurn(combinedPrompt)).catch(err => {
+        if (typeof onLog === 'function') onLog({ event: 'host-venue-auto-continue-error', sessionId, error: err?.message || String(err) });
       });
     }, 200);
     nextTurnTimer.unref();
   };
   unsub = session.on('session.idle', trigger);
   const guardTimer = setTimeout(() => {
-    if (!fired && typeof unsub === 'function') { try { unsub(); } catch {} }
+    if (!fired) {
+      pendingContinuations.delete(sessionId);
+      if (typeof unsub === 'function') { try { unsub(); } catch {} }
+    }
   }, 15_000);
   guardTimer.unref();
 }
 
-function buildControlToolsForSession({ defineTool, controlClient, getSessionId, getSession, onLog }) {
+function buildControlToolsForSession({
+  defineTool,
+  controlClient,
+  getSessionId,
+  getSession,
+  dispatchContinuation,
+  onLog,
+}) {
   return AGENT_TOOL_OPS.map(spec => defineTool(spec.name, {
     description: spec.description,
     parameters: spec.parameters,
@@ -182,6 +296,7 @@ function buildControlToolsForSession({ defineTool, controlClient, getSessionId, 
             session,
             sessionId: currentSid,
             prompt: `[Aperture Host] Venue "${prefix}" is now attached (${details}) and its prefixed tools are live in your callable tool catalog. Continue fulfilling the user's request now using these tools.`,
+            dispatchTurn: promptText => dispatchContinuation(currentSid, promptText),
             onLog,
           });
         }
@@ -192,6 +307,7 @@ function buildControlToolsForSession({ defineTool, controlClient, getSessionId, 
             session,
             sessionId: currentSid,
             prompt: `[Aperture Host] Venue attachment via ${spec.name} failed: ${err.message}. Report this error clearly to the user.`,
+            dispatchTurn: promptText => dispatchContinuation(currentSid, promptText),
             onLog,
           });
         }
@@ -283,6 +399,24 @@ export async function startProductionAhpHost({
     return vaultRes.token;
   }
 
+  async function dispatchContinuation(targetSessionId, promptText) {
+    if (!host?.url || !sdkPackages) {
+      throw new Error('AHP Host is not ready to dispatch continuation turn');
+    }
+    const rec = sessionCache.get(targetSessionId);
+    const sessionUri = rec?.sessionUri || `ahp-session:/${targetSessionId}`;
+    return dispatchAhpContinuationTurn({
+      hostUrl: host.url,
+      sessionId: targetSessionId,
+      sessionUri,
+      prompt: promptText,
+      AhpClient: sdkPackages.AhpClient,
+      WebSocketTransport: sdkPackages.WebSocketTransport,
+      clientId: `aperture-host-cont-${hostId}`,
+      onLog: log,
+    });
+  }
+
   async function createManagedSession({ sessionId = null, title = null, modelOverride = null, config = {} } = {}) {
     await ensureHostReady();
     let boundSession = null;
@@ -292,6 +426,7 @@ export async function startProductionAhpHost({
       controlClient,
       getSessionId: () => boundSessionId,
       getSession: () => boundSession,
+      dispatchContinuation,
       onLog: log,
     });
     const session = await client.createSession({
@@ -313,6 +448,63 @@ export async function startProductionAhpHost({
     boundSession = session;
     boundSessionId = session.sessionId;
     return session;
+  }
+
+  async function resumeManagedSession(targetSessionId, { config = {} } = {}) {
+    await ensureHostReady();
+    let resumedRef = null;
+    const tools = buildControlToolsForSession({
+      defineTool: sdkPackages.defineTool,
+      controlClient,
+      getSessionId: () => targetSessionId,
+      getSession: () => resumedRef,
+      dispatchContinuation,
+      onLog: log,
+    });
+    resumedRef = await client.resumeSession(targetSessionId, {
+      ...config,
+      tools: {
+        ...(config.tools || {}),
+        definitions: [...(config.tools?.definitions || []), ...tools],
+      },
+      systemMessage: { mode: 'append', content: HOST_SYSTEM_GUIDANCE },
+      permissions: { onRequest: approveAll },
+    });
+    return resumedRef;
+  }
+
+  async function reconcileActiveSessions() {
+    if (!host || !client) return;
+    let sessions = [];
+    try {
+      sessions = await controlClient.call('sessions.list', { machineId });
+    } catch (err) {
+      log({ event: 'host-reconcile-sessions-error', hostId, error: err?.message || String(err) });
+      return;
+    }
+    const candidates = (Array.isArray(sessions) ? sessions : []).filter(s =>
+      s
+      && s.provider === 'ahp'
+      && (s.status === 'active' || s.status === 'idle' || s.status === 'starting')
+      && ((s.metadata?.hostId || s.machineId) === hostId || (!s.metadata?.hostId && s.machineId === machineId)),
+    );
+    let restored = 0;
+    for (const s of candidates) {
+      if (sessionCache.has(s.sessionId)) continue;
+      try {
+        const sess = await resumeManagedSession(s.sessionId);
+        const pub = await host.publishSession(s.sessionId);
+        const sessionUri = pub?.resource || pub?.sessionUri || `ahp-session:/${s.sessionId}`;
+        sessionCache.set(s.sessionId, { sessionId: s.sessionId, sessionUri, session: sess });
+        restored += 1;
+        log({ event: 'host-session-rehydrated', hostId, sessionId: s.sessionId, sessionUri });
+      } catch (err) {
+        log({ event: 'host-session-rehydrate-skipped', hostId, sessionId: s.sessionId, reason: err?.message || String(err) });
+      }
+    }
+    if (candidates.length > 0) {
+      log({ event: 'host-reconcile-complete', hostId, candidates: candidates.length, restored });
+    }
   }
 
   async function upsertHostRecord(statusVal) {
@@ -377,26 +569,7 @@ export async function startProductionAhpHost({
         localServer: { hostname: '127.0.0.1', port: 0, requireConnectionToken: false },
         allowCreatingNewSessions: true,
         createSession: async ({ config }) => createManagedSession({ config }),
-        resumeSession: async ({ sessionId, config }) => {
-          let resumedRef = null;
-          const tools = buildControlToolsForSession({
-            defineTool: sdkPackages.defineTool,
-            controlClient,
-            getSessionId: () => sessionId,
-            getSession: () => resumedRef,
-            onLog: log,
-          });
-          resumedRef = await client.resumeSession(sessionId, {
-            ...config,
-            tools: {
-              ...(config.tools || {}),
-              definitions: [...(config.tools?.definitions || []), ...tools],
-            },
-            systemMessage: { mode: 'append', content: HOST_SYSTEM_GUIDANCE },
-            permissions: { onRequest: approveAll },
-          });
-          return resumedRef;
-        },
+        resumeSession: async ({ sessionId, config }) => resumeManagedSession(sessionId, { config }),
         onExit: exit => log({ event: 'ahp-host-exit', hostId, exit }),
       });
 
@@ -513,12 +686,43 @@ export async function startProductionAhpHost({
         log({ event: 'host-session-created', hostId, sessionId: sess.sessionId, sessionUri });
         return { ok: true, sessionId: sess.sessionId, sessionUri };
       }
+      if (req.op === 'session.suspend') {
+        const sid = typeof req.sessionId === 'string' ? req.sessionId.trim() : '';
+        if (!sid) return { ok: false, code: 'invalid-input', message: 'session.suspend requires sessionId' };
+        const rec = sessionCache.get(sid);
+        if (rec) {
+          sessionCache.delete(sid);
+          // Disconnect live in-memory session handle while preserving durable transcripts under /state for resume.
+          try {
+            if (typeof rec.session?.disconnect === 'function') await rec.session.disconnect();
+            else if (typeof rec.session?.abort === 'function') await rec.session.abort();
+          } catch {}
+        }
+        log({ event: 'host-session-suspended', hostId, sessionId: sid });
+        return { ok: true, sessionId: sid, suspended: true, resumable: true };
+      }
+      if (req.op === 'session.resume') {
+        await ensureHostReady();
+        const sid = typeof req.sessionId === 'string' ? req.sessionId.trim() : '';
+        if (!sid) return { ok: false, code: 'invalid-input', message: 'session.resume requires sessionId' };
+        const existing = sessionCache.get(sid);
+        if (existing) {
+          return { ok: true, sessionId: existing.sessionId, sessionUri: existing.sessionUri, resumed: true, alreadyActive: true };
+        }
+        const sess = await resumeManagedSession(sid);
+        const pub = await host.publishSession(sid);
+        const sessionUri = pub?.resource || pub?.sessionUri || `ahp-session:/${sid}`;
+        sessionCache.set(sid, { sessionId: sid, sessionUri, session: sess });
+        log({ event: 'host-session-resumed', hostId, sessionId: sid, sessionUri });
+        return { ok: true, sessionId: sid, sessionUri, resumed: true };
+      }
       if (req.op === 'session.close') {
         const rec = sessionCache.get(req.sessionId);
         if (rec) {
           sessionCache.delete(req.sessionId);
           try { await rec.session?.destroy?.(); } catch {}
         }
+        log({ event: 'host-session-closed', hostId, sessionId: req.sessionId });
         return { ok: true, sessionId: req.sessionId, closed: true };
       }
       return { ok: false, code: 'unknown-op', message: `Unsupported host control op: ${req.op}` };
@@ -564,6 +768,13 @@ export async function startProductionAhpHost({
 
   // 3. Upsert Host into Gateway Control Plane so Observatory, CLI, MCP, and Web UI discover it immediately.
   const hostRecord = await upsertHostRecord(host ? 'online' : 'starting');
+
+  // 4. Rehydrate any previously active durable sessions from /state across Host container updates/restarts.
+  if (host) {
+    reconcileActiveSessions().catch(err => {
+      log({ event: 'host-reconcile-failed', hostId, error: err?.message || String(err) });
+    });
+  }
 
   return {
     hostId,

@@ -267,11 +267,18 @@ export function createAhpControlOps({
   function listVenueSources(filter = {}) {
     assertOpen();
     const sources = ensureCollection('venueSources');
+    const repoNeedle = typeof filter.repo === 'string' && filter.repo.trim()
+      ? filter.repo.trim().toLowerCase()
+      : null;
     const out = [];
     for (const s of Object.values(sources)) {
       if (filter.machineId && s.machineId !== filter.machineId) continue;
       if (filter.kind && s.kind !== filter.kind) continue;
-      if (filter.repo && s.repo !== filter.repo) continue;
+      if (repoNeedle) {
+        const sRepo = typeof s.repo === 'string' ? s.repo.toLowerCase() : '';
+        const sId = typeof s.sourceId === 'string' ? s.sourceId.toLowerCase() : '';
+        if (sRepo !== repoNeedle && sId !== repoNeedle && !(sRepo && sRepo.endsWith(`/${repoNeedle}`))) continue;
+      }
       if (filter.owner && s.owner !== filter.owner) continue;
       out.push(structuredClone(s));
     }

@@ -212,6 +212,11 @@ export async function main(argv) {
       registeredSources: reg.registeredSources.map(s => ({ sourceId: s.sourceId, repo: s.repo, defaultPrefix: s.defaultPrefix })),
     });
 
+    // Reconcile existing active worktree Venues from Gateway state across Switchframe version updates / restarts.
+    allocator.reconcileActiveAttachments({ controlClient, onLog: log }).catch(err => {
+      log({ event: 'venue-allocator-reconcile-error', machineId: connOpts.machineId, error: err?.message || String(err) });
+    });
+
     waitForShutdown(async () => {
       await allocator.disposeAll();
       controlClient.close();
