@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { createWorktreeAllocator, registerWorktreeAllocatorOnGateway } from '../modules/ahp/worktree-allocator.mjs';
+import { buildCleanGitEnv, createWorktreeAllocator, registerWorktreeAllocatorOnGateway } from '../modules/ahp/worktree-allocator.mjs';
 import { createStaticTokenVerifier } from '../modules/gateway/auth.mjs';
 import { createGatewayConnector } from '../modules/gateway/connector.mjs';
 import { CONTROL_OPERATIONS, createGatewayControlClient } from '../modules/gateway/control-api.mjs';
@@ -499,8 +499,7 @@ test('[os-boundary] venues.provision + createWorktreeAllocator: creates real mul
   const worktreesRoot = join(tmp, 'worktrees');
   initTempGitRepo(repoAlpha, 'README.md', '# Repo Alpha\n');
   const repoBeta = join(tmp, 'anchors', 'repo-beta');
-  const cloneRes = spawnSync('git', ['clone', '-q', repoAlpha, repoBeta], { encoding: 'utf8', windowsHide: true });
-  assert.equal(cloneRes.status, 0, `git clone failed: ${cloneRes.stderr || cloneRes.stdout}`);
+  cpSync(repoAlpha, repoBeta, { recursive: true });
 
   const { hub, wsUrl } = await startFixtureHub(tmp);
   const hostConn = createGatewayConnector({
@@ -584,10 +583,22 @@ test('[os-boundary] venues.provision + createWorktreeAllocator: creates real mul
     // MCP catalog exposes aperture_venues_provision
     assert.ok(listControlMcpTools().some(t => t.name === 'aperture_venues_provision'));
 
-    // Read-only caller cannot provision worktrees
+    // Read-only caller cannot provision worktrees OR bypass gateway-control via raw internal streams
     await assert.rejects(
       () => roCtrl.call('venues.provision', { repo: 'repo-alpha' }),
       err => err.code === 'forbidden',
+    );
+    await assert.rejects(
+      () => roConn.openStream({ service: 'venue-allocator', role: 'provider', machineId: 'workstation-alloc' }),
+      /forbidden|must be accessed through gateway-control/iu,
+    );
+    await assert.rejects(
+      () => roConn.openStream({ service: 'venue', role: 'provider', machineId: 'workstation-alloc' }),
+      /forbidden|must be accessed through gateway-control/iu,
+    );
+    await assert.rejects(
+      () => roConn.openStream({ service: 'ahp-host-control', role: 'provider', machineId: 'ahp-host-box' }),
+      /forbidden|must be accessed through gateway-control/iu,
     );
 
     // Instantiate Host session, then provision & attach repo-alpha and repo-beta into the same live session
@@ -601,11 +612,26 @@ test('[os-boundary] venues.provision + createWorktreeAllocator: creates real mul
     const provAlpha = await ctrl.call('venues.provision', {
       repo: 'repo-alpha',
       sessionId: 'sess-two-repo',
+      idempotencyKey: 'idem-alpha-1',
     });
     assert.equal(provAlpha.venue.prefix, 'repo_alpha');
     assert.equal(provAlpha.attachment.status, 'attached');
     assert.ok(existsSync(join(provAlpha.venue.workspace, 'README.md')));
     assert.equal(provAlpha.worktree.kind, 'worktree');
+
+    // Replaying idempotencyKey preserves existing attached state & rejects mismatched parameters
+    const provAlphaReplay = await ctrl.call('venues.provision', {
+      repo: 'repo-alpha',
+      sessionId: 'sess-two-repo',
+      idempotencyKey: 'idem-alpha-1',
+    });
+    assert.equal(provAlphaReplay.deduplicated, true);
+    assert.equal(provAlphaReplay.venue.venueId, provAlpha.venue.venueId);
+    assert.equal(provAlphaReplay.attachment.status, 'attached');
+    await assert.rejects(
+      () => ctrl.call('venues.provision', { repo: 'org/repo-beta', sessionId: 'sess-two-repo', idempotencyKey: 'idem-alpha-1' }),
+      err => err.code === 'conflict',
+    );
 
     const provBeta = await ctrl.call('venues.provision', {
       repo: 'org/repo-beta',
@@ -654,7 +680,12 @@ test('[os-boundary] venues.provision + createWorktreeAllocator: creates real mul
   }
 });
 
-test('venues.provision guards: auto-disambiguates default prefixes, rejects invalid branches, and enforces zero-inference', async () => {
+test('venues.provision guards: clean Git env, scoped idempotency, routing names, invalid branches, and zero-inference', async () => {
+  const cleanEnv = buildCleanGitEnv({ PATH: '/usr/bin', GIT_DIR: '/evil/.git', GIT_WORK_TREE: '/evil' });
+  assert.equal(cleanEnv.GIT_DIR, undefined);
+  assert.equal(cleanEnv.GIT_WORK_TREE, undefined);
+  assert.equal(cleanEnv.GIT_TERMINAL_PROMPT, '0');
+
   const tmp = makeTempDir('ap-ctrl-prov-unit-');
   const repoPath = join(tmp, 'anchor');
   const worktreesRoot = join(tmp, 'worktrees');
@@ -663,8 +694,13 @@ test('venues.provision guards: auto-disambiguates default prefixes, rejects inva
   const allocator = createWorktreeAllocator({
     machineId: 'unit-alloc',
     worktreesRoot,
-    sources: [{ sourceId: 'src-u', repo: 'org/unit-repo', path: repoPath, kind: 'worktree-root', defaultPrefix: 'unit_repo' }],
-    gitRunner: args => {
+    venueService: 'custom-venue',
+    venueRole: 'custom-role',
+    sources: [
+      { sourceId: 'src-u', repo: 'org/unit-repo', path: repoPath, kind: 'worktree-root', defaultPrefix: 'unit_repo' },
+      { sourceId: 'src-u2', repo: 'org/other-repo', path: repoPath, kind: 'worktree-root', defaultPrefix: 'other_repo' },
+    ],
+    gitRunner: async args => {
       const dst = args[args.length - 2];
       if (args.includes('add') && dst) mkdirSync(dst, { recursive: true });
       return { status: 0, stdout: '', stderr: '' };
@@ -680,16 +716,28 @@ test('venues.provision guards: auto-disambiguates default prefixes, rejects inva
     }),
   });
   try {
-    const p1 = await allocator.handleAllocatorRpc({ op: 'venue.provision', sourceId: 'src-u', idempotencyKey: 'idem-u1' });
+    const p1 = await allocator.handleAllocatorRpc({ op: 'venue.provision', sourceId: 'src-u', owner: 'alice@example.com', idempotencyKey: 'idem-u1' });
     assert.equal(p1.ok, true);
     assert.equal(p1.prefix, 'unit_repo');
+    assert.equal(p1.service, 'custom-venue');
+    assert.equal(p1.role, 'custom-role');
     assert.equal(p1.venueModelRequests, 0);
 
-    // Idempotent replay returns same venue without creating a second worktree
-    const p1Replay = await allocator.handleAllocatorRpc({ op: 'venue.provision', sourceId: 'src-u', idempotencyKey: 'idem-u1' });
+    // Same owner + same params replays cleanly
+    const p1Replay = await allocator.handleAllocatorRpc({ op: 'venue.provision', sourceId: 'src-u', owner: 'alice@example.com', idempotencyKey: 'idem-u1' });
     assert.equal(p1Replay.ok, true);
     assert.equal(p1Replay.venueId, p1.venueId);
     assert.equal(p1Replay.deduplicated, true);
+
+    // Same owner + DIFFERENT sourceId rejects with conflict
+    const mismatch = await allocator.handleAllocatorRpc({ op: 'venue.provision', sourceId: 'src-u2', owner: 'alice@example.com', idempotencyKey: 'idem-u1' });
+    assert.equal(mismatch.ok, false);
+    assert.equal(mismatch.code, 'conflict');
+
+    // Different owner with same idempotencyKey gets an independent allocation (no cross-principal leak!)
+    const bobAlloc = await allocator.handleAllocatorRpc({ op: 'venue.provision', sourceId: 'src-u', owner: 'bob@example.com', idempotencyKey: 'idem-u1' });
+    assert.equal(bobAlloc.ok, true);
+    assert.notEqual(bobAlloc.venueId, p1.venueId);
 
     // Reject invalid traversal branch names
     const badBranch = await allocator.handleAllocatorRpc({ op: 'venue.provision', sourceId: 'src-u', branch: '../bad-branch' });

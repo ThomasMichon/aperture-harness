@@ -1,6 +1,6 @@
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, realpathSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { basename, isAbsolute, join, relative, resolve } from 'node:path';
 import { assertValidVenuePrefix } from '../gateway/state-ahp.mjs';
@@ -8,6 +8,22 @@ import { StateStoreError } from '../gateway/state-store.mjs';
 
 const SAFE_BRANCH_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,119}$/u;
 const SAFE_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/u;
+
+const CLEAN_GIT_ENV_KEYS = [
+  'PATH', 'Path', 'PATHEXT', 'SYSTEMROOT', 'SystemRoot', 'SYSTEMDRIVE', 'WINDIR', 'COMSPEC',
+  'HOME', 'USERPROFILE', 'TMP', 'TEMP', 'TMPDIR', 'LANG', 'LC_ALL', 'TZ',
+];
+
+export function buildCleanGitEnv(baseEnv = process.env) {
+  const env = {};
+  for (const key of CLEAN_GIT_ENV_KEYS) {
+    if (typeof baseEnv[key] === 'string' && baseEnv[key].length > 0) env[key] = baseEnv[key];
+  }
+  env.GIT_TERMINAL_PROMPT = '0';
+  env.GIT_CONFIG_NOSYSTEM = '1';
+  env.GIT_CONFIG_GLOBAL = process.platform === 'win32' ? 'NUL' : '/dev/null';
+  return env;
+}
 
 export function sanitizeSlug(input, fallback = 'repo') {
   const raw = String(input || '').trim().toLowerCase().replace(/[^a-z0-9]+/gu, '-').replace(/^-+|-+$/gu, '');
@@ -42,27 +58,52 @@ export function assertContainedPath(rootDir, targetPath) {
 }
 
 function defaultGitRunner(args, { cwd = null, timeoutMs = 30_000 } = {}) {
-  const res = spawnSync('git', args, {
-    ...(cwd ? { cwd } : {}),
-    encoding: 'utf8',
-    windowsHide: true,
-    timeout: timeoutMs,
+  return new Promise(resolveGit => {
+    const child = spawn('git', args, {
+      ...(cwd ? { cwd } : {}),
+      env: buildCleanGitEnv(),
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const outChunks = [];
+    const errChunks = [];
+    let settled = false;
+    const finish = val => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolveGit(val);
+    };
+    const timer = setTimeout(() => {
+      try { child.kill('SIGTERM'); } catch {}
+      finish({
+        status: 1,
+        stdout: Buffer.concat(outChunks).toString('utf8'),
+        stderr: Buffer.concat(errChunks).toString('utf8'),
+        error: `git timed out after ${timeoutMs}ms`,
+      });
+    }, timeoutMs);
+    timer.unref();
+    child.stdout.on('data', chunk => outChunks.push(chunk));
+    child.stderr.on('data', chunk => errChunks.push(chunk));
+    child.once('error', err => finish({ status: 1, stdout: '', stderr: '', error: err.message }));
+    child.once('close', code => finish({
+      status: code ?? 1,
+      stdout: Buffer.concat(outChunks).toString('utf8'),
+      stderr: Buffer.concat(errChunks).toString('utf8'),
+      error: null,
+    }));
   });
-  return {
-    status: res.status ?? 1,
-    stdout: res.stdout || '',
-    stderr: res.stderr || '',
-    error: res.error ? res.error.message : null,
-  };
 }
 
 /**
  * Pure-Node dynamic Git worktree allocator and managed Venue registry.
- * - Creates durable Git worktrees under a confined `worktreesRoot` using argv-only `git` calls.
+ * - Creates durable Git worktrees under a confined `worktreesRoot` using async argv-only `git`
+ *   spawns with a stripped minimal environment and realpath symlink confinement.
  * - Launches zero-inference Venue adapters via injectable `launchVenue` (real SDK in production,
  *   lightweight fake in Tier 1 unit tests).
  * - Exposes two Gateway providers (`venue-allocator` for provisioning and `venue` for lifecycle
- *   `status` / `venue.attach` / `venue.detach` routing by `venueId`).
+ *   `status` / `venue.attach` / `venue.detach` routing by `venueId`), both gated to Hub control mediation.
  */
 export function createWorktreeAllocator({
   machineId = hostname(),
@@ -70,6 +111,8 @@ export function createWorktreeAllocator({
   sources = [],
   launchVenue,
   gitRunner = defaultGitRunner,
+  venueService = 'venue',
+  venueRole = 'provider',
   platform = process.platform === 'win32' ? 'windows' : (process.platform === 'darwin' ? 'macos' : 'linux'),
 } = {}) {
   if (!worktreesRoot || typeof worktreesRoot !== 'string') {
@@ -82,6 +125,9 @@ export function createWorktreeAllocator({
   mkdirSync(absRoot, { recursive: true });
   const canonicalRoot = existsSync(absRoot) ? realpathSync(absRoot) : absRoot;
 
+  let activeVenueService = venueService;
+  let activeVenueRole = venueRole;
+
   const sourceMap = new Map();
   for (const s of sources) {
     if (!s || typeof s.sourceId !== 'string' || !s.sourceId.trim()) continue;
@@ -89,7 +135,8 @@ export function createWorktreeAllocator({
   }
 
   const managedVenues = new Map(); // venueId -> { venueId, sourceId, prefix, workspace, branch, repo, runtime }
-  const idempotencyCache = new Map(); // idempotencyKey -> response
+  const completedIdempotency = new Map(); // `${owner}\0${key}` -> { fingerprint, response }
+  const inFlightIdempotency = new Map(); // `${owner}\0${key}` -> { fingerprint, promise }
 
   function resolveSource({ sourceId = null, repo = null } = {}) {
     if (sourceId && sourceMap.has(sourceId)) return sourceMap.get(sourceId);
@@ -105,7 +152,7 @@ export function createWorktreeAllocator({
     return null;
   }
 
-  function resolveDefaultBaseRef(repoPath, requestedBaseRef) {
+  function resolveDefaultBaseRef(requestedBaseRef) {
     if (typeof requestedBaseRef === 'string' && requestedBaseRef.trim()) {
       const ref = requestedBaseRef.trim();
       if (ref.startsWith('-') || /\s/u.test(ref)) {
@@ -116,12 +163,12 @@ export function createWorktreeAllocator({
     return 'HEAD';
   }
 
-  async function provision(req) {
-    const idemKey = typeof req.idempotencyKey === 'string' && req.idempotencyKey.trim() ? req.idempotencyKey.trim() : null;
-    if (idemKey && idempotencyCache.has(idemKey)) {
-      return { ...idempotencyCache.get(idemKey), deduplicated: true };
-    }
+  async function cleanupCreatedWorktree(repoPath, workspace, branch) {
+    try { await gitRunner(['-C', repoPath, 'worktree', 'remove', '--force', workspace]); } catch {}
+    try { await gitRunner(['-C', repoPath, 'branch', '-D', branch]); } catch {}
+  }
 
+  async function provision(req) {
     const declared = resolveSource({ sourceId: req.sourceId, repo: req.repo });
     const repoPath = declared?.path || (typeof req.path === 'string' && req.path.trim() ? req.path.trim() : null);
     if (!declared) {
@@ -131,101 +178,155 @@ export function createWorktreeAllocator({
       throw new StateStoreError('not-found', `Declared source path does not exist on ${machineId}: ${repoPath || '(missing)'}`);
     }
 
-    const repoLabel = declared.repo || req.repo || basename(repoPath);
-    const repoSlug = sanitizeSlug(repoLabel.split('/').pop() || declared.sourceId);
-    const shortId = randomBytes(4).toString('hex');
-    const prefix = req.prefix
-      ? assertValidVenuePrefix(String(req.prefix).trim(), StateStoreError)
-      : deriveVenuePrefix(declared.defaultPrefix || repoSlug);
-    const branch = req.branch
-      ? assertValidGitBranch(String(req.branch).trim())
-      : assertValidGitBranch(`aperture/${repoSlug}-${shortId}`);
-    const baseRef = resolveDefaultBaseRef(repoPath, req.baseRef || declared.baseRef);
+    const ownerScope = typeof req.owner === 'string' && req.owner.trim() ? req.owner.trim() : 'anonymous';
+    const rawIdemKey = typeof req.idempotencyKey === 'string' && req.idempotencyKey.trim() ? req.idempotencyKey.trim() : null;
+    const scopedIdemKey = rawIdemKey ? `${ownerScope}\0${rawIdemKey}` : null;
+    const fingerprint = JSON.stringify({
+      sourceId: declared.sourceId,
+      branch: req.branch || null,
+      baseRef: req.baseRef || declared.baseRef || 'HEAD',
+      prefix: req.prefix || null,
+      kind: declared.kind || req.kind || 'worktree-root',
+    });
 
-    const sourceKind = declared.kind || req.kind || 'worktree-root';
-    let workspace;
-    let createdWorktree = false;
-
-    if (sourceKind === 'worktree-root') {
-      const repoWorktreeBase = assertContainedPath(canonicalRoot, join(canonicalRoot, repoSlug));
-      mkdirSync(repoWorktreeBase, { recursive: true });
-      workspace = assertContainedPath(canonicalRoot, join(repoWorktreeBase, `${repoSlug}-${shortId}`));
-      const addRes = gitRunner(['-C', repoPath, 'worktree', 'add', '-b', branch, workspace, baseRef]);
-      if (addRes.status !== 0) {
-        throw new StateStoreError(
-          'git-worktree-failed',
-          `git worktree add failed for "${repoLabel}" (${addRes.status}): ${(addRes.stderr || addRes.stdout || addRes.error || '').trim()}`,
-        );
+    if (scopedIdemKey) {
+      const done = completedIdempotency.get(scopedIdemKey);
+      if (done) {
+        if (done.fingerprint !== fingerprint) {
+          throw new StateStoreError('conflict', `Idempotency key "${rawIdemKey}" was already used with different provisioning parameters`);
+        }
+        return { ...done.response, deduplicated: true };
       }
-      createdWorktree = true;
-    } else {
-      workspace = resolve(repoPath);
+      const inflight = inFlightIdempotency.get(scopedIdemKey);
+      if (inflight) {
+        if (inflight.fingerprint !== fingerprint) {
+          throw new StateStoreError('conflict', `Concurrent idempotency key "${rawIdemKey}" used with different parameters`);
+        }
+        return { ...(await inflight.promise), deduplicated: true };
+      }
     }
 
-    const venueId = `venue-${repoSlug}-${shortId}`;
-    let runtime;
-    try {
-      runtime = await launchVenue({
+    const runProvision = async () => {
+      const repoLabel = declared.repo || req.repo || basename(repoPath);
+      const repoSlug = sanitizeSlug(repoLabel.split('/').pop() || declared.sourceId);
+      const shortId = randomBytes(4).toString('hex');
+      const prefix = req.prefix
+        ? assertValidVenuePrefix(String(req.prefix).trim(), StateStoreError)
+        : deriveVenuePrefix(declared.defaultPrefix || repoSlug);
+      const branch = req.branch
+        ? assertValidGitBranch(String(req.branch).trim())
+        : assertValidGitBranch(`aperture/${repoSlug}-${shortId}`);
+      const baseRef = resolveDefaultBaseRef(req.baseRef || declared.baseRef);
+
+      const sourceKind = declared.kind || req.kind || 'worktree-root';
+      let workspace;
+      let createdWorktree = false;
+
+      if (sourceKind === 'worktree-root') {
+        const repoWorktreeBase = assertContainedPath(canonicalRoot, join(canonicalRoot, repoSlug));
+        mkdirSync(repoWorktreeBase, { recursive: true });
+        // Resolve realpath after mkdir to defeat pre-existing symlink escapes under worktreesRoot!
+        const canonicalRepoBase = assertContainedPath(canonicalRoot, realpathSync(repoWorktreeBase));
+        workspace = assertContainedPath(canonicalRepoBase, join(canonicalRepoBase, `${repoSlug}-${shortId}`));
+        if (existsSync(workspace)) {
+          const st = lstatSync(workspace);
+          if (st.isSymbolicLink()) {
+            throw new StateStoreError('invalid-input', `Refusing pre-existing symlink at worktree destination: ${workspace}`);
+          }
+        }
+        const addRes = await gitRunner(['-C', repoPath, 'worktree', 'add', '-b', branch, workspace, baseRef]);
+        if (addRes.status !== 0) {
+          throw new StateStoreError(
+            'git-worktree-failed',
+            `git worktree add failed for "${repoLabel}" (${addRes.status}): ${(addRes.stderr || addRes.stdout || addRes.error || '').trim()}`,
+          );
+        }
+        createdWorktree = true;
+      } else {
+        workspace = resolve(repoPath);
+      }
+
+      const venueId = `venue-${repoSlug}-${shortId}`;
+      let runtime = null;
+      let status = {};
+      try {
+        runtime = await launchVenue({
+          venueId,
+          sourceId: declared.sourceId,
+          prefix,
+          workspace,
+          repo: repoLabel,
+          branch: createdWorktree ? branch : null,
+          platform,
+          source: declared,
+        });
+        status = typeof runtime.status === 'function' ? await runtime.status() : {};
+        const venueModelRequests = status.venueModelRequests ?? 0;
+        if (venueModelRequests !== 0) {
+          throw new StateStoreError('zero-inference-violation', `Venue "${venueId}" reported venueModelRequests=${venueModelRequests}`);
+        }
+      } catch (err) {
+        if (runtime && typeof runtime.dispose === 'function') {
+          try { await runtime.dispose(); } catch {}
+        }
+        if (createdWorktree) {
+          await cleanupCreatedWorktree(repoPath, workspace, branch);
+        }
+        throw err;
+      }
+
+      const record = {
         venueId,
         sourceId: declared.sourceId,
         prefix,
         workspace,
         repo: repoLabel,
         branch: createdWorktree ? branch : null,
+        kind: createdWorktree ? 'worktree' : sourceKind,
         platform,
-        source: declared,
-      });
-    } catch (err) {
-      if (createdWorktree) {
-        try { gitRunner(['-C', repoPath, 'worktree', 'remove', '--force', workspace]); } catch {}
-        try { gitRunner(['-C', repoPath, 'branch', '-D', branch]); } catch {}
+        tools: Array.isArray(status.tools) ? status.tools : (Array.isArray(runtime.tools) ? runtime.tools : []),
+        runtime,
+      };
+      managedVenues.set(venueId, record);
+
+      const response = {
+        ok: true,
+        venueId,
+        sourceId: declared.sourceId,
+        prefix,
+        workspace,
+        repo: repoLabel,
+        branch: record.branch,
+        kind: record.kind,
+        platform,
+        tools: record.tools,
+        venueModelRequests: 0,
+        service: activeVenueService,
+        role: activeVenueRole,
+        worktreeAssetId: createdWorktree ? `wt-${repoSlug}-${shortId}` : null,
+        metadata: {
+          allocatedBy: machineId,
+          repoAnchor: repoPath,
+        },
+      };
+      if (scopedIdemKey) {
+        completedIdempotency.set(scopedIdemKey, { fingerprint, response });
       }
-      throw err;
-    }
-
-    const status = typeof runtime.status === 'function' ? await runtime.status() : {};
-    const venueModelRequests = status.venueModelRequests ?? 0;
-    if (venueModelRequests !== 0) {
-      try { if (typeof runtime.dispose === 'function') await runtime.dispose(); } catch {}
-      throw new StateStoreError('zero-inference-violation', `Venue "${venueId}" reported venueModelRequests=${venueModelRequests}`);
-    }
-
-    const record = {
-      venueId,
-      sourceId: declared.sourceId,
-      prefix,
-      workspace,
-      repo: repoLabel,
-      branch: createdWorktree ? branch : null,
-      kind: createdWorktree ? 'worktree' : sourceKind,
-      platform,
-      tools: Array.isArray(status.tools) ? status.tools : (Array.isArray(runtime.tools) ? runtime.tools : []),
-      runtime,
+      return response;
     };
-    managedVenues.set(venueId, record);
 
-    const response = {
-      ok: true,
-      venueId,
-      sourceId: declared.sourceId,
-      prefix,
-      workspace,
-      repo: repoLabel,
-      branch: record.branch,
-      kind: record.kind,
-      platform,
-      tools: record.tools,
-      venueModelRequests: 0,
-      service: 'venue',
-      role: 'provider',
-      worktreeAssetId: createdWorktree ? `wt-${repoSlug}-${shortId}` : null,
-      metadata: {
-        allocatedBy: machineId,
-        repoAnchor: repoPath,
-      },
-    };
-    if (idemKey) idempotencyCache.set(idemKey, response);
-    return response;
+    if (scopedIdemKey) {
+      const promise = runProvision();
+      inFlightIdempotency.set(scopedIdemKey, { fingerprint, promise });
+      try { return await promise; }
+      finally { inFlightIdempotency.delete(scopedIdemKey); }
+    }
+    return runProvision();
+  }
+
+  function setVenueRouting({ service, role }) {
+    if (typeof service === 'string' && service.trim()) activeVenueService = service.trim();
+    if (typeof role === 'string' && role.trim()) activeVenueRole = role.trim();
   }
 
   async function handleAllocatorRpc(req) {
@@ -314,6 +415,7 @@ export function createWorktreeAllocator({
     sources: [...sourceMap.values()],
     managedVenues,
     provision,
+    setVenueRouting,
     handleAllocatorRpc,
     handleVenueRpc,
     disposeAll,
@@ -321,7 +423,10 @@ export function createWorktreeAllocator({
 }
 
 function makeNdjsonStreamHandler(handler) {
-  return async function onStream(gwStream) {
+  return async function onStream(gwStream, streamMeta) {
+    if (streamMeta?.metadata?.via !== 'hub-control') {
+      return { ok: false, code: 'forbidden', message: 'Internal AHP control provider requires Hub gateway-control/1 mediation' };
+    }
     let buf = '';
     let chain = Promise.resolve();
     gwStream.onData(chunk => {
@@ -363,6 +468,9 @@ export async function registerWorktreeAllocatorOnGateway({
   venueRole = 'provider',
   generation = 1,
 } = {}) {
+  if (typeof allocator.setVenueRouting === 'function') {
+    allocator.setVenueRouting({ service: venueService, role: venueRole });
+  }
   const allocReg = await connector.registerProvider({
     service: allocatorService,
     role: allocatorRole,

@@ -682,9 +682,45 @@ export function createGatewayHub({
             return;
           }
 
-          // Enforce Host tunnel authorization (write role, Host ownership, machine allowlist) on raw Gateway
-          // stream opens targeting any registered AHP Host so local proxies & `gateway attach` cannot bypass Hub ACLs!
+          // Enforce Hub-only mediation for internal AHP control-plane providers (`ahp-host-control`,
+          // `venue-allocator`, `venue`) and Host tunnel authorization on raw AHP Host streams so
+          // authenticated read-only or unrelated callers can never bypass `gateway-control/1` ACLs.
+          const isInternalControlProvider = (
+            providerReg.service === 'ahp-host-control'
+            || providerReg.service === 'venue-allocator'
+            || providerReg.service === 'venue'
+            || providerReg.capabilities.includes('ahp-host-control/1')
+            || providerReg.capabilities.includes('venue-allocator/1')
+            || providerReg.capabilities.includes('tools-only')
+          );
+          if (isInternalControlProvider) {
+            conn.sendFrame(encodeControl({
+              op: 'open-err',
+              streamId: consumerStreamId,
+              code: 'forbidden',
+              message: `Internal control provider "${providerReg.service}" must be accessed through gateway-control/1`,
+            }));
+            return;
+          }
           if (controlPlane && activeStateStore && !activeStateStore.closed) {
+            const matchedHostCtrl = activeStateStore.listHosts({ machineId: providerReg.machineId }).find(
+              h => typeof h.metadata?.controlService === 'string' && h.metadata.controlService === providerReg.service && h.role === providerReg.role,
+            );
+            const matchedAllocator = activeStateStore.listVenueSources({ machineId: providerReg.machineId }).find(
+              s => (s.metadata?.allocatorService || 'venue-allocator') === providerReg.service && (s.metadata?.allocatorRole || 'provider') === providerReg.role,
+            );
+            const matchedVenueSvc = activeStateStore.listVenues({ machineId: providerReg.machineId }).find(
+              v => (v.metadata?.service || 'venue') === providerReg.service && (v.metadata?.role || 'provider') === providerReg.role,
+            );
+            if (matchedHostCtrl || matchedAllocator || matchedVenueSvc) {
+              conn.sendFrame(encodeControl({
+                op: 'open-err',
+                streamId: consumerStreamId,
+                code: 'forbidden',
+                message: `Control provider "${providerReg.service}" must be accessed through gateway-control/1`,
+              }));
+              return;
+            }
             const matchedHost = activeStateStore.listHosts({ machineId: providerReg.machineId }).find(
               h => h.service === providerReg.service && h.role === providerReg.role,
             );

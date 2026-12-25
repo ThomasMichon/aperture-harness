@@ -2,11 +2,21 @@ import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { hostname, homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { openStdioCommandCarrier } from '../gateway/carriers.mjs';
 import { createGatewayConnector } from '../gateway/connector.mjs';
 import { createGatewayControlClient } from '../gateway/control-api.mjs';
 import { startProductionAhpHost } from './host-runtime.mjs';
 import { startVenueRuntime } from './venue-runtime.mjs';
 import { createWorktreeAllocator, registerWorktreeAllocatorOnGateway } from './worktree-allocator.mjs';
+
+function isRunningInOciContainer() {
+  return Boolean(
+    process.env.container === 'podman'
+    || process.env.container === 'oci'
+    || existsSync('/run/.containerenv')
+    || existsSync('/.dockerenv'),
+  );
+}
 
 function parseArgs(argv) {
   const positional = [];
@@ -56,10 +66,24 @@ function resolveConnectorOptions(flags, fallbackMachineId) {
   if (auth.tokenFile && !auth.token) {
     auth.token = readFileSync(resolve(auth.tokenFile), 'utf8').trim();
   }
+  let openCarrier = null;
+  if (raw.carrier && typeof raw.carrier === 'object') {
+    if (raw.carrier.type === 'stdio-cmd' && typeof raw.carrier.command === 'string') {
+      const cmd = raw.carrier.command;
+      const cmdArgs = Array.isArray(raw.carrier.args) ? raw.carrier.args.map(String) : [];
+      openCarrier = async () => {
+        const c = openStdioCommandCarrier(cmd, cmdArgs);
+        await c.ready;
+        return c;
+      };
+    } else {
+      throw new Error(`Unsupported connector carrier type in ${cfgPath}: ${String(raw.carrier.type)}`);
+    }
+  }
   return {
     machineId,
     ...(raw.endpoints ? { endpoints: raw.endpoints } : {}),
-    ...(raw.carrier ? { carrier: raw.carrier } : {}),
+    ...(openCarrier ? { openCarrier } : {}),
     auth,
   };
 }
@@ -94,6 +118,10 @@ export async function main(argv) {
   const log = ev => console.log(JSON.stringify(ev));
 
   if (command === 'host') {
+    const inContainer = isRunningInOciContainer();
+    if (!inContainer && !flags['allow-native-host']) {
+      throw new Error('AHP Host runs inside an OCI container by default (visions/ahp-hosts-and-venues.md). Launch inside rootless Podman or pass --allow-native-host explicitly for local debugging.');
+    }
     const machineId = typeof flags.machine === 'string' ? flags.machine : `${hostname().toLowerCase()}-ahp-host`;
     const hostId = typeof flags['host-id'] === 'string' ? flags['host-id'] : machineId;
     const workspace = typeof flags.workspace === 'string' ? flags.workspace : resolve(join(homedir(), '.aperture', 'ahp-host', 'workspace'));
@@ -116,7 +144,7 @@ export async function main(argv) {
       pluginDir: typeof flags['plugin-dir'] === 'string' ? flags['plugin-dir'] : null,
       harnessMode: typeof flags['harness-mode'] === 'string' ? flags['harness-mode'] : null,
       stateVolume: typeof flags['state-volume'] === 'string' ? flags['state-volume'] : null,
-      runtime: typeof flags.runtime === 'string' ? flags.runtime : 'podman',
+      runtime: typeof flags.runtime === 'string' ? flags.runtime : (inContainer ? 'podman' : 'native'),
       model: typeof flags.model === 'string' ? flags.model : 'claude-haiku-5.5',
       githubTokenEnv: typeof flags['github-token-env'] === 'string' ? flags['github-token-env'] : null,
       sdkDir,
@@ -210,7 +238,10 @@ export async function main(argv) {
       generation: flags.generation ? Number(flags.generation) : Math.floor(Date.now() / 1000),
       capabilities: ['tools-only', 'ahp/1.0', 'zero-inference'],
       metadata: { venueId, prefix: flags.prefix },
-      async onStream(gwStream) {
+      async onStream(gwStream, streamMeta) {
+        if (streamMeta?.metadata?.via !== 'hub-control') {
+          return { ok: false, code: 'forbidden', message: 'Venue provider requires Hub gateway-control/1 mediation' };
+        }
         let buf = '';
         let chain = Promise.resolve();
         gwStream.onData(chunk => {

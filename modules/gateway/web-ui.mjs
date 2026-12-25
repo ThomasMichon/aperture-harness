@@ -182,7 +182,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
           <button type="submit" class="primary" id="btn-chat-send" disabled>Send</button>
         </form>
         <form class="inline" id="form-quick-attach" style="margin:0;">
-          <select id="sel-attach-source"></select>
+          <select id="sel-attach-source" aria-label="Repository source to provision and attach to active session"></select>
           <button type="submit" class="small" id="btn-quick-attach" disabled>Provision &amp; Attach Repo to Active Session</button>
         </form>
       </section>
@@ -353,7 +353,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       });
     }
 
-    async function connectChatSession(sessionId, hostId) {
+    async function connectChatSession(sessionId, hostId, authoritativeSessionUri = null) {
       if (chatWs) { try { chatWs.close(); } catch {} chatWs = null; }
       pendingReqs.clear();
       partNodes.clear();
@@ -384,7 +384,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
             clientId: 'aperture-web-ui-' + Math.random().toString(16).slice(2, 8),
             protocolVersions: ['1.0.0'],
           });
-          const sessionUri = 'ahp-session:/' + sessionId;
+          const sessionUri = authoritativeSessionUri || ('ahp-session:/' + sessionId);
           const sessSub = await ahpSendRequest('subscribe', { channel: sessionUri });
           renderActiveClients(sessSub?.snapshot?.state?.activeClients || []);
           const defaultChat = sessSub?.snapshot?.state?.defaultChat || ('ahp-chat:/' + sessionId + '/default');
@@ -503,7 +503,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
         });
         log('Ready! Worktree ' + (prov.venue?.workspace || '') + ' attached as prefix ' + (prov.venue?.prefix || ''));
         await refresh();
-        await connectChatSession(sid, hostId);
+        await connectChatSession(sid, hostId, inst.session?.metadata?.sessionUri || null);
       } catch (err) {
         log('Create worktree session error: ' + err.message);
       } finally {
@@ -576,7 +576,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
           const hostId = s.metadata?.hostId || s.machineId;
           const openBtn = el('button', 'Open Chat', 'small primary');
           openBtn.type = 'button';
-          openBtn.addEventListener('click', () => connectChatSession(s.sessionId, hostId));
+          openBtn.addEventListener('click', () => connectChatSession(s.sessionId, hostId, s.metadata?.sessionUri || null));
           const attPills = el('div', '');
           if (s.attachments && s.attachments.length) {
             for (const a of s.attachments) attPills.append(el('span', a.prefix + ' (' + a.status + ')', 'pill accent'));

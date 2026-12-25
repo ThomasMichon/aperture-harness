@@ -69,50 +69,58 @@ export async function startVenueRuntime({
   const dummyPort = dummyServer.address().port;
 
   const approveAll = async () => ({ kind: 'approved' });
-  const venueSdk = new CopilotClient({
-    mode: 'coding-agent',
-    runtime: RuntimeConnection.forDefault({ baseDirectory: stateDir }),
-    github: { useLoggedInUser: false },
-  });
-  await venueSdk.start();
-
-  const listedTools = await venueSdk.rpc.tools.list({});
-  const nativeCandidates = process.platform === 'win32'
-    ? ['view', 'grep', 'glob', 'edit', 'create', 'powershell']
-    : ['view', 'grep', 'glob', 'edit', 'create', 'bash'];
-
+  let venueSdk = null;
+  let venueSession = null;
   const nativeMap = new Map();
   const projectedTools = [];
-  for (const tool of listedTools.tools || []) {
-    if (!nativeCandidates.includes(tool.name)) continue;
-    const prefixed = `${prefix}_${tool.name}`;
-    nativeMap.set(prefixed, { nativeName: tool.name, tool });
-    const repoTag = repo ? ` repo=${repo}` : '';
-    const branchTag = branch ? ` branch=${branch}` : '';
-    projectedTools.push({
-      name: prefixed,
-      description: `[Venue ${prefix} on ${hostname()} (${process.platform}),${repoTag}${branchTag} cwd=${workspace}] ${tool.description || ''}`,
-      inputSchema: tool.parameters || { type: 'object', properties: {} },
+  try {
+    venueSdk = new CopilotClient({
+      mode: 'coding-agent',
+      runtime: RuntimeConnection.forDefault({ baseDirectory: stateDir }),
+      github: { useLoggedInUser: false },
     });
-  }
+    await venueSdk.start();
 
-  const venueSession = await venueSdk.createSession({
-    filesystem: { workingDirectory: workspace },
-    model: 'zero/dummy',
-    inference: {
-      providers: [
-        {
-          name: 'zero',
-          type: 'openai',
-          baseUrl: `http://127.0.0.1:${dummyPort}/v1`,
-          apiKey: 'venue-zero-inference-unused',
-        },
-      ],
-      models: [{ id: 'dummy', provider: 'zero' }],
-    },
-    permissions: { onRequest: approveAll },
-  });
-  await venueSession.rpc.tools.initializeAndValidate();
+    const listedTools = await venueSdk.rpc.tools.list({});
+    const nativeCandidates = process.platform === 'win32'
+      ? ['view', 'grep', 'glob', 'edit', 'create', 'powershell']
+      : ['view', 'grep', 'glob', 'edit', 'create', 'bash'];
+
+    for (const tool of listedTools.tools || []) {
+      if (!nativeCandidates.includes(tool.name)) continue;
+      const prefixed = `${prefix}_${tool.name}`;
+      nativeMap.set(prefixed, { nativeName: tool.name, tool });
+      const repoTag = repo ? ` repo=${repo}` : '';
+      const branchTag = branch ? ` branch=${branch}` : '';
+      projectedTools.push({
+        name: prefixed,
+        description: `[Venue ${prefix} on ${hostname()} (${process.platform}),${repoTag}${branchTag} cwd=${workspace}] ${tool.description || ''}`,
+        inputSchema: tool.parameters || { type: 'object', properties: {} },
+      });
+    }
+
+    venueSession = await venueSdk.createSession({
+      filesystem: { workingDirectory: workspace },
+      model: 'zero/dummy',
+      inference: {
+        providers: [
+          {
+            name: 'zero',
+            type: 'openai',
+            baseUrl: `http://127.0.0.1:${dummyPort}/v1`,
+            apiKey: 'venue-zero-inference-unused',
+          },
+        ],
+        models: [{ id: 'dummy', provider: 'zero' }],
+      },
+      permissions: { onRequest: approveAll },
+    });
+    await venueSession.rpc.tools.initializeAndValidate();
+  } catch (initErr) {
+    if (venueSdk) { try { await venueSdk.stop(); } catch {} }
+    try { await new Promise(r => dummyServer.close(() => r())); } catch {}
+    throw initErr;
+  }
 
   log({
     event: 'venue-runtime-ready',
@@ -125,14 +133,20 @@ export async function startVenueRuntime({
     venueModelRequests,
   });
 
-  const activeAttachments = new Map(); // sessionId -> { ahp, transport, relayServer, sessionUri, clientId }
+  const activeAttachments = new Map(); // sessionId -> { ahp, transport, subscription, relayServer, sessionUri, clientId, leaseId, expiresAtMs, expiryTimer }
 
-  async function detach({ sessionId } = {}) {
+  async function detach({ sessionId, leaseId = null, force = false } = {}) {
     const keys = sessionId ? [sessionId] : [...activeAttachments.keys()];
     for (const sid of keys) {
       const att = activeAttachments.get(sid);
       if (!att) continue;
+      // Ignore superseded detach requests whose leaseId does not match the active attachment.
+      if (!force && leaseId && att.leaseId && att.leaseId !== leaseId) {
+        log({ event: 'venue-detach-ignored-superseded', venueId, sessionId: sid, requestedLeaseId: leaseId, activeLeaseId: att.leaseId });
+        continue;
+      }
       activeAttachments.delete(sid);
+      if (att.expiryTimer) clearTimeout(att.expiryTimer);
       try {
         att.ahp.dispatch(att.sessionUri, {
           type: 'session/activeClientSet',
@@ -147,15 +161,22 @@ export async function startVenueRuntime({
       try { await att.ahp?.close?.(); } catch {}
       try { await att.transport?.close?.(); } catch {}
       try { await new Promise(r => att.relayServer.close(() => r())); } catch {}
-      log({ event: 'venue-detached', venueId, sessionId: sid });
+      log({ event: 'venue-detached', venueId, sessionId: sid, leaseId: att.leaseId || null });
     }
   }
 
   async function attach(req) {
     const sessionId = String(req.sessionId || '').trim();
     if (!sessionId) throw new Error('venue.attach requires sessionId');
+    const leaseId = typeof req.leaseId === 'string' && req.leaseId.trim() ? req.leaseId.trim() : null;
+    const expiresAtMs = typeof req.expiresAt === 'string' && Number.isFinite(Date.parse(req.expiresAt))
+      ? Date.parse(req.expiresAt)
+      : null;
+    if (expiresAtMs !== null && Date.now() >= expiresAtMs) {
+      throw new Error(`Refusing attachment with already-expired lease "${leaseId || ''}" (${req.expiresAt})`);
+    }
     if (activeAttachments.has(sessionId)) {
-      await detach({ sessionId });
+      await detach({ sessionId, force: true });
     }
 
     const hostService = req.hostService || 'ahp-host';
@@ -255,6 +276,22 @@ export async function startVenueRuntime({
         if (!mapped) return;
         handledCalls.add(callId);
 
+        // Enforce attachment lease deadline at tool admission before running any workspace command.
+        if (expiresAtMs !== null && Date.now() >= expiresAtMs) {
+          ahp.dispatch(execReq.chat, {
+            type: 'chat/toolCallComplete',
+            turnId: execReq.turnId,
+            toolCallId: callId,
+            result: {
+              success: false,
+              pastTenseMessage: `Venue ${effectivePrefix} lease expired`,
+              error: { message: `Venue "${venueId}" attachment lease "${leaseId || ''}" expired` },
+            },
+          });
+          detach({ sessionId, leaseId }).catch(() => {});
+          return;
+        }
+
         let parsedArgs = {};
         const rawInput = execReq.toolCall?.toolInput;
         if (typeof rawInput === 'string') {
@@ -346,7 +383,28 @@ export async function startVenueRuntime({
         throw new Error(`AHP Host did not confirm session/activeClientSet for venue "${venueId}" within 8s`);
       }
 
-      activeAttachments.set(sessionId, { ahp, transport, subscription, relayServer, sessionUri, clientId, prefix: effectivePrefix });
+      let expiryTimer = null;
+      if (expiresAtMs !== null) {
+        const delayMs = Math.max(0, expiresAtMs - Date.now());
+        expiryTimer = setTimeout(() => {
+          log({ event: 'venue-lease-expired', venueId, sessionId, leaseId });
+          detach({ sessionId, leaseId }).catch(() => {});
+        }, Math.min(delayMs, 2_147_483_647));
+        expiryTimer.unref();
+      }
+
+      activeAttachments.set(sessionId, {
+        ahp,
+        transport,
+        subscription,
+        relayServer,
+        sessionUri,
+        clientId,
+        prefix: effectivePrefix,
+        leaseId,
+        expiresAtMs,
+        expiryTimer,
+      });
       log({ event: 'venue-attached', venueId, sessionId, sessionUri, prefix: effectivePrefix, tools: activeTools.map(t => t.name) });
       return {
         sessionUri,
@@ -385,7 +443,7 @@ export async function startVenueRuntime({
       };
     },
     async dispose() {
-      await detach({});
+      await detach({ force: true });
       try { await venueSdk.stop(); } catch {}
       try { await new Promise(r => dummyServer.close(() => r())); } catch {}
     },

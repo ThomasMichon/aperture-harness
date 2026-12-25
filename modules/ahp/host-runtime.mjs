@@ -177,12 +177,28 @@ export async function startProductionAhpHost({
     try { chmodSync(absBaseDir, 0o700); } catch {}
   }
 
-  let copilotToken = null;
+  let sdkPackages = null;
+  let client = null;
+  let host = null;
+  let ahpHost = null;
+  let ahpPort = null;
   let tokenSource = 'vault';
-  if (githubTokenEnv && process.env[githubTokenEnv]) {
-    copilotToken = String(process.env[githubTokenEnv]).trim();
-    tokenSource = `env:${githubTokenEnv}`;
-  } else {
+  let tokenExpiresAtMs = 0;
+  let hostStatus = 'starting';
+  let initPromise = null;
+
+  const controlClient = createGatewayControlClient({ connector });
+  const effectiveHarnessMode = harnessMode || (pluginDir ? 'ro-slot' : 'checkout-free');
+  const approveAll = async () => ({ kind: 'approved' });
+  const sessionCache = new Map(); // sessionId -> { sessionId, sessionUri, session }
+  const idempotencyMap = new Map(); // idempotencyKey -> sessionId
+
+  async function acquireCopilotToken() {
+    if (githubTokenEnv && process.env[githubTokenEnv]) {
+      tokenSource = `env:${githubTokenEnv}`;
+      tokenExpiresAtMs = Date.now() + 3600_000;
+      return String(process.env[githubTokenEnv]).trim();
+    }
     const { stream } = await connector.openStream({ service: 'vault', role: 'user' });
     const vaultRes = await requestVaultOverGatewayStream(stream, {
       op: 'token',
@@ -192,29 +208,18 @@ export async function startProductionAhpHost({
     if (!vaultRes?.ok || !vaultRes.token) {
       throw new Error(`Vault Copilot token acquisition failed: ${JSON.stringify(vaultRes)}`);
     }
-    copilotToken = vaultRes.token;
+    tokenSource = 'vault';
+    const parsedExp = vaultRes.expiresAt ? Date.parse(vaultRes.expiresAt) : NaN;
+    tokenExpiresAtMs = Number.isFinite(parsedExp) ? parsedExp : (Date.now() + 3000_000);
     log({ event: 'vault-token-acquired', account: vaultRes.account || null, expiresAt: vaultRes.expiresAt || null });
+    return vaultRes.token;
   }
 
-  const { CopilotClient, RuntimeConnection, defineTool } = await loadAhpSdkPackages({ sdkDir });
-  const controlClient = createGatewayControlClient({ connector });
-
-  const approveAll = async () => ({ kind: 'approved' });
-  const client = new CopilotClient({
-    mode: 'coding-agent',
-    runtime: RuntimeConnection.forDefault({ baseDirectory: absBaseDir }),
-    github: { token: copilotToken, useLoggedInUser: false },
-    ...(pluginDir ? { plugins: { builtinDirectories: [resolve(pluginDir)] } } : {}),
-  });
-  await client.start();
-
-  const sessionCache = new Map(); // sessionId -> { sessionId, sessionUri, session }
-  const idempotencyMap = new Map(); // idempotencyKey -> sessionId
-
   async function createManagedSession({ sessionId = null, title = null, modelOverride = null, config = {} } = {}) {
+    await ensureHostReady();
     let boundSessionId = sessionId || null;
     const tools = buildControlToolsForSession({
-      defineTool,
+      defineTool: sdkPackages.defineTool,
       controlClient,
       getSessionId: () => boundSessionId,
       onLog: log,
@@ -239,36 +244,113 @@ export async function startProductionAhpHost({
     return session;
   }
 
-  const host = await client.startAhpHost({
-    authentication: { mode: 'none' },
-    computeId: computeId || hostId,
-    workspace: absWorkspace,
-    localServer: { hostname: '127.0.0.1', port: 0, requireConnectionToken: false },
-    allowCreatingNewSessions: true,
-    createSession: async ({ config }) => createManagedSession({ config }),
-    resumeSession: async ({ sessionId, config }) => {
-      const tools = buildControlToolsForSession({
-        defineTool,
-        controlClient,
-        getSessionId: () => sessionId,
-        onLog: log,
-      });
-      return client.resumeSession(sessionId, {
-        ...config,
-        tools: {
-          ...(config.tools || {}),
-          definitions: [...(config.tools?.definitions || []), ...tools],
-        },
-        systemMessage: { mode: 'append', content: HOST_SYSTEM_GUIDANCE },
-        permissions: { onRequest: approveAll },
-      });
-    },
-    onExit: exit => log({ event: 'ahp-host-exit', hostId, exit }),
-  });
+  async function upsertHostRecord(statusVal) {
+    hostStatus = statusVal;
+    return controlClient.call('hosts.upsert', {
+      hostId,
+      machineId,
+      computeId: computeId || hostId,
+      service,
+      role,
+      status: statusVal,
+      runtime,
+      harnessMode: effectiveHarnessMode,
+      ...(stateVolume ? { stateVolume } : {}),
+      workspace: absWorkspace,
+      capabilities: ['ahp/1.0', 'copilot-sdk', 'control-tools', 'dynamic-venues'],
+      metadata: {
+        controlService,
+        model,
+        hostname: hostname(),
+        pluginDir: pluginDir ? resolve(pluginDir) : null,
+      },
+    });
+  }
 
-  const parsedUrl = new URL(host.url);
-  const ahpHost = parsedUrl.hostname;
-  const ahpPort = Number(parsedUrl.port);
+  async function ensureHostReady() {
+    // Refresh proactively if the Vault credential is within 120s of expiry and no sessions are active.
+    const nearExpiry = tokenExpiresAtMs > 0 && Date.now() >= (tokenExpiresAtMs - 120_000);
+    if (host && client && !nearExpiry) return;
+    if (initPromise) return initPromise;
+
+    initPromise = (async () => {
+      const copilotToken = await acquireCopilotToken();
+      if (!sdkPackages) sdkPackages = await loadAhpSdkPackages({ sdkDir });
+
+      // If refreshing an expired credential on an already-started Host, restart cleanly with the fresh token.
+      if (host || client) {
+        try { await host?.dispose?.(); } catch {}
+        try { await client?.stop?.(); } catch {}
+        host = null;
+        client = null;
+        ahpHost = null;
+        ahpPort = null;
+      }
+
+      const nextClient = new sdkPackages.CopilotClient({
+        mode: 'coding-agent',
+        runtime: sdkPackages.RuntimeConnection.forDefault({ baseDirectory: absBaseDir }),
+        github: { token: copilotToken, useLoggedInUser: false },
+        ...(pluginDir ? { plugins: { builtinDirectories: [resolve(pluginDir)] } } : {}),
+      });
+      await nextClient.start();
+      client = nextClient;
+
+      host = await client.startAhpHost({
+        authentication: { mode: 'none' },
+        computeId: computeId || hostId,
+        workspace: absWorkspace,
+        localServer: { hostname: '127.0.0.1', port: 0, requireConnectionToken: false },
+        allowCreatingNewSessions: true,
+        createSession: async ({ config }) => createManagedSession({ config }),
+        resumeSession: async ({ sessionId, config }) => {
+          const tools = buildControlToolsForSession({
+            defineTool: sdkPackages.defineTool,
+            controlClient,
+            getSessionId: () => sessionId,
+            onLog: log,
+          });
+          return client.resumeSession(sessionId, {
+            ...config,
+            tools: {
+              ...(config.tools || {}),
+              definitions: [...(config.tools?.definitions || []), ...tools],
+            },
+            systemMessage: { mode: 'append', content: HOST_SYSTEM_GUIDANCE },
+            permissions: { onRequest: approveAll },
+          });
+        },
+        onExit: exit => log({ event: 'ahp-host-exit', hostId, exit }),
+      });
+
+      const parsedUrl = new URL(host.url);
+      ahpHost = parsedUrl.hostname;
+      ahpPort = Number(parsedUrl.port);
+      await upsertHostRecord('online').catch(() => {});
+      log({
+        event: 'ahp-host-ready',
+        hostId,
+        machineId,
+        service,
+        controlService,
+        role,
+        hostUrl: host.url,
+        harnessMode: effectiveHarnessMode,
+        model,
+      });
+    })();
+
+    try { await initPromise; }
+    finally { initPromise = null; }
+  }
+
+  // Attempt eager Vault acquisition & Host boot; if Vault is temporarily unavailable, stay alive in dormant
+  // `'starting'` mode and authenticate on demand once Vault becomes reachable.
+  try {
+    await ensureHostReady();
+  } catch (bootErr) {
+    log({ event: 'ahp-host-dormant', hostId, reason: bootErr.message });
+  }
 
   // 1. Register raw AHP WebSocket TCP tunnel provider.
   const ahpReg = await connector.registerProvider({
@@ -278,6 +360,11 @@ export async function startProductionAhpHost({
     capabilities: ['ahp/1.0', 'copilot-sdk', 'control-tools'],
     metadata: { hostId, computeId: computeId || hostId, hostname: hostname(), pluginDir: Boolean(pluginDir) },
     async onStream(gwStream) {
+      try {
+        await ensureHostReady();
+      } catch (err) {
+        return { ok: false, code: 'host-dormant', message: `AHP Host awaiting Vault credentials: ${err.message}` };
+      }
       return new Promise(resolveStream => {
         const sock = createConnection({ host: ahpHost, port: ahpPort });
         let settled = false;
@@ -304,11 +391,16 @@ export async function startProductionAhpHost({
     },
   });
 
-  // 2. Register NDJSON Host control RPC provider (`ping`, `session.create`, `session.close`).
+  // 2. Register NDJSON Host control RPC provider (`ping`, `session.create`, `session.close`), gated strictly to Hub mediation.
   async function handleControlRpc(req) {
     if (!req || typeof req !== 'object') return { ok: false, message: 'Invalid Host control request' };
     try {
       if (req.op === 'ping') {
+        if (!host) {
+          try { await ensureHostReady(); } catch (err) {
+            return { ok: false, code: 'host-dormant', hostId, vaultReady: false, message: err.message };
+          }
+        }
         return {
           ok: true,
           hostId,
@@ -316,10 +408,12 @@ export async function startProductionAhpHost({
           ahpVersion: '1.0.0',
           model,
           tokenSource,
+          vaultReady: true,
           sessionCount: sessionCache.size,
         };
       }
       if (req.op === 'session.create') {
+        await ensureHostReady();
         const idemKey = typeof req.idempotencyKey === 'string' && req.idempotencyKey.trim() ? req.idempotencyKey.trim() : null;
         if (idemKey && idempotencyMap.has(idemKey)) {
           const existingId = idempotencyMap.get(idemKey);
@@ -332,11 +426,11 @@ export async function startProductionAhpHost({
         }
         const sess = await createManagedSession({
           sessionId: typeof req.sessionId === 'string' && req.sessionId.trim() ? req.sessionId.trim() : null,
-          title: typeof req.title === 'string' && req.title.trim() ? req.title.trim() : `Aperture Session`,
+          title: typeof req.title === 'string' && req.title.trim() ? req.title.trim() : 'Aperture Session',
           modelOverride: typeof req.model === 'string' && req.model.trim() ? req.model.trim() : null,
         });
         const pub = await host.publishSession(sess.sessionId);
-        const sessionUri = pub?.resource || `ahp-session:/${sess.sessionId}`;
+        const sessionUri = pub?.resource || pub?.sessionUri || `ahp-session:/${sess.sessionId}`;
         sessionCache.set(sess.sessionId, { sessionId: sess.sessionId, sessionUri, session: sess });
         if (idemKey) idempotencyMap.set(idemKey, sess.sessionId);
         log({ event: 'host-session-created', hostId, sessionId: sess.sessionId, sessionUri });
@@ -362,7 +456,10 @@ export async function startProductionAhpHost({
     generation,
     capabilities: ['ahp-host-control/1'],
     metadata: { hostId, ahpService: service },
-    async onStream(gwStream) {
+    async onStream(gwStream, streamMeta) {
+      if (streamMeta?.metadata?.via !== 'hub-control') {
+        return { ok: false, code: 'forbidden', message: 'Host control provider requires Hub gateway-control/1 mediation' };
+      }
       let buf = '';
       let chain = Promise.resolve();
       gwStream.onData(chunk => {
@@ -389,51 +486,21 @@ export async function startProductionAhpHost({
   });
 
   // 3. Upsert Host into Gateway Control Plane so Observatory, CLI, MCP, and Web UI discover it immediately.
-  const effectiveHarnessMode = harnessMode || (pluginDir ? 'ro-slot' : 'checkout-free');
-  const hostRecord = await controlClient.call('hosts.upsert', {
-    hostId,
-    machineId,
-    computeId: computeId || hostId,
-    service,
-    role,
-    status: 'online',
-    runtime,
-    harnessMode: effectiveHarnessMode,
-    ...(stateVolume ? { stateVolume } : {}),
-    workspace: absWorkspace,
-    capabilities: ['ahp/1.0', 'copilot-sdk', 'control-tools', 'dynamic-venues'],
-    metadata: {
-      controlService,
-      model,
-      hostname: hostname(),
-      pluginDir: pluginDir ? resolve(pluginDir) : null,
-    },
-  });
-
-  log({
-    event: 'ahp-host-ready',
-    hostId,
-    machineId,
-    service,
-    controlService,
-    role,
-    hostUrl: host.url,
-    harnessMode: effectiveHarnessMode,
-    model,
-  });
+  const hostRecord = await upsertHostRecord(host ? 'online' : 'starting');
 
   return {
     hostId,
     machineId,
-    hostUrl: host.url,
+    get hostUrl() { return host?.url || null; },
+    get status() { return hostStatus; },
     hostRecord,
     ahpReg,
     controlReg,
     async dispose() {
-      try { await controlClient.call('hosts.upsert', { hostId, machineId, service, role, status: 'offline' }); } catch {}
+      try { await upsertHostRecord('offline'); } catch {}
       controlClient.close();
-      try { await host.dispose(); } catch {}
-      try { await client.stop(); } catch {}
+      try { await host?.dispose?.(); } catch {}
+      try { await client?.stop?.(); } catch {}
     },
   };
 }
