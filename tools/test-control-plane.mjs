@@ -1025,10 +1025,11 @@ test('Session lifecycle (stop/resume/close with claim gate), fuzzy venueSources.
     const inst = await ctrl.call('sessions.instantiate', { hostId: 'host-lc-1', sessionId: 'sess-lc-1', title: 'Lifecycle Test' });
     assert.equal(isApertureCodename(inst.session.metadata.codename), true);
 
-    // Provision worktree Venue -> creates claim and attaches
-    const prov = await ctrl.call('venues.provision', { repo: 'demo-repo', sessionId: 'sess-lc-1' });
+    // Provision worktree Venue with custom prefix -> creates claim and attaches
+    const prov = await ctrl.call('venues.provision', { repo: 'demo-repo', sessionId: 'sess-lc-1', prefix: 'custom_demo' });
     assert.equal(isApertureCodename(prov.venue.metadata.codename), true);
     assert.equal(prov.attachment.status, 'attached');
+    assert.equal(prov.attachment.prefix, 'custom_demo');
     assert.equal(prov.claim.status, 'active');
 
     // Simulate Allocator restart (version update) -> new instance has empty managedVenues, reconciles automatically!
@@ -1053,9 +1054,11 @@ test('Session lifecycle (stop/resume/close with claim gate), fuzzy venueSources.
     assert.equal(recSummary.connected, 1);
     assert.equal(alloc2.managedVenues.has(prov.venue.venueId), true);
 
-    // Reject on-demand rehydration of any path outside confined worktreesRoot
+    // Reject on-demand rehydration of uncontained paths AND worktree-root canonical repo anchors!
     const escapedRes = await alloc2.handleVenueRpc({ op: 'status', venueId: 'venue-evil', workspace: tmp, prefix: 'evil_wt' });
     assert.equal(escapedRes.ok, false);
+    const anchorRes = await alloc2.handleVenueRpc({ op: 'status', venueId: 'venue-anchor', sourceId: 'demo-repo', workspace: repoAnchor, prefix: 'demo_repo' });
+    assert.equal(anchorRes.ok, false);
 
     // Stop (Suspend): detaches live Venues, preserves claims, transitions session to suspended
     const stopped = await ctrl.call('sessions.stop', { sessionId: 'sess-lc-1', reason: 'pause-for-lunch' });
@@ -1064,15 +1067,16 @@ test('Session lifecycle (stop/resume/close with claim gate), fuzzy venueSources.
     assert.deepEqual(stopped.detachedVenueIds, [prov.venue.venueId]);
     assert.equal(stopped.preservedClaims.length, 1);
 
-    // Resume: restores Host session and automatically reattaches saved Venues!
+    // Resume: restores Host session and automatically reattaches saved Venues preserving custom prefix!
     const resumed = await ctrl.call('sessions.resume', { sessionId: 'sess-lc-1', reattachVenues: true });
     assert.equal(resumed.session.status, 'active');
     assert.equal(resumed.attachments.length, 1);
     assert.equal(resumed.attachments[0].status, 'attached');
+    assert.equal(resumed.attachments[0].prefix, 'custom_demo');
     assert.ok(hostEvents.includes('session.suspend'));
     assert.ok(hostEvents.includes('session.resume'));
 
-    // Dirty claim blocks sessions.close (requires-settlement) until settled!
+    // Dirty claim blocks sessions.close (requires-settlement) and non-boolean force ("false") is rejected!
     await ctrl.call('claims.upsert', {
       claimId: prov.claim.claimId,
       sessionId: 'sess-lc-1',
@@ -1081,6 +1085,10 @@ test('Session lifecycle (stop/resume/close with claim gate), fuzzy venueSources.
       machineId: 'alloc-lc',
       dirtyState: 'dirty',
     });
+    await assert.rejects(
+      () => ctrl.call('sessions.close', { sessionId: 'sess-lc-1', force: 'false', reason: 'nope' }),
+      err => err.code === 'invalid-input',
+    );
     await assert.rejects(
       () => ctrl.call('sessions.close', { sessionId: 'sess-lc-1' }),
       err => err.code === 'requires-settlement',

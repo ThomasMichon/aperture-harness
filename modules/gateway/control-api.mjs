@@ -490,6 +490,7 @@ export function createControlPlane({
   const completedProvisions = new Map(); // `${principal}\0${idempotencyKey}` -> { fingerprint, result }
   const venueLocks = new Map(); // venueId -> Promise tail for strict per-venue lifecycle serialization
   const sessionProvisionLocks = new Map(); // sessionId -> Promise tail for serialized prefix selection + attach
+  const sessionLifecycleLocks = new Map(); // sessionId -> Promise tail for serialized Stop / Resume / Close transitions
 
   async function withKeyedLock(lockMap, key, fn) {
     const k = String(key || '');
@@ -513,6 +514,10 @@ export function createControlPlane({
 
   function withSessionProvisionLock(sessionId, fn) {
     return withKeyedLock(sessionProvisionLocks, sessionId, fn);
+  }
+
+  function withSessionLifecycleLock(sessionId, fn) {
+    return withKeyedLock(sessionLifecycleLocks, sessionId, fn);
   }
 
   function emitChange(type, detail = {}) {
@@ -1208,322 +1213,432 @@ export function createControlPlane({
           break;
         }
         case 'sessions.stop': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing session stop');
+          }
           if (typeof params.sessionId !== 'string' || !params.sessionId.trim()) {
             throw new StateStoreError('invalid-input', 'sessions.stop requires sessionId');
           }
           const sid = params.sessionId.trim();
-          const sess = store.getSession(sid);
-          if (!sess) throw new StateStoreError('not-found', `Session not found: ${sid}`);
-          assertMachineAuthorized(sess.machineId, actor, admin);
-          assertOwnedOrAdmin(sess, actor, admin, `session "${sid}"`);
-          if (sess.status === 'closed') {
-            throw new StateStoreError('conflict', `Session "${sid}" is already closed and cannot be suspended`);
-          }
-          if (sess.status === 'suspended') {
-            result = { session: sess, detachedVenueIds: [], preservedClaims: store.listClaims({ sessionId: sid }).filter(c => c.status === 'active' || c.status === 'requires-settlement'), resumable: true, deduplicated: true };
-            break;
-          }
+          result = await withSessionLifecycleLock(sid, async () => {
+            const sess = store.getSession(sid);
+            if (!sess) throw new StateStoreError('not-found', `Session not found: ${sid}`);
+            assertMachineAuthorized(sess.machineId, actor, admin);
+            assertOwnedOrAdmin(sess, actor, admin, `session "${sid}"`);
+            if (sess.status === 'closed') {
+              throw new StateStoreError('conflict', `Session "${sid}" is already closed and cannot be suspended`);
+            }
+            if (sess.status === 'suspended') {
+              return {
+                session: sess,
+                detachedVenueIds: [],
+                preservedClaims: store.listClaims({ sessionId: sid }).filter(c => c.status === 'active' || c.status === 'requires-settlement'),
+                resumable: true,
+                deduplicated: true,
+              };
+            }
 
-          const activeAtts = store.listAttachments({ sessionId: sid }).filter(a => a.status === 'attached' || a.status === 'pending');
-          const detachedVenueIds = [];
-          const detachWarnings = [];
-          for (const att of activeAtts) {
-            await withVenueLock(att.venueId, async () => {
-              const v = store.getVenue(att.venueId);
-              if (v) {
-                const venueSvc = typeof v.metadata?.service === 'string' ? v.metadata.service : 'venue';
-                const venueRole = typeof v.metadata?.role === 'string' ? v.metadata.role : 'provider';
-                const liveVenueProv = listLiveProviders({ service: venueSvc, role: venueRole, machineId: v.machineId })[0];
-                if (liveVenueProv) {
+            const activeAtts = store.listAttachments({ sessionId: sid }).filter(a => a.status === 'attached' || a.status === 'pending');
+            const detachedSpecs = [];
+            for (const att of activeAtts) {
+              await withVenueLock(att.venueId, async () => {
+                const liveAtt = store.findAttachmentForDetach({ attachmentId: att.attachmentId });
+                if (!liveAtt || liveAtt.status === 'detached') return;
+                const v = store.getVenue(liveAtt.venueId);
+                const requiresRuntimeCleanup = liveAtt.status === 'attached' || (liveAtt.status === 'pending' && v?.state === 'draining');
+                if (requiresRuntimeCleanup && v) {
+                  const venueSvc = typeof v.metadata?.service === 'string' ? v.metadata.service : 'venue';
+                  const venueRole = typeof v.metadata?.role === 'string' ? v.metadata.role : 'provider';
+                  const liveVenueProv = listLiveProviders({ service: venueSvc, role: venueRole, machineId: v.machineId })[0];
+                  if (!liveVenueProv) {
+                    try { store.transitionVenueState(v.venueId, { state: 'draining' }); } catch {}
+                    throw new StateStoreError(
+                      'detach-unconfirmed',
+                      `Venue "${v.venueId}" provider is absent; retained lease and marked venue draining until runtime detach is confirmed`,
+                    );
+                  }
                   const detAck = await requestProviderJsonRpc({
                     service: venueSvc,
                     role: venueRole,
                     machineId: v.machineId,
                     actor,
-                    request: { op: 'venue.detach', sessionId: sid, venueId: att.venueId, leaseId: att.leaseId },
+                    request: { op: 'venue.detach', sessionId: sid, venueId: liveAtt.venueId, leaseId: liveAtt.leaseId },
                     timeoutMs: 4000,
                   });
-                  if (!detAck.ok) detachWarnings.push(`venue ${att.venueId}: ${detAck.message || 'detach unconfirmed'}`);
+                  if (detAck.ok !== true) {
+                    try { store.transitionVenueState(v.venueId, { state: 'draining' }); } catch {}
+                    throw new StateStoreError(
+                      'detach-unconfirmed',
+                      `Venue "${v.venueId}" did not confirm runtime detach (retained lease as draining): ${detAck.message || 'no reply'}`,
+                    );
+                  }
                 }
-              }
-              try {
-                store.detachVenue({ attachmentId: att.attachmentId, reason: 'session-suspended' });
-                detachedVenueIds.push(att.venueId);
-              } catch (err) {
-                detachWarnings.push(`store detach ${att.venueId}: ${err.message}`);
-              }
-            });
-          }
+                store.detachVenue({ attachmentId: liveAtt.attachmentId, reason: 'session-suspended' });
+                detachedSpecs.push({ venueId: liveAtt.venueId, prefix: liveAtt.prefix });
+              });
+            }
 
-          const hostId = typeof sess.metadata?.hostId === 'string' ? sess.metadata.hostId.trim() : null;
-          const hostRec = hostId ? store.getHost(hostId) : null;
-          let hostSuspended = false;
-          if (hostRec) {
-            const hostControlService = typeof hostRec.metadata?.controlService === 'string' && hostRec.metadata.controlService.trim()
-              ? hostRec.metadata.controlService.trim()
-              : hostRec.service;
-            const suspAck = await requestProviderJsonRpc({
-              service: hostControlService,
-              role: hostRec.role,
-              machineId: hostRec.machineId,
-              actor,
-              request: { op: 'session.suspend', sessionId: sid },
-              timeoutMs: 5000,
-            });
-            hostSuspended = suspAck.ok === true;
-          }
+            const priorSpecs = Array.isArray(sess.metadata?.suspendedVenues)
+              ? sess.metadata.suspendedVenues.filter(x => x && typeof x.venueId === 'string')
+              : (Array.isArray(sess.metadata?.suspendedVenueIds) ? sess.metadata.suspendedVenueIds.map(id => ({ venueId: String(id), prefix: null })) : []);
+            const mergedSpecsMap = new Map(priorSpecs.map(x => [x.venueId, x]));
+            for (const sp of detachedSpecs) mergedSpecsMap.set(sp.venueId, sp);
+            const savedVenues = [...mergedSpecsMap.values()];
+            const savedVenueIds = savedVenues.map(x => x.venueId);
 
-          const priorSaved = Array.isArray(sess.metadata?.suspendedVenueIds) ? sess.metadata.suspendedVenueIds : [];
-          const savedVenueIds = detachedVenueIds.length > 0 ? [...new Set(detachedVenueIds)] : priorSaved;
-          const updatedSess = store.updateSessionStatus(sid, {
-            status: 'suspended',
-            metadata: {
-              ...(sess.metadata || {}),
-              suspendedAt: new Date().toISOString(),
-              suspendReason: typeof params.reason === 'string' && params.reason.trim() ? params.reason.trim().slice(0, 256) : 'operator-stop',
-              suspendedVenueIds: savedVenueIds,
-            },
+            // Persist detached venue specs before contacting Host so retries remember them even if Host suspend fails.
+            const latestBeforeHost = store.getSession(sid);
+            if (!latestBeforeHost || latestBeforeHost.status === 'closed') {
+              throw new StateStoreError('conflict', `Session "${sid}" became closed before suspension completed`);
+            }
+            if (detachedSpecs.length > 0) {
+              store.updateSessionStatus(sid, {
+                status: latestBeforeHost.status,
+                metadata: {
+                  ...(latestBeforeHost.metadata || {}),
+                  suspendedVenues: savedVenues,
+                  suspendedVenueIds: savedVenueIds,
+                },
+              });
+            }
+
+            const hostId = typeof latestBeforeHost.metadata?.hostId === 'string' ? latestBeforeHost.metadata.hostId.trim() : null;
+            const hostRec = hostId ? store.getHost(hostId) : null;
+            let hostSuspended = false;
+            if (hostRec) {
+              const hostControlService = typeof hostRec.metadata?.controlService === 'string' && hostRec.metadata.controlService.trim()
+                ? hostRec.metadata.controlService.trim()
+                : hostRec.service;
+              const liveHostProv = listLiveProviders({ service: hostControlService, role: hostRec.role, machineId: hostRec.machineId })[0];
+              if (liveHostProv) {
+                const suspAck = await requestProviderJsonRpc({
+                  service: hostControlService,
+                  role: hostRec.role,
+                  machineId: hostRec.machineId,
+                  actor,
+                  request: { op: 'session.suspend', sessionId: sid },
+                  timeoutMs: 5000,
+                });
+                if (suspAck.ok !== true) {
+                  throw new StateStoreError(
+                    'host-suspend-failed',
+                    `AHP Host "${hostRec.hostId}" did not confirm suspension of session "${sid}": ${suspAck.message || 'no reply'}`,
+                  );
+                }
+                hostSuspended = true;
+              }
+            }
+
+            const latestBeforeWrite = store.getSession(sid);
+            if (!latestBeforeWrite || latestBeforeWrite.status === 'closed') {
+              throw new StateStoreError('conflict', `Session "${sid}" was closed concurrently and cannot transition to suspended`);
+            }
+            const updatedSess = store.updateSessionStatus(sid, {
+              status: 'suspended',
+              metadata: {
+                ...(latestBeforeWrite.metadata || {}),
+                suspendedAt: new Date().toISOString(),
+                suspendReason: typeof params.reason === 'string' && params.reason.trim() ? params.reason.trim().slice(0, 256) : 'operator-stop',
+                suspendedVenues: savedVenues,
+                suspendedVenueIds: savedVenueIds,
+              },
+            });
+            const preservedClaims = typeof store.listClaims === 'function'
+              ? store.listClaims({ sessionId: sid }).filter(c => c.status === 'active' || c.status === 'requires-settlement')
+              : [];
+            emitChange('session.suspended', { sessionId: sid, detachedVenueIds: savedVenueIds, preservedClaimCount: preservedClaims.length });
+            return {
+              session: updatedSess,
+              hostSuspended,
+              detachedVenueIds: savedVenueIds,
+              preservedClaims,
+              resumable: true,
+            };
           });
-          const preservedClaims = typeof store.listClaims === 'function'
-            ? store.listClaims({ sessionId: sid }).filter(c => c.status === 'active' || c.status === 'requires-settlement')
-            : [];
-          emitChange('session.suspended', { sessionId: sid, detachedVenueIds: savedVenueIds, preservedClaimCount: preservedClaims.length });
-          result = {
-            session: updatedSess,
-            hostSuspended,
-            detachedVenueIds: savedVenueIds,
-            detachWarnings,
-            preservedClaims,
-            resumable: true,
-          };
           break;
         }
         case 'sessions.resume': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing session resume');
+          }
           if (typeof params.sessionId !== 'string' || !params.sessionId.trim()) {
             throw new StateStoreError('invalid-input', 'sessions.resume requires sessionId');
           }
           const sid = params.sessionId.trim();
-          const sess = store.getSession(sid);
-          if (!sess) throw new StateStoreError('not-found', `Session not found: ${sid}`);
-          assertMachineAuthorized(sess.machineId, actor, admin);
-          assertOwnedOrAdmin(sess, actor, admin, `session "${sid}"`);
-          if (sess.status === 'closed') {
-            throw new StateStoreError('conflict', `Session "${sid}" is closed (terminal) and cannot be resumed; start a new session instead`);
-          }
-          const hostId = typeof sess.metadata?.hostId === 'string' ? sess.metadata.hostId.trim() : null;
-          const hostRec = hostId ? store.getHost(hostId) : null;
-          if (!hostRec) {
-            throw new StateStoreError('not-found', `AHP Host not found for session "${sid}" (hostId=${hostId || 'none'})`);
-          }
-          assertMachineAuthorized(hostRec.machineId, actor, admin);
-          assertOwnedOrAdmin(hostRec, actor, admin, `host "${hostRec.hostId}"`);
-
-          const hostControlService = typeof hostRec.metadata?.controlService === 'string' && hostRec.metadata.controlService.trim()
-            ? hostRec.metadata.controlService.trim()
-            : hostRec.service;
-          const resumeAck = await requestProviderJsonRpc({
-            service: hostControlService,
-            role: hostRec.role,
-            machineId: hostRec.machineId,
-            actor,
-            request: { op: 'session.resume', sessionId: sid },
-            timeoutMs: 10_000,
-          });
-          if (!resumeAck.ok) {
-            throw new StateStoreError('host-unreachable', `AHP Host "${hostRec.hostId}" failed to resume session "${sid}": ${resumeAck.message || 'unknown error'}`);
-          }
-
-          const updatedSess = store.updateSessionStatus(sid, {
-            status: 'active',
-            metadata: {
-              ...(sess.metadata || {}),
-              resumedAt: new Date().toISOString(),
-              sessionUri: typeof resumeAck.sessionUri === 'string' ? resumeAck.sessionUri : (sess.metadata?.sessionUri || `ahp-session:/${sid}`),
-            },
-          });
-
-          const shouldReattach = params.reattachVenues !== false;
-          const requestedVenueIds = Array.isArray(params.venueIds)
-            ? [...new Set(params.venueIds.map(String))]
-            : (shouldReattach && Array.isArray(sess.metadata?.suspendedVenueIds) ? [...new Set(sess.metadata.suspendedVenueIds.map(String))] : []);
-          const attachments = [];
-          const reattachErrors = [];
-
-          for (const vid of requestedVenueIds) {
-            try {
-              const att = await withVenueLock(vid, async () => {
-                const v = store.getVenue(vid);
-                if (!v) throw new StateStoreError('not-found', `Venue not found: ${vid}`);
-                assertMachineAuthorized(v.machineId, actor, admin);
-                assertOwnedOrAdmin(v, actor, admin, `venue "${vid}"`);
-                const reserved = store.attachVenue({
-                  sessionId: sid,
-                  hostId: hostRec.hostId,
-                  venueId: vid,
-                  owner: actor.principal,
-                  ttlSec: params.ttlSec || 14400,
-                  runtimeConfirmed: false,
-                });
-                if (reserved.status === 'attached') return reserved;
-                const venueSvc = typeof v.metadata?.service === 'string' ? v.metadata.service : 'venue';
-                const venueRole = typeof v.metadata?.role === 'string' ? v.metadata.role : 'provider';
-                const liveVenueProv = listLiveProviders({ service: venueSvc, role: venueRole, machineId: v.machineId })[0];
-                if (!liveVenueProv) return reserved;
-                const ack = await requestProviderJsonRpc({
-                  service: venueSvc,
-                  role: venueRole,
-                  machineId: v.machineId,
-                  actor,
-                  request: {
-                    op: 'venue.attach',
-                    sessionId: sid,
-                    venueId: vid,
-                    prefix: reserved.prefix,
-                    leaseId: reserved.leaseId,
-                    expiresAt: reserved.leaseExpiresAt,
-                    workspace: v.workspace || null,
-                    sourceId: v.sourceId || null,
-                    repo: v.metadata?.repo || null,
-                    branch: v.metadata?.branch || null,
-                    codename: v.metadata?.codename || null,
-                    hostId: hostRec.hostId,
-                    hostService: hostRec.service,
-                    hostRole: hostRec.role,
-                    hostMachineId: hostRec.machineId,
-                    sessionUri: updatedSess.metadata?.sessionUri || `ahp-session:/${sid}`,
-                  },
-                  timeoutMs: 15_000,
-                });
-                if (ack.ok === true) return store.confirmAttachment(reserved.attachmentId);
-                try { store.detachVenue({ attachmentId: reserved.attachmentId, reason: 'resume-reattach-failed' }); } catch {}
-                throw new StateStoreError('venue-attach-failed', `Venue "${vid}" failed to reattach: ${ack.message || 'rejected'}`);
-              });
-              attachments.push(att);
-            } catch (err) {
-              reattachErrors.push({ venueId: vid, code: err.code || 'reattach-error', message: err.message });
+          result = await withSessionLifecycleLock(sid, async () => {
+            const sess = store.getSession(sid);
+            if (!sess) throw new StateStoreError('not-found', `Session not found: ${sid}`);
+            assertMachineAuthorized(sess.machineId, actor, admin);
+            assertOwnedOrAdmin(sess, actor, admin, `session "${sid}"`);
+            if (sess.status === 'closed') {
+              throw new StateStoreError('conflict', `Session "${sid}" is closed (terminal) and cannot be resumed; start a new session instead`);
             }
-          }
-
-          emitChange('session.resumed', { sessionId: sid, hostId: hostRec.hostId, reattachedCount: attachments.length });
-          result = {
-            session: updatedSess,
-            host: hostRec,
-            attachments,
-            reattachErrors,
-            ahpProxyPath: `/api/v1/hosts/${encodeURIComponent(hostRec.hostId)}/ahp`,
-          };
-          break;
-        }
-        case 'sessions.close': {
-          if (typeof params.sessionId !== 'string' || !params.sessionId.trim()) {
-            throw new StateStoreError('invalid-input', 'sessions.close requires sessionId');
-          }
-          const sid = params.sessionId.trim();
-          const sess = store.getSession(sid);
-          if (!sess) throw new StateStoreError('not-found', `Session not found: ${sid}`);
-          assertMachineAuthorized(sess.machineId, actor, admin);
-          assertOwnedOrAdmin(sess, actor, admin, `session "${sid}"`);
-          if (sess.status === 'closed') {
-            result = { session: sess, closed: true, deduplicated: true, releasedClaims: [], detachedVenueIds: [] };
-            break;
-          }
-
-          const force = Boolean(params.force);
-          const reason = typeof params.reason === 'string' && params.reason.trim()
-            ? params.reason.trim().slice(0, 256)
-            : (force ? 'operator-force-close' : 'session-closed');
-          if (force && (!params.reason || !String(params.reason).trim())) {
-            throw new StateStoreError('invalid-input', 'Force-closing a session with unsettled claims requires an explicit reason');
-          }
-
-          const openClaims = typeof store.listClaims === 'function'
-            ? store.listClaims({ sessionId: sid }).filter(c => c.status === 'active' || c.status === 'requires-settlement')
-            : [];
-          const blockingClaims = openClaims.filter(
-            c => c.dirtyState === 'dirty' || c.dirtyState === 'ahead' || c.status === 'requires-settlement',
-          );
-          if (blockingClaims.length > 0 && !force) {
-            const labels = blockingClaims.map(c => `${c.claimId} (${c.repo || c.resourceId}: ${c.dirtyState})`).join(', ');
-            throw new StateStoreError(
-              'requires-settlement',
-              `Cannot close session "${sid}" while ${blockingClaims.length} ownership claim(s) require settlement: ${labels}. Reattach and settle or transfer claims first (or pass force=true with a reason).`,
-              { blockingClaims },
-            );
-          }
-
-          // Detach any remaining live Venues cleanly before marking closed.
-          const activeAtts = store.listAttachments({ sessionId: sid }).filter(a => a.status === 'attached' || a.status === 'pending');
-          const detachedVenueIds = [];
-          for (const att of activeAtts) {
-            await withVenueLock(att.venueId, async () => {
-              const v = store.getVenue(att.venueId);
-              if (v) {
-                const venueSvc = typeof v.metadata?.service === 'string' ? v.metadata.service : 'venue';
-                const venueRole = typeof v.metadata?.role === 'string' ? v.metadata.role : 'provider';
-                const liveVenueProv = listLiveProviders({ service: venueSvc, role: venueRole, machineId: v.machineId })[0];
-                if (liveVenueProv) {
-                  await requestProviderJsonRpc({
-                    service: venueSvc,
-                    role: venueRole,
-                    machineId: v.machineId,
-                    actor,
-                    request: { op: 'venue.detach', sessionId: sid, venueId: att.venueId, leaseId: att.leaseId },
-                    timeoutMs: 4000,
-                  }).catch(() => {});
-                }
-              }
-              try {
-                store.detachVenue({ attachmentId: att.attachmentId, reason: 'session-closed' });
-                detachedVenueIds.push(att.venueId);
-              } catch {}
-            });
-          }
-
-          // Release clean claims (or all claims when force=true).
-          const releaseClean = params.releaseCleanClaims !== false;
-          const releasedClaims = [];
-          for (const c of openClaims) {
-            if (force || releaseClean) {
-              try {
-                const rel = store.releaseClaim(c.claimId, { force, reason });
-                releasedClaims.push(rel);
-              } catch {}
+            const hostId = typeof sess.metadata?.hostId === 'string' ? sess.metadata.hostId.trim() : null;
+            const hostRec = hostId ? store.getHost(hostId) : null;
+            if (!hostRec) {
+              throw new StateStoreError('not-found', `AHP Host not found for session "${sid}" (hostId=${hostId || 'none'})`);
             }
-          }
+            assertMachineAuthorized(hostRec.machineId, actor, admin);
+            assertOwnedOrAdmin(hostRec, actor, admin, `host "${hostRec.hostId}"`);
 
-          // Notify Host to tear down in-memory session handle.
-          const hostId = typeof sess.metadata?.hostId === 'string' ? sess.metadata.hostId.trim() : null;
-          const hostRec = hostId ? store.getHost(hostId) : null;
-          if (hostRec) {
             const hostControlService = typeof hostRec.metadata?.controlService === 'string' && hostRec.metadata.controlService.trim()
               ? hostRec.metadata.controlService.trim()
               : hostRec.service;
-            await requestProviderJsonRpc({
+            const resumeAck = await requestProviderJsonRpc({
               service: hostControlService,
               role: hostRec.role,
               machineId: hostRec.machineId,
               actor,
-              request: { op: 'session.close', sessionId: sid },
-              timeoutMs: 4000,
-            }).catch(() => {});
+              request: { op: 'session.resume', sessionId: sid },
+              timeoutMs: 10_000,
+            });
+            if (!resumeAck.ok) {
+              throw new StateStoreError('host-unreachable', `AHP Host "${hostRec.hostId}" failed to resume session "${sid}": ${resumeAck.message || 'unknown error'}`);
+            }
+
+            const latestBeforeWrite = store.getSession(sid);
+            if (!latestBeforeWrite || latestBeforeWrite.status === 'closed') {
+              throw new StateStoreError('conflict', `Session "${sid}" was closed concurrently and cannot be resumed`);
+            }
+            const updatedSess = store.updateSessionStatus(sid, {
+              status: 'active',
+              metadata: {
+                ...(latestBeforeWrite.metadata || {}),
+                resumedAt: new Date().toISOString(),
+                sessionUri: typeof resumeAck.sessionUri === 'string' ? resumeAck.sessionUri : (latestBeforeWrite.metadata?.sessionUri || `ahp-session:/${sid}`),
+              },
+            });
+
+            const shouldReattach = params.reattachVenues !== false;
+            const savedSpecsMap = new Map();
+            if (Array.isArray(latestBeforeWrite.metadata?.suspendedVenues)) {
+              for (const entry of latestBeforeWrite.metadata.suspendedVenues) {
+                if (entry && typeof entry.venueId === 'string') {
+                  savedSpecsMap.set(entry.venueId, { venueId: entry.venueId, prefix: typeof entry.prefix === 'string' ? entry.prefix : null });
+                }
+              }
+            } else if (Array.isArray(latestBeforeWrite.metadata?.suspendedVenueIds)) {
+              for (const id of latestBeforeWrite.metadata.suspendedVenueIds) {
+                savedSpecsMap.set(String(id), { venueId: String(id), prefix: null });
+              }
+            }
+            const requestedSpecs = Array.isArray(params.venueIds)
+              ? [...new Set(params.venueIds.map(String))].map(vid => savedSpecsMap.get(vid) || { venueId: vid, prefix: null })
+              : (shouldReattach ? [...savedSpecsMap.values()] : []);
+
+            const attachments = [];
+            const reattachErrors = [];
+
+            for (const spec of requestedSpecs) {
+              const vid = spec.venueId;
+              try {
+                const att = await withVenueLock(vid, async () => {
+                  const v = store.getVenue(vid);
+                  if (!v) throw new StateStoreError('not-found', `Venue not found: ${vid}`);
+                  assertMachineAuthorized(v.machineId, actor, admin);
+                  assertOwnedOrAdmin(v, actor, admin, `venue "${vid}"`);
+                  const reserved = store.attachVenue({
+                    sessionId: sid,
+                    hostId: hostRec.hostId,
+                    venueId: vid,
+                    prefix: spec.prefix || null,
+                    owner: actor.principal,
+                    ttlSec: params.ttlSec || 14400,
+                    runtimeConfirmed: false,
+                  });
+                  if (reserved.status === 'attached') return reserved;
+                  const venueSvc = typeof v.metadata?.service === 'string' ? v.metadata.service : 'venue';
+                  const venueRole = typeof v.metadata?.role === 'string' ? v.metadata.role : 'provider';
+                  const liveVenueProv = listLiveProviders({ service: venueSvc, role: venueRole, machineId: v.machineId })[0];
+                  if (!liveVenueProv) return reserved;
+                  const ack = await requestProviderJsonRpc({
+                    service: venueSvc,
+                    role: venueRole,
+                    machineId: v.machineId,
+                    actor,
+                    request: {
+                      op: 'venue.attach',
+                      sessionId: sid,
+                      venueId: vid,
+                      prefix: reserved.prefix,
+                      leaseId: reserved.leaseId,
+                      expiresAt: reserved.leaseExpiresAt,
+                      workspace: v.workspace || null,
+                      sourceId: v.sourceId || null,
+                      repo: v.metadata?.repo || null,
+                      branch: v.metadata?.branch || null,
+                      codename: v.metadata?.codename || null,
+                      hostId: hostRec.hostId,
+                      hostService: hostRec.service,
+                      hostRole: hostRec.role,
+                      hostMachineId: hostRec.machineId,
+                      sessionUri: updatedSess.metadata?.sessionUri || `ahp-session:/${sid}`,
+                    },
+                    timeoutMs: 15_000,
+                  });
+                  if (ack.ok === true) return store.confirmAttachment(reserved.attachmentId);
+                  if (ack.explicitRejection) {
+                    try { store.detachVenue({ attachmentId: reserved.attachmentId, reason: 'resume-reattach-rejected' }); } catch {}
+                    throw new StateStoreError('venue-attach-failed', `Venue "${vid}" rejected reattach: ${ack.message || 'rejected'}`);
+                  }
+                  // Uncertain/timeout outcome: retain lease as draining rather than releasing exclusivity!
+                  try { store.transitionVenueState(reserved.venueId, { state: 'draining' }); } catch {}
+                  throw new StateStoreError('venue-attach-uncertain', `Venue "${vid}" reattach outcome unknown (retained lease as draining): ${ack.message || 'timeout'}`);
+                });
+                attachments.push(att);
+              } catch (err) {
+                reattachErrors.push({ venueId: vid, code: err.code || 'reattach-error', message: err.message });
+              }
+            }
+
+            emitChange('session.resumed', { sessionId: sid, hostId: hostRec.hostId, reattachedCount: attachments.length });
+            return {
+              session: updatedSess,
+              host: hostRec,
+              attachments,
+              reattachErrors,
+              ahpProxyPath: `/api/v1/hosts/${encodeURIComponent(hostRec.hostId)}/ahp`,
+            };
+          });
+          break;
+        }
+        case 'sessions.close': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing session close');
+          }
+          if (typeof params.sessionId !== 'string' || !params.sessionId.trim()) {
+            throw new StateStoreError('invalid-input', 'sessions.close requires sessionId');
+          }
+          if (params.force !== undefined && typeof params.force !== 'boolean') {
+            throw new StateStoreError('invalid-input', 'sessions.close force parameter must be a boolean');
+          }
+          const sid = params.sessionId.trim();
+          const force = params.force === true;
+          const reason = typeof params.reason === 'string' && params.reason.trim()
+            ? params.reason.trim().slice(0, 256)
+            : (force ? '' : 'session-closed');
+          if (force && !reason) {
+            throw new StateStoreError('invalid-input', 'Force-closing a session with unsettled claims requires an explicit reason');
           }
 
-          const closedSess = store.updateSessionStatus(sid, {
-            status: 'closed',
-            metadata: {
-              ...(sess.metadata || {}),
-              closedAt: new Date().toISOString(),
-              closeReason: reason,
-              suspendedVenueIds: [],
-            },
+          result = await withSessionLifecycleLock(sid, async () => {
+            const sess = store.getSession(sid);
+            if (!sess) throw new StateStoreError('not-found', `Session not found: ${sid}`);
+            assertMachineAuthorized(sess.machineId, actor, admin);
+            assertOwnedOrAdmin(sess, actor, admin, `session "${sid}"`);
+            if (sess.status === 'closed') {
+              return { session: sess, closed: true, deduplicated: true, releasedClaims: [], detachedVenueIds: [] };
+            }
+
+            const checkBlockingClaims = () => {
+              const currentOpen = typeof store.listClaims === 'function'
+                ? store.listClaims({ sessionId: sid }).filter(c => c.status === 'active' || c.status === 'requires-settlement')
+                : [];
+              const blocking = currentOpen.filter(
+                c => c.dirtyState === 'dirty' || c.dirtyState === 'ahead' || c.status === 'requires-settlement',
+              );
+              if (blocking.length > 0 && !force) {
+                const labels = blocking.map(c => `${c.claimId} (${c.repo || c.resourceId}: ${c.dirtyState})`).join(', ');
+                throw new StateStoreError(
+                  'requires-settlement',
+                  `Cannot close session "${sid}" while ${blocking.length} ownership claim(s) require settlement: ${labels}. Reattach and settle or transfer claims first (or pass force=true with a reason).`,
+                  { blockingClaims: blocking },
+                );
+              }
+              return currentOpen;
+            };
+
+            // Pre-flight claim check before draining Venues.
+            checkBlockingClaims();
+
+            // Detach all live Venues with confirmed runtime cleanup before releasing leases.
+            const activeAtts = store.listAttachments({ sessionId: sid }).filter(a => a.status === 'attached' || a.status === 'pending');
+            const detachedVenueIds = [];
+            for (const att of activeAtts) {
+              await withVenueLock(att.venueId, async () => {
+                const liveAtt = store.findAttachmentForDetach({ attachmentId: att.attachmentId });
+                if (!liveAtt || liveAtt.status === 'detached') return;
+                const v = store.getVenue(liveAtt.venueId);
+                const requiresRuntimeCleanup = liveAtt.status === 'attached' || (liveAtt.status === 'pending' && v?.state === 'draining');
+                if (requiresRuntimeCleanup && v) {
+                  const venueSvc = typeof v.metadata?.service === 'string' ? v.metadata.service : 'venue';
+                  const venueRole = typeof v.metadata?.role === 'string' ? v.metadata.role : 'provider';
+                  const liveVenueProv = listLiveProviders({ service: venueSvc, role: venueRole, machineId: v.machineId })[0];
+                  if (!liveVenueProv) {
+                    try { store.transitionVenueState(v.venueId, { state: 'draining' }); } catch {}
+                    throw new StateStoreError(
+                      'detach-unconfirmed',
+                      `Venue "${v.venueId}" provider is absent; retained lease and marked venue draining until runtime detach is confirmed`,
+                    );
+                  }
+                  const detAck = await requestProviderJsonRpc({
+                    service: venueSvc,
+                    role: venueRole,
+                    machineId: v.machineId,
+                    actor,
+                    request: { op: 'venue.detach', sessionId: sid, venueId: liveAtt.venueId, leaseId: liveAtt.leaseId },
+                    timeoutMs: 4000,
+                  });
+                  if (detAck.ok !== true) {
+                    try { store.transitionVenueState(v.venueId, { state: 'draining' }); } catch {}
+                    throw new StateStoreError(
+                      'detach-unconfirmed',
+                      `Venue "${v.venueId}" did not confirm runtime detach (retained lease as draining): ${detAck.message || 'no reply'}`,
+                    );
+                  }
+                }
+                store.detachVenue({ attachmentId: liveAtt.attachmentId, reason: 'session-closed' });
+                detachedVenueIds.push(liveAtt.venueId);
+              });
+            }
+
+            // Re-read open claims AFTER Venue drain so any claim that became dirty mid-drain blocks closure!
+            const openClaimsAfterDrain = checkBlockingClaims();
+            const releaseClean = params.releaseCleanClaims !== false;
+            const releasedClaims = [];
+            for (const c of openClaimsAfterDrain) {
+              if (force || releaseClean) {
+                const rel = store.releaseClaim(c.claimId, { force, reason });
+                releasedClaims.push(rel);
+              }
+            }
+
+            // Notify Host to tear down in-memory session handle.
+            const hostId = typeof sess.metadata?.hostId === 'string' ? sess.metadata.hostId.trim() : null;
+            const hostRec = hostId ? store.getHost(hostId) : null;
+            if (hostRec) {
+              const hostControlService = typeof hostRec.metadata?.controlService === 'string' && hostRec.metadata.controlService.trim()
+                ? hostRec.metadata.controlService.trim()
+                : hostRec.service;
+              await requestProviderJsonRpc({
+                service: hostControlService,
+                role: hostRec.role,
+                machineId: hostRec.machineId,
+                actor,
+                request: { op: 'session.close', sessionId: sid },
+                timeoutMs: 4000,
+              }).catch(() => {});
+            }
+
+            const latestSess = store.getSession(sid) || sess;
+            const closedSess = store.updateSessionStatus(sid, {
+              status: 'closed',
+              metadata: {
+                ...(latestSess.metadata || {}),
+                closedAt: new Date().toISOString(),
+                closeReason: reason,
+                suspendedVenues: [],
+                suspendedVenueIds: [],
+              },
+            });
+            emitChange('session.closed', { sessionId: sid, detachedVenueIds, releasedClaimCount: releasedClaims.length });
+            return {
+              session: closedSess,
+              closed: true,
+              detachedVenueIds,
+              releasedClaims,
+            };
           });
-          emitChange('session.closed', { sessionId: sid, detachedVenueIds, releasedClaimCount: releasedClaims.length });
-          result = {
-            session: closedSess,
-            closed: true,
-            detachedVenueIds,
-            releasedClaims,
-          };
           break;
         }
         case 'attachments.list':

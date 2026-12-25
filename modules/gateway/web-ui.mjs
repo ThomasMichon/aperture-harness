@@ -609,6 +609,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
 
     // --- Create drawer toggle & F5 draft persistence ---
     const createDrawer = document.getElementById('form-worktree-session');
+    let pendingCreateDraftSourceId = '';
     function saveCreateDraft() {
       uiSet('createDraft', JSON.stringify({
         open: createDrawer.classList.contains('open'),
@@ -623,6 +624,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
         const raw = uiGet('createDraft', '');
         if (!raw) return;
         const d = JSON.parse(raw);
+        if (d.sourceId) pendingCreateDraftSourceId = d.sourceId;
         if (d.title) document.getElementById('inp-wt-title').value = d.title;
         if (d.branch) document.getElementById('inp-wt-branch').value = d.branch;
         if (d.prefix) document.getElementById('inp-wt-prefix').value = d.prefix;
@@ -723,6 +725,16 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       resumeSessionBtn.style.display = isSuspended ? 'inline-block' : 'none';
       closeSessionBtn.style.display = (isActive || isSuspended) ? 'inline-block' : 'none';
       quickAttachBtn.disabled = !isActive;
+
+      if (!isActive) {
+        if (activeWsCleanup) {
+          activeWsCleanup('Session is ' + sess.status);
+          activeWsCleanup = null;
+        }
+        chatInputEl.disabled = true;
+        chatSendBtn.disabled = true;
+        setWsStatus(isSuspended ? 'Stopped (Resumable)' : 'Closed (Archived)', isSuspended ? 'warn' : '');
+      }
 
       if (isSuspended) {
         const saved = Array.isArray(sess.metadata?.suspendedVenueIds) ? sess.metadata.suspendedVenueIds : [];
@@ -1256,7 +1268,10 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
         card.append(meta);
         if (isAhp) {
           card.addEventListener('click', () => connectChatSession(s));
-          card.addEventListener('keydown', ev => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); connectChatSession(s); } });
+          card.addEventListener('keydown', ev => {
+            if (ev.target !== card) return;
+            if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); connectChatSession(s); }
+          });
         }
         return card;
       }));
@@ -1288,6 +1303,13 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
 
         populateSelect('sel-host', onlineHosts.length ? onlineHosts : (snap.hosts || []), h => h.hostId + ' (' + h.machineId + ')', h => h.hostId);
         populateSelect('sel-source', snap.venueSources || [], s => (s.sourceId || s.repo) + ' (' + (s.repo || '') + ')', s => s.sourceId);
+        if (pendingCreateDraftSourceId) {
+          const selSrc = document.getElementById('sel-source');
+          if ((snap.venueSources || []).some(s => s.sourceId === pendingCreateDraftSourceId)) {
+            selSrc.value = pendingCreateDraftSourceId;
+          }
+          pendingCreateDraftSourceId = '';
+        }
         populateSelect('sel-attach-source', snap.venueSources || [], s => s.sourceId || s.repo, s => s.sourceId);
 
         renderSessionList();

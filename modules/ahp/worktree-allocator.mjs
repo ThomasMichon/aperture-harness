@@ -183,8 +183,15 @@ export function createWorktreeAllocator({
 
   const managedVenues = new Map(); // venueId -> { venueId, sourceId, prefix, workspace, branch, repo, codename, runtime }
   const inFlightRehydrations = new Map(); // venueId -> Promise<record>
+  const venueDetachGen = new Map(); // venueId -> monotonic detach generation to cancel stale startup reconciliations
   const completedIdempotency = new Map(); // `${owner}\0${key}` -> { fingerprint, response }
   const inFlightIdempotency = new Map(); // `${owner}\0${key}` -> { fingerprint, promise }
+
+  function bumpVenueDetachGen(venueId) {
+    const next = (venueDetachGen.get(venueId) || 0) + 1;
+    venueDetachGen.set(venueId, next);
+    return next;
+  }
 
   function isAllowedRehydrationWorkspace(rawWorkspace, source = null) {
     if (typeof rawWorkspace !== 'string' || !rawWorkspace.trim() || !existsSync(rawWorkspace)) return null;
@@ -194,10 +201,12 @@ export function createWorktreeAllocator({
     try {
       return assertContainedPath(canonicalRoot, realWs);
     } catch {}
-    // Also allow exact declared non-worktree source paths (e.g. static-dir / singleton-repo).
+    // Also allow exact declared static-dir or singleton-repo paths (never worktree-root canonical anchors!).
     const candidates = source ? [source] : [...sourceMap.values()];
     for (const s of candidates) {
       if (!s?.path || !existsSync(s.path)) continue;
+      const sKind = s.kind || 'worktree-root';
+      if (sKind !== 'static-dir' && sKind !== 'singleton-repo') continue;
       try {
         const realSrc = realpathSync(s.path);
         const match = process.platform === 'win32'
@@ -497,12 +506,19 @@ export function createWorktreeAllocator({
   async function handleVenueRpc(req) {
     if (!req || typeof req !== 'object') return { ok: false, message: 'Request must be a JSON object' };
     try {
+      if (req.op === 'venue.detach' && req.venueId) {
+        // Invalidate any stale in-flight startup reconciliation before awaiting any concurrent rehydration.
+        bumpVenueDetachGen(req.venueId);
+        if (inFlightRehydrations.has(req.venueId)) {
+          try { await inFlightRehydrations.get(req.venueId); } catch {}
+        }
+      }
       let entry = managedVenues.get(req.venueId);
       if (!entry && (req.op === 'venue.attach' || req.op === 'status') && req.workspace) {
         entry = await rehydrateVenue(req);
       }
       if (!entry) {
-        // Detaching an already-unloaded venue after an allocator restart is a clean no-op (zero live runtime tools!).
+        // Detaching an already-unloaded venue after an allocator restart (with no in-flight launch) is a clean no-op.
         if (req.op === 'venue.detach') {
           return { ok: true, venueId: req.venueId, sessionId: req.sessionId, detached: true, alreadyUnloaded: true };
         }
@@ -573,6 +589,7 @@ export function createWorktreeAllocator({
       const s = sessionsById.get(att.sessionId);
       const hostId = att.hostId || s?.metadata?.hostId || s?.machineId || null;
       const hostRec = hostId ? hostsById.get(hostId) : null;
+      const startDetachGen = venueDetachGen.get(v.venueId) || 0;
       try {
         const entry = await rehydrateVenue({
           venueId: v.venueId,
@@ -588,6 +605,12 @@ export function createWorktreeAllocator({
           log({ event: 'venue-reconcile-skipped', venueId: v.venueId, reason: 'workspace-missing-or-unconfined', workspace: v.workspace });
           continue;
         }
+        // Abort if an explicit venue.detach arrived while this venue was still launching.
+        if ((venueDetachGen.get(v.venueId) || 0) !== startDetachGen) {
+          skipped += 1;
+          log({ event: 'venue-reconcile-cancelled-by-detach', venueId: v.venueId, sessionId: att.sessionId });
+          continue;
+        }
         const attachReq = {
           op: 'venue.attach',
           sessionId: att.sessionId,
@@ -601,15 +624,29 @@ export function createWorktreeAllocator({
           hostMachineId: hostRec?.machineId || s?.machineId || null,
           sessionUri: s?.metadata?.sessionUri || `ahp-session:/${att.sessionId}`,
         };
+        let isConnected = false;
         if (typeof entry.runtime?.reconcileAttachment === 'function') {
           const out = await entry.runtime.reconcileAttachment(attachReq);
-          if (out?.connected) connected += 1;
+          if (out?.connected) { connected += 1; isConnected = true; }
           else reconnecting += 1;
         } else if (typeof entry.runtime?.attach === 'function') {
           await entry.runtime.attach(attachReq);
           connected += 1;
+          isConnected = true;
         } else {
           connected += 1;
+          isConnected = true;
+        }
+        // Complete Gateway confirmation for attachments that were still `pending` while this provider was offline.
+        if (isConnected && att.status === 'pending') {
+          await controlClient.call('venues.attach', {
+            sessionId: att.sessionId,
+            venueId: v.venueId,
+            prefix: attachReq.prefix,
+            ...(att.idempotencyKey ? { idempotencyKey: att.idempotencyKey } : {}),
+          }).catch(err => {
+            log({ event: 'venue-reconcile-confirm-error', venueId: v.venueId, sessionId: att.sessionId, error: err?.message || String(err) });
+          });
         }
         log({ event: 'venue-reconciled', venueId: v.venueId, sessionId: att.sessionId, prefix: attachReq.prefix });
       } catch (err) {

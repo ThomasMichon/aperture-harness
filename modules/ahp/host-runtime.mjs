@@ -588,6 +588,10 @@ export async function startProductionAhpHost({
         harnessMode: effectiveHarnessMode,
         model,
       });
+      // Rehydrate any previously active durable sessions from /state on every successful Host boot (including dormant recovery).
+      reconcileActiveSessions().catch(err => {
+        log({ event: 'host-reconcile-failed', hostId, error: err?.message || String(err) });
+      });
     })();
 
     try { await initPromise; }
@@ -768,13 +772,6 @@ export async function startProductionAhpHost({
 
   // 3. Upsert Host into Gateway Control Plane so Observatory, CLI, MCP, and Web UI discover it immediately.
   const hostRecord = await upsertHostRecord(host ? 'online' : 'starting');
-
-  // 4. Rehydrate any previously active durable sessions from /state across Host container updates/restarts.
-  if (host) {
-    reconcileActiveSessions().catch(err => {
-      log({ event: 'host-reconcile-failed', hostId, error: err?.message || String(err) });
-    });
-  }
 
   return {
     hostId,

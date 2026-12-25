@@ -150,12 +150,10 @@ export async function startVenueRuntime({
 
   // Restore standard developer tool dirs (`git`, `gh`, `node`) onto PATH before spawning the Venue SDK
   // so `*_powershell` / `*_bash` inherit them even when launched under Switchframe's sanitized `suite-cmd` PATH.
+  // Note: On Windows, `process.env` is case-insensitive (`PATH` and `Path` alias the same key), so assign without deleting.
   const enrichedPath = buildEnrichedVenuePath({ env: process.env });
   if (enrichedPath) {
     process.env.PATH = enrichedPath;
-    if (process.platform === 'win32' && Object.hasOwn(process.env, 'Path')) {
-      delete process.env.Path;
-    }
   }
 
   const { CopilotClient, RuntimeConnection, AhpClient, WebSocketTransport } = await loadAhpSdkPackages({ sdkDir });
