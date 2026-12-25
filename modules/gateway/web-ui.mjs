@@ -76,7 +76,7 @@ export function createWs101SubprotocolInjector(selectedProtocol, onChunk) {
  *   and connection validation, and includes an AHP Chat UX panel targeting `/api/v1/hosts/:id/ahp`
  *   ready for off-the-shelf `@microsoft/agent-host-protocol` / `@ahpd/web` components.
  */
-export function renderObservatoryHtml({ title = 'Aperture Workbench', namespace = '' } = {}) {
+export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', namespace = '' } = {}) {
   const safeTitle = String(title).replaceAll(/[<>&"]/gu, '');
   const safeNs = /^[A-Za-z0-9._-]{1,64}$/u.test(String(namespace || '')) ? String(namespace) : '';
   return `<!doctype html>
