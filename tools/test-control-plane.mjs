@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { buildCleanGitEnv, createWorktreeAllocator, registerWorktreeAllocatorOnGateway } from '../modules/ahp/worktree-allocator.mjs';
 import { createStaticTokenVerifier } from '../modules/gateway/auth.mjs';
+import { resolveCopilotExecutable } from '../modules/gateway/cli.mjs';
 import { createGatewayConnector } from '../modules/gateway/connector.mjs';
 import { CONTROL_OPERATIONS, createGatewayControlClient } from '../modules/gateway/control-api.mjs';
 import { createControlMcpHandler, listControlMcpTools } from '../modules/gateway/control-mcp.mjs';
@@ -749,6 +750,16 @@ test('venues.provision guards: clean Git env, scoped idempotency, routing names,
     const badInf = await allocator.handleAllocatorRpc({ op: 'venue.provision', sourceId: 'src-u' });
     assert.equal(badInf.ok, false);
     assert.equal(badInf.code, 'zero-inference-violation');
+
+    // resolveCopilotExecutable finds standard WinGet/VS Code shims even when Switchframe strips PATH
+    const fakeWinGetBin = join(tmp, 'localapp', 'Microsoft', 'WinGet', 'Links', 'copilot.exe');
+    const resolvedWin = resolveCopilotExecutable({
+      env: { PATH: '', LOCALAPPDATA: join(tmp, 'localapp') },
+      platform: 'win32',
+      homeDir: tmp,
+      fileExists: p => p === fakeWinGetBin,
+    });
+    assert.equal(resolvedWin, fakeWinGetBin);
   } finally {
     await allocator.disposeAll();
     rmSync(tmp, { recursive: true, force: true });
