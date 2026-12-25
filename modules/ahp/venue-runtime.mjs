@@ -1,5 +1,5 @@
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer as createHttpServer } from 'node:http';
-import { createServer as createNetServer } from 'node:net';
 import { mkdirSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { hostname, tmpdir } from 'node:os';
@@ -133,28 +133,38 @@ export async function startVenueRuntime({
     venueModelRequests,
   });
 
-  const activeAttachments = new Map(); // sessionId -> { ahp, transport, subscription, relayServer, sessionUri, clientId, leaseId, expiresAtMs, expiryTimer, prefix, hostService, hostRole, hostMachineId, disconnected, explicitlyDetached }
-  const toolCallCache = new Map(); // `${sessionId}:${leaseId || ''}:${toolCallId}` -> { promise, result }
-  const MAX_TOOL_CACHE_ENTRIES = 500;
+  const activeAttachments = new Map(); // sessionId -> attRecord
+  const sessionAttachGen = new Map(); // sessionId -> monotonic generation counter (cancels stale/concurrent attaches on detach!)
+  const inFlightToolCalls = new Map(); // `${sessionId}:${leaseId || ''}:${toolCallId}` -> Promise<result> (NEVER evicted!)
+  const completedToolCalls = new Map(); // `${sessionId}:${leaseId || ''}:${toolCallId}` -> result (LRU bounded)
+  const MAX_COMPLETED_TOOL_CACHE = 500;
 
-  function cacheToolCall(key, entry) {
-    if (toolCallCache.size >= MAX_TOOL_CACHE_ENTRIES) {
-      const oldest = toolCallCache.keys().next().value;
-      if (oldest !== undefined) toolCallCache.delete(oldest);
+  function bumpSessionGen(sessionId) {
+    const next = (sessionAttachGen.get(sessionId) || 0) + 1;
+    sessionAttachGen.set(sessionId, next);
+    return next;
+  }
+
+  function recordCompletedToolCall(key, result) {
+    if (completedToolCalls.size >= MAX_COMPLETED_TOOL_CACHE) {
+      const oldest = completedToolCalls.keys().next().value;
+      if (oldest !== undefined) completedToolCalls.delete(oldest);
     }
-    toolCallCache.set(key, entry);
+    completedToolCalls.set(key, result);
   }
 
   async function detach({ sessionId, leaseId = null, force = false } = {}) {
-    const keys = sessionId ? [sessionId] : [...activeAttachments.keys()];
+    const keys = sessionId ? [sessionId] : [...new Set([...activeAttachments.keys(), ...sessionAttachGen.keys()])];
     for (const sid of keys) {
       const att = activeAttachments.get(sid);
-      if (!att) continue;
-      // Ignore superseded detach requests whose leaseId does not match the active attachment.
-      if (!force && leaseId && att.leaseId && att.leaseId !== leaseId) {
+      if (att && !force && leaseId && att.leaseId && att.leaseId !== leaseId) {
         log({ event: 'venue-detach-ignored-superseded', venueId, sessionId: sid, requestedLeaseId: leaseId, activeLeaseId: att.leaseId });
         continue;
       }
+      // Cancel any concurrent or reconnecting attach attempt for this session immediately.
+      bumpSessionGen(sid);
+      if (!att) continue;
+      att.admitting = false;
       att.explicitlyDetached = true;
       activeAttachments.delete(sid);
       if (att.expiryTimer) clearTimeout(att.expiryTimer);
@@ -171,7 +181,11 @@ export async function startVenueRuntime({
       try { await att.subscription?.close?.(); } catch {}
       try { await att.ahp?.close?.(); } catch {}
       try { await att.transport?.close?.(); } catch {}
-      try { await new Promise(r => att.relayServer.close(() => r())); } catch {}
+      try { await att.closeRelay(); } catch {}
+      // Drain all already-admitted workspace tool executions before acknowledging detach!
+      if (att.inFlightExecutions.size > 0) {
+        await Promise.allSettled([...att.inFlightExecutions]);
+      }
       log({ event: 'venue-detached', venueId, sessionId: sid, leaseId: att.leaseId || null });
     }
   }
@@ -216,6 +230,8 @@ export async function startVenueRuntime({
     if (existing) {
       await detach({ sessionId, force: true });
     }
+    const myGen = bumpSessionGen(sessionId);
+    const isCurrent = () => sessionAttachGen.get(sessionId) === myGen;
     const clientId = `aperture-venue-${venueId}-${process.pid}`;
 
     // Build projected tool list for the requested prefix (normally matches venue prefix).
@@ -233,8 +249,43 @@ export async function startVenueRuntime({
       });
     }
 
-    const relayServer = createNetServer(sock => {
-      sock.pause();
+    // Authenticated per-attachment loopback WebSocket upgrade relay (prevents local OS user hijacking!).
+    const relaySecret = randomBytes(24).toString('hex');
+    const relayPairs = new Set();
+    let relayPort = 0;
+    const relayServer = createHttpServer((_httpReq, httpRes) => {
+      httpRes.writeHead(426, { 'Content-Type': 'text/plain' });
+      httpRes.end('WebSocket Upgrade Required');
+    });
+    relayServer.on('upgrade', (upgradeReq, socket, head) => {
+      let pairClosed = false;
+      let upstreamCleanup = null;
+      const pair = {
+        close() {
+          if (pairClosed) return;
+          pairClosed = true;
+          relayPairs.delete(pair);
+          if (upstreamCleanup) { try { upstreamCleanup(); } catch {} }
+          if (!socket.destroyed) { try { socket.destroy(); } catch {} }
+        },
+      };
+      relayPairs.add(pair);
+      socket.on('error', () => pair.close());
+      socket.on('close', () => pair.close());
+
+      const expectedPath = `/${relaySecret}`;
+      const providedPath = (upgradeReq.url || '/').split('?')[0];
+      const hostOk = upgradeReq.headers.host === `127.0.0.1:${relayPort}`;
+      const a = Buffer.from(providedPath, 'utf8');
+      const b = Buffer.from(expectedPath, 'utf8');
+      const secretOk = a.length === b.length && timingSafeEqual(a, b);
+      if (!hostOk || !secretOk) {
+        socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+        pair.close();
+        return;
+      }
+
+      const upgradeLine = `GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: ${upgradeReq.headers['sec-websocket-version'] || '13'}\r\nSec-WebSocket-Key: ${upgradeReq.headers['sec-websocket-key'] || ''}\r\n\r\n`;
       Promise.resolve((async () => {
         if (connector) {
           const { stream } = await connector.openStream({
@@ -242,33 +293,41 @@ export async function startVenueRuntime({
             role: hostRole,
             ...(hostMachineId ? { machineId: hostMachineId } : {}),
           });
-          stream.onData(chunk => { if (!sock.destroyed) sock.write(chunk); });
-          stream.onClose(() => { if (!sock.destroyed) sock.end(); });
-          sock.on('data', chunk => { try { stream.write(chunk); } catch { sock.destroy(); } });
-          sock.on('close', () => stream.end(0, 'venue-closed'));
-          sock.on('error', () => stream.end(1, 'venue-error'));
-          sock.resume();
+          if (pairClosed || socket.destroyed) { stream.end(0, 'venue-closed-early'); return; }
+          upstreamCleanup = () => stream.end(0, 'venue-closed');
+          stream.onData(chunk => { if (!socket.destroyed) socket.write(chunk); });
+          stream.onClose(() => pair.close());
+          socket.on('data', chunk => { try { stream.write(chunk); } catch { pair.close(); } });
+          stream.write(Buffer.from(upgradeLine, 'utf8'));
+          if (head?.length) stream.write(head);
         } else if (pipePath) {
           const { socket: gwSock, initialData } = await openPipeStream(pipePath, {
             service: hostService,
             role: hostRole,
             ...(hostMachineId ? { machineId: hostMachineId } : {}),
           });
-          gwSock.on('error', () => { if (!sock.destroyed) sock.destroy(); });
-          gwSock.on('close', () => { if (!sock.destroyed) sock.end(); });
-          sock.on('error', () => { if (!gwSock.destroyed) gwSock.destroy(); });
-          sock.on('close', () => { if (!gwSock.destroyed) gwSock.end(); });
-          if (initialData?.length && !sock.destroyed) sock.write(initialData);
-          sock.pipe(gwSock);
-          gwSock.pipe(sock);
-          sock.resume();
+          if (pairClosed || socket.destroyed) { gwSock.destroy(); return; }
+          upstreamCleanup = () => { if (!gwSock.destroyed) gwSock.destroy(); };
+          gwSock.on('error', () => pair.close());
+          gwSock.on('close', () => pair.close());
+          gwSock.write(Buffer.from(upgradeLine, 'utf8'));
+          if (head?.length) gwSock.write(head);
+          if (initialData?.length && !socket.destroyed) socket.write(initialData);
+          socket.pipe(gwSock);
+          gwSock.pipe(socket);
         } else {
           throw new Error('Venue runtime has neither Gateway connector nor local connector pipePath');
         }
       })()).catch(err => {
         log({ event: 'venue-relay-error', venueId, error: err.message });
-        if (!sock.destroyed) sock.destroy();
+        if (!socket.destroyed) { try { socket.write('HTTP/1.1 502 Bad Gateway\r\n\r\n'); } catch {} }
+        pair.close();
       });
+    });
+
+    const closeRelay = () => new Promise(resolveClose => {
+      for (const p of [...relayPairs]) p.close();
+      relayServer.close(() => resolveClose());
     });
 
     await new Promise((resolveListen, rejectListen) => {
@@ -278,17 +337,20 @@ export async function startVenueRuntime({
         resolveListen();
       });
     });
+    relayPort = relayServer.address().port;
 
-    const localUrl = `ws://127.0.0.1:${relayServer.address().port}`;
+    const localUrl = `ws://127.0.0.1:${relayPort}/${relaySecret}`;
     let transport = null;
     let ahp = null;
     let subscription = null;
 
     try {
       transport = await WebSocketTransport.connect(localUrl);
+      if (!isCurrent()) throw new Error('Attachment superseded or detached during connect');
       ahp = new AhpClient(transport);
       ahp.connect();
       await ahp.initialize({ clientId, protocolVersions: ['1.0.0'] });
+      if (!isCurrent()) throw new Error('Attachment superseded or detached during initialize');
 
       let sessionUri = requestedSessionUri;
       const sessionsRes = await ahp.request('listSessions', { channel: 'ahp-root://' });
@@ -298,6 +360,28 @@ export async function startVenueRuntime({
 
       const subOut = await ahp.subscribe(sessionUri);
       subscription = subOut.subscription;
+      if (!isCurrent()) throw new Error('Attachment superseded or detached during subscribe');
+
+      const attRecord = {
+        ahp,
+        transport,
+        subscription,
+        closeRelay,
+        sessionUri,
+        clientId,
+        prefix: effectivePrefix,
+        tools: activeTools.map(t => t.name),
+        hostService,
+        hostRole,
+        hostMachineId,
+        leaseId,
+        expiresAtMs,
+        expiryTimer: null,
+        disconnected: false,
+        explicitlyDetached: false,
+        admitting: true,
+        inFlightExecutions: new Set(),
+      };
 
       async function handleExecutionRequest(execReq) {
         const callId = execReq.toolCall?.toolCallId;
@@ -307,24 +391,32 @@ export async function startVenueRuntime({
         if (!mapped) return;
 
         const cacheKey = `${sessionId}:${leaseId || ''}:${callId}`;
-        const existingCall = toolCallCache.get(cacheKey);
-        if (existingCall) {
-          // Replay completed result (or await in-flight completion) across reconnects without repeating side effects.
-          const replayResult = existingCall.result || (await existingCall.promise);
-          if (replayResult) {
-            try {
-              ahp.dispatch(execReq.chat, {
-                type: 'chat/toolCallComplete',
-                turnId: execReq.turnId,
-                toolCallId: callId,
-                result: replayResult,
-              });
-            } catch {}
-          }
+        if (completedToolCalls.has(cacheKey)) {
+          try {
+            ahp.dispatch(execReq.chat, {
+              type: 'chat/toolCallComplete',
+              turnId: execReq.turnId,
+              toolCallId: callId,
+              result: completedToolCalls.get(cacheKey),
+            });
+          } catch {}
+          return;
+        }
+        if (inFlightToolCalls.has(cacheKey)) {
+          const replayResult = await inFlightToolCalls.get(cacheKey);
+          try {
+            ahp.dispatch(execReq.chat, {
+              type: 'chat/toolCallComplete',
+              turnId: execReq.turnId,
+              toolCallId: callId,
+              result: replayResult,
+            });
+          } catch {}
           return;
         }
 
-        // Enforce attachment lease deadline at tool admission before running any workspace command.
+        // Refuse new tool admissions if detaching/superseded or lease expired.
+        if (!attRecord.admitting || !isCurrent()) return;
         if (expiresAtMs !== null && Date.now() >= expiresAtMs) {
           ahp.dispatch(execReq.chat, {
             type: 'chat/toolCallComplete',
@@ -354,9 +446,9 @@ export async function startVenueRuntime({
           }
         }
 
-        const entry = { promise: null, result: null };
-        entry.promise = (async () => {
+        const execPromise = (async () => {
           log({ event: 'venue-tool-executing', venueId, toolName, nativeName: mapped.nativeName, venueModelRequests });
+          let finalResult;
           try {
             const execRes = await venueSession.rpc.tools.execute({
               name: mapped.nativeName,
@@ -367,25 +459,33 @@ export async function startVenueRuntime({
               ? execRes.textResultForLlm
               : JSON.stringify(execRes);
             const isSuccess = execRes?.resultType !== 'failure' && execRes?.resultType !== 'rejected';
-            entry.result = {
+            finalResult = {
               success: isSuccess,
               pastTenseMessage: `Executed ${toolName} on venue ${effectivePrefix} (${hostname()})`,
               content: [{ type: 'text', text }],
             };
             log({ event: 'venue-tool-completed', venueId, toolName, success: isSuccess, venueModelRequests });
           } catch (err) {
-            entry.result = {
+            finalResult = {
               success: false,
               pastTenseMessage: `Failed ${toolName} on venue ${effectivePrefix}`,
               error: { message: err.message },
             };
             log({ event: 'venue-tool-error', venueId, toolName, error: err.message });
           }
-          return entry.result;
+          recordCompletedToolCall(cacheKey, finalResult);
+          return finalResult;
         })();
-        cacheToolCall(cacheKey, entry);
 
-        const finalResult = await entry.promise;
+        inFlightToolCalls.set(cacheKey, execPromise);
+        attRecord.inFlightExecutions.add(execPromise);
+        let finalResult;
+        try {
+          finalResult = await execPromise;
+        } finally {
+          inFlightToolCalls.delete(cacheKey);
+          attRecord.inFlightExecutions.delete(execPromise);
+        }
         try {
           ahp.dispatch(execReq.chat, {
             type: 'chat/toolCallComplete',
@@ -398,25 +498,6 @@ export async function startVenueRuntime({
 
       let confirmResolve;
       const confirmedPromise = new Promise(r => { confirmResolve = r; });
-
-      const attRecord = {
-        ahp,
-        transport,
-        subscription,
-        relayServer,
-        sessionUri,
-        clientId,
-        prefix: effectivePrefix,
-        tools: activeTools.map(t => t.name),
-        hostService,
-        hostRole,
-        hostMachineId,
-        leaseId,
-        expiresAtMs,
-        expiryTimer: null,
-        disconnected: false,
-        explicitlyDetached: false,
-      };
 
       // Start consumer loop BEFORE dispatching activeClientSet so we catch confirmation immediately,
       // and handle unexpected disconnects by attempting bounded reconnect within the live lease.
@@ -435,7 +516,7 @@ export async function startVenueRuntime({
         } catch (loopErr) {
           log({ event: 'venue-subscription-ended', venueId, sessionId, error: loopErr.message });
         } finally {
-          if (!attRecord.explicitlyDetached && activeAttachments.get(sessionId) === attRecord) {
+          if (!attRecord.explicitlyDetached && isCurrent() && activeAttachments.get(sessionId) === attRecord) {
             attRecord.disconnected = true;
             if (expiresAtMs === null || Date.now() < expiresAtMs) {
               log({ event: 'venue-reconnecting', venueId, sessionId });
@@ -444,13 +525,13 @@ export async function startVenueRuntime({
                 if (activeAttachments.get(sessionId) === attRecord) {
                   activeAttachments.delete(sessionId);
                   if (attRecord.expiryTimer) clearTimeout(attRecord.expiryTimer);
-                  try { relayServer.close(); } catch {}
+                  closeRelay().catch(() => {});
                 }
               });
             } else {
               activeAttachments.delete(sessionId);
               if (attRecord.expiryTimer) clearTimeout(attRecord.expiryTimer);
-              try { relayServer.close(); } catch {}
+              closeRelay().catch(() => {});
             }
           }
         }
@@ -462,6 +543,7 @@ export async function startVenueRuntime({
         }
       }
 
+      if (!isCurrent()) throw new Error('Attachment superseded or detached before publishing tools');
       ahp.dispatch(sessionUri, {
         type: 'session/activeClientSet',
         activeClient: {
@@ -475,8 +557,8 @@ export async function startVenueRuntime({
         confirmedPromise,
         new Promise(r => setTimeout(() => r(false), 8000)),
       ]);
-      if (!confirmed) {
-        throw new Error(`AHP Host did not confirm session/activeClientSet for venue "${venueId}" within 8s`);
+      if (!confirmed || !isCurrent()) {
+        throw new Error(!isCurrent() ? 'Attachment revoked before confirmation' : `AHP Host did not confirm session/activeClientSet for venue "${venueId}" within 8s`);
       }
 
       if (expiresAtMs !== null) {
@@ -501,7 +583,7 @@ export async function startVenueRuntime({
       try { await subscription?.close?.(); } catch {}
       try { await ahp?.close?.(); } catch {}
       try { await transport?.close?.(); } catch {}
-      try { await new Promise(r => relayServer.close(() => r())); } catch {}
+      try { await closeRelay(); } catch {}
       throw err;
     }
   }

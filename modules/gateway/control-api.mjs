@@ -1164,6 +1164,7 @@ export function createControlPlane({
             if (replayInLock) return replayInLock;
 
             let targetSession = null;
+            let resolvedHost = null;
             if (targetSessionId) {
               targetSession = store.getSession(targetSessionId);
               if (!targetSession) throw new StateStoreError('not-found', `Target session not found: ${targetSessionId}`);
@@ -1172,6 +1173,17 @@ export function createControlPlane({
               }
               assertMachineAuthorized(targetSession.machineId, actor, admin);
               assertOwnedOrAdmin(targetSession, actor, admin, `session "${targetSessionId}"`);
+              if (typeof targetSession.metadata?.hostId === 'string' && targetSession.metadata.hostId.trim()) {
+                resolvedHost = store.getHost(targetSession.metadata.hostId.trim());
+                if (!resolvedHost) {
+                  throw new StateStoreError('not-found', `Session "${targetSessionId}" references unknown host "${targetSession.metadata.hostId}"`);
+                }
+                if (resolvedHost.machineId !== targetSession.machineId) {
+                  throw new StateStoreError('conflict', `Session "${targetSessionId}" host binding does not match machine "${targetSession.machineId}"`);
+                }
+                assertMachineAuthorized(resolvedHost.machineId, actor, admin);
+                assertOwnedOrAdmin(resolvedHost, actor, admin, `host "${resolvedHost.hostId}"`);
+              }
             }
 
             let requestedPrefix = explicitPrefix
@@ -1282,6 +1294,15 @@ export function createControlPlane({
             }
 
             const existingVenue = store.getVenue(venueId);
+            if (existingVenue) {
+              assertOwnedOrAdmin(existingVenue, actor, admin, `venue "${venueId}"`);
+              if (existingVenue.machineId !== source.machineId || existingVenue.sourceId !== source.sourceId) {
+                throw new StateStoreError(
+                  'conflict',
+                  `Allocator returned existing venueId "${venueId}" belonging to another source or machine`,
+                );
+              }
+            }
             const venue = existingVenue
               ? existingVenue
               : store.upsertVenue({
@@ -1326,7 +1347,6 @@ export function createControlPlane({
                 const venueRole = typeof venue.metadata?.role === 'string' ? venue.metadata.role : 'provider';
                 const liveVenueProv = listLiveProviders({ service: venueSvc, role: venueRole, machineId: venue.machineId })[0];
                 if (!liveVenueProv) return reserved;
-                const hostRec = targetSession.metadata?.hostId ? store.getHost(targetSession.metadata.hostId) : null;
                 const ack = await requestProviderJsonRpc({
                   service: venueSvc,
                   role: venueRole,
@@ -1339,10 +1359,10 @@ export function createControlPlane({
                     prefix: reserved.prefix,
                     leaseId: reserved.leaseId,
                     expiresAt: reserved.leaseExpiresAt,
-                    hostId: hostRec?.hostId || targetSession.metadata?.hostId || null,
-                    hostService: hostRec?.service || targetSession.metadata?.hostService || null,
-                    hostRole: hostRec?.role || targetSession.metadata?.hostRole || 'provider',
-                    hostMachineId: hostRec?.machineId || targetSession.machineId || null,
+                    hostId: resolvedHost?.hostId || null,
+                    hostService: resolvedHost?.service || null,
+                    hostRole: resolvedHost?.role || 'provider',
+                    hostMachineId: resolvedHost?.machineId || targetSession.machineId || null,
                     sessionUri: targetSession.metadata?.sessionUri || `ahp-session:/${reserved.sessionId}`,
                   },
                   timeoutMs: 15_000,
@@ -1417,11 +1437,34 @@ export function createControlPlane({
             if (venue) assertMachineAuthorized(venue.machineId, actor, admin);
             assertOwnedOrAdmin(venue, actor, admin, `venue "${params.venueId}"`);
 
+            // Authorize the target Host routing BEFORE reserving or dispatching venue.attach so callers
+            // cannot route an owned Venue to another principal's Host via hostId or session metadata.
+            const sessionHostId = typeof session?.metadata?.hostId === 'string' && session.metadata.hostId.trim()
+              ? session.metadata.hostId.trim()
+              : null;
+            const requestedHostId = typeof params.hostId === 'string' && params.hostId.trim() ? params.hostId.trim() : null;
+            if (sessionHostId && requestedHostId && requestedHostId !== sessionHostId) {
+              throw new StateStoreError('conflict', `Session "${params.sessionId}" is bound to host "${sessionHostId}", not "${requestedHostId}"`);
+            }
+            const effectiveHostId = requestedHostId || sessionHostId;
+            let hostRec = null;
+            if (effectiveHostId) {
+              hostRec = store.getHost(effectiveHostId);
+              if (!hostRec) {
+                throw new StateStoreError('not-found', `AHP Host not found: ${effectiveHostId}`);
+              }
+              if (session && hostRec.machineId !== session.machineId) {
+                throw new StateStoreError('conflict', `Host "${effectiveHostId}" belongs to machine "${hostRec.machineId}", not session machine "${session.machineId}"`);
+              }
+              assertMachineAuthorized(hostRec.machineId, actor, admin);
+              assertOwnedOrAdmin(hostRec, actor, admin, `host "${effectiveHostId}"`);
+            }
+
             // Never trust caller-supplied runtimeConfirmed: reserve as `pending` first, then confirm ONLY after provider ack!
             const reserved = store.attachVenue({
               sessionId: params.sessionId,
               venueId: params.venueId,
-              hostId: params.hostId ?? null,
+              hostId: effectiveHostId ?? null,
               prefix: params.prefix ?? null,
               idempotencyKey: params.idempotencyKey ?? null,
               ttlSec: params.ttlSec,
@@ -1440,9 +1483,6 @@ export function createControlPlane({
               // No live provider yet — honestly stays `pending` (assigned) until runtime confirmation!
               return reserved;
             }
-            const hostRec = (params.hostId || session?.metadata?.hostId)
-              ? store.getHost(params.hostId || session.metadata.hostId)
-              : null;
             const ack = await requestProviderJsonRpc({
               service: venueSvc,
               role: venueRole,
@@ -1455,9 +1495,9 @@ export function createControlPlane({
                 prefix: reserved.prefix,
                 leaseId: reserved.leaseId,
                 expiresAt: reserved.leaseExpiresAt,
-                hostId: hostRec?.hostId || params.hostId || session?.metadata?.hostId || null,
-                hostService: hostRec?.service || session?.metadata?.hostService || null,
-                hostRole: hostRec?.role || session?.metadata?.hostRole || 'provider',
+                hostId: hostRec?.hostId || null,
+                hostService: hostRec?.service || null,
+                hostRole: hostRec?.role || 'provider',
                 hostMachineId: hostRec?.machineId || session?.machineId || null,
                 sessionUri: session?.metadata?.sessionUri || `ahp-session:/${reserved.sessionId}`,
               },
