@@ -5,6 +5,9 @@ import { createServer as createHttpServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { generateApertureCodename, isApertureCodename } from '../modules/ahp/codenames.mjs';
+import { dispatchAhpContinuationTurn, schedulePostIdleContinuation } from '../modules/ahp/host-runtime.mjs';
+import { buildEnrichedVenuePath } from '../modules/ahp/venue-runtime.mjs';
 import { buildCleanGitEnv, createWorktreeAllocator, registerWorktreeAllocatorOnGateway, resolveGitExecutable } from '../modules/ahp/worktree-allocator.mjs';
 import { createStaticTokenVerifier } from '../modules/gateway/auth.mjs';
 import { resolveCopilotExecutable } from '../modules/gateway/cli.mjs';
@@ -848,8 +851,289 @@ test('venues.provision guards: clean Git env, scoped idempotency, routing names,
       fileExists: p => p === fakeGitBin,
     });
     assert.equal(resolvedGit, fakeGitBin);
+
+    // buildEnrichedVenuePath restores standard Git/gh/node tool dirs into sanitized Venue PATH while keeping existing dirs first
+    const gitCmdDir = join(tmp, 'progfiles', 'Git', 'cmd');
+    const ghDir = join(tmp, 'progfiles', 'GitHub CLI');
+    const enrichedWin = buildEnrichedVenuePath({
+      env: { PATH: 'C:\\CustomBin', ProgramFiles: join(tmp, 'progfiles'), LOCALAPPDATA: join(tmp, 'localapp') },
+      platform: 'win32',
+      homeDir: tmp,
+      execPath: join(tmp, 'node', 'node.exe'),
+      fileExists: p => p === gitCmdDir || p === ghDir,
+    });
+    const partsWin = enrichedWin.split(';');
+    assert.equal(partsWin[0], 'C:\\CustomBin');
+    assert.ok(partsWin.includes(gitCmdDir));
+    assert.ok(partsWin.includes(ghDir));
+
+    // Aperture codenames follow <adj>-<noun>-<4digits> and appear on provisioned worktrees
+    const cn = generateApertureCodename();
+    assert.equal(isApertureCodename(cn), true);
+    assert.equal(isApertureCodename(p1.codename), true);
+    assert.ok(p1.venueId.includes(p1.codename));
+    assert.ok(p1.worktreeAssetId.includes(p1.codename));
   } finally {
     await allocator.disposeAll();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('AHP continuation coalescing and loopback chat/turnStarted dispatch', async () => {
+  // 1. Coalesced post-idle AHP continuation turn dispatches ONE chat/turnStarted after session.idle
+  const listeners = new Map();
+  const fakeSess = {
+    on(ev, fn) { listeners.set(ev, fn); return () => listeners.delete(ev); },
+  };
+  const dispatchedPrompts = [];
+  schedulePostIdleContinuation({
+    session: fakeSess,
+    sessionId: 'sess-cont-1',
+    prompt: '[Aperture Host] Venue alpha attached.',
+    dispatchTurn: async text => { dispatchedPrompts.push(text); },
+  });
+  schedulePostIdleContinuation({
+    session: fakeSess,
+    sessionId: 'sess-cont-1',
+    prompt: '[Aperture Host] Venue beta attached.',
+    dispatchTurn: async text => { dispatchedPrompts.push(text); },
+  });
+  listeners.get('session.idle')();
+  await new Promise(r => setTimeout(r, 260));
+  assert.equal(dispatchedPrompts.length, 1);
+  assert.match(dispatchedPrompts[0], /Venue alpha attached/u);
+  assert.match(dispatchedPrompts[0], /Venue beta attached/u);
+
+  // 2. Verify dispatchAhpContinuationTurn sends chat/turnStarted with aperture.hostContinuation metadata
+  const ahpDispatched = [];
+  class FakeTransport {
+    static async connect(url) { return new FakeTransport(url); }
+    constructor(url) { this.url = url; }
+    async close() {}
+  }
+  class FakeAhpClient {
+    constructor() { this.pendingEvents = []; this.waiter = null; }
+    connect() {}
+    async initialize() {}
+    async subscribe(uri) {
+      if (uri.startsWith('ahp-session:')) {
+        return { result: { snapshot: { state: { defaultChat: 'ahp-chat:/sess-cont-1/default' } } }, subscription: { async close() {} } };
+      }
+      const self = this;
+      return {
+        result: { snapshot: { state: {} } },
+        subscription: {
+          async *[Symbol.asyncIterator]() {
+            if (self.pendingEvents.length === 0) {
+              await new Promise(r => { self.waiter = r; });
+            }
+            while (self.pendingEvents.length > 0) yield self.pendingEvents.shift();
+          },
+          async close() { if (self.waiter) self.waiter(); },
+        },
+      };
+    }
+    dispatch(channel, action) {
+      ahpDispatched.push({ channel, action });
+      this.pendingEvents.push({ type: 'action', params: { action } });
+      if (this.waiter) { const w = this.waiter; this.waiter = null; w(); }
+    }
+    async close() {}
+  }
+  const contRes = await dispatchAhpContinuationTurn({
+    hostUrl: 'ws://127.0.0.1:9999',
+    sessionId: 'sess-cont-1',
+    prompt: '[Aperture Host] Continue now',
+    AhpClient: FakeAhpClient,
+    WebSocketTransport: FakeTransport,
+  });
+  assert.equal(contRes.ok, true);
+  assert.equal(ahpDispatched.length, 1);
+  assert.equal(ahpDispatched[0].channel, 'ahp-chat:/sess-cont-1/default');
+  assert.equal(ahpDispatched[0].action.type, 'chat/turnStarted');
+  assert.equal(ahpDispatched[0].action._meta['aperture.hostContinuation'], true);
+});
+
+test('Session lifecycle (stop/resume/close with claim gate), fuzzy venueSources.list, and allocator restart continuity', async () => {
+  // Full Gateway integration: fuzzy venueSources.list, Stop -> Resume -> Close claim gate, and Allocator restart continuity
+  const tmp = makeTempDir('ap-ctrl-lifecycle-');
+  const repoAnchor = join(tmp, 'repo-demo');
+  const worktreesRoot = join(tmp, 'worktrees');
+  mkdirSync(repoAnchor, { recursive: true });
+  mkdirSync(worktreesRoot, { recursive: true });
+
+  const { hub, wsUrl } = await startFixtureHub(tmp);
+  const hostConn = createGatewayConnector({ machineId: 'host-lc', endpoints: [wsUrl], auth: { scheme: 'bearer', token: 'tok-op' } });
+  const allocConn1 = createGatewayConnector({ machineId: 'alloc-lc', endpoints: [wsUrl], auth: { scheme: 'bearer', token: 'tok-op' } });
+  let allocConn2 = null;
+  let alloc1 = null;
+  let alloc2 = null;
+  const hostEvents = [];
+
+  try {
+    await Promise.all([hostConn.start(), allocConn1.start()]);
+    await hostConn.registerProvider({
+      service: 'ahp-host',
+      role: 'provider',
+      generation: 1,
+      capabilities: ['ahp/1.0'],
+      onStream: makeJsonRpcProviderHandler(req => {
+        hostEvents.push(req.op);
+        if (req.op === 'ping') return { ok: true };
+        if (req.op === 'session.create') return { ok: true, sessionId: req.sessionId || 'sess-lc-1', sessionUri: `ahp-session:/${req.sessionId || 'sess-lc-1'}` };
+        if (req.op === 'session.suspend') return { ok: true, sessionId: req.sessionId, suspended: true, resumable: true };
+        if (req.op === 'session.resume') return { ok: true, sessionId: req.sessionId, sessionUri: `ahp-session:/${req.sessionId}`, resumed: true };
+        if (req.op === 'session.close') return { ok: true, sessionId: req.sessionId, closed: true };
+        return { ok: false, message: `Unsupported: ${req.op}` };
+      }),
+    });
+
+    const ctrl = createGatewayControlClient({ connector: hostConn });
+    await ctrl.call('hosts.upsert', { hostId: 'host-lc-1', machineId: 'host-lc', service: 'ahp-host', harnessMode: 'checkout-free' });
+
+    const fakeGit = async args => {
+      const dst = args[args.length - 2];
+      if (args.includes('add') && dst) mkdirSync(dst, { recursive: true });
+      return { status: 0, stdout: '', stderr: '' };
+    };
+    const makeFakeVenue = async ({ venueId, prefix, workspace }) => ({
+      tools: [`${prefix}_view`, `${prefix}_powershell`],
+      async status() { return { ok: true, venueId, prefix, workspace, tools: [`${prefix}_view`, `${prefix}_powershell`], venueModelRequests: 0 }; },
+      async attach(req) { return { sessionUri: req.sessionUri }; },
+      async reconcileAttachment(req) { return { ok: true, connected: true, sessionUri: req.sessionUri }; },
+      async detach() {},
+      async dispose() {},
+    });
+
+    alloc1 = createWorktreeAllocator({
+      machineId: 'alloc-lc',
+      worktreesRoot,
+      sources: [{ sourceId: 'demo-repo', repo: 'org/demo-repo', path: repoAnchor, kind: 'worktree-root', defaultPrefix: 'demo_repo' }],
+      gitRunner: fakeGit,
+      launchVenue: makeFakeVenue,
+    });
+    await registerWorktreeAllocatorOnGateway({ connector: allocConn1, allocator: alloc1, controlClient: ctrl, generation: 1 });
+
+    // Fuzzy venueSources.list matches short repo slug and case-insensitive owner/repo
+    const bySlug = await ctrl.call('venueSources.list', { repo: 'demo-repo' });
+    assert.equal(bySlug.length, 1);
+    assert.equal(bySlug[0].sourceId, 'demo-repo');
+    const byUpper = await ctrl.call('venueSources.list', { repo: 'ORG/DEMO-REPO' });
+    assert.equal(byUpper.length, 1);
+
+    // Instantiate session -> gets Aperture codename automatically
+    const inst = await ctrl.call('sessions.instantiate', { hostId: 'host-lc-1', sessionId: 'sess-lc-1', title: 'Lifecycle Test' });
+    assert.equal(isApertureCodename(inst.session.metadata.codename), true);
+
+    // Provision worktree Venue with custom prefix -> creates claim and attaches
+    const prov = await ctrl.call('venues.provision', { repo: 'demo-repo', sessionId: 'sess-lc-1', prefix: 'custom_demo' });
+    assert.equal(isApertureCodename(prov.venue.metadata.codename), true);
+    assert.equal(prov.attachment.status, 'attached');
+    assert.equal(prov.attachment.prefix, 'custom_demo');
+    assert.equal(prov.claim.status, 'active');
+
+    // Simulate Allocator restart (version update) -> new instance has empty managedVenues, reconciles automatically!
+    await alloc1.disposeAll();
+    await allocConn1.close();
+    alloc1 = null;
+
+    allocConn2 = createGatewayConnector({ machineId: 'alloc-lc', endpoints: [wsUrl], auth: { scheme: 'bearer', token: 'tok-op' } });
+    await allocConn2.start();
+    alloc2 = createWorktreeAllocator({
+      machineId: 'alloc-lc',
+      worktreesRoot,
+      sources: [{ sourceId: 'demo-repo', repo: 'org/demo-repo', path: repoAnchor, kind: 'worktree-root', defaultPrefix: 'demo_repo' }],
+      gitRunner: fakeGit,
+      launchVenue: makeFakeVenue,
+    });
+    await registerWorktreeAllocatorOnGateway({ connector: allocConn2, allocator: alloc2, controlClient: ctrl, generation: 2 });
+
+    // Startup reconciliation restores the on-disk worktree Venue automatically across restarts
+    const recSummary = await alloc2.reconcileActiveAttachments({ controlClient: ctrl });
+    assert.equal(recSummary.attempted, 1);
+    assert.equal(recSummary.connected, 1);
+    assert.equal(alloc2.managedVenues.has(prov.venue.venueId), true);
+
+    // Reject on-demand rehydration of uncontained paths AND worktree-root canonical repo anchors!
+    const escapedRes = await alloc2.handleVenueRpc({ op: 'status', venueId: 'venue-evil', workspace: tmp, prefix: 'evil_wt' });
+    assert.equal(escapedRes.ok, false);
+    const anchorRes = await alloc2.handleVenueRpc({ op: 'status', venueId: 'venue-anchor', sourceId: 'demo-repo', workspace: repoAnchor, prefix: 'demo_repo' });
+    assert.equal(anchorRes.ok, false);
+
+    // Stop (Suspend): detaches live Venues, preserves claims, transitions session to suspended
+    const stopped = await ctrl.call('sessions.stop', { sessionId: 'sess-lc-1', reason: 'pause-for-lunch' });
+    assert.equal(stopped.session.status, 'suspended');
+    assert.equal(stopped.resumable, true);
+    assert.deepEqual(stopped.detachedVenueIds, [prov.venue.venueId]);
+    assert.equal(stopped.preservedClaims.length, 1);
+
+    // Resume: restores Host session and automatically reattaches saved Venues preserving custom prefix!
+    const resumed = await ctrl.call('sessions.resume', { sessionId: 'sess-lc-1', reattachVenues: true });
+    assert.equal(resumed.session.status, 'active');
+    assert.equal(resumed.attachments.length, 1);
+    assert.equal(resumed.attachments[0].status, 'attached');
+    assert.equal(resumed.attachments[0].prefix, 'custom_demo');
+    assert.ok(hostEvents.includes('session.suspend'));
+    assert.ok(hostEvents.includes('session.resume'));
+
+    // Dirty claim blocks sessions.close (requires-settlement) and non-boolean force ("false") is rejected!
+    await ctrl.call('claims.upsert', {
+      claimId: prov.claim.claimId,
+      sessionId: 'sess-lc-1',
+      resourceKind: 'worktree',
+      resourceId: prov.worktree.assetId,
+      machineId: 'alloc-lc',
+      dirtyState: 'dirty',
+    });
+    await assert.rejects(
+      () => ctrl.call('sessions.close', { sessionId: 'sess-lc-1', force: 'false', reason: 'nope' }),
+      err => err.code === 'invalid-input',
+    );
+    await assert.rejects(
+      () => ctrl.call('sessions.close', { sessionId: 'sess-lc-1' }),
+      err => err.code === 'requires-settlement',
+    );
+
+    // Once claim is clean, sessions.close detaches Venues, releases clean claims, and closes terminally!
+    await ctrl.call('claims.upsert', {
+      claimId: prov.claim.claimId,
+      sessionId: 'sess-lc-1',
+      resourceKind: 'worktree',
+      resourceId: prov.worktree.assetId,
+      machineId: 'alloc-lc',
+      dirtyState: 'clean',
+    });
+    const closed = await ctrl.call('sessions.close', { sessionId: 'sess-lc-1', reason: 'done' });
+    assert.equal(closed.session.status, 'closed');
+    assert.equal(closed.releasedClaims.length, 1);
+    assert.equal(closed.releasedClaims[0].status, 'released');
+
+    // Closed sessions cannot be resumed
+    await assert.rejects(
+      () => ctrl.call('sessions.resume', { sessionId: 'sess-lc-1' }),
+      err => err.code === 'conflict',
+    );
+
+    // Web UI includes 1-click Copy IDs, Debug JSON, Stop/Resume/Close controls, F5 draft cache, and adaptive health refresh
+    const uiHtml = renderObservatoryHtml({ title: 'Lifecycle UI', namespace: 'demo' });
+    assert.match(uiHtml, /btn-copy-debug/u);
+    assert.match(uiHtml, /chat-id-strip/u);
+    assert.match(uiHtml, /btn-stop-session/u);
+    assert.match(uiHtml, /btn-resume-session/u);
+    assert.match(uiHtml, /btn-close-session/u);
+    assert.match(uiHtml, /aperture\.ui\./u);
+    assert.match(uiHtml, /scheduleAdaptiveRefresh/u);
+
+    ctrl.close();
+  } finally {
+    if (alloc1) await alloc1.disposeAll();
+    if (alloc2) await alloc2.disposeAll();
+    await Promise.all([
+      hostConn.close().catch(() => {}),
+      allocConn1.close().catch(() => {}),
+      allocConn2 ? allocConn2.close().catch(() => {}) : Promise.resolve(),
+    ]);
+    await hub.close().catch(() => {});
     rmSync(tmp, { recursive: true, force: true });
   }
 });

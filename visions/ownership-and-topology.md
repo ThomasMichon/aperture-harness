@@ -29,6 +29,21 @@ When an agent session allocates a Git worktree (via `venues.provision` or an exp
 3. **Explicit Custody Transfer (`claims.transfer`):**
    - During handoff or operator intervention, ownership of a dirty worktree, container, or open PR can be transferred atomically to another session with an audit trail—never silently orphaned.
 
+### Session Lifecycle: Active, Stopped (Suspended), Resumed, and Closed
+
+Because sessions hold both durable transcripts (on the AHP Host) and durable resource ownership claims (in `gateway-state`), Aperture separates **pausing execution** from **ending a session**:
+
+| Action | Gateway RPC | Resulting State | Live Venues | Transcripts & Claims | Resumable? |
+|---|---|---|---|---|---|
+| **Stop / Suspend** | `sessions.stop` | `suspended` | Gracefully detached (releasing active runtime adapters; previously attached Venue IDs saved for one-click restore) | **Preserved** on Host `/state` and in `gateway-state` | **Yes** — via `sessions.resume` |
+| **Resume** | `sessions.resume` | `active` | Automatically reattached from saved Venue list (or explicit `venueIds`) | Restored live on Host + Venue projections | Already live |
+| **Close / Finalize** | `sessions.close` | `closed` (terminal) | Detached cleanly | **Gated on settled claims:** refuses if any claim is `dirty`/`ahead`/`requires-settlement` unless explicitly forced with a reason; releases clean claims | **No** — archived read-only |
+
+- **When is a session "over"?** A session is over **only** when explicitly closed (`sessions.close`) with all ownership claims settled (or transferred via `claims.transfer`). Stopping a running agent (`sessions.stop`) suspends it safely without destroying work or losing resume capability.
+- **Friendly Aperture Codenames & 1-Click ID Copy:** Newly instantiated sessions and provisioned worktrees receive public-safe Aperture-themed codenames (`<adjective>-<noun>-<4-digits>`, such as `cobalt-portal-7804`) alongside exact IDs, with 1-click Copy pills across the Workbench and Topology views.
+- **Stateless Client UX & View-Never-Mutates:** Clicking or viewing any session, tab, or Topology node must **never** mutate server state (for example, viewing a `suspended` or `closed` session never silently resumes or reattaches it). Client UI state—selected view/session and unsent live-edited prompt drafts—is cached locally across `F5` refreshes (strictly excluding auth tokens).
+- **Continuity Across Version Updates:** When Switchframe upgrades or restarts the Gateway, AHP Host, or Worktree Allocator, active sessions are automatically rehydrated from durable Host `/state` and active Venue attachments are automatically reconciled back to `connected` without operator intervention.
+
 ### Central Graph Entities & Edges
 
 - **Nodes:**

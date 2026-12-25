@@ -2,10 +2,65 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer as createHttpServer } from 'node:http';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { hostname, tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { homedir, hostname, tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { openPipeStream } from '../gateway/ssh-bridge.mjs';
+
+/**
+ * Restores standard developer CLI directories (`git`, `gh`, `node`, user `.local/bin`) onto `PATH`
+ * when a Venue runtime is launched under a sanitized environment (for example Switchframe's
+ * `suite-cmd` launcher), preserving any existing `PATH` entries first so explicit overrides win.
+ */
+export function buildEnrichedVenuePath({
+  env = process.env,
+  platform = process.platform,
+  homeDir = homedir(),
+  execPath = process.execPath,
+  fileExists = existsSync,
+} = {}) {
+  const sep = platform === 'win32' ? ';' : ':';
+  const rawPath = String(env.PATH || env.Path || '');
+  const existing = rawPath
+    .split(sep)
+    .map(p => p.trim().replace(/^"|"$/gu, ''))
+    .filter(Boolean);
+
+  const candidates = [];
+  if (execPath) candidates.push(dirname(execPath));
+  if (platform === 'win32') {
+    const progFiles = env.ProgramFiles || env.PROGRAMFILES || join(env.SystemDrive || 'C:', 'Program Files');
+    const progFiles86 = env['ProgramFiles(x86)'] || join(env.SystemDrive || 'C:', 'Program Files (x86)');
+    const localAppData = env.LOCALAPPDATA || join(homeDir, 'AppData', 'Local');
+    candidates.push(
+      join(progFiles, 'Git', 'cmd'),
+      join(progFiles, 'Git', 'bin'),
+      join(progFiles, 'Git', 'usr', 'bin'),
+      join(progFiles86, 'Git', 'cmd'),
+      join(localAppData, 'Programs', 'Git', 'cmd'),
+      join(progFiles, 'GitHub CLI'),
+      join(progFiles, 'nodejs'),
+      join(localAppData, 'Microsoft', 'WinGet', 'Links'),
+      join(homeDir, '.local', 'bin'),
+    );
+  } else {
+    candidates.push('/usr/local/bin', '/usr/bin', '/bin', '/opt/homebrew/bin', join(homeDir, '.local', 'bin'));
+  }
+
+  const seen = new Set();
+  const out = [];
+  const addDir = dir => {
+    const key = platform === 'win32' ? dir.toLowerCase() : dir;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(dir);
+  };
+  for (const dir of existing) addDir(dir);
+  for (const dir of candidates) {
+    if (dir && fileExists(dir)) addDir(dir);
+  }
+  return out.join(sep);
+}
 
 export function resolveEsmSpecifierInDir(baseDir, specifier) {
   const parts = specifier.split('/');
@@ -92,6 +147,14 @@ export async function startVenueRuntime({
   const stateDir = resolve(baseDir || join(tmpdir(), `aperture-venue-state-${venueId}-${process.pid}`));
   mkdirSync(workspace, { recursive: true });
   mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+
+  // Restore standard developer tool dirs (`git`, `gh`, `node`) onto PATH before spawning the Venue SDK
+  // so `*_powershell` / `*_bash` inherit them even when launched under Switchframe's sanitized `suite-cmd` PATH.
+  // Note: On Windows, `process.env` is case-insensitive (`PATH` and `Path` alias the same key), so assign without deleting.
+  const enrichedPath = buildEnrichedVenuePath({ env: process.env });
+  if (enrichedPath) {
+    process.env.PATH = enrichedPath;
+  }
 
   const { CopilotClient, RuntimeConnection, AhpClient, WebSocketTransport } = await loadAhpSdkPackages({ sdkDir });
 
@@ -763,12 +826,42 @@ export async function startVenueRuntime({
     }
   }
 
+  async function reconcileAttachment(req) {
+    const sessionId = String(req?.sessionId || '').trim();
+    if (!sessionId) throw new Error('reconcileAttachment requires sessionId');
+    try {
+      const res = await attach(req, { isReconnect: true });
+      return { ok: true, connected: true, ...res };
+    } catch (err) {
+      // During simultaneous Gateway/Host/Allocator version rollouts, register desired state
+      // immediately and retry with bounded exponential backoff so continuity heals automatically.
+      const leaseId = typeof req.leaseId === 'string' && req.leaseId.trim() ? req.leaseId.trim() : null;
+      const prevDesired = desiredAttachments.get(sessionId);
+      if (prevDesired) clearDesiredTimers(prevDesired);
+      const desiredRecord = {
+        req: { ...req },
+        leaseId,
+        health: 'reconnecting',
+        reconnectCount: prevDesired?.reconnectCount || 0,
+        consecutiveFailures: 0,
+        lastConnectedAt: prevDesired?.lastConnectedAt || null,
+        lastError: err.message,
+        retryTimer: null,
+        renewTimer: null,
+      };
+      desiredAttachments.set(sessionId, desiredRecord);
+      scheduleDesiredReconnect(sessionId, desiredRecord, err.message);
+      return { ok: false, reconnecting: true, error: err.message };
+    }
+  }
+
   return {
     venueId,
     prefix,
     workspace,
     tools: projectedTools.map(t => t.name),
     attach,
+    reconcileAttachment,
     detach,
     async status() {
       const connectivity = {};
