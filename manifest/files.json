@@ -1,7 +1,7 @@
 {
   "format": 1,
   "fileCount": 64,
-  "totalBytes": 1453918,
+  "totalBytes": 1455543,
   "files": {
     "modules/ahp/cli.mjs": "2b2608e4d537edb65959aec42f2ad6b472028eda2813f9853713c9e59c651efa",
     "modules/ahp/host-runtime.mjs": "6fa10e1c1380061ab841e9dcdf83e10cf3c52b31cc41bc628c1710438a6d59f0",
@@ -37,7 +37,7 @@
     "modules/gateway/admin-broker.mjs": "31794ba45b9125b1e586f0e65204f72a15964fe15903d30da072c88fe2f2d71d",
     "modules/gateway/auth.mjs": "e81839fdc92c2d450ccb3615eeda6412e2c97c5d9fb38dbfe6a305397803e14d",
     "modules/gateway/carriers.mjs": "ddd477ad00ae16be5a966bee5e31c47dee2d6d32d9875f8c002f57ab9b685407",
-    "modules/gateway/cli.mjs": "3bc709615c47cccc3b95da8aea2f9d226d88fbd7b422f587faff9756b248ec40",
+    "modules/gateway/cli.mjs": "375ccb20b046a784671466bc6df443cdd1a89c79ae6d16b30ac1ea61f44aba1d",
     "modules/gateway/connector.mjs": "df4230ebc4cfd90b43156ab3fc4d276b547aa802e1d8c8ecdae37e4233e3b935",
     "modules/gateway/control-api.mjs": "cc2fe97749301ad26dccb573193a2d74cf3705fa41379c4166d1893bda9a48f0",
     "modules/gateway/control-mcp.mjs": "44e91325fe0593e9ad81992a32d8d527762b7e60ceb7d16f4747b67985a0bdb5",

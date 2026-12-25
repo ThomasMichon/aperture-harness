@@ -1051,19 +1051,16 @@ export async function main(argv) {
       // Spawn asynchronously so the event loop stays free to serve relaySrv WebSocket upgrades,
       // and always close the relay in `finally` even if spawning fails (e.g. copilot not installed)!
       try {
-        // Resolve an explicit executable path from caller PATH before constructing the minimal child env!
-        const pathSep = process.platform === 'win32' ? ';' : ':';
-        const candidates = process.platform === 'win32' ? ['copilot.exe', 'copilot.cmd', 'copilot'] : ['copilot'];
-        let copilotExe = 'copilot';
-        for (const dir of String(process.env.PATH || process.env.Path || '').split(pathSep)) {
-          const clean = dir.trim().replace(/^"|"$/gu, '');
-          if (!clean) continue;
-          const hit = candidates.map(c => join(clean, c)).find(p => existsSync(p));
-          if (hit) { copilotExe = hit; break; }
-        }
+        const copilotExe = resolveCopilotExecutable({
+          explicitBin: typeof flags['copilot-bin'] === 'string' ? flags['copilot-bin'] : null,
+        });
         const extraDirs = copilotExe !== 'copilot' ? [dirname(copilotExe)] : [];
         const copilotEnv = buildAuthCmdCleanEnv(extraDirs);
-        for (const k of ['TERM', 'COLORTERM', 'NO_COLOR', 'LANG', 'LC_ALL']) {
+        for (const k of [
+          'TERM', 'COLORTERM', 'NO_COLOR', 'LANG', 'LC_ALL',
+          'WT_SESSION', 'WT_PROFILE_ID', 'COPILOT_HOME',
+          'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME',
+        ]) {
           if (typeof process.env[k] === 'string' && process.env[k]) copilotEnv[k] = process.env[k];
         }
         const isWinBatch = process.platform === 'win32' && /\.(?:cmd|bat)$/iu.test(copilotExe);
@@ -1107,6 +1104,60 @@ export async function main(argv) {
   }
 
   throw new Error('Commands: serve | connect | status | discover | state | api | observatory | mcp | ui | attach | proxy-ssh | ssh-config | admin-init | admin-grant | admin-revoke | keygen-admin | sign-admin-grant');
+}
+
+// Resolves the Copilot CLI binary even when invoked under a sanitized Switchframe `suite-cmd` PATH.
+export function resolveCopilotExecutable({
+  explicitBin = null,
+  env = process.env,
+  platform = process.platform,
+  homeDir = homedir(),
+  fileExists = existsSync,
+} = {}) {
+  if (typeof explicitBin === 'string' && explicitBin.trim()) {
+    return resolve(explicitBin.trim());
+  }
+  const pathSep = platform === 'win32' ? ';' : ':';
+  const candidates = platform === 'win32'
+    ? ['copilot.exe', 'copilot.cmd', 'copilot.bat', 'copilot']
+    : ['copilot'];
+
+  const searchDirs = [];
+  for (const dir of String(env.PATH || env.Path || '').split(pathSep)) {
+    const clean = dir.trim().replace(/^"|"$/gu, '');
+    if (clean) searchDirs.push(clean);
+  }
+  if (platform === 'win32') {
+    const localAppData = env.LOCALAPPDATA || join(homeDir, 'AppData', 'Local');
+    const appData = env.APPDATA || join(homeDir, 'AppData', 'Roaming');
+    const progFiles = env.ProgramFiles || env.PROGRAMFILES || join(env.SystemDrive || 'C:', 'Program Files');
+    searchDirs.push(
+      join(localAppData, 'Microsoft', 'WinGet', 'Links'),
+      join(progFiles, 'Microsoft VS Code', 'bin', 'copilot-shim'),
+      join(localAppData, 'Programs', 'Microsoft VS Code', 'bin', 'copilot-shim'),
+      join(progFiles, 'Microsoft VS Code Insiders', 'bin', 'copilot-shim'),
+      join(localAppData, 'Programs', 'Microsoft VS Code Insiders', 'bin', 'copilot-shim'),
+      join(appData, 'npm'),
+      join(homeDir, '.local', 'bin'),
+    );
+  } else {
+    searchDirs.push(
+      join(homeDir, '.local', 'bin'),
+      '/usr/local/bin',
+      '/opt/homebrew/bin',
+      '/usr/bin',
+    );
+  }
+
+  const seen = new Set();
+  for (const dir of searchDirs) {
+    const norm = platform === 'win32' ? dir.toLowerCase() : dir;
+    if (seen.has(norm)) continue;
+    seen.add(norm);
+    const hit = candidates.map(c => join(dir, c)).find(p => fileExists(p));
+    if (hit) return hit;
+  }
+  return 'copilot';
 }
 
 function isInvokedDirectly() {
