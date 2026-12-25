@@ -31,10 +31,13 @@ export function createControlMcpHandler({ controlClient }) {
     if (!msg || typeof msg !== 'object') {
       return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid JSON-RPC request' } };
     }
-    const { id, method, params } = msg;
-    const isNotification = id === undefined || id === null;
+    const hasId = Object.hasOwn(msg, 'id') && msg.id !== undefined;
+    const id = hasId ? msg.id : null;
+    const { method, params } = msg;
+    const isNotification = !hasId;
 
-    if (method === 'notifications/initialized') {
+    // JSON-RPC 2.0: notifications (absent `id`, distinct from explicit `id: null`) MUST NOT receive a response!
+    if (isNotification || method === 'notifications/initialized') {
       return null;
     }
     if (method === 'initialize') {

@@ -650,7 +650,12 @@ export function createGatewayHub({
                 conn.sendFrame(encodeClose(consumerStreamId, code, reason));
               }
             };
-            const actor = { principal: conn.principal, roles: conn.roles, machineId: conn.machineId };
+            const actor = {
+              principal: conn.principal,
+              roles: conn.roles,
+              machineId: conn.machineId,
+              allowedMachines: conn.allowedMachines,
+            };
             const builtinSession = providerReg.builtin === GATEWAY_CONTROL_SERVICE
               ? controlPlane.createStreamSession({ actor, sendData: sendStreamData, closeStream: closeBuiltInStream })
               : createGatewayStateStreamSession({

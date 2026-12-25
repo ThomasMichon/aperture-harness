@@ -281,14 +281,22 @@ test('Service-API-First gateway-control/1: atomic idempotent session instantiati
       err => err.code === 'conflict',
     );
 
-    // 1-to-N attach starts pending, rejects mismatched idempotencyKey reuse, then confirms attached
+    // 1-to-N attach starts pending when no live Venue runtime is registered, rejects mismatched idempotencyKey reuse,
+    // and confirms to `attached` ONLY after a live Venue provider acknowledges `venue.attach`!
     const att2 = await ctrl.attachVenue({ sessionId: inst1.session.sessionId, venueId: 'venue-win-2', idempotencyKey: 'idem-att-2' });
     assert.equal(att2.status, 'pending');
     await assert.rejects(
       () => ctrl.attachVenue({ sessionId: inst1.session.sessionId, venueId: 'venue-linux-1', idempotencyKey: 'idem-att-2' }),
       err => err.code === 'conflict',
     );
-    const att2Confirmed = await ctrl.attachVenue({ sessionId: inst1.session.sessionId, venueId: 'venue-win-2', runtimeConfirmed: true });
+    await opConn.registerProvider({
+      service: 'venue',
+      role: 'provider',
+      generation: 1,
+      capabilities: ['tools-only'],
+      onStream: makeJsonRpcProviderHandler(req => (req.op === 'venue.attach' || req.op === 'venue.detach' ? { ok: true } : { ok: false })),
+    });
+    const att2Confirmed = await ctrl.attachVenue({ sessionId: inst1.session.sessionId, venueId: 'venue-win-2' });
     assert.equal(att2Confirmed.status, 'attached');
 
     // Lease exclusivity: venues.transition refuses clearing to available while attached
@@ -435,22 +443,38 @@ test('Gateway-served HTTP API, SSE events, /ui/ HTML, localhost reverse proxy se
     assert.equal(Array.isArray(listHostsReply.result.structuredContent.items), true);
     assert.equal(listHostsReply.result.structuredContent.items[0].hostId, 'host-via-proxy');
 
-    // Open SSE stream does NOT stall hub.close() during retirement!
+    // MCP ping notification (absent id) must produce null (no unsolicited JSON-RPC reply)
+    const pingNotif = await mcp({ jsonrpc: '2.0', method: 'ping' });
+    assert.equal(pingNotif, null);
+
+    // Keep SSE stream OPEN across hub.close() to prove active SSE subscribers never stall Hub shutdown!
     const sseAbort = new AbortController();
-    const sseRes = await fetch(`${httpBase}/api/v1/events`, {
-      headers: { Authorization: 'Bearer tok-op' },
-      signal: sseAbort.signal,
-    });
-    assert.equal(sseRes.status, 200);
-    const reader = sseRes.body.getReader();
-    const firstChunk = await reader.read();
-    assert.match(new TextDecoder().decode(firstChunk.value), /event: connected/u);
-    ctrlClient.close();
-    sseAbort.abort();
+    let closedHub = false;
+    try {
+      const sseRes = await fetch(`${httpBase}/api/v1/events`, {
+        headers: { Authorization: 'Bearer tok-op' },
+        signal: sseAbort.signal,
+      });
+      assert.equal(sseRes.status, 200);
+      const reader = sseRes.body.getReader();
+      const firstChunk = await reader.read();
+      assert.match(new TextDecoder().decode(firstChunk.value), /event: connected/u);
+      ctrlClient.close();
+      if (uiProxy) { await uiProxy.close(); uiProxy = null; }
+      await opConn.close();
+      await Promise.race([
+        hub.close(),
+        new Promise((_, rej) => setTimeout(() => rej(new Error('hub.close() stalled with active SSE subscriber')), 3000)),
+      ]);
+      closedHub = true;
+    } finally {
+      sseAbort.abort();
+      if (!closedHub) await hub.close();
+    }
   } finally {
     if (uiProxy) await uiProxy.close();
-    await opConn.close();
-    await hub.close();
+    await opConn.close().catch(() => {});
+    await hub.close().catch(() => {});
     rmSync(tmp, { recursive: true, force: true });
   }
 });

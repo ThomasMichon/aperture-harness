@@ -996,10 +996,13 @@ export async function main(argv) {
       const expectedPath = `/${launchSecret}`;
       const providedPath = (req.url || '/').split('?')[0];
       const hostOk = req.headers.host === `127.0.0.1:${boundPort}` || req.headers.host === `localhost:${boundPort}`;
+      const originOk = req.headers.origin === undefined
+        || req.headers.origin === `http://127.0.0.1:${boundPort}`
+        || req.headers.origin === `http://localhost:${boundPort}`;
       const a = Buffer.from(providedPath, 'utf8');
       const b = Buffer.from(expectedPath, 'utf8');
       const secretOk = a.length === b.length && timingSafeEqual(a, b);
-      if (!hostOk || !secretOk) {
+      if (!hostOk || !originOk || !secretOk) {
         socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
         pair.close();
         return;
@@ -1047,12 +1050,23 @@ export async function main(argv) {
       // Spawn asynchronously so the event loop stays free to serve relaySrv WebSocket upgrades,
       // and always close the relay in `finally` even if spawning fails (e.g. copilot not installed)!
       try {
-        const copilotEnv = buildAuthCmdCleanEnv([]);
+        // Resolve an explicit executable path from caller PATH before constructing the minimal child env!
+        const pathSep = process.platform === 'win32' ? ';' : ':';
+        const candidates = process.platform === 'win32' ? ['copilot.exe', 'copilot.cmd', 'copilot'] : ['copilot'];
+        let copilotExe = 'copilot';
+        for (const dir of String(process.env.PATH || process.env.Path || '').split(pathSep)) {
+          const clean = dir.trim().replace(/^"|"$/gu, '');
+          if (!clean) continue;
+          const hit = candidates.map(c => join(clean, c)).find(p => existsSync(p));
+          if (hit) { copilotExe = hit; break; }
+        }
+        const extraDirs = copilotExe !== 'copilot' ? [dirname(copilotExe)] : [];
+        const copilotEnv = buildAuthCmdCleanEnv(extraDirs);
         for (const k of ['TERM', 'COLORTERM', 'NO_COLOR', 'LANG', 'LC_ALL']) {
           if (typeof process.env[k] === 'string' && process.env[k]) copilotEnv[k] = process.env[k];
         }
         const exitCode = await new Promise((resolveExit, rejectExit) => {
-          const child = spawn('copilot', copilotArgs, { stdio: 'inherit', env: copilotEnv });
+          const child = spawn(copilotExe, copilotArgs, { stdio: 'inherit', env: copilotEnv });
           const onSig = () => { try { child.kill('SIGTERM'); } catch {} };
           process.once('SIGINT', onSig);
           process.once('SIGTERM', onSig);

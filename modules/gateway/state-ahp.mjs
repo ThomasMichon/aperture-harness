@@ -303,11 +303,19 @@ export function createAhpControlOps({
 
     const effectiveState = state !== undefined ? state : (existing?.state || 'available');
     assertValidEnum(effectiveState, VENUE_STATES, 'venue state');
-    if (existing && state === 'available' && hasLiveActiveAttachments(venueId, nowMs())) {
-      throw new StateStoreError(
-        'conflict',
-        `Venue "${venueId}" has active attachment(s); detach before transitioning to "available"`,
-      );
+    if (existing && hasLiveActiveAttachments(venueId, nowMs())) {
+      if (state === 'available') {
+        throw new StateStoreError(
+          'conflict',
+          `Venue "${venueId}" has active attachment(s); detach before transitioning to "available"`,
+        );
+      }
+      if (existing.machineId !== machineId) {
+        throw new StateStoreError(
+          'conflict',
+          `Venue "${venueId}" has active attachment(s) on "${existing.machineId}"; detach before relocating to "${machineId}"`,
+        );
+      }
     }
 
     const nowIso = currentIso();
@@ -662,6 +670,42 @@ export function createAhpControlOps({
     return structuredClone(record);
   }
 
+  // Confirms ONLY a specific pending attachment reservation (never creates a new attachment or reacquires a released lease).
+  function confirmAttachment(attachmentId) {
+    assertWritable();
+    assertValidId(attachmentId, 'attachmentId');
+    const attachments = ensureCollection('attachments');
+    const venues = ensureCollection('venues');
+    const existing = attachments[attachmentId];
+    if (!existing) throw new StateStoreError('not-found', `Attachment not found: ${attachmentId}`);
+    if (existing.status === 'attached') return structuredClone(existing);
+    if (existing.status !== 'pending') {
+      throw new StateStoreError('conflict', `Attachment "${attachmentId}" is "${existing.status}" and can no longer be confirmed`);
+    }
+    const now = nowMs();
+    const venue = venues[existing.venueId];
+    if (!venue || !isLeaseLive(venue.lease, now) || (venue.lease?.sessionId && venue.lease.sessionId !== existing.sessionId)) {
+      throw new StateStoreError('conflict', `Lease for attachment "${attachmentId}" is no longer held by session "${existing.sessionId}"`);
+    }
+    const nowIso = currentIso();
+    const prevVenue = venue;
+    attachments[attachmentId] = deepMergePreservingUnknown(existing, {
+      status: 'attached',
+      updatedAt: nowIso,
+      revision: existing.revision + 1,
+    });
+    venues[existing.venueId] = deepMergePreservingUnknown(venue, {
+      state: 'claimed',
+      updatedAt: nowIso,
+      revision: venue.revision + 1,
+    });
+    commitMutation(() => {
+      attachments[attachmentId] = existing;
+      venues[existing.venueId] = prevVenue;
+    });
+    return structuredClone(attachments[attachmentId]);
+  }
+
   function findAttachmentForDetach({ attachmentId = null, sessionId = null, venueId = null }) {
     const attachments = ensureCollection('attachments');
     if (attachmentId) {
@@ -769,6 +813,7 @@ export function createAhpControlOps({
     getVenue,
     listVenues,
     attachVenue,
+    confirmAttachment,
     findAttachmentForDetach,
     detachVenue,
     listAttachments,
