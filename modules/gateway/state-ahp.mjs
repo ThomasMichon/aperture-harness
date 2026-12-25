@@ -301,9 +301,17 @@ export function createAhpControlOps({
     if (!Number.isInteger(venueModelRequests) || venueModelRequests !== 0) {
       throw new StateStoreError('policy-violation', 'Venue runtime must maintain zero model inference (venueModelRequests === 0)');
     }
-    if (Array.isArray(tools)) {
+    const venues = ensureCollection('venues');
+    const existing = venues[venueId] || null;
+    if (existing) checkExpectedRevision(existing, expectedRevision, `venues/${venueId}`);
+    else if (expectedRevision !== undefined && expectedRevision !== 0) {
+      checkExpectedRevision(null, expectedRevision, `venues/${venueId}`);
+    }
+
+    const effectiveTools = tools !== undefined ? tools : (existing?.tools || []);
+    if (Array.isArray(effectiveTools)) {
       const expectedPrefix = `${prefix}_`;
-      for (const t of tools) {
+      for (const t of effectiveTools) {
         const cleanTool = String(t || '').trim();
         if (RESERVED_CORE_TOOLS.has(cleanTool)) {
           throw new StateStoreError('invalid-input', `Venue tool "${cleanTool}" collides with a reserved core Copilot tool name`);
@@ -315,13 +323,6 @@ export function createAhpControlOps({
           );
         }
       }
-    }
-
-    const venues = ensureCollection('venues');
-    const existing = venues[venueId] || null;
-    if (existing) checkExpectedRevision(existing, expectedRevision, `venues/${venueId}`);
-    else if (expectedRevision !== undefined && expectedRevision !== 0) {
-      checkExpectedRevision(null, expectedRevision, `venues/${venueId}`);
     }
 
     const effectiveState = state !== undefined ? state : (existing?.state || 'available');
@@ -543,9 +544,6 @@ export function createAhpControlOps({
     const venues = ensureCollection('venues');
     const venue = venues[venueId];
     if (!venue) throw new StateStoreError('not-found', `Venue not found: ${venueId}`);
-    if (venue.state === 'draining') {
-      throw new StateStoreError('conflict', `Venue "${venueId}" is draining and cannot be attached`);
-    }
 
     const now = nowMs();
     const nowIso = currentIso();
@@ -555,19 +553,9 @@ export function createAhpControlOps({
     const ttl = parseTtlSec(ttlSec, 1800);
     const validatedMetadata = assertBoundedJson(metadata, 'metadata');
     const attachments = ensureCollection('attachments');
-
-    // Snapshot attachments before reconciling expired ones so rollback stays clean.
-    const prevAttachmentsSnapshot = new Map();
     const liveLease = isLeaseLive(venue.lease, now);
-    for (const att of Object.values(attachments)) {
-      if (att.venueId === venueId && (att.status === 'pending' || att.status === 'attached')) {
-        if (!liveLease || (venue.lease?.sessionId && att.sessionId !== venue.lease.sessionId)) {
-          prevAttachmentsSnapshot.set(att.attachmentId, att);
-        }
-      }
-    }
 
-    // Scope idempotency keys to the owner and reject reuse with mismatched session/venue/prefix!
+    // Resolve completed/active idempotency records BEFORE draining checks so stale retries remain idempotent!
     if (idempotencyKey) {
       const keyStr = String(idempotencyKey);
       const existingByKey = Object.values(attachments).find(
@@ -584,14 +572,10 @@ export function createAhpControlOps({
             `Idempotency key "${keyStr}" was already used for a different attachment (${existingByKey.sessionId}/${existingByKey.venueId}/${existingByKey.prefix})`,
           );
         }
-        // Delayed retry after a completed detach must return the detached record unchanged
-        // rather than reclaiming an already-released Venue!
         if (existingByKey.status === 'detached') {
           return structuredClone(existingByKey);
         }
         const keyStillLive = liveLease && (!venue.lease?.sessionId || venue.lease.sessionId === sessionId);
-        // Treat an expired or superseded lease on a keyed attachment as a completed detached result
-        // rather than silently reacquiring the Venue with a stale idempotency key!
         if (!keyStillLive) {
           const prevExpired = existingByKey;
           attachments[existingByKey.attachmentId] = deepMergePreservingUnknown(existingByKey, {
@@ -604,9 +588,22 @@ export function createAhpControlOps({
           commitMutation(() => { attachments[existingByKey.attachmentId] = prevExpired; });
           return structuredClone(attachments[existingByKey.attachmentId]);
         }
-        // If confirming a pending attachment (`runtimeConfirmed: true`), let it fall through to transition!
         if (existingByKey.status === 'attached' || (existingByKey.status === 'pending' && !runtimeConfirmed)) {
           return structuredClone(existingByKey);
+        }
+      }
+    }
+
+    if (venue.state === 'draining') {
+      throw new StateStoreError('conflict', `Venue "${venueId}" is draining and cannot be attached`);
+    }
+
+    // Snapshot attachments before reconciling expired ones so rollback stays clean.
+    const prevAttachmentsSnapshot = new Map();
+    for (const att of Object.values(attachments)) {
+      if (att.venueId === venueId && (att.status === 'pending' || att.status === 'attached')) {
+        if (!liveLease || (venue.lease?.sessionId && att.sessionId !== venue.lease.sessionId)) {
+          prevAttachmentsSnapshot.set(att.attachmentId, att);
         }
       }
     }
@@ -658,6 +655,16 @@ export function createAhpControlOps({
           'conflict',
           `Prefix "${effectivePrefix}" is already attached to session "${sessionId}" by venue "${att.venueId}"`,
         );
+      }
+      // Also reject collisions between projected tool names across attached venues!
+      const incomingTools = new Set((venue.tools || []).map(t => String(t)));
+      for (const existingTool of attVenue.tools || []) {
+        if (incomingTools.has(String(existingTool))) {
+          throw new StateStoreError(
+            'conflict',
+            `Projected tool "${existingTool}" collides with already-attached venue "${att.venueId}" on session "${sessionId}"`,
+          );
+        }
       }
     }
 
@@ -742,7 +749,7 @@ export function createAhpControlOps({
       revision: existing.revision + 1,
     });
     venues[existing.venueId] = deepMergePreservingUnknown(venue, {
-      state: 'claimed',
+      state: venue.state === 'draining' ? 'draining' : 'claimed',
       updatedAt: nowIso,
       revision: venue.revision + 1,
     });

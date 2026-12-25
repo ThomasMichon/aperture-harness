@@ -1025,6 +1025,13 @@ export function createGatewayHub({
           entry.close();
           return;
         }
+        // Opaque AHP tunnel can drive mutating agent turns: enforce write role, Host ownership, and machine authorization!
+        const authCheck = controlPlane.authorizeHostTunnel(host, authRes.actor);
+        if (!authCheck.ok) {
+          socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+          entry.close();
+          return;
+        }
         const opened = await openHubStream({
           service: host.service,
           role: host.role,

@@ -446,11 +446,16 @@ export function createControlPlane({
     const venues = store.listVenues(filter.machineId ? { machineId: filter.machineId } : {});
     const repos = store.listAssets({ kind: 'repo', ...(filter.machineId ? { machineId: filter.machineId } : {}) });
     const worktrees = store.listAssets({ kind: 'worktree', ...(filter.machineId ? { machineId: filter.machineId } : {}) });
-    const attachments = store.listAttachments({});
+    const allAttachments = store.listAttachments({});
     const sessions = store.listSessions(filter.machineId ? { machineId: filter.machineId } : {}).map(s => ({
       ...s,
-      attachments: attachments.filter(a => a.sessionId === s.sessionId && (a.status === 'pending' || a.status === 'attached')),
+      attachments: allAttachments.filter(a => a.sessionId === s.sessionId && (a.status === 'pending' || a.status === 'attached')),
     }));
+    const sessionIdSet = new Set(sessions.map(s => s.sessionId));
+    const venueIdSet = new Set(venues.map(v => v.venueId));
+    const attachments = filter.machineId
+      ? allAttachments.filter(a => sessionIdSet.has(a.sessionId) || venueIdSet.has(a.venueId))
+      : allAttachments;
 
     return {
       protocol: GATEWAY_CONTROL_PROTOCOL,
@@ -820,11 +825,12 @@ export function createControlPlane({
                 throw new StateStoreError('conflict', `Host returned sessionId "${sessionId}" belonging to a different host`);
               }
             }
-            // Only compensate by closing the Host session if THIS request actually created it (never close a pre-existing session!).
-            const createdHostSession = !existingAfterAck;
-            const prevSessionStatus = existingAfterAck?.status || null;
+            // Treat a previously failed+closed instantiation as a fresh Host runtime creation so retries reset cleanly!
+            const isCompensatedRetry = Boolean(existingAfterAck?.metadata?.instantiationFailed && existingAfterAck?.status === 'closed');
+            const createdHostSession = !existingAfterAck || isCompensatedRetry;
+            const prevSessionStatus = isCompensatedRetry ? null : (existingAfterAck?.status || null);
             const preExistingVenueIds = new Set(
-              existingAfterAck
+              existingAfterAck && !isCompensatedRetry
                 ? store.listAttachments({ sessionId }).filter(a => a.status === 'pending' || a.status === 'attached').map(a => a.venueId)
                 : [],
             );
@@ -1187,18 +1193,33 @@ export function createControlPlane({
           }
 
           if (params.requireVault || targetHost) {
-            const vaultProbe = await requestProviderJsonRpc({
-              service: 'vault',
-              actor,
-              request: { op: 'status' },
-              timeoutMs: 3000,
+            // Select a Vault provider permitted by the caller's allowedMachines allowlist!
+            const vaultCandidates = providers.filter(p => p.service === 'vault');
+            const allowedVault = vaultCandidates.find(p => {
+              if (!Array.isArray(actor?.allowedMachines) || actor.allowedMachines.length === 0 || actor.allowedMachines.includes('*')) {
+                return true;
+              }
+              return actor.allowedMachines.includes(p.machineId);
             });
+            const vaultProbe = allowedVault
+              ? await requestProviderJsonRpc({
+                  service: 'vault',
+                  role: allowedVault.role,
+                  machineId: allowedVault.machineId,
+                  actor,
+                  request: { op: 'status' },
+                  timeoutMs: 3000,
+                })
+              : { ok: false, message: 'No authorized Vault provider registered on Gateway' };
+            const vaultReady = vaultProbe.ok === true && vaultProbe.standby !== true;
             checks.push({
               hop: 'vault-provider',
-              ok: vaultProbe.ok === true,
-              detail: vaultProbe.ok
+              ok: vaultReady,
+              detail: vaultReady
                 ? `Vault status verified on ${vaultProbe.providerMachineId} (gen=${vaultProbe.providerGeneration})`
-                : `Vault application readiness probe failed: ${vaultProbe.message || 'no reply'}`,
+                : (vaultProbe.standby === true
+                  ? `Vault on ${vaultProbe.providerMachineId} is in standby (awaiting configuration)`
+                  : `Vault application readiness probe failed: ${vaultProbe.message || 'no reply'}`),
             });
           }
 
@@ -1334,9 +1355,21 @@ export function createControlPlane({
     };
   }
 
+  function authorizeHostTunnel(host, actor) {
+    try {
+      const { admin } = authorizeControlRequest({ op: 'sessions.instantiate', actor });
+      assertMachineAuthorized(host.machineId, actor, admin);
+      assertOwnedOrAdmin(host, actor, admin, `host "${host.hostId}"`);
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, code: err?.code || 'forbidden', message: err?.message || 'Forbidden' };
+    }
+  }
+
   return {
     operations: CONTROL_OPERATIONS,
     dispatch,
+    authorizeHostTunnel,
     createStreamSession,
     subscribeEvents,
     buildObservatorySnapshot,

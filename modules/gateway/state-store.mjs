@@ -872,7 +872,11 @@ export function createGatewayStateStore({
         hosts: Object.keys(doc.hosts || {}).length,
         venueSources: Object.keys(doc.venueSources || {}).length,
         venues: Object.keys(doc.venues || {}).length,
-        attachments: Object.values(doc.attachments || {}).filter(a => a.status === 'attached').length,
+        attachments: Object.values(doc.attachments || {}).filter(a => {
+          if (a.status !== 'attached') return false;
+          const v = (doc.venues || {})[a.venueId];
+          return Boolean(v && isLeaseLive(v.lease, now) && (!v.lease?.sessionId || v.lease.sessionId === a.sessionId));
+        }).length,
       },
       lastMigration: lastMigration ? structuredClone(lastMigration) : null,
     };
