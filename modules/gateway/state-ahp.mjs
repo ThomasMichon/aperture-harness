@@ -7,6 +7,7 @@ export const VENUE_SOURCE_KINDS = new Set(['static-dir', 'singleton-repo', 'work
 export const VENUE_KINDS = new Set(['static', 'dynamic']);
 export const VENUE_STATES = new Set(['available', 'assigned', 'claimed', 'proved-usable', 'draining']);
 export const ATTACHMENT_STATUSES = new Set(['pending', 'attached', 'detached', 'failed']);
+export const VENUE_HEALTH_STATES = new Set(['connected', 'reconnecting', 'degraded', 'detached']);
 
 // Core tool names reserved by Copilot AHP hosts (visions/ahp-hosts-and-venues.md).
 export const RESERVED_CORE_TOOLS = new Set([
@@ -851,6 +852,98 @@ export function createAhpControlOps({
     return structuredClone(attachments[target.attachmentId]);
   }
 
+  function renewAttachmentLease({
+    attachmentId = null,
+    venueId = null,
+    sessionId = null,
+    leaseId = null,
+    ttlSec = 3600,
+    health = 'connected',
+    reconnectCount = undefined,
+    lastError = undefined,
+  }) {
+    assertWritable();
+    assertValidEnum(health, VENUE_HEALTH_STATES, 'venue connectivity health');
+    const ttl = parseTtlSec(ttlSec, 3600);
+    const attachments = ensureCollection('attachments');
+    const venues = ensureCollection('venues');
+    const sessions = ensureCollection('sessions');
+
+    let target = null;
+    if (attachmentId) {
+      assertValidId(attachmentId, 'attachmentId');
+      target = attachments[attachmentId] || null;
+    } else if (venueId && sessionId) {
+      assertValidId(venueId, 'venueId');
+      assertValidId(sessionId, 'sessionId');
+      target = Object.values(attachments).find(
+        a => a.venueId === venueId && a.sessionId === sessionId && (a.status === 'pending' || a.status === 'attached'),
+      ) || null;
+    }
+    if (!target) {
+      throw new StateStoreError('not-found', 'Active venue attachment not found for renewal');
+    }
+    if (target.status !== 'pending' && target.status !== 'attached') {
+      throw new StateStoreError('conflict', `Attachment "${target.attachmentId}" is "${target.status}" and cannot be renewed`);
+    }
+    const venue = venues[target.venueId];
+    if (!venue) {
+      throw new StateStoreError('not-found', `Venue not found: ${target.venueId}`);
+    }
+    if (venue.state === 'draining') {
+      throw new StateStoreError('conflict', `Venue "${target.venueId}" is draining and cannot renew leases`);
+    }
+    const session = sessions[target.sessionId];
+    if (!session || session.status === 'closed' || session.status === 'draining') {
+      throw new StateStoreError('conflict', `Session "${target.sessionId}" is closed or draining; stopping venue renewal`);
+    }
+    if (leaseId && target.leaseId && String(leaseId) !== target.leaseId) {
+      throw new StateStoreError('conflict', `Lease mismatch for attachment "${target.attachmentId}" (expected "${target.leaseId}")`);
+    }
+    const now = nowMs();
+    if (!isLeaseLive(venue.lease, now) || (venue.lease?.sessionId && venue.lease.sessionId !== target.sessionId)) {
+      throw new StateStoreError('conflict', `Venue "${target.venueId}" lease has expired or moved to another session`);
+    }
+
+    const nowIso = currentIso();
+    const nextExpiresAt = new Date(now + ttl * 1000).toISOString();
+    const prevConnectivity = target.connectivity && typeof target.connectivity === 'object' ? target.connectivity : {};
+    const nextConnectivity = {
+      health,
+      reconnectCount: Number.isSafeInteger(reconnectCount) && reconnectCount >= 0
+        ? reconnectCount
+        : (prevConnectivity.reconnectCount || 0),
+      lastHeartbeatAt: nowIso,
+      lastConnectedAt: health === 'connected' ? nowIso : (prevConnectivity.lastConnectedAt || null),
+      lastError: typeof lastError === 'string' && lastError.trim()
+        ? lastError.trim().slice(0, 512)
+        : (health === 'connected' ? null : (prevConnectivity.lastError || null)),
+    };
+
+    const prevAtt = target;
+    const prevVenue = venue;
+    attachments[target.attachmentId] = deepMergePreservingUnknown(target, {
+      leaseExpiresAt: nextExpiresAt,
+      connectivity: nextConnectivity,
+      updatedAt: nowIso,
+      revision: target.revision + 1,
+    });
+    venues[target.venueId] = deepMergePreservingUnknown(venue, {
+      lease: {
+        ...venue.lease,
+        expiresAt: nextExpiresAt,
+      },
+      connectivity: nextConnectivity,
+      updatedAt: nowIso,
+      revision: venue.revision + 1,
+    });
+    commitMutation(() => {
+      attachments[target.attachmentId] = prevAtt;
+      venues[target.venueId] = prevVenue;
+    });
+    return structuredClone(attachments[target.attachmentId]);
+  }
+
   function listAttachments(filter = {}) {
     assertOpen();
     const attachments = ensureCollection('attachments');
@@ -891,6 +984,7 @@ export function createAhpControlOps({
     listVenues,
     attachVenue,
     confirmAttachment,
+    renewAttachmentLease,
     findAttachmentForDetach,
     detachVenue,
     listAttachments,
