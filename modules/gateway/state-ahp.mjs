@@ -346,6 +346,29 @@ export function createAhpControlOps({
           `Venue "${venueId}" has active attachment(s) using prefix "${existing.prefix}"; detach before changing prefix to "${prefix}"`,
         );
       }
+      // Reject tool updates that introduce collisions with other Venues attached to the same live session(s)!
+      const attachments = ensureCollection('attachments');
+      const now = nowMs();
+      const liveSessionIds = new Set(
+        Object.values(attachments)
+          .filter(a => a.venueId === venueId && (a.status === 'pending' || a.status === 'attached'))
+          .map(a => a.sessionId),
+      );
+      const nextToolSet = new Set((effectiveTools || []).map(t => String(t)));
+      for (const other of Object.values(attachments)) {
+        if (other.venueId === venueId || !liveSessionIds.has(other.sessionId)) continue;
+        if (other.status !== 'pending' && other.status !== 'attached') continue;
+        const otherVenue = venues[other.venueId];
+        if (!otherVenue || !isLeaseLive(otherVenue.lease, now)) continue;
+        for (const t of otherVenue.tools || []) {
+          if (nextToolSet.has(String(t))) {
+            throw new StateStoreError(
+              'conflict',
+              `Tool "${t}" collides with already-attached venue "${other.venueId}" on session "${other.sessionId}"`,
+            );
+          }
+        }
+      }
     }
 
     const nowIso = currentIso();
@@ -397,7 +420,7 @@ export function createAhpControlOps({
     const venues = ensureCollection('venues');
     const attachments = ensureCollection('attachments');
     const venue = venues[venueId];
-    if (!venue) return;
+    if (!venue || venue.state === 'draining') return; // Never auto-retire draining venues on lease expiry until confirmed detach!
     const leaseLive = isLeaseLive(venue.lease, now);
     const activeLeaseSession = leaseLive ? venue.lease?.sessionId : null;
     for (const att of Object.values(attachments)) {

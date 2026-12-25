@@ -647,6 +647,9 @@ export function createControlPlane({
           break;
         }
         case 'sessions.instantiate': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing Host session creation');
+          }
           if (typeof params.hostId !== 'string' || !params.hostId.trim()) {
             throw new StateStoreError('invalid-input', 'sessions.instantiate requires hostId');
           }
@@ -912,7 +915,8 @@ export function createControlPlane({
                   } else if (venueAck.explicitRejection) {
                     throw new StateStoreError('venue-attach-rejected', `Venue "${vid}" rejected attachment: ${venueAck.message || 'rejected'}`);
                   } else {
-                    if (isNewForAttempt) runtimeActiveOrUncertain.add(resAtt.attachmentId);
+                    if (!createdByThisAttempt.some(c => c.attachmentId === resAtt.attachmentId)) createdByThisAttempt.push(resAtt);
+                    runtimeActiveOrUncertain.add(resAtt.attachmentId);
                     throw new StateStoreError('venue-attach-uncertain', `Venue "${vid}" attachment outcome unknown: ${venueAck.message || 'timeout'}`);
                   }
                 });

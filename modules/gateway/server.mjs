@@ -682,6 +682,32 @@ export function createGatewayHub({
             return;
           }
 
+          // Enforce Host tunnel authorization (write role, Host ownership, machine allowlist) on raw Gateway
+          // stream opens targeting any registered AHP Host so local proxies & `gateway attach` cannot bypass Hub ACLs!
+          if (controlPlane && activeStateStore && !activeStateStore.closed) {
+            const matchedHost = activeStateStore.listHosts({ machineId: providerReg.machineId }).find(
+              h => h.service === providerReg.service && h.role === providerReg.role,
+            );
+            if (matchedHost) {
+              const tunnelActor = {
+                principal: conn.principal,
+                roles: conn.roles,
+                machineId: conn.machineId,
+                allowedMachines: conn.allowedMachines,
+              };
+              const tunnelVerdict = controlPlane.authorizeHostTunnel(matchedHost, tunnelActor);
+              if (!tunnelVerdict.ok) {
+                conn.sendFrame(encodeControl({
+                  op: 'open-err',
+                  streamId: consumerStreamId,
+                  code: 'forbidden',
+                  message: tunnelVerdict.message,
+                }));
+                return;
+              }
+            }
+          }
+
           const providerConn = connections.get(providerReg.connId);
           // Hub-initiated provider streams use even uint32 IDs (2, 4, 6, ...), isolated from consumer IDs.
           const providerStreamId = allocateStreamId(providerConn.evenIdState, 0, providerConn.streams);
