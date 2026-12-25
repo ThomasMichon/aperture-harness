@@ -1,10 +1,10 @@
 import { spawn } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, realpathSync } from 'node:fs';
 import { homedir, hostname } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { assertValidVenuePrefix } from '../gateway/state-ahp.mjs';
 import { StateStoreError } from '../gateway/state-store.mjs';
+import { generateApertureCodename, isApertureCodename } from './codenames.mjs';
 
 const SAFE_BRANCH_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,119}$/u;
 const SAFE_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/u;
@@ -181,9 +181,96 @@ export function createWorktreeAllocator({
     sourceMap.set(s.sourceId.trim(), { ...s, sourceId: s.sourceId.trim() });
   }
 
-  const managedVenues = new Map(); // venueId -> { venueId, sourceId, prefix, workspace, branch, repo, runtime }
+  const managedVenues = new Map(); // venueId -> { venueId, sourceId, prefix, workspace, branch, repo, codename, runtime }
+  const inFlightRehydrations = new Map(); // venueId -> Promise<record>
+  const venueDetachGen = new Map(); // venueId -> monotonic detach generation to cancel stale startup reconciliations
   const completedIdempotency = new Map(); // `${owner}\0${key}` -> { fingerprint, response }
   const inFlightIdempotency = new Map(); // `${owner}\0${key}` -> { fingerprint, promise }
+
+  function bumpVenueDetachGen(venueId) {
+    const next = (venueDetachGen.get(venueId) || 0) + 1;
+    venueDetachGen.set(venueId, next);
+    return next;
+  }
+
+  function isAllowedRehydrationWorkspace(rawWorkspace, source = null) {
+    if (typeof rawWorkspace !== 'string' || !rawWorkspace.trim() || !existsSync(rawWorkspace)) return null;
+    let realWs;
+    try { realWs = realpathSync(rawWorkspace); } catch { return null; }
+    // Allow any directory strictly inside the confined canonical worktreesRoot.
+    try {
+      return assertContainedPath(canonicalRoot, realWs);
+    } catch {}
+    // Also allow exact declared static-dir or singleton-repo paths (never worktree-root canonical anchors!).
+    const candidates = source ? [source] : [...sourceMap.values()];
+    for (const s of candidates) {
+      if (!s?.path || !existsSync(s.path)) continue;
+      const sKind = s.kind || 'worktree-root';
+      if (sKind !== 'static-dir' && sKind !== 'singleton-repo') continue;
+      try {
+        const realSrc = realpathSync(s.path);
+        const match = process.platform === 'win32'
+          ? realWs.toLowerCase() === realSrc.toLowerCase()
+          : realWs === realSrc;
+        if (match) return realWs;
+      } catch {}
+    }
+    return null;
+  }
+
+  async function rehydrateVenue(req) {
+    const venueId = typeof req?.venueId === 'string' ? req.venueId.trim() : '';
+    if (!venueId) return null;
+    if (managedVenues.has(venueId)) return managedVenues.get(venueId);
+    if (inFlightRehydrations.has(venueId)) return inFlightRehydrations.get(venueId);
+
+    const declared = resolveSource({ sourceId: req.sourceId, repo: req.repo });
+    const safeWorkspace = isAllowedRehydrationWorkspace(req.workspace, declared);
+    if (!safeWorkspace) return null;
+
+    const p = (async () => {
+      const repoLabel = req.repo || declared?.repo || basename(safeWorkspace);
+      const prefix = req.prefix
+        ? assertValidVenuePrefix(String(req.prefix).trim(), StateStoreError)
+        : deriveVenuePrefix(declared?.defaultPrefix || repoLabel);
+      const branch = typeof req.branch === 'string' && req.branch.trim() ? req.branch.trim() : null;
+      const runtime = await launchVenue({
+        venueId,
+        sourceId: req.sourceId || declared?.sourceId || null,
+        prefix,
+        workspace: safeWorkspace,
+        repo: repoLabel,
+        branch,
+        platform,
+        source: declared || null,
+      });
+      const status = typeof runtime.status === 'function' ? await runtime.status() : {};
+      const venueModelRequests = status.venueModelRequests ?? 0;
+      if (venueModelRequests !== 0) {
+        if (typeof runtime.dispose === 'function') { try { await runtime.dispose(); } catch {} }
+        throw new StateStoreError('zero-inference-violation', `Rehydrated venue "${venueId}" reported venueModelRequests=${venueModelRequests}`);
+      }
+      const record = {
+        venueId,
+        sourceId: req.sourceId || declared?.sourceId || null,
+        prefix,
+        workspace: safeWorkspace,
+        repo: repoLabel,
+        branch,
+        codename: typeof req.codename === 'string' ? req.codename : null,
+        kind: 'worktree',
+        platform,
+        tools: Array.isArray(status.tools) ? status.tools : (Array.isArray(runtime.tools) ? runtime.tools : []),
+        runtime,
+      };
+      managedVenues.set(venueId, record);
+      return record;
+    })();
+
+    inFlightRehydrations.set(venueId, p);
+    try { return await p; }
+    finally { inFlightRehydrations.delete(venueId); }
+  }
 
   function resolveSource({ sourceId = null, repo = null } = {}) {
     if (sourceId && sourceMap.has(sourceId)) return sourceMap.get(sourceId);
@@ -256,13 +343,16 @@ export function createWorktreeAllocator({
     const runProvision = async () => {
       const repoLabel = declared.repo || req.repo || basename(repoPath);
       const repoSlug = sanitizeSlug(repoLabel.split('/').pop() || declared.sourceId);
-      const shortId = randomBytes(4).toString('hex');
+      const existingCodenames = new Set([...managedVenues.values()].map(v => v.codename).filter(Boolean));
+      const codename = typeof req.codename === 'string' && isApertureCodename(req.codename)
+        ? req.codename.trim()
+        : generateApertureCodename({ existing: existingCodenames });
       const prefix = req.prefix
         ? assertValidVenuePrefix(String(req.prefix).trim(), StateStoreError)
         : deriveVenuePrefix(declared.defaultPrefix || repoSlug);
       const branch = req.branch
         ? assertValidGitBranch(String(req.branch).trim())
-        : assertValidGitBranch(`aperture/${repoSlug}-${shortId}`);
+        : assertValidGitBranch(`aperture/${repoSlug}-${codename}`);
       const baseRef = resolveDefaultBaseRef(req.baseRef || declared.baseRef);
 
       const sourceKind = declared.kind || req.kind || 'worktree-root';
@@ -274,7 +364,7 @@ export function createWorktreeAllocator({
         mkdirSync(repoWorktreeBase, { recursive: true });
         // Resolve realpath after mkdir to defeat pre-existing symlink escapes under worktreesRoot!
         const canonicalRepoBase = assertContainedPath(canonicalRoot, realpathSync(repoWorktreeBase));
-        workspace = assertContainedPath(canonicalRepoBase, join(canonicalRepoBase, `${repoSlug}-${shortId}`));
+        workspace = assertContainedPath(canonicalRepoBase, join(canonicalRepoBase, `${repoSlug}-${codename}`));
         if (existsSync(workspace)) {
           const st = lstatSync(workspace);
           if (st.isSymbolicLink()) {
@@ -293,7 +383,7 @@ export function createWorktreeAllocator({
         workspace = resolve(repoPath);
       }
 
-      const venueId = `venue-${repoSlug}-${shortId}`;
+      const venueId = `venue-${repoSlug}-${codename}`;
       let runtime = null;
       let status = {};
       try {
@@ -329,6 +419,7 @@ export function createWorktreeAllocator({
         workspace,
         repo: repoLabel,
         branch: createdWorktree ? branch : null,
+        codename,
         kind: createdWorktree ? 'worktree' : sourceKind,
         platform,
         tools: Array.isArray(status.tools) ? status.tools : (Array.isArray(runtime.tools) ? runtime.tools : []),
@@ -339,6 +430,7 @@ export function createWorktreeAllocator({
       const response = {
         ok: true,
         venueId,
+        codename,
         sourceId: declared.sourceId,
         prefix,
         workspace,
@@ -350,10 +442,11 @@ export function createWorktreeAllocator({
         venueModelRequests: 0,
         service: activeVenueService,
         role: activeVenueRole,
-        worktreeAssetId: createdWorktree ? `wt-${repoSlug}-${shortId}` : null,
+        worktreeAssetId: createdWorktree ? `wt-${repoSlug}-${codename}` : null,
         metadata: {
           allocatedBy: machineId,
           repoAnchor: repoPath,
+          codename,
         },
       };
       if (scopedIdemKey) {
@@ -412,11 +505,25 @@ export function createWorktreeAllocator({
 
   async function handleVenueRpc(req) {
     if (!req || typeof req !== 'object') return { ok: false, message: 'Request must be a JSON object' };
-    const entry = managedVenues.get(req.venueId);
-    if (!entry) {
-      return { ok: false, code: 'not-found', message: `Managed venue not found on ${machineId}: ${req.venueId}` };
-    }
     try {
+      if (req.op === 'venue.detach' && req.venueId) {
+        // Invalidate any stale in-flight startup reconciliation before awaiting any concurrent rehydration.
+        bumpVenueDetachGen(req.venueId);
+        if (inFlightRehydrations.has(req.venueId)) {
+          try { await inFlightRehydrations.get(req.venueId); } catch {}
+        }
+      }
+      let entry = managedVenues.get(req.venueId);
+      if (!entry && (req.op === 'venue.attach' || req.op === 'status') && req.workspace) {
+        entry = await rehydrateVenue(req);
+      }
+      if (!entry) {
+        // Detaching an already-unloaded venue after an allocator restart (with no in-flight launch) is a clean no-op.
+        if (req.op === 'venue.detach') {
+          return { ok: true, venueId: req.venueId, sessionId: req.sessionId, detached: true, alreadyUnloaded: true };
+        }
+        return { ok: false, code: 'not-found', message: `Managed venue not found on ${machineId}: ${req.venueId}` };
+      }
       if (req.op === 'status') {
         const st = typeof entry.runtime?.status === 'function' ? await entry.runtime.status() : {};
         return {
@@ -449,6 +556,110 @@ export function createWorktreeAllocator({
     }
   }
 
+  /**
+   * Reconciles active Venue attachments belonging to this machine from Gateway's authoritative
+   * state store across Switchframe version updates or allocator restarts: rehydrates on-disk
+   * worktree Venues and reconnects them to their live Host sessions automatically.
+   */
+  async function reconcileActiveAttachments({ controlClient, onLog = null } = {}) {
+    if (!controlClient || typeof controlClient.call !== 'function') {
+      return { attempted: 0, connected: 0, reconnecting: 0, skipped: 0 };
+    }
+    const log = ev => { if (typeof onLog === 'function') onLog(ev); };
+    const snap = await controlClient.call('observatory.snapshot', {});
+    const venuesById = new Map((snap.venues || []).map(v => [v.venueId, v]));
+    const sessionsById = new Map((snap.sessions || []).map(s => [s.sessionId, s]));
+    const hostsById = new Map((snap.hosts || []).map(h => [h.hostId, h]));
+
+    const activeAtts = (snap.attachments || []).filter(a => {
+      if (a.status !== 'attached' && a.status !== 'pending') return false;
+      const v = venuesById.get(a.venueId);
+      if (!v || v.machineId !== machineId || v.state === 'draining' || !v.workspace) return false;
+      const s = sessionsById.get(a.sessionId);
+      if (!s || s.status === 'closed' || s.status === 'suspended' || s.status === 'draining') return false;
+      return true;
+    });
+
+    let connected = 0;
+    let reconnecting = 0;
+    let skipped = 0;
+
+    for (const att of activeAtts) {
+      const v = venuesById.get(att.venueId);
+      const s = sessionsById.get(att.sessionId);
+      const hostId = att.hostId || s?.metadata?.hostId || s?.machineId || null;
+      const hostRec = hostId ? hostsById.get(hostId) : null;
+      const startDetachGen = venueDetachGen.get(v.venueId) || 0;
+      try {
+        const entry = await rehydrateVenue({
+          venueId: v.venueId,
+          sourceId: v.sourceId,
+          prefix: v.prefix,
+          workspace: v.workspace,
+          repo: v.metadata?.repo || null,
+          branch: v.metadata?.branch || null,
+          codename: v.metadata?.codename || null,
+        });
+        if (!entry) {
+          skipped += 1;
+          log({ event: 'venue-reconcile-skipped', venueId: v.venueId, reason: 'workspace-missing-or-unconfined', workspace: v.workspace });
+          continue;
+        }
+        // Abort if an explicit venue.detach arrived while this venue was still launching.
+        if ((venueDetachGen.get(v.venueId) || 0) !== startDetachGen) {
+          skipped += 1;
+          log({ event: 'venue-reconcile-cancelled-by-detach', venueId: v.venueId, sessionId: att.sessionId });
+          continue;
+        }
+        const attachReq = {
+          op: 'venue.attach',
+          sessionId: att.sessionId,
+          venueId: v.venueId,
+          prefix: att.prefix || v.prefix,
+          leaseId: att.leaseId,
+          expiresAt: att.leaseExpiresAt,
+          hostId,
+          hostService: hostRec?.service || s?.metadata?.hostService || 'ahp-host',
+          hostRole: hostRec?.role || s?.metadata?.hostRole || 'provider',
+          hostMachineId: hostRec?.machineId || s?.machineId || null,
+          sessionUri: s?.metadata?.sessionUri || `ahp-session:/${att.sessionId}`,
+        };
+        let isConnected = false;
+        if (typeof entry.runtime?.reconcileAttachment === 'function') {
+          const out = await entry.runtime.reconcileAttachment(attachReq);
+          if (out?.connected) { connected += 1; isConnected = true; }
+          else reconnecting += 1;
+        } else if (typeof entry.runtime?.attach === 'function') {
+          await entry.runtime.attach(attachReq);
+          connected += 1;
+          isConnected = true;
+        } else {
+          connected += 1;
+          isConnected = true;
+        }
+        // Complete Gateway confirmation for attachments that were still `pending` while this provider was offline.
+        if (isConnected && att.status === 'pending') {
+          await controlClient.call('venues.attach', {
+            sessionId: att.sessionId,
+            venueId: v.venueId,
+            prefix: attachReq.prefix,
+            ...(att.idempotencyKey ? { idempotencyKey: att.idempotencyKey } : {}),
+          }).catch(err => {
+            log({ event: 'venue-reconcile-confirm-error', venueId: v.venueId, sessionId: att.sessionId, error: err?.message || String(err) });
+          });
+        }
+        log({ event: 'venue-reconciled', venueId: v.venueId, sessionId: att.sessionId, prefix: attachReq.prefix });
+      } catch (err) {
+        skipped += 1;
+        log({ event: 'venue-reconcile-failed', venueId: v.venueId, sessionId: att.sessionId, error: err?.message || String(err) });
+      }
+    }
+
+    const summary = { attempted: activeAtts.length, connected, reconnecting, skipped };
+    if (activeAtts.length > 0) log({ event: 'venue-allocator-reconcile-complete', machineId, ...summary });
+    return summary;
+  }
+
   async function disposeAll() {
     for (const entry of [...managedVenues.values()]) {
       try { if (typeof entry.runtime?.dispose === 'function') await entry.runtime.dispose(); } catch {}
@@ -462,6 +673,8 @@ export function createWorktreeAllocator({
     sources: [...sourceMap.values()],
     managedVenues,
     provision,
+    rehydrateVenue,
+    reconcileActiveAttachments,
     setVenueRouting,
     handleAllocatorRpc,
     handleVenueRpc,
