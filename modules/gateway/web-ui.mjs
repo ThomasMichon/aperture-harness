@@ -76,7 +76,7 @@ export function createWs101SubprotocolInjector(selectedProtocol, onChunk) {
  *   and connection validation, and includes an AHP Chat UX panel targeting `/api/v1/hosts/:id/ahp`
  *   ready for off-the-shelf `@microsoft/agent-host-protocol` / `@ahpd/web` components.
  */
-export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', namespace = '' } = {}) {
+export function renderObservatoryHtml({ title = 'Aperture Workbench', namespace = '' } = {}) {
   const safeTitle = String(title).replaceAll(/[<>&"]/gu, '');
   const safeNs = /^[A-Za-z0-9._-]{1,64}$/u.test(String(namespace || '')) ? String(namespace) : '';
   return `<!doctype html>
@@ -86,143 +86,264 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>${safeTitle}</title>
   <style>
-    :root { color-scheme: dark; --bg: #0d1117; --card: #161b22; --border: #30363d; --fg: #e6edf3; --muted: #8b949e; --accent: #58a6ff; --ok: #3fb950; --bad: #f85149; --warn: #d29922; }
+    :root {
+      color-scheme: dark;
+      --bg: #0d1117;
+      --panel: #161b22;
+      --panel2: #1c2128;
+      --border: #30363d;
+      --fg: #e6edf3;
+      --muted: #8b949e;
+      --accent: #58a6ff;
+      --ok: #3fb950;
+      --bad: #f85149;
+      --warn: #d29922;
+    }
     * { box-sizing: border-box; }
-    body { margin: 0; font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: var(--bg); color: var(--fg); }
-    header { display: flex; align-items: center; justify-content: space-between; padding: 12px 20px; border-bottom: 1px solid var(--border); background: var(--card); }
-    header h1 { margin: 0; font-size: 16px; }
-    .toolbar { display: flex; gap: 8px; }
-    button { background: #21262d; color: var(--fg); border: 1px solid var(--border); border-radius: 6px; padding: 6px 12px; cursor: pointer; font-size: 13px; }
-    button.primary { background: #1f6feb; border-color: #388bfd; }
-    button.small { padding: 3px 8px; font-size: 11px; }
-    button:hover { filter: brightness(1.12); }
+    html, body { height: 100%; margin: 0; font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: var(--bg); color: var(--fg); }
+    body { display: flex; flex-direction: column; }
+    header { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 10px 18px; border-bottom: 1px solid var(--border); background: var(--panel); flex-shrink: 0; }
+    .brand { display: flex; align-items: center; gap: 14px; }
+    .brand h1 { margin: 0; font-size: 15px; font-weight: 600; letter-spacing: 0.01em; }
+    .tabs { display: flex; gap: 4px; background: var(--bg); padding: 3px; border-radius: 8px; border: 1px solid var(--border); }
+    .tab { background: transparent; border: none; color: var(--muted); padding: 5px 12px; border-radius: 6px; cursor: pointer; font-size: 13px; font-weight: 500; }
+    .tab.active { background: var(--panel2); color: var(--fg); }
+    .toolbar { display: flex; align-items: center; gap: 8px; }
+    button { background: #21262d; color: var(--fg); border: 1px solid var(--border); border-radius: 6px; padding: 6px 12px; cursor: pointer; font-size: 13px; font-family: inherit; }
+    button.primary { background: #1f6feb; border-color: #388bfd; font-weight: 500; }
+    button.small { padding: 4px 9px; font-size: 12px; }
+    button:hover:not(:disabled) { filter: brightness(1.12); }
     button:disabled { opacity: 0.5; cursor: not-allowed; }
-    main { padding: 16px 20px; display: grid; gap: 16px; max-width: 1480px; margin: 0 auto; }
+    input, select, textarea { background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 6px; padding: 7px 9px; font-size: 13px; font-family: inherit; }
+    .pill { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px; font-size: 11px; border: 1px solid var(--border); color: var(--muted); }
+    .pill.ok { color: var(--ok); border-color: rgba(63,185,80,0.5); background: rgba(63,185,80,0.08); }
+    .pill.bad { color: var(--bad); border-color: rgba(248,81,73,0.5); background: rgba(248,81,73,0.08); }
+    .pill.warn { color: var(--warn); border-color: rgba(210,153,34,0.5); background: rgba(210,153,34,0.08); }
+    .pill.accent { color: var(--accent); border-color: rgba(88,166,255,0.45); background: rgba(88,166,255,0.08); }
+
+    /* Tab 1: Clean Workspace & Chat two-pane layout */
+    #view-workbench { flex: 1; min-height: 0; display: grid; grid-template-columns: 330px 1fr; }
+    @media (max-width: 900px) { #view-workbench { grid-template-columns: 1fr; } }
+    aside.sidebar { border-right: 1px solid var(--border); background: var(--panel); display: flex; flex-direction: column; min-height: 0; }
+    .sidebar-top { padding: 14px; border-bottom: 1px solid var(--border); display: grid; gap: 10px; }
+    .create-drawer { background: var(--panel2); border: 1px solid var(--border); border-radius: 8px; padding: 12px; display: none; gap: 10px; }
+    .create-drawer.open { display: grid; }
+    label.field { display: grid; gap: 4px; font-size: 12px; color: var(--muted); }
+    details.adv { font-size: 12px; color: var(--muted); }
+    details.adv summary { cursor: pointer; user-select: none; margin-bottom: 6px; }
+    .adv-grid { display: grid; gap: 8px; padding-top: 6px; }
+    .alert { border-radius: 6px; padding: 8px 10px; font-size: 12px; display: none; }
+    .alert.show { display: block; }
+    .alert.err { background: rgba(248,81,73,0.12); border: 1px solid var(--bad); color: #ffb4ae; }
+    .alert.info { background: rgba(88,166,255,0.12); border: 1px solid var(--accent); color: #c9e1ff; }
+    .steps { display: none; gap: 4px; font-size: 12px; color: var(--muted); padding: 8px 10px; background: var(--bg); border-radius: 6px; border: 1px solid var(--border); }
+    .steps.show { display: grid; }
+    .step.active { color: var(--accent); font-weight: 500; }
+    .step.done { color: var(--ok); }
+    .step.fail { color: var(--bad); }
+
+    .session-list { flex: 1; overflow: auto; padding: 10px; display: flex; flex-direction: column; gap: 8px; }
+    .session-card { text-align: left; background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; cursor: pointer; display: grid; gap: 6px; transition: border-color 0.12s; }
+    .session-card:hover { border-color: #58a6ff88; }
+    .session-card.selected { border-color: var(--accent); background: #131d2b; }
+    .session-card .title { font-weight: 600; font-size: 13px; color: var(--fg); display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+    .session-card .meta { font-size: 11px; color: var(--muted); display: flex; gap: 8px; flex-wrap: wrap; }
+    .session-card .repos { display: flex; flex-wrap: wrap; gap: 4px; }
+    .sidebar-foot { padding: 8px 14px; border-top: 1px solid var(--border); font-size: 12px; color: var(--muted); display: flex; align-items: center; justify-content: space-between; }
+
+    /* Main chat workspace */
+    .workspace { display: flex; flex-direction: column; min-height: 0; background: var(--bg); }
+    .empty-state { flex: 1; display: grid; place-items: center; padding: 32px; }
+    .empty-card { max-width: 560px; background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 24px 28px; display: grid; gap: 14px; }
+    .empty-card h2 { margin: 0; font-size: 18px; }
+    .empty-card ol { margin: 0; padding-left: 20px; display: grid; gap: 8px; color: var(--muted); }
+    .empty-card ol strong { color: var(--fg); }
+
+    .chat-shell { flex: 1; display: none; flex-direction: column; min-height: 0; }
+    .chat-shell.active { display: flex; }
+    .session-header { padding: 12px 18px; border-bottom: 1px solid var(--border); background: var(--panel); display: grid; gap: 10px; flex-shrink: 0; }
+    .session-header-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+    .session-title-group { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .session-title-group h2 { margin: 0; font-size: 16px; }
+    .worktree-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .wt-chip { display: inline-flex; flex-direction: column; gap: 2px; padding: 5px 10px; border-radius: 8px; border: 1px solid rgba(63,185,80,0.45); background: rgba(63,185,80,0.07); font-size: 12px; }
+    .wt-chip .wt-name { font-weight: 600; color: var(--fg); }
+    .wt-chip .wt-path { font-family: ui-monospace, Consolas, monospace; font-size: 11px; color: var(--muted); }
+    .connect-repo-inline { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; }
+
+    .chat-transcript { flex: 1; overflow: auto; padding: 18px 22px; display: flex; flex-direction: column; gap: 12px; }
+    .msg { padding: 10px 14px; border-radius: 10px; border: 1px solid var(--border); white-space: pre-wrap; word-break: break-word; max-width: 860px; line-height: 1.5; }
+    .msg.user { background: #162844; border-color: #1f6feb; align-self: flex-end; }
+    .msg.assistant { background: var(--panel); align-self: flex-start; }
+    .msg.system { background: #131b26; border-style: dashed; color: var(--muted); align-self: flex-start; font-size: 13px; }
+    .msg.tool { background: #111c15; border-color: rgba(63,185,80,0.4); font-family: ui-monospace, Consolas, monospace; font-size: 12px; color: #8ddb8c; padding: 6px 10px; align-self: flex-start; }
+    .msg .who { font-size: 11px; color: var(--muted); margin-bottom: 4px; font-weight: 500; }
+
+    .composer { padding: 12px 18px; border-top: 1px solid var(--border); background: var(--panel); display: flex; gap: 10px; align-items: flex-end; flex-shrink: 0; }
+    .composer textarea { flex: 1; resize: none; min-height: 42px; max-height: 140px; }
+
+    /* Tab 2: Fleet Observatory */
+    #view-observatory { flex: 1; overflow: auto; padding: 16px 20px; display: none; gap: 16px; max-width: 1480px; width: 100%; margin: 0 auto; }
+    #view-observatory.active { display: grid; align-content: start; }
     .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px; }
-    .stat { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 12px; }
+    .stat { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 12px; }
     .stat .label { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; }
     .stat .val { font-size: 22px; font-weight: 600; margin-top: 4px; }
-    .hero { display: grid; grid-template-columns: 1fr 1.35fr; gap: 16px; }
-    @media (max-width: 980px) { .hero { grid-template-columns: 1fr; } }
-    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 16px; }
-    section { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 14px; overflow: auto; }
-    section h2 { margin: 0 0 10px; font-size: 14px; color: var(--accent); display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .obs-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 16px; }
+    section.card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 14px; overflow: auto; }
+    section.card h2 { margin: 0 0 10px; font-size: 14px; color: var(--accent); display: flex; justify-content: space-between; align-items: center; }
     table { width: 100%; border-collapse: collapse; font-size: 12px; }
     th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
     th { color: var(--muted); font-weight: 500; }
-    .pill { display: inline-block; padding: 1px 7px; border-radius: 12px; font-size: 11px; border: 1px solid var(--border); margin: 1px 3px 1px 0; }
-    .pill.ok { color: var(--ok); border-color: var(--ok); }
-    .pill.bad { color: var(--bad); border-color: var(--bad); }
-    .pill.accent { color: var(--accent); border-color: var(--accent); }
-    form.inline { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; align-items: center; }
-    form.stack { display: grid; gap: 8px; }
-    label.field { display: grid; gap: 4px; font-size: 12px; color: var(--muted); }
-    input, select, textarea { background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; font-size: 13px; font-family: inherit; }
-    .cmd-box { background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 8px; word-break: break-all; }
-    .chat-box { display: flex; flex-direction: column; gap: 8px; min-height: 320px; }
-    .chat-transcript { background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 10px; min-height: 220px; max-height: 360px; overflow: auto; display: flex; flex-direction: column; gap: 8px; font-size: 13px; }
-    .msg { padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border); white-space: pre-wrap; word-break: break-word; }
-    .msg.user { background: #16243a; border-color: #1f6feb; align-self: flex-end; max-width: 90%; }
-    .msg.assistant { background: #131820; align-self: flex-start; max-width: 95%; }
-    .msg.tool { background: #141c17; border-color: #238636; font-family: ui-monospace, Consolas, monospace; font-size: 11px; color: #8ddb8c; }
-    .msg .who { font-size: 11px; color: var(--muted); margin-bottom: 3px; }
-    .chat-input-row { display: flex; gap: 8px; }
-    .chat-input-row input { flex: 1; }
-    pre.log { background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 10px; font-size: 12px; max-height: 190px; overflow: auto; margin: 8px 0 0; }
+    pre.log { background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 10px; font-size: 12px; max-height: 220px; overflow: auto; margin: 8px 0 0; }
   </style>
 </head>
 <body>
   <header>
-    <h1>Aperture Fleet Observatory &amp; AHP Workbench</h1>
+    <div class="brand">
+      <h1>Aperture Workbench</h1>
+      <nav class="tabs" aria-label="Workbench views">
+        <button type="button" class="tab active" id="tab-workbench">Workspaces &amp; Chat</button>
+        <button type="button" class="tab" id="tab-observatory">Fleet Observatory</button>
+      </nav>
+    </div>
     <div class="toolbar">
-      <button id="btn-refresh">Refresh</button>
-      <button id="btn-validate" class="primary">Validate Connections</button>
+      <span id="hdr-health" class="pill">Loading fleet...</span>
+      <button type="button" id="btn-refresh" class="small">Refresh</button>
     </div>
   </header>
-  <main>
-    <div class="stats" id="stats"></div>
 
-    <div class="hero">
-      <section>
-        <h2>Create Repo Worktree &amp; Start Session</h2>
-        <form class="stack" id="form-worktree-session">
-          <label class="field">AHP Host
-            <select id="sel-host" required></select>
-          </label>
-          <label class="field">Initial Repository (Venue Source)
+  <div id="view-workbench">
+    <aside class="sidebar">
+      <div class="sidebar-top">
+        <button type="button" class="primary" id="btn-toggle-create">+ New Worktree Session</button>
+        <form class="create-drawer" id="form-worktree-session">
+          <label class="field">Repository to create a Git worktree for
             <select id="sel-source" required></select>
           </label>
-          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
-            <label class="field">Optional Branch Name
-              <input id="inp-wt-branch" placeholder="auto: aperture/<repo>-<id>" />
-            </label>
-            <label class="field">Optional Tool Prefix
-              <input id="inp-wt-prefix" placeholder="auto from repo" />
-            </label>
-          </div>
           <label class="field">Session Title
-            <input id="inp-wt-title" placeholder="Worktree session" />
+            <input id="inp-wt-title" placeholder="e.g. Fix login in citadel-harness" />
           </label>
-          <button type="submit" class="primary" id="btn-create-wt">Create Worktree &amp; Start Session</button>
+          <details class="adv">
+            <summary>Advanced options (Host, branch, tool prefix)</summary>
+            <div class="adv-grid">
+              <label class="field">AHP Host
+                <select id="sel-host" required></select>
+              </label>
+              <label class="field">Branch Name (optional)
+                <input id="inp-wt-branch" placeholder="auto: aperture/<repo>-<id>" />
+              </label>
+              <label class="field">Tool Prefix (optional)
+                <input id="inp-wt-prefix" placeholder="auto from repo" />
+              </label>
+            </div>
+          </details>
+          <div class="steps" id="create-steps">
+            <div class="step" id="step-1">1. Start agent session on Host</div>
+            <div class="step" id="step-2">2. Create Git worktree &amp; attach Venue tools</div>
+            <div class="step" id="step-3">3. Connect live AHP chat</div>
+          </div>
+          <div class="alert err" id="create-error"></div>
+          <div style="display:flex;gap:8px;justify-content:flex-end;">
+            <button type="button" class="small" id="btn-cancel-create">Cancel</button>
+            <button type="submit" class="primary small" id="btn-create-wt">Create &amp; Open Chat</button>
+          </div>
         </form>
-        <div id="cli-attach-banner" style="display:none;"></div>
-      </section>
+      </div>
 
-      <section class="chat-box">
-        <h2>
-          <span>Live AHP Chat <span id="chat-session-label" class="pill">No session selected</span></span>
-          <span id="chat-ws-status" class="pill">Disconnected</span>
-        </h2>
-        <div id="chat-venues-bar" style="font-size:12px;color:var(--muted);">Attached Venues: none</div>
-        <div class="chat-transcript" id="chat-transcript">
-          <div class="msg assistant"><div class="who">Aperture Workbench</div>Create a worktree session on the left (or click "Open Chat" on an existing session below). Then ask the agent to connect another repository (for example: "Connect another repo and inspect its README") — it will call <code>aperture_venues_provision</code>, create a real Git worktree, attach its zero-inference Venue tools live, and drive them immediately.</div>
+      <div class="session-list" id="session-list"></div>
+
+      <div class="sidebar-foot">
+        <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;">
+          <input type="checkbox" id="chk-show-all-sessions" />
+          <span id="lbl-hidden-count">Show older/non-AHP sessions</span>
+        </label>
+      </div>
+    </aside>
+
+    <main class="workspace">
+      <div class="empty-state" id="empty-state">
+        <div class="empty-card">
+          <h2>Start a Worktree Agent Session</h2>
+          <p style="margin:0;color:var(--muted);">Select an active session on the left, or click <strong>+ New Worktree Session</strong> to spin up a fresh workspace:</p>
+          <ol>
+            <li><strong>Creates an isolated agent session</strong> on your containerized AHP Host (<span id="empty-host-name">ahp-host</span>).</li>
+            <li><strong>Creates a real Git worktree on your workstation</strong> for the repo you choose and attaches its zero-inference file &amp; shell tools.</li>
+            <li><strong>Opens live chat right here</strong> (plus a 1-click <code>aperture gateway attach</code> command for Copilot CLI). Ask the agent anytime to <em>"connect another repo"</em> and it will create &amp; attach a second worktree automatically.</li>
+          </ol>
+          <div>
+            <button type="button" class="primary" id="btn-empty-create">+ New Worktree Session</button>
+          </div>
         </div>
-        <form class="chat-input-row" id="form-chat-send">
-          <input id="inp-chat-msg" placeholder="Ask the agent (e.g. Connect another repo and inspect its README)..." disabled />
+      </div>
+
+      <div class="chat-shell" id="chat-shell">
+        <div class="session-header">
+          <div class="session-header-row">
+            <div class="session-title-group">
+              <h2 id="chat-title">Session</h2>
+              <span id="chat-ws-status" class="pill">Disconnected</span>
+              <span id="chat-host-pill" class="pill"></span>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center;">
+              <button type="button" class="small" id="btn-copy-cli">Copy Copilot CLI Command</button>
+            </div>
+          </div>
+          <div class="worktree-bar">
+            <div id="chat-worktrees" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;"></div>
+            <form class="connect-repo-inline" id="form-quick-attach">
+              <select id="sel-attach-source" aria-label="Repository source to provision and attach to active session"></select>
+              <button type="submit" class="small" id="btn-quick-attach" disabled>+ Connect Repo Worktree</button>
+            </form>
+          </div>
+          <div class="alert err" id="chat-error"></div>
+        </div>
+
+        <div class="chat-transcript" id="chat-transcript"></div>
+
+        <form class="composer" id="form-chat-send">
+          <textarea id="inp-chat-msg" rows="2" placeholder="Message the agent (Enter to send, Shift+Enter for newline) — e.g. Connect odsp-web-harness and inspect its README..." disabled></textarea>
           <button type="submit" class="primary" id="btn-chat-send" disabled>Send</button>
         </form>
-        <form class="inline" id="form-quick-attach" style="margin:0;">
-          <select id="sel-attach-source" aria-label="Repository source to provision and attach to active session"></select>
-          <button type="submit" class="small" id="btn-quick-attach" disabled>Provision &amp; Attach Repo to Active Session</button>
-        </form>
-      </section>
-    </div>
+      </div>
+    </main>
+  </div>
 
-    <div class="grid">
-      <section>
-        <h2>Sessions &amp; Orchestration</h2>
-        <form class="inline" id="form-instantiate">
-          <input id="inp-host" placeholder="hostId" required />
-          <input id="inp-title" placeholder="Session title" />
-          <input id="inp-venue" placeholder="Optional venueId" />
-          <button type="submit" class="primary">Instantiate Session</button>
-        </form>
-        <table id="tbl-sessions"><thead><tr><th>Session</th><th>Host/Machine</th><th>Status</th><th>Attached Venues</th><th>Actions</th></tr></thead><tbody></tbody></table>
+  <div id="view-observatory">
+    <div style="display:flex;justify-content:space-between;align-items:center;">
+      <div style="color:var(--muted);font-size:13px;">Infrastructure diagnostics for Aperture Gateway, AHP Hosts, Venues, and durable Git worktrees.</div>
+      <button type="button" id="btn-validate" class="primary small">Validate All Connections</button>
+    </div>
+    <div class="stats" id="stats"></div>
+    <div class="obs-grid">
+      <section class="card">
+        <h2>AHP Hosts</h2>
+        <table id="tbl-hosts"><thead><tr><th>Host</th><th>Machine</th><th>Harness</th><th>Status</th></tr></thead><tbody></tbody></table>
       </section>
-      <section>
-        <h2>Venue Sources &amp; Active Venues</h2>
-        <table id="tbl-sources" style="margin-bottom:10px;"><thead><tr><th>Source</th><th>Machine</th><th>Repo</th><th>Default Prefix</th></tr></thead><tbody></tbody></table>
+      <section class="card">
+        <h2>Declared Repo Sources</h2>
+        <table id="tbl-sources"><thead><tr><th>Source</th><th>Machine</th><th>Repo</th><th>Prefix</th></tr></thead><tbody></tbody></table>
+      </section>
+      <section class="card">
+        <h2>Active Venues</h2>
         <table id="tbl-venues"><thead><tr><th>Venue</th><th>Machine</th><th>Prefix</th><th>State</th><th>Tools</th></tr></thead><tbody></tbody></table>
       </section>
-      <section>
-        <h2>Machines &amp; Live Roles</h2>
-        <table id="tbl-machines"><thead><tr><th>Machine</th><th>Status</th><th>Gen</th><th>Providers</th></tr></thead><tbody></tbody></table>
-      </section>
-      <section>
-        <h2>AHP Hosts</h2>
-        <table id="tbl-hosts"><thead><tr><th>Host</th><th>Machine</th><th>Harness</th><th>Live</th></tr></thead><tbody></tbody></table>
-      </section>
-      <section>
+      <section class="card">
         <h2>Repos &amp; Worktrees</h2>
         <table id="tbl-assets"><thead><tr><th>Kind</th><th>Machine</th><th>Repo</th><th>Branch / Path</th></tr></thead><tbody></tbody></table>
       </section>
-      <section>
+      <section class="card">
+        <h2>Machines &amp; Live Roles</h2>
+        <table id="tbl-machines"><thead><tr><th>Machine</th><th>Status</th><th>Gen</th><th>Providers</th></tr></thead><tbody></tbody></table>
+      </section>
+      <section class="card">
         <h2>Connection Validation &amp; Event Log</h2>
-        <div id="validation-out">Click "Validate Connections" to run multi-hop health probes.</div>
+        <div id="validation-out" style="display:grid;gap:6px;font-size:12px;">Click "Validate All Connections" to run multi-hop health probes.</div>
         <pre class="log" id="event-log"></pre>
       </section>
     </div>
-  </main>
+  </div>
+
   <script type="module">
     const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
     const launchToken = hashParams.get('token') || '';
@@ -230,10 +351,14 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
     if (launchToken || directBearer) {
       history.replaceState(null, '', window.location.pathname + window.location.search);
     }
+    const defaultNamespace = ${JSON.stringify(safeNs)};
+    const INTERACTIVE_LEASE_TTL_SEC = 14400; // 4 hours for interactive worktree sessions
+
     const logEl = document.getElementById('event-log');
     function log(line) {
       logEl.textContent = (new Date().toISOString().slice(11, 19) + ' ' + line + '\\n' + logEl.textContent).slice(0, 8000);
     }
+
     async function rpc(op, params = {}) {
       const headers = { 'Content-Type': 'application/json', 'X-Aperture-CSRF': '1' };
       if (launchToken) headers['X-Aperture-Launch-Token'] = launchToken;
@@ -250,10 +375,11 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       if (!res.ok || !data.ok) throw new Error(data.message || ('HTTP ' + res.status));
       return data.result;
     }
+
     function el(tag, text, cls) {
       const node = document.createElement(tag);
       if (cls) node.className = cls;
-      node.textContent = text ?? '';
+      if (text !== undefined && text !== null) node.textContent = text;
       return node;
     }
     function fillTable(id, rows) {
@@ -279,8 +405,50 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       }));
       if (prev && items.some(it => valueFn(it) === prev)) sel.value = prev;
     }
+    function relativeTime(iso) {
+      if (!iso) return '';
+      const sec = Math.max(0, Math.floor((Date.now() - Date.parse(iso)) / 1000));
+      if (sec < 60) return 'just now';
+      if (sec < 3600) return Math.floor(sec / 60) + 'm ago';
+      if (sec < 86400) return Math.floor(sec / 3600) + 'h ago';
+      return Math.floor(sec / 86400) + 'd ago';
+    }
+    function showAlert(id, msg) {
+      const node = document.getElementById(id);
+      if (!msg) { node.classList.remove('show'); node.textContent = ''; return; }
+      node.textContent = msg;
+      node.classList.add('show');
+    }
 
-    // --- Live AHP 1.0 WebSocket Chat Client ---
+    // --- Tab switching ---
+    const tabWb = document.getElementById('tab-workbench');
+    const tabObs = document.getElementById('tab-observatory');
+    const viewWb = document.getElementById('view-workbench');
+    const viewObs = document.getElementById('view-observatory');
+    function selectTab(which) {
+      const isWb = which === 'workbench';
+      tabWb.classList.toggle('active', isWb);
+      tabObs.classList.toggle('active', !isWb);
+      viewWb.style.display = isWb ? 'grid' : 'none';
+      viewObs.classList.toggle('active', !isWb);
+    }
+    tabWb.addEventListener('click', () => selectTab('workbench'));
+    tabObs.addEventListener('click', () => selectTab('observatory'));
+
+    // --- Create drawer toggle ---
+    const createDrawer = document.getElementById('form-worktree-session');
+    function openCreateDrawer(open) {
+      createDrawer.classList.toggle('open', open);
+      if (open) {
+        showAlert('create-error', '');
+        document.getElementById('create-steps').classList.remove('show');
+      }
+    }
+    document.getElementById('btn-toggle-create').addEventListener('click', () => openCreateDrawer(!createDrawer.classList.contains('open')));
+    document.getElementById('btn-empty-create').addEventListener('click', () => openCreateDrawer(true));
+    document.getElementById('btn-cancel-create').addEventListener('click', () => openCreateDrawer(false));
+
+    // --- State & Live AHP 1.0 WebSocket Chat ---
     let activeSnap = null;
     let chatWs = null;
     let chatSessionId = null;
@@ -293,67 +461,83 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
 
     const transcriptEl = document.getElementById('chat-transcript');
     const wsStatusEl = document.getElementById('chat-ws-status');
-    const sessLabelEl = document.getElementById('chat-session-label');
-    const venuesBarEl = document.getElementById('chat-venues-bar');
+    const chatTitleEl = document.getElementById('chat-title');
+    const chatHostPillEl = document.getElementById('chat-host-pill');
+    const chatWorktreesEl = document.getElementById('chat-worktrees');
     const chatInputEl = document.getElementById('inp-chat-msg');
     const chatSendBtn = document.getElementById('btn-chat-send');
     const quickAttachBtn = document.getElementById('btn-quick-attach');
+    const copyCliBtn = document.getElementById('btn-copy-cli');
 
-    function setWsStatus(text, ok) {
+    function setWsStatus(text, cls) {
       wsStatusEl.textContent = text;
-      wsStatusEl.className = 'pill ' + (ok === true ? 'ok' : (ok === false ? 'bad' : ''));
+      wsStatusEl.className = 'pill ' + (cls || '');
     }
     function appendChatMsg(role, who, text) {
       const box = el('div', '', 'msg ' + role);
-      box.append(el('div', who, 'who'));
+      if (who) box.append(el('div', who, 'who'));
       const body = el('div', text || '');
       box.append(body);
       transcriptEl.append(box);
       transcriptEl.scrollTop = transcriptEl.scrollHeight;
       return body;
     }
-    function renderActiveClients(clients) {
-      if (!Array.isArray(clients) || clients.length === 0) {
-        venuesBarEl.textContent = 'Attached Venues: none';
+
+    function renderSelectedWorktrees(snap) {
+      if (!chatSessionId || !snap) return;
+      const sess = snap.sessions.find(s => s.sessionId === chatSessionId);
+      const venuesById = new Map((snap.venues || []).map(v => [v.venueId, v]));
+      const activeAtts = (sess?.attachments || []).filter(a => a.status === 'attached' || a.status === 'pending');
+      if (activeAtts.length === 0) {
+        chatWorktreesEl.replaceChildren(el('span', 'No repo worktree attached yet — connect one on the right or ask the agent to connect a repo.', 'pill warn'));
         return;
       }
-      venuesBarEl.replaceChildren(el('span', 'Attached Clients / Venues: '));
-      for (const c of clients) {
-        const count = Array.isArray(c.tools) ? c.tools.length : 0;
-        venuesBarEl.append(el('span', (c.displayName || c.clientId) + ' (' + count + ' tools)', 'pill accent'));
-      }
-    }
-    const defaultNamespace = ${JSON.stringify(safeNs)};
-    function showAttachBanner(sessionId) {
-      const banner = document.getElementById('cli-attach-banner');
-      const nsFlag = defaultNamespace ? ('--namespace ' + defaultNamespace + ' ') : '';
-      const cmd = 'aperture gateway attach ' + nsFlag + '--session ' + sessionId + ' --launch-copilot';
-      banner.style.display = 'block';
-      const box = el('div', '', 'cmd-box');
-      box.append(el('span', cmd));
-      const copyBtn = el('button', 'Copy CLI', 'small');
-      copyBtn.type = 'button';
-      copyBtn.addEventListener('click', () => {
-        navigator.clipboard?.writeText(cmd).catch(() => {});
-        log('Copied CLI attach command for ' + sessionId);
+      const chips = activeAtts.map(a => {
+        const v = venuesById.get(a.venueId);
+        const repoLabel = v?.metadata?.repo || v?.sourceId || a.prefix;
+        const branchLabel = v?.metadata?.branch ? (' · ' + v.metadata.branch) : '';
+        const chip = el('div', '', 'wt-chip');
+        chip.append(el('div', repoLabel + branchLabel + ' [' + a.prefix + '_*]', 'wt-name'));
+        if (v?.workspace) chip.append(el('div', v.workspace, 'wt-path'));
+        return chip;
       });
-      box.append(copyBtn);
-      banner.replaceChildren(el('div', 'Open in Copilot CLI TUI:', 'who'), box);
+      chatWorktreesEl.replaceChildren(...chips);
     }
 
-    async function connectChatSession(sessionId, hostId, authoritativeSessionUri = null) {
+    copyCliBtn.addEventListener('click', () => {
+      if (!chatSessionId) return;
+      const nsFlag = defaultNamespace ? ('--namespace ' + defaultNamespace + ' ') : '';
+      const cmd = 'aperture gateway attach ' + nsFlag + '--session ' + chatSessionId + ' --launch-copilot';
+      navigator.clipboard?.writeText(cmd).catch(() => {});
+      const prev = copyCliBtn.textContent;
+      copyCliBtn.textContent = 'Copied CLI Command!';
+      setTimeout(() => { copyCliBtn.textContent = prev; }, 2000);
+      log('Copied CLI attach command: ' + cmd);
+    });
+
+    async function connectChatSession(session) {
+      if (!session || session.provider !== 'ahp') return;
+      const sessionId = session.sessionId;
+      const hostId = session.metadata?.hostId || session.machineId;
+      const authoritativeSessionUri = session.metadata?.sessionUri || null;
+
       if (activeWsCleanup) { activeWsCleanup('Session switched'); activeWsCleanup = null; }
       partNodes.clear();
       chatSessionId = sessionId;
       chatHostId = hostId;
       chatUri = null;
-      sessLabelEl.textContent = sessionId;
-      showAttachBanner(sessionId);
+      showAlert('chat-error', '');
+      document.getElementById('empty-state').style.display = 'none';
+      document.getElementById('chat-shell').classList.add('active');
+      chatTitleEl.textContent = session.title || ('Session ' + sessionId.slice(0, 8));
+      chatHostPillEl.textContent = 'Host: ' + hostId;
       transcriptEl.replaceChildren();
-      setWsStatus('Connecting...', null);
+      setWsStatus('Connecting...', '');
       chatInputEl.disabled = true;
       chatSendBtn.disabled = true;
       quickAttachBtn.disabled = false;
+      renderSessionList();
+      renderSelectedWorktrees(activeSnap);
 
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const wsUrl = proto + '//' + window.location.host + '/api/v1/hosts/' + encodeURIComponent(hostId) + '/ahp';
@@ -385,7 +569,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       ws.addEventListener('open', async () => {
         if (chatWs !== ws) return;
         try {
-          setWsStatus('Initializing AHP...', null);
+          setWsStatus('Initializing...', '');
           await sendWsRequest('initialize', {
             channel: 'ahp-root://',
             clientId: 'aperture-web-ui-' + Math.random().toString(16).slice(2, 8),
@@ -395,26 +579,30 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
           const sessionUri = authoritativeSessionUri || ('ahp-session:/' + sessionId);
           const sessSub = await sendWsRequest('subscribe', { channel: sessionUri });
           if (chatWs !== ws) return;
-          renderActiveClients(sessSub?.snapshot?.state?.activeClients || []);
           const defaultChat = sessSub?.snapshot?.state?.defaultChat || ('ahp-chat:/' + sessionId + '/default');
           chatUri = defaultChat;
           const chatSub = await sendWsRequest('subscribe', { channel: defaultChat });
           if (chatWs !== ws) return;
           const turns = chatSub?.snapshot?.state?.turns || [];
-          for (const t of turns) {
-            if (t.userMessage?.text) appendChatMsg('user', 'You', t.userMessage.text);
-            for (const p of (t.responseParts || [])) {
-              if (p.kind === 'markdown' && p.content) appendChatMsg('assistant', 'Agent', p.content);
+          if (turns.length === 0) {
+            appendChatMsg('system', 'Session Ready', 'Your workspace is live. Ask the agent to inspect or edit files in the attached worktree(s), or ask it to connect another repository (for example: "Connect odsp-web-harness to this session") to dynamically create and attach a second worktree.');
+          } else {
+            for (const t of turns) {
+              if (t.userMessage?.text) appendChatMsg('user', 'You', t.userMessage.text);
+              for (const p of (t.responseParts || [])) {
+                if (p.kind === 'markdown' && p.content) appendChatMsg('assistant', 'Agent', p.content);
+              }
             }
           }
-          setWsStatus('Connected (AHP 1.0)', true);
+          setWsStatus('Connected · AHP 1.0', 'ok');
           chatInputEl.disabled = false;
           chatSendBtn.disabled = false;
+          chatInputEl.focus();
           log('Connected AHP WebSocket to ' + sessionId + ' via host ' + hostId);
         } catch (err) {
           if (chatWs !== ws) return;
-          setWsStatus('Init failed', false);
-          appendChatMsg('tool', 'Error', err.message);
+          setWsStatus('Connection failed', 'bad');
+          showAlert('chat-error', 'Could not subscribe to this session on ' + hostId + ': ' + err.message + '. (If the Host container restarted, create a new worktree session.)');
           log('AHP chat init error: ' + err.message);
         }
       });
@@ -448,14 +636,14 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
           } else if (action.type === 'chat/toolCallStart' || action.type === 'chat/toolCallReady') {
             const tc = action.toolCall || action;
             const tname = tc.toolName || tc.name || action.toolName || 'tool';
-            appendChatMsg('tool', 'Tool Call', 'Running ' + tname + '...');
+            appendChatMsg('tool', '', 'Running ' + tname + '...');
           } else if (action.type === 'chat/toolCallComplete') {
             const ok = action.result?.success !== false;
             const summary = action.result?.pastTenseMessage || (ok ? 'Tool completed' : 'Tool failed');
-            appendChatMsg('tool', ok ? 'Tool Done' : 'Tool Error', summary);
+            appendChatMsg('tool', '', (ok ? '✓ ' : '✗ ') + summary);
             refresh();
           } else if (action.type === 'session/activeClientSet') {
-            log('Venue/client active on ' + sessionId + ': ' + (action.activeClient?.displayName || action.activeClient?.clientId));
+            log('Venue attached on ' + sessionId + ': ' + (action.activeClient?.displayName || action.activeClient?.clientId));
             refresh();
           }
         }
@@ -465,15 +653,14 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
         rejectAllWsPending('AHP WebSocket closed');
         if (chatWs === ws) {
           chatWs = null;
-          setWsStatus('Disconnected', false);
+          setWsStatus('Disconnected', 'bad');
           chatInputEl.disabled = true;
           chatSendBtn.disabled = true;
         }
       });
     }
 
-    document.getElementById('form-chat-send').addEventListener('submit', e => {
-      e.preventDefault();
+    function sendPrompt() {
       const text = chatInputEl.value.trim();
       if (!text || !chatWs || chatWs.readyState !== WebSocket.OPEN || !chatUri) return;
       chatInputEl.value = '';
@@ -493,32 +680,63 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
           },
         },
       }));
+    }
+    document.getElementById('form-chat-send').addEventListener('submit', e => { e.preventDefault(); sendPrompt(); });
+    chatInputEl.addEventListener('keydown', e => {
+      if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendPrompt(); }
     });
+
+    function setStepState(stepIdx, state, label) {
+      const node = document.getElementById('step-' + stepIdx);
+      node.className = 'step ' + (state || '');
+      if (label) node.textContent = label;
+    }
 
     document.getElementById('form-worktree-session').addEventListener('submit', async e => {
       e.preventDefault();
       const btn = document.getElementById('btn-create-wt');
       btn.disabled = true;
+      showAlert('create-error', '');
+      const stepsEl = document.getElementById('create-steps');
+      stepsEl.classList.add('show');
+      setStepState(1, 'active', '1. Starting session on Host...');
+      setStepState(2, '', '2. Create Git worktree & attach Venue tools');
+      setStepState(3, '', '3. Connect live AHP chat');
+
       try {
         const hostId = document.getElementById('sel-host').value;
         const sourceId = document.getElementById('sel-source').value;
         const branch = document.getElementById('inp-wt-branch').value.trim();
         const prefix = document.getElementById('inp-wt-prefix').value.trim();
-        const title = document.getElementById('inp-wt-title').value.trim() || ('Worktree: ' + sourceId);
-        log('Creating session on ' + hostId + '...');
+        const title = document.getElementById('inp-wt-title').value.trim() || (sourceId + ' worktree');
+        if (!hostId) throw new Error('No online AHP Host available.');
+        if (!sourceId) throw new Error('No repository Venue source registered.');
+
         const inst = await rpc('sessions.instantiate', { hostId, title });
         const sid = inst.session.sessionId;
-        log('Provisioning worktree & Venue for ' + sourceId + ' into ' + sid + '...');
+        setStepState(1, 'done', '✓ 1. Session created (' + sid.slice(0, 8) + ')');
+        setStepState(2, 'active', '2. Creating Git worktree for ' + sourceId + '...');
+
         const prov = await rpc('venues.provision', {
           sourceId,
           sessionId: sid,
+          ttlSec: INTERACTIVE_LEASE_TTL_SEC,
           ...(branch ? { branch } : {}),
           ...(prefix ? { prefix } : {}),
         });
-        log('Ready! Worktree ' + (prov.venue?.workspace || '') + ' attached as prefix ' + (prov.venue?.prefix || ''));
+        setStepState(2, 'done', '✓ 2. Worktree ready (' + (prov.venue?.prefix || sourceId) + '_*)');
+        setStepState(3, 'active', '3. Connecting live AHP chat...');
+
+        document.getElementById('inp-wt-title').value = '';
+        document.getElementById('inp-wt-branch').value = '';
+        document.getElementById('inp-wt-prefix').value = '';
         await refresh();
-        await connectChatSession(sid, hostId, inst.session?.metadata?.sessionUri || null);
+        const createdSess = activeSnap?.sessions?.find(s => s.sessionId === sid) || inst.session;
+        await connectChatSession(createdSess);
+        setStepState(3, 'done', '✓ 3. Live chat connected');
+        openCreateDrawer(false);
       } catch (err) {
+        showAlert('create-error', err.message);
         log('Create worktree session error: ' + err.message);
       } finally {
         btn.disabled = false;
@@ -529,95 +747,148 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       e.preventDefault();
       if (!chatSessionId) return;
       quickAttachBtn.disabled = true;
+      showAlert('chat-error', '');
       try {
         const sourceId = document.getElementById('sel-attach-source').value;
-        log('Provisioning & attaching ' + sourceId + ' to ' + chatSessionId + '...');
-        const prov = await rpc('venues.provision', { sourceId, sessionId: chatSessionId });
-        appendChatMsg('tool', 'Venue Attached', 'Created worktree ' + (prov.venue?.workspace || '') + ' and attached tools with prefix "' + (prov.venue?.prefix || '') + '".');
+        appendChatMsg('tool', '', 'Provisioning Git worktree & Venue for ' + sourceId + '...');
+        const prov = await rpc('venues.provision', {
+          sourceId,
+          sessionId: chatSessionId,
+          ttlSec: INTERACTIVE_LEASE_TTL_SEC,
+        });
+        appendChatMsg('tool', '', '✓ Attached ' + sourceId + ' (' + (prov.venue?.workspace || '') + ') with tools ' + (prov.venue?.prefix || '') + '_*');
         await refresh();
       } catch (err) {
+        showAlert('chat-error', 'Could not connect repo: ' + err.message);
         log('Quick attach error: ' + err.message);
       } finally {
         quickAttachBtn.disabled = false;
       }
     });
 
+    function renderSessionList() {
+      const listEl = document.getElementById('session-list');
+      if (!activeSnap) return;
+      const showAll = document.getElementById('chk-show-all-sessions').checked;
+      const venuesById = new Map((activeSnap.venues || []).map(v => [v.venueId, v]));
+      const allSessions = [...(activeSnap.sessions || [])].sort((a, b) => Date.parse(b.createdAt || 0) - Date.parse(a.createdAt || 0));
+      const ahpActive = allSessions.filter(s => s.provider === 'ahp' && s.status !== 'closed');
+      const hiddenCount = allSessions.length - ahpActive.length;
+      document.getElementById('lbl-hidden-count').textContent = hiddenCount > 0
+        ? ('Show older/non-AHP sessions (' + hiddenCount + ')')
+        : 'Show older/non-AHP sessions';
+
+      const visible = showAll ? allSessions : ahpActive;
+      if (visible.length === 0) {
+        listEl.replaceChildren(el('div', 'No active worktree sessions yet. Click "+ New Worktree Session" above to start one.', 'pill'));
+        return;
+      }
+      listEl.replaceChildren(...visible.map(s => {
+        const isAhp = s.provider === 'ahp';
+        const card = el('button', '', 'session-card' + (s.sessionId === chatSessionId ? ' selected' : ''));
+        card.type = 'button';
+        card.disabled = !isAhp;
+        const titleRow = el('div', '', 'title');
+        titleRow.append(el('span', s.title || ('Session ' + s.sessionId.slice(0, 8))));
+        titleRow.append(el('span', isAhp ? s.status : s.provider, 'pill ' + (isAhp && s.status === 'active' ? 'ok' : '')));
+        card.append(titleRow);
+
+        const activeAtts = (s.attachments || []).filter(a => a.status === 'attached' || a.status === 'pending');
+        const reposRow = el('div', '', 'repos');
+        if (activeAtts.length > 0) {
+          for (const a of activeAtts) {
+            const v = venuesById.get(a.venueId);
+            const name = v?.sourceId || a.prefix;
+            reposRow.append(el('span', name, 'pill ok'));
+          }
+        } else if (isAhp) {
+          reposRow.append(el('span', 'No repo attached', 'pill warn'));
+        }
+        card.append(reposRow);
+
+        const meta = el('div', '', 'meta');
+        meta.append(
+          el('span', s.metadata?.hostId || s.machineId),
+          el('span', s.sessionId.slice(0, 8)),
+          el('span', relativeTime(s.createdAt)),
+        );
+        card.append(meta);
+        if (isAhp) card.addEventListener('click', () => connectChatSession(s));
+        return card;
+      }));
+    }
+    document.getElementById('chk-show-all-sessions').addEventListener('change', renderSessionList);
+
     async function refresh() {
       try {
         const snap = await rpc('observatory.snapshot', {});
         activeSnap = snap;
         const c = snap.summary?.counts || {};
+        const onlineHosts = (snap.hosts || []).filter(h => h.status !== 'offline');
+        const hdrHealth = document.getElementById('hdr-health');
+        if (onlineHosts.length > 0 && (snap.venueSources || []).length > 0) {
+          hdrHealth.textContent = onlineHosts.length + ' Host ready · ' + snap.venueSources.length + ' repos available';
+          hdrHealth.className = 'pill ok';
+        } else {
+          hdrHealth.textContent = onlineHosts.length + ' Host(s) · ' + (snap.venueSources || []).length + ' repo source(s)';
+          hdrHealth.className = 'pill warn';
+        }
+        if (onlineHosts[0]) {
+          document.getElementById('empty-host-name').textContent = onlineHosts[0].hostId;
+        }
+
+        populateSelect('sel-host', onlineHosts.length ? onlineHosts : (snap.hosts || []), h => h.hostId + ' (' + h.machineId + ')', h => h.hostId);
+        populateSelect('sel-source', snap.venueSources || [], s => (s.sourceId || s.repo) + ' (' + (s.repo || '') + ')', s => s.sourceId);
+        populateSelect('sel-attach-source', snap.venueSources || [], s => s.sourceId || s.repo, s => s.sourceId);
+
+        renderSessionList();
+        renderSelectedWorktrees(snap);
+
+        // Observatory diagnostics tab
         const stats = [
           ['Machines', (c.onlineMachines ?? 0) + '/' + (c.machines ?? 0)],
-          ['Live Roles', snap.roles.length],
-          ['AHP Hosts', snap.hosts.length],
-          ['Repo Sources', snap.venueSources.length],
-          ['Venues', snap.venues.length],
-          ['Worktrees', snap.worktrees.length],
-          ['Sessions', snap.sessions.length],
+          ['Live Roles', (snap.roles || []).length],
+          ['AHP Hosts', (snap.hosts || []).length],
+          ['Repo Sources', (snap.venueSources || []).length],
+          ['Venues', (snap.venues || []).length],
+          ['Worktrees', (snap.worktrees || []).length],
+          ['Sessions', (snap.sessions || []).length],
         ];
         document.getElementById('stats').replaceChildren(...stats.map(([l, v]) => {
           const box = el('div', '', 'stat');
           box.append(el('div', l, 'label'), el('div', String(v), 'val'));
           return box;
         }));
-
-        const onlineHosts = snap.hosts.filter(h => h.status !== 'offline');
-        populateSelect('sel-host', onlineHosts.length ? onlineHosts : snap.hosts, h => h.hostId + ' (' + h.machineId + ', ' + h.harnessMode + ')', h => h.hostId);
-        populateSelect('sel-source', snap.venueSources, s => (s.repo || s.sourceId) + ' @ ' + s.machineId + ' [' + (s.defaultPrefix || s.sourceId) + ']', s => s.sourceId);
-        populateSelect('sel-attach-source', snap.venueSources, s => (s.repo || s.sourceId) + ' @ ' + s.machineId, s => s.sourceId);
-
-        fillTable('tbl-machines', snap.machines.map(m => [
+        fillTable('tbl-machines', (snap.machines || []).map(m => [
           m.machineId,
           el('span', m.status, 'pill ' + (m.status === 'online' ? 'ok' : 'bad')),
           m.generation,
           (m.providers || []).map(p => p.service + '/' + p.role).join(', '),
         ]));
-        fillTable('tbl-hosts', snap.hosts.map(h => [
+        fillTable('tbl-hosts', (snap.hosts || []).map(h => [
           h.hostId, h.machineId, h.harnessMode,
           el('span', h.liveProvider ? 'live' : 'offline', 'pill ' + (h.liveProvider ? 'ok' : 'bad')),
         ]));
-        fillTable('tbl-sources', snap.venueSources.map(s => [
+        fillTable('tbl-sources', (snap.venueSources || []).map(s => [
           s.sourceId, s.machineId, s.repo || '-', s.defaultPrefix || '-',
         ]));
-        fillTable('tbl-venues', snap.venues.map(v => [
+        fillTable('tbl-venues', (snap.venues || []).map(v => [
           v.venueId, v.machineId, v.prefix, v.state, (v.tools || []).length,
         ]));
-        fillTable('tbl-assets', [...snap.repos, ...snap.worktrees].map(a => [
+        fillTable('tbl-assets', [...(snap.repos || []), ...(snap.worktrees || [])].map(a => [
           a.kind, a.machineId, a.repo || '-', (a.branch ? a.branch + ' · ' : '') + a.path,
         ]));
-        fillTable('tbl-sessions', snap.sessions.map(s => {
-          const hostId = s.metadata?.hostId || s.machineId;
-          const openBtn = el('button', 'Open Chat', 'small primary');
-          openBtn.type = 'button';
-          openBtn.addEventListener('click', () => connectChatSession(s.sessionId, hostId, s.metadata?.sessionUri || null));
-          const attPills = el('div', '');
-          if (s.attachments && s.attachments.length) {
-            for (const a of s.attachments) attPills.append(el('span', a.prefix + ' (' + a.status + ')', 'pill accent'));
-          } else {
-            attPills.textContent = '-';
-          }
-          return [s.sessionId, hostId, s.status, attPills, openBtn];
-        }));
-        if (chatSessionId) {
-          const liveSess = snap.sessions.find(s => s.sessionId === chatSessionId);
-          if (liveSess && liveSess.attachments) {
-            venuesBarEl.replaceChildren(el('span', 'Attached Venues: '));
-            if (liveSess.attachments.length === 0) venuesBarEl.append(el('span', 'none'));
-            for (const a of liveSess.attachments) {
-              venuesBarEl.append(el('span', a.prefix + ' → ' + a.venueId + ' (' + a.status + ')', 'pill ok'));
-            }
-          }
-        }
         log('Refreshed observatory (rev ' + (snap.summary?.revision ?? 0) + ')');
       } catch (err) {
         log('Refresh error: ' + err.message);
       }
     }
+
     document.getElementById('btn-refresh').addEventListener('click', refresh);
     document.getElementById('btn-validate').addEventListener('click', async () => {
       try {
-        const res = await rpc('connections.validate', {});
+        const firstHost = activeSnap?.hosts?.[0]?.hostId;
+        const res = await rpc('connections.validate', firstHost ? { hostId: firstHost, requireVault: true } : {});
         const out = document.getElementById('validation-out');
         out.replaceChildren(...res.checks.map(ch => {
           const row = el('div', '');
@@ -627,23 +898,6 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
         log('Validation: ' + (res.ok ? 'PASS' : 'FAIL'));
       } catch (err) {
         log('Validate error: ' + err.message);
-      }
-    });
-    document.getElementById('form-instantiate').addEventListener('submit', async e => {
-      e.preventDefault();
-      const hostId = document.getElementById('inp-host').value.trim();
-      const title = document.getElementById('inp-title').value.trim();
-      const venueId = document.getElementById('inp-venue').value.trim();
-      try {
-        const res = await rpc('sessions.instantiate', {
-          hostId,
-          ...(title ? { title } : {}),
-          ...(venueId ? { venueIds: [venueId] } : {}),
-        });
-        log('Instantiated ' + res.session.sessionId + ' on ' + hostId + ' (AHP proxy: ' + res.ahpProxyPath + ')');
-        await refresh();
-      } catch (err) {
-        log('Instantiate error: ' + err.message);
       }
     });
     refresh();
