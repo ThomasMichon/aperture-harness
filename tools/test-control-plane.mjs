@@ -954,7 +954,7 @@ test('AHP continuation coalescing and loopback chat/turnStarted dispatch', async
   assert.equal(ahpDispatched[0].action._meta['aperture.hostContinuation'], true);
 });
 
-test('Session lifecycle (stop/resume/close with claim gate), fuzzy venueSources.list, and allocator restart continuity', async () => {
+test('[os-boundary] Session lifecycle (stop/resume/close with claim gate), fuzzy venueSources.list, and allocator restart continuity', async () => {
   // Full Gateway integration: fuzzy venueSources.list, Stop -> Resume -> Close claim gate, and Allocator restart continuity
   const tmp = makeTempDir('ap-ctrl-lifecycle-');
   const repoAnchor = join(tmp, 'repo-demo');
