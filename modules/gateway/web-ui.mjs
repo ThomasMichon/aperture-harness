@@ -76,9 +76,10 @@ export function createWs101SubprotocolInjector(selectedProtocol, onChunk) {
  *   and connection validation, and includes an AHP Chat UX panel targeting `/api/v1/hosts/:id/ahp`
  *   ready for off-the-shelf `@microsoft/agent-host-protocol` / `@ahpd/web` components.
  */
-export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', namespace = '' } = {}) {
+export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', namespace = '', embeddedLaunchToken = '' } = {}) {
   const safeTitle = String(title).replaceAll(/[<>&"]/gu, '');
   const safeNs = /^[A-Za-z0-9._-]{1,64}$/u.test(String(namespace || '')) ? String(namespace) : '';
+  const safeEmbeddedToken = /^[A-Fa-f0-9]{32,128}$/u.test(String(embeddedLaunchToken || '')) ? String(embeddedLaunchToken) : '';
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -346,9 +347,10 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
 
   <script type="module">
     const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
-    const launchToken = hashParams.get('token') || '';
+    const embeddedToken = ${JSON.stringify(safeEmbeddedToken)};
+    const launchToken = hashParams.get('token') || embeddedToken || '';
     let directBearer = hashParams.get('bearer') || '';
-    if (launchToken || directBearer) {
+    if (hashParams.get('token') || hashParams.get('bearer')) {
       history.replaceState(null, '', window.location.pathname + window.location.search);
     }
     const defaultNamespace = ${JSON.stringify(safeNs)};
@@ -974,7 +976,7 @@ export async function startLocalUiProxy({
   namespace = '',
 } = {}) {
   const controlClient = createGatewayControlClient({ pipePath, connector });
-  const html = renderObservatoryHtml({ title, namespace });
+  const html = renderObservatoryHtml({ title, namespace, embeddedLaunchToken: launchToken });
   let boundPort = port;
 
   function isValidHostHeader(hostHeader) {
@@ -1003,13 +1005,14 @@ export async function startLocalUiProxy({
         return;
       }
 
-      // Serve the static UI shell at `/` or `/ui` (contains zero privileged data until token-authorized API fetch).
+      // Serve the static UI shell at `/` or `/ui` (localhost-only, SOP + frame-ancestors protected so
+      // users can bookmark/refresh http://127.0.0.1:<port> directly with zero bearer-token prompts).
       if (req.method === 'GET' && (reqUrl.pathname === '/' || reqUrl.pathname === '/ui' || reqUrl.pathname === '/ui/')) {
         res.writeHead(200, {
           'Content-Type': 'text/html; charset=utf-8',
           'Cache-Control': 'no-store',
           'X-Frame-Options': 'DENY',
-          'Content-Security-Policy': "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self' ws:;",
+          'Content-Security-Policy': "default-src 'self'; frame-ancestors 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self' ws:;",
         });
         res.end(html);
         return;
