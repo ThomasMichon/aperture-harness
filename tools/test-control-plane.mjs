@@ -661,6 +661,40 @@ test('[os-boundary] venues.provision + createWorktreeAllocator: creates real mul
     const liveSess = snap.sessions.find(s => s.sessionId === 'sess-two-repo');
     assert.equal(liveSess.attachments.length, 2);
 
+    // venues.renew extends attachment lease, persists connectivity health telemetry, and enforces leaseId & RBAC
+    const renewed = await ctrl.call('venues.renew', {
+      attachmentId: provAlpha.attachment.attachmentId,
+      leaseId: provAlpha.attachment.leaseId,
+      ttlSec: 7200,
+      health: 'reconnecting',
+      reconnectCount: 2,
+      lastError: 'transient stream reset',
+    });
+    assert.equal(renewed.connectivity.health, 'reconnecting');
+    assert.equal(renewed.connectivity.reconnectCount, 2);
+    assert.equal(renewed.connectivity.lastError, 'transient stream reset');
+    assert.ok(Date.parse(renewed.leaseExpiresAt) > Date.parse(provAlpha.attachment.leaseExpiresAt));
+
+    const recovered = await ctrl.call('venues.renew', {
+      venueId: provAlpha.venue.venueId,
+      sessionId: 'sess-two-repo',
+      leaseId: provAlpha.attachment.leaseId,
+      ttlSec: 7200,
+      health: 'connected',
+      reconnectCount: 2,
+    });
+    assert.equal(recovered.connectivity.health, 'connected');
+    assert.equal(recovered.connectivity.lastError, null);
+
+    await assert.rejects(
+      () => ctrl.call('venues.renew', { attachmentId: provAlpha.attachment.attachmentId, leaseId: 'vlease-wrong' }),
+      err => err.code === 'conflict',
+    );
+    await assert.rejects(
+      () => roCtrl.call('venues.renew', { attachmentId: provAlpha.attachment.attachmentId, leaseId: provAlpha.attachment.leaseId }),
+      err => err.code === 'forbidden',
+    );
+
     // Web UI shell includes worktree-session form, live AHP Chat panel, and configured namespace CLI command
     const html = renderObservatoryHtml({ title: 'Test Observatory', namespace: 'demo-ns' });
     assert.match(html, /form-worktree-session/u);

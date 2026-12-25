@@ -193,6 +193,7 @@ export async function main(argv) {
         branch,
         sdkDir,
         connector,
+        controlClient,
         onLog: log,
       }),
     });
@@ -241,6 +242,7 @@ export async function main(argv) {
       branch: typeof flags.branch === 'string' ? flags.branch : null,
       sdkDir,
       connector,
+      controlClient,
       onLog: log,
     });
 
