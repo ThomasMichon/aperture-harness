@@ -49,3 +49,4 @@ No fifth host daemon, host-side agent orchestrator, or host-side Python/npm pack
 - [Aperture AHP Hosts, Venues & Windows](ahp-hosts-and-venues.md)
 - [Aperture Service-API-First Control Plane, Web Observatory & Client Surfaces](control-plane-and-ui.md)
 - [Aperture Ownership, Claims & Fleet Topology](ownership-and-topology.md)
+- [Aperture Multi-Forge Repositories, Working Sets & PRs-as-Conversations](forges-repos-and-pull-requests.md)
