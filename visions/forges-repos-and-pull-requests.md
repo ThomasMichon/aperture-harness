@@ -18,7 +18,7 @@ Every repository—whether pre-declared in a project or resolved ad hoc from an 
 |---|---|
 | `repoKey` | Deterministic canonical key: `<forge>:<instance>/<namespace>/<repo>`, where `<instance>` encodes normalized `host[:port][/basePath]` (for example `github:github.com/example-org/app`, `ado:dev.azure.com/example-org/example-proj/web`, `gitea:gitea.example.net:3000/git/team/service`) so distinct self-hosted instances on different ports or sub-paths never collide. |
 | `forgeKind` | Explicit adapter family: `github` (personal, EMU, GHE), `ado`, or `gitea` (Gitea / Forgejo). |
-| `instance` | Normalized forge instance identity (`host[:port][/basePath]`, omitting default ports `443`/`80`; never inferred ambiguously from bare `owner/repo` when multiple instances exist). |
+| `instance` | Normalized forge instance identity (`host[:port][/basePath]`, omitting only the scheme's default port—such as `443` for `https:` or `22` for `ssh:`—and retaining all non-default ports; never inferred ambiguously from bare `owner/repo` when multiple instances exist). |
 | `cloneUrl` | Canonical HTTPS or SSH clone URL with zero embedded credentials. |
 | `defaultBranch` | Authoritative integration branch (for example `main` or `dev`). |
 | `accountBinding` | Explicit **Aperture Vault** credential binding resolved via deterministic precedence (`repoKey` > `<forge>:<instance>/<owner>/*` > `<forge>:<instance>` > default), keeping long-lived reusable secrets confined host-side while projecting short-lived, scope-bound credentials over authenticated Gateway streams to containerized forge adapters and worktree operations (`visions/vault.md`). |
