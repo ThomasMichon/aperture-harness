@@ -292,6 +292,37 @@ export const CONTROL_OPERATIONS = Object.freeze([
     },
   },
   {
+    op: 'sessions.send',
+    mcpName: 'aperture_sessions_send',
+    mutating: true,
+    description: 'Send a user chat message to a live agent session. With wait=true, blocks until the turn completes and returns the agent reply and tool calls; otherwise returns once the turn has started.',
+    inputSchema: {
+      type: 'object',
+      required: ['sessionId', 'text'],
+      properties: {
+        sessionId: { type: 'string' },
+        text: { type: 'string', description: 'Non-empty user message text.' },
+        wait: { type: 'boolean', description: 'Wait for the turn to complete (default false).' },
+        timeoutMs: { type: 'integer', minimum: 1000, maximum: 120000, description: 'Maximum wait for turn completion when wait=true (default 60000).' },
+        idempotencyKey: { type: 'string', maxLength: 256, description: 'Optional retry key. Retrying with the same key returns or awaits the original turn instead of sending a duplicate message.' },
+      },
+    },
+  },
+  {
+    op: 'sessions.transcript',
+    mcpName: 'aperture_sessions_transcript',
+    mutating: false,
+    description: 'Read the most recent chat turns (prompts, agent replies, and tool calls) of a live agent session, bounded by limit.',
+    inputSchema: {
+      type: 'object',
+      required: ['sessionId'],
+      properties: {
+        sessionId: { type: 'string' },
+        limit: { type: 'integer', minimum: 1, maximum: 200, description: 'Number of most recent turns to return (default 50).' },
+      },
+    },
+  },
+  {
     op: 'attachments.list',
     mcpName: 'aperture_attachments_list',
     mutating: false,
@@ -654,7 +685,7 @@ export function createControlPlane({
   // Application-level JSON-RPC exchange over a Hub-initiated provider stream.
   // Used for Vault (`{ op: "status" }`), Host session creation (`{ op: "session.create", ... }`),
   // Host readiness (`{ op: "ping" }`), and Venue readiness/attachment (`{ op: "status" | "venue.attach" }`).
-  async function requestProviderJsonRpc({ service, role = null, machineId = null, actor, request, timeoutMs = 3000 }) {
+  async function requestProviderJsonRpc({ service, role = null, machineId = null, actor, request, timeoutMs = 3000, maxReplyBytes = 128 * 1024 }) {
     if (typeof openHubStream !== 'function') {
       return { ok: false, code: 'probe-unavailable', message: 'Hub stream probing is unavailable' };
     }
@@ -705,8 +736,8 @@ export function createControlPlane({
         if (settled) return;
         const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
         totalBytes += buf.length;
-        if (totalBytes > 128 * 1024) {
-          finish({ ok: false, code: 'reply-too-large', message: `Provider "${service}" reply exceeded 128 KiB` });
+        if (totalBytes > maxReplyBytes) {
+          finish({ ok: false, code: 'reply-too-large', message: `Provider "${service}" reply exceeded ${maxReplyBytes} bytes` });
           return;
         }
         chunks.push(buf);
@@ -725,6 +756,21 @@ export function createControlPlane({
         finish({ ok: false, code: 'write-failed', message: err.message });
       }
     });
+  }
+
+  // Resolves a session's owning Host for chat operations after machine and ownership checks.
+  function resolveChatHost(store, sid, actor, admin) {
+    const sess = store.getSession(sid);
+    if (!sess) throw new StateStoreError('not-found', `Session not found: ${sid}`);
+    assertMachineAuthorized(sess.machineId, actor, admin);
+    assertOwnedOrAdmin(sess, actor, admin, `session "${sid}"`);
+    const hostId = typeof sess.metadata?.hostId === 'string' ? sess.metadata.hostId.trim() : '';
+    const hostRec = hostId ? store.getHost(hostId) : null;
+    if (!hostRec) throw new StateStoreError('host-unavailable', `AHP Host for session "${sid}" is not registered`);
+    const hostControlService = typeof hostRec.metadata?.controlService === 'string' && hostRec.metadata.controlService.trim()
+      ? hostRec.metadata.controlService.trim()
+      : hostRec.service;
+    return { sess, hostRec, hostControlService };
   }
 
   async function dispatch(request, actor) {
@@ -1639,6 +1685,81 @@ export function createControlPlane({
               releasedClaims,
             };
           });
+          break;
+        }
+        case 'sessions.send': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing session send');
+          }
+          const sid = typeof params.sessionId === 'string' ? params.sessionId.trim() : '';
+          if (!sid) throw new StateStoreError('invalid-input', 'sessions.send requires sessionId');
+          if (typeof params.text !== 'string' || !params.text.trim()) {
+            throw new StateStoreError('invalid-input', 'sessions.send requires non-empty text');
+          }
+          if (params.wait !== undefined && typeof params.wait !== 'boolean') {
+            throw new StateStoreError('invalid-input', 'sessions.send wait must be a boolean');
+          }
+          const timeoutMs = params.timeoutMs === undefined ? 60_000 : params.timeoutMs;
+          if (!Number.isInteger(timeoutMs) || timeoutMs < 1000 || timeoutMs > 120_000) {
+            throw new StateStoreError('invalid-input', 'sessions.send timeoutMs must be an integer between 1000 and 120000');
+          }
+          if (params.idempotencyKey !== undefined && (typeof params.idempotencyKey !== 'string' || !params.idempotencyKey.trim() || params.idempotencyKey.length > 256)) {
+            throw new StateStoreError('invalid-input', 'sessions.send idempotencyKey must be a non-empty string of at most 256 characters');
+          }
+          const wait = params.wait === true;
+          const { sess, hostRec, hostControlService } = resolveChatHost(store, sid, actor, admin);
+          if (sess.status === 'closed' || sess.status === 'suspended') {
+            throw new StateStoreError('conflict', `Session "${sid}" is ${sess.status}; resume it before sending messages`);
+          }
+          // Keys are scoped to the caller so one principal cannot collide with or replay another's sends.
+          const scopedIdempotencyKey = typeof params.idempotencyKey === 'string'
+            ? createHash('sha256').update(`${actor.principal}\0${params.idempotencyKey.trim()}`).digest('hex')
+            : undefined;
+          const reply = await requestProviderJsonRpc({
+            service: hostControlService,
+            role: hostRec.role,
+            machineId: hostRec.machineId,
+            actor,
+            request: { op: 'session.send', sessionId: sid, text: params.text, wait, timeoutMs, idempotencyKey: scopedIdempotencyKey },
+            timeoutMs: wait ? timeoutMs + 5000 : 5000,
+            maxReplyBytes: MAX_CONTROL_REPLY_BYTES,
+          });
+          if (reply.ok !== true) {
+            throw new StateStoreError(reply.code || 'host-send-failed', `AHP Host "${hostRec.hostId}" did not send to session "${sid}": ${reply.message || 'no reply'}`);
+          }
+          result = {
+            sessionId: sid,
+            turnId: reply.turnId,
+            status: reply.status,
+            waited: wait,
+            deduplicated: reply.deduplicated === true,
+            reply: reply.reply ?? null,
+            truncated: reply.truncated === true,
+            toolCalls: reply.toolCalls ?? [],
+          };
+          break;
+        }
+        case 'sessions.transcript': {
+          const sid = typeof params.sessionId === 'string' ? params.sessionId.trim() : '';
+          if (!sid) throw new StateStoreError('invalid-input', 'sessions.transcript requires sessionId');
+          const limit = params.limit === undefined ? 50 : params.limit;
+          if (!Number.isInteger(limit) || limit < 1 || limit > 200) {
+            throw new StateStoreError('invalid-input', 'sessions.transcript limit must be an integer between 1 and 200');
+          }
+          const { hostRec, hostControlService } = resolveChatHost(store, sid, actor, admin);
+          const reply = await requestProviderJsonRpc({
+            service: hostControlService,
+            role: hostRec.role,
+            machineId: hostRec.machineId,
+            actor,
+            request: { op: 'session.transcript', sessionId: sid, limit },
+            timeoutMs: 5000,
+            maxReplyBytes: MAX_CONTROL_REPLY_BYTES,
+          });
+          if (reply.ok !== true) {
+            throw new StateStoreError(reply.code || 'host-transcript-failed', `AHP Host "${hostRec.hostId}" could not read transcript for session "${sid}": ${reply.message || 'no reply'}`);
+          }
+          result = { sessionId: sid, totalTurns: reply.totalTurns, turns: reply.turns };
           break;
         }
         case 'attachments.list':
@@ -2648,7 +2769,9 @@ export function createGatewayControlClient({
     const id = randomUUID();
     const defaultOpTimeout = op === 'venues.provision'
       ? Math.max(timeoutMs, 65_000)
-      : (['venues.attach', 'sessions.instantiate', 'sessions.resume', 'sessions.stop', 'sessions.close'].includes(op) ? Math.max(timeoutMs, 25_000) : timeoutMs);
+      : (op === 'sessions.send' && params.wait === true)
+        ? Math.max(timeoutMs, (Number.isInteger(params.timeoutMs) ? params.timeoutMs : 60_000) + 10_000)
+        : (['venues.attach', 'sessions.instantiate', 'sessions.resume', 'sessions.stop', 'sessions.close'].includes(op) ? Math.max(timeoutMs, 25_000) : timeoutMs);
     const effectiveTimeoutMs = Number.isFinite(callOpts.timeoutMs) ? callOpts.timeoutMs : defaultOpTimeout;
     const payload = Buffer.from(`${JSON.stringify({ id, op, params })}\n`, 'utf8');
     return new Promise((resolve, reject) => {
