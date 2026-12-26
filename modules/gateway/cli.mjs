@@ -900,6 +900,43 @@ export async function main(argv) {
     return;
   }
 
+  if (command === 'chat') {
+    const sessionId = positional[1];
+    const message = positional[2];
+    if (!sessionId || typeof message !== 'string') {
+      throw new Error('Usage: gateway chat <sessionId> <message> [--wait] [--timeout <ms>]');
+    }
+    const pipePath = resolveClientPipe(flags, runtimeDir);
+    const { createGatewayControlClient } = await import('./control-api.mjs');
+    const client = createGatewayControlClient({ pipePath });
+    try {
+      const params = { sessionId, text: message, wait: parseOptionalBool(flags.wait, 'wait') === true };
+      if (flags.timeout !== undefined) params.timeoutMs = Number(flags.timeout);
+      const result = await client.call('sessions.send', params);
+      console.log(JSON.stringify({ ok: true, op: 'sessions.send', result }, null, 2));
+    } finally {
+      client.close();
+    }
+    return;
+  }
+
+  if (command === 'transcript') {
+    const sessionId = positional[1];
+    if (!sessionId) throw new Error('Usage: gateway transcript <sessionId> [--limit <n>]');
+    const pipePath = resolveClientPipe(flags, runtimeDir);
+    const { createGatewayControlClient } = await import('./control-api.mjs');
+    const client = createGatewayControlClient({ pipePath });
+    try {
+      const params = { sessionId };
+      if (flags.limit !== undefined) params.limit = Number(flags.limit);
+      const result = await client.call('sessions.transcript', params);
+      console.log(JSON.stringify({ ok: true, op: 'sessions.transcript', result }, null, 2));
+    } finally {
+      client.close();
+    }
+    return;
+  }
+
   if (command === 'mcp') {
     const pipePath = resolveClientPipe(flags, runtimeDir);
     const { runControlMcpStdio } = await import('./control-mcp.mjs');

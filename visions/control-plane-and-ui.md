@@ -55,7 +55,7 @@ Every client surface triggers the same Control Plane mutations:
 
 ### 3. Scriptable CLI, Rich TTY Observatory & CLI Launcher
 
-- **Scriptable CLI:** Thin commands (`gateway api <op>`, `gateway observatory`, `gateway ui`, `gateway mcp`, `gateway attach`) speak `gateway-control/1` over the local Gateway Connector pipe with strict JSON output for automation.
+- **Scriptable CLI:** Thin commands (`gateway api <op>`, `gateway observatory`, `gateway chat <sessionId> <message> [--wait]`, `gateway transcript <sessionId>`, `gateway ui`, `gateway mcp`, `gateway attach`) speak `gateway-control/1` over the local Gateway Connector pipe with strict JSON output for automation.
 - **Rich interactive TTY app:** A terminal-native observatory equivalent to `worktree-manager` renders the live fleet tree (machines, hosts, venues, repos, worktrees, sessions), runs connection validation, attaches venues, and opens sessions directly from a terminal.
 - **CLI Launcher & SDK Client path:** Launching into a live session from the terminal opens a loopback Gateway relay (`127.0.0.1:<ephemeralPort>`) and connects stock **`copilot --ahp ws://127.0.0.1:<port> --resume <sessionId>`** as a zero-tool AHP Window. Where terminal launcher ergonomics exceed stock `--ahp` flags (for example automatic model-list advertisement, inline venue switching, or custom session pickers), Aperture evaluates embedding a lightweight **`@microsoft/copilot-sdk` / `@microsoft/agent-host-protocol` CLI client** on the same Gateway relay while keeping stock `copilot --ahp` supported as a first-class window.
 
