@@ -10,6 +10,19 @@ A Switchframe-managed suite of composable tools, services, and plugins for conta
 - **Vault (`modules/vault/`)** — thin host auth relay brokering short-lived, scope-bound credentials on demand into Gateway and containerized MCP proxies.
 - **Bridge (`modules/bridge/`)** — stateless, replaceable OCI container satellite hosting pluggable agent session backends (`stdio-ndjson` AHP/SDK workers and headless command adapters), queued task dispatch, cross-machine peer messaging/asks, and exactly-once handoff batons backed solely by Gateway's central `gateway-state` store.
 - **Chamber (`modules/chamber/`)** — stateless, replaceable OCI container satellite for isolated build/test/worktree workspaces bind-mounting tracked host paths, stateless Git asset probing into Gateway `assets`, per-repo account scoping, PR lifecycle plans/publication, and exclusive Gateway-tracked asset leases.
+- **Search (`modules/search/`, `search`)** — stateless, replaceable OCI container satellite providing hybrid lexical/semantic search.
+- **Chronicle (`modules/chronicle/`, `chronicle`)** — stateless, replaceable OCI container satellite providing session digests, ramp-up, and quota tracking.
+- **AHP (`modules/ahp/`, `ahp`)** — command module for the AHP workflow.
+
+## Containers
+
+The suite declares these OCI containers: `aperture-gateway` (tunnel hub and central state store), `aperture-bridge`, `aperture-chamber`, `aperture-search`, and `aperture-chronicle`.
+
+## Background services and jobs
+
+- **`gateway-connector`** — service running `gateway connect`, paired with the host-native connector. Uses peer-restart switchover with a 15s drain and heartbeat-file readiness.
+- **`vault-relay`** — service running `vault serve`. Uses peer-restart switchover with a 10s drain and heartbeat-file readiness.
+- **`gantry-maintain-auto`** — job running `gantry maintain --auto-non-admin` every 300s, with overlap skipped and a 120s timeout.
 
 ## Design principles
 
