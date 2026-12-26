@@ -1860,6 +1860,7 @@ export function createControlPlane({
           const allSessions = store.listSessions({}).filter(s => {
             if (s.provider !== 'ahp') return false;
             if (s.status !== 'active' && s.status !== 'idle' && s.status !== 'starting') return false;
+            if (!admin && s.owner && s.owner !== actor.principal) return false;
             const sHostId = s.metadata?.hostId || s.machineId;
             if (hostIds.size > 0 && hostIds.has(sHostId)) return true;
             if (targetMachineId) {
@@ -1871,6 +1872,7 @@ export function createControlPlane({
           });
 
           for (const s of allSessions) {
+            assertMachineAuthorized(s.machineId, actor, admin);
             await withSessionLifecycleLock(s.sessionId, async () => {
               const latest = store.getSession(s.sessionId);
               if (!latest || latest.status === 'closed' || latest.status === 'suspended') return;
@@ -1881,22 +1883,32 @@ export function createControlPlane({
                   const liveAtt = store.findAttachmentForDetach({ attachmentId: att.attachmentId });
                   if (!liveAtt || liveAtt.status === 'detached') return;
                   const v = store.getVenue(liveAtt.venueId);
-                  if (v) {
+                  let runtimeDetached = true;
+                  if (v && (liveAtt.status === 'attached' || v.state === 'draining')) {
                     const venueSvc = typeof v.metadata?.service === 'string' ? v.metadata.service : 'venue';
                     const venueRole = typeof v.metadata?.role === 'string' ? v.metadata.role : 'provider';
                     const liveVenueProv = listLiveProviders({ service: venueSvc, role: venueRole, machineId: v.machineId })[0];
                     if (liveVenueProv) {
-                      await requestProviderJsonRpc({
+                      const detAck = await requestProviderJsonRpc({
                         service: venueSvc,
                         role: venueRole,
                         machineId: v.machineId,
                         actor,
                         request: { op: 'venue.detach', sessionId: s.sessionId, venueId: liveAtt.venueId, leaseId: liveAtt.leaseId },
                         timeoutMs: 4000,
-                      }).catch(() => {});
+                      }).catch(() => ({ ok: false }));
+                      if (detAck.ok !== true) {
+                        runtimeDetached = false;
+                        try { store.transitionVenueState(v.venueId, { state: 'draining' }); } catch {}
+                      }
+                    } else {
+                      runtimeDetached = false;
+                      try { store.transitionVenueState(v.venueId, { state: 'draining' }); } catch {}
                     }
                   }
-                  store.detachVenue({ attachmentId: liveAtt.attachmentId, reason: 'upgrade-pause' });
+                  if (runtimeDetached) {
+                    store.detachVenue({ attachmentId: liveAtt.attachmentId, reason: 'upgrade-pause' });
+                  }
                   detachedSpecs.push({ venueId: liveAtt.venueId, prefix: liveAtt.prefix });
                 });
               }
@@ -1983,6 +1995,7 @@ export function createControlPlane({
           const hostIds = new Set(targetHosts.map(h => h.hostId));
           const pausedCandidates = store.listSessions({}).filter(s => {
             if (s.provider !== 'ahp' || s.status !== 'suspended' || s.metadata?.pauseKind !== 'upgrade') return false;
+            if (!admin && s.owner && s.owner !== actor.principal) return false;
             const sHostId = s.metadata?.hostId || s.machineId;
             if (hostIds.size > 0 && hostIds.has(sHostId)) return true;
             if (targetMachineId) {
