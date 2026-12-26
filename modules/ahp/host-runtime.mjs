@@ -198,12 +198,47 @@ export async function dispatchAhpContinuationTurn({
 
 const AHP_TEXT_MAX_CHARS = 4000;
 const AHP_REPLY_MAX_CHARS = 60000;
+const AHP_REPLY_MAX_PARTS = 256;
+const AHP_SEND_DEDUPE_MAX = 256;
 const AHP_TOOL_CALLS_MAX = 20;
 const AHP_TRANSCRIPT_MAX_TURNS = 200;
 
 function boundText(value, max = AHP_TEXT_MAX_CHARS) {
   const s = typeof value === 'string' ? value : '';
   return s.length > max ? `${s.slice(0, max)}…[truncated ${s.length - max} chars]` : s;
+}
+
+/**
+ * Coalesces `session.send` retries keyed by (sessionId, idempotencyKey). Concurrent or later retries
+ * await the original send instead of dispatching a second turn; failed sends are forgotten so they can
+ * be retried. Settled entries are bounded by evicting the oldest settled entries first.
+ */
+export function createSendDeduplicator({ maxEntries = AHP_SEND_DEDUPE_MAX } = {}) {
+  const entries = new Map(); // `${sessionId}\0${key}` -> { promise, settled }
+  const evict = () => {
+    for (const [k, e] of entries) {
+      if (entries.size <= maxEntries) break;
+      if (e.settled) entries.delete(k);
+    }
+  };
+  return {
+    async run(sessionId, key, fn) {
+      const mapKey = `${sessionId}\0${key}`;
+      const existing = entries.get(mapKey);
+      if (existing) return { result: await existing.promise, deduplicated: true };
+      const entry = { promise: Promise.resolve().then(fn), settled: false };
+      entries.set(mapKey, entry);
+      evict();
+      try {
+        const result = await entry.promise;
+        entry.settled = true;
+        return { result, deduplicated: false };
+      } catch (err) {
+        if (entries.get(mapKey) === entry) entries.delete(mapKey);
+        throw err;
+      }
+    },
+  };
 }
 
 function waitFor(promise, ms) {
@@ -275,28 +310,40 @@ export async function sendAhpChatTurn({
     else if (toolCalls.length < AHP_TOOL_CALLS_MAX) toolCalls.push({ toolCallId: toolCallId || null, toolName: 'tool', ...patch });
   };
 
+  let retainedChars = 0;
+  let truncated = false;
+  // Retains streamed markdown under aggregate char and part caps; later chunks are counted but dropped.
+  const appendReply = (partId, text) => {
+    let part = partsById.get(partId);
+    if (!part) {
+      if (replyParts.length >= AHP_REPLY_MAX_PARTS) { truncated = true; return; }
+      part = { id: partId, content: '' };
+      partsById.set(partId, part);
+      replyParts.push(part);
+    }
+    const chunk = typeof text === 'string' ? text : '';
+    const room = AHP_REPLY_MAX_CHARS - retainedChars;
+    if (room <= 0) {
+      if (chunk) truncated = true;
+      return;
+    }
+    if (chunk.length > room) truncated = true;
+    const kept = chunk.slice(0, room);
+    part.content += kept;
+    retainedChars += kept.length;
+  };
+
   const handleAction = action => {
     switch (action.type) {
       case 'chat/turnStarted':
         resolveStarted(true);
         break;
       case 'chat/responsePart':
-        if (action.part?.kind === 'markdown' && !partsById.has(action.part.id)) {
-          const part = { id: action.part.id, content: action.part.content || '' };
-          partsById.set(part.id, part);
-          replyParts.push(part);
-        }
+        if (action.part?.kind === 'markdown' && !partsById.has(action.part.id)) appendReply(action.part.id, action.part.content);
         break;
-      case 'chat/delta': {
-        let part = partsById.get(action.partId);
-        if (!part) {
-          part = { id: action.partId, content: '' };
-          partsById.set(part.id, part);
-          replyParts.push(part);
-        }
-        part.content += action.content || '';
+      case 'chat/delta':
+        appendReply(action.partId, action.content);
         break;
-      }
       case 'chat/toolCallStart':
       case 'chat/toolCallReady': {
         const tc = action.toolCall || action;
@@ -363,7 +410,8 @@ export async function sendAhpChatTurn({
         sessionId,
         turnId,
         status: 'completed',
-        reply: boundText(replyParts.map(p => p.content).join(''), AHP_REPLY_MAX_CHARS),
+        reply: replyParts.map(p => p.content).join(''),
+        truncated,
         toolCalls,
       };
     },
@@ -871,6 +919,8 @@ export async function startProductionAhpHost({
   });
 
   // 2. Register NDJSON Host control RPC provider (`ping`, `session.create`, `session.close`), gated strictly to Hub mediation.
+  const sendDeduper = createSendDeduplicator();
+
   async function handleControlRpc(req) {
     if (!req || typeof req !== 'object') return { ok: false, message: 'Invalid Host control request' };
     try {
@@ -973,9 +1023,13 @@ export async function startProductionAhpHost({
             return { ok: false, code: 'invalid-input', message: 'session.send requires non-empty text' };
           }
           const timeoutMs = Number.isInteger(req.timeoutMs) ? req.timeoutMs : 60000;
-          const reply = await sendAhpChatTurn({ ...ahpArgs, text: req.text, wait: req.wait === true, timeoutMs });
-          log({ event: 'host-session-send', hostId, sessionId: sid, turnId: reply.turnId, status: reply.status, ok: reply.ok });
-          return reply;
+          const idemKey = typeof req.idempotencyKey === 'string' && req.idempotencyKey.trim() ? req.idempotencyKey.trim() : null;
+          const sendTurn = () => sendAhpChatTurn({ ...ahpArgs, text: req.text, wait: req.wait === true, timeoutMs });
+          const { result: reply, deduplicated } = idemKey
+            ? await sendDeduper.run(sid, idemKey, sendTurn)
+            : { result: await sendTurn(), deduplicated: false };
+          log({ event: 'host-session-send', hostId, sessionId: sid, turnId: reply.turnId, status: reply.status, ok: reply.ok, deduplicated });
+          return { ...reply, deduplicated };
         }
         const limit = Number.isInteger(req.limit) ? req.limit : 50;
         return await readAhpChatTranscript({ ...ahpArgs, limit });

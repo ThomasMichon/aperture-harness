@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { generateApertureCodename, isApertureCodename } from '../modules/ahp/codenames.mjs';
-import { dispatchAhpContinuationTurn, projectAhpTurns, schedulePostIdleContinuation, sendAhpChatTurn } from '../modules/ahp/host-runtime.mjs';
+import { createSendDeduplicator, dispatchAhpContinuationTurn, projectAhpTurns, schedulePostIdleContinuation, sendAhpChatTurn } from '../modules/ahp/host-runtime.mjs';
 import { buildEnrichedVenuePath } from '../modules/ahp/venue-runtime.mjs';
 import { buildCleanGitEnv, createWorktreeAllocator, registerWorktreeAllocatorOnGateway, resolveGitExecutable } from '../modules/ahp/worktree-allocator.mjs';
 import { createStaticTokenVerifier } from '../modules/gateway/auth.mjs';
@@ -1071,7 +1071,7 @@ test('sessions.send/transcript gateway guards: ownership, session state, read-on
           const req = JSON.parse(buf.toString('utf8'));
           hostCalls.push(req);
           const reply = req.op === 'session.send'
-            ? { ok: true, sessionId: req.sessionId, turnId: 'turn-1', status: req.wait ? 'completed' : 'started', reply: req.wait ? 'pong' : null, toolCalls: [] }
+            ? { ok: true, sessionId: req.sessionId, turnId: 'turn-1', status: req.wait ? 'completed' : 'started', reply: req.text === 'big' ? '界'.repeat(60000) : (req.wait ? 'pong' : null), toolCalls: [] }
             : { ok: true, sessionId: req.sessionId, totalTurns: 1, turns: [{ turnId: 'turn-1', prompt: 'ping' }] };
           queueMicrotask(() => onData?.(Buffer.from(`${JSON.stringify(reply)}\n`, 'utf8')));
         },
@@ -1120,6 +1120,28 @@ test('sessions.send/transcript gateway guards: ownership, session state, read-on
   await expectCode(send({ sessionId: 'sess-a', text: 'hi' }, { principal: 'carol', roles: [] }), 'forbidden');
   assert.equal(hostCalls.length, 1, 'only the valid send reaches the Host');
 
+  const big = await send({ sessionId: 'sess-a', text: 'big', wait: true, timeoutMs: 5000 });
+  assert.equal(big.ok, true, 'a 60,000-char CJK reply (180 KB UTF-8) must not hit the default 128 KiB cap');
+  assert.equal(big.result.reply.length, 60000);
+  assert.equal(big.result.truncated, false);
+
+  const keyed = await send({ sessionId: 'sess-a', text: 'ping', idempotencyKey: 'retry-1' });
+  assert.equal(keyed.ok, true);
+  assert.equal(keyed.result.deduplicated, false);
+  assert.match(hostCalls.at(-1).idempotencyKey, /^[0-9a-f]{64}$/u);
+  assert.notEqual(hostCalls.at(-1).idempotencyKey, 'retry-1', 'idempotency keys are hashed and caller-scoped before reaching the Host');
+  await expectCode(send({ sessionId: 'sess-a', text: 'ping', idempotencyKey: '   ' }), 'invalid-input');
+  await expectCode(send({ sessionId: 'sess-a', text: 'ping', idempotencyKey: 'x'.repeat(257) }), 'invalid-input');
+
+  const standbyPlane = createControlPlane({
+    stateStore: { ...stateStore, standby: true },
+    listLiveProviders: () => [],
+    openHubStream,
+    statePolicy: { machineOwners: { m1: ['alice', 'carol'] } },
+  });
+  await expectCode(standbyPlane.dispatch({ op: 'sessions.send', params: { sessionId: 'sess-a', text: 'hi' } }, alice), 'standby-writer');
+  assert.equal(hostCalls.length, 3, 'standby send never reaches the Host');
+
   const tr = await plane.dispatch({ op: 'sessions.transcript', params: { sessionId: 'sess-a', limit: 5 } }, { principal: 'alice', roles: ['readonly'] });
   assert.equal(tr.ok, true);
   assert.equal(tr.result.totalTurns, 1);
@@ -1127,6 +1149,77 @@ test('sessions.send/transcript gateway guards: ownership, session state, read-on
   assert.equal(hostCalls.at(-1).op, 'session.transcript');
   assert.equal(hostCalls.at(-1).limit, 5);
   await expectCode(plane.dispatch({ op: 'sessions.transcript', params: { sessionId: 'sess-a', limit: 0 } }, alice), 'invalid-input');
+});
+
+test('session.send idempotency: concurrent and retried sends share one turn, failures are retryable, and entries are bounded', async () => {
+  const dedupe = createSendDeduplicator({ maxEntries: 2 });
+  let calls = 0;
+  const turn = async () => {
+    calls += 1;
+    await new Promise(r => setTimeout(r, 5));
+    return { ok: true, turnId: `turn-${calls}` };
+  };
+  const [first, concurrent] = await Promise.all([dedupe.run('s1', 'k1', turn), dedupe.run('s1', 'k1', turn)]);
+  assert.equal(calls, 1, 'concurrent retry must not dispatch a second turn');
+  assert.equal(first.deduplicated, false);
+  assert.equal(concurrent.deduplicated, true);
+  assert.equal(concurrent.result.turnId, first.result.turnId);
+  assert.equal((await dedupe.run('s1', 'k1', turn)).deduplicated, true, 'later retry returns the completed turn');
+  assert.equal(calls, 1);
+  await dedupe.run('s2', 'k1', turn);
+  assert.equal(calls, 2, 'keys are scoped per session');
+
+  let failing = true;
+  const flaky = async () => {
+    calls += 1;
+    if (failing) throw new Error('connect failed');
+    return { ok: true, turnId: 'retried' };
+  };
+  await assert.rejects(dedupe.run('s3', 'k9', flaky), /connect failed/u);
+  failing = false;
+  const retried = await dedupe.run('s3', 'k9', flaky);
+  assert.equal(retried.deduplicated, false, 'a failed send is forgotten so it can be retried');
+  assert.equal(retried.result.turnId, 'retried');
+
+  await dedupe.run('s4', 'k1', turn);
+  const afterEviction = await dedupe.run('s1', 'k1', turn);
+  assert.equal(afterEviction.deduplicated, false, 'oldest settled entries are evicted beyond maxEntries');
+});
+
+test('AHP chat send bounds retained reply text and part count while streaming', async () => {
+  const runWith = (emitScript) => sendAhpChatTurn({
+    hostUrl: 'ws://127.0.0.1:9999',
+    sessionId: 'sess-chat-1',
+    text: 'stream',
+    wait: true,
+    timeoutMs: 2000,
+    AhpClient: makeFakeChatAhp({
+      onDispatch(action, client) {
+        client.emit({ type: 'chat/turnStarted', turnId: action.turnId });
+        emitScript(client, action.turnId);
+        client.emit({ type: 'chat/turnComplete', turnId: action.turnId });
+      },
+    }),
+    WebSocketTransport: FakeLoopbackTransport,
+  });
+
+  const oversized = await runWith((client, turnId) => {
+    client.emit({ type: 'chat/responsePart', turnId, part: { id: 'big', kind: 'markdown', content: '' } });
+    client.emit({ type: 'chat/delta', turnId, partId: 'big', content: 'a'.repeat(50000) });
+    client.emit({ type: 'chat/delta', turnId, partId: 'big', content: 'b'.repeat(20000) });
+  });
+  assert.equal(oversized.ok, true);
+  assert.equal(oversized.status, 'completed', 'the turn still completes after the reply stops growing');
+  assert.equal(oversized.reply.length, 60000);
+  assert.equal(oversized.truncated, true);
+
+  const manyParts = await runWith((client, turnId) => {
+    for (let i = 0; i < 300; i += 1) {
+      client.emit({ type: 'chat/responsePart', turnId, part: { id: `p${i}`, kind: 'markdown', content: 'x' } });
+    }
+  });
+  assert.equal(manyParts.reply.length, 256);
+  assert.equal(manyParts.truncated, true);
 });
 
 test('[os-boundary] Session lifecycle (stop/resume/close with claim gate), fuzzy venueSources.list, and allocator restart continuity', async () => {

@@ -304,6 +304,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
         text: { type: 'string', description: 'Non-empty user message text.' },
         wait: { type: 'boolean', description: 'Wait for the turn to complete (default false).' },
         timeoutMs: { type: 'integer', minimum: 1000, maximum: 120000, description: 'Maximum wait for turn completion when wait=true (default 60000).' },
+        idempotencyKey: { type: 'string', maxLength: 256, description: 'Optional retry key. Retrying with the same key returns or awaits the original turn instead of sending a duplicate message.' },
       },
     },
   },
@@ -1687,6 +1688,9 @@ export function createControlPlane({
           break;
         }
         case 'sessions.send': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing session send');
+          }
           const sid = typeof params.sessionId === 'string' ? params.sessionId.trim() : '';
           if (!sid) throw new StateStoreError('invalid-input', 'sessions.send requires sessionId');
           if (typeof params.text !== 'string' || !params.text.trim()) {
@@ -1699,18 +1703,26 @@ export function createControlPlane({
           if (!Number.isInteger(timeoutMs) || timeoutMs < 1000 || timeoutMs > 120_000) {
             throw new StateStoreError('invalid-input', 'sessions.send timeoutMs must be an integer between 1000 and 120000');
           }
+          if (params.idempotencyKey !== undefined && (typeof params.idempotencyKey !== 'string' || !params.idempotencyKey.trim() || params.idempotencyKey.length > 256)) {
+            throw new StateStoreError('invalid-input', 'sessions.send idempotencyKey must be a non-empty string of at most 256 characters');
+          }
           const wait = params.wait === true;
           const { sess, hostRec, hostControlService } = resolveChatHost(store, sid, actor, admin);
           if (sess.status === 'closed' || sess.status === 'suspended') {
             throw new StateStoreError('conflict', `Session "${sid}" is ${sess.status}; resume it before sending messages`);
           }
+          // Keys are scoped to the caller so one principal cannot collide with or replay another's sends.
+          const scopedIdempotencyKey = typeof params.idempotencyKey === 'string'
+            ? createHash('sha256').update(`${actor.principal}\0${params.idempotencyKey.trim()}`).digest('hex')
+            : undefined;
           const reply = await requestProviderJsonRpc({
             service: hostControlService,
             role: hostRec.role,
             machineId: hostRec.machineId,
             actor,
-            request: { op: 'session.send', sessionId: sid, text: params.text, wait, timeoutMs },
+            request: { op: 'session.send', sessionId: sid, text: params.text, wait, timeoutMs, idempotencyKey: scopedIdempotencyKey },
             timeoutMs: wait ? timeoutMs + 5000 : 5000,
+            maxReplyBytes: MAX_CONTROL_REPLY_BYTES,
           });
           if (reply.ok !== true) {
             throw new StateStoreError(reply.code || 'host-send-failed', `AHP Host "${hostRec.hostId}" did not send to session "${sid}": ${reply.message || 'no reply'}`);
@@ -1720,7 +1732,9 @@ export function createControlPlane({
             turnId: reply.turnId,
             status: reply.status,
             waited: wait,
+            deduplicated: reply.deduplicated === true,
             reply: reply.reply ?? null,
+            truncated: reply.truncated === true,
             toolCalls: reply.toolCalls ?? [],
           };
           break;
