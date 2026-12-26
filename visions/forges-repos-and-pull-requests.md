@@ -16,12 +16,12 @@ Every repository—whether pre-declared in a project or resolved ad hoc from an 
 
 | Field | Semantics |
 |---|---|
-| `repoKey` | Deterministic canonical key: `<forge>:<host>/<namespace>/<repo>` (for example `github:github.com/example-org/app`, `ado:dev.azure.com/example-org/example-proj/web`, `gitea:gitea.example.net/team/service`). |
+| `repoKey` | Deterministic canonical key: `<forge>:<instance>/<namespace>/<repo>`, where `<instance>` encodes normalized `host[:port][/basePath]` (for example `github:github.com/example-org/app`, `ado:dev.azure.com/example-org/example-proj/web`, `gitea:gitea.example.net:3000/git/team/service`) so distinct self-hosted instances on different ports or sub-paths never collide. |
 | `forgeKind` | Explicit adapter family: `github` (personal, EMU, GHE), `ado`, or `gitea` (Gitea / Forgejo). |
-| `host` | Normalized forge hostname (never inferred ambiguously from bare `owner/repo` when multiple hosts exist). |
+| `instance` | Normalized forge instance identity (`host[:port][/basePath]`, omitting default ports `443`/`80`; never inferred ambiguously from bare `owner/repo` when multiple instances exist). |
 | `cloneUrl` | Canonical HTTPS or SSH clone URL with zero embedded credentials. |
 | `defaultBranch` | Authoritative integration branch (for example `main` or `dev`). |
-| `accountBinding` | Explicit **Aperture Vault** credential binding resolved via deterministic precedence (`repoKey` > `<forge>:<host>/<owner>/*` > `<forge>:<host>` > default), confining personal, EMU/SAML, GHE, ADO, and Gitea tokens host-side. |
+| `accountBinding` | Explicit **Aperture Vault** credential binding resolved via deterministic precedence (`repoKey` > `<forge>:<instance>/<owner>/*` > `<forge>:<instance>` > default), keeping long-lived reusable secrets confined host-side while projecting short-lived, scope-bound credentials over authenticated Gateway streams to containerized forge adapters and worktree operations (`visions/vault.md`). |
 | `locus` & `delegate` | Where work runs (`worktree-root`, `singleton-repo`, `static-dir`, `container-template`, `codespace`) and whether an external venue owns mutations. |
 | `prProfile` | Normalized review, merge-strategy, required-check, attribution, and self-merge/consent policy derived from layered config and live forge policy inspection. |
 
@@ -61,7 +61,7 @@ Aperture models **Pull Requests as first-class normalized conversations** manage
 
 | Normalized Concept | GitHub (Personal / EMU / GHE) | Azure DevOps (ADO) | Gitea / Forgejo |
 |---|---|---|---|
-| **Canonical ID (`prId`)** | `github:<host>:<owner>/<repo>#<n>` | `ado:<host>:<org>/<proj>/<repo>#<n>` | `gitea:<host>:<owner>/<repo>#<n>` |
+| **Canonical ID (`prId`)** | `github:<instance>:<owner>/<repo>#<n>` | `ado:<instance>:<org>/<proj>/<repo>#<n>` | `gitea:<instance>:<owner>/<repo>#<n>` |
 | **Conversation Stream** | PR issue comments + review summaries + inline diff review threads | PR discussion threads + file/line comment threads | Issue comments + pull review inline comments |
 | **Thread Resolution** | GraphQL thread `isResolved` | Thread `status` (`active`, `fixed`, `wontFix`, `closed`, `pending`) | Review/comment resolved status (or normalized fallback) |
 | **Verdicts & Gates** | Branch protection / rulesets, required status checks, `reviewDecision` | Branch policies, required reviewers, build validation, work-item links | Branch protection, required approvals, commit statuses |
