@@ -196,6 +196,231 @@ export async function dispatchAhpContinuationTurn({
   }
 }
 
+const AHP_TEXT_MAX_CHARS = 4000;
+const AHP_REPLY_MAX_CHARS = 60000;
+const AHP_TOOL_CALLS_MAX = 20;
+const AHP_TRANSCRIPT_MAX_TURNS = 200;
+
+function boundText(value, max = AHP_TEXT_MAX_CHARS) {
+  const s = typeof value === 'string' ? value : '';
+  return s.length > max ? `${s.slice(0, max)}…[truncated ${s.length - max} chars]` : s;
+}
+
+function waitFor(promise, ms) {
+  let timer = null;
+  const timeout = new Promise(resolveTimeout => {
+    timer = setTimeout(() => resolveTimeout(null), ms);
+    timer.unref?.();
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+async function withLoopbackAhp({ hostUrl, sessionUri, sessionId, AhpClient, WebSocketTransport, clientId, onChatSubscribed }) {
+  let transport = null;
+  let ahp = null;
+  let sessSub = null;
+  let chatSub = null;
+  const effectiveClientId = clientId || `aperture-host-chat-${randomBytes(4).toString('hex')}`;
+  try {
+    transport = await WebSocketTransport.connect(hostUrl);
+    ahp = new AhpClient(transport);
+    ahp.connect();
+    await ahp.initialize({ clientId: effectiveClientId, protocolVersions: ['1.0.0'] });
+    const sessOut = await ahp.subscribe(sessionUri || `ahp-session:/${sessionId}`);
+    sessSub = sessOut?.subscription || null;
+    const defaultChat = sessOut?.result?.snapshot?.state?.defaultChat || `ahp-chat:/${sessionId}/default`;
+    const chatOut = await ahp.subscribe(defaultChat);
+    chatSub = chatOut?.subscription || null;
+    return await onChatSubscribed({ ahp, defaultChat, chatSnapshot: chatOut?.result?.snapshot, chatSub });
+  } finally {
+    try { await chatSub?.close?.(); } catch {}
+    try { await sessSub?.close?.(); } catch {}
+    try { await ahp?.close?.(); } catch {}
+    try { await transport?.close?.(); } catch {}
+  }
+}
+
+/**
+ * Sends one user `chat/turnStarted` to a live session over the Host's loopback AHP socket.
+ * With `wait`, resolves once `chat/turnComplete` or `chat/error` arrives, returning the collected
+ * markdown reply and tool calls for that turn.
+ */
+export async function sendAhpChatTurn({
+  hostUrl,
+  sessionId,
+  sessionUri = null,
+  text,
+  wait = false,
+  timeoutMs = 60000,
+  AhpClient,
+  WebSocketTransport,
+  clientId = null,
+} = {}) {
+  if (!hostUrl || !sessionId || typeof text !== 'string' || !text.trim() || !AhpClient || !WebSocketTransport) {
+    throw new Error('sendAhpChatTurn requires hostUrl, sessionId, non-empty text, AhpClient, and WebSocketTransport');
+  }
+  const turnId = `host-send-${Date.now()}-${randomBytes(3).toString('hex')}`;
+  const replyParts = [];
+  const partsById = new Map();
+  const toolCalls = [];
+  let outcome = null;
+  let resolveDone;
+  const done = new Promise(r => { resolveDone = r; });
+  let resolveStarted;
+  const started = new Promise(r => { resolveStarted = r; });
+
+  const upsertToolCall = (toolCallId, patch) => {
+    const existing = toolCallId ? toolCalls.find(tc => tc.toolCallId === toolCallId) : null;
+    if (existing) Object.assign(existing, patch);
+    else if (toolCalls.length < AHP_TOOL_CALLS_MAX) toolCalls.push({ toolCallId: toolCallId || null, toolName: 'tool', ...patch });
+  };
+
+  const handleAction = action => {
+    switch (action.type) {
+      case 'chat/turnStarted':
+        resolveStarted(true);
+        break;
+      case 'chat/responsePart':
+        if (action.part?.kind === 'markdown' && !partsById.has(action.part.id)) {
+          const part = { id: action.part.id, content: action.part.content || '' };
+          partsById.set(part.id, part);
+          replyParts.push(part);
+        }
+        break;
+      case 'chat/delta': {
+        let part = partsById.get(action.partId);
+        if (!part) {
+          part = { id: action.partId, content: '' };
+          partsById.set(part.id, part);
+          replyParts.push(part);
+        }
+        part.content += action.content || '';
+        break;
+      }
+      case 'chat/toolCallStart':
+      case 'chat/toolCallReady': {
+        const tc = action.toolCall || action;
+        upsertToolCall(tc.toolCallId || action.toolCallId, { toolName: tc.toolName || tc.name || 'tool', status: 'running' });
+        break;
+      }
+      case 'chat/toolCallComplete':
+        upsertToolCall(action.toolCallId, {
+          status: action.result?.success === false ? 'failed' : 'completed',
+          message: boundText(action.result?.pastTenseMessage || '', 500) || null,
+        });
+        break;
+      case 'chat/turnComplete':
+        outcome = { status: 'completed' };
+        resolveDone();
+        break;
+      case 'chat/error':
+        outcome = { status: 'error', error: boundText(action.error?.message || action.message || 'Turn failed', 500) };
+        resolveDone();
+        break;
+      default:
+        break;
+    }
+  };
+
+  return withLoopbackAhp({
+    hostUrl,
+    sessionUri,
+    sessionId,
+    AhpClient,
+    WebSocketTransport,
+    clientId,
+    onChatSubscribed: async ({ ahp, defaultChat, chatSub }) => {
+      if (chatSub) {
+        (async () => {
+          try {
+            for await (const ev of chatSub) {
+              const action = ev?.params?.action;
+              if (action && action.turnId === turnId) handleAction(action);
+            }
+          } catch {}
+          resolveDone();
+        })().catch(() => {});
+      }
+      ahp.dispatch(defaultChat, {
+        type: 'chat/turnStarted',
+        turnId,
+        startedAt: new Date().toISOString(),
+        message: { text, origin: { kind: 'user' } },
+      });
+      const confirmed = (await waitFor(started, 3000)) === true;
+      if (!wait) {
+        return { ok: true, sessionId, turnId, status: confirmed ? 'started' : 'dispatched', reply: null, toolCalls: [] };
+      }
+      await waitFor(done, timeoutMs);
+      if (!outcome) {
+        return { ok: false, code: 'turn-timeout', sessionId, turnId, message: `Turn ${turnId} did not complete within ${timeoutMs}ms` };
+      }
+      if (outcome.status === 'error') {
+        return { ok: false, code: 'turn-failed', sessionId, turnId, message: outcome.error };
+      }
+      return {
+        ok: true,
+        sessionId,
+        turnId,
+        status: 'completed',
+        reply: boundText(replyParts.map(p => p.content).join(''), AHP_REPLY_MAX_CHARS),
+        toolCalls,
+      };
+    },
+  });
+}
+
+/**
+ * Projects raw AHP chat turns into a bounded, agent-friendly list containing only the last `limit` turns.
+ */
+export function projectAhpTurns(rawTurns, limit = 50) {
+  const list = Array.isArray(rawTurns) ? rawTurns : [];
+  const bounded = Math.min(Math.max(Math.trunc(limit) || 1, 1), AHP_TRANSCRIPT_MAX_TURNS);
+  return {
+    totalTurns: list.length,
+    turns: list.slice(-bounded).map(t => {
+      const parts = Array.isArray(t?.responseParts) ? t.responseParts : [];
+      return {
+        turnId: t?.turnId || t?.id || null,
+        prompt: boundText(t?.message?.text ?? t?.userMessage?.text ?? ''),
+        origin: t?.message?.origin?.kind || null,
+        state: t?.state ?? null,
+        reply: boundText(parts.filter(p => p?.kind === 'markdown').map(p => p.content || '').join('')),
+        toolCalls: parts
+          .filter(p => p?.kind === 'toolCall')
+          .slice(0, AHP_TOOL_CALLS_MAX)
+          .map(p => ({
+            toolCallId: p.toolCallId || p.id || null,
+            toolName: p.toolName || p.name || 'tool',
+            status: p.status ?? null,
+            message: boundText(p.pastTenseMessage || p.invocationMessage || '', 500) || null,
+          })),
+        error: t?.error ? boundText(t.error.message || String(t.error), 500) : null,
+      };
+    }),
+  };
+}
+
+/** Reads the last `limit` turns of a live session's default chat over the Host's loopback AHP socket. */
+export async function readAhpChatTranscript({ hostUrl, sessionId, sessionUri = null, limit = 50, AhpClient, WebSocketTransport, clientId = null } = {}) {
+  if (!hostUrl || !sessionId || !AhpClient || !WebSocketTransport) {
+    throw new Error('readAhpChatTranscript requires hostUrl, sessionId, AhpClient, and WebSocketTransport');
+  }
+  return withLoopbackAhp({
+    hostUrl,
+    sessionUri,
+    sessionId,
+    AhpClient,
+    WebSocketTransport,
+    clientId,
+    onChatSubscribed: async ({ chatSnapshot }) => ({
+      ok: true,
+      sessionId,
+      ...projectAhpTurns(chatSnapshot?.state?.turns, limit),
+    }),
+  });
+}
+
 const pendingContinuations = new Map(); // sessionId -> { notes: string[], scheduled: boolean }
 
 /**
@@ -728,6 +953,32 @@ export async function startProductionAhpHost({
         }
         log({ event: 'host-session-closed', hostId, sessionId: req.sessionId });
         return { ok: true, sessionId: req.sessionId, closed: true };
+      }
+      if (req.op === 'session.send' || req.op === 'session.transcript') {
+        const sid = typeof req.sessionId === 'string' ? req.sessionId.trim() : '';
+        if (!sid) return { ok: false, code: 'invalid-input', message: `${req.op} requires sessionId` };
+        const rec = sessionCache.get(sid);
+        if (!rec) return { ok: false, code: 'session-not-active', message: `Session "${sid}" is not active on this Host` };
+        await ensureHostReady();
+        if (!host?.url) return { ok: false, code: 'host-unavailable', message: 'AHP Host loopback URL is unavailable' };
+        const ahpArgs = {
+          hostUrl: host.url,
+          sessionId: sid,
+          sessionUri: rec.sessionUri,
+          AhpClient: sdkPackages.AhpClient,
+          WebSocketTransport: sdkPackages.WebSocketTransport,
+        };
+        if (req.op === 'session.send') {
+          if (typeof req.text !== 'string' || !req.text.trim()) {
+            return { ok: false, code: 'invalid-input', message: 'session.send requires non-empty text' };
+          }
+          const timeoutMs = Number.isInteger(req.timeoutMs) ? req.timeoutMs : 60000;
+          const reply = await sendAhpChatTurn({ ...ahpArgs, text: req.text, wait: req.wait === true, timeoutMs });
+          log({ event: 'host-session-send', hostId, sessionId: sid, turnId: reply.turnId, status: reply.status, ok: reply.ok });
+          return reply;
+        }
+        const limit = Number.isInteger(req.limit) ? req.limit : 50;
+        return await readAhpChatTranscript({ ...ahpArgs, limit });
       }
       return { ok: false, code: 'unknown-op', message: `Unsupported host control op: ${req.op}` };
     } catch (err) {

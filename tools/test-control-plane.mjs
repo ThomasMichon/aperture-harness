@@ -6,13 +6,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { generateApertureCodename, isApertureCodename } from '../modules/ahp/codenames.mjs';
-import { dispatchAhpContinuationTurn, schedulePostIdleContinuation } from '../modules/ahp/host-runtime.mjs';
+import { dispatchAhpContinuationTurn, projectAhpTurns, schedulePostIdleContinuation, sendAhpChatTurn } from '../modules/ahp/host-runtime.mjs';
 import { buildEnrichedVenuePath } from '../modules/ahp/venue-runtime.mjs';
 import { buildCleanGitEnv, createWorktreeAllocator, registerWorktreeAllocatorOnGateway, resolveGitExecutable } from '../modules/ahp/worktree-allocator.mjs';
 import { createStaticTokenVerifier } from '../modules/gateway/auth.mjs';
 import { resolveCopilotExecutable } from '../modules/gateway/cli.mjs';
 import { createGatewayConnector } from '../modules/gateway/connector.mjs';
-import { CONTROL_OPERATIONS, createGatewayControlClient } from '../modules/gateway/control-api.mjs';
+import { CONTROL_OPERATIONS, createControlPlane, createGatewayControlClient } from '../modules/gateway/control-api.mjs';
 import { createControlMcpHandler, listControlMcpTools } from '../modules/gateway/control-mcp.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
 import { createGatewayStateClient } from '../modules/gateway/state-client.mjs';
@@ -954,7 +954,183 @@ test('AHP continuation coalescing and loopback chat/turnStarted dispatch', async
   assert.equal(ahpDispatched[0].action._meta['aperture.hostContinuation'], true);
 });
 
+class FakeLoopbackTransport {
+  static async connect(url) { return new FakeLoopbackTransport(url); }
+  constructor(url) { this.url = url; }
+  async close() {}
+}
+
+// Minimal AHP client: subscriptions yield queued events; `dispatch` records actions and emits scripted events.
+function makeFakeChatAhp({ onDispatch, turns = [] }) {
+  return class FakeChatAhp {
+    constructor() { this.queue = []; this.waiter = null; }
+    connect() {}
+    async initialize() {}
+    async subscribe(uri) {
+      if (uri.startsWith('ahp-session:')) {
+        return { result: { snapshot: { state: { defaultChat: 'ahp-chat:/sess-chat-1/default' } } }, subscription: { async close() {} } };
+      }
+      const self = this;
+      return {
+        result: { snapshot: { state: { turns } } },
+        subscription: {
+          async *[Symbol.asyncIterator]() {
+            for (;;) {
+              if (self.queue.length === 0) await new Promise(r => { self.waiter = r; });
+              while (self.queue.length > 0) {
+                const ev = self.queue.shift();
+                if (ev === null) return;
+                yield ev;
+              }
+            }
+          },
+          async close() { self.queue.push(null); self.waiter?.(); self.waiter = null; },
+        },
+      };
+    }
+    emit(action) {
+      this.queue.push({ type: 'action', params: { action } });
+      this.waiter?.();
+      this.waiter = null;
+    }
+    dispatch(channel, action) {
+      onDispatch(action, this);
+    }
+    async close() {}
+  };
+}
+
+test('AHP chat send collects the turn reply and tool calls; transcript projection is bounded', async () => {
+  const dispatched = [];
+  const FakeChatAhp = makeFakeChatAhp({
+    onDispatch(action, client) {
+      dispatched.push({ channel: 'ahp-chat:/sess-chat-1/default', action });
+      const { turnId } = action;
+      client.emit({ type: 'chat/turnStarted', turnId });
+      client.emit({ type: 'chat/responsePart', turnId, part: { id: 'p1', kind: 'markdown', content: 'Hel' } });
+      client.emit({ type: 'chat/toolCallStart', turnId, toolCall: { toolCallId: 'tc1', toolName: 'view' } });
+      client.emit({ type: 'chat/toolCallComplete', turnId, toolCallId: 'tc1', result: { success: true, pastTenseMessage: 'Viewed file' } });
+      client.emit({ type: 'chat/delta', turnId, partId: 'p1', content: 'lo' });
+      client.emit({ type: 'chat/delta', turnId, partId: 'p1', content: ' world' });
+      client.emit({ type: 'chat/turnComplete', turnId });
+    },
+  });
+  const res = await sendAhpChatTurn({
+    hostUrl: 'ws://127.0.0.1:9999',
+    sessionId: 'sess-chat-1',
+    text: 'Say hello',
+    wait: true,
+    timeoutMs: 2000,
+    AhpClient: FakeChatAhp,
+    WebSocketTransport: FakeLoopbackTransport,
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.status, 'completed');
+  assert.equal(res.reply, 'Hello world');
+  assert.deepEqual(res.toolCalls, [{ toolCallId: 'tc1', toolName: 'view', status: 'completed', message: 'Viewed file' }]);
+  assert.equal(dispatched[0].channel, 'ahp-chat:/sess-chat-1/default');
+  assert.equal(dispatched[0].action.type, 'chat/turnStarted');
+  assert.equal(dispatched[0].action.message.text, 'Say hello');
+  assert.equal(dispatched[0].action.message.origin.kind, 'user');
+
+  const rawTurns = Array.from({ length: 5 }, (_, i) => ({
+    turnId: `t${i}`,
+    message: { text: i === 4 ? 'x'.repeat(5000) : `prompt ${i}`, origin: { kind: 'user' } },
+    responseParts: [
+      { kind: 'markdown', id: `m${i}`, content: `reply ${i}` },
+      { kind: 'toolCall', toolCallId: `tc${i}`, toolName: 'grep', pastTenseMessage: 'Searched' },
+    ],
+    state: 'complete',
+  }));
+  const proj = projectAhpTurns(rawTurns, 2);
+  assert.equal(proj.totalTurns, 5);
+  assert.deepEqual(proj.turns.map(t => t.turnId), ['t3', 't4']);
+  assert.equal(proj.turns[0].reply, 'reply 3');
+  assert.deepEqual(proj.turns[0].toolCalls, [{ toolCallId: 'tc3', toolName: 'grep', status: null, message: 'Searched' }]);
+  assert.match(proj.turns[1].prompt, /\[truncated 1000 chars\]$/u);
+  assert.equal(projectAhpTurns(rawTurns, 0).turns.length, 1);
+  assert.equal(projectAhpTurns(rawTurns, 1000).turns.length, 5);
+});
+
+test('sessions.send/transcript gateway guards: ownership, session state, read-only principals, and Host routing', async () => {
+  const hostCalls = [];
+  const hostOpenCalls = [];
+  const openHubStream = async opts => {
+    hostOpenCalls.push(opts);
+    let onData = null;
+    return {
+      ok: true,
+      providerMachineId: 'm1',
+      providerRole: 'provider',
+      providerGeneration: 1,
+      stream: {
+        onData(fn) { onData = fn; },
+        onClose() {},
+        end() {},
+        write(buf) {
+          const req = JSON.parse(buf.toString('utf8'));
+          hostCalls.push(req);
+          const reply = req.op === 'session.send'
+            ? { ok: true, sessionId: req.sessionId, turnId: 'turn-1', status: req.wait ? 'completed' : 'started', reply: req.wait ? 'pong' : null, toolCalls: [] }
+            : { ok: true, sessionId: req.sessionId, totalTurns: 1, turns: [{ turnId: 'turn-1', prompt: 'ping' }] };
+          queueMicrotask(() => onData?.(Buffer.from(`${JSON.stringify(reply)}\n`, 'utf8')));
+        },
+      },
+    };
+  };
+  const stateStore = {
+    readOnly: false,
+    standby: false,
+    closed: false,
+    getSession: id => ({
+      'sess-a': { sessionId: 'sess-a', machineId: 'm1', owner: 'alice', status: 'active', metadata: { hostId: 'host-1' } },
+      'sess-s': { sessionId: 'sess-s', machineId: 'm1', owner: 'alice', status: 'suspended', metadata: { hostId: 'host-1' } },
+      'sess-c': { sessionId: 'sess-c', machineId: 'm1', owner: 'alice', status: 'closed', metadata: { hostId: 'host-1' } },
+    })[id] ?? null,
+    getHost: id => (id === 'host-1' ? { hostId: 'host-1', machineId: 'm1', service: 'ahp-host', role: 'provider', metadata: {} } : null),
+  };
+  const plane = createControlPlane({
+    stateStore,
+    listLiveProviders: () => [],
+    openHubStream,
+    statePolicy: { machineOwners: { m1: ['alice', 'carol'] } },
+  });
+  const alice = { principal: 'alice', roles: [] };
+  const send = (params, actor = alice) => plane.dispatch({ op: 'sessions.send', params }, actor);
+
+  const ok = await send({ sessionId: 'sess-a', text: 'ping', wait: true, timeoutMs: 5000 });
+  assert.equal(ok.ok, true);
+  assert.equal(ok.result.reply, 'pong');
+  assert.equal(ok.result.turnId, 'turn-1');
+  assert.equal(hostCalls[0].op, 'session.send');
+  assert.equal(hostCalls[0].text, 'ping');
+  assert.equal(hostOpenCalls[0].timeoutMs, 10000);
+
+  const expectCode = async (pending, code) => {
+    const r = await pending;
+    assert.equal(r.ok, false);
+    assert.equal(r.code, code);
+  };
+  await expectCode(send({ sessionId: 'sess-s', text: 'hi' }), 'conflict');
+  await expectCode(send({ sessionId: 'sess-c', text: 'hi' }), 'conflict');
+  await expectCode(send({ sessionId: 'sess-a', text: '   ' }), 'invalid-input');
+  await expectCode(send({ sessionId: 'sess-a', text: 42 }), 'invalid-input');
+  await expectCode(send({ sessionId: 'sess-a', text: 'hi', timeoutMs: 500 }), 'invalid-input');
+  await expectCode(send({ sessionId: 'sess-a', text: 'hi' }, { principal: 'alice', roles: ['readonly'] }), 'forbidden');
+  await expectCode(send({ sessionId: 'sess-a', text: 'hi' }, { principal: 'carol', roles: [] }), 'forbidden');
+  assert.equal(hostCalls.length, 1, 'only the valid send reaches the Host');
+
+  const tr = await plane.dispatch({ op: 'sessions.transcript', params: { sessionId: 'sess-a', limit: 5 } }, { principal: 'alice', roles: ['readonly'] });
+  assert.equal(tr.ok, true);
+  assert.equal(tr.result.totalTurns, 1);
+  assert.equal(tr.result.turns[0].prompt, 'ping');
+  assert.equal(hostCalls.at(-1).op, 'session.transcript');
+  assert.equal(hostCalls.at(-1).limit, 5);
+  await expectCode(plane.dispatch({ op: 'sessions.transcript', params: { sessionId: 'sess-a', limit: 0 } }, alice), 'invalid-input');
+});
+
 test('[os-boundary] Session lifecycle (stop/resume/close with claim gate), fuzzy venueSources.list, and allocator restart continuity', async () => {
+
   // Full Gateway integration: fuzzy venueSources.list, Stop -> Resume -> Close claim gate, and Allocator restart continuity
   const tmp = makeTempDir('ap-ctrl-lifecycle-');
   const repoAnchor = join(tmp, 'repo-demo');
