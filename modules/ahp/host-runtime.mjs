@@ -775,6 +775,21 @@ export async function startProductionAhpHost({
         log({ event: 'host-session-rehydrate-skipped', hostId, sessionId: s.sessionId, reason: err?.message || String(err) });
       }
     }
+    const upgradePaused = (Array.isArray(sessions) ? sessions : []).filter(s =>
+      s
+      && s.provider === 'ahp'
+      && s.status === 'suspended'
+      && s.metadata?.pauseKind === 'upgrade'
+      && ((s.metadata?.hostId || s.machineId) === hostId || (!s.metadata?.hostId && s.machineId === machineId)),
+    );
+    if (upgradePaused.length > 0) {
+      try {
+        await controlClient.call('rollout.resume', { hostId });
+        log({ event: 'host-upgrade-resume-complete', hostId, resumedCount: upgradePaused.length });
+      } catch (err) {
+        log({ event: 'host-upgrade-resume-error', hostId, error: err?.message || String(err) });
+      }
+    }
     if (candidates.length > 0) {
       log({ event: 'host-reconcile-complete', hostId, candidates: candidates.length, restored });
     }
@@ -918,8 +933,10 @@ export async function startProductionAhpHost({
     },
   });
 
-  // 2. Register NDJSON Host control RPC provider (`ping`, `session.create`, `session.close`), gated strictly to Hub mediation.
+  // 2. Register NDJSON Host control RPC provider (`ping`, `session.create`, `session.close`, `host.drain`), gated strictly to Hub mediation.
   const sendDeduper = createSendDeduplicator();
+  let hostDraining = false;
+  const activeSendPromises = new Set();
 
   async function handleControlRpc(req) {
     if (!req || typeof req !== 'object') return { ok: false, message: 'Invalid Host control request' };
@@ -938,10 +955,45 @@ export async function startProductionAhpHost({
           model,
           tokenSource,
           vaultReady: true,
+          draining: hostDraining,
           sessionCount: sessionCache.size,
+          activeSends: activeSendPromises.size,
         };
       }
+      if (req.op === 'host.drain') {
+        hostDraining = true;
+        const waitIdleMs = Number.isFinite(Number(req.waitIdleMs)) ? Math.max(100, Number(req.waitIdleMs)) : 30_000;
+        let timedOut = false;
+        if (activeSendPromises.size > 0) {
+          await Promise.race([
+            Promise.allSettled([...activeSendPromises]),
+            new Promise(r => {
+              const t = setTimeout(() => { timedOut = true; r(); }, waitIdleMs);
+              t.unref();
+            }),
+          ]);
+        }
+        const pausedSessionIds = [];
+        for (const [sid, rec] of [...sessionCache.entries()]) {
+          sessionCache.delete(sid);
+          try {
+            if (typeof rec.session?.disconnect === 'function') await rec.session.disconnect();
+            else if (typeof rec.session?.abort === 'function') await rec.session.abort();
+          } catch {}
+          pausedSessionIds.push(sid);
+        }
+        log({ event: 'host-drained-for-upgrade', hostId, pausedSessionIds, timedOut });
+        return { ok: true, hostId, draining: true, drained: !timedOut, timedOut, pausedSessionIds };
+      }
+      if (req.op === 'host.undrain') {
+        hostDraining = false;
+        log({ event: 'host-undrained', hostId });
+        return { ok: true, hostId, draining: false };
+      }
       if (req.op === 'session.create') {
+        if (hostDraining) {
+          return { ok: false, code: 'host-draining', message: `AHP Host "${hostId}" is briefly paused for upgrade; retry shortly` };
+        }
         await ensureHostReady();
         const idemKey = typeof req.idempotencyKey === 'string' && req.idempotencyKey.trim() ? req.idempotencyKey.trim() : null;
         if (idemKey && idempotencyMap.has(idemKey)) {
@@ -1019,17 +1071,26 @@ export async function startProductionAhpHost({
           WebSocketTransport: sdkPackages.WebSocketTransport,
         };
         if (req.op === 'session.send') {
+          if (hostDraining) {
+            return { ok: false, code: 'host-draining', message: `AHP Host "${hostId}" is briefly paused for upgrade; retry shortly` };
+          }
           if (typeof req.text !== 'string' || !req.text.trim()) {
             return { ok: false, code: 'invalid-input', message: 'session.send requires non-empty text' };
           }
           const timeoutMs = Number.isInteger(req.timeoutMs) ? req.timeoutMs : 60000;
           const idemKey = typeof req.idempotencyKey === 'string' && req.idempotencyKey.trim() ? req.idempotencyKey.trim() : null;
           const sendTurn = () => sendAhpChatTurn({ ...ahpArgs, text: req.text, wait: req.wait === true, timeoutMs });
-          const { result: reply, deduplicated } = idemKey
-            ? await sendDeduper.run(sid, idemKey, sendTurn)
-            : { result: await sendTurn(), deduplicated: false };
-          log({ event: 'host-session-send', hostId, sessionId: sid, turnId: reply.turnId, status: reply.status, ok: reply.ok, deduplicated });
-          return { ...reply, deduplicated };
+          const runPromise = idemKey
+            ? sendDeduper.run(sid, idemKey, sendTurn)
+            : sendTurn().then(result => ({ result, deduplicated: false }));
+          activeSendPromises.add(runPromise);
+          try {
+            const { result: reply, deduplicated } = await runPromise;
+            log({ event: 'host-session-send', hostId, sessionId: sid, turnId: reply.turnId, status: reply.status, ok: reply.ok, deduplicated });
+            return { ...reply, deduplicated };
+          } finally {
+            activeSendPromises.delete(runPromise);
+          }
         }
         const limit = Number.isInteger(req.limit) ? req.limit : 50;
         return await readAhpChatTranscript({ ...ahpArgs, limit });

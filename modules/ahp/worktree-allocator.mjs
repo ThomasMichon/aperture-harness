@@ -186,6 +186,7 @@ export function createWorktreeAllocator({
   const venueDetachGen = new Map(); // venueId -> monotonic detach generation to cancel stale startup reconciliations
   const completedIdempotency = new Map(); // `${owner}\0${key}` -> { fingerprint, response }
   const inFlightIdempotency = new Map(); // `${owner}\0${key}` -> { fingerprint, promise }
+  let allocatorDraining = false;
 
   function bumpVenueDetachGen(venueId) {
     const next = (venueDetachGen.get(venueId) || 0) + 1;
@@ -488,7 +489,36 @@ export function createWorktreeAllocator({
         };
       }
       if (req.op === 'venue.provision') {
+        if (allocatorDraining) {
+          return { ok: false, code: 'allocator-draining', message: `Allocator on ${machineId} is briefly paused for upgrade; retry shortly` };
+        }
         return await provision(req);
+      }
+      if (req.op === 'allocator.drain') {
+        allocatorDraining = true;
+        const waitIdleMs = Number.isFinite(Number(req.waitIdleMs)) ? Math.max(100, Number(req.waitIdleMs)) : 30_000;
+        const drainedVenues = [];
+        for (const entry of [...managedVenues.values()]) {
+          if (typeof entry.runtime?.drainInFlight === 'function') {
+            drainedVenues.push(await entry.runtime.drainInFlight({ waitIdleMs }));
+          } else {
+            drainedVenues.push({ ok: true, venueId: entry.venueId, drained: true, inFlightAtStart: 0, timedOut: false });
+          }
+        }
+        return {
+          ok: true,
+          machineId,
+          draining: true,
+          drained: drainedVenues.every(v => v.drained),
+          drainedVenues,
+        };
+      }
+      if (req.op === 'allocator.undrain') {
+        allocatorDraining = false;
+        for (const entry of managedVenues.values()) {
+          if (typeof entry.runtime?.resumeAdmission === 'function') entry.runtime.resumeAdmission();
+        }
+        return { ok: true, machineId, draining: false };
       }
       if (req.op === 'venue.destroy') {
         const entry = managedVenues.get(req.venueId);

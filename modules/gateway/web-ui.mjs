@@ -652,6 +652,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
     let chatWs = null;
     let chatSessionId = null;
     let chatSessionStatus = null;
+    let wasUpgradePaused = false;
     let chatHostId = null;
     let chatUri = null;
     let rpcSeq = 1;
@@ -719,7 +720,8 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       chatIdStripEl.replaceChildren(...idPills);
 
       const isActive = sess.status === 'active' || sess.status === 'idle' || sess.status === 'starting';
-      const isSuspended = sess.status === 'suspended';
+      const isUpgradePaused = sess.status === 'suspended' && sess.metadata?.pauseKind === 'upgrade';
+      const isSuspended = sess.status === 'suspended' && !isUpgradePaused;
       const isClosed = sess.status === 'closed';
       stopSessionBtn.style.display = isActive ? 'inline-block' : 'none';
       resumeSessionBtn.style.display = isSuspended ? 'inline-block' : 'none';
@@ -728,15 +730,28 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
 
       if (!isActive) {
         if (activeWsCleanup) {
-          activeWsCleanup('Session is ' + sess.status);
+          activeWsCleanup('Session is ' + (isUpgradePaused ? 'paused for upgrade' : sess.status));
           activeWsCleanup = null;
         }
         chatInputEl.disabled = true;
         chatSendBtn.disabled = true;
-        setWsStatus(isSuspended ? 'Stopped (Resumable)' : 'Closed (Archived)', isSuspended ? 'warn' : '');
+        setWsStatus(
+          isUpgradePaused ? 'Upgrading · Paused' : (isSuspended ? 'Stopped (Resumable)' : 'Closed (Archived)'),
+          isUpgradePaused ? 'accent' : (isSuspended ? 'warn' : ''),
+        );
+      } else if (wasUpgradePaused && !chatWs) {
+        wasUpgradePaused = false;
+        connectChatSession(sess);
+        return;
       }
 
-      if (isSuspended) {
+      if (isUpgradePaused) {
+        wasUpgradePaused = true;
+        lifecyclePillEl.textContent = 'upgrading';
+        lifecyclePillEl.className = 'pill accent';
+        lifecycleBannerEl.className = 'lifecycle-banner show suspended';
+        lifecycleBannerEl.textContent = 'Briefly paused for a rolling Host/Venue version update. Your session, worktrees, and unsent prompt draft are preserved and will reconnect automatically once ready.';
+      } else if (isSuspended) {
         const saved = Array.isArray(sess.metadata?.suspendedVenueIds) ? sess.metadata.suspendedVenueIds : [];
         lifecycleBannerEl.className = 'lifecycle-banner show suspended';
         lifecycleBannerEl.textContent = 'Session is stopped (suspended). Durable transcripts and open ownership claims are preserved'
@@ -932,6 +947,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       seenTurnIds.clear();
       chatSessionId = sessionId;
       chatSessionStatus = session.status;
+      wasUpgradePaused = session.status === 'suspended' && session.metadata?.pauseKind === 'upgrade';
       chatHostId = hostId;
       chatUri = null;
       uiSet('selectedSessionId', sessionId);

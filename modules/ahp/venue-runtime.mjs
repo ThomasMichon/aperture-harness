@@ -855,6 +855,34 @@ export async function startVenueRuntime({
     }
   }
 
+  /**
+   * Stops admitting new tool executions across all live attachments on this Venue and waits
+   * up to `waitIdleMs` for already-admitted in-flight tool executions to reach a quiet boundary.
+   */
+  async function drainInFlight({ waitIdleMs = 30_000 } = {}) {
+    const pending = [];
+    for (const att of activeAttachments.values()) {
+      att.admitting = false;
+      for (const p of att.inFlightExecutions) pending.push(p);
+    }
+    if (pending.length === 0) return { ok: true, venueId, drained: true, inFlightAtStart: 0, timedOut: false };
+    let timedOut = false;
+    await Promise.race([
+      Promise.allSettled(pending),
+      new Promise(r => {
+        const t = setTimeout(() => { timedOut = true; r(); }, Math.max(100, Number(waitIdleMs) || 30_000));
+        t.unref();
+      }),
+    ]);
+    return { ok: true, venueId, drained: !timedOut, inFlightAtStart: pending.length, timedOut };
+  }
+
+  function resumeAdmission() {
+    for (const att of activeAttachments.values()) {
+      if (!att.explicitlyDetached && !att.disconnected) att.admitting = true;
+    }
+  }
+
   return {
     venueId,
     prefix,
@@ -863,6 +891,8 @@ export async function startVenueRuntime({
     attach,
     reconcileAttachment,
     detach,
+    drainInFlight,
+    resumeAdmission,
     async status() {
       const connectivity = {};
       for (const [sid, d] of desiredAttachments.entries()) {
