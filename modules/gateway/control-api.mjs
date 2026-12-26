@@ -323,6 +323,35 @@ export const CONTROL_OPERATIONS = Object.freeze([
     },
   },
   {
+    op: 'rollout.pause',
+    mcpName: 'aperture_rollout_pause',
+    mutating: true,
+    description: 'Coordinated quiet-boundary pause for rolling upgrades of Copilot CLI, AHP Host (Bridge), or Worktree Allocator (Chamber): drains in-flight turns/tool calls, detaches live Venues while saving prefixes, and marks affected sessions suspended (pauseKind=upgrade) with transcripts and claims preserved.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        hostId: { type: 'string', description: 'Target AHP Host ID to drain and pause.' },
+        machineId: { type: 'string', description: 'Optional machine ID (drains Hosts and/or Venue Allocator on this machine).' },
+        waitIdleMs: { type: 'integer', minimum: 100, maximum: 120000, description: 'Maximum time to wait for in-flight turns/tools to hit a quiet boundary (default 30000).' },
+        reason: { type: 'string', description: 'Human-readable rollout/upgrade reason.' },
+      },
+    },
+  },
+  {
+    op: 'rollout.resume',
+    mcpName: 'aperture_rollout_resume',
+    mutating: true,
+    description: 'Resume sessions paused for a rolling upgrade (pauseKind=upgrade), restoring target Hosts/Allocators online and reattaching saved Venues with their exact prior prefixes.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        hostId: { type: 'string' },
+        machineId: { type: 'string' },
+        ttlSec: { type: 'integer' },
+      },
+    },
+  },
+  {
     op: 'attachments.list',
     mcpName: 'aperture_attachments_list',
     mutating: false,
@@ -1762,6 +1791,243 @@ export function createControlPlane({
           result = { sessionId: sid, totalTurns: reply.totalTurns, turns: reply.turns };
           break;
         }
+        case 'rollout.pause': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing rollout pause');
+          }
+          const targetHostId = typeof params.hostId === 'string' && params.hostId.trim() ? params.hostId.trim() : null;
+          const targetMachineId = typeof params.machineId === 'string' && params.machineId.trim() ? params.machineId.trim() : null;
+          if (!targetHostId && !targetMachineId) {
+            throw new StateStoreError('invalid-input', 'rollout.pause requires hostId or machineId');
+          }
+          const waitIdleMs = params.waitIdleMs === undefined ? 30_000 : params.waitIdleMs;
+          if (!Number.isInteger(waitIdleMs) || waitIdleMs < 100 || waitIdleMs > 120_000) {
+            throw new StateStoreError('invalid-input', 'rollout.pause waitIdleMs must be an integer between 100 and 120000');
+          }
+          const reason = typeof params.reason === 'string' && params.reason.trim() ? params.reason.trim().slice(0, 256) : 'rolling-upgrade';
+
+          const targetHosts = targetHostId
+            ? [store.getHost(targetHostId)].filter(Boolean)
+            : store.listHosts({ machineId: targetMachineId });
+          if (targetHostId && targetHosts.length === 0) {
+            throw new StateStoreError('not-found', `AHP Host not found: ${targetHostId}`);
+          }
+          if (targetMachineId) assertMachineAuthorized(targetMachineId, actor, admin);
+          for (const h of targetHosts) {
+            assertMachineAuthorized(h.machineId, actor, admin);
+            assertOwnedOrAdmin(h, actor, admin, `host "${h.hostId}"`);
+          }
+
+          // 1. Drain live Venue Allocator on targetMachineId if present (waits for in-flight tool calls).
+          let allocatorDrained = null;
+          if (targetMachineId) {
+            const liveAlloc = listLiveProviders({ service: 'venue-allocator', role: 'provider', machineId: targetMachineId })[0];
+            if (liveAlloc) {
+              allocatorDrained = await requestProviderJsonRpc({
+                service: 'venue-allocator',
+                role: 'provider',
+                machineId: targetMachineId,
+                actor,
+                request: { op: 'allocator.drain', waitIdleMs, reason },
+                timeoutMs: waitIdleMs + 5000,
+              });
+            }
+          }
+
+          // 2. Mark target Host(s) draining, wait for Host quiet boundaries, detach live Venues, and mark active sessions suspended (pauseKind=upgrade).
+          const pausedSessionIds = [];
+          const hostDrainResults = [];
+          const hostIds = new Set(targetHosts.map(h => h.hostId));
+          for (const h of targetHosts) {
+            store.upsertHost({ ...h, status: 'draining' });
+            const hostControlService = typeof h.metadata?.controlService === 'string' && h.metadata.controlService.trim()
+              ? h.metadata.controlService.trim()
+              : h.service;
+            const liveHostProv = listLiveProviders({ service: hostControlService, role: h.role, machineId: h.machineId })[0];
+            if (liveHostProv) {
+              const drainAck = await requestProviderJsonRpc({
+                service: hostControlService,
+                role: h.role,
+                machineId: h.machineId,
+                actor,
+                request: { op: 'host.drain', waitIdleMs, reason },
+                timeoutMs: waitIdleMs + 5000,
+              });
+              hostDrainResults.push({ hostId: h.hostId, ok: drainAck.ok === true, drained: drainAck.drained === true, timedOut: drainAck.timedOut === true });
+            }
+          }
+
+          const allSessions = store.listSessions({}).filter(s => {
+            if (s.provider !== 'ahp') return false;
+            if (s.status !== 'active' && s.status !== 'idle' && s.status !== 'starting') return false;
+            const sHostId = s.metadata?.hostId || s.machineId;
+            if (hostIds.size > 0 && hostIds.has(sHostId)) return true;
+            if (targetMachineId) {
+              if (s.machineId === targetMachineId) return true;
+              const atts = store.listAttachments({ sessionId: s.sessionId }).filter(a => a.status === 'attached' || a.status === 'pending');
+              return atts.some(a => store.getVenue(a.venueId)?.machineId === targetMachineId);
+            }
+            return false;
+          });
+
+          for (const s of allSessions) {
+            await withSessionLifecycleLock(s.sessionId, async () => {
+              const latest = store.getSession(s.sessionId);
+              if (!latest || latest.status === 'closed' || latest.status === 'suspended') return;
+              const activeAtts = store.listAttachments({ sessionId: s.sessionId }).filter(a => a.status === 'attached' || a.status === 'pending');
+              const detachedSpecs = [];
+              for (const att of activeAtts) {
+                await withVenueLock(att.venueId, async () => {
+                  const liveAtt = store.findAttachmentForDetach({ attachmentId: att.attachmentId });
+                  if (!liveAtt || liveAtt.status === 'detached') return;
+                  const v = store.getVenue(liveAtt.venueId);
+                  if (v) {
+                    const venueSvc = typeof v.metadata?.service === 'string' ? v.metadata.service : 'venue';
+                    const venueRole = typeof v.metadata?.role === 'string' ? v.metadata.role : 'provider';
+                    const liveVenueProv = listLiveProviders({ service: venueSvc, role: venueRole, machineId: v.machineId })[0];
+                    if (liveVenueProv) {
+                      await requestProviderJsonRpc({
+                        service: venueSvc,
+                        role: venueRole,
+                        machineId: v.machineId,
+                        actor,
+                        request: { op: 'venue.detach', sessionId: s.sessionId, venueId: liveAtt.venueId, leaseId: liveAtt.leaseId },
+                        timeoutMs: 4000,
+                      }).catch(() => {});
+                    }
+                  }
+                  store.detachVenue({ attachmentId: liveAtt.attachmentId, reason: 'upgrade-pause' });
+                  detachedSpecs.push({ venueId: liveAtt.venueId, prefix: liveAtt.prefix });
+                });
+              }
+              const priorSpecs = Array.isArray(latest.metadata?.suspendedVenues) ? latest.metadata.suspendedVenues : [];
+              const mergedMap = new Map(priorSpecs.filter(x => x?.venueId).map(x => [x.venueId, x]));
+              for (const sp of detachedSpecs) mergedMap.set(sp.venueId, sp);
+              const savedVenues = [...mergedMap.values()];
+              store.updateSessionStatus(s.sessionId, {
+                status: 'suspended',
+                metadata: {
+                  ...(latest.metadata || {}),
+                  pauseKind: 'upgrade',
+                  suspendedAt: new Date().toISOString(),
+                  suspendReason: reason,
+                  suspendedVenues: savedVenues,
+                  suspendedVenueIds: savedVenues.map(x => x.venueId),
+                },
+              });
+              pausedSessionIds.push(s.sessionId);
+            });
+          }
+
+          emitChange('rollout.paused', { hostIds: [...hostIds], machineId: targetMachineId, pausedSessionIds, reason });
+          result = {
+            paused: true,
+            reason,
+            hostIds: [...hostIds],
+            machineId: targetMachineId,
+            hostDrainResults,
+            allocatorDrained,
+            pausedSessionIds,
+          };
+          break;
+        }
+        case 'rollout.resume': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing rollout resume');
+          }
+          const targetHostId = typeof params.hostId === 'string' && params.hostId.trim() ? params.hostId.trim() : null;
+          const targetMachineId = typeof params.machineId === 'string' && params.machineId.trim() ? params.machineId.trim() : null;
+          if (!targetHostId && !targetMachineId) {
+            throw new StateStoreError('invalid-input', 'rollout.resume requires hostId or machineId');
+          }
+          const targetHosts = targetHostId
+            ? [store.getHost(targetHostId)].filter(Boolean)
+            : store.listHosts({ machineId: targetMachineId });
+          if (targetHostId && targetHosts.length === 0) {
+            throw new StateStoreError('not-found', `AHP Host not found: ${targetHostId}`);
+          }
+          if (targetMachineId) assertMachineAuthorized(targetMachineId, actor, admin);
+          for (const h of targetHosts) {
+            assertMachineAuthorized(h.machineId, actor, admin);
+            assertOwnedOrAdmin(h, actor, admin, `host "${h.hostId}"`);
+            if (h.status === 'draining') store.upsertHost({ ...h, status: 'online' });
+            const hostControlService = typeof h.metadata?.controlService === 'string' && h.metadata.controlService.trim()
+              ? h.metadata.controlService.trim()
+              : h.service;
+            const liveHostProv = listLiveProviders({ service: hostControlService, role: h.role, machineId: h.machineId })[0];
+            if (liveHostProv) {
+              await requestProviderJsonRpc({
+                service: hostControlService,
+                role: h.role,
+                machineId: h.machineId,
+                actor,
+                request: { op: 'host.undrain' },
+                timeoutMs: 4000,
+              }).catch(() => {});
+            }
+          }
+          if (targetMachineId) {
+            const liveAlloc = listLiveProviders({ service: 'venue-allocator', role: 'provider', machineId: targetMachineId })[0];
+            if (liveAlloc) {
+              await requestProviderJsonRpc({
+                service: 'venue-allocator',
+                role: 'provider',
+                machineId: targetMachineId,
+                actor,
+                request: { op: 'allocator.undrain' },
+                timeoutMs: 4000,
+              }).catch(() => {});
+            }
+          }
+
+          const hostIds = new Set(targetHosts.map(h => h.hostId));
+          const pausedCandidates = store.listSessions({}).filter(s => {
+            if (s.provider !== 'ahp' || s.status !== 'suspended' || s.metadata?.pauseKind !== 'upgrade') return false;
+            const sHostId = s.metadata?.hostId || s.machineId;
+            if (hostIds.size > 0 && hostIds.has(sHostId)) return true;
+            if (targetMachineId) {
+              if (s.machineId === targetMachineId) return true;
+              const savedIds = Array.isArray(s.metadata?.suspendedVenueIds) ? s.metadata.suspendedVenueIds : [];
+              return savedIds.some(vid => store.getVenue(vid)?.machineId === targetMachineId);
+            }
+            return false;
+          });
+
+          const resumedSessionIds = [];
+          const resumeErrors = [];
+          for (const s of pausedCandidates) {
+            try {
+              const out = await dispatch({
+                op: 'sessions.resume',
+                params: { sessionId: s.sessionId, reattachVenues: true, ...(params.ttlSec ? { ttlSec: params.ttlSec } : {}) },
+              }, actor);
+              if (!out.ok) {
+                resumeErrors.push({ sessionId: s.sessionId, code: out.code, message: out.message });
+                continue;
+              }
+              const latest = store.getSession(s.sessionId);
+              if (latest) {
+                store.updateSessionStatus(s.sessionId, {
+                  status: latest.status,
+                  metadata: { ...(latest.metadata || {}), pauseKind: null },
+                });
+              }
+              resumedSessionIds.push(s.sessionId);
+            } catch (err) {
+              resumeErrors.push({ sessionId: s.sessionId, code: err.code || 'resume-error', message: err.message });
+            }
+          }
+
+          emitChange('rollout.resumed', { hostIds: [...hostIds], machineId: targetMachineId, resumedSessionIds });
+          result = {
+            resumed: true,
+            hostIds: [...hostIds],
+            machineId: targetMachineId,
+            resumedSessionIds,
+            resumeErrors,
+          };
+          break;
+        }
         case 'attachments.list':
           result = store.listAttachments(params);
           break;
@@ -2767,7 +3033,7 @@ export function createGatewayControlClient({
   async function call(op, params = {}, callOpts = {}) {
     const t = await ensureTransport();
     const id = randomUUID();
-    const defaultOpTimeout = op === 'venues.provision'
+    const defaultOpTimeout = op === 'venues.provision' || op === 'rollout.pause' || op === 'rollout.resume'
       ? Math.max(timeoutMs, 65_000)
       : (op === 'sessions.send' && params.wait === true)
         ? Math.max(timeoutMs, (Number.isInteger(params.timeoutMs) ? params.timeoutMs : 60_000) + 10_000)

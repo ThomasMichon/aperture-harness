@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, watch, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, watch, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -310,7 +310,13 @@ export function resolveConnectorAuthOnDemand(cfgPath, fallbackAuth = null) {
   throw new Error('Auth config must provide tokenFile, command, or token');
 }
 
-function resolveClientPipe(flags, runtimeDir) {
+function isPidAlive(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; }
+  catch (err) { return err?.code === 'EPERM'; }
+}
+
+export function resolveClientPipe(flags, runtimeDir, { isAliveFn = isPidAlive } = {}) {
   if (flags.pipe) return flags.pipe;
   const ns = flags.namespace ? assertValidNamespace(flags.namespace) : null;
   if (runtimeDir) {
@@ -327,6 +333,28 @@ function resolveClientPipe(flags, runtimeDir) {
         }
         if (typeof info.pipePath === 'string' && info.pipePath) return info.pipePath;
       } catch { /* Fall through to deterministic namespaced pipe name. */ }
+    }
+    // When --namespace is omitted and no un-namespaced default connector exists, auto-discover
+    // a single live namespaced connector pipe (failing closed if multiple namespaces are live).
+    if (!ns && existsSync(runtimeDir)) {
+      const liveNamespaced = [];
+      try {
+        for (const file of readdirSync(runtimeDir)) {
+          const m = /^active-connector-([a-z0-9._-]+)\.json$/iu.exec(file);
+          if (!m) continue;
+          try {
+            const info = readJsonFile(join(runtimeDir, file));
+            if (info && typeof info.pipePath === 'string' && info.pipePath && isAliveFn(info.pid)) {
+              liveNamespaced.push({ namespace: info.namespace || m[1], pipePath: info.pipePath });
+            }
+          } catch {}
+        }
+      } catch {}
+      if (liveNamespaced.length === 1) return liveNamespaced[0].pipePath;
+      if (liveNamespaced.length > 1) {
+        const list = liveNamespaced.map(x => x.namespace).sort().join(', ');
+        throw new Error(`Multiple live Gateway namespaces detected (${list}); pass --namespace <ns> to select one.`);
+      }
     }
   }
   const baseScope = flags['local-machine'] || 'local';
@@ -591,16 +619,44 @@ export async function main(argv) {
         if (ns) atomicWriteJson(join(runtimeDir, `active-connector-${ns}.json`), ptrInfo);
         else atomicWriteJson(join(runtimeDir, 'active-connector.json'), ptrInfo);
       }
-      writePeerHeartbeat(runtimeDir, 'gateway-connector', generation, 'ready', { pipePath, machineId: cfg.machineId, namespace: ns });
+      writePeerHeartbeat(runtimeDir, 'gateway-connector', generation, 'ready', {
+        pipePath,
+        machineId: cfg.machineId,
+        namespace: ns,
+        activeWork: connector.activeStreamCount,
+      });
       console.log(JSON.stringify({ event: 'gateway-connector-ready', machineId: cfg.machineId, namespace: ns, generation, pipePath, endpoint: connector.endpoint }));
+
+      const drainSignalFile = runtimeDir ? join(runtimeDir, 'peers', `gateway-connector-gen${generation}.drain`) : null;
+      const drainSignalPoll = drainSignalFile
+        ? setInterval(() => {
+            if (terminating) return;
+            writePeerHeartbeat(runtimeDir, 'gateway-connector', generation, 'ready', {
+              pipePath,
+              machineId: cfg.machineId,
+              namespace: ns,
+              activeWork: connector.activeStreamCount,
+            });
+            if (existsSync(drainSignalFile)) {
+              shutdown('supervisor-drain-signal');
+            }
+          }, 2000)
+        : null;
+      if (drainSignalPoll) drainSignalPoll.unref();
 
       await new Promise(resolveReload => {
         let done = false;
         const drainConn = async (reason = 'config-changed') => {
           if (done) return;
           done = true;
+          if (drainSignalPoll) clearInterval(drainSignalPoll);
           stopConfigWatch();
-          writePeerHeartbeat(runtimeDir, 'gateway-connector', generation, 'draining', { pipePath, activeStreams: connector.activeStreamCount, reason });
+          writePeerHeartbeat(runtimeDir, 'gateway-connector', generation, 'draining', {
+            pipePath,
+            activeStreams: connector.activeStreamCount,
+            activeWork: connector.activeStreamCount,
+            reason,
+          });
           await connector.drain({ graceMs: drainGraceMs });
           resolveReload();
         };
@@ -931,6 +987,30 @@ export async function main(argv) {
       if (flags.limit !== undefined) params.limit = Number(flags.limit);
       const result = await client.call('sessions.transcript', params);
       console.log(JSON.stringify({ ok: true, op: 'sessions.transcript', result }, null, 2));
+    } finally {
+      client.close();
+    }
+    return;
+  }
+
+  if (command === 'rollout') {
+    const sub = positional[1];
+    if (sub !== 'pause' && sub !== 'resume') {
+      throw new Error('Usage: gateway rollout <pause|resume> [--host <hostId>] [--machine <machineId>] [--wait-ms <ms>] [--reason <text>]');
+    }
+    const pipePath = resolveClientPipe(flags, runtimeDir);
+    const { createGatewayControlClient } = await import('./control-api.mjs');
+    const client = createGatewayControlClient({ pipePath });
+    try {
+      const params = {
+        ...(flags.host ? { hostId: String(flags.host) } : {}),
+        ...(flags.machine ? { machineId: String(flags.machine) } : {}),
+        ...(flags['wait-ms'] !== undefined ? { waitIdleMs: Number(flags['wait-ms']) } : {}),
+        ...(flags.reason ? { reason: String(flags.reason) } : {}),
+      };
+      const op = sub === 'pause' ? 'rollout.pause' : 'rollout.resume';
+      const result = await client.call(op, params);
+      console.log(JSON.stringify({ ok: true, op, result }, null, 2));
     } finally {
       client.close();
     }

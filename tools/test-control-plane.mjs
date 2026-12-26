@@ -1,21 +1,23 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { generateApertureCodename, isApertureCodename } from '../modules/ahp/codenames.mjs';
 import { createSendDeduplicator, dispatchAhpContinuationTurn, projectAhpTurns, schedulePostIdleContinuation, sendAhpChatTurn } from '../modules/ahp/host-runtime.mjs';
 import { buildEnrichedVenuePath } from '../modules/ahp/venue-runtime.mjs';
 import { buildCleanGitEnv, createWorktreeAllocator, registerWorktreeAllocatorOnGateway, resolveGitExecutable } from '../modules/ahp/worktree-allocator.mjs';
 import { createStaticTokenVerifier } from '../modules/gateway/auth.mjs';
-import { resolveCopilotExecutable } from '../modules/gateway/cli.mjs';
+import { resolveClientPipe, resolveCopilotExecutable } from '../modules/gateway/cli.mjs';
 import { createGatewayConnector } from '../modules/gateway/connector.mjs';
 import { CONTROL_OPERATIONS, createControlPlane, createGatewayControlClient } from '../modules/gateway/control-api.mjs';
 import { createControlMcpHandler, listControlMcpTools } from '../modules/gateway/control-mcp.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
 import { createGatewayStateClient } from '../modules/gateway/state-client.mjs';
+import { createGatewayStateStore } from '../modules/gateway/state-store.mjs';
 import { renderObservatoryHtml, startLocalUiProxy } from '../modules/gateway/web-ui.mjs';
 
 function makeTempDir(prefix) {
@@ -1403,6 +1405,169 @@ test('[os-boundary] Session lifecycle (stop/resume/close with claim gate), fuzzy
       allocConn2 ? allocConn2.close().catch(() => {}) : Promise.resolve(),
     ]);
     await hub.close().catch(() => {});
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Containerfile import closure: every OCI image copies all relative ESM imports it executes', () => {
+  const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+  const modulesDir = join(repoRoot, 'modules');
+  const containerfiles = readdirSync(modulesDir, { withFileTypes: true })
+    .filter(e => e.isDirectory() && existsSync(join(modulesDir, e.name, 'Containerfile')))
+    .map(e => join(modulesDir, e.name, 'Containerfile'));
+  assert.ok(containerfiles.length >= 6, 'Expected at least 6 module Containerfiles');
+
+  const collectMjs = (absPath, out) => {
+    if (!existsSync(absPath)) return;
+    const st = statSync(absPath);
+    if (st.isFile()) {
+      if (absPath.endsWith('.mjs')) out.add(relative(repoRoot, absPath).replaceAll('\\', '/'));
+      return;
+    }
+    for (const entry of readdirSync(absPath, { withFileTypes: true })) {
+      collectMjs(join(absPath, entry.name), out);
+    }
+  };
+
+  const importRe = /(?:from\s+['"]|import\s*\(\s*['"])(\.\.?\/[^'"]+\.mjs)['"]/gu;
+  for (const cf of containerfiles) {
+    const text = readFileSync(cf, 'utf8');
+    const copied = new Set();
+    for (const line of text.split(/\r?\n/u)) {
+      const m = /^\s*COPY\s+([^\s]+)\s+/u.exec(line);
+      if (m) collectMjs(resolve(repoRoot, m[1]), copied);
+    }
+    assert.ok(copied.size > 0, `Containerfile ${cf} must COPY at least one .mjs file`);
+    for (const relFile of copied) {
+      const absFile = join(repoRoot, relFile);
+      const src = readFileSync(absFile, 'utf8');
+      importRe.lastIndex = 0;
+      let match;
+      while ((match = importRe.exec(src)) !== null) {
+        const target = relative(repoRoot, resolve(dirname(absFile), match[1])).replaceAll('\\', '/');
+        assert.ok(
+          copied.has(target),
+          `${relative(repoRoot, cf)}: ${relFile} imports "${match[1]}" (${target}) which is NOT copied into the OCI image!`,
+        );
+      }
+    }
+  }
+});
+
+test('[os-boundary] Hardening: sole-pipe namespace auto-discovery, coalesced heartbeat writes, and rollout.pause/rollout.resume', async () => {
+  const tmp = makeTempDir('ap-ctrl-harden-');
+  try {
+    // 1. resolveClientPipe auto-discovers a sole live namespaced connector when --namespace is omitted,
+    //    and fails closed when multiple namespaces are simultaneously live.
+    const rtDir = join(tmp, 'rt');
+    mkdirSync(rtDir, { recursive: true });
+    writeFileSync(join(rtDir, 'active-connector-citadel.json'), JSON.stringify({ namespace: 'citadel', pid: 4201, pipePath: '\\\\.\\pipe\\citadel-pipe' }));
+    assert.equal(resolveClientPipe({}, rtDir, { isAliveFn: pid => pid === 4201 }), '\\\\.\\pipe\\citadel-pipe');
+    // Explicit --namespace remains strictly isolated
+    assert.notEqual(resolveClientPipe({ namespace: 'other' }, rtDir, { isAliveFn: pid => pid === 4201 }), '\\\\.\\pipe\\citadel-pipe');
+    // Multiple live namespaces fail closed with an explicit message
+    writeFileSync(join(rtDir, 'active-connector-beta.json'), JSON.stringify({ namespace: 'beta', pid: 4202, pipePath: '\\\\.\\pipe\\beta-pipe' }));
+    assert.throws(
+      () => resolveClientPipe({}, rtDir, { isAliveFn: pid => pid === 4201 || pid === 4202 }),
+      /Multiple live Gateway namespaces detected \(beta, citadel\)/u,
+    );
+
+    // 2. Coalesced steady-state venues.renew heartbeats avoid redundant gateway-state.json disk rewrites!
+    let now = Date.parse('2026-12-26T00:00:00.000Z');
+    const store = createGatewayStateStore({ statePath: join(tmp, 'state.json'), nowMs: () => now });
+    store.upsertMachine({ machineId: 'h1', status: 'online', generation: 1 });
+    store.upsertMachine({ machineId: 'a1', status: 'online', generation: 1 });
+    store.upsertHost({ hostId: 'host-1', machineId: 'h1', service: 'ahp-host', status: 'online', harnessMode: 'checkout-free', owner: 'op@example.com' });
+    store.upsertSession({
+      sessionId: 'sess-roll-1',
+      machineId: 'h1',
+      provider: 'ahp',
+      status: 'active',
+      owner: 'op@example.com',
+      title: 'Rollout Test',
+      metadata: { hostId: 'host-1', sessionUri: 'ahp-session:/sess-roll-1' },
+    });
+    store.upsertVenue({ venueId: 'v-1', machineId: 'a1', kind: 'dynamic', prefix: 'demo_wt', workspace: '/w', owner: 'op@example.com', venueModelRequests: 0 });
+    const att = store.attachVenue({ sessionId: 'sess-roll-1', hostId: 'host-1', venueId: 'v-1', prefix: 'custom_p', owner: 'op@example.com', ttlSec: 3600, runtimeConfirmed: true });
+    store.upsertClaim({ sessionId: 'sess-roll-1', resourceKind: 'worktree', resourceId: 'wt-1', machineId: 'a1', venueId: 'v-1', dirtyState: 'dirty', owner: 'op@example.com' });
+
+    // First renewal sets initial connectivity (persists because health changed from undefined -> connected)
+    store.renewAttachmentLease({ attachmentId: att.attachmentId, ttlSec: 3600, health: 'connected' });
+    const revAfterFirst = store.revision;
+    // Steady-state heartbeat 10s later with same health & <60s lease delta MUST NOT bump disk revision!
+    now += 10_000;
+    const hb = store.renewAttachmentLease({ attachmentId: att.attachmentId, ttlSec: 3600, health: 'connected' });
+    assert.equal(store.revision, revAfterFirst);
+    assert.equal(hb.connectivity.health, 'connected');
+    // Health transition (connected -> reconnecting) MUST persist immediately!
+    now += 1000;
+    store.renewAttachmentLease({ attachmentId: att.attachmentId, ttlSec: 3600, health: 'reconnecting', reconnectCount: 1, lastError: 'drop' });
+    assert.equal(store.revision, revAfterFirst + 1);
+
+    // 3. Coordinated rollout.pause -> rollout.resume preserves claims, saves exact prefixes, drains Host & Allocator, and restores cleanly!
+    const rpcCalls = [];
+    const openHubStream = async ({ service }) => {
+      let onDataCb = null;
+      return {
+        ok: true,
+        providerMachineId: service === 'ahp-host' ? 'h1' : 'a1',
+        providerRole: 'provider',
+        providerGeneration: 1,
+        stream: {
+          onData(fn) { onDataCb = fn; },
+          onClose() {},
+          end() {},
+          write(buf) {
+            const req = JSON.parse(buf.toString('utf8').trim());
+            rpcCalls.push({ service, op: req.op, req });
+            let reply = { ok: true };
+            if (req.op === 'host.drain') reply = { ok: true, drained: true, timedOut: false, pausedSessionIds: ['sess-roll-1'] };
+            else if (req.op === 'allocator.drain') reply = { ok: true, drained: true, drainedVenues: [] };
+            else if (req.op === 'session.resume') reply = { ok: true, sessionId: req.sessionId, sessionUri: `ahp-session:/${req.sessionId}` };
+            setImmediate(() => onDataCb && onDataCb(Buffer.from(`${JSON.stringify(reply)}\n`, 'utf8')));
+          },
+        },
+      };
+    };
+    const cp = createControlPlane({
+      stateStore: store,
+      listLiveProviders: ({ service, machineId } = {}) => {
+        const all = [
+          { service: 'ahp-host', role: 'provider', machineId: 'h1', generation: 1 },
+          { service: 'venue-allocator', role: 'provider', machineId: 'a1', generation: 1 },
+          { service: 'venue', role: 'provider', machineId: 'a1', generation: 1 },
+        ];
+        return all.filter(p => (!service || p.service === service) && (!machineId || p.machineId === machineId));
+      },
+      openHubStream,
+    });
+    const actor = { principal: 'op@example.com', roles: ['admin'] };
+
+    const pauseRes = await cp.dispatch({ op: 'rollout.pause', params: { hostId: 'host-1', machineId: 'a1', waitIdleMs: 5000, reason: 'copilot-rev' } }, actor);
+    assert.equal(pauseRes.ok, true);
+    assert.deepEqual(pauseRes.result.pausedSessionIds, ['sess-roll-1']);
+    assert.equal(store.getHost('host-1').status, 'draining');
+    assert.equal(store.getSession('sess-roll-1').status, 'suspended');
+    assert.equal(store.getSession('sess-roll-1').metadata.pauseKind, 'upgrade');
+    assert.equal(store.listClaims({ sessionId: 'sess-roll-1' })[0].status, 'requires-settlement', 'Dirty claim must stay preserved across upgrade pause');
+    assert.ok(rpcCalls.some(c => c.op === 'host.drain'));
+    assert.ok(rpcCalls.some(c => c.op === 'allocator.drain'));
+
+    const resumeRes = await cp.dispatch({ op: 'rollout.resume', params: { hostId: 'host-1', machineId: 'a1' } }, actor);
+    assert.equal(resumeRes.ok, true);
+    assert.deepEqual(resumeRes.result.resumedSessionIds, ['sess-roll-1']);
+    assert.equal(store.getHost('host-1').status, 'online');
+    assert.equal(store.getSession('sess-roll-1').status, 'active');
+    assert.equal(store.getSession('sess-roll-1').metadata.pauseKind, null);
+    const reattached = store.listAttachments({ sessionId: 'sess-roll-1', status: 'attached' });
+    assert.equal(reattached.length, 1);
+    assert.equal(reattached[0].prefix, 'custom_p', 'rollout.resume must preserve exact prior Venue prefix');
+
+    const uiHtml = renderObservatoryHtml({ title: 'Upgrade UI', namespace: 'demo' });
+    assert.match(uiHtml, /Upgrading · Paused/u);
+
+    store.close();
+  } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
 });

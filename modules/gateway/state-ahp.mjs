@@ -932,6 +932,25 @@ export function createAhpControlOps({
 
     const prevAtt = target;
     const prevVenue = venue;
+    const prevExpMs = Date.parse(target.leaseExpiresAt || '') || 0;
+    const nextExpMs = now + ttl * 1000;
+    const healthChanged = prevConnectivity.health !== nextConnectivity.health
+      || (prevConnectivity.lastError || null) !== (nextConnectivity.lastError || null)
+      || (prevConnectivity.reconnectCount || 0) !== nextConnectivity.reconnectCount;
+    const leaseSignificantlyExtended = (nextExpMs - prevExpMs) >= 60_000 || (prevExpMs - now) < (ttl * 500);
+    const shouldPersist = healthChanged || leaseSignificantlyExtended;
+
+    if (!shouldPersist) {
+      // Steady-state heartbeat: update in-memory connectivity without triggering a redundant whole-file disk rewrite!
+      attachments[target.attachmentId] = deepMergePreservingUnknown(target, {
+        connectivity: nextConnectivity,
+      });
+      venues[target.venueId] = deepMergePreservingUnknown(venue, {
+        connectivity: nextConnectivity,
+      });
+      return structuredClone(attachments[target.attachmentId]);
+    }
+
     attachments[target.attachmentId] = deepMergePreservingUnknown(target, {
       leaseExpiresAt: nextExpiresAt,
       connectivity: nextConnectivity,
