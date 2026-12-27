@@ -11,6 +11,10 @@ import {
   renderWindowsBootstrapScript,
 } from '../modules/gantry/bootstrap.mjs';
 import {
+  buildSetupSpec, formatSetupSummary, inspectMachineSetupState, parseSetupSuiteSpec,
+  runUnifiedSetup, suggestMachineId,
+} from '../modules/gantry/setup.mjs';
+import {
   buildSwitchframeGateDrainArgs, buildSwitchframeGateReleaseArgs, createBuiltinMaintenanceHandlers,
   deriveFleetMaintenanceTasks, discoverPendingSwitchframeGates, enqueueMaintenanceTask,
   executeMaintenanceBatchPayload, expandLeadingTilde, isMachineAdminReadyFromReceipts,
@@ -1283,5 +1287,142 @@ describe('gantry maintain: sync-backed queues, single-UAC batching, and state co
     const v2Res = runHelper('preflight', richB64, targetSf, targetConn);
     assert.notEqual(v2Res.status, 0);
     assert.match(v2Res.stderr, /schemaVersion 2/u);
+  });
+
+  test('gantry setup: converges sync-root script, already-configured, and cold interactive pathways to identical state', async () => {
+    const sDir = join(workDir, 'unified-setup-unit');
+    const fakeHome = join(sDir, 'home');
+    const fakeLocal = join(sDir, 'localappdata');
+    const fakeSync = join(sDir, 'sync');
+    mkdirSync(fakeHome, { recursive: true });
+    mkdirSync(fakeLocal, { recursive: true });
+
+    // Suite parsing & hostname suggestion.
+    assert.equal(suggestMachineId('CPC-abc123').isOpaqueHostname, true);
+    assert.equal(suggestMachineId('Workstation-2').suggested, 'workstation-2');
+    assert.deepEqual(
+      parseSetupSuiteSpec('citadel-harness=https://github.com/example/citadel-harness@feat/setup'),
+      { id: 'citadel-harness', repo: 'https://github.com/example/citadel-harness', branch: 'feat/setup' },
+    );
+    assert.throws(
+      () => parseSetupSuiteSpec('https://user:pass@example.com/org/repo'),
+      /embedded credentials/u,
+    );
+
+    // Emit verified sync-root scripts into fakeSync.
+    const sampleSpec = buildSetupSpec({
+      suites: ['aperture-harness=https://github.com/ThomasMichon/aperture-harness'],
+      knowledgeRepo: 'https://github.com/example/knowledge',
+    });
+    emitBootstrapScripts({ syncRoot: fakeSync, spec: sampleSpec });
+
+    // Pathway A: detects verified sync-root script, asks approval, runs it, then runs aperture maintain!
+    const envWin = { LOCALAPPDATA: fakeLocal, APERTURE_SYNC_ROOT: fakeSync, HOME: fakeHome };
+    const stA = inspectMachineSetupState({ platform: 'win32', env: envWin, homeDir: fakeHome });
+    assert.equal(stA.syncBootstrapScript.found, true);
+    assert.equal(stA.syncBootstrapScript.inSync, true);
+
+    const callsA = [];
+    const dispPath = join(fakeLocal, '.aperture', 'switchframe', 'bin', 'dispatch.mjs');
+    const answersA = ['y', 'y'];
+    const resA = await runUnifiedSetup({
+      platform: 'win32',
+      env: envWin,
+      homeDir: fakeHome,
+      osHostname: 'devbox-a',
+      promptFn: async () => answersA.shift() ?? '',
+      writeOut: () => {},
+      execFn: (cmd, args) => {
+        callsA.push({ cmd, args });
+        if (cmd === 'powershell.exe') {
+          mkdirSync(dirname(dispPath), { recursive: true });
+          writeFileSync(dispPath, '// mock dispatch\n');
+          return { status: 0, stdout: '', stderr: '' };
+        }
+        if (args.includes('plan')) {
+          return { status: 0, stdout: JSON.stringify({ pendingNonAdmin: [], pendingElevated: [{ taskId: 'sshd' }], switchframeGates: [] }), stderr: '' };
+        }
+        return { status: 0, stdout: '', stderr: '' };
+      },
+    });
+    assert.equal(resA.event, 'setup-complete');
+    assert.equal(resA.pathway, 'sync-root-bootstrap-script');
+    assert.equal(resA.maintain.ran, true);
+    assert.equal(callsA[0].cmd, 'powershell.exe');
+    assert.ok(callsA[0].args.includes(join(fakeSync, 'scripts', 'bootstrap-windows.ps1')));
+    assert.ok(callsA.some(c => c.args.includes('maintain') && !c.args.includes('plan')));
+
+    // Pathway B: already-configured machine reconciles & runs aperture maintain!
+    const sfCfgPath = join(fakeLocal, '.aperture', 'switchframe', 'config.json');
+    mkdirSync(dirname(sfCfgPath), { recursive: true });
+    writeFileSync(sfCfgPath, JSON.stringify({
+      format: 1,
+      product: { mode: 'git-main', repo: 'https://github.com/ThomasMichon/aperture-switchframe', branch: 'main' },
+      suites: {
+        'aperture-harness': { mode: 'git-main', repo: 'https://github.com/ThomasMichon/aperture-harness', branch: 'main' },
+        'citadel-harness': { mode: 'git-main', repo: 'https://github.com/example/citadel-harness', branch: 'main' },
+      },
+      loadout: { machineId: 'box-ready', source: { mode: 'git-main', repo: 'https://github.com/example/k', branch: 'main', file: 'loadout.json' }, allowedSuites: {} },
+    }));
+    const keyDir = join(fakeHome, '.gateway-ssh-mesh', 'config');
+    mkdirSync(keyDir, { recursive: true });
+    writeFileSync(join(keyDir, 'client_ed25519'), 'mock-priv');
+    writeFileSync(join(keyDir, 'client_ed25519.pub'), 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyForUnifiedSetupTest box-ready\n');
+
+    const callsB = [];
+    const resB = await runUnifiedSetup({
+      defaultSuites: [
+        'aperture-harness=https://github.com/ThomasMichon/aperture-harness',
+        'citadel-harness=https://github.com/example/citadel-harness',
+      ],
+      flags: { 'ignore-sync-script': true, 'no-sync-root': true, yes: true },
+      platform: 'win32',
+      env: envWin,
+      homeDir: fakeHome,
+      osHostname: 'box-ready',
+      writeOut: () => {},
+      execFn: (cmd, args) => {
+        callsB.push({ cmd, args });
+        if (args.includes('plan')) {
+          return { status: 0, stdout: JSON.stringify({ pendingNonAdmin: [], pendingElevated: [], switchframeGates: [] }), stderr: '' };
+        }
+        return { status: 0, stdout: '', stderr: '' };
+      },
+    });
+    assert.equal(resB.event, 'setup-complete');
+    assert.equal(resB.pathway, 'already-configured-reconcile');
+    assert.equal(resB.maintain.converged, true);
+    assert.ok(callsB.some(c => c.args.includes('reconcile')));
+    assert.ok(callsB.some(c => c.args.includes('start-supervisor')));
+
+    // Pathway C: cold interactive setup — declining final confirmation cancels with zero side effects!
+    const coldLocal = join(sDir, 'cold-local');
+    const answersCancel = ['cold-box', 'https://github.com/example/k', '', '', '', 'none', 'n', 'n'];
+    let coldMutated = false;
+    const resCancel = await runUnifiedSetup({
+      platform: 'win32',
+      env: { LOCALAPPDATA: coldLocal, HOME: fakeHome },
+      homeDir: fakeHome,
+      osHostname: 'CPC-cold99',
+      promptFn: async () => answersCancel.shift() ?? '',
+      writeOut: () => {},
+      execFn: () => { coldMutated = true; return { status: 0, stdout: '', stderr: '' }; },
+    });
+    assert.equal(resCancel.event, 'setup-cancelled');
+    assert.equal(coldMutated, false);
+
+    // Dry-run non-TTY renders confirmation summary without calling execFn!
+    const resDry = await runUnifiedSetup({
+      flags: { machine: 'dry-box', 'knowledge-repo': 'https://github.com/example/k', 'no-sync-root': true, 'dry-run': true },
+      platform: 'win32',
+      env: { LOCALAPPDATA: coldLocal, HOME: fakeHome },
+      homeDir: fakeHome,
+      isTTY: false,
+      writeOut: () => {},
+      execFn: () => { throw new Error('dry-run must not execute commands'); },
+    });
+    assert.equal(resDry.event, 'setup-dry-run');
+    assert.equal(resDry.pathway, 'cold-interactive');
+    assert.match(resDry.summary, /Machine ID:\s+dry-box/);
   });
 });
