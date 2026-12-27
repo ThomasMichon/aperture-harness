@@ -1046,10 +1046,14 @@ describe('gantry maintain: sync-backed queues, single-UAC batching, and state co
     assert.match(rec.receipts[0].sshPublicKey, /^ssh-ed25519 /);
 
     // Review regression contracts:
-    // 1. Short literal secrets in spec are rejected regardless of length (never embedded in base64!).
+    // 1. Short literal secrets and invalid/newline suite IDs in spec are rejected before rendering!
     assert.throws(
       () => renderWindowsBootstrapScript({ ...spec, gateway: { ...spec.gateway, auth: { scheme: 'bearer', token: 'short-tok' } } }),
       /Refusing literal secret field/u,
+    );
+    assert.throws(
+      () => renderPosixBootstrapScript({ ...spec, suites: { 'bad\nid': { mode: 'git-main', repo: 'https://github.com/example/x' } } }),
+      /Invalid suite ID/u,
     );
 
     // 2. Branch names containing apostrophes never break PS1 or Bash quoting (decoded from $Spec / helper).
@@ -1117,6 +1121,13 @@ describe('gantry maintain: sync-backed queues, single-UAC batching, and state co
     const recV2 = readBootstrapReceipts(syncRoot);
     assert.equal(recV2.ok, false);
     assert.match(recV2.receipts[0].error, /schemaVersion 2/u);
+
+    // Unicode-escaped private key inside receipt JSON is caught after JSON decoding!
+    const escapedPriv = '{"schemaVersion":1,"machineId":"node-a","sshPublicKey":"\\u002d\\u002d\\u002d\\u002d\\u002dBEGIN OPENSSH PRIVATE KEY\\u002d\\u002d\\u002d\\u002d\\u002d"}';
+    writeFileSync(join(syncRoot, 'state', 'node-a', 'bootstrap.json'), escapedPriv);
+    const recEsc = readBootstrapReceipts(syncRoot);
+    assert.equal(recEsc.ok, false);
+    assert.match(recEsc.receipts[0].error, /private-key-literal/u);
   });
 
   test('[os-boundary] gantry bootstrap-scripts helper enforces namespace conflict refusal, machineId reuse, and N+1 preserving merges', () => {
@@ -1162,10 +1173,12 @@ describe('gantry maintain: sync-backed queues, single-UAC batching, and state co
     assert.notEqual(conflictRes.status, 0);
     assert.match(conflictRes.stderr, /Refusing cross-fleet bootstrap/u);
 
-    // Matching namespace preserves existing connector machineId, drainGraceSec, adminPort, and unknown N+1 fields.
+    // Matching namespace preserves existing connector machineId, drainGraceSec, adminPort, and unknown N+1 fields,
+    // while removing revoked trustedAdminKeys no longer present in spec!
     writeFileSync(targetConn, JSON.stringify({
       schemaVersion: 1, machineId: 'sticky-id', namespace: 'ws-fleet',
-      drainGraceSec: 45, futureExtension: { kept: true }, ssh: { userPort: 2223, adminPort: 22 },
+      drainGraceSec: 45, futureExtension: { kept: true },
+      ssh: { userPort: 2223, adminPort: 22, trustedAdminKeys: { revoked: '-----BEGIN PUBLIC KEY-----\nOLD\n-----END PUBLIC KEY-----\n' } },
     }));
     const idRes = runHelper('resolve-machine-id', targetSf, targetConn);
     assert.equal(idRes.status, 0);
@@ -1208,6 +1221,7 @@ describe('gantry maintain: sync-backed queues, single-UAC batching, and state co
     assert.equal(mergedConn.drainGraceSec, 45);
     assert.deepEqual(mergedConn.futureExtension, { kept: true });
     assert.equal(mergedConn.ssh.adminPort, 22);
+    assert.equal(mergedConn.ssh.trustedAdminKeys, undefined, 'Revoked trustedAdminKeys must be removed when absent from spec');
     assert.deepEqual(mergedConn.endpoints, ['wss://gateway.example.com/gw']);
     assert.equal(mergedConn.carrier, undefined);
 

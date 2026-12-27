@@ -30,6 +30,7 @@ const PORTABLE_SUITE_MODES = new Set(['git-main', 'git-pin']);
 const SAFE_SUITE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/u;
 const SAFE_NAMESPACE_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/iu;
 const SAFE_TOKEN_FILE_RE = /^[a-z0-9][a-z0-9._-]{0,95}$/iu;
+const SAFE_PUBKEY_RE = /^(?:ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(?:256|384|521))\s+[A-Za-z0-9+/=]{16,}(?:\s+[^\r\n]{1,256})?$/u;
 const FORBIDDEN_SECRET_KEYS = new Set(['token', 'authtoken', 'password', 'secret', 'privatekey', 'apikey', 'clientsecret']);
 
 const SECRET_RULES = [
@@ -311,8 +312,20 @@ function validateSpecForRender(spec) {
   if (!spec || typeof spec !== 'object' || Array.isArray(spec)) {
     throw new Error('Bootstrap spec must be a JSON object');
   }
-  if (!spec.suites || typeof spec.suites !== 'object' || Object.keys(spec.suites).length === 0) {
+  if (!spec.suites || typeof spec.suites !== 'object' || Array.isArray(spec.suites) || Object.keys(spec.suites).length === 0) {
     throw new Error('Bootstrap spec must declare at least one suite');
+  }
+  for (const sid of Object.keys(spec.suites)) {
+    if (!SAFE_SUITE_ID_RE.test(sid)) {
+      throw new Error(`Invalid suite ID in bootstrap spec: "${sid}"`);
+    }
+  }
+  if (spec.loadout?.allowedSuites && typeof spec.loadout.allowedSuites === 'object') {
+    for (const sid of Object.keys(spec.loadout.allowedSuites)) {
+      if (!SAFE_SUITE_ID_RE.test(sid)) {
+        throw new Error(`Invalid allowedSuites ID in bootstrap spec: "${sid}"`);
+      }
+    }
   }
   if (!spec.product || typeof spec.product.repo !== 'string') {
     throw new Error('Bootstrap spec must declare product.repo');
@@ -405,12 +418,15 @@ function sleepSync(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
-function atomicWriteJson(targetPath, obj) {
+function atomicWriteJson(targetPath, obj, { mode = 0o600 } = {}) {
   const parent = path.dirname(targetPath);
   fs.mkdirSync(parent, { recursive: true });
   const text = JSON.stringify(obj, null, 2) + '\n';
   const tmp = targetPath + '.tmp-' + process.pid + '-' + crypto.randomBytes(4).toString('hex');
-  fs.writeFileSync(tmp, text, 'utf8');
+  fs.writeFileSync(tmp, text, { encoding: 'utf8', mode });
+  if (process.platform !== 'win32') {
+    try { fs.chmodSync(tmp, mode); } catch {}
+  }
   let lastErr = null;
   for (let i = 0; i < 6; i++) {
     try {
@@ -546,9 +562,17 @@ if (cmd === 'preflight') {
     patch.endpoints = gw.endpoints;
   }
   const merged = deepMergePreserving(existing || {}, patch);
+  // Reconcile ssh.trustedAdminKeys as the exact desired key map so revoked signing keys are removed.
+  if (isPlainObject(merged.ssh)) {
+    if (isPlainObject(gw.ssh.trustedAdminKeys) && Object.keys(gw.ssh.trustedAdminKeys).length > 0) {
+      merged.ssh.trustedAdminKeys = { ...gw.ssh.trustedAdminKeys };
+    } else {
+      delete merged.ssh.trustedAdminKeys;
+    }
+  }
   if (!isPlainObject(gw.carrier)) delete merged.carrier;
   if (!Array.isArray(gw.endpoints) || gw.endpoints.length === 0) delete merged.endpoints;
-  atomicWriteJson(connCfgPath, merged);
+  atomicWriteJson(connCfgPath, merged, { mode: 0o600 });
 } else if (cmd === 'write-receipt') {
   const [, , , receiptPath, machineId, pubKey] = process.argv;
   const cleanPub = String(pubKey || '').trim();
@@ -1097,11 +1121,18 @@ export function readBootstrapReceipts(syncRoot) {
       const raw = readFileSync(receiptPath, 'utf8');
       assertBootstrapScriptSafe(raw, `bootstrap receipt (${validId})`);
       const parsed = readVersionedState(receiptPath, { label: `bootstrap receipt (${validId})` });
+      // Re-validate AFTER JSON decoding so Unicode-escaped secrets or private keys cannot bypass the raw guard.
+      assertObjectHasNoLiteralSecrets(parsed, `bootstrap receipt (${validId})`);
+      assertBootstrapScriptSafe(JSON.stringify(parsed), `bootstrap receipt (${validId})`);
+      const sshPublicKey = typeof parsed.sshPublicKey === 'string' ? parsed.sshPublicKey.trim() : '';
+      if (sshPublicKey && !SAFE_PUBKEY_RE.test(sshPublicKey)) {
+        throw new Error(`Invalid sshPublicKey format in bootstrap receipt (${validId})`);
+      }
       receipts.push({
         machineId: typeof parsed.machineId === 'string' ? parsed.machineId : validId,
         computerName: typeof parsed.computerName === 'string' ? parsed.computerName : null,
         platform: typeof parsed.platform === 'string' ? parsed.platform : null,
-        sshPublicKey: typeof parsed.sshPublicKey === 'string' ? parsed.sshPublicKey : '',
+        sshPublicKey,
         bootstrappedAt: typeof parsed.bootstrappedAt === 'string' ? parsed.bootstrappedAt : null,
         path: receiptPath,
       });
