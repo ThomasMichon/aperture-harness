@@ -1,14 +1,17 @@
 # Unified Machine Setup & Maintenance: Sync-Backed Queues and Single-Prompt Elevation
 
-Last revised: 2026-12-18
+Last revised: 2026-12-26
 
 Part of the [Aperture Harness vision](README.md) and realized inside [Gantry](gantry.md).
 
 ## Purpose & Intent
 
-An operator manages a fleet of Windows, macOS, and Linux machines without performing manual per-host tweaks or answering repeated elevation prompts whenever system-level requirements evolve.
+An operator manages a fleet of Windows, macOS, and Linux machines without performing manual per-host tweaks, copy-pasting setup instructions, or answering repeated elevation prompts whenever system-level requirements evolve.
 
-Routine software updates and safe user-space configuration converge silently in the background through Switchframe and Gantry. Whenever a machine needs initial setup, recovery, or elevated operating-system changes (Windows UAC or Linux `sudo`), all pending work consolidates into **one non-admin local command per machine** that presents one reviewable plan, prompts for elevation **at most once**, and runs the entire pending batch to completion.
+Routine software updates and safe user-space configuration converge silently in the background through Switchframe and Gantry. On the operator's side, every machine lifecycle action collapses to **strictly two command classes**:
+
+1. **Sync-root bootstrap script (first-time onboarding or disaster recovery):** A single, idempotent, secret-free script invoked directly from the operator's trusted sync folder (for example `& "$env:OneDriveCommercial\Apps\Aperture\scripts\bootstrap-windows.ps1"` on Windows, or `"$SYNC_ROOT/scripts/bootstrap-posix.sh"` on macOS/Linux) that installs Switchframe, enrolls the operator's configured suites and loadout/knowledge sources, configures the local Gateway connector using on-demand authenticated token acquisition, ensures a local SSH client keypair, publishes a non-secret `state/<machineId>/bootstrap.json` receipt (carrying the host's public SSH key for fleet convergence), and starts the Switchframe Supervisor.
+2. **Queued maintenance (`aperture maintain`):** One non-admin local command per machine that presents a single reviewable plan for all queued declarative tasks and Switchframe sequenced gates, prompts for elevation (`UAC` / `sudo`) **at most once**, and drains the entire pending batch to completion.
 
 ## Concepts & Components
 
