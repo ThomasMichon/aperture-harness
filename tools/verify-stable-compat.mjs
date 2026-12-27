@@ -1,0 +1,465 @@
+#!/usr/bin/env node
+/**
+ * Aperture Harness stable-track upgrade & rollback compatibility gate (`N-1 -> N -> N+1 -> rollback to N`).
+ *
+ * Proves that an incoming `current` suite-v1 candidate (`N+1`) can:
+ *   1. Spin up real Switchframe + Aperture Harness persisted state at `N-1` (Gateway state store,
+ *      `gateway-connector.json`, `maintenance.json`, sync-root queues/receipts/status).
+ *   2. Reconcile cleanly `N-1 -> N` via real local Git `stable` track, preserving & mutating persisted state.
+ *   3. Reconcile cleanly `N -> N+1` (incoming `current` candidate), mutating Gateway state store, running
+ *      `gantry maintain` (writing `N+1` `status.json` + `updateHealth`), and checking CLI/setup contracts.
+ *   4. Roll back `N+1 -> N` via `switchframe rollback --suite aperture-harness` and prove `N` cleanly reads
+ *      and serves ALL persisted state touched by `N+1` (`gateway-state.json`, `gateway-connector.json`,
+ *      `maintenance.json`, sync-root `status.json`, Switchframe `current.json` & `applied-ledger.json`).
+ *   5. Fail closed when `gateway-state.json` contains an unsupported `schemaVersion` above `N`'s support.
+ *
+ * If ANY step fails, exits non-zero so `promote-stable` refuses the candidate and `stable` remains at `N`.
+ */
+
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+
+function parseArgs(argv) {
+  const opts = {
+    repo: REPO_ROOT,
+    switchframeDir: resolve(REPO_ROOT, '..', 'aperture-switchframe'),
+    nMinus1: null,
+    n: null,
+    nPlus1: null,
+    promoteDevDir: null,
+    resolveFromGit: false,
+    tempRoot: null,
+    keepTemp: false,
+    json: false,
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--repo' && argv[i + 1]) opts.repo = resolve(argv[++i]);
+    else if (a === '--switchframe-dir' && argv[i + 1]) opts.switchframeDir = resolve(argv[++i]);
+    else if (a === '--n-minus-1' && argv[i + 1]) opts.nMinus1 = argv[++i];
+    else if (a === '--n' && argv[i + 1]) opts.n = argv[++i];
+    else if (a === '--n-plus-1' && argv[i + 1]) opts.nPlus1 = argv[++i];
+    else if (a === '--promote-dev' && argv[i + 1]) opts.promoteDevDir = resolve(argv[++i]);
+    else if (a === '--resolve-from-git') opts.resolveFromGit = true;
+    else if (a === '--temp-root' && argv[i + 1]) opts.tempRoot = resolve(argv[++i]);
+    else if (a === '--keep-temp') opts.keepTemp = true;
+    else if (a === '--json') opts.json = true;
+    else throw new Error(`Unknown argument: ${a}`);
+  }
+  return opts;
+}
+
+function runCmd(exe, args, { cwd, env, timeoutMs = 120_000, allowFail = false } = {}) {
+  const res = spawnSync(exe, args, {
+    cwd,
+    env: env || process.env,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    encoding: 'utf8',
+    windowsHide: true,
+    shell: false,
+    timeout: timeoutMs,
+  });
+  if (res.error) throw res.error;
+  if (!allowFail && res.status !== 0) {
+    throw new Error(
+      `Command failed (exit ${res.status}): ${exe} ${args.join(' ')}\n` +
+      `STDOUT:\n${(res.stdout || '').trim()}\nSTDERR:\n${(res.stderr || '').trim()}`,
+    );
+  }
+  return res;
+}
+
+function git(repoDir, args, opts = {}) {
+  return runCmd('git', ['-C', repoDir, ...args], opts);
+}
+
+function revParse(repoDir, ref) {
+  return git(repoDir, ['rev-parse', '--verify', `${ref}^{commit}`]).stdout.trim();
+}
+
+export function resolveStableChainFromGit(repoDir, candidateRef = 'origin/current') {
+  const stableRef = (() => {
+    for (const ref of ['refs/remotes/origin/stable', 'refs/heads/stable']) {
+      const r = git(repoDir, ['rev-parse', '--verify', `${ref}^{commit}`], { allowFail: true });
+      if (r.status === 0 && r.stdout.trim()) return r.stdout.trim();
+    }
+    return null;
+  })();
+  if (!stableRef) throw new Error('Could not resolve origin/stable or local stable branch');
+
+  const tagLines = git(repoDir, ['tag', '-l', 'promoted/stable/*']).stdout
+    .split(/\r?\n/u)
+    .map(s => s.trim())
+    .filter(Boolean)
+    .map(tag => {
+      const base = tag.slice('promoted/stable/'.length);
+      const epoch = Number(base.split('-')[0]);
+      const sha = git(repoDir, ['rev-parse', `${tag}^{commit}`], { allowFail: true }).stdout.trim();
+      return { tag, epoch: Number.isFinite(epoch) ? epoch : 0, sha };
+    })
+    .filter(t => /^[0-9a-f]{40}$/u.test(t.sha))
+    .sort((a, b) => a.epoch - b.epoch);
+
+  const distinct = [];
+  for (const item of tagLines) {
+    if (!distinct.some(d => d.sha === item.sha)) distinct.push(item);
+  }
+
+  const n = stableRef;
+  let nMinus1 = null;
+  for (let i = distinct.length - 1; i >= 0; i--) {
+    if (distinct[i].sha !== n) {
+      nMinus1 = distinct[i].sha;
+      break;
+    }
+  }
+  if (!nMinus1) {
+    const parentRes = git(repoDir, ['rev-parse', '--verify', `${n}~1^{commit}`], { allowFail: true });
+    nMinus1 = (parentRes.status === 0 && parentRes.stdout.trim()) ? parentRes.stdout.trim() : n;
+  }
+  const nPlus1 = candidateRef ? revParse(repoDir, candidateRef) : null;
+  return { nMinus1, n, nPlus1 };
+}
+
+function buildIsolatedEnv(workRoot) {
+  const home = join(workRoot, 'home');
+  const localAppData = join(workRoot, 'localappdata');
+  const appData = join(workRoot, 'appdata');
+  const tmp = join(workRoot, 'tmp');
+  const gitConfig = join(workRoot, 'gitconfig');
+  for (const d of [home, localAppData, appData, tmp]) mkdirSync(d, { recursive: true });
+  writeFileSync(gitConfig, '[core]\n  autocrlf = false\n[user]\n  name = compat-test\n  email = compat@example.invalid\n');
+  return {
+    ...process.env,
+    HOME: home,
+    USERPROFILE: home,
+    LOCALAPPDATA: localAppData,
+    APPDATA: appData,
+    XDG_CONFIG_HOME: join(home, '.config'),
+    XDG_STATE_HOME: join(home, '.local', 'state'),
+    XDG_DATA_HOME: join(home, '.local', 'share'),
+    TEMP: tmp,
+    TMP: tmp,
+    TMPDIR: tmp,
+    GIT_CONFIG_GLOBAL: gitConfig,
+    GIT_CONFIG_NOSYSTEM: '1',
+  };
+}
+
+function runDispatchJson(sfRoot, args, env, { allowFail = false } = {}) {
+  const dispatch = join(sfRoot, 'bin', 'dispatch.mjs');
+  const res = runCmd(process.execPath, [dispatch, ...args], { cwd: sfRoot, env, allowFail });
+  if (allowFail) return res;
+  const text = (res.stdout || '').trim();
+  const lastLine = text.split(/\r?\n/u).filter(Boolean).pop() || '';
+  try {
+    return JSON.parse(text);
+  } catch {
+    return JSON.parse(lastLine);
+  }
+}
+
+function pushCommitToBare(repoDir, bareDir, commit, branch = 'stable') {
+  git(repoDir, ['push', '--force', bareDir, `${commit}:refs/heads/${branch}`]);
+}
+
+function promoteDevToBareCommit({ devDir, sfCli, suiteBareDir, workRoot, env }) {
+  const draftDir = join(workRoot, 'dev-draft');
+  const promotedDir = join(workRoot, 'dev-promoted');
+  const stagingRepo = join(workRoot, 'dev-stage-repo');
+  rmSync(draftDir, { recursive: true, force: true });
+  rmSync(promotedDir, { recursive: true, force: true });
+  rmSync(stagingRepo, { recursive: true, force: true });
+  runCmd(process.execPath, [join(devDir, 'tools', 'promote-suite.mjs'), draftDir], { cwd: devDir, env });
+  runCmd(process.execPath, [sfCli, 'promote', draftDir, promotedDir], { cwd: workRoot, env });
+  mkdirSync(stagingRepo, { recursive: true });
+  git(stagingRepo, ['init', '-b', 'stable'], { env });
+  cpSync(promotedDir, stagingRepo, { recursive: true });
+  git(stagingRepo, ['add', '--all'], { env });
+  git(stagingRepo, ['commit', '-m', 'Promote dev working tree for stable compat gate'], { env });
+  const sha = git(stagingRepo, ['rev-parse', 'HEAD'], { env }).stdout.trim();
+  git(stagingRepo, ['push', '--force', suiteBareDir, `${sha}:refs/heads/stable`], { env });
+  return sha;
+}
+
+function runStateStoreProbe(slotDir, statePath, action, env) {
+  const storeMod = join(slotDir, 'modules', 'gateway', 'state-store.mjs');
+  assert.ok(existsSync(storeMod), `Missing modules/gateway/state-store.mjs in slot ${slotDir}`);
+  const storeUrl = pathToFileURL(storeMod).href;
+  const script = `
+    import { createGatewayStateStore } from ${JSON.stringify(storeUrl)};
+    const store = createGatewayStateStore({ statePath: ${JSON.stringify(statePath)} });
+    const action = ${JSON.stringify(action)};
+    try {
+      if (action === 'seed-n-1') {
+        store.upsertMachine({ machineId: 'compat-box', namespace: 'compat', host: '127.0.0.1', status: 'online', metadata: { seed: 'n-1' } });
+        store.upsertSession({ sessionId: 'sess-1', machineId: 'compat-box', status: 'active', summary: 'seeded at N-1' });
+        store.createTask({ taskId: 'task-n-1', title: 'Task from N-1', targetMachineId: 'compat-box', createdBy: 'compat-gate' });
+        store.upsertAsset({ assetId: 'asset-n-1', machineId: 'compat-box', path: '/workspace/compat', kind: 'repo', label: 'compat' });
+        console.log(JSON.stringify({ ok: true, counts: { machines: store.listMachines().length, tasks: store.listTasks().length } }));
+      } else if (action === 'mutate-n') {
+        const machines = store.listMachines();
+        const tasks = store.listTasks();
+        if (!machines.some(m => m.machineId === 'compat-box')) throw new Error('Missing N-1 machine on N');
+        if (!tasks.some(t => t.taskId === 'task-n-1')) throw new Error('Missing N-1 task on N');
+        store.createTask({ taskId: 'task-n', title: 'Task from N', targetMachineId: 'compat-box', createdBy: 'compat-gate' });
+        console.log(JSON.stringify({ ok: true, counts: { machines: store.listMachines().length, tasks: store.listTasks().length } }));
+      } else if (action === 'mutate-n+1') {
+        const tasks = store.listTasks();
+        if (!tasks.some(t => t.taskId === 'task-n-1') || !tasks.some(t => t.taskId === 'task-n')) {
+          throw new Error('Missing N-1 or N tasks on N+1');
+        }
+        store.upsertMachine({ machineId: 'compat-box', namespace: 'compat', host: '127.0.0.1', status: 'online', metadata: { seed: 'n-1', touchedBy: 'n-plus-1' } });
+        store.createTask({ taskId: 'task-n-plus-1', title: 'Task from N+1', targetMachineId: 'compat-box', createdBy: 'compat-gate' });
+        console.log(JSON.stringify({ ok: true, counts: { machines: store.listMachines().length, tasks: store.listTasks().length } }));
+      } else if (action === 'verify-rollback-n') {
+        const machines = store.listMachines();
+        const tasks = store.listTasks();
+        const sessions = store.listSessions();
+        const assets = store.listAssets();
+        const box = machines.find(m => m.machineId === 'compat-box');
+        if (!box) throw new Error('Missing compat-box after rollback to N');
+        if (!tasks.some(t => t.taskId === 'task-n-1')) throw new Error('Missing task-n-1 after rollback to N');
+        if (!tasks.some(t => t.taskId === 'task-n')) throw new Error('Missing task-n after rollback to N');
+        if (!tasks.some(t => t.taskId === 'task-n-plus-1')) throw new Error('Missing task-n-plus-1 after rollback to N');
+        if (!sessions.some(s => s.sessionId === 'sess-1')) throw new Error('Missing sess-1 after rollback to N');
+        if (!assets.some(a => a.assetId === 'asset-n-1')) throw new Error('Missing asset-n-1 after rollback to N');
+        // Verify N can still mutate persisted state cleanly after rollback!
+        store.createTask({ taskId: 'task-n-after-rb', title: 'Task after rollback to N', targetMachineId: 'compat-box', createdBy: 'compat-gate' });
+        console.log(JSON.stringify({ ok: true, taskIds: store.listTasks().map(t => t.taskId).sort(), touchedBy: box.metadata?.touchedBy ?? null }));
+      } else if (action === 'fail-closed-v99') {
+        store.listMachines();
+        console.log(JSON.stringify({ ok: true }));
+      }
+    } finally {
+      store.close?.();
+    }
+  `;
+  const allowFail = action === 'fail-closed-v99';
+  const res = runCmd(process.execPath, ['--input-type=module', '-e', script], { cwd: slotDir, env, allowFail });
+  if (allowFail) return res;
+  return JSON.parse((res.stdout || '').trim().split(/\r?\n/u).filter(Boolean).pop());
+}
+
+export function runCompatibilityGate(opts) {
+  const steps = [];
+  const t0 = Date.now();
+  const sfCli = join(opts.switchframeDir, 'runtime', 'cli.mjs');
+  if (!existsSync(sfCli)) {
+    throw new Error(`Switchframe CLI not found at ${sfCli}; pass --switchframe-dir <path>`);
+  }
+
+  let nMinus1;
+  let n;
+  let nPlus1;
+  if (opts.resolveFromGit) {
+    const resolved = resolveStableChainFromGit(opts.repo, opts.promoteDevDir ? null : (opts.nPlus1 || 'origin/current'));
+    nMinus1 = resolved.nMinus1;
+    n = resolved.n;
+    nPlus1 = resolved.nPlus1;
+  } else {
+    nMinus1 = revParse(opts.repo, opts.nMinus1);
+    n = revParse(opts.repo, opts.n);
+    nPlus1 = opts.promoteDevDir ? null : revParse(opts.repo, opts.nPlus1);
+  }
+
+  const workRoot = opts.tempRoot
+    ? (mkdirSync(opts.tempRoot, { recursive: true }), mkdtempSync(join(opts.tempRoot, 'ah-stable-compat-')))
+    : mkdtempSync(join(tmpdir(), 'ah-stable-compat-'));
+
+  const env = buildIsolatedEnv(workRoot);
+  const suiteBare = join(workRoot, 'aperture-harness.git');
+  const sfRoot = join(workRoot, '.aperture', 'switchframe');
+  const syncRoot = join(workRoot, 'sync-root');
+  const gatewayStatePath = join(workRoot, 'gateway-state', 'gateway-state.json');
+  const connectorCfgPath = join(workRoot, 'connector', 'gateway-connector.json');
+  const maintCfgPath = join(env.HOME, '.aperture', 'maintenance.json');
+
+  try {
+    mkdirSync(suiteBare, { recursive: true });
+    mkdirSync(syncRoot, { recursive: true });
+    mkdirSync(dirname(gatewayStatePath), { recursive: true });
+    mkdirSync(dirname(connectorCfgPath), { recursive: true });
+    mkdirSync(dirname(maintCfgPath), { recursive: true });
+    git(suiteBare, ['init', '--bare'], { env });
+
+    writeFileSync(connectorCfgPath, JSON.stringify({
+      schemaVersion: 1,
+      machineId: 'compat-box',
+      namespace: 'compat',
+      ssh: { userPort: 2223 },
+    }, null, 2));
+    writeFileSync(maintCfgPath, JSON.stringify({
+      schemaVersion: 1,
+      syncRoot,
+    }, null, 2));
+
+    // Phase 1: Spin up state at N-1.
+    pushCommitToBare(opts.repo, suiteBare, nMinus1, 'stable');
+    const seedCfgPath = join(workRoot, 'seed-config.json');
+    writeFileSync(seedCfgPath, JSON.stringify({
+      schemaVersion: 1,
+      registerPath: false,
+      cadenceMinutes: 30,
+      syncRoot,
+      suites: {
+        'aperture-harness': { mode: 'git-main', repo: suiteBare, branch: 'stable' },
+      },
+    }, null, 2));
+
+    runCmd(process.execPath, [sfCli, 'bootstrap', seedCfgPath, '--root', sfRoot, '--no-schedule', '--no-uac'], { cwd: workRoot, env });
+    const stNm1 = runDispatchJson(sfRoot, ['status'], env);
+    const slotNm1 = stNm1.suites?.['aperture-harness']?.installed?.slotDir;
+    assert.ok(slotNm1 && existsSync(slotNm1), 'N-1 aperture-harness slot not installed');
+    assert.equal(stNm1.suites['aperture-harness'].installed.commit, nMinus1);
+
+    const gwSeed = runStateStoreProbe(slotNm1, gatewayStatePath, 'seed-n-1', env);
+    assert.equal(gwSeed.ok, true);
+
+    const planNm1 = runDispatchJson(sfRoot, [
+      'suite-cmd', '--suite', 'aperture-harness', '--',
+      'gantry', 'maintain', 'plan', '--sync-root', syncRoot, '--machine', 'compat-box',
+      '--connector-config', connectorCfgPath, '--switchframe-config', join(sfRoot, 'config.json'),
+    ], env);
+    assert.equal(planNm1.machineId, 'compat-box');
+    steps.push({ phase: 'seed-N-1', ok: true, commit: nMinus1, generation: stNm1.suites['aperture-harness'].installed.generation });
+
+    // Phase 2: Upgrade N-1 -> N.
+    pushCommitToBare(opts.repo, suiteBare, n, 'stable');
+    const recN = runDispatchJson(sfRoot, ['reconcile'], env);
+    assert.notEqual(recN.suites?.['aperture-harness']?.event, 'rejected', `N-1 -> N reconcile rejected: ${JSON.stringify(recN.suites)}`);
+    const stN = runDispatchJson(sfRoot, ['status'], env);
+    const slotN = stN.suites?.['aperture-harness']?.installed?.slotDir;
+    assert.equal(stN.suites['aperture-harness'].installed.commit, n);
+
+    const gwN = runStateStoreProbe(slotN, gatewayStatePath, 'mutate-n', env);
+    assert.equal(gwN.ok, true);
+    const planN = runDispatchJson(sfRoot, [
+      'suite-cmd', '--suite', 'aperture-harness', '--',
+      'gantry', 'maintain', 'plan', '--sync-root', syncRoot, '--machine', 'compat-box',
+      '--connector-config', connectorCfgPath, '--switchframe-config', join(sfRoot, 'config.json'),
+    ], env);
+    assert.equal(planN.machineId, 'compat-box');
+    const docN = runDispatchJson(sfRoot, ['doctor'], env);
+    assert.equal(docN.healthy, true, `Doctor unhealthy at N: ${JSON.stringify(docN.findings)}`);
+    steps.push({ phase: 'upgrade-N-1-to-N', ok: true, commit: n, generation: stN.suites['aperture-harness'].installed.generation });
+
+    // Phase 3: Upgrade N -> N+1 (incoming current candidate or promoted dev working tree).
+    if (opts.promoteDevDir) {
+      nPlus1 = promoteDevToBareCommit({ devDir: opts.promoteDevDir, sfCli, suiteBareDir: suiteBare, workRoot, env });
+    } else {
+      pushCommitToBare(opts.repo, suiteBare, nPlus1, 'stable');
+    }
+    const recNp1 = runDispatchJson(sfRoot, ['reconcile'], env);
+    assert.notEqual(recNp1.suites?.['aperture-harness']?.event, 'rejected', `N -> N+1 reconcile rejected: ${JSON.stringify(recNp1.suites)}`);
+    const stNp1 = runDispatchJson(sfRoot, ['status'], env);
+    const slotNp1 = stNp1.suites?.['aperture-harness']?.installed?.slotDir;
+    assert.equal(stNp1.suites['aperture-harness'].installed.commit, nPlus1);
+
+    const gwNp1 = runStateStoreProbe(slotNp1, gatewayStatePath, 'mutate-n+1', env);
+    assert.equal(gwNp1.ok, true);
+
+    // Run N+1 maintain (--auto-non-admin) to persist real status.json (with updateHealth when supported by N+1).
+    const maintNp1 = runDispatchJson(sfRoot, [
+      'suite-cmd', '--suite', 'aperture-harness', '--',
+      'gantry', 'maintain', '--auto-non-admin', '--sync-root', syncRoot, '--machine', 'compat-box',
+      '--connector-config', connectorCfgPath, '--switchframe-config', join(sfRoot, 'config.json'),
+    ], env);
+    assert.equal(maintNp1.ok, true, `N+1 gantry maintain failed: ${JSON.stringify(maintNp1)}`);
+    assert.ok(existsSync(join(syncRoot, 'state', 'compat-box', 'status.json')), 'N+1 maintain must write state/compat-box/status.json');
+
+    // Exercise unified setup dry-run if present on N+1.
+    if (existsSync(join(slotNp1, 'modules', 'gantry', 'setup.mjs'))) {
+      const setupNp1 = runDispatchJson(sfRoot, [
+        'suite-cmd', '--suite', 'aperture-harness', '--',
+        'gantry', 'setup', '--dry-run', '--yes', '--machine', 'compat-box', '--sync-root', syncRoot,
+        '--switchframe-config', join(sfRoot, 'config.json'), '--connector-config', connectorCfgPath,
+      ], env);
+      assert.equal(setupNp1.event, 'setup-dry-run');
+    }
+
+    const docNp1 = runDispatchJson(sfRoot, ['doctor'], env);
+    assert.equal(docNp1.healthy, true, `Doctor unhealthy at N+1: ${JSON.stringify(docNp1.findings)}`);
+    steps.push({ phase: 'upgrade-N-to-N+1', ok: true, commit: nPlus1, generation: stNp1.suites['aperture-harness'].installed.generation });
+
+    // Phase 4: Roll back N+1 -> N and prove N cleanly reads and serves all persisted state touched by N+1!
+    pushCommitToBare(opts.repo, suiteBare, n, 'stable');
+    if (n !== nPlus1) {
+      const rb = runDispatchJson(sfRoot, ['rollback', '--suite', 'aperture-harness'], env);
+      assert.equal(rb.event, 'rolled-back', `Suite rollback failed: ${JSON.stringify(rb)}`);
+      assert.equal(rb.commit, n, `Expected rollback to N (${n}), got ${rb.commit}`);
+    }
+    const stBackN = runDispatchJson(sfRoot, ['status'], env);
+    const slotBackN = stBackN.suites?.['aperture-harness']?.installed?.slotDir;
+    assert.equal(stBackN.suites['aperture-harness'].installed.commit, n);
+
+    const gwBackN = runStateStoreProbe(slotBackN, gatewayStatePath, 'verify-rollback-n', env);
+    assert.equal(gwBackN.ok, true);
+    assert.equal(gwBackN.touchedBy, 'n-plus-1');
+    assert.ok(gwBackN.taskIds.includes('task-n-plus-1') && gwBackN.taskIds.includes('task-n-after-rb'));
+
+    const planBackN = runDispatchJson(sfRoot, [
+      'suite-cmd', '--suite', 'aperture-harness', '--',
+      'gantry', 'maintain', 'plan', '--sync-root', syncRoot, '--machine', 'compat-box',
+      '--connector-config', connectorCfgPath, '--switchframe-config', join(sfRoot, 'config.json'),
+    ], env);
+    assert.equal(planBackN.machineId, 'compat-box');
+
+    const statusBackN = runDispatchJson(sfRoot, [
+      'suite-cmd', '--suite', 'aperture-harness', '--',
+      'gantry', 'maintain', 'status', '--sync-root', syncRoot, '--machine', 'compat-box',
+    ], env);
+    assert.ok(statusBackN.machines?.['compat-box']?.status, 'N must cleanly read status.json written by N+1');
+
+    const recBackN = runDispatchJson(sfRoot, ['reconcile'], env);
+    assert.notEqual(recBackN.suites?.['aperture-harness']?.event, 'rejected');
+    const docBackN = runDispatchJson(sfRoot, ['doctor'], env);
+    assert.equal(docBackN.healthy, true, `Doctor unhealthy after rollback to N: ${JSON.stringify(docBackN.findings)}`);
+    steps.push({ phase: 'rollback-N+1-to-N', ok: true, commit: n, generation: stBackN.suites['aperture-harness'].installed.generation });
+
+    // Phase 5: Fail-closed negative check — N must reject breaking schemaVersion 99 in gateway-state.json.
+    const negStatePath = join(workRoot, 'gateway-state', 'gateway-state-v99.json');
+    const parsedGw = JSON.parse(readFileSync(gatewayStatePath, 'utf8'));
+    parsedGw.schemaVersion = 99;
+    writeFileSync(negStatePath, `${JSON.stringify(parsedGw, null, 2)}\n`);
+    const negRes = runStateStoreProbe(slotBackN, negStatePath, 'fail-closed-v99', env);
+    assert.notEqual(negRes.status, 0, 'N Gateway state store must fail closed on schemaVersion 99');
+    assert.match(`${negRes.stderr}\n${negRes.stdout}`, /schemaVersion|Unsupported/iu);
+    steps.push({ phase: 'fail-closed-schema-check', ok: true });
+
+    return {
+      ok: true,
+      durationMs: Date.now() - t0,
+      commits: { nMinus1, n, nPlus1 },
+      steps,
+    };
+  } finally {
+    if (!opts.keepTemp) {
+      rmSync(workRoot, { recursive: true, force: true });
+    }
+  }
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))) {
+  const opts = parseArgs(process.argv.slice(2));
+  if (!opts.resolveFromGit && (!opts.nMinus1 || !opts.n || (!opts.nPlus1 && !opts.promoteDevDir))) {
+    console.error('Usage: node tools/verify-stable-compat.mjs (--resolve-from-git [--n-plus-1 <ref> | --promote-dev <dir>] | --n-minus-1 <ref> --n <ref> --n-plus-1 <ref>) [--switchframe-dir <dir>] [--repo <dir>] [--temp-root <dir>] [--json]');
+    process.exit(2);
+  }
+  const result = runCompatibilityGate(opts);
+  if (opts.json) {
+    console.log(JSON.stringify(result, null, 2));
+  } else {
+    console.log(`Aperture Harness stable compatibility gate PASSED (${result.durationMs} ms)`);
+    console.log(`  N-1: ${result.commits.nMinus1.slice(0, 12)} -> N: ${result.commits.n.slice(0, 12)} -> N+1: ${result.commits.nPlus1.slice(0, 12)} -> rollback N: OK`);
+    for (const s of result.steps) {
+      console.log(`  [PASS] ${s.phase}${s.generation ? ` (gen ${s.generation})` : ''}`);
+    }
+  }
+}

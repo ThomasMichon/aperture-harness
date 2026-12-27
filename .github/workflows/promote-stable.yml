@@ -21,6 +21,11 @@ on:
         required: false
         default: ''
         type: string
+      dry_run:
+        description: "Validate candidate selection and N-1 -> N -> N+1 -> rollback to N compatibility without pushing stable"
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: promote-stable
@@ -36,20 +41,32 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Reflect soaked current release onto stable (zero rebuild)
+      - uses: actions/checkout@v4
+        with:
+          repository: ThomasMichon/aperture-switchframe
+          ref: stable
+          path: .switchframe-gate
+          fetch-depth: 1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Reflect soaked current release onto stable after N-1 -> N -> N+1 -> N gate (zero rebuild)
         env:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_SOURCE_REF: ${{ inputs.source_ref }}
           INPUT_MIN_SOAK_HOURS: ${{ inputs.min_soak_hours }}
           INPUT_HOTFIX_REASON: ${{ inputs.hotfix_reason }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
         run: |
           set -euo pipefail
 
           SOURCE_REF="${INPUT_SOURCE_REF:-current}"
           MIN_SOAK_HOURS="${INPUT_MIN_SOAK_HOURS:-24}"
+          DRY_RUN="${INPUT_DRY_RUN:-false}"
           if [ "$EVENT_NAME" = "schedule" ]; then
             SOURCE_REF="current"
             MIN_SOAK_HOURS="24"
+            DRY_RUN="false"
           fi
 
           if ! [[ "$MIN_SOAK_HOURS" =~ ^[0-9]{1,6}$ ]]; then
@@ -88,6 +105,7 @@ jobs:
           HAS_STABLE=0
           if [ "$STABLE_RC" -eq 0 ]; then
             git fetch --no-tags origin stable:refs/remotes/origin/stable
+            git fetch origin '+refs/tags/promoted/stable/*:refs/tags/promoted/stable/*'
             HAS_STABLE=1
           elif [ "$STABLE_RC" -ne 2 ]; then
             echo "::error::Failed to query origin/stable (exit $STABLE_RC)."
@@ -160,6 +178,20 @@ jobs:
               echo "::error::Refusing non-fast-forward update from origin/stable to $CANDIDATE."
               exit 1
             fi
+
+            # Mandatory N-1 -> N -> N+1 -> rollback to N upgrade/rollback compatibility gate.
+            # If the incoming candidate fails upgrade from N or rollback to N, abort and leave stable at N.
+            echo "Running mandatory N-1 -> N -> N+1 -> rollback to N compatibility gate for candidate $CANDIDATE..."
+            node tools/verify-stable-compat.mjs \
+              --resolve-from-git \
+              --n-plus-1 "$CANDIDATE" \
+              --switchframe-dir "$PWD/.switchframe-gate" \
+              --temp-root "$RUNNER_TEMP"
+          fi
+
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "DRY RUN: $CANDIDATE ($CANDIDATE_TAG) passed compatibility gate; skipping stable branch update."
+            exit 0
           fi
 
           SHORT=$(git rev-parse --short "$CANDIDATE")

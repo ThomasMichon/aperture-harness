@@ -23,7 +23,7 @@ import {
   reconcileFleetSshConfigs, reconcileManagedAuthorizedKeys, reconcileSshdConfigLoopback,
   releaseSwitchframeGates, resolveFleetIntent,
   resolveLocalMachineId, resolveSyncRoot, runElevatedBatchWorkerFromFile, runMachineMaintenance,
-  sha256Hex, win32OpenSshMsiAssetPattern, writeMachineReceipt, writeMachineStatus,
+  sha256Hex, summarizeSwitchframeStatusForHealth, win32OpenSshMsiAssetPattern, writeMachineReceipt, writeMachineStatus,
 } from '../modules/gantry/maintenance.mjs';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -1517,6 +1517,62 @@ describe('gantry maintain: sync-backed queues, single-UAC batching, and state co
       }),
       /secret-bearing query parameter/u,
     );
+  });
+
+  test('Switchframe update-track health telemetry summarizes modern and legacy status and rolls up across fleet maintenance status', () => {
+    const nowMs = Date.parse('2026-12-27T23:00:00.000Z');
+    const recentIso = '2026-12-27T22:50:00.000Z';
+    const staleIso = '2026-12-27T20:00:00.000Z';
+
+    const modernHealthy = summarizeSwitchframeStatusForHealth({
+      cadenceMinutes: 30,
+      manager: { activeVersion: 'git-aaaaaaaaaaaa' },
+      health: {
+        overall: 'healthy',
+        reconcile: { lastSuccessAt: recentIso, ageMinutes: 10, staleAfterMinutes: 90, stale: false },
+        manager: { track: 'stable', activeVersion: 'git-aaaaaaaaaaaa', consecutiveFailures: 0, rollbackReady: true },
+        suites: {
+          'aperture-harness': { track: 'stable', generation: 49, revision: 'rev-a', consecutiveFailures: 0, rollbackReady: true, pendingGatesCount: 0 },
+        },
+      },
+    }, { nowMs });
+    assert.equal(modernHealthy.overall, 'healthy');
+    assert.equal(modernHealthy.managerTrack, 'stable');
+    assert.equal(modernHealthy.managerRollbackReady, true);
+    assert.equal(modernHealthy.reconcileStale, false);
+    assert.equal(modernHealthy.suites['aperture-harness'].generation, 49);
+
+    // Legacy Switchframe status (without .health block) still derives degraded/stale status cleanly!
+    const legacyDegraded = summarizeSwitchframeStatusForHealth({
+      cadenceMinutes: 30,
+      manager: { activeVersion: 'git-bbbbbbbbbbbb', lastReconcile: { event: 'unchanged', checkedAt: staleIso } },
+      suites: {
+        'aperture-harness': { policy: 'git-main', installed: { generation: 12, revision: 'rev-b' }, lastReconcile: { event: 'rejected', checkedAt: staleIso } },
+      },
+      pendingGates: {},
+    }, { nowMs });
+    assert.equal(legacyDegraded.overall, 'degraded');
+    assert.equal(legacyDegraded.reconcileStale, true);
+    assert.equal(legacyDegraded.suites['aperture-harness'].consecutiveFailures, 1);
+
+    // Fleet roll-up aggregates healthy, degraded, failing, and stale machines alongside legacy status.json without updateHealth!
+    const syncDir = join(workDir, 'sync-health-rollup');
+    writeMachineStatus(syncDir, 'box-healthy', { machineId: 'box-healthy', updateHealth: modernHealthy });
+    writeMachineStatus(syncDir, 'box-degraded', { machineId: 'box-degraded', updateHealth: legacyDegraded });
+    writeMachineStatus(syncDir, 'box-failing', {
+      machineId: 'box-failing',
+      updateHealth: { schemaVersion: 1, overall: 'failing', managerTrack: 'current', reconcileStale: true },
+    });
+    writeMachineStatus(syncDir, 'box-legacy', { machineId: 'box-legacy', pendingElevatedCount: 0 });
+
+    const fleet = readFleetMaintenanceStatus({ syncRoot: syncDir });
+    assert.equal(fleet.updateHealthSummary.reportingMachines, 3);
+    assert.deepEqual(fleet.updateHealthSummary.healthyMachines, ['box-healthy']);
+    assert.deepEqual(fleet.updateHealthSummary.degradedMachines, ['box-degraded']);
+    assert.deepEqual(fleet.updateHealthSummary.failingMachines, ['box-failing']);
+    assert.deepEqual(fleet.updateHealthSummary.staleMachines, ['box-degraded', 'box-failing']);
+    assert.equal(fleet.updateHealthSummary.trackCounts.stable, 1);
+    assert.equal(fleet.updateHealthSummary.trackCounts.current, 1);
   });
 
   test('[os-boundary] gantry setup approved cold path executes helper end-to-end and converges config, connector, receipt, and maintenance identity', async () => {
