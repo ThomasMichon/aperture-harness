@@ -11,6 +11,10 @@ import {
   renderWindowsBootstrapScript,
 } from '../modules/gantry/bootstrap.mjs';
 import {
+  buildSetupSpec, formatSetupSummary, inspectMachineSetupState, parseSetupSuiteSpec,
+  runUnifiedSetup, suggestMachineId,
+} from '../modules/gantry/setup.mjs';
+import {
   buildSwitchframeGateDrainArgs, buildSwitchframeGateReleaseArgs, createBuiltinMaintenanceHandlers,
   deriveFleetMaintenanceTasks, discoverPendingSwitchframeGates, enqueueMaintenanceTask,
   executeMaintenanceBatchPayload, expandLeadingTilde, isMachineAdminReadyFromReceipts,
@@ -1283,5 +1287,303 @@ describe('gantry maintain: sync-backed queues, single-UAC batching, and state co
     const v2Res = runHelper('preflight', richB64, targetSf, targetConn);
     assert.notEqual(v2Res.status, 0);
     assert.match(v2Res.stderr, /schemaVersion 2/u);
+  });
+
+  test('gantry setup: converges sync-root script, already-configured, and cold interactive pathways to identical state', async () => {
+    const sDir = join(workDir, 'unified-setup-unit');
+    const fakeHome = join(sDir, 'home');
+    const fakeLocal = join(sDir, 'localappdata');
+    const fakeSync = join(sDir, 'sync');
+    mkdirSync(fakeHome, { recursive: true });
+    mkdirSync(fakeLocal, { recursive: true });
+
+    // Suite parsing & hostname suggestion.
+    assert.equal(suggestMachineId('CPC-abc123').isOpaqueHostname, true);
+    assert.equal(suggestMachineId('Workstation-2').suggested, 'workstation-2');
+    assert.deepEqual(
+      parseSetupSuiteSpec('citadel-harness=https://github.com/example/citadel-harness@feat/setup'),
+      { id: 'citadel-harness', repo: 'https://github.com/example/citadel-harness', branch: 'feat/setup' },
+    );
+    assert.throws(
+      () => parseSetupSuiteSpec('https://user:pass@example.com/org/repo'),
+      /embedded credentials/u,
+    );
+
+    // Emit verified sync-root scripts into fakeSync.
+    const sampleSpec = buildSetupSpec({
+      suites: ['aperture-harness=https://github.com/ThomasMichon/aperture-harness'],
+      knowledgeRepo: 'https://github.com/example/knowledge',
+    });
+    emitBootstrapScripts({ syncRoot: fakeSync, spec: sampleSpec });
+
+    // Pathway A: detects verified sync-root script, asks approval, runs it, then runs aperture maintain!
+    const envWin = { LOCALAPPDATA: fakeLocal, APERTURE_SYNC_ROOT: fakeSync, HOME: fakeHome };
+    const stA = inspectMachineSetupState({ platform: 'win32', env: envWin, homeDir: fakeHome });
+    assert.equal(stA.syncBootstrapScript.found, true);
+    assert.equal(stA.syncBootstrapScript.inSync, true);
+
+    const callsA = [];
+    const dispPath = join(fakeLocal, '.aperture', 'switchframe', 'bin', 'dispatch.mjs');
+    const answersA = ['y', 'y'];
+    const resA = await runUnifiedSetup({
+      platform: 'win32',
+      env: envWin,
+      homeDir: fakeHome,
+      osHostname: 'devbox-a',
+      promptFn: async () => answersA.shift() ?? '',
+      writeOut: () => {},
+      execFn: (cmd, args) => {
+        callsA.push({ cmd, args });
+        if (cmd === 'powershell.exe') {
+          mkdirSync(dirname(dispPath), { recursive: true });
+          writeFileSync(dispPath, '// mock dispatch\n');
+          return { status: 0, stdout: '', stderr: '' };
+        }
+        if (args.includes('plan')) {
+          return { status: 0, stdout: JSON.stringify({ pendingNonAdmin: [], pendingElevated: [{ taskId: 'sshd' }], switchframeGates: [] }), stderr: '' };
+        }
+        return { status: 0, stdout: '', stderr: '' };
+      },
+    });
+    assert.equal(resA.event, 'setup-complete');
+    assert.equal(resA.pathway, 'sync-root-bootstrap-script');
+    assert.equal(resA.maintain.ran, true);
+    const psCall = callsA.find(c => c.cmd === 'powershell.exe');
+    assert.ok(psCall, 'Pathway A must invoke powershell.exe on win32');
+    // Pathway A preflights maintenance.json before running an immutable verified copy of the script!
+    assert.ok(callsA.some(c => c.args.includes('preflight')));
+    assert.equal(psCall.args.includes(join(fakeSync, 'scripts', 'bootstrap-windows.ps1')), false);
+    assert.ok(psCall.args.some(a => a.endsWith('bootstrap-windows.ps1')));
+    assert.ok(callsA.some(c => c.args.includes('maintain') && !c.args.includes('plan')));
+
+    // Pathway B: already-configured machine reconciles & runs aperture maintain!
+    const sfCfgPath = join(fakeLocal, '.aperture', 'switchframe', 'config.json');
+    mkdirSync(dirname(sfCfgPath), { recursive: true });
+    writeFileSync(sfCfgPath, JSON.stringify({
+      format: 1,
+      product: { mode: 'git-main', repo: 'https://github.com/ThomasMichon/aperture-switchframe', branch: 'main' },
+      suites: {
+        'aperture-harness': { mode: 'git-main', repo: 'https://github.com/ThomasMichon/aperture-harness', branch: 'main' },
+        'citadel-harness': { mode: 'git-main', repo: 'https://github.com/example/citadel-harness', branch: 'main' },
+      },
+      loadout: { machineId: 'box-ready', source: { mode: 'git-main', repo: 'https://github.com/example/k', branch: 'main', file: 'loadout.json' }, allowedSuites: {} },
+    }));
+    const keyDir = join(fakeHome, '.gateway-ssh-mesh', 'config');
+    mkdirSync(keyDir, { recursive: true });
+    writeFileSync(join(keyDir, 'client_ed25519'), 'mock-priv');
+    writeFileSync(join(keyDir, 'client_ed25519.pub'), 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyForUnifiedSetupTest box-ready\n');
+
+    const callsB = [];
+    const resB = await runUnifiedSetup({
+      defaultSuites: [
+        'aperture-harness=https://github.com/ThomasMichon/aperture-harness',
+        'citadel-harness=https://github.com/example/citadel-harness',
+      ],
+      flags: { 'ignore-sync-script': true, 'no-sync-root': true, yes: true },
+      platform: 'win32',
+      env: envWin,
+      homeDir: fakeHome,
+      osHostname: 'box-ready',
+      writeOut: () => {},
+      execFn: (cmd, args) => {
+        callsB.push({ cmd, args });
+        if (args.includes('plan')) {
+          return { status: 0, stdout: JSON.stringify({ pendingNonAdmin: [], pendingElevated: [], switchframeGates: [] }), stderr: '' };
+        }
+        return { status: 0, stdout: '', stderr: '' };
+      },
+    });
+    assert.equal(resB.event, 'setup-complete');
+    assert.equal(resB.pathway, 'already-configured-reconcile');
+    assert.equal(resB.maintain.skipped, true);
+    assert.equal(resB.maintain.reason, 'no-sync-root');
+    assert.ok(callsB.some(c => c.args.includes('reconcile')));
+    assert.ok(callsB.some(c => c.args.includes('start-supervisor')));
+    assert.ok(callsB.some(c => c.args.includes('write-maintenance-identity') && c.args.includes('box-ready')));
+
+    // Pathway B bypasses fast-path on --machine rename and preserves pinned suites, allowedSuites, and trustedAdminKeys!
+    writeFileSync(sfCfgPath, JSON.stringify({
+      format: 1,
+      product: { mode: 'git-main', repo: 'https://github.com/ThomasMichon/aperture-switchframe', branch: 'main' },
+      suites: {
+        'aperture-harness': { mode: 'git-main', repo: 'https://github.com/ThomasMichon/aperture-harness', branch: 'main' },
+        'pinned-s': { mode: 'git-pin', repo: 'https://github.com/example/p', pin: { repo: 'https://github.com/example/pin', branch: 'main', file: 'p.txt' } },
+      },
+      loadout: {
+        machineId: 'box-ready',
+        source: { mode: 'git-main', repo: 'https://github.com/example/k', branch: 'main', file: 'loadout.json' },
+        allowedSuites: { 'opt-a': { mode: 'git-main', repo: 'https://github.com/example/opt-a', branch: 'main' } },
+      },
+    }));
+    const connPathB = join(fakeLocal, 'aperture-harness', 'state', 'gateway-connector', 'gateway-connector.json');
+    mkdirSync(dirname(connPathB), { recursive: true });
+    writeFileSync(connPathB, JSON.stringify({
+      schemaVersion: 1,
+      machineId: 'box-ready',
+      namespace: 'fleet',
+      endpoints: ['wss://old.example.com/gw'],
+      ssh: { userPort: 2223, trustedAdminKeys: { default: '-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAGkE/B6hMKZChpzW68rBvDQDzhDueiYYX950q4aICUHM=\n-----END PUBLIC KEY-----\n' } },
+    }));
+    const resReconf = await runUnifiedSetup({
+      flags: { machine: 'box-renamed', 'gateway-endpoint': 'wss://new.example.com/gw', 'dry-run': true, yes: true },
+      platform: 'win32',
+      env: envWin,
+      homeDir: fakeHome,
+      writeOut: () => {},
+      execFn: () => { throw new Error('dry-run must not execute'); },
+    });
+    assert.equal(resReconf.pathway, 'cold-interactive');
+    assert.equal(resReconf.machineId, 'box-renamed');
+    assert.equal(resReconf.spec.suites['pinned-s'].mode, 'git-pin');
+    assert.ok(resReconf.spec.loadout.allowedSuites['opt-a']);
+    assert.ok(resReconf.spec.gateway.ssh.trustedAdminKeys.default.includes('BEGIN PUBLIC KEY'));
+
+    // Explicit --suite overrides default suite binding, while existing product policy & custom installRoot are preserved!
+    writeFileSync(sfCfgPath, JSON.stringify({
+      format: 1,
+      product: { mode: 'git-pin', repo: 'https://github.com/ThomasMichon/aperture-switchframe', pin: { repo: 'https://github.com/example/pin', branch: 'main', file: 'p.txt' } },
+      suites: {
+        'aperture-harness': { mode: 'git-main', repo: 'https://github.com/ThomasMichon/aperture-harness', branch: 'main', installRoot: join(sDir, 'custom-ap-root') },
+      },
+    }));
+    const resPreserve = await runUnifiedSetup({
+      flags: { machine: 'box-custom', 'reconfigure': true, 'dry-run': true, yes: true },
+      platform: 'win32',
+      env: envWin,
+      homeDir: fakeHome,
+      writeOut: () => {},
+      execFn: () => { throw new Error('dry-run must not execute'); },
+    });
+    assert.equal(resPreserve.spec.product.mode, 'git-pin');
+    assert.equal(resPreserve.spec.suites['aperture-harness'].installRoot, join(sDir, 'custom-ap-root'));
+
+    const resExplicitOverride = await runUnifiedSetup({
+      flags: { machine: 'box-custom', suite: 'aperture-harness=https://github.com/example/fork-ap@feat/x', 'dry-run': true, yes: true },
+      platform: 'win32',
+      env: envWin,
+      homeDir: fakeHome,
+      writeOut: () => {},
+      execFn: () => { throw new Error('dry-run must not execute'); },
+    });
+    assert.equal(resExplicitOverride.spec.suites['aperture-harness'].repo, 'https://github.com/example/fork-ap');
+    assert.equal(resExplicitOverride.spec.suites['aperture-harness'].branch, 'feat/x');
+
+    // resolveLocalMachineId falls back cleanly to maintenance.json machineId when no connector or loadout exists.
+    const maintIdFile = join(sDir, 'maint-id-only.json');
+    writeFileSync(maintIdFile, JSON.stringify({ schemaVersion: 1, machineId: 'cold-persisted-id' }));
+    assert.equal(
+      resolveLocalMachineId({
+        connectorConfigPath: join(sDir, 'missing-conn.json'),
+        switchframeConfigPath: join(sDir, 'missing-sf.json'),
+        maintenanceConfigPath: maintIdFile,
+      }),
+      'cold-persisted-id',
+    );
+
+    // Pathway C: cold interactive setup — declining final confirmation cancels with zero side effects!
+    const coldLocal = join(sDir, 'cold-local');
+    const answersCancel = ['cold-box', 'https://github.com/example/k', '', '', '', 'none', 'n', 'n'];
+    let coldMutated = false;
+    const resCancel = await runUnifiedSetup({
+      platform: 'win32',
+      env: { LOCALAPPDATA: coldLocal, HOME: fakeHome },
+      homeDir: fakeHome,
+      osHostname: 'CPC-cold99',
+      promptFn: async () => answersCancel.shift() ?? '',
+      writeOut: () => {},
+      execFn: () => { coldMutated = true; return { status: 0, stdout: '', stderr: '' }; },
+    });
+    assert.equal(resCancel.event, 'setup-cancelled');
+    assert.equal(coldMutated, false);
+
+    // Dry-run non-TTY renders confirmation summary without calling execFn!
+    const resDry = await runUnifiedSetup({
+      flags: { machine: 'dry-box', 'knowledge-repo': 'https://github.com/example/k', 'no-sync-root': true, 'dry-run': true },
+      platform: 'win32',
+      env: { LOCALAPPDATA: coldLocal, HOME: fakeHome },
+      homeDir: fakeHome,
+      isTTY: false,
+      writeOut: () => {},
+      execFn: () => { throw new Error('dry-run must not execute commands'); },
+    });
+    assert.equal(resDry.event, 'setup-dry-run');
+    assert.equal(resDry.pathway, 'cold-interactive');
+    assert.match(resDry.summary, /Machine ID:\s+dry-box/);
+
+    // Recursive URL/secret validation rejects secret query params inside preserved pin.repo!
+    assert.throws(
+      () => buildSetupSpec({
+        suites: [{ id: 'pin-s', policy: { mode: 'git-pin', repo: 'https://github.com/example/s', pin: { repo: 'https://example.com/pins?token=short' } } }],
+      }),
+      /secret-bearing query parameter/u,
+    );
+  });
+
+  test('[os-boundary] gantry setup approved cold path executes helper end-to-end and converges config, connector, receipt, and maintenance identity', async () => {
+    const e2eDir = join(workDir, 'unified-setup-e2e');
+    const e2eHome = join(e2eDir, 'home');
+    const e2eLocal = join(e2eDir, 'localappdata');
+    const e2eSync = join(e2eDir, 'sync');
+    const tokSrc = join(e2eDir, 'rotated.token');
+    mkdirSync(join(e2eHome, '.gateway-ssh-mesh', 'config'), { recursive: true });
+    mkdirSync(e2eLocal, { recursive: true });
+    mkdirSync(e2eSync, { recursive: true });
+    writeFileSync(join(e2eHome, '.gateway-ssh-mesh', 'config', 'client_ed25519'), 'mock-priv');
+    writeFileSync(join(e2eHome, '.gateway-ssh-mesh', 'config', 'client_ed25519.pub'), 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyForApprovedColdSetupE2E cold-e2e\n');
+    writeFileSync(tokSrc, 'rotated-bearer-value-for-e2e');
+
+    let clonedBootstrapConfig = null;
+    const dispPath = join(e2eLocal, '.aperture', 'switchframe', 'bin', 'dispatch.mjs');
+    const res = await runUnifiedSetup({
+      flags: {
+        machine: 'cold-e2e',
+        'knowledge-repo': 'https://github.com/example/knowledge',
+        'sync-root': e2eSync,
+        'gateway-namespace': 'e2e-fleet',
+        'gateway-endpoint': 'wss://gw.example.com/gw',
+        'gateway-token-file': tokSrc,
+        yes: true,
+      },
+      platform: 'win32',
+      env: { LOCALAPPDATA: e2eLocal, HOME: e2eHome },
+      homeDir: e2eHome,
+      writeOut: () => {},
+      execFn: (cmd, args, opts) => {
+        // Execute the real shared BOOTSTRAP_HELPER_CJS against temp files!
+        if (cmd === process.execPath && args[0]?.endsWith('helper.cjs')) {
+          return spawnSync(cmd, args, { ...opts, encoding: 'utf8', windowsHide: true });
+        }
+        if (cmd === 'git' && args[0] === 'clone') {
+          return { status: 0, stdout: '', stderr: '' };
+        }
+        if (cmd === process.execPath && args[1] === 'bootstrap') {
+          clonedBootstrapConfig = JSON.parse(readFileSync(args[2], 'utf8'));
+          mkdirSync(dirname(dispPath), { recursive: true });
+          writeFileSync(dispPath, '// mock dispatch\n');
+          return { status: 0, stdout: '', stderr: '' };
+        }
+        if (args.includes('plan')) {
+          return { status: 0, stdout: JSON.stringify({ event: 'dry-run', ok: true, pendingNonAdmin: [], pendingElevated: [], switchframeGates: [], blocked: [], fleetReconcile: { ok: true, sshConfigs: [{ ok: true, upToDate: true }] } }), stderr: '' };
+        }
+        return { status: 0, stdout: '', stderr: '' };
+      },
+    });
+    assert.equal(res.event, 'setup-complete');
+    assert.equal(res.pathway, 'cold-interactive');
+    assert.equal(res.maintain.converged, true);
+    assert.equal(clonedBootstrapConfig.loadout.machineId, 'cold-e2e');
+    assert.equal(
+      readFileSync(join(e2eLocal, 'aperture-harness', 'data', 'e2e-fleet-gateway.token'), 'utf8'),
+      'rotated-bearer-value-for-e2e',
+    );
+    const conn = JSON.parse(readFileSync(join(e2eLocal, 'aperture-harness', 'state', 'gateway-connector', 'gateway-connector.json'), 'utf8'));
+    assert.equal(conn.machineId, 'cold-e2e');
+    assert.equal(conn.namespace, 'e2e-fleet');
+    const maint = JSON.parse(readFileSync(join(e2eHome, '.aperture', 'maintenance.json'), 'utf8'));
+    assert.equal(maint.machineId, 'cold-e2e');
+    assert.equal(maint.syncRoot, e2eSync);
+    const receipt = JSON.parse(readFileSync(join(e2eSync, 'state', 'cold-e2e', 'bootstrap.json'), 'utf8'));
+    assert.equal(receipt.machineId, 'cold-e2e');
+    assert.match(receipt.sshPublicKey, /^ssh-ed25519 /);
   });
 });

@@ -33,16 +33,19 @@ The suite declares these OCI containers: `aperture-gateway` (tunnel hub and cent
 
 ## Quick start
 
-### 1. Coming in cold from GitHub (first machine / no sync folder yet)
+### 1. Set up a machine from GitHub (converges all paths to the same final state)
 
-With **Node.js (v22+)** and **Git** installed, run Switchframe's interactive bootstrapper in a normal (non-elevated) shell. It enrolls `aperture-harness` by default, prompts only for your canonical machine name, target knowledge/loadout repository, and optional extra suites or sync root, prints a **Final Confirmation Summary**, and requires explicit `y/N` confirmation before writing anything to disk.
+With **Node.js (v22+)** and **Git** installed, run the setup script in a normal (non-elevated) shell. It automatically:
+- Detects if your trusted sync folder already has a verified `bootstrap-windows.ps1` / `bootstrap-posix.sh` script and offers to run it with your approval;
+- Detects if Switchframe and `aperture-harness` are already set up and reconciles straight into `aperture maintain`; or
+- Prompts only for minimal cold-start details (canonical machine name, target knowledge/loadout repo, optional suites/sync root/Gateway), prints a **Final Confirmation Summary**, installs Switchframe + `aperture-harness`, ensures your local Ed25519 SSH keypair + sync-root bootstrap receipt, starts the Switchframe Supervisor, and offers to run `aperture maintain`.
 
 **Windows (PowerShell):**
 
 ```powershell
-$tmp = Join-Path $env:TEMP ("switchframe-init-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
-git clone --depth 1 --branch main https://github.com/ThomasMichon/aperture-switchframe $tmp
-try { node (Join-Path $tmp 'runtime\cli.mjs') init } finally { Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+$tmp = Join-Path $env:TEMP ("aperture-setup-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+git clone --depth 1 --branch main https://github.com/ThomasMichon/aperture-harness $tmp
+try { node (Join-Path $tmp 'modules\gantry\setup.mjs') } finally { Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue }
 ```
 
 **macOS / Linux (bash):**
@@ -50,10 +53,12 @@ try { node (Join-Path $tmp 'runtime\cli.mjs') init } finally { Remove-Item $tmp 
 ```bash
 (
   tmp="$(mktemp -d)" && trap 'rm -rf "$tmp"' EXIT
-  git clone --depth 1 --branch main https://github.com/ThomasMichon/aperture-switchframe "$tmp"
-  node "$tmp/runtime/cli.mjs" init
+  git clone --depth 1 --branch main https://github.com/ThomasMichon/aperture-harness "$tmp"
+  node "$tmp/modules/gantry/setup.mjs"
 )
 ```
+
+Once installed, you can re-run the same flow anytime with `aperture gantry setup` (or run `aperture maintain` directly to drain queued elevated tasks in one `UAC`/`sudo` prompt).
 
 ### 2. Sync-root fleet bootstrap & queued maintenance (`aperture maintain`)
 
