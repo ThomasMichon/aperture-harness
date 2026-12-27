@@ -52,8 +52,39 @@ export function assertBootstrapScriptSafe(content, label = 'bootstrap script') {
   return true;
 }
 
+const SECRET_QUERY_KEY_RE = /^(?:.*(?:token|secret|password|passwd|pwd|apikey|api_key|auth|sig|signature|credential|sas).*|key)$/iu;
+
+function assertUrlStringHasNoSecrets(str, path) {
+  if (!str.includes('://')) return;
+  const matches = str.match(/[a-z][a-z0-9+.-]*:\/\/[^\s"'`<>]+/giu) || [];
+  for (const rawUrl of matches) {
+    let parsed;
+    try { parsed = new URL(rawUrl); } catch { continue; }
+    if (parsed.username || parsed.password) {
+      throw new Error(`Refusing URL with embedded credentials at "${path}"`);
+    }
+    for (const [k, v] of parsed.searchParams.entries()) {
+      if (v && SECRET_QUERY_KEY_RE.test(k)) {
+        throw new Error(`Refusing URL with secret-bearing query parameter "${k}" at "${path}"`);
+      }
+    }
+    if (parsed.hash && parsed.hash.length > 1) {
+      const hashParams = new URLSearchParams(parsed.hash.slice(1));
+      for (const [k, v] of hashParams.entries()) {
+        if (v && SECRET_QUERY_KEY_RE.test(k)) {
+          throw new Error(`Refusing URL with secret-bearing fragment parameter "${k}" at "${path}"`);
+        }
+      }
+    }
+  }
+}
+
 function assertObjectHasNoLiteralSecrets(value, path = 'spec') {
   if (value === null || value === undefined) return;
+  if (typeof value === 'string') {
+    assertUrlStringHasNoSecrets(value, path);
+    return;
+  }
   if (Array.isArray(value)) {
     for (let i = 0; i < value.length; i++) assertObjectHasNoLiteralSecrets(value[i], `${path}[${i}]`);
     return;

@@ -1055,6 +1055,14 @@ describe('gantry maintain: sync-backed queues, single-UAC batching, and state co
       () => renderPosixBootstrapScript({ ...spec, suites: { 'bad\nid': { mode: 'git-main', repo: 'https://github.com/example/x' } } }),
       /Invalid suite ID/u,
     );
+    assert.throws(
+      () => renderWindowsBootstrapScript({ ...spec, product: { mode: 'git-main', repo: 'https://user:pass@example.com/org/repo', branch: 'main' } }),
+      /embedded credentials/u,
+    );
+    assert.throws(
+      () => renderWindowsBootstrapScript({ ...spec, gateway: { ...spec.gateway, endpoints: ['wss://gateway.example.com/gw?access_token=abc123'] } }),
+      /secret-bearing query parameter/u,
+    );
 
     // 2. Branch names containing apostrophes never break PS1 or Bash quoting (decoded from $Spec / helper).
     const aposSpec = { ...spec, product: { ...spec.product, branch: "feature/owner's-fix" } };
