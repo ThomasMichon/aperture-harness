@@ -79,7 +79,7 @@ function assertUrlStringHasNoSecrets(str, path) {
   }
 }
 
-function assertObjectHasNoLiteralSecrets(value, path = 'spec') {
+export function assertObjectHasNoLiteralSecrets(value, path = 'spec') {
   if (value === null || value === undefined) return;
   if (typeof value === 'string') {
     assertUrlStringHasNoSecrets(value, path);
@@ -493,12 +493,25 @@ function materializeSuiteMap(suitesObj, suiteRootBase) {
 const cmd = process.argv[2];
 
 if (cmd === 'preflight') {
-  const [, , , specB64, sfCfgPath, connCfgPath] = process.argv;
+  const [, , , specB64, sfCfgPath, connCfgPath, maintCfgPath, expectedSyncRoot] = process.argv;
   const spec = decodeSpec(specB64);
   readExistingVersioned(sfCfgPath, 'switchframe config.json', { allowFormatField: true });
   const conn = readExistingVersioned(connCfgPath, 'gateway-connector.json');
   if (spec.gateway && conn && typeof conn.namespace === 'string' && conn.namespace && conn.namespace !== spec.gateway.namespace) {
     throw new Error('Refusing cross-fleet bootstrap: host gateway-connector.json belongs to namespace "' + conn.namespace + '", not "' + spec.gateway.namespace + '"');
+  }
+  if (maintCfgPath) {
+    const maint = readExistingVersioned(maintCfgPath, 'maintenance.json');
+    if (expectedSyncRoot && maint && typeof maint.syncRoot === 'string' && maint.syncRoot.trim()) {
+      const normExisting = path.resolve(maint.syncRoot.trim());
+      const normTarget = path.resolve(expectedSyncRoot);
+      const same = process.platform === 'win32'
+        ? normExisting.toLowerCase() === normTarget.toLowerCase()
+        : normExisting === normTarget;
+      if (!same) {
+        throw new Error('Refusing conflicting maintenance.json syncRoot: existing "' + normExisting + '" differs from "' + normTarget + '"');
+      }
+    }
   }
 } else if (cmd === 'resolve-machine-id') {
   const [, , , sfCfgPath, connCfgPath, maintCfgPath] = process.argv;
@@ -595,7 +608,13 @@ if (cmd === 'preflight') {
     watchFiles: (gw.watchFiles || []).map(w => {
       const s = String(w || '');
       const m = s.match(/^\{SUITE_ROOT:([a-z0-9][a-z0-9_-]{0,63})\}\/(.+)$/);
-      if (m) return path.join(suiteRootBase, m[1], ...m[2].split('/'));
+      if (m) {
+        const suitePol = (spec.suites && spec.suites[m[1]]) || (spec.loadout && spec.loadout.allowedSuites && spec.loadout.allowedSuites[m[1]]) || null;
+        const customRoot = suitePol && typeof suitePol.installRoot === 'string' && suitePol.installRoot.trim()
+          ? suitePol.installRoot
+          : path.join(suiteRootBase, m[1]);
+        return path.join(customRoot, ...m[2].split('/'));
+      }
       return path.isAbsolute(s) ? s : null;
     }).filter(Boolean),
     ssh: deepMergePreserving(isPlainObject(existing && existing.ssh) ? existing.ssh : {}, {

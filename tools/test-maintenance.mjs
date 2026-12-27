@@ -1507,5 +1507,81 @@ describe('gantry maintain: sync-backed queues, single-UAC batching, and state co
     assert.equal(resDry.event, 'setup-dry-run');
     assert.equal(resDry.pathway, 'cold-interactive');
     assert.match(resDry.summary, /Machine ID:\s+dry-box/);
+
+    // Recursive URL/secret validation rejects secret query params inside preserved pin.repo!
+    assert.throws(
+      () => buildSetupSpec({
+        suites: [{ id: 'pin-s', policy: { mode: 'git-pin', repo: 'https://github.com/example/s', pin: { repo: 'https://example.com/pins?token=short' } } }],
+      }),
+      /secret-bearing query parameter/u,
+    );
+  });
+
+  test('[os-boundary] gantry setup approved cold path executes helper end-to-end and converges config, connector, receipt, and maintenance identity', async () => {
+    const e2eDir = join(workDir, 'unified-setup-e2e');
+    const e2eHome = join(e2eDir, 'home');
+    const e2eLocal = join(e2eDir, 'localappdata');
+    const e2eSync = join(e2eDir, 'sync');
+    const tokSrc = join(e2eDir, 'rotated.token');
+    mkdirSync(join(e2eHome, '.gateway-ssh-mesh', 'config'), { recursive: true });
+    mkdirSync(e2eLocal, { recursive: true });
+    mkdirSync(e2eSync, { recursive: true });
+    writeFileSync(join(e2eHome, '.gateway-ssh-mesh', 'config', 'client_ed25519'), 'mock-priv');
+    writeFileSync(join(e2eHome, '.gateway-ssh-mesh', 'config', 'client_ed25519.pub'), 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyForApprovedColdSetupE2E cold-e2e\n');
+    writeFileSync(tokSrc, 'rotated-bearer-value-for-e2e');
+
+    let clonedBootstrapConfig = null;
+    const dispPath = join(e2eLocal, '.aperture', 'switchframe', 'bin', 'dispatch.mjs');
+    const res = await runUnifiedSetup({
+      flags: {
+        machine: 'cold-e2e',
+        'knowledge-repo': 'https://github.com/example/knowledge',
+        'sync-root': e2eSync,
+        'gateway-namespace': 'e2e-fleet',
+        'gateway-endpoint': 'wss://gw.example.com/gw',
+        'gateway-token-file': tokSrc,
+        yes: true,
+      },
+      platform: 'win32',
+      env: { LOCALAPPDATA: e2eLocal, HOME: e2eHome },
+      homeDir: e2eHome,
+      writeOut: () => {},
+      execFn: (cmd, args, opts) => {
+        // Execute the real shared BOOTSTRAP_HELPER_CJS against temp files!
+        if (cmd === process.execPath && args[0]?.endsWith('helper.cjs')) {
+          return spawnSync(cmd, args, { ...opts, encoding: 'utf8', windowsHide: true });
+        }
+        if (cmd === 'git' && args[0] === 'clone') {
+          return { status: 0, stdout: '', stderr: '' };
+        }
+        if (cmd === process.execPath && args[1] === 'bootstrap') {
+          clonedBootstrapConfig = JSON.parse(readFileSync(args[2], 'utf8'));
+          mkdirSync(dirname(dispPath), { recursive: true });
+          writeFileSync(dispPath, '// mock dispatch\n');
+          return { status: 0, stdout: '', stderr: '' };
+        }
+        if (args.includes('plan')) {
+          return { status: 0, stdout: JSON.stringify({ event: 'dry-run', ok: true, pendingNonAdmin: [], pendingElevated: [], switchframeGates: [], blocked: [], fleetReconcile: { ok: true, sshConfigs: [{ ok: true, upToDate: true }] } }), stderr: '' };
+        }
+        return { status: 0, stdout: '', stderr: '' };
+      },
+    });
+    assert.equal(res.event, 'setup-complete');
+    assert.equal(res.pathway, 'cold-interactive');
+    assert.equal(res.maintain.converged, true);
+    assert.equal(clonedBootstrapConfig.loadout.machineId, 'cold-e2e');
+    assert.equal(
+      readFileSync(join(e2eLocal, 'aperture-harness', 'data', 'e2e-fleet-gateway.token'), 'utf8'),
+      'rotated-bearer-value-for-e2e',
+    );
+    const conn = JSON.parse(readFileSync(join(e2eLocal, 'aperture-harness', 'state', 'gateway-connector', 'gateway-connector.json'), 'utf8'));
+    assert.equal(conn.machineId, 'cold-e2e');
+    assert.equal(conn.namespace, 'e2e-fleet');
+    const maint = JSON.parse(readFileSync(join(e2eHome, '.aperture', 'maintenance.json'), 'utf8'));
+    assert.equal(maint.machineId, 'cold-e2e');
+    assert.equal(maint.syncRoot, e2eSync);
+    const receipt = JSON.parse(readFileSync(join(e2eSync, 'state', 'cold-e2e', 'bootstrap.json'), 'utf8'));
+    assert.equal(receipt.machineId, 'cold-e2e');
+    assert.match(receipt.sshPublicKey, /^ssh-ed25519 /);
   });
 });

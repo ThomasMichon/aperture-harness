@@ -1,7 +1,8 @@
 import { spawnSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import {
   chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync,
-  realpathSync, rmSync, writeFileSync,
+  realpathSync, renameSync, rmSync, writeFileSync,
 } from 'node:fs';
 import { homedir, hostname, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -9,7 +10,8 @@ import { createInterface } from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 import { readVersionedState } from '../state-contract.mjs';
 import {
-  BOOTSTRAP_HELPER_CJS, assertBootstrapScriptSafe, readBootstrapScriptsStatus,
+  BOOTSTRAP_HELPER_CJS, assertBootstrapScriptSafe, assertObjectHasNoLiteralSecrets,
+  readBootstrapScriptsStatus,
 } from './bootstrap.mjs';
 import {
   assertValidMachineId, defaultConnectorConfigPath, resolveSyncRoot, sha256Hex,
@@ -292,6 +294,7 @@ export function buildSetupSpec({
   knowledgeRepo = null,
   knowledgeBranch = 'main',
   knowledgeFile = 'config/aperture/loadout.json',
+  loadoutSource = null,
   gateway = null,
   product = null,
   productRepo = DEFAULT_SWITCHFRAME_REPO,
@@ -351,18 +354,28 @@ export function buildSetupSpec({
     register(allowedMap, id, policy, 'allowed-suite');
   }
 
-  const cleanKnowledgeRepo = typeof knowledgeRepo === 'string' && knowledgeRepo.trim()
-    ? validateSafeRepoRef(knowledgeRepo.trim())
-    : null;
-  if (!cleanKnowledgeRepo && Object.keys(allowedMap).length > 0) {
-    throw new Error('allowedSuites requires a knowledge repository URL');
-  }
-  if (!SAFE_BRANCH_RE.test(knowledgeBranch) || knowledgeBranch.includes('..') || knowledgeBranch.startsWith('-')) {
-    throw new Error(`Invalid knowledge branch: "${knowledgeBranch}"`);
-  }
   const cleanKnowledgeFile = String(knowledgeFile || 'config/aperture/loadout.json').trim().replaceAll('\\', '/');
   if (!cleanKnowledgeFile || cleanKnowledgeFile.startsWith('/') || cleanKnowledgeFile.includes('..')) {
     throw new Error(`Invalid knowledge loadout file path: "${knowledgeFile}"`);
+  }
+  const cleanKnowledgeRepo = typeof knowledgeRepo === 'string' && knowledgeRepo.trim()
+    ? validateSafeRepoRef(knowledgeRepo.trim())
+    : null;
+  const effectiveLoadoutSource = cleanKnowledgeRepo
+    ? {
+        mode: 'git-main',
+        repo: cleanKnowledgeRepo,
+        branch: knowledgeBranch,
+        file: cleanKnowledgeFile,
+      }
+    : (loadoutSource && typeof loadoutSource === 'object' && typeof loadoutSource.mode === 'string'
+      ? { ...loadoutSource }
+      : null);
+  if (!effectiveLoadoutSource && Object.keys(allowedMap).length > 0) {
+    throw new Error('allowedSuites requires a loadout source (knowledge repository or local/sync folder)');
+  }
+  if (cleanKnowledgeRepo && (!SAFE_BRANCH_RE.test(knowledgeBranch) || knowledgeBranch.includes('..') || knowledgeBranch.startsWith('-'))) {
+    throw new Error(`Invalid knowledge branch: "${knowledgeBranch}"`);
   }
 
   let cleanGateway = null;
@@ -431,14 +444,9 @@ export function buildSetupSpec({
     schemaVersion: 1,
     product: resolvedProduct,
     suites: suiteMap,
-    ...(cleanKnowledgeRepo ? {
+    ...(effectiveLoadoutSource ? {
       loadout: {
-        source: {
-          mode: 'git-main',
-          repo: cleanKnowledgeRepo,
-          branch: knowledgeBranch,
-          file: cleanKnowledgeFile,
-        },
+        source: effectiveLoadoutSource,
         allowedSuites: allowedMap,
       },
     } : {}),
@@ -449,6 +457,7 @@ export function buildSetupSpec({
     taskMode: 'supervisor',
     ...(cleanGateway ? { gateway: cleanGateway } : {}),
   };
+  assertObjectHasNoLiteralSecrets(spec, 'setup spec');
   assertBootstrapScriptSafe(JSON.stringify(spec), 'setup spec');
   return spec;
 }
@@ -935,17 +944,26 @@ export async function runUnifiedSetup({
           return { event: 'setup-dry-run', pathway: 'already-configured-reconcile', machineId, switchframeRoot: state.switchframeRoot, summary };
         }
         closeReadline();
-        const recRes = execFn(nodeExe, [state.dispatchPath, 'reconcile', '--root', state.switchframeRoot], { stdio: 'inherit' });
-        if (recRes.error || recRes.status !== 0) {
-          throw new Error(`Switchframe reconcile failed (exit ${recRes.status ?? 'error'})`);
-        }
         const effectiveSync = explicitSyncFlag === false ? null : state.syncRoot;
-        const { pubKey } = ensureLocalSshClientKeypair({ homeDir, platform, env, execFn });
+        const maintCfg = join(homeDir, '.aperture', 'maintenance.json');
         const tmpDir = mkdtempSync(join(tmpdir(), 'aperture-setup-'));
         try {
           const helperPath = join(tmpDir, 'helper.cjs');
           writeFileSync(helperPath, BOOTSTRAP_HELPER_CJS, 'utf8');
-          const maintCfg = join(homeDir, '.aperture', 'maintenance.json');
+          const emptySpecB64 = Buffer.from(JSON.stringify({ schemaVersion: 1 }), 'utf8').toString('base64');
+          const preRes = execFn(
+            nodeExe,
+            [helperPath, 'preflight', emptySpecB64, state.sfConfigPath, state.connectorConfigPath, maintCfg, effectiveSync || ''],
+            { stdio: 'pipe' },
+          );
+          if (preRes.error || preRes.status !== 0) {
+            throw new Error(`Setup preflight failed: ${(preRes.stderr || preRes.error?.message || '').trim()}`);
+          }
+          const recRes = execFn(nodeExe, [state.dispatchPath, 'reconcile', '--root', state.switchframeRoot], { stdio: 'inherit' });
+          if (recRes.error || recRes.status !== 0) {
+            throw new Error(`Switchframe reconcile failed (exit ${recRes.status ?? 'error'})`);
+          }
+          const { pubKey } = ensureLocalSshClientKeypair({ homeDir, platform, env, execFn });
           if (effectiveSync) {
             const mRes = execFn(nodeExe, [helperPath, 'write-maintenance-sync-root', maintCfg, effectiveSync, machineId], { stdio: 'pipe' });
             if (mRes.error || mRes.status !== 0) throw new Error(`Failed to persist syncRoot: ${(mRes.stderr || mRes.error?.message || '').trim()}`);
@@ -1061,19 +1079,24 @@ export async function runUnifiedSetup({
       effectiveSyncRoot = state.syncRoot || null;
     }
 
-    // Optional Gateway connector configuration (preserving existing SSH trustedAdminKeys, watchFiles, and auth source on same namespace)
+    // Optional Gateway connector configuration (preserving existing SSH trustedAdminKeys, watchFiles, and auth source on same namespace;
+    // also detects interactive machine renames so connector machineId stays synchronized!)
     let gatewaySpec = null;
     let gatewayTokenValue = null;
     const explicitTokenFilePath = typeof flags['gateway-token-file'] === 'string' && flags['gateway-token-file'].trim()
       ? resolve(flags['gateway-token-file'].trim())
       : null;
+    const effectiveConnectorIdentityChanged = Boolean(
+      state.existingConnector && state.existingConnector.machineId !== machineId,
+    );
     const shouldUpdateConnector = Boolean(
       typeof flags['gateway-namespace'] === 'string'
       || typeof flags['gateway-endpoint'] === 'string'
       || (explicitTokenFilePath && state.existingConnector)
-      || (hasMachineIdentityChange && state.existingConnector),
+      || effectiveConnectorIdentityChanged,
     );
     let preserveExistingConnectorAuth = false;
+    let customExistingTokenFile = null;
     if (shouldUpdateConnector) {
       const ns = typeof flags['gateway-namespace'] === 'string' && flags['gateway-namespace'].trim()
         ? flags['gateway-namespace'].trim()
@@ -1089,6 +1112,9 @@ export async function runUnifiedSetup({
           }
         : { userPort: 2223 };
       preserveExistingConnectorAuth = Boolean(sameExistingNs && state.existingConnector?.auth && !explicitTokenFilePath);
+      if (sameExistingNs && typeof state.existingConnector?.auth?.tokenFile === 'string' && state.existingConnector.auth.tokenFile.trim()) {
+        customExistingTokenFile = state.existingConnector.auth.tokenFile.trim();
+      }
       gatewaySpec = {
         namespace: ns,
         ...(ep.length > 0 ? { endpoints: ep } : {}),
@@ -1148,9 +1174,16 @@ export async function runUnifiedSetup({
       }
     }
 
+    const preservedLocalLoadoutSource = !knowledgeRepo
+      && state.existingSfConfig?.loadout?.source
+      && typeof state.existingSfConfig.loadout.source.mode === 'string'
+      && state.existingSfConfig.loadout.source.mode !== 'git-main'
+      ? state.existingSfConfig.loadout.source
+      : null;
+
     const explicitAllowedIds = new Set(allowedSuites.map(s => parseSetupSuiteSpec(s).id));
     const preservedAllowedSuites = [];
-    if (knowledgeRepo && !flags['replace-suites'] && state.existingSfConfig?.loadout?.allowedSuites && typeof state.existingSfConfig.loadout.allowedSuites === 'object') {
+    if ((knowledgeRepo || preservedLocalLoadoutSource) && !flags['replace-suites'] && state.existingSfConfig?.loadout?.allowedSuites && typeof state.existingSfConfig.loadout.allowedSuites === 'object') {
       for (const [sid, pol] of Object.entries(state.existingSfConfig.loadout.allowedSuites)) {
         if (includedIds.has(sid) || explicitAllowedIds.has(sid)) continue;
         if (pol && typeof pol === 'object' && typeof pol.mode === 'string') {
@@ -1170,6 +1203,7 @@ export async function runUnifiedSetup({
       knowledgeRepo: knowledgeRepo || null,
       knowledgeBranch,
       knowledgeFile,
+      loadoutSource: preservedLocalLoadoutSource,
       gateway: gatewaySpec,
       product: preservedProduct,
       productRepo: typeof flags['product-repo'] === 'string' ? flags['product-repo'] : DEFAULT_SWITCHFRAME_REPO,
@@ -1207,7 +1241,7 @@ export async function runUnifiedSetup({
     const apDataDir = join(suiteBase, 'aperture-harness', 'data');
     let tokFile = '';
     if (spec.gateway && !preserveExistingConnectorAuth) {
-      tokFile = join(apDataDir, spec.gateway.auth.tokenFileName);
+      tokFile = customExistingTokenFile || join(apDataDir, spec.gateway.auth.tokenFileName);
       if (explicitTokenFilePath) {
         if (!existsSync(explicitTokenFilePath)) {
           throw new Error(`Specified --gateway-token-file does not exist: ${explicitTokenFilePath}`);
@@ -1235,9 +1269,14 @@ export async function runUnifiedSetup({
       const helperPath = join(tmpDir, 'helper.cjs');
       writeFileSync(helperPath, BOOTSTRAP_HELPER_CJS, 'utf8');
       const specB64 = Buffer.from(JSON.stringify(spec), 'utf8').toString('base64');
+      const maintCfg = join(homeDir, '.aperture', 'maintenance.json');
 
-      // 0. Preflight schema check + cross-fleet namespace-conflict refusal BEFORE mutating anything!
-      const preRes = execFn(nodeExe, [helperPath, 'preflight', specB64, state.sfConfigPath, state.connectorConfigPath], { stdio: 'pipe' });
+      // 0. Preflight schema check + cross-fleet namespace & maintenance.json sync-root validation BEFORE mutating anything!
+      const preRes = execFn(
+        nodeExe,
+        [helperPath, 'preflight', specB64, state.sfConfigPath, state.connectorConfigPath, maintCfg, effectiveSyncRoot || ''],
+        { stdio: 'pipe' },
+      );
       if (preRes.error || preRes.status !== 0) {
         throw new Error(`Setup preflight failed: ${(preRes.stderr || preRes.error?.message || '').trim()}`);
       }
@@ -1263,13 +1302,20 @@ export async function runUnifiedSetup({
         if (recRes.error || recRes.status !== 0) throw new Error(`Switchframe reconcile failed (exit ${recRes.status ?? 'error'})`);
       }
 
-      // 2 & 3. Configure local Gateway connector (if requested or rotating token).
+      // 2 & 3. Configure local Gateway connector (atomic 0600 token rotation prevents partial reads during reconnects).
       if (spec.gateway) {
         writeOut(`  [2-3/5] Configuring Gateway connector for "${machineId}" (namespace "${spec.gateway.namespace}")...`);
         if (tokFile && gatewayTokenValue) {
-          mkdirSync(apDataDir, { recursive: true });
-          writeFileSync(tokFile, gatewayTokenValue, { encoding: 'ascii', mode: 0o600 });
-          if (platform !== 'win32') { try { chmodSync(tokFile, 0o600); } catch {} }
+          mkdirSync(dirname(tokFile), { recursive: true });
+          const tmpTok = `${tokFile}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`;
+          try {
+            writeFileSync(tmpTok, gatewayTokenValue, { encoding: 'ascii', mode: 0o600 });
+            if (platform !== 'win32') { try { chmodSync(tmpTok, 0o600); } catch {} }
+            renameSync(tmpTok, tokFile);
+          } catch (err) {
+            try { rmSync(tmpTok, { force: true }); } catch {}
+            throw err;
+          }
         }
         const connRes = execFn(
           nodeExe,
@@ -1285,7 +1331,6 @@ export async function runUnifiedSetup({
       //    and publish non-secret sync-root receipt.
       writeOut('  [4/5] Ensuring local SSH client keypair and persisting machine identity...');
       const { pubKey } = ensureLocalSshClientKeypair({ homeDir, platform, env, execFn });
-      const maintCfg = join(homeDir, '.aperture', 'maintenance.json');
       if (effectiveSyncRoot) {
         const mRes = execFn(nodeExe, [helperPath, 'write-maintenance-sync-root', maintCfg, effectiveSyncRoot, machineId], { stdio: 'pipe' });
         if (mRes.error || mRes.status !== 0) throw new Error(`Failed to persist syncRoot: ${(mRes.stderr || mRes.error?.message || '').trim()}`);
