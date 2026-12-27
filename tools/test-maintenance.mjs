@@ -1102,7 +1102,11 @@ describe('gantry maintain: sync-backed queues, single-UAC batching, and state co
     assert.deepEqual(richSpec.gateway.endpoints, ['wss://gateway.example.com/gw']);
     assert.equal(richSpec.gateway.carrier, undefined);
 
-    // 4. Breaking v2 schema refusal across manifest and receipt reader!
+    // 4. Reject empty or unsupported platforms before touching manifest!
+    assert.throws(() => emitBootstrapScripts({ syncRoot, spec, platforms: [] }), /non-empty array/u);
+    assert.throws(() => emitBootstrapScripts({ syncRoot, spec, platforms: ['linux'] }), /Unsupported bootstrap script platform/u);
+
+    // 5. Breaking v2 schema refusal across manifest and receipt reader!
     writeFileSync(join(syncRoot, 'scripts', 'bootstrap-manifest.json'), JSON.stringify({ schemaVersion: 2, files: {} }));
     assert.throws(() => emitBootstrapScripts({ syncRoot, spec }), /schemaVersion 2/u);
     writeFileSync(join(syncRoot, 'scripts', 'bootstrap-manifest.json'), JSON.stringify({ schemaVersion: 1, customExt: 'kept', files: {} }));
@@ -1171,16 +1175,32 @@ describe('gantry maintain: sync-backed queues, single-UAC batching, and state co
     assert.equal(brRes.status, 0);
     assert.equal(brRes.stdout, "feature/owner's-fix");
 
-    writeFileSync(targetSf, JSON.stringify({
-      format: 1, cache: { autoGc: true, keepSlots: 5 }, futureSfField: 'preserved', suites: {},
+    writeFileSync(targetSf, '\uFEFF' + JSON.stringify({
+      format: 1,
+      cache: { autoGc: true, keepSlots: 5 },
+      futureSfField: 'preserved',
+      suites: {
+        'aperture-harness': { mode: 'git-main', repo: 'https://github.com/ThomasMichon/aperture-harness', futureSuiteExt: 'kept' },
+        'removed-suite': { mode: 'git-main', repo: 'https://github.com/example/old' },
+      },
+      loadout: {
+        allowedSuites: {
+          'opt-suite': { mode: 'git-main', repo: 'https://github.com/example/opt-suite', futureAllowedExt: 'kept-allowed' },
+          'obsolete-allowed': { mode: 'git-main', repo: 'https://github.com/example/obsolete' },
+        },
+      },
     }));
     const sfRes = runHelper('write-sf-config', richB64, 'sticky-id', targetSf, targetSf, suiteBase);
     assert.equal(sfRes.status, 0, sfRes.stderr);
     const mergedSf = JSON.parse(readFileSync(targetSf, 'utf8'));
     assert.equal(mergedSf.futureSfField, 'preserved');
     assert.equal(mergedSf.cache.keepSlots, 5);
+    assert.equal(mergedSf.suites['aperture-harness'].futureSuiteExt, 'kept');
+    assert.equal(mergedSf.suites['removed-suite'], undefined, 'Removed suite must be pruned');
     assert.equal(mergedSf.suites['pin-local'].pinCheckout, join(bDir, 'pin-co'));
     assert.equal(mergedSf.loadout.allowedSuites['opt-suite'].installRoot, join(suiteBase, 'opt-suite'));
+    assert.equal(mergedSf.loadout.allowedSuites['opt-suite'].futureAllowedExt, 'kept-allowed');
+    assert.equal(mergedSf.loadout.allowedSuites['obsolete-allowed'], undefined, 'Removed allowedSuite must be pruned');
 
     const connRes = runHelper('write-connector', richB64, 'sticky-id', process.execPath, '/disp', '/tok', targetConn, suiteBase);
     assert.equal(connRes.status, 0, connRes.stderr);
@@ -1191,10 +1211,24 @@ describe('gantry maintain: sync-backed queues, single-UAC batching, and state co
     assert.deepEqual(mergedConn.endpoints, ['wss://gateway.example.com/gw']);
     assert.equal(mergedConn.carrier, undefined);
 
+    // Receipt writer rejects invalid public key / private key material AND preserved secret fields BEFORE writing!
+    const badPubRes = runHelper('write-receipt', targetReceipt, 'sticky-id', `${'-----BEGIN '}OPENSSH ${'PRIVATE KEY-----'}`);
+    assert.notEqual(badPubRes.status, 0);
+    assert.equal(existsSync(targetReceipt), false);
+
     writeFileSync(targetReceipt, JSON.stringify({ schemaVersion: 1, futureReceiptTag: 'v1-ext' }));
     const recWrite = runHelper('write-receipt', targetReceipt, 'sticky-id', 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyData sticky-id');
     assert.equal(recWrite.status, 0, recWrite.stderr);
     assert.equal(JSON.parse(readFileSync(targetReceipt, 'utf8')).futureReceiptTag, 'v1-ext');
+
+    // Sync root persistence writes maintenance.json and refuses conflicting existing binding!
+    const maintPath = join(bDir, 'maintenance.json');
+    const customSync = join(bDir, 'custom-sync');
+    assert.equal(runHelper('write-maintenance-sync-root', maintPath, customSync).status, 0);
+    assert.equal(JSON.parse(readFileSync(maintPath, 'utf8')).syncRoot, customSync);
+    const conflictSync = runHelper('write-maintenance-sync-root', maintPath, join(bDir, 'other-sync'));
+    assert.notEqual(conflictSync.status, 0);
+    assert.match(conflictSync.stderr, /Refusing conflicting maintenance\.json syncRoot/u);
 
     // Breaking v2 schema refusal in helper!
     writeFileSync(targetConn, JSON.stringify({ schemaVersion: 2, namespace: 'ws-fleet' }));

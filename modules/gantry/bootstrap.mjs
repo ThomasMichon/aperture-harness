@@ -337,15 +337,45 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 
 const SAFE_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
+const SAFE_PUBKEY_RE = /^(?:ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(?:256|384|521))\s+[A-Za-z0-9+/=]{16,}(?:\s+[^\r\n]{1,256})?$/;
+const FORBIDDEN_SECRET_KEYS = new Set(['token', 'authtoken', 'password', 'secret', 'privatekey', 'apikey', 'clientsecret']);
+const SECRET_PATTERNS = [
+  /-----BEGIN\s+(?:[A-Z0-9 ]*\s+)?PRIVATE KEY-----/,
+  /\b(?:ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]{16,}\b/,
+  /\bBearer\s+[A-Za-z0-9._~+/-]{20,}\b/i,
+];
 const MAX_SCHEMA_VERSION = 1;
 
 function isPlainObject(v) {
   return v !== null && typeof v === 'object' && !Array.isArray(v);
 }
 
+function assertReceiptSafe(obj, p = 'receipt') {
+  if (obj === null || obj === undefined) return;
+  if (typeof obj === 'string') {
+    for (const re of SECRET_PATTERNS) {
+      if (re.test(obj)) throw new Error('Refusing secret pattern in ' + p);
+    }
+    return;
+  }
+  if (Array.isArray(obj)) {
+    for (let i = 0; i < obj.length; i++) assertReceiptSafe(obj[i], p + '[' + i + ']');
+    return;
+  }
+  if (typeof obj === 'object') {
+    for (const [k, v] of Object.entries(obj)) {
+      if (FORBIDDEN_SECRET_KEYS.has(k.toLowerCase()) && typeof v === 'string' && v.trim().length > 0) {
+        throw new Error('Refusing secret field "' + p + '.' + k + '" in synced receipt');
+      }
+      assertReceiptSafe(v, p + '.' + k);
+    }
+  }
+}
+
 function readExistingVersioned(filePath, label, { allowFormatField = false } = {}) {
   if (!filePath || !fs.existsSync(filePath)) return null;
-  const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  const raw = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
+  const parsed = JSON.parse(raw);
   if (!isPlainObject(parsed)) throw new Error('Invalid JSON object in ' + label + ': ' + filePath);
   if (parsed.schemaVersion !== undefined) {
     if (!Number.isSafeInteger(parsed.schemaVersion) || parsed.schemaVersion < 1 || parsed.schemaVersion > MAX_SCHEMA_VERSION) {
@@ -463,11 +493,24 @@ if (cmd === 'preflight') {
       source: spec.loadout.source,
       allowedSuites,
     });
-    // Keep allowedSuites exact to spec (do not keep removed entries or collide with baseline suites).
-    patch.loadout.allowedSuites = allowedSuites;
   }
   const merged = deepMergePreserving(existing, patch);
-  merged.suites = nextSuites;
+  // Keep merged per-suite unknown fields for retained suites while filtering out suites removed from spec.
+  const filteredSuites = {};
+  for (const sid of Object.keys(nextSuites)) {
+    filteredSuites[sid] = merged.suites && isPlainObject(merged.suites[sid]) ? merged.suites[sid] : nextSuites[sid];
+  }
+  merged.suites = filteredSuites;
+  if (spec.loadout && spec.loadout.source && isPlainObject(merged.loadout)) {
+    const desiredAllowed = materializeSuiteMap(spec.loadout.allowedSuites || {}, suiteRootBase);
+    const filteredAllowed = {};
+    for (const sid of Object.keys(desiredAllowed)) {
+      filteredAllowed[sid] = merged.loadout.allowedSuites && isPlainObject(merged.loadout.allowedSuites[sid])
+        ? merged.loadout.allowedSuites[sid]
+        : desiredAllowed[sid];
+    }
+    merged.loadout.allowedSuites = filteredAllowed;
+  }
   atomicWriteJson(outCfgPath, merged);
 } else if (cmd === 'write-connector') {
   const [, , , specB64, machineId, nodeExe, dispatchPath, tokFile, connCfgPath, suiteRootBase] = process.argv;
@@ -508,16 +551,36 @@ if (cmd === 'preflight') {
   atomicWriteJson(connCfgPath, merged);
 } else if (cmd === 'write-receipt') {
   const [, , , receiptPath, machineId, pubKey] = process.argv;
+  const cleanPub = String(pubKey || '').trim();
+  if (!SAFE_PUBKEY_RE.test(cleanPub)) {
+    throw new Error('Refusing invalid SSH public key in bootstrap receipt');
+  }
   const existing = readExistingVersioned(receiptPath, 'bootstrap.json') || {};
   const merged = deepMergePreserving(existing, {
     schemaVersion: 1,
     machineId,
     computerName: os.hostname(),
     platform: process.platform,
-    sshPublicKey: pubKey,
+    sshPublicKey: cleanPub,
     bootstrappedAt: new Date().toISOString(),
   });
+  assertReceiptSafe(merged, 'bootstrap receipt');
   atomicWriteJson(receiptPath, merged);
+} else if (cmd === 'write-maintenance-sync-root') {
+  const [, , , maintCfgPath, syncRoot] = process.argv;
+  const normTarget = path.resolve(String(syncRoot || ''));
+  const existing = readExistingVersioned(maintCfgPath, 'maintenance.json') || {};
+  if (typeof existing.syncRoot === 'string' && existing.syncRoot.trim()) {
+    const normExisting = path.resolve(existing.syncRoot.trim());
+    const same = process.platform === 'win32'
+      ? normExisting.toLowerCase() === normTarget.toLowerCase()
+      : normExisting === normTarget;
+    if (!same) {
+      throw new Error('Refusing conflicting maintenance.json syncRoot: existing "' + normExisting + '" differs from "' + normTarget + '"');
+    }
+  }
+  const merged = deepMergePreserving(existing, { schemaVersion: 1, syncRoot: normTarget });
+  atomicWriteJson(maintCfgPath, merged);
 } else {
   throw new Error('Unknown bootstrap helper command: ' + cmd);
 }
@@ -680,17 +743,28 @@ export function renderWindowsBootstrapScript(spec) {
     '    Write-Host \'  [2-3/5] No Gateway connector declared in bootstrap spec; skipping.\'',
     '  }',
     '',
-    '  # 4. Ensure local SSH client Ed25519 key exists (fail explicitly if ssh-keygen is unavailable or fails) and publish non-secret receipt.',
-    '  Write-Host \'  [4/5] Ensuring local SSH client key and publishing non-secret bootstrap receipt...\'',
+    '  # 4. Ensure local SSH client Ed25519 keypair exists (handling missing/orphaned key files) and publish non-secret receipt.',
+    '  Write-Host \'  [4/5] Ensuring local SSH client keypair and publishing non-secret bootstrap receipt...\'',
     '  $keyDir = Join-Path $HOME \'.gateway-ssh-mesh\\config\'',
     '  $keyPath = Join-Path $keyDir \'client_ed25519\'',
     '  $pubPath = "$keyPath.pub"',
-    '  if (-not (Test-Path $pubPath)) {',
+    '  $hasPriv = Test-Path $keyPath',
+    '  $hasPub = Test-Path $pubPath',
+    '  if ($hasPub -and -not $hasPriv) {',
+    '    throw "Orphaned SSH public key at $pubPath without matching private key at $keyPath. Remove or restore the keypair before re-running bootstrap."',
+    '  }',
+    '  if (-not $hasPriv -or -not $hasPub) {',
     '    New-Item -ItemType Directory -Path $keyDir -Force | Out-Null',
     '    $sshKeygen = Resolve-Exe \'ssh-keygen\' @("$env:SystemRoot\\System32\\OpenSSH\\ssh-keygen.exe")',
-    '    if (-not $sshKeygen) { throw \'OpenSSH ssh-keygen is required to generate the local client SSH keypair.\' }',
-    '    & $sshKeygen -t ed25519 -N \'""\' -f $keyPath -C "$env:USERNAME@$env:COMPUTERNAME" | Out-Null',
-    '    if ($LASTEXITCODE -ne 0) { throw "ssh-keygen failed with exit code $LASTEXITCODE." }',
+    '    if (-not $sshKeygen) { throw \'OpenSSH ssh-keygen is required to manage the local client SSH keypair.\' }',
+    '    if ($hasPriv -and -not $hasPub) {',
+    '      $derivedPub = (& $sshKeygen -y -f $keyPath | Out-String).Trim()',
+    '      if ($LASTEXITCODE -ne 0 -or -not $derivedPub) { throw "ssh-keygen -y failed to derive public key from $keyPath." }',
+    '      [System.IO.File]::WriteAllText($pubPath, "$derivedPub`n", [System.Text.Encoding]::ASCII)',
+    '    } else {',
+    '      & $sshKeygen -t ed25519 -N \'""\' -f $keyPath -C "$env:USERNAME@$env:COMPUTERNAME" | Out-Null',
+    '      if ($LASTEXITCODE -ne 0) { throw "ssh-keygen failed with exit code $LASTEXITCODE." }',
+    '    }',
     '  }',
     '  $pubKey = if (Test-Path $pubPath) { (Get-Content $pubPath -Raw).Trim() } else { \'\' }',
     '  if (-not $pubKey) { throw "Expected non-empty SSH public key at $pubPath." }',
@@ -706,6 +780,9 @@ export function renderWindowsBootstrapScript(spec) {
     '    }',
     '  }',
     '  if ($syncRoot) {',
+    '    $maintCfgPath = Join-Path $HOME \'.aperture\\maintenance.json\'',
+    '    & $nodeExe $helperPath write-maintenance-sync-root $maintCfgPath $syncRoot',
+    '    if ($LASTEXITCODE -ne 0) { throw \'Failed to persist syncRoot in maintenance.json.\' }',
     '    $receiptPath = Join-Path $syncRoot "state\\$MachineId\\bootstrap.json"',
     '    & $nodeExe $helperPath write-receipt $receiptPath $MachineId $pubKey',
     '    if ($LASTEXITCODE -ne 0) { throw \'Failed to write bootstrap receipt.\' }',
@@ -829,16 +906,24 @@ export function renderPosixBootstrapScript(spec) {
     '  echo "  [2-3/5] No Gateway connector declared in bootstrap spec; skipping."',
     'fi',
     '',
-    'echo "  [4/5] Ensuring local SSH client key and publishing non-secret bootstrap receipt..."',
+    'echo "  [4/5] Ensuring local SSH client keypair and publishing non-secret bootstrap receipt..."',
     'KEY_DIR="$HOME/.gateway-ssh-mesh/config"',
     'KEY_PATH="$KEY_DIR/client_ed25519"',
-    'if [[ ! -f "$KEY_PATH.pub" ]]; then',
+    'if [[ -f "$KEY_PATH.pub" && ! -f "$KEY_PATH" ]]; then',
+    '  echo "Orphaned SSH public key at $KEY_PATH.pub without matching private key at $KEY_PATH." >&2',
+    '  exit 1',
+    'fi',
+    'if [[ ! -f "$KEY_PATH" || ! -f "$KEY_PATH.pub" ]]; then',
     '  mkdir -p "$KEY_DIR"',
     '  if ! command -v ssh-keygen >/dev/null 2>&1; then',
-    '    echo "OpenSSH ssh-keygen is required to generate the local client SSH keypair." >&2',
+    '    echo "OpenSSH ssh-keygen is required to manage the local client SSH keypair." >&2',
     '    exit 1',
     '  fi',
-    '  ssh-keygen -t ed25519 -N "" -f "$KEY_PATH" -C "${USER:-user}@$(hostname)" >/dev/null',
+    '  if [[ -f "$KEY_PATH" && ! -f "$KEY_PATH.pub" ]]; then',
+    '    ssh-keygen -y -f "$KEY_PATH" > "$KEY_PATH.pub"',
+    '  else',
+    '    ssh-keygen -t ed25519 -N "" -f "$KEY_PATH" -C "${USER:-user}@$(hostname)" >/dev/null',
+    '  fi',
     'fi',
     'PUB_KEY="$(tr -d \'\\r\\n\' < "$KEY_PATH.pub")"',
     'if [[ -z "$PUB_KEY" ]]; then echo "Expected non-empty SSH public key at $KEY_PATH.pub." >&2; exit 1; fi',
@@ -846,6 +931,7 @@ export function renderPosixBootstrapScript(spec) {
     'SYNC_ROOT=""',
     'if [[ "$(basename "$SCRIPT_DIR")" == "scripts" ]]; then SYNC_ROOT="$(dirname "$SCRIPT_DIR")"; fi',
     'if [[ -n "$SYNC_ROOT" ]]; then',
+    '  "$NODE_EXE" "$HELPER_PATH" write-maintenance-sync-root "$HOME/.aperture/maintenance.json" "$SYNC_ROOT"',
     '  "$NODE_EXE" "$HELPER_PATH" write-receipt "$SYNC_ROOT/state/$MACHINE_ID/bootstrap.json" "$MACHINE_ID" "$PUB_KEY"',
     'fi',
     '',
@@ -870,6 +956,16 @@ export function emitBootstrapScripts({
   if (!syncRoot || typeof syncRoot !== 'string') {
     throw new Error('A valid syncRoot directory is required to emit bootstrap scripts');
   }
+  const SUPPORTED_PLATFORMS = new Set(['win32', 'posix']);
+  if (!Array.isArray(platforms) || platforms.length === 0) {
+    throw new Error('platforms must be a non-empty array containing win32 and/or posix');
+  }
+  const normalizedPlatforms = [...new Set(platforms)];
+  for (const p of normalizedPlatforms) {
+    if (!SUPPORTED_PLATFORMS.has(p)) {
+      throw new Error(`Unsupported bootstrap script platform: "${p}" (supported: win32, posix)`);
+    }
+  }
   validateSpecForRender(spec);
   const resolvedRoot = resolve(syncRoot);
   const scriptsDir = resolveContainedPath(resolvedRoot, 'scripts');
@@ -884,10 +980,10 @@ export function emitBootstrapScripts({
   }
 
   const rendered = {};
-  if (platforms.includes('win32')) {
+  if (normalizedPlatforms.includes('win32')) {
     rendered['bootstrap-windows.ps1'] = { content: renderWindowsBootstrapScript(spec), mode: null };
   }
-  if (platforms.includes('posix')) {
+  if (normalizedPlatforms.includes('posix')) {
     rendered['bootstrap-posix.sh'] = { content: renderPosixBootstrapScript(spec), mode: 0o755 };
   }
 
