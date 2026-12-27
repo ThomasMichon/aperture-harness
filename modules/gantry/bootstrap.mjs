@@ -631,7 +631,7 @@ if (cmd === 'preflight') {
   assertReceiptSafe(merged, 'bootstrap receipt');
   atomicWriteJson(receiptPath, merged);
 } else if (cmd === 'write-maintenance-sync-root') {
-  const [, , , maintCfgPath, syncRoot] = process.argv;
+  const [, , , maintCfgPath, syncRoot, machineIdArg] = process.argv;
   const normTarget = path.resolve(String(syncRoot || ''));
   const existing = readExistingVersioned(maintCfgPath, 'maintenance.json') || {};
   if (typeof existing.syncRoot === 'string' && existing.syncRoot.trim()) {
@@ -643,7 +643,18 @@ if (cmd === 'preflight') {
       throw new Error('Refusing conflicting maintenance.json syncRoot: existing "' + normExisting + '" differs from "' + normTarget + '"');
     }
   }
-  const merged = deepMergePreserving(existing, { schemaVersion: 1, syncRoot: normTarget });
+  const patch = { schemaVersion: 1, syncRoot: normTarget };
+  if (typeof machineIdArg === 'string' && SAFE_ID_RE.test(machineIdArg.trim())) {
+    patch.machineId = machineIdArg.trim().toLowerCase();
+  }
+  const merged = deepMergePreserving(existing, patch);
+  atomicWriteJson(maintCfgPath, merged);
+} else if (cmd === 'write-maintenance-identity') {
+  const [, , , maintCfgPath, machineIdArg] = process.argv;
+  const cleanId = String(machineIdArg || '').trim().toLowerCase();
+  if (!SAFE_ID_RE.test(cleanId)) throw new Error('Invalid machineId: ' + machineIdArg);
+  const existing = readExistingVersioned(maintCfgPath, 'maintenance.json') || {};
+  const merged = deepMergePreserving(existing, { schemaVersion: 1, machineId: cleanId });
   atomicWriteJson(maintCfgPath, merged);
 } else {
   throw new Error('Unknown bootstrap helper command: ' + cmd);

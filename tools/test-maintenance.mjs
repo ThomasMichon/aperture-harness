@@ -1391,9 +1391,60 @@ describe('gantry maintain: sync-backed queues, single-UAC batching, and state co
     });
     assert.equal(resB.event, 'setup-complete');
     assert.equal(resB.pathway, 'already-configured-reconcile');
-    assert.equal(resB.maintain.converged, true);
+    assert.equal(resB.maintain.skipped, true);
+    assert.equal(resB.maintain.reason, 'no-sync-root');
     assert.ok(callsB.some(c => c.args.includes('reconcile')));
     assert.ok(callsB.some(c => c.args.includes('start-supervisor')));
+    assert.ok(callsB.some(c => c.args.includes('write-maintenance-identity') && c.args.includes('box-ready')));
+
+    // Pathway B bypasses fast-path on --machine rename and preserves pinned suites, allowedSuites, and trustedAdminKeys!
+    writeFileSync(sfCfgPath, JSON.stringify({
+      format: 1,
+      product: { mode: 'git-main', repo: 'https://github.com/ThomasMichon/aperture-switchframe', branch: 'main' },
+      suites: {
+        'aperture-harness': { mode: 'git-main', repo: 'https://github.com/ThomasMichon/aperture-harness', branch: 'main' },
+        'pinned-s': { mode: 'git-pin', repo: 'https://github.com/example/p', pin: { repo: 'https://github.com/example/pin', branch: 'main', file: 'p.txt' } },
+      },
+      loadout: {
+        machineId: 'box-ready',
+        source: { mode: 'git-main', repo: 'https://github.com/example/k', branch: 'main', file: 'loadout.json' },
+        allowedSuites: { 'opt-a': { mode: 'git-main', repo: 'https://github.com/example/opt-a', branch: 'main' } },
+      },
+    }));
+    const connPathB = join(fakeLocal, 'aperture-harness', 'state', 'gateway-connector', 'gateway-connector.json');
+    mkdirSync(dirname(connPathB), { recursive: true });
+    writeFileSync(connPathB, JSON.stringify({
+      schemaVersion: 1,
+      machineId: 'box-ready',
+      namespace: 'fleet',
+      endpoints: ['wss://old.example.com/gw'],
+      ssh: { userPort: 2223, trustedAdminKeys: { default: '-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAGkE/B6hMKZChpzW68rBvDQDzhDueiYYX950q4aICUHM=\n-----END PUBLIC KEY-----\n' } },
+    }));
+    const resReconf = await runUnifiedSetup({
+      flags: { machine: 'box-renamed', 'gateway-endpoint': 'wss://new.example.com/gw', 'dry-run': true, yes: true },
+      platform: 'win32',
+      env: envWin,
+      homeDir: fakeHome,
+      writeOut: () => {},
+      execFn: () => { throw new Error('dry-run must not execute'); },
+    });
+    assert.equal(resReconf.pathway, 'cold-interactive');
+    assert.equal(resReconf.machineId, 'box-renamed');
+    assert.equal(resReconf.spec.suites['pinned-s'].mode, 'git-pin');
+    assert.ok(resReconf.spec.loadout.allowedSuites['opt-a']);
+    assert.ok(resReconf.spec.gateway.ssh.trustedAdminKeys.default.includes('BEGIN PUBLIC KEY'));
+
+    // resolveLocalMachineId falls back cleanly to maintenance.json machineId when no connector or loadout exists.
+    const maintIdFile = join(sDir, 'maint-id-only.json');
+    writeFileSync(maintIdFile, JSON.stringify({ schemaVersion: 1, machineId: 'cold-persisted-id' }));
+    assert.equal(
+      resolveLocalMachineId({
+        connectorConfigPath: join(sDir, 'missing-conn.json'),
+        switchframeConfigPath: join(sDir, 'missing-sf.json'),
+        maintenanceConfigPath: maintIdFile,
+      }),
+      'cold-persisted-id',
+    );
 
     // Pathway C: cold interactive setup — declining final confirmation cancels with zero side effects!
     const coldLocal = join(sDir, 'cold-local');
