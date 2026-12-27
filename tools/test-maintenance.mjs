@@ -1348,10 +1348,12 @@ describe('gantry maintain: sync-backed queues, single-UAC batching, and state co
     assert.equal(resA.event, 'setup-complete');
     assert.equal(resA.pathway, 'sync-root-bootstrap-script');
     assert.equal(resA.maintain.ran, true);
-    assert.equal(callsA[0].cmd, 'powershell.exe');
-    // Pathway A executes an immutable verified copy (not the mutable live sync-root path) with APERTURE_SYNC_ROOT set!
-    assert.equal(callsA[0].args.includes(join(fakeSync, 'scripts', 'bootstrap-windows.ps1')), false);
-    assert.ok(callsA[0].args.some(a => a.endsWith('bootstrap-windows.ps1')));
+    const psCall = callsA.find(c => c.cmd === 'powershell.exe');
+    assert.ok(psCall, 'Pathway A must invoke powershell.exe on win32');
+    // Pathway A preflights maintenance.json before running an immutable verified copy of the script!
+    assert.ok(callsA.some(c => c.args.includes('preflight')));
+    assert.equal(psCall.args.includes(join(fakeSync, 'scripts', 'bootstrap-windows.ps1')), false);
+    assert.ok(psCall.args.some(a => a.endsWith('bootstrap-windows.ps1')));
     assert.ok(callsA.some(c => c.args.includes('maintain') && !c.args.includes('plan')));
 
     // Pathway B: already-configured machine reconciles & runs aperture maintain!

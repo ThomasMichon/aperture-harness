@@ -856,12 +856,23 @@ export async function runUnifiedSetup({
           return { event: 'setup-dry-run', pathway: 'sync-root-bootstrap-script', scriptPath: sc.scriptPath, inSync: sc.inSync, summary };
         }
         closeReadline();
-        // Execute an immutable private copy of the exact bytes verified during approval so
-        // concurrent sync updates cannot swap the script between approval and execution (TOCTOU).
+        // Preflight existing state + maintenance.json sync-root binding BEFORE running the verified sync script!
         const stagedDir = mkdtempSync(join(tmpdir(), 'aperture-verified-bootstrap-'));
         if (platform !== 'win32') { try { chmodSync(stagedDir, 0o700); } catch {} }
         const stagedScript = join(stagedDir, sc.fileName);
         try {
+          const helperPath = join(stagedDir, 'helper.cjs');
+          writeFileSync(helperPath, BOOTSTRAP_HELPER_CJS, 'utf8');
+          const emptySpecB64 = Buffer.from(JSON.stringify({ schemaVersion: 1 }), 'utf8').toString('base64');
+          const maintCfg = join(homeDir, '.aperture', 'maintenance.json');
+          const preRes = execFn(
+            nodeExe,
+            [helperPath, 'preflight', emptySpecB64, state.sfConfigPath, state.connectorConfigPath, maintCfg, state.syncRoot || ''],
+            { stdio: 'pipe' },
+          );
+          if (preRes.error || preRes.status !== 0) {
+            throw new Error(`Setup preflight failed: ${(preRes.stderr || preRes.error?.message || '').trim()}`);
+          }
           const bytesToRun = Buffer.isBuffer(sc.scriptBytes) ? sc.scriptBytes : readFileSync(sc.scriptPath);
           if (sc.inSync && sc.verifiedSha256 && sha256Hex(bytesToRun) !== sc.verifiedSha256) {
             throw new Error(`Verified sync-root script digest mismatch before execution: ${sc.scriptPath}`);
@@ -912,18 +923,21 @@ export async function runUnifiedSetup({
     // --- Pathway B: Machine already has Switchframe + requested suites configured ---
     if (state.alreadyConfigured && !hasConfigOverrides && !hasMachineIdentityChange) {
       const machineId = explicitMachineOverride || state.existingMachineId || suggestMachineId(osHostname).suggested;
+      const previewSpec = {
+        product: state.existingSfConfig.product || { repo: DEFAULT_SWITCHFRAME_REPO, branch: 'main' },
+        suites: state.existingSfConfig.suites,
+        loadout: state.existingSfConfig.loadout || null,
+        gateway: state.existingConnector ? { namespace: state.existingConnector.namespace } : null,
+      };
+      // Fail closed before printing summaries if existing config contains embedded credentials or secret URLs.
+      assertObjectHasNoLiteralSecrets(previewSpec, 'existing switchframe config');
       const summary = formatSetupSummary({
         brandTitle,
         pathway: 'already-configured-reconcile',
         machineId,
         switchframeRoot: state.switchframeRoot,
         syncRoot: explicitSyncFlag === false ? null : state.syncRoot,
-        spec: {
-          product: state.existingSfConfig.product || { repo: DEFAULT_SWITCHFRAME_REPO, branch: 'main' },
-          suites: state.existingSfConfig.suites,
-          loadout: state.existingSfConfig.loadout || null,
-          gateway: state.existingConnector ? { namespace: state.existingConnector.namespace } : null,
-        },
+        spec: previewSpec,
         willConfigureGateway: Boolean(state.existingConnector),
         skipMaintain,
       });
