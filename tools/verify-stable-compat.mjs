@@ -407,8 +407,17 @@ export function runCompatibilityGate(opts) {
     assert.ok(existsSync(join(syncRoot, 'receipts', 'compat-box', '01-compat-connector.json')), 'N+1 must write receipt file');
     const connAfterNp1 = JSON.parse(readFileSync(connectorCfgPath, 'utf8'));
     assert.equal(connAfterNp1.ssh?.adminPort, 22, 'N+1 connector writer must persist adminPort: 22');
-    const statusJsonNp1 = JSON.parse(readFileSync(join(syncRoot, 'state', 'compat-box', 'status.json'), 'utf8'));
-    assert.ok(statusJsonNp1.updateHealth && statusJsonNp1.updateHealth.schemaVersion === 1, `N+1 status.json must persist updateHealth telemetry, got: ${JSON.stringify(statusJsonNp1)}`);
+    // Seed an explicit N+1 unknown future field in connector config and status.json to verify rolled-back N preserves both!
+    connAfterNp1.futureConnectorMeta = { addedBy: 'n-plus-1' };
+    writeFileSync(connectorCfgPath, `${JSON.stringify(connAfterNp1, null, 2)}\n`);
+    const statusFilePath = join(syncRoot, 'state', 'compat-box', 'status.json');
+    const statusJsonNp1 = JSON.parse(readFileSync(statusFilePath, 'utf8'));
+    const supportsUpdateHealth = readFileSync(join(slotNp1, 'modules', 'gantry', 'maintenance.mjs'), 'utf8').includes('collectSwitchframeUpdateHealth');
+    if (supportsUpdateHealth) {
+      assert.ok(statusJsonNp1.updateHealth && statusJsonNp1.updateHealth.schemaVersion === 1, `N+1 status.json must persist updateHealth telemetry, got: ${JSON.stringify(statusJsonNp1)}`);
+    }
+    statusJsonNp1.futureStatusMarker = 'from-n-plus-1';
+    writeFileSync(statusFilePath, `${JSON.stringify(statusJsonNp1, null, 2)}\n`);
 
     // Exercise unified setup dry-run if present on N+1.
     if (existsSync(join(slotNp1, 'modules', 'gantry', 'setup.mjs'))) {
@@ -440,27 +449,51 @@ export function runCompatibilityGate(opts) {
     assert.equal(gwBackN.touchedBy, 'n-plus-1');
     assert.ok(gwBackN.taskIds.includes('task-n-plus-1') && gwBackN.taskIds.includes('task-n-after-rb'));
 
-    // Verify rolled-back N reads the receipt written by N+1 (so task 01 is NOT re-queued) and cleanly runs maintain!
+    // Explicitly prove rolled-back N reads N+1's connector config & receipt and can rewrite connector config preserving unknown fields!
+    const connProbeRes = runCmd(process.execPath, [
+      '--input-type=module', '-e',
+      `import { resolveLocalMachineId } from ${JSON.stringify(pathToFileURL(join(slotBackN, 'modules', 'gantry', 'maintenance.mjs')).href)};` +
+      `const id = resolveLocalMachineId({ connectorConfigPath: ${JSON.stringify(connectorCfgPath)}, switchframeConfigPath: ${JSON.stringify(join(sfRoot, 'config.json'))} });` +
+      `if (id !== 'compat-box') throw new Error('Expected compat-box from N+1 connector config, got ' + id);`,
+    ], { cwd: slotBackN, env });
+    assert.equal(connProbeRes.status, 0);
+
+    // Enqueue a second non-admin connector task on rolled-back N to verify N rewrites N+1's connector config while preserving futureConnectorMeta!
+    writeFileSync(join(syncRoot, 'queues', '_all', '02-compat-connector-n.json'), JSON.stringify({
+      schemaVersion: 1,
+      taskId: '02-compat-connector-n',
+      revision: 1,
+      target: '_all',
+      handler: 'reconcile-gateway-connector',
+      title: 'Compat gate connector rewrite on rolled-back N',
+      elevated: false,
+      params: { configPath: connectorCfgPath, patch: { ssh: { userPort: 2224 } } },
+    }, null, 2));
+
     const planBackN = runDispatchJson(sfRoot, [
       'suite-cmd', '--suite', 'aperture-harness', '--',
       'gantry', 'maintain', 'plan', '--sync-root', syncRoot, '--machine', 'compat-box',
       '--connector-config', connectorCfgPath, '--switchframe-config', join(sfRoot, 'config.json'),
     ], env);
     assert.equal(planBackN.machineId, 'compat-box');
-    assert.equal(planBackN.pendingNonAdmin.length, 0, 'N must recognize receipt written by N+1 and skip already-applied task');
+    assert.deepEqual(planBackN.pendingNonAdmin.map(t => t.taskId), ['02-compat-connector-n'], 'N must skip 01-compat-connector via N+1 receipt and queue only 02-compat-connector-n');
 
     const maintBackN = runDispatchJson(sfRoot, [
       'suite-cmd', '--suite', 'aperture-harness', '--',
       'gantry', 'maintain', '--auto-non-admin', '--sync-root', syncRoot, '--machine', 'compat-box',
       '--connector-config', connectorCfgPath, '--switchframe-config', join(sfRoot, 'config.json'),
     ], env);
-    assert.equal(maintBackN.ok, true, 'N maintain must cleanly rewrite status.json written by N+1');
+    assert.equal(maintBackN.ok, true, 'N maintain must cleanly rewrite connector and status.json written by N+1');
+    const connAfterN = JSON.parse(readFileSync(connectorCfgPath, 'utf8'));
+    assert.equal(connAfterN.ssh?.adminPort, 22);
+    assert.equal(connAfterN.ssh?.userPort, 2224);
+    assert.deepEqual(connAfterN.futureConnectorMeta, { addedBy: 'n-plus-1' }, 'N connector rewrite must preserve unknown N+1 fields');
     const statusBackN = runDispatchJson(sfRoot, [
       'suite-cmd', '--suite', 'aperture-harness', '--',
       'gantry', 'maintain', 'status', '--sync-root', syncRoot, '--machine', 'compat-box',
     ], env);
     assert.ok(statusBackN.machines?.['compat-box']?.status, 'N must cleanly read status.json after rewrite');
-    assert.ok(statusBackN.machines['compat-box'].status.updateHealth, 'N status.json rewrite must preserve unknown N+1 updateHealth field');
+    assert.equal(statusBackN.machines['compat-box'].status.futureStatusMarker, 'from-n-plus-1', 'N status.json rewrite must preserve unknown N+1 fields');
 
     const recBackN = runDispatchJson(sfRoot, ['reconcile'], env);
     assert.notEqual(recBackN.suites?.['aperture-harness']?.event, 'rejected');

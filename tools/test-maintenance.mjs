@@ -1586,6 +1586,34 @@ describe('gantry maintain: sync-backed queues, single-UAC batching, and state co
     const fleetAfterClear = readFleetMaintenanceStatus({ syncRoot: syncDir, nowMs });
     assert.equal(fleetAfterClear.updateHealthSummary.healthyMachines.includes('box-healthy'), false);
     assert.equal(fleetAfterClear.machines['box-healthy'].status.updateHealth, null);
+
+    // Removed suites are pruned from updateHealth.suites while unknown fields on retained suites survive!
+    writeMachineStatus(syncDir, 'box-prune', {
+      machineId: 'box-prune',
+      updateHealth: {
+        schemaVersion: 1,
+        overall: 'degraded',
+        managerTrack: 'stable',
+        suites: {
+          'aperture-harness': { track: 'stable', consecutiveFailures: 0, futureSuiteField: 'keep' },
+          'removed-suite': { track: 'stable', consecutiveFailures: 4 },
+        },
+      },
+    });
+    writeMachineStatus(syncDir, 'box-prune', {
+      machineId: 'box-prune',
+      updateHealth: {
+        schemaVersion: 1,
+        overall: 'healthy',
+        managerTrack: 'stable',
+        suites: {
+          'aperture-harness': { track: 'stable', consecutiveFailures: 0 },
+        },
+      },
+    });
+    const prunedSt = readFleetMaintenanceStatus({ syncRoot: syncDir, machineId: 'box-prune', nowMs }).machines['box-prune'].status;
+    assert.equal(prunedSt.updateHealth.suites['removed-suite'], undefined);
+    assert.equal(prunedSt.updateHealth.suites['aperture-harness'].futureSuiteField, 'keep');
   });
 
   test('[os-boundary] gantry setup approved cold path executes helper end-to-end and converges config, connector, receipt, and maintenance identity', async () => {

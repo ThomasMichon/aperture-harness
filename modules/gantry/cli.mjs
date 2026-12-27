@@ -208,8 +208,12 @@ export async function main(argv) {
     const syncRoot = resolveSyncRoot({
       explicitRoot: typeof flags['sync-root'] === 'string' ? flags['sync-root'] : null,
     });
+    const switchframeConfigPath = typeof flags['switchframe-config'] === 'string' ? resolve(flags['switchframe-config']) : null;
+    const connectorConfigPath = typeof flags['connector-config'] === 'string' ? resolve(flags['connector-config']) : null;
     const machineId = resolveLocalMachineId({
       explicitMachineId: typeof flags.machine === 'string' ? flags.machine : null,
+      connectorConfigPath,
+      switchframeConfigPath,
     });
 
     if (sub === 'status') {
@@ -301,14 +305,13 @@ export async function main(argv) {
         syncRoot,
         machineId,
         fleetSpecPath,
+        switchframeConfigPath,
+        connectorConfigPath,
         dryRun: true,
       });
       console.log(JSON.stringify(plan, null, 2));
       return;
     }
-
-    const switchframeConfigPath = typeof flags['switchframe-config'] === 'string' ? flags['switchframe-config'] : null;
-    const connectorConfigPath = typeof flags['connector-config'] === 'string' ? flags['connector-config'] : null;
 
     if (!flags['auto-non-admin']) {
       // Print the exact reviewable plan to stderr before running or prompting elevation

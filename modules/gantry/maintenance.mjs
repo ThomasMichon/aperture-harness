@@ -460,6 +460,19 @@ export function writeMachineStatus(syncRoot, machineId, statusObj) {
   const merged = existing
     ? mergeVersionedState(existing, { schemaVersion: MAINTENANCE_SCHEMA_VERSION, ...statusObj }, { label: filePath })
     : { schemaVersion: MAINTENANCE_SCHEMA_VERSION, ...statusObj };
+  // Prune removed Switchframe suites from updateHealth.suites while preserving unknown fields on retained suites.
+  if (statusObj?.updateHealth && typeof statusObj.updateHealth === 'object' && statusObj.updateHealth.suites && typeof statusObj.updateHealth.suites === 'object') {
+    const prevSuites = existing?.updateHealth?.suites && typeof existing.updateHealth.suites === 'object'
+      ? existing.updateHealth.suites
+      : {};
+    const nextSuites = {};
+    for (const [sid, sVal] of Object.entries(statusObj.updateHealth.suites)) {
+      nextSuites[sid] = prevSuites[sid] && typeof prevSuites[sid] === 'object'
+        ? { ...prevSuites[sid], ...sVal }
+        : sVal;
+    }
+    merged.updateHealth = { ...merged.updateHealth, suites: nextSuites };
+  }
   writeVersionedStateAtomic(filePath, merged, { label: filePath, mode: 0o644 });
   return filePath;
 }
@@ -1309,14 +1322,27 @@ function isUnsupportedGateExportResult(res) {
     || /\bunknown\b[^\n]*\bexport\b/iu.test(combined);
 }
 
+function resolveSwitchframeBinFromConfig({ switchframeBin = null, switchframeRoot = null, switchframeConfigPath = null, platform = process.platform } = {}) {
+  if (switchframeBin) return switchframeBin;
+  const sfRoot = switchframeRoot
+    ? resolve(switchframeRoot)
+    : (switchframeConfigPath ? dirname(resolve(switchframeConfigPath)) : null);
+  if (sfRoot) {
+    return join(sfRoot, 'bin', platform === 'win32' ? 'switchframe.cmd' : 'switchframe');
+  }
+  return platform === 'win32'
+    ? join(process.env.LOCALAPPDATA || homedir(), '.aperture', 'switchframe', 'bin', 'switchframe.cmd')
+    : join(homedir(), '.local', 'share', 'aperture', 'switchframe', 'bin', 'switchframe');
+}
+
 export function discoverPendingSwitchframeGates({
   switchframeBin = null,
+  switchframeRoot = null,
+  switchframeConfigPath = null,
   platform = process.platform,
   runner = null,
 } = {}) {
-  const sfBin = switchframeBin || (platform === 'win32'
-    ? join(process.env.LOCALAPPDATA || homedir(), '.aperture', 'switchframe', 'bin', 'switchframe.cmd')
-    : join(homedir(), '.local', 'share', 'aperture', 'switchframe', 'bin', 'switchframe'));
+  const sfBin = resolveSwitchframeBinFromConfig({ switchframeBin, switchframeRoot, switchframeConfigPath, platform });
   if (!runner && !existsSync(sfBin)) return [];
   const isWinCmd = platform === 'win32' && /\.(?:cmd|bat)$/iu.test(sfBin);
   const runSf = subArgs => {
@@ -1369,14 +1395,14 @@ export function discoverPendingSwitchframeGates({
 
 export function releaseSwitchframeGates(gates, {
   switchframeBin = null,
+  switchframeRoot = null,
+  switchframeConfigPath = null,
   platform = process.platform,
   dedupeKey = null,
   runner = null,
 } = {}) {
   if (!gates?.length) return [];
-  const sfBin = switchframeBin || (platform === 'win32'
-    ? join(process.env.LOCALAPPDATA || homedir(), '.aperture', 'switchframe', 'bin', 'switchframe.cmd')
-    : join(homedir(), '.local', 'share', 'aperture', 'switchframe', 'bin', 'switchframe'));
+  const sfBin = resolveSwitchframeBinFromConfig({ switchframeBin, switchframeRoot, switchframeConfigPath, platform });
   const isWinCmd = platform === 'win32' && /\.(?:cmd|bat)$/iu.test(sfBin);
   const runSf = subArgs => {
     if (runner) return runner(sfBin, subArgs);
@@ -1610,7 +1636,11 @@ export function planMachineMaintenance({
 
   const switchframeGates = typeof switchframeGatesFn === 'function'
     ? switchframeGatesFn()
-    : discoverPendingSwitchframeGates({ platform });
+    : discoverPendingSwitchframeGates({
+      platform,
+      switchframeConfigPath: ctx.switchframeConfigPath || null,
+      switchframeRoot: ctx.switchframeRoot || null,
+    });
 
   return {
     schemaVersion: MAINTENANCE_SCHEMA_VERSION,
@@ -1720,7 +1750,11 @@ export function executeMaintenanceBatchPayload(payload, {
   const gateResults = !failed && payload.switchframeGates?.length
     ? (typeof releaseGatesFn === 'function'
         ? releaseGatesFn(payload.switchframeGates)
-        : releaseSwitchframeGates(payload.switchframeGates, { platform: ctx.platform }))
+        : releaseSwitchframeGates(payload.switchframeGates, {
+          platform: ctx.platform,
+          switchframeConfigPath: payload.switchframeConfigPath || null,
+          switchframeRoot: payload.switchframeRoot || null,
+        }))
     : [];
 
   return {
