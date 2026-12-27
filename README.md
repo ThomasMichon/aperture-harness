@@ -31,7 +31,54 @@ The suite declares these OCI containers: `aperture-gateway` (tunnel hub and cent
 3. **Named services, zero static ports.** Every service—including authoritative masters co-located on the Gateway host—dials outbound into Aperture Gateway with a service name, role, and generation.
 4. **Parallel coexistence & organization-neutral portability.** Multiple harnesses (e.g., personal and enterprise fleets) coexist on one machine via isolated namespaces and explicit conflict resolution, with zero org-specific assumptions baked into the public suite.
 
-## Quick start (local verification)
+## Quick start
+
+### 1. Coming in cold from GitHub (first machine / no sync folder yet)
+
+With **Node.js (v22+)** and **Git** installed, run Switchframe's interactive bootstrapper in a normal (non-elevated) shell. It enrolls `aperture-harness` by default, prompts only for your canonical machine name, target knowledge/loadout repository, and optional extra suites or sync root, prints a **Final Confirmation Summary**, and requires explicit `y/N` confirmation before writing anything to disk.
+
+**Windows (PowerShell):**
+
+```powershell
+$tmp = Join-Path $env:TEMP ("switchframe-init-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+git clone --depth 1 --branch main https://github.com/ThomasMichon/aperture-switchframe $tmp
+try { node (Join-Path $tmp 'runtime\cli.mjs') init } finally { Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+```
+
+**macOS / Linux (bash):**
+
+```bash
+tmp="$(mktemp -d)" && trap 'rm -rf "$tmp"' EXIT
+git clone --depth 1 --branch main https://github.com/ThomasMichon/aperture-switchframe "$tmp"
+node "$tmp/runtime/cli.mjs" init
+```
+
+### 2. Sync-root fleet bootstrap & queued maintenance (`aperture maintain`)
+
+From an already-configured machine, emit portable, idempotent, secret-free bootstrap scripts into your trusted sync folder (for example `<OneDrive>/Apps/Aperture/scripts/`):
+
+```bash
+aperture gantry bootstrap-scripts emit
+aperture gantry bootstrap-scripts status
+```
+
+On any new or recovered machine, run the emitted script from your sync folder, then drain queued elevated prerequisites in a single `UAC`/`sudo` prompt:
+
+```powershell
+# Windows (PowerShell)
+& "$env:OneDriveCommercial\Apps\Aperture\scripts\bootstrap-windows.ps1"
+aperture maintain
+```
+
+```bash
+# macOS / Linux (bash)
+"$SYNC_ROOT/scripts/bootstrap-posix.sh"
+aperture maintain
+```
+
+Inspect non-secret public-key receipts published by bootstrapped hosts anytime with `aperture gantry bootstrap-scripts receipts`.
+
+### Local test verification
 
 ```bash
 node tools/run-tests.mjs --tier unit

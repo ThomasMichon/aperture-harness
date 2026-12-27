@@ -5,6 +5,11 @@ import { dirname, join, resolve } from 'node:path';
 import { after, describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
+  assertBootstrapScriptSafe, deriveBootstrapSpecFromHost, emitBootstrapScripts,
+  readBootstrapReceipts, readBootstrapScriptsStatus, renderPosixBootstrapScript,
+  renderWindowsBootstrapScript,
+} from '../modules/gantry/bootstrap.mjs';
+import {
   buildSwitchframeGateDrainArgs, buildSwitchframeGateReleaseArgs, createBuiltinMaintenanceHandlers,
   deriveFleetMaintenanceTasks, discoverPendingSwitchframeGates, enqueueMaintenanceTask,
   executeMaintenanceBatchPayload, expandLeadingTilde, isMachineAdminReadyFromReceipts,
@@ -881,5 +886,162 @@ describe('gantry maintain: sync-backed queues, single-UAC batching, and state co
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test('gantry bootstrap-scripts: host spec derivation, anti-secret guard, atomic emit, manifest verification, and receipts', () => {
+    const bDir = join(workDir, 'bootstrap-gen');
+    const syncRoot = join(bDir, 'sync');
+    mkdirSync(bDir, { recursive: true });
+
+    const sfCfgPath = join(bDir, 'sf-config.json');
+    writeFileSync(sfCfgPath, JSON.stringify({
+      format: 1,
+      product: { mode: 'git-main', repo: 'https://github.com/ThomasMichon/aperture-switchframe', branch: 'main' },
+      suites: {
+        'aperture-harness': {
+          mode: 'git-main',
+          repo: 'https://github.com/ThomasMichon/aperture-harness',
+          branch: 'main',
+          installRoot: join(bDir, 'localappdata', 'aperture-harness'),
+        },
+        'team-harness': {
+          mode: 'git-main',
+          repo: 'https://github.com/example/team-harness',
+          branch: 'main',
+          installRoot: join(bDir, 'localappdata', 'team-harness'),
+        },
+        'dev-local': {
+          mode: 'local-dev',
+          repo: 'https://github.com/example/dev-local',
+          lane: 'dev',
+        },
+        'pin-local': {
+          mode: 'local-pin',
+          repo: 'https://github.com/example/pin-local',
+          pinCheckout: join(bDir, 'pin-checkout'),
+        },
+      },
+      loadout: {
+        machineId: 'source-host',
+        source: {
+          mode: 'git-main',
+          repo: 'https://github.com/example/knowledge',
+          branch: 'main',
+          file: 'config/aperture/loadout.json',
+        },
+        allowedSuites: {},
+      },
+      cadenceMinutes: 60,
+      configPollMinutes: 30,
+      taskName: 'Aperture-Switchframe-Supervisor',
+      taskMode: 'supervisor',
+    }, null, 2));
+
+    const connCfgPath = join(bDir, 'gateway-connector.json');
+    writeFileSync(connCfgPath, JSON.stringify({
+      schemaVersion: 1,
+      machineId: 'source-host',
+      namespace: 'fleet',
+      carrier: {
+        type: 'stdio-cmd',
+        command: 'C:\\Program Files\\nodejs\\node.exe',
+        args: [
+          join(bDir, '.aperture', 'switchframe', 'bin', 'dispatch.mjs'),
+          'run-app', '--suite', 'team-harness', '--app', 'team', '--', 'gateway-carrier',
+        ],
+      },
+      auth: {
+        scheme: 'bearer',
+        token: 'super-secret-raw-token-value-should-never-appear-in-script',
+        tokenFile: join(bDir, 'fleet-gateway.token'),
+      },
+      watchFiles: [
+        join(bDir, 'localappdata', 'team-harness', 'current.json'),
+      ],
+      ssh: {
+        userPort: 2223,
+        adminPort: 22,
+        trustedAdminKeys: {
+          default: '-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAGkE/B6hMKZChpzW68rBvDQDzhDueiYYX950q4aICUHM=\n-----END PUBLIC KEY-----\n',
+        },
+      },
+    }, null, 2));
+
+    const spec = deriveBootstrapSpecFromHost({
+      switchframeConfigPath: sfCfgPath,
+      connectorConfigPath: connCfgPath,
+      overrideConfigPath: join(bDir, 'missing-override.json'),
+    });
+    assert.deepEqual(Object.keys(spec.suites).sort(), ['aperture-harness', 'team-harness']);
+    assert.equal(spec.suites['aperture-harness'].installRoot, undefined, 'Host installRoot must be stripped');
+    assert.equal(spec.loadout.machineId, undefined, 'Host machineId must not be baked into portable spec');
+    assert.equal(spec.gateway.carrier.command, '{NODE_EXE}');
+    assert.equal(spec.gateway.carrier.args[0], '{DISPATCH_PATH}');
+    assert.deepEqual(spec.gateway.watchFiles, ['{SUITE_ROOT:team-harness}/current.json']);
+    assert.equal(spec.gateway.auth.token, undefined, 'Raw bearer token must never enter bootstrap spec');
+    assert.equal(spec.gateway.ssh.adminPort, undefined, 'adminPort belongs to aperture maintain, not initial bootstrap');
+    assert.ok(spec.gateway.ssh.trustedAdminKeys.default.includes('BEGIN PUBLIC KEY'));
+
+    // Anti-secret guard blocks private keys, GitHub tokens, and Bearer literals.
+    const fakePrivKey = `${'-----BEGIN '}OPENSSH ${'PRIVATE KEY-----'}\nabc\n`;
+    const fakeGhToken = `${'ghp'}_${'1234567890abcdef'.repeat(2)}`;
+    assert.throws(
+      () => assertBootstrapScriptSafe(fakePrivKey),
+      /private-key-literal/u,
+    );
+    assert.throws(
+      () => assertBootstrapScriptSafe(`const t = "${fakeGhToken}";`),
+      /github-token/u,
+    );
+    assert.throws(
+      () => assertBootstrapScriptSafe('Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.payload.sig'),
+      /bearer-token-literal/u,
+    );
+
+    const winScript = renderWindowsBootstrapScript(spec);
+    const posixScript = renderPosixBootstrapScript(spec);
+    assert.equal(/[^\x00-\x7F]/u.test(winScript), false, 'Windows PS1 must remain pure ASCII for PS 5.1/7+ safety');
+    assert.equal(/[^\x00-\x7F]/u.test(posixScript), false, 'POSIX script must remain pure ASCII');
+    assert.equal(winScript.includes('super-secret-raw-token-value'), false);
+    assert.equal(posixScript.includes('super-secret-raw-token-value'), false);
+    assert.match(winScript, /aperture maintain/u);
+    assert.match(posixScript, /^#!\/usr\/bin\/env bash/u);
+
+    // Emit scripts + manifest atomically and verify status & drift detection.
+    const emitted = emitBootstrapScripts({ syncRoot, spec });
+    assert.equal(emitted.event, 'bootstrap-scripts-emitted');
+    assert.equal(existsSync(join(syncRoot, 'scripts', 'bootstrap-windows.ps1')), true);
+    assert.equal(existsSync(join(syncRoot, 'scripts', 'bootstrap-posix.sh')), true);
+    assert.equal(existsSync(join(syncRoot, 'scripts', 'bootstrap-manifest.json')), true);
+
+    const stClean = readBootstrapScriptsStatus(syncRoot);
+    assert.equal(stClean.ok, true);
+    assert.equal(stClean.emitted, true);
+    assert.equal(stClean.inSync, true);
+    assert.equal(stClean.files['bootstrap-windows.ps1'].matchesManifest, true);
+    assert.equal(stClean.files['bootstrap-posix.sh'].matchesManifest, true);
+
+    // Mutating an emitted script is caught immediately by manifest hash check.
+    writeFileSync(join(syncRoot, 'scripts', 'bootstrap-posix.sh'), '#!/usr/bin/env bash\necho drifted\n');
+    const stDrift = readBootstrapScriptsStatus(syncRoot);
+    assert.equal(stDrift.ok, false);
+    assert.equal(stDrift.inSync, false);
+    assert.equal(stDrift.files['bootstrap-posix.sh'].matchesManifest, false);
+
+    // Bootstrap receipts reader collects valid public-key receipts and flags private-key leaks.
+    mkdirSync(join(syncRoot, 'state', 'node-a'), { recursive: true });
+    writeFileSync(join(syncRoot, 'state', 'node-a', 'bootstrap.json'), JSON.stringify({
+      schemaVersion: 1,
+      machineId: 'node-a',
+      computerName: 'NODE-A',
+      platform: 'win32',
+      sshPublicKey: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyDataForBootstrapReceiptTest node-a',
+      bootstrappedAt: '2026-12-26T00:00:00.000Z',
+    }));
+    const rec = readBootstrapReceipts(syncRoot);
+    assert.equal(rec.ok, true);
+    assert.equal(rec.receipts.length, 1);
+    assert.equal(rec.receipts[0].machineId, 'node-a');
+    assert.match(rec.receipts[0].sshPublicKey, /^ssh-ed25519 /);
   });
 });
