@@ -48,9 +48,11 @@ try { node (Join-Path $tmp 'runtime\cli.mjs') init } finally { Remove-Item $tmp 
 **macOS / Linux (bash):**
 
 ```bash
-tmp="$(mktemp -d)" && trap 'rm -rf "$tmp"' EXIT
-git clone --depth 1 --branch main https://github.com/ThomasMichon/aperture-switchframe "$tmp"
-node "$tmp/runtime/cli.mjs" init
+(
+  tmp="$(mktemp -d)" && trap 'rm -rf "$tmp"' EXIT
+  git clone --depth 1 --branch main https://github.com/ThomasMichon/aperture-switchframe "$tmp"
+  node "$tmp/runtime/cli.mjs" init
+)
 ```
 
 ### 2. Sync-root fleet bootstrap & queued maintenance (`aperture maintain`)

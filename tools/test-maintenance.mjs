@@ -4,8 +4,9 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { after, describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { spawnSync } from 'node:child_process';
 import {
-  assertBootstrapScriptSafe, deriveBootstrapSpecFromHost, emitBootstrapScripts,
+  BOOTSTRAP_HELPER_CJS, assertBootstrapScriptSafe, deriveBootstrapSpecFromHost, emitBootstrapScripts,
   readBootstrapReceipts, readBootstrapScriptsStatus, renderPosixBootstrapScript,
   renderWindowsBootstrapScript,
 } from '../modules/gantry/bootstrap.mjs';
@@ -1043,5 +1044,162 @@ describe('gantry maintain: sync-backed queues, single-UAC batching, and state co
     assert.equal(rec.receipts.length, 1);
     assert.equal(rec.receipts[0].machineId, 'node-a');
     assert.match(rec.receipts[0].sshPublicKey, /^ssh-ed25519 /);
+
+    // Review regression contracts:
+    // 1. Short literal secrets in spec are rejected regardless of length (never embedded in base64!).
+    assert.throws(
+      () => renderWindowsBootstrapScript({ ...spec, gateway: { ...spec.gateway, auth: { scheme: 'bearer', token: 'short-tok' } } }),
+      /Refusing literal secret field/u,
+    );
+
+    // 2. Branch names containing apostrophes never break PS1 or Bash quoting (decoded from $Spec / helper).
+    const aposSpec = { ...spec, product: { ...spec.product, branch: "feature/owner's-fix" } };
+    const aposWin = renderWindowsBootstrapScript(aposSpec);
+    const aposPosix = renderPosixBootstrapScript(aposSpec);
+    assert.equal(aposWin.includes("owner's-fix"), false, 'Branch must not be interpolated into PS1 source');
+    assert.equal(aposPosix.includes("owner's-fix"), false, 'Branch must not be interpolated into Bash source');
+    assert.equal(aposPosix.includes('run `aperture maintain`'), false, 'Bash echo must never use unescaped backticks');
+
+    // 3. local-pin fields, loadout.allowedSuites, and endpoints-only connectors are preserved!
+    const richSfPath = join(bDir, 'rich-sf.json');
+    writeFileSync(richSfPath, JSON.stringify({
+      format: 1,
+      product: { mode: 'git-main', repo: 'https://github.com/ThomasMichon/aperture-switchframe', branch: 'main' },
+      suites: {
+        'aperture-harness': { mode: 'git-main', repo: 'https://github.com/ThomasMichon/aperture-harness', branch: 'main' },
+        'pin-local': {
+          mode: 'local-pin', repo: 'https://github.com/example/pin', pinCheckout: join(bDir, 'pin-co'),
+          pinBranch: 'HEAD', pinFile: 'pin.txt', readWorkingTree: true,
+        },
+      },
+      loadout: {
+        machineId: 'rich-host',
+        source: { mode: 'git-main', repo: 'https://github.com/example/k', branch: 'main', file: 'loadout.json' },
+        allowedSuites: {
+          'opt-suite': { mode: 'git-main', repo: 'https://github.com/example/opt-suite', branch: 'main', installRoot: join(bDir, 'old-opt') },
+        },
+      },
+    }));
+    const epConnPath = join(bDir, 'ep-conn.json');
+    writeFileSync(epConnPath, JSON.stringify({
+      schemaVersion: 1,
+      machineId: 'ep-host',
+      namespace: 'ws-fleet',
+      endpoints: ['wss://gateway.example.com/gw'],
+      auth: { scheme: 'bearer', tokenFile: join(bDir, 'ws.token') },
+      ssh: { userPort: 2223 },
+    }));
+    const richSpec = deriveBootstrapSpecFromHost({
+      switchframeConfigPath: richSfPath,
+      connectorConfigPath: epConnPath,
+      overrideConfigPath: join(bDir, 'none.json'),
+      includeLocalSuites: true,
+    });
+    assert.equal(richSpec.suites['pin-local'].pinCheckout, join(bDir, 'pin-co'));
+    assert.equal(richSpec.suites['pin-local'].readWorkingTree, true);
+    assert.equal(richSpec.loadout.allowedSuites['opt-suite'].repo, 'https://github.com/example/opt-suite');
+    assert.equal(richSpec.loadout.allowedSuites['opt-suite'].installRoot, undefined);
+    assert.deepEqual(richSpec.gateway.endpoints, ['wss://gateway.example.com/gw']);
+    assert.equal(richSpec.gateway.carrier, undefined);
+
+    // 4. Breaking v2 schema refusal across manifest and receipt reader!
+    writeFileSync(join(syncRoot, 'scripts', 'bootstrap-manifest.json'), JSON.stringify({ schemaVersion: 2, files: {} }));
+    assert.throws(() => emitBootstrapScripts({ syncRoot, spec }), /schemaVersion 2/u);
+    writeFileSync(join(syncRoot, 'scripts', 'bootstrap-manifest.json'), JSON.stringify({ schemaVersion: 1, customExt: 'kept', files: {} }));
+    emitBootstrapScripts({ syncRoot, spec });
+    assert.equal(JSON.parse(readFileSync(join(syncRoot, 'scripts', 'bootstrap-manifest.json'), 'utf8')).customExt, 'kept');
+
+    writeFileSync(join(syncRoot, 'state', 'node-a', 'bootstrap.json'), JSON.stringify({ schemaVersion: 2, machineId: 'node-a' }));
+    const recV2 = readBootstrapReceipts(syncRoot);
+    assert.equal(recV2.ok, false);
+    assert.match(recV2.receipts[0].error, /schemaVersion 2/u);
+  });
+
+  test('[os-boundary] gantry bootstrap-scripts helper enforces namespace conflict refusal, machineId reuse, and N+1 preserving merges', () => {
+    const bDir = join(workDir, 'bootstrap-helper-os');
+    mkdirSync(bDir, { recursive: true });
+    const richSpec = {
+      schemaVersion: 1,
+      product: { mode: 'git-main', repo: 'https://github.com/ThomasMichon/aperture-switchframe', branch: "feature/owner's-fix" },
+      suites: {
+        'aperture-harness': { mode: 'git-main', repo: 'https://github.com/ThomasMichon/aperture-harness', branch: 'main' },
+        'pin-local': {
+          mode: 'local-pin', repo: 'https://github.com/example/pin', pinCheckout: join(bDir, 'pin-co'),
+          pinBranch: 'HEAD', pinFile: 'pin.txt', readWorkingTree: true,
+        },
+      },
+      loadout: {
+        source: { mode: 'git-main', repo: 'https://github.com/example/k', branch: 'main', file: 'loadout.json' },
+        allowedSuites: {
+          'opt-suite': { mode: 'git-main', repo: 'https://github.com/example/opt-suite', branch: 'main' },
+        },
+      },
+      gateway: {
+        namespace: 'ws-fleet',
+        endpoints: ['wss://gateway.example.com/gw'],
+        auth: { scheme: 'bearer', tokenFileName: 'ws-fleet-gateway.token' },
+        watchFiles: [],
+        ssh: { userPort: 2223 },
+      },
+    };
+    const helperFile = join(bDir, 'helper.cjs');
+    writeFileSync(helperFile, BOOTSTRAP_HELPER_CJS, 'utf8');
+    const runHelper = (...args) => spawnSync(process.execPath, [helperFile, ...args], { encoding: 'utf8', windowsHide: true });
+
+    const richB64 = Buffer.from(JSON.stringify(richSpec), 'utf8').toString('base64');
+    const targetSf = join(bDir, 'target-sf.json');
+    const targetConn = join(bDir, 'target-conn.json');
+    const targetReceipt = join(bDir, 'target-receipt.json');
+    const suiteBase = join(bDir, 'target-suites');
+
+    // Cross-fleet namespace conflict fails preflight before mutating anything!
+    writeFileSync(targetConn, JSON.stringify({ schemaVersion: 1, machineId: 'sticky-id', namespace: 'other-fleet', ssh: { adminPort: 22 } }));
+    const conflictRes = runHelper('preflight', richB64, targetSf, targetConn);
+    assert.notEqual(conflictRes.status, 0);
+    assert.match(conflictRes.stderr, /Refusing cross-fleet bootstrap/u);
+
+    // Matching namespace preserves existing connector machineId, drainGraceSec, adminPort, and unknown N+1 fields.
+    writeFileSync(targetConn, JSON.stringify({
+      schemaVersion: 1, machineId: 'sticky-id', namespace: 'ws-fleet',
+      drainGraceSec: 45, futureExtension: { kept: true }, ssh: { userPort: 2223, adminPort: 22 },
+    }));
+    const idRes = runHelper('resolve-machine-id', targetSf, targetConn);
+    assert.equal(idRes.status, 0);
+    assert.equal(idRes.stdout.trim(), 'sticky-id');
+
+    const brRes = runHelper('product-field', richB64, 'branch');
+    assert.equal(brRes.status, 0);
+    assert.equal(brRes.stdout, "feature/owner's-fix");
+
+    writeFileSync(targetSf, JSON.stringify({
+      format: 1, cache: { autoGc: true, keepSlots: 5 }, futureSfField: 'preserved', suites: {},
+    }));
+    const sfRes = runHelper('write-sf-config', richB64, 'sticky-id', targetSf, targetSf, suiteBase);
+    assert.equal(sfRes.status, 0, sfRes.stderr);
+    const mergedSf = JSON.parse(readFileSync(targetSf, 'utf8'));
+    assert.equal(mergedSf.futureSfField, 'preserved');
+    assert.equal(mergedSf.cache.keepSlots, 5);
+    assert.equal(mergedSf.suites['pin-local'].pinCheckout, join(bDir, 'pin-co'));
+    assert.equal(mergedSf.loadout.allowedSuites['opt-suite'].installRoot, join(suiteBase, 'opt-suite'));
+
+    const connRes = runHelper('write-connector', richB64, 'sticky-id', process.execPath, '/disp', '/tok', targetConn, suiteBase);
+    assert.equal(connRes.status, 0, connRes.stderr);
+    const mergedConn = JSON.parse(readFileSync(targetConn, 'utf8'));
+    assert.equal(mergedConn.drainGraceSec, 45);
+    assert.deepEqual(mergedConn.futureExtension, { kept: true });
+    assert.equal(mergedConn.ssh.adminPort, 22);
+    assert.deepEqual(mergedConn.endpoints, ['wss://gateway.example.com/gw']);
+    assert.equal(mergedConn.carrier, undefined);
+
+    writeFileSync(targetReceipt, JSON.stringify({ schemaVersion: 1, futureReceiptTag: 'v1-ext' }));
+    const recWrite = runHelper('write-receipt', targetReceipt, 'sticky-id', 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyData sticky-id');
+    assert.equal(recWrite.status, 0, recWrite.stderr);
+    assert.equal(JSON.parse(readFileSync(targetReceipt, 'utf8')).futureReceiptTag, 'v1-ext');
+
+    // Breaking v2 schema refusal in helper!
+    writeFileSync(targetConn, JSON.stringify({ schemaVersion: 2, namespace: 'ws-fleet' }));
+    const v2Res = runHelper('preflight', richB64, targetSf, targetConn);
+    assert.notEqual(v2Res.status, 0);
+    assert.match(v2Res.stderr, /schemaVersion 2/u);
   });
 });
