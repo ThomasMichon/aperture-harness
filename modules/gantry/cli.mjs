@@ -6,6 +6,10 @@ import {
   runBastionGatewayCarrier, runBastionStdioTcpProxy,
 } from './azure-bastion.mjs';
 import {
+  deriveBootstrapSpecFromHost, emitBootstrapScripts, readBootstrapReceipts,
+  readBootstrapScriptsStatus,
+} from './bootstrap.mjs';
+import {
   createDriverRegistry, defaultGatewaySourceDir, deployGatewayRole,
   discoverSwitchframeSuiteOverlays, loadExternalDriverConfig, reconcileFleet,
 } from './fleet.mjs';
@@ -333,7 +337,65 @@ export async function main(argv) {
     return;
   }
 
-  throw new Error('Commands: status | drivers | machines | reconcile | deploy-gateway | maintain | bastion-check | bastion-ssh-proxy | bastion-gateway-carrier');
+  if (command === 'bootstrap-scripts') {
+    const sub = positional[1] || 'status';
+    const syncRoot = resolveSyncRoot({
+      explicitRoot: typeof flags['sync-root'] === 'string' ? flags['sync-root'] : null,
+    });
+
+    if (sub === 'status') {
+      const st = readBootstrapScriptsStatus(syncRoot);
+      console.log(JSON.stringify(st, null, 2));
+      if (!st.ok) process.exitCode = 1;
+      return;
+    }
+
+    if (sub === 'receipts') {
+      const rec = readBootstrapReceipts(syncRoot);
+      console.log(JSON.stringify(rec, null, 2));
+      if (!rec.ok) process.exitCode = 1;
+      return;
+    }
+
+    if (sub === 'emit') {
+      if (!syncRoot) {
+        throw new Error('Could not resolve sync root; pass --sync-root <dir> or configure ~/.aperture/maintenance.json');
+      }
+      let spec;
+      if (typeof flags.spec === 'string') {
+        spec = JSON.parse(readFileSync(resolve(flags.spec), 'utf8'));
+      } else {
+        let tokenFetch = null;
+        if (typeof flags['token-fetch-json'] === 'string') {
+          tokenFetch = JSON.parse(flags['token-fetch-json']);
+        } else if (typeof flags['token-fetch-file'] === 'string') {
+          tokenFetch = JSON.parse(readFileSync(resolve(flags['token-fetch-file']), 'utf8'));
+        }
+        spec = deriveBootstrapSpecFromHost({
+          switchframeConfigPath: typeof flags['switchframe-config'] === 'string' ? flags['switchframe-config'] : null,
+          connectorConfigPath: typeof flags['connector-config'] === 'string' ? flags['connector-config'] : null,
+          overrideConfigPath: typeof flags['override-config'] === 'string' ? flags['override-config'] : null,
+          includeLocalSuites: Boolean(flags['include-local-suites']),
+          tokenFetch,
+        });
+      }
+      const platforms = typeof flags.platforms === 'string'
+        ? flags.platforms.split(',').map(s => s.trim()).filter(Boolean)
+        : ['win32', 'posix'];
+      const res = emitBootstrapScripts({
+        syncRoot,
+        spec,
+        platforms,
+        dryRun: Boolean(flags['dry-run']),
+      });
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+
+    throw new Error('Usage: gantry bootstrap-scripts <emit|status|receipts> [--sync-root <dir>] [--spec <json>] [--switchframe-config <path>] [--connector-config <path>] [--include-local-suites] [--dry-run]');
+  }
+
+  throw new Error('Commands: status | drivers | machines | reconcile | deploy-gateway | maintain | bootstrap-scripts | bastion-check | bastion-ssh-proxy | bastion-gateway-carrier');
 }
 
 function isInvokedDirectly() {

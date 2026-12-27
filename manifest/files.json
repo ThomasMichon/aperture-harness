@@ -1,7 +1,7 @@
 {
   "format": 1,
-  "fileCount": 66,
-  "totalBytes": 1659274,
+  "fileCount": 67,
+  "totalBytes": 1720172,
   "files": {
     "modules/ahp/cli.mjs": "3eb76781d22ea0fe8aa14c7d0e069cb3b636c988bc344b94068763911844f74d",
     "modules/ahp/codenames.mjs": "5ed00a41e14872468727556531fa060148159c9b9a93bdf7fa9682140d7f9e9c",
@@ -29,7 +29,8 @@
     "modules/containers/cli.mjs": "1ac410c2b651a56d89a328edc11c65149cbe7ce6c509156e1854d923819aee4a",
     "modules/containers/manager.mjs": "717a3b58179ca43960788ccaecac527bce8beec167ce59c406c9ca36da288d83",
     "modules/gantry/azure-bastion.mjs": "5d85bc920887f1fca900d037be28300b91b3231d88de5155d40646b3c7ae268a",
-    "modules/gantry/cli.mjs": "245b20fd64b1e8e8621dc68614a35f1b635e63a983095ac248588c3931dcaf02",
+    "modules/gantry/bootstrap.mjs": "668f48b17a68cd82d4ae2fe3e401fb58b9c9aa3920074cf03df295dd8914a412",
+    "modules/gantry/cli.mjs": "c7c895e2d1fd3122a8384d324586dd49bf72e15e5835f8fa693f616bbd85ad01",
     "modules/gantry/fleet.mjs": "7c77bba8b2a18e50925c2141c095d1bfec1f096a4f474ee436fce76175700313",
     "modules/gantry/maintenance.mjs": "4dafe42b17a4bcf2e79ac94bd910567965a9a57458c62cb6bcdba11d385811c0",
     "modules/gantry/satellites.mjs": "e3fec9be6fac669cf7177a80832c624cf48f05d1f6b146187772731df5b86560",
