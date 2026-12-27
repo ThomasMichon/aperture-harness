@@ -1553,26 +1553,39 @@ describe('gantry maintain: sync-backed queues, single-UAC batching, and state co
     }, { nowMs });
     assert.equal(legacyDegraded.overall, 'degraded');
     assert.equal(legacyDegraded.reconcileStale, true);
+    assert.equal(legacyDegraded.suites['aperture-harness'].track, 'unknown', 'Legacy git-main policy must not be mislabeled as current');
     assert.equal(legacyDegraded.suites['aperture-harness'].consecutiveFailures, 1);
 
-    // Fleet roll-up aggregates healthy, degraded, failing, and stale machines alongside legacy status.json without updateHealth!
+    // Fleet roll-up aggregates healthy, degraded, failing, and stale machines AND recomputes staleness for offline machines!
     const syncDir = join(workDir, 'sync-health-rollup');
-    writeMachineStatus(syncDir, 'box-healthy', { machineId: 'box-healthy', updateHealth: modernHealthy });
-    writeMachineStatus(syncDir, 'box-degraded', { machineId: 'box-degraded', updateHealth: legacyDegraded });
+    writeMachineStatus(syncDir, 'box-healthy', { machineId: 'box-healthy', observedAt: recentIso, updateHealth: modernHealthy });
+    writeMachineStatus(syncDir, 'box-offline', {
+      machineId: 'box-offline',
+      observedAt: staleIso,
+      updateHealth: { schemaVersion: 1, overall: 'healthy', managerTrack: 'stable', reconcileStale: false, staleAfterMinutes: 90, lastSuccessAt: staleIso },
+    });
+    writeMachineStatus(syncDir, 'box-degraded', { machineId: 'box-degraded', observedAt: staleIso, updateHealth: legacyDegraded });
     writeMachineStatus(syncDir, 'box-failing', {
       machineId: 'box-failing',
+      observedAt: staleIso,
       updateHealth: { schemaVersion: 1, overall: 'failing', managerTrack: 'current', reconcileStale: true },
     });
     writeMachineStatus(syncDir, 'box-legacy', { machineId: 'box-legacy', pendingElevatedCount: 0 });
 
-    const fleet = readFleetMaintenanceStatus({ syncRoot: syncDir });
-    assert.equal(fleet.updateHealthSummary.reportingMachines, 3);
+    const fleet = readFleetMaintenanceStatus({ syncRoot: syncDir, nowMs });
+    assert.equal(fleet.updateHealthSummary.reportingMachines, 4);
     assert.deepEqual(fleet.updateHealthSummary.healthyMachines, ['box-healthy']);
-    assert.deepEqual(fleet.updateHealthSummary.degradedMachines, ['box-degraded']);
+    assert.deepEqual(fleet.updateHealthSummary.degradedMachines, ['box-degraded', 'box-offline']);
     assert.deepEqual(fleet.updateHealthSummary.failingMachines, ['box-failing']);
-    assert.deepEqual(fleet.updateHealthSummary.staleMachines, ['box-degraded', 'box-failing']);
-    assert.equal(fleet.updateHealthSummary.trackCounts.stable, 1);
+    assert.deepEqual(fleet.updateHealthSummary.staleMachines, ['box-degraded', 'box-failing', 'box-offline']);
+    assert.equal(fleet.updateHealthSummary.trackCounts.stable, 2);
     assert.equal(fleet.updateHealthSummary.trackCounts.current, 1);
+
+    // Writing explicit updateHealth: null clears a previously healthy snapshot rather than retaining it via recursive merge!
+    writeMachineStatus(syncDir, 'box-healthy', { machineId: 'box-healthy', updateHealth: null });
+    const fleetAfterClear = readFleetMaintenanceStatus({ syncRoot: syncDir, nowMs });
+    assert.equal(fleetAfterClear.updateHealthSummary.healthyMachines.includes('box-healthy'), false);
+    assert.equal(fleetAfterClear.machines['box-healthy'].status.updateHealth, null);
   });
 
   test('[os-boundary] gantry setup approved cold path executes helper end-to-end and converges config, connector, receipt, and maintenance identity', async () => {

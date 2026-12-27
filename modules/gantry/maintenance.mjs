@@ -2798,7 +2798,7 @@ export function runMachineMaintenance({
     completedCount: plan.completedByReceipt.length + applied.length + alreadySatisfied.length,
     failedCount: failed.length,
     needsOperatorRun: remainingElevatedCount > 0 || remainingGatesCount > 0,
-    ...(updateHealth ? { updateHealth } : {}),
+    ...(collectUpdateHealthFn !== false ? { updateHealth: updateHealth ?? null } : {}),
   };
   writeMachineStatus(plan.syncRoot, plan.machineId, statusRecord);
 
@@ -2857,7 +2857,7 @@ export function runMachineMaintenance({
   };
 }
 
-export function readFleetMaintenanceStatus({ syncRoot, machineId = null } = {}) {
+export function readFleetMaintenanceStatus({ syncRoot, machineId = null, nowMs = Date.now() } = {}) {
   if (!syncRoot || !existsSync(syncRoot)) {
     return { schemaVersion: MAINTENANCE_SCHEMA_VERSION, syncRoot: syncRoot || null, syncRootPresent: false, machines: {} };
   }
@@ -2893,10 +2893,22 @@ export function readFleetMaintenanceStatus({ syncRoot, machineId = null } = {}) 
     const uh = st?.updateHealth && typeof st.updateHealth === 'object' ? st.updateHealth : null;
     if (uh) {
       reportingMachines++;
-      if (uh.overall === 'failing') failingMachines.push(m);
-      else if (uh.overall === 'degraded') degradedMachines.push(m);
+      // Recompute staleness against current time so offline machines cannot stay healthy indefinitely.
+      const staleAfterMinutes = Number.isFinite(uh.staleAfterMinutes) && uh.staleAfterMinutes > 0
+        ? uh.staleAfterMinutes
+        : 90;
+      const refIso = uh.lastSuccessAt || st?.observedAt || null;
+      const computedAgeMin = refIso && Number.isFinite(Date.parse(refIso))
+        ? Math.max(0, Math.round((nowMs - Date.parse(refIso)) / 60_000))
+        : null;
+      const effectiveStale = Boolean(uh.reconcileStale) || (computedAgeMin !== null && computedAgeMin > staleAfterMinutes);
+      let effectiveOverall = uh.overall === 'failing'
+        ? 'failing'
+        : (uh.overall === 'degraded' || effectiveStale ? 'degraded' : 'healthy');
+      if (effectiveOverall === 'failing') failingMachines.push(m);
+      else if (effectiveOverall === 'degraded') degradedMachines.push(m);
       else healthyMachines.push(m);
-      if (uh.reconcileStale) staleMachines.push(m);
+      if (effectiveStale) staleMachines.push(m);
       const track = typeof uh.managerTrack === 'string' && uh.managerTrack ? uh.managerTrack : 'unknown';
       trackCounts[track] = (trackCounts[track] || 0) + 1;
     }
@@ -2956,7 +2968,8 @@ export function summarizeSwitchframeStatusForHealth(parsedStatus, { nowMs = Date
   const suiteEntries = h?.suites && typeof h.suites === 'object'
     ? Object.entries(h.suites)
     : Object.entries(parsedStatus.suites || {}).map(([id, s]) => [id, {
-      track: s?.policy === 'git-main' ? 'current' : (s?.policy || 'unknown'),
+      // Legacy Switchframe status reports source mode (`git-main`) rather than branch/track; never mislabel stable as current.
+      track: s?.policy === 'git-pin' ? 'pin' : (s?.policy === 'local-folder' ? 'local-folder' : 'unknown'),
       generation: s?.installed?.generation ?? null,
       revision: s?.installed?.revision ?? null,
       consecutiveFailures: s?.lastReconcile?.event === 'rejected' ? 1 : 0,
@@ -2995,6 +3008,7 @@ export function summarizeSwitchframeStatusForHealth(parsedStatus, { nowMs = Date
     managerRollbackReady: typeof h?.manager?.rollbackReady === 'boolean' ? h.manager.rollbackReady : null,
     reconcileStale,
     reconcileAgeMinutes: ageMinutes,
+    staleAfterMinutes,
     lastSuccessAt,
     suites,
   };

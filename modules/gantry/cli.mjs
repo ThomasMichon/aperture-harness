@@ -307,10 +307,20 @@ export async function main(argv) {
       return;
     }
 
+    const switchframeConfigPath = typeof flags['switchframe-config'] === 'string' ? flags['switchframe-config'] : null;
+    const connectorConfigPath = typeof flags['connector-config'] === 'string' ? flags['connector-config'] : null;
+
     if (!flags['auto-non-admin']) {
       // Print the exact reviewable plan to stderr before running or prompting elevation
       // so the operator always sees every pending task/script/gate before approving UAC/sudo.
-      const preview = runMachineMaintenance({ syncRoot, machineId, fleetSpecPath, dryRun: true });
+      const preview = runMachineMaintenance({
+        syncRoot,
+        machineId,
+        fleetSpecPath,
+        switchframeConfigPath,
+        connectorConfigPath,
+        dryRun: true,
+      });
       if (preview.event === 'dry-run' && (preview.pendingNonAdmin.length > 0 || preview.pendingElevated.length > 0 || preview.switchframeGates.length > 0 || preview.blocked.length > 0)) {
         const lines = [`[gantry maintain] Plan for "${machineId}" (${preview.syncRoot}):`];
         for (const t of preview.pendingNonAdmin) lines.push(`  [user]     ${t.taskId} (rev ${t.revision}): ${t.title}`);
@@ -330,6 +340,8 @@ export async function main(argv) {
       syncRoot,
       machineId,
       fleetSpecPath,
+      switchframeConfigPath,
+      connectorConfigPath,
       autoNonAdmin: Boolean(flags['auto-non-admin']),
       dryRun: false,
     });

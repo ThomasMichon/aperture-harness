@@ -113,6 +113,7 @@ export function resolveStableChainFromGit(repoDir, candidateRef = 'origin/curren
 
   const n = stableRef;
   let nMinus1 = null;
+  let nMinus1Source = 'promoted-stable-tag';
   for (let i = distinct.length - 1; i >= 0; i--) {
     if (distinct[i].sha !== n) {
       nMinus1 = distinct[i].sha;
@@ -120,11 +121,19 @@ export function resolveStableChainFromGit(repoDir, candidateRef = 'origin/curren
     }
   }
   if (!nMinus1) {
+    // Only 1 distinct promoted/stable/* tag exists so far (bootstrap phase). Do NOT fabricate a
+    // promoted/stable/* claim: use origin/stable~1 if present and explicitly mark nMinus1Source.
     const parentRes = git(repoDir, ['rev-parse', '--verify', `${n}~1^{commit}`], { allowFail: true });
-    nMinus1 = (parentRes.status === 0 && parentRes.stdout.trim()) ? parentRes.stdout.trim() : n;
+    if (parentRes.status === 0 && parentRes.stdout.trim()) {
+      nMinus1 = parentRes.stdout.trim();
+      nMinus1Source = 'bootstrap-stable-parent';
+    } else {
+      nMinus1 = null;
+      nMinus1Source = 'bootstrap-single-stable';
+    }
   }
   const nPlus1 = candidateRef ? revParse(repoDir, candidateRef) : null;
-  return { nMinus1, n, nPlus1 };
+  return { nMinus1, nMinus1Source, n, nPlus1 };
 }
 
 function buildIsolatedEnv(workRoot) {
@@ -256,11 +265,13 @@ export function runCompatibilityGate(opts) {
   }
 
   let nMinus1;
+  let nMinus1Source = 'explicit';
   let n;
   let nPlus1;
   if (opts.resolveFromGit) {
     const resolved = resolveStableChainFromGit(opts.repo, opts.promoteDevDir ? null : (opts.nPlus1 || 'origin/current'));
     nMinus1 = resolved.nMinus1;
+    nMinus1Source = resolved.nMinus1Source;
     n = resolved.n;
     nPlus1 = resolved.nPlus1;
   } else {
@@ -275,7 +286,11 @@ export function runCompatibilityGate(opts) {
 
   const env = buildIsolatedEnv(workRoot);
   const suiteBare = join(workRoot, 'aperture-harness.git');
-  const sfRoot = join(workRoot, '.aperture', 'switchframe');
+  // Bootstrap at the isolated platform default Switchframe root so `collectSwitchframeUpdateHealth`
+  // exercises real status.json telemetry persistence automatically!
+  const sfRoot = process.platform === 'win32'
+    ? join(env.LOCALAPPDATA, '.aperture', 'switchframe')
+    : join(env.HOME, '.aperture', 'switchframe');
   const syncRoot = join(workRoot, 'sync-root');
   const gatewayStatePath = join(workRoot, 'gateway-state', 'gateway-state.json');
   const connectorCfgPath = join(workRoot, 'connector', 'gateway-connector.json');
@@ -300,8 +315,9 @@ export function runCompatibilityGate(opts) {
       syncRoot,
     }, null, 2));
 
-    // Phase 1: Spin up state at N-1.
-    pushCommitToBare(opts.repo, suiteBare, nMinus1, 'stable');
+    // Phase 1: Spin up state at N-1 (or N directly only when no prior commit exists in bootstrap-single-stable).
+    const initialCommit = nMinus1 || n;
+    pushCommitToBare(opts.repo, suiteBare, initialCommit, 'stable');
     const seedCfgPath = join(workRoot, 'seed-config.json');
     writeFileSync(seedCfgPath, JSON.stringify({
       schemaVersion: 1,
@@ -316,8 +332,8 @@ export function runCompatibilityGate(opts) {
     runCmd(process.execPath, [sfCli, 'bootstrap', seedCfgPath, '--root', sfRoot, '--no-schedule', '--no-uac'], { cwd: workRoot, env });
     const stNm1 = runDispatchJson(sfRoot, ['status'], env);
     const slotNm1 = stNm1.suites?.['aperture-harness']?.installed?.slotDir;
-    assert.ok(slotNm1 && existsSync(slotNm1), 'N-1 aperture-harness slot not installed');
-    assert.equal(stNm1.suites['aperture-harness'].installed.commit, nMinus1);
+    assert.ok(slotNm1 && existsSync(slotNm1), 'Initial aperture-harness slot not installed');
+    assert.equal(stNm1.suites['aperture-harness'].installed.commit, initialCommit);
 
     const gwSeed = runStateStoreProbe(slotNm1, gatewayStatePath, 'seed-n-1', env);
     assert.equal(gwSeed.ok, true);
@@ -328,12 +344,14 @@ export function runCompatibilityGate(opts) {
       '--connector-config', connectorCfgPath, '--switchframe-config', join(sfRoot, 'config.json'),
     ], env);
     assert.equal(planNm1.machineId, 'compat-box');
-    steps.push({ phase: 'seed-N-1', ok: true, commit: nMinus1, generation: stNm1.suites['aperture-harness'].installed.generation });
+    steps.push({ phase: nMinus1 ? 'seed-N-1' : 'seed-N-bootstrap', ok: true, commit: initialCommit, source: nMinus1Source, generation: stNm1.suites['aperture-harness'].installed.generation });
 
-    // Phase 2: Upgrade N-1 -> N.
-    pushCommitToBare(opts.repo, suiteBare, n, 'stable');
-    const recN = runDispatchJson(sfRoot, ['reconcile'], env);
-    assert.notEqual(recN.suites?.['aperture-harness']?.event, 'rejected', `N-1 -> N reconcile rejected: ${JSON.stringify(recN.suites)}`);
+    // Phase 2: Upgrade N-1 -> N (when a distinct N-1 commit exists).
+    if (nMinus1 && nMinus1 !== n) {
+      pushCommitToBare(opts.repo, suiteBare, n, 'stable');
+      const recN = runDispatchJson(sfRoot, ['reconcile'], env);
+      assert.notEqual(recN.suites?.['aperture-harness']?.event, 'rejected', `N-1 -> N reconcile rejected: ${JSON.stringify(recN.suites)}`);
+    }
     const stN = runDispatchJson(sfRoot, ['status'], env);
     const slotN = stN.suites?.['aperture-harness']?.installed?.slotDir;
     assert.equal(stN.suites['aperture-harness'].installed.commit, n);
@@ -348,7 +366,7 @@ export function runCompatibilityGate(opts) {
     assert.equal(planN.machineId, 'compat-box');
     const docN = runDispatchJson(sfRoot, ['doctor'], env);
     assert.equal(docN.healthy, true, `Doctor unhealthy at N: ${JSON.stringify(docN.findings)}`);
-    steps.push({ phase: 'upgrade-N-1-to-N', ok: true, commit: n, generation: stN.suites['aperture-harness'].installed.generation });
+    steps.push({ phase: nMinus1 && nMinus1 !== n ? 'upgrade-N-1-to-N' : 'verify-N-bootstrap', ok: true, commit: n, generation: stN.suites['aperture-harness'].installed.generation });
 
     // Phase 3: Upgrade N -> N+1 (incoming current candidate or promoted dev working tree).
     if (opts.promoteDevDir) {
@@ -365,14 +383,32 @@ export function runCompatibilityGate(opts) {
     const gwNp1 = runStateStoreProbe(slotNp1, gatewayStatePath, 'mutate-n+1', env);
     assert.equal(gwNp1.ok, true);
 
-    // Run N+1 maintain (--auto-non-admin) to persist real status.json (with updateHealth when supported by N+1).
+    // Enqueue a real non-admin reconcile-gateway-connector task so N+1 exercises real connector-config
+    // mutation, receipt writing, AND status.json + updateHealth persistence!
+    mkdirSync(join(syncRoot, 'queues', '_all'), { recursive: true });
+    writeFileSync(join(syncRoot, 'queues', '_all', '01-compat-connector.json'), JSON.stringify({
+      schemaVersion: 1,
+      taskId: '01-compat-connector',
+      revision: 1,
+      target: '_all',
+      handler: 'reconcile-gateway-connector',
+      title: 'Compat gate connector mutation on N+1',
+      elevated: false,
+      params: { configPath: connectorCfgPath, patch: { ssh: { adminPort: 22 } } },
+    }, null, 2));
+
     const maintNp1 = runDispatchJson(sfRoot, [
       'suite-cmd', '--suite', 'aperture-harness', '--',
       'gantry', 'maintain', '--auto-non-admin', '--sync-root', syncRoot, '--machine', 'compat-box',
       '--connector-config', connectorCfgPath, '--switchframe-config', join(sfRoot, 'config.json'),
     ], env);
     assert.equal(maintNp1.ok, true, `N+1 gantry maintain failed: ${JSON.stringify(maintNp1)}`);
-    assert.ok(existsSync(join(syncRoot, 'state', 'compat-box', 'status.json')), 'N+1 maintain must write state/compat-box/status.json');
+    assert.ok(maintNp1.applied?.some(r => r.taskId === '01-compat-connector'), 'N+1 maintain must apply queued connector task and write receipt');
+    assert.ok(existsSync(join(syncRoot, 'receipts', 'compat-box', '01-compat-connector.json')), 'N+1 must write receipt file');
+    const connAfterNp1 = JSON.parse(readFileSync(connectorCfgPath, 'utf8'));
+    assert.equal(connAfterNp1.ssh?.adminPort, 22, 'N+1 connector writer must persist adminPort: 22');
+    const statusJsonNp1 = JSON.parse(readFileSync(join(syncRoot, 'state', 'compat-box', 'status.json'), 'utf8'));
+    assert.ok(statusJsonNp1.updateHealth && statusJsonNp1.updateHealth.schemaVersion === 1, `N+1 status.json must persist updateHealth telemetry, got: ${JSON.stringify(statusJsonNp1)}`);
 
     // Exercise unified setup dry-run if present on N+1.
     if (existsSync(join(slotNp1, 'modules', 'gantry', 'setup.mjs'))) {
@@ -388,7 +424,7 @@ export function runCompatibilityGate(opts) {
     assert.equal(docNp1.healthy, true, `Doctor unhealthy at N+1: ${JSON.stringify(docNp1.findings)}`);
     steps.push({ phase: 'upgrade-N-to-N+1', ok: true, commit: nPlus1, generation: stNp1.suites['aperture-harness'].installed.generation });
 
-    // Phase 4: Roll back N+1 -> N and prove N cleanly reads and serves all persisted state touched by N+1!
+    // Phase 4: Roll back N+1 -> N and prove N cleanly reads and rewrites all persisted state touched by N+1!
     pushCommitToBare(opts.repo, suiteBare, n, 'stable');
     if (n !== nPlus1) {
       const rb = runDispatchJson(sfRoot, ['rollback', '--suite', 'aperture-harness'], env);
@@ -404,18 +440,27 @@ export function runCompatibilityGate(opts) {
     assert.equal(gwBackN.touchedBy, 'n-plus-1');
     assert.ok(gwBackN.taskIds.includes('task-n-plus-1') && gwBackN.taskIds.includes('task-n-after-rb'));
 
+    // Verify rolled-back N reads the receipt written by N+1 (so task 01 is NOT re-queued) and cleanly runs maintain!
     const planBackN = runDispatchJson(sfRoot, [
       'suite-cmd', '--suite', 'aperture-harness', '--',
       'gantry', 'maintain', 'plan', '--sync-root', syncRoot, '--machine', 'compat-box',
       '--connector-config', connectorCfgPath, '--switchframe-config', join(sfRoot, 'config.json'),
     ], env);
     assert.equal(planBackN.machineId, 'compat-box');
+    assert.equal(planBackN.pendingNonAdmin.length, 0, 'N must recognize receipt written by N+1 and skip already-applied task');
 
+    const maintBackN = runDispatchJson(sfRoot, [
+      'suite-cmd', '--suite', 'aperture-harness', '--',
+      'gantry', 'maintain', '--auto-non-admin', '--sync-root', syncRoot, '--machine', 'compat-box',
+      '--connector-config', connectorCfgPath, '--switchframe-config', join(sfRoot, 'config.json'),
+    ], env);
+    assert.equal(maintBackN.ok, true, 'N maintain must cleanly rewrite status.json written by N+1');
     const statusBackN = runDispatchJson(sfRoot, [
       'suite-cmd', '--suite', 'aperture-harness', '--',
       'gantry', 'maintain', 'status', '--sync-root', syncRoot, '--machine', 'compat-box',
     ], env);
-    assert.ok(statusBackN.machines?.['compat-box']?.status, 'N must cleanly read status.json written by N+1');
+    assert.ok(statusBackN.machines?.['compat-box']?.status, 'N must cleanly read status.json after rewrite');
+    assert.ok(statusBackN.machines['compat-box'].status.updateHealth, 'N status.json rewrite must preserve unknown N+1 updateHealth field');
 
     const recBackN = runDispatchJson(sfRoot, ['reconcile'], env);
     assert.notEqual(recBackN.suites?.['aperture-harness']?.event, 'rejected');
@@ -436,7 +481,7 @@ export function runCompatibilityGate(opts) {
     return {
       ok: true,
       durationMs: Date.now() - t0,
-      commits: { nMinus1, n, nPlus1 },
+      commits: { nMinus1, nMinus1Source, n, nPlus1 },
       steps,
     };
   } finally {
@@ -456,8 +501,9 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
   if (opts.json) {
     console.log(JSON.stringify(result, null, 2));
   } else {
+    const nm1Label = result.commits.nMinus1 ? `${result.commits.nMinus1.slice(0, 12)} [${result.commits.nMinus1Source}]` : '(none: bootstrap)';
     console.log(`Aperture Harness stable compatibility gate PASSED (${result.durationMs} ms)`);
-    console.log(`  N-1: ${result.commits.nMinus1.slice(0, 12)} -> N: ${result.commits.n.slice(0, 12)} -> N+1: ${result.commits.nPlus1.slice(0, 12)} -> rollback N: OK`);
+    console.log(`  N-1: ${nm1Label} -> N: ${result.commits.n.slice(0, 12)} -> N+1: ${result.commits.nPlus1.slice(0, 12)} -> rollback N: OK`);
     for (const s of result.steps) {
       console.log(`  [PASS] ${s.phase}${s.generation ? ` (gen ${s.generation})` : ''}`);
     }
