@@ -484,7 +484,7 @@ function materializeSuiteMap(suitesObj, suiteRootBase) {
   const out = {};
   for (const [sid, pol] of Object.entries(suitesObj || {})) {
     if (!isPlainObject(pol)) continue;
-    const entry = { ...pol, installRoot: path.join(suiteRootBase, sid) };
+    const entry = { ...pol, installRoot: typeof pol.installRoot === 'string' && pol.installRoot.trim() ? pol.installRoot : path.join(suiteRootBase, sid) };
     out[sid] = entry;
   }
   return out;
@@ -501,7 +501,7 @@ if (cmd === 'preflight') {
     throw new Error('Refusing cross-fleet bootstrap: host gateway-connector.json belongs to namespace "' + conn.namespace + '", not "' + spec.gateway.namespace + '"');
   }
 } else if (cmd === 'resolve-machine-id') {
-  const [, , , sfCfgPath, connCfgPath] = process.argv;
+  const [, , , sfCfgPath, connCfgPath, maintCfgPath] = process.argv;
   const conn = readExistingVersioned(connCfgPath, 'gateway-connector.json');
   if (conn && typeof conn.machineId === 'string' && SAFE_ID_RE.test(conn.machineId)) {
     process.stdout.write(conn.machineId);
@@ -510,6 +510,11 @@ if (cmd === 'preflight') {
   const sf = readExistingVersioned(sfCfgPath, 'switchframe config.json', { allowFormatField: true });
   if (sf && sf.loadout && typeof sf.loadout.machineId === 'string' && SAFE_ID_RE.test(sf.loadout.machineId)) {
     process.stdout.write(sf.loadout.machineId);
+    process.exit(0);
+  }
+  const maint = readExistingVersioned(maintCfgPath, 'maintenance.json');
+  if (maint && typeof maint.machineId === 'string' && SAFE_ID_RE.test(maint.machineId)) {
+    process.stdout.write(maint.machineId);
     process.exit(0);
   }
 } else if (cmd === 'product-field') {
@@ -577,14 +582,21 @@ if (cmd === 'preflight') {
   if (existing && typeof existing.namespace === 'string' && existing.namespace && existing.namespace !== gw.namespace) {
     throw new Error('Refusing cross-fleet bootstrap: host gateway-connector.json belongs to namespace "' + existing.namespace + '", not "' + gw.namespace + '"');
   }
+  const authObj = isPlainObject(gw.auth) && !tokFile && gw.auth.preserveExisting && isPlainObject(existing && existing.auth)
+    ? existing.auth
+    : (isPlainObject(gw.auth) && !tokFile && !gw.auth.tokenFileName
+      ? { ...gw.auth }
+      : { scheme: (gw.auth && gw.auth.scheme) || 'bearer', tokenFile: tokFile });
   const patch = {
     schemaVersion: 1,
     machineId,
     namespace: gw.namespace,
-    auth: { scheme: gw.auth.scheme, tokenFile: tokFile },
+    auth: authObj,
     watchFiles: (gw.watchFiles || []).map(w => {
-      const m = String(w).match(/^\{SUITE_ROOT:([a-z0-9][a-z0-9_-]{0,63})\}\/(.+)$/);
-      return m ? path.join(suiteRootBase, m[1], ...m[2].split('/')) : null;
+      const s = String(w || '');
+      const m = s.match(/^\{SUITE_ROOT:([a-z0-9][a-z0-9_-]{0,63})\}\/(.+)$/);
+      if (m) return path.join(suiteRootBase, m[1], ...m[2].split('/'));
+      return path.isAbsolute(s) ? s : null;
     }).filter(Boolean),
     ssh: deepMergePreserving(isPlainObject(existing && existing.ssh) ? existing.ssh : {}, {
       userPort: gw.ssh.userPort,
@@ -734,8 +746,9 @@ export function renderWindowsBootstrapScript(spec) {
     '  & $nodeExe $helperPath preflight $SpecBase64 $existingCfgPath $connCfgPath',
     '  if ($LASTEXITCODE -ne 0) { throw \'Bootstrap preflight check failed.\' }',
     '',
+    '  $maintCfgPath = Join-Path $HOME \'.aperture\\maintenance.json\'',
     '  if (-not $MachineId) {',
-    '    $detectedId = (& $nodeExe $helperPath resolve-machine-id $existingCfgPath $connCfgPath | Out-String).Trim()',
+    '    $detectedId = (& $nodeExe $helperPath resolve-machine-id $existingCfgPath $connCfgPath $maintCfgPath | Out-String).Trim()',
     '    if ($LASTEXITCODE -ne 0) { throw \'Failed to resolve existing machineId.\' }',
     '    if ($detectedId) { $MachineId = $detectedId }',
     '  }',
@@ -845,7 +858,10 @@ export function renderWindowsBootstrapScript(spec) {
     '  if (-not $pubKey) { throw "Expected non-empty SSH public key at $pubPath." }',
     '',
     '  $syncRoot = $null',
-    '  if ($PSScriptRoot -and (Split-Path $PSScriptRoot -Leaf) -eq \'scripts\') {',
+    '  if ($env:APERTURE_SYNC_ROOT -and (Test-Path $env:APERTURE_SYNC_ROOT)) {',
+    '    $syncRoot = $env:APERTURE_SYNC_ROOT',
+    '  }',
+    '  if (-not $syncRoot -and $PSScriptRoot -and (Split-Path $PSScriptRoot -Leaf) -eq \'scripts\') {',
     '    $syncRoot = Split-Path $PSScriptRoot -Parent',
     '  }',
     '  if (-not $syncRoot) {',
@@ -855,12 +871,14 @@ export function renderWindowsBootstrapScript(spec) {
     '    }',
     '  }',
     '  if ($syncRoot) {',
-    '    $maintCfgPath = Join-Path $HOME \'.aperture\\maintenance.json\'',
-    '    & $nodeExe $helperPath write-maintenance-sync-root $maintCfgPath $syncRoot',
+    '    & $nodeExe $helperPath write-maintenance-sync-root $maintCfgPath $syncRoot $MachineId',
     '    if ($LASTEXITCODE -ne 0) { throw \'Failed to persist syncRoot in maintenance.json.\' }',
     '    $receiptPath = Join-Path $syncRoot "state\\$MachineId\\bootstrap.json"',
     '    & $nodeExe $helperPath write-receipt $receiptPath $MachineId $pubKey',
     '    if ($LASTEXITCODE -ne 0) { throw \'Failed to write bootstrap receipt.\' }',
+    '  } else {',
+    '    & $nodeExe $helperPath write-maintenance-identity $maintCfgPath $MachineId',
+    '    if ($LASTEXITCODE -ne 0) { throw \'Failed to persist machineId in maintenance.json.\' }',
     '  }',
     '',
     '  # 5. Start Switchframe Supervisor and verify exit code.',
@@ -924,8 +942,9 @@ export function renderPosixBootstrapScript(spec) {
     '# Preflight: validate existing state schemas and refuse cross-fleet namespace conflicts before mutating anything.',
     '"$NODE_EXE" "$HELPER_PATH" preflight "$SPEC_B64" "$EXISTING_CFG" "$CONN_CFG"',
     '',
+    'MAINT_CFG="$HOME/.aperture/maintenance.json"',
     'if [[ -z "$MACHINE_ID" ]]; then',
-    '  MACHINE_ID="$("$NODE_EXE" "$HELPER_PATH" resolve-machine-id "$EXISTING_CFG" "$CONN_CFG")"',
+    '  MACHINE_ID="$("$NODE_EXE" "$HELPER_PATH" resolve-machine-id "$EXISTING_CFG" "$CONN_CFG" "$MAINT_CFG")"',
     'fi',
     'if [[ -z "$MACHINE_ID" ]]; then',
     '  RAW_HOST="$(hostname -s 2>/dev/null || hostname)"',
@@ -1004,10 +1023,13 @@ export function renderPosixBootstrapScript(spec) {
     'if [[ -z "$PUB_KEY" ]]; then echo "Expected non-empty SSH public key at $KEY_PATH.pub." >&2; exit 1; fi',
     'SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"',
     'SYNC_ROOT=""',
-    'if [[ "$(basename "$SCRIPT_DIR")" == "scripts" ]]; then SYNC_ROOT="$(dirname "$SCRIPT_DIR")"; fi',
+    'if [[ -n "${APERTURE_SYNC_ROOT:-}" && -d "${APERTURE_SYNC_ROOT}" ]]; then SYNC_ROOT="$APERTURE_SYNC_ROOT"; fi',
+    'if [[ -z "$SYNC_ROOT" && "$(basename "$SCRIPT_DIR")" == "scripts" ]]; then SYNC_ROOT="$(dirname "$SCRIPT_DIR")"; fi',
     'if [[ -n "$SYNC_ROOT" ]]; then',
-    '  "$NODE_EXE" "$HELPER_PATH" write-maintenance-sync-root "$HOME/.aperture/maintenance.json" "$SYNC_ROOT"',
+    '  "$NODE_EXE" "$HELPER_PATH" write-maintenance-sync-root "$MAINT_CFG" "$SYNC_ROOT" "$MACHINE_ID"',
     '  "$NODE_EXE" "$HELPER_PATH" write-receipt "$SYNC_ROOT/state/$MACHINE_ID/bootstrap.json" "$MACHINE_ID" "$PUB_KEY"',
+    'else',
+    '  "$NODE_EXE" "$HELPER_PATH" write-maintenance-identity "$MAINT_CFG" "$MACHINE_ID"',
     'fi',
     '',
     'echo "  [5/5] Starting Switchframe Supervisor..."',

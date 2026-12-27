@@ -40,12 +40,21 @@ Push every PR toward **simplicity, directness, and minimal state**:
 - **Resilient service startup, on-demand auth, and dynamic layered config:** Verify long-running services always start cleanly when config is missing/invalid (or elected dormant) and when auth is unavailable/expired, pull credentials on-demand per connection/request (never frozen upfront or from ambient env vars), tolerate unknown config/protocol fields, and reload cleanly when suite/harness/config-repo layers change.
 - **Clean boundaries & sequenced gates:** Verify minimal environments on child spawns, zero persistent config env vars, zero caller `PATH`/env mutation requirements, local-desktop-only elevation, and explicit sequenced gates for elevated (UAC), loadout-altering, or work-disrupting changes.
 
-## 5. Keep Visions pure should-be for write-fresh-in-place revisions
+## 5. Bootstrap, setup, secret hygiene & state-merge invariants
+
+- **Script & shell safety (no TOCTOU or interpolation):** Never interpolate spec/user strings (repos, branches, suite IDs) into PowerShell/Bash source or comments — pass decoded values via argv/base64, avoid unescaped backticks in double-quoted Bash, check `$LASTEXITCODE` on Windows PowerShell 5.1, wrap copy-pasteable Bash README snippets in a subshell `( tmp="$(mktemp -d)" && trap ... )`, and execute an immutable verified copy of approved sync-root scripts so concurrent sync cannot swap bytes after approval.
+- **End-to-end secret & permission hygiene:** Reject literal secrets of any length, embedded URL credentials, secret-bearing query/fragment parameters, and post-decode Unicode-escaped private keys before publishing or printing synced artifacts; mask interactive token prompts (never echo via plain readline); honor explicit token-file rotation overrides; write replacement config/state files atomically with owner-only `0600` permissions.
+- **Exact revocation vs. host policy preservation:** Strip UTF-8 BOMs before parsing JSON state, refuse breaking `schemaVersion`/`format > 1`, preserve unknown N+1 fields, custom `installRoot`s, pinned product/suite policies, existing connector `auth` sources, and `watchFiles` during local reconfiguration — while pruning revoked/removed security entries (`suites`, `allowedSuites`, `trustedAdminKeys`) and omitting stale platform scripts cleanly.
+- **Cross-fleet & identity coherence:** Refuse cross-fleet namespace or sync-root conflicts before mutating local state; keep canonical `machineId` coherent across setup, connector, Switchframe loadout, `maintenance.json`, and receipts; never let disabled sync roots be rediscovered by child maintenance CLIs, and check nested `fleetReconcile.sshConfigs` (`upToDate`) and `blocked` counts before declaring convergence.
+
+## 6. Keep Visions pure should-be for write-fresh-in-place revisions
 
 - **`visions/*.md` are the authoritative formal requirements.** Any PR that introduces or changes a contract, invariant, or user-visible behavior must update the matching vision in place so any module can be rewritten fresh from its vision without reconstructing old PR history. Reject silent weakening of a vision invariant or non-goal.
 - **No execution logs in `visions/`:** Reject progress checklists, gap lists, session notes, or private effort plans inside `visions/` (execution tracking lives outside public repos in the operator's private knowledge repo).
 
-## 6. Cleanliness, public hygiene, and justified tests
+## 7. Cleanliness, public hygiene, and justified tests
+
+- **Actionable review focus:** Keep findings grounded in concrete bugs, security flaws, broken cross-repo references (such as README commands referencing unpromoted `main` entrypoints), or invariant violations with exact impact; avoid speculative ceremony or redundant advisory prose when zero concrete issues remain.
 
 - **Public hygiene:** Reject any organization-specific names, hardcoded user paths, machine names, credentials, private LAN IPs, or literal private-identifier denylists.
 - **Everything earns its cost — including tests (two-tier isolation):** Tests must be either **Tier 1 pure unit** (`node tools/run-tests.mjs`, fast `< 1 s` per leaf test, sandboxed env, zero host-global mutation, enforced by `budgets.json`) or **Tier 2 containerized** (`--tier container` in disposable rootless Podman). Agents reproduce bugs as unit or containerized tests and run live host E2E checks only when high confidence already exists for a specific local OS situation (using Switchframe's temporary local-override lease). Every added test must fail without the fix; reject tests of constants, types, or prose, and delete redundant tests. Guarantee resource cleanup in `finally` blocks.

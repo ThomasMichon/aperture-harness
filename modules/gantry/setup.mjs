@@ -12,7 +12,7 @@ import {
   BOOTSTRAP_HELPER_CJS, assertBootstrapScriptSafe, readBootstrapScriptsStatus,
 } from './bootstrap.mjs';
 import {
-  assertValidMachineId, defaultConnectorConfigPath, resolveSyncRoot,
+  assertValidMachineId, defaultConnectorConfigPath, resolveSyncRoot, sha256Hex,
 } from './maintenance.mjs';
 
 // Unified Interactive Machine Setup (`aperture gantry setup` & cold GitHub README entrypoint).
@@ -240,12 +240,26 @@ export function inspectMachineSetupState({
       let manifestStatus = null;
       try { manifestStatus = readBootstrapScriptsStatus(syncRoot); } catch {}
       const fileEntry = manifestStatus?.files?.[scriptFileName] || null;
-      const inSync = Boolean(manifestStatus?.emitted && fileEntry?.exists && fileEntry?.matchesManifest);
+      let scriptBytes = null;
+      let verifiedSha256 = null;
+      try {
+        scriptBytes = readFileSync(candidate);
+        verifiedSha256 = sha256Hex(scriptBytes);
+      } catch {}
+      const inSync = Boolean(
+        manifestStatus?.emitted
+        && fileEntry?.exists
+        && fileEntry?.matchesManifest
+        && verifiedSha256
+        && verifiedSha256 === fileEntry.expectedSha256,
+      );
       syncBootstrapScript = {
         found: true,
         scriptPath: candidate,
         fileName: scriptFileName,
         inSync,
+        verifiedSha256,
+        scriptBytes,
         manifestStatus,
         specSummary: manifestStatus?.specSummary || null,
       };
@@ -279,6 +293,7 @@ export function buildSetupSpec({
   knowledgeBranch = 'main',
   knowledgeFile = 'config/aperture/loadout.json',
   gateway = null,
+  product = null,
   productRepo = DEFAULT_SWITCHFRAME_REPO,
   productBranch = 'main',
 } = {}) {
@@ -292,7 +307,6 @@ export function buildSetupSpec({
       if (!SAFE_SUITE_ID_RE.test(id)) throw new Error(`Invalid ${label} ID: "${item.id}"`);
       if (item.policy && typeof item.policy === 'object') {
         const clean = { ...item.policy };
-        delete clean.installRoot;
         if (typeof clean.repo === 'string') clean.repo = validateSafeRepoRef(clean.repo);
         return { id, policy: clean };
       }
@@ -385,10 +399,12 @@ export function buildSetupSpec({
       namespace: gateway.namespace,
       ...(gateway.carrier ? { carrier: gateway.carrier } : {}),
       ...(Array.isArray(gateway.endpoints) && gateway.endpoints.length > 0 ? { endpoints: gateway.endpoints } : {}),
-      auth: {
-        scheme: gateway.auth?.scheme || 'bearer',
-        tokenFileName: `${gateway.namespace}-gateway.token`,
-      },
+      auth: gateway.auth?.preserveExisting
+        ? { preserveExisting: true, ...(gateway.auth.scheme ? { scheme: gateway.auth.scheme } : {}) }
+        : {
+            scheme: gateway.auth?.scheme || 'bearer',
+            tokenFileName: gateway.auth?.tokenFileName || `${gateway.namespace}-gateway.token`,
+          },
       watchFiles: Array.isArray(gateway.watchFiles) ? gateway.watchFiles : [],
       ssh: {
         userPort: Number.isSafeInteger(gateway.ssh?.userPort) ? gateway.ssh.userPort : 2223,
@@ -397,13 +413,23 @@ export function buildSetupSpec({
     };
   }
 
-  const spec = {
-    schemaVersion: 1,
-    product: {
+  let resolvedProduct;
+  if (product && typeof product === 'object' && typeof product.mode === 'string') {
+    resolvedProduct = {
+      ...product,
+      ...(typeof product.repo === 'string' ? { repo: validateSafeRepoRef(product.repo) } : {}),
+    };
+  } else {
+    resolvedProduct = {
       mode: 'git-main',
       repo: validateSafeRepoRef(productRepo),
       branch: productBranch,
-    },
+    };
+  }
+
+  const spec = {
+    schemaVersion: 1,
+    product: resolvedProduct,
     suites: suiteMap,
     ...(cleanKnowledgeRepo ? {
       loadout: {
@@ -622,13 +648,16 @@ function runMaintainHandoff({
   const elevatedCount = Array.isArray(plan?.pendingElevated) ? plan.pendingElevated.length : 0;
   const gateCount = Array.isArray(plan?.switchframeGates) ? plan.switchframeGates.length : 0;
   const blockedCount = Array.isArray(plan?.blocked) ? plan.blocked.length : 0;
-  const sshNeedsUpdate = Array.isArray(plan?.sshConfigs)
-    ? plan.sshConfigs.some(c => c.ok === false || c.changed === true)
-    : false;
+  const sshConfigs = Array.isArray(plan?.fleetReconcile?.sshConfigs)
+    ? plan.fleetReconcile.sshConfigs
+    : (Array.isArray(plan?.sshConfigs) ? plan.sshConfigs : []);
+  const fleetReconcileFailed = plan?.fleetReconcile?.ok === false;
+  const sshNeedsUpdate = sshConfigs.some(c => c.ok === false || c.upToDate === false || c.changed === true);
   const totalPending = nonAdminCount + elevatedCount + gateCount;
   const trulyConverged = Boolean(
     plan
     && plan.ok !== false
+    && !fleetReconcileFailed
     && (plan.event === 'dry-run' || plan.event === undefined)
     && totalPending === 0
     && blockedCount === 0
@@ -774,12 +803,13 @@ export async function runUnifiedSetup({
       && (Boolean(flags['use-sync-script']) || !hasConfigOverrides);
     if (canUseSyncScript) {
       const sc = state.syncBootstrapScript;
-      const syncDeclared = new Set(sc.specSummary?.suites || []);
-      const missingFromSyncScript = requestedSuiteIds.filter(id => syncDeclared.size > 0 && !syncDeclared.has(id));
+      const syncDeclared = new Set(Array.isArray(sc.specSummary?.suites) ? sc.specSummary.suites : []);
+      const missingFromSyncScript = requestedSuiteIds.filter(id => !syncDeclared.has(id));
+      const resolvedSyncMachineId = explicitMachineOverride || state.existingMachineId || null;
       const summary = formatSetupSummary({
         brandTitle,
         pathway: 'sync-root-bootstrap-script',
-        machineId: explicitMachineOverride || state.existingMachineId || null,
+        machineId: resolvedSyncMachineId,
         switchframeRoot: state.switchframeRoot,
         syncRoot: state.syncRoot,
         syncScript: sc,
@@ -788,7 +818,7 @@ export async function runUnifiedSetup({
       writeOut('');
       writeOut(summary);
       if (missingFromSyncScript.length > 0) {
-        writeOut(`WARNING: Sync-root bootstrap script does not declare requested suite(s): ${missingFromSyncScript.join(', ')}`);
+        writeOut(`WARNING: Sync-root bootstrap script manifest does not declare requested suite(s): ${missingFromSyncScript.join(', ')}`);
       }
       writeOut('');
 
@@ -817,18 +847,34 @@ export async function runUnifiedSetup({
           return { event: 'setup-dry-run', pathway: 'sync-root-bootstrap-script', scriptPath: sc.scriptPath, inSync: sc.inSync, summary };
         }
         closeReadline();
-        let runRes;
-        if (platform === 'win32') {
-          const psArgs = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', sc.scriptPath];
-          if (explicitMachineOverride) psArgs.push('-MachineId', explicitMachineOverride);
-          runRes = execFn('powershell.exe', psArgs, { stdio: 'inherit' });
-        } else {
-          const shArgs = [sc.scriptPath];
-          if (explicitMachineOverride) shArgs.push('--machine', explicitMachineOverride);
-          runRes = execFn('bash', shArgs, { stdio: 'inherit' });
-        }
-        if (runRes.error || runRes.status !== 0) {
-          throw new Error(`Sync-root bootstrap script failed (exit ${runRes.status ?? 'error'}): ${runRes.error?.message || ''}`);
+        // Execute an immutable private copy of the exact bytes verified during approval so
+        // concurrent sync updates cannot swap the script between approval and execution (TOCTOU).
+        const stagedDir = mkdtempSync(join(tmpdir(), 'aperture-verified-bootstrap-'));
+        if (platform !== 'win32') { try { chmodSync(stagedDir, 0o700); } catch {} }
+        const stagedScript = join(stagedDir, sc.fileName);
+        try {
+          const bytesToRun = Buffer.isBuffer(sc.scriptBytes) ? sc.scriptBytes : readFileSync(sc.scriptPath);
+          if (sc.inSync && sc.verifiedSha256 && sha256Hex(bytesToRun) !== sc.verifiedSha256) {
+            throw new Error(`Verified sync-root script digest mismatch before execution: ${sc.scriptPath}`);
+          }
+          writeFileSync(stagedScript, bytesToRun, { mode: 0o700 });
+          if (platform !== 'win32') { try { chmodSync(stagedScript, 0o700); } catch {} }
+          const scriptEnv = { ...env, APERTURE_SYNC_ROOT: state.syncRoot };
+          let runRes;
+          if (platform === 'win32') {
+            const psArgs = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', stagedScript];
+            if (resolvedSyncMachineId) psArgs.push('-MachineId', resolvedSyncMachineId);
+            runRes = execFn('powershell.exe', psArgs, { stdio: 'inherit', env: scriptEnv });
+          } else {
+            const shArgs = [stagedScript];
+            if (resolvedSyncMachineId) shArgs.push('--machine', resolvedSyncMachineId);
+            runRes = execFn('bash', shArgs, { stdio: 'inherit', env: scriptEnv });
+          }
+          if (runRes.error || runRes.status !== 0) {
+            throw new Error(`Sync-root bootstrap script failed (exit ${runRes.status ?? 'error'}): ${runRes.error?.message || ''}`);
+          }
+        } finally {
+          rmSync(stagedDir, { recursive: true, force: true });
         }
         const maintain = await runMaintainHandoff({
           dispatchPath: state.dispatchPath,
@@ -841,7 +887,7 @@ export async function runUnifiedSetup({
           runMaintainFlag,
           skipMaintain,
           syncRoot: state.syncRoot,
-          machineId: explicitMachineOverride || state.existingMachineId || null,
+          machineId: resolvedSyncMachineId,
         });
         return {
           event: 'setup-complete',
@@ -1015,10 +1061,20 @@ export async function runUnifiedSetup({
       effectiveSyncRoot = state.syncRoot || null;
     }
 
-    // Optional Gateway connector configuration (preserving existing SSH trustedAdminKeys when updating on same namespace)
+    // Optional Gateway connector configuration (preserving existing SSH trustedAdminKeys, watchFiles, and auth source on same namespace)
     let gatewaySpec = null;
     let gatewayTokenValue = null;
-    if (typeof flags['gateway-namespace'] === 'string' || typeof flags['gateway-endpoint'] === 'string' || hasMachineIdentityChange && state.existingConnector) {
+    const explicitTokenFilePath = typeof flags['gateway-token-file'] === 'string' && flags['gateway-token-file'].trim()
+      ? resolve(flags['gateway-token-file'].trim())
+      : null;
+    const shouldUpdateConnector = Boolean(
+      typeof flags['gateway-namespace'] === 'string'
+      || typeof flags['gateway-endpoint'] === 'string'
+      || (explicitTokenFilePath && state.existingConnector)
+      || (hasMachineIdentityChange && state.existingConnector),
+    );
+    let preserveExistingConnectorAuth = false;
+    if (shouldUpdateConnector) {
       const ns = typeof flags['gateway-namespace'] === 'string' && flags['gateway-namespace'].trim()
         ? flags['gateway-namespace'].trim()
         : (state.existingConnector?.namespace || 'default');
@@ -1032,11 +1088,14 @@ export async function runUnifiedSetup({
             ...(state.existingConnector.ssh.trustedAdminKeys ? { trustedAdminKeys: { ...state.existingConnector.ssh.trustedAdminKeys } } : {}),
           }
         : { userPort: 2223 };
+      preserveExistingConnectorAuth = Boolean(sameExistingNs && state.existingConnector?.auth && !explicitTokenFilePath);
       gatewaySpec = {
         namespace: ns,
         ...(ep.length > 0 ? { endpoints: ep } : {}),
         ...(sameExistingNs && state.existingConnector.carrier && typeof flags['gateway-endpoint'] !== 'string' ? { carrier: state.existingConnector.carrier } : {}),
-        auth: { scheme: state.existingConnector?.auth?.scheme || 'bearer' },
+        auth: preserveExistingConnectorAuth
+          ? { preserveExisting: true, scheme: state.existingConnector.auth.scheme || 'bearer' }
+          : { scheme: state.existingConnector?.auth?.scheme || 'bearer' },
         ...(sameExistingNs && Array.isArray(state.existingConnector.watchFiles) ? { watchFiles: state.existingConnector.watchFiles } : {}),
         ssh: preservedSsh,
       };
@@ -1055,38 +1114,64 @@ export async function runUnifiedSetup({
       }
     }
 
-    // Preserve ALL existing baseline suite policies (git-main, git-pin, local-pin, local-dev, local-folder)
-    // and existing loadout.allowedSuites policies unless --replace-suites is explicitly requested.
-    const explicitExtraIds = new Set(extraSuites.map(s => parseSetupSuiteSpec(s).id));
-    const requestedIds = new Set([...parsedDefaults.map(s => s.id), ...explicitExtraIds]);
-    const preservedSuites = [];
-    if (!flags['replace-suites'] && state.existingSfConfig?.suites && typeof state.existingSfConfig.suites === 'object') {
-      for (const [sid, pol] of Object.entries(state.existingSfConfig.suites)) {
-        if (requestedIds.has(sid)) continue;
-        if (pol && typeof pol === 'object' && typeof pol.mode === 'string') {
-          preservedSuites.push({ id: sid, policy: pol });
-        }
+    // Preserve ALL existing baseline suite policies (including default-suite custom forks/pins/installRoots)
+    // and existing loadout.allowedSuites policies unless --replace-suites is set; explicit --suite wins over defaults.
+    const explicitExtraParsed = extraSuites.map(parseSetupSuiteSpec);
+    const explicitExtraIds = new Set(explicitExtraParsed.map(s => s.id));
+    const existingSuitesMap = !flags['replace-suites'] && state.existingSfConfig?.suites && typeof state.existingSfConfig.suites === 'object'
+      ? state.existingSfConfig.suites
+      : {};
+
+    const finalSuitesInput = [];
+    const includedIds = new Set();
+    // 1. Explicit --suite overrides take highest priority.
+    for (const parsed of explicitExtraParsed) {
+      finalSuitesInput.push(parsed);
+      includedIds.add(parsed.id);
+    }
+    // 2. Requested default suites: preserve existing host policy if already enrolled (keeping pins/forks/installRoot).
+    for (const def of parsedDefaults) {
+      if (includedIds.has(def.id)) continue;
+      if (Object.prototype.hasOwnProperty.call(existingSuitesMap, def.id) && existingSuitesMap[def.id] && typeof existingSuitesMap[def.id].mode === 'string') {
+        finalSuitesInput.push({ id: def.id, policy: existingSuitesMap[def.id] });
+      } else {
+        finalSuitesInput.push(def);
+      }
+      includedIds.add(def.id);
+    }
+    // 3. All other existing host suites (git-main, git-pin, local-pin, local-dev, local-folder) preserved intact.
+    for (const [sid, pol] of Object.entries(existingSuitesMap)) {
+      if (includedIds.has(sid)) continue;
+      if (pol && typeof pol === 'object' && typeof pol.mode === 'string') {
+        finalSuitesInput.push({ id: sid, policy: pol });
+        includedIds.add(sid);
       }
     }
-    const allBaselineIds = new Set([...requestedIds, ...preservedSuites.map(s => s.id)]);
+
     const explicitAllowedIds = new Set(allowedSuites.map(s => parseSetupSuiteSpec(s).id));
     const preservedAllowedSuites = [];
     if (knowledgeRepo && !flags['replace-suites'] && state.existingSfConfig?.loadout?.allowedSuites && typeof state.existingSfConfig.loadout.allowedSuites === 'object') {
       for (const [sid, pol] of Object.entries(state.existingSfConfig.loadout.allowedSuites)) {
-        if (allBaselineIds.has(sid) || explicitAllowedIds.has(sid)) continue;
+        if (includedIds.has(sid) || explicitAllowedIds.has(sid)) continue;
         if (pol && typeof pol === 'object' && typeof pol.mode === 'string') {
           preservedAllowedSuites.push({ id: sid, policy: pol });
         }
       }
     }
 
+    const hasProductOverride = Boolean(typeof flags['product-repo'] === 'string' || typeof flags['product-branch'] === 'string');
+    const preservedProduct = !hasProductOverride && state.existingSfConfig?.product && typeof state.existingSfConfig.product.mode === 'string'
+      ? state.existingSfConfig.product
+      : null;
+
     const spec = buildSetupSpec({
-      suites: [...preservedSuites, ...parsedDefaults, ...extraSuites],
+      suites: finalSuitesInput,
       allowedSuites: [...preservedAllowedSuites, ...allowedSuites],
       knowledgeRepo: knowledgeRepo || null,
       knowledgeBranch,
       knowledgeFile,
       gateway: gatewaySpec,
+      product: preservedProduct,
       productRepo: typeof flags['product-repo'] === 'string' ? flags['product-repo'] : DEFAULT_SWITCHFRAME_REPO,
       productBranch: typeof flags['product-branch'] === 'string' ? flags['product-branch'] : 'main',
     });
@@ -1116,16 +1201,23 @@ export async function runUnifiedSetup({
       }
     }
 
-    // Collect Gateway bearer token via masked TTY reader (never echoed via plain readline) or --gateway-token-file.
+    // Collect Gateway bearer token via explicit --gateway-token-file (always honored for rotation!)
+    // or masked TTY reader (never echoed via plain readline), unless preserving existing connector auth.
     const suiteBase = defaultSuiteRootBase({ platform, env, homeDir });
     const apDataDir = join(suiteBase, 'aperture-harness', 'data');
-    let tokFile = null;
-    if (spec.gateway) {
+    let tokFile = '';
+    if (spec.gateway && !preserveExistingConnectorAuth) {
       tokFile = join(apDataDir, spec.gateway.auth.tokenFileName);
-      if (!existsSync(tokFile) || !readFileSync(tokFile, 'utf8').trim()) {
-        if (typeof flags['gateway-token-file'] === 'string' && existsSync(resolve(flags['gateway-token-file']))) {
-          gatewayTokenValue = readFileSync(resolve(flags['gateway-token-file']), 'utf8').trim();
-        } else if (!nonInteractive) {
+      if (explicitTokenFilePath) {
+        if (!existsSync(explicitTokenFilePath)) {
+          throw new Error(`Specified --gateway-token-file does not exist: ${explicitTokenFilePath}`);
+        }
+        gatewayTokenValue = readFileSync(explicitTokenFilePath, 'utf8').trim();
+        if (!gatewayTokenValue) {
+          throw new Error(`Specified --gateway-token-file is empty: ${explicitTokenFilePath}`);
+        }
+      } else if (!existsSync(tokFile) || !readFileSync(tokFile, 'utf8').trim()) {
+        if (!nonInteractive) {
           closeReadline();
           const promptText = `Paste Gateway bearer token for "${spec.gateway.namespace}" (masked, stored locally only): `;
           gatewayTokenValue = (promptFn ? String((await promptFn(promptText)) ?? '') : await readMaskedSecretFromTty(promptText)).trim();
@@ -1157,7 +1249,7 @@ export async function runUnifiedSetup({
         const cfgRes = execFn(nodeExe, [helperPath, 'write-sf-config', specB64, machineId, state.sfConfigPath, tmpCfg, suiteBase], { stdio: 'pipe' });
         if (cfgRes.error || cfgRes.status !== 0) throw new Error(`Failed to write Switchframe config: ${(cfgRes.stderr || cfgRes.error?.message || '').trim()}`);
         const sfClone = join(tmpDir, 'switchframe');
-        const cloneRes = execFn('git', ['clone', '--depth', '1', '--branch', spec.product.branch, spec.product.repo, sfClone], { stdio: 'inherit' });
+        const cloneRes = execFn('git', ['clone', '--depth', '1', '--branch', spec.product.branch || 'main', spec.product.repo, sfClone], { stdio: 'inherit' });
         if (cloneRes.error || cloneRes.status !== 0) throw new Error(`git clone of Switchframe failed (exit ${cloneRes.status ?? 'error'})`);
         const bootArgs = [join(sfClone, 'runtime', 'cli.mjs'), 'bootstrap', tmpCfg, '--root', state.switchframeRoot, '--no-uac'];
         if (autoConfirm || flags.unattended) bootArgs.push('--unattended');
@@ -1171,11 +1263,11 @@ export async function runUnifiedSetup({
         if (recRes.error || recRes.status !== 0) throw new Error(`Switchframe reconcile failed (exit ${recRes.status ?? 'error'})`);
       }
 
-      // 2 & 3. Configure local Gateway connector (if requested).
-      if (spec.gateway && tokFile) {
+      // 2 & 3. Configure local Gateway connector (if requested or rotating token).
+      if (spec.gateway) {
         writeOut(`  [2-3/5] Configuring Gateway connector for "${machineId}" (namespace "${spec.gateway.namespace}")...`);
-        mkdirSync(apDataDir, { recursive: true });
-        if (gatewayTokenValue) {
+        if (tokFile && gatewayTokenValue) {
+          mkdirSync(apDataDir, { recursive: true });
           writeFileSync(tokFile, gatewayTokenValue, { encoding: 'ascii', mode: 0o600 });
           if (platform !== 'win32') { try { chmodSync(tokFile, 0o600); } catch {} }
         }

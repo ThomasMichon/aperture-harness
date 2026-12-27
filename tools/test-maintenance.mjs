@@ -1349,7 +1349,9 @@ describe('gantry maintain: sync-backed queues, single-UAC batching, and state co
     assert.equal(resA.pathway, 'sync-root-bootstrap-script');
     assert.equal(resA.maintain.ran, true);
     assert.equal(callsA[0].cmd, 'powershell.exe');
-    assert.ok(callsA[0].args.includes(join(fakeSync, 'scripts', 'bootstrap-windows.ps1')));
+    // Pathway A executes an immutable verified copy (not the mutable live sync-root path) with APERTURE_SYNC_ROOT set!
+    assert.equal(callsA[0].args.includes(join(fakeSync, 'scripts', 'bootstrap-windows.ps1')), false);
+    assert.ok(callsA[0].args.some(a => a.endsWith('bootstrap-windows.ps1')));
     assert.ok(callsA.some(c => c.args.includes('maintain') && !c.args.includes('plan')));
 
     // Pathway B: already-configured machine reconciles & runs aperture maintain!
@@ -1433,6 +1435,36 @@ describe('gantry maintain: sync-backed queues, single-UAC batching, and state co
     assert.equal(resReconf.spec.suites['pinned-s'].mode, 'git-pin');
     assert.ok(resReconf.spec.loadout.allowedSuites['opt-a']);
     assert.ok(resReconf.spec.gateway.ssh.trustedAdminKeys.default.includes('BEGIN PUBLIC KEY'));
+
+    // Explicit --suite overrides default suite binding, while existing product policy & custom installRoot are preserved!
+    writeFileSync(sfCfgPath, JSON.stringify({
+      format: 1,
+      product: { mode: 'git-pin', repo: 'https://github.com/ThomasMichon/aperture-switchframe', pin: { repo: 'https://github.com/example/pin', branch: 'main', file: 'p.txt' } },
+      suites: {
+        'aperture-harness': { mode: 'git-main', repo: 'https://github.com/ThomasMichon/aperture-harness', branch: 'main', installRoot: join(sDir, 'custom-ap-root') },
+      },
+    }));
+    const resPreserve = await runUnifiedSetup({
+      flags: { machine: 'box-custom', 'reconfigure': true, 'dry-run': true, yes: true },
+      platform: 'win32',
+      env: envWin,
+      homeDir: fakeHome,
+      writeOut: () => {},
+      execFn: () => { throw new Error('dry-run must not execute'); },
+    });
+    assert.equal(resPreserve.spec.product.mode, 'git-pin');
+    assert.equal(resPreserve.spec.suites['aperture-harness'].installRoot, join(sDir, 'custom-ap-root'));
+
+    const resExplicitOverride = await runUnifiedSetup({
+      flags: { machine: 'box-custom', suite: 'aperture-harness=https://github.com/example/fork-ap@feat/x', 'dry-run': true, yes: true },
+      platform: 'win32',
+      env: envWin,
+      homeDir: fakeHome,
+      writeOut: () => {},
+      execFn: () => { throw new Error('dry-run must not execute'); },
+    });
+    assert.equal(resExplicitOverride.spec.suites['aperture-harness'].repo, 'https://github.com/example/fork-ap');
+    assert.equal(resExplicitOverride.spec.suites['aperture-harness'].branch, 'feat/x');
 
     // resolveLocalMachineId falls back cleanly to maintenance.json machineId when no connector or loadout exists.
     const maintIdFile = join(sDir, 'maint-id-only.json');
