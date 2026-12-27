@@ -200,6 +200,7 @@ export function resolveLocalMachineId({
   explicitMachineId = null,
   connectorConfigPath = null,
   switchframeConfigPath = null,
+  maintenanceConfigPath = null,
   osHostname = hostname(),
 } = {}) {
   if (typeof explicitMachineId === 'string' && explicitMachineId.trim()) {
@@ -218,6 +219,15 @@ export function resolveLocalMachineId({
       const cfg = readVersionedState(sfPath, { label: 'switchframe config.json' });
       if (typeof cfg.loadout?.machineId === 'string' && SAFE_ID_RE.test(cfg.loadout.machineId)) {
         return cfg.loadout.machineId;
+      }
+    } catch {}
+  }
+  const maintPath = maintenanceConfigPath || defaultMaintenanceConfigPath();
+  if (existsSync(maintPath)) {
+    try {
+      const cfg = readVersionedState(maintPath, { label: 'maintenance.json' });
+      if (typeof cfg.machineId === 'string' && SAFE_ID_RE.test(cfg.machineId)) {
+        return cfg.machineId;
       }
     } catch {}
   }

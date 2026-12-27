@@ -9,6 +9,7 @@ import {
   deriveBootstrapSpecFromHost, emitBootstrapScripts, readBootstrapReceipts,
   readBootstrapScriptsStatus,
 } from './bootstrap.mjs';
+import { main as runSetupCli } from './setup.mjs';
 import {
   createDriverRegistry, defaultGatewaySourceDir, deployGatewayRole,
   discoverSwitchframeSuiteOverlays, loadExternalDriverConfig, reconcileFleet,
@@ -395,7 +396,12 @@ export async function main(argv) {
     throw new Error('Usage: gantry bootstrap-scripts <emit|status|receipts> [--sync-root <dir>] [--spec <json>] [--switchframe-config <path>] [--connector-config <path>] [--include-local-suites] [--dry-run]');
   }
 
-  throw new Error('Commands: status | drivers | machines | reconcile | deploy-gateway | maintain | bootstrap-scripts | bastion-check | bastion-ssh-proxy | bastion-gateway-carrier');
+  if (command === 'setup') {
+    await runSetupCli(argv.slice(1));
+    return;
+  }
+
+  throw new Error('Commands: status | drivers | machines | reconcile | deploy-gateway | maintain | bootstrap-scripts | setup | bastion-check | bastion-ssh-proxy | bastion-gateway-carrier');
 }
 
 function isInvokedDirectly() {
