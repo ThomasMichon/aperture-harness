@@ -1106,6 +1106,16 @@ describe('gantry maintain: sync-backed queues, single-UAC batching, and state co
     assert.deepEqual(richSpec.gateway.endpoints, ['wss://gateway.example.com/gw']);
     assert.equal(richSpec.gateway.carrier, undefined);
 
+    // Emitting a subset of platforms removes stale unmanaged platform scripts; lingering unmanaged scripts fail status!
+    emitBootstrapScripts({ syncRoot, spec, platforms: ['win32'] });
+    assert.equal(existsSync(join(syncRoot, 'scripts', 'bootstrap-posix.sh')), false, 'Stale omitted platform script must be removed');
+    assert.equal(readBootstrapScriptsStatus(syncRoot).inSync, true);
+    writeFileSync(join(syncRoot, 'scripts', 'bootstrap-posix.sh'), '#!/usr/bin/env bash\necho stale\n');
+    const stUntracked = readBootstrapScriptsStatus(syncRoot);
+    assert.equal(stUntracked.ok, false);
+    assert.equal(stUntracked.inSync, false);
+    assert.equal(stUntracked.files['bootstrap-posix.sh'].untracked, true);
+
     // 4. Reject empty or unsupported platforms before touching manifest!
     assert.throws(() => emitBootstrapScripts({ syncRoot, spec, platforms: [] }), /non-empty array/u);
     assert.throws(() => emitBootstrapScripts({ syncRoot, spec, platforms: ['linux'] }), /Unsupported bootstrap script platform/u);
@@ -1214,6 +1224,22 @@ describe('gantry maintain: sync-backed queues, single-UAC batching, and state co
     assert.equal(mergedSf.loadout.allowedSuites['opt-suite'].installRoot, join(suiteBase, 'opt-suite'));
     assert.equal(mergedSf.loadout.allowedSuites['opt-suite'].futureAllowedExt, 'kept-allowed');
     assert.equal(mergedSf.loadout.allowedSuites['obsolete-allowed'], undefined, 'Removed allowedSuite must be pruned');
+
+    // When a spec omits loadout, retained loadout.machineId still updates and promoted baseline suites are pruned from allowedSuites!
+    const noLoadoutSpec = {
+      schemaVersion: 1,
+      product: richSpec.product,
+      suites: {
+        'aperture-harness': richSpec.suites['aperture-harness'],
+        'opt-suite': { mode: 'git-main', repo: 'https://github.com/example/opt-suite', branch: 'main' },
+      },
+    };
+    const noLoB64 = Buffer.from(JSON.stringify(noLoadoutSpec), 'utf8').toString('base64');
+    const noLoRes = runHelper('write-sf-config', noLoB64, 'renamed-id', targetSf, targetSf, suiteBase);
+    assert.equal(noLoRes.status, 0, noLoRes.stderr);
+    const mergedNoLo = JSON.parse(readFileSync(targetSf, 'utf8'));
+    assert.equal(mergedNoLo.loadout.machineId, 'renamed-id');
+    assert.equal(mergedNoLo.loadout.allowedSuites['opt-suite'], undefined, 'Promoted baseline suite must be removed from retained allowedSuites');
 
     const connRes = runHelper('write-connector', richB64, 'sticky-id', process.execPath, '/disp', '/tok', targetConn, suiteBase);
     assert.equal(connRes.status, 0, connRes.stderr);

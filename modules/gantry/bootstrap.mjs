@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import {
   chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync,
-  renameSync, writeFileSync,
+  renameSync, rmSync, writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -526,6 +526,15 @@ if (cmd === 'preflight') {
         : desiredAllowed[sid];
     }
     merged.loadout.allowedSuites = filteredAllowed;
+  } else if (isPlainObject(merged.loadout)) {
+    // Reconcile retained loadout when spec omits loadout: keep machineId synchronized and prune
+    // any allowedSuites entries promoted to baseline suites so Switchframe never rejects overlap.
+    merged.loadout.machineId = machineId;
+    if (isPlainObject(merged.loadout.allowedSuites)) {
+      for (const sid of Object.keys(merged.suites)) {
+        delete merged.loadout.allowedSuites[sid];
+      }
+    }
   }
   atomicWriteJson(outCfgPath, merged);
 } else if (cmd === 'write-connector') {
@@ -971,6 +980,8 @@ export function renderPosixBootstrapScript(spec) {
   return script;
 }
 
+const MANAGED_BOOTSTRAP_SCRIPTS = Object.freeze(['bootstrap-windows.ps1', 'bootstrap-posix.sh']);
+
 export function emitBootstrapScripts({
   syncRoot,
   spec,
@@ -1047,6 +1058,15 @@ export function emitBootstrapScripts({
       const dest = resolveContainedPath(scriptsDir, name);
       atomicWriteText(dest, item.content, { mode: item.mode });
     }
+    // Remove any previously emitted managed platform script omitted from this emit so stale specs never linger.
+    for (const managedName of MANAGED_BOOTSTRAP_SCRIPTS) {
+      if (Object.prototype.hasOwnProperty.call(rendered, managedName)) continue;
+      const stalePath = resolveContainedPath(scriptsDir, managedName);
+      if (existsSync(stalePath)) {
+        assertNotSymlink(stalePath);
+        rmSync(stalePath, { force: true });
+      }
+    }
     writeVersionedStateAtomic(manifestPath, manifest, { schemaVersion: BOOTSTRAP_MANIFEST_SCHEMA_VERSION });
   }
 
@@ -1085,6 +1105,16 @@ export function readBootstrapScriptsStatus(syncRoot) {
     const matches = actualSha256 === meta.sha256;
     if (!matches) allMatch = false;
     files[name] = { exists: true, matchesManifest: matches, expectedSha256: meta.sha256, actualSha256 };
+  }
+  // Flag any managed bootstrap script lingering on disk outside manifest.files as out-of-sync!
+  for (const managedName of MANAGED_BOOTSTRAP_SCRIPTS) {
+    if (Object.prototype.hasOwnProperty.call(files, managedName)) continue;
+    const lingering = resolveContainedPath(scriptsDir, managedName);
+    if (existsSync(lingering)) {
+      assertNotSymlink(lingering);
+      allMatch = false;
+      files[managedName] = { exists: true, matchesManifest: false, untracked: true, expectedSha256: null, actualSha256: sha256Hex(readFileSync(lingering)) };
+    }
   }
   return {
     ok: allMatch,
