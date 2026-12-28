@@ -833,8 +833,46 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
 
     const tmpDir = mkdtempSync(join(tmpdir(), 'gw-wsheaders-'));
     try {
-      // Missing edge headers fails closed at the edge gate.
-      await assert.rejects(() => noHeaderConn.start(), /All Gateway endpoints unreachable/u);
+      // Missing edge headers fails closed with edge-auth-rejected (not generic unreachable).
+      await assert.rejects(
+        () => noHeaderConn.start(),
+        err => err.code === 'edge-auth-rejected' && /HTTP 403/u.test(err.message),
+      );
+
+      // Edge HTTP 403 rejection with allowOfflineStart preserves auth refusal and blocks direct-LAN SSH fallback.
+      const edgeRejectedConn = createGatewayConnector({
+        machineId: 'edge-node-403',
+        endpoints: [`ws://127.0.0.1:${proxyPort}/gw`],
+        getHeaders: async () => ({ 'X-Edge-Client-Id': 'svc-client-1', 'X-Edge-Client-Secret': 'expired-secret' }),
+        auth: { scheme: 'bearer', token: 'tok-edge' },
+        allowOfflineStart: true,
+        minReconnectMs: 60_000,
+      });
+      try {
+        await edgeRejectedConn.start();
+        let capturedErr = null;
+        await assert.rejects(
+          () => edgeRejectedConn.openStream({ service: 'ssh', role: 'user', machineId: 'edge-node-1' }),
+          err => { capturedErr = err; return /Gateway auth refused:.*HTTP 403/u.test(err.message); },
+        );
+        // Confirm openSshTransportWithFallback refuses direct-LAN fallback for this error.
+        let directCalled = false;
+        await assert.rejects(
+          () => openSshTransportWithFallback({
+            pipePath: 'unused',
+            machineId: 'edge-node-1',
+            role: 'user',
+            fallbackHost: '127.0.0.1',
+            fallbackPort: 22,
+            openGatewayStreamFn: async () => { throw capturedErr; },
+            openDirectTcpFn: async () => { directCalled = true; throw new Error('should not be called'); },
+          }),
+          /Gateway auth refused/u,
+        );
+        assert.equal(directCalled, false);
+      } finally {
+        await edgeRejectedConn.close();
+      }
 
       // Header-provider failure with allowOfflineStart preserves auth refusal (never masquerades as offline).
       const refusedHeaderConn = createGatewayConnector({

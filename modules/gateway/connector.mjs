@@ -335,9 +335,18 @@ export function createGatewayConnector({
     }
     if (closed) return;
 
-    const c = openCarrier
-      ? await openCarrier()
-      : await openOrderedWebSocketCarrier(endpoints, { headers: resolvedHeaders });
+    let c;
+    try {
+      c = openCarrier
+        ? await openCarrier()
+        : await openOrderedWebSocketCarrier(endpoints, { headers: resolvedHeaders });
+    } catch (err) {
+      lastError = err.message;
+      if (err?.code === 'edge-auth-rejected') {
+        lastAuthError = err.message;
+      }
+      throw err;
+    }
     if (closed) {
       try { c.close(); } catch {}
       return;
