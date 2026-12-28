@@ -309,8 +309,8 @@ function runLiveGatewayAndWebUxProbe(slotDir, statePath, phase, env) {
           for (const [op, params] of [
             ['hosts.upsert', { hostId: 'host-workstation', machineId: 'compat-box', label: 'Workstation Host', platform: 'win32' }],
             ['hosts.upsert', { hostId: 'host-container', machineId: 'compat-ctr', label: 'Podman Container Host', platform: 'linux' }],
-            ['venues.upsert', { venueId: 'venue-local-wt', hostId: 'host-workstation', machineId: 'compat-box', kind: 'static', prefix: 'loc', label: 'Local Worktree Venue', cwd: '/workspace/local' }],
-            ['venues.upsert', { venueId: 'venue-podman-ctr', hostId: 'host-container', machineId: 'compat-ctr', kind: 'dynamic', prefix: 'ctr', label: 'Podman Container Venue', cwd: '/workspace/ctr' }],
+            ['venues.upsert', { venueId: 'venue-local-wt', hostId: 'host-workstation', machineId: 'compat-box', kind: 'static', prefix: 'loc', label: 'Local Worktree Venue', workspace: '/workspace/local' }],
+            ['venues.upsert', { venueId: 'venue-podman-ctr', hostId: 'host-container', machineId: 'compat-ctr', kind: 'dynamic', prefix: 'ctr', label: 'Podman Container Venue', workspace: '/workspace/ctr' }],
           ]) {
             const r = await fetch(base + '/api/v1/rpc', {
               method: 'POST',

@@ -137,11 +137,12 @@ jobs:
           # Pillar 1: Enforce maximum promotion rate (default at most once per 24h; 30m cron jitter grace on schedule).
           if [ "$HAS_STABLE" -eq 1 ] && [ "$MIN_INTERVAL_HOURS" -gt 0 ]; then
             LAST_STABLE_EPOCH=$(
-              git tag -l 'promoted/stable/*' | while IFS= read -r tag; do
+              git tag -l 'promoted/stable/*' --format='%(creatordate:unix) %(refname:short)' | while IFS=' ' read -r cdate tag; do
                 [ -z "$tag" ] && continue
                 base="${tag#promoted/stable/}"
-                epoch="${base%%-*}"
-                if [[ "$epoch" =~ ^[0-9]+$ ]]; then printf '%s\n' "$epoch"; fi
+                tepoch="${base%%-*}"
+                if [[ "$cdate" =~ ^[0-9]+$ ]] && [ "$cdate" -gt 0 ]; then printf '%s\n' "$cdate"
+                elif [[ "$tepoch" =~ ^[0-9]+$ ]]; then printf '%s\n' "$tepoch"; fi
               done | sort -n | tail -n1
             )
             if [ -n "${LAST_STABLE_EPOCH:-}" ]; then
@@ -151,8 +152,12 @@ jobs:
               fi
               ELAPSED=$((NOW - LAST_STABLE_EPOCH))
               if [ "$ELAPSED" -lt "$MIN_INTERVAL_SEC" ]; then
-                echo "Rate limit: last stable promotion was $((ELAPSED / 3600))h $(( (ELAPSED % 3600) / 60 ))m ago (< ${MIN_INTERVAL_HOURS}h max rate); skipping."
-                exit 0
+                if [ "$DRY_RUN" = "true" ]; then
+                  echo "DRY RUN note: rate limit would skip live promotion ($((ELAPSED / 3600))h $(( (ELAPSED % 3600) / 60 ))m < ${MIN_INTERVAL_HOURS}h); continuing dry-run validation."
+                else
+                  echo "Rate limit: last stable promotion was $((ELAPSED / 3600))h $(( (ELAPSED % 3600) / 60 ))m ago (< ${MIN_INTERVAL_HOURS}h max rate); skipping."
+                  exit 0
+                fi
               fi
             fi
           fi
@@ -215,52 +220,56 @@ jobs:
             GATE_ARGS=(--bootstrap-candidate "$CANDIDATE")
           fi
 
-          # Pillar 3: Live-fleet squawk gate — refuse stable promotion if any open `stable-squawk` issue
-          # applies repo-wide (no resolved commit SHAs) or references the candidate / unfixed commit in range.
-          SQUAWK_JSON=$(gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/issues?state=open&labels=stable-squawk&per_page=100")
-          CANDIDATE="$CANDIDATE" HAS_STABLE="$HAS_STABLE" SQUAWK_JSON="$SQUAWK_JSON" node -e '
-            const { execFileSync } = require("node:child_process");
-            const candidate = process.env.CANDIDATE;
-            const hasStable = process.env.HAS_STABLE === "1";
-            const pages = JSON.parse(process.env.SQUAWK_JSON || "[]");
-            const issues = (Array.isArray(pages[0]) ? pages.flat() : pages).filter(i => i && !i.pull_request);
-            const blocking = [];
-            for (const issue of issues) {
-              const text = `${issue.title || ""}\n${issue.body || ""}`;
-              const rawTokens = [...new Set((text.match(/\b[0-9a-f]{7,40}\b/gi) || []).map(s => s.toLowerCase()))];
-              const resolvedShas = [];
-              for (const tok of rawTokens) {
-                if (candidate.startsWith(tok)) { resolvedShas.push(candidate); continue; }
-                try {
-                  const full = execFileSync("git", ["rev-parse", "--verify", `${tok}^{commit}`], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
-                  if (/^[0-9a-f]{40}$/.test(full)) resolvedShas.push(full);
-                } catch {}
-              }
-              if (resolvedShas.length === 0) {
-                blocking.push({ number: issue.number, title: issue.title, scope: "repo-wide" });
-                continue;
-              }
-              let matched = false;
-              for (const full of resolvedShas) {
-                if (full === candidate) { matched = true; break; }
-                try {
-                  execFileSync("git", ["merge-base", "--is-ancestor", full, candidate], { stdio: "ignore" });
-                  if (!hasStable) { matched = true; break; }
-                  let inStable = false;
-                  try { execFileSync("git", ["merge-base", "--is-ancestor", full, "origin/stable"], { stdio: "ignore" }); inStable = true; } catch {}
-                  if (!inStable) { matched = true; break; }
-                } catch {}
-              }
-              if (matched) blocking.push({ number: issue.number, title: issue.title, scope: "candidate-range" });
-            }
-            if (blocking.length > 0) {
-              for (const b of blocking) {
-                console.error(`::error::Fleet squawk #${b.number} (${b.scope}) blocks stable promotion of ${candidate}: ${b.title}`);
-              }
-              process.exit(1);
-            }
-            console.log(`Fleet squawk gate passed (${issues.length} open stable-squawk issue(s) checked, 0 blocking ${candidate.slice(0, 12)}).`);
-          '
+          # Pillar 3: Live-fleet squawk gate — stream paginated `stable-squawk` issues over stdin (no E2BIG).
+          check_squawks() {
+            gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/issues?state=open&labels=stable-squawk&per_page=100" | \
+              CANDIDATE="$CANDIDATE" node -e '
+                const fs = require("node:fs");
+                const { spawnSync } = require("node:child_process");
+                const candidate = process.env.CANDIDATE;
+                const raw = fs.readFileSync(0, "utf8");
+                const pages = JSON.parse(raw || "[]");
+                const issues = (Array.isArray(pages[0]) ? pages.flat() : pages).filter(i => i && !i.pull_request);
+                function isAncestorStrict(anc, desc) {
+                  const r = spawnSync("git", ["merge-base", "--is-ancestor", anc, desc], { stdio: "ignore" });
+                  if (r.error) throw r.error;
+                  if (r.status === 0) return true;
+                  if (r.status === 1) return false;
+                  throw new Error(`git merge-base --is-ancestor failed (exit ${r.status}) for ${anc}..${desc}`);
+                }
+                const blocking = [];
+                for (const issue of issues) {
+                  const text = `${issue.title || ""}\n${issue.body || ""}`;
+                  const explicit = [...text.matchAll(/^(?:Affected-Commit|Candidate-SHA)\s*:\s*([0-9a-f]{7,40})\b/gimu)].map(m => m[1].toLowerCase());
+                  if (explicit.length === 0) {
+                    blocking.push({ number: issue.number, title: issue.title, scope: "repo-wide" });
+                    continue;
+                  }
+                  let unresolved = false;
+                  let affectsCandidate = false;
+                  for (const tok of explicit) {
+                    const rv = spawnSync("git", ["rev-parse", "--verify", `${tok}^{commit}`], { encoding: "utf8" });
+                    if (rv.error || rv.status !== 0) { unresolved = true; continue; }
+                    const full = rv.stdout.trim();
+                    if (full === candidate || isAncestorStrict(full, candidate)) {
+                      affectsCandidate = true;
+                      break;
+                    }
+                  }
+                  if (affectsCandidate || unresolved) {
+                    blocking.push({ number: issue.number, title: issue.title, scope: affectsCandidate ? "affected-commit" : "unresolved-commit" });
+                  }
+                }
+                if (blocking.length > 0) {
+                  for (const b of blocking) {
+                    console.error(`::error::Fleet squawk #${b.number} (${b.scope}) blocks stable promotion of ${candidate}: ${b.title}`);
+                  }
+                  process.exit(1);
+                }
+                console.log(`Fleet squawk gate passed (${issues.length} open stable-squawk issue(s) checked, 0 blocking ${candidate.slice(0, 12)}).`);
+              '
+          }
+          check_squawks
 
           # Mandatory isolated container-tier compatibility gate (`N-1 -> N -> N+1 -> rollback to N`,
           # or validated bootstrap when origin/stable does not exist yet).
@@ -284,6 +293,9 @@ jobs:
             echo "DRY RUN: $CANDIDATE ($CANDIDATE_TAG) passed compatibility gate; skipping stable branch update."
             exit 0
           fi
+
+          # Recheck fleet squawks immediately before pushing stable in case a live device squawked during the gauntlet.
+          check_squawks
 
           SHORT=$(git rev-parse --short "$CANDIDATE")
           STABLE_TAG="promoted/stable/${NOW}-${SHORT}"

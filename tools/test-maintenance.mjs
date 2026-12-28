@@ -1679,6 +1679,16 @@ describe('gantry maintain: sync-backed queues, single-UAC batching, and state co
     assert.equal(blockedGate.blocking[0].machineId, 'box-bad');
     // A different unaffected candidate commit is not blocked by a commit-scoped squawk.
     assert.equal(evaluateFleetPromotionGate({ syncRoot: sqSync, candidateCommit: 'def9999999999', nowMs }).ok, true);
+    // Missing sync root fails closed rather than falsely passing!
+    assert.equal(evaluateFleetPromotionGate({ syncRoot: join(workDir, 'nonexistent-sync-root'), candidateCommit: 'abc1234567890', nowMs }).ok, false);
+    // Legacy failing snapshot without a squawk block still blocks promotion!
+    const legSqSync = join(workDir, 'sync-legacy-fail');
+    writeMachineStatus(legSqSync, 'box-legacy-fail', {
+      machineId: 'box-legacy-fail',
+      observedAt: recentIso,
+      updateHealth: { schemaVersion: 1, overall: 'failing', managerTrack: 'current', managerVersion: 'git-abc123456789' },
+    });
+    assert.equal(evaluateFleetPromotionGate({ syncRoot: legSqSync, candidateCommit: 'abc1234567890', nowMs }).ok, false);
   });
 
   test('[os-boundary] gantry setup approved cold path executes helper end-to-end and converges config, connector, receipt, and maintenance identity', async () => {
