@@ -94,7 +94,7 @@ jobs:
           fi
           MIN_INTERVAL_HOURS=$((10#$MIN_INTERVAL_HOURS))
           MIN_SOAK_HOURS=$((10#$MIN_SOAK_HOURS))
-          if { [ "$MIN_INTERVAL_HOURS" -eq 0 ] || [ "$MIN_SOAK_HOURS" -eq 0 ]; } && [ -z "${INPUT_HOTFIX_REASON// /}" ]; then
+          if { [ "$MIN_INTERVAL_HOURS" -eq 0 ] || [ "$MIN_SOAK_HOURS" -eq 0 ]; } && [ -z "${INPUT_HOTFIX_REASON//[[:space:]]/}" ]; then
             echo "::error::min_interval_hours=0 or min_soak_hours=0 requires a non-empty hotfix_reason."
             exit 1
           fi
@@ -222,6 +222,7 @@ jobs:
 
           # Pillar 3: Live-fleet squawk gate — stream paginated `stable-squawk` issues over stdin (no E2BIG).
           check_squawks() {
+            gh api "repos/${GITHUB_REPOSITORY}/labels/stable-squawk" >/dev/null
             gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/issues?state=open&labels=stable-squawk&per_page=100" | \
               CANDIDATE="$CANDIDATE" node -e '
                 const fs = require("node:fs");
@@ -240,14 +241,17 @@ jobs:
                 const blocking = [];
                 for (const issue of issues) {
                   const text = `${issue.title || ""}\n${issue.body || ""}`;
-                  const explicit = [...text.matchAll(/^(?:Affected-Commit|Candidate-SHA)\s*:\s*([0-9a-f]{7,40})\b/gimu)].map(m => m[1].toLowerCase());
-                  if (explicit.length === 0) {
+                  const headerMatches = [...text.matchAll(/^(?:Affected-Commit|Candidate-SHA)\s*:(.*)$/gimu)].map(m => m[1].trim());
+                  if (headerMatches.length === 0) {
                     blocking.push({ number: issue.number, title: issue.title, scope: "repo-wide" });
                     continue;
                   }
                   let unresolved = false;
                   let affectsCandidate = false;
-                  for (const tok of explicit) {
+                  for (const val of headerMatches) {
+                    const m = /^([0-9a-f]{7,40})\b/iu.exec(val);
+                    if (!m) { unresolved = true; continue; }
+                    const tok = m[1].toLowerCase();
                     const rv = spawnSync("git", ["rev-parse", "--verify", `${tok}^{commit}`], { encoding: "utf8" });
                     if (rv.error || rv.status !== 0) { unresolved = true; continue; }
                     const full = rv.stdout.trim();

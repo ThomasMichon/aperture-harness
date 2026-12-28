@@ -2960,7 +2960,7 @@ export function readFleetMaintenanceStatus({ syncRoot, machineId = null, nowMs =
           activeSquawks.push({ machineId: m, ...r });
         }
       } else if (uh.overall === 'failing') {
-        // Legacy failing snapshots without an explicit squawk block still squawk as blocking!
+        // Legacy failing snapshots without an explicit squawk block still squawk as unscoped blockers!
         squawkingMachines.push(m);
         blockingSquawkMachines.push(m);
         activeSquawks.push({
@@ -2968,7 +2968,6 @@ export function readFleetMaintenanceStatus({ syncRoot, machineId = null, nowMs =
           severity: 'block',
           code: 'legacy-overall-failing',
           component: 'switchframe',
-          version: uh.managerVersion ?? null,
           detail: 'Legacy machine status reports updateHealth.overall=failing',
         });
       }
@@ -3113,15 +3112,16 @@ export function summarizeSwitchframeStatusForHealth(parsedStatus, { nowMs = Date
   const squawk = h?.squawk && typeof h.squawk === 'object'
     ? (() => {
         const rawReasons = Array.isArray(h.squawk.reasons) ? h.squawk.reasons : [];
-        // Keep blocking reasons ahead of warnings so truncation never drops a blocker!
-        const prioritized = [
-          ...rawReasons.filter(r => r?.severity === 'block'),
-          ...rawReasons.filter(r => r?.severity !== 'block'),
-        ].slice(0, 32);
+        const blockers = rawReasons.filter(r => r?.severity === 'block');
+        const warnings = rawReasons.filter(r => r?.severity !== 'block').slice(0, 32);
+        // Never silently truncate blockers before candidate filtering; if capped above 256, add an unscoped overflow blocker.
+        const keptBlockers = blockers.length > 256
+          ? [...blockers.slice(0, 255), { severity: 'block', code: 'blockers-overflow', component: 'switchframe', detail: `${blockers.length} blocking squawks reported (truncated)` }]
+          : blockers;
         return {
           squawking: Boolean(h.squawk.squawking),
           severity: typeof h.squawk.severity === 'string' ? h.squawk.severity : 'none',
-          reasons: prioritized,
+          reasons: [...keptBlockers, ...warnings],
         };
       })()
     : {
