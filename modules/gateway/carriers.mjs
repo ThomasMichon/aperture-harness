@@ -11,7 +11,64 @@ import { createLengthPrefixedParser, packLengthPrefixed } from './protocol.mjs';
 // - `fallback-ws`: tries ordered list of URLs (e.g., direct internal LAN DNS first, then external tunnel URL)
 // - `stdio-cmd`: runs an external tunnel command (configured by host/companion suite) speaking length-prefixed frames
 
+const HTTP_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/u;
+const UNSAFE_HEADER_VALUE_RE = /[\r\n\0]/u;
+const RESERVED_WS_HEADERS = new Set([
+  'host',
+  'upgrade',
+  'connection',
+  'sec-websocket-key',
+  'sec-websocket-version',
+  'sec-websocket-accept',
+  'sec-websocket-extensions',
+  'content-length',
+  'transfer-encoding',
+]);
+
+export function normalizeUpgradeHeaders(raw, label = 'headers') {
+  if (raw === null || raw === undefined) return {};
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error(`Invalid ${label}: expected a plain object of HTTP header names to string values`);
+  }
+  const out = {};
+  const seenLower = new Map();
+  for (const [key, val] of Object.entries(raw)) {
+    if (typeof key !== 'string' || !key || key.length > 256 || !HTTP_HEADER_NAME_RE.test(key)) {
+      throw new Error(`Invalid ${label} header name`);
+    }
+    const lower = key.toLowerCase();
+    if (RESERVED_WS_HEADERS.has(lower)) {
+      throw new Error(`Invalid ${label}: header "${key}" is reserved for the WebSocket handshake`);
+    }
+    if (typeof val !== 'string' || val.length > 16_384 || UNSAFE_HEADER_VALUE_RE.test(val)) {
+      throw new Error(`Invalid ${label} value for header "${key}"`);
+    }
+    if (seenLower.has(lower)) {
+      delete out[seenLower.get(lower)];
+    }
+    seenLower.set(lower, key);
+    out[key] = val;
+  }
+  return out;
+}
+
+export function mergeUpgradeHeaders(base, override) {
+  const merged = normalizeUpgradeHeaders(base, 'headers');
+  const next = normalizeUpgradeHeaders(override, 'headers');
+  const lowerToKey = new Map(Object.keys(merged).map(k => [k.toLowerCase(), k]));
+  for (const [k, v] of Object.entries(next)) {
+    const lower = k.toLowerCase();
+    if (lowerToKey.has(lower)) {
+      delete merged[lowerToKey.get(lower)];
+    }
+    lowerToKey.set(lower, k);
+    merged[k] = v;
+  }
+  return merged;
+}
+
 export function openWebSocketCarrier(url, { headers = {}, connectTimeoutMs = 10_000 } = {}) {
+  const validatedHeaders = normalizeUpgradeHeaders(headers, 'WebSocket upgrade headers');
   const frameListeners = [];
   const closeListeners = [];
   const errorListeners = [];
@@ -25,7 +82,7 @@ export function openWebSocketCarrier(url, { headers = {}, connectTimeoutMs = 10_
     }, connectTimeoutMs);
     timer.unref();
 
-    ws = new WebSocket(url, { headers });
+    ws = new WebSocket(url, { headers: validatedHeaders });
     ws.binaryType = 'arraybuffer';
 
     ws.addEventListener('open', () => {

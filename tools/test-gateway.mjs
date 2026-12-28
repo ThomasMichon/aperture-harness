@@ -11,10 +11,12 @@ import {
   canonicalJson, createAdminGrantVerifier, createAutheliaVerifier, createJwtVerifier,
   createMultiVerifier, createStaticTokenVerifier, generateAdminKeyPair, signAdminGrant,
 } from '../modules/gateway/auth.mjs';
-import { parseArgs, watchSwitchframeGeneration } from '../modules/gateway/cli.mjs';
+import { mergeUpgradeHeaders, normalizeUpgradeHeaders } from '../modules/gateway/carriers.mjs';
+import { parseArgs, resolveWsHeadersSpecAsync, watchSwitchframeGeneration } from '../modules/gateway/cli.mjs';
 import { createGatewayConnector, defaultConnectorPipe } from '../modules/gateway/connector.mjs';
 import {
   loadGatewayConnectorEntries, openSshTransportWithFallback, resolveConnectorEntryAuthSpec,
+  resolveConnectorEntryWsHeadersSpec,
 } from '../modules/gateway/multi-connect.mjs';
 import {
   createLengthPrefixedParser, encodeControl, encodeData, packLengthPrefixed,
@@ -708,5 +710,206 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
     // Invalid token still fails closed across all verifiers.
     const bad = await multi({ auth: { scheme: 'jwt', token: 'not.a.jwt' } });
     assert.equal(bad.ok, false);
+  });
+
+  test('healthzMode "minimal" omits inventory counts and state summary while "full" preserves them', async () => {
+    const verify = createStaticTokenVerifier({ tok: { principal: 'op@example.org', roles: ['gateway-client'] } });
+    assert.throws(() => createGatewayHub({ verifyAuth: verify, healthzMode: 'invalid' }), /Invalid healthzMode/u);
+
+    const tmpStateDir = mkdtempSync(join(tmpdir(), 'gw-healthz-'));
+    const minHub = createGatewayHub({
+      verifyAuth: verify,
+      healthzMode: 'minimal',
+      statePath: join(tmpStateDir, 'state.json'),
+    });
+    const fullHub = createGatewayHub({ verifyAuth: verify, healthzMode: 'full' });
+    const minAddr = await minHub.listen(0, '127.0.0.1');
+    const fullAddr = await fullHub.listen(0, '127.0.0.1');
+    const conn = createGatewayConnector({
+      machineId: 'healthz-node',
+      endpoints: [`ws://127.0.0.1:${minAddr.port}/gw`],
+      auth: { scheme: 'bearer', token: 'tok' },
+    });
+    try {
+      await conn.start();
+      const minRes = await fetch(`http://127.0.0.1:${minAddr.port}/healthz`);
+      assert.equal(minRes.status, 200);
+      assert.equal(minRes.headers.get('cache-control'), 'no-store');
+      const minBody = await minRes.json();
+      assert.deepEqual(minBody, { ok: true });
+
+      const fullRes = await fetch(`http://127.0.0.1:${fullAddr.port}/healthz`);
+      assert.equal(fullRes.status, 200);
+      const fullBody = await fullRes.json();
+      assert.equal(fullBody.ok, true);
+      assert.equal(typeof fullBody.protocol, 'string');
+      assert.equal(typeof fullBody.connections, 'number');
+      assert.equal(typeof fullBody.providers, 'number');
+    } finally {
+      await conn.close();
+      await minHub.close();
+      await fullHub.close();
+      rmSync(tmpStateDir, { recursive: true, force: true });
+    }
+  });
+
+  test('on-demand WebSocket upgrade headers (getHeaders + wsHeaders file/command) pass edge auth and rotate cleanly', async () => {
+    // Validation rejects reserved handshake headers, bad header names, and CR/LF without leaking values.
+    assert.throws(() => normalizeUpgradeHeaders({ Host: 'evil.example' }), /reserved/u);
+    assert.throws(() => normalizeUpgradeHeaders({ 'Sec-WebSocket-Key': 'abc' }), /reserved/u);
+    assert.throws(() => normalizeUpgradeHeaders({ 'Bad Header': 'val' }), /header name/u);
+    assert.throws(
+      () => normalizeUpgradeHeaders({ 'X-Edge-Secret': 'top-secret-value\r\nX-Injected: 1' }),
+      err => /Invalid headers value for header "X-Edge-Secret"/u.test(err.message) && !err.message.includes('top-secret-value'),
+    );
+    assert.deepEqual(
+      mergeUpgradeHeaders({ 'X-Edge-Id': 'old', 'X-Static': 'keep' }, { 'x-edge-id': 'new' }),
+      { 'X-Static': 'keep', 'x-edge-id': 'new' },
+    );
+
+    // Real HTTP reverse-proxy edge gate in front of Gateway Hub requiring rotating service-token headers.
+    const { createServer: createHttpServer } = await import('node:http');
+    const { connect: createNetConnect } = await import('node:net');
+    const verify = createStaticTokenVerifier({ 'tok-edge': { principal: 'op@example.org', roles: ['gateway-client'] } });
+    const gatedHub = createGatewayHub({ verifyAuth: verify, healthzMode: 'minimal' });
+    const hubAddr = await gatedHub.listen(0, '127.0.0.1');
+
+    let expectedSecret = 'secret-v1';
+    const seenEdgeHeaders = [];
+    const activeProxySockets = new Set();
+    const edgeProxy = createHttpServer((req, res) => { res.writeHead(403); res.end('Edge denied'); });
+    edgeProxy.on('upgrade', (req, clientSocket, head) => {
+      const cid = req.headers['x-edge-client-id'];
+      const csec = req.headers['x-edge-client-secret'];
+      seenEdgeHeaders.push({ cid, csec });
+      if (cid !== 'svc-client-1' || csec !== expectedSecret) {
+        clientSocket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+        clientSocket.destroy();
+        return;
+      }
+      const upstream = createNetConnect(hubAddr.port, '127.0.0.1', () => {
+        activeProxySockets.add(clientSocket);
+        activeProxySockets.add(upstream);
+        const cleanupPair = () => {
+          activeProxySockets.delete(clientSocket);
+          activeProxySockets.delete(upstream);
+        };
+        clientSocket.once('close', cleanupPair);
+        upstream.once('close', cleanupPair);
+        const upgradeReq = [
+          `GET ${req.url} HTTP/1.1`,
+          `Host: 127.0.0.1:${hubAddr.port}`,
+          'Upgrade: websocket',
+          'Connection: Upgrade',
+          `Sec-WebSocket-Version: ${req.headers['sec-websocket-version'] || '13'}`,
+          `Sec-WebSocket-Key: ${req.headers['sec-websocket-key'] || ''}`,
+          '\r\n',
+        ].join('\r\n');
+        upstream.write(upgradeReq);
+        if (head?.length) upstream.write(head);
+        clientSocket.pipe(upstream);
+        upstream.pipe(clientSocket);
+      });
+      upstream.on('error', () => clientSocket.destroy());
+      clientSocket.on('error', () => upstream.destroy());
+    });
+    await new Promise(r => edgeProxy.listen(0, '127.0.0.1', r));
+    const proxyPort = edgeProxy.address().port;
+
+    let currentSecret = 'secret-v1';
+    const gatedConn = createGatewayConnector({
+      machineId: 'edge-node-1',
+      endpoints: [`ws://127.0.0.1:${proxyPort}/gw`],
+      getHeaders: async () => ({ 'X-Edge-Client-Id': 'svc-client-1', 'X-Edge-Client-Secret': currentSecret }),
+      auth: { scheme: 'bearer', token: 'tok-edge' },
+      minReconnectMs: 25,
+      maxReconnectMs: 100,
+    });
+    const noHeaderConn = createGatewayConnector({
+      machineId: 'edge-node-2',
+      endpoints: [`ws://127.0.0.1:${proxyPort}/gw`],
+      auth: { scheme: 'bearer', token: 'tok-edge' },
+    });
+
+    const tmpDir = mkdtempSync(join(tmpdir(), 'gw-wsheaders-'));
+    try {
+      // Missing edge headers fails closed at the edge gate.
+      await assert.rejects(() => noHeaderConn.start(), /All Gateway endpoints unreachable/u);
+
+      // With on-demand getHeaders, connector succeeds and authenticates cleanly.
+      await gatedConn.start();
+      assert.equal(gatedConn.connected, true);
+      assert.deepEqual(seenEdgeHeaders.at(-1), { cid: 'svc-client-1', csec: 'secret-v1' });
+
+      // Test wsHeaders loader + headersFile + command + reload spec resolution.
+      const headersFile = join(tmpDir, 'edge-headers.json');
+      writeFileSync(headersFile, JSON.stringify({ 'X-Edge-Client-Id': 'file-id', 'X-Edge-Client-Secret': 'file-sec' }));
+      const dropInDir = join(tmpDir, 'gateway-connectors.d');
+      mkdirSync(dropInDir, { recursive: true });
+      const fileEntryPath = join(dropInDir, 'alpha.json');
+      writeFileSync(fileEntryPath, JSON.stringify({
+        schemaVersion: 1,
+        machineId: 'node-alpha',
+        namespace: 'alpha',
+        endpoints: [`ws://127.0.0.1:${proxyPort}/gw`],
+        wsHeaders: { headersFile, headers: { 'X-Static': 'one' } },
+        auth: { scheme: 'bearer', token: 'tok-edge' },
+      }));
+      const cmdEntryPath = join(dropInDir, 'beta.json');
+      writeFileSync(cmdEntryPath, JSON.stringify({
+        schemaVersion: 1,
+        machineId: 'node-beta',
+        namespace: 'beta',
+        endpoints: [`ws://127.0.0.1:${proxyPort}/gw`],
+        wsHeaders: {
+          command: process.execPath,
+          args: ['-e', 'process.stdout.write(JSON.stringify({"X-Edge-Client-Id":"cmd-id","X-Edge-Client-Secret":"cmd-sec"}))'],
+        },
+        auth: { scheme: 'bearer', token: 'tok-edge' },
+      }));
+      const loaded = loadGatewayConnectorEntries({ connectorsDir: dropInDir });
+      assert.equal(loaded.entries.length, 2);
+      assert.ok(loaded.watchPaths.includes(headersFile));
+
+      const alphaEntry = loaded.entries.find(e => e.namespace === 'alpha');
+      const betaEntry = loaded.entries.find(e => e.namespace === 'beta');
+      assert.deepEqual(
+        await resolveWsHeadersSpecAsync(resolveConnectorEntryWsHeadersSpec(alphaEntry)),
+        { 'X-Static': 'one', 'X-Edge-Client-Id': 'file-id', 'X-Edge-Client-Secret': 'file-sec' },
+      );
+
+      const trackedChildren = new Set();
+      assert.deepEqual(
+        await resolveWsHeadersSpecAsync(resolveConnectorEntryWsHeadersSpec(betaEntry), trackedChildren),
+        { 'X-Edge-Client-Id': 'cmd-id', 'X-Edge-Client-Secret': 'cmd-sec' },
+      );
+      assert.equal(trackedChildren.size, 0);
+
+      // Reject both headersFile and command simultaneously.
+      await assert.rejects(
+        () => resolveWsHeadersSpecAsync({ headersFile, command: process.execPath }),
+        /cannot specify both headersFile and command/u,
+      );
+
+      // Rotate expected secret on edge, drop the active tunnel, and confirm the SAME connector
+      // re-invokes getHeaders() on automatic reconnect and re-establishes with v2!
+      expectedSecret = 'secret-v2';
+      currentSecret = 'secret-v2';
+      for (const s of [...activeProxySockets]) s.destroy();
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline) {
+        if (gatedConn.connected && seenEdgeHeaders.at(-1)?.csec === 'secret-v2') break;
+        await sleep(30);
+      }
+      assert.equal(gatedConn.connected, true);
+      assert.deepEqual(seenEdgeHeaders.at(-1), { cid: 'svc-client-1', csec: 'secret-v2' });
+    } finally {
+      await noHeaderConn.close();
+      await gatedConn.close();
+      for (const s of [...activeProxySockets]) s.destroy();
+      edgeProxy.close();
+      await gatedHub.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });
