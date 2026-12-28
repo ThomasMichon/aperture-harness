@@ -2919,6 +2919,9 @@ export function readFleetMaintenanceStatus({ syncRoot, machineId = null, nowMs =
   const degradedMachines = [];
   const failingMachines = [];
   const staleMachines = [];
+  const squawkingMachines = [];
+  const blockingSquawkMachines = [];
+  const activeSquawks = [];
   const trackCounts = {};
   let reportingMachines = 0;
 
@@ -2950,6 +2953,24 @@ export function readFleetMaintenanceStatus({ syncRoot, machineId = null, nowMs =
       if (effectiveStale) staleMachines.push(m);
       const track = typeof uh.managerTrack === 'string' && uh.managerTrack ? uh.managerTrack : 'unknown';
       trackCounts[track] = (trackCounts[track] || 0) + 1;
+      if (uh.squawk?.squawking && Array.isArray(uh.squawk.reasons) && uh.squawk.reasons.length > 0) {
+        squawkingMachines.push(m);
+        if (uh.squawk.severity === 'block') blockingSquawkMachines.push(m);
+        for (const r of uh.squawk.reasons) {
+          activeSquawks.push({ machineId: m, ...r });
+        }
+      } else if (uh.overall === 'failing') {
+        // Legacy failing snapshots without an explicit squawk block still squawk as unscoped blockers!
+        squawkingMachines.push(m);
+        blockingSquawkMachines.push(m);
+        activeSquawks.push({
+          machineId: m,
+          severity: 'block',
+          code: 'legacy-overall-failing',
+          component: 'switchframe',
+          detail: 'Legacy machine status reports updateHealth.overall=failing',
+        });
+      }
     }
     machines[m] = {
       status: st,
@@ -2971,7 +2992,57 @@ export function readFleetMaintenanceStatus({ syncRoot, machineId = null, nowMs =
       staleMachines,
       trackCounts,
     },
+    squawkSummary: {
+      squawkingMachines,
+      blockingMachines: blockingSquawkMachines,
+      activeCount: activeSquawks.length,
+      activeSquawks,
+    },
     machines,
+  };
+}
+
+export function evaluateFleetPromotionGate({ syncRoot, candidateCommit = null, nowMs = Date.now() } = {}) {
+  const fleet = readFleetMaintenanceStatus({ syncRoot, nowMs });
+  const candLower = typeof candidateCommit === 'string' && candidateCommit.trim() ? candidateCommit.trim().toLowerCase() : null;
+  if (!fleet.syncRootPresent) {
+    return {
+      schemaVersion: MAINTENANCE_SCHEMA_VERSION,
+      ok: false,
+      candidateCommit: candLower,
+      blockingCount: 1,
+      warningCount: 0,
+      blocking: [{ severity: 'block', code: 'sync-root-missing', detail: `Fleet sync root is missing or unavailable: ${syncRoot || '(unset)'}` }],
+      warnings: [],
+      updateHealthSummary: null,
+    };
+  }
+  const blocking = [];
+  const warnings = [];
+  for (const sq of fleet.squawkSummary?.activeSquawks || []) {
+    const sqCommit = typeof sq.commit === 'string' ? sq.commit.toLowerCase() : null;
+    const sqVersion = typeof sq.version === 'string' ? sq.version.toLowerCase() : null;
+    const sqBlocked = typeof sq.blockedVersion === 'string' ? sq.blockedVersion.toLowerCase() : null;
+    const hasScope = Boolean(sqCommit || sqVersion || sqBlocked);
+    const shortCand = candLower ? candLower.slice(0, 12) : null;
+    const matchesCandidate = !candLower
+      || !hasScope
+      || (sqCommit && (candLower.startsWith(sqCommit) || sqCommit.startsWith(candLower)))
+      || (sqVersion && shortCand && sqVersion.includes(shortCand))
+      || (sqBlocked && shortCand && sqBlocked.includes(shortCand));
+    if (!matchesCandidate) continue;
+    if (sq.severity === 'block') blocking.push(sq);
+    else warnings.push(sq);
+  }
+  return {
+    schemaVersion: MAINTENANCE_SCHEMA_VERSION,
+    ok: blocking.length === 0,
+    candidateCommit: candLower,
+    blockingCount: blocking.length,
+    warningCount: warnings.length,
+    blocking,
+    warnings,
+    updateHealthSummary: fleet.updateHealthSummary || null,
   };
 }
 
@@ -3038,6 +3109,27 @@ export function summarizeSwitchframeStatusForHealth(parsedStatus, { nowMs = Date
     else overall = 'healthy';
   }
 
+  const squawk = h?.squawk && typeof h.squawk === 'object'
+    ? (() => {
+        const rawReasons = Array.isArray(h.squawk.reasons) ? h.squawk.reasons : [];
+        const blockers = rawReasons.filter(r => r?.severity === 'block');
+        const warnings = rawReasons.filter(r => r?.severity !== 'block').slice(0, 32);
+        // Never silently truncate blockers before candidate filtering; if capped above 256, add an unscoped overflow blocker.
+        const keptBlockers = blockers.length > 256
+          ? [...blockers.slice(0, 255), { severity: 'block', code: 'blockers-overflow', component: 'switchframe', detail: `${blockers.length} blocking squawks reported (truncated)` }]
+          : blockers;
+        return {
+          squawking: Boolean(h.squawk.squawking),
+          severity: typeof h.squawk.severity === 'string' ? h.squawk.severity : 'none',
+          reasons: [...keptBlockers, ...warnings],
+        };
+      })()
+    : {
+        squawking: overall === 'failing',
+        severity: overall === 'failing' ? 'block' : 'none',
+        reasons: overall === 'failing' ? [{ severity: 'block', code: 'overall-failing', component: 'switchframe', detail: 'Switchframe overall health is failing' }] : [],
+      };
+
   return {
     schemaVersion: 1,
     overall,
@@ -3049,6 +3141,7 @@ export function summarizeSwitchframeStatusForHealth(parsedStatus, { nowMs = Date
     reconcileAgeMinutes: ageMinutes,
     staleAfterMinutes,
     lastSuccessAt,
+    squawk,
     suites,
   };
 }
