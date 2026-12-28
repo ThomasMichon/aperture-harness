@@ -39,7 +39,9 @@ function openGatewayPipeStreamDirect(pipePath, { service, role = null, machineId
       catch (err) { sock.destroy(); finish(false, err); return; }
       if (!resp.ok) {
         sock.destroy();
-        finish(false, new Error(resp.message || resp.error || resp.code || 'Gateway stream refused'));
+        const refuseErr = new Error(resp.message || resp.error || resp.code || 'Gateway stream refused');
+        refuseErr.gatewayStreamRefused = true;
+        finish(false, refuseErr);
         return;
       }
       finish(true, { socket: sock, initialData: rest.length ? rest : null });
@@ -210,8 +212,10 @@ export async function requestVaultOverGatewayPipe(req, {
   gatewayService = 'vault',
   timeoutMs = DEFAULT_CLIENT_TIMEOUT_MS,
 } = {}) {
-  let targetPipe = typeof gatewayPipePath === 'string' && gatewayPipePath.trim() ? gatewayPipePath.trim() : null;
-  if (!targetPipe) {
+  const candidatePipes = [];
+  if (typeof gatewayPipePath === 'string' && gatewayPipePath.trim()) {
+    candidatePipes.push(gatewayPipePath.trim());
+  } else {
     let ns = null;
     if (gatewayNamespace) {
       ns = String(gatewayNamespace).trim();
@@ -230,38 +234,44 @@ export async function requestVaultOverGatewayPipe(req, {
       if (typeof info?.pipePath === 'string' && info.pipePath.trim()) return info.pipePath.trim();
       return null;
     };
-    const ptrPath = rt ? join(rt, ns ? `active-connector-${ns}.json` : 'active-connector.json') : null;
-    if (rt && existsSync(rt)) {
-      const genRe = ns
-        ? new RegExp(`^active-connector-${ns.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}-g([0-9]+)\\.json$`, 'iu')
-        : /^active-connector-g([0-9]+)\.json$/iu;
-      let bestGen = -1;
+    const genCandidates = [];
+    const genRoot = rt ? join(rt, 'active-connectors') : null;
+    if (genRoot && existsSync(genRoot)) {
       try {
-        for (const file of readdirSync(rt)) {
-          const m = genRe.exec(file);
-          if (!m) continue;
+        for (const entry of readdirSync(genRoot, { withFileTypes: true })) {
+          if (!entry.isDirectory()) continue;
+          const gm = /^g([0-9]+)$/u.exec(entry.name);
+          if (!gm) continue;
+          const dirGen = Number(gm[1]);
+          const fPath = join(genRoot, entry.name, ns ? `${ns}.json` : '_default.json');
+          if (!existsSync(fPath)) continue;
           try {
-            const info = readVersionedState(join(rt, file), { label: file });
+            const info = readVersionedState(fPath, { label: fPath });
             if (ns && info?.namespace !== ns) continue;
+            if (!ns && info?.namespace) continue;
             const pipe = resolvePtrPipe(info);
-            const gen = Number(info?.generation ?? m[1]);
-            if (pipe && Number.isSafeInteger(gen) && gen > bestGen) {
-              bestGen = gen;
-              targetPipe = pipe;
-            }
+            const gen = Number(info?.generation ?? dirGen);
+            if (pipe && Number.isSafeInteger(gen)) genCandidates.push({ pipe, gen });
           } catch {}
         }
       } catch {}
     }
-    if (!targetPipe && ptrPath && existsSync(ptrPath)) {
+    genCandidates.sort((a, b) => b.gen - a.gen);
+    for (const c of genCandidates) {
+      if (!candidatePipes.includes(c.pipe)) candidatePipes.push(c.pipe);
+    }
+
+    const ptrPath = rt ? join(rt, ns ? `active-connector-${ns}.json` : 'active-connector.json') : null;
+    if (ptrPath && existsSync(ptrPath)) {
       try {
         const info = readVersionedState(ptrPath, { label: ptrPath });
-        if (!ns || info?.namespace === ns) {
-          targetPipe = resolvePtrPipe(info);
+        if ((ns && info?.namespace === ns) || (!ns && !info?.namespace)) {
+          const pipe = resolvePtrPipe(info);
+          if (pipe && !candidatePipes.includes(pipe)) candidatePipes.push(pipe);
         }
-      } catch { /* Handled below as missing discovery pointer. */ }
+      } catch { /* Handled below if no candidates remain. */ }
     }
-    if (!targetPipe) {
+    if (candidatePipes.length === 0) {
       return vaultRefusal(
         'provider_unavailable',
         `No active Gateway connector discovery pointer found for namespace "${ns || 'default'}" (checked ${ptrPath || 'runtime dir'})`,
@@ -273,16 +283,26 @@ export async function requestVaultOverGatewayPipe(req, {
     }
   }
 
-  let opened;
-  try {
-    opened = await openGatewayPipeStreamDirect(targetPipe, {
-      service: gatewayService,
-      role: gatewayRole,
-      machineId: gatewayMachine || null,
-      timeoutMs,
-    });
-  } catch (err) {
-    return vaultRefusal('provider_unavailable', `Central Gateway Vault relay unreachable (${err.message})`, {
+  // Try same-namespace candidate pipes newest-first, falling back ONLY on local pipe transport
+  // errors (e.g. a crashed newer generation's dead socket), never on Gateway authorization refusals!
+  let opened = null;
+  let lastOpenErr = null;
+  for (const pipe of candidatePipes) {
+    try {
+      opened = await openGatewayPipeStreamDirect(pipe, {
+        service: gatewayService,
+        role: gatewayRole,
+        machineId: gatewayMachine || null,
+        timeoutMs,
+      });
+      break;
+    } catch (err) {
+      lastOpenErr = err;
+      if (err?.gatewayStreamRefused) break;
+    }
+  }
+  if (!opened) {
+    return vaultRefusal('provider_unavailable', `Central Gateway Vault relay unreachable (${lastOpenErr?.message || 'open failed'})`, {
       hint: 'Verify the Gateway Connector and central Vault relay provider are connected',
       retryable: true,
     });

@@ -397,40 +397,69 @@ function extractPipeFromPointer(info, runtimeDir) {
   return null;
 }
 
-function readBestGenerationPointer(runtimeDir, ns, isAliveFn) {
-  if (!runtimeDir || !existsSync(runtimeDir)) return null;
-  const genRe = ns
-    ? new RegExp(`^active-connector-${ns.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}-g([0-9]+)\\.json$`, 'iu')
-    : /^active-connector-g([0-9]+)\.json$/iu;
-  let best = null;
+function readGenerationPointerEntries(runtimeDir, isAliveFn) {
+  const results = [];
+  if (!runtimeDir) return results;
+  const genRoot = join(runtimeDir, 'active-connectors');
+  if (!existsSync(genRoot)) return results;
   try {
-    for (const file of readdirSync(runtimeDir)) {
-      const m = genRe.exec(file);
-      if (!m) continue;
-      try {
-        const info = readJsonFile(join(runtimeDir, file));
-        if (ns && info?.namespace !== ns) continue;
-        const pipe = extractPipeFromPointer(info, runtimeDir);
-        const gen = Number(info?.generation ?? m[1]);
-        if (!pipe || !Number.isSafeInteger(gen)) continue;
-        const alive = isAliveFn(info?.pid);
-        if (!best
-          || (alive && !best.alive)
-          || (alive === best.alive && gen > best.gen)) {
-          best = { pipePath: pipe, gen, alive, info };
-        }
-      } catch {}
+    for (const genDir of readdirSync(genRoot, { withFileTypes: true })) {
+      if (!genDir.isDirectory()) continue;
+      const gm = /^g([0-9]+)$/u.exec(genDir.name);
+      if (!gm) continue;
+      const dirGen = Number(gm[1]);
+      const fullGenDir = join(genRoot, genDir.name);
+      for (const f of readdirSync(fullGenDir, { withFileTypes: true })) {
+        if (!f.isFile() || !f.name.endsWith('.json')) continue;
+        try {
+          const info = readJsonFile(join(fullGenDir, f.name));
+          const pipe = extractPipeFromPointer(info, runtimeDir);
+          const gen = Number(info?.generation ?? dirGen);
+          if (!pipe || !Number.isSafeInteger(gen)) continue;
+          const isDefault = f.name === '_default.json';
+          const ns = isDefault ? null : (typeof info?.namespace === 'string' && info.namespace ? info.namespace : f.name.slice(0, -5));
+          if (isDefault && info?.namespace) continue;
+          results.push({
+            namespace: ns,
+            isDefault,
+            pipePath: pipe,
+            gen,
+            alive: isAliveFn(info?.pid),
+            info,
+          });
+        } catch {}
+      }
     }
   } catch {}
+  return results;
+}
+
+function readBestGenerationPointer(runtimeDir, ns, isAliveFn) {
+  const entries = readGenerationPointerEntries(runtimeDir, isAliveFn).filter(e => (ns ? e.namespace === ns : e.isDefault));
+  let best = null;
+  for (const e of entries) {
+    if (!best || (e.alive && !best.alive) || (e.alive === best.alive && e.gen > best.gen)) {
+      best = e;
+    }
+  }
   return best;
+}
+
+function isLegacyPointerSupersededByGenDir(runtimeDir, info, ns) {
+  if (!runtimeDir || !info || !Number.isSafeInteger(Number(info.generation))) return false;
+  const genDir = join(runtimeDir, 'active-connectors', `g${Number(info.generation)}`);
+  if (!existsSync(genDir)) return false;
+  const expected = join(genDir, ns ? `${ns}.json` : '_default.json');
+  return !existsSync(expected);
 }
 
 export function resolveClientPipe(flags, runtimeDir, { isAliveFn = isPidAlive } = {}) {
   if (flags.pipe) return flags.pipe;
   const ns = flags.namespace ? assertValidNamespace(flags.namespace) : null;
   if (runtimeDir) {
-    // Prefer generation-specific pointer records (`active-connector[-<ns>]-g<gen>.json`) so
-    // retiring generations can prune their own records atomically without touching a successor's.
+    // Prefer disjoint generation-scoped pointer records (`active-connectors/g<gen>/<ns>.json` or `_default.json`)
+    // so namespace names like `g1` or `home-g1` never collide with generation files and retiring generations
+    // never touch a successor's pointer.
     const bestGen = readBestGenerationPointer(runtimeDir, ns, isAliveFn);
     if (bestGen?.pipePath) return bestGen.pipePath;
 
@@ -445,23 +474,36 @@ export function resolveClientPipe(flags, runtimeDir, { isAliveFn = isPidAlive } 
         if (ns && info.namespace !== ns) {
           throw new Error(`Namespace mismatch in ${activePtr}`);
         }
-        const pipe = extractPipeFromPointer(info, runtimeDir);
-        if (pipe) return pipe;
+        if (!ns && info.namespace) {
+          throw new Error(`Unexpected namespace in default pointer ${activePtr}`);
+        }
+        if (!isLegacyPointerSupersededByGenDir(runtimeDir, info, ns)) {
+          const pipe = extractPipeFromPointer(info, runtimeDir);
+          if (pipe) return pipe;
+        }
       } catch { /* Fall through to deterministic namespaced pipe name. */ }
     }
     // When --namespace is omitted and no un-namespaced default connector exists, auto-discover
     // a single live namespaced connector pipe (failing closed if multiple namespaces are live).
     if (!ns && existsSync(runtimeDir)) {
       const liveByNs = new Map();
+      for (const e of readGenerationPointerEntries(runtimeDir, isAliveFn)) {
+        if (!e.namespace || !e.alive) continue;
+        const prev = liveByNs.get(e.namespace);
+        if (!prev || e.gen >= prev.gen) {
+          liveByNs.set(e.namespace, { namespace: e.namespace, pipePath: e.pipePath, gen: e.gen });
+        }
+      }
       try {
         for (const file of readdirSync(runtimeDir)) {
-          const m = /^active-connector-([a-z0-9._-]+?)(?:-g([0-9]+))?\.json$/iu.exec(file);
+          const m = /^active-connector-([a-z0-9._-]+)\.json$/iu.exec(file);
           if (!m) continue;
           try {
             const info = readJsonFile(join(runtimeDir, file));
-            const pipe = extractPipeFromPointer(info, runtimeDir);
             const foundNs = info?.namespace || m[1];
-            const gen = Number(info?.generation ?? m[2] ?? 0);
+            if (isLegacyPointerSupersededByGenDir(runtimeDir, info, foundNs)) continue;
+            const pipe = extractPipeFromPointer(info, runtimeDir);
+            const gen = Number(info?.generation ?? 0);
             if (info && pipe && isAliveFn(info.pid)) {
               const prev = liveByNs.get(foundNs);
               if (!prev || gen >= prev.gen) {
@@ -704,11 +746,29 @@ export async function main(argv) {
     process.on('SIGTERM', () => shutdown('sigterm'));
     process.on('SIGINT', () => shutdown('sigint'));
 
-    const loadCurrentEntries = () => loadGatewayConnectorEntries({
-      cfgPath,
-      connectorsDir: connectorsDirFlag,
-      defaultNamespace: typeof flags.namespace === 'string' ? flags.namespace : null,
-    });
+    const loadCurrentEntries = () => {
+      const loaded = loadGatewayConnectorEntries({
+        cfgPath,
+        connectorsDir: connectorsDirFlag,
+        defaultNamespace: typeof flags.namespace === 'string' ? flags.namespace : null,
+      });
+      // Reject duplicate effective pipePaths before starting any connector so one namespace
+      // can never unlink or hijack another namespace's socket on POSIX.
+      const seenPipes = new Map();
+      for (const entry of loaded.entries) {
+        const ns = entry.namespace || null;
+        const pipeScope = ns ? `${ns}:${entry.machineId}` : entry.machineId;
+        const effectivePipe = entry.pipePath || defaultConnectorPipe(pipeScope, runtimeDir, generation);
+        const normPipe = process.platform === 'win32' ? effectivePipe.toLowerCase() : resolve(effectivePipe);
+        if (seenPipes.has(normPipe)) {
+          throw new Error(
+            `Duplicate Gateway connector pipePath "${effectivePipe}" shared by namespaces "${seenPipes.get(normPipe)}" and "${ns || 'default'}"`,
+          );
+        }
+        seenPipes.set(normPipe, ns || 'default');
+      }
+      return loaded;
+    };
 
     const waitForEntries = async () => {
       try { return loadCurrentEntries(); }
@@ -921,9 +981,9 @@ export async function main(argv) {
             return;
           }
           if (runtimeDir && isStillSelectedGeneration()) {
-            const genPtrFile = ns
-              ? join(runtimeDir, `active-connector-${ns}-g${generation}.json`)
-              : join(runtimeDir, `active-connector-g${generation}.json`);
+            const genPtrDir = join(runtimeDir, 'active-connectors', `g${generation}`);
+            mkdirSync(genPtrDir, { recursive: true, mode: 0o700 });
+            const genPtrFile = join(genPtrDir, ns ? `${ns}.json` : '_default.json');
             const legacyPtrFile = ns
               ? join(runtimeDir, `active-connector-${ns}.json`)
               : join(runtimeDir, 'active-connector.json');
@@ -996,14 +1056,23 @@ export async function main(argv) {
     const results = {};
     if (rtDir && existsSync(rtDir)) {
       const bestByNs = new Map();
+      for (const e of readGenerationPointerEntries(rtDir, isPidAlive)) {
+        const key = e.namespace || 'default';
+        const prev = bestByNs.get(key);
+        if (!prev || (e.alive && !prev.alive) || (e.alive === prev.alive && e.gen >= prev.gen)) {
+          bestByNs.set(key, { pipePath: e.pipePath, gen: e.gen, alive: e.alive });
+        }
+      }
       for (const file of readdirSync(rtDir).sort()) {
-        const m = /^active-connector(?:-([a-z0-9._-]+?))?(?:-g([0-9]+))?\.json$/iu.exec(file);
+        const m = /^active-connector(?:-([a-z0-9._-]+))?\.json$/iu.exec(file);
         if (!m) continue;
         try {
           const info = readJsonFile(join(rtDir, file));
           const key = info.namespace || m[1] || 'default';
+          const nsKey = info.namespace || m[1] || null;
+          if (isLegacyPointerSupersededByGenDir(rtDir, info, nsKey)) continue;
           const pipePath = extractPipeFromPointer(info, rtDir);
-          const gen = Number(info?.generation ?? m[2] ?? 0);
+          const gen = Number(info?.generation ?? 0);
           if (!pipePath) continue;
           const alive = isPidAlive(info?.pid);
           const prev = bestByNs.get(key);

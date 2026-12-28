@@ -250,12 +250,11 @@ export function loadGatewayConnectorEntries({
     );
   }
 
-  // Require explicit namespaces only for multi-entry containers or multiple active entries;
-  // valid drop-ins already derive their namespace from filename, and a single legacy config
-  // without a namespace stays valid even if an unrelated drop-in is disabled or malformed.
-  const requireNamespace = rawEntries.length > 1 || isMainMulti;
+  // Only enforce explicit namespaces on multi-entry containers or when >1 valid source survives quarantine.
   const entries = [];
   const seenNamespaces = new Map();
+  const validDropInCount = rawEntries.filter(item => item.sourcePath !== absCfgPath).length;
+  const requireNamespace = isMainMulti || (hasInlineSingle && validDropInCount > 0) || validDropInCount > 1;
 
   for (const item of rawEntries) {
     let normalized;
@@ -263,7 +262,7 @@ export function loadGatewayConnectorEntries({
       normalized = validateSingleConnectorEntry(item.raw, {
         sourcePath: item.sourcePath,
         forcedNamespace: item.forcedNamespace,
-        requireNamespace,
+        requireNamespace: item.sourcePath === absCfgPath ? (isMainMulti || validDropInCount > 0) : true,
       });
     } catch (err) {
       errors.push({ sourcePath: item.sourcePath, error: err.message });
@@ -287,7 +286,7 @@ export function loadGatewayConnectorEntries({
   return {
     entries,
     errors,
-    multiNamespace: entries.length > 1 || isMainMulti || dropInFiles.length > 0,
+    multiNamespace: entries.length > 1 || isMainMulti || requireNamespace,
     connectorsDir: resolvedDropInDir,
     watchPaths: [...new Set(watchPaths.map(p => resolve(p)))],
     watchDirs: [...new Set(watchDirs.map(d => resolve(d)))],
