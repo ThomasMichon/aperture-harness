@@ -1,0 +1,37 @@
+# Phase 8 — Declarative Blueprint, Multi-Forge PRs, Reusable Compute & Ephemeral Sessions
+
+Part of the [Aperture Harness Roadmap](../../ROADMAP.md).
+
+**Owning visions:** [Gantry](../../visions/gantry.md) · [AHP Hosts & Venues](../../visions/ahp-hosts-and-venues.md) · [Ownership & Topology](../../visions/ownership-and-topology.md) · [Forges, Repos & PRs](../../visions/forges-repos-and-pull-requests.md)
+
+## Current Status
+
+- **Shipped:** Dynamic multi-repo Worktree Venue Allocator (`venues.provision`), zero-inference prefixed tool projection, `sessions.stop`/`resume`/`close`, and Web Workbench Topology / live chat views.
+- **Next:** Separate the Knowledge Repo Blueprint from Gateway allocations, realize multi-forge PRs-as-conversations, add tiered compute provisioning & reuse pools, and move durable custody to Threads so idle sessions retire aggressively.
+
+---
+
+## Deliverable Slices
+
+### 8.1 — Declarative Knowledge Blueprint & One-Call Commissioning
+- Define the versioned Blueprint schema inside the operator's Knowledge Repo (master machine inventory, approved Venue Sources/repos with explicit roles and worktree/container policies, OCI image templates, cloud compute profiles, charters, and Routine registrations) reconciled into Gateway without writing dynamic allocations back to Git.
+- Implement single-call commissioning (`venue_commission` / `venues.provision` via `gateway mcp`) for declared spaces (returning resumable operations while compute converges) and an explicit operator-approved scope-expansion flow for undeclared repositories (normalizing `repoKey`, Vault `accountBinding`, and role).
+
+### 8.2 — Multi-Forge Repository Normalization & PRs-as-Conversations
+- Realize canonical `repoKey` normalization across GitHub, Azure DevOps, and Gitea/Forgejo with per-operation Vault `accountBinding` (zero ambient account switching) and Working Set short-lists (`pinned`, `recencyScore`, named Projects).
+- Implement centralized `prs.*` Gateway operations (`open`, `update`, `list`, `get`, `threads`, `reply`, `resolve`, `review`, cursor-based coalesced `wait`, and policy-gated `merge`) with PR custody bound durably to the owning **Thread** and rendered in the Workbench PRs-as-Conversations drawer.
+
+### 8.3 — Tiered Compute Provisioning & Managed Container/Codespace Reuse Pools
+- Implement Tier A (1-call worktrees & declared OCI containers), Tier B (quota/permission-gated cloud Linux dev-environment drivers), and Tier C (guided programmatic wrappers for interactive cloud VMs recording creation intent, budget, expiry, and provider correlation in Gateway **before** calling billable providers, with crash reconciliation and billing-exception surfacing).
+- Add two explicit reuse modes for containers and Codespaces within compatible trust scopes: **Exclusive Commandeer** (stopping prior processes and fencing handles between leases; fresh compute required across incompatible trust/credential scopes) and **Shared Compute / Sub-Venue** (isolated scratch/config, assigned endpoints, attributable process lifetimes, per-operation Vault binding; blocking in-place exclusive upgrade while siblings are attached, running, or hold unsettled dirty custody).
+
+### 8.4 — Thread-Level Custody, True-Clean Worktree Disposal & Aggressive Session Retirement
+- Migrate durable ownership claims from Sessions to **Threads** (`Thread --owns--> Resource`, `Session --holds--> revocable execution lease`), adding first-class **Thread** nodes and Thread-level Obligation Drawers to the Fleet Topology UI.
+- Implement strict true-clean worktree disposal on detach (stopping Venue writers first; checking staged/untracked/unknown ignored files, in-progress Git ops, stashes, and intended upstream/recovery refs across squash merges) plus out-of-worktree reproducible build/dependency caches under separate quotas.
+- Implement aggressive retirement of non-suspended idle sessions at true quiet boundaries once Venues are deliberately detached—protecting Host `/state` only until Session Logging accounts for the terminal record, preserving resumable `(repoKey, ref)` Venue descriptors on `suspended` sessions, and writing a concise durable Thread handback for fresh-session ramp-in.
+
+---
+
+## Exit & Verification Gates
+
+- Unit and containerized tests verify Blueprint scope-expansion gating, Tier C crash-before-handle reconciliation (zero duplicate creates), shared-compute isolation & exclusive-upgrade blocking on sibling dirty custody, true-clean disposal edge cases (squash merge, unknown ignored files, in-progress rebase), and aggressive retirement without losing final Session Logging turns.

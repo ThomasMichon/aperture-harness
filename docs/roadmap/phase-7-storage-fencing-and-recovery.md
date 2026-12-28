@@ -1,0 +1,38 @@
+# Phase 7 — Four-Tier Gateway Storage, Fencing & Whole-System Backups
+
+Part of the [Aperture Harness Roadmap](../../ROADMAP.md).
+
+**Owning visions:** [Gateway](../../visions/gateway.md) · [Ownership & Topology](../../visions/ownership-and-topology.md)
+
+## Current Status
+
+- **Shipped:** Embedded JSON `gateway-state` authority with `schemaVersion: 1`, `N-1`/`N+1`/`v2` compatibility fixtures, and `rollout.pause` / `rollout.resume`.
+- **Next:** Scale Gateway into the operator's resilient four-tier "thinking machine" store with real-world mutation fencing and Home Assistant OS-style whole-system backups.
+
+---
+
+## Deliverable Slices
+
+### 7.1 — Tier 1 PostgreSQL Control Store & Single-Writer Upgrade Drain
+- Add a Gantry-managed **PostgreSQL** sibling container inside the Gateway pod as the full-mode Tier 1 relational authority (preserving embedded JSON/SQLite for minimal/bootstrap mode with a clean one-way migration command).
+- Implement strict expand-and-contract relational migrations across the `N-1 → N → N+1 → N` rollback window and a bounded single-writer drain during generation `N` → `N+1` cutover so two generations never admit concurrent state writes.
+- Enforce safe-start contract handling: compatible additive unknown fields run without pausing (never granting authority); incompatible breaking `schemaVersion` records boot cleanly with ordinary older-serializer writes blocked until explicit, backed-up, version-aware migration or repair.
+
+### 7.2 — Tier 2 Content-Addressed Object Store & Tier 3 Local Working Wiki
+- Implement Gateway's content-addressed artifact API (`/api/v1/artifacts`, SHA-256 keying, deduplication, TTL garbage collection) backed by durable volume CAS in v1 (with optional rootless S3-compatible container such as **Garage** deferred past v1).
+- Provision Gateway's local-only bare Git **Internal Working Wiki** volume (never synced to GitHub) with atomic commit/diff/`git revert` helpers and read-only indexing by [Aperture Search](../../visions/search.md).
+
+### 7.3 — Resource-Boundary Fencing & External/Forge Write Broker
+- Enforce exclusive Venue write boundaries keyed to the actual underlying resource with full process-tree containment, brief SSH disconnect grace without dual writers, and `awaiting-machine` custody holds when hosts remain unreachable.
+- Build Gateway's **external/forge write broker** holding write credentials outside autonomous worker reach (restricting worker-callable Venue shells to read-only external credentials), validating grant + `authorityIncarnation` + target revision, persisting intent before send, and holding lost-response writes as `outcome-unknown`.
+
+### 7.4 — Consistent Whole-System Archival Backups & Safe-Start Fresh-Host Restore
+- Implement scheduled, encrypted whole-system backup archives packaging a mutually consistent cut of the active Tier 1 backend (`pg_dump` or JSON/SQLite snapshot), packaged & checksum-verified Tier 2 non-regenerable artifact bytes, Tier 3 Working Wiki `git bundle`, retained Session Logging catalog/blobs under deletion policy, and a `schemaVersion` manifest—encrypted via Vault backup key and shipped to configured off-host sinks (sync root / object store / secondary host).
+- Implement `gantry gateway restore <archive>`: boots Gateway immediately interactive and repairable under a fresh `authorityIncarnation`, pauses unattended background autonomy behind a Recovery card, fences prior-incarnation writers, reconciles live host disk + forge PR state before resuming external writes, skips missed Routine ticks by default, and displays explicit RPO.
+
+---
+
+## Exit & Verification Gates
+
+- Real crash-and-rollback tests verify single-writer drain and `N-1 → N → N+1 → N` schema compatibility after writes.
+- Automated fresh-host restore drill in containerized CI restores a populated archive into a brand-new Gateway pod (verifying independent Vault key access, checksummed Tier 2 bytes, safe-start pause of unattended routines, and reconciliation against mock forge/disk deltas).

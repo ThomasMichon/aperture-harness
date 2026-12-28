@@ -1,0 +1,45 @@
+# Phase 9 — Slow Chat Forum, Steering Cards, Global Agenda & Automated Routines
+
+Part of the [Aperture Harness Roadmap](../../ROADMAP.md).
+
+**Owning visions:** [Slow Chat: Forum, Steering Cards, Global Agenda & Routines](../../visions/forum-and-agenda.md) · [Control Plane & UI](../../visions/control-plane-and-ui.md) · [Search](../../visions/search.md)
+
+## Current Status
+
+- **Shipped:** Gateway-served Web Workbench (`/ui/`), live AHP WebSocket chat pane, schema-derived `gateway mcp`, and stateless hybrid BM25 + semantic Search satellite.
+- **Next:** Build the single-operator Slow Chat control plane on top of Phases 6–8, delivering lean autonomous v1 first and deferring optional enhancements cleanly.
+
+---
+
+## Deliverable Slices
+
+### 9.1 — Forum Threads, Execution Contracts, Modes & Steering Cards (v1 Core)
+- Add unified **Thread** records, typed inputs (`reply`, `steer`, `approval`, `external evidence`), versioned execution contracts (`executionRevision`, `artifactRevision`), and Thread execution modes (`Discuss`, `Plan`, `Autopilot`) to Gateway's Tier 1 store and `gateway-control/1` / `gateway mcp`.
+- Implement source-side sanitized **Execution Attachments** stored in Tier 2 Object Store (honoring Session Logging content exclusions) and quiet-until-ready status chips.
+- Implement first-class **Steering Cards** (`forum_emit_steering_card`) supporting both worker-blocking cards (bound to `executionRevision` + `artifactRevision`, suspending the worker via `sessions.stop` and queueing resume through the bounded scheduler) and standalone cards (bound to `proposalRevision` for sweeps, Routine graduation, and Knowledge promotion).
+
+### 9.2 — Deterministic Gateway Scheduler, Global Agenda DAG & Budget Governance
+- Implement Gateway's deterministic Global Agenda DAG scheduler over admitted Thread execution contracts: explicit `dependsOn` edges, parent child-success predicates, Venue exclusivity locks, WIP backpressure caps, eligibility-checked **Preempt**, and soft affinity + trusted-provenance `excludeAuthor` separation of duties.
+- Implement pre-dispatch spend reservations across `(threadLineage, routine, fleet)` (covering routing, retries, and child threads), separate non-LLM caps, provider outage circuit breakers, and quota-pressure load shedding.
+- Ensure external forge issues stay external until explicitly admitted into a Thread.
+
+### 9.3 — Stateless `decision.ask` Router, Sharded Moderators & Knowledge Distillation
+- Deploy the stateless Copilot SDK **`decision.ask` Router** on an AHP Host container (invoked strictly for natural-language ambiguity; zero deterministic state or budget decisions routed through LLM).
+- Deploy sharded/rolling domain **Moderators** as Agenda proposers (with Gateway remaining sole transactional commit and dispatch authority) plus scheduled anti-graveyard sweeps (`Discuss` auto-archive after knowledge check, batched `Plan` Sweep Steering Cards, stalled `Autopilot` surfacing).
+- Wire low-priority idle-capacity **Knowledge Distiller** jobs updating Gateway's Tier 3 Internal Working Wiki (indexed by Aperture Search for recency-weighted contextual ramp-in—strictly rejecting silent auto-memory—and nominating mature rules for deliberate promotion to the external GitHub Knowledge Repo via Steering Card).
+
+### 9.4 — Automated Routines, 4-State Evaluators & Prioritized Slow-Chat Inbox UI
+- Implement Gateway-owned **Automated Routines** (typed state machines, stable logical occurrence IDs, idempotency, fresh AHP session per occurrence, graceful Forum-to-Routine graduation) and deterministic **four-state programmatic evaluators** (`pass`, `fail`, `not-yet`, `cannot-verify`) executing strictly on new evidence.
+- Add **Forum Lenses** (`Operator Inbox`, `Automated / Routines`, `Global Agenda`, `Fleet Topology`) to the Web Workbench with a cheap paginated Inbox projection (measured local p95 latency target at stated fleet load, consistent snapshot reload on cursor gap, zero runtime dependency on Grafana/telemetry) and sequential Steering Card triage.
+
+---
+
+## Deferred Past Autonomous v1 (Explicitly Gated on Proven Need)
+
+- `pgvector` semantic indexing inside Tier 1 (v1 uses Tier 1 FTS + Aperture Search satellite), separate S3 object-store container, always-on WAL PITR / automated HA failover, Effort-lead child-thread proposal delegation, and immutable pre-task context-seed pools (revisited only if benchmarks beat fresh-session + prompt-cache after invalidation overhead).
+
+---
+
+## Exit & Verification Gates
+
+- Unit and containerized tests cover revision invalidation & writer stop on mode downgrade, stale Steering Card rejection, 4-state evaluator non-looping guarantees, lineage budget non-oversubscription under concurrent dispatch, `excludeAuthor` provenance enforcement, and paginated Inbox snapshot reload—all within PR CI (≤ 5 min) and zero-flake SLAs.
