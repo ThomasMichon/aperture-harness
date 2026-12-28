@@ -76,10 +76,11 @@ export function createWs101SubprotocolInjector(selectedProtocol, onChunk) {
  *   and connection validation, and includes an AHP Chat UX panel targeting `/api/v1/hosts/:id/ahp`
  *   ready for off-the-shelf `@microsoft/agent-host-protocol` / `@ahpd/web` components.
  */
-export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', namespace = '', embeddedLaunchToken = '' } = {}) {
+export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', namespace = '', embeddedLaunchToken = '', authMode = 'direct' } = {}) {
   const safeTitle = String(title).replaceAll(/[<>&"]/gu, '');
   const safeNs = /^[A-Za-z0-9._-]{1,64}$/u.test(String(namespace || '')) ? String(namespace) : '';
   const safeEmbeddedToken = /^[A-Fa-f0-9]{32,128}$/u.test(String(embeddedLaunchToken || '')) ? String(embeddedLaunchToken) : '';
+  const safeAuthMode = authMode === 'sso' ? 'sso' : 'direct';
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -440,6 +441,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
   <script type="module">
     const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
     const embeddedToken = ${JSON.stringify(safeEmbeddedToken)};
+    const uiAuthMode = ${JSON.stringify(safeAuthMode)};
     const launchToken = hashParams.get('token') || embeddedToken || '';
     let directBearer = hashParams.get('bearer') || '';
     if (hashParams.get('token') || hashParams.get('bearer')) {
@@ -457,8 +459,12 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       const headers = { 'Content-Type': 'application/json', 'X-Aperture-CSRF': '1' };
       if (launchToken) headers['X-Aperture-Launch-Token'] = launchToken;
       else if (directBearer) headers['Authorization'] = 'Bearer ' + directBearer;
-      const res = await fetch('/api/v1/rpc', { method: 'POST', headers, body: JSON.stringify({ op, params }) });
+      const res = await fetch('/api/v1/rpc', { method: 'POST', credentials: 'same-origin', headers, body: JSON.stringify({ op, params }) });
       if (res.status === 401 && !launchToken && !directBearer) {
+        if (uiAuthMode === 'sso') {
+          window.location.reload();
+          throw new Error('SSO session expired; reloading to re-authenticate');
+        }
         const entered = window.prompt('Enter Gateway Bearer token (kept in memory only):') || '';
         if (entered.trim()) {
           directBearer = entered.trim();

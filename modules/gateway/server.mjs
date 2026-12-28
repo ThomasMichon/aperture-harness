@@ -14,6 +14,7 @@ import {
   GATEWAY_STATE_PROTOCOL, GATEWAY_STATE_SERVICE, createGatewayStateStreamSession, isAdminActor,
 } from './state-service.mjs';
 import { createGatewayStateStore } from './state-store.mjs';
+import { createBrowserAuthHandler } from './browser-auth.mjs';
 import { createWs101SubprotocolInjector, renderObservatoryHtml } from './web-ui.mjs';
 
 // Aperture Gateway Tunnel Hub (container-ready, zero external dependencies).
@@ -26,6 +27,7 @@ const VALID_HEALTHZ_MODES = new Set(['full', 'minimal']);
 
 export function createGatewayHub({
   verifyAuth,
+  browserAuth = null,
   tls = null,
   heartbeatTimeoutMs = 90_000,
   path = '/gw',
@@ -46,6 +48,7 @@ export function createGatewayHub({
   if (!VALID_HEALTHZ_MODES.has(healthzMode)) {
     throw new Error(`Invalid healthzMode "${healthzMode}": expected "full" or "minimal"`);
   }
+  const browserAuthHandler = createBrowserAuthHandler(browserAuth);
 
   const ownsStateStore = !stateStore && Boolean(statePath);
   const activeStateStore = stateStore || (statePath
@@ -878,11 +881,17 @@ export function createGatewayHub({
   }
 
   const observatoryHtml = renderObservatoryHtml();
+  const observatoryHtmlSso = renderObservatoryHtml({ authMode: 'sso' });
 
-  async function authenticateHttpActor(req) {
+  async function authenticateHttpActor(req, { requireCsrf = false, requireSameOrigin = false } = {}) {
     const authHeader = String(req.headers.authorization || '');
     const m = authHeader.match(/^Bearer\s+(.+)$/iu);
-    if (!m) return { ok: false, status: 401, message: 'Missing Authorization: Bearer token' };
+    if (!m) {
+      if (browserAuthHandler) {
+        return browserAuthHandler.authenticateRequest(req, { requireCsrf, requireSameOrigin });
+      }
+      return { ok: false, status: 401, message: 'Missing Authorization: Bearer token' };
+    }
     const token = m[1].trim();
     // Try both JWT (`scheme: 'jwt'` for JWT/Authelia verifiers) and static bearer (`scheme: 'bearer'`)
     // so HTTP/SSE/WS endpoints support every verifier configuration identically to Gateway streams!
@@ -954,21 +963,49 @@ export function createGatewayHub({
         }));
         return;
       }
+      if (browserAuthHandler?.hasOidc && reqPath === '/auth/login' && req.method === 'GET') {
+        await browserAuthHandler.handleOidcLogin(req, res);
+        return;
+      }
+      if (browserAuthHandler?.hasOidc && reqPath === '/auth/callback' && req.method === 'GET') {
+        await browserAuthHandler.handleOidcCallback(req, res);
+        return;
+      }
+      if (browserAuthHandler?.hasOidc && reqPath === '/auth/logout' && req.method === 'POST') {
+        browserAuthHandler.handleOidcLogout(req, res);
+        return;
+      }
       if (controlPlane && req.method === 'GET' && (reqPath === '/ui' || reqPath === '/ui/')) {
+        if (browserAuthHandler && browserAuthHandler.requireAuthForUi) {
+          const authRes = await authenticateHttpActor(req, { requireCsrf: false, requireSameOrigin: false });
+          if (!authRes.ok) {
+            if (browserAuthHandler.hasOidc) {
+              res.writeHead(302, {
+                Location: `/auth/login?next=${encodeURIComponent(reqPath)}`,
+                'Cache-Control': 'no-store',
+              });
+              res.end();
+              return;
+            }
+            res.writeHead(authRes.status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+            res.end(JSON.stringify({ ok: false, code: 'unauthorized', message: authRes.message }));
+            return;
+          }
+        }
         res.writeHead(200, {
           'Content-Type': 'text/html; charset=utf-8',
           'Cache-Control': 'no-store',
           'X-Frame-Options': 'DENY',
           'Content-Security-Policy': "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self' ws: wss:;",
         });
-        res.end(observatoryHtml);
+        res.end(browserAuthHandler ? observatoryHtmlSso : observatoryHtml);
         return;
       }
       if (controlPlane && reqPath === '/api/v1/observatory' && req.method === 'GET') {
         const authRes = await authenticateHttpActor(req);
         if (!authRes.ok) {
-          res.writeHead(authRes.status, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ ok: false, code: 'unauthorized', message: authRes.message }));
+          res.writeHead(authRes.status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: authRes.status === 403 ? 'forbidden' : 'unauthorized', message: authRes.message }));
           return;
         }
         const reply = await controlPlane.dispatch({ op: 'observatory.snapshot', params: {} }, authRes.actor);
@@ -977,10 +1014,10 @@ export function createGatewayHub({
         return;
       }
       if (controlPlane && reqPath === '/api/v1/rpc' && req.method === 'POST') {
-        const authRes = await authenticateHttpActor(req);
+        const authRes = await authenticateHttpActor(req, { requireCsrf: true, requireSameOrigin: true });
         if (!authRes.ok) {
-          res.writeHead(authRes.status, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ ok: false, code: 'unauthorized', message: authRes.message }));
+          res.writeHead(authRes.status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: authRes.status === 403 ? 'forbidden' : 'unauthorized', message: authRes.message }));
           return;
         }
         let body;
@@ -1071,12 +1108,12 @@ export function createGatewayHub({
         const wsProto = String(req.headers['sec-websocket-protocol'] || '');
         const bearerProto = wsProto.split(',').map(s => s.trim()).find(s => s.startsWith('aperture-bearer.'));
         const synthReq = bearerProto && !req.headers.authorization
-          ? { headers: { authorization: `Bearer ${bearerProto.slice('aperture-bearer.'.length)}` } }
+          ? { headers: { ...req.headers, authorization: `Bearer ${bearerProto.slice('aperture-bearer.'.length)}` }, socket: req.socket }
           : req;
-        const authRes = await authenticateHttpActor(synthReq);
+        const authRes = await authenticateHttpActor(synthReq, { requireCsrf: false, requireSameOrigin: true });
         if (cleaned || socket.destroyed) return;
         if (!authRes.ok) {
-          socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+          socket.write(authRes.status === 403 ? 'HTTP/1.1 403 Forbidden\r\n\r\n' : 'HTTP/1.1 401 Unauthorized\r\n\r\n');
           entry.close();
           return;
         }
