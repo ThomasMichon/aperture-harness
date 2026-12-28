@@ -961,7 +961,7 @@ describe('gantry fleet manager, Bastion, carriers, and state contracts', () => {
   }
   });
 
-  test('opportunistic Switchframe overlay discovery, standby on invalid config, and on-demand auth recovery', async () => {
+  test('opportunistic Switchframe overlay discovery and config file watch', async () => {
   // 8. Opportunistic Switchframe suite driver + containerPolicy discovery (`gantry-drivers.json` primary + legacy `citadel-drivers.json` fallback) + live cutover & config watch!
   const fakeSfDir = join(workDir, 'sf');
   const fakeHarnessRoot = join(workDir, 'org-harness');
@@ -1001,21 +1001,23 @@ describe('gantry fleet manager, Bastion, carriers, and state contracts', () => {
   writeFileSync(watchedCfg, '{"v":1}\n');
   const changedHit = await new Promise((resolvePromise, reject) => {
     const t = setTimeout(() => reject(new Error('watchConfigFiles timed out')), 4000);
-    const stop = watchConfigFiles([watchedCfg], p => { clearTimeout(t); stop(); resolvePromise(p); }, { backupIntervalMs: 100 });
-    setTimeout(() => writeFileSync(watchedCfg, '{"v":2}\n'), 80);
+    const stop = watchConfigFiles([watchedCfg], p => { clearTimeout(t); stop(); resolvePromise(p); }, { backupIntervalMs: 30 });
+    setTimeout(() => writeFileSync(watchedCfg, '{"v":2}\n'), 25);
   });
   assert.equal(changedHit, watchedCfg);
+  });
 
+  test('standby on invalid config and on-demand auth recovery', async () => {
   // 9. Service invariants: standby on missing/invalid config + on-demand auth recovery!
   const standbyCfg = join(workDir, 'standby-connector.json');
   writeFileSync(standbyCfg, '{ invalid json');
   const waitPromise = waitForValidConfig({
     cfgPath: standbyCfg,
     appId: 'gateway-connector',
-    backupIntervalMs: 60,
+    backupIntervalMs: 30,
     validate(c) { if (!c.machineId) throw new Error('machineId required'); },
   });
-  setTimeout(() => writeFileSync(standbyCfg, JSON.stringify({ machineId: 'recovered-host' })), 120);
+  setTimeout(() => writeFileSync(standbyCfg, JSON.stringify({ machineId: 'recovered-host' })), 40);
   const loadedCfg = await waitPromise;
   assert.equal(loadedCfg.machineId, 'recovered-host');
 
@@ -1041,8 +1043,8 @@ describe('gantry fleet manager, Bastion, carriers, and state contracts', () => {
         return resolveConnectorAuthOnDemand(authCfgPath);
       },
       allowOfflineStart: true,
-      minReconnectMs: 80,
-      maxReconnectMs: 150,
+      minReconnectMs: 25,
+      maxReconnectMs: 50,
     });
     await resilient.start();
     assert.equal(resilient.connected, false);
@@ -1050,7 +1052,7 @@ describe('gantry fleet manager, Bastion, carriers, and state contracts', () => {
     // Wait for reconnect to pull fresh on-demand auth and connect cleanly!
     const deadline = Date.now() + 4000;
     while (!resilient.connected && Date.now() < deadline) {
-      await new Promise(r => setTimeout(r, 50));
+      await new Promise(r => setTimeout(r, 20));
     }
     assert.equal(resilient.connected, true);
     assert.equal(resilient.lastError, null);
