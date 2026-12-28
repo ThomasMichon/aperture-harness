@@ -713,8 +713,10 @@ export async function main(argv) {
 
     let terminating = false;
     let activeDrain = null;
+    let hasPublishedReady = false;
     const activeAuthChildren = new Set();
     const liveByNs = new Map(); // nsKey -> { configSig, entry, ns, pipePath, drainGraceMs, connector, genPtrFile }
+    const startingConnectors = new Set(); // in-flight connectors not yet promoted into liveByNs
     const retryTimers = new Set();
 
     const terminateAuthChildren = () => {
@@ -746,17 +748,33 @@ export async function main(argv) {
       }
     };
 
-    const entryConfigSignature = (entry, pipePath) => JSON.stringify({
-      machineId: entry.machineId,
-      namespace: entry.namespace || null,
-      endpoints: entry.endpoints || null,
-      carrier: entry.carrier || null,
-      auth: entry.auth || null,
-      ssh: entry.ssh || null,
-      vaultRelay: entry.vaultRelay || null,
-      pipePath,
-      drainGraceSec: entry.drainGraceSec ?? 15,
-    });
+    const hashOptionalFile = p => {
+      if (typeof p !== 'string' || !p.trim()) return null;
+      const abs = resolve(p.trim());
+      try { return existsSync(abs) ? createHash('sha256').update(readFileSync(abs)).digest('hex') : 'missing'; }
+      catch { return 'unreadable'; }
+    };
+
+    const entryConfigSignature = (entry, pipePath) => {
+      const watchSet = new Set(Array.isArray(entry.watchFiles) ? entry.watchFiles : []);
+      if (typeof entry.auth?.tokenFile === 'string' && entry.auth.tokenFile.trim()) {
+        watchSet.add(entry.auth.tokenFile.trim());
+      }
+      const watchHashes = [...watchSet].sort().map(p => [p, hashOptionalFile(p)]);
+      return JSON.stringify({
+        sourcePath: entry.sourcePath || null,
+        machineId: entry.machineId,
+        namespace: entry.namespace || null,
+        endpoints: entry.endpoints || null,
+        carrier: entry.carrier || null,
+        auth: entry.auth || null,
+        ssh: entry.ssh || null,
+        vaultRelay: entry.vaultRelay || null,
+        pipePath,
+        drainGraceSec: entry.drainGraceSec ?? 15,
+        watchHashes,
+      });
+    };
 
     const buildHeartbeatExtra = () => {
       const sessions = [...liveByNs.values()];
@@ -772,7 +790,7 @@ export async function main(argv) {
       }
       const namespaces = {};
       for (const s of sessions) {
-        namespaces[s.ns || 'default'] = {
+        namespaces[s.ns ?? '__default__'] = {
           pipePath: s.pipePath,
           machineId: s.entry.machineId,
           endpoint: s.connector.endpoint,
@@ -793,15 +811,21 @@ export async function main(argv) {
         for (const t of retryTimers) clearTimeout(t);
         retryTimers.clear();
         terminateAuthChildren();
+        const heartbeatSnapshot = buildHeartbeatExtra();
         const sessions = [...liveByNs.values()];
+        const inFlight = [...startingConnectors];
         liveByNs.clear();
+        startingConnectors.clear();
         const totalActive = sessions.reduce((sum, s) => sum + s.connector.activeStreamCount, 0);
         writePeerHeartbeat(runtimeDir, 'gateway-connector', generation, 'draining', {
-          ...buildHeartbeatExtra(),
+          ...heartbeatSnapshot,
           activeStreams: totalActive,
           reason,
         });
-        await Promise.allSettled(sessions.map(s => s.connector.drain({ graceMs: s.drainGraceMs })));
+        await Promise.allSettled([
+          ...sessions.map(s => s.connector.drain({ graceMs: s.drainGraceMs })),
+          ...inFlight.map(c => c.close()),
+        ]);
       })();
       return shutdownDrainPromise;
     };
@@ -823,7 +847,7 @@ export async function main(argv) {
     const drainSignalPoll = drainSignalFile
       ? setInterval(() => {
           if (terminating) return;
-          if (liveByNs.size > 0) {
+          if (hasPublishedReady && liveByNs.size > 0) {
             writePeerHeartbeat(runtimeDir, 'gateway-connector', generation, 'ready', buildHeartbeatExtra());
           }
           if (existsSync(drainSignalFile)) {
@@ -1036,12 +1060,12 @@ export async function main(argv) {
           pipePath,
           allowOfflineStart: true,
         });
+        startingConnectors.add(connector);
         const sessionObj = { configSig, entry, ns, pipePath, drainGraceMs, connector, genPtrFile: null };
-        liveByNs.set(nsKey, sessionObj);
         try {
           await connector.start();
           if (terminating || cycleEnded) {
-            if (liveByNs.get(nsKey) === sessionObj) liveByNs.delete(nsKey);
+            startingConnectors.delete(connector);
             await connector.close().catch(() => {});
             return;
           }
@@ -1059,7 +1083,7 @@ export async function main(argv) {
             await registerLocalVaultForwarder(connector, entry.vaultRelay, { generation });
           }
           if (terminating || cycleEnded) {
-            if (liveByNs.get(nsKey) === sessionObj) liveByNs.delete(nsKey);
+            startingConnectors.delete(connector);
             await connector.close().catch(() => {});
             return;
           }
@@ -1087,10 +1111,14 @@ export async function main(argv) {
             sessionObj.genPtrFile = genPtrFile;
             ownedGenPointerFiles.add(genPtrFile);
           }
-          writePeerHeartbeat(runtimeDir, 'gateway-connector', generation, 'ready', buildHeartbeatExtra());
+          startingConnectors.delete(connector);
+          liveByNs.set(nsKey, sessionObj);
+          if (hasPublishedReady) {
+            writePeerHeartbeat(runtimeDir, 'gateway-connector', generation, 'ready', buildHeartbeatExtra());
+          }
           console.log(JSON.stringify({ event: 'gateway-connector-ready', machineId: entry.machineId, namespace: ns, generation, pipePath, endpoint: connector.endpoint }));
         } catch (err) {
-          if (liveByNs.get(nsKey) === sessionObj) liveByNs.delete(nsKey);
+          startingConnectors.delete(connector);
           await connector.close().catch(() => {});
           console.error(JSON.stringify({ event: 'gateway-connector-namespace-error', machineId: entry.machineId, namespace: ns, attempt, error: err?.message || String(err) }));
           if (!terminating && !cycleEnded) {
@@ -1119,7 +1147,9 @@ export async function main(argv) {
       const keepGenPtrs = new Set([...liveByNs.values()].map(s => s.genPtrFile).filter(Boolean));
       pruneOwnedGenPointersExcept(keepGenPtrs);
 
-      if (liveByNs.size > 0) {
+      // Gate `ready` heartbeat until EVERY desired namespace finishes initial startup + pointer publication!
+      if (liveByNs.size > 0 && liveByNs.size === desiredByKey.size) {
+        hasPublishedReady = true;
         writePeerHeartbeat(runtimeDir, 'gateway-connector', generation, 'ready', buildHeartbeatExtra());
       }
 
@@ -1141,7 +1171,7 @@ export async function main(argv) {
     if (rtDir && existsSync(rtDir)) {
       const bestByNs = new Map();
       for (const e of readGenerationPointerEntries(rtDir, isPidAlive)) {
-        const key = e.namespace || 'default';
+        const key = e.namespace ?? '__default__';
         const prev = bestByNs.get(key);
         if (!prev || (e.alive && !prev.alive) || (e.alive === prev.alive && e.gen >= prev.gen)) {
           bestByNs.set(key, { pipePath: e.pipePath, gen: e.gen, alive: e.alive });
@@ -1152,8 +1182,8 @@ export async function main(argv) {
         if (!m) continue;
         try {
           const info = readJsonFile(join(rtDir, file));
-          const key = info.namespace || m[1] || 'default';
-          const nsKey = info.namespace || m[1] || null;
+          const key = info.namespace ?? m[1] ?? '__default__';
+          const nsKey = info.namespace ?? m[1] ?? null;
           if (isLegacyPointerSupersededByGenDir(rtDir, info, nsKey)) continue;
           const pipePath = extractPipeFromPointer(info, rtDir);
           const gen = Number(info?.generation ?? 0);
