@@ -19,7 +19,7 @@ No fifth host daemon, host-side agent orchestrator, or host-side Python/npm pack
 
 ## Centralized global state in Gateway, stateless satellites, and tracked machine assets
 
-- **Central state authority in Gateway:** Global fleet control state lives centrally in the authoritative **Aperture Gateway** container inside a single schema-versioned store: machine/container presence, agent sessions, task/ask routing, handoff batons, and the global catalog of machine-resident durable assets. Gateway hosts separate, bounded evidence stores for operational telemetry and sanitized session history; neither owns live fleet or session state.
+- **Central state authority in Gateway:** Global fleet control state lives centrally in the authoritative **Aperture Gateway** container pod across its four-tier storage architecture (relational PostgreSQL control & index store, content-addressed object store for attachments/artifacts, local-only Git working wiki, and deliberate promotion boundaries to curated GitHub Knowledge/Harness repos): machine/container presence, agent sessions, ownership claims, Forum threads, Steering Cards, Global Agenda DAG, durable Routines, handoff batons, and the global catalog of machine-resident durable assets. Gateway also emits encrypted, whole-system archival backups so zero-SLA Gateway hosts can be restored from one archive file. Separate, bounded evidence stores hold operational telemetry and sanitized session history; neither owns live fleet or session state.
 - **Stateless/replaceable satellites:** Containerized services operate as satellites against Gateway rather than duplicating local databases across workstations.
 - **Machine-resident durable assets:** Git worktrees, product repositories, build artifacts, and prototypes live on actual machine disks (never inside ephemeral container layers or Switchframe slots). Disk remains the source of truth for Git/files; Gateway holds global tracking, ownership, and leases reconciled from stateless host probes.
 
@@ -53,4 +53,5 @@ No fifth host daemon, host-side agent orchestrator, or host-side Python/npm pack
 - [Aperture AHP Hosts, Venues & Windows](ahp-hosts-and-venues.md)
 - [Aperture Service-API-First Control Plane, Web Observatory & Client Surfaces](control-plane-and-ui.md)
 - [Aperture Ownership, Claims & Fleet Topology](ownership-and-topology.md)
+- [Aperture Slow Chat: Forum, Steering Cards, Global Agenda & Automated Routines](forum-and-agenda.md) — single-operator slow-chat surface, stateless `decision.ask` routing, thread modes, prioritized inbox, and fresh-session durable routines.
 - [Aperture Multi-Forge Repositories, Working Sets & PRs-as-Conversations](forges-repos-and-pull-requests.md)
