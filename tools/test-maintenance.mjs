@@ -1587,7 +1587,7 @@ describe('gantry maintain: sync-backed queues, single-UAC batching, and state co
     assert.equal(fleetAfterClear.updateHealthSummary.healthyMachines.includes('box-healthy'), false);
     assert.equal(fleetAfterClear.machines['box-healthy'].status.updateHealth, null);
 
-    // Removed suites are pruned from updateHealth.suites while unknown fields on retained suites survive!
+    // Removed suites are pruned from updateHealth.suites while nested unknown fields on retained suites survive!
     writeMachineStatus(syncDir, 'box-prune', {
       machineId: 'box-prune',
       updateHealth: {
@@ -1595,7 +1595,7 @@ describe('gantry maintain: sync-backed queues, single-UAC batching, and state co
         overall: 'degraded',
         managerTrack: 'stable',
         suites: {
-          'aperture-harness': { track: 'stable', consecutiveFailures: 0, futureSuiteField: 'keep' },
+          'aperture-harness': { track: 'stable', consecutiveFailures: 0, meta: { known: 1, unknownNested: 'keep-nested' } },
           'removed-suite': { track: 'stable', consecutiveFailures: 4 },
         },
       },
@@ -1607,13 +1607,13 @@ describe('gantry maintain: sync-backed queues, single-UAC batching, and state co
         overall: 'healthy',
         managerTrack: 'stable',
         suites: {
-          'aperture-harness': { track: 'stable', consecutiveFailures: 0 },
+          'aperture-harness': { track: 'stable', consecutiveFailures: 0, meta: { known: 2 } },
         },
       },
     });
     const prunedSt = readFleetMaintenanceStatus({ syncRoot: syncDir, machineId: 'box-prune', nowMs }).machines['box-prune'].status;
     assert.equal(prunedSt.updateHealth.suites['removed-suite'], undefined);
-    assert.equal(prunedSt.updateHealth.suites['aperture-harness'].futureSuiteField, 'keep');
+    assert.deepEqual(prunedSt.updateHealth.suites['aperture-harness'].meta, { known: 2, unknownNested: 'keep-nested' });
   });
 
   test('[os-boundary] gantry setup approved cold path executes helper end-to-end and converges config, connector, receipt, and maintenance identity', async () => {

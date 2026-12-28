@@ -32,6 +32,7 @@ function parseArgs(argv) {
     nMinus1: null,
     n: null,
     nPlus1: null,
+    bootstrapCandidate: null,
     promoteDevDir: null,
     resolveFromGit: false,
     tempRoot: null,
@@ -45,6 +46,7 @@ function parseArgs(argv) {
     else if (a === '--n-minus-1' && argv[i + 1]) opts.nMinus1 = argv[++i];
     else if (a === '--n' && argv[i + 1]) opts.n = argv[++i];
     else if (a === '--n-plus-1' && argv[i + 1]) opts.nPlus1 = argv[++i];
+    else if (a === '--bootstrap-candidate' && argv[i + 1]) opts.bootstrapCandidate = argv[++i];
     else if (a === '--promote-dev' && argv[i + 1]) opts.promoteDevDir = resolve(argv[++i]);
     else if (a === '--resolve-from-git') opts.resolveFromGit = true;
     else if (a === '--temp-root' && argv[i + 1]) opts.tempRoot = resolve(argv[++i]);
@@ -268,7 +270,12 @@ export function runCompatibilityGate(opts) {
   let nMinus1Source = 'explicit';
   let n;
   let nPlus1;
-  if (opts.resolveFromGit) {
+  if (opts.bootstrapCandidate) {
+    nMinus1 = null;
+    nMinus1Source = 'bootstrap-initial-stable';
+    n = revParse(opts.repo, opts.bootstrapCandidate);
+    nPlus1 = n;
+  } else if (opts.resolveFromGit) {
     const resolved = resolveStableChainFromGit(opts.repo, opts.promoteDevDir ? null : (opts.nPlus1 || 'origin/current'));
     nMinus1 = resolved.nMinus1;
     nMinus1Source = resolved.nMinus1Source;
@@ -419,6 +426,25 @@ export function runCompatibilityGate(opts) {
     statusJsonNp1.futureStatusMarker = 'from-n-plus-1';
     writeFileSync(statusFilePath, `${JSON.stringify(statusJsonNp1, null, 2)}\n`);
 
+    // Exercise N+1's maintenance.json persistence helper (if present) and verify rolled-back N reads it cleanly!
+    if (existsSync(join(slotNp1, 'modules', 'gantry', 'bootstrap.mjs'))) {
+      const maintWriteRes = runCmd(process.execPath, [
+        '--input-type=module', '-e',
+        `import { writeFileSync } from 'node:fs';` +
+        `import { BOOTSTRAP_HELPER_CJS } from ${JSON.stringify(pathToFileURL(join(slotNp1, 'modules', 'gantry', 'bootstrap.mjs')).href)};` +
+        `const hPath = ${JSON.stringify(join(workRoot, 'bootstrap-helper-n-plus-1.cjs'))};` +
+        `writeFileSync(hPath, BOOTSTRAP_HELPER_CJS, 'utf8');`,
+      ], { cwd: slotNp1, env });
+      assert.equal(maintWriteRes.status, 0);
+      runCmd(process.execPath, [
+        join(workRoot, 'bootstrap-helper-n-plus-1.cjs'),
+        'write-maintenance-identity', maintCfgPath, 'compat-box', syncRoot,
+      ], { cwd: workRoot, env });
+      const writtenMaint = JSON.parse(readFileSync(maintCfgPath, 'utf8'));
+      assert.equal(writtenMaint.machineId, 'compat-box');
+      assert.equal(writtenMaint.syncRoot, syncRoot);
+    }
+
     // Exercise unified setup dry-run if present on N+1.
     if (existsSync(join(slotNp1, 'modules', 'gantry', 'setup.mjs'))) {
       const setupNp1 = runDispatchJson(sfRoot, [
@@ -449,12 +475,14 @@ export function runCompatibilityGate(opts) {
     assert.equal(gwBackN.touchedBy, 'n-plus-1');
     assert.ok(gwBackN.taskIds.includes('task-n-plus-1') && gwBackN.taskIds.includes('task-n-after-rb'));
 
-    // Explicitly prove rolled-back N reads N+1's connector config & receipt and can rewrite connector config preserving unknown fields!
+    // Explicitly prove rolled-back N reads BOTH N+1's connector config AND N+1's maintenance.json!
     const connProbeRes = runCmd(process.execPath, [
       '--input-type=module', '-e',
-      `import { resolveLocalMachineId } from ${JSON.stringify(pathToFileURL(join(slotBackN, 'modules', 'gantry', 'maintenance.mjs')).href)};` +
+      `import { resolveLocalMachineId, resolveSyncRoot } from ${JSON.stringify(pathToFileURL(join(slotBackN, 'modules', 'gantry', 'maintenance.mjs')).href)};` +
       `const id = resolveLocalMachineId({ connectorConfigPath: ${JSON.stringify(connectorCfgPath)}, switchframeConfigPath: ${JSON.stringify(join(sfRoot, 'config.json'))} });` +
-      `if (id !== 'compat-box') throw new Error('Expected compat-box from N+1 connector config, got ' + id);`,
+      `if (id !== 'compat-box') throw new Error('Expected compat-box from N+1 connector config, got ' + id);` +
+      `const sr = resolveSyncRoot({ env: {}, homeDir: ${JSON.stringify(env.HOME)}, configPath: ${JSON.stringify(maintCfgPath)} });` +
+      `if (sr !== ${JSON.stringify(syncRoot)}) throw new Error('Expected syncRoot from N+1 maintenance.json, got ' + sr);`,
     ], { cwd: slotBackN, env });
     assert.equal(connProbeRes.status, 0);
 
@@ -526,8 +554,8 @@ export function runCompatibilityGate(opts) {
 
 if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))) {
   const opts = parseArgs(process.argv.slice(2));
-  if (!opts.resolveFromGit && (!opts.nMinus1 || !opts.n || (!opts.nPlus1 && !opts.promoteDevDir))) {
-    console.error('Usage: node tools/verify-stable-compat.mjs (--resolve-from-git [--n-plus-1 <ref> | --promote-dev <dir>] | --n-minus-1 <ref> --n <ref> --n-plus-1 <ref>) [--switchframe-dir <dir>] [--repo <dir>] [--temp-root <dir>] [--json]');
+  if (!opts.resolveFromGit && !opts.bootstrapCandidate && (!opts.nMinus1 || !opts.n || (!opts.nPlus1 && !opts.promoteDevDir))) {
+    console.error('Usage: node tools/verify-stable-compat.mjs (--resolve-from-git [--n-plus-1 <ref> | --promote-dev <dir>] | --bootstrap-candidate <ref> | --n-minus-1 <ref> --n <ref> --n-plus-1 <ref>) [--switchframe-dir <dir>] [--repo <dir>] [--temp-root <dir>] [--json]');
     process.exit(2);
   }
   const result = runCompatibilityGate(opts);

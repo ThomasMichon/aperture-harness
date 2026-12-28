@@ -460,18 +460,16 @@ export function writeMachineStatus(syncRoot, machineId, statusObj) {
   const merged = existing
     ? mergeVersionedState(existing, { schemaVersion: MAINTENANCE_SCHEMA_VERSION, ...statusObj }, { label: filePath })
     : { schemaVersion: MAINTENANCE_SCHEMA_VERSION, ...statusObj };
-  // Prune removed Switchframe suites from updateHealth.suites while preserving unknown fields on retained suites.
+  // Prune removed Switchframe suites from the already-recursively-merged updateHealth.suites map
+  // so nested unknown fields on retained suites are preserved intact.
   if (statusObj?.updateHealth && typeof statusObj.updateHealth === 'object' && statusObj.updateHealth.suites && typeof statusObj.updateHealth.suites === 'object') {
-    const prevSuites = existing?.updateHealth?.suites && typeof existing.updateHealth.suites === 'object'
-      ? existing.updateHealth.suites
-      : {};
-    const nextSuites = {};
-    for (const [sid, sVal] of Object.entries(statusObj.updateHealth.suites)) {
-      nextSuites[sid] = prevSuites[sid] && typeof prevSuites[sid] === 'object'
-        ? { ...prevSuites[sid], ...sVal }
-        : sVal;
+    const keepIds = new Set(Object.keys(statusObj.updateHealth.suites));
+    const mergedSuites = merged.updateHealth?.suites && typeof merged.updateHealth.suites === 'object' ? merged.updateHealth.suites : {};
+    const prunedSuites = {};
+    for (const sid of Object.keys(mergedSuites)) {
+      if (keepIds.has(sid)) prunedSuites[sid] = mergedSuites[sid];
     }
-    merged.updateHealth = { ...merged.updateHealth, suites: nextSuites };
+    merged.updateHealth = { ...merged.updateHealth, suites: prunedSuites };
   }
   writeVersionedStateAtomic(filePath, merged, { label: filePath, mode: 0o644 });
   return filePath;
@@ -1455,6 +1453,7 @@ export function planMachineMaintenance({
   queueOverlay = null,
   handlerRegistry = null,
   switchframeGatesFn = null,
+  switchframeRoot = null,
   connectorConfigPath = null,
   switchframeConfigPath = null,
   homeDir = homedir(),
@@ -1638,8 +1637,8 @@ export function planMachineMaintenance({
     ? switchframeGatesFn()
     : discoverPendingSwitchframeGates({
       platform,
-      switchframeConfigPath: ctx.switchframeConfigPath || null,
-      switchframeRoot: ctx.switchframeRoot || null,
+      switchframeConfigPath: switchframeConfigPath || ctx.switchframeConfigPath || null,
+      switchframeRoot: switchframeRoot || ctx.switchframeRoot || null,
     });
 
   return {
@@ -2643,6 +2642,7 @@ export function runMachineMaintenance({
     queueOverlay: dryRun ? fleetQueueSync?.queueOverlay || null : null,
     handlerRegistry,
     switchframeGatesFn,
+    switchframeRoot,
     connectorConfigPath,
     switchframeConfigPath,
     homeDir,
@@ -2771,6 +2771,7 @@ export function runMachineMaintenance({
       syncRoot: plan.syncRoot,
       machineId: plan.machineId,
       platform,
+      switchframeRoot,
       connectorConfigPath,
       switchframeConfigPath,
       homeDir,

@@ -43,6 +43,11 @@ jobs:
           fetch-depth: 0
       - uses: actions/checkout@v4
         with:
+          ref: dev
+          path: .dev-gate
+          fetch-depth: 1
+      - uses: actions/checkout@v4
+        with:
           repository: ThomasMichon/aperture-switchframe
           ref: stable
           path: .switchframe-gate
@@ -178,16 +183,19 @@ jobs:
               echo "::error::Refusing non-fast-forward update from origin/stable to $CANDIDATE."
               exit 1
             fi
-
-            # Mandatory N-1 -> N -> N+1 -> rollback to N upgrade/rollback compatibility gate.
-            # If the incoming candidate fails upgrade from N or rollback to N, abort and leave stable at N.
-            echo "Running mandatory N-1 -> N -> N+1 -> rollback to N compatibility gate for candidate $CANDIDATE..."
-            node tools/verify-stable-compat.mjs \
-              --resolve-from-git \
-              --n-plus-1 "$CANDIDATE" \
-              --switchframe-dir "$PWD/.switchframe-gate" \
-              --temp-root "$RUNNER_TEMP"
+            GATE_ARGS=(--resolve-from-git --n-plus-1 "$CANDIDATE")
+          else
+            GATE_ARGS=(--bootstrap-candidate "$CANDIDATE")
           fi
+
+          # Mandatory compatibility gate (`N-1 -> N -> N+1 -> rollback to N`, or validated bootstrap).
+          # If the incoming candidate fails upgrade from N or rollback to N, abort and leave stable at N.
+          echo "Running mandatory compatibility gate for candidate $CANDIDATE..."
+          node .dev-gate/tools/verify-stable-compat.mjs \
+            "${GATE_ARGS[@]}" \
+            --repo "$PWD" \
+            --switchframe-dir "$PWD/.switchframe-gate" \
+            --temp-root "$RUNNER_TEMP"
 
           if [ "$DRY_RUN" = "true" ]; then
             echo "DRY RUN: $CANDIDATE ($CANDIDATE_TAG) passed compatibility gate; skipping stable branch update."
