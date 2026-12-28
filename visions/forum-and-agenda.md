@@ -16,23 +16,25 @@ Aperture decouples **operator intent** from **live agent processes** and **machi
 
 ---
 
-## 1. The Four-Entity Domain Model
+## 1. Unified Thread Identity & Separate Lifecycles
 
-All four entities live centrally in Gateway's relational store (`gateway-state` / Tier 1 PostgreSQL) and project identically across the Web Workbench, CLI, and `gateway mcp`:
+Forum-ized dispatch converges the conversation thread and the durable work item into **one unified Thread identity and audit trail**, while keeping **conversation archival**, **execution admission**, and **resource custody** strictly separate lifecycles. All records live centrally in Gateway's Tier 1 relational store and project identically across the Web Workbench, CLI, and `gateway mcp`:
 
-| Entity | Role | Lifecycle |
+| Concept | Role | Lifecycle |
 |---|---|---|
-| **Forum Thread & Posts** | Unbound operator topic, question, idea, or ongoing discussion. Posting creates an **open operator obligation**—not a dedicated pinned process. | `open` → `triaged` → `working` → `awaiting-operator` → `resolved` / `archived` |
-| **Agenda Item** | Concrete work unit (Effort, Slice, investigation, admitted obligation) placed in one global dependency-aware priority DAG. | `queued` → `running` → `blocked-on-steer` / `blocked-on-dep` → `done` / `parked` |
-| **Steering Card** | First-class asynchronous batch of grounded questions and structured choices posted to a Thread. | `pending` → `answered` (queues worker resume) / `superseded` |
-| **Worker Session** | A containerized AHP session drawn from a small bounded pool. Dynamically leases Venues on demand and suspends when idle. | `active` ↔ `suspended` (zero idle processes parked on the operator) → `closed` |
+| **Thread (Unified Identity & Audit Trail)** | The single durable unit for both operator topics and programmatically-emitted work (from Routines or external triggers). Posting creates an **open obligation**—not a pinned process. | Conversation: `open` → `triaged` → `awaiting-operator` → `resolved` / `archived` |
+| **Versioned Execution Contract (`executionRevision`)** | Optional, explicitly admitted work specification attached to a Thread (mode, exit criteria, Venue policy, dependencies, budget). **Only admitted execution contracts enter the Global Agenda DAG.** | Execution: `unadmitted` → `queued` → `running` → `blocked-on-steer` / `blocked-on-dep` / `awaiting-eval` → `verified` / `canceled` / `parked` |
+| **Steering Card** | First-class asynchronous batch of grounded questions and structured choices posted to a Thread, bound to a specific `executionRevision` when worker-blocking. | `pending` → `answered` / `superseded` / `stale` |
+| **Worker Session** | A containerized AHP session drawn from a bounded pool. Dynamically leases Venues on demand and suspends when idle. | `active` ↔ `suspended` (zero idle processes parked on the operator) → `closed` |
 
-### Cardinality & Quiet-Until-Ready Contract
+### Typed Inputs, Revision Binding & Quiet-Until-Ready Contract
 
-- **1 Thread ↔ N Agenda Items:** One exploratory thread may spawn zero, one, or many Agenda slices (or graduate into a full Effort or Routine), tracked inline on the thread's sidebar.
-- **No chat spam:** After the operator posts, the thread shows only a lightweight live **status stub** (*"Seen · queued #2"* or *"Active: worker investigating · 2 venues attached"*).
+- **Typed thread inputs (replies are not implicit commands):** Every inbound message on a Thread is typed as a **reply** (conversation), **steer** (actionable guidance), **approval** (explicit operator grant), or **external evidence** (CI/forge/webhook event). A plain reply cannot grant authority or reopen completed execution; an external event cannot promote a thread's execution mode. Gateway records all inputs durably and coalesces wakeups without dropping inputs.
+- **Revision-bound authority:** Worker claims, Steering Cards, approvals, and evaluator results bind to `(executionRevision, artifactRevision)`. Mode downgrades (`Autopilot` → `Plan`), cancellations, or superseding steers increment or invalidate the revision, **revoke active mutation grants, and stop or isolate any active writers**—retaining resource custody until quiescence is confirmed (even if the Venue host is temporarily unreachable). Stale card answers remain visible in thread history without resuming work under old permissions.
+- **Parentage ≠ dependency; deliverable ≠ custody:** One exploratory Thread can spawn multiple independently admitted child Threads. Parent Threads declare explicit child-success predicates—a canceled, superseded, or merely terminal child never satisfies parent completion. When exit criteria pass while a worktree or PR claim remains unsettled, Gateway reports *deliverable verified; custody unresolved* rather than closing clean or rerunning the deliverable.
+- **No chat spam:** After a post arrives, the thread shows only a lightweight live **status stub** (*"Seen · queued #2"* or *"Active: worker investigating · 2 venues attached"*).
 - **Execution Attachments:** Internal agent activity summaries, bounded turn metadata, and structured worker note-artifacts attach to the thread as an expandable artifact in Gateway's Object Store rather than streaming mini-updates into the conversation. Every Execution Attachment passes through **source-side, policy-authorized sanitization** before entering Gateway storage, search indexes, or backups—retaining the [Session Logging](session-logging.md) content exclusions (omitting raw tool arguments, raw tool output, arbitrary attachments, environment data, credentials, and private workspace paths; live raw transcripts remain strictly on the owning AHP Host runtime). A **Thread Reply** publishes only when an agent has a complete answer, deliverable, or Steering Card.
-- **Direct escape hatch:** Every active worker badge allows dropping directly into the live AHP session (`gateway ui` chat pane or `copilot --ahp`) whenever direct real-time intervention is needed.
+- **Direct escape hatch:** Every active worker badge allows dropping directly into the live AHP session (`gateway ui` chat pane or `copilot --ahp`) whenever direct real-time intervention is needed; live operator takeover revokes or settles any active automated writer on that resource first.
 
 ---
 
@@ -50,22 +52,26 @@ The operator can flip a thread's mode at any time (`Discuss` ↔ `Plan` ↔ `Aut
 
 ---
 
-## 3. Two-Tier Control: Stateless `decision.ask` Router + Sharded Moderators
+## 3. Two-Tier Control: Deterministic-First Gateway, Stateless `decision.ask` Router & Sharded Moderators
 
 To prevent a single dispatcher session from accumulating unbounded context bloat while keeping Gateway Hub deterministic and zero-LLM:
 
-1. **Agent-Free Stateless Router (`decision.ask` on an AHP Host Container):**
+1. **Deterministic-First Gateway Routing:** Pure deterministic Gateway rules handle mechanical events—exact Steering Card submissions, Routine schedule ticks, evaluator state transitions, explicit mode toggles, and budget/eligibility checks. **Never route deterministic state transitions or budget decisions through `decision.ask`.**
+2. **Agent-Free Stateless Router (`decision.ask` on an AHP Host Container):**
    - Runs inside an AHP Host / Copilot SDK container using the exact same Vault authentication flow as workers (never inside the deterministic Gateway Hub container).
-   - Holds **zero** rolling transcript. Invoked per Gateway event (new post, steering answer, worker completion artifact, sweep tick, external trigger) for fast, schema-constrained classification:
+   - Holds **zero** rolling transcript. Invoked only for natural-language ambiguity (new unstructured posts, open-ended replies, sweep classification, and knowledge gating):
      - **Domain routing:** Which Moderator shard/lane owns this topic?
-     - **Triage & overlap:** Conversational vs. actionable, priority band, duplicate/overlap with existing Agenda items?
-     - **Session affinity:** Should a follow-up route back to a task's existing session or start fresh?
+     - **Triage & overlap:** Conversational vs. actionable, priority band, duplicate/overlap with existing admitted threads?
+     - **Session affinity:** Should an addendum route back to the prior worker or start a fresh session?
      - **Knowledge gate:** Does a post, Steering Card answer, or worker note contain durable context worth distilling?
-2. **Sharded / Rolling Moderators (Agenda Stewards):**
+3. **Sharded / Rolling Moderators (Agenda Stewards):**
    - Multiple domain-scoped or fresh-turn Moderators hydrated from `gateway-state` and distilled briefs—avoiding context rot.
-   - **Moderator-only Agenda proposals, Gateway-sole commit & dispatch (initial default):** Initially, only the Router and sharded Moderators are permitted to submit Agenda proposals (ordering, dependencies, item creation, and priority changes); **Gateway alone** validates, serializes, and commits every Agenda mutation transactionally in Tier 1 storage and deterministically dispatches ready workers. (Selective child-slice proposals from Effort-lead workers may be enabled later once invariants are proven.)
-   - **Bounded worker handback:** Workers receive concrete assignments (*"ramp up and respond to Thread #N"*, *"investigate and emit a Steering Card"*, *"implement Slice B"*), save structured note-artifacts, publish their Reply or Steering Card, and declare completion. The Moderator inspects the outcome and decides what happens next.
-3. **Self-Assigning Venues:** Workers select and lease required Venues via Gateway (`venues.provision` / attach) based on task metadata and repository rules, honoring thread-level operator overrides (`pin-venue`, `deny-venue`). Clean Venues detach and tear down automatically on completion; dirty or unmerged work remains guarded by [Ownership Claims](ownership-and-topology.md).
+   - **Moderator-only Agenda proposals, Gateway-sole commit & dispatch (initial default):** Initially, only the Router and sharded Moderators are permitted to submit Agenda proposals (ordering, dependencies, execution admission, and priority changes); **Gateway alone** validates, serializes, and commits every Agenda mutation transactionally in Tier 1 storage and deterministically dispatches ready workers. (Selective child-thread proposals from Effort-lead workers may be enabled later once invariants are proven.)
+   - **Bounded worker handback:** Workers receive concrete assignments (*"ramp up and respond to Thread #N"*, *"investigate and emit a Steering Card"*, *"implement Slice B"*), save structured note-artifacts, publish their Reply or Steering Card, and declare completion. The Moderator inspects the outcome and proposes any follow-up.
+4. **Loose Agent Affinity & Hard Separation of Duties:**
+   - **Soft affinity by default:** A worker versed in a Thread is preferred for follow-ups, but never hard-bound; if busy, suspended under preemption, or lost to a host crash, any eligible worker can claim the Thread and ramp in from thread history, Working Wiki briefs, and sanitized attachments.
+   - **Hard anti-affinity / separation of duties:** Threads such as code reviews enforce deterministic exclusion constraints (for example `excludeAuthor: true`) verified by Gateway against **trusted authorship and execution provenance** (never merely a session ID or spoofable Git author header) and rechecked against the exact pull-request head SHA when accepting review evidence. A fresh session ID is not an independent reviewer when provenance traces to the same authoring lineage; when provenance is missing or ambiguous, Gateway pauses only **automated self-dispatch** on that specific thread with a diagnostic note rather than blocking the rest of the fleet or preventing an operator-directed agent from inspecting the forge and resolving it.
+5. **Self-Assigning Venues:** Workers select and lease required Venues via Gateway (`venues.provision` / attach) based on task metadata and repository rules, honoring thread-level operator overrides (`pin-venue`, `deny-venue`). Clean Venues detach and tear down automatically on completion; dirty or unmerged work remains guarded by [Ownership Claims](ownership-and-topology.md) and Gateway's resource-boundary fencing ([Gateway](gateway.md)).
 
 ---
 
@@ -75,53 +81,72 @@ Steering Cards replace blocking synchronous terminal prompts with a first-class 
 
 - **Grounded context brief:** Concise summary of findings, evidence links, tradeoffs, and what unblocks upon reply.
 - **Batched structured questions:** Typed fields (single-select with recommended default and rationale, multi-select, boolean) plus free-form text boxes per question and at card level.
-- **Optional worker binding & zero idle process waste:** Steering Cards support both **worker-blocking** and **standalone** flows:
-  - When a Steering Card is bound to an active Agenda item and worker, emitting the card marks that Agenda item `blocked-on-steer` and **suspends the worker** (`sessions.stop`), immediately returning its compute slot to the pool so other work proceeds. Submitting answers records the structured response on the Thread, marks the Agenda item runnable, and queues a worker resume through Gateway's bounded scheduler (respecting pool concurrency and Venue locks) with the answers injected.
-  - When a Steering Card is emitted without a running worker—such as a periodic Sweep digest, a Routine-graduation proposal, or a Knowledge-promotion nomination—submitting answers directly commits the operator's approved decisions (archiving/promoting threads, registering a Routine, or queueing a promotion task) with no session suspend/resume lifecycle change.
+- **Optional worker binding, revision gating & zero idle process waste:** Steering Cards support both **worker-blocking** and **standalone** flows:
+  - When a Steering Card is bound to an active admitted execution (`threadId`, `executionRevision`, and any bound `artifactRevision`) and worker, emitting the card marks that execution `blocked-on-steer` and **suspends the worker** (`sessions.stop`), immediately returning its compute slot to the pool so other work proceeds. Submitting answers records the structured response on the Thread; only when `executionRevision` and any bound `artifactRevision` are still current does Gateway mark the execution runnable and queue a worker resume through Gateway's bounded scheduler (respecting pool concurrency, budget reservations, and Venue locks) with the answers injected. If the thread was downgraded, canceled, superseded, or its bound artifact changed in the meantime, the answer stays visible in thread history without resuming stale authority.
+  - When a Steering Card is emitted without a running worker—such as a periodic Sweep digest, a Routine-graduation proposal, or a Knowledge-promotion nomination—it still binds to its `proposalRevision` and target entity revisions. Only when those revisions remain current does submitting answers directly commit the operator's approved decisions (archiving/promoting threads, registering a Routine, or queueing a promotion task) with no session suspend/resume lifecycle change; late answers to superseded or stale proposals stay visible in thread history without mutating newer Thread or Routine state.
 
 ---
 
 ## 5. Global Agenda & Priority Scheduling
 
-- **Unified Priority DAG:** Replaces fragmented effort notes and ad-hoc dispatch queues with one global graph of Agenda items declaring explicit `dependsOn` edges and Venue/resource exclusivity locks (preventing concurrent workers from colliding on the same checkout or compute target).
-- **External issues stay external:** Issues from GitHub, Azure DevOps, or other trackers are **not** automatically mirrored into the Global Agenda. They remain external until explicitly admitted or linked into a Thread or Effort.
-- **Operator-first priority with default queueing:** Anything the operator pitches enters at high provisional priority until agreed otherwise. By default, new work **queues** behind currently running slices rather than thrashing active workers, unless the operator explicitly invokes **Preempt**. Before suspending any worker, the scheduler verifies that the preempting item is **runnable**—all `dependsOn` prerequisites satisfied and no required exclusive Venue lock held by another non-evictable owner (and never suspending an active dependency of the preempting item itself). Only when eligible does Gateway cleanly suspend the lowest-priority compatible worker and start the preempting item immediately; otherwise, Gateway holds the item at the head of the queue and reports the exact blocker (dependency or Venue lock holder).
+- **Unified Priority DAG:** Replaces fragmented effort notes and ad-hoc dispatch queues with one global graph of **admitted Thread execution contracts** declaring explicit `dependsOn` edges, child-success predicates, and Venue/resource exclusivity locks (preventing concurrent workers from colliding on the same checkout or compute target).
+- **External issues stay external:** Issues from GitHub, Azure DevOps, or other trackers are **not** automatically mirrored into the Global Agenda. They remain external until explicitly admitted or linked into a Thread.
+- **Operator-first priority with default queueing:** Anything the operator pitches enters at high provisional priority until agreed otherwise. By default, new work **queues** behind currently running slices rather than thrashing active workers, unless the operator explicitly invokes **Preempt**. Before suspending any worker, the scheduler verifies that the preempting item is **runnable**—all `dependsOn` prerequisites satisfied, pre-dispatch budget available, and no required exclusive Venue lock held by another non-evictable owner (and never suspending an active dependency of the preempting item itself or bypassing resource-boundary fencing). Only when eligible does Gateway cleanly suspend the lowest-priority compatible worker and start the preempting item immediately; otherwise, Gateway holds the item at the head of the queue and reports the exact blocker (dependency, budget, or Venue lock holder).
 - **Backpressure / WIP caps:** Soft caps on concurrent `Autopilot` items prevent silent backlog accumulation; when saturated, the Moderator prompts the operator to park or drop lower-value work before admitting more.
 - **Deterministic scheduling:** Gateway runs the DAG scheduler deterministically (priority, dependencies, pool concurrency limit, Venue lock availability)—no LLM polling loops are required to dispatch ready items.
 
 ---
 
-## 6. Automated Routines, Scheduled Tasks & Durable Loops
+## 6. Automated Routines, Exit Criteria & Programmatic Evaluators
 
-Recurring checks, scheduled digests, PR stewardship loops, and externally-triggered automations are first-class citizens without suffering from infinite context growth:
+Recurring checks, scheduled digests, PR stewardship loops, and externally-triggered automations use the same Forum Thread backbone without suffering from infinite context growth or premature self-certification:
 
+- **Programmatically-emitted threads:** Automated Routines and external emitters create Threads carrying explicit **exit criteria** and typed triggers. Mechanical threads stay out of the default Operator Inbox via Forum Lenses (§8), while persistent actionable exceptions always surface into the Operator Inbox.
 - **Fresh session per occurrence by default:** Scheduled, looping, and externally-triggered tasks **do not** append occurrence after occurrence into one long-lived session. Each run spawns a **dedicated fresh AHP session** driven from clean ramp-in to completion, keeping context sharp and costs bounded.
 - **Scoped follow-up routing:** Addendums or follow-ups to a specific task instance route back to that task's session *within reason* (scope and context-health adjudicated by `decision.ask`); once scope shifts or context grows stale, a fresh successor session starts with distilled ramp-in.
-- **Deterministic state-machine rigor:** Durable multi-step loops (such as PR review/merge stewardship or scheduled fleet sweeps) execute as explicit Gateway-managed **Routines** with typed state machines, idempotency keys, retry/backoff rules, and event triggers—preserving strict deterministic orchestration discipline for queued work and automated stewardship loops.
-- **Graceful graduation from Forum threads:** Any exploratory Forum thread can graduate smoothly into a durable Routine. The Moderator drafts the Routine contract (trigger/schedule, execution mode, Venue policy, stop conditions, summary channel) via a Steering Card; once approved, Gateway owns the loop, spawns fresh worker sessions per occurrence, and posts concise outcomes or exception cards back to the owning Thread.
+- **Exit criteria & four-state programmatic evaluators:** `Autopilot` and Routine threads declare explicit structured exit criteria checked by deterministic evaluators (CI checks, merge state, test receipts, schema checks) bound to `(executionRevision, artifactRevision)`. Evaluators run strictly on **new evidence** (never re-triggering merely because a prior check ran) and emit exactly one of four verdicts:
+  - **`pass`:** Matching verified evidence satisfies the exit contract and allows execution closeout (separate from remaining custody settlement).
+  - **`fail`:** Definitive failure; dispatches a remediation attempt **only** under an explicit, bounded remediation policy (attempt cap + backoff).
+  - **`not-yet`:** External work is still pending (such as CI running); waits for a relevant external event or one bounded fallback timer—**never** redispatching a worker by itself.
+  - **`cannot-verify`:** Evaluator or upstream check is unavailable; backs off cleanly and escalates one actionable exception to the Operator Inbox rather than looping.
+- **Deterministic state-machine rigor & graceful graduation:** Durable multi-step loops execute as explicit Gateway-managed **Routines** with typed state machines, stable logical occurrence IDs (independent of Gateway recovery incarnation), idempotency keys, retry/backoff rules, and event triggers. Any exploratory Forum thread can graduate into a durable Routine via a Moderator Steering Card; once approved, Gateway owns the loop, spawns fresh worker sessions per occurrence, and posts concise outcomes or exception cards back to the owning Thread.
 
 ---
 
-## 7. Omniscient Semantic Context Without Fragile Auto-Memory
+## 7. Warm Context, Omniscient Semantic Ramp-In & Token Governance
 
-To eliminate both "which chat did I discuss that in?" and unreliable auto-memory heuristics:
+To eliminate both "which chat did I discuss that in?" and runaway agent token burn:
 
-- **Universal semantic + lexical ramp-in:** Every agent assigned to answer a Forum post or execute a task has scoped search access (via [Aperture Search](search.md) and Gateway's PostgreSQL FTS / `pgvector` indexes) across all prior Forum threads, Steering Cards, worker note-artifacts, Internal Working Wiki briefs, and authorized [Session Logging](session-logging.md) history.
+- **Universal semantic + lexical ramp-in:** Every agent assigned to answer a Forum post or execute a task has scoped search access (via [Aperture Search](search.md) and Gateway's Tier 1 full-text / optional vector indexes) across all prior Forum threads, Steering Cards, worker note-artifacts, Internal Working Wiki briefs, and authorized [Session Logging](session-logging.md) history.
 - **Strict anti-auto-memory rule:** Aperture explicitly rejects aggressive auto-memory that silently promotes momentary corrections or conversational remarks into permanent hidden rules.
   - **Standing rules and personalization** enter the external **GitHub Knowledge Repo** (the operator's final harness layer and curated *"encyclopedia of user interests and behaviors"*) or the **Core Harness** *only deliberately*—via explicit promotion, approved Steering Card, or PR.
   - **Everything else** (prior posts, working briefs, recent domain terminology—for instance, recognizing that a term like *"island"* currently refers to a software architecture area rather than geography) is strictly **recency-weighted contextual ramp-in**, never silent authority.
-- **Idle-capacity Knowledge Distillation:** When `decision.ask` flags a post, Steering Card answer, or worker note as contextually valuable, Gateway enqueues it for a low-priority **Knowledge Distiller** job that runs on spare worker pool capacity. The Distiller updates concise topic briefs in Gateway's **Internal Working Wiki** (local-only Git, diffable and trivially `git revert`-able, continuously indexed for fast ramp-up) and periodically nominates mature, enduring preferences for deliberate promotion into the external GitHub Knowledge Repo.
+- **Warm ramp-in strategy (distilled briefs + prompt caching first; pre-task seeds only if proven):**
+  - Default to **fresh AHP sessions** hydrated from versioned, sanitized, read-only Working Wiki briefs and provider prompt caching, retrieving live task facts and effective permissions freshly at admission. The brief conveys context, never authority; zero live Venue handles, grants, caches, or Task A artifacts cross into Task B. (Suspending and resuming a single paused task is a distinct continuation path that preserves its custody obligations.)
+  - **No live transcript/process rewind across unrelated tasks.** Pre-task context-seed checkpoints may be introduced later **only** if representative benchmarks prove net cost and latency gains after invalidation and cleanup overhead; if adopted, seeds must be immutable pre-task context snapshots (never live process images), strictly bound to `(effectivePolicy, model/toolContract, wikiCommitSha, harnessSlotGen)`, and never interpreted as rolling back external state.
+- **Idle-capacity Knowledge Distillation:** When `decision.ask` flags a post, Steering Card answer, or worker note as contextually valuable, Gateway enqueues it for a low-priority **Knowledge Distiller** job running on spare pool capacity. The Distiller updates concise topic briefs in Gateway's **Internal Working Wiki** (local-only Git, diffable and trivially `git revert`-able) and periodically nominates mature patterns for deliberate promotion into the external GitHub Knowledge Repo.
+- **Pre-dispatch token & non-LLM budget reservations:**
+  - Gateway reserves spend **before** dispatch across `(threadLineage, routine, fleet)`—accounting for routing, retries, and child threads so concurrent workers cannot oversubscribe caps and ambiguous provider calls never silently refund spend. Soft limits emit a Steering Card (*continue, narrow scope, or park*); hard circuit breakers pause execution to prevent overnight quota exhaustion.
+  - Separately bound non-LLM work (attempts, concurrency, wall-clock), deduplicate event deliveries, suppress self-generated no-progress wakes, reserve headroom for operator steering and recovery, and open provider outage circuit breakers (admitting zero model work until bounded health probes recover).
+  - Under quota pressure, Gateway sheds low-priority background work (Knowledge Distillation, non-critical sweeps) first while preserving interactive operator threads and Steering Cards.
 
 ---
 
-## 8. Anti-Graveyard Sweeps & Operator Dashboard
+## 8. Forum Lenses, Anti-Graveyard Sweeps & Lean Delivery Scope
 
+- **Forum Lenses (presentation filtering, never hidden authority):**
+  - **`Operator Inbox` (default):** Operator-authored threads, prioritized **Steering Cards** waiting for answers (submitting one advances cleanly to the next), completed Thread Replies with 1-click **Mode Toggle**, **Preempt**, **Follow-Up**, and **Resolve/Archive**, plus any **persistent actionable exceptions** escalated from automated Routines.
+  - **`Automated / Routines`:** Mechanical Routine threads, schedules, evaluator verdicts, and audit trails—filtered out of the default inbox unless escalated.
+  - **`Global Agenda` & `Fleet Topology`:** Unified priority DAG, active worker pool (`busy / max`), fleet health & squawk strip, and direct drill-down into the [Control Plane Observatory](control-plane-and-ui.md) and [Ownership & Topology](ownership-and-topology.md).
 - **Scheduled Moderator Sweeps:** Periodic `decision.ask`-gated sweeps scan threads where agents already replied to catch unharvested action items before they rot—auto-closing quiet `Discuss` threads after knowledge checks, bundling quiet `Plan` threads into a single periodic Sweep Steering Card, and flagging stalled `Autopilot` items.
-- **Prioritized Slow-Chat Inbox (Web Workbench):**
-  - **At-a-Glance Health Strip:** Active worker pool (`busy / max`), Agenda counts (`Autopilot` vs. `Plan`), fleet health & squawk indicator, and pending Steering Card badge.
-  - **Primary Inbox View:** Prioritized queue of **Steering Cards** to answer sequentially (submitting one advances cleanly to the next and resumes the worker), paired with **Completed Thread Replies** offering 1-click **Mode Toggle**, **Preempt**, **Follow-Up**, and **Resolve/Archive**.
-  - **Global Agenda & Routines View:** Unified priority DAG, active Routine schedules/state machines, and linked execution attachments.
-  - **Fleet Topology & Live Drill-Down:** Direct link into the existing [Control Plane Observatory](control-plane-and-ui.md) and [Ownership & Topology](ownership-and-topology.md) views whenever raw session inspection or claim settlement is needed.
+- **Lean v1 vs. Deferred Scope:** To uphold Aperture's lean-by-default invariant, autonomous orchestration ships incrementally without making every optional component a v1 prerequisite:
+
+| Mandatory for Autonomous v1 | Optional / Deferred Past v1 |
+|---|---|
+| Single authoritative writer and active Tier 1 backend per deployment; transactional admission, deduplication, and dispatch; bounded queues, authority checks, and durable effect receipts. | Full feature parity across embedded and full PostgreSQL modes; separate S3 object-store container; `pgvector` semantic retrieval; pre-task context-seed pools. |
+| Verified off-host whole-system backup of non-regenerable state; safe-start recovery and background reconciliation ([Gateway](gateway.md)); real fresh-host restore drill in CI. | Always-on WAL PITR and automated HA failover (ambiguous external effects pause automatic replay as `outcome-unknown` while staying inspectable and resolvable by the operator or a repair agent). |
+| Bounded single-writer upgrade drain and real mixed-version rollback (`N-1 → N → N+1 → N`, crash-testing in-flight effects and rollback after state writes). | Schema contraction *after* the rollback window closes; extended fleet soak drills beyond per-OS PR validation. |
+| Cheap paginated Inbox projection with a measured local p95 latency target at stated fleet size/load (separate from WAN/SSE delivery) and consistent snapshot reload on cursor gap. | Optional read-only Inbox enrichments backed by vector search or Grafana deep links (strictly degraded-safe, never runtime dependencies). |
 
 ---
 
@@ -131,6 +156,8 @@ To eliminate both "which chat did I discuss that in?" and unreliable auto-memory
 - **Not an automatic external issue mirror:** External repository trackers never auto-populate the Global Agenda.
 - **Zero fifth host daemon & zero LLM inside Gateway Hub:** `decision.ask` and Moderators run on containerized AHP Hosts using existing Vault auth; Gateway Hub stays deterministic.
 - **No silent mutations to GitHub repos:** Neither raw operational state nor auto-memory writes directly to the operator's Knowledge or Harness repositories.
+- **No observability runtime dependencies or premature schema contraction:** Grafana and live telemetry must never become runtime dependencies of the Inbox or scheduler, and relational schema contraction is never permitted before the cross-release rollback window closes.
+- **Always bootable & always repairable (never lock out the operator):** Contract mismatches, version rollbacks, missing provenance, or backup restores never prevent Gateway from starting or block operator-directed agents from diagnosing, reconciling, or running explicit, backed-up, version-aware migration or repair—pausing only affected unattended background autonomy (and blocking ordinary older-serializer writes on incompatible breaking-`schemaVersion` records so newer state cannot be corrupted).
 
 ## See Also
 
