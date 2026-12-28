@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import {
-  appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync,
+  appendFileSync, chmodSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync,
+  rmSync, statSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -15,6 +16,90 @@ export const DEFAULT_ARCHIVE_RETENTION_DAYS = 90;
 export const DEFAULT_ARCHIVE_BUDGET_BYTES = 512 * 1024 * 1024; // 512 MiB per writer stream
 export const DEFAULT_SEGMENT_MAX_BYTES = 512 * 1024; // 512 KiB per NDJSON segment
 const FAILURE_RESERVE_RATIO = 0.2;
+const MAX_RECENT_RECORD_IDS = 2048;
+const LOCK_FRESH_GRACE_MS = 5000;
+
+function sleepSyncMs(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+export function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+/**
+ * Publishes a lockfile atomically with complete metadata so concurrent processes never observe
+ * an empty/partially written lock file, and reclaims ONLY locks whose recorded owner PID is dead.
+ */
+export function acquireExclusiveLock(lockPath, meta, { maxAttempts = 25, retryBaseMs = 15, nowMs = Date.now() } = {}) {
+  const payload = `${JSON.stringify({ pid: process.pid, ...meta, acquiredAt: new Date(nowMs).toISOString() })}\n`;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    if (process.platform !== 'win32') {
+      const tmp = `${lockPath}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`;
+      try {
+        writeFileSync(tmp, payload, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+        try { chmodSync(tmp, 0o600); } catch { /* Best-effort POSIX tightening. */ }
+        linkSync(tmp, lockPath);
+        unlinkSync(tmp);
+        return () => { try { rmSync(lockPath, { force: true }); } catch { /* Best-effort release. */ } };
+      } catch (err) {
+        try { rmSync(tmp, { force: true }); } catch { /* Best-effort cleanup. */ }
+        if (err?.code !== 'EEXIST') throw err;
+      }
+    } else {
+      try {
+        writeFileSync(lockPath, payload, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+        return () => { try { rmSync(lockPath, { force: true }); } catch { /* Best-effort release. */ } };
+      } catch (err) {
+        if (err?.code !== 'EEXIST') throw err;
+      }
+    }
+
+    // Lock exists: inspect owner PID; reclaim ONLY if parsed PID is confirmed dead (never on live PID or fresh unreadable file).
+    let reclaimDeadOwner = false;
+    try {
+      const st = statSync(lockPath);
+      const raw = readFileSync(lockPath, 'utf8');
+      if (raw.trim().length > 0) {
+        const parsed = JSON.parse(raw);
+        if (Number.isInteger(parsed?.pid) && parsed.pid !== process.pid && !isProcessAlive(parsed.pid)) {
+          reclaimDeadOwner = true;
+        }
+      } else if (Date.now() - st.mtimeMs > LOCK_FRESH_GRACE_MS) {
+        // Only treat an empty file as abandoned after the fresh-creation grace window.
+        reclaimDeadOwner = false;
+      }
+    } catch {
+      // Never treat unreadable lock metadata as proof of abandonment; wait for writer to finish.
+      reclaimDeadOwner = false;
+    }
+
+    if (reclaimDeadOwner) {
+      try { rmSync(lockPath, { force: true }); } catch { /* Retry on next attempt. */ }
+      continue;
+    }
+    if (attempt + 1 < maxAttempts) {
+      sleepSyncMs(Math.min(100, retryBaseMs + attempt * 5));
+    }
+  }
+  throw new Error(`Could not acquire exclusive lock: ${lockPath}`);
+}
+
+function withJournalLock(stateDir, fn, { nowMs = Date.now() } = {}) {
+  ensurePrivateDir(stateDir);
+  const release = acquireExclusiveLock(join(stateDir, '.journal.lock'), { scope: 'journal' }, { nowMs });
+  try {
+    return fn();
+  } finally {
+    release();
+  }
+}
 
 // Monotonic non-reusable segment names separated by routine ('r') vs. failure ('f') class
 // so routine writes never evict protected failure evidence and evicted names are never reused.
@@ -104,29 +189,57 @@ export function updateTelemetryConfig(stateDir, patch) {
 }
 
 /**
- * Loads or initializes the unique per-installation writer identity.
+ * Loads or initializes the unique per-installation writer identity without clobbering concurrent initializers.
  * Preserved across restarts; independent installations / reimages get a new identity.
  */
 export function ensureWriterIdentity(stateDir, { nowMs = Date.now() } = {}) {
   ensurePrivateDir(stateDir);
   const idPath = writerIdentityPath(stateDir);
-  if (existsSync(idPath)) {
+  const readExisting = () => {
+    if (!existsSync(idPath)) return null;
     const doc = readVersionedState(idPath, { supportedVersion: TELEMETRY_SCHEMA_VERSION, label: 'writer-identity' });
     if (typeof doc.writerId === 'string' && doc.writerId && typeof doc.installationId === 'string' && doc.installationId) {
       return doc;
     }
-  }
+    return null;
+  };
+  const existing = readExisting();
+  if (existing) return existing;
+
   const identity = {
     schemaVersion: TELEMETRY_SCHEMA_VERSION,
     writerId: `w-${randomBytes(8).toString('hex')}`,
     installationId: randomUUID(),
     createdAt: new Date(nowMs).toISOString(),
   };
-  writeVersionedStateAtomic(idPath, identity, {
-    supportedVersion: TELEMETRY_SCHEMA_VERSION,
-    label: 'writer-identity',
-  });
-  return identity;
+  const payload = `${JSON.stringify(identity, null, 2)}\n`;
+  if (process.platform !== 'win32') {
+    const tmp = `${idPath}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`;
+    try {
+      writeFileSync(tmp, payload, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+      try { chmodSync(tmp, 0o600); } catch { /* Best-effort POSIX tightening. */ }
+      linkSync(tmp, idPath);
+      unlinkSync(tmp);
+      return identity;
+    } catch (err) {
+      try { rmSync(tmp, { force: true }); } catch { /* Best-effort cleanup. */ }
+      if (err?.code === 'EEXIST') {
+        const winner = readExisting();
+        if (winner) return winner;
+      }
+      throw err;
+    }
+  }
+  try {
+    writeFileSync(idPath, payload, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+    return identity;
+  } catch (err) {
+    if (err?.code === 'EEXIST') {
+      const winner = readExisting();
+      if (winner) return winner;
+    }
+    throw err;
+  }
 }
 
 export function loadJournalState(stateDir) {
@@ -140,12 +253,14 @@ export function loadJournalState(stateDir) {
       unreadGapCount: 0,
       lastGapReason: null,
       lastPrunedAt: null,
+      recentRecordIds: [],
     };
   }
   const loaded = readVersionedState(stPath, { supportedVersion: TELEMETRY_SCHEMA_VERSION, label: 'journal-state' });
   return {
     ...loaded,
     nextSegmentSeq: Number.isInteger(loaded.nextSegmentSeq) && loaded.nextSegmentSeq >= 1 ? loaded.nextSegmentSeq : 1,
+    recentRecordIds: Array.isArray(loaded.recentRecordIds) ? loaded.recentRecordIds : [],
   };
 }
 
@@ -209,12 +324,11 @@ function dayStringToEndMs(dayStr) {
   return Date.UTC(y, m, d, 23, 59, 59, 999);
 }
 
-/**
- * Enforces finite age (7d default) and byte (64 MiB default) budgets on owned local segments.
- * Expire by age first; when evicting by byte pressure, `allowEvictFailures = false` protects
- * failure ('f') segments from ever being displaced by routine ('r') traffic.
- */
-export function pruneLocalJournal(stateDir, {
+function hasAnyExpiredSegment(segments, cutoffMs) {
+  return segments.some(s => dayStringToEndMs(s.day) < cutoffMs && s.mtimeMs < cutoffMs);
+}
+
+function pruneLocalJournalUnlocked(stateDir, {
   nowMs = Date.now(),
   retentionDays = null,
   budgetBytes = null,
@@ -278,11 +392,14 @@ export function pruneLocalJournal(stateDir, {
   return { evictedCount, evictedBytes, totalBytes };
 }
 
+export function pruneLocalJournal(stateDir, opts = {}) {
+  return withJournalLock(stateDir, () => pruneLocalJournalUnlocked(stateDir, opts), { nowMs: opts.nowMs });
+}
+
 /**
  * Records a single allowlisted operational telemetry record into the local NDJSON journal.
- * Honors opt-out (`enabled: false`), runs age expiry independently of byte pressure,
- * isolates routine ('r') and failure ('f') segments so routine traffic never evicts failure evidence,
- * and uses monotonically increasing non-reusable segment sequence IDs.
+ * Serializes pruning, deduplication, sequence allocation, and append across CLI processes,
+ * deduplicates retries before pruning/appending, and protects failure segments from routine eviction.
  */
 export function recordLocalTelemetry(rawRecord, {
   stateDir = defaultTelemetryStateDir(),
@@ -294,80 +411,98 @@ export function recordLocalTelemetry(rawRecord, {
   }
 
   const identity = ensureWriterIdentity(stateDir, { nowMs });
+  const hasExplicitRecordId = typeof rawRecord?.recordId === 'string' && rawRecord.recordId.length > 0;
   const record = admitTelemetryRecord(rawRecord, { defaultInstallationId: identity.installationId });
   const line = `${JSON.stringify(record)}\n`;
   const lineBytes = Buffer.byteLength(line, 'utf8');
 
-  ensurePrivateDir(segmentsDir(stateDir));
+  return withJournalLock(stateDir, () => {
+    ensurePrivateDir(segmentsDir(stateDir));
 
-  // Enforce age retention independently of byte pressure whenever the oldest segment is expired.
-  const segsInitial = listLocalSegments(stateDir);
-  const cutoffMs = nowMs - cfg.localRetentionDays * 86_400_000;
-  if (segsInitial.length > 0 && dayStringToEndMs(segsInitial[0].day) < cutoffMs && segsInitial[0].mtimeMs < cutoffMs) {
-    pruneLocalJournal(stateDir, { nowMs, ageOnly: true });
-  }
+    // Deduplicate caller-supplied retried recordIds before pruning or appending so replays never evict fresh evidence.
+    if (hasExplicitRecordId) {
+      const stateBefore = loadJournalState(stateDir);
+      const recentIds = stateBefore.recentRecordIds || [];
+      if (recentIds.includes(record.recordId)) {
+        return { recorded: false, duplicate: true, reason: 'duplicate-record-id', recordId: record.recordId, record };
+      }
+    }
 
-  const segsBefore = listLocalSegments(stateDir);
-  const currentTotal = segsBefore.reduce((sum, s) => sum + s.size, 0);
-  const routineCap = Math.floor(cfg.localBudgetBytes * (1 - FAILURE_RESERVE_RATIO));
-  const priorityFailure = isPriorityFailureRecord(record);
-  const segClass = priorityFailure ? 'f' : 'r';
+    // Enforce age retention across ALL segments independently of byte pressure.
+    const segsInitial = listLocalSegments(stateDir);
+    const cutoffMs = nowMs - cfg.localRetentionDays * 86_400_000;
+    if (hasAnyExpiredSegment(segsInitial, cutoffMs)) {
+      pruneLocalJournalUnlocked(stateDir, { nowMs, ageOnly: true });
+    }
 
-  if (!priorityFailure) {
-    // Routine writes may only evict older routine segments and drop cleanly once routine cap is saturated.
-    if (currentTotal + lineBytes > routineCap) {
-      const pruned = pruneLocalJournal(stateDir, {
+    const segsBefore = listLocalSegments(stateDir);
+    const currentTotal = segsBefore.reduce((sum, s) => sum + s.size, 0);
+    const routineCap = Math.floor(cfg.localBudgetBytes * (1 - FAILURE_RESERVE_RATIO));
+    const priorityFailure = isPriorityFailureRecord(record);
+    const segClass = priorityFailure ? 'f' : 'r';
+
+    if (!priorityFailure) {
+      if (currentTotal + lineBytes > routineCap) {
+        const pruned = pruneLocalJournalUnlocked(stateDir, {
+          nowMs,
+          budgetBytes: routineCap,
+          reserveBytes: lineBytes,
+          allowEvictFailures: false,
+        });
+        if (pruned.totalBytes + lineBytes > routineCap) {
+          const prev = loadJournalState(stateDir);
+          saveJournalState(stateDir, {
+            droppedCount: (prev.droppedCount || 0) + 1,
+            lastGapReason: 'routine-sample-dropped-for-failure-headroom',
+          });
+          return { recorded: false, reason: 'dropped-routine-headroom', recordId: record.recordId };
+        }
+      }
+    } else if (currentTotal + lineBytes > cfg.localBudgetBytes) {
+      const pruned = pruneLocalJournalUnlocked(stateDir, {
         nowMs,
-        budgetBytes: routineCap,
+        budgetBytes: cfg.localBudgetBytes,
         reserveBytes: lineBytes,
-        allowEvictFailures: false,
+        allowEvictFailures: true,
       });
-      if (pruned.totalBytes + lineBytes > routineCap) {
+      if (pruned.totalBytes + lineBytes > cfg.localBudgetBytes) {
         const prev = loadJournalState(stateDir);
         saveJournalState(stateDir, {
           droppedCount: (prev.droppedCount || 0) + 1,
-          lastGapReason: 'routine-sample-dropped-for-failure-headroom',
+          lastGapReason: 'local-budget-exhausted',
         });
-        return { recorded: false, reason: 'dropped-routine-headroom', recordId: record.recordId };
+        return { recorded: false, reason: 'dropped-budget-exhausted', recordId: record.recordId };
       }
     }
-  } else if (currentTotal + lineBytes > cfg.localBudgetBytes) {
-    // Priority failures evict routine segments first, then oldest failure segments only if full budget is hit.
-    const pruned = pruneLocalJournal(stateDir, {
-      nowMs,
-      budgetBytes: cfg.localBudgetBytes,
-      reserveBytes: lineBytes,
-      allowEvictFailures: true,
-    });
-    if (pruned.totalBytes + lineBytes > cfg.localBudgetBytes) {
-      const prev = loadJournalState(stateDir);
-      saveJournalState(stateDir, {
-        droppedCount: (prev.droppedCount || 0) + 1,
-        lastGapReason: 'local-budget-exhausted',
-      });
-      return { recorded: false, reason: 'dropped-budget-exhausted', recordId: record.recordId };
+
+    const day = formatDayUtc(Date.parse(record.ts));
+    const segsNow = listLocalSegments(stateDir);
+    const matching = segsNow.filter(s => s.day === day && s.segClass === segClass);
+    let targetSeg = matching.length > 0 ? matching[matching.length - 1] : null;
+    const statePatch = {};
+    if (hasExplicitRecordId) {
+      const st = loadJournalState(stateDir);
+      statePatch.recentRecordIds = [...(st.recentRecordIds || []), record.recordId].slice(-MAX_RECENT_RECORD_IDS);
     }
-  }
+    if (!targetSeg || targetSeg.size + lineBytes > cfg.segmentMaxBytes) {
+      const st = loadJournalState(stateDir);
+      const highestExisting = segsNow.reduce((max, s) => Math.max(max, s.seq), 0);
+      const nextSeq = Math.max(st.nextSegmentSeq || 1, highestExisting + 1);
+      statePatch.nextSegmentSeq = nextSeq + 1;
+      const name = `seg-${day}-${segClass}-${String(nextSeq).padStart(6, '0')}.ndjson`;
+      targetSeg = { name, fullPath: join(segmentsDir(stateDir), name), day, segClass, seq: nextSeq, size: 0 };
+    }
 
-  const day = formatDayUtc(Date.parse(record.ts));
-  const segsNow = listLocalSegments(stateDir);
-  const matching = segsNow.filter(s => s.day === day && s.segClass === segClass);
-  let targetSeg = matching.length > 0 ? matching[matching.length - 1] : null;
-  if (!targetSeg || targetSeg.size + lineBytes > cfg.segmentMaxBytes) {
-    const st = loadJournalState(stateDir);
-    const highestExisting = segsNow.reduce((max, s) => Math.max(max, s.seq), 0);
-    const nextSeq = Math.max(st.nextSegmentSeq || 1, highestExisting + 1);
-    saveJournalState(stateDir, { nextSegmentSeq: nextSeq + 1 });
-    const name = `seg-${day}-${segClass}-${String(nextSeq).padStart(6, '0')}.ndjson`;
-    targetSeg = { name, fullPath: join(segmentsDir(stateDir), name), day, segClass, seq: nextSeq, size: 0 };
-  }
+    appendFileSync(targetSeg.fullPath, line, { encoding: 'utf8', mode: 0o600 });
+    if (process.platform !== 'win32') {
+      try { chmodSync(targetSeg.fullPath, 0o600); } catch { /* Best-effort POSIX tightening. */ }
+    }
+    if (Object.keys(statePatch).length > 0) {
+      saveJournalState(stateDir, statePatch);
+    }
 
-  appendFileSync(targetSeg.fullPath, line, { encoding: 'utf8', mode: 0o600 });
-  if (process.platform !== 'win32') {
-    try { chmodSync(targetSeg.fullPath, 0o600); } catch { /* Best-effort POSIX tightening. */ }
-  }
-
-  return { recorded: true, recordId: record.recordId, segment: targetSeg.name, record };
+    return { recorded: true, recordId: record.recordId, segment: targetSeg.name, record };
+  }, { nowMs });
 }
 
 export function matchesTelemetryFilter(record, filter = {}) {
@@ -416,13 +551,16 @@ export function queryLocalTelemetry(rawFilter = {}, {
   nowMs = Date.now(),
 } = {}) {
   const filter = normalizeQueryFilter(rawFilter);
-  // Enforce age retention even on idle low-volume devices before serving queries.
+  // Enforce age retention across ALL segments even on idle low-volume devices before serving queries.
   const cfg = loadTelemetryConfig(stateDir);
   const initialSegs = listLocalSegments(stateDir);
   const cutoffMs = nowMs - cfg.localRetentionDays * 86_400_000;
-  if (initialSegs.length > 0 && dayStringToEndMs(initialSegs[0].day) < cutoffMs && initialSegs[0].mtimeMs < cutoffMs) {
+  if (hasAnyExpiredSegment(initialSegs, cutoffMs)) {
     pruneLocalJournal(stateDir, { nowMs, ageOnly: true });
   }
+  const identity = existsSync(writerIdentityPath(stateDir))
+    ? readVersionedState(writerIdentityPath(stateDir), { supportedVersion: TELEMETRY_SCHEMA_VERSION, label: 'writer-identity' })
+    : null;
   const segments = listLocalSegments(stateDir);
   const state = loadJournalState(stateDir);
   const seenIds = new Set();
@@ -437,7 +575,7 @@ export function queryLocalTelemetry(rawFilter = {}, {
     try {
       text = readFileSync(seg.fullPath, 'utf8');
     } catch (err) {
-      gaps.push({ segment: seg.name, reason: 'read-error', error: err.message });
+      gaps.push({ segment: seg.name, reason: 'read-error', code: err?.code || 'EIO' });
       continue;
     }
     const lines = text.split(/\r?\n/u);
@@ -465,8 +603,12 @@ export function queryLocalTelemetry(rawFilter = {}, {
   const truncated = matched.length > filter.limit;
   const records = truncated ? matched.slice(matched.length - filter.limit) : matched;
 
+  const writerId = identity?.writerId || null;
+  const droppedCount = state.droppedCount || 0;
+  const evictedSegments = state.evictedSegments || 0;
   return {
     source: 'local',
+    writerId,
     segmentCount: segments.length,
     totalBytes: segments.reduce((sum, s) => sum + s.size, 0),
     totalRead,
@@ -474,8 +616,9 @@ export function queryLocalTelemetry(rawFilter = {}, {
     truncated,
     availableFrom,
     availableTo,
-    droppedCount: state.droppedCount || 0,
-    evictedSegments: state.evictedSegments || 0,
+    droppedCount,
+    evictedSegments,
+    lossByWriter: writerId ? { [writerId]: { droppedCount, evictedSegments } } : {},
     gaps,
     records,
   };

@@ -55,16 +55,27 @@ describe('Phase 6.1 local-first telemetry & portable sync-root ZIP archives', ()
     assert.equal(okMetric.metricType, 'histogram');
     assert.equal(okMetric.labels.track, 'current');
 
-    // High-cardinality orchestration/container IDs are forbidden as metric labels.
-    for (const badLabel of ['threadId', 'sessionId', 'runId', 'venueId', 'evalId', 'containerId', 'generation']) {
+    // High-cardinality and unallowlisted metric labels are rejected by the strict low-cardinality allowlist.
+    for (const badLabel of ['threadId', 'sessionId', 'runId', 'venueId', 'evalId', 'containerId', 'generation', 'requestId']) {
       assert.throws(() => admitTelemetryRecord({
         kind: 'metric',
         component: 'gateway',
         metricName: 'active_runs',
         value: 1,
         labels: { [badLabel]: 'x-1' },
-      }), /High-cardinality label/u);
+      }), /not on the bounded low-cardinality metric label allowlist/u);
     }
+
+    // Short credentials (e.g. Basic YTpi) and secret-shaped metric label keys are rejected.
+    const shortBasic = ['Bas', 'ic ', 'YTpi'].join('');
+    assert.throws(() => admitTelemetryRecord({
+      kind: 'event', component: 'vault', eventType: 'auth.fail', attrs: { reason: shortBasic },
+    }), /Rejected unsafe value/u);
+
+    const tokenKey = ['ghp', '_', 'A'.repeat(24)].join('');
+    assert.throws(() => admitTelemetryRecord({
+      kind: 'metric', component: 'gateway', metricName: 'active_runs', value: 1, labels: { [tokenKey]: '1' },
+    }), /Rejected unsafe metric label key/u);
 
     // Unallowlisted event attributes (prompts, transcripts, headers) are rejected.
     assert.throws(() => admitTelemetryRecord({
@@ -119,7 +130,7 @@ describe('Phase 6.1 local-first telemetry & portable sync-root ZIP archives', ()
     for (const sepLabel of ['thread_id', 'session-id', 'container.id']) {
       assert.throws(() => admitTelemetryRecord({
         kind: 'metric', component: 'gateway', metricName: 'active_runs', value: 1, labels: { [sepLabel]: 'x' },
-      }), /High-cardinality label/u);
+      }), /not on the bounded low-cardinality metric label allowlist/u);
     }
   });
 
@@ -164,6 +175,10 @@ describe('Phase 6.1 local-first telemetry & portable sync-root ZIP archives', ()
     const parsedBreaking = parseStoredTelemetryRecord(breakingLine);
     assert.equal(parsedBreaking.ok, false);
     assert.equal(parsedBreaking.reason, 'unsupported-schema-version');
+
+    // Stored records missing persisted recordId or ts must fail as gaps rather than synthesizing fresh IDs/timestamps.
+    assert.equal(parseStoredTelemetryRecord(JSON.stringify({ schemaVersion: 1, kind: 'event', ts: '2026-12-28T00:00:00.000Z', component: 'x', eventType: 'y' })).reason, 'missing-record-id');
+    assert.equal(parseStoredTelemetryRecord(JSON.stringify({ schemaVersion: 1, recordId: 'r-no-ts', kind: 'event', component: 'x', eventType: 'y' })).reason, 'missing-or-invalid-timestamp');
 
     // Config RMW preserves N+1 unknown fields and refuses breaking v2.
     const stateDir = makeTmp('tel-cfg-');
@@ -218,7 +233,7 @@ describe('Phase 6.1 local-first telemetry & portable sync-root ZIP archives', ()
       release: { suite: 'aperture-harness', track: 'current', revision: 'rev-a' },
     }, { stateDir });
     assert.equal(r1.recorded, true);
-    recordLocalTelemetry({
+    const r1Dup = recordLocalTelemetry({
       recordId: 'dup-1',
       kind: 'event',
       ts: '2026-12-28T10:00:00.000Z',
@@ -226,6 +241,8 @@ describe('Phase 6.1 local-first telemetry & portable sync-root ZIP archives', ()
       eventType: 'update.applied',
       release: { suite: 'aperture-harness', track: 'current', revision: 'rev-a' },
     }, { stateDir });
+    assert.equal(r1Dup.recorded, false);
+    assert.equal(r1Dup.duplicate, true);
     recordLocalTelemetry({
       recordId: 'err-1',
       kind: 'event',
@@ -467,38 +484,49 @@ describe('Phase 6.1 local-first telemetry & portable sync-root ZIP archives', ()
     assert.notEqual(freshWrite.segment, firstSegName, 'Monotonic segment IDs must never be reused after eviction');
   });
 
-  test('regression: destination-scoped chunked sealing, gap-only archives, null-manifest, and staging cleanup', () => {
-    const stateDir = makeTmp('tel-reg-archive-');
+  test('regression: destination-scoped chunked sealing across multiple sync roots', () => {
+    const stateDir = makeTmp('tel-reg-chunk-');
     const syncA = makeTmp('tel-sync-a-');
     const syncB = makeTmp('tel-sync-b-');
     const baseMs = Date.parse('2026-12-28T18:00:00.000Z');
-    for (let i = 0; i < 20; i++) {
+    for (let i = 0; i < 10; i++) {
       recordLocalTelemetry({
         kind: 'event',
         ts: new Date(baseMs + i * 1000).toISOString(),
         component: 'gantry',
         eventType: 'bulk.sample',
-        attrs: { reason: 'm'.repeat(180) },
+        attrs: { reason: 'm'.repeat(240) },
       }, { stateDir, nowMs: baseMs + i * 1000 });
     }
     const sealA = sealTelemetryArchive({ stateDir, syncRoot: syncA, machineId: 'box-1', nowMs: baseMs + 60_000, maxChunkBytes: 4096 });
     assert.equal(sealA.sealed, true);
     assert.ok(sealA.chunkCount >= 2, 'Backlog exceeding maxChunkBytes must seal into multiple bounded ZIP chunks');
-    assert.equal(sealA.recordCount, 20);
+    assert.equal(sealA.recordCount, 10);
 
-    // Switching destination to syncB must NOT report nothing-new!
     const sealB = sealTelemetryArchive({ stateDir, syncRoot: syncB, machineId: 'box-1', nowMs: baseMs + 61_000, maxChunkBytes: 4096 });
     assert.equal(sealB.sealed, true);
-    assert.equal(sealB.recordCount, 20);
+    assert.equal(sealB.recordCount, 10);
+    assert.equal(queryArchiveTelemetry({}, { syncRoot: syncA }).records.length, 10);
+  });
 
-    // Append only an unreadable breaking v2 line -> must publish a gap-only archive before advancing cursor, and query must surface it!
+  test('regression: gap-only archives, null-manifest safety, and dead-owner staging reclamation', () => {
+    const stateDir = makeTmp('tel-reg-gaps-');
+    const syncA = makeTmp('tel-sync-gaps-');
+    const baseMs = Date.parse('2026-12-28T19:00:00.000Z');
+    recordLocalTelemetry({
+      kind: 'event',
+      ts: new Date(baseMs).toISOString(),
+      component: 'gantry',
+      eventType: 'seed.ok',
+    }, { stateDir, nowMs: baseMs });
+    sealTelemetryArchive({ stateDir, syncRoot: syncA, machineId: 'box-1', nowMs: baseMs + 1000 });
+
     const segs = readdirSync(join(stateDir, 'segments')).sort();
-    appendFileSync(join(stateDir, 'segments', segs[segs.length - 1]), `${JSON.stringify({ schemaVersion: 2, kind: 'event', ts: new Date(baseMs + 70_000).toISOString(), component: 'x', eventType: 'y' })}\n`);
-    const gapSeal = sealTelemetryArchive({ stateDir, syncRoot: syncA, machineId: 'box-1', nowMs: baseMs + 75_000 });
+    appendFileSync(join(stateDir, 'segments', segs[segs.length - 1]), `${JSON.stringify({ schemaVersion: 2, kind: 'event', ts: new Date(baseMs + 5000).toISOString(), component: 'x', eventType: 'y' })}\n`);
+    const gapSeal = sealTelemetryArchive({ stateDir, syncRoot: syncA, machineId: 'box-1', nowMs: baseMs + 6000 });
     assert.equal(gapSeal.sealed, true);
     assert.equal(gapSeal.manifest.gapOnly, true);
 
-    // Drop a valid ZIP whose manifest.json is JSON `null` + an abandoned writer-owned staging file.
     const id = ensureWriterIdentity(stateDir);
     const dirA = writerStreamDir(syncA, 'box-1', id.writerId);
     const nullManifestZip = createZipBuffer([
@@ -508,15 +536,13 @@ describe('Phase 6.1 local-first telemetry & portable sync-root ZIP archives', ()
     writeFileSync(join(dirA, '20261228T230000Z-000999-nullman.zip'), nullManifestZip);
     const abandonedStaging = join(dirA, `.staging.${id.writerId}.99999999.deadbeef.tmp`);
     writeFileSync(abandonedStaging, 'abandoned-partial');
-    utimesSync(abandonedStaging, new Date(baseMs - 600_000), new Date(baseMs - 600_000));
 
     const qSyncA = queryArchiveTelemetry({}, { syncRoot: syncA });
-    assert.equal(qSyncA.records.length, 20);
+    assert.equal(qSyncA.records.length, 1);
     assert.ok(qSyncA.gaps.some(g => g.reason === 'invalid-manifest-shape'), 'JSON null manifest must be reported as a gap, not throw');
     assert.ok(qSyncA.gaps.some(g => g.reason === 'unsupported-schema-version'), 'Seal-time manifest gaps must surface in offline queries');
 
-    // Next prune/seal reclaims the abandoned writer-owned staging file cleanly.
-    const postSeal = sealTelemetryArchive({ stateDir, syncRoot: syncA, machineId: 'box-1', nowMs: baseMs + 80_000 });
+    const postSeal = sealTelemetryArchive({ stateDir, syncRoot: syncA, machineId: 'box-1', nowMs: baseMs + 10_000 });
     assert.equal(postSeal.sealed, false);
     assert.equal(postSeal.pruned.reclaimedStaging, 1);
   });

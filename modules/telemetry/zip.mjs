@@ -215,6 +215,9 @@ export function readZipBuffer(buf, {
     const compressed = buf.subarray(dataStart, dataEnd);
     let data;
     if (method === METHOD_STORE) {
+      if (compSize !== uncompSize) {
+        throw new Error(`ZIP STORE size mismatch for '${name}' (comp=${compSize}, uncomp=${uncompSize})`);
+      }
       data = Buffer.from(compressed);
     } else if (method === METHOD_DEFLATE) {
       data = inflateRawSync(compressed, { maxOutputLength: maxTotalUncompressedBytes - totalUncompressed });

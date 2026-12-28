@@ -7,8 +7,8 @@ import { join, resolve } from 'node:path';
 import { assertValidMachineId } from '../gantry/maintenance.mjs';
 import { readVersionedState, writeVersionedStateAtomic } from '../state-contract.mjs';
 import {
-  defaultTelemetryStateDir, ensureWriterIdentity, listLocalSegments, loadJournalState, loadTelemetryConfig,
-  matchesTelemetryFilter, normalizeQueryFilter,
+  acquireExclusiveLock, defaultTelemetryStateDir, ensureWriterIdentity, isProcessAlive,
+  listLocalSegments, loadJournalState, loadTelemetryConfig, matchesTelemetryFilter, normalizeQueryFilter,
 } from './journal.mjs';
 import { parseStoredTelemetryRecord, TELEMETRY_SCHEMA_VERSION } from './schema.mjs';
 import { createZipBuffer, readZipBuffer } from './zip.mjs';
@@ -18,8 +18,8 @@ import { createZipBuffer, readZipBuffer } from './zip.mjs';
 const ARCHIVE_FILE_RE = /^(\d{8}T\d{6}Z)-(\d{6})-([A-Za-z0-9_-]{4,24})(?:-([0-9a-f]{8}))?\.zip$/u;
 const SAFE_WRITER_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{1,63}$/u;
 const STAGING_RE = /^\.staging\.([A-Za-z0-9._-]+)\.(\d+)\.[0-9a-f]+\.tmp$/u;
-const STALE_STAGING_MS = 5 * 60 * 1000;
 export const DEFAULT_MAX_SEAL_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MiB uncompressed per ZIP chunk (<< 16 MiB RAM & 32 MiB reader cap)
+const MAX_SINGLE_RECORD_LINE_BYTES = 64 * 1024; // 64 KiB cap for a single complete NDJSON line
 
 function sha256Hex(buf) {
   return createHash('sha256').update(buf).digest('hex');
@@ -29,16 +29,6 @@ function formatUtcCompact(ms) {
   const d = new Date(ms);
   const pad = n => String(n).padStart(2, '0');
   return `${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}T${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}Z`;
-}
-
-function isPidAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return err?.code === 'EPERM';
-  }
 }
 
 function archiveStatePath(stateDir) {
@@ -67,17 +57,24 @@ export function loadArchiveState(stateDir) {
 }
 
 /**
- * Replaces the known stream checkpoint cleanly (never resurrecting evicted segment keys via recursive merge)
- * while preserving unknown N+1 fields on the outer state document.
+ * Updates the known stream checkpoint while preserving unknown N+1 fields on BOTH the outer
+ * state document and the stream object, replacing only `sealedOffsets` wholesale so evicted keys stay pruned.
  */
 function saveStreamCheckpoint(stateDir, streamKey, checkpoint, { lastSealedAt, lastArchiveName } = {}) {
   const p = archiveStatePath(stateDir);
   const existing = loadArchiveState(stateDir);
-  const nextStreams = { ...existing.streams, [streamKey]: checkpoint };
+  const prevStream = existing.streams[streamKey] && typeof existing.streams[streamKey] === 'object' && !Array.isArray(existing.streams[streamKey])
+    ? existing.streams[streamKey]
+    : {};
+  const mergedStream = {
+    ...prevStream,
+    ...checkpoint,
+    sealedOffsets: { ...(checkpoint.sealedOffsets || {}) },
+  };
   const nextDoc = {
     ...existing,
     schemaVersion: TELEMETRY_SCHEMA_VERSION,
-    streams: nextStreams,
+    streams: { ...existing.streams, [streamKey]: mergedStream },
     ...(lastSealedAt !== undefined ? { lastSealedAt } : {}),
     ...(lastArchiveName !== undefined ? { lastArchiveName } : {}),
   };
@@ -98,32 +95,7 @@ export function writerStreamDir(syncRoot, machineId, writerId) {
 
 function acquireSealLock(streamDir, writerId, nowMs) {
   const lockPath = join(streamDir, `.seal.${writerId}.lock`);
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      writeFileSync(lockPath, JSON.stringify({ pid: process.pid, writerId, acquiredAt: new Date(nowMs).toISOString() }), {
-        encoding: 'utf8',
-        mode: 0o600,
-        flag: 'wx',
-      });
-      return () => { try { rmSync(lockPath, { force: true }); } catch { /* Best-effort release. */ } };
-    } catch (err) {
-      if (err?.code !== 'EEXIST') throw err;
-      let stale = false;
-      try {
-        const st = statSync(lockPath);
-        const body = JSON.parse(readFileSync(lockPath, 'utf8'));
-        if (!isPidAlive(body?.pid) || (nowMs - st.mtimeMs) > STALE_STAGING_MS) stale = true;
-      } catch {
-        stale = true;
-      }
-      if (stale && attempt === 0) {
-        try { rmSync(lockPath, { force: true }); } catch { /* Retry once. */ }
-        continue;
-      }
-      throw new Error(`Another seal is currently active for writer '${writerId}'`);
-    }
-  }
-  throw new Error(`Could not acquire seal lock for writer '${writerId}'`);
+  return acquireExclusiveLock(lockPath, { scope: 'seal', writerId }, { nowMs, maxAttempts: 10, retryBaseMs: 20 });
 }
 
 function publishNoClobber(tmpPath, destPath) {
@@ -164,10 +136,10 @@ function listOwnedArchives(streamDir) {
 }
 
 /**
- * Reclaims abandoned staging `.tmp` files owned by this writer (dead PID or stale >5m, never active)
- * and reports remaining staging bytes so they count toward the writer's archive byte budget.
+ * Reclaims abandoned staging `.tmp` files owned by this writer ONLY when their owning PID is confirmed dead
+ * (never deleting a live owner's staging file based solely on age) and counts active staging bytes toward the budget.
  */
-function reclaimOwnedStagingFiles(streamDir, writerId, { nowMs = Date.now(), excludeName = null } = {}) {
+function reclaimOwnedStagingFiles(streamDir, writerId, { excludeName = null } = {}) {
   if (!existsSync(streamDir)) return { reclaimedCount: 0, reclaimedBytes: 0, activeStagingBytes: 0 };
   let reclaimedCount = 0;
   let reclaimedBytes = 0;
@@ -182,8 +154,7 @@ function reclaimOwnedStagingFiles(streamDir, writerId, { nowMs = Date.now(), exc
     try {
       const st = statSync(fullPath);
       if (!st.isFile()) continue;
-      const abandoned = (!isPidAlive(pid) && pid !== process.pid) || (nowMs - st.mtimeMs) > STALE_STAGING_MS;
-      if (abandoned) {
+      if (pid !== process.pid && !isProcessAlive(pid)) {
         rmSync(fullPath, { force: true });
         reclaimedCount++;
         reclaimedBytes += st.size;
@@ -197,7 +168,7 @@ function reclaimOwnedStagingFiles(streamDir, writerId, { nowMs = Date.now(), exc
 
 /**
  * Prunes ONLY this writer's own immutable archive directory under age (90d) and byte (512 MiB) budgets,
- * reclaiming abandoned staging files and counting any active staging bytes toward the budget.
+ * reclaiming dead-owner staging files and optionally reserving `reserveBytes` before sealing a new ZIP.
  */
 export function pruneOwnedArchiveStream({
   syncRoot,
@@ -205,11 +176,12 @@ export function pruneOwnedArchiveStream({
   writerId,
   retentionDays,
   budgetBytes,
+  reserveBytes = 0,
   nowMs = Date.now(),
   excludeStagingName = null,
 }) {
   const dir = writerStreamDir(syncRoot, machineId, writerId);
-  const staging = reclaimOwnedStagingFiles(dir, writerId, { nowMs, excludeName: excludeStagingName });
+  const staging = reclaimOwnedStagingFiles(dir, writerId, { excludeName: excludeStagingName });
   const items = listOwnedArchives(dir);
   const cutoffMs = nowMs - retentionDays * 86_400_000;
   let totalBytes = items.reduce((sum, i) => sum + i.size, 0) + staging.activeStagingBytes;
@@ -230,8 +202,9 @@ export function pruneOwnedArchiveStream({
     }
   }
 
+  const targetMax = Math.max(0, budgetBytes - reserveBytes);
   let idx = 0;
-  while (totalBytes > budgetBytes && idx < remaining.length) {
+  while (totalBytes > targetMax && idx < remaining.length) {
     const item = remaining[idx++];
     try {
       rmSync(item.fullPath, { force: true });
@@ -302,6 +275,16 @@ export function sealTelemetryArchive({
     const journalState = loadJournalState(stateDir);
     const segments = listLocalSegments(stateDir);
 
+    // Reclaim expired archives and dead-owner staging files BEFORE sealing new chunks.
+    let latestPruned = pruneOwnedArchiveStream({
+      syncRoot: effectiveSyncRoot,
+      machineId: safeMachine,
+      writerId: identity.writerId,
+      retentionDays: cfg.archiveRetentionDays,
+      budgetBytes: cfg.archiveBudgetBytes,
+      nowMs,
+    });
+
     const activeNames = new Set(segments.map(s => s.name));
     const currentOffsets = {};
     let staleKeysRemoved = false;
@@ -311,8 +294,14 @@ export function sealTelemetryArchive({
     }
 
     let nextSeq = Number.isInteger(prevStream.nextSeq) && prevStream.nextSeq >= 1 ? prevStream.nextSeq : 1;
+    let lastPublishedDropped = Number.isInteger(prevStream.lastPublishedDroppedCount) ? prevStream.lastPublishedDroppedCount : 0;
+    let lastPublishedEvicted = Number.isInteger(prevStream.lastPublishedEvictedSegments) ? prevStream.lastPublishedEvictedSegments : 0;
+    const currentDropped = journalState.droppedCount || 0;
+    const currentEvicted = journalState.evictedSegments || 0;
+
     const published = [];
     const chunkCap = Math.max(4096, Math.min(maxChunkBytes, 16 * 1024 * 1024));
+    let budgetBlocked = false;
 
     for (let chunkNum = 0; chunkNum < maxChunksPerCall; chunkNum++) {
       const collectedLines = [];
@@ -322,29 +311,38 @@ export function sealTelemetryArchive({
       let chunkBytes = 0;
       let minTs = null;
       let maxTs = null;
-      let madeProgress = false;
 
       for (const seg of segments) {
         if (chunkBytes >= chunkCap) break;
         const prevOff = Number.isInteger(currentOffsets[seg.name]) && currentOffsets[seg.name] >= 0
           ? currentOffsets[seg.name] : 0;
 
+        // Allow at least MAX_SINGLE_RECORD_LINE_BYTES when starting a fresh chunk so valid large events never stall.
+        const readBudget = chunkBytes === 0 ? Math.max(chunkCap, MAX_SINGLE_RECORD_LINE_BYTES) : (chunkCap - chunkBytes);
         let sliceRes;
         try {
-          sliceRes = readBoundedSegmentSlice(seg.fullPath, prevOff, chunkCap - chunkBytes);
+          sliceRes = readBoundedSegmentSlice(seg.fullPath, prevOff, readBudget);
         } catch (err) {
-          gaps.push({ segment: seg.name, reason: 'read-error', error: err.message });
+          gaps.push({ segment: seg.name, reason: 'read-error', code: err?.code || 'EIO' });
           continue;
         }
         if (sliceRes.buf.length === 0) continue;
 
-        const lastNl = sliceRes.buf.lastIndexOf(0x0a);
+        let lastNl = sliceRes.buf.lastIndexOf(0x0a);
         if (lastNl === -1) {
-          // If a single line exceeds chunkCap while not at EOF, avoid livelock by reporting a gap on oversized line.
-          if (!sliceRes.eof && chunkBytes === 0) {
-            gaps.push({ segment: seg.name, reason: 'oversized-line-exceeds-chunk-bound' });
+          if (chunkBytes === 0 && !sliceRes.eof && sliceRes.buf.length >= MAX_SINGLE_RECORD_LINE_BYTES) {
+            // Advance past an oversized line cleanly and record a gap instead of livelocking.
+            nextOffsets[seg.name] = sliceRes.startOff + sliceRes.buf.length;
+            gaps.push({ segment: seg.name, reason: 'oversized-line-exceeds-bound' });
           }
           continue;
+        }
+        // When chunkBytes === 0 and readBudget exceeded chunkCap, cap at the first complete line past chunkCap.
+        if (lastNl + 1 > chunkCap && chunkBytes === 0) {
+          const firstNl = sliceRes.buf.indexOf(0x0a);
+          if (firstNl !== -1 && firstNl + 1 <= MAX_SINGLE_RECORD_LINE_BYTES) {
+            lastNl = firstNl;
+          }
         }
 
         const completeChunk = sliceRes.buf.subarray(0, lastNl + 1);
@@ -355,7 +353,7 @@ export function sealTelemetryArchive({
           if (!line) continue;
           const parsed = parseStoredTelemetryRecord(line);
           if (!parsed.ok) {
-            gaps.push({ segment: seg.name, reason: parsed.reason, error: parsed.error });
+            gaps.push({ segment: seg.name, reason: parsed.reason });
             continue;
           }
           const rec = parsed.record;
@@ -368,14 +366,14 @@ export function sealTelemetryArchive({
 
         nextOffsets[seg.name] = sliceRes.startOff + lastNl + 1;
         chunkBytes += completeChunk.length;
-        madeProgress = true;
       }
 
-      if (!madeProgress || (collectedLines.length === 0 && gaps.length === 0)) {
+      const lossCountersChanged = (currentDropped > lastPublishedDropped) || (currentEvicted > lastPublishedEvicted);
+      if (collectedLines.length === 0 && gaps.length === 0 && !lossCountersChanged) {
         break;
       }
 
-      // Publish either a normal record archive or a gap-only archive BEFORE advancing offsets.
+      // Publish normal record archive, gap-only archive, or loss-metadata-only archive BEFORE advancing offsets.
       const stamp = formatUtcCompact(nowMs);
       const nonce = randomBytes(4).toString('hex');
       const archiveName = `${stamp}-${String(nextSeq).padStart(6, '0')}-${identity.writerId}-${nonce}.zip`;
@@ -392,12 +390,12 @@ export function sealTelemetryArchive({
         installationId: identity.installationId,
         createdAt: new Date(nowMs).toISOString(),
         recordCount: collectedLines.length,
-        gapOnly: collectedLines.length === 0 && gaps.length > 0,
+        gapOnly: collectedLines.length === 0 && (gaps.length > 0 || lossCountersChanged),
         minTs,
         maxTs,
         recordsSha256: sha256Hex(recordsBytes),
-        droppedCount: journalState.droppedCount || 0,
-        evictedSegments: journalState.evictedSegments || 0,
+        droppedCount: currentDropped,
+        evictedSegments: currentEvicted,
         gaps,
       };
       const manifestBytes = Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
@@ -406,6 +404,21 @@ export function sealTelemetryArchive({
         { name: 'manifest.json', data: manifestBytes },
         { name: 'records.ndjson', data: recordsBytes },
       ], { mtime: new Date(nowMs) });
+
+      // Reserve archive budget BEFORE staging and publication; never advance offsets if the chunk cannot fit.
+      latestPruned = pruneOwnedArchiveStream({
+        syncRoot: effectiveSyncRoot,
+        machineId: safeMachine,
+        writerId: identity.writerId,
+        retentionDays: cfg.archiveRetentionDays,
+        budgetBytes: cfg.archiveBudgetBytes,
+        reserveBytes: zipBuf.length * 2, // Reserve space for staging + published file.
+        nowMs,
+      });
+      if (latestPruned.totalBytes + zipBuf.length > cfg.archiveBudgetBytes) {
+        budgetBlocked = true;
+        break;
+      }
 
       const stagingName = `.staging.${identity.writerId}.${process.pid}.${nonce}.tmp`;
       const tmpPath = join(streamDir, stagingName);
@@ -421,6 +434,8 @@ export function sealTelemetryArchive({
       }
 
       nextSeq++;
+      lastPublishedDropped = currentDropped;
+      lastPublishedEvicted = currentEvicted;
       Object.keys(currentOffsets).forEach(k => delete currentOffsets[k]);
       Object.assign(currentOffsets, nextOffsets);
       staleKeysRemoved = false;
@@ -428,6 +443,8 @@ export function sealTelemetryArchive({
       saveStreamCheckpoint(stateDir, streamKey, {
         nextSeq,
         sealedOffsets: { ...currentOffsets },
+        lastPublishedDroppedCount: lastPublishedDropped,
+        lastPublishedEvictedSegments: lastPublishedEvicted,
         lastSealedAt: manifest.createdAt,
         lastArchiveName: archiveName,
       }, { lastSealedAt: manifest.createdAt, lastArchiveName: archiveName });
@@ -441,33 +458,35 @@ export function sealTelemetryArchive({
         gapOnly: manifest.gapOnly,
         manifest,
       });
+
+      // Avoid infinite loop if only non-advancing read errors occurred.
+      if (chunkBytes === 0) break;
     }
 
     if (staleKeysRemoved) {
       saveStreamCheckpoint(stateDir, streamKey, {
         nextSeq,
         sealedOffsets: { ...currentOffsets },
+        lastPublishedDroppedCount: lastPublishedDropped,
+        lastPublishedEvictedSegments: lastPublishedEvicted,
         lastSealedAt: prevStream.lastSealedAt || null,
         lastArchiveName: prevStream.lastArchiveName || null,
       });
     }
 
-    const pruned = pruneOwnedArchiveStream({
-      syncRoot: effectiveSyncRoot,
-      machineId: safeMachine,
-      writerId: identity.writerId,
-      retentionDays: cfg.archiveRetentionDays,
-      budgetBytes: cfg.archiveBudgetBytes,
-      nowMs,
-    });
-
     if (published.length === 0) {
-      return { sealed: false, reason: 'nothing-new', archives: [], pruned };
+      return {
+        sealed: false,
+        reason: budgetBlocked ? 'archive-budget-exhausted' : 'nothing-new',
+        archives: [],
+        pruned: latestPruned,
+      };
     }
 
     const last = published[published.length - 1];
     return {
       sealed: true,
+      budgetBlocked,
       chunkCount: published.length,
       archiveName: last.archiveName,
       archivePath: last.archivePath,
@@ -476,7 +495,7 @@ export function sealTelemetryArchive({
       recordCount: published.reduce((s, a) => s + a.recordCount, 0),
       manifest: last.manifest,
       archives: published,
-      pruned,
+      pruned: latestPruned,
     };
   } finally {
     releaseLock();
@@ -557,7 +576,7 @@ export function queryArchiveTelemetry(rawFilter = {}, {
           }
           zipBytes = readFileSync(fullPath);
         } catch (err) {
-          gaps.push({ archive: archiveRef, reason: 'read-error', error: err.message });
+          gaps.push({ archive: archiveRef, reason: 'read-error', code: err?.code || 'EIO' });
           continue;
         }
 
@@ -609,7 +628,7 @@ export function queryArchiveTelemetry(rawFilter = {}, {
             }
           }
         }
-        const writerKey = `${mId}/${wId}`;
+        const writerKey = wId;
         const prevLoss = maxLossByWriter.get(writerKey) || { droppedCount: 0, evictedSegments: 0 };
         maxLossByWriter.set(writerKey, {
           droppedCount: Math.max(prevLoss.droppedCount, Number.isInteger(manifest.droppedCount) ? manifest.droppedCount : 0),
@@ -640,7 +659,9 @@ export function queryArchiveTelemetry(rawFilter = {}, {
 
   let droppedCount = 0;
   let evictedSegments = 0;
-  for (const loss of maxLossByWriter.values()) {
+  const lossByWriter = {};
+  for (const [wKey, loss] of maxLossByWriter.entries()) {
+    lossByWriter[wKey] = loss;
     droppedCount += loss.droppedCount;
     evictedSegments += loss.evictedSegments;
   }
@@ -659,6 +680,7 @@ export function queryArchiveTelemetry(rawFilter = {}, {
     availableTo,
     droppedCount,
     evictedSegments,
+    lossByWriter,
     gaps,
     records,
   };

@@ -7,10 +7,10 @@ export const ALLOWED_SEVERITIES = new Set(['debug', 'info', 'warn', 'error', 'fa
 export const ALLOWED_METRIC_TYPES = new Set(['counter', 'gauge', 'histogram']);
 export const ALLOWED_OUTCOMES = new Set(['ok', 'degraded', 'failed', 'skipped', 'rolled-back', 'unknown']);
 
-// High-cardinality identifiers belong strictly in allowlisted structured events, never metric labels.
-export const FORBIDDEN_METRIC_LABELS = new Set([
-  'threadid', 'runid', 'sessionid', 'venueid', 'evalid', 'containerid',
-  'generation', 'recordid', 'installationid', 'writerid', 'traceid', 'spanid',
+// Strictly bounded low-cardinality metric label allowlist (never arbitrary keys, UUIDs, or orchestration IDs).
+export const ALLOWED_METRIC_LABEL_KEYS = new Set([
+  'track', 'role', 'suite', 'component', 'platform', 'arch',
+  'outcome', 'phase', 'severity', 'failureCode', 'engine', 'source',
 ]);
 
 // Allowlisted primitive event attribute keys (never prompts, transcripts, raw output, headers, or paths).
@@ -29,7 +29,7 @@ const MAX_EVENT_ATTRS = 16;
 
 // Zero-secret and zero-user-path admission guard.
 const UNSAFE_VALUE_PATTERNS = [
-  { id: 'bearer-or-basic-auth', re: /\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}/iu },
+  { id: 'bearer-or-basic-auth', re: /\b(?:bearer|basic)\s+\S+/iu },
   { id: 'github-token', re: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/u },
   { id: 'github-pat', re: /\bgithub_pat_[A-Za-z0-9_]{20,}\b/u },
   { id: 'jwt-token', re: /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/u },
@@ -100,12 +100,15 @@ function normalizeMetricLabels(raw) {
   }
   const out = {};
   for (const [k, v] of entries) {
-    if (!SAFE_LABEL_KEY_RE.test(k)) {
-      throw new Error(`Invalid metric label key: ${k}`);
+    const unsafeKey = detectUnsafeTelemetryValue(k);
+    if (unsafeKey) {
+      throw new Error(`Rejected unsafe metric label key (${unsafeKey})`);
     }
-    const canonicalKey = k.toLowerCase().replace(/[^a-z0-9]/gu, '');
-    if (FORBIDDEN_METRIC_LABELS.has(canonicalKey)) {
-      throw new Error(`High-cardinality label '${k}' is forbidden in metrics; record it in a structured event instead`);
+    if (!SAFE_LABEL_KEY_RE.test(k)) {
+      throw new Error('Invalid metric label key format');
+    }
+    if (!ALLOWED_METRIC_LABEL_KEYS.has(k)) {
+      throw new Error(`Metric label '${k}' is not on the bounded low-cardinality metric label allowlist`);
     }
     if (v === undefined || v === null) continue;
     if (typeof v !== 'string' && typeof v !== 'number' && typeof v !== 'boolean') {
@@ -264,12 +267,21 @@ export function parseStoredTelemetryRecord(line) {
     }
   }
 
+  if (typeof doc.recordId !== 'string' || doc.recordId.length === 0) {
+    return { ok: false, reason: 'missing-record-id', error: 'Stored telemetry record requires persisted recordId' };
+  }
+  if (typeof doc.ts !== 'string' || !Number.isFinite(Date.parse(doc.ts))) {
+    return { ok: false, reason: 'missing-or-invalid-timestamp', error: 'Stored telemetry record requires persisted ISO-8601 ts' };
+  }
+
   // Validate known fields while preserving unknown N+1 fields on read/rewrite without granting authority.
   try {
     const validated = admitTelemetryRecord({
       ...doc,
       schemaVersion: TELEMETRY_SCHEMA_VERSION,
-      // Only pass known keys into strict admission; unknown N+1 keys merge back below.
+      labels: doc.labels && typeof doc.labels === 'object' && !Array.isArray(doc.labels)
+        ? Object.fromEntries(Object.entries(doc.labels).filter(([k]) => ALLOWED_METRIC_LABEL_KEYS.has(k)))
+        : undefined,
       attrs: doc.attrs && typeof doc.attrs === 'object' && !Array.isArray(doc.attrs)
         ? Object.fromEntries(Object.entries(doc.attrs).filter(([k]) => ALLOWED_EVENT_ATTR_KEYS.has(k)))
         : undefined,
@@ -277,6 +289,9 @@ export function parseStoredTelemetryRecord(line) {
     const preserved = { ...doc, ...validated, schemaVersion: TELEMETRY_SCHEMA_VERSION };
     if (doc.release && typeof doc.release === 'object' && !Array.isArray(doc.release)) {
       preserved.release = { ...doc.release, ...(validated.release || {}) };
+    }
+    if (doc.labels && typeof doc.labels === 'object' && !Array.isArray(doc.labels)) {
+      preserved.labels = { ...doc.labels, ...(validated.labels || {}) };
     }
     if (doc.attrs && typeof doc.attrs === 'object' && !Array.isArray(doc.attrs)) {
       preserved.attrs = { ...doc.attrs, ...(validated.attrs || {}) };

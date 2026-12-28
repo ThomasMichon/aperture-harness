@@ -65,14 +65,35 @@ function mergeDedupQueries(localRes, archiveRes, limit) {
   const all = [...byId.values()].sort((a, b) => a.ts.localeCompare(b.ts));
   const truncated = Boolean(localRes?.truncated || archiveRes?.truncated || all.length > limit);
   const records = all.length > limit ? all.slice(all.length - limit) : all;
+
+  // Merge cumulative loss counters per writer (taking max for matching writer, then summing across distinct writers).
+  const lossByWriter = {};
+  for (const src of [archiveRes?.lossByWriter, localRes?.lossByWriter]) {
+    if (!src || typeof src !== 'object') continue;
+    for (const [wId, loss] of Object.entries(src)) {
+      const prev = lossByWriter[wId] || { droppedCount: 0, evictedSegments: 0 };
+      lossByWriter[wId] = {
+        droppedCount: Math.max(prev.droppedCount, loss?.droppedCount || 0),
+        evictedSegments: Math.max(prev.evictedSegments, loss?.evictedSegments || 0),
+      };
+    }
+  }
+  let droppedCount = 0;
+  let evictedSegments = 0;
+  for (const loss of Object.values(lossByWriter)) {
+    droppedCount += loss.droppedCount;
+    evictedSegments += loss.evictedSegments;
+  }
+
   return {
     source: 'all',
     matchedCount: all.length,
     truncated,
     availableFrom: [localRes?.availableFrom, archiveRes?.availableFrom].filter(Boolean).sort()[0] || null,
     availableTo: [localRes?.availableTo, archiveRes?.availableTo].filter(Boolean).sort().at(-1) || null,
-    droppedCount: Math.max(localRes?.droppedCount || 0, archiveRes?.droppedCount || 0),
-    evictedSegments: Math.max(localRes?.evictedSegments || 0, archiveRes?.evictedSegments || 0),
+    droppedCount,
+    evictedSegments,
+    lossByWriter,
     gaps: [...(localRes?.gaps || []), ...(archiveRes?.gaps || [])],
     records,
   };
