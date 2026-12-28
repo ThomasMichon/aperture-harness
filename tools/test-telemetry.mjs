@@ -140,10 +140,15 @@ describe('Phase 6.1 local-first telemetry & portable sync-root ZIP archives', ()
       kind: 'metric', component: 'gateway', metricName: 'active_runs', value: 1,
       labels: { source: '550e8400-e29b-41d4-a716-446655440000' },
     }), /outside its bounded domain/u);
+    // File URLs and standalone credential assignments must be rejected too.
+    const fileUrlPath = ['file:///', 'home', '/alice/.ssh/id_ed25519'].join('');
     assert.throws(() => admitTelemetryRecord({
-      kind: 'metric', component: 'gateway', metricName: 'active_runs', value: 1,
-      labels: { component: '550e8400-e29b-41d4-a716-446655440000' },
-    }), /low-cardinality slug/u);
+      kind: 'event', component: 'gantry', eventType: 'config.read', attrs: { reason: fileUrlPath },
+    }), /Rejected unsafe value/u);
+    const bareCred = ['pass', 'word=abc123'].join('');
+    assert.throws(() => admitTelemetryRecord({
+      kind: 'event', component: 'vault', eventType: 'auth.fail', attrs: { reason: bareCred },
+    }), /Rejected unsafe value/u);
   });
 
   test('cross-release state contract: N-1 read, N+1 unknown-field preservation, and breaking v2 gap', () => {
@@ -229,6 +234,13 @@ describe('Phase 6.1 local-first telemetry & portable sync-root ZIP archives', ()
 
     // Uncompressed size bound rejects oversized archives cleanly.
     assert.throws(() => readZipBuffer(zip, { maxTotalUncompressedBytes: 64 }), /exceeds bound/u);
+
+    // Local-header filename tampered to mismatch central-directory filename must be rejected.
+    const badLocal = Buffer.from(zip);
+    const namePos = badLocal.indexOf(Buffer.from('manifest.json', 'utf8'));
+    assert.ok(namePos > 0);
+    badLocal.write('../escape.txt', namePos, 'utf8');
+    assert.throws(() => readZipBuffer(badLocal), /Unsafe traversal|mismatch/u);
   });
 
   test('local NDJSON journal enforces opt-out, writer identity persistence, gap reporting, and recordId deduplication', () => {
@@ -535,10 +547,13 @@ describe('Phase 6.1 local-first telemetry & portable sync-root ZIP archives', ()
     sealTelemetryArchive({ stateDir, syncRoot: syncA, machineId: 'box-1', nowMs: baseMs + 1000 });
 
     const segs = readdirSync(join(stateDir, 'segments')).sort();
-    appendFileSync(join(stateDir, 'segments', segs[segs.length - 1]), `${JSON.stringify({ schemaVersion: 2, kind: 'event', ts: new Date(baseMs + 5000).toISOString(), component: 'x', eventType: 'y' })}\n`);
+    const badV2 = `${JSON.stringify({ schemaVersion: 2, kind: 'event', ts: new Date(baseMs + 5000).toISOString(), component: 'x', eventType: 'y' })}\n`;
+    appendFileSync(join(stateDir, 'segments', segs[segs.length - 1]), `${badV2}!\n!\n!\n`);
     const gapSeal = sealTelemetryArchive({ stateDir, syncRoot: syncA, machineId: 'box-1', nowMs: baseMs + 6000 });
     assert.equal(gapSeal.sealed, true);
     assert.equal(gapSeal.manifest.gapOnly, true);
+    const invalidJsonGap = gapSeal.manifest.gaps.find(g => g.reason === 'invalid-json');
+    assert.equal(invalidJsonGap.count, 3, 'Repeated invalid-line gaps must coalesce with a count');
 
     const id = ensureWriterIdentity(stateDir);
     const dirA = writerStreamDir(syncA, 'box-1', id.writerId);

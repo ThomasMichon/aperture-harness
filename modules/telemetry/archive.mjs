@@ -314,7 +314,13 @@ export function sealTelemetryArchive({
 
     for (let chunkNum = 0; chunkNum < maxChunksPerCall; chunkNum++) {
       const collectedLines = [];
-      const gaps = [];
+      const gapMap = new Map();
+      const addGap = (entry) => {
+        const key = `${entry.segment || ''}|${entry.reason}|${entry.code || ''}`;
+        const prev = gapMap.get(key);
+        if (prev) prev.count++;
+        else gapMap.set(key, { ...entry, count: 1 });
+      };
       const seenIds = new Set();
       const nextOffsets = { ...currentOffsets };
       let chunkBytes = 0;
@@ -332,7 +338,7 @@ export function sealTelemetryArchive({
         try {
           sliceRes = readBoundedSegmentSlice(seg.fullPath, prevOff, readBudget);
         } catch (err) {
-          gaps.push({ segment: seg.name, reason: 'read-error', code: err?.code || 'EIO' });
+          addGap({ segment: seg.name, reason: 'read-error', code: err?.code || 'EIO' });
           continue;
         }
         if (sliceRes.buf.length === 0) continue;
@@ -340,13 +346,11 @@ export function sealTelemetryArchive({
         let lastNl = sliceRes.buf.lastIndexOf(0x0a);
         if (lastNl === -1) {
           if (chunkBytes === 0 && !sliceRes.eof && sliceRes.buf.length >= MAX_SINGLE_RECORD_LINE_BYTES) {
-            // Advance past an oversized line cleanly and record a gap instead of livelocking.
             nextOffsets[seg.name] = sliceRes.startOff + sliceRes.buf.length;
-            gaps.push({ segment: seg.name, reason: 'oversized-line-exceeds-bound' });
+            addGap({ segment: seg.name, reason: 'oversized-line-exceeds-bound' });
           }
           continue;
         }
-        // When chunkBytes === 0 and readBudget exceeded chunkCap, cap at the first complete line past chunkCap.
         if (lastNl + 1 > chunkCap && chunkBytes === 0) {
           const firstNl = sliceRes.buf.indexOf(0x0a);
           if (firstNl !== -1 && firstNl + 1 <= MAX_SINGLE_RECORD_LINE_BYTES) {
@@ -362,7 +366,7 @@ export function sealTelemetryArchive({
           if (!line) continue;
           const parsed = parseStoredTelemetryRecord(line);
           if (!parsed.ok) {
-            gaps.push({ segment: seg.name, reason: parsed.reason });
+            addGap({ segment: seg.name, reason: parsed.reason });
             continue;
           }
           const rec = parsed.record;
@@ -377,6 +381,7 @@ export function sealTelemetryArchive({
         chunkBytes += completeChunk.length;
       }
 
+      const gaps = [...gapMap.values()];
       const lossCountersChanged = (currentDropped > lastPublishedDropped) || (currentEvicted > lastPublishedEvicted);
       if (collectedLines.length === 0 && gaps.length === 0 && !lossCountersChanged) {
         break;
@@ -413,6 +418,12 @@ export function sealTelemetryArchive({
         { name: 'manifest.json', data: manifestBytes },
         { name: 'records.ndjson', data: recordsBytes },
       ], { mtime: new Date(nowMs) });
+
+      // Reject oversized chunks BEFORE pruning retained archives so existing history is never deleted for an unpublishable ZIP.
+      if (zipBuf.length * 2 > cfg.archiveBudgetBytes) {
+        budgetBlocked = true;
+        break;
+      }
 
       // Reserve archive budget BEFORE staging and publication; never advance offsets if the chunk cannot fit.
       latestPruned = pruneOwnedArchiveStream({

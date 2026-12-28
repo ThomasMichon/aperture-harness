@@ -56,10 +56,10 @@ const UNSAFE_VALUE_PATTERNS = [
   { id: 'private-key', re: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/u },
   { id: 'url-userinfo', re: /[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/\s@]+@/u },
   { id: 'windows-user-path', re: /[A-Za-z]:[\\/]Users[\\/][^\s"'`]+/iu },
-  { id: 'posix-user-path', re: /(?:^|[\s"'`=:(])\/(?:Users|home)\/[A-Za-z0-9._-]+(?:\/|\b)/u },
+  { id: 'posix-user-path', re: /(?:^|[\s"'`=:(\/])\/(?:Users|home)\/[A-Za-z0-9._-]+(?:\/|\b)/u },
 ];
 
-const URL_PARAM_PAIR_RE = /[?&#]([^=&#\s]+)=[^&#\s]+/gu;
+const SECRET_ASSIGNMENT_RE = /(?:^|[\s?&#;,])([^=&#\s;,]+)=[^&#\s;,]+/gu;
 const SECRET_PARAM_KEY_RE = /(?:token|secret|password|passwd|pwd|apikey|auth|credential|sig|signature|privatekey|accesskey|sessionkey|cookie)$/u;
 
 function safeDecodeUriComponent(str) {
@@ -71,12 +71,12 @@ export function detectUnsafeTelemetryValue(value) {
   for (const rule of UNSAFE_VALUE_PATTERNS) {
     if (rule.re.test(value)) return rule.id;
   }
-  URL_PARAM_PAIR_RE.lastIndex = 0;
+  SECRET_ASSIGNMENT_RE.lastIndex = 0;
   let m;
-  while ((m = URL_PARAM_PAIR_RE.exec(value)) !== null) {
+  while ((m = SECRET_ASSIGNMENT_RE.exec(value)) !== null) {
     const decoded = safeDecodeUriComponent(m[1]).toLowerCase().replace(/[^a-z0-9]/gu, '');
     if (SECRET_PARAM_KEY_RE.test(decoded)) {
-      return 'secret-url-param';
+      return 'secret-assignment';
     }
   }
   return null;

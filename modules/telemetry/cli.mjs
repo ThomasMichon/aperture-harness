@@ -63,7 +63,8 @@ function mergeDedupQueries(localRes, archiveRes, limit) {
     if (!byId.has(r.recordId)) byId.set(r.recordId, r);
   }
   const all = [...byId.values()].sort((a, b) => a.ts.localeCompare(b.ts));
-  const truncated = Boolean(localRes?.truncated || archiveRes?.truncated || all.length > limit);
+  const sourceTruncated = Boolean(localRes?.truncated || archiveRes?.truncated);
+  const truncated = sourceTruncated || all.length > limit;
   const records = all.length > limit ? all.slice(all.length - limit) : all;
 
   // Merge cumulative loss counters per writer (taking max for matching writer, then summing across distinct writers).
@@ -88,6 +89,7 @@ function mergeDedupQueries(localRes, archiveRes, limit) {
   return {
     source: 'all',
     matchedCount: all.length,
+    matchedCountExact: !sourceTruncated,
     truncated,
     availableFrom: [localRes?.availableFrom, archiveRes?.availableFrom].filter(Boolean).sort()[0] || null,
     availableTo: [localRes?.availableTo, archiveRes?.availableTo].filter(Boolean).sort().at(-1) || null,

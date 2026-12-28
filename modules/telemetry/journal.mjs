@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import {
   appendFileSync, chmodSync, closeSync, existsSync, linkSync, mkdirSync, openSync, readdirSync,
   readFileSync, readSync, rmSync, statSync, unlinkSync, writeFileSync,
@@ -40,25 +40,34 @@ export function isProcessAlive(pid) {
 export function acquireExclusiveLock(lockPath, meta, { maxAttempts = 25, retryBaseMs = 15, nowMs = Date.now() } = {}) {
   const payload = `${JSON.stringify({ pid: process.pid, ...meta, acquiredAt: new Date(nowMs).toISOString() })}\n`;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    if (process.platform !== 'win32') {
-      const tmp = `${lockPath}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`;
-      try {
-        writeFileSync(tmp, payload, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+    // Publish complete lock metadata atomically via pre-written temp + hard-link on both POSIX and Windows NTFS,
+    // falling back to direct `wx` only if the filesystem does not support hard links.
+    const tmp = `${lockPath}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`;
+    try {
+      writeFileSync(tmp, payload, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+      if (process.platform !== 'win32') {
         try { chmodSync(tmp, 0o600); } catch { /* Best-effort POSIX tightening. */ }
+      }
+      try {
         linkSync(tmp, lockPath);
         unlinkSync(tmp);
         return () => { try { rmSync(lockPath, { force: true }); } catch { /* Best-effort release. */ } };
       } catch (err) {
         try { rmSync(tmp, { force: true }); } catch { /* Best-effort cleanup. */ }
-        if (err?.code !== 'EEXIST') throw err;
+        if (err?.code === 'EXDEV' || err?.code === 'EPERM' || err?.code === 'ENOSYS') {
+          try {
+            writeFileSync(lockPath, payload, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+            return () => { try { rmSync(lockPath, { force: true }); } catch { /* Best-effort release. */ } };
+          } catch (wxErr) {
+            if (wxErr?.code !== 'EEXIST') throw wxErr;
+          }
+        } else if (err?.code !== 'EEXIST') {
+          throw err;
+        }
       }
-    } else {
-      try {
-        writeFileSync(lockPath, payload, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
-        return () => { try { rmSync(lockPath, { force: true }); } catch { /* Best-effort release. */ } };
-      } catch (err) {
-        if (err?.code !== 'EEXIST') throw err;
-      }
+    } catch (err) {
+      try { rmSync(tmp, { force: true }); } catch { /* Best-effort cleanup. */ }
+      if (err?.code !== 'EEXIST') throw err;
     }
 
     // Lock exists: serialize dead-owner inspection and reclamation via a short-lived `.reclaim` guard
@@ -72,8 +81,11 @@ export function acquireExclusiveLock(lockPath, meta, { maxAttempts = 25, retryBa
     } catch (err) {
       if (err?.code === 'EEXIST') {
         try {
-          const gPid = Number(readFileSync(reclaimGuard, 'utf8').trim());
-          if (Number.isInteger(gPid) && gPid !== process.pid && !isProcessAlive(gPid)) {
+          const gSt = statSync(reclaimGuard);
+          const gRaw = readFileSync(reclaimGuard, 'utf8').trim();
+          const gPid = Number(gRaw);
+          if ((Number.isInteger(gPid) && gPid !== process.pid && !isProcessAlive(gPid))
+              || (!gRaw && (Date.now() - gSt.mtimeMs) > LOCK_FRESH_GRACE_MS)) {
             rmSync(reclaimGuard, { force: true });
           }
         } catch { /* Another contender holds reclaimGuard. */ }
@@ -81,16 +93,25 @@ export function acquireExclusiveLock(lockPath, meta, { maxAttempts = 25, retryBa
     }
     if (holdingGuard) {
       try {
+        const st = statSync(lockPath);
         const raw = readFileSync(lockPath, 'utf8');
         if (raw.trim().length > 0) {
-          const parsed = JSON.parse(raw);
+          let parsed = null;
+          try { parsed = JSON.parse(raw); } catch { parsed = null; }
           if (Number.isInteger(parsed?.pid) && parsed.pid !== process.pid && !isProcessAlive(parsed.pid)) {
             rmSync(lockPath, { force: true });
             reclaimed = true;
+          } else if (!parsed && (Date.now() - st.mtimeMs) > LOCK_FRESH_GRACE_MS) {
+            // Reclaim corrupt/interrupted lock metadata only after the fresh-creation grace window.
+            rmSync(lockPath, { force: true });
+            reclaimed = true;
           }
+        } else if ((Date.now() - st.mtimeMs) > LOCK_FRESH_GRACE_MS) {
+          // Reclaim an empty lock left by an interrupted fallback wx create after the grace window.
+          rmSync(lockPath, { force: true });
+          reclaimed = true;
         }
       } catch {
-        // Never treat unreadable or vanished lock metadata as proof of abandonment.
         reclaimed = false;
       } finally {
         try { rmSync(reclaimGuard, { force: true }); } catch { /* Best-effort release. */ }
@@ -341,13 +362,59 @@ function measureMetadataAndHeadroomBytes(stateDir) {
   return bytes * 2;
 }
 
-function hasRetainedRecordId(stateDir, recordId) {
-  const needle = `"recordId":${JSON.stringify(recordId)}`;
-  for (const seg of listLocalSegments(stateDir)) {
-    try {
-      const text = readFileSync(seg.fullPath, 'utf8');
-      if (text.includes(needle)) return true;
-    } catch { /* Skip unreadable segment. */ }
+// Incremental per-segment recordId index kept in memory per stateDir so deduplication
+// never rescans the entire journal on every record and never bloats journal-state.json.
+const INCREMENTAL_ID_INDEX = new Map(); // stateDir -> Map<segName, { offset, ids: Set<string> }>
+
+function hashRecordId(recordId) {
+  return createHash('sha256').update(recordId).digest('hex').slice(0, 16);
+}
+
+function maxPersistedIdCacheEntries(localBudgetBytes) {
+  // Keep persisted ID hash cache <= 5% of localBudgetBytes (and <= 512 entries) so metadata never crowds out failure evidence.
+  return Math.max(8, Math.min(512, Math.floor((localBudgetBytes * 0.05) / 22)));
+}
+
+function hasRetainedRecordIdIncremental(stateDir, recordId) {
+  const segments = listLocalSegments(stateDir);
+  const activeNames = new Set(segments.map(s => s.name));
+  let dirMap = INCREMENTAL_ID_INDEX.get(stateDir);
+  if (!dirMap) {
+    dirMap = new Map();
+    INCREMENTAL_ID_INDEX.set(stateDir, dirMap);
+  }
+  for (const name of dirMap.keys()) {
+    if (!activeNames.has(name)) dirMap.delete(name);
+  }
+  const idHash = hashRecordId(recordId);
+  for (const seg of segments) {
+    let entry = dirMap.get(seg.name);
+    if (!entry || entry.offset > seg.size) {
+      entry = { offset: 0, ids: new Set() };
+      dirMap.set(seg.name, entry);
+    }
+    if (entry.offset < seg.size) {
+      const fd = openSync(seg.fullPath, 'r');
+      try {
+        const toRead = seg.size - entry.offset;
+        const buf = Buffer.allocUnsafe(toRead);
+        const bytesRead = readSync(fd, buf, 0, toRead, entry.offset);
+        const slice = buf.subarray(0, bytesRead);
+        const lastNl = slice.lastIndexOf(0x0a);
+        if (lastNl !== -1) {
+          const text = slice.subarray(0, lastNl + 1).toString('utf8');
+          const re = /"recordId":"([^"]+)"/gu;
+          let m;
+          while ((m = re.exec(text)) !== null) {
+            entry.ids.add(hashRecordId(m[1]));
+          }
+          entry.offset += lastNl + 1;
+        }
+      } catch { /* Skip unreadable segment. */ } finally {
+        closeSync(fd);
+      }
+    }
+    if (entry.ids.has(idHash)) return true;
   }
   return false;
 }
@@ -463,11 +530,13 @@ export function recordLocalTelemetry(rawRecord, {
   return withJournalLock(stateDir, () => {
     ensurePrivateDir(segmentsDir(stateDir));
 
-    // Deduplicate caller-supplied retried recordIds before pruning or appending (checking retained segments on cache eviction).
+    // Deduplicate caller-supplied retried recordIds before pruning or appending using bounded hash cache + incremental segment index.
+    const idCacheCap = maxPersistedIdCacheEntries(cfg.localBudgetBytes);
+    const idHash = hasExplicitRecordId ? hashRecordId(record.recordId) : null;
     if (hasExplicitRecordId) {
       const stateBefore = loadJournalState(stateDir);
       const recentIds = stateBefore.recentRecordIds || [];
-      if (recentIds.includes(record.recordId) || (recentIds.length >= MAX_RECENT_RECORD_IDS && hasRetainedRecordId(stateDir, record.recordId))) {
+      if (recentIds.includes(idHash) || recentIds.includes(record.recordId) || hasRetainedRecordIdIncremental(stateDir, record.recordId)) {
         return { recorded: false, duplicate: true, reason: 'duplicate-record-id', recordId: record.recordId, record };
       }
     }
@@ -479,6 +548,10 @@ export function recordLocalTelemetry(rawRecord, {
       pruneLocalJournalUnlocked(stateDir, { nowMs, ageOnly: true });
     }
 
+    // Reserve projected metadata + staging growth for explicit ID hashes alongside the record bytes.
+    const projectedMetaDelta = hasExplicitRecordId ? 48 : 0;
+    const neededBytes = lineBytes + projectedMetaDelta;
+
     const segsBefore = listLocalSegments(stateDir);
     const currentTotal = segsBefore.reduce((sum, s) => sum + s.size, 0) + measureMetadataAndHeadroomBytes(stateDir);
     const routineCap = Math.floor(cfg.localBudgetBytes * (1 - FAILURE_RESERVE_RATIO));
@@ -486,14 +559,14 @@ export function recordLocalTelemetry(rawRecord, {
     const segClass = priorityFailure ? 'f' : 'r';
 
     if (!priorityFailure) {
-      if (currentTotal + lineBytes > routineCap) {
+      if (currentTotal + neededBytes > routineCap) {
         const pruned = pruneLocalJournalUnlocked(stateDir, {
           nowMs,
           budgetBytes: routineCap,
-          reserveBytes: lineBytes,
+          reserveBytes: neededBytes,
           allowEvictFailures: false,
         });
-        if (pruned.totalBytes + lineBytes > routineCap) {
+        if (pruned.totalBytes + neededBytes > routineCap) {
           const prev = loadJournalState(stateDir);
           saveJournalState(stateDir, {
             droppedCount: (prev.droppedCount || 0) + 1,
@@ -502,14 +575,14 @@ export function recordLocalTelemetry(rawRecord, {
           return { recorded: false, reason: 'dropped-routine-headroom', recordId: record.recordId };
         }
       }
-    } else if (currentTotal + lineBytes > cfg.localBudgetBytes) {
+    } else if (currentTotal + neededBytes > cfg.localBudgetBytes) {
       const pruned = pruneLocalJournalUnlocked(stateDir, {
         nowMs,
         budgetBytes: cfg.localBudgetBytes,
-        reserveBytes: lineBytes,
+        reserveBytes: neededBytes,
         allowEvictFailures: true,
       });
-      if (pruned.totalBytes + lineBytes > cfg.localBudgetBytes) {
+      if (pruned.totalBytes + neededBytes > cfg.localBudgetBytes) {
         const prev = loadJournalState(stateDir);
         saveJournalState(stateDir, {
           droppedCount: (prev.droppedCount || 0) + 1,
@@ -526,7 +599,7 @@ export function recordLocalTelemetry(rawRecord, {
     const statePatch = {};
     if (hasExplicitRecordId) {
       const st = loadJournalState(stateDir);
-      statePatch.recentRecordIds = [...(st.recentRecordIds || []), record.recordId].slice(-MAX_RECENT_RECORD_IDS);
+      statePatch.recentRecordIds = [...(st.recentRecordIds || []), idHash].slice(-idCacheCap);
     }
     if (!targetSeg || targetSeg.size + lineBytes > cfg.segmentMaxBytes) {
       const st = loadJournalState(stateDir);

@@ -206,6 +206,14 @@ export function readZipBuffer(buf, {
     }
     const localNameLen = buf.readUInt16LE(localOffset + 26);
     const localExtraLen = buf.readUInt16LE(localOffset + 28);
+    if (localOffset + 30 + localNameLen > centralOffset) {
+      throw new Error(`Truncated ZIP local filename for '${name}'`);
+    }
+    const localRawName = buf.subarray(localOffset + 30, localOffset + 30 + localNameLen).toString('utf8');
+    const localName = assertSafeEntryName(localRawName);
+    if (localName !== name) {
+      throw new Error(`ZIP local filename mismatch for '${name}'`);
+    }
     const dataStart = localOffset + 30 + localNameLen + localExtraLen;
     const dataEnd = dataStart + compSize;
     if (dataEnd > centralOffset) {
