@@ -23,6 +23,26 @@ Gantry keeps **compute provisioning** separate from **network transport**:
   - Public **Azure Bastion** ephemeral-port tunnels (`az network bastion tunnel`) and pinned SSH local forwards for loopback-only targets,
   - Any companion `stdio-cmd` carrier speaking length-prefixed `aperture-gw/1` frames.
 
+## Knowledge Repo as Declarative System Blueprint & Tiered Provisioning
+
+Aperture cleanly separates **slow-moving source authorization** (the operator's Blueprint) from **dynamic runtime allocation** (Gateway live state):
+
+- **Knowledge Repo as Master Blueprint:** The operator's private Knowledge Repo serves as the declarative blueprint for their entire system—declaring the master machine inventory, approved Venue Sources (repositories with explicit roles and worktree/container policies), OCI container image templates, cloud compute profiles, standing agent roles, charters, behavior overrides, and Routine registrations.
+- **Gateway owns live allocations:** Gateway tracks live runtime instances, ephemeral containers, dynamic worktrees, active leases, observed health, and provisional provisioning operations—preventing Git churn in the Knowledge Repo. Removing a declaration from the Blueprint stops *new* allocations without silently deleting live assets.
+- **Explicit Blueprint expansion:** Commissioning any declared space is a single tool call. Wiring a brand-new repository or compute class into the Blueprint requires explicit operator authority (approving canonical source identity, account binding, and role, committing the Blueprint amendment, and reconciling Gateway).
+
+### Tiered Compute Provisioning Model
+
+Compute provisioning spans three friction tiers—keeping routine container churn instant while safely wrapping billable or interactive cloud VMs:
+
+| Tier | Workload Examples | Provisioning Contract |
+|---|---|---|
+| **Tier A — Trivial / Autonomous** | Repo worktrees of declared repos; new containers from declared OCI image templates. | Single-call autonomous commissioning; expected to spin up and tear down continuously with zero operator prompts. |
+| **Tier B — Quota / Permission-Gated** | Cloud Linux dev-environment VMs via pluggable compute drivers. | Autonomous within declared quota and explicit operator permission grants; surfaces a Steering Card if quota or grant is exhausted. |
+| **Tier C — Guided Programmatic Wrapper** | High-friction cloud VMs (such as enterprise virtual workstations requiring interactive browser sign-in, MFA, and initial OS bootstrap). | Encapsulated in a programmatic wrapper: the agent initiates the operation, hands the operator **only** the irreducible interactive login/bootstrap prompts, and automatically receives the provisioned machine handle to finish onboarding and Blueprint registration. |
+
+- **Record cloud creation intent before spending (Tier B & C):** Before invoking any billable cloud provider create call, Gateway durably records the authorized creation attempt, budget/quota scope, expiry, and provider correlation ID. If the wrapper crashes, restarts, or is abandoned mid-provision, Gateway reconciles against the provider before retrying (preventing duplicate billable VMs), resumes enrollment if healthy, applies preauthorized cleanup to positively identified unused provisional VMs, or surfaces one actionable billing exception (noting that a stopped VM is not necessarily zero-cost). Neither stale Blueprint state nor an orphaned provisional VM ever blocks Gateway startup or operator-directed repair.
+
 ## Declarative fleet reconciliation & safe container cutover
 
 An operator describes machines, namespaces, and desired containerized roles in a declarative fleet specification (layered from the consuming harness overlay and operator knowledge/config repo):

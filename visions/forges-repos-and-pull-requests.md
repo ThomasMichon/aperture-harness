@@ -31,15 +31,15 @@ Global CLI account switches (`gh auth switch`, ambient PAT env vars, or cross-ac
 
 ---
 
-## 2. On-Demand Universal Attachment & the Working-Set Short-List
+## 2. Blueprint-Authorized Attachment, On-Demand Onboarding & Working Sets
 
-Requiring operators to pre-register every repository by hand before an agent can touch it creates unnecessary friction; conversely, scanning hundreds of repositories every turn creates noise and latency. Aperture solves both with a **two-tier repository model**:
+Requiring operators to hand-register every repository's boilerplate slows down work; conversely, letting agents silently expand tracked repository scope or scan hundreds of repos every turn creates sprawl and unintended mutations. Aperture separates **source authorization** from **fast on-demand resolution**:
 
-### Tier 1 — On-Demand Resolution (Long Tail)
+### Tier 1 — Blueprint-Authorized Commissioning vs. Explicit Scope Expansion
 
-1. An operator or agent supplies any recognized forge reference: full HTTPS/SSH URL, `gh:<owner>/<repo>`, `ghe:<host>/<owner>/<repo>`, `ado:<org>/<project>/<repo>`, or `gitea:<host>/<owner>/<repo>`.
-2. Gateway's Repo Resolver (`repos.resolve` / `venues.provision`) normalizes the reference into a canonical `repoKey`, validates authorization and Vault `accountBinding`, and selects an eligible target machine/allocator (or cloud Codespace).
-3. If the anchor clone does not yet exist on the selected machine's configured source root, the allocator performs a clean, credential-scoped bare/anchor clone on demand, creates an isolated Aperture-codenamed Git worktree (`visions/ownership-and-topology.md`), launches its zero-inference Venue adapter, and attaches its prefixed tools (`<prefix>_*`) to the session.
+1. **Declared Blueprint repositories (one-call commissioning):** Repositories already declared in the operator's Knowledge Repo Blueprint ([Gantry](gantry.md)) carry an approved `repoKey`, Vault `accountBinding`, and role (`primary`, `library`, `harness`, `reference`, `managed-worktree`, or `isolated-container`). Any agent can commission a Venue for a declared repository in **one tool call** (`repos.resolve` / `venues.provision`), returning a resumable operation if compute is still converging.
+2. **Undeclared repositories (explicit scope expansion):** Forge normalization scaffolding across GitHub, ADO, and Gitea makes wiring a new repository lightweight, **but a recognized forge URL, available Vault credential, or Working Set entry is never automatic authority to expand tracked repository scope**. When asked to work in an undeclared repository, the agent normalizes its canonical `repoKey` and obtains one explicit operator decision approving the repository's account binding and role—recording the Blueprint amendment and reconciling Gateway—before provisioning writable Venues.
+3. **Clean on-demand anchor & isolated worktree:** Once authorized, if the anchor clone does not yet exist on the selected machine's configured source root, the allocator performs a clean, credential-scoped bare/anchor clone on demand, creates an isolated Aperture-codenamed Git worktree (`visions/ownership-and-topology.md`), launches its zero-inference Venue adapter, and attaches its prefixed tools (`<prefix>_*`) to the session.
 
 ### Tier 2 — Dynamic "Short-List" Working Set (Frequent, Favorite & Project-Scoped)
 
@@ -71,12 +71,12 @@ Aperture models **Pull Requests as first-class normalized conversations** manage
 
 Every agent, MCP tool, CLI command, and Web Workbench view speaks one forge-agnostic API:
 
-- **`prs.open` / `prs.update`:** Create or revise a PR from an owned worktree branch, automatically applying canonical AI-attribution and sanitization checks, linking the PR into `gateway-state`, and recording a durable `pr` ownership claim (`visions/ownership-and-topology.md`) bound to the owning session.
-- **`prs.list` / `prs.get`:** Read normalized PR snapshots (metadata, head/base SHA, mergeability, required check rollup, normalized review verdicts, unresolved thread count, and owning session/claim) without redundant forge API calls.
+- **`prs.open` / `prs.update`:** Create or revise a PR from an owned worktree branch, automatically applying canonical AI-attribution and sanitization checks, linking the PR into `gateway-state`, and recording a durable `pr` ownership claim (`visions/ownership-and-topology.md`) bound to the owning **Thread** (surviving ephemeral Worker Session retirement).
+- **`prs.list` / `prs.get`:** Read normalized PR snapshots (metadata, head/base SHA, mergeability, required check rollup, normalized review verdicts, unresolved thread count, and owning Thread/claim) without redundant forge API calls.
 - **`prs.threads` / `prs.reply` / `prs.resolve`:** Read and participate in inline and top-level review conversations uniformly—distinguishing human/maintainer feedback from automated review bots, preserving exact file/line anchors, and supporting deterministic thread resolution.
 - **`prs.review`:** Submit structured review verdicts (`approve`, `comment`, `request-changes`) with inline comments (enforcing no self-approval and target-repo review gates).
 - **`prs.wait`:** Centralized, cursor-based (`sinceCursor`) event wait returning when new comments, review submissions, check state transitions, or merge/close events arrive. Gateway coalesces upstream webhooks or bounded per-forge polling centrally across all watching sessions—eliminating per-agent poll storms and protecting forge rate limits.
-- **`prs.merge`:** Honor normalized merge gates (`self-merge`, `consent-gated`, `human-only`, required CI, unresolved blocking threads). Never bypass required CI or human-only gates. Upon confirmed merge or closure, automatically settle the linked `pr` ownership claim and notify the owning session.
+- **`prs.merge`:** Honor normalized merge gates (`self-merge`, `consent-gated`, `human-only`, required CI, unresolved blocking threads). Never bypass required CI or human-only gates. Upon confirmed merge or closure, automatically settle the linked `pr` ownership claim and notify the owning Thread (and any active session).
 
 ### Web Workbench & Topology Integration
 
