@@ -2,7 +2,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, watch, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   adminKeyPaths, assertValidAdminTarget, assertValidPrincipal, defaultAdminKeyDir,
@@ -10,11 +10,14 @@ import {
   requestAdminGrant, revokeCachedAdminGrants,
 } from './admin-broker.mjs';
 import {
-  createAutheliaVerifier, createJwtVerifier, createStaticTokenVerifier, generateAdminKeyPair, signAdminGrant,
+  createAutheliaVerifier, createJwtVerifier, createMultiVerifier, createStaticTokenVerifier, generateAdminKeyPair, signAdminGrant,
 } from './auth.mjs';
 import { openStdioCommandCarrier } from './carriers.mjs';
 import { readVersionedState } from '../state-contract.mjs';
 import { createGatewayConnector, defaultConnectorPipe } from './connector.mjs';
+import {
+  loadGatewayConnectorEntries, openSshTransportWithFallback, registerLocalVaultForwarder, resolveConnectorEntryAuthSpec,
+} from './multi-connect.mjs';
 import { assertValidName } from './protocol.mjs';
 import { createGatewayHub } from './server.mjs';
 import { openPipeStream, registerDualTierSshProviders, sendLocalGatewayIpc } from './ssh-bridge.mjs';
@@ -262,20 +265,8 @@ export function buildAuthCmdCleanEnv(extraPath = []) {
   return env;
 }
 
-// On-demand auth resolver for Gateway connectors: never freezes credentials at startup and never
-// reads ambient env vars. Re-reads `tokenFile`, invokes an explicit `command`, or re-reads `cfgPath`
-// fresh on every connection attempt.
-export function resolveConnectorAuthOnDemand(cfgPath, fallbackAuth = null) {
-  let authSpec = fallbackAuth;
-  if (cfgPath && existsSync(cfgPath)) {
-    try {
-      const latest = readJsonFile(cfgPath);
-      if (latest && typeof latest.auth === 'object' && latest.auth) authSpec = latest.auth;
-    } catch (err) {
-      if (/Unsupported schemaVersion/u.test(err?.message || '')) throw err;
-      /* Keep fallbackAuth if config is mid-edit. */
-    }
-  }
+// Helper: evaluates an authSpec directly without re-reading disk (shared by single- and multi-namespace connectors).
+function resolveAuthSpec(authSpec) {
   if (!authSpec || typeof authSpec !== 'object') {
     throw new Error('No gateway auth configuration available yet');
   }
@@ -310,16 +301,171 @@ export function resolveConnectorAuthOnDemand(cfgPath, fallbackAuth = null) {
   throw new Error('Auth config must provide tokenFile, command, or token');
 }
 
+// Async on-demand auth resolver for multi-namespace `gateway connect`: avoids blocking the
+// shared event loop with `spawnSync` when one namespace runs a slow command-based auth refresh.
+// Tracks active child processes in `activeChildren` so shutdown terminates them cleanly.
+function resolveAuthSpecAsync(authSpec, activeChildren = null) {
+  if (!authSpec || typeof authSpec !== 'object') {
+    return Promise.reject(new Error('No gateway auth configuration available yet'));
+  }
+  const scheme = authSpec.scheme || 'bearer';
+  if (typeof authSpec.tokenFile === 'string' && authSpec.tokenFile.trim()) {
+    try { return Promise.resolve(resolveAuthSpec(authSpec)); }
+    catch (err) { return Promise.reject(err); }
+  }
+  if (typeof authSpec.command === 'string' && authSpec.command.trim()) {
+    const cmd = authSpec.command;
+    const args = Array.isArray(authSpec.args) ? authSpec.args.map(String) : [];
+    const isWinCmd = process.platform === 'win32' && /\.(?:cmd|bat)$/iu.test(cmd);
+    return new Promise((resolvePromise, rejectPromise) => {
+      const child = spawn(cmd, args, {
+        env: buildAuthCmdCleanEnv([dirname(cmd)]),
+        windowsHide: true,
+        shell: isWinCmd,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      activeChildren?.add(child);
+      let stdout = '';
+      let stderr = '';
+      let settled = false;
+      const finish = (ok, val) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        activeChildren?.delete(child);
+        if (ok) resolvePromise(val); else rejectPromise(val);
+      };
+      const timer = setTimeout(() => {
+        try { child.kill(); } catch {}
+        finish(false, new Error(`Auth command timed out after 30000ms: ${cmd}`));
+      }, 30_000);
+      timer.unref();
+      child.stdout.on('data', c => { if (stdout.length < 64 * 1024) stdout += c.toString('utf8'); });
+      child.stderr.on('data', c => { if (stderr.length < 16 * 1024) stderr += c.toString('utf8'); });
+      child.on('error', err => finish(false, err));
+      child.on('close', code => {
+        if (code !== 0) {
+          finish(false, new Error(`Auth command failed (${code}): ${(stderr || stdout).trim()}`));
+          return;
+        }
+        const token = stdout.trim();
+        if (!token) {
+          finish(false, new Error('Auth command returned an empty token'));
+          return;
+        }
+        finish(true, { scheme, token });
+      });
+    });
+  }
+  if (typeof authSpec.token === 'string' && authSpec.token.trim()) {
+    return Promise.resolve({ scheme, token: authSpec.token.trim() });
+  }
+  return Promise.reject(new Error('Auth config must provide tokenFile, command, or token'));
+}
+
+// On-demand auth resolver for Gateway connectors: never freezes credentials at startup and never
+// reads ambient env vars. Re-reads `tokenFile`, invokes an explicit `command`, or re-reads `cfgPath`
+// fresh on every connection attempt.
+export function resolveConnectorAuthOnDemand(cfgPath, fallbackAuth = null) {
+  let authSpec = fallbackAuth;
+  if (cfgPath && existsSync(cfgPath)) {
+    try {
+      const latest = readJsonFile(cfgPath);
+      if (latest && typeof latest.auth === 'object' && latest.auth) authSpec = latest.auth;
+    } catch (err) {
+      if (/Unsupported schemaVersion/u.test(err?.message || '')) throw err;
+      /* Keep fallbackAuth if config is mid-edit. */
+    }
+  }
+  return resolveAuthSpec(authSpec);
+}
+
 function isPidAlive(pid) {
   if (!Number.isSafeInteger(pid) || pid <= 0) return false;
   try { process.kill(pid, 0); return true; }
   catch (err) { return err?.code === 'EPERM'; }
 }
 
+function extractPipeFromPointer(info, runtimeDir) {
+  if (!info || typeof info !== 'object') return null;
+  if (process.platform !== 'win32'
+    && runtimeDir
+    && typeof info.socketName === 'string'
+    && /^[a-z0-9][a-z0-9._-]{0,127}$/iu.test(info.socketName.trim())) {
+    return join(runtimeDir, info.socketName.trim());
+  }
+  if (typeof info.pipePath === 'string' && info.pipePath.trim()) {
+    return info.pipePath.trim();
+  }
+  return null;
+}
+
+function readGenerationPointerEntries(runtimeDir, isAliveFn) {
+  const results = [];
+  if (!runtimeDir) return results;
+  const genRoot = join(runtimeDir, 'active-connectors');
+  if (!existsSync(genRoot)) return results;
+  try {
+    for (const genDir of readdirSync(genRoot, { withFileTypes: true })) {
+      if (!genDir.isDirectory()) continue;
+      const gm = /^g([0-9]+)$/u.exec(genDir.name);
+      if (!gm) continue;
+      const dirGen = Number(gm[1]);
+      const fullGenDir = join(genRoot, genDir.name);
+      for (const f of readdirSync(fullGenDir, { withFileTypes: true })) {
+        if (!f.isFile() || !f.name.endsWith('.json')) continue;
+        try {
+          const info = readJsonFile(join(fullGenDir, f.name));
+          const pipe = extractPipeFromPointer(info, runtimeDir);
+          const gen = Number(info?.generation ?? dirGen);
+          if (!pipe || !Number.isSafeInteger(gen)) continue;
+          const isDefault = f.name === '_default.json';
+          const ns = isDefault ? null : (typeof info?.namespace === 'string' && info.namespace ? info.namespace : f.name.slice(0, -5));
+          if (isDefault && info?.namespace) continue;
+          results.push({
+            namespace: ns,
+            isDefault,
+            pipePath: pipe,
+            gen,
+            alive: isAliveFn(info?.pid),
+            info,
+          });
+        } catch {}
+      }
+    }
+  } catch {}
+  return results;
+}
+
+function readBestGenerationPointer(runtimeDir, ns, isAliveFn) {
+  const entries = readGenerationPointerEntries(runtimeDir, isAliveFn).filter(e => (ns ? e.namespace === ns : e.isDefault));
+  let best = null;
+  for (const e of entries) {
+    if (!best || (e.alive && !best.alive) || (e.alive === best.alive && e.gen > best.gen)) {
+      best = e;
+    }
+  }
+  return best;
+}
+
+function isLegacyPointerSupersededByGenDir(runtimeDir, info, ns) {
+  if (!runtimeDir || !info || !Number.isSafeInteger(Number(info.generation))) return false;
+  const genDir = join(runtimeDir, 'active-connectors', `g${Number(info.generation)}`);
+  if (!existsSync(genDir)) return false;
+  const expected = join(genDir, ns ? `${ns}.json` : '_default.json');
+  return !existsSync(expected);
+}
+
 export function resolveClientPipe(flags, runtimeDir, { isAliveFn = isPidAlive } = {}) {
   if (flags.pipe) return flags.pipe;
   const ns = flags.namespace ? assertValidNamespace(flags.namespace) : null;
   if (runtimeDir) {
+    // Prefer disjoint generation-scoped pointer records (`active-connectors/g<gen>/<ns>.json` or `_default.json`)
+    // so namespace names like `g1` or `home-g1` never collide with generation files and retiring generations
+    // never touch a successor's pointer.
+    const bestGen = readBestGenerationPointer(runtimeDir, ns, isAliveFn);
+    if (bestGen?.pipePath) return bestGen.pipePath;
+
     // Strict namespace isolation: when --namespace is supplied, NEVER fall back to another
     // namespace's active-connector.json (prevents cross-harness SSH/grant leakage!).
     const activePtr = ns
@@ -331,25 +477,46 @@ export function resolveClientPipe(flags, runtimeDir, { isAliveFn = isPidAlive } 
         if (ns && info.namespace !== ns) {
           throw new Error(`Namespace mismatch in ${activePtr}`);
         }
-        if (typeof info.pipePath === 'string' && info.pipePath) return info.pipePath;
+        if (!ns && info.namespace) {
+          throw new Error(`Unexpected namespace in default pointer ${activePtr}`);
+        }
+        if (!isLegacyPointerSupersededByGenDir(runtimeDir, info, ns)) {
+          const pipe = extractPipeFromPointer(info, runtimeDir);
+          if (pipe) return pipe;
+        }
       } catch { /* Fall through to deterministic namespaced pipe name. */ }
     }
     // When --namespace is omitted and no un-namespaced default connector exists, auto-discover
     // a single live namespaced connector pipe (failing closed if multiple namespaces are live).
     if (!ns && existsSync(runtimeDir)) {
-      const liveNamespaced = [];
+      const liveByNs = new Map();
+      for (const e of readGenerationPointerEntries(runtimeDir, isAliveFn)) {
+        if (!e.namespace || !e.alive) continue;
+        const prev = liveByNs.get(e.namespace);
+        if (!prev || e.gen >= prev.gen) {
+          liveByNs.set(e.namespace, { namespace: e.namespace, pipePath: e.pipePath, gen: e.gen });
+        }
+      }
       try {
         for (const file of readdirSync(runtimeDir)) {
           const m = /^active-connector-([a-z0-9._-]+)\.json$/iu.exec(file);
           if (!m) continue;
           try {
             const info = readJsonFile(join(runtimeDir, file));
-            if (info && typeof info.pipePath === 'string' && info.pipePath && isAliveFn(info.pid)) {
-              liveNamespaced.push({ namespace: info.namespace || m[1], pipePath: info.pipePath });
+            const foundNs = info?.namespace || m[1];
+            if (isLegacyPointerSupersededByGenDir(runtimeDir, info, foundNs)) continue;
+            const pipe = extractPipeFromPointer(info, runtimeDir);
+            const gen = Number(info?.generation ?? 0);
+            if (info && pipe && isAliveFn(info.pid)) {
+              const prev = liveByNs.get(foundNs);
+              if (!prev || gen >= prev.gen) {
+                liveByNs.set(foundNs, { namespace: foundNs, pipePath: pipe, gen });
+              }
             }
           } catch {}
         }
       } catch {}
+      const liveNamespaced = [...liveByNs.values()];
       if (liveNamespaced.length === 1) return liveNamespaced[0].pipePath;
       if (liveNamespaced.length > 1) {
         const list = liveNamespaced.map(x => x.namespace).sort().join(', ');
@@ -372,6 +539,12 @@ function buildVerifierFromConfig(authCfg) {
   if (authCfg.scheme === 'authelia') {
     const pem = authCfg.publicKeyPem || (authCfg.publicKeyPath ? readFileSync(authCfg.publicKeyPath, 'utf8') : null);
     return createAutheliaVerifier({ ...authCfg, publicKeyPem: pem });
+  }
+  if (authCfg.scheme === 'multi') {
+    if (!Array.isArray(authCfg.verifiers) || authCfg.verifiers.length === 0) {
+      throw new Error('Auth scheme "multi" requires a non-empty "verifiers" array');
+    }
+    return createMultiVerifier(authCfg.verifiers.map(v => buildVerifierFromConfig(v)));
   }
   throw new Error(`Unsupported auth scheme: ${authCfg.scheme}`);
 }
@@ -533,14 +706,137 @@ export async function main(argv) {
 
   if (command === 'connect') {
     const cfgPath = flags.config || (dataDir ? join(dataDir, 'gateway-connector.json') : null);
-    if (!cfgPath) throw new Error('Usage: gateway connect --config <gateway-connector.json>');
+    const connectorsDirFlag = typeof flags['connectors-dir'] === 'string' ? flags['connectors-dir'] : null;
+    if (!cfgPath && !connectorsDirFlag) {
+      throw new Error('Usage: gateway connect --config <gateway-connector.json> [--connectors-dir <dir>]');
+    }
 
     let terminating = false;
     let activeDrain = null;
+    let hasPublishedReady = false;
+    const activeAuthChildren = new Set();
+    const liveByNs = new Map(); // nsKey -> { configSig, entry, ns, pipePath, drainGraceMs, connector, genPtrFile }
+    const startingConnectors = new Set(); // in-flight connectors not yet promoted into liveByNs
+    const activeDrainingPromises = new Set(); // reload drains that shutdown must also await
+    const retryTimers = new Set();
+
+    const terminateAuthChildren = () => {
+      for (const child of [...activeAuthChildren]) {
+        try { if (child.exitCode === null) child.kill(); } catch {}
+        activeAuthChildren.delete(child);
+      }
+    };
+
+    const isStillSelectedGeneration = () => {
+      if (!selectionFile || !existsSync(selectionFile)) return true;
+      try {
+        const cur = readJsonFile(selectionFile);
+        const curGen = Number(cur.generation);
+        if (Number.isSafeInteger(curGen) && curGen > generation) return false;
+      } catch {}
+      return true;
+    };
+
+    // Only unlink THIS generation's own generation-specific pointer (`active-connectors/g<gen>/<ns>.json`).
+    // Because each generation owns a disjoint filename, pruning never races with or deletes a successor's pointer!
+    const ownedGenPointerFiles = new Set();
+    const pruneOwnedGenPointersExcept = keepSet => {
+      for (const oldPtr of [...ownedGenPointerFiles]) {
+        if (!keepSet.has(oldPtr)) {
+          try { rmSync(oldPtr, { force: true }); } catch {}
+          ownedGenPointerFiles.delete(oldPtr);
+        }
+      }
+    };
+
+    const hashOptionalFile = p => {
+      if (typeof p !== 'string' || !p.trim()) return null;
+      const abs = resolve(p.trim());
+      try { return existsSync(abs) ? createHash('sha256').update(readFileSync(abs)).digest('hex') : 'missing'; }
+      catch { return 'unreadable'; }
+    };
+
+    const entryConfigSignature = (entry, pipePath) => {
+      const watchSet = new Set(Array.isArray(entry.watchFiles) ? entry.watchFiles : []);
+      if (typeof entry.auth?.tokenFile === 'string' && entry.auth.tokenFile.trim()) {
+        watchSet.add(entry.auth.tokenFile.trim());
+      }
+      const watchHashes = [...watchSet].sort().map(p => [p, hashOptionalFile(p)]);
+      return JSON.stringify({
+        sourcePath: entry.sourcePath || null,
+        machineId: entry.machineId,
+        namespace: entry.namespace || null,
+        endpoints: entry.endpoints || null,
+        carrier: entry.carrier || null,
+        auth: entry.auth || null,
+        ssh: entry.ssh || null,
+        vaultRelay: entry.vaultRelay || null,
+        pipePath,
+        drainGraceSec: entry.drainGraceSec ?? 15,
+        watchHashes,
+      });
+    };
+
+    const buildHeartbeatExtra = () => {
+      const sessions = [...liveByNs.values()];
+      const totalActiveWork = sessions.reduce((sum, s) => sum + s.connector.activeStreamCount, 0);
+      if (sessions.length === 1) {
+        const s = sessions[0];
+        return {
+          pipePath: s.pipePath,
+          machineId: s.entry.machineId,
+          namespace: s.ns,
+          activeWork: totalActiveWork,
+        };
+      }
+      const namespaces = {};
+      for (const s of sessions) {
+        namespaces[s.ns ?? '__default__'] = {
+          pipePath: s.pipePath,
+          machineId: s.entry.machineId,
+          endpoint: s.connector.endpoint,
+          activeWork: s.connector.activeStreamCount,
+        };
+      }
+      return {
+        multiNamespace: true,
+        namespaces,
+        activeWork: totalActiveWork,
+      };
+    };
+
+    let shutdownDrainPromise = null;
+    const drainAllForShutdown = (reason = 'retired') => {
+      if (shutdownDrainPromise) return shutdownDrainPromise;
+      shutdownDrainPromise = (async () => {
+        for (const t of retryTimers) clearTimeout(t);
+        retryTimers.clear();
+        terminateAuthChildren();
+        const heartbeatSnapshot = buildHeartbeatExtra();
+        const sessions = [...liveByNs.values()];
+        const inFlight = [...startingConnectors];
+        liveByNs.clear();
+        startingConnectors.clear();
+        const totalActive = sessions.reduce((sum, s) => sum + s.connector.activeStreamCount, 0);
+        writePeerHeartbeat(runtimeDir, 'gateway-connector', generation, 'draining', {
+          ...heartbeatSnapshot,
+          activeStreams: totalActive,
+          reason,
+        });
+        await Promise.allSettled([
+          ...activeDrainingPromises,
+          ...sessions.map(s => s.connector.drain({ graceMs: s.drainGraceMs })),
+          ...inFlight.map(c => c.close()),
+        ]);
+      })();
+      return shutdownDrainPromise;
+    };
+
     const shutdown = (reason = 'retired') => {
       if (terminating) return;
       terminating = true;
-      Promise.resolve(activeDrain?.(reason)).finally(() => {
+      Promise.resolve(activeDrain?.(reason)).then(() => drainAllForShutdown(reason)).finally(() => {
+        pruneOwnedGenPointersExcept(new Set());
         writePeerHeartbeat(runtimeDir, 'gateway-connector', generation, 'retired', { reason });
         process.exit(0);
       });
@@ -549,127 +845,370 @@ export async function main(argv) {
     process.on('SIGTERM', () => shutdown('sigterm'));
     process.on('SIGINT', () => shutdown('sigint'));
 
-    // In-process reload loop: config or suite-cutover changes drain and re-enter standby/connect without exiting!
-    while (!terminating) {
-      const cfg = await waitForValidConfig({
-        cfgPath,
-        runtimeDir,
-        appId: 'gateway-connector',
-        generation,
-        selectionFile,
-        onRetired: () => shutdown('generation-retired'),
-        validate(c) {
-          if (!c || typeof c !== 'object') throw new Error('gateway-connector.json must be an object');
-          assertValidName(c.machineId, 'machineId');
-          if (flags.namespace || c.namespace) assertValidNamespace(flags.namespace || c.namespace);
-          const hasEndpoints = Array.isArray(c.endpoints) && c.endpoints.length > 0;
-          if (c.carrier !== undefined && c.carrier !== null) {
-            if (typeof c.carrier !== 'object' || c.carrier.type !== 'stdio-cmd' || typeof c.carrier.command !== 'string' || !c.carrier.command.trim()) {
-              throw new Error('gateway-connector.json carrier must be { type: "stdio-cmd", command: "<exe>", args?: [...] }');
-            }
+    const drainSignalFile = runtimeDir ? join(runtimeDir, 'peers', `gateway-connector-gen${generation}.drain`) : null;
+    const drainSignalPoll = drainSignalFile
+      ? setInterval(() => {
+          if (terminating) return;
+          if (hasPublishedReady && liveByNs.size > 0) {
+            writePeerHeartbeat(runtimeDir, 'gateway-connector', generation, 'ready', buildHeartbeatExtra());
           }
-          if (!hasEndpoints && !c.carrier) throw new Error('gateway-connector.json requires endpoints or a stdio-cmd carrier');
-        },
+          if (existsSync(drainSignalFile)) {
+            shutdown('supervisor-drain-signal');
+          }
+        }, 2000)
+      : null;
+    if (drainSignalPoll) drainSignalPoll.unref();
+
+    const loadCurrentEntries = () => {
+      const loaded = loadGatewayConnectorEntries({
+        cfgPath,
+        connectorsDir: connectorsDirFlag,
+        defaultNamespace: typeof flags.namespace === 'string' ? flags.namespace : null,
       });
+      // Reject duplicate effective pipePaths before starting any connector so one namespace
+      // can never unlink or hijack another namespace's socket on POSIX.
+      const seenPipes = new Map();
+      for (const entry of loaded.entries) {
+        const ns = entry.namespace || null;
+        const pipeScope = ns ? `${ns}:${entry.machineId}` : entry.machineId;
+        const effectivePipe = entry.pipePath || defaultConnectorPipe(pipeScope, runtimeDir, generation);
+        const normPipe = process.platform === 'win32' ? effectivePipe.toLowerCase() : resolve(effectivePipe);
+        if (seenPipes.has(normPipe)) {
+          throw new Error(
+            `Duplicate Gateway connector pipePath "${effectivePipe}" shared by namespaces "${seenPipes.get(normPipe)}" and "${ns || 'default'}"`,
+          );
+        }
+        seenPipes.set(normPipe, ns || 'default');
+      }
+      return loaded;
+    };
+
+    const waitForEntries = async () => {
+      try { return loadCurrentEntries(); }
+      catch (err) {
+        // Drain any previously live namespaces and prune our generation pointers before empty-config standby.
+        if (liveByNs.size > 0) {
+          const toStop = [...liveByNs.values()];
+          liveByNs.clear();
+          await Promise.allSettled(toStop.map(s => s.connector.drain({ graceMs: s.drainGraceMs })));
+        }
+        pruneOwnedGenPointersExcept(new Set());
+        writePeerHeartbeat(runtimeDir, 'gateway-connector', generation, 'ready', { standby: true, reason: 'invalid-config', detail: err.message });
+        console.log(JSON.stringify({ event: 'service-awaiting-config', appId: 'gateway-connector', cfgPath, connectorsDir: connectorsDirFlag, detail: err.message }));
+      }
+      return new Promise((resolvePromise, reject) => {
+        let settled = false;
+        const watchers = [];
+        const cleanup = () => {
+          clearInterval(pollTimer);
+          for (const w of watchers) { try { w.close(); } catch {} }
+        };
+        const attempt = () => {
+          if (settled || terminating) return;
+          try {
+            const loaded = loadCurrentEntries();
+            settled = true;
+            cleanup();
+            resolvePromise(loaded);
+          } catch {}
+        };
+        const dirsToWatch = new Set([
+          ...(cfgPath ? [dirname(resolve(cfgPath))] : []),
+          ...(connectorsDirFlag ? [resolve(connectorsDirFlag), dirname(resolve(connectorsDirFlag))] : []),
+          ...(cfgPath ? [join(dirname(resolve(cfgPath)), 'gateway-connectors.d')] : []),
+        ]);
+        for (const d of dirsToWatch) {
+          if (!existsSync(d)) continue;
+          try {
+            const w = watch(d, { persistent: false }, () => attempt());
+            w.on('error', () => {});
+            watchers.push(w);
+          } catch {}
+        }
+        const pollTimer = setInterval(attempt, 15_000);
+        process.once('SIGTERM', () => { if (!settled) { settled = true; cleanup(); reject(new Error('SIGTERM while awaiting config')); } });
+        process.once('SIGINT', () => { if (!settled) { settled = true; cleanup(); reject(new Error('SIGINT while awaiting config')); } });
+      });
+    };
+
+    // Per-namespace reconciliation loop: unchanged namespaces stay connected without dropping active
+    // SSH/Vault streams while added, modified, or removed namespaces reconcile cleanly in place!
+    while (!terminating) {
+      const loaded = await waitForEntries();
       if (terminating) break;
-
-      const ns = flags.namespace || cfg.namespace ? assertValidNamespace(flags.namespace || cfg.namespace) : null;
-      const pipeScope = ns ? `${ns}:${cfg.machineId}` : cfg.machineId;
-      // Generation- and namespace-scoped pipe prevents collisions during peer-restart AND parallel harnesses!
-      const pipePath = cfg.pipePath || defaultConnectorPipe(pipeScope, runtimeDir, generation);
-      const drainGraceMs = Number.isSafeInteger(cfg.drainGraceSec) ? cfg.drainGraceSec * 1000 : 15_000;
-      let openCarrier = null;
-      if (cfg.carrier) {
-        const cmd = cfg.carrier.command;
-        const cmdArgs = Array.isArray(cfg.carrier.args) ? cfg.carrier.args.map(String) : [];
-        openCarrier = async () => {
-          const c = openStdioCommandCarrier(cmd, cmdArgs, { env: buildAuthCmdCleanEnv([dirname(cmd)]) });
-          await c.ready;
-          return c;
-        };
+      for (const loadErr of (loaded.errors || [])) {
+        console.error(JSON.stringify({ event: 'gateway-connector-config-warning', sourcePath: loadErr.sourcePath, error: loadErr.error }));
       }
-      const connector = createGatewayConnector({
-        machineId: cfg.machineId,
-        endpoints: cfg.endpoints,
-        openCarrier,
-        getAuth: () => resolveConnectorAuthOnDemand(cfgPath, cfg.auth),
-        pipePath,
-        allowOfflineStart: true,
+
+      let stopConfigWatch = () => {};
+      const dirWatchers = [];
+      let dirMembershipPoll = null;
+      let cycleEnded = false;
+      let resolveReloadFn = null;
+      const reloadPromise = new Promise(r => { resolveReloadFn = r; });
+
+      const stopCycleWatchers = () => {
+        if (cycleEnded) return;
+        cycleEnded = true;
+        if (dirMembershipPoll) clearInterval(dirMembershipPoll);
+        stopConfigWatch();
+        for (const w of dirWatchers) { try { w.close(); } catch {} }
+        for (const t of retryTimers) clearTimeout(t);
+        retryTimers.clear();
+        resolveReloadFn?.();
+      };
+
+      activeDrain = reason => {
+        stopCycleWatchers();
+        return drainAllForShutdown(reason);
+      };
+
+      // Capture config & drop-in baselines and arm watchers BEFORE async reconciliation so
+      // edits/drop-ins arriving during startup trigger an immediate follow-up cycle.
+      stopConfigWatch = watchConfigFiles(loaded.watchPaths, changedPath => {
+        console.log(JSON.stringify({ event: 'gateway-connector-config-changed', path: changedPath }));
+        stopCycleWatchers();
       });
-      await connector.start();
-      if (cfg.ssh) {
-        await registerDualTierSshProviders(connector, {
-          machineId: cfg.machineId,
-          generation,
-          userTarget: cfg.ssh.userPort ? { port: cfg.ssh.userPort } : null,
-          adminTarget: cfg.ssh.adminPort ? { port: cfg.ssh.adminPort } : null,
-          trustedAdminKeys: cfg.ssh.trustedAdminKeys || {},
-          allowWildcardTarget: Boolean(cfg.ssh.allowWildcardTarget),
+
+      const snapshotDropInDirs = () => loaded.watchDirs.map(d => {
+        if (!existsSync(d)) return `${d}:missing`;
+        try {
+          const files = readdirSync(d).filter(f => f.toLowerCase().endsWith('.json')).sort();
+          return `${d}:${files.join(',')}`;
+        } catch {
+          return `${d}:unreadable`;
+        }
+      }).join('|');
+      const initialDirSnapshot = snapshotDropInDirs();
+
+      const checkDirMembership = () => {
+        if (cycleEnded || terminating) return;
+        const cur = snapshotDropInDirs();
+        if (cur !== initialDirSnapshot) {
+          console.log(JSON.stringify({ event: 'gateway-connector-dir-changed', snapshot: cur }));
+          stopCycleWatchers();
+        }
+      };
+
+      const watchedDirTargets = new Set();
+      for (const dir of loaded.watchDirs) {
+        watchedDirTargets.add(existsSync(dir) ? dir : dirname(dir));
+      }
+      for (const targetDir of watchedDirTargets) {
+        if (!existsSync(targetDir)) continue;
+        try {
+          const w = watch(targetDir, { persistent: false }, () => checkDirMembership());
+          w.on('error', () => {});
+          dirWatchers.push(w);
+        } catch {}
+      }
+
+      // Compute desired map and diff against currently live namespaces (preserving unchanged streams!).
+      const desiredByKey = new Map();
+      for (const entry of loaded.entries) {
+        const ns = entry.namespace || null;
+        const nsKey = ns || '__default__';
+        const pipeScope = ns ? `${ns}:${entry.machineId}` : entry.machineId;
+        const pipePath = entry.pipePath || defaultConnectorPipe(pipeScope, runtimeDir, generation);
+        const configSig = entryConfigSignature(entry, pipePath);
+        desiredByKey.set(nsKey, { entry, ns, nsKey, pipePath, configSig });
+      }
+
+      const toDrain = [];
+      for (const [nsKey, existing] of [...liveByNs.entries()]) {
+        const want = desiredByKey.get(nsKey);
+        if (!want || want.configSig !== existing.configSig) {
+          liveByNs.delete(nsKey);
+          toDrain.push(existing);
+        }
+      }
+      if (toDrain.length > 0) {
+        const dp = Promise.allSettled(toDrain.map(s => s.connector.drain({ graceMs: s.drainGraceMs })));
+        activeDrainingPromises.add(dp);
+        dp.finally(() => activeDrainingPromises.delete(dp));
+        await dp;
+      }
+
+      const toStart = [];
+      for (const [nsKey, want] of desiredByKey.entries()) {
+        if (!liveByNs.has(nsKey)) toStart.push(want);
+      }
+
+      // Emit `starting` (NOT `ready`) before any pointer exists so Switchframe never retires
+      // a predecessor generation before discovery pointers are actually published!
+      if (liveByNs.size === 0 && toStart.length > 0) {
+        writePeerHeartbeat(runtimeDir, 'gateway-connector', generation, 'starting', {
+          expectedNamespaces: loaded.entries.map(e => e.namespace || 'default'),
+          activeWork: 0,
         });
       }
-      if (runtimeDir) {
-        const ptrInfo = {
-          machineId: cfg.machineId,
-          namespace: ns,
-          generation,
-          pid: process.pid,
+
+      const startNamespaceEntry = async (want, attempt = 0) => {
+        if (terminating || cycleEnded) return;
+        const { entry, ns, nsKey, pipePath, configSig } = want;
+        const drainGraceMs = Number.isSafeInteger(entry.drainGraceSec) ? entry.drainGraceSec * 1000 : 15_000;
+        let openCarrier = null;
+        if (entry.carrier) {
+          const cmd = entry.carrier.command;
+          const cmdArgs = Array.isArray(entry.carrier.args) ? entry.carrier.args.map(String) : [];
+          openCarrier = async () => {
+            const c = openStdioCommandCarrier(cmd, cmdArgs, { env: buildAuthCmdCleanEnv([dirname(cmd)]) });
+            await c.ready;
+            return c;
+          };
+        }
+        const connector = createGatewayConnector({
+          machineId: entry.machineId,
+          endpoints: entry.endpoints,
+          openCarrier,
+          getAuth: () => resolveAuthSpecAsync(resolveConnectorEntryAuthSpec(entry), activeAuthChildren),
           pipePath,
-          updatedAt: new Date().toISOString(),
-        };
-        if (ns) atomicWriteJson(join(runtimeDir, `active-connector-${ns}.json`), ptrInfo);
-        else atomicWriteJson(join(runtimeDir, 'active-connector.json'), ptrInfo);
-      }
-      writePeerHeartbeat(runtimeDir, 'gateway-connector', generation, 'ready', {
-        pipePath,
-        machineId: cfg.machineId,
-        namespace: ns,
-        activeWork: connector.activeStreamCount,
-      });
-      console.log(JSON.stringify({ event: 'gateway-connector-ready', machineId: cfg.machineId, namespace: ns, generation, pipePath, endpoint: connector.endpoint }));
-
-      const drainSignalFile = runtimeDir ? join(runtimeDir, 'peers', `gateway-connector-gen${generation}.drain`) : null;
-      const drainSignalPoll = drainSignalFile
-        ? setInterval(() => {
-            if (terminating) return;
-            writePeerHeartbeat(runtimeDir, 'gateway-connector', generation, 'ready', {
-              pipePath,
-              machineId: cfg.machineId,
-              namespace: ns,
-              activeWork: connector.activeStreamCount,
-            });
-            if (existsSync(drainSignalFile)) {
-              shutdown('supervisor-drain-signal');
-            }
-          }, 2000)
-        : null;
-      if (drainSignalPoll) drainSignalPoll.unref();
-
-      await new Promise(resolveReload => {
-        let done = false;
-        const drainConn = async (reason = 'config-changed') => {
-          if (done) return;
-          done = true;
-          if (drainSignalPoll) clearInterval(drainSignalPoll);
-          stopConfigWatch();
-          writePeerHeartbeat(runtimeDir, 'gateway-connector', generation, 'draining', {
-            pipePath,
-            activeStreams: connector.activeStreamCount,
-            activeWork: connector.activeStreamCount,
-            reason,
-          });
-          await connector.drain({ graceMs: drainGraceMs });
-          resolveReload();
-        };
-        activeDrain = drainConn;
-        const watchTargets = [cfgPath, ...(Array.isArray(cfg.watchFiles) ? cfg.watchFiles : [])];
-        const stopConfigWatch = watchConfigFiles(watchTargets, changedPath => {
-          console.log(JSON.stringify({ event: 'gateway-connector-config-changed', path: changedPath }));
-          drainConn('config-changed');
+          allowOfflineStart: true,
         });
-      });
-      activeDrain = null;
+        startingConnectors.add(connector);
+        const sessionObj = { configSig, entry, ns, pipePath, drainGraceMs, connector, genPtrFile: null };
+        try {
+          await connector.start();
+          if (terminating || cycleEnded) {
+            startingConnectors.delete(connector);
+            await connector.close().catch(() => {});
+            return;
+          }
+          if (entry.ssh) {
+            await registerDualTierSshProviders(connector, {
+              machineId: entry.machineId,
+              generation,
+              userTarget: entry.ssh.userPort ? { port: entry.ssh.userPort } : null,
+              adminTarget: entry.ssh.adminPort ? { port: entry.ssh.adminPort } : null,
+              trustedAdminKeys: entry.ssh.trustedAdminKeys || {},
+              allowWildcardTarget: Boolean(entry.ssh.allowWildcardTarget),
+            });
+          }
+          if (entry.vaultRelay && entry.vaultRelay.enabled !== false) {
+            await registerLocalVaultForwarder(connector, entry.vaultRelay, { generation });
+          }
+          if (terminating || cycleEnded) {
+            startingConnectors.delete(connector);
+            await connector.close().catch(() => {});
+            return;
+          }
+          if (runtimeDir && isStillSelectedGeneration()) {
+            const genPtrDir = join(runtimeDir, 'active-connectors', `g${generation}`);
+            mkdirSync(genPtrDir, { recursive: true, mode: 0o700 });
+            const genPtrFile = join(genPtrDir, ns ? `${ns}.json` : '_default.json');
+            const legacyPtrFile = ns
+              ? join(runtimeDir, `active-connector-${ns}.json`)
+              : join(runtimeDir, 'active-connector.json');
+            const socketName = process.platform !== 'win32' && dirname(resolve(pipePath)) === resolve(runtimeDir)
+              ? basename(pipePath)
+              : null;
+            const ptrPayload = {
+              machineId: entry.machineId,
+              namespace: ns,
+              generation,
+              pid: process.pid,
+              pipePath,
+              ...(socketName ? { socketName } : {}),
+              updatedAt: new Date().toISOString(),
+            };
+            atomicWriteJson(genPtrFile, ptrPayload);
+            atomicWriteJson(legacyPtrFile, ptrPayload);
+            sessionObj.genPtrFile = genPtrFile;
+            ownedGenPointerFiles.add(genPtrFile);
+          }
+          startingConnectors.delete(connector);
+          liveByNs.set(nsKey, sessionObj);
+          if (!hasPublishedReady && liveByNs.size === desiredByKey.size) {
+            hasPublishedReady = true;
+          }
+          if (hasPublishedReady) {
+            writePeerHeartbeat(runtimeDir, 'gateway-connector', generation, 'ready', buildHeartbeatExtra());
+          }
+          console.log(JSON.stringify({ event: 'gateway-connector-ready', machineId: entry.machineId, namespace: ns, generation, pipePath, endpoint: connector.endpoint }));
+        } catch (err) {
+          startingConnectors.delete(connector);
+          await connector.close().catch(() => {});
+          console.error(JSON.stringify({ event: 'gateway-connector-namespace-error', machineId: entry.machineId, namespace: ns, attempt, error: err?.message || String(err) }));
+          if (!terminating && !cycleEnded) {
+            const delayMs = Math.min(30_000, 1000 * (2 ** Math.min(attempt, 5)));
+            const t = setTimeout(() => {
+              retryTimers.delete(t);
+              startNamespaceEntry(want, attempt + 1).catch(() => {});
+            }, delayMs);
+            t.unref();
+            retryTimers.add(t);
+          }
+        }
+      };
+
+      await Promise.allSettled(toStart.map(want => startNamespaceEntry(want, 0)));
+
+      if (terminating) {
+        await drainAllForShutdown('retired');
+        break;
+      }
+      if (cycleEnded) {
+        continue;
+      }
+
+      // Prune only THIS generation's own generation-scoped pointers for removed namespaces.
+      const keepGenPtrs = new Set([...liveByNs.values()].map(s => s.genPtrFile).filter(Boolean));
+      pruneOwnedGenPointersExcept(keepGenPtrs);
+
+      // Gate `ready` heartbeat until EVERY desired namespace finishes initial startup + pointer publication!
+      if (liveByNs.size > 0 && liveByNs.size === desiredByKey.size) {
+        hasPublishedReady = true;
+        writePeerHeartbeat(runtimeDir, 'gateway-connector', generation, 'ready', buildHeartbeatExtra());
+      }
+
+      // Keep dirMembershipPoll referenced when no live session survived startup so Node stays
+      // alive awaiting a config fix or retry instead of exiting silently!
+      dirMembershipPoll = setInterval(checkDirMembership, 15_000);
+      if (liveByNs.size > 0) dirMembershipPoll.unref();
+
+      await reloadPromise;
     }
+    if (drainSignalPoll) clearInterval(drainSignalPoll);
     if (genTimer) clearInterval(genTimer);
+    return;
+  }
+
+  if (command === 'status' && flags.all) {
+    const rtDir = runtimeDir;
+    const results = {};
+    if (rtDir && existsSync(rtDir)) {
+      const bestByNs = new Map();
+      for (const e of readGenerationPointerEntries(rtDir, isPidAlive)) {
+        const key = e.namespace ?? '__default__';
+        const prev = bestByNs.get(key);
+        if (!prev || (e.alive && !prev.alive) || (e.alive === prev.alive && e.gen >= prev.gen)) {
+          bestByNs.set(key, { pipePath: e.pipePath, gen: e.gen, alive: e.alive });
+        }
+      }
+      for (const file of readdirSync(rtDir).sort()) {
+        const m = /^active-connector(?:-([a-z0-9._-]+))?\.json$/iu.exec(file);
+        if (!m) continue;
+        try {
+          const info = readJsonFile(join(rtDir, file));
+          const key = info.namespace ?? m[1] ?? '__default__';
+          const nsKey = info.namespace ?? m[1] ?? null;
+          if (isLegacyPointerSupersededByGenDir(rtDir, info, nsKey)) continue;
+          const pipePath = extractPipeFromPointer(info, rtDir);
+          const gen = Number(info?.generation ?? 0);
+          if (!pipePath) continue;
+          const alive = isPidAlive(info?.pid);
+          const prev = bestByNs.get(key);
+          if (!prev || (alive && !prev.alive) || (alive === prev.alive && gen >= prev.gen)) {
+            bestByNs.set(key, { pipePath, gen, alive });
+          }
+        } catch {}
+      }
+      for (const [key, entry] of [...bestByNs.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+        try { results[key] = await sendLocalGatewayIpc(entry.pipePath, { cmd: 'status' }); }
+        catch (err) { results[key] = { ok: false, pipePath: entry.pipePath, error: err.message }; }
+      }
+    }
+    console.log(JSON.stringify({ schemaVersion: 1, namespaces: results }, null, 2));
     return;
   }
 
@@ -695,7 +1234,14 @@ export async function main(argv) {
     const targetMachine = flags.machine || positional[1];
     const role = flags.role || 'user';
     const ns = flags.namespace ? assertValidNamespace(flags.namespace) : 'default';
-    if (!targetMachine) throw new Error('Usage: gateway proxy-ssh --machine <id> [--namespace <ns>] [--role user|admin] [--grant-file <path>] [--grant-cache <dir>] [--pipe <pipe>]');
+    const fallbackHost = typeof flags['fallback-host'] === 'string' && flags['fallback-host'].trim()
+      ? flags['fallback-host'].trim()
+      : null;
+    const fallbackPort = flags['fallback-port'] !== undefined ? Number(flags['fallback-port']) : 22;
+    if (fallbackHost && (!Number.isSafeInteger(fallbackPort) || fallbackPort < 1 || fallbackPort > 65535)) {
+      throw new Error(`Invalid --fallback-port value: ${flags['fallback-port']}`);
+    }
+    if (!targetMachine) throw new Error('Usage: gateway proxy-ssh --machine <id> [--namespace <ns>] [--role user|admin] [--grant-file <path>] [--grant-cache <dir>] [--pipe <pipe>] [--fallback-host <host> [--fallback-port <port>]]');
     let grant = flags['grant-file'] ? readJsonFile(flags['grant-file']) : null;
     if (role === 'admin' && !grant) {
       const cacheDir = flags['grant-cache'] ? resolve(flags['grant-cache']) : defaultGrantCacheDir(runtimeDir);
@@ -729,7 +1275,14 @@ export async function main(argv) {
         throw new Error(`No cached admin SSH grant for "${targetMachine}" (namespace "${ns}"). Run "gateway admin-grant --target ${targetMachine} --namespace ${ns} --principal <id> --scope session" first.`);
       }
     }
-    const { socket, initialData } = await openPipeStream(pipePath, { service: 'ssh', role, machineId: targetMachine, grant });
+    const { socket, initialData } = await openSshTransportWithFallback({
+      pipePath,
+      machineId: targetMachine,
+      role,
+      grant,
+      fallbackHost,
+      fallbackPort,
+    });
     if (initialData?.length) process.stdout.write(initialData);
     socket.pipe(process.stdout);
     process.stdin.pipe(socket);
