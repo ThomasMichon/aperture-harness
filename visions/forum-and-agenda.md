@@ -157,7 +157,7 @@ To eliminate both "which chat did I discuss that in?" and runaway agent token bu
 - **Zero fifth host daemon & zero LLM inside Gateway Hub:** `decision.ask` and Moderators run on containerized AHP Hosts using existing Vault auth; Gateway Hub stays deterministic.
 - **No silent mutations to GitHub repos:** Neither raw operational state nor auto-memory writes directly to the operator's Knowledge or Harness repositories.
 - **No observability runtime dependencies or premature schema contraction:** Grafana and live telemetry must never become runtime dependencies of the Inbox or scheduler, and relational schema contraction is never permitted before the cross-release rollback window closes.
-- **Always bootable & always repairable (never lock out the operator):** Contract mismatches, version rollbacks, missing provenance, or backup restores pause only affected **unattended background autonomy**—they never prevent Gateway from starting or block operator-directed agents from diagnosing, reconciling, migrating, or repairing state.
+- **Always bootable & always repairable (never lock out the operator):** Contract mismatches, version rollbacks, missing provenance, or backup restores never prevent Gateway from starting or block operator-directed agents from diagnosing, reconciling, or running explicit, backed-up, version-aware migration or repair—pausing only affected unattended background autonomy (and blocking ordinary older-serializer writes on incompatible breaking-`schemaVersion` records so newer state cannot be corrupted).
 
 ## See Also
 
