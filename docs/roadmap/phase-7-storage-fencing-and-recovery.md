@@ -6,7 +6,7 @@ Part of the [Aperture Harness Roadmap](../../ROADMAP.md).
 
 ## Current Status
 
-- **Shipped:** Embedded JSON/SQLite `gateway-state` authority with `schemaVersion: 1`, `N-1`/`N+1`/`v2` compatibility fixtures, and `rollout.pause` / `rollout.resume`.
+- **Shipped:** Embedded JSON `gateway-state` authority with `schemaVersion: 1`, `N-1`/`N+1`/`v2` compatibility fixtures, and `rollout.pause` / `rollout.resume`.
 - **Next:** Scale Gateway into the operator's resilient four-tier "thinking machine" store with real-world mutation fencing and Home Assistant OS-style whole-system backups.
 
 ---
