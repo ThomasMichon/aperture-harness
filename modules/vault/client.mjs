@@ -1,7 +1,5 @@
-import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { createConnection } from 'node:net';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { readVersionedState } from '../state-contract.mjs';
@@ -10,13 +8,6 @@ import { assertValidVaultId, defaultVaultPipe, defaultVaultRuntimeDir, vaultRefu
 const DEFAULT_CLIENT_TIMEOUT_MS = 20_000;
 const MAX_RESPONSE_BYTES = 128 * 1024;
 const GW_NAMESPACE_RE = /^[a-z0-9][a-z0-9-]{0,31}$/u;
-
-function defaultGatewayPipePath(scopeKey, runtimeDir = null) {
-  const hash = createHash('sha256').update(String(scopeKey)).digest('hex').slice(0, 16);
-  if (process.platform === 'win32') return `\\\\.\\pipe\\aperture-gw-${hash}`;
-  const baseDir = runtimeDir || process.env.XDG_RUNTIME_DIR || join(tmpdir(), `aperture-gw-${process.getuid?.() ?? 'u'}`);
-  return join(baseDir, `aperture-gw-${hash}.sock`);
-}
 
 function openGatewayPipeStreamDirect(pipePath, { service, role = null, machineId = null, timeoutMs = 15_000 }) {
   return new Promise((resolvePromise, reject) => {
@@ -228,20 +219,31 @@ export async function requestVaultOverGatewayPipe(req, {
         return vaultRefusal('invalid_request', `Invalid gateway namespace: "${gatewayNamespace}"`);
       }
     }
-    const rt = gatewayRuntimeDir || process.env.SWITCHFRAME_RUNTIME_DIR || null;
-    if (rt) {
-      const ptrPath = ns ? join(rt, `active-connector-${ns}.json`) : join(rt, 'active-connector.json');
-      if (existsSync(ptrPath)) {
-        try {
-          const info = readVersionedState(ptrPath, { label: ptrPath });
-          if ((!ns || info?.namespace === ns) && typeof info?.pipePath === 'string' && info.pipePath.trim()) {
+    const rt = gatewayRuntimeDir || process.env.SWITCHFRAME_RUNTIME_DIR || defaultVaultRuntimeDir();
+    const ptrPath = rt ? join(rt, ns ? `active-connector-${ns}.json` : 'active-connector.json') : null;
+    if (ptrPath && existsSync(ptrPath)) {
+      try {
+        const info = readVersionedState(ptrPath, { label: ptrPath });
+        if (!ns || info?.namespace === ns) {
+          if (process.platform !== 'win32'
+            && typeof info?.socketName === 'string'
+            && /^[a-z0-9][a-z0-9._-]{0,127}$/iu.test(info.socketName.trim())) {
+            targetPipe = join(rt, info.socketName.trim());
+          } else if (typeof info?.pipePath === 'string' && info.pipePath.trim()) {
             targetPipe = info.pipePath.trim();
           }
-        } catch { /* Fall through to deterministic pipe name. */ }
-      }
+        }
+      } catch { /* Handled below as missing discovery pointer. */ }
     }
     if (!targetPipe) {
-      targetPipe = defaultGatewayPipePath(ns ? `${ns}:local` : 'local', rt);
+      return vaultRefusal(
+        'provider_unavailable',
+        `No active Gateway connector discovery pointer found for namespace "${ns || 'default'}" (checked ${ptrPath || 'runtime dir'})`,
+        {
+          hint: 'Pass --gateway-pipe <pipe> or --gateway-runtime-dir <dir> pointing at a running Gateway Connector',
+          retryable: true,
+        },
+      );
     }
   }
 

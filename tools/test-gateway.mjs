@@ -574,18 +574,30 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
       assert.equal(banner, 'SSH-2.0-DIRECT-LAN\r\n');
       fb.socket.destroy();
 
-      // Real Gateway errors (`timed out` / `provider-not-found`) also trigger user fallback,
-      // while Hub auth rejection preserved through offline connector IPC MUST NOT fall back!
+      // Real Gateway errors (`timed out`, `provider-not-found` even for machine named `auth-server`,
+      // and `Gateway carrier closed`) trigger user fallback, while Hub auth rejection preserved through
+      // offline connector IPC MUST NOT fall back!
       const fbProviderMissing = await openSshTransportWithFallback({
+        pipePath: 'unused',
+        machineId: 'auth-server',
+        role: 'user',
+        fallbackHost: '127.0.0.1',
+        fallbackPort: lanPort,
+        openGatewayStreamFn: async () => { throw new Error('provider-not-found: No live provider for ssh on auth-server'); },
+      });
+      assert.equal(fbProviderMissing.via, 'direct-lan-fallback');
+      fbProviderMissing.socket.destroy();
+
+      const fbCarrierClosed = await openSshTransportWithFallback({
         pipePath: 'unused',
         machineId: 'node-1',
         role: 'user',
         fallbackHost: '127.0.0.1',
         fallbackPort: lanPort,
-        openGatewayStreamFn: async () => { throw new Error('provider-not-found: No live provider for ssh'); },
+        openGatewayStreamFn: async () => { throw new Error('Gateway carrier closed'); },
       });
-      assert.equal(fbProviderMissing.via, 'direct-lan-fallback');
-      fbProviderMissing.socket.destroy();
+      assert.equal(fbCarrierClosed.via, 'direct-lan-fallback');
+      fbCarrierClosed.socket.destroy();
 
       const fbTimedOut = await openSshTransportWithFallback({
         pipePath: 'unused',
@@ -598,15 +610,27 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
       assert.equal(fbTimedOut.via, 'direct-lan-fallback');
       fbTimedOut.socket.destroy();
 
-      // Explicit auth refusal (including Hub auth rejected preserved on offline connector) must NEVER fall back.
-      await assert.rejects(() => openSshTransportWithFallback({
-        pipePath: 'unused',
-        machineId: 'node-1',
-        role: 'user',
-        fallbackHost: '127.0.0.1',
-        fallbackPort: lanPort,
-        openGatewayStreamFn: async () => { throw new Error('Gateway connector offline (Gateway auth rejected (auth-invalid): invalid token)'); },
-      }), /auth rejected/u);
+      // End-to-end: Hub auth rejection on an allowOfflineStart connector MUST refuse direct-LAN fallback!
+      const authRejectPipe = defaultConnectorPipe('auth-reject-fallback-check', null, 1);
+      const authRejectConn = createGatewayConnector({
+        machineId: 'bad-creds-node',
+        endpoints: [wsUrl],
+        auth: { scheme: 'bearer', token: 'wrong-token' },
+        pipePath: authRejectPipe,
+        allowOfflineStart: true,
+      });
+      await authRejectConn.start();
+      try {
+        await assert.rejects(() => openSshTransportWithFallback({
+          pipePath: authRejectPipe,
+          machineId: 'node-1',
+          role: 'user',
+          fallbackHost: '127.0.0.1',
+          fallbackPort: lanPort,
+        }), /auth refused|auth rejected/iu);
+      } finally {
+        await authRejectConn.close();
+      }
 
       // role=admin must refuse --fallback-host outright.
       await assert.rejects(() => openSshTransportWithFallback({

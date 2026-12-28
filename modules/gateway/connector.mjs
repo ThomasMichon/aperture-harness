@@ -49,6 +49,7 @@ export function createGatewayConnector({
   let hubCapabilities = new Set();
   let activeEndpoint = null;
   let lastError = null;
+  let lastAuthError = null;
   const oddIdState = { next: 1 };
   let reconnectAttempt = 0;
   let reconnectTimer = null;
@@ -63,8 +64,8 @@ export function createGatewayConnector({
 
   function sendFrame(buf) {
     if (!carrier || !connected) {
-      if (lastError && /(?:auth|unauthorized|forbidden|jwt|expired|denied)/iu.test(lastError)) {
-        throw new Error(`Gateway connector offline (${lastError})`);
+      if (lastAuthError) {
+        throw new Error(`Gateway auth refused: ${lastAuthError}`);
       }
       throw new Error('Gateway connector is offline');
     }
@@ -341,6 +342,7 @@ export function createGatewayConnector({
           if (msg.op === 'hello-ok') {
             connected = true;
             lastError = null;
+            lastAuthError = null;
             principal = msg.principal;
             connectionId = msg.connectionId;
             hubCapabilities = new Set(Array.isArray(msg.hubCapabilities) ? msg.hubCapabilities.map(String) : []);
@@ -349,8 +351,10 @@ export function createGatewayConnector({
             return;
           }
           if (msg.op === 'hello-err') {
+            const errMsg = `Gateway auth rejected (${msg.code}): ${msg.message}`;
+            lastAuthError = errMsg;
             c.close();
-            finish(false, new Error(`Gateway auth rejected (${msg.code}): ${msg.message}`));
+            finish(false, new Error(errMsg));
             return;
           }
           if (msg.op === 'ping') {

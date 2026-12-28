@@ -356,8 +356,15 @@ export function createAutheliaVerifier({
         doc = await fetchJson(url);
       } catch (err) {
         // Resilient stale-key fallback ONLY on transient transport/server fetch errors
-        // (e.g. IdP host rebooting): keep verifying signatures against previously verified keys
-        // within `jwksStaleGraceMs` while continuing to enforce JWT exp/nbf/iss/aud/groups strictly.
+        // (network errors, timeouts, 429, or 5xx — NEVER permanent HTTP 4xx or malformed HTTP 200 JSON).
+        const isPermanentHttp = Number.isInteger(err?.httpStatus) && err.httpStatus >= 400 && err.httpStatus < 500 && err.httpStatus !== 429;
+        const isParseError = err instanceof SyntaxError;
+        if (isPermanentHttp || isParseError) {
+          cachedKeys = null;
+          cachedAtMs = 0;
+          cacheExpiresAt = 0;
+          throw err;
+        }
         if (!forceRefresh && cachedKeys && jwksStaleGraceMs > 0 && (Date.now() - cachedAtMs) <= jwksStaleGraceMs) {
           return cachedKeys;
         }

@@ -250,7 +250,10 @@ export function loadGatewayConnectorEntries({
     );
   }
 
-  const requireNamespace = rawEntries.length > 1 || isMainMulti || dropInFiles.length > 0;
+  // Require explicit namespaces only for multi-entry containers or multiple active entries;
+  // valid drop-ins already derive their namespace from filename, and a single legacy config
+  // without a namespace stays valid even if an unrelated drop-in is disabled or malformed.
+  const requireNamespace = rawEntries.length > 1 || isMainMulti;
   const entries = [];
   const seenNamespaces = new Map();
 
@@ -317,16 +320,20 @@ export function resolveConnectorEntryAuthSpec(entry) {
   return authSpec;
 }
 
-const NON_FALLBACK_AUTH_RE = /(?:unauthorized|forbidden|grant|admin|denied|signature|expired|replay|nonce|auth|jwt)/iu;
+const NON_FALLBACK_AUTH_RE = /(?:unauthorized|forbidden|grant|denied|signature|expired|replay|nonce|auth rejected|auth refused|auth-invalid|auth-missing|jwt-)/iu;
+const EXPLICIT_UNREACHABLE_RE = /^(?:provider-not-found:|Gateway open stream timed out\b|Gateway carrier closed\b|Gateway connector is offline$|Gateway pipe (?:handshake timeout|closed before handshake))/iu;
 
 export function isGatewayUnreachableError(err) {
-  const msg = String(err?.message || err || '');
+  const msg = String(err?.message || err || '').trim();
   const code = String(err?.code || '');
+  // Match explicit transport/provider-missing error prefixes first so target machine names
+  // like `auth-server` or `admin-laptop` inside provider-not-found details still fall back cleanly.
+  if (EXPLICIT_UNREACHABLE_RE.test(msg)) return true;
   if (NON_FALLBACK_AUTH_RE.test(msg) || NON_FALLBACK_AUTH_RE.test(code)) return false;
   if (['ENOENT', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'EPIPE', 'EHOSTUNREACH', 'ENETUNREACH'].includes(code)) {
     return true;
   }
-  return /(?:offline|not-connected|no-provider|provider-not-found|no live provider|unreachable|timeout|timed out|closed before|ENOENT|ECONNREFUSED)/iu.test(msg);
+  return /(?:offline|not-connected|no-provider|provider-not-found|no live provider|unreachable|timeout|timed out|carrier closed|closed before|ENOENT|ECONNREFUSED)/iu.test(msg);
 }
 
 export function openDirectTcpSocket({ host, port = 22, connectTimeoutMs = 10_000 }) {

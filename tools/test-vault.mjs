@@ -851,6 +851,15 @@ describe('aperture vault: thin host auth relay, policy, overlays & MCP proxy', (
       assert.equal(denied.ok, false);
       assert.equal(denied.code, 'provider_unavailable');
       assert.match(denied.error, /unauthorized-principal/u);
+
+      // Missing namespace discovery pointer fails closed with actionable refusal instead of hashing `<ns>:local`.
+      const missingPtr = await requestVaultOverGatewayPipe(
+        { op: 'status' },
+        { gatewayNamespace: 'missing-ns', gatewayRuntimeDir: workDir },
+      );
+      assert.equal(missingPtr.ok, false);
+      assert.equal(missingPtr.code, 'provider_unavailable');
+      assert.match(missingPtr.error, /No active Gateway connector discovery pointer/u);
     } finally {
       await otherConn.close();
       await satConn.close();
