@@ -44,7 +44,7 @@ Every Forum thread carries an explicit operator-controlled **Execution Mode** so
 |---|---|---|---|
 | **`Discuss`** *(default for rough thoughts)* | Answer, brainstorm, explore tradeoffs, distill knowledge. | Read-only lookups; **zero** Agenda execution items, worktrees, or PRs. | Quiet > *N* days → `decision.ask` knowledge check → auto-archive cleanly (searchable, re-openable on reply). |
 | **`Plan`** *(Interactive)* | Deep repository/venue research, architecture proposals, specs, visions, **Steering Cards**. | Read-only Venue access + draft artifacts; **never** creates PRs or mutates external systems. | Quiet > *N* days → batched into a periodic **Sweep Steering Card** (*Promote to Autopilot / Park / Distill & Archive*). |
-| **`Autopilot`** *(Business-Time)* | Full execution from plan through verified completion. | Allocates Venues, edits, runs tests, opens/merges PRs per repository policy; pauses only for Steering Cards or Tier-1 boundaries. | **Never silently decays**; stalled items surface prominently on the Dashboard until resolved or explicitly parked. |
+| **`Autopilot`** *(Business-Time)* | Full execution from plan through verified completion. | Allocates Venues, edits, runs tests, opens/merges PRs per repository policy; pauses for Steering Cards, operator-approval gates (destructive deletion of non-source-controlled data, host elevation/system mutations, unapproved external deployments or disclosures, review/CI bypass, or explicit holds), or scheduler-driven preemption (§5). | **Never silently decays**; stalled items surface prominently on the Dashboard until resolved or explicitly parked. |
 
 The operator can flip a thread's mode at any time (`Discuss` ↔ `Plan` ↔ `Autopilot`).
 
@@ -63,7 +63,7 @@ To prevent a single dispatcher session from accumulating unbounded context bloat
      - **Knowledge gate:** Does a post, Steering Card answer, or worker note contain durable context worth distilling?
 2. **Sharded / Rolling Moderators (Agenda Stewards):**
    - Multiple domain-scoped or fresh-turn Moderators hydrated from `gateway-state` and distilled briefs—avoiding context rot.
-   - **Single-writer Agenda discipline (initial default):** Only the Router and Moderators mutate global Agenda ordering, dependencies, and worker dispatches. (Selective delegation to Effort-lead workers may be opened later once invariants are proven.)
+   - **Moderator-only Agenda proposals, Gateway-sole commit & dispatch (initial default):** Initially, only the Router and sharded Moderators are permitted to submit Agenda proposals (ordering, dependencies, item creation, and priority changes); **Gateway alone** validates, serializes, and commits every Agenda mutation transactionally in Tier 1 storage and deterministically dispatches ready workers. (Selective child-slice proposals from Effort-lead workers may be enabled later once invariants are proven.)
    - **Bounded worker handback:** Workers receive concrete assignments (*"ramp up and respond to Thread #N"*, *"investigate and emit a Steering Card"*, *"implement Slice B"*), save structured note-artifacts, publish their Reply or Steering Card, and declare completion. The Moderator inspects the outcome and decides what happens next.
 3. **Self-Assigning Venues:** Workers select and lease required Venues via Gateway (`venues.provision` / attach) based on task metadata and repository rules, honoring thread-level operator overrides (`pin-venue`, `deny-venue`). Clean Venues detach and tear down automatically on completion; dirty or unmerged work remains guarded by [Ownership Claims](ownership-and-topology.md).
 
@@ -75,8 +75,9 @@ Steering Cards replace blocking synchronous terminal prompts with a first-class 
 
 - **Grounded context brief:** Concise summary of findings, evidence links, tradeoffs, and what unblocks upon reply.
 - **Batched structured questions:** Typed fields (single-select with recommended default and rationale, multi-select, boolean) plus free-form text boxes per question and at card level.
-- **Zero idle process waste:** Emitting a Steering Card marks the Agenda item `blocked-on-steer` and **suspends the worker** (`sessions.stop`), immediately returning its compute slot to the pool so other work proceeds.
-- **Resume on operator cadence:** When the operator submits answers from the Inbox at their leisure, Gateway records the structured response on the Thread, marks the Agenda item runnable, and resumes execution with the answers injected.
+- **Optional worker binding & zero idle process waste:** Steering Cards support both **worker-blocking** and **standalone** flows:
+  - When a Steering Card is bound to an active Agenda item and worker, emitting the card marks that Agenda item `blocked-on-steer` and **suspends the worker** (`sessions.stop`), immediately returning its compute slot to the pool so other work proceeds. Submitting answers records the structured response on the Thread, marks the Agenda item runnable, and queues a worker resume through Gateway's bounded scheduler (respecting pool concurrency and Venue locks) with the answers injected.
+  - When a Steering Card is emitted without a running worker—such as a periodic Sweep digest, a Routine-graduation proposal, or a Knowledge-promotion nomination—submitting answers directly commits the operator's approved decisions (archiving/promoting threads, registering a Routine, or queueing a promotion task) with no session suspend/resume lifecycle change.
 
 ---
 
