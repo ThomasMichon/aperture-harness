@@ -217,6 +217,7 @@ export function createAutheliaVerifier({
   subjectClaim = 'preferred_username',
   clockSkewSec = 30,
   jwksCacheTtlMs = 300_000,
+  jwksStaleGraceMs = 86_400_000,
   jwksRefreshCooldownMs = 10_000,
   fetchTimeoutMs = 10_000,
   fetchImpl = null,
@@ -234,6 +235,9 @@ export function createAutheliaVerifier({
     : null;
   if (!Number.isFinite(jwksCacheTtlMs) || jwksCacheTtlMs <= 0) {
     throw new Error('jwksCacheTtlMs must be a positive finite number');
+  }
+  if (!Number.isFinite(jwksStaleGraceMs) || jwksStaleGraceMs < 0) {
+    throw new Error('jwksStaleGraceMs must be a non-negative finite number');
   }
   if (!Number.isFinite(jwksRefreshCooldownMs) || jwksRefreshCooldownMs < 0) {
     throw new Error('jwksRefreshCooldownMs must be a non-negative finite number');
@@ -261,6 +265,7 @@ export function createAutheliaVerifier({
 
   let discoveredJwksUri = normalizedJwksUri;
   let cachedKeys = null;
+  let cachedAtMs = 0;
   let cacheExpiresAt = 0;
   let lastForcedRefreshMs = 0;
   let inFlight = null;
@@ -278,7 +283,9 @@ export function createAutheliaVerifier({
           total += chunk.byteLength;
           if (total > MAX_JWKS_BYTES) {
             try { await reader.cancel(); } catch {}
-            throw new Error(`JWKS response exceeded maximum size (${MAX_JWKS_BYTES} bytes)`);
+            const sizeErr = new Error(`JWKS response exceeded maximum size (${MAX_JWKS_BYTES} bytes)`);
+            sizeErr.nonTransient = true;
+            throw sizeErr;
           }
           chunks.push(chunk);
         }
@@ -289,7 +296,9 @@ export function createAutheliaVerifier({
     }
     const text = await res.text();
     if (Buffer.byteLength(text, 'utf8') > MAX_JWKS_BYTES) {
-      throw new Error(`JWKS response exceeded maximum size (${MAX_JWKS_BYTES} bytes)`);
+      const sizeErr = new Error(`JWKS response exceeded maximum size (${MAX_JWKS_BYTES} bytes)`);
+      sizeErr.nonTransient = true;
+      throw sizeErr;
     }
     return text;
   }
@@ -343,12 +352,49 @@ export function createAutheliaVerifier({
     if (inFlight) return inFlight;
     if (forceRefresh) lastForcedRefreshMs = now;
     inFlight = (async () => {
-      const { url, cacheable } = await resolveJwksUrl();
-      const doc = await fetchJson(url);
-      const entries = parseJwksDocument(doc);
+      let url;
+      let cacheable;
+      let doc;
+      try {
+        ({ url, cacheable } = await resolveJwksUrl());
+        doc = await fetchJson(url);
+      } catch (err) {
+        // Resilient stale-key fallback ONLY on transient transport/server fetch errors
+        // (network errors, timeouts, 429, or 5xx — NEVER permanent HTTP 4xx or malformed HTTP 200 JSON).
+        const isPermanentHttp = Number.isInteger(err?.httpStatus) && err.httpStatus >= 400 && err.httpStatus < 500 && err.httpStatus !== 429;
+        const isParseError = err instanceof SyntaxError;
+        if (err?.nonTransient || isPermanentHttp || isParseError) {
+          cachedKeys = null;
+          cachedAtMs = 0;
+          cacheExpiresAt = 0;
+          throw err;
+        }
+        const nowMs = Date.now();
+        if (!forceRefresh && cachedKeys && jwksStaleGraceMs > 0 && (nowMs - cachedAtMs) <= jwksStaleGraceMs) {
+          // Throttle retries during an IdP outage using jwksRefreshCooldownMs (default 10s)
+          // without extending the original `cachedAtMs + jwksStaleGraceMs` cutoff.
+          if (jwksRefreshCooldownMs > 0) {
+            cacheExpiresAt = Math.min(cachedAtMs + jwksStaleGraceMs, nowMs + jwksRefreshCooldownMs);
+          }
+          return cachedKeys;
+        }
+        throw err;
+      }
+      // A successfully fetched HTTP 200 response that removes or invalidates signing keys
+      // (e.g. `{"keys":[]}`) MUST fail closed and evict cached keys immediately.
+      let entries;
+      try {
+        entries = parseJwksDocument(doc);
+      } catch (err) {
+        cachedKeys = null;
+        cachedAtMs = 0;
+        cacheExpiresAt = 0;
+        throw err;
+      }
       if (cacheable) discoveredJwksUri = url;
       cachedKeys = entries;
-      cacheExpiresAt = Date.now() + jwksCacheTtlMs;
+      cachedAtMs = Date.now();
+      cacheExpiresAt = cachedAtMs + jwksCacheTtlMs;
       return entries;
     })();
     try {
@@ -429,6 +475,34 @@ export function createAutheliaVerifier({
     } catch (err) {
       return { ok: false, code: 'jwt-invalid', message: err.message };
     }
+  };
+}
+
+// Composite verifier trying an ordered list of verifiers (e.g. local Ed25519/RS256 JWT +
+// Authelia OIDC/JWKS) so a Gateway Hub remains resilient across identity-provider outages.
+// Fails closed if every verifier rejects the credentials.
+export function createMultiVerifier(verifiers) {
+  if (!Array.isArray(verifiers) || verifiers.length === 0 || verifiers.some(v => typeof v !== 'function')) {
+    throw new Error('createMultiVerifier requires a non-empty array of verifier functions');
+  }
+  return async ctx => {
+    let lastFailure = { ok: false, code: 'auth-invalid', message: 'Authentication failed' };
+    for (let i = 0; i < verifiers.length; i++) {
+      let res;
+      try {
+        res = await verifiers[i](ctx);
+      } catch (err) {
+        lastFailure = { ok: false, code: 'auth-error', message: err?.message || String(err) };
+        continue;
+      }
+      if (res && res.ok) {
+        return { ...res, verifierIndex: i };
+      }
+      if (res && typeof res === 'object') {
+        lastFailure = res;
+      }
+    }
+    return lastFailure;
   };
 }
 
