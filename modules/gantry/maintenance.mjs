@@ -1320,17 +1320,17 @@ function isUnsupportedGateExportResult(res) {
     || /\bunknown\b[^\n]*\bexport\b/iu.test(combined);
 }
 
-function resolveSwitchframeBinFromConfig({ switchframeBin = null, switchframeRoot = null, switchframeConfigPath = null, platform = process.platform } = {}) {
-  if (switchframeBin) return switchframeBin;
+function resolveSwitchframeTargetFromConfig({ switchframeBin = null, switchframeRoot = null, switchframeConfigPath = null, platform = process.platform } = {}) {
   const sfRoot = switchframeRoot
     ? resolve(switchframeRoot)
     : (switchframeConfigPath ? dirname(resolve(switchframeConfigPath)) : null);
-  if (sfRoot) {
-    return join(sfRoot, 'bin', platform === 'win32' ? 'switchframe.cmd' : 'switchframe');
-  }
-  return platform === 'win32'
-    ? join(process.env.LOCALAPPDATA || homedir(), '.aperture', 'switchframe', 'bin', 'switchframe.cmd')
-    : join(homedir(), '.local', 'share', 'aperture', 'switchframe', 'bin', 'switchframe');
+  const sfBin = switchframeBin
+    || (sfRoot
+      ? join(sfRoot, 'bin', platform === 'win32' ? 'switchframe.cmd' : 'switchframe')
+      : (platform === 'win32'
+        ? join(process.env.LOCALAPPDATA || homedir(), '.aperture', 'switchframe', 'bin', 'switchframe.cmd')
+        : join(homedir(), '.local', 'share', 'aperture', 'switchframe', 'bin', 'switchframe')));
+  return { sfBin, sfRoot };
 }
 
 export function discoverPendingSwitchframeGates({
@@ -1340,13 +1340,15 @@ export function discoverPendingSwitchframeGates({
   platform = process.platform,
   runner = null,
 } = {}) {
-  const sfBin = resolveSwitchframeBinFromConfig({ switchframeBin, switchframeRoot, switchframeConfigPath, platform });
+  const { sfBin, sfRoot } = resolveSwitchframeTargetFromConfig({ switchframeBin, switchframeRoot, switchframeConfigPath, platform });
   if (!runner && !existsSync(sfBin)) return [];
   const isWinCmd = platform === 'win32' && /\.(?:cmd|bat)$/iu.test(sfBin);
+  const rootArgs = sfRoot ? ['--root', sfRoot] : [];
   const runSf = subArgs => {
-    if (runner) return runner(sfBin, subArgs);
+    const fullArgs = [...subArgs, ...rootArgs];
+    if (runner) return runner(sfBin, fullArgs);
     const cmd = isWinCmd ? (process.env.COMSPEC || 'cmd.exe') : sfBin;
-    const args = isWinCmd ? ['/d', '/c', sfBin, ...subArgs] : subArgs;
+    const args = isWinCmd ? ['/d', '/c', sfBin, ...fullArgs] : fullArgs;
     return spawnSync(cmd, args, {
       env: buildCleanEnv([dirname(sfBin)]),
       windowsHide: true,
@@ -1400,12 +1402,14 @@ export function releaseSwitchframeGates(gates, {
   runner = null,
 } = {}) {
   if (!gates?.length) return [];
-  const sfBin = resolveSwitchframeBinFromConfig({ switchframeBin, switchframeRoot, switchframeConfigPath, platform });
+  const { sfBin, sfRoot } = resolveSwitchframeTargetFromConfig({ switchframeBin, switchframeRoot, switchframeConfigPath, platform });
   const isWinCmd = platform === 'win32' && /\.(?:cmd|bat)$/iu.test(sfBin);
+  const rootArgs = sfRoot ? ['--root', sfRoot] : [];
   const runSf = subArgs => {
-    if (runner) return runner(sfBin, subArgs);
+    const fullArgs = [...subArgs, ...rootArgs];
+    if (runner) return runner(sfBin, fullArgs);
     const cmd = isWinCmd ? (process.env.COMSPEC || 'cmd.exe') : sfBin;
-    const args = isWinCmd ? ['/d', '/c', sfBin, ...subArgs] : subArgs;
+    const args = isWinCmd ? ['/d', '/c', sfBin, ...fullArgs] : fullArgs;
     return spawnSync(cmd, args, {
       env: buildCleanEnv([dirname(sfBin)]),
       windowsHide: true,

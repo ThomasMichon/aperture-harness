@@ -1614,6 +1614,41 @@ describe('gantry maintain: sync-backed queues, single-UAC batching, and state co
     const prunedSt = readFleetMaintenanceStatus({ syncRoot: syncDir, machineId: 'box-prune', nowMs }).machines['box-prune'].status;
     assert.equal(prunedSt.updateHealth.suites['removed-suite'], undefined);
     assert.deepEqual(prunedSt.updateHealth.suites['aperture-harness'].meta, { known: 2, unknownNested: 'keep-nested' });
+
+    // Gate discovery and release target the explicitly selected Switchframe installation and pass --root!
+    const customSfRoot = join(workDir, 'custom-sf-inst');
+    const customSfCfg = join(customSfRoot, 'config.json');
+    const seenCalls = [];
+    const customGates = discoverPendingSwitchframeGates({
+      switchframeConfigPath: customSfCfg,
+      platform: 'linux',
+      runner: (bin, args) => {
+        seenCalls.push({ bin, args });
+        return {
+          status: 0,
+          stdout: JSON.stringify({
+            schemaVersion: 1,
+            planHash: 'a'.repeat(64),
+            items: [{ kind: 'suite-gate', suiteId: 'aperture-harness', gateId: 'g1', gateKind: 'disruptive', title: 'Gate 1', requiresElevation: false, revision: 'rev-1' }],
+          }),
+          stderr: '',
+        };
+      },
+    });
+    assert.equal(customGates.length, 1);
+    assert.equal(seenCalls[0].bin, join(customSfRoot, 'bin', 'switchframe'));
+    assert.deepEqual(seenCalls[0].args.slice(-2), ['--root', customSfRoot]);
+    const relRes = releaseSwitchframeGates(customGates, {
+      switchframeConfigPath: customSfCfg,
+      platform: 'linux',
+      runner: (bin, args) => {
+        seenCalls.push({ bin, args });
+        return { status: 0, stdout: '{}', stderr: '' };
+      },
+    });
+    assert.equal(relRes[0].status, 'released');
+    assert.equal(seenCalls[1].bin, join(customSfRoot, 'bin', 'switchframe'));
+    assert.deepEqual(seenCalls[1].args.slice(-2), ['--root', customSfRoot]);
   });
 
   test('[os-boundary] gantry setup approved cold path executes helper end-to-end and converges config, connector, receipt, and maintenance identity', async () => {
