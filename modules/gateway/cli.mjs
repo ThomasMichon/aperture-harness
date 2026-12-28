@@ -303,7 +303,8 @@ function resolveAuthSpec(authSpec) {
 
 // Async on-demand auth resolver for multi-namespace `gateway connect`: avoids blocking the
 // shared event loop with `spawnSync` when one namespace runs a slow command-based auth refresh.
-function resolveAuthSpecAsync(authSpec) {
+// Tracks active child processes in `activeChildren` so shutdown terminates them cleanly.
+function resolveAuthSpecAsync(authSpec, activeChildren = null) {
   if (!authSpec || typeof authSpec !== 'object') {
     return Promise.reject(new Error('No gateway auth configuration available yet'));
   }
@@ -323,6 +324,7 @@ function resolveAuthSpecAsync(authSpec) {
         shell: isWinCmd,
         stdio: ['ignore', 'pipe', 'pipe'],
       });
+      activeChildren?.add(child);
       let stdout = '';
       let stderr = '';
       let settled = false;
@@ -330,6 +332,7 @@ function resolveAuthSpecAsync(authSpec) {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        activeChildren?.delete(child);
         if (ok) resolvePromise(val); else rejectPromise(val);
       };
       const timer = setTimeout(() => {
@@ -710,6 +713,16 @@ export async function main(argv) {
 
     let terminating = false;
     let activeDrain = null;
+    const activeAuthChildren = new Set();
+    const liveByNs = new Map(); // nsKey -> { configSig, entry, ns, pipePath, drainGraceMs, connector, genPtrFile }
+    const retryTimers = new Set();
+
+    const terminateAuthChildren = () => {
+      for (const child of [...activeAuthChildren]) {
+        try { if (child.exitCode === null) child.kill(); } catch {}
+        activeAuthChildren.delete(child);
+      }
+    };
 
     const isStillSelectedGeneration = () => {
       if (!selectionFile || !existsSync(selectionFile)) return true;
@@ -721,7 +734,7 @@ export async function main(argv) {
       return true;
     };
 
-    // Only unlink THIS generation's own generation-specific pointer (`active-connector[-<ns>]-g<gen>.json`).
+    // Only unlink THIS generation's own generation-specific pointer (`active-connectors/g<gen>/<ns>.json`).
     // Because each generation owns a disjoint filename, pruning never races with or deletes a successor's pointer!
     const ownedGenPointerFiles = new Set();
     const pruneOwnedGenPointersExcept = keepSet => {
@@ -733,10 +746,70 @@ export async function main(argv) {
       }
     };
 
+    const entryConfigSignature = (entry, pipePath) => JSON.stringify({
+      machineId: entry.machineId,
+      namespace: entry.namespace || null,
+      endpoints: entry.endpoints || null,
+      carrier: entry.carrier || null,
+      auth: entry.auth || null,
+      ssh: entry.ssh || null,
+      vaultRelay: entry.vaultRelay || null,
+      pipePath,
+      drainGraceSec: entry.drainGraceSec ?? 15,
+    });
+
+    const buildHeartbeatExtra = () => {
+      const sessions = [...liveByNs.values()];
+      const totalActiveWork = sessions.reduce((sum, s) => sum + s.connector.activeStreamCount, 0);
+      if (sessions.length === 1) {
+        const s = sessions[0];
+        return {
+          pipePath: s.pipePath,
+          machineId: s.entry.machineId,
+          namespace: s.ns,
+          activeWork: totalActiveWork,
+        };
+      }
+      const namespaces = {};
+      for (const s of sessions) {
+        namespaces[s.ns || 'default'] = {
+          pipePath: s.pipePath,
+          machineId: s.entry.machineId,
+          endpoint: s.connector.endpoint,
+          activeWork: s.connector.activeStreamCount,
+        };
+      }
+      return {
+        multiNamespace: true,
+        namespaces,
+        activeWork: totalActiveWork,
+      };
+    };
+
+    let shutdownDrainPromise = null;
+    const drainAllForShutdown = (reason = 'retired') => {
+      if (shutdownDrainPromise) return shutdownDrainPromise;
+      shutdownDrainPromise = (async () => {
+        for (const t of retryTimers) clearTimeout(t);
+        retryTimers.clear();
+        terminateAuthChildren();
+        const sessions = [...liveByNs.values()];
+        liveByNs.clear();
+        const totalActive = sessions.reduce((sum, s) => sum + s.connector.activeStreamCount, 0);
+        writePeerHeartbeat(runtimeDir, 'gateway-connector', generation, 'draining', {
+          ...buildHeartbeatExtra(),
+          activeStreams: totalActive,
+          reason,
+        });
+        await Promise.allSettled(sessions.map(s => s.connector.drain({ graceMs: s.drainGraceMs })));
+      })();
+      return shutdownDrainPromise;
+    };
+
     const shutdown = (reason = 'retired') => {
       if (terminating) return;
       terminating = true;
-      Promise.resolve(activeDrain?.(reason)).finally(() => {
+      Promise.resolve(activeDrain?.(reason)).then(() => drainAllForShutdown(reason)).finally(() => {
         pruneOwnedGenPointersExcept(new Set());
         writePeerHeartbeat(runtimeDir, 'gateway-connector', generation, 'retired', { reason });
         process.exit(0);
@@ -745,6 +818,20 @@ export async function main(argv) {
     const genTimer = watchSwitchframeGeneration(selectionFile, generation, () => shutdown('generation-retired'));
     process.on('SIGTERM', () => shutdown('sigterm'));
     process.on('SIGINT', () => shutdown('sigint'));
+
+    const drainSignalFile = runtimeDir ? join(runtimeDir, 'peers', `gateway-connector-gen${generation}.drain`) : null;
+    const drainSignalPoll = drainSignalFile
+      ? setInterval(() => {
+          if (terminating) return;
+          if (liveByNs.size > 0) {
+            writePeerHeartbeat(runtimeDir, 'gateway-connector', generation, 'ready', buildHeartbeatExtra());
+          }
+          if (existsSync(drainSignalFile)) {
+            shutdown('supervisor-drain-signal');
+          }
+        }, 2000)
+      : null;
+    if (drainSignalPoll) drainSignalPoll.unref();
 
     const loadCurrentEntries = () => {
       const loaded = loadGatewayConnectorEntries({
@@ -773,7 +860,12 @@ export async function main(argv) {
     const waitForEntries = async () => {
       try { return loadCurrentEntries(); }
       catch (err) {
-        // Prune this generation's own generation-scoped pointers before entering empty-config standby.
+        // Drain any previously live namespaces and prune our generation pointers before empty-config standby.
+        if (liveByNs.size > 0) {
+          const toStop = [...liveByNs.values()];
+          liveByNs.clear();
+          await Promise.allSettled(toStop.map(s => s.connector.drain({ graceMs: s.drainGraceMs })));
+        }
         pruneOwnedGenPointersExcept(new Set());
         writePeerHeartbeat(runtimeDir, 'gateway-connector', generation, 'ready', { standby: true, reason: 'invalid-config', detail: err.message });
         console.log(JSON.stringify({ event: 'service-awaiting-config', appId: 'gateway-connector', cfgPath, connectorsDir: connectorsDirFlag, detail: err.message }));
@@ -813,7 +905,8 @@ export async function main(argv) {
       });
     };
 
-    // In-process reload loop: config, drop-in, or suite-cutover changes drain and re-enter standby/connect without exiting!
+    // Per-namespace reconciliation loop: unchanged namespaces stay connected without dropping active
+    // SSH/Vault streams while added, modified, or removed namespaces reconcile cleanly in place!
     while (!terminating) {
       const loaded = await waitForEntries();
       if (terminating) break;
@@ -821,72 +914,34 @@ export async function main(argv) {
         console.error(JSON.stringify({ event: 'gateway-connector-config-warning', sourcePath: loadErr.sourcePath, error: loadErr.error }));
       }
 
-      const liveSessions = [];
-      const nextPointerFiles = new Set();
-      let drainSignalPoll = null;
       let stopConfigWatch = () => {};
       const dirWatchers = [];
       let dirMembershipPoll = null;
-      let reloadDone = false;
+      let cycleEnded = false;
       let resolveReloadFn = null;
       const reloadPromise = new Promise(r => { resolveReloadFn = r; });
 
-      const buildHeartbeatExtra = () => {
-        const totalActiveWork = liveSessions.reduce((sum, s) => sum + s.connector.activeStreamCount, 0);
-        if (liveSessions.length === 1) {
-          const s = liveSessions[0];
-          return {
-            pipePath: s.pipePath,
-            machineId: s.entry.machineId,
-            namespace: s.ns,
-            activeWork: totalActiveWork,
-          };
-        }
-        const namespaces = {};
-        for (const s of liveSessions) {
-          namespaces[s.ns || 'default'] = {
-            pipePath: s.pipePath,
-            machineId: s.entry.machineId,
-            endpoint: s.connector.endpoint,
-            activeWork: s.connector.activeStreamCount,
-          };
-        }
-        return {
-          multiNamespace: true,
-          namespaces,
-          activeWork: totalActiveWork,
-        };
+      const stopCycleWatchers = () => {
+        if (cycleEnded) return;
+        cycleEnded = true;
+        if (dirMembershipPoll) clearInterval(dirMembershipPoll);
+        stopConfigWatch();
+        for (const w of dirWatchers) { try { w.close(); } catch {} }
+        for (const t of retryTimers) clearTimeout(t);
+        retryTimers.clear();
+        resolveReloadFn?.();
       };
 
-      // Install drain tracking BEFORE asynchronous namespace startup and cache the in-progress
-      // drain promise so concurrent shutdown/SIGTERM waits for active streams to finish draining.
-      let drainPromise = null;
-      const drainAll = (reason = 'config-changed') => {
-        if (drainPromise) return drainPromise;
-        reloadDone = true;
-        drainPromise = (async () => {
-          if (drainSignalPoll) clearInterval(drainSignalPoll);
-          if (dirMembershipPoll) clearInterval(dirMembershipPoll);
-          stopConfigWatch();
-          for (const w of dirWatchers) { try { w.close(); } catch {} }
-          const totalActive = liveSessions.reduce((sum, s) => sum + s.connector.activeStreamCount, 0);
-          writePeerHeartbeat(runtimeDir, 'gateway-connector', generation, 'draining', {
-            ...buildHeartbeatExtra(),
-            activeStreams: totalActive,
-            reason,
-          });
-          await Promise.allSettled(liveSessions.map(s => s.connector.drain({ graceMs: s.drainGraceMs })));
-          resolveReloadFn?.();
-        })();
-        return drainPromise;
+      activeDrain = reason => {
+        stopCycleWatchers();
+        return drainAllForShutdown(reason);
       };
-      activeDrain = drainAll;
 
-      // Capture config & drop-in baselines and arm watchers BEFORE async namespace startup so
-      // edits/drop-ins arriving during startup are never missed as "already loaded".
+      // Capture config & drop-in baselines and arm watchers BEFORE async reconciliation so
+      // edits/drop-ins arriving during startup trigger an immediate follow-up cycle.
       stopConfigWatch = watchConfigFiles(loaded.watchPaths, changedPath => {
         console.log(JSON.stringify({ event: 'gateway-connector-config-changed', path: changedPath }));
-        drainAll('config-changed');
+        stopCycleWatchers();
       });
 
       const snapshotDropInDirs = () => loaded.watchDirs.map(d => {
@@ -901,11 +956,11 @@ export async function main(argv) {
       const initialDirSnapshot = snapshotDropInDirs();
 
       const checkDirMembership = () => {
-        if (reloadDone || terminating) return;
+        if (cycleEnded || terminating) return;
         const cur = snapshotDropInDirs();
         if (cur !== initialDirSnapshot) {
           console.log(JSON.stringify({ event: 'gateway-connector-dir-changed', snapshot: cur }));
-          drainAll('config-changed');
+          stopCycleWatchers();
         }
       };
 
@@ -922,33 +977,46 @@ export async function main(argv) {
         } catch {}
       }
 
-      // Publish prompt initial readiness and arm drain-signal polling BEFORE async namespace startup
-      // so Switchframe drain signals arriving during startup are observed immediately.
-      writePeerHeartbeat(runtimeDir, 'gateway-connector', generation, 'ready', {
-        starting: true,
-        expectedNamespaces: loaded.entries.map(e => e.namespace || 'default'),
-        activeWork: 0,
-      });
-
-      const drainSignalFile = runtimeDir ? join(runtimeDir, 'peers', `gateway-connector-gen${generation}.drain`) : null;
-      drainSignalPoll = drainSignalFile
-        ? setInterval(() => {
-            if (terminating) return;
-            writePeerHeartbeat(runtimeDir, 'gateway-connector', generation, 'ready', buildHeartbeatExtra());
-            if (existsSync(drainSignalFile)) {
-              shutdown('supervisor-drain-signal');
-            }
-          }, 2000)
-        : null;
-      if (drainSignalPoll) drainSignalPoll.unref();
-
-      const retryTimers = new Set();
-      const startNamespaceEntry = async (entry, attempt = 0) => {
-        if (terminating || reloadDone) return;
+      // Compute desired map and diff against currently live namespaces (preserving unchanged streams!).
+      const desiredByKey = new Map();
+      for (const entry of loaded.entries) {
         const ns = entry.namespace || null;
+        const nsKey = ns || '__default__';
         const pipeScope = ns ? `${ns}:${entry.machineId}` : entry.machineId;
-        // Generation- and namespace-scoped pipe prevents collisions during peer-restart AND parallel harnesses!
         const pipePath = entry.pipePath || defaultConnectorPipe(pipeScope, runtimeDir, generation);
+        const configSig = entryConfigSignature(entry, pipePath);
+        desiredByKey.set(nsKey, { entry, ns, nsKey, pipePath, configSig });
+      }
+
+      const toDrain = [];
+      for (const [nsKey, existing] of [...liveByNs.entries()]) {
+        const want = desiredByKey.get(nsKey);
+        if (!want || want.configSig !== existing.configSig) {
+          liveByNs.delete(nsKey);
+          toDrain.push(existing);
+        }
+      }
+      if (toDrain.length > 0) {
+        await Promise.allSettled(toDrain.map(s => s.connector.drain({ graceMs: s.drainGraceMs })));
+      }
+
+      const toStart = [];
+      for (const [nsKey, want] of desiredByKey.entries()) {
+        if (!liveByNs.has(nsKey)) toStart.push(want);
+      }
+
+      // Emit `starting` (NOT `ready`) before any pointer exists so Switchframe never retires
+      // a predecessor generation before discovery pointers are actually published!
+      if (liveByNs.size === 0 && toStart.length > 0) {
+        writePeerHeartbeat(runtimeDir, 'gateway-connector', generation, 'starting', {
+          expectedNamespaces: loaded.entries.map(e => e.namespace || 'default'),
+          activeWork: 0,
+        });
+      }
+
+      const startNamespaceEntry = async (want, attempt = 0) => {
+        if (terminating || cycleEnded) return;
+        const { entry, ns, nsKey, pipePath, configSig } = want;
         const drainGraceMs = Number.isSafeInteger(entry.drainGraceSec) ? entry.drainGraceSec * 1000 : 15_000;
         let openCarrier = null;
         if (entry.carrier) {
@@ -964,15 +1032,16 @@ export async function main(argv) {
           machineId: entry.machineId,
           endpoints: entry.endpoints,
           openCarrier,
-          getAuth: () => resolveAuthSpecAsync(resolveConnectorEntryAuthSpec(entry)),
+          getAuth: () => resolveAuthSpecAsync(resolveConnectorEntryAuthSpec(entry), activeAuthChildren),
           pipePath,
           allowOfflineStart: true,
         });
-        const sessionObj = { entry, ns, pipePath, drainGraceMs, connector };
-        liveSessions.push(sessionObj);
+        const sessionObj = { configSig, entry, ns, pipePath, drainGraceMs, connector, genPtrFile: null };
+        liveByNs.set(nsKey, sessionObj);
         try {
           await connector.start();
-          if (terminating || reloadDone) {
+          if (terminating || cycleEnded) {
+            if (liveByNs.get(nsKey) === sessionObj) liveByNs.delete(nsKey);
             await connector.close().catch(() => {});
             return;
           }
@@ -989,7 +1058,8 @@ export async function main(argv) {
           if (entry.vaultRelay && entry.vaultRelay.enabled !== false) {
             await registerLocalVaultForwarder(connector, entry.vaultRelay, { generation });
           }
-          if (terminating || reloadDone) {
+          if (terminating || cycleEnded) {
+            if (liveByNs.get(nsKey) === sessionObj) liveByNs.delete(nsKey);
             await connector.close().catch(() => {});
             return;
           }
@@ -1014,20 +1084,20 @@ export async function main(argv) {
             };
             atomicWriteJson(genPtrFile, ptrPayload);
             atomicWriteJson(legacyPtrFile, ptrPayload);
-            nextPointerFiles.add(genPtrFile);
+            sessionObj.genPtrFile = genPtrFile;
             ownedGenPointerFiles.add(genPtrFile);
           }
+          writePeerHeartbeat(runtimeDir, 'gateway-connector', generation, 'ready', buildHeartbeatExtra());
           console.log(JSON.stringify({ event: 'gateway-connector-ready', machineId: entry.machineId, namespace: ns, generation, pipePath, endpoint: connector.endpoint }));
         } catch (err) {
-          const idx = liveSessions.indexOf(sessionObj);
-          if (idx !== -1) liveSessions.splice(idx, 1);
+          if (liveByNs.get(nsKey) === sessionObj) liveByNs.delete(nsKey);
           await connector.close().catch(() => {});
           console.error(JSON.stringify({ event: 'gateway-connector-namespace-error', machineId: entry.machineId, namespace: ns, attempt, error: err?.message || String(err) }));
-          if (!terminating && !reloadDone) {
+          if (!terminating && !cycleEnded) {
             const delayMs = Math.min(30_000, 1000 * (2 ** Math.min(attempt, 5)));
             const t = setTimeout(() => {
               retryTimers.delete(t);
-              startNamespaceEntry(entry, attempt + 1).catch(() => {});
+              startNamespaceEntry(want, attempt + 1).catch(() => {});
             }, delayMs);
             t.unref();
             retryTimers.add(t);
@@ -1035,37 +1105,32 @@ export async function main(argv) {
         }
       };
 
-      const origDrainAll = drainAll;
-      activeDrain = (reason = 'config-changed') => {
-        for (const t of retryTimers) clearTimeout(t);
-        retryTimers.clear();
-        return origDrainAll(reason);
-      };
+      await Promise.allSettled(toStart.map(want => startNamespaceEntry(want, 0)));
 
-      await Promise.allSettled(loaded.entries.map(entry => startNamespaceEntry(entry, 0)));
-
-      // If config changed or shutdown fired during async startup, await the active drain and
-      // skip readiness publication and timer setup so no orphaned timers leak!
-      if (terminating || reloadDone) {
-        await activeDrain(terminating ? 'retired' : 'config-changed');
-        activeDrain = null;
-        if (terminating) break;
+      if (terminating) {
+        await drainAllForShutdown('retired');
+        break;
+      }
+      if (cycleEnded) {
         continue;
       }
 
       // Prune only THIS generation's own generation-scoped pointers for removed namespaces.
-      pruneOwnedGenPointersExcept(nextPointerFiles);
+      const keepGenPtrs = new Set([...liveByNs.values()].map(s => s.genPtrFile).filter(Boolean));
+      pruneOwnedGenPointersExcept(keepGenPtrs);
 
-      writePeerHeartbeat(runtimeDir, 'gateway-connector', generation, 'ready', buildHeartbeatExtra());
+      if (liveByNs.size > 0) {
+        writePeerHeartbeat(runtimeDir, 'gateway-connector', generation, 'ready', buildHeartbeatExtra());
+      }
 
       // Keep dirMembershipPoll referenced when no live session survived startup so Node stays
       // alive awaiting a config fix or retry instead of exiting silently!
       dirMembershipPoll = setInterval(checkDirMembership, 15_000);
-      if (liveSessions.length > 0) dirMembershipPoll.unref();
+      if (liveByNs.size > 0) dirMembershipPoll.unref();
 
       await reloadPromise;
-      activeDrain = null;
     }
+    if (drainSignalPoll) clearInterval(drainSignalPoll);
     if (genTimer) clearInterval(genTimer);
     return;
   }

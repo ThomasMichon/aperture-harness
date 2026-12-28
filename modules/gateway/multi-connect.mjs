@@ -32,12 +32,15 @@ function resolveLocalVaultPipePath({ pipePath = null, runtimeDir = null, scopeKe
   if (existsSync(ptr)) {
     try {
       const info = readVersionedState(ptr, { label: ptr });
-      if (process.platform !== 'win32'
-        && typeof info?.socketName === 'string'
-        && /^[a-z0-9][a-z0-9._-]{0,127}$/iu.test(info.socketName.trim())) {
-        return join(rt, info.socketName.trim());
+      const ptrScope = typeof info?.scope === 'string' && info.scope.trim() ? info.scope.trim() : 'default';
+      if (ptrScope === safeScope) {
+        if (process.platform !== 'win32'
+          && typeof info?.socketName === 'string'
+          && /^[a-z0-9][a-z0-9._-]{0,127}$/iu.test(info.socketName.trim())) {
+          return join(rt, info.socketName.trim());
+        }
+        if (typeof info?.pipePath === 'string' && info.pipePath.trim()) return info.pipePath.trim();
       }
-      if (typeof info?.pipePath === 'string' && info.pipePath.trim()) return info.pipePath.trim();
     } catch {}
   }
   if (process.platform === 'win32') {
@@ -271,7 +274,10 @@ export function loadGatewayConnectorEntries({
     }
   }
 
-  const requireMainNamespace = isMainMulti || validDropIns.length > 0;
+  // Preserve an unnamed legacy single-namespace main config (`namespace: null`, key `__default__`)
+  // even when named drop-ins exist so adding a drop-in never disconnects an existing legacy fleet;
+  // multi-entry containers (`connectors[]` / `namespaces{}`) still require explicit namespaces.
+  const requireMainNamespace = isMainMulti;
   const validatedAll = [];
   for (const item of mainItems) {
     try {
