@@ -460,6 +460,17 @@ export function writeMachineStatus(syncRoot, machineId, statusObj) {
   const merged = existing
     ? mergeVersionedState(existing, { schemaVersion: MAINTENANCE_SCHEMA_VERSION, ...statusObj }, { label: filePath })
     : { schemaVersion: MAINTENANCE_SCHEMA_VERSION, ...statusObj };
+  // Prune removed Switchframe suites from the already-recursively-merged updateHealth.suites map
+  // so nested unknown fields on retained suites are preserved intact.
+  if (statusObj?.updateHealth && typeof statusObj.updateHealth === 'object' && statusObj.updateHealth.suites && typeof statusObj.updateHealth.suites === 'object') {
+    const keepIds = new Set(Object.keys(statusObj.updateHealth.suites));
+    const mergedSuites = merged.updateHealth?.suites && typeof merged.updateHealth.suites === 'object' ? merged.updateHealth.suites : {};
+    const prunedSuites = {};
+    for (const sid of Object.keys(mergedSuites)) {
+      if (keepIds.has(sid)) prunedSuites[sid] = mergedSuites[sid];
+    }
+    merged.updateHealth = { ...merged.updateHealth, suites: prunedSuites };
+  }
   writeVersionedStateAtomic(filePath, merged, { label: filePath, mode: 0o644 });
   return filePath;
 }
@@ -1309,20 +1320,35 @@ function isUnsupportedGateExportResult(res) {
     || /\bunknown\b[^\n]*\bexport\b/iu.test(combined);
 }
 
+function resolveSwitchframeTargetFromConfig({ switchframeBin = null, switchframeRoot = null, switchframeConfigPath = null, platform = process.platform } = {}) {
+  const sfRoot = switchframeRoot
+    ? resolve(switchframeRoot)
+    : (switchframeConfigPath ? dirname(resolve(switchframeConfigPath)) : null);
+  const sfBin = switchframeBin
+    || (sfRoot
+      ? join(sfRoot, 'bin', platform === 'win32' ? 'switchframe.cmd' : 'switchframe')
+      : (platform === 'win32'
+        ? join(process.env.LOCALAPPDATA || homedir(), '.aperture', 'switchframe', 'bin', 'switchframe.cmd')
+        : join(homedir(), '.local', 'share', 'aperture', 'switchframe', 'bin', 'switchframe')));
+  return { sfBin, sfRoot };
+}
+
 export function discoverPendingSwitchframeGates({
   switchframeBin = null,
+  switchframeRoot = null,
+  switchframeConfigPath = null,
   platform = process.platform,
   runner = null,
 } = {}) {
-  const sfBin = switchframeBin || (platform === 'win32'
-    ? join(process.env.LOCALAPPDATA || homedir(), '.aperture', 'switchframe', 'bin', 'switchframe.cmd')
-    : join(homedir(), '.local', 'share', 'aperture', 'switchframe', 'bin', 'switchframe'));
+  const { sfBin, sfRoot } = resolveSwitchframeTargetFromConfig({ switchframeBin, switchframeRoot, switchframeConfigPath, platform });
   if (!runner && !existsSync(sfBin)) return [];
   const isWinCmd = platform === 'win32' && /\.(?:cmd|bat)$/iu.test(sfBin);
+  const rootArgs = sfRoot ? ['--root', sfRoot] : [];
   const runSf = subArgs => {
-    if (runner) return runner(sfBin, subArgs);
+    const fullArgs = [...subArgs, ...rootArgs];
+    if (runner) return runner(sfBin, fullArgs);
     const cmd = isWinCmd ? (process.env.COMSPEC || 'cmd.exe') : sfBin;
-    const args = isWinCmd ? ['/d', '/c', sfBin, ...subArgs] : subArgs;
+    const args = isWinCmd ? ['/d', '/c', sfBin, ...fullArgs] : fullArgs;
     return spawnSync(cmd, args, {
       env: buildCleanEnv([dirname(sfBin)]),
       windowsHide: true,
@@ -1369,19 +1395,21 @@ export function discoverPendingSwitchframeGates({
 
 export function releaseSwitchframeGates(gates, {
   switchframeBin = null,
+  switchframeRoot = null,
+  switchframeConfigPath = null,
   platform = process.platform,
   dedupeKey = null,
   runner = null,
 } = {}) {
   if (!gates?.length) return [];
-  const sfBin = switchframeBin || (platform === 'win32'
-    ? join(process.env.LOCALAPPDATA || homedir(), '.aperture', 'switchframe', 'bin', 'switchframe.cmd')
-    : join(homedir(), '.local', 'share', 'aperture', 'switchframe', 'bin', 'switchframe'));
+  const { sfBin, sfRoot } = resolveSwitchframeTargetFromConfig({ switchframeBin, switchframeRoot, switchframeConfigPath, platform });
   const isWinCmd = platform === 'win32' && /\.(?:cmd|bat)$/iu.test(sfBin);
+  const rootArgs = sfRoot ? ['--root', sfRoot] : [];
   const runSf = subArgs => {
-    if (runner) return runner(sfBin, subArgs);
+    const fullArgs = [...subArgs, ...rootArgs];
+    if (runner) return runner(sfBin, fullArgs);
     const cmd = isWinCmd ? (process.env.COMSPEC || 'cmd.exe') : sfBin;
-    const args = isWinCmd ? ['/d', '/c', sfBin, ...subArgs] : subArgs;
+    const args = isWinCmd ? ['/d', '/c', sfBin, ...fullArgs] : fullArgs;
     return spawnSync(cmd, args, {
       env: buildCleanEnv([dirname(sfBin)]),
       windowsHide: true,
@@ -1429,6 +1457,7 @@ export function planMachineMaintenance({
   queueOverlay = null,
   handlerRegistry = null,
   switchframeGatesFn = null,
+  switchframeRoot = null,
   connectorConfigPath = null,
   switchframeConfigPath = null,
   homeDir = homedir(),
@@ -1610,7 +1639,11 @@ export function planMachineMaintenance({
 
   const switchframeGates = typeof switchframeGatesFn === 'function'
     ? switchframeGatesFn()
-    : discoverPendingSwitchframeGates({ platform });
+    : discoverPendingSwitchframeGates({
+      platform,
+      switchframeConfigPath: switchframeConfigPath || ctx.switchframeConfigPath || null,
+      switchframeRoot: switchframeRoot || ctx.switchframeRoot || null,
+    });
 
   return {
     schemaVersion: MAINTENANCE_SCHEMA_VERSION,
@@ -1720,7 +1753,11 @@ export function executeMaintenanceBatchPayload(payload, {
   const gateResults = !failed && payload.switchframeGates?.length
     ? (typeof releaseGatesFn === 'function'
         ? releaseGatesFn(payload.switchframeGates)
-        : releaseSwitchframeGates(payload.switchframeGates, { platform: ctx.platform }))
+        : releaseSwitchframeGates(payload.switchframeGates, {
+          platform: ctx.platform,
+          switchframeConfigPath: payload.switchframeConfigPath || null,
+          switchframeRoot: payload.switchframeRoot || null,
+        }))
     : [];
 
   return {
@@ -2561,6 +2598,7 @@ export function runMachineMaintenance({
   switchframeGatesFn = null,
   releaseGatesFn = null,
   elevateBatchFn = null,
+  collectUpdateHealthFn = null,
   connectorConfigPath = null,
   switchframeConfigPath = null,
   homeDir = homedir(),
@@ -2608,6 +2646,7 @@ export function runMachineMaintenance({
     queueOverlay: dryRun ? fleetQueueSync?.queueOverlay || null : null,
     handlerRegistry,
     switchframeGatesFn,
+    switchframeRoot,
     connectorConfigPath,
     switchframeConfigPath,
     homeDir,
@@ -2736,6 +2775,7 @@ export function runMachineMaintenance({
       syncRoot: plan.syncRoot,
       machineId: plan.machineId,
       platform,
+      switchframeRoot,
       connectorConfigPath,
       switchframeConfigPath,
       homeDir,
@@ -2770,6 +2810,19 @@ export function runMachineMaintenance({
     ? plan.pendingNonAdmin.length - nonAdminToRun.length + failed.filter(f => nonAdminToRun.some(n => n.task.taskId === f.taskId)).length
     : failed.filter(f => nonAdminToRun.some(n => n.task.taskId === f.taskId)).length;
 
+  let updateHealth = null;
+  if (collectUpdateHealthFn !== false) {
+    try {
+      updateHealth = typeof collectUpdateHealthFn === 'function'
+        ? collectUpdateHealthFn({ switchframeConfigPath, switchframeRoot })
+        : collectSwitchframeUpdateHealth({
+          switchframeConfigPath: switchframeConfigPath || (switchframeRoot ? join(resolve(switchframeRoot), 'config.json') : null),
+        });
+    } catch {
+      updateHealth = null;
+    }
+  }
+
   const statusRecord = {
     machineId: plan.machineId,
     hostname: hostname(),
@@ -2784,6 +2837,7 @@ export function runMachineMaintenance({
     completedCount: plan.completedByReceipt.length + applied.length + alreadySatisfied.length,
     failedCount: failed.length,
     needsOperatorRun: remainingElevatedCount > 0 || remainingGatesCount > 0,
+    ...(collectUpdateHealthFn !== false ? { updateHealth: updateHealth ?? null } : {}),
   };
   writeMachineStatus(plan.syncRoot, plan.machineId, statusRecord);
 
@@ -2842,7 +2896,7 @@ export function runMachineMaintenance({
   };
 }
 
-export function readFleetMaintenanceStatus({ syncRoot, machineId = null } = {}) {
+export function readFleetMaintenanceStatus({ syncRoot, machineId = null, nowMs = Date.now() } = {}) {
   if (!syncRoot || !existsSync(syncRoot)) {
     return { schemaVersion: MAINTENANCE_SCHEMA_VERSION, syncRoot: syncRoot || null, syncRootPresent: false, machines: {} };
   }
@@ -2861,6 +2915,13 @@ export function readFleetMaintenanceStatus({ syncRoot, machineId = null } = {}) 
     }
   }
   const machines = {};
+  const healthyMachines = [];
+  const degradedMachines = [];
+  const failingMachines = [];
+  const staleMachines = [];
+  const trackCounts = {};
+  let reportingMachines = 0;
+
   for (const m of [...machineSet].sort()) {
     const statusPath = join(stateDir, m, 'status.json');
     const st = existsSync(statusPath)
@@ -2868,6 +2929,28 @@ export function readFleetMaintenanceStatus({ syncRoot, machineId = null } = {}) 
       : null;
     const receipts = [...loadMachineReceipts(root, m).values()];
     const queuedHost = readQueueDir(join(queuesDir, m), m).length;
+    const uh = st?.updateHealth && typeof st.updateHealth === 'object' ? st.updateHealth : null;
+    if (uh) {
+      reportingMachines++;
+      // Recompute staleness against current time so offline machines cannot stay healthy indefinitely.
+      const staleAfterMinutes = Number.isFinite(uh.staleAfterMinutes) && uh.staleAfterMinutes > 0
+        ? uh.staleAfterMinutes
+        : 90;
+      const refIso = uh.lastSuccessAt || st?.observedAt || null;
+      const computedAgeMin = refIso && Number.isFinite(Date.parse(refIso))
+        ? Math.max(0, Math.round((nowMs - Date.parse(refIso)) / 60_000))
+        : null;
+      const effectiveStale = Boolean(uh.reconcileStale) || (computedAgeMin !== null && computedAgeMin > staleAfterMinutes);
+      let effectiveOverall = uh.overall === 'failing'
+        ? 'failing'
+        : (uh.overall === 'degraded' || effectiveStale ? 'degraded' : 'healthy');
+      if (effectiveOverall === 'failing') failingMachines.push(m);
+      else if (effectiveOverall === 'degraded') degradedMachines.push(m);
+      else healthyMachines.push(m);
+      if (effectiveStale) staleMachines.push(m);
+      const track = typeof uh.managerTrack === 'string' && uh.managerTrack ? uh.managerTrack : 'unknown';
+      trackCounts[track] = (trackCounts[track] || 0) + 1;
+    }
     machines[m] = {
       status: st,
       hostQueueCount: queuedHost,
@@ -2880,6 +2963,121 @@ export function readFleetMaintenanceStatus({ syncRoot, machineId = null } = {}) 
     syncRoot: root,
     syncRootPresent: true,
     broadcastQueueCount: readQueueDir(join(queuesDir, '_all'), '_all').length,
+    updateHealthSummary: {
+      reportingMachines,
+      healthyMachines,
+      degradedMachines,
+      failingMachines,
+      staleMachines,
+      trackCounts,
+    },
     machines,
   };
+}
+
+// --- Switchframe Long-Term Update-Track Health Telemetry ---
+
+export function summarizeSwitchframeStatusForHealth(parsedStatus, { nowMs = Date.now() } = {}) {
+  if (!parsedStatus || typeof parsedStatus !== 'object') return null;
+  const h = parsedStatus.health && typeof parsedStatus.health === 'object' ? parsedStatus.health : null;
+  const cadenceMinutes = Number.isFinite(parsedStatus.cadenceMinutes) ? parsedStatus.cadenceMinutes : 30;
+  const staleAfterMinutes = Number.isFinite(h?.reconcile?.staleAfterMinutes)
+    ? h.reconcile.staleAfterMinutes
+    : Math.max(cadenceMinutes * 3, 60);
+
+  const lastSuccessAt = h?.reconcile?.lastSuccessAt
+    ?? (parsedStatus.manager?.lastReconcile?.event !== 'rejected' ? (parsedStatus.manager?.lastReconcile?.checkedAt ?? null) : null);
+  const ageMinutes = Number.isFinite(h?.reconcile?.ageMinutes)
+    ? h.reconcile.ageMinutes
+    : (lastSuccessAt && Number.isFinite(Date.parse(lastSuccessAt))
+      ? Math.max(0, Math.round((nowMs - Date.parse(lastSuccessAt)) / 60_000))
+      : null);
+  const reconcileStale = typeof h?.reconcile?.stale === 'boolean'
+    ? h.reconcile.stale
+    : (ageMinutes !== null && ageMinutes > staleAfterMinutes);
+
+  const managerConsecutiveFailures = Number.isSafeInteger(h?.manager?.consecutiveFailures)
+    ? h.manager.consecutiveFailures
+    : (parsedStatus.manager?.lastReconcile?.event === 'rejected' ? 1 : 0);
+
+  const suites = {};
+  let maxFailures = managerConsecutiveFailures;
+  let totalPendingGates = parsedStatus.pendingLoadout ? 1 : 0;
+
+  const suiteEntries = h?.suites && typeof h.suites === 'object'
+    ? Object.entries(h.suites)
+    : Object.entries(parsedStatus.suites || {}).map(([id, s]) => [id, {
+      // Legacy Switchframe status reports source mode (`git-main`) rather than branch/track; never mislabel stable as current.
+      track: s?.policy === 'git-pin' ? 'pin' : (s?.policy === 'local-folder' ? 'local-folder' : 'unknown'),
+      generation: s?.installed?.generation ?? null,
+      revision: s?.installed?.revision ?? null,
+      consecutiveFailures: s?.lastReconcile?.event === 'rejected' ? 1 : 0,
+      rollbackReady: null,
+      pendingGatesCount: parsedStatus.pendingGates?.[id]?.gates?.length ?? 0,
+    }]);
+
+  for (const [id, sh] of suiteEntries) {
+    const failures = Number.isSafeInteger(sh?.consecutiveFailures) ? sh.consecutiveFailures : 0;
+    if (failures > maxFailures) maxFailures = failures;
+    const pendingGatesCount = Number.isSafeInteger(sh?.pendingGatesCount) ? sh.pendingGatesCount : 0;
+    totalPendingGates += pendingGatesCount;
+    suites[id] = {
+      track: typeof sh?.track === 'string' ? sh.track : 'unknown',
+      generation: sh?.generation ?? null,
+      revision: sh?.revision ?? null,
+      consecutiveFailures: failures,
+      rollbackReady: typeof sh?.rollbackReady === 'boolean' ? sh.rollbackReady : null,
+      pendingGatesCount,
+    };
+  }
+
+  let overall = typeof h?.overall === 'string' ? h.overall : null;
+  if (!overall) {
+    if (maxFailures >= 3) overall = 'failing';
+    else if (maxFailures >= 1 || reconcileStale || totalPendingGates > 0) overall = 'degraded';
+    else overall = 'healthy';
+  }
+
+  return {
+    schemaVersion: 1,
+    overall,
+    managerTrack: typeof h?.manager?.track === 'string' ? h.manager.track : 'unknown',
+    managerVersion: h?.manager?.activeVersion ?? parsedStatus.manager?.activeVersion ?? null,
+    managerConsecutiveFailures,
+    managerRollbackReady: typeof h?.manager?.rollbackReady === 'boolean' ? h.manager.rollbackReady : null,
+    reconcileStale,
+    reconcileAgeMinutes: ageMinutes,
+    staleAfterMinutes,
+    lastSuccessAt,
+    suites,
+  };
+}
+
+export function collectSwitchframeUpdateHealth({
+  switchframeConfigPath = null,
+  switchframeDispatchPath = null,
+  spawnSyncFn = spawnSync,
+  timeoutMs = 5_000,
+} = {}) {
+  const cfgPath = switchframeConfigPath || defaultSwitchframeConfigPath();
+  if (!cfgPath || !existsSync(cfgPath)) return null;
+  const sfRoot = dirname(resolve(cfgPath));
+  const dispatchPath = switchframeDispatchPath || join(sfRoot, 'bin', 'dispatch.mjs');
+  if (!existsSync(dispatchPath)) return null;
+  try {
+    const res = spawnSyncFn(process.execPath, [dispatchPath, 'status', '--root', sfRoot], {
+      cwd: sfRoot,
+      env: buildCleanEnv(),
+      stdio: ['ignore', 'pipe', 'pipe'],
+      encoding: 'utf8',
+      windowsHide: true,
+      shell: false,
+      timeout: timeoutMs,
+    });
+    if (res.error || res.status !== 0) return null;
+    const parsed = JSON.parse((res.stdout || '').trim());
+    return summarizeSwitchframeStatusForHealth(parsed);
+  } catch {
+    return null;
+  }
 }
