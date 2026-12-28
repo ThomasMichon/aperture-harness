@@ -26,7 +26,7 @@ Forum-ized dispatch converges the conversation thread and the durable work item 
 | **Thread (Unified Identity & Audit Trail)** | The single durable unit for both operator topics and programmatically-emitted work (from Routines or external triggers). Posting creates an **open obligation**—not a pinned process. | Conversation: `open` → `triaged` → `awaiting-operator` → `resolved` / `archived` |
 | **Versioned Execution Contract (`executionRevision`)** | Optional, explicitly admitted work specification attached to a Thread (mode, exit criteria, Venue policy, dependencies, budget). **Only admitted execution contracts enter the Global Agenda DAG.** | Execution: `unadmitted` → `queued` → `running` → `blocked-on-steer` / `blocked-on-dep` / `awaiting-eval` → `verified` / `canceled` / `parked` |
 | **Steering Card** | First-class asynchronous batch of grounded questions and structured choices posted to a Thread, bound to a specific `executionRevision` when worker-blocking. | `pending` → `answered` / `superseded` / `stale` |
-| **Worker Session** | A containerized AHP session drawn from a bounded pool. Dynamically leases Venues on demand and suspends when idle. | `active` ↔ `suspended` (zero idle processes parked on the operator) → `closed` |
+| **Worker Session** | A containerized AHP session drawn from a bounded pool. Dynamically leases Venues on demand, suspends during preemption or Steering Card waits, and aggressively retires when deliberately detached and idle at a true quiet boundary. | `active` ↔ `suspended` (preemption / steer wait) → `closed` (aggressive idle retirement; zero idle processes parked on the operator) |
 
 ### Typed Inputs, Revision Binding & Quiet-Until-Ready Contract
 
