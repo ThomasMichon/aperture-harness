@@ -82,7 +82,7 @@ Steering Cards replace blocking synchronous terminal prompts with a first-class 
 - **Grounded context brief:** Concise summary of findings, evidence links, tradeoffs, and what unblocks upon reply.
 - **Batched structured questions:** Typed fields (single-select with recommended default and rationale, multi-select, boolean) plus free-form text boxes per question and at card level.
 - **Optional worker binding, revision gating & zero idle process waste:** Steering Cards support both **worker-blocking** and **standalone** flows:
-  - When a Steering Card is bound to an active admitted execution (`threadId`, `executionRevision`) and worker, emitting the card marks that execution `blocked-on-steer` and **suspends the worker** (`sessions.stop`), immediately returning its compute slot to the pool so other work proceeds. Submitting answers records the structured response on the Thread; if `executionRevision` is still current, Gateway marks the execution runnable and queues a worker resume through Gateway's bounded scheduler (respecting pool concurrency, budget reservations, and Venue locks) with the answers injected. If the thread was downgraded, canceled, or superseded in the meantime, the answer stays visible in thread history without resuming stale authority.
+  - When a Steering Card is bound to an active admitted execution (`threadId`, `executionRevision`, and any bound `artifactRevision`) and worker, emitting the card marks that execution `blocked-on-steer` and **suspends the worker** (`sessions.stop`), immediately returning its compute slot to the pool so other work proceeds. Submitting answers records the structured response on the Thread; only when `executionRevision` and any bound `artifactRevision` are still current does Gateway mark the execution runnable and queue a worker resume through Gateway's bounded scheduler (respecting pool concurrency, budget reservations, and Venue locks) with the answers injected. If the thread was downgraded, canceled, superseded, or its bound artifact changed in the meantime, the answer stays visible in thread history without resuming stale authority.
   - When a Steering Card is emitted without a running worker—such as a periodic Sweep digest, a Routine-graduation proposal, or a Knowledge-promotion nomination—submitting answers directly commits the operator's approved decisions (archiving/promoting threads, registering a Routine, or queueing a promotion task) with no session suspend/resume lifecycle change.
 
 ---
@@ -144,9 +144,9 @@ To eliminate both "which chat did I discuss that in?" and runaway agent token bu
 | Mandatory for Autonomous v1 | Optional / Deferred Past v1 |
 |---|---|
 | Single authoritative writer and active Tier 1 backend per deployment; transactional admission, deduplication, and dispatch; bounded queues, authority checks, and durable effect receipts. | Full feature parity across embedded and full PostgreSQL modes; separate S3 object-store container; `pgvector` semantic retrieval; pre-task context-seed pools. |
-| Verified off-host whole-system backup of non-regenerable state; fail-closed read-only recovery and reconciliation ([Gateway](gateway.md)); real fresh-host restore drill in CI. | Always-on WAL PITR, automated HA failover, and automatic replay of ambiguous effects. |
-| Bounded single-writer upgrade drain and real mixed-version rollback (`N-1 → N → N+1 → N`, crash-testing in-flight effects and rollback after state writes). | Schema contraction before the rollback window closes; exhaustive fleet drills inside per-OS PR validation. |
-| Cheap paginated Inbox projection with a measured local p95 latency target at stated fleet size/load (separate from WAN/SSE delivery) and consistent snapshot reload on cursor gap. | Making Grafana, vector search, or live telemetry runtime dependencies of the Inbox or scheduler. |
+| Verified off-host whole-system backup of non-regenerable state; fail-closed read-only recovery and reconciliation ([Gateway](gateway.md)); real fresh-host restore drill in CI. | Always-on WAL PITR and automated HA failover (ambiguous external effects remain fail-closed `outcome-unknown` rather than auto-replayed). |
+| Bounded single-writer upgrade drain and real mixed-version rollback (`N-1 → N → N+1 → N`, crash-testing in-flight effects and rollback after state writes). | Schema contraction *after* the rollback window closes; extended fleet soak drills beyond per-OS PR validation. |
+| Cheap paginated Inbox projection with a measured local p95 latency target at stated fleet size/load (separate from WAN/SSE delivery) and consistent snapshot reload on cursor gap. | Optional read-only Inbox enrichments backed by vector search or Grafana deep links (strictly degraded-safe, never runtime dependencies). |
 
 ---
 
@@ -156,6 +156,7 @@ To eliminate both "which chat did I discuss that in?" and runaway agent token bu
 - **Not an automatic external issue mirror:** External repository trackers never auto-populate the Global Agenda.
 - **Zero fifth host daemon & zero LLM inside Gateway Hub:** `decision.ask` and Moderators run on containerized AHP Hosts using existing Vault auth; Gateway Hub stays deterministic.
 - **No silent mutations to GitHub repos:** Neither raw operational state nor auto-memory writes directly to the operator's Knowledge or Harness repositories.
+- **No observability runtime dependencies or premature schema contraction:** Grafana and live telemetry must never become runtime dependencies of the Inbox or scheduler, and relational schema contraction is never permitted before the cross-release rollback window closes.
 
 ## See Also
 
