@@ -657,6 +657,7 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
       audience: 'aperture-gw',
       jwksUri: 'https://auth.example.org/jwks.json',
       jwksCacheTtlMs: 20,
+      jwksRefreshCooldownMs: 25,
       jwksStaleGraceMs: 60_000,
       fetchImpl: async () => {
         if (idpMode === 'down') throw new Error('connect ECONNREFUSED');
@@ -696,6 +697,7 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
 
     // HTTP 200 JWKS response removing signing keys (`{"keys":[]}`) MUST fail closed and evict cache!
     idpMode = 'empty-keys';
+    await sleep(35);
     const revokedAuthelia = await autheliaVerifier({ auth: { scheme: 'jwt', token: oidcJwt } });
     assert.equal(revokedAuthelia.ok, false);
 

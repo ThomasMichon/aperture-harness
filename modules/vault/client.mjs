@@ -266,8 +266,19 @@ export async function requestVaultOverGatewayPipe(req, {
       try {
         const info = readVersionedState(ptrPath, { label: ptrPath });
         if ((ns && info?.namespace === ns) || (!ns && !info?.namespace)) {
-          const pipe = resolvePtrPipe(info);
-          if (pipe && !candidatePipes.includes(pipe)) candidatePipes.push(pipe);
+          const infoGen = Number(info?.generation);
+          const genDirForLegacy = rt && Number.isSafeInteger(infoGen)
+            ? join(rt, 'active-connectors', `g${infoGen}`)
+            : null;
+          const legacyPruned = Boolean(
+            genDirForLegacy
+            && existsSync(genDirForLegacy)
+            && !existsSync(join(genDirForLegacy, ns ? `${ns}.json` : '_default.json')),
+          );
+          if (!legacyPruned) {
+            const pipe = resolvePtrPipe(info);
+            if (pipe && !candidatePipes.includes(pipe)) candidatePipes.push(pipe);
+          }
         }
       } catch { /* Handled below if no candidates remain. */ }
     }

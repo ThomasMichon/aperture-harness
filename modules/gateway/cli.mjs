@@ -922,15 +922,28 @@ export async function main(argv) {
         } catch {}
       }
 
-      // Publish prompt initial readiness so one slow/offline remote Gateway never stalls
-      // Switchframe's readiness timeout while independent namespaces connect concurrently.
+      // Publish prompt initial readiness and arm drain-signal polling BEFORE async namespace startup
+      // so Switchframe drain signals arriving during startup are observed immediately.
       writePeerHeartbeat(runtimeDir, 'gateway-connector', generation, 'ready', {
         starting: true,
         expectedNamespaces: loaded.entries.map(e => e.namespace || 'default'),
         activeWork: 0,
       });
 
-      await Promise.allSettled(loaded.entries.map(async entry => {
+      const drainSignalFile = runtimeDir ? join(runtimeDir, 'peers', `gateway-connector-gen${generation}.drain`) : null;
+      drainSignalPoll = drainSignalFile
+        ? setInterval(() => {
+            if (terminating) return;
+            writePeerHeartbeat(runtimeDir, 'gateway-connector', generation, 'ready', buildHeartbeatExtra());
+            if (existsSync(drainSignalFile)) {
+              shutdown('supervisor-drain-signal');
+            }
+          }, 2000)
+        : null;
+      if (drainSignalPoll) drainSignalPoll.unref();
+
+      const retryTimers = new Set();
+      const startNamespaceEntry = async (entry, attempt = 0) => {
         if (terminating || reloadDone) return;
         const ns = entry.namespace || null;
         const pipeScope = ns ? `${ns}:${entry.machineId}` : entry.machineId;
@@ -1009,14 +1022,32 @@ export async function main(argv) {
           const idx = liveSessions.indexOf(sessionObj);
           if (idx !== -1) liveSessions.splice(idx, 1);
           await connector.close().catch(() => {});
-          console.error(JSON.stringify({ event: 'gateway-connector-namespace-error', machineId: entry.machineId, namespace: ns, error: err?.message || String(err) }));
+          console.error(JSON.stringify({ event: 'gateway-connector-namespace-error', machineId: entry.machineId, namespace: ns, attempt, error: err?.message || String(err) }));
+          if (!terminating && !reloadDone) {
+            const delayMs = Math.min(30_000, 1000 * (2 ** Math.min(attempt, 5)));
+            const t = setTimeout(() => {
+              retryTimers.delete(t);
+              startNamespaceEntry(entry, attempt + 1).catch(() => {});
+            }, delayMs);
+            t.unref();
+            retryTimers.add(t);
+          }
         }
-      }));
+      };
+
+      const origDrainAll = drainAll;
+      activeDrain = (reason = 'config-changed') => {
+        for (const t of retryTimers) clearTimeout(t);
+        retryTimers.clear();
+        return origDrainAll(reason);
+      };
+
+      await Promise.allSettled(loaded.entries.map(entry => startNamespaceEntry(entry, 0)));
 
       // If config changed or shutdown fired during async startup, await the active drain and
       // skip readiness publication and timer setup so no orphaned timers leak!
       if (terminating || reloadDone) {
-        await drainAll(terminating ? 'retired' : 'config-changed');
+        await activeDrain(terminating ? 'retired' : 'config-changed');
         activeDrain = null;
         if (terminating) break;
         continue;
@@ -1027,20 +1058,8 @@ export async function main(argv) {
 
       writePeerHeartbeat(runtimeDir, 'gateway-connector', generation, 'ready', buildHeartbeatExtra());
 
-      const drainSignalFile = runtimeDir ? join(runtimeDir, 'peers', `gateway-connector-gen${generation}.drain`) : null;
-      drainSignalPoll = drainSignalFile
-        ? setInterval(() => {
-            if (terminating) return;
-            writePeerHeartbeat(runtimeDir, 'gateway-connector', generation, 'ready', buildHeartbeatExtra());
-            if (existsSync(drainSignalFile)) {
-              shutdown('supervisor-drain-signal');
-            }
-          }, 2000)
-        : null;
-      if (drainSignalPoll) drainSignalPoll.unref();
-
       // Keep dirMembershipPoll referenced when no live session survived startup so Node stays
-      // alive awaiting a config fix instead of exiting silently!
+      // alive awaiting a config fix or retry instead of exiting silently!
       dirMembershipPoll = setInterval(checkDirMembership, 15_000);
       if (liveSessions.length > 0) dirMembershipPoll.unref();
 

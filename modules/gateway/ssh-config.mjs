@@ -39,6 +39,15 @@ function assertSafeSshToken(value, label) {
   return value;
 }
 
+const SAFE_FALLBACK_HOST_RE = /^[A-Za-z0-9._:-]{1,128}$/u;
+
+function assertSafeFallbackHost(value) {
+  if (typeof value !== 'string' || !SAFE_FALLBACK_HOST_RE.test(value) || value.startsWith('-')) {
+    throw new Error(`Unsafe SSH directFallback.host: "${value}"`);
+  }
+  return value;
+}
+
 function assertSafePath(value, label) {
   if (typeof value !== 'string' || !value.trim()) {
     throw new Error(`Unsafe ${label} path: "${value}"`);
@@ -224,7 +233,7 @@ export function validateHarnessManifest(raw) {
       if (typeof spec.directFallback !== 'object' || Array.isArray(spec.directFallback)) {
         throw new Error(`Invalid directFallback for "${machineId}": expected { host, port? }`);
       }
-      const fbHost = assertSafeSshToken(String(spec.directFallback.host || '').trim(), 'directFallback.host');
+      const fbHost = assertSafeFallbackHost(String(spec.directFallback.host || '').trim());
       const fbPort = spec.directFallback.port === undefined ? 22 : Number(spec.directFallback.port);
       if (!Number.isSafeInteger(fbPort) || fbPort < 1 || fbPort > 65535) {
         throw new Error(`Invalid directFallback.port "${spec.directFallback.port}" for "${machineId}"`);

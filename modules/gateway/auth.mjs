@@ -369,7 +369,13 @@ export function createAutheliaVerifier({
           cacheExpiresAt = 0;
           throw err;
         }
-        if (!forceRefresh && cachedKeys && jwksStaleGraceMs > 0 && (Date.now() - cachedAtMs) <= jwksStaleGraceMs) {
+        const nowMs = Date.now();
+        if (!forceRefresh && cachedKeys && jwksStaleGraceMs > 0 && (nowMs - cachedAtMs) <= jwksStaleGraceMs) {
+          // Throttle retries during an IdP outage using jwksRefreshCooldownMs (default 10s)
+          // without extending the original `cachedAtMs + jwksStaleGraceMs` cutoff.
+          if (jwksRefreshCooldownMs > 0) {
+            cacheExpiresAt = Math.min(cachedAtMs + jwksStaleGraceMs, nowMs + jwksRefreshCooldownMs);
+          }
           return cachedKeys;
         }
         throw err;

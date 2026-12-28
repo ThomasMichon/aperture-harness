@@ -250,24 +250,43 @@ export function loadGatewayConnectorEntries({
     );
   }
 
-  // Only enforce explicit namespaces on multi-entry containers or when >1 valid source survives quarantine.
+  // Validate drop-ins FIRST so invalid/quarantined drop-ins never force a valid unnamed legacy
+  // single-namespace config to require a namespace.
   const entries = [];
   const seenNamespaces = new Map();
-  const validDropInCount = rawEntries.filter(item => item.sourcePath !== absCfgPath).length;
-  const requireNamespace = isMainMulti || (hasInlineSingle && validDropInCount > 0) || validDropInCount > 1;
+  const dropInItems = rawEntries.filter(item => item.sourcePath !== absCfgPath);
+  const mainItems = rawEntries.filter(item => item.sourcePath === absCfgPath);
 
-  for (const item of rawEntries) {
-    let normalized;
+  const validDropIns = [];
+  for (const item of dropInItems) {
     try {
-      normalized = validateSingleConnectorEntry(item.raw, {
+      const normalized = validateSingleConnectorEntry(item.raw, {
         sourcePath: item.sourcePath,
         forcedNamespace: item.forcedNamespace,
-        requireNamespace: item.sourcePath === absCfgPath ? (isMainMulti || validDropInCount > 0) : true,
+        requireNamespace: true,
       });
+      validDropIns.push(normalized);
     } catch (err) {
       errors.push({ sourcePath: item.sourcePath, error: err.message });
-      continue;
     }
+  }
+
+  const requireMainNamespace = isMainMulti || validDropIns.length > 0;
+  const validatedAll = [];
+  for (const item of mainItems) {
+    try {
+      validatedAll.push(validateSingleConnectorEntry(item.raw, {
+        sourcePath: item.sourcePath,
+        forcedNamespace: item.forcedNamespace,
+        requireNamespace: requireMainNamespace,
+      }));
+    } catch (err) {
+      errors.push({ sourcePath: item.sourcePath, error: err.message });
+    }
+  }
+  validatedAll.push(...validDropIns);
+
+  for (const normalized of validatedAll) {
     const key = normalized.namespace || '__default__';
     if (seenNamespaces.has(key)) {
       throw new Error(
@@ -286,7 +305,7 @@ export function loadGatewayConnectorEntries({
   return {
     entries,
     errors,
-    multiNamespace: entries.length > 1 || isMainMulti || requireNamespace,
+    multiNamespace: entries.length > 1 || isMainMulti || validDropIns.length > 0,
     connectorsDir: resolvedDropInDir,
     watchPaths: [...new Set(watchPaths.map(p => resolve(p)))],
     watchDirs: [...new Set(watchDirs.map(d => resolve(d)))],
