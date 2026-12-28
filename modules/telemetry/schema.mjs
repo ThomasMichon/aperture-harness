@@ -7,11 +7,31 @@ export const ALLOWED_SEVERITIES = new Set(['debug', 'info', 'warn', 'error', 'fa
 export const ALLOWED_METRIC_TYPES = new Set(['counter', 'gauge', 'histogram']);
 export const ALLOWED_OUTCOMES = new Set(['ok', 'degraded', 'failed', 'skipped', 'rolled-back', 'unknown']);
 
-// Strictly bounded low-cardinality metric label allowlist (never arbitrary keys, UUIDs, or orchestration IDs).
-export const ALLOWED_METRIC_LABEL_KEYS = new Set([
-  'track', 'role', 'suite', 'component', 'platform', 'arch',
-  'outcome', 'phase', 'severity', 'failureCode', 'engine', 'source',
-]);
+// Strictly bounded low-cardinality metric label allowlist with explicit value domains
+// (prevents dynamic IDs/UUIDs from ever creating unbounded metric series).
+const SHORT_SLUG_RE = /^[a-z][a-z0-9._-]{0,31}$/u;
+const DYNAMIC_ID_VALUE_RE = /(?:^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$|^[0-9a-f]{12,}$|\d{6,})/iu;
+
+export const METRIC_LABEL_DOMAINS = Object.freeze({
+  track: new Set(['dev', 'current', 'stable', 'local']),
+  severity: ALLOWED_SEVERITIES,
+  outcome: ALLOWED_OUTCOMES,
+  platform: new Set(['win32', 'linux', 'darwin']),
+  arch: new Set(['x64', 'arm64', 'ia32']),
+  engine: new Set(['podman', 'nerdctl', 'docker', 'none']),
+  source: new Set(['local', 'gateway', 'archive']),
+  role: new Set([
+    'gateway', 'bridge', 'chamber', 'search', 'chronicle', 'ahp-host', 'venue',
+    'vault', 'gantry', 'switchframe', 'cli', 'worker', 'moderator', 'router', 'authority', 'provider',
+  ]),
+  // Bounded low-cardinality slugs (short kebab/dot names only; dynamic hex/UUID/numeric IDs rejected).
+  suite: null,
+  component: null,
+  phase: null,
+  failureCode: null,
+});
+
+export const ALLOWED_METRIC_LABEL_KEYS = new Set(Object.keys(METRIC_LABEL_DOMAINS));
 
 // Allowlisted primitive event attribute keys (never prompts, transcripts, raw output, headers, or paths).
 export const ALLOWED_EVENT_ATTR_KEYS = new Set([
@@ -34,16 +54,30 @@ const UNSAFE_VALUE_PATTERNS = [
   { id: 'github-pat', re: /\bgithub_pat_[A-Za-z0-9_]{20,}\b/u },
   { id: 'jwt-token', re: /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/u },
   { id: 'private-key', re: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/u },
-  { id: 'url-credentials', re: /https?:\/\/[^/\s:@]+:[^/\s@]+@/iu },
-  { id: 'secret-query-or-fragment-param', re: /[?&#](?:token|access_token|id_token|api_key|apikey|secret|password|sig|signature)=[^&\s#]+/iu },
+  { id: 'url-userinfo', re: /[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/\s@]+@/u },
   { id: 'windows-user-path', re: /[A-Za-z]:[\\/]Users[\\/][^\s"'`]+/iu },
   { id: 'posix-user-path', re: /(?:^|[\s"'`=:(])\/(?:Users|home)\/[A-Za-z0-9._-]+(?:\/|\b)/u },
 ];
+
+const URL_PARAM_PAIR_RE = /[?&#]([^=&#\s]+)=[^&#\s]+/gu;
+const SECRET_PARAM_KEY_RE = /(?:token|secret|password|passwd|pwd|apikey|auth|credential|sig|signature|privatekey|accesskey|sessionkey|cookie)$/u;
+
+function safeDecodeUriComponent(str) {
+  try { return decodeURIComponent(str); } catch { return str; }
+}
 
 export function detectUnsafeTelemetryValue(value) {
   if (typeof value !== 'string') return null;
   for (const rule of UNSAFE_VALUE_PATTERNS) {
     if (rule.re.test(value)) return rule.id;
+  }
+  URL_PARAM_PAIR_RE.lastIndex = 0;
+  let m;
+  while ((m = URL_PARAM_PAIR_RE.exec(value)) !== null) {
+    const decoded = safeDecodeUriComponent(m[1]).toLowerCase().replace(/[^a-z0-9]/gu, '');
+    if (SECRET_PARAM_KEY_RE.test(decoded)) {
+      return 'secret-url-param';
+    }
   }
   return null;
 }
@@ -114,8 +148,16 @@ function normalizeMetricLabels(raw) {
     if (typeof v !== 'string' && typeof v !== 'number' && typeof v !== 'boolean') {
       throw new Error(`Invalid metric label value type for '${k}'`);
     }
-    const str = String(v);
-    out[k] = assertSafeString(str, `labels.${k}`, { maxLen: 64, pattern: SAFE_IDENT_RE });
+    const str = assertSafeString(String(v), `labels.${k}`, { maxLen: 64, pattern: SAFE_IDENT_RE });
+    const domain = METRIC_LABEL_DOMAINS[k];
+    if (domain instanceof Set) {
+      if (!domain.has(str)) {
+        throw new Error(`Metric label '${k}' value '${str}' is outside its bounded domain`);
+      }
+    } else if (!SHORT_SLUG_RE.test(str) || DYNAMIC_ID_VALUE_RE.test(str)) {
+      throw new Error(`Metric label '${k}' value must be a short low-cardinality slug (dynamic IDs belong in events)`);
+    }
+    out[k] = str;
   }
   return out;
 }
@@ -274,28 +316,32 @@ export function parseStoredTelemetryRecord(line) {
     return { ok: false, reason: 'missing-or-invalid-timestamp', error: 'Stored telemetry record requires persisted ISO-8601 ts' };
   }
 
+  if (doc.release !== undefined && doc.release !== null && (typeof doc.release !== 'object' || Array.isArray(doc.release))) {
+    return { ok: false, reason: 'invalid-release-shape', error: 'Stored release field must be a plain object' };
+  }
+  if (doc.labels !== undefined && doc.labels !== null && (typeof doc.labels !== 'object' || Array.isArray(doc.labels))) {
+    return { ok: false, reason: 'invalid-labels-shape', error: 'Stored labels field must be a plain object' };
+  }
+  if (doc.attrs !== undefined && doc.attrs !== null && (typeof doc.attrs !== 'object' || Array.isArray(doc.attrs))) {
+    return { ok: false, reason: 'invalid-attrs-shape', error: 'Stored attrs field must be a plain object' };
+  }
+
   // Validate known fields while preserving unknown N+1 fields on read/rewrite without granting authority.
   try {
     const validated = admitTelemetryRecord({
       ...doc,
       schemaVersion: TELEMETRY_SCHEMA_VERSION,
-      labels: doc.labels && typeof doc.labels === 'object' && !Array.isArray(doc.labels)
+      labels: doc.labels
         ? Object.fromEntries(Object.entries(doc.labels).filter(([k]) => ALLOWED_METRIC_LABEL_KEYS.has(k)))
         : undefined,
-      attrs: doc.attrs && typeof doc.attrs === 'object' && !Array.isArray(doc.attrs)
+      attrs: doc.attrs
         ? Object.fromEntries(Object.entries(doc.attrs).filter(([k]) => ALLOWED_EVENT_ATTR_KEYS.has(k)))
         : undefined,
     });
     const preserved = { ...doc, ...validated, schemaVersion: TELEMETRY_SCHEMA_VERSION };
-    if (doc.release && typeof doc.release === 'object' && !Array.isArray(doc.release)) {
-      preserved.release = { ...doc.release, ...(validated.release || {}) };
-    }
-    if (doc.labels && typeof doc.labels === 'object' && !Array.isArray(doc.labels)) {
-      preserved.labels = { ...doc.labels, ...(validated.labels || {}) };
-    }
-    if (doc.attrs && typeof doc.attrs === 'object' && !Array.isArray(doc.attrs)) {
-      preserved.attrs = { ...doc.attrs, ...(validated.attrs || {}) };
-    }
+    if (doc.release) preserved.release = { ...doc.release, ...(validated.release || {}) };
+    if (doc.labels) preserved.labels = { ...doc.labels, ...(validated.labels || {}) };
+    if (doc.attrs) preserved.attrs = { ...doc.attrs, ...(validated.attrs || {}) };
     return { ok: true, record: preserved };
   } catch (err) {
     return { ok: false, reason: 'validation-failed', error: err.message };

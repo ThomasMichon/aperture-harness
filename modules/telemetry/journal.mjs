@@ -1,7 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import {
-  appendFileSync, chmodSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync,
-  rmSync, statSync, unlinkSync, writeFileSync,
+  appendFileSync, chmodSync, closeSync, existsSync, linkSync, mkdirSync, openSync, readdirSync,
+  readFileSync, readSync, rmSync, statSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -61,29 +61,43 @@ export function acquireExclusiveLock(lockPath, meta, { maxAttempts = 25, retryBa
       }
     }
 
-    // Lock exists: inspect owner PID; reclaim ONLY if parsed PID is confirmed dead (never on live PID or fresh unreadable file).
-    let reclaimDeadOwner = false;
+    // Lock exists: serialize dead-owner inspection and reclamation via a short-lived `.reclaim` guard
+    // so two contenders can never unlink a brand-new live lock acquired by the first contender.
+    let reclaimed = false;
+    const reclaimGuard = `${lockPath}.reclaim`;
+    let holdingGuard = false;
     try {
-      const st = statSync(lockPath);
-      const raw = readFileSync(lockPath, 'utf8');
-      if (raw.trim().length > 0) {
-        const parsed = JSON.parse(raw);
-        if (Number.isInteger(parsed?.pid) && parsed.pid !== process.pid && !isProcessAlive(parsed.pid)) {
-          reclaimDeadOwner = true;
-        }
-      } else if (Date.now() - st.mtimeMs > LOCK_FRESH_GRACE_MS) {
-        // Only treat an empty file as abandoned after the fresh-creation grace window.
-        reclaimDeadOwner = false;
+      writeFileSync(reclaimGuard, `${process.pid}\n`, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+      holdingGuard = true;
+    } catch (err) {
+      if (err?.code === 'EEXIST') {
+        try {
+          const gPid = Number(readFileSync(reclaimGuard, 'utf8').trim());
+          if (Number.isInteger(gPid) && gPid !== process.pid && !isProcessAlive(gPid)) {
+            rmSync(reclaimGuard, { force: true });
+          }
+        } catch { /* Another contender holds reclaimGuard. */ }
       }
-    } catch {
-      // Never treat unreadable lock metadata as proof of abandonment; wait for writer to finish.
-      reclaimDeadOwner = false;
+    }
+    if (holdingGuard) {
+      try {
+        const raw = readFileSync(lockPath, 'utf8');
+        if (raw.trim().length > 0) {
+          const parsed = JSON.parse(raw);
+          if (Number.isInteger(parsed?.pid) && parsed.pid !== process.pid && !isProcessAlive(parsed.pid)) {
+            rmSync(lockPath, { force: true });
+            reclaimed = true;
+          }
+        }
+      } catch {
+        // Never treat unreadable or vanished lock metadata as proof of abandonment.
+        reclaimed = false;
+      } finally {
+        try { rmSync(reclaimGuard, { force: true }); } catch { /* Best-effort release. */ }
+      }
     }
 
-    if (reclaimDeadOwner) {
-      try { rmSync(lockPath, { force: true }); } catch { /* Retry on next attempt. */ }
-      continue;
-    }
+    if (reclaimed) continue;
     if (attempt + 1 < maxAttempts) {
       sleepSyncMs(Math.min(100, retryBaseMs + attempt * 5));
     }
@@ -206,40 +220,23 @@ export function ensureWriterIdentity(stateDir, { nowMs = Date.now() } = {}) {
   const existing = readExisting();
   if (existing) return existing;
 
-  const identity = {
-    schemaVersion: TELEMETRY_SCHEMA_VERSION,
-    writerId: `w-${randomBytes(8).toString('hex')}`,
-    installationId: randomUUID(),
-    createdAt: new Date(nowMs).toISOString(),
-  };
-  const payload = `${JSON.stringify(identity, null, 2)}\n`;
-  if (process.platform !== 'win32') {
-    const tmp = `${idPath}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`;
-    try {
-      writeFileSync(tmp, payload, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
-      try { chmodSync(tmp, 0o600); } catch { /* Best-effort POSIX tightening. */ }
-      linkSync(tmp, idPath);
-      unlinkSync(tmp);
-      return identity;
-    } catch (err) {
-      try { rmSync(tmp, { force: true }); } catch { /* Best-effort cleanup. */ }
-      if (err?.code === 'EEXIST') {
-        const winner = readExisting();
-        if (winner) return winner;
-      }
-      throw err;
-    }
-  }
-  try {
-    writeFileSync(idPath, payload, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+  // Serialize initial identity creation across processes and publish atomically so concurrent Windows/POSIX
+  // callers never observe an empty/partial file or split one installation across two writer IDs.
+  return withJournalLock(stateDir, () => {
+    const winner = readExisting();
+    if (winner) return winner;
+    const identity = {
+      schemaVersion: TELEMETRY_SCHEMA_VERSION,
+      writerId: `w-${randomBytes(8).toString('hex')}`,
+      installationId: randomUUID(),
+      createdAt: new Date(nowMs).toISOString(),
+    };
+    writeVersionedStateAtomic(idPath, identity, {
+      supportedVersion: TELEMETRY_SCHEMA_VERSION,
+      label: 'writer-identity',
+    });
     return identity;
-  } catch (err) {
-    if (err?.code === 'EEXIST') {
-      const winner = readExisting();
-      if (winner) return winner;
-    }
-    throw err;
-  }
+  }, { nowMs });
 }
 
 export function loadJournalState(stateDir) {
@@ -328,6 +325,49 @@ function hasAnyExpiredSegment(segments, cutoffMs) {
   return segments.some(s => dayStringToEndMs(s.day) < cutoffMs && s.mtimeMs < cutoffMs);
 }
 
+/**
+ * Accounts for local telemetry metadata files (config, identity, journal/archive state) plus
+ * atomic-write staging headroom when checking the total per-device local disk budget.
+ */
+function measureMetadataAndHeadroomBytes(stateDir) {
+  let bytes = 0;
+  for (const name of ['config.json', 'writer-identity.json', 'journal-state.json', 'archive-state.json']) {
+    try {
+      const st = statSync(join(stateDir, name));
+      if (st.isFile()) bytes += st.size;
+    } catch { /* File absent. */ }
+  }
+  // Reserve 1x metadata size for atomic-write temp staging.
+  return bytes * 2;
+}
+
+function hasRetainedRecordId(stateDir, recordId) {
+  const needle = `"recordId":${JSON.stringify(recordId)}`;
+  for (const seg of listLocalSegments(stateDir)) {
+    try {
+      const text = readFileSync(seg.fullPath, 'utf8');
+      if (text.includes(needle)) return true;
+    } catch { /* Skip unreadable segment. */ }
+  }
+  return false;
+}
+
+function recoverUnterminatedTail(filePath, size) {
+  if (size <= 0) return false;
+  const fd = openSync(filePath, 'r');
+  try {
+    const last = Buffer.alloc(1);
+    const n = readSync(fd, last, 0, 1, size - 1);
+    if (n === 1 && last[0] !== 0x0a) {
+      appendFileSync(filePath, '\n', { encoding: 'utf8', mode: 0o600 });
+      return true;
+    }
+    return false;
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function pruneLocalJournalUnlocked(stateDir, {
   nowMs = Date.now(),
   retentionDays = null,
@@ -339,8 +379,10 @@ function pruneLocalJournalUnlocked(stateDir, {
   const cfg = loadTelemetryConfig(stateDir);
   const maxAgeMs = (retentionDays ?? cfg.localRetentionDays) * 86_400_000;
   const maxBytes = budgetBytes ?? cfg.localBudgetBytes;
+  const metadataBytes = measureMetadataAndHeadroomBytes(stateDir);
   const segments = listLocalSegments(stateDir);
-  let totalBytes = segments.reduce((sum, s) => sum + s.size, 0);
+  let segmentBytes = segments.reduce((sum, s) => sum + s.size, 0);
+  let totalBytes = segmentBytes + metadataBytes;
   let evictedCount = 0;
   let evictedBytes = 0;
   const remaining = [];
@@ -351,6 +393,7 @@ function pruneLocalJournalUnlocked(stateDir, {
     if (dayStringToEndMs(seg.day) < cutoffMs && seg.mtimeMs < cutoffMs) {
       try {
         rmSync(seg.fullPath, { force: true });
+        segmentBytes -= seg.size;
         totalBytes -= seg.size;
         evictedCount++;
         evictedBytes += seg.size;
@@ -373,6 +416,7 @@ function pruneLocalJournalUnlocked(stateDir, {
       const seg = evictionOrder[idx++];
       try {
         rmSync(seg.fullPath, { force: true });
+        segmentBytes -= seg.size;
         totalBytes -= seg.size;
         evictedCount++;
         evictedBytes += seg.size;
@@ -389,7 +433,7 @@ function pruneLocalJournalUnlocked(stateDir, {
     });
   }
 
-  return { evictedCount, evictedBytes, totalBytes };
+  return { evictedCount, evictedBytes, segmentBytes, metadataBytes, totalBytes };
 }
 
 export function pruneLocalJournal(stateDir, opts = {}) {
@@ -419,11 +463,11 @@ export function recordLocalTelemetry(rawRecord, {
   return withJournalLock(stateDir, () => {
     ensurePrivateDir(segmentsDir(stateDir));
 
-    // Deduplicate caller-supplied retried recordIds before pruning or appending so replays never evict fresh evidence.
+    // Deduplicate caller-supplied retried recordIds before pruning or appending (checking retained segments on cache eviction).
     if (hasExplicitRecordId) {
       const stateBefore = loadJournalState(stateDir);
       const recentIds = stateBefore.recentRecordIds || [];
-      if (recentIds.includes(record.recordId)) {
+      if (recentIds.includes(record.recordId) || (recentIds.length >= MAX_RECENT_RECORD_IDS && hasRetainedRecordId(stateDir, record.recordId))) {
         return { recorded: false, duplicate: true, reason: 'duplicate-record-id', recordId: record.recordId, record };
       }
     }
@@ -436,7 +480,7 @@ export function recordLocalTelemetry(rawRecord, {
     }
 
     const segsBefore = listLocalSegments(stateDir);
-    const currentTotal = segsBefore.reduce((sum, s) => sum + s.size, 0);
+    const currentTotal = segsBefore.reduce((sum, s) => sum + s.size, 0) + measureMetadataAndHeadroomBytes(stateDir);
     const routineCap = Math.floor(cfg.localBudgetBytes * (1 - FAILURE_RESERVE_RATIO));
     const priorityFailure = isPriorityFailureRecord(record);
     const segClass = priorityFailure ? 'f' : 'r';
@@ -491,6 +535,13 @@ export function recordLocalTelemetry(rawRecord, {
       statePatch.nextSegmentSeq = nextSeq + 1;
       const name = `seg-${day}-${segClass}-${String(nextSeq).padStart(6, '0')}.ndjson`;
       targetSeg = { name, fullPath: join(segmentsDir(stateDir), name), day, segClass, seq: nextSeq, size: 0 };
+    } else if (targetSeg.size > 0) {
+      // Recover an unterminated prior tail before appending so a crashed write never corrupts this record.
+      if (recoverUnterminatedTail(targetSeg.fullPath, targetSeg.size)) {
+        const st = loadJournalState(stateDir);
+        statePatch.unreadGapCount = (st.unreadGapCount || 0) + 1;
+        statePatch.lastGapReason = 'recovered-unterminated-tail';
+      }
     }
 
     appendFileSync(targetSeg.fullPath, line, { encoding: 'utf8', mode: 0o600 });

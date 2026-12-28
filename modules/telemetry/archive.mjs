@@ -9,6 +9,7 @@ import { readVersionedState, writeVersionedStateAtomic } from '../state-contract
 import {
   acquireExclusiveLock, defaultTelemetryStateDir, ensureWriterIdentity, isProcessAlive,
   listLocalSegments, loadJournalState, loadTelemetryConfig, matchesTelemetryFilter, normalizeQueryFilter,
+  pruneLocalJournal,
 } from './journal.mjs';
 import { parseStoredTelemetryRecord, TELEMETRY_SCHEMA_VERSION } from './schema.mjs';
 import { createZipBuffer, readZipBuffer } from './zip.mjs';
@@ -61,28 +62,33 @@ export function loadArchiveState(stateDir) {
  * state document and the stream object, replacing only `sealedOffsets` wholesale so evicted keys stay pruned.
  */
 function saveStreamCheckpoint(stateDir, streamKey, checkpoint, { lastSealedAt, lastArchiveName } = {}) {
-  const p = archiveStatePath(stateDir);
-  const existing = loadArchiveState(stateDir);
-  const prevStream = existing.streams[streamKey] && typeof existing.streams[streamKey] === 'object' && !Array.isArray(existing.streams[streamKey])
-    ? existing.streams[streamKey]
-    : {};
-  const mergedStream = {
-    ...prevStream,
-    ...checkpoint,
-    sealedOffsets: { ...(checkpoint.sealedOffsets || {}) },
-  };
-  const nextDoc = {
-    ...existing,
-    schemaVersion: TELEMETRY_SCHEMA_VERSION,
-    streams: { ...existing.streams, [streamKey]: mergedStream },
-    ...(lastSealedAt !== undefined ? { lastSealedAt } : {}),
-    ...(lastArchiveName !== undefined ? { lastArchiveName } : {}),
-  };
-  writeVersionedStateAtomic(p, nextDoc, {
-    supportedVersion: TELEMETRY_SCHEMA_VERSION,
-    label: 'archive-state',
-  });
-  return nextDoc;
+  const release = acquireExclusiveLock(join(stateDir, '.archive-state.lock'), { scope: 'archive-state' });
+  try {
+    const p = archiveStatePath(stateDir);
+    const existing = loadArchiveState(stateDir);
+    const prevStream = existing.streams[streamKey] && typeof existing.streams[streamKey] === 'object' && !Array.isArray(existing.streams[streamKey])
+      ? existing.streams[streamKey]
+      : {};
+    const mergedStream = {
+      ...prevStream,
+      ...checkpoint,
+      sealedOffsets: { ...(checkpoint.sealedOffsets || {}) },
+    };
+    const nextDoc = {
+      ...existing,
+      schemaVersion: TELEMETRY_SCHEMA_VERSION,
+      streams: { ...existing.streams, [streamKey]: mergedStream },
+      ...(lastSealedAt !== undefined ? { lastSealedAt } : {}),
+      ...(lastArchiveName !== undefined ? { lastArchiveName } : {}),
+    };
+    writeVersionedStateAtomic(p, nextDoc, {
+      supportedVersion: TELEMETRY_SCHEMA_VERSION,
+      label: 'archive-state',
+    });
+    return nextDoc;
+  } finally {
+    release();
+  }
 }
 
 export function writerStreamDir(syncRoot, machineId, writerId) {
@@ -269,6 +275,9 @@ export function sealTelemetryArchive({
 
   const releaseLock = acquireSealLock(streamDir, identity.writerId, nowMs);
   try {
+    // Enforce local age retention BEFORE reading counters and enumerating segments so idle seals never export expired files.
+    pruneLocalJournal(stateDir, { nowMs, ageOnly: true });
+
     const streamKey = archiveStreamKey(effectiveSyncRoot, safeMachine, identity.writerId);
     const archState = loadArchiveState(stateDir);
     const prevStream = archState.streams[streamKey] || { nextSeq: 1, sealedOffsets: {} };

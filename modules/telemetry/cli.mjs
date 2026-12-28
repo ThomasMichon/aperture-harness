@@ -249,9 +249,11 @@ export function runTelemetryCli(argv, { stdout = process.stdout, stderr = proces
       return 0;
     }
     if (source === 'all') {
-      const localRes = queryLocalTelemetry(filter, { stateDir });
+      // Query up to the scan cap before merging so deduplicated matchedCount is accurate prior to final pagination.
+      const unpagedFilter = { ...rawFilter, limit: 10_000 };
+      const localRes = queryLocalTelemetry(unpagedFilter, { stateDir });
       const archiveRes = syncRoot
-        ? queryArchiveTelemetry(filter, {
+        ? queryArchiveTelemetry(unpagedFilter, {
             syncRoot,
             machineId: typeof flags['machine-id'] === 'string' ? flags['machine-id'] : null,
             writerId: typeof flags['writer-id'] === 'string' ? flags['writer-id'] : null,

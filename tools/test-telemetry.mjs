@@ -127,11 +127,23 @@ describe('Phase 6.1 local-first telemetry & portable sync-root ZIP archives', ()
       kind: 'event', component: 'gantry', eventType: 'config.read', attrs: { reason: fakeBarePosix },
     }), /Rejected unsafe value/u);
 
-    for (const sepLabel of ['thread_id', 'session-id', 'container.id']) {
-      assert.throws(() => admitTelemetryRecord({
-        kind: 'metric', component: 'gateway', metricName: 'active_runs', value: 1, labels: { [sepLabel]: 'x' },
-      }), /not on the bounded low-cardinality metric label allowlist/u);
-    }
+    // Multi-scheme userinfo, percent-encoded URL secret keys, and dynamic values on allowed metric label keys are rejected.
+    const pgCred = ['postgres', 'ql://u:p@example.invalid/db'].join('');
+    assert.throws(() => admitTelemetryRecord({
+      kind: 'event', component: 'gateway', eventType: 'db.connect', attrs: { reason: pgCred },
+    }), /Rejected unsafe value/u);
+    const encParam = ['https://example.invalid/?access', '%5Ftoken=abc'].join('');
+    assert.throws(() => admitTelemetryRecord({
+      kind: 'event', component: 'gateway', eventType: 'auth.check', attrs: { reason: encParam },
+    }), /Rejected unsafe value/u);
+    assert.throws(() => admitTelemetryRecord({
+      kind: 'metric', component: 'gateway', metricName: 'active_runs', value: 1,
+      labels: { source: '550e8400-e29b-41d4-a716-446655440000' },
+    }), /outside its bounded domain/u);
+    assert.throws(() => admitTelemetryRecord({
+      kind: 'metric', component: 'gateway', metricName: 'active_runs', value: 1,
+      labels: { component: '550e8400-e29b-41d4-a716-446655440000' },
+    }), /low-cardinality slug/u);
   });
 
   test('cross-release state contract: N-1 read, N+1 unknown-field preservation, and breaking v2 gap', () => {
@@ -176,9 +188,10 @@ describe('Phase 6.1 local-first telemetry & portable sync-root ZIP archives', ()
     assert.equal(parsedBreaking.ok, false);
     assert.equal(parsedBreaking.reason, 'unsupported-schema-version');
 
-    // Stored records missing persisted recordId or ts must fail as gaps rather than synthesizing fresh IDs/timestamps.
+    // Stored records missing persisted recordId/ts or carrying malformed non-object attrs must fail as gaps.
     assert.equal(parseStoredTelemetryRecord(JSON.stringify({ schemaVersion: 1, kind: 'event', ts: '2026-12-28T00:00:00.000Z', component: 'x', eventType: 'y' })).reason, 'missing-record-id');
     assert.equal(parseStoredTelemetryRecord(JSON.stringify({ schemaVersion: 1, recordId: 'r-no-ts', kind: 'event', component: 'x', eventType: 'y' })).reason, 'missing-or-invalid-timestamp');
+    assert.equal(parseStoredTelemetryRecord(JSON.stringify({ schemaVersion: 1, recordId: 'r-bad-attrs', kind: 'event', ts: '2026-12-28T00:00:00.000Z', component: 'x', eventType: 'y', attrs: 'not-an-object' })).reason, 'invalid-attrs-shape');
 
     // Config RMW preserves N+1 unknown fields and refuses breaking v2.
     const stateDir = makeTmp('tel-cfg-');
