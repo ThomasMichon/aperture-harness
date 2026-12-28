@@ -17,24 +17,40 @@ function makeVaultRefusal(code, error, extra = {}) {
   return { ok: false, code, error, ...extra };
 }
 
+function defaultLocalVaultRuntimeDir() {
+  if (process.platform === 'win32') {
+    return join(process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local'), 'aperture-harness', 'runtime');
+  }
+  return join(homedir(), '.local', 'share', 'aperture-harness', 'runtime');
+}
+
 function resolveLocalVaultPipePath({ pipePath = null, runtimeDir = null, scopeKey = 'default' } = {}) {
   if (typeof pipePath === 'string' && pipePath.trim()) return pipePath.trim();
   const safeScope = String(scopeKey || 'default').trim() || 'default';
-  const rt = runtimeDir
-    || (process.platform === 'win32'
-      ? join(process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local'), 'aperture-harness', 'runtime', 'vault-relay')
-      : join(process.env.XDG_RUNTIME_DIR || join(tmpdir(), `aperture-vault-${process.getuid?.() ?? 'u'}`), 'vault-relay'));
+  const rt = runtimeDir || defaultLocalVaultRuntimeDir();
   const ptr = join(rt, safeScope === 'default' ? 'active-vault.json' : `active-vault-${safeScope}.json`);
   if (existsSync(ptr)) {
     try {
       const info = readVersionedState(ptr, { label: ptr });
+      if (process.platform !== 'win32'
+        && typeof info?.socketName === 'string'
+        && /^[a-z0-9][a-z0-9._-]{0,127}$/iu.test(info.socketName.trim())) {
+        return join(rt, info.socketName.trim());
+      }
       if (typeof info?.pipePath === 'string' && info.pipePath.trim()) return info.pipePath.trim();
     } catch {}
   }
-  const hash = createHash('sha256').update(`vault:${safeScope}`).digest('hex').slice(0, 16);
-  return process.platform === 'win32'
-    ? `\\\\.\\pipe\\aperture-vault-${hash}`
-    : join(rt, `aperture-vault-${hash}.sock`);
+  if (process.platform === 'win32') {
+    const userKey = String(process.env.USERNAME || process.env.USER || homedir()).toLowerCase();
+    const hash = createHash('sha256')
+      .update(JSON.stringify([userKey, rt.toLowerCase(), safeScope]))
+      .digest('hex')
+      .slice(0, 16);
+    return `\\\\.\\pipe\\aperture-vault-${hash}`;
+  }
+  const hash = createHash('sha256').update(safeScope).digest('hex').slice(0, 16);
+  const baseDir = rt || process.env.XDG_RUNTIME_DIR || join(tmpdir(), `aperture-vault-${process.getuid?.() ?? 'u'}`);
+  return join(baseDir, `aperture-vault-${hash}.sock`);
 }
 
 function sendLocalVaultIpc(req, opts = {}) {
@@ -142,15 +158,26 @@ export function loadGatewayConnectorEntries({
   let mainDoc = null;
   const watchPaths = [];
   const watchDirs = [];
+  const errors = [];
+
+  // Always watch cfgPath even if currently absent so creating it triggers live reload.
+  if (absCfgPath) watchPaths.push(absCfgPath);
 
   if (absCfgPath && existsSync(absCfgPath)) {
-    watchPaths.push(absCfgPath);
-    mainDoc = readVersionedState(absCfgPath, { label: absCfgPath });
-    if (!mainDoc || typeof mainDoc !== 'object' || Array.isArray(mainDoc)) {
-      throw new Error('gateway-connector.json must be an object');
+    try {
+      const parsed = readVersionedState(absCfgPath, { label: absCfgPath });
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        errors.push({ sourcePath: absCfgPath, error: 'gateway-connector.json must be an object' });
+      } else {
+        mainDoc = parsed;
+      }
+    } catch (err) {
+      errors.push({ sourcePath: absCfgPath, error: err.message });
     }
   }
 
+  // Always retain the prospective drop-in directory (explicit or sibling `gateway-connectors.d/`)
+  // so creating the directory later and adding `<ns>.json` triggers live discovery.
   let resolvedDropInDir = null;
   if (typeof connectorsDir === 'string' && connectorsDir.trim()) {
     resolvedDropInDir = resolve(connectorsDir.trim());
@@ -159,8 +186,7 @@ export function loadGatewayConnectorEntries({
       ? resolve(dirname(absCfgPath), mainDoc.connectorsDir.trim())
       : resolve(mainDoc.connectorsDir.trim());
   } else if (absCfgPath) {
-    const sibling = join(dirname(absCfgPath), 'gateway-connectors.d');
-    if (existsSync(sibling)) resolvedDropInDir = sibling;
+    resolvedDropInDir = join(dirname(absCfgPath), 'gateway-connectors.d');
   }
 
   const dropInFiles = [];
@@ -201,20 +227,26 @@ export function loadGatewayConnectorEntries({
 
   for (const filePath of dropInFiles) {
     watchPaths.push(filePath);
-    const doc = readVersionedState(filePath, { label: filePath });
-    if (!doc || typeof doc !== 'object' || Array.isArray(doc)) {
-      throw new Error(`Connector drop-in ${filePath} must be a JSON object`);
+    try {
+      const doc = readVersionedState(filePath, { label: filePath });
+      if (!doc || typeof doc !== 'object' || Array.isArray(doc)) {
+        errors.push({ sourcePath: filePath, error: `Connector drop-in ${filePath} must be a JSON object` });
+        continue;
+      }
+      if (doc.enabled === false) continue;
+      const stem = basename(filePath, extname(filePath)).toLowerCase();
+      rawEntries.push({ raw: doc, sourcePath: filePath, forcedNamespace: doc.namespace || stem });
+    } catch (err) {
+      errors.push({ sourcePath: filePath, error: err.message });
     }
-    if (doc.enabled === false) continue;
-    const stem = basename(filePath, extname(filePath)).toLowerCase();
-    rawEntries.push({ raw: doc, sourcePath: filePath, forcedNamespace: doc.namespace || stem });
   }
 
   if (rawEntries.length === 0) {
+    const errSuffix = errors.length ? `: ${errors.map(e => `${e.sourcePath}: ${e.error}`).join('; ')}` : '';
     throw new Error(
       absCfgPath
-        ? `No active Gateway connector configuration found in ${absCfgPath}${resolvedDropInDir ? ` or ${resolvedDropInDir}` : ''}`
-        : 'No Gateway connector configuration found',
+        ? `No active Gateway connector configuration found in ${absCfgPath}${resolvedDropInDir ? ` or ${resolvedDropInDir}` : ''}${errSuffix}`
+        : `No Gateway connector configuration found${errSuffix}`,
     );
   }
 
@@ -223,11 +255,17 @@ export function loadGatewayConnectorEntries({
   const seenNamespaces = new Map();
 
   for (const item of rawEntries) {
-    const normalized = validateSingleConnectorEntry(item.raw, {
-      sourcePath: item.sourcePath,
-      forcedNamespace: item.forcedNamespace,
-      requireNamespace,
-    });
+    let normalized;
+    try {
+      normalized = validateSingleConnectorEntry(item.raw, {
+        sourcePath: item.sourcePath,
+        forcedNamespace: item.forcedNamespace,
+        requireNamespace,
+      });
+    } catch (err) {
+      errors.push({ sourcePath: item.sourcePath, error: err.message });
+      continue;
+    }
     const key = normalized.namespace || '__default__';
     if (seenNamespaces.has(key)) {
       throw new Error(
@@ -239,8 +277,13 @@ export function loadGatewayConnectorEntries({
     for (const wf of normalized.watchFiles) watchPaths.push(wf);
   }
 
+  if (entries.length === 0) {
+    throw new Error(`All Gateway connector entries failed validation: ${errors.map(e => `${e.sourcePath}: ${e.error}`).join('; ')}`);
+  }
+
   return {
     entries,
+    errors,
     multiNamespace: entries.length > 1 || isMainMulti || dropInFiles.length > 0,
     connectorsDir: resolvedDropInDir,
     watchPaths: [...new Set(watchPaths.map(p => resolve(p)))],
@@ -274,7 +317,7 @@ export function resolveConnectorEntryAuthSpec(entry) {
   return authSpec;
 }
 
-const NON_FALLBACK_AUTH_RE = /(?:unauthorized|forbidden|grant|admin|denied|signature|expired|replay|nonce|auth)/iu;
+const NON_FALLBACK_AUTH_RE = /(?:unauthorized|forbidden|grant|admin|denied|signature|expired|replay|nonce|auth|jwt)/iu;
 
 export function isGatewayUnreachableError(err) {
   const msg = String(err?.message || err || '');
@@ -283,7 +326,7 @@ export function isGatewayUnreachableError(err) {
   if (['ENOENT', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'EPIPE', 'EHOSTUNREACH', 'ENETUNREACH'].includes(code)) {
     return true;
   }
-  return /(?:offline|not-connected|no-provider|unreachable|timeout|closed before|ENOENT|ECONNREFUSED)/iu.test(msg);
+  return /(?:offline|not-connected|no-provider|provider-not-found|no live provider|unreachable|timeout|timed out|closed before|ENOENT|ECONNREFUSED)/iu.test(msg);
 }
 
 export function openDirectTcpSocket({ host, port = 22, connectTimeoutMs = 10_000 }) {

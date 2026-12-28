@@ -515,7 +515,17 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
       const workEntry = loaded.entries.find(e => e.namespace === 'work');
       assert.equal(resolveConnectorEntryAuthSpec(workEntry).token, 'tok-work-2');
 
-      // 3. Duplicate namespace across main file and drop-in fails closed!
+      // 3. Malformed independent drop-in is quarantined without killing valid namespaces,
+      //    while prospective cfgPath and drop-in dir remain watched!
+      writeFileSync(join(dropInDir, 'broken.json'), '{not valid json');
+      const isolated = loadGatewayConnectorEntries({ cfgPath: multiPath });
+      assert.deepEqual(isolated.entries.map(e => e.namespace).sort(), ['home', 'work']);
+      assert.equal(isolated.errors.length, 1);
+      assert.ok(isolated.watchPaths.includes(multiPath));
+      assert.ok(isolated.watchDirs.includes(dropInDir));
+      rmSync(join(dropInDir, 'broken.json'));
+
+      // 4. Duplicate namespace across main file and drop-in still fails closed!
       writeFileSync(join(dropInDir, 'work.json'), JSON.stringify({
         schemaVersion: 1,
         machineId: 'ws-a',
@@ -528,7 +538,10 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
   });
 
   test('3-tier SSH fallback: Gateway first, direct-LAN fallback on unreachable for user role only', async () => {
-    const lanSrv = createTcpServer(sock => { sock.write('SSH-2.0-DIRECT-LAN\r\n'); });
+    const lanSrv = createTcpServer(sock => {
+      sock.on('error', () => {});
+      sock.write('SSH-2.0-DIRECT-LAN\r\n');
+    });
     await new Promise(r => lanSrv.listen(0, '127.0.0.1', r));
     const lanPort = lanSrv.address().port;
 
@@ -561,15 +574,39 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
       assert.equal(banner, 'SSH-2.0-DIRECT-LAN\r\n');
       fb.socket.destroy();
 
-      // Explicit auth refusal must NEVER silently fall back to direct LAN.
+      // Real Gateway errors (`timed out` / `provider-not-found`) also trigger user fallback,
+      // while Hub auth rejection preserved through offline connector IPC MUST NOT fall back!
+      const fbProviderMissing = await openSshTransportWithFallback({
+        pipePath: 'unused',
+        machineId: 'node-1',
+        role: 'user',
+        fallbackHost: '127.0.0.1',
+        fallbackPort: lanPort,
+        openGatewayStreamFn: async () => { throw new Error('provider-not-found: No live provider for ssh'); },
+      });
+      assert.equal(fbProviderMissing.via, 'direct-lan-fallback');
+      fbProviderMissing.socket.destroy();
+
+      const fbTimedOut = await openSshTransportWithFallback({
+        pipePath: 'unused',
+        machineId: 'node-1',
+        role: 'user',
+        fallbackHost: '127.0.0.1',
+        fallbackPort: lanPort,
+        openGatewayStreamFn: async () => { throw new Error('Gateway open stream timed out for ssh'); },
+      });
+      assert.equal(fbTimedOut.via, 'direct-lan-fallback');
+      fbTimedOut.socket.destroy();
+
+      // Explicit auth refusal (including Hub auth rejected preserved on offline connector) must NEVER fall back.
       await assert.rejects(() => openSshTransportWithFallback({
         pipePath: 'unused',
         machineId: 'node-1',
         role: 'user',
         fallbackHost: '127.0.0.1',
         fallbackPort: lanPort,
-        openGatewayStreamFn: async () => { throw new Error('unauthorized-principal: denied'); },
-      }), /unauthorized-principal/u);
+        openGatewayStreamFn: async () => { throw new Error('Gateway connector offline (Gateway auth rejected (auth-invalid): invalid token)'); },
+      }), /auth rejected/u);
 
       // role=admin must refuse --fallback-host outright.
       await assert.rejects(() => openSshTransportWithFallback({
@@ -589,7 +626,7 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
     const localKeys = generateKeyPairSync('ed25519');
     const oidcKeys = generateKeyPairSync('ed25519');
     const oidcJwk = { ...oidcKeys.publicKey.export({ format: 'jwk' }), kid: 'authelia-k1', alg: 'EdDSA', use: 'sig' };
-    let idpUp = true;
+    let idpMode = 'ok';
 
     const autheliaVerifier = createAutheliaVerifier({
       issuer: 'https://auth.example.org',
@@ -598,7 +635,8 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
       jwksCacheTtlMs: 20,
       jwksStaleGraceMs: 60_000,
       fetchImpl: async () => {
-        if (!idpUp) throw new Error('connect ECONNREFUSED');
+        if (idpMode === 'down') throw new Error('connect ECONNREFUSED');
+        if (idpMode === 'empty-keys') return { ok: true, status: 200, text: async () => JSON.stringify({ keys: [] }) };
         return { ok: true, status: 200, text: async () => JSON.stringify({ keys: [oidcJwk] }) };
       },
     });
@@ -626,11 +664,16 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
     // Warm JWKS cache while IdP is up.
     assert.equal((await multi({ auth: { scheme: 'jwt', token: oidcJwt } })).ok, true);
     // IdP goes down & cache TTL expires -> stale-grace keeps verifying valid Authelia JWTs, AND local JWT still passes!
-    idpUp = false;
+    idpMode = 'down';
     await sleep(35);
     const staleAuthelia = await multi({ auth: { scheme: 'jwt', token: oidcJwt } });
     assert.equal(staleAuthelia.ok, true);
     assert.equal(staleAuthelia.verifierIndex, 1);
+
+    // HTTP 200 JWKS response removing signing keys (`{"keys":[]}`) MUST fail closed and evict cache!
+    idpMode = 'empty-keys';
+    const revokedAuthelia = await autheliaVerifier({ auth: { scheme: 'jwt', token: oidcJwt } });
+    assert.equal(revokedAuthelia.ok, false);
 
     const localOk = await multi({ auth: { scheme: 'jwt', token: localJwt } });
     assert.equal(localOk.ok, true);

@@ -62,7 +62,12 @@ export function createGatewayConnector({
   const activeStreams = new Map(); // streamId -> stream handle
 
   function sendFrame(buf) {
-    if (!carrier || !connected) throw new Error('Gateway connector is offline');
+    if (!carrier || !connected) {
+      if (lastError && /(?:auth|unauthorized|forbidden|jwt|expired|denied)/iu.test(lastError)) {
+        throw new Error(`Gateway connector offline (${lastError})`);
+      }
+      throw new Error('Gateway connector is offline');
+    }
     carrier.send(buf);
   }
 

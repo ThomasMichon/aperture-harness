@@ -348,17 +348,14 @@ export function createAutheliaVerifier({
     if (inFlight) return inFlight;
     if (forceRefresh) lastForcedRefreshMs = now;
     inFlight = (async () => {
+      let url;
+      let cacheable;
+      let doc;
       try {
-        const { url, cacheable } = await resolveJwksUrl();
-        const doc = await fetchJson(url);
-        const entries = parseJwksDocument(doc);
-        if (cacheable) discoveredJwksUri = url;
-        cachedKeys = entries;
-        cachedAtMs = Date.now();
-        cacheExpiresAt = cachedAtMs + jwksCacheTtlMs;
-        return entries;
+        ({ url, cacheable } = await resolveJwksUrl());
+        doc = await fetchJson(url);
       } catch (err) {
-        // Resilient stale-key fallback when the IdP JWKS endpoint is temporarily unreachable
+        // Resilient stale-key fallback ONLY on transient transport/server fetch errors
         // (e.g. IdP host rebooting): keep verifying signatures against previously verified keys
         // within `jwksStaleGraceMs` while continuing to enforce JWT exp/nbf/iss/aud/groups strictly.
         if (!forceRefresh && cachedKeys && jwksStaleGraceMs > 0 && (Date.now() - cachedAtMs) <= jwksStaleGraceMs) {
@@ -366,6 +363,22 @@ export function createAutheliaVerifier({
         }
         throw err;
       }
+      // A successfully fetched HTTP 200 response that removes or invalidates signing keys
+      // (e.g. `{"keys":[]}`) MUST fail closed and evict cached keys immediately.
+      let entries;
+      try {
+        entries = parseJwksDocument(doc);
+      } catch (err) {
+        cachedKeys = null;
+        cachedAtMs = 0;
+        cacheExpiresAt = 0;
+        throw err;
+      }
+      if (cacheable) discoveredJwksUri = url;
+      cachedKeys = entries;
+      cachedAtMs = Date.now();
+      cacheExpiresAt = cachedAtMs + jwksCacheTtlMs;
+      return entries;
     })();
     try {
       return await inFlight;
