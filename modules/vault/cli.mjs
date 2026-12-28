@@ -4,7 +4,8 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readVersionedState } from '../state-contract.mjs';
 import {
-  activeVaultPointerPath, authorizeTarget, evictVaultCache, getVaultStatus, listVaultProviders, requestVaultToken,
+  activeVaultPointerPath, authorizeTarget, evictVaultCache, getVaultStatus,
+  isGatewayTransportRequested, listVaultProviders, requestVaultToken,
 } from './client.mjs';
 import { createVaultMcpProxy } from './mcp-proxy.mjs';
 import {
@@ -274,7 +275,7 @@ export async function main(argv) {
       console.log(JSON.stringify(res, null, 2));
       return;
     }
-    if (clientTransportOpts.gatewayPipePath || clientTransportOpts.gatewayNamespace) {
+    if (isGatewayTransportRequested(clientTransportOpts)) {
       console.error(JSON.stringify(res, null, 2));
       process.exitCode = 1;
       return;

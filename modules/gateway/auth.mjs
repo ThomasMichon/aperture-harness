@@ -283,7 +283,9 @@ export function createAutheliaVerifier({
           total += chunk.byteLength;
           if (total > MAX_JWKS_BYTES) {
             try { await reader.cancel(); } catch {}
-            throw new Error(`JWKS response exceeded maximum size (${MAX_JWKS_BYTES} bytes)`);
+            const sizeErr = new Error(`JWKS response exceeded maximum size (${MAX_JWKS_BYTES} bytes)`);
+            sizeErr.nonTransient = true;
+            throw sizeErr;
           }
           chunks.push(chunk);
         }
@@ -294,7 +296,9 @@ export function createAutheliaVerifier({
     }
     const text = await res.text();
     if (Buffer.byteLength(text, 'utf8') > MAX_JWKS_BYTES) {
-      throw new Error(`JWKS response exceeded maximum size (${MAX_JWKS_BYTES} bytes)`);
+      const sizeErr = new Error(`JWKS response exceeded maximum size (${MAX_JWKS_BYTES} bytes)`);
+      sizeErr.nonTransient = true;
+      throw sizeErr;
     }
     return text;
   }
@@ -359,7 +363,7 @@ export function createAutheliaVerifier({
         // (network errors, timeouts, 429, or 5xx — NEVER permanent HTTP 4xx or malformed HTTP 200 JSON).
         const isPermanentHttp = Number.isInteger(err?.httpStatus) && err.httpStatus >= 400 && err.httpStatus < 500 && err.httpStatus !== 429;
         const isParseError = err instanceof SyntaxError;
-        if (isPermanentHttp || isParseError) {
+        if (err?.nonTransient || isPermanentHttp || isParseError) {
           cachedKeys = null;
           cachedAtMs = 0;
           cacheExpiresAt = 0;

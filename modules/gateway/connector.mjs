@@ -309,12 +309,18 @@ export function createGatewayConnector({
       }
     } catch (err) {
       lastError = err.message;
+      lastAuthError = err.message;
       throw err;
     }
+    if (closed) return;
 
     const c = openCarrier
       ? await openCarrier()
       : await openOrderedWebSocketCarrier(endpoints);
+    if (closed) {
+      try { c.close(); } catch {}
+      return;
+    }
     carrier = c;
     activeEndpoint = c.url;
 

@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs';
+import { existsSync, readdirSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
@@ -220,18 +220,44 @@ export async function requestVaultOverGatewayPipe(req, {
       }
     }
     const rt = gatewayRuntimeDir || process.env.SWITCHFRAME_RUNTIME_DIR || defaultVaultRuntimeDir();
+    const resolvePtrPipe = info => {
+      if (process.platform !== 'win32'
+        && rt
+        && typeof info?.socketName === 'string'
+        && /^[a-z0-9][a-z0-9._-]{0,127}$/iu.test(info.socketName.trim())) {
+        return join(rt, info.socketName.trim());
+      }
+      if (typeof info?.pipePath === 'string' && info.pipePath.trim()) return info.pipePath.trim();
+      return null;
+    };
     const ptrPath = rt ? join(rt, ns ? `active-connector-${ns}.json` : 'active-connector.json') : null;
-    if (ptrPath && existsSync(ptrPath)) {
+    if (rt && existsSync(rt)) {
+      const genRe = ns
+        ? new RegExp(`^active-connector-${ns.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}-g([0-9]+)\\.json$`, 'iu')
+        : /^active-connector-g([0-9]+)\.json$/iu;
+      let bestGen = -1;
+      try {
+        for (const file of readdirSync(rt)) {
+          const m = genRe.exec(file);
+          if (!m) continue;
+          try {
+            const info = readVersionedState(join(rt, file), { label: file });
+            if (ns && info?.namespace !== ns) continue;
+            const pipe = resolvePtrPipe(info);
+            const gen = Number(info?.generation ?? m[1]);
+            if (pipe && Number.isSafeInteger(gen) && gen > bestGen) {
+              bestGen = gen;
+              targetPipe = pipe;
+            }
+          } catch {}
+        }
+      } catch {}
+    }
+    if (!targetPipe && ptrPath && existsSync(ptrPath)) {
       try {
         const info = readVersionedState(ptrPath, { label: ptrPath });
         if (!ns || info?.namespace === ns) {
-          if (process.platform !== 'win32'
-            && typeof info?.socketName === 'string'
-            && /^[a-z0-9][a-z0-9._-]{0,127}$/iu.test(info.socketName.trim())) {
-            targetPipe = join(rt, info.socketName.trim());
-          } else if (typeof info?.pipePath === 'string' && info.pipePath.trim()) {
-            targetPipe = info.pipePath.trim();
-          }
+          targetPipe = resolvePtrPipe(info);
         }
       } catch { /* Handled below as missing discovery pointer. */ }
     }
@@ -318,8 +344,19 @@ export async function requestVaultOverGatewayPipe(req, {
   });
 }
 
+export function isGatewayTransportRequested(opts = {}) {
+  return Boolean(
+    opts?.gatewayPipePath
+    || opts?.gatewayNamespace
+    || opts?.gatewayMachine
+    || opts?.gatewayRuntimeDir
+    || opts?.gatewayRole
+    || opts?.gatewayService,
+  );
+}
+
 function dispatchVaultRequest(req, opts = {}) {
-  if (opts?.gatewayPipePath || opts?.gatewayNamespace) {
+  if (isGatewayTransportRequested(opts)) {
     return requestVaultOverGatewayPipe(req, opts);
   }
   return requestVaultRelay(req, opts);
