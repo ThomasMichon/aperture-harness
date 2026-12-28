@@ -15,7 +15,7 @@ import {
   discoverSwitchframeSuiteOverlays, loadExternalDriverConfig, reconcileFleet,
 } from './fleet.mjs';
 import {
-  enqueueMaintenanceTask, planMachineMaintenance, readFleetMaintenanceStatus,
+  enqueueMaintenanceTask, evaluateFleetPromotionGate, planMachineMaintenance, readFleetMaintenanceStatus,
   reconcileFleetIntentQueues, reconcileFleetSshConfigs, resolveFleetIntent,
   resolveLocalMachineId, resolveSyncRoot, runElevatedBatchWorkerFromFile, runMachineMaintenance,
 } from './maintenance.mjs';
@@ -222,6 +222,16 @@ export async function main(argv) {
         machineId: flags.all ? null : machineId,
       });
       console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+
+    if (sub === 'promotion-check') {
+      const res = evaluateFleetPromotionGate({
+        syncRoot,
+        candidateCommit: typeof flags.candidate === 'string' ? flags.candidate : null,
+      });
+      console.log(JSON.stringify(res, null, 2));
+      if (!res.ok) process.exitCode = 1;
       return;
     }
 

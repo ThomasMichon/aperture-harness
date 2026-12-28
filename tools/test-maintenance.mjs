@@ -17,7 +17,7 @@ import {
 import {
   buildSwitchframeGateDrainArgs, buildSwitchframeGateReleaseArgs, createBuiltinMaintenanceHandlers,
   deriveFleetMaintenanceTasks, discoverPendingSwitchframeGates, enqueueMaintenanceTask,
-  executeMaintenanceBatchPayload, expandLeadingTilde, isMachineAdminReadyFromReceipts,
+  evaluateFleetPromotionGate, executeMaintenanceBatchPayload, expandLeadingTilde, isMachineAdminReadyFromReceipts,
   normalizeFleetIntent, parseSwitchframeGateExport, parseSwitchframeGateList,
   planMachineMaintenance, readFleetMaintenanceStatus, reconcileFleetIntentQueues,
   reconcileFleetSshConfigs, reconcileManagedAuthorizedKeys, reconcileSshdConfigLoopback,
@@ -1649,6 +1649,36 @@ describe('gantry maintain: sync-backed queues, single-UAC batching, and state co
     assert.equal(relRes[0].status, 'released');
     assert.equal(seenCalls[1].bin, join(customSfRoot, 'bin', 'switchframe'));
     assert.deepEqual(seenCalls[1].args.slice(-2), ['--root', customSfRoot]);
+
+    // Fleet squawk roll-up and promotion-check block candidate promotion when any device reports a blocking squawk!
+    const sqSync = join(workDir, 'sync-squawk-gate');
+    writeMachineStatus(sqSync, 'box-ok', {
+      machineId: 'box-ok',
+      observedAt: recentIso,
+      updateHealth: { schemaVersion: 1, overall: 'healthy', managerTrack: 'current', squawk: { squawking: false, severity: 'none', reasons: [] } },
+    });
+    assert.equal(evaluateFleetPromotionGate({ syncRoot: sqSync, candidateCommit: 'abc1234567890', nowMs }).ok, true);
+
+    writeMachineStatus(sqSync, 'box-bad', {
+      machineId: 'box-bad',
+      observedAt: recentIso,
+      updateHealth: {
+        schemaVersion: 1,
+        overall: 'failing',
+        managerTrack: 'current',
+        squawk: {
+          squawking: true,
+          severity: 'block',
+          reasons: [{ severity: 'block', code: 'explicit-squawk', component: 'suite:aperture-harness', commit: 'abc1234567890', detail: 'Gateway crash on current' }],
+        },
+      },
+    });
+    const blockedGate = evaluateFleetPromotionGate({ syncRoot: sqSync, candidateCommit: 'abc1234567890', nowMs });
+    assert.equal(blockedGate.ok, false);
+    assert.equal(blockedGate.blockingCount, 1);
+    assert.equal(blockedGate.blocking[0].machineId, 'box-bad');
+    // A different unaffected candidate commit is not blocked by a commit-scoped squawk.
+    assert.equal(evaluateFleetPromotionGate({ syncRoot: sqSync, candidateCommit: 'def9999999999', nowMs }).ok, true);
   });
 
   test('[os-boundary] gantry setup approved cold path executes helper end-to-end and converges config, connector, receipt, and maintenance identity', async () => {

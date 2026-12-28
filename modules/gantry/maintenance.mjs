@@ -2919,6 +2919,9 @@ export function readFleetMaintenanceStatus({ syncRoot, machineId = null, nowMs =
   const degradedMachines = [];
   const failingMachines = [];
   const staleMachines = [];
+  const squawkingMachines = [];
+  const blockingSquawkMachines = [];
+  const activeSquawks = [];
   const trackCounts = {};
   let reportingMachines = 0;
 
@@ -2950,6 +2953,13 @@ export function readFleetMaintenanceStatus({ syncRoot, machineId = null, nowMs =
       if (effectiveStale) staleMachines.push(m);
       const track = typeof uh.managerTrack === 'string' && uh.managerTrack ? uh.managerTrack : 'unknown';
       trackCounts[track] = (trackCounts[track] || 0) + 1;
+      if (uh.squawk?.squawking && Array.isArray(uh.squawk.reasons) && uh.squawk.reasons.length > 0) {
+        squawkingMachines.push(m);
+        if (uh.squawk.severity === 'block') blockingSquawkMachines.push(m);
+        for (const r of uh.squawk.reasons) {
+          activeSquawks.push({ machineId: m, ...r });
+        }
+      }
     }
     machines[m] = {
       status: st,
@@ -2971,7 +2981,42 @@ export function readFleetMaintenanceStatus({ syncRoot, machineId = null, nowMs =
       staleMachines,
       trackCounts,
     },
+    squawkSummary: {
+      squawkingMachines,
+      blockingMachines: blockingSquawkMachines,
+      activeCount: activeSquawks.length,
+      activeSquawks,
+    },
     machines,
+  };
+}
+
+export function evaluateFleetPromotionGate({ syncRoot, candidateCommit = null, nowMs = Date.now() } = {}) {
+  const fleet = readFleetMaintenanceStatus({ syncRoot, nowMs });
+  const blocking = [];
+  const warnings = [];
+  const candLower = typeof candidateCommit === 'string' && candidateCommit.trim() ? candidateCommit.trim().toLowerCase() : null;
+  for (const sq of fleet.squawkSummary?.activeSquawks || []) {
+    const sqCommit = typeof sq.commit === 'string' ? sq.commit.toLowerCase() : null;
+    const sqBlocked = typeof sq.blockedVersion === 'string' ? sq.blockedVersion.toLowerCase() : null;
+    const matchesCandidate = !candLower
+      || !sqCommit
+      || candLower.startsWith(sqCommit)
+      || sqCommit.startsWith(candLower)
+      || (sqBlocked && sqBlocked.includes(candLower.slice(0, 12)));
+    if (!matchesCandidate) continue;
+    if (sq.severity === 'block') blocking.push(sq);
+    else warnings.push(sq);
+  }
+  return {
+    schemaVersion: MAINTENANCE_SCHEMA_VERSION,
+    ok: blocking.length === 0,
+    candidateCommit: candLower,
+    blockingCount: blocking.length,
+    warningCount: warnings.length,
+    blocking,
+    warnings,
+    updateHealthSummary: fleet.updateHealthSummary || null,
   };
 }
 
@@ -3038,6 +3083,18 @@ export function summarizeSwitchframeStatusForHealth(parsedStatus, { nowMs = Date
     else overall = 'healthy';
   }
 
+  const squawk = h?.squawk && typeof h.squawk === 'object'
+    ? {
+        squawking: Boolean(h.squawk.squawking),
+        severity: typeof h.squawk.severity === 'string' ? h.squawk.severity : 'none',
+        reasons: Array.isArray(h.squawk.reasons) ? h.squawk.reasons.slice(0, 32) : [],
+      }
+    : {
+        squawking: overall === 'failing',
+        severity: overall === 'failing' ? 'block' : 'none',
+        reasons: overall === 'failing' ? [{ severity: 'block', code: 'overall-failing', component: 'switchframe', detail: 'Switchframe overall health is failing' }] : [],
+      };
+
   return {
     schemaVersion: 1,
     overall,
@@ -3049,6 +3106,7 @@ export function summarizeSwitchframeStatusForHealth(parsedStatus, { nowMs = Date
     reconcileAgeMinutes: ageMinutes,
     staleAfterMinutes,
     lastSuccessAt,
+    squawk,
     suites,
   };
 }

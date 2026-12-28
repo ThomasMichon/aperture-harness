@@ -2,8 +2,8 @@ name: Promote Stable (current -> stable)
 
 on:
   schedule:
-    # Weekly stable cut: Fridays at 18:00 UTC.
-    - cron: '0 18 * * 5'
+    # Daily stable promotion check at 18:00 UTC (enforces max 1 promotion per 24h).
+    - cron: '0 18 * * *'
   workflow_dispatch:
     inputs:
       source_ref:
@@ -11,18 +11,23 @@ on:
         required: false
         default: 'current'
         type: string
-      min_soak_hours:
-        description: "Minimum observed soak hours on current (default 24; 0 requires hotfix_reason)"
+      min_interval_hours:
+        description: "Minimum hours between stable promotions (max promotion rate; default 24 = at most once/day; 0 requires hotfix_reason)"
         required: false
         default: '24'
         type: string
+      min_soak_hours:
+        description: "Minimum age in hours since promotion to current (default 1; never starved by newer current pushes; 0 requires hotfix_reason)"
+        required: false
+        default: '1'
+        type: string
       hotfix_reason:
-        description: "Required justification when min_soak_hours is 0 (urgent hotfix cut)"
+        description: "Required justification when min_interval_hours=0 or min_soak_hours=0 (urgent hotfix cut)"
         required: false
         default: ''
         type: string
       dry_run:
-        description: "Validate candidate selection and N-1 -> N -> N+1 -> rollback to N compatibility without pushing stable"
+        description: "Validate candidate selection, fleet squawk gate, and container-isolated N-1 -> N -> N+1 -> N gauntlet without pushing stable"
         required: false
         default: false
         type: boolean
@@ -33,6 +38,7 @@ concurrency:
 
 permissions:
   contents: write
+  issues: read
 
 jobs:
   promote-stable:
@@ -55,10 +61,12 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Reflect soaked current release onto stable after N-1 -> N -> N+1 -> N gate (zero rebuild)
+      - name: Reflect soaked current release onto stable after rate-limit, fleet squawk, and real-world gauntlet (zero rebuild)
         env:
+          GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
           INPUT_SOURCE_REF: ${{ inputs.source_ref }}
+          INPUT_MIN_INTERVAL_HOURS: ${{ inputs.min_interval_hours }}
           INPUT_MIN_SOAK_HOURS: ${{ inputs.min_soak_hours }}
           INPUT_HOTFIX_REASON: ${{ inputs.hotfix_reason }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
@@ -66,21 +74,28 @@ jobs:
           set -euo pipefail
 
           SOURCE_REF="${INPUT_SOURCE_REF:-current}"
-          MIN_SOAK_HOURS="${INPUT_MIN_SOAK_HOURS:-24}"
+          MIN_INTERVAL_HOURS="${INPUT_MIN_INTERVAL_HOURS:-24}"
+          MIN_SOAK_HOURS="${INPUT_MIN_SOAK_HOURS:-1}"
           DRY_RUN="${INPUT_DRY_RUN:-false}"
           if [ "$EVENT_NAME" = "schedule" ]; then
             SOURCE_REF="current"
-            MIN_SOAK_HOURS="24"
+            MIN_INTERVAL_HOURS="24"
+            MIN_SOAK_HOURS="1"
             DRY_RUN="false"
           fi
 
+          if ! [[ "$MIN_INTERVAL_HOURS" =~ ^[0-9]{1,6}$ ]]; then
+            echo "::error::min_interval_hours must be an integer between 0 and 999999 (got '$MIN_INTERVAL_HOURS')."
+            exit 1
+          fi
           if ! [[ "$MIN_SOAK_HOURS" =~ ^[0-9]{1,6}$ ]]; then
             echo "::error::min_soak_hours must be an integer between 0 and 999999 (got '$MIN_SOAK_HOURS')."
             exit 1
           fi
+          MIN_INTERVAL_HOURS=$((10#$MIN_INTERVAL_HOURS))
           MIN_SOAK_HOURS=$((10#$MIN_SOAK_HOURS))
-          if [ "$MIN_SOAK_HOURS" -eq 0 ] && [ -z "${INPUT_HOTFIX_REASON// /}" ]; then
-            echo "::error::min_soak_hours=0 requires a non-empty hotfix_reason."
+          if { [ "$MIN_INTERVAL_HOURS" -eq 0 ] || [ "$MIN_SOAK_HOURS" -eq 0 ]; } && [ -z "${INPUT_HOTFIX_REASON// /}" ]; then
+            echo "::error::min_interval_hours=0 or min_soak_hours=0 requires a non-empty hotfix_reason."
             exit 1
           fi
           if [ "$SOURCE_REF" != "current" ] && ! [[ "$SOURCE_REF" =~ ^[0-9a-f]{40}$ ]]; then
@@ -118,17 +133,52 @@ jobs:
           fi
 
           NOW=$(date -u +%s)
+
+          # Pillar 1: Enforce maximum promotion rate (default at most once per 24h; 30m cron jitter grace on schedule).
+          if [ "$HAS_STABLE" -eq 1 ] && [ "$MIN_INTERVAL_HOURS" -gt 0 ]; then
+            LAST_STABLE_EPOCH=$(
+              git tag -l 'promoted/stable/*' | while IFS= read -r tag; do
+                [ -z "$tag" ] && continue
+                base="${tag#promoted/stable/}"
+                epoch="${base%%-*}"
+                if [[ "$epoch" =~ ^[0-9]+$ ]]; then printf '%s\n' "$epoch"; fi
+              done | sort -n | tail -n1
+            )
+            if [ -n "${LAST_STABLE_EPOCH:-}" ]; then
+              MIN_INTERVAL_SEC=$((MIN_INTERVAL_HOURS * 3600))
+              if [ "$EVENT_NAME" = "schedule" ] && [ "$MIN_INTERVAL_SEC" -ge 3600 ]; then
+                MIN_INTERVAL_SEC=$((MIN_INTERVAL_SEC - 1800))
+              fi
+              ELAPSED=$((NOW - LAST_STABLE_EPOCH))
+              if [ "$ELAPSED" -lt "$MIN_INTERVAL_SEC" ]; then
+                echo "Rate limit: last stable promotion was $((ELAPSED / 3600))h $(( (ELAPSED % 3600) / 60 ))m ago (< ${MIN_INTERVAL_HOURS}h max rate); skipping."
+                exit 0
+              fi
+            fi
+          fi
+
+          # Select newest promoted/current/* release whose age on current (NOW - epoch) >= min_soak_hours.
+          # Measuring elapsed age instead of unbroken tip residency prevents starvation under continuous dev -> current velocity.
           MIN_SOAK_SEC=$((MIN_SOAK_HOURS * 3600))
           CANDIDATE=""
           CANDIDATE_EPOCH=0
           CANDIDATE_TAG=""
 
-          # Collect all promoted/current/* tags whose commit is on origin/current, ordered chronologically by epoch.
-          # Measure ACTUAL unbroken residency on current: from this tag's promotion epoch until the next promotion epoch (or NOW if latest).
-          TAGS_SORTED=()
           while IFS= read -r line; do
             [ -z "$line" ] && continue
-            TAGS_SORTED+=("$line")
+            read -r epoch sha tag <<< "$line"
+            age_sec=$((NOW - epoch))
+            if [ "$SOURCE_REF" != "current" ] && [ "$sha" != "$SOURCE_REF" ]; then
+              continue
+            fi
+            if [ "$age_sec" -lt "$MIN_SOAK_SEC" ]; then
+              continue
+            fi
+            if [ "$epoch" -ge "$CANDIDATE_EPOCH" ]; then
+              CANDIDATE_EPOCH="$epoch"
+              CANDIDATE="$sha"
+              CANDIDATE_TAG="$tag"
+            fi
           done < <(
             git tag -l 'promoted/current/*' | while IFS= read -r tag; do
               [ -z "$tag" ] && continue
@@ -142,35 +192,12 @@ jobs:
             done | sort -n -k1,1
           )
 
-          COUNT=${#TAGS_SORTED[@]}
-          for ((i = 0; i < COUNT; i++)); do
-            read -r epoch sha tag <<< "${TAGS_SORTED[$i]}"
-            if [ "$((i + 1))" -lt "$COUNT" ]; then
-              read -r next_epoch _ _ <<< "${TAGS_SORTED[$((i + 1))]}"
-              end_epoch="$next_epoch"
-            else
-              end_epoch="$NOW"
-            fi
-            soak_sec=$((end_epoch - epoch))
-            if [ "$SOURCE_REF" != "current" ] && [ "$sha" != "$SOURCE_REF" ]; then
-              continue
-            fi
-            if [ "$soak_sec" -lt "$MIN_SOAK_SEC" ]; then
-              continue
-            fi
-            if [ "$epoch" -ge "$CANDIDATE_EPOCH" ]; then
-              CANDIDATE_EPOCH="$epoch"
-              CANDIDATE="$sha"
-              CANDIDATE_TAG="$tag"
-            fi
-          done
-
           if [ -z "$CANDIDATE" ]; then
             if [ "$SOURCE_REF" = "current" ]; then
-              echo "No promoted/current/* release meets the ${MIN_SOAK_HOURS}h soak requirement yet; skipping stable cut."
+              echo "No promoted/current/* release meets the ${MIN_SOAK_HOURS}h minimum age requirement yet; skipping stable cut."
               exit 0
             fi
-            echo "::error::Explicit SHA $SOURCE_REF has no eligible promoted/current/* tag on origin/current meeting ${MIN_SOAK_HOURS}h soak."
+            echo "::error::Explicit SHA $SOURCE_REF has no eligible promoted/current/* tag on origin/current meeting ${MIN_SOAK_HOURS}h minimum age."
             exit 1
           fi
 
@@ -187,6 +214,53 @@ jobs:
           else
             GATE_ARGS=(--bootstrap-candidate "$CANDIDATE")
           fi
+
+          # Pillar 3: Live-fleet squawk gate — refuse stable promotion if any open `stable-squawk` issue
+          # applies repo-wide (no resolved commit SHAs) or references the candidate / unfixed commit in range.
+          SQUAWK_JSON=$(gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/issues?state=open&labels=stable-squawk&per_page=100")
+          CANDIDATE="$CANDIDATE" HAS_STABLE="$HAS_STABLE" SQUAWK_JSON="$SQUAWK_JSON" node -e '
+            const { execFileSync } = require("node:child_process");
+            const candidate = process.env.CANDIDATE;
+            const hasStable = process.env.HAS_STABLE === "1";
+            const pages = JSON.parse(process.env.SQUAWK_JSON || "[]");
+            const issues = (Array.isArray(pages[0]) ? pages.flat() : pages).filter(i => i && !i.pull_request);
+            const blocking = [];
+            for (const issue of issues) {
+              const text = `${issue.title || ""}\n${issue.body || ""}`;
+              const rawTokens = [...new Set((text.match(/\b[0-9a-f]{7,40}\b/gi) || []).map(s => s.toLowerCase()))];
+              const resolvedShas = [];
+              for (const tok of rawTokens) {
+                if (candidate.startsWith(tok)) { resolvedShas.push(candidate); continue; }
+                try {
+                  const full = execFileSync("git", ["rev-parse", "--verify", `${tok}^{commit}`], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+                  if (/^[0-9a-f]{40}$/.test(full)) resolvedShas.push(full);
+                } catch {}
+              }
+              if (resolvedShas.length === 0) {
+                blocking.push({ number: issue.number, title: issue.title, scope: "repo-wide" });
+                continue;
+              }
+              let matched = false;
+              for (const full of resolvedShas) {
+                if (full === candidate) { matched = true; break; }
+                try {
+                  execFileSync("git", ["merge-base", "--is-ancestor", full, candidate], { stdio: "ignore" });
+                  if (!hasStable) { matched = true; break; }
+                  let inStable = false;
+                  try { execFileSync("git", ["merge-base", "--is-ancestor", full, "origin/stable"], { stdio: "ignore" }); inStable = true; } catch {}
+                  if (!inStable) { matched = true; break; }
+                } catch {}
+              }
+              if (matched) blocking.push({ number: issue.number, title: issue.title, scope: "candidate-range" });
+            }
+            if (blocking.length > 0) {
+              for (const b of blocking) {
+                console.error(`::error::Fleet squawk #${b.number} (${b.scope}) blocks stable promotion of ${candidate}: ${b.title}`);
+              }
+              process.exit(1);
+            }
+            console.log(`Fleet squawk gate passed (${issues.length} open stable-squawk issue(s) checked, 0 blocking ${candidate.slice(0, 12)}).`);
+          '
 
           # Mandatory isolated container-tier compatibility gate (`N-1 -> N -> N+1 -> rollback to N`,
           # or validated bootstrap when origin/stable does not exist yet).

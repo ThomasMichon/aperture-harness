@@ -258,6 +258,92 @@ function runStateStoreProbe(slotDir, statePath, action, env) {
   return JSON.parse((res.stdout || '').trim().split(/\r?\n/u).filter(Boolean).pop());
 }
 
+function runLiveGatewayAndWebUxProbe(slotDir, statePath, phase, env) {
+  const serverMod = join(slotDir, 'modules', 'gateway', 'server.mjs');
+  const authMod = join(slotDir, 'modules', 'gateway', 'auth.mjs');
+  if (!existsSync(serverMod) || !existsSync(authMod)) {
+    return { skipped: true, reason: 'server.mjs or auth.mjs not present in slot' };
+  }
+  const hasWebUi = existsSync(join(slotDir, 'modules', 'gateway', 'web-ui.mjs'))
+    && readFileSync(serverMod, 'utf8').includes('/api/v1/observatory');
+  const serverUrl = pathToFileURL(serverMod).href;
+  const authUrl = pathToFileURL(authMod).href;
+  const script = `
+    import { createGatewayHub } from ${JSON.stringify(serverUrl)};
+    import { createStaticTokenVerifier } from ${JSON.stringify(authUrl)};
+    const hub = createGatewayHub({
+      verifyAuth: createStaticTokenVerifier({
+        'tok-op': { principal: 'operator@example.com', roles: ['admin'] },
+        'tok-ro': { principal: 'viewer@example.com', roles: ['readonly'] },
+      }),
+      statePath: ${JSON.stringify(statePath)},
+    });
+    const addr = await hub.listen(0, '127.0.0.1');
+    const base = 'http://127.0.0.1:' + addr.port;
+    const hasWebUi = ${JSON.stringify(hasWebUi)};
+    try {
+      const health = await fetch(base + '/healthz');
+      if (health.status !== 200) throw new Error('Expected 200 on /healthz, got ' + health.status);
+      if (!hasWebUi) {
+        console.log(JSON.stringify({ ok: true, phase: ${JSON.stringify(phase)}, legacyHubOnly: true }));
+      } else {
+        // 1. Vet Web UX (/ui/) returns 200 HTML shell and /api/v1/observatory enforces auth (401 unauth).
+        const unauth = await fetch(base + '/api/v1/observatory');
+        if (unauth.status !== 401) throw new Error('Expected 401 unauth on /api/v1/observatory, got ' + unauth.status);
+        const uiRes = await fetch(base + '/ui/');
+        if (uiRes.status !== 200) throw new Error('Expected 200 on /ui/, got ' + uiRes.status);
+        const uiHtml = await uiRes.text();
+        if (!uiHtml.includes('Aperture Fleet Observatory')) throw new Error('Web UX /ui/ missing Aperture Fleet Observatory shell');
+
+        // 2. Verify readonly token is blocked on mutating RPC (403).
+        const roMut = await fetch(base + '/api/v1/rpc', {
+          method: 'POST',
+          headers: { Authorization: 'Bearer tok-ro', 'Content-Type': 'application/json' },
+          body: JSON.stringify({ op: 'hosts.upsert', params: { hostId: 'h-ro', machineId: 'compat-box' } }),
+        });
+        if (roMut.status !== 403) throw new Error('Expected 403 for readonly mutation, got ' + roMut.status);
+
+        const phase = ${JSON.stringify(phase)};
+        if (phase === 'n+1-multi-venue') {
+          // 3. Simulate multi-venue hosts + venues across workstation and container venues via live Control API RPC!
+          for (const [op, params] of [
+            ['hosts.upsert', { hostId: 'host-workstation', machineId: 'compat-box', label: 'Workstation Host', platform: 'win32' }],
+            ['hosts.upsert', { hostId: 'host-container', machineId: 'compat-ctr', label: 'Podman Container Host', platform: 'linux' }],
+            ['venues.upsert', { venueId: 'venue-local-wt', hostId: 'host-workstation', machineId: 'compat-box', kind: 'static', prefix: 'loc', label: 'Local Worktree Venue', cwd: '/workspace/local' }],
+            ['venues.upsert', { venueId: 'venue-podman-ctr', hostId: 'host-container', machineId: 'compat-ctr', kind: 'dynamic', prefix: 'ctr', label: 'Podman Container Venue', cwd: '/workspace/ctr' }],
+          ]) {
+            const r = await fetch(base + '/api/v1/rpc', {
+              method: 'POST',
+              headers: { Authorization: 'Bearer tok-op', 'Content-Type': 'application/json' },
+              body: JSON.stringify({ op, params }),
+            });
+            if (r.status !== 200) throw new Error('RPC ' + op + ' failed with HTTP ' + r.status + ': ' + (await r.text()));
+          }
+        }
+
+        // 4. Vet live /api/v1/observatory returns all persisted multi-venue hosts, venues, machines, and tasks!
+        const obsRes = await fetch(base + '/api/v1/observatory', { headers: { Authorization: 'Bearer tok-op' } });
+        if (obsRes.status !== 200) throw new Error('Expected 200 on authenticated /api/v1/observatory, got ' + obsRes.status);
+        const obs = await obsRes.json();
+        if (!obs.ok) throw new Error('Observatory payload not ok: ' + JSON.stringify(obs));
+        const hosts = obs.result?.hosts || [];
+        const venues = obs.result?.venues || [];
+        if (!hosts.some(h => h.hostId === 'host-workstation') || !hosts.some(h => h.hostId === 'host-container')) {
+          throw new Error('Multi-venue hosts missing from live Observatory: ' + JSON.stringify(hosts.map(h => h.hostId)));
+        }
+        if (!venues.some(v => v.venueId === 'venue-local-wt') || !venues.some(v => v.venueId === 'venue-podman-ctr')) {
+          throw new Error('Multi-venue venues missing from live Observatory: ' + JSON.stringify(venues.map(v => v.venueId)));
+        }
+        console.log(JSON.stringify({ ok: true, phase, hostCount: hosts.length, venueCount: venues.length, uiBytes: uiHtml.length }));
+      }
+    } finally {
+      await hub.close();
+    }
+  `;
+  const res = runCmd(process.execPath, ['--input-type=module', '-e', script], { cwd: slotDir, env });
+  return JSON.parse((res.stdout || '').trim().split(/\r?\n/u).filter(Boolean).pop());
+}
+
 export function runCompatibilityGate(opts) {
   const steps = [];
   const t0 = Date.now();
@@ -489,9 +575,24 @@ export function runCompatibilityGate(opts) {
       assert.equal(setupNp1.event, 'setup-dry-run');
     }
 
+    // Real-world gauntlet on N+1: boot live Gateway Hub + Control Plane + Web UX (/ui/) + simulate multi-venue RPC!
+    const liveWebNp1 = runLiveGatewayAndWebUxProbe(slotNp1, gatewayStatePath, 'n+1-multi-venue', env);
+    assert.equal(liveWebNp1.ok, true, `N+1 live Gateway/Web UX/multi-venue probe failed: ${JSON.stringify(liveWebNp1)}`);
+
+    // Exercise real CLI tools via Switchframe suite-cmd on N+1 (gantry status, promotion-check, bootstrap-scripts status)!
+    const gantryStatusNp1 = runDispatchJson(sfRoot, ['suite-cmd', '--suite', 'aperture-harness', '--', 'gantry', 'status'], env);
+    assert.ok(gantryStatusNp1, 'N+1 gantry status failed');
+    const promoCheckProbe = runDispatchJson(sfRoot, [
+      'suite-cmd', '--suite', 'aperture-harness', '--',
+      'gantry', 'maintain', 'promotion-check', '--sync-root', syncRoot, '--candidate', nPlus1,
+    ], env, { allowFail: true });
+    if (readFileSync(join(slotNp1, 'modules', 'gantry', 'maintenance.mjs'), 'utf8').includes('evaluateFleetPromotionGate')) {
+      assert.equal(promoCheckProbe.status, 0, `N+1 promotion-check failed on healthy fleet: ${promoCheckProbe.stderr}`);
+    }
+
     const docNp1 = runDispatchJson(sfRoot, ['doctor'], env);
     assert.equal(docNp1.healthy, true, `Doctor unhealthy at N+1: ${JSON.stringify(docNp1.findings)}`);
-    steps.push({ phase: 'upgrade-N-to-N+1', ok: true, commit: nPlus1, generation: stNp1.suites['aperture-harness'].installed.generation });
+    steps.push({ phase: 'upgrade-N-to-N+1', ok: true, commit: nPlus1, generation: stNp1.suites['aperture-harness'].installed.generation, liveWebUiBytes: liveWebNp1.uiBytes });
 
     // Phase 4: Roll back N+1 -> N and prove N cleanly reads and rewrites all persisted state touched by N+1!
     pushCommitToBare(opts.repo, suiteBare, n, 'stable');
@@ -508,6 +609,10 @@ export function runCompatibilityGate(opts) {
     assert.equal(gwBackN.ok, true);
     assert.equal(gwBackN.touchedBy, 'n-plus-1');
     assert.ok(gwBackN.taskIds.includes('task-n-plus-1') && gwBackN.taskIds.includes('task-n-after-rb'));
+
+    // Boot rolled-back N's live Gateway Hub + Web UX (/ui/) against the multi-venue state mutated by N+1!
+    const liveWebBackN = runLiveGatewayAndWebUxProbe(slotBackN, gatewayStatePath, 'rollback-n-verify', env);
+    assert.equal(liveWebBackN.ok, true, `Rolled-back N live Gateway/Web UX failed on N+1 multi-venue state: ${JSON.stringify(liveWebBackN)}`);
 
     // Explicitly prove rolled-back N reads BOTH N+1's connector config AND N+1's maintenance.json!
     const connProbeRes = runCmd(process.execPath, [
