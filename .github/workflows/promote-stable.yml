@@ -188,14 +188,23 @@ jobs:
             GATE_ARGS=(--bootstrap-candidate "$CANDIDATE")
           fi
 
-          # Mandatory compatibility gate (`N-1 -> N -> N+1 -> rollback to N`, or validated bootstrap).
+          # Mandatory isolated container-tier compatibility gate (`N-1 -> N -> N+1 -> rollback to N`,
+          # or validated bootstrap when origin/stable does not exist yet).
           # If the incoming candidate fails upgrade from N or rollback to N, abort and leave stable at N.
-          echo "Running mandatory compatibility gate for candidate $CANDIDATE..."
-          node .dev-gate/tools/verify-stable-compat.mjs \
-            "${GATE_ARGS[@]}" \
-            --repo "$PWD" \
-            --switchframe-dir "$PWD/.switchframe-gate" \
-            --temp-root "$RUNNER_TEMP"
+          echo "Running mandatory container-isolated compatibility gate for candidate $CANDIDATE..."
+          podman run --rm --network=none \
+            -v "$PWD:/repo:ro" \
+            -v "$PWD/.dev-gate:/dev-gate:ro" \
+            -v "$PWD/.switchframe-gate:/switchframe-gate:ro" \
+            --tmpfs /tmp:rw,size=512m \
+            -e HOME=/tmp/home \
+            -e TMPDIR=/tmp \
+            node:22 \
+            node /dev-gate/tools/verify-stable-compat.mjs \
+              "${GATE_ARGS[@]}" \
+              --repo /repo \
+              --switchframe-dir /switchframe-gate \
+              --temp-root /tmp
 
           if [ "$DRY_RUN" = "true" ]; then
             echo "DRY RUN: $CANDIDATE ($CANDIDATE_TAG) passed compatibility gate; skipping stable branch update."

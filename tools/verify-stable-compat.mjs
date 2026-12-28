@@ -145,7 +145,7 @@ function buildIsolatedEnv(workRoot) {
   const tmp = join(workRoot, 'tmp');
   const gitConfig = join(workRoot, 'gitconfig');
   for (const d of [home, localAppData, appData, tmp]) mkdirSync(d, { recursive: true });
-  writeFileSync(gitConfig, '[core]\n  autocrlf = false\n[user]\n  name = compat-test\n  email = compat@example.invalid\n');
+  writeFileSync(gitConfig, '[core]\n  autocrlf = false\n[safe]\n  directory = *\n[user]\n  name = compat-test\n  email = compat@example.invalid\n');
   return {
     ...process.env,
     HOME: home,
