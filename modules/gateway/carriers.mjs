@@ -89,10 +89,11 @@ function probeWebSocketUpgradeRejection(wsUrl, headers, timeoutMs = 3000) {
 
   return new Promise(resolve => {
     let settled = false;
+    let timer = null;
     const finish = result => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
       resolve(result);
     };
     let req;
@@ -111,7 +112,7 @@ function probeWebSocketUpgradeRejection(wsUrl, headers, timeoutMs = 3000) {
       finish({ authRejected: false, statusCode: null, message: null });
       return;
     }
-    const timer = setTimeout(() => {
+    timer = setTimeout(() => {
       try { req.destroy(); } catch {}
       finish({ authRejected: false, statusCode: null, message: null });
     }, Math.max(250, Math.min(timeoutMs, 3000)));
@@ -200,13 +201,15 @@ export function openWebSocketCarrier(url, { headers = {}, connectTimeoutMs = 10_
       clearTimeout(timer);
       const baseErr = new Error(ev?.message || `WebSocket carrier error for ${url}`);
       if (!opened && !readySettled) {
-        probeWebSocketUpgradeRejection(url, validatedHeaders, connectTimeoutMs).then(probe => {
-          const finalErr = probe.authRejected
-            ? Object.assign(new Error(`${probe.message}: ${url}`), { code: 'edge-auth-rejected', statusCode: probe.statusCode })
-            : baseErr;
-          settleReject(finalErr);
-          for (const fn of errorListeners) fn(finalErr);
-        });
+        probeWebSocketUpgradeRejection(url, validatedHeaders, connectTimeoutMs)
+          .catch(() => ({ authRejected: false, statusCode: null, message: null }))
+          .then(probe => {
+            const finalErr = probe.authRejected
+              ? Object.assign(new Error(`${probe.message}: ${url}`), { code: 'edge-auth-rejected', statusCode: probe.statusCode })
+              : baseErr;
+            settleReject(finalErr);
+            for (const fn of errorListeners) fn(finalErr);
+          });
         return;
       }
       settleReject(baseErr);
