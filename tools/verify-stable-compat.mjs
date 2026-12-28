@@ -345,12 +345,27 @@ export function runCompatibilityGate(opts) {
     const gwSeed = runStateStoreProbe(slotNm1, gatewayStatePath, 'seed-n-1', env);
     assert.equal(gwSeed.ok, true);
 
-    const planNm1 = runDispatchJson(sfRoot, [
+    // Seed a real non-admin queued task on N-1 and run maintenance so N-1 persists real receipt & status.json!
+    mkdirSync(join(syncRoot, 'queues', '_all'), { recursive: true });
+    writeFileSync(join(syncRoot, 'queues', '_all', '00-compat-seed-n-1.json'), JSON.stringify({
+      schemaVersion: 1,
+      taskId: '00-compat-seed-n-1',
+      revision: 1,
+      target: '_all',
+      handler: 'reconcile-gateway-connector',
+      title: 'Compat gate initial connector mutation on N-1',
+      elevated: false,
+      params: { configPath: connectorCfgPath, patch: { ssh: { userPort: 2223 } } },
+    }, null, 2));
+
+    const maintNm1 = runDispatchJson(sfRoot, [
       'suite-cmd', '--suite', 'aperture-harness', '--',
-      'gantry', 'maintain', 'plan', '--sync-root', syncRoot, '--machine', 'compat-box',
+      'gantry', 'maintain', '--auto-non-admin', '--sync-root', syncRoot, '--machine', 'compat-box',
       '--connector-config', connectorCfgPath, '--switchframe-config', join(sfRoot, 'config.json'),
     ], env);
-    assert.equal(planNm1.machineId, 'compat-box');
+    assert.equal(maintNm1.ok, true, `N-1 gantry maintain failed: ${JSON.stringify(maintNm1)}`);
+    assert.ok(existsSync(join(syncRoot, 'receipts', 'compat-box', '00-compat-seed-n-1.json')), 'N-1 must write receipt file');
+    assert.ok(existsSync(join(syncRoot, 'state', 'compat-box', 'status.json')), 'N-1 must write status.json');
     steps.push({ phase: nMinus1 ? 'seed-N-1' : 'seed-N-bootstrap', ok: true, commit: initialCommit, source: nMinus1Source, generation: stNm1.suites['aperture-harness'].installed.generation });
 
     // Phase 2: Upgrade N-1 -> N (when a distinct N-1 commit exists).
@@ -371,6 +386,13 @@ export function runCompatibilityGate(opts) {
       '--connector-config', connectorCfgPath, '--switchframe-config', join(sfRoot, 'config.json'),
     ], env);
     assert.equal(planN.machineId, 'compat-box');
+    assert.equal(planN.pendingNonAdmin.length, 0, 'N must recognize N-1 receipt and skip 00-compat-seed-n-1');
+    const maintN = runDispatchJson(sfRoot, [
+      'suite-cmd', '--suite', 'aperture-harness', '--',
+      'gantry', 'maintain', '--auto-non-admin', '--sync-root', syncRoot, '--machine', 'compat-box',
+      '--connector-config', connectorCfgPath, '--switchframe-config', join(sfRoot, 'config.json'),
+    ], env);
+    assert.equal(maintN.ok, true, `N gantry maintain failed on N-1 state: ${JSON.stringify(maintN)}`);
     const docN = runDispatchJson(sfRoot, ['doctor'], env);
     assert.equal(docN.healthy, true, `Doctor unhealthy at N: ${JSON.stringify(docN.findings)}`);
     steps.push({ phase: nMinus1 && nMinus1 !== n ? 'upgrade-N-1-to-N' : 'verify-N-bootstrap', ok: true, commit: n, generation: stN.suites['aperture-harness'].installed.generation });
@@ -390,9 +412,21 @@ export function runCompatibilityGate(opts) {
     const gwNp1 = runStateStoreProbe(slotNp1, gatewayStatePath, 'mutate-n+1', env);
     assert.equal(gwNp1.ok, true);
 
+    // Verify N+1 cleanly reads N's status.json and recognizes N-1's completed receipt BEFORE queuing N+1 work!
+    const preStatusNp1 = runDispatchJson(sfRoot, [
+      'suite-cmd', '--suite', 'aperture-harness', '--',
+      'gantry', 'maintain', 'status', '--sync-root', syncRoot, '--machine', 'compat-box',
+    ], env);
+    assert.ok(preStatusNp1.machines?.['compat-box']?.status, 'N+1 must cleanly read status.json written by N');
+    const prePlanNp1 = runDispatchJson(sfRoot, [
+      'suite-cmd', '--suite', 'aperture-harness', '--',
+      'gantry', 'maintain', 'plan', '--sync-root', syncRoot, '--machine', 'compat-box',
+      '--connector-config', connectorCfgPath, '--switchframe-config', join(sfRoot, 'config.json'),
+    ], env);
+    assert.equal(prePlanNp1.pendingNonAdmin.length, 0, 'N+1 must recognize N-1 receipt and skip 00-compat-seed-n-1');
+
     // Enqueue a real non-admin reconcile-gateway-connector task so N+1 exercises real connector-config
     // mutation, receipt writing, AND status.json + updateHealth persistence!
-    mkdirSync(join(syncRoot, 'queues', '_all'), { recursive: true });
     writeFileSync(join(syncRoot, 'queues', '_all', '01-compat-connector.json'), JSON.stringify({
       schemaVersion: 1,
       taskId: '01-compat-connector',
