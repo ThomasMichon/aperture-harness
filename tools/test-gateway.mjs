@@ -17,7 +17,7 @@ import {
   loadGatewayConnectorEntries, openSshTransportWithFallback, resolveConnectorEntryAuthSpec,
 } from '../modules/gateway/multi-connect.mjs';
 import {
-  createLengthPrefixedParser, encodeControl, encodeData, packLengthPrefixed,
+  createLengthPrefixedParser, decodeFrame, encodeControl, encodeData, FRAME_CONTROL, packLengthPrefixed,
 } from '../modules/gateway/protocol.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
 import { openPipeStream, registerDualTierSshProviders, sendLocalGatewayIpc } from '../modules/gateway/ssh-bridge.mjs';
@@ -321,7 +321,7 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
     await badConn.close();
   });
 
-  test('stream parity, open-ok spoof guard, >1 MiB chunked transfer, CLI helpers, and close()', async () => {
+  test('bidirectional stream parity and pre-onData banner buffering', async () => {
     await masterConn.registerProvider({
       service: 'parity-roster',
       role: 'authority',
@@ -340,7 +340,7 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
         return { ok: true };
       },
     });
-    // 8. Regression: bidirectional streamId parity (nodeB handles inbound stream AND opens outbound stream simultaneously!)
+    // Regression: bidirectional streamId parity (nodeB handles inbound stream AND opens outbound stream simultaneously!)
     const inboundHold = await edgeAConn.openStream({ service: 'parity-ssh', role: 'user', machineId: 'workstation-b' });
     const outboundFromB = await edgeBConn.openStream({ service: 'parity-roster' });
     const outBReply = collectOnce(outboundFromB.stream, 'AUTH-GEN2:from-b'.length);
@@ -352,46 +352,74 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
     outboundFromB.stream.end();
     inboundHold.stream.end();
 
-    // 9. Regression: consumer CANNOT spoof open-ok to bypass provider rejection and inject DATA!
+    // Regression: immediate provider banner (pre-onData buffering)
+    const bannerSvc = createTcpServer(sock => { sock.write('SSH-2.0-APERTURE-BANNER\r\n'); });
+    await new Promise(r => bannerSvc.listen(0, '127.0.0.1', r));
+    try {
+      await registerDualTierSshProviders(edgeBConn, {
+        machineId: 'workstation-b',
+        generation: 2,
+        userTarget: { port: bannerSvc.address().port },
+      });
+      const bannerStream = await edgeAConn.openStream({ service: 'ssh', role: 'user', machineId: 'workstation-b' });
+      await sleep(25); // Deliberately attach onData AFTER banner arrived!
+      const bannerGot = await collectOnce(bannerStream.stream, 'SSH-2.0-APERTURE-BANNER\r\n'.length);
+      assert.equal(bannerGot.toString('utf8'), 'SSH-2.0-APERTURE-BANNER\r\n', 'Pre-onData SSH banner must be buffered');
+      bannerStream.stream.end();
+    } finally {
+      bannerSvc.close();
+    }
+  });
+
+  test('open-ok spoof guard rejects unapproved consumer DATA frames', async () => {
     let spoofReceivedData = false;
+    let releaseProviderDeny;
+    const providerOpened = new Promise(resolve => { releaseProviderDeny = resolve; });
     await edgeBConn.registerProvider({
       service: 'strict-deny',
       role: 'admin',
       generation: 1,
       async onStream(stream) {
         stream.onData(() => { spoofReceivedData = true; });
-        await sleep(80);
+        await providerOpened;
         return { ok: false, code: 'denied', message: 'nope' };
       },
     });
     const rawWs = new WebSocket(wsUrl);
     rawWs.binaryType = 'arraybuffer';
-    await new Promise(r => rawWs.addEventListener('open', r, { once: true }));
-    rawWs.send(encodeControl({ op: 'hello', protocols: ['aperture-gw/1'], machineId: 'spoof-client', auth: { scheme: 'bearer', token: 'tok-edge-a' } }));
-    await sleep(60);
-    rawWs.send(encodeControl({ op: 'open', streamId: 1, service: 'strict-deny', role: 'admin', machineId: 'workstation-b' }));
-    rawWs.send(encodeControl({ op: 'open-ok', streamId: 1 }));
-    rawWs.send(encodeData(1, Buffer.from('BYPASSED-DATA')));
-    await sleep(160);
-    rawWs.close();
-    assert.equal(spoofReceivedData, false, 'Consumer spoofed open-ok must never deliver DATA to provider');
-
-    // 10. Regression: immediate provider banner (pre-onData buffering) + >1 MiB chunked transfer!
-    const bannerSvc = createTcpServer(sock => { sock.write('SSH-2.0-APERTURE-BANNER\r\n'); });
-    await new Promise(r => bannerSvc.listen(0, '127.0.0.1', r));
-    await registerDualTierSshProviders(edgeBConn, {
-      machineId: 'workstation-b',
-      generation: 2,
-      userTarget: { port: bannerSvc.address().port },
+    const waitControl = (wantOp) => new Promise((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error(`Timed out waiting for control op=${wantOp}`)), 3000);
+      const onMsg = (ev) => {
+        const frame = decodeFrame(Buffer.from(ev.data));
+        if (frame.type === FRAME_CONTROL && frame.message.op === wantOp) {
+          clearTimeout(t);
+          rawWs.removeEventListener('message', onMsg);
+          resolve(frame.message);
+        }
+      };
+      rawWs.addEventListener('message', onMsg);
     });
-    const bannerStream = await edgeAConn.openStream({ service: 'ssh', role: 'user', machineId: 'workstation-b' });
-    await sleep(40); // Deliberately attach onData AFTER banner arrived!
-    const bannerGot = await collectOnce(bannerStream.stream, 'SSH-2.0-APERTURE-BANNER\r\n'.length);
-    assert.equal(bannerGot.toString('utf8'), 'SSH-2.0-APERTURE-BANNER\r\n', 'Pre-onData SSH banner must be buffered');
-    bannerStream.stream.end();
-    bannerSvc.close();
+    try {
+      await new Promise(r => rawWs.addEventListener('open', r, { once: true }));
+      const helloOk = waitControl('hello-ok');
+      rawWs.send(encodeControl({ op: 'hello', protocols: ['aperture-gw/1'], machineId: 'spoof-client', auth: { scheme: 'bearer', token: 'tok-edge-a' } }));
+      await helloOk;
 
-    // >1 MiB payload auto-chunking over stream.write
+      const openErr = waitControl('open-err');
+      rawWs.send(encodeControl({ op: 'open', streamId: 1, service: 'strict-deny', role: 'admin', machineId: 'workstation-b' }));
+      rawWs.send(encodeControl({ op: 'open-ok', streamId: 1 }));
+      rawWs.send(encodeData(1, Buffer.from('BYPASSED-DATA')));
+      await sleep(25);
+      releaseProviderDeny();
+      const errMsg = await openErr;
+      assert.equal(errMsg.code, 'denied');
+      assert.equal(spoofReceivedData, false, 'Consumer spoofed open-ok must never deliver DATA to provider');
+    } finally {
+      rawWs.close();
+    }
+  });
+
+  test('>1 MiB chunked transfer and connector.close() stream notification', async () => {
     await masterConn.registerProvider({
       service: 'bulk-echo',
       role: 'authority',
@@ -408,8 +436,21 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
     assert.equal((await bulkReply).length, bigBuf.length, 'Expected >1 MiB chunked echo to succeed');
     bulkOpen.stream.end();
 
-    // 11. Regression: canonicalJson undefined handling, inverted admin grant rejection, parseArgs --k=v,
-    // generation-scoped pipe non-collision, and Switchframe Gen N+1 watcher safety!
+    const closeCheckConn = createGatewayConnector({
+      machineId: 'close-check',
+      endpoints: [wsUrl],
+      auth: { scheme: 'bearer', token: 'tok-edge-a' },
+    });
+    await closeCheckConn.start();
+    const sClose = await closeCheckConn.openStream({ service: 'bulk-echo' });
+    let closedFired = false;
+    sClose.stream.onClose(() => { closedFired = true; });
+    await closeCheckConn.close();
+    assert.equal(closeCheckConn.connected, false);
+    assert.equal(closedFired, true);
+  });
+
+  test('CLI helpers, admin grant expiry window, and Switchframe generation watcher', async () => {
     assert.equal(canonicalJson({ b: 2, a: 1, skip: undefined, arr: [1, undefined] }), '{"a":1,"arr":[1,null],"b":2}');
     const vCheck = createAdminGrantVerifier({ trustedPublicKeys: { k1: adminKeys.publicKeyPem }, localMachineId: 'host-x' });
     const nowIso = new Date(Date.now() + 20_000).toISOString();
@@ -429,33 +470,34 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
       const selPath = join(tmpSelDir, 'current.json');
       writeFileSync(selPath, JSON.stringify({ generation: 1 }));
       let gen2Retired = false;
-      const w2 = watchSwitchframeGeneration(selPath, 2, () => { gen2Retired = true; }, { intervalMs: 30 });
-      await sleep(100);
-      assert.equal(gen2Retired, false, 'Gen 2 must NOT retire while selectionFile still reports Gen 1');
-      writeFileSync(selPath, JSON.stringify({ generation: 2 }));
-      await sleep(70);
-      assert.equal(gen2Retired, false, 'Gen 2 stays active when selectionFile moves to Gen 2');
-      writeFileSync(selPath, JSON.stringify({ generation: 3 }));
-      await sleep(100);
-      assert.equal(gen2Retired, true, 'Gen 2 must retire when selectionFile advances to Gen 3');
-      clearInterval(w2);
+      let resolveRetired;
+      const retiredPromise = new Promise(r => { resolveRetired = r; });
+      const w2 = watchSwitchframeGeneration(selPath, 2, () => { gen2Retired = true; resolveRetired(); }, { intervalMs: 10 });
+      try {
+        await sleep(30);
+        assert.equal(gen2Retired, false, 'Gen 2 must NOT retire while selectionFile still reports Gen 1');
+        writeFileSync(selPath, JSON.stringify({ generation: 2 }));
+        await sleep(30);
+        assert.equal(gen2Retired, false, 'Gen 2 stays active when selectionFile moves to Gen 2');
+        writeFileSync(selPath, JSON.stringify({ generation: 3 }));
+        let retireTimer;
+        try {
+          await Promise.race([
+            retiredPromise,
+            new Promise((_, reject) => {
+              retireTimer = setTimeout(() => reject(new Error('Timed out waiting for Gen 2 retirement')), 2000);
+            }),
+          ]);
+        } finally {
+          clearTimeout(retireTimer);
+        }
+        assert.equal(gen2Retired, true, 'Gen 2 must retire when selectionFile advances to Gen 3');
+      } finally {
+        clearInterval(w2);
+      }
     } finally {
       rmSync(tmpSelDir, { recursive: true, force: true });
     }
-
-    // 12. Regression: connector.close() sets connected=false and fires active stream onClose!
-    const closeCheckConn = createGatewayConnector({
-      machineId: 'close-check',
-      endpoints: [wsUrl],
-      auth: { scheme: 'bearer', token: 'tok-edge-a' },
-    });
-    await closeCheckConn.start();
-    const sClose = await closeCheckConn.openStream({ service: 'bulk-echo' });
-    let closedFired = false;
-    sClose.stream.onClose(() => { closedFired = true; });
-    await closeCheckConn.close();
-    assert.equal(closeCheckConn.connected, false);
-    assert.equal(closedFired, true);
   });
 
   test('multi-namespace connector loader, drop-in discovery, and per-namespace auth reload', () => {

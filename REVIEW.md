@@ -25,8 +25,9 @@ Push every PR toward **simplicity, directness, and minimal state**:
 
 ## 4. Protect performance, CI budgets, and cross-release state compatibility
 
-- **Hard performance & CI ceilings (enforced by `budgets.json` via `tools/run-tests.mjs`, matching `visions/README.md`):**
-  - CI wall-clock **≤ 3 min per OS** (`suiteMaxMs` in `budgets.json`; consolidate or delete slow tests instead of raising budgets).
+- **Hard performance, zero-flake, & tiered CI/promotion ceilings (enforced by `budgets.json` via `tools/run-tests.mjs`, matching `visions/README.md`):**
+  - **Zero tolerance for transient/flaky failures:** Treat every timing flake or nondeterministic test as a real defect (replace blind `sleep()` waits with deterministic signals and split oversized leaf tests rather than rerunning blindly or raising budgets).
+  - **Tiered CI & promotion wall-clock SLAs:** **PR CI ≤ 5 min** total (per-OS unit validation **≤ 3 min** via `suiteMaxMs` in `budgets.json`; consolidate or delete slow tests instead of raising budgets), **`dev → current` promotion ≤ 30 min** (or **≤ 1–2 hr** when machines can local-promote directly from `dev`), and **`current → stable` promotion ≤ 6 hr**.
   - CLI startup within `cliStartupMaxMs` (`150 ms` Linux/macOS; `400 ms` Windows measured baseline).
   - Idle host connector / relay **≤ 100 MiB RSS**, **≤ 1% of 1 CPU core** (600 ms/min), and **≤ 1 MiB retained heap growth** over 50 maintenance cycles.
   - Hang guards (one generous constant) stay distinct from measured performance deadlines (never blindly bump flaky timeouts).
