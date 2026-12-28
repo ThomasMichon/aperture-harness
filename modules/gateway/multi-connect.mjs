@@ -5,6 +5,7 @@ import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, extname, join, resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { readVersionedState } from '../state-contract.mjs';
+import { normalizeUpgradeHeaders } from './carriers.mjs';
 import { assertValidName } from './protocol.mjs';
 import { openPipeStream } from './ssh-bridge.mjs';
 import { assertValidNamespace } from './ssh-config.mjs';
@@ -132,11 +133,39 @@ function validateSingleConnectorEntry(raw, {
       }
     }
   }
+  if (raw.wsHeaders !== undefined && raw.wsHeaders !== null) {
+    if (typeof raw.wsHeaders !== 'object' || Array.isArray(raw.wsHeaders)) {
+      throw new Error(`Invalid wsHeaders config in ${sourcePath}: expected an object`);
+    }
+    const hasHeadersFile = typeof raw.wsHeaders.headersFile === 'string' && raw.wsHeaders.headersFile.trim().length > 0;
+    const hasCommand = typeof raw.wsHeaders.command === 'string' && raw.wsHeaders.command.trim().length > 0;
+    if (raw.wsHeaders.headersFile !== undefined && raw.wsHeaders.headersFile !== null && !hasHeadersFile) {
+      throw new Error(`Invalid wsHeaders.headersFile in ${sourcePath}: expected a non-empty path string`);
+    }
+    if (raw.wsHeaders.command !== undefined && raw.wsHeaders.command !== null && !hasCommand) {
+      throw new Error(`Invalid wsHeaders.command in ${sourcePath}: expected a non-empty command string`);
+    }
+    if (hasHeadersFile && hasCommand) {
+      throw new Error(`Invalid wsHeaders in ${sourcePath}: cannot specify both headersFile and command`);
+    }
+    if (raw.wsHeaders.args !== undefined && !Array.isArray(raw.wsHeaders.args)) {
+      throw new Error(`Invalid wsHeaders.args in ${sourcePath}: expected an array`);
+    }
+    const hasStatic = raw.wsHeaders.headers !== undefined && raw.wsHeaders.headers !== null;
+    const staticNormalized = hasStatic ? normalizeUpgradeHeaders(raw.wsHeaders.headers, `wsHeaders.headers in ${sourcePath}`) : {};
+    if (!hasHeadersFile && !hasCommand && Object.keys(staticNormalized).length === 0) {
+      throw new Error(`Invalid wsHeaders in ${sourcePath}: must provide headersFile, command, or non-empty headers`);
+    }
+  }
+  const extraWatchFiles = [];
+  if (typeof raw.wsHeaders?.headersFile === 'string' && raw.wsHeaders.headersFile.trim()) {
+    extraWatchFiles.push(raw.wsHeaders.headersFile.trim());
+  }
   return {
     ...raw,
     namespace,
     sourcePath,
-    watchFiles: Array.isArray(raw.watchFiles) ? raw.watchFiles.map(String) : [],
+    watchFiles: [...(Array.isArray(raw.watchFiles) ? raw.watchFiles.map(String) : []), ...extraWatchFiles],
   };
 }
 
@@ -342,6 +371,32 @@ export function resolveConnectorEntryAuthSpec(entry) {
     }
   }
   return authSpec;
+}
+
+/**
+ * Re-reads an entry's latest `wsHeaders` block from its source JSON file on demand (supporting
+ * single-namespace files, `namespaces[ns]`, and `connectors[]`), falling back to `entry.wsHeaders`.
+ */
+export function resolveConnectorEntryWsHeadersSpec(entry) {
+  let headersSpec = entry?.wsHeaders || null;
+  if (entry?.sourcePath && existsSync(entry.sourcePath)) {
+    try {
+      const latest = readVersionedState(entry.sourcePath, { label: entry.sourcePath });
+      if (latest && typeof latest === 'object') {
+        if (entry.namespace && latest.namespaces && typeof latest.namespaces === 'object' && Object.hasOwn(latest.namespaces, entry.namespace)) {
+          headersSpec = latest.namespaces[entry.namespace]?.wsHeaders || null;
+        } else if (entry.namespace && Array.isArray(latest.connectors)) {
+          const hit = latest.connectors.find(c => c && c.namespace === entry.namespace);
+          if (hit) headersSpec = hit.wsHeaders || null;
+        } else if (!latest.namespaces && !Array.isArray(latest.connectors)) {
+          headersSpec = latest.wsHeaders || null;
+        }
+      }
+    } catch (err) {
+      if (/Unsupported schemaVersion/u.test(err?.message || '')) throw err;
+    }
+  }
+  return headersSpec;
 }
 
 const NON_FALLBACK_AUTH_RE = /(?:unauthorized|forbidden|grant|denied|signature|expired|replay|nonce|auth rejected|auth refused|auth-invalid|auth-missing|jwt-)/iu;

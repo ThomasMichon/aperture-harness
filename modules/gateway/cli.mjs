@@ -12,11 +12,12 @@ import {
 import {
   createAutheliaVerifier, createJwtVerifier, createMultiVerifier, createStaticTokenVerifier, generateAdminKeyPair, signAdminGrant,
 } from './auth.mjs';
-import { openStdioCommandCarrier } from './carriers.mjs';
+import { mergeUpgradeHeaders, normalizeUpgradeHeaders, openStdioCommandCarrier } from './carriers.mjs';
 import { readVersionedState } from '../state-contract.mjs';
 import { createGatewayConnector, defaultConnectorPipe } from './connector.mjs';
 import {
-  loadGatewayConnectorEntries, openSshTransportWithFallback, registerLocalVaultForwarder, resolveConnectorEntryAuthSpec,
+  loadGatewayConnectorEntries, openSshTransportWithFallback, registerLocalVaultForwarder,
+  resolveConnectorEntryAuthSpec, resolveConnectorEntryWsHeadersSpec,
 } from './multi-connect.mjs';
 import { assertValidName } from './protocol.mjs';
 import { createGatewayHub } from './server.mjs';
@@ -363,6 +364,160 @@ function resolveAuthSpecAsync(authSpec, activeChildren = null) {
   return Promise.reject(new Error('Auth config must provide tokenFile, command, or token'));
 }
 
+const UNSAFE_WIN_BATCH_RE = /[\r\n\0"&|<>^%!]/u;
+
+// Async on-demand WebSocket upgrade headers resolver (e.g., for Cloudflare Access Service Tokens
+// or reverse-proxy edge auth headers) without embedding static secrets in gateway-connector.json.
+export async function resolveWsHeadersSpecAsync(wsHeadersSpec, activeChildren = null) {
+  if (wsHeadersSpec === null || wsHeadersSpec === undefined) return {};
+  if (typeof wsHeadersSpec !== 'object' || Array.isArray(wsHeadersSpec)) {
+    throw new Error('wsHeaders config must be an object');
+  }
+  const hasHeadersFile = typeof wsHeadersSpec.headersFile === 'string' && wsHeadersSpec.headersFile.trim().length > 0;
+  const hasCommand = typeof wsHeadersSpec.command === 'string' && wsHeadersSpec.command.trim().length > 0;
+  if (hasHeadersFile && hasCommand) {
+    throw new Error('wsHeaders config cannot specify both headersFile and command');
+  }
+  const base = wsHeadersSpec.headers !== undefined && wsHeadersSpec.headers !== null
+    ? normalizeUpgradeHeaders(wsHeadersSpec.headers, 'wsHeaders.headers')
+    : {};
+
+  if (hasHeadersFile) {
+    const filePath = resolve(wsHeadersSpec.headersFile.trim());
+    if (!existsSync(filePath)) throw new Error(`wsHeaders headersFile not found: ${filePath}`);
+    let parsed;
+    try {
+      const rawText = readFileSync(filePath, 'utf8').replace(/^\uFEFF/u, '');
+      parsed = JSON.parse(rawText);
+    } catch {
+      throw new Error(`Failed to parse wsHeaders headersFile ${filePath}: invalid JSON`);
+    }
+    return mergeUpgradeHeaders(base, normalizeUpgradeHeaders(parsed, 'wsHeaders.headersFile'));
+  }
+
+  if (hasCommand) {
+    const cmd = wsHeadersSpec.command.trim();
+    const args = Array.isArray(wsHeadersSpec.args) ? wsHeadersSpec.args.map(String) : [];
+    const env = buildAuthCmdCleanEnv([dirname(cmd)]);
+    const isWinCmd = process.platform === 'win32' && /\.(?:cmd|bat)$/iu.test(cmd);
+    let spawnExe = cmd;
+    let spawnArgs = args;
+    let spawnExtra = {};
+    if (isWinCmd) {
+      if (UNSAFE_WIN_BATCH_RE.test(cmd)) {
+        throw new Error(`Unsafe Windows batch wsHeaders command path: "${cmd}"`);
+      }
+      for (const a of args) {
+        if (UNSAFE_WIN_BATCH_RE.test(a)) {
+          throw new Error('Unsafe argument for Windows batch wsHeaders command');
+        }
+      }
+      const quoteCmd = s => (s === '' || /[\s,;=]/u.test(s) ? `"${s.replace(/\\+$/u, m => m + m)}"` : s);
+      const sysRoot = env.SYSTEMROOT || env.WINDIR || 'C:\\Windows';
+      spawnExe = join(sysRoot, 'System32', 'cmd.exe');
+      spawnArgs = ['/d', '/s', '/c', `"${[quoteCmd(cmd), ...args.map(quoteCmd)].join(' ')}"`];
+      spawnExtra = { windowsVerbatimArguments: true };
+    }
+    const rawOut = await new Promise((resolvePromise, rejectPromise) => {
+      const child = spawn(spawnExe, spawnArgs, {
+        env,
+        windowsHide: true,
+        shell: false,
+        stdio: ['ignore', 'pipe', 'ignore'],
+        ...spawnExtra,
+      });
+      let terminatingChild = false;
+      const terminateChildTree = () => {
+        if (terminatingChild) return;
+        terminatingChild = true;
+        try { child.stdout?.destroy(); } catch {}
+        if (isWinCmd && child.pid && child.exitCode === null) {
+          try {
+            const sysRoot = env.SYSTEMROOT || env.WINDIR || 'C:\\Windows';
+            const killer = spawn(join(sysRoot, 'System32', 'taskkill.exe'), ['/PID', String(child.pid), '/T', '/F'], {
+              env,
+              windowsHide: true,
+              shell: false,
+              stdio: 'ignore',
+            });
+            const kt = setTimeout(() => {
+              try { killer.kill(); } catch {}
+              if (child.exitCode === null) { try { child.kill(); } catch {} }
+            }, 3000);
+            kt.unref();
+            killer.once('exit', () => {
+              clearTimeout(kt);
+              if (child.exitCode === null) { try { child.kill(); } catch {} }
+            });
+            killer.once('error', () => {
+              clearTimeout(kt);
+              if (child.exitCode === null) { try { child.kill(); } catch {} }
+            });
+            return;
+          } catch {}
+        }
+        if (child.exitCode === null) { try { child.kill(); } catch {} }
+      };
+      const trackedHandle = {
+        get exitCode() { return child.exitCode; },
+        kill: terminateChildTree,
+      };
+      activeChildren?.add(trackedHandle);
+      const untrack = () => activeChildren?.delete(trackedHandle);
+      let stdoutBytes = 0;
+      const stdoutChunks = [];
+      let settled = false;
+      const finish = (ok, val) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (ok) resolvePromise(val); else rejectPromise(val);
+      };
+      const timer = setTimeout(() => {
+        terminateChildTree();
+        finish(false, new Error(`wsHeaders command timed out after 30000ms: ${cmd}`));
+      }, 30_000);
+      timer.unref();
+      child.stdout.on('data', c => {
+        const buf = Buffer.isBuffer(c) ? c : Buffer.from(c);
+        stdoutBytes += buf.length;
+        if (stdoutBytes > 64 * 1024) {
+          terminateChildTree();
+          finish(false, new Error('wsHeaders command output exceeded 64 KiB limit'));
+          return;
+        }
+        stdoutChunks.push(buf);
+      });
+      child.on('error', err => {
+        untrack();
+        finish(false, err);
+      });
+      child.on('close', code => {
+        untrack();
+        if (code !== 0) {
+          finish(false, new Error(`wsHeaders command failed with exit code ${code}`));
+          return;
+        }
+        const trimmed = Buffer.concat(stdoutChunks).toString('utf8').replace(/^\uFEFF/u, '').trim();
+        if (!trimmed) {
+          finish(false, new Error('wsHeaders command returned empty output'));
+          return;
+        }
+        finish(true, trimmed);
+      });
+    });
+    let parsed;
+    try {
+      parsed = JSON.parse(rawOut);
+    } catch {
+      throw new Error('wsHeaders command did not return a valid JSON object');
+    }
+    return mergeUpgradeHeaders(base, normalizeUpgradeHeaders(parsed, 'wsHeaders.command'));
+  }
+
+  return base;
+}
+
 // On-demand auth resolver for Gateway connectors: never freezes credentials at startup and never
 // reads ambient env vars. Re-reads `tokenFile`, invokes an explicit `command`, or re-reads `cfgPath`
 // fresh on every connection attempt.
@@ -563,6 +718,12 @@ export async function main(argv) {
   if (command === 'serve') {
     const cfgPath = flags.config || (dataDir ? join(dataDir, 'gateway-hub.json') : null);
     if (!cfgPath) throw new Error('Usage: gateway serve --config <gateway-hub.json>');
+    if (flags['healthz-mode'] !== undefined) {
+      const cliHealthzMode = String(flags['healthz-mode']);
+      if (cliHealthzMode !== 'full' && cliHealthzMode !== 'minimal') {
+        throw new Error(`Invalid --healthz-mode value: "${cliHealthzMode}" (expected "full" or "minimal")`);
+      }
+    }
 
     let terminating = false;
     let activeClose = null;
@@ -593,6 +754,9 @@ export async function main(argv) {
           }
           if (c.path !== undefined && (typeof c.path !== 'string' || !c.path.startsWith('/'))) {
             throw new Error(`Invalid gateway-hub path: ${c.path}`);
+          }
+          if (c.healthzMode !== undefined && c.healthzMode !== 'full' && c.healthzMode !== 'minimal') {
+            throw new Error(`Invalid gateway-hub healthzMode: ${c.healthzMode} (expected "full" or "minimal")`);
           }
           if (c.state !== undefined && c.state !== null) {
             if (typeof c.state !== 'string' && typeof c.state !== 'object') {
@@ -632,10 +796,16 @@ export async function main(argv) {
         }
       }
 
+      const healthzMode = flags['healthz-mode'] !== undefined ? String(flags['healthz-mode']) : (cfg.healthzMode || 'full');
+      if (healthzMode !== 'full' && healthzMode !== 'minimal') {
+        throw new Error(`Invalid --healthz-mode value: "${healthzMode}" (expected "full" or "minimal")`);
+      }
+
       const hub = createGatewayHub({
         verifyAuth: buildVerifierFromConfig(cfg.auth),
         heartbeatTimeoutMs: cfg.heartbeatTimeoutMs ?? 90_000,
         path: cfg.path || '/gw',
+        healthzMode,
         stateStore,
         statePolicy: stateCfg?.policy || {},
         providerPolicy: cfg.providerPolicy || {},
@@ -679,6 +849,7 @@ export async function main(argv) {
         host: addr.address,
         port: addr.port,
         path: cfg.path || '/gw',
+        healthzMode,
         ...(stateStore ? { statePath: stateStore.statePath, stateRevision: stateStore.revision, stateStandby: stateStore.standby } : {}),
       }));
 
@@ -761,6 +932,9 @@ export async function main(argv) {
       if (typeof entry.auth?.tokenFile === 'string' && entry.auth.tokenFile.trim()) {
         watchSet.add(entry.auth.tokenFile.trim());
       }
+      if (typeof entry.wsHeaders?.headersFile === 'string' && entry.wsHeaders.headersFile.trim()) {
+        watchSet.add(entry.wsHeaders.headersFile.trim());
+      }
       const watchHashes = [...watchSet].sort().map(p => [p, hashOptionalFile(p)]);
       return JSON.stringify({
         sourcePath: entry.sourcePath || null,
@@ -768,6 +942,7 @@ export async function main(argv) {
         namespace: entry.namespace || null,
         endpoints: entry.endpoints || null,
         carrier: entry.carrier || null,
+        wsHeaders: entry.wsHeaders || null,
         auth: entry.auth || null,
         ssh: entry.ssh || null,
         vaultRelay: entry.vaultRelay || null,
@@ -1061,6 +1236,9 @@ export async function main(argv) {
           machineId: entry.machineId,
           endpoints: entry.endpoints,
           openCarrier,
+          getHeaders: entry.wsHeaders
+            ? () => resolveWsHeadersSpecAsync(resolveConnectorEntryWsHeadersSpec(entry), activeAuthChildren)
+            : null,
           getAuth: () => resolveAuthSpecAsync(resolveConnectorEntryAuthSpec(entry), activeAuthChildren),
           pipePath,
           allowOfflineStart: true,
