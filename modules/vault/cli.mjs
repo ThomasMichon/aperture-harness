@@ -157,6 +157,16 @@ export async function main(argv) {
   const relayScope = typeof flags['relay-scope'] === 'string'
     ? flags['relay-scope']
     : (command === 'serve' && typeof flags.scope === 'string' ? flags.scope : 'default');
+  const clientTransportOpts = {
+    pipePath: pipeOpt,
+    runtimeDir,
+    scopeKey: relayScope,
+    ...(typeof flags['gateway-pipe'] === 'string' ? { gatewayPipePath: flags['gateway-pipe'] } : {}),
+    ...(typeof flags['gateway-namespace'] === 'string' ? { gatewayNamespace: flags['gateway-namespace'] } : {}),
+    ...(typeof flags['gateway-machine'] === 'string' ? { gatewayMachine: flags['gateway-machine'] } : {}),
+    ...(typeof flags['gateway-role'] === 'string' ? { gatewayRole: flags['gateway-role'] } : {}),
+    ...(typeof flags['gateway-runtime-dir'] === 'string' ? { gatewayRuntimeDir: flags['gateway-runtime-dir'] } : {}),
+  };
 
   if (!command || command === 'help' || command === '--help' || flags.help) {
     console.log([
@@ -242,7 +252,7 @@ export async function main(argv) {
   }
 
   if (command === 'status') {
-    const res = await getVaultStatus({ pipePath: pipeOpt, runtimeDir, scopeKey: relayScope });
+    const res = await getVaultStatus(clientTransportOpts);
     if (!res.ok) {
       const cfg = loadVaultConfig(configPath);
       console.log(JSON.stringify({
@@ -259,9 +269,14 @@ export async function main(argv) {
   }
 
   if (command === 'providers') {
-    const res = await listVaultProviders({ pipePath: pipeOpt, runtimeDir, scopeKey: relayScope });
+    const res = await listVaultProviders(clientTransportOpts);
     if (res.ok) {
       console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+    if (clientTransportOpts.gatewayPipePath || clientTransportOpts.gatewayNamespace) {
+      console.error(JSON.stringify(res, null, 2));
+      process.exitCode = 1;
       return;
     }
     // Offline fallback: enumerate local provider registry directly without requiring the daemon.
@@ -314,7 +329,7 @@ export async function main(argv) {
       noCache: parseBoolFlag(flags['no-cache'], 'no-cache'),
     };
     const fn = command === 'authorize' ? authorizeTarget : requestVaultToken;
-    const res = await fn(req, { pipePath: pipeOpt, runtimeDir, scopeKey: relayScope });
+    const res = await fn(req, clientTransportOpts);
     if (!res.ok) {
       console.error(JSON.stringify(res, null, 2));
       process.exitCode = 1;
@@ -329,7 +344,7 @@ export async function main(argv) {
   }
 
   if (command === 'evict') {
-    const res = await evictVaultCache({ bindingId: typeof flags.binding === 'string' ? flags.binding : null }, { pipePath: pipeOpt, runtimeDir, scopeKey: relayScope });
+    const res = await evictVaultCache({ bindingId: typeof flags.binding === 'string' ? flags.binding : null }, clientTransportOpts);
     console.log(JSON.stringify(res, null, 2));
     if (!res.ok) process.exitCode = 1;
     return;

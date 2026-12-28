@@ -370,4 +370,35 @@ describe('ssh-config and admin-broker', () => {
     const emittedSddl = readSddl(emittedConf);
     assert.doesNotMatch(emittedSddl, /;(?:OW|S-1-3-4)\)/u, `Windows SSH config retained OWNER RIGHTS in SDDL: ${emittedSddl}`);
   });
+
+  test('directFallback emits --fallback-host on user SSH blocks only (never admin)', () => {
+    const fbManifest = {
+      schemaVersion: 1,
+      harnessId: 'lan-fleet',
+      namespace: 'home',
+      gateway: { endpoints: ['wss://lan-gw.example.org/gw', 'wss://cloud-gw.example.org/gw'] },
+      machines: {
+        box1: {
+          user: 'op',
+          adminUser: 'op',
+          roles: ['user', 'admin'],
+          directFallback: { host: '192.0.2.10', port: 2222 },
+        },
+      },
+    };
+    const fbSshDir = join(root, 'fb-ssh');
+    const res = emitSshConfigFragments({
+      manifests: [fbManifest],
+      sshDir: fbSshDir,
+      gatewayStubPath: stubPath,
+      policy: { conflictPolicy: 'namespace-only' },
+      apply: true,
+    });
+    assert.equal(res.ok, true);
+    const conf = readFileSync(res.plannedFiles.home.path, 'utf8');
+    const userBlock = conf.split('Host agw.home.box1.admin')[0];
+    const adminBlock = conf.split('Host agw.home.box1.admin')[1];
+    assert.match(userBlock, /--fallback-host 192\.0\.2\.10 --fallback-port 2222/u);
+    assert.doesNotMatch(adminBlock, /--fallback-host/u, 'Admin SSH blocks must never emit direct-LAN fallback');
+  });
 });

@@ -217,6 +217,7 @@ export function createAutheliaVerifier({
   subjectClaim = 'preferred_username',
   clockSkewSec = 30,
   jwksCacheTtlMs = 300_000,
+  jwksStaleGraceMs = 86_400_000,
   jwksRefreshCooldownMs = 10_000,
   fetchTimeoutMs = 10_000,
   fetchImpl = null,
@@ -234,6 +235,9 @@ export function createAutheliaVerifier({
     : null;
   if (!Number.isFinite(jwksCacheTtlMs) || jwksCacheTtlMs <= 0) {
     throw new Error('jwksCacheTtlMs must be a positive finite number');
+  }
+  if (!Number.isFinite(jwksStaleGraceMs) || jwksStaleGraceMs < 0) {
+    throw new Error('jwksStaleGraceMs must be a non-negative finite number');
   }
   if (!Number.isFinite(jwksRefreshCooldownMs) || jwksRefreshCooldownMs < 0) {
     throw new Error('jwksRefreshCooldownMs must be a non-negative finite number');
@@ -261,6 +265,7 @@ export function createAutheliaVerifier({
 
   let discoveredJwksUri = normalizedJwksUri;
   let cachedKeys = null;
+  let cachedAtMs = 0;
   let cacheExpiresAt = 0;
   let lastForcedRefreshMs = 0;
   let inFlight = null;
@@ -343,13 +348,24 @@ export function createAutheliaVerifier({
     if (inFlight) return inFlight;
     if (forceRefresh) lastForcedRefreshMs = now;
     inFlight = (async () => {
-      const { url, cacheable } = await resolveJwksUrl();
-      const doc = await fetchJson(url);
-      const entries = parseJwksDocument(doc);
-      if (cacheable) discoveredJwksUri = url;
-      cachedKeys = entries;
-      cacheExpiresAt = Date.now() + jwksCacheTtlMs;
-      return entries;
+      try {
+        const { url, cacheable } = await resolveJwksUrl();
+        const doc = await fetchJson(url);
+        const entries = parseJwksDocument(doc);
+        if (cacheable) discoveredJwksUri = url;
+        cachedKeys = entries;
+        cachedAtMs = Date.now();
+        cacheExpiresAt = cachedAtMs + jwksCacheTtlMs;
+        return entries;
+      } catch (err) {
+        // Resilient stale-key fallback when the IdP JWKS endpoint is temporarily unreachable
+        // (e.g. IdP host rebooting): keep verifying signatures against previously verified keys
+        // within `jwksStaleGraceMs` while continuing to enforce JWT exp/nbf/iss/aud/groups strictly.
+        if (!forceRefresh && cachedKeys && jwksStaleGraceMs > 0 && (Date.now() - cachedAtMs) <= jwksStaleGraceMs) {
+          return cachedKeys;
+        }
+        throw err;
+      }
     })();
     try {
       return await inFlight;
@@ -429,6 +445,34 @@ export function createAutheliaVerifier({
     } catch (err) {
       return { ok: false, code: 'jwt-invalid', message: err.message };
     }
+  };
+}
+
+// Composite verifier trying an ordered list of verifiers (e.g. local Ed25519/RS256 JWT +
+// Authelia OIDC/JWKS) so a Gateway Hub remains resilient across identity-provider outages.
+// Fails closed if every verifier rejects the credentials.
+export function createMultiVerifier(verifiers) {
+  if (!Array.isArray(verifiers) || verifiers.length === 0 || verifiers.some(v => typeof v !== 'function')) {
+    throw new Error('createMultiVerifier requires a non-empty array of verifier functions');
+  }
+  return async ctx => {
+    let lastFailure = { ok: false, code: 'auth-invalid', message: 'Authentication failed' };
+    for (let i = 0; i < verifiers.length; i++) {
+      let res;
+      try {
+        res = await verifiers[i](ctx);
+      } catch (err) {
+        lastFailure = { ok: false, code: 'auth-error', message: err?.message || String(err) };
+        continue;
+      }
+      if (res && res.ok) {
+        return { ...res, verifierIndex: i };
+      }
+      if (res && typeof res === 'object') {
+        lastFailure = res;
+      }
+    }
+    return lastFailure;
   };
 }
 

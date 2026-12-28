@@ -219,6 +219,18 @@ export function validateHarnessManifest(raw) {
         trustedAdminKeys[kId] = pem.trim();
       }
     }
+    let directFallback = null;
+    if (spec.directFallback !== undefined && spec.directFallback !== null) {
+      if (typeof spec.directFallback !== 'object' || Array.isArray(spec.directFallback)) {
+        throw new Error(`Invalid directFallback for "${machineId}": expected { host, port? }`);
+      }
+      const fbHost = assertSafeSshToken(String(spec.directFallback.host || '').trim(), 'directFallback.host');
+      const fbPort = spec.directFallback.port === undefined ? 22 : Number(spec.directFallback.port);
+      if (!Number.isSafeInteger(fbPort) || fbPort < 1 || fbPort > 65535) {
+        throw new Error(`Invalid directFallback.port "${spec.directFallback.port}" for "${machineId}"`);
+      }
+      directFallback = { host: fbHost, port: fbPort };
+    }
     machines[machineId] = {
       machineId,
       user,
@@ -230,6 +242,7 @@ export function validateHarnessManifest(raw) {
       shortAlias,
       extraAliases,
       trustedAdminKeys,
+      directFallback,
       gateway: spec.gateway ? {
         endpoints: Array.isArray(spec.gateway.endpoints) ? spec.gateway.endpoints.map(String) : gateway.endpoints,
         authScheme: typeof spec.gateway.authScheme === 'string' ? spec.gateway.authScheme : gateway.authScheme,
@@ -619,6 +632,12 @@ export function renderNamespaceSshFragment({
     ];
     if (b.role === 'admin' && safeGrantCache) {
       proxyArgs.push('--grant-cache', `"${safeGrantCache}"`);
+    }
+    if (b.role === 'user' && b.spec.directFallback) {
+      proxyArgs.push('--fallback-host', b.spec.directFallback.host);
+      if (b.spec.directFallback.port !== 22) {
+        proxyArgs.push('--fallback-port', String(b.spec.directFallback.port));
+      }
     }
     lines.push(`Host ${b.acceptedAliases.join(' ')}`);
     const hostSuffix = b.role === 'admin' ? `.admin.aperture-gw.${namespace}.invalid` : `.aperture-gw.${namespace}.invalid`;

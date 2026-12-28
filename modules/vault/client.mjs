@@ -1,5 +1,7 @@
+import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { createConnection } from 'node:net';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { readVersionedState } from '../state-contract.mjs';
@@ -7,6 +9,58 @@ import { assertValidVaultId, defaultVaultPipe, defaultVaultRuntimeDir, vaultRefu
 
 const DEFAULT_CLIENT_TIMEOUT_MS = 20_000;
 const MAX_RESPONSE_BYTES = 128 * 1024;
+const GW_NAMESPACE_RE = /^[a-z0-9][a-z0-9-]{0,31}$/u;
+
+function defaultGatewayPipePath(scopeKey, runtimeDir = null) {
+  const hash = createHash('sha256').update(String(scopeKey)).digest('hex').slice(0, 16);
+  if (process.platform === 'win32') return `\\\\.\\pipe\\aperture-gw-${hash}`;
+  const baseDir = runtimeDir || process.env.XDG_RUNTIME_DIR || join(tmpdir(), `aperture-gw-${process.getuid?.() ?? 'u'}`);
+  return join(baseDir, `aperture-gw-${hash}.sock`);
+}
+
+function openGatewayPipeStreamDirect(pipePath, { service, role = null, machineId = null, timeoutMs = 15_000 }) {
+  return new Promise((resolvePromise, reject) => {
+    const sock = createConnection(pipePath);
+    let headerBuf = Buffer.alloc(0);
+    let settled = false;
+    const finish = (ok, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (ok) resolvePromise(val); else reject(val);
+    };
+    const timer = setTimeout(() => { sock.destroy(); finish(false, new Error('Gateway pipe open-stream timeout')); }, timeoutMs);
+    timer.unref();
+    const onData = chunk => {
+      headerBuf = headerBuf.length ? Buffer.concat([headerBuf, chunk]) : chunk;
+      const nl = headerBuf.indexOf(0x0a);
+      if (nl === -1) {
+        if (headerBuf.length > 64 * 1024) {
+          sock.destroy();
+          finish(false, new Error('Gateway pipe handshake exceeded limit'));
+        }
+        return;
+      }
+      sock.off('data', onData);
+      const rest = headerBuf.subarray(nl + 1);
+      let resp;
+      try { resp = JSON.parse(headerBuf.subarray(0, nl).toString('utf8')); }
+      catch (err) { sock.destroy(); finish(false, err); return; }
+      if (!resp.ok) {
+        sock.destroy();
+        finish(false, new Error(resp.message || resp.error || resp.code || 'Gateway stream refused'));
+        return;
+      }
+      finish(true, { socket: sock, initialData: rest.length ? rest : null });
+    };
+    sock.on('connect', () => {
+      sock.write(`${JSON.stringify({ cmd: 'open', service, role, machineId })}\n`);
+    });
+    sock.on('data', onData);
+    sock.on('error', err => finish(false, err));
+    sock.on('close', () => { if (!settled) finish(false, new Error('Gateway pipe closed before handshake')); });
+  });
+}
 
 export function activeVaultPointerPath(runtimeDir, scopeKey = 'default') {
   const safeScope = assertValidVaultId(scopeKey || 'default', 'scope');
@@ -152,16 +206,133 @@ export function requestVaultOverGatewayStream(stream, req, { timeoutMs = DEFAULT
   });
 }
 
+/**
+ * Sends a single Vault RPC through a local Aperture Gateway Connector pipe to a central
+ * Vault relay provider (`service: "vault"`, `role: "user"`) registered on Gateway.
+ */
+export async function requestVaultOverGatewayPipe(req, {
+  gatewayPipePath = null,
+  gatewayRuntimeDir = null,
+  gatewayNamespace = null,
+  gatewayMachine = null,
+  gatewayRole = 'user',
+  gatewayService = 'vault',
+  timeoutMs = DEFAULT_CLIENT_TIMEOUT_MS,
+} = {}) {
+  let targetPipe = typeof gatewayPipePath === 'string' && gatewayPipePath.trim() ? gatewayPipePath.trim() : null;
+  if (!targetPipe) {
+    let ns = null;
+    if (gatewayNamespace) {
+      ns = String(gatewayNamespace).trim();
+      if (!GW_NAMESPACE_RE.test(ns)) {
+        return vaultRefusal('invalid_request', `Invalid gateway namespace: "${gatewayNamespace}"`);
+      }
+    }
+    const rt = gatewayRuntimeDir || process.env.SWITCHFRAME_RUNTIME_DIR || null;
+    if (rt) {
+      const ptrPath = ns ? join(rt, `active-connector-${ns}.json`) : join(rt, 'active-connector.json');
+      if (existsSync(ptrPath)) {
+        try {
+          const info = readVersionedState(ptrPath, { label: ptrPath });
+          if ((!ns || info?.namespace === ns) && typeof info?.pipePath === 'string' && info.pipePath.trim()) {
+            targetPipe = info.pipePath.trim();
+          }
+        } catch { /* Fall through to deterministic pipe name. */ }
+      }
+    }
+    if (!targetPipe) {
+      targetPipe = defaultGatewayPipePath(ns ? `${ns}:local` : 'local', rt);
+    }
+  }
+
+  let opened;
+  try {
+    opened = await openGatewayPipeStreamDirect(targetPipe, {
+      service: gatewayService,
+      role: gatewayRole,
+      machineId: gatewayMachine || null,
+      timeoutMs,
+    });
+  } catch (err) {
+    return vaultRefusal('provider_unavailable', `Central Gateway Vault relay unreachable (${err.message})`, {
+      hint: 'Verify the Gateway Connector and central Vault relay provider are connected',
+      retryable: true,
+    });
+  }
+
+  const { socket, initialData } = opened;
+  return new Promise(resolvePromise => {
+    let settled = false;
+    let buf = '';
+    const decoder = new StringDecoder('utf8');
+    const finish = result => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { socket.destroy(); } catch {}
+      resolvePromise(result);
+    };
+    const timer = setTimeout(() => {
+      finish(vaultRefusal('provider_unavailable', `Central Gateway Vault request timed out after ${timeoutMs} ms`, { retryable: true }));
+    }, timeoutMs);
+    timer.unref();
+
+    const processChunk = chunk => {
+      if (settled || !chunk?.length) return;
+      buf += decoder.write(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      if (Buffer.byteLength(buf, 'utf8') > MAX_RESPONSE_BYTES) {
+        finish(vaultRefusal('provider_unavailable', 'Central Gateway Vault response exceeded size limit'));
+        return;
+      }
+      const nl = buf.indexOf('\n');
+      if (nl !== -1) {
+        try { finish(JSON.parse(buf.slice(0, nl).trim())); }
+        catch { finish(vaultRefusal('provider_unavailable', 'Central Gateway Vault returned malformed JSON')); }
+      }
+    };
+
+    socket.on('data', processChunk);
+    socket.on('error', err => {
+      finish(vaultRefusal('provider_unavailable', `Central Gateway Vault stream error: ${err.message}`, { retryable: true }));
+    });
+    socket.on('close', () => {
+      buf += decoder.end();
+      const nl = buf.indexOf('\n');
+      if (!settled && nl !== -1) {
+        try { finish(JSON.parse(buf.slice(0, nl).trim())); return; } catch {}
+      }
+      if (!settled) {
+        finish(vaultRefusal('provider_unavailable', 'Central Gateway Vault stream closed before reply', { retryable: true }));
+      }
+    });
+
+    if (initialData?.length) processChunk(initialData);
+    if (!settled) {
+      try { socket.write(`${JSON.stringify(req)}\n`); }
+      catch (err) {
+        finish(vaultRefusal('provider_unavailable', `Failed writing Central Gateway Vault request: ${err.message}`, { retryable: true }));
+      }
+    }
+  });
+}
+
+function dispatchVaultRequest(req, opts = {}) {
+  if (opts?.gatewayPipePath || opts?.gatewayNamespace) {
+    return requestVaultOverGatewayPipe(req, opts);
+  }
+  return requestVaultRelay(req, opts);
+}
+
 export function getVaultStatus(opts = {}) {
-  return requestVaultRelay({ op: 'status' }, opts);
+  return dispatchVaultRequest({ op: 'status' }, opts);
 }
 
 export function listVaultProviders(opts = {}) {
-  return requestVaultRelay({ op: 'providers' }, opts);
+  return dispatchVaultRequest({ op: 'providers' }, opts);
 }
 
 export function authorizeTarget({ bindingId = null, targetUrl = null, audience = null, scopes = [], account = null, noCache = false } = {}, opts = {}) {
-  return requestVaultRelay({
+  return dispatchVaultRequest({
     op: 'authorize',
     headerOnly: true,
     ...(bindingId ? { bindingId } : {}),
@@ -174,7 +345,7 @@ export function authorizeTarget({ bindingId = null, targetUrl = null, audience =
 }
 
 export function requestVaultToken({ bindingId = null, targetUrl = null, audience = null, scopes = [], account = null, noCache = false } = {}, opts = {}) {
-  return requestVaultRelay({
+  return dispatchVaultRequest({
     op: 'token',
     ...(bindingId ? { bindingId } : {}),
     ...(targetUrl ? { targetUrl } : {}),
@@ -186,7 +357,7 @@ export function requestVaultToken({ bindingId = null, targetUrl = null, audience
 }
 
 export function evictVaultCache({ bindingId = null } = {}, opts = {}) {
-  return requestVaultRelay({
+  return dispatchVaultRequest({
     op: 'evict',
     ...(bindingId ? { bindingId } : {}),
   }, opts);

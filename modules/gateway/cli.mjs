@@ -10,11 +10,14 @@ import {
   requestAdminGrant, revokeCachedAdminGrants,
 } from './admin-broker.mjs';
 import {
-  createAutheliaVerifier, createJwtVerifier, createStaticTokenVerifier, generateAdminKeyPair, signAdminGrant,
+  createAutheliaVerifier, createJwtVerifier, createMultiVerifier, createStaticTokenVerifier, generateAdminKeyPair, signAdminGrant,
 } from './auth.mjs';
 import { openStdioCommandCarrier } from './carriers.mjs';
 import { readVersionedState } from '../state-contract.mjs';
 import { createGatewayConnector, defaultConnectorPipe } from './connector.mjs';
+import {
+  loadGatewayConnectorEntries, openSshTransportWithFallback, registerLocalVaultForwarder, resolveConnectorEntryAuthSpec,
+} from './multi-connect.mjs';
 import { assertValidName } from './protocol.mjs';
 import { createGatewayHub } from './server.mjs';
 import { openPipeStream, registerDualTierSshProviders, sendLocalGatewayIpc } from './ssh-bridge.mjs';
@@ -262,20 +265,8 @@ export function buildAuthCmdCleanEnv(extraPath = []) {
   return env;
 }
 
-// On-demand auth resolver for Gateway connectors: never freezes credentials at startup and never
-// reads ambient env vars. Re-reads `tokenFile`, invokes an explicit `command`, or re-reads `cfgPath`
-// fresh on every connection attempt.
-export function resolveConnectorAuthOnDemand(cfgPath, fallbackAuth = null) {
-  let authSpec = fallbackAuth;
-  if (cfgPath && existsSync(cfgPath)) {
-    try {
-      const latest = readJsonFile(cfgPath);
-      if (latest && typeof latest.auth === 'object' && latest.auth) authSpec = latest.auth;
-    } catch (err) {
-      if (/Unsupported schemaVersion/u.test(err?.message || '')) throw err;
-      /* Keep fallbackAuth if config is mid-edit. */
-    }
-  }
+// Helper: evaluates an authSpec directly without re-reading disk (shared by single- and multi-namespace connectors).
+function resolveAuthSpec(authSpec) {
   if (!authSpec || typeof authSpec !== 'object') {
     throw new Error('No gateway auth configuration available yet');
   }
@@ -308,6 +299,23 @@ export function resolveConnectorAuthOnDemand(cfgPath, fallbackAuth = null) {
     return { scheme, token: authSpec.token.trim() };
   }
   throw new Error('Auth config must provide tokenFile, command, or token');
+}
+
+// On-demand auth resolver for Gateway connectors: never freezes credentials at startup and never
+// reads ambient env vars. Re-reads `tokenFile`, invokes an explicit `command`, or re-reads `cfgPath`
+// fresh on every connection attempt.
+export function resolveConnectorAuthOnDemand(cfgPath, fallbackAuth = null) {
+  let authSpec = fallbackAuth;
+  if (cfgPath && existsSync(cfgPath)) {
+    try {
+      const latest = readJsonFile(cfgPath);
+      if (latest && typeof latest.auth === 'object' && latest.auth) authSpec = latest.auth;
+    } catch (err) {
+      if (/Unsupported schemaVersion/u.test(err?.message || '')) throw err;
+      /* Keep fallbackAuth if config is mid-edit. */
+    }
+  }
+  return resolveAuthSpec(authSpec);
 }
 
 function isPidAlive(pid) {
@@ -372,6 +380,12 @@ function buildVerifierFromConfig(authCfg) {
   if (authCfg.scheme === 'authelia') {
     const pem = authCfg.publicKeyPem || (authCfg.publicKeyPath ? readFileSync(authCfg.publicKeyPath, 'utf8') : null);
     return createAutheliaVerifier({ ...authCfg, publicKeyPem: pem });
+  }
+  if (authCfg.scheme === 'multi') {
+    if (!Array.isArray(authCfg.verifiers) || authCfg.verifiers.length === 0) {
+      throw new Error('Auth scheme "multi" requires a non-empty "verifiers" array');
+    }
+    return createMultiVerifier(authCfg.verifiers.map(v => buildVerifierFromConfig(v)));
   }
   throw new Error(`Unsupported auth scheme: ${authCfg.scheme}`);
 }
@@ -533,10 +547,14 @@ export async function main(argv) {
 
   if (command === 'connect') {
     const cfgPath = flags.config || (dataDir ? join(dataDir, 'gateway-connector.json') : null);
-    if (!cfgPath) throw new Error('Usage: gateway connect --config <gateway-connector.json>');
+    const connectorsDirFlag = typeof flags['connectors-dir'] === 'string' ? flags['connectors-dir'] : null;
+    if (!cfgPath && !connectorsDirFlag) {
+      throw new Error('Usage: gateway connect --config <gateway-connector.json> [--connectors-dir <dir>]');
+    }
 
     let terminating = false;
     let activeDrain = null;
+    const ownedPointerFiles = new Set();
     const shutdown = (reason = 'retired') => {
       if (terminating) return;
       terminating = true;
@@ -549,94 +567,160 @@ export async function main(argv) {
     process.on('SIGTERM', () => shutdown('sigterm'));
     process.on('SIGINT', () => shutdown('sigint'));
 
-    // In-process reload loop: config or suite-cutover changes drain and re-enter standby/connect without exiting!
-    while (!terminating) {
-      const cfg = await waitForValidConfig({
-        cfgPath,
-        runtimeDir,
-        appId: 'gateway-connector',
-        generation,
-        selectionFile,
-        onRetired: () => shutdown('generation-retired'),
-        validate(c) {
-          if (!c || typeof c !== 'object') throw new Error('gateway-connector.json must be an object');
-          assertValidName(c.machineId, 'machineId');
-          if (flags.namespace || c.namespace) assertValidNamespace(flags.namespace || c.namespace);
-          const hasEndpoints = Array.isArray(c.endpoints) && c.endpoints.length > 0;
-          if (c.carrier !== undefined && c.carrier !== null) {
-            if (typeof c.carrier !== 'object' || c.carrier.type !== 'stdio-cmd' || typeof c.carrier.command !== 'string' || !c.carrier.command.trim()) {
-              throw new Error('gateway-connector.json carrier must be { type: "stdio-cmd", command: "<exe>", args?: [...] }');
-            }
-          }
-          if (!hasEndpoints && !c.carrier) throw new Error('gateway-connector.json requires endpoints or a stdio-cmd carrier');
-        },
+    const loadCurrentEntries = () => loadGatewayConnectorEntries({
+      cfgPath,
+      connectorsDir: connectorsDirFlag,
+      defaultNamespace: typeof flags.namespace === 'string' ? flags.namespace : null,
+    });
+
+    const waitForEntries = async () => {
+      try { return loadCurrentEntries(); }
+      catch (err) {
+        writePeerHeartbeat(runtimeDir, 'gateway-connector', generation, 'ready', { standby: true, reason: 'invalid-config', detail: err.message });
+        console.log(JSON.stringify({ event: 'service-awaiting-config', appId: 'gateway-connector', cfgPath, connectorsDir: connectorsDirFlag, detail: err.message }));
+      }
+      return new Promise((resolvePromise, reject) => {
+        let settled = false;
+        const watchers = [];
+        const cleanup = () => {
+          clearInterval(pollTimer);
+          for (const w of watchers) { try { w.close(); } catch {} }
+        };
+        const attempt = () => {
+          if (settled || terminating) return;
+          try {
+            const loaded = loadCurrentEntries();
+            settled = true;
+            cleanup();
+            resolvePromise(loaded);
+          } catch {}
+        };
+        const dirsToWatch = new Set([
+          ...(cfgPath ? [dirname(resolve(cfgPath))] : []),
+          ...(connectorsDirFlag ? [resolve(connectorsDirFlag)] : []),
+          ...(cfgPath ? [join(dirname(resolve(cfgPath)), 'gateway-connectors.d')] : []),
+        ]);
+        for (const d of dirsToWatch) {
+          if (!existsSync(d)) continue;
+          try {
+            const w = watch(d, { persistent: false }, () => attempt());
+            w.on('error', () => {});
+            watchers.push(w);
+          } catch {}
+        }
+        const pollTimer = setInterval(attempt, 15_000);
+        process.once('SIGTERM', () => { if (!settled) { settled = true; cleanup(); reject(new Error('SIGTERM while awaiting config')); } });
+        process.once('SIGINT', () => { if (!settled) { settled = true; cleanup(); reject(new Error('SIGINT while awaiting config')); } });
       });
+    };
+
+    // In-process reload loop: config, drop-in, or suite-cutover changes drain and re-enter standby/connect without exiting!
+    while (!terminating) {
+      const loaded = await waitForEntries();
       if (terminating) break;
 
-      const ns = flags.namespace || cfg.namespace ? assertValidNamespace(flags.namespace || cfg.namespace) : null;
-      const pipeScope = ns ? `${ns}:${cfg.machineId}` : cfg.machineId;
-      // Generation- and namespace-scoped pipe prevents collisions during peer-restart AND parallel harnesses!
-      const pipePath = cfg.pipePath || defaultConnectorPipe(pipeScope, runtimeDir, generation);
-      const drainGraceMs = Number.isSafeInteger(cfg.drainGraceSec) ? cfg.drainGraceSec * 1000 : 15_000;
-      let openCarrier = null;
-      if (cfg.carrier) {
-        const cmd = cfg.carrier.command;
-        const cmdArgs = Array.isArray(cfg.carrier.args) ? cfg.carrier.args.map(String) : [];
-        openCarrier = async () => {
-          const c = openStdioCommandCarrier(cmd, cmdArgs, { env: buildAuthCmdCleanEnv([dirname(cmd)]) });
-          await c.ready;
-          return c;
-        };
-      }
-      const connector = createGatewayConnector({
-        machineId: cfg.machineId,
-        endpoints: cfg.endpoints,
-        openCarrier,
-        getAuth: () => resolveConnectorAuthOnDemand(cfgPath, cfg.auth),
-        pipePath,
-        allowOfflineStart: true,
-      });
-      await connector.start();
-      if (cfg.ssh) {
-        await registerDualTierSshProviders(connector, {
-          machineId: cfg.machineId,
-          generation,
-          userTarget: cfg.ssh.userPort ? { port: cfg.ssh.userPort } : null,
-          adminTarget: cfg.ssh.adminPort ? { port: cfg.ssh.adminPort } : null,
-          trustedAdminKeys: cfg.ssh.trustedAdminKeys || {},
-          allowWildcardTarget: Boolean(cfg.ssh.allowWildcardTarget),
-        });
-      }
-      if (runtimeDir) {
-        const ptrInfo = {
-          machineId: cfg.machineId,
-          namespace: ns,
-          generation,
-          pid: process.pid,
+      const liveSessions = [];
+      const nextPointerFiles = new Set();
+
+      for (const entry of loaded.entries) {
+        const ns = entry.namespace || null;
+        const pipeScope = ns ? `${ns}:${entry.machineId}` : entry.machineId;
+        // Generation- and namespace-scoped pipe prevents collisions during peer-restart AND parallel harnesses!
+        const pipePath = entry.pipePath || defaultConnectorPipe(pipeScope, runtimeDir, generation);
+        const drainGraceMs = Number.isSafeInteger(entry.drainGraceSec) ? entry.drainGraceSec * 1000 : 15_000;
+        let openCarrier = null;
+        if (entry.carrier) {
+          const cmd = entry.carrier.command;
+          const cmdArgs = Array.isArray(entry.carrier.args) ? entry.carrier.args.map(String) : [];
+          openCarrier = async () => {
+            const c = openStdioCommandCarrier(cmd, cmdArgs, { env: buildAuthCmdCleanEnv([dirname(cmd)]) });
+            await c.ready;
+            return c;
+          };
+        }
+        const connector = createGatewayConnector({
+          machineId: entry.machineId,
+          endpoints: entry.endpoints,
+          openCarrier,
+          getAuth: () => resolveAuthSpec(resolveConnectorEntryAuthSpec(entry)),
           pipePath,
-          updatedAt: new Date().toISOString(),
-        };
-        if (ns) atomicWriteJson(join(runtimeDir, `active-connector-${ns}.json`), ptrInfo);
-        else atomicWriteJson(join(runtimeDir, 'active-connector.json'), ptrInfo);
+          allowOfflineStart: true,
+        });
+        await connector.start();
+        if (entry.ssh) {
+          await registerDualTierSshProviders(connector, {
+            machineId: entry.machineId,
+            generation,
+            userTarget: entry.ssh.userPort ? { port: entry.ssh.userPort } : null,
+            adminTarget: entry.ssh.adminPort ? { port: entry.ssh.adminPort } : null,
+            trustedAdminKeys: entry.ssh.trustedAdminKeys || {},
+            allowWildcardTarget: Boolean(entry.ssh.allowWildcardTarget),
+          });
+        }
+        if (entry.vaultRelay && entry.vaultRelay.enabled !== false) {
+          await registerLocalVaultForwarder(connector, entry.vaultRelay, { generation });
+        }
+        if (runtimeDir) {
+          const ptrFile = ns
+            ? join(runtimeDir, `active-connector-${ns}.json`)
+            : join(runtimeDir, 'active-connector.json');
+          atomicWriteJson(ptrFile, {
+            machineId: entry.machineId,
+            namespace: ns,
+            generation,
+            pid: process.pid,
+            pipePath,
+            updatedAt: new Date().toISOString(),
+          });
+          nextPointerFiles.add(ptrFile);
+          ownedPointerFiles.add(ptrFile);
+        }
+        liveSessions.push({ entry, ns, pipePath, drainGraceMs, connector });
+        console.log(JSON.stringify({ event: 'gateway-connector-ready', machineId: entry.machineId, namespace: ns, generation, pipePath, endpoint: connector.endpoint }));
       }
-      writePeerHeartbeat(runtimeDir, 'gateway-connector', generation, 'ready', {
-        pipePath,
-        machineId: cfg.machineId,
-        namespace: ns,
-        activeWork: connector.activeStreamCount,
-      });
-      console.log(JSON.stringify({ event: 'gateway-connector-ready', machineId: cfg.machineId, namespace: ns, generation, pipePath, endpoint: connector.endpoint }));
+
+      // Clean up any pointer files previously written by this process for namespaces removed on reload.
+      for (const oldPtr of [...ownedPointerFiles]) {
+        if (!nextPointerFiles.has(oldPtr)) {
+          try { rmSync(oldPtr, { force: true }); } catch {}
+          ownedPointerFiles.delete(oldPtr);
+        }
+      }
+
+      const buildHeartbeatExtra = () => {
+        const totalActiveWork = liveSessions.reduce((sum, s) => sum + s.connector.activeStreamCount, 0);
+        if (liveSessions.length === 1) {
+          const s = liveSessions[0];
+          return {
+            pipePath: s.pipePath,
+            machineId: s.entry.machineId,
+            namespace: s.ns,
+            activeWork: totalActiveWork,
+          };
+        }
+        const namespaces = {};
+        for (const s of liveSessions) {
+          namespaces[s.ns || 'default'] = {
+            pipePath: s.pipePath,
+            machineId: s.entry.machineId,
+            endpoint: s.connector.endpoint,
+            activeWork: s.connector.activeStreamCount,
+          };
+        }
+        return {
+          multiNamespace: true,
+          namespaces,
+          activeWork: totalActiveWork,
+        };
+      };
+
+      writePeerHeartbeat(runtimeDir, 'gateway-connector', generation, 'ready', buildHeartbeatExtra());
 
       const drainSignalFile = runtimeDir ? join(runtimeDir, 'peers', `gateway-connector-gen${generation}.drain`) : null;
       const drainSignalPoll = drainSignalFile
         ? setInterval(() => {
             if (terminating) return;
-            writePeerHeartbeat(runtimeDir, 'gateway-connector', generation, 'ready', {
-              pipePath,
-              machineId: cfg.machineId,
-              namespace: ns,
-              activeWork: connector.activeStreamCount,
-            });
+            writePeerHeartbeat(runtimeDir, 'gateway-connector', generation, 'ready', buildHeartbeatExtra());
             if (existsSync(drainSignalFile)) {
               shutdown('supervisor-drain-signal');
             }
@@ -646,30 +730,65 @@ export async function main(argv) {
 
       await new Promise(resolveReload => {
         let done = false;
-        const drainConn = async (reason = 'config-changed') => {
+        const dirWatchers = [];
+        const drainAll = async (reason = 'config-changed') => {
           if (done) return;
           done = true;
           if (drainSignalPoll) clearInterval(drainSignalPoll);
           stopConfigWatch();
+          for (const w of dirWatchers) { try { w.close(); } catch {} }
+          const totalActive = liveSessions.reduce((sum, s) => sum + s.connector.activeStreamCount, 0);
           writePeerHeartbeat(runtimeDir, 'gateway-connector', generation, 'draining', {
-            pipePath,
-            activeStreams: connector.activeStreamCount,
-            activeWork: connector.activeStreamCount,
+            ...buildHeartbeatExtra(),
+            activeStreams: totalActive,
             reason,
           });
-          await connector.drain({ graceMs: drainGraceMs });
+          await Promise.allSettled(liveSessions.map(s => s.connector.drain({ graceMs: s.drainGraceMs })));
           resolveReload();
         };
-        activeDrain = drainConn;
-        const watchTargets = [cfgPath, ...(Array.isArray(cfg.watchFiles) ? cfg.watchFiles : [])];
-        const stopConfigWatch = watchConfigFiles(watchTargets, changedPath => {
+        activeDrain = drainAll;
+        const stopConfigWatch = watchConfigFiles(loaded.watchPaths, changedPath => {
           console.log(JSON.stringify({ event: 'gateway-connector-config-changed', path: changedPath }));
-          drainConn('config-changed');
+          drainAll('config-changed');
         });
+        for (const dir of loaded.watchDirs) {
+          if (!existsSync(dir)) continue;
+          try {
+            const w = watch(dir, { persistent: false }, (_evt, filename) => {
+              if (!filename || String(filename).toLowerCase().endsWith('.json')) {
+                console.log(JSON.stringify({ event: 'gateway-connector-dir-changed', dir, filename: filename ? String(filename) : null }));
+                drainAll('config-changed');
+              }
+            });
+            w.on('error', () => {});
+            dirWatchers.push(w);
+          } catch {}
+        }
       });
       activeDrain = null;
     }
     if (genTimer) clearInterval(genTimer);
+    return;
+  }
+
+  if (command === 'status' && flags.all) {
+    const rtDir = runtimeDir;
+    const results = {};
+    if (rtDir && existsSync(rtDir)) {
+      for (const file of readdirSync(rtDir).sort()) {
+        const m = /^active-connector(?:-([a-z0-9._-]+))?\.json$/iu.exec(file);
+        if (!m) continue;
+        try {
+          const info = readJsonFile(join(rtDir, file));
+          const key = info.namespace || m[1] || 'default';
+          if (info?.pipePath) {
+            try { results[key] = await sendLocalGatewayIpc(info.pipePath, { cmd: 'status' }); }
+            catch (err) { results[key] = { ok: false, pipePath: info.pipePath, error: err.message }; }
+          }
+        } catch {}
+      }
+    }
+    console.log(JSON.stringify({ schemaVersion: 1, namespaces: results }, null, 2));
     return;
   }
 
@@ -695,7 +814,14 @@ export async function main(argv) {
     const targetMachine = flags.machine || positional[1];
     const role = flags.role || 'user';
     const ns = flags.namespace ? assertValidNamespace(flags.namespace) : 'default';
-    if (!targetMachine) throw new Error('Usage: gateway proxy-ssh --machine <id> [--namespace <ns>] [--role user|admin] [--grant-file <path>] [--grant-cache <dir>] [--pipe <pipe>]');
+    const fallbackHost = typeof flags['fallback-host'] === 'string' && flags['fallback-host'].trim()
+      ? flags['fallback-host'].trim()
+      : null;
+    const fallbackPort = flags['fallback-port'] !== undefined ? Number(flags['fallback-port']) : 22;
+    if (fallbackHost && (!Number.isSafeInteger(fallbackPort) || fallbackPort < 1 || fallbackPort > 65535)) {
+      throw new Error(`Invalid --fallback-port value: ${flags['fallback-port']}`);
+    }
+    if (!targetMachine) throw new Error('Usage: gateway proxy-ssh --machine <id> [--namespace <ns>] [--role user|admin] [--grant-file <path>] [--grant-cache <dir>] [--pipe <pipe>] [--fallback-host <host> [--fallback-port <port>]]');
     let grant = flags['grant-file'] ? readJsonFile(flags['grant-file']) : null;
     if (role === 'admin' && !grant) {
       const cacheDir = flags['grant-cache'] ? resolve(flags['grant-cache']) : defaultGrantCacheDir(runtimeDir);
@@ -729,7 +855,14 @@ export async function main(argv) {
         throw new Error(`No cached admin SSH grant for "${targetMachine}" (namespace "${ns}"). Run "gateway admin-grant --target ${targetMachine} --namespace ${ns} --principal <id> --scope session" first.`);
       }
     }
-    const { socket, initialData } = await openPipeStream(pipePath, { service: 'ssh', role, machineId: targetMachine, grant });
+    const { socket, initialData } = await openSshTransportWithFallback({
+      pipePath,
+      machineId: targetMachine,
+      role,
+      grant,
+      fallbackHost,
+      fallbackPort,
+    });
     if (initialData?.length) process.stdout.write(initialData);
     socket.pipe(process.stdout);
     process.stdin.pipe(socket);

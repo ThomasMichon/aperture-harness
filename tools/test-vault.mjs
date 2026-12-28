@@ -7,11 +7,12 @@ import { after, describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { computeServiceConfigHash } from '../modules/containers/manager.mjs';
 import { createStaticTokenVerifier } from '../modules/gateway/auth.mjs';
-import { createGatewayConnector } from '../modules/gateway/connector.mjs';
+import { createGatewayConnector, defaultConnectorPipe } from '../modules/gateway/connector.mjs';
+import { registerLocalVaultForwarder } from '../modules/gateway/multi-connect.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
 import {
   activeVaultPointerPath, authorizeTarget, evictVaultCache, getVaultStatus, listVaultProviders,
-  requestVaultOverGatewayStream, requestVaultToken, resolveVaultPipePath,
+  requestVaultOverGatewayPipe, requestVaultOverGatewayStream, requestVaultToken, resolveVaultPipePath,
 } from '../modules/vault/client.mjs';
 import { parseArgs, parseBoolFlag } from '../modules/vault/cli.mjs';
 import { buildVaultMcpProxyContainerSpec, createVaultMcpProxy } from '../modules/vault/mcp-proxy.mjs';
@@ -785,6 +786,78 @@ describe('aperture vault: thin host auth relay, policy, overlays & MCP proxy', (
       await satConn.close();
       await hostConn.close();
       await hub.close();
+    }
+  });
+
+  test('central-relay-first: registerLocalVaultForwarder + requestVaultOverGatewayPipe broker tokens over Gateway', async () => {
+    const workDir = mkdtempSync(join(tmpdir(), 'vault-central-'));
+    const vaultPipe = defaultVaultPipe('central-test', workDir, 1);
+    const satPipe = defaultConnectorPipe('central-sat', workDir, 1);
+    const otherPipe = defaultConnectorPipe('central-other', workDir, 1);
+
+    const hub = createGatewayHub({
+      verifyAuth: createStaticTokenVerifier({
+        'op-tok': { principal: 'operator', roles: ['provider', 'user'] },
+        'other-tok': { principal: 'other-user', roles: ['user'] },
+      }),
+    });
+    const addr = await hub.listen(0, '127.0.0.1');
+    const url = `ws://127.0.0.1:${addr.port}/gw`;
+
+    const relay = createVaultRelay({
+      pipePath: vaultPipe,
+      config: {
+        schemaVersion: 1,
+        bindings: {
+          'forge-api': validateVaultBinding({
+            id: 'forge-api',
+            provider: 'central-mock',
+            allowedHosts: ['git.example.org'],
+          }),
+        },
+      },
+      providerRegistry: {
+        'central-mock': {
+          id: 'central-mock',
+          kind: 'custom',
+          getToken: () => ({ ok: true, token: 'central-short-tok', ttlSec: 90 }),
+        },
+      },
+    });
+    await relay.listen();
+
+    const hostConn = createGatewayConnector({ machineId: 'central-host', endpoints: [url], auth: { scheme: 'bearer', token: 'op-tok' } });
+    const satConn = createGatewayConnector({ machineId: 'remote-chamber', endpoints: [url], auth: { scheme: 'bearer', token: 'op-tok' }, pipePath: satPipe });
+    const otherConn = createGatewayConnector({ machineId: 'untrusted-box', endpoints: [url], auth: { scheme: 'bearer', token: 'other-tok' }, pipePath: otherPipe });
+
+    try {
+      await Promise.all([hostConn.start(), satConn.start(), otherConn.start()]);
+      await registerLocalVaultForwarder(hostConn, {
+        allowedPrincipals: ['operator'],
+        pipePath: vaultPipe,
+      });
+
+      const tokRes = await requestVaultToken(
+        { bindingId: 'forge-api', targetUrl: 'https://git.example.org/api/v1/repos' },
+        { gatewayPipePath: satPipe, gatewayMachine: 'central-host' },
+      );
+      assert.equal(tokRes.ok, true);
+      assert.equal(tokRes.token, 'central-short-tok');
+
+      const denied = await requestVaultOverGatewayPipe(
+        { op: 'status' },
+        { gatewayPipePath: otherPipe, gatewayMachine: 'central-host' },
+      );
+      assert.equal(denied.ok, false);
+      assert.equal(denied.code, 'provider_unavailable');
+      assert.match(denied.error, /unauthorized-principal/u);
+    } finally {
+      await otherConn.close();
+      await satConn.close();
+      await hostConn.close();
+      await hub.close();
+      await relay.close();
+      rmSync(workDir, { recursive: true, force: true });
     }
   });
 });

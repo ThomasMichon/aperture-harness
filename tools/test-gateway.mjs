@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, sign as cryptoSign } from 'node:crypto';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer as createTcpServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -8,11 +8,14 @@ import { PassThrough } from 'node:stream';
 import { after, before, describe, test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import {
-  canonicalJson, createAdminGrantVerifier, createJwtVerifier,
-  createStaticTokenVerifier, generateAdminKeyPair, signAdminGrant,
+  canonicalJson, createAdminGrantVerifier, createAutheliaVerifier, createJwtVerifier,
+  createMultiVerifier, createStaticTokenVerifier, generateAdminKeyPair, signAdminGrant,
 } from '../modules/gateway/auth.mjs';
 import { parseArgs, watchSwitchframeGeneration } from '../modules/gateway/cli.mjs';
 import { createGatewayConnector, defaultConnectorPipe } from '../modules/gateway/connector.mjs';
+import {
+  loadGatewayConnectorEntries, openSshTransportWithFallback, resolveConnectorEntryAuthSpec,
+} from '../modules/gateway/multi-connect.mjs';
 import {
   createLengthPrefixedParser, encodeControl, encodeData, packLengthPrefixed,
 } from '../modules/gateway/protocol.mjs';
@@ -453,5 +456,188 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
     await closeCheckConn.close();
     assert.equal(closeCheckConn.connected, false);
     assert.equal(closedFired, true);
+  });
+
+  test('multi-namespace connector loader, drop-in discovery, and per-namespace auth reload', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gw-multi-'));
+    try {
+      // 1. Legacy single-namespace config remains valid.
+      const singlePath = join(dir, 'single.json');
+      writeFileSync(singlePath, JSON.stringify({
+        schemaVersion: 1,
+        machineId: 'ws-a',
+        namespace: 'alpha',
+        endpoints: ['wss://gw-a.example.org/gw'],
+        auth: { scheme: 'bearer', token: 'tok-a' },
+      }));
+      const singleLoaded = loadGatewayConnectorEntries({ cfgPath: singlePath });
+      assert.equal(singleLoaded.entries.length, 1);
+      assert.equal(singleLoaded.entries[0].namespace, 'alpha');
+
+      // 2. Multi-namespace `namespaces` map + sibling `gateway-connectors.d/*.json` drop-in.
+      const multiDir = join(dir, 'multi');
+      const dropInDir = join(multiDir, 'gateway-connectors.d');
+      mkdirSync(dropInDir, { recursive: true });
+      const multiPath = join(multiDir, 'gateway-connector.json');
+      writeFileSync(multiPath, JSON.stringify({
+        schemaVersion: 1,
+        namespaces: {
+          work: {
+            machineId: 'ws-a',
+            endpoints: ['wss://work-gw.example.org/gw'],
+            auth: { scheme: 'bearer', token: 'tok-work-1' },
+          },
+        },
+      }));
+      const homeDropIn = join(dropInDir, 'home.json');
+      writeFileSync(homeDropIn, JSON.stringify({
+        schemaVersion: 1,
+        machineId: 'ws-a',
+        endpoints: ['wss://lan-gw.example.org/gw', 'wss://cloud-gw.example.org/gw'],
+        auth: { scheme: 'jwt', token: 'tok-home-1' },
+      }));
+
+      const loaded = loadGatewayConnectorEntries({ cfgPath: multiPath });
+      assert.equal(loaded.multiNamespace, true);
+      assert.deepEqual(loaded.entries.map(e => e.namespace).sort(), ['home', 'work']);
+
+      // Re-reading auth on demand resolves the updated per-namespace auth block.
+      writeFileSync(multiPath, JSON.stringify({
+        schemaVersion: 1,
+        namespaces: {
+          work: {
+            machineId: 'ws-a',
+            endpoints: ['wss://work-gw.example.org/gw'],
+            auth: { scheme: 'bearer', token: 'tok-work-2' },
+          },
+        },
+      }));
+      const workEntry = loaded.entries.find(e => e.namespace === 'work');
+      assert.equal(resolveConnectorEntryAuthSpec(workEntry).token, 'tok-work-2');
+
+      // 3. Duplicate namespace across main file and drop-in fails closed!
+      writeFileSync(join(dropInDir, 'work.json'), JSON.stringify({
+        schemaVersion: 1,
+        machineId: 'ws-a',
+        endpoints: ['wss://dup.example.org/gw'],
+      }));
+      assert.throws(() => loadGatewayConnectorEntries({ cfgPath: multiPath }), /Duplicate Gateway connector namespace "work"/u);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('3-tier SSH fallback: Gateway first, direct-LAN fallback on unreachable for user role only', async () => {
+    const lanSrv = createTcpServer(sock => { sock.write('SSH-2.0-DIRECT-LAN\r\n'); });
+    await new Promise(r => lanSrv.listen(0, '127.0.0.1', r));
+    const lanPort = lanSrv.address().port;
+
+    try {
+      // Gateway succeeds -> never touches fallback.
+      const gwOk = await openSshTransportWithFallback({
+        pipePath: 'unused',
+        machineId: 'node-1',
+        role: 'user',
+        fallbackHost: '127.0.0.1',
+        fallbackPort: lanPort,
+        openGatewayStreamFn: async () => ({ socket: new PassThrough(), initialData: null }),
+      });
+      assert.equal(gwOk.via, 'gateway');
+
+      // Gateway unreachable -> falls back to direct LAN TCP for role=user.
+      const fb = await openSshTransportWithFallback({
+        pipePath: 'unused',
+        machineId: 'node-1',
+        role: 'user',
+        fallbackHost: '127.0.0.1',
+        fallbackPort: lanPort,
+        openGatewayStreamFn: async () => { throw new Error('Gateway connector is offline (no-provider)'); },
+      });
+      assert.equal(fb.via, 'direct-lan-fallback');
+      const banner = await new Promise((resolveBanner, rejectBanner) => {
+        const t = setTimeout(() => rejectBanner(new Error('LAN banner timeout')), 3000);
+        fb.socket.once('data', d => { clearTimeout(t); resolveBanner(d.toString('utf8')); });
+      });
+      assert.equal(banner, 'SSH-2.0-DIRECT-LAN\r\n');
+      fb.socket.destroy();
+
+      // Explicit auth refusal must NEVER silently fall back to direct LAN.
+      await assert.rejects(() => openSshTransportWithFallback({
+        pipePath: 'unused',
+        machineId: 'node-1',
+        role: 'user',
+        fallbackHost: '127.0.0.1',
+        fallbackPort: lanPort,
+        openGatewayStreamFn: async () => { throw new Error('unauthorized-principal: denied'); },
+      }), /unauthorized-principal/u);
+
+      // role=admin must refuse --fallback-host outright.
+      await assert.rejects(() => openSshTransportWithFallback({
+        pipePath: 'unused',
+        machineId: 'node-1',
+        role: 'admin',
+        fallbackHost: '127.0.0.1',
+        fallbackPort: lanPort,
+        openGatewayStreamFn: async () => { throw new Error('offline'); },
+      }), /forbidden for role "admin"/u);
+    } finally {
+      lanSrv.close();
+    }
+  });
+
+  test('Authelia JWKS stale-grace resilience and composite multi verifier (local JWT + Authelia)', async () => {
+    const localKeys = generateKeyPairSync('ed25519');
+    const oidcKeys = generateKeyPairSync('ed25519');
+    const oidcJwk = { ...oidcKeys.publicKey.export({ format: 'jwk' }), kid: 'authelia-k1', alg: 'EdDSA', use: 'sig' };
+    let idpUp = true;
+
+    const autheliaVerifier = createAutheliaVerifier({
+      issuer: 'https://auth.example.org',
+      audience: 'aperture-gw',
+      jwksUri: 'https://auth.example.org/jwks.json',
+      jwksCacheTtlMs: 20,
+      jwksStaleGraceMs: 60_000,
+      fetchImpl: async () => {
+        if (!idpUp) throw new Error('connect ECONNREFUSED');
+        return { ok: true, status: 200, text: async () => JSON.stringify({ keys: [oidcJwk] }) };
+      },
+    });
+    const localJwtVerifier = createJwtVerifier({
+      publicKeyPem: localKeys.publicKey.export({ type: 'spki', format: 'pem' }),
+      issuer: 'https://local.example.org',
+      audience: 'aperture-gw',
+    });
+    const multi = createMultiVerifier([localJwtVerifier, autheliaVerifier]);
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const headerWithKid = Buffer.from(JSON.stringify({ alg: 'EdDSA', typ: 'JWT', kid: 'authelia-k1' })).toString('base64url');
+    const oidcPayload = Buffer.from(JSON.stringify({
+      iss: 'https://auth.example.org', aud: 'aperture-gw', preferred_username: 'alice',
+      groups: ['operators'], iat: nowSec - 5, exp: nowSec + 300,
+    })).toString('base64url');
+    const oidcSig = cryptoSign(null, Buffer.from(`${headerWithKid}.${oidcPayload}`, 'utf8'), oidcKeys.privateKey).toString('base64url');
+    const oidcJwt = `${headerWithKid}.${oidcPayload}.${oidcSig}`;
+
+    const localJwt = makeSignedJwt(localKeys.privateKey, {
+      iss: 'https://local.example.org', aud: 'aperture-gw', sub: 'host-node-1',
+      roles: ['provider', 'user'], iat: nowSec - 5, exp: nowSec + 300,
+    });
+
+    // Warm JWKS cache while IdP is up.
+    assert.equal((await multi({ auth: { scheme: 'jwt', token: oidcJwt } })).ok, true);
+    // IdP goes down & cache TTL expires -> stale-grace keeps verifying valid Authelia JWTs, AND local JWT still passes!
+    idpUp = false;
+    await sleep(35);
+    const staleAuthelia = await multi({ auth: { scheme: 'jwt', token: oidcJwt } });
+    assert.equal(staleAuthelia.ok, true);
+    assert.equal(staleAuthelia.verifierIndex, 1);
+
+    const localOk = await multi({ auth: { scheme: 'jwt', token: localJwt } });
+    assert.equal(localOk.ok, true);
+    assert.equal(localOk.verifierIndex, 0);
+
+    // Invalid token still fails closed across all verifiers.
+    const bad = await multi({ auth: { scheme: 'jwt', token: 'not.a.jwt' } });
+    assert.equal(bad.ok, false);
   });
 });
