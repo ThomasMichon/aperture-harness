@@ -717,6 +717,7 @@ export async function main(argv) {
     const activeAuthChildren = new Set();
     const liveByNs = new Map(); // nsKey -> { configSig, entry, ns, pipePath, drainGraceMs, connector, genPtrFile }
     const startingConnectors = new Set(); // in-flight connectors not yet promoted into liveByNs
+    const activeDrainingPromises = new Set(); // reload drains that shutdown must also await
     const retryTimers = new Set();
 
     const terminateAuthChildren = () => {
@@ -823,6 +824,7 @@ export async function main(argv) {
           reason,
         });
         await Promise.allSettled([
+          ...activeDrainingPromises,
           ...sessions.map(s => s.connector.drain({ graceMs: s.drainGraceMs })),
           ...inFlight.map(c => c.close()),
         ]);
@@ -1021,7 +1023,10 @@ export async function main(argv) {
         }
       }
       if (toDrain.length > 0) {
-        await Promise.allSettled(toDrain.map(s => s.connector.drain({ graceMs: s.drainGraceMs })));
+        const dp = Promise.allSettled(toDrain.map(s => s.connector.drain({ graceMs: s.drainGraceMs })));
+        activeDrainingPromises.add(dp);
+        dp.finally(() => activeDrainingPromises.delete(dp));
+        await dp;
       }
 
       const toStart = [];
@@ -1113,6 +1118,9 @@ export async function main(argv) {
           }
           startingConnectors.delete(connector);
           liveByNs.set(nsKey, sessionObj);
+          if (!hasPublishedReady && liveByNs.size === desiredByKey.size) {
+            hasPublishedReady = true;
+          }
           if (hasPublishedReady) {
             writePeerHeartbeat(runtimeDir, 'gateway-connector', generation, 'ready', buildHeartbeatExtra());
           }

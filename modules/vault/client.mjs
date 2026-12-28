@@ -39,8 +39,11 @@ function openGatewayPipeStreamDirect(pipePath, { service, role = null, machineId
       catch (err) { sock.destroy(); finish(false, err); return; }
       if (!resp.ok) {
         sock.destroy();
-        const refuseErr = new Error(resp.message || resp.error || resp.code || 'Gateway stream refused');
-        refuseErr.gatewayStreamRefused = true;
+        const errText = resp.message || resp.error || resp.code || 'Gateway stream refused';
+        const refuseErr = new Error(errText);
+        // Allow falling back to an older healthy same-namespace generation ONLY when a newer
+        // connector is still offline/handing over; stop immediately on auth or policy refusals.
+        refuseErr.gatewayStreamRefused = !/^Gateway connector is offline$/iu.test(String(errText).trim());
         finish(false, refuseErr);
         return;
       }
