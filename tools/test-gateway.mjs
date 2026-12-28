@@ -480,10 +480,17 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
         await sleep(30);
         assert.equal(gen2Retired, false, 'Gen 2 stays active when selectionFile moves to Gen 2');
         writeFileSync(selPath, JSON.stringify({ generation: 3 }));
-        await Promise.race([
-          retiredPromise,
-          sleep(2000).then(() => { throw new Error('Timed out waiting for Gen 2 retirement'); }),
-        ]);
+        let retireTimer;
+        try {
+          await Promise.race([
+            retiredPromise,
+            new Promise((_, reject) => {
+              retireTimer = setTimeout(() => reject(new Error('Timed out waiting for Gen 2 retirement')), 2000);
+            }),
+          ]);
+        } finally {
+          clearTimeout(retireTimer);
+        }
         assert.equal(gen2Retired, true, 'Gen 2 must retire when selectionFile advances to Gen 3');
       } finally {
         clearInterval(w2);
