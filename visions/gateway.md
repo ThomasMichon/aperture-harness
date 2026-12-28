@@ -1,4 +1,6 @@
-# Aperture Gateway: Named Tunnel Hub, Global State & Dual-Tier Fleet SSH
+# Aperture Gateway: Named Tunnel Hub, Global State, Storage & Dual-Tier Fleet SSH
+
+Last revised: 2026-12-27
 
 Part of the [Aperture Harness vision](README.md).
 
@@ -16,9 +18,28 @@ Consumers never memorize IP addresses or static localhost ports. A CLI, SSH `Pro
 
 Gateway is the fleet's single authoritative store for global state so containerized satellites (Bridge, Chamber, MCP proxies, Search/Chronicle) remain stateless and replaceable:
 
-- **What Gateway owns centrally:** Fleet presence and capability rosters, active agent sessions, task/ask routing, handoff batons, and the **global catalog of machine-resident durable assets** (Git worktrees, product checkouts, build artifacts, and prototypes tracked by `(machineId, path, repo, branch, owner, lease)`).
-- **Disk vs. Gateway boundary:** Actual Git worktrees, source repositories, artifacts, and prototypes stay on real machine disks—never inside ephemeral container layers or Switchframe slots. Disk is the source of truth for files and Git refs; Gateway owns global discovery, ownership, and leases reconciled from stateless host probes rather than fragile duplicated registries on every workstation.
-- **Version-over-version state contract:** Gateway's durable store (versioned JSON or single embedded `node:sqlite` database) carries an explicit `schemaVersion`, uses strictly additive schema evolution within a version, takes an automatic pre-migration snapshot backup before any version bump, closes cleanly on container stop/upgrade, and passes checked-in `N-1` / `N+1` compatibility fixtures in CI. Breaking bumps refuse incompatible rollback **before** activation, naming affected records and the backup path.
+- **What Gateway owns centrally:** Fleet presence and capability rosters, active agent sessions, ownership claims, Forum threads/posts, Steering Cards, the Global Agenda DAG, durable Routine state machines, handoff batons, and the **global catalog of machine-resident durable assets** (Git worktrees, product checkouts, build artifacts, and prototypes tracked by `(machineId, path, repo, branch, owner, lease)`).
+- **Disk vs. Gateway boundary:** Actual Git worktrees, source repositories, build outputs, and prototypes stay on real machine disks—never inside ephemeral container layers or Switchframe slots. Disk is the source of truth for files and Git refs; Gateway owns global discovery, ownership, and leases reconciled from stateless host probes rather than fragile duplicated registries on every workstation.
+- **Version-over-version state contract:** Gateway's durable schemas carry an explicit `schemaVersion`, use strictly additive schema evolution within a version, take an automatic pre-migration snapshot backup before any version bump, close cleanly on container stop/upgrade, and pass checked-in `N-1` / `N+1` compatibility fixtures in CI. Breaking bumps refuse incompatible rollback **before** activation, naming affected records and the backup path.
+
+## Four-tier Gateway storage & whole-system archival backups
+
+As Gateway evolves into the operator's persistent **"thinking machine"** (holding Forum threads, Steering Cards, Global Agenda DAG, Routines, working knowledge briefs, and operational history while keeping the external GitHub Knowledge Repo clean and deliberate), Gateway separates persistence into four explicit tiers:
+
+| Tier | Responsibility | Engine & Placement | Rollback & Hygiene |
+|---|---|---|---|
+| **1. Relational State & Index** | Fleet topology, claims, Forum threads/posts, Steering Cards, Global Agenda DAG, Routine state machines, and hybrid FTS / semantic vector indexes (`pgvector`). | **PostgreSQL** sibling container inside the Gateway pod *(current embedded JSON/SQLite state serves bootstrap/minimal modes and migrates cleanly into Postgres)*. | ACID multi-container concurrency, WAL Point-in-Time Recovery (PITR), and scheduled logical dumps. *(If per-mutation Git-style table branching/revert becomes necessary later, Dolt is the designated evaluation path.)* |
+| **2. Freeform Object / Artifact Store** | Execution attachments, worker note-artifacts, screenshots, diffs, Zstd session chunks, and large binary payloads referenced by Tier 1 rows. | Content-addressed object store (CAS behind Gateway API or lightweight rootless S3-compatible container such as **Garage**). | Immutable content-hashed objects (SHA-256), instant deduplication, TTL garbage collection, zero SQL or Git bloat. |
+| **3. Internal Working Wiki** *(local-only, never pushed to GitHub)* | Continuously evolving agent-distilled topic briefs, thread syntheses, and fast ramp-up dossiers indexed by [Aperture Search](search.md). | Local bare Git repository on a dedicated Gateway volume (no LFS required while large blobs live in Tier 2). | Full commit history, human-readable diffs, and trivial `git revert` rollback if a distiller agent degrades a brief. |
+| **4. Curated External Repositories** *(GitHub)* | The operator's **Knowledge Repo** (the final personalization layer and curated encyclopedia of interests, preferences, and enduring rules) and **Harness Repos**. | Deliberate GitHub PRs and operator-approved commits only. | Never receives raw agent exhaust, scratch artifacts, or silent auto-memory dumps. |
+
+### Zero-SLA Host Resilience: Whole-System Archival Backups
+
+Because the Gateway pod frequently runs on ephemeral or zero-SLA cloud hosts (cloud dev boxes, remote VMs, or personal servers) that can disappear without warning, Gateway produces **scheduled, atomic, self-contained whole-system backup archives** (modeled after Home Assistant OS full backups):
+
+- **Single consistent archival unit:** Captures a consistent Tier 1 PostgreSQL dump (custom format), Tier 2 non-regenerable artifacts (excluding rebuildable caches per policy), Tier 3 Internal Working Wiki (`git bundle`), and a checksummed manifest recording exact release versions, `schemaVersion`s, and restore metadata.
+- **Encrypted off-host shipping:** Archives are encrypted at rest using a Vault-managed backup key (never storing plaintext credentials in sync roots) and written automatically to one or more operator-configured durable sinks (such as a trusted OneDrive/sync folder, external object storage, or secondary machine) under rolling retention policies.
+- **One-command fresh-host restore (`gantry gateway restore <archive>`):** Rebuilds a complete Gateway pod on a fresh host from a single verified archive and restores the Forum, Global Agenda, Routines, Working Wiki, and historical indexes cleanly—verified continuously in CI against real backup/restore fixtures.
 
 ## Service-API-first control plane & Gateway-served web surfaces
 
