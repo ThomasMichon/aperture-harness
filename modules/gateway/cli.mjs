@@ -387,9 +387,10 @@ export async function resolveWsHeadersSpecAsync(wsHeadersSpec, activeChildren = 
     if (!existsSync(filePath)) throw new Error(`wsHeaders headersFile not found: ${filePath}`);
     let parsed;
     try {
-      parsed = JSON.parse(readFileSync(filePath, 'utf8'));
-    } catch (err) {
-      throw new Error(`Failed to parse wsHeaders headersFile ${filePath}: ${err.message}`);
+      const rawText = readFileSync(filePath, 'utf8').replace(/^\uFEFF/u, '');
+      parsed = JSON.parse(rawText);
+    } catch {
+      throw new Error(`Failed to parse wsHeaders headersFile ${filePath}: invalid JSON`);
     }
     return mergeUpgradeHeaders(base, normalizeUpgradeHeaders(parsed, 'wsHeaders.headersFile'));
   }
@@ -422,43 +423,81 @@ export async function resolveWsHeadersSpecAsync(wsHeadersSpec, activeChildren = 
         env,
         windowsHide: true,
         shell: false,
-        stdio: ['ignore', 'pipe', 'pipe'],
+        stdio: ['ignore', 'pipe', 'ignore'],
         ...spawnExtra,
       });
-      activeChildren?.add(child);
+      let terminatingChild = false;
+      const terminateChildTree = () => {
+        if (terminatingChild) return;
+        terminatingChild = true;
+        try { child.stdout?.destroy(); } catch {}
+        if (isWinCmd && child.pid && child.exitCode === null) {
+          try {
+            const sysRoot = env.SYSTEMROOT || env.WINDIR || 'C:\\Windows';
+            const killer = spawn(join(sysRoot, 'System32', 'taskkill.exe'), ['/PID', String(child.pid), '/T', '/F'], {
+              env,
+              windowsHide: true,
+              shell: false,
+              stdio: 'ignore',
+            });
+            const kt = setTimeout(() => {
+              try { killer.kill(); } catch {}
+              if (child.exitCode === null) { try { child.kill(); } catch {} }
+            }, 3000);
+            kt.unref();
+            killer.once('exit', () => {
+              clearTimeout(kt);
+              if (child.exitCode === null) { try { child.kill(); } catch {} }
+            });
+            killer.once('error', () => {
+              clearTimeout(kt);
+              if (child.exitCode === null) { try { child.kill(); } catch {} }
+            });
+            return;
+          } catch {}
+        }
+        if (child.exitCode === null) { try { child.kill(); } catch {} }
+      };
+      const trackedHandle = {
+        get exitCode() { return child.exitCode; },
+        kill: terminateChildTree,
+      };
+      activeChildren?.add(trackedHandle);
+      const untrack = () => activeChildren?.delete(trackedHandle);
       let stdoutBytes = 0;
       let stdout = '';
-      let stderr = '';
       let settled = false;
       const finish = (ok, val) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        activeChildren?.delete(child);
         if (ok) resolvePromise(val); else rejectPromise(val);
       };
       const timer = setTimeout(() => {
-        try { child.kill(); } catch {}
+        terminateChildTree();
         finish(false, new Error(`wsHeaders command timed out after 30000ms: ${cmd}`));
       }, 30_000);
       timer.unref();
       child.stdout.on('data', c => {
         stdoutBytes += c.length;
         if (stdoutBytes > 64 * 1024) {
-          try { child.kill(); } catch {}
+          terminateChildTree();
           finish(false, new Error('wsHeaders command output exceeded 64 KiB limit'));
           return;
         }
         stdout += c.toString('utf8');
       });
-      child.stderr.on('data', c => { if (stderr.length < 16 * 1024) stderr += c.toString('utf8'); });
-      child.on('error', err => finish(false, err));
+      child.on('error', err => {
+        untrack();
+        finish(false, err);
+      });
       child.on('close', code => {
+        untrack();
         if (code !== 0) {
-          finish(false, new Error(`wsHeaders command failed (${code}): ${(stderr || '').trim() || 'non-zero exit'}`));
+          finish(false, new Error(`wsHeaders command failed with exit code ${code}`));
           return;
         }
-        const trimmed = stdout.trim();
+        const trimmed = stdout.replace(/^\uFEFF/u, '').trim();
         if (!trimmed) {
           finish(false, new Error('wsHeaders command returned empty output'));
           return;
@@ -470,7 +509,7 @@ export async function resolveWsHeadersSpecAsync(wsHeadersSpec, activeChildren = 
     try {
       parsed = JSON.parse(rawOut);
     } catch {
-      throw new Error('wsHeaders command did not return valid JSON object');
+      throw new Error('wsHeaders command did not return a valid JSON object');
     }
     return mergeUpgradeHeaders(base, normalizeUpgradeHeaders(parsed, 'wsHeaders.command'));
   }

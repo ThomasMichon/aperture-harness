@@ -841,9 +841,22 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
       assert.equal(gatedConn.connected, true);
       assert.deepEqual(seenEdgeHeaders.at(-1), { cid: 'svc-client-1', csec: 'secret-v1' });
 
-      // Test wsHeaders loader + headersFile + command + reload spec resolution.
+      // Test wsHeaders loader + headersFile (with UTF-8 BOM!) + command + reload spec resolution.
       const headersFile = join(tmpDir, 'edge-headers.json');
-      writeFileSync(headersFile, JSON.stringify({ 'X-Edge-Client-Id': 'file-id', 'X-Edge-Client-Secret': 'file-sec' }));
+      writeFileSync(headersFile, `\uFEFF${JSON.stringify({ 'X-Edge-Client-Id': 'file-id', 'X-Edge-Client-Secret': 'file-sec' })}`);
+      const badJsonFile = join(tmpDir, 'bad-headers.json');
+      writeFileSync(badJsonFile, '{ super-secret-unquoted-token }');
+      await assert.rejects(
+        () => resolveWsHeadersSpecAsync({ headersFile: badJsonFile }),
+        err => /invalid JSON/u.test(err.message) && !err.message.includes('super-secret-unquoted-token'),
+      );
+      await assert.rejects(
+        () => resolveWsHeadersSpecAsync({
+          command: process.execPath,
+          args: ['-e', 'process.stderr.write("leaked-secret-stderr"); process.exit(7);'],
+        }),
+        err => /exit code 7/u.test(err.message) && !err.message.includes('leaked-secret-stderr'),
+      );
       const dropInDir = join(tmpDir, 'gateway-connectors.d');
       mkdirSync(dropInDir, { recursive: true });
       const fileEntryPath = join(dropInDir, 'alpha.json');
