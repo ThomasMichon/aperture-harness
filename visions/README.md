@@ -1,5 +1,7 @@
 # Aperture Harness Vision
 
+Last revised: 2026-12-27
+
 An operator can connect machines, run persistent containerized agent sessions, broker credentials safely, and isolate workspaces across a personal or enterprise fleet—without manual daemon repairs, hardcoded localhost ports, or organization-specific assumptions baked into the core suite.
 
 ## Four on the host; everything else in containers
@@ -17,7 +19,7 @@ No fifth host daemon, host-side agent orchestrator, or host-side Python/npm pack
 
 ## Centralized global state in Gateway, stateless satellites, and tracked machine assets
 
-- **Central state authority in Gateway:** Global fleet state lives centrally in the authoritative **Aperture Gateway** container inside a single schema-versioned store: machine/container presence, agent sessions, task/ask routing, handoff batons, and the global catalog of machine-resident durable assets.
+- **Central state authority in Gateway:** Global fleet control state lives centrally in the authoritative **Aperture Gateway** container inside a single schema-versioned store: machine/container presence, agent sessions, task/ask routing, handoff batons, and the global catalog of machine-resident durable assets. Gateway hosts separate, bounded evidence stores for operational telemetry and sanitized session history; neither owns live fleet or session state.
 - **Stateless/replaceable satellites:** Containerized services operate as satellites against Gateway rather than duplicating local databases across workstations.
 - **Machine-resident durable assets:** Git worktrees, product repositories, build artifacts, and prototypes live on actual machine disks (never inside ephemeral container layers or Switchframe slots). Disk remains the source of truth for Git/files; Gateway holds global tracking, ownership, and leases reconciled from stateless host probes.
 
@@ -27,7 +29,7 @@ No fifth host daemon, host-side agent orchestrator, or host-side Python/npm pack
 - **Four-layer dynamic config propagation:** Every suite app and service resolves effective configuration in predictable precedence order: **(1) base suite defaults → (2) consuming harness overlay → (3) operator knowledge/config repository → (4) machine-local overrides**. Consuming harnesses act as consumers and configurators behind the scenes while users and agents invoke `aperture-harness` and `switchframe` directly on `PATH`.
 - **Atomic whole-suite install + Desired-State Ledger:** Switchframe installs complete suites atomically and reconciles every host via a level-triggered **Desired-State Ledger (`applied-ledger.json`)**—diffing each release's complete declared footprint (`apps`, `resources.stateDirs`, `resources.systemDeps`, `resources.containers`, and optional `retirements[]`) against owned host state across three retention classes (Class A ephemeral auto-retire, Class B `cache`/`runtime` two-phase mark-and-sweep after `keepSlots`, Class C durable user state & cross-suite refcounted `systemDeps` surfacing zero-refcount cleanup into `aperture maintain`). Individual apps and services elect whether to run or remain dormant based on layered configuration.
 - **Cross-release state contract:** Every persisted JSON file and Gateway store schema carries an explicit `schemaVersion`. Readers validate known fields, tolerate unknown fields at every level, and preserve them on read/modify/write (unknown fields never grant authority). Release `N` reads both `N-1` and `N+1` records within the same schema version, guarded in CI by checked-in fixtures. Breaking schema bumps require an atomic backed-up migration and a pre-selection rollback refusal naming affected records. Rollback selects a prior Switchframe slot or container image digest — never accumulating per-bugfix legacy-behavior environment variable flags.
-- **Two-track release train with `stable` upgrade/rollback gating:** `dev` promotes automatically to **`current`** for dogfood/pilot hosts, and cuts weekly (plus qualified hotfixes) to **`stable`** for ordinary installations. Promotion onto `stable` requires passing an automated version-over-version deployment and rollback compatibility check across the previous two `stable` releases (`N-1 -> N -> N+1 -> rollback to N`); if `N+1` fails to upgrade from `N` or fails to roll back cleanly to `N`, promotion fails closed and `stable` remains at `N`.
+- **Two-track release train with `stable` health and compatibility gates:** `dev` promotes automatically to **`current`** for dogfood/pilot hosts, and cuts weekly (plus qualified hotfixes) to **`stable`** for ordinary installations. Promotion checks the exact candidate against both [live-fleet squawk](telemetry.md#live-fleet-squawk--stable-promotion) and the independent version-over-version deployment and rollback gate (`N-1 → N → N+1 → N`). A failed gate or insufficient evidence leaves `stable` unchanged.
 
 ## Operational invariants for services and tooling
 
@@ -45,7 +47,9 @@ No fifth host daemon, host-side agent orchestrator, or host-side Python/npm pack
 - [Aperture Vault: Thin Host Auth Relay](vault.md)
 - [Aperture Container Manager](containers.md)
 - [Aperture Search: Stateless Hybrid Search Satellite](search.md)
-- [Aperture Chronicle: Stateless Session Digest, Ramp-Up & Quota Satellite](chronicle.md)
+- [Switchframe & Aperture Telemetry](telemetry.md) — operational signals, portable backup, and live release health.
+- [Aperture Session Logging](session-logging.md) — sanitized historical session records and analytical queries.
+- [Aperture Chronicle](chronicle.md) — human-facing digests, ramp-up briefings, and quota snapshots.
 - [Aperture AHP Hosts, Venues & Windows](ahp-hosts-and-venues.md)
 - [Aperture Service-API-First Control Plane, Web Observatory & Client Surfaces](control-plane-and-ui.md)
 - [Aperture Ownership, Claims & Fleet Topology](ownership-and-topology.md)
