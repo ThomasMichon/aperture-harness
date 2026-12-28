@@ -465,7 +465,7 @@ export async function resolveWsHeadersSpecAsync(wsHeadersSpec, activeChildren = 
       activeChildren?.add(trackedHandle);
       const untrack = () => activeChildren?.delete(trackedHandle);
       let stdoutBytes = 0;
-      let stdout = '';
+      const stdoutChunks = [];
       let settled = false;
       const finish = (ok, val) => {
         if (settled) return;
@@ -479,13 +479,14 @@ export async function resolveWsHeadersSpecAsync(wsHeadersSpec, activeChildren = 
       }, 30_000);
       timer.unref();
       child.stdout.on('data', c => {
-        stdoutBytes += c.length;
+        const buf = Buffer.isBuffer(c) ? c : Buffer.from(c);
+        stdoutBytes += buf.length;
         if (stdoutBytes > 64 * 1024) {
           terminateChildTree();
           finish(false, new Error('wsHeaders command output exceeded 64 KiB limit'));
           return;
         }
-        stdout += c.toString('utf8');
+        stdoutChunks.push(buf);
       });
       child.on('error', err => {
         untrack();
@@ -497,7 +498,7 @@ export async function resolveWsHeadersSpecAsync(wsHeadersSpec, activeChildren = 
           finish(false, new Error(`wsHeaders command failed with exit code ${code}`));
           return;
         }
-        const trimmed = stdout.replace(/^\uFEFF/u, '').trim();
+        const trimmed = Buffer.concat(stdoutChunks).toString('utf8').replace(/^\uFEFF/u, '').trim();
         if (!trimmed) {
           finish(false, new Error('wsHeaders command returned empty output'));
           return;

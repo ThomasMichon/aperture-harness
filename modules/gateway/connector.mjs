@@ -329,6 +329,7 @@ export function createGatewayConnector({
         resolvedHeaders = normalizeUpgradeHeaders(rawHeaders, 'headers');
       } catch (err) {
         lastError = err.message;
+        lastAuthError = err.message;
         throw err;
       }
     }

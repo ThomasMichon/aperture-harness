@@ -836,6 +836,25 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
       // Missing edge headers fails closed at the edge gate.
       await assert.rejects(() => noHeaderConn.start(), /All Gateway endpoints unreachable/u);
 
+      // Header-provider failure with allowOfflineStart preserves auth refusal (never masquerades as offline).
+      const refusedHeaderConn = createGatewayConnector({
+        machineId: 'edge-node-3',
+        endpoints: [`ws://127.0.0.1:${proxyPort}/gw`],
+        getHeaders: async () => { throw new Error('edge credential unavailable'); },
+        auth: { scheme: 'bearer', token: 'tok-edge' },
+        allowOfflineStart: true,
+        minReconnectMs: 60_000,
+      });
+      try {
+        await refusedHeaderConn.start();
+        await assert.rejects(
+          () => refusedHeaderConn.openStream({ service: 'ssh', role: 'user', machineId: 'edge-node-1' }),
+          /Gateway auth refused: edge credential unavailable/u,
+        );
+      } finally {
+        await refusedHeaderConn.close();
+      }
+
       // With on-demand getHeaders, connector succeeds and authenticates cleanly.
       await gatedConn.start();
       assert.equal(gatedConn.connected, true);
