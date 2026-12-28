@@ -16,7 +16,10 @@ export const DEFAULT_ARCHIVE_BUDGET_BYTES = 512 * 1024 * 1024; // 512 MiB per wr
 export const DEFAULT_SEGMENT_MAX_BYTES = 512 * 1024; // 512 KiB per NDJSON segment
 const FAILURE_RESERVE_RATIO = 0.2;
 
-const SEGMENT_RE = /^seg-(\d{8})-(\d{6})\.ndjson$/u;
+// Monotonic non-reusable segment names separated by routine ('r') vs. failure ('f') class
+// so routine writes never evict protected failure evidence and evicted names are never reused.
+// Legacy `seg-<YYYYMMDD>-<seq6>.ndjson` names remain readable as routine segments.
+const SEGMENT_RE = /^seg-(\d{8})-(?:([rf])-)?(\d{6,})\.ndjson$/u;
 
 export function defaultTelemetryStateDir({
   homeDir = homedir(),
@@ -131,6 +134,7 @@ export function loadJournalState(stateDir) {
   if (!existsSync(stPath)) {
     return {
       schemaVersion: TELEMETRY_SCHEMA_VERSION,
+      nextSegmentSeq: 1,
       droppedCount: 0,
       evictedSegments: 0,
       unreadGapCount: 0,
@@ -138,7 +142,11 @@ export function loadJournalState(stateDir) {
       lastPrunedAt: null,
     };
   }
-  return readVersionedState(stPath, { supportedVersion: TELEMETRY_SCHEMA_VERSION, label: 'journal-state' });
+  const loaded = readVersionedState(stPath, { supportedVersion: TELEMETRY_SCHEMA_VERSION, label: 'journal-state' });
+  return {
+    ...loaded,
+    nextSegmentSeq: Number.isInteger(loaded.nextSegmentSeq) && loaded.nextSegmentSeq >= 1 ? loaded.nextSegmentSeq : 1,
+  };
 }
 
 function saveJournalState(stateDir, patch) {
@@ -175,7 +183,8 @@ export function listLocalSegments(stateDir) {
         name,
         fullPath,
         day: m[1],
-        seq: Number(m[2]),
+        segClass: m[2] === 'f' ? 'f' : 'r',
+        seq: Number(m[3]),
         size: st.size,
         mtimeMs: st.mtimeMs,
       });
@@ -202,13 +211,16 @@ function dayStringToEndMs(dayStr) {
 
 /**
  * Enforces finite age (7d default) and byte (64 MiB default) budgets on owned local segments.
- * Expire by age first, then evict oldest segments while recording drops/gaps honestly.
+ * Expire by age first; when evicting by byte pressure, `allowEvictFailures = false` protects
+ * failure ('f') segments from ever being displaced by routine ('r') traffic.
  */
 export function pruneLocalJournal(stateDir, {
   nowMs = Date.now(),
   retentionDays = null,
   budgetBytes = null,
   reserveBytes = 0,
+  ageOnly = false,
+  allowEvictFailures = true,
 } = {}) {
   const cfg = loadTelemetryConfig(stateDir);
   const maxAgeMs = (retentionDays ?? cfg.localRetentionDays) * 86_400_000;
@@ -219,7 +231,7 @@ export function pruneLocalJournal(stateDir, {
   let evictedBytes = 0;
   const remaining = [];
 
-  // 1. Expire by age first.
+  // 1. Expire by age first (applies to all segments independent of byte pressure).
   const cutoffMs = nowMs - maxAgeMs;
   for (const seg of segments) {
     if (dayStringToEndMs(seg.day) < cutoffMs && seg.mtimeMs < cutoffMs) {
@@ -236,24 +248,29 @@ export function pruneLocalJournal(stateDir, {
     }
   }
 
-  // 2. Evict oldest segments until within byte budget (accounting for incoming reserveBytes).
-  const targetMax = Math.max(0, maxBytes - reserveBytes);
-  let idx = 0;
-  while (totalBytes > targetMax && idx < remaining.length) {
-    const seg = remaining[idx++];
-    try {
-      rmSync(seg.fullPath, { force: true });
-      totalBytes -= seg.size;
-      evictedCount++;
-      evictedBytes += seg.size;
-    } catch { /* Continue attempting older segments. */ }
+  // 2. Evict oldest eligible segments until within byte budget (routine first; failure only when allowed).
+  if (!ageOnly) {
+    const targetMax = Math.max(0, maxBytes - reserveBytes);
+    const routineSegs = remaining.filter(s => s.segClass !== 'f');
+    const failureSegs = remaining.filter(s => s.segClass === 'f');
+    const evictionOrder = allowEvictFailures ? [...routineSegs, ...failureSegs] : routineSegs;
+    let idx = 0;
+    while (totalBytes > targetMax && idx < evictionOrder.length) {
+      const seg = evictionOrder[idx++];
+      try {
+        rmSync(seg.fullPath, { force: true });
+        totalBytes -= seg.size;
+        evictedCount++;
+        evictedBytes += seg.size;
+      } catch { /* Continue attempting older segments. */ }
+    }
   }
 
   if (evictedCount > 0) {
     const prev = loadJournalState(stateDir);
     saveJournalState(stateDir, {
       evictedSegments: (prev.evictedSegments || 0) + evictedCount,
-      lastGapReason: 'local-budget-eviction',
+      lastGapReason: ageOnly ? 'local-age-expiry' : 'local-budget-eviction',
       lastPrunedAt: new Date(nowMs).toISOString(),
     });
   }
@@ -263,8 +280,9 @@ export function pruneLocalJournal(stateDir, {
 
 /**
  * Records a single allowlisted operational telemetry record into the local NDJSON journal.
- * Honors opt-out (`enabled: false`), reserves failure headroom under pressure,
- * and reports drops cleanly instead of blocking or failing silently.
+ * Honors opt-out (`enabled: false`), runs age expiry independently of byte pressure,
+ * isolates routine ('r') and failure ('f') segments so routine traffic never evicts failure evidence,
+ * and uses monotonically increasing non-reusable segment sequence IDs.
  */
 export function recordLocalTelemetry(rawRecord, {
   stateDir = defaultTelemetryStateDir(),
@@ -281,22 +299,46 @@ export function recordLocalTelemetry(rawRecord, {
   const lineBytes = Buffer.byteLength(line, 'utf8');
 
   ensurePrivateDir(segmentsDir(stateDir));
+
+  // Enforce age retention independently of byte pressure whenever the oldest segment is expired.
+  const segsInitial = listLocalSegments(stateDir);
+  const cutoffMs = nowMs - cfg.localRetentionDays * 86_400_000;
+  if (segsInitial.length > 0 && dayStringToEndMs(segsInitial[0].day) < cutoffMs && segsInitial[0].mtimeMs < cutoffMs) {
+    pruneLocalJournal(stateDir, { nowMs, ageOnly: true });
+  }
+
   const segsBefore = listLocalSegments(stateDir);
   const currentTotal = segsBefore.reduce((sum, s) => sum + s.size, 0);
   const routineCap = Math.floor(cfg.localBudgetBytes * (1 - FAILURE_RESERVE_RATIO));
   const priorityFailure = isPriorityFailureRecord(record);
+  const segClass = priorityFailure ? 'f' : 'r';
 
-  // Under budget pressure, prune first; if still past routine threshold, drop routine samples to protect failure headroom.
-  if (currentTotal + lineBytes > routineCap) {
-    const pruned = pruneLocalJournal(stateDir, { nowMs, reserveBytes: lineBytes });
-    if (!priorityFailure && pruned.totalBytes + lineBytes > routineCap) {
-      const prev = loadJournalState(stateDir);
-      saveJournalState(stateDir, {
-        droppedCount: (prev.droppedCount || 0) + 1,
-        lastGapReason: 'routine-sample-dropped-for-failure-headroom',
+  if (!priorityFailure) {
+    // Routine writes may only evict older routine segments and drop cleanly once routine cap is saturated.
+    if (currentTotal + lineBytes > routineCap) {
+      const pruned = pruneLocalJournal(stateDir, {
+        nowMs,
+        budgetBytes: routineCap,
+        reserveBytes: lineBytes,
+        allowEvictFailures: false,
       });
-      return { recorded: false, reason: 'dropped-routine-headroom', recordId: record.recordId };
+      if (pruned.totalBytes + lineBytes > routineCap) {
+        const prev = loadJournalState(stateDir);
+        saveJournalState(stateDir, {
+          droppedCount: (prev.droppedCount || 0) + 1,
+          lastGapReason: 'routine-sample-dropped-for-failure-headroom',
+        });
+        return { recorded: false, reason: 'dropped-routine-headroom', recordId: record.recordId };
+      }
     }
+  } else if (currentTotal + lineBytes > cfg.localBudgetBytes) {
+    // Priority failures evict routine segments first, then oldest failure segments only if full budget is hit.
+    const pruned = pruneLocalJournal(stateDir, {
+      nowMs,
+      budgetBytes: cfg.localBudgetBytes,
+      reserveBytes: lineBytes,
+      allowEvictFailures: true,
+    });
     if (pruned.totalBytes + lineBytes > cfg.localBudgetBytes) {
       const prev = loadJournalState(stateDir);
       saveJournalState(stateDir, {
@@ -309,12 +351,15 @@ export function recordLocalTelemetry(rawRecord, {
 
   const day = formatDayUtc(Date.parse(record.ts));
   const segsNow = listLocalSegments(stateDir);
-  const sameDay = segsNow.filter(s => s.day === day);
-  let targetSeg = sameDay.length > 0 ? sameDay[sameDay.length - 1] : null;
+  const matching = segsNow.filter(s => s.day === day && s.segClass === segClass);
+  let targetSeg = matching.length > 0 ? matching[matching.length - 1] : null;
   if (!targetSeg || targetSeg.size + lineBytes > cfg.segmentMaxBytes) {
-    const nextSeq = targetSeg ? targetSeg.seq + 1 : 1;
-    const name = `seg-${day}-${String(nextSeq).padStart(6, '0')}.ndjson`;
-    targetSeg = { name, fullPath: join(segmentsDir(stateDir), name), day, seq: nextSeq, size: 0 };
+    const st = loadJournalState(stateDir);
+    const highestExisting = segsNow.reduce((max, s) => Math.max(max, s.seq), 0);
+    const nextSeq = Math.max(st.nextSegmentSeq || 1, highestExisting + 1);
+    saveJournalState(stateDir, { nextSegmentSeq: nextSeq + 1 });
+    const name = `seg-${day}-${segClass}-${String(nextSeq).padStart(6, '0')}.ndjson`;
+    targetSeg = { name, fullPath: join(segmentsDir(stateDir), name), day, segClass, seq: nextSeq, size: 0 };
   }
 
   appendFileSync(targetSeg.fullPath, line, { encoding: 'utf8', mode: 0o600 });
@@ -366,8 +411,18 @@ export function normalizeQueryFilter(raw = {}) {
  * On-demand local query over the rolling NDJSON journal with recordId deduplication
  * and explicit reporting of available window, unread/incompatible gaps, and drops.
  */
-export function queryLocalTelemetry(rawFilter = {}, { stateDir = defaultTelemetryStateDir() } = {}) {
+export function queryLocalTelemetry(rawFilter = {}, {
+  stateDir = defaultTelemetryStateDir(),
+  nowMs = Date.now(),
+} = {}) {
   const filter = normalizeQueryFilter(rawFilter);
+  // Enforce age retention even on idle low-volume devices before serving queries.
+  const cfg = loadTelemetryConfig(stateDir);
+  const initialSegs = listLocalSegments(stateDir);
+  const cutoffMs = nowMs - cfg.localRetentionDays * 86_400_000;
+  if (initialSegs.length > 0 && dayStringToEndMs(initialSegs[0].day) < cutoffMs && initialSegs[0].mtimeMs < cutoffMs) {
+    pruneLocalJournal(stateDir, { nowMs, ageOnly: true });
+  }
   const segments = listLocalSegments(stateDir);
   const state = loadJournalState(stateDir);
   const seenIds = new Set();

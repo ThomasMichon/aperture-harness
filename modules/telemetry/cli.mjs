@@ -5,7 +5,7 @@ import { resolveLocalMachineId, resolveSyncRoot } from '../gantry/maintenance.mj
 import { loadArchiveState, queryArchiveTelemetry, sealTelemetryArchive } from './archive.mjs';
 import {
   defaultTelemetryStateDir, ensureWriterIdentity, listLocalSegments, loadJournalState, loadTelemetryConfig,
-  queryLocalTelemetry, recordLocalTelemetry, updateTelemetryConfig,
+  normalizeQueryFilter, pruneLocalJournal, queryLocalTelemetry, recordLocalTelemetry, updateTelemetryConfig,
 } from './journal.mjs';
 
 export function parseArgs(argv) {
@@ -51,7 +51,7 @@ function resolveEffectiveSyncRoot(flags, cfg) {
   if (cfg.syncRoot) return resolve(cfg.syncRoot);
   try {
     const discovered = resolveSyncRoot({});
-    return discovered?.syncRoot || null;
+    return typeof discovered === 'string' && discovered.trim() ? resolve(discovered.trim()) : null;
   } catch {
     return null;
   }
@@ -63,16 +63,16 @@ function mergeDedupQueries(localRes, archiveRes, limit) {
     if (!byId.has(r.recordId)) byId.set(r.recordId, r);
   }
   const all = [...byId.values()].sort((a, b) => a.ts.localeCompare(b.ts));
-  const truncated = all.length > limit;
-  const records = truncated ? all.slice(all.length - limit) : all;
+  const truncated = Boolean(localRes?.truncated || archiveRes?.truncated || all.length > limit);
+  const records = all.length > limit ? all.slice(all.length - limit) : all;
   return {
     source: 'all',
     matchedCount: all.length,
     truncated,
     availableFrom: [localRes?.availableFrom, archiveRes?.availableFrom].filter(Boolean).sort()[0] || null,
     availableTo: [localRes?.availableTo, archiveRes?.availableTo].filter(Boolean).sort().at(-1) || null,
-    droppedCount: localRes?.droppedCount || 0,
-    evictedSegments: localRes?.evictedSegments || 0,
+    droppedCount: Math.max(localRes?.droppedCount || 0, archiveRes?.droppedCount || 0),
+    evictedSegments: Math.max(localRes?.evictedSegments || 0, archiveRes?.evictedSegments || 0),
     gaps: [...(localRes?.gaps || []), ...(archiveRes?.gaps || [])],
     records,
   };
@@ -104,6 +104,7 @@ export function runTelemetryCli(argv, { stdout = process.stdout, stderr = proces
 
   if (cmd === 'status') {
     const cfg = loadTelemetryConfig(stateDir);
+    pruneLocalJournal(stateDir, { ageOnly: true });
     const identity = ensureWriterIdentity(stateDir);
     const segments = listLocalSegments(stateDir);
     const journalState = loadJournalState(stateDir);
@@ -148,6 +149,7 @@ export function runTelemetryCli(argv, { stdout = process.stdout, stderr = proces
 
   if (cmd === 'record') {
     const raw = {
+      recordId: typeof flags['record-id'] === 'string' ? flags['record-id'] : undefined,
       kind: flags.kind || 'event',
       component: flags.component,
       producer: flags.producer,
@@ -191,8 +193,8 @@ export function runTelemetryCli(argv, { stdout = process.stdout, stderr = proces
   if (cmd === 'query') {
     const cfg = loadTelemetryConfig(stateDir);
     const source = String(flags.source || 'local');
-    const limit = flags.limit !== undefined ? Number(flags.limit) : 500;
-    const filter = {
+    const rawLimit = flags.limit !== undefined ? Number(flags.limit) : undefined;
+    const rawFilter = {
       since: flags.since,
       until: flags.until,
       kind: flags.kind,
@@ -204,8 +206,10 @@ export function runTelemetryCli(argv, { stdout = process.stdout, stderr = proces
       eventType: flags['event-type'],
       metricName: flags['metric-name'],
       failureCode: flags['failure-code'],
-      limit,
+      limit: rawLimit,
     };
+    const normalizedLimit = normalizeQueryFilter(rawFilter).limit;
+    const filter = { ...rawFilter, limit: normalizedLimit };
 
     if (source === 'local') {
       emit({ ok: true, ...queryLocalTelemetry(filter, { stateDir }) });
@@ -232,7 +236,7 @@ export function runTelemetryCli(argv, { stdout = process.stdout, stderr = proces
             writerId: typeof flags['writer-id'] === 'string' ? flags['writer-id'] : null,
           })
         : null;
-      emit({ ok: true, ...mergeDedupQueries(localRes, archiveRes, limit) });
+      emit({ ok: true, ...mergeDedupQueries(localRes, archiveRes, normalizedLimit) });
       return 0;
     }
     stderr.write(`Unknown --source '${source}' (expected local, archive, or all)\n`);

@@ -35,9 +35,9 @@ const UNSAFE_VALUE_PATTERNS = [
   { id: 'jwt-token', re: /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/u },
   { id: 'private-key', re: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/u },
   { id: 'url-credentials', re: /https?:\/\/[^/\s:@]+:[^/\s@]+@/iu },
-  { id: 'secret-query-param', re: /[?&](?:token|access_token|api_key|apikey|secret|password|sig|signature)=[^&\s]+/iu },
-  { id: 'windows-user-path', re: /[A-Za-z]:\\Users\\[^\s"'`]+/iu },
-  { id: 'posix-user-path', re: /\/(?:Users|home)\/[A-Za-z0-9._-]+\//u },
+  { id: 'secret-query-or-fragment-param', re: /[?&#](?:token|access_token|id_token|api_key|apikey|secret|password|sig|signature)=[^&\s#]+/iu },
+  { id: 'windows-user-path', re: /[A-Za-z]:[\\/]Users[\\/][^\s"'`]+/iu },
+  { id: 'posix-user-path', re: /(?:^|[\s"'`=:(])\/(?:Users|home)\/[A-Za-z0-9._-]+(?:\/|\b)/u },
 ];
 
 export function detectUnsafeTelemetryValue(value) {
@@ -103,7 +103,8 @@ function normalizeMetricLabels(raw) {
     if (!SAFE_LABEL_KEY_RE.test(k)) {
       throw new Error(`Invalid metric label key: ${k}`);
     }
-    if (FORBIDDEN_METRIC_LABELS.has(k.toLowerCase())) {
+    const canonicalKey = k.toLowerCase().replace(/[^a-z0-9]/gu, '');
+    if (FORBIDDEN_METRIC_LABELS.has(canonicalKey)) {
       throw new Error(`High-cardinality label '${k}' is forbidden in metrics; record it in a structured event instead`);
     }
     if (v === undefined || v === null) continue;
@@ -274,6 +275,9 @@ export function parseStoredTelemetryRecord(line) {
         : undefined,
     });
     const preserved = { ...doc, ...validated, schemaVersion: TELEMETRY_SCHEMA_VERSION };
+    if (doc.release && typeof doc.release === 'object' && !Array.isArray(doc.release)) {
+      preserved.release = { ...doc.release, ...(validated.release || {}) };
+    }
     if (doc.attrs && typeof doc.attrs === 'object' && !Array.isArray(doc.attrs)) {
       preserved.attrs = { ...doc.attrs, ...(validated.attrs || {}) };
     }

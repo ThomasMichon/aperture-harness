@@ -98,6 +98,29 @@ describe('Phase 6.1 local-first telemetry & portable sync-root ZIP archives', ()
       eventType: 'config.read',
       attrs: { reason: fakePosixPath },
     }), /Rejected unsafe value/u);
+
+    // Regression: URL fragment secrets, forward-slash Windows paths, trailing-slash-free POSIX paths,
+    // and separator-variant high-cardinality metric labels must all be rejected.
+    const fakeFrag = ['https://example.invalid/#', 'access_', 'token=secret123'].join('');
+    assert.throws(() => admitTelemetryRecord({
+      kind: 'event', component: 'gateway', eventType: 'auth.check', attrs: { reason: fakeFrag },
+    }), /Rejected unsafe value/u);
+
+    const fakeSlashWin = ['C:/', 'Users', '/alice/secret.txt'].join('');
+    assert.throws(() => admitTelemetryRecord({
+      kind: 'event', component: 'gantry', eventType: 'config.read', attrs: { reason: fakeSlashWin },
+    }), /Rejected unsafe value/u);
+
+    const fakeBarePosix = ['/', 'home', '/alice'].join('');
+    assert.throws(() => admitTelemetryRecord({
+      kind: 'event', component: 'gantry', eventType: 'config.read', attrs: { reason: fakeBarePosix },
+    }), /Rejected unsafe value/u);
+
+    for (const sepLabel of ['thread_id', 'session-id', 'container.id']) {
+      assert.throws(() => admitTelemetryRecord({
+        kind: 'metric', component: 'gateway', metricName: 'active_runs', value: 1, labels: { [sepLabel]: 'x' },
+      }), /High-cardinality label/u);
+    }
   });
 
   test('cross-release state contract: N-1 read, N+1 unknown-field preservation, and breaking v2 gap', () => {
@@ -120,12 +143,14 @@ describe('Phase 6.1 local-first telemetry & portable sync-root ZIP archives', ()
       ts: '2026-12-28T00:01:00.000Z',
       component: 'gateway',
       eventType: 'health.sample',
+      release: { suite: 'aperture-harness', futureReleaseField: 'keep-release' },
       futureRootField: { nested: 'keep-me' },
       attrs: { reason: 'ok', futureAttr: 'preserved' },
     });
     const parsedFuture = parseStoredTelemetryRecord(futureLine);
     assert.equal(parsedFuture.ok, true);
     assert.deepEqual(parsedFuture.record.futureRootField, { nested: 'keep-me' });
+    assert.equal(parsedFuture.record.release.futureReleaseField, 'keep-release');
     assert.equal(parsedFuture.record.attrs.futureAttr, 'preserved');
 
     const breakingLine = JSON.stringify({
@@ -374,5 +399,125 @@ describe('Phase 6.1 local-first telemetry & portable sync-root ZIP archives', ()
     const on = run(['config', '--state-dir', stateDir, '--enable']);
     assert.equal(on.code, 0);
     assert.equal(on.json.config.enabled, true);
+
+    // Regression: CLI forwards --record-id, normalizes invalid --limit 0, and preserves truncated flag on --source all.
+    const dupA = run(['record', '--state-dir', stateDir, '--record-id', 'cli-dedup-1', '--component', 'gantry', '--event-type', 'retry.op']);
+    const dupB = run(['record', '--state-dir', stateDir, '--record-id', 'cli-dedup-1', '--component', 'gantry', '--event-type', 'retry.op']);
+    assert.equal(dupA.json.recordId, 'cli-dedup-1');
+    assert.equal(dupB.json.recordId, 'cli-dedup-1');
+    const qZeroLimit = run(['query', '--source', 'all', '--state-dir', stateDir, '--sync-root', syncRoot, '--limit', '0']);
+    assert.equal(qZeroLimit.code, 0);
+    assert.ok(qZeroLimit.json.records.length >= 2, 'Invalid --limit 0 must fall back to default page size');
+    const qTrunc = run(['query', '--source', 'all', '--state-dir', stateDir, '--sync-root', syncRoot, '--limit', '1']);
+    assert.equal(qTrunc.json.records.length, 1);
+    assert.equal(qTrunc.json.truncated, true);
+  });
+
+  test('regression: failure-segment protection, independent age expiry, and monotonic segment IDs', () => {
+    const stateDir = makeTmp('tel-reg-journal-');
+    updateTelemetryConfig(stateDir, { localBudgetBytes: 4096, segmentMaxBytes: 2048, localRetentionDays: 7 });
+    const t0 = Date.parse('2026-12-28T12:00:00.000Z');
+    const fWrite = recordLocalTelemetry({
+      recordId: 'protected-failure',
+      kind: 'event',
+      ts: new Date(t0).toISOString(),
+      component: 'gateway',
+      severity: 'error',
+      outcome: 'failed',
+      failureCode: 'oom',
+      eventType: 'rollout.failed',
+      attrs: { reason: 'f'.repeat(200) },
+    }, { stateDir, nowMs: t0 });
+    assert.equal(fWrite.recorded, true);
+    const firstSegName = fWrite.segment;
+
+    // 7 routine records (~460 B each) exceed routineCap (3276 B) while keeping segment rotations minimal.
+    let sawDropOrEvict = false;
+    for (let i = 0; i < 7; i++) {
+      const res = recordLocalTelemetry({
+        kind: 'event',
+        ts: new Date(t0 + (i + 1) * 1000).toISOString(),
+        component: 'gateway',
+        severity: 'info',
+        eventType: 'routine.tick',
+        attrs: { reason: 'r'.repeat(220) },
+      }, { stateDir, nowMs: t0 + (i + 1) * 1000 });
+      if (!res.recorded) sawDropOrEvict = true;
+    }
+    const qAfterFlood = queryLocalTelemetry({ failureCode: 'oom' }, { stateDir, nowMs: t0 + 20_000 });
+    assert.equal(qAfterFlood.records.length, 1, 'Routine traffic must never evict failure segments');
+    assert.ok(sawDropOrEvict || qAfterFlood.evictedSegments > 0 || qAfterFlood.droppedCount > 0);
+
+    const futureMs = t0 + 30 * 86_400_000;
+    for (const name of readdirSync(join(stateDir, 'segments'))) {
+      utimesSync(join(stateDir, 'segments', name), new Date(t0), new Date(t0));
+    }
+    const qExpired = queryLocalTelemetry({}, { stateDir, nowMs: futureMs });
+    assert.equal(qExpired.records.length, 0, 'Idle query must enforce age retention independently of byte pressure');
+    const freshWrite = recordLocalTelemetry({
+      recordId: 'post-expiry',
+      kind: 'event',
+      ts: new Date(futureMs).toISOString(),
+      component: 'gateway',
+      severity: 'error',
+      outcome: 'failed',
+      failureCode: 'post-exp',
+      eventType: 'check',
+    }, { stateDir, nowMs: futureMs });
+    assert.notEqual(freshWrite.segment, firstSegName, 'Monotonic segment IDs must never be reused after eviction');
+  });
+
+  test('regression: destination-scoped chunked sealing, gap-only archives, null-manifest, and staging cleanup', () => {
+    const stateDir = makeTmp('tel-reg-archive-');
+    const syncA = makeTmp('tel-sync-a-');
+    const syncB = makeTmp('tel-sync-b-');
+    const baseMs = Date.parse('2026-12-28T18:00:00.000Z');
+    for (let i = 0; i < 20; i++) {
+      recordLocalTelemetry({
+        kind: 'event',
+        ts: new Date(baseMs + i * 1000).toISOString(),
+        component: 'gantry',
+        eventType: 'bulk.sample',
+        attrs: { reason: 'm'.repeat(180) },
+      }, { stateDir, nowMs: baseMs + i * 1000 });
+    }
+    const sealA = sealTelemetryArchive({ stateDir, syncRoot: syncA, machineId: 'box-1', nowMs: baseMs + 60_000, maxChunkBytes: 4096 });
+    assert.equal(sealA.sealed, true);
+    assert.ok(sealA.chunkCount >= 2, 'Backlog exceeding maxChunkBytes must seal into multiple bounded ZIP chunks');
+    assert.equal(sealA.recordCount, 20);
+
+    // Switching destination to syncB must NOT report nothing-new!
+    const sealB = sealTelemetryArchive({ stateDir, syncRoot: syncB, machineId: 'box-1', nowMs: baseMs + 61_000, maxChunkBytes: 4096 });
+    assert.equal(sealB.sealed, true);
+    assert.equal(sealB.recordCount, 20);
+
+    // Append only an unreadable breaking v2 line -> must publish a gap-only archive before advancing cursor, and query must surface it!
+    const segs = readdirSync(join(stateDir, 'segments')).sort();
+    appendFileSync(join(stateDir, 'segments', segs[segs.length - 1]), `${JSON.stringify({ schemaVersion: 2, kind: 'event', ts: new Date(baseMs + 70_000).toISOString(), component: 'x', eventType: 'y' })}\n`);
+    const gapSeal = sealTelemetryArchive({ stateDir, syncRoot: syncA, machineId: 'box-1', nowMs: baseMs + 75_000 });
+    assert.equal(gapSeal.sealed, true);
+    assert.equal(gapSeal.manifest.gapOnly, true);
+
+    // Drop a valid ZIP whose manifest.json is JSON `null` + an abandoned writer-owned staging file.
+    const id = ensureWriterIdentity(stateDir);
+    const dirA = writerStreamDir(syncA, 'box-1', id.writerId);
+    const nullManifestZip = createZipBuffer([
+      { name: 'manifest.json', data: 'null\n' },
+      { name: 'records.ndjson', data: '' },
+    ]);
+    writeFileSync(join(dirA, '20261228T230000Z-000999-nullman.zip'), nullManifestZip);
+    const abandonedStaging = join(dirA, `.staging.${id.writerId}.99999999.deadbeef.tmp`);
+    writeFileSync(abandonedStaging, 'abandoned-partial');
+    utimesSync(abandonedStaging, new Date(baseMs - 600_000), new Date(baseMs - 600_000));
+
+    const qSyncA = queryArchiveTelemetry({}, { syncRoot: syncA });
+    assert.equal(qSyncA.records.length, 20);
+    assert.ok(qSyncA.gaps.some(g => g.reason === 'invalid-manifest-shape'), 'JSON null manifest must be reported as a gap, not throw');
+    assert.ok(qSyncA.gaps.some(g => g.reason === 'unsupported-schema-version'), 'Seal-time manifest gaps must surface in offline queries');
+
+    // Next prune/seal reclaims the abandoned writer-owned staging file cleanly.
+    const postSeal = sealTelemetryArchive({ stateDir, syncRoot: syncA, machineId: 'box-1', nowMs: baseMs + 80_000 });
+    assert.equal(postSeal.sealed, false);
+    assert.equal(postSeal.pruned.reclaimedStaging, 1);
   });
 });
