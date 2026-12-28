@@ -52,17 +52,18 @@ Because durable custody lives on the **Thread** and sanitized session history fl
 
 - **Nodes:**
   - **Machines** (highest-level grouping: workstations, DevBoxes, Linux CDEs) and an explicit **Cloud / External** boundary for **Codespaces**, remote SaaS, and GitHub PRs.
+  - **Threads (Durable Custody Owners)** surfaced independently of active worker sessions so dirty worktrees, provisioned compute, and open PRs keep an explicit visible owner even after ephemeral sessions retire.
   - **Containers** nested inside their hosting Machine (e.g., `aperture-gateway`, `aperture-ahp-host`, sidecar/service containers).
-  - **Agent Sessions** nested inside their owning AHP Host Container (or legacy Bridge).
+  - **Agent Sessions** nested inside their owning AHP Host Container (or legacy Bridge), linked to the Thread they currently serve.
   - **Venues & Resources** nested inside their Machine or Cloud boundary:
     - Dynamic Git worktrees (color-coded by repo family, annotated with branch & clean/dirty settlement status)
     - Bare-machine Venues (`~/`, singleton repo checkouts)
     - Containerized Venues & supporting service sidecars
     - External **Codespaces** and open **Pull Requests**
 - **Edges ("Tendrils"):**
-  - **Solid glowing tendril (`connected`):** Live attached AHP Venue with healthy heartbeat.
+  - **Solid glowing tendril (`connected`):** Live attached AHP Venue with healthy heartbeat (Session → Venue).
   - **Dashed amber tendril (`reconnecting` / `degraded`):** Desired-state attachment actively reconciling after a transport drop.
-  - **Dotted/muted ownership tether (`owned-detached`):** Detached resource still carrying an unsettled ownership claim (e.g., dirty worktree or open PR requiring close-out).
+  - **Dotted/muted ownership tether (`owned-detached`):** Durable Thread custody over a detached resource still carrying an unsettled ownership claim (Thread → dirty worktree or open PR, visible with zero active sessions).
 
 ---
 
@@ -139,4 +140,4 @@ Clicking any Session (or Machine) zooms into a clean 3-column focus diagram: **H
 
 ### Recommended Evolution Path
 
-Adopt **Design B (Split Machine Tree + Center Tendril Rail)** as the default **Topology** tab (scales cleanly and shows every machine, container, bare venue, Codespace, and ownership tether without layout collisions), paired with **Design C's inline Obligation Drawer** on each active chat session—and optionally offer **Design A** as a toggleable spatial canvas once the central claim API (`claims.list`, `claims.release`, `claims.transfer`, dirty/ahead Git probe) lands in `gateway-control/1`.
+Adopt **Design B (Split Machine Tree + Center Tendril Rail)** as the default **Topology** tab (scales cleanly and shows every machine, container, Thread owner, active session, bare venue, Codespace, and ownership tether without layout collisions), paired with **Design C's inline Obligation Drawer** on both **Forum Threads** (so unsettled dirty worktrees and open PRs remain actionable after ephemeral sessions retire) and active chat sessions—and optionally offer **Design A** as a toggleable spatial canvas once the central claim API (`claims.list`, `claims.release`, `claims.transfer`, dirty/ahead Git probe) lands in `gateway-control/1`.
