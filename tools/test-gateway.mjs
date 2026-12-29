@@ -1064,7 +1064,7 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
     assert.throws(
       () => createGatewayHub({
         verifyAuth: verify,
-        browserAuth: { trustedProxyIps: ['10.0.0.0/'], edgeJwt: { issuer: 'https://edge.example.org', audience: 'aud-1', jwksUri: 'https://edge.example.org/certs', allowedPrincipals: ['a@example.org'] } },
+        browserAuth: { trustedProxyIps: ['198.51.100.0/'], edgeJwt: { issuer: 'https://edge.example.org', audience: 'aud-1', jwksUri: 'https://edge.example.org/certs', allowedPrincipals: ['a@example.org'] } },
       }),
       /Invalid IPv4 CIDR/u,
     );
