@@ -200,6 +200,8 @@ For non-default Forum, Routines, or compute database paths, pass `--forum-store-
 
 Use a real directory for the compute SQLite database. Gateway rejects symbolic links for the database, its containing directory, and its SQLite sidecars during startup and backup.
 
+On Windows, put compute SQLite in a dedicated directory or an existing owner-only state directory. Gateway restricts a dedicated directory, the database, and SQLite sidecars to the current account. It refuses a non-private shared directory rather than changing ACLs on unrelated files. Configure `--compute-pool-db` if the default state directory is shared.
+
 Use a real directory and file for the Forum database. Gateway rejects symbolic links at the database and its SQLite sidecar paths.
 Forum snapshots are staged in an owner-only directory before publication. On Windows this requires a filesystem with access-control lists and Windows PowerShell.
 

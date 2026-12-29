@@ -872,6 +872,15 @@ export async function main(argv) {
       const relSqlitePath = flags['relational-state-sqlite'] || relCfg?.sqlitePath || null;
       const { assertNoInterruptedRestore } = await import('./state-store.mjs');
       assertNoInterruptedRestore(statePath, relSqlitePath, recoveryStatePath, artifactStoreDir, workingWikiDir, forumStorePath, routinesStorePath, computePoolStorePath);
+      if (process.platform === 'win32' && computePoolStorePath && existsSync(dirname(computePoolStorePath))) {
+        // Secure an empty default state directory before the other stores create their files.
+        try {
+          const { secureWindowsDatabasePaths } = await import('./forum-store.mjs');
+          secureWindowsDatabasePaths(computePoolStorePath, undefined, { directoryOnly: true });
+        } catch {
+          // The Hub reports compute as unavailable if the configured storage is not private.
+        }
+      }
       let stateStore = null;
       if (statePath) {
         const { createGatewayStateStore } = await import('./state-store.mjs');

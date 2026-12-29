@@ -15,7 +15,7 @@ import {
 } from './state-assets.mjs';
 import { createAhpControlOps } from './state-ahp.mjs';
 import { createWorkRoutingOps } from './state-work.mjs';
-import { snapshotForumDatabase } from './forum-store.mjs';
+import { secureWindowsDatabasePaths, snapshotForumDatabase } from './forum-store.mjs';
 import { snapshotComputeDatabase } from './compute-snapshot.mjs';
 
 export const GATEWAY_STATE_SCHEMA_VERSION = SUPPORTED_STATE_SCHEMA_VERSION;
@@ -71,6 +71,10 @@ export function restoreGatewayStateBackup({ backupPath, statePath, forumStorePat
   const hasCompute = existsSync(computeBackupPath);
   if (gatewayBackup?.computeSnapshot === true && !hasCompute) {
     throw new StateStoreError('incomplete-backup', 'The compute SQLite snapshot must accompany this Gateway state backup');
+  }
+  if (hasCompute) {
+    mkdirSync(dirname(computePoolStorePath), { recursive: true, mode: 0o700 });
+    secureWindowsDatabasePaths(computePoolStorePath, undefined, { directoryOnly: true });
   }
   const lockOwnerId = randomUUID();
   const lockPath = acquireExclusiveStoreLock(statePath, lockOwnerId);

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -11,11 +11,22 @@ import { createVenueShellActivityFence, drainVenueAttachments } from '../modules
 import { computeWorktreeBranch, createLocalOciDriver } from '../modules/gateway/autonomous-compute.mjs';
 import { isTrustScopeCompatible, openComputePoolStore } from '../modules/gateway/compute-pools.mjs';
 import { snapshotComputeDatabase } from '../modules/gateway/compute-snapshot.mjs';
+import { makeSnapshotStagingPrivate } from '../modules/gateway/forum-store.mjs';
 import { createGatewayConnector } from '../modules/gateway/connector.mjs';
 import { createControlPlane, createGatewayControlClient } from '../modules/gateway/control-api.mjs';
 import { listControlMcpTools } from '../modules/gateway/control-mcp.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
 import { createGatewayStateStore, StateStoreError } from '../modules/gateway/state-store.mjs';
+
+function windowsAcl(path, script) {
+  const root = process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows';
+  const result = spawnSync(join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+    ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(`$ErrorActionPreference='Stop'\n${script}`, 'utf16le').toString('base64')], {
+      env: { ...process.env, APERTURE_ACL_TEST_PATH: path }, encoding: 'utf8', windowsHide: true,
+    });
+  assert.equal(result.status, 0, result.stderr || result.error?.message);
+  return result.stdout.trim();
+}
 
 async function recordPriorProcesses(store, instanceId, pids) {
   const instance = store.getInstance(instanceId);
@@ -1327,6 +1338,69 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     assert.equal(existsSync(rejectedSnapshot), false);
   });
 
+  test('[os-boundary] live compute SQLite secures its existing database and new sidecars', t => {
+    const root = mkdtempSync(join(tmpdir(), 'live-compute-acl-'));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const dedicated = mkdtempSync(join(root, 'dedicated-'));
+    const path = join(dedicated, 'pools.sqlite');
+    const old = new DatabaseSync(path);
+    old.close();
+    if (process.platform === 'win32') {
+      windowsAcl(path, `
+        $path = $env:APERTURE_ACL_TEST_PATH
+        $acl = [IO.File]::GetAccessControl($path)
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+          [Security.Principal.SecurityIdentifier]::new('S-1-1-0'), 'Read', 'Allow'))
+        [IO.File]::SetAccessControl($path, $acl)
+      `);
+    } else {
+      chmodSync(path, 0o644);
+    }
+    const pools = openComputePoolStore(path);
+    try {
+      pools.upsertProfile({ profileId: 'acl-check' });
+      if (process.platform === 'win32') {
+        assert.equal(windowsAcl(path, `
+          $path = $env:APERTURE_ACL_TEST_PATH
+          $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
+          function Check($acl) {
+            $entries = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
+            if ($entries.Count -ne 1 -or $entries[0].IdentityReference -ne $user) { throw 'Expected an owner-only ACL' }
+          }
+          Check ([IO.Directory]::GetAccessControl([IO.Path]::GetDirectoryName($path)))
+          foreach ($file in @($path, "$path-wal", "$path-shm")) { Check ([IO.File]::GetAccessControl($file)) }
+          'private'
+        `), 'private');
+      } else {
+        for (const file of [path, `${path}-wal`, `${path}-shm`]) assert.equal(statSync(file).mode & 0o777, 0o600);
+      }
+    } finally {
+      pools.close();
+    }
+  });
+
+  test('[os-boundary] compute refuses unsafe shared Windows directories without changing unrelated ACLs', {
+    skip: process.platform !== 'win32',
+  }, t => {
+      const shared = mkdtempSync(join(tmpdir(), 'shared-acl-'));
+      t.after(() => rmSync(shared, { recursive: true, force: true }));
+      windowsAcl(shared, `
+        $dir = $env:APERTURE_ACL_TEST_PATH
+        $acl = [IO.Directory]::GetAccessControl($dir)
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+          [Security.Principal.SecurityIdentifier]::new('S-1-1-0'), 'ReadAndExecute', 'ObjectInherit', 'None', 'Allow'))
+        [IO.Directory]::SetAccessControl($dir, $acl)
+      `);
+      const unrelated = join(shared, 'other-state');
+      writeFileSync(unrelated, 'Unrelated data');
+      const readPermissions = () => windowsAcl(unrelated, '[IO.File]::GetAccessControl($env:APERTURE_ACL_TEST_PATH).Sddl');
+      const aclBefore = readPermissions();
+      const rejected = join(shared, 'pools.sqlite');
+      assert.throws(() => openComputePoolStore(rejected), { code: 'unsafe-path' });
+      assert.equal(existsSync(rejected), false);
+      assert.equal(readPermissions(), aclBefore);
+  });
+
   test('[os-boundary] damaged and future compute stores do not prevent Hub startup', async t => {
     const dir = mkdtempSync(join(tmpdir(), 'ap-bad-compute-'));
     const path = join(dir, 'pools.sqlite');
@@ -1936,17 +2010,37 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
 
   test('[os-boundary] shell activity prevents reuse even after tool return and runtime restart', t => {
     const root = mkdtempSync(join(tmpdir(), 'shell-fence-'));
-    t.after(() => rmSync(root, { recursive: true, force: true }));
-    const workspace = mkdtempSync(join(root, 'work-'));
-    const unrelated = mkdtempSync(join(root, 'work-'));
-    const fence = createVenueShellActivityFence(workspace);
+    const parent = mkdtempSync(join(root, 'workspace-parent-'));
+    const stateDir = join(root, 'durable-state');
+    const workspace = mkdtempSync(join(parent, 'work-'));
+    const unrelated = mkdtempSync(join(parent, 'work-'));
+    t.after(() => {
+      makeSnapshotStagingPrivate(parent);
+      rmSync(root, { recursive: true, force: true });
+    });
+    if (process.platform === 'win32') {
+      makeSnapshotStagingPrivate(workspace);
+      windowsAcl(parent, `
+        $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
+        $acl = [Security.AccessControl.DirectorySecurity]::new()
+        $acl.SetAccessRuleProtection($true, $false)
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($user, 'ReadAndExecute', 'Allow'))
+        [IO.Directory]::SetAccessControl($env:APERTURE_ACL_TEST_PATH, $acl)
+      `);
+      assert.throws(() => writeFileSync(join(parent, 'not-writable'), 'test'));
+    } else {
+      chmodSync(parent, 0o555);
+    }
+    const fence = createVenueShellActivityFence(workspace, { stateDir });
     fence.beforeToolCall('view');
     assert.equal(fence.verifyQuiescent(), true);
     fence.beforeToolCall(process.platform === 'win32' ? 'powershell' : 'bash');
     // Returning from a shell tool is not proof that the process tree stopped.
     assert.equal(fence.verifyQuiescent(), false);
-    assert.equal(createVenueShellActivityFence(workspace).verifyQuiescent(), false);
-    assert.equal(createVenueShellActivityFence(unrelated).verifyQuiescent(), true);
+    assert.equal(createVenueShellActivityFence(workspace, { stateDir }).verifyQuiescent(), false);
+    assert.equal(createVenueShellActivityFence(unrelated, { stateDir }).verifyQuiescent(), true);
+    assert.equal(readdirSync(stateDir).length, 1);
+    assert.equal(readdirSync(parent).length, 2);
   });
 
   test('[os-boundary] allocator timeout closes running Venue admission when a launch remains pending', async t => {
@@ -2133,6 +2227,7 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
 
   test('[os-boundary] an outgoing writer cannot claim cleanup while the new writer continues enrollment', async t => {
     const dir = mkdtempSync(join(tmpdir(), 'ap-pools-handover-'));
+    makeSnapshotStagingPrivate(dir);
     const statePath = join(dir, 'state.json');
     const poolPath = join(dir, 'pools.sqlite');
     let clock = Date.now();

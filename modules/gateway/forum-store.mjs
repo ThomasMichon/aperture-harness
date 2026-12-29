@@ -113,7 +113,6 @@ export function makeSnapshotStagingPrivate(path, error = makeError) {
     chmodSync(path, 0o700);
     return;
   }
-  const root = process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows';
   const script = `
     $ErrorActionPreference = 'Stop'
     $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
@@ -124,14 +123,65 @@ export function makeSnapshotStagingPrivate(path, error = makeError) {
     $acl.AddAccessRule($rule)
     [IO.Directory]::SetAccessControl($env:APERTURE_SNAPSHOT_STAGING, $acl)
   `.trim();
+  runWindowsAclScript(script, { APERTURE_SNAPSHOT_STAGING: path }, error, 'Could not restrict snapshot staging to its owner');
+}
+
+function runWindowsAclScript(script, variables, error, message) {
+  const root = process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows';
   const encoded = Buffer.from(script, 'utf16le').toString('base64');
   const secured = spawnSync(join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
     ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], {
-      env: { ...process.env, APERTURE_SNAPSHOT_STAGING: path }, windowsHide: true, timeout: 5000, encoding: 'utf8',
+      env: { ...process.env, ...variables }, windowsHide: true, timeout: 5000, encoding: 'utf8',
     });
   if (secured.error || secured.status !== 0) {
-    throw error('unsafe-path', 'Could not restrict snapshot staging to its owner');
+    throw error('unsafe-path', message);
   }
+}
+
+export function secureWindowsDatabasePaths(path, error = makeError, { directoryOnly = false } = {}) {
+  if (process.platform !== 'win32') return;
+  path = resolve(path);
+  assertSafeDatabasePaths(path, error);
+  for (const suffix of ['', '-wal', '-shm', '-journal']) {
+    const stat = lstatSync(`${path}${suffix}`, { throwIfNoEntry: false });
+    if (stat && (!stat.isFile() || stat.nlink !== 1)) throw error('unsafe-path', 'SQLite requires regular, unlinked storage files');
+  }
+  const script = `
+    $ErrorActionPreference = 'Stop'
+    $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
+    $path = $env:APERTURE_DATABASE_PATH
+    $dir = [IO.Path]::GetDirectoryName($path)
+    $allowedPaths = @($path, "$path-wal", "$path-shm", "$path-journal")
+    $acl = [IO.Directory]::GetAccessControl($dir)
+    $rules = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
+    $ownerOnly = $rules.Count -eq 1 -and $acl.AreAccessRulesProtected -and
+      $rules[0].IdentityReference -eq $user -and
+      $rules[0].AccessControlType -eq 'Allow' -and
+      $rules[0].FileSystemRights -eq 'FullControl' -and
+      $rules[0].InheritanceFlags.HasFlag([Security.AccessControl.InheritanceFlags]::ObjectInherit) -and
+      $rules[0].PropagationFlags -eq 'None'
+    if (!$ownerOnly) {
+      # Changing inheritable directory permissions can rewrite child ACLs. Do not do that in a shared directory.
+      foreach ($entry in [IO.Directory]::EnumerateFileSystemEntries($dir)) {
+        if ($allowedPaths -notcontains $entry) { throw 'Shared database directory is not already owner-only' }
+      }
+      $privateDir = [Security.AccessControl.DirectorySecurity]::new()
+      $privateDir.SetAccessRuleProtection($true, $false)
+      $privateDir.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+        $user, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
+      [IO.Directory]::SetAccessControl($dir, $privateDir)
+    }
+    if ($env:APERTURE_DATABASE_DIRECTORY_ONLY -eq '1') { return }
+    foreach ($file in $allowedPaths) {
+      if (![IO.File]::Exists($file)) { continue }
+      $privateFile = [Security.AccessControl.FileSecurity]::new()
+      $privateFile.SetAccessRuleProtection($true, $false)
+      $privateFile.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($user, 'FullControl', 'Allow'))
+      [IO.File]::SetAccessControl($file, $privateFile)
+    }
+  `.trim();
+  runWindowsAclScript(script, { APERTURE_DATABASE_PATH: path, APERTURE_DATABASE_DIRECTORY_ONLY: directoryOnly ? '1' : '0' }, error,
+    'SQLite requires owner-only storage; use a dedicated private directory or secure the existing directory');
 }
 
 function writeDatabaseSnapshot(db, destination) {

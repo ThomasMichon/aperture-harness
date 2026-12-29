@@ -11,7 +11,7 @@ import { openArtifactStore } from '../modules/gateway/artifact-store.mjs';
 import { openComputePoolStore } from '../modules/gateway/compute-pools.mjs';
 import { snapshotComputeDatabase } from '../modules/gateway/compute-snapshot.mjs';
 import { openWorkingWiki } from '../modules/gateway/working-wiki.mjs';
-import { openForumStore } from '../modules/gateway/forum-store.mjs';
+import { makeSnapshotStagingPrivate, openForumStore } from '../modules/gateway/forum-store.mjs';
 import { openRoutinesAndInboxStore } from '../modules/gateway/routines-and-inbox.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
 import { createGatewayStateStore, restoreGatewayStateBackup, resumeGuardPath } from '../modules/gateway/state-store.mjs';
@@ -587,6 +587,7 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
 
   test('[os-boundary] Gateway and encrypted backups restore compute reservations, lease fences, and relocation evidence', async () => {
     const dir = makeTmp('compute-backup-');
+    makeSnapshotStagingPrivate(dir);
     const statePath = join(dir, 'state.json');
     const state = createGatewayStateStore({ statePath });
     const sourcePath = `${statePath}.compute-pools.sqlite`;

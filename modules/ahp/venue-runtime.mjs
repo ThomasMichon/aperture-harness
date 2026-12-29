@@ -3,7 +3,7 @@ import { createServer as createHttpServer } from 'node:http';
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { homedir, hostname, tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { openPipeStream } from '../gateway/ssh-bridge.mjs';
 
@@ -150,11 +150,28 @@ export async function drainVenueAttachments(attachments, waitIdleMs = 30_000) {
 
 const SHELL_TOOLS = new Set(['bash', 'powershell', 'read_bash', 'read_powershell']);
 
-export function createVenueShellActivityFence(workspace) {
+function defaultVenueShellStateDir() {
+  const root = process.platform === 'win32'
+    ? (process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local'))
+    : (process.env.XDG_STATE_HOME || join(homedir(), '.local', 'state'));
+  return join(root, 'aperture-harness', 'venue-shell-activity');
+}
+
+export function createVenueShellActivityFence(workspace, { stateDir = defaultVenueShellStateDir() } = {}) {
   const canonical = realpathSync(workspace);
   const identity = process.platform === 'win32' ? canonical.toLowerCase() : canonical;
-  const directory = join(dirname(canonical), '.aperture-venue-shell-activity');
-  const marker = join(directory, createHash('sha256').update(identity).digest('hex'));
+  const directory = resolve(stateDir);
+  const rel = relative(canonical, directory);
+  if (!rel || (!isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`))) {
+    throw new Error('Venue shell activity must be stored outside its workspace');
+  }
+  const key = createHash('sha256').update(identity).digest('hex');
+  const marker = join(directory, key);
+  const legacyDirectory = join(dirname(canonical), '.aperture-venue-shell-activity');
+  const hasUnverifiedShell = dir => {
+    const parent = lstatSync(dir, { throwIfNoEntry: false });
+    return parent && (!parent.isDirectory() || lstatSync(join(dir, key), { throwIfNoEntry: false }));
+  };
   let recorded = false;
   return {
     beforeToolCall(nativeName) {
@@ -171,9 +188,8 @@ export function createVenueShellActivityFence(workspace) {
     verifyQuiescent() {
       if (recorded) return false;
       try {
-        const parent = lstatSync(directory, { throwIfNoEntry: false });
-        // A restarted SDK cannot prove that descendants of an earlier shell have exited.
-        return (!parent || parent.isDirectory()) && !lstatSync(marker, { throwIfNoEntry: false });
+        // Honor old markers without writing beside the workspace.
+        return !hasUnverifiedShell(directory) && !hasUnverifiedShell(legacyDirectory);
       } catch {
         return false;
       }

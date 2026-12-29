@@ -1,10 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import { chmodSync, closeSync, existsSync, mkdirSync, openSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { assertTreeContainsNoSecrets } from './blueprint.mjs';
 import { COMPUTE_POOL_SCHEMA_VERSION, snapshotComputeConnection } from './compute-snapshot.mjs';
-import { assertSafeDatabasePaths } from './forum-store.mjs';
+import { assertSafeDatabasePaths, secureWindowsDatabasePaths } from './forum-store.mjs';
 import { assertNoInterruptedRestore, StateStoreError } from './state-store.mjs';
 
 let cachedDatabaseSync = null;
@@ -137,6 +137,15 @@ export function openComputePoolStore(dbPath = ':memory:', {
     assertSafeDatabasePaths(dbPath, makeError);
     assertNoInterruptedRestore(dbPath);
     mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
+    const files = ['', '-wal', '-shm', '-journal'].map(suffix => `${dbPath}${suffix}`);
+    for (const file of files) {
+      const stat = lstatSync(file, { throwIfNoEntry: false });
+      if (stat && (!stat.isFile() || stat.nlink !== 1)) {
+        throw makeError('unsafe-path', 'Compute SQLite needs regular, unlinked database and sidecar files');
+      }
+    }
+    secureWindowsDatabasePaths(dbPath, makeError);
+    for (const file of files) tightenPrivateFile(file);
     if (!existsSync(dbPath) && process.platform !== 'win32') {
       try { const fd = openSync(dbPath, 'wx', 0o600); closeSync(fd); } catch {}
     }

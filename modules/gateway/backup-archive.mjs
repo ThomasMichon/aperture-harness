@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import { DEFAULT_MAX_OBJECT_BYTES, DEFAULT_STORE_BUDGET_BYTES, openArtifactStore } from './artifact-store.mjs';
 import { openWorkingWiki } from './working-wiki.mjs';
-import { FORUM_STORE_SCHEMA_VERSION, snapshotForumDatabase } from './forum-store.mjs';
+import { FORUM_STORE_SCHEMA_VERSION, secureWindowsDatabasePaths, snapshotForumDatabase } from './forum-store.mjs';
 import { openRoutinesAndInboxStore, snapshotRoutinesDatabase } from './routines-and-inbox.mjs';
 import { openComputeSnapshotSource, snapshotComputeConnection, validateComputeSnapshot } from './compute-snapshot.mjs';
 import { acquireGatewayFileLock, assertNoInterruptedRestore, resumeGuardPath } from './state-store.mjs';
@@ -2402,6 +2402,10 @@ async function restoreVerifiedWholeSystemBackup({
   }
   ensurePrivateDir(absTarget);
   const jsonPaths = JSON_TIER1_NAMES.map(name => join(absTarget, name));
+  if (manifest.compute) {
+    const base = jsonPaths.find(path => existsSync(`${path}.compute-pools.sqlite`)) || jsonPaths[0];
+    secureWindowsDatabasePaths(`${base}.compute-pools.sqlite`, undefined, { directoryOnly: true });
+  }
   const restoreLocks = [];
   let jsonTier1Path = jsonPaths[0];
   const existingSqlitePath = join(absTarget, 'gateway-state.sqlite');
