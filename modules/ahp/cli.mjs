@@ -209,15 +209,16 @@ export async function main(argv) {
       }),
     });
 
-    const runCustodySync = () => allocator.syncWithHubAuthority({
+    const performCustodySync = () => allocator.syncWithHubAuthority({
       syncFn: payload => controlClient.call('fence.sync', payload),
-    }).catch(err => {
+    });
+    const runCustodySync = () => performCustodySync().catch(err => {
       log({ event: 'venue-allocator-fence-sync-error', machineId: connOpts.machineId, error: err?.message || String(err) });
     });
 
-    // Synchronize local fence incarnation with Gateway Hub BEFORE registering or rehydrating Venues
-    // so newly rehydrated Venues acquire custody at the Hub's current authority incarnation!
-    await runCustodySync();
+    // Establish initial authority fence with Gateway Hub BEFORE registering or rehydrating Venues:
+    // fail closed if initial fence.sync is rejected or Hub is unreachable!
+    await performCustodySync();
 
     const reg = await registerWorktreeAllocatorOnGateway({
       connector,
@@ -349,12 +350,14 @@ export async function main(argv) {
             processGroupId: standaloneCustody.processGroupId,
             method: 'process-tree-exit',
           });
+          // Persist verified stop-proof outbox BEFORE committing local release so a crash or outbox
+          // write failure never leaves the Hub holding an unreleasable custody token!
+          standaloneFence.recordPendingHubRelease(standaloneCustody.resourceKey, proofOfStop);
           standaloneFence.releaseCustody({
             resource: standaloneCustody.resourceKey,
             ownerId: standaloneCustody.ownerId,
             proofOfStop,
           });
-          standaloneFence.recordPendingHubRelease(standaloneCustody.resourceKey, proofOfStop);
           hostLockManager.release(standaloneCustody.resourceKey, standaloneCustody.containmentToken);
           await publishStandaloneRelease(standaloneCustody.resourceKey, proofOfStop);
           standaloneCustody = null;

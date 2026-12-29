@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 /**
@@ -50,7 +51,7 @@ function killWindowsProcessTree(pid, timeoutMs = 3000) {
     }, timeoutMs);
     timer.unref();
     killer.once('error', err => finish(false, err?.message || String(err)));
-    killer.once('close', code => finish(code === 0 || !isOsProcessAlive(pid), `exit=${code}`));
+    killer.once('close', code => finish(code === 0, `exit=${code}`));
   });
 }
 
@@ -76,6 +77,10 @@ export function createVenueProcessBoundary({
   venueId,
   boundaryId = null,
   platform = process.platform,
+  containmentKind = null,
+  cgroupProcsPath = null,
+  verifyContainmentEmptyFn = null,
+  requireEnforcedContainment = false,
   spawnFn = spawn,
   isAliveFn = null,
   killPidFn = null,
@@ -90,6 +95,20 @@ export function createVenueProcessBoundary({
       ? Boolean(isAliveFn(pid, opts))
       : isOsProcessAlive(pid, opts)
   );
+
+  function readCgroupLivePids() {
+    if (typeof cgroupProcsPath !== 'string' || !cgroupProcsPath.trim() || !existsSync(cgroupProcsPath)) {
+      return [];
+    }
+    try {
+      return readFileSync(cgroupProcsPath, 'utf8')
+        .split(/\s+/u)
+        .map(s => Number(s.trim()))
+        .filter(n => Number.isInteger(n) && n > 0);
+    } catch {
+      return [];
+    }
+  }
 
   function isProcessGroupLeader(pid) {
     if (platform === 'win32') return false;
@@ -145,13 +164,18 @@ export function createVenueProcessBoundary({
   }
 
   function getLivePids() {
-    const live = [];
+    const live = new Set();
     for (const rec of entries.values()) {
       if (checkPidAlive(rec.pid, { asProcessGroup: rec.asProcessGroup, platform })) {
-        live.push(rec.pid);
+        live.add(rec.pid);
       }
     }
-    return live;
+    for (const cgPid of readCgroupLivePids()) {
+      if (checkPidAlive(cgPid, { asProcessGroup: false, platform })) {
+        live.add(cgPid);
+      }
+    }
+    return [...live];
   }
 
   async function terminateAll({ graceMs = 1500 } = {}) {
@@ -165,37 +189,62 @@ export function createVenueProcessBoundary({
         const dead = await waitForExit(() => checkPidAlive(rec.pid, { asProcessGroup: rec.asProcessGroup, platform }), graceMs);
         if (!dead) errors.push(`PID ${rec.pid} remained alive after process-boundary termination`);
       } else if (platform === 'win32') {
-        // Always invoke taskkill /T /F on Windows even if the root PID already exited so surviving descendants are killed!
+        // Always invoke taskkill /T /F on Windows even if the root PID already exited so surviving descendants
+        // are killed, and NEVER mask a non-zero taskkill failure merely because the root PID exited!
         const res = await killWindowsProcessTree(rec.pid, Math.max(1000, graceMs));
-        if (!res.ok && checkPidAlive(rec.pid, { asProcessGroup: false, platform })) {
-          try { process.kill(rec.pid, 'SIGKILL'); } catch {}
+        if (!res.ok) {
+          if (checkPidAlive(rec.pid, { asProcessGroup: false, platform })) {
+            try { process.kill(rec.pid, 'SIGKILL'); } catch {}
+          }
+          // Only treat non-zero taskkill as benign when an enforced containment boundary (Job Object / container)
+          // independently verifies zero surviving descendants.
+          const containmentConfirmed = typeof verifyContainmentEmptyFn === 'function'
+            ? Boolean(await verifyContainmentEmptyFn())
+            : false;
+          if (!containmentConfirmed) {
+            errors.push(`Windows process-tree termination failed for PID ${rec.pid} (${res.detail || 'unknown error'}) without verified empty containment`);
+          }
         }
         const dead = await waitForExit(() => checkPidAlive(rec.pid, { asProcessGroup: false, platform }), graceMs);
         if (!dead) errors.push(`PID ${rec.pid} remained alive after Windows process-tree termination`);
       } else {
-        if (!checkPidAlive(rec.pid, { asProcessGroup: rec.asProcessGroup, platform })) continue;
-        const targets = rec.asProcessGroup ? [-rec.pid, rec.pid] : [rec.pid];
+        const targets = new Set(rec.asProcessGroup ? [-rec.pid, rec.pid] : [rec.pid]);
+        for (const cgPid of readCgroupLivePids()) targets.add(cgPid);
+        const anyAlive = [...targets].some(t => (
+          t < 0
+            ? checkPidAlive(-t, { asProcessGroup: true, platform })
+            : checkPidAlive(t, { asProcessGroup: false, platform })
+        ));
+        if (!anyAlive) continue;
         for (const target of targets) {
           try { process.kill(target, 'SIGTERM'); } catch (err) {
             if (err?.code !== 'ESRCH') errors.push(`SIGTERM(${target}) failed: ${err?.message || err}`);
           }
         }
         const exitedGracefully = await waitForExit(
-          () => checkPidAlive(rec.pid, { asProcessGroup: rec.asProcessGroup, platform }),
+          () => checkPidAlive(rec.pid, { asProcessGroup: rec.asProcessGroup, platform }) || readCgroupLivePids().length > 0,
           graceMs,
         );
         if (!exitedGracefully) {
+          for (const cgPid of readCgroupLivePids()) targets.add(cgPid);
           for (const target of targets) {
             try { process.kill(target, 'SIGKILL'); } catch (err) {
               if (err?.code !== 'ESRCH') errors.push(`SIGKILL(${target}) failed: ${err?.message || err}`);
             }
           }
           const killed = await waitForExit(
-            () => checkPidAlive(rec.pid, { asProcessGroup: rec.asProcessGroup, platform }),
+            () => checkPidAlive(rec.pid, { asProcessGroup: rec.asProcessGroup, platform }) || readCgroupLivePids().length > 0,
             Math.max(500, Math.floor(graceMs / 2)),
           );
           if (!killed) errors.push(`Process boundary member ${rec.pid} remained alive after SIGKILL`);
         }
+      }
+    }
+
+    if (typeof verifyContainmentEmptyFn === 'function') {
+      const empty = Boolean(await verifyContainmentEmptyFn());
+      if (!empty) {
+        errors.push(`Enforced containment boundary "${id}" is not empty after termination`);
       }
     }
 
@@ -227,6 +276,22 @@ export function createVenueProcessBoundary({
     if (lastTerminationError) {
       throw new Error(`Cannot certify stop proof for "${id}": ${lastTerminationError}`);
     }
+    const enforcedBoundary = Boolean(
+      containmentKind === 'container'
+      || containmentKind === 'cgroup'
+      || containmentKind === 'job-object'
+      || cgroupProcsPath
+      || typeof verifyContainmentEmptyFn === 'function',
+    );
+    if (requireEnforcedContainment && entries.size > 0 && !enforcedBoundary) {
+      throw new Error(`Cannot certify stop proof for "${id}": enforced containment (container/cgroup/job-object) is required to rule out orphaned descendants`);
+    }
+    if (typeof verifyContainmentEmptyFn === 'function') {
+      const empty = verifyContainmentEmptyFn();
+      if (empty !== true) {
+        throw new Error(`Cannot certify stop proof for "${id}": enforced containment boundary is not verified empty`);
+      }
+    }
     const live = getLivePids();
     if (live.length > 0) {
       throw new Error(`Cannot certify stop proof for "${id}": live PIDs still running (${live.join(', ')})`);
@@ -238,6 +303,7 @@ export function createVenueProcessBoundary({
       containmentToken,
       authorityIncarnation,
       processGroupId,
+      containmentKind: containmentKind || (cgroupProcsPath ? 'cgroup' : 'process-group'),
       pids: [...entries.keys()],
       verifiedBy: 'os-process-boundary',
       verifiedAt: new Date().toISOString(),

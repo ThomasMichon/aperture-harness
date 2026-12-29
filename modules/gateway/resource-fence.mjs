@@ -871,6 +871,15 @@ export function openResourceFence(dbPath = ':memory:', {
           }
           const existing = db.prepare('SELECT * FROM resource_custody WHERE resource_key = ?').get(parsed.resourceKey);
           if (existing && existing.state !== 'released') {
+            // Check expired disconnect-grace deadline RIGHT INSIDE this transaction so a late reconnect
+            // can NEVER clear grace_until and bypass awaiting-machine settlement before the sweeper runs!
+            if (existing.state === 'disconnect-grace' && existing.grace_until && existing.grace_until <= nowIso) {
+              db.prepare(
+                "UPDATE resource_custody SET state = 'awaiting-machine', updated_at = ? WHERE resource_key = ?",
+              ).run(nowIso, parsed.resourceKey);
+              pushFenced(parsed.resourceKey, entry.containmentToken);
+              continue;
+            }
             if (existing.state === 'fenced-prior-incarnation' || existing.state === 'awaiting-machine') {
               pushFenced(parsed.resourceKey, entry.containmentToken);
               continue;

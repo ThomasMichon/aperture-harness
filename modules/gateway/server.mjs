@@ -1875,8 +1875,12 @@ export function createGatewayHub({
         }
       }
       return new Promise((resolve, reject) => {
-        server.close(() => {
-          // Close owned artifact store, resource fence, and write broker ONLY after active HTTP/control requests finish draining!
+        server.close(async () => {
+          // Await ALL in-flight async Gateway control dispatches (including broker.write on closed streams)
+          // BEFORE closing SQLite handles for resource fence, write broker, and artifact store!
+          if (controlPlane && typeof controlPlane.drain === 'function') {
+            try { await controlPlane.drain(); } catch {}
+          }
           if (ownsResourceFence && activeResourceFence) {
             try { activeResourceFence.close(); } catch (err) { if (!storeErr) storeErr = err; }
           }

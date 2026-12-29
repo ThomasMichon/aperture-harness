@@ -901,7 +901,36 @@ export function createControlPlane({
     return { sess, hostRec, hostControlService };
   }
 
+  const activeDispatches = new Set();
+  let controlDraining = false;
+
   async function dispatch(request, actor) {
+    if (controlDraining) {
+      return {
+        ok: false,
+        id: request?.id ?? null,
+        op: request?.op ?? null,
+        code: 'server-closing',
+        message: 'Gateway control plane is shutting down',
+      };
+    }
+    const run = dispatchInternal(request, actor);
+    activeDispatches.add(run);
+    try {
+      return await run;
+    } finally {
+      activeDispatches.delete(run);
+    }
+  }
+
+  async function drain() {
+    controlDraining = true;
+    while (activeDispatches.size > 0) {
+      await Promise.allSettled([...activeDispatches]);
+    }
+  }
+
+  async function dispatchInternal(request, actor) {
     try {
       if (!isPlainObject(request)) {
         throw new StateStoreError('invalid-input', 'Control request must be a JSON object');
@@ -3119,6 +3148,7 @@ export function createControlPlane({
   return {
     operations: CONTROL_OPERATIONS,
     dispatch,
+    drain,
     authorizeHostTunnel,
     createStreamSession,
     subscribeEvents,

@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync,
 } from 'node:fs';
@@ -214,17 +214,38 @@ export function createHostWorkspaceLockManager({
   function withLockMutationGuard(lockPath, fn) {
     mkdirSync(resolvedHostFenceDir, { recursive: true, mode: 0o700 });
     const txPath = `${lockPath}.tx.lock`;
+    const txToken = randomUUID();
     const deadline = Date.now() + 5000;
+    const staleGuardMs = 2000;
     const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
     let acquired = false;
     while (!acquired) {
       try {
         const fd = openSync(txPath, 'wx', 0o600);
-        try { writeFileSync(fd, JSON.stringify({ pid: process.pid, at: Date.now() }), 'utf8'); } finally { closeSync(fd); }
+        try { writeFileSync(fd, JSON.stringify({ pid: process.pid, token: txToken, at: Date.now() }), 'utf8'); } finally { closeSync(fd); }
         acquired = true;
       } catch (err) {
         if (err?.code !== 'EEXIST') throw err;
-        // Fail closed on an existing guard lock rather than unlinking based on a non-atomic PID check!
+        // Safe atomic recovery for an abandoned crash-left `.tx.lock` guard: ONLY reclaim via atomic
+        // rename when the recorded guard holder PID is dead AND the guard has aged past staleGuardMs,
+        // retaining the actual workspace custody lock untouched until verified settlement!
+        const { holder } = readHostLock(txPath);
+        const isDeadAbandoned = Boolean(
+          holder
+          && Number.isInteger(holder.pid)
+          && holder.pid !== process.pid
+          && !isHostPidAlive(holder.pid)
+          && Number.isFinite(holder.at)
+          && (Date.now() - holder.at) >= staleGuardMs,
+        );
+        if (isDeadAbandoned) {
+          const reclaimedPath = `${txPath}.reclaimed.${process.pid}.${txToken}`;
+          try {
+            renameSync(txPath, reclaimedPath);
+            try { rmSync(reclaimedPath, { force: true }); } catch {}
+            continue;
+          } catch { /* Another process reclaimed or released it concurrently; retry normally. */ }
+        }
         if (Date.now() >= deadline) {
           throw new StateStoreError('custody-conflict', `Timed out serializing host workspace lock mutation for "${lockPath}" (guard "${txPath}" remains held)`);
         }
@@ -234,7 +255,13 @@ export function createHostWorkspaceLockManager({
     try {
       return fn();
     } finally {
-      try { rmSync(txPath, { force: true }); } catch {}
+      // Remove `.tx.lock` ONLY if we still own the exact guard token so we never delete a replacement guard.
+      try {
+        const { holder } = readHostLock(txPath);
+        if (!holder || holder.token === txToken) {
+          rmSync(txPath, { force: true });
+        }
+      } catch {}
     }
   }
 
@@ -328,15 +355,14 @@ export function createHostWorkspaceLockManager({
     const held = heldHostLocks.get(resourceKey);
     if (!held) return;
     if (containmentToken && held.containmentToken !== containmentToken) return;
+    withLockMutationGuard(held.lockPath, () => {
+      const { exists, holder } = readHostLock(held.lockPath);
+      if (exists && (!holder || holder.containmentToken === held.containmentToken)) {
+        rmSync(held.lockPath, { force: true });
+      }
+    });
+    // Forget the in-memory handle ONLY after disk cleanup succeeded so retries can release on failure!
     heldHostLocks.delete(resourceKey);
-    try {
-      withLockMutationGuard(held.lockPath, () => {
-        const { exists, holder } = readHostLock(held.lockPath);
-        if (exists && (!holder || holder.containmentToken === held.containmentToken)) {
-          rmSync(held.lockPath, { force: true });
-        }
-      });
-    } catch {}
   }
 
   return {
@@ -482,13 +508,14 @@ export function createWorktreeAllocator({
       processGroupId: custody.processGroupId,
       method,
     });
+    // Persist verified stop-proof outbox BEFORE committing local release so a crash never drops Hub delivery!
+    queueHubRelease(custody.resourceKey, proofOfStop);
     activeFence.releaseCustody({
       resource: custody.resourceKey,
       ownerId: custody.ownerId,
       proofOfStop,
     });
     releaseHostWorkspaceLock(custody.resourceKey, custody.containmentToken);
-    queueHubRelease(custody.resourceKey, proofOfStop);
     return proofOfStop;
   }
 
