@@ -465,6 +465,10 @@ export function openComputePoolStore(dbPath = ':memory:', {
   ]));
   const matchesExplicitScopes = (request, intent) => scopeKeys.every(key =>
     request[key] == null || !intent[key] || String(request[key]).trim().toLowerCase() === intent[key]);
+  const usableProviderReference = value => typeof value === 'string' && Boolean(value.trim());
+  const expiredInteractive = intent => intent.status !== 'ready'
+    && (intent.status === 'awaiting-interactive' || Boolean(intent.resumeToken))
+    && Date.parse(intent.expiresAt) <= nowMs();
   const findIntentByKey = (scopedKey, rawKey) =>
     db.prepare('SELECT doc_json FROM compute_intents WHERE idempotency_key = ?').get(scopedKey)
     || db.prepare('SELECT doc_json FROM compute_intents WHERE idempotency_key = ?').get(rawKey);
@@ -478,7 +482,10 @@ export function openComputePoolStore(dbPath = ':memory:', {
         throw makeError('invalid-input', `${key} must be a non-empty scope`);
       }
     }
-    const rawIdemKey = opts.idempotencyKey ? String(opts.idempotencyKey).trim() : null;
+    if (opts.idempotencyKey != null && typeof opts.idempotencyKey !== 'string') {
+      throw makeError('invalid-input', 'idempotencyKey must be a string');
+    }
+    const rawIdemKey = opts.idempotencyKey?.trim() || null;
     const scopedIdemKey = rawIdemKey ? `${safeActor}\0${rawIdemKey}` : null;
     if (opts.resumeToken) return provisionComputeInternal(opts, profile, safeActor, rawIdemKey, scopedIdemKey);
     if (scopedIdemKey && inFlightCreations.has(scopedIdemKey)) {
@@ -507,8 +514,9 @@ export function openComputePoolStore(dbPath = ':memory:', {
 
   function finalizeProvisionedInstance(intent, profile, result, { allowedStatuses = null } = {}) {
     const creatingProfile = intent.profileSnapshot || profile;
-    const instanceId = result.instanceId || `comp-${intent.correlationId}`;
-    const providerHandle = result.providerHandle || result.instanceId || intent.providerHandle || null;
+    const instanceId = usableProviderReference(result.instanceId) ? result.instanceId.trim() : `comp-${intent.correlationId}`;
+    const providerHandle = [result.providerHandle, result.instanceId, intent.providerHandle].find(usableProviderReference);
+    if (!providerHandle) throw makeError('driver-failed', `Provider returned no usable handle for intent "${intent.intentId}"`);
     const ready = { ...intent, status: 'ready', providerHandle, instanceId };
     return transaction(() => {
       const done = allowedStatuses
@@ -570,7 +578,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
         resumeToken: updated.resumeToken,
       };
     }
-    const isReady = Boolean(resRes.instanceId || resRes.providerHandle)
+    const isReady = [resRes.instanceId, resRes.providerHandle].some(usableProviderReference)
       && (explicitStatus === null || explicitStatus === 'ready' || explicitStatus === 'running');
     if (!isReady) return null;
     const done = finalizeProvisionedInstance(intent, profile, resRes, { allowedStatuses: ['awaiting-interactive'] });
@@ -683,6 +691,9 @@ export function openComputePoolStore(dbPath = ':memory:', {
         }
         const retryDriver = getDriver(existingIntent);
         if (isLiveIntentGuarded(existingIntent.intentId)) return replayIntent(existingIntent);
+        if (expiredInteractive(existingIntent)) {
+          throw makeError('expired', `Interactive compute intent "${existingIntent.intentId}" expired; obtain renewed authorization and use a new idempotencyKey`);
+        }
         // Correlation-based reconciliation on retry for pending-create / awaiting-interactive intents!
         if (
           (existingIntent.status === 'pending-create' || existingIntent.status === 'awaiting-interactive')
@@ -699,7 +710,11 @@ export function openComputePoolStore(dbPath = ':memory:', {
           if (isLiveIntentGuarded(existingIntent.intentId) || refreshedRow?.doc_json !== existingRow.doc_json) {
             return replayIntent(refreshedRow ? JSON.parse(String(refreshedRow.doc_json)) : existingIntent);
           }
-          if (found && found.exists !== false && found.state === 'running' && found.unused !== true) {
+          if (expiredInteractive(existingIntent)) {
+            throw makeError('expired', `Interactive compute intent "${existingIntent.intentId}" expired; obtain renewed authorization and use a new idempotencyKey`);
+          }
+          if (found && found.exists !== false && found.state === 'running' && found.unused !== true
+            && [found.instanceId, found.providerHandle, existingIntent.providerHandle].some(usableProviderReference)) {
             const done = finalizeProvisionedInstance(existingIntent, profile, found, {
               allowedStatuses: ['pending-create', 'awaiting-interactive'],
             });
@@ -707,12 +722,9 @@ export function openComputePoolStore(dbPath = ':memory:', {
             const currentRow = db.prepare('SELECT doc_json FROM compute_intents WHERE intent_id = ?').get(existingIntent.intentId);
             if (currentRow) return replayIntent(JSON.parse(String(currentRow.doc_json)));
           }
-          if (found?.exists === false) {
-            const isExpiredInteractive = existingIntent.status === 'awaiting-interactive' && Date.parse(existingIntent.expiresAt) <= nowMs();
-            if (existingIntent.status !== 'awaiting-interactive' || isExpiredInteractive) {
-              const marked = saveIntentIfStatusIn(existingIntent, ['pending-create', 'awaiting-interactive'], { status: 'confirmed-absent' });
-              if (marked) Object.assign(existingIntent, marked);
-            }
+          if (found?.exists === false && existingIntent.status !== 'awaiting-interactive') {
+            const marked = saveIntentIfStatusIn(existingIntent, 'pending-create', { status: 'confirmed-absent' });
+            if (marked) Object.assign(existingIntent, marked);
           }
         }
         // Allow retry creation ONLY after confirmed absence; otherwise replay the existing intent!
@@ -777,7 +789,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
       } finally {
         releaseLiveIntentGuard(intentId);
       }
-      if (!createdMeta || typeof createdMeta !== 'object' || (!createdMeta.instanceId && !createdMeta.providerHandle)) {
+      if (!createdMeta || typeof createdMeta !== 'object' || ![createdMeta.instanceId, createdMeta.providerHandle].some(usableProviderReference)) {
         throw makeError('driver-failed', `Tier A driver for "${profile.profileId}" returned neither instanceId nor providerHandle`);
       }
       const explicitTierAStatus = typeof createdMeta.status === 'string' ? createdMeta.status.trim().toLowerCase() : null;
@@ -791,6 +803,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
 
     // Tier B & C: Atomically enforce quota, budget (including unresolved intents & billing-exceptions),
     // and operator permission grant AND reserve the pre-spend intent inside BEGIN IMMEDIATE BEFORE calling driver!
+    if (!scopedIdemKey) throw makeError('invalid-input', `An idempotencyKey is required to provision billable Tier ${tier} compute`);
     const maxActive = Number(profile.quota?.maxActive ?? 4);
     const budgetLimitUsd = Number(profile.quota?.budgetLimitUsd ?? 100);
     let cost;
@@ -954,7 +967,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
     if (explicitCreateStatus !== null && explicitCreateStatus !== 'ready' && explicitCreateStatus !== 'running') {
       throw makeError('driver-failed', `Compute driver returned unrecognized creation status "${createRes.status}" for "${profile.profileId}"`);
     }
-    if (!createRes.instanceId && !createRes.providerHandle) {
+    if (![createRes.instanceId, createRes.providerHandle].some(usableProviderReference)) {
       throw makeError('driver-failed', `Compute driver for "${profile.profileId}" returned neither instanceId nor providerHandle; provisional intent "${intentId}" remains reconcilable`);
     }
 
@@ -1237,7 +1250,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
       if (scopedLeaseKey) {
         const existingLeaseRow = db.prepare('SELECT * FROM compute_leases WHERE idempotency_key = ?').get(scopedLeaseKey);
         if (existingLeaseRow) {
-          const existingLease = JSON.parse(String(existingLeaseRow.doc_json));
+          const existingLease = { ...JSON.parse(String(existingLeaseRow.doc_json)), status: existingLeaseRow.status };
           if (existingLeaseRow.instance_id !== instanceId || existingLeaseRow.mode !== 'exclusive' || existingLeaseRow.owner_id !== safeOwner) {
             throw makeError('conflict', `Lease idempotencyKey "${idempotencyKey}" already used for a different instance or mode`);
           }
@@ -1519,11 +1532,13 @@ export function openComputePoolStore(dbPath = ':memory:', {
    *   so in-place exclusive upgrade remains safely blocked until custody is settled or relocated!
    */
   async function releaseLease({
-    leaseId, dirtyState = 'unknown', stopAttributablePids = null, reportedPids = null, ownerId = null, fenceToken = null,
+    leaseId, dirtyState = 'unknown', stopAttributablePids = null, releaseSubVenue = null,
+    reportedPids = null, ownerId = null, fenceToken = null,
   } = {}) {
     const safeLeaseId = assertSafeId(leaseId, 'leaseId');
     if (reportedPids !== null && !Array.isArray(reportedPids)) throw makeError('invalid-input', 'pids must be an array');
     const finalPids = reportedPids?.map(assertPid) || [];
+    const requestedDirtyState = (typeof dirtyState === 'string' && dirtyState.trim().toLowerCase()) || 'unknown';
     let row = null;
     let doc = null;
     let trackedPids = [];
@@ -1566,6 +1581,8 @@ export function openComputePoolStore(dbPath = ':memory:', {
       }
       trackedPids = [...new Set([...(doc.trackedPids || []), ...finalPids])];
       doc.trackedPids = trackedPids;
+      // Teardown retries must use the same workspace retention decision.
+      if (row.mode === 'shared') doc.releaseDirtyState ??= requestedDirtyState;
       if (trackedPids.length > 0 && typeof stopAttributablePids !== 'function') {
         missingStopVerifier = true;
         if (finalPids.length) {
@@ -1587,6 +1604,9 @@ export function openComputePoolStore(dbPath = ':memory:', {
     inProcessReleasingLeases.add(safeLeaseId);
 
     try {
+      if (row.mode === 'shared' && typeof releaseSubVenue !== 'function') {
+        throw makeError('driver-unavailable', `No compute driver supports teardown of sub-venue "${safeLeaseId}"`);
+      }
       if (trackedPids.length > 0) {
         try {
           await stopAttributablePids({
@@ -1594,20 +1614,36 @@ export function openComputePoolStore(dbPath = ':memory:', {
             fenceToken: doc.fenceToken, incarnation: doc.incarnation,
           });
         } catch (stopErr) {
-          // Restore active state (preserving trackedPids) so callers can retry without losing process tracking!
-          try {
-            db.prepare("UPDATE compute_leases SET status = 'active', updated_at = ? WHERE lease_id = ? AND status = 'releasing'").run(currentIso(), safeLeaseId);
-          } catch {}
+          if (row.mode !== 'shared') {
+            try {
+              db.prepare("UPDATE compute_leases SET status = 'active', updated_at = ? WHERE lease_id = ? AND status = 'releasing'").run(currentIso(), safeLeaseId);
+            } catch {}
+          }
           throw stopErr;
         }
       }
 
+      const normalizedDirtyState = doc.releaseDirtyState ?? requestedDirtyState;
+      const isClean = normalizedDirtyState === 'clean';
+      const isDirty = !isClean;
+      if (row.mode === 'shared') {
+        const reply = await releaseSubVenue({
+          leaseId: safeLeaseId,
+          instanceId: row.instance_id,
+          fenceToken: doc.fenceToken,
+          incarnation: doc.incarnation,
+          assignedPort: doc.assignedPort,
+          workspacePath: doc.workspacePath,
+          scratchDir: doc.scratchDir,
+          configDir: doc.configDir,
+          preserveWorkspace: isDirty,
+        });
+        if (reply?.status !== 'released') {
+          throw makeError('driver-failed', `Provider did not confirm teardown of sub-venue "${safeLeaseId}"`);
+        }
+      }
+
     const nowIso = currentIso();
-    // Only an EXPLICIT `dirtyState === 'clean'` settles custody and marks workspace disposable!
-    // Omitted, null, unknown, or dirty values default to retaining custody.
-    const isClean = typeof dirtyState === 'string' && dirtyState.trim().toLowerCase() === 'clean';
-    const isDirty = !isClean;
-    const normalizedDirtyState = isClean ? 'clean' : (typeof dirtyState === 'string' && dirtyState.trim() ? dirtyState.trim().toLowerCase() : 'unknown');
     let retainedCustodyId = doc.custodyId || null;
 
     db.exec('BEGIN IMMEDIATE');
@@ -1627,8 +1663,9 @@ export function openComputePoolStore(dbPath = ':memory:', {
           VALUES (?, ?, ?, ?, ?, ?, ?, 'unsettled-dirty', ?)
         `).run(retainedCustodyId, row.instance_id, safeLeaseId, doc.threadId || doc.ownerId, doc.repoKey || null, doc.workspacePath || '/workspace', normalizedDirtyState, nowIso);
       }
+      const { releaseDirtyState, ...lease } = doc;
       const nextDoc = {
-        ...doc,
+        ...lease,
         status: 'released',
         trackedPids: [],
         disposable: isClean,

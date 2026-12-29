@@ -563,13 +563,13 @@ export const CONTROL_OPERATIONS = Object.freeze([
     op: 'compute.provision',
     mcpName: 'aperture_compute_provision',
     mutating: true,
-    description: 'Provision Tier A (autonomous), Tier B (quota/grant-gated), or Tier C (pre-spend intent guided wrapper) compute.',
+    description: 'Provision compute. New billable Tier B/C requests require an idempotency key; interactive continuation accepts a resume token alone.',
     inputSchema: {
       type: 'object',
       required: ['profileId'],
       properties: {
         profileId: { type: 'string' },
-        idempotencyKey: { type: 'string' },
+        idempotencyKey: { type: 'string', minLength: 1, description: 'Required for new Tier B/C requests. Reuse for retries of the same attempt.' },
         resumeToken: { type: 'string' },
         estimatedCostUsd: { type: 'number' },
         ttlSec: { type: 'integer' },
@@ -3368,7 +3368,9 @@ export function createControlPlane({
           result = await pools.acquireSubVenueLease({
             ...params,
             ownerId: actor.principal,
-            createSubVenue: typeof driver?.createSubVenue === 'function' ? req => driver.createSubVenue(req) : null,
+            createSubVenue: typeof driver?.createSubVenue === 'function'
+              && typeof (driver.releaseSubVenue ?? driver.deleteSubVenue) === 'function'
+              ? req => driver.createSubVenue(req) : null,
           });
           emitChange('compute.lease.subvenue', { instanceId: params.instanceId, leaseId: result.lease.leaseId });
           break;
@@ -3406,6 +3408,7 @@ export function createControlPlane({
           const driver = inst?.profileId && typeof getComputeDriver === 'function'
             ? getComputeDriver(inst.profileId, { actor, providerMachineId: instMachineId, driverRole: inst.metadata?.driverRole || null })
             : null;
+          const releaseSubVenue = driver?.releaseSubVenue ?? driver?.deleteSubVenue;
           result = await pools.releaseLease({
             leaseId: params.leaseId,
             dirtyState: params.dirtyState,
@@ -3413,6 +3416,7 @@ export function createControlPlane({
             fenceToken: params.fenceToken,
             reportedPids: params.pids,
             stopAttributablePids: typeof driver?.stopAttributablePids === 'function' ? req => driver.stopAttributablePids(req) : null,
+            releaseSubVenue: typeof releaseSubVenue === 'function' ? req => releaseSubVenue.call(driver, req) : null,
           });
           emitChange('compute.lease.released', { leaseId: params.leaseId, disposable: result.disposable });
           break;
@@ -3816,7 +3820,10 @@ export function createGatewayControlClient({
   async function call(op, params = {}, callOpts = {}) {
     const t = await ensureTransport();
     const id = randomUUID();
-    const defaultOpTimeout = ['venues.provision', 'venue.commission', 'compute.provision', 'compute.lease.exclusive', 'compute.lease.subvenue', 'compute.lease.release', 'rollout.pause', 'rollout.resume'].includes(op)
+    // Shared release may make two serial provider calls: PID cleanup and teardown.
+    const defaultOpTimeout = op === 'compute.lease.release'
+      ? Math.max(timeoutMs, 125_000)
+      : ['venues.provision', 'venue.commission', 'compute.provision', 'compute.lease.exclusive', 'compute.lease.subvenue', 'rollout.pause', 'rollout.resume'].includes(op)
       ? Math.max(timeoutMs, 65_000)
       : (op === 'sessions.send' && params.wait === true)
         ? Math.max(timeoutMs, (Number.isInteger(params.timeoutMs) ? params.timeoutMs : 60_000) + 10_000)

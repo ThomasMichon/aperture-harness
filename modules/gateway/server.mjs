@@ -400,6 +400,7 @@ export function createGatewayHub({
         deleteProvisional: (req) => callComputeDriverProvider({ ...callOpts, payload: { op: 'compute.delete', ...req } }),
         ...(liveProv.capabilities.includes('compute.subvenue/1') ? {
           createSubVenue: (req) => callComputeDriverProvider({ ...callOpts, payload: instancePayload('compute.createSubVenue', req) }),
+          releaseSubVenue: (req) => callComputeDriverProvider({ ...callOpts, payload: instancePayload('compute.releaseSubVenue', req) }),
         } : {}),
         stopAttributablePids: (req) => callComputeDriverProvider({ ...callOpts, payload: instancePayload('compute.stopPids', req) }),
         stopPriorProcesses: (req) => callComputeDriverProvider({ ...callOpts, payload: instancePayload('compute.stopPids', req) }),

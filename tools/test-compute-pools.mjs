@@ -54,7 +54,7 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
         quota: { maxActive: 1, budgetLimitUsd: 25 },
         permissionGrant: false,
       });
-      const needGrant = await store.provisionCompute({ profileId: 'cloud-linux-b', estimatedCostUsd: 10 });
+      const needGrant = await store.provisionCompute({ profileId: 'cloud-linux-b', idempotencyKey: 'grant-check', estimatedCostUsd: 10 });
       assert.equal(needGrant.status, 'steering-required');
       assert.equal(needGrant.reason, 'permission-grant-required');
       assert.ok(needGrant.steeringCard.title.includes('Operator permission'));
@@ -72,6 +72,7 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
       // Exceeding maxActive quota surfaces Steering Card without calling driver
       const overQuota = await store.provisionCompute({
         profileId: 'cloud-linux-b',
+        idempotencyKey: 'quota-check',
         estimatedCostUsd: 5,
         operatorGrant: true,
         driver: { create: async () => { throw new Error('Driver must not be called when quota is exhausted'); } },
@@ -144,6 +145,7 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
       let orphanCorr = null;
       const waiting = await store.provisionCompute({
         profileId: 'corp-vm-manual',
+        idempotencyKey: 'manual-vm',
         estimatedCostUsd: 30,
         ttlSec: 120,
         driver: {
@@ -259,12 +261,24 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
         leaseId: sub1.lease.leaseId,
         dirtyState: 'clean',
         stopAttributablePids: async ({ pids }) => { stoppedPids.push(...pids); },
+        releaseSubVenue: async ({ preserveWorkspace }) => {
+          assert.deepEqual(stoppedPids, [41234]);
+          assert.equal(preserveWorkspace, false);
+          return { status: 'released' };
+        },
       });
       assert.deepEqual(stoppedPids, [41234]);
       assert.equal(rel1.disposable, true);
       assert.equal(rel1.custodyRetained, false);
 
-      const rel2 = await store.releaseLease({ leaseId: sub2.lease.leaseId, dirtyState: 'dirty' });
+      const rel2 = await store.releaseLease({
+        leaseId: sub2.lease.leaseId,
+        dirtyState: 'dirty',
+        releaseSubVenue: async ({ preserveWorkspace }) => {
+          assert.equal(preserveWorkspace, true);
+          return { status: 'released' };
+        },
+      });
       assert.equal(rel2.disposable, false);
       assert.equal(rel2.custodyRetained, true);
 
@@ -334,6 +348,7 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
       store.upsertProfile({ profileId: 'prof-c-reg', tier: 'C', engine: 'cloud-vm', quota: { maxActive: 3, budgetLimitUsd: 100 } });
       await assert.rejects(() => store.provisionCompute({
         profileId: 'prof-c-reg',
+        idempotencyKey: 'invalid-cost',
         estimatedCostUsd: 'not-a-number',
         driver: { create: async () => ({ instanceId: 'vm-x', status: 'ready' }) },
       }), /Invalid estimatedCostUsd/iu);
@@ -349,6 +364,7 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
       // 5. Interactive resume accepts status: 'running'
       const inter = await store.provisionCompute({
         profileId: 'prof-c-reg',
+        idempotencyKey: 'interactive-vm',
         estimatedCostUsd: 5,
         driver: {
           create: async () => ({ status: 'awaiting-interactive', resumeToken: 'tok-run-1', interactivePrompt: 'Sign in' }),
@@ -446,28 +462,29 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     const create = t.mock.fn(async ({ budgetUsd }) => ({ instanceId: `vm-${budgetUsd}` }));
     const driver = { create };
     const profileId = 'billable';
+    const request = { profileId, driver, idempotencyKey: 'billable-check' };
     store.upsertProfile({ profileId, tier: 'A' });
     store.upsertProfile({ profileId, tier: 'B', quota: { budgetLimitUsd: 0 } });
-    assert.equal((await store.provisionCompute({ profileId, driver, estimatedCostUsd: 0 })).reason, 'permission-grant-required');
+    assert.equal((await store.provisionCompute({ ...request, estimatedCostUsd: 0 })).reason, 'permission-grant-required');
 
     store.upsertProfile({ profileId, tier: 'C' });
     store.upsertProfile({ profileId, tier: 'B', permissionGrant: true });
     store.upsertProfile({ profileId, engine: 'codespace' });
     for (const estimatedCostUsd of [undefined, null, '']) {
-      assert.equal((await store.provisionCompute({ profileId, driver, estimatedCostUsd })).reason, 'cost-estimate-required');
+      assert.equal((await store.provisionCompute({ ...request, estimatedCostUsd })).reason, 'cost-estimate-required');
     }
     store.upsertProfile({ profileId, quota: { defaultEstimatedCostUsd: 3 } });
-    assert.equal((await store.provisionCompute({ profileId, driver })).reason, 'budget-exhausted');
+    assert.equal((await store.provisionCompute(request)).reason, 'budget-exhausted');
     assert.equal(create.mock.callCount(), 0);
     assert.equal(store.listIntents().length, 0);
 
     store.upsertProfile({ profileId, quota: { budgetLimitUsd: 3 } });
-    const ready = await store.provisionCompute({ profileId, driver });
+    const ready = await store.provisionCompute(request);
     assert.equal(ready.intent.budgetUsd, 3);
     assert.equal(create.mock.calls[0].arguments[0].budgetUsd, 3);
 
     store.upsertProfile({ profileId: 'guided', tier: 'C', estimatedCostUsd: 0 });
-    assert.equal((await store.provisionCompute({ profileId: 'guided', driver })).intent.budgetUsd, 0);
+    assert.equal((await store.provisionCompute({ ...request, profileId: 'guided', idempotencyKey: 'guided-check' })).intent.budgetUsd, 0);
   });
 
   test('instance updates cannot change or clear provider identity', async t => {
@@ -686,6 +703,7 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
                 'compute.resume': { status: 'ready', providerHandle: 'original-vm' },
                 'compute.stopPids': {},
                 'compute.createSubVenue': { status: 'ready' },
+                'compute.releaseSubVenue': { status: 'released' },
               }[op];
               stream.write(Buffer.from(`${JSON.stringify({ ok: true, result })}\n`));
             });
@@ -730,6 +748,7 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
       const sub = await control.call('compute.lease.subvenue', request);
       assert.equal(sub.lease.status, 'active');
       assert.equal((await control.call('compute.lease.subvenue', request)).lease.leaseId, sub.lease.leaseId);
+      await control.call('compute.lease.release', { leaseId: sub.lease.leaseId, dirtyState: 'dirty' });
       assert.deepEqual(ops.map(({ role, op }) => [role, op]), [
         [driverRole, 'compute.create'],
         [driverRole, 'compute.lookup'],
@@ -737,6 +756,7 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
         [driverRole, 'compute.stopPids'],
         [driverRole, 'compute.stopPids'],
         [driverRole, 'compute.createSubVenue'],
+        [driverRole, 'compute.releaseSubVenue'],
       ]);
       assert.deepEqual(ops.filter(({ op }) => op === 'compute.stopPids').map(({ pids, providerHandle }) => [pids, providerHandle]), [
         [[4321], 'original-vm'],
@@ -745,6 +765,8 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
       assert.deepEqual(ops[2].profile, ops[0].profile);
       assert.equal(ops[4].fenceToken, fenceToken);
       assert.equal(ops[5].workspacePath, sub.lease.workspacePath);
+      assert.equal(ops[6].assignedPort, sub.lease.assignedPort);
+      assert.equal(ops[6].preserveWorkspace, true);
     } finally {
       control.close();
       readerControl.close();
@@ -765,6 +787,7 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     store.upsertProfile({ profileId, tier: 'C', driver: driverRole, estimatedCostUsd: 1, cleanupPreauthorized: true });
     await store.provisionCompute({
       profileId,
+      idempotencyKey: 'startup-provisional',
       driver: { providerMachineId, create: async () => ({ status: 'pending-create' }) },
     });
     store.upsertProfile({ profileId, driver: 'replacement-driver' });
@@ -820,6 +843,66 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     assert.equal(replaced.status, 'ready');
     assert.equal(replaced.instance.imageDigest, 'sha256:original');
     assert.deepEqual(creates, [creates[0], creates[0]]);
+  });
+
+  test('fresh billable provisioning requires a stable key before reaching the provider', async t => {
+    const store = openComputePoolStore();
+    t.after(() => store.close());
+    const create = t.mock.fn(async () => ({ instanceId: 'billable-vm' }));
+    for (const tier of ['B', 'C']) {
+      const profileId = `key-required-${tier}`;
+      store.upsertProfile({ profileId, tier, permissionGrant: true, estimatedCostUsd: 1 });
+      for (const idempotencyKey of [undefined, ' ', {}]) {
+        await assert.rejects(store.provisionCompute({ profileId, idempotencyKey, driver: { create } }), {
+          code: 'invalid-input', message: /idempotencyKey/u,
+        });
+      }
+    }
+    assert.equal(create.mock.callCount(), 0);
+    assert.deepEqual(store.listIntents(), []);
+  });
+
+  test('reconciliation and keyed adoption require a usable provider reference', async t => {
+    const store = openComputePoolStore();
+    t.after(() => store.close());
+    const profileId = 'handle-required';
+    store.upsertProfile({ profileId, tier: 'C', estimatedCostUsd: 1 });
+    let observation = { state: 'running', providerHandle: ' ', instanceId: '' };
+    const driver = {
+      lookupByCorrelation: async () => observation,
+      create: async () => ({ status: 'pending-create' }),
+    };
+    const request = { profileId, idempotencyKey: 'handle-key', driver };
+    await store.provisionCompute(request);
+    assert.equal((await store.provisionCompute(request)).status, 'pending-create');
+    const unresolved = await store.reconcileProvisionalIntents({ lookupByCorrelation: driver.lookupByCorrelation });
+    assert.deepEqual(unresolved.resumed, []);
+    assert.deepEqual(store.listInstances(), []);
+
+    observation = { state: 'running', providerHandle: 'vm-handle' };
+    const adoption = await store.reconcileProvisionalIntents({ lookupByCorrelation: driver.lookupByCorrelation });
+    assert.equal(adoption.resumed[0].instance.providerHandle, 'vm-handle');
+    assert.equal((await store.provisionCompute(request)).status, 'ready');
+  });
+
+  test('expired interactive keys cannot create a replacement, even after confirmed absence', async t => {
+    let clock = Date.now();
+    const store = openComputePoolStore(':memory:', { nowMs: () => clock });
+    t.after(() => store.close());
+    const profileId = 'expired-authorization';
+    store.upsertProfile({ profileId, tier: 'C', estimatedCostUsd: 1 });
+    const create = t.mock.fn(async () => ({ status: 'awaiting-interactive' }));
+    const lookupByCorrelation = async () => ({ exists: false });
+    const request = { profileId, idempotencyKey: 'expired-key', driver: { create, lookupByCorrelation }, ttlSec: 60 };
+    const waiting = await store.provisionCompute(request);
+    clock += 60_000;
+    await assert.rejects(store.provisionCompute(request), { code: 'expired' });
+    assert.equal((await store.reconcileProvisionalIntents({ lookupByCorrelation })).confirmedAbsent.length, 1);
+    await assert.rejects(store.provisionCompute(request), { code: 'expired' });
+    assert.equal(store.listIntents()[0].idempotencyKey, waiting.intent.idempotencyKey);
+    assert.equal(create.mock.callCount(), 1);
+    await store.provisionCompute({ ...request, idempotencyKey: 'new-authorization' });
+    assert.equal(create.mock.callCount(), 2);
   });
 
   test('reconciliation cannot overwrite a token and handle rotated during its lookup', async t => {
@@ -897,6 +980,55 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     assert.equal(store.verifyLeaseHandle(retry.lease).valid, true);
     assert.equal(materializer.mock.callCount(), 1);
     assert.equal(store.listUnsettledCustody(instanceId).length, 1);
+  });
+
+  test('teardown keeps the port reserved until provider acknowledgement and preserves dirty custody', async t => {
+    const store = openComputePoolStore(':memory:', { portRangeStart: 20_000, portRangeEnd: 20_000 });
+    t.after(() => store.close());
+    const instanceId = 'teardown-pool';
+    const request = { instanceId, ownerId: 'owner', idempotencyKey: 'first', threadId: 'thread', accountBinding: 'vault:github/team' };
+    store.registerInstance({ instanceId });
+    const createSubVenue = async () => ({ status: 'ready' });
+    const { lease } = await store.acquireSubVenueLease({ ...request, createSubVenue });
+    const leaseId = lease.leaseId;
+    await assert.rejects(store.releaseLease({ leaseId, dirtyState: 'dirty' }), { code: 'driver-unavailable' });
+    assert.equal(store.getLease(leaseId).status, 'releasing');
+    await assert.rejects(store.releaseLease({
+      leaseId, releaseSubVenue: async () => ({ status: 'pending' }),
+    }), { code: 'driver-failed' });
+    const second = { ...request, idempotencyKey: 'second', createSubVenue };
+    await assert.rejects(store.acquireSubVenueLease(second), /port/iu);
+    const released = await store.releaseLease({
+      leaseId, dirtyState: 'clean', releaseSubVenue: async req => {
+        assert.equal(req.leaseId, leaseId);
+        assert.equal(req.assignedPort, lease.assignedPort);
+        assert.equal(req.preserveWorkspace, true);
+        return { status: 'released' };
+      },
+    });
+    assert.equal(released.custodyRetained, true);
+    assert.equal(store.listUnsettledCustody(instanceId)[0].workspacePath, lease.workspacePath);
+    assert.equal((await store.acquireSubVenueLease(second)).lease.assignedPort, lease.assignedPort);
+  });
+
+  test('exclusive acquisition replay reports an in-progress release as releasing', async t => {
+    const store = openComputePoolStore();
+    t.after(() => store.close());
+    const request = { instanceId: 'exclusive-replay', ownerId: 'owner', idempotencyKey: 'exclusive-key' };
+    store.registerInstance({ instanceId: request.instanceId });
+    const { lease } = await store.acquireExclusiveLease(request);
+    store.registerLeaseProcess(lease.leaseId, 4321, lease);
+    const stop = Promise.withResolvers();
+    const release = store.releaseLease({ leaseId: lease.leaseId, dirtyState: 'clean', stopAttributablePids: () => stop.promise });
+    try {
+      const replay = await store.acquireExclusiveLease(request);
+      assert.equal(replay.deduplicated, true);
+      assert.equal(replay.lease.status, 'releasing');
+      assert.equal(store.verifyLeaseHandle(replay.lease).valid, false);
+    } finally {
+      stop.resolve();
+      await release;
+    }
   });
 
   test('public lease tools expose retry keys and slow PID cleanup can outlast the default RPC deadline', async t => {
