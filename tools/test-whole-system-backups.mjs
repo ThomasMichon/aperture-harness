@@ -651,16 +651,23 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     const state = createGatewayStateStore({ statePath });
     const repo = 'github:github.com/example/app';
     const args = { repo, title: 'Feature', headRef: 'feature', idempotencyKey: 'retry-open' };
+    const checkpointArgs = { ...args, idempotencyKey: 'retry-record', headRef: 'other' };
+    const archivedHead = 'archived-create-head';
     let accepted = 0;
+    let openCalls = 0;
     const adapterRegistry = { getAdapter: () => ({
       async openPr(desc, { headRef }) {
+        openCalls++;
         const tracker = getForgeRequestContext().writeTracker;
         if (!tracker.uncertain) {
           tracker.begin();
           accepted++;
           if (headRef === 'feature') throw new Error('Create response lost');
         }
-        return { ...normalizePrId(desc, headRef === 'feature' ? 1 : 2), state: 'open' };
+        return { ...normalizePrId(desc, headRef === 'feature' ? 1 : 2), state: 'open', headSha: archivedHead };
+      },
+      async getPr(desc, number) {
+        return { ...normalizePrId(desc, number), state: 'open', headSha: 'new-snapshot-head' };
       },
     }) };
     const forge = openForgeStore(forgePath, { adapterRegistry });
@@ -671,7 +678,7 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
       await assert.rejects(forge.openPr(args), /Create response lost/u);
       probe.exec(`CREATE TRIGGER fail_snapshot BEFORE INSERT ON prs
         BEGIN SELECT RAISE(ABORT, 'Snapshot write failed'); END;`);
-      await assert.rejects(forge.openPr({ ...args, idempotencyKey: 'retry-record', headRef: 'other' }), /Snapshot write failed/u);
+      await assert.rejects(forge.openPr(checkpointArgs), /Snapshot write failed/u);
       probe.exec('DROP TRIGGER fail_snapshot');
       assert.deepEqual(forge.listPrs(), []);
     } finally {
@@ -699,14 +706,38 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     }), /reconciliation has not completed/u);
 
     const restoredForge = openForgeStore(paths.forgeStorePath, { adapterRegistry });
+    let replayedPr;
     try {
-      assert.equal((await restoredForge.openPr(args)).pr.number, 1);
+      ({ pr: replayedPr } = await restoredForge.openPr(checkpointArgs));
+      assert.equal(replayedPr.number, 2);
+      assert.equal(openCalls, 2, 'Replay uses the archived result without contacting the forge');
+      await restoredForge.getPr(replayedPr.prId, { refresh: true });
     } finally { restoredForge.close(); }
     assert.equal(accepted, 2, 'Replay must not resend the accepted create');
     const replayed = await reconcileRestoredGateway(options);
     assert.equal(replayed.recoveryState.forgeReconciliationCompleted, false);
+    assert.deepEqual(replayed.recoveryState.externalRefs.find(ref => ref.kind === 'pr'), {
+      itemId: replayedPr.prId, kind: 'pr', repo, prNumber: 2, expectedHeadSha: archivedHead,
+      expectedState: 'open', status: 'pending-reconciliation',
+    });
     assert.deepEqual(replayed.unresolvedDeltas.map(delta => delta.kind), ['forge-pr-create-unconfirmed']);
-    const resumed = await resumeRestoredAutonomy({ ...options, operatorOverrides: [replayed.unresolvedDeltas[0].deltaId] });
+    const operatorOverrides = [replayed.unresolvedDeltas[0].deltaId];
+    await assert.rejects(resumeRestoredAutonomy({ ...options, operatorOverrides }), /reconciliation has not completed/u);
+    const probeLive = live => reconcileRestoredGateway({
+      ...options,
+      probeForgeState: async identity => {
+        assert.deepEqual(identity, { repo, prNumber: 2 });
+        return live;
+      },
+    });
+    const divergedHead = await probeLive({ state: 'open', headSha: 'new-snapshot-head' });
+    assert.ok(divergedHead.unresolvedDeltas.some(delta => delta.kind === 'forge-head-diverged'));
+    const closed = await probeLive({ state: 'closed', headSha: archivedHead });
+    assert.ok(closed.unresolvedDeltas.some(delta => delta.kind === 'forge-state-diverged'));
+    await assert.rejects(resumeRestoredAutonomy({ ...options, operatorOverrides }), /unresolved post-backup delta/u);
+    const verified = await probeLive({ state: 'open', headSha: archivedHead });
+    assert.deepEqual(verified.unresolvedDeltas.map(delta => delta.kind), ['forge-pr-create-unconfirmed']);
+    const resumed = await resumeRestoredAutonomy({ ...options, operatorOverrides });
     assert.equal(resumed.resumed, true);
     assert.equal(resumed.recoveryState.forgeReconciliationCompleted, true);
     assert.deepEqual(resumed.recoveryState.externalRefs.map(ref => ref.status).sort(), ['operator-overridden', 'reconciled-clean']);

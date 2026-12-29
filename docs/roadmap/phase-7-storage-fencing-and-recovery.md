@@ -46,7 +46,7 @@ Whole-system backup includes the default Forge SQLite database when it exists. U
 
 Safe-Start recovery checks archived open pull requests against live forge state, even when no Gateway task refers to them. Use the repository key and pull request number from `externalRefs` when supplying forge probe results.
 
-An unfinished PR create also blocks unattended recovery. Retry `prs.open` against the restored Hub with the original request and idempotency key, then run recovery reconciliation again. If you cannot reconcile the create, inspect its recovery delta and explicitly override that delta when resuming Gateway.
+An unfinished PR create also blocks unattended recovery. Retry `prs.open` against the restored Hub with the original request and idempotency key, then run recovery reconciliation again. Use the resulting numbered reference to provide live forge state and head SHA. The saved create result alone does not verify either. If you cannot reconcile the create, inspect its recovery delta and explicitly override that delta when resuming Gateway.
 
 Whole-system backup includes the default Agenda database next to JSON state. If Gateway uses a different path, give `gantry gateway backup` the `--agenda-store-path <path>` option. Backup refuses to omit Agenda when sessions have recorded assignments. Restore publishes Agenda beside the restored state with its reservations, Venue locks, and dispatch records intact. You can inspect Agenda during recovery, but it cannot dispatch, preempt, or resume workers until you resume Gateway recovery.
 

@@ -1898,8 +1898,11 @@ async function reconcileForgeCreates(state, recoveryDir) {
   assertSafeDatabasePaths(path);
   const db = new DatabaseSync(path, { readOnly: true });
   try {
+    // The completed result preserves the create-time state and head even if the snapshot later changes.
     const completed = db.prepare(`
-      SELECT idem.principal, idem.idempotency_key, idem.request_hash
+      SELECT idem.principal, idem.idempotency_key, idem.request_hash, prs.pr_id, prs.repo_key, prs.number,
+        json_extract(idem.response_json, '$.pr.state') AS create_state,
+        json_extract(idem.response_json, '$.pr.headSha') AS create_head_sha
       FROM pr_idempotency AS idem
       JOIN prs ON prs.pr_id = json_extract(idem.response_json, '$.pr.prId')
       WHERE idem.op = 'prs.open' AND json_type(idem.response_json, '$._pending') IS NULL
@@ -1909,7 +1912,15 @@ async function reconcileForgeCreates(state, recoveryDir) {
       const itemId = forgeCreateItemId(row);
       const ref = pending.get(itemId);
       if (ref) {
-        ref.status = 'reconciled-clean';
+        Object.assign(ref, {
+          itemId: row.pr_id,
+          kind: 'pr',
+          repo: row.repo_key,
+          prNumber: row.number,
+          expectedHeadSha: row.create_head_sha || null,
+          expectedState: row.create_state || 'open',
+          status: 'pending-reconciliation',
+        });
         pending.delete(itemId);
         if (!pending.size) break;
       }
@@ -3378,13 +3389,17 @@ export async function reconcileRestoredGateway({
     state.priorIncarnationGrantsRevoked = verdict?.grantsRevoked === true;
   }
 
-  // 2. Reconcile restored forge PR references against live forge state (only mark checked when probed).
+  // Replay establishes the identity and baseline, not the current forge state.
+  await reconcileForgeCreates(state, dirname(absPath));
   let forgeProbed = false;
   if (typeof probeForgeState === 'function') {
     forgeProbed = true;
     for (const ref of (state.externalRefs || [])) {
       if (ref.kind === 'pr-create') continue;
       const live = await probeForgeState({ repo: ref.repo, prNumber: ref.prNumber });
+      delete ref.liveState;
+      delete ref.liveHeadSha;
+      const liveState = live?.merged === true ? 'merged' : live?.state;
       if (!live) {
         ref.status = 'ambiguous-delta';
         nextForgeDeltas.push({
@@ -3396,7 +3411,6 @@ export async function reconcileRestoredGateway({
         });
       } else if (!['open', 'closed', 'merged'].includes(live.state)) {
         ref.status = 'ambiguous-delta';
-        delete ref.liveState;
         nextForgeDeltas.push({
           deltaId: `forge:${ref.repo}#${ref.prNumber}`,
           scope: 'forge',
@@ -3404,21 +3418,28 @@ export async function reconcileRestoredGateway({
           itemId: ref.itemId,
           detail: `Live forge did not report open, closed, or merged for ${ref.repo}#${ref.prNumber}`,
         });
-      } else if (live.state === 'merged' || live.merged === true) {
-        ref.status = 'skipped-already-merged';
-        ref.liveState = 'merged';
-      } else if (live.state === 'closed') {
-        ref.status = 'skipped-closed';
-        ref.liveState = 'closed';
+      } else if (ref.expectedState && liveState !== ref.expectedState) {
+        ref.status = 'ambiguous-delta';
+        ref.liveState = liveState;
+        nextForgeDeltas.push({
+          deltaId: `forge:${ref.repo}#${ref.prNumber}`,
+          scope: 'forge',
+          kind: 'forge-state-diverged',
+          itemId: ref.itemId,
+          detail: `PR ${ref.repo}#${ref.prNumber} changed state since creation (${ref.expectedState} -> ${liveState})`,
+        });
+      } else if (!ref.expectedState && liveState !== 'open') {
+        ref.status = liveState === 'merged' ? 'skipped-already-merged' : 'skipped-closed';
+        ref.liveState = liveState;
       } else if (typeof ref.expectedHeadSha !== 'string' || !ref.expectedHeadSha.trim()) {
         ref.status = 'ambiguous-delta';
-        ref.liveState = 'open';
+        ref.liveState = liveState;
         nextForgeDeltas.push({
           deltaId: `forge:${ref.repo}#${ref.prNumber}`,
           scope: 'forge',
           kind: 'forge-head-baseline-missing',
           itemId: ref.itemId,
-          detail: `Open PR ${ref.repo}#${ref.prNumber} has no archived head SHA for comparison`,
+          detail: `PR ${ref.repo}#${ref.prNumber} has no archived head SHA for comparison`,
         });
       } else if (!live.headSha) {
         ref.status = 'ambiguous-delta';
@@ -3440,12 +3461,11 @@ export async function reconcileRestoredGateway({
           detail: `PR ${ref.repo}#${ref.prNumber} head advanced post-backup (${ref.expectedHeadSha} -> ${live.headSha})`,
         });
       } else {
-        ref.status = 'reconciled-clean';
-        ref.liveState = 'open';
+        ref.status = liveState === 'open' ? 'reconciled-clean' : (liveState === 'merged' ? 'skipped-already-merged' : 'skipped-closed');
+        ref.liveState = liveState;
       }
     }
   }
-  await reconcileForgeCreates(state, dirname(absPath));
   const createDeltas = (state.externalRefs || [])
     .filter(ref => ref.kind === 'pr-create' && ref.status === 'pending-reconciliation').map(pendingForgeCreateDelta);
   state.forgeReconciliationCompleted = forgeRefsReconciled(state);
