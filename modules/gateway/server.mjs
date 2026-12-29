@@ -1065,11 +1065,24 @@ export function createGatewayHub({
   }
 
   function readLiveRecoveryState() {
-    if (!recoveryStatePath || !existsSync(recoveryStatePath)) return null;
+    if (!recoveryStatePath) return null;
+    const transitionMarker = join(dirname(recoveryStatePath), '.resume-transition.json');
+    const interruptedResumeTransition = existsSync(transitionMarker);
+    if (!existsSync(recoveryStatePath)) {
+      if (interruptedResumeTransition) {
+        return {
+          mode: 'safe-start-recovery',
+          gatewayStarted: true,
+          interactiveReady: true,
+          unattendedAutonomyPaused: true,
+          interruptedResumeTransition: true,
+          recoveryDocumentMissing: true,
+        };
+      }
+      return null;
+    }
     try {
       const doc = JSON.parse(readFileSync(recoveryStatePath, 'utf8'));
-      const transitionMarker = join(dirname(recoveryStatePath), '.resume-transition.json');
-      const interruptedResumeTransition = existsSync(transitionMarker);
       return {
         ...doc,
         gatewayStarted: true,
@@ -1081,7 +1094,15 @@ export function createGatewayHub({
         } : {}),
       };
     } catch {
-      return null;
+      // Fail closed on corrupt/unreadable recovery-state.json so claim guards remain paused!
+      return {
+        mode: 'safe-start-recovery',
+        gatewayStarted: true,
+        interactiveReady: true,
+        unattendedAutonomyPaused: true,
+        interruptedResumeTransition,
+        readError: true,
+      };
     }
   }
 

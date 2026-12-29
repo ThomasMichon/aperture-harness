@@ -158,6 +158,7 @@ export function createAssetCatalogOps({
       id = existingByPath ? existingByPath.assetId : deriveAssetId(machineId, normalizedPath, StateStoreError);
     }
     const existing = Object.hasOwn(doc.assets, id) ? doc.assets[id] : null;
+    if (existing) assertCompatibleAssetSchema(existing, id);
     if (existing && existing.machineId !== machineId) {
       throw new StateStoreError(
         'conflict',
@@ -281,6 +282,7 @@ export function createAssetCatalogOps({
       }
       batchIds.add(id);
       const existing = Object.hasOwn(doc.assets, id) ? doc.assets[id] : null;
+      if (existing) assertCompatibleAssetSchema(existing, id);
       if (existing && existing.machineId !== machineId) {
         throw new StateStoreError(
           'conflict',
@@ -304,6 +306,18 @@ export function createAssetCatalogOps({
       const headSha = coerceOptionalString(item.headSha, 'headSha');
       const metadata = item.metadata !== undefined ? assertBoundedJson(item.metadata, 'metadata') : undefined;
       prepared.push({ normPath, kind, id, repo, branch, headSha, metadata });
+    }
+
+    // Also pre-validate every existing in-scope asset that would be marked missing BEFORE mutating any records!
+    for (const [id, asset] of Object.entries(doc.assets)) {
+      if (asset.machineId !== machineId) continue;
+      if (scopeKind && asset.kind !== scopeKind) continue;
+      if (normalizedRoot && !isPathWithinRoot(asset.path, normalizedRoot, StateStoreError)) continue;
+      if (ownerFilter && asset.owner !== ownerFilter) continue;
+      if (batchIds.has(id)) continue;
+      if (asset.status !== 'missing' && asset.status !== 'archived') {
+        assertCompatibleAssetSchema(asset, id);
+      }
     }
 
     const now = nowMs();

@@ -1891,8 +1891,12 @@ export async function restoreWholeSystemBackup({
       && (!Number.isFinite(backupTsMs) || verifiedAtMs >= backupTsMs)
       && (!Number.isFinite(backupTsMs) || (nowMs - backupTsMs) <= 60_000 || verifiedAtMs > backupTsMs),
     );
-    let quarantineReason = hasVerifiedEvidence ? null : 'current-retention-evidence-unverified';
-    if (hasVerifiedEvidence) {
+    const archivedSlSchemaVer = Number(manifest.sessionLogging.schemaVersion ?? 1);
+    const hasSupportedSlSchema = Number.isInteger(archivedSlSchemaVer) && archivedSlSchemaVer >= 1 && archivedSlSchemaVer <= 1;
+    let quarantineReason = !hasSupportedSlSchema
+      ? `unsupported-session-log-schema-version:${String(manifest.sessionLogging.schemaVersion)}`
+      : (hasVerifiedEvidence ? null : 'current-retention-evidence-unverified');
+    if (hasSupportedSlSchema && hasVerifiedEvidence) {
       const DatabaseSync = await getDatabaseSync();
       const slStage = join(absTarget, `.restore-sl-${randomBytes(4).toString('hex')}.sqlite`);
       stagedTempFiles.push(slStage);
@@ -2712,13 +2716,23 @@ export async function resumeRestoredAutonomy({
     recoveryState: nextRecoveryState,
   };
   } catch (err) {
+    let rolledBackRecovery = !recoveryPublished;
     if (recoveryPublished && existsSync(recoveryBackupPath)) {
-      try { renameSync(recoveryBackupPath, absPath); } catch {}
+      try {
+        renameSync(recoveryBackupPath, absPath);
+        rolledBackRecovery = true;
+      } catch {
+        rolledBackRecovery = false;
+      }
     }
     try { if (stagedTier1Path && existsSync(stagedTier1Path)) rmSync(stagedTier1Path, { force: true }); } catch {}
     try { if (existsSync(stagedRecoveryPath)) rmSync(stagedRecoveryPath, { force: true }); } catch {}
-    try { if (existsSync(recoveryBackupPath)) rmSync(recoveryBackupPath, { force: true }); } catch {}
-    try { if (existsSync(resumeTransitionPath)) rmSync(resumeTransitionPath, { force: true }); } catch {}
+    // Keep recoveryBackupPath AND .resume-transition.json whenever rollback of recovery-state failed so
+    // Gateway remains safely paused and the operator can repair the interrupted transition!
+    if (rolledBackRecovery) {
+      try { if (existsSync(recoveryBackupPath)) rmSync(recoveryBackupPath, { force: true }); } catch {}
+      try { if (existsSync(resumeTransitionPath)) rmSync(resumeTransitionPath, { force: true }); } catch {}
+    }
     throw err;
   }
   });

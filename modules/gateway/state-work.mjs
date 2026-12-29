@@ -153,7 +153,8 @@ export function createWorkRoutingOps({
     }
 
     if (existing.status !== 'queued') {
-      const reclaimable = (existing.status === 'claimed' || existing.status === 'running' || existing.status === 'waiting') && !liveClaim;
+      const repairClaimable = operatorDirectedRepair === true && existing.status === 'paused-for-recovery' && !liveClaim;
+      const reclaimable = repairClaimable || ((existing.status === 'claimed' || existing.status === 'running' || existing.status === 'waiting') && !liveClaim);
       if (!reclaimable) {
         throw new StateStoreError(
           'lease-conflict',

@@ -1139,6 +1139,12 @@ export function createGatewayStateStore({
     checkExpectedRevision,
     applyPagination,
   };
+  const effectiveIsAutonomyPaused = () => {
+    if (resolvedPath && existsSync(join(dirname(resolvedPath), '.resume-transition.json'))) {
+      return true;
+    }
+    return typeof isAutonomyPaused === 'function' ? Boolean(isAutonomyPaused()) : false;
+  };
   const opsCtx = {
     getDoc: () => doc,
     assertOpen,
@@ -1146,7 +1152,7 @@ export function createGatewayStateStore({
     commitMutation,
     nowMs,
     currentIso,
-    isAutonomyPaused,
+    isAutonomyPaused: effectiveIsAutonomyPaused,
     helpers: sharedHelpers,
   };
   const workOps = createWorkRoutingOps(opsCtx);

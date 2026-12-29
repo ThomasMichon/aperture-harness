@@ -808,9 +808,11 @@ export async function main(argv) {
         ? resolve(flags['recovery-state'])
         : (cfg.recoveryStatePath ? resolve(cfg.recoveryStatePath) : null);
       const isCliRecoveryPaused = () => {
-        if (!recoveryStatePath || !existsSync(recoveryStatePath)) return false;
+        if (!recoveryStatePath) return false;
+        const transitionMarker = join(dirname(recoveryStatePath), '.resume-transition.json');
+        if (existsSync(transitionMarker)) return true;
+        if (!existsSync(recoveryStatePath)) return false;
         try {
-          if (existsSync(join(dirname(recoveryStatePath), '.resume-transition.json'))) return true;
           const doc = JSON.parse(readFileSync(recoveryStatePath, 'utf8'));
           return Boolean(doc?.unattendedAutonomyPaused);
         } catch {
