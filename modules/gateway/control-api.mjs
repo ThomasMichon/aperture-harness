@@ -638,7 +638,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
     op: 'prs.update',
     mcpName: 'aperture_prs_update',
     mutating: true,
-    description: 'Update an open pull request title, body, base branch, checks, or state.',
+    description: 'Update a pull request. Supply a new Thread ID when an open or reopening pull request needs an owner.',
     inputSchema: {
       type: 'object',
       required: ['prId'],
@@ -648,6 +648,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
         body: { type: 'string' },
         state: { type: 'string' },
         baseRef: { type: 'string' },
+        threadId: { type: 'string' },
         headSha: { type: 'string' },
         checks: { type: 'array' },
         idempotencyKey: { type: 'string' },
@@ -1142,6 +1143,14 @@ export function createControlPlane({
 
       const { admin } = authorizeControlRequest({ op, actor, refresh: Boolean(params.refresh) });
       const store = requireStore();
+      const validateOwningThread = threadId => {
+        if (threadId == null) return;
+        const session = typeof threadId === 'string' ? store.getSession(threadId) : null;
+        if (!session) throw new StateStoreError('not-found', 'Owning Thread does not exist');
+        if (session.status === 'closed') throw new StateStoreError('invalid-state', 'Cannot assign a PR to a closed Thread');
+        assertMachineAuthorized(session.machineId, actor, admin);
+        assertOwnedOrAdmin(session, actor, admin, `Thread "${threadId}"`);
+      };
       let result;
 
       switch (op) {
@@ -3474,12 +3483,7 @@ export function createControlPlane({
             throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing forge mutation');
           }
           if (params.explicitBinding !== undefined) throw new StateStoreError('forbidden', 'Overriding repository Vault accountBinding via explicitBinding is not permitted');
-          const session = typeof params.threadId === 'string' ? store.getSession(params.threadId) : null;
-          if (session) {
-            if (session.status === 'closed') throw new StateStoreError('invalid-state', 'Cannot assign a PR to a closed Thread');
-            assertMachineAuthorized(session.machineId, actor, admin);
-            assertOwnedOrAdmin(session, actor, admin, `Thread "${params.threadId}"`);
-          }
+          validateOwningThread(params.threadId);
           const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
           if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
           const { explicitBinding: _eb, ...safeParams } = params;
@@ -3492,6 +3496,7 @@ export function createControlPlane({
             throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing forge mutation');
           }
           if (params.explicitBinding !== undefined) throw new StateStoreError('forbidden', 'Overriding repository Vault accountBinding via explicitBinding is not permitted');
+          validateOwningThread(params.threadId);
           const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
           if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
           const { explicitBinding: _eb, ...safeParams } = params;

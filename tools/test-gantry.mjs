@@ -172,6 +172,7 @@ describe('gantry fleet manager, Bastion, carriers, and state contracts', () => {
       port: 8797,
       dedupeKey: 'repeat-key',
       auth: { scheme: 'static-tokens', tokens: { 'tok-1': { principal: 'op', roles: ['authority'] } } },
+      forges: { accountBindings: { 'github:github.com': 'vault:Example-GitHub' }, vaultMachineId: 'vault-node' },
     }],
   };
 
@@ -187,19 +188,26 @@ describe('gantry fleet manager, Bastion, carriers, and state contracts', () => {
   assert.equal(deployedPayload.containerName, 'aperture-gateway-test-fleet');
   assert.equal(deployedPayload.stateMount, true);
   assert.equal(JSON.parse(deployedPayload.hubConfigJson).state.path, '/var/lib/aperture-gateway/state.json');
+  assert.deepEqual(JSON.parse(deployedPayload.hubConfigJson).forges, spec.roles[0].forges);
   assert.ok(deployedPayload.files['Containerfile']);
   assert.ok(deployedPayload.files['modules/state-contract.mjs']);
+  assert.ok(deployedPayload.files['modules/gateway/forge-store.mjs']);
 
   // Opting out of Gateway state omits stateMount and changes configHash cleanly.
   const noStateDry = deployGatewayRole({
     driver: mockDriver,
     machineSpec: { id: 'gw-host', driver: 'mock-cloud', target: 'node-1' },
-    roleSpec: { ...spec.roles[0], state: false },
+    roleSpec: { ...spec.roles[0], state: false, forges: { enabled: false } },
     namespace: 'test-fleet',
     dryRun: true,
   });
   assert.equal(noStateDry.stateMount, false);
   assert.notEqual(noStateDry.configHash, dry.roles[0].configHash);
+  assert.throws(() => deployGatewayRole({
+    driver: mockDriver, machineSpec: { id: 'gw-host', driver: 'mock-cloud', target: 'node-1' },
+    roleSpec: { ...spec.roles[0], forges: { storePath: '/etc/aperture-gateway/forges.sqlite' } },
+    namespace: 'test-fleet', dryRun: true,
+  }), /must reside inside persistent mount/u);
 
   // Reject Gateway state paths escaping the persistent /var/lib/aperture-gateway mount!
   assert.throws(() => deployGatewayRole({

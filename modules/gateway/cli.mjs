@@ -1095,11 +1095,12 @@ export async function main(argv) {
           if (leaseRenewTimer) { clearInterval(leaseRenewTimer); leaseRenewTimer = null; }
           if (relReconnectTimer) { clearInterval(relReconnectTimer); relReconnectTimer = null; }
           stopConfigWatch();
+          const closingHub = hub.close();
           if (relationalStore) {
             try { await relationalStore.beginDrain(); } catch {}
             try { await relationalStore.close(); } catch {}
           }
-          await hub.close();
+          await closingHub;
           resolveReload();
         };
         activeClose = closeHub;

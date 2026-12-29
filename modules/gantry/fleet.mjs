@@ -735,6 +735,7 @@ export function buildDefaultGatewayHubConfig({
   state = null,
   artifactStoreDir = null,
   providerPolicy = null,
+  forges = null,
 } = {}) {
   const resolvedAuth = auth || {
     scheme: 'static-tokens',
@@ -784,6 +785,12 @@ export function buildDefaultGatewayHubConfig({
   } else if (typeof artifactStoreDir === 'string' && artifactStoreDir.trim()) {
     cfg.artifactStoreDir = assertGatewayStateContainerPath(artifactStoreDir, 'artifactStoreDir');
   }
+  if (forges != null) {
+    if (typeof forges !== 'object' || Array.isArray(forges)) throw new Error('Gateway role forges must be an object');
+    if (forges.enabled !== false && !cfg.state) throw new Error('Gateway role forges require persistent Gateway state');
+    cfg.forges = { ...forges };
+    if (forges.storePath != null) cfg.forges.storePath = assertGatewayStateContainerPath(forges.storePath, 'forges.storePath');
+  }
   return cfg;
 }
 
@@ -829,6 +836,7 @@ export function deployGatewayRole({
     state: stateOpt || null,
     artifactStoreDir: roleSpec.artifactStoreDir ?? null,
     providerPolicy: roleSpec.providerPolicy || null,
+    forges: roleSpec.forges ?? null,
   });
   const stateMount = Boolean(stateOpt) || Boolean(hubConfig.artifactStoreDir);
   const hubConfigJson = `${JSON.stringify(hubConfig, null, 2)}\n`;

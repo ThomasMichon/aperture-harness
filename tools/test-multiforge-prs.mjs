@@ -340,6 +340,8 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
     let pollCalls = 0;
     const store = openForgeStore(':memory:', { allowOfflineSimulation: true });
     const stateStore = createGatewayStateStore({ statePath: null });
+    stateStore.upsertSession({ sessionId: 'thread-alpha', machineId: 'example-machine', owner: 'author-agent' });
+    stateStore.upsertSession({ sessionId: 'thread-rel', machineId: 'example-machine', owner: 'author-agent' });
     const hub = createGatewayHub({
       verifyAuth: async ({ auth }) => {
         if (auth?.token === 'admin-tok') return { ok: true, principal: 'reviewer-admin', roles: ['admin'] };

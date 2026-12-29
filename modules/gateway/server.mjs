@@ -173,14 +173,22 @@ export function createGatewayHub({
         resolveVaultCredential: resolveHubVaultCredential,
       })
     : null);
-  const activeForgeStore = forgeStore || (forgeStorePath
-    ? openForgeStore(forgeStorePath, {
-        adapterRegistry: effectiveForgeAdapterRegistry,
-        accountBindings: forgeAccountBindings,
-        allowOfflineSimulation: Boolean(forgeAllowOfflineSimulation),
-      })
-    : null);
-  activeForgeStore?.bindGatewayState?.(activeStateStore);
+  let activeForgeStore = forgeStore;
+  let forgeRetiring = false;
+  function getForgeStore() {
+    if (activeForgeStore || forgeRetiring || !forgeStorePath || !activeStateStore
+        || activeStateStore.closed || activeStateStore.standby || activeStateStore.readOnly) return activeForgeStore;
+    activeStateStore.assertWritable();
+    activeForgeStore = openForgeStore(forgeStorePath, {
+      adapterRegistry: effectiveForgeAdapterRegistry,
+      accountBindings: forgeAccountBindings,
+      allowOfflineSimulation: Boolean(forgeAllowOfflineSimulation),
+    });
+    activeForgeStore.bindGatewayState(activeStateStore);
+    return activeForgeStore;
+  }
+  if (forgeStore) forgeStore.bindGatewayState?.(activeStateStore);
+  else getForgeStore();
   const resolveArtifactScope = (actor) => {
     const raw = typeof actor.scopeKey === 'string' && actor.scopeKey.length > 0
       ? `scope:${actor.scopeKey}`
@@ -439,7 +447,7 @@ export function createGatewayHub({
     },
     openHubStream,
     statePolicy,
-    getForgeStore: () => activeForgeStore,
+    getForgeStore,
   }) : null;
 
   function reportStateError(err, ctx) {
@@ -1530,7 +1538,7 @@ export function createGatewayHub({
     server,
     stateStore: activeStateStore,
     artifactStore: activeArtifactStore,
-    forgeStore: activeForgeStore,
+    get forgeStore() { return getForgeStore(); },
     reconcileLivePresence,
     listProviders,
     attachStdio(readable, writable) {
@@ -1558,6 +1566,7 @@ export function createGatewayHub({
     },
     close() {
       clearInterval(sweepTimer);
+      forgeRetiring = true;
       activeForgeStore?.cancelWaits?.();
       if (browserAuthHandler) {
         try { browserAuthHandler.close(); } catch {}

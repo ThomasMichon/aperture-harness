@@ -76,6 +76,20 @@ function parseRetryAfterMs(headers) {
   return null;
 }
 
+function latestGitHubStatuses(statuses) {
+  const byContext = new Map();
+  for (const status of statuses) {
+    const context = status.context || status.name || 'commit-status';
+    const prior = byContext.get(context);
+    const date = Date.parse(status.created_at) || 0;
+    const priorDate = Date.parse(prior?.created_at) || 0;
+    if (!prior || date > priorDate || (date === priorDate && Number(status.id) > Number(prior.id))) {
+      byContext.set(context, status);
+    }
+  }
+  return [...byContext.values()];
+}
+
 const requestContext = new AsyncLocalStorage();
 const scopedCredential = Symbol('scoped forge credential');
 const runWrite = (_, write) => write();
@@ -275,7 +289,7 @@ async function requestPaginatedItems(fetchFn, initialUrl, { headers = {}, extrac
 }
 
 function normalizeCheckState(raw) {
-  const s = String(raw || '').toLowerCase();
+  const s = String(raw ?? '').toLowerCase();
   if (['success', 'succeeded', 'passed', 'neutral', 'skipped'].includes(s)) return 'success';
   if (['failure', 'failed', 'error', 'timed_out', 'cancelled', 'action_required', 'rejected'].includes(s)) return 'failure';
   return 'pending';
@@ -307,7 +321,7 @@ export function computeReviewDecision(reviews = [], prAuthor = '') {
   for (const { review } of indexed) {
     const reviewerKey = String(review?.author || '').trim().toLowerCase();
     if (!reviewerKey) continue;
-    const verdict = normalizeReviewVerdict(review?.verdict || review?.state || review?.vote);
+    const verdict = normalizeReviewVerdict(review?.verdict ?? review?.state ?? review?.vote);
     if (verdict === 'approve' || verdict === 'request-changes') {
       effectiveByReviewer.set(reviewerKey, verdict);
     } else if (verdict === 'dismissed') {
@@ -639,7 +653,7 @@ function createGitHubAdapter({ fetchFn = globalThis.fetch, accountBindings = {},
       const issueCommentsRaw = await requestPaginatedItems(fetchFn, `${root}/issues/${number}/comments?per_page=100`, { headers });
       const inlineThreads = await fetchGitHubReviewThreadsGraphql(repo, number, headers, prData.updated_at);
       const checkRunsRaw = prData.head?.sha
-        ? await requestPaginatedItems(fetchFn, `${root}/commits/${encodeURIComponent(prData.head.sha)}/check-runs?per_page=100`, {
+        ? await requestPaginatedItems(fetchFn, `${root}/commits/${encodeURIComponent(prData.head.sha)}/check-runs?filter=latest&per_page=100`, {
             headers,
             extractItems: d => (Array.isArray(d?.check_runs) ? d.check_runs : []),
           })
@@ -651,14 +665,15 @@ function createGitHubAdapter({ fetchFn = globalThis.fetch, accountBindings = {},
           })
         : [];
 
+      // GitHub's combined-status endpoint returns the current status for each context.
       const checks = [
         ...checkRunsRaw.map(c => ({
           name: c.name,
-          status: c.status === 'completed' ? (c.conclusion || 'success') : 'pending',
+          status: c.status === 'completed' && c.conclusion ? c.conclusion : 'pending',
           required: Boolean(c.required),
           url: c.html_url || null,
         })),
-        ...commitStatusesRaw.map(s => ({
+        ...latestGitHubStatuses(commitStatusesRaw).map(s => ({
           name: s.context || s.name || 'commit-status',
           status: s.state || s.status || 'pending',
           required: Boolean(s.required),
@@ -1034,7 +1049,10 @@ function createAdoAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, re
         }
         return ic;
       });
-      const revData = await checkpoint('vote', async () => {
+      if (verdict === 'comment' && !body.trim() && !validComments.length) {
+        throw Object.assign(new Error('An Azure DevOps comment review requires a body or inline comment'), { code: 'invalid-input' });
+      }
+      const revData = verdict === 'comment' ? null : await checkpoint('vote', async () => {
         const scheme = repo.scheme === 'http' ? 'http' : 'https';
         const portPart = repo.port ? `:${repo.port}` : '';
         const connUrl = `${scheme}://${repo.host}${portPart}/${encodeURIComponent(repo.org)}/_apis/connectionData?api-version=7.1-preview`;
@@ -1050,7 +1068,7 @@ function createAdoAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, re
           assertNotSelfApproval(prAuthor, prAuthorId, identity.uniqueName || identity.providerDisplayName || identity.displayName || cred.username, effectiveReviewerId);
         }
         const authorization = buildAuthHeader('ado', cred);
-        const vote = verdict === 'approve' ? 10 : (verdict === 'request-changes' ? -10 : 0);
+        const vote = verdict === 'approve' ? 10 : -10;
         return await requestJson(fetchFn, `${base}/pullrequests/${number}/reviewers/${encodeURIComponent(effectiveReviewerId)}?api-version=7.1`, {
           method: 'PUT',
           headers: {
@@ -1065,15 +1083,21 @@ function createAdoAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, re
           body: { vote },
         });
       });
-      const reviewAuthor = revData?.uniqueName || revData?.displayName || cred.username || null;
-      const authorIsBot = Boolean(revData?.isContainer);
+      let reviewAuthor = revData?.uniqueName || revData?.displayName || null;
+      let authorIsBot = Boolean(revData?.isContainer);
       const createdThreads = [];
+      const rememberAuthor = thread => {
+        const author = thread?.comments?.[0]?.author;
+        reviewAuthor ||= author?.uniqueName || author?.displayName || cred.username || null;
+        authorIsBot ||= Boolean(author?.isContainer);
+      };
       if (body) {
         const t = await checkpoint('body', () => requestJson(fetchFn, `${base}/pullrequests/${number}/threads?api-version=7.1`, {
           method: 'POST',
           headers,
           body: { comments: [{ content: body, commentType: 'text' }], status: verdict === 'request-changes' ? 'active' : 'closed' },
         }));
+        rememberAuthor(t);
         createdThreads.push({
           threadId: `ado-thr-${t?.id || Date.now()}`,
           kind: 'discussion',
@@ -1103,6 +1127,7 @@ function createAdoAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, re
             ...(threadContext ? { threadContext } : {}),
           },
         }));
+        rememberAuthor(t);
         createdThreads.push({
           threadId: `ado-thr-${t?.id || Date.now()}`,
           kind: ic.path ? 'inline' : 'discussion',
@@ -1364,6 +1389,9 @@ function createGiteaAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, 
       };
     },
     async resolveThread(_repo, _number, { threadId, resolved = true }) {
+      if (!/^gt-(?:disc|rev-thr)-\d+$/u.test(threadId)) {
+        throw Object.assign(new Error('Refresh the pull request to obtain a stable Gitea thread ID before resolving it'), { code: 'unsupported-operation' });
+      }
       // Normalized fallback persisted by stable threadId in Gateway store when Gitea lacks native thread resolution.
       return { threadId, resolved: Boolean(resolved), fallbackNormalized: true };
     },

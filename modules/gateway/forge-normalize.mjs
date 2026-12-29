@@ -19,30 +19,30 @@ const SAFE_REPO_NAME_RE = /^[A-Za-z0-9._-]{1,128}$/u;
 const SAFE_ADO_SEGMENT_RE = /^[A-Za-z0-9._-](?:[A-Za-z0-9 ._-]{0,126}[A-Za-z0-9._-])?$/u;
 const SAFE_HOST_RE = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/iu;
 const SAFE_BRANCH_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,119}$/u;
-const SAFE_VAULT_BINDING_RE = /^(?:vault:)?[a-z0-9][a-z0-9._-]{0,63}$/u;
+const SAFE_VAULT_BINDING_RE = /^(?:vault:)?[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u;
 const RAW_SECRET_RE = /(?:gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,}|sk-[A-Za-z0-9_-]{12,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|bearer\s+\S+|basic\s+\S+)/iu;
 
 function safeDecodeSegment(val, label) {
   if (typeof val !== 'string') {
-    throw new Error(`Invalid ${label} path segment: "${String(val)}"`);
+    throw new Error(`Invalid ${label} path segment`);
   }
   try {
     return decodeURIComponent(val);
   } catch {
-    throw new Error(`Invalid percent-encoded ${label} path segment: "${val}"`);
+    throw new Error(`Invalid percent-encoded ${label} path segment`);
   }
 }
 
 function assertSafeSegment(val, label) {
   if (typeof val !== 'string' || !SAFE_SEGMENT_RE.test(val) || val === '.' || val === '..') {
-    throw new Error(`Invalid ${label} path segment: "${String(val)}"`);
+    throw new Error(`Invalid ${label} path segment`);
   }
   return val;
 }
 
 function assertSafeRepoSegment(val, label) {
   if (typeof val !== 'string' || !SAFE_REPO_NAME_RE.test(val) || val === '.' || val === '..' || val.includes('..')) {
-    throw new Error(`Invalid ${label} path segment: "${String(val)}"`);
+    throw new Error(`Invalid ${label} path segment`);
   }
   return val;
 }
@@ -50,7 +50,7 @@ function assertSafeRepoSegment(val, label) {
 function assertSafeAdoSegment(val, label) {
   const decoded = safeDecodeSegment(val, label);
   if (!SAFE_ADO_SEGMENT_RE.test(decoded) || decoded === '.' || decoded === '..' || decoded.includes('..') || /[/\\:#?%]/u.test(decoded)) {
-    throw new Error(`Invalid ${label} path segment: "${String(val)}"`);
+    throw new Error(`Invalid ${label} path segment`);
   }
   return decoded;
 }
@@ -246,7 +246,7 @@ export function normalizeForgeRepo(input, {
   if (/^[a-z][a-z0-9+.-]*:\/\//iu.test(raw)) {
     let parsed;
     try { parsed = new URL(raw); } catch {
-      throw new Error(`Invalid repository URL: "${raw}"`);
+      throw new Error('Invalid repository URL');
     }
     const host = parsed.hostname.toLowerCase();
     const origTransport = normalizeTransportScheme(parsed.protocol);
@@ -267,10 +267,10 @@ export function normalizeForgeRepo(input, {
         const org = host.slice(0, -'.visualstudio.com'.length);
         return normalizeForgeRepo({ forgeKind: 'ado', host: 'dev.azure.com', port, org, project: segs[0], repo: segs[gitIdx + 1] }, { cloneScheme: scheme, transportScheme: origTransport });
       }
-      throw new Error(`Unsupported Azure DevOps repository URL shape: "${raw}"`);
+      throw new Error('Unsupported Azure DevOps repository URL shape');
     }
     const inferredForge = host === 'github.com' || host.endsWith('.github.com') ? 'github' : (defaultForgeKind === 'ado' ? 'gitea' : defaultForgeKind);
-    if (segs.length < 2) throw new Error(`Repository URL missing owner/repo path: "${raw}"`);
+    if (segs.length < 2) throw new Error('Repository URL missing owner/repo path');
     const repo = segs[segs.length - 1];
     const owner = segs[segs.length - 2];
     const basePath = segs.length > 2 ? segs.slice(0, -2).join('/') : null;
@@ -291,7 +291,20 @@ export function normalizeForgeRepo(input, {
   if (plainParts.length === 2) {
     return normalizeForgeRepo({ forgeKind: defaultForgeKind, host: defaultHost, owner: plainParts[0], repo: plainParts[1] }, { cloneScheme });
   }
-  throw new Error(`Cannot normalize repository identifier "${raw}": expected canonical repoKey, URL, or owner/repo`);
+  throw new Error('Cannot normalize repository identifier: expected canonical repoKey, URL, or owner/repo');
+}
+
+const URL_USERINFO_RE = /(?:[a-z][a-z0-9+.-]*:)?\/\/[^/\s@<>"']+@/iu;
+const SECRET_URL_PARAM_RE = /[?#&;](?:token|access[_-]?token|refresh[_-]?token|api[_-]?key|key|password|passwd|pwd|secret|sig|signature|auth|authorization|pat|client[_-]?secret)=[^&#;\s<>"']+/iu;
+
+export function containsForgeCredential(text) {
+  const value = String(text ?? '');
+  return RAW_SECRET_RE.test(value)
+    || URL_USERINFO_RE.test(value)
+    || SECRET_URL_PARAM_RE.test(value.replaceAll('&amp;', '&'))
+    || /\b(?:pat|personal access token)\s*[:=]\s*[a-z0-9_-]{20,}\b/iu.test(value)
+    || /(?:^|[^a-z0-9])(?:glpat-|gitea_|ado_)[a-z0-9_-]{20,}\b/iu.test(value)
+    || /\b[a-z0-9]{75}AZDO[a-z0-9]{5}\b/iu.test(value);
 }
 
 /**
