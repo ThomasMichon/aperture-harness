@@ -133,37 +133,66 @@ async function allocateDurableIncarnation({
     Number.isInteger(tier1Incarnation) ? tier1Incarnation : 1,
     Number.isFinite(authorityFloor) ? Math.floor(authorityFloor) : 0,
   );
-  const minAllowed = Math.max(persistedCounter + 1, baseFloor + AUTHORITY_INC_GAP);
-  let next;
-  if (typeof allocateAuthorityIncarnation === 'function') {
-    const allocated = await allocateAuthorityIncarnation({
-      restoredIncarnation,
-      tier1Incarnation,
-      authorityFloor,
-      persistedCounter,
-      minAllowed,
-    });
-    if (!Number.isInteger(allocated) || allocated < minAllowed) {
-      throw new Error(`External authority allocator returned invalid incarnation ${String(allocated)} (must be integer >= ${minAllowed})`);
+  const runCounterAllocation = async () => {
+    let persistedCounter = 0;
+    let existingDoc = null;
+    if (authorityCounterPath && existsSync(authorityCounterPath)) {
+      try {
+        existingDoc = JSON.parse(readFileSync(authorityCounterPath, 'utf8'));
+        const v = Number(existingDoc?.lastAuthorityIncarnation || 0);
+        if (Number.isInteger(v) && v >= 0) persistedCounter = v;
+      } catch {}
     }
-    next = allocated;
-  } else {
-    // Add high-entropy positive jump so independent fresh hosts restoring the same archive never collide
-    // on a fixed deterministic offset, while remaining strictly monotonic above local persisted counters.
-    const jump = randomInt(1, 1_000_000_000);
-    next = persistedCounter >= baseFloor + AUTHORITY_INC_GAP
-      ? persistedCounter + 1 + randomInt(0, 1000)
-      : baseFloor + AUTHORITY_INC_GAP + jump;
+    const minAllowed = Math.max(persistedCounter + 1, baseFloor + AUTHORITY_INC_GAP);
+    let next;
+    if (typeof allocateAuthorityIncarnation === 'function') {
+      const allocated = await allocateAuthorityIncarnation({
+        restoredIncarnation,
+        tier1Incarnation,
+        authorityFloor,
+        persistedCounter,
+        minAllowed,
+      });
+      if (!Number.isInteger(allocated) || allocated < minAllowed) {
+        throw new Error(`External authority allocator returned invalid incarnation ${String(allocated)} (must be integer >= ${minAllowed})`);
+      }
+      next = allocated;
+    } else {
+      // Add high-entropy positive jump so independent fresh hosts restoring the same archive never collide
+      // on a fixed deterministic offset, while remaining strictly monotonic above local persisted counters.
+      const jump = randomInt(1, 1_000_000_000);
+      next = persistedCounter >= baseFloor + AUTHORITY_INC_GAP
+        ? persistedCounter + 1 + randomInt(0, 1000)
+        : baseFloor + AUTHORITY_INC_GAP + jump;
+    }
+    if (authorityCounterPath) {
+      writeFilePrivateAtomic(authorityCounterPath, JSON.stringify({
+        ...(existingDoc || {}),
+        schemaVersion: existingDoc?.schemaVersion ?? 1,
+        lastAuthorityIncarnation: next,
+        updatedAt: new Date().toISOString(),
+      }, null, 2));
+    }
+    return next;
+  };
+  if (!authorityCounterPath) return await runCounterAllocation();
+  // Serialize read/allocate/persist across concurrent restores sharing the same parent counter file!
+  const counterLockPath = `${authorityCounterPath}.lock`;
+  let counterLock = null;
+  for (let attempt = 0; attempt < 20; attempt++) {
+    try {
+      counterLock = acquireRenewableStateWriterLock(counterLockPath, { purpose: 'authority-counter', lockTtlMs: 10_000 });
+      break;
+    } catch (err) {
+      if (attempt === 19) throw err;
+      await new Promise(r => setTimeout(r, 25));
+    }
   }
-  if (authorityCounterPath) {
-    writeFilePrivateAtomic(authorityCounterPath, JSON.stringify({
-      ...(existingDoc || {}),
-      schemaVersion: existingDoc?.schemaVersion ?? 1,
-      lastAuthorityIncarnation: next,
-      updatedAt: new Date().toISOString(),
-    }, null, 2));
+  try {
+    return await runCounterAllocation();
+  } finally {
+    try { counterLock?.release(); } catch {}
   }
-  return next;
 }
 
 async function readSqliteTier1Incarnation(sqliteBytes) {
@@ -1268,6 +1297,15 @@ function verifyRestoredBundleChecksums(bundle) {
         throw new Error(`Session Logging cursor checksum verification failed: ${cf.relPath}`);
       }
     }
+    const batchMap = payloads.sessionLogBatchesB64 || {};
+    for (const sf of (manifest.sessionLogging.batches || [])) {
+      const b64 = batchMap[sf.relPath];
+      if (typeof b64 !== 'string') throw new Error(`Backup missing Session Logging batch: ${sf.relPath}`);
+      const buf = Buffer.from(b64, 'base64');
+      if (buf.length !== sf.sizeBytes || sha256Hex(buf) !== sf.sha256) {
+        throw new Error(`Session Logging batch checksum verification failed: ${sf.relPath}`);
+      }
+    }
   }
   return true;
 }
@@ -1738,9 +1776,11 @@ export async function restoreWholeSystemBackup({
   const releaseRestoreLock = restoreLock.release;
   let sqliteWriterHoldDb = null;
   try {
-  // If an existing SQLite Tier 1 database is present under allowOverwrite, verify no live SQLite writer
-  // holds an unexpired `gateway_writer_lease` AND acquire a short exclusive lock check before replacing files!
+  // If an existing SQLite Tier 1 database is present under allowOverwrite, acquire a real restore
+  // writer lease inside `gateway_writer_lease` (verifying no live non-drained writer holds an unexpired
+  // `lease_expires_at` timestamp!) so relational writers are excluded throughout staging & publication!
   const existingSqlitePath = join(absTarget, 'gateway-state.sqlite');
+  let sqliteRestoreWriterId = null;
   if (allowOverwrite && existsSync(existingSqlitePath)) {
     const DatabaseSync = await getDatabaseSync();
     sqliteWriterHoldDb = new DatabaseSync(existingSqlitePath);
@@ -1749,14 +1789,30 @@ export async function restoreWholeSystemBackup({
       sqliteWriterHoldDb.exec('BEGIN EXCLUSIVE');
       const hasLeaseTbl = Boolean(sqliteWriterHoldDb.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='gateway_writer_lease'").get());
       if (hasLeaseTbl) {
-        const activeLease = sqliteWriterHoldDb.prepare('SELECT writer_id, expires_at_ms FROM gateway_writer_lease WHERE expires_at_ms > ? LIMIT 1').get(Date.now());
+        const nowIsoCheck = new Date().toISOString();
+        const activeLease = sqliteWriterHoldDb.prepare(
+          "SELECT writer_id, state, lease_expires_at FROM gateway_writer_lease WHERE slot_id = 1 AND state != 'drained' AND lease_expires_at > ?",
+        ).get(nowIsoCheck);
         if (activeLease) {
           throw new Error(
-            `Refusing overwrite restore into "${absTarget}": active SQLite Tier 1 writer "${activeLease.writer_id}" holds gateway_writer_lease; drain and stop the Hub first`,
+            `Refusing overwrite restore into "${absTarget}": active SQLite Tier 1 writer "${activeLease.writer_id}" holds gateway_writer_lease until ${activeLease.lease_expires_at}; drain and stop the Hub first`,
           );
         }
+        // Claim the SQLite writer lease slot for this restore so no relational writer can start during staging!
+        sqliteRestoreWriterId = `whole-system-restore-${randomUUID()}`;
+        const leaseExpIso = new Date(Date.now() + 60_000).toISOString();
+        sqliteWriterHoldDb.prepare(`
+          INSERT INTO gateway_writer_lease (slot_id, writer_id, generation, authority_incarnation, state, acquired_at, heartbeat_at, lease_expires_at)
+          VALUES (1, ?, 1, 1, 'active', ?, ?, ?)
+          ON CONFLICT(slot_id) DO UPDATE SET
+            writer_id = excluded.writer_id,
+            state = 'active',
+            heartbeat_at = excluded.heartbeat_at,
+            lease_expires_at = excluded.lease_expires_at,
+            draining_since = NULL
+        `).run(sqliteRestoreWriterId, nowIsoCheck, nowIsoCheck, leaseExpIso);
       }
-      sqliteWriterHoldDb.exec('ROLLBACK');
+      sqliteWriterHoldDb.exec('COMMIT');
     } catch (sqErr) {
       try { sqliteWriterHoldDb.exec('ROLLBACK'); } catch {}
       try { sqliteWriterHoldDb.close(); } catch {}
@@ -2193,7 +2249,9 @@ export async function restoreWholeSystemBackup({
         const hasWm = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='retention_watermarks'").get());
         const needTomb = Array.isArray(effectiveRetentionEvidence.extraTombstones) && effectiveRetentionEvidence.extraTombstones.length > 0;
         const needWm = Array.isArray(effectiveRetentionEvidence.watermarks) && effectiveRetentionEvidence.watermarks.length > 0;
-        if ((needTomb && !hasTomb) || (needWm && !hasWm)) {
+        // Always require BOTH tombstones and retention_watermarks tables so deletion policy and
+        // expiry watermarks are durably enforced even when extra evidence arrays are empty!
+        if (!hasTomb || !hasWm) {
           quarantineReason = 'missing-deletion-evidence-tables';
         } else {
           db.exec('BEGIN IMMEDIATE');
