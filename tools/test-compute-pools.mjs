@@ -7,7 +7,7 @@ import { describe, test } from 'node:test';
 import { createStaticTokenVerifier } from '../modules/gateway/auth.mjs';
 import { isTrustScopeCompatible, openComputePoolStore } from '../modules/gateway/compute-pools.mjs';
 import { createGatewayConnector } from '../modules/gateway/connector.mjs';
-import { createGatewayControlClient } from '../modules/gateway/control-api.mjs';
+import { createControlPlane, createGatewayControlClient } from '../modules/gateway/control-api.mjs';
 import { listControlMcpTools } from '../modules/gateway/control-mcp.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
 import { createGatewayStateStore } from '../modules/gateway/state-store.mjs';
@@ -889,6 +889,101 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
       await resumed;
     }
     assert.equal(newPool.listIntents()[0].status, 'ready');
+  });
+
+  test('compute control rejects stale writes and leaves interrupted lease operations resumable', async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'ap-lease-handover-'));
+    let clock = Date.now();
+    const stateOpts = { statePath: join(dir, 'state.json'), lockTtlMs: 900, lockNowMs: () => clock };
+    const outgoing = createGatewayStateStore(stateOpts);
+    const incoming = createGatewayStateStore({ ...stateOpts, standby: true });
+    const pools = openComputePoolStore();
+    t.after(() => {
+      incoming.close();
+      outgoing.close();
+      pools.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+    const profileId = 'lease-profile';
+    const actor = { principal: 'operator@example.org', roles: ['admin'] };
+    const scope = { ownerId: actor.principal };
+    pools.upsertProfile({ profileId });
+    for (const instanceId of ['takeover', 'materialize', 'cleanup', 'teardown']) {
+      pools.registerInstance({ instanceId, profileId, activeProcesses: instanceId === 'takeover' ? [4321] : [] });
+    }
+    const { lease: cleanup } = await pools.acquireExclusiveLease({ instanceId: 'cleanup', ...scope });
+    pools.registerLeaseProcess(cleanup.leaseId, 4322, cleanup);
+    const subRequest = { threadId: 'thread', accountBinding: 'vault:github/team', idempotencyKey: 'shared-key' };
+    const { lease: teardown } = await pools.acquireSubVenueLease({
+      instanceId: 'teardown', ...scope, ...subRequest, idempotencyKey: 'teardown-key',
+      createSubVenue: async () => ({ status: 'ready' }),
+    });
+    const gates = Array.from({ length: 4 }, () => ({ started: Promise.withResolvers(), reply: Promise.withResolvers() }));
+    const delayed = ({ started, reply }) => () => {
+      started.resolve();
+      return reply.promise;
+    };
+    const driver = {
+      stopPriorProcesses: delayed(gates[0]),
+      createSubVenue: delayed(gates[1]),
+      stopAttributablePids: delayed(gates[2]),
+      releaseSubVenue: delayed(gates[3]),
+    };
+    const control = createControlPlane({ stateStore: outgoing, getComputePoolStore: () => pools, getComputeDriver: () => driver });
+    const call = (op, params) => control.dispatch({ op, params }, actor);
+    const pending = [
+      call('compute.lease.exclusive', { instanceId: 'takeover', idempotencyKey: 'takeover-key' }),
+      call('compute.lease.subvenue', { instanceId: 'materialize', ...subRequest }),
+      call('compute.lease.release', { leaseId: cleanup.leaseId, dirtyState: 'clean' }),
+      call('compute.lease.release', { leaseId: teardown.leaseId, dirtyState: 'dirty' }),
+    ];
+    await Promise.all(gates.map(({ started }) => started.promise));
+    clock += 1_000;
+    incoming.promoteToWriter();
+    const [takeover] = pools.listActiveLeases('takeover');
+    const [materialize] = pools.listActiveLeases('materialize');
+    assert.equal(outgoing.standby, false);
+
+    gates[0].reply.resolve();
+    gates[1].reply.resolve({ status: 'ready' });
+    gates[2].reply.reject(new Error('provider connection lost'));
+    gates[3].reply.resolve({ status: 'released' });
+    for (const reply of await Promise.all(pending)) assert.equal(reply.code, 'concurrent-writer');
+    assert.equal(pools.getLease(takeover.leaseId).status, 'commandeering');
+    assert.equal(pools.getInstance('takeover').incarnation, takeover.incarnation);
+    assert.equal(pools.getLease(materialize.leaseId).status, 'materializing');
+    assert.equal(pools.getCustody(materialize.custodyId), null);
+    assert.equal(pools.getLease(cleanup.leaseId).status, 'releasing');
+    assert.equal(pools.getLease(teardown.leaseId).status, 'releasing');
+
+    const successor = createControlPlane({
+      stateStore: incoming,
+      getComputePoolStore: () => pools,
+      getComputeDriver: () => ({ releaseSubVenue: async () => ({ status: 'released' }) }),
+    });
+    const released = await successor.dispatch({
+      op: 'compute.lease.release', params: { leaseId: teardown.leaseId, dirtyState: 'dirty' },
+    }, actor);
+    assert.equal(released.ok, true);
+    const { custodyId } = released.result;
+    await assert.rejects(pools.acquireExclusiveLease({ instanceId: 'teardown', ...scope }), { code: 'unsettled-sibling-custody' });
+    pools.registerInstance({ instanceId: 'untouched', profileId });
+    const { lease: registered } = await pools.acquireExclusiveLease({ instanceId: 'untouched', ...scope });
+    for (const [op, params] of [
+      ['compute.profiles.upsert', { profileId, tier: 'A', engine: 'docker' }],
+      ['compute.provision', { profileId, idempotencyKey: 'stale-provision' }],
+      ['compute.lease.exclusive', { instanceId: 'takeover', idempotencyKey: 'takeover-key' }],
+      ['compute.lease.subvenue', { instanceId: 'materialize', ...subRequest }],
+      ['compute.lease.release', { leaseId: registered.leaseId, dirtyState: 'clean' }],
+      ['compute.lease.registerProcess', { leaseId: registered.leaseId, fenceToken: registered.fenceToken, pid: 4323 }],
+      ['compute.custody.settle', { custodyId }],
+    ]) {
+      assert.equal((await call(op, params)).code, 'concurrent-writer', op);
+    }
+    assert.equal(pools.getProfile(profileId).engine, 'podman');
+    assert.equal(pools.getLease(registered.leaseId).status, 'active');
+    assert.deepEqual(pools.getLease(registered.leaseId).trackedPids, []);
+    assert.equal(pools.getCustody(custodyId).status, 'unsettled-dirty');
   });
 
   test('maintenance lists only unresolved profiles and never loads terminal documents', async t => {

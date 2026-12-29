@@ -221,10 +221,21 @@ export function openComputePoolStore(dbPath = ':memory:', {
     }
   }
 
-  function transaction(write) {
+  async function whileWritable(assertWritable, effect) {
+    assertWritable();
+    try {
+      return await effect();
+    } finally {
+      assertWritable();
+    }
+  }
+
+  function transaction(write, assertWritable = () => {}) {
     db.exec('BEGIN IMMEDIATE');
     try {
+      assertWritable();
       const result = write();
+      assertWritable();
       db.exec('COMMIT');
       return result;
     } catch (err) {
@@ -486,6 +497,8 @@ export function openComputePoolStore(dbPath = ':memory:', {
     || db.prepare('SELECT doc_json FROM compute_intents WHERE idempotency_key = ?').get(rawKey);
 
   async function provisionCompute(opts = {}) {
+    const assertWritable = opts.assertWritable ?? (() => {});
+    assertWritable();
     const profile = getProfile(opts.profileId);
     if (!profile) throw makeError('not-found', `Compute profile not found: ${opts.profileId}`);
     const safeActor = String(opts.actor || 'agent').trim() || 'agent';
@@ -508,7 +521,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
       ) {
         throw makeError('conflict', `idempotencyKey "${rawIdemKey}" is already in flight with a different profile or trust/data/credential scope`);
       }
-      const res = await inflight.promise;
+      const res = await whileWritable(assertWritable, () => inflight.promise);
       return { ...res, deduplicated: true };
     }
     const run = provisionComputeInternal(opts, profile, safeActor, rawIdemKey, scopedIdemKey);
@@ -524,7 +537,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
     return run;
   }
 
-  function finalizeProvisionedInstance(intent, profile, result, { allowedStatuses = null } = {}) {
+  function finalizeProvisionedInstance(intent, profile, result, { allowedStatuses = null, assertWritable } = {}) {
     const creatingProfile = intent.profileSnapshot || profile;
     const instanceId = usableProviderReference(result.instanceId) ? result.instanceId.trim() : `comp-${intent.correlationId}`;
     const providerHandle = [result.providerHandle, result.instanceId, intent.providerHandle].find(usableProviderReference);
@@ -551,7 +564,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
           providerMachineId: intent.providerMachineId || null,
           driverRole: intent.driverRole || profile?.driver || profile?.engine || null,
         },
-      });
+      }, assertWritable);
       return { intent: done, instance };
     });
   }
@@ -570,7 +583,8 @@ export function openComputePoolStore(dbPath = ':memory:', {
     };
   }
 
-  function applyInteractiveResumeResult({ intent, resRes, profile }) {
+  function applyInteractiveResumeResult({ intent, resRes, profile, assertWritable }) {
+    assertWritable();
     if (!resRes || typeof resRes !== 'object') return null;
     const { tier } = intent;
     const explicitStatus = typeof resRes.status === 'string' ? resRes.status.trim().toLowerCase() : null;
@@ -593,7 +607,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
     const isReady = [resRes.instanceId, resRes.providerHandle].some(usableProviderReference)
       && (explicitStatus === null || explicitStatus === 'ready' || explicitStatus === 'running');
     if (!isReady) return null;
-    const done = finalizeProvisionedInstance(intent, profile, resRes, { allowedStatuses: ['awaiting-interactive'] });
+    const done = finalizeProvisionedInstance(intent, profile, resRes, { allowedStatuses: ['awaiting-interactive'], assertWritable });
     if (!done) throw makeError('conflict', `Compute intent "${intent.intentId}" changed during continuation`);
     emit('compute.provisioned', { tier, profileId: profile.profileId, instanceId: done.instance.instanceId, intentId: intent.intentId });
     return { status: 'ready', tier, ...done };
@@ -657,7 +671,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
         if (typeof resumeDriver?.resumeInteractive === 'function') {
           const resumeKey = `${safeActor}\0${matchingByToken.intentId}`;
           if (inFlightResumes.has(resumeKey)) {
-            const shared = await inFlightResumes.get(resumeKey);
+            const shared = await whileWritable(assertWritable, () => inFlightResumes.get(resumeKey));
             return { ...shared, deduplicated: true };
           }
           acquireLiveIntentGuard(matchingByToken.intentId);
@@ -666,8 +680,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
               if (Date.parse(matchingByToken.expiresAt) <= nowMs()) {
                 throw makeError('expired', `Compute intent "${matchingByToken.intentId}" has expired and can no longer be resumed`);
               }
-              assertWritable();
-              const resRes = await resumeDriver.resumeInteractive({
+              const resRes = await whileWritable(assertWritable, () => resumeDriver.resumeInteractive({
                 intent: structuredClone(matchingByToken),
                 resumeToken: tokStr,
                 profile: structuredClone(matchingByToken.profileSnapshot || {
@@ -677,9 +690,8 @@ export function openComputePoolStore(dbPath = ':memory:', {
                   driver: matchingByToken.driverRole || profile.driver,
                   ...effectiveScopes({}, matchingByToken),
                 }),
-              });
-              assertWritable();
-              return applyInteractiveResumeResult({ intent: matchingByToken, resRes, profile }) || replayIntent(matchingByToken);
+              }));
+              return applyInteractiveResumeResult({ intent: matchingByToken, resRes, profile, assertWritable }) || replayIntent(matchingByToken);
             } finally {
               releaseLiveIntentGuard(matchingByToken.intentId);
             }
@@ -718,7 +730,8 @@ export function openComputePoolStore(dbPath = ':memory:', {
           acquireLiveIntentGuard(existingIntent.intentId);
           let found;
           try {
-            found = await retryDriver.lookupByCorrelation({ correlationId: existingIntent.correlationId, intent: existingIntent });
+            found = await whileWritable(assertWritable, () =>
+              retryDriver.lookupByCorrelation({ correlationId: existingIntent.correlationId, intent: existingIntent }));
           } finally {
             releaseLiveIntentGuard(existingIntent.intentId);
           }
@@ -734,6 +747,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
             && [found.instanceId, found.providerHandle, existingIntent.providerHandle].some(usableProviderReference)) {
             const done = finalizeProvisionedInstance(existingIntent, profile, found, {
               allowedStatuses: ['pending-create', 'awaiting-interactive'],
+              assertWritable,
             });
             if (done) return { status: 'ready', deduplicated: true, tier: existingIntent.tier, ...done };
             const currentRow = db.prepare('SELECT doc_json FROM compute_intents WHERE intent_id = ?').get(existingIntent.intentId);
@@ -798,15 +812,15 @@ export function openComputePoolStore(dbPath = ':memory:', {
         ...scopes,
         cleanupPreauthorized: Boolean(profile.cleanupPreauthorized),
         createdAt,
-      }));
+      }), assertWritable);
       acquireLiveIntentGuard(intentId);
       let createdMeta;
       try {
-        createdMeta = await selectedDriver.create({ profile: structuredClone(creatingProfile), correlationId, ...scopes });
+        createdMeta = await whileWritable(assertWritable, () =>
+          selectedDriver.create({ profile: structuredClone(creatingProfile), correlationId, ...scopes }));
       } finally {
         releaseLiveIntentGuard(intentId);
       }
-      assertWritable();
       if (!createdMeta || typeof createdMeta !== 'object' || ![createdMeta.instanceId, createdMeta.providerHandle].some(usableProviderReference)) {
         throw makeError('driver-failed', `Tier A driver for "${profile.profileId}" returned neither instanceId nor providerHandle`);
       }
@@ -814,7 +828,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
       if (explicitTierAStatus && explicitTierAStatus !== 'running' && explicitTierAStatus !== 'ready') {
         throw makeError('driver-failed', `Tier A driver for "${profile.profileId}" returned non-ready status "${explicitTierAStatus}"`);
       }
-      const { instance } = finalizeProvisionedInstance(preIntent, profile, createdMeta);
+      const { instance } = finalizeProvisionedInstance(preIntent, profile, createdMeta, { assertWritable });
       emit('compute.provisioned', { tier: 'A', profileId: profile.profileId, instanceId: instance.instanceId });
       return { status: 'ready', tier: 'A', instance };
     }
@@ -876,6 +890,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
 
     db.exec('BEGIN IMMEDIATE');
     try {
+      assertWritable();
       const registeredActive = db.prepare(
         "SELECT COUNT(*) AS cnt FROM compute_instances WHERE profile_id = ? AND status IN ('running', 'starting', 'stopped')",
       ).get(profile.profileId)?.cnt || 0;
@@ -924,6 +939,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
           createdAt,
         });
       }
+      assertWritable();
       db.exec('COMMIT');
     } catch (err) {
       try { db.exec('ROLLBACK'); } catch {}
@@ -937,14 +953,14 @@ export function openComputePoolStore(dbPath = ':memory:', {
     acquireLiveIntentGuard(intentId);
     let createRes;
     try {
-      createRes = await selectedDriver.create({
+      createRes = await whileWritable(assertWritable, () => selectedDriver.create({
         intentId,
         correlationId,
         profile: structuredClone(creatingProfile),
         budgetUsd: cost,
         expiresAt,
         ...scopes,
-      });
+      }));
     } finally {
       releaseLiveIntentGuard(intentId);
     }
@@ -990,7 +1006,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
       throw makeError('driver-failed', `Compute driver for "${profile.profileId}" returned neither instanceId nor providerHandle; provisional intent "${intentId}" remains reconcilable`);
     }
 
-    const done = finalizeProvisionedInstance(preIntent, profile, createRes);
+    const done = finalizeProvisionedInstance(preIntent, profile, createRes, { assertWritable });
     emit('compute.provisioned', { tier, profileId: profile.profileId, instanceId: done.instance.instanceId, intentId });
     return { status: 'ready', tier, ...done };
   }
@@ -1026,8 +1042,9 @@ export function openComputePoolStore(dbPath = ':memory:', {
       const profile = getProfile(intent.profileId);
       let found;
       try {
-        found = await lookupByCorrelation({ correlationId: intent.correlationId, intent });
+        found = await whileWritable(assertWritable, () => lookupByCorrelation({ correlationId: intent.correlationId, intent }));
       } catch (lookupErr) {
+        assertWritable();
         errors.push({
           intentId: intent.intentId,
           profileId: intent.profileId,
@@ -1059,9 +1076,11 @@ export function openComputePoolStore(dbPath = ':memory:', {
         try {
           const done = finalizeProvisionedInstance(intent, profile, found, {
             allowedStatuses: ['pending-create', 'awaiting-interactive'],
+            assertWritable,
           });
           if (done) resumed.push(done);
         } catch (txErr) {
+          assertWritable();
           errors.push({
             intentId: intent.intentId,
             profileId: intent.profileId,
@@ -1099,7 +1118,8 @@ export function openComputePoolStore(dbPath = ':memory:', {
         if (!claimedForDelete) continue;
         assertWritable();
         try {
-          await deleteProvisional({ providerHandle, correlationId: intent.correlationId, intent: claimedForDelete });
+          await whileWritable(assertWritable, () =>
+            deleteProvisional({ providerHandle, correlationId: intent.correlationId, intent: claimedForDelete }));
           assertWritable();
           const cleaned = saveIntentIfStatusIn(claimedForDelete, 'cleaning-up', {
             status: 'cleaned-up',
@@ -1230,7 +1250,9 @@ export function openComputePoolStore(dbPath = ':memory:', {
     dataScope = 'default',
     credentialScope = 'default',
     stopPriorProcesses = null,
+    assertWritable = () => {},
   } = {}) {
+    assertWritable();
     const inst = getInstance(instanceId);
     if (!inst) throw makeError('not-found', `Compute instance not found: ${instanceId}`);
     const safeOwner = assertNonEmptyPrincipal(ownerId, 'ownerId');
@@ -1331,7 +1353,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
       `).run(reservation.leaseId, instanceId, safeOwner, reservation.threadId, scopedLeaseKey, reservation.fenceToken,
         reservation.incarnation, JSON.stringify(reservation), nowIso, nowIso);
       return priorPids.length ? { reservation } : { result: activateLease(freshInst, reservation) };
-    });
+    }, assertWritable);
 
     if (reserved.result) {
       if (!reserved.result.deduplicated) {
@@ -1343,7 +1365,8 @@ export function openComputePoolStore(dbPath = ':memory:', {
     const { reservation } = reserved;
     const { leaseId, priorPids } = reservation;
     if (inProcessCommandeeringLeases.has(leaseId)) {
-      return { ...await inProcessCommandeeringLeases.get(leaseId), deduplicated: true };
+      const result = await whileWritable(assertWritable, () => inProcessCommandeeringLeases.get(leaseId));
+      return { ...result, deduplicated: true };
     }
     if (typeof stopPriorProcesses !== 'function') {
       throw makeError('prior-processes-active', `Cannot resume commandeering "${instanceId}" without a stopPriorProcesses verifier`);
@@ -1351,7 +1374,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
 
     const takeover = Promise.resolve().then(async () => {
       try {
-        await stopPriorProcesses({ instanceId, pids: priorPids });
+        await whileWritable(assertWritable, () => stopPriorProcesses({ instanceId, pids: priorPids }));
         const result = transaction(() => {
           const freshInst = getInstance(instanceId);
           if (!freshInst) throw makeError('not-found', `Compute instance not found: ${instanceId}`);
@@ -1367,7 +1390,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
             throw makeError('unsettled-sibling-custody', `Cannot finalize exclusive lease on "${instanceId}": unsettled dirty custody appeared`, { custodyIds: unsettled.map(c => c.custodyId) });
           }
           return activateLease(freshInst, reservation);
-        });
+        }, assertWritable);
         emit('compute.lease.exclusive', { instanceId, leaseId, incarnation: result.instance.incarnation });
         return result;
       } finally {
@@ -1397,7 +1420,9 @@ export function openComputePoolStore(dbPath = ':memory:', {
     dataScope = 'default',
     credentialScope = 'default',
     createSubVenue = null,
+    assertWritable = () => {},
   } = {}) {
+    assertWritable();
     const inst = getInstance(instanceId);
     if (!inst) throw makeError('not-found', `Compute instance not found: ${instanceId}`);
     const safeOwner = assertNonEmptyPrincipal(ownerId, 'ownerId');
@@ -1479,17 +1504,18 @@ export function openComputePoolStore(dbPath = ':memory:', {
         assignedPort, scratchDir, configDir, safeBinding, JSON.stringify(lease), nowIso, nowIso,
       );
       return { lease, instance: freshInst };
-    });
+    }, assertWritable);
 
     const { lease } = reserved;
     if (lease.status !== 'materializing') return reserved;
     if (inFlightSubVenues.has(lease.leaseId)) {
-      return { ...await inFlightSubVenues.get(lease.leaseId), deduplicated: true };
+      const result = await whileWritable(assertWritable, () => inFlightSubVenues.get(lease.leaseId));
+      return { ...result, deduplicated: true };
     }
     if (typeof createSubVenue !== 'function') throw makeError('driver-unavailable', 'The creating driver is unavailable for sub-venue materialization');
 
     const materializing = Promise.resolve().then(async () => {
-      const materialized = await createSubVenue({ ...lease });
+      const materialized = await whileWritable(assertWritable, () => createSubVenue({ ...lease }));
       if (materialized?.status !== 'ready') throw makeError('driver-failed', `Provider did not confirm sub-venue "${lease.leaseId}" is ready`);
       const result = transaction(() => {
         const freshInst = getInstance(instanceId);
@@ -1511,7 +1537,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
           VALUES (?, ?, ?, ?, ?, ?, 'clean', 'active', ?)
         `).run(lease.custodyId, instanceId, lease.leaseId, safeThread, lease.repoKey, lease.workspacePath, nowIso);
         return { lease: activeLease, instance, ...(reserved.deduplicated ? { deduplicated: true } : {}) };
-      });
+      }, assertWritable);
       emit('compute.lease.subvenue', { instanceId, leaseId: lease.leaseId, assignedPort: lease.assignedPort, threadId: safeThread });
       return result;
     }).finally(() => { inFlightSubVenues.delete(lease.leaseId); });
@@ -1557,8 +1583,9 @@ export function openComputePoolStore(dbPath = ':memory:', {
    */
   async function releaseLease({
     leaseId, dirtyState = 'unknown', stopAttributablePids = null, releaseSubVenue = null,
-    reportedPids = null, ownerId = null, fenceToken = null,
+    reportedPids = null, ownerId = null, fenceToken = null, assertWritable = () => {},
   } = {}) {
+    assertWritable();
     const safeLeaseId = assertSafeId(leaseId, 'leaseId');
     if (reportedPids !== null && !Array.isArray(reportedPids)) throw makeError('invalid-input', 'pids must be an array');
     const finalPids = reportedPids?.map(assertPid) || [];
@@ -1570,11 +1597,9 @@ export function openComputePoolStore(dbPath = ':memory:', {
 
     // Atomically transition `active -> releasing` BEFORE awaiting PID cleanup so registerLeaseProcess
     // immediately rejects new PIDs during cleanup!
-    db.exec('BEGIN IMMEDIATE');
-    try {
+    const replay = transaction(() => {
       row = db.prepare('SELECT * FROM compute_leases WHERE lease_id = ?').get(safeLeaseId);
       if (!row) {
-        db.exec('ROLLBACK');
         throw makeError('not-found', `Compute lease not found: ${safeLeaseId}`);
       }
       doc = JSON.parse(String(row.doc_json));
@@ -1585,7 +1610,6 @@ export function openComputePoolStore(dbPath = ':memory:', {
         throw makeError('conflict', `Compute lease "${safeLeaseId}" is not active: ${row.status}`);
       }
       if (row.status === 'released') {
-        db.exec('COMMIT');
         return {
           released: true,
           alreadyReleased: true,
@@ -1596,7 +1620,6 @@ export function openComputePoolStore(dbPath = ':memory:', {
         };
       }
       if (row.status === 'releasing' && inProcessReleasingLeases.has(safeLeaseId)) {
-        db.exec('ROLLBACK');
         throw makeError('conflict', `Compute lease "${safeLeaseId}" is already releasing`);
       }
       const instance = getInstance(row.instance_id);
@@ -1617,11 +1640,9 @@ export function openComputePoolStore(dbPath = ':memory:', {
         db.prepare("UPDATE compute_leases SET status = 'releasing', doc_json = ?, updated_at = ? WHERE lease_id = ?")
           .run(JSON.stringify(doc), currentIso(), safeLeaseId);
       }
-      db.exec('COMMIT');
-    } catch (err) {
-      try { db.exec('ROLLBACK'); } catch {}
-      throw err;
-    }
+      return null;
+    }, assertWritable);
+    if (replay) return replay;
     if (missingStopVerifier) {
       throw makeError('processes-running', `Cannot release lease "${safeLeaseId}": ${trackedPids.length} attributable PID(s) still tracked and no stopAttributablePids callback supplied`);
     }
@@ -1633,15 +1654,16 @@ export function openComputePoolStore(dbPath = ':memory:', {
       }
       if (trackedPids.length > 0) {
         try {
-          await stopAttributablePids({
+          await whileWritable(assertWritable, () => stopAttributablePids({
             leaseId: safeLeaseId, instanceId: row.instance_id, pids: trackedPids,
             fenceToken: doc.fenceToken, incarnation: doc.incarnation,
-          });
+          }));
         } catch (stopErr) {
+          assertWritable();
           if (row.mode !== 'shared') {
-            try {
+            transaction(() => {
               db.prepare("UPDATE compute_leases SET status = 'active', updated_at = ? WHERE lease_id = ? AND status = 'releasing'").run(currentIso(), safeLeaseId);
-            } catch {}
+            }, assertWritable);
           }
           throw stopErr;
         }
@@ -1651,7 +1673,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
       const isClean = normalizedDirtyState === 'clean';
       const isDirty = !isClean;
       if (row.mode === 'shared') {
-        const reply = await releaseSubVenue({
+        const reply = await whileWritable(assertWritable, () => releaseSubVenue({
           leaseId: safeLeaseId,
           instanceId: row.instance_id,
           fenceToken: doc.fenceToken,
@@ -1661,7 +1683,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
           scratchDir: doc.scratchDir,
           configDir: doc.configDir,
           preserveWorkspace: isDirty,
-        });
+        }));
         if (reply?.status !== 'released') {
           throw makeError('driver-failed', `Provider did not confirm teardown of sub-venue "${safeLeaseId}"`);
         }
@@ -1670,8 +1692,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
     const nowIso = currentIso();
     let retainedCustodyId = doc.custodyId || null;
 
-    db.exec('BEGIN IMMEDIATE');
-    try {
+    return transaction(() => {
       if (doc.custodyId) {
         if (isDirty) {
           db.prepare("UPDATE subvenue_custody SET dirty_state = ?, status = 'unsettled-dirty', updated_at = ? WHERE custody_id = ?")
@@ -1709,7 +1730,6 @@ export function openComputePoolStore(dbPath = ':memory:', {
             .run(JSON.stringify(nextInst), nowIso, row.instance_id);
         }
       }
-      db.exec('COMMIT');
       return {
         released: true,
         disposable: isClean,
@@ -1717,10 +1737,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
         ...(isDirty && retainedCustodyId ? { custodyId: retainedCustodyId } : {}),
         lease: nextDoc,
       };
-    } catch (err) {
-      try { db.exec('ROLLBACK'); } catch {}
-      throw err;
-    }
+    }, assertWritable);
     } finally {
       inProcessReleasingLeases.delete(safeLeaseId);
     }
