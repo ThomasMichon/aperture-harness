@@ -178,11 +178,19 @@ describe('Phase 9.3 Stateless decision.ask Router, Sharded Moderators & Knowledg
     assert.equal(docs.length, 1);
     assert.ok(docs[0].content.includes('Drain writer before upgrade.'));
     assert.ok(docs[0].content.includes('Verify zero open leases'));
+  });
 
-    // Regression checks: invalid topicKey rejected, non-finite confidence & string booleans rejected,
-    // archived Autopilot still surfaces as stalled, Discuss deferred when router unavailable,
-    // proposalId deduplicates retries, and failed card emission does not suppress retries!
-    assert.throws(() => distiller.enqueueDistillation({ sourceThreadId: 'thr-1', topicKey: '../escape', summary: 'bad' }), /Invalid topicKey/iu);
+  test('regression: strict router output validation, idempotent proposalId, archived Autopilot stall detection, router-absent deferral, and retryable nomination emission', async () => {
+    const pages = new Map();
+    let revCounter = 0;
+    const memWiki = {
+      getPage: (p) => (pages.has(p) ? { content: pages.get(p) } : null),
+      putPage: (p, content) => {
+        pages.set(p, content);
+        revCounter += 1;
+        return { commitOid: `oid-${revCounter}` };
+      },
+    };
 
     const badRouter = createStatelessRouter({
       askHostFn: async ({ task }) => (task === 'domain-routing' ? { domainShard: 'platform', confidence: 'NaN' } : { valuable: 'false' }),
@@ -214,10 +222,9 @@ describe('Phase 9.3 Stateless decision.ask Router, Sharded Moderators & Knowledg
     assert.equal(sw2.stalledAutopilot.length, 1);
     assert.equal(sw2.stalledAutopilot[0].threadId, 'thr-auto-arch');
 
-    // Refresh nomination when topic updates & retry after failed emission callback!
     let emitAttempt = 0;
     const retryDistiller = createKnowledgeDistiller({
-      workingWiki: wiki,
+      workingWiki: memWiki,
       maturityMinSightings: 1,
       emitPromotionCardFn: async (card) => {
         emitAttempt += 1;
@@ -225,11 +232,17 @@ describe('Phase 9.3 Stateless decision.ask Router, Sharded Moderators & Knowledg
         return card;
       },
     });
+    assert.throws(() => retryDistiller.enqueueDistillation({ sourceThreadId: 'thr-1', topicKey: '../escape', summary: 'bad' }), /Invalid topicKey/iu);
     retryDistiller.enqueueDistillation({ sourceThreadId: 'thr-r1', topicKey: 'retry-topic', summary: 'First insight' });
     await assert.rejects(() => retryDistiller.processIdleBatch(), /transient card emit failure/iu);
     retryDistiller.enqueueDistillation({ sourceThreadId: 'thr-r2', topicKey: 'retry-topic', summary: 'Second insight' });
     const retryOk = await retryDistiller.processIdleBatch();
     assert.equal(retryOk.nominations.length, 1);
     assert.equal(retryOk.nominations[0].card.proposalRevision, 1);
+    // Updating topic again refreshes the nomination card with incremented proposalRevision!
+    retryDistiller.enqueueDistillation({ sourceThreadId: 'thr-r3', topicKey: 'retry-topic', summary: 'Third insight' });
+    const refreshed = await retryDistiller.processIdleBatch();
+    assert.equal(refreshed.nominations.length, 1);
+    assert.equal(refreshed.nominations[0].card.proposalRevision, 2);
   });
 });
