@@ -419,5 +419,52 @@ describe('Phase 6.3 incremental compressed session logging (Zstd + SQLite/FTS5)'
     } finally {
       gCat.close();
     }
+
+    // Unicode-escaped secrets in excerpts are decoded and scrubbed; credential-bearing metadata is rejected.
+    const uniEv = sanitizeSessionEvent({
+      sessionId: 's-uni', eventId: 'e-uni', ts: '2026-12-28T17:00:00.000Z', eventType: 'turn.user',
+      excerpt: '{"pass\\u0077ord":"super_secret_val"} \\u002d\\u002d\\u002d\\u002d\\u002dBEGIN PRIVATE KEY\\u002d\\u002d\\u002d\\u002d\\u002d body',
+    }, { sourceId: 'h-uni', allowTextExcerpts: true });
+    assert.equal(uniEv.ok, true);
+    assert.ok(!uniEv.event.excerpt.includes('super_secret_val'));
+    assert.ok(!uniEv.event.excerpt.includes('BEGIN PRIVATE KEY'));
+
+    const credMeta = sanitizeSessionEvent({
+      sessionId: 's-cred', eventId: 'e-cred', ts: '2026-12-28T17:00:00.000Z', eventType: 'model.request',
+      model: ['ghp', '1234567890abcdef1234567890abcdef1234'].join('_'),
+    }, { sourceId: 'h-cred', allowTextExcerpts: false });
+    assert.equal(credMeta.ok, false);
+
+    // Envelope machineId is projected identically to sanitized events (never persisting raw credentials).
+    const mSrc = join(dir, 'mach.jsonl');
+    writeFileSync(mSrc, `${JSON.stringify({ sessionId: 'sm', eventId: 'em1', ts: '2026-12-28T17:00:00.000Z', eventType: 'turn.user' })}\n`);
+    const mBatch = ingestSessionSourceDelta({ spoolDir, sourceId: 'mach-src', sourcePath: mSrc, machineId: 'Bearer secret-tok' });
+    assert.equal(mBatch.batch.machineId, 'unknown');
+
+    // Out-of-order older batch under tight budget must preserve newer existing history and drop older staged events.
+    const oooCat = openSessionLogCatalog(':memory:', { maxBudgetBytes: 4096 });
+    try {
+      const newerSrc = join(dir, 'ooo-new.jsonl');
+      const newerLines = [];
+      for (let i = 0; i < 6; i++) {
+        newerLines.push(JSON.stringify({ sessionId: 's-new', eventId: `e-new-${i}`, ts: `2026-12-28T18:00:0${i}.000Z`, eventType: 'turn.user' }));
+      }
+      writeFileSync(newerSrc, `${newerLines.join('\n')}\n`);
+      const olderSrc = join(dir, 'ooo-old.jsonl');
+      writeFileSync(olderSrc, [
+        JSON.stringify({ sessionId: 's-old', eventId: 'e-old-0', ts: '2026-12-28T17:00:00.000Z', eventType: 'turn.user' }),
+        JSON.stringify({ sessionId: 's-old', eventId: 'e-old-1', ts: '2026-12-28T17:00:01.000Z', eventType: 'turn.user' }),
+      ].join('\n') + '\n');
+      const bNew = ingestSessionSourceDelta({ spoolDir, sourceId: 'ooo-new', sourcePath: newerSrc, scopeKey: 'ooo' });
+      const bOld = ingestSessionSourceDelta({ spoolDir, sourceId: 'ooo-old', sourcePath: olderSrc, scopeKey: 'ooo' });
+      assert.equal(oooCat.compactBatch(bNew.batch).accepted, true);
+      const rOld = oooCat.compactBatch(bOld.batch);
+      assert.equal(rOld.accepted, true);
+      assert.equal(rOld.budgetEvicted, 0, 'Older out-of-order batch must not evict newer existing event');
+      const remainingIds = oooCat.query({ scopeKey: 'ooo' }).events.map(e => e.eventId);
+      assert.deepEqual(remainingIds, ['e-new-0', 'e-new-1', 'e-new-2', 'e-new-3', 'e-new-4', 'e-new-5']);
+    } finally {
+      oooCat.close();
+    }
   });
 });

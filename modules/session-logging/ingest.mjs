@@ -46,6 +46,35 @@ function safeDecodeUri(s) {
   try { return decodeURIComponent(s); } catch { return s; }
 }
 
+function decodeSupportedEscapes(text) {
+  // Decode JSON/JS Unicode and hex escapes (\uXXXX, \u{XXXX}, \xXX) before credential inspection
+  // so obfuscated keys/delimiters like `pass\u0077ord` or `\u002dBEGIN PRIVATE KEY` cannot bypass scrubbers.
+  return text
+    .replace(/\\u\{([0-9a-fA-F]{1,6})\}/gu, (m, hex) => {
+      const cp = parseInt(hex, 16);
+      if (!Number.isFinite(cp) || cp > 0x10ffff) return m;
+      try { return String.fromCodePoint(cp); } catch { return m; }
+    })
+    .replace(/\\u([0-9a-fA-F]{4})/gu, (_m, hex) => String.fromCharCode(parseInt(hex, 16)))
+    .replace(/\\x([0-9a-fA-F]{2})/gu, (_m, hex) => String.fromCharCode(parseInt(hex, 16)));
+}
+
+const METADATA_CREDENTIAL_RE = /(?:gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{10,}|sk-[A-Za-z0-9_-]{12,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[A-Za-z0-9-]{8,}|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.|bearer[\s:_-]|basic[\s:_-]|password|passwd|secret|apikey|api_key|access_token|private_key)/iu;
+
+function isSafeMetadataIdentifier(val) {
+  if (typeof val !== 'string' || !SAFE_ID_RE.test(val)) return false;
+  if (METADATA_CREDENTIAL_RE.test(val)) return false;
+  for (const re of SCRUB_PATTERNS) {
+    re.lastIndex = 0;
+    if (re.test(val)) return false;
+  }
+  return true;
+}
+
+function projectSafeMachineId(val) {
+  return isSafeMetadataIdentifier(val) ? val : 'unknown';
+}
+
 function ensurePrivateDir(dirPath) {
   const existed = existsSync(dirPath);
   mkdirSync(dirPath, { recursive: true, mode: 0o700 });
@@ -60,8 +89,8 @@ export function scrubSessionExcerpt(rawText) {
   if (rawText.length > MAX_INSPECTABLE_EXCERPT_CHARS) {
     return { text: '[OMITTED:EXCERPT_EXCEEDS_INSPECTION_BOUND]', redacted: true };
   }
-  let out = rawText;
-  let redacted = false;
+  let out = decodeSupportedEscapes(rawText);
+  let redacted = out !== rawText;
 
   // Scrub HTTP credential headers (Authorization, Cookie, X-API-Key, etc.) regardless of value length.
   HEADER_SECRET_RE.lastIndex = 0;
@@ -162,24 +191,32 @@ export function sanitizeSessionEvent(raw, {
   if (!eventType || !ALLOWED_EVENT_TYPES.has(eventType)) {
     return { ok: false, reason: 'unallowlisted-event-type' };
   }
-  const sessionId = typeof raw.sessionId === 'string' && SAFE_ID_RE.test(raw.sessionId) ? raw.sessionId : null;
-  const eventId = typeof raw.eventId === 'string' && SAFE_ID_RE.test(raw.eventId)
+  const sessionId = isSafeMetadataIdentifier(raw.sessionId) ? raw.sessionId : null;
+  const eventId = isSafeMetadataIdentifier(raw.eventId)
     ? raw.eventId
-    : (typeof raw.id === 'string' && SAFE_ID_RE.test(raw.id) ? raw.id : null);
+    : (isSafeMetadataIdentifier(raw.id) ? raw.id : null);
   const tsMs = typeof raw.ts === 'string' ? Date.parse(raw.ts) : (typeof raw.timestamp === 'string' ? Date.parse(raw.timestamp) : NaN);
   if (!sessionId || !eventId || !Number.isFinite(tsMs)) {
     return { ok: false, reason: 'missing-identity-or-timestamp' };
   }
 
+  // Reject unsafe credential-bearing metadata fields rather than silently persisting them.
+  if (raw.model !== undefined && raw.model !== null && !isSafeMetadataIdentifier(raw.model)) {
+    return { ok: false, reason: 'unsafe-metadata-model' };
+  }
+  if (raw.pricingBasis !== undefined && raw.pricingBasis !== null && !isSafeMetadataIdentifier(raw.pricingBasis)) {
+    return { ok: false, reason: 'unsafe-metadata-pricing-basis' };
+  }
+
   // Default missing or unrecognized outcomes to 'unknown' (never misrepresenting errors as 'ok').
   const outcome = typeof raw.outcome === 'string' && ALLOWED_OUTCOMES.has(raw.outcome) ? raw.outcome : 'unknown';
-  const model = typeof raw.model === 'string' && SAFE_ID_RE.test(raw.model) ? raw.model : null;
-  const pricingBasis = typeof raw.pricingBasis === 'string' && SAFE_ID_RE.test(raw.pricingBasis) ? raw.pricingBasis : null;
+  const model = typeof raw.model === 'string' ? raw.model : null;
+  const pricingBasis = typeof raw.pricingBasis === 'string' ? raw.pricingBasis : null;
 
   const event = {
     schemaVersion: SESSION_LOG_SCHEMA_VERSION,
     sourceId: assertSafeId(sourceId, 'sourceId'),
-    machineId: typeof machineId === 'string' && SAFE_ID_RE.test(machineId) ? machineId : 'unknown',
+    machineId: projectSafeMachineId(machineId),
     sessionId,
     eventId,
     ts: new Date(tsMs).toISOString(),
@@ -894,12 +931,13 @@ export function ingestSessionSourceDelta({
     .filter(g => g.reason === 'spool-batch-evicted-unacknowledged' && Number.isInteger(g.startOffset) && Number.isInteger(g.endOffset))
     .map(g => ({ generation: g.sourceGeneration ?? effectiveGen, startOffset: g.startOffset, endOffset: g.endOffset }));
 
+  const safeEnvelopeMachineId = projectSafeMachineId(machineId);
   const batchEnvelope = {
     schemaVersion: SESSION_LOG_SCHEMA_VERSION,
     batchId,
     sourceId: assertSafeId(sourceId, 'sourceId'),
     sourceGeneration: effectiveGen,
-    machineId,
+    machineId: safeEnvelopeMachineId,
     scopeKey: assertSafeId(scopeKey, 'scopeKey'),
     startOffset: startOff,
     endOffset: nextOffset,
@@ -987,7 +1025,8 @@ export function acknowledgeBatchReceipt(spoolDir, batchId) {
       ...existingRanges.map(r => ({ start: r.startOffset, end: r.endOffset })),
       { start: batch.startOffset, end: batch.endOffset },
     ]).map(iv => ({ generation: gen, startOffset: iv.start, endOffset: iv.end }));
-    patch.acknowledgedRanges = [...otherRanges, ...mergedGen].slice(-200);
+    // Preserve every disjoint acknowledged interval so out-of-order acknowledgements never lose durable coverage.
+    patch.acknowledgedRanges = [...otherRanges, ...mergedGen];
     if (gen === cur.sourceGeneration) {
       const zeroCovered = mergedGen.find(r => r.startOffset <= 0);
       if (zeroCovered && zeroCovered.endOffset > (cur.acknowledgedThroughOffset || 0)) {

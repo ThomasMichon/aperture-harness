@@ -482,11 +482,26 @@ export function openSessionLogCatalog(dbPath, {
       throw new Error('Batch declares records but decompressed payload is empty');
     }
 
-    // If an explicit global physical storage limit is configured and currently near/over ceiling,
-    // checkpoint & vacuum freed pages BEFORE beginning the ingest transaction.
-    if (safeMaxPhysicalBytes !== null && measureCatalogDiskBytes() + compressedBuf.length * 2 > safeMaxPhysicalBytes) {
+    // Reserve pending transaction/WAL growth and handle physical pressure with checkpoint/reclamation
+    // (and bounded pre-ingest eviction + VACUUM) outside the tentative ingest transaction.
+    const estimatedPhysicalDelta = Math.max(compressedBuf.length * 4, rawBuf.length * 2, 16_384);
+    if (safeMaxPhysicalBytes !== null && measureCatalogDiskBytes() + estimatedPhysicalDelta > safeMaxPhysicalBytes) {
       reclaimFreedPages();
-      if (measureCatalogDiskBytes() + compressedBuf.length * 2 > safeMaxPhysicalBytes) {
+      if (measureCatalogDiskBytes() + estimatedPhysicalDelta > safeMaxPhysicalBytes) {
+        const curScopeBytes = measureLogicalScopeBytes(scopeKey);
+        if (curScopeBytes > 0) {
+          db.exec('BEGIN IMMEDIATE');
+          try {
+            const evCount = evictOldestForBudget(scopeKey, Math.floor(curScopeBytes * 0.5), new Date(nowMs).toISOString());
+            db.exec('COMMIT');
+            if (evCount > 0) reclaimFreedPages();
+          } catch (err) {
+            db.exec('ROLLBACK');
+            throw err;
+          }
+        }
+      }
+      if (measureCatalogDiskBytes() + estimatedPhysicalDelta > safeMaxPhysicalBytes) {
         return {
           accepted: false,
           reason: 'catalog-physical-budget-exceeded',
@@ -506,103 +521,115 @@ export function openSessionLogCatalog(dbPath, {
     let skippedExpired = 0;
     let skippedInvalid = 0;
     let budgetEvicted = 0;
+    let duplicateInTx = null;
 
     db.exec('BEGIN IMMEDIATE');
     try {
-      const watermarkRow = stmtGetWatermark.get(scopeKey);
-      const expiredBeforeTs = watermarkRow?.expired_before_ts || null;
-      const budgetEvictedThroughTs = watermarkRow?.budget_evicted_through_ts || null;
-
-      // Stage and deduplicate incoming records BEFORE budget eviction so replayed batches never evict history.
-      const stagedEvents = [];
-      const seenInBatch = new Set();
-      const newBlobs = new Map();
-      const newSessions = new Set();
-      let newBlobBytes = 0;
-
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed) continue;
-        let parsed;
-        try { parsed = JSON.parse(trimmed); } catch { skippedInvalid++; continue; }
-
-        const check = sanitizeSessionEvent(parsed, {
-          sourceId,
-          machineId: batchEnvelope.machineId || parsed.machineId || 'unknown',
-          allowTextExcerpts,
-        });
-        if (!check.ok) { skippedInvalid++; continue; }
-        const ev = check.event;
-
-        if (stmtIsTombstoned.get(scopeKey, ev.sessionId)) {
-          skippedTombstoned++;
-          continue;
+      // Recheck duplicate receipts inside the writer transaction so overlapping compactors never hit UNIQUE errors.
+      const existingInTx = stmtBatchExists.get(batchId);
+      if (existingInTx) {
+        if (
+          existingInTx.source_id !== sourceId
+          || existingInTx.scope_key !== scopeKey
+          || existingInTx.payload_sha256 !== batchEnvelope.payloadSha256
+          || existingInTx.meta_sha256 !== metaSha256
+        ) {
+          throw new Error(`Batch ID "${batchId}" already accepted with different source, scope, range/gaps, or payload digest`);
         }
-        // Exclusive cutoff for age-based pruning; inclusive cutoff for budget eviction.
-        if ((expiredBeforeTs && ev.ts < expiredBeforeTs) || (budgetEvictedThroughTs && ev.ts <= budgetEvictedThroughTs)) {
-          skippedExpired++;
-          continue;
-        }
-        const evKey = `${ev.sourceId}\0${ev.eventId}`;
-        if (seenInBatch.has(evKey) || stmtEventExists.get(scopeKey, ev.sourceId, ev.eventId)) {
-          skippedDuplicates++;
-          continue;
-        }
-        seenInBatch.add(evKey);
-
-        if (!newSessions.has(ev.sessionId) && !stmtSessionExists.get(scopeKey, ev.sessionId)) {
-          newSessions.add(ev.sessionId);
-        }
-
-        let packedExcerpt = null;
-        if (ev.excerpt) {
-          packedExcerpt = compressPayload(Buffer.from(ev.excerpt, 'utf8'));
-          if (!newBlobs.has(packedExcerpt.sha256) && !stmtBlobExists.get(packedExcerpt.sha256, scopeKey)) {
-            newBlobs.set(packedExcerpt.sha256, packedExcerpt);
-            newBlobBytes += packedExcerpt.compressedBytes + 128;
-          }
-        }
-        stagedEvents.push({ ev, packedExcerpt });
-      }
-
-      // Deduplicate replayed gaps by (scope, source, reason, generation, startOffset, endOffset)
-      // BEFORE budgeting and insertion so retries never inflate gaps or trigger history eviction.
-      const seenGapKeys = new Set();
-      const incomingGaps = [];
-      for (const g of (Array.isArray(batchEnvelope.gaps) ? batchEnvelope.gaps : [])) {
-        if (!g || typeof g.reason !== 'string') continue;
-        const reason = g.reason.slice(0, 128);
-        const gen = Number.isInteger(g.sourceGeneration) ? g.sourceGeneration : null;
-        const sOff = Number.isInteger(g.startOffset) ? g.startOffset : null;
-        const eOff = Number.isInteger(g.endOffset) ? g.endOffset : null;
-        const gk = `${reason}|${gen ?? -1}|${sOff ?? -1}|${eOff ?? -1}`;
-        if (seenGapKeys.has(gk)) continue;
-        if (stmtGapExists.get(scopeKey, sourceId, reason, gen, sOff, eOff)) continue;
-        seenGapKeys.add(gk);
-        incomingGaps.push(g);
-      }
-      const gapCount = incomingGaps.length + (skippedInvalid > 0 ? 1 : 0);
-      const exactIncomingBytes = stagedEvents.length * 512 + newSessions.size * 256 + newBlobBytes + gapCount * 256 + 256;
-
-      // Enforce full catalog storage budget (logical per-scope overhead + incoming staged data + new sessions).
-      if (exactIncomingBytes > safeMaxBudgetBytes) {
-        db.exec('ROLLBACK');
-        return {
-          accepted: false,
-          reason: 'catalog-budget-exceeded',
+        duplicateInTx = {
+          accepted: true,
+          duplicateBatch: true,
           batchId,
-          currentBytes: measureLogicalScopeBytes(scopeKey),
-          estimatedIncomingBytes: exactIncomingBytes,
-          maxBudgetBytes: safeMaxBudgetBytes,
+          insertedCount: 0,
+          skippedDuplicates: existingInTx.record_count,
         };
-      }
+        db.exec('COMMIT');
+      } else {
+        const watermarkRow = stmtGetWatermark.get(scopeKey);
+        const expiredBeforeTs = watermarkRow?.expired_before_ts || null;
+        let budgetEvictedThroughTs = watermarkRow?.budget_evicted_through_ts || null;
 
-      if (stagedEvents.length > 0 || gapCount > 0) {
-        const targetBefore = Math.max(0, safeMaxBudgetBytes - exactIncomingBytes);
-        if (measureLogicalScopeBytes(scopeKey) > targetBefore) {
-          budgetEvicted = evictOldestForBudget(scopeKey, targetBefore, nowIso);
+        // Stage and deduplicate incoming records BEFORE retention/budget selection so replayed batches never evict history.
+        const stagedEvents = [];
+        const seenInBatch = new Set();
+
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (!trimmed) continue;
+          let parsed;
+          try { parsed = JSON.parse(trimmed); } catch { skippedInvalid++; continue; }
+
+          const check = sanitizeSessionEvent(parsed, {
+            sourceId,
+            machineId: batchEnvelope.machineId || parsed.machineId || 'unknown',
+            allowTextExcerpts,
+          });
+          if (!check.ok) { skippedInvalid++; continue; }
+          const ev = check.event;
+
+          if (stmtIsTombstoned.get(scopeKey, ev.sessionId)) {
+            skippedTombstoned++;
+            continue;
+          }
+          // Exclusive cutoff for age-based pruning; inclusive cutoff for budget eviction.
+          if ((expiredBeforeTs && ev.ts < expiredBeforeTs) || (budgetEvictedThroughTs && ev.ts <= budgetEvictedThroughTs)) {
+            skippedExpired++;
+            continue;
+          }
+          const evKey = `${ev.sourceId}\0${ev.eventId}`;
+          if (seenInBatch.has(evKey) || stmtEventExists.get(scopeKey, ev.sourceId, ev.eventId)) {
+            skippedDuplicates++;
+            continue;
+          }
+          seenInBatch.add(evKey);
+
+          let packedExcerpt = null;
+          if (ev.excerpt) {
+            packedExcerpt = compressPayload(Buffer.from(ev.excerpt, 'utf8'));
+          }
+          stagedEvents.push({ ev, packedExcerpt });
         }
-        if (measureLogicalScopeBytes(scopeKey) + exactIncomingBytes > safeMaxBudgetBytes) {
+
+        // Deduplicate replayed gaps by (scope, source, reason, generation, startOffset, endOffset)
+        // BEFORE budgeting and insertion so retries never inflate gaps or trigger history eviction.
+        const seenGapKeys = new Set();
+        const incomingGaps = [];
+        for (const g of (Array.isArray(batchEnvelope.gaps) ? batchEnvelope.gaps : [])) {
+          if (!g || typeof g.reason !== 'string') continue;
+          const reason = g.reason.slice(0, 128);
+          const gen = Number.isInteger(g.sourceGeneration) ? g.sourceGeneration : null;
+          const sOff = Number.isInteger(g.startOffset) ? g.startOffset : null;
+          const eOff = Number.isInteger(g.endOffset) ? g.endOffset : null;
+          const gk = `${reason}|${gen ?? -1}|${sOff ?? -1}|${eOff ?? -1}`;
+          if (seenGapKeys.has(gk)) continue;
+          if (stmtGapExists.get(scopeKey, sourceId, reason, gen, sOff, eOff)) continue;
+          seenGapKeys.add(gk);
+          incomingGaps.push(g);
+        }
+        const gapCount = incomingGaps.length + (skippedInvalid > 0 ? 1 : 0);
+
+        const computeStagedCost = (items) => {
+          const blobs = new Map();
+          const sessions = new Set();
+          let blobBytes = 0;
+          for (const item of items) {
+            if (!sessions.has(item.ev.sessionId) && !stmtSessionExists.get(scopeKey, item.ev.sessionId)) {
+              sessions.add(item.ev.sessionId);
+            }
+            if (item.packedExcerpt && !blobs.has(item.packedExcerpt.sha256) && !stmtBlobExists.get(item.packedExcerpt.sha256, scopeKey)) {
+              blobs.set(item.packedExcerpt.sha256, item.packedExcerpt);
+              blobBytes += item.packedExcerpt.compressedBytes + 128;
+            }
+          }
+          return items.length * 512 + sessions.size * 256 + blobBytes + gapCount * 256 + 256;
+        };
+
+        // Joint retention selection across existing AND staged events (oldest-first) so an out-of-order
+        // older batch can NEVER evict newer existing history or insert below the resulting cutoff!
+        let admittedStaged = [...stagedEvents].sort((a, b) => a.ev.ts.localeCompare(b.ev.ts));
+        let exactIncomingBytes = computeStagedCost(admittedStaged);
+
+        if (exactIncomingBytes > safeMaxBudgetBytes) {
           db.exec('ROLLBACK');
           return {
             accepted: false,
@@ -613,117 +640,195 @@ export function openSessionLogCatalog(dbPath, {
             maxBudgetBytes: safeMaxBudgetBytes,
           };
         }
-      } else {
-        // Receipt-only batch (e.g. replay under a new batchId): bound receipts by trimming oldest receipts only,
-        // never evicting retained event history merely to record a replay acknowledgement.
-        stmtCapBatches.run(scopeKey, scopeKey);
-        while (measureLogicalScopeBytes(scopeKey) + 256 > safeMaxBudgetBytes) {
-          const prevBatches = db.prepare('SELECT COUNT(*) AS cnt FROM ingest_batches WHERE scope_key = ?').get(scopeKey)?.cnt || 0;
-          if (prevBatches === 0) {
+
+        if (admittedStaged.length > 0 || gapCount > 0) {
+          const stmtOldestExisting = db.prepare(
+            'SELECT id, ts, blob_hash FROM events WHERE scope_key = ? ORDER BY ts ASC, id ASC LIMIT 1',
+          );
+          const stmtBlobMeta = db.prepare('SELECT compressed_bytes, ref_count FROM blobs WHERE blob_hash = ? AND scope_key = ?');
+          let currentExistingBytes = measureLogicalScopeBytes(scopeKey);
+          let maxCutoffTs = budgetEvictedThroughTs;
+
+          // While combined existing + staged exceeds budget, evict/drop whichever single record is OLDEST.
+          while (currentExistingBytes + exactIncomingBytes > safeMaxBudgetBytes) {
+            const oldestExisting = stmtOldestExisting.get(scopeKey);
+            const oldestStaged = admittedStaged.length > 0 ? admittedStaged[0] : null;
+            if (!oldestExisting && !oldestStaged) break;
+
+            const dropStaged = oldestStaged && (!oldestExisting || oldestStaged.ev.ts <= oldestExisting.ts);
+            if (dropStaged) {
+              const dropped = admittedStaged.shift();
+              skippedExpired++;
+              if (!maxCutoffTs || dropped.ev.ts > maxCutoffTs) maxCutoffTs = dropped.ev.ts;
+              exactIncomingBytes = computeStagedCost(admittedStaged);
+            } else if (oldestExisting) {
+              if (oldestExisting.blob_hash) {
+                const bInfo = stmtBlobMeta.get(oldestExisting.blob_hash, scopeKey);
+                stmtDeleteFtsById.run(oldestExisting.id);
+                decrementAndReclaimBlob(oldestExisting.blob_hash, scopeKey);
+                if (bInfo && bInfo.ref_count <= 1) {
+                  currentExistingBytes = Math.max(0, currentExistingBytes - (bInfo.compressed_bytes + 128));
+                }
+              }
+              stmtDelEventById.run(oldestExisting.id);
+              currentExistingBytes = Math.max(0, currentExistingBytes - 512);
+              if (!maxCutoffTs || oldestExisting.ts > maxCutoffTs) maxCutoffTs = oldestExisting.ts;
+              budgetEvicted++;
+            } else {
+              break;
+            }
+          }
+
+          if (budgetEvicted > 0) {
+            stmtDelOrphanSessions.run(scopeKey);
+            stmtInsertGap.run(scopeKey, 'catalog', null, 'budget-evicted-events', null, null, null, `count=${budgetEvicted}`, nowIso);
+            stmtCapGaps.run(scopeKey, scopeKey);
+            stmtCapBatches.run(scopeKey, scopeKey);
+          }
+          if (maxCutoffTs && maxCutoffTs !== budgetEvictedThroughTs) {
+            stmtUpsertBudgetWatermark.run(scopeKey, maxCutoffTs, nowIso);
+            budgetEvictedThroughTs = maxCutoffTs;
+          }
+
+          // Enforce the final cutoff on every remaining staged event before insertion.
+          if (budgetEvictedThroughTs) {
+            const filtered = [];
+            for (const item of admittedStaged) {
+              if (item.ev.ts <= budgetEvictedThroughTs) {
+                skippedExpired++;
+              } else {
+                filtered.push(item);
+              }
+            }
+            admittedStaged = filtered;
+            exactIncomingBytes = computeStagedCost(admittedStaged);
+          }
+
+          if (measureLogicalScopeBytes(scopeKey) + exactIncomingBytes > safeMaxBudgetBytes) {
             db.exec('ROLLBACK');
             return {
               accepted: false,
               reason: 'catalog-budget-exceeded',
               batchId,
               currentBytes: measureLogicalScopeBytes(scopeKey),
-              estimatedIncomingBytes: 256,
+              estimatedIncomingBytes: exactIncomingBytes,
               maxBudgetBytes: safeMaxBudgetBytes,
             };
           }
-          stmtTrimOldestReceipt.run(scopeKey);
+        } else {
+          // Receipt-only batch (e.g. replay under a new batchId): bound receipts by trimming oldest receipts only,
+          // never evicting retained event history merely to record a replay acknowledgement.
+          stmtCapBatches.run(scopeKey, scopeKey);
+          while (measureLogicalScopeBytes(scopeKey) + 256 > safeMaxBudgetBytes) {
+            const prevBatches = db.prepare('SELECT COUNT(*) AS cnt FROM ingest_batches WHERE scope_key = ?').get(scopeKey)?.cnt || 0;
+            if (prevBatches === 0) {
+              db.exec('ROLLBACK');
+              return {
+                accepted: false,
+                reason: 'catalog-budget-exceeded',
+                batchId,
+                currentBytes: measureLogicalScopeBytes(scopeKey),
+                estimatedIncomingBytes: 256,
+                maxBudgetBytes: safeMaxBudgetBytes,
+              };
+            }
+            stmtTrimOldestReceipt.run(scopeKey);
+          }
         }
-      }
 
-      for (const { ev, packedExcerpt } of stagedEvents) {
-        let blobHash = null;
-        if (packedExcerpt) {
-          blobHash = packedExcerpt.sha256;
-          stmtUpsertBlob.run(
-            blobHash,
+        for (const { ev, packedExcerpt } of admittedStaged) {
+          let blobHash = null;
+          if (packedExcerpt) {
+            blobHash = packedExcerpt.sha256;
+            stmtUpsertBlob.run(
+              blobHash,
+              scopeKey,
+              packedExcerpt.codec,
+              packedExcerpt.uncompressedBytes,
+              packedExcerpt.compressedBytes,
+              packedExcerpt.compressed,
+            );
+          }
+
+          const insRes = stmtInsertEvent.run(
+            ev.sourceId,
+            ev.eventId,
+            ev.sessionId,
+            ev.machineId,
             scopeKey,
-            packedExcerpt.codec,
-            packedExcerpt.uncompressedBytes,
-            packedExcerpt.compressedBytes,
-            packedExcerpt.compressed,
+            ev.ts,
+            ev.eventType,
+            ev.outcome,
+            ev.model,
+            ev.durationMs,
+            ev.inputTokens,
+            ev.outputTokens,
+            ev.cacheReadTokens,
+            ev.providerCostUsd,
+            ev.estimatedCostUsd,
+            ev.pricingBasis,
+            blobHash,
+            ev.redacted ? 1 : 0,
+            ev.sampled ? 1 : 0,
           );
+
+          if (ev.excerpt) {
+            stmtInsertFts.run(insRes.lastInsertRowid, ev.excerpt);
+          }
+
+          const turnInc = ev.eventType === 'turn.user' || ev.eventType === 'turn.assistant' ? 1 : 0;
+          const reqInc = ev.eventType === 'model.request' ? 1 : 0;
+          stmtUpsertSession.run(scopeKey, ev.sessionId, ev.sourceId, ev.machineId, ev.ts, ev.ts, turnInc, reqInc);
+          insertedCount++;
         }
 
-        const insRes = stmtInsertEvent.run(
-          ev.sourceId,
-          ev.eventId,
-          ev.sessionId,
-          ev.machineId,
+        for (const g of incomingGaps) {
+          const gen = Number.isInteger(g.sourceGeneration) ? g.sourceGeneration : null;
+          const sOff = Number.isInteger(g.startOffset) ? g.startOffset : null;
+          const eOff = Number.isInteger(g.endOffset) ? g.endOffset : null;
+          const detail = typeof g.detail === 'string'
+            ? g.detail.slice(0, 256)
+            : (typeof g.batchId === 'string' ? `batchId=${g.batchId.slice(0, 128)}` : null);
+          stmtInsertGap.run(scopeKey, sourceId, batchId, g.reason.slice(0, 128), gen, sOff, eOff, detail, nowIso);
+        }
+        if (skippedInvalid > 0) {
+          stmtInsertGap.run(scopeKey, sourceId, batchId, 'skipped-invalid-records', null, null, null, `count=${skippedInvalid}`, nowIso);
+        }
+
+        stmtInsertBatch.run(
+          batchId,
+          sourceId,
           scopeKey,
-          ev.ts,
-          ev.eventType,
-          ev.outcome,
-          ev.model,
-          ev.durationMs,
-          ev.inputTokens,
-          ev.outputTokens,
-          ev.cacheReadTokens,
-          ev.providerCostUsd,
-          ev.estimatedCostUsd,
-          ev.pricingBasis,
-          blobHash,
-          ev.redacted ? 1 : 0,
-          ev.sampled ? 1 : 0,
+          batchEnvelope.payloadSha256,
+          metaSha256,
+          nowIso,
+          insertedCount,
+          rawBuf.length,
+          compressedBuf.length,
         );
 
-        if (ev.excerpt) {
-          stmtInsertFts.run(insRes.lastInsertRowid, ev.excerpt);
+        // Post-insert per-scope budget verification guarantees no committed batch exceeds this fleet's quota.
+        if (measureLogicalScopeBytes(scopeKey) > safeMaxBudgetBytes) {
+          db.exec('ROLLBACK');
+          return {
+            accepted: false,
+            reason: 'catalog-budget-exceeded',
+            batchId,
+            currentBytes: measureLogicalScopeBytes(scopeKey),
+            estimatedIncomingBytes: exactIncomingBytes,
+            maxBudgetBytes: safeMaxBudgetBytes,
+          };
         }
-
-        const turnInc = ev.eventType === 'turn.user' || ev.eventType === 'turn.assistant' ? 1 : 0;
-        const reqInc = ev.eventType === 'model.request' ? 1 : 0;
-        stmtUpsertSession.run(scopeKey, ev.sessionId, ev.sourceId, ev.machineId, ev.ts, ev.ts, turnInc, reqInc);
-        insertedCount++;
+        db.exec('COMMIT');
       }
-
-      for (const g of incomingGaps) {
-        const gen = Number.isInteger(g.sourceGeneration) ? g.sourceGeneration : null;
-        const sOff = Number.isInteger(g.startOffset) ? g.startOffset : null;
-        const eOff = Number.isInteger(g.endOffset) ? g.endOffset : null;
-        const detail = typeof g.detail === 'string'
-          ? g.detail.slice(0, 256)
-          : (typeof g.batchId === 'string' ? `batchId=${g.batchId.slice(0, 128)}` : null);
-        stmtInsertGap.run(scopeKey, sourceId, batchId, g.reason.slice(0, 128), gen, sOff, eOff, detail, nowIso);
-      }
-      if (skippedInvalid > 0) {
-        stmtInsertGap.run(scopeKey, sourceId, batchId, 'skipped-invalid-records', null, null, null, `count=${skippedInvalid}`, nowIso);
-      }
-
-      stmtInsertBatch.run(
-        batchId,
-        sourceId,
-        scopeKey,
-        batchEnvelope.payloadSha256,
-        metaSha256,
-        nowIso,
-        insertedCount,
-        rawBuf.length,
-        compressedBuf.length,
-      );
-
-      // Post-insert per-scope budget verification guarantees no committed batch exceeds this fleet's quota.
-      if (measureLogicalScopeBytes(scopeKey) > safeMaxBudgetBytes) {
-        db.exec('ROLLBACK');
-        return {
-          accepted: false,
-          reason: 'catalog-budget-exceeded',
-          batchId,
-          currentBytes: measureLogicalScopeBytes(scopeKey),
-          estimatedIncomingBytes: exactIncomingBytes,
-          maxBudgetBytes: safeMaxBudgetBytes,
-        };
-      }
-      db.exec('COMMIT');
     } catch (err) {
       db.exec('ROLLBACK');
       throw err;
     }
 
-    if (budgetEvicted > 0) {
+    if (duplicateInTx) return duplicateInTx;
+
+    if (budgetEvicted > 0 || safeMaxPhysicalBytes !== null) {
       reclaimFreedPages();
     }
 
