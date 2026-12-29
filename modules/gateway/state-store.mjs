@@ -1,7 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import {
-  chmodSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync,
-  renameSync, rmSync, statSync, writeFileSync,
+  chmodSync, closeSync, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync,
+  readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync,
 } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { SUPPORTED_STATE_SCHEMA_VERSION } from '../state-contract.mjs';
@@ -144,14 +144,25 @@ function assertNotSymlink(targetPath, label) {
   }
 }
 
-function atomicWriteJsonSecure(targetPath, doc, mode = 0o600) {
+function atomicWriteJsonSecure(targetPath, doc, mode = 0o600, { durable = false } = {}) {
   const dir = dirname(targetPath);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   assertNotSymlink(dir, 'directory');
   assertNotSymlink(targetPath, 'target');
   const tmp = `${targetPath}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`;
   try {
-    writeFileSync(tmp, `${JSON.stringify(doc, null, 2)}\n`, { encoding: 'utf8', mode, flag: 'wx' });
+    const text = `${JSON.stringify(doc, null, 2)}\n`;
+    if (durable) {
+      const fd = openSync(tmp, 'wx', mode);
+      try {
+        writeFileSync(fd, text, 'utf8');
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+    } else {
+      writeFileSync(tmp, text, { encoding: 'utf8', mode, flag: 'wx' });
+    }
     if (process.platform !== 'win32') {
       try { chmodSync(tmp, mode); } catch { /* Best-effort POSIX tightening. */ }
     }
@@ -810,10 +821,10 @@ export function createGatewayStateStore({
     }
   }
 
-  function writePersistedStateFenced() {
+  function writePersistedStateFenced({ durable = false } = {}) {
     if (!resolvedPath) return;
     if (!lockPath) {
-      writeFileFn(resolvedPath, doc, 0o600);
+      writeFileFn(resolvedPath, doc, 0o600, { durable });
       return;
     }
     // Serialize the final ownership check + disk write under the reclaim mutex so an expired
@@ -831,7 +842,7 @@ export function createGatewayStateStore({
           `Gateway state writer lock expired or was superseded before persistence (owner=${holder?.ownerId ?? 'none'})`,
         );
       }
-      writeFileFn(resolvedPath, doc, 0o600);
+      writeFileFn(resolvedPath, doc, 0o600, { durable });
       if (now - lastLockRefreshMs >= Math.max(250, Math.floor(lockTtlMs / 3))) {
         try {
           atomicWriteJsonSecure(lockPath, {
@@ -848,7 +859,7 @@ export function createGatewayStateStore({
     }
   }
 
-  function commitMutation(rollback = null) {
+  function commitMutation(rollback = null, { durable = false } = {}) {
     try {
       assertWritable();
       for (const { collection, id, serialized } of protectedRecords) {
@@ -867,9 +878,9 @@ export function createGatewayStateStore({
     doc.revision += 1;
     doc.updatedAt = currentIso();
     dirty = true;
-    if (resolvedPath && flushMode === 'sync') {
+    if (resolvedPath && (flushMode === 'sync' || durable)) {
       try {
-        writePersistedStateFenced();
+        writePersistedStateFenced({ durable });
         dirty = false;
       } catch (err) {
         doc.revision = prevRevision;
@@ -1277,18 +1288,7 @@ export function createGatewayStateStore({
     }
     const prevDirty = dirty;
     doc.recoveryAutonomyPaused = false;
-    commitMutation(() => { doc = prevDoc; });
-    if (resolvedPath && dirty) {
-      try {
-        // Flush recovery resume durably when commitMutation deferred flush (flushMode='manual')!
-        writePersistedStateFenced();
-        dirty = false;
-      } catch (err) {
-        doc = prevDoc;
-        dirty = prevDirty;
-        throw err;
-      }
-    }
+    commitMutation(() => { doc = prevDoc; dirty = prevDirty; }, { durable: true });
     return { unpausedRoutines, unpausedTasks, skippedMergedTasks, revision: doc.revision };
   }
 

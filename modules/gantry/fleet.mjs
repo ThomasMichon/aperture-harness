@@ -75,7 +75,7 @@ export function computeGatewayRoleConfigHash({
 // Remote/local Linux OCI reconciler script executed via `python3 -` with JSON payload on stdin.
 // Zero secrets in argv/env; respects configurable `allowedEngines` policy (default: podman, nerdctl, docker).
 export const REMOTE_GATEWAY_RECONCILER_PY = String.raw`
-import hashlib, json, os, shutil, subprocess, sys, time, urllib.request
+import errno, hashlib, json, os, shutil, subprocess, sys, time, urllib.request
 
 payload = json.loads(sys.stdin.read())
 action = payload["action"]
@@ -231,6 +231,17 @@ def persist_adoption():
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(adoption_tmp, adoption_path)
+        try:
+            dir_fd = os.open(role_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError as err:
+            if err.errno not in (errno.EISDIR, errno.EINVAL, errno.ENOTSUP, errno.EBADF) and not (
+                os.name == "nt" and err.errno in (errno.EACCES, errno.EPERM)
+            ):
+                raise
     finally:
         if os.path.exists(adoption_tmp):
             os.unlink(adoption_tmp)

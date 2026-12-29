@@ -36,7 +36,7 @@ When backing up Session Logging, pass the configured retention period with `--se
 
 File-backed backups stream raw payloads in encrypted archives up to 32 GiB. Use a file path rather than the in-memory buffer API for large backups. Leave space for private staging files during backup and restore. File-backed object-store upload callbacks can read the archive in chunks with `openStream()`. Restore also reads existing version 1 archives.
 
-After a restored Hub passes its health check, Gantry records its state binding for that fleet role. Later deployments keep using the restored state directory and take authorization policy from the current fleet configuration. If the directory disappears or its recovery epoch changes, deployment stops rather than starting with empty state. An open pull request without a saved head SHA needs operator triage before unattended work resumes.
+After a restored Hub passes its health check, Gantry records its state binding for that fleet role. Later deployments keep using the restored state directory and take authorization policy from the current fleet configuration. If the directory disappears or its recovery epoch changes, deployment stops rather than starting with empty state. An open pull request, worktree, or repository without a saved head SHA needs operator triage before unattended work resumes.
 
 Sink retention counts only archives that authenticate with an available backup key. It leaves archives with missing keys or invalid authentication untouched and never prunes the requested output of the current backup. Directory sinks accept only byte-identical retries against an existing archive ID when no key is available.
 

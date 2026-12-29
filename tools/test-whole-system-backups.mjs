@@ -618,6 +618,12 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
       await assert.rejects(restoreWholeSystemBackup({ ...options, currentRetentionEvidence: { ...evidence, ...invalid } }), message);
       assert.equal(existsSync(join(targetDir, 'session-logging.sqlite')), false);
     }
+    const future = await restoreWholeSystemBackup({
+      ...options, targetDir: join(dir, 'future-evidence'),
+      currentRetentionEvidence: { ...evidence, verifiedAt: new Date(nowMs + 60_001).toISOString() },
+    });
+    assert.equal(future.recoveryState.sessionLogPolicyResult.reason, 'current-retention-evidence-unverified');
+    assert.equal(future.paths.sessionLogDbPath, null);
     const restored = await restoreWholeSystemBackup({
       ...options,
       currentRetentionEvidence: {
@@ -1343,6 +1349,30 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     assert.equal(resumed.skippedMergedTasks, 1);
   });
 
+  test('[os-boundary] clean Git probes cannot clear recovery without archived worktree and repository heads', async () => {
+    const dir = makeTmp('restore-missing-disk-head-');
+    const backupKey = randomBytes(32);
+    const assets = {
+      work: { assetId: 'work', kind: 'worktree', machineId: 'worker-a', path: '/workspace/app' },
+      repo: { assetId: 'repo', kind: 'repo', machineId: 'worker-a', path: '/workspace/source' },
+    };
+    const { envelope } = await createWholeSystemBackup({ backupKey, tier1: { snapshot: { schemaVersion: 1, assets } } });
+    const { paths } = await restoreWholeSystemBackup({ archiveBuffer: envelope, backupKey, targetDir: join(dir, 'restored') });
+    const options = { recoveryStatePath: paths.recoveryStatePath };
+    const reconciled = await reconcileRestoredGateway({
+      ...options,
+      verifyPriorGatewayFenced: async () => ({ stoppedOrFenced: true, grantsRevoked: true }),
+      probeHostDisk: async () => Object.values(assets).map(asset => ({ ...asset, headSha: 'aaa111', dirty: false })),
+    });
+    assert.deepEqual(reconciled.unresolvedDeltas.map(delta => delta.kind), [
+      'disk-head-baseline-missing', 'disk-head-baseline-missing',
+    ]);
+    await assert.rejects(resumeRestoredAutonomy(options), /unresolved post-backup delta/iu);
+    assert.equal((await resumeRestoredAutonomy({
+      ...options, operatorOverrides: reconciled.unresolvedDeltas.map(delta => delta.deltaId),
+    })).resumed, true);
+  });
+
   test('[os-boundary] rejects a different recovery epoch at the same incarnation and write-blocks restored newer records', async () => {
     const dir = makeTmp('restore-epoch-');
     const backupKey = randomBytes(32);
@@ -1481,8 +1511,18 @@ assert deploy({})["event"] == "deployed"
 binding = os.path.join(root, ".aperture", "gantry", "namespaces", "default", "roles", "gateway", "restored-state.json")
 os.unlink(binding)
 commands.clear()
+syncs = []
+original_open, original_fsync, original_close = os.open, os.fsync, os.close
+role_dir = os.path.dirname(binding)
+os.open = lambda path, *args: -1 if os.path.normpath(path) == os.path.normpath(role_dir) else original_open(path, *args)
+def sync(fd):
+    if fd != -1: return original_fsync(fd)
+    with open(binding, encoding="utf-8") as f: syncs.append(json.load(f)["epoch"])
+os.fsync = sync
+os.close = lambda fd: None if fd == -1 else original_close(fd)
 assert deploy({})["event"] == "unchanged"
 assert commands == ["inspect"], commands
+assert syncs == ["epoch-a"], syncs
 with open(binding, encoding="utf-8") as f: assert json.load(f)["stateDir"] == source
 commands.clear()
 assert deploy({"replace": True})["event"] == "redeployed"
@@ -1557,18 +1597,32 @@ assert "build" in commands and "stop" in commands, commands
     const counterBytes = '{"schemaVersion":1,"lastAuthorityIncarnation":7}';
     writeFileSync(authorityCounterPath, counterBytes);
     const backupKey = randomBytes(32);
-    const { envelope } = await createWholeSystemBackup({ backupKey, tier1: { snapshot: { schemaVersion: 1 } } });
+    const { envelope } = await createWholeSystemBackup({
+      backupKey, tier1: { snapshot: { schemaVersion: 1, tasks: {
+        queued: { taskId: 'queued', kind: 'task', status: 'queued' },
+      } } },
+    });
     const options = { archiveBuffer: envelope, backupKey, targetDir, authorityCounterPath };
     const fs = createRequire(import.meta.url)('node:fs');
     const originalWrite = fs.writeFileSync;
     const originalSync = fs.fsyncSync;
+    const originalOpen = fs.openSync;
+    const originalClose = fs.closeSync;
     let failWrite;
     let pending;
+    let counterSynced;
+    const open = t.mock.method(fs, 'openSync', (path, ...args) => path === dir ? -1 : originalOpen(path, ...args));
+    const close = t.mock.method(fs, 'closeSync', fd => { if (fd !== -1) originalClose(fd); });
     const write = t.mock.method(fs, 'writeFileSync', (file, contents, ...args) => {
       if (typeof file === 'number' && typeof contents === 'string' && contents.includes(failWrite?.marker)) pending = file;
       return originalWrite(file, contents, ...args);
     });
     const sync = t.mock.method(fs, 'fsyncSync', fd => {
+      if (fd === -1) {
+        counterSynced = JSON.parse(readFileSync(authorityCounterPath, 'utf8')).lastAuthorityIncarnation;
+        assert.equal(existsSync(join(targetDir, 'gateway-state.json')), false);
+        return;
+      }
       if (fd !== pending) return originalSync(fd);
       pending = undefined;
       throw Object.assign(new Error('Injected file sync failure'), { code: failWrite.code });
@@ -1586,7 +1640,8 @@ assert "build" in commands and "stop" in commands, commands
       assert.deepEqual(readdirSync(targetDir), []);
 
       failWrite = undefined;
-      const { paths } = await restoreWholeSystemBackup(options);
+      const { paths, recoveryState } = await restoreWholeSystemBackup(options);
+      assert.equal(counterSynced, recoveryState.freshAuthorityIncarnation);
       const rec = { recoveryStatePath: paths.recoveryStatePath };
       await reconcileRestoredGateway({
         ...rec, verifyPriorGatewayFenced: async () => ({ stoppedOrFenced: true, grantsRevoked: true }),
@@ -1597,9 +1652,23 @@ assert "build" in commands and "stop" in commands, commands
       await assert.rejects(resumeRestoredAutonomy(rec), { code: 'EIO' });
       assert.equal(readFileSync(paths.recoveryStatePath, 'utf8'), before);
       assert.deepEqual(readdirSync(targetDir).sort(), files);
+      const live = createGatewayStateStore({ statePath: paths.tier1Path, flushMode: 'manual' });
+      try {
+        const liveResume = { ...rec, applyLiveResume: ctx => live.applyRecoveryResume(ctx) };
+        const beforeTier1 = readFileSync(paths.tier1Path, 'utf8');
+        failWrite = { marker: '"recoveryAutonomyPaused": false', code: 'EIO' };
+        await assert.rejects(resumeRestoredAutonomy(liveResume), { code: 'EIO' });
+        assert.equal(readFileSync(paths.recoveryStatePath, 'utf8'), before);
+        assert.equal(readFileSync(paths.tier1Path, 'utf8'), beforeTier1);
+        assert.equal(live.getTask('queued').status, 'paused-for-recovery');
+        failWrite = undefined;
+        assert.equal((await resumeRestoredAutonomy(liveResume)).unpausedTasks, 1);
+      } finally { live.close(); }
     } finally {
       write.mock.restore();
       sync.mock.restore();
+      open.mock.restore();
+      close.mock.restore();
       syncBuiltinESMExports();
     }
   });

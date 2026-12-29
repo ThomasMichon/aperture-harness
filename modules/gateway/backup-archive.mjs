@@ -198,6 +198,7 @@ async function allocateDurableIncarnation({
         lastAuthorityIncarnation: next,
         updatedAt: new Date().toISOString(),
       }, null, 2));
+      syncDirectory(dirname(authorityCounterPath));
     }
     return next;
   };
@@ -2554,6 +2555,7 @@ async function restoreVerifiedWholeSystemBackup({
       inventory?.complete
       && Number.isFinite(verifiedAtMs)
       && verifiedAtMs >= (nowMs - 60_000)
+      && verifiedAtMs <= (nowMs + 60_000)
       && (!Number.isFinite(backupTsMs) || verifiedAtMs >= backupTsMs)
       && (!Number.isFinite(backupTsMs) || (nowMs - backupTsMs) <= 60_000 || verifiedAtMs > backupTsMs),
     );
@@ -3013,6 +3015,16 @@ export async function reconcileRestoredGateway({
           kind: 'disk-asset-missing',
           itemId: asset.assetId,
           detail: `Restored worktree/asset missing on ${asset.machineId}: ${asset.path}`,
+        });
+      } else if ((asset.kind === 'worktree' || asset.kind === 'repo' || asset.branch)
+        && (typeof asset.headSha !== 'string' || !asset.headSha.trim())) {
+        asset.status = 'ambiguous-on-disk';
+        nextDiskDeltas.push({
+          deltaId: `disk-head-baseline-missing:${k}`,
+          scope: 'disk',
+          kind: 'disk-head-baseline-missing',
+          itemId: asset.assetId,
+          detail: `No archived head SHA for ${asset.machineId}: ${asset.path}`,
         });
       } else if (asset.headSha && !live.headSha) {
         asset.status = 'ambiguous-on-disk';
