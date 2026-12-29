@@ -522,6 +522,29 @@ export function sealTelemetryArchive({
   }
 }
 
+const SAFE_GAP_REASON_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/u;
+const SAFE_GAP_SEGMENT_RE = /^seg-\d{4}-\d{2}-\d{2}(?:-[rf])?-\d+\.ndjson$/u;
+const SAFE_GAP_CODE_RE = /^[A-Z0-9_]{1,32}$/u;
+
+function sanitizeManifestGap(rawGap, archiveRef, writerId) {
+  if (!rawGap || typeof rawGap !== 'object' || Array.isArray(rawGap)) {
+    return { archive: archiveRef, writerId, reason: 'invalid-manifest-gap' };
+  }
+  const out = {
+    archive: archiveRef,
+    writerId,
+    reason: typeof rawGap.reason === 'string' && SAFE_GAP_REASON_RE.test(rawGap.reason)
+      ? rawGap.reason
+      : 'invalid-manifest-gap',
+  };
+  if (typeof rawGap.segment === 'string' && SAFE_GAP_SEGMENT_RE.test(rawGap.segment)) out.segment = rawGap.segment;
+  if (Number.isInteger(rawGap.line) && rawGap.line > 0) out.line = rawGap.line;
+  if (Number.isInteger(rawGap.count) && rawGap.count > 0) out.count = rawGap.count;
+  if (typeof rawGap.code === 'string' && SAFE_GAP_CODE_RE.test(rawGap.code)) out.code = rawGap.code;
+  if (Number.isInteger(rawGap.schemaVersion) && rawGap.schemaVersion > 0) out.schemaVersion = rawGap.schemaVersion;
+  return out;
+}
+
 /**
  * Read-only on-demand query across verified portable ZIP archives under `<syncRoot>/telemetry/`.
  * Verifies ZIP CRC-32, manifest shape/schemaVersion, SHA-256 integrity, and decompression bounds.
@@ -654,11 +677,12 @@ export function queryArchiveTelemetry(rawFilter = {}, {
 
         verifiedCount++;
 
-        // Surface manifest-recorded seal-time gaps and aggregate per-writer cumulative loss counters without double-counting.
+        // Surface allowlisted, typed manifest seal-time gaps (never copying arbitrary untrusted fields)
+        // and aggregate per-writer cumulative loss counters without double-counting.
         if (Array.isArray(manifest.gaps)) {
           for (const g of manifest.gaps) {
-            if (g && typeof g === 'object' && gaps.length < MAX_GAPS) {
-              gaps.push({ archive: archiveRef, writerId: wId, ...g });
+            if (gaps.length < MAX_GAPS) {
+              gaps.push(sanitizeManifestGap(g, archiveRef, wId));
             }
           }
         }

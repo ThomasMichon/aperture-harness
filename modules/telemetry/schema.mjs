@@ -56,7 +56,7 @@ const UNSAFE_VALUE_PATTERNS = [
   { id: 'private-key', re: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/u },
   { id: 'url-userinfo', re: /[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/\s@]+@/u },
   { id: 'windows-user-path', re: /[A-Za-z]:[\\/]Users[\\/][^\s"'`]+/iu },
-  { id: 'posix-user-path', re: /(?:^|[\s"'`=:(\/])\/(?:Users|home)\/[A-Za-z0-9._-]+(?:\/|\b)/u },
+  { id: 'posix-user-path', re: /(?:^|[\s"'`=:(\/])(?:\/(?:Users|home)\/[A-Za-z0-9._-]+(?:\/|\b)|\/root(?:\/|\b)|~\/)/u },
 ];
 
 const URL_PARAM_ASSIGN_RE = /[?&#]([^=&#\s]+)=[^&#\s]+/gu;

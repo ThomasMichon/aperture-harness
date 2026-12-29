@@ -669,5 +669,39 @@ describe('Phase 6.1 local-first telemetry & portable sync-root ZIP archives', ()
     }
     heap.sort((a, b) => a.ts.localeCompare(b.ts));
     assert.deepEqual(heap.map(r => r.id), [195, 196, 197, 198, 199]);
+
+    // 5. Home-relative ~/ and /root paths are rejected; untrusted manifest gap fields are stripped.
+    assert.throws(() => admitTelemetryRecord({
+      kind: 'event', component: 'gantry', eventType: 'err', attrs: { reason: 'failed at ~/secret.key' },
+    }), /unsafe/iu);
+    assert.throws(() => admitTelemetryRecord({
+      kind: 'event', component: 'gantry', eventType: 'err', attrs: { reason: 'failed at /root/.ssh/id' },
+    }), /unsafe/iu);
+
+    const dirtySync = makeTmp('tel-reg-gap-allowlist-');
+    const dirtyStream = writerStreamDir(dirtySync, 'box-x', 'w-real');
+    mkdirSync(dirtyStream, { recursive: true });
+    const emptySha = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
+    const dirtyManifest = {
+      schemaVersion: 1,
+      recordsSha256: emptySha,
+      gaps: [{
+        reason: 'invalid-json',
+        writerId: 'spoofed-writer',
+        archive: 'spoofed.zip',
+        leakedSecret: 'Bearer leaked_token_12345',
+        line: 4,
+      }],
+    };
+    const dirtyZip = createZipBuffer([
+      { name: 'manifest.json', data: JSON.stringify(dirtyManifest) },
+      { name: 'records.ndjson', data: '' },
+    ]);
+    writeFileSync(join(dirtyStream, '20261228T235959Z-000001-dirty.zip'), dirtyZip);
+    const qDirty = queryArchiveTelemetry({}, { syncRoot: dirtySync });
+    assert.equal(qDirty.gaps.length, 1);
+    assert.equal(qDirty.gaps[0].writerId, 'w-real');
+    assert.equal(qDirty.gaps[0].leakedSecret, undefined);
+    assert.equal(qDirty.gaps[0].line, 4);
   });
 });
