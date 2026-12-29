@@ -294,7 +294,7 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
       resolveBackupKey,
       nowMs: restoreClockMs,
     });
-    const corruptBlobPath = join(corruptTarget, 'artifacts', 'blobs', nonReg.sha256.slice(0, 2), nonReg.sha256);
+    const corruptBlobPath = join(corruptTarget, 'artifacts', 'blobs', nonReg.sha256.slice(0, 2), nonReg.sha256.slice(2, 4), nonReg.sha256);
     writeFileSync(corruptBlobPath, Buffer.from('CORRUPTED-ON-DISK-BYTES'));
     const overwritten = await restoreWholeSystemBackup({
       archivePath: archiveOut,

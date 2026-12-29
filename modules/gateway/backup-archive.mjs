@@ -705,7 +705,7 @@ export async function createWholeSystemBackup({
         } else {
           // If a live reference was removed concurrently while our backup pin still protects the physical blob,
           // read the pinned CAS object directly from disk and verify its SHA-256 checksum!
-          const directBlobPath = join(resolve(artifactStoreDir), 'blobs', hash.slice(0, 2), hash);
+          const directBlobPath = join(resolve(artifactStoreDir), 'blobs', hash.slice(0, 2), hash.slice(2, 4), hash);
           if (existsSync(directBlobPath)) {
             blobBytes = readFileSync(directBlobPath);
           }
@@ -1130,7 +1130,7 @@ async function applySafeStartToSqliteTier1(sqlitePath, {
         } else if (r.collection === 'venues' && payload.lease) {
           payload.lease = null;
           changed = true;
-        } else if (r.collection === 'claims' && payload.status !== 'released') {
+        } else if (r.collection === 'claims' && payload.status !== 'released' && payload.status !== 'transferred') {
           // Revoke writer authority while preserving `requires-settlement` so dirty claims still gate sessions.close!
           payload.status = 'requires-settlement';
           payload.writerAuthorityRevoked = true;
@@ -1254,11 +1254,19 @@ export async function restoreWholeSystemBackup({
   if (existsSync(targetStateLock)) {
     throw new Error(`Refusing restore into "${absTarget}": active Gateway Hub holds writer lock "${targetStateLock}"`);
   }
-  // With allowOverwrite, refuse partial-tier archives over a target containing existing managed tiers
-  // that this archive will NOT replace (preventing mixed-authority state)!
+  // With allowOverwrite, refuse partial-tier archives OR backend-mismatched Tier 1 restores over
+  // existing managed tiers (preventing mixed-authority / unreplaced-backend state)!
   if (allowOverwrite) {
+    const hasJsonT1 = existsSync(join(absTarget, 'gateway-state.json'));
+    const hasSqliteT1 = existsSync(join(absTarget, 'gateway-state.sqlite'));
+    if (manifest.tier1?.backendKind === 'json' && hasSqliteT1) {
+      throw new Error(`Refusing overwrite restore into "${absTarget}": target contains gateway-state.sqlite but archive Tier 1 backend is "json"`);
+    }
+    if (manifest.tier1?.backendKind === 'sqlite' && hasJsonT1) {
+      throw new Error(`Refusing overwrite restore into "${absTarget}": target contains gateway-state.json but archive Tier 1 backend is "sqlite"`);
+    }
     const existingManaged = [
-      { present: existsSync(join(absTarget, 'gateway-state.json')) || existsSync(join(absTarget, 'gateway-state.sqlite')), included: Boolean(manifest.tier1), label: 'Tier 1 state' },
+      { present: hasJsonT1 || hasSqliteT1, included: Boolean(manifest.tier1), label: 'Tier 1 state' },
       { present: existsSync(join(absTarget, 'artifacts')), included: Boolean(manifest.tier2?.included), label: 'Tier 2 artifacts' },
       { present: existsSync(join(absTarget, 'working-wiki.git')), included: Boolean(manifest.tier3?.included), label: 'Tier 3 Working Wiki' },
       { present: existsSync(join(absTarget, 'session-logging.sqlite')), included: Boolean(manifest.sessionLogging?.included), label: 'Session Logging catalog' },
@@ -1352,10 +1360,10 @@ export async function restoreWholeSystemBackup({
       for (const v of iterateCollection(stateObj.venues)) {
         if (v.lease) v.lease = null;
       }
-      // Revoke writer authority on restored claims while keeping `requires-settlement` so sessions.close
-      // and Observatory still enforce settlement on dirty/ahead claims!
+      // Revoke writer authority on restored non-terminal claims while keeping `requires-settlement` so
+      // sessions.close and Observatory enforce settlement (preserving terminal `released` and `transferred`!).
       for (const cl of iterateCollection(stateObj.claims)) {
-        if (cl.status !== 'released') {
+        if (cl.status !== 'released' && cl.status !== 'transferred') {
           cl.status = 'requires-settlement';
           cl.writerAuthorityRevoked = true;
           cl.revokedReason = 'restored-fresh-incarnation';
@@ -2026,6 +2034,17 @@ export async function resumeRestoredAutonomy({
         throw new Error(`Refusing offline JSON resume while active Gateway Hub holds "${lockPath}"; supply applyLiveResume to mutate through the live state store`);
       }
       const stateObj = JSON.parse(readFileSync(state.tier1Path, 'utf8').replace(/^\uFEFF/u, ''));
+      // Verify that this recovery document matches the exact Tier 1 generation/epoch/identity on disk
+      // so a stale recovery file from a prior restore can NEVER unpause a newer generation!
+      if (state.recoveryEpochId && stateObj.recoveryEpochId && state.recoveryEpochId !== stateObj.recoveryEpochId) {
+        throw new Error(`Cannot resume restored autonomy: Tier 1 recoveryEpochId mismatch (${state.recoveryEpochId} != ${stateObj.recoveryEpochId})`);
+      }
+      if (state.authorityIdentity && stateObj.authorityIdentity && state.authorityIdentity !== stateObj.authorityIdentity) {
+        throw new Error(`Cannot resume restored autonomy: Tier 1 authorityIdentity mismatch (${state.authorityIdentity} != ${stateObj.authorityIdentity})`);
+      }
+      if (Number.isInteger(state.freshAuthorityIncarnation) && Number.isInteger(stateObj.authorityIncarnation) && state.freshAuthorityIncarnation !== stateObj.authorityIncarnation) {
+        throw new Error(`Cannot resume restored autonomy: Tier 1 authorityIncarnation mismatch (${state.freshAuthorityIncarnation} != ${stateObj.authorityIncarnation})`);
+      }
       const resumeIso = new Date(nowMs).toISOString();
       for (const rt of iterateCollection(stateObj.routines)) {
         if (rt.pausedForRecovery) {
