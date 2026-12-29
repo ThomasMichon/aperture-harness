@@ -1016,7 +1016,7 @@ export async function startProductionAhpHost({
     for (const s of candidates) {
       if (sessionCache.has(s.sessionId)) continue;
       try {
-        const rec = await resumeManagedSession(s.sessionId, { publish: true, checkCentralOwnership: true });
+        const rec = await resumeManagedSession(s.sessionId, { publish: true, checkCentralOwnership: false });
         restored += 1;
         log({ event: 'host-session-rehydrated', hostId, sessionId: s.sessionId, sessionUri: rec.sessionUri });
       } catch (err) {
@@ -1242,12 +1242,23 @@ export async function startProductionAhpHost({
         if (hostDraining) {
           return { ok: false, code: 'host-draining', message: `AHP Host "${hostId}" is briefly paused for upgrade; retry shortly` };
         }
-        await ensureHostReady();
-        const idemKey = typeof req.idempotencyKey === 'string' && req.idempotencyKey.trim() ? req.idempotencyKey.trim() : null;
-        if (idemKey && idempotencyMap.has(idemKey)) {
-          const existingId = idempotencyMap.get(idemKey);
-          const rec = sessionCache.get(existingId);
-          if (rec) {
+        const runCreate = async () => {
+          await ensureHostReady();
+          const idemKey = typeof req.idempotencyKey === 'string' && req.idempotencyKey.trim() ? req.idempotencyKey.trim() : null;
+          if (idemKey && idempotencyMap.has(idemKey)) {
+            const existingId = idempotencyMap.get(idemKey);
+            const rec = sessionCache.get(existingId);
+            if (rec) {
+              if (!rec.published) {
+                const pub = await host.publishSession(rec.sessionId);
+                rec.sessionUri = pub?.resource || pub?.sessionUri || rec.sessionUri;
+                rec.published = true;
+              }
+              return { ok: true, sessionId: rec.sessionId, sessionUri: rec.sessionUri, deduplicated: true };
+            }
+          }
+          if (req.sessionId && sessionCache.has(req.sessionId)) {
+            const rec = sessionCache.get(req.sessionId);
             if (!rec.published) {
               const pub = await host.publishSession(rec.sessionId);
               rec.sessionUri = pub?.resource || pub?.sessionUri || rec.sessionUri;
@@ -1255,27 +1266,20 @@ export async function startProductionAhpHost({
             }
             return { ok: true, sessionId: rec.sessionId, sessionUri: rec.sessionUri, deduplicated: true };
           }
-        }
-        if (req.sessionId && sessionCache.has(req.sessionId)) {
-          const rec = sessionCache.get(req.sessionId);
-          if (!rec.published) {
-            const pub = await host.publishSession(rec.sessionId);
-            rec.sessionUri = pub?.resource || pub?.sessionUri || rec.sessionUri;
-            rec.published = true;
-          }
-          return { ok: true, sessionId: rec.sessionId, sessionUri: rec.sessionUri, deduplicated: true };
-        }
-        const sess = await createManagedSession({
-          sessionId: typeof req.sessionId === 'string' && req.sessionId.trim() ? req.sessionId.trim() : null,
-          title: typeof req.title === 'string' && req.title.trim() ? req.title.trim() : 'Aperture Session',
-          modelOverride: typeof req.model === 'string' && req.model.trim() ? req.model.trim() : null,
-        });
-        const pub = await host.publishSession(sess.sessionId);
-        const sessionUri = pub?.resource || pub?.sessionUri || `ahp-session:/${sess.sessionId}`;
-        sessionCache.set(sess.sessionId, { sessionId: sess.sessionId, sessionUri, session: sess, published: true });
-        if (idemKey) idempotencyMap.set(idemKey, sess.sessionId);
-        log({ event: 'host-session-created', hostId, sessionId: sess.sessionId, sessionUri });
-        return { ok: true, sessionId: sess.sessionId, sessionUri };
+          const sess = await createManagedSession({
+            sessionId: typeof req.sessionId === 'string' && req.sessionId.trim() ? req.sessionId.trim() : null,
+            title: typeof req.title === 'string' && req.title.trim() ? req.title.trim() : 'Aperture Session',
+            modelOverride: typeof req.model === 'string' && req.model.trim() ? req.model.trim() : null,
+          });
+          const pub = await host.publishSession(sess.sessionId);
+          const sessionUri = pub?.resource || pub?.sessionUri || `ahp-session:/${sess.sessionId}`;
+          sessionCache.set(sess.sessionId, { sessionId: sess.sessionId, sessionUri, session: sess, published: true });
+          if (idemKey) idempotencyMap.set(idemKey, sess.sessionId);
+          log({ event: 'host-session-created', hostId, sessionId: sess.sessionId, sessionUri });
+          return { ok: true, sessionId: sess.sessionId, sessionUri };
+        };
+        const explicitSid = typeof req.sessionId === 'string' && req.sessionId.trim() ? req.sessionId.trim() : null;
+        return explicitSid ? await withSessionOpLock(explicitSid, runCreate) : await runCreate();
       }
       if (req.op === 'session.suspend') {
         const sid = typeof req.sessionId === 'string' ? req.sessionId.trim() : '';

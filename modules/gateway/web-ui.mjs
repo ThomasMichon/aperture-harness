@@ -1184,8 +1184,9 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
         const branch = document.getElementById('inp-wt-branch').value.trim();
         const prefix = document.getElementById('inp-wt-prefix').value.trim();
         const title = document.getElementById('inp-wt-title').value.trim() || (sourceId + ' worktree');
+        const onlineMachineIds = new Set((activeSnap?.machines || []).filter(m => m.status === 'online').map(m => m.machineId));
         if (hostId === '__auto__' || !hostId) {
-          const onlineHosts = (activeSnap?.hosts || []).filter(h => h.status === 'online');
+          const onlineHosts = (activeSnap?.hosts || []).filter(h => h.status === 'online' && (onlineMachineIds.size === 0 || onlineMachineIds.has(h.machineId)));
           const activeByHost = new Map();
           for (const s of (activeSnap?.sessions || [])) {
             if (s.status === 'active' || s.status === 'idle' || s.status === 'starting') {
@@ -1341,7 +1342,8 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
         const snap = await rpc('observatory.snapshot', {});
         activeSnap = snap;
         const c = snap.summary?.counts || {};
-        const onlineHosts = (snap.hosts || []).filter(h => h.status === 'online');
+        const liveMachineIds = new Set((snap.machines || []).filter(m => m.status === 'online').map(m => m.machineId));
+        const onlineHosts = (snap.hosts || []).filter(h => h.status === 'online' && (liveMachineIds.size === 0 || liveMachineIds.has(h.machineId)));
         const hdrHealth = document.getElementById('hdr-health');
         if (onlineHosts.length > 0 && (snap.venueSources || []).length > 0) {
           hdrHealth.textContent = onlineHosts.length + ' Host ready · ' + snap.venueSources.length + ' repos available';

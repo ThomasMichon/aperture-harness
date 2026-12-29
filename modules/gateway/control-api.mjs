@@ -1288,13 +1288,27 @@ export function createControlPlane({
             };
           };
 
+          const explicitSessionId = typeof params.sessionId === 'string' && params.sessionId.trim() ? params.sessionId.trim() : null;
+          const runGuardedInstantiation = () => (explicitSessionId
+            ? withSessionLifecycleLock(explicitSessionId, async () => {
+              const lockedExisting = store.getSession(explicitSessionId);
+              if (lockedExisting?.metadata?.pendingMigrationTargetHostId) {
+                throw new StateStoreError(
+                  'conflict',
+                  `Session "${lockedExisting.sessionId}" has an in-flight migration to "${lockedExisting.metadata.pendingMigrationTargetHostId}" and cannot be re-instantiated`,
+                );
+              }
+              return runInstantiation();
+            })
+            : runInstantiation());
+
           if (flightKey) {
-            const p = runInstantiation();
+            const p = runGuardedInstantiation();
             inFlightInstantiations.set(flightKey, p);
             try { result = await p; }
             finally { inFlightInstantiations.delete(flightKey); }
           } else {
-            result = await runInstantiation();
+            result = await runGuardedInstantiation();
           }
           break;
         }
@@ -1882,10 +1896,11 @@ export function createControlPlane({
                 request: { op: 'session.close', sessionId: sid },
                 timeoutMs: 4000,
               }).catch(err => ({ ok: false, message: err?.message || String(err) }));
-              if (targetId === pendingCloseTarget && closeAck.ok !== true && !force) {
+              if ((targetId === pendingCloseTarget && closeAck.ok !== true && !force)
+                || (closeAck.code === 'close-failed' && !force)) {
                 throw new StateStoreError(
-                  'host-unreachable',
-                  `Pending migration target Host "${hostRec.hostId}" did not confirm close of session "${sid}": ${closeAck.message || 'no reply'}`,
+                  closeAck.code === 'close-failed' ? 'host-close-failed' : 'host-unreachable',
+                  `AHP Host "${hostRec.hostId}" did not confirm close of session "${sid}": ${closeAck.message || 'no reply'}`,
                 );
               }
             }
