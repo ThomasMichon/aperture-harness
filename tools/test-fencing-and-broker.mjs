@@ -425,6 +425,38 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
     }
   });
 
+  test('broker rejects synthetic credentials in operation text before recording or sending the write', async () => {
+    const broker = openWriteBroker();
+    const { grantId } = broker.issueGrant({ actor: 'worker-a', repo: 'example/repo', allowedOperations: ['pr.comment'] });
+    let executions = 0;
+    const submit = payload => broker.submitExternalWrite({
+      grantId, actor: 'worker-a', idempotencyKey: 'credential-text', target: { repo: 'example/repo' },
+      operation: 'pr.comment', payload,
+      executeFn: async () => { executions += 1; return { ok: true }; },
+    });
+    try {
+      for (const prefix of ['ghp', 'gho', 'ghu', 'ghs', 'ghr', 'github_pat']) {
+        const example = `${prefix}_${'A1'.repeat(18)}`;
+        await assert.rejects(submit({ number: 7, body: `See \`${example}\`.` }), /must not contain authentication material/u);
+      }
+      for (const payload of [
+        { message: [`Attached:\n${['-----BEGIN', 'OPENSSH', 'PRIVATE', 'KEY-----'].join(' ')}\nexample`] },
+        { options: { title: `Request failed: Bearer ${'a7B_'.repeat(6)}` } },
+        { body: 'Request failed: Authorization: Bearer short-example' },
+      ]) {
+        await assert.rejects(submit(payload), /must not contain authentication material/u);
+      }
+      assert.equal(executions, 0);
+      assert.deepEqual(broker.listIntents(), []);
+
+      const text = 'Bearer authentication is enabled. Prefixes ghp_, github_pat_, and ID ghp_short are examples. See build 81f52e6ab26f.';
+      const accepted = await submit({ number: 7, body: text });
+      assert.equal(accepted.intent.status, 'committed');
+      assert.equal(accepted.intent.payload.body, text);
+      assert.equal(executions, 1);
+    } finally { broker.close(); }
+  });
+
   test('broker replays reordered object payloads across reopen but not reordered arrays', async () => {
     const path = join(makeTmp('broker-reordered-replay-'), 'broker.sqlite');
     let broker = openWriteBroker(path);

@@ -22,8 +22,19 @@ const REVISION_REQUIRED_OPS = new Set(['git.push', 'pr.merge', 'pr.update']);
 const runningIntentIds = new Set();
 const EMBEDDED_HTTP_CREDENTIAL = /https?:\/\/[^/\s@]+@/iu;
 const WRITE_CREDENTIAL_FIELD = /^(?:auth(?:entication|orization)?|proxyauthorization|headers?|cookies?|credentials?|password|passwd|(?:client)?secret|apikey|privatekey|pat)$/iu;
-const WRITE_CREDENTIAL_LITERAL = /\b(?:proxy-)?authorization\s*:\s*(?:basic|bearer)\s+\S|-----BEGIN [A-Z ]*PRIVATE KEY-----/iu;
+const WRITE_CREDENTIAL_LITERAL = /\b(?:proxy-)?authorization\s*:\s*(?:basic|bearer)\s+\S|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/iu;
+const FORGE_TOKEN_LITERAL = /\b(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{16,})\b/u;
 const WRITE_CREDENTIAL_URL_PARAM = /^(?:token|accesstoken|refreshtoken|apikey|key|password|passwd|pwd|secret|sig|signature|auth|authorization|pat|clientsecret|xamz(?:signature|credential|securitytoken)|xgoog(?:signature|credential))$/iu;
+
+function hasCredentialLiteral(text) {
+  if (WRITE_CREDENTIAL_LITERAL.test(text) || FORGE_TOKEN_LITERAL.test(text)) return true;
+  // Standalone “Bearer” can be prose. An unlabeled value must look like a token.
+  for (const [, candidate] of text.matchAll(/\bbearer[ \t]+([A-Za-z0-9._~+/-]+={0,2})/giu)) {
+    const token = candidate.replace(/\.+$/u, '');
+    if (token.length >= 32 || (token.length >= 16 && /[0-9._~+/=]/u.test(token))) return true;
+  }
+  return false;
+}
 
 function hasCredentialUrl(text) {
   if (EMBEDDED_HTTP_CREDENTIAL.test(text)) return true;
@@ -69,7 +80,7 @@ function serializeWritePayload(payload) {
   }
   const json = JSON.stringify(payload, (key, value) => {
     if (isCredentialName(key, WRITE_CREDENTIAL_FIELD)
-      || (typeof value === 'string' && (WRITE_CREDENTIAL_LITERAL.test(value) || hasCredentialUrl(value)))) {
+      || (typeof value === 'string' && (hasCredentialLiteral(value) || hasCredentialUrl(value)))) {
       throw new Error('Broker payload must not contain authentication material');
     }
     return value;
