@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { generateApertureCodename, isApertureCodename } from './codenames.mjs';
 import { evaluateRoutineEvidence, MAX_ROUTINE_EXIT_CRITERIA, queryEmptyInbox } from './routines-and-inbox.mjs';
 import { openPipeStream } from './ssh-bridge.mjs';
@@ -63,7 +64,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
     op: 'observatory.snapshot',
     mcpName: 'aperture_observatory_snapshot',
     mutating: false,
-    description: 'Return the complete fleet observatory snapshot: machines, live roles/providers, AHP hosts, venue sources, venues, repos, worktrees, sessions, attachments, and summary counts.',
+    description: 'Return the fleet observatory snapshot, including live providers, sessions, Thread workers, attachments, resource claims, and summary counts.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1769,7 +1770,12 @@ export function createControlPlane({
     const claims = filter.machineId
       ? allClaims.filter(c => c.machineId === filter.machineId || sessionIdSet.has(c.sessionId))
       : allClaims;
-    const threads = typeof store.listThreads === 'function' ? store.listThreads({}) : [];
+    const custodyThreads = typeof store.listThreads === 'function' ? store.listThreads({}) : [];
+    const forum = custodyThreads.some(thread => thread.metadata?.forumCustodyProjection === true) ? getForumStore?.() : null;
+    const threads = custodyThreads.map(thread => {
+      const live = thread.metadata?.forumCustodyProjection === true ? forum?.getThread(thread.threadId) : null;
+      return live ? { ...thread, activeSessionId: live.activeSessionId, executionRevision: live.executionRevision } : thread;
+    });
 
     return {
       protocol: GATEWAY_CONTROL_PROTOCOL,
@@ -5319,28 +5325,39 @@ export function createControlPlane({
           result = store.listClaims(params);
           break;
         case 'claims.upsert': {
-          result = await withClaimSessionLocks(
+          const upsert = (existing, owner, sessionId = params.sessionId) => {
+            assertClaimAuthorized(store, existing, actor, admin);
+            if (params.threadId) {
+              const thr = typeof params.threadId === 'string' ? store.getThread(params.threadId) : null;
+              if (!thr) throw new StateStoreError('not-found', `Thread not found: ${params.threadId}`);
+              assertOwnedOrAdmin(thr, actor, admin, `thread "${params.threadId}"`);
+            }
+            if (sessionId) {
+              const sess = typeof sessionId === 'string' ? store.getSession(sessionId) : null;
+              if (!sess) throw new StateStoreError('not-found', `Session not found: ${sessionId}`);
+              assertMachineAuthorized(sess.machineId, actor, admin);
+              assertOwnedOrAdmin(sess, actor, admin, `session "${sessionId}"`);
+            }
+            if (!params.threadId && !params.sessionId) {
+              throw new StateStoreError('invalid-input', 'claims.upsert requires threadId or sessionId');
+            }
+            assertMachineAuthorized(params.machineId, actor, admin);
+            return store.upsertClaim({ ...params, owner });
+          };
+          const existing = store.findClaimForUpsert(params);
+          const reportedStatus = ['dirty', 'ahead'].includes(params.dirtyState) ? 'requires-settlement' : 'active';
+          // A draining provider may wait for this report before acknowledging close.
+          const drainingReport = existing?.sessionId && isOpenClaim(existing)
+            && store.getSession(existing.sessionId)?.status === 'draining'
+            && Object.hasOwn(params, 'dirtyState') && params.resourceId === existing.resourceId
+            && (params.resourceKind ?? 'worktree') === existing.resourceKind
+            && (params.status === undefined || params.status === reportedStatus)
+            && (params.metadata === undefined || isDeepStrictEqual(params.metadata, existing.metadata))
+            && ['sessionId', 'threadId', 'ownerKind', 'owner', 'machineId', 'repo', 'branch', 'path', 'venueId']
+              .every(key => params[key] === undefined || params[key] === existing[key]);
+          result = drainingReport ? upsert(existing, existing.owner, existing.sessionId) : await withClaimSessionLocks(
             () => [params.sessionId, store.findClaimForUpsert(params)?.sessionId],
-            () => {
-              const existing = store.findClaimForUpsert(params);
-              assertClaimAuthorized(store, existing, actor, admin);
-              if (params.threadId) {
-                const thr = typeof params.threadId === 'string' ? store.getThread(params.threadId) : null;
-                if (!thr) throw new StateStoreError('not-found', `Thread not found: ${params.threadId}`);
-                assertOwnedOrAdmin(thr, actor, admin, `thread "${params.threadId}"`);
-              }
-              if (params.sessionId) {
-                const sess = typeof params.sessionId === 'string' ? store.getSession(params.sessionId) : null;
-                if (!sess) throw new StateStoreError('not-found', `Session not found: ${params.sessionId}`);
-                assertMachineAuthorized(sess.machineId, actor, admin);
-                assertOwnedOrAdmin(sess, actor, admin, `session "${params.sessionId}"`);
-              }
-              if (!params.threadId && !params.sessionId) {
-                throw new StateStoreError('invalid-input', 'claims.upsert requires threadId or sessionId');
-              }
-              assertMachineAuthorized(params.machineId, actor, admin);
-              return store.upsertClaim({ ...params, owner: admin && params.owner ? params.owner : actor.principal });
-            },
+            () => upsert(store.findClaimForUpsert(params), admin && params.owner ? params.owner : actor.principal),
           );
           emitChange('claim.upserted', { claimId: result.claimId, threadId: result.threadId, sessionId: result.sessionId, status: result.status });
           break;

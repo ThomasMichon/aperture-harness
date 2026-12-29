@@ -342,6 +342,31 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
     assert.ok(pool.stats().usedBytes <= 2048);
   });
 
+  test('[os-boundary] cache byte, entry, and interrupted write accounting stay within each scope', () => {
+    const cacheRoot = join(makeTmp('p84-cache-scopes-'), 'cache');
+    let tick = 0;
+    const pool = createExternalCachePool({ cacheRoot, maxBytes: 1024, maxEntries: 2, nowMs: () => ++tick });
+    const scope = { trustScope: 'team-a', platform: 'linux', toolchain: 'node22' };
+    const others = [{ trustScope: 'team-b' }, { platform: 'win32' }, { toolchain: 'node24' }].map(
+      alternate => ({ ...scope, ...alternate, inputManifestHash: 'other', payload: Buffer.alloc(900, 7) }),
+    );
+    for (const alternate of others) assert.deepEqual(pool.put(alternate).evicted, []);
+    // An interrupted write in another scope does not consume this scope's admission budget.
+    const otherEntry = pool.get(others[0]);
+    writeFileSync(join(dirname(otherEntry.path), 'artifact.bin.01234567-89ab-4def-8123-456789abcdef.tmp'), Buffer.alloc(512));
+    const put = (inputManifestHash, size) => pool.put({ ...scope, inputManifestHash, payload: Buffer.alloc(size) });
+    const oldest = put('oldest', 600);
+    assert.deepEqual(put('recent', 300).evicted, []);
+    const large = put('large', 400);
+    assert.deepEqual(large.evicted, [oldest.key]);
+    const recent = pool.get({ ...scope, inputManifestHash: 'recent' });
+    assert.deepEqual(put('empty', 0).evicted, [large.key]);
+    assert.equal(pool.get({ ...scope, inputManifestHash: 'recent' }).key, recent.key);
+    for (const alternate of others) assert.deepEqual(pool.get(alternate).data, alternate.payload);
+    assert.equal(pool.stats().entryCount, 5);
+    assert.equal(pool.stats().usedBytes, 3_512);
+  });
+
   test('[os-boundary] cache frees quota before an atomic artifact write even if that write fails', () => {
     const cacheRoot = join(makeTmp('p84-cache-quota-'), 'cache');
     const pool = createExternalCachePool({ cacheRoot, maxBytes: 1024 });
@@ -1332,6 +1357,48 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
       }
     } finally {
       store.close();
+    }
+  });
+
+  test('a draining Host can report existing dirtiness before acknowledging close', async t => {
+    const store = createGatewayStateStore();
+    t.after(() => store.close());
+    const actor = { principal: 'operator', machineId: 'machine' };
+    const outsider = { ...actor, principal: 'different-owner' };
+    const sessionId = 'worker';
+    store.upsertHost({ hostId: 'host', machineId: 'machine' });
+    store.upsertSession({ sessionId, machineId: 'machine', provider: 'ahp', owner: actor.principal, metadata: { hostId: 'host' } });
+    const { claimId } = store.upsertClaim({ sessionId, owner: actor.principal, resourceKind: 'external',
+      resourceId: 'output', dirtyState: 'clean', metadata: { preserved: true } });
+    const entered = Promise.withResolvers();
+    const acknowledge = Promise.withResolvers();
+    const plane = createControlPlane({ stateStore: store, openHubStream: mockProvider(async req => {
+      assert.equal(req.op, 'session.close');
+      entered.resolve();
+      await acknowledge.promise;
+      return { ok: true, closed: true, sessionId };
+    }) });
+    const close = plane.dispatch({ op: 'sessions.close', params: { sessionId } }, actor);
+    const report = (author, extra = {}) => plane.dispatch({ op: 'claims.upsert', params: {
+      sessionId, claimId, resourceKind: 'external', resourceId: 'output', dirtyState: 'dirty', metadata: { preserved: true }, ...extra,
+    } }, author);
+    try {
+      await Promise.race([entered.promise, close.then(result => assert.fail(result.message))]);
+      const beforeRelease = request => Promise.race([request, new Promise(resolve => setImmediate(() => resolve(null)))]);
+      assert.equal((await beforeRelease(report(outsider)))?.code, 'forbidden');
+      const newCustody = report(actor, { claimId: undefined, resourceId: 'new-output' });
+      assert.equal(await beforeRelease(newCustody), null);
+      const reported = await beforeRelease(report(actor));
+      assert.equal(reported?.result.status, 'requires-settlement');
+      assert.equal(reported.result.owner, actor.principal);
+      acknowledge.resolve();
+      assert.equal((await close).code, 'requires-settlement');
+      assert.equal((await newCustody).code, 'conflict');
+      assert.equal(store.getSession(sessionId).status, 'draining');
+      assert.equal(store.getClaim(claimId).dirtyState, 'dirty');
+    } finally {
+      acknowledge.resolve();
+      await close;
     }
   });
 

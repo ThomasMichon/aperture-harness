@@ -515,7 +515,7 @@ If `sessions.close` retained a worktree claim, an explicit `venues.detach` with 
 When a Venue detaches, it stops accepting new tool calls and cancels reconnects for that lease. It waits for admitted tool calls to finish before confirming detach. A replacement lease is independent.
 Local expiry also stops the projection, but a later Gateway renewal can restore the same lease. A deliberate detach cannot be undone by renewal.
 
-The external cache pool limits both stored bytes and the number of artifacts. Even an empty artifact takes one entry. If a write would exceed either limit, the pool evicts the least recently used entries first.
+The external cache pool limits stored bytes and artifact count separately for each combination of trust scope, platform, and toolchain. Even an empty artifact takes one entry. If a write would exceed either limit, the pool evicts the least recently used entries in that scope only.
 
 `sessions.resume` reattaches preserved Venues and provisions replacements for cleanly removed worktrees when the saved repository and ref are available. The saved checkout ref reconstructs the worktree; the original upstream ref still controls whether it is safe to remove. If a replacement cannot be attached, the response lists its repository and ref in `reprovisionRequired`. The session keeps those descriptors for a later attempt.
 
@@ -527,6 +527,8 @@ If the Gateway restarts during idle retirement, its next sweep retries the recor
 
 If `sessions.close` cannot confirm whether the Host closed the session, the Gateway leaves it `draining` and blocks new work. Retry `sessions.close` to confirm the outcome.
 
+While a session is `draining`, an authorized reporter can update the dirtiness of an existing claim without changing its owner or resource. A late dirty report can stop the close from releasing that claim.
+
 After a forced close, retry `sessions.close` when the remaining Hosts are available. If session state moved to a new Host, only that Host can report the terminal log boundary. If it confirmed closure without a boundary, supply the fallback `terminalBoundary` after all Hosts confirm closure. Verified log batches can cover records intentionally omitted by sanitization, but unresolved gaps still block reclamation.
 
 To save a Thread handback, pass the current worker's `sessionId` and the Thread's current `revision` as `expectedRevision` to `threads.handback` or `threads.upsert`. If you also pass `expectedExecutionRevision`, it must match the current execution generation. For a Forum Thread, use `threads.handback` with the custody record's `revision` and the Forum Thread's `executionRevision`; both are required. Save the handback before moving the execution lease to another worker.
@@ -534,7 +536,7 @@ To save a Thread handback, pass the current worker's `sessionId` and the Thread'
 To assign or clear an existing Thread's worker lease, pass its current `revision` as `expectedRevision`. Use `threads.archive` to archive a Thread, and pass `expectedRevision` if it has a worker lease. If the change conflicts, read the Thread again before deciding whether to retry.
 Supply a stable `threadId` when creating a Thread, and reuse it if you retry the request.
 
-A worktree provisioned for a Forum worker belongs to the worker's current Forum Thread. After the Host confirms closure, `sessions.close` releases the worker's Forum lease, including on a retry. The Thread keeps its worktree claims and can admit a replacement worker.
+A worktree provisioned for a Forum worker belongs to the worker's current Forum Thread. The topology shows the worker and execution revision from the Forum store. After the Host confirms closure, `sessions.close` releases the worker's Forum lease, including on a retry. The Thread keeps its worktree claims and can admit a replacement worker.
 
 ## 9. End-to-End Verification Checklist
 

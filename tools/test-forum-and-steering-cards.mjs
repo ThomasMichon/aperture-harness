@@ -565,6 +565,11 @@ test('provisioning and handback use the current Forum Thread and execution revis
   assert.deepEqual(stateStore.listClaims({ threadId }).map(c => c.claimId), [claim.claimId]);
   assert.equal(stateStore.listClaims({ threadId: 'legacy-thread' }).length, 0);
   const projection = stateStore.getThread(threadId);
+  const snapshot = await callOp(cp, 'observatory.snapshot', {}, actor);
+  const projectedSnapshot = snapshot.threads.find(record => record.threadId === threadId);
+  assert.equal(projectedSnapshot.activeSessionId, sessionId);
+  assert.equal(projectedSnapshot.executionRevision, executionRevision);
+  assert.deepEqual(stateStore.getThread(threadId), projection);
   const handback = { threadId, sessionId, expectedRevision: projection.revision, expectedExecutionRevision: executionRevision,
     handback: { summary: 'Review the worktree changes' } };
   const submit = overrides => cp.dispatch({ op: 'threads.handback', params: { ...handback, ...overrides } }, actor);

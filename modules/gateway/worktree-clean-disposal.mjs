@@ -483,8 +483,8 @@ function atomicCacheWrite(path, data) {
 
 /**
  * Out-of-worktree reproducible dependency/build cache pool:
- * - Lives strictly OUTSIDE disposable worktrees, with byte and entry quotas and LRU eviction.
- * - Scoped by `(trustScope, platform, toolchain)` so incompatible trust boundaries never share caches.
+ * - Lives strictly OUTSIDE disposable worktrees.
+ * - Each `(trustScope, platform, toolchain)` has independent byte and entry quotas and LRU eviction.
  * - Entries are addressed by verified input manifest SHA-256 digest rather than arbitrary writable output.
  */
 export function createExternalCachePool({
@@ -549,7 +549,7 @@ export function createExternalCachePool({
     }
     const savedEntries = doc.entries && typeof doc.entries === 'object' && !Array.isArray(doc.entries) ? doc.entries : {};
     const entries = {};
-    let pendingBytes = 0;
+    const pendingBytes = new Map();
     const temporaryFile = /^(?:(?:artifact\.bin|cache-index\.json)\.[a-f0-9-]{36}\.tmp|cache-index\.json\.tmp\.\d+\.[a-z0-9]+\.[a-f0-9]{8})$/u;
     function scan(dir, parts) {
       if (!existsSync(dir)) return;
@@ -559,7 +559,10 @@ export function createExternalCachePool({
           const st = lstatSync(path, { throwIfNoEntry: false });
           // Avoid racing a writer in another process; expire abandoned atomic writes.
           if (st && Date.now() - st.mtimeMs > 60_000) rmSync(path, { force: true });
-          else if (st && parts.length === 4 && item.name.startsWith('artifact.bin.')) pendingBytes += st.size;
+          else if (st && parts.length === 4 && item.name.startsWith('artifact.bin.')) {
+            const scopeKey = parts.slice(0, 3).join('/');
+            pendingBytes.set(scopeKey, (pendingBytes.get(scopeKey) ?? 0) + st.size);
+          }
         } else if (parts.length < 4 && item.isDirectory()) {
           const valid = parts.length === 3 ? /^[a-f0-9]{16,64}$/u.test(item.name) : isScopePart(item.name);
           if (valid) scan(path, [...parts, item.name]);
@@ -616,7 +619,8 @@ export function createExternalCachePool({
     const digest = typeof inputManifestHash === 'string' && /^[a-f0-9]{16,64}$/iu.test(inputManifestHash.trim())
       ? inputManifestHash.trim().toLowerCase()
       : createHash('sha256').update(String(inputManifestHash || ''), 'utf8').digest('hex').slice(0, 32);
-    return { key: `${t}/${p}/${tc}/${digest}`, relDir: join(t, p, tc, digest), trustScope: t, platform: p, toolchain: tc, digest };
+    const scopeKey = `${t}/${p}/${tc}`;
+    return { scopeKey, key: `${scopeKey}/${digest}`, relDir: join(t, p, tc, digest), trustScope: t, platform: p, toolchain: tc, digest };
   }
 
   function put({ trustScope, platform, toolchain, inputManifestHash, payload, worktreeDir = null }) {
@@ -628,7 +632,8 @@ export function createExternalCachePool({
 
   function putLocked(sc, bytes) {
     const idx = loadIndex();
-    if (bytes.length + idx.pendingBytes > maxBytes) {
+    const pendingBytes = idx.pendingBytes.get(sc.scopeKey) ?? 0;
+    if (bytes.length + pendingBytes > maxBytes) {
       const err = new Error(`Cache artifact (${bytes.length} bytes) and pending writes exceed external cache pool quota (${maxBytes} bytes)`);
       err.code = 'quota-exceeded';
       throw err;
@@ -639,16 +644,17 @@ export function createExternalCachePool({
     }
     const dataFile = join(entryDir, 'artifact.bin');
     const evicted = [];
-    let reservedBytes = Object.values(idx.entries).reduce((sum, entry) => sum + entry.sizeBytes, idx.pendingBytes + bytes.length);
+    const scopeEntries = Object.values(idx.entries).filter(entry => entry.key.startsWith(`${sc.scopeKey}/`));
+    let reservedBytes = scopeEntries.reduce((sum, entry) => sum + entry.sizeBytes, pendingBytes + bytes.length);
     const replaced = idx.entries[sc.key];
-    let reservedEntries = Object.keys(idx.entries).length + (replaced ? 0 : 1);
+    let reservedEntries = scopeEntries.length + (replaced ? 0 : 1);
     if (replaced && reservedBytes > maxBytes) {
       // The old contents are about to be replaced, so free them before evicting unrelated entries.
       rmSync(dataFile, { force: true });
       delete idx.entries[sc.key];
       reservedBytes -= replaced.sizeBytes;
     }
-    const victims = Object.values(idx.entries).filter(entry => entry.key !== sc.key)
+    const victims = scopeEntries.filter(entry => entry.key !== sc.key)
       .sort((a, b) => (a.lastAccessedMs - b.lastAccessedMs) || a.key.localeCompare(b.key));
     for (const victim of victims) {
       if (reservedBytes <= maxBytes && reservedEntries <= maxEntries) break;
@@ -700,14 +706,15 @@ export function createExternalCachePool({
   }
 
   function stats() {
-    const idx = existsSync(absRoot) ? withCacheLock(loadIndex) : { entries: {}, pendingBytes: 0 };
+    const idx = existsSync(absRoot) ? withCacheLock(loadIndex) : { entries: {}, pendingBytes: new Map() };
     const entries = Object.values(idx.entries);
+    const pendingBytes = [...idx.pendingBytes.values()].reduce((sum, bytes) => sum + bytes, 0);
     return {
       cacheRoot: absRoot,
       maxBytes,
       maxEntries,
       entryCount: entries.length,
-      usedBytes: entries.reduce((sum, e) => sum + e.sizeBytes, idx.pendingBytes),
+      usedBytes: entries.reduce((sum, e) => sum + e.sizeBytes, pendingBytes),
     };
   }
 
