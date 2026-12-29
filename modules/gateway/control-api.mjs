@@ -3446,12 +3446,10 @@ export function createControlPlane({
           break;
         }
         case 'moderator.propose': {
-          if (store.readOnly || store.standby) {
-            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing moderator proposal');
-          }
+          if (!admin) throw new StateStoreError('forbidden', 'moderator.propose requires admin/moderator authority');
           const coord = typeof getModeratorCoordinator === 'function' ? getModeratorCoordinator() : null;
           if (!coord) throw new StateStoreError('not-found', 'Moderator coordinator is not configured on this Gateway Hub');
-          if (!admin) throw new StateStoreError('forbidden', 'moderator.propose requires admin/moderator authority');
+          assertMaintenanceWritable();
           result = await coord.submitAgendaProposal(params);
           break;
         }

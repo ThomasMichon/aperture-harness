@@ -141,6 +141,31 @@ test('Agenda RPC forwards a commit revision and preserves backend errors and ret
   }
 });
 
+test('[os-boundary] an expired Gateway writer lease fences the Agenda commit backend', async () => {
+  const tmp = makeTempDir('ap-agenda-lease-');
+  let leaseClock = Date.now();
+  const store = createGatewayStateStore({
+    statePath: join(tmp, 'state.json'), lockTtlMs: 5_000, lockNowMs: () => leaseClock,
+  });
+  const commits = [];
+  const coordinator = createModeratorCoordinator({ commitProposalFn: proposal => { commits.push(proposal.proposalId); } });
+  const plane = createControlPlane({ stateStore: store, getModeratorCoordinator: () => coordinator });
+  const propose = proposalId => plane.dispatch({
+    op: 'moderator.propose',
+    params: { proposalId, proposerId: 'mod-platform', kind: 'archive', threadId: 'thread-a', expectedRevision: 1 },
+  }, { principal: 'operator@example.com', roles: ['admin'] });
+  try {
+    assert.equal((await propose('before-expiry')).ok, true);
+    leaseClock += 6_000;
+    assert.equal(store.standby, false);
+    assert.equal((await propose('after-expiry')).code, 'concurrent-writer');
+    assert.deepEqual(commits, ['before-expiry']);
+  } finally {
+    store.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test('[os-boundary] explicitly configured Working Wiki opens on demand and can recover without restarting Gateway', async () => {
   const tmp = makeTempDir('ap-wiki-recovery-');
   const workingWikiDir = join(tmp, 'working-wiki');
