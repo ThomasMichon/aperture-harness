@@ -5,10 +5,13 @@ import { DatabaseSync } from 'node:sqlite';
 
 // Phase 7.3: External & Forge Write Broker for Aperture Gateway.
 // - Holds external/forge write credentials strictly outside autonomous worker reach
-//   (worker-callable Venue shells receive read-only credentials via `buildWorkerCredentialEnv`).
-// - Validates current grant, `authorityIncarnation`, and target revision preconditions.
-// - Persists durable write intent BEFORE sending to external providers, deduplicates via
-//   idempotency keys, and holds lost-response ambiguous writes as `outcome-unknown` (NEVER blind retry).
+//   (worker-callable Venue shells receive an allowlisted, Git-isolated read-only environment
+//   via `buildWorkerCredentialEnv`).
+// - Validates current grant, persisted `authorityIncarnation`, and target revision preconditions
+//   inside atomic SQLite transactions so stale handles cannot issue grants or admit writes.
+// - Persists durable write intent BEFORE sending to external providers, deduplicates on full
+//   actor + target + operation + payload match, recovers abandoned pending intents to
+//   `outcome-unknown` once their executor stops, and never blind-retries ambiguous writes.
 
 export const WRITE_BROKER_SCHEMA_VERSION = 1;
 const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$/u;
@@ -17,8 +20,15 @@ const ALLOWED_OPERATIONS = new Set([
 ]);
 const REVISION_REQUIRED_OPS = new Set(['git.push', 'pr.merge', 'pr.update']);
 
-// Environment variable patterns stripped from worker-callable Venue shells so workers never bypass the broker.
-const FORBIDDEN_WORKER_WRITE_ENV_RE = /(?:WRITE_TOKEN|PUSH_TOKEN|ADMIN_TOKEN|GH_TOKEN|GITHUB_TOKEN|AZURE_DEVOPS_EXT_PAT|SYSTEM_ACCESSTOKEN|FORGE_WRITE|APERTURE_BROKER_SECRET)/iu;
+// Strict allowlist of non-credential runtime environment keys safe to forward into worker shells.
+const WORKER_ENV_ALLOWLIST = new Set([
+  'PATH', 'Path', 'PATHEXT', 'SYSTEMROOT', 'SystemRoot', 'SYSTEMDRIVE', 'WINDIR', 'COMSPEC',
+  'HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'TMP', 'TEMP', 'TMPDIR',
+  'LANG', 'LC_ALL', 'TZ', 'TERM', 'COLORTERM', 'NO_COLOR', 'NODE_ENV', 'APERTURE_AHP_SDK_DIR',
+]);
+
+// Credential / Git-config / SSH override keys that are ALWAYS refused even if requested in extraAllowedKeys.
+const FORBIDDEN_WORKER_EXTRA_ENV_RE = /(?:^GIT_CONFIG|^GIT_ASKPASS$|^GIT_SSH|^SSH_AUTH_SOCK$|^SSH_AGENT_PID$|^GH_|^GITHUB_|^AZURE_DEVOPS|^SYSTEM_ACCESSTOKEN$|^APERTURE_BROKER_|TOKEN|SECRET|PASSWORD|CREDENTIAL|_PAT$|_KEY$)/iu;
 
 function assertSafeId(val, label) {
   if (typeof val !== 'string' || !SAFE_ID_RE.test(val)) {
@@ -37,17 +47,45 @@ function tightenPrivateFile(filePath) {
 }
 
 /**
- * Produces a read-only credential environment for worker-callable Venue shells, stripping all
- * write-capable forge/Git tokens so autonomous runtimes can never bypass Gateway's write broker.
+ * Produces an allowlisted, Git-isolated read-only runtime environment for worker-callable Venue
+ * shells so autonomous runtimes never inherit write tokens, SSH agents, `GIT_ASKPASS`, or
+ * `GIT_CONFIG_*` Authorization extraHeaders that could bypass Gateway's write broker.
  */
-export function buildWorkerCredentialEnv(baseEnv = {}, { readOnlyToken = null } = {}) {
+export function buildWorkerCredentialEnv(baseEnv = {}, {
+  readOnlyToken = null,
+  readOnlyCredentialHelper = null,
+  extraAllowedKeys = [],
+  platform = process.platform,
+} = {}) {
+  const allowed = new Set(WORKER_ENV_ALLOWLIST);
+  if (Array.isArray(extraAllowedKeys)) {
+    for (const key of extraAllowedKeys) {
+      if (typeof key !== 'string' || key.length === 0) continue;
+      if (FORBIDDEN_WORKER_EXTRA_ENV_RE.test(key)) {
+        throw new Error(`Refusing credential-bearing env key in worker allowlist: ${key}`);
+      }
+      allowed.add(key);
+    }
+  }
+
   const out = {};
   for (const [k, v] of Object.entries(baseEnv || {})) {
     if (v === undefined || v === null) continue;
-    if (FORBIDDEN_WORKER_WRITE_ENV_RE.test(k)) continue;
+    if (!allowed.has(k)) continue;
     out[k] = String(v);
   }
+
+  // Force isolated, non-interactive Git configuration so ambient user/system credential helpers cannot fire.
+  out.GIT_TERMINAL_PROMPT = '0';
+  out.GIT_CONFIG_NOSYSTEM = '1';
+  out.GIT_CONFIG_GLOBAL = platform === 'win32' ? 'NUL' : '/dev/null';
   out.APERTURE_EXTERNAL_CREDENTIAL_SCOPE = 'read-only';
+
+  if (typeof readOnlyCredentialHelper === 'string' && readOnlyCredentialHelper.trim().length > 0) {
+    out.GIT_CONFIG_COUNT = '1';
+    out.GIT_CONFIG_KEY_0 = 'credential.helper';
+    out.GIT_CONFIG_VALUE_0 = readOnlyCredentialHelper.trim();
+  }
   if (typeof readOnlyToken === 'string' && readOnlyToken.length > 0) {
     out.APERTURE_FORGE_READONLY_TOKEN = readOnlyToken;
   }
@@ -55,12 +93,14 @@ export function buildWorkerCredentialEnv(baseEnv = {}, { readOnlyToken = null } 
 }
 
 export function openWriteBroker(dbPath = ':memory:', {
-  initialIncarnation = 1,
+  initialIncarnation = undefined,
+  executorId = `broker-${randomUUID()}`,
   nowMs = () => Date.now(),
 } = {}) {
-  if (!Number.isInteger(initialIncarnation) || initialIncarnation < 1) {
+  if (initialIncarnation !== undefined && (!Number.isInteger(initialIncarnation) || initialIncarnation < 1)) {
     throw new Error('initialIncarnation must be a positive integer');
   }
+  const safeExecutorId = assertSafeId(executorId, 'executorId');
 
   if (dbPath !== ':memory:') {
     const dir = dirname(dbPath);
@@ -92,65 +132,119 @@ export function openWriteBroker(dbPath = ':memory:', {
   }
 
   const db = new DatabaseSync(dbPath);
-  db.exec(`
-    PRAGMA journal_mode = WAL;
-    PRAGMA foreign_keys = ON;
-    PRAGMA busy_timeout = 5000;
-
-    CREATE TABLE IF NOT EXISTS meta (
-      key TEXT PRIMARY KEY,
-      value TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS grants (
-      grant_id TEXT PRIMARY KEY,
-      actor TEXT NOT NULL,
-      provider TEXT NOT NULL,
-      repo TEXT NOT NULL,
-      allowed_ops_json TEXT NOT NULL,
-      authority_incarnation INTEGER NOT NULL,
-      expires_at TEXT NOT NULL,
-      revoked INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS write_intents (
-      intent_id TEXT PRIMARY KEY,
-      idempotency_key TEXT NOT NULL UNIQUE,
-      grant_id TEXT NOT NULL,
-      actor TEXT NOT NULL,
-      authority_incarnation INTEGER NOT NULL,
-      provider TEXT NOT NULL,
-      repo TEXT NOT NULL,
-      ref_name TEXT,
-      expected_revision TEXT,
-      operation TEXT NOT NULL,
-      payload_sha256 TEXT NOT NULL,
-      status TEXT NOT NULL,
-      provider_receipt_json TEXT,
-      error_detail TEXT,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS idx_intents_status ON write_intents(status);
-  `);
-
-  if (dbPath !== ':memory:') {
-    tightenPrivateFile(dbPath);
-    tightenPrivateFile(`${dbPath}-wal`);
-    tightenPrivateFile(`${dbPath}-shm`);
-  }
-
-  const existingVer = db.prepare('SELECT value FROM meta WHERE key = ?').get('schemaVersion');
-  if (!existingVer) {
-    db.prepare('INSERT INTO meta (key, value) VALUES (?, ?)').run('schemaVersion', String(WRITE_BROKER_SCHEMA_VERSION));
-  }
-  const existingInc = db.prepare('SELECT value FROM meta WHERE key = ?').get('authorityIncarnation');
-  let currentIncarnation = existingInc ? Math.max(Number(existingInc.value), initialIncarnation) : initialIncarnation;
-  db.prepare('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
-    .run('authorityIncarnation', String(currentIncarnation));
-
   const currentIso = () => new Date(nowMs()).toISOString();
+  let handleIncarnation = 1;
+
+  try {
+    db.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA foreign_keys = ON;
+      PRAGMA busy_timeout = 5000;
+
+      CREATE TABLE IF NOT EXISTS meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS grants (
+        grant_id TEXT PRIMARY KEY,
+        actor TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        repo TEXT NOT NULL,
+        allowed_ops_json TEXT NOT NULL,
+        authority_incarnation INTEGER NOT NULL,
+        expires_at TEXT NOT NULL,
+        revoked INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS write_intents (
+        intent_id TEXT PRIMARY KEY,
+        idempotency_key TEXT NOT NULL UNIQUE,
+        grant_id TEXT NOT NULL,
+        actor TEXT NOT NULL,
+        executor_id TEXT NOT NULL,
+        authority_incarnation INTEGER NOT NULL,
+        provider TEXT NOT NULL,
+        repo TEXT NOT NULL,
+        ref_name TEXT,
+        expected_revision TEXT,
+        operation TEXT NOT NULL,
+        payload_sha256 TEXT NOT NULL,
+        status TEXT NOT NULL,
+        provider_receipt_json TEXT,
+        error_detail TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_intents_status ON write_intents(status);
+    `);
+
+    if (dbPath !== ':memory:') {
+      tightenPrivateFile(dbPath);
+      tightenPrivateFile(`${dbPath}-wal`);
+      tightenPrivateFile(`${dbPath}-shm`);
+    }
+
+    // Initialize metadata and authorityIncarnation atomically and monotonically.
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const existingVer = db.prepare('SELECT value FROM meta WHERE key = ?').get('schemaVersion');
+      if (!existingVer) {
+        db.prepare('INSERT INTO meta (key, value) VALUES (?, ?)').run('schemaVersion', String(WRITE_BROKER_SCHEMA_VERSION));
+      }
+      const existingInc = db.prepare('SELECT value FROM meta WHERE key = ?').get('authorityIncarnation');
+      const persisted = existingInc ? Number(existingInc.value) : null;
+      if (persisted !== null && (!Number.isInteger(persisted) || persisted < 1)) {
+        throw new Error(`Corrupt persisted authorityIncarnation: ${String(existingInc.value)}`);
+      }
+      if (initialIncarnation !== undefined) {
+        if (persisted !== null && initialIncarnation < persisted) {
+          throw new Error(`Cannot initialize write-broker at stale incarnation ${initialIncarnation} (persisted: ${persisted})`);
+        }
+        handleIncarnation = initialIncarnation;
+      } else {
+        handleIncarnation = persisted ?? 1;
+      }
+      if (persisted === null || handleIncarnation > persisted) {
+        db.prepare('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
+          .run('authorityIncarnation', String(handleIncarnation));
+        if (persisted !== null && handleIncarnation > persisted) {
+          db.prepare('UPDATE grants SET revoked = 1 WHERE authority_incarnation < ?').run(handleIncarnation);
+          db.prepare(`
+            UPDATE write_intents
+            SET status = 'outcome-unknown', error_detail = 'abandoned-prior-incarnation', updated_at = ?
+            WHERE status = 'pending' AND authority_incarnation < ?
+          `).run(currentIso(), handleIncarnation);
+        }
+      }
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+  } catch (initErr) {
+    try { db.close(); } catch { /* Best-effort close on failed init. */ }
+    throw initErr;
+  }
+
+  function readPersistedIncarnation() {
+    const row = db.prepare('SELECT value FROM meta WHERE key = ?').get('authorityIncarnation');
+    const n = row ? Number(row.value) : NaN;
+    if (!Number.isInteger(n) || n < 1) {
+      throw new Error(`Corrupt persisted authorityIncarnation: ${String(row?.value)}`);
+    }
+    return n;
+  }
+
+  function assertHandleCurrent(persisted, requestedIncarnation = handleIncarnation) {
+    if (handleIncarnation !== persisted) {
+      throw new Error(`Stale write-broker handle: handle incarnation ${handleIncarnation} != persisted ${persisted}`);
+    }
+    if (requestedIncarnation !== persisted) {
+      throw new Error(`Fenced external write: incarnation ${requestedIncarnation} != persisted ${persisted}`);
+    }
+  }
 
   function formatIntent(r) {
     if (!r) return null;
@@ -159,6 +253,7 @@ export function openWriteBroker(dbPath = ':memory:', {
       idempotencyKey: r.idempotency_key,
       grantId: r.grant_id,
       actor: r.actor,
+      executorId: r.executor_id,
       authorityIncarnation: r.authority_incarnation,
       provider: r.provider,
       repo: r.repo,
@@ -175,21 +270,35 @@ export function openWriteBroker(dbPath = ':memory:', {
   }
 
   function advanceIncarnation(nextIncarnation) {
-    if (!Number.isInteger(nextIncarnation) || nextIncarnation <= currentIncarnation) {
-      throw new Error(`nextIncarnation (${String(nextIncarnation)}) must exceed current (${currentIncarnation})`);
+    if (!Number.isInteger(nextIncarnation) || nextIncarnation < 1) {
+      throw new Error(`nextIncarnation (${String(nextIncarnation)}) must be a positive integer`);
     }
+    const nowIso = currentIso();
     db.exec('BEGIN IMMEDIATE');
     try {
-      currentIncarnation = nextIncarnation;
-      db.prepare('UPDATE meta SET value = ? WHERE key = ?').run(String(currentIncarnation), 'authorityIncarnation');
+      const persisted = readPersistedIncarnation();
+      if (handleIncarnation !== persisted) {
+        throw new Error(`Stale write-broker handle (${handleIncarnation}) cannot advance persisted incarnation (${persisted})`);
+      }
+      if (nextIncarnation <= persisted) {
+        throw new Error(`nextIncarnation (${nextIncarnation}) must exceed persisted (${persisted})`);
+      }
+      db.prepare('UPDATE meta SET value = ? WHERE key = ?').run(String(nextIncarnation), 'authorityIncarnation');
       // Revoke every grant issued under any prior authority incarnation (prevents dual-Gateway external mutations).
-      db.prepare('UPDATE grants SET revoked = 1 WHERE authority_incarnation < ?').run(currentIncarnation);
+      db.prepare('UPDATE grants SET revoked = 1 WHERE authority_incarnation < ?').run(nextIncarnation);
+      // Transition abandoned pending intents from prior incarnations to outcome-unknown for explicit reconciliation.
+      db.prepare(`
+        UPDATE write_intents
+        SET status = 'outcome-unknown', error_detail = 'abandoned-prior-incarnation', updated_at = ?
+        WHERE status = 'pending' AND authority_incarnation < ?
+      `).run(nowIso, nextIncarnation);
       db.exec('COMMIT');
+      handleIncarnation = nextIncarnation;
     } catch (err) {
       db.exec('ROLLBACK');
       throw err;
     }
-    return { authorityIncarnation: currentIncarnation };
+    return { authorityIncarnation: handleIncarnation };
   }
 
   function issueGrant({
@@ -214,19 +323,31 @@ export function openWriteBroker(dbPath = ':memory:', {
     const now = nowMs();
     const nowIso = new Date(now).toISOString();
     const expiresAt = new Date(now + Math.floor(ttlSec * 1000)).toISOString();
+    const uniqueOps = [...new Set(allowedOperations)];
 
-    db.prepare(`
-      INSERT INTO grants (grant_id, actor, provider, repo, allowed_ops_json, authority_incarnation, expires_at, revoked, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
-    `).run(grantId, safeActor, safeProvider, safeRepo, JSON.stringify([...new Set(allowedOperations)]), currentIncarnation, expiresAt, nowIso);
+    let issuedIncarnation;
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const persisted = readPersistedIncarnation();
+      assertHandleCurrent(persisted, handleIncarnation);
+      issuedIncarnation = persisted;
+      db.prepare(`
+        INSERT INTO grants (grant_id, actor, provider, repo, allowed_ops_json, authority_incarnation, expires_at, revoked, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
+      `).run(grantId, safeActor, safeProvider, safeRepo, JSON.stringify(uniqueOps), issuedIncarnation, expiresAt, nowIso);
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
 
     return {
       grantId,
       actor: safeActor,
       provider: safeProvider,
       repo: safeRepo,
-      allowedOperations: [...new Set(allowedOperations)],
-      authorityIncarnation: currentIncarnation,
+      allowedOperations: uniqueOps,
+      authorityIncarnation: issuedIncarnation,
       expiresAt,
     };
   }
@@ -238,15 +359,62 @@ export function openWriteBroker(dbPath = ':memory:', {
   }
 
   /**
+   * Transitions abandoned `pending` intents whose owning executor is known stopped into
+   * `outcome-unknown`, enabling explicit reconciliation via `reconcileUnknownOutcome` without resending.
+   */
+  function recoverAbandonedIntents({
+    stoppedExecutorIds = null,
+    includeAllPriorExecutors = false,
+    reason = 'executor-stopped',
+  } = {}) {
+    const nowIso = currentIso();
+    const detail = String(reason || 'executor-stopped').slice(0, 256);
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      let rows;
+      if (Array.isArray(stoppedExecutorIds) && stoppedExecutorIds.length > 0) {
+        const cleanIds = stoppedExecutorIds.map(id => assertSafeId(id, 'stoppedExecutorId'));
+        const placeholders = cleanIds.map(() => '?').join(', ');
+        rows = db.prepare(`SELECT intent_id FROM write_intents WHERE status = 'pending' AND executor_id IN (${placeholders})`)
+          .all(...cleanIds);
+        if (rows.length > 0) {
+          db.prepare(`
+            UPDATE write_intents
+            SET status = 'outcome-unknown', error_detail = ?, updated_at = ?
+            WHERE status = 'pending' AND executor_id IN (${placeholders})
+          `).run(detail, nowIso, ...cleanIds);
+        }
+      } else if (includeAllPriorExecutors) {
+        rows = db.prepare("SELECT intent_id FROM write_intents WHERE status = 'pending' AND executor_id != ?")
+          .all(safeExecutorId);
+        if (rows.length > 0) {
+          db.prepare(`
+            UPDATE write_intents
+            SET status = 'outcome-unknown', error_detail = ?, updated_at = ?
+            WHERE status = 'pending' AND executor_id != ?
+          `).run(detail, nowIso, safeExecutorId);
+        }
+      } else {
+        throw new Error('recoverAbandonedIntents requires stoppedExecutorIds or includeAllPriorExecutors: true');
+      }
+      db.exec('COMMIT');
+      return { recoveredCount: rows.length, intentIds: rows.map(r => r.intent_id) };
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  /**
    * Executes one brokered external/forge mutation:
-   * 1. Validates grant, current `authorityIncarnation`, and target revision precondition.
+   * 1. Validates grant, persisted `authorityIncarnation`, and target revision precondition inside TX.
    * 2. Persists durable intent (`status: 'pending'`) BEFORE invoking `executeFn`.
    * 3. Holds lost-response / ambiguous outcomes strictly as `'outcome-unknown'` and refuses blind retries.
    */
   async function submitExternalWrite({
     grantId,
     actor,
-    authorityIncarnation = currentIncarnation,
+    authorityIncarnation = handleIncarnation,
     idempotencyKey,
     target,
     operation,
@@ -269,24 +437,23 @@ export function openWriteBroker(dbPath = ':memory:', {
     }
     if (typeof executeFn !== 'function') throw new Error('executeFn is required');
 
-    if (authorityIncarnation !== currentIncarnation) {
-      throw new Error(`Fenced external write: incarnation ${authorityIncarnation} != current ${currentIncarnation}`);
-    }
-
     const payloadDigest = sha256Json(payload);
     const nowIso = currentIso();
 
-    // Validate grant + check idempotency + persist intent BEFORE sending anything externally.
+    // Validate persisted authority + grant + full replay match + persist intent BEFORE sending externally.
     let intentId;
     let txActive = false;
     let existingReplay = null;
     db.exec('BEGIN IMMEDIATE');
     txActive = true;
     try {
+      const persisted = readPersistedIncarnation();
+      assertHandleCurrent(persisted, authorityIncarnation);
+
       const grant = db.prepare('SELECT * FROM grants WHERE grant_id = ?').get(grantId);
       if (!grant) throw new Error(`Unknown write grant: ${grantId}`);
       if (grant.revoked) throw new Error(`Write grant "${grantId}" has been revoked`);
-      if (grant.authority_incarnation !== currentIncarnation) {
+      if (grant.authority_incarnation !== persisted) {
         throw new Error(`Write grant "${grantId}" belongs to prior incarnation ${grant.authority_incarnation}`);
       }
       if (grant.expires_at <= nowIso) throw new Error(`Write grant "${grantId}" has expired`);
@@ -301,20 +468,29 @@ export function openWriteBroker(dbPath = ':memory:', {
 
       const existing = db.prepare('SELECT * FROM write_intents WHERE idempotency_key = ?').get(safeIdemKey);
       if (existing) {
-        if (existing.payload_sha256 !== payloadDigest || existing.operation !== operation || existing.repo !== repo) {
-          throw new Error(`Idempotency key "${safeIdemKey}" reused with different target/operation/payload`);
+        const sameRequest = (
+          existing.actor === safeActor
+          && existing.provider === provider
+          && existing.repo === repo
+          && (existing.ref_name ?? null) === (refName ?? null)
+          && (existing.expected_revision ?? null) === (expectedRevision ?? null)
+          && existing.operation === operation
+          && existing.payload_sha256 === payloadDigest
+        );
+        if (!sameRequest) {
+          throw new Error(`Idempotency key "${safeIdemKey}" reused with different actor/target/operation/payload`);
         }
         existingReplay = formatIntent(existing);
       } else {
         intentId = `wi-${randomUUID()}`;
         db.prepare(`
           INSERT INTO write_intents (
-            intent_id, idempotency_key, grant_id, actor, authority_incarnation,
+            intent_id, idempotency_key, grant_id, actor, executor_id, authority_incarnation,
             provider, repo, ref_name, expected_revision, operation, payload_sha256,
             status, provider_receipt_json, error_detail, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, ?, ?)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, ?, ?)
         `).run(
-          intentId, safeIdemKey, grantId, safeActor, authorityIncarnation,
+          intentId, safeIdemKey, grantId, safeActor, safeExecutorId, persisted,
           provider, repo, refName, expectedRevision, operation, payloadDigest,
           nowIso, nowIso,
         );
@@ -416,10 +592,13 @@ export function openWriteBroker(dbPath = ':memory:', {
   }
 
   return {
-    get authorityIncarnation() { return currentIncarnation; },
+    get authorityIncarnation() { return readPersistedIncarnation(); },
+    get handleIncarnation() { return handleIncarnation; },
+    get executorId() { return safeExecutorId; },
     advanceIncarnation,
     issueGrant,
     revokeGrant,
+    recoverAbandonedIntents,
     submitExternalWrite,
     reconcileUnknownOutcome,
     listIntents,

@@ -14,6 +14,8 @@ import {
   GATEWAY_STATE_PROTOCOL, GATEWAY_STATE_SERVICE, createGatewayStateStreamSession, isAdminActor,
 } from './state-service.mjs';
 import { createGatewayStateStore } from './state-store.mjs';
+import { openResourceFence } from './resource-fence.mjs';
+import { openWriteBroker } from './write-broker.mjs';
 import { createWs101SubprotocolInjector, renderObservatoryHtml } from './web-ui.mjs';
 
 // Aperture Gateway Tunnel Hub (container-ready, zero external dependencies).
@@ -39,6 +41,10 @@ export function createGatewayHub({
   hubGeneration = 1,
   closeStateStore = null,
   onStateError = null,
+  resourceFence = null,
+  resourceFencePath = null,
+  writeBroker = null,
+  writeBrokerPath = null,
 } = {}) {
   if (typeof verifyAuth !== 'function') {
     throw new Error('createGatewayHub requires a pluggable verifyAuth callback');
@@ -52,6 +58,10 @@ export function createGatewayHub({
     ? createGatewayStateStore({ statePath, backupDir: stateBackupDir })
     : null);
   const shouldCloseStore = closeStateStore ?? ownsStateStore;
+  const ownsResourceFence = !resourceFence && Boolean(resourceFencePath);
+  const activeResourceFence = resourceFence || (resourceFencePath ? openResourceFence(resourceFencePath) : null);
+  const ownsWriteBroker = !writeBroker && Boolean(writeBrokerPath);
+  const activeWriteBroker = writeBroker || (writeBrokerPath ? openWriteBroker(writeBrokerPath) : null);
 
   const builtinStateProvider = activeStateStore ? {
     registrationId: 'builtin-gateway-state',
@@ -239,6 +249,9 @@ export function createGatewayHub({
             status: 'offline',
             providers: [],
           });
+          if (activeResourceFence) {
+            try { activeResourceFence.reportMachineDisconnect(stale.machineId); } catch {}
+          }
         }
       }
     } catch (err) {
@@ -281,14 +294,18 @@ export function createGatewayHub({
   }
 
   function syncMachinePresence(targetMachineId) {
-    if (!activeStateStore || activeStateStore.closed || activeStateStore.readOnly || !targetMachineId) return;
-    if (activeStateStore.standby) {
-      pendingPresenceResync.add(targetMachineId);
-      return;
-    }
+    if (!targetMachineId) return;
     const liveConns = [];
     for (const c of connections.values()) {
       if (c.authenticated && c.machineId === targetMachineId) liveConns.push(c);
+    }
+    if (liveConns.length === 0 && activeResourceFence) {
+      try { activeResourceFence.reportMachineDisconnect(targetMachineId); } catch {}
+    }
+    if (!activeStateStore || activeStateStore.closed || activeStateStore.readOnly) return;
+    if (activeStateStore.standby) {
+      pendingPresenceResync.add(targetMachineId);
+      return;
     }
     const providers = [];
     let maxGen = 1;
@@ -328,6 +345,9 @@ export function createGatewayHub({
           status: 'offline',
           providers: [],
         });
+        if (activeResourceFence) {
+          try { activeResourceFence.reportMachineDisconnect(targetMachineId); } catch {}
+        }
       }
       pendingPresenceResync.delete(targetMachineId);
     } catch (err) {
@@ -1218,12 +1238,17 @@ export function createGatewayHub({
         syncMachinePresence(machineId);
       }
     }
+    if (activeResourceFence) {
+      try { activeResourceFence.evaluatePartitions(); } catch {}
+    }
   }, Math.min(30_000, Math.max(5_000, Math.floor(heartbeatTimeoutMs / 3))));
   sweepTimer.unref();
 
   return {
     server,
     stateStore: activeStateStore,
+    resourceFence: activeResourceFence,
+    writeBroker: activeWriteBroker,
     reconcileLivePresence,
     listProviders,
     attachStdio(readable, writable) {
@@ -1281,6 +1306,12 @@ export function createGatewayHub({
         } catch (err) {
           storeErr = err;
         }
+      }
+      if (ownsResourceFence && activeResourceFence) {
+        try { activeResourceFence.close(); } catch {}
+      }
+      if (ownsWriteBroker && activeWriteBroker) {
+        try { activeWriteBroker.close(); } catch {}
       }
       return new Promise((resolve, reject) => {
         server.close(() => {

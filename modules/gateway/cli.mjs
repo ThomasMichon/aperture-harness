@@ -801,6 +801,8 @@ export async function main(argv) {
         throw new Error(`Invalid --healthz-mode value: "${healthzMode}" (expected "full" or "minimal")`);
       }
 
+      const resourceFencePath = flags['resource-fence-db'] || cfg.resourceFencePath || null;
+      const writeBrokerPath = flags['write-broker-db'] || cfg.writeBrokerPath || null;
       const hub = createGatewayHub({
         verifyAuth: buildVerifierFromConfig(cfg.auth),
         heartbeatTimeoutMs: cfg.heartbeatTimeoutMs ?? 90_000,
@@ -812,6 +814,8 @@ export async function main(argv) {
         hubMachineId: stateCfg?.machineId || 'gateway-hub',
         hubGeneration: generation,
         closeStateStore: true,
+        resourceFencePath: resourceFencePath ? resolve(resourceFencePath) : null,
+        writeBrokerPath: writeBrokerPath ? resolve(writeBrokerPath) : null,
         onStateError(err, ctx) {
           console.error(JSON.stringify({ event: 'gateway-state-error', ...ctx, code: err?.code || 'error', message: err?.message || String(err) }));
         },

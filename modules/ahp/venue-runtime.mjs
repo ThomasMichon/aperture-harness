@@ -6,6 +6,7 @@ import { homedir, hostname, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { openPipeStream } from '../gateway/ssh-bridge.mjs';
+import { buildWorkerCredentialEnv } from '../gateway/write-broker.mjs';
 
 /**
  * Restores standard developer CLI directories (`git`, `gh`, `node`, user `.local/bin`) onto `PATH`
@@ -60,6 +61,33 @@ export function buildEnrichedVenuePath({
     if (dir && fileExists(dir)) addDir(dir);
   }
   return out.join(sep);
+}
+
+/**
+ * Builds the allowlisted, read-only runtime environment for worker-callable Venue shells,
+ * combining `buildWorkerCredentialEnv` (stripping write tokens, SSH agents, `GIT_ASKPASS`, and
+ * `GIT_CONFIG_*` overrides) with `buildEnrichedVenuePath` so standard developer tools stay usable.
+ */
+export function buildVenueWorkerEnv({
+  env = process.env,
+  platform = process.platform,
+  homeDir = homedir(),
+  execPath = process.execPath,
+  fileExists = existsSync,
+  readOnlyToken = null,
+  readOnlyCredentialHelper = null,
+} = {}) {
+  const sanitized = buildWorkerCredentialEnv(env, {
+    readOnlyToken,
+    readOnlyCredentialHelper,
+    platform,
+  });
+  const enrichedPath = buildEnrichedVenuePath({ env: sanitized, platform, homeDir, execPath, fileExists });
+  if (enrichedPath) {
+    sanitized.PATH = enrichedPath;
+    delete sanitized.Path;
+  }
+  return sanitized;
 }
 
 export function resolveEsmSpecifierInDir(baseDir, specifier) {
@@ -138,6 +166,8 @@ export async function startVenueRuntime({
   connector = null,
   controlClient = null,
   pipePath = null,
+  readOnlyToken = null,
+  readOnlyCredentialHelper = null,
   onLog = null,
 } = {}) {
   if (!venueId || !prefix || !workspace) {
@@ -148,12 +178,15 @@ export async function startVenueRuntime({
   mkdirSync(workspace, { recursive: true });
   mkdirSync(stateDir, { recursive: true, mode: 0o700 });
 
-  // Restore standard developer tool dirs (`git`, `gh`, `node`) onto PATH before spawning the Venue SDK
-  // so `*_powershell` / `*_bash` inherit them even when launched under Switchframe's sanitized `suite-cmd` PATH.
-  // Note: On Windows, `process.env` is case-insensitive (`PATH` and `Path` alias the same key), so assign without deleting.
-  const enrichedPath = buildEnrichedVenuePath({ env: process.env });
-  if (enrichedPath) {
-    process.env.PATH = enrichedPath;
+  // Build an allowlisted, Git-isolated read-only worker environment so Venue shells never inherit
+  // write tokens, SSH agents, `GIT_ASKPASS`, or `GIT_CONFIG_*` Authorization overrides.
+  const workerEnv = buildVenueWorkerEnv({
+    env: process.env,
+    readOnlyToken,
+    readOnlyCredentialHelper,
+  });
+  if (workerEnv.PATH) {
+    process.env.PATH = workerEnv.PATH;
   }
 
   const { CopilotClient, RuntimeConnection, AhpClient, WebSocketTransport } = await loadAhpSdkPackages({ sdkDir });
@@ -176,7 +209,7 @@ export async function startVenueRuntime({
   try {
     venueSdk = new CopilotClient({
       mode: 'coding-agent',
-      runtime: RuntimeConnection.forDefault({ baseDirectory: stateDir }),
+      runtime: RuntimeConnection.forDefault({ baseDirectory: stateDir, env: workerEnv }),
       github: { useLoggedInUser: false },
     });
     await venueSdk.start();
