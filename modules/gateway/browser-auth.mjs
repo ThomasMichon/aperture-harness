@@ -1,5 +1,6 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
+import { readFile, stat } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { createAutheliaVerifier } from './auth.mjs';
 
@@ -144,8 +145,10 @@ function buildTrustedProxyMatcher(trustedProxyIps) {
 function isRequestHttps(req, isTrustedProxy = null) {
   if (req?.socket?.encrypted) return true;
   if (!isTrustedProxy || !isTrustedProxy(req?.socket?.remoteAddress)) return false;
-  const xfProto = String(req?.headers?.['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
-  return xfProto === 'https';
+  // Require a single unambiguous forwarded protocol value (reject multi-hop appended lists).
+  const raw = req?.headers?.['x-forwarded-proto'];
+  if (typeof raw !== 'string') return false;
+  return raw.trim().toLowerCase() === 'https';
 }
 
 function expectedOriginForRequest(req, publicOriginUrl = null, isTrustedProxy = null) {
@@ -220,21 +223,31 @@ function createReloadableSecret({ inlineValue = null, filePath = null, label = '
       throw new Error(`${label} file path must be a non-empty string`);
     }
     const abs = resolve(filePath.trim());
-    // Fail fast at startup if missing/empty, then reload in-place on subsequent calls without disconnecting Gateway streams.
+    // Fail fast at startup if missing/empty; subsequent rotations reload asynchronously on demand
+    // without blocking the event loop or closing unrelated Gateway connections.
     const initial = loadSecretString({ filePath: abs, label });
+    let lastSig = '';
     let lastRaw = initial;
     let lastKeyBuf = createHash('sha256').update(initial, 'utf8').digest();
+    async function refreshIfChanged() {
+      const st = await stat(abs);
+      const sig = `${st.mtimeMs}:${st.size}`;
+      if (sig === lastSig) return;
+      const cur = (await readFile(abs, 'utf8')).replace(/^\uFEFF/u, '').trim();
+      if (!cur) throw new Error(`${label} file is empty`);
+      lastSig = sig;
+      if (cur !== lastRaw) {
+        lastRaw = cur;
+        lastKeyBuf = createHash('sha256').update(cur, 'utf8').digest();
+      }
+    }
     return {
-      getString() {
-        const cur = loadSecretString({ filePath: abs, label });
-        if (cur !== lastRaw) {
-          lastRaw = cur;
-          lastKeyBuf = createHash('sha256').update(cur, 'utf8').digest();
-        }
-        return cur;
+      async getString() {
+        await refreshIfChanged();
+        return lastRaw;
       },
-      getKeyBuffer() {
-        this.getString();
+      async getKeyBuffer() {
+        await refreshIfChanged();
         return lastKeyBuf;
       },
     };
@@ -242,8 +255,8 @@ function createReloadableSecret({ inlineValue = null, filePath = null, label = '
   const fixed = loadSecretString({ inlineValue, label });
   const keyBuf = fixed ? createHash('sha256').update(fixed, 'utf8').digest() : fallbackBytes;
   return {
-    getString: () => fixed,
-    getKeyBuffer: () => keyBuf,
+    getString: async () => fixed,
+    getKeyBuffer: async () => keyBuf,
   };
 }
 
@@ -263,7 +276,7 @@ function parseClockSkewSec(raw, label) {
   return val;
 }
 
-function normalizeAllowedPrincipals(list, { caseInsensitive = false, label = 'allowedPrincipals' } = {}) {
+function normalizeAllowedPrincipals(list, { caseInsensitive = false, exactRaw = false, label = 'allowedPrincipals' } = {}) {
   if (list === undefined || list === null) return null;
   if (!Array.isArray(list) || list.length === 0) {
     throw new Error(`${label} must be a non-empty array of strings when provided`);
@@ -273,10 +286,11 @@ function normalizeAllowedPrincipals(list, { caseInsensitive = false, label = 'al
     if (typeof item !== 'string' || !item.trim()) {
       throw new Error(`${label} entries must be non-empty strings`);
     }
-    cleaned.push(item.trim());
+    cleaned.push(exactRaw ? item : item.trim());
   }
   return {
     caseInsensitive,
+    exactRaw,
     sorted: [...new Set(caseInsensitive ? cleaned.map(v => v.toLowerCase()) : cleaned)].sort(),
     set: new Set(caseInsensitive ? cleaned.map(v => v.toLowerCase()) : cleaned),
   };
@@ -285,7 +299,8 @@ function normalizeAllowedPrincipals(list, { caseInsensitive = false, label = 'al
 function isPrincipalAllowed(principal, allowRule) {
   if (!allowRule) return true;
   if (typeof principal !== 'string' || !principal.trim()) return false;
-  const key = allowRule.caseInsensitive ? principal.trim().toLowerCase() : principal.trim();
+  const val = allowRule.exactRaw ? principal : principal.trim();
+  const key = allowRule.caseInsensitive ? val.toLowerCase() : val;
   return allowRule.set.has(key);
 }
 
@@ -419,6 +434,7 @@ export function createBrowserAuthHandler(config = null) {
     const subjectClaim = typeof o.subjectClaim === 'string' && o.subjectClaim.trim() ? o.subjectClaim.trim() : 'sub';
     const allowRule = normalizeAllowedPrincipals(o.allowedPrincipals, {
       caseInsensitive: subjectClaim === 'email',
+      exactRaw: subjectClaim === 'sub',
       label: 'browserAuth.oidc.allowedPrincipals',
     });
     const requiredGroup = parseOptionalRequiredGroup(o.requiredGroup, 'browserAuth.oidc.requiredGroup');
@@ -592,27 +608,35 @@ export function createBrowserAuthHandler(config = null) {
     let actor = null;
     let method = null;
 
-    // 1. Check OIDC session cookie first (fast local HMAC verification, bound to active policy hash & reloaded secret).
+    // 1. Check OIDC session cookie first (defer reading session secret until an OIDC cookie is actually present).
     if (oidcCfg) {
       const rawSession = cookies[sessionCookieName(secure)];
-      const session = verifyCookiePayload(rawSession, oidcCfg.sessionSecretHolder.getKeyBuffer());
-      if (
-        session
-        && typeof session.principal === 'string'
-        && session.principal
-        && typeof session.claimVal === 'string'
-        && session.claimVal
-        && typeof session.pol === 'string'
-        && safeEqualText(session.pol, oidcCfg.policyHash)
-        && isPrincipalAllowed(session.claimVal, oidcCfg.allowRule)
-      ) {
-        actor = {
-          principal: session.principal,
-          roles: [...oidcCfg.assignedRoles],
-          allowedMachines: null,
-          machineId: null,
-        };
-        method = 'oidc-session';
+      if (rawSession) {
+        let session = null;
+        try {
+          const keyBuf = await oidcCfg.sessionSecretHolder.getKeyBuffer();
+          session = verifyCookiePayload(rawSession, keyBuf);
+        } catch {
+          session = null;
+        }
+        if (
+          session
+          && typeof session.principal === 'string'
+          && session.principal
+          && typeof session.claimVal === 'string'
+          && session.claimVal
+          && typeof session.pol === 'string'
+          && safeEqualText(session.pol, oidcCfg.policyHash)
+          && isPrincipalAllowed(session.claimVal, oidcCfg.allowRule)
+        ) {
+          actor = {
+            principal: session.principal,
+            roles: [...oidcCfg.assignedRoles],
+            allowedMachines: null,
+            machineId: null,
+          };
+          method = 'oidc-session';
+        }
       }
     }
 
@@ -675,15 +699,33 @@ export function createBrowserAuthHandler(config = null) {
     }
     const reqUrl = new URL(req.url || '/auth/login', 'http://localhost');
     const returnTo = sanitizeReturnTo(reqUrl.searchParams.get('next') || '/ui/');
-    const { authorizationEndpoint } = await oidcCfg.getValidatedDiscovery();
+    let authorizationEndpoint;
+    let sessionKeyBuf;
+    try {
+      ({ authorizationEndpoint } = await oidcCfg.getValidatedDiscovery());
+      sessionKeyBuf = await oidcCfg.sessionSecretHolder.getKeyBuffer();
+    } catch {
+      res.writeHead(502, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify({ ok: false, code: 'oidc-provider-error', message: 'Unable to initiate OIDC login' }));
+      return;
+    }
     const state = randomBytes(32).toString('base64url');
     const nonce = randomBytes(32).toString('base64url');
     const codeVerifier = randomBytes(32).toString('base64url');
     const codeChallenge = createHash('sha256').update(codeVerifier, 'ascii').digest('base64url');
     const secure = transport.secure;
+    // Bind transaction cookie to current issuer + clientId so provider changes mid-login never forward codes across IdPs.
     const txToken = signCookiePayload(
-      { state, nonce, codeVerifier, returnTo, exp: Math.floor(Date.now() / 1000) + TX_TTL_SEC },
-      oidcCfg.sessionSecretHolder.getKeyBuffer(),
+      {
+        iss: oidcCfg.issuer,
+        cid: oidcCfg.clientId,
+        state,
+        nonce,
+        codeVerifier,
+        returnTo,
+        exp: Math.floor(Date.now() / 1000) + TX_TTL_SEC,
+      },
+      sessionKeyBuf,
     );
     const authUrl = new URL(authorizationEndpoint);
     authUrl.searchParams.set('response_type', 'code');
@@ -721,9 +763,22 @@ export function createBrowserAuthHandler(config = null) {
     const state = reqUrl.searchParams.get('state') || '';
     const cookies = parseCookies(req?.headers?.cookie || '');
     const txRaw = cookies[txCookieName(secure)];
-    const sessionKeyBuf = oidcCfg.sessionSecretHolder.getKeyBuffer();
+    let sessionKeyBuf;
+    try {
+      sessionKeyBuf = await oidcCfg.sessionSecretHolder.getKeyBuffer();
+    } catch {
+      res.writeHead(502, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify({ ok: false, code: 'oidc-provider-error', message: 'Unable to complete OIDC login' }));
+      return;
+    }
     const tx = verifyCookiePayload(txRaw, sessionKeyBuf);
-    const stateMatchesTx = Boolean(tx && state && safeEqualText(state, tx.state));
+    const stateMatchesTx = Boolean(
+      tx
+      && state
+      && safeEqualText(state, tx.state)
+      && safeEqualText(tx.iss, oidcCfg.issuer)
+      && safeEqualText(tx.cid, oidcCfg.clientId),
+    );
     const oauthErr = reqUrl.searchParams.get('error');
     if (oauthErr) {
       const safeErr = /^[A-Za-z0-9._-]{1,64}$/u.test(oauthErr) ? oauthErr : 'access_denied';
@@ -744,33 +799,43 @@ export function createBrowserAuthHandler(config = null) {
       return;
     }
 
-    const { tokenEndpoint, jwksUri } = await oidcCfg.getValidatedDiscovery();
-    const form = new URLSearchParams({
-      grant_type: 'authorization_code',
-      code,
-      redirect_uri: oidcCfg.redirectUri,
-      client_id: oidcCfg.clientId,
-      code_verifier: tx.codeVerifier,
-    });
-    const tokHeaders = {
-      'Content-Type': 'application/x-www-form-urlencoded',
-      Accept: 'application/json',
-    };
-    const currentClientSecret = oidcCfg.clientSecretHolder.getString();
-    if (currentClientSecret) {
-      const basicCreds = Buffer.from(
-        `${encodeFormBasicPart(oidcCfg.clientId)}:${encodeFormBasicPart(currentClientSecret)}`,
-        'utf8',
-      ).toString('base64');
-      tokHeaders.Authorization = ['Basic', basicCreds].join(' ');
+    let tokenEndpoint;
+    let jwksUri;
+    let currentClientSecret;
+    let tokRes;
+    try {
+      ({ tokenEndpoint, jwksUri } = await oidcCfg.getValidatedDiscovery());
+      currentClientSecret = await oidcCfg.clientSecretHolder.getString();
+      const form = new URLSearchParams({
+        grant_type: 'authorization_code',
+        code,
+        redirect_uri: oidcCfg.redirectUri,
+        client_id: oidcCfg.clientId,
+        code_verifier: tx.codeVerifier,
+      });
+      const tokHeaders = {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Accept: 'application/json',
+      };
+      if (currentClientSecret) {
+        const basicCreds = Buffer.from(
+          `${encodeFormBasicPart(oidcCfg.clientId)}:${encodeFormBasicPart(currentClientSecret)}`,
+          'utf8',
+        ).toString('base64');
+        tokHeaders.Authorization = ['Basic', basicCreds].join(' ');
+      }
+      tokRes = await oidcCfg.doFetch(tokenEndpoint, {
+        method: 'POST',
+        headers: tokHeaders,
+        body: form.toString(),
+        redirect: 'error',
+        signal: AbortSignal.timeout(10_000),
+      });
+    } catch {
+      res.writeHead(502, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'Set-Cookie': clearTx });
+      res.end(JSON.stringify({ ok: false, code: 'oidc-provider-error', message: 'OIDC identity provider error' }));
+      return;
     }
-    const tokRes = await oidcCfg.doFetch(tokenEndpoint, {
-      method: 'POST',
-      headers: tokHeaders,
-      body: form.toString(),
-      redirect: 'error',
-      signal: AbortSignal.timeout(10_000),
-    });
     if (!tokRes || !tokRes.ok) {
       try { await tokRes?.body?.cancel?.(); } catch {}
       res.writeHead(401, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'Set-Cookie': clearTx });
@@ -829,23 +894,22 @@ export function createBrowserAuthHandler(config = null) {
       res.end(JSON.stringify({ ok: false, code: 'oidc-email-unverified', message: 'OIDC email claim must be verified (email_verified: true)' }));
       return;
     }
-    const exactPrincipal = typeof idClaims[oidcCfg.subjectClaim] === 'string'
-      ? idClaims[oidcCfg.subjectClaim].trim()
+    const rawSubjectVal = typeof idClaims[oidcCfg.subjectClaim] === 'string'
+      ? idClaims[oidcCfg.subjectClaim]
       : '';
-    if (!exactPrincipal || !isPrincipalAllowed(exactPrincipal, oidcCfg.allowRule)) {
+    const admissionClaimVal = oidcCfg.subjectClaim === 'sub' ? rawSubjectVal : rawSubjectVal.trim();
+    if (!admissionClaimVal || !admissionClaimVal.trim() || !isPrincipalAllowed(admissionClaimVal, oidcCfg.allowRule)) {
       res.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'Set-Cookie': clearTx });
       res.end(JSON.stringify({ ok: false, code: 'oidc-unauthorized', message: 'Authenticated identity is not authorized for this Gateway' }));
       return;
     }
 
-    // Scope OIDC ownership identities to their issuer so subjects from distinct IdPs cannot collide in Gateway ownership checks.
-    const scopedPrincipal = oidcCfg.subjectClaim === 'email'
-      ? exactPrincipal
-      : `${oidcCfg.issuer}#${exactPrincipal}`;
+    // Always key Gateway resource ownership by issuer + immutable OIDC `sub` (never a mutable email/username).
+    const scopedPrincipal = `${oidcCfg.issuer}#${idClaims.sub}`;
     const sessionVal = signCookiePayload(
       {
         principal: scopedPrincipal,
-        claimVal: exactPrincipal,
+        claimVal: admissionClaimVal,
         pol: oidcCfg.policyHash,
         exp: Math.floor(Date.now() / 1000) + oidcCfg.sessionTtlSec,
       },

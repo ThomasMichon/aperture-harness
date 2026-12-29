@@ -1272,9 +1272,9 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
       const oidcAddr = await oidcHub.listen(0, '127.0.0.1');
       const oidcBase = `http://127.0.0.1:${oidcAddr.port}`;
 
-      // Mismatched discovery issuer fails closed before redirecting.
+      // Mismatched discovery issuer fails closed with sanitized 502 before redirecting.
       forceBadDiscoveryIssuer = true;
-      assert.equal((await fetch(`${oidcBase}/auth/login?next=%2Fui%2F`, { redirect: 'manual' })).status, 500);
+      assert.equal((await fetch(`${oidcBase}/auth/login?next=%2Fui%2F`, { redirect: 'manual' })).status, 502);
       forceBadDiscoveryIssuer = false;
 
       const uiRedir = await fetch(`${oidcBase}/ui/`, { redirect: 'manual' });

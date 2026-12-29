@@ -442,8 +442,8 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
     const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
     const embeddedToken = ${JSON.stringify(safeEmbeddedToken)};
     const uiAuthMode = ${JSON.stringify(safeAuthMode)};
-    const launchToken = hashParams.get('token') || embeddedToken || '';
-    let directBearer = hashParams.get('bearer') || '';
+    const launchToken = uiAuthMode === 'sso' ? '' : (hashParams.get('token') || embeddedToken || '');
+    let directBearer = uiAuthMode === 'sso' ? '' : (hashParams.get('bearer') || '');
     if (hashParams.get('token') || hashParams.get('bearer')) {
       history.replaceState(null, '', window.location.pathname + window.location.search);
     }
