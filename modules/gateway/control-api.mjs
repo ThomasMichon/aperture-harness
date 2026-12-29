@@ -18,6 +18,16 @@ export const MAX_CONTROL_REPLY_BYTES = 16 * 1024 * 1024;
 //   - Schema-driven MCP toolset (`gateway mcp`)
 export const CONTROL_OPERATIONS = Object.freeze([
   {
+    op: 'sessions.registerNative',
+    mcpName: 'aperture_sessions_register_native',
+    mutating: true,
+    description: 'Register a native Session created by its authenticated AHP Host.',
+    inputSchema: {
+      type: 'object', required: ['sessionId', 'hostId'],
+      properties: { sessionId: { type: 'string' }, hostId: { type: 'string' } },
+    },
+  },
+  {
     op: 'sessions.checkRestoreAuthority',
     mcpName: 'aperture_sessions_check_restore_authority',
     mutating: false,
@@ -707,6 +717,8 @@ export const CONTROL_OPERATIONS = Object.freeze([
       properties: {
         threadId: { type: 'string' },
         status: { type: 'string', enum: ['pending', 'answered', 'superseded', 'stale'] },
+        limit: { type: 'integer', minimum: 1, maximum: 100 },
+        cursor: { type: 'integer', minimum: 0 },
       },
     },
   },
@@ -1206,6 +1218,38 @@ export function createControlPlane({
       let result;
 
       switch (op) {
+        case 'sessions.registerNative': {
+          const host = store.getHost(params.hostId);
+          if (!host) throw new StateStoreError('not-found', 'AHP Host is not registered');
+          assertMachineAuthorized(host.machineId, actor, admin);
+          if (actor.machineId !== host.machineId || !isAuthenticatedProviderPrincipal?.({
+            service: host.service, role: host.role, machineId: host.machineId, principal: actor.principal,
+          })) {
+            throw new StateStoreError('forbidden', 'Only the registered AHP Host can register native Sessions');
+          }
+          result = await withSessionLifecycleLock(params.sessionId, () => {
+            const existing = store.getSession(params.sessionId);
+            if (existing) {
+              assertForumWorkerAuthority(existing.sessionId);
+              if (existing.machineId !== host.machineId || existing.metadata?.hostId !== host.hostId
+                || existing.metadata?.nativeCreated !== true || existing.owner !== actor.principal
+                || !['active', 'idle'].includes(existing.status)) {
+                throw new StateStoreError('conflict', 'Native registration cannot replace an existing Session');
+              }
+              return { sessionId: existing.sessionId };
+            }
+            const session = store.upsertSession({
+              sessionId: params.sessionId, machineId: host.machineId, owner: actor.principal, provider: 'ahp',
+              metadata: {
+                nativeCreated: true, hostId: host.hostId, computeId: host.computeId,
+                hostService: host.service, hostRole: host.role, hostAcknowledged: true, instantiationComplete: true,
+                sessionUri: `ahp-session:/${params.sessionId}`,
+              },
+            });
+            return { sessionId: session.sessionId };
+          });
+          break;
+        }
         case 'sessions.checkRestoreAuthority': {
           const sess = store.getSession(params.sessionId);
           if (!sess) throw new StateStoreError('not-found', 'Session not found');
@@ -1416,7 +1460,9 @@ export function createControlPlane({
           if (requestedSessionId) {
             const existingById = store.getSession(requestedSessionId);
             if (existingById) {
+              assertMachineAuthorized(existingById.machineId, actor, admin);
               assertOwnedOrAdmin(existingById, actor, admin, `session "${requestedSessionId}"`);
+              assertForumWorkerAuthority(requestedSessionId);
               if (
                 existingById.machineId !== host.machineId
                 || (existingById.metadata?.hostId && existingById.metadata.hostId !== host.hostId)
@@ -1441,6 +1487,8 @@ export function createControlPlane({
                 && s.metadata?.instantiationFailed !== true,
             );
             if (!existingSession) return null;
+            assertMachineAuthorized(existingSession.machineId, actor, admin);
+            assertForumWorkerAuthority(existingSession.sessionId);
             if (existingSession.metadata?.hostId && existingSession.metadata.hostId !== host.hostId) {
               throw new StateStoreError(
                 'conflict',
@@ -1473,6 +1521,7 @@ export function createControlPlane({
             if (firstRes.host.hostId !== host.hostId || (requestedSessionId && firstRes.session.sessionId !== requestedSessionId)) {
               throw new StateStoreError('conflict', `Concurrent idempotency key "${idemKey}" conflict`);
             }
+            assertForumWorkerAuthority(firstRes.session.sessionId);
             result = { ...firstRes, deduplicated: true };
             break;
           }
@@ -1496,6 +1545,7 @@ export function createControlPlane({
             const preExistingSession = deterministicSessionId ? store.getSession(deterministicSessionId) : null;
             if (preExistingSession) {
               assertOwnedOrAdmin(preExistingSession, actor, admin, `session "${deterministicSessionId}"`);
+              assertForumWorkerAuthority(deterministicSessionId);
               if (preExistingSession.metadata?.pendingMigrationTargetHostId) {
                 throw new StateStoreError(
                   'conflict',
@@ -1563,9 +1613,19 @@ export function createControlPlane({
             if (cachedAfterAck) return cachedAfterAck;
 
             const sessionId = hostReply.sessionId.trim();
+            if (deterministicSessionId && sessionId !== deterministicSessionId) {
+              throw new StateStoreError('conflict', 'Host did not acknowledge the requested Session ID');
+            }
+            return deterministicSessionId
+              ? finalizeInstantiation(sessionId, hostReply, venueIds)
+              : withSessionLifecycleLock(sessionId, () => finalizeInstantiation(sessionId, hostReply, venueIds));
+          };
+
+          const finalizeInstantiation = async (sessionId, hostReply, venueIds) => {
             const existingAfterAck = store.getSession(sessionId);
             if (existingAfterAck) {
               assertOwnedOrAdmin(existingAfterAck, actor, admin, `session "${sessionId}"`);
+              assertForumWorkerAuthority(sessionId);
               if (
                 existingAfterAck.machineId !== host.machineId
                 || (existingAfterAck.metadata?.hostId && existingAfterAck.metadata.hostId !== host.hostId)
@@ -1622,6 +1682,7 @@ export function createControlPlane({
               for (const vid of venueIds) {
                 const isNewForAttempt = !preExistingVenueIds.has(vid);
                 const att = await withVenueLock(vid, async () => {
+                  assertForumWorkerAuthority(sessionId);
                   const resAtt = store.attachVenue({
                     sessionId: session.sessionId,
                     hostId: host.hostId,

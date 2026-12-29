@@ -1,5 +1,6 @@
+import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { isSafeMetadataIdentifier, scrubSessionExcerpt } from '../excerpt-scrubber.mjs';
@@ -107,17 +108,45 @@ function assertSafeDatabasePaths(path) {
   }
 }
 
+function makeSnapshotStagingPrivate(path) {
+  if (process.platform !== 'win32') {
+    chmodSync(path, 0o700);
+    return;
+  }
+  const root = process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows';
+  const script = `
+    $ErrorActionPreference = 'Stop'
+    $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
+    $acl = [Security.AccessControl.DirectorySecurity]::new()
+    $acl.SetAccessRuleProtection($true, $false)
+    $rule = [Security.AccessControl.FileSystemAccessRule]::new(
+      $user, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+    $acl.AddAccessRule($rule)
+    [IO.Directory]::SetAccessControl($env:APERTURE_SNAPSHOT_STAGING, $acl)
+  `.trim();
+  const encoded = Buffer.from(script, 'utf16le').toString('base64');
+  const secured = spawnSync(join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+    ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], {
+      env: { ...process.env, APERTURE_SNAPSHOT_STAGING: path }, windowsHide: true, timeout: 5000, encoding: 'utf8',
+    });
+  if (secured.error || secured.status !== 0) {
+    throw makeError('unsafe-path', 'Could not restrict Forum snapshot staging to its owner');
+  }
+}
+
 function writeDatabaseSnapshot(db, destination) {
   const path = resolve(destination);
   const dir = dirname(path);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const temporary = join(dir, `.forum-${randomUUID().slice(0, 12)}.part`);
+  const staging = mkdtempSync(join(dir, '.forum-'));
+  const temporary = join(staging, 'snapshot');
   try {
+    makeSnapshotStagingPrivate(staging);
     db.prepare('VACUUM INTO ?').run(temporary);
-    tightenPrivateFile(temporary);
+    if (process.platform !== 'win32') chmodSync(temporary, 0o600);
     linkSync(temporary, path);
   } finally {
-    rmSync(temporary, { force: true });
+    rmSync(staging, { recursive: true, force: true });
   }
   return path;
 }
@@ -664,13 +693,34 @@ export function openForumStore(dbPath, {
     return page;
   }
 
-  function listSteeringCards({ threadId = null, status = null } = {}) {
-    const clauses = [];
-    const params = [];
+  function listSteeringCards({ threadId = null, status = null, limit = 20, cursor = 0 } = {}) {
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100 || !Number.isSafeInteger(cursor) || cursor < 0) {
+      throw makeError('invalid-input', 'Steering Card history needs a limit from 1 to 100 and a non-negative integer cursor');
+    }
+    const clauses = ['rowid > ?'];
+    const params = [cursor];
     if (threadId) { clauses.push('thread_id = ?'); params.push(assertSafeId(threadId, 'threadId')); }
-    if (status) { clauses.push('status = ?'); params.push(status); }
-    const sql = `SELECT doc_json FROM forum_steering_cards${clauses.length ? ` WHERE ${clauses.join(' AND ')}` : ''} ORDER BY created_at ASC`;
-    return db.prepare(sql).all(...params).map(r => JSON.parse(String(r.doc_json)));
+    if (status) {
+      if (!STEERING_CARD_STATUSES.has(status)) throw makeError('invalid-input', 'Invalid Steering Card status');
+      clauses.push('status = ?');
+      params.push(status);
+    }
+    const rows = db.prepare(`SELECT rowid AS cursor, doc_json FROM forum_steering_cards
+      WHERE ${clauses.join(' AND ')} ORDER BY rowid LIMIT ?`).iterate(...params, limit + 1);
+    const cards = [];
+    let used = 0;
+    let last = cursor;
+    for (const row of rows) {
+      const bytes = Buffer.byteLength(row.doc_json) + 1;
+      if (cards.length >= limit || (cards.length && used + bytes > MAX_HISTORY_BYTES_PER_KIND)) {
+        return { cards, nextCursor: last };
+      }
+      if (bytes > MAX_HISTORY_BYTES_PER_KIND) throw makeError('history-entry-too-large', 'Stored card exceeds the history response budget');
+      cards.push(JSON.parse(row.doc_json));
+      used += bytes;
+      last = row.cursor;
+    }
+    return { cards, nextCursor: null };
   }
 
   function getSteeringCard(cardId) {
@@ -1444,9 +1494,14 @@ export function openForumStore(dbPath, {
           const input = { ...JSON.parse(record.doc_json), body: cardAnswerBody(latest, staleReason), payload: { cardId, kind: latest.kind, ...answer } };
           db.prepare('UPDATE forum_inputs SET doc_json = ? WHERE input_id = ?').run(JSON.stringify(input), latest.answerInputId);
         }
+        const awaitingCards = thr.conversationStatus === 'awaiting-operator' && db.prepare(`
+          SELECT 1 FROM forum_steering_cards WHERE thread_id = ? AND
+            (status = 'pending' OR (status = 'answered' AND json_extract(doc_json, '$.handoffPending') = 1))
+          LIMIT 1
+        `).get(thr.threadId);
         if (!staleReason) saveThread({
           ...thr,
-          conversationStatus: thr.conversationStatus === 'awaiting-operator' ? 'triaged' : thr.conversationStatus,
+          conversationStatus: thr.conversationStatus === 'awaiting-operator' && !awaitingCards ? 'triaged' : thr.conversationStatus,
           ...(latest.kind === 'worker-blocking' ? {
             executionStatus: 'queued',
             statusChip: 'Steer answered · queued for worker resume',

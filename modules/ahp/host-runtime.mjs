@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { hostname } from 'node:os';
@@ -947,6 +947,7 @@ export async function startProductionAhpHost({
   vaultTargetUrl = 'https://api.github.com',
   githubTokenEnv = null,
   sdkDir = null,
+  loadSdkPackages = loadAhpSdkPackages,
   onLog = null,
 } = {}) {
   if (!connector || !hostId || !machineId || !workspace || !baseDir) {
@@ -1085,9 +1086,7 @@ export async function startProductionAhpHost({
         getSession: () => resumedRef,
         dispatchContinuation,
         onLog: log,
-      }, !checkCentralOwnership);
-      if (!restored) throw new Error('Session is suspended; resume it through Gateway');
-      return restored;
+      });
       resumedRef = await client.resumeSession(targetSessionId, {
         ...config,
         tools: {
@@ -1105,7 +1104,9 @@ export async function startProductionAhpHost({
         entry.published = true;
       }
       return entry;
-    });
+    }, !checkCentralOwnership);
+    if (!restored) throw new Error('Session is suspended; resume it through Gateway');
+    return restored;
   }
 
   async function reconcileActiveSessions() {
@@ -1209,7 +1210,7 @@ export async function startProductionAhpHost({
 
     initPromise = (async () => {
       const copilotToken = await acquireCopilotToken();
-      if (!sdkPackages) sdkPackages = await loadAhpSdkPackages({ sdkDir });
+      if (!sdkPackages) sdkPackages = await loadSdkPackages({ sdkDir });
 
       // Recycle idle client cleanly and clear stale session/idempotency caches.
       if (host || client) {
@@ -1240,7 +1241,22 @@ export async function startProductionAhpHost({
         allowCreatingNewSessions: true,
         createSession: async ({ config }) => {
           if (hostDraining) throw new Error('Host is draining');
-          return createManagedSession({ config });
+          const session = await createManagedSession({ sessionId: `sess-${randomUUID()}`, config });
+          try {
+            await controlClient.call('sessions.registerNative', { hostId, sessionId: session.sessionId });
+            return session;
+          } catch (err) {
+            await sessionLifecycle.suspend(session.sessionId, async () => {
+              try {
+                await session.destroy();
+                sessionCache.delete(session.sessionId);
+                return { ok: true };
+              } catch {
+                return { ok: false };
+              }
+            });
+            throw err;
+          }
         },
         resumeSession: async ({ sessionId, config }) => (await resumeManagedSession(sessionId, { config, publish: false, checkCentralOwnership: true })).session,
         onExit: exit => log({ event: 'ahp-host-exit', hostId, exit }),

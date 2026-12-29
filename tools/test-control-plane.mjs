@@ -1596,7 +1596,7 @@ test('Web UI layout containment invariants prevent sidebar, drawer, toolbar, and
   assert.match(html, /hostId === '__auto__'/u);
 });
 
-test('Location-agnostic session state export/import and cross-host sessions.resume migration', async () => {
+test('[os-boundary] Location-agnostic session state export/import and cross-host sessions.resume migration', async () => {
   const { exportSessionStateFiles, importSessionStateFiles } = await import('../modules/ahp/host-runtime.mjs');
   const tmp = mkdtempSync(join(tmpdir(), 'aperture-migrate-'));
   try {
