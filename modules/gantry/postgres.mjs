@@ -214,15 +214,16 @@ def check_storage_conflicts():
     rc, out, err = run_oci(["ps", "-a", "--format", "{{.Names}}"], timeout=20)
     if rc != 0:
         raise RuntimeError(f"Failed enumerating containers for storage-conflict check: {err or out}")
+    predecessors = []
     if not out:
-        return
+        return predecessors
     for other in [ln.strip() for ln in out.splitlines() if ln.strip()]:
         if other == name:
             continue
         info = inspect_container(other)
         if not info:
             continue
-        # Clean up owned stopped backup predecessors left behind if a prior reconciliation failed after swap.
+        # Preserve owned stopped backup predecessors until replacement health checks pass (never delete rollback early!).
         if (
             other.startswith(f"{name}-prev-")
             and info["managed"]
@@ -230,9 +231,7 @@ def check_storage_conflicts():
             and info["namespace"] == spec["namespace"]
             and not info["running"]
         ):
-            rc_rm, out_rm, err_rm = run_oci(["rm", "-f", other], timeout=20)
-            if rc_rm != 0:
-                raise RuntimeError(f"Failed cleaning up stopped predecessor '{other}': {err_rm or out_rm}")
+            predecessors.append(other)
             continue
         for m in info["mounts"]:
             src = m.get("Source") or m.get("source") or ""
@@ -243,6 +242,7 @@ def check_storage_conflicts():
                 raise RuntimeError(
                     f"Storage conflict: '{other}' (namespace={info['namespace']}) already mounts {real_src}"
                 )
+    return sorted(predecessors)
 
 def ensure_internal_network(net_name):
     rc, out, err = run_oci(["network", "inspect", "--format", "json", net_name], timeout=20)
@@ -311,6 +311,11 @@ def restore_backup(bname):
 # Perform all host secret, storage-isolation, and network/pod safety checks BEFORE any no-op return.
 spec["dataDir"] = os.path.expanduser(spec["dataDir"])
 spec["passwordFile"] = os.path.expanduser(spec["passwordFile"])
+# Expand any ~/... mount source paths inside run_args on the remote host before spawning the container.
+for idx in range(len(run_args) - 1):
+    if run_args[idx] == "-v" and isinstance(run_args[idx + 1], str) and run_args[idx + 1].startswith("~/"):
+        parts = run_args[idx + 1].split(":", 1)
+        run_args[idx + 1] = os.path.expanduser(parts[0]) + (":" + parts[1] if len(parts) > 1 else "")
 os.makedirs(spec["dataDir"], mode=0o700, exist_ok=True)
 if not os.path.isfile(spec["passwordFile"]):
     raise RuntimeError(f"Missing PostgreSQL secret file: {spec['passwordFile']}")
@@ -318,7 +323,7 @@ pw_mode = stat.S_IMODE(os.stat(spec["passwordFile"]).st_mode)
 if (pw_mode & 0o077) != 0:
     raise RuntimeError(f"Refusing group/other-readable PostgreSQL secret file (mode {oct(pw_mode)}): {spec['passwordFile']}")
 
-check_storage_conflicts()
+leftover_predecessors = check_storage_conflicts()
 
 if spec.get("podName"):
     verify_pod_isolation(spec["podName"])
@@ -335,6 +340,8 @@ if existing:
     if existing["running"] and existing["configHash"] == config_hash:
         ready, msg = check_pg_ready_and_auth(name)
         if ready:
+            for pred in leftover_predecessors:
+                run_oci(["rm", "-f", pred], timeout=20)
             print(json.dumps({"ok": True, "action": "noop", "engine": engine_name, "containerName": name, "configHash": config_hash}))
             sys.exit(0)
 
@@ -355,6 +362,11 @@ if existing:
             except Exception:
                 pass
         raise RuntimeError(f"Failed renaming previous PostgreSQL container: {err}")
+    renamed = True
+elif leftover_predecessors:
+    # Recover orphaned predecessor as the rollback target if a prior replacement died before creating canonical container!
+    backup_name = leftover_predecessors[-1]
+    leftover_predecessors = leftover_predecessors[:-1]
     renamed = True
 
 created_by_us = False
@@ -384,6 +396,8 @@ except Exception:
             pass
     raise
 
+for pred in leftover_predecessors:
+    run_oci(["rm", "-f", pred], timeout=20)
 if renamed:
     rc_rm, out_rm, err_rm = run_oci(["rm", "-f", backup_name], timeout=20)
     if rc_rm != 0:

@@ -63,8 +63,42 @@ const FORBIDDEN_EXPAND_DDL_RE = new RegExp(
   `\\b(?:DROP\\s+${SQL_IDENT}|TRUNCATE\\s+(?:TABLE\\s+)?${SQL_IDENT}|ALTER\\s+TABLE\\s+[\\s\\S]*?\\b(?:SET\\s+SCHEMA\\b|DETACH\\s+PARTITION\\b|DROP\\s+(?:COLUMN\\s+)?(?:IF\\s+EXISTS\\s+)?${SQL_IDENT}|RENAME\\s+(?:TO\\b|COLUMN\\b|CONSTRAINT\\b|${SQL_IDENT}\\s+TO\\b)|ALTER\\s+(?:COLUMN\\s+)?${SQL_IDENT}\\s+(?:(?:SET\\s+DATA\\s+)?TYPE|SET\\s+NOT\\s+NULL)\\b))`,
   'iu',
 );
-// Reject ADD [COLUMN] ... NOT NULL without a backward-compatible DEFAULT during expand migrations.
-const ADD_COLUMN_CLAUSE_RE = /\bADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(?:"(?:""|[^"])+"|[^\s,;()]+)\s+[^,;]+/giu;
+// Splits top-level SQL clauses on `,` or `;` while respecting parentheses (e.g. NUMERIC(10,2)) and quoted strings.
+function splitTopLevelSqlClauses(sql) {
+  const out = [];
+  let cur = '';
+  let depth = 0;
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < sql.length; i++) {
+    const ch = sql[i];
+    const next = sql[i + 1];
+    if (inSingle) {
+      cur += ch;
+      if (ch === "'" && next === "'") { cur += next; i++; continue; }
+      if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (inDouble) {
+      cur += ch;
+      if (ch === '"' && next === '"') { cur += next; i++; continue; }
+      if (ch === '"') inDouble = false;
+      continue;
+    }
+    if (ch === "'") { inSingle = true; cur += ch; continue; }
+    if (ch === '"') { inDouble = true; cur += ch; continue; }
+    if (ch === '(') { depth++; cur += ch; continue; }
+    if (ch === ')') { depth = Math.max(0, depth - 1); cur += ch; continue; }
+    if (depth === 0 && (ch === ',' || ch === ';')) {
+      if (cur.trim()) out.push(cur.trim());
+      cur = '';
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim()) out.push(cur.trim());
+  return out;
+}
 
 export const GATEWAY_RELATIONAL_MIGRATIONS = Object.freeze([
   {
@@ -236,12 +270,12 @@ export function validateMigrationPlan(migrations = GATEWAY_RELATIONAL_MIGRATIONS
         throw new Error(`Expand-phase migration ${m.id} contains forbidden destructive DDL that breaks N-1/N+1 rollback safety`);
       }
       if (/\bALTER\s+TABLE\b/iu.test(stripped)) {
-        ADD_COLUMN_CLAUSE_RE.lastIndex = 0;
-        let match;
-        while ((match = ADD_COLUMN_CLAUSE_RE.exec(stripped)) !== null) {
-          const clause = match[0];
-          if (/\bNOT\s+NULL\b/iu.test(clause) && !/\bDEFAULT\b/iu.test(clause)) {
-            throw new Error(`Expand-phase migration ${m.id} adds a NOT NULL column without a backward-compatible DEFAULT`);
+        for (const clause of splitTopLevelSqlClauses(stripped)) {
+          if (/\bADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(?:"(?:""|[^"])+"|[^\s,;()]+)/iu.test(clause)
+            && !/\bADD\s+(?:CONSTRAINT|PRIMARY\s+KEY|UNIQUE|CHECK|FOREIGN\s+KEY)\b/iu.test(clause)) {
+            if (/\bNOT\s+NULL\b/iu.test(clause) && !/\bDEFAULT\b/iu.test(clause)) {
+              throw new Error(`Expand-phase migration ${m.id} adds a NOT NULL column without a backward-compatible DEFAULT`);
+            }
           }
         }
       }

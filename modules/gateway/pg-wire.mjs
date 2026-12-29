@@ -20,6 +20,9 @@ function pbkdf2Async(password, salt, iterations, keylen, digest) {
 const SASLPREP_MAP_NOTHING_RE = /[\u00AD\u034F\u1806\u180B-\u180D\u200B-\u200D\u2060\uFE00-\uFE0F\uFEFF]/gu;
 const SASLPREP_NON_ASCII_SPACE_RE = /[\u00A0\u1680\u2000-\u200A\u202F\u205F\u3000]/gu;
 const SASLPREP_PROHIBITED_RE = /[\u0000-\u001F\u007F-\u009F\u06DD\u070F\u180E\u200E\u200F\u202A-\u202E\u2061-\u2063\u206A-\u206F\uD800-\uDFFF\uE000-\uF8FF\uFDD0-\uFDEF\uFFF9-\uFFFF]/u;
+// RFC 3454 Section 6 Bidirectional rules (RandALCat vs LCat).
+const SASLPREP_RANDAL_RE = /[\u05BE\u05C0\u05C3\u05D0-\u05EA\u05F0-\u05F4\u061B\u061F\u0621-\u063A\u0640-\u064A\u066D-\u066F\u0671-\u06D5\u06DD\u06E5-\u06E6\u06FA-\u06FE\u0700-\u070D\u0710\u0712-\u072C\u0780-\u07A5\u07B1\uFB1D\uFB1F-\uFB28\uFB2A-\uFB36\uFB38-\uFB3C\uFB3E\uFB40-\uFB41\uFB43-\uFB44\uFB46-\uFBB1\uFBD3-\uFD3D\uFD50-\uFD8F\uFD92-\uFDC7\uFDF0-\uFDFC\uFE70-\uFE74\uFE76-\uFEFC]/u;
+const SASLPREP_LCAT_RE = /[A-Za-z\u00AA\u00B5\u00BA\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u0236\u0250-\u02C1\u0386-\u0587]/u;
 
 function saslPrepPassword(rawPassword) {
   const s = String(rawPassword ?? '');
@@ -30,6 +33,17 @@ function saslPrepPassword(rawPassword) {
     .replace(SASLPREP_NON_ASCII_SPACE_RE, ' ')
     .normalize('NFKC');
   if (SASLPREP_PROHIBITED_RE.test(mapped)) return s;
+  // RFC 3454 Section 6: if string contains RandALCat, it must NOT contain LCat and must start & end with RandALCat.
+  if (SASLPREP_RANDAL_RE.test(mapped)) {
+    const chars = [...mapped];
+    if (
+      SASLPREP_LCAT_RE.test(mapped)
+      || !SASLPREP_RANDAL_RE.test(chars[0] || '')
+      || !SASLPREP_RANDAL_RE.test(chars[chars.length - 1] || '')
+    ) {
+      return s;
+    }
+  }
   return mapped;
 }
 
@@ -484,14 +498,27 @@ export async function createPgWireClient({
     return run;
   }
 
+  function readMessageWithDeadline(qDeadlineMs) {
+    const remMs = qDeadlineMs - Date.now();
+    if (remMs <= 0) {
+      const err = new Error(`PostgreSQL query deadline exceeded (${queryTimeoutMs} ms)`);
+      fatalErr = err;
+      closed = true;
+      try { sock.destroy(err); } catch { /* Best-effort socket destroy. */ }
+      return Promise.reject(err);
+    }
+    return nextMessage(remMs);
+  }
+
   async function execSimpleUnlocked(sql) {
+    const qDeadlineMs = Date.now() + queryTimeoutMs;
     sock.write(frameMessage('Q', encodeCString(sql)));
     let cols = [];
     const rows = [];
     let errObj = null;
     let commandTag = null;
     while (true) {
-      const msg = await nextMessage();
+      const msg = await readMessageWithDeadline(qDeadlineMs);
       if (msg.type === 'T') cols = parseRowDescription(msg.payload);
       else if (msg.type === 'D') rows.push(parseDataRow(msg.payload, cols));
       else if (msg.type === 'C') commandTag = msg.payload.subarray(0, Math.max(0, msg.payload.length - 1)).toString('utf8');
@@ -504,6 +531,7 @@ export async function createPgWireClient({
 
   async function queryUnlocked(sql, params = []) {
     if (!params || params.length === 0) return execSimpleUnlocked(sql);
+    const qDeadlineMs = Date.now() + queryTimeoutMs;
     const parseBody = Buffer.concat([encodeCString(''), encodeCString(sql), Buffer.from([0, 0])]);
     const paramCountBuf = Buffer.allocUnsafe(2);
     paramCountBuf.writeInt16BE(params.length, 0);
@@ -536,7 +564,7 @@ export async function createPgWireClient({
     const rows = [];
     let errObj = null;
     while (true) {
-      const msg = await nextMessage();
+      const msg = await readMessageWithDeadline(qDeadlineMs);
       if (msg.type === 'T') cols = parseRowDescription(msg.payload);
       else if (msg.type === 'D') rows.push(parseDataRow(msg.payload, cols));
       else if (msg.type === 'E') errObj = new PgWireError(parseErrorFields(msg.payload));
