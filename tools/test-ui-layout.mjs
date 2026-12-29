@@ -155,9 +155,19 @@ async function auditPage(page, label) {
       const id = el.id || el.className || el.tagName;
       const text = (el.innerText || el.value || el.placeholder || '').trim().slice(0, 40);
       const minTop = (header && !header.contains(el)) ? hdrBottom : 0;
-      // Scroll off-screen controls into view before verifying containment and hit-testing,
-      // distinguishing legitimate scrollable panes from unreachable clipping.
-      if (r.top < minTop || r.bottom > vh) {
+      const isOutsideScrollport = (rect) => {
+        if (rect.top < minTop || rect.bottom > vh || rect.left < 0 || rect.right > vw) return true;
+        for (let anc = el.parentElement; anc && anc !== document.documentElement; anc = anc.parentElement) {
+          const ast = getComputedStyle(anc);
+          const ar = anc.getBoundingClientRect();
+          if ((ast.overflowY === 'auto' || ast.overflowY === 'scroll') && (rect.top < ar.top - 1 || rect.bottom > ar.bottom + 1)) return true;
+          if ((ast.overflowX === 'auto' || ast.overflowX === 'scroll') && (rect.left < ar.left - 1 || rect.right > ar.right + 1)) return true;
+        }
+        return false;
+      };
+      // Scroll controls into view within both the viewport and any scrollable (`auto`/`scroll`) ancestors
+      // before verifying containment and hit-testing, distinguishing scrollable panes from clipping.
+      if (isOutsideScrollport(r)) {
         el.scrollIntoView({ block: 'center', inline: 'nearest' });
         r = el.getBoundingClientRect();
       }
@@ -170,14 +180,15 @@ async function auditPage(page, label) {
       if (drawer && drawer.contains(el) && drRect && drRect.width > 0 && r.right > drRect.right + 1) {
         issues.push({ kind: 'drawer-x-overflow', id, text, elRight: Math.round(r.right), drRight: Math.round(drRect.right) });
       }
-      // Verify no clipping ancestor (`overflow: hidden | clip`) clips this control horizontally or vertically.
+      // Verify no clipping (`hidden`/`clip`) or scrollport (`auto`/`scroll`) ancestor clips this control after scrolling into view.
+      const CLIP_MODES = new Set(['hidden', 'clip', 'auto', 'scroll']);
       for (let anc = el.parentElement; anc && anc !== document.documentElement; anc = anc.parentElement) {
         const ast = getComputedStyle(anc);
         const ar = anc.getBoundingClientRect();
-        if ((ast.overflowX === 'hidden' || ast.overflowX === 'clip') && (r.right > ar.right + 1 || r.left < ar.left - 1)) {
+        if (CLIP_MODES.has(ast.overflowX) && (r.right > ar.right + 1 || r.left < ar.left - 1)) {
           issues.push({ kind: 'ancestor-x-clip', id, text, ancId: anc.id || anc.className || anc.tagName, elRight: Math.round(r.right), ancRight: Math.round(ar.right) });
         }
-        if ((ast.overflowY === 'hidden' || ast.overflowY === 'clip') && (r.bottom > ar.bottom + 1 || r.top < ar.top - 1)) {
+        if (CLIP_MODES.has(ast.overflowY) && (r.bottom > ar.bottom + 1 || r.top < ar.top - 1)) {
           issues.push({ kind: 'ancestor-y-clip', id, text, ancId: anc.id || anc.className || anc.tagName, elBottom: Math.round(r.bottom), ancBottom: Math.round(ar.bottom) });
         }
       }
