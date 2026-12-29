@@ -11,6 +11,7 @@ import { resolveForumStorePath } from '../modules/gateway/cli.mjs';
 import { createGatewayConnector } from '../modules/gateway/connector.mjs';
 import { CONTROL_OPERATIONS, createControlPlane, createGatewayControlClient } from '../modules/gateway/control-api.mjs';
 import { forumArtifactScope, openForumStore, sanitizeExecutionAttachment } from '../modules/gateway/forum-store.mjs';
+import { openRoutinesAndInboxStore } from '../modules/gateway/routines-and-inbox.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
 import { createGatewayStateClient } from '../modules/gateway/state-client.mjs';
 import { dispatchStateRpc } from '../modules/gateway/state-service.mjs';
@@ -538,6 +539,50 @@ test('Venue attachment and provisioning hold the Session lifecycle lock through 
     assert.equal((await downgrade).result.thread.mode, 'Plan');
     assert.equal((await cp.dispatch({ op, params }, actor)).code, 'forbidden');
   }
+});
+
+test('Inbox backfills Forum work and applies the canonical answer before removing the card', async t => {
+  const stateStore = createGatewayStateStore();
+  const forum = openForumStore(':memory:');
+  const inbox = openRoutinesAndInboxStore(':memory:');
+  t.after(() => { inbox.close(); forum.close(); stateStore.close(); });
+  const actor = { principal: 'operator', roles: ['admin'] };
+  const old = forum.createThread({ threadId: 't'.repeat(128), title: 'Existing Forum work' });
+  const existing = await forum.emitSteeringCard({ threadId: old.threadId, ...cardDetails, kind: 'standalone',
+    proposalRevision: 1, proposalAction: 'review.apply' });
+  let transient = true;
+  let applied = 0;
+  const control = createControlPlane({
+    stateStore, getForumStore: () => forum, getRoutinesStore: () => inbox, listLiveProviders: () => [],
+    steeringDecisionHandlers: new Map([['review.apply', {
+      resolveRevisions: () => ({ proposalRevision: 1, targetRevisions: {} }),
+      commit: ({ answers }) => {
+        assert.equal(answers.answers.confirm.value, true);
+        if (transient) throw new Error('Temporary decision failure');
+        applied++;
+        return { accepted: true };
+      },
+    }]]),
+  });
+  const rpc = (op, params = {}) => callOp(control, op, params, actor);
+  const first = await rpc('inbox.query');
+  assert.ok(first.items.some(item => item.threadId === old.threadId && item.kind === 'thread'));
+  assert.equal(first.items.find(item => item.cardId === existing.card.cardId).doc.forumQuestions[0].id, 'confirm');
+  const created = await rpc('forum.threads.create', { title: 'New Forum work' });
+  assert.ok(inbox.queryInbox().items.some(item => item.threadId === created.threadId));
+  const next = await rpc('forum.steeringCards.emit', { threadId: created.threadId, ...cardDetails, kind: 'standalone',
+    proposalRevision: 1, proposalAction: 'review.apply' });
+  assert.ok(inbox.queryInbox().items.some(item => item.cardId === next.card.cardId));
+  const cardId = existing.card.cardId;
+  const failed = await control.dispatch({ op: 'inbox.answerSteeringCard', params: { cardId, answers: { confirm: true } } }, actor);
+  assert.equal(failed.ok, false);
+  assert.equal((await rpc('inbox.query', { onlySteeringCards: true })).items.find(item => item.cardId === cardId).doc.forumAnswer, true);
+  transient = false;
+  assert.equal((await rpc('inbox.answerSteeringCard', { cardId })).applied, true);
+  assert.equal(forum.getSteeringCard(cardId).answer.applied, true);
+  assert.equal(applied, 1);
+  assert.equal((await rpc('inbox.advanceSteeringTriage', { answeredCardId: cardId })).nextCard.cardId, next.card.cardId);
+  assert.ok(!inbox.queryInbox().items.some(item => item.cardId === cardId));
 });
 
 test('Steering Card listing paginates and answering one card leaves other decisions visible', async t => {
@@ -1218,9 +1263,10 @@ describe('Phase 9.1 Forum Threads, Typed Inputs, Execution Contracts, Mode Fenci
       const restrictedCtrl = createGatewayControlClient({ connector: limited });
       await assert.rejects(() => restrictedCtrl.call('forum.steeringCards.answer', answer), { code: 'forbidden' });
       assert.equal(hub.forumStore.getSteeringCard(cardId).answer, null);
-      const ans = await ctrl.call('forum.steeringCards.answer', answer);
+      const ans = await ctrl.call('inbox.answerSteeringCard', answer);
       assert.equal(ans.applied, true);
       assert.equal(ans.resumed, true);
+      assert.ok(!(await ctrl.call('inbox.query', { onlySteeringCards: true })).items.some(item => item.cardId === cardId));
       assert.equal((await ctrl.call('forum.steeringCards.answer', answer)).deduplicated, true);
       assert.equal(hub.forumStore.listInputs(threadId).length, 1);
 

@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, realpathSync, statSync } from 'node:fs';
 import { createServer as createHttpServer } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
 import {
@@ -17,6 +18,7 @@ import { createGatewayStateStore, StateStoreError } from './state-store.mjs';
 import { openResourceFence } from './resource-fence.mjs';
 import { openWriteBroker } from './write-broker.mjs';
 import { createArtifactApiHandler, openArtifactStore } from './artifact-store.mjs';
+import { openRoutinesAndInboxStore } from './routines-and-inbox.mjs';
 import { openForumStore } from './forum-store.mjs';
 import {
   createKnowledgeDistiller,
@@ -26,7 +28,6 @@ import {
 import { openWorkingWiki } from './working-wiki.mjs';
 import { createBrowserAuthHandler } from './browser-auth.mjs';
 import { dirname as dirnamePath, join as joinPath, resolve as resolvePath } from 'node:path';
-import { existsSync, realpathSync } from 'node:fs';
 import { createWs101SubprotocolInjector, renderObservatoryHtml } from './web-ui.mjs';
 
 // Aperture Gateway Tunnel Hub (container-ready, zero external dependencies).
@@ -49,6 +50,8 @@ export function createGatewayHub({
   stateBackupDir = null,
   artifactStore = null,
   artifactStoreDir = null,
+  routinesStore = null,
+  routinesStorePath = null,
   forumStore = null,
   forumStorePath = null,
   steeringDecisionHandlers,
@@ -107,6 +110,10 @@ export function createGatewayHub({
     if (canonicalizeDbIdentity(resourceFencePath) === canonicalizeDbIdentity(writeBrokerPath)) {
       throw new Error('resourceFencePath and writeBrokerPath must refer to distinct SQLite database paths');
     }
+  }
+  if (routinesStorePath !== null && (typeof routinesStorePath !== 'string' || !routinesStorePath.trim()
+    || routinesStorePath.includes('\0') || routinesStorePath.trim() === ':memory:')) {
+    throw new Error('routinesStorePath must be a non-empty file path');
   }
   if (!Number.isSafeInteger(moderatorSweepIntervalMs) || moderatorSweepIntervalMs < 1) {
     throw new Error('moderatorSweepIntervalMs must be a positive integer');
@@ -174,6 +181,55 @@ export function createGatewayHub({
 
   const ownsArtifactStore = !artifactStore && Boolean(artifactStoreDir);
   const activeArtifactStore = artifactStore || (artifactStoreDir ? openArtifactStore(artifactStoreDir) : null);
+  const derivedStatePath = statePath || activeStateStore?.statePath || null;
+  const resolvedRoutinesPath = routinesStorePath || routinesStore?.dbPath || (derivedStatePath ? `${derivedStatePath}.routines.sqlite` : null);
+  const ownsRoutinesStore = !routinesStore && Boolean(resolvedRoutinesPath);
+  let activeRoutinesStore = routinesStore || null;
+  const writerAuthority = {
+    assertWritable: () => activeStateStore.assertWritable(),
+    withWriterFence: write => activeStateStore.withWriterFence ? activeStateStore.withWriterFence(write) : write(),
+  };
+  if (activeStateStore) activeRoutinesStore?.bindWriterAuthority?.(writerAuthority);
+  let routinesReader = null;
+  let routinesClosing = false;
+  const routinesOpenRetry = new Map();
+  function getRoutinesStore(create = true) {
+    if (routinesClosing || !activeStateStore || activeStateStore.closed) return null;
+    const readOnly = activeStateStore.readOnly || activeStateStore.standby;
+    const existing = readOnly ? routinesReader : activeRoutinesStore;
+    if (existing || !resolvedRoutinesPath) return existing;
+    if ((readOnly || !create) && !existsSync(resolvedRoutinesPath)) return null;
+    const retry = routinesOpenRetry.get(readOnly);
+    if (retry && Date.now() < retry.after) return null;
+    try {
+      const store = openRoutinesAndInboxStore(resolvedRoutinesPath, { readOnly, writerAuthority });
+      routinesOpenRetry.delete(readOnly);
+      if (readOnly) routinesReader = store;
+      else {
+        activeRoutinesStore = store;
+        routinesReader?.close();
+        routinesReader = null;
+      }
+      return store;
+    } catch (err) {
+      const delay = Math.min((retry?.delay ?? 250) * 2, 30_000);
+      routinesOpenRetry.set(readOnly, { delay, after: Date.now() + delay });
+      reportStateError(err, { subsystem: 'routines-store' });
+      return null;
+    }
+  }
+  function getRoutinesStoreForInspection() {
+    const store = getRoutinesStore(false);
+    if (store) return store;
+    if (!routinesStore && !resolvedRoutinesPath) return null;
+    if (!routinesStore && resolvedRoutinesPath) {
+      try { statSync(resolvedRoutinesPath); }
+      catch (err) {
+        if (err?.code === 'ENOENT') return null;
+      }
+    }
+    throw new StateStoreError('routines-store-unavailable', 'The routines database cannot be inspected');
+  }
   const persistentStatePath = activeStateStore?.statePath || statePath;
   const resolvedForumPath = forumStorePath || (persistentStatePath ? `${persistentStatePath}.forum.sqlite` : null);
   const ownsForumStore = !forumStore && Boolean(resolvedForumPath);
@@ -571,6 +627,9 @@ export function createGatewayHub({
     executeBrokerWrite: runBrokerProviderWrite,
     verifyHostRelease,
     canRecoverWriteBroker: () => brokerRecoveryReady && !isStateRestricted(),
+    getRoutinesStore,
+    getRoutinesStoreForInspection,
+    onRoutineTickError: (err, context) => reportStateError(err, { subsystem: 'routines-tick', ...context }),
     getForumStore: () => activeForumStore || (!forumStoreError ? initializeForumStore() : null),
     getForumStoreError: () => forumStoreError,
     getArtifactStore: () => activeArtifactStore,
@@ -1062,7 +1121,10 @@ export function createGatewayHub({
                   stateStore: activeStateStore,
                   actor,
                   policy: statePolicy,
-                  backupOptions: { forumStore: activeForumStore, forumStorePath: resolvedForumPath },
+                  backupOptions: () => ({
+                    routinesStore: activeRoutinesStore, routinesStorePath: resolvedRoutinesPath,
+                    forumStore: activeForumStore, forumStorePath: resolvedForumPath,
+                  }),
                   sendData: sendStreamData,
                   closeStream: closeBuiltInStream,
                 });
@@ -1995,6 +2057,16 @@ export function createGatewayHub({
     if (browserAuthHandler && (activeAhpProxies.size > 0 || activeSseClients.size > 0)) {
       browserAuthHandler.checkSecretRotation();
     }
+    if (activeStateStore && !activeStateStore.closed && !activeStateStore.readOnly && !activeStateStore.standby) {
+      try {
+        const routines = getRoutinesStore(false);
+        if (routines && !routines.recoveryPaused?.()) {
+          controlPlane.tickRoutines({ waitForWork: false }).catch(err => reportStateError(err, { subsystem: 'routines-tick' }));
+        }
+      } catch (err) {
+        reportStateError(err, { subsystem: 'routines-recovery' });
+      }
+    }
     if (!canRunMaintenance()) return;
     if (typeof listSweepThreads === 'function' && activeModeratorCoordinator && !moderatorSweepInFlight && now >= nextModeratorSweepAt) {
       nextModeratorSweepAt = now + moderatorSweepIntervalMs;
@@ -2089,6 +2161,7 @@ export function createGatewayHub({
       brokerRecoveryReady = false;
       activeWriteBroker?.abortInFlightExecutions?.('Gateway writer ownership lost');
     },
+    get routinesStore() { return getRoutinesStore(false); },
     get forumStore() { return activeForumStore || (!forumStoreError ? initializeForumStore() : null); },
     get forumStoreError() { return forumStoreError; },
     initializeForumStore,
@@ -2133,6 +2206,8 @@ export function createGatewayHub({
       });
       maintenanceClosed = true;
       clearInterval(sweepTimer);
+      routinesClosing = true;
+      controlPlane?.stopRoutineAdmission();
       if (browserAuthHandler) {
         try { browserAuthHandler.close(); } catch {}
       }
@@ -2148,6 +2223,7 @@ export function createGatewayHub({
         if (conn.authenticated && conn.machineId) departedMachines.add(conn.machineId);
         for (const splice of conn.streams.values()) {
           if (splice.builtinSession) splice.builtinSession.onClose();
+          splice.hubConsumer?.onClose({ code: 'hub-shutdown', reason: 'Gateway is shutting down' });
         }
         conn.streams.clear();
         conn.destroy();
@@ -2155,7 +2231,7 @@ export function createGatewayHub({
       connections.clear();
       registrations.clear();
       closePromise = (async () => {
-        await Promise.allSettled([controlDrain, brokerDrain, httpDrain, ...activeHttpRequests]);
+        await Promise.allSettled([controlDrain, brokerDrain, httpDrain, controlPlane?.drainRoutines(), ...activeHttpRequests]);
         let storeErr = null;
         if (activeStateStore && !activeStateStore.closed) {
           for (const machineId of departedMachines) syncMachinePresence(machineId);
@@ -2170,6 +2246,10 @@ export function createGatewayHub({
         if (ownsWriteBroker && activeWriteBroker) {
           try { activeWriteBroker.close(); } catch (err) { if (!storeErr) storeErr = err; }
         }
+        if (ownsRoutinesStore && activeRoutinesStore) {
+          try { activeRoutinesStore.close(); } catch (err) { if (!storeErr) storeErr = err; }
+        }
+        try { routinesReader?.close(); } catch (err) { if (!storeErr) storeErr = err; }
         if (ownsForumStore && activeForumStore) {
           try { activeForumStore.close(); } catch (err) { if (!storeErr) storeErr = err; }
         }

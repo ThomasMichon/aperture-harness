@@ -24,10 +24,12 @@ const UNIT_FILES = [
   join(REPO_ROOT, 'tools', 'test-postgres-store.mjs'),
   join(REPO_ROOT, 'tools', 'test-tier2-tier3-storage.mjs'),
   join(REPO_ROOT, 'tools', 'test-control-plane.mjs'),
+  join(REPO_ROOT, 'tools', 'test-ahp.mjs'),
   join(REPO_ROOT, 'tools', 'test-ssh-and-broker.mjs'),
   join(REPO_ROOT, 'tools', 'test-containers.mjs'),
   join(REPO_ROOT, 'tools', 'test-gantry.mjs'),
   join(REPO_ROOT, 'tools', 'test-blueprint.mjs'),
+  join(REPO_ROOT, 'tools', 'test-routines-and-inbox.mjs'),
   join(REPO_ROOT, 'tools', 'test-forum-and-steering-cards.mjs'),
   join(REPO_ROOT, 'tools', 'test-router-moderator-distiller.mjs'),
   join(REPO_ROOT, 'tools', 'test-maintenance.mjs'),
@@ -42,6 +44,10 @@ const UNIT_FILES = [
   join(REPO_ROOT, 'tools', 'test-telemetry-pod.mjs'),
 ];
 const CONTAINER_FILES = [join(REPO_ROOT, 'tools', 'test-venue-process-boundary-container.mjs')];
+
+const INTEGRATION_FILES = [
+  join(REPO_ROOT, 'tools', 'test-routines-and-inbox-integration.mjs'),
+];
 
 function parseArgs(argv) {
   const opts = { tier: 'unit', ci: false, report: null, skipStartup: false, inContainer: false };
@@ -194,6 +200,7 @@ async function main() {
   if (opts.tier !== 'unit') {
     throw new Error(`Unsupported --tier "${opts.tier}" (expected: unit | container)`);
   }
+  const files = opts.inContainer ? [...UNIT_FILES, ...INTEGRATION_FILES, ...CONTAINER_FILES] : UNIT_FILES;
 
   const budgets = JSON.parse(readFileSync(join(REPO_ROOT, 'budgets.json'), 'utf8'));
   const sandboxRoot = mkdtempSync(join(tmpdir(), 'aperture-harness-sandbox-'));
@@ -205,14 +212,13 @@ async function main() {
     for (const k of Object.keys(process.env)) delete process.env[k];
     Object.assign(process.env, sandboxEnv);
     if (opts.inContainer) process.env.APERTURE_CONTAINER_FIXTURE_ROOT = '/aperture-test-fixtures';
-    const testFiles = opts.inContainer ? [...UNIT_FILES, ...CONTAINER_FILES] : UNIT_FILES;
 
     const leafCases = [runHygieneLint(sandboxEnv)];
     const suiteFailures = [];
-    const expectedFiles = new Map(testFiles.map(f => [relative(REPO_ROOT, f).replaceAll('\\', '/'), 0]));
+    const expectedFiles = new Map(files.map(f => [relative(REPO_ROOT, f).replaceAll('\\', '/'), 0]));
     const activeStacks = new Map();
     const stream = runNodeTests({
-      files: testFiles,
+      files,
       timeout: budgets.suiteMaxMs,
     });
 
