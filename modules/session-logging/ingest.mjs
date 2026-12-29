@@ -26,7 +26,8 @@ const COMPLETE_PRIVATE_KEY_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?----
 const UNTERMINATED_PRIVATE_KEY_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*/gu;
 const AUTH_SCHEME_RE = /\b(?:bearer|basic)\s+\S+/giu;
 const URL_PARAM_RE = /([?&#])([^=&#\s]+)=([^&#\s]+)/gu;
-const HEADER_SECRET_RE = /\b(authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token)\s*:\s*[^\r\n]+/giu;
+const HEADER_SECRET_RE = /\b(authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token)\s*:\s*[^\r\n]+(?:\r?\n[ \t]+[^\r\n]+)*/giu;
+const YAML_LINE_SECRET_RE = /(^[ \t]*)(["']?)(?:\$[A-Za-z0-9_]+:)?([A-Za-z0-9._%-]+)\2(\s*:(?!\/\/)[ \t]+)(?!["'\[{|>])([^\r\n]+)/gmu;
 const QUOTED_KV_SECRET_RE = /(^|[\s,;{(\[])(["']?)(?:\$[A-Za-z0-9_]+:)?([A-Za-z0-9._%-]+)\2(\s*(?:=(?!=)|:(?!\/\/))\s*)(["'])((?:\\.|(?!\5)[^\\])*)\5/gu;
 const UNTERMINATED_QUOTED_KV_SECRET_RE = /(^|[\s,;{(\[])(["']?)(?:\$[A-Za-z0-9_]+:)?([A-Za-z0-9._%-]+)\2(\s*(?:=(?!=)|:(?!\/\/))\s*)(["'])(?:\\.|(?!\5)[^\\])*\\?$/gu;
 const ESCAPED_QUOTE_CODEPOINT_RE = /\\(?:u002[27]|u\{0*2[27]\}|x2[27])|\\["']/iu;
@@ -147,11 +148,20 @@ export function scrubSessionExcerpt(rawText) {
     return '[REDACTED]';
   });
 
-  // 2. Scrub HTTP credential headers (Authorization, Cookie, X-API-Key, etc.) regardless of value length.
+  // 2. Scrub HTTP credential headers (including folded continuation lines) and unquoted YAML credential scalars.
   HEADER_SECRET_RE.lastIndex = 0;
   out = out.replace(HEADER_SECRET_RE, (_m, hdr) => {
     redacted = true;
     return `${hdr}: [REDACTED]`;
+  });
+  YAML_LINE_SECRET_RE.lastIndex = 0;
+  out = out.replace(YAML_LINE_SECRET_RE, (match, lead, quote, key, sep) => {
+    const norm = safeDecodeUri(key).toLowerCase().replace(/[^a-z0-9]/gu, '');
+    if (SECRET_PARAM_KEY_RE.test(norm)) {
+      redacted = true;
+      return `${lead}${quote}${key}${quote}${sep}[REDACTED]`;
+    }
+    return match;
   });
 
   // 3. Scrub full Bearer / Basic scheme + credential pairs BEFORE scalar KV assignments so
@@ -479,6 +489,10 @@ export function markSourceTerminal({ spoolDir, sourceId, sourcePath, scopeKey = 
   return withSpoolLock(spoolDir, () => {
     const safeScope = assertSafeId(scopeKey || 'default', 'scopeKey');
     const cur = loadSourceCursor(spoolDir, sourceId, safeScope);
+    // Ignore stale older-generation terminal notifications so delayed deliveries never rewind or overwrite newer generations.
+    if (sourceGeneration !== null && sourceGeneration < cur.sourceGeneration) {
+      return cur;
+    }
     const ident = readSourceFileIdentity(sourcePath, cur.headBytes || 256, cur.byteOffset);
     let targetGen = sourceGeneration ?? cur.sourceGeneration;
     const patch = {};
@@ -585,6 +599,26 @@ export function isTerminalBoundaryAccounted(spoolDir, sourceId, scopeKey = 'defa
 
   const merged = mergeIntervals(covered);
   return merged.some(iv => iv.start <= 0 && iv.end >= cur.terminalPosition);
+}
+
+/**
+ * Owner-driven confirmation that a retired source has been cleaned up on disk:
+ * verifies continuous Gateway-acknowledged terminal coverage (never spool-only), marks
+ * `cleanupConfirmed: true`, and safely reclaims the settled cursor file to bound cursor storage!
+ */
+export function confirmSourceCleanup(spoolDir, sourceId, scopeKey = 'default') {
+  return withSpoolLock(spoolDir, () => {
+    const safeScope = assertSafeId(scopeKey || 'default', 'scopeKey');
+    const cPath = cursorPath(spoolDir, sourceId, safeScope);
+    if (!existsSync(cPath)) {
+      return { confirmed: true, alreadyRemoved: true, sourceId, scopeKey: safeScope };
+    }
+    if (!isTerminalBoundaryAccounted(spoolDir, sourceId, safeScope, { includePendingSpool: false })) {
+      return { confirmed: false, reason: 'terminal-boundary-not-acknowledged', sourceId, scopeKey: safeScope };
+    }
+    rmSync(cPath, { force: true });
+    return { confirmed: true, removed: true, sourceId, scopeKey: safeScope };
+  });
 }
 
 export function listPendingBatches(spoolDir) {
@@ -1060,6 +1094,10 @@ function ingestSessionSourceDeltaUnlocked({
   // and immediately forward any newly recorded eviction omissions.
   pruneProducerSpool(spoolDir, { nowMs, maxBytes: maxSpoolBytes });
   const cur = loadSourceCursor(spoolDir, sourceId, safeScope);
+  // Ignore delayed older-generation ingestion calls before scanning or mutating cursor state.
+  if (sourceGeneration !== null && sourceGeneration < cur.sourceGeneration) {
+    return { sealed: false, reason: 'stale-source-generation', cursor: cur, gaps: [] };
+  }
 
   let effectiveGen = sourceGeneration ?? cur.sourceGeneration;
   let startOff = cur.byteOffset;
