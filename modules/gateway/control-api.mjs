@@ -537,6 +537,9 @@ export const CONTROL_OPERATIONS = Object.freeze([
         profileId: { type: 'string' },
         tier: { type: 'string', enum: ['A', 'B', 'C'] },
         engine: { type: 'string' },
+        driver: { type: 'string' },
+        imageDigest: { type: 'string' },
+        estimatedCostUsd: { type: 'number' },
         trustScope: { type: 'string' },
         dataScope: { type: 'string' },
         credentialScope: { type: 'string' },
@@ -581,7 +584,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
     op: 'compute.lease.exclusive',
     mcpName: 'aperture_compute_lease_exclusive',
     mutating: true,
-    description: 'Acquire an Exclusive Commandeer lease on a compatible managed container/Codespace (blocks on sibling sub-venues or unsettled dirty custody).',
+    description: 'Acquire an Exclusive Commandeer lease on compatible compute. Supply an idempotency key if prior process cleanup is required.',
     inputSchema: {
       type: 'object',
       required: ['instanceId'],
@@ -599,10 +602,10 @@ export const CONTROL_OPERATIONS = Object.freeze([
     op: 'compute.lease.subvenue',
     mcpName: 'aperture_compute_lease_subvenue',
     mutating: true,
-    description: 'Acquire an isolated Shared Compute / Sub-Venue lease with disjoint scratch/config dirs, assigned port, and per-operation Vault binding.',
+    description: 'Materialize and acquire an isolated sub-venue. Reuse the idempotency key to retry a pending setup.',
     inputSchema: {
       type: 'object',
-      required: ['instanceId', 'threadId', 'accountBinding'],
+      required: ['instanceId', 'threadId', 'accountBinding', 'idempotencyKey'],
       properties: {
         instanceId: { type: 'string' },
         threadId: { type: 'string' },
@@ -616,14 +619,30 @@ export const CONTROL_OPERATIONS = Object.freeze([
     },
   },
   {
+    op: 'compute.lease.registerProcess',
+    mcpName: 'aperture_compute_lease_register_process',
+    mutating: true,
+    description: 'Record a PID started under your active compute lease so release can stop it.',
+    inputSchema: {
+      type: 'object',
+      required: ['leaseId', 'fenceToken', 'pid'],
+      properties: { leaseId: { type: 'string' }, fenceToken: { type: 'string' }, pid: { type: 'integer', minimum: 1 } },
+    },
+  },
+  {
     op: 'compute.lease.release',
     mcpName: 'aperture_compute_lease_release',
     mutating: true,
-    description: 'Release an exclusive or shared sub-venue compute lease, retaining dirty worktree custody when unclean.',
+    description: 'Release a compute lease, retaining dirty custody. The owner may supply final lease PIDs with the fence token.',
     inputSchema: {
       type: 'object',
       required: ['leaseId'],
-      properties: { leaseId: { type: 'string' }, dirtyState: { type: 'string', enum: ['clean', 'dirty'] } },
+      properties: {
+        leaseId: { type: 'string' },
+        dirtyState: { type: 'string', enum: ['clean', 'dirty'] },
+        pids: { type: 'array', items: { type: 'integer', minimum: 1 } },
+        fenceToken: { type: 'string' },
+      },
     },
   },
   {
@@ -3284,7 +3303,11 @@ export function createControlPlane({
           result = {
             profiles: pools.listProfiles(),
             instances: pools.listInstances(params),
-            intents: pools.listIntents({}),
+            intents: pools.listIntents({}).map(intent => {
+              if (admin || intent.actor === actor.principal) return intent;
+              const { resumeToken, interactivePrompt, profileSnapshot, ...summary } = intent;
+              return summary;
+            }),
             custodies: pools.listUnsettledCustody(params.instanceId || null),
           };
           break;
@@ -3325,7 +3348,7 @@ export function createControlPlane({
           result = await pools.acquireExclusiveLease({
             ...params,
             ownerId: actor.principal,
-            ...(typeof driver?.stopPriorProcesses === 'function' ? { stopPriorProcesses: driver.stopPriorProcesses } : {}),
+            stopPriorProcesses: typeof driver?.stopPriorProcesses === 'function' ? req => driver.stopPriorProcesses(req) : null,
           });
           emitChange('compute.lease.exclusive', { instanceId: params.instanceId, leaseId: result.lease.leaseId });
           break;
@@ -3339,8 +3362,31 @@ export function createControlPlane({
           const inst = params.instanceId ? pools.getInstance(params.instanceId) : null;
           const instMachineId = inst?.providerMachineId || inst?.metadata?.providerMachineId || null;
           if (instMachineId) assertMachineAuthorized(instMachineId, actor, admin);
-          result = pools.acquireSubVenueLease({ ...params, ownerId: actor.principal });
+          const driver = inst?.profileId && typeof getComputeDriver === 'function'
+            ? getComputeDriver(inst.profileId, { actor, providerMachineId: instMachineId, driverRole: inst.metadata?.driverRole || null })
+            : null;
+          result = await pools.acquireSubVenueLease({
+            ...params,
+            ownerId: actor.principal,
+            createSubVenue: typeof driver?.createSubVenue === 'function' ? req => driver.createSubVenue(req) : null,
+          });
           emitChange('compute.lease.subvenue', { instanceId: params.instanceId, leaseId: result.lease.leaseId });
+          break;
+        }
+        case 'compute.lease.registerProcess': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing compute mutation');
+          }
+          const pools = typeof getComputePoolStore === 'function' ? getComputePoolStore() : null;
+          if (!pools) throw new StateStoreError('not-found', 'Compute pool store is not configured on this Gateway Hub');
+          const lease = pools.getLease(params.leaseId);
+          if (!lease) throw new StateStoreError('not-found', `Compute lease not found: ${params.leaseId}`);
+          if (lease.ownerId !== actor.principal) throw new StateStoreError('forbidden', `Compute lease "${params.leaseId}" belongs to another principal`);
+          const inst = pools.getInstance(lease.instanceId);
+          const machineId = inst?.providerMachineId || inst?.metadata?.providerMachineId;
+          if (machineId) assertMachineAuthorized(machineId, actor, admin);
+          pools.registerLeaseProcess(params.leaseId, params.pid, { ownerId: actor.principal, fenceToken: params.fenceToken });
+          result = { registered: true };
           break;
         }
         case 'compute.lease.release': {
@@ -3361,8 +3407,12 @@ export function createControlPlane({
             ? getComputeDriver(inst.profileId, { actor, providerMachineId: instMachineId, driverRole: inst.metadata?.driverRole || null })
             : null;
           result = await pools.releaseLease({
-            ...params,
-            ...(typeof driver?.stopAttributablePids === 'function' ? { stopAttributablePids: driver.stopAttributablePids } : {}),
+            leaseId: params.leaseId,
+            dirtyState: params.dirtyState,
+            ownerId: actor.principal,
+            fenceToken: params.fenceToken,
+            reportedPids: params.pids,
+            stopAttributablePids: typeof driver?.stopAttributablePids === 'function' ? req => driver.stopAttributablePids(req) : null,
           });
           emitChange('compute.lease.released', { leaseId: params.leaseId, disposable: result.disposable });
           break;
@@ -3766,7 +3816,7 @@ export function createGatewayControlClient({
   async function call(op, params = {}, callOpts = {}) {
     const t = await ensureTransport();
     const id = randomUUID();
-    const defaultOpTimeout = ['venues.provision', 'venue.commission', 'compute.provision', 'compute.lease.exclusive', 'compute.lease.release', 'rollout.pause', 'rollout.resume'].includes(op)
+    const defaultOpTimeout = ['venues.provision', 'venue.commission', 'compute.provision', 'compute.lease.exclusive', 'compute.lease.subvenue', 'compute.lease.release', 'rollout.pause', 'rollout.resume'].includes(op)
       ? Math.max(timeoutMs, 65_000)
       : (op === 'sessions.send' && params.wait === true)
         ? Math.max(timeoutMs, (Number.isInteger(params.timeoutMs) ? params.timeoutMs : 60_000) + 10_000)

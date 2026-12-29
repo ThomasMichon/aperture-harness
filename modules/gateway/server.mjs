@@ -382,11 +382,11 @@ export function createGatewayHub({
         : (candidates[0] || null);
       if (!liveProv) return null;
       const callOpts = { service: liveProv.service, role: liveProv.role, machineId: liveProv.machineId, actor };
-      const enrichStopPayload = (req) => {
+      const instancePayload = (op, req) => {
         const inst = req?.instanceId && activeComputePoolStore ? activeComputePoolStore.getInstance(req.instanceId) : null;
         return {
-          op: 'compute.stopPids',
           ...req,
+          op,
           ...(inst?.providerHandle ? { providerHandle: inst.providerHandle } : {}),
           ...(inst?.correlationId ? { correlationId: inst.correlationId } : {}),
         };
@@ -398,8 +398,11 @@ export function createGatewayHub({
         lookupByCorrelation: (req) => callComputeDriverProvider({ ...callOpts, payload: { op: 'compute.lookup', ...req } }),
         resumeInteractive: (req) => callComputeDriverProvider({ ...callOpts, payload: { op: 'compute.resume', ...req } }),
         deleteProvisional: (req) => callComputeDriverProvider({ ...callOpts, payload: { op: 'compute.delete', ...req } }),
-        stopAttributablePids: (req) => callComputeDriverProvider({ ...callOpts, payload: enrichStopPayload(req) }),
-        stopPriorProcesses: (req) => callComputeDriverProvider({ ...callOpts, payload: enrichStopPayload(req) }),
+        ...(liveProv.capabilities.includes('compute.subvenue/1') ? {
+          createSubVenue: (req) => callComputeDriverProvider({ ...callOpts, payload: instancePayload('compute.createSubVenue', req) }),
+        } : {}),
+        stopAttributablePids: (req) => callComputeDriverProvider({ ...callOpts, payload: instancePayload('compute.stopPids', req) }),
+        stopPriorProcesses: (req) => callComputeDriverProvider({ ...callOpts, payload: instancePayload('compute.stopPids', req) }),
       };
     };
 
@@ -783,7 +786,7 @@ export function createGatewayHub({
               throw new Error(`Service "${service}" role "authority" is reserved by the Gateway Hub`);
             }
             const svcPolicy = providerPolicy && typeof providerPolicy === 'object' ? providerPolicy[service] : null;
-            const restrictedDefault = service === 'search' || service === 'chronicle';
+            const restrictedDefault = service === 'search' || service === 'chronicle' || service === 'compute-driver';
             if (svcPolicy || restrictedDefault) {
               const actor = { principal: conn.principal, roles: conn.roles || [] };
               const allowedPrincipals = Array.isArray(svcPolicy?.allowedPrincipals) ? svcPolicy.allowedPrincipals : null;
@@ -934,6 +937,7 @@ export function createGatewayHub({
             providerReg.service === 'ahp-host-control'
             || providerReg.service === 'venue-allocator'
             || providerReg.service === 'venue'
+            || providerReg.service === 'compute-driver'
             || providerReg.capabilities.includes('ahp-host-control/1')
             || providerReg.capabilities.includes('venue-allocator/1')
             || providerReg.capabilities.includes('tools-only')

@@ -48,6 +48,14 @@ Routing rule: when multiple live providers match `(service, role?, machineId?)`,
 ### 5. Keepalive
 - Either side: `{ op: "ping", ts }` → `{ op: "pong", ts }`
 
+## Compute driver contract
+
+Register service `compute-driver` with the exact driver role configured on the compute profile. Only the Hub opens these streams, and only administrators or principals granted access by the service's provider policy can register. Each intent or instance keeps its creating machine and role. The Hub sends one newline-delimited JSON request per stream; return `{ "ok": true, "result": ... }` or `{ "ok": false, "message": "..." }`.
+
+- `compute.lookup`: Return `{ "exists": false }` only after verifying that no resource matches the correlation ID. A missing response is not proof of absence.
+- `compute.createSubVenue`: Advertise `compute.subvenue/1` to support this operation. The Hub supplies the reserved `leaseId`, `fenceToken`, `incarnation`, `providerHandle`, `workspacePath`, `scratchDir`, `configDir`, and `assignedPort`, plus the repository and Vault binding references. Create the isolated workspace and directories and reserve the endpoint before returning `{ "status": "ready" }`. Use `leaseId` to make the operation repeat-safe; a retry supplies the same reservation and must not create a second workspace. The Hub activates the lease only after the ready reply.
+- `compute.stopPids`: For lease release, the Hub supplies the instance handle, `leaseId`, `fenceToken`, `incarnation`, and explicitly reported `pids`. Verify that the processes belong to that lease before stopping them; never stop a reused PID or an unrelated process. An already-stopped lease process is success. Lease owners report processes through `compute.lease.registerProcess` or supply any remaining PIDs and the fence token to `compute.lease.release`.
+
 ## Admin SSH elevation assertion (`grant`)
 
 ```json

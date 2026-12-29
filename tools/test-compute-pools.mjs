@@ -208,20 +208,24 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
 
       // 2. Shared Compute / Sub-Venue mode: two concurrent sibling leases get disjoint scratch/config dirs,
       //    unique ports, attributable PID tracking, and explicit per-operation Vault bindings!
-      const sub1 = store.acquireSubVenueLease({
+      const sub1 = await store.acquireSubVenueLease({
         instanceId: 'pool-pod-1',
         ownerId: 'sess-1',
         threadId: 'thread-1',
+        idempotencyKey: 'shared-one',
+        createSubVenue: async () => ({ status: 'ready' }),
         repoKey: 'github:github.com/org/repo-1',
         accountBinding: 'vault:github/team-a',
         trustScope: 'team-a',
         dataScope: 'repo-a',
         credentialScope: 'vault-a',
       });
-      const sub2 = store.acquireSubVenueLease({
+      const sub2 = await store.acquireSubVenueLease({
         instanceId: 'pool-pod-1',
         ownerId: 'sess-2',
         threadId: 'thread-2',
+        idempotencyKey: 'shared-two',
+        createSubVenue: async () => ({ status: 'ready' }),
         repoKey: 'github:github.com/org/repo-2',
         accountBinding: 'vault:github/team-a-alt',
         trustScope: 'team-a',
@@ -235,7 +239,10 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
       assert.equal(sub2.lease.accountBinding, 'vault:github/team-a-alt');
 
       // Register attributable PID on sub1 -> release must stop attributable PIDs, not by process name!
-      store.registerLeaseProcess(sub1.lease.leaseId, 41234);
+      assert.throws(() => store.registerLeaseProcess(sub1.lease.leaseId, 41234, {
+        ...sub1.lease, ownerId: sub2.lease.ownerId,
+      }), { code: 'forbidden' });
+      store.registerLeaseProcess(sub1.lease.leaseId, 41234, sub1.lease);
       const stoppedPids = [];
 
       // 3. In-place Exclusive upgrade MUST fail while sibling sub-venues are still attached/running!
@@ -405,15 +412,17 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
       const exTakeover = await store.acquireExclusiveLease({
         instanceId: 'inst-race-1',
         ownerId: 'owner-ex',
+        idempotencyKey: 'takeover',
         trustScope: 't1',
         dataScope: 'd1',
         credentialScope: 'c1',
         stopPriorProcesses: async () => {
           try {
-            store.acquireSubVenueLease({
+            await store.acquireSubVenueLease({
               instanceId: 'inst-race-1',
               ownerId: 'owner-sub',
               threadId: 'th-race',
+              idempotencyKey: 'subvenue',
               accountBinding: 'vault:acc',
               trustScope: 't1',
               dataScope: 'd1',
@@ -581,6 +590,10 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
       const instanceId = 'takeover';
       const request = { instanceId, ownerId: 'original-owner', idempotencyKey: 'takeover-key' };
       store.registerInstance({ instanceId, activeProcesses: [4321] });
+      await assert.rejects(store.acquireExclusiveLease({
+        ...request, idempotencyKey: ' ', stopPriorProcesses: () => assert.fail('Unkeyed takeover must not stop processes'),
+      }), { code: 'invalid-input' });
+      assert.deepEqual(store.listActiveLeases(instanceId), []);
       const interrupted = store.acquireExclusiveLease({ ...request, stopPriorProcesses: () => oldStop.promise });
       const interruption = assert.rejects(interrupted, /simulated interruption/u);
       await Promise.resolve();
@@ -616,10 +629,16 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     const store = openComputePoolStore();
     const stateStore = createGatewayStateStore({ statePath: null });
     const token = 'compute-test-token';
+    const readerToken = 'compute-reader-token';
+    const readerOwnerToken = 'compute-reader-owner-token';
     const hub = createGatewayHub({
       computePoolStore: store,
       stateStore,
-      verifyAuth: createStaticTokenVerifier({ [token]: { principal: 'operator@example.org', roles: ['admin'] } }),
+      verifyAuth: createStaticTokenVerifier({
+        [token]: { principal: 'operator@example.org', roles: ['admin'] },
+        [readerToken]: { principal: 'reader@example.org', roles: ['readonly'] },
+        [readerOwnerToken]: { principal: 'operator@example.org', roles: ['readonly'] },
+      }),
     });
     const { port } = await hub.listen(0, '127.0.0.1');
     const providerMachineId = 'compute-provider';
@@ -629,27 +648,44 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
       auth: { scheme: 'bearer', token },
     });
     const control = createGatewayControlClient({ connector });
+    const reader = createGatewayConnector({
+      machineId: 'reader-machine',
+      endpoints: [`ws://127.0.0.1:${port}/gw`],
+      auth: { scheme: 'bearer', token: readerToken },
+    });
+    const readerOwner = createGatewayConnector({
+      machineId: 'reader-owner-machine',
+      endpoints: [`ws://127.0.0.1:${port}/gw`],
+      auth: { scheme: 'bearer', token: readerOwnerToken },
+    });
+    const readerControl = createGatewayControlClient({ connector: reader });
+    const ownerControl = createGatewayControlClient({ connector: readerOwner });
     try {
-      await connector.start();
+      await Promise.all([connector.start(), reader.start(), readerOwner.start()]);
       const ops = [];
       const profileId = 'changing-profile';
       const driverRole = 'cloud-vm';
-      store.upsertProfile({ profileId, tier: 'C', estimatedCostUsd: 1 });
+      store.upsertProfile({ profileId, tier: 'C', estimatedCostUsd: 1, imageDigest: 'sha256:original', trustScope: 'original-trust' });
+      await assert.rejects(reader.registerProvider({
+        service: 'compute-driver', role: driverRole, onStream: async () => ({ ok: true }),
+      }), /not authorized/u);
       for (const role of [driverRole, 'replacement-driver']) {
         await connector.registerProvider({
-          service: 'compute-driver', role, generation: 1,
+          service: 'compute-driver', role, generation: 1, capabilities: ['compute.subvenue/1'],
           onStream: async stream => {
             let request = '';
             stream.onData(chunk => {
               request += chunk.toString('utf8');
               if (!request.endsWith('\n')) return;
-              const { op, pids, providerHandle } = JSON.parse(request);
-              ops.push({ role, op, pids, providerHandle });
+              const req = JSON.parse(request);
+              const { op } = req;
+              ops.push({ ...req, role });
               const result = {
-                'compute.create': { status: 'awaiting-interactive' },
+                'compute.create': { status: 'awaiting-interactive', interactivePrompt: 'Continue enrollment' },
                 'compute.lookup': { exists: false },
                 'compute.resume': { status: 'ready', providerHandle: 'original-vm' },
                 'compute.stopPids': {},
+                'compute.createSubVenue': { status: 'ready' },
               }[op];
               stream.write(Buffer.from(`${JSON.stringify({ ok: true, result })}\n`));
             });
@@ -657,34 +693,63 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
           },
         });
       }
+      await assert.rejects(reader.openStream({
+        service: 'compute-driver', role: driverRole, machineId: providerMachineId,
+      }), /must be accessed through gateway-control/u);
       const waiting = await control.call('compute.provision', { profileId, idempotencyKey: 'provision-key' });
       assert.equal(waiting.intent.driverRole, driverRole);
       assert.equal(waiting.intent.providerMachineId, providerMachineId);
-      store.upsertProfile({ profileId, engine: 'codespace', driver: 'replacement-driver' });
+      const { intents: [summary] } = await readerControl.call('compute.pools.list');
+      assert.equal(summary.intentId, waiting.intent.intentId);
+      assert.equal(Object.hasOwn(summary, 'resumeToken'), false);
+      assert.equal(Object.hasOwn(summary, 'interactivePrompt'), false);
+      const { intents: [ownerIntent] } = await ownerControl.call('compute.pools.list');
+      assert.equal(ownerIntent.resumeToken, waiting.resumeToken);
+      assert.equal(ownerIntent.interactivePrompt, 'Continue enrollment');
+      store.upsertProfile({
+        profileId, engine: 'codespace', driver: 'replacement-driver',
+        trustScope: 'edited-trust', dataScope: 'edited-data', credentialScope: 'edited-credentials', imageDigest: 'sha256:edited',
+      });
+      await assert.rejects(control.call('compute.provision', { profileId, resumeToken: waiting.resumeToken, dataScope: 'edited-data' }), { code: 'conflict' });
       await control.call('compute.provision', { profileId, idempotencyKey: 'provision-key' });
       const { instance } = await control.call('compute.provision', { profileId, resumeToken: waiting.resumeToken });
       assert.equal(instance.engine, 'cloud-vm');
+      assert.equal(instance.imageDigest, 'sha256:original');
       assert.deepEqual(instance.metadata, { providerMachineId, driverRole });
 
       const { instanceId } = instance;
       store.registerInstance({ instanceId, activeProcesses: [4321] });
-      const { lease } = await control.call('compute.lease.exclusive', { instanceId, idempotencyKey: 'lease-key' });
-      store.registerLeaseProcess(lease.leaseId, 4322);
-      await control.call('compute.lease.release', { leaseId: lease.leaseId, dirtyState: 'clean' });
+      const { lease } = await control.call('compute.lease.exclusive', { instanceId, idempotencyKey: 'lease-key', trustScope: 'original-trust' });
+      const { leaseId, fenceToken } = lease;
+      await assert.rejects(control.call('compute.lease.registerProcess', { leaseId, fenceToken: 'wrong-fence', pid: 4322 }), { code: 'conflict' });
+      await assert.rejects(readerControl.call('compute.lease.registerProcess', { leaseId, fenceToken, pid: 4322 }), { code: 'forbidden' });
+      await control.call('compute.lease.registerProcess', { leaseId, fenceToken, pid: 4322 });
+      await assert.rejects(control.call('compute.lease.release', { leaseId, dirtyState: 'clean', pids: [4323] }), { code: 'forbidden' });
+      await control.call('compute.lease.release', { leaseId, fenceToken, dirtyState: 'clean', pids: [4323] });
+      const request = { instanceId, idempotencyKey: 'subvenue-key', threadId: 'thread-one', accountBinding: 'vault:github/team', trustScope: 'original-trust' };
+      const sub = await control.call('compute.lease.subvenue', request);
+      assert.equal(sub.lease.status, 'active');
+      assert.equal((await control.call('compute.lease.subvenue', request)).lease.leaseId, sub.lease.leaseId);
       assert.deepEqual(ops.map(({ role, op }) => [role, op]), [
         [driverRole, 'compute.create'],
         [driverRole, 'compute.lookup'],
         [driverRole, 'compute.resume'],
         [driverRole, 'compute.stopPids'],
         [driverRole, 'compute.stopPids'],
+        [driverRole, 'compute.createSubVenue'],
       ]);
-      assert.deepEqual(ops.slice(-2).map(({ pids, providerHandle }) => [pids, providerHandle]), [
+      assert.deepEqual(ops.filter(({ op }) => op === 'compute.stopPids').map(({ pids, providerHandle }) => [pids, providerHandle]), [
         [[4321], 'original-vm'],
-        [[4322], 'original-vm'],
+        [[4322, 4323], 'original-vm'],
       ]);
+      assert.deepEqual(ops[2].profile, ops[0].profile);
+      assert.equal(ops[4].fenceToken, fenceToken);
+      assert.equal(ops[5].workspacePath, sub.lease.workspacePath);
     } finally {
       control.close();
-      await connector.close();
+      readerControl.close();
+      ownerControl.close();
+      await Promise.all([connector.close(), reader.close(), readerOwner.close()]);
       await hub.close();
       stateStore.close();
       store.close();
@@ -725,6 +790,115 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     }
   });
 
+  test('only explicit absence permits a replacement, which uses the original provisioning inputs', async t => {
+    const store = openComputePoolStore();
+    t.after(() => store.close());
+    const profileId = 'recover-absent';
+    store.upsertProfile({ profileId, tier: 'C', imageDigest: 'sha256:original', dataScope: 'original-data', estimatedCostUsd: 1 });
+    let observation = null;
+    let createCount = 0;
+    const creates = [];
+    const driver = {
+      lookupByCorrelation: async () => observation,
+      create: async req => {
+        creates.push(req.profile);
+        if (++createCount === 1) throw new Error('lost create response');
+        return { instanceId: 'replacement' };
+      },
+    };
+    const request = { profileId, idempotencyKey: 'known-create', driver };
+    await assert.rejects(store.provisionCompute(request), /lost create response/u);
+    store.upsertProfile({ profileId, imageDigest: 'sha256:edited', dataScope: 'edited-data' });
+    assert.equal((await store.provisionCompute(request)).status, 'pending-create');
+    const result = await store.reconcileProvisionalIntents({ lookupByCorrelation: async () => undefined });
+    assert.deepEqual(result.confirmedAbsent, []);
+    assert.equal(store.listIntents()[0].status, 'pending-create');
+    assert.equal(createCount, 1);
+
+    observation = { exists: false };
+    const replaced = await store.provisionCompute(request);
+    assert.equal(replaced.status, 'ready');
+    assert.equal(replaced.instance.imageDigest, 'sha256:original');
+    assert.deepEqual(creates, [creates[0], creates[0]]);
+  });
+
+  test('reconciliation cannot overwrite a token and handle rotated during its lookup', async t => {
+    const store = openComputePoolStore(':memory:', { nowMs: () => 1_000 });
+    t.after(() => store.close());
+    const profileId = 'rotating-token';
+    const request = { profileId, idempotencyKey: 'rotate-key' };
+    store.upsertProfile({ profileId, tier: 'C', estimatedCostUsd: 1, imageDigest: 'sha256:original', trustScope: 'original' });
+    const waiting = await store.provisionCompute({
+      ...request,
+      driver: { create: async () => ({ status: 'awaiting-interactive', resumeToken: 'initial-token', providerHandle: 'initial-handle' }) },
+    });
+    store.upsertProfile({ profileId, trustScope: 'edited', imageDigest: 'sha256:edited' });
+    const observation = Promise.withResolvers();
+    const sweep = store.reconcileProvisionalIntents({ lookupByCorrelation: () => observation.promise });
+    const rotated = await store.provisionCompute({
+      profileId,
+      resumeToken: waiting.resumeToken,
+      driver: { resumeInteractive: async () => ({ status: 'awaiting-interactive', resumeToken: 'rotated-token', providerHandle: 'rotated-handle' }) },
+    });
+    assert.equal(rotated.intent.updatedAt, waiting.intent.updatedAt);
+    observation.resolve({ state: 'stopped', providerHandle: 'stale-handle' });
+    await sweep;
+    const replay = await store.provisionCompute(request);
+    assert.equal(replay.resumeToken, 'rotated-token');
+    assert.equal(replay.intent.providerHandle, 'rotated-handle');
+  });
+
+  test('an in-flight retry inherits original scopes but rejects explicit conflicts after profile edits', async t => {
+    const store = openComputePoolStore();
+    t.after(() => store.close());
+    const profileId = 'inflight-scope';
+    const reply = Promise.withResolvers();
+    const create = t.mock.fn(() => reply.promise);
+    const request = { profileId, idempotencyKey: 'same-attempt', driver: { create } };
+    store.upsertProfile({ profileId, trustScope: 'original' });
+    const initial = store.provisionCompute(request);
+    store.upsertProfile({ profileId, trustScope: 'edited' });
+    const retry = store.provisionCompute(request);
+    await assert.rejects(store.provisionCompute({ ...request, trustScope: 'edited' }), { code: 'conflict' });
+    reply.resolve({ instanceId: 'original-instance' });
+    assert.equal((await initial).instance.trustScope, 'original');
+    assert.equal((await retry).instance.instanceId, 'original-instance');
+    assert.equal(create.mock.callCount(), 1);
+  });
+
+  test('sub-venue materialization reserves isolation before provider I/O and retries the same reservation', async t => {
+    const store = openComputePoolStore();
+    t.after(() => store.close());
+    const instanceId = 'warm-pool';
+    store.registerInstance({ instanceId });
+    const request = { instanceId, ownerId: 'owner', idempotencyKey: 'setup-key', threadId: 'thread', accountBinding: 'vault:github/team' };
+    await assert.rejects(store.acquireSubVenueLease(request), { code: 'driver-unavailable' });
+    assert.deepEqual(store.listActiveLeases(instanceId), []);
+    const reply = Promise.withResolvers();
+    const createSubVenue = t.mock.fn(() => reply.promise);
+    const pending = store.acquireSubVenueLease({ ...request, createSubVenue });
+    const [reservation] = store.listActiveLeases(instanceId);
+    assert.equal(reservation.status, 'materializing');
+    assert.equal(store.verifyLeaseHandle(reservation).valid, false);
+    assert.deepEqual(store.listUnsettledCustody(instanceId), []);
+    await assert.rejects(store.acquireExclusiveLease({ instanceId, ownerId: 'competitor' }), { code: 'shared-siblings-active' });
+    await assert.rejects(store.releaseLease({ leaseId: reservation.leaseId }), { code: 'conflict' });
+    reply.resolve({ status: 'starting' });
+    await assert.rejects(pending, { code: 'driver-failed' });
+
+    const materializer = t.mock.fn(async req => {
+      assert.equal(req.leaseId, reservation.leaseId);
+      assert.equal(req.assignedPort, reservation.assignedPort);
+      assert.equal(req.workspacePath, reservation.workspacePath);
+      return { status: 'ready' };
+    });
+    const retry = await store.acquireSubVenueLease({ ...request, createSubVenue: materializer });
+    assert.equal(retry.lease.leaseId, reservation.leaseId);
+    assert.equal(store.verifyLeaseHandle(retry.lease).valid, true);
+    assert.equal(materializer.mock.callCount(), 1);
+    assert.equal(store.listUnsettledCustody(instanceId).length, 1);
+  });
+
   test('public lease tools expose retry keys and slow PID cleanup can outlast the default RPC deadline', async t => {
     for (const name of ['aperture_compute_lease_exclusive', 'aperture_compute_lease_subvenue']) {
       assert.deepEqual(listControlMcpTools().find(tool => tool.name === name).inputSchema.properties.idempotencyKey, { type: 'string' });
@@ -732,6 +906,7 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     t.mock.timers.enable({ apis: ['setTimeout'] });
     let receive;
     const requests = [];
+    const slowOps = ['compute.provision', 'compute.lease.exclusive', 'compute.lease.subvenue', 'compute.lease.release'];
     const sent = Promise.withResolvers();
     const client = createGatewayControlClient({
       connector: {
@@ -741,13 +916,13 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
           end: () => {},
           write: payload => {
             requests.push(JSON.parse(payload.toString('utf8')));
-            if (requests.length === 3) sent.resolve();
+            if (requests.length === slowOps.length) sent.resolve();
           },
         } }),
       },
     });
     t.after(() => client.close());
-    const calls = Promise.allSettled(['compute.provision', 'compute.lease.exclusive', 'compute.lease.release'].map(op => client.call(op)));
+    const calls = Promise.allSettled(slowOps.map(op => client.call(op)));
     await sent.promise;
     t.mock.timers.tick(30_000);
     for (const { id, op } of requests) receive(Buffer.from(`${JSON.stringify({ id, ok: true, result: op })}\n`));
