@@ -246,7 +246,11 @@ export function openComputePoolStore(dbPath = ':memory:', {
 
   // --- Profiles & Quotas ---
 
-  function upsertProfile(input) {
+  function upsertProfile(input, { assertWritable } = {}) {
+    return transaction(() => writeProfile(input), assertWritable);
+  }
+
+  function writeProfile(input) {
     if (!isPlainObject(input)) throw makeError('invalid-input', 'Profile must be an object');
     const profileId = assertSafeId(input.profileId, 'profileId');
     const existing = db.prepare('SELECT doc_json FROM compute_profiles WHERE profile_id = ?').get(profileId);
@@ -306,7 +310,11 @@ export function openComputePoolStore(dbPath = ':memory:', {
 
   // --- Managed Compute Instances ---
 
-  function registerInstance(input) {
+  function registerInstance(input, { assertWritable } = {}) {
+    return transaction(() => writeInstance(input), assertWritable);
+  }
+
+  function writeInstance(input) {
     if (!isPlainObject(input)) throw makeError('invalid-input', 'Compute instance must be an object');
     const instanceId = assertSafeId(input.instanceId || `comp-${randomUUID().slice(0, 10)}`, 'instanceId');
     const existing = db.prepare('SELECT * FROM compute_instances WHERE instance_id = ?').get(instanceId);
@@ -548,7 +556,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
         ? saveIntentIfStatusIn(intent, allowedStatuses, { ...ready, reconciledAt: currentIso() })
         : saveIntent(ready);
       if (!done) return null;
-      const instance = registerInstance({
+      const instance = writeInstance({
         instanceId,
         profileId: intent.profileId,
         engine: intent.engine || creatingProfile?.engine || 'cloud-vm',
@@ -564,9 +572,9 @@ export function openComputePoolStore(dbPath = ':memory:', {
           providerMachineId: intent.providerMachineId || null,
           driverRole: intent.driverRole || profile?.driver || profile?.engine || null,
         },
-      }, assertWritable);
+      });
       return { intent: done, instance };
-    });
+    }, assertWritable);
   }
 
   function replayIntent(intent) {
@@ -1550,7 +1558,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
     return pid;
   }
 
-  function registerLeaseProcess(leaseId, pid, { ownerId, fenceToken } = {}) {
+  function registerLeaseProcess(leaseId, pid, { ownerId, fenceToken, assertWritable } = {}) {
     const numPid = assertPid(pid);
     return transaction(() => {
       const verified = verifyLeaseHandle({ leaseId, fenceToken });
@@ -1561,7 +1569,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
       doc.updatedAt = currentIso();
       db.prepare('UPDATE compute_leases SET doc_json = ?, updated_at = ? WHERE lease_id = ?').run(JSON.stringify(doc), doc.updatedAt, leaseId);
       return doc;
-    });
+    }, assertWritable);
   }
 
   function verifyLeaseHandle({ leaseId, fenceToken }) {
@@ -1743,14 +1751,15 @@ export function openComputePoolStore(dbPath = ':memory:', {
     }
   }
 
-  function settleSubVenueCustody(custodyId, { reason = 'settled-or-relocated' } = {}) {
+  function settleSubVenueCustody(custodyId, { reason = 'settled-or-relocated', assertWritable } = {}) {
     const id = assertSafeId(custodyId, 'custodyId');
-    const row = db.prepare('SELECT * FROM subvenue_custody WHERE custody_id = ?').get(id);
-    if (!row) throw makeError('not-found', `Sub-venue custody not found: ${id}`);
-    const nowIso = currentIso();
-    db.prepare("UPDATE subvenue_custody SET dirty_state = 'clean', status = 'settled', updated_at = ? WHERE custody_id = ?")
-      .run(nowIso, id);
-    return { custodyId: id, status: 'settled', reason, settledAt: nowIso };
+    return transaction(() => {
+      const nowIso = currentIso();
+      const updated = db.prepare("UPDATE subvenue_custody SET dirty_state = 'clean', status = 'settled', updated_at = ? WHERE custody_id = ?")
+        .run(nowIso, id);
+      if (!updated.changes) throw makeError('not-found', `Sub-venue custody not found: ${id}`);
+      return { custodyId: id, status: 'settled', reason, settledAt: nowIso };
+    }, assertWritable);
   }
 
   function close() {

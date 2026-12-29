@@ -3291,7 +3291,7 @@ export function createControlPlane({
           if (!pools) throw new StateStoreError('not-found', 'Compute pool store is not configured on this Gateway Hub');
           if (!admin) throw new StateStoreError('forbidden', 'compute.profiles.upsert requires admin role');
           store.assertWritable();
-          result = pools.upsertProfile(params);
+          result = pools.upsertProfile(params, { assertWritable: store.assertWritable });
           emitChange('compute.profile.upserted', { profileId: result.profileId, tier: result.tier });
           break;
         }
@@ -3389,7 +3389,11 @@ export function createControlPlane({
           const machineId = inst?.providerMachineId || inst?.metadata?.providerMachineId;
           if (machineId) assertMachineAuthorized(machineId, actor, admin);
           store.assertWritable();
-          pools.registerLeaseProcess(params.leaseId, params.pid, { ownerId: actor.principal, fenceToken: params.fenceToken });
+          pools.registerLeaseProcess(params.leaseId, params.pid, {
+            ownerId: actor.principal,
+            fenceToken: params.fenceToken,
+            assertWritable: store.assertWritable,
+          });
           result = { registered: true };
           break;
         }
@@ -3436,7 +3440,7 @@ export function createControlPlane({
             assertMachineAuthorized(inst.metadata.providerMachineId, actor, admin);
           }
           store.assertWritable();
-          result = pools.settleSubVenueCustody(params.custodyId, { reason: params.reason });
+          result = pools.settleSubVenueCustody(params.custodyId, { reason: params.reason, assertWritable: store.assertWritable });
           emitChange('compute.custody.settled', { custodyId: params.custodyId });
           break;
         }

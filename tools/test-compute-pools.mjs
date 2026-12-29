@@ -10,7 +10,7 @@ import { createGatewayConnector } from '../modules/gateway/connector.mjs';
 import { createControlPlane, createGatewayControlClient } from '../modules/gateway/control-api.mjs';
 import { listControlMcpTools } from '../modules/gateway/control-mcp.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
-import { createGatewayStateStore } from '../modules/gateway/state-store.mjs';
+import { createGatewayStateStore, StateStoreError } from '../modules/gateway/state-store.mjs';
 
 describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Reuse Pools', () => {
   test('Tier A autonomous provisioning, Tier B quota/grant Steering Card gating, and Tier C crash-before-handle reconciliation (zero duplicate billable creates)', async () => {
@@ -553,6 +553,85 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     }
   });
 
+  test('[os-boundary] writer ownership is checked inside compute transactions and stale writes roll back', async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'ap-pools-fence-'));
+    const path = join(dir, 'pools.sqlite');
+    const pools = openComputePoolStore(path);
+    const probe = new DatabaseSync(path);
+    const stateStore = createGatewayStateStore({ statePath: null });
+    t.after(() => {
+      stateStore.close();
+      probe.close();
+      pools.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+    const actor = { principal: 'operator@example.org', roles: ['admin'] };
+    const profileId = 'fenced-profile';
+    pools.upsertProfile({ profileId });
+    pools.registerInstance({ instanceId: 'pool', profileId });
+    const { lease } = await pools.acquireExclusiveLease({ instanceId: 'pool', ownerId: actor.principal });
+    pools.registerInstance({ instanceId: 'dirty' });
+    const dirty = await pools.acquireExclusiveLease({ instanceId: 'dirty', ownerId: actor.principal });
+    const { custodyId } = await pools.releaseLease({ leaseId: dirty.lease.leaseId, dirtyState: 'dirty' });
+    const revoked = () => { throw new StateStoreError('concurrent-writer', 'Writer lease expired'); };
+
+    // An independent connection can only take the write lock outside the current mutation.
+    function transactionLocked() {
+      try {
+        probe.exec('BEGIN IMMEDIATE');
+      } catch (err) {
+        if (err.errcode === 5) return true;
+        throw err;
+      }
+      probe.exec('ROLLBACK');
+      return false;
+    }
+    function fence(read, before, after) {
+      const observations = [];
+      const assertWritable = () => {
+        if (!transactionLocked()) return;
+        const value = read();
+        observations.push(value);
+        if (observations.length === 2) revoked();
+      };
+      return { assertWritable, verify: () => {
+        assert.deepEqual(observations, [before, after]);
+        assert.deepEqual(read(), before);
+      } };
+    }
+    for (const [op, params, read, before, after] of [
+      ['compute.profiles.upsert', { profileId, tier: 'A', engine: 'docker' }, () => pools.getProfile(profileId).engine, 'podman', 'docker'],
+      ['compute.lease.registerProcess', { leaseId: lease.leaseId, fenceToken: lease.fenceToken, pid: 4321 },
+        () => pools.getLease(lease.leaseId).trackedPids, [], [4321]],
+      ['compute.custody.settle', { custodyId }, () => pools.getCustody(custodyId).status, 'unsettled-dirty', 'settled'],
+    ]) {
+      const { assertWritable, verify } = fence(read, before, after);
+      const control = createControlPlane({ stateStore: { ...stateStore, assertWritable }, getComputePoolStore: () => pools });
+      assert.equal((await control.dispatch({ op, params }, actor)).code, 'concurrent-writer', op);
+      verify();
+    }
+
+    const direct = fence(() => pools.getInstance('direct')?.status ?? null, null, 'running');
+    assert.throws(() => pools.registerInstance({ instanceId: 'direct' }, direct), { code: 'concurrent-writer' });
+    direct.verify();
+
+    let sawUncommittedInstance = false;
+    await assert.rejects(pools.provisionCompute({
+      profileId,
+      idempotencyKey: 'atomic-fence',
+      driver: { create: async () => ({ instanceId: 'provisioned' }) },
+      assertWritable: () => {
+        if (!pools.getInstance('provisioned')) return;
+        assert.equal(transactionLocked(), true);
+        sawUncommittedInstance = true;
+        revoked();
+      },
+    }), { code: 'concurrent-writer' });
+    assert.equal(sawUncommittedInstance, true);
+    assert.equal(pools.getInstance('provisioned'), null);
+    assert.equal(pools.listIntents({ profileId })[0].status, 'pending-create');
+  });
+
   test('a keyed retry cannot adopt or recreate compute during token-only continuation', async t => {
     let clock = Date.now();
     const store = openComputePoolStore(':memory:', { nowMs: () => clock });
@@ -598,7 +677,7 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     assert.equal(resumeInteractive.mock.callCount(), 1);
   });
 
-  test('a keyed commandeering reservation survives store restart and excludes other callers', async () => {
+  test('[os-boundary] a keyed commandeering reservation survives store restart and excludes other callers', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'ap-pools-takeover-'));
     const path = join(dir, 'pools.sqlite');
     let store = openComputePoolStore(path);
