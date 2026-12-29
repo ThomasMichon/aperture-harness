@@ -417,6 +417,16 @@ export function createHostWorkspaceLockManager({
     });
   }
 
+  function updateReservationBoundary(reservation, boundaryId) {
+    return withLockMutationGuard(() => {
+      const { holder } = readHostLock(reservation.lockPath);
+      if (!reservationGuards.has(reservation.token) || holder?.reservationToken !== reservation.token) {
+        throw new StateStoreError('custody-conflict', 'Cannot update the boundary for a reservation no longer held');
+      }
+      writeLock(reservation.lockPath, { ...holder, boundaryId });
+    });
+  }
+
   function releaseReservation(reservation, { settled = true } = {}) {
     if (!reservation) return;
     const guard = reservationGuards.get(reservation.token);
@@ -605,6 +615,7 @@ export function createHostWorkspaceLockManager({
     hostLockPathFor,
     acquire,
     reserve,
+    updateReservationBoundary,
     recoverReservations,
     releaseReservation,
     assertTransferAllowed,
@@ -1082,7 +1093,7 @@ export function createWorktreeAllocator({
         if (result.terminationUnverified && !provisioningBoundary) unverifiedFallback = true;
         return result;
       };
-      const finishProvisioning = async () => {
+      const verifyProvisioningStopped = async () => {
         if (unverifiedFallback) throw new Error('Git process termination could not be verified; workspace remains reserved');
         if (provisioningBoundary) {
           await provisioningBoundary.terminateAll();
@@ -1090,18 +1101,36 @@ export function createWorktreeAllocator({
             throw new Error('Venue provisioning boundary has not been verified stopped');
           }
         }
+      };
+      const finishProvisioning = async () => {
+        await verifyProvisioningStopped();
         hostLockManager.releaseReservation(reservation);
+      };
+      const ensureCleanupBoundary = async () => {
+        if (!provisioningBoundary?.closed) return;
+        await verifyProvisioningStopped();
+        const next = createProvisioningBoundary({ venueId });
+        try {
+          hostLockManager.updateReservationBoundary(reservation, next.boundaryId);
+        } catch (err) {
+          await next.terminateAll();
+          next.verifyStopped();
+          throw err;
+        }
+        provisioningBoundary = next;
       };
       let worktreeRemoved = false;
       let branchRemoved = false;
       const cleanupProvisioning = async () => {
         if (createdWorktree) {
           if (!worktreeRemoved) {
+            await ensureCleanupBoundary();
             const result = await runProvisioningGit(['worktree', 'remove', '--force', workspace]);
             if (result.status !== 0) throw new Error('Could not remove the failed Venue worktree');
             worktreeRemoved = true;
           }
           if (!branchRemoved) {
+            await ensureCleanupBoundary();
             const result = await runProvisioningGit(['branch', '-D', branch]);
             if (result.status !== 0) throw new Error('Could not remove the failed Venue branch');
             branchRemoved = true;

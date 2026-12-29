@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, rmdirSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, rmdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, test } from 'node:test';
@@ -14,7 +14,7 @@ import {
   assertWorkspacePathSafe, buildVenueWorkerEnv, selectBoundarySafeNativeTools, startVenueRuntime,
 } from '../modules/ahp/venue-runtime.mjs';
 import { createLinuxVenueProcessBoundary, createVenueProcessBoundary } from '../modules/ahp/process-boundary.mjs';
-import { createWorkspaceFileTools, executeWorkspaceFileTool, workspaceFileSegments } from '../modules/ahp/workspace-file-tools.mjs';
+import { createWorkspaceFileDispatcher, createWorkspaceFileTools, executeWorkspaceFileTool, workspaceFileSegments } from '../modules/ahp/workspace-file-tools.mjs';
 import { createHostWorkspaceLockManager, createWorktreeAllocator, defaultGitRunner, defaultVenueCustodyPath, resolveHostFenceDir, workspaceMountRoots } from '../modules/ahp/worktree-allocator.mjs';
 import { reserveStandaloneWorkspace } from '../modules/ahp/cli.mjs';
 import { attestCustodyReleases, createCustodyReleaseVerifier } from '../modules/gateway/custody-attestation.mjs';
@@ -1032,6 +1032,83 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
     } finally { await allocator.disposeAll(); }
   });
 
+  for (const timedOutStep of ['remove', '-D']) {
+    test(`[os-boundary] cleanup retries ${timedOutStep} in a fresh recorded boundary after timeout`, async () => {
+      const dir = makeTmp('fence-cleanup-rotation-');
+      const repo = join(dir, 'repo');
+      const hostFenceDir = join(dir, 'locks');
+      mkdirSync(repo);
+      let created = 0;
+      let timedOut = false;
+      let denyStopProof = true;
+      let removed = 0;
+      let verified = false;
+      let launched;
+      const allocator = createWorktreeAllocator({
+        worktreesRoot: join(dir, 'worktrees'), hostFenceDir,
+        sources: [{ sourceId: 'repo', repo: 'example/repo', kind: 'worktree-root', path: repo }],
+        createProvisioningBoundary() {
+          const number = ++created;
+          if (number > 1) assert.equal(verified, true, 'replacement requires old boundary verification');
+          return {
+            boundaryId: `git-boundary-${number}`,
+            closed: false,
+            async terminateAll() { this.closed = true; },
+            verifyStopped() {
+              if (number === 1 && denyStopProof) throw new Error('Shutdown has not been proven');
+              if (number === 1) verified = true;
+              return { stopped: true };
+            },
+          };
+        },
+        async gitRunner(args, { processBoundary }) {
+          assert.equal(processBoundary.closed, false, 'never dispatch Git to a closed boundary');
+          if (args.includes('add')) {
+            mkdirSync(args.at(-2));
+          } else {
+            const reservations = readdirSync(hostFenceDir).filter(name => name.endsWith('.lock'))
+              .map(name => JSON.parse(readFileSync(join(hostFenceDir, name), 'utf8')))
+              .filter(row => row.reservationToken);
+            assert.equal(reservations.length, 1);
+            assert.equal(reservations[0].boundaryId, processBoundary.boundaryId, 'persist recovery identity before Git starts');
+            if (!timedOut && args.includes(timedOutStep)) {
+              timedOut = true;
+              await processBoundary.terminateAll();
+              return { status: 1, error: 'git timed out' };
+            }
+            if (args.includes('remove')) {
+              removed += 1;
+              rmdirSync(args.at(-1));
+            }
+          }
+          return { status: 0 };
+        },
+        async launchVenue(details) {
+          launched = details;
+          return { async status() { throw new Error('startup failed'); }, async dispose() {} };
+        },
+      });
+      try {
+        assert.equal((await allocator.handleAllocatorRpc({ op: 'venue.provision', sourceId: 'repo' })).ok, false);
+        assert.equal(timedOut, true);
+        const destroy = () => allocator.handleAllocatorRpc({ op: 'venue.destroy', venueId: launched.venueId });
+        const blocked = await destroy();
+        assert.equal(blocked.ok, false);
+        assert.match(blocked.message, /not been proven/u);
+        assert.equal(created, 1);
+        denyStopProof = false;
+        const done = await destroy();
+        assert.equal(done.ok, true, done.message);
+        assert.equal(created, 2);
+        assert.equal(removed, 1);
+        assert.equal(allocator.resourceFence.getCustody(launched.custody.resourceKey).state, 'released');
+      } finally {
+        denyStopProof = false;
+        await allocator.disposeAll();
+      }
+    });
+  }
+
   test('failed rehydration retains custody until allocator shutdown can retry release', async () => {
     const dir = makeTmp('fence-rehydration-cleanup-');
     const worktreesRoot = join(dir, 'worktrees');
@@ -1126,6 +1203,33 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
     for (const segments of [['.ssh'], ['.AWS', 'workspace'], ['.config', 'gh']]) {
       assert.throws(() => createWorkspaceFileTools(join(root, ...segments), {}), /credential boundary/u);
     }
+  });
+
+  test('file tool dispatch serializes complete edits to the same normalized path', async () => {
+    const root = makeTmp('fence-file-dispatch-');
+    const files = new Map([['note.txt', 'left right']]);
+    const started = [];
+    let releaseFirst;
+    const firstCanWrite = new Promise(resolve => { releaseFirst = resolve; });
+    const dispatch = createWorkspaceFileDispatcher(root, async (_name, segments, { old_str, new_str }) => {
+      const key = segments.join('/');
+      started.push(old_str);
+      const original = files.get(key) ?? '';
+      if (old_str === 'left') await firstCanWrite;
+      if (!original.includes(old_str)) throw new Error('Text not found');
+      files.set(key, original.replace(old_str, new_str));
+    });
+    const first = dispatch('edit', { path: './note.txt', old_str: 'left', new_str: 'one' });
+    const second = dispatch('edit', { path: join(root, 'note.txt'), old_str: 'right', new_str: 'two' });
+    try {
+      await assert.rejects(dispatch('edit', { path: 'other.txt', old_str: 'independent', new_str: 'three' }), /not found/u);
+      assert.deepEqual(started, ['left', 'independent']);
+    } finally { releaseFirst(); }
+    await Promise.all([first, second]);
+    assert.equal(files.get('note.txt'), 'one two');
+    await assert.rejects(dispatch('edit', { path: 'note.txt', old_str: 'missing', new_str: 'three' }), /not found/u);
+    await dispatch('edit', { path: 'note.txt', old_str: 'two', new_str: 'three' });
+    assert.equal(files.get('note.txt'), 'one three');
   });
 
   test('workspace root and relative path are checked together for credential stores', () => {

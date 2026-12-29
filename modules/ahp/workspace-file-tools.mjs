@@ -125,6 +125,22 @@ export function workspaceFileSegments(root, path) {
   return segments;
 }
 
+export function createWorkspaceFileDispatcher(root, execute) {
+  const tails = new Map();
+  return function dispatch(name, args) {
+    if (typeof args?.path !== 'string' || !args.path.trim()) throw new Error('A workspace file path is required');
+    const segments = workspaceFileSegments(root, args.path);
+    if (segments.length || name !== 'view') checkSegments(segments);
+    const key = segments.join('/');
+    // Wait for the entire helper, including its write and exit, before starting another call on this path.
+    const operation = (tails.get(key) ?? Promise.resolve()).then(() => execute(name, segments, args));
+    const tail = operation.then(() => {}, () => {});
+    tails.set(key, tail);
+    tail.then(() => { if (tails.get(key) === tail) tails.delete(key); });
+    return operation;
+  };
+}
+
 export function createWorkspaceFileTools(workspace, boundary) {
   const root = resolve(workspace);
   const rootSegments = root.split(sep).filter(Boolean);
@@ -140,10 +156,8 @@ export function createWorkspaceFileTools(workspace, boundary) {
   } finally { closeSync(systemRoot); }
 
   return {
-    execute(name, args) {
-      if (rootFd === null || typeof args?.path !== 'string' || !args.path.trim()) throw new Error('A workspace file path is required');
-      const segments = workspaceFileSegments(root, args.path);
-      if (segments.length || name !== 'view') checkSegments(segments);
+    execute: createWorkspaceFileDispatcher(root, (name, segments, args) => {
+      if (rootFd === null) throw new Error('Workspace file tools are closed');
       const input = JSON.stringify({ name, segments, args });
       if (Buffer.byteLength(input) > 4 * MAX_BYTES) throw new Error('Workspace file request is too large');
       return new Promise((resolveTool, reject) => {
@@ -153,13 +167,15 @@ export function createWorkspaceFileTools(workspace, boundary) {
         });
         const chunks = [];
         let size = 0;
+        let childError;
         child.stdout.on('data', chunk => {
           size += chunk.length;
           if (size <= 4 * MAX_BYTES) chunks.push(chunk);
         });
-        child.stdin.on('error', reject);
-        child.once('error', reject);
+        child.stdin.on('error', err => { childError = err; });
+        child.once('error', err => { childError = err; });
         child.once('close', code => {
+          if (childError) { reject(childError); return; }
           if (code !== 0 || size > 4 * MAX_BYTES) { reject(new Error('Contained workspace file tool did not complete')); return; }
           try {
             const result = JSON.parse(Buffer.concat(chunks).toString('utf8'));
@@ -169,7 +185,7 @@ export function createWorkspaceFileTools(workspace, boundary) {
         });
         child.stdin.end(input);
       });
-    },
+    }),
     close() {
       if (rootFd !== null) closeSync(rootFd);
       rootFd = null;
