@@ -1016,14 +1016,22 @@ export function createAhpControlOps({
     handback = undefined,
     metadata = undefined,
     expectedRevision = undefined,
+    expectedExecutionRevision = undefined,
   } = {}) {
     assertWritable();
-    if (incrementExecutionRevision && (!threadId || !Number.isSafeInteger(expectedRevision) || expectedRevision < 0)) {
-      throw new StateStoreError('invalid-input', 'Advancing executionRevision requires threadId and expectedRevision');
+    const hasRecordRevision = Number.isSafeInteger(expectedRevision) && expectedRevision >= 0;
+    if (expectedExecutionRevision !== undefined && (!Number.isSafeInteger(expectedExecutionRevision) || expectedExecutionRevision < 1)) {
+      throw new StateStoreError('invalid-input', 'Invalid expectedExecutionRevision');
+    }
+    if (incrementExecutionRevision && (!threadId || (!hasRecordRevision && expectedExecutionRevision === undefined))) {
+      throw new StateStoreError('invalid-input', 'Advancing executionRevision requires threadId and an expected revision');
     }
     const id = threadId ? (assertValidId(threadId, 'threadId'), threadId) : `thr-${randomUUID().slice(0, 12)}`;
     const threads = ensureCollection('threads');
     const existing = threads[id] || null;
+    if (expectedExecutionRevision !== undefined && (existing?.executionRevision ?? 1) !== expectedExecutionRevision) {
+      throw new StateStoreError('conflict', `Thread "${id}" execution revision has changed`);
+    }
     if (existing) checkExpectedRevision(existing, expectedRevision, `threads/${id}`);
     else if (expectedRevision !== undefined && expectedRevision !== 0) {
       checkExpectedRevision(null, expectedRevision, `threads/${id}`);

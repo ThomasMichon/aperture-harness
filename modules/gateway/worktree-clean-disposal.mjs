@@ -80,7 +80,8 @@ function resolveWorktreeGitDir(workspaceDir) {
 }
 
 function normalizeRelativePosix(p) {
-  return String(p || '').replace(/\\/gu, '/').replace(/^\/+|\/+$/gu, '');
+  const path = String(p || '');
+  return (process.platform === 'win32' ? path.replace(/\\/gu, '/') : path).replace(/^\/+|\/+$/gu, '');
 }
 
 function isDeclaredDisposablePath(relPath, declaredDisposablePaths = []) {

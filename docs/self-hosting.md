@@ -460,7 +460,11 @@ A fresh Gateway Hub starts with `Machines` online but `AHP Hosts: 0`, `Repo Sour
 
 ### 8.3 Detach or resume a worktree Venue
 
-Set `disposeIfClean: true` on `venues.detach` or `sessions.stop` to let the allocator remove a worktree after its Venue stops writing to it. The allocator keeps the worktree and its ownership claim if it finds local changes, commits missing from a verified upstream, or any other reason it cannot confirm safe removal. `sessions.resume` reattaches preserved Venues and returns cleanly removed ones in `reprovisionRequired`, with the repository key and ref needed to provision a replacement.
+Set `disposeIfClean: true` on `venues.detach` or `sessions.stop` to let the allocator remove a worktree after its Venue stops writing to it. The allocator checks the Git ref selected at provisioning. It keeps the worktree and its ownership claim if it finds local changes, commits missing from the verified ref, or any other reason it cannot confirm safe removal.
+
+`sessions.resume` reattaches preserved Venues and provisions replacements for cleanly removed worktrees when the saved repository and ref are available. If a replacement cannot be attached, the response lists its repository and ref in `reprovisionRequired`. The session keeps those descriptors for a later attempt.
+
+The Host marks the session log terminal after it closes the runtime session. If the Session Logging producer uses nondefault paths, pass `--session-state-dir`, `--session-log-spool-dir`, and `--session-log-scope` to `aperture ahp host` to make it use the same source and cursor as the producer.
 
 ## 9. End-to-End Verification Checklist
 

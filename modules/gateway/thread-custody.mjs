@@ -104,7 +104,7 @@ export function evaluateIdleSessionRetirement({
   if (!ahpIdle) {
     return { eligible: false, reason: 'awaiting-ahp-idle-quiet-boundary' };
   }
-  if (!Number.isInteger(queuedTurns) || queuedTurns > 0) {
+  if (queuedTurns !== 0) {
     return { eligible: false, reason: 'queued-continuation-turns-present', queuedTurns };
   }
 
@@ -152,8 +152,11 @@ export function evaluateHostStateReclamation({
     && Number(evidence.sourceGeneration) === reqGen
     && (terminalBoundary.sourceId == null || evidence.sourceId === terminalBoundary.sourceId)
     && (terminalBoundary.scopeKey == null || evidence.scopeKey === terminalBoundary.scopeKey)
-    && evidence.startPosition === 0
-    && Number.isSafeInteger(evidence.endPosition) && evidence.endPosition >= reqPos
+    && (evidence.startPosition ?? evidence.startOffset) === 0
+    && Number.isSafeInteger(evidence.endPosition ?? evidence.endOffset)
+    && (evidence.endPosition ?? evidence.endOffset) >= reqPos
+    && (evidence.startPosition == null || evidence.startOffset == null || evidence.startPosition === evidence.startOffset)
+    && (evidence.endPosition == null || evidence.endOffset == null || evidence.endPosition === evidence.endOffset)
     && [accounting.gaps, evidence.gaps, evidence.pendingGaps].every(gaps => gaps == null || (Array.isArray(gaps) && gaps.length === 0));
 
   if (coversBoundary(accounting.gatewayReceipt)) {

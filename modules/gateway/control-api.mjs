@@ -262,6 +262,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
         sessionId: { type: 'string' },
         reason: { type: 'string' },
         disposeIfClean: { type: 'boolean' },
+        suspensionExpiresAt: { type: 'string', format: 'date-time' },
       },
     },
   },
@@ -269,7 +270,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
     op: 'sessions.resume',
     mcpName: 'aperture_sessions_resume',
     mutating: true,
-    description: 'Resume a session, reattach preserved Venues, and report saved repo/ref descriptors that need reprovisioning.',
+    description: 'Resume a session, reattach preserved Venues, and reprovision cleanly disposed worktrees when their saved source is available.',
     inputSchema: {
       type: 'object',
       required: ['sessionId'],
@@ -292,6 +293,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
       properties: {
         sessionId: { type: 'string' },
         releaseCleanClaims: { type: 'boolean', description: 'Automatically release clean/active claims on close (default true).' },
+        terminalBoundary: { type: 'object', description: 'Session Logging boundary when the Host cannot report one.' },
         force: { type: 'boolean', description: 'Force-release dirty/ahead claims on close (requires reason).' },
         reason: { type: 'string' },
       },
@@ -561,6 +563,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
         activeSessionId: { type: ['string', 'null'] },
         incrementExecutionRevision: { type: 'boolean' },
         expectedRevision: { type: 'integer', minimum: 0, description: 'Required with threadId when advancing executionRevision; refresh the Thread before attempting a new advancement.' },
+        expectedExecutionRevision: { type: 'integer', minimum: 1, description: 'Alternative to expectedRevision when advancing the execution generation.' },
         handback: { type: 'object' },
         metadata: { type: 'object' },
       },
@@ -708,6 +711,7 @@ export function createControlPlane({
 }) {
   const sseListeners = new Set();
   const inFlightInstantiations = new Map(); // `${principal}\0${idempotencyKey}` -> Promise<result>
+  const admittedSessionSends = new Map();
   const inFlightProvisions = new Map(); // `${principal}\0${idempotencyKey}` -> { fingerprint, promise }
   const completedProvisions = new Map(); // `${principal}\0${idempotencyKey}` -> { fingerprint, result }
   const RESERVED_BLUEPRINT_META_KEYS = new Set([
@@ -996,9 +1000,12 @@ export function createControlPlane({
     return { sess, hostRec, hostControlService };
   }
 
-  async function closeHostSession(session, actor, { required = false } = {}) {
+  async function closeHostSession(session, actor, { required = false, idleOnly = false } = {}) {
     const hostId = typeof session.metadata?.hostId === 'string' ? session.metadata.hostId.trim() : '';
-    if (!hostId) return;
+    if (!hostId) {
+      if (idleOnly && session.provider === 'ahp') throw new StateStoreError('host-close-failed', 'No AHP Host is registered for this session');
+      return null;
+    }
     const host = stateStore.getHost(hostId);
     if (!host) {
       if (required) throw new StateStoreError('host-close-failed', `AHP Host "${hostId}" is not registered`);
@@ -1010,22 +1017,26 @@ export function createControlPlane({
       role: host.role,
       machineId: host.machineId,
       actor,
-      request: { op: 'session.close', sessionId: session.sessionId },
+      request: { op: 'session.close', sessionId: session.sessionId, ...(idleOnly ? { idleOnly: true } : {}) },
       timeoutMs: 4000,
     }).catch(err => ({ ok: false, message: err.message }));
-    if (required && !ack.ok) {
-      throw new StateStoreError('host-close-failed', `AHP Host "${hostId}" did not confirm close of session "${session.sessionId}": ${ack.message || 'no reply'}`);
+    if (required && (!ack.ok || (idleOnly && (ack.ahpIdle !== true || ack.queuedTurns !== 0 || ack.closed !== true)))) {
+      throw new StateStoreError(ack.code === 'session-not-idle' ? ack.code : 'host-close-failed', `AHP Host "${hostId}" did not confirm close of session "${session.sessionId}": ${ack.message || 'no valid reply'}`);
     }
+    return ack.ok ? ack : null;
   }
 
-  function terminalBoundaryForClose(session, requested) {
-    if (session.metadata?.terminalBoundary != null) return session.metadata.terminalBoundary;
-    if (!isPlainObject(requested)) return null;
+  function terminalBoundaryForClose(session, observed, requested) {
+    const valid = b => isPlainObject(b) && Number.isSafeInteger(b.sourceGeneration) && b.sourceGeneration > 0
+      && Number.isSafeInteger(b.terminalPosition) && b.terminalPosition >= 0;
+    const supplied = [session.metadata?.terminalBoundary, requested].find(valid);
+    const boundary = valid(observed) ? observed : supplied;
+    if (!boundary) return null;
     return {
-      sourceGeneration: Number(requested.sourceGeneration),
-      terminalPosition: requested.terminalPosition == null ? null : Number(requested.terminalPosition),
-      ...(typeof requested.sourceId === 'string' ? { sourceId: requested.sourceId } : {}),
-      ...(typeof requested.scopeKey === 'string' ? { scopeKey: requested.scopeKey } : {}),
+      sourceGeneration: boundary.sourceGeneration,
+      terminalPosition: boundary.terminalPosition,
+      ...(typeof boundary.sourceId === 'string' ? { sourceId: boundary.sourceId } : {}),
+      ...(typeof boundary.scopeKey === 'string' ? { scopeKey: boundary.scopeKey } : {}),
       recordedAt: new Date().toISOString(),
     };
   }
@@ -1054,6 +1065,16 @@ export function createControlPlane({
         if (disposed) store.releaseClaim(claim.claimId, { reason: 'verified-clean-worktree-disposed' });
       }
     }
+  }
+
+  function allocatorWorktreeIdentity(venue) {
+    return {
+      workspace: venue.workspace,
+      sourceId: venue.sourceId,
+      repo: venue.metadata?.repo,
+      branch: venue.metadata?.branch,
+      intendedUpstreamRef: venue.metadata?.intendedUpstreamRef,
+    };
   }
 
   async function dispatch(request, actor) {
@@ -1460,6 +1481,7 @@ export function createControlPlane({
                       expiresAt: resAtt.leaseExpiresAt,
                       workspace: v.workspace || null,
                       sourceId: v.sourceId || null,
+                      intendedUpstreamRef: v.metadata?.intendedUpstreamRef ?? null,
                       repo: v.metadata?.repo || null,
                       branch: v.metadata?.branch || null,
                       codename: v.metadata?.codename || null,
@@ -1612,6 +1634,7 @@ export function createControlPlane({
               return {
                 session: sess,
                 detachedVenueIds: [],
+                suspendedVenueDescriptors: normalizeSuspendedVenueDescriptors(sess.metadata?.suspendedVenueDescriptors),
                 preservedClaims: store.listClaims({ sessionId: sid }).filter(c => c.status === 'active' || c.status === 'requires-settlement'),
                 resumable: true,
                 deduplicated: true,
@@ -1647,7 +1670,7 @@ export function createControlPlane({
                     actor,
                     request: {
                       op: 'venue.detach', sessionId: sid, venueId: liveAtt.venueId, leaseId: liveAtt.leaseId,
-                      ...(disposeIfClean ? { disposeIfClean: true } : {}),
+                      ...(disposeIfClean ? { disposeIfClean: true, ...allocatorWorktreeIdentity(v) } : {}),
                     },
                     timeoutMs: disposeIfClean ? 20_000 : 4000,
                   });
@@ -1725,9 +1748,7 @@ export function createControlPlane({
               ? store.listClaims({ sessionId: sid }).filter(c => c.status === 'active' || c.status === 'requires-settlement')
               : [];
             const claimByVenue = new Map(preservedClaims.filter(c => c.venueId).map(c => [c.venueId, c]));
-            const rawDescriptors = Array.isArray(params.venueDescriptors)
-              ? params.venueDescriptors
-              : savedVenues.map(sp => {
+            const rawDescriptors = savedVenues.map(sp => {
                 const v = store.getVenue(sp.venueId);
                 const cl = claimByVenue.get(sp.venueId) || null;
                 return {
@@ -1742,13 +1763,23 @@ export function createControlPlane({
                   disposedClean: Boolean(v?.metadata?.disposedClean),
                 };
               });
-            const suspendedVenueDescriptors = normalizeSuspendedVenueDescriptors(rawDescriptors);
+            const descriptorMap = new Map();
+            for (const descriptor of normalizeSuspendedVenueDescriptors([
+              ...normalizeSuspendedVenueDescriptors(latestBeforeWrite.metadata?.suspendedVenueDescriptors),
+              ...rawDescriptors,
+              ...(Array.isArray(params.venueDescriptors) ? params.venueDescriptors : []),
+            ])) {
+              const vid = descriptor.venueId || (descriptor.claimId ? store.getClaim(descriptor.claimId)?.venueId : null);
+              const key = vid || descriptor.claimId || JSON.stringify([descriptor.repoKey, descriptor.ref, descriptor.machineId, descriptor.prefix]);
+              descriptorMap.set(key, descriptor);
+            }
+            const suspendedVenueDescriptors = [...descriptorMap.values()];
             const updatedSess = store.updateSessionStatus(sid, {
               status: 'suspended',
               metadata: {
                 ...(latestBeforeWrite.metadata || {}),
                 suspendedAt: new Date().toISOString(),
-                ...(typeof params.suspensionExpiresAt === 'string' ? { suspensionExpiresAt: params.suspensionExpiresAt } : {}),
+                suspensionExpiresAt: typeof params.suspensionExpiresAt === 'string' ? params.suspensionExpiresAt : null,
                 suspendReason: typeof params.reason === 'string' && params.reason.trim() ? params.reason.trim().slice(0, 256) : 'operator-stop',
                 suspendedVenues: savedVenues,
                 suspendedVenueIds: savedVenueIds,
@@ -1783,6 +1814,7 @@ export function createControlPlane({
             if (sess.status === 'closed') {
               throw new StateStoreError('conflict', `Session "${sid}" is closed (terminal) and cannot be resumed; start a new session instead`);
             }
+            if (sess.status === 'draining') throw new StateStoreError('conflict', `Session "${sid}" is draining`);
             const hostId = typeof sess.metadata?.hostId === 'string' ? sess.metadata.hostId.trim() : null;
             const hostRec = hostId ? store.getHost(hostId) : null;
             if (!hostRec) {
@@ -1815,6 +1847,7 @@ export function createControlPlane({
               metadata: {
                 ...(latestBeforeWrite.metadata || {}),
                 resumedAt: new Date().toISOString(),
+                suspensionExpiresAt: null,
                 sessionUri: typeof resumeAck.sessionUri === 'string' ? resumeAck.sessionUri : (latestBeforeWrite.metadata?.sessionUri || `ahp-session:/${sid}`),
               },
             });
@@ -1835,11 +1868,13 @@ export function createControlPlane({
             const attachments = [];
             const reattachErrors = [];
             const reprovisionRequired = [];
+            const cleanDescriptors = [];
+            const reprovisioned = [];
             const selectedIds = Array.isArray(params.venueIds) ? new Set(params.venueIds.map(String)) : null;
             const skipVenueIds = new Set();
             const isSelected = vid => selectedIds ? selectedIds.has(vid) : shouldReattach;
             const reportReprovision = descriptor => {
-              if (descriptor.repoKey && descriptor.ref) reprovisionRequired.push(descriptor);
+              if (descriptor.repoKey && descriptor.ref) cleanDescriptors.push(descriptor);
               else reattachErrors.push({ venueId: descriptor.venueId, descriptorId: descriptor.descriptorId, code: 'missing-reprovision-ref' });
             };
             const descriptors = shouldReattach || selectedIds
@@ -1926,6 +1961,7 @@ export function createControlPlane({
                       expiresAt: reserved.leaseExpiresAt,
                       workspace: v.workspace || null,
                       sourceId: v.sourceId || null,
+                      intendedUpstreamRef: v.metadata?.intendedUpstreamRef ?? null,
                       repo: v.metadata?.repo || null,
                       branch: v.metadata?.branch || null,
                       codename: v.metadata?.codename || null,
@@ -1952,13 +1988,63 @@ export function createControlPlane({
               }
             }
 
+            for (const descriptor of cleanDescriptors) {
+              try {
+                const sources = store.listVenueSources(descriptor.machineId ? { machineId: descriptor.machineId } : {})
+                  .filter(source => source.kind === 'worktree-root' && source.metadata?.decommissioned !== true
+                    && (source.metadata?.repoKey || source.repo) === descriptor.repoKey
+                    && (!descriptor.sourceId || source.sourceId === descriptor.sourceId));
+                if (sources.length !== 1) throw new StateStoreError('reprovision-source-unavailable', 'Saved repository does not resolve to a unique worktree source');
+                const provisioned = await dispatch({
+                  op: 'venues.provision',
+                  params: {
+                    sourceId: sources[0].sourceId, baseRef: descriptor.ref, prefix: descriptor.prefix,
+                    sessionId: sid, ttlSec: params.ttlSec,
+                    idempotencyKey: `resume-${createHash('sha256').update(JSON.stringify([
+                      sid, descriptor.venueId || null, descriptor.repoKey, descriptor.ref, descriptor.prefix,
+                    ])).digest('hex')}`,
+                  },
+                }, actor);
+                if (provisioned.ok !== true || !provisioned.result?.venue) {
+                  throw new StateStoreError(provisioned.code || 'reprovision-unconfirmed', provisioned.message || 'Replacement Venue attachment was not confirmed');
+                }
+                let attachment = provisioned.result.attachment;
+                if (attachment?.status !== 'attached') {
+                  const attached = await dispatch({ op: 'venues.attach', params: {
+                    sessionId: sid, venueId: provisioned.result.venue.venueId, prefix: descriptor.prefix, ttlSec: params.ttlSec,
+                  } }, actor);
+                  attachment = attached.result;
+                  if (attached.ok !== true || attachment?.status !== 'attached') {
+                    throw new StateStoreError(attached.code || 'reprovision-unconfirmed', attached.message || 'Replacement Venue attachment was not confirmed');
+                  }
+                }
+                attachments.push(attachment);
+                reprovisioned.push({ descriptor, sourceVenueId: descriptor.venueId, venueId: provisioned.result.venue.venueId });
+              } catch (err) {
+                reprovisionRequired.push(descriptor);
+                reattachErrors.push({ venueId: descriptor.venueId, descriptorId: descriptor.descriptorId, code: err.code || 'reprovision-error', message: err.message });
+              }
+            }
+            if (reprovisioned.length) {
+              const latest = store.getSession(sid);
+              const handled = d => reprovisioned.some(({ descriptor }) =>
+                (d.venueId && d.venueId === descriptor.venueId)
+                || (d.descriptorId && d.descriptorId === descriptor.descriptorId));
+              store.updateSessionStatus(sid, { status: latest.status, metadata: {
+                suspendedVenueDescriptors: normalizeSuspendedVenueDescriptors(latest.metadata?.suspendedVenueDescriptors).filter(d => !handled(d)),
+                suspendedVenues: (latest.metadata?.suspendedVenues || []).filter(d => !handled(d)),
+                suspendedVenueIds: (latest.metadata?.suspendedVenueIds || []).filter(vid => !handled({ venueId: vid })),
+              } });
+            }
+
             emitChange('session.resumed', { sessionId: sid, hostId: hostRec.hostId, reattachedCount: attachments.length });
             return {
-              session: updatedSess,
+              session: store.getSession(sid) || updatedSess,
               host: hostRec,
               attachments,
               reattachErrors,
               reprovisionRequired,
+              reprovisioned,
               ahpProxyPath: `/api/v1/hosts/${encodeURIComponent(hostRec.hostId)}/ahp`,
             };
           });
@@ -2076,10 +2162,10 @@ export function createControlPlane({
               }
             }
 
-            await closeHostSession(sess, actor);
+            const hostClose = await closeHostSession(sess, actor);
 
             const latestSess = store.getSession(sid) || sess;
-            const terminalBoundary = terminalBoundaryForClose(latestSess, params.terminalBoundary);
+            const terminalBoundary = terminalBoundaryForClose(latestSess, hostClose?.terminalBoundary, params.terminalBoundary);
             const closedSess = store.updateSessionStatus(sid, {
               status: 'closed',
               metadata: {
@@ -2128,6 +2214,12 @@ export function createControlPlane({
             if (!evaluation.eligible) {
               return { retired: false, session: sess, evaluation };
             }
+            if (admittedSessionSends.has(sid)) {
+              return { retired: false, session: sess, evaluation: { eligible: false, reason: 'host-send-in-progress' } };
+            }
+            if (sessionProvisionLocks.has(sid)) {
+              return { retired: false, session: sess, evaluation: { eligible: false, reason: 'venue-provision-in-progress' } };
+            }
             const openClaims = store.listClaims({ sessionId: sid }).filter(c => c.status === 'active' || c.status === 'requires-settlement');
             const sessionOnlyDirty = openClaims.filter(
               c => c.ownerKind !== 'thread' && !c.threadId && (c.dirtyState === 'dirty' || c.dirtyState === 'ahead' || c.status === 'requires-settlement'),
@@ -2140,8 +2232,19 @@ export function createControlPlane({
                 blockingClaims: sessionOnlyDirty,
               };
             }
-            await closeHostSession(sess, actor, { required: true });
-            for (const c of openClaims.filter(c => c.ownerKind !== 'thread' && !c.threadId)) {
+            store.updateSessionStatus(sid, { status: 'draining', expectedRevision: sess.revision });
+            let hostClose;
+            try {
+              hostClose = await closeHostSession(sess, actor, { required: true, idleOnly: evaluation.reason !== 'suspension-ttl-expired' });
+            } catch (err) {
+              if (store.getSession(sid)?.status === 'draining') store.updateSessionStatus(sid, { status: sess.status });
+              if (err.code === 'session-not-idle') {
+                return { retired: false, session: store.getSession(sid), evaluation: { eligible: false, reason: 'host-session-not-idle' } };
+              }
+              throw err;
+            }
+            const latestClaims = store.listClaims({ sessionId: sid });
+            for (const c of latestClaims.filter(c => c.ownerKind !== 'thread' && !c.threadId && c.status === 'active' && c.dirtyState === 'clean')) {
               store.releaseClaim(c.claimId, { force: false, reason: 'idle-retirement-clean' });
             }
             if (typeof store.listThreads === 'function') {
@@ -2150,17 +2253,19 @@ export function createControlPlane({
               }
             }
             const latestSess = store.getSession(sid) || sess;
-            const terminalBoundary = terminalBoundaryForClose(latestSess, params.terminalBoundary);
+            const terminalBoundary = terminalBoundaryForClose(latestSess, hostClose?.terminalBoundary, params.terminalBoundary);
             const closedSess = store.updateSessionStatus(sid, {
               status: 'closed',
               metadata: {
                 ...(latestSess.metadata || {}),
                 closedAt: new Date().toISOString(),
                 closeReason: typeof params.reason === 'string' && params.reason.trim() ? params.reason.trim().slice(0, 256) : evaluation.reason,
+                suspensionExpiresAt: null,
                 ...(terminalBoundary ? { terminalBoundary } : {}),
               },
             });
-            const preservedThreadClaims = openClaims.filter(c => c.ownerKind === 'thread' || Boolean(c.threadId));
+            const preservedThreadClaims = latestClaims.filter(c => ['active', 'requires-settlement'].includes(c.status)
+              && (c.ownerKind === 'thread' || Boolean(c.threadId)));
             emitChange('session.retired_idle', { sessionId: sid, reason: evaluation.reason, preservedThreadClaimCount: preservedThreadClaims.length });
             return {
               retired: true,
@@ -2210,13 +2315,14 @@ export function createControlPlane({
           }
           const wait = params.wait === true;
           const { sess, hostRec, hostControlService } = resolveChatHost(store, sid, actor, admin);
-          if (sess.status === 'closed' || sess.status === 'suspended') {
+          if (sess.status === 'closed' || sess.status === 'suspended' || sess.status === 'draining') {
             throw new StateStoreError('conflict', `Session "${sid}" is ${sess.status}; resume it before sending messages`);
           }
           // Keys are scoped to the caller so one principal cannot collide with or replay another's sends.
           const scopedIdempotencyKey = typeof params.idempotencyKey === 'string'
             ? createHash('sha256').update(`${actor.principal}\0${params.idempotencyKey.trim()}`).digest('hex')
             : undefined;
+          admittedSessionSends.set(sid, (admittedSessionSends.get(sid) || 0) + 1);
           const reply = await requestProviderJsonRpc({
             service: hostControlService,
             role: hostRec.role,
@@ -2225,6 +2331,10 @@ export function createControlPlane({
             request: { op: 'session.send', sessionId: sid, text: params.text, wait, timeoutMs, idempotencyKey: scopedIdempotencyKey },
             timeoutMs: wait ? timeoutMs + 5000 : 5000,
             maxReplyBytes: MAX_CONTROL_REPLY_BYTES,
+          }).finally(() => {
+            const count = admittedSessionSends.get(sid) - 1;
+            if (count > 0) admittedSessionSends.set(sid, count);
+            else admittedSessionSends.delete(sid);
           });
           if (reply.ok !== true) {
             throw new StateStoreError(reply.code || 'host-send-failed', `AHP Host "${hostRec.hostId}" did not send to session "${sid}": ${reply.message || 'no reply'}`);
@@ -2708,7 +2818,9 @@ export function createControlPlane({
                 ? store.listAssets({ kind: 'worktree', machineId: persistedVenue.machineId })
                     .find(a => a.assetId === persistedVenue.metadata.worktreeAssetId) || null
                 : null;
-              return { source, worktree: persistedWt, venue: persistedVenue, attachment: persistedAtt, deduplicated: true };
+              const claim = persistedWt ? store.listClaims({ resourceKind: 'worktree', resourceId: persistedWt.assetId })
+                .find(c => c.venueId === persistedVenue.venueId && ['active', 'requires-settlement'].includes(c.status)) || null : null;
+              return { source, worktree: persistedWt, venue: persistedVenue, attachment: persistedAtt, claim, deduplicated: true };
             }
             return null;
           };
@@ -2732,6 +2844,7 @@ export function createControlPlane({
             if (replayInLock) return replayInLock;
 
             let targetSession = null;
+            let owningThread = null;
             let resolvedHost = null;
             if (targetSessionId) {
               targetSession = store.getSession(targetSessionId);
@@ -2741,6 +2854,11 @@ export function createControlPlane({
               }
               assertMachineAuthorized(targetSession.machineId, actor, admin);
               assertOwnedOrAdmin(targetSession, actor, admin, `session "${targetSessionId}"`);
+              const metadataThreadId = targetSession.metadata?.threadId;
+              owningThread = store.listThreads({ activeSessionId: targetSessionId })[0]
+                || (typeof metadataThreadId === 'string'
+                  ? store.listThreads({}).find(t => t.threadId === metadataThreadId
+                    && (!t.owner || t.owner === targetSession.owner || admin)) : null);
               if (typeof targetSession.metadata?.hostId === 'string' && targetSession.metadata.hostId.trim()) {
                 resolvedHost = store.getHost(targetSession.metadata.hostId.trim());
                 if (!resolvedHost) {
@@ -2986,6 +3104,18 @@ export function createControlPlane({
                   },
                 });
 
+            let claim = null;
+            if (targetSession && worktreeAsset) {
+              claim = store.upsertClaim({
+                sessionId: targetSession.sessionId,
+                ...(owningThread ? { threadId: owningThread.threadId, ownerKind: 'thread' } : {}),
+                resourceKind: 'worktree', resourceId: worktreeAsset.assetId, machineId: source.machineId,
+                repo: worktreeAsset.repo || source.repo || null, branch: worktreeAsset.branch || null,
+                path: worktreeAsset.path || null, venueId: venue.venueId, dirtyState: 'clean', owner: effectiveOwner,
+                metadata: { sourceId: source.sourceId, prefix: venue.prefix, ...(worktreeCodename ? { codename: worktreeCodename } : {}) },
+              });
+            }
+
             let attachment = null;
             if (targetSession) {
               attachment = await withVenueLock(venue.venueId, async () => {
@@ -3019,6 +3149,7 @@ export function createControlPlane({
                     expiresAt: reserved.leaseExpiresAt,
                     workspace: venue.workspace || null,
                     sourceId: venue.sourceId || null,
+                    intendedUpstreamRef: venue.metadata?.intendedUpstreamRef ?? null,
                     repo: venue.metadata?.repo || null,
                     branch: venue.metadata?.branch || null,
                     codename: venue.metadata?.codename || worktreeCodename || null,
@@ -3054,35 +3185,6 @@ export function createControlPlane({
                 }
                 try { store.transitionVenueState(reserved.venueId, { state: 'draining' }); } catch {}
                 throw new StateStoreError('venue-attach-uncertain', `Provisioned Venue "${venue.venueId}" attachment outcome unknown: ${ack.message || 'timeout'}`);
-              });
-            }
-
-            let claim = null;
-            if (targetSession && worktreeAsset && typeof store.upsertClaim === 'function') {
-              const currentSession = store.getSession(targetSession.sessionId);
-              const metadataThreadId = currentSession?.metadata?.threadId;
-              const thread = (typeof metadataThreadId === 'string'
-                ? store.listThreads({}).find(t => t.threadId === metadataThreadId && (
-                  t.activeSessionId === targetSession.sessionId || !t.owner || t.owner === currentSession?.owner || admin
-                )) : null)
-                || store.listThreads({ activeSessionId: targetSession.sessionId })[0];
-              claim = store.upsertClaim({
-                sessionId: targetSession.sessionId,
-                ...(thread ? { threadId: thread.threadId, ownerKind: 'thread' } : {}),
-                resourceKind: 'worktree',
-                resourceId: worktreeAsset.assetId,
-                machineId: source.machineId,
-                repo: worktreeAsset.repo || source.repo || null,
-                branch: worktreeAsset.branch || null,
-                path: worktreeAsset.path || null,
-                venueId: venue.venueId,
-                dirtyState: 'clean',
-                owner: actor.principal,
-                metadata: {
-                  sourceId: source.sourceId,
-                  prefix: venue.prefix,
-                  ...(worktreeCodename ? { codename: worktreeCodename } : {}),
-                },
               });
             }
 
@@ -3191,6 +3293,7 @@ export function createControlPlane({
                 expiresAt: reserved.leaseExpiresAt,
                 workspace: venue.workspace || null,
                 sourceId: venue.sourceId || null,
+                intendedUpstreamRef: venue.metadata?.intendedUpstreamRef ?? null,
                 repo: venue.metadata?.repo || null,
                 branch: venue.metadata?.branch || null,
                 codename: venue.metadata?.codename || null,
@@ -3282,7 +3385,7 @@ export function createControlPlane({
                 actor,
                 request: {
                   op: 'venue.detach', sessionId: existingAtt.sessionId, venueId: existingAtt.venueId, leaseId: existingAtt.leaseId,
-                  ...(disposeIfClean ? { disposeIfClean: true } : {}),
+                  ...(disposeIfClean ? { disposeIfClean: true, ...allocatorWorktreeIdentity(v) } : {}),
                 },
                 timeoutMs: disposeIfClean ? 20_000 : 3000,
               });
@@ -3990,11 +4093,12 @@ export function createGatewayControlClient({
   async function call(op, params = {}, callOpts = {}) {
     const t = await ensureTransport();
     const id = randomUUID();
-    const defaultOpTimeout = op === 'venues.provision' || op === 'venue.commission' || op === 'rollout.pause' || op === 'rollout.resume'
+    const defaultOpTimeout = op === 'venues.provision' || op === 'venue.commission' || op === 'rollout.pause' || op === 'rollout.resume' || op === 'sessions.resume'
       ? Math.max(timeoutMs, 65_000)
       : (op === 'sessions.send' && params.wait === true)
         ? Math.max(timeoutMs, (Number.isInteger(params.timeoutMs) ? params.timeoutMs : 60_000) + 10_000)
-        : (['venues.attach', 'sessions.instantiate', 'sessions.resume', 'sessions.stop', 'sessions.close'].includes(op) ? Math.max(timeoutMs, 25_000) : timeoutMs);
+        : (['venues.attach', 'sessions.instantiate', 'sessions.stop', 'sessions.close', 'sessions.retireIdle'].includes(op)
+            || (op === 'venues.detach' && params.disposeIfClean === true) ? Math.max(timeoutMs, 25_000) : timeoutMs);
     const effectiveTimeoutMs = Number.isFinite(callOpts.timeoutMs) ? callOpts.timeoutMs : defaultOpTimeout;
     const payload = Buffer.from(`${JSON.stringify({ id, op, params })}\n`, 'utf8');
     return new Promise((resolve, reject) => {

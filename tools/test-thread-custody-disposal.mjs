@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { after, describe, test } from 'node:test';
 import { createWorktreeAllocator } from '../modules/ahp/worktree-allocator.mjs';
+import { captureHostTerminalBoundary, trackHostSessionActivity } from '../modules/ahp/host-runtime.mjs';
 import { createControlPlane } from '../modules/gateway/control-api.mjs';
 import { createGatewayStateStore } from '../modules/gateway/state-store.mjs';
 import {
@@ -43,8 +44,9 @@ function mockProvider(handle) {
         onClose() {},
         end() {},
         write(body) {
-          const result = handle(JSON.parse(body.toString()));
-          reply(Buffer.from(`${JSON.stringify(result)}\n`));
+          Promise.resolve(handle(JSON.parse(body.toString())))
+            .then(result => reply(Buffer.from(`${JSON.stringify(result)}\n`)))
+            .catch(err => reply(Buffer.from(`${JSON.stringify({ ok: false, message: err.message })}\n`)));
         },
       },
     };
@@ -109,6 +111,9 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
     porcelainOut = '!! dist/bundle.js\0!! a.secret\0';
     const declBad = await verifyWorktreeTrueClean({ workspaceDir: wtDir, intendedUpstreamRef: 'origin/main', declaredDisposablePaths: ['dist'], gitRunner: mockGit });
     assert.equal(declBad.clean, false);
+    porcelainOut = '!! dist\\local-secret\0';
+    const backslash = await verifyWorktreeTrueClean({ workspaceDir: wtDir, intendedUpstreamRef: 'origin/main', declaredDisposablePaths: ['dist'], gitRunner: mockGit });
+    assert.equal(backslash.clean, process.platform === 'win32');
     porcelainOut = '';
 
     // 5. In-progress rebase marker blocks
@@ -176,6 +181,7 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
     const mainDir = join(root, 'anchor');
     mkdirSync(mainDir);
     const runtimeEvents = [];
+    const checkedRefs = [];
     const branches = new Map();
     const allocator = createWorktreeAllocator({
       machineId: 'box-1',
@@ -192,10 +198,11 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
           assert.ok(runtimeEvents.includes(`stop:venue-${basename(cwd)}`));
           if (existsSync(join(cwd, 'unique.txt'))) stdout = '?? unique.txt\0';
         } else if (op === 'rev-parse') {
-          stdout = 'abc123\n';
+          stdout = sub === '--symbolic-full-name' && branch === 'upstream/dev' ? 'refs/remotes/upstream/dev\n' : 'abc123\n';
         } else if (op === 'symbolic-ref') {
           stdout = `${branches.get(cwd)}\n`;
         } else if (op === 'rev-list') {
+          checkedRefs.push(refOrTarget);
           stdout = '0\n';
         } else {
           assert.equal(op, 'stash');
@@ -209,14 +216,21 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
       }),
     });
     try {
-      const clean = await allocator.provision({ sourceId: 'source-a' });
+      const clean = await allocator.provision({ sourceId: 'source-a', baseRef: 'upstream/dev' });
       const dirty = await allocator.provision({ sourceId: 'source-a' });
       writeFileSync(join(dirty.workspace, 'unique.txt'), 'preserve me');
       const detach = venueId => allocator.handleVenueRpc({ op: 'venue.detach', venueId, sessionId: 'sess-1', leaseId: 'lease-1', disposeIfClean: true });
       assert.equal((await detach(dirty.venueId)).disposal.dirtyState, 'dirty');
       assert.equal(existsSync(join(dirty.workspace, 'unique.txt')), true);
-      const removed = await detach(clean.venueId);
+      await allocator.disposeAll();
+      runtimeEvents.pop();
+      const removed = await allocator.handleVenueRpc({
+        op: 'venue.detach', venueId: clean.venueId, sessionId: 'sess-1', leaseId: 'lease-1', disposeIfClean: true,
+        workspace: clean.workspace, sourceId: clean.sourceId, branch: clean.branch,
+        intendedUpstreamRef: clean.metadata.intendedUpstreamRef,
+      });
       assert.equal(removed.disposal.disposed, true);
+      assert.deepEqual(checkedRefs, ['main..HEAD', 'refs/remotes/upstream/dev..HEAD']);
       assert.equal(existsSync(clean.workspace), false);
       assert.deepEqual(await detach(clean.venueId), removed);
       assert.deepEqual(runtimeEvents, [
@@ -367,6 +381,9 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
       }, admin);
       assert.equal(retry.code, 'conflict');
       assert.equal(store.getThread('thr-feature-x').executionRevision, 2);
+      const nextExecution = { threadId: 'thr-feature-x', incrementExecutionRevision: true, expectedExecutionRevision: 2 };
+      assert.equal((await callOp(dispatcher, 'threads.upsert', nextExecution, admin)).executionRevision, 3);
+      assert.equal((await dispatcher.dispatch({ op: 'threads.upsert', params: nextExecution }, admin)).code, 'conflict');
       assert.throws(() => store.upsertThread({ threadId: 'thr-feature-x', activeSessionId: 'sess-w1' }), /Closed session/u);
       assert.equal((await dispatcher.dispatch({ op: 'threads.upsert', params: {
         threadId: 'thr-feature-x', activeSessionId: 'sess-w1',
@@ -407,15 +424,18 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
     const store = createGatewayStateStore();
     const admin = { principal: 'admin-1', roles: ['admin'] };
     const detached = [];
+    const provisionRequests = [];
     const dispatcher = createControlPlane({
       stateStore: store,
       statePolicy: { adminPrincipals: ['admin-1'] },
       listLiveProviders: () => [{}],
       openHubStream: mockProvider(req => {
-        if (req.op === 'venue.provision') return {
-          ok: true, venueId: req.prefix === 'clean' ? 'venue-clean' : 'venue-preserved', prefix: req.prefix || 'sample',
-          kind: 'worktree', workspace: join(process.cwd(), `mock-${req.prefix || 'sample'}`), branch: 'feat/resume',
-        };
+        if (req.op === 'venue.provision') {
+          provisionRequests.push(req);
+          const name = req.idempotencyKey?.includes('resume-') ? 'replacement' : req.prefix === 'clean' ? 'clean' : 'preserved';
+          return { ok: true, venueId: `venue-${name}`, prefix: req.prefix || 'sample',
+            kind: 'worktree', workspace: join(process.cwd(), `mock-${name}`), branch: 'feat/resume' };
+        }
         if (req.op === 'venue.detach') {
           detached.push(req.disposeIfClean);
           if (req.venueId === 'venue-clean') return { ok: true, disposal: { disposed: true } };
@@ -441,7 +461,7 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
       store.upsertClaim({ ...claim, dirtyState: 'dirty', status: 'requires-settlement' });
       const clean = await callOp(dispatcher, 'venues.provision', { sourceId: 'source-1', sessionId: 'sess-1', prefix: 'clean' }, admin);
       await callOp(dispatcher, 'sessions.stop', {
-        sessionId: 'sess-1', disposeIfClean: true,
+        sessionId: 'sess-1', disposeIfClean: true, suspensionExpiresAt: '2000-01-01T00:00:00Z',
         venueDescriptors: [
           { claimId: claim.claimId, prefix: 'sample' },
         ],
@@ -459,10 +479,14 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
         ],
       } });
       const resumed = await callOp(dispatcher, 'sessions.resume', { sessionId: 'sess-1' }, admin);
-      assert.equal(resumed.reattachErrors.length, 0);
-      assert.deepEqual(resumed.attachments.map(a => a.venueId), ['venue-preserved']);
+      assert.deepEqual(resumed.attachments.map(a => a.venueId), ['venue-preserved', 'venue-replacement']);
+      assert.equal(resumed.session.metadata.suspensionExpiresAt, null);
+      assert.equal(provisionRequests.at(-1).baseRef, 'feat/resume');
       assert.deepEqual(resumed.reprovisionRequired.map(d => [d.repoKey, d.ref]), [['github.com/org/clean', 'feat/resume']]);
       assert.equal(store.getClaim(claim.claimId).status, 'requires-settlement');
+      const stoppedAgain = await callOp(dispatcher, 'sessions.stop', { sessionId: 'sess-1' }, admin);
+      assert.equal(stoppedAgain.session.metadata.suspensionExpiresAt, null);
+      assert.ok(stoppedAgain.suspendedVenueDescriptors.some(d => d.repoKey === 'github.com/org/clean' && d.ref === 'feat/resume'));
     } finally {
       store.close();
     }
@@ -476,6 +500,8 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
         terminalBoundary, accounting: { [key]: { ...complete, survivesCleanup: true, ...patch } },
       });
       assert.equal(result({}).reclaimable, true);
+      assert.equal(result({ startPosition: undefined, endPosition: undefined, startOffset: 0, endOffset: 8192 }).reclaimable, true);
+      assert.equal(result({ startOffset: 4096, endOffset: 8192 }).reclaimable, false);
       for (const patch of [
         { startPosition: 4096 }, { startPosition: undefined }, { gaps: [{ startPosition: 4096 }] },
         { sourceId: 'source-b' }, { scopeKey: 'scope-b' }, { sourceGeneration: 1 },
@@ -485,26 +511,62 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
     }
   });
 
+  test('[os-boundary] Host captures terminal bytes from the same source used by Session Logging', () => {
+    const root = makeTmp('p84-host-log-');
+    const dir = join(root, 'session-state', 'sess-host');
+    mkdirSync(dir, { recursive: true });
+    const contents = '{"type":"session.idle"}\n';
+    writeFileSync(join(dir, 'events.jsonl'), contents);
+    assert.deepEqual(captureHostTerminalBoundary(root, 'sess-host'), {
+      sourceId: 'sess-host', scopeKey: 'default', sourceGeneration: 1, terminalPosition: Buffer.byteLength(contents),
+    });
+  });
+
+  test('Host requires an observed idle event and counts dispatched and queued continuation work', () => {
+    const listeners = new Map();
+    const session = { sessionId: 'sess-activity', on(event, callback) {
+      listeners.set(event, callback);
+      return () => listeners.delete(event);
+    } };
+    const activity = trackHostSessionActivity(session);
+    assert.equal(activity.quietBoundary().ahpIdle, false);
+    listeners.get('session.idle')();
+    assert.deepEqual(activity.quietBoundary(), { ahpIdle: true, queuedTurns: 0 });
+    activity.inFlight = 1;
+    assert.deepEqual(activity.quietBoundary(), { ahpIdle: false, queuedTurns: 1 });
+    activity.inFlight = 0;
+    listeners.get('assistant.turn_start')();
+    assert.equal(activity.quietBoundary().ahpIdle, false);
+    activity.dispose();
+  });
+
   test('[os-boundary] aggressive idle session retirement respects quiet boundary, deliberate detach, suspended exclusion, and Host /state log reclamation gate', async () => {
     const dir = makeTmp('p84-retire-');
     const store = createGatewayStateStore({ statePath: join(dir, 'state.json') });
     try {
       let acceptClose = false;
+      let busy = false;
       const hostCloses = [];
       const dispatcher = createControlPlane({
         stateStore: store,
         statePolicy: { adminPrincipals: ['admin-1'] },
-        openHubStream: mockProvider(req => {
+        openHubStream: mockProvider(async req => {
           assert.equal(req.op, 'session.close');
-          assert.equal(store.getSession(req.sessionId).status, 'idle');
+          assert.equal(req.idleOnly, true);
+          assert.equal(store.getSession(req.sessionId).status, 'draining');
+          assert.equal((await dispatcher.dispatch({ op: 'sessions.send', params: { sessionId: req.sessionId, text: 'new turn' } }, admin)).code, 'conflict');
+          assert.equal((await dispatcher.dispatch({ op: 'venues.attach', params: { sessionId: req.sessionId, venueId: 'venue-idle' } }, admin)).code, 'conflict');
           hostCloses.push(req.sessionId);
-          return { ok: acceptClose };
+          return busy ? { ok: false, code: 'session-not-idle', ahpIdle: false, queuedTurns: 1 }
+            : { ok: acceptClose, ahpIdle: true, queuedTurns: 0, closed: true,
+              terminalBoundary: { sourceGeneration: 2, terminalPosition: 8192 } };
         }),
       });
       const admin = { principal: 'admin-1', roles: ['admin'] };
 
       store.upsertMachine({ machineId: 'box-2', status: 'online' });
       store.upsertHost({ hostId: 'host-idle', machineId: 'box-2', owner: 'admin-1' });
+      store.upsertVenue({ venueId: 'venue-idle', machineId: 'box-2', prefix: 'sample', owner: 'admin-1' });
       store.upsertSession({ sessionId: 'sess-idle', machineId: 'box-2', provider: 'ahp', status: 'idle', owner: 'admin-1', metadata: { hostId: 'host-idle' } });
       store.upsertSession({ sessionId: 'sess-susp', machineId: 'box-2', provider: 'ahp', status: 'active', owner: 'admin-1' });
 
@@ -556,14 +618,21 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
       assert.equal(failed.code, 'host-close-failed');
       assert.equal(store.getSession('sess-idle').status, 'idle');
       acceptClose = true;
+      busy = true;
+      const busyRetirement = await callOp(dispatcher, 'sessions.retireIdle', {
+        sessionId: 'sess-idle', quietBoundary: { ahpIdle: true, queuedTurns: 0 },
+      }, admin);
+      assert.equal(busyRetirement.evaluation.reason, 'host-session-not-idle');
+      assert.equal(busyRetirement.session.status, 'idle');
+      busy = false;
       const retired = await callOp(dispatcher, 'sessions.retireIdle', {
         sessionId: 'sess-idle',
         quietBoundary: { ahpIdle: true, queuedTurns: 0 },
-        terminalBoundary: { sourceGeneration: 2, terminalPosition: 8192 },
+        terminalBoundary: { sourceGeneration: 2, terminalPosition: 4096 },
       }, admin);
       assert.equal(retired.retired, true);
       assert.equal(retired.session.status, 'closed');
-      assert.deepEqual(hostCloses, ['sess-idle', 'sess-idle']);
+      assert.deepEqual(hostCloses, ['sess-idle', 'sess-idle', 'sess-idle']);
 
       // 5. Host /state reclamation stays protected until Session Logging accounts for (gen=2, pos=8192)!
       const notYet = await callOp(dispatcher, 'sessions.checkStateReclamation', {
