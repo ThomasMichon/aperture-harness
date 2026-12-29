@@ -211,6 +211,8 @@ export function openComputePoolStore(dbPath = ':memory:', {
       updated_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_compute_leases_inst ON compute_leases(instance_id, status);
+    CREATE INDEX IF NOT EXISTS idx_compute_instances_worktree_venue
+      ON compute_instances(json_extract(doc_json, '$.metadata.venueId')) WHERE engine = 'worktree';
 
     CREATE TABLE IF NOT EXISTS subvenue_custody (
       custody_id TEXT PRIMARY KEY,
@@ -437,6 +439,15 @@ export function openComputePoolStore(dbPath = ':memory:', {
       incarnation: Number(r.incarnation),
       status: r.status,
     }));
+  }
+
+  function hasExclusiveVenueLease(venueId) {
+    return Boolean(db.prepare(`
+      SELECT 1 FROM compute_instances i JOIN compute_leases l ON l.instance_id = i.instance_id
+      WHERE i.engine = 'worktree' AND json_extract(i.doc_json, '$.metadata.venueId') = ?
+        AND l.mode = 'exclusive' AND l.status IN ('commandeering', 'active', 'releasing')
+      LIMIT 1
+    `).get(assertSafeId(venueId, 'venueId')));
   }
 
   function listIntents({ status = null, profileId = null, unresolvedOnly = false } = {}) {
@@ -1967,6 +1978,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
     registerInstance,
     getInstance,
     listInstances,
+    hasExclusiveVenueLease,
     listIntents,
     listUnresolvedIntentProfileIds,
     provisionCompute,

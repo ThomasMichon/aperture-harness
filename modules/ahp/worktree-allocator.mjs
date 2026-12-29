@@ -684,13 +684,14 @@ export function createWorktreeAllocator({
         const waitIdleMs = Number.isFinite(Number(req.waitIdleMs)) ? Math.max(100, Number(req.waitIdleMs)) : 30_000;
         const deadline = performance.now() + waitIdleMs;
         const launchesDrained = await awaitLaunches(waitIdleMs);
-        if (!launchesDrained || epoch !== drainEpoch) {
+        if (epoch !== drainEpoch) {
           return { ok: true, machineId, draining: allocatorDraining, drained: false, drainedVenues: [] };
         }
         const drainedVenues = await Promise.all([...managedVenues.values()].map(entry => {
           if (typeof entry.runtime?.drainInFlight === 'function') {
             // Still close admission when launches consumed the budget; zero permits no further wait.
-            return entry.runtime.drainInFlight({ waitIdleMs: Math.max(0, Math.floor(deadline - performance.now())) });
+            const remainingMs = launchesDrained ? Math.max(0, Math.floor(deadline - performance.now())) : 0;
+            return entry.runtime.drainInFlight({ waitIdleMs: remainingMs });
           }
           return { ok: true, venueId: entry.venueId, drained: true, inFlightAtStart: 0, timedOut: false };
         }));
@@ -698,7 +699,7 @@ export function createWorktreeAllocator({
           ok: true,
           machineId,
           draining: allocatorDraining,
-          drained: epoch === drainEpoch && drainedVenues.every(v => v.drained),
+          drained: launchesDrained && epoch === drainEpoch && drainedVenues.every(v => v.drained),
           drainedVenues,
         };
       }

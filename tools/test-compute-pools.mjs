@@ -1357,6 +1357,7 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
       assert.ok((await client.call('venues.list')).some(v => v.venueId === venue.venueId));
       stateStore.upsertSession({ sessionId: 'compute-session', machineId, owner: 'operator@example.org', status: 'active' });
       assert.equal((await client.call('venues.attach', { sessionId: 'compute-session', venueId: venue.venueId })).status, 'attached');
+      await assert.rejects(client.call('compute.lease.exclusive', { instanceId: result.instance.instanceId }), { code: 'venue-attached' });
       assert.equal(operations[0].sourceId, 'declared-worktree');
       assert.equal(operations[0].branch, `aperture/compute/${result.instance.correlationId}`);
       assert.equal(operations[0].worktreeOnly, true);
@@ -1372,6 +1373,8 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
       assert.equal(operations.at(-1).op, 'venue.lookupProvisioned');
       assert.equal(stateStore.getVenue(recovered.instance.metadata.venueId).workspace, recovered.instance.metadata.workspace);
       const { lease } = await client.call('compute.lease.exclusive', { instanceId: recovered.instance.instanceId });
+      const attachRecovered = () => client.call('venues.attach', { sessionId: 'compute-session', venueId: recovered.instance.metadata.venueId });
+      await assert.rejects(attachRecovered(), { code: 'exclusive-lease-held' });
       assert.equal((await client.call('compute.lease.release', { leaseId: lease.leaseId, dirtyState: 'clean' })).disposable, true);
       assert.equal(operations.at(-1).op, 'venue.verifyWorkspace');
       assert.equal((await client.call('compute.lease.exclusive', { instanceId: recovered.instance.instanceId })).lease.status, 'active');
@@ -1714,6 +1717,55 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     git('-C', created.workspace, '-c', 'user.name=Test', '-c', 'user.email=test@example.org', '-c', 'commit.gpgsign=false',
       'commit', '--allow-empty', '-m', 'Unpushed work');
     assert.equal((await verify()).workspaceClean, false);
+  });
+
+  test('[os-boundary] allocator timeout closes running Venue admission when a launch remains pending', async t => {
+    const root = mkdtempSync(join(tmpdir(), 'drain-'));
+    const started = Promise.withResolvers();
+    const finish = Promise.withResolvers();
+    const attachment = { admitting: true, inFlightExecutions: new Set() };
+    const budgets = [];
+    const allocator = createWorktreeAllocator({
+      worktreesRoot: join(root, 'worktrees'),
+      sources: [
+        { sourceId: 'running', kind: 'static-dir', path: root },
+        { sourceId: 'launching', kind: 'static-dir', path: root },
+      ],
+      async launchVenue({ sourceId, venueId }) {
+        if (sourceId === 'launching') {
+          started.resolve();
+          await finish.promise;
+        }
+        return {
+          status: () => ({ venueModelRequests: 0 }),
+          async drainInFlight({ waitIdleMs }) {
+            budgets.push(waitIdleMs);
+            return { venueId, ...await drainVenueAttachments([attachment], waitIdleMs) };
+          },
+        };
+      },
+    });
+    t.after(async () => {
+      await allocator.disposeAll();
+      rmSync(root, { recursive: true, force: true });
+    });
+    const running = await allocator.handleAllocatorRpc({ op: 'venue.provision', sourceId: 'running' });
+    assert.equal(running.ok, true);
+    const launching = allocator.handleAllocatorRpc({ op: 'venue.provision', sourceId: 'launching' });
+    try {
+      await started.promise;
+      const result = await allocator.handleAllocatorRpc({ op: 'allocator.drain', waitIdleMs: 100 });
+      assert.equal(result.draining, true);
+      assert.equal(result.drained, false);
+      assert.deepEqual(result.drainedVenues, [{
+        venueId: running.venueId, drained: true, inFlightAtStart: 0, timedOut: false,
+      }]);
+      assert.deepEqual(budgets, [0]);
+      assert.equal(attachment.admitting, false);
+    } finally {
+      finish.resolve();
+      await launching;
+    }
   });
 
   test('[os-boundary] local OCI fallback honors machine policy on creation and persisted driver resolution', async () => {

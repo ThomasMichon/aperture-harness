@@ -643,6 +643,7 @@ export function createGatewayHub({
           source,
           reply,
           owner,
+          metadata: { computeInstanceId: resource.instanceId },
           authorizeExisting(existing) {
             if (existing.owner !== owner) throw new StateStoreError('conflict', 'Allocated Venue belongs to another owner');
           },

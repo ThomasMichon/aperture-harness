@@ -1232,7 +1232,20 @@ export function createControlPlane({
   }
 
   function withVenueLock(venueId, fn) {
-    return withKeyedLock(venueLocks, venueId, fn);
+    return withKeyedLock(venueLocks, typeof venueId === 'string' ? venueId.trim() : venueId, fn);
+  }
+
+  function attachVenueWithComputeGuard(store, params) {
+    let pools;
+    try {
+      pools = getComputePoolStore?.();
+    } catch (err) {
+      if (err?.code !== 'compute-store-unavailable' || store.getVenue(params.venueId)?.metadata?.computeInstanceId) throw err;
+    }
+    if (pools?.hasExclusiveVenueLease(params.venueId)) {
+      throw new StateStoreError('exclusive-lease-held', `Venue "${params.venueId}" is held by an exclusive compute lease`);
+    }
+    return store.attachVenue(params);
   }
 
   function withSessionProvisionLock(sessionId, fn) {
@@ -2199,7 +2212,7 @@ export function createControlPlane({
                 const isNewForAttempt = !preExistingVenueIds.has(vid);
                 const att = await withVenueLock(vid, async () => {
                   assertForumWorkerAuthority(sessionId);
-                  const resAtt = store.attachVenue({
+                  const resAtt = attachVenueWithComputeGuard(store, {
                     sessionId: session.sessionId,
                     hostId: host.hostId,
                     venueId: vid,
@@ -2771,7 +2784,7 @@ export function createControlPlane({
                   assertMachineAuthorized(v.machineId, actor, admin);
                   assertOwnedOrAdmin(v, actor, admin, `venue "${vid}"`);
                   assertForumWorkerAuthority(sid, { resume: true });
-                  const reserved = store.attachVenue({
+                  const reserved = attachVenueWithComputeGuard(store, {
                     sessionId: sid,
                     hostId: hostRec.hostId,
                     venueId: vid,
@@ -3707,7 +3720,7 @@ export function createControlPlane({
             if (targetSession) {
               attachment = await withVenueLock(venue.venueId, async () => {
                 assertForumWorkerAuthority(targetSession.sessionId);
-                const reserved = store.attachVenue({
+                const reserved = attachVenueWithComputeGuard(store, {
                   sessionId: targetSession.sessionId,
                   venueId: venue.venueId,
                   hostId: targetSession.metadata?.hostId ?? null,
@@ -3870,7 +3883,7 @@ export function createControlPlane({
             }
 
             // Never trust caller-supplied runtimeConfirmed: reserve as `pending` first, then confirm ONLY after provider ack!
-            const reserved = store.attachVenue({
+            const reserved = attachVenueWithComputeGuard(store, {
               sessionId: params.sessionId,
               venueId: params.venueId,
               hostId: effectiveHostId ?? null,
@@ -4544,12 +4557,19 @@ export function createControlPlane({
           const driver = inst?.profileId && typeof getComputeDriver === 'function'
             ? getComputeDriver(inst.profileId, { actor, providerMachineId: instMachineId, driverRole: inst.metadata?.driverRole || null, engine: inst.engine })
             : null;
-          result = await pools.acquireExclusiveLease({
-            ...params,
-            ownerId: actor.principal,
-            assertWritable: assertComputeWritable,
-            stopPriorProcesses: typeof driver?.stopPriorProcesses === 'function' ? req => driver.stopPriorProcesses(req) : null,
-          });
+          const venueId = inst?.engine === 'worktree' ? inst.metadata?.venueId : null;
+          const acquire = () => {
+            if (venueId && store.listAttachments({ venueId }).some(a => a.status === 'pending' || a.status === 'attached')) {
+              throw new StateStoreError('venue-attached', `Venue "${venueId}" has a session attachment; detach it before taking an exclusive lease`);
+            }
+            return pools.acquireExclusiveLease({
+              ...params,
+              ownerId: actor.principal,
+              assertWritable: assertComputeWritable,
+              stopPriorProcesses: typeof driver?.stopPriorProcesses === 'function' ? req => driver.stopPriorProcesses(req) : null,
+            });
+          };
+          result = venueId ? await withVenueLock(venueId, acquire) : await acquire();
           assertComputeWritable();
           emitChange('compute.lease.exclusive', { instanceId: params.instanceId, leaseId: result.lease.leaseId });
           break;
