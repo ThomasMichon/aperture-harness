@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { createServer as createHttpServer } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
+import { dirname, join } from 'node:path';
 import {
   FRAME_CLOSE, FRAME_CONTROL, FRAME_DATA, MAX_DATA_CHUNK_BYTES, PROTOCOL_V1,
   allocateStreamId, assertValidName, assertValidRole, computeWebSocketAccept,
@@ -303,6 +304,7 @@ export function createGatewayHub({
     stateStore: activeStateStore,
     listLiveProviders: filter => listProviders(filter),
     openHubStream,
+    getRecoveryState: () => readLiveRecoveryState(),
     statePolicy,
   }) : null;
 
@@ -1035,10 +1037,17 @@ export function createGatewayHub({
     if (!recoveryStatePath || !existsSync(recoveryStatePath)) return null;
     try {
       const doc = JSON.parse(readFileSync(recoveryStatePath, 'utf8'));
+      const transitionMarker = join(dirname(recoveryStatePath), '.resume-transition.json');
+      const interruptedResumeTransition = existsSync(transitionMarker);
       return {
         ...doc,
         gatewayStarted: true,
         interactiveReady: true,
+        ...(interruptedResumeTransition ? {
+          mode: 'safe-start-recovery',
+          unattendedAutonomyPaused: true,
+          interruptedResumeTransition: true,
+        } : {}),
       };
     } catch {
       return null;

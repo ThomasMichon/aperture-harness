@@ -541,6 +541,7 @@ export function createControlPlane({
   stateStore,
   listLiveProviders,
   openHubStream = null,
+  getRecoveryState = null,
   statePolicy = {},
   onEvent = null,
 }) {
@@ -698,6 +699,7 @@ export function createControlPlane({
       protocol: GATEWAY_CONTROL_PROTOCOL,
       observedAt: new Date().toISOString(),
       summary: store.summary(),
+      recovery: typeof getRecoveryState === 'function' ? getRecoveryState() : null,
       machines: filteredMachines,
       roles: providers,
       hosts,

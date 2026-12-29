@@ -243,7 +243,14 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
       archivePath: archiveOut,
       targetDir: freshHostDir,
       authorityCounterPath: counterFile,
-      currentRetentionEvidence: { verifiedAt: new Date(restoreClockMs).toISOString(), retentionDays: 90 },
+      currentRetentionEvidence: {
+        verifiedAt: new Date(restoreClockMs).toISOString(),
+        retentionDays: 90,
+        authoritative: true,
+        complete: true,
+        extraTombstones: [],
+        watermarks: [],
+      },
       resolveBackupKey,
       nowMs: restoreClockMs,
     });
@@ -339,6 +346,21 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
       }).then(r => r.json());
       assert.equal(recApi.ok, true);
       assert.equal(recApi.recovery.rpoHuman, '2h 30m');
+
+      // Observatory snapshot & operator UI must expose the Recovery Steering Card!
+      const obsSnap = await fetch(`http://127.0.0.1:${hubAddr.port}/api/v1/rpc`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer tok', 'Content-Type': 'application/json', 'X-Aperture-CSRF': '1' },
+        body: JSON.stringify({ op: 'observatory.snapshot', params: {} }),
+      }).then(r => r.json());
+      assert.equal(obsSnap.ok, true);
+      assert.equal(obsSnap.result.recovery.unattendedAutonomyPaused, true);
+      assert.equal(obsSnap.result.recovery.rpoHuman, '2h 30m');
+      const uiHtml = await fetch(`http://127.0.0.1:${hubAddr.port}/ui`, {
+        headers: { Authorization: 'Bearer tok' },
+      }).then(r => r.text());
+      assert.ok(uiHtml.includes('id="recovery-banner"'));
+      assert.ok(uiHtml.includes('id="btn-resume-recovery"'));
     } finally {
       await liveHub.close();
     }
@@ -607,5 +629,124 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     assert.ok(receivedPgRestore);
     assert.equal(receivedPgRestore.buf.equals(pgDumpBytes), true);
     assert.ok(receivedPgRestore.meta.freshAuthorityIncarnation >= 1011);
+  });
+
+  test('[os-boundary] review regressions: missing log dirs, incomplete retention evidence, SQLite schema_version > 1 protection, PG rollback, and crash-safe resume pause', async () => {
+    const dir = makeTmp('apbk-regressions-');
+    const key = randomBytes(32).toString('base64');
+
+    // 1. Explicitly configured missing sessionLogBlobDir or sessionLogSpoolDir MUST fail backup!
+    const slPath = join(dir, 'sl.sqlite');
+    const slDb = new DatabaseSync(slPath);
+    slDb.exec('CREATE TABLE events (session_id TEXT, ts INTEGER)');
+    slDb.close();
+    await assert.rejects(() => createWholeSystemBackup({
+      sessionLogDbPath: slPath,
+      sessionLogBlobDir: join(dir, 'does-not-exist-blobs'),
+      backupKey: key,
+      outputPath: join(dir, 'bad-blobs.apbk'),
+    }), /sessionLogBlobDir/iu);
+    await assert.rejects(() => createWholeSystemBackup({
+      sessionLogDbPath: slPath,
+      sessionLogSpoolDir: join(dir, 'does-not-exist-spool'),
+      backupKey: key,
+      outputPath: join(dir, 'bad-spool.apbk'),
+    }), /sessionLogSpoolDir/iu);
+
+    // 2. Bare `{ verifiedAt, retentionDays: 90 }` WITHOUT authoritative complete inventory MUST quarantine!
+    const slArchive = join(dir, 'sl-only.apbk');
+    const t0 = Date.UTC(2026, 5, 1, 10, 0, 0);
+    await createWholeSystemBackup({
+      sessionLogDbPath: slPath,
+      backupKey: key,
+      outputPath: slArchive,
+      nowMs: t0,
+    });
+    const t1 = t0 + 3600_000;
+    const bareRes = await restoreWholeSystemBackup({
+      archivePath: slArchive,
+      targetDir: join(dir, 'bare-ev-target'),
+      backupKey: key,
+      currentRetentionEvidence: { verifiedAt: new Date(t1).toISOString(), retentionDays: 90 },
+      nowMs: t1,
+    });
+    assert.equal(bareRes.recoveryState.sessionLogQuarantined, true);
+
+    // 3. SQLite Tier 1 records with schema_version > 1 MUST stay untouched & write-blocked on restore AND resume!
+    const sqPath = join(dir, 'tier1.sqlite');
+    const sq = new DatabaseSync(sqPath);
+    sq.exec(`
+      CREATE TABLE gateway_meta (key TEXT PRIMARY KEY, value TEXT, updated_at TEXT);
+      CREATE TABLE gateway_records (collection TEXT, record_id TEXT, status TEXT, payload TEXT, schema_version INTEGER DEFAULT 1, updated_at TEXT, PRIMARY KEY (collection, record_id));
+      INSERT INTO gateway_meta VALUES ('authorityIncarnation', '4', '2026-06-01T10:00:00.000Z');
+      INSERT INTO gateway_records VALUES ('tasks', 't-v1', 'queued', '{"taskId":"t-v1","autopilot":true,"status":"queued"}', 1, '2026-06-01T10:00:00.000Z');
+      INSERT INTO gateway_records VALUES ('tasks', 't-v2', 'paused-for-recovery', '{"taskId":"t-v2","autopilot":true,"status":"paused-for-recovery","schemaVersion":2}', 2, '2026-06-01T10:00:00.000Z');
+    `);
+    sq.close();
+    const sqArchive = join(dir, 'sq-v2.apbk');
+    await createWholeSystemBackup({
+      tier1: { backendKind: 'sqlite', statePath: sqPath, schemaVersion: 1 },
+      backupKey: key,
+      outputPath: sqArchive,
+      nowMs: t0,
+    });
+    const sqTarget = join(dir, 'sq-restored');
+    const sqRestored = await restoreWholeSystemBackup({
+      archivePath: sqArchive,
+      targetDir: sqTarget,
+      backupKey: key,
+      nowMs: t1,
+    });
+    assert.equal(sqRestored.recoveryState.incompatibleRecords.length, 1);
+    assert.equal(sqRestored.recoveryState.incompatibleRecords[0].recordId, 't-v2');
+    assert.ok(sqRestored.recoveryState.triageDeltas.some(d => d.kind === 'incompatible-record-schema'));
+
+    // Reconcile & resume with explicit override for the schema delta: t-v1 unpauses, t-v2 MUST remain untouched!
+    await reconcileRestoredGateway({
+      recoveryStatePath: sqRestored.paths.recoveryStatePath,
+      verifyPriorGatewayFenced: async () => ({ stoppedOrFenced: true, grantsRevoked: true }),
+      nowMs: t1 + 1000,
+    });
+    const sqResumed = await resumeRestoredAutonomy({
+      recoveryStatePath: sqRestored.paths.recoveryStatePath,
+      operatorOverrides: ['schema:tasks:t-v2'],
+      nowMs: t1 + 2000,
+    });
+    assert.equal(sqResumed.unpausedTasks, 1);
+    assert.equal(sqResumed.skippedIncompatibleRecords.length, 1);
+    const sqVerify = new DatabaseSync(sqRestored.paths.tier1Path, { readOnly: true });
+    try {
+      const r1 = sqVerify.prepare("SELECT status FROM gateway_records WHERE record_id='t-v1'").get();
+      const r2 = sqVerify.prepare("SELECT status FROM gateway_records WHERE record_id='t-v2'").get();
+      assert.equal(r1.status, 'queued');
+      assert.equal(r2.status, 'paused-for-recovery', 'schema_version=2 record must remain write-blocked and untouched');
+    } finally {
+      sqVerify.close();
+    }
+
+    // 4. PostgreSQL rollback MUST be invoked when final commit fails!
+    const pgArc = join(dir, 'pg-rb.apbk');
+    await createWholeSystemBackup({
+      tier1: { backendKind: 'postgres', schemaVersion: 1, pgDumpFn: async () => Buffer.from('PGDMP', 'utf8') },
+      backupKey: key,
+      outputPath: pgArc,
+      nowMs: t0,
+    });
+    let rolledBack = false;
+    await assert.rejects(() => restoreWholeSystemBackup({
+      archivePath: pgArc,
+      targetDir: join(dir, 'pg-rb-target'),
+      backupKey: key,
+      pgRestoreFn: async () => ({
+        pausedRoutines: [],
+        pausedAutopilotItems: [],
+        externalRefs: [],
+        diskAssets: [],
+        commit: async () => { throw new Error('simulated pg commit failure'); },
+        rollback: async () => { rolledBack = true; },
+      }),
+      nowMs: t1,
+    }), /simulated pg commit failure/iu);
+    assert.equal(rolledBack, true, 'PostgreSQL rollback callback must run on subsequent failure');
   });
 });

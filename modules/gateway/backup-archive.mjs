@@ -920,14 +920,28 @@ export async function createWholeSystemBackup({
       const slAbs = resolve(sessionLogDbPath);
       const slBytes = await readConsistentSqliteSnapshotBytes(slAbs);
       const parsedMeta = await readSessionLoggingMetadata(slBytes);
-      const resolvedBlobDir = sessionLogBlobDir
-        ? resolve(sessionLogBlobDir)
-        : (existsSync(join(dirname(slAbs), 'blobs')) ? join(dirname(slAbs), 'blobs') : null);
-      const resolvedCursorsDir = sessionLogSpoolDir
-        ? (existsSync(join(resolve(sessionLogSpoolDir), 'cursors')) ? join(resolve(sessionLogSpoolDir), 'cursors') : resolve(sessionLogSpoolDir))
-        : (existsSync(join(dirname(slAbs), 'cursors')) ? join(dirname(slAbs), 'cursors') : null);
-      const blobFiles = resolvedBlobDir && existsSync(resolvedBlobDir) ? collectSafeRelativeFiles(resolvedBlobDir) : [];
-      const cursorFiles = resolvedCursorsDir && existsSync(resolvedCursorsDir) ? collectSafeRelativeFiles(resolvedCursorsDir) : [];
+      let resolvedBlobDir = null;
+      if (sessionLogBlobDir) {
+        resolvedBlobDir = resolve(sessionLogBlobDir);
+        if (!existsSync(resolvedBlobDir) || !statSync(resolvedBlobDir).isDirectory()) {
+          throw new Error(`Configured sessionLogBlobDir does not exist or is not a directory: ${resolvedBlobDir}`);
+        }
+      } else if (existsSync(join(dirname(slAbs), 'blobs'))) {
+        resolvedBlobDir = join(dirname(slAbs), 'blobs');
+      }
+      let resolvedCursorsDir = null;
+      if (sessionLogSpoolDir) {
+        const absSpool = resolve(sessionLogSpoolDir);
+        if (!existsSync(absSpool) || !statSync(absSpool).isDirectory()) {
+          throw new Error(`Configured sessionLogSpoolDir does not exist or is not a directory: ${absSpool}`);
+        }
+        const subCursors = join(absSpool, 'cursors');
+        resolvedCursorsDir = existsSync(subCursors) && statSync(subCursors).isDirectory() ? subCursors : absSpool;
+      } else if (existsSync(join(dirname(slAbs), 'cursors'))) {
+        resolvedCursorsDir = join(dirname(slAbs), 'cursors');
+      }
+      const blobFiles = resolvedBlobDir ? collectSafeRelativeFiles(resolvedBlobDir) : [];
+      const cursorFiles = resolvedCursorsDir ? collectSafeRelativeFiles(resolvedCursorsDir) : [];
       sessionLogBlobsB64 = {};
       sessionLogCursorsB64 = {};
       for (const bf of blobFiles) sessionLogBlobsB64[bf.relPath] = bf.b64;
@@ -1279,6 +1293,8 @@ async function applySafeStartToSqliteTier1(sqlitePath, {
   const pausedAutopilotItems = [];
   const openExternalRefs = [];
   const trackedDiskAssets = [];
+  const incompatibleRecords = [];
+  const SUPPORTED_RECORD_SCHEMA_VERSION = 1;
 
   try {
     db.exec('BEGIN IMMEDIATE');
@@ -1302,13 +1318,39 @@ async function applySafeStartToSqliteTier1(sqlitePath, {
         INSERT INTO gateway_meta (key, value, updated_at) VALUES (?, ?, ?)
         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
       `).run('authorityIdentity', authorityIdentity, nowIso);
+      db.prepare(`
+        INSERT INTO gateway_meta (key, value, updated_at) VALUES (?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+      `).run('recoveryAutonomyPaused', 'true', nowIso);
     }
     if (hasTable('gateway_records')) {
-      const rows = db.prepare('SELECT collection, record_id, payload FROM gateway_records').all();
+      const recordCols = db.prepare('PRAGMA table_info(gateway_records)').all().map(c => c.name);
+      const hasSchemaVersionCol = recordCols.includes('schema_version');
+      const rows = db.prepare(
+        hasSchemaVersionCol
+          ? 'SELECT collection, record_id, payload, schema_version FROM gateway_records'
+          : 'SELECT collection, record_id, payload FROM gateway_records',
+      ).all();
       const stmtUpdate = db.prepare('UPDATE gateway_records SET status = ?, payload = ?, updated_at = ? WHERE collection = ? AND record_id = ?');
       for (const r of rows) {
+        const colVer = hasSchemaVersionCol && r.schema_version !== null && r.schema_version !== undefined
+          ? Number(r.schema_version)
+          : 1;
         let payload;
         try { payload = JSON.parse(String(r.payload)); } catch { continue; }
+        const payloadVer = payload && payload.schemaVersion !== undefined ? Number(payload.schemaVersion) : 1;
+        if (
+          !Number.isInteger(colVer) || colVer > SUPPORTED_RECORD_SCHEMA_VERSION
+          || !Number.isInteger(payloadVer) || payloadVer > SUPPORTED_RECORD_SCHEMA_VERSION
+        ) {
+          // Preserve newer-format records untouched and keep them write-blocked pending version-aware repair!
+          incompatibleRecords.push({
+            collection: String(r.collection),
+            recordId: String(r.record_id),
+            schemaVersion: Math.max(Number.isFinite(colVer) ? colVer : 999, Number.isFinite(payloadVer) ? payloadVer : 999),
+          });
+          continue;
+        }
         let changed = false;
         if (r.collection === 'attachments' && (payload.status === 'attached' || payload.status === 'pending')) {
           payload.status = 'detached';
@@ -1389,7 +1431,7 @@ async function applySafeStartToSqliteTier1(sqlitePath, {
   } finally {
     db.close();
   }
-  return { pausedRoutines, pausedAutopilotItems, openExternalRefs, trackedDiskAssets };
+  return { pausedRoutines, pausedAutopilotItems, openExternalRefs, trackedDiskAssets, incompatibleRecords };
 }
 
 export async function restoreWholeSystemBackup({
@@ -1526,6 +1568,9 @@ export async function restoreWholeSystemBackup({
   const pausedAutopilotItems = [];
   const openExternalRefs = [];
   const trackedDiskAssets = [];
+  const incompatibleRecords = [];
+  let pgRollbackFn = null;
+  let pgCommitFn = null;
   // Stage EVERY restored tier and recovery-state file completely BEFORE publishing any final target so
   // a late artifact/wiki/session-logging/retention failure under `allowOverwrite` never leaves partial state!
   const stagedPublications = []; // { stagePath, targetPath, sidecarTargets?: string[], isDir?: boolean }
@@ -1551,6 +1596,7 @@ export async function restoreWholeSystemBackup({
       stateObj.authorityIncarnation = freshAuthorityIncarnation;
       stateObj.recoveryEpochId = recoveryEpochId;
       stateObj.authorityIdentity = authorityIdentity;
+      stateObj.recoveryAutonomyPaused = true;
       stateObj.restoredFromArchiveId = manifest.archiveId;
 
       for (const att of iterateCollection(stateObj.attachments)) {
@@ -1657,6 +1703,7 @@ export async function restoreWholeSystemBackup({
       pausedAutopilotItems.push(...sqliteSafe.pausedAutopilotItems);
       openExternalRefs.push(...sqliteSafe.openExternalRefs);
       trackedDiskAssets.push(...sqliteSafe.trackedDiskAssets);
+      incompatibleRecords.push(...(sqliteSafe.incompatibleRecords || []));
       restoredPaths.tier1Path = tier1Out;
     } else if (manifest.tier1.backendKind === 'postgres') {
       const pgSchemaVer = Number(manifest.tier1.schemaVersion ?? 1);
@@ -1795,11 +1842,20 @@ export async function restoreWholeSystemBackup({
     const verifiedAtMs = typeof effectiveRetentionEvidence?.verifiedAt === 'string'
       ? Date.parse(effectiveRetentionEvidence.verifiedAt)
       : NaN;
-    // Accept evidence verified within a 60s pre-call fetch window of `restoredAt` (or via resolveRetentionEvidence)
-    // while strictly rejecting stale evidence verified only at backup time when restore happens later!
-    const hasVerifiedEvidence = Boolean(
+    // Require an explicitly authoritative, complete post-backup deletion/watermark inventory covering
+    // the recovery gap (both extraTombstones and watermarks arrays explicitly present, plus
+    // authoritative: true and complete: true) verified within a 60s window of `restoredAt`.
+    // Never accept a bare `{ verifiedAt, retentionDays }` timestamp without explicit gap coverage!
+    const hasCompleteAuthoritativeInventory = Boolean(
       effectiveRetentionEvidence
       && typeof effectiveRetentionEvidence === 'object'
+      && effectiveRetentionEvidence.authoritative === true
+      && effectiveRetentionEvidence.complete === true
+      && Array.isArray(effectiveRetentionEvidence.extraTombstones)
+      && Array.isArray(effectiveRetentionEvidence.watermarks),
+    );
+    const hasVerifiedEvidence = Boolean(
+      hasCompleteAuthoritativeInventory
       && Number.isFinite(verifiedAtMs)
       && verifiedAtMs >= (nowMs - 60_000)
       && (!Number.isFinite(backupTsMs) || verifiedAtMs >= backupTsMs)
@@ -1975,6 +2031,8 @@ export async function restoreWholeSystemBackup({
         'PostgreSQL pgRestoreFn must return an explicit safe-start inventory object with arrays: pausedRoutines, pausedAutopilotItems, externalRefs, diskAssets',
       );
     }
+    if (typeof pgSafe.rollback === 'function') pgRollbackFn = pgSafe.rollback;
+    if (typeof pgSafe.commit === 'function') pgCommitFn = pgSafe.commit;
     pausedRoutines.push(...pgSafe.pausedRoutines);
     pausedAutopilotItems.push(...pgSafe.pausedAutopilotItems);
     openExternalRefs.push(...pgSafe.externalRefs);
@@ -1983,6 +2041,13 @@ export async function restoreWholeSystemBackup({
 
   // 6. Stage durable Safe-Start Recovery Banner / Steering Card state, then publish ALL staged tiers
   //    together through a recoverable backup-and-swap transition!
+  const initialSchemaDeltas = incompatibleRecords.map(ir => ({
+    deltaId: `schema:${ir.collection}:${ir.recordId}`,
+    scope: 'schema',
+    kind: 'incompatible-record-schema',
+    itemId: ir.recordId,
+    detail: `Record ${ir.collection}/${ir.recordId} uses schema_version=${ir.schemaVersion} (> 1); preserved untouched and write-blocked pending version-aware repair`,
+  }));
   const recoveryState = {
     schemaVersion: RECOVERY_STATE_SCHEMA_VERSION,
     recoveryRevision: 1,
@@ -2014,7 +2079,8 @@ export async function restoreWholeSystemBackup({
     pausedAutopilotItems,
     externalRefs: openExternalRefs,
     diskAssets: trackedDiskAssets,
-    triageDeltas: [],
+    incompatibleRecords,
+    triageDeltas: initialSchemaDeltas,
     operatorOverrides: [],
     tier2RestoredCount,
     tier3RestoredHead,
@@ -2066,12 +2132,22 @@ export async function restoreWholeSystemBackup({
       renameSync(pub.stagePath, pub.targetPath);
       publishedTargets.push({ targetPath: pub.targetPath, stagePath: pub.stagePath });
     }
+    if (typeof pgCommitFn === 'function') {
+      await pgCommitFn();
+      pgCommitFn = null;
+      pgRollbackFn = null;
+    }
     try { rmSync(transitionJournalPath, { force: true }); } catch {}
     for (const m of movedBackups) {
       try { rmSync(m.backupPath, { recursive: true, force: true }); } catch {}
     }
   } catch (commitErr) {
-    // Roll back every published target and restore prior backups so an overwrite failure never leaves half-restored state!
+    // Roll back PostgreSQL AND every published filesystem target so an overwrite failure never leaves half-restored state!
+    if (typeof pgRollbackFn === 'function') {
+      const rb = pgRollbackFn;
+      pgRollbackFn = null;
+      try { await rb(); } catch {}
+    }
     for (let i = publishedTargets.length - 1; i >= 0; i--) {
       try { rmSync(publishedTargets[i].targetPath, { recursive: true, force: true }); } catch {}
     }
@@ -2092,6 +2168,11 @@ export async function restoreWholeSystemBackup({
     recoveryState,
   };
   } catch (err) {
+    if (typeof pgRollbackFn === 'function') {
+      const rb = pgRollbackFn;
+      pgRollbackFn = null;
+      try { await rb(); } catch {}
+    }
     cleanupStaged();
     throw err;
   }
@@ -2340,8 +2421,22 @@ export async function resumeRestoredAutonomy({
     },
   };
   const stagedRecoveryPath = `${absPath}.resume-${randomBytes(4).toString('hex')}.tmp`;
+  const recoveryBackupPath = `${absPath}.prev-${randomBytes(4).toString('hex')}.bak`;
+  const resumeTransitionPath = join(dirname(absPath), '.resume-transition.json');
   writeFilePrivateAtomic(stagedRecoveryPath, JSON.stringify(nextRecoveryState, null, 2));
+  writeFilePrivateAtomic(recoveryBackupPath, readFileSync(absPath));
+  let recoveryPublished = false;
+  let stagedTier1Path = null;
   try {
+  // Record an authoritative crash-safe resume transition journal BEFORE publishing either side.
+  // While `.resume-transition.json` exists, Gateway Hub keeps unattended autonomy paused!
+  writeFilePrivateAtomic(resumeTransitionPath, JSON.stringify({
+    status: 'committing',
+    recoveryRevision: startRevision,
+    targetRevision: nextRecoveryState.recoveryRevision,
+    startedAt: resumedAtIso,
+    recoveryBackupPath,
+  }, null, 2));
 
   // Transition eligible restored Tier 1 routines & tasks out of `paused-for-recovery` while keeping
   // already-merged or closed PR tasks skipped and applying missed-tick policy through resume time!
@@ -2357,8 +2452,24 @@ export async function resumeRestoredAutonomy({
   let unpausedTasks = 0;
   let skippedMergedTasks = 0;
   let unpausedRoutines = 0;
+  const skippedIncompatibleRecords = [];
+  const SUPPORTED_RECORD_SCHEMA_VERSION = 1;
+
+  const verifyCurrentRevision = () => {
+    const latestBeforePublish = JSON.parse(readFileSync(absPath, 'utf8'));
+    const latestRevBeforePublish = Number.isInteger(latestBeforePublish.recoveryRevision) ? latestBeforePublish.recoveryRevision : 1;
+    if (latestRevBeforePublish !== startRevision) {
+      throw new Error(`Resume conflict: recoveryRevision changed concurrently (${startRevision} -> ${latestRevBeforePublish}); retry resume`);
+    }
+  };
 
   if (typeof applyLiveResume === 'function') {
+    verifyCurrentRevision();
+    // Publish recovery-state BEFORE unpausing live Tier 1 (while `.resume-transition.json` holds
+    // the authoritative crash-safe pause); if rename fails, Tier 1 is untouched; if live resume fails,
+    // we restore recoveryBackupPath so both stay paused!
+    renameSync(stagedRecoveryPath, absPath);
+    recoveryPublished = true;
     const liveRes = await applyLiveResume({
       state,
       skippedTaskIds: [...skippedTaskIds],
@@ -2373,6 +2484,9 @@ export async function resumeRestoredAutonomy({
     if (typeof pgResumeFn !== 'function') {
       throw new Error('Resuming a PostgreSQL Tier 1 restored Gateway requires pgResumeFn({ state, skippedTaskIds, nowMs })');
     }
+    verifyCurrentRevision();
+    renameSync(stagedRecoveryPath, absPath);
+    recoveryPublished = true;
     const pgRes = await pgResumeFn({
       state,
       skippedTaskIds: [...skippedTaskIds],
@@ -2394,16 +2508,16 @@ export async function resumeRestoredAutonomy({
         throw new Error(`Refusing offline JSON resume while active Gateway Hub holds "${lockPath}"; supply applyLiveResume to mutate through the live state store`);
       }
       const stateObj = JSON.parse(readFileSync(state.tier1Path, 'utf8').replace(/^\uFEFF/u, ''));
-      // Verify that this recovery document matches the exact Tier 1 generation/epoch/identity on disk
-      // so a stale recovery file from a prior restore can NEVER unpause a newer generation!
-      if (state.recoveryEpochId && stateObj.recoveryEpochId && state.recoveryEpochId !== stateObj.recoveryEpochId) {
-        throw new Error(`Cannot resume restored autonomy: Tier 1 recoveryEpochId mismatch (${state.recoveryEpochId} != ${stateObj.recoveryEpochId})`);
+      // Require recoveryEpochId, authorityIdentity, AND authorityIncarnation to be PRESENT and EQUAL
+      // so a stale recovery file can NEVER unpause a replaced or reinitialized JSON state file!
+      if (!state.recoveryEpochId || !stateObj.recoveryEpochId || state.recoveryEpochId !== stateObj.recoveryEpochId) {
+        throw new Error(`Cannot resume restored autonomy: Tier 1 recoveryEpochId mismatch (${state.recoveryEpochId ?? 'missing'} != ${stateObj.recoveryEpochId ?? 'missing'})`);
       }
-      if (state.authorityIdentity && stateObj.authorityIdentity && state.authorityIdentity !== stateObj.authorityIdentity) {
-        throw new Error(`Cannot resume restored autonomy: Tier 1 authorityIdentity mismatch (${state.authorityIdentity} != ${stateObj.authorityIdentity})`);
+      if (!state.authorityIdentity || !stateObj.authorityIdentity || state.authorityIdentity !== stateObj.authorityIdentity) {
+        throw new Error(`Cannot resume restored autonomy: Tier 1 authorityIdentity mismatch (${state.authorityIdentity ?? 'missing'} != ${stateObj.authorityIdentity ?? 'missing'})`);
       }
-      if (Number.isInteger(state.freshAuthorityIncarnation) && Number.isInteger(stateObj.authorityIncarnation) && state.freshAuthorityIncarnation !== stateObj.authorityIncarnation) {
-        throw new Error(`Cannot resume restored autonomy: Tier 1 authorityIncarnation mismatch (${state.freshAuthorityIncarnation} != ${stateObj.authorityIncarnation})`);
+      if (!Number.isInteger(state.freshAuthorityIncarnation) || !Number.isInteger(stateObj.authorityIncarnation) || state.freshAuthorityIncarnation !== stateObj.authorityIncarnation) {
+        throw new Error(`Cannot resume restored autonomy: Tier 1 authorityIncarnation mismatch (${state.freshAuthorityIncarnation ?? 'missing'} != ${stateObj.authorityIncarnation ?? 'missing'})`);
       }
       const resumeIso = new Date(nowMs).toISOString();
       for (const rt of iterateCollection(stateObj.routines)) {
@@ -2428,9 +2542,18 @@ export async function resumeRestoredAutonomy({
           t.updatedAt = resumeIso;
         }
       }
+      stateObj.recoveryAutonomyPaused = false;
       stateObj.revision = (Number.isInteger(stateObj.revision) ? stateObj.revision : 0) + 1;
       stateObj.updatedAt = resumeIso;
-      writeFilePrivateAtomic(state.tier1Path, JSON.stringify(stateObj, null, 2));
+      stagedTier1Path = `${state.tier1Path}.resume-${randomBytes(4).toString('hex')}.tmp`;
+      writeFilePrivateAtomic(stagedTier1Path, JSON.stringify(stateObj, null, 2));
+      verifyCurrentRevision();
+      // Publish recovery-state BEFORE swapping Tier 1: if recovery rename fails, Tier 1 is untouched;
+      // if Tier 1 rename fails, catch restores recoveryBackupPath -> absPath so both remain paused!
+      renameSync(stagedRecoveryPath, absPath);
+      recoveryPublished = true;
+      renameSync(stagedTier1Path, state.tier1Path);
+      stagedTier1Path = null;
     } else if (state.tier1BackendKind === 'sqlite') {
       const DatabaseSync = await getDatabaseSync();
       const db = new DatabaseSync(state.tier1Path);
@@ -2457,12 +2580,28 @@ export async function resumeRestoredAutonomy({
         if (!dbAuthId || !state.authorityIdentity || dbAuthId !== state.authorityIdentity) {
           throw new Error(`Cannot resume restored SQLite Tier 1: gateway_meta authorityIdentity mismatch (${dbAuthId ?? 'missing'} != ${state.authorityIdentity ?? 'missing'})`);
         }
+        db.prepare(`
+          INSERT INTO gateway_meta (key, value, updated_at) VALUES ('recoveryAutonomyPaused', 'false', ?)
+          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+        `).run(nowIso);
         const hasRecords = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='gateway_records'").get());
         if (hasRecords) {
-          const taskRows = db.prepare("SELECT record_id, payload FROM gateway_records WHERE collection = 'tasks' AND status = 'paused-for-recovery'").all();
+          const recordCols = db.prepare('PRAGMA table_info(gateway_records)').all().map(c => c.name);
+          const hasSchemaVersionCol = recordCols.includes('schema_version');
+          const taskRows = db.prepare(
+            hasSchemaVersionCol
+              ? "SELECT record_id, payload, schema_version FROM gateway_records WHERE collection = 'tasks' AND status = 'paused-for-recovery'"
+              : "SELECT record_id, payload FROM gateway_records WHERE collection = 'tasks' AND status = 'paused-for-recovery'",
+          ).all();
           const stmtUp = db.prepare('UPDATE gateway_records SET status = ?, payload = ?, updated_at = ? WHERE collection = ? AND record_id = ?');
           for (const r of taskRows) {
+            const colVer = hasSchemaVersionCol && r.schema_version !== null && r.schema_version !== undefined ? Number(r.schema_version) : 1;
             const payload = JSON.parse(String(r.payload));
+            const payloadVer = payload && payload.schemaVersion !== undefined ? Number(payload.schemaVersion) : 1;
+            if (!Number.isInteger(colVer) || colVer > SUPPORTED_RECORD_SCHEMA_VERSION || !Number.isInteger(payloadVer) || payloadVer > SUPPORTED_RECORD_SCHEMA_VERSION) {
+              skippedIncompatibleRecords.push({ collection: 'tasks', recordId: String(r.record_id) });
+              continue;
+            }
             const tid = payload.taskId || r.record_id;
             const nextStatus = skippedTaskIds.has(tid) ? 'skipped-on-recovery' : 'queued';
             payload.status = nextStatus;
@@ -2470,9 +2609,19 @@ export async function resumeRestoredAutonomy({
             if (nextStatus === 'queued') unpausedTasks++;
             else skippedMergedTasks++;
           }
-          const routineRows = db.prepare("SELECT record_id, payload FROM gateway_records WHERE collection = 'routines'").all();
+          const routineRows = db.prepare(
+            hasSchemaVersionCol
+              ? "SELECT record_id, payload, schema_version FROM gateway_records WHERE collection = 'routines'"
+              : "SELECT record_id, payload FROM gateway_records WHERE collection = 'routines'",
+          ).all();
           for (const r of routineRows) {
+            const colVer = hasSchemaVersionCol && r.schema_version !== null && r.schema_version !== undefined ? Number(r.schema_version) : 1;
             const payload = JSON.parse(String(r.payload));
+            const payloadVer = payload && payload.schemaVersion !== undefined ? Number(payload.schemaVersion) : 1;
+            if (!Number.isInteger(colVer) || colVer > SUPPORTED_RECORD_SCHEMA_VERSION || !Number.isInteger(payloadVer) || payloadVer > SUPPORTED_RECORD_SCHEMA_VERSION) {
+              skippedIncompatibleRecords.push({ collection: 'routines', recordId: String(r.record_id) });
+              continue;
+            }
             if (payload.pausedForRecovery) {
               applyMissedTickPolicy(payload, { nowMs, coalesceMissedTicks, maxCoalescedTicks });
               payload.pausedForRecovery = false;
@@ -2481,22 +2630,27 @@ export async function resumeRestoredAutonomy({
             }
           }
         }
+        verifyCurrentRevision();
+        // Publish recovery-state BEFORE committing SQLite transaction: if rename throws, SQLite rolls back
+        // completely so Tier 1 NEVER becomes runnable!
+        renameSync(stagedRecoveryPath, absPath);
+        recoveryPublished = true;
         db.exec('COMMIT');
       } catch (err) {
-        db.exec('ROLLBACK');
+        try { db.exec('ROLLBACK'); } catch {}
         throw err;
       } finally {
         db.close();
       }
     }
+  } else {
+    verifyCurrentRevision();
+    renameSync(stagedRecoveryPath, absPath);
+    recoveryPublished = true;
   }
 
-  const latestBeforePublish = JSON.parse(readFileSync(absPath, 'utf8'));
-  const latestRevBeforePublish = Number.isInteger(latestBeforePublish.recoveryRevision) ? latestBeforePublish.recoveryRevision : 1;
-  if (latestRevBeforePublish !== startRevision) {
-    throw new Error(`Resume conflict: recoveryRevision changed concurrently (${startRevision} -> ${latestRevBeforePublish}); retry resume`);
-  }
-  renameSync(stagedRecoveryPath, absPath);
+  try { rmSync(resumeTransitionPath, { force: true }); } catch {}
+  try { rmSync(recoveryBackupPath, { force: true }); } catch {}
   return {
     resumed: true,
     authorityIncarnation: nextRecoveryState.freshAuthorityIncarnation,
@@ -2504,11 +2658,18 @@ export async function resumeRestoredAutonomy({
     unpausedRoutines,
     unpausedTasks,
     skippedMergedTasks,
+    skippedIncompatibleRecords,
     overriddenDeltas: nextRecoveryState.operatorOverrides,
     recoveryState: nextRecoveryState,
   };
   } catch (err) {
+    if (recoveryPublished && existsSync(recoveryBackupPath)) {
+      try { renameSync(recoveryBackupPath, absPath); } catch {}
+    }
+    try { if (stagedTier1Path && existsSync(stagedTier1Path)) rmSync(stagedTier1Path, { force: true }); } catch {}
     try { if (existsSync(stagedRecoveryPath)) rmSync(stagedRecoveryPath, { force: true }); } catch {}
+    try { if (existsSync(recoveryBackupPath)) rmSync(recoveryBackupPath, { force: true }); } catch {}
+    try { if (existsSync(resumeTransitionPath)) rmSync(resumeTransitionPath, { force: true }); } catch {}
     throw err;
   }
   });
