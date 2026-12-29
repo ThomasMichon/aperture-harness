@@ -212,6 +212,19 @@ export const CONTROL_OPERATIONS = Object.freeze([
     },
   },
   {
+    op: 'sessions.get',
+    mcpName: 'aperture_sessions_get',
+    mutating: false,
+    description: 'Get a single agent session record by sessionId (O(1) targeted lookup).',
+    inputSchema: {
+      type: 'object',
+      required: ['sessionId'],
+      properties: {
+        sessionId: { type: 'string' },
+      },
+    },
+  },
+  {
     op: 'sessions.list',
     mcpName: 'aperture_sessions_list',
     mutating: false,
@@ -893,6 +906,17 @@ export function createControlPlane({
         case 'worktrees.list':
           result = store.listAssets({ ...params, kind: 'worktree' });
           break;
+        case 'sessions.get': {
+          if (typeof params.sessionId !== 'string' || !params.sessionId.trim()) {
+            throw new StateStoreError('invalid-input', 'sessions.get requires sessionId');
+          }
+          const s = store.getSession(params.sessionId.trim());
+          if (!s) throw new StateStoreError('not-found', `Session not found: ${params.sessionId.trim()}`);
+          assertMachineAuthorized(s.machineId, actor, admin);
+          assertOwnedOrAdmin(s, actor, admin, `session "${s.sessionId}"`);
+          result = s;
+          break;
+        }
         case 'sessions.list': {
           const attachments = store.listAttachments({});
           result = store.listSessions(params).map(s => ({

@@ -931,6 +931,43 @@ export async function startProductionAhpHost({
   async function resumeManagedSession(targetSessionId, { config = {}, publish = false, checkCentralOwnership = false } = {}) {
     return withSessionOpLock(targetSessionId, async () => {
       await ensureHostReady();
+      // For direct native AHP client reconnects and boot rehydration (not Hub-mediated session.resume /
+      // rollout.resume, which already verify ownership on the serialized control stream), perform a targeted
+      // single-session `sessions.get` check BEFORE returning any cached handle so centrally suspended,
+      // closed, or migrated sessions can never be revived via a stale cache entry.
+      if (checkCentralOwnership) {
+        let central = null;
+        try {
+          central = await controlClient.call('sessions.get', { sessionId: targetSessionId });
+        } catch (err) {
+          if (err?.code !== 'not-found') throw err;
+        }
+        if (central) {
+          const evictStale = () => { sessionCache.delete(targetSessionId); };
+          if (central.status === 'closed' || central.status === 'suspended') {
+            evictStale();
+            throw new Error(`Session "${targetSessionId}" is ${central.status} and cannot be resumed directly on "${hostId}"`);
+          }
+          const pendingTarget = typeof central.metadata?.pendingMigrationTargetHostId === 'string' && central.metadata.pendingMigrationTargetHostId.trim()
+            ? central.metadata.pendingMigrationTargetHostId.trim()
+            : null;
+          if (pendingTarget && pendingTarget !== hostId) {
+            evictStale();
+            throw new Error(`Session "${targetSessionId}" is migrating to "${pendingTarget}"; refusing resume on "${hostId}"`);
+          }
+          if (pendingTarget === hostId && central.metadata?.migrationStateTransferred !== true) {
+            evictStale();
+            throw new Error(`Session "${targetSessionId}" state transfer to "${hostId}" has not completed yet; refusing premature resume`);
+          }
+          const ownerHost = typeof central.metadata?.hostId === 'string' && central.metadata.hostId.trim()
+            ? central.metadata.hostId.trim()
+            : null;
+          if (ownerHost && ownerHost !== hostId && pendingTarget !== hostId) {
+            evictStale();
+            throw new Error(`Session "${targetSessionId}" is owned by Host "${ownerHost}"; refusing resume on "${hostId}"`);
+          }
+        }
+      }
       const cached = sessionCache.get(targetSessionId);
       if (cached) {
         if (publish && !cached.published) {
@@ -939,33 +976,6 @@ export async function startProductionAhpHost({
           cached.published = true;
         }
         return cached;
-      }
-      // For direct native AHP client reconnects (not Hub-mediated session.resume / rollout.resume,
-      // which already verify ownership and share the serialized control stream), verify central Gateway
-      // ownership and disallow reviving centrally suspended, closed, or migrated sessions.
-      if (checkCentralOwnership) {
-        const allSessions = await controlClient.call('sessions.list', {});
-        const central = Array.isArray(allSessions) ? allSessions.find(s => s && s.sessionId === targetSessionId) : null;
-        if (central) {
-          if (central.status === 'closed' || central.status === 'suspended') {
-            throw new Error(`Session "${targetSessionId}" is ${central.status} and cannot be resumed directly on "${hostId}"`);
-          }
-          const pendingTarget = typeof central.metadata?.pendingMigrationTargetHostId === 'string' && central.metadata.pendingMigrationTargetHostId.trim()
-            ? central.metadata.pendingMigrationTargetHostId.trim()
-            : null;
-          if (pendingTarget && pendingTarget !== hostId) {
-            throw new Error(`Session "${targetSessionId}" is migrating to "${pendingTarget}"; refusing resume on "${hostId}"`);
-          }
-          if (pendingTarget === hostId && central.metadata?.migrationStateTransferred !== true) {
-            throw new Error(`Session "${targetSessionId}" state transfer to "${hostId}" has not completed yet; refusing premature resume`);
-          }
-          const ownerHost = typeof central.metadata?.hostId === 'string' && central.metadata.hostId.trim()
-            ? central.metadata.hostId.trim()
-            : null;
-          if (ownerHost && ownerHost !== hostId && pendingTarget !== hostId) {
-            throw new Error(`Session "${targetSessionId}" is owned by Host "${ownerHost}"; refusing resume on "${hostId}"`);
-          }
-        }
       }
       let resumedRef = null;
       const tools = buildControlToolsForSession({
@@ -1016,7 +1026,7 @@ export async function startProductionAhpHost({
     for (const s of candidates) {
       if (sessionCache.has(s.sessionId)) continue;
       try {
-        const rec = await resumeManagedSession(s.sessionId, { publish: true, checkCentralOwnership: false });
+        const rec = await resumeManagedSession(s.sessionId, { publish: true, checkCentralOwnership: true });
         restored += 1;
         log({ event: 'host-session-rehydrated', hostId, sessionId: s.sessionId, sessionUri: rec.sessionUri });
       } catch (err) {
