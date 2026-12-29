@@ -1212,6 +1212,40 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     }
   });
 
+  test('pending creates with settled operations surface billing risk only after expiry if the resource is unconfirmed', async t => {
+    let clock = Date.now();
+    const pools = openComputePoolStore(':memory:', { nowMs: () => clock });
+    t.after(() => pools.close());
+    const driver = { create: async () => ({ status: 'pending-create', providerHandle: 'billable-vm', operationsSettled: true }) };
+    const deleteProvisional = t.mock.fn(async () => ({ deleted: true }));
+    for (const [profileId, lookupByCorrelation] of [
+      ['lookup-failure', async () => { throw new Error('provider unavailable'); }],
+      ['nonterminal-miss', async () => ({ exists: false })],
+    ]) {
+      pools.upsertProfile({ profileId, tier: 'C', estimatedCostUsd: 1, cleanupPreauthorized: true, quota: { budgetLimitUsd: 1 } });
+      const request = { profileId, idempotencyKey: `first-${profileId}`, driver, ttlSec: 60 };
+      const { intent } = await pools.provisionCompute(request);
+      assert.equal(intent.providerOperation, null);
+      const sweep = lookup => pools.reconcileProvisionalIntents({ profileId, lookupByCorrelation: lookup, deleteProvisional });
+      assert.deepEqual((await sweep(lookupByCorrelation)).billingExceptions, []);
+      assert.equal(pools.listIntents({ profileId })[0].status, 'pending-create');
+
+      clock = Date.parse(intent.expiresAt);
+      const [exception] = (await sweep(lookupByCorrelation)).billingExceptions;
+      assert.equal(exception?.status, 'billing-exception');
+      assert.equal(exception.providerHandle, 'billable-vm');
+      assert.match(exception.billingException.actionRequired, /Confirm its terminal absence/u);
+      assert.deepEqual((await sweep(lookupByCorrelation)).billingExceptions, [exception]);
+      assert.equal(deleteProvisional.mock.callCount(), 0);
+      const next = { ...request, idempotencyKey: `next-${profileId}` };
+      assert.equal((await pools.provisionCompute(next)).reason, 'budget-exhausted');
+
+      const [absent] = (await sweep(async () => ({ exists: false, terminal: true }))).confirmedAbsent;
+      assert.equal(absent.intentId, intent.intentId);
+      assert.equal((await pools.provisionCompute(next)).status, 'pending-create');
+    }
+  });
+
   test('shutdown fences a reconciliation lookup even when injected stores stay open', async t => {
     const pools = openComputePoolStore();
     const stateStore = createGatewayStateStore({ statePath: null });
@@ -2041,6 +2075,19 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     assert.equal(createVenueShellActivityFence(unrelated, { stateDir }).verifyQuiescent(), true);
     assert.equal(readdirSync(stateDir).length, 1);
     assert.equal(readdirSync(parent).length, 2);
+  });
+
+  test('Venue shell activity inside the workspace never writes markers or verifies quiescence', t => {
+    const workspace = mkdtempSync(join(tmpdir(), 'shell-fence-home-'));
+    t.after(() => rmSync(workspace, { recursive: true, force: true }));
+    for (const stateDir of [workspace, join(workspace, 'state', 'venue-shell-activity')]) {
+      const fence = createVenueShellActivityFence(workspace, { stateDir });
+      assert.equal(fence.verifyQuiescent(), false);
+      fence.beforeToolCall('view');
+      fence.beforeToolCall(process.platform === 'win32' ? 'powershell' : 'bash');
+      assert.equal(fence.verifyQuiescent(), false);
+    }
+    assert.deepEqual(readdirSync(workspace), []);
   });
 
   test('[os-boundary] allocator timeout closes running Venue admission when a launch remains pending', async t => {

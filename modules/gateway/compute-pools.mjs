@@ -1179,8 +1179,8 @@ export function openComputePoolStore(dbPath = ':memory:', {
       const providerHandle = [found?.providerHandle, found?.instanceId, intent.providerHandle].find(usableProviderReference) || null;
       const operationUnsettled = intent.providerOperation !== null && !providerOperationsSettled;
       const resourceUnconfirmed = !found || (found.exists === false && !isTerminalAbsence(found));
-      const waitingForEvidence = (intent.status === 'pending-create' && operationUnsettled)
-        || (intent.status === 'awaiting-interactive' && (operationUnsettled || resourceUnconfirmed));
+      const waitingForEvidence = (intent.status === 'pending-create' || intent.status === 'awaiting-interactive')
+        && (operationUnsettled || resourceUnconfirmed);
       if (billableExpired && waitingForEvidence) {
         const ex = saveIntentIfStatusIn(intent, intent.status, {
           status: 'billing-exception',
@@ -1188,7 +1188,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
           billingException: {
             reason: operationUnsettled
               ? 'Provisional cloud VM expired before the provider confirmed the operation settled'
-              : 'Interactive provisioning expired without conclusive evidence of resource state',
+              : 'Billable provisioning expired without conclusive evidence of resource state',
             providerState: found?.state || 'unknown',
             stoppedIsNotZeroCost: true,
             actionRequired: operationUnsettled

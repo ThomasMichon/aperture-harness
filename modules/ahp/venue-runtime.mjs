@@ -163,7 +163,11 @@ export function createVenueShellActivityFence(workspace, { stateDir = defaultVen
   const directory = resolve(stateDir);
   const rel = relative(canonical, directory);
   if (!rel || (!isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`))) {
-    throw new Error('Venue shell activity must be stored outside its workspace');
+    // Keep the Venue usable without treating an untracked workspace as safe to reuse.
+    return {
+      beforeToolCall() {},
+      verifyQuiescent: () => false,
+    };
   }
   const key = createHash('sha256').update(identity).digest('hex');
   const marker = join(directory, key);
