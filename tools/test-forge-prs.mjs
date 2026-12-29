@@ -3,6 +3,7 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { normalizeRepoKey } from '../modules/gateway/blueprint.mjs';
 import { createControlPlane } from '../modules/gateway/control-api.mjs';
@@ -768,6 +769,72 @@ test('reconciling waits settle claims before returning stored terminal events, w
   } finally {
     store.close();
     state.close();
+  }
+});
+
+test('terminal snapshots and cursor rows commit or roll back together before claim reconciliation', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'forge-atomic-'));
+  const file = join(dir, 'forges.sqlite');
+  const state = createGatewayStateStore({ statePath: null });
+  const started = Promise.withResolvers();
+  const completion = Promise.withResolvers();
+  let remoteMerged = false;
+  const snapshot = repo => ({
+    ...normalizePrId(repo, 1), title: 'Feature', state: remoteMerged ? 'merged' : 'open',
+    merged: remoteMerged, headSha: 'head-sha', prProfile: { mergePolicy: 'self-merge', requiredApprovals: 0 },
+  });
+  const adapter = {
+    async openPr(repo) { return snapshot(repo); },
+    async getPr(repo) { return snapshot(repo); },
+    async mergePr() {
+      started.resolve();
+      await completion.promise;
+      remoteMerged = true;
+      return { merged: true, sha: 'merge-sha' };
+    },
+  };
+  const notified = [];
+  const store = openForgeStore(file, { adapterRegistry: { getAdapter: () => adapter }, onEvent: ev => notified.push(ev) });
+  const reader = new DatabaseSync(file);
+  store.bindGatewayState(state);
+  try {
+    state.upsertSession({ sessionId: 'thread-1', machineId: 'example-machine', owner: 'first-owner' });
+    state.upsertSession({ sessionId: 'thread-2', machineId: 'example-machine', owner: 'next-owner' });
+    store.upsertRepo({ ...github, prProfile: { mergePolicy: 'self-merge', requiredApprovals: 0 } });
+    const opened = await store.openPr({ repo: github.repoKey, title: 'Feature', headRef: 'feature', threadId: 'thread-1' });
+    const { prId } = opened.pr;
+    const terminalRows = () => reader.prepare("SELECT * FROM pr_events WHERE pr_id = ? AND event_type = 'pr.merged'").all(prId);
+    const readState = () => reader.prepare('SELECT state FROM prs WHERE pr_id = ?').get(prId)?.state;
+    reader.exec(`CREATE TRIGGER refuse_merge_event BEFORE INSERT ON pr_events
+      WHEN NEW.event_type = 'pr.merged' BEGIN SELECT RAISE(ABORT, 'test cursor write failure'); END;`);
+    remoteMerged = true;
+    await assert.rejects(store.syncPrBackground(prId), /test cursor write failure/u);
+    assert.equal(readState(), 'open');
+    assert.deepEqual(terminalRows(), []);
+    assert.equal(notified.some(ev => ev.eventType === 'pr.merged'), false);
+    assert.equal(state.getClaim(opened.claim.claimId).status, 'requires-settlement');
+    reader.exec('DROP TRIGGER refuse_merge_event');
+    remoteMerged = false;
+    const merging = store.mergePr({ prId, authorizeClaim(claim) {
+      if (claim.ownerId !== 'thread-1') throw Object.assign(new Error('Claim transferred'), { code: 'forbidden' });
+    } });
+    await Promise.race([started.promise, merging.then(() => assert.fail('Merge did not reach the forge'))]);
+    const { claim } = state.transferClaim(opened.claim.claimId, { toSessionId: 'thread-2' });
+    completion.resolve();
+    await assert.rejects(merging, { code: 'forbidden' });
+    assert.equal(readState(), 'merged');
+    assert.equal(terminalRows().length, 1);
+    assert.equal(notified.filter(ev => ev.eventType === 'pr.merged').length, 1);
+    assert.equal(state.getClaim(claim.claimId).status, 'requires-settlement');
+    const wait = await store.waitForPrEvents({ prId, sinceCursor: opened.cursor, until: 'pr.merged', reconcile: true });
+    assert.equal(wait.events[0].cursor, Number(terminalRows()[0].cursor));
+    assert.equal(state.getClaim(claim.claimId).status, 'released');
+  } finally {
+    completion.resolve();
+    reader.close();
+    store.close();
+    state.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 

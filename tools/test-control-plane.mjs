@@ -286,7 +286,7 @@ test('background PR reopening waits for Host teardown and cannot restore a claim
     assert.equal(closedPr.result.claim.status, 'settled');
     const closing = dispatch('sessions.close', { sessionId: 'thread-1' });
     await Promise.race([closingHost, closing.then(reply => assert.fail(`Host teardown was not reached: ${reply.message}`))]);
-    const poll = dispatch('prs.waitReconcile', { prId, sinceCursor: closedPr.result.cursor, until: 'any', timeoutMs: 1000 });
+    const poll = dispatch('prs.waitReconcile', { prId, sinceCursor: closedPr.result.cursor, until: 'pr.claim_required', timeoutMs: 1000 });
     await Promise.race([refreshing, poll.then(reply => assert.fail(`Forge refresh was not reached: ${reply.message}`))]);
     await new Promise(resolveTurn => setImmediate(resolveTurn));
     assert.equal(forge.getPrClaim(prId).status, 'settled');

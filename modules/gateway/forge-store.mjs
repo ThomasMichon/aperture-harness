@@ -351,19 +351,22 @@ export function openForgeStore(dbPath = ':memory:', {
     return await promise;
   }
 
-  function emitPrEvent(prId, eventType, payload = {}) {
+  function recordPrEvent(prId, eventType, payload = {}) {
     const createdAt = currentIso();
     const res = db.prepare(
       'INSERT INTO pr_events (pr_id, event_type, payload_json, created_at) VALUES (?, ?, ?, ?)',
     ).run(prId, eventType, JSON.stringify(payload), createdAt);
-    const ev = {
+    return {
       cursor: Number(res.lastInsertRowid),
       prId,
       eventType,
       payload,
       createdAt,
     };
-    const listeners = waitListeners.get(prId);
+  }
+
+  function notifyPrEvent(ev) {
+    const listeners = waitListeners.get(ev.prId);
     if (listeners) {
       for (const entry of [...listeners]) {
         try { entry.onEvent(ev); } catch {}
@@ -372,7 +375,33 @@ export function openForgeStore(dbPath = ':memory:', {
     if (typeof onEvent === 'function') {
       try { onEvent(ev); } catch {}
     }
-    return ev;
+  }
+
+  function commitPrChange(write) {
+    assertWritable();
+    const events = [];
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const value = write((...args) => {
+        const event = recordPrEvent(...args);
+        events.push(event);
+        return event;
+      });
+      db.exec('COMMIT');
+      return { value, events };
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  function commitPrSnapshot(prDoc, options, eventType, payloadFor) {
+    const { value, events } = commitPrChange(record => {
+      const saved = savePrDoc(prDoc, options);
+      record(saved.prId, eventType, payloadFor(saved));
+      return saved;
+    });
+    return { saved: value, event: events[0] };
   }
 
   function computeDecayedScore(rawScore, lastActivityMs, atMs = nowMs()) {
@@ -1116,7 +1145,7 @@ export function openForgeStore(dbPath = ':memory:', {
     }
   }
 
-  function emitSnapshotDiffEvents(prevDoc, nextDoc) {
+  function recordSnapshotDiffEvents(prevDoc, nextDoc, emitPrEvent) {
     if (!prevDoc) {
       const evType = nextDoc.merged ? 'pr.merged' : (nextDoc.state === 'closed' ? 'pr.closed' : 'pr.updated');
       emitPrEvent(nextDoc.prId, evType, { state: nextDoc.state, headSha: nextDoc.headSha, reviewDecision: nextDoc.reviewDecision });
@@ -1203,7 +1232,11 @@ export function openForgeStore(dbPath = ':memory:', {
       explicitBinding: explicitBinding || desc.accountBinding || null,
       prProfile: effectiveProfile,
     });
-    const saved = savePrDoc({ ...remote, prProfile: effectiveProfile, prProfileOverride }, { threadId: localDoc?.threadId || null });
+    const { value: saved, events } = commitPrChange(record => {
+      const pr = savePrDoc({ ...remote, prProfile: effectiveProfile, prProfileOverride }, { threadId: localDoc?.threadId || null });
+      recordSnapshotDiffEvents(localDoc, pr, record);
+      return pr;
+    });
     try {
       if (!reconcileClaims) return withPrClaim(saved);
       const ownerToRestore = claimRestorationThread(saved, getPrClaim(parsed.prId));
@@ -1223,12 +1256,11 @@ export function openForgeStore(dbPath = ':memory:', {
         else reconcile();
       } catch (err) {
         if (err.code !== 'thread-reassignment-required') throw err;
-        if (localDoc?.state !== saved.state) emitPrEvent(saved.prId, 'pr.claim_required', { state: saved.state });
+        if (localDoc?.state !== saved.state) events.push(recordPrEvent(saved.prId, 'pr.claim_required', { state: saved.state }));
       }
       return withPrClaim(saved);
     } finally {
-      // A failed claim reconciliation must not hide changes already saved in the snapshot.
-      emitSnapshotDiffEvents(localDoc, saved);
+      events.forEach(notifyPrEvent);
     }
   }
 
@@ -1323,13 +1355,17 @@ export function openForgeStore(dbPath = ':memory:', {
         };
       }
 
-      const saved = savePrDoc({ ...prDoc, prProfile: effectiveProfile, prProfileOverride: prProfile }, { threadId });
-      const terminal = saved.state === 'merged' || saved.state === 'closed';
-      const claim = terminal ? reconcilePrClaim(saved) : ensureThreadPrClaim(saved.prId, saved.repoKey, threadId);
-      touchRepoActivity(desc.repoKey, { weight: 2 });
-      const eventType = terminal ? `pr.${saved.state}` : 'pr.opened';
-      const ev = emitPrEvent(saved.prId, eventType, { number: saved.number, headSha: saved.headSha, threadId, state: saved.state });
-      return { pr: saved, claim, cursor: ev.cursor };
+      const terminal = prDoc.state === 'merged' || prDoc.state === 'closed';
+      const eventType = terminal ? `pr.${prDoc.state}` : 'pr.opened';
+      const { saved, event } = commitPrSnapshot({ ...prDoc, prProfile: effectiveProfile, prProfileOverride: prProfile }, { threadId }, eventType,
+        pr => ({ number: pr.number, headSha: pr.headSha, threadId, state: pr.state }));
+      try {
+        const claim = terminal ? reconcilePrClaim(saved) : ensureThreadPrClaim(saved.prId, saved.repoKey, threadId);
+        touchRepoActivity(desc.repoKey, { weight: 2 });
+        return { pr: saved, claim, cursor: event.cursor };
+      } finally {
+        notifyPrEvent(event);
+      }
     });
   }
 
@@ -1417,7 +1453,7 @@ export function openForgeStore(dbPath = ':memory:', {
         }
       }
 
-      let updated;
+      let next;
       if (adapterRegistry && (title !== undefined || body !== undefined || state !== undefined || baseRef !== undefined)) {
         const adapter = adapterRegistry.getAdapter(desc);
         const remote = await adapter.updatePr(desc, parsed.number, {
@@ -1433,16 +1469,16 @@ export function openForgeStore(dbPath = ':memory:', {
         const { reviewDecision } = computeReviewDecision(retainedReviews, remote.author || current.author);
         const checksChanged = (remote.headSha !== undefined && remote.headSha !== current.headSha)
           || (remote.baseRef !== undefined && remote.baseRef !== current.baseRef);
-        updated = savePrDoc({
+        next = {
           ...current,
           ...remote,
           checks: checksChanged ? [] : (current.checks || []),
           threads: current.threads || [],
           reviews: retainedReviews,
           reviewDecision,
-        }, { threadId: threadId || current.threadId });
+        };
       } else {
-        updated = savePrDoc({
+        next = {
           ...current,
           ...(title !== undefined ? { title: String(title) } : {}),
           ...(body !== undefined ? { body: String(body) } : {}),
@@ -1453,14 +1489,20 @@ export function openForgeStore(dbPath = ':memory:', {
             (headSha !== undefined && headSha !== current.headSha) || (baseRef !== undefined && baseRef !== current.baseRef) ? { checks: [] } : {}
           )),
           updatedAt: currentIso(),
-        }, { threadId: threadId || current.threadId });
+        };
       }
 
-      authorizeClaim?.(getPrClaim(parsed.prId) || (current.threadId ? { ownerId: current.threadId } : null));
-      const claim = reconcilePrClaim(updated, threadId);
-      const evType = updated.state === 'closed' ? 'pr.closed' : (checks !== undefined ? 'checks_changed' : 'pr.updated');
-      const ev = emitPrEvent(updated.prId, evType, { state: updated.state, headSha: updated.headSha });
-      return { ...withPrClaim(updated), claim, cursor: ev.cursor };
+      const evType = next.state === 'closed' || next.state === 'merged'
+        ? `pr.${next.state}` : (checks !== undefined ? 'checks_changed' : 'pr.updated');
+      const { saved, event } = commitPrSnapshot(next, { threadId: threadId || current.threadId }, evType,
+        pr => ({ state: pr.state, headSha: pr.headSha }));
+      try {
+        authorizeClaim?.(getPrClaim(parsed.prId) || (current.threadId ? { ownerId: current.threadId } : null));
+        const claim = reconcilePrClaim(saved, threadId);
+        return { ...withPrClaim(saved), claim, cursor: event.cursor };
+      } finally {
+        notifyPrEvent(event);
+      }
     }
   }
 
@@ -1602,9 +1644,10 @@ export function openForgeStore(dbPath = ':memory:', {
           saveThreadBlocking(parsed.prId, targetThread);
         }
 
-        const saved = savePrDoc({ ...pr, threads, updatedAt: currentIso() }, { threadId: pr.threadId });
-        const ev = emitPrEvent(saved.prId, 'commented', { threadId: targetThread.threadId, commentId: comment.commentId, author: comment.author, authorKind: comment.authorKind });
-        return { pr: saved, thread: saved.threads.find(thread => thread.threadId === targetThread.threadId) || targetThread, comment, cursor: ev.cursor };
+        const { saved, event } = commitPrSnapshot({ ...pr, threads, updatedAt: currentIso() }, { threadId: pr.threadId }, 'commented',
+          () => ({ threadId: targetThread.threadId, commentId: comment.commentId, author: comment.author, authorKind: comment.authorKind }));
+        notifyPrEvent(event);
+        return { pr: saved, thread: saved.threads.find(thread => thread.threadId === targetThread.threadId) || targetThread, comment, cursor: event.cursor };
       });
     });
   }
@@ -1663,9 +1706,10 @@ export function openForgeStore(dbPath = ':memory:', {
         target.resolved = Boolean(resolved);
         target.rawStatus = resolved ? 'resolved' : 'active';
         if (resInfo?.fallbackNormalized) target.fallbackResolved = true;
-        const saved = savePrDoc({ ...pr, threads, updatedAt: currentIso() }, { threadId: pr.threadId });
-        const ev = emitPrEvent(saved.prId, resolved ? 'thread.resolved' : 'thread.unresolved', { threadId, resolved: Boolean(resolved) });
-        return { pr: saved, thread: target, cursor: ev.cursor };
+        const { saved, event } = commitPrSnapshot({ ...pr, threads, updatedAt: currentIso() }, { threadId: pr.threadId },
+          resolved ? 'thread.resolved' : 'thread.unresolved', () => ({ threadId, resolved: Boolean(resolved) }));
+        notifyPrEvent(event);
+        return { pr: saved, thread: target, cursor: event.cursor };
       });
     });
   }
@@ -1781,10 +1825,11 @@ export function openForgeStore(dbPath = ':memory:', {
         }
 
         const { reviewDecision } = computeReviewDecision(reviews, pr.author);
-        const saved = savePrDoc({ ...pr, reviews, threads, reviewDecision, updatedAt: currentIso() }, { threadId: pr.threadId });
         const evType = normVerdict === 'approve' ? 'approved' : 'review_changed';
-        const ev = emitPrEvent(saved.prId, evType, { reviewId: review.reviewId, reviewer: effectiveAuthor, submittedByPrincipal: cleanReviewer, verdict: normVerdict, reviewDecision });
-        return { pr: saved, review, cursor: ev.cursor };
+        const { saved, event } = commitPrSnapshot({ ...pr, reviews, threads, reviewDecision, updatedAt: currentIso() }, { threadId: pr.threadId }, evType,
+          () => ({ reviewId: review.reviewId, reviewer: effectiveAuthor, submittedByPrincipal: cleanReviewer, verdict: normVerdict, reviewDecision }));
+        notifyPrEvent(event);
+        return { pr: saved, review, cursor: event.cursor };
       });
     });
   }
@@ -2175,7 +2220,7 @@ export function openForgeStore(dbPath = ':memory:', {
           throw makeError('merge-failed', `Forge did not confirm merge for ${parsed.prId}: ${mergeResult?.message || 'unconfirmed'}`);
         }
 
-        const saved = savePrDoc({
+        const { saved, event } = commitPrSnapshot({
           ...pr,
           prProfile: profile,
           state: 'merged',
@@ -2184,21 +2229,15 @@ export function openForgeStore(dbPath = ':memory:', {
           mergedBy: String(actor || 'agent'),
           mergedAt: currentIso(),
           updatedAt: currentIso(),
-        }, { threadId: pr.threadId });
-        authorizeClaim?.(getPrClaim(parsed.prId));
-        const settledClaim = settleThreadPrClaim(saved.prId, 'pr-merged');
-        touchRepoActivity(repoDesc.repoKey, { weight: 3 });
-        const ev = emitPrEvent(saved.prId, 'pr.merged', {
-          mergeSha: saved.mergeSha,
-          mergedBy: saved.mergedBy,
-          claimSettled: Boolean(settledClaim),
-        });
-        return {
-          merged: true,
-          pr: saved,
-          claim: settledClaim,
-          cursor: ev.cursor,
-        };
+        }, { threadId: pr.threadId }, 'pr.merged', pr => ({ mergeSha: pr.mergeSha, mergedBy: pr.mergedBy }));
+        try {
+          authorizeClaim?.(getPrClaim(parsed.prId));
+          const settledClaim = settleThreadPrClaim(saved.prId, 'pr-merged');
+          touchRepoActivity(repoDesc.repoKey, { weight: 3 });
+          return { merged: true, pr: saved, claim: settledClaim, cursor: event.cursor };
+        } finally {
+          notifyPrEvent(event);
+        }
       });
     });
   }
