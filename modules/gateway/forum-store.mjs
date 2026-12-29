@@ -134,14 +134,16 @@ export function makeSnapshotStagingPrivate(path, error = makeError) {
   }
 }
 
-function writeDatabaseSnapshot(db, destination) {
+export function writeDatabaseSnapshot(db, destination, { error = makeError, stagingPrefix = '.forum-' } = {}) {
   const path = resolve(destination);
   const dir = dirname(path);
+  assertSafeDatabasePaths(path, error);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const staging = mkdtempSync(join(dir, '.forum-'));
+  assertSafeDatabasePaths(path, error);
+  const staging = mkdtempSync(join(dir, stagingPrefix));
   const temporary = join(staging, 'snapshot');
   try {
-    makeSnapshotStagingPrivate(staging);
+    makeSnapshotStagingPrivate(staging, error);
     db.prepare('VACUUM INTO ?').run(temporary);
     if (process.platform !== 'win32') chmodSync(temporary, 0o600);
     linkSync(temporary, path);
@@ -368,6 +370,13 @@ export function openForumStore(dbPath, {
       execution_revision INTEGER NOT NULL,
       mode TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS forum_agenda_completions (
+      session_id TEXT PRIMARY KEY,
+      thread_id TEXT NOT NULL,
+      execution_revision INTEGER NOT NULL,
+      artifact_revision INTEGER,
+      outcome TEXT NOT NULL
+    );
     CREATE INDEX IF NOT EXISTS idx_forum_inputs_thread ON forum_inputs(thread_id, seq);
     CREATE TABLE IF NOT EXISTS forum_attachments (
       attachment_id TEXT PRIMARY KEY,
@@ -495,6 +504,60 @@ export function openForumStore(dbPath, {
       db.prepare('INSERT OR IGNORE INTO forum_worker_bindings VALUES (?, ?, ?, ?)')
         .run(thread.activeSessionId, thread.threadId, thread.contract.executionRevision, thread.contract.mode);
     }
+  }
+
+  function bindDispatchedWorker(threadId, executionRevision, sessionId) {
+    const sid = assertSafeId(sessionId, 'sessionId');
+    return transaction(() => {
+      const thread = getThread(threadId);
+      if (thread?.mode !== 'Autopilot' || thread.executionRevision !== executionRevision
+        || thread.contract?.executionRevision !== executionRevision || thread.contract.mode !== thread.mode
+        || !['queued', 'running'].includes(thread.executionStatus) || thread.quiescenceState === 'pending-quiescence') {
+        throw makeError('stale-revision', 'Forum execution changed before Agenda could bind its worker');
+      }
+      const binding = getWorkerBinding(sid);
+      if (thread.activeSessionId === sid && binding?.threadId === threadId && binding.executionRevision === executionRevision) {
+        return thread;
+      }
+      if (binding || thread.activeSessionId || thread.executionStatus !== 'queued') {
+        throw makeError('conflict', 'Forum execution or Session already has a different worker binding');
+      }
+      const updated = saveThread({
+        ...thread, activeSessionId: sid, executionStatus: 'running', quiescenceState: 'active',
+        statusChip: 'Active: worker running (Autopilot)', updatedAt: currentIso(),
+      });
+      rememberWorkerBinding(updated);
+      return updated;
+    });
+  }
+
+  function hasAgendaCompletion(threadId, executionRevision, sessionId, outcome, artifactRevision) {
+    return Boolean(db.prepare(`
+      SELECT 1 FROM forum_agenda_completions
+      WHERE session_id = ? AND thread_id = ? AND execution_revision = ? AND outcome = ? AND artifact_revision IS ?
+    `).get(sessionId, threadId, executionRevision, outcome, artifactRevision ?? null));
+  }
+
+  function finishAgendaExecution(threadId, executionRevision, sessionId, outcome, artifactRevision) {
+    return transaction(() => {
+      if (hasAgendaCompletion(threadId, executionRevision, sessionId, outcome, artifactRevision)) return true;
+      const thread = getThread(threadId);
+      const binding = getWorkerBinding(sessionId);
+      if (thread?.executionRevision !== executionRevision || thread.activeSessionId !== sessionId
+        || binding?.executionRevision !== executionRevision || binding.threadId !== threadId) return false;
+      if (outcome === 'verified') assertCurrentRevisions(thread, executionRevision, artifactRevision);
+      const now = currentIso();
+      supersedeWorkerBlockingCards(threadId, executionRevision, 'agenda-execution-finished', now);
+      const status = outcome === 'verified' ? 'verified' : ['canceled', 'superseded'].includes(outcome) ? 'canceled' : 'parked';
+      saveThread({
+        ...thread, activeSessionId: null, executionStatus: status, quiescenceState: 'quiescent',
+        deliverableVerified: status === 'verified', custodyUnresolved: false, custodyRetained: false,
+        statusChip: `Agenda · ${status}`, updatedAt: now,
+      });
+      db.prepare('INSERT INTO forum_agenda_completions VALUES (?, ?, ?, ?, ?)')
+        .run(sessionId, threadId, executionRevision, artifactRevision ?? null, outcome);
+      return true;
+    });
   }
 
   function saveThread(doc) {
@@ -1028,18 +1091,32 @@ export function openForumStore(dbPath, {
 
   const writerStops = new Map();
 
-  function retireWorkerLease({ threadId, sessionId, executionRevision, hasOpenCustody = false }) {
+  function getRetirableWorkerLease(sessionId) {
+    const binding = getWorkerBinding(sessionId);
+    const thread = binding?.threadId ? getThread(binding.threadId) : null;
+    if (!thread || thread.activeSessionId !== sessionId || !Number.isSafeInteger(binding.executionRevision)) return null;
+    const fenced = thread.quiescenceState === 'pending-quiescence' && thread.writerFence
+      && binding.executionRevision < thread.executionRevision && binding.executionRevision === thread.contract?.executionRevision;
+    if (binding.executionRevision !== thread.executionRevision && !fenced) return null;
+    return { threadId: thread.threadId, executionRevision: thread.executionRevision, workerExecutionRevision: binding.executionRevision };
+  }
+
+  function retireWorkerLease({ threadId, sessionId, executionRevision, workerExecutionRevision = executionRevision, hasOpenCustody = false }) {
     return transaction(() => {
+      const lease = getRetirableWorkerLease(sessionId);
+      if (!lease || lease.threadId !== threadId || lease.executionRevision !== executionRevision
+        || lease.workerExecutionRevision !== workerExecutionRevision) return false;
       const thread = getThread(threadId);
-      if (thread?.activeSessionId !== sessionId || thread.executionRevision !== executionRevision) return false;
-      const binding = getWorkerBinding(sessionId);
-      if (binding?.threadId !== threadId || binding.executionRevision !== executionRevision) return false;
-      const wasRunning = thread.executionStatus === 'running';
+      const runnable = thread.executionStatus === 'running' || (thread.writerFence?.runnableAfterStop
+        && thread.mode !== 'Discuss' && thread.executionStatus === 'parked');
       saveThread({
         ...thread,
         activeSessionId: null,
         quiescenceState: 'quiescent',
-        ...(wasRunning ? { executionStatus: 'queued', statusChip: `Queued · ${thread.mode}` } : {}),
+        writerFence: null,
+        quiescenceDetail: null,
+        ...(runnable ? { executionStatus: 'queued', statusChip: `Queued · ${thread.mode}` }
+          : thread.writerFence && !thread.deliverableVerified ? { statusChip: `Mode: ${thread.mode} (quiescent)` } : {}),
         custodyRetained: thread.custodyRetained || hasOpenCustody,
         custodyUnresolved: thread.custodyUnresolved || hasOpenCustody,
         updatedAt: currentIso(),
@@ -1651,6 +1728,17 @@ export function openForumStore(dbPath, {
       .filter(item => getSteeringCard(item.cardId)?.answer?.applied && !workerCardStaleReason(item, getThread(item.threadId), 'queued'));
   }
 
+  function hasSteeringResume({ cardId, threadId, executionRevision, sessionId }) {
+    const card = getSteeringCard(cardId);
+    const thread = card && getThread(card.threadId);
+    if (!thread || card.kind !== 'worker-blocking' || !card.answer?.applied || card.threadId !== threadId
+      || card.executionRevision !== executionRevision || card.sessionId !== sessionId) return false;
+    // Keep the last acknowledgement usable if Agenda loses its writer before committing the resume.
+    if (thread.steeringResumeCardId === cardId && !workerCardStaleReason(card, thread, 'running')) return true;
+    return !workerCardStaleReason(card, thread, 'queued')
+      && Boolean(db.prepare('SELECT 1 FROM forum_steering_resumes WHERE card_id = ?').get(cardId));
+  }
+
   function acknowledgeSteeringResume(cardId) {
     return transaction(() => {
       const row = db.prepare('SELECT doc_json FROM forum_steering_resumes WHERE card_id = ?').get(cardId);
@@ -1659,7 +1747,8 @@ export function openForumStore(dbPath, {
       const thread = getThread(item.threadId);
       if (!getSteeringCard(cardId)?.answer?.applied || workerCardStaleReason(item, thread, 'queued')) return false;
       db.prepare('DELETE FROM forum_steering_resumes WHERE card_id = ?').run(cardId);
-      saveThread({ ...thread, executionStatus: 'running', statusChip: `Active: worker running (${thread.mode})`, updatedAt: currentIso() });
+      saveThread({ ...thread, executionStatus: 'running', steeringResumeCardId: cardId,
+        statusChip: `Active: worker running (${thread.mode})`, updatedAt: currentIso() });
       return true;
     });
   }
@@ -1675,6 +1764,9 @@ export function openForumStore(dbPath, {
     listInboxSources,
     inboxProjectionRevision,
     getWorkerBinding,
+    bindDispatchedWorker,
+    hasAgendaCompletion,
+    finishAgendaExecution,
     bindWriterLease,
     listThreads,
     listInputs,
@@ -1684,6 +1776,7 @@ export function openForumStore(dbPath, {
     postInput,
     admitExecutionContract,
     retireWorkerLease,
+    getRetirableWorkerLease,
     setThreadMode,
     recordDeliverableVerification,
     retryWriterFence: finishWriterFence,
@@ -1694,6 +1787,7 @@ export function openForumStore(dbPath, {
     answerSteeringCard,
     queueSteeringResume,
     listSteeringResumes,
+    hasSteeringResume,
     acknowledgeSteeringResume,
     snapshot: destination => writeDatabaseSnapshot(db, destination),
     close,

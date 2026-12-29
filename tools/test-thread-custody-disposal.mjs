@@ -229,10 +229,11 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
   });
 
   test('provisioning binds custody to the active Thread and resume uses saved claim and clean descriptors', async () => {
-    const store = createGatewayStateStore();
+    const store = createGatewayStateStore({ nowMs: () => 1_000_000 });
     const admin = { principal: 'admin-1', roles: ['admin'] };
     const detached = [];
     const provisionRequests = [];
+    let failPreservedDetach = false;
     const dispatcher = createControlPlane({
       stateStore: store,
       statePolicy: { adminPrincipals: ['admin-1'] },
@@ -247,7 +248,11 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
         }
         if (req.op === 'venue.detach') {
           detached.push(req.disposeIfClean);
-          if (req.venueId === 'venue-clean') return { ok: true, disposal: { disposed: true } };
+          if (req.venueId === 'venue-clean') {
+            assert.ok(store.getSession('sess-1').metadata.suspendedVenueIds.includes('venue-clean'));
+            return { ok: true, disposal: { disposed: true } };
+          }
+          if (req.venueId === 'venue-preserved' && failPreservedDetach) return { ok: false, code: 'detach-failed' };
         }
         return { ok: true };
       }),
@@ -260,6 +265,7 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
       store.upsertThread({ threadId: 'thread-1', activeSessionId: 'sess-1', owner: 'admin-1' });
       store.upsertThread({ threadId: 'another-thread', activeSessionId: 'sess-1', owner: 'admin-1' });
       store.updateSessionStatus('sess-1', { status: 'active', metadata: { threadId: 'thread-1' } });
+      const clean = await callOp(dispatcher, 'venues.provision', { sourceId: 'source-1', sessionId: 'sess-1', prefix: 'clean' }, admin);
       const { claim } = await callOp(dispatcher, 'venues.provision', { sourceId: 'source-1', sessionId: 'sess-1' }, admin);
       assert.equal(claim.threadId, 'thread-1');
       assert.equal(claim.ownerKind, 'thread');
@@ -270,20 +276,27 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
       assert.ok((await callOp(dispatcher, 'claims.list', { threadId: 'thread-1', ownerKind: 'thread' }, admin))
         .some(c => c.claimId === threadOnly.claimId));
       store.upsertClaim({ ...claim, dirtyState: 'dirty', status: 'requires-settlement' });
-      const clean = await callOp(dispatcher, 'venues.provision', { sourceId: 'source-1', sessionId: 'sess-1', prefix: 'clean' }, admin);
       store.upsertVenue({ venueId: 'venue-thread-only', machineId: 'box-1', prefix: 'thread_only', owner: 'admin-1' });
       const detachedThreadClaim = await callOp(dispatcher, 'claims.upsert', {
         threadId: 'thread-1', resourceId: 'detached-worktree', venueId: 'venue-thread-only', dirtyState: 'dirty',
       }, admin);
-      const stopped = await callOp(dispatcher, 'sessions.stop', {
+      const stopParams = {
         sessionId: 'sess-1', disposeIfClean: true, suspensionExpiresAt: '2000-01-01T00:00:00Z',
         venueDescriptors: [
           { claimId: claim.claimId, prefix: 'sample' },
         ],
-      }, admin);
+      };
+      failPreservedDetach = true;
+      assert.equal((await dispatcher.dispatch({ op: 'sessions.stop', params: stopParams }, admin)).code, 'detach-unconfirmed');
+      assert.equal(store.getClaim(clean.claim.claimId).status, 'released');
+      assert.ok(store.getSession('sess-1').metadata.suspendedVenueIds.includes(clean.venue.venueId));
+      failPreservedDetach = false;
+      const stopped = await callOp(dispatcher, 'sessions.stop', stopParams, admin);
+      // A failed provider remains fenced until it is returned to service.
+      store.transitionVenueState('venue-preserved', { state: 'available' });
       assert.equal(stopped.suspendedVenueDescriptors.find(d => d.claimId === claim.claimId)?.venueId, 'venue-preserved');
       assert.ok(stopped.suspendedVenueDescriptors.some(d => d.claimId === detachedThreadClaim.claimId && d.venueId === 'venue-thread-only'));
-      assert.deepEqual(detached, [true, true]);
+      assert.deepEqual(detached, [true, true, true]);
       assert.equal(store.getVenue(clean.venue.venueId).metadata.disposedClean, true);
       assert.equal(store.getClaim(clean.claim.claimId).status, 'released');
       const suspended = store.getSession('sess-1');

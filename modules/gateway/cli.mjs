@@ -837,6 +837,8 @@ export async function main(argv) {
       const workingWikiDir = wikiPath ? resolve(wikiPath.trim()) : null;
       const forumStorePath = resolveForumStorePath(flags['forum-store'], cfg.forumStorePath);
       const routinesStorePath = resolveRoutinesStorePath(flags['routines-store-path'], cfg.routinesStorePath);
+      const agendaPath = flags['agenda-store-path'] ?? process.env.APERTURE_AGENDA_STORE_PATH ?? cfg.agendaStorePath;
+      const agendaStorePath = agendaPath ? resolve(agendaPath) : null;
       const isCliRecoveryPaused = () => {
         if (!recoveryStatePath) return false;
         const transitionMarker = join(dirname(recoveryStatePath), '.resume-transition.json');
@@ -861,7 +863,7 @@ export async function main(argv) {
       const relCfg = cfg.relationalState && typeof cfg.relationalState === 'object' ? cfg.relationalState : null;
       const relSqlitePath = flags['relational-state-sqlite'] || relCfg?.sqlitePath || null;
       const { assertNoInterruptedRestore } = await import('./state-store.mjs');
-      assertNoInterruptedRestore(statePath, relSqlitePath, recoveryStatePath, artifactStoreDir, workingWikiDir, forumStorePath, routinesStorePath);
+      assertNoInterruptedRestore(statePath, relSqlitePath, recoveryStatePath, artifactStoreDir, workingWikiDir, forumStorePath, routinesStorePath, agendaStorePath);
       let stateStore = null;
       if (statePath) {
         const { createGatewayStateStore } = await import('./state-store.mjs');
@@ -933,6 +935,7 @@ export async function main(argv) {
         path: cfg.path || '/gw',
         healthzMode,
         stateStore,
+        agendaStorePath,
         artifactStoreDir,
         recoveryStatePath,
         workingWikiDir,

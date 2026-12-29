@@ -677,6 +677,40 @@ test('explicit close and forced-close reconciliation release only the confirmed 
   }
 });
 
+test('closing a Forum worker under a pending writer fence permits a replacement contract', async t => {
+  const stateStore = createGatewayStateStore();
+  const forum = openForumStore(':memory:');
+  t.after(() => { forum.close(); stateStore.close(); });
+  const actor = { principal: 'operator', roles: ['admin'] };
+  const sessionId = 'fenced-worker';
+  stateStore.upsertHost({ hostId: 'host', machineId: 'machine' });
+  stateStore.upsertSession({ sessionId, machineId: 'machine', provider: 'ahp', metadata: { hostId: 'host' } });
+  stateStore.upsertSession({ sessionId: 'replacement', machineId: 'machine' });
+  const cp = createControlPlane({
+    stateStore, getForumStore: () => forum,
+    listLiveProviders: () => [{ registrationId: 'host-registration', generation: 1 }],
+    openHubStream: localRpcProvider(req => ({ ok: true, sessionId: req.sessionId, closed: true })),
+    onStopActiveWriters: () => false,
+  });
+  const call = (op, params) => callOp(cp, op, params, actor);
+  const { threadId } = await call('forum.threads.create', { title: 'Fenced work', mode: 'Autopilot' });
+  const admitted = await call('forum.threads.admitContract', { threadId, activeSessionId: sessionId });
+  const { thread: fenced } = await call('forum.threads.setMode', { threadId, mode: 'Plan' });
+  const lease = { threadId, sessionId, executionRevision: fenced.executionRevision, workerExecutionRevision: admitted.executionRevision };
+  assert.equal(fenced.quiescenceState, 'pending-quiescence');
+  assert.equal(fenced.activeSessionId, sessionId);
+  assert.equal(forum.retireWorkerLease({ ...lease, executionRevision: admitted.executionRevision }), false);
+  assert.equal(forum.retireWorkerLease({ ...lease, workerExecutionRevision: fenced.executionRevision }), false);
+  assert.equal((await call('sessions.close', { sessionId })).hostClosed, true);
+  assert.equal(forum.getThread(threadId).activeSessionId, null);
+  assert.equal(forum.getThread(threadId).writerFence, null);
+  await call('forum.threads.setMode', { threadId, mode: 'Autopilot' });
+  const next = await call('forum.threads.admitContract', { threadId, activeSessionId: 'replacement' });
+  assert.equal(next.activeSessionId, 'replacement');
+  assert.ok(next.executionRevision > fenced.executionRevision);
+  assert.equal(forum.retireWorkerLease(lease), false);
+});
+
 test('Inbox backfills Forum work and applies the canonical answer before removing the card', async t => {
   const stateStore = createGatewayStateStore();
   const forum = openForumStore(':memory:');
