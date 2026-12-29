@@ -179,9 +179,10 @@ function createAuthContext(repo, explicitBinding, options, extraHeaders = {}) {
   const cred = {};
   const headers = {
     ...extraHeaders,
-    async [scopedCredential](targetUrl, signal) {
-      Object.assign(cred, await resolveScopedCredential(repo, { ...options, explicitBinding, targetUrl, signal }));
-      return buildAuthHeader(repo.forgeKind, cred);
+    async [scopedCredential](targetUrl, signal, { remember = true } = {}) {
+      const scoped = await resolveScopedCredential(repo, { ...options, explicitBinding, targetUrl, signal });
+      if (remember) Object.assign(cred, scoped);
+      return buildAuthHeader(repo.forgeKind, scoped);
     },
   };
   return { cred, headers };
@@ -330,22 +331,27 @@ function assertNotSelfApproval(author, authorId, identity, identityId = null) {
   }
 }
 
+function readWriteCredentialIdentity(fetchFn, headers, identityUrl, writeUrl, authorization, signal) {
+  if (new URL(identityUrl).origin !== new URL(writeUrl).origin) {
+    throw Object.assign(new Error('Forge identity and write endpoints must use the same origin'), { code: 'forge-auth-failed' });
+  }
+  return runWithForgeRequestContext({ ...getForgeRequestContext(), signal }, () => requestJson(fetchFn, identityUrl, {
+    headers: {
+      ...headers,
+      async [scopedCredential](targetUrl, identitySignal) {
+        await headers[scopedCredential](targetUrl, identitySignal, { remember: false });
+        return authorization;
+      },
+    },
+  }));
+}
+
 function approvalHeaders(fetchFn, headers, userUrl, author, authorId) {
   return {
     ...headers,
     async [scopedCredential](targetUrl, signal) {
       const authorization = await headers[scopedCredential](targetUrl, signal);
-      const user = await requestJson(fetchFn, userUrl, {
-        headers: {
-          ...headers,
-          async [scopedCredential](identityUrl, identitySignal) {
-            if (await headers[scopedCredential](identityUrl, identitySignal) !== authorization) {
-              throw Object.assign(new Error('Forge identity credential differs from review credential'), { code: 'forge-auth-failed' });
-            }
-            return authorization;
-          },
-        },
-      });
+      const user = await readWriteCredentialIdentity(fetchFn, headers, userUrl, targetUrl, authorization, signal);
       assertNotSelfApproval(author, authorId, user?.login, user?.id);
       return authorization;
     },
@@ -1300,10 +1306,6 @@ function createAdoAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, re
           err.code = 'forge-auth-failed';
           throw err;
         }
-        if (verdict === 'approve') {
-          assertNotSelfApproval(prAuthor, prAuthorId, identity.uniqueName || identity.providerDisplayName || identity.displayName || cred.username, effectiveReviewerId);
-        }
-        const authorization = buildAuthHeader('ado', cred);
         const vote = verdict === 'approve' ? 10 : -10;
         return await requestJson(fetchFn, `${base}/pullrequests/${number}/reviewers/${encodeURIComponent(effectiveReviewerId)}?api-version=7.1`, {
           method: 'PUT',
@@ -1311,8 +1313,13 @@ function createAdoAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, re
           headers: {
             ...headers,
             async [scopedCredential](targetUrl, signal) {
-              if (await headers[scopedCredential](targetUrl, signal) !== authorization) {
-                throw Object.assign(new Error('Forge review credential differs from identity credential'), { code: 'forge-auth-failed' });
+              const authorization = await headers[scopedCredential](targetUrl, signal);
+              const { authenticatedUser: actual } = await readWriteCredentialIdentity(fetchFn, headers, connUrl, targetUrl, authorization, signal) || {};
+              if (!actual?.id || String(actual.id).toLowerCase() !== String(effectiveReviewerId).toLowerCase()) {
+                throw Object.assign(new Error('The write credential does not belong to the selected Azure DevOps reviewer'), { code: 'forge-auth-failed' });
+              }
+              if (verdict === 'approve') {
+                assertNotSelfApproval(prAuthor, prAuthorId, actual.uniqueName || actual.providerDisplayName || actual.displayName, actual.id);
               }
               return authorization;
             },

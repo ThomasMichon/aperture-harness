@@ -32,6 +32,33 @@ function makeJsonResponse(status, body) {
 }
 
 describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-Conversations', () => {
+  test('normalization preserves canonical ports and uses exact forge host identities', () => {
+    const gitRemote = (host, path) => ['git', `${host}:${path}`].join('@');
+    const port = normalizeForgeRepo(`ssh://${['git', 'forge.example.org:443/team/app.git'].join('@')}`, { defaultForgeKind: 'gitea' });
+    assert.equal(normalizeForgeRepo(port).repoKey, 'gitea:forge.example.org:443/team/app');
+    for (const host of ['github-mirror.example.org', 'azure.com.example.org', 'visualstudio.com.example.org']) {
+      assert.equal(normalizeForgeRepo(gitRemote(host, 'team/app.git'), { defaultForgeKind: 'gitea' }).repoKey,
+        normalizeForgeRepo(`https://${host}/team/app`, { defaultForgeKind: 'gitea' }).repoKey);
+    }
+    assert.equal(normalizeForgeRepo('https://example.visualstudio.com/DefaultCollection/project/_git/app').repoKey,
+      'ado:dev.azure.com/example/project/app');
+  });
+
+  test('protocol-relative repository links normalize default ports using the publishing scheme', async () => {
+    const store = openForgeStore(':memory:', { allowOfflineSimulation: true });
+    try {
+      store.upsertRepo({ cloneUrl: 'https://code.example.org/Forge/private/service', forgeKind: 'gitea', visibility: 'private' });
+      for (const scheme of ['http', 'https']) {
+        const source = store.upsertRepo({ cloneUrl: `${scheme}://${scheme}.example.org/team/app`, forgeKind: 'gitea', visibility: 'public' });
+        const draft = { repo: source.repoKey, title: 'Feature', headRef: 'feature' };
+        const defaultPort = scheme === 'http' ? 80 : 443;
+        const otherPort = scheme === 'http' ? 443 : 80;
+        await assert.rejects(store.openPr({ ...draft, body: `[Private](//code.example.org:${defaultPort}/Forge/private/service)` }), { code: 'visibility-violation' });
+        assert.equal((await store.openPr({ ...draft, body: `[Other instance](//code.example.org:${otherPort}/Forge/private/service)` })).pr.state, 'open');
+      }
+    } finally { store.close(); }
+  });
+
   test('PR and branch parser errors do not expose rejected credentials over Gateway RPC', async () => {
     const stateStore = createGatewayStateStore({ statePath: null });
     const store = openForgeStore(':memory:', { allowOfflineSimulation: true });
@@ -628,6 +655,67 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
       store.close();
       stateStore.close();
     }
+  });
+
+  test('review identity is checked with the write credential despite separate Vault grants', async () => {
+    for (const kind of ['github', 'gitea', 'ado']) {
+      const repo = normalizeForgeRepo({
+        github: 'github:github.com/example/app', gitea: 'gitea:forge.example.org/example/app', ado: 'ado:dev.azure.com/example/web/app',
+      }[kind]);
+      const identityLookups = [];
+      const authorized = [];
+      let writes = 0;
+      const isIdentity = url => /\/user$|\/connectionData\?/u.test(url);
+      const adapters = createForgeAdapterRegistry({
+        accountBindings: { [repo.repoKey]: 'example-forge' },
+        async resolveVaultCredential({ targetUrl }) {
+          authorized.push(targetUrl);
+          return { token: isIdentity(targetUrl) ? 'identity-grant' : 'write-grant' };
+        },
+        async fetchFn(url, { method, headers }) {
+          const identity = { id: 'reviewer-id', login: 'reviewer' };
+          if (isIdentity(url)) {
+            identityLookups.push(headers.Authorization);
+            return makeJsonResponse(200, kind === 'ado' ? { authenticatedUser: identity } : identity);
+          }
+          assert.ok(method === 'POST' || method === 'PUT');
+          assert.match(headers.Authorization, / write-grant$/u);
+          writes++;
+          return makeJsonResponse(200, { id: kind === 'ado' ? identity.id : 1 });
+        },
+      });
+      const adapter = adapters.getAdapter(repo);
+      await adapter.submitReview(repo, 1, { verdict: 'approve', prAuthor: 'author', prAuthorId: 'author-id' });
+      assert.ok(authorized.some(isIdentity));
+      assert.ok(authorized.some(url => !isIdentity(url)));
+      assert.equal(identityLookups.at(-1).endsWith(' write-grant'), true);
+      await assert.rejects(adapter.submitReview(repo, 1, { verdict: 'approve', prAuthor: 'reviewer', prAuthorId: 'reviewer-id' }),
+        { code: 'self-approval-forbidden' });
+      assert.equal(writes, 1);
+    }
+  });
+
+  test('PR metadata updates clear checks for a changed head or base branch', async () => {
+    const repo = normalizeForgeRepo('github:github.com/example/app');
+    const identity = normalizePrId(repo, 1);
+    let remote = { ...identity, state: 'open', headSha: 'old-head', baseRef: 'main' };
+    const checks = [{ name: 'ci', status: 'success' }];
+    const adapter = {
+      async openPr() { return { ...remote, checks }; },
+      async updatePr() { return remote; },
+      async getPr() { return { ...remote, checks }; },
+    };
+    const store = openForgeStore(':memory:', { adapterRegistry: { getAdapter: () => adapter } });
+    try {
+      store.upsertRepo(repo);
+      const { pr: { prId } } = await store.openPr({ repo: repo.repoKey, title: 'Feature', headRef: 'feature' });
+      assert.deepEqual((await store.updatePr({ prId, title: 'Metadata only' })).pr.checks, checks);
+      remote = { ...remote, headSha: 'new-head' };
+      assert.deepEqual((await store.updatePr({ prId, title: 'New head' })).pr.checks, []);
+      await store.getPr(prId, { refresh: true });
+      remote = { ...remote, baseRef: 'next' };
+      assert.deepEqual((await store.updatePr({ prId, baseRef: 'next' })).pr.checks, []);
+    } finally { store.close(); }
   });
 
   test('GitHub merge gates combine branch protection, active rulesets and the local required check profile', async () => {

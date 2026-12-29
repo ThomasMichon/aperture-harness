@@ -2925,6 +2925,9 @@ export function createControlPlane({
             }
 
             const checkBlockingClaims = () => {
+              if (getForgeStore?.()?.hasPendingThreadCreate?.(sid)) {
+                throw new StateStoreError('requires-settlement', 'Cannot close this Thread while a pull request create is unconfirmed. Retry prs.open with the original parameters and idempotency key to reconcile it.');
+              }
               const currentOpen = typeof store.listClaims === 'function'
                 ? store.listClaims({ sessionId: sid }).filter(c => c.status === 'active' || c.status === 'requires-settlement')
                 : [];

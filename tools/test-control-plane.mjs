@@ -18,6 +18,7 @@ import { createControlMcpHandler, listControlMcpTools } from '../modules/gateway
 import { createGatewayHub } from '../modules/gateway/server.mjs';
 import { openForgeStore } from '../modules/gateway/forge-store.mjs';
 import { normalizePrId } from '../modules/gateway/forge-normalize.mjs';
+import { createForgeAdapterRegistry } from '../modules/gateway/forge-adapters.mjs';
 import { createGatewayStateClient } from '../modules/gateway/state-client.mjs';
 import { createGatewayStateStore, StateStoreError } from '../modules/gateway/state-store.mjs';
 import { createKnowledgeDistiller, createModeratorCoordinator } from '../modules/gateway/router-moderator-distiller.mjs';
@@ -149,6 +150,46 @@ test('Thread-bound PR creation and Thread closure use the same lifecycle lock', 
     finishForgeWrite();
     forge.close();
     state.close();
+  }
+});
+
+test('an unconfirmed PR create blocks Thread closure until it can be reconciled', async () => {
+  for (const key of [undefined, 'open-request']) {
+    const stateStore = createGatewayStateStore({ statePath: null });
+    let markedBody;
+    let posts = 0;
+    const adapterRegistry = createForgeAdapterRegistry({
+      accountBindings: { default: 'example-github' },
+      resolveVaultCredential: async () => ({ token: 'fixture-token' }),
+      async fetchFn(url, { method, body }) {
+        if (method === 'POST') {
+          markedBody = JSON.parse(body).body;
+          posts++;
+          throw new Error('Lost confirmation');
+        }
+        assert.equal(new URL(url).searchParams.get('state'), 'all');
+        return Response.json([{ number: 1, state: 'closed', body: markedBody }]);
+      },
+    });
+    const store = openForgeStore(':memory:', { adapterRegistry });
+    store.bindGatewayState(stateStore);
+    const control = createControlPlane({ stateStore, listLiveProviders: () => [], getForgeStore: () => store });
+    const dispatch = (op, params) => control.dispatch({ op, params }, { principal: 'writer' });
+    try {
+      stateStore.upsertSession({ sessionId: 'thread-1', machineId: 'example-machine', owner: 'writer' });
+      const { repoKey } = store.upsertRepo({ repoKey: 'github:github.com/example/app' });
+      const args = { repo: repoKey, title: 'Feature', headRef: 'feature', threadId: 'thread-1', idempotencyKey: key };
+      assert.match((await dispatch('prs.open', args)).message, /Lost confirmation/u);
+      const closing = { sessionId: 'thread-1', force: true, reason: 'Operator requested close' };
+      assert.equal((await dispatch('sessions.close', closing)).code, 'requires-settlement');
+      const recovered = await dispatch('prs.open', args);
+      assert.equal(recovered.result.pr.state, 'closed');
+      assert.equal((await dispatch('sessions.close', closing)).result.session.status, 'closed');
+      assert.equal(posts, 1);
+    } finally {
+      store.close();
+      stateStore.close();
+    }
   }
 });
 

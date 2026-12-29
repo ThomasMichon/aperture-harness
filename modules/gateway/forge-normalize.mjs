@@ -19,6 +19,7 @@ const SAFE_REPO_NAME_RE = /^[A-Za-z0-9._-]{1,128}$/u;
 const SAFE_ADO_SEGMENT_RE = /^[A-Za-z0-9._-](?:[A-Za-z0-9 ._-]{0,126}[A-Za-z0-9._-])?$/u;
 const SAFE_HOST_RE = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/iu;
 const SAFE_BRANCH_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,119}$/u;
+const isGitHubHosted = host => host === 'github.com' || host.endsWith('.github.com') || host.endsWith('.ghe.com');
 const SAFE_VAULT_BINDING_RE = /^(?:vault:)?[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u;
 const RAW_SECRET_RE = /(?:gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,}|sk-[A-Za-z0-9_-]{12,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|bearer\s+\S+)/iu;
 
@@ -138,7 +139,8 @@ export function normalizeForgeRepo(input, {
       throw new Error('Invalid forge port');
     }
     const defPort = defaultPortForScheme(`${effectiveTransport}:`);
-    const portNum = rawPort !== null && (preservePort || rawPort !== defPort) ? rawPort : null;
+    const canonicalDescriptor = typeof input.repoKey === 'string' && input.repoKey.startsWith(`${forgeKind}:`);
+    const portNum = rawPort !== null && (preservePort || canonicalDescriptor || rawPort !== defPort) ? rawPort : null;
     const hostPort = portNum !== null ? `${rawHost}:${portNum}` : rawHost;
 
     if (forgeKind === 'ado') {
@@ -232,7 +234,9 @@ export function normalizeForgeRepo(input, {
     if (host === 'ssh.dev.azure.com' && pathParts[0] === 'v3' && pathParts.length === 4) {
       return normalizeForgeRepo({ forgeKind: 'ado', host: 'dev.azure.com', org: pathParts[1], project: pathParts[2], repo: pathParts[3] }, { cloneScheme, transportScheme: 'ssh' });
     }
-    const inferredForge = host.includes('github') ? 'github' : (host.includes('azure.com') || host.includes('visualstudio.com') ? 'ado' : defaultForgeKind);
+    const inferredForge = isGitHubHosted(host)
+      ? 'github'
+      : (host === 'dev.azure.com' || host === 'ssh.dev.azure.com' || host.endsWith('.visualstudio.com') ? 'ado' : defaultForgeKind);
     if (inferredForge === 'ado' && pathParts.length >= 3) {
       return normalizeForgeRepo({ forgeKind: 'ado', host, org: pathParts[0], project: pathParts[1], repo: pathParts[2] }, { cloneScheme, transportScheme: 'ssh' });
     }
@@ -266,11 +270,11 @@ export function normalizeForgeRepo(input, {
       }
       if (host.endsWith('.visualstudio.com') && gitIdx >= 1 && segs[gitIdx + 1]) {
         const org = host.slice(0, -'.visualstudio.com'.length);
-        return normalizeForgeRepo({ forgeKind: 'ado', host: 'dev.azure.com', port, org, project: segs[0], repo: segs[gitIdx + 1] }, { cloneScheme: scheme, transportScheme: origTransport });
+        return normalizeForgeRepo({ forgeKind: 'ado', host: 'dev.azure.com', port, org, project: segs[gitIdx - 1], repo: segs[gitIdx + 1] }, { cloneScheme: scheme, transportScheme: origTransport });
       }
       throw new Error('Unsupported Azure DevOps repository URL shape');
     }
-    const inferredForge = host === 'github.com' || host.endsWith('.github.com') ? 'github' : (defaultForgeKind === 'ado' ? 'gitea' : defaultForgeKind);
+    const inferredForge = isGitHubHosted(host) ? 'github' : (defaultForgeKind === 'ado' ? 'gitea' : defaultForgeKind);
     if (segs.length < 2) throw new Error('Repository URL missing owner/repo path');
     const repo = segs[segs.length - 1];
     const owner = segs[segs.length - 2];

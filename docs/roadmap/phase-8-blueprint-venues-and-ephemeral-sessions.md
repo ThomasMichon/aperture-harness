@@ -37,6 +37,7 @@ Version 1 Blueprints can still load legacy references such as `vault:github/pers
 
 For repeat-safe PR creation, comments, and reviews, supply an `idempotencyKey`. On a lost response, retry with the same key: Gateway looks for the original write on the forge rather than submitting it again. If Gateway cannot confirm the result, it reports `forge-write-unconfirmed`; do not switch to a new key until you confirm the previous write did not take effect.
 Gateway also treats a response without the expected native write ID as unconfirmed. If recovery finds the PR already merged or closed, it does not open a new ownership claim.
+An unconfirmed Thread-bound create blocks Thread closure until recovery completes. Retry `prs.open` with the original parameters and the same key, or omit the key again if the first request used no key.
 
 Gateway uses native resolution for GitHub inline review threads and on Gitea instances that support it. Gateway saves resolution locally for GitHub discussions and for Gitea threads without native resolution. Local resolution requires an active PR claim, permission to manage that claim, and Vault access to the pull request.
 

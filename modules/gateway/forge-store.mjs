@@ -313,6 +313,11 @@ export function openForgeStore(dbPath = ':memory:', {
         ON CONFLICT(principal, op, idempotency_key) DO UPDATE SET response_json = excluded.response_json
       `).run(cleanPrincipal, op, cleanKey, requestHash, JSON.stringify(result), currentIso());
     };
+    const saveProgress = () => save({
+      _progress: progress,
+      _pending: pending,
+      ...(op === 'prs.open' && requestPayload.threadId ? { _owningThreadId: requestPayload.threadId } : {}),
+    });
     const checkpoint = async (name, write) => {
       if (Object.hasOwn(progress, name)) return progress[name];
       assertWritable();
@@ -322,17 +327,17 @@ export function openForgeStore(dbPath = ':memory:', {
         uncertain: Object.hasOwn(pending, name),
         begin() {
           pending[name] = marker;
-          save({ _progress: progress, _pending: pending });
+          saveProgress();
         },
         refused() {
           delete pending[name];
-          save({ _progress: progress, _pending: pending });
+          saveProgress();
         },
       };
       const result = await runWithForgeRequestContext({ ...getForgeRequestContext(), writeTracker: tracker }, write);
       progress[name] = result ?? null;
       delete pending[name];
-      save({ _progress: progress, _pending: pending });
+      saveProgress();
       return result;
     };
     const promise = runWithWriter(async () => {
@@ -1060,10 +1065,10 @@ export function openForgeStore(dbPath = ':memory:', {
     }
     // Canonicalize only the URL authority; keep repository paths and mount case intact.
     const content = fields.filter(value => value != null).map(value => decodeReference(value).replace(
-      /\bhttps?:\/\/[a-z0-9.-]+:\d+(?=$|[/?#\s<>"'`()[\],;])/giu,
+      /(?:\bhttps?:\/\/|(?<![A-Za-z0-9_./:-])\/\/)[a-z0-9.-]+:\d+(?=$|[/?#\s<>"'`()[\],;])/giu,
       authority => {
         try {
-          const url = new URL(authority);
+          const url = new URL(authority.startsWith('//') ? `${source.scheme === 'http' ? 'http' : 'https'}:${authority}` : authority);
           return `${url.protocol}//${url.host}`;
         } catch { return authority; }
       },
@@ -1237,11 +1242,15 @@ export function openForgeStore(dbPath = ':memory:', {
     headSha = null,
     idempotencyKey = null,
   } = {}) {
+    const requestPayload = { repo, title, body, headRef, baseRef, draft, threadId, prProfile, linkedRepoKeys };
+    const key = adapterRegistry && threadId && (idempotencyKey == null || idempotencyKey === '')
+      ? `thread-open:${createHash('sha256').update(canonicalJson(requestPayload), 'utf8').digest('hex')}`
+      : idempotencyKey;
     return await withIdempotency({
       principal: actor,
       op: 'prs.open',
-      idempotencyKey,
-      requestPayload: { repo, title, body, headRef, baseRef, draft, threadId, prProfile, linkedRepoKeys },
+      idempotencyKey: key,
+      requestPayload,
     }, async checkpoint => {
       assertRemoteOrOfflineAllowed('prs.open');
       if (typeof title !== 'string' || !title.trim()) throw makeError('invalid-input', 'prs.open requires a non-empty title');
@@ -1316,6 +1325,16 @@ export function openForgeStore(dbPath = ':memory:', {
       const ev = emitPrEvent(saved.prId, eventType, { number: saved.number, headSha: saved.headSha, threadId, state: saved.state });
       return { pr: saved, claim, cursor: ev.cursor };
     });
+  }
+
+  function hasPendingThreadCreate(threadId) {
+    return Boolean(db.prepare(`
+      SELECT 1 FROM pr_idempotency
+      WHERE op = 'prs.open' AND json_extract(response_json, '$._owningThreadId') = ?
+        AND (json_type(response_json, '$._pending.open') IS NOT NULL
+          OR json_type(response_json, '$._progress.open') IS NOT NULL)
+      LIMIT 1
+    `).get(threadId));
   }
 
   function claimRestorationThread(pr, claim, replacementThreadId = null) {
@@ -1406,10 +1425,12 @@ export function openForgeStore(dbPath = ':memory:', {
         // Metadata-only update responses do not include reviews; preserve the recorded reviews and decision.
         const retainedReviews = current.reviews || [];
         const { reviewDecision } = computeReviewDecision(retainedReviews, remote.author || current.author);
+        const checksChanged = (remote.headSha !== undefined && remote.headSha !== current.headSha)
+          || (remote.baseRef !== undefined && remote.baseRef !== current.baseRef);
         updated = savePrDoc({
           ...current,
           ...remote,
-          checks: current.checks || [],
+          checks: checksChanged ? [] : (current.checks || []),
           threads: current.threads || [],
           reviews: retainedReviews,
           reviewDecision,
@@ -1422,7 +1443,9 @@ export function openForgeStore(dbPath = ':memory:', {
           ...(state !== undefined ? { state: String(state), merged: state === 'merged' } : {}),
           ...(baseRef !== undefined ? { baseRef: assertValidBranchName(baseRef, 'baseRef') } : {}),
           ...(headSha !== undefined ? { headSha: String(headSha) } : {}),
-          ...(checks !== undefined ? { checks } : {}),
+          ...(checks !== undefined ? { checks } : (
+            (headSha !== undefined && headSha !== current.headSha) || (baseRef !== undefined && baseRef !== current.baseRef) ? { checks: [] } : {}
+          )),
           updatedAt: currentIso(),
         }, { threadId: threadId || current.threadId });
       }
@@ -2214,6 +2237,7 @@ export function openForgeStore(dbPath = ':memory:', {
     getProject,
     listProjects,
     openPr,
+    hasPendingThreadCreate,
     updatePr,
     getPr,
     syncPrBackground,
