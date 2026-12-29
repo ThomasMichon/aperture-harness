@@ -69,20 +69,36 @@ export function createGatewayHub({
   const ownsArtifactStore = !artifactStore && Boolean(artifactStoreDir);
   const activeArtifactStore = artifactStore || (artifactStoreDir ? openArtifactStore(artifactStoreDir) : null);
   const derivedStatePath = statePath || activeStateStore?.statePath || null;
-  const resolvedRoutinesPath = routinesStorePath || (derivedStatePath ? `${derivedStatePath}.routines.sqlite` : null);
+  const resolvedRoutinesPath = routinesStorePath || routinesStore?.dbPath || (derivedStatePath ? `${derivedStatePath}.routines.sqlite` : null);
   const ownsRoutinesStore = !routinesStore && Boolean(resolvedRoutinesPath);
   let activeRoutinesStore = routinesStore || null;
-  let routinesOpenFailed = false;
+  let routinesReader = null;
+  let routinesClosing = false;
+  const routinesOpenRetry = new Map();
   function getRoutinesStore(create = true) {
-    if (activeRoutinesStore || routinesOpenFailed || !resolvedRoutinesPath) return activeRoutinesStore;
-    if (!create && !existsSync(resolvedRoutinesPath)) return null;
+    if (routinesClosing || !activeStateStore || activeStateStore.closed) return null;
+    const readOnly = activeStateStore.readOnly || activeStateStore.standby;
+    const existing = readOnly ? routinesReader : activeRoutinesStore;
+    if (existing || !resolvedRoutinesPath) return existing;
+    if ((readOnly || !create) && !existsSync(resolvedRoutinesPath)) return null;
+    const retry = routinesOpenRetry.get(readOnly);
+    if (retry && Date.now() < retry.after) return null;
     try {
-      activeRoutinesStore = openRoutinesAndInboxStore(resolvedRoutinesPath);
+      const store = openRoutinesAndInboxStore(resolvedRoutinesPath, { readOnly });
+      routinesOpenRetry.delete(readOnly);
+      if (readOnly) routinesReader = store;
+      else {
+        activeRoutinesStore = store;
+        routinesReader?.close();
+        routinesReader = null;
+      }
+      return store;
     } catch (err) {
-      routinesOpenFailed = true;
+      const delay = Math.min((retry?.delay ?? 250) * 2, 30_000);
+      routinesOpenRetry.set(readOnly, { delay, after: Date.now() + delay });
       reportStateError(err, { subsystem: 'routines-store' });
+      return null;
     }
-    return activeRoutinesStore;
   }
   const resolveArtifactScope = (actor) => {
     const raw = typeof actor.scopeKey === 'string' && actor.scopeKey.length > 0
@@ -1452,6 +1468,7 @@ export function createGatewayHub({
     close() {
       if (closePromise) return closePromise;
       clearInterval(sweepTimer);
+      routinesClosing = true;
       controlPlane?.stopRoutineAdmission();
       if (browserAuthHandler) {
         try { browserAuthHandler.close(); } catch {}
@@ -1493,6 +1510,7 @@ export function createGatewayHub({
           if (ownsRoutinesStore && activeRoutinesStore) {
             try { activeRoutinesStore.close(); } catch (err) { if (!storeErr) storeErr = err; }
           }
+          routinesReader?.close();
           if (ownsArtifactStore && activeArtifactStore) {
             try { activeArtifactStore.close(); } catch (err) { if (!storeErr) storeErr = err; }
           }

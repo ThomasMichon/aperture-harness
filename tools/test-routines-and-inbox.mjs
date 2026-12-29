@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, test } from 'node:test';
 import { createGatewayConnector } from '../modules/gateway/connector.mjs';
-import { createGatewayControlClient } from '../modules/gateway/control-api.mjs';
+import { createControlPlane, createGatewayControlClient } from '../modules/gateway/control-api.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
 import { createGatewayStateClient } from '../modules/gateway/state-client.mjs';
 import { createGatewayStateStore } from '../modules/gateway/state-store.mjs';
@@ -48,7 +48,7 @@ describe('Routine and Inbox regression cases', () => {
     try {
       const routine = store.registerRoutine({
         title: 'Monitor checks', scheduleCron: '0 9 * * *',
-        metadata: { nested: { retained: 'original' } }, maxRemediationAttempts: 1,
+        metadata: { nested: { retained: 'original' } }, maxRemediationAttempts: 1, maxConcurrentOccurrences: 2,
       });
       raw.prepare(`UPDATE routines SET doc_json = json_set(doc_json, '$.futureField', 'preserve',
         '$.remediationPolicy.futurePolicy', 1) WHERE routine_id = ?`).run(routine.routineId);
@@ -76,6 +76,7 @@ describe('Routine and Inbox regression cases', () => {
       assert.equal(updated.createdAt, routine.createdAt);
       assert.equal(updated.scheduleCron, '0 9 * * *');
       assert.equal(updated.remediationPolicy.maxAttempts, 1);
+      assert.equal(updated.maxConcurrentOccurrences, 2);
       assert.equal(updated.remediationPolicy.futurePolicy, 1);
       assert.equal(updated.futureField, 'preserve');
       assert.deepEqual(updated.metadata.nested, { retained: 'original', added: true });
@@ -211,6 +212,7 @@ describe('Routine and Inbox regression cases', () => {
     const creates = new Map();
     const sends = new Map();
     let closes = 0;
+    let claim;
     try {
       await conn.start();
       const routine = await client.call('routines.register', {
@@ -247,6 +249,8 @@ describe('Routine and Inbox regression cases', () => {
               reply = { ok: true, turnId: isAssignment ? 'assignment-turn' : 'remediation-turn', status: 'started' };
             } else if (req.op === 'session.close') {
               closes++;
+              assert.equal(stateStore.getClaim(claim.claimId).status, 'active', 'Claims must remain held while awaiting Host close');
+              if (closes === 2) stateStore.upsertClaim({ ...claim, status: undefined, dirtyState: 'dirty' });
               reply = closes === 1 ? { ok: false, message: 'Host did not complete close' } : { ok: true, closed: true };
             }
             stream.write(Buffer.from(`${JSON.stringify(reply)}\n`));
@@ -283,18 +287,37 @@ describe('Routine and Inbox regression cases', () => {
       const failed = await client.call('routines.evaluateOccurrence', makeEvidence(occurrence, { checks: { 'checks-green': 'failed' } }));
       assert.equal(failed.remediationDispatched, true);
       assert.equal(sends.size, 2);
+      claim = stateStore.upsertClaim({
+        sessionId: occurrence.sessionId, resourceKind: 'external', resourceId: 'routine-output',
+        machineId: 'host-machine', owner: identity, dirtyState: 'clean',
+      });
       now = Date.parse(failed.nextBackoffAt);
       const completed = await client.call('routines.evaluateOccurrence', makeEvidence(occurrence, { checks: { 'checks-green': 'passed' } }));
       assert.equal(completed.occurrence.state, 'completed');
       assert.equal(completed.occurrence.retireError, 'host-close-unconfirmed');
       assert.notEqual(stateStore.getSession(occurrence.sessionId).status, 'closed');
       assert.equal(closes, 1);
+      assert.equal(stateStore.getClaim(claim.claimId).status, 'active');
       now += 30_000;
       await client.call('routines.tick');
+      assert.equal(stateStore.getSession(occurrence.sessionId).status, 'draining');
+      assert.equal(stateStore.getClaim(claim.claimId).status, 'requires-settlement');
+      assert.equal(routinesStore.queryInbox({ lens: 'automated-routines' }).items[0].statusChip, 'Deliverable verified · custody unresolved');
+      const exceptions = () => routinesStore.queryInbox().items.filter(item => item.doc.occurrenceId === occurrenceId);
+      assert.equal(exceptions().length, 1);
+      assert.equal(exceptions()[0].statusChip, 'Settle or transfer ownership claims');
+      now += 30_000;
+      await client.call('routines.tick');
+      assert.equal(exceptions().length, 1);
+      stateStore.upsertClaim({ ...claim, status: undefined, dirtyState: 'clean' });
+      now += 30_000;
       await client.call('routines.tick');
       assert.equal(closes, 2);
       assert.equal(stateStore.getSession(occurrence.sessionId).status, 'closed');
+      assert.equal(stateStore.getClaim(claim.claimId).status, 'released');
       assert.ok(routinesStore.getOccurrence(occurrenceId).sessionRetiredAt);
+      assert.equal(exceptions().length, 0);
+      assert.equal(sends.size, 2);
     } finally {
       await client.close();
       await conn.close();
@@ -317,6 +340,132 @@ describe('Routine and Inbox regression cases', () => {
       assert.deepEqual((await store.tick(options)).started, [deriveLogicalOccurrenceId(december.routineId, new Date(now).toISOString())]);
     } finally {
       store.close();
+    }
+  });
+
+  test('routine capacity excludes competing starts and skips scheduled slots until the session retires', async t => {
+    const path = fixtureDb(t);
+    let now = Date.UTC(2026, 0, 1, 9);
+    const store = openRoutinesAndInboxStore(path, { nowMs: () => now });
+    const peer = openRoutinesAndInboxStore(path, { nowMs: () => now });
+    try {
+      const routine = store.registerRoutine({ title: 'Every minute', scheduleCron: '* * * * *' });
+      const gate = Promise.withResolvers();
+      const pending = store.startOccurrence({
+        routineId: routine.routineId, scheduleSlotKey: new Date(now).toISOString(), spawnFreshSessionFn: () => gate.promise,
+      });
+      await assert.rejects(peer.startOccurrence({
+        routineId: routine.routineId, scheduleSlotKey: 'another-slot', spawnFreshSessionFn: () => assert.fail('No extra Host session'),
+      }), { code: 'routine-capacity' });
+      gate.resolve({ sessionId: 'worker-session' });
+      const { occurrence } = await pending;
+      const options = { spawnFreshSessionFn: ({ occurrenceId }) => ({ sessionId: `session-${occurrenceId}` }) };
+      now += 60_000;
+      const skipped = await store.tick(options);
+      assert.deepEqual(skipped.skipped, [{
+        routineId: routine.routineId, scheduleSlotKey: new Date(now).toISOString(), reason: 'routine-capacity',
+      }]);
+      await store.evaluateOccurrence({ ...makeEvidence(occurrence, { checks: {} }), evaluateFn: () => 'pass' });
+      now += 60_000;
+      assert.equal((await store.tick(options)).skipped.length, 1, 'A completed occurrence still occupies capacity before close');
+      now += 60_000;
+      assert.equal((await store.tick({ ...options, retireSessionFn: () => ({ ok: true }) })).started.length, 1);
+      assert.equal(store.queryInbox({ lens: 'automated-routines' }).items.length, 2);
+    } finally {
+      peer.close();
+      store.close();
+    }
+  });
+
+  test('only fleet-wide administrators can overwrite fleet Inbox projections', async () => {
+    const routinesStore = openRoutinesAndInboxStore(':memory:');
+    const stateStore = createGatewayStateStore();
+    try {
+      routinesStore.upsertInboxItem({ itemId: 'esc:one', kind: 'routine-exception', title: 'Needs action' });
+      const control = createControlPlane({ stateStore, getRoutinesStore: () => routinesStore, listLiveProviders: () => [] });
+      const request = { op: 'inbox.upsert', params: { itemId: 'esc:one', lens: 'global-agenda', title: 'Ordinary item' } };
+      const principal = { principal: 'operator@example.invalid', roles: ['admin'] };
+      const refused = await control.dispatch(request, { ...principal, allowedMachines: ['other-machine'] });
+      assert.equal(refused.code, 'forbidden');
+      assert.equal(routinesStore.queryInbox().items[0].title, 'Needs action');
+      assert.equal((await control.dispatch(request, { ...principal, allowedMachines: ['*'] })).ok, true);
+    } finally {
+      stateStore.close();
+      routinesStore.close();
+    }
+  });
+
+  test('[os-boundary] standby and read-only Inbox queries never initialize or migrate the SQLite database', async t => {
+    const path = fixtureDb(t);
+    const stateStore = createGatewayStateStore({ standby: true });
+    const verifyAuth = () => ({ ok: true, principal: 'operator@example.invalid', roles: ['admin'] });
+    const hub = createGatewayHub({ stateStore, routinesStorePath: path, verifyAuth, closeStateStore: true });
+    const { port } = await hub.listen();
+    const conn = createGatewayConnector({
+      machineId: 'client-machine', endpoints: [`ws://127.0.0.1:${port}/gw`], auth: { scheme: 'bearer', token: 'fixture' },
+    });
+    const client = createGatewayControlClient({ connector: conn });
+    try {
+      await conn.start();
+      await assert.rejects(client.call('inbox.query'), { code: 'not-found' });
+      assert.equal(existsSync(path), false);
+      const writer = openRoutinesAndInboxStore(path);
+      try {
+        writer.upsertInboxItem({ itemId: 'from-writer', title: 'Live WAL item' });
+        assert.equal((await client.call('inbox.query')).items[0].title, 'Live WAL item');
+        writer.upsertInboxItem({ itemId: 'next-writer-item', title: 'Next write' });
+        assert.equal((await client.call('inbox.query')).items.length, 2);
+      } finally {
+        writer.close();
+      }
+      const raw = new DatabaseSync(path);
+      try {
+        raw.exec("DROP TABLE occurrence_evidence; DELETE FROM routines_meta WHERE key = 'evidenceHistoryReady';");
+      } finally {
+        raw.close();
+      }
+      const before = readFileSync(path);
+      assert.equal((await client.call('inbox.query')).items.length, 2);
+      const readOnlyState = createGatewayStateStore({ readOnly: true });
+      const readOnlyHub = createGatewayHub({ stateStore: readOnlyState, routinesStorePath: path, verifyAuth, closeStateStore: true });
+      try {
+        assert.equal(readOnlyHub.routinesStore.queryInbox().items.length, 2);
+        assert.equal(typeof readOnlyHub.routinesStore.upsertInboxItem, 'undefined');
+      } finally {
+        await readOnlyHub.close();
+      }
+      assert.equal(existsSync(`${path}-wal`), false);
+      assert.equal(existsSync(`${path}-shm`), false);
+      assert.deepEqual(readFileSync(path), before);
+    } finally {
+      await client.close();
+      await conn.close();
+      await hub.close();
+    }
+  });
+
+  test('Gateway retries a transient routines database open failure after backoff', async t => {
+    const path = fixtureDb(t);
+    let now = Date.now();
+    t.mock.method(Date, 'now', () => now);
+    const reports = [];
+    mkdirSync(path);
+    const hub = createGatewayHub({
+      stateStore: createGatewayStateStore(), routinesStorePath: path, closeStateStore: true,
+      verifyAuth: () => ({ ok: false }),
+      onStateError: err => reports.push(err),
+    });
+    try {
+      assert.equal(hub.routinesStore, null);
+      assert.equal(reports.length, 1);
+      rmSync(path, { recursive: true });
+      openRoutinesAndInboxStore(path).close();
+      assert.equal(hub.routinesStore, null);
+      assert.equal(reports.length, 1);
+      now += 1000;
+      assert.deepEqual(hub.routinesStore.queryInbox().items, []);
+    } finally {
+      await hub.close();
     }
   });
 
@@ -427,6 +576,7 @@ describe('Phase 9.4 Automated Routines, 4-State Evaluators & Prioritized Slow-Ch
         scheduleCron: '0 9 * * *',
         exitCriteria: [{ kind: 'checks-green' }],
         maxRemediationAttempts: 2,
+        maxConcurrentOccurrences: 2,
       });
       assert.equal(grad.sourceThreadId, 'fthr-ci-watch');
       assert.equal(grad.metadata.graduatedFromThreadId, 'fthr-ci-watch');
@@ -497,6 +647,7 @@ describe('Phase 9.4 Automated Routines, 4-State Evaluators & Prioritized Slow-Ch
         routineId: 'rtn-eval-test',
         title: 'PR Merge Gate Evaluator',
         maxRemediationAttempts: 1,
+        maxConcurrentOccurrences: 2,
         remediationBackoffMs: 10_000,
         cannotVerifyBackoffMs: 60_000,
       });
@@ -674,6 +825,12 @@ describe('Phase 9.4 Automated Routines, 4-State Evaluators & Prioritized Slow-Ch
       const t1 = store.advanceSteeringCardTriage('sc-1');
       assert.equal(t1.nextCard.cardId, 'sc-2');
       assert.deepEqual(store.answerSteeringCard({ cardId: 'sc-1', actionId: 'plan', text: 'Proceed' }), answer);
+      const replayAnswered = store.upsertInboxItem({
+        itemId: 'card-hi', lens: 'operator-inbox', kind: 'steering-card', priority: 99, title: 'Urgent Steer', cardId: 'sc-1',
+      });
+      assert.equal(replayAnswered.seq, null);
+      assert.equal(replayAnswered.snapshotRev, t1.snapshotRev);
+      assert.equal(store.queryInbox({ onlySteeringCards: true }).items[0].cardId, 'sc-2');
       store.answerSteeringCard({ cardId: 'sc-2', text: 'Continue' });
       const t2 = store.advanceSteeringCardTriage('sc-2');
       assert.equal(t2.nextCard.cardId, 'sc-3');

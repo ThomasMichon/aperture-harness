@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync, closeSync, existsSync, mkdirSync, openSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 let cachedDatabaseSync = null;
 function loadDatabaseSync() {
@@ -46,6 +47,8 @@ export const FORUM_LENSES = Object.freeze(new Set([
 ]));
 
 const SAFE_ID_RE = /^[a-z0-9][a-z0-9._:/-]{0,127}$/iu;
+const ACTIVE_OCCURRENCE = `state IN ('starting', 'running', 'awaiting-eval', 'escalated', 'paused')
+  OR (state = 'completed' AND session_id <> '' AND json_extract(doc_json, '$.sessionRetiredAt') IS NULL)`;
 
 function makeError(code, message, detail = null) {
   const err = new Error(message);
@@ -169,9 +172,19 @@ function writeSqliteSnapshot(db, destination) {
   }
 }
 
+function openReadOnlyDatabase(path) {
+  const wal = existsSync(`${path}-wal`);
+  const shm = existsSync(`${path}-shm`);
+  if (wal !== shm) throw makeError('store-unavailable', 'SQLite WAL is not ready for a read-only connection');
+  // A normal WAL reader can create missing sidecars. Use the checkpointed file alone
+  // when there is no live WAL.
+  const source = wal ? path : `${pathToFileURL(path)}?mode=ro&immutable=1`;
+  return new (loadDatabaseSync())(source, { readOnly: true });
+}
+
 export function snapshotRoutinesDatabase(source, destination) {
   if (!source || !existsSync(source)) return false;
-  const db = new (loadDatabaseSync())(source, { readOnly: true });
+  const db = openReadOnlyDatabase(resolve(source));
   try {
     writeSqliteSnapshot(db, destination);
     return true;
@@ -183,24 +196,52 @@ export function snapshotRoutinesDatabase(source, destination) {
 export function openRoutinesAndInboxStore(dbPath, {
   nowMs = () => Date.now(),
   onEvent = null,
+  readOnly = false,
 } = {}) {
   const DatabaseSync = loadDatabaseSync();
   const isMemory = dbPath === ':memory:';
+  if (!isMemory) dbPath = resolve(dbPath);
+  if (readOnly) {
+    if (isMemory) throw makeError('invalid-input', 'Read-only Inbox requires an existing database');
+    let closed = false;
+    const read = action => {
+      if (closed) throw makeError('store-unavailable', 'Read-only Inbox is closed');
+      const reader = openReadOnlyDatabase(dbPath);
+      try {
+        return transaction(() => {
+          checkSchema(reader);
+          return action(reader);
+        }, 'DEFERRED', reader);
+      } finally {
+        reader.close();
+      }
+    };
+    read(reader => reader.prepare('SELECT 1 FROM inbox_items LIMIT 1').get());
+    return { dbPath, queryInbox: opts => read(reader => readInbox(opts, reader)), close() { closed = true; } };
+  }
   if (!isMemory) {
-    const absPath = resolve(dbPath);
-    if (existsSync(absPath)) {
-      const readOnly = new DatabaseSync(absPath, { readOnly: true });
-      try { checkSchema(readOnly); } finally { readOnly.close(); }
+    if (existsSync(dbPath)) {
+      // The admitted writer may recover SQLite's WAL after a crash, including missing lock sidecars.
+      const probe = new DatabaseSync(dbPath, { readOnly: true });
+      try { checkSchema(probe); } finally { probe.close(); }
     }
-    mkdirSync(dirname(absPath), { recursive: true, mode: 0o700 });
-    dbPath = absPath;
+    mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
   }
   const db = new DatabaseSync(dbPath);
-  if (!isMemory) {
-    db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;');
-    tightenPrivateFile(dbPath);
+  try {
+    initializeDatabase();
+  } catch (err) {
+    try { db.close(); } catch {}
+    throw err;
   }
-  db.exec(`
+
+  function initializeDatabase() {
+    if (!isMemory) {
+      db.exec('PRAGMA busy_timeout = 500; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;');
+      tightenPrivateFile(dbPath);
+    }
+    transaction(() => {
+      db.exec(`
     CREATE TABLE IF NOT EXISTS routines_meta (
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL
@@ -229,6 +270,7 @@ export function openRoutinesAndInboxStore(dbPath, {
       updated_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_occ_routine ON routine_occurrences(routine_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_occ_active ON routine_occurrences(routine_id) WHERE ${ACTIVE_OCCURRENCE};
     CREATE TABLE IF NOT EXISTS occurrence_evidence (
       occurrence_id TEXT NOT NULL,
       execution_revision INTEGER NOT NULL,
@@ -271,36 +313,34 @@ export function openRoutinesAndInboxStore(dbPath, {
       updated_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_inbox_lens_rank ON inbox_items(lens, priority DESC, seq DESC);
-  `);
-
-  db.prepare('INSERT OR IGNORE INTO routines_meta (key, value) VALUES (?, ?)').run('schemaVersion', String(ROUTINES_SCHEMA_VERSION));
-  db.prepare('INSERT OR IGNORE INTO routines_meta (key, value) VALUES (?, ?)').run('inboxSnapshotRev', '1');
-  db.prepare('INSERT OR IGNORE INTO routines_meta (key, value) VALUES (?, ?)').run('inboxSeq', '0');
-  db.exec(`UPDATE routines SET doc_json = json_set(doc_json, '$.state', state, '$.updatedAt', updated_at)
-    WHERE json_extract(doc_json, '$.state') IS NOT state OR json_extract(doc_json, '$.updatedAt') IS NOT updated_at`);
+      `);
+      db.prepare('INSERT OR IGNORE INTO routines_meta (key, value) VALUES (?, ?)').run('schemaVersion', String(ROUTINES_SCHEMA_VERSION));
+      db.prepare('INSERT OR IGNORE INTO routines_meta (key, value) VALUES (?, ?)').run('inboxSnapshotRev', '1');
+      db.prepare('INSERT OR IGNORE INTO routines_meta (key, value) VALUES (?, ?)').run('inboxSeq', '0');
+      db.exec(`UPDATE routines SET doc_json = json_set(doc_json, '$.state', state, '$.updatedAt', updated_at)
+        WHERE json_extract(doc_json, '$.state') IS NOT state OR json_extract(doc_json, '$.updatedAt') IS NOT updated_at`);
+      const migration = db.prepare("INSERT OR IGNORE INTO routines_meta VALUES ('evidenceHistoryReady', '1')").run();
+      if (migration.changes) {
+        db.exec(`INSERT OR IGNORE INTO occurrence_evidence
+          SELECT occurrence_id, execution_revision, artifact_revision, last_evidence_digest
+          FROM routine_occurrences WHERE last_evidence_digest IS NOT NULL`);
+      }
+    });
+  }
 
   const currentIso = () => new Date(nowMs()).toISOString();
   const occurrenceWork = new Map();
-  function transaction(fn, mode = 'IMMEDIATE') {
-    db.exec(`BEGIN ${mode}`);
+  function transaction(fn, mode = 'IMMEDIATE', connection = db) {
+    connection.exec(`BEGIN ${mode}`);
     try {
       const result = fn();
-      db.exec('COMMIT');
+      connection.exec('COMMIT');
       return result;
     } catch (err) {
-      db.exec('ROLLBACK');
+      connection.exec('ROLLBACK');
       throw err;
     }
   }
-
-  transaction(() => {
-    const migration = db.prepare("INSERT OR IGNORE INTO routines_meta VALUES ('evidenceHistoryReady', '1')").run();
-    if (migration.changes) {
-      db.exec(`INSERT OR IGNORE INTO occurrence_evidence
-        SELECT occurrence_id, execution_revision, artifact_revision, last_evidence_digest
-        FROM routine_occurrences WHERE last_evidence_digest IS NOT NULL`);
-    }
-  });
 
   function serializeOccurrence(id, fn) {
     const work = (occurrenceWork.get(id) ?? Promise.resolve()).catch(() => {}).then(fn);
@@ -315,8 +355,8 @@ export function openRoutinesAndInboxStore(dbPath, {
     }
   };
 
-  function getInboxSnapshotRev() {
-    return Number(db.prepare('SELECT value FROM routines_meta WHERE key = ?').get('inboxSnapshotRev')?.value || 1);
+  function getInboxSnapshotRev(connection = db) {
+    return Number(connection.prepare('SELECT value FROM routines_meta WHERE key = ?').get('inboxSnapshotRev')?.value || 1);
   }
 
   function nextInboxSeq() {
@@ -335,11 +375,15 @@ export function openRoutinesAndInboxStore(dbPath, {
   // --- Automated Routines & Graduation ---
 
   function writeRoutine({
-    routineId, title, sourceThreadId, triggerKind, scheduleCron, exitCriteria, instructions,
+    routineId, title, sourceThreadId, triggerKind, scheduleCron, exitCriteria, instructions, maxConcurrentOccurrences,
     maxRemediationAttempts, remediationBackoffMs, cannotVerifyBackoffMs, owner, metadata, machineScope,
   }) {
     const id = routineId ? assertSafeId(routineId, 'routineId') : `rtn-${randomUUID().slice(0, 12)}`;
     const existing = getRoutine(id);
+    const capacity = maxConcurrentOccurrences ?? existing?.maxConcurrentOccurrences ?? 1;
+    if (!Number.isInteger(capacity) || capacity < 1 || capacity > 20) {
+      throw makeError('invalid-input', 'maxConcurrentOccurrences must be an integer from 1 to 20');
+    }
     title ??= existing?.title;
     if (typeof title !== 'string' || !title.trim()) throw makeError('invalid-input', 'Routine title must be non-empty');
     const nowIso = currentIso();
@@ -360,6 +404,7 @@ export function openRoutinesAndInboxStore(dbPath, {
       scheduleCron: scheduleCron === undefined ? existing?.scheduleCron ?? null : typeof scheduleCron === 'string' ? scheduleCron.trim() || null : null,
       exitCriteria: Array.isArray(exitCriteria) ? exitCriteria.slice(0, 20) : existing?.exitCriteria ?? [],
       instructions: typeof instructions === 'string' ? instructions.trim().slice(0, 32_000) : existing?.instructions ?? '',
+      maxConcurrentOccurrences: capacity,
       remediationPolicy: {
         ...policy,
         maxAttempts: integer(maxRemediationAttempts, policy.maxAttempts ?? 2, 0, 20),
@@ -392,7 +437,7 @@ export function openRoutinesAndInboxStore(dbPath, {
     return doc;
   }
 
-  function graduateThreadToRoutine({ threadId, title, idempotencyKey, scheduleCron, exitCriteria, instructions, approvedBy = 'operator', maxRemediationAttempts, machineScope }) {
+  function graduateThreadToRoutine({ threadId, title, idempotencyKey, scheduleCron, exitCriteria, instructions, approvedBy = 'operator', maxRemediationAttempts, maxConcurrentOccurrences, machineScope }) {
     const safeThread = assertSafeId(threadId, 'threadId');
     if (typeof title !== 'string' || !title.trim()) throw makeError('invalid-input', 'Routine title must be non-empty');
     const key = idempotencyKey == null ? `title:${title.trim()}` : `key:${assertSafeId(idempotencyKey, 'idempotencyKey')}`;
@@ -400,7 +445,7 @@ export function openRoutinesAndInboxStore(dbPath, {
       const prior = db.prepare('SELECT routine_id FROM routine_graduations WHERE source_thread_id = ? AND proposal_key = ?').get(safeThread, key);
       if (prior) return { routine: getRoutine(prior.routine_id), created: false };
       const routine = writeRoutine({
-        title, sourceThreadId: safeThread, triggerKind: 'schedule', scheduleCron, exitCriteria, instructions, maxRemediationAttempts,
+        title, sourceThreadId: safeThread, triggerKind: 'schedule', scheduleCron, exitCriteria, instructions, maxRemediationAttempts, maxConcurrentOccurrences,
         owner: approvedBy, machineScope, metadata: { graduatedFromThreadId: safeThread, graduatedAt: currentIso() },
       });
       db.prepare('INSERT INTO routine_graduations VALUES (?, ?, ?)').run(safeThread, key, routine.routineId);
@@ -448,25 +493,30 @@ export function openRoutinesAndInboxStore(dbPath, {
       running: 'Running · fresh session', 'awaiting-eval': 'Awaiting evidence',
       completed: 'Completed', escalated: 'Escalated',
     };
+    const custodyUnresolved = occ.state === 'completed' && Boolean(occ.custodyIssue);
     upsertInboxItemInternal({
       itemId: `occ:${occ.occurrenceId}`, lens: 'automated-routines',
       kind: 'routine-occurrence', priority: 30, title: `${routine.title} (${occ.scheduleSlotKey})`,
-      statusChip: occ.startUnconfirmed ? 'Start not confirmed' : status[occ.state] ?? occ.state,
+      statusChip: custodyUnresolved ? 'Deliverable verified · custody unresolved'
+        : occ.startUnconfirmed ? 'Start not confirmed' : status[occ.state] ?? occ.state,
       threadId: routine.sourceThreadId, routineId: occ.routineId,
-      doc: { occurrenceId: occ.occurrenceId, sessionId: occ.sessionId, state: occ.state, verdict: occ.lastVerdict, detail: occ.lastVerdictDetail },
+      doc: { occurrenceId: occ.occurrenceId, sessionId: occ.sessionId, state: occ.state, verdict: occ.lastVerdict,
+        detail: occ.lastVerdictDetail, ...(custodyUnresolved ? { custodyIssue: occ.custodyIssue } : {}) },
       nowIso: occ.updatedAt,
     });
     const itemId = `esc:${occ.occurrenceId}`;
-    if (occ.state !== 'escalated') {
+    if (occ.state !== 'escalated' && !custodyUnresolved) {
       if (db.prepare('DELETE FROM inbox_items WHERE item_id = ?').run(itemId).changes) bumpInboxSnapshotRev();
       return;
     }
     upsertInboxItemInternal({
       itemId, lens: 'operator-inbox', kind: 'routine-exception', priority: 90, escalated: true,
-      title: `Routine exception (${occ.lastVerdict}): ${routine.title}`,
-      statusChip: `${occ.lastVerdict} · ${occ.lastVerdictDetail || 'action required'}`.slice(0, 120),
+      title: custodyUnresolved ? `Routine custody needs settlement: ${routine.title} (${occ.scheduleSlotKey})`
+        : `Routine exception (${occ.lastVerdict}): ${routine.title}`,
+      statusChip: custodyUnresolved ? 'Settle or transfer ownership claims' : `${occ.lastVerdict} · ${occ.lastVerdictDetail || 'action required'}`.slice(0, 120),
       threadId: routine.sourceThreadId, routineId: occ.routineId,
-      doc: { occurrenceId: occ.occurrenceId, verdict: occ.lastVerdict, detail: occ.lastVerdictDetail, nextBackoffAt: occ.nextBackoffAt },
+      doc: { occurrenceId: occ.occurrenceId, sessionId: occ.sessionId, verdict: occ.lastVerdict,
+        detail: custodyUnresolved ? occ.custodyIssue : occ.lastVerdictDetail, nextBackoffAt: occ.nextBackoffAt },
       nowIso: occ.updatedAt,
     });
   }
@@ -499,6 +549,12 @@ export function openRoutinesAndInboxStore(dbPath, {
         if (!retryable || (existing.startRetryAt ?? 0) > now) return { existing };
       }
       if (routine.state === 'paused') throw makeError('conflict', `Routine "${routine.routineId}" is paused`);
+      if (existing?.state !== 'starting') {
+        const capacity = routine.maxConcurrentOccurrences ?? 1;
+        const active = db.prepare(`SELECT 1 FROM routine_occurrences WHERE routine_id = ? AND (${ACTIVE_OCCURRENCE})
+          LIMIT 1 OFFSET ?`).get(routine.routineId, capacity - 1);
+        if (active) throw makeError('routine-capacity', 'Routine has reached its concurrent occurrence limit', { maxConcurrentOccurrences: capacity });
+      }
       if (typeof spawnFreshSessionFn !== 'function') throw makeError('host-unreachable', 'No AHP session creation callback is configured');
       const nowIso = currentIso();
       const occ = existing ?? {
@@ -707,19 +763,24 @@ export function openRoutinesAndInboxStore(dbPath, {
     });
     if (!claim) return;
     let failure = null;
+    let custodyIssue;
     try {
       const ack = await retire(claim);
       if (ack === false || ack?.ok === false) throw makeError('host-close-unconfirmed', 'Closure was not acknowledged');
     } catch (err) {
       failure = err.code || 'session-close-failed';
+      if (failure === 'requires-settlement') custodyIssue = String(err.message || 'Settle or transfer ownership claims before closing the session.').slice(0, 2000);
     }
     transaction(() => {
       const occ = getOccurrence(id);
       if (occ.retireRetryAt !== claim.retireRetryAt) return;
       occ.retireRetryAt = failure ? nowMs() + 30_000 : null;
       occ.retireError = failure;
+      occ.custodyIssue = failure ? custodyIssue ?? occ.custodyIssue ?? null : null;
       if (!failure) occ.sessionRetiredAt = currentIso();
+      occ.updatedAt = currentIso();
       updateOccurrence(occ);
+      projectOccurrence(occ, getRoutine(occ.routineId));
     });
   }
 
@@ -727,6 +788,7 @@ export function openRoutinesAndInboxStore(dbPath, {
     const slot = new Date(Math.floor(nowMs() / 60_000) * 60_000);
     const started = [];
     const errors = [];
+    const skipped = [];
     const due = db.prepare('SELECT occurrence_id FROM routine_remediation WHERE dispatched = 0 AND due_at <= ? ORDER BY due_at LIMIT 50').all(nowMs());
     let remediationsDispatched = 0;
     for (const { occurrence_id: id } of due) {
@@ -742,7 +804,8 @@ export function openRoutinesAndInboxStore(dbPath, {
             spawnFreshSessionFn, authorizeStart, dispatchAssignmentFn, recoverStart: true });
           if (result.occurrence.state === 'running') started.push(result.occurrence.occurrenceId);
         } catch (err) {
-          errors.push({ routineId, code: err.code || 'start-failed', message: err.message });
+          if (err.code === 'routine-capacity') skipped.push({ routineId, scheduleSlotKey, reason: err.code });
+          else errors.push({ routineId, code: err.code || 'start-failed', message: err.message });
         }
       }
     }
@@ -761,10 +824,11 @@ export function openRoutinesAndInboxStore(dbPath, {
         const result = await startOccurrence({ routineId: routine.routineId, scheduleSlotKey, selectHost, spawnFreshSessionFn, dispatchAssignmentFn });
         if (result.freshSessionSpawned) started.push(result.occurrence.occurrenceId);
       } catch (err) {
-        errors.push({ routineId: routine.routineId, code: err.code || 'start-failed', message: err.message });
+        if (err.code === 'routine-capacity') skipped.push({ routineId: routine.routineId, scheduleSlotKey, reason: err.code });
+        else errors.push({ routineId: routine.routineId, code: err.code || 'start-failed', message: err.message });
       }
     }
-    return { started, errors, remediationsDispatched };
+    return { started, errors, skipped, remediationsDispatched };
   }
 
   // --- Cheap Paginated Inbox Projection & Forum Lenses ---
@@ -791,6 +855,10 @@ export function openRoutinesAndInboxStore(dbPath, {
       thread_id: threadId || null, routine_id: routineId || null, card_id: cardId || null, doc_json: canonicalJson(doc),
     };
     const previous = db.prepare('SELECT * FROM inbox_items WHERE item_id = ?').get(safeId);
+    if (content.kind === 'steering-card' && content.card_id
+      && db.prepare('SELECT 1 FROM steering_responses WHERE card_id = ?').get(content.card_id)) {
+      return previous ? Number(previous.seq) : null;
+    }
     if (previous && Object.entries(content).every(([key, value]) => key === 'doc_json'
       ? value === canonicalJson(JSON.parse(previous.doc_json)) : value === previous[key])) return Number(previous.seq);
     const seq = nextInboxSeq();
@@ -839,10 +907,10 @@ export function openRoutinesAndInboxStore(dbPath, {
     limit = 25,
     cursor = null,
     onlySteeringCards = false,
-  } = {}) {
+  } = {}, connection = db) {
     if (!FORUM_LENSES.has(lens)) throw makeError('invalid-input', `Invalid Forum lens "${lens}"`);
     const safeLim = Math.max(1, Math.min(200, Number(limit || 25)));
-    const currentSnapshotRev = getInboxSnapshotRev();
+    const currentSnapshotRev = getInboxSnapshotRev(connection);
 
     let afterPriority = null;
     let afterSeq = null;
@@ -879,7 +947,7 @@ export function openRoutinesAndInboxStore(dbPath, {
       params.push(afterPriority, afterPriority, afterSeq);
     }
 
-    const rows = db.prepare(`
+    const rows = connection.prepare(`
       SELECT * FROM inbox_items
       WHERE ${clauses.join(' AND ')}
       ORDER BY priority DESC, seq DESC

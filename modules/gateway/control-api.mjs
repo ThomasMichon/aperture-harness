@@ -525,6 +525,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
         scheduleCron: { type: 'string' },
         instructions: { type: 'string' },
         exitCriteria: { type: 'array', items: { type: 'object' } },
+        maxConcurrentOccurrences: { type: 'integer', minimum: 1, maximum: 20 },
         maxRemediationAttempts: { type: 'integer' },
         remediationBackoffMs: { type: 'integer' },
         cannotVerifyBackoffMs: { type: 'integer' },
@@ -547,6 +548,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
         scheduleCron: { type: 'string' },
         instructions: { type: 'string' },
         exitCriteria: { type: 'array', items: { type: 'object' } },
+        maxConcurrentOccurrences: { type: 'integer', minimum: 1, maximum: 20 },
         maxRemediationAttempts: { type: 'integer' },
       },
     },
@@ -950,7 +952,7 @@ export function createControlPlane({
       }
       const reply = await dispatch({ op: 'sessions.close', params: { sessionId, reason: 'routine-completed' } }, routinesActor);
       if (!reply.ok || !reply.result?.closed) {
-        throw new StateStoreError(reply.code || 'session-close-failed', reply.message || 'Routine session is still open');
+        throw new StateStoreError(reply.code || 'session-close-failed', reply.message || 'Routine session is still open', reply.detail);
       }
     };
   }
@@ -1889,6 +1891,7 @@ export function createControlPlane({
               metadata: {
                 ...(latestBeforeWrite.metadata || {}),
                 resumedAt: new Date().toISOString(),
+                hostCloseAcknowledged: false,
                 sessionUri: typeof resumeAck.sessionUri === 'string' ? resumeAck.sessionUri : (latestBeforeWrite.metadata?.sessionUri || `ahp-session:/${sid}`),
               },
             });
@@ -1998,7 +2001,6 @@ export function createControlPlane({
           }
           const sid = params.sessionId.trim();
           const force = params.force === true;
-          const requireHostAck = actor === routinesActor;
           const reason = typeof params.reason === 'string' && params.reason.trim()
             ? params.reason.trim().slice(0, 256)
             : (force ? '' : 'session-closed');
@@ -2011,7 +2013,9 @@ export function createControlPlane({
             if (!sess) throw new StateStoreError('not-found', `Session not found: ${sid}`);
             assertMachineAuthorized(sess.machineId, actor, admin);
             assertOwnedOrAdmin(sess, actor, admin, `session "${sid}"`);
+            const requireHostAck = actor === routinesActor || (sess.provider === 'ahp' && Boolean(sess.metadata?.hostId));
             const notifyHostClose = async () => {
+              if (sess.status === 'draining' && sess.metadata?.hostCloseAcknowledged === true) return true;
               const hostId = sess.metadata?.hostId;
               const host = hostId && store.getHost(hostId);
               const ack = host && await requestProviderJsonRpc({
@@ -2095,18 +2099,27 @@ export function createControlPlane({
               });
             }
 
-            // Re-read open claims AFTER Venue drain so any claim that became dirty mid-drain blocks closure!
-            const openClaimsAfterDrain = checkBlockingClaims();
+            checkBlockingClaims();
+            const hostCloseAcknowledged = await notifyHostClose();
+            // A late claim update must not permit release or make Host reconciliation restart a stopped worker.
+            let claimsAfterClose;
+            try {
+              claimsAfterClose = checkBlockingClaims();
+            } catch (err) {
+              if (hostCloseAcknowledged) {
+                const latest = store.getSession(sid) || sess;
+                store.updateSessionStatus(sid, { status: 'draining', metadata: { ...latest.metadata, hostCloseAcknowledged: true } });
+              }
+              throw err;
+            }
             const releaseClean = params.releaseCleanClaims !== false;
             const releasedClaims = [];
-            for (const c of openClaimsAfterDrain) {
+            for (const c of claimsAfterClose) {
               if (force || releaseClean) {
                 const rel = store.releaseClaim(c.claimId, { force, reason });
                 releasedClaims.push(rel);
               }
             }
-
-            const hostCloseAcknowledged = await notifyHostClose();
 
             const latestSess = store.getSession(sid) || sess;
             const closedSess = store.updateSessionStatus(sid, {
@@ -3368,12 +3381,14 @@ export function createControlPlane({
           break;
         }
         case 'inbox.upsert': {
-          if (!admin) throw new StateStoreError('forbidden', 'inbox.upsert requires operator/admin authority');
+          if (!admin || (actor.allowedMachines?.length && !actor.allowedMachines.includes('*'))) {
+            throw new StateStoreError('forbidden', 'inbox.upsert requires fleet-wide operator/admin authority');
+          }
           result = routineStore(store).upsertInboxItem(params);
           break;
         }
         case 'inbox.query': {
-          const rs = typeof getRoutinesStore === 'function' ? getRoutinesStore() : null;
+          const rs = getRoutinesStore?.();
           if (!rs) throw new StateStoreError('not-found', 'Routines/Inbox store is not configured on this Gateway Hub');
           result = rs.queryInbox(params);
           break;

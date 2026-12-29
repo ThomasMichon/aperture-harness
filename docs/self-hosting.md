@@ -459,10 +459,11 @@ A fresh Gateway Hub starts with `Machines` online but `AHP Hosts: 0`, `Repo Sour
 ### 8.3 Run Automated Routines
 
 - Register a routine with `routines.register`. For a schedule, set `triggerKind` to `schedule` and supply a five-field numeric UTC `scheduleCron`, such as `0 9 * * 1-5`. The active Hub checks the current UTC minute; it does not replay past schedule slots. For an external trigger, call `routines.startOccurrence` with a stable event ID as `scheduleSlotKey`.
+- A routine admits one occurrence at a time by default. Set `maxConcurrentOccurrences` from 1 to 20 to change the limit. The Hub skips starts at capacity instead of queuing them. A completed occurrence still counts until its Host session closes.
 - An occurrence runs only after its AHP Host acknowledges both session creation and the initial assignment. Set `instructions` when you register the routine. The Hub sends those instructions with the declared exit criteria. If an acknowledgment is lost, it retries on the original Host with the same session and assignment keys.
 - Define `exitCriteria` with a unique `id` (or `kind`) for each check. A trusted producer calls `routines.evaluateOccurrence` with `occurrenceId`, `executionRevision`, `artifactRevision`, and evidence such as `{"evidenceId":"check-run-42","checks":{"required-checks":"passed"}}`. Check states are `passed`, `failed`, `pending`, and `unavailable`. Reuse the same `evidenceId` when redelivering an observation. Send a new ID for a new upstream observation, even if its check states have not changed. If the Hub returns `backoff`, wait until the occurrence's `nextBackoffAt` before resending.
 - Review progress in **Slow-Chat Inbox → Automated / Routines**. Actionable exceptions and Steering Cards appear in **Operator Inbox**. Submit a Steering Card response to save it and proceed to the next pending card.
-- Once a routine passes, the Hub closes its session without forcing unsettled resources to release. If closure cannot be confirmed, the Hub retries it on later ticks.
+- Once a routine passes, the Hub confirms session closure before releasing ownership claims. If claims still need settlement, the Operator Inbox keeps an exception separate from the verified deliverable. Settle or transfer those claims. The Hub retries closure without rerunning the work.
 
 ### 8.4 Back Up and Restore Routine State
 
