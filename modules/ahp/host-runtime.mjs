@@ -1284,6 +1284,7 @@ export async function startProductionAhpHost({
           ]);
         }
         const pausedSessionIds = [];
+        const failedSessionIds = [];
         for (const sid of [...sessionCache.keys()]) {
           await withSessionOpLock(sid, async () => {
             const rec = sessionCache.get(sid);
@@ -1294,12 +1295,23 @@ export async function startProductionAhpHost({
               sessionCache.delete(sid);
               pausedSessionIds.push(sid);
             } catch (err) {
+              failedSessionIds.push(sid);
               log({ event: 'host-drain-session-disconnect-error', hostId, sessionId: sid, error: err?.message || String(err) });
             }
           });
         }
-        log({ event: 'host-drained-for-upgrade', hostId, pausedSessionIds, timedOut });
-        return { ok: true, hostId, draining: true, drained: !timedOut, timedOut, pausedSessionIds };
+        const fullyDrained = !timedOut && failedSessionIds.length === 0 && sessionCache.size === 0;
+        log({ event: 'host-drained-for-upgrade', hostId, pausedSessionIds, failedSessionIds, timedOut, drained: fullyDrained });
+        return {
+          ok: failedSessionIds.length === 0,
+          ...(failedSessionIds.length > 0 ? { code: 'drain-failed', message: `Failed disconnecting ${failedSessionIds.length} session(s) during host.drain` } : {}),
+          hostId,
+          draining: true,
+          drained: fullyDrained,
+          timedOut,
+          pausedSessionIds,
+          ...(failedSessionIds.length > 0 ? { failedSessionIds } : {}),
+        };
       }
       if (req.op === 'host.undrain') {
         hostDraining = false;

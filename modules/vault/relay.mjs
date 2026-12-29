@@ -306,11 +306,12 @@ export function createVaultRelay({
       const issuedAt = nowFn();
       const maxTtlMs = (evalRes.binding.maxTtlSec || DEFAULT_MAX_TTL_SEC) * 1000;
       let providerExpMs = null;
-      if (issued.expiresAt) {
+      if (issued.expiresAt !== undefined && issued.expiresAt !== null) {
         const parsedExp = Date.parse(issued.expiresAt);
         if (Number.isFinite(parsedExp)) providerExpMs = parsedExp;
-      } else if (Number.isSafeInteger(issued.ttlSec) && issued.ttlSec > 0) {
-        providerExpMs = issuedAt + issued.ttlSec * 1000;
+      } else if (issued.ttlSec !== undefined && issued.ttlSec !== null) {
+        const ttlNum = Number(issued.ttlSec);
+        if (Number.isFinite(ttlNum)) providerExpMs = issuedAt + ttlNum * 1000;
       } else if (allowReusable) {
         providerExpMs = issuedAt + maxTtlMs;
       }
