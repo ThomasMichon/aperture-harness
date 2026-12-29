@@ -186,6 +186,25 @@ podman run -d --name aperture-gateway \
 
 If you host Gateway inside an appliance platform (such as a Home Assistant Add-on or Kubernetes pod), bind `/data` to the platform's backed-up storage and wire its health watchdog to `http://127.0.0.1:8765/healthz`.
 
+### Back up and restore Gateway state
+
+`aperture gateway state backup` returns a JSON `backupPath` and, when Forum is configured, a `forumBackupPath` ending in `.forum.sqlite`. Run it on the active Gateway writer, not a standby. Keep both files together with their original names. The SQLite snapshot includes committed Forum updates, including answers and pending resume requests. You do not need the live database's WAL files.
+
+Restore offline to unused state paths. The destination must not contain SQLite sidecar files (`-wal`, `-shm`, or `-journal`).
+
+```bash
+aperture gateway state restore <backup.json> --state-file <new-state.json>
+```
+
+If using a non-default Forum database path, pass `--forum-store-path <new-forum.sqlite>` to restore and to offline backups. Set the same path in `forumStorePath` in the Hub config or pass `--forum-store <new-forum.sqlite>` to `gateway serve`. Configure the Hub to use the restored state paths before starting it. This command restores Gateway state and Forum records; it does not copy the separate Tier 2 object store.
+
+Use a real directory and file for the Forum database. Gateway rejects symbolic links at the database and its SQLite sidecar paths.
+Forum snapshots are staged in an owner-only directory before publication. On Windows this requires a filesystem with access-control lists and Windows PowerShell.
+
+During Gateway handover, the standby defers opening Forum SQLite until it owns the writer lease. If the Forum database is unavailable after startup, Forum-bound workers stay fenced, but ordinary sessions remain available for repair.
+
+An empty database does not restore a Forum worker's authority. If Gateway state marks a Session as Forum-bound but the binding is missing, restore the matching Forum snapshot or use a fresh Session. Admitting the old Session to a new Thread does not repair the binding.
+
 ---
 
 ## 4. BYO Authelia OIDC Provider (`auth.example.com`)
@@ -476,6 +495,8 @@ The Host marks the session log terminal after it closes the runtime session. If 
 The Gateway automatically checks whether detached sessions can be retired. An active session can retire when the Host confirms it is idle and has no queued turns. An open standalone worktree claim blocks retirement until the allocator verifies and disposes of the worktree, or the claim is explicitly settled or transferred. Suspended sessions stay resumable unless their explicit suspension deadline expires.
 
 If the Gateway restarts during idle retirement, its next sweep retries the recorded close request. The Host can return its saved acknowledgment without reopening the session.
+
+If `sessions.close` cannot confirm whether the Host closed the session, the Gateway leaves it `draining` and blocks new work. Retry `sessions.close` to confirm the outcome.
 
 To save a Thread handback, pass the current worker's `sessionId` and the Thread's current `revision` as `expectedRevision` to `threads.handback` or `threads.upsert`. If you also pass `expectedExecutionRevision`, it must match the current execution generation. Save the handback before moving the execution lease to another worker.
 

@@ -1321,7 +1321,7 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
         assert.equal(late.code, 'conflict');
         const stale = dispatchStateRpc(store, { op: 'sessions.updateStatus', params: { sessionId: 'worker', status: 'active' } }, actor);
         assert.equal(stale.code, 'conflict');
-        return { ok: hostAcknowledges };
+        return hostAcknowledges ? { ok: true, closed: true, sessionId: req.sessionId } : { ok: false, explicitRejection: true };
       }) });
     try {
       store.upsertHost({ hostId: 'host', machineId: 'machine' });
@@ -1338,6 +1338,63 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
       assert.equal((await close()).result.closed, true);
       assert.equal(store.getThread('thread').activeSessionId, null);
       assert.equal(store.getThread('late'), null);
+    } finally {
+      store.close();
+    }
+  });
+
+  test('an uncertain Host close stays fenced until a retry confirms closure', async () => {
+    const store = createGatewayStateStore();
+    const actor = { principal: 'operator', machineId: 'machine' };
+    let attempts = 0;
+    let hostClosed = false;
+    const reply = mockProvider(req => attempts === 2 ? { ok: false, explicitRejection: true }
+      : { ok: true, sessionId: req.sessionId, closed: hostClosed });
+    const plane = createControlPlane({ stateStore: store, openHubStream: async () => {
+      if (++attempts !== 1) return reply();
+      let disconnect;
+      return { ok: true, stream: {
+        onData() {}, onClose(fn) { disconnect = fn; }, end() {},
+        write(body) {
+          assert.equal(JSON.parse(body.toString()).op, 'session.close');
+          hostClosed = true;
+          disconnect();
+        },
+      } };
+    } });
+    try {
+      store.upsertHost({ hostId: 'host', machineId: 'machine' });
+      store.upsertSession({ sessionId: 'worker', provider: 'ahp', machineId: 'machine', metadata: { hostId: 'host' } });
+      store.upsertThread({ threadId: 'thread', activeSessionId: 'worker' });
+      const close = () => plane.dispatch({ op: 'sessions.close', params: { sessionId: 'worker' } }, actor);
+      for (let retry = 0; retry < 2; retry += 1) {
+        assert.equal((await close()).code, 'host-close-failed');
+        assert.equal(store.getSession('worker').status, 'draining');
+        assert.equal(store.getThread('thread').activeSessionId, 'worker');
+      }
+      const result = await close();
+      assert.equal(result.ok, true, result.message);
+      assert.equal(result.result.hostClosed, true);
+      assert.equal(store.getSession('worker').status, 'closed');
+      assert.equal(store.getThread('thread').activeSessionId, null);
+    } finally {
+      store.close();
+    }
+  });
+
+  test('state RPC preserves an omitted AHP provider and rejects conversion or direct close', () => {
+    const store = createGatewayStateStore();
+    const actor = { principal: 'operator', machineId: 'machine', roles: ['admin'] };
+    const call = (op, params) => dispatchStateRpc(store, { op, params: { sessionId: 'worker', ...params } }, actor);
+    try {
+      store.upsertSession({ sessionId: 'worker', provider: 'ahp', machineId: 'machine', owner: actor.principal });
+      const updated = call('sessions.upsert', { title: 'Renamed worker' });
+      assert.equal(updated.ok, true, updated.message);
+      assert.equal(updated.result.provider, 'ahp');
+      store.upsertThread({ threadId: 'thread', activeSessionId: 'worker' });
+      assert.equal(call('sessions.upsert', { provider: 'bridge' }).code, 'conflict');
+      assert.equal(call('sessions.updateStatus', { status: 'closed' }).code, 'conflict');
+      assert.equal(store.getThread('thread').activeSessionId, 'worker');
     } finally {
       store.close();
     }
@@ -1657,7 +1714,7 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
           assert.equal(req.idleOnly, true);
           assert.equal(store.getSession(req.sessionId).status, 'draining');
           assert.equal((await dispatcher.dispatch({ op: 'sessions.send', params: { sessionId: req.sessionId, text: 'new turn' } }, admin)).code, 'conflict');
-          assert.equal((await dispatcher.dispatch({ op: 'venues.attach', params: { sessionId: req.sessionId, venueId: 'venue-idle' } }, admin)).code, 'conflict');
+          assert.throws(() => store.attachVenue({ sessionId: req.sessionId, venueId: 'venue-idle' }), { code: 'conflict' });
           hostCloses.push(req.sessionId);
           return busy ? { code: 'session-not-idle', ahpIdle: false, queuedTurns: 1 }
             : { ok: acceptClose, ahpIdle: true, queuedTurns: 0, closed: true, retirementId: req.retirementId,
@@ -1718,7 +1775,8 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
         sessionId: 'sess-idle', quietBoundary: { ahpIdle: true },
       } }, admin);
       assert.equal(failed.code, 'host-close-failed');
-      assert.equal(store.getSession('sess-idle').status, 'idle');
+      assert.equal(store.getSession('sess-idle').status, 'draining');
+      assert.ok(store.getSession('sess-idle').metadata.idleRetirement.id);
       acceptClose = true;
       busy = true;
       const busyRetirement = await callOp(dispatcher, 'sessions.retireIdle', {

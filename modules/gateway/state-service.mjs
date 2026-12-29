@@ -156,6 +156,9 @@ function resolvePrincipalField(requestedPrincipal, actor, admin) {
 }
 
 function assertAhpSessionWritable(session, params) {
+  if (session?.provider === 'ahp' && params.provider !== undefined && params.provider !== 'ahp') {
+    throw new StateStoreError('conflict', `Cannot change the provider of an AHP session "${params.sessionId}"`);
+  }
   const isAhp = session?.provider === 'ahp' || params.provider === 'ahp';
   const terminalTransition = ['draining', 'closed'].includes(params.status) || ['draining', 'closed'].includes(session?.status);
   if (isAhp && terminalTransition) {
@@ -163,7 +166,7 @@ function assertAhpSessionWritable(session, params) {
   }
 }
 
-export function dispatchStateRpc(stateStore, request, actor, policy = {}) {
+export function dispatchStateRpc(stateStore, request, actor, policy = {}, backupOptions = {}) {
   try {
     if (!isPlainObject(request)) {
       throw new StateStoreError('invalid-input', 'Request must be a JSON object');
@@ -182,7 +185,7 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}) {
         result = stateStore.summary();
         break;
       case 'backup.create':
-        result = stateStore.createBackup(params.reason || 'rpc');
+        result = stateStore.createBackup(params.reason || 'rpc', backupOptions);
         break;
 
       case 'machines.list':
@@ -220,6 +223,9 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}) {
           throw new StateStoreError('forbidden', `Refusing overwrite of session "${params.sessionId}" owned by another machine/principal`);
         }
         assertAhpSessionWritable(existing, params);
+        if (!admin && params.metadata?.hostId !== undefined && params.metadata.hostId !== existing?.metadata?.hostId) {
+          throw new StateStoreError('forbidden', 'Session Host binding is controlled by Gateway');
+        }
         result = stateStore.upsertSession({
           ...params,
           machineId,
@@ -236,6 +242,9 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}) {
           );
         }
         assertAhpSessionWritable(existing, params);
+        if (!admin && params.metadata?.hostId !== undefined && params.metadata.hostId !== existing?.metadata?.hostId) {
+          throw new StateStoreError('forbidden', 'Session Host binding is controlled by Gateway');
+        }
         if (params.machineId !== undefined) {
           throw new StateStoreError(
             'forbidden',
@@ -482,7 +491,7 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}) {
 /**
  * Attaches an NDJSON RPC stream session to an in-Hub virtual `gateway-state` stream.
  */
-export function createGatewayStateStreamSession({ stateStore, actor, policy = {}, sendData, closeStream }) {
+export function createGatewayStateStreamSession({ stateStore, actor, policy = {}, backupOptions = {}, sendData, closeStream }) {
   let closed = false;
   const parser = createNdjsonLineParser({
     maxLineBytes: MAX_STATE_MESSAGE_BYTES,
@@ -503,7 +512,7 @@ export function createGatewayStateStreamSession({ stateStore, actor, policy = {}
         sendData(Buffer.from(`${JSON.stringify({ id: null, ok: false, code: 'bad-json', message: err.message })}\n`, 'utf8'));
         return;
       }
-      const reply = dispatchStateRpc(stateStore, req, actor, policy);
+      const reply = dispatchStateRpc(stateStore, req, actor, policy, backupOptions);
       const payload = { id: req?.id ?? null, ...reply };
       const encoded = Buffer.from(`${JSON.stringify(payload)}\n`, 'utf8');
       if (encoded.length > MAX_STATE_REPLY_BYTES) {
