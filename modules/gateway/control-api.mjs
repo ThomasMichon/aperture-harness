@@ -4074,6 +4074,10 @@ export function createControlPlane({
             result = { reclaimable: false, reason: 'session-not-closed', unrecoverableGap: false };
             break;
           }
+          if (Array.isArray(sess.pendingHostCloseIds) && sess.pendingHostCloseIds.length > 0) {
+            result = { reclaimable: false, reason: 'pending-host-close', unrecoverableGap: false };
+            break;
+          }
           result = evaluateHostStateReclamation({
             terminalBoundary: sess.metadata?.terminalBoundary?.sourceId === sid ? sess.metadata.terminalBoundary : null,
             accounting: params.accounting || {},

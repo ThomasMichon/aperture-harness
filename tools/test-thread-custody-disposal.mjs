@@ -977,16 +977,23 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
       assert.equal(forced.hostClosed, false);
       assert.deepEqual(forced.session.pendingHostCloseIds, ['source']);
       assert.equal(forced.session.metadata.pendingMigrationTargetHostId, null);
+      const reclaim = (endOffset, extra = {}) => callOp(makePlane(), 'sessions.checkStateReclamation', {
+        sessionId: sid, accounting: { gatewayReceipt: { ...boundary(sid, endOffset), startOffset: 0, endOffset } },
+        ...extra,
+      }, actor);
+      assert.deepEqual(await reclaim(90, { retentionExpiresAtMs: 1 }), {
+        reclaimable: false, reason: 'pending-host-close', unrecoverableGap: false,
+      });
       sourceAvailable = true;
       const final = await callOp(makePlane(), 'sessions.close', { sessionId: sid }, actor);
       assert.equal(final.hostClosed, true);
       assert.deepEqual(calls, ['target-machine', 'source-machine']);
       assert.equal(final.session.metadata.terminalBoundary?.terminalPosition, requireFallback ? undefined : 90);
       assert.deepEqual(final.session.metadata.terminalBoundary, forced.session.metadata.terminalBoundary);
-      const verdict = await callOp(makePlane(), 'sessions.checkStateReclamation', {
-        sessionId: sid, accounting: { gatewayReceipt: { ...boundary(sid, 10), startOffset: 0, endOffset: 10 } },
-      }, actor);
-      assert.equal(verdict.reclaimable, false);
+      assert.equal((await reclaim(10)).reclaimable, false);
+      const full = await reclaim(90);
+      assert.equal(full.reason, requireFallback ? 'missing-terminal-boundary' : 'gateway-receipt-covered');
+      assert.equal(full.reclaimable, !requireFallback);
     }
   });
 
@@ -1014,7 +1021,7 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
         }, actor);
         const forced = await close({ force: true, reason: 'Host unavailable', terminalBoundary: boundary(sessionId) });
         assert.equal(forced.hostClosed, false);
-        assert.equal((await check()).reason, 'missing-terminal-boundary');
+        assert.equal((await check()).reason, 'pending-host-close');
         available = true;
         const reconciled = await close({ terminalBoundary: boundary('another-session') });
         assert.equal(reconciled.hostClosed, true);

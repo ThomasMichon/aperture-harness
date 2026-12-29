@@ -530,7 +530,11 @@ export async function startVenueRuntime({
       };
     }
     const myGen = bumpSessionGen(sessionId);
-    attachingLeases.get(sessionId)?.controller.abort();
+    const priorAttach = attachingLeases.get(sessionId);
+    if (priorAttach) {
+      trackLeaseTeardown(sessionId, priorAttach.leaseId, priorAttach.finished).catch(() => {});
+      priorAttach.controller.abort();
+    }
     const controller = new AbortController();
     const { promise: finished, resolve: finish } = Promise.withResolvers();
     attachingLeases.set(sessionId, { leaseId, generation: myGen, controller, finished });

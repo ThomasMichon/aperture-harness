@@ -662,7 +662,7 @@ describe('Thread custody, worktree disposal & retirement integration', () => {
     }
   });
 
-  async function startFixtureVenue(root, { beforeClose = async () => {}, execute = async () => {}, ...options } = {}) {
+  async function startFixtureVenue(root, { beforeSubscribe = async () => {}, beforeClose = async () => {}, execute = async () => {}, ...options } = {}) {
     const published = [];
     const clients = [];
     class FakeAhpClient {
@@ -684,6 +684,7 @@ describe('Thread custody, worktree disposal & retirement integration', () => {
         } else this.events.push(value);
       }
       async subscribe() {
+        await beforeSubscribe(this, clients);
         return { subscription: {
           [Symbol.asyncIterator]() { return this; },
           next: () => {
@@ -759,6 +760,45 @@ describe('Thread custody, worktree disposal & retirement integration', () => {
     } finally {
       release.resolve();
       await Promise.allSettled(pending);
+      await venue.dispose();
+    }
+  });
+
+  test('[os-boundary] detach waits for a superseded attach to close its subscription', { timeout: 4_000 }, async () => {
+    const subscribing = Promise.withResolvers();
+    const subscribed = Promise.withResolvers();
+    const cleaningUp = Promise.withResolvers();
+    const cleanedUp = Promise.withResolvers();
+    const { venue, published } = await startFixtureVenue(makeTmp('p84-superseded-attach-'), {
+      beforeSubscribe: async (client, all) => {
+        if (client !== all[0]) return;
+        subscribing.resolve();
+        await subscribed.promise;
+      },
+      beforeClose: async (client, all) => {
+        if (client !== all[0]) return;
+        cleaningUp.resolve();
+        await cleanedUp.promise;
+      },
+    });
+    const request = { sessionId: 'worker', leaseId: 'lease-old' };
+    const first = assert.rejects(venue.attach(request), { code: 'venue-attach-revoked' });
+    let detach;
+    try {
+      await subscribing.promise;
+      await venue.attach({ ...request, leaseId: 'lease-new', prefix: 'replacement' });
+      subscribed.resolve();
+      await cleaningUp.promise;
+      detach = venue.detach(request);
+      assert.equal(await Promise.race([detach.then(() => 'detached'), new Promise(resolveNext => setImmediate(resolveNext))]), undefined);
+      cleanedUp.resolve();
+      await Promise.all([first, detach]);
+      assert.deepEqual(published.map(action => action.activeClient.tools[0].name), ['replacement_view']);
+      assert.deepEqual((await venue.status()).attachedSessions, ['worker']);
+    } finally {
+      subscribed.resolve();
+      cleanedUp.resolve();
+      await Promise.allSettled([first, detach]);
       await venue.dispose();
     }
   });
