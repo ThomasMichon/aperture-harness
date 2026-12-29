@@ -256,7 +256,7 @@ describe('Phase 9.3 Stateless decision.ask Router, Sharded Moderators & Knowledg
   });
 
   test('Wiki replay preserves operator-authored sections after a generated entry', async () => {
-    for (const nextHeading of ['## Notes', '### References']) {
+    for (const nextHeading of ['# Notes', '## Notes', '### References', '#### Notes', '##### References', '###### Notes']) {
       const operatorSections = `${nextHeading}\r\n\r\nKeep this exact text.\r\n\r\n## More references\r\n- Keep this too.\r\n`;
       const initial = `# Topic\r\n\r\n## Entry from \`thread-a\`\r\n\r\nOriginal brief\r\n\r\n${operatorSections}`;
       let content = initial;
@@ -270,11 +270,37 @@ describe('Phase 9.3 Stateless decision.ask Router, Sharded Moderators & Knowledg
       distiller.enqueueDistillation(job);
       await distiller.processIdleBatch();
       assert.equal(writes, 0);
-      distiller.enqueueDistillation({ ...job, summary: 'New brief\n\n## Source heading\n\nNew evidence.' });
+      distiller.enqueueDistillation({ ...job, summary: 'New brief\n\n###### Source heading\n\nNew evidence.' });
       await distiller.processIdleBatch();
-      assert.equal(content, initial.replace('Original brief', 'New brief\r\n\r\n\\## Source heading\r\n\r\nNew evidence.'));
+      assert.equal(content, initial.replace('Original brief', 'New brief\r\n\r\n\\###### Source heading\r\n\r\nNew evidence.'));
       assert.ok(content.endsWith(operatorSections));
     }
+  });
+
+  test('[os-boundary] an initially empty Wiki rejects stale distillation after a concurrent first commit', async () => {
+    const wiki = openWorkingWiki(join(makeTmp('p93-wiki-first-'), 'working-wiki'));
+    const path = 'topics/writer-recovery.md';
+    const concurrentContent = '# Initial notes\n\nKeep the operator guidance.\n';
+    let firstCommit;
+    const distiller = createKnowledgeDistiller({
+      workingWiki: {
+        ...wiki,
+        getPage(relPath) {
+          const original = wiki.getPage(relPath);
+          if (!firstCommit) {
+            assert.equal(original, null);
+            firstCommit = wiki.putPage(relPath, concurrentContent).commitOid;
+          }
+          return original;
+        },
+      },
+    });
+    distiller.enqueueDistillation({ sourceThreadId: 'thread-a', topicKey: 'writer-recovery', summary: 'Preserve writer state.' });
+
+    await assert.rejects(distiller.processIdleBatch(), /Wiki commit conflict: expected HEAD null/u);
+    assert.equal(distiller.queueLength(), 1);
+    assert.equal(wiki.headOid(), firstCommit);
+    assert.equal(wiki.getPage(path).content, concurrentContent);
   });
 
   test('a restarted distiller counts three distinct threads already recorded under a shared topic', async () => {

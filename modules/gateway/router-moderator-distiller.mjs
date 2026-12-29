@@ -40,7 +40,7 @@ export const PROPOSAL_KINDS = Object.freeze(new Set([
 const SAFE_ID_RE = /^[a-z0-9][a-z0-9._:/-]{0,127}$/iu;
 const SAFE_TOPIC_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,79}$/u;
 const WIKI_ENTRY_HEADING = '## Entry from `([A-Za-z0-9][A-Za-z0-9._:/-]{0,127})`';
-const WIKI_SECTION_HEADING = ' {0,3}#{1,3}(?=[ \\t\\r\\n]|$)';
+const WIKI_SECTION_HEADING = ' {0,3}#{1,6}(?=[ \\t\\r\\n]|$)';
 
 function topicSlug(value) {
   return String(value || '').trim().toLowerCase().replace(/[^a-z0-9_-]+/gu, '-').replace(/^-+|-+$/gu, '');
@@ -567,11 +567,11 @@ export function createKnowledgeDistiller({
 
       if (!job.wikiWritten) {
         // Capture HEAD commit OID BEFORE reading page so putPage CAS-checks against intervening edits/reverts!
-        let headBeforeRead = null;
+        let headBeforeRead;
         if (typeof workingWiki.headOid === 'function') {
-          headBeforeRead = await workingWiki.headOid();
+          headBeforeRead = (await workingWiki.headOid()) ?? null;
         } else if (typeof workingWiki.getHeadOid === 'function') {
-          headBeforeRead = await workingWiki.getHeadOid();
+          headBeforeRead = (await workingWiki.getHeadOid()) ?? null;
         }
 
         // Propagate transient wiki read errors rather than treating them as a missing page and overwriting accumulated entries!
@@ -633,10 +633,9 @@ export function createKnowledgeDistiller({
         if (content !== existingContent) {
           if (typeof assertWritableFn === 'function') assertWritableFn();
           const writePage = typeof workingWiki.putPage === 'function' ? workingWiki.putPage : workingWiki.writeEntry;
-          const expectedOid = headBeforeRead || existingCommitRev || null;
           wikiRes = await writePage(relPath, content, {
             message: `distill(${job.topicKey}): consolidate brief from ${job.sourceThreadId}`,
-            ...(expectedOid ? { expectedCommitOid: expectedOid } : {}),
+            ...(headBeforeRead !== undefined ? { expectedCommitOid: headBeforeRead } : {}),
           });
           job.contentChanged = true;
           job.lastCommitRev = wikiRes?.commitOid || wikiRes?.commitSha || null;
