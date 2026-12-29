@@ -527,14 +527,14 @@ The allocator ignores Git environment overrides. Immediately before removal, it 
 
 If `sessions.close` retained a worktree claim, an explicit `venues.detach` with `disposeIfClean: true` can still settle it after the session closes. The allocator must confirm removal before the Gateway releases the claim.
 
-When a Venue detaches, it stops accepting new tool calls and cancels reconnects for that lease. It waits for admitted tool calls and subscription cleanup before confirming detach, even on a retry. A replacement lease is independent.
+When a Venue detaches, it stops accepting new tool calls and cancels reconnects for that lease. It waits for admitted tool calls and subscription cleanup before confirming detach, even on a retry. The Venue keeps a bounded set of recent revocations and rejects lease IDs at or below its revocation cutoff. If it cannot prove a lease is newer, get a fresh lease from the Gateway.
 Local expiry also stops the projection, but a later Gateway renewal can restore the same lease. A deliberate detach cannot be undone by renewal.
 
 The external cache pool limits stored bytes and artifact count separately for each combination of trust scope, platform, and toolchain. Even an empty artifact takes one entry. If a write would exceed either limit, the pool evicts the least recently used entries in that scope only.
 
 `sessions.resume` reattaches preserved Venues and provisions replacements for cleanly removed worktrees when the saved repository and ref are available. The saved checkout ref reconstructs the worktree; the original upstream ref still controls whether it is safe to remove. If a replacement cannot be attached, the response lists its repository and ref in `reprovisionRequired`. The session keeps those descriptors for a later attempt.
 
-The Host marks the session log terminal after it closes the runtime session. If the Session Logging producer uses nondefault paths, pass `--session-state-dir`, `--session-log-spool-dir`, and `--session-log-scope` to `aperture ahp host` to make it use the same source and cursor as the producer. If the Host cannot report a boundary, a close request can supply one with the session ID as `sourceId` and the producer's exact `scopeKey`.
+The Host disconnects the runtime without deleting its logs, then marks the log terminal. If the Session Logging producer uses nondefault paths, pass `--session-state-dir`, `--session-log-spool-dir`, and `--session-log-scope` to `aperture ahp host` to make it use the same source and cursor as the producer. If the Host cannot report a boundary, a close request can supply one with the session ID as `sourceId` and the producer's exact `scopeKey`.
 
 The Gateway automatically checks whether detached sessions can be retired. It pauses these checks during Safe-Start Recovery. An active session can retire when the Host confirms it is idle and has no queued turns. An open standalone worktree claim blocks retirement until the allocator verifies and disposes of the worktree, or the claim is explicitly settled or transferred. Suspended sessions stay resumable unless their explicit suspension deadline expires.
 

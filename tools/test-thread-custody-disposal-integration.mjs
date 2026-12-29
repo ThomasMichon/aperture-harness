@@ -585,6 +585,33 @@ describe('Thread custody, worktree disposal & retirement integration', () => {
     }
   });
 
+  test('[os-boundary] newer worktree claims block cleanup before either detach RPC reaches the allocator', async t => {
+    const statePath = join(makeTmp('p84-claim-schema-'), 'gateway.json');
+    const actor = { principal: 'operator', roles: ['admin'] };
+    const original = createGatewayStateStore({ statePath });
+    original.upsertSession({ sessionId: 'worker', machineId: 'machine', owner: actor.principal });
+    original.upsertVenue({ venueId: 'venue', machineId: 'machine', prefix: 'sample', owner: actor.principal,
+      metadata: { worktreeAssetId: 'worktree' } });
+    const att = original.attachVenue({ sessionId: 'worker', venueId: 'venue', runtimeConfirmed: true });
+    const claim = original.upsertClaim({ sessionId: 'worker', resourceId: 'worktree', venueId: 'venue', dirtyState: 'clean' });
+    original.close();
+    const snapshot = JSON.parse(readFileSync(statePath, 'utf8'));
+    snapshot.claims[claim.claimId].schemaVersion = 2;
+    writeFileSync(statePath, JSON.stringify(snapshot));
+    const store = createGatewayStateStore({ statePath });
+    t.after(() => store.close());
+    let opened = 0;
+    const plane = createControlPlane({ stateStore: store, listLiveProviders: () => [{}],
+      openHubStream: async () => { opened++; return { ok: false }; } });
+    for (const [op, params] of [['sessions.stop', { sessionId: 'worker' }], ['venues.detach', { attachmentId: att.attachmentId }]]) {
+      assert.equal((await plane.dispatch({ op, params: { ...params, disposeIfClean: true } }, actor)).code, 'incompatible-schema');
+    }
+    assert.equal(opened, 0);
+    assert.throws(() => store.recordWorktreeClaimDisposal(claim.claimId, { disposed: true }), { code: 'incompatible-schema' });
+    assert.equal(store.getClaim(claim.claimId).status, 'active');
+    assert.equal(store.findAttachmentForDetach({ attachmentId: att.attachmentId }).status, 'attached');
+  });
+
   test('[os-boundary] Gateway detach drives allocator verification and settles only the disposed worktree claim', async () => {
     const root = makeTmp('p84-gateway-allocator-disposal-');
     const anchor = join(root, 'anchor');
@@ -803,6 +830,28 @@ describe('Thread custody, worktree disposal & retirement integration', () => {
     }
   });
 
+  test('[os-boundary] evicted revocations still fence old leases but admit newer Gateway epochs', { timeout: 4_000 }, async () => {
+    const { venue, published } = await startFixtureVenue(makeTmp('p84-lease-floor-'), { maxRevokedLeases: 2 });
+    const lease = (epoch, sequence) => `vlease-${epoch}-${sequence}-abcdef123456`;
+    const old = { sessionId: 'worker-old', leaseId: lease(1, 900) };
+    try {
+      for (const req of [old, { sessionId: 'worker-two', leaseId: lease(1, 901) },
+        { sessionId: 'worker-three', leaseId: lease(1, 902) }]) {
+        await venue.attach(req);
+        await venue.detach(req);
+      }
+      const expiresAt = new Date(Date.now() + 60_000).toISOString();
+      assert.equal((await venue.reconcileAttachment({ ...old, expiresAt })).reconnecting, false);
+      await assert.rejects(venue.attach({ ...old, sessionId: 'different-worker', expiresAt }), { code: 'venue-attach-revoked' });
+      await assert.rejects(venue.attach({ sessionId: 'outside-cache', leaseId: lease(1, 899), expiresAt }), { code: 'venue-attach-revoked' });
+      await venue.attach({ sessionId: 'replacement', leaseId: lease(2, 1), expiresAt });
+      assert.deepEqual((await venue.status()).attachedSessions, ['replacement']);
+      assert.equal(published.length, 4);
+    } finally {
+      await venue.dispose();
+    }
+  });
+
   test('[os-boundary] detach revokes a reconnect paused in old subscription cleanup without disturbing a replacement lease', { timeout: 4_000 }, async () => {
     const root = makeTmp('p84-venue-reconnect-detach-');
     const cleanupEntered = Promise.withResolvers();
@@ -943,6 +992,7 @@ describe('Thread custody, worktree disposal & retirement integration', () => {
     const listeners = new Map();
     const queuedTurn = Promise.withResolvers();
     const closedSession = Promise.withResolvers();
+    const disconnected = new Set();
     const worker = {
       sessionId: 'worker',
       on(event, callback) {
@@ -979,7 +1029,11 @@ describe('Thread custody, worktree disposal & retirement integration', () => {
             async start() {}
             async stop() {}
             startAhpHost() { return { url: 'ws://127.0.0.1:1', publishSession: async () => ({}) }; }
-            async createSession() { return worker; }
+            async createSession({ sessionId }) {
+              if (sessionId === 'worker') return worker;
+              return { sessionId, on() { return () => {}; }, async disconnect() { disconnected.add(sessionId); },
+                async destroy() { assert.fail('Close must not destroy the cached session'); } };
+            }
           },
         }),
       });
@@ -1000,6 +1054,23 @@ describe('Thread custody, worktree disposal & retirement integration', () => {
       await closedSession.promise;
       await hub.sweepIdleSessions();
       assert.equal(store.getSession('worker').status, 'closed');
+      for (const sessionId of ['worker-ttl', 'worker-close']) {
+        await control.call('sessions.instantiate', { sessionId, hostId: 'host' });
+        const sourceDir = join(root, 'host', 'session-state', sessionId);
+        const logPath = join(sourceDir, 'events.jsonl');
+        const content = '{"type":"session.idle"}\n';
+        mkdirSync(sourceDir, { recursive: true });
+        writeFileSync(logPath, content);
+        if (sessionId === 'worker-ttl') {
+          store.updateSessionStatus(sessionId, { status: 'suspended', metadata: { suspensionExpiresAt: '2000-01-01T00:00:00.000Z' } });
+          assert.equal((await control.call('sessions.retireIdle', { sessionId })).retired, true);
+        } else {
+          assert.equal((await control.call('sessions.close', { sessionId })).hostClosed, true);
+        }
+        assert.equal(disconnected.has(sessionId), true);
+        assert.equal(readFileSync(logPath, 'utf8'), content);
+        assert.equal(store.getSession(sessionId).metadata.terminalBoundary?.terminalPosition, Buffer.byteLength(content));
+      }
     } finally {
       control?.close();
       await host?.dispose();

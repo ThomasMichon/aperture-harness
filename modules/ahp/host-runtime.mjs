@@ -577,6 +577,12 @@ export async function lookupHostSession(connector, sessionId) {
   }
 }
 
+async function disconnectPreservingState(session) {
+  if (typeof session.disconnect === 'function') await session.disconnect();
+  else if (typeof session.abort === 'function') await session.abort();
+  else throw new Error('Session handle cannot be retired without losing state');
+}
+
 export function createHostSessionCloseGate(sessions, onClosed, { maxClosedIds = 512, lookupSession = null, onTerminalClose } = {}) {
   const closing = new Map();
   const closed = new Set();
@@ -622,7 +628,7 @@ export function createHostSessionCloseGate(sessions, onClosed, { maxClosedIds = 
       if (code) throw Object.assign(new Error(`Session "${id}" is ${code === 'session-closing' ? 'closing' : 'not active'} on this Host`), { code });
       return session;
     },
-    close(id, { terminal = true, preserveState = false, authorize, onConfirmed } = {}) {
+    close(id, { terminal = true, preserveState = terminal, authorize, onConfirmed } = {}) {
       const existing = closing.get(id);
       if (existing) {
         if (!authorize) existing.terminal ||= terminal;
@@ -635,10 +641,9 @@ export function createHostSessionCloseGate(sessions, onClosed, { maxClosedIds = 
         // Resolve the live handle after any in-flight create, resume, or publication finishes.
         const record = sessions.get(id);
         if (record) {
-          if (!preserveState && typeof record.session?.destroy === 'function') await record.session.destroy();
+          if (preserveState) await disconnectPreservingState(record.session);
+          else if (typeof record.session?.destroy === 'function') await record.session.destroy();
           else if (typeof record.session?.disconnect === 'function') await record.session.disconnect();
-          else if (preserveState && typeof record.session?.abort === 'function') await record.session.abort();
-          else if (preserveState) throw new Error('Session handle cannot be retired without losing state');
           if (sessions.get(id) === record) sessions.delete(id);
         }
         onClosed?.(record, id);
@@ -1946,23 +1951,24 @@ export async function startProductionAhpHost({
         if (req.retirementId !== undefined || req.idleOnly === true) {
           return retireIdleSession(sid, req, options);
         }
-        const preserveState = req.preserveState === true;
+        const terminal = req.terminal !== false && req.preserveState !== true;
+        const preserveState = terminal || req.preserveState === true;
         try {
           await sessionClose.close(sid, {
-            terminal: req.terminal !== false && !preserveState, preserveState,
+            terminal, preserveState,
             authorize: async () => {
               const central = await sessionLifecycle.checkLifecycle(sid, options.generation, {
                 ...options, discardUnregistered: req.discardUnregistered === true,
               });
               if (central?.ok === false) throw Object.assign(new Error(central.message), { code: central.code });
             },
-            onConfirmed: preserveState ? () => sessionLifecycle.markClosed(sid) : undefined,
+            onConfirmed: preserveState && !terminal ? () => sessionLifecycle.markClosed(sid) : undefined,
           });
         } catch (err) {
           return { ok: false, code: err.code || 'close-failed', message: err.message };
         }
         log({ event: 'host-session-closed', hostId, sessionId: sid });
-        const terminalBoundary = req.terminal !== false && !preserveState ? readTerminalBoundary(sid) : null;
+        const terminalBoundary = terminal ? readTerminalBoundary(sid) : null;
         return { ok: true, sessionId: sid, closed: true, terminalBoundary };
       }
       if (req.op === 'session.state.export') {
@@ -2056,9 +2062,7 @@ export async function startProductionAhpHost({
             });
             if (rec) {
               try {
-                if (req.idleOnly === true && typeof rec.session.disconnect === 'function') await rec.session.disconnect();
-                else if (typeof rec.session.destroy === 'function') await rec.session.destroy();
-                else await rec.session.disconnect();
+                await disconnectPreservingState(rec.session);
               } catch (err) {
                 return { ok: false, code: 'close-failed', message: `Failed to close session "${sid}": ${err?.message || String(err)}` };
               }

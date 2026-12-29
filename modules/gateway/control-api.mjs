@@ -2153,16 +2153,26 @@ export function createControlPlane({
     };
   }
 
+  function getWorktreeDisposalClaims(store, venue) {
+    const assetId = venue.metadata?.worktreeAssetId;
+    return assetId ? store.listClaims({ resourceKind: 'worktree', resourceId: assetId })
+      .filter(claim => claimVenueId(store, claim) === venue.venueId && isOpenClaim(claim)) : [];
+  }
+
+  function assertWorktreeDisposalCompatible(store, venue) {
+    for (const claim of getWorktreeDisposalClaims(store, venue)) {
+      store.assertWorktreeClaimDisposalCompatible(claim.claimId);
+    }
+  }
+
   function recordWorktreeDisposal(venue, disposal) {
     if (!disposal || (disposal.disposed !== true && !['dirty', 'ahead', 'unknown'].includes(disposal.dirtyState))) return;
     const store = stateStore;
     const current = store.getVenue(venue.venueId);
     const assetId = current.metadata?.worktreeAssetId;
     if (!assetId) return;
-    for (const claim of store.listClaims({ resourceKind: 'worktree', resourceId: assetId })) {
-      if (claimVenueId(store, claim) === venue.venueId && isOpenClaim(claim)) {
-        store.recordWorktreeClaimDisposal(claim.claimId, disposal);
-      }
+    for (const claim of getWorktreeDisposalClaims(store, current)) {
+      store.recordWorktreeClaimDisposal(claim.claimId, disposal);
     }
     if (disposal.disposed === true) {
       const asset = store.getAsset(assetId);
@@ -3636,7 +3646,10 @@ export function createControlPlane({
                     );
                   }
                   assertAgendaWriter?.();
-                  if (disposeIfClean) persistSuspendedVenueSpec(store, sid, liveAtt);
+                  if (disposeIfClean) {
+                    assertWorktreeDisposalCompatible(store, v);
+                    persistSuspendedVenueSpec(store, sid, liveAtt);
+                  }
                   const detAck = await requestProviderJsonRpc({
                     service: venueSvc,
                     role: venueRole,
@@ -5773,6 +5786,7 @@ export function createControlPlane({
             }
             let disposal = null;
             if (requiresRuntimeCleanup && v) {
+              if (canDispose) assertWorktreeDisposalCompatible(store, v);
               const venueSvc = typeof v.metadata?.service === 'string' ? v.metadata.service : 'venue';
               const venueRole = typeof v.metadata?.role === 'string' ? v.metadata.role : 'provider';
               const liveVenueProv = listLiveProviders({ service: venueSvc, role: venueRole, machineId: v.machineId })[0];

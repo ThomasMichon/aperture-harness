@@ -486,6 +486,16 @@ export function createAhpControlOps({
     }
   }
 
+  function newVenueLeaseId() {
+    const doc = getDoc();
+    const epoch = doc.authorityIncarnation ?? 1;
+    const sequence = doc.revision + 1;
+    if (!Number.isSafeInteger(epoch) || epoch < 1 || !Number.isSafeInteger(sequence) || sequence < 1) {
+      throw new StateStoreError('conflict', 'Venue lease sequence exhausted');
+    }
+    return `vlease-${epoch}-${sequence}-${randomUUID().slice(0, 12)}`;
+  }
+
   function transitionVenueState(venueId, {
     state,
     leaseOwner = null,
@@ -536,7 +546,7 @@ export function createAhpControlOps({
     } else if (leaseOwner || sessionId) {
       const ttl = parseTtlSec(ttlSec, 1800);
       nextLease = {
-        leaseId: (liveLease && existing.lease?.leaseId) || `vlease-${randomUUID().slice(0, 12)}`,
+        leaseId: (liveLease && existing.lease?.leaseId) || newVenueLeaseId(),
         owner: leaseOwner ? String(leaseOwner) : (existing.lease?.owner || existing.owner || null),
         sessionId: sessionId || (liveLease ? existing.lease?.sessionId : null) || null,
         acquiredAt: (liveLease && existing.lease?.acquiredAt) || nowIso,
@@ -743,7 +753,7 @@ export function createAhpControlOps({
 
     const attachmentId = `att-${randomUUID().slice(0, 12)}`;
     const resolvedHostId = hostId || session.metadata?.hostId || session.machineId;
-    const leaseId = (liveLease && venue.lease?.leaseId) || `vlease-${randomUUID().slice(0, 12)}`;
+    const leaseId = (liveLease && venue.lease?.leaseId) || newVenueLeaseId();
     const leaseExpiresAt = new Date(now + ttl * 1000).toISOString();
     let lifecycleSequence = 1;
     for (const prior of Object.values(attachments)) {
@@ -1418,14 +1428,20 @@ export function createAhpControlOps({
     return structuredClone(claims[claimId]);
   }
 
-  function recordWorktreeClaimDisposal(claimId, { disposed, dirtyState }) {
+  function assertWorktreeClaimDisposalCompatible(claimId) {
     assertWritable();
     assertValidId(claimId, 'claimId');
-    const claims = ensureCollection('claims');
-    const existing = claims[claimId];
+    const existing = ensureCollection('claims')[claimId];
     if (!existing || existing.resourceKind !== 'worktree') {
       throw new StateStoreError('not-found', `Worktree claim "${claimId}" not found`);
     }
+    assertCompatibleAhpSchema(existing, `Claim ${claimId}`);
+  }
+
+  function recordWorktreeClaimDisposal(claimId, { disposed, dirtyState }) {
+    assertWorktreeClaimDisposalCompatible(claimId);
+    const claims = ensureCollection('claims');
+    const existing = claims[claimId];
     if (existing.status !== 'active' && existing.status !== 'requires-settlement') return structuredClone(existing);
 
     const nowIso = currentIso();
@@ -1621,6 +1637,7 @@ export function createAhpControlOps({
     listClaims,
     releaseClaim,
     recordWorktreeClaimDisposal,
+    assertWorktreeClaimDisposalCompatible,
     transferClaim,
     upsertCommissioningOp,
     getCommissioningOp,

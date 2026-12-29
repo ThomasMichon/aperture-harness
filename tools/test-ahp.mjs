@@ -269,9 +269,12 @@ test('a restarted Host refuses direct reconnect as soon as the session is draini
 
 test('Host close rejects new sends, shares teardown, and can retry after failure', async () => {
   let teardown = Promise.withResolvers();
-  let destroyCalls = 0;
+  let disconnectCalls = 0;
   let removed = 0;
-  const record = { session: { destroy() { destroyCalls++; return teardown.promise; } } };
+  const record = { session: {
+    disconnect() { disconnectCalls++; return teardown.promise; },
+    destroy() { assert.fail('A terminal close must preserve logs'); },
+  } };
   const sessions = new Map([['worker', record]]);
   const gate = createHostSessionCloseGate(sessions, () => { removed++; });
   const first = gate.close('worker');
@@ -279,7 +282,7 @@ test('Host close rejects new sends, shares teardown, and can retry after failure
   assert.equal(first, duplicate);
   assert.throws(() => gate.forSend('worker'), { code: 'session-closing' });
   await Promise.resolve();
-  assert.equal(destroyCalls, 1);
+  assert.equal(disconnectCalls, 1);
   assert.equal(removed, 0);
   teardown.reject(new Error('teardown failed'));
   await assert.rejects(first, /teardown failed/u);
@@ -289,7 +292,7 @@ test('Host close rejects new sends, shares teardown, and can retry after failure
   assert.throws(() => gate.forSend('worker'), { code: 'session-closing' });
   teardown.resolve();
   await retried;
-  assert.equal(destroyCalls, 2);
+  assert.equal(disconnectCalls, 2);
   assert.equal(removed, 1);
   await gate.close('worker');
   assert.throws(() => gate.forSend('worker'), { code: 'session-not-active' });
@@ -299,7 +302,7 @@ test('a send preparing its loopback connection cannot dispatch after teardown st
   const teardown = Promise.withResolvers();
   const connected = Promise.withResolvers();
   const transportReady = Promise.withResolvers();
-  const record = { session: { destroy: () => teardown.promise } };
+  const record = { session: { disconnect: () => teardown.promise } };
   const gate = createHostSessionCloseGate(new Map([['worker', record]]));
   const sending = sendAhpChatTurn({
     hostUrl: 'ws://127.0.0.1:9999',
@@ -330,11 +333,11 @@ test('close waits for a pending create even before a session handle exists, then
   const gate = createHostSessionCloseGate(sessions);
   const enterCreate = Promise.withResolvers();
   const finishCreate = Promise.withResolvers();
-  const destroyed = [];
+  const disconnected = [];
   const creation = assert.rejects(gate.publish('worker', async () => {
     enterCreate.resolve();
     await finishCreate.promise;
-    sessions.set('worker', { session: { async destroy() { destroyed.push('worker'); } } });
+    sessions.set('worker', { session: { async disconnect() { disconnected.push('worker'); } } });
     gate.assertCanPublish('worker');
     assert.fail('Do not publish the newly created handle once closing has started');
   }), { code: 'session-closing' });
@@ -349,7 +352,7 @@ test('close waits for a pending create even before a session handle exists, then
     finishCreate.resolve();
     await Promise.all([creation, closing]);
   }
-  assert.deepEqual(destroyed, ['worker']);
+  assert.deepEqual(disconnected, ['worker']);
   assert.equal(sessions.has('worker'), false);
   await assert.rejects(gate.publish('worker', () => assert.fail('Do not rehydrate a closed session')), { code: 'session-closed' });
 });
@@ -361,7 +364,7 @@ test('close drains publication already in flight and blocks later rehydration of
   const finishPublish = Promise.withResolvers();
   const order = [];
   const publishing = gate.publish('resumed', async () => {
-    sessions.set('resumed', { session: { async destroy() { order.push('destroy'); } } });
+    sessions.set('resumed', { session: { async disconnect() { order.push('disconnect'); } } });
     enterPublish.resolve();
     await finishPublish.promise;
     order.push('published');
@@ -376,7 +379,7 @@ test('close drains publication already in flight and blocks later rehydration of
     finishPublish.resolve();
     await Promise.all([publishing, closing]);
   }
-  assert.deepEqual(order, ['published', 'destroy', 'closed']);
+  assert.deepEqual(order, ['published', 'disconnect', 'closed']);
   await assert.rejects(gate.publish('resumed', () => assert.fail('Do not reopen a closed session')), { code: 'session-closed' });
   await gate.close('reservation', { terminal: false });
   assert.equal(await gate.publish('reservation', () => 'retried'), 'retried');
