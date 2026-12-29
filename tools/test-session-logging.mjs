@@ -450,6 +450,16 @@ describe('Phase 6.3 incremental compressed session logging (Zstd + SQLite/FTS5)'
     assert.ok(!authKvEv.event.excerpt.includes('opaque-bearer-val'));
     assert.ok(!authKvEv.event.excerpt.includes('opaque-basic-val'));
 
+    // YAML doubled single quotes inside single-quoted credential values must never leak tail bytes!
+    const yamlDoubledEv = sanitizeSessionEvent({
+      sessionId: 's-yamlq', eventId: 'e-yamlq', ts: '2026-12-28T17:00:00.000Z', eventType: 'turn.user',
+      excerpt: "password: 'prefix''credential-tail'",
+    }, { sourceId: 'h-yamlq', allowTextExcerpts: true });
+    assert.equal(yamlDoubledEv.ok, true);
+    assert.equal(yamlDoubledEv.event.redacted, true);
+    assert.ok(!yamlDoubledEv.event.excerpt.includes('prefix'));
+    assert.ok(!yamlDoubledEv.event.excerpt.includes('credential-tail'));
+
     const credMeta = sanitizeSessionEvent({
       sessionId: 's-cred', eventId: 'e-cred', ts: '2026-12-28T17:00:00.000Z', eventType: 'model.request',
       model: ['ghp', '1234567890abcdef1234567890abcdef1234'].join('_'),

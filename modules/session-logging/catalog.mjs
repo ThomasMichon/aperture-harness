@@ -812,67 +812,8 @@ export function openSessionLogCatalog(dbPath, {
             runOldestFirstSelection();
           }
 
-          // After logical retention selection, if the physical database file ceiling would still be
-          // exceeded, evict strictly older existing history BEFORE checking the ceiling, and ALWAYS
-          // reject if freed space is still insufficient (never bypassing rejection when budgetEvicted > 0).
-          if (admittedStaged.length > 0 && safeMaxPhysicalBytes !== null && measureCatalogDiskBytes() + estimatedPhysicalDelta > safeMaxPhysicalBytes) {
-            const physicalOverage = (measureCatalogDiskBytes() + estimatedPhysicalDelta) - safeMaxPhysicalBytes;
-            let freedForPhysical = 0;
-            const newestStagedTs = admittedStaged[admittedStaged.length - 1].ev.ts;
-            while (freedForPhysical < physicalOverage) {
-              const oldestExisting = stmtOldestExisting.get(scopeKey);
-              if (!oldestExisting || oldestExisting.ts >= newestStagedTs) break;
-              const rowBytes = (
-                Buffer.byteLength(oldestExisting.source_id, 'utf8') + Buffer.byteLength(oldestExisting.event_id, 'utf8')
-                + Buffer.byteLength(oldestExisting.session_id, 'utf8') + Buffer.byteLength(oldestExisting.machine_id, 'utf8')
-                + scopeKeyLen + Buffer.byteLength(oldestExisting.ts, 'utf8')
-                + Buffer.byteLength(oldestExisting.event_type, 'utf8') + Buffer.byteLength(oldestExisting.outcome, 'utf8')
-                + (oldestExisting.model ? Buffer.byteLength(oldestExisting.model, 'utf8') : 0)
-                + (oldestExisting.pricing_basis ? Buffer.byteLength(oldestExisting.pricing_basis, 'utf8') : 0)
-                + (oldestExisting.blob_hash ? Buffer.byteLength(oldestExisting.blob_hash, 'utf8') : 0)
-                + 384
-              );
-              let freedBlobBytes = 0;
-              if (oldestExisting.blob_hash) {
-                const bInfo = stmtBlobMeta.get(oldestExisting.blob_hash, scopeKey);
-                stmtDeleteFtsById.run(oldestExisting.id);
-                decrementAndReclaimBlob(oldestExisting.blob_hash, scopeKey);
-                if (bInfo && bInfo.ref_count <= 1) {
-                  freedBlobBytes = bInfo.compressed_bytes + oldestExisting.blob_hash.length + scopeKeyLen + 128;
-                }
-              }
-              stmtDelEventById.run(oldestExisting.id);
-              runningExistingBytes = Math.max(0, runningExistingBytes - rowBytes - freedBlobBytes);
-              freedForPhysical += rowBytes + freedBlobBytes;
-              if (!maxCutoffTs || oldestExisting.ts > maxCutoffTs) maxCutoffTs = oldestExisting.ts;
-              budgetEvicted++;
-            }
-            if (freedForPhysical > 0) {
-              const nextAdmitted = [];
-              for (const item of admittedStaged) {
-                if (maxCutoffTs && item.ev.ts <= maxCutoffTs) {
-                  skippedExpired++;
-                  budgetDroppedStaged++;
-                } else {
-                  nextAdmitted.push(item);
-                }
-              }
-              admittedStaged = nextAdmitted;
-              exactIncomingBytes = computeStagedCost(admittedStaged);
-            }
-            if (admittedStaged.length > 0 && freedForPhysical < physicalOverage) {
-              db.exec('ROLLBACK');
-              return {
-                accepted: false,
-                reason: 'catalog-physical-budget-exceeded',
-                batchId,
-                currentPhysicalBytes: measureCatalogDiskBytes(),
-                maxPhysicalBytes: safeMaxPhysicalBytes,
-              };
-            }
-          }
-
-          // Record transactional omission gap & watermark AFTER BOTH logical and physical eviction loops!
+          // Record transactional omission gap & watermark for logical budget eviction (physical admission
+          // runs in the consolidated joint oldest-first pass below so newer retained history is never lost).
           if (budgetEvicted > 0 || budgetDroppedStaged > 0) {
             if (budgetEvicted > 0) stmtDelOrphanSessions.run(scopeKey);
             stmtInsertGap.run(
@@ -974,7 +915,7 @@ export function openSessionLogCatalog(dbPath, {
               budgetDroppedStaged++;
               physicalDroppedStaged++;
               if (!physicalMaxCutoffTs || dropped.ev.ts > physicalMaxCutoffTs) physicalMaxCutoffTs = dropped.ev.ts;
-              exactIncomingBytes = Math.max(0, exactIncomingBytes - (dropped.accountedBytes || 0));
+              exactIncomingBytes = computeStagedCost(admittedStaged);
               admittedPhysicalDelta = admittedStaged.length === 0 ? 4096 : Math.max(exactIncomingBytes * 2, 16_384);
             } else {
               if (oldestExisting.blob_hash) {
@@ -997,13 +938,13 @@ export function openSessionLogCatalog(dbPath, {
                 skippedExpired++;
                 budgetDroppedStaged++;
                 physicalDroppedStaged++;
-                exactIncomingBytes = Math.max(0, exactIncomingBytes - (item.accountedBytes || 0));
               } else {
                 filtered.push(item);
               }
             }
             admittedStaged.length = 0;
             admittedStaged.push(...filtered);
+            exactIncomingBytes = computeStagedCost(admittedStaged);
             admittedPhysicalDelta = admittedStaged.length === 0 ? 4096 : Math.max(exactIncomingBytes * 2, 16_384);
             stmtUpsertBudgetWatermark.run(scopeKey, physicalMaxCutoffTs, nowIso);
           }
