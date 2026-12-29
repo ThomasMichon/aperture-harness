@@ -377,7 +377,16 @@ export function openWriteBroker(dbPath = ':memory:', {
 
   function revokeGrant(grantId) {
     assertSafeId(grantId, 'grantId');
-    db.prepare('UPDATE grants SET revoked = 1 WHERE grant_id = ?').run(grantId);
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const persisted = readPersistedIncarnation();
+      assertHandleCurrent(persisted, handleIncarnation);
+      db.prepare('UPDATE grants SET revoked = 1 WHERE grant_id = ?').run(grantId);
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
     return { revoked: true, grantId };
   }
 
@@ -394,6 +403,8 @@ export function openWriteBroker(dbPath = ':memory:', {
     const detail = String(reason || 'executor-stopped').slice(0, 256);
     db.exec('BEGIN IMMEDIATE');
     try {
+      const persisted = readPersistedIncarnation();
+      assertHandleCurrent(persisted, handleIncarnation);
       let rows;
       if (Array.isArray(stoppedExecutorIds) && stoppedExecutorIds.length > 0) {
         const cleanIds = stoppedExecutorIds.map(id => assertSafeId(id, 'stoppedExecutorId'));
@@ -597,6 +608,8 @@ export function openWriteBroker(dbPath = ':memory:', {
     const nowIso = currentIso();
     db.exec('BEGIN IMMEDIATE');
     try {
+      const persisted = readPersistedIncarnation();
+      assertHandleCurrent(persisted, handleIncarnation);
       const row = db.prepare('SELECT * FROM write_intents WHERE intent_id = ?').get(intentId);
       if (!row) throw new Error(`Unknown write intent: ${intentId}`);
       if (row.status !== 'outcome-unknown') {

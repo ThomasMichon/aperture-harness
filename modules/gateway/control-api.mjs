@@ -524,6 +524,95 @@ export const CONTROL_OPERATIONS = Object.freeze([
       },
     },
   },
+  {
+    op: 'fence.status',
+    mcpName: 'aperture_fence_status',
+    mutating: false,
+    description: 'Inspect Gateway resource-boundary authority incarnation and active/held custody entries.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        state: { type: 'string' },
+        machineId: { type: 'string' },
+      },
+    },
+  },
+  {
+    op: 'fence.sync',
+    mcpName: 'aperture_fence_sync',
+    mutating: true,
+    description: 'Synchronize host-side resource custody entries and verified stop releases with Gateway Hub authority fencing.',
+    inputSchema: {
+      type: 'object',
+      required: ['machineId'],
+      properties: {
+        machineId: { type: 'string' },
+        custodyEntries: { type: 'array', items: { type: 'object' } },
+        releasedKeys: { type: 'array', items: { type: 'object' } },
+      },
+    },
+  },
+  {
+    op: 'broker.grant',
+    mcpName: 'aperture_broker_grant',
+    mutating: true,
+    description: 'Issue a scoped external/forge write grant under the current Gateway authority incarnation (admin only).',
+    inputSchema: {
+      type: 'object',
+      required: ['actor', 'repo'],
+      properties: {
+        actor: { type: 'string' },
+        provider: { type: 'string' },
+        repo: { type: 'string' },
+        allowedOperations: { type: 'array', items: { type: 'string' } },
+        ttlSec: { type: 'integer' },
+      },
+    },
+  },
+  {
+    op: 'broker.write',
+    mcpName: 'aperture_broker_write',
+    mutating: true,
+    description: 'Execute a brokered external/forge write through Gateway-owned provider execution with durable write intent and revision precondition checks.',
+    inputSchema: {
+      type: 'object',
+      required: ['grantId', 'idempotencyKey', 'target', 'operation'],
+      properties: {
+        grantId: { type: 'string' },
+        idempotencyKey: { type: 'string' },
+        target: { type: 'object' },
+        operation: { type: 'string' },
+        payload: { type: 'object' },
+      },
+    },
+  },
+  {
+    op: 'broker.reconcile',
+    mcpName: 'aperture_broker_reconcile',
+    mutating: true,
+    description: 'Reconcile an outcome-unknown external write intent after inspecting provider state (admin only).',
+    inputSchema: {
+      type: 'object',
+      required: ['intentId', 'resolvedStatus'],
+      properties: {
+        intentId: { type: 'string' },
+        resolvedStatus: { type: 'string', enum: ['committed', 'not-applied'] },
+        evidence: { type: 'object' },
+      },
+    },
+  },
+  {
+    op: 'broker.intents',
+    mcpName: 'aperture_broker_intents',
+    mutating: false,
+    description: 'List durable external/forge write broker intents.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        status: { type: 'string' },
+      },
+    },
+  },
 ]);
 
 const OP_MAP = new Map(CONTROL_OPERATIONS.map(entry => [entry.op, entry]));
@@ -543,6 +632,9 @@ export function createControlPlane({
   openHubStream = null,
   statePolicy = {},
   onEvent = null,
+  getResourceFence = null,
+  getWriteBroker = null,
+  executeBrokerWrite = null,
 }) {
   const sseListeners = new Set();
   const inFlightInstantiations = new Map(); // `${principal}\0${idempotencyKey}` -> Promise<result>
@@ -2835,6 +2927,99 @@ export function createControlPlane({
             checks,
           };
           emitChange('connection.validated', { ok: allOk, hops: checks.length });
+          break;
+        }
+        case 'fence.status': {
+          const fence = typeof getResourceFence === 'function' ? getResourceFence() : null;
+          if (!fence) throw new StateStoreError('not-found', 'Gateway resource fence is not configured on this Hub');
+          const mId = typeof params.machineId === 'string' && params.machineId.trim() ? params.machineId.trim() : null;
+          if (mId) assertMachineAuthorized(mId, actor, admin);
+          let entries = fence.listCustody({ state: params.state || null, machineId: mId });
+          if (!admin && Array.isArray(actor.allowedMachines) && !actor.allowedMachines.includes('*')) {
+            const allowed = new Set(actor.allowedMachines.map(m => String(m).toLowerCase()));
+            entries = entries.filter(e => allowed.has(e.machineId));
+          }
+          result = {
+            authorityIncarnation: fence.authorityIncarnation,
+            custody: entries,
+          };
+          break;
+        }
+        case 'fence.sync': {
+          const fence = typeof getResourceFence === 'function' ? getResourceFence() : null;
+          if (!fence) throw new StateStoreError('not-found', 'Gateway resource fence is not configured on this Hub');
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway Hub is in standby; refusing fence sync');
+          }
+          const mId = typeof params.machineId === 'string' ? params.machineId.trim() : '';
+          if (!mId) throw new StateStoreError('invalid-input', 'fence.sync requires machineId');
+          assertMachineAuthorized(mId, actor, admin);
+          result = fence.reconcileHostCustody({
+            machineId: mId,
+            custodyEntries: Array.isArray(params.custodyEntries) ? params.custodyEntries : [],
+            releasedKeys: Array.isArray(params.releasedKeys) ? params.releasedKeys : [],
+          });
+          emitChange('fence.synced', { machineId: mId, authorityIncarnation: result.authorityIncarnation });
+          break;
+        }
+        case 'broker.grant': {
+          const broker = typeof getWriteBroker === 'function' ? getWriteBroker() : null;
+          if (!broker) throw new StateStoreError('not-found', 'Gateway write broker is not configured on this Hub');
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway Hub is in standby; refusing broker grant');
+          }
+          if (!admin) throw new StateStoreError('forbidden', 'Issuing external write broker grants requires admin role');
+          result = broker.issueGrant({
+            actor: params.actor,
+            provider: params.provider || 'github',
+            repo: params.repo,
+            allowedOperations: params.allowedOperations,
+            ttlSec: params.ttlSec,
+          });
+          emitChange('broker.grant.issued', { grantId: result.grantId, actor: result.actor, repo: result.repo });
+          break;
+        }
+        case 'broker.write': {
+          const broker = typeof getWriteBroker === 'function' ? getWriteBroker() : null;
+          if (!broker) throw new StateStoreError('not-found', 'Gateway write broker is not configured on this Hub');
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway Hub is in standby; refusing broker write');
+          }
+          if (typeof executeBrokerWrite !== 'function') {
+            throw new StateStoreError('unavailable', 'Gateway Hub has no configured provider write executor');
+          }
+          result = await broker.submitExternalWrite({
+            grantId: params.grantId,
+            actor: actor.principal,
+            idempotencyKey: params.idempotencyKey,
+            target: params.target,
+            operation: params.operation,
+            payload: params.payload || {},
+            executeFn: writeReq => executeBrokerWrite(writeReq, actor),
+          });
+          emitChange('broker.write.processed', { intentId: result.intent?.intentId, status: result.intent?.status });
+          break;
+        }
+        case 'broker.reconcile': {
+          const broker = typeof getWriteBroker === 'function' ? getWriteBroker() : null;
+          if (!broker) throw new StateStoreError('not-found', 'Gateway write broker is not configured on this Hub');
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway Hub is in standby; refusing broker reconcile');
+          }
+          if (!admin) throw new StateStoreError('forbidden', 'Reconciling unknown external write outcomes requires admin role');
+          result = broker.reconcileUnknownOutcome(params.intentId, {
+            resolvedStatus: params.resolvedStatus,
+            evidence: params.evidence || {},
+          });
+          emitChange('broker.write.reconciled', { intentId: result.intentId, status: result.status });
+          break;
+        }
+        case 'broker.intents': {
+          const broker = typeof getWriteBroker === 'function' ? getWriteBroker() : null;
+          if (!broker) throw new StateStoreError('not-found', 'Gateway write broker is not configured on this Hub');
+          let intents = broker.listIntents({ status: params.status || null });
+          if (!admin) intents = intents.filter(i => i.actor === actor.principal);
+          result = { authorityIncarnation: broker.authorityIncarnation, intents };
           break;
         }
         default:

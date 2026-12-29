@@ -2,6 +2,9 @@
 # Zero external npm packages; inspectable source on official Node runtime.
 FROM docker.io/library/node:22-alpine
 
+# Install Git so Tier 3 local-only bare Working Wiki operations work inside Gateway containers.
+RUN apk add --no-cache git
+
 WORKDIR /app
 COPY modules/state-contract.mjs /app/modules/state-contract.mjs
 COPY modules/gateway /app/modules/gateway

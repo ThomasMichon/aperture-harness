@@ -22,6 +22,9 @@ const DEFAULT_DISCONNECT_GRACE_MS = 30_000;
 const ALLOWED_STOP_METHODS = new Set([
   'process-tree-exit', 'container-stopped', 'host-reconciled', 'operator-settled',
 ]);
+const ALLOWED_STOP_VERIFIERS = new Set([
+  'os-process-boundary', 'container-runtime', 'host-reconciler', 'operator-attestation',
+]);
 
 function assertSafeId(val, label) {
   if (typeof val !== 'string' || !SAFE_ID_RE.test(val)) {
@@ -366,7 +369,7 @@ export function openResourceFence(dbPath = ':memory:', {
 
   function assertValidStopProof(existing, proof) {
     if (!proof || typeof proof !== 'object' || proof.stopped !== true) {
-      throw new Error('Custody transfer/release requires verified proofOfStop ({ stopped: true, method, containmentToken, authorityIncarnation })');
+      throw new Error('Custody transfer/release requires verified proofOfStop ({ stopped: true, method, containmentToken, authorityIncarnation, verifiedBy, verifiedAt })');
     }
     if (!ALLOWED_STOP_METHODS.has(proof.method)) {
       throw new Error(`Invalid proofOfStop method: ${String(proof.method)}`);
@@ -387,11 +390,41 @@ export function openResourceFence(dbPath = ':memory:', {
           `proofOfStop processGroupId (${String(proof.processGroupId)}) does not match held process group (${existing.process_group_id})`,
         );
       }
+
+      // Require trusted host/container verification metadata and live OS termination checks
+      // (never allow a bare `{ stopped: true }` object to release custody while a writer is alive).
       if (typeof verifyStopProof === 'function') {
         const res = verifyStopProof(formatRow(existing), proof);
         const verified = res === true || (res && typeof res === 'object' && res.verified === true);
         if (!verified) {
           throw new Error(`Host/container stop verifier rejected proofOfStop for "${existing.resource_key}"`);
+        }
+      } else {
+        if (typeof proof.verifiedBy !== 'string' || !ALLOWED_STOP_VERIFIERS.has(proof.verifiedBy)) {
+          throw new Error(
+            `proofOfStop for "${existing.resource_key}" requires trusted verifiedBy (${[...ALLOWED_STOP_VERIFIERS].join('|')}) or a configured verifyStopProof hook`,
+          );
+        }
+        if (typeof proof.verifiedAt !== 'string' || Number.isNaN(Date.parse(proof.verifiedAt))) {
+          throw new Error(`proofOfStop for "${existing.resource_key}" requires a valid ISO verifiedAt timestamp`);
+        }
+        if (proof.method === 'process-tree-exit') {
+          if (!Array.isArray(proof.pids)) {
+            throw new Error(`process-tree-exit proofOfStop for "${existing.resource_key}" must include verified pids array from OS process boundary`);
+          }
+          for (const pid of proof.pids) {
+            if (!Number.isInteger(pid) || pid <= 0) {
+              throw new Error(`Invalid PID in proofOfStop.pids: ${String(pid)}`);
+            }
+            if (!isLocalProcessStopped(pid)) {
+              throw new Error(`Host process verifier rejected proofOfStop for "${existing.resource_key}": PID ${pid} is still running`);
+            }
+          }
+        }
+        if (proof.method === 'container-stopped') {
+          if (proof.verifiedBy !== 'container-runtime' || typeof proof.containerId !== 'string' || !proof.containerId.trim()) {
+            throw new Error(`container-stopped proofOfStop for "${existing.resource_key}" requires container-runtime verification and containerId`);
+          }
         }
       }
     }
@@ -588,18 +621,29 @@ export function openResourceFence(dbPath = ':memory:', {
   /**
    * Marks all active custody held on a disconnected host into bounded `disconnect-grace`
    * WITHOUT extending authorization or allowing dual writers.
+   * Validates the reporting handle's persisted incarnation inside the transaction and restricts
+   * updates strictly to the current authority incarnation.
    */
   function reportMachineDisconnect(machineId, { graceMs = disconnectGraceMs } = {}) {
     const safeMachine = assertSafeId(machineId, 'machineId').toLowerCase();
     const now = nowMs();
     const nowIso = new Date(now).toISOString();
     const graceUntil = new Date(now + Math.max(0, Math.floor(graceMs))).toISOString();
-    const res = db.prepare(`
-      UPDATE resource_custody
-      SET state = 'disconnect-grace', disconnected_at = ?, grace_until = ?, updated_at = ?
-      WHERE machine_id = ? AND state = 'active'
-    `).run(nowIso, graceUntil, nowIso, safeMachine);
-    return { machineId: safeMachine, affectedResources: Number(res.changes), graceUntil };
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const persisted = readPersistedIncarnation();
+      assertHandleCurrent(persisted, handleIncarnation);
+      const res = db.prepare(`
+        UPDATE resource_custody
+        SET state = 'disconnect-grace', disconnected_at = ?, grace_until = ?, updated_at = ?
+        WHERE machine_id = ? AND state = 'active' AND authority_incarnation = ?
+      `).run(nowIso, graceUntil, nowIso, safeMachine, persisted);
+      db.exec('COMMIT');
+      return { machineId: safeMachine, affectedResources: Number(res.changes), graceUntil };
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
   }
 
   /**
@@ -608,28 +652,202 @@ export function openResourceFence(dbPath = ':memory:', {
    */
   function evaluatePartitions() {
     const nowIso = currentIso();
-    const rows = db.prepare(`
-      SELECT resource_key, machine_id, owner_id FROM resource_custody
-      WHERE state = 'disconnect-grace' AND grace_until IS NOT NULL AND grace_until <= ?
-    `).all(nowIso);
-    if (rows.length > 0) {
-      db.prepare(`
-        UPDATE resource_custody
-        SET state = 'awaiting-machine', updated_at = ?
-        WHERE state = 'disconnect-grace' AND grace_until IS NOT NULL AND grace_until <= ?
-      `).run(nowIso, nowIso);
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const persisted = readPersistedIncarnation();
+      assertHandleCurrent(persisted, handleIncarnation);
+      const rows = db.prepare(`
+        SELECT resource_key, machine_id, owner_id FROM resource_custody
+        WHERE state = 'disconnect-grace' AND authority_incarnation = ? AND grace_until IS NOT NULL AND grace_until <= ?
+      `).all(persisted, nowIso);
+      if (rows.length > 0) {
+        db.prepare(`
+          UPDATE resource_custody
+          SET state = 'awaiting-machine', updated_at = ?
+          WHERE state = 'disconnect-grace' AND authority_incarnation = ? AND grace_until IS NOT NULL AND grace_until <= ?
+        `).run(nowIso, persisted, nowIso);
+      }
+      db.exec('COMMIT');
+      return {
+        transitionedToAwaitingMachine: rows.map(r => ({
+          resourceKey: r.resource_key,
+          machineId: r.machine_id,
+          ownerId: r.owner_id,
+        })),
+      };
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
     }
-    return {
-      transitionedToAwaitingMachine: rows.map(r => ({
-        resourceKey: r.resource_key,
-        machineId: r.machine_id,
-        ownerId: r.owner_id,
-      })),
-    };
+  }
+
+  /**
+   * Synchronizes a host-side fence forward to a newer authoritative Gateway incarnation and/or
+   * explicitly fenced resource keys received over an authenticated Hub control message.
+   */
+  function syncFromAuthority({ authorityIncarnation, fencedResourceKeys = [] } = {}) {
+    if (!Number.isInteger(authorityIncarnation) || authorityIncarnation < 1) {
+      throw new Error(`Invalid authoritative authorityIncarnation: ${String(authorityIncarnation)}`);
+    }
+    const nowIso = currentIso();
+    const fencedKeys = [];
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const persisted = readPersistedIncarnation();
+      if (authorityIncarnation > persisted) {
+        db.prepare('UPDATE meta SET value = ? WHERE key = ?').run(String(authorityIncarnation), 'authorityIncarnation');
+        const rows = db.prepare(`
+          SELECT resource_key FROM resource_custody
+          WHERE authority_incarnation < ? AND state IN ('active', 'disconnect-grace')
+        `).all(authorityIncarnation);
+        for (const r of rows) fencedKeys.push(r.resource_key);
+        db.prepare(`
+          UPDATE resource_custody
+          SET state = 'fenced-prior-incarnation', updated_at = ?
+          WHERE authority_incarnation < ? AND state IN ('active', 'disconnect-grace')
+        `).run(nowIso, authorityIncarnation);
+        handleIncarnation = authorityIncarnation;
+      } else if (authorityIncarnation === persisted) {
+        handleIncarnation = persisted;
+      }
+      if (Array.isArray(fencedResourceKeys)) {
+        for (const rk of fencedResourceKeys) {
+          if (typeof rk !== 'string' || !rk) continue;
+          const res = db.prepare(`
+            UPDATE resource_custody
+            SET state = 'fenced-prior-incarnation', updated_at = ?
+            WHERE resource_key = ? AND state IN ('active', 'disconnect-grace')
+          `).run(nowIso, rk);
+          if (Number(res.changes) > 0 && !fencedKeys.includes(rk)) fencedKeys.push(rk);
+        }
+      }
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+    return { authorityIncarnation: handleIncarnation, fencedResourceKeys: fencedKeys };
+  }
+
+  /**
+   * Reconciles host-reported active custody entries into the Gateway Hub's authoritative fence
+   * so Hub disconnect detection always holds live remote resources as `disconnect-grace` ->
+   * `awaiting-machine`, and returns any Hub-side authority advance or fenced keys to the host.
+   */
+  function reconcileHostCustody({ machineId, custodyEntries = [], releasedKeys = [] } = {}) {
+    const safeMachine = assertSafeId(machineId, 'machineId').toLowerCase();
+    const nowIso = currentIso();
+    const fencedResourceKeys = [];
+    const acceptedKeys = [];
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const persisted = readPersistedIncarnation();
+      assertHandleCurrent(persisted, handleIncarnation);
+
+      // Process explicitly verified host releases (entries must include valid stop proof).
+      if (Array.isArray(releasedKeys)) {
+        for (const rel of releasedKeys) {
+          if (!rel || typeof rel !== 'object' || typeof rel.resourceKey !== 'string') continue;
+          const parsed = assertCanonicalResourceKey(rel.resourceKey);
+          if (parsed.machineId !== safeMachine) continue;
+          const existing = db.prepare('SELECT * FROM resource_custody WHERE resource_key = ?').get(parsed.resourceKey);
+          if (!existing || existing.state === 'released') continue;
+          assertValidStopProof(existing, rel.proofOfStop);
+          db.prepare("UPDATE resource_custody SET state = 'released', updated_at = ? WHERE resource_key = ?").run(nowIso, parsed.resourceKey);
+        }
+      }
+
+      if (Array.isArray(custodyEntries)) {
+        for (const entry of custodyEntries) {
+          if (!entry || typeof entry !== 'object' || typeof entry.resourceKey !== 'string') continue;
+          const parsed = assertCanonicalResourceKey(entry.resourceKey);
+          if (parsed.machineId !== safeMachine) {
+            throw new Error(`Host "${safeMachine}" cannot report custody for foreign machine "${parsed.machineId}"`);
+          }
+          const entryInc = Number(entry.authorityIncarnation);
+          if (!Number.isInteger(entryInc) || entryInc < persisted) {
+            fencedResourceKeys.push(parsed.resourceKey);
+            continue;
+          }
+          const existing = db.prepare('SELECT * FROM resource_custody WHERE resource_key = ?').get(parsed.resourceKey);
+          if (existing && existing.state !== 'released') {
+            if (existing.state === 'fenced-prior-incarnation' || existing.state === 'awaiting-machine') {
+              fencedResourceKeys.push(parsed.resourceKey);
+              continue;
+            }
+            if (existing.owner_id !== entry.ownerId || existing.containment_token !== entry.containmentToken) {
+              fencedResourceKeys.push(parsed.resourceKey);
+              continue;
+            }
+            // Same active owner reconnecting during grace -> restore active state within current incarnation.
+            db.prepare(`
+              UPDATE resource_custody
+              SET state = 'active', lease_expires_at = ?, disconnected_at = NULL, grace_until = NULL, updated_at = ?
+              WHERE resource_key = ?
+            `).run(String(entry.leaseExpiresAt || nowIso), nowIso, parsed.resourceKey);
+            acceptedKeys.push(parsed.resourceKey);
+            continue;
+          }
+
+          db.prepare(`
+            INSERT INTO resource_custody (
+              resource_key, owner_id, owner_kind, machine_id, authority_incarnation,
+              process_group_id, containment_token, state, acquired_at, lease_expires_at,
+              disconnected_at, grace_until, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, NULL, NULL, ?)
+            ON CONFLICT(resource_key) DO UPDATE SET
+              owner_id = excluded.owner_id,
+              owner_kind = excluded.owner_kind,
+              machine_id = excluded.machine_id,
+              authority_incarnation = excluded.authority_incarnation,
+              process_group_id = excluded.process_group_id,
+              containment_token = excluded.containment_token,
+              state = 'active',
+              acquired_at = excluded.acquired_at,
+              lease_expires_at = excluded.lease_expires_at,
+              disconnected_at = NULL,
+              grace_until = NULL,
+              updated_at = excluded.updated_at
+          `).run(
+            parsed.resourceKey,
+            assertSafeId(entry.ownerId, 'entry.ownerId'),
+            entry.ownerKind === 'operator' ? 'operator' : 'worker',
+            safeMachine,
+            persisted,
+            entry.processGroupId ?? null,
+            assertSafeId(entry.containmentToken, 'entry.containmentToken'),
+            String(entry.acquiredAt || nowIso),
+            String(entry.leaseExpiresAt || nowIso),
+            nowIso,
+          );
+          acceptedKeys.push(parsed.resourceKey);
+        }
+      }
+
+      const holds = db.prepare(`
+        SELECT resource_key, state, owner_id FROM resource_custody
+        WHERE machine_id = ? AND state IN ('awaiting-machine', 'fenced-prior-incarnation')
+      `).all(safeMachine).map(r => ({ resourceKey: r.resource_key, state: r.state, ownerId: r.owner_id }));
+      for (const h of holds) {
+        if (!fencedResourceKeys.includes(h.resourceKey)) fencedResourceKeys.push(h.resourceKey);
+      }
+      db.exec('COMMIT');
+      return {
+        authorityIncarnation: persisted,
+        acceptedKeys,
+        fencedResourceKeys,
+        holds,
+      };
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
   }
 
   function canScheduleWork({ resource } = {}) {
-    evaluatePartitions();
+    if (handleIncarnation === readPersistedIncarnation()) {
+      evaluatePartitions();
+    }
     const { resourceKey } = resolveKeyAndMachine(resource);
     const existing = db.prepare('SELECT * FROM resource_custody WHERE resource_key = ?').get(resourceKey);
     if (!existing || existing.state === 'released') {
@@ -725,6 +943,8 @@ export function openResourceFence(dbPath = ':memory:', {
     transferCustody,
     reportMachineDisconnect,
     evaluatePartitions,
+    syncFromAuthority,
+    reconcileHostCustody,
     canScheduleWork,
     operatorTakeover,
     getCustody,

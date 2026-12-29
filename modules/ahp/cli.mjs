@@ -188,12 +188,13 @@ export async function main(argv) {
         ? resolve(flags['resource-fence-db'])
         : join(resolve(flags['worktrees-root']), '.aperture-custody.sqlite'),
       sources,
-      launchVenue: ({ venueId, prefix, workspace, repo, branch, isCustodyValid }) => startVenueRuntime({
+      launchVenue: ({ venueId, prefix, workspace, repo, branch, processBoundary, isCustodyValid }) => startVenueRuntime({
         venueId,
         prefix,
         workspace,
         repo,
         branch,
+        processBoundary,
         isCustodyValid,
         sdkDir,
         connector,
@@ -216,13 +217,27 @@ export async function main(argv) {
       registeredSources: reg.registeredSources.map(s => ({ sourceId: s.sourceId, repo: s.repo, defaultPrefix: s.defaultPrefix })),
     });
 
-    // Reconcile existing active worktree Venues from Gateway state across Switchframe version updates / restarts.
-    allocator.reconcileActiveAttachments({ controlClient, onLog: log }).catch(err => {
-      log({ event: 'venue-allocator-reconcile-error', machineId: connOpts.machineId, error: err?.message || String(err) });
+    const runCustodySync = () => allocator.syncWithHubAuthority({
+      syncFn: payload => controlClient.call('fence.sync', payload),
+    }).catch(err => {
+      log({ event: 'venue-allocator-fence-sync-error', machineId: connOpts.machineId, error: err?.message || String(err) });
     });
 
+    // Reconcile existing active worktree Venues from Gateway state across Switchframe version updates / restarts,
+    // then immediately synchronize host custody & authority incarnation with the Gateway Hub.
+    allocator.reconcileActiveAttachments({ controlClient, onLog: log })
+      .then(() => runCustodySync())
+      .catch(err => {
+        log({ event: 'venue-allocator-reconcile-error', machineId: connOpts.machineId, error: err?.message || String(err) });
+      });
+
+    const fenceSyncTimer = setInterval(runCustodySync, 15_000);
+    fenceSyncTimer.unref();
+
     waitForShutdown(async () => {
+      clearInterval(fenceSyncTimer);
       await allocator.disposeAll();
+      await runCustodySync();
       controlClient.close();
       await connector.close();
     });

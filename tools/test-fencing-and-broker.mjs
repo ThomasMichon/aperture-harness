@@ -7,10 +7,14 @@ import {
   assertCanonicalResourceKey, normalizeResourceKey, openResourceFence,
 } from '../modules/gateway/resource-fence.mjs';
 import { buildWorkerCredentialEnv, openWriteBroker } from '../modules/gateway/write-broker.mjs';
-import { buildVenueWorkerEnv } from '../modules/ahp/venue-runtime.mjs';
+import {
+  assertWorkspacePathSafe, buildVenueWorkerEnv, selectBoundarySafeNativeTools,
+} from '../modules/ahp/venue-runtime.mjs';
+import { createVenueProcessBoundary } from '../modules/ahp/process-boundary.mjs';
 import { createWorktreeAllocator } from '../modules/ahp/worktree-allocator.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
 import { createGatewayConnector } from '../modules/gateway/connector.mjs';
+import { createGatewayStateStore } from '../modules/gateway/state-store.mjs';
 
 const tempDirs = [];
 function makeTmp(prefix) {
@@ -91,7 +95,37 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
         }), /already held/iu);
       }
 
-      // Transfer with wrong containmentToken or wrong processGroupId MUST fail (prevents replayed stop proofs).
+      // Transfer with unverified bare `{ stopped: true }` or wrong containmentToken MUST fail.
+      assert.throws(() => fence.transferCustody({
+        resource: acq.custody.resourceKey,
+        fromOwnerId: 'worker-1',
+        toOwnerId: 'worker-2',
+        proofOfStop: {
+          stopped: true,
+          method: 'process-tree-exit',
+          containmentToken: acq.custody.containmentToken,
+          authorityIncarnation: acq.custody.authorityIncarnation,
+          processGroupId: 'pgid-101',
+        },
+      }), /verifiedBy/iu);
+
+      // Transfer with a STILL-ALIVE PID (`process.pid`) MUST be rejected by the built-in OS liveness verifier!
+      assert.throws(() => fence.transferCustody({
+        resource: acq.custody.resourceKey,
+        fromOwnerId: 'worker-1',
+        toOwnerId: 'worker-2',
+        proofOfStop: {
+          stopped: true,
+          method: 'process-tree-exit',
+          containmentToken: acq.custody.containmentToken,
+          authorityIncarnation: acq.custody.authorityIncarnation,
+          processGroupId: 'pgid-101',
+          pids: [process.pid],
+          verifiedBy: 'os-process-boundary',
+          verifiedAt: new Date(clock).toISOString(),
+        },
+      }), /still running/iu);
+
       assert.throws(() => fence.transferCustody({
         resource: acq.custody.resourceKey,
         fromOwnerId: 'worker-1',
@@ -102,6 +136,9 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
           containmentToken: 'ct-stale-replayed',
           authorityIncarnation: 1,
           processGroupId: 'pgid-101',
+          pids: [],
+          verifiedBy: 'os-process-boundary',
+          verifiedAt: new Date(clock).toISOString(),
         },
       }), /containmentToken mismatch/iu);
 
@@ -116,6 +153,9 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
           containmentToken: acq.custody.containmentToken,
           authorityIncarnation: acq.custody.authorityIncarnation,
           processGroupId: 'pgid-101',
+          pids: [],
+          verifiedBy: 'os-process-boundary',
+          verifiedAt: new Date(clock).toISOString(),
         },
       });
       assert.equal(xfer.custody.ownerId, 'worker-2');
@@ -129,6 +169,9 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
           containmentToken: acq.custody.containmentToken,
           authorityIncarnation: 1,
           processGroupId: 'pgid-101',
+          pids: [],
+          verifiedBy: 'os-process-boundary',
+          verifiedAt: new Date(clock).toISOString(),
         },
       }), /containmentToken mismatch/iu);
 
@@ -147,7 +190,7 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
       const other = fence.canScheduleWork({ resource: { kind: 'worktree', machineId: 'box-b', resolvedPath: '/srv/other' } });
       assert.equal(other.allowed, true);
 
-      // Live operator takeover with bound proof settles held writer and grants operator custody.
+      // Live operator takeover with bound verified proof settles held writer and grants operator custody.
       const op = fence.operatorTakeover({
         resource: acq.custody.resourceKey,
         operatorId: 'operator-1',
@@ -157,20 +200,32 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
           containmentToken: xfer.custody.containmentToken,
           authorityIncarnation: xfer.custody.authorityIncarnation,
           processGroupId: 'pgid-202',
+          verifiedBy: 'operator-attestation',
+          verifiedAt: new Date(clock).toISOString(),
         },
       });
       assert.equal(op.custody.ownerKind, 'operator');
       assert.equal(op.custody.ownerId, 'operator-1');
 
-      // Second handle advances shared DB to incarnation 2 -> first handle (incarnation 1) is immediately fenced!
+      // Second handle advances shared DB to incarnation 2 -> first handle (incarnation 1) is immediately fenced
+      // on acquire, disconnect reporting, and partition evaluation!
       fence2 = openResourceFence(dbFile, { nowMs: () => clock });
       fence2.advanceIncarnation(2);
       assert.equal(fence2.getCustody(acq.custody.resourceKey).state, 'fenced-prior-incarnation');
 
-      assert.throws(() => fence.acquireWriteCustody({
+      const acqInc2 = fence2.acquireWriteCustody({
         resource: { kind: 'worktree', machineId: 'box-b', resolvedPath: '/srv/new' },
+        ownerId: 'new-inc-worker',
+      });
+      assert.equal(acqInc2.custody.authorityIncarnation, 2);
+
+      assert.throws(() => fence.acquireWriteCustody({
+        resource: { kind: 'worktree', machineId: 'box-b', resolvedPath: '/srv/new2' },
         ownerId: 'stale-worker',
       }), /stale resource-fence handle/iu);
+
+      assert.throws(() => fence.reportMachineDisconnect('box-b'), /stale resource-fence handle/iu);
+      assert.equal(fence2.getCustody(acqInc2.custody.resourceKey).state, 'active', 'Stale Hub must never disrupt new incarnation custody');
 
       // Opening a handle with an explicit stale incarnation < persisted MUST fail monotonically.
       assert.throws(() => openResourceFence(dbFile, { initialIncarnation: 1 }), /stale incarnation/iu);
@@ -301,7 +356,8 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
       });
       assert.equal(reconciled.status, 'not-applied');
 
-      // Advance shared DB to incarnation 2 on broker2 -> stale broker handle cannot issue grants or admit writes!
+      // Advance shared DB to incarnation 2 on broker2 -> stale broker handle cannot issue grants,
+      // recover intents, reconcile outcomes, revoke grants, or admit writes!
       broker2.advanceIncarnation(2);
       assert.throws(() => broker.issueGrant({
         actor: 'worker-1',
@@ -309,6 +365,10 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
         repo: 'example/repo',
         allowedOperations: ['pr.create'],
       }), /stale write-broker handle/iu);
+
+      assert.throws(() => broker.recoverAbandonedIntents({ includeAllPriorExecutors: true }), /stale write-broker handle/iu);
+      assert.throws(() => broker.reconcileUnknownOutcome(recovered.intentIds[0], { resolvedStatus: 'committed' }), /stale write-broker handle/iu);
+      assert.throws(() => broker.revokeGrant(grant.grantId), /stale write-broker handle/iu);
 
       await assert.rejects(() => broker.submitExternalWrite({
         grantId: grant.grantId,
@@ -401,7 +461,7 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
       fence.evaluatePartitions();
       assert.equal(fence.getCustody({ kind: 'worktree', machineId: 'worker-box', path: realStatic }).state, 'awaiting-machine');
 
-      // Destroying the venue disposes runtime first and releases custody with bound stop proof!
+      // Destroying the venue disposes runtime first and releases custody with verified OS boundary stop proof!
       const d1 = await allocator.handleAllocatorRpc({ op: 'venue.destroy', venueId: p1.venueId });
       assert.equal(d1.ok, true);
       assert.equal(disposedVenues.length, 1);
@@ -411,6 +471,187 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
       await allocator.disposeAll();
       await hub.close();
       fence.close();
+    }
+  });
+
+  test('[os-boundary] OS process boundary, credential isolation, standby promotion refresh, Hub-host custody sync, and authenticated broker HTTP routes', async () => {
+    const dir = makeTmp('boundary-e2e-');
+    const ws = join(dir, 'workspace');
+    mkdirSync(ws, { recursive: true });
+
+    // 1. OS credential boundary: same-user native mode excludes raw shell tools & jails file tools inside workspace.
+    const nativePolicy = selectBoundarySafeNativeTools({ containerIsolated: false, dedicatedOsAccount: false, unsafeAllowSameUserShell: false });
+    assert.equal(nativePolicy.credentialBoundary, 'workspace-jailed-native');
+    assert.equal(nativePolicy.shellToolsAllowed, false);
+    assert.equal(nativePolicy.nativeCandidates.includes('bash'), false);
+    assert.equal(nativePolicy.nativeCandidates.includes('powershell'), false);
+
+    const containerPolicy = selectBoundarySafeNativeTools({ containerIsolated: true });
+    assert.equal(containerPolicy.credentialBoundary, 'container');
+    assert.equal(containerPolicy.shellToolsAllowed, true);
+
+    assert.ok(assertWorkspacePathSafe('src/app.js', ws).includes('workspace'));
+    assert.throws(() => assertWorkspacePathSafe('../outside-secret.txt', ws), /escapes workspace/iu);
+    assert.throws(() => assertWorkspacePathSafe(join(ws, '.ssh', 'id_ed25519'), ws), /credential boundary/iu);
+
+    // 2. Real per-Venue OS process boundary: spawns a real sleeping child process, refuses stop proof while alive,
+    //    terminates the entire boundary, and emits verified stop proof only after OS confirms ESRCH!
+    const boundary = createVenueProcessBoundary({ venueId: 'venue-proc-test' });
+    const sleeper = boundary.spawnContained(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: 'ignore' });
+    assert.ok(Number.isInteger(sleeper.pid) && sleeper.pid > 0);
+    assert.ok(boundary.getLivePids().includes(sleeper.pid));
+    assert.throws(() => boundary.verifyStopped({
+      containmentToken: 'ct-1',
+      authorityIncarnation: 1,
+      processGroupId: boundary.boundaryId,
+    }), /live PIDs still running/iu);
+    await boundary.terminateAll({ graceMs: 1000 });
+    assert.deepEqual(boundary.getLivePids(), []);
+    const proof = boundary.verifyStopped({
+      containmentToken: 'ct-1',
+      authorityIncarnation: 1,
+      processGroupId: boundary.boundaryId,
+    });
+    assert.equal(proof.verifiedBy, 'os-process-boundary');
+    assert.ok(proof.pids.includes(sleeper.pid));
+
+    // 3. Shared fence & broker SQLite path MUST be rejected before opening/listening.
+    const sharedDb = join(dir, 'shared.sqlite');
+    assert.throws(() => createGatewayHub({
+      verifyAuth: async () => ({ ok: true, principal: 'admin', roles: ['admin'] }),
+      resourceFencePath: sharedDb,
+      writeBrokerPath: sharedDb,
+    }), /distinct SQLite database paths/iu);
+
+    // 4. Standby promotion refresh: open Hub in standby while another authority advances both DBs,
+    //    then promote -> activateAuthority() reopens fresh handles and advances cleanly!
+    const hubFenceDb = join(dir, 'hub-fence.sqlite');
+    const hubBrokerDb = join(dir, 'hub-broker.sqlite');
+    const stateDb = join(dir, 'state.sqlite');
+    const primaryStore = createGatewayStateStore({ statePath: stateDb });
+    const standbyStore = createGatewayStateStore({ statePath: stateDb, standby: true });
+    const extFence = openResourceFence(hubFenceDb);
+    const extBroker = openWriteBroker(hubBrokerDb);
+    const executedWrites = [];
+
+    const hub = createGatewayHub({
+      verifyAuth: async ({ auth }) => {
+        if (auth?.token === 'admin-tok') return { ok: true, principal: 'op-admin', roles: ['admin'] };
+        if (auth?.token === 'worker-tok') return { ok: true, principal: 'worker-1', roles: ['provider'], allowedMachines: ['remote-host'] };
+        return { ok: false, reason: 'bad-token' };
+      },
+      stateStore: standbyStore,
+      resourceFencePath: hubFenceDb,
+      writeBrokerPath: hubBrokerDb,
+      executeBrokerWrite: async (writeReq) => {
+        if (writeReq.target.expectedRevision !== 'rev-100') {
+          return { ok: false, confirmedNotApplied: true, reason: 'revision-precondition-mismatch' };
+        }
+        executedWrites.push(writeReq);
+        return { ok: true, receipt: { pushedSha: 'rev-101' } };
+      },
+    });
+    const addr = await hub.listen(0, '127.0.0.1');
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    // Remote host allocator with its OWN separate local SQLite custody DB!
+    const remoteFenceDb = join(dir, 'remote-host-fence.sqlite');
+    const remoteWtRoot = join(dir, 'remote-wt');
+    mkdirSync(remoteWtRoot, { recursive: true });
+    let remoteDisposed = 0;
+    const remoteAllocator = createWorktreeAllocator({
+      machineId: 'remote-host',
+      worktreesRoot: remoteWtRoot,
+      resourceFencePath: remoteFenceDb,
+      sources: [{ sourceId: 's1', repo: 'example/svc', kind: 'static-dir', path: ws }],
+      launchVenue: async () => ({
+        tools: ['svc_view'],
+        status: async () => ({ venueModelRequests: 0, tools: ['svc_view'] }),
+        dispose: async () => { remoteDisposed += 1; },
+      }),
+    });
+
+    try {
+      // Another authority advances both DBs to incarnation 3 while our Hub is still in standby!
+      extFence.advanceIncarnation(3);
+      extBroker.advanceIncarnation(3);
+      extFence.close();
+      extBroker.close();
+
+      // Release primary writer lock & promote standby Hub -> activateAuthority refreshes handles and advances to 4!
+      primaryStore.close();
+      standbyStore.promoteToWriter();
+      const promotedInc = hub.activateAuthority();
+      assert.equal(promotedInc, 4);
+      assert.equal(hub.resourceFence.authorityIncarnation, 4);
+      assert.equal(hub.writeBroker.authorityIncarnation, 4);
+
+      // 5. Remote host syncs local custody to Hub via authenticated POST /api/v1/fence/sync ->
+      //    Hub advances remote host to incarnation 4, then new provision syncs active custody onto Hub!
+      const syncViaHttp = async (payload) => {
+        const res = await fetch(`${baseUrl}/api/v1/fence/sync`, {
+          method: 'POST',
+          headers: { Authorization: 'Bearer worker-tok', 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const data = await res.json();
+        assert.equal(res.status, 200, `Expected 200 from /api/v1/fence/sync, got ${res.status}: ${JSON.stringify(data)}`);
+        return data;
+      };
+
+      const initialSync = await remoteAllocator.syncWithHubAuthority({ syncFn: syncViaHttp });
+      assert.equal(initialSync.authorityIncarnation, 4);
+
+      const prov = await remoteAllocator.handleAllocatorRpc({ op: 'venue.provision', sourceId: 's1' });
+      assert.equal(prov.ok, true);
+      const afterProvSync = await remoteAllocator.syncWithHubAuthority({ syncFn: syncViaHttp });
+      assert.equal(afterProvSync.acceptedKeys.length, 1);
+
+      // Hub now HAS the remote host's custody row -> advancing Hub incarnation to 5 fences the remote Venue on next sync!
+      assert.equal(hub.resourceFence.listCustody({ machineId: 'remote-host', state: 'active' }).length, 1);
+      hub.advanceAuthorityIncarnation();
+      assert.equal(hub.resourceFence.authorityIncarnation, 5);
+      const afterFenceSync = await remoteAllocator.syncWithHubAuthority({ syncFn: syncViaHttp });
+      assert.equal(afterFenceSync.authorityIncarnation, 5);
+      assert.deepEqual(afterFenceSync.terminatedVenues, [prov.venueId]);
+      assert.equal(remoteDisposed, 1);
+
+      // 6. Authenticated broker HTTP routes: worker cannot issue grants (403); admin grants -> worker executes brokered write!
+      const forbiddenGrant = await fetch(`${baseUrl}/api/v1/broker/grants`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer worker-tok', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ actor: 'worker-1', repo: 'example/svc', allowedOperations: ['git.push'] }),
+      });
+      assert.equal(forbiddenGrant.status, 403);
+
+      const grantRes = await fetch(`${baseUrl}/api/v1/broker/grants`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer admin-tok', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ actor: 'worker-1', repo: 'example/svc', allowedOperations: ['git.push'] }),
+      });
+      assert.equal(grantRes.status, 200);
+      const { grant } = await grantRes.json();
+
+      const writeRes = await fetch(`${baseUrl}/api/v1/broker/writes`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer worker-tok', 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          grantId: grant.grantId,
+          idempotencyKey: 'http-broker-push-1',
+          target: { provider: 'github', repo: 'example/svc', ref: 'refs/heads/main', expectedRevision: 'rev-100' },
+          operation: 'git.push',
+          payload: { commit: 'rev-101' },
+        }),
+      });
+      assert.equal(writeRes.status, 200);
+      const writeBody = await writeRes.json();
+      assert.equal(writeBody.intent.status, 'committed');
+      assert.equal(executedWrites.length, 1);
+    } finally {
+      await remoteAllocator.disposeAll();
+      await hub.close();
+      if (!primaryStore.closed) primaryStore.close();
+      if (!standbyStore.closed) standbyStore.close();
     }
   });
 });

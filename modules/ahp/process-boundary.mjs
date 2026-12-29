@@ -1,0 +1,208 @@
+import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
+
+/**
+ * Probes whether a local OS PID (or POSIX process group when `asProcessGroup: true`) is still alive.
+ * Returns `false` strictly when the OS reports `ESRCH` (no such process/group).
+ */
+export function isOsProcessAlive(pid, { asProcessGroup = false, platform = process.platform } = {}) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  const target = asProcessGroup && platform !== 'win32' ? -pid : pid;
+  try {
+    process.kill(target, 0);
+    return true;
+  } catch (err) {
+    if (err?.code === 'ESRCH') return false;
+    // EPERM means the process exists under another privilege context -> treat as still alive (fail-closed).
+    return true;
+  }
+}
+
+function killWindowsProcessTree(pid, timeoutMs = 3000) {
+  return new Promise((resolveKill) => {
+    const sysRoot = process.env.SYSTEMROOT || process.env.WINDIR || 'C:\\Windows';
+    const taskkill = join(sysRoot, 'System32', 'taskkill.exe');
+    let settled = false;
+    const finish = (ok, detail = null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolveKill({ ok, detail });
+    };
+    let killer;
+    try {
+      killer = spawn(taskkill, ['/PID', String(pid), '/T', '/F'], {
+        windowsHide: true,
+        shell: false,
+        stdio: 'ignore',
+      });
+    } catch (err) {
+      finish(false, err?.message || String(err));
+      return;
+    }
+    const timer = setTimeout(() => {
+      try { killer.kill(); } catch {}
+      finish(false, `taskkill timed out for PID ${pid}`);
+    }, timeoutMs);
+    timer.unref();
+    killer.once('error', err => finish(false, err?.message || String(err)));
+    killer.once('close', code => finish(code === 0 || !isOsProcessAlive(pid), `exit=${code}`));
+  });
+}
+
+async function waitForExit(checkAlive, maxWaitMs) {
+  const deadline = Date.now() + Math.max(50, maxWaitMs);
+  while (Date.now() < deadline) {
+    if (!checkAlive()) return true;
+    await new Promise(r => setTimeout(r, 25));
+  }
+  return !checkAlive();
+}
+
+/**
+ * Establishes a real per-Venue OS process containment boundary:
+ * - On POSIX, launches each workspace child with `detached: true` so it owns its own OS process
+ *   group (`pgid = child.pid`), enabling whole-group termination (`kill(-pgid, SIGTERM/SIGKILL)`)
+ *   and whole-group liveness verification (`kill(-pgid, 0)`).
+ * - On Windows, tracks every launched child PID and terminates the entire process tree via
+ *   `taskkill /PID <pid> /T /F`, verifying `ESRCH` before issuing stop proof.
+ * - Never fabricates a stop proof if any member process or descendant group remains alive.
+ */
+export function createVenueProcessBoundary({
+  venueId,
+  boundaryId = null,
+  platform = process.platform,
+} = {}) {
+  const safeVenueId = typeof venueId === 'string' && venueId.trim() ? venueId.trim() : 'venue';
+  const id = boundaryId || `pb-${safeVenueId}-${randomUUID().slice(0, 8)}`;
+  const entries = new Map(); // pid -> { pid, asProcessGroup, child, exited }
+  let closed = false;
+  let lastTerminationError = null;
+
+  function registerPid(pid, { asProcessGroup = platform !== 'win32', child = null } = {}) {
+    if (!Number.isInteger(pid) || pid <= 0) {
+      throw new Error(`Invalid PID for process boundary "${id}": ${String(pid)}`);
+    }
+    const rec = { pid, asProcessGroup: Boolean(asProcessGroup && platform !== 'win32'), child, exited: false };
+    entries.set(pid, rec);
+    if (child && typeof child.once === 'function') {
+      child.once('exit', () => { rec.exited = true; });
+    }
+    return rec;
+  }
+
+  function spawnContained(command, args = [], opts = {}) {
+    if (closed) {
+      throw new Error(`Process boundary "${id}" is closed/fenced; refusing to spawn "${command}"`);
+    }
+    const spawnOpts = {
+      ...opts,
+      windowsHide: true,
+      ...(platform !== 'win32' ? { detached: true } : {}),
+    };
+    const child = spawn(command, args, spawnOpts);
+    if (Number.isInteger(child.pid) && child.pid > 0) {
+      registerPid(child.pid, { asProcessGroup: platform !== 'win32', child });
+    }
+    return child;
+  }
+
+  function getLivePids() {
+    const live = [];
+    for (const rec of entries.values()) {
+      if (isOsProcessAlive(rec.pid, { asProcessGroup: rec.asProcessGroup, platform })) {
+        live.push(rec.pid);
+      }
+    }
+    return live;
+  }
+
+  async function terminateAll({ graceMs = 1500 } = {}) {
+    closed = true;
+    lastTerminationError = null;
+    const errors = [];
+
+    for (const rec of [...entries.values()]) {
+      if (!isOsProcessAlive(rec.pid, { asProcessGroup: rec.asProcessGroup, platform })) continue;
+      if (platform === 'win32') {
+        const res = await killWindowsProcessTree(rec.pid, Math.max(1000, graceMs));
+        if (!res.ok && isOsProcessAlive(rec.pid, { asProcessGroup: false, platform })) {
+          try { process.kill(rec.pid, 'SIGKILL'); } catch {}
+        }
+        const dead = await waitForExit(() => isOsProcessAlive(rec.pid, { asProcessGroup: false, platform }), graceMs);
+        if (!dead) errors.push(`PID ${rec.pid} remained alive after Windows process-tree termination`);
+      } else {
+        const target = rec.asProcessGroup ? -rec.pid : rec.pid;
+        try { process.kill(target, 'SIGTERM'); } catch (err) {
+          if (err?.code !== 'ESRCH') errors.push(`SIGTERM(${target}) failed: ${err?.message || err}`);
+        }
+        const exitedGracefully = await waitForExit(
+          () => isOsProcessAlive(rec.pid, { asProcessGroup: rec.asProcessGroup, platform }),
+          graceMs,
+        );
+        if (!exitedGracefully) {
+          try { process.kill(target, 'SIGKILL'); } catch (err) {
+            if (err?.code !== 'ESRCH') errors.push(`SIGKILL(${target}) failed: ${err?.message || err}`);
+          }
+          const killed = await waitForExit(
+            () => isOsProcessAlive(rec.pid, { asProcessGroup: rec.asProcessGroup, platform }),
+            Math.max(500, Math.floor(graceMs / 2)),
+          );
+          if (!killed) errors.push(`Process group ${target} remained alive after SIGKILL`);
+        }
+      }
+    }
+
+    const stillAlive = getLivePids();
+    if (stillAlive.length > 0 || errors.length > 0) {
+      const msg = errors.length > 0
+        ? errors.join('; ')
+        : `Process boundary "${id}" still has live PIDs: ${stillAlive.join(', ')}`;
+      lastTerminationError = msg;
+      throw new Error(msg);
+    }
+    return {
+      stopped: true,
+      boundaryId: id,
+      pids: [...entries.keys()],
+      livePids: [],
+    };
+  }
+
+  function verifyStopped({
+    containmentToken,
+    authorityIncarnation,
+    processGroupId = id,
+    method = 'process-tree-exit',
+  } = {}) {
+    if (lastTerminationError) {
+      throw new Error(`Cannot certify stop proof for "${id}": ${lastTerminationError}`);
+    }
+    const live = getLivePids();
+    if (live.length > 0) {
+      throw new Error(`Cannot certify stop proof for "${id}": live PIDs still running (${live.join(', ')})`);
+    }
+    return {
+      stopped: true,
+      method,
+      boundaryId: id,
+      containmentToken,
+      authorityIncarnation,
+      processGroupId,
+      pids: [...entries.keys()],
+      verifiedBy: 'os-process-boundary',
+      verifiedAt: new Date().toISOString(),
+    };
+  }
+
+  return {
+    get boundaryId() { return id; },
+    get closed() { return closed; },
+    registerPid,
+    spawnContained,
+    getLivePids,
+    terminateAll,
+    verifyStopped,
+  };
+}

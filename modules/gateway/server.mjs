@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createServer as createHttpServer } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
 import {
@@ -11,12 +11,14 @@ import {
   GATEWAY_CONTROL_PROTOCOL, GATEWAY_CONTROL_SERVICE, createControlPlane,
 } from './control-api.mjs';
 import {
-  GATEWAY_STATE_PROTOCOL, GATEWAY_STATE_SERVICE, createGatewayStateStreamSession, isAdminActor,
+  GATEWAY_STATE_PROTOCOL, GATEWAY_STATE_SERVICE, canActorWriteState, createGatewayStateStreamSession, isAdminActor,
 } from './state-service.mjs';
 import { createGatewayStateStore } from './state-store.mjs';
 import { openResourceFence } from './resource-fence.mjs';
 import { openWriteBroker } from './write-broker.mjs';
+import { createArtifactApiHandler, openArtifactStore } from './artifact-store.mjs';
 import { createBrowserAuthHandler } from './browser-auth.mjs';
+import { resolve as resolvePath } from 'node:path';
 import { createWs101SubprotocolInjector, renderObservatoryHtml } from './web-ui.mjs';
 
 // Aperture Gateway Tunnel Hub (container-ready, zero external dependencies).
@@ -37,6 +39,8 @@ export function createGatewayHub({
   stateStore = null,
   statePath = null,
   stateBackupDir = null,
+  artifactStore = null,
+  artifactStoreDir = null,
   statePolicy = {},
   providerPolicy = {},
   hubMachineId = 'gateway-hub',
@@ -47,12 +51,28 @@ export function createGatewayHub({
   resourceFencePath = null,
   writeBroker = null,
   writeBrokerPath = null,
+  executeBrokerWrite = null,
+  providerExecutors = null,
 } = {}) {
   if (typeof verifyAuth !== 'function') {
     throw new Error('createGatewayHub requires a pluggable verifyAuth callback');
   }
   if (!VALID_HEALTHZ_MODES.has(healthzMode)) {
     throw new Error(`Invalid healthzMode "${healthzMode}": expected "full" or "minimal"`);
+  }
+  if (
+    typeof resourceFencePath === 'string' && resourceFencePath.trim() && resourceFencePath !== ':memory:'
+    && typeof writeBrokerPath === 'string' && writeBrokerPath.trim() && writeBrokerPath !== ':memory:'
+  ) {
+    const normFence = process.platform === 'win32'
+      ? resolvePath(resourceFencePath).toLowerCase()
+      : resolvePath(resourceFencePath);
+    const normBroker = process.platform === 'win32'
+      ? resolvePath(writeBrokerPath).toLowerCase()
+      : resolvePath(writeBrokerPath);
+    if (normFence === normBroker) {
+      throw new Error('resourceFencePath and writeBrokerPath must refer to distinct SQLite database paths');
+    }
   }
   const browserAuthHandler = createBrowserAuthHandler(browserAuth);
 
@@ -62,12 +82,68 @@ export function createGatewayHub({
     : null);
   const shouldCloseStore = closeStateStore ?? ownsStateStore;
   const ownsResourceFence = !resourceFence && Boolean(resourceFencePath);
-  const activeResourceFence = resourceFence || (resourceFencePath ? openResourceFence(resourceFencePath) : null);
   const ownsWriteBroker = !writeBroker && Boolean(writeBrokerPath);
-  const activeWriteBroker = writeBroker || (writeBrokerPath ? openWriteBroker(writeBrokerPath) : null);
+  // Defer opening file-backed fence/broker handles while in standby so a promoted successor Hub
+  // always opens them at the latest persisted incarnation after writer ownership is acquired!
+  let activeResourceFence = resourceFence || (resourceFencePath && !activeStateStore?.standby ? openResourceFence(resourceFencePath) : null);
+  let activeWriteBroker = writeBroker || (writeBrokerPath && !activeStateStore?.standby ? openWriteBroker(writeBrokerPath) : null);
+
+  async function runBrokerProviderWrite(writeReq, actor) {
+    if (typeof executeBrokerWrite === 'function') {
+      return await executeBrokerWrite(writeReq, actor);
+    }
+    if (providerExecutors && typeof providerExecutors === 'object' && typeof providerExecutors[writeReq.operation] === 'function') {
+      return await providerExecutors[writeReq.operation](writeReq, actor);
+    }
+    return {
+      ok: false,
+      confirmedNotApplied: true,
+      reason: `no-gateway-provider-executor-for-${writeReq.operation}`,
+    };
+  }
   if (browserAuthHandler && !activeStateStore) {
     throw new Error('browserAuth requires a Gateway stateStore (statePath or stateStore) to serve /ui and /api/v1/*');
   }
+
+  const ownsArtifactStore = !artifactStore && Boolean(artifactStoreDir);
+  const activeArtifactStore = artifactStore || (artifactStoreDir ? openArtifactStore(artifactStoreDir) : null);
+  const resolveArtifactScope = (actor) => {
+    const raw = typeof actor.scopeKey === 'string' && actor.scopeKey.length > 0
+      ? `scope:${actor.scopeKey}`
+      : `principal:${String(actor.principal || 'default')}`;
+    // Canonicalize every identity through the same SHA-256 encoding so raw and hashed forms can never collide.
+    return `id:${createHash('sha256').update(raw, 'utf8').digest('hex')}`;
+  };
+  const handleArtifactsHttp = activeArtifactStore
+    ? createArtifactApiHandler(activeArtifactStore, {
+      authenticate: async (req) => {
+        const isMutation = req.method !== 'GET' && req.method !== 'HEAD';
+        const authRes = await authenticateHttpActor(req, {
+          requireCsrf: isMutation,
+          requireSameOrigin: isMutation,
+        });
+        if (!authRes.ok) {
+          if (authRes.status === 403) {
+            return { forbidden: true, error: authRes.message || 'Forbidden' };
+          }
+          return null;
+        }
+        if (Array.isArray(statePolicy?.allowedPrincipals) && statePolicy.allowedPrincipals.length > 0) {
+          if (!statePolicy.allowedPrincipals.includes(authRes.actor.principal)) {
+            return {
+              forbidden: true,
+              error: `Principal "${authRes.actor.principal}" is not in gateway-state allowedPrincipals`,
+            };
+          }
+        }
+        return {
+          scopeKey: resolveArtifactScope(authRes.actor),
+          admin: isAdminActor(authRes.actor, statePolicy),
+          canWrite: canActorWriteState(authRes.actor, statePolicy),
+        };
+      },
+    })
+    : null;
 
   const builtinStateProvider = activeStateStore ? {
     registrationId: 'builtin-gateway-state',
@@ -269,6 +345,9 @@ export function createGatewayHub({
     listLiveProviders: filter => listProviders(filter),
     openHubStream,
     statePolicy,
+    getResourceFence: () => activeResourceFence,
+    getWriteBroker: () => activeWriteBroker,
+    executeBrokerWrite: runBrokerProviderWrite,
   }) : null;
 
   function reportStateError(err, ctx) {
@@ -972,6 +1051,7 @@ export function createGatewayHub({
             ok: true,
             actor: {
               principal: verdict.principal,
+              scopeKey: typeof verdict.scopeKey === 'string' && verdict.scopeKey.length > 0 ? verdict.scopeKey : null,
               roles: Array.isArray(verdict.roles) ? verdict.roles : [],
               allowedMachines: Array.isArray(verdict.allowedMachines) ? [...verdict.allowedMachines] : null,
               machineId: null,
@@ -1023,6 +1103,215 @@ export function createGatewayHub({
           providers: registrations.size + (builtinStateProvider ? 1 : 0) + (builtinControlProvider ? 1 : 0),
           state: activeStateStore && !activeStateStore.closed ? activeStateStore.summary() : null,
         }));
+        return;
+      }
+      if (handleArtifactsHttp && reqPath.startsWith('/api/v1/artifacts')) {
+        const handled = await handleArtifactsHttp(req, res);
+        if (handled) return;
+      }
+      if (reqPath === '/api/v1/fence/status' && req.method === 'GET') {
+        const authRes = await authenticateHttpActor(req);
+        if (!authRes.ok) {
+          res.writeHead(authRes.status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: 'unauthorized', message: authRes.message }));
+          return;
+        }
+        if (!activeResourceFence) {
+          res.writeHead(404, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: 'not-found', message: 'Resource fence not configured' }));
+          return;
+        }
+        const admin = isAdminActor(authRes.actor, statePolicy);
+        let custody = activeResourceFence.listCustody();
+        if (!admin && Array.isArray(authRes.actor.allowedMachines) && !authRes.actor.allowedMachines.includes('*')) {
+          const allowed = new Set(authRes.actor.allowedMachines.map(m => String(m).toLowerCase()));
+          custody = custody.filter(e => allowed.has(e.machineId));
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify({ ok: true, authorityIncarnation: activeResourceFence.authorityIncarnation, custody }));
+        return;
+      }
+      if (reqPath === '/api/v1/fence/sync' && req.method === 'POST') {
+        const authRes = await authenticateHttpActor(req, { requireCsrf: true, requireSameOrigin: true });
+        if (!authRes.ok) {
+          res.writeHead(authRes.status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: authRes.status === 403 ? 'forbidden' : 'unauthorized', message: authRes.message }));
+          return;
+        }
+        if (!activeResourceFence || activeStateStore?.standby) {
+          res.writeHead(activeStateStore?.standby ? 503 : 404, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: activeStateStore?.standby ? 'standby-writer' : 'not-found', message: 'Resource fence unavailable' }));
+          return;
+        }
+        let body;
+        try { body = await readHttpJsonBody(req); }
+        catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, code: 'invalid-json', message: err.message }));
+          return;
+        }
+        const mId = typeof body?.machineId === 'string' ? body.machineId.trim() : '';
+        if (!mId) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, code: 'invalid-input', message: 'machineId is required' }));
+          return;
+        }
+        const mAuth = isMachineAuthorizedForPrincipal({
+          machineId: mId,
+          principal: authRes.actor.principal,
+          roles: authRes.actor.roles,
+          allowedMachines: authRes.actor.allowedMachines,
+        });
+        if (!mAuth.ok) {
+          res.writeHead(403, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, code: 'forbidden', message: mAuth.message }));
+          return;
+        }
+        try {
+          const synced = activeResourceFence.reconcileHostCustody({
+            machineId: mId,
+            custodyEntries: Array.isArray(body.custodyEntries) ? body.custodyEntries : [],
+            releasedKeys: Array.isArray(body.releasedKeys) ? body.releasedKeys : [],
+          });
+          res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: true, ...synced }));
+        } catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: 'fence-sync-error', message: err.message }));
+        }
+        return;
+      }
+      if (reqPath === '/api/v1/broker/grants' && req.method === 'POST') {
+        const authRes = await authenticateHttpActor(req, { requireCsrf: true, requireSameOrigin: true });
+        if (!authRes.ok) {
+          res.writeHead(authRes.status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: authRes.status === 403 ? 'forbidden' : 'unauthorized', message: authRes.message }));
+          return;
+        }
+        if (!isAdminActor(authRes.actor, statePolicy)) {
+          res.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: 'forbidden', message: 'Issuing broker write grants requires admin role' }));
+          return;
+        }
+        if (!activeWriteBroker || activeStateStore?.standby) {
+          res.writeHead(activeStateStore?.standby ? 503 : 404, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: activeStateStore?.standby ? 'standby-writer' : 'not-found', message: 'Write broker unavailable' }));
+          return;
+        }
+        let body;
+        try { body = await readHttpJsonBody(req); }
+        catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, code: 'invalid-json', message: err.message }));
+          return;
+        }
+        try {
+          const grant = activeWriteBroker.issueGrant({
+            actor: body.actor,
+            provider: body.provider || 'github',
+            repo: body.repo,
+            allowedOperations: body.allowedOperations,
+            ttlSec: body.ttlSec,
+          });
+          res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: true, grant }));
+        } catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: 'broker-grant-error', message: err.message }));
+        }
+        return;
+      }
+      if (reqPath === '/api/v1/broker/writes' && req.method === 'POST') {
+        const authRes = await authenticateHttpActor(req, { requireCsrf: true, requireSameOrigin: true });
+        if (!authRes.ok) {
+          res.writeHead(authRes.status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: authRes.status === 403 ? 'forbidden' : 'unauthorized', message: authRes.message }));
+          return;
+        }
+        if (!activeWriteBroker || activeStateStore?.standby) {
+          res.writeHead(activeStateStore?.standby ? 503 : 404, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: activeStateStore?.standby ? 'standby-writer' : 'not-found', message: 'Write broker unavailable' }));
+          return;
+        }
+        let body;
+        try { body = await readHttpJsonBody(req); }
+        catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, code: 'invalid-json', message: err.message }));
+          return;
+        }
+        try {
+          const out = await activeWriteBroker.submitExternalWrite({
+            grantId: body.grantId,
+            actor: authRes.actor.principal,
+            idempotencyKey: body.idempotencyKey,
+            target: body.target,
+            operation: body.operation,
+            payload: body.payload || {},
+            executeFn: writeReq => runBrokerProviderWrite(writeReq, authRes.actor),
+          });
+          res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: true, ...out }));
+        } catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: 'broker-write-error', message: err.message }));
+        }
+        return;
+      }
+      if (reqPath === '/api/v1/broker/reconcile' && req.method === 'POST') {
+        const authRes = await authenticateHttpActor(req, { requireCsrf: true, requireSameOrigin: true });
+        if (!authRes.ok) {
+          res.writeHead(authRes.status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: authRes.status === 403 ? 'forbidden' : 'unauthorized', message: authRes.message }));
+          return;
+        }
+        if (!isAdminActor(authRes.actor, statePolicy)) {
+          res.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: 'forbidden', message: 'Reconciling unknown writes requires admin role' }));
+          return;
+        }
+        if (!activeWriteBroker || activeStateStore?.standby) {
+          res.writeHead(activeStateStore?.standby ? 503 : 404, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: activeStateStore?.standby ? 'standby-writer' : 'not-found', message: 'Write broker unavailable' }));
+          return;
+        }
+        let body;
+        try { body = await readHttpJsonBody(req); }
+        catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, code: 'invalid-json', message: err.message }));
+          return;
+        }
+        try {
+          const intent = activeWriteBroker.reconcileUnknownOutcome(body.intentId, {
+            resolvedStatus: body.resolvedStatus,
+            evidence: body.evidence || {},
+          });
+          res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: true, intent }));
+        } catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: 'broker-reconcile-error', message: err.message }));
+        }
+        return;
+      }
+      if (reqPath === '/api/v1/broker/intents' && req.method === 'GET') {
+        const authRes = await authenticateHttpActor(req);
+        if (!authRes.ok) {
+          res.writeHead(authRes.status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: 'unauthorized', message: authRes.message }));
+          return;
+        }
+        if (!activeWriteBroker) {
+          res.writeHead(404, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: 'not-found', message: 'Write broker not configured' }));
+          return;
+        }
+        const admin = isAdminActor(authRes.actor, statePolicy);
+        let intents = activeWriteBroker.listIntents();
+        if (!admin) intents = intents.filter(i => i.actor === authRes.actor.principal);
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify({ ok: true, authorityIncarnation: activeWriteBroker.authorityIncarnation, intents }));
         return;
       }
       if (browserAuthHandler?.hasOidc && reqPath === '/auth/login' && req.method === 'GET') {
@@ -1368,12 +1657,38 @@ export function createGatewayHub({
     return nextInc;
   }
 
+  /**
+   * Opens or refreshes owned fence and broker handles at their latest persisted incarnation
+   * (used right after acquiring active writer ownership on startup or standby promotion) and
+   * advances both atomically so the promoted Hub holds usable, current authority handles.
+   */
+  function activateAuthority() {
+    if (ownsResourceFence && resourceFencePath) {
+      if (activeResourceFence) {
+        try { activeResourceFence.close(); } catch {}
+        activeResourceFence = null;
+      }
+      activeResourceFence = openResourceFence(resourceFencePath);
+    }
+    if (ownsWriteBroker && writeBrokerPath) {
+      if (activeWriteBroker) {
+        try { activeWriteBroker.close(); } catch {}
+        activeWriteBroker = null;
+      }
+      activeWriteBroker = openWriteBroker(writeBrokerPath);
+    }
+    if (!activeResourceFence && !activeWriteBroker) return null;
+    return advanceAuthorityIncarnation();
+  }
+
   return {
     server,
     stateStore: activeStateStore,
-    resourceFence: activeResourceFence,
-    writeBroker: activeWriteBroker,
+    get resourceFence() { return activeResourceFence; },
+    get writeBroker() { return activeWriteBroker; },
+    artifactStore: activeArtifactStore,
     advanceAuthorityIncarnation,
+    activateAuthority,
     reconcileLivePresence,
     listProviders,
     attachStdio(readable, writable) {
@@ -1441,6 +1756,10 @@ export function createGatewayHub({
       }
       return new Promise((resolve, reject) => {
         server.close(() => {
+          // Close owned artifact store ONLY after active HTTP requests finish draining.
+          if (ownsArtifactStore && activeArtifactStore) {
+            try { activeArtifactStore.close(); } catch (err) { if (!storeErr) storeErr = err; }
+          }
           if (storeErr) reject(storeErr);
           else resolve();
         });

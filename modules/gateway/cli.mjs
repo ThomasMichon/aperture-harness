@@ -774,6 +774,11 @@ export async function main(argv) {
               throw new Error('gateway-hub state.path must be a non-empty string');
             }
           }
+          if (c.artifactStoreDir !== undefined && c.artifactStoreDir !== null) {
+            if (typeof c.artifactStoreDir !== 'string' || !c.artifactStoreDir.trim()) {
+              throw new Error('gateway-hub artifactStoreDir must be a non-empty string');
+            }
+          }
           buildVerifierFromConfig(c.auth);
         },
       });
@@ -811,6 +816,10 @@ export async function main(argv) {
 
       const resourceFencePath = flags['resource-fence-db'] || cfg.resourceFencePath || null;
       const writeBrokerPath = flags['write-broker-db'] || cfg.writeBrokerPath || null;
+      const artifactStoreDir = flags['artifact-store-dir']
+        ? resolve(flags['artifact-store-dir'])
+        : (cfg.artifactStoreDir ? resolve(cfg.artifactStoreDir) : null);
+
       const hub = createGatewayHub({
         verifyAuth: buildVerifierFromConfig(cfg.auth),
         browserAuth: cfg.browserAuth === undefined ? null : cfg.browserAuth,
@@ -818,6 +827,7 @@ export async function main(argv) {
         path: cfg.path || '/gw',
         healthzMode,
         stateStore,
+        artifactStoreDir,
         statePolicy: stateCfg?.policy || {},
         providerPolicy: cfg.providerPolicy || {},
         hubMachineId: stateCfg?.machineId || 'gateway-hub',
@@ -830,21 +840,25 @@ export async function main(argv) {
         },
       });
       const addr = await hub.listen(cfg.port ?? 0, cfg.host || '127.0.0.1');
-      if (!stateStore?.standby && (hub.resourceFence || hub.writeBroker)) {
-        hub.advanceAuthorityIncarnation();
+      if (!stateStore?.standby && (resourceFencePath || writeBrokerPath || hub.resourceFence || hub.writeBroker)) {
+        hub.activateAuthority();
       }
       let promoteTimer = null;
       if (stateStore?.standby) {
+        let authorityActivated = !(resourceFencePath || writeBrokerPath || hub.resourceFence || hub.writeBroker);
         promoteTimer = setInterval(() => {
-          if (terminating || !stateStore || stateStore.closed || !stateStore.standby) {
+          if (terminating || !stateStore || stateStore.closed) {
             clearInterval(promoteTimer);
             promoteTimer = null;
             return;
           }
           try {
-            stateStore.promoteToWriter();
-            if (hub.resourceFence || hub.writeBroker) {
-              hub.advanceAuthorityIncarnation();
+            if (stateStore.standby) {
+              stateStore.promoteToWriter();
+            }
+            if (!authorityActivated) {
+              hub.activateAuthority();
+              authorityActivated = true;
             }
             hub.reconcileLivePresence();
             clearInterval(promoteTimer);

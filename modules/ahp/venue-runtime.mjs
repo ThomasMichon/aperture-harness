@@ -1,12 +1,116 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer as createHttpServer } from 'node:http';
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { homedir, hostname, tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { openPipeStream } from '../gateway/ssh-bridge.mjs';
 import { buildWorkerCredentialEnv } from '../gateway/write-broker.mjs';
+import { createVenueProcessBoundary } from './process-boundary.mjs';
+
+const CREDENTIAL_SENSITIVE_SEGMENTS = new Set([
+  '.ssh', '.gnupg', '.aws', '.azure', '.kube',
+  '.git-credentials', '.netrc', '.npmrc', '.pypirc',
+]);
+
+/**
+ * Detects whether the current process runs inside an OCI container boundary whose mount/user
+ * namespace excludes the host operator's credential files.
+ */
+export function isRunningInContainerBoundary({
+  env = process.env,
+  fileExists = existsSync,
+  readFile = readFileSync,
+} = {}) {
+  if (env.APERTURE_CONTAINER_BOUNDARY === '1') return true;
+  if (fileExists('/.dockerenv') || fileExists('/run/.containerenv')) return true;
+  try {
+    const cg = readFile('/proc/1/cgroup', 'utf8');
+    if (/(?:docker|podman|kubepods|containerd|libpod)/iu.test(cg)) return true;
+  } catch {}
+  return false;
+}
+
+function resolveNearestRealPath(absTarget) {
+  let cursor = absTarget;
+  const tail = [];
+  while (!existsSync(cursor)) {
+    const parent = dirname(cursor);
+    if (parent === cursor) break;
+    tail.unshift(cursor.slice(parent.length).replace(/^[/\\]+/u, ''));
+    cursor = parent;
+  }
+  const baseReal = existsSync(cursor) ? realpathSync(cursor) : cursor;
+  return tail.length > 0 ? join(baseReal, ...tail) : baseReal;
+}
+
+/**
+ * Enforces a strict filesystem boundary confining Venue file tools inside `workspaceRoot` and
+ * denying access to host credential directories (`~/.ssh`, `~/.config/gh`, `.git-credentials`, etc.).
+ */
+export function assertWorkspacePathSafe(rawPath, workspaceRoot, { realHomeDir = homedir() } = {}) {
+  if (typeof rawPath !== 'string' || rawPath.trim().length === 0) {
+    throw new Error('Tool path argument must be a non-empty string');
+  }
+  const realWorkspace = existsSync(workspaceRoot) ? realpathSync(workspaceRoot) : resolve(workspaceRoot);
+  const candidate = isAbsolute(rawPath) ? resolve(rawPath) : resolve(realWorkspace, rawPath);
+  const resolvedCandidate = resolveNearestRealPath(candidate);
+  const rel = relative(realWorkspace, resolvedCandidate);
+  if (rel.startsWith('..') || isAbsolute(rel)) {
+    throw new Error(`Venue filesystem boundary violation: path "${rawPath}" escapes workspace "${realWorkspace}"`);
+  }
+  const normalized = resolvedCandidate.replaceAll('\\', '/').toLowerCase();
+  const segments = normalized.split('/').filter(Boolean);
+  for (const seg of segments) {
+    if (CREDENTIAL_SENSITIVE_SEGMENTS.has(seg)) {
+      throw new Error(`Venue credential boundary violation: refusing access to sensitive segment "${seg}"`);
+    }
+  }
+  if (normalized.includes('/.config/gh') || normalized.includes('/appdata/roaming/github cli')) {
+    throw new Error('Venue credential boundary violation: refusing access to forge CLI credential store');
+  }
+  if (realHomeDir) {
+    const normHome = resolve(realHomeDir).replaceAll('\\', '/').toLowerCase();
+    for (const sensitive of ['/.ssh', '/.git-credentials', '/.netrc', '/.config/gh', '/.gnupg']) {
+      if (normalized === `${normHome}${sensitive}` || normalized.startsWith(`${normHome}${sensitive}/`)) {
+        throw new Error(`Venue credential boundary violation: refusing access to host credential path under "${sensitive}"`);
+      }
+    }
+  }
+  return resolvedCandidate;
+}
+
+/**
+ * Computes the allowed tool set for a Venue based on its OS credential isolation boundary.
+ * Unrestricted raw shell tools (`bash`/`powershell`) are projected ONLY inside an OS container or
+ * dedicated unprivileged OS account boundary (or when `unsafeAllowSameUserShell: true` is explicitly
+ * configured for local development, which marks the boundary as degraded).
+ */
+export function selectBoundarySafeNativeTools({
+  platform = process.platform,
+  containerIsolated = isRunningInContainerBoundary(),
+  dedicatedOsAccount = false,
+  unsafeAllowSameUserShell = false,
+} = {}) {
+  const fileTools = ['view', 'grep', 'glob', 'edit', 'create'];
+  const shellTools = platform === 'win32'
+    ? ['powershell', 'read_powershell']
+    : ['bash', 'read_bash'];
+  const hasOsCredentialBoundary = Boolean(containerIsolated || dedicatedOsAccount);
+  const credentialBoundary = containerIsolated
+    ? 'container'
+    : (dedicatedOsAccount
+      ? 'dedicated-account'
+      : (unsafeAllowSameUserShell ? 'degraded-same-user' : 'workspace-jailed-native'));
+  const includeShell = hasOsCredentialBoundary || Boolean(unsafeAllowSameUserShell);
+  return {
+    credentialBoundary,
+    hasOsCredentialBoundary,
+    shellToolsAllowed: includeShell,
+    nativeCandidates: includeShell ? [...fileTools, ...shellTools] : fileTools,
+  };
+}
 
 /**
  * Restores standard developer CLI directories (`git`, `gh`, `node`, user `.local/bin`) onto `PATH`
@@ -171,6 +275,10 @@ export async function startVenueRuntime({
   readOnlyToken = null,
   readOnlyCredentialHelper = null,
   isCustodyValid = null,
+  processBoundary = null,
+  containerIsolated = null,
+  dedicatedOsAccount = false,
+  unsafeAllowSameUserShell = false,
   onLog = null,
 } = {}) {
   if (!venueId || !prefix || !workspace) {
@@ -182,6 +290,13 @@ export async function startVenueRuntime({
   mkdirSync(workspace, { recursive: true });
   mkdirSync(stateDir, { recursive: true, mode: 0o700 });
   mkdirSync(workerHomeDir, { recursive: true, mode: 0o700 });
+  const boundary = processBoundary || createVenueProcessBoundary({ venueId });
+  const toolPolicy = selectBoundarySafeNativeTools({
+    platform: process.platform,
+    containerIsolated: containerIsolated ?? isRunningInContainerBoundary(),
+    dedicatedOsAccount,
+    unsafeAllowSameUserShell,
+  });
 
   // Build an allowlisted, Git-isolated read-only worker environment with an isolated HOME so Venue shells
   // never read ambient ~/.git-credentials, ~/.ssh, or repository-local credential helpers.
@@ -219,11 +334,13 @@ export async function startVenueRuntime({
       github: { useLoggedInUser: false },
     });
     await venueSdk.start();
+    const sdkPid = venueSdk?.process?.pid ?? venueSdk?.runtime?.pid ?? venueSdk?._process?.pid ?? null;
+    if (Number.isInteger(sdkPid) && sdkPid > 0) {
+      boundary.registerPid(sdkPid, { asProcessGroup: false });
+    }
 
     const listedTools = await venueSdk.rpc.tools.list({});
-    const nativeCandidates = process.platform === 'win32'
-      ? ['view', 'grep', 'glob', 'edit', 'create', 'powershell', 'read_powershell']
-      : ['view', 'grep', 'glob', 'edit', 'create', 'bash', 'read_bash'];
+    const nativeCandidates = toolPolicy.nativeCandidates;
 
     for (const tool of listedTools.tools || []) {
       if (!nativeCandidates.includes(tool.name)) continue;
@@ -672,6 +789,7 @@ export async function startVenueRuntime({
         // Refuse new tool admissions if detaching/superseded, custody/incarnation was revoked, or lease expired.
         if (!attRecord.admitting || !isCurrent()) return;
         if (typeof isCustodyValid === 'function' && !isCustodyValid()) {
+          boundary.terminateAll().catch(() => {});
           ahp.dispatch(execReq.chat, {
             type: 'chat/toolCallComplete',
             turnId: execReq.turnId,
@@ -712,6 +830,37 @@ export async function startVenueRuntime({
             try { parsedArgs = JSON.parse(rawInput.value); } catch { parsedArgs = {}; }
           } else {
             parsedArgs = rawInput;
+          }
+        }
+
+        // Enforce workspace filesystem & credential-path confinement on file/search tools.
+        if (['view', 'grep', 'glob', 'edit', 'create'].includes(mapped.nativeName)) {
+          try {
+            const pathFields = ['path', 'file_path', 'directory'];
+            for (const key of pathFields) {
+              if (typeof parsedArgs[key] === 'string' && parsedArgs[key].trim().length > 0) {
+                assertWorkspacePathSafe(parsedArgs[key], workspace);
+              }
+            }
+            if (typeof parsedArgs.paths === 'string' && parsedArgs.paths.trim().length > 0) {
+              assertWorkspacePathSafe(parsedArgs.paths, workspace);
+            } else if (Array.isArray(parsedArgs.paths)) {
+              for (const p of parsedArgs.paths) {
+                if (typeof p === 'string' && p.trim().length > 0) assertWorkspacePathSafe(p, workspace);
+              }
+            }
+          } catch (pathErr) {
+            ahp.dispatch(execReq.chat, {
+              type: 'chat/toolCallComplete',
+              turnId: execReq.turnId,
+              toolCallId: callId,
+              result: {
+                success: false,
+                pastTenseMessage: `Blocked ${toolName} outside workspace credential boundary`,
+                error: { message: pathErr.message },
+              },
+            });
+            return;
           }
         }
 
@@ -936,10 +1085,28 @@ export async function startVenueRuntime({
     }
   }
 
+  // Background custody watchdog: if Gateway advances authority incarnation or revokes custody
+  // while an asynchronous shell/process is running, immediately terminate the entire process boundary.
+  let custodyWatchdog = null;
+  if (typeof isCustodyValid === 'function') {
+    custodyWatchdog = setInterval(() => {
+      if (!isCustodyValid()) {
+        clearInterval(custodyWatchdog);
+        custodyWatchdog = null;
+        for (const att of activeAttachments.values()) att.admitting = false;
+        boundary.terminateAll().catch(() => {});
+        detach({ force: true }).catch(() => {});
+      }
+    }, 1000);
+    custodyWatchdog.unref();
+  }
+
   return {
     venueId,
     prefix,
     workspace,
+    processBoundary: boundary,
+    credentialBoundary: toolPolicy.credentialBoundary,
     tools: projectedTools.map(t => t.name),
     attach,
     reconcileAttachment,
@@ -963,6 +1130,9 @@ export async function startVenueRuntime({
         workspace,
         repo,
         branch,
+        credentialBoundary: toolPolicy.credentialBoundary,
+        boundaryId: boundary.boundaryId,
+        livePids: boundary.getLivePids(),
         tools: projectedTools.map(t => t.name),
         venueModelRequests,
         attachedSessions: [...activeAttachments.keys()],
@@ -970,9 +1140,19 @@ export async function startVenueRuntime({
       };
     },
     async dispose() {
-      await detach({ force: true });
-      try { await venueSdk.stop(); } catch {}
+      if (custodyWatchdog) {
+        clearInterval(custodyWatchdog);
+        custodyWatchdog = null;
+      }
+      const errors = [];
+      try { await detach({ force: true }); } catch (err) { errors.push(`detach: ${err?.message || err}`); }
+      // Never suppress SDK stop or process-boundary termination failures: callers must retain custody!
+      try { await venueSdk.stop(); } catch (err) { errors.push(`venueSdk.stop: ${err?.message || err}`); }
+      try { await boundary.terminateAll(); } catch (err) { errors.push(`processBoundary.terminateAll: ${err?.message || err}`); }
       try { await new Promise(r => dummyServer.close(() => r())); } catch {}
+      if (errors.length > 0) {
+        throw new Error(`Venue "${venueId}" shutdown failed (custody must remain held): ${errors.join('; ')}`);
+      }
     },
   };
 }
