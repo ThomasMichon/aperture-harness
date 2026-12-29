@@ -1142,7 +1142,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
       const current = db.prepare('SELECT doc_json FROM compute_intents WHERE intent_id = ?').get(intent.intentId);
       if (current?.doc_json !== JSON.stringify(intent)) continue;
       const reconcilableStatuses = UNRESOLVED_INTENT_STATUSES;
-      const expired = Date.parse(intent.expiresAt) <= nowMs();
+      const billableExpired = (intent.tier === 'B' || intent.tier === 'C') && Date.parse(intent.expiresAt) <= nowMs();
       const providerOperationsSettled = isTerminalAbsence(found) || (found?.operationsSettled === true
         && (!intent.providerOperation || found.settledOperationId === intent.providerOperation.operationId));
       const clearProviderOperation = providerOperationsSettled ? { providerOperation: null } : {};
@@ -1151,7 +1151,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
       const resourceUnconfirmed = !found || (found.exists === false && !isTerminalAbsence(found));
       const waitingForEvidence = (intent.status === 'pending-create' && operationUnsettled)
         || (intent.status === 'awaiting-interactive' && (operationUnsettled || resourceUnconfirmed));
-      if (expired && waitingForEvidence) {
+      if (billableExpired && waitingForEvidence) {
         const ex = saveIntentIfStatusIn(intent, intent.status, {
           status: 'billing-exception',
           providerHandle,
@@ -1183,7 +1183,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
           continue;
         }
         // Preserve unexpired awaiting-interactive intents while browser login/MFA is pending before VM creation!
-        if (intent.status === 'awaiting-interactive' && !expired) {
+        if (intent.status === 'awaiting-interactive' && !billableExpired) {
           if (intent.providerOperation) saveIntentIfStatusIn(intent, reconcilableStatuses, clearProviderOperation, assertWritable);
           continue;
         }
@@ -1199,7 +1199,8 @@ export function openComputePoolStore(dbPath = ':memory:', {
         continue;
       }
 
-      const healthyAndUsable = intent.status !== 'billing-exception' && intent.status !== 'cleaning-up' && found.state === 'running' && !expired && found.unused !== true;
+      const healthyAndUsable = intent.status !== 'billing-exception' && intent.status !== 'cleaning-up'
+        && found.state === 'running' && !billableExpired && found.unused !== true;
       if (healthyAndUsable) {
         try {
           const done = finalizeProvisionedInstance(intent, profile, found, {
@@ -1220,7 +1221,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
       }
 
       // Keep unexpired VMs that are still starting/provisioning pending rather than permanently failing them!
-      if (intent.status !== 'billing-exception' && !expired && (found.state === 'starting' || found.state === 'pending' || found.state === 'provisioning')) {
+      if (intent.status !== 'billing-exception' && !billableExpired && (found.state === 'starting' || found.state === 'pending' || found.state === 'provisioning')) {
         saveIntentIfStatusIn(intent, ['pending-create', 'awaiting-interactive'], {
           providerHandle,
           ...clearProviderOperation,
@@ -1229,7 +1230,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
       }
 
       // Preserve unexpired awaiting-interactive intents when the VM is stopped unless explicitly flagged unused!
-      if (intent.status === 'awaiting-interactive' && !expired && found.state === 'stopped' && found.unused !== true) {
+      if (intent.status === 'awaiting-interactive' && !billableExpired && found.state === 'stopped' && found.unused !== true) {
         saveIntentIfStatusIn(intent, 'awaiting-interactive', {
           providerHandle,
           ...clearProviderOperation,
@@ -1288,7 +1289,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
         providerHandle,
         ...clearProviderOperation,
         billingException: {
-          reason: expired ? 'Provisional cloud VM expired without preauthorized cleanup' : `Orphaned provisional VM found in state "${found.state || 'unknown'}"`,
+          reason: billableExpired ? 'Provisional cloud VM expired without preauthorized cleanup' : `Orphaned provisional VM found in state "${found.state || 'unknown'}"`,
           providerState: found.state || 'unknown',
           stoppedIsNotZeroCost: true,
           actionRequired: 'Delete or adopt provisional cloud VM; note that a stopped VM is not necessarily zero-cost.',

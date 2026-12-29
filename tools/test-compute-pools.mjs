@@ -1247,6 +1247,39 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     }
   });
 
+  test('Safe-Start pauses deletion after an in-flight compute lookup', async t => {
+    const pools = openComputePoolStore();
+    let autonomyPaused = false;
+    const stateStore = createGatewayStateStore({ statePath: null, isAutonomyPaused: () => autonomyPaused });
+    t.after(() => { stateStore.close(); pools.close(); });
+    const profileId = 'safe-start-cleanup';
+    pools.upsertProfile({ profileId, tier: 'C', estimatedCostUsd: 1, cleanupPreauthorized: true });
+    await pools.provisionCompute({
+      profileId, idempotencyKey: 'pending-vm',
+      driver: { create: async () => ({ status: 'pending-create', providerHandle: 'retained-vm', operationsSettled: true }) },
+    });
+    const started = Promise.withResolvers();
+    const observation = Promise.withResolvers();
+    const deleteProvisional = t.mock.fn(async () => ({ deleted: true }));
+    const hub = createGatewayHub({
+      stateStore, computePoolStore: pools, verifyAuth: async () => ({ ok: false }),
+      getComputeDriver: () => ({
+        lookupByCorrelation: () => { started.resolve(); return observation.promise; },
+        deleteProvisional,
+      }),
+    });
+    try {
+      await started.promise;
+      autonomyPaused = true;
+      observation.resolve({ state: 'stopped', unused: true });
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(deleteProvisional.mock.callCount(), 0);
+      assert.equal(pools.listIntents()[0].status, 'pending-create');
+    } finally {
+      await hub.close();
+    }
+  });
+
   test('[os-boundary] damaged and future compute stores do not prevent Hub startup', async t => {
     const dir = mkdtempSync(join(tmpdir(), 'ap-bad-compute-'));
     const path = join(dir, 'pools.sqlite');
@@ -2466,6 +2499,33 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     const adoption = await store.reconcileProvisionalIntents({ lookupByCorrelation: driver.lookupByCorrelation });
     assert.equal(adoption.resumed[0].instance.providerHandle, 'vm-handle');
     assert.equal((await store.provisionCompute(request)).status, 'ready');
+  });
+
+  test('reconciliation adopts a running Tier A resource after intent expiry without recreating it', async t => {
+    let clock = Date.now();
+    const pools = openComputePoolStore(':memory:', { nowMs: () => clock });
+    t.after(() => pools.close());
+    for (const engine of ['podman', 'worktree']) {
+      const profileId = `expired-${engine}`;
+      pools.upsertProfile({ profileId, tier: 'A', engine });
+      const create = t.mock.fn(async () => { throw new Error('Lost create response'); });
+      const request = { profileId, idempotencyKey: `${engine}-create`, ttlSec: 60, driver: { create } };
+      await assert.rejects(pools.provisionCompute(request), /lost create response/iu);
+      const [pending] = pools.listIntents({ profileId });
+      clock = Date.parse(pending.expiresAt) + 1_000;
+      const result = await pools.reconcileProvisionalIntents({
+        profileId,
+        lookupByCorrelation: async ({ correlationId }) => {
+          assert.equal(correlationId, pending.correlationId);
+          return { exists: true, state: 'running', providerHandle: `${engine}-original` };
+        },
+      });
+      assert.deepEqual(result.billingExceptions, []);
+      assert.equal(result.resumed[0].intent.intentId, pending.intentId);
+      assert.equal(result.resumed[0].instance.providerHandle, `${engine}-original`);
+      assert.equal((await pools.provisionCompute(request)).instance.instanceId, result.resumed[0].instance.instanceId);
+      assert.equal(create.mock.callCount(), 1);
+    }
   });
 
   test('expired interactive intents retain resources and operation evidence until the provider can confirm cleanup', async t => {
