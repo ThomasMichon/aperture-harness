@@ -918,6 +918,13 @@ describe('aperture vault: thin host auth relay, policy, overlays & MCP proxy', (
 
     // Long-expiry (> maxTtlSec) token is capped to maxTtlSec under allowReusable: true,
     // and flipping allowReusable -> false does not serve the cached reusable token.
+    const longProviderRegistry = {
+      'long-exp': {
+        id: 'long-exp',
+        kind: 'custom',
+        getToken: () => ({ ok: true, token: 'long-lived-api-tok', ttlSec: 86_400 }),
+      },
+    };
     const longExpRelay = createVaultRelay({
       config: {
         schemaVersion: 1,
@@ -931,13 +938,7 @@ describe('aperture vault: thin host auth relay, policy, overlays & MCP proxy', (
           }),
         },
       },
-      providerRegistry: {
-        'long-exp': {
-          id: 'long-exp',
-          kind: 'custom',
-          getToken: () => ({ ok: true, token: 'long-lived-api-tok', ttlSec: 86_400 }),
-        },
-      },
+      providerRegistry: longProviderRegistry,
     });
     const capped = await longExpRelay.handleRequest({ op: 'token', bindingId: 'long-api', targetUrl: 'https://api.example.org/v1' });
     assert.equal(capped.ok, true);
@@ -955,6 +956,7 @@ describe('aperture vault: thin host auth relay, policy, overlays & MCP proxy', (
           }),
         },
       },
+      providerRegistry: longProviderRegistry,
     });
     const tightened = await longExpRelay.handleRequest({ op: 'token', bindingId: 'long-api', targetUrl: 'https://api.example.org/v1' });
     assert.equal(tightened.ok, false);
