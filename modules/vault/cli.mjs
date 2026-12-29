@@ -306,6 +306,9 @@ export async function main(argv) {
       ...(flags['allow-insecure-loopback'] !== undefined
         ? { allowInsecureLoopback: parseBoolFlag(flags['allow-insecure-loopback'], 'allow-insecure-loopback') }
         : {}),
+      ...(flags['allow-reusable'] !== undefined
+        ? { allowReusable: parseBoolFlag(flags['allow-reusable'], 'allow-reusable') }
+        : {}),
       params: parseParamFlags(flags.param),
     });
     console.log(JSON.stringify({ event: 'vault-bound', configPath, binding: redactVaultObject(saved) }, null, 2));
