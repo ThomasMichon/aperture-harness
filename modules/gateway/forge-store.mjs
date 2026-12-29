@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync, closeSync, existsSync, mkdirSync, openSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import { createRequire } from 'node:module';
+import { assertSafeDatabasePaths } from './forum-store.mjs';
 import {
   ALLOWED_MERGE_METHODS,
   ALLOWED_REPO_ROLES,
@@ -81,6 +82,10 @@ export function openForgeStore(dbPath = ':memory:', {
   } catch (err) {
     throw new Error('The forge store requires node:sqlite (Node.js 22.13+, or 22.5+ with --experimental-sqlite)', { cause: err });
   }
+  if (dbPath !== ':memory:') {
+    dbPath = resolve(dbPath);
+    assertSafeDatabasePaths(dbPath, makeError);
+  }
   if (dbPath !== ':memory:' && existsSync(dbPath)) {
     const probe = new DatabaseSync(dbPath, { readOnly: true });
     try {
@@ -97,6 +102,7 @@ export function openForgeStore(dbPath = ':memory:', {
   if (dbPath !== ':memory:') {
     const dir = dirname(dbPath);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
+    assertSafeDatabasePaths(dbPath, makeError);
     if (!existsSync(dbPath) && process.platform !== 'win32') {
       try {
         const fd = openSync(dbPath, 'wx', 0o600);
@@ -1497,6 +1503,9 @@ export function openForgeStore(dbPath = ':memory:', {
           explicitBinding: explicitBinding || desc.accountBinding || null,
           prProfile: current.prProfile,
         }));
+        if (remote?.prId !== parsed.prId || remote.repoKey !== parsed.repoKey || remote.number !== parsed.number) {
+          throw makeError('forge-invalid-response', 'The forge update response does not match the requested pull request');
+        }
         // Metadata-only update responses do not include reviews; preserve the recorded reviews and decision.
         const retainedReviews = current.reviews || [];
         const { reviewDecision } = computeReviewDecision(retainedReviews, remote.author || current.author);
@@ -1968,7 +1977,7 @@ export function openForgeStore(dbPath = ':memory:', {
       } else if (SHARED_WAIT_ERROR_CODES.has(err?.code)) {
         for (const subscriber of [...job.subscribers]) subscriber.onError(err);
       } else if (ACTOR_WAIT_ERROR_CODES.has(err?.code)) {
-        if (err.code === 'forbidden' || err.code === 'vault-credential-unavailable') {
+        if (err.code !== 'forge-auth-failed') {
           pollDeadlines.delete(prKey);
           if (pollDeadlines.get(group.key) === budgetDeadline) pollDeadlines.delete(group.key);
         }

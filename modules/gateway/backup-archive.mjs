@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import { DEFAULT_MAX_OBJECT_BYTES, DEFAULT_STORE_BUDGET_BYTES, openArtifactStore } from './artifact-store.mjs';
 import { openWorkingWiki } from './working-wiki.mjs';
-import { FORUM_STORE_SCHEMA_VERSION, snapshotForumDatabase, snapshotSqliteDatabase } from './forum-store.mjs';
+import { assertSafeDatabasePaths, FORUM_STORE_SCHEMA_VERSION, snapshotForumDatabase, snapshotSqliteDatabase } from './forum-store.mjs';
 import { FORGE_SCHEMA_VERSION } from './forge-normalize.mjs';
 import { openRoutinesAndInboxStore, snapshotRoutinesDatabase } from './routines-and-inbox.mjs';
 import { acquireGatewayFileLock, assertNoInterruptedRestore, resumeGuardPath } from './state-store.mjs';
@@ -1282,6 +1282,7 @@ export async function createWholeSystemBackup({
       try {
         const path = packed ? nextStageFile() : join(stageDir, 'snapshot.sqlite');
         const { DatabaseSync } = await import('node:sqlite');
+        assertSafeDatabasePaths(source);
         forgeIdentity = statSync(source, { bigint: true });
         forgeProbe = new DatabaseSync(source, { readOnly: true });
         forgeVersion = forgeProbe.prepare('PRAGMA data_version').get().data_version;
@@ -1313,12 +1314,12 @@ export async function createWholeSystemBackup({
         || forumProbe.prepare('PRAGMA data_version').get().data_version !== forumVersion) {
         throw new Error('Consistent cross-tier backup cut aborted: Forum SQLite changed during snapshot');
       }
-      if (forgeProbe) {
-        const latest = statSync(forgeSource, { bigint: true });
-        if (latest.dev !== forgeIdentity.dev || latest.ino !== forgeIdentity.ino
-          || forgeProbe.prepare('PRAGMA data_version').get().data_version !== forgeVersion) {
-          throw new Error('Consistent cross-tier backup cut aborted: Forge SQLite changed during snapshot');
-        }
+    }
+    if (forgeProbe) {
+      const latest = statSync(forgeSource, { bigint: true });
+      if (latest.dev !== forgeIdentity.dev || latest.ino !== forgeIdentity.ino
+        || forgeProbe.prepare('PRAGMA data_version').get().data_version !== forgeVersion) {
+        throw new Error('Consistent cross-tier backup cut aborted: Forge SQLite changed during snapshot');
       }
     }
 
@@ -1790,6 +1791,15 @@ async function validateArchivedForge(path) {
     if (version !== String(FORGE_SCHEMA_VERSION)) throw new Error('Unsupported archived Forge SQLite schema version');
     const checks = db.prepare('PRAGMA quick_check').all();
     if (checks.length !== 1 || checks[0].quick_check !== 'ok') throw new Error('Archived Forge SQLite integrity check failed');
+    return db.prepare("SELECT pr_id, repo_key, number, doc_json FROM prs WHERE state = 'open' ORDER BY pr_id").all()
+      .map(row => ({
+        itemId: row.pr_id,
+        kind: 'pr',
+        repo: row.repo_key,
+        prNumber: row.number,
+        expectedHeadSha: JSON.parse(row.doc_json).headSha || null,
+        status: 'pending-reconciliation',
+      }));
   } finally { db.close(); }
 }
 
@@ -2775,7 +2785,7 @@ async function restoreVerifiedWholeSystemBackup({
     const path = join(absTarget, `.restore-forge-${randomBytes(4).toString('hex')}.sqlite`);
     stagedTempFiles.push(path);
     await writeSourceAsync(path, payloadSource(payloads.forgeSqliteB64));
-    await runRestoreStage('forge', { path });
+    openExternalRefs.push(...await runRestoreStage('forge', { path }));
     stagedPublications.push({
       stagePath: path, targetPath: forgeOut,
       sidecarTargets: ['-wal', '-shm', '-journal'].map(suffix => `${forgeOut}${suffix}`),

@@ -591,7 +591,7 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     const forgePath = `${statePath}.forges.sqlite`;
     const forge = openForgeStore(forgePath, { allowOfflineSimulation: true });
     forge.bindGatewayState(state);
-    const args = { repo: 'github:github.com/example/app', title: 'Feature', headRef: 'feature', threadId: 'worker', idempotencyKey: 'same-open' };
+    const args = { repo: 'github:github.com/example/app', title: 'Feature', headRef: 'feature', headSha: 'archived-head', threadId: 'worker', idempotencyKey: 'same-open' };
     let opened;
     try {
       state.upsertSession({ sessionId: 'worker', machineId: 'example-machine', owner: 'writer' });
@@ -608,6 +608,24 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     assert.ok(backup.manifest.forge.sizeBytes > 0);
     const restored = await restoreWholeSystemBackup({ backupKey, archivePath: outputPath, targetDir: join(dir, 'restored') });
     assert.equal(restored.paths.forgeStorePath, `${restored.paths.tier1Path}.forges.sqlite`);
+    assert.equal(restored.recoveryState.forgeReconciliationCompleted, false);
+    assert.deepEqual(restored.recoveryState.externalRefs, [{
+      itemId: opened.pr.prId, kind: 'pr', repo: args.repo, prNumber: 1,
+      expectedHeadSha: args.headSha, status: 'pending-reconciliation',
+    }]);
+    const reconcile = headSha => reconcileRestoredGateway({
+      recoveryStatePath: restored.paths.recoveryStatePath,
+      probeForgeState: async ({ repo, prNumber }) => {
+        assert.equal(repo, args.repo);
+        assert.equal(prNumber, 1);
+        return { state: 'open', headSha };
+      },
+    });
+    const diverged = await reconcile('changed-head');
+    assert.equal(diverged.recoveryState.externalRefs[0].status, 'ambiguous-delta');
+    const matched = await reconcile(args.headSha);
+    assert.equal(matched.recoveryState.forgeReconciliationCompleted, true);
+    assert.deepEqual(matched.unresolvedDeltas, []);
     const hub = createGatewayHub({
       verifyAuth: async () => ({ ok: true, principal: 'writer' }),
       statePath: restored.paths.tier1Path, recoveryStatePath: restored.paths.recoveryStatePath,
@@ -621,6 +639,33 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
       assert.equal(events[0].cursor, opened.cursor);
       assert.equal(events[0].eventType, 'pr.opened');
     } finally { await hub.close(); }
+  });
+
+  test('[os-boundary] a Forge-only backup rejects a Forge write during snapshot capture', async t => {
+    const dir = makeTmp('backup-forge-drift-');
+    const forgeStorePath = join(dir, 'forges.sqlite');
+    const forge = openForgeStore(forgeStorePath);
+    t.after(() => forge.close());
+    const fs = createRequire(import.meta.url)('node:fs');
+    const read = fs.readFileSync;
+    let changed = false;
+    const snapshotRead = t.mock.method(fs, 'readFileSync', (path, ...args) => {
+      const data = read(path, ...args);
+      if (typeof path === 'string' && path.includes('apbk-forge-') && path.endsWith('snapshot.sqlite') && !changed) {
+        changed = true;
+        forge.upsertProject({ projectId: 'concurrent' });
+      }
+      return data;
+    });
+    syncBuiltinESMExports();
+    try {
+      await assert.rejects(createWholeSystemBackup({ backupKey: randomBytes(32), forgeStorePath }),
+        /Forge SQLite changed during snapshot/u);
+      assert.equal(changed, true);
+    } finally {
+      snapshotRead.mock.restore();
+      syncBuiltinESMExports();
+    }
   });
 
   describe('Forum and CAS backup coordination', () => {

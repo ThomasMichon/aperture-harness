@@ -44,6 +44,8 @@ Whole-system backup also captures the default Routines and Inbox SQLite database
 
 Whole-system backup includes the default Forge SQLite database when it exists. Use `--forge-store-path <path>` if Gateway configures another location. Restore writes the forge database next to the restored Tier 1 JSON file as `<state-file>.forges.sqlite`, preserving PR snapshots, cursor events, and retry checkpoints. Gantry uses the restored path while retaining the current Vault binding configuration.
 
+Safe-Start recovery checks archived open pull requests against live forge state, even when no Gateway task refers to them. Use the repository key and pull request number from `externalRefs` when supplying forge probe results.
+
 After a restored Hub passes its health check, Gantry records its state binding for that fleet role. Later deployments keep using the restored state directory and Working Wiki, and take authorization policy from the current fleet configuration. If the state directory disappears or its recovery epoch changes, deployment stops rather than starting with empty state. During recovery, automatic Forum sweeps and Wiki distillation stay paused; explicit operator repair remains available. An open pull request, worktree, or repository without a saved head SHA needs operator triage before unattended work resumes.
 
 Sink retention counts only archives that authenticate with an available backup key. It leaves archives with missing keys or invalid authentication untouched and never prunes the requested output of the current backup. Directory sinks accept only byte-identical retries against an existing archive ID when no key is available.

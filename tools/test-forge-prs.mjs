@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -876,7 +876,7 @@ test('forge writes roll back if the Gateway lease fails at commit and never hold
   } finally { store.close(); }
 });
 
-test('a Gateway backup restores the configured forge database and completed PR retry checkpoints', async () => {
+test('[os-boundary] a Gateway backup restores the configured forge database and completed PR retry checkpoints', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'forge-backup-'));
   const file = join(dir, 'custom.sqlite');
   const statePath = join(dir, 'gateway.json');
@@ -987,6 +987,38 @@ test('terminal snapshots and cursor rows commit or roll back together before cla
   }
 });
 
+test('a PR update rejects a different identity without touching either snapshot or claim', async () => {
+  const state = createGatewayStateStore({ statePath: null });
+  let nextNumber = 0;
+  const adapter = {
+    async openPr(repo) {
+      return { ...normalizePrId(repo, ++nextNumber), state: 'open', title: `PR ${nextNumber}` };
+    },
+    async updatePr(repo) {
+      return { ...normalizePrId(repo, 2), state: 'closed', title: 'Unexpected result' };
+    },
+  };
+  const store = openForgeStore(':memory:', { adapterRegistry: { getAdapter: () => adapter } });
+  store.bindGatewayState(state);
+  try {
+    store.upsertRepo(github);
+    const opened = [];
+    for (const threadId of ['thread-1', 'thread-2']) {
+      state.upsertSession({ sessionId: threadId, machineId: 'example-machine', owner: threadId });
+      opened.push(await store.openPr({ repo: github.repoKey, threadId, title: 'Feature', headRef: threadId }));
+    }
+    const [first, second] = opened;
+    const snapshot = entry => store.getPr(entry.pr.prId);
+    const before = await Promise.all(opened.map(snapshot));
+    await assert.rejects(store.updatePr({ prId: first.pr.prId, title: 'New title' }), { code: 'forge-invalid-response' });
+    assert.deepEqual(await Promise.all(opened.map(snapshot)), before);
+    assert.equal(state.getClaim(second.claim.claimId).status, 'requires-settlement');
+  } finally {
+    store.close();
+    state.close();
+  }
+});
+
 test('a claim transfer during a forge read does not lose the stored merge event', async () => {
   const state = createGatewayStateStore({ statePath: null });
   const merged = Promise.withResolvers();
@@ -1053,6 +1085,33 @@ test('background reconciliation restores a closed PR claim when the forge reopen
   } finally {
     store.close();
     state.close();
+  }
+});
+
+test('[os-boundary] Forge refuses linked SQLite paths without touching the target', t => {
+  const root = mkdtempSync(join(tmpdir(), 'forge-links-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dir = mkdtempSync(join(root, 'unowned-'));
+  const target = join(dir, 'unowned.sqlite');
+  writeFileSync(target, 'Original file content');
+  const linkedDir = join(root, 'linked-directory');
+  symlinkSync(dir, linkedDir, 'junction');
+  assert.throws(() => openForgeStore(join(linkedDir, 'new.sqlite')), { code: 'unsafe-path' });
+  assert.equal(existsSync(join(dir, 'new.sqlite')), false);
+
+  for (const suffix of ['', '-wal', '-shm', '-journal']) {
+    const file = join(root, `forge-${suffix.length}.sqlite`);
+    try {
+      symlinkSync(target, `${file}${suffix}`, 'file');
+    } catch (err) {
+      if (process.platform === 'win32' && ['EPERM', 'EACCES'].includes(err.code)) {
+        t.diagnostic('Windows runner does not allow file symlinks; verified the directory junction');
+        break;
+      }
+      throw err;
+    }
+    assert.throws(() => openForgeStore(file), { code: 'unsafe-path' });
+    assert.equal(readFileSync(target, 'utf8'), 'Original file content');
   }
 });
 
@@ -1186,7 +1245,7 @@ test('Hub Vault streams honor requester scope, preserve split UTF-8 and reject o
 });
 
 test('shared permanent poll errors reach every same-PR subscriber but authorization errors do not', async () => {
-  for (const code of ['vault-binding-unconfigured', 'forbidden']) {
+  for (const code of ['vault-binding-unconfigured', 'forbidden', 'policy_denied', 'sign_in_required']) {
     const started = Promise.withResolvers();
     const release = Promise.withResolvers();
     const adapter = {
@@ -1210,10 +1269,11 @@ test('shared permanent poll errors reach every same-PR subscriber but authorizat
       const first = assert.rejects(store.waitForPrEvents(args), { code });
       await started.promise;
       const secondWait = store.waitForPrEvents(args);
-      const second = code === 'forbidden' ? secondWait : assert.rejects(secondWait, { code });
+      const sharedFailure = code === 'vault-binding-unconfigured';
+      const second = sharedFailure ? assert.rejects(secondWait, { code }) : secondWait;
       release.resolve();
       await first;
-      if (code === 'forbidden') assert.equal((await second).events[0].eventType, 'pr.closed');
+      if (!sharedFailure) assert.equal((await second).events[0]?.eventType, 'pr.closed', code);
       else await second;
     } finally {
       release.resolve();

@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { canonicalGitHubSshEndpoint } from './forge-normalize.mjs';
 import { assertValidName } from './protocol.mjs';
 import { assertValidVenuePrefix } from './state-ahp.mjs';
 import {
@@ -266,7 +267,10 @@ export function normalizeRepoKey(input, { defaultForgeKind = 'github', defaultHo
     const repo = parts[parts.length - 1];
     const owner = parts[parts.length - 2];
     const basePath = parts.length > 2 ? parts.slice(0, -2).join('/') : null;
-    return normalizeRepoKey({ forgeKind, host: hostPart, port, basePath, owner, repo });
+    // Older Blueprints kept the SSH alias in source keys without a transport field.
+    const githubSshEndpoint = forgeKind === 'github'
+      && canonicalGitHubSshEndpoint({ host: hostPart, port, transport: 'ssh', basePath });
+    return normalizeRepoKey({ forgeKind, ...(githubSshEndpoint || { host: hostPart, port }), basePath, owner, repo });
   }
 
   // 3. SCP-style SSH remote: `<user>@<host>:owner/repo.git` or `<user>@<ado-ssh-host>:v3/org/project/repo`
@@ -322,6 +326,8 @@ export function normalizeRepoKey(input, { defaultForgeKind = 'github', defaultHo
     const repo = segs[segs.length - 1];
     const owner = segs[segs.length - 2];
     const basePath = segs.length > 2 ? segs.slice(0, -2).join('/') : null;
+    const githubSshEndpoint = canonicalGitHubSshEndpoint({ host, port, transport: parsed.protocol.slice(0, -1), basePath });
+    if (githubSshEndpoint) return normalizeRepoKey({ forgeKind: 'github', ...githubSshEndpoint, owner, repo });
     return normalizeRepoKey({ forgeKind: inferredForge, host, port, basePath, owner, repo });
   }
 

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { generateKeyPairSync, sign as cryptoSign } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer as createTcpServer } from 'node:net';
@@ -7,6 +8,7 @@ import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { after, before, describe, test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
 import {
   canonicalJson, createAdminGrantVerifier, createAutheliaVerifier, createJwtVerifier,
   createMultiVerifier, createStaticTokenVerifier, generateAdminKeyPair, signAdminGrant,
@@ -31,6 +33,24 @@ function makeSignedJwt(privateKeyObj, claims, alg = 'EdDSA') {
   const sig = cryptoSign(alg === 'RS256' ? 'sha256' : null, input, privateKeyObj).toString('base64url');
   return `${header}.${payload}.${sig}`;
 }
+
+test('[os-boundary] gateway proxy-ssh forwards stdin and stdout through its configured transport', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'proxy-ssh-test-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const pipe = process.platform === 'win32' ? defaultConnectorPipe(`missing-test-${process.pid}`) : join(dir, 'missing.sock');
+  const backend = createTcpServer(socket => socket.once('data', data => socket.end(Buffer.concat([Buffer.from('SSH:'), data]))));
+  await new Promise(resolve => backend.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => backend.close(resolve)));
+  const cli = fileURLToPath(new URL('../modules/gateway/cli.mjs', import.meta.url));
+  const stdout = await new Promise((resolve, reject) => {
+    const child = execFile(process.execPath, [cli, 'proxy-ssh', '--pipe', pipe, '--machine', 'example-machine',
+      '--fallback-host', '127.0.0.1', '--fallback-port', String(backend.address().port)], { timeout: 5000 },
+    (err, output) => err ? reject(err) : resolve(output));
+    child.stdin.on('error', reject);
+    child.stdin.end('client-handshake');
+  });
+  assert.equal(stdout, 'SSH:client-handshake');
+});
 
 function collectOnce(stream, expectedLen) {
   return new Promise((resolve, reject) => {

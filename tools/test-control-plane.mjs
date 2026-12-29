@@ -65,6 +65,54 @@ async function startFixtureHub(tmp, options = {}) {
   return { hub, wsUrl: `ws://127.0.0.1:${addr.port}/gw` };
 }
 
+test('venue.commission accepts the repos.resolve key for new and previously stored GitHub SSH aliases', async t => {
+  const state = createGatewayStateStore({ statePath: null });
+  const forge = openForgeStore(':memory:');
+  t.after(() => { forge.close(); state.close(); });
+  const control = createControlPlane({
+    stateStore: state,
+    getForgeStore: () => forge,
+    listLiveProviders: ({ machineId }) => [{ machineId, service: 'venue-allocator', role: 'provider' }],
+    openHubStream: async ({ machineId }) => {
+      let onData;
+      return {
+        ok: true, providerMachineId: machineId, providerRole: 'provider', providerGeneration: 1,
+        stream: {
+          onData(callback) { onData = callback; },
+          onClose() {},
+          end() {},
+          write() {
+            queueMicrotask(() => onData(Buffer.from(`${JSON.stringify({
+              ok: true, venueId: `v-${machineId}`, prefix: 'demo', workspace: '/workspace/example', tools: [],
+            })}\n`)));
+          },
+        },
+      };
+    },
+  });
+  const dispatch = (op, params) => control.dispatch({ op, params }, { principal: 'operator', roles: ['admin'] });
+  const sshUrl = new URL('ssh://ssh.github.com:443/example/app.git');
+  sshUrl.username = 'git';
+  const remote = sshUrl.href;
+  const declared = await dispatch('blueprint.reconcile', {
+    blueprint: { schemaVersion: 1, machines: [{ machineId: 'new-node' }],
+      venueSources: [{ sourceId: 'new-src', machineId: 'new-node', repo: remote, defaultPrefix: 'demo' }] },
+  });
+  assert.equal(declared.ok, true, declared.message);
+  state.upsertVenueSource({
+    sourceId: 'old-src', machineId: 'old-node', kind: 'worktree-root', repo: 'example/app', defaultPrefix: 'demo',
+    metadata: { blueprintManaged: true, repoKey: 'github:ssh.github.com:443/example/app', role: 'writable' },
+  });
+  const { result: { repoKey } } = await dispatch('repos.resolve', { repo: remote });
+  assert.equal(state.getVenueSource('new-src').metadata.repoKey, repoKey);
+  for (const machineId of ['new-node', 'old-node']) {
+    const commissioned = await dispatch('venue.commission', { repoKey, machineId });
+    assert.equal(commissioned.ok, true, commissioned.message);
+    assert.equal(commissioned.result.status, 'ready');
+    assert.equal(commissioned.result.sourceId, machineId.replace('-node', '-src'));
+  }
+});
+
 test('pending PR waits do not delay replies and resolutions on the same control stream', { timeout: 2000 }, async () => {
   const state = createGatewayStateStore({ statePath: null });
   const forge = openForgeStore(':memory:', { allowOfflineSimulation: true });

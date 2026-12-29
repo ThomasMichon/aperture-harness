@@ -1753,7 +1753,7 @@ export async function main(argv) {
         throw new Error(`No cached admin SSH grant for "${targetMachine}" (namespace "${ns}"). Run "gateway admin-grant --target ${targetMachine} --namespace ${ns} --principal <id> --scope session" first.`);
       }
     }
-    const { socket, initialData } = await openSshTranrtWithFallback({
+    const { socket, initialData } = await openSshTransportWithFallback({
       pipePath,
       machineId: targetMachine,
       role,
