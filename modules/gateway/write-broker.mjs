@@ -352,10 +352,11 @@ export function openWriteBroker(dbPath = ':memory:', {
     };
   }
 
-  const activeInFlightControllers = new Map(); // intentId -> AbortController
+  const activeInFlightControllers = new Map(); // intentId -> { controller: AbortController, grantId }
 
   function abortInFlightExecutions(reason = 'authority-incarnation-advanced') {
-    for (const [id, ctrl] of [...activeInFlightControllers.entries()]) {
+    for (const [id, entry] of [...activeInFlightControllers.entries()]) {
+      const ctrl = entry?.controller || entry;
       try { ctrl.abort(new Error(reason)); } catch {}
       activeInFlightControllers.delete(id);
     }

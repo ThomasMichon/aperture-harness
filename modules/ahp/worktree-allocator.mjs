@@ -998,24 +998,47 @@ export function createWorktreeAllocator({
           });
         }
         // Validate the stop proof, transfer the host-wide workspace lockfile inside beforeCommitFn, and
-        // atomically persist the Hub release outbox INSIDE operatorTakeover's transaction so a lock-transfer
-        // failure rolls SQLite back cleanly and retries always remain consistent!
-        const res = activeFence.operatorTakeover({
-          resource: targetResource,
-          operatorId: req.operatorId.trim(),
-          settledProof,
-          recordReleaseOutbox: true,
-          ...(req.ttlMs !== undefined ? { ttlMs: Number(req.ttlMs) } : {}),
-          beforeCommitFn: (nextCustody) => {
-            transferHostWorkspaceLock(
-              nextCustody.resourceKey,
-              expectedOldToken,
-              nextCustody.ownerId,
-              nextCustody.containmentToken,
-              { managedLocally: Boolean(entry) },
-            );
-          },
-        });
+        // atomically persist the Hub release outbox INSIDE operatorTakeover's transaction. If SQLite COMMIT
+        // subsequently throws after lock transfer, compensate the host lockfile back to the prior token!
+        let transferredLock = null;
+        let res;
+        try {
+          res = activeFence.operatorTakeover({
+            resource: targetResource,
+            operatorId: req.operatorId.trim(),
+            settledProof,
+            recordReleaseOutbox: true,
+            ...(req.ttlMs !== undefined ? { ttlMs: Number(req.ttlMs) } : {}),
+            beforeCommitFn: (nextCustody) => {
+              transferHostWorkspaceLock(
+                nextCustody.resourceKey,
+                expectedOldToken,
+                nextCustody.ownerId,
+                nextCustody.containmentToken,
+                { managedLocally: Boolean(entry) },
+              );
+              transferredLock = {
+                resourceKey: nextCustody.resourceKey,
+                newToken: nextCustody.containmentToken,
+                oldOwner: entry?.custody?.ownerId || currentCustody?.ownerId || 'previous-owner',
+                oldToken: expectedOldToken,
+              };
+            },
+          });
+        } catch (takeoverErr) {
+          if (transferredLock && transferredLock.oldToken) {
+            try {
+              transferHostWorkspaceLock(
+                transferredLock.resourceKey,
+                transferredLock.newToken,
+                transferredLock.oldOwner,
+                transferredLock.oldToken,
+                { managedLocally: Boolean(entry) },
+              );
+            } catch {}
+          }
+          throw takeoverErr;
+        }
         // Forget the managed Venue ONLY AFTER custody takeover and host-lock transfer have both succeeded!
         if (entry) {
           managedVenues.delete(entry.venueId);

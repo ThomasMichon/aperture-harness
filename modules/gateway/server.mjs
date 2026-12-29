@@ -437,15 +437,23 @@ export function createGatewayHub({
   }
 
   function isMachineAuthorizedForPrincipal({ machineId, principal, roles, allowedMachines = null }) {
+    const canonicalMachine = String(machineId || '').trim().toLowerCase();
     if (Array.isArray(allowedMachines) && allowedMachines.length > 0 && !allowedMachines.includes('*')) {
-      if (!allowedMachines.includes(machineId)) {
+      const allowedLower = new Set(allowedMachines.map(m => String(m || '').trim().toLowerCase()));
+      if (!allowedLower.has(canonicalMachine)) {
         return { ok: false, message: `Identity "${principal}" is not authorized for machineId "${machineId}"` };
       }
     }
     const admin = isAdminActor({ principal, roles }, statePolicy);
-    const configuredOwner = statePolicy?.machineOwners && Object.hasOwn(statePolicy.machineOwners, machineId)
-      ? statePolicy.machineOwners[machineId]
-      : null;
+    let configuredOwner = null;
+    if (statePolicy?.machineOwners && typeof statePolicy.machineOwners === 'object') {
+      for (const [k, v] of Object.entries(statePolicy.machineOwners)) {
+        if (String(k).trim().toLowerCase() === canonicalMachine) {
+          configuredOwner = v;
+          break;
+        }
+      }
+    }
     if (!admin && configuredOwner) {
       const owners = Array.isArray(configuredOwner) ? configuredOwner : [configuredOwner];
       if (!owners.includes(principal)) {
@@ -453,14 +461,18 @@ export function createGatewayHub({
       }
     } else if (!admin) {
       for (const c of connections.values()) {
-        if (c.authenticated && c.machineId === machineId && c.principal && c.principal !== principal) {
+        if (c.authenticated && String(c.machineId || '').trim().toLowerCase() === canonicalMachine && c.principal && c.principal !== principal) {
           return { ok: false, message: `Machine "${machineId}" already has a live connection owned by "${c.principal}"` };
         }
       }
       if (activeStateStore && !activeStateStore.closed) {
-        const existing = activeStateStore.getMachine(machineId);
-        if (existing?.principal && existing.principal !== principal) {
-          return { ok: false, message: `Machine "${machineId}" is already bound to principal "${existing.principal}"` };
+        const matchedMachines = activeStateStore.listMachines({}).filter(
+          m => String(m.machineId || '').trim().toLowerCase() === canonicalMachine,
+        );
+        for (const existing of matchedMachines) {
+          if (existing?.principal && existing.principal !== principal) {
+            return { ok: false, message: `Machine "${machineId}" is already bound to principal "${existing.principal}"` };
+          }
         }
       }
     }
