@@ -768,6 +768,14 @@ function createGitHubAdapter({ fetchFn = globalThis.fetch, accountBindings = {},
         }
       }
     }`;
+    const nextCursor = (pageInfo, label) => {
+      if (!pageInfo?.hasNextPage) return null;
+      if (typeof pageInfo.endCursor !== 'string' || !pageInfo.endCursor.trim()) {
+        throw Object.assign(new Error(`GitHub GraphQL ${label} advertised another page without an endCursor; refusing incomplete snapshot`),
+          { code: 'forge-incomplete-snapshot' });
+      }
+      return pageInfo.endCursor;
+    };
     const threads = [];
     let cursor = null;
     let hasMoreThreads = true;
@@ -790,12 +798,13 @@ function createGitHubAdapter({ fetchFn = globalThis.fetch, accountBindings = {},
         err.code = 'forge-graphql-error';
         throw err;
       }
+      cursor = nextCursor(conn.pageInfo, 'reviewThreads');
+      hasMoreThreads = cursor !== null;
       for (const node of conn.nodes) {
         const commentNodes = Array.isArray(node.comments?.nodes) ? [...node.comments.nodes] : [];
-        let cHasNext = Boolean(node.comments?.pageInfo?.hasNextPage && node.comments?.pageInfo?.endCursor);
-        let cCursor = node.comments?.pageInfo?.endCursor || null;
+        let cCursor = nextCursor(node.comments?.pageInfo, 'thread comments');
         let cPages = 0;
-        while (cHasNext && cPages < MAX_PAGINATION_PAGES) {
+        while (cCursor !== null && cPages < MAX_PAGINATION_PAGES) {
           cPages += 1;
           const cRes = await requestJson(fetchFn, gqlUrl, {
             method: 'POST',
@@ -813,11 +822,10 @@ function createGitHubAdapter({ fetchFn = globalThis.fetch, accountBindings = {},
             err.code = 'forge-graphql-error';
             throw err;
           }
+          cCursor = nextCursor(cConn.pageInfo, 'thread comments');
           commentNodes.push(...cConn.nodes);
-          cHasNext = Boolean(cConn.pageInfo?.hasNextPage && cConn.pageInfo?.endCursor);
-          cCursor = cConn.pageInfo?.endCursor || null;
         }
-        if (cHasNext) {
+        if (cCursor !== null) {
           const err = new Error(`GitHub GraphQL comments pagination for thread "${node.id}" exceeded ${MAX_PAGINATION_PAGES} pages; refusing incomplete snapshot`);
           err.code = 'forge-incomplete-snapshot';
           throw err;
@@ -844,8 +852,6 @@ function createGitHubAdapter({ fetchFn = globalThis.fetch, accountBindings = {},
           })),
         });
       }
-      hasMoreThreads = Boolean(conn.pageInfo?.hasNextPage && conn.pageInfo?.endCursor);
-      cursor = conn.pageInfo?.endCursor || null;
     }
     if (hasMoreThreads) {
       const err = new Error(`GitHub GraphQL reviewThreads pagination for ${repo.owner}/${repo.repo}#${number} exceeded ${MAX_PAGINATION_PAGES} pages; refusing incomplete snapshot`);

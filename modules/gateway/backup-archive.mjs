@@ -2596,9 +2596,10 @@ async function restoreVerifiedWholeSystemBackup({
   }
   ensurePrivateDir(absTarget);
   const jsonPaths = JSON_TIER1_NAMES.map(name => join(absTarget, name));
-  if (manifest.compute) {
-    const base = jsonPaths.find(path => existsSync(`${path}.compute-pools.sqlite`)) || jsonPaths[0];
-    secureWindowsDatabasePaths(`${base}.compute-pools.sqlite`, undefined, { directoryOnly: true });
+  for (const [entry, suffix] of [['compute', '.compute-pools.sqlite'], ['forge', '.forges.sqlite']]) {
+    if (!manifest[entry]) continue;
+    const base = jsonPaths.find(path => existsSync(`${path}${suffix}`)) || jsonPaths[0];
+    secureWindowsDatabasePaths(`${base}${suffix}`, undefined, { directoryOnly: true });
   }
   const restoreLocks = [];
   let jsonTier1Path = jsonPaths[0];

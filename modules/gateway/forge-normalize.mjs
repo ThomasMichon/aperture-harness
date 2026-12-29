@@ -144,7 +144,10 @@ export function normalizeForgeRepo(input, {
     if (rawPort !== null && (!Number.isInteger(rawPort) || rawPort < 1 || rawPort > 65535)) {
       throw new Error('Invalid forge port');
     }
-    const defPort = defaultPortForScheme(`${effectiveTransport}:`);
+    const githubSshEndpoint = forgeKind === 'github' && canonicalGitHubSshEndpoint({
+      host: rawHost, port: rawPort, transport: normalizeTransportScheme(input.transportScheme || transportScheme || 'ssh'),
+    });
+    const defPort = defaultPortForScheme(githubSshEndpoint ? 'ssh:' : `${effectiveTransport}:`);
     const canonicalDescriptor = typeof input.repoKey === 'string' && input.repoKey.startsWith(`${forgeKind}:`);
     const portNum = rawPort !== null && (preservePort || canonicalDescriptor || rawPort !== defPort) ? rawPort : null;
     const hostPort = portNum !== null ? `${rawHost}:${portNum}` : rawHost;
@@ -180,7 +183,10 @@ export function normalizeForgeRepo(input, {
     const owner = assertSafeSegment(safeDecodeSegment(String(input.owner || input.org || '').trim(), 'owner'), 'owner').toLowerCase();
     const repo = assertSafeRepoSegment(safeDecodeSegment(String(input.repo || '').trim(), 'repo').replace(/\.git$/iu, ''), 'repo').toLowerCase();
     const basePath = baseSegs.length > 0 ? `/${baseSegs.join('/')}` : null;
-    const instance = basePath ? `${hostPort}${basePath}` : hostPort;
+    const alias = !basePath && githubSshEndpoint;
+    const host = alias ? alias.host : rawHost;
+    const port = alias ? alias.port : portNum;
+    const instance = `${port === null ? host : `${host}:${port}`}${basePath || ''}`;
     const slug = `${owner}/${repo}`;
     const repoKey = `${forgeKind}:${instance}/${slug}`;
     return {
@@ -188,8 +194,8 @@ export function normalizeForgeRepo(input, {
       forgeKind,
       scheme: effectiveScheme,
       instance,
-      host: rawHost,
-      port: portNum,
+      host,
+      port,
       basePath,
       namespace: owner,
       org: null,
@@ -197,7 +203,7 @@ export function normalizeForgeRepo(input, {
       owner,
       repo,
       slug,
-      cloneUrl: buildCanonicalCloneUrl({ forgeKind, host: rawHost, port: portNum, basePath, owner, repo, scheme: effectiveScheme }),
+      cloneUrl: buildCanonicalCloneUrl({ forgeKind, host, port, basePath, owner, repo, scheme: effectiveScheme }),
     };
   }
 
@@ -229,7 +235,7 @@ export function normalizeForgeRepo(input, {
     const repo = parts[parts.length - 1];
     const owner = parts[parts.length - 2];
     const basePath = parts.length > 2 ? parts.slice(0, -2).join('/') : null;
-    return normalizeForgeRepo({ forgeKind, host: hostPart, port, basePath, owner, repo }, { cloneScheme, transportScheme: transportScheme || cloneScheme, preservePort: true });
+    return normalizeForgeRepo({ forgeKind, host: hostPart, port, basePath, owner, repo }, { cloneScheme, preservePort: true });
   }
 
   // 2. SCP-style SSH remote (`<user>@<host>:org/repo.git`, `<user>@<ado-host>:v3/org/proj/repo`)

@@ -891,13 +891,21 @@ export async function main(argv) {
       const { assertNoInterruptedRestore } = await import('./state-store.mjs');
       assertNoInterruptedRestore(statePath, relSqlitePath, recoveryStatePath, artifactStoreDir, workingWikiDir,
         forumStorePath, routinesStorePath, agendaStorePath, forgeStorePath, computePoolStorePath);
-      if (process.platform === 'win32' && computePoolStorePath && existsSync(dirname(computePoolStorePath))) {
-        // Secure an empty default state directory before the other stores create their files.
-        try {
-          const { secureWindowsDatabasePaths } = await import('./forum-store.mjs');
-          secureWindowsDatabasePaths(computePoolStorePath, undefined, { directoryOnly: true });
-        } catch {
-          // The Hub reports compute as unavailable if the configured storage is not private.
+      if (process.platform === 'win32') {
+        // Secure the SQLite state directory before other stores create their files.
+        for (const dbPath of [computePoolStorePath, forgeStorePath].filter(Boolean)) {
+          try {
+            const { assertSafeDatabasePaths, secureWindowsDatabasePaths } = await import('./forum-store.mjs');
+            const dir = dirname(dbPath);
+            if (!existsSync(dir)) {
+              if (!statePath || dirname(resolve(statePath)) !== dir) continue;
+              assertSafeDatabasePaths(dbPath);
+              mkdirSync(dir, { recursive: true, mode: 0o700 });
+            }
+            secureWindowsDatabasePaths(dbPath, undefined, { directoryOnly: true });
+          } catch {
+            // The Hub reports an unavailable store if its storage cannot be secured.
+          }
         }
       }
       let stateStore = null;

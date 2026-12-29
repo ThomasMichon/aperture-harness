@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync, closeSync, existsSync, mkdirSync, openSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { createRequire } from 'node:module';
-import { assertSafeDatabasePaths } from './forum-store.mjs';
+import { assertSafeDatabasePaths, secureWindowsDatabasePaths } from './forum-store.mjs';
 import {
   ALLOWED_MERGE_METHODS,
   ALLOWED_REPO_ROLES,
@@ -112,6 +112,8 @@ export function openForgeStore(dbPath = ':memory:', {
   if (dbPath !== ':memory:') {
     dbPath = resolve(dbPath);
     assertSafeDatabasePaths(dbPath, makeError);
+    mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
+    secureWindowsDatabasePaths(dbPath, makeError);
   }
   if (dbPath !== ':memory:' && existsSync(dbPath)) {
     const probe = new DatabaseSync(dbPath, { readOnly: true });
@@ -127,8 +129,6 @@ export function openForgeStore(dbPath = ':memory:', {
     }
   }
   if (dbPath !== ':memory:') {
-    const dir = dirname(dbPath);
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
     assertSafeDatabasePaths(dbPath, makeError);
     if (!existsSync(dbPath) && process.platform !== 'win32') {
       try {

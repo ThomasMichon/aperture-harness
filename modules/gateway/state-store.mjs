@@ -16,7 +16,7 @@ import {
 } from './state-assets.mjs';
 import { createAhpControlOps } from './state-ahp.mjs';
 import { createWorkRoutingOps } from './state-work.mjs';
-import { secureWindowsDatabasePaths, snapshotForumDatabase, snapshotSqliteDatabase } from './forum-store.mjs';
+import { assertSafeDatabasePaths, secureWindowsDatabasePaths, snapshotForumDatabase, snapshotSqliteDatabase } from './forum-store.mjs';
 import { snapshotComputeDatabase } from './compute-snapshot.mjs';
 
 export const GATEWAY_STATE_SCHEMA_VERSION = SUPPORTED_STATE_SCHEMA_VERSION;
@@ -71,6 +71,11 @@ export function restoreGatewayStateBackup({ backupPath, statePath, agendaStorePa
   if (hasCompute) {
     mkdirSync(dirname(computeTarget), { recursive: true, mode: 0o700 });
     secureWindowsDatabasePaths(computeTarget, undefined, { directoryOnly: true });
+  }
+  if (hasForge && process.platform === 'win32') {
+    assertSafeDatabasePaths(forgeTarget);
+    mkdirSync(dirname(forgeTarget), { recursive: true, mode: 0o700 });
+    secureWindowsDatabasePaths(forgeTarget, undefined, { directoryOnly: true });
   }
   const owner = randomUUID();
   const lockPath = acquireExclusiveStoreLock(target, owner);

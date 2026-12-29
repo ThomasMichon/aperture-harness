@@ -186,8 +186,9 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
   test('GitHub SSH-over-443 shares the HTTPS API and Vault identity', async () => {
     const alias = normalizeForgeRepo(`ssh://${['git', 'ssh.github.com:443/team/app.git'].join('@')}`, { defaultForgeKind: 'gitea' });
     const ssh = normalizeForgeRepo(['git', 'github.com:team/app.git'].join('@'));
-    assert.equal(alias.repoKey, ssh.repoKey);
-    assert.equal(alias.cloneUrl, ssh.cloneUrl);
+    const descriptor = { forgeKind: 'github', host: 'ssh.github.com', port: 443, owner: 'team', repo: 'app' };
+    const legacyKey = 'github:ssh.github.com:443/team/app';
+    const variants = [alias, descriptor, { ...descriptor, repoKey: legacyKey, transportScheme: 'ssh' }, legacyKey];
     const registry = createForgeAdapterRegistry({
       accountBindings: { 'github:github.com': 'github-account' },
       async resolveVaultCredential({ bindingId, targetUrl }) {
@@ -197,7 +198,21 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
       },
       async fetchFn() { return makeJsonResponse(200, { number: 1, state: 'open' }); },
     });
-    assert.equal((await registry.getAdapter(alias).openPr(alias, { title: 'Feature', headRef: 'feature', baseRef: 'main' })).repoKey, ssh.repoKey);
+    for (const variant of variants) {
+      const canonical = normalizeForgeRepo(variant);
+      assert.equal(canonical.repoKey, ssh.repoKey);
+      assert.equal(canonical.cloneUrl, ssh.cloneUrl);
+      assert.equal(parsePrId('github:ssh.github.com:443:team/app#1').prId, normalizePrId(canonical, 1).prId);
+      assert.equal((await registry.getAdapter(canonical).openPr(canonical, { title: 'Feature', headRef: 'feature', baseRef: 'main' })).repoKey, ssh.repoKey);
+    }
+    for (const [variant, expected] of [
+      [{ ...descriptor, port: 2222 }, 'github:ssh.github.com:2222/team/app'],
+      [{ ...descriptor, basePath: '/Forge' }, 'github:ssh.github.com:443/Forge/team/app'],
+      ['github:ssh.github.com:443/Forge/team/app', 'github:ssh.github.com:443/Forge/team/app'],
+      ['https://ssh.github.com/team/app', 'github:ssh.github.com/team/app'],
+    ]) {
+      assert.equal(normalizeForgeRepo(variant).repoKey, expected);
+    }
   });
 
   test('protocol-relative repository links normalize default ports using the publishing scheme', async () => {
@@ -340,7 +355,7 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
     } finally { store.close(); }
   });
 
-  test('an unsupported newer SQLite schema is refused without altering database bytes or creating sidecars', () => {
+  test('[os-boundary] an unsupported newer SQLite schema is refused without altering database bytes or creating sidecars', () => {
     const dir = mkdtempSync(join(tmpdir(), 'forge-future-schema-'));
     const file = join(dir, 'future.sqlite');
     try {

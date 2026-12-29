@@ -211,6 +211,8 @@ For non-default Forum, Routines, or compute database paths, pass `--forum-store-
 
 For a non-default Forge database, use `--forge-store-path` for restore and offline backups. To start the Hub on the restored database, set `forges.storePath` in its config or pass `--forge-store-file` to `gateway serve`.
 
+On Windows, store Forge SQLite in a dedicated directory or an existing owner-only state directory. Gateway refuses to open Forge SQLite in a shared directory if securing it would change permissions on unrelated files.
+
 Use a real directory for the compute SQLite database. Gateway rejects symbolic links for the database, its containing directory, and its SQLite sidecars during startup and backup.
 
 On Windows, put compute SQLite in a dedicated directory or an existing owner-only state directory. Gateway restricts a dedicated directory, the database, and SQLite sidecars to the current account. It refuses a non-private shared directory rather than changing ACLs on unrelated files. Configure `--compute-pool-db` if the default state directory is shared.

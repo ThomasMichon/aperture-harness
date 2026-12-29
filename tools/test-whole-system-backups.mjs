@@ -591,6 +591,7 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
 
   test('[os-boundary] whole-system restore preserves Forge PR claims, events, and retry checkpoints', async () => {
     const dir = makeTmp('restore-forge-cut-');
+    makeSnapshotStagingPrivate(dir);
     const statePath = join(dir, 'state.json');
     const state = createGatewayStateStore({ statePath });
     const forgePath = `${statePath}.forges.sqlite`;
@@ -648,6 +649,7 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
 
   test('[os-boundary] Safe-Start inventories unfinished PR creates and requires replay or explicit triage', async () => {
     const dir = makeTmp('restore-forge-create-');
+    makeSnapshotStagingPrivate(dir);
     const statePath = join(dir, 'state.json');
     const forgePath = `${statePath}.forges.sqlite`;
     const state = createGatewayStateStore({ statePath });

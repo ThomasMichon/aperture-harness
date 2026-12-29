@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -6,7 +7,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { normalizeRepoKey } from '../modules/gateway/blueprint.mjs';
-import { snapshotSqliteDatabase } from '../modules/gateway/forum-store.mjs';
+import { makeSnapshotStagingPrivate, snapshotSqliteDatabase } from '../modules/gateway/forum-store.mjs';
 import { createControlPlane } from '../modules/gateway/control-api.mjs';
 import { createGatewayConnector } from '../modules/gateway/connector.mjs';
 import { createForgeAdapterRegistry, runWithForgeRequestContext } from '../modules/gateway/forge-adapters.mjs';
@@ -433,6 +434,59 @@ test('outgoing writes reject recognizable credentials even for private repositor
   } finally { store.close(); }
 });
 
+test('GitHub rejects every GraphQL page that promises continuation without a cursor', async () => {
+  const done = { hasNextPage: false, endCursor: null };
+  const node = pageInfo => ({
+    id: 'thread-1', path: 'x.mjs', line: 1, isResolved: false,
+    comments: { nodes: [{ databaseId: 1, body: 'Blocking issue' }], pageInfo },
+  });
+  const threads = (nodes, pageInfo = done) => response({ data: { repository: { pullRequest: {
+    reviewThreads: { nodes, pageInfo },
+  } } } });
+  const graphCalls = [];
+  let mode = 'valid';
+  const adapterRegistry = registry(github, async (url, { body }) => {
+    if (url.endsWith('/graphql')) {
+      const { cursor, threadId } = JSON.parse(body).variables;
+      graphCalls.push(cursor ?? null);
+      if (threadId) return response({ data: { node: { comments: {
+        nodes: [], pageInfo: { hasNextPage: true, endCursor: '' },
+      } } } });
+      if (mode === 'initial-thread' || (mode === 'later-thread' && cursor)) {
+        return threads([], { hasNextPage: true });
+      }
+      if (mode === 'later-thread') return threads([node(done)], { hasNextPage: true, endCursor: 'thread-page' });
+      if (mode === 'initial-comment') return threads([node({ hasNextPage: true, endCursor: null })]);
+      if (mode === 'later-comment') return threads([node({ hasNextPage: true, endCursor: 'comment-page' })]);
+      return threads([node(done)]);
+    }
+    if (url.includes('/branches/')) return response({}, 404);
+    if (/\/(reviews|comments)\?/u.test(url)) return response([]);
+    if (url.includes('/check-runs?')) return response({ check_runs: [] });
+    if (url.includes('/status?')) return response({ statuses: [] });
+    return response(prPayload);
+  });
+  const store = openForgeStore(':memory:', { adapterRegistry });
+  try {
+    store.upsertRepo(github);
+    const { pr: { prId } } = await store.openPr({ repo: github.repoKey, title: 'Feature', headRef: 'feature' });
+    const before = await store.getPr(prId, { refresh: true });
+    assert.equal(before.pr.threads.length, 1);
+    for (const [failure, continued] of [
+      ['initial-thread', null],
+      ['later-thread', 'thread-page'],
+      ['initial-comment', null],
+      ['later-comment', 'comment-page'],
+    ]) {
+      mode = failure;
+      graphCalls.length = 0;
+      await assert.rejects(store.getPr(prId, { refresh: true }), { code: 'forge-incomplete-snapshot', message: /without an endCursor/u });
+      assert.deepEqual(graphCalls, continued ? [null, continued] : [null]);
+      assert.deepEqual(await store.getPr(prId), before);
+    }
+  } finally { store.close(); }
+});
+
 test('body refresh emits an update and successful legacy status cannot hide a failing check run', async () => {
   let body = 'Initial';
   let check = 'failure';
@@ -629,6 +683,7 @@ test('[os-boundary] lost create acknowledgments recover PRs, comments and review
 
 test('[os-boundary] a standby Hub creates no writable forge DB until the Gateway writer is promoted', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'forge-writer-'));
+  makeSnapshotStagingPrivate(dir);
   const file = join(dir, 'forge.sqlite');
   const state = createGatewayStateStore({ statePath: join(dir, 'state.json'), standby: true });
   const hub = createGatewayHub({ stateStore: state, verifyAuth: async () => ({ ok: true }), forgeStorePath: file });
@@ -1015,6 +1070,7 @@ test('forge writes roll back if the Gateway lease fails at commit and never hold
 
 test('[os-boundary] a Gateway backup restores the configured forge database and completed PR retry checkpoints', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'forge-backup-'));
+  makeSnapshotStagingPrivate(dir);
   const file = join(dir, 'custom.sqlite');
   const statePath = join(dir, 'gateway.json');
   let posts = 0;
@@ -1309,6 +1365,67 @@ test('[os-boundary] Forge refuses linked SQLite paths without touching the targe
     assert.throws(() => openForgeStore(file), { code: 'unsafe-path' });
     assert.equal(readFileSync(target, 'utf8'), 'Original file content');
   }
+});
+
+function windowsAcl(path, script) {
+  const root = process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows';
+  const executable = join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const result = spawnSync(executable, ['-NoProfile', '-NonInteractive', '-Command', `$ErrorActionPreference = 'Stop'; ${script}`], {
+    env: { ...process.env, APERTURE_FORGE_ACL_TEST_PATH: path }, encoding: 'utf8', windowsHide: true, timeout: 5000,
+  });
+  assert.equal(result.status, 0, result.stderr || result.error?.message);
+  return result.stdout.trim();
+}
+
+test('[os-boundary] Forge secures its Windows database and new sidecars', { skip: process.platform !== 'win32' }, t => {
+  const dir = mkdtempSync(join(tmpdir(), 'forge-private-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'forges.sqlite');
+  const original = new DatabaseSync(file);
+  original.close();
+  windowsAcl(file, `
+    $file = $env:APERTURE_FORGE_ACL_TEST_PATH
+    $acl = [IO.File]::GetAccessControl($file)
+    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+      [Security.Principal.SecurityIdentifier]::new('S-1-1-0'), 'Read', 'Allow'))
+    [IO.File]::SetAccessControl($file, $acl)
+  `);
+  const store = openForgeStore(file);
+  try {
+    store.upsertRepo(github);
+    assert.equal(windowsAcl(file, `
+      $file = $env:APERTURE_FORGE_ACL_TEST_PATH
+      $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
+      function Check($acl) {
+        $rules = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
+        if ($rules.Count -ne 1 -or $rules[0].IdentityReference -ne $user) { throw 'Expected owner-only storage' }
+      }
+      Check ([IO.Directory]::GetAccessControl([IO.Path]::GetDirectoryName($file)))
+      foreach ($path in @($file, "$file-wal", "$file-shm")) { Check ([IO.File]::GetAccessControl($path)) }
+      'private'
+    `), 'private');
+  } finally { store.close(); }
+});
+
+test('[os-boundary] Forge rejects shared Windows storage without altering unrelated files', { skip: process.platform !== 'win32' }, t => {
+  const dir = mkdtempSync(join(tmpdir(), 'forge-shared-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  windowsAcl(dir, `
+    $dir = $env:APERTURE_FORGE_ACL_TEST_PATH
+    $acl = [IO.Directory]::GetAccessControl($dir)
+    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+      [Security.Principal.SecurityIdentifier]::new('S-1-1-0'), 'ReadAndExecute', 'ObjectInherit', 'None', 'Allow'))
+    [IO.Directory]::SetAccessControl($dir, $acl)
+  `);
+  const unrelated = join(dir, 'other-state');
+  writeFileSync(unrelated, 'Unrelated data');
+  const readAcl = () => windowsAcl(unrelated, '[IO.File]::GetAccessControl($env:APERTURE_FORGE_ACL_TEST_PATH).Sddl');
+  const previous = readAcl();
+  const target = join(dir, 'forges.sqlite');
+  assert.throws(() => openForgeStore(target), { code: 'unsafe-path' });
+  assert.equal(existsSync(target), false);
+  assert.equal(readAcl(), previous);
+  assert.equal(readFileSync(unrelated, 'utf8'), 'Unrelated data');
 });
 
 test('[os-boundary] a corrupt forge database fails closed without disabling the Gateway Hub', async () => {
