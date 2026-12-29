@@ -1631,6 +1631,16 @@ test('Location-agnostic session state export/import and cross-host sessions.resu
     importSessionStateFiles(dstBase, sid, exported.files);
     assert.equal(existsSync(join(dstBase, 'session-state', sid, 'stale-obsolete.txt')), false);
 
+    // Crash recovery restores stranded .import-backup-* directory if process died mid-swap.
+    const { recoverInterruptedSessionSwaps } = await import('../modules/ahp/host-runtime.mjs');
+    const strandedBackup = join(dstBase, 'session-state', `.import-backup-${sid}-9999.deadbeef`);
+    mkdirSync(strandedBackup, { recursive: true });
+    writeFileSync(join(strandedBackup, 'events.jsonl'), '{"recovered":true}\n');
+    rmSync(join(dstBase, 'session-state', sid), { recursive: true, force: true });
+    const recov = recoverInterruptedSessionSwaps(dstBase, sid);
+    assert.deepEqual(recov.restored, [sid]);
+    assert.equal(readFileSync(join(dstBase, 'session-state', sid, 'events.jsonl'), 'utf8'), '{"recovered":true}\n');
+
     // Control plane sessions.resume with targetHostId migrates suspended session from host-a -> host-b and reattaches Venues!
     const store = createGatewayStateStore({ statePath: join(tmp, 'state.json') });
     store.upsertHost({ hostId: 'host-a', machineId: 'node-a', service: 'ahp-host', role: 'provider', status: 'online', metadata: { controlService: 'ahp-host-control' } });

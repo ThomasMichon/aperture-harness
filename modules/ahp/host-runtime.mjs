@@ -38,12 +38,65 @@ function computeStateBundleSha256(files) {
 }
 
 /**
+ * Recovers any interrupted two-step session directory swap (`.import-backup-<sid>-*` / `.import-stage-<sid>-*`)
+ * if the Host process crashed between moving an old session out of the way and renaming the new stage in.
+ */
+export function recoverInterruptedSessionSwaps(baseDir, targetSessionId = null) {
+  const absBase = resolve(baseDir);
+  const stateParent = resolve(absBase, 'session-state');
+  if (!existsSync(stateParent)) return { restored: [], cleaned: [] };
+  assertNotSymlinkIfExists(absBase, 'state base directory');
+  assertNotSymlinkIfExists(stateParent, 'session-state root');
+  const filterSid = targetSessionId ? assertSafeSessionDirId(targetSessionId) : null;
+  const restored = [];
+  const cleaned = [];
+  const backupsBySid = new Map();
+  const stages = [];
+  for (const entry of readdirSync(stateParent, { withFileTypes: true })) {
+    if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+    const bMatch = /^\.import-backup-(.+)-\d+\.[0-9a-f]{8}$/u.exec(entry.name);
+    if (bMatch) {
+      const sid = bMatch[1];
+      if (!SAFE_SESSION_DIR_RE.test(sid) || (filterSid && sid !== filterSid)) continue;
+      if (!backupsBySid.has(sid)) backupsBySid.set(sid, []);
+      backupsBySid.get(sid).push(join(stateParent, entry.name));
+      continue;
+    }
+    const sMatch = /^\.import-stage-(.+)-\d+\.[0-9a-f]{8}$/u.exec(entry.name);
+    if (sMatch) {
+      const sid = sMatch[1];
+      if (!SAFE_SESSION_DIR_RE.test(sid) || (filterSid && sid !== filterSid)) continue;
+      stages.push(join(stateParent, entry.name));
+    }
+  }
+  for (const [sid, paths] of backupsBySid.entries()) {
+    const canonical = resolve(stateParent, sid);
+    if (!existsSync(canonical)) {
+      // Restore the stranded backup back to canonical path so no durable transcript is lost.
+      const pick = paths.sort().pop();
+      renameSync(pick, canonical);
+      restored.push(sid);
+    }
+    for (const p of paths) {
+      if (existsSync(p)) {
+        try { rmSync(p, { recursive: true, force: true }); cleaned.push(p); } catch {}
+      }
+    }
+  }
+  for (const sp of stages) {
+    try { rmSync(sp, { recursive: true, force: true }); cleaned.push(sp); } catch {}
+  }
+  return { restored, cleaned };
+}
+
+/**
  * Exports a suspended session's portable `/state/session-state/<sessionId>/` files
  * (excluding transient `*.lock` / `*.hold` files) as bounded base64 payloads so a session
  * can migrate cleanly between location-agnostic AHP Host containers across machines.
  */
 export function exportSessionStateFiles(baseDir, sessionId) {
   const sid = assertSafeSessionDirId(sessionId);
+  recoverInterruptedSessionSwaps(baseDir, sid);
   const absBase = resolve(baseDir);
   const stateParent = resolve(absBase, 'session-state');
   const rootDir = resolve(stateParent, sid);
@@ -100,6 +153,7 @@ export function exportSessionStateFiles(baseDir, sessionId) {
  */
 export function importSessionStateFiles(baseDir, sessionId, files) {
   const sid = assertSafeSessionDirId(sessionId);
+  recoverInterruptedSessionSwaps(baseDir, sid);
   if (!Array.isArray(files) || files.length === 0 || files.length > MAX_STATE_BUNDLE_FILES) {
     throw new Error(`Session state import requires 1..${MAX_STATE_BUNDLE_FILES} files`);
   }
@@ -822,6 +876,7 @@ export async function startProductionAhpHost({
   if (process.platform !== 'win32') {
     try { chmodSync(absBaseDir, 0o700); } catch {}
   }
+  try { recoverInterruptedSessionSwaps(absBaseDir); } catch {}
 
   let sdkPackages = null;
   let client = null;
