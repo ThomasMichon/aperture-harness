@@ -2633,6 +2633,7 @@ async function restoreVerifiedWholeSystemBackup({
   let sessionLogQuarantined = false;
   if (manifest.sessionLogging?.included) {
     const slOut = join(absTarget, 'session-logging.sqlite');
+    const slSidecars = ['-wal', '-shm', '-journal'].map(suffix => `${slOut}${suffix}`);
     const stageSafeFileTree = async (filesMeta, b64Map, label) => {
       if (!Array.isArray(filesMeta) || filesMeta.length === 0) return null;
       const stageDir = join(absTarget, `.restore-${label}-${randomBytes(4).toString('hex')}`);
@@ -2754,7 +2755,7 @@ async function restoreVerifiedWholeSystemBackup({
         stagedPublications.push({
           stagePath: slStage,
           targetPath: slOut,
-          sidecarTargets: [`${slOut}-wal`, `${slOut}-shm`],
+          sidecarTargets: slSidecars,
         });
         restoredPaths.sessionLogDbPath = slOut;
 
@@ -2793,7 +2794,7 @@ async function restoreVerifiedWholeSystemBackup({
         stagePath: quarantineStage,
         targetPath: quarantinePath,
         // Retire active catalog AND managed blobs/cursors/batches trees when Session Logging is quarantined!
-        retireTargets: [slOut, `${slOut}-wal`, `${slOut}-shm`, join(absTarget, 'blobs'), join(absTarget, 'cursors'), join(absTarget, 'batches'), join(absTarget, 'spool')],
+        retireTargets: [slOut, ...slSidecars, join(absTarget, 'blobs'), join(absTarget, 'cursors'), join(absTarget, 'batches'), join(absTarget, 'spool')],
       });
       sessionLogQuarantined = true;
       restoredPaths.quarantinedSessionLogPath = quarantinePath;
@@ -3106,10 +3107,11 @@ export async function reconcileRestoredGateway({
   // 3. Reconcile restored machine disk worktrees/assets using case-preserving POSIX canonical keys.
   let diskProbed = false;
   if (typeof probeHostDisk === 'function') {
-    diskProbed = true;
     const liveAssets = await probeHostDisk({ trackedAssets: state.diskAssets || [] });
+    if (!Array.isArray(liveAssets)) throw new Error('Live disk probe must return an array of assets');
+    diskProbed = true;
     const liveByKey = new Map();
-    for (const la of (liveAssets || [])) {
+    for (const la of liveAssets) {
       if (!la || !la.machineId || !la.path) continue;
       liveByKey.set(canonicalAssetPathKey(la.machineId, la.path), la);
     }

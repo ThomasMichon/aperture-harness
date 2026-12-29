@@ -627,7 +627,7 @@ export async function main(argv, { drivers = null, platform = process.platform }
         : null;
       let probeForgeState = null;
       if (typeof flags['forge-probe-file'] === 'string' && flags['forge-probe-file'].trim()) {
-        const forgeEntries = JSON.parse(readFileSync(resolve(flags['forge-probe-file'].trim()), 'utf8'));
+        const forgeEntries = JSON.parse(readFileSync(resolve(flags['forge-probe-file'].trim()), 'utf8').replace(/^\uFEFF/u, ''));
         const list = Array.isArray(forgeEntries) ? forgeEntries : [];
         probeForgeState = async ({ repo, prNumber }) => (
           list.find(e => e && e.repo === repo && Number(e.prNumber) === Number(prNumber)) || null
@@ -635,8 +635,8 @@ export async function main(argv, { drivers = null, platform = process.platform }
       }
       let probeHostDisk = null;
       if (typeof flags['disk-probe-file'] === 'string' && flags['disk-probe-file'].trim()) {
-        const diskEntries = JSON.parse(readFileSync(resolve(flags['disk-probe-file'].trim()), 'utf8'));
-        probeHostDisk = async () => (Array.isArray(diskEntries) ? diskEntries : []);
+        const diskEntries = JSON.parse(readFileSync(resolve(flags['disk-probe-file'].trim()), 'utf8').replace(/^\uFEFF/u, ''));
+        probeHostDisk = async () => diskEntries;
       }
       const res = await reconcileRestoredGateway({
         recoveryStatePath: resolve(stateArg),

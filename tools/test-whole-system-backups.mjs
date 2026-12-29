@@ -672,6 +672,66 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     } finally { db.close(); }
   });
 
+  test('[os-boundary] Session Logging overwrite retires rollback journals before activation or quarantine', async () => {
+    const dir = makeTmp('restore-session-journal-');
+    const backupKey = randomBytes(32);
+    const nowMs = Date.parse('2026-01-20T00:00:00Z');
+    const sessionLogDbPath = join(dir, 'source.sqlite');
+    createSampleSessionLogDb(sessionLogDbPath, { nowMs });
+    const { envelope } = await createWholeSystemBackup({ backupKey, nowMs, sessionLogDbPath });
+    for (const verified of [true, false]) {
+      const targetDir = join(dir, verified ? 'activate' : 'quarantine');
+      mkdirSync(targetDir);
+      const target = join(targetDir, 'session-logging.sqlite');
+      const journal = `${target}-journal`;
+      writeFileSync(target, 'incumbent catalog');
+      writeFileSync(journal, 'incumbent journal');
+      const restored = await restoreWholeSystemBackup({
+        archiveBuffer: envelope, backupKey, targetDir, nowMs, allowOverwrite: true,
+        currentRetentionEvidence: verified ? {
+          authoritative: true, complete: true, verifiedAt: new Date(nowMs).toISOString(), extraTombstones: [], watermarks: [],
+        } : null,
+      });
+      assert.equal(existsSync(journal), false);
+      assert.equal(restored.recoveryState.sessionLogQuarantined, !verified);
+      assert.equal(existsSync(target), verified);
+    }
+  });
+
+  test('[os-boundary] reconcile-recovery reads BOM-prefixed probes and rejects missing disk evidence', async (t) => {
+    const dir = makeTmp('reconcile-bom-probes-');
+    const backupKey = randomBytes(32);
+    const { envelope } = await createWholeSystemBackup({ backupKey, tier1: { snapshot: {
+      schemaVersion: 1,
+      tasks: { task: { taskId: 'task', status: 'queued', repo: 'example/app', prNumber: 1, expectedHeadSha: 'aaa111' } },
+      assets: { missing: { assetId: 'missing', status: 'missing', machineId: 'worker-a', path: '/workspace/missing' } },
+    } } });
+    const { paths } = await restoreWholeSystemBackup({ archiveBuffer: envelope, backupKey, targetDir: join(dir, 'restored') });
+    const before = readFileSync(paths.recoveryStatePath, 'utf8');
+    for (const value of [null, undefined, {}]) {
+      await assert.rejects(reconcileRestoredGateway({
+        recoveryStatePath: paths.recoveryStatePath, probeHostDisk: async () => value,
+      }), /live disk probe must return an array/iu);
+      assert.equal(readFileSync(paths.recoveryStatePath, 'utf8'), before);
+    }
+    const forgePath = join(dir, 'forge.json');
+    const diskPath = join(dir, 'disk.json');
+    writeFileSync(forgePath, '\uFEFF[{"repo":"example/app","prNumber":1,"state":"open","headSha":"aaa111"}]');
+    writeFileSync(diskPath, '\uFEFFnull');
+    const args = ['gateway', 'reconcile-recovery', paths.recoveryStatePath, '--prior-gateway-stopped', '--grants-revoked',
+      '--forge-probe-file', forgePath, '--disk-probe-file', diskPath];
+    await assert.rejects(runGantry(args), /live disk probe must return an array/iu);
+    assert.equal(readFileSync(paths.recoveryStatePath, 'utf8'), before);
+    writeFileSync(diskPath, '\uFEFF[]');
+    const output = t.mock.method(console, 'log', () => {});
+    await runGantry(args);
+    const report = JSON.parse(output.mock.calls[0].arguments[0]);
+    assert.equal(report.reconciled, true);
+    const state = JSON.parse(readFileSync(paths.recoveryStatePath, 'utf8'));
+    assert.equal(state.diskReconciliationCompleted, true);
+    assert.equal(state.externalRefs[0].status, 'reconciled-clean');
+  });
+
   test('[os-boundary] gantry gateway backup & gantry gateway restore CLI + PostgreSQL Tier 1 custom dump hook', async () => {
     const dir = makeTmp('backup-cli-');
     const keyFile = join(dir, 'vault-backup.key');
