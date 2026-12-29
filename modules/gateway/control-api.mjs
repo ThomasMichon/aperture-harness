@@ -1905,7 +1905,8 @@ export function createControlPlane({
       const scheduler = getAgendaScheduler?.();
       if (scheduler) {
         const current = scheduler.getWorkerAssignment(session.sessionId);
-        if (!session.agendaAssignmentId || current?.assignmentId === session.agendaAssignmentId) return current;
+        if (!session.agendaAssignmentId || current?.assignmentId === session.agendaAssignmentId
+          || (current?.bindingPending && current.previousAssignmentId === session.agendaAssignmentId)) return current;
         if (!current && scheduler.hasCompletedAssignment(session.sessionId, session.agendaAssignmentId)) return null;
         throw new StateStoreError('agenda-assignment-unmatched', 'The durable session assignment does not match Agenda; restore or repair the Agenda store');
       }
@@ -2085,13 +2086,15 @@ export function createControlPlane({
       availableWorkers: ids,
       resolveWorker,
       ...(forum && { resolveThread: threadId => forum.getThread(threadId) }),
+      canBindWorker: (item, workerId) => {
+        const session = store.getSession(workerId);
+        if (session?.agendaAssignmentId && session.agendaAssignmentId !== item.assignmentId) return false;
+        const binding = forum?.getWorkerBinding(workerId);
+        if (!binding) return session?.forumBound !== true;
+        return binding.threadId === item.threadId && binding.executionRevision === item.executionRevision
+          && binding.mode === item.mode && forum.getThread(item.threadId)?.activeSessionId === workerId;
+      },
       ...(forum && {
-        canBindWorker: (item, workerId) => {
-          const binding = forum.getWorkerBinding(workerId);
-          if (!binding) return store.getSession(workerId)?.forumBound !== true;
-          return binding.threadId === item.threadId && binding.executionRevision === item.executionRevision
-            && binding.mode === item.mode && forum.getThread(item.threadId)?.activeSessionId === workerId;
-        },
         hasSteeringResume: item => forum.hasSteeringResume(steeringResume(item)),
         finishSteeringResume: item => {
           if (!forum.acknowledgeSteeringResume(item.steeringCardId) && !forum.hasSteeringResume(steeringResume(item))) {
@@ -2099,13 +2102,7 @@ export function createControlPlane({
           }
         },
       }),
-      bindWorker: (workerId, agendaAssignmentId, item) => {
-        const session = store.getSession(workerId);
-        // Publish the durable repair marker before giving the worker Forum authority.
-        store.updateSessionStatus(workerId, { status: session.status, agendaAssignmentId },
-          forum ? { forumBound: true } : undefined);
-        if (forum) forum.bindDispatchedWorker(item.threadId, item.executionRevision, workerId);
-      },
+      bindWorker: bindAgendaWorker,
       resolveAuthor: item => agendaAuthor(store, item),
       suspendWorkerFn: worker => stopAgendaWorker(store, actor, worker),
       resumeWorkerFn: async ({ workerId, assertWriter }) => {
@@ -2119,6 +2116,20 @@ export function createControlPlane({
         return true;
       },
     };
+  }
+
+  function bindAgendaWorker(workerId, agendaAssignmentId, item) {
+    const store = requireStore();
+    const session = store.getSession(workerId);
+    if (!session || session.status === 'closed' || (session.agendaAssignmentId && session.agendaAssignmentId !== agendaAssignmentId
+      && session.agendaAssignmentId !== item.previousAssignmentId)) {
+      throw new StateStoreError('agenda-assignment-unmatched', 'Cannot bind this Agenda assignment to the current session');
+    }
+    const forum = item.executionRevision != null ? requireForumStore() : null;
+    if (session.agendaAssignmentId !== agendaAssignmentId || (forum && !session.forumBound)) {
+      store.updateSessionStatus(workerId, { status: session.status, agendaAssignmentId }, forum ? { forumBound: true } : undefined);
+    }
+    forum?.bindDispatchedWorker(item.threadId, item.executionRevision, workerId);
   }
 
   function requireAgendaScheduler(store, write = false) {
@@ -3263,7 +3274,7 @@ export function createControlPlane({
             if (!sess) throw new StateStoreError('not-found', `Session not found: ${sid}`);
             assertMachineAuthorized(sess.machineId, actor, admin);
             assertOwnedOrAdmin(sess, actor, admin, `session "${sid}"`);
-            if (sess.status === 'closed' || sess.metadata?.hostClosePending === true
+            if (sess.status === 'closed'
               || (sess.status === 'draining' && sess.metadata?.hostCloseAcknowledged === true)) {
               throw new StateStoreError('conflict', `Session "${sid}" is closed or closing and cannot be resumed; start a new session instead`);
             }
@@ -3279,6 +3290,9 @@ export function createControlPlane({
                 throw new StateStoreError('agenda-continuation-required',
                   `Session "${sid}" belongs to a live Agenda assignment; resume it through the Agenda scheduler`);
               }
+            }
+            if (sess.metadata?.hostClosePending === true && !settlementRecovery) {
+              throw new StateStoreError('conflict', `Session "${sid}" has a pending close and cannot be resumed`);
             }
             assertForumWorkerAuthority(sid, { resume: true });
             const sourceHostId = typeof sess.metadata?.hostId === 'string' ? sess.metadata.hostId.trim() : null;
@@ -3443,6 +3457,7 @@ export function createControlPlane({
               migrationTransferId: null,
               hostSuspended: false,
               hostCloseAcknowledged: false,
+              ...(settlementRecovery && { hostClosePending: false }),
               ...(migrating ? {
                 hostId: hostRec.hostId,
                 computeId: hostRec.computeId || hostRec.hostId,
@@ -5914,6 +5929,7 @@ export function createControlPlane({
   return {
     operations: CONTROL_OPERATIONS,
     dispatch,
+    bindAgendaWorker,
     suspendOrphanedAgendaWorker: worker =>
       stopAgendaWorker(requireStore(), { principal: 'gateway-agenda' }, worker, agendaLifecycleAuthority),
     stopExpiredAgendaWorker: async worker => {

@@ -83,7 +83,9 @@ For `agenda.dispatchNext`, send a fresh
 on retries. If a Hub loses the resume acknowledgement, its successor waits
 for the Host to confirm suspension before allowing a new attempt. The original
 budget reservation stays in place; use a new dispatch key once suspension is
-confirmed. A parent does not reserve spend, a worker, or Venue
+confirmed. Gateway records the assignment before binding the worker to it.
+If binding is interrupted, retry the same dispatch key; Gateway can finish
+that binding without creating another assignment. A parent does not reserve spend, a worker, or Venue
 locks until its child-success predicate is met. Set `requiresLlm: false` for
 work that can run during a model-provider outage; by default, zero-cost work
 is treated as non-LLM work.

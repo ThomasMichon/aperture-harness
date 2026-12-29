@@ -590,7 +590,7 @@ export function createGatewayHub({
         consumerMachineId: actor?.machineId ?? null,
         consumerStateAllowed: true,
         grant: null,
-        metadata: { via: 'hub-control' },
+        metadata: { via: 'hub-control', lifecycleProtocol: 2 },
       }));
     });
   }
@@ -662,7 +662,7 @@ export function createGatewayHub({
   async function reconcileAgendaContinuations() {
     if (closing || !controlPlane || activeStateStore.closed || activeStateStore.standby || activeStateStore.readOnly) return;
     try {
-      await activeAgendaScheduler?.reconcilePendingTransitions?.(controlPlane.suspendOrphanedAgendaWorker);
+      await activeAgendaScheduler?.reconcilePendingTransitions?.(controlPlane.suspendOrphanedAgendaWorker, controlPlane.bindAgendaWorker);
     } catch (error) {
       if (error.code !== 'concurrent-writer') reportStateError(error, { store: 'agenda', op: 'lifecycle-reconcile' });
     }
@@ -1236,6 +1236,7 @@ export function createGatewayHub({
             ? { ...msg.metadata }
             : {};
           delete safeConsumerMetadata.via;
+          delete safeConsumerMetadata.lifecycleProtocol;
           providerConn.sendFrame(encodeControl({
             op: 'open',
             streamId: providerStreamId,

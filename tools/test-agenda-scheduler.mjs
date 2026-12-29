@@ -8,7 +8,7 @@ import { createInterface } from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { createHostSessionCloseGate, createHostSessionLifecycle } from '../modules/ahp/host-runtime.mjs';
+import { createHostSessionCloseGate, createHostSessionLifecycle, hostLifecycleOptions } from '../modules/ahp/host-runtime.mjs';
 import { AGENDA_SCHEMA_VERSION, openAgendaScheduler, snapshotAgendaFile } from '../modules/gateway/agenda-scheduler.mjs';
 import { createStaticTokenVerifier } from '../modules/gateway/auth.mjs';
 import { createControlPlane } from '../modules/gateway/control-api.mjs';
@@ -1076,6 +1076,68 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     assert.equal(sched.dispatchNext(asWorker('second')).dispatched.item.itemId, 'dependent');
   });
 
+  test('A rolled-back Gateway can use authenticated legacy lifecycle commands after a generation was recorded', async t => {
+    const central = { status: 'suspended', lifecycleGeneration: 3, forumBound: true };
+    const legacy = { via: 'hub-control' };
+    const current = { ...legacy, lifecycleProtocol: 2 };
+    const authorized = [];
+    const authorize = async (op, sessionId, token) => {
+      assert.equal(sessionId, 'worker');
+      if (token !== 'fixture-authority') throw Object.assign(new Error('Missing lifecycle authority'), { code: 'forbidden' });
+      authorized.push(op);
+    };
+    const lifecycle = createHostSessionLifecycle({
+      getSessionRecord: () => central, resumeSession: async () => ({ session: { disconnect: async () => {} } }),
+    });
+    t.after(() => lifecycle.dispose());
+    const options = (op, metadata, fields) => hostLifecycleOptions({ op, sessionId: 'worker', ...fields }, metadata, authorize);
+    const token = { authorityToken: 'fixture-authority' };
+    await lifecycle.checkLifecycle('worker', central.lifecycleGeneration);
+    assert.equal((await lifecycle.suspend('worker', options('session.suspend', current, token))).code, 'stale-lifecycle-generation');
+    assert.equal((await lifecycle.suspend('worker', options('session.suspend', legacy, { ...token, lifecycleGeneration: 2 }))).code, 'stale-lifecycle-generation');
+    assert.equal((await lifecycle.suspend('worker', options('session.suspend', legacy, token))).suspended, true);
+    assert.equal((await lifecycle.resume('worker', options('session.resume', legacy, token))).resumed, true);
+    const close = metadata => {
+      const closeOptions = options('session.close', metadata);
+      return lifecycle.checkLifecycle('worker', closeOptions.generation, closeOptions);
+    };
+    await assert.rejects(close(current), { code: 'forbidden' });
+    await assert.rejects(close({}), { code: 'forbidden' });
+    assert.equal((await close(legacy)).status, 'suspended');
+    assert.deepEqual(authorized.slice(-2), ['session.suspend', 'session.resume']);
+  });
+
+  test('Only authorized settlement resume can publish through a pending close', async t => {
+    const central = { status: 'suspended', lifecycleGeneration: 4, retirementNeedsSettlement: true, metadata: { hostClosePending: true } };
+    const cache = new Map();
+    const gate = createHostSessionCloseGate(cache, null, { lookupSession: async () => central });
+    let publications = 0;
+    const lifecycle = createHostSessionLifecycle({
+      sessionCache: cache, getSessionRecord: () => central,
+      resumeSession: async (id, options) => {
+        await gate.verifyPublication(id, options);
+        publications++;
+        return { sessionUri: id };
+      },
+    });
+    t.after(() => lifecycle.dispose());
+    const resume = params => lifecycle.resume('worker', hostLifecycleOptions({
+      op: 'session.resume', sessionId: 'worker', lifecycleGeneration: 4, ...params,
+    }, { via: 'hub-control', lifecycleProtocol: 2 }, async (_op, _id, token) => {
+      if (token !== 'fixture-authority') throw Object.assign(new Error('Missing lifecycle authority'), { code: 'forbidden' });
+    }));
+    await assert.rejects(gate.verifyPublication('worker'), { code: 'session-closed' });
+    assert.equal((await resume({ authorityToken: 'fixture-authority' })).code, 'conflict');
+    await assert.rejects(resume({ recoverPendingClose: true }), { code: 'forbidden' });
+    central.retirementNeedsSettlement = false;
+    assert.equal((await resume({ authorityToken: 'fixture-authority', recoverPendingClose: true })).code, 'conflict');
+    central.retirementNeedsSettlement = true;
+    assert.equal((await resume({ authorityToken: 'fixture-authority', recoverPendingClose: true })).resumed, true);
+    central.status = 'closed';
+    assert.equal((await resume({ authorityToken: 'fixture-authority', recoverPendingClose: true })).code, 'conflict');
+    assert.equal(publications, 1);
+  });
+
   test('Only confirmed terminal Host closes queue lifecycle generation pruning', async t => {
     const records = new Map(['terminal', 'cleanup', 'failed'].map(id => [id, { status: 'active', lifecycleGeneration: 2 }]));
     const cache = new Map([['failed', { session: { destroy: async () => { throw new Error('not closed'); } } }]]);
@@ -1434,6 +1496,71 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     assert.deepEqual(status({}), future);
   });
 
+  test('[os-boundary] Agenda persists dispatch intent before binding and reconciles an interrupted resume binding after reopen', async t => {
+    const store = createGatewayStateStore();
+    let sched;
+    t.after(() => { sched?.close(); store.close(); });
+    const dbPath = join(scratch(t), 'agenda.sqlite');
+    sched = openAgendaScheduler(dbPath);
+    const fixture = forumFixture(t, 'thread');
+    const forum = fixture.getForumStore();
+    const actor = { principal: 'operator', roles: ['admin'] };
+    store.upsertHost({ hostId: 'host', machineId: 'host', owner: actor.principal });
+    store.upsertSession({ sessionId: 'worker', provider: 'ahp', machineId: 'host', owner: actor.principal, metadata: { hostId: 'host' } });
+    const hostOps = [];
+    const api = createControlPlane({
+      stateStore: store, getAgendaScheduler: () => sched, ...fixture,
+      ...agendaProviders(req => {
+        hostOps.push(req.op);
+        return { ok: true, suspended: true, resumed: true, sessionId: req.sessionId };
+      }),
+    });
+    const call = (op, params) => api.dispatch({ op, params }, actor);
+    const next = () => call('agenda.dispatchNext', { availableWorkerIds: ['worker'], idempotencyKey: 'same-dispatch' });
+    assert.equal((await call('agenda.admit', { itemId: 'work', threadId: 'thread', requiredVenueLocks: ['shared'] })).ok, true);
+    const interruptCommit = async (run, commit) => {
+      let commits = 0;
+      const exec = DatabaseSync.prototype.exec;
+      DatabaseSync.prototype.exec = function(sql) {
+        if (sql === 'COMMIT' && this.prepare("SELECT 1 FROM sqlite_master WHERE name = 'agenda_items'").get() && ++commits === commit) {
+          throw new Error('Agenda commit interrupted');
+        }
+        return exec.call(this, sql);
+      };
+      try { assert.match((await run()).message, /Agenda commit interrupted/u); } finally { DatabaseSync.prototype.exec = exec; }
+    };
+    await interruptCommit(next, 1);
+    assert.equal(store.getSession('worker').agendaAssignmentId, undefined);
+    assert.equal(forum.getThread('thread').activeSessionId, null);
+    assert.equal(sched.getItem('work').status, 'queued');
+    assert.equal(sched.getAccountedSpendUsd('fleet', 'global'), 0);
+    await interruptCommit(next, 2);
+    const pending = sched.getItem('work');
+    assert.equal(pending.bindingPending, true);
+    assert.equal(pending.assignmentId, store.getSession('worker').agendaAssignmentId);
+    assert.equal(forum.getThread('thread').activeSessionId, 'worker');
+    const retried = (await next()).result.dispatched;
+    assert.equal(retried.item.assignmentId, pending.assignmentId);
+    assert.equal(retried.item.bindingPending, false);
+    assert.deepEqual((await next()).result.dispatched, retried);
+    assert.equal(sched.getAccountedSpendUsd('fleet', 'global'), 1);
+    const args = { sessionId: 'worker', agendaAction: true };
+    assert.equal((await call('sessions.stop', args)).ok, true);
+    await interruptCommit(() => call('sessions.resume', args), 2);
+    const continuation = sched.getItem('work');
+    assert.equal(continuation.bindingPending, true);
+    assert.equal(continuation.resumePending, true);
+    assert.equal(continuation.assignmentId, store.getSession('worker').agendaAssignmentId);
+    assert.deepEqual(hostOps, ['session.suspend']);
+    sched.close();
+    sched = openAgendaScheduler(dbPath, { captureWriterFence: store.captureWriterFence });
+    assert.deepEqual(await sched.reconcilePendingTransitions(api.suspendOrphanedAgendaWorker, api.bindAgendaWorker), ['work']);
+    assert.equal((await call('sessions.resume', args)).ok, true);
+    assert.equal(sched.getItem('work').activeReservationId, pending.activeReservationId);
+    assert.equal(sched.getAccountedSpendUsd('fleet', 'global'), 1);
+    assert.deepEqual(hostOps, ['session.suspend', 'session.suspend', 'session.resume']);
+  });
+
   test('Agenda completion retries the exact Forum receipt after an Agenda commit failure', async t => {
     const store = createGatewayStateStore();
     const sched = openAgendaScheduler(':memory:');
@@ -1529,9 +1656,11 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     assert.equal((await call('agenda.complete', evidence)).code, 'requires-settlement');
     assert.equal(sched.getItem('done').status, 'running');
     assert.equal(store.getSession('used').status, 'suspended');
+    store.updateSessionStatus('used', { status: 'suspended', metadata: { hostClosePending: true } });
     assert.equal((await call('sessions.resume', { sessionId: 'used' })).code, 'agenda-continuation-required');
     const recovery = (await call('sessions.resume', { sessionId: 'used', recoverForSettlement: true })).result;
     assert.equal(recovery.session.status, 'active');
+    assert.equal(recovery.session.metadata.hostClosePending, false);
     assert.deepEqual(recovery.attachments.map(att => [att.venueId, att.prefix, att.status]), [['venue', 'recovery_prefix', 'attached']]);
     dirtyDuringClose = false;
     dirtyDuringDetach = false;

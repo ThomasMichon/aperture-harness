@@ -344,7 +344,8 @@ export function openAgendaScheduler(dbPath, {
     return {
       itemId: item.itemId, assignmentId: item.assignmentId, status: item.status, resumePending: item.resumePending,
       operatorPaused: item.operatorPaused, suspendPending: item.suspendPending === true,
-      transitioning: transitions.has(item.itemId) || item.suspendPending === true,
+      bindingPending: item.bindingPending === true, previousAssignmentId: item.previousAssignmentId,
+      transitioning: transitions.has(item.itemId) || item.suspendPending === true || item.bindingPending === true,
     };
   }
 
@@ -1092,14 +1093,37 @@ export function openAgendaScheduler(dbPath, {
     const runningItem = saveItem({
       ...item, status: 'running', workerId: worker.workerId, assignmentId, activeReservationId: reservationId,
       activeSinceMs: now, assignedAuthorProvenance: author, resumePending: continuing, preemptRequested: false,
+      ...(bindWorker && { bindingPending: true, previousAssignmentId: item.assignmentId ?? null }),
       ...(item.suspendReason && { suspendReason: null }),
       assignedReviewerIdentity: item.excludeAuthor ? workerIdentity(worker) : null,
       assignedReviewerOwner: item.excludeAuthor ? worker.owner ?? null : null,
       nonLlmAttempts: (item.nonLlmAttempts ?? 0) + (isNonLlm(item) ? 1 : 0),
       softLimitAlerts: budget.softAlerts, updatedAt: nowIso,
     });
-    bindWorker?.(worker.workerId, assignmentId, item);
     return { item: runningItem, worker, reservationId, softLimitExceeded: budget.softLimitExceeded, softAlerts: budget.softAlerts };
+  }
+
+  function confirmDispatchBinding(item, bindWorker, fence) {
+    if (!item.bindingPending) return item;
+    if (!bindWorker) throw makeError('binding-unconfirmed', 'No external Agenda worker binding callback');
+    // The committed intent fences the worker while both external stores catch up.
+    return fence.run(() => {
+      const current = getItem(item.itemId);
+      if (!sameExecution(current, item)) throw makeError('execution-changed', 'Agenda worker binding no longer matches its assignment');
+      if (!current.bindingPending) return current;
+      bindWorker(current.workerId, current.assignmentId, current);
+      return transaction(() => {
+        const confirmed = saveItem({ ...current, bindingPending: false, previousAssignmentId: null });
+        if (!current.resumePending) {
+          db.prepare(`
+            UPDATE dispatch_receipts SET state = 'done',
+              result_json = json_set(result_json, '$.dispatched.item', json(?))
+            WHERE state = 'pending' AND json_extract(result_json, '$.dispatched.item.assignmentId') = ?
+          `).run(JSON.stringify(confirmed), current.assignmentId);
+        }
+        return confirmed;
+      }, fence);
+    });
   }
 
   function failPendingResumeReceipt(item, error) {
@@ -1235,17 +1259,27 @@ export function openAgendaScheduler(dbPath, {
     }
   }
 
-  async function reconcilePendingTransitions(suspendWorkerFn) {
-    if (closed || reconcilingTransitions || !suspendWorkerFn || isAutonomyPaused()) return [];
+  async function reconcilePendingTransitions(suspendWorkerFn, bindWorker) {
+    if (closed || reconcilingTransitions || (!suspendWorkerFn && !bindWorker) || isAutonomyPaused()) return [];
     reconcilingTransitions = true;
     const recovered = [];
     try {
       const fence = captureWriterFence();
       for (const item of listItems({ status: 'running' })) {
         if (isAutonomyPaused()) break;
-        if (closed || (!item.resumePending && !item.suspendPending) || transitions.has(item.itemId)) continue;
-        const current = getItem(item.itemId);
-        if (!sameExecution(current, item) || (!current.resumePending && !current.suspendPending)) continue;
+        if (closed || (!item.resumePending && !item.suspendPending && !item.bindingPending) || transitions.has(item.itemId)) continue;
+        let current = getItem(item.itemId);
+        if (!sameExecution(current, item)) continue;
+        if (current.bindingPending) {
+          try {
+            current = confirmDispatchBinding(current, bindWorker, fence);
+            emit('agenda.binding.reconciled', { itemId: current.itemId, workerId: current.workerId });
+          } catch (error) {
+            emit('agenda.binding.unconfirmed', { itemId: current.itemId, workerId: current.workerId, code: error.code });
+            continue;
+          }
+        }
+        if ((!current.resumePending && !current.suspendPending) || !suspendWorkerFn) continue;
         const phase = current.suspendPending ? 'suspend' : 'resume';
         transitions.set(item.itemId, item.workerId);
         try {
@@ -1275,7 +1309,7 @@ export function openAgendaScheduler(dbPath, {
     const fence = captureWriterFence();
     const item = transaction(() => {
       const assignment = getWorkerAssignment(workerId);
-      if (!assignment || assignment.status !== 'running' || assignment.resumePending || transitions.has(assignment.itemId)) {
+      if (!assignment || assignment.status !== 'running' || assignment.resumePending || assignment.bindingPending || transitions.has(assignment.itemId)) {
         throw makeError('agenda-pause-conflict', 'Agenda worker is not available to pause');
       }
       return recordSuspension(getItem(assignment.itemId), reason, steeringCardId);
@@ -1304,6 +1338,7 @@ export function openAgendaScheduler(dbPath, {
       if (!check.worker) throw makeError(check.blocker ?? 'agenda-resume-blocked', check.reason);
       return startItem(item, check);
     }, fence);
+    dispatched.item = confirmDispatchBinding(dispatched.item, options.bindWorker, fence);
     return resumeDispatch(dispatched, options, fence);
   }
 
@@ -1342,7 +1377,7 @@ export function openAgendaScheduler(dbPath, {
       request: JSON.stringify((options.availableWorkers ?? []).map(worker => typeof worker === 'string' ? worker : worker?.workerId ?? null)),
       skipped,
     };
-    const { result, replay } = transaction(() => {
+    const { result, replay, retryBinding } = transaction(() => {
       assertAutonomyAllowed();
       if (receipt) {
         const prior = db.prepare('SELECT request_json, state, result_json FROM dispatch_receipts WHERE receipt_key = ?').get(receipt.key);
@@ -1351,17 +1386,22 @@ export function openAgendaScheduler(dbPath, {
           const original = JSON.parse(prior.result_json);
           if (prior.state === 'failed') throw makeError(original.code, original.message);
           if (prior.state === 'pending') {
+            const item = getItem(original.dispatched.item.itemId);
+            if (item?.bindingPending && !item.resumePending && sameExecution(item, original.dispatched.item)) {
+              return { replay: true, result: original, retryBinding: true };
+            }
             return { replay: true, result: { dispatched: null, reason: 'dispatch-in-progress', itemId: original.dispatched.item.itemId } };
           }
           return { replay: true, result: original };
         }
       }
       const result = dispatchCandidate(options, skipped);
-      if (receipt) saveDispatchReceipt(receipt, result.dispatched?.item.resumePending ? 'pending' : 'done', result);
+      if (receipt) saveDispatchReceipt(receipt, result.dispatched?.item.resumePending || result.dispatched?.item.bindingPending ? 'pending' : 'done', result);
       return { result, replay: false };
     }, fence);
-    if (replay) return result;
+    if (replay && !retryBinding) return result;
     if (!result.dispatched) return result;
+    result.dispatched.item = confirmDispatchBinding(result.dispatched.item, options.bindWorker, fence);
     if (result.dispatched.item.resumePending) {
       return resumeDispatch(result.dispatched, options, fence, receipt).then(dispatched => ({ dispatched, skipped }));
     }
@@ -1381,13 +1421,13 @@ export function openAgendaScheduler(dbPath, {
       assertAutonomyAllowed();
       const item = getItem(itemId);
       if (!item) throw makeError('not-found', `Agenda item not found: ${itemId}`);
-      if (item.suspendPending) return { done: blocked({ reason: 'suspension-in-progress' }) };
+      if (item.suspendPending || item.bindingPending) return { done: blocked({ reason: item.bindingPending ? 'binding-unconfirmed' : 'suspension-in-progress' }) };
       if (item.status === 'running') return { done: { preempted: false, alreadyRunning: true, item } };
       if (TERMINAL_STATUSES.has(item.status)) throw makeError('conflict', `Cannot preempt terminal Agenda item "${itemId}"`);
       if (transitions.has(itemId)) return { done: blocked({ reason: 'preempt-in-progress' }) };
       const executions = executionItems();
       const prerequisites = prerequisiteClosure(item, options.resolveThread);
-      const evictable = executions.filter(e => e.status === 'running' && e.evictable && e.workerId
+      const evictable = executions.filter(e => e.status === 'running' && e.evictable && e.workerId && !e.bindingPending
         && (!e.suspendPending || e.suspendReason === reason)
         && !prerequisites.itemIds.has(e.itemId) && !prerequisites.threadIds.has(e.threadId)
         && !transitions.has(e.itemId)).sort((a, b) => a.priority - b.priority || b.createdAt.localeCompare(a.createdAt));
@@ -1464,6 +1504,7 @@ export function openAgendaScheduler(dbPath, {
         armDeadline();
       }
     }
+    dispatched.item = confirmDispatchBinding(dispatched.item, options.bindWorker, fence);
     dispatched = dispatched.item.resumePending ? await resumeDispatch(dispatched, options, fence) : publishDispatch(dispatched);
     return { preempted: true, suspendedItems, dispatched };
   }
@@ -1558,6 +1599,7 @@ export function openAgendaScheduler(dbPath, {
       if (!interrupting && item.resumePending) {
         throw makeError('resume-unconfirmed', `Cannot complete Agenda item "${itemId}" before resume is confirmed`);
       }
+      if (item.bindingPending) throw makeError('binding-unconfirmed', 'Agenda worker binding is not confirmed');
       if (!interrupting && item.suspendPending) {
         throw makeError('suspension-in-progress', `Cannot report an outcome for Agenda item "${itemId}" before suspension is confirmed`);
       }
@@ -1642,7 +1684,7 @@ export function openAgendaScheduler(dbPath, {
           retry = true;
           break;
         }
-        if (closed || item.resumePending || item.suspendPending || transitions.has(item.itemId) || !isNonLlm(item) || elapsedMs(item, nowMs()) < maxWallClockMs
+        if (closed || item.bindingPending || item.resumePending || item.suspendPending || transitions.has(item.itemId) || !isNonLlm(item) || elapsedMs(item, nowMs()) < maxWallClockMs
           || !sameExecution(getItem(item.itemId), item)) continue;
         transitions.set(item.itemId, item.workerId);
         try {
@@ -1675,7 +1717,7 @@ export function openAgendaScheduler(dbPath, {
     clearTimeout(deadlineTimer);
     if (closed || !deadlineStop || deadlineSweep) return;
     const now = nowMs();
-    const remaining = listItems({ status: 'running' }).filter(item => !item.resumePending && !item.suspendPending && isNonLlm(item) && !transitions.has(item.itemId))
+    const remaining = listItems({ status: 'running' }).filter(item => !item.bindingPending && !item.resumePending && !item.suspendPending && isNonLlm(item) && !transitions.has(item.itemId))
       .reduce((min, item) => Math.min(min, maxWallClockMs - elapsedMs(item, now)), Infinity);
     if (!Number.isFinite(remaining)) return;
     const delay = Math.min(2_147_483_647, Math.max(minDelayMs, isAutonomyPaused() ? 5000 : 0, remaining));

@@ -591,11 +591,12 @@ export function createHostSessionCloseGate(sessions, onClosed, { maxClosedIds = 
     const code = closing.has(id) ? 'session-closing' : closed.has(id) ? 'session-closed' : null;
     if (code) throw Object.assign(new Error(`Session "${id}" is ${code === 'session-closing' ? 'closing' : 'closed'} on this Host`), { code });
   }
-  async function verifyPublication(id, { allowCompensatedCreate = false } = {}) {
+  async function verifyPublication(id, { allowCompensatedCreate = false, recoverPendingClose = false } = {}) {
     assertCanPublish(id);
     const central = lookupSession ? await lookupSession(id) : null;
     assertCanPublish(id);
-    if (central?.metadata?.hostClosePending === true
+    const settling = recoverPendingClose && central?.status === 'suspended' && central.retirementNeedsSettlement === true;
+    if ((central?.metadata?.hostClosePending === true && !settling)
       || (central?.status === 'draining' && central.metadata?.hostCloseAcknowledged === true)
       || (central?.status === 'closed' && !(allowCompensatedCreate && central.metadata?.instantiationFailed === true))) {
       throw Object.assign(new Error(`Gateway session "${id}" is closed or closing`), { code: 'session-closed' });
@@ -647,6 +648,22 @@ export function createHostSessionCloseGate(sessions, onClosed, { maxClosedIds = 
       }).finally(() => { closing.delete(id); });
       closing.set(id, request);
       return request.pending;
+    },
+  };
+}
+
+export function hostLifecycleOptions(request, metadata, assertAuthority) {
+  const { op, lifecycleGeneration: generation, authorityToken } = request;
+  const allowLegacy = metadata?.via === 'hub-control' && metadata.lifecycleProtocol === undefined && generation === undefined;
+  return {
+    generation, allowLegacy,
+    recoverPendingClose: request.recoverPendingClose === true,
+    allowPendingClose: typeof authorityToken === 'string' && authorityToken.length > 0,
+    authorize: async central => {
+      if (authorityToken || (central?.forumBound && !(allowLegacy && op === 'session.close'))
+        || (request.recoverPendingClose === true && central?.metadata?.hostClosePending === true)) {
+        await assertAuthority(op, request.sessionId.trim(), authorityToken);
+      }
     },
   };
 }
@@ -1060,7 +1077,7 @@ export function createHostSessionLifecycle({
     });
   }
 
-  async function checkLifecycle(sessionId, generation, { discardUnregistered = false, authorize } = {}) {
+  async function checkLifecycle(sessionId, generation, { discardUnregistered = false, authorize, allowLegacy } = {}) {
     if (!getSessionRecord) {
       await authorize?.(null);
       return null;
@@ -1072,7 +1089,8 @@ export function createHostSessionLifecycle({
       if (discardUnregistered && generation === undefined && lastGeneration === 0) return null;
       return { ok: false, code: 'not-found', message: 'Gateway has no record for this session' };
     }
-    if (generation === undefined && lastGeneration === 0 && session.lifecycleGeneration == null) return session;
+    if (generation === undefined && (allowLegacy === true
+      || (allowLegacy === undefined && lastGeneration === 0 && session.lifecycleGeneration == null))) return session;
     if (!Number.isSafeInteger(generation) || generation < 1 || generation < lastGeneration || generation !== session.lifecycleGeneration) {
       return { ok: false, code: 'stale-lifecycle-generation', message: 'Gateway has superseded this session lifecycle request' };
     }
@@ -1112,8 +1130,8 @@ export function createHostSessionLifecycle({
         else if (reply?.ok) stoppedLocally.add(sessionId);
         return reply;
       }
-      const { generation, authorize } = options;
-      const central = await checkLifecycle(sessionId, generation, { authorize });
+      const { generation, authorize, allowLegacy } = options;
+      const central = await checkLifecycle(sessionId, generation, { authorize, allowLegacy });
       if (central?.ok === false) return central;
       const record = sessionCache.get(sessionId);
       if (record) {
@@ -1132,23 +1150,25 @@ export function createHostSessionLifecycle({
     });
   }
 
-  function resume(sessionId, { recoverPendingClose = false, generation, authorize } = {}) {
+  function resume(sessionId, { recoverPendingClose = false, generation, authorize, allowLegacy, allowPendingClose = false } = {}) {
     return withSessionLifecycleLock(sessionId, async () => {
-      const central = await checkLifecycle(sessionId, generation, { authorize });
+      const central = await checkLifecycle(sessionId, generation, { authorize, allowLegacy });
       if (central?.ok === false) return central;
       if (central || getSessionStatus) {
         const status = central?.status ?? await getSessionStatus(sessionId);
         if (status === 'closed') return { ok: false, code: 'conflict', message: 'Session is closed' };
         if (!status) return { ok: false, code: 'not-found', message: 'Gateway has no record for this session' };
       }
-      if (awaitingClosure.has(sessionId) && !recoverPendingClose) {
+      const settling = recoverPendingClose && allowPendingClose && typeof authorize === 'function';
+      if ((awaitingClosure.has(sessionId) && !recoverPendingClose)
+        || (central?.metadata?.hostClosePending === true && !(settling && central.status === 'suspended' && central.retirementNeedsSettlement === true))) {
         return { ok: false, code: 'conflict', message: 'Session is closing' };
       }
       const existing = sessionCache.get(sessionId);
       if (existing && existing.published !== false) {
         return { ok: true, sessionId, sessionUri: existing.sessionUri, resumed: true, alreadyActive: true };
       }
-      const record = await resumeSession(sessionId);
+      const record = await resumeSession(sessionId, { recoverPendingClose: settling });
       sessionCache.set(sessionId, record);
       awaitingClosure.delete(sessionId);
       stoppedLocally.delete(sessionId);
@@ -1313,7 +1333,8 @@ export async function startProductionAhpHost({
     sessionCache, serialize: withSessionOpLock,
     getSessionRecord: sessionId => stateClient.getSession(sessionId),
     getSessionStatus: async sessionId => (await stateClient.getSession(sessionId))?.status,
-    resumeSession: async sessionId => resumeManagedSessionUnderLock(sessionId, { publish: true }, await sessionClose.verifyPublication(sessionId)),
+    resumeSession: async (sessionId, options) =>
+      resumeManagedSessionUnderLock(sessionId, { publish: true }, await sessionClose.verifyPublication(sessionId, options)),
     onLog: event => log({ hostId, ...event }),
   });
   const activeDecisions = new Set();
@@ -1707,7 +1728,7 @@ export async function startProductionAhpHost({
   });
 
   // 2. Register the NDJSON Host control RPC provider, gated strictly to Hub mediation.
-  async function handleControlRpc(req) {
+  async function handleControlRpc(req, metadata) {
     if (!req || typeof req !== 'object') return { ok: false, message: 'Invalid Host control request' };
     try {
       if (req.op === 'ping') {
@@ -1830,22 +1851,19 @@ export async function startProductionAhpHost({
       if (['session.suspend', 'session.resume', 'session.close'].includes(req.op)) {
         const sid = typeof req.sessionId === 'string' ? req.sessionId.trim() : '';
         if (!sid) return { ok: false, code: 'invalid-input', message: `${req.op} requires sessionId` };
-        const generation = req.lifecycleGeneration;
-        const authorize = async central => {
-          if (req.authorityToken || central?.forumBound) await assertLifecycleAuthority(req.op, sid, req.authorityToken);
-        };
+        const options = hostLifecycleOptions(req, metadata, assertLifecycleAuthority);
         if (req.op !== 'session.close') {
           if (sessionClose.isClosing(sid)) return { ok: false, code: 'session-closing', message: `Session "${sid}" is closing` };
-          if (req.op === 'session.suspend') return await sessionLifecycle.suspend(sid, { generation, authorize });
-          return await sessionLifecycle.resume(sid, { generation, authorize, recoverPendingClose: req.recoverPendingClose === true });
+          if (req.op === 'session.suspend') return await sessionLifecycle.suspend(sid, options);
+          return await sessionLifecycle.resume(sid, options);
         }
         const preserveState = req.preserveState === true;
         try {
           await sessionClose.close(sid, {
             terminal: req.terminal !== false && !preserveState, preserveState,
             authorize: async () => {
-              const central = await sessionLifecycle.checkLifecycle(sid, generation, {
-                discardUnregistered: req.discardUnregistered === true, authorize,
+              const central = await sessionLifecycle.checkLifecycle(sid, options.generation, {
+                ...options, discardUnregistered: req.discardUnregistered === true,
               });
               if (central?.ok === false) throw Object.assign(new Error(central.message), { code: central.code });
             },
@@ -1991,7 +2009,7 @@ export async function startProductionAhpHost({
               gwStream.write(Buffer.from(`${JSON.stringify({ ok: false, message: err.message })}\n`, 'utf8'));
               return;
             }
-            const reply = await handleControlRpc(req);
+            const reply = await handleControlRpc(req, streamMeta.metadata);
             gwStream.write(Buffer.from(`${JSON.stringify(reply)}\n`, 'utf8'));
           }).catch(() => {});
         }
