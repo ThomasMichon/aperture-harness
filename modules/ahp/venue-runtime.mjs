@@ -1,6 +1,6 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer as createHttpServer } from 'node:http';
-import { closeSync, constants, existsSync, fchownSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs';
+import { chmodSync, closeSync, constants, existsSync, fchownSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { homedir, hostname, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -279,23 +279,43 @@ export function createVenueStateDirectories({ baseDir = null, tempRoot = tmpdir(
       if (dirname(path) === path) break;
     }
   }
-  const stateDir = baseDir ? resolve(baseDir) : mkdtempSync(join(parent, 'aperture-venue-'));
-  if (baseDir) mkdirSync(stateDir, { mode: 0o700 });
-  const workerHomeDir = join(stateDir, 'worker-home');
-  mkdirSync(workerHomeDir, { mode: 0o700 });
-  if (workerIdentity && process.geteuid) {
-    for (const path of [workerHomeDir, stateDir]) {
-      const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_DIRECTORY);
-      try {
-        const st = fstatSync(fd);
-        if (!st.isDirectory() || st.uid !== process.geteuid() || (st.mode & 0o077)) {
-          throw new Error('Refusing untrusted Venue state directory');
-        }
-        fchownSync(fd, workerIdentity.uid, workerIdentity.gid);
-      } finally { closeSync(fd); }
+  const root = baseDir ? resolve(baseDir) : mkdtempSync(join(parent, 'aperture-venue-'));
+  if (baseDir) mkdirSync(root, { mode: 0o700 });
+  const identity = lstatSync(root, { bigint: true });
+  let removed = false;
+  function remove() {
+    if (removed) return;
+    const actual = lstatSync(root, { bigint: true, throwIfNoEntry: false });
+    if (actual && (!actual.isDirectory() || actual.dev !== identity.dev || actual.ino !== identity.ino)) {
+      throw new Error('Refusing to remove a replaced Venue state directory');
     }
+    if (actual) rmSync(root, { recursive: true });
+    removed = true;
   }
-  return { stateDir, workerHomeDir };
+  const stateDir = join(root, 'state');
+  const workerHomeDir = join(root, 'worker-home');
+  try {
+    mkdirSync(stateDir, { mode: 0o700 });
+    mkdirSync(workerHomeDir, { mode: 0o700 });
+    if (workerIdentity && process.geteuid) {
+      for (const path of [workerHomeDir, stateDir]) {
+        const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_DIRECTORY);
+        try {
+          const st = fstatSync(fd);
+          if (!st.isDirectory() || st.uid !== process.geteuid() || (st.mode & 0o077)) {
+            throw new Error('Refusing untrusted Venue state directory');
+          }
+          fchownSync(fd, workerIdentity.uid, workerIdentity.gid);
+        } finally { closeSync(fd); }
+      }
+      // Let the worker traverse the root, but keep it supervisor-owned so the worker cannot replace it.
+      chmodSync(root, 0o711);
+    }
+  } catch (err) {
+    remove();
+    throw err;
+  }
+  return { stateDir, workerHomeDir, remove };
 }
 
 export async function startVenueRuntime({
@@ -335,10 +355,6 @@ export async function startVenueRuntime({
 
   const { CopilotClient, RuntimeConnection, AhpClient, WebSocketTransport } = await loadSdk({ sdkDir });
   const boundary = processBoundary || createLinuxVenueProcessBoundary(linuxVenueContainmentOptions());
-  const { stateDir, workerHomeDir } = createVenueStateDirectories({ baseDir, workerIdentity: boundary.workerIdentity });
-  Object.assign(workerEnv, { HOME: workerHomeDir, USERPROFILE: workerHomeDir, XDG_CONFIG_HOME: workerHomeDir });
-  delete workerEnv.APPDATA;
-  delete workerEnv.LOCALAPPDATA;
   const toolPolicy = selectBoundarySafeNativeTools({
     containerIsolated: containerIsolated ?? isRunningInContainerBoundary(),
     dedicatedOsAccount: dedicatedOsAccount || Boolean(boundary.workerIdentity),
@@ -351,15 +367,26 @@ export async function startVenueRuntime({
     res.writeHead(503, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ error: 'Venue runtime must never make model requests' }));
   });
-  await new Promise(resolveListen => dummyServer.listen(0, '127.0.0.1', resolveListen));
-  const dummyPort = dummyServer.address().port;
-
   const approveAll = async () => ({ kind: 'approved' });
   let venueSdk = null;
+  let venueState = null;
   let workspaceFiles = null;
   const nativeMap = new Map();
   const projectedTools = [];
   try {
+    venueState = createVenueStateDirectories({ baseDir, workerIdentity: boundary.workerIdentity });
+    const { stateDir, workerHomeDir } = venueState;
+    Object.assign(workerEnv, { HOME: workerHomeDir, USERPROFILE: workerHomeDir, XDG_CONFIG_HOME: workerHomeDir });
+    delete workerEnv.APPDATA;
+    delete workerEnv.LOCALAPPDATA;
+    await new Promise((resolveListen, rejectListen) => {
+      dummyServer.once('error', rejectListen);
+      dummyServer.listen(0, '127.0.0.1', () => {
+        dummyServer.removeListener('error', rejectListen);
+        resolveListen();
+      });
+    });
+    const dummyPort = dummyServer.address().port;
     venueSdk = new CopilotClient({
       mode: 'coding-agent',
       runtime: boundary.createSdkConnection(RuntimeConnection, {
@@ -406,10 +433,18 @@ export async function startVenueRuntime({
     });
     await venueSession.rpc.tools.initializeAndValidate();
   } catch (initErr) {
-    workspaceFiles?.close();
-    try { await boundary.terminateAll(); } catch {}
+    try { workspaceFiles?.close(); } catch {}
+    let stopped = false;
+    try {
+      await boundary.terminateAll();
+      stopped = boundary.verifyStopped().stopped === true;
+    } catch {}
     if (venueSdk) { try { await venueSdk.stop(); } catch {} }
     try { await new Promise(r => dummyServer.close(() => r())); } catch {}
+    if (stopped) {
+      try { venueState?.remove(); }
+      catch (err) { log({ event: 'venue-state-cleanup-error', venueId, error: err.message }); }
+    }
     throw initErr;
   }
 
@@ -1160,7 +1195,10 @@ export async function startVenueRuntime({
       const errors = [];
       // Stop admissions, terminate contained processes, and stop SDK BEFORE awaiting in-flight tool drain
       // so a hanging foreground shell never deadlocks venue.destroy, operator takeover, or allocator shutdown!
-      try { await boundary.terminateAll(); } catch (err) { errors.push(`processBoundary.terminateAll: ${err?.message || err}`); }
+      try {
+        await boundary.terminateAll();
+        if (boundary.verifyStopped().stopped !== true) throw new Error('Venue boundary has not been verified stopped');
+      } catch (err) { errors.push(`processBoundary shutdown: ${err?.message || err}`); }
       try { await venueSdk.stop(); } catch (err) {
         log({ event: 'venue-sdk-close-error', venueId, error: err?.message || String(err) });
       }
@@ -1177,6 +1215,10 @@ export async function startVenueRuntime({
         log({ event: 'venue-detach-close-error', venueId, error: err?.message || String(err) });
       }
       try { await new Promise(r => dummyServer.close(() => r())); } catch {}
+      if (errors.length === 0) {
+        try { venueState.remove(); }
+        catch (err) { errors.push(`Venue state cleanup: ${err?.message || err}`); }
+      }
       if (errors.length > 0) {
         throw new Error(`Venue "${venueId}" shutdown failed (custody must remain held): ${errors.join('; ')}`);
       }

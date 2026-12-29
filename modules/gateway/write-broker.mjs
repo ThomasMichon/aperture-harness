@@ -110,7 +110,7 @@ function serializeWritePayload(payload) {
     throw new Error('Broker payload must be a JSON object');
   }
   const json = JSON.stringify(payload, (key, value) => {
-    if (isCredentialName(key, WRITE_CREDENTIAL_FIELD)
+    if (isCredentialName(key, WRITE_CREDENTIAL_FIELD) || hasCredentialLiteral(key) || hasCredentialUrl(key)
       || (typeof value === 'string' && (hasCredentialLiteral(value) || hasCredentialUrl(value)))) {
       throw new Error('Broker payload must not contain authentication material');
     }

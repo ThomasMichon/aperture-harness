@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, rmdirSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, rmdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, test } from 'node:test';
@@ -474,6 +474,8 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
         await assert.rejects(submit({ number: 7, body: `See \`${example}\`.` }), /must not contain authentication material/u);
       }
       for (const payload of [
+        { options: { [`${'ghp'}_${'A9'.repeat(18)}`]: 'example-value' } },
+        { options: { 'https://example.org/check?access_token=example-value': 'example-value' } },
         { message: [`Attached:\n${['-----BEGIN', 'OPENSSH', 'PRIVATE', 'KEY-----'].join(' ')}\nexample`] },
         { options: { title: `Request failed: Bearer ${'a7B_'.repeat(6)}` } },
         { body: 'Request failed: Authorization: Bearer short-example' },
@@ -578,6 +580,8 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
         { details: { access_token: 'example-value' } },
         { note: 'Authorization: Bearer example-value' },
         { note: 'https://example.org/check?access_token=example-value' },
+        { details: { [`${'ghp'}_${'A9'.repeat(18)}`]: 'example-value' } },
+        { details: { 'https://example.org/check?access_token=example-value': 'example-value' } },
       ]) {
         assert.throws(() => broker.reconcileUnknownOutcome(intent.intentId, { resolvedStatus: 'committed', evidence }), /authentication material/u);
       }
@@ -1508,6 +1512,52 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
     });
   }
 
+  test('[os-boundary] failed startup attachment retries once the previous supervisor closes its guard', async () => {
+    const dir = makeTmp('fence-peer-retry-');
+    const worktreesRoot = join(dir, 'venues');
+    const workspace = join(worktreesRoot, 'workspace');
+    const hostFenceDir = join(dir, 'locks');
+    mkdirSync(workspace, { recursive: true });
+    const fence = openResourceFence(join(dir, 'custody.sqlite'), { localMachineId: 'box-a' });
+    const old = createHostWorkspaceLockManager({ hostFenceDir, machineId: 'box-a' });
+    const { custody } = fence.acquireWriteCustody({
+      resource: { kind: 'worktree', machineId: 'box-a', path: workspace },
+      ownerId: 'venue-a', processGroupId: 'old-boundary',
+    });
+    old.acquire(custody.resourceKey, custody.ownerId, custody.containmentToken);
+    const attachments = [];
+    const allocator = createWorktreeAllocator({
+      machineId: 'box-a', worktreesRoot, hostFenceDir, resourceFence: fence,
+      recoverProcessBoundary: boundaryId => createVenueProcessBoundary({ boundaryId, verifyContainmentEmptyFn: () => true }),
+      async launchVenue(details) {
+        assert.notEqual(details.custody.containmentToken, custody.containmentToken);
+        return { async attach(req) { attachments.push(req.sessionId); } };
+      },
+    });
+    const logs = [];
+    const options = {
+      onLog: event => logs.push(event),
+      controlClient: { async call() {
+        return {
+          venues: [{ venueId: 'venue-a', machineId: 'box-a', workspace, prefix: 'unit' }],
+          sessions: [{ sessionId: 'session-a', status: 'running' }],
+          attachments: [{ venueId: 'venue-a', sessionId: 'session-a', status: 'attached' }],
+        };
+      } },
+    };
+    try {
+      assert.equal((await allocator.reconcileActiveAttachments(options)).skipped, 1);
+      assert.ok(logs.some(e => /supervisor is still active/u.test(e.error ?? '')));
+      old.close();
+      assert.equal((await allocator.reconcileActiveAttachments({ ...options, recoveredOnly: true })).connected, 1);
+      assert.equal((await allocator.reconcileActiveAttachments({ ...options, recoveredOnly: true })).attempted, 0);
+      assert.deepEqual(attachments, ['session-a']);
+    } finally {
+      old.close();
+      try { await allocator.disposeAll(); } finally { fence.close(); }
+    }
+  });
+
   test('failed rehydration retains custody until allocator shutdown can retry release', async () => {
     const dir = makeTmp('fence-rehydration-cleanup-');
     const worktreesRoot = join(dir, 'worktrees');
@@ -1613,6 +1663,12 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
     mkdirSync(existing);
     symlinkSync(unrelated, join(existing, 'worker-home'), process.platform === 'win32' ? 'junction' : 'dir');
     assert.throws(() => createVenueStateDirectories({ baseDir: existing }), { code: 'EEXIST' });
+    const replaceable = join(parent, 'replaceable');
+    const state = createVenueStateDirectories({ baseDir: replaceable });
+    renameSync(replaceable, join(parent, 'moved'));
+    mkdirSync(replaceable);
+    assert.throws(() => state.remove(), /replaced Venue state directory/u);
+    assert.equal(existsSync(replaceable), true);
   });
 
   test('descriptor file tools reject a credential directory as the workspace root', () => {
@@ -1769,6 +1825,7 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
         createSdkConnection: () => ({}),
         assertSdkEnrolled: () => { throw new Error('SDK not enrolled'); },
         async terminateAll() { stopCalls += 1; },
+        verifyStopped() { return { stopped: true }; },
       };
       const opts = {
         venueId: 'test-venue', prefix: 'unit', workspace, baseDir: join(dir, 'state'), containerIsolated: true,
@@ -1777,6 +1834,7 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
       };
       await assert.rejects(startVenueRuntime(opts), /SDK not enrolled/u);
       assert.equal(stopCalls, 2);
+      assert.equal(existsSync(opts.baseDir), false, 'initialization failure removes the confirmed stopped Venue state');
       mkdirSync(join(workspace, '.git'));
       writeFileSync(join(workspace, '.git', 'config'), '[remote "origin"]\nurl = "https://example-user:example-value@example.org/repo.git"\n');
       await assert.rejects(startVenueRuntime(opts), /embedded remote credentials/u);
@@ -1795,6 +1853,7 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
       createSdkConnection: () => ({}),
       assertSdkEnrolled() {},
       async terminateAll() { this.closed = true; terminated(); },
+      verifyStopped() { return { stopped: this.closed === true }; },
     };
     class FakeSdk {
       rpc = { tools: { list: async () => ({ tools: [{ name: 'view' }, { name: 'bash' }, { name: 'powershell' }] }) } };
@@ -1810,12 +1869,14 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
     });
     try {
       assert.deepEqual(runtime.tools, ['unit_view']);
+      assert.ok(existsSync(join(dir, 'state', 'worker-home')));
       held = false;
       await revocation;
       await assert.rejects(runtime.attach({ sessionId: 'late-attachment' }), /refusing new attachment/u);
     } finally {
       await runtime.dispose();
     }
+    assert.equal(existsSync(join(dir, 'state')), false);
   });
 
     test('control fence sync rejects conflicting canonical ownership and requires attested stop proof', async () => {

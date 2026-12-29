@@ -864,7 +864,7 @@ export function createWorktreeAllocator({
   }
 
   const managedVenues = new Map(); // venueId -> { venueId, sourceId, prefix, workspace, branch, repo, codename, runtime }
-  const recoveringVenues = new Map(); // venueId -> previous custody
+  const recoveringVenues = new Map(); // venueId -> previous custody, or null for a failed attachment reconciliation
   const operatorBoundaries = new Map(); // containmentToken -> recoverable boundary
   const inFlightRehydrations = new Map(); // venueId -> Promise<record>
   const venueDetachGen = new Map(); // venueId -> monotonic detach generation to cancel stale startup reconciliations
@@ -928,8 +928,9 @@ export function createWorktreeAllocator({
     const venueId = typeof req?.venueId === 'string' ? req.venueId.trim() : '';
     if (!venueId) return null;
     const managed = managedVenues.get(venueId);
-    if (recoveringVenues.has(venueId) && readQueuedHubReleases().some(r =>
-      (r.containmentToken ?? r.proofOfStop?.containmentToken) === recoveringVenues.get(venueId).containmentToken)) {
+    const previousRecovery = recoveringVenues.get(venueId);
+    if (previousRecovery && readQueuedHubReleases().some(r =>
+      (r.containmentToken ?? r.proofOfStop?.containmentToken) === previousRecovery.containmentToken)) {
       throw new StateStoreError('venue-unsettled', 'Previous Venue custody release has not been acknowledged');
     }
     if (managed?.cleanupPending) {
@@ -1651,7 +1652,9 @@ export function createWorktreeAllocator({
     if (recoveringVenues.size) {
       const unacknowledged = new Set(readQueuedHubReleases().map(r => r.containmentToken ?? r.proofOfStop?.containmentToken));
       for (const [venueId, custody] of recoveringVenues) {
-        if (!managedVenues.get(venueId)?.cleanupPending && !unacknowledged.has(custody.containmentToken)) readyRecoveries.add(venueId);
+        if (!managedVenues.get(venueId)?.cleanupPending && (!custody || !unacknowledged.has(custody.containmentToken))) {
+          readyRecoveries.add(venueId);
+        }
       }
     }
     if (!controlClient || typeof controlClient.call !== 'function') {
@@ -1753,6 +1756,9 @@ export function createWorktreeAllocator({
       }
     }
 
+    for (const id of pendingRecoveries) {
+      if (!recoveringVenues.has(id)) recoveringVenues.set(id, null);
+    }
     for (const id of readyRecoveries) {
       if (!pendingRecoveries.has(id)) recoveringVenues.delete(id);
     }
