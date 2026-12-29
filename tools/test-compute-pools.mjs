@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -10,6 +10,7 @@ import { createWorktreeAllocator } from '../modules/ahp/worktree-allocator.mjs';
 import { drainVenueAttachments } from '../modules/ahp/venue-runtime.mjs';
 import { computeWorktreeBranch, createLocalOciDriver } from '../modules/gateway/autonomous-compute.mjs';
 import { isTrustScopeCompatible, openComputePoolStore } from '../modules/gateway/compute-pools.mjs';
+import { snapshotComputeDatabase } from '../modules/gateway/compute-snapshot.mjs';
 import { createGatewayConnector } from '../modules/gateway/connector.mjs';
 import { createControlPlane, createGatewayControlClient } from '../modules/gateway/control-api.mjs';
 import { listControlMcpTools } from '../modules/gateway/control-mcp.mjs';
@@ -1278,6 +1279,49 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     } finally {
       await hub.close();
     }
+  });
+
+  test('[os-boundary] compute opens and snapshots reject linked paths without touching their targets', t => {
+    const root = mkdtempSync(join(tmpdir(), 'compute-links-'));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const realDir = mkdtempSync(join(root, 'real-'));
+    const source = join(realDir, 'valid.sqlite');
+    openComputePoolStore(source).close();
+    const linkedDir = join(root, 'linked');
+    symlinkSync(realDir, linkedDir, process.platform === 'win32' ? 'junction' : 'dir');
+    const rejectedSnapshot = join(root, 'not-created.sqlite');
+    assert.throws(() => openComputePoolStore(join(linkedDir, 'not-created.sqlite')), { code: 'unsafe-path' });
+    assert.throws(() => snapshotComputeDatabase(join(linkedDir, 'valid.sqlite'), rejectedSnapshot), { code: 'unsafe-path' });
+    assert.throws(() => snapshotComputeDatabase(source, join(linkedDir, 'not-created.sqlite')), { code: 'unsafe-path' });
+    assert.equal(existsSync(join(realDir, 'not-created.sqlite')), false);
+    assert.equal(existsSync(rejectedSnapshot), false);
+
+    const unrelated = join(root, 'unrelated');
+    const contents = 'Do not modify';
+    writeFileSync(unrelated, contents);
+    const linkedDb = join(root, 'linked.sqlite');
+    try {
+      symlinkSync(unrelated, linkedDb, 'file');
+    } catch (err) {
+      if (process.platform === 'win32' && ['EACCES', 'EPERM'].includes(err.code)) {
+        t.diagnostic('File symlink creation is unavailable; directory junction coverage ran');
+        return;
+      }
+      throw err;
+    }
+    assert.throws(() => openComputePoolStore(linkedDb), { code: 'unsafe-path' });
+    assert.throws(() => snapshotComputeDatabase(linkedDb, rejectedSnapshot), { code: 'unsafe-path' });
+    for (const suffix of ['-wal', '-shm', '-journal']) {
+      symlinkSync(unrelated, `${source}${suffix}`, 'file');
+      try {
+        assert.throws(() => openComputePoolStore(source), { code: 'unsafe-path' });
+        assert.throws(() => snapshotComputeDatabase(source, rejectedSnapshot), { code: 'unsafe-path' });
+      } finally {
+        rmSync(`${source}${suffix}`);
+      }
+    }
+    assert.equal(readFileSync(unrelated, 'utf8'), contents);
+    assert.equal(existsSync(rejectedSnapshot), false);
   });
 
   test('[os-boundary] damaged and future compute stores do not prevent Hub startup', async t => {

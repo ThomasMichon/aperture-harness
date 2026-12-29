@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { chmodSync, closeSync, existsSync, mkdirSync, openSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { dirname } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import { assertTreeContainsNoSecrets } from './blueprint.mjs';
 import { COMPUTE_POOL_SCHEMA_VERSION, snapshotComputeConnection } from './compute-snapshot.mjs';
+import { assertSafeDatabasePaths } from './forum-store.mjs';
 import { assertNoInterruptedRestore, StateStoreError } from './state-store.mjs';
 
 let cachedDatabaseSync = null;
@@ -132,11 +133,14 @@ export function openComputePoolStore(dbPath = ':memory:', {
   onEvent = null,
 } = {}) {
   if (dbPath !== ':memory:') {
+    dbPath = resolve(dbPath);
+    assertSafeDatabasePaths(dbPath, makeError);
     assertNoInterruptedRestore(dbPath);
     mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
     if (!existsSync(dbPath) && process.platform !== 'win32') {
       try { const fd = openSync(dbPath, 'wx', 0o600); closeSync(fd); } catch {}
     }
+    assertSafeDatabasePaths(dbPath, makeError);
   }
 
   const DatabaseSync = loadDatabaseSync();
@@ -235,6 +239,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
   `);
 
     if (dbPath !== ':memory:') {
+      assertSafeDatabasePaths(dbPath, makeError);
       tightenPrivateFile(dbPath);
       tightenPrivateFile(`${dbPath}-wal`);
       tightenPrivateFile(`${dbPath}-shm`);
@@ -2022,7 +2027,10 @@ export function openComputePoolStore(dbPath = ':memory:', {
 
   return {
     schemaVersion: COMPUTE_POOL_SCHEMA_VERSION,
-    snapshot: target => snapshotComputeConnection(db, target),
+    snapshot(target) {
+      if (dbPath !== ':memory:') assertSafeDatabasePaths(dbPath, makeError);
+      return snapshotComputeConnection(db, target);
+    },
     upsertProfile,
     getProfile,
     listProfiles,

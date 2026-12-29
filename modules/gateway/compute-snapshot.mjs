@@ -1,5 +1,7 @@
 import { closeSync, existsSync, lstatSync, openSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { resolve } from 'node:path';
+import { assertSafeDatabasePaths } from './forum-store.mjs';
 
 export const COMPUTE_POOL_SCHEMA_VERSION = 1;
 const requiredTables = ['compute_profiles', 'compute_intents', 'compute_instances', 'compute_leases', 'subvenue_custody'];
@@ -16,6 +18,8 @@ function checkComputeDatabase(db) {
 }
 
 export function openComputeSnapshotSource(path) {
+  path = resolve(path);
+  assertSafeDatabasePaths(path);
   if (!lstatSync(path).isFile()) throw new Error('Compute SQLite source must be a regular file');
   const { DatabaseSync } = require('node:sqlite');
   return new DatabaseSync(path, { readOnly: true });
@@ -27,6 +31,8 @@ export function validateComputeSnapshot(path) {
 }
 
 export function snapshotComputeConnection(db, target) {
+  target = resolve(target);
+  assertSafeDatabasePaths(target);
   const fd = openSync(target, 'wx', 0o600);
   try {
     closeSync(fd);
@@ -40,6 +46,8 @@ export function snapshotComputeConnection(db, target) {
 }
 
 export function snapshotComputeDatabase(source, target) {
+  source = resolve(source);
+  assertSafeDatabasePaths(source);
   if (!existsSync(source)) return false;
   const db = openComputeSnapshotSource(source);
   try { return snapshotComputeConnection(db, target); } finally { db.close(); }

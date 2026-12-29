@@ -198,6 +198,8 @@ aperture gateway state restore <backup.json> --state-file <new-state.json>
 
 For non-default Forum, Routines, or compute database paths, pass `--forum-store-path <forum.sqlite>`, `--routines-store-path <routines.sqlite>`, or `--compute-pool-db <compute.sqlite>` to state restore and offline state backups. To start the Hub on the restored files, set `forumStorePath`, `routinesStorePath`, and `computePoolStorePath` in its config, or use the corresponding `gateway serve` flags (`--forum-store`, `--routines-store-path`, and `--compute-pool-db`). State restore publishes the SQLite companions before Gateway state; it does not copy the separate Tier 2 object store. Encrypted whole-system backups also include the default compute database when it exists; use `--compute-pool-db` for a custom source. Whole-system restore writes it alongside the restored Gateway state so provisioning can recover its original intents and leases.
 
+Use a real directory for the compute SQLite database. Gateway rejects symbolic links for the database, its containing directory, and its SQLite sidecars during startup and backup.
+
 Use a real directory and file for the Forum database. Gateway rejects symbolic links at the database and its SQLite sidecar paths.
 Forum snapshots are staged in an owner-only directory before publication. On Windows this requires a filesystem with access-control lists and Windows PowerShell.
 
