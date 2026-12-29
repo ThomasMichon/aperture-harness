@@ -700,13 +700,12 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
             const label = el('label', q.prompt, 'inbox-card-prompt');
             const multi = q.type === 'multi-select';
             const typedChoice = q.type === 'single-select' && q.allowFreeText;
-            const field = q.type === 'text' || typedChoice ? el('textarea') : el('select');
+            const field = q.type === 'text' ? el('textarea') : el('select');
             field.setAttribute('aria-label', q.prompt);
             field.required = q.required && !multi;
             if (field.tagName === 'TEXTAREA') {
               field.rows = 2;
               field.maxLength = 4000;
-              if (typedChoice) field.placeholder = q.options.map(o => o.label).join(' · ');
             } else {
               field.multiple = multi;
               if (!multi) {
@@ -721,6 +720,25 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
               }
             }
             form.append(label, field);
+            let otherAnswer = null;
+            let otherChoice = null;
+            if (typedChoice) {
+              otherChoice = el('option', 'Enter another answer');
+              field.append(otherChoice);
+              otherAnswer = el('textarea');
+              otherAnswer.rows = 2;
+              otherAnswer.maxLength = 4000;
+              otherAnswer.setAttribute('aria-label', 'Other answer for ' + q.prompt);
+              otherAnswer.hidden = true;
+              otherAnswer.disabled = true;
+              field.addEventListener('change', () => {
+                const selected = field.options[field.selectedIndex] === otherChoice;
+                otherAnswer.hidden = !selected;
+                otherAnswer.disabled = !selected;
+                otherAnswer.required = selected;
+              });
+              form.append(otherAnswer);
+            }
             const extras = multi && q.allowFreeText ? el('textarea') : null;
             if (extras) {
               extras.rows = 2;
@@ -735,6 +753,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
                 ...(extras ? extras.value.split(/\\r?\\n/).map(value => value.trim()).filter(Boolean) : []),
               ])]];
               if (q.type === 'boolean') return [q.id, field.value ? field.value === 'yes' : null];
+              if (otherAnswer && field.options[field.selectedIndex] === otherChoice) return [q.id, otherAnswer.value.trim()];
               return [q.id, field.value];
             });
           }

@@ -13,6 +13,7 @@ import { dispatchStateRpc } from '../modules/gateway/state-service.mjs';
 import { createGatewayStateStore } from '../modules/gateway/state-store.mjs';
 import {
   deriveLogicalOccurrenceId,
+  evaluateRoutineEvidence,
   openRoutinesAndInboxStore,
   snapshotRoutinesDatabase,
 } from '../modules/gateway/routines-and-inbox.mjs';
@@ -113,6 +114,19 @@ describe('Routine and Inbox regression cases', () => {
       assert.match(exception.doc.detail, /Host unavailable.*\nRestore Host connectivity/u);
       const retry = await store.retryRemediationDelivery(occurrence.occurrenceId);
       assert.equal(retry.idempotencyKey, keys[0]);
+      assert.deepEqual(await store.retryRemediationDelivery(occurrence.occurrenceId), retry);
+      await store.tick({ dispatchRemediationFn });
+      assert.equal(keys.length, 4);
+      assert.equal((await store.retryRemediationDelivery(occurrence.occurrenceId)).idempotencyKey, keys[0]);
+      await store.tick({ dispatchRemediationFn });
+      assert.equal(keys.length, 4, 'Replaying re-arm must not bypass the delivery deadline');
+      for (let i = 0; i < 2; i++) {
+        now += 1000;
+        await store.tick({ dispatchRemediationFn });
+      }
+      assert.equal(keys.length, 6);
+      assert.equal(store.queryInbox().items.length, 1, 'Replaying re-arm must not reset the delivery failure count');
+      assert.equal((await store.retryRemediationDelivery(occurrence.occurrenceId)).idempotencyKey, keys[0]);
       assert.equal((await store.tick({ dispatchRemediationFn: job => {
         assert.equal(job.idempotencyKey, keys[0]);
         return { ok: true };
@@ -146,6 +160,27 @@ describe('Routine and Inbox regression cases', () => {
     } finally {
       routinesStore.close();
       stateStore.close();
+    }
+  });
+
+  test('routine registration and graduation reject malformed or duplicate effective check identities', () => {
+    const store = openRoutinesAndInboxStore(':memory:');
+    try {
+      const original = store.registerRoutine({ routineId: 'check-identities', title: 'Original', exitCriteria: [{ kind: 'checks-green' }] });
+      const requests = [
+        [null], [42], [{}], [{ id: false, kind: 'valid' }], [{ kind: ' ' }],
+        [{ id: 'checks-green' }, { kind: ' checks-green ' }],
+      ];
+      for (const exitCriteria of requests) {
+        assert.throws(() => store.registerRoutine({ routineId: original.routineId, title: 'Altered', exitCriteria }), { code: 'invalid-input' });
+        assert.throws(() => store.graduateThreadToRoutine({ threadId: 'forum-one', title: 'New', exitCriteria }), { code: 'invalid-input' });
+        assert.equal(evaluateRoutineEvidence({ occurrence: { exitCriteria }, evidence: { checks: { 'checks-green': 'passed' } } }).verdict, 'cannot-verify');
+      }
+      assert.deepEqual(store.getRoutine(original.routineId), original);
+      const valid = store.graduateThreadToRoutine({ threadId: 'forum-one', title: 'New', exitCriteria: [{ id: 'different' }, { kind: 'checks-green' }] });
+      assert.equal(evaluateRoutineEvidence({ occurrence: valid, evidence: { checks: { different: 'passed', 'checks-green': 'failed' } } }), 'fail');
+    } finally {
+      store.close();
     }
   });
 

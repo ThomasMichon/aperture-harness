@@ -236,7 +236,12 @@ async function installInboxFixture(page) {
     { itemId: 'steer-first', cardId: 'card-first', kind: 'steering-card', title: `Review next steps: ${longUrl}`, statusChip: 'Needs answer', priority: 90,
       doc: { prompt: `How should this work proceed? ${longUrl}`, actions: [{ id: 'plan', label: 'Make a plan', requiresText: true }] } },
     { itemId: 'steer-second', cardId: 'card-second', kind: 'steering-card', title: 'Confirm timing', statusChip: 'Needs answer', priority: 85,
-      doc: { forumQuestions: [{ id: 'confirm', type: 'boolean', prompt: 'Confirm the timing?', required: true }] } },
+      doc: { forumQuestions: [
+        { id: 'engine', type: 'single-select', prompt: 'Primary database?', required: true, allowFreeText: true,
+          options: [{ value: 'pg', label: 'PostgreSQL' }] },
+        { id: 'fallback', type: 'single-select', prompt: 'Fallback database?', required: true, allowFreeText: true,
+          options: [{ value: 'sqlite', label: 'SQLite' }] },
+      ] } },
   ];
   const exception = {
     itemId: 'routine-exception', kind: 'routine-exception', title: 'Routine custody needs settlement', statusChip: 'Needs action',
@@ -295,7 +300,8 @@ async function installInboxFixture(page) {
         result = { items, snapshotRev, nextCursor: 'next' };
       }
     } else if (op === 'inbox.answerSteeringCard') {
-      if (params.cardId === 'card-second' ? params.answers?.confirm !== true : params.text !== 'Proceed tomorrow') error = 'Answer was rejected';
+      if (params.cardId === 'card-second' ? params.answers?.engine !== 'pg' || params.answers?.fallback !== 'External database'
+        : params.text !== 'Proceed tomorrow') error = 'Answer was rejected';
       else {
         cards.find(card => card.cardId === params.cardId).answered = true;
         snapshotRev++;
@@ -497,7 +503,7 @@ async function main() {
             await page.getByText('Could not advance: Advancement did not commit').waitFor();
             await page.reload({ waitUntil: 'domcontentloaded' });
             await page.getByText('Response saved.').waitFor();
-            assert.equal(await page.locator('#view-inbox textarea').count(), 0);
+            assert.equal(await page.locator('#view-inbox textarea:visible').count(), 0);
             await page.getByRole('button', { name: 'Continue Triage' }).click();
             await page.getByText('Inbox unavailable: Snapshot query unavailable').waitFor();
             await page.click('#btn-inbox-reload');
@@ -510,16 +516,20 @@ async function main() {
             assert.equal(await page.locator('#inbox-snapshot-rev').textContent(), '—');
             await page.click('#btn-inbox-reload');
             await page.getByText('Review next steps').waitFor({ state: 'detached' });
-            await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === 'Confirm the timing?');
+            await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === 'Primary database?');
             await page.getByText('Confirm timing').waitFor();
             assert.deepEqual(inbox.calls.find(c => c.op === 'inbox.advanceSteeringTriage')?.params, { answeredCardId: 'card-first' });
             assert.equal(await page.locator('#inbox-snapshot-rev').textContent(), 'rev 9');
             assert.equal(inbox.calls.filter(c => c.op === 'inbox.answerSteeringCard' && c.params.cardId === 'card-first').length, 2);
             assert.ok(inbox.calls.some(c => c.op === 'inbox.query' && c.params.onlySteeringCards && c.params.limit === 1));
-            await page.getByLabel('Confirm the timing?').selectOption('yes');
+            await page.getByLabel('Primary database?', { exact: true }).selectOption({ label: 'PostgreSQL' });
+            assert.equal(await page.getByLabel('Other answer for Primary database?').isVisible(), false);
+            await page.getByLabel('Fallback database?', { exact: true }).selectOption({ label: 'Enter another answer' });
+            await page.getByLabel('Other answer for Fallback database?').fill('External database');
             await page.getByRole('button', { name: 'Submit Response' }).click();
             await page.getByText('Confirm timing').waitFor({ state: 'detached' });
-            assert.deepEqual(inbox.calls.find(c => c.op === 'inbox.answerSteeringCard' && c.params.cardId === 'card-second')?.params.answers, { confirm: true });
+            assert.deepEqual(inbox.calls.find(c => c.op === 'inbox.answerSteeringCard' && c.params.cardId === 'card-second')?.params.answers,
+              { engine: 'pg', fallback: 'External database' });
             await page.waitForFunction(() => document.activeElement?.id === 'btn-inbox-reload');
 
             await page.click('#btn-inbox-more');

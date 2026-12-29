@@ -37,9 +37,25 @@ export const ROUTINES_SCHEMA_VERSION = 1;
 export const MAX_ROUTINE_EXIT_CRITERIA = 20;
 
 function validateExitCriteria(exitCriteria) {
-  if (exitCriteria !== undefined && (!Array.isArray(exitCriteria) || exitCriteria.length > MAX_ROUTINE_EXIT_CRITERIA)) {
+  if (exitCriteria === undefined) return;
+  if (!Array.isArray(exitCriteria) || exitCriteria.length > MAX_ROUTINE_EXIT_CRITERIA) {
     throw makeError('invalid-input', `exitCriteria must be an array of at most ${MAX_ROUTINE_EXIT_CRITERIA} checks`);
   }
+  const seen = new Set();
+  for (const [index, criterion] of exitCriteria.entries()) {
+    if (!isPlainObject(criterion) || ['id', 'kind'].some(key => Object.hasOwn(criterion, key)
+      && (typeof criterion[key] !== 'string' || !criterion[key].trim()))) {
+      throw makeError('invalid-input', `exitCriteria[${index}] must be an object with a non-empty string id or kind`);
+    }
+    const identity = checkIdentity(criterion);
+    if (!identity) throw makeError('invalid-input', `exitCriteria[${index}] requires an id or kind`);
+    if (seen.has(identity)) throw makeError('invalid-input', `Duplicate exitCriteria check identity at index ${index}`);
+    seen.add(identity);
+  }
+}
+
+function checkIdentity(criterion) {
+  return (criterion.id || criterion.kind)?.trim();
 }
 
 export const ROUTINE_STATES = Object.freeze(new Set([
@@ -174,9 +190,11 @@ function matchesSchedule(cron, slot) {
 
 export function evaluateRoutineEvidence({ occurrence, evidence }) {
   const criteria = occurrence.exitCriteria ?? [];
+  try { validateExitCriteria(criteria); }
+  catch (err) { return { verdict: 'cannot-verify', detail: err.message }; }
   if (!criteria.length) return { verdict: 'cannot-verify', detail: 'No exit criteria are configured' };
   const results = criteria.map(criterion => {
-    const key = criterion?.id ?? criterion?.kind;
+    const key = checkIdentity(criterion);
     const status = typeof key === 'string' && isPlainObject(evidence?.checks) && Object.hasOwn(evidence.checks, key)
       ? evidence.checks[key] : null;
     if (status === 'passed') return 'pass';
@@ -1048,15 +1066,20 @@ export function openRoutinesAndInboxStore(dbPath, {
       const occ = getOccurrence(id);
       if (!occ) throw makeError('not-found', 'Routine occurrence not found');
       authorizeOccurrence?.(occ);
-      const row = db.prepare(`SELECT attempt, doc_json FROM routine_remediation WHERE occurrence_id = ? AND dispatched = 0
-        AND json_extract(doc_json, '$.deliveryExhausted') = 1`).get(id);
+      const row = db.prepare('SELECT attempt, doc_json FROM routine_remediation WHERE occurrence_id = ? AND dispatched = 0 ORDER BY attempt LIMIT 1').get(id);
       if (!row || occ.lastVerdict !== 'fail') throw makeError('conflict', 'No exhausted remediation is available for retry');
       const job = JSON.parse(row.doc_json);
       if (job.executionRevision !== occ.executionRevision || job.artifactRevision !== occ.artifactRevision) {
         throw makeError('stale-revision', 'The remediation no longer matches this occurrence');
       }
+      if (!job.deliveryExhausted) {
+        if (job.deliveryRearmed || (job.deliveryExhausted === false && job.deliveryFailures === 0)) {
+          return { occurrence: occ, idempotencyKey: job.idempotencyKey };
+        }
+        throw makeError('conflict', 'No exhausted remediation is available for retry');
+      }
       db.prepare('UPDATE routine_remediation SET due_at = ?, doc_json = ? WHERE occurrence_id = ? AND attempt = ?')
-        .run(nowMs(), JSON.stringify({ ...job, deliveryExhausted: false, deliveryFailures: 0 }), id, row.attempt);
+        .run(nowMs(), JSON.stringify({ ...job, deliveryExhausted: false, deliveryFailures: 0, deliveryRearmed: true }), id, row.attempt);
       const routine = getRoutine(occ.routineId);
       Object.assign(occ, { state: 'running', escalatedToInbox: false, remediationDeliveryError: null, updatedAt: currentIso() });
       updateOccurrence(occ);
