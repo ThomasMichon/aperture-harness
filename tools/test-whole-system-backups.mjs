@@ -109,6 +109,7 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
           scheduledTicks: [
             { occurrenceId: 'rt-nightly:2026-12-28T11:00Z', dueAt: '2026-12-28T11:00:00.000Z', status: 'pending' },
             { occurrenceId: 'rt-nightly:2026-12-28T12:00Z', dueAt: '2026-12-28T12:00:00.000Z', status: 'pending' },
+            { occurrenceId: 'rt-nightly:2026-12-28T12:31Z', dueAt: '2026-12-28T12:31:00.000Z', status: 'pending' },
           ],
         },
       },
@@ -217,11 +218,29 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
       sinks: [{ kind: 'sync-root', dir: syncSinkDir }],
     }), /filename-safe identifier/iu);
 
-    // Fresh-host Safe-Start Restore Drill into a brand-new host directory with verified retention evidence!
+    // Invalid keyId MUST be rejected rather than silently coerced!
+    await assert.rejects(() => createWholeSystemBackup({
+      tier1: { backendKind: 'json', statePath: tier1Path },
+      keyId: 'bad key with spaces!',
+      resolveBackupKey,
+      nowMs: backupClockMs,
+    }), /Invalid backup keyId/iu);
+
+    // Shipping an older-named archive into a sink containing 2 newer archives with maxArchives=2 MUST keep exactly 2!
+    const olderShipRes = await shipBackupToSinks({
+      archiveId: 'bk-20261201000000-older',
+      envelope: shippedBytes,
+      sinks: [{ kind: 'sync-root', dir: syncSinkDir, maxArchives: 2 }],
+      nowMs: backupClockMs,
+    });
+    assert.equal(olderShipRes.length, 1);
+    assert.equal(readdirSync(syncSinkDir).filter(f => f.endsWith('.apbk')).length, 2, 'Shipping older archive must still respect maxArchives=2');
+
+    // Fresh-host Safe-Start Restore Drill into a brand-new host directory with verified gap-covering retention evidence!
     const freshHostDir = join(dir, 'fresh-host-gateway');
     const counterFile = join(dir, 'authority-counter.json');
     const restored = await restoreWholeSystemBackup({
-      archivePath: bk.sinks[0].destination,
+      archivePath: archiveOut,
       targetDir: freshHostDir,
       authorityCounterPath: counterFile,
       currentRetentionEvidence: { verifiedAt: new Date(restoreClockMs).toISOString(), retentionDays: 90 },
@@ -240,10 +259,25 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     assert.equal(restored.recoveryState.pausedRoutines[0].skippedMissedTicks.length, 2, 'Missed wall-clock ticks skipped by default');
     assert.equal(restored.recoveryState.pausedAutopilotItems.length, 2);
 
-    // Restoring the exact same archive a second time MUST allocate a strictly higher non-reused incarnation,
-    // AND omitting currentRetentionEvidence MUST quarantine restored session logs!
+    // Restoring the exact same archive on an INDEPENDENT fresh host (brand-new counter file) MUST NOT reuse
+    // the same incarnation or recoveryEpochId, AND stale backup-timestamp retention evidence MUST quarantine session logs!
+    const independentHost = await restoreWholeSystemBackup({
+      archivePath: archiveOut,
+      targetDir: join(dir, 'fresh-host-independent'),
+      authorityCounterPath: join(dir, 'independent-authority-counter.json'),
+      currentRetentionEvidence: { verifiedAt: new Date(backupClockMs).toISOString(), retentionDays: 90 },
+      resolveBackupKey,
+      nowMs: restoreClockMs,
+    });
+    assert.notEqual(independentHost.recoveryState.freshAuthorityIncarnation, restored.recoveryState.freshAuthorityIncarnation);
+    assert.notEqual(independentHost.recoveryState.recoveryEpochId, restored.recoveryState.recoveryEpochId);
+    assert.equal(independentHost.recoveryState.sessionLogQuarantined, true, 'Evidence covering only backup timestamp must quarantine session logs');
+    assert.equal(independentHost.paths.sessionLogDbPath, null);
+    assert.ok(existsSync(independentHost.paths.quarantinedSessionLogPath));
+
+    // Sequential restore with the same counter file MUST allocate a strictly higher incarnation!
     const secondRestore = await restoreWholeSystemBackup({
-      archivePath: bk.sinks[0].destination,
+      archivePath: archiveOut,
       targetDir: join(dir, 'fresh-host-gateway-2'),
       authorityCounterPath: counterFile,
       resolveBackupKey,
@@ -251,8 +285,31 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     });
     assert.ok(secondRestore.recoveryState.freshAuthorityIncarnation > restored.recoveryState.freshAuthorityIncarnation);
     assert.equal(secondRestore.recoveryState.sessionLogQuarantined, true);
-    assert.equal(secondRestore.paths.sessionLogDbPath, null);
-    assert.ok(existsSync(secondRestore.paths.quarantinedSessionLogPath));
+
+    // Corrupting an existing CAS blob and restoring with allowOverwrite MUST replace it cleanly and pass verification!
+    const corruptTarget = join(dir, 'fresh-host-corrupt-cas');
+    await restoreWholeSystemBackup({
+      archivePath: archiveOut,
+      targetDir: corruptTarget,
+      resolveBackupKey,
+      nowMs: restoreClockMs,
+    });
+    const corruptBlobPath = join(corruptTarget, 'artifacts', 'blobs', nonReg.sha256.slice(0, 2), nonReg.sha256);
+    writeFileSync(corruptBlobPath, Buffer.from('CORRUPTED-ON-DISK-BYTES'));
+    const overwritten = await restoreWholeSystemBackup({
+      archivePath: archiveOut,
+      targetDir: corruptTarget,
+      allowOverwrite: true,
+      resolveBackupKey,
+      nowMs: restoreClockMs,
+    });
+    const repairedArt = openArtifactStore(overwritten.paths.artifactStoreDir, { nowMs: () => restoreClockMs });
+    try {
+      const gotRepaired = repairedArt.get(nonReg.sha256, { scopeKey: 'operator-a', verifyChecksum: true });
+      assert.equal(gotRepaired.data.toString('utf8'), 'important-non-regenerable-note-artifact');
+    } finally {
+      repairedArt.close();
+    }
 
     // Verify Tier 1 stale leases/claims/attachments invalidated & routines/tasks paused (object-backed shape preserved!).
     const restoredTier1 = JSON.parse(readFileSync(restored.paths.tier1Path, 'utf8'));
@@ -263,9 +320,11 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     assert.equal(restoredTier1.routines['rt-nightly'].pausedForRecovery, true);
     assert.equal(restoredTier1.tasks['task-auto-1'].status, 'paused-for-recovery');
 
-    // Boot a live Gateway Hub consuming recoveryStatePath -> /healthz & /api/v1/recovery report interactiveReady: true!
+    // Boot a live Gateway Hub against the ACTUAL restored Tier 1 statePath, Tier 2 artifactStoreDir, and recoveryStatePath!
     const liveHub = createGatewayHub({
       verifyAuth: async () => ({ ok: true, principal: 'op-admin', roles: ['admin'] }),
+      statePath: restored.paths.tier1Path,
+      artifactStoreDir: restored.paths.artifactStoreDir,
       recoveryStatePath: restored.paths.recoveryStatePath,
     });
     const hubAddr = await liveHub.listen(0, '127.0.0.1');
@@ -309,7 +368,7 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     }), /non-empty target directory/iu);
 
     // Resume MUST fail before prior-Gateway fencing and reconciliation complete.
-    assert.throws(() => resumeRestoredAutonomy({
+    await assert.rejects(() => resumeRestoredAutonomy({
       recoveryStatePath: restored.paths.recoveryStatePath,
     }), /prior Gateway instance/iu);
 
@@ -317,11 +376,22 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     const partialRec = await reconcileRestoredGateway({
       recoveryStatePath: restored.paths.recoveryStatePath,
       verifyPriorGatewayFenced: async () => ({ stoppedOrFenced: true }),
-      probeForgeState: async ({ prNumber }) => (prNumber === 101 ? { state: 'merged', merged: true } : { state: 'open', headSha: 'bbb999-post-backup' }),
+      probeForgeState: async ({ prNumber }) => (prNumber === 101 ? { state: 'merged', merged: true } : { state: 'open' }),
       nowMs: restoreClockMs + 30_000,
     });
     assert.equal(partialRec.reconciled, false, 'Omitting disk probe must keep reconciliation incomplete');
     assert.equal(partialRec.priorIncarnationGrantsRevoked, false, 'stoppedOrFenced alone must not imply grantsRevoked');
+    assert.ok(partialRec.unresolvedDeltas.some(d => d.kind === 'forge-head-unavailable'), 'Open PR omitting headSha must be flagged as unresolved delta');
+
+    // Disk probe omitting headSha when asset has recorded headSha MUST ALSO produce an unresolved delta!
+    const noHeadDiskRec = await reconcileRestoredGateway({
+      recoveryStatePath: restored.paths.recoveryStatePath,
+      probeHostDisk: async () => ([
+        { machineId: 'worker-a', path: '/srv/wt/App-1', dirty: false },
+      ]),
+      nowMs: restoreClockMs + 45_000,
+    });
+    assert.ok(noHeadDiskRec.unresolvedDeltas.some(d => d.kind === 'disk-head-unavailable'), 'Disk probe omitting headSha must be flagged as unresolved delta');
 
     // Run complete live host disk + mock forge PR reconciliation (including POSIX case-sensitive path `/srv/wt/app-1` vs `/srv/wt/App-1`)!
     const rec = await reconcileRestoredGateway({
@@ -345,12 +415,13 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     assert.equal(pr102.status, 'ambiguous-delta', 'Diverged PR must be flagged for triage');
     assert.equal(rec.unresolvedDeltas.length, 2, 'Should flag diverged PR #102 and case-distinct POSIX unknown worktree /srv/wt/app-1');
 
-    // Resume still blocks while unresolved deltas exist; explicit operatorOverrides unblocks & updates Tier 1 state cleanly!
-    assert.throws(() => resumeRestoredAutonomy({
+    // Resume still blocks while unresolved deltas exist; explicit operatorOverrides unblocks, skips ticks due
+    // during reconciliation (12:31Z <= 12:32Z resume time), and updates Tier 1 state cleanly!
+    await assert.rejects(() => resumeRestoredAutonomy({
       recoveryStatePath: restored.paths.recoveryStatePath,
     }), /unresolved post-backup delta/iu);
 
-    const resumed = resumeRestoredAutonomy({
+    const resumed = await resumeRestoredAutonomy({
       recoveryStatePath: restored.paths.recoveryStatePath,
       operatorOverrides: rec.unresolvedDeltas.map(d => d.deltaId),
       nowMs: restoreClockMs + 120_000,
@@ -363,6 +434,11 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     assert.equal(resumed.skippedMergedTasks, 1);
     const postResumeTier1 = JSON.parse(readFileSync(restored.paths.tier1Path, 'utf8'));
     assert.equal(postResumeTier1.routines['rt-nightly'].pausedForRecovery, false);
+    assert.equal(
+      postResumeTier1.routines['rt-nightly'].scheduledTicks.every(t => t.status === 'skipped-on-recovery'),
+      true,
+      'Ticks becoming due during reconciliation (12:31Z) must also be skipped on resume',
+    );
     assert.equal(postResumeTier1.tasks['task-auto-1'].status, 'skipped-on-recovery');
     assert.equal(postResumeTier1.tasks['task-auto-2'].status, 'queued');
   });
@@ -434,13 +510,33 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     assert.equal(resOut.recoveryState.gatewayStarted, false);
     assert.ok(resOut.recoveryState.freshAuthorityIncarnation >= 1002);
 
-    // Backup CLI without --out or --sink MUST fail closed rather than discarding the archive silently!
+    // Full CLI recovery completion: `reconcile-recovery` -> `resume-recovery`!
+    const recCliRun = spawnSync(process.execPath, [
+      gantryCli, 'gateway', 'reconcile-recovery', resOut.paths.recoveryStatePath,
+      '--prior-gateway-stopped',
+      '--grants-revoked',
+    ], { encoding: 'utf8', windowsHide: true });
+    assert.equal(recCliRun.status, 0, recCliRun.stderr);
+    assert.equal(JSON.parse(recCliRun.stdout).priorIncarnationGrantsRevoked, true);
+
+    const resumeCliRun = spawnSync(process.execPath, [
+      gantryCli, 'gateway', 'resume-recovery', resOut.paths.recoveryStatePath,
+    ], { encoding: 'utf8', windowsHide: true });
+    assert.equal(resumeCliRun.status, 0, resumeCliRun.stderr);
+    assert.equal(JSON.parse(resumeCliRun.stdout).resumed, true);
+
+    // CLI rejects unsupported `--backend sqlite` and missing destination (`--out`/`--sink`).
+    const sqliteCliRun = spawnSync(process.execPath, [
+      gantryCli, 'gateway', 'backup', '--backend', 'sqlite', '--state', stateFile, '--key-file', keyFile, '--out', join(dir, 'bad.apbk'),
+    ], { encoding: 'utf8', windowsHide: true });
+    assert.notEqual(sqliteCliRun.status, 0);
+
     const noDestRun = spawnSync(process.execPath, [
       gantryCli, 'gateway', 'backup', '--state', stateFile, '--key-file', keyFile,
     ], { encoding: 'utf8', windowsHide: true });
     assert.notEqual(noDestRun.status, 0);
 
-    // PostgreSQL custom-format dump & restore hook path.
+    // PostgreSQL custom-format dump & restore hook path: missing inventory MUST fail closed, explicit inventory succeeds!
     const pgDumpBytes = Buffer.from('PGDMP-synthetic-custom-format-dump-payload', 'utf8');
     const pgArchive = join(dir, 'pg-backup.apbk');
     await createWholeSystemBackup({
@@ -449,12 +545,22 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
       outputPath: pgArchive,
       authorityIncarnation: 11,
     });
+    await assert.rejects(() => restoreWholeSystemBackup({
+      archivePath: pgArchive,
+      targetDir: join(dir, 'pg-restored-missing-inv'),
+      backupKey: readFileSync(keyFile, 'utf8').trim(),
+      pgRestoreFn: async () => undefined,
+    }), /explicit safe-start inventory/iu);
+
     let receivedPgRestore = null;
     await restoreWholeSystemBackup({
       archivePath: pgArchive,
       targetDir: join(dir, 'pg-restored'),
       backupKey: readFileSync(keyFile, 'utf8').trim(),
-      pgRestoreFn: async (buf, meta) => { receivedPgRestore = { buf, meta }; },
+      pgRestoreFn: async (buf, meta) => {
+        receivedPgRestore = { buf, meta };
+        return { pausedRoutines: [], pausedAutopilotItems: [], externalRefs: [], diskAssets: [] };
+      },
     });
     assert.ok(receivedPgRestore);
     assert.equal(receivedPgRestore.buf.equals(pgDumpBytes), true);

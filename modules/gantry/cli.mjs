@@ -11,12 +11,6 @@ import {
 } from './bootstrap.mjs';
 import { main as runSetupCli } from './setup.mjs';
 import {
-  createWholeSystemBackup,
-  inspectBackupEnvelopeHeader,
-  restoreWholeSystemBackup,
-  resumeRestoredAutonomy,
-} from '../gateway/backup-archive.mjs';
-import {
   createDriverRegistry, defaultGatewaySourceDir, deployGatewayRole,
   discoverSwitchframeSuiteOverlays, loadExternalDriverConfig, reconcileFleet,
 } from './fleet.mjs';
@@ -429,6 +423,13 @@ export async function main(argv) {
 
   if (command === 'gateway') {
     const sub = positional[1] || 'help';
+    const {
+      createWholeSystemBackup,
+      inspectBackupEnvelopeHeader,
+      reconcileRestoredGateway,
+      restoreWholeSystemBackup,
+      resumeRestoredAutonomy,
+    } = await import('../gateway/backup-archive.mjs');
     const resolveKeyFromFlags = () => {
       if (typeof flags['key-file'] === 'string' && flags['key-file'].trim()) {
         return readFileSync(resolve(flags['key-file'].trim()), 'utf8').trim();
@@ -455,11 +456,12 @@ export async function main(argv) {
         throw new Error('gantry gateway backup requires at least one destination (--out <path> and/or --sink <dir>)');
       }
       const backendKind = typeof flags.backend === 'string' ? flags.backend : 'json';
+      if (backendKind !== 'json') {
+        throw new Error(`Unsupported CLI Tier 1 backend "${backendKind}": gantry gateway CLI currently supports only "json" (Gateway startup reads JSON state)`);
+      }
       let tier1 = null;
       if (typeof flags.state === 'string' && flags.state.trim()) {
-        tier1 = backendKind === 'sqlite'
-          ? { backendKind: 'sqlite', sqlitePath: resolve(flags.state.trim()) }
-          : { backendKind: 'json', statePath: resolve(flags.state.trim()) };
+        tier1 = { backendKind: 'json', statePath: resolve(flags.state.trim()) };
       }
       const res = await createWholeSystemBackup({
         tier1,
@@ -500,6 +502,7 @@ export async function main(argv) {
         archivePath: resolve(archiveArg),
         targetDir: resolve(flags['target-dir'].trim()),
         backupKey,
+        allowedTier1Backends: ['json'],
         allowOverwrite: Boolean(flags['allow-overwrite']),
         coalesceMissedTicks: Boolean(flags['coalesce-missed-ticks']),
       });
@@ -520,13 +523,47 @@ export async function main(argv) {
       return;
     }
 
+    if (sub === 'reconcile-recovery') {
+      const stateArg = positional[2] || (typeof flags['recovery-state'] === 'string' ? flags['recovery-state'] : null);
+      if (!stateArg) {
+        throw new Error('Usage: gantry gateway reconcile-recovery <recovery-state.json> [--prior-gateway-stopped] [--grants-revoked] [--forge-probe-file <path>] [--disk-probe-file <path>]');
+      }
+      const verifyPriorGatewayFenced = (flags['prior-gateway-stopped'] !== undefined || flags['grants-revoked'] !== undefined)
+        ? async () => ({
+          stoppedOrFenced: Boolean(flags['prior-gateway-stopped']),
+          grantsRevoked: Boolean(flags['grants-revoked']),
+        })
+        : null;
+      let probeForgeState = null;
+      if (typeof flags['forge-probe-file'] === 'string' && flags['forge-probe-file'].trim()) {
+        const forgeEntries = JSON.parse(readFileSync(resolve(flags['forge-probe-file'].trim()), 'utf8'));
+        const list = Array.isArray(forgeEntries) ? forgeEntries : [];
+        probeForgeState = async ({ repo, prNumber }) => (
+          list.find(e => e && e.repo === repo && Number(e.prNumber) === Number(prNumber)) || null
+        );
+      }
+      let probeHostDisk = null;
+      if (typeof flags['disk-probe-file'] === 'string' && flags['disk-probe-file'].trim()) {
+        const diskEntries = JSON.parse(readFileSync(resolve(flags['disk-probe-file'].trim()), 'utf8'));
+        probeHostDisk = async () => (Array.isArray(diskEntries) ? diskEntries : []);
+      }
+      const res = await reconcileRestoredGateway({
+        recoveryStatePath: resolve(stateArg),
+        verifyPriorGatewayFenced,
+        probeForgeState,
+        probeHostDisk,
+      });
+      console.log(JSON.stringify({ ok: true, ...res }, null, 2));
+      return;
+    }
+
     if (sub === 'resume-recovery') {
       const stateArg = positional[2] || (typeof flags['recovery-state'] === 'string' ? flags['recovery-state'] : null);
       if (!stateArg) throw new Error('Usage: gantry gateway resume-recovery <recovery-state.json> [--override <id1,id2>]');
       const overrides = typeof flags.override === 'string'
         ? flags.override.split(',').map(s => s.trim()).filter(Boolean)
         : [];
-      const res = resumeRestoredAutonomy({
+      const res = await resumeRestoredAutonomy({
         recoveryStatePath: resolve(stateArg),
         operatorOverrides: overrides,
       });
@@ -534,7 +571,7 @@ export async function main(argv) {
       return;
     }
 
-    throw new Error('Usage: gantry gateway <backup|restore|inspect-backup|resume-recovery> ...');
+    throw new Error('Usage: gantry gateway <backup|restore|inspect-backup|reconcile-recovery|resume-recovery> ...');
   }
 
   if (command === 'setup') {

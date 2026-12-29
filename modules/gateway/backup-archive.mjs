@@ -1,15 +1,22 @@
 import { spawnSync } from 'node:child_process';
-import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes, randomUUID } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes, randomInt, randomUUID } from 'node:crypto';
 import {
   chmodSync, closeSync, copyFileSync, existsSync, fsyncSync, mkdirSync, mkdtempSync,
   openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync,
 } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
-import { DatabaseSync } from 'node:sqlite';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import { openArtifactStore } from './artifact-store.mjs';
 import { openWorkingWiki } from './working-wiki.mjs';
+
+let cachedDatabaseSync = null;
+async function getDatabaseSync() {
+  if (!cachedDatabaseSync) {
+    ({ DatabaseSync: cachedDatabaseSync } = await import('node:sqlite'));
+  }
+  return cachedDatabaseSync;
+}
 
 // Phase 7.4: Consistent Whole-System Encrypted Archival Backups & Safe-Start Fresh-Host Restore.
 // Realizes Home Assistant OS-style atomic whole-system Gateway backups across all storage tiers:
@@ -41,6 +48,43 @@ function assertSafeArchiveId(val) {
   return val;
 }
 
+function assertValidKeyId(keyId) {
+  if (typeof keyId !== 'string' || !SAFE_ID_RE.test(keyId)) {
+    throw new Error(`Invalid backup keyId: "${String(keyId)}"`);
+  }
+  return keyId;
+}
+
+function applyMissedTickPolicy(routine, { nowMs, coalesceMissedTicks = false, maxCoalescedTicks = 1 } = {}) {
+  const boundedKeep = Number.isInteger(maxCoalescedTicks) && maxCoalescedTicks >= 1 ? maxCoalescedTicks : 1;
+  const missedTicks = Array.isArray(routine?.scheduledTicks)
+    ? routine.scheduledTicks
+      .filter(t => t && Date.parse(t.dueAt) <= nowMs && t.status === 'pending')
+      .sort((a, b) => Date.parse(a.dueAt) - Date.parse(b.dueAt))
+    : [];
+  const skippedTickIds = [];
+  let retainedCoalescedTicks = [];
+  let changed = false;
+  if (!coalesceMissedTicks) {
+    for (const tk of missedTicks) {
+      tk.status = 'skipped-on-recovery';
+      skippedTickIds.push(tk.occurrenceId || tk.dueAt);
+      changed = true;
+    }
+  } else if (missedTicks.length > boundedKeep) {
+    const toSkip = missedTicks.slice(0, missedTicks.length - boundedKeep);
+    retainedCoalescedTicks = missedTicks.slice(missedTicks.length - boundedKeep).map(tk => tk.occurrenceId || tk.dueAt);
+    for (const tk of toSkip) {
+      tk.status = 'skipped-on-recovery';
+      skippedTickIds.push(tk.occurrenceId || tk.dueAt);
+      changed = true;
+    }
+  } else {
+    retainedCoalescedTicks = missedTicks.map(tk => tk.occurrenceId || tk.dueAt);
+  }
+  return { missedTicks, skippedTickIds, retainedCoalescedTicks, changed };
+}
+
 function iterateCollection(collection) {
   if (Array.isArray(collection)) return collection.filter(v => v && typeof v === 'object');
   if (collection && typeof collection === 'object') {
@@ -57,8 +101,9 @@ function canonicalAssetPathKey(machineId, rawPath) {
   return `${safeMachine}:${isWin ? normPath.toLowerCase() : normPath}`;
 }
 
-function allocateDurableIncarnation({
+async function allocateDurableIncarnation({
   authorityCounterPath = null,
+  allocateAuthorityIncarnation = null,
   restoredIncarnation = 1,
   tier1Incarnation = 1,
   authorityFloor = 0,
@@ -82,9 +127,28 @@ function allocateDurableIncarnation({
     Number.isInteger(tier1Incarnation) ? tier1Incarnation : 1,
     Number.isFinite(authorityFloor) ? Math.floor(authorityFloor) : 0,
   );
-  const next = persistedCounter >= baseFloor + AUTHORITY_INC_GAP
-    ? persistedCounter + 1
-    : baseFloor + AUTHORITY_INC_GAP;
+  const minAllowed = Math.max(persistedCounter + 1, baseFloor + AUTHORITY_INC_GAP);
+  let next;
+  if (typeof allocateAuthorityIncarnation === 'function') {
+    const allocated = await allocateAuthorityIncarnation({
+      restoredIncarnation,
+      tier1Incarnation,
+      authorityFloor,
+      persistedCounter,
+      minAllowed,
+    });
+    if (!Number.isInteger(allocated) || allocated < minAllowed) {
+      throw new Error(`External authority allocator returned invalid incarnation ${String(allocated)} (must be integer >= ${minAllowed})`);
+    }
+    next = allocated;
+  } else {
+    // Add high-entropy positive jump so independent fresh hosts restoring the same archive never collide
+    // on a fixed deterministic offset, while remaining strictly monotonic above local persisted counters.
+    const jump = randomInt(1, 1_000_000_000);
+    next = persistedCounter >= baseFloor + AUTHORITY_INC_GAP
+      ? persistedCounter + 1 + randomInt(0, 1000)
+      : baseFloor + AUTHORITY_INC_GAP + jump;
+  }
   if (authorityCounterPath) {
     writeFilePrivateAtomic(authorityCounterPath, JSON.stringify({
       schemaVersion: 1,
@@ -95,7 +159,8 @@ function allocateDurableIncarnation({
   return next;
 }
 
-function readSqliteTier1Incarnation(sqliteBytes) {
+async function readSqliteTier1Incarnation(sqliteBytes) {
+  const DatabaseSync = await getDatabaseSync();
   const stageDir = mkdtempSync(join(tmpdir(), 'apbk-t1-inc-'));
   const tmpFile = join(stageDir, 't1.sqlite');
   try {
@@ -255,7 +320,7 @@ export function encryptBackupEnvelope(bundleObj, {
   const safeArchiveId = archiveId !== undefined && archiveId !== null
     ? assertSafeArchiveId(archiveId)
     : `bk-${randomUUID()}`;
-  const safeKeyId = typeof keyId === 'string' && SAFE_ID_RE.test(keyId) ? keyId : 'vault-backup-primary';
+  const safeKeyId = assertValidKeyId(keyId);
   const safeCreatedAt = typeof createdAt === 'string' && !Number.isNaN(Date.parse(createdAt))
     ? new Date(Date.parse(createdAt)).toISOString()
     : new Date().toISOString();
@@ -391,7 +456,8 @@ export async function decryptBackupEnvelope(envelopeBuf, { backupKey = null, res
   return { header, bundle };
 }
 
-function readConsistentSqliteSnapshotBytes(dbPath) {
+async function readConsistentSqliteSnapshotBytes(dbPath) {
+  const DatabaseSync = await getDatabaseSync();
   const absPath = resolve(dbPath);
   if (!existsSync(absPath)) {
     throw new Error(`SQLite database not found for backup snapshot: ${absPath}`);
@@ -413,7 +479,8 @@ function readConsistentSqliteSnapshotBytes(dbPath) {
   }
 }
 
-function readSessionLoggingMetadata(sqliteBytes) {
+async function readSessionLoggingMetadata(sqliteBytes) {
+  const DatabaseSync = await getDatabaseSync();
   const stageDir = mkdtempSync(join(tmpdir(), 'apbk-sl-meta-'));
   const tmpFile = join(stageDir, 'sl.sqlite');
   try {
@@ -478,18 +545,33 @@ export async function createWholeSystemBackup({
   withConsistentCut = null,
   nowMs = Date.now(),
 } = {}) {
+  const safeKeyId = assertValidKeyId(keyId);
   const createdAt = new Date(nowMs).toISOString();
   const archiveId = `bk-${createdAt.replace(/[-:.TZ]/gu, '').slice(0, 14)}-${randomBytes(4).toString('hex')}`;
-  const rawKey = typeof resolveBackupKey === 'function' ? await resolveBackupKey(keyId) : backupKey;
+  const rawKey = typeof resolveBackupKey === 'function' ? await resolveBackupKey(safeKeyId) : backupKey;
   const masterKey = normalizeBackupKey(rawKey);
 
-  // Pin Tier 2 non-regenerable CAS objects BEFORE reading Tier 1 so a concurrent writer/GC can
-  // never delete an artifact referenced by the Tier 1 snapshot before export completes!
+  // Refuse uncoordinated live-writer snapshots when capturing Tier 1 JSON alongside other tiers
+  // (or when a live Gateway writer lock is held without a `withConsistentCut` coordinator).
+  if (tier1 && typeof tier1 === 'object' && (tier1.backendKind || 'json') === 'json' && tier1.statePath && typeof withConsistentCut !== 'function') {
+    const lockPath = `${resolve(tier1.statePath)}.lock`;
+    if (existsSync(lockPath)) {
+      throw new Error(
+        `Cannot take consistent whole-system backup while live Gateway writer holds "${lockPath}"; stop the writer or pass withConsistentCut`,
+      );
+    }
+  }
+
+  // Pin Tier 2 non-regenerable CAS objects BEFORE reading Tier 1 (preventing GC deletion) AND re-pin
+  // AFTER reading Tier 1 so any artifact added right before Tier 1 was snapshotted is also captured!
   let artStore = null;
-  let artCut = null;
-  const pinId = `backup-${archiveId}`;
+  let artCutPre = null;
+  let artCutPost = null;
+  const pinIdPre = `backup-pre-${archiveId}`;
+  const pinIdPost = `backup-post-${archiveId}`;
   let tier1Meta = null;
   let tier1PayloadB64 = null;
+  let tier1PreBytesSha = null;
   let capturedAuthorityIncarnation = Number.isInteger(authorityIncarnation) && authorityIncarnation >= 1 ? authorityIncarnation : 1;
   let tier2Meta = { included: false, pinnedCount: 0, totalBytes: 0, objects: [], refs: [] };
   const tier2BlobsB64 = {};
@@ -499,10 +581,10 @@ export async function createWholeSystemBackup({
   let sessionLogSqliteB64 = null;
 
   const captureCut = async () => {
-    // 1. Pin Tier 2 non-regenerable artifacts FIRST (and keep pinned through the entire cut).
+    // 1. Pre-pin Tier 2 non-regenerable artifacts BEFORE reading Tier 1 (guards against GC deletion).
     if (artifactStoreDir && existsSync(resolve(artifactStoreDir))) {
       artStore = openArtifactStore(resolve(artifactStoreDir), { nowMs: () => nowMs });
-      artCut = artStore.pinForBackup(pinId, { includeCache: false });
+      artCutPre = artStore.pinForBackup(pinIdPre, { includeCache: false });
     }
 
     // 2. Capture Tier 1 control-plane snapshot (JSON, SQLite, or PostgreSQL custom dump).
@@ -524,6 +606,7 @@ export async function createWholeSystemBackup({
             capturedAuthorityIncarnation = parsed.authorityIncarnation;
           }
           bytes = raw;
+          tier1PreBytesSha = sha256Hex(raw);
         } else if (tier1.snapshot && typeof tier1.snapshot === 'object') {
           schemaVersion = Number(tier1.snapshot.schemaVersion || schemaVersion);
           revision = Number(tier1.snapshot.revision || revision);
@@ -536,7 +619,7 @@ export async function createWholeSystemBackup({
         }
       } else if (backendKind === 'sqlite') {
         if (!tier1.sqlitePath) throw new Error('Tier 1 sqlite backup requires sqlitePath');
-        bytes = readConsistentSqliteSnapshotBytes(tier1.sqlitePath);
+        bytes = await readConsistentSqliteSnapshotBytes(tier1.sqlitePath);
       } else {
         if (typeof tier1.pgDumpFn !== 'function') {
           throw new Error('Tier 1 postgres backup requires pgDumpFn returning custom-format dump Buffer');
@@ -555,12 +638,17 @@ export async function createWholeSystemBackup({
       tier1PayloadB64 = bytes.toString('base64');
     }
 
-    // 3. Export pinned Tier 2 bytes and metadata (verified SHA-256 pre-packaging).
-    if (artStore && artCut) {
+    // 3. Post-pin Tier 2 AFTER Tier 1 snapshot so any artifact written just before Tier 1 was read
+    //    is guaranteed to be included in the pinned union, then export verified SHA-256 bytes!
+    if (artStore && artCutPre) {
+      artCutPost = artStore.pinForBackup(pinIdPost, { includeCache: false });
+      const combinedHashes = [...new Set([...(artCutPre.hashes || []), ...(artCutPost.hashes || [])])].sort();
+      const combinedHashSet = new Set(combinedHashes);
       const refs = [];
       const objects = [];
       const dbPath = join(resolve(artifactStoreDir), 'artifacts.sqlite');
       if (existsSync(dbPath)) {
+        const DatabaseSync = await getDatabaseSync();
         const ro = new DatabaseSync(dbPath, { readOnly: true });
         try {
           const rows = ro.prepare(`
@@ -570,7 +658,7 @@ export async function createWholeSystemBackup({
             ORDER BY scope_key ASC, sha256 ASC
           `).all(createdAt);
           for (const r of rows) {
-            if (!artCut.hashes.includes(r.sha256)) continue;
+            if (!combinedHashSet.has(r.sha256)) continue;
             refs.push({
               scopeKey: r.scope_key,
               sha256: r.sha256,
@@ -590,7 +678,7 @@ export async function createWholeSystemBackup({
         if (!refByHash.has(r.sha256)) refByHash.set(r.sha256, r.scopeKey);
       }
       let totalBytes = 0;
-      for (const hash of artCut.hashes) {
+      for (const hash of combinedHashes) {
         const scope = refByHash.get(hash) || 'default';
         const got = artStore.get(hash, { scopeKey: scope, verifyChecksum: true });
         if (!got) throw new Error(`Pinned Tier 2 artifact ${hash} could not be read for backup cut`);
@@ -645,8 +733,8 @@ export async function createWholeSystemBackup({
 
     // 5. Capture Session Logging analytical catalog snapshot + deletion tombstones & retention watermarks.
     if (sessionLogDbPath && existsSync(resolve(sessionLogDbPath))) {
-      const slBytes = readConsistentSqliteSnapshotBytes(sessionLogDbPath);
-      const parsedMeta = readSessionLoggingMetadata(slBytes);
+      const slBytes = await readConsistentSqliteSnapshotBytes(sessionLogDbPath);
+      const parsedMeta = await readSessionLoggingMetadata(slBytes);
       sessionLogMeta = {
         included: true,
         schemaVersion: parsedMeta.schemaVersion,
@@ -659,6 +747,16 @@ export async function createWholeSystemBackup({
       };
       sessionLogSqliteB64 = slBytes.toString('base64');
     }
+
+    // 6. Verify Tier 1 file did not mutate mid-cut when running without an external coordinator!
+    if (tier1PreBytesSha && tier1?.statePath && typeof withConsistentCut !== 'function') {
+      const postSha = sha256Hex(readFileSync(resolve(tier1.statePath)));
+      if (postSha !== tier1PreBytesSha) {
+        throw new Error(
+          'Consistent cross-tier backup cut aborted: Tier 1 state changed concurrently during snapshot; stop active writers or pass withConsistentCut',
+        );
+      }
+    }
   };
 
   try {
@@ -669,8 +767,8 @@ export async function createWholeSystemBackup({
     }
   } finally {
     if (artStore) {
-      // Call the real `unpin(pinId)` method on openArtifactStore so pins are always released!
-      try { artStore.unpin(pinId); } catch {}
+      try { artStore.unpin(pinIdPre); } catch {}
+      try { artStore.unpin(pinIdPost); } catch {}
       try { artStore.close(); } catch {}
     }
   }
@@ -783,11 +881,13 @@ export async function shipBackupToSinks({
         })
         .sort((a, b) => b.name.localeCompare(a.name)); // Newest archiveId timestamp first
 
+      // Reserve 1 retention slot for the newly shipped archive so total count NEVER exceeds maxArchives!
+      const otherFiles = files.filter(f => f.name !== fileName);
+      const maxOther = maxArchives !== null ? Math.max(0, maxArchives - 1) : null;
       const ageCutoffMs = maxAgeDays !== null ? nowMs - (maxAgeDays * 86_400_000) : null;
-      for (let i = 0; i < files.length; i++) {
-        const f = files[i];
-        if (f.name === fileName) continue;
-        const overCount = maxArchives !== null && i >= maxArchives;
+      for (let i = 0; i < otherFiles.length; i++) {
+        const f = otherFiles[i];
+        const overCount = maxOther !== null && i >= maxOther;
         const overAge = ageCutoffMs !== null && f.mtimeMs > 0 && f.mtimeMs < ageCutoffMs;
         if (overCount || overAge) {
           try {
@@ -876,7 +976,8 @@ function verifyRestoredBundleChecksums(bundle) {
   return true;
 }
 
-function enforceSessionLogDeletionPolicy(sqlitePath, { manifestSessionLog, nowMs }) {
+async function enforceSessionLogDeletionPolicy(sqlitePath, { manifestSessionLog, nowMs }) {
+  const DatabaseSync = await getDatabaseSync();
   const db = new DatabaseSync(sqlitePath);
   const retentionDays = manifestSessionLog.retentionDays || 90;
   const retentionCutoffIso = new Date(nowMs - (retentionDays * 86_400_000)).toISOString();
@@ -940,13 +1041,15 @@ function enforceSessionLogDeletionPolicy(sqlitePath, { manifestSessionLog, nowMs
  *   autonomy (restored mutating Routines & queued unattended Autopilot dispatches) behind a visible
  *   Recovery banner / Steering Card with explicit RPO and skip-missed-ticks default.
  */
-function applySafeStartToSqliteTier1(sqlitePath, {
+async function applySafeStartToSqliteTier1(sqlitePath, {
   freshAuthorityIncarnation,
   recoveryEpochId,
+  authorityIdentity,
   coalesceMissedTicks = false,
   maxCoalescedTicks = 1,
   nowMs,
 }) {
+  const DatabaseSync = await getDatabaseSync();
   const db = new DatabaseSync(sqlitePath);
   const hasTable = (name) => Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name));
   if (!hasTable('gateway_meta') && !hasTable('gateway_records') && !hasTable('gateway_writer_lease')) {
@@ -958,7 +1061,6 @@ function applySafeStartToSqliteTier1(sqlitePath, {
   const pausedAutopilotItems = [];
   const openExternalRefs = [];
   const trackedDiskAssets = [];
-  const boundedKeep = Number.isInteger(maxCoalescedTicks) && maxCoalescedTicks >= 1 ? maxCoalescedTicks : 1;
 
   try {
     db.exec('BEGIN IMMEDIATE');
@@ -978,6 +1080,10 @@ function applySafeStartToSqliteTier1(sqlitePath, {
         INSERT INTO gateway_meta (key, value, updated_at) VALUES (?, ?, ?)
         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
       `).run('recoveryEpochId', recoveryEpochId, nowIso);
+      db.prepare(`
+        INSERT INTO gateway_meta (key, value, updated_at) VALUES (?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+      `).run('authorityIdentity', authorityIdentity, nowIso);
     }
     if (hasTable('gateway_records')) {
       const rows = db.prepare('SELECT collection, record_id, payload FROM gateway_records').all();
@@ -998,30 +1104,8 @@ function applySafeStartToSqliteTier1(sqlitePath, {
           payload.lease = null;
           changed = true;
         } else if (r.collection === 'routines') {
-          const missedTicks = Array.isArray(payload.scheduledTicks)
-            ? payload.scheduledTicks
-              .filter(t => t && Date.parse(t.dueAt) <= nowMs && t.status === 'pending')
-              .sort((a, b) => Date.parse(a.dueAt) - Date.parse(b.dueAt))
-            : [];
-          const skippedTickIds = [];
-          let retainedCoalescedTicks = [];
-          if (!coalesceMissedTicks) {
-            for (const tk of missedTicks) {
-              tk.status = 'skipped-on-recovery';
-              skippedTickIds.push(tk.occurrenceId || tk.dueAt);
-              changed = true;
-            }
-          } else if (missedTicks.length > boundedKeep) {
-            const toSkip = missedTicks.slice(0, missedTicks.length - boundedKeep);
-            retainedCoalescedTicks = missedTicks.slice(missedTicks.length - boundedKeep).map(tk => tk.occurrenceId || tk.dueAt);
-            for (const tk of toSkip) {
-              tk.status = 'skipped-on-recovery';
-              skippedTickIds.push(tk.occurrenceId || tk.dueAt);
-              changed = true;
-            }
-          } else {
-            retainedCoalescedTicks = missedTicks.map(tk => tk.occurrenceId || tk.dueAt);
-          }
+          const tickRes = applyMissedTickPolicy(payload, { nowMs, coalesceMissedTicks, maxCoalescedTicks });
+          if (tickRes.changed) changed = true;
           if (payload.mutating !== false && payload.enabled !== false) {
             payload.pausedForRecovery = true;
             changed = true;
@@ -1029,9 +1113,9 @@ function applySafeStartToSqliteTier1(sqlitePath, {
               routineId: payload.routineId || r.record_id,
               name: payload.name || payload.routineId || r.record_id,
               mutating: true,
-              skippedMissedTicks: skippedTickIds,
-              retainedCoalescedTicks,
-              coalesced: Boolean(coalesceMissedTicks && missedTicks.length > 0),
+              skippedMissedTicks: tickRes.skippedTickIds,
+              retainedCoalescedTicks: tickRes.retainedCoalescedTicks,
+              coalesced: Boolean(coalesceMissedTicks && tickRes.missedTicks.length > 0),
               logicalOccurrenceSpacePreserved: true,
             });
           }
@@ -1094,8 +1178,10 @@ export async function restoreWholeSystemBackup({
   backupKey = null,
   resolveBackupKey = null,
   pgRestoreFn = null,
+  allowedTier1Backends = null,
   authorityFloor = 0,
   authorityCounterPath = null,
+  allocateAuthorityIncarnation = null,
   currentRetentionEvidence = null,
   allowOverwrite = false,
   coalesceMissedTicks = false,
@@ -1116,14 +1202,24 @@ export async function restoreWholeSystemBackup({
   const { header, bundle } = await decryptBackupEnvelope(envelopeBuf, { backupKey, resolveBackupKey });
   verifyRestoredBundleChecksums(bundle);
 
-  const absTarget = assertCleanTargetDir(targetDir, { allowOverwrite });
   const { manifest, payloads } = bundle;
+  if (
+    Array.isArray(allowedTier1Backends)
+    && manifest.tier1?.backendKind
+    && !allowedTier1Backends.includes(manifest.tier1.backendKind)
+  ) {
+    throw new Error(
+      `Refusing restore: archive Tier 1 backendKind "${manifest.tier1.backendKind}" is not supported by this launcher (allowed: ${allowedTier1Backends.join(', ')})`,
+    );
+  }
+
+  const absTarget = assertCleanTargetDir(targetDir, { allowOverwrite });
   const restoredAt = new Date(nowMs).toISOString();
   const backupTsMs = Date.parse(manifest.createdAt);
   const rpoMs = Number.isFinite(backupTsMs) ? Math.max(0, nowMs - backupTsMs) : null;
 
   // Read actual Tier 1 authorityIncarnation (for BOTH JSON and SQLite before allocating) and allocate
-  // a durable, strictly non-reused incarnation via non-restored authorityCounterPath!
+  // a durable, globally unique recovery epoch + strictly non-reused incarnation!
   let tier1ObservedIncarnation = 1;
   let parsedJsonTier1 = null;
   if (manifest.tier1?.backendKind === 'json') {
@@ -1132,7 +1228,7 @@ export async function restoreWholeSystemBackup({
       tier1ObservedIncarnation = parsedJsonTier1.authorityIncarnation;
     }
   } else if (manifest.tier1?.backendKind === 'sqlite') {
-    tier1ObservedIncarnation = readSqliteTier1Incarnation(Buffer.from(payloads.tier1B64, 'base64'));
+    tier1ObservedIncarnation = await readSqliteTier1Incarnation(Buffer.from(payloads.tier1B64, 'base64'));
   }
   const restoredIncarnation = Math.max(
     Number.isInteger(manifest.authorityIncarnation) ? manifest.authorityIncarnation : 1,
@@ -1141,13 +1237,15 @@ export async function restoreWholeSystemBackup({
   const effectiveCounterPath = authorityCounterPath
     ? resolve(authorityCounterPath)
     : join(dirname(absTarget), '.aperture-authority-counter.json');
-  const freshAuthorityIncarnation = allocateDurableIncarnation({
+  const freshAuthorityIncarnation = await allocateDurableIncarnation({
     authorityCounterPath: effectiveCounterPath,
+    allocateAuthorityIncarnation,
     restoredIncarnation,
     tier1Incarnation: tier1ObservedIncarnation,
     authorityFloor,
   });
   const recoveryEpochId = `rec-${randomUUID()}`;
+  const authorityIdentity = `${freshAuthorityIncarnation}:${recoveryEpochId}`;
 
   const restoredPaths = {
     targetDir: absTarget,
@@ -1174,6 +1272,7 @@ export async function restoreWholeSystemBackup({
       const stateObj = parsedJsonTier1;
       stateObj.authorityIncarnation = freshAuthorityIncarnation;
       stateObj.recoveryEpochId = recoveryEpochId;
+      stateObj.authorityIdentity = authorityIdentity;
       stateObj.restoredFromArchiveId = manifest.archiveId;
 
       for (const att of iterateCollection(stateObj.attachments)) {
@@ -1194,39 +1293,17 @@ export async function restoreWholeSystemBackup({
         if (cl.lease) cl.lease = null;
       }
       // Pause restored unattended mutating routines & enforce skip-by-default or bounded coalescing!
-      const boundedKeep = Number.isInteger(maxCoalescedTicks) && maxCoalescedTicks >= 1 ? maxCoalescedTicks : 1;
       for (const rt of iterateCollection(stateObj.routines)) {
-        const missedTicks = Array.isArray(rt.scheduledTicks)
-          ? rt.scheduledTicks
-            .filter(t => t && Date.parse(t.dueAt) <= nowMs && t.status === 'pending')
-            .sort((a, b) => Date.parse(a.dueAt) - Date.parse(b.dueAt))
-          : [];
-        const skippedTickIds = [];
-        let retainedCoalescedTicks = [];
-        if (!coalesceMissedTicks) {
-          for (const tk of missedTicks) {
-            tk.status = 'skipped-on-recovery';
-            skippedTickIds.push(tk.occurrenceId || tk.dueAt);
-          }
-        } else if (missedTicks.length > boundedKeep) {
-          const toSkip = missedTicks.slice(0, missedTicks.length - boundedKeep);
-          retainedCoalescedTicks = missedTicks.slice(missedTicks.length - boundedKeep).map(tk => tk.occurrenceId || tk.dueAt);
-          for (const tk of toSkip) {
-            tk.status = 'skipped-on-recovery';
-            skippedTickIds.push(tk.occurrenceId || tk.dueAt);
-          }
-        } else {
-          retainedCoalescedTicks = missedTicks.map(tk => tk.occurrenceId || tk.dueAt);
-        }
+        const tickRes = applyMissedTickPolicy(rt, { nowMs, coalesceMissedTicks, maxCoalescedTicks });
         if (rt.mutating !== false && rt.enabled !== false) {
           rt.pausedForRecovery = true;
           pausedRoutines.push({
             routineId: rt.routineId || rt.id || 'routine',
             name: rt.name || rt.routineId || 'routine',
             mutating: true,
-            skippedMissedTicks: skippedTickIds,
-            retainedCoalescedTicks,
-            coalesced: Boolean(coalesceMissedTicks && missedTicks.length > 0),
+            skippedMissedTicks: tickRes.skippedTickIds,
+            retainedCoalescedTicks: tickRes.retainedCoalescedTicks,
+            coalesced: Boolean(coalesceMissedTicks && tickRes.missedTicks.length > 0),
             logicalOccurrenceSpacePreserved: true,
           });
         }
@@ -1275,9 +1352,10 @@ export async function restoreWholeSystemBackup({
       const tier1Out = join(absTarget, 'gateway-state.sqlite');
       writeFilePrivateAtomic(tier1Out, t1Bytes);
       // Apply schema-aware safe-start transformation (including routines & task claims) before exposing SQLite!
-      const sqliteSafe = applySafeStartToSqliteTier1(tier1Out, {
+      const sqliteSafe = await applySafeStartToSqliteTier1(tier1Out, {
         freshAuthorityIncarnation,
         recoveryEpochId,
+        authorityIdentity,
         coalesceMissedTicks,
         maxCoalescedTicks,
         nowMs,
@@ -1289,31 +1367,44 @@ export async function restoreWholeSystemBackup({
       restoredPaths.tier1Path = tier1Out;
     } else if (manifest.tier1.backendKind === 'postgres') {
       if (typeof pgRestoreFn !== 'function') {
-        throw new Error('Restoring a PostgreSQL Tier 1 backup requires pgRestoreFn(dumpBuffer, { freshAuthorityIncarnation, recoveryEpochId }) returning safe-start recovery inventory');
+        throw new Error('Restoring a PostgreSQL Tier 1 backup requires pgRestoreFn(dumpBuffer, { freshAuthorityIncarnation, recoveryEpochId, authorityIdentity }) returning safe-start recovery inventory');
       }
       const pgSafe = await pgRestoreFn(t1Bytes, {
         freshAuthorityIncarnation,
         recoveryEpochId,
+        authorityIdentity,
         coalesceMissedTicks,
         maxCoalescedTicks,
         nowMs,
       });
-      if (pgSafe && typeof pgSafe === 'object') {
-        if (Array.isArray(pgSafe.pausedRoutines)) pausedRoutines.push(...pgSafe.pausedRoutines);
-        if (Array.isArray(pgSafe.pausedAutopilotItems)) pausedAutopilotItems.push(...pgSafe.pausedAutopilotItems);
-        if (Array.isArray(pgSafe.externalRefs)) openExternalRefs.push(...pgSafe.externalRefs);
-        if (Array.isArray(pgSafe.diskAssets)) trackedDiskAssets.push(...pgSafe.diskAssets);
+      if (
+        !pgSafe
+        || typeof pgSafe !== 'object'
+        || !Array.isArray(pgSafe.pausedRoutines)
+        || !Array.isArray(pgSafe.pausedAutopilotItems)
+        || !Array.isArray(pgSafe.externalRefs)
+        || !Array.isArray(pgSafe.diskAssets)
+      ) {
+        throw new Error(
+          'PostgreSQL pgRestoreFn must return an explicit safe-start inventory object with arrays: pausedRoutines, pausedAutopilotItems, externalRefs, diskAssets',
+        );
       }
+      pausedRoutines.push(...pgSafe.pausedRoutines);
+      pausedAutopilotItems.push(...pgSafe.pausedAutopilotItems);
+      openExternalRefs.push(...pgSafe.externalRefs);
+      trackedDiskAssets.push(...pgSafe.diskAssets);
       restoredPaths.tier1Path = 'postgres://restored';
     }
   }
 
-  // 3. Restore Tier 2 non-regenerable CAS artifacts with strict checksum verification (skipping expired refs!).
+  // 3. Restore Tier 2 non-regenerable CAS artifacts into a clean staged store, verifying actual persisted
+  //    on-disk bytes with SHA-256 before publishing (preventing corrupt pre-existing files on allowOverwrite!).
   let tier2RestoredCount = 0;
   if (manifest.tier2?.included) {
     const artDir = join(absTarget, 'artifacts');
-    ensurePrivateDir(artDir);
-    const store = openArtifactStore(artDir, { nowMs: () => nowMs });
+    const stageArtDir = join(absTarget, `.restore-artifacts-${randomBytes(4).toString('hex')}`);
+    ensurePrivateDir(stageArtDir);
+    let store = openArtifactStore(stageArtDir, { nowMs: () => nowMs });
     try {
       const blobMap = payloads.tier2BlobsB64 || {};
       const refsByHash = new Map();
@@ -1334,8 +1425,9 @@ export async function restoreWholeSystemBackup({
             ttlSec = Math.floor(remMs / 1000);
             if (ttlSec <= 0) continue;
           }
+          const scopeKey = r.scopeKey || 'default';
           const putRes = store.put(data, {
-            scopeKey: r.scopeKey || 'default',
+            scopeKey,
             mediaType: r.mediaType || 'application/octet-stream',
             retentionClass: 'non-regenerable',
             ttlSec,
@@ -1343,12 +1435,25 @@ export async function restoreWholeSystemBackup({
           if (putRes.sha256 !== obj.sha256) {
             throw new Error(`Restored Tier 2 artifact hash mismatch for ${obj.sha256}`);
           }
+          // Verify actual persisted disk bytes match the archive payload byte-for-byte!
+          const verified = store.get(obj.sha256, { scopeKey, verifyChecksum: true });
+          if (!verified || !verified.data.equals(data)) {
+            throw new Error(`Restored Tier 2 artifact on-disk verification failed for ${obj.sha256}`);
+          }
           restoredAnyRef = true;
         }
         if (restoredAnyRef) tier2RestoredCount++;
       }
-    } finally {
       store.close();
+      store = null;
+      if (existsSync(artDir)) {
+        rmSync(artDir, { recursive: true, force: true });
+      }
+      renameSync(stageArtDir, artDir);
+    } catch (err) {
+      if (store) { try { store.close(); } catch {} }
+      try { rmSync(stageArtDir, { recursive: true, force: true }); } catch {}
+      throw err;
     }
     restoredPaths.artifactStoreDir = artDir;
   }
@@ -1386,8 +1491,9 @@ export async function restoreWholeSystemBackup({
     restoredPaths.wikiRepoDir = wikiDir;
   }
 
-  // 5. Restore Session Logging SQLite catalog: require gap-covering verification (verifiedAt >= backupCreatedAt)
-  //    and merge current tombstones + retention/budget watermarks monotonically before pruning!
+  // 5. Restore Session Logging SQLite catalog: require authoritative gap-covering verification
+  //    (verifiedAt >= restoredAt AND >= backupCreatedAt) so sessions deleted during the restore gap
+  //    are never resurrected; otherwise quarantine the catalog!
   let sessionLogPolicyResult = null;
   let sessionLogQuarantined = false;
   if (manifest.sessionLogging?.included) {
@@ -1398,9 +1504,11 @@ export async function restoreWholeSystemBackup({
       currentRetentionEvidence
       && typeof currentRetentionEvidence === 'object'
       && Number.isFinite(verifiedAtMs)
+      && verifiedAtMs >= nowMs
       && (!Number.isFinite(backupTsMs) || verifiedAtMs >= backupTsMs),
     );
     if (hasVerifiedEvidence) {
+      const DatabaseSync = await getDatabaseSync();
       const slOut = join(absTarget, 'session-logging.sqlite');
       writeFilePrivateAtomic(slOut, Buffer.from(payloads.sessionLogSqliteB64, 'base64'));
       const effectiveRetentionDays = Number.isInteger(currentRetentionEvidence.retentionDays) && currentRetentionEvidence.retentionDays >= 1
@@ -1454,7 +1562,7 @@ export async function restoreWholeSystemBackup({
       } finally {
         db.close();
       }
-      sessionLogPolicyResult = enforceSessionLogDeletionPolicy(slOut, {
+      sessionLogPolicyResult = await enforceSessionLogDeletionPolicy(slOut, {
         manifestSessionLog: { ...manifest.sessionLogging, retentionDays: effectiveRetentionDays },
         nowMs,
       });
@@ -1477,6 +1585,7 @@ export async function restoreWholeSystemBackup({
     schemaVersion: RECOVERY_STATE_SCHEMA_VERSION,
     mode: 'safe-start-recovery',
     recoveryEpochId,
+    authorityIdentity,
     archiveId: manifest.archiveId,
     keyId: header.keyId,
     backupCreatedAt: manifest.createdAt,
@@ -1494,6 +1603,7 @@ export async function restoreWholeSystemBackup({
     priorGatewayStoppedOrFenced: false,
     priorIncarnationGrantsRevoked: false,
     missedRoutineTicksPolicy: coalesceMissedTicks ? 'bounded-coalesce' : 'skip-by-default',
+    maxCoalescedTicks: Number.isInteger(maxCoalescedTicks) && maxCoalescedTicks >= 1 ? maxCoalescedTicks : 1,
     forgeReconciliationCompleted: openExternalRefs.length === 0,
     diskReconciliationCompleted: trackedDiskAssets.length === 0,
     reconciliationCompleted: openExternalRefs.length === 0 && trackedDiskAssets.length === 0,
@@ -1573,7 +1683,16 @@ export async function reconcileRestoredGateway({
       } else if (live.state === 'closed') {
         ref.status = 'skipped-closed';
         ref.liveState = 'closed';
-      } else if (ref.expectedHeadSha && live.headSha && live.headSha !== ref.expectedHeadSha) {
+      } else if (ref.expectedHeadSha && !live.headSha) {
+        ref.status = 'ambiguous-delta';
+        nextForgeDeltas.push({
+          deltaId: `forge:${ref.repo}#${ref.prNumber}`,
+          scope: 'forge',
+          kind: 'forge-head-unavailable',
+          itemId: ref.itemId,
+          detail: `PR ${ref.repo}#${ref.prNumber} live headSha unavailable to compare against expected ${ref.expectedHeadSha}`,
+        });
+      } else if (ref.expectedHeadSha && live.headSha !== ref.expectedHeadSha) {
         ref.status = 'ambiguous-delta';
         ref.liveHeadSha = live.headSha;
         nextForgeDeltas.push({
@@ -1615,7 +1734,16 @@ export async function reconcileRestoredGateway({
           itemId: asset.assetId,
           detail: `Restored worktree/asset missing on ${asset.machineId}: ${asset.path}`,
         });
-      } else if ((asset.headSha && live.headSha && live.headSha !== asset.headSha) || live.dirty === true) {
+      } else if (asset.headSha && !live.headSha) {
+        asset.status = 'ambiguous-on-disk';
+        nextDiskDeltas.push({
+          deltaId: `disk-head-unavailable:${k}`,
+          scope: 'disk',
+          kind: 'disk-head-unavailable',
+          itemId: asset.assetId,
+          detail: `Worktree on ${asset.machineId} missing live headSha to compare against recorded ${asset.headSha} (${asset.path})`,
+        });
+      } else if ((asset.headSha && live.headSha !== asset.headSha) || live.dirty === true) {
         asset.status = 'diverged-on-disk';
         nextDiskDeltas.push({
           deltaId: `disk-diverged:${k}`,
@@ -1675,7 +1803,7 @@ export async function reconcileRestoredGateway({
   };
 }
 
-export function resumeRestoredAutonomy({
+export async function resumeRestoredAutonomy({
   recoveryStatePath,
   operatorOverrides = [],
   applyLiveResume = null,
@@ -1703,18 +1831,28 @@ export function resumeRestoredAutonomy({
   }
 
   // Transition eligible restored Tier 1 routines & tasks out of `paused-for-recovery` while keeping
-  // already-merged or closed PR tasks skipped!
+  // already-merged or closed PR tasks skipped and applying missed-tick policy through resume time!
   const skippedTaskIds = new Set(
     (state.externalRefs || [])
       .filter(r => r.status === 'skipped-already-merged' || r.status === 'skipped-closed')
       .map(r => r.itemId),
   );
+  const coalesceMissedTicks = state.missedRoutineTicksPolicy === 'bounded-coalesce';
+  const maxCoalescedTicks = Number.isInteger(state.maxCoalescedTicks) && state.maxCoalescedTicks >= 1
+    ? state.maxCoalescedTicks
+    : 1;
   let unpausedTasks = 0;
   let skippedMergedTasks = 0;
   let unpausedRoutines = 0;
 
   if (typeof applyLiveResume === 'function') {
-    const liveRes = applyLiveResume({ state, skippedTaskIds: [...skippedTaskIds], nowMs });
+    const liveRes = await applyLiveResume({
+      state,
+      skippedTaskIds: [...skippedTaskIds],
+      coalesceMissedTicks,
+      maxCoalescedTicks,
+      nowMs,
+    });
     unpausedRoutines = Number(liveRes?.unpausedRoutines || 0);
     unpausedTasks = Number(liveRes?.unpausedTasks || 0);
     skippedMergedTasks = Number(liveRes?.skippedMergedTasks || 0);
@@ -1722,11 +1860,20 @@ export function resumeRestoredAutonomy({
     if (typeof pgResumeFn !== 'function') {
       throw new Error('Resuming a PostgreSQL Tier 1 restored Gateway requires pgResumeFn({ state, skippedTaskIds, nowMs })');
     }
-    const pgRes = pgResumeFn({ state, skippedTaskIds: [...skippedTaskIds], nowMs });
+    const pgRes = await pgResumeFn({
+      state,
+      skippedTaskIds: [...skippedTaskIds],
+      coalesceMissedTicks,
+      maxCoalescedTicks,
+      nowMs,
+    });
     unpausedRoutines = Number(pgRes?.unpausedRoutines || 0);
     unpausedTasks = Number(pgRes?.unpausedTasks || 0);
     skippedMergedTasks = Number(pgRes?.skippedMergedTasks || 0);
-  } else if (state.tier1Path && existsSync(state.tier1Path)) {
+  } else if (state.tier1Path) {
+    if (!existsSync(state.tier1Path)) {
+      throw new Error(`Cannot resume restored autonomy: configured Tier 1 state file "${state.tier1Path}" is missing`);
+    }
     if (state.tier1BackendKind === 'json') {
       // Refuse offline file mutation while a live Gateway Hub holds the state-store writer lock!
       const lockPath = `${state.tier1Path}.lock`;
@@ -1736,6 +1883,7 @@ export function resumeRestoredAutonomy({
       const stateObj = JSON.parse(readFileSync(state.tier1Path, 'utf8'));
       for (const rt of iterateCollection(stateObj.routines)) {
         if (rt.pausedForRecovery) {
+          applyMissedTickPolicy(rt, { nowMs, coalesceMissedTicks, maxCoalescedTicks });
           rt.pausedForRecovery = false;
           unpausedRoutines++;
         }
@@ -1754,6 +1902,7 @@ export function resumeRestoredAutonomy({
       }
       writeFilePrivateAtomic(state.tier1Path, JSON.stringify(stateObj, null, 2));
     } else if (state.tier1BackendKind === 'sqlite') {
+      const DatabaseSync = await getDatabaseSync();
       const db = new DatabaseSync(state.tier1Path);
       const nowIso = new Date(nowMs).toISOString();
       try {
@@ -1775,6 +1924,7 @@ export function resumeRestoredAutonomy({
           for (const r of routineRows) {
             const payload = JSON.parse(String(r.payload));
             if (payload.pausedForRecovery) {
+              applyMissedTickPolicy(payload, { nowMs, coalesceMissedTicks, maxCoalescedTicks });
               payload.pausedForRecovery = false;
               stmtUp.run(typeof payload.status === 'string' ? payload.status : null, JSON.stringify(payload), nowIso, 'routines', r.record_id);
               unpausedRoutines++;
