@@ -373,9 +373,10 @@ describe('Phase 6.3 incremental compressed session logging (Zstd + SQLite/FTS5)'
       for (let i = 0; i < 30; i++) {
         many.push(JSON.stringify({ sessionId: 'sb', eventId: `eb-${i}`, ts: new Date(Date.parse('2026-12-28T10:00:00.000Z') + i * 1000).toISOString(), eventType: 'turn.user' }));
       }
+      const fixtureNowMs = Date.parse('2026-12-28T20:00:00.000Z');
       writeFileSync(bigSrc, `${many.join('\n')}\n`);
-      const bigBatch = ingestSessionSourceDelta({ spoolDir, sourceId: 'budget-src', sourcePath: bigSrc });
-      const res = tinyCat.compactBatch(bigBatch.batch);
+      const bigBatch = ingestSessionSourceDelta({ spoolDir, sourceId: 'budget-src', sourcePath: bigSrc, nowMs: fixtureNowMs });
+      const res = tinyCat.compactBatch(bigBatch.batch, { nowMs: fixtureNowMs });
       assert.equal(res.accepted, false);
       assert.equal(res.reason, 'catalog-budget-exceeded');
     } finally {
@@ -402,10 +403,11 @@ describe('Phase 6.3 incremental compressed session logging (Zstd + SQLite/FTS5)'
     // Structured gap metadata survives compaction and replay under a new batchId is non-destructive.
     const gCat = openSessionLogCatalog(':memory:', { maxBudgetBytes: 6144 });
     try {
+      const gNowMs = Date.parse('2026-12-28T20:00:00.000Z');
       const gSrc = join(dir, 'gapmeta.jsonl');
       writeFileSync(gSrc, `${JSON.stringify({ sessionId: 'sg', eventId: 'g1', ts: '2026-12-28T16:00:00.000Z', eventType: 'turn.user' })}\n{bad-json\n`);
-      const gBatch = ingestSessionSourceDelta({ spoolDir, sourceId: 'gap-src', sourcePath: gSrc, scopeKey: 's-meta' });
-      const r1 = gCat.compactBatch(gBatch.batch);
+      const gBatch = ingestSessionSourceDelta({ spoolDir, sourceId: 'gap-src', sourcePath: gSrc, scopeKey: 's-meta', nowMs: gNowMs });
+      const r1 = gCat.compactBatch(gBatch.batch, { nowMs: gNowMs });
       assert.equal(r1.accepted, true);
       const qg = gCat.query({ scopeKey: 's-meta' });
       assert.equal(qg.gaps[0].sourceGeneration, 1);
@@ -413,7 +415,7 @@ describe('Phase 6.3 incremental compressed session logging (Zstd + SQLite/FTS5)'
       assert.ok(Number.isInteger(qg.gaps[0].endOffset));
 
       // Replay exact same events under a fresh batchId: must NOT evict the existing event!
-      const r2 = gCat.compactBatch({ ...gBatch.batch, batchId: 'slb-replay-nondestructive', gaps: [] });
+      const r2 = gCat.compactBatch({ ...gBatch.batch, batchId: 'slb-replay-nondestructive', gaps: [] }, { nowMs: gNowMs });
       assert.equal(r2.accepted, true);
       assert.equal(r2.budgetEvicted, 0);
       assert.equal(r2.skippedDuplicates, 1);
@@ -474,10 +476,11 @@ describe('Phase 6.3 incremental compressed session logging (Zstd + SQLite/FTS5)'
         JSON.stringify({ sessionId: 's-old', eventId: 'e-old-0', ts: '2026-12-28T17:00:00.000Z', eventType: 'turn.user' }),
         JSON.stringify({ sessionId: 's-old', eventId: 'e-old-1', ts: '2026-12-28T17:00:01.000Z', eventType: 'turn.user' }),
       ].join('\n') + '\n');
-      const bNew = ingestSessionSourceDelta({ spoolDir, sourceId: 'ooo-new', sourcePath: newerSrc, scopeKey: 'ooo' });
-      const bOld = ingestSessionSourceDelta({ spoolDir, sourceId: 'ooo-old', sourcePath: olderSrc, scopeKey: 'ooo' });
-      assert.equal(oooCat.compactBatch(bNew.batch).accepted, true);
-      const rOld = oooCat.compactBatch(bOld.batch);
+      const oooNowMs = Date.parse('2026-12-28T20:00:00.000Z');
+      const bNew = ingestSessionSourceDelta({ spoolDir, sourceId: 'ooo-new', sourcePath: newerSrc, scopeKey: 'ooo', nowMs: oooNowMs });
+      const bOld = ingestSessionSourceDelta({ spoolDir, sourceId: 'ooo-old', sourcePath: olderSrc, scopeKey: 'ooo', nowMs: oooNowMs });
+      assert.equal(oooCat.compactBatch(bNew.batch, { nowMs: oooNowMs }).accepted, true);
+      const rOld = oooCat.compactBatch(bOld.batch, { nowMs: oooNowMs });
       assert.equal(rOld.accepted, true);
       assert.equal(rOld.budgetEvicted, 0, 'Older out-of-order batch must not evict newer existing event');
       const remainingIds = oooCat.query({ scopeKey: 'ooo' }).events.map(e => e.eventId);

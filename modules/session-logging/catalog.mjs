@@ -944,13 +944,36 @@ export function openSessionLogCatalog(dbPath, {
           }
           finalTrackedScopeBytes += exactIncomingBytes;
         }
+        // Recompute physical allocation demand AFTER deduplication & retention selection so replaying
+        // already-indexed events under a fresh batchId is charged only a tiny receipt (~4 KiB), not 2x raw payload!
+        const admittedPhysicalDelta = admittedStaged.length === 0
+          ? 4096
+          : Math.max(exactIncomingBytes * 2, 16_384);
         // Apply allocation-aware physical disk ceiling across ALL batch types (including gap-only & receipt-only):
         // reusable freelist pages can offset ONLY estimated additional allocation, NEVER reducing below
         // existing measured disk bytes (so a DB already above maxPhysicalBytes is never accepted).
         if (safeMaxPhysicalBytes !== null) {
-          const currentDisk = measureCatalogDiskBytes();
-          const freelistBytes = measureReusableFreelistBytes();
-          const effectivePhysical = currentDisk + Math.max(0, estimatedPhysicalDelta - freelistBytes);
+          let currentDisk = measureCatalogDiskBytes();
+          let freelistBytes = measureReusableFreelistBytes();
+          // If eviction is still needed for actual SQLite page allocation headroom, evict older events
+          // until freelist/reclamation brings effectivePhysical within ceiling or no older events remain!
+          const newestStagedTs = admittedStaged.length > 0 ? admittedStaged[admittedStaged.length - 1].ev.ts : null;
+          while (
+            admittedStaged.length > 0
+            && (currentDisk + Math.max(0, admittedPhysicalDelta - freelistBytes)) > safeMaxPhysicalBytes
+          ) {
+            const oldestExisting = stmtOldestExisting.get(scopeKey);
+            if (!oldestExisting || (newestStagedTs && oldestExisting.ts >= newestStagedTs)) break;
+            if (oldestExisting.blob_hash) {
+              stmtDeleteFtsById.run(oldestExisting.id);
+              decrementAndReclaimBlob(oldestExisting.blob_hash, scopeKey);
+            }
+            stmtDelEventById.run(oldestExisting.id);
+            budgetEvicted++;
+            freelistBytes = measureReusableFreelistBytes();
+            currentDisk = measureCatalogDiskBytes();
+          }
+          const effectivePhysical = currentDisk + Math.max(0, admittedPhysicalDelta - freelistBytes);
           if (effectivePhysical > safeMaxPhysicalBytes) {
             db.exec('ROLLBACK');
             return {

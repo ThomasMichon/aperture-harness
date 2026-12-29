@@ -31,6 +31,7 @@ const YAML_LINE_SECRET_RE = /(^[ \t]*)(["']?)(?:\$[A-Za-z0-9_]+:)?([A-Za-z0-9._%
 const QUOTED_KV_SECRET_RE = /(^|[\s,;{(\[])(["']?)(?:\$[A-Za-z0-9_]+:)?([A-Za-z0-9._%-]+)\2(\s*(?:=(?!=)|:(?!\/\/))\s*)(["'])((?:\\.|(?!\5)[^\\])*)\5/gu;
 const UNTERMINATED_QUOTED_KV_SECRET_RE = /(^|[\s,;{(\[])(["']?)(?:\$[A-Za-z0-9_]+:)?([A-Za-z0-9._%-]+)\2(\s*(?:=(?!=)|:(?!\/\/))\s*)(["'])(?:\\.|(?!\5)[^\\])*\\?$/gu;
 const ESCAPED_QUOTE_CODEPOINT_RE = /\\(?:u002[27]|u\{0*2[27]\}|x2[27])|\\["']/iu;
+const BACKSLASH_CONTINUATION_SECRET_RE = /(?:password|passwd|pwd|secret|secretkey|token|apikey|api_key|api-key|auth|authorization|credential|privatekey|accesskey|sessionkey|cookie)\s*[:=]\s*[^\r\n]*\\[\s\r\n]/iu;
 const STRUCTURED_KV_CANDIDATE_RE = /(["']?)(?:\$[A-Za-z0-9_]+:)?([A-Za-z0-9._%-]+)\1\s*(?:=|:(?!\/\/))\s*(?:[\[{]|[|>][+-]?\d*(?:\s*(?:#[^\r\n]*)?(?:\r?\n|$)))/gu;
 const KV_SECRET_ASSIGN_RE = /(^|[\s,;{(\["'])((?:\$[A-Za-z0-9_]+:)?([A-Za-z0-9._%-]+))(\s*(?:=(?!=)|:(?!\/\/))\s*)(["']?)([^,\s;}"'\)\]]+)(["']?)/gu;
 const SECRET_PARAM_KEY_RE = /(?:token|secret|secretkey|password|passwd|pwd|apikey|auth|authorization|credential|sig|signature|privatekey|accesskey|sessionkey|cookie)$/u;
@@ -126,7 +127,7 @@ export function scrubSessionExcerpt(rawText) {
   }
   // Fail closed on escaped quote delimiters (`\"`, `\'`, `\u0022`, `\x22`, etc.) or structured
   // container credential values (`{"password":[...]}`, `{"%70assword":[...]}`) whose boundaries cannot be safely scrubbed token-by-token.
-  if (ESCAPED_QUOTE_CODEPOINT_RE.test(rawText) || hasStructuredCredentialValue(rawText)) {
+  if (ESCAPED_QUOTE_CODEPOINT_RE.test(rawText) || BACKSLASH_CONTINUATION_SECRET_RE.test(rawText) || hasStructuredCredentialValue(rawText)) {
     return { text: '[OMITTED:AMBIGUOUS_CREDENTIAL_STRUCTURE]', redacted: true };
   }
   let out = decodeSupportedEscapes(rawText);
