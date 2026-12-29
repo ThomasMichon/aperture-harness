@@ -2076,9 +2076,16 @@ function restoreMappings(targetDir, journal) {
 }
 
 function syncDirectory(dir) {
-  if (process.platform === 'win32') return;
-  const fd = openSync(dir, 'r');
-  try { fsyncSync(fd); } finally { closeSync(fd); }
+  let fd;
+  try {
+    fd = openSync(dir, 'r');
+    fsyncSync(fd);
+  } catch (err) {
+    if (!['EISDIR', 'EPERM', 'EINVAL', 'ENOTSUP', 'EOPNOTSUPP'].includes(err.code)
+      && !(process.platform === 'win32' && err.code === 'EACCES')) throw err;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
 }
 
 function finishRestoreJournal(targetDir, journalPath, journal) {
@@ -3181,7 +3188,8 @@ export async function resumeRestoredAutonomy({
   };
   const stagedRecoveryPath = `${absPath}.resume-${randomBytes(4).toString('hex')}.tmp`;
   const recoveryBackupPath = `${absPath}.prev-${randomBytes(4).toString('hex')}.bak`;
-  const resumeTransitionPath = join(dirname(absPath), '.resume-transition.json');
+  const resumeDir = dirname(absPath);
+  const resumeTransitionPath = join(resumeDir, '.resume-transition.json');
   writeFilePrivateAtomic(stagedRecoveryPath, JSON.stringify(nextRecoveryState, null, 2));
   writeFilePrivateAtomic(recoveryBackupPath, readFileSync(absPath));
   let recoveryPublished = false;
@@ -3197,6 +3205,7 @@ export async function resumeRestoredAutonomy({
     startedAt: resumedAtIso,
     recoveryBackupPath,
   }, null, 2));
+  syncDirectory(resumeDir);
 
   // Transition eligible restored Tier 1 routines & tasks out of `paused-for-recovery` while keeping
   // already-merged or closed PR tasks skipped and applying missed-tick policy through resume time!
@@ -3448,7 +3457,12 @@ export async function resumeRestoredAutonomy({
   // Remove resume transition marker as required finalization BEFORE deleting recoveryBackupPath;
   // do NOT roll back an already-committed Tier 1 resume if marker removal fails!
   tier1Committed = true;
+  if (tier1Path && state.tier1BackendKind !== 'postgres' && dirname(tier1Path) !== resumeDir) {
+    syncDirectory(dirname(tier1Path));
+  }
+  syncDirectory(resumeDir);
   if (existsSync(resumeTransitionPath)) rmSync(resumeTransitionPath);
+  syncDirectory(resumeDir);
   try { rmSync(recoveryBackupPath, { force: true }); } catch {}
   return {
     resumed: true,
@@ -3477,8 +3491,12 @@ export async function resumeRestoredAutonomy({
       // Keep recoveryBackupPath AND .resume-transition.json whenever rollback of recovery-state failed so
       // Gateway remains safely paused and the operator can repair the interrupted transition!
       if (rolledBackRecovery) {
-        try { if (existsSync(recoveryBackupPath)) rmSync(recoveryBackupPath, { force: true }); } catch {}
-        try { if (existsSync(resumeTransitionPath)) rmSync(resumeTransitionPath, { force: true }); } catch {}
+        try {
+          syncDirectory(resumeDir);
+          rmSync(resumeTransitionPath, { force: true });
+          syncDirectory(resumeDir);
+          rmSync(recoveryBackupPath, { force: true });
+        } catch { /* Keep the backup if finalizing the rollback fails. */ }
       }
     }
     throw err;

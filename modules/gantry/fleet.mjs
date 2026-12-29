@@ -138,6 +138,7 @@ def inspect_container(name):
         "namespace": labels.get("aperture.namespace"),
         "configHash": labels.get("aperture.configHash"),
         "dedupeKey": labels.get("aperture.dedupeKey"),
+        "mounts": item.get("Mounts") or [],
     }
 
 def probe_healthz(p, timeout_s=3):
@@ -218,14 +219,38 @@ if adoption is not None:
     payload["recoveryEpochId"] = adoption["epoch"]
     config_hash = hashlib.sha256((config_hash + "\0" + state_dir + "\0" + adoption["epoch"] + "\0" + payload["hubConfigJson"]).encode()).hexdigest()[:16]
 
+def persist_adoption():
+    if not adopting:
+        return
+    os.makedirs(role_dir, mode=0o700, exist_ok=True)
+    adoption_tmp = f"{adoption_path}.tmp.{os.getpid()}"
+    fd = os.open(adoption_tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(adoption, fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(adoption_tmp, adoption_path)
+    finally:
+        if os.path.exists(adoption_tmp):
+            os.unlink(adoption_tmp)
+
 dedupe_key = payload.get("dedupeKey")
 replace = bool(payload.get("replace", False))
-if existing and existing["running"] and not replace and not adopting:
+if existing and existing["running"] and not replace:
     same_cfg = existing.get("configHash") == config_hash
+    if adoption and same_cfg:
+        same_cfg = any(
+            mount.get("Destination") == "/var/lib/aperture-gateway"
+            and mount.get("Source")
+            and os.path.realpath(mount["Source"]) == os.path.realpath(adoption["stateDir"])
+            for mount in existing["mounts"]
+        )
     same_dedupe = not adoption and bool(dedupe_key) and existing.get("dedupeKey") == dedupe_key
     if same_cfg or same_dedupe:
         healthy, hbody = probe_healthz(port, timeout_s=3)
         if healthy:
+            persist_adoption()
             print(json.dumps({
                 "event": "unchanged",
                 "engine": engine_name,
@@ -333,18 +358,7 @@ try:
     if not healthy:
         _, logs_out, logs_err = run_oci(["logs", "--tail", "30", created_id], timeout=10)
         raise RuntimeError(f"Gateway /healthz check failed on 127.0.0.1:{port}: {hbody} | logs: {(logs_err or logs_out)[-500:]}")
-    if adopting:
-        adoption_tmp = f"{adoption_path}.tmp.{os.getpid()}"
-        try:
-            fd = os.open(adoption_tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump(adoption, fh)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(adoption_tmp, adoption_path)
-        finally:
-            if os.path.exists(adoption_tmp):
-                os.unlink(adoption_tmp)
+    persist_adoption()
 except Exception:
     if created_id:
         run_oci(["rm", "-f", created_id], timeout=20)

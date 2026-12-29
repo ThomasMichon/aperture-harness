@@ -16,6 +16,7 @@ import { openRelationalGatewayStore } from '../modules/gateway/pg-state-store.mj
 import { openSessionLogCatalog } from '../modules/session-logging/catalog.mjs';
 import { ingestSessionSourceDelta, isTerminalBoundaryAccounted, loadSourceCursor, markSourceTerminal } from '../modules/session-logging/ingest.mjs';
 import { main as runGantry } from '../modules/gantry/cli.mjs';
+import { REMOTE_GATEWAY_RECONCILER_PY } from '../modules/gantry/fleet.mjs';
 import {
   createWholeSystemBackup,
   decryptBackupEnvelope,
@@ -1419,5 +1420,133 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     const ready = JSON.parse(output.mock.calls[0].arguments[0]);
     assert.equal(ready.recoveryState.gatewayStarted, true);
     assert.equal(ready.recoveryState.interactiveReady, true);
+  });
+
+  test('[os-boundary] an identical healthy OCI adoption repairs its missing binding without replacing the Hub', (t) => {
+    const dir = makeTmp('restore-adoption-retry-');
+    const driverHarness = String.raw`
+import contextlib, io, json, os, shutil, subprocess, sys, types, urllib.request
+
+fixture = json.load(sys.stdin)
+root = fixture["dir"]
+source = os.path.join(root, "restored")
+os.mkdir(source)
+for name, data in [("gateway-state.json", {}), ("recovery-state.json", {"recoveryEpochId": "epoch-a"})]:
+    with open(os.path.join(source, name), "w", encoding="utf-8") as f:
+        json.dump(data, f)
+os.environ["HOME"] = os.environ["USERPROFILE"] = root
+os.getuid = lambda: 1000
+os.getgid = lambda: 1000
+shutil.which = lambda name: name
+commands = []
+existing = None
+
+class Health:
+    status = 200
+    def __enter__(self): return self
+    def __exit__(self, *_): pass
+    def read(self): return json.dumps({"ok": True, "protocol": "aperture-gw/1", "recovery": {"interactiveReady": True, "recoveryEpochId": "epoch-a"}}).encode()
+
+def oci(args, **kwargs):
+    global existing
+    verb = args[1]
+    commands.append(verb)
+    status, out, err = 0, "", ""
+    if verb == "inspect":
+        if existing: out = json.dumps([existing])
+        else: status, err = 1, "not found"
+    elif verb == "image": out = "image-a"
+    elif verb == "create":
+        labels = dict(arg.split("=", 1) for i, arg in enumerate(args) if args[i-1] == "--label")
+        existing = {"Id": "hub-a", "Config": {"Labels": labels}, "State": {"Running": True},
+                    "Mounts": [{"Source": source, "Destination": "/var/lib/aperture-gateway"}]}
+        out = "hub-a"
+    return types.SimpleNamespace(returncode=status, stdout=out, stderr=err)
+
+subprocess.run = oci
+urllib.request.urlopen = lambda *a, **kw: Health()
+payload = {"action": "deploy", "namespace": "default", "roleId": "gateway", "containerName": "aperture-gateway",
+           "port": 8797, "configHash": "desired-a", "files": {"Containerfile": ""}, "stateMount": True,
+           "restoredStateDir": source, "recoveryEpochId": "epoch-a", "hubConfigJson": "{}"}
+script = compile(fixture["script"], "<reconciler>", "exec")
+def deploy(overrides):
+    sys.stdin = io.StringIO(json.dumps({**payload, **overrides}))
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        try: exec(script, {})
+        except SystemExit as e: assert e.code == 0
+    return json.loads(out.getvalue())
+
+assert deploy({})["event"] == "deployed"
+binding = os.path.join(root, ".aperture", "gantry", "namespaces", "default", "roles", "gateway", "restored-state.json")
+os.unlink(binding)
+commands.clear()
+assert deploy({})["event"] == "unchanged"
+assert commands == ["inspect"], commands
+with open(binding, encoding="utf-8") as f: assert json.load(f)["stateDir"] == source
+commands.clear()
+assert deploy({"replace": True})["event"] == "redeployed"
+assert "build" in commands and "stop" in commands, commands
+`;
+    const python = spawnSync('uv', ['run', '--no-project', '--no-python-downloads', '--managed-python', 'python', '-c', driverHarness], {
+      input: JSON.stringify({ dir, script: REMOTE_GATEWAY_RECONCILER_PY }),
+      encoding: 'utf8',
+      env: { ...process.env, UV_CACHE_DIR: join(dir, 'uv-cache'), TMP: dir, TEMP: dir },
+      timeout: 15_000,
+    });
+    if (python.error?.code === 'ENOENT' || /No (compatible |installed |managed )?Python (installation|interpreter)/iu.test(python.stderr || '')) {
+      t.skip('Requires uv with an installed managed Python runtime');
+      return;
+    }
+    assert.equal(python.status, 0, python.error?.message || python.stderr);
+  });
+
+  test('[os-boundary] resume durably orders the marker and state writes across both directories', async (t) => {
+    const dir = makeTmp('resume-directory-sync-');
+    const targetDir = join(dir, 'recovery');
+    const tier1Dir = join(dir, 'tier1');
+    mkdirSync(tier1Dir);
+    const backupKey = randomBytes(32);
+    const { envelope } = await createWholeSystemBackup({
+      backupKey, tier1: { snapshot: { schemaVersion: 1, tasks: {
+        queued: { taskId: 'queued', kind: 'task', status: 'queued' },
+      } } },
+    });
+    const { paths } = await restoreWholeSystemBackup({ backupKey, archiveBuffer: envelope, targetDir });
+    const tier1Path = join(tier1Dir, 'gateway-state.json');
+    writeFileSync(tier1Path, readFileSync(paths.tier1Path));
+    const readJson = path => JSON.parse(readFileSync(path, 'utf8'));
+    writeFileSync(paths.recoveryStatePath, JSON.stringify({ ...readJson(paths.recoveryStatePath), tier1Path }));
+    await reconcileRestoredGateway({
+      recoveryStatePath: paths.recoveryStatePath,
+      verifyPriorGatewayFenced: async () => ({ stoppedOrFenced: true, grantsRevoked: true }),
+    });
+
+    const fs = createRequire(import.meta.url)('node:fs');
+    const original = { open: fs.openSync, fsync: fs.fsyncSync, close: fs.closeSync };
+    const marker = join(targetDir, '.resume-transition.json');
+    const dirs = new Map([[targetDir, -1], [tier1Dir, -2]]);
+    const syncs = [];
+    const mocks = [
+      t.mock.method(fs, 'openSync', (path, ...args) => dirs.get(path) ?? original.open(path, ...args)),
+      t.mock.method(fs, 'closeSync', fd => { if (fd >= 0) original.close(fd); }),
+      t.mock.method(fs, 'fsyncSync', fd => {
+        if (fd >= 0) return original.fsync(fd);
+        syncs.push([fd, existsSync(marker), readJson(paths.recoveryStatePath).mode, readJson(tier1Path).tasks.queued.status]);
+      }),
+    ];
+    syncBuiltinESMExports();
+    try {
+      assert.equal((await resumeRestoredAutonomy({ recoveryStatePath: paths.recoveryStatePath })).resumed, true);
+      assert.deepEqual(syncs, [
+        [-1, true, 'safe-start-recovery', 'paused-for-recovery'],
+        [-2, true, 'active', 'queued'],
+        [-1, true, 'active', 'queued'],
+        [-1, false, 'active', 'queued'],
+      ]);
+    } finally {
+      for (const mock of mocks) mock.mock.restore();
+      syncBuiltinESMExports();
+    }
   });
 });
