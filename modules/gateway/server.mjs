@@ -14,6 +14,7 @@ import {
   GATEWAY_STATE_PROTOCOL, GATEWAY_STATE_SERVICE, canActorWriteState, createGatewayStateStreamSession, isAdminActor,
 } from './state-service.mjs';
 import { createGatewayStateStore } from './state-store.mjs';
+import { openComputePoolStore } from './compute-pools.mjs';
 import { createArtifactApiHandler, openArtifactStore } from './artifact-store.mjs';
 import { createBrowserAuthHandler } from './browser-auth.mjs';
 import { createWs101SubprotocolInjector, renderObservatoryHtml } from './web-ui.mjs';
@@ -38,6 +39,9 @@ export function createGatewayHub({
   stateBackupDir = null,
   artifactStore = null,
   artifactStoreDir = null,
+  computePoolStore = null,
+  computePoolStorePath = null,
+  getComputeDriver = null,
   statePolicy = {},
   providerPolicy = {},
   hubMachineId = 'gateway-hub',
@@ -64,6 +68,8 @@ export function createGatewayHub({
 
   const ownsArtifactStore = !artifactStore && Boolean(artifactStoreDir);
   const activeArtifactStore = artifactStore || (artifactStoreDir ? openArtifactStore(artifactStoreDir) : null);
+  const ownsComputePoolStore = !computePoolStore && Boolean(computePoolStorePath);
+  const activeComputePoolStore = computePoolStore || (computePoolStorePath ? openComputePoolStore(computePoolStorePath) : null);
   const resolveArtifactScope = (actor) => {
     const raw = typeof actor.scopeKey === 'string' && actor.scopeKey.length > 0
       ? `scope:${actor.scopeKey}`
@@ -302,6 +308,8 @@ export function createGatewayHub({
     listLiveProviders: filter => listProviders(filter),
     openHubStream,
     statePolicy,
+    getComputePoolStore: () => activeComputePoolStore,
+    getComputeDriver,
   }) : null;
 
   function reportStateError(err, ctx) {
@@ -1386,6 +1394,7 @@ export function createGatewayHub({
     server,
     stateStore: activeStateStore,
     artifactStore: activeArtifactStore,
+    computePoolStore: activeComputePoolStore,
     reconcileLivePresence,
     listProviders,
     attachStdio(readable, writable) {
@@ -1450,6 +1459,9 @@ export function createGatewayHub({
           // Close owned artifact store ONLY after active HTTP requests finish draining.
           if (ownsArtifactStore && activeArtifactStore) {
             try { activeArtifactStore.close(); } catch (err) { if (!storeErr) storeErr = err; }
+          }
+          if (ownsComputePoolStore && activeComputePoolStore) {
+            try { activeComputePoolStore.close(); } catch (err) { if (!storeErr) storeErr = err; }
           }
           if (storeErr) reject(storeErr);
           else resolve();

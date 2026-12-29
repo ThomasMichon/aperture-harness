@@ -524,6 +524,116 @@ export const CONTROL_OPERATIONS = Object.freeze([
       },
     },
   },
+  // --- Phase 8.3: Tiered Compute Provisioning & Managed Container/Codespace Reuse Pools ---
+  {
+    op: 'compute.profiles.upsert',
+    mcpName: 'aperture_compute_profiles_upsert',
+    mutating: true,
+    description: 'Register or update a Tier A/B/C compute profile with trust/data/credential scope and quota/budget limits.',
+    inputSchema: {
+      type: 'object',
+      required: ['profileId', 'tier'],
+      properties: {
+        profileId: { type: 'string' },
+        tier: { type: 'string', enum: ['A', 'B', 'C'] },
+        engine: { type: 'string' },
+        trustScope: { type: 'string' },
+        dataScope: { type: 'string' },
+        credentialScope: { type: 'string' },
+        quota: { type: 'object' },
+        permissionGrant: { type: 'boolean' },
+        cleanupPreauthorized: { type: 'boolean' },
+      },
+    },
+  },
+  {
+    op: 'compute.pools.list',
+    mcpName: 'aperture_compute_pools_list',
+    mutating: false,
+    description: 'List managed reusable compute pool instances (containers, Codespaces, cloud VMs) and provisional intents.',
+    inputSchema: {
+      type: 'object',
+      properties: { engine: { type: 'string' }, trustScope: { type: 'string' }, status: { type: 'string' } },
+    },
+  },
+  {
+    op: 'compute.provision',
+    mcpName: 'aperture_compute_provision',
+    mutating: true,
+    description: 'Provision Tier A (autonomous), Tier B (quota/grant-gated), or Tier C (pre-spend intent guided wrapper) compute.',
+    inputSchema: {
+      type: 'object',
+      required: ['profileId'],
+      properties: {
+        profileId: { type: 'string' },
+        idempotencyKey: { type: 'string' },
+        estimatedCostUsd: { type: 'number' },
+        ttlSec: { type: 'integer' },
+        operatorGrant: { type: 'boolean' },
+        trustScope: { type: 'string' },
+        dataScope: { type: 'string' },
+        credentialScope: { type: 'string' },
+      },
+    },
+  },
+  {
+    op: 'compute.lease.exclusive',
+    mcpName: 'aperture_compute_lease_exclusive',
+    mutating: true,
+    description: 'Acquire an Exclusive Commandeer lease on a compatible managed container/Codespace (blocks on sibling sub-venues or unsettled dirty custody).',
+    inputSchema: {
+      type: 'object',
+      required: ['instanceId'],
+      properties: {
+        instanceId: { type: 'string' },
+        threadId: { type: 'string' },
+        trustScope: { type: 'string' },
+        dataScope: { type: 'string' },
+        credentialScope: { type: 'string' },
+      },
+    },
+  },
+  {
+    op: 'compute.lease.subvenue',
+    mcpName: 'aperture_compute_lease_subvenue',
+    mutating: true,
+    description: 'Acquire an isolated Shared Compute / Sub-Venue lease with disjoint scratch/config dirs, assigned port, and per-operation Vault binding.',
+    inputSchema: {
+      type: 'object',
+      required: ['instanceId', 'threadId', 'accountBinding'],
+      properties: {
+        instanceId: { type: 'string' },
+        threadId: { type: 'string' },
+        repoKey: { type: 'string' },
+        accountBinding: { type: 'string' },
+        trustScope: { type: 'string' },
+        dataScope: { type: 'string' },
+        credentialScope: { type: 'string' },
+      },
+    },
+  },
+  {
+    op: 'compute.lease.release',
+    mcpName: 'aperture_compute_lease_release',
+    mutating: true,
+    description: 'Release an exclusive or shared sub-venue compute lease, retaining dirty worktree custody when unclean.',
+    inputSchema: {
+      type: 'object',
+      required: ['leaseId'],
+      properties: { leaseId: { type: 'string' }, dirtyState: { type: 'string', enum: ['clean', 'dirty'] } },
+    },
+  },
+  {
+    op: 'compute.custody.settle',
+    mcpName: 'aperture_compute_custody_settle',
+    mutating: true,
+    description: 'Settle a retained dirty sub-venue worktree custody record once cleaned or relocated.',
+    inputSchema: {
+      type: 'object',
+      required: ['custodyId'],
+      properties: { custodyId: { type: 'string' }, reason: { type: 'string' } },
+    },
+  },
 ]);
 
 const OP_MAP = new Map(CONTROL_OPERATIONS.map(entry => [entry.op, entry]));
@@ -543,6 +653,8 @@ export function createControlPlane({
   openHubStream = null,
   statePolicy = {},
   onEvent = null,
+  getComputePoolStore = null,
+  getComputeDriver = null,
 }) {
   const sseListeners = new Set();
   const inFlightInstantiations = new Map(); // `${principal}\0${idempotencyKey}` -> Promise<result>
@@ -2835,6 +2947,66 @@ export function createControlPlane({
             checks,
           };
           emitChange('connection.validated', { ok: allOk, hops: checks.length });
+          break;
+        }
+        // --- Phase 8.3: Tiered Compute Provisioning & Managed Container/Codespace Reuse Pools ---
+        case 'compute.profiles.upsert': {
+          const pools = typeof getComputePoolStore === 'function' ? getComputePoolStore() : null;
+          if (!pools) throw new StateStoreError('not-found', 'Compute pool store is not configured on this Gateway Hub');
+          if (!admin) throw new StateStoreError('forbidden', 'compute.profiles.upsert requires admin role');
+          result = pools.upsertProfile(params);
+          emitChange('compute.profile.upserted', { profileId: result.profileId, tier: result.tier });
+          break;
+        }
+        case 'compute.pools.list': {
+          const pools = typeof getComputePoolStore === 'function' ? getComputePoolStore() : null;
+          if (!pools) throw new StateStoreError('not-found', 'Compute pool store is not configured on this Gateway Hub');
+          result = {
+            profiles: pools.listProfiles(),
+            instances: pools.listInstances(params),
+            intents: pools.listIntents({}),
+          };
+          break;
+        }
+        case 'compute.provision': {
+          const pools = typeof getComputePoolStore === 'function' ? getComputePoolStore() : null;
+          if (!pools) throw new StateStoreError('not-found', 'Compute pool store is not configured on this Gateway Hub');
+          const driver = typeof getComputeDriver === 'function' ? getComputeDriver(params.profileId) : null;
+          result = await pools.provisionCompute({
+            ...params,
+            actor: actor.principal,
+            operatorGrant: Boolean(params.operatorGrant && admin),
+            driver,
+          });
+          emitChange('compute.provisioned', { profileId: params.profileId, status: result.status });
+          break;
+        }
+        case 'compute.lease.exclusive': {
+          const pools = typeof getComputePoolStore === 'function' ? getComputePoolStore() : null;
+          if (!pools) throw new StateStoreError('not-found', 'Compute pool store is not configured on this Gateway Hub');
+          result = await pools.acquireExclusiveLease({ ...params, ownerId: actor.principal });
+          emitChange('compute.lease.exclusive', { instanceId: params.instanceId, leaseId: result.lease.leaseId });
+          break;
+        }
+        case 'compute.lease.subvenue': {
+          const pools = typeof getComputePoolStore === 'function' ? getComputePoolStore() : null;
+          if (!pools) throw new StateStoreError('not-found', 'Compute pool store is not configured on this Gateway Hub');
+          result = pools.acquireSubVenueLease({ ...params, ownerId: actor.principal });
+          emitChange('compute.lease.subvenue', { instanceId: params.instanceId, leaseId: result.lease.leaseId });
+          break;
+        }
+        case 'compute.lease.release': {
+          const pools = typeof getComputePoolStore === 'function' ? getComputePoolStore() : null;
+          if (!pools) throw new StateStoreError('not-found', 'Compute pool store is not configured on this Gateway Hub');
+          result = await pools.releaseLease(params);
+          emitChange('compute.lease.released', { leaseId: params.leaseId, disposable: result.disposable });
+          break;
+        }
+        case 'compute.custody.settle': {
+          const pools = typeof getComputePoolStore === 'function' ? getComputePoolStore() : null;
+          if (!pools) throw new StateStoreError('not-found', 'Compute pool store is not configured on this Gateway Hub');
+          result = pools.settleSubVenueCustody(params.custodyId, { reason: params.reason });
+          emitChange('compute.custody.settled', { custodyId: params.custodyId });
           break;
         }
         default:
