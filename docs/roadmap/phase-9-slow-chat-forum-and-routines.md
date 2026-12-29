@@ -18,6 +18,10 @@ Part of the [Aperture Harness Roadmap](../../ROADMAP.md).
 - Implement source-side sanitized **Execution Attachments** stored in Tier 2 Object Store (honoring Session Logging content exclusions) and quiet-until-ready status chips.
 - Implement first-class **Steering Cards** (`forum_emit_steering_card`) supporting both worker-blocking cards (bound to `executionRevision` + `artifactRevision`, suspending the worker via `sessions.stop` and queueing resume through the bounded scheduler) and standalone cards (bound to `proposalRevision` for sweeps, Routine graduation, and Knowledge promotion).
 
+Forum mutations accept an optional `idempotencyKey`, scoped to the calling principal and operation. Retry with the same key and request to recover the original mutation. If a steer or downgrade reports pending quiescence, the old worker is still bound; retry the request to confirm suspension. Attachments and verification require the producer's or evaluator's `executionRevision` and `artifactRevision`.
+
+The Hub persists accepted worker resume requests in its Forum store for the scheduler. An answer is not applied until its handoff succeeds. Standalone actions require a registered Gateway handler that reads current proposal and target revisions and commits against those revisions, using the card ID to deduplicate retries. If the Forum schema is incompatible, the Hub keeps its other operations available and reports the Forum error in diagnostics.
+
 ### 9.2 — Deterministic Gateway Scheduler, Global Agenda DAG & Budget Governance
 - Implement Gateway's deterministic Global Agenda DAG scheduler over admitted Thread execution contracts: explicit `dependsOn` edges, parent child-success predicates, Venue exclusivity locks, WIP backpressure caps, eligibility-checked **Preempt**, and soft affinity + trusted-provenance `excludeAuthor` separation of duties.
 - Implement pre-dispatch spend reservations across `(threadLineage, routine, fleet)` (covering routing, retries, and child threads), separate non-LLM caps, provider outage circuit breakers, and quota-pressure load shedding.

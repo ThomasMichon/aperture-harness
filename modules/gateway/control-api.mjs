@@ -4,6 +4,7 @@ import { openPipeStream } from './ssh-bridge.mjs';
 import { assertValidVenuePrefix } from './state-ahp.mjs';
 import { isAdminActor } from './state-service.mjs';
 import { StateStoreError, createNdjsonLineParser } from './state-store.mjs';
+import { ForumStoreError } from './forum-store.mjs';
 
 export const GATEWAY_CONTROL_SERVICE = 'gateway-control';
 export const GATEWAY_CONTROL_PROTOCOL = 'gateway-control/1';
@@ -523,6 +524,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
         parentThreadId: { type: 'string' },
         initialBody: { type: 'string' },
         metadata: { type: 'object' },
+        idempotencyKey: { type: 'string', maxLength: 256 },
       },
     },
   },
@@ -569,6 +571,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
         payload: { type: 'object' },
         expectedExecutionRevision: { type: 'integer' },
         expectedArtifactRevision: { type: 'integer' },
+        idempotencyKey: { type: 'string', maxLength: 256 },
       },
     },
   },
@@ -584,6 +587,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
         threadId: { type: 'string' },
         mode: { type: 'string', enum: ['Discuss', 'Plan', 'Autopilot'] },
         reason: { type: 'string' },
+        idempotencyKey: { type: 'string', maxLength: 256 },
       },
     },
   },
@@ -603,6 +607,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
         childSuccessPredicate: { type: 'string' },
         budgetUsd: { type: 'number' },
         activeSessionId: { type: 'string' },
+        idempotencyKey: { type: 'string', maxLength: 256 },
       },
     },
   },
@@ -613,12 +618,15 @@ export const CONTROL_OPERATIONS = Object.freeze([
     description: 'Attach a source-side sanitized Execution Attachment (stored in Tier 2 CAS Object Store with Session Logging exclusions).',
     inputSchema: {
       type: 'object',
-      required: ['threadId', 'payload'],
+      required: ['threadId', 'payload', 'executionRevision', 'artifactRevision'],
       properties: {
         threadId: { type: 'string' },
         payload: { type: 'object' },
+        executionRevision: { type: 'integer' },
+        artifactRevision: { type: 'integer' },
         bumpArtifactRevision: { type: 'boolean' },
         statusChip: { type: 'string' },
+        idempotencyKey: { type: 'string', maxLength: 256 },
       },
     },
   },
@@ -642,6 +650,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
         proposalRevision: { type: 'integer' },
         targetRevisions: { type: 'object' },
         proposalAction: { type: 'string' },
+        idempotencyKey: { type: 'string', maxLength: 256 },
       },
     },
   },
@@ -669,8 +678,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
       properties: {
         cardId: { type: 'string' },
         answers: { type: 'object' },
-        currentProposalRevision: { type: 'integer' },
-        currentTargetRevisions: { type: 'object' },
+        idempotencyKey: { type: 'string', maxLength: 256 },
       },
     },
   },
@@ -754,9 +762,11 @@ export function createControlPlane({
   statePolicy = {},
   onEvent = null,
   getForumStore = null,
+  forumStoreError = null,
   getArtifactStore = null,
   onQueueSteeringResume = null,
   onStopActiveWriters = null,
+  steeringDecisionHandlers = new Map(),
 }) {
   const sseListeners = new Set();
   const inFlightInstantiations = new Map(); // `${principal}\0${idempotencyKey}` -> Promise<result>
@@ -1044,6 +1054,19 @@ export function createControlPlane({
       ? hostRec.metadata.controlService.trim()
       : hostRec.service;
     return { sess, hostRec, hostControlService };
+  }
+
+  function requireForumStore() {
+    const forum = getForumStore?.();
+    if (!forum) throw new StateStoreError(forumStoreError?.code || 'not-found',
+      forumStoreError?.message || 'Forum store is not configured on this Gateway Hub');
+    return forum;
+  }
+
+  async function stopForumWorker({ sessionId, reason }, actor) {
+    const response = await dispatch({ op: 'sessions.stop', params: { sessionId, reason, confirmHostSuspension: true } }, actor);
+    const stopped = response.ok === true && response.result?.hostSuspended === true;
+    return { stopped, detail: stopped ? null : (response.message || 'Worker suspension not confirmed by its Host') };
   }
 
   async function dispatch(request, actor) {
@@ -1595,9 +1618,10 @@ export function createControlPlane({
             if (sess.status === 'closed') {
               throw new StateStoreError('conflict', `Session "${sid}" is already closed and cannot be suspended`);
             }
-            if (sess.status === 'suspended') {
+            if (sess.status === 'suspended' && (!params.confirmHostSuspension || sess.metadata?.suspendedHostConfirmed === true)) {
               return {
                 session: sess,
+                hostSuspended: sess.metadata?.suspendedHostConfirmed === true,
                 detachedVenueIds: [],
                 preservedClaims: store.listClaims({ sessionId: sid }).filter(c => c.status === 'active' || c.status === 'requires-settlement'),
                 resumable: true,
@@ -1692,7 +1716,7 @@ export function createControlPlane({
                     `AHP Host "${hostRec.hostId}" did not confirm suspension of session "${sid}": ${suspAck.message || 'no reply'}`,
                   );
                 }
-                hostSuspended = true;
+                hostSuspended = suspAck.suspended === true && suspAck.sessionId === sid;
               }
             }
 
@@ -1705,6 +1729,7 @@ export function createControlPlane({
               metadata: {
                 ...(latestBeforeWrite.metadata || {}),
                 suspendedAt: new Date().toISOString(),
+                suspendedHostConfirmed: hostSuspended,
                 suspendReason: typeof params.reason === 'string' && params.reason.trim() ? params.reason.trim().slice(0, 256) : 'operator-stop',
                 suspendedVenues: savedVenues,
                 suspendedVenueIds: savedVenueIds,
@@ -1772,6 +1797,7 @@ export function createControlPlane({
               metadata: {
                 ...(latestBeforeWrite.metadata || {}),
                 resumedAt: new Date().toISOString(),
+                suspendedHostConfirmed: false,
                 sessionUri: typeof resumeAck.sessionUri === 'string' ? resumeAck.sessionUri : (latestBeforeWrite.metadata?.sessionUri || `ahp-session:/${sid}`),
               },
             });
@@ -3188,18 +3214,17 @@ export function createControlPlane({
           if (store.readOnly || store.standby) {
             throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing forum mutation');
           }
-          const forum = typeof getForumStore === 'function' ? getForumStore() : null;
-          if (!forum) throw new StateStoreError('not-found', 'Forum store is not configured on this Gateway Hub');
+          const forum = requireForumStore();
           result = forum.createThread({
             ...params,
             owner: admin && params.owner ? params.owner : actor.principal,
+            actor: actor.principal,
           });
           emitChange('forum.thread.created', { threadId: result.threadId, mode: result.mode });
           break;
         }
         case 'forum.threads.get': {
-          const forum = typeof getForumStore === 'function' ? getForumStore() : null;
-          if (!forum) throw new StateStoreError('not-found', 'Forum store is not configured on this Gateway Hub');
+          const forum = requireForumStore();
           const thr = forum.getThread(params.threadId);
           if (!thr) throw new StateStoreError('not-found', `Forum thread not found: ${params.threadId}`);
           result = {
@@ -3211,8 +3236,7 @@ export function createControlPlane({
           break;
         }
         case 'forum.threads.list': {
-          const forum = typeof getForumStore === 'function' ? getForumStore() : null;
-          if (!forum) throw new StateStoreError('not-found', 'Forum store is not configured on this Gateway Hub');
+          const forum = requireForumStore();
           result = forum.listThreads(params);
           break;
         }
@@ -3220,15 +3244,15 @@ export function createControlPlane({
           if (store.readOnly || store.standby) {
             throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing forum mutation');
           }
-          const forum = typeof getForumStore === 'function' ? getForumStore() : null;
-          if (!forum) throw new StateStoreError('not-found', 'Forum store is not configured on this Gateway Hub');
+          const forum = requireForumStore();
           const target = forum.getThread(params.threadId);
           if (!target) throw new StateStoreError('not-found', `Forum thread not found: ${params.threadId}`);
           assertOwnedOrAdmin(target, actor, admin, `forum thread "${params.threadId}"`);
-          result = forum.postInput({
+          result = await forum.postInput({
             ...params,
             actor: actor.principal,
             isOperator: admin,
+            stopActiveWritersFn: info => onStopActiveWriters ? onStopActiveWriters(info) : stopForumWorker(info, actor),
           });
           emitChange('forum.input.posted', { threadId: result.thread.threadId, inputId: result.input.inputId });
           break;
@@ -3237,24 +3261,14 @@ export function createControlPlane({
           if (store.readOnly || store.standby) {
             throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing forum mutation');
           }
-          const forum = typeof getForumStore === 'function' ? getForumStore() : null;
-          if (!forum) throw new StateStoreError('not-found', 'Forum store is not configured on this Gateway Hub');
+          const forum = requireForumStore();
           const target = forum.getThread(params.threadId);
           if (!target) throw new StateStoreError('not-found', `Forum thread not found: ${params.threadId}`);
           assertOwnedOrAdmin(target, actor, admin, `forum thread "${params.threadId}"`);
           result = await forum.setThreadMode({
             ...params,
             actor: actor.principal,
-            stopActiveWritersFn: async (stopInfo) => {
-              if (typeof onStopActiveWriters === 'function') {
-                return await onStopActiveWriters(stopInfo);
-              }
-              if (stopInfo.sessionId && store.getSession(stopInfo.sessionId)) {
-                const stopRes = await dispatch({ op: 'sessions.stop', params: { sessionId: stopInfo.sessionId, reason: stopInfo.reason } }, actor);
-                return { stopped: stopRes.ok === true, detail: stopRes.ok ? null : (stopRes.message || stopRes.code) };
-              }
-              return { stopped: true };
-            },
+            stopActiveWritersFn: info => onStopActiveWriters ? onStopActiveWriters(info) : stopForumWorker(info, actor),
           });
           emitChange('forum.thread.mode_changed', { threadId: result.thread.threadId, mode: result.thread.mode, downgraded: result.downgraded });
           break;
@@ -3263,8 +3277,7 @@ export function createControlPlane({
           if (store.readOnly || store.standby) {
             throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing forum mutation');
           }
-          const forum = typeof getForumStore === 'function' ? getForumStore() : null;
-          if (!forum) throw new StateStoreError('not-found', 'Forum store is not configured on this Gateway Hub');
+          const forum = requireForumStore();
           const target = forum.getThread(params.threadId);
           if (!target) throw new StateStoreError('not-found', `Forum thread not found: ${params.threadId}`);
           assertOwnedOrAdmin(target, actor, admin, `forum thread "${params.threadId}"`);
@@ -3282,13 +3295,12 @@ export function createControlPlane({
           if (store.readOnly || store.standby) {
             throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing forum mutation');
           }
-          const forum = typeof getForumStore === 'function' ? getForumStore() : null;
-          if (!forum) throw new StateStoreError('not-found', 'Forum store is not configured on this Gateway Hub');
+          const forum = requireForumStore();
           const target = forum.getThread(params.threadId);
           if (!target) throw new StateStoreError('not-found', `Forum thread not found: ${params.threadId}`);
           assertOwnedOrAdmin(target, actor, admin, `forum thread "${params.threadId}"`);
           const artStore = typeof getArtifactStore === 'function' ? getArtifactStore() : null;
-          result = forum.attachSanitizedExecutionArtifact({ ...params, artifactStore: artStore });
+          result = forum.attachSanitizedExecutionArtifact({ ...params, artifactStore: artStore, actor: actor.principal });
           emitChange('forum.attachment.added', { threadId: result.thread.threadId, attachmentId: result.attachment.attachmentId });
           break;
         }
@@ -3296,36 +3308,28 @@ export function createControlPlane({
           if (store.readOnly || store.standby) {
             throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing Steering Card emission');
           }
-          const forum = typeof getForumStore === 'function' ? getForumStore() : null;
-          if (!forum) throw new StateStoreError('not-found', 'Forum store is not configured on this Gateway Hub');
+          const forum = requireForumStore();
           const target = forum.getThread(params.threadId);
           if (!target) throw new StateStoreError('not-found', `Forum thread not found: ${params.threadId}`);
           assertOwnedOrAdmin(target, actor, admin, `forum thread "${params.threadId}"`);
           const effSessId = params.sessionId || target.activeSessionId || null;
           if (effSessId && (params.kind || 'worker-blocking') === 'worker-blocking') {
             const sess = store.getSession(effSessId);
-            if (sess) {
-              assertMachineAuthorized(sess.machineId, actor, admin);
-              assertOwnedOrAdmin(sess, actor, admin, `session "${effSessId}"`);
-            }
+            if (!sess) throw new StateStoreError('not-found', `Session not found: ${effSessId}`);
+            assertMachineAuthorized(sess.machineId, actor, admin);
+            assertOwnedOrAdmin(sess, actor, admin, `session "${effSessId}"`);
           }
           result = await forum.emitSteeringCard({
             ...params,
-            suspendWorkerFn: async ({ sessionId, reason }) => {
-              if (sessionId && store.getSession(sessionId)) {
-                const stopRes = await dispatch({ op: 'sessions.stop', params: { sessionId, reason } }, actor);
-                if (!stopRes.ok) {
-                  throw new StateStoreError(stopRes.code || 'suspend-failed', stopRes.message || 'Failed to suspend worker for Steering Card');
-                }
-              }
-            },
+            actor: actor.principal,
+            suspendWorkerFn: info => stopForumWorker(info, actor),
+            isActiveWorkerFn: sessionId => ['active', 'idle'].includes(store.getSession(sessionId)?.status),
           });
           emitChange('forum.steering_card.emitted', { cardId: result.card.cardId, threadId: result.card.threadId, kind: result.card.kind });
           break;
         }
         case 'forum.steeringCards.list': {
-          const forum = typeof getForumStore === 'function' ? getForumStore() : null;
-          if (!forum) throw new StateStoreError('not-found', 'Forum store is not configured on this Gateway Hub');
+          const forum = requireForumStore();
           result = forum.listSteeringCards(params);
           break;
         }
@@ -3333,8 +3337,7 @@ export function createControlPlane({
           if (store.readOnly || store.standby) {
             throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing Steering Card answer');
           }
-          const forum = typeof getForumStore === 'function' ? getForumStore() : null;
-          if (!forum) throw new StateStoreError('not-found', 'Forum store is not configured on this Gateway Hub');
+          const forum = requireForumStore();
           const card = forum.getSteeringCard(params.cardId);
           if (!card) throw new StateStoreError('not-found', `Steering Card not found: ${params.cardId}`);
           const target = forum.getThread(card.threadId);
@@ -3342,10 +3345,17 @@ export function createControlPlane({
           if (!admin) {
             throw new StateStoreError('forbidden', 'Only an authorized operator/admin principal can answer a Steering Card');
           }
+          const decision = card.kind === 'standalone' ? steeringDecisionHandlers.get(card.proposalAction) : null;
           result = await forum.answerSteeringCard({
-            ...params,
+            cardId: card.cardId,
+            answers: params.answers,
+            idempotencyKey: params.idempotencyKey,
             actor: actor.principal,
-            queueResumeFn: typeof onQueueSteeringResume === 'function' ? onQueueSteeringResume : null,
+            queueResumeFn: onQueueSteeringResume,
+            resolveDecisionRevisionsFn: typeof decision?.resolveRevisions === 'function'
+              ? () => decision.resolveRevisions({ card, stateStore: store, forum }) : null,
+            commitDecisionFn: typeof decision?.commit === 'function'
+              ? handoff => decision.commit({ ...handoff, stateStore: store, forum, actor }) : null,
           });
           emitChange('forum.steering_card.answered', { cardId: result.card.cardId, applied: result.applied });
           break;
@@ -3663,7 +3673,7 @@ export function createControlPlane({
 
       return { ok: true, id: request.id ?? null, op, result };
     } catch (err) {
-      const code = err instanceof StateStoreError ? err.code : 'internal-error';
+      const code = err instanceof StateStoreError || err instanceof ForumStoreError ? err.code : 'internal-error';
       return {
         ok: false,
         id: request?.id ?? null,

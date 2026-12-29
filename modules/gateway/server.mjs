@@ -41,6 +41,7 @@ export function createGatewayHub({
   artifactStoreDir = null,
   forumStore = null,
   forumStorePath = null,
+  steeringDecisionHandlers,
   statePolicy = {},
   providerPolicy = {},
   hubMachineId = 'gateway-hub',
@@ -67,9 +68,21 @@ export function createGatewayHub({
 
   const ownsArtifactStore = !artifactStore && Boolean(artifactStoreDir);
   const activeArtifactStore = artifactStore || (artifactStoreDir ? openArtifactStore(artifactStoreDir) : null);
-  const resolvedForumPath = forumStorePath || (statePath ? `${statePath}.forum.sqlite` : null);
+  const persistentStatePath = activeStateStore?.statePath || statePath;
+  const resolvedForumPath = forumStorePath || (persistentStatePath ? `${persistentStatePath}.forum.sqlite` : null);
   const ownsForumStore = !forumStore && Boolean(resolvedForumPath);
-  const activeForumStore = forumStore || (resolvedForumPath ? openForumStore(resolvedForumPath) : null);
+  let activeForumStore = forumStore;
+  let forumStoreError = null;
+  if (ownsForumStore) {
+    try {
+      activeForumStore = openForumStore(resolvedForumPath);
+    } catch (err) {
+      forumStoreError = err.code === 'unsupported-schema'
+        ? { code: err.code, message: err.message }
+        : { code: 'forum-unavailable', message: 'Forum store could not be opened; check Gateway diagnostics' };
+      reportStateError(err, { op: 'forum.open' });
+    }
+  }
   const resolveArtifactScope = (actor) => {
     const raw = typeof actor.scopeKey === 'string' && actor.scopeKey.length > 0
       ? `scope:${actor.scopeKey}`
@@ -320,7 +333,10 @@ export function createGatewayHub({
     openHubStream,
     statePolicy,
     getForumStore: () => activeForumStore,
+    forumStoreError,
     getArtifactStore: () => activeArtifactStore,
+    onQueueSteeringResume: activeForumStore?.queueSteeringResume,
+    steeringDecisionHandlers,
   }) : null;
 
   function reportStateError(err, ctx) {
@@ -1063,6 +1079,7 @@ export function createGatewayHub({
           connections: connections.size,
           providers: registrations.size + (builtinStateProvider ? 1 : 0) + (builtinControlProvider ? 1 : 0),
           state: activeStateStore && !activeStateStore.closed ? activeStateStore.summary() : null,
+          ...(forumStoreError ? { forum: { ok: false, ...forumStoreError } } : {}),
         }));
         return;
       }
@@ -1406,6 +1423,7 @@ export function createGatewayHub({
     stateStore: activeStateStore,
     artifactStore: activeArtifactStore,
     forumStore: activeForumStore,
+    forumStoreError,
     reconcileLivePresence,
     listProviders,
     attachStdio(readable, writable) {

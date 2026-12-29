@@ -2,29 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
-
-// Self-contained source-side excerpt scrubber aligned with Session Logging redaction rules
-// (kept local inside modules/gateway/ so OCI Gateway/Bridge container images preserve full ESM import closure).
-const EXCERPT_REDACT_PATTERNS = [
-  /\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/giu,
-  /\b(?:ghp|gho|ghu|ghs|ghr|github_pat|sk|pk|xox[baprs])_[A-Za-z0-9_-]{8,}\b/gu,
-  /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/gu,
-  /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/gu,
-  /(?:[A-Za-z]:\\(?:Users|home)\\[^\s"'`<>|]+|\/(?:Users|home)\/[^\s"'`<>|]+)/giu,
-];
-
-function scrubAttachmentExcerpt(rawText) {
-  let text = String(rawText || '');
-  let redacted = false;
-  for (const re of EXCERPT_REDACT_PATTERNS) {
-    const next = text.replace(re, '[REDACTED]');
-    if (next !== text) {
-      redacted = true;
-      text = next;
-    }
-  }
-  return { text, redacted };
-}
+import { isSafeMetadataIdentifier, scrubSessionExcerpt } from '../excerpt-scrubber.mjs';
 
 let cachedDatabaseSync = null;
 function loadDatabaseSync() {
@@ -64,12 +42,14 @@ const FORBIDDEN_ATTACHMENT_KEYS = new Set([
   'token', 'tokens', 'authorization', 'rawTranscript', 'transcript', 'privatePaths',
 ]);
 
-function makeError(code, message, detail = null) {
-  const err = new Error(message);
-  err.code = code;
-  if (detail) err.detail = detail;
-  return err;
+export class ForumStoreError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.code = code;
+  }
 }
+
+const makeError = (code, message) => new ForumStoreError(code, message);
 
 function isPlainObject(v) {
   return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
@@ -87,6 +67,25 @@ function assertBoundedText(val, label, maxLen = 8000, { allowEmpty = false } = {
   const trimmed = val.trim();
   if (!allowEmpty && !trimmed) throw makeError('invalid-input', `${label} must be non-empty`);
   return trimmed.slice(0, maxLen);
+}
+
+function assertCurrentRevisions(thread, executionRevision, artifactRevision) {
+  if (!Number.isSafeInteger(executionRevision) || !Number.isSafeInteger(artifactRevision)) {
+    throw makeError('invalid-input', 'executionRevision and artifactRevision are required integers');
+  }
+  if (executionRevision !== thread.executionRevision || artifactRevision !== thread.artifactRevision) {
+    throw makeError('stale-revision', `Thread "${thread.threadId}" is at (${thread.executionRevision}, ${thread.artifactRevision}), not (${executionRevision}, ${artifactRevision})`);
+  }
+}
+
+function confirmedStop(result) {
+  return result === true || (result?.hostSuspended !== false && (result?.stopped === true || result?.hostSuspended === true));
+}
+
+function fingerprint(value) {
+  return createHash('sha256').update(JSON.stringify(value, (_key, item) => isPlainObject(item)
+    ? Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]]))
+    : item)).digest('hex');
 }
 
 function tightenPrivateFile(filePath) {
@@ -114,12 +113,10 @@ export function sanitizeExecutionAttachment(raw = {}) {
 
   const scrubText = (s, maxLen = 4000) => {
     if (typeof s !== 'string') return '';
-    const trimmed = s.trim().slice(0, maxLen);
-    if (!trimmed) return '';
-    const res = scrubAttachmentExcerpt(trimmed);
-    const text = typeof res === 'string' ? res : String(res?.text ?? trimmed);
-    if (text !== trimmed || res?.redacted === true) redacted = true;
-    return text;
+    const res = scrubSessionExcerpt(s, 65_536);
+    const text = (res.text || '').replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/gu, '[REDACTED]');
+    redacted ||= res.redacted || text !== (res.text || '') || text.length > maxLen;
+    return text.trim().slice(0, maxLen);
   };
 
   const summary = scrubText(raw.summary || '', 2000);
@@ -133,10 +130,12 @@ export function sanitizeExecutionAttachment(raw = {}) {
     ? raw.decisions.slice(0, 50).map(d => scrubText(String(d || ''), 1000)).filter(Boolean)
     : [];
 
+  const model = isSafeMetadataIdentifier(raw.model) && /^(?:[\w.-]+\/)?[\w.-]+(?::[\w.-]+)?$/u.test(raw.model) ? raw.model : null;
+  if (raw.model != null && model === null) redacted = true;
   const sanitized = {
     schemaVersion: FORUM_STORE_SCHEMA_VERSION,
     summary,
-    model: typeof raw.model === 'string' ? raw.model.trim().slice(0, 128) : null,
+    model,
     turnCount: Number.isInteger(raw.turnCount) && raw.turnCount >= 0 ? raw.turnCount : 0,
     toolCallCount: Number.isInteger(raw.toolCallCount) && raw.toolCallCount >= 0 ? raw.toolCallCount : 0,
     durationMs: Number.isFinite(Number(raw.durationMs)) && Number(raw.durationMs) >= 0 ? Number(raw.durationMs) : 0,
@@ -246,11 +245,18 @@ export function openForumStore(dbPath, {
     dbPath = absPath;
   }
   const db = new DatabaseSync(dbPath);
-  if (!isMemory) {
-    db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 5000;');
-    tightenPrivateFile(dbPath);
-  }
-  db.exec(`
+  try {
+    const hasMeta = db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'forum_meta'").get();
+    const version = hasMeta && db.prepare("SELECT value FROM forum_meta WHERE key = 'schemaVersion'").get();
+    if (version && version.value !== String(FORUM_STORE_SCHEMA_VERSION)) {
+      const label = /^\d{1,16}$/u.test(version.value) ? version.value : '(invalid)';
+      throw makeError('unsupported-schema', `Unsupported forum schemaVersion ${label}`);
+    }
+    if (!isMemory) {
+      db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 5000;');
+      tightenPrivateFile(dbPath);
+    }
+    db.exec(`
     CREATE TABLE IF NOT EXISTS forum_meta (
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL
@@ -309,14 +315,24 @@ export function openForumStore(dbPath, {
       updated_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_forum_cards_thread ON forum_steering_cards(thread_id, status);
-  `);
-
-  const curVer = db.prepare('SELECT value FROM forum_meta WHERE key = ?').get('schemaVersion');
-  if (!curVer) {
-    db.prepare('INSERT INTO forum_meta (key, value) VALUES (?, ?)').run('schemaVersion', String(FORUM_STORE_SCHEMA_VERSION));
-  } else if (Number(curVer.value) > FORUM_STORE_SCHEMA_VERSION) {
+    CREATE TABLE IF NOT EXISTS forum_idempotency (
+      operation TEXT NOT NULL,
+      actor TEXT NOT NULL,
+      request_key TEXT NOT NULL,
+      fingerprint TEXT NOT NULL,
+      result_json TEXT NOT NULL,
+      PRIMARY KEY (operation, actor, request_key)
+    );
+    CREATE TABLE IF NOT EXISTS forum_steering_resumes (
+      card_id TEXT PRIMARY KEY,
+      thread_id TEXT NOT NULL UNIQUE,
+      doc_json TEXT NOT NULL
+    );
+    `);
+    db.prepare('INSERT OR IGNORE INTO forum_meta (key, value) VALUES (?, ?)').run('schemaVersion', String(FORUM_STORE_SCHEMA_VERSION));
+  } catch (err) {
     db.close();
-    throw makeError('unsupported-schema', `Unsupported forum schemaVersion ${curVer.value}`);
+    throw err;
   }
 
   const currentIso = () => new Date(nowMs()).toISOString();
@@ -325,6 +341,38 @@ export function openForumStore(dbPath, {
       try { onEvent({ type, timestamp: currentIso(), ...detail }); } catch {}
     }
   };
+
+  function transaction(fn) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = fn();
+      db.exec('COMMIT');
+      return result;
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  function mutate(operation, actor, key, request, fn) {
+    if (key === undefined) return { result: transaction(fn), replayed: false };
+    if (typeof key !== 'string' || !key.trim() || key.length > 256) {
+      throw makeError('invalid-input', 'idempotencyKey must be a non-empty string of at most 256 characters');
+    }
+    key = key.trim();
+    const hash = fingerprint(request);
+    return transaction(() => {
+      const prior = db.prepare('SELECT fingerprint, result_json FROM forum_idempotency WHERE operation = ? AND actor = ? AND request_key = ?')
+        .get(operation, actor, key);
+      if (prior) {
+        if (prior.fingerprint !== hash) throw makeError('conflict', 'idempotencyKey was already used with a different request');
+        return { result: JSON.parse(prior.result_json), replayed: true };
+      }
+      const result = fn();
+      db.prepare('INSERT INTO forum_idempotency VALUES (?, ?, ?, ?, ?)').run(operation, actor, key, hash, JSON.stringify(result));
+      return { result, replayed: false };
+    });
+  }
 
   function getThread(threadId) {
     const row = db.prepare('SELECT doc_json FROM forum_threads WHERE thread_id = ?').get(assertSafeId(threadId, 'threadId'));
@@ -381,42 +429,45 @@ export function openForumStore(dbPath, {
     initialBody = null,
     externalOrigin = null,
     metadata = {},
+    actor = owner,
+    idempotencyKey,
   } = {}) {
-    const id = threadId ? assertSafeId(threadId, 'threadId') : `fthr-${randomUUID().slice(0, 12)}`;
-    if (getThread(id)) throw makeError('conflict', `Forum thread already exists: ${id}`);
-    const cleanTitle = assertBoundedText(title, 'title', 256);
-    if (!FORUM_MODES.has(mode)) throw makeError('invalid-input', `Invalid thread mode "${mode}" (expected Discuss|Plan|Autopilot)`);
-    if (parentThreadId) {
-      assertSafeId(parentThreadId, 'parentThreadId');
-      if (!getThread(parentThreadId)) throw makeError('not-found', `Parent thread not found: ${parentThreadId}`);
-    }
-    const nowIso = currentIso();
-    const doc = {
-      schemaVersion: FORUM_STORE_SCHEMA_VERSION,
-      threadId: id,
-      title: cleanTitle,
-      mode,
-      conversationStatus: 'open',
-      executionStatus: 'unadmitted',
-      executionRevision: 1,
-      artifactRevision: 1,
-      parentThreadId: parentThreadId || null,
-      owner: String(owner || 'operator'),
-      activeSessionId: null,
-      statusChip: `Seen · ${mode}`,
-      pendingWakeupCount: 0,
-      contract: null,
-      quiescenceState: 'quiescent',
-      custodyRetained: false,
-      deliverableVerified: false,
-      custodyUnresolved: false,
-      externalOrigin: isPlainObject(externalOrigin) ? externalOrigin : null,
-      metadata: isPlainObject(metadata) ? metadata : {},
-      createdAt: nowIso,
-      updatedAt: nowIso,
-    };
-    db.exec('BEGIN IMMEDIATE');
-    try {
+    const { result, replayed } = mutate('createThread', actor, idempotencyKey, {
+      threadId, title, mode, parentThreadId, owner, initialBody, externalOrigin, metadata,
+    }, () => {
+      const id = threadId ? assertSafeId(threadId, 'threadId') : `fthr-${randomUUID().slice(0, 12)}`;
+      if (getThread(id)) throw makeError('conflict', `Forum thread already exists: ${id}`);
+      const cleanTitle = assertBoundedText(title, 'title', 256);
+      if (!FORUM_MODES.has(mode)) throw makeError('invalid-input', `Invalid thread mode "${mode}" (expected Discuss|Plan|Autopilot)`);
+      if (parentThreadId) {
+        assertSafeId(parentThreadId, 'parentThreadId');
+        if (!getThread(parentThreadId)) throw makeError('not-found', `Parent thread not found: ${parentThreadId}`);
+      }
+      const nowIso = currentIso();
+      const doc = {
+        schemaVersion: FORUM_STORE_SCHEMA_VERSION,
+        threadId: id,
+        title: cleanTitle,
+        mode,
+        conversationStatus: 'open',
+        executionStatus: 'unadmitted',
+        executionRevision: 1,
+        artifactRevision: 1,
+        parentThreadId: parentThreadId || null,
+        owner: String(owner || 'operator'),
+        activeSessionId: null,
+        statusChip: `Seen · ${mode}`,
+        pendingWakeupCount: 0,
+        contract: null,
+        quiescenceState: 'quiescent',
+        custodyRetained: false,
+        deliverableVerified: false,
+        custodyUnresolved: false,
+        externalOrigin: isPlainObject(externalOrigin) ? externalOrigin : null,
+        metadata: isPlainObject(metadata) ? metadata : {},
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
       saveThread(doc);
       if (typeof initialBody === 'string' && initialBody.trim()) {
         insertInputRow({
@@ -429,13 +480,10 @@ export function openForumStore(dbPath, {
           nowIso,
         });
       }
-      db.exec('COMMIT');
-    } catch (err) {
-      db.exec('ROLLBACK');
-      throw err;
-    }
-    emit('forum.thread.created', { threadId: id, mode });
-    return doc;
+      return doc;
+    });
+    if (!replayed) emit('forum.thread.created', { threadId: result.threadId, mode });
+    return result;
   }
 
   function insertInputRow({ threadId, inputType, actor, body, payload = null, executionRevision, artifactRevision, nowIso }) {
@@ -507,7 +555,7 @@ export function openForumStore(dbPath, {
    *   (superseding stale worker-blocking Steering Cards) and coalesces wakeups without dropping inputs!
    * - `approval`: explicit operator grant bound to `(executionRevision, artifactRevision)`!
    */
-  function postInput({
+  async function postInput({
     threadId,
     inputType = 'reply',
     actor = 'operator',
@@ -516,6 +564,8 @@ export function openForumStore(dbPath, {
     payload = null,
     expectedExecutionRevision = undefined,
     expectedArtifactRevision = undefined,
+    stopActiveWritersFn = null,
+    idempotencyKey,
   } = {}) {
     if (!INPUT_TYPES.has(inputType)) {
       throw makeError('invalid-input', `Invalid inputType "${inputType}" (expected reply|steer|approval|external-evidence)`);
@@ -528,15 +578,12 @@ export function openForumStore(dbPath, {
     }
     const cleanBody = assertBoundedText(body, 'body', 16_000, { allowEmpty: inputType === 'external-evidence' || inputType === 'approval' });
 
-    const nowIso = currentIso();
-    let inputRec;
-    let updatedThread;
-    let supersededCards = [];
-
-    db.exec('BEGIN IMMEDIATE');
-    try {
+    const { result, replayed } = mutate('postInput', actor, idempotencyKey, {
+      threadId, inputType, body, payload, expectedExecutionRevision, expectedArtifactRevision,
+    }, () => {
       const thr = getThread(threadId);
       if (!thr) throw makeError('not-found', `Forum thread not found: ${threadId}`);
+      const nowIso = currentIso();
 
       if (expectedExecutionRevision !== undefined && Number(expectedExecutionRevision) !== thr.executionRevision) {
         throw makeError('stale-revision', `Input targets executionRevision ${expectedExecutionRevision}, but thread "${thr.threadId}" is at ${thr.executionRevision}`);
@@ -548,7 +595,8 @@ export function openForumStore(dbPath, {
       let nextExecRev = thr.executionRevision;
       let nextConvStatus = thr.conversationStatus;
       let nextExecStatus = thr.executionStatus;
-      let nextWakeups = Number(thr.pendingWakeupCount || 0) + 1;
+      let supersededCardIds = [];
+      let fence = {};
 
       if (inputType === 'reply') {
         // Plain reply can reopen archived conversation for discussion, but NEVER reopens verified/canceled execution or promotes mode!
@@ -556,26 +604,30 @@ export function openForumStore(dbPath, {
           nextConvStatus = 'open';
         }
       } else if (inputType === 'steer') {
-        if (thr.executionStatus === 'running' || thr.executionStatus === 'queued' || thr.executionStatus === 'blocked-on-steer' || thr.executionStatus === 'awaiting-eval') {
+        if (thr.mode !== 'Discuss' && thr.contract && (['running', 'queued', 'blocked-on-steer', 'blocked-on-dep', 'awaiting-eval'].includes(thr.executionStatus) || thr.writerFence?.runnableAfterStop)) {
           nextExecRev += 1;
-          supersededCards = supersedeWorkerBlockingCards(thr.threadId, thr.executionRevision, 'superseded-by-steer', nowIso);
-          if (nextExecStatus === 'blocked-on-steer') nextExecStatus = 'queued';
+          supersededCardIds = supersedeWorkerBlockingCards(thr.threadId, thr.executionRevision, 'superseded-by-steer', nowIso);
+          fence = revokeWriters(thr, nowIso, { reason: 'superseded-by-steer', previousMode: thr.mode, runnableAfterStop: true });
+          nextExecStatus = thr.activeSessionId ? 'parked' : 'queued';
+          nextConvStatus = 'triaged';
         }
       } else if (inputType === 'approval') {
         // Explicit operator approval binds to current (executionRevision, artifactRevision).
         if (nextConvStatus === 'awaiting-operator') nextConvStatus = 'triaged';
       }
 
-      updatedThread = {
+      const thread = {
         ...thr,
+        ...fence,
         conversationStatus: nextConvStatus,
         executionStatus: nextExecStatus,
         executionRevision: nextExecRev,
-        pendingWakeupCount: nextWakeups,
+        deliverableVerified: nextExecRev === thr.executionRevision && thr.deliverableVerified,
+        pendingWakeupCount: Number(thr.pendingWakeupCount || 0) + 1,
         updatedAt: nowIso,
       };
-      saveThread(updatedThread);
-      inputRec = insertInputRow({
+      saveThread(thread);
+      const input = insertInputRow({
         threadId: thr.threadId,
         inputType,
         actor,
@@ -585,17 +637,17 @@ export function openForumStore(dbPath, {
         artifactRevision: thr.artifactRevision,
         nowIso,
       });
-      db.exec('COMMIT');
-    } catch (err) {
-      db.exec('ROLLBACK');
-      throw err;
-    }
+      return { thread, input, supersededCardIds };
+    });
 
-    emit('forum.input.posted', { threadId: updatedThread.threadId, inputId: inputRec.inputId, inputType });
-    return { thread: updatedThread, input: inputRec, supersededCardIds: supersededCards };
+    if (!replayed) emit('forum.input.posted', { threadId, inputId: result.input.inputId, inputType });
+    return inputType === 'steer' && result.thread.quiescenceState === 'pending-quiescence'
+      ? { ...result, ...await finishWriterFence(result.thread, stopActiveWritersFn) }
+      : result;
   }
 
   function supersedeWorkerBlockingCards(threadId, oldExecRev, reason, nowIso) {
+    db.prepare('DELETE FROM forum_steering_resumes WHERE thread_id = ?').run(threadId);
     const rows = db.prepare(
       "SELECT card_id, doc_json FROM forum_steering_cards WHERE thread_id = ? AND kind = 'worker-blocking' AND status = 'pending' AND execution_revision <= ?",
     ).all(threadId, oldExecRev);
@@ -623,20 +675,25 @@ export function openForumStore(dbPath, {
     budgetUsd = null,
     activeSessionId = null,
     actor = 'moderator',
+    idempotencyKey,
   } = {}) {
-    const nowIso = currentIso();
-    let updated;
-    db.exec('BEGIN IMMEDIATE');
-    try {
+    const { result, replayed } = mutate('admitContract', actor, idempotencyKey, {
+      threadId, exitCriteria, venuePolicy, dependsOn, childSuccessPredicate, budgetUsd, activeSessionId,
+    }, () => {
       const thr = getThread(threadId);
       if (!thr) throw makeError('not-found', `Forum thread not found: ${threadId}`);
+      const nowIso = currentIso();
       if (thr.mode === 'Discuss') {
         throw makeError('forbidden', `Cannot admit an execution contract on Thread "${thr.threadId}" while in Discuss mode (promote to Plan or Autopilot first)`);
       }
       if (budgetUsd !== null && (!Number.isFinite(Number(budgetUsd)) || Number(budgetUsd) < 0)) {
         throw makeError('invalid-input', 'budgetUsd must be a finite non-negative number');
       }
+      if (thr.quiescenceState === 'pending-quiescence' || thr.activeSessionId) {
+        throw makeError('conflict', 'Cannot admit a new contract while an existing worker is bound; fence it first');
+      }
       const nextExecRev = thr.executionStatus === 'unadmitted' ? thr.executionRevision : thr.executionRevision + 1;
+      supersedeWorkerBlockingCards(thr.threadId, thr.executionRevision, 'superseded-by-contract', nowIso);
       const contract = {
         executionRevision: nextExecRev,
         mode: thr.mode,
@@ -648,25 +705,22 @@ export function openForumStore(dbPath, {
         admittedBy: String(actor || 'moderator'),
         admittedAt: nowIso,
       };
-      updated = {
+      return saveThread({
         ...thr,
-        conversationStatus: thr.conversationStatus === 'open' ? 'triaged' : thr.conversationStatus,
+        conversationStatus: 'triaged',
         executionStatus: activeSessionId ? 'running' : 'queued',
         executionRevision: nextExecRev,
-        activeSessionId: activeSessionId ? assertSafeId(activeSessionId, 'activeSessionId') : thr.activeSessionId,
+        activeSessionId: activeSessionId ? assertSafeId(activeSessionId, 'activeSessionId') : null,
         statusChip: activeSessionId ? `Active: worker running (${thr.mode})` : `Queued · ${thr.mode}`,
         contract,
-        quiescenceState: 'active',
+        quiescenceState: activeSessionId ? 'active' : 'quiescent',
+        deliverableVerified: false,
+        custodyUnresolved: Boolean(thr.custodyRetained),
         updatedAt: nowIso,
-      };
-      saveThread(updated);
-      db.exec('COMMIT');
-    } catch (err) {
-      db.exec('ROLLBACK');
-      throw err;
-    }
-    emit('forum.contract.admitted', { threadId: updated.threadId, executionRevision: updated.executionRevision, mode: updated.mode });
-    return updated;
+      });
+    });
+    if (!replayed) emit('forum.contract.admitted', { threadId, executionRevision: result.executionRevision, mode: result.mode });
+    return result;
   }
 
   /**
@@ -682,107 +736,105 @@ export function openForumStore(dbPath, {
     actor = 'operator',
     reason = null,
     stopActiveWritersFn = null,
+    idempotencyKey,
   } = {}) {
     if (!FORUM_MODES.has(mode)) {
       throw makeError('invalid-input', `Invalid thread mode "${mode}" (expected Discuss|Plan|Autopilot)`);
     }
-    const before = getThread(threadId);
-    if (!before) throw makeError('not-found', `Forum thread not found: ${threadId}`);
-    if (before.mode === mode) {
-      return { thread: before, downgraded: false, supersededCardIds: [], writersStopped: true };
-    }
-
-    const downgraded = MODE_RANK[mode] < MODE_RANK[before.mode];
-    const nowIso = currentIso();
-    let updated;
-    let supersededCardIds = [];
-    let writersStopped = true;
-    let quiescenceDetail = null;
-
-    // 1. Immediately increment revision, revoke mutation grants, and supersede pending cards BEFORE stopping writers
-    //    so zero in-flight worker answers or late Steering Card replies can act under the old authority!
-    db.exec('BEGIN IMMEDIATE');
-    try {
+    const { result, replayed } = mutate('setMode', actor, idempotencyKey, { threadId, mode, reason }, () => {
       const fresh = getThread(threadId);
       if (!fresh) throw makeError('not-found', `Forum thread not found: ${threadId}`);
+      if (fresh.mode === mode) return { thread: fresh, downgraded: false, supersededCardIds: [] };
+      const downgraded = MODE_RANK[mode] < MODE_RANK[fresh.mode];
+      const nowIso = currentIso();
       const nextExecRev = downgraded ? fresh.executionRevision + 1 : fresh.executionRevision;
+      let supersededCardIds = [];
       if (downgraded) {
         supersededCardIds = supersedeWorkerBlockingCards(fresh.threadId, fresh.executionRevision, `mode-downgrade:${fresh.mode}->${mode}`, nowIso);
       }
-      const nextExecStatus = downgraded
-        ? (mode === 'Discuss' ? 'parked' : (fresh.executionStatus === 'running' || fresh.executionStatus === 'blocked-on-steer' ? 'parked' : fresh.executionStatus))
-        : fresh.executionStatus;
-      updated = {
+      const thread = saveThread({
         ...fresh,
+        ...(downgraded ? revokeWriters(fresh, nowIso, {
+          reason: reason || `mode-downgrade:${fresh.mode}->${mode}`,
+          previousMode: fresh.mode,
+          runnableAfterStop: false,
+        }) : {}),
         mode,
         executionRevision: nextExecRev,
-        executionStatus: nextExecStatus,
-        statusChip: downgraded ? `Downgraded to ${mode} · awaiting quiescence` : `Mode: ${mode}`,
         ...(downgraded ? {
-          mutationGrantsRevokedAt: nowIso,
-          quiescenceState: fresh.activeSessionId ? 'pending-quiescence' : 'quiescent',
-          custodyRetained: Boolean(fresh.activeSessionId || fresh.custodyRetained),
+          executionStatus: mode === 'Discuss' || fresh.activeSessionId || fresh.deliverableVerified ? 'parked' : fresh.executionStatus,
+          deliverableVerified: false,
         } : {}),
+        statusChip: downgraded && fresh.activeSessionId ? `Downgraded to ${mode} · awaiting quiescence` : `Mode: ${mode}`,
         updatedAt: nowIso,
-      };
-      saveThread(updated);
-      db.exec('COMMIT');
-    } catch (err) {
-      db.exec('ROLLBACK');
-      throw err;
-    }
+      });
+      return { thread, downgraded, supersededCardIds };
+    });
+    const completed = result.thread.quiescenceState === 'pending-quiescence'
+      ? await finishWriterFence(result.thread, stopActiveWritersFn)
+      : { writersStopped: !result.thread.activeSessionId, quiescenceDetail: null };
+    if (!replayed) emit('forum.thread.mode_changed', { threadId, toMode: mode, downgraded: result.downgraded, actor, writersStopped: completed.writersStopped });
+    return { ...result, ...completed };
+  }
 
-    // 2. On downgrade, stop/isolate any active writers; if host unreachable, retain custody & pending-quiescence!
-    if (downgraded && before.activeSessionId && typeof stopActiveWritersFn === 'function') {
+  function revokeWriters(thread, nowIso, writerFence) {
+    return {
+      mutationGrantsRevokedAt: nowIso,
+      quiescenceState: thread.activeSessionId ? 'pending-quiescence' : 'quiescent',
+      writerFence: thread.activeSessionId ? writerFence : null,
+      quiescenceDetail: null,
+      custodyRetained: Boolean(thread.activeSessionId || thread.custodyRetained),
+      custodyUnresolved: Boolean(thread.activeSessionId || thread.custodyRetained || thread.custodyUnresolved),
+    };
+  }
+
+  const writerStops = new Map();
+  async function finishWriterFence(captured, stopActiveWritersFn) {
+    const { threadId, activeSessionId: sessionId, executionRevision, mode, writerFence } = captured;
+    const matchesFence = latest => latest?.executionRevision === executionRevision && latest.mode === mode
+      && latest.activeSessionId === sessionId && latest.quiescenceState === 'pending-quiescence';
+    const resultFor = latest => ({
+      thread: latest,
+      writersStopped: latest?.quiescenceState === 'quiescent' && !latest.activeSessionId,
+      quiescenceDetail: latest?.quiescenceDetail ?? null,
+    });
+    const before = getThread(threadId);
+    if (!matchesFence(before) || !sessionId || typeof stopActiveWritersFn !== 'function') return resultFor(before);
+    const lockKey = `${threadId}\0${executionRevision}\0${mode}\0${sessionId}`;
+    return singleFlight(writerStops, lockKey, async () => {
+      if (!matchesFence(getThread(threadId))) return resultFor(getThread(threadId));
+      let stopped = false;
+      let detail = 'Worker suspension not confirmed';
       try {
         const stopRes = await stopActiveWritersFn({
-          threadId: before.threadId,
-          sessionId: before.activeSessionId,
-          previousMode: before.mode,
+          threadId,
+          sessionId,
+          previousMode: writerFence?.previousMode,
           nextMode: mode,
-          reason: reason || `mode-downgrade:${before.mode}->${mode}`,
+          reason: writerFence?.reason || 'pending writer quiescence',
         });
-        writersStopped = !(stopRes === false || stopRes?.stopped === false);
-        quiescenceDetail = stopRes?.detail || null;
+        stopped = confirmedStop(stopRes);
+        detail = stopped ? null : (stopRes?.detail || detail);
       } catch (err) {
-        writersStopped = false;
-        quiescenceDetail = err?.message || String(err);
+        detail = err?.message || String(err);
       }
-      const postIso = currentIso();
-      db.exec('BEGIN IMMEDIATE');
-      try {
+      return transaction(() => {
         const latest = getThread(threadId);
-        if (latest) {
-          updated = {
-            ...latest,
-            activeSessionId: writersStopped ? null : latest.activeSessionId,
-            quiescenceState: writersStopped ? 'quiescent' : 'pending-quiescence',
-            custodyRetained: true, // Always retain resource custody until explicitly settled!
-            statusChip: writersStopped ? `Mode: ${mode} (quiescent)` : `Mode: ${mode} (pending writer quiescence)`,
-            ...(quiescenceDetail ? { quiescenceDetail } : {}),
-            updatedAt: postIso,
-          };
-          saveThread(updated);
-        }
-        db.exec('COMMIT');
-      } catch (err) {
-        db.exec('ROLLBACK');
-        throw err;
-      }
-    } else if (downgraded && !before.activeSessionId) {
-      const postIso = currentIso();
-      updated = saveThread({ ...updated, statusChip: `Mode: ${mode}`, quiescenceState: 'quiescent', updatedAt: postIso });
-    }
-
-    emit('forum.thread.mode_changed', {
-      threadId: updated.threadId,
-      fromMode: before.mode,
-      toMode: mode,
-      downgraded,
-      actor,
-      writersStopped,
+        if (!matchesFence(latest)) return resultFor(latest);
+        const runnable = stopped && writerFence?.runnableAfterStop && mode !== 'Discuss' && latest.executionStatus === 'parked';
+        return resultFor(saveThread({
+          ...latest,
+          activeSessionId: stopped ? null : sessionId,
+          quiescenceState: stopped ? 'quiescent' : 'pending-quiescence',
+          writerFence: stopped ? null : writerFence,
+          ...(runnable ? { executionStatus: 'queued' } : {}),
+          statusChip: latest.deliverableVerified ? latest.statusChip : runnable ? `Queued · ${mode}`
+            : stopped ? `Mode: ${mode} (quiescent)` : `Mode: ${mode} (pending writer quiescence)`,
+          quiescenceDetail: detail,
+          updatedAt: currentIso(),
+        }));
+      });
     });
-    return { thread: updated, downgraded, supersededCardIds, writersStopped, quiescenceDetail };
   }
 
   /**
@@ -790,33 +842,26 @@ export function openForumStore(dbPath, {
    * If `openCustodyCount > 0`, reports `deliverableVerified: true, custodyUnresolved: true`
    * ("deliverable verified; custody unresolved") rather than closing clean!
    */
-  function recordDeliverableVerification({ threadId, executionRevision, openCustodyCount = 0 } = {}) {
-    const nowIso = currentIso();
-    let updated;
-    db.exec('BEGIN IMMEDIATE');
-    try {
+  function recordDeliverableVerification({ threadId, executionRevision, artifactRevision, openCustodyCount = 0, actor = 'evaluator', idempotencyKey } = {}) {
+    return mutate('verifyDeliverable', actor, idempotencyKey, { threadId, executionRevision, artifactRevision, openCustodyCount }, () => {
       const thr = getThread(threadId);
       if (!thr) throw makeError('not-found', `Forum thread not found: ${threadId}`);
-      if (executionRevision !== undefined && Number(executionRevision) !== thr.executionRevision) {
-        throw makeError('stale-revision', `Verification targets executionRevision ${executionRevision}, current is ${thr.executionRevision}`);
+      assertCurrentRevisions(thr, executionRevision, artifactRevision);
+      if (!Number.isSafeInteger(openCustodyCount) || openCustodyCount < 0) {
+        throw makeError('invalid-input', 'openCustodyCount must be a non-negative integer');
       }
-      const hasCustody = Number(openCustodyCount || 0) > 0;
-      updated = {
+      const hasCustody = openCustodyCount > 0 || thr.custodyRetained || thr.quiescenceState === 'pending-quiescence';
+      db.prepare('DELETE FROM forum_steering_resumes WHERE thread_id = ?').run(thr.threadId);
+      return saveThread({
         ...thr,
         executionStatus: 'verified',
         deliverableVerified: true,
         custodyUnresolved: hasCustody,
         conversationStatus: hasCustody ? 'awaiting-operator' : 'resolved',
         statusChip: hasCustody ? 'Deliverable verified · custody unresolved' : 'Verified · settled',
-        updatedAt: nowIso,
-      };
-      saveThread(updated);
-      db.exec('COMMIT');
-    } catch (err) {
-      db.exec('ROLLBACK');
-      throw err;
-    }
-    return updated;
+        updatedAt: currentIso(),
+      });
+    }).result;
   }
 
   /**
@@ -826,69 +871,76 @@ export function openForumStore(dbPath, {
   function attachSanitizedExecutionArtifact({
     threadId,
     payload,
+    executionRevision,
+    artifactRevision,
     artifactStore = null,
     bumpArtifactRevision = false,
     statusChip = null,
+    actor = 'worker',
+    idempotencyKey,
   } = {}) {
     const sanitized = sanitizeExecutionAttachment(payload);
-    const bytes = Buffer.from(`${JSON.stringify(sanitized)}\n`, 'utf8');
-    let sha256 = createHash('sha256').update(bytes).digest('hex');
-    let sizeBytes = bytes.length;
-    let storedInTier2 = false;
-
-    const thrCheck = getThread(threadId);
-    if (!thrCheck) throw makeError('not-found', `Forum thread not found: ${threadId}`);
-
-    if (artifactStore && typeof artifactStore.put === 'function') {
-      const putRes = artifactStore.put(bytes, {
-        scopeKey: `forum/${thrCheck.threadId}`,
-        mediaType: 'application/json',
-        retentionClass: 'non-regenerable',
-      });
-      sha256 = putRes.sha256;
-      sizeBytes = putRes.sizeBytes ?? bytes.length;
-      storedInTier2 = true;
-    }
-
-    const nowIso = currentIso();
-    let attachmentRec;
-    let updatedThread;
-    db.exec('BEGIN IMMEDIATE');
-    try {
+    const cleanStatus = scrubSessionExcerpt(statusChip, 160).text?.trim();
+    const { result, replayed } = mutate('attachArtifact', actor, idempotencyKey, {
+      threadId, sanitized, executionRevision, artifactRevision, bumpArtifactRevision, statusChip: cleanStatus,
+    }, () => {
       const thr = getThread(threadId);
       if (!thr) throw makeError('not-found', `Forum thread not found: ${threadId}`);
-      const nextArtRev = bumpArtifactRevision ? thr.artifactRevision + 1 : thr.artifactRevision;
+      assertCurrentRevisions(thr, executionRevision, artifactRevision);
+      if (thr.quiescenceState === 'pending-quiescence') {
+        throw makeError('conflict', 'Cannot attach an artifact while the worker is being fenced');
+      }
+      const bytes = Buffer.from(`${JSON.stringify(sanitized)}\n`, 'utf8');
+      const put = typeof artifactStore?.put === 'function' ? artifactStore.put(bytes, {
+        scopeKey: `forum/${thr.threadId}`,
+        mediaType: 'application/json',
+        retentionClass: 'non-regenerable',
+      }) : null;
+      const sha256 = put?.sha256 ?? createHash('sha256').update(bytes).digest('hex');
+      const sizeBytes = put?.sizeBytes ?? bytes.length;
+      const nowIso = currentIso();
+      const nextArtRev = artifactRevision + (bumpArtifactRevision ? 1 : 0);
       const attachmentId = `fatt-${randomUUID().slice(0, 12)}`;
-      attachmentRec = {
+      const attachment = {
         attachmentId,
         threadId: thr.threadId,
-        executionRevision: thr.executionRevision,
-        artifactRevision: nextArtRev,
+        executionRevision,
+        artifactRevision,
+        ...(bumpArtifactRevision ? { resultingArtifactRevision: nextArtRev } : {}),
         sha256,
         sizeBytes,
-        storedInTier2,
+        storedInTier2: Boolean(put),
         sanitized,
         createdAt: nowIso,
       };
       db.prepare(`
         INSERT INTO forum_attachments (attachment_id, thread_id, execution_revision, artifact_revision, sha256, size_bytes, doc_json, created_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(attachmentId, thr.threadId, thr.executionRevision, nextArtRev, sha256, sizeBytes, JSON.stringify(attachmentRec), nowIso);
+      `).run(attachmentId, thr.threadId, executionRevision, artifactRevision, sha256, sizeBytes, JSON.stringify(attachment), nowIso);
 
-      updatedThread = {
+      const invalidatedVerification = bumpArtifactRevision && thr.deliverableVerified;
+      const thread = saveThread({
         ...thr,
         artifactRevision: nextArtRev,
-        ...(typeof statusChip === 'string' && statusChip.trim() ? { statusChip: statusChip.trim().slice(0, 160) } : {}),
+        ...(invalidatedVerification ? {
+          deliverableVerified: false,
+          executionStatus: 'awaiting-eval',
+          conversationStatus: 'triaged',
+          statusChip: 'Artifact changed · awaiting evaluation',
+        } : {}),
+        ...(cleanStatus ? { statusChip: cleanStatus } : {}),
         updatedAt: nowIso,
-      };
-      saveThread(updatedThread);
-      db.exec('COMMIT');
-    } catch (err) {
-      db.exec('ROLLBACK');
-      throw err;
-    }
-    emit('forum.attachment.added', { threadId: updatedThread.threadId, attachmentId: attachmentRec.attachmentId, sha256 });
-    return { thread: updatedThread, attachment: attachmentRec };
+      });
+      if (bumpArtifactRevision) {
+        const resume = db.prepare('SELECT doc_json FROM forum_steering_resumes WHERE thread_id = ?').get(thr.threadId);
+        if (resume && JSON.parse(resume.doc_json).artifactRevision !== null) {
+          db.prepare('DELETE FROM forum_steering_resumes WHERE thread_id = ?').run(thr.threadId);
+        }
+      }
+      return { thread, attachment };
+    });
+    if (!replayed) emit('forum.attachment.added', { threadId, attachmentId: result.attachment.attachmentId, sha256: result.attachment.sha256 });
+    return result;
   }
 
   /**
@@ -911,6 +963,9 @@ export function openForumStore(dbPath, {
     targetRevisions = {},
     proposalAction = null,
     suspendWorkerFn = null,
+    isActiveWorkerFn = null,
+    actor = 'worker',
+    idempotencyKey,
   } = {}) {
     if (!STEERING_CARD_KINDS.has(kind)) {
       throw makeError('invalid-input', `Invalid Steering Card kind "${kind}" (expected worker-blocking|standalone)`);
@@ -922,18 +977,22 @@ export function openForumStore(dbPath, {
       ? evidenceLinks.slice(0, 20).map(l => String(l).trim().slice(0, 1000)).filter(Boolean)
       : [];
 
-    const nowIso = currentIso();
-    let cardDoc;
-    let updatedThread;
-    let workerSuspended = false;
-
-    db.exec('BEGIN IMMEDIATE');
-    try {
+    const { result, replayed } = mutate('emitSteeringCard', actor, idempotencyKey, {
+      threadId, kind, title, contextBrief, evidenceLinks, questions, sessionId, bindArtifactRevision, proposalRevision, targetRevisions, proposalAction,
+    }, () => {
       const thr = getThread(threadId);
       if (!thr) throw makeError('not-found', `Forum thread not found: ${threadId}`);
+      const nowIso = currentIso();
       const cardId = `scard-${randomUUID().slice(0, 12)}`;
+      let cardDoc;
+      let updatedThread;
       if (kind === 'worker-blocking') {
         const effSession = sessionId ? assertSafeId(sessionId, 'sessionId') : thr.activeSessionId;
+        if (thr.mode === 'Discuss' || !thr.contract || thr.executionStatus !== 'running'
+          || thr.quiescenceState !== 'active' || !effSession || effSession !== thr.activeSessionId
+          || (isActiveWorkerFn && !isActiveWorkerFn(effSession))) {
+          throw makeError('conflict', 'A worker-blocking Steering Card requires a running admitted execution and its matching active worker');
+        }
         cardDoc = {
           schemaVersion: FORUM_STORE_SCHEMA_VERSION,
           cardId,
@@ -948,7 +1007,8 @@ export function openForumStore(dbPath, {
           artifactRevision: bindArtifactRevision ? thr.artifactRevision : null,
           proposalRevision: null,
           targetRevisions: null,
-          sessionId: effSession || null,
+          sessionId: effSession,
+          workerSuspended: false,
           answer: null,
           createdAt: nowIso,
           updatedAt: nowIso,
@@ -1003,193 +1063,265 @@ export function openForumStore(dbPath, {
         cardDoc.sessionId, JSON.stringify(cardDoc), nowIso, nowIso,
       );
       saveThread(updatedThread);
-      db.exec('COMMIT');
-    } catch (err) {
-      db.exec('ROLLBACK');
-      throw err;
-    }
-
-    // Worker-blocking cards suspend the worker (`sessions.stop`) to return compute slot immediately!
-    if (kind === 'worker-blocking' && cardDoc.sessionId && typeof suspendWorkerFn === 'function') {
-      await suspendWorkerFn({
-        sessionId: cardDoc.sessionId,
-        threadId: cardDoc.threadId,
-        cardId: cardDoc.cardId,
-        reason: `steering-card:${cardDoc.cardId}`,
-      });
-      workerSuspended = true;
-    }
-
-    emit('forum.steering_card.emitted', { cardId: cardDoc.cardId, threadId: cardDoc.threadId, kind });
-    return { card: cardDoc, thread: updatedThread, workerSuspended };
+      return { card: cardDoc, thread: updatedThread, workerSuspended: false };
+    });
+    if (!replayed) emit('forum.steering_card.emitted', { cardId: result.card.cardId, threadId, kind });
+    return kind === 'worker-blocking' ? finishCardSuspension(result.card.cardId, suspendWorkerFn) : result;
   }
 
-  /**
-   * Answers a Steering Card with strict revision gating:
-   * - Always preserves the operator's answer visibly in Thread history (even if stale!).
-   * - Worker-blocking: resumes work via `queueResumeFn` ONLY if `executionRevision`, bound
-   *   `artifactRevision`, and `blocked-on-steer` state are all still current!
-   * - Standalone: commits proposal decision via `commitDecisionFn` ONLY if `proposalRevision` and
-   *   `targetRevisions` still match `currentProposalRevision` / `currentTargetRevisions`!
-   */
+  function saveCard(card) {
+    db.prepare('UPDATE forum_steering_cards SET status = ?, doc_json = ?, updated_at = ? WHERE card_id = ?')
+      .run(card.status, JSON.stringify(card), card.updatedAt, card.cardId);
+    return card;
+  }
+
+  function workerCardStaleReason(card, thread, executionStatus = 'blocked-on-steer') {
+    if (thread.executionRevision !== card.executionRevision) return 'executionRevision-mismatch';
+    if (card.artifactRevision !== null && thread.artifactRevision !== card.artifactRevision) return 'artifactRevision-mismatch';
+    if (!card.sessionId || thread.activeSessionId !== card.sessionId || thread.quiescenceState !== 'active'
+      || thread.mode === 'Discuss' || thread.executionStatus !== executionStatus) return 'worker-no-longer-current';
+    return null;
+  }
+
+  const cardSuspensions = new Map();
+  function finishCardSuspension(cardId, suspendWorkerFn) {
+    return singleFlight(cardSuspensions, cardId, async () => {
+      let card = getSteeringCard(cardId);
+      let thread = getThread(card.threadId);
+      let suspensionDetail = card.suspensionDetail ?? null;
+      if (card.status === 'pending' && !card.workerSuspended && !workerCardStaleReason(card, thread)
+        && typeof suspendWorkerFn === 'function') {
+        let stopped = false;
+        try {
+          const res = await suspendWorkerFn({
+            sessionId: card.sessionId,
+            threadId: card.threadId,
+            cardId,
+            reason: `steering-card:${cardId}`,
+          });
+          stopped = confirmedStop(res);
+          suspensionDetail = stopped ? null : (res?.detail || 'Worker suspension not confirmed');
+        } catch (err) {
+          suspensionDetail = err?.message || String(err);
+        }
+        transaction(() => {
+          card = getSteeringCard(cardId);
+          thread = getThread(card.threadId);
+          if (card.status === 'pending' && !card.workerSuspended && !workerCardStaleReason(card, thread)) {
+            card = saveCard({ ...card, workerSuspended: stopped, suspensionDetail, updatedAt: currentIso() });
+          }
+        });
+      }
+      return { card, thread, workerSuspended: card.workerSuspended === true, suspensionDetail };
+    });
+  }
+
+  async function singleFlight(pending, id, fn) {
+    if (pending.has(id)) return pending.get(id);
+    const promise = Promise.resolve().then(fn);
+    pending.set(id, promise);
+    try {
+      return await promise;
+    } finally {
+      pending.delete(id);
+    }
+  }
+
+  const cardHandoffs = new Map();
   async function answerSteeringCard({
     cardId,
     answers,
     actor = 'operator',
     queueResumeFn = null,
-    currentProposalRevision = undefined,
-    currentTargetRevisions = undefined,
+    resolveDecisionRevisionsFn = null,
     commitDecisionFn = null,
+    idempotencyKey,
   } = {}) {
-    const existingCard = getSteeringCard(cardId);
-    if (!existingCard) throw makeError('not-found', `Steering Card not found: ${cardId}`);
-    if (existingCard.status === 'answered') {
-      return {
-        card: existingCard,
-        thread: getThread(existingCard.threadId),
-        deduplicated: true,
-        resumed: false,
-        committed: false,
-      };
-    }
-    const validated = validateCardAnswers(existingCard.questions, answers);
-    const nowIso = currentIso();
-
-    let updatedCard;
-    let updatedThread;
-    let staleReason = null;
-    let shouldResume = false;
-    let shouldCommitStandalone = false;
-
-    db.exec('BEGIN IMMEDIATE');
-    try {
+    const { result: alreadyAnswered, replayed } = mutate('answerSteeringCard', actor, idempotencyKey, { cardId, answers }, () => {
       const card = getSteeringCard(cardId);
       if (!card) throw makeError('not-found', `Steering Card not found: ${cardId}`);
+      if (card.answer) return true;
       const thr = getThread(card.threadId);
       if (!thr) throw makeError('not-found', `Forum thread not found: ${card.threadId}`);
 
-      if (card.status === 'superseded' || card.status === 'stale') {
-        staleReason = card.supersededReason || `card-already-${card.status}`;
-      } else if (card.kind === 'worker-blocking') {
-        if (thr.executionRevision !== card.executionRevision) {
-          staleReason = `executionRevision-mismatch:${card.executionRevision}!=${thr.executionRevision}`;
-        } else if (card.artifactRevision !== null && thr.artifactRevision !== card.artifactRevision) {
-          staleReason = `artifactRevision-mismatch:${card.artifactRevision}!=${thr.artifactRevision}`;
-        } else if (thr.executionStatus !== 'blocked-on-steer') {
-          staleReason = `execution-no-longer-blocked-on-steer:${thr.executionStatus}`;
+      const staleReason = card.status === 'superseded' || card.status === 'stale'
+        ? card.supersededReason || `card-already-${card.status}`
+        : card.kind === 'worker-blocking' ? workerCardStaleReason(card, thr) : null;
+      if (!staleReason) {
+        if (card.kind === 'standalone' && typeof commitDecisionFn !== 'function') {
+          throw makeError('unsupported-action', 'No trusted decision handler is registered for this Steering Card');
         }
-      } else {
-        if (currentProposalRevision !== undefined && Number(currentProposalRevision) !== card.proposalRevision) {
-          staleReason = `proposalRevision-mismatch:${card.proposalRevision}!=${currentProposalRevision}`;
-        } else if (isPlainObject(currentTargetRevisions) && isPlainObject(card.targetRevisions)) {
-          for (const [k, expectedRev] of Object.entries(card.targetRevisions)) {
-            if (currentTargetRevisions[k] !== expectedRev) {
-              staleReason = `targetRevision-mismatch:${k}:${expectedRev}!=${currentTargetRevisions[k]}`;
-              break;
-            }
-          }
+        if (card.kind === 'worker-blocking' && !card.workerSuspended) {
+          throw makeError('suspend-unconfirmed', 'Confirm worker suspension before answering this Steering Card');
+        }
+        if (card.kind === 'worker-blocking' && typeof queueResumeFn !== 'function') {
+          throw makeError('resume-unavailable', 'No durable worker resume queue is configured');
         }
       }
 
+      const nowIso = currentIso();
       const answerRecord = {
-        ...validated,
+        ...validateCardAnswers(card.questions, answers),
         answeredBy: String(actor || 'operator'),
         answeredAt: nowIso,
-        applied: !staleReason,
+        applied: false,
         ...(staleReason ? { staleReason } : {}),
       };
-
-      // Always record the operator's answer visibly in Thread history!
-      insertInputRow({
+      const input = insertInputRow({
         threadId: thr.threadId,
         inputType: 'approval',
         actor,
-        body: `Answered Steering Card "${card.title}"${staleReason ? ` (recorded only — stale: ${staleReason})` : ''}`,
+        body: cardAnswerBody(card, staleReason),
         payload: { cardId: card.cardId, kind: card.kind, ...answerRecord },
         executionRevision: thr.executionRevision,
         artifactRevision: thr.artifactRevision,
         nowIso,
       });
-
-      const nextCardStatus = staleReason ? 'stale' : 'answered';
-      updatedCard = {
+      saveCard({
         ...card,
-        status: nextCardStatus,
+        status: staleReason ? 'stale' : 'answered',
         answer: answerRecord,
+        answerInputId: input.inputId,
+        handoffPending: !staleReason,
         ...(staleReason ? { staleReason } : {}),
         updatedAt: nowIso,
-      };
-      db.prepare('UPDATE forum_steering_cards SET status = ?, doc_json = ?, updated_at = ? WHERE card_id = ?')
-        .run(nextCardStatus, JSON.stringify(updatedCard), nowIso, card.cardId);
-
-      if (!staleReason && card.kind === 'worker-blocking') {
-        shouldResume = true;
-        updatedThread = {
-          ...thr,
-          conversationStatus: 'triaged',
-          executionStatus: 'queued',
-          statusChip: 'Steer answered · queued for worker resume',
-          updatedAt: nowIso,
-        };
-        saveThread(updatedThread);
-      } else if (!staleReason && card.kind === 'standalone') {
-        shouldCommitStandalone = true;
-        updatedThread = {
-          ...thr,
-          conversationStatus: 'triaged',
-          updatedAt: nowIso,
-        };
-        saveThread(updatedThread);
-      } else {
-        updatedThread = thr;
-      }
-      db.exec('COMMIT');
-    } catch (err) {
-      db.exec('ROLLBACK');
-      throw err;
-    }
-
-    let resumeQueued = false;
-    let standaloneCommitted = false;
-    let commitResult = null;
-    if (shouldResume && typeof queueResumeFn === 'function') {
-      await queueResumeFn({
-        threadId: updatedCard.threadId,
-        sessionId: updatedCard.sessionId,
-        cardId: updatedCard.cardId,
-        executionRevision: updatedCard.executionRevision,
-        artifactRevision: updatedCard.artifactRevision,
-        answers: updatedCard.answer,
       });
-      resumeQueued = true;
-    }
-    if (shouldCommitStandalone && typeof commitDecisionFn === 'function') {
-      commitResult = await commitDecisionFn({
-        threadId: updatedCard.threadId,
-        cardId: updatedCard.cardId,
-        proposalAction: updatedCard.proposalAction,
-        proposalRevision: updatedCard.proposalRevision,
-        targetRevisions: updatedCard.targetRevisions,
-        answers: updatedCard.answer,
-      });
-      standaloneCommitted = true;
-    }
-
-    emit('forum.steering_card.answered', {
-      cardId: updatedCard.cardId,
-      threadId: updatedCard.threadId,
-      applied: !staleReason,
-      staleReason,
+      return false;
     });
+    const result = await singleFlight(cardHandoffs, cardId, async () => {
+      const card = getSteeringCard(cardId);
+      if (!card.handoffPending) return cardAnswerResult(card);
+      const request = {
+        threadId: card.threadId,
+        cardId,
+        idempotencyKey: cardId,
+        answers: { answers: card.answer.answers, ...(card.answer.note ? { note: card.answer.note } : {}) },
+      };
+      let staleReason = null;
+      let commitResult = null;
+      let resumeRequest = null;
+      const localQueue = queueResumeFn === queueSteeringResume;
+      if (card.kind === 'worker-blocking') {
+        staleReason = workerCardStaleReason(card, getThread(card.threadId));
+        if (!staleReason) {
+          if (typeof queueResumeFn !== 'function') throw makeError('resume-unavailable', 'No durable worker resume queue is configured');
+          resumeRequest = { ...request, sessionId: card.sessionId, executionRevision: card.executionRevision, artifactRevision: card.artifactRevision };
+          if (!localQueue) {
+            const accepted = await queueResumeFn(resumeRequest);
+            if (accepted === false || accepted?.accepted === false) throw makeError('resume-unavailable', 'Worker resume queue did not accept the handoff');
+          }
+        }
+      } else {
+        if (typeof commitDecisionFn !== 'function') throw makeError('unsupported-action', 'No trusted decision handler is registered for this Steering Card');
+        const current = await resolveDecisionRevisionsFn?.(card);
+        if (!Number.isSafeInteger(current?.proposalRevision) || !isPlainObject(current?.targetRevisions)) {
+          staleReason = 'authoritative-revisions-unavailable';
+        } else if (card.proposalRevision !== current.proposalRevision) {
+          staleReason = 'proposalRevision-mismatch';
+        } else if (Object.entries(card.targetRevisions).some(([key, rev]) =>
+          !Object.hasOwn(current.targetRevisions, key) || current.targetRevisions[key] !== rev)) {
+          staleReason = 'targetRevision-mismatch';
+        } else {
+          // Handlers must compare the expected revisions at commit time and deduplicate by card ID.
+          commitResult = await commitDecisionFn({ ...request, proposalAction: card.proposalAction, proposalRevision: card.proposalRevision, targetRevisions: card.targetRevisions });
+          if (commitResult?.stale === true) staleReason = 'authoritative-revisions-changed';
+          else if (commitResult === false || commitResult?.accepted === false) throw makeError('decision-unavailable', 'Decision handler did not accept the handoff');
+        }
+      }
+      const finished = transaction(() => {
+        const latest = getSteeringCard(cardId);
+        if (!latest.handoffPending) return latest;
+        const thr = getThread(latest.threadId);
+        if (latest.kind === 'worker-blocking') staleReason ||= workerCardStaleReason(latest, thr);
+        // The Hub's local outbox and the applied answer become visible together.
+        if (!staleReason && resumeRequest && localQueue) enqueueSteeringResume(resumeRequest);
+        const nowIso = currentIso();
+        const answer = { ...latest.answer, applied: !staleReason, ...(staleReason ? { staleReason } : {}) };
+        const updated = saveCard({
+          ...latest,
+          status: staleReason ? 'stale' : 'answered',
+          answer,
+          handoffPending: false,
+          ...(staleReason ? { staleReason } : {}),
+          ...(commitResult != null && !staleReason ? { commitResult } : {}),
+          updatedAt: nowIso,
+        });
+        const record = db.prepare('SELECT doc_json FROM forum_inputs WHERE input_id = ?').get(latest.answerInputId);
+        if (record) {
+          const input = { ...JSON.parse(record.doc_json), body: cardAnswerBody(latest, staleReason), payload: { cardId, kind: latest.kind, ...answer } };
+          db.prepare('UPDATE forum_inputs SET doc_json = ? WHERE input_id = ?').run(JSON.stringify(input), latest.answerInputId);
+        }
+        if (!staleReason) saveThread({
+          ...thr,
+          conversationStatus: thr.conversationStatus === 'awaiting-operator' ? 'triaged' : thr.conversationStatus,
+          ...(latest.kind === 'worker-blocking' ? {
+            executionStatus: 'queued',
+            statusChip: 'Steer answered · queued for worker resume',
+          } : {}),
+          updatedAt: nowIso,
+        });
+        return updated;
+      });
+      emit('forum.steering_card.answered', { cardId, threadId: card.threadId, applied: finished.answer.applied, staleReason });
+      return cardAnswerResult(finished);
+    });
+    return { ...result, deduplicated: replayed || alreadyAnswered };
+  }
+
+  function cardAnswerBody(card, staleReason) {
+    return `Answered Steering Card "${card.title}"${staleReason ? ` (recorded only — stale: ${staleReason})` : ''}`;
+  }
+
+  function cardAnswerResult(card) {
     return {
-      card: updatedCard,
-      thread: updatedThread,
-      applied: !staleReason,
-      staleReason,
-      resumed: resumeQueued,
-      committed: standaloneCommitted,
-      commitResult,
+      card,
+      thread: getThread(card.threadId),
+      applied: card.answer.applied,
+      staleReason: card.staleReason ?? null,
+      resumed: card.answer.applied && card.kind === 'worker-blocking',
+      committed: card.answer.applied && card.kind === 'standalone',
+      commitResult: card.commitResult ?? null,
     };
+  }
+
+  function queueSteeringResume(request) {
+    return transaction(() => enqueueSteeringResume(request));
+  }
+
+  function enqueueSteeringResume(request) {
+    const card = getSteeringCard(request.cardId);
+    const thread = card && getThread(card.threadId);
+    if (!card?.handoffPending || !card.workerSuspended || workerCardStaleReason(card, thread)
+      || request.threadId !== card.threadId || request.sessionId !== card.sessionId
+      || request.executionRevision !== card.executionRevision || request.artifactRevision !== card.artifactRevision) {
+      throw makeError('stale-revision', 'Worker resume no longer matches its admitted execution');
+    }
+    const prior = db.prepare('SELECT 1 FROM forum_steering_resumes WHERE card_id = ?').get(card.cardId);
+    if (prior) return { accepted: true };
+    if (db.prepare('SELECT COUNT(*) AS count FROM forum_steering_resumes').get().count >= 512) {
+      throw makeError('resume-queue-full', 'Worker resume queue is full; retry this Steering Card answer later');
+    }
+    db.prepare('INSERT INTO forum_steering_resumes VALUES (?, ?, ?)').run(card.cardId, card.threadId, JSON.stringify(request));
+    return { accepted: true };
+  }
+
+  function listSteeringResumes() {
+    return db.prepare('SELECT doc_json FROM forum_steering_resumes ORDER BY rowid').all()
+      .map(row => JSON.parse(row.doc_json))
+      .filter(item => getSteeringCard(item.cardId)?.answer?.applied && !workerCardStaleReason(item, getThread(item.threadId), 'queued'));
+  }
+
+  function acknowledgeSteeringResume(cardId) {
+    return transaction(() => {
+      const row = db.prepare('SELECT doc_json FROM forum_steering_resumes WHERE card_id = ?').get(cardId);
+      if (!row) return false;
+      const item = JSON.parse(row.doc_json);
+      const thread = getThread(item.threadId);
+      if (!getSteeringCard(cardId)?.answer?.applied || workerCardStaleReason(item, thread, 'queued')) return false;
+      db.prepare('DELETE FROM forum_steering_resumes WHERE card_id = ?').run(cardId);
+      saveThread({ ...thread, executionStatus: 'running', statusChip: `Active: worker running (${thread.mode})`, updatedAt: currentIso() });
+      return true;
+    });
   }
 
   function close() {
@@ -1212,6 +1344,9 @@ export function openForumStore(dbPath, {
     getSteeringCard,
     listSteeringCards,
     answerSteeringCard,
+    queueSteeringResume,
+    listSteeringResumes,
+    acknowledgeSteeringResume,
     close,
   };
 }
