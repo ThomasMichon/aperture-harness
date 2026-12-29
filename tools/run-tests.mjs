@@ -34,6 +34,7 @@ const UNIT_FILES = [
   join(REPO_ROOT, 'tools', 'test-chronicle.mjs'),
   join(REPO_ROOT, 'tools', 'test-telemetry.mjs'),
   join(REPO_ROOT, 'tools', 'test-session-logging.mjs'),
+  join(REPO_ROOT, 'tools', 'test-telemetry-pod.mjs'),
 ];
 
 function parseArgs(argv) {
