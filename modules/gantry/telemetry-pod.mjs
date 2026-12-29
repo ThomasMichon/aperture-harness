@@ -37,6 +37,7 @@ export function buildTelemetryPodSpec({
   logsMaxDiskGiB = 10,
   grafanaBindHost = '127.0.0.1',
   grafanaPort = 3000,
+  grafanaUsernsMode = 'keep-id:uid=472,gid=472',
   victoriaMetricsImage = DEFAULT_VICTORIA_METRICS_IMAGE,
   victoriaLogsImage = DEFAULT_VICTORIA_LOGS_IMAGE,
   grafanaImage = DEFAULT_GRAFANA_IMAGE,
@@ -158,6 +159,7 @@ export function buildTelemetryPodSpec({
         bindHost: grafanaBindHost,
         bindHostFormatted,
         port: grafanaPort,
+        usernsMode: grafanaUsernsMode || null,
         dataDir: `${effectiveDataRoot}/grafana`,
         passwordFile: effectivePasswordFile,
         datasourcesFile: effectiveDatasourcesFile,
@@ -254,6 +256,8 @@ export function buildTelemetryPodRunArgs(spec, { configHash = computeTelemetryPo
       '--restart', spec.restart,
       ...baseLabels(gf.role),
       ...netArgs,
+      // Map rootless container UID 472 (Grafana's non-root user) to the invoking host UID so 0600 secret files stay readable and data mounts stay writable.
+      ...(gf.usernsMode ? ['--userns', gf.usernsMode] : []),
       // Omit container-level `-p` when joining a Podman pod (port mapping is declared on the pod).
       ...(spec.podName ? [] : ['-p', `${gf.bindHostFormatted || gf.bindHost}:${gf.port}:3000`]),
       '-v', `${gf.dataDir}:/var/lib/grafana`,

@@ -214,46 +214,69 @@ describe('Phase 6.2 Gateway OTLP Telemetry Pod & stable-squawk health integratio
 
     // Missing release.track MUST NOT satisfy track='current'.
     const missingTrack = evaluateCandidateTelemetryHealth([{
-      kind: 'event', ts: freshTs, installationId: 'inst-pilot-1', provenance: 'gateway-live',
+      kind: 'event', ts: freshTs, _authenticatedSender: 'inst-pilot-1', provenance: 'gateway-live',
       component: 'gantry', severity: 'info', outcome: 'ok', eventType: 'update.verified',
-      release: { suite: 'aperture-harness', revision: 'sha-cand' },
-    }], { candidateRevision: 'sha-cand', track: 'current', minPilots: 1, trustedPilots, nowMs });
+      release: { suite: 'aperture-harness', revision: 'sha-cand', digest: 'sha256:cand' },
+    }], { candidateRevision: 'sha-cand', candidateSuite: 'aperture-harness', candidateDigest: 'sha256:cand', track: 'current', minPilots: 1, trustedPilots, nowMs });
     assert.equal(missingTrack.eligibleForStable, false);
 
-    // Untrusted payload machineId or archive-only provenance MUST NOT authorize promotion.
-    const archiveOnly = evaluateCandidateTelemetryHealth([{
-      kind: 'event', ts: freshTs, installationId: 'inst-pilot-1', machineId: 'spoofed', provenance: 'archive',
-      component: 'gantry', severity: 'info', outcome: 'ok', eventType: 'update.verified',
-      release: { suite: 'aperture-harness', track: 'current', revision: 'sha-cand' },
-    }], { candidateRevision: 'sha-cand', track: 'current', minPilots: 1, trustedPilots, nowMs });
-    assert.equal(archiveOnly.eligibleForStable, false);
-
-    const untrustedPilot = evaluateCandidateTelemetryHealth([{
-      kind: 'event', ts: freshTs, installationId: 'inst-untrusted', machineId: 'spoofed-box', provenance: 'gateway-live',
-      component: 'gantry', severity: 'info', outcome: 'ok', eventType: 'update.verified',
-      release: { suite: 'aperture-harness', track: 'current', revision: 'sha-cand' },
-    }], { candidateRevision: 'sha-cand', track: 'current', minPilots: 1, trustedPilots, nowMs });
-    assert.equal(untrustedPilot.eligibleForStable, false);
-
-    // Fresh live readiness from trusted installationId with exact track passes cleanly.
-    const liveOkRecord = {
+    // Producer-supplied installationId without authenticated transport sender MUST NOT authorize promotion!
+    const spoofedPayloadId = evaluateCandidateTelemetryHealth([{
       kind: 'event', ts: freshTs, installationId: 'inst-pilot-1', provenance: 'gateway-live',
       component: 'gantry', severity: 'info', outcome: 'ok', eventType: 'update.verified',
-      release: { suite: 'aperture-harness', track: 'current', revision: 'sha-cand' },
+      release: { suite: 'aperture-harness', track: 'current', revision: 'sha-cand', digest: 'sha256:cand' },
+    }], { candidateRevision: 'sha-cand', candidateSuite: 'aperture-harness', candidateDigest: 'sha256:cand', track: 'current', minPilots: 1, trustedPilots, nowMs });
+    assert.equal(spoofedPayloadId.eligibleForStable, false);
+
+    // Archive-only provenance or mismatched artifact digest MUST NOT authorize promotion.
+    const archiveOnly = evaluateCandidateTelemetryHealth([{
+      kind: 'event', ts: freshTs, _authenticatedSender: 'inst-pilot-1', provenance: 'archive',
+      component: 'gantry', severity: 'info', outcome: 'ok', eventType: 'update.verified',
+      release: { suite: 'aperture-harness', track: 'current', revision: 'sha-cand', digest: 'sha256:cand' },
+    }], { candidateRevision: 'sha-cand', candidateSuite: 'aperture-harness', candidateDigest: 'sha256:cand', track: 'current', minPilots: 1, trustedPilots, nowMs });
+    assert.equal(archiveOnly.eligibleForStable, false);
+
+    const wrongDigest = evaluateCandidateTelemetryHealth([{
+      kind: 'event', ts: freshTs, _authenticatedSender: 'inst-pilot-1', provenance: 'gateway-live',
+      component: 'gantry', severity: 'info', outcome: 'ok', eventType: 'update.verified',
+      release: { suite: 'aperture-harness', track: 'current', revision: 'sha-cand', digest: 'sha256:other' },
+    }], { candidateRevision: 'sha-cand', candidateSuite: 'aperture-harness', candidateDigest: 'sha256:cand', track: 'current', minPilots: 1, trustedPilots, nowMs });
+    assert.equal(wrongDigest.eligibleForStable, false);
+
+    // Fresh live readiness from authenticated sender matching exact suite/digest/revision/track passes cleanly.
+    const liveOkRecord = {
+      kind: 'event', ts: freshTs, _authenticatedSender: 'inst-pilot-1', provenance: 'gateway-live',
+      component: 'gantry', severity: 'info', outcome: 'ok', eventType: 'update.verified',
+      release: { suite: 'aperture-harness', track: 'current', revision: 'sha-cand', digest: 'sha256:cand' },
     };
     const healthy = evaluateCandidateTelemetryHealth([liveOkRecord], {
-      candidateRevision: 'sha-cand', track: 'current', minPilots: 1, trustedPilots, nowMs,
+      candidateRevision: 'sha-cand', candidateSuite: 'aperture-harness', candidateDigest: 'sha256:cand', track: 'current', minPilots: 1, trustedPilots, nowMs,
     });
     assert.equal(healthy.verdict, 'healthy');
     assert.equal(healthy.eligibleForStable, true);
 
-    // Production promotion gate (`evaluateFleetPromotionGate`) integrates telemetryEvidence directly.
+    // Failures outside the declared observation window (`sinceMs`) do not indefinitely block fresh healthy readiness.
+    const oldFailure = {
+      kind: 'event', ts: new Date(nowMs - 7_200_000).toISOString(), _authenticatedSender: 'inst-pilot-1', provenance: 'gateway-live',
+      component: 'switchframe', severity: 'error', outcome: 'rolled-back', failureCode: 'old-err', eventType: 'update.rollback',
+      release: { suite: 'aperture-harness', track: 'current', revision: 'sha-cand', digest: 'sha256:cand' },
+    };
+    const windowed = evaluateCandidateTelemetryHealth([oldFailure, liveOkRecord], {
+      candidateRevision: 'sha-cand', candidateSuite: 'aperture-harness', candidateDigest: 'sha256:cand',
+      track: 'current', minPilots: 1, trustedPilots, nowMs, sinceMs: nowMs - 3_600_000,
+    });
+    assert.equal(windowed.verdict, 'healthy');
+
+    // Production promotion gate (`evaluateFleetPromotionGate`) integrates normalized candidateCommit + telemetryEvidence.
     const syncRoot = makeTmp('fleet-sync-');
     mkdirSync(join(syncRoot, 'machines'), { recursive: true });
     const gatePass = evaluateFleetPromotionGate({
       syncRoot,
-      candidateCommit: 'sha-cand',
-      telemetryEvidence: { records: [liveOkRecord], trustedPilots, track: 'current', minPilots: 1 },
+      candidateCommit: ' SHA-CAND ',
+      telemetryEvidence: {
+        records: [liveOkRecord], trustedPilots, track: 'current', minPilots: 1,
+        candidateSuite: 'aperture-harness', candidateDigest: 'sha256:cand',
+      },
       nowMs,
     });
     assert.equal(gatePass.ok, true);
@@ -266,15 +289,17 @@ describe('Phase 6.2 Gateway OTLP Telemetry Pod & stable-squawk health integratio
         records: [
           liveOkRecord,
           {
-            kind: 'event', ts: freshTs, installationId: 'inst-pilot-1', provenance: 'gateway-live',
+            kind: 'event', ts: freshTs, _authenticatedSender: 'inst-pilot-1', provenance: 'gateway-live',
             component: 'switchframe', severity: 'error', outcome: 'rolled-back',
             failureCode: 'service-unhealthy', eventType: 'update.rollback',
-            release: { suite: 'aperture-harness', track: 'current', revision: 'sha-cand' },
+            release: { suite: 'aperture-harness', track: 'current', revision: 'sha-cand', digest: 'sha256:cand' },
           },
         ],
         trustedPilots,
         track: 'current',
         minPilots: 1,
+        candidateSuite: 'aperture-harness',
+        candidateDigest: 'sha256:cand',
       },
       nowMs,
     });

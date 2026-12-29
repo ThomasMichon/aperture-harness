@@ -3044,7 +3044,9 @@ export function evaluateFleetPromotionGate({
   let telemetryHealth = null;
   if (telemetryEvidence && typeof telemetryEvidence === 'object' && candLower) {
     telemetryHealth = evaluateCandidateTelemetryHealth(telemetryEvidence.records || [], {
-      candidateRevision: candidateCommit,
+      candidateRevision: candLower,
+      candidateSuite: telemetryEvidence.candidateSuite ?? null,
+      candidateDigest: telemetryEvidence.candidateDigest ?? null,
       track: telemetryEvidence.track ?? 'current',
       minPilots: telemetryEvidence.minPilots ?? 1,
       gaps: telemetryEvidence.gaps || [],

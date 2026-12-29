@@ -109,6 +109,21 @@ export function encodeOtlpMetricsBatch(records, {
           isMonotonic: true,
         },
       });
+    } else if (rec.metricType === 'histogram') {
+      metrics.push({
+        name: rec.metricName,
+        histogram: {
+          dataPoints: [{
+            timeUnixNano: point.timeUnixNano,
+            attributes: point.attributes,
+            count: '1',
+            sum: Number(rec.value),
+            explicitBounds: [],
+            bucketCounts: ['1'],
+          }],
+          aggregationTemporality: 1, // DELTA
+        },
+      });
     } else {
       metrics.push({
         name: rec.metricName,
@@ -278,21 +293,26 @@ function saveShipperState(stateDir, doc) {
 }
 
 async function inspectOtlpPartialSuccess(res, kind) {
+  // Propagate response-body read errors so truncated/disconnected 2xx responses remain retryable.
+  const text = typeof res.text === 'function' ? await res.text() : '';
+  const trimmed = text.trim();
+  if (!trimmed || !trimmed.startsWith('{')) return null;
+  let body;
   try {
-    const text = typeof res.text === 'function' ? await res.text() : '';
-    if (!text || !text.trim().startsWith('{')) return null;
-    const body = JSON.parse(text);
-    const ps = body?.partialSuccess;
-    if (!ps || typeof ps !== 'object') return null;
-    const rejected = Number(kind === 'metric' ? ps.rejectedDataPoints : ps.rejectedLogRecords) || 0;
-    if (rejected > 0) {
-      return {
-        reason: `otlp-partial-rejection-${kind}`,
-        rejectedCount: rejected,
-        errorMessage: typeof ps.errorMessage === 'string' ? ps.errorMessage.slice(0, 128) : null,
-      };
-    }
-  } catch { /* Non-JSON 2xx responses (e.g., VictoriaMetrics/VictoriaLogs JSONL 204) carry no partialSuccess object. */ }
+    body = JSON.parse(trimmed);
+  } catch {
+    return null;
+  }
+  const ps = body?.partialSuccess;
+  if (!ps || typeof ps !== 'object') return null;
+  const rejected = Number(kind === 'metric' ? ps.rejectedDataPoints : ps.rejectedLogRecords) || 0;
+  if (rejected > 0) {
+    return {
+      reason: `otlp-partial-rejection-${kind}`,
+      rejectedCount: rejected,
+      errorMessage: typeof ps.errorMessage === 'string' ? ps.errorMessage.slice(0, 128) : null,
+    };
+  }
   return null;
 }
 
@@ -305,15 +325,50 @@ function mergeBoundedGaps(existing, added) {
   return out;
 }
 
+async function postWithDeadline({ fetchImpl, url, headers, body, kind, timeoutMs }) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort(new Error(`Telemetry ${kind} push timed out after ${timeoutMs} ms`));
+  }, timeoutMs);
+  timer.unref();
+  try {
+    const res = await fetchImpl(url, {
+      method: 'POST',
+      headers,
+      body,
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      throw new Error(`${kind} push failed with HTTP ${res.status}`);
+    }
+    const psGap = await Promise.race([
+      inspectOtlpPartialSuccess(res, kind),
+      new Promise((_resolve, reject) => {
+        if (controller.signal.aborted) {
+          reject(controller.signal.reason || new Error(`Telemetry ${kind} response read timed out`));
+        } else {
+          controller.signal.addEventListener(
+            'abort',
+            () => reject(controller.signal.reason || new Error(`Telemetry ${kind} response read timed out`)),
+            { once: true },
+          );
+        }
+      }),
+    ]);
+    return { psGap };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /**
  * Ships bounded local NDJSON journal batches + backfill over authenticated Gateway Connector
  * HTTP endpoints (`metricsFormat: 'vm-jsonl'` -> VictoriaMetrics `/api/v1/import`,
  * `logsFormat: 'vl-jsonl'` -> VictoriaLogs `/insert/jsonline`; OTLP JSON optional for collectors).
- * - Honors telemetry opt-out and enforces `cfg.localRetentionDays` before exporting.
- * - Captures checkpointed journal loss counters (`droppedCount`, `evictedSegments`, `unreadGapCount`)
- *   and missing unshipped segments, persisting bounded gaps atomically alongside the shipper cursor.
- * - Reads strictly bounded byte windows from `startOff`, charging every scanned byte to `maxBytes`,
- *   and reports an explicit error if the first complete record exceeds `maxBytes`.
+ * - Honors telemetry opt-out and enforces `cfg.localRetentionDays` (segment + per-record) before exporting.
+ * - Reports evidence gaps only for genuine unshipped losses (dropped records, unread gaps, missing unshipped
+ *   segments, abandoned unterminated tails, invalid records) and persists gaps + N+1 loss fields atomically.
+ * - Applies an abortable deadline across both HTTP requests and response-body reads.
  */
 export async function shipJournalBackfill({
   stateDir = defaultTelemetryStateDir(),
@@ -325,6 +380,7 @@ export async function shipJournalBackfill({
   authHeader = null,
   maxRecords = DEFAULT_SHIP_MAX_RECORDS,
   maxBytes = DEFAULT_SHIP_MAX_BYTES,
+  timeoutMs = 30_000,
   clearObservationGaps = false,
   fetchImpl = globalThis.fetch,
   nowMs = Date.now(),
@@ -347,6 +403,9 @@ export async function shipJournalBackfill({
     throw new Error('fetch implementation is required for telemetry shipping');
   }
 
+  const safeTimeoutMs = Number.isFinite(timeoutMs) && timeoutMs >= 100 ? Math.floor(timeoutMs) : 30_000;
+  const retentionCutoffMs = nowMs - ((cfg.localRetentionDays || 7) * 86_400_000);
+
   // Enforce local age retention policy (`localRetentionDays`) before scanning segments so expired records are never exported.
   pruneLocalJournal(stateDir, { nowMs, ageOnly: true });
 
@@ -368,6 +427,7 @@ export async function shipJournalBackfill({
 
   const segments = listLocalSegments(stateDir);
   const survivingNames = new Set(segments.map(s => s.name));
+  const newestSegName = segments.length > 0 ? segments[segments.length - 1].name : null;
 
   const newGaps = [];
   const curDropped = journalState.droppedCount || 0;
@@ -377,19 +437,26 @@ export async function shipJournalBackfill({
   if (curDropped > (prevLoss.droppedCount || 0)) {
     newGaps.push({ reason: 'journal-dropped-records', delta: curDropped - (prevLoss.droppedCount || 0) });
   }
-  if (curEvicted > (prevLoss.evictedSegments || 0)) {
-    newGaps.push({ reason: 'journal-evicted-segments', delta: curEvicted - (prevLoss.evictedSegments || 0) });
-  }
   if (curUnread > (prevLoss.unreadGapCount || 0)) {
     newGaps.push({ reason: 'journal-unread-gaps', delta: curUnread - (prevLoss.unreadGapCount || 0) });
   }
+  // Distinguish routine retention eviction of fully shipped segments from genuine unshipped evidence loss.
+  let vanishedFullyShipped = 0;
+  let vanishedUnshipped = 0;
   for (const [prevName, prevOff] of Object.entries(prevOffsets)) {
     if (!survivingNames.has(prevName)) {
       const knownSz = prevKnownSizes[prevName];
       if (!Number.isInteger(knownSz) || prevOff < knownSz) {
+        vanishedUnshipped++;
         newGaps.push({ segment: prevName, reason: 'missing-unshipped-segment' });
+      } else {
+        vanishedFullyShipped++;
       }
     }
+  }
+  const evictedDelta = curEvicted - (prevLoss.evictedSegments || 0);
+  if (evictedDelta > vanishedFullyShipped + vanishedUnshipped) {
+    newGaps.push({ reason: 'journal-evicted-unseen-segments', delta: evictedDelta - vanishedFullyShipped - vanishedUnshipped });
   }
 
   const metricRecords = [];
@@ -438,10 +505,11 @@ export async function shipJournalBackfill({
         // Charge scanned bytes even when no newline is present so corrupted files cannot spin unboundedly.
         const unscanned = slice.length - pos;
         totalScannedBytes += unscanned;
-        // If we started with a full budget window and still could not find the end of the first line,
-        // the complete record exceeds maxBytes -> surface an explicit budget error rather than returning nothing-new!
         if (pos === 0 && totalRecords === 0 && toRead >= maxBytes && startOff + slice.length < seg.size) {
           oversizedSegment = seg.name;
+        } else if (unscanned > 0 && (seg.name !== newestSegName || (seg.mtimeMs && seg.mtimeMs < nowMs - 60_000))) {
+          // Abandoned unterminated tail on a rotated or idle segment indicates incomplete evidence.
+          newGaps.push({ segment: seg.name, reason: 'unterminated-journal-tail', bytes: unscanned });
         }
         break;
       }
@@ -458,6 +526,12 @@ export async function shipJournalBackfill({
         newGaps.push({ segment: seg.name, reason: parsed.reason });
         continue;
       }
+      // Enforce per-record localRetentionDays cutoff before enqueueing so old records inside a cutoff-day segment are never exported.
+      const recTsMs = Date.parse(parsed.record.ts);
+      if (Number.isFinite(recTsMs) && recTsMs < retentionCutoffMs) {
+        newGaps.push({ segment: seg.name, reason: 'expired-before-ship' });
+        continue;
+      }
       if (parsed.record.kind === 'metric') metricRecords.push(parsed.record);
       else if (parsed.record.kind === 'event') logRecords.push(parsed.record);
       totalRecords++;
@@ -465,7 +539,9 @@ export async function shipJournalBackfill({
     nextOffsets[seg.name] = startOff + consumed;
   }
 
+  // Preserve unknown compatible N+1 fields inside checkpointedLoss.
   const nextCheckpointedLoss = {
+    ...prevLoss,
     droppedCount: curDropped,
     evictedSegments: curEvicted,
     unreadGapCount: curUnread,
@@ -528,15 +604,14 @@ export async function shipJournalBackfill({
     const body = isVmJsonl
       ? encodeVictoriaMetricsJsonl(metricRecords, { machineId, writerId: identity.writerId })
       : JSON.stringify(encodeOtlpMetricsBatch(metricRecords, { machineId, writerId: identity.writerId }));
-    const res = await fetchImpl(metricsEndpoint, {
-      method: 'POST',
+    const { psGap } = await postWithDeadline({
+      fetchImpl,
+      url: metricsEndpoint,
       headers: { ...baseHeaders, 'content-type': isVmJsonl ? 'application/x-ndjson' : 'application/json' },
       body,
+      kind: 'metric',
+      timeoutMs: safeTimeoutMs,
     });
-    if (!res.ok) {
-      throw new Error(`Metrics push failed with HTTP ${res.status}`);
-    }
-    const psGap = await inspectOtlpPartialSuccess(res, 'metric');
     if (psGap) {
       rejectedMetrics = psGap.rejectedCount;
       endpointGaps.push(psGap);
@@ -548,15 +623,14 @@ export async function shipJournalBackfill({
     const body = isVlJsonl
       ? encodeVictoriaLogsJsonl(logRecords, { machineId, writerId: identity.writerId })
       : JSON.stringify(encodeOtlpLogsBatch(logRecords, { machineId, writerId: identity.writerId }));
-    const res = await fetchImpl(logsEndpoint, {
-      method: 'POST',
+    const { psGap } = await postWithDeadline({
+      fetchImpl,
+      url: logsEndpoint,
       headers: { ...baseHeaders, 'content-type': isVlJsonl ? 'application/stream+json' : 'application/json' },
       body,
+      kind: 'log',
+      timeoutMs: safeTimeoutMs,
     });
-    if (!res.ok) {
-      throw new Error(`Logs push failed with HTTP ${res.status}`);
-    }
-    const psGap = await inspectOtlpPartialSuccess(res, 'log');
     if (psGap) {
       rejectedLogs = psGap.rejectedCount;
       endpointGaps.push(psGap);
@@ -599,16 +673,19 @@ export async function shipJournalBackfill({
 }
 
 /**
- * Evaluates candidate-bound pilot health from live Gateway telemetry observations and emits a
- * Gantry-compatible `squawk` verdict for automated `stable-squawk` promotion gating.
- * - Requires an EXACT requested `release.track` match (rejecting records with missing track).
- * - Resolves canonical pilot identity strictly from trusted Gateway/cohort metadata (`resolvePilotId`
- *   or `trustedPilots` matching `installationId`), NEVER trusting arbitrary payload machineId/writerId.
+ * Evaluates candidate-bound pilot health from authenticated live Gateway telemetry observations
+ * and emits a Gantry-compatible `squawk` verdict for automated `stable-squawk` promotion gating.
+ * - Matches exact artifact identity (`candidateRevision`, `track`, and when supplied `candidateSuite` / `candidateDigest`).
+ * - Applies observation-window bounds (`sinceMs` / `maxAgeMs`) consistently to BOTH failures and readiness.
+ * - Authenticates the telemetry sender strictly from trusted transport metadata (`resolvePilotId` or
+ *   `rec._authenticatedSender` / `rec.authenticatedSender` checked against `trustedPilots`), NEVER trusting
+ *   producer-supplied payload `installationId` / `machineId` fields alone.
  * - Excludes archive-only or unknown provenance from authorizing promotion (`visions/telemetry.md`).
- * - Fails closed on any evidence gaps or any candidate failure observation.
  */
 export function evaluateCandidateTelemetryHealth(records, {
   candidateRevision,
+  candidateSuite = null,
+  candidateDigest = null,
   track = 'current',
   minPilots = 1,
   gaps = [],
@@ -621,6 +698,7 @@ export function evaluateCandidateTelemetryHealth(records, {
   if (typeof candidateRevision !== 'string' || candidateRevision.trim().length === 0) {
     throw new Error('candidateRevision is required to evaluate candidate telemetry health');
   }
+  const normCandidateRev = candidateRevision.trim().toLowerCase();
   const safeMinPilots = Number.isInteger(minPilots) && minPilots >= 1 ? minPilots : 1;
   const windowStartMs = Number.isFinite(sinceMs) ? sinceMs : (nowMs - maxAgeMs);
 
@@ -634,18 +712,27 @@ export function evaluateCandidateTelemetryHealth(records, {
 
   for (const rec of (records || [])) {
     if (!rec || typeof rec !== 'object') continue;
-    if (rec.release?.revision !== candidateRevision) continue;
-    // Require exact requested track match — records missing `release.track` MUST NOT satisfy track-scoped gating.
+    const recRev = typeof rec.release?.revision === 'string' ? rec.release.revision.trim().toLowerCase() : null;
+    if (recRev !== normCandidateRev) continue;
+    // Require exact requested track, suite, and artifact digest matches when specified.
     if (track && rec.release?.track !== track) continue;
+    if (candidateSuite && rec.release?.suite !== candidateSuite) continue;
+    if (candidateDigest && rec.release?.digest !== candidateDigest) continue;
+
+    // Apply observation-window bounds consistently to BOTH failure and readiness evidence.
+    const tsMs = typeof rec.ts === 'string' ? Date.parse(rec.ts) : NaN;
+    const isInWindow = Number.isFinite(tsMs) && tsMs >= windowStartMs && tsMs <= nowMs + 300_000;
+    if (!isInWindow) continue;
+
     matching.push(rec);
 
-    // Failures from ANY source (live, local, or archive) still block promotion!
+    // Failures inside the observation window from any source still block promotion!
     if (isPriorityFailureRecord(rec) || rec.attrs?.squawking === true) {
       blockingReasons.push({
         severity: 'block',
         code: rec.failureCode || rec.eventType || 'telemetry-failure',
         component: rec.component || 'telemetry',
-        detail: `Candidate ${candidateRevision} reported ${rec.outcome || rec.severity || 'failure'} (${rec.eventType || rec.metricName || 'event'})`,
+        detail: `Candidate ${normCandidateRev} reported ${rec.outcome || rec.severity || 'failure'} (${rec.eventType || rec.metricName || 'event'})`,
       });
       continue;
     }
@@ -656,21 +743,22 @@ export function evaluateCandidateTelemetryHealth(records, {
       continue;
     }
 
-    // Resolve canonical pilot identity strictly from trusted cohort/Gateway metadata, never untrusted payload fields.
+    // Resolve pilot identity ONLY from authenticated transport binding, never producer-supplied payload IDs.
     let pilotIdentity = null;
     if (typeof resolvePilotId === 'function') {
       const resolved = resolvePilotId(rec);
       if (typeof resolved === 'string' && resolved.trim().length > 0) pilotIdentity = resolved.trim();
-    } else if (trustedSet && typeof rec.installationId === 'string' && trustedSet.has(rec.installationId)) {
-      pilotIdentity = rec.installationId;
+    } else if (trustedSet) {
+      const authSender = rec._authenticatedSender || rec.authenticatedSender || null;
+      if (typeof authSender === 'string' && trustedSet.has(authSender)) {
+        pilotIdentity = authSender;
+      }
     }
 
-    const tsMs = typeof rec.ts === 'string' ? Date.parse(rec.ts) : NaN;
-    const isFresh = Number.isFinite(tsMs) && tsMs >= windowStartMs && tsMs <= nowMs + 300_000;
     const isAffirmative = rec.kind === 'event'
       && rec.outcome === 'ok'
       && AFFIRMATIVE_READINESS_EVENTS.has(rec.eventType);
-    if (isFresh && isAffirmative && pilotIdentity) {
+    if (isAffirmative && pilotIdentity) {
       readyPilots.add(pilotIdentity);
     }
   }
