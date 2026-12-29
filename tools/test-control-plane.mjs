@@ -1656,13 +1656,16 @@ test('Location-agnostic session state export/import and cross-host sessions.resu
     });
 
     const rpcLog = [];
+    let targetOnline = true;
     const cp = createControlPlane({
       stateStore: store,
       listLiveProviders: () => [
         { service: 'ahp-host', role: 'provider', machineId: 'node-a', generation: 1 },
         { service: 'ahp-host-control', role: 'provider', machineId: 'node-a', generation: 1 },
-        { service: 'ahp-host', role: 'provider', machineId: 'node-b', generation: 1 },
-        { service: 'ahp-host-control', role: 'provider', machineId: 'node-b', generation: 1 },
+        ...(targetOnline ? [
+          { service: 'ahp-host', role: 'provider', machineId: 'node-b', generation: 1 },
+          { service: 'ahp-host-control', role: 'provider', machineId: 'node-b', generation: 1 },
+        ] : []),
         { service: 'venue', role: 'provider', machineId: 'alloc-1', generation: 1 },
       ],
       openHubStream: async ({ service, machineId }) => {
@@ -1678,7 +1681,7 @@ test('Location-agnostic session state export/import and cross-host sessions.resu
             end() {},
             write(buf) {
               const req = JSON.parse(buf.toString('utf8').trim());
-              rpcLog.push({ service, machineId, op: req.op });
+              rpcLog.push({ service, machineId, op: req.op, transferId: req.transferId || null });
               let reply = { ok: true };
               if (req.op === 'session.state.export') reply = { ok: true, ...exported };
               else if (req.op === 'session.state.import') reply = { ok: true, written: req.files.length, totalBytes: exported.totalBytes };
@@ -1697,6 +1700,25 @@ test('Location-agnostic session state export/import and cross-host sessions.resu
     assert.equal(activeErr.ok, false);
     assert.equal(activeErr.code, 'conflict');
 
+    // Pre-transfer interrupted fence (migrationStateTransferred: false) with offline target is cleared by sessions.stop
+    // so the preserved source session can be recovered on host-a.
+    store.updateSessionStatus(sid, {
+      status: 'suspended',
+      metadata: {
+        ...(store.getSession(sid)?.metadata || {}),
+        pendingMigrationTargetHostId: 'host-b',
+        migrationStateTransferred: false,
+        migrationTransferId: 'tx-interrupted-1',
+      },
+    });
+    targetOnline = false;
+    const stopInterrupted = await cp.dispatch({ op: 'sessions.stop', params: { sessionId: sid, reason: 'abort-pre-transfer' } }, actor);
+    assert.equal(stopInterrupted.ok, true);
+    assert.equal(stopInterrupted.result.session.metadata.pendingMigrationTargetHostId, null);
+    assert.equal(stopInterrupted.result.session.metadata.migrationTransferId, null);
+    targetOnline = true;
+    rpcLog.length = 0;
+
     // Suspend session, then migrate to host-b in one call!
     store.updateSessionStatus(sid, { status: 'suspended' });
     const mig = await cp.dispatch({ op: 'sessions.resume', params: { sessionId: sid, targetHostId: 'host-b', reattachVenues: true } }, actor);
@@ -1705,12 +1727,14 @@ test('Location-agnostic session state export/import and cross-host sessions.resu
     assert.equal(mig.result.session.machineId, 'node-b');
     assert.equal(mig.result.session.metadata.hostId, 'host-b');
     assert.equal(mig.result.session.metadata.previousHostId, 'host-a');
+    assert.equal(mig.result.session.metadata.migrationTransferId, null);
     assert.equal(mig.result.attachments.length, 1);
     assert.equal(mig.result.attachments[0].status, 'attached');
     assert.deepEqual(
       rpcLog.map(r => `${r.machineId}:${r.op}`),
       ['node-a:session.state.export', 'node-b:session.state.import', 'node-b:session.resume', 'alloc-1:venue.attach'],
     );
+    assert.ok(rpcLog[1].transferId && rpcLog[1].transferId.length >= 16, 'session.state.import must receive a unique transferId');
     store.close();
   } finally {
     rmSync(tmp, { recursive: true, force: true });

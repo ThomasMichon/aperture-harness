@@ -1478,6 +1478,7 @@ export function createControlPlane({
             }
             const transferCompleted = latestBeforeWrite.metadata?.migrationStateTransferred === true;
             const canReconcilePending = Boolean(pendingMigHostId && pendingMigSuspended && transferCompleted);
+            const shouldClearPending = !pendingMigHostId || canReconcilePending || !transferCompleted;
             const promotedTargetRec = canReconcilePending ? store.getHost(pendingMigHostId) : null;
             const effectiveHostSuspended = promotedTargetRec
               ? pendingMigSuspended
@@ -1491,8 +1492,8 @@ export function createControlPlane({
                 hostRole: promotedTargetRec.role,
                 previousHostId: hostId,
               } : {}),
-              pendingMigrationTargetHostId: (!pendingMigHostId || canReconcilePending) ? null : pendingMigHostId,
-              ...(canReconcilePending ? { migrationStateTransferred: false } : {}),
+              pendingMigrationTargetHostId: shouldClearPending ? null : pendingMigHostId,
+              ...(shouldClearPending ? { migrationStateTransferred: false, migrationTransferId: null } : {}),
               hostSuspended: effectiveHostSuspended,
               suspendedAt: new Date().toISOString(),
               suspendReason: typeof params.reason === 'string' && params.reason.trim() ? params.reason.trim().slice(0, 256) : 'operator-stop',
@@ -1568,7 +1569,11 @@ export function createControlPlane({
               && pendingTargetHostId === hostRec.hostId
               && sess.metadata?.migrationStateTransferred === true,
             );
-            if (migrating && pendingTargetHostId !== hostRec.hostId) {
+            let migrationTransferId = typeof sess.metadata?.migrationTransferId === 'string' && sess.metadata.migrationTransferId.trim()
+              ? sess.metadata.migrationTransferId.trim()
+              : null;
+            if (migrating && !alreadyTransferredToTarget && (pendingTargetHostId !== hostRec.hostId || !migrationTransferId)) {
+              migrationTransferId = randomUUID();
               // Durably fence the pending migration destination BEFORE exporting state from sourceHost
               // so a reconnecting client cannot resume the source Host while transfer is in flight.
               store.updateSessionStatus(sid, {
@@ -1577,6 +1582,7 @@ export function createControlPlane({
                   ...(store.getSession(sid)?.metadata || {}),
                   pendingMigrationTargetHostId: hostRec.hostId,
                   migrationStateTransferred: false,
+                  migrationTransferId,
                 },
               });
             }
@@ -1637,6 +1643,7 @@ export function createControlPlane({
                       op: 'session.state.import',
                       sessionId: sid,
                       files: exported.files,
+                      ...(migrationTransferId ? { transferId: migrationTransferId } : {}),
                       ...(typeof exported.bundleSha256 === 'string' ? { bundleSha256: exported.bundleSha256 } : {}),
                     },
                     timeoutMs: 30_000,
@@ -1652,6 +1659,7 @@ export function createControlPlane({
                     ...(store.getSession(sid)?.metadata || {}),
                     pendingMigrationTargetHostId: hostRec.hostId,
                     migrationStateTransferred: true,
+                    migrationTransferId,
                   },
                 });
               } catch (transferErr) {
@@ -1663,6 +1671,7 @@ export function createControlPlane({
                       ...(store.getSession(sid)?.metadata || {}),
                       pendingMigrationTargetHostId: null,
                       migrationStateTransferred: false,
+                      migrationTransferId: null,
                     },
                   });
                 } catch {}
@@ -1690,6 +1699,8 @@ export function createControlPlane({
             const resumedMeta = {
               ...(latestBeforeWrite.metadata || {}),
               pendingMigrationTargetHostId: null,
+              migrationStateTransferred: false,
+              migrationTransferId: null,
               hostSuspended: false,
               ...(migrating ? {
                 hostId: hostRec.hostId,

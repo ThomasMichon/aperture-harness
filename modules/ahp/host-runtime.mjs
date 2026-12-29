@@ -37,6 +37,52 @@ function computeStateBundleSha256(files) {
   return h.digest('hex');
 }
 
+function readImportTransferLedger(baseDir, sessionId) {
+  const sid = assertSafeSessionDirId(sessionId);
+  const absBase = resolve(baseDir);
+  assertNotSymlinkIfExists(absBase, 'state base directory');
+  const ledgerDir = resolve(absBase, 'aperture-import-ledger');
+  assertNotSymlinkIfExists(ledgerDir, 'import ledger directory');
+  const ledgerPath = resolve(ledgerDir, `${sid}.json`);
+  const st = assertNotSymlinkIfExists(ledgerPath, 'import ledger file');
+  if (!st || !st.isFile()) return { transfers: [], lastBundleSha256: null };
+  try {
+    const parsed = JSON.parse(readFileSync(ledgerPath, 'utf8'));
+    const transfers = Array.isArray(parsed?.transfers)
+      ? parsed.transfers.filter(t => t && typeof t.transferId === 'string' && typeof t.bundleSha256 === 'string')
+      : [];
+    return {
+      transfers,
+      lastBundleSha256: typeof parsed?.lastBundleSha256 === 'string' ? parsed.lastBundleSha256 : null,
+    };
+  } catch {
+    return { transfers: [], lastBundleSha256: null };
+  }
+}
+
+function recordImportTransferLedger(baseDir, sessionId, { transferId = null, bundleSha256 }) {
+  const sid = assertSafeSessionDirId(sessionId);
+  const absBase = resolve(baseDir);
+  assertNotSymlinkIfExists(absBase, 'state base directory');
+  const ledgerDir = resolve(absBase, 'aperture-import-ledger');
+  assertNotSymlinkIfExists(ledgerDir, 'import ledger directory');
+  mkdirSync(ledgerDir, { recursive: true, mode: 0o700 });
+  const ledger = readImportTransferLedger(absBase, sid);
+  const transfers = [...ledger.transfers];
+  if (transferId) {
+    const existingIdx = transfers.findIndex(t => t.transferId === transferId);
+    const entry = { transferId, bundleSha256, importedAt: new Date().toISOString() };
+    if (existingIdx >= 0) transfers[existingIdx] = entry;
+    else transfers.push(entry);
+  }
+  const bounded = transfers.slice(-64);
+  const ledgerPath = resolve(ledgerDir, `${sid}.json`);
+  assertNotSymlinkIfExists(ledgerPath, 'import ledger file');
+  const tmpPath = resolve(ledgerDir, `.${sid}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`);
+  writeFileSync(tmpPath, JSON.stringify({ transfers: bounded, lastBundleSha256: bundleSha256 }, null, 2), { encoding: 'utf8', mode: 0o600 });
+  renameSync(tmpPath, ledgerPath);
+}
+
 /**
  * Recovers any interrupted two-step session directory swap (`.import-backup-<sid>-*` / `.import-stage-<sid>-*`)
  * if the Host process crashed between moving an old session out of the way and renaming the new stage in.
@@ -893,8 +939,10 @@ export async function startProductionAhpHost({
   const approveAll = async () => ({ kind: 'approved' });
   const sessionCache = new Map(); // sessionId -> { sessionId, sessionUri, session, published }
   const idempotencyMap = new Map(); // idempotencyKey -> sessionId
-  const importedBundles = new Map(); // sessionId -> bundleSha256 (for idempotent migration retries)
   const sessionOpQueues = new Map(); // sessionId -> Promise tail (strictly serializes resume/publish/suspend/close/export/import)
+  const sendDeduper = createSendDeduplicator();
+  let hostDraining = false;
+  const activeSendPromises = new Set();
 
   function withSessionOpLock(sid, fn) {
     const prev = sessionOpQueues.get(sid) || Promise.resolve();
@@ -1247,10 +1295,6 @@ export async function startProductionAhpHost({
   });
 
   // 2. Register NDJSON Host control RPC provider (`ping`, `session.create`, `session.close`, `host.drain`), gated strictly to Hub mediation.
-  const sendDeduper = createSendDeduplicator();
-  let hostDraining = false;
-  const activeSendPromises = new Set();
-
   async function handleControlRpc(req) {
     if (!req || typeof req !== 'object') return { ok: false, message: 'Invalid Host control request' };
     try {
@@ -1412,8 +1456,23 @@ export async function startProductionAhpHost({
         if (reqSha && reqSha !== actualSha) {
           return { ok: false, code: 'digest-mismatch', message: `Bundle digest mismatch for session "${sid}"` };
         }
+        const transferId = typeof req.transferId === 'string' && req.transferId.trim() ? req.transferId.trim().slice(0, 128) : null;
         return await withSessionOpLock(sid, async () => {
-          if (importedBundles.get(sid) === actualSha) {
+          const ledger = readImportTransferLedger(absBaseDir, sid);
+          if (transferId) {
+            const prior = ledger.transfers.find(t => t.transferId === transferId);
+            if (prior) {
+              if (prior.bundleSha256 !== actualSha) {
+                return {
+                  ok: false,
+                  code: 'transfer-conflict',
+                  message: `Transfer "${transferId}" for session "${sid}" was already accepted with a different bundle digest`,
+                };
+              }
+              log({ event: 'host-session-state-import-deduplicated', hostId, sessionId: sid, transferId, bundleSha256: actualSha });
+              return { ok: true, sessionId: sid, transferId, bundleSha256: actualSha, deduplicated: true, alreadyActive: sessionCache.has(sid), written: 0, totalBytes: 0 };
+            }
+          } else if (ledger.lastBundleSha256 === actualSha || ledger.transfers.some(t => t.bundleSha256 === actualSha)) {
             log({ event: 'host-session-state-import-deduplicated', hostId, sessionId: sid, bundleSha256: actualSha });
             return { ok: true, sessionId: sid, bundleSha256: actualSha, deduplicated: true, alreadyActive: sessionCache.has(sid), written: 0, totalBytes: 0 };
           }
@@ -1421,9 +1480,9 @@ export async function startProductionAhpHost({
             return { ok: false, code: 'session-active', message: `Session "${sid}" is already active on "${hostId}"` };
           }
           const imported = importSessionStateFiles(absBaseDir, sid, req.files);
-          importedBundles.set(sid, imported.bundleSha256);
-          log({ event: 'host-session-state-imported', hostId, sessionId: sid, written: imported.written, totalBytes: imported.totalBytes });
-          return { ok: true, ...imported };
+          recordImportTransferLedger(absBaseDir, sid, { transferId, bundleSha256: imported.bundleSha256 });
+          log({ event: 'host-session-state-imported', hostId, sessionId: sid, ...(transferId ? { transferId } : {}), written: imported.written, totalBytes: imported.totalBytes });
+          return { ok: true, ...(transferId ? { transferId } : {}), ...imported };
         });
       }
       if (req.op === 'session.resume') {
