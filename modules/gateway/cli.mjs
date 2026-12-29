@@ -891,7 +891,7 @@ export async function main(argv) {
         : (forgeEnabled
           ? (forgeCfg?.storePath
             ? resolve(forgeCfg.storePath)
-            : (statePath ? join(dirname(resolve(statePath)), 'forges.sqlite') : null))
+            : (statePath ? `${resolve(statePath)}.forges.sqlite` : null))
           : null);
 
       const hub = createGatewayHub({

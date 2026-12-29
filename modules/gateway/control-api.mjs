@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { generateApertureCodename, isApertureCodename } from './codenames.mjs';
+import { runWithForgeRequestContext } from './forge-adapters.mjs';
 import { openPipeStream } from './ssh-bridge.mjs';
 import { assertValidVenuePrefix } from './state-ahp.mjs';
 import { isAdminActor } from './state-service.mjs';
@@ -673,7 +674,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
     op: 'prs.get',
     mcpName: 'aperture_prs_get',
     mutating: false,
-    description: 'Read a normalized pull request conversation snapshot (read-only; never triggers forge writes or claim mutations).',
+    description: 'Read a stored pull request snapshot. Refreshing from the forge requires Gateway write access and does not settle claims.',
     inputSchema: {
       type: 'object',
       required: ['prId'],
@@ -737,8 +738,8 @@ export const CONTROL_OPERATIONS = Object.freeze([
   {
     op: 'prs.wait',
     mcpName: 'aperture_prs_wait',
-    mutating: false,
-    description: 'Cursor-based coalesced wait for pull request comments, review verdicts, check updates, or merge/close events.',
+    mutating: true,
+    description: 'Wait for pull request events and refresh the snapshot. Requires Gateway write access because refresh can settle claims.',
     inputSchema: {
       type: 'object',
       required: ['prId'],
@@ -914,7 +915,7 @@ export function createControlPlane({
     return () => sseListeners.delete(fn);
   }
 
-  function authorizeControlRequest({ op, actor }) {
+  function authorizeControlRequest({ op, actor, refresh = false }) {
     const spec = OP_MAP.get(op);
     if (!spec) {
       throw new StateStoreError('unknown-op', `Unknown gateway-control operation: ${String(op)}`);
@@ -928,7 +929,7 @@ export function createControlPlane({
       }
     }
     const admin = isAdminActor(actor, statePolicy);
-    if (!spec.mutating) return { admin, spec };
+    if (!spec.mutating && !(op === 'prs.get' && refresh)) return { admin, spec };
 
     const roles = Array.isArray(actor.roles) ? actor.roles : [];
     const readOnlyRoles = Array.isArray(statePolicy.readOnlyRoles) && statePolicy.readOnlyRoles.length
@@ -1121,7 +1122,14 @@ export function createControlPlane({
     return { sess, hostRec, hostControlService };
   }
 
-  async function dispatch(request, actor) {
+  function dispatch(request, actor, { signal } = {}) {
+    if (typeof request?.op === 'string' && request.op.startsWith('prs.')) {
+      return runWithForgeRequestContext({ actor }, () => dispatchRequest(request, actor, signal));
+    }
+    return dispatchRequest(request, actor, signal);
+  }
+
+  async function dispatchRequest(request, actor, signal) {
     try {
       if (!isPlainObject(request)) {
         throw new StateStoreError('invalid-input', 'Control request must be a JSON object');
@@ -1132,7 +1140,7 @@ export function createControlPlane({
         throw new StateStoreError('invalid-input', 'Control request params must be a JSON object');
       }
 
-      const { admin } = authorizeControlRequest({ op, actor });
+      const { admin } = authorizeControlRequest({ op, actor, refresh: Boolean(params.refresh) });
       const store = requireStore();
       let result;
 
@@ -3466,6 +3474,12 @@ export function createControlPlane({
             throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing forge mutation');
           }
           if (params.explicitBinding !== undefined) throw new StateStoreError('forbidden', 'Overriding repository Vault accountBinding via explicitBinding is not permitted');
+          const session = typeof params.threadId === 'string' ? store.getSession(params.threadId) : null;
+          if (session) {
+            if (session.status === 'closed') throw new StateStoreError('invalid-state', 'Cannot assign a PR to a closed Thread');
+            assertMachineAuthorized(session.machineId, actor, admin);
+            assertOwnedOrAdmin(session, actor, admin, `Thread "${params.threadId}"`);
+          }
           const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
           if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
           const { explicitBinding: _eb, ...safeParams } = params;
@@ -3561,6 +3575,7 @@ export function createControlPlane({
             sinceCursor: params.sinceCursor ?? 0,
             until: params.until || 'any',
             timeoutMs: Math.min(60_000, Math.max(50, Number(params.timeoutMs || 5000))),
+            signal,
           });
           break;
         }
@@ -3777,6 +3792,7 @@ export function createControlPlane({
 
   function createStreamSession({ actor, sendData, closeStream }) {
     let closed = false;
+    const controller = new AbortController();
     let queued = 0;
     let chain = Promise.resolve();
     const parser = createNdjsonLineParser({
@@ -3784,6 +3800,7 @@ export function createControlPlane({
       onOversized() {
         if (closed) return;
         closed = true;
+        controller.abort();
         try {
           sendData(Buffer.from(`${JSON.stringify({ ok: false, id: null, code: 'frame-too-large', message: 'Control request exceeds size limit' })}\n`, 'utf8'));
         } catch {}
@@ -3811,7 +3828,7 @@ export function createControlPlane({
         chain = chain.then(async () => {
           queued = Math.max(0, queued - 1);
           if (closed) return;
-          const reply = await dispatch(req, actor);
+          const reply = await dispatch(req, actor, { signal: controller.signal });
           if (closed) return;
           try {
             sendData(Buffer.from(`${JSON.stringify(reply)}\n`, 'utf8'));
@@ -3824,7 +3841,7 @@ export function createControlPlane({
     });
     return {
       onData(chunk) { if (!closed) parser.push(chunk); },
-      onClose() { closed = true; parser.halt(); },
+      onClose() { closed = true; controller.abort(); parser.halt(); },
     };
   }
 

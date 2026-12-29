@@ -475,11 +475,11 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       logEl.textContent = (new Date().toISOString().slice(11, 19) + ' ' + line + '\\n' + logEl.textContent).slice(0, 8000);
     }
 
-    async function rpc(op, params = {}) {
+    async function rpc(op, params = {}, signal) {
       const headers = { 'Content-Type': 'application/json', 'X-Aperture-CSRF': '1' };
       if (launchToken) headers['X-Aperture-Launch-Token'] = launchToken;
       else if (directBearer) headers['Authorization'] = 'Bearer ' + directBearer;
-      const res = await fetch('/api/v1/rpc', { method: 'POST', credentials: 'same-origin', headers, body: JSON.stringify({ op, params }) });
+      const res = await fetch('/api/v1/rpc', { method: 'POST', credentials: 'same-origin', headers, body: JSON.stringify({ op, params }), signal });
       if (res.status === 401 && !launchToken && !directBearer) {
         if (uiAuthMode === 'sso') {
           throw new Error('Browser SSO authentication failed or expired (HTTP 401); reload the page to sign in again.');
@@ -487,7 +487,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
         const entered = window.prompt('Enter Gateway Bearer token (kept in memory only):') || '';
         if (entered.trim()) {
           directBearer = entered.trim();
-          return rpc(op, params);
+          return rpc(op, params, signal);
         }
       }
       const data = await res.json();
@@ -628,6 +628,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       viewWb.classList.toggle('active', which === 'workbench');
       viewTopo.classList.toggle('active', which === 'topology');
       viewObs.classList.toggle('active', which === 'observatory');
+      updatePrDrawerVisibility();
       if (which === 'topology') renderTopology();
     }
     tabWb.addEventListener('click', () => selectTab('workbench'));
@@ -981,6 +982,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       showAlert('chat-error', '');
       document.getElementById('empty-state').style.display = 'none';
       document.getElementById('chat-shell').classList.add('active');
+      updatePrDrawerVisibility();
       transcriptEl.replaceChildren();
       chatInputEl.value = uiGet('draft.' + sessionId, '');
       chatInputEl.disabled = true;
@@ -1357,6 +1359,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
 
         renderSessionList();
         renderSelectedWorktrees(snap);
+        updatePrDrawerVisibility();
         renderPrConversationsDrawer();
         if (activeTab === 'topology') renderTopology();
 
@@ -1401,45 +1404,74 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
     }
 
     // --- PRs-as-Conversations Drawer (Phase 8.2: GitHub / ADO / Gitea) ---
-    const activePrWatchers = new Map();
-    function ensurePrDrawerWatcher(prId) {
-      if (activePrWatchers.has(prId)) return;
-      let cursor = 0;
-      const state = { active: true };
-      activePrWatchers.set(prId, state);
+    const prDrawer = document.getElementById('pr-conversations-drawer');
+    const prCursors = new Map();
+    let prView = null;
+    let visiblePrIds = [];
+    let prWait = null;
+    function stopPrDrawer() {
+      prView?.controller.abort();
+      prView = null;
+      visiblePrIds = [];
+      prCursors.clear();
+    }
+    function updatePrDrawerVisibility() {
+      const visible = prDrawer.open && activeTab === 'workbench' && !document.hidden
+        && chatSessionId && chatSessionStatus !== 'closed'
+        && document.getElementById('chat-shell').classList.contains('active');
+      if (prView && (!visible || prView.sessionId !== chatSessionId)) {
+        stopPrDrawer();
+      }
+      if (visible && !prView) {
+        prView = { sessionId: chatSessionId, controller: new AbortController(), next: 0 };
+        renderPrConversationsDrawer();
+      }
+    }
+    prDrawer.addEventListener('toggle', updatePrDrawerVisibility);
+    window.addEventListener('pagehide', stopPrDrawer);
+    window.addEventListener('pageshow', updatePrDrawerVisibility);
+    function startPrDrawerWait(view) {
+      if (prWait || !visiblePrIds.length || view.controller.signal.aborted) return;
+      const { signal } = view.controller;
+      const prId = visiblePrIds[view.next++ % visiblePrIds.length];
+      prWait = true;
       (async () => {
-        while (state.active) {
-          try {
-            const w = await rpc('prs.wait', { prId, sinceCursor: cursor, until: 'any', timeoutMs: 25000 });
-            if (!state.active) break;
-            if (typeof w?.cursor === 'number' && w.cursor > cursor) cursor = w.cursor;
-            if (Array.isArray(w?.events) && w.events.length > 0) {
-              renderPrConversationsDrawer({ refresh: false });
-            }
-          } catch {
-            await new Promise(r => setTimeout(r, 5000));
+        try {
+          const cursor = prCursors.get(prId) || 0;
+          const w = await rpc('prs.wait', { prId, sinceCursor: cursor, until: 'any', timeoutMs: 5000 }, signal);
+          if (signal.aborted) return;
+          if (typeof w?.cursor === 'number' && w.cursor > cursor) prCursors.set(prId, w.cursor);
+          if (w?.events?.length) await renderPrConversationsDrawer();
+        } catch {
+          if (!signal.aborted) await new Promise(resolve => {
+            const done = () => { clearTimeout(timer); signal.removeEventListener('abort', done); resolve(); };
+            const timer = setTimeout(done, 5000);
+            signal.addEventListener('abort', done, { once: true });
+          });
+        } finally {
+          prWait = null;
+          if (prView) {
+            startPrDrawerWait(prView);
           }
         }
       })();
     }
 
-    async function renderPrConversationsDrawer({ refresh = false } = {}) {
+    async function renderPrConversationsDrawer() {
+      const view = prView;
+      if (!view || view.loading || view.controller.signal.aborted) return;
+      const { signal } = view.controller;
       const listEl = document.getElementById('pr-conversations-list');
       const sumEl = document.getElementById('pr-drawer-summary');
       if (!listEl || !sumEl) return;
+      view.loading = true;
       try {
-        const res = await rpc('prs.list', { state: 'open', limit: 25 });
-        let prs = Array.isArray(res?.prs) ? res.prs : [];
-        if (refresh && prs.length > 0) {
-          await Promise.allSettled(prs.slice(0, 10).map(p => rpc('prs.get', { prId: p.prId, refresh: true })));
-          const refreshed = await rpc('prs.list', { state: 'open', limit: 25 });
-          prs = Array.isArray(refreshed?.prs) ? refreshed.prs : prs;
-        }
-        const openIds = new Set(prs.map(p => p.prId));
-        for (const [id, st] of activePrWatchers.entries()) {
-          if (!openIds.has(id)) { st.active = false; activePrWatchers.delete(id); }
-        }
-        for (const pr of prs) ensurePrDrawerWatcher(pr.prId);
+        const res = await rpc('prs.list', { state: 'open', threadId: view.sessionId, limit: 25 }, signal);
+        if (signal.aborted) return;
+        const prs = Array.isArray(res?.prs) ? res.prs : [];
+        visiblePrIds = prs.map(p => p.prId);
+        for (const id of prCursors.keys()) if (!visiblePrIds.includes(id)) prCursors.delete(id);
+        startPrDrawerWait(view);
         sumEl.textContent = prs.length + ' open';
         if (prs.length === 0) {
           listEl.replaceChildren(el('div', 'No open pull requests tracked in Gateway.', 'pill'));
@@ -1462,7 +1494,9 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
           return card;
         }));
       } catch {
-        sumEl.textContent = 'unavailable';
+        if (!signal.aborted) sumEl.textContent = 'unavailable';
+      } finally {
+        view.loading = false;
       }
     }
 
@@ -1989,6 +2023,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       }, delayMs);
     }
     document.addEventListener('visibilitychange', () => {
+      updatePrDrawerVisibility();
       if (!document.hidden) refresh();
     });
 

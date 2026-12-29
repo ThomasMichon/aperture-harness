@@ -94,28 +94,28 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
 
     // 2. Deterministic 4-level Vault accountBinding precedence (zero ambient auth switching)
     const bindings = {
-      'github:github.com/exampleorg/app': 'vault:github/exact-app',
-      'github:github.com/exampleorg/*': 'vault:github/org-emu',
-      'github:github.com': 'vault:github/personal',
-      'ado:dev.azure.com/contosoorg/*': 'vault:ado/corp',
+      'github:github.com/exampleorg/app': 'vault:github-exact-app',
+      'github:github.com/exampleorg/*': 'vault:github-org-emu',
+      'github:github.com': 'vault:github-personal',
+      'ado:dev.azure.com/contosoorg/*': 'vault:ado-example',
     };
     const exact = resolveVaultAccountBinding(ghHttps, bindings);
     assert.equal(exact.ok, true);
-    assert.equal(exact.bindingId, 'vault:github/exact-app');
+    assert.equal(exact.bindingId, 'vault:github-exact-app');
     assert.equal(exact.matchedRule, 'github:github.com/exampleorg/app');
 
     const orgWild = resolveVaultAccountBinding('github:github.com/exampleorg/other', bindings);
-    assert.equal(orgWild.bindingId, 'vault:github/org-emu');
+    assert.equal(orgWild.bindingId, 'vault:github-org-emu');
     assert.equal(orgWild.matchedRule, 'github:github.com/exampleorg/*');
 
     const instWild = resolveVaultAccountBinding('github:github.com/someone/tool', bindings);
-    assert.equal(instWild.bindingId, 'vault:github/personal');
+    assert.equal(instWild.bindingId, 'vault:github-personal');
 
     // Honest partial availability: unconfigured Gitea host fails clearly while GitHub & ADO stay healthy!
     const missing = resolveVaultAccountBinding(gt1, bindings);
     assert.equal(missing.ok, false);
     assert.equal(missing.code, 'vault-binding-unconfigured');
-    assert.equal(resolveVaultAccountBinding(ado1, bindings).bindingId, 'vault:ado/corp');
+    assert.equal(resolveVaultAccountBinding(ado1, bindings).bindingId, 'vault:ado-example');
 
     // 3. Public-vs-private cross-link isolation
     assert.equal(checkCrossRepoLinkVisibility({ sourceVisibility: 'public', targetVisibility: 'public' }).bidirectional, true);
@@ -288,14 +288,14 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
     const registry = createForgeAdapterRegistry({
       fetchFn: fakeFetch,
       accountBindings: {
-        'github:github.com': 'vault:github/personal',
-        'ado:dev.azure.com/contoso/*': 'vault:ado/contoso',
-        'gitea:gitea.home.example:3000/git': 'vault:gitea/home',
+        'github:github.com': 'vault:github-personal',
+        'ado:dev.azure.com/contoso/*': 'vault:ado-example',
+        'gitea:gitea.home.example:3000/git': 'vault:gitea-home',
       },
       resolveVaultCredential: async ({ bindingId }) => {
-        if (bindingId === 'vault:github/personal') return { scheme: 'Bearer', token: 'gh-scoped-tok' };
-        if (bindingId === 'vault:ado/contoso') return { scheme: 'Bearer', token: 'ado-scoped-tok' };
-        if (bindingId === 'vault:gitea/home') return { scheme: 'token', token: 'gt-scoped-tok' };
+        if (bindingId === 'github-personal') return { scheme: 'Bearer', token: 'gh-scoped-tok' };
+        if (bindingId === 'ado-example') return { scheme: 'Bearer', token: 'ado-scoped-tok' };
+        if (bindingId === 'gitea-home') return { scheme: 'token', token: 'gt-scoped-tok' };
         return null;
       },
     });
@@ -494,7 +494,7 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
         getForgeStore: () => store,
       });
       const nonAdminRes = await cp.dispatch(
-        { id: 'r1', op: 'repos.upsert', params: { repoKey: 'github:github.com/exampleorg/hijack', accountBinding: 'vault:evil/key' } },
+        { id: 'r1', op: 'repos.upsert', params: { repoKey: 'github:github.com/exampleorg/hijack', accountBinding: 'vault:example-key' } },
         { principal: 'author-agent', roles: ['provider'] },
       );
       assert.equal(nonAdminRes.ok, false);
@@ -551,6 +551,7 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
         });
       }
       // GitHub fail-closed & shared-account reviewer identity check
+      if (url === 'https://api.github.com/user') return makeJsonResponse(200, { login: 'shared-bot-acct' });
       if (url.includes('api.github.com/repos/exampleorg/app/pulls/99/reviews') && init.method === 'POST') {
         return makeJsonResponse(200, { id: 901, user: { login: 'shared-bot-acct' }, state: 'APPROVED', submitted_at: '2026-12-28T10:00:00Z' });
       }
@@ -603,8 +604,8 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
     const registry = createForgeAdapterRegistry({
       fetchFn: fakeFetch,
       accountBindings: {
-        'github:github.com': 'vault:github/personal',
-        'gitea:git.local.example:3000/git': 'vault:gitea/local',
+        'github:github.com': 'vault:github-personal',
+        'gitea:git.local.example:3000/git': 'vault:gitea-local',
       },
       resolveVaultCredential: async () => ({ scheme: 'Bearer', token: 'tok-1', username: 'shared-bot-acct' }),
     });

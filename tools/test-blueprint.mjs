@@ -90,7 +90,7 @@ describe('Phase 8.1 Declarative Knowledge Repo Blueprint & One-Call Commissionin
           machineId: 'box-a',
           locus: 'worktree-root',
           role: 'writable',
-          accountBinding: 'vault:github/personal',
+          accountBinding: 'vault:github-personal',
           defaultBranch: 'dev',
           defaultPrefix: 'app',
           path: '/srv/repos/app',
@@ -103,7 +103,7 @@ describe('Phase 8.1 Declarative Knowledge Repo Blueprint & One-Call Commissionin
           machineId: 'box-a',
           locus: 'static-dir',
           role: 'read-only',
-          accountBinding: 'vault:github/personal',
+          accountBinding: 'vault:github-personal',
           path: '/srv/repos/ref',
         },
       ],
@@ -178,7 +178,7 @@ describe('Phase 8.1 Declarative Knowledge Repo Blueprint & One-Call Commissionin
           machineId: 'box-a',
           locus: 'worktree-root',
           role: 'writable',
-          accountBinding: 'vault:github/personal',
+          accountBinding: 'vault:github-personal',
         },
         {
           sourceId: 'src-docs',
@@ -186,7 +186,7 @@ describe('Phase 8.1 Declarative Knowledge Repo Blueprint & One-Call Commissionin
           machineId: 'box-a',
           locus: 'static-dir',
           role: 'read-only',
-          accountBinding: 'vault:github/personal',
+          accountBinding: 'vault:github-personal',
         },
       ],
     });
@@ -237,7 +237,7 @@ describe('Phase 8.1 Declarative Knowledge Repo Blueprint & One-Call Commissionin
         request: {
           repo: 'https://dev.azure.com/Acme/Platform/_git/Billing',
           machineId: 'box-a',
-          proposedAccountBinding: 'vault:ado/acme',
+          proposedAccountBinding: 'vault:ado-example',
           proposedRole: 'writable',
         },
         provisionFn: async () => { throw new Error('Must not provision undeclared repo'); },
@@ -245,7 +245,7 @@ describe('Phase 8.1 Declarative Knowledge Repo Blueprint & One-Call Commissionin
       assert.equal(proposal.status, 'scope-expansion-required');
       assert.equal(proposal.requiresOperatorApproval, true);
       assert.equal(proposal.proposedSource.repoKey, 'ado:dev.azure.com/acme/platform/billing');
-      assert.equal(proposal.proposedSource.accountBinding, 'vault:ado/acme');
+      assert.equal(proposal.proposedSource.accountBinding, 'vault:ado-example');
 
       // 5. Scope expansion fails closed without explicit operatorApproval or missing path for local locus
       assert.throws(() => approveScopeExpansion({
@@ -300,7 +300,7 @@ describe('Phase 8.1 Declarative Knowledge Repo Blueprint & One-Call Commissionin
           machineId: 'box-a',
           locus: 'worktree-root',
           role: 'writable',
-          accountBinding: 'vault:github/personal',
+          accountBinding: 'vault:github-personal',
         },
       ],
     };
@@ -321,13 +321,13 @@ describe('Phase 8.1 Declarative Knowledge Repo Blueprint & One-Call Commissionin
     // Expand-scope without --approved fails closed; with --approved succeeds!
     const deniedExp = spawnSync(process.execPath, [
       gantryCli, 'blueprint', 'expand-scope', bpPath,
-      '--repo', 'example/new-repo', '--machine', 'box-a', '--account-binding', 'vault:github/personal', '--approved-by', 'op-admin',
+      '--repo', 'example/new-repo', '--machine', 'box-a', '--account-binding', 'vault:github-personal', '--approved-by', 'op-admin',
     ], { encoding: 'utf8', windowsHide: true });
     assert.notEqual(deniedExp.status, 0);
 
     const okExp = spawnSync(process.execPath, [
       gantryCli, 'blueprint', 'expand-scope', bpPath,
-      '--repo', 'example/new-repo', '--machine', 'box-a', '--account-binding', 'vault:github/personal', '--path', join(dir, 'new-repo-anchor'), '--approved-by', 'op-admin', '--approved',
+      '--repo', 'example/new-repo', '--machine', 'box-a', '--account-binding', 'vault:github-personal', '--path', join(dir, 'new-repo-anchor'), '--approved-by', 'op-admin', '--approved',
     ], { encoding: 'utf8', windowsHide: true });
     assert.equal(okExp.status, 0, okExp.stderr);
     assert.equal(JSON.parse(okExp.stdout).expanded, true);

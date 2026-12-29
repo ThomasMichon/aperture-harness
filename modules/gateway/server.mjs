@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { createServer as createHttpServer } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
+import { StringDecoder } from 'node:string_decoder';
 import {
   FRAME_CLOSE, FRAME_CONTROL, FRAME_DATA, MAX_DATA_CHUNK_BYTES, PROTOCOL_V1,
   allocateStreamId, assertValidName, assertValidRole, computeWebSocketAccept,
@@ -75,23 +76,28 @@ export function createGatewayHub({
   const ownsArtifactStore = !artifactStore && Boolean(artifactStoreDir);
   const activeArtifactStore = artifactStore || (artifactStoreDir ? openArtifactStore(artifactStoreDir) : null);
   const ownsForgeStore = !forgeStore && Boolean(forgeStorePath);
-  const resolveHubVaultCredential = async ({ bindingId, repoKey, forgeKind, instance, targetUrl }) => {
+  const resolveHubVaultCredential = async ({ bindingId, repoKey, forgeKind, instance, targetUrl, actor, signal }) => {
+    signal?.throwIfAborted();
+    if (!actor?.principal) {
+      throw Object.assign(new Error('An authenticated Gateway principal is required for forge credential resolution'), { code: 'forbidden' });
+    }
     const candidates = listProviders({
       service: forgeVaultService || 'vault',
       ...(forgeVaultRole ? { role: forgeVaultRole } : {}),
       ...(forgeVaultMachineId ? { machineId: forgeVaultMachineId } : {}),
     });
-    const target = candidates[0] || null;
+    const target = candidates.find(({ machineId }) => isMachineAuthorizedForPrincipal({ ...actor, machineId }).ok);
     if (!target) {
       const err = new Error(`No registered Vault provider "${forgeVaultService || 'vault'}" available on Gateway Hub for "${bindingId}" (${repoKey})`);
-      err.code = 'vault-credential-unavailable';
+      err.code = candidates.length ? 'forbidden' : 'vault-credential-unavailable';
       throw err;
     }
     const opened = await openHubStream({
       service: target.service,
       role: target.role,
       machineId: target.machineId,
-      actor: { principal: hubMachineId, roles: ['admin', 'gateway-hub'], machineId: hubMachineId },
+      actor,
+      signal,
       timeoutMs: 5000,
     });
     if (!opened?.ok || !opened.stream) {
@@ -101,12 +107,14 @@ export function createGatewayHub({
     }
     const { stream } = opened;
     return await new Promise((resolveCred, rejectCred) => {
+      const decoder = new StringDecoder('utf8');
       let buf = '';
       let settled = false;
       const done = (fn, val) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        signal?.removeEventListener('abort', abort);
         try { stream.end?.(0, 'vault-done'); } catch {}
         fn(val);
       };
@@ -116,9 +124,12 @@ export function createGatewayHub({
         done(rejectCred, err);
       }, 5000);
       timer.unref();
+      const abort = () => done(rejectCred, signal.reason);
+      if (signal?.aborted) return abort();
+      signal?.addEventListener('abort', abort, { once: true });
       stream.onData((chunk) => {
         if (settled) return;
-        buf += Buffer.from(chunk).toString('utf8');
+        buf += decoder.write(Buffer.from(chunk));
         const nl = buf.indexOf('\n');
         if (nl === -1) return;
         const line = buf.slice(0, nl).trim();
@@ -169,6 +180,7 @@ export function createGatewayHub({
         allowOfflineSimulation: Boolean(forgeAllowOfflineSimulation),
       })
     : null);
+  activeForgeStore?.bindGatewayState?.(activeStateStore);
   const resolveArtifactScope = (actor) => {
     const raw = typeof actor.scopeKey === 'string' && actor.scopeKey.length > 0
       ? `scope:${actor.scopeKey}`
@@ -280,7 +292,7 @@ export function createGatewayHub({
 
   // Opens a Hub-initiated multiplexed stream to a live registered provider (used for
   // active connection probing, Host acknowledgement, and direct Hub AHP WebSocket proxying).
-  function openHubStream({ service, role = null, machineId = null, actor = null, timeoutMs = 5000 }) {
+  function openHubStream({ service, role = null, machineId = null, actor = null, timeoutMs = 5000, signal = null }) {
     const providerReg = findProvider({ service, role, machineId });
     if (!providerReg || providerReg.builtin) {
       return Promise.resolve({
@@ -309,14 +321,20 @@ export function createGatewayHub({
       const dataListeners = [];
       const closeListeners = [];
       const buffered = [];
-      const timer = setTimeout(() => {
+      const stopOpen = (code, message) => {
         if (settled) return;
         settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', abort);
         providerConn.streams.delete(providerStreamId);
-        try { providerConn.sendFrame(encodeClose(providerStreamId, 1008, 'open-timeout')); } catch {}
-        resolveOpen({ ok: false, code: 'open-timeout', message: `Provider "${service}" timed out (${timeoutMs}ms)` });
-      }, timeoutMs);
+        try { providerConn.sendFrame(encodeClose(providerStreamId, 1008, code)); } catch {}
+        resolveOpen({ ok: false, code, message });
+      };
+      const abort = () => stopOpen('cancelled', 'Provider stream open cancelled');
+      const timer = setTimeout(() => stopOpen('open-timeout', `Provider "${service}" timed out (${timeoutMs}ms)`), timeoutMs);
       timer.unref();
+      if (signal?.aborted) return abort();
+      signal?.addEventListener('abort', abort, { once: true });
 
       const streamHandle = {
         write(chunk) {
@@ -354,6 +372,7 @@ export function createGatewayHub({
             if (settled) return;
             settled = true;
             clearTimeout(timer);
+            signal?.removeEventListener('abort', abort);
             resolveOpen({
               ok: true,
               stream: streamHandle,
@@ -366,6 +385,7 @@ export function createGatewayHub({
             if (settled) return;
             settled = true;
             clearTimeout(timer);
+            signal?.removeEventListener('abort', abort);
             resolveOpen({ ok: false, code: code || 'provider-rejected', message: message || 'Provider rejected stream' });
           },
           onData(buf) {
@@ -376,6 +396,7 @@ export function createGatewayHub({
             if (!settled) {
               settled = true;
               clearTimeout(timer);
+              signal?.removeEventListener('abort', abort);
               resolveOpen({ ok: false, code: 'provider-closed', message: info?.reason || 'Provider closed before open-ok' });
             }
             if (!streamClosed) {
@@ -1248,7 +1269,13 @@ export function createGatewayHub({
           res.end(JSON.stringify({ ok: false, code: 'invalid-json', message: err.message }));
           return;
         }
-        const reply = await controlPlane.dispatch(body, authRes.actor);
+        const controller = body?.op === 'prs.wait' ? new AbortController() : null;
+        if (controller) {
+          if (res.destroyed) controller.abort();
+          else res.once('close', () => controller.abort());
+        }
+        const reply = await controlPlane.dispatch(body, authRes.actor, { signal: controller?.signal });
+        if (res.destroyed) return;
         const status = reply.ok ? 200 : (reply.code === 'forbidden' ? 403 : (reply.code === 'not-found' ? 404 : (reply.code === 'conflict' ? 409 : 400)));
         res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
         res.end(JSON.stringify(reply));
@@ -1531,6 +1558,7 @@ export function createGatewayHub({
     },
     close() {
       clearInterval(sweepTimer);
+      activeForgeStore?.cancelWaits?.();
       if (browserAuthHandler) {
         try { browserAuthHandler.close(); } catch {}
       }
@@ -1556,20 +1584,18 @@ export function createGatewayHub({
         for (const machineId of departedMachines) {
           syncMachinePresence(machineId);
         }
-        try {
-          if (shouldCloseStore) activeStateStore.close();
-          else activeStateStore.flush();
-        } catch (err) {
-          storeErr = err;
-        }
-      }
-      // Cancel any long-lived prs.wait requests BEFORE waiting for active HTTP requests to drain
-      // so idle Workbench drawers never stall Hub shutdown or Switchframe reload!
-      if (activeForgeStore && typeof activeForgeStore.cancelWaits === 'function') {
-        try { activeForgeStore.cancelWaits(); } catch {}
       }
       return new Promise((resolve, reject) => {
-        server.close(() => {
+        server.close(async () => {
+          try {
+            await activeForgeStore?.drain?.();
+            if (activeStateStore && !activeStateStore.closed) {
+              if (shouldCloseStore) activeStateStore.close();
+              else activeStateStore.flush();
+            }
+          } catch (err) {
+            storeErr = err;
+          }
           // Close owned artifact store ONLY after active HTTP requests finish draining.
           if (ownsArtifactStore && activeArtifactStore) {
             try { activeArtifactStore.close(); } catch (err) { if (!storeErr) storeErr = err; }

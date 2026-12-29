@@ -19,7 +19,7 @@ const SAFE_REPO_NAME_RE = /^[A-Za-z0-9._-]{1,128}$/u;
 const SAFE_ADO_SEGMENT_RE = /^[A-Za-z0-9._-](?:[A-Za-z0-9 ._-]{0,126}[A-Za-z0-9._-])?$/u;
 const SAFE_HOST_RE = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/iu;
 const SAFE_BRANCH_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,119}$/u;
-const SAFE_VAULT_BINDING_RE = /^[a-z0-9][a-z0-9._:/@-]{1,127}$/iu;
+const SAFE_VAULT_BINDING_RE = /^(?:vault:)?[a-z0-9][a-z0-9._-]{0,63}$/u;
 const RAW_SECRET_RE = /(?:gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,}|sk-[A-Za-z0-9_-]{12,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|bearer\s+\S+|basic\s+\S+)/iu;
 
 function safeDecodeSegment(val, label) {
@@ -63,8 +63,8 @@ export function assertSafeVaultBindingId(val, label = 'accountBinding') {
   if (RAW_SECRET_RE.test(trimmed)) {
     throw new Error(`${label} must reference a Vault binding ID, never an inline secret or token`);
   }
-  if (!SAFE_VAULT_BINDING_RE.test(trimmed) || trimmed.includes('..') || trimmed.includes('://')) {
-    throw new Error(`Invalid ${label} reference "${trimmed}": expected Vault binding identifier (e.g. vault:github/personal)`);
+  if (!SAFE_VAULT_BINDING_RE.test(trimmed)) {
+    throw new Error(`Invalid ${label} reference "${trimmed}": expected Vault binding identifier (e.g. vault:github-personal)`);
   }
   return trimmed;
 }
@@ -458,7 +458,7 @@ export function strengthenPrProfile(repoProfile = {}, overrideProfile = null) {
   if (!overrideProfile || typeof overrideProfile !== 'object' || Array.isArray(overrideProfile)) {
     return base;
   }
-  const over = normalizePrProfile(overrideProfile);
+  const over = normalizePrProfile({ ...base, ...overrideProfile });
   const baseRank = MERGE_POLICY_STRICTNESS[base.mergePolicy] ?? 1;
   const overRank = MERGE_POLICY_STRICTNESS[over.mergePolicy] ?? 1;
   const mergePolicy = overRank > baseRank ? over.mergePolicy : base.mergePolicy;
