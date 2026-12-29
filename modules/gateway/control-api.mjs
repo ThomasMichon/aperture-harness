@@ -3829,12 +3829,26 @@ export function createControlPlane({
   }
 
   const MAX_QUEUED_STREAM_REQUESTS = 32;
+  const MAX_CONCURRENT_STREAM_WAITS = 16;
 
   function createStreamSession({ actor, sendData, closeStream }) {
     let closed = false;
     const controller = new AbortController();
     let queued = 0;
+    let waiting = 0;
     let chain = Promise.resolve();
+    const dispatchAndReply = async req => {
+      if (closed) return;
+      try {
+        const reply = await dispatch(req, actor, { signal: controller.signal });
+        if (!closed) sendData(Buffer.from(`${JSON.stringify(reply)}\n`, 'utf8'));
+      } catch {
+        if (closed) return;
+        closed = true;
+        controller.abort();
+        closeStream(1011, 'write-failed');
+      }
+    };
     const parser = createNdjsonLineParser({
       maxLineBytes: MAX_CONTROL_RPC_BYTES,
       onOversized() {
@@ -3858,24 +3872,23 @@ export function createControlPlane({
           } catch {}
           return;
         }
-        if (queued >= MAX_QUEUED_STREAM_REQUESTS) {
+        const isWait = req?.op === 'prs.wait' || req?.op === 'prs.waitReconcile';
+        const limit = isWait ? MAX_CONCURRENT_STREAM_WAITS : MAX_QUEUED_STREAM_REQUESTS;
+        if ((isWait ? waiting : queued) >= limit) {
           try {
-            sendData(Buffer.from(`${JSON.stringify({ ok: false, id: req?.id ?? null, op: req?.op ?? null, code: 'too-many-requests', message: `Control stream exceeded ${MAX_QUEUED_STREAM_REQUESTS} queued requests` })}\n`, 'utf8'));
+            sendData(Buffer.from(`${JSON.stringify({ ok: false, id: req?.id ?? null, op: req?.op ?? null, code: 'too-many-requests', message: `Control stream exceeded ${limit} ${isWait ? 'pending waits' : 'queued requests'}` })}\n`, 'utf8'));
           } catch {}
           return;
         }
+        if (isWait) {
+          waiting++;
+          void dispatchAndReply(req).finally(() => { waiting--; });
+          return;
+        }
         queued += 1;
-        chain = chain.then(async () => {
-          queued = Math.max(0, queued - 1);
-          if (closed) return;
-          const reply = await dispatch(req, actor, { signal: controller.signal });
-          if (closed) return;
-          try {
-            sendData(Buffer.from(`${JSON.stringify(reply)}\n`, 'utf8'));
-          } catch {
-            closed = true;
-            closeStream(1011, 'write-failed');
-          }
+        chain = chain.then(() => {
+          queued--;
+          return dispatchAndReply(req);
         });
       },
     });

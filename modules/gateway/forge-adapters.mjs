@@ -534,6 +534,25 @@ function createGitHubAdapter({ fetchFn = globalThis.fetch, accountBindings = {},
         'User-Agent': 'aperture-harness-forge-adapter/1',
     });
 
+  async function requiredChecksForBranch(root, branch, headers) {
+    if (typeof branch !== 'string' || !branch) return [];
+    const ref = encodeURIComponent(branch);
+    const optionalPolicy = err => {
+      if (err?.code === 'policy_denied' || err?.status === 404 || (err?.status === 403 && err?.code !== 'forge-rate-limited')) return null;
+      throw err;
+    };
+    const [classic, rules] = await Promise.all([
+      requestJson(fetchFn, `${root}/branches/${ref}/protection/required_status_checks`, { headers }).catch(optionalPolicy),
+      requestPaginatedItems(fetchFn, `${root}/rules/branches/${ref}`, { headers }).catch(optionalPolicy),
+    ]);
+    return [
+      ...(Array.isArray(classic?.contexts) ? classic.contexts : []),
+      ...(Array.isArray(classic?.checks) ? classic.checks.map(check => check?.context) : []),
+      ...(rules || []).flatMap(rule => rule?.type === 'required_status_checks' && Array.isArray(rule.parameters?.required_status_checks)
+        ? rule.parameters.required_status_checks.map(check => check?.context) : []),
+    ].filter(context => typeof context === 'string' && context.length > 0);
+  }
+
   function mapPrPayload(repo, raw, { checks = [], threads = [], reviews = [], prProfile = {} } = {}) {
     return computeNormalizedPr({
       repo,
@@ -720,6 +739,10 @@ function createGitHubAdapter({ fetchFn = globalThis.fetch, accountBindings = {},
       const base = buildApiBaseUrl(repo);
       const root = `${base}/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.repo)}`;
       const prData = await requestJson(fetchFn, `${root}/pulls/${number}`, { headers });
+      const required = new Set([
+        ...normalizePrProfile(prProfile).requiredChecks,
+        ...await requiredChecksForBranch(root, prData.base?.ref, headers),
+      ]);
       const reviewsRaw = await requestPaginatedItems(fetchFn, `${root}/pulls/${number}/reviews?per_page=100`, { headers });
       const issueCommentsRaw = await requestPaginatedItems(fetchFn, `${root}/issues/${number}/comments?per_page=100`, { headers });
       const inlineThreads = await fetchGitHubReviewThreadsGraphql(repo, number, headers, prData.updated_at);
@@ -741,16 +764,20 @@ function createGitHubAdapter({ fetchFn = globalThis.fetch, accountBindings = {},
         ...checkRunsRaw.map(c => ({
           name: c.name,
           status: c.status === 'completed' && c.conclusion ? c.conclusion : 'pending',
-          required: Boolean(c.required),
+          required: required.has(c.name),
           url: c.html_url || null,
         })),
         ...latestGitHubStatuses(commitStatusesRaw).map(s => ({
           name: s.context || s.name || 'commit-status',
           status: s.state || s.status || 'pending',
-          required: Boolean(s.required),
+          required: required.has(s.context || s.name || 'commit-status'),
           url: s.target_url || s.url || null,
         })),
       ];
+      const reported = new Set(checks.map(check => check.name));
+      for (const name of required) {
+        if (!reported.has(name)) checks.push({ name, status: 'pending', required: true, url: null });
+      }
       const reviews = reviewsRaw.map(r => ({
         reviewId: String(r.id),
         author: r.user?.login || 'unknown',
@@ -1259,6 +1286,7 @@ function createAdoAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, re
 function createGiteaAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, resolveVaultCredential } = {}) {
   const authContextFor = (repo, explicitBinding) =>
     createAuthContext(repo, explicitBinding, { accountBindings, resolveVaultCredential });
+  const isCommentResolved = comment => Boolean(comment.resolved || comment.resolver);
 
   function isGiteaWipTitle(title) {
     return /^(?:\[?wip\]?|draft)\s*:/iu.test(String(title || '').trim());
@@ -1270,7 +1298,7 @@ function createGiteaAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, 
       reviewId: String(r.id),
       author: r.user?.login || 'unknown',
       isBot: Boolean(r.user?.is_bot),
-      verdict: r.state,
+      verdict: r.dismissed === true ? 'dismissed' : r.state,
       commitSha: r.commit_id || null,
       body: r.body || '',
       submittedAt: r.submitted_at || raw.updated_at,
@@ -1279,7 +1307,7 @@ function createGiteaAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, 
       threadId: `gt-rev-thr-${c.id}`,
       sourceReviewId: c.sourceReviewId,
       kind: 'inline',
-      resolved: Boolean(c.resolved),
+      resolved: isCommentResolved(c),
       path: c.path || null,
       line: Number.isInteger(c.line) ? c.line : (Number.isInteger(c.position) ? c.position : (Number.isInteger(c.original_position) ? c.original_position : null)),
       comments: [{
@@ -1293,7 +1321,7 @@ function createGiteaAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, 
     const discussionThreads = (Array.isArray(commentsRaw) ? commentsRaw : []).map(c => ({
       threadId: `gt-disc-${c.id}`,
       kind: 'discussion',
-      resolved: Boolean(c.resolved),
+      resolved: isCommentResolved(c),
       blocking: false,
       path: null,
       line: null,
@@ -1513,14 +1541,15 @@ function createGiteaAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, 
           });
           if (index !== undefined) unmatched.delete(index);
           const explicitBlocking = index === undefined ? undefined : comments[index].blocking;
+          const resolved = isCommentResolved(c);
           return {
             threadId: `gt-rev-thr-${c.id}`,
             kind: 'inline',
-            resolved: Boolean(c.resolved),
-            rawStatus: c.resolved ? 'resolved' : 'active',
+            resolved,
+            rawStatus: resolved ? 'resolved' : 'active',
             path: c.path || null,
             line,
-            blocking: typeof explicitBlocking === 'boolean' ? explicitBlocking : (verdict === 'request-changes' || !c.resolved),
+            blocking: typeof explicitBlocking === 'boolean' ? explicitBlocking : (verdict === 'request-changes' || !resolved),
             comments: [{
               commentId: String(c.id),
               author: c.user?.login || author || 'unknown',

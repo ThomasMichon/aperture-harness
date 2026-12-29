@@ -25,6 +25,8 @@ The Hub defaults to `<state-file>.forges.sqlite`. Set `forges.storePath` to reus
 
 `prs.wait` reads recorded events without contacting the forge or modifying Gateway state. The visible Workbench drawer uses it to watch the selected Thread's open pull requests. Authorized writers can use `prs.waitReconcile` to poll the forge, update snapshots, and reconcile claims. Before returning a merge or close event, `prs.waitReconcile` settles any outstanding claim if the stored PR is still merged or closed.
 
+For GitHub, Gateway combines the checks in the repository's PR profile with required check names from readable base-branch protection and active rulesets. Keep required checks in the local profile if Vault or GitHub does not allow those policy reads.
+
 Opening a PR with a Thread ID requires an existing Thread. Reopening restores its claim; if the previous Thread has closed, supply a new `threadId` to `prs.update`. For an Azure DevOps review that includes multiple writes, supply an `idempotencyKey` and reuse it on retry.
 
 Version 1 Blueprints can still load legacy references such as `vault:github/personal`. Before using a legacy reference for forge authentication, replace it with the actual registered Vault binding ID; Gateway does not guess which account it names.

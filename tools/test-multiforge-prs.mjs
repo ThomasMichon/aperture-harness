@@ -336,6 +336,98 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
     assert.ok(authHeadersSeen.some(h => h.url.includes('gitea.home.example:3000') && h.auth === 'token gt-scoped-tok'));
   });
 
+  test('GitHub merge gates combine branch protection, active rulesets and the local required check profile', async () => {
+    const repo = normalizeForgeRepo('github:github.com/example/app');
+    const requiredRef = 'release%2Fstable';
+    const contexts = new Map([['classic-ci', 'success'], ['ruleset-ci', 'success'], ['local-ci', 'success']]);
+    const raw = {
+      number: 1, title: 'Feature', state: 'open', user: { login: 'author' },
+      head: { ref: 'feature', sha: 'head-ref', repo: { name: 'fork-app', owner: { login: 'fork-owner' } } },
+      base: { ref: 'release/stable' },
+    };
+    let exposeProtection = true;
+    let mergePosts = 0;
+    const registry = createForgeAdapterRegistry({
+      accountBindings: { [repo.repoKey]: 'example-github' },
+      resolveVaultCredential: async () => ({ token: 'fixture-token' }),
+      async fetchFn(url) {
+        const path = new URL(url).pathname;
+        if (path.includes('/fork-owner/')) assert.fail('Required checks must use the PR base repository');
+        if (path.includes('/protection/')) {
+          assert.ok(path.endsWith(`/branches/${requiredRef}/protection/required_status_checks`));
+          return exposeProtection ? makeJsonResponse(200, { contexts: ['classic-ci'], checks: [{ context: 'classic-ci' }] }) : makeJsonResponse(403, {});
+        }
+        if (path.includes('/rules/branches/')) {
+          assert.ok(path.endsWith(`/rules/branches/${requiredRef}`));
+          return exposeProtection ? makeJsonResponse(200, [{
+            type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'ruleset-ci' }] },
+          }]) : makeJsonResponse(404, {});
+        }
+        if (path === '/graphql') {
+          return makeJsonResponse(200, { data: { repository: { pullRequest: { reviewThreads: { pageInfo: {}, nodes: [] } } } } });
+        }
+        if (path.endsWith('/check-runs')) {
+          return makeJsonResponse(200, { check_runs: [...contexts].map(([name, conclusion]) => ({ name, conclusion, status: 'completed' })) });
+        }
+        if (path.endsWith('/status')) return makeJsonResponse(200, { statuses: [] });
+        if (path.endsWith('/reviews') || path.endsWith('/comments')) return makeJsonResponse(200, []);
+        if (path.endsWith('/merge')) {
+          mergePosts++;
+          return makeJsonResponse(200, { merged: true });
+        }
+        return makeJsonResponse(200, raw);
+      },
+    });
+    const store = openForgeStore(':memory:', { adapterRegistry: registry });
+    try {
+      store.upsertRepo({ ...repo, prProfile: { mergePolicy: 'self-merge', requiredChecks: ['local-ci'], requiredApprovals: 0 } });
+      const { pr: { prId } } = await store.openPr({ repo: repo.repoKey, title: raw.title, headRef: raw.head.ref });
+      contexts.set('classic-ci', 'failure');
+      await assert.rejects(store.mergePr({ prId }), /classic-ci.*failure/u);
+      contexts.set('classic-ci', 'success');
+      contexts.delete('ruleset-ci');
+      await assert.rejects(store.mergePr({ prId }), /ruleset-ci.*pending/u);
+      assert.equal(mergePosts, 0);
+      exposeProtection = false;
+      contexts.set('local-ci', 'failure');
+      await assert.rejects(store.mergePr({ prId }), /local-ci.*failure/u);
+      contexts.set('local-ci', 'success');
+      assert.equal((await store.mergePr({ prId })).merged, true);
+      assert.equal(mergePosts, 1);
+    } finally { store.close(); }
+  });
+
+  test('Gitea dismissals and resolver identities are represented in snapshots and newly submitted reviews', async () => {
+    const repo = normalizeForgeRepo('gitea:forge.example.org/team/app');
+    const reviews = [
+      { id: 1, user: { login: 'approver' }, state: 'APPROVED', dismissed: true },
+      { id: 2, user: { login: 'reviewer' }, state: 'REQUEST_CHANGES', dismissed: true },
+    ];
+    const comment = { id: 10, path: 'source.mjs', line: 1, body: 'Please check this', resolved: false, resolver: { login: 'maintainer' } };
+    const registry = createForgeAdapterRegistry({
+      accountBindings: { [repo.repoKey]: 'example-gitea' },
+      resolveVaultCredential: async () => ({ token: 'fixture-token' }),
+      async fetchFn(url, { method }) {
+        const path = new URL(url).pathname;
+        if (path.endsWith('/reviews')) return makeJsonResponse(200, method === 'POST' ? { id: 3 } : reviews);
+        if (/\/reviews\/[123]\/comments$/u.test(path)) return makeJsonResponse(200, path.endsWith('/2/comments') ? [] : [comment]);
+        if (path.endsWith('/comments')) return makeJsonResponse(200, []);
+        return makeJsonResponse(200, { number: 1, title: 'Feature', state: 'open' });
+      },
+    });
+    const adapter = registry.getAdapter(repo);
+    const snapshot = await adapter.getPr(repo, 1);
+    assert.equal(snapshot.reviewDecision, 'REVIEW_REQUIRED');
+    assert.deepEqual(snapshot.reviews.map(review => review.verdict), ['dismissed', 'dismissed']);
+    assert.equal(snapshot.threads[0].resolved, true);
+    assert.equal(snapshot.threads[0].rawStatus, 'resolved');
+    assert.equal(snapshot.unresolvedBlockingCount, 0);
+    const submitted = await adapter.submitReview(repo, 1, { verdict: 'comment', comments: [comment] });
+    assert.equal(submitted.createdThreads[0].resolved, true);
+    assert.equal(submitted.createdThreads[0].rawStatus, 'resolved');
+    assert.equal(submitted.createdThreads[0].blocking, false);
+  });
+
   test('centralized prs.* lifecycle: Thread-bound PR custody, no self-approval, coalesced prs.wait, policy-gated merge & Gateway RPC/UI integration', async () => {
     let pollCalls = 0;
     const store = openForgeStore(':memory:', { allowOfflineSimulation: true });

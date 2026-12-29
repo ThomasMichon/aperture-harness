@@ -16,6 +16,7 @@ import { createGatewayConnector } from '../modules/gateway/connector.mjs';
 import { CONTROL_OPERATIONS, createControlPlane, createGatewayControlClient } from '../modules/gateway/control-api.mjs';
 import { createControlMcpHandler, listControlMcpTools } from '../modules/gateway/control-mcp.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
+import { openForgeStore } from '../modules/gateway/forge-store.mjs';
 import { createGatewayStateClient } from '../modules/gateway/state-client.mjs';
 import { createGatewayStateStore } from '../modules/gateway/state-store.mjs';
 import { renderObservatoryHtml, startLocalUiProxy } from '../modules/gateway/web-ui.mjs';
@@ -59,6 +60,47 @@ async function startFixtureHub(tmp) {
   const addr = await hub.listen(0, '127.0.0.1');
   return { hub, wsUrl: `ws://127.0.0.1:${addr.port}/gw` };
 }
+
+test('pending PR waits do not delay replies and resolutions on the same control stream', { timeout: 2000 }, async () => {
+  const state = createGatewayStateStore({ statePath: null });
+  const forge = openForgeStore(':memory:', { allowOfflineSimulation: true });
+  const control = createControlPlane({ stateStore: state, listLiveProviders: () => [], getForgeStore: () => forge });
+  const replies = new Map();
+  const pending = new Map();
+  const stream = control.createStreamSession({
+    actor: { principal: 'writer' },
+    sendData(chunk) {
+      const reply = JSON.parse(chunk.toString('utf8'));
+      replies.set(reply.id, reply);
+      pending.get(reply.id)?.(reply);
+    },
+    closeStream() {},
+  });
+  const send = (id, op, params) => stream.onData(Buffer.from(`${JSON.stringify({ id, op, params })}\n`));
+  const response = id => replies.has(id) ? Promise.resolve(replies.get(id)) : new Promise(resolveReply => pending.set(id, resolveReply));
+  try {
+    const repo = forge.upsertRepo({ repoKey: 'github:github.com/example/app' });
+    const { pr: { prId }, cursor } = await forge.openPr({ repo: repo.repoKey, title: 'Feature', headRef: 'feature' });
+    for (const op of ['prs.wait', 'prs.waitReconcile']) {
+      send(op, op, { prId, sinceCursor: cursor, until: 'pr.closed', timeoutMs: 60_000 });
+    }
+    send('reply', 'prs.reply', { prId, body: 'First comment' });
+    const reply = await response('reply');
+    assert.equal(reply.ok, true, reply.message);
+    send('resolve', 'prs.resolve', { prId, threadId: reply.result.thread.threadId });
+    assert.equal((await response('resolve')).result.thread.resolved, true);
+    assert.equal(replies.has('prs.wait'), false);
+    assert.equal(replies.has('prs.waitReconcile'), false);
+    send('close', 'prs.update', { prId, state: 'closed' });
+    for (const id of ['prs.wait', 'prs.waitReconcile']) {
+      assert.equal((await response(id)).result.events[0].eventType, 'pr.closed');
+    }
+  } finally {
+    stream.onClose();
+    forge.close();
+    state.close();
+  }
+});
 
 test('Service-API-First gateway-control/1: Observatory, authorization, zero-inference & prefix invariants', async () => {
   const tmp = makeTempDir('ap-ctrl-obs-');
