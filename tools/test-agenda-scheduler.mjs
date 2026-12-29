@@ -64,11 +64,13 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     try {
       sched.admitAgendaItem({ itemId: 'dep-a', threadId: 't-a', priority: 20, requiredVenueLocks: ['v1'], evictable: true });
       sched.admitAgendaItem({ itemId: 'blocked-b', threadId: 't-b', priority: 90, dependsOn: ['dep-a'] });
-      sched.admitAgendaItem({ itemId: 'urgent-c', threadId: 't-c', priority: 95, requiredVenueLocks: ['v1'] });
 
       const w = [{ workerId: 'w1', lineageId: 'l1', principal: 'p1' }];
       const d1 = sched.dispatchNext({ availableWorkers: w });
       assert.equal(d1.dispatched.item.itemId, 'dep-a');
+
+      // Now admit urgent-c after dep-a is already running on exclusive lock v1!
+      sched.admitAgendaItem({ itemId: 'urgent-c', threadId: 't-c', priority: 95, requiredVenueLocks: ['v1'] });
 
       // Preempting with blocked-b MUST NOT suspend its own dependency dep-a!
       let suspendCalls = 0;
