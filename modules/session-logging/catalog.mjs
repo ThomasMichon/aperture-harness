@@ -2,7 +2,7 @@ import { chmodSync, closeSync, existsSync, mkdirSync, openSync, statSync } from 
 import { createRequire } from 'node:module';
 import { dirname } from 'node:path';
 import { compressPayload, decompressPayload, SESSION_LOG_SCHEMA_VERSION, sha256Hex } from './codec.mjs';
-import { assertSafeBatchId, sanitizeSessionEvent } from './ingest.mjs';
+import { assertSafeBatchId, assertSafeMetadataId, sanitizeSessionEvent } from './ingest.mjs';
 
 export const DEFAULT_CATALOG_RETENTION_DAYS = 90;
 export const DEFAULT_CATALOG_BUDGET_BYTES = 10 * 1024 * 1024 * 1024; // 10 GiB per fleet
@@ -45,10 +45,7 @@ function precheckExistingSchemaVersion(dbPath, DatabaseSync) {
 }
 
 function assertSafeId(val, label) {
-  if (typeof val !== 'string' || !SAFE_ID_RE.test(val)) {
-    throw new Error(`Invalid ${label}`);
-  }
-  return val;
+  return assertSafeMetadataId(val, label);
 }
 
 function escapeFtsQuery(raw) {
@@ -101,11 +98,15 @@ function sanitizeGapDetail(rawDetail, rawBatchId = null) {
 export function openSessionLogCatalog(dbPath, {
   maxBudgetBytes = DEFAULT_CATALOG_BUDGET_BYTES,
   maxPhysicalBytes = null,
+  retentionDays = DEFAULT_CATALOG_RETENTION_DAYS,
 } = {}) {
   const DatabaseSync = getDatabaseSync();
   const safeMaxBudgetBytes = Number.isFinite(maxBudgetBytes) && maxBudgetBytes >= 4096
     ? Math.floor(maxBudgetBytes)
     : DEFAULT_CATALOG_BUDGET_BYTES;
+  const safeRetentionDays = Number.isFinite(retentionDays) && retentionDays > 0
+    ? retentionDays
+    : DEFAULT_CATALOG_RETENTION_DAYS;
   // Enforce a physical disk ceiling by default for file-backed catalogs (including WAL/indexes).
   const safeMaxPhysicalBytes = Number.isFinite(maxPhysicalBytes) && maxPhysicalBytes >= 4096
     ? Math.floor(maxPhysicalBytes)
@@ -529,38 +530,16 @@ export function openSessionLogCatalog(dbPath, {
       throw new Error('Batch declares records but decompressed payload is empty');
     }
 
-    // Reserve pending transaction/WAL growth and handle physical pressure with checkpoint/reclamation
-    // (and bounded pre-ingest eviction + VACUUM) outside the tentative ingest transaction.
+    // Non-destructively checkpoint/reclaim freed pages before starting the writer transaction;
+    // NEVER commit destructive history eviction prior to deduplicating and validating the incoming batch!
     const estimatedPhysicalDelta = Math.max(compressedBuf.length * 4, rawBuf.length * 2, 16_384);
     if (safeMaxPhysicalBytes !== null && measureCatalogDiskBytes() + estimatedPhysicalDelta > safeMaxPhysicalBytes) {
       reclaimFreedPages();
-      if (measureCatalogDiskBytes() + estimatedPhysicalDelta > safeMaxPhysicalBytes) {
-        const curScopeBytes = measureLogicalScopeBytes(scopeKey);
-        if (curScopeBytes > 0) {
-          db.exec('BEGIN IMMEDIATE');
-          try {
-            const evCount = evictOldestForBudget(scopeKey, Math.floor(curScopeBytes * 0.5), new Date(nowMs).toISOString());
-            db.exec('COMMIT');
-            if (evCount > 0) reclaimFreedPages();
-          } catch (err) {
-            db.exec('ROLLBACK');
-            throw err;
-          }
-        }
-      }
-      if (measureCatalogDiskBytes() + estimatedPhysicalDelta > safeMaxPhysicalBytes) {
-        return {
-          accepted: false,
-          reason: 'catalog-physical-budget-exceeded',
-          batchId,
-          currentPhysicalBytes: measureCatalogDiskBytes(),
-          maxPhysicalBytes: safeMaxPhysicalBytes,
-        };
-      }
     }
 
     const lines = rawBuf.length > 0 ? rawBuf.toString('utf8').split(/\r?\n/u) : [];
     const nowIso = new Date(nowMs).toISOString();
+    const defaultRetentionCutoffIso = new Date(nowMs - safeRetentionDays * 86_400_000).toISOString();
 
     let insertedCount = 0;
     let skippedDuplicates = 0;
@@ -568,6 +547,7 @@ export function openSessionLogCatalog(dbPath, {
     let skippedExpired = 0;
     let skippedInvalid = 0;
     let budgetEvicted = 0;
+    let budgetDroppedStaged = 0;
     let duplicateInTx = null;
 
     db.exec('BEGIN IMMEDIATE');
@@ -618,8 +598,11 @@ export function openSessionLogCatalog(dbPath, {
             skippedTombstoned++;
             continue;
           }
-          // Exclusive cutoff for age-based pruning; inclusive cutoff for budget eviction.
-          if ((expiredBeforeTs && ev.ts < expiredBeforeTs) || (budgetEvictedThroughTs && ev.ts <= budgetEvictedThroughTs)) {
+          // Exclusive cutoff for age-based pruning (including default 90-day retention); inclusive cutoff for budget eviction.
+          const effectiveAgeCutoff = expiredBeforeTs && expiredBeforeTs > defaultRetentionCutoffIso
+            ? expiredBeforeTs
+            : defaultRetentionCutoffIso;
+          if (ev.ts < effectiveAgeCutoff || (budgetEvictedThroughTs && ev.ts <= budgetEvictedThroughTs)) {
             skippedExpired++;
             continue;
           }
@@ -711,15 +694,31 @@ export function openSessionLogCatalog(dbPath, {
           };
         }
 
+        if (admittedStaged.length > 0 && safeMaxPhysicalBytes !== null && measureCatalogDiskBytes() + estimatedPhysicalDelta > safeMaxPhysicalBytes) {
+          db.exec('ROLLBACK');
+          return {
+            accepted: false,
+            reason: 'catalog-physical-budget-exceeded',
+            batchId,
+            currentPhysicalBytes: measureCatalogDiskBytes(),
+            maxPhysicalBytes: safeMaxPhysicalBytes,
+          };
+        }
+
         if (admittedStaged.length > 0 || gapCount > 0) {
-          const stmtOldestExisting = db.prepare(
-            'SELECT id, ts, blob_hash FROM events WHERE scope_key = ? ORDER BY ts ASC, id ASC LIMIT 1',
-          );
+          const stmtOldestExisting = db.prepare(`
+            SELECT id, ts, source_id, event_id, session_id, machine_id, event_type, outcome,
+                   model, pricing_basis, blob_hash
+            FROM events WHERE scope_key = ? ORDER BY ts ASC, id ASC LIMIT 1
+          `);
+          const stmtBlobMeta = db.prepare('SELECT compressed_bytes, ref_count FROM blobs WHERE blob_hash = ? AND scope_key = ?');
+          const scopeKeyLen = Buffer.byteLength(scopeKey, 'utf8');
+          let runningExistingBytes = measureLogicalScopeBytes(scopeKey);
           let maxCutoffTs = budgetEvictedThroughTs;
-          const evictionGapBytes = Buffer.byteLength(scopeKey, 'utf8') + 256;
+          const evictionGapBytes = scopeKeyLen + 256;
 
           const runOldestFirstSelection = () => {
-            while (measureLogicalScopeBytes(scopeKey) + exactIncomingBytes + (budgetEvicted > 0 ? evictionGapBytes : 0) > safeMaxBudgetBytes) {
+            while (runningExistingBytes + exactIncomingBytes + ((budgetEvicted > 0 || budgetDroppedStaged > 0) ? evictionGapBytes : 0) > safeMaxBudgetBytes) {
               const oldestExisting = stmtOldestExisting.get(scopeKey);
               const oldestStaged = admittedStaged.length > 0 ? admittedStaged[0] : null;
               if (!oldestExisting && !oldestStaged) break;
@@ -728,20 +727,36 @@ export function openSessionLogCatalog(dbPath, {
               if (dropStaged) {
                 const dropped = admittedStaged.shift();
                 skippedExpired++;
+                budgetDroppedStaged++;
                 if (!maxCutoffTs || dropped.ev.ts > maxCutoffTs) maxCutoffTs = dropped.ev.ts;
                 exactIncomingBytes = computeStagedCost(admittedStaged);
               } else if (oldestExisting) {
-                const hadBlob = Boolean(oldestExisting.blob_hash);
-                if (hadBlob) {
+                const rowBytes = (
+                  Buffer.byteLength(oldestExisting.source_id, 'utf8') + Buffer.byteLength(oldestExisting.event_id, 'utf8')
+                  + Buffer.byteLength(oldestExisting.session_id, 'utf8') + Buffer.byteLength(oldestExisting.machine_id, 'utf8')
+                  + scopeKeyLen + Buffer.byteLength(oldestExisting.ts, 'utf8')
+                  + Buffer.byteLength(oldestExisting.event_type, 'utf8') + Buffer.byteLength(oldestExisting.outcome, 'utf8')
+                  + (oldestExisting.model ? Buffer.byteLength(oldestExisting.model, 'utf8') : 0)
+                  + (oldestExisting.pricing_basis ? Buffer.byteLength(oldestExisting.pricing_basis, 'utf8') : 0)
+                  + (oldestExisting.blob_hash ? Buffer.byteLength(oldestExisting.blob_hash, 'utf8') : 0)
+                  + 384
+                );
+                let freedBlobBytes = 0;
+                if (oldestExisting.blob_hash) {
+                  const bInfo = stmtBlobMeta.get(oldestExisting.blob_hash, scopeKey);
                   stmtDeleteFtsById.run(oldestExisting.id);
                   decrementAndReclaimBlob(oldestExisting.blob_hash, scopeKey);
+                  if (bInfo && bInfo.ref_count <= 1) {
+                    freedBlobBytes = bInfo.compressed_bytes + oldestExisting.blob_hash.length + scopeKeyLen + 128;
+                  }
                 }
                 stmtDelEventById.run(oldestExisting.id);
-                stmtDelOrphanSessions.run(scopeKey);
+                runningExistingBytes = Math.max(0, runningExistingBytes - rowBytes - freedBlobBytes);
                 if (!maxCutoffTs || oldestExisting.ts > maxCutoffTs) maxCutoffTs = oldestExisting.ts;
                 budgetEvicted++;
-                // Refresh staged blob/session costs after eviction in case an evicted row freed the last reference.
-                exactIncomingBytes = computeStagedCost(admittedStaged);
+                if (freedBlobBytes > 0) {
+                  exactIncomingBytes = computeStagedCost(admittedStaged);
+                }
               } else {
                 break;
               }
@@ -756,6 +771,7 @@ export function openSessionLogCatalog(dbPath, {
             for (const item of admittedStaged) {
               if (item.ev.ts <= maxCutoffTs) {
                 skippedExpired++;
+                budgetDroppedStaged++;
               } else {
                 filtered.push(item);
               }
@@ -765,9 +781,19 @@ export function openSessionLogCatalog(dbPath, {
             runOldestFirstSelection();
           }
 
-          if (budgetEvicted > 0) {
-            stmtDelOrphanSessions.run(scopeKey);
-            stmtInsertGap.run(scopeKey, 'catalog', null, 'budget-evicted-events', null, null, null, `count=${budgetEvicted}`, nowIso);
+          if (budgetEvicted > 0 || budgetDroppedStaged > 0) {
+            if (budgetEvicted > 0) stmtDelOrphanSessions.run(scopeKey);
+            stmtInsertGap.run(
+              scopeKey,
+              'catalog',
+              null,
+              'budget-evicted-events',
+              null,
+              null,
+              null,
+              `evicted=${budgetEvicted},droppedStaged=${budgetDroppedStaged}`,
+              nowIso,
+            );
             stmtCapGaps.run(scopeKey, scopeKey);
             stmtCapBatches.run(scopeKey, scopeKey);
           }
@@ -788,10 +814,9 @@ export function openSessionLogCatalog(dbPath, {
             };
           }
         } else {
-          // Receipt-only batch (e.g. replay under a new batchId): bound receipts by trimming oldest receipts only,
-          // never evicting retained event history merely to record a replay acknowledgement.
+          // Receipt-only batch (e.g. replay under a new batchId): trim oldest receipts using exact incoming receipt cost.
           stmtCapBatches.run(scopeKey, scopeKey);
-          while (measureLogicalScopeBytes(scopeKey) + 256 > safeMaxBudgetBytes) {
+          while (measureLogicalScopeBytes(scopeKey) + exactIncomingBytes > safeMaxBudgetBytes) {
             const prevBatches = db.prepare('SELECT COUNT(*) AS cnt FROM ingest_batches WHERE scope_key = ?').get(scopeKey)?.cnt || 0;
             if (prevBatches === 0) {
               db.exec('ROLLBACK');
@@ -800,7 +825,7 @@ export function openSessionLogCatalog(dbPath, {
                 reason: 'catalog-budget-exceeded',
                 batchId,
                 currentBytes: measureLogicalScopeBytes(scopeKey),
-                estimatedIncomingBytes: 256,
+                estimatedIncomingBytes: exactIncomingBytes,
                 maxBudgetBytes: safeMaxBudgetBytes,
               };
             }
@@ -1227,8 +1252,60 @@ export function openSessionLogCatalog(dbPath, {
   }
 
   function exportJsonl(filter = {}) {
-    const res = query({ ...filter, includeExcerpts: Boolean(filter.includeExcerpts), limit: filter.limit ?? 1000 });
-    return `${res.events.map(e => JSON.stringify(e)).join('\n')}${res.events.length ? '\n' : ''}`;
+    const requestedLimit = Number.isInteger(filter.limit) && filter.limit > 0 ? filter.limit : 1000;
+    const safeScope = assertSafeId(filter.scopeKey || 'default', 'scopeKey');
+    const includeExcerpts = Boolean(filter.includeExcerpts);
+    const out = [];
+    let afterId = Number.isInteger(filter.afterId) && filter.afterId > 0 ? filter.afterId : 0;
+    const pageSize = Math.min(1000, requestedLimit);
+
+    while (out.length < requestedLimit) {
+      const remaining = requestedLimit - out.length;
+      const where = ['e.scope_key = ?', 'e.id > ?'];
+      const params = [safeScope, afterId];
+      if (filter.sessionId) { where.push('e.session_id = ?'); params.push(assertSafeId(filter.sessionId, 'sessionId')); }
+      if (filter.sourceId) { where.push('e.source_id = ?'); params.push(assertSafeId(filter.sourceId, 'sourceId')); }
+      if (filter.since) { where.push('e.ts >= ?'); params.push(String(filter.since)); }
+      if (filter.until) { where.push('e.ts <= ?'); params.push(String(filter.until)); }
+      const rows = db.prepare(`
+        SELECT e.*, b.codec AS blob_codec, b.payload AS blob_payload
+        FROM events e
+        LEFT JOIN blobs b ON b.blob_hash = e.blob_hash AND b.scope_key = e.scope_key
+        WHERE ${where.join(' AND ')}
+        ORDER BY e.id ASC
+        LIMIT ?
+      `).all(...params, Math.min(pageSize, remaining));
+      if (rows.length === 0) break;
+      for (const r of rows) {
+        afterId = r.id;
+        let excerpt = null;
+        if (includeExcerpts && r.blob_payload) {
+          excerpt = decompressPayload(Buffer.from(r.blob_payload), { codec: r.blob_codec || 'zstd' }).toString('utf8');
+        }
+        out.push(JSON.stringify({
+          sourceId: r.source_id,
+          eventId: r.event_id,
+          sessionId: r.session_id,
+          machineId: r.machine_id,
+          ts: r.ts,
+          eventType: r.event_type,
+          outcome: r.outcome,
+          model: r.model,
+          durationMs: r.duration_ms,
+          inputTokens: r.input_tokens,
+          outputTokens: r.output_tokens,
+          cacheReadTokens: r.cache_read_tokens,
+          providerCostUsd: r.provider_cost_usd,
+          estimatedCostUsd: r.estimated_cost_usd,
+          pricingBasis: r.pricing_basis,
+          redacted: Boolean(r.redacted),
+          sampled: Boolean(r.sampled),
+          ...(includeExcerpts ? { excerpt } : {}),
+        }));
+      }
+      if (rows.length < Math.min(pageSize, remaining)) break;
+    }
+    return `${out.join('\n')}${out.length ? '\n' : ''}`;
   }
 
   function stats() {

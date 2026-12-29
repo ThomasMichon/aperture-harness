@@ -76,17 +76,19 @@ export function runSessionLogCli(argv, { stdout = process.stdout, stderr = proce
       return 2;
     }
     const scopeKey = typeof flags.scope === 'string' ? flags.scope : 'default';
+    const resolvedSourcePath = resolve(flags['source-path']);
+    // Apply terminal marking BEFORE reading the final delta so unterminated quiescent tails are accounted for immediately.
+    if (flags['mark-terminal'] === true) {
+      markSourceTerminal({ spoolDir, sourceId: flags['source-id'], sourcePath: resolvedSourcePath, scopeKey });
+    }
     const res = ingestSessionSourceDelta({
       spoolDir,
       sourceId: flags['source-id'],
-      sourcePath: resolve(flags['source-path']),
+      sourcePath: resolvedSourcePath,
       machineId: typeof flags['machine-id'] === 'string' ? flags['machine-id'] : 'unknown',
       scopeKey,
       allowTextExcerpts: flags['allow-excerpts'] === true,
     });
-    if (flags['mark-terminal'] === true) {
-      markSourceTerminal({ spoolDir, sourceId: flags['source-id'], sourcePath: resolve(flags['source-path']), scopeKey });
-    }
     emit({ ok: true, ...res, batch: undefined });
     return 0;
   }

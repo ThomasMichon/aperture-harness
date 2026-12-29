@@ -135,7 +135,7 @@ describe('Phase 6.3 incremental compressed session logging (Zstd + SQLite/FTS5)'
     const ingested = ingestSessionSourceDelta({ spoolDir, sourceId: 'host-1', sourcePath: srcPath, allowTextExcerpts: true });
     assert.equal(ingested.sealed, true);
 
-    const catalog = openSessionLogCatalog(dbPath);
+    const catalog = openSessionLogCatalog(dbPath, { retentionDays: 400 });
     try {
       const c1 = catalog.compactBatch(ingested.batch);
       assert.equal(c1.accepted, true);

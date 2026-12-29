@@ -75,6 +75,13 @@ function isSafeMetadataIdentifier(val) {
   return true;
 }
 
+export function assertSafeMetadataId(val, label) {
+  if (!isSafeMetadataIdentifier(val)) {
+    throw new Error(`Invalid or unsafe ${label}: expected credential-free, path-free safe identifier`);
+  }
+  return val;
+}
+
 function projectSafeMachineId(val) {
   return isSafeMetadataIdentifier(val) ? val : 'unknown';
 }
@@ -165,10 +172,7 @@ function asSafeOptionalNumber(val) {
 }
 
 function assertSafeId(val, label) {
-  if (typeof val !== 'string' || !SAFE_ID_RE.test(val)) {
-    throw new Error(`Invalid ${label}: expected safe identifier`);
-  }
-  return val;
+  return assertSafeMetadataId(val, label);
 }
 
 export function assertSafeBatchId(val) {
@@ -679,6 +683,31 @@ function recordEvictedBatchGap(spoolDir, item) {
   return { evicted: true, gap: newGap || carriedGaps[0] || null };
 }
 
+function reclaimOrphanedSpoolTempFiles(dirPath, nowMs) {
+  if (!existsSync(dirPath)) return 0;
+  let survivingTempBytes = 0;
+  for (const name of readdirSync(dirPath)) {
+    if (!name.includes('.tmp.')) continue;
+    const fullPath = join(dirPath, name);
+    try {
+      const st = statSync(fullPath);
+      if (!st.isFile()) continue;
+      const m = name.match(/\.tmp\.(\d+)\./u);
+      const pid = m ? Number(m[1]) : null;
+      let ownerAlive = false;
+      if (Number.isInteger(pid) && pid > 0) {
+        try { process.kill(pid, 0); ownerAlive = true; } catch (e) { ownerAlive = e?.code === 'EPERM'; }
+      }
+      if (!ownerAlive && (nowMs - st.mtimeMs) >= 1000) {
+        rmSync(fullPath, { force: true });
+      } else {
+        survivingTempBytes += st.size;
+      }
+    } catch { /* Ignore vanished temp file. */ }
+  }
+  return survivingTempBytes;
+}
+
 export function pruneProducerSpool(spoolDir, {
   nowMs = Date.now(),
   maxAgeHours = DEFAULT_PRODUCER_RETENTION_HOURS,
@@ -686,8 +715,10 @@ export function pruneProducerSpool(spoolDir, {
   reserveBytes = 0,
 } = {}) {
   const cutoffMs = nowMs - maxAgeHours * 3_600_000;
+  const tempBytes = reclaimOrphanedSpoolTempFiles(batchesDir(spoolDir), nowMs)
+    + reclaimOrphanedSpoolTempFiles(join(spoolDir, 'cursors'), nowMs);
   const items = listPendingBatches(spoolDir);
-  let totalBytes = items.reduce((s, i) => s + i.size, 0);
+  let totalBytes = tempBytes + items.reduce((s, i) => s + i.size, 0);
   const expiredBatchIds = [];
   const evictionGaps = [];
   const remaining = [];
@@ -1006,8 +1037,19 @@ export function ingestSessionSourceDelta({
   };
 
   const batchPath = join(batchesDir(spoolDir), `${batchId}.json`);
-  // Measure exact pretty-printed bytes matching writeVersionedStateAtomic and defer if spool cannot fit it.
+  // Measure exact pretty-printed bytes BEFORE reserve-driven pruning so an individually oversized
+  // envelope can NEVER evict existing retainable batches before being rejected!
   const actualEnvelopeBytes = Buffer.byteLength(`${JSON.stringify(batchEnvelope, null, 2)}\n`, 'utf8');
+  if (actualEnvelopeBytes > maxSpoolBytes) {
+    return {
+      sealed: false,
+      reason: 'spool-budget-exceeded',
+      batchBytes: actualEnvelopeBytes,
+      spoolBytes: listPendingBatches(spoolDir).reduce((s, b) => s + b.size, 0),
+      maxSpoolBytes,
+      cursor: loadSourceCursor(spoolDir, sourceId, safeScope),
+    };
+  }
   const pruneRes = pruneProducerSpool(spoolDir, { nowMs, maxBytes: maxSpoolBytes, reserveBytes: actualEnvelopeBytes });
   if (pruneRes.totalBytes + actualEnvelopeBytes > maxSpoolBytes) {
     return {
