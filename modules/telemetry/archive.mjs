@@ -523,7 +523,7 @@ export function sealTelemetryArchive({
 }
 
 const SAFE_GAP_REASON_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/u;
-const SAFE_GAP_SEGMENT_RE = /^seg-\d{4}-\d{2}-\d{2}(?:-[rf])?-\d+\.ndjson$/u;
+const SAFE_GAP_SEGMENT_RE = /^seg-\d{8}(?:-[rf])?-\d+\.ndjson$/u;
 const SAFE_GAP_CODE_RE = /^[A-Z0-9_]{1,32}$/u;
 
 function sanitizeManifestGap(rawGap, archiveRef, writerId) {
@@ -640,8 +640,8 @@ export function queryArchiveTelemetry(rawFilter = {}, {
         let entries;
         try {
           entries = readZipBuffer(zipBytes, { maxEntries: 8, maxTotalUncompressedBytes: maxArchiveBytes });
-        } catch (err) {
-          gaps.push({ archive: archiveRef, reason: 'corrupt-zip', error: err.message });
+        } catch {
+          gaps.push({ archive: archiveRef, reason: 'corrupt-zip' });
           continue;
         }
 
@@ -655,8 +655,8 @@ export function queryArchiveTelemetry(rawFilter = {}, {
         let manifest;
         try {
           manifest = JSON.parse(manifestBuf.toString('utf8'));
-        } catch (err) {
-          gaps.push({ archive: archiveRef, reason: 'invalid-manifest-json', error: err.message });
+        } catch {
+          gaps.push({ archive: archiveRef, reason: 'invalid-manifest-json' });
           continue;
         }
 
@@ -667,7 +667,11 @@ export function queryArchiveTelemetry(rawFilter = {}, {
 
         const mVer = manifest.schemaVersion ?? 1;
         if (!Number.isInteger(mVer) || mVer < 1 || mVer > TELEMETRY_SCHEMA_VERSION) {
-          gaps.push({ archive: archiveRef, reason: 'unsupported-manifest-schema', schemaVersion: mVer });
+          gaps.push({
+            archive: archiveRef,
+            reason: 'unsupported-manifest-schema',
+            ...(Number.isInteger(mVer) && mVer > 0 ? { schemaVersion: mVer } : {}),
+          });
           continue;
         }
         if (typeof manifest.recordsSha256 !== 'string' || sha256Hex(recordsBuf) !== manifest.recordsSha256) {

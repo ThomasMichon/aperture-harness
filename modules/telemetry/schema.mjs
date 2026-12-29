@@ -282,10 +282,18 @@ export function admitTelemetryRecord(raw, { defaultInstallationId = null } = {})
   return record;
 }
 
+const PROHIBITED_PAYLOAD_FIELD_RE = /^(?:prompts?|transcripts?|messages?|content|body|stdout|stderr|output|tooloutputs?|toolarguments?|toolargs|attachments?|raw|env|environment|headers?|cookies?|userinput|assistantoutput|completions?|conversations?)$/u;
+
 function isSecretFieldName(key) {
   if (typeof key !== 'string' || key.length === 0) return false;
   const decoded = safeDecodeUriComponent(key).toLowerCase().replace(/[^a-z0-9]/gu, '');
   return SECRET_PARAM_KEY_RE.test(decoded);
+}
+
+function isProhibitedPayloadFieldName(key) {
+  if (typeof key !== 'string' || key.length === 0) return false;
+  const decoded = safeDecodeUriComponent(key).toLowerCase().replace(/[^a-z0-9]/gu, '');
+  return PROHIBITED_PAYLOAD_FIELD_RE.test(decoded);
 }
 
 function scanPreservedForUnsafe(val, depth = 0) {
@@ -302,6 +310,7 @@ function scanPreservedForUnsafe(val, depth = 0) {
   if (typeof val === 'object') {
     for (const [k, v] of Object.entries(val)) {
       if (isSecretFieldName(k)) return 'secret-field-name';
+      if (isProhibitedPayloadFieldName(k)) return 'prohibited-payload-field';
       const kHit = detectUnsafeTelemetryValue(k);
       if (kHit) return kHit;
       const vHit = scanPreservedForUnsafe(v, depth + 1);
@@ -315,13 +324,14 @@ function scanPreservedForUnsafe(val, depth = 0) {
  * Cross-release reader for already-admitted records (from local NDJSON or ZIP archives):
  * - Tolerates N-1 (unversioned -> schemaVersion 1) and N+1 (preserves unknown fields without authority).
  * - Rejects breaking schemaVersion > TELEMETRY_SCHEMA_VERSION as an unreadable gap (never silently healthy).
+ * - Emits only fixed, classified diagnostics so rejected values/credentials are never echoed into gaps.
  */
 export function parseStoredTelemetryRecord(line) {
   let doc;
   try {
     doc = JSON.parse(line);
-  } catch (err) {
-    return { ok: false, reason: 'invalid-json', error: err.message };
+  } catch {
+    return { ok: false, reason: 'invalid-json', error: 'Invalid JSON telemetry record' };
   }
   if (!doc || typeof doc !== 'object' || Array.isArray(doc)) {
     return { ok: false, reason: 'invalid-shape', error: 'Expected JSON object' };
@@ -329,7 +339,7 @@ export function parseStoredTelemetryRecord(line) {
   const rawVer = doc.schemaVersion;
   if (rawVer !== undefined && rawVer !== null) {
     if (!Number.isInteger(rawVer) || rawVer < 1) {
-      return { ok: false, reason: 'invalid-schema-version', error: `Invalid schemaVersion ${String(rawVer)}` };
+      return { ok: false, reason: 'invalid-schema-version', error: 'Invalid telemetry schemaVersion' };
     }
     if (rawVer > TELEMETRY_SCHEMA_VERSION) {
       return {
@@ -358,7 +368,7 @@ export function parseStoredTelemetryRecord(line) {
     return { ok: false, reason: 'invalid-attrs-shape', error: 'Stored attrs field must be a plain object' };
   }
 
-  // Validate known fields while preserving unknown N+1 fields on read/rewrite without granting authority.
+  // Validate known fields while preserving permitted unknown N+1 fields without granting authority.
   try {
     const validated = admitTelemetryRecord({
       ...doc,
@@ -379,8 +389,8 @@ export function parseStoredTelemetryRecord(line) {
       return { ok: false, reason: 'unsafe-preserved-field', error: `Rejected unsafe value in preserved field (${unsafeUnknown})` };
     }
     return { ok: true, record: preserved };
-  } catch (err) {
-    return { ok: false, reason: 'validation-failed', error: err.message };
+  } catch {
+    return { ok: false, reason: 'validation-failed', error: 'Stored telemetry record failed schema validation' };
   }
 }
 
