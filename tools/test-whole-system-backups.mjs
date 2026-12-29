@@ -1378,7 +1378,7 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     } finally { live.close(); }
   });
 
-  test('[os-boundary] Gantry mounts restored state through the OCI deployer and requires matching recovery health', async (t) => {
+  test('[os-boundary] Gantry mounts the normalized restore target through OCI and requires matching recovery health', async (t) => {
     const dir = makeTmp('restore-launch-');
     const backupKey = randomBytes(32).toString('hex');
     const archivePath = join(dir, 'source.apbk');
@@ -1389,7 +1389,7 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     writeFileSync(configPath, JSON.stringify({ port: 8798, auth: { scheme: 'static-tokens', tokens } }));
     await createWholeSystemBackup({ backupKey, outputPath: archivePath, tier1: { snapshot: { schemaVersion: 1 } } });
     const targetDir = join(dir, 'restored');
-    const args = ['gateway', 'restore', archivePath, '--key-file', keyPath, '--target-dir', targetDir,
+    const args = ['gateway', 'restore', archivePath, '--key-file', keyPath, '--target-dir', ` ${targetDir} `,
       '--gateway-config', configPath, '--engine', 'podman'];
     let healthy = false;
     const driver = {

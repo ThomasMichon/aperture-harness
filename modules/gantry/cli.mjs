@@ -577,7 +577,7 @@ export async function main(argv, { drivers = null, platform = process.platform }
         driver: registry.get('local'),
         machineSpec: { id: 'local', target: 'local', driver: 'local' },
         namespace: typeof flags.namespace === 'string' ? flags.namespace : 'default',
-        restoredStateDir: resolve(flags['target-dir']),
+        restoredStateDir: res.paths.targetDir,
         recoveryEpochId: res.recoveryState.recoveryEpochId,
         roleSpec: {
           port: config.port,
