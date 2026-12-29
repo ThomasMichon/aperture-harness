@@ -566,7 +566,12 @@ export async function startVenueRuntime({
     }
   }
 
+  let runtimeDisposing = false;
+
   async function attach(req, { isReconnect = false } = {}) {
+    if (runtimeDisposing) {
+      throw new Error(`Venue "${venueId}" is disposing/shutting down; refusing new attachment`);
+    }
     const sessionId = String(req.sessionId || '').trim();
     if (!sessionId) throw new Error('venue.attach requires sessionId');
     const leaseId = typeof req.leaseId === 'string' && req.leaseId.trim() ? req.leaseId.trim() : null;
@@ -1160,6 +1165,12 @@ export async function startVenueRuntime({
       };
     },
     async dispose({ drainTimeoutMs = 3000 } = {}) {
+      // Close all admissions synchronously BEFORE the first await so no concurrent tool call or
+      // attach() can enter while the SDK and process boundary are shutting down!
+      runtimeDisposing = true;
+      for (const att of activeAttachments.values()) {
+        att.admitting = false;
+      }
       if (custodyWatchdog) {
         clearInterval(custodyWatchdog);
         custodyWatchdog = null;

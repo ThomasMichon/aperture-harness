@@ -408,8 +408,12 @@ export function createGatewayHub({
   function reconcileLivePresence() {
     if (!activeStateStore || activeStateStore.closed || activeStateStore.standby || activeStateStore.readOnly) return;
     const liveMachineIds = new Set();
+    const liveCanonicalIds = new Set();
     for (const c of connections.values()) {
-      if (c.authenticated && c.machineId) liveMachineIds.add(c.machineId);
+      if (c.authenticated && c.machineId) {
+        liveMachineIds.add(c.machineId);
+        liveCanonicalIds.add(String(c.machineId).trim().toLowerCase());
+      }
     }
     try {
       for (const stale of activeStateStore.listMachines({ status: 'online' })) {
@@ -419,7 +423,7 @@ export function createGatewayHub({
             status: 'offline',
             providers: [],
           });
-          if (activeResourceFence) {
+          if (activeResourceFence && !liveCanonicalIds.has(String(stale.machineId).trim().toLowerCase())) {
             try { activeResourceFence.reportMachineDisconnect(stale.machineId); } catch {}
           }
         }
@@ -528,7 +532,7 @@ export function createGatewayHub({
           status: 'offline',
           providers: [],
         });
-        if (activeResourceFence) {
+        if (canonicalLiveCount === 0 && activeResourceFence) {
           try { activeResourceFence.reportMachineDisconnect(targetMachineId); } catch {}
         }
       }
