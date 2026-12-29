@@ -172,7 +172,7 @@ export function importSessionStateFiles(baseDir, sessionId, files) {
     if (!item || typeof item.relPath !== 'string' || typeof item.contentBase64 !== 'string') {
       throw new Error('Invalid file entry in session state bundle');
     }
-    const cleanRel = item.relPath.replaceAll('\\', '/').trim();
+    const cleanRel = item.relPath.replaceAll('\\', '/');
     if (!cleanRel || cleanRel.startsWith('/') || isAbsolute(cleanRel) || cleanRel.includes('\0')) {
       throw new Error(`Invalid relative path in session state bundle: "${item.relPath}"`);
     }
@@ -1284,13 +1284,19 @@ export async function startProductionAhpHost({
           ]);
         }
         const pausedSessionIds = [];
-        for (const [sid, rec] of [...sessionCache.entries()]) {
-          sessionCache.delete(sid);
-          try {
-            if (typeof rec.session?.disconnect === 'function') await rec.session.disconnect();
-            else if (typeof rec.session?.abort === 'function') await rec.session.abort();
-          } catch {}
-          pausedSessionIds.push(sid);
+        for (const sid of [...sessionCache.keys()]) {
+          await withSessionOpLock(sid, async () => {
+            const rec = sessionCache.get(sid);
+            if (!rec) return;
+            try {
+              if (typeof rec.session?.disconnect === 'function') await rec.session.disconnect();
+              else if (typeof rec.session?.abort === 'function') await rec.session.abort();
+              sessionCache.delete(sid);
+              pausedSessionIds.push(sid);
+            } catch (err) {
+              log({ event: 'host-drain-session-disconnect-error', hostId, sessionId: sid, error: err?.message || String(err) });
+            }
+          });
         }
         log({ event: 'host-drained-for-upgrade', hostId, pausedSessionIds, timedOut });
         return { ok: true, hostId, draining: true, drained: !timedOut, timedOut, pausedSessionIds };
@@ -1381,7 +1387,7 @@ export async function startProductionAhpHost({
         }
         const normalizedForHash = req.files
           .filter(f => f && typeof f.relPath === 'string' && typeof f.contentBase64 === 'string')
-          .map(f => ({ relPath: f.relPath.replaceAll('\\', '/').trim(), contentBase64: f.contentBase64 }))
+          .map(f => ({ relPath: f.relPath.replaceAll('\\', '/'), contentBase64: f.contentBase64 }))
           .filter(f => f.relPath && !f.relPath.endsWith('.lock') && !f.relPath.endsWith('.hold'));
         const actualSha = computeStateBundleSha256(normalizedForHash);
         const reqSha = typeof req.bundleSha256 === 'string' && req.bundleSha256.trim() ? req.bundleSha256.trim() : null;
