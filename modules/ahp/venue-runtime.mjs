@@ -124,7 +124,7 @@ export async function loadAhpSdkPackages({ sdkDir = null } = {}) {
 export async function drainVenueLeaseTools(sessionId, leaseId, inFlightToolCalls) {
   const pending = [];
   for (const call of inFlightToolCalls.values()) {
-    if (call.sessionId === sessionId && call.leaseId === leaseId) pending.push(call.promise);
+    if (call.sessionId === sessionId && (!leaseId || call.leaseId === leaseId)) pending.push(call.promise);
   }
   if (pending.length) await Promise.allSettled(pending);
 }
@@ -143,6 +143,7 @@ export async function startVenueRuntime({
   branch = null,
   baseDir = null,
   sdkDir = null,
+  sdkPackages = null,
   connector = null,
   controlClient = null,
   pipePath = null,
@@ -164,7 +165,7 @@ export async function startVenueRuntime({
     process.env.PATH = enrichedPath;
   }
 
-  const { CopilotClient, RuntimeConnection, AhpClient, WebSocketTransport } = await loadAhpSdkPackages({ sdkDir });
+  const { CopilotClient, RuntimeConnection, AhpClient, WebSocketTransport } = sdkPackages || await loadAhpSdkPackages({ sdkDir });
 
   // Zero-inference proof server: any unexpected model call increments venueModelRequests and fails closed with 503.
   let venueModelRequests = 0;
@@ -245,9 +246,10 @@ export async function startVenueRuntime({
   const activeAttachments = new Map(); // sessionId -> attRecord
   const desiredAttachments = new Map(); // sessionId -> { req, leaseId, health, reconnectCount, consecutiveFailures, lastConnectedAt, lastError, retryTimer, renewTimer }
   const attachingLeases = new Map();
+  const revokedLeases = new Map(); // sessionId -> exact lease IDs that can no longer attach
   const sessionAttachGen = new Map(); // sessionId -> monotonic generation counter (cancels stale/concurrent attaches on detach!)
   const inFlightToolCalls = new Map(); // call key -> { sessionId, leaseId, promise } (NEVER evicted!)
-  const completedToolCalls = new Map(); // `${sessionId}:${leaseId || ''}:${toolCallId}` -> result (LRU bounded)
+  const completedToolCalls = new Map(); // call key -> result (LRU bounded)
   const MAX_COMPLETED_TOOL_CACHE = 500;
   const RECONNECT_BACKOFF_MS = [1000, 2000, 4000, 8000, 15_000, 30_000];
 
@@ -257,6 +259,13 @@ export async function startVenueRuntime({
     return next;
   }
 
+  function revokeLease(sessionId, leaseId) {
+    if (!leaseId) return;
+    let leases = revokedLeases.get(sessionId);
+    if (!leases) revokedLeases.set(sessionId, leases = new Set());
+    leases.add(leaseId);
+  }
+
   function clearDesiredTimers(desired) {
     if (!desired) return;
     if (desired.retryTimer) { clearTimeout(desired.retryTimer); desired.retryTimer = null; }
@@ -264,7 +273,7 @@ export async function startVenueRuntime({
   }
 
   async function reportVenueHealthAndRenew(sessionId, desired) {
-    if (!controlClient || !desired || !desiredAttachments.has(sessionId)) return null;
+    if (!controlClient || !desired || desiredAttachments.get(sessionId) !== desired) return null;
     try {
       const renewed = await controlClient.call('venues.renew', {
         venueId,
@@ -275,6 +284,7 @@ export async function startVenueRuntime({
         reconnectCount: desired.reconnectCount,
         ...(desired.lastError ? { lastError: desired.lastError } : {}),
       });
+      if (desiredAttachments.get(sessionId) !== desired) return null;
       if (renewed?.leaseExpiresAt) {
         const nextExp = Date.parse(renewed.leaseExpiresAt);
         if (Number.isFinite(nextExp)) {
@@ -294,6 +304,7 @@ export async function startVenueRuntime({
       }
       return renewed;
     } catch (err) {
+      if (desiredAttachments.get(sessionId) !== desired) return null;
       if (err?.code === 'not-found' || err?.code === 'conflict') {
         // Deliberately detached or session closed at the Gateway: stop desired-state reconciliation cleanly.
         log({ event: 'venue-desired-state-ended', venueId, sessionId, reason: err.message });
@@ -356,65 +367,66 @@ export async function startVenueRuntime({
     completedToolCalls.set(key, result);
   }
 
-  async function detach({ sessionId, leaseId = null, force = false, historicalLease = false } = {}) {
+  function clearProjectedTools({ ahp, sessionUri, clientId, prefix: toolPrefix }) {
+    try {
+      ahp.dispatch(sessionUri, {
+        type: 'session/activeClientSet',
+        activeClient: { clientId, displayName: `Aperture Venue (${toolPrefix} detaching)`, tools: [] },
+      });
+    } catch {}
+  }
+
+  async function detach({ sessionId, leaseId = null, force = false } = {}) {
     const keys = sessionId ? [sessionId] : [...new Set([...activeAttachments.keys(), ...desiredAttachments.keys(), ...sessionAttachGen.keys()])];
+    const matches = record => record && (force || !leaseId || record.leaseId === leaseId);
+    const retiringAttachments = [];
+    const cancelledAttaches = [];
     for (const sid of keys) {
-      if (leaseId) {
-        const current = activeAttachments.get(sid);
-        if (current?.leaseId === leaseId) current.admitting = false;
-        // Expiry may already have removed the attachment record while its tools are still running.
-        await drainVenueLeaseTools(sid, leaseId, inFlightToolCalls);
-      }
+      revokeLease(sid, leaseId);
       const att = activeAttachments.get(sid);
       const desired = desiredAttachments.get(sid);
       const attaching = attachingLeases.get(sid);
-      if (!force && leaseId && attaching && attaching.leaseId !== leaseId) continue;
-      if (historicalLease && !att && !desired && !attaching) continue;
-      if (att && !force && leaseId && att.leaseId && att.leaseId !== leaseId) {
-        log({ event: 'venue-detach-ignored-superseded', venueId, sessionId: sid, requestedLeaseId: leaseId, activeLeaseId: att.leaseId });
-        continue;
+      for (const record of [att, desired, attaching]) {
+        if (matches(record)) revokeLease(sid, record.leaseId);
       }
-      if (desired && !force && leaseId && desired.leaseId && desired.leaseId !== leaseId) {
-        continue;
-      }
-      // Deliberate detach: remove desired state and cancel any reconnect/renewal timers first.
-      if (desired) {
+      if (matches(desired)) {
         clearDesiredTimers(desired);
         desiredAttachments.delete(sid);
       }
-      // Cancel any concurrent or reconnecting attach attempt for this session immediately.
-      bumpSessionGen(sid);
-      if (!att) continue;
+      if (matches(attaching)) {
+        attaching.controller.abort();
+        cancelledAttaches.push(attaching.finished);
+      }
+      if (matches(attaching) || (!attaching && matches(att))) bumpSessionGen(sid);
+      if (!matches(att)) continue;
       att.admitting = false;
       att.explicitlyDetached = true;
       activeAttachments.delete(sid);
       if (att.expiryTimer) clearTimeout(att.expiryTimer);
-      try {
-        att.ahp.dispatch(att.sessionUri, {
-          type: 'session/activeClientSet',
-          activeClient: {
-            clientId: att.clientId,
-            displayName: `Aperture Venue (${prefix} detaching)`,
-            tools: [],
-          },
-        });
-      } catch {}
+      retiringAttachments.push([sid, att]);
+    }
+    // Everything above is synchronous: no matching reconnect can admit work while cleanup waits.
+    const drains = keys.map(sid => drainVenueLeaseTools(sid, force ? null : leaseId, inFlightToolCalls));
+    await Promise.all([...drains, ...cancelledAttaches, ...retiringAttachments.map(async ([sid, att]) => {
+      clearProjectedTools(att);
       try { await att.subscription?.close?.(); } catch {}
       try { await att.ahp?.close?.(); } catch {}
       try { await att.transport?.close?.(); } catch {}
       try { await att.closeRelay(); } catch {}
-      // Drain all already-admitted workspace tool executions before acknowledging detach!
-      if (att.inFlightExecutions.size > 0) {
-        await Promise.allSettled([...att.inFlightExecutions]);
-      }
+      await Promise.allSettled(att.inFlightExecutions);
       log({ event: 'venue-detached', venueId, sessionId: sid, leaseId: att.leaseId || null });
-    }
+    })]);
+  }
+
+  function revokedAttachError() {
+    return Object.assign(new Error('Attachment superseded or detached'), { code: 'venue-attach-revoked' });
   }
 
   async function attach(req, { isReconnect = false } = {}) {
     const sessionId = String(req.sessionId || '').trim();
     if (!sessionId) throw new Error('venue.attach requires sessionId');
     const leaseId = typeof req.leaseId === 'string' && req.leaseId.trim() ? req.leaseId.trim() : null;
+    if (revokedLeases.get(sessionId)?.has(leaseId)) throw revokedAttachError();
     const expiresAtMs = typeof req.expiresAt === 'string' && Number.isFinite(Date.parse(req.expiresAt))
       ? Date.parse(req.expiresAt)
       : null;
@@ -449,12 +461,37 @@ export async function startVenueRuntime({
         deduplicated: true,
       };
     }
+    const myGen = bumpSessionGen(sessionId);
+    attachingLeases.get(sessionId)?.controller.abort();
+    const controller = new AbortController();
+    const { promise: finished, resolve: finish } = Promise.withResolvers();
+    attachingLeases.set(sessionId, { leaseId, generation: myGen, controller, finished });
+    const isCurrent = () => sessionAttachGen.get(sessionId) === myGen && !controller.signal.aborted;
+    try {
+      return await connectAttachment({
+        sessionId, leaseId, expiresAtMs, hostService, hostRole, hostMachineId,
+        requestedSessionUri, effectivePrefix, existing, isCurrent, isReconnect, req, signal: controller.signal,
+      });
+    } catch (err) {
+      if (!isCurrent()) throw revokedAttachError();
+      throw err;
+    } finally {
+      if (attachingLeases.get(sessionId)?.generation === myGen) attachingLeases.delete(sessionId);
+      finish();
+    }
+  }
+
+  async function connectAttachment({
+    sessionId, leaseId, expiresAtMs, hostService, hostRole, hostMachineId,
+    requestedSessionUri, effectivePrefix, existing, isCurrent, isReconnect, req, signal,
+  }) {
     if (existing) {
       // Tear down previous socket/relay before re-attaching while keeping desired state intact on reconnect.
       existing.admitting = false;
       existing.explicitlyDetached = true;
       activeAttachments.delete(sessionId);
       if (existing.expiryTimer) clearTimeout(existing.expiryTimer);
+      clearProjectedTools(existing);
       try { await existing.subscription?.close?.(); } catch {}
       try { await existing.ahp?.close?.(); } catch {}
       try { await existing.transport?.close?.(); } catch {}
@@ -463,10 +500,8 @@ export async function startVenueRuntime({
         await Promise.allSettled([...existing.inFlightExecutions]);
       }
     }
-    const myGen = bumpSessionGen(sessionId);
-    attachingLeases.set(sessionId, { leaseId, generation: myGen });
-    const isCurrent = () => sessionAttachGen.get(sessionId) === myGen;
-    const clientId = `aperture-venue-${venueId}-${process.pid}`;
+    if (!isCurrent()) throw revokedAttachError();
+    const clientId = `aperture-venue-${venueId}-${process.pid}-${randomBytes(6).toString('hex')}`;
 
     // Build projected tool list for the requested prefix (normally matches venue prefix).
     const activeNativeMap = new Map();
@@ -577,6 +612,7 @@ export async function startVenueRuntime({
     let transport = null;
     let ahp = null;
     let subscription = null;
+    let projectedSessionUri = null;
 
     try {
       transport = await WebSocketTransport.connect(localUrl);
@@ -773,6 +809,7 @@ export async function startVenueRuntime({
       }
 
       if (!isCurrent()) throw new Error('Attachment superseded or detached before publishing tools');
+      projectedSessionUri = sessionUri;
       ahp.dispatch(sessionUri, {
         type: 'session/activeClientSet',
         activeClient: {
@@ -782,10 +819,17 @@ export async function startVenueRuntime({
         },
       });
 
+      let confirmationTimer;
+      const onAbort = () => confirmResolve(false);
+      signal.addEventListener('abort', onAbort, { once: true });
+      if (signal.aborted) onAbort();
       const confirmed = await Promise.race([
         confirmedPromise,
-        new Promise(r => setTimeout(() => r(false), 8000)),
-      ]);
+        new Promise(r => { confirmationTimer = setTimeout(() => r(false), 8000); }),
+      ]).finally(() => {
+        clearTimeout(confirmationTimer);
+        signal.removeEventListener('abort', onAbort);
+      });
       if (!confirmed || !isCurrent()) {
         throw new Error(!isCurrent() ? 'Attachment revoked before confirmation' : `AHP Host did not confirm session/activeClientSet for venue "${venueId}" within 8s`);
       }
@@ -837,13 +881,12 @@ export async function startVenueRuntime({
         venueModelRequests,
       };
     } catch (err) {
+      if (projectedSessionUri) clearProjectedTools({ ahp, sessionUri: projectedSessionUri, clientId, prefix: effectivePrefix });
       try { await subscription?.close?.(); } catch {}
       try { await ahp?.close?.(); } catch {}
       try { await transport?.close?.(); } catch {}
       try { await closeRelay(); } catch {}
       throw err;
-    } finally {
-      if (attachingLeases.get(sessionId)?.generation === myGen) attachingLeases.delete(sessionId);
     }
   }
 
@@ -857,6 +900,9 @@ export async function startVenueRuntime({
       // During simultaneous Gateway/Host/Allocator version rollouts, register desired state
       // immediately and retry with bounded exponential backoff so continuity heals automatically.
       const leaseId = typeof req.leaseId === 'string' && req.leaseId.trim() ? req.leaseId.trim() : null;
+      if (err.code === 'venue-attach-revoked' || revokedLeases.get(sessionId)?.has(leaseId)) {
+        return { ok: false, reconnecting: false, error: err.message };
+      }
       const prevDesired = desiredAttachments.get(sessionId);
       if (prevDesired) clearDesiredTimers(prevDesired);
       const desiredRecord = {

@@ -7,7 +7,7 @@ import { once } from 'node:events';
 import { after, describe, test } from 'node:test';
 import { createWorktreeAllocator } from '../modules/ahp/worktree-allocator.mjs';
 import { captureHostTerminalBoundary, persistHostRetirementReply, readHostRetirementRecord, readHostSessionForAdmission, trackHostSessionActivity } from '../modules/ahp/host-runtime.mjs';
-import { drainVenueLeaseTools } from '../modules/ahp/venue-runtime.mjs';
+import { drainVenueLeaseTools, startVenueRuntime } from '../modules/ahp/venue-runtime.mjs';
 import { createStaticTokenVerifier } from '../modules/gateway/auth.mjs';
 import { createGatewayConnector } from '../modules/gateway/connector.mjs';
 import { createControlPlane, createGatewayControlClient } from '../modules/gateway/control-api.mjs';
@@ -880,6 +880,110 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
     old.resolve();
     await drain;
     assert.equal(acknowledged, true);
+  });
+
+  test('[os-boundary] detach revokes a reconnect paused in old subscription cleanup without disturbing a replacement lease', { timeout: 4_000 }, async () => {
+    const root = makeTmp('p84-venue-reconnect-detach-');
+    const cleanupEntered = Promise.withResolvers();
+    const finishCleanup = Promise.withResolvers();
+    const toolStarted = Promise.withResolvers();
+    const finishTool = Promise.withResolvers();
+    const published = [];
+    const clients = [];
+    class FakeAhpClient {
+      constructor() {
+        this.events = [];
+        this.waiting = null;
+        this.ended = false;
+        clients.push(this);
+      }
+      connect() {}
+      async initialize() {}
+      async request() { return { items: [] }; }
+      push(action) {
+        const value = { type: 'action', params: { action } };
+        if (this.waiting) {
+          const waiter = this.waiting;
+          this.waiting = null;
+          waiter({ value, done: false });
+        } else this.events.push(value);
+      }
+      async subscribe() {
+        return { subscription: {
+          [Symbol.asyncIterator]() { return this; },
+          next: () => {
+            if (this.ended) return Promise.resolve({ done: true });
+            if (this.events.length) return Promise.resolve({ value: this.events.shift(), done: false });
+            return new Promise(resolveNext => { this.waiting = resolveNext; });
+          },
+          close: async () => {
+            if (this === clients[0]) {
+              cleanupEntered.resolve();
+              await finishCleanup.promise;
+            }
+            this.ended = true;
+            this.waiting?.({ done: true });
+          },
+        } };
+      }
+      dispatch(_channel, action) {
+        if (action.type === 'session/activeClientSet' && action.activeClient.tools.length) {
+          published.push(action);
+          this.push(action);
+        }
+      }
+    }
+    class FakeCopilotClient {
+      rpc = { tools: { list: async () => ({ tools: [{ name: 'view' }] }) } };
+      async start() {}
+      async stop() {}
+      async createSession() {
+        return { rpc: { tools: {
+          initializeAndValidate: async () => {},
+          execute: async () => { toolStarted.resolve(); await finishTool.promise; return { textResultForLlm: 'done' }; },
+        } } };
+      }
+    }
+
+    const venue = await startVenueRuntime({
+      venueId: 'venue-regression', prefix: 'sample', workspace: join(root, 'worktree'), baseDir: join(root, 'runtime'),
+      sdkPackages: {
+        AhpClient: FakeAhpClient, CopilotClient: FakeCopilotClient,
+        RuntimeConnection: { forDefault: () => ({}) }, WebSocketTransport: { connect: async () => ({}) },
+      },
+    });
+    const request = { sessionId: 'worker', leaseId: 'lease-old' };
+    let reconnect;
+    let detach;
+    try {
+      await venue.attach(request);
+      clients[0].push({ type: 'session/inputNeededSet', request: {
+        kind: 'toolClientExecution', chat: 'chat', turnId: 'turn',
+        toolCall: { toolCallId: 'work', toolName: 'sample_view' },
+      } });
+      await toolStarted.promise;
+      reconnect = venue.reconcileAttachment(request);
+      await cleanupEntered.promise;
+      let detached = false;
+      detach = venue.detach(request).then(() => { detached = true; });
+      await assert.rejects(venue.attach(request), { code: 'venue-attach-revoked' });
+      assert.equal(detached, false);
+      await venue.attach({ ...request, leaseId: 'lease-new', prefix: 'replacement' });
+      finishCleanup.resolve();
+      await new Promise(resolveNext => setImmediate(resolveNext));
+      assert.equal(detached, false);
+      finishTool.resolve();
+      assert.equal((await reconnect).reconnecting, false);
+      await detach;
+      await assert.rejects(venue.attach(request), { code: 'venue-attach-revoked' });
+      assert.deepEqual(published.map(action => action.activeClient.tools[0].name), ['sample_view', 'replacement_view']);
+      assert.deepEqual((await venue.status()).attachedSessions, ['worker']);
+    } finally {
+      finishCleanup.resolve();
+      finishTool.resolve();
+      await Promise.allSettled([reconnect, detach]);
+      await venue.dispose();
+    }
   });
 
   test('both handback operations require the current worker lease and Thread revision', async () => {

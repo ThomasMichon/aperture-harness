@@ -464,6 +464,8 @@ Set `disposeIfClean: true` on `venues.detach` or `sessions.stop` to let the allo
 
 If `sessions.close` retained a worktree claim, an explicit `venues.detach` with `disposeIfClean: true` can still settle it after the session closes. The allocator must confirm removal before the Gateway releases the claim.
 
+When a Venue detaches, it stops accepting new tool calls and cancels reconnects for that lease. It waits for admitted tool calls to finish before confirming detach. A replacement lease is independent.
+
 The external cache pool limits both stored bytes and the number of artifacts. Even an empty artifact takes one entry. If a write would exceed either limit, the pool evicts the least recently used entries first.
 
 `sessions.resume` reattaches preserved Venues and provisions replacements for cleanly removed worktrees when the saved repository and ref are available. The saved checkout ref reconstructs the worktree; the original upstream ref still controls whether it is safe to remove. If a replacement cannot be attached, the response lists its repository and ref in `reprovisionRequired`. The session keeps those descriptors for a later attempt.
