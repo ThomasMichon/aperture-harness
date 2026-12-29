@@ -1489,6 +1489,7 @@ export function openForgeStore(dbPath = ':memory:', {
         };
 
         const targetId = remoteReply?.threadId || threadId;
+        const effectiveBlocking = Boolean(blocking);
         let targetThread = targetId ? threads.find(t => t.threadId === targetId) : null;
         if (!targetThread) {
           const newTid = targetId || `thr-${randomUUID().slice(0, 8)}`;
@@ -1501,7 +1502,7 @@ export function openForgeStore(dbPath = ':memory:', {
             rawStatus: 'active',
             path: remoteReply?.path ?? (path || null),
             line: Number.isInteger(remoteReply?.line) ? remoteReply.line : (Number.isInteger(line) ? line : null),
-            blocking: Boolean(blocking),
+            blocking: effectiveBlocking,
             comments: [],
           };
           threads.push(targetThread);
@@ -1514,10 +1515,10 @@ export function openForgeStore(dbPath = ':memory:', {
             ...(restCommentId ? { restCommentId } : {}),
             author: comment.author, authorKind: comment.authorKind, submittedAt: comment.createdAt,
             submittedByPrincipal: comment.submittedByPrincipal,
-            anchors: [{ threadId: targetThread.threadId, path: targetThread.path, line: targetThread.line, body: comment.body, blocking }],
+            anchors: [{ threadId: targetThread.threadId, path: targetThread.path, line: targetThread.line, body: comment.body, blocking: effectiveBlocking }],
           });
-        } else if (typeof blocking === 'boolean') {
-          targetThread.blocking = blocking;
+        } else if (threadId == null) {
+          targetThread.blocking = effectiveBlocking;
           saveThreadBlocking(parsed.prId, targetThread);
         }
 
@@ -1982,20 +1983,25 @@ export function openForgeStore(dbPath = ':memory:', {
         if (!row) throw makeError('not-found', `PR not found: ${parsed.prId}`);
         let pr = JSON.parse(String(row.doc_json));
         authorizeClaim?.(getPrClaim(parsed.prId));
-        const repoDesc = getRepo(pr.repoKey);
-        if (!repoDesc) {
-          throw makeError('repo-not-registered', `Repository "${pr.repoKey}" is no longer registered; refusing to evaluate merge gates without authoritative policy`);
-        }
-        if (commitTitle != null) assertOutgoingVisibility(repoDesc, [commitTitle]);
+        const readRepoPolicy = () => {
+          const descriptor = getRepo(pr.repoKey);
+          if (!descriptor) {
+            throw makeError('repo-not-registered', `Repository "${pr.repoKey}" is no longer registered; refusing to evaluate merge gates without authoritative policy`);
+          }
+          return descriptor;
+        };
+        const initialRepo = readRepoPolicy();
+        if (commitTitle != null) assertOutgoingVisibility(initialRepo, [commitTitle]);
 
         // Refresh authoritative remote forge state BEFORE evaluating merge gates when a forge adapter is active.
         if (adapterRegistry) {
-          const refreshed = await refreshPrUnlocked(parsed, { explicitBinding: explicitBinding || repoDesc.accountBinding || null, reconcileClaims: false });
+          const refreshed = await refreshPrUnlocked(parsed, { explicitBinding: explicitBinding || initialRepo.accountBinding || null, reconcileClaims: false });
           if (!refreshed?.pr) {
             throw makeError('not-found', `Unable to fetch authoritative state for PR ${parsed.prId}`);
           }
           pr = refreshed.pr;
         }
+        const repoDesc = readRepoPolicy();
 
         if (pr.state === 'merged') {
           authorizeClaim?.(getPrClaim(parsed.prId));
@@ -2062,13 +2068,24 @@ export function openForgeStore(dbPath = ':memory:', {
         if (adapterRegistry) {
           authorizeClaim?.(getPrClaim(parsed.prId));
           const adapter = adapterRegistry.getAdapter(repoDesc);
-          if (!commitTitle) assertOutgoingVisibility(repoDesc, [pr.title]);
-          mergeResult = await adapter.mergePr(repoDesc, parsed.number, {
+          const mergeTitle = commitTitle || `${pr.title} (#${pr.number})`;
+          assertOutgoingVisibility(repoDesc, [mergeTitle]);
+          const policyKey = ({ prProfile, visibility, accountBinding, scheme }) => canonicalJson({ prProfile, visibility, accountBinding, scheme });
+          const evaluatedPolicy = policyKey(repoDesc);
+          const beforeWrite = () => {
+            const currentRepo = readRepoPolicy();
+            if (policyKey(currentRepo) !== evaluatedPolicy) {
+              throw makeError('conflict', 'Repository merge policy changed before dispatch; retry the merge with current policy');
+            }
+            authorizeClaim?.(getPrClaim(parsed.prId));
+            assertOutgoingVisibility(currentRepo, [mergeTitle]);
+          };
+          mergeResult = await runWithForgeRequestContext({ ...getForgeRequestContext(), beforeWrite }, () => adapter.mergePr(repoDesc, parsed.number, {
             method: chosenMethod,
-            commitTitle: commitTitle || `${pr.title} (#${pr.number})`,
+            commitTitle: mergeTitle,
             expectedHeadSha: expectedHeadSha || pr.headSha || null,
             explicitBinding: explicitBinding || repoDesc.accountBinding || null,
-          });
+          }));
         }
         if (mergeResult?.merged !== true) {
           throw makeError('merge-failed', `Forge did not confirm merge for ${parsed.prId}: ${mergeResult?.message || 'unconfirmed'}`);

@@ -229,7 +229,7 @@ async function recoverForgeCreate(fetchFn, url, headers, marker) {
 }
 
 async function requestJsonWithMeta(fetchFn, url, { method = 'GET', headers = {}, body = undefined, preserveMarkers = false } = {}) {
-  const { signal: shutdownSignal, timeoutMs = 15_000, assertWritable, writeTracker } = getForgeRequestContext();
+  const { signal: shutdownSignal, timeoutMs = 15_000, assertWritable, writeTracker, beforeWrite } = getForgeRequestContext();
   const tracked = method === 'POST' && writeTracker;
   if (tracked?.uncertain) {
     let recovered;
@@ -248,6 +248,7 @@ async function requestJsonWithMeta(fetchFn, url, { method = 'GET', headers = {},
   const authorization = authorize ? await authorize(url, signal) : null;
   signal.throwIfAborted();
   assertWritable?.();
+  if (method !== 'GET') beforeWrite?.();
   if (tracked) {
     body = addRequestMarker(body, requestMarker(tracked.marker));
     tracked.begin();
@@ -336,6 +337,13 @@ async function requestJson(fetchFn, url, opts = {}) {
 }
 
 const MAX_PAGINATION_PAGES = 50;
+
+function requireForgeList(value, label) {
+  if (!Array.isArray(value)) {
+    throw Object.assign(new Error(`${label} response must contain an array`), { code: 'forge-invalid-response' });
+  }
+  return value;
+}
 
 async function requestPaginatedItems(fetchFn, initialUrl, { headers = {}, extractItems = d => (Array.isArray(d) ? d : []), mode = 'link', preserveMarkers = false } = {}) {
   const initialOrigin = new URL(initialUrl).origin;
@@ -774,7 +782,9 @@ function createGitHubAdapter({ fetchFn = globalThis.fetch, accountBindings = {},
         ...normalizePrProfile(prProfile).requiredChecks,
         ...await requiredChecksForBranch(root, prData.base?.ref, headers),
       ]);
-      const reviewsRaw = await requestPaginatedItems(fetchFn, `${root}/pulls/${number}/reviews?per_page=100`, { headers });
+      const reviewsRaw = await requestPaginatedItems(fetchFn, `${root}/pulls/${number}/reviews?per_page=100`, {
+        headers, extractItems: data => requireForgeList(data, 'GitHub reviews'),
+      });
       const issueCommentsRaw = await requestPaginatedItems(fetchFn, `${root}/issues/${number}/comments?per_page=100`, { headers });
       const inlineThreads = await fetchGitHubReviewThreadsGraphql(repo, number, headers, prData.updated_at);
       const checkRunsRaw = prData.head?.sha
@@ -1134,7 +1144,7 @@ function createAdoAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, re
       const threadsRaw = await requestPaginatedItems(fetchFn, `${base}/pullrequests/${number}/threads?api-version=7.1`, {
         headers,
         mode: 'ado',
-        extractItems: d => (Array.isArray(d?.value) ? d.value : []),
+        extractItems: d => requireForgeList(d?.value, 'Azure DevOps threads'),
       });
       const statusesRaw = await requestPaginatedItems(fetchFn, `${base}/pullrequests/${number}/statuses?api-version=7.1`, {
         headers,
@@ -1484,7 +1494,9 @@ function createGiteaAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, 
       const reviewCommentsRaw = [];
       for (const rev of reviewsRaw) {
         if (rev?.id === undefined || rev?.id === null) continue;
-        const revComments = await requestPaginatedItems(fetchFn, `${root}/pulls/${number}/reviews/${encodeURIComponent(rev.id)}/comments`, { headers });
+        const revComments = await requestPaginatedItems(fetchFn, `${root}/pulls/${number}/reviews/${encodeURIComponent(rev.id)}/comments`, {
+          headers, extractItems: data => requireForgeList(data, 'Gitea review comments'),
+        });
         reviewCommentsRaw.push(...revComments.map(comment => ({ ...comment, sourceReviewId: rev.id })));
       }
       const commentsRaw = await requestPaginatedItems(fetchFn, `${root}/issues/${number}/comments`, { headers });
