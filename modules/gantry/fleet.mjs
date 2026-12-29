@@ -255,6 +255,8 @@ if payload.get("stateMount"):
     state_dir = os.path.join(role_dir, "state")
     os.makedirs(state_dir, mode=0o700, exist_ok=True)
     os.makedirs(os.path.join(state_dir, "backups"), mode=0o700, exist_ok=True)
+    os.makedirs(os.path.join(state_dir, "artifacts"), mode=0o700, exist_ok=True)
+    os.makedirs(os.path.join(state_dir, "working-wiki.git"), mode=0o700, exist_ok=True)
     create_args += ["-v", f"{state_dir}:/var/lib/aperture-gateway:rw"]
 create_args += [image_id]
 
@@ -731,6 +733,7 @@ export function buildDefaultGatewayHubConfig({
   heartbeatTimeoutMs = 90_000,
   auth = null,
   state = null,
+  artifactStoreDir = null,
   providerPolicy = null,
 } = {}) {
   const resolvedAuth = auth || {
@@ -756,6 +759,12 @@ export function buildDefaultGatewayHubConfig({
       backupDir: `${GATEWAY_STATE_MOUNT_DIR}/backups`,
       autoMigrate: true,
     };
+    if (artifactStoreDir !== false) {
+      cfg.artifactStoreDir = assertGatewayStateContainerPath(
+        artifactStoreDir || `${GATEWAY_STATE_MOUNT_DIR}/artifacts`,
+        'artifactStoreDir',
+      );
+    }
   } else if (state && typeof state === 'object') {
     const statePath = assertGatewayStateContainerPath(state.path || `${GATEWAY_STATE_MOUNT_DIR}/state.json`, 'state.path');
     const backupDir = assertGatewayStateContainerPath(state.backupDir || `${GATEWAY_STATE_MOUNT_DIR}/backups`, 'state.backupDir');
@@ -766,6 +775,14 @@ export function buildDefaultGatewayHubConfig({
       ...(state.policy ? { policy: state.policy } : {}),
       ...(state.machineId ? { machineId: state.machineId } : {}),
     };
+    if (artifactStoreDir !== false) {
+      cfg.artifactStoreDir = assertGatewayStateContainerPath(
+        artifactStoreDir || `${GATEWAY_STATE_MOUNT_DIR}/artifacts`,
+        'artifactStoreDir',
+      );
+    }
+  } else if (typeof artifactStoreDir === 'string' && artifactStoreDir.trim()) {
+    cfg.artifactStoreDir = assertGatewayStateContainerPath(artifactStoreDir, 'artifactStoreDir');
   }
   return cfg;
 }
@@ -804,15 +821,16 @@ export function deployGatewayRole({
 
   const files = collectGatewayBuildFiles(gatewaySourceDir);
   const stateOpt = roleSpec.state === undefined ? true : roleSpec.state;
-  const stateMount = Boolean(stateOpt);
   const hubConfig = buildDefaultGatewayHubConfig({
     port,
     path: gwPath,
     heartbeatTimeoutMs: roleSpec.heartbeatTimeoutMs ?? 90_000,
     auth: roleSpec.auth,
     state: stateOpt || null,
+    artifactStoreDir: roleSpec.artifactStoreDir ?? null,
     providerPolicy: roleSpec.providerPolicy || null,
   });
+  const stateMount = Boolean(stateOpt) || Boolean(hubConfig.artifactStoreDir);
   const hubConfigJson = `${JSON.stringify(hubConfig, null, 2)}\n`;
   const configHash = computeGatewayRoleConfigHash({
     containerName,
