@@ -12,6 +12,7 @@
  * Usage:
  *   node tools/test-ui-layout.mjs [--browsers firefox,msedge] [--screenshots <dir>] [--playwright-path <pkg.json>]
  */
+import assert from 'node:assert/strict';
 import { existsSync, mkdirSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
@@ -144,6 +145,11 @@ async function auditPage(page, label) {
     if (drawer && drRect.width > 0 && drawer.scrollWidth > drawer.clientWidth + 1) {
       issues.push({ kind: 'drawer-horizontal-overflow', scrollWidth: drawer.scrollWidth, clientWidth: drawer.clientWidth });
     }
+    for (const el of document.querySelectorAll('#view-inbox.active .inbox-list, #view-inbox.active .inbox-item-title, #view-inbox.active .inbox-card-prompt')) {
+      if (el.scrollWidth > el.clientWidth + 1) {
+        issues.push({ kind: 'inbox-horizontal-overflow', target: el.className, scrollWidth: el.scrollWidth, clientWidth: el.clientWidth });
+      }
+    }
     const els = document.querySelectorAll('button, [role="button"], input, select, textarea, .tab');
     for (const el of els) {
       const st = getComputedStyle(el);
@@ -222,6 +228,105 @@ async function launchBrowser(pw, name) {
   if (name === 'msedge') return pw.chromium.launch({ channel: 'msedge', headless: true, args: ['--disable-gpu', '--disable-crash-reporter'] });
   if (name === 'chromium') return pw.chromium.launch({ headless: true, args: ['--disable-gpu', '--disable-crash-reporter'] });
   throw new Error(`Unsupported browser "${name}" (expected firefox, msedge, or chromium)`);
+}
+
+async function installInboxFixture(page) {
+  const longUrl = 'https://example.invalid/' + 'x'.repeat(176);
+  const cards = [
+    { itemId: 'steer-first', cardId: 'card-first', kind: 'steering-card', title: `Review next steps: ${longUrl}`, statusChip: 'Needs answer', priority: 90,
+      doc: { prompt: `How should this work proceed? ${longUrl}`, actions: [{ id: 'plan', label: 'Make a plan', requiresText: true }] } },
+    { itemId: 'steer-second', cardId: 'card-second', kind: 'steering-card', title: 'Confirm timing', statusChip: 'Needs answer', priority: 85,
+      doc: { forumQuestions: [
+        { id: 'engine', type: 'single-select', prompt: 'Primary database?', required: true, allowFreeText: true,
+          options: [{ value: 'pg', label: 'PostgreSQL' }] },
+        { id: 'fallback', type: 'single-select', prompt: 'Fallback database?', required: true, allowFreeText: true,
+          options: [{ value: 'sqlite', label: 'SQLite' }] },
+      ] } },
+  ];
+  const exception = {
+    itemId: 'routine-exception', kind: 'routine-exception', title: 'Routine custody needs settlement', statusChip: 'Needs action',
+    priority: 90, escalated: true, doc: { detail: 'Transfer claim check-output before closing.', sessionId: 'worker-checks' },
+  };
+  let snapshotRev = 4;
+  let loseFirstAdvance = true;
+  let prioritizeThreads = false;
+  let triageSnapshotDrifts = 0;
+  let transientMixedFailure = false;
+  let transientCardFailure = false;
+  const oldRequest = Promise.withResolvers();
+  const oldResponse = Promise.withResolvers();
+  const oldDelivered = Promise.withResolvers();
+  const pageRequest = Promise.withResolvers();
+  const finishPage = Promise.withResolvers();
+  const calls = [];
+  function item(itemId, title) { return { itemId, title, kind: 'thread', statusChip: 'Open', priority: 40 }; }
+  await page.route('**/api/v1/rpc', async route => {
+    const { op, params } = route.request().postDataJSON();
+    if (!op.startsWith('inbox.')) return route.fallback();
+    calls.push({ op, params });
+    let result;
+    let error;
+    if (op === 'inbox.query') {
+      if (params.lens === 'global-agenda') {
+        oldRequest.resolve();
+        await oldResponse.promise;
+        result = { items: [item('old-lens', 'Old lens response')], snapshotRev: 2, nextCursor: null };
+      } else if (params.lens === 'automated-routines') {
+        result = { items: [item('current-lens', 'Current routine')], snapshotRev: 3, nextCursor: null };
+      } else if (params.onlySteeringCards) {
+        if (transientCardFailure) {
+          transientCardFailure = false;
+          error = 'Card query unavailable';
+        } else if (triageSnapshotDrifts) {
+          triageSnapshotDrifts--;
+          snapshotRev++;
+        }
+        result = { items: cards.slice(0, 1), snapshotRev, nextCursor: null };
+      } else if (params.cursor) {
+        pageRequest.resolve();
+        await finishPage.promise;
+        result = { items: [item('next-page', 'Next Inbox page')], snapshotRev, nextCursor: null };
+      } else {
+        if (transientMixedFailure) {
+          transientMixedFailure = false;
+          error = 'Snapshot query unavailable';
+        }
+        const items = triageSnapshotDrifts
+          ? [{ itemId: 'stale-card', cardId: 'stale-card',
+            kind: 'steering-card', title: 'Stale card must not render', statusChip: 'Needs answer', priority: 90 }]
+          : prioritizeThreads
+          ? Array.from({ length: 25 }, (_, i) => ({ ...item('priority-' + i, 'Priority item ' + i), priority: 99 }))
+          : [...cards, exception];
+        result = { items, snapshotRev, nextCursor: 'next' };
+      }
+    } else if (op === 'inbox.answerSteeringCard') {
+      if (params.cardId === 'card-second' ? params.answers?.engine !== 'pg' || params.answers?.fallback !== 'External database'
+        : params.text !== 'Proceed tomorrow') error = 'Answer was rejected';
+      else {
+        cards.find(card => card.cardId === params.cardId).answered = true;
+        snapshotRev++;
+        result = { cardId: params.cardId };
+      }
+    } else if (op === 'inbox.advanceSteeringTriage') {
+      if (loseFirstAdvance) {
+        loseFirstAdvance = false;
+        error = 'Advancement did not commit';
+      } else {
+        cards.shift();
+        result = { snapshotRev: ++snapshotRev, nextCard: cards[0] };
+        prioritizeThreads = true;
+        snapshotRev++; // A different Inbox change hides the next card beyond the mixed first page.
+        triageSnapshotDrifts = cards.length ? 2 : 1;
+        if (cards.length) {
+          transientMixedFailure = true;
+          transientCardFailure = true;
+        }
+      }
+    }
+    await route.fulfill({ json: error ? { ok: false, message: error } : { ok: true, result } });
+    if (params.lens === 'global-agenda') oldDelivered.resolve();
+  });
+  return { oldRequest, oldResponse, oldDelivered, pageRequest, finishPage, calls };
 }
 
 async function main() {
@@ -376,6 +481,80 @@ async function main() {
           report.push(await auditPage(page, `${bName}/${vp.name}/observatory`));
           if (shotDir && (vp.name === '1280x800' || vp.name === '390x844')) {
             await page.screenshot({ path: join(shotDir, `${bName}-${vp.name}-observatory.png`) });
+          }
+
+          const inbox = await installInboxFixture(page);
+          await page.click('#tab-inbox');
+          await page.waitForSelector('#view-inbox .steering-response');
+          await page.getByText('Transfer claim check-output before closing.').waitFor();
+          await page.getByText('Session: worker-checks').waitFor();
+          report.push(await auditPage(page, `${bName}/${vp.name}/inbox-steering`));
+          if (shotDir && (vp.name === '1280x800' || vp.name === '390x844')) {
+            await page.screenshot({ path: join(shotDir, `${bName}-${vp.name}-inbox.png`) });
+          }
+          if (vp === VIEWPORTS[0]) {
+            await page.selectOption('#view-inbox select', 'plan');
+            await page.locator('#view-inbox textarea').first().fill('Try again');
+            await page.getByRole('button', { name: 'Submit Response' }).first().click();
+            await page.getByText('Could not submit: Answer was rejected').waitFor();
+            assert.equal(inbox.calls.some(c => c.op === 'inbox.advanceSteeringTriage'), false);
+            await page.locator('#view-inbox textarea').first().fill('Proceed tomorrow');
+            await page.getByRole('button', { name: 'Submit Response' }).first().click();
+            await page.getByText('Could not advance: Advancement did not commit').waitFor();
+            await page.reload({ waitUntil: 'domcontentloaded' });
+            await page.getByText('Response saved.').waitFor();
+            assert.equal(await page.locator('#view-inbox textarea:visible').count(), 0);
+            await page.getByRole('button', { name: 'Continue Triage' }).click();
+            await page.getByText('Inbox unavailable: Snapshot query unavailable').waitFor();
+            await page.click('#btn-inbox-reload');
+            await page.getByText('Could not load the next Steering Card: Card query unavailable').waitFor();
+            await page.click('#btn-inbox-reload');
+            await page.getByText('The Inbox changed during triage. Reload Snapshot to continue.').waitFor();
+            assert.equal(await page.getByText('Stale card must not render').count(), 0);
+            assert.equal(await page.getByText('Confirm timing').count(), 0);
+            assert.equal(await page.locator('#btn-inbox-more').isVisible(), false);
+            assert.equal(await page.locator('#inbox-snapshot-rev').textContent(), '—');
+            await page.click('#btn-inbox-reload');
+            await page.getByText('Review next steps').waitFor({ state: 'detached' });
+            await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === 'Primary database?');
+            await page.getByText('Confirm timing').waitFor();
+            assert.deepEqual(inbox.calls.find(c => c.op === 'inbox.advanceSteeringTriage')?.params, { answeredCardId: 'card-first' });
+            assert.equal(await page.locator('#inbox-snapshot-rev').textContent(), 'rev 9');
+            assert.equal(inbox.calls.filter(c => c.op === 'inbox.answerSteeringCard' && c.params.cardId === 'card-first').length, 2);
+            assert.ok(inbox.calls.some(c => c.op === 'inbox.query' && c.params.onlySteeringCards && c.params.limit === 1));
+            await page.getByLabel('Primary database?', { exact: true }).selectOption({ label: 'PostgreSQL' });
+            assert.equal(await page.getByLabel('Other answer for Primary database?').isVisible(), false);
+            await page.getByLabel('Fallback database?', { exact: true }).selectOption({ label: 'Enter another answer' });
+            await page.getByLabel('Other answer for Fallback database?').fill('External database');
+            await page.getByRole('button', { name: 'Submit Response' }).click();
+            await page.getByText('Confirm timing').waitFor({ state: 'detached' });
+            assert.deepEqual(inbox.calls.find(c => c.op === 'inbox.answerSteeringCard' && c.params.cardId === 'card-second')?.params.answers,
+              { engine: 'pg', fallback: 'External database' });
+            await page.waitForFunction(() => document.activeElement?.id === 'btn-inbox-reload');
+
+            await page.click('#btn-inbox-more');
+            await inbox.pageRequest.promise;
+            await page.dispatchEvent('#btn-inbox-more', 'click');
+            inbox.finishPage.resolve();
+            await page.getByText('Next Inbox page').waitFor();
+            assert.equal(inbox.calls.filter(c => c.op === 'inbox.query' && c.params.cursor).length, 1);
+
+            await page.click('#lens-global-agenda');
+            await inbox.oldRequest.promise;
+            await page.click('#lens-automated-routines');
+            await page.getByText('Current routine').waitFor();
+            const staleResponse = page.waitForResponse(response => response.request().postDataJSON()?.params?.lens === 'global-agenda');
+            inbox.oldResponse.resolve();
+            await inbox.oldDelivered.promise;
+            await (await staleResponse).finished();
+            await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+            assert.equal(await page.getByText('Old lens response').count(), 0);
+            await page.click('#lens-fleet-topology');
+            await page.waitForSelector('#view-topology.active');
+            await page.click('#tab-inbox');
+            await page.getByText('Current routine').waitFor();
+            assert.equal(await page.getByText('Old lens response').count(), 0);
+            assert.equal(await page.locator('#lens-automated-routines.active').count(), 1);
           }
 
           trace(`${bName}/${vp.name}: closing ctx`);

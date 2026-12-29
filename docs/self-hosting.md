@@ -188,7 +188,7 @@ If you host Gateway inside an appliance platform (such as a Home Assistant Add-o
 
 ### Back up and restore Gateway state
 
-`aperture gateway state backup` returns a JSON `backupPath` and, when Forum is configured, a `forumBackupPath` ending in `.forum.sqlite`. Run it on the active Gateway writer, not a standby. Keep both files together with their original names. The SQLite snapshot includes committed Forum updates, including answers and pending resume requests. You do not need the live database's WAL files.
+`aperture gateway state backup` returns a JSON `backupPath` and the available SQLite companions: `forumBackupPath` and `routinesBackupPath`. Run it on the active Gateway writer, not a standby. Keep the files together with their original names. The SQLite snapshots include committed updates; you do not need the live databases' WAL files.
 
 Restore offline to unused state paths. The destination must not contain SQLite sidecar files (`-wal`, `-shm`, or `-journal`).
 
@@ -196,7 +196,7 @@ Restore offline to unused state paths. The destination must not contain SQLite s
 aperture gateway state restore <backup.json> --state-file <new-state.json>
 ```
 
-If using a non-default Forum database path, pass `--forum-store-path <new-forum.sqlite>` to restore and to offline backups. Set the same path in `forumStorePath` in the Hub config or pass `--forum-store <new-forum.sqlite>` to `gateway serve`. Configure the Hub to use the restored state paths before starting it. This command restores Gateway state and Forum records; it does not copy the separate Tier 2 object store.
+If using a non-default Forum or Routines database path, pass `--forum-store-path <forum.sqlite>` or `--routines-store-path <routines.sqlite>` to restore and to offline backups. To start the Hub on the restored files, set `forumStorePath` and `routinesStorePath` in its config or pass `--forum-store <forum.sqlite>` and `--routines-store-path <routines.sqlite>` to `gateway serve`. This command restores Gateway state and both SQLite companions; it does not copy the separate Tier 2 object store.
 
 Use a real directory and file for the Forum database. Gateway rejects symbolic links at the database and its SQLite sidecar paths.
 Forum snapshots are staged in an owner-only directory before publication. On Windows this requires a filesystem with access-control lists and Windows PowerShell.
@@ -474,6 +474,35 @@ A fresh Gateway Hub starts with `Machines` online but `AHP Hosts: 0`, `Repo Sour
   - Note: `modules/ahp/cli.mjs` does **not** forward `wsHeaders` from a connector config, and direct `--gateway-ws` flags always send `scheme: "bearer"` rather than `scheme: "jwt"`. Pass `--connector-config` pointing to a LAN/internal connector JSON (`endpoints: ["wss://gateway.example.com/gw"]` resolved directly to your Section 6 LAN reverse proxy via split-horizon DNS—or `ws://aperture-gateway:8765/gw` on a shared private container network—bypassing Cloudflare Access while retaining `auth: { "scheme": "jwt", "tokenFile": "/var/lib/aperture/my-fleet/gateway-token.jwt" }`), and pass `--machine <machineId>` matching your canonical host ID so registered `venueSources` align cleanly:
   - `aperture ahp host --host-id ahp-host-1 --machine server-1 --workspace <dir> --base-dir <dir> --connector-config /var/lib/aperture/my-fleet/ahp-lan-connector.json`
   - `aperture ahp allocator --machine server-1 --sources-file <json> --worktrees-root <dir> --connector-config /var/lib/aperture/my-fleet/ahp-lan-connector.json`
+
+### 8.3 Run Automated Routines
+
+- Register a routine with `routines.register` and supply either a stable `routineId` or an `idempotencyKey`. Use the same key and inputs to retry a registration after a lost response. Use `routineId` to update a registered routine. For a schedule, set `triggerKind` to `schedule` and supply a five-field numeric UTC `scheduleCron`, such as `0 9 * * 1-5`. The active Hub checks the current UTC minute; it does not replay past schedule slots. For an external trigger, call `routines.startOccurrence` with a stable event ID as `scheduleSlotKey`.
+- A routine admits one occurrence at a time by default. Set `maxConcurrentOccurrences` from 1 to 20 to change the limit. The Hub skips starts at capacity instead of queuing them. A completed occurrence still counts until its Host session closes.
+- If a routine has concurrent occurrences, its status reflects the remaining active work. An unresolved escalation takes precedence over running or waiting occurrences.
+- The Hub records admitted schedule slots before contacting Hosts. It dispatches new starts separately from retry work. The Hub reports start failures with the routine ID and UTC slot.
+- An occurrence runs only after its AHP Host acknowledges both session creation and the initial assignment. Set `instructions` when you register the routine. The Hub sends those instructions with the declared exit criteria. If an acknowledgment is lost, it retries on the original Host with the same session and assignment keys.
+- If you supply an `idempotencyKey` to `routines.startOccurrence`, reuse it only for the same routine and slot. The Hub rejects that key for any other occurrence.
+- Define at most 20 `exitCriteria`, with a unique `id` (or `kind`) for each check. A trusted producer calls `routines.evaluateOccurrence` with `occurrenceId`, `executionRevision`, `artifactRevision`, and evidence such as `{"evidenceId":"check-run-42","checks":{"required-checks":"passed"}}`. Check states are `passed`, `failed`, `pending`, and `unavailable`. Reuse the same `evidenceId` when redelivering an observation. Send a new ID for a new upstream observation, even if its check states have not changed. If the Hub returns `backoff`, wait until the occurrence's `nextBackoffAt` before resending.
+- Review progress in **Slow-Chat Inbox → Automated / Routines**. Actionable exceptions and Steering Cards appear in **Operator Inbox**. Submit a Steering Card response to save it and proceed to the next card. If advancement fails after a response was saved, select **Continue Triage** without re-entering the response.
+- Use `inbox.upsert` with the item ID and only the fields to change. The Gateway keeps the existing values and document fields you omit.
+- Passing evidence cancels remediation that has not been delivered. The Hub confirms session closure before releasing ownership claims. If closure fails, the Operator Inbox shows the session and error until closure succeeds. Settle or transfer claims if the exception requests it. The Hub retries closure without rerunning the work.
+- After three failed Host deliveries for one remediation, the Hub stops automatic retries and shows one exception. Fix Host connectivity, then call `routines.retryRemediationDelivery` with the occurrence ID to retry with the original dispatch key.
+
+### 8.4 Back Up and Restore Routine State
+
+`aperture gateway state backup` returns `backupPath` and, when the routines database exists, `routinesBackupPath`. Run a live backup on the active writer, not a standby Hub. Keep both files together. The SQLite snapshot includes committed changes without requiring a copy of the live `-wal` or `-shm` files.
+
+To restore on a fresh Host, use `aperture gateway state restore <backup.json> --state-file <new-state.json>` before starting the Hub. Do not replace only one file from a different backup.
+
+The restored SQLite backup pauses routine starts and retries. The Operator Inbox shows a recovery notice. You can still read the Inbox and repair sessions and ownership claims while the hold is active.
+
+1. Call `routines.recovery.status` to get the `recoveryId` and the occurrences that need review.
+2. Fence the previous Gateway. Check the live Hosts and forges for work done after the backup. Settle or transfer claims and stop any workers for the restored occurrences. Use the inspection and repair APIs if the records do not match.
+3. Call `routines.recovery.reconcile` with the `recoveryId`, `priorGatewayFenced: true`, `hostAndForgeReconciled: true`, a `settledOccurrenceIds` list, and a short `evidence` note. This records your verification and prevents restored starts and remediation from replaying. Gateway does not verify the forge on your behalf.
+4. Call `routines.recovery.resume` with the same `recoveryId`. Unattended scheduling starts with the next UTC slot and skips older slots.
+
+For backups created before the recovery hold was added, do not start the Hub on the old files. First make a new backup from the old pair offline with `aperture gateway state backup --state-file <archived-state-file>` (with its SQLite companion next to it). Restore the new pair.
 
 ---
 
