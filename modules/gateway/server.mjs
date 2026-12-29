@@ -1225,6 +1225,11 @@ export function createGatewayHub({
 
   function readLiveRecoveryState() {
     if (!recoveryStatePath) return null;
+    let interactiveReady = Boolean(activeStateStore && !activeStateStore.closed && !activeStateStore.readOnly && !activeStateStore.standby);
+    if (interactiveReady) {
+      try { activeStateStore.assertWritable?.(); }
+      catch { interactiveReady = false; }
+    }
     const transitionMarker = join(dirname(recoveryStatePath), '.resume-transition.json');
     const interruptedResumeTransition = existsSync(transitionMarker);
     if (!existsSync(recoveryStatePath)) {
@@ -1232,7 +1237,7 @@ export function createGatewayHub({
         return {
           mode: 'safe-start-recovery',
           gatewayStarted: true,
-          interactiveReady: true,
+          interactiveReady,
           unattendedAutonomyPaused: true,
           interruptedResumeTransition: true,
           recoveryDocumentMissing: true,
@@ -1245,7 +1250,7 @@ export function createGatewayHub({
       return {
         ...doc,
         gatewayStarted: true,
-        interactiveReady: true,
+        interactiveReady,
         ...(interruptedResumeTransition ? {
           mode: 'safe-start-recovery',
           unattendedAutonomyPaused: true,
@@ -1257,7 +1262,7 @@ export function createGatewayHub({
       return {
         mode: 'safe-start-recovery',
         gatewayStarted: true,
-        interactiveReady: true,
+        interactiveReady,
         unattendedAutonomyPaused: true,
         interruptedResumeTransition,
         readError: true,
@@ -1285,7 +1290,7 @@ export function createGatewayHub({
             recovery: {
               mode: liveRecovery.mode,
               recoveryEpochId: liveRecovery.recoveryEpochId,
-              interactiveReady: true,
+              interactiveReady: liveRecovery.interactiveReady,
               unattendedAutonomyPaused: Boolean(liveRecovery.unattendedAutonomyPaused),
               rpoHuman: liveRecovery.rpoHuman,
               steeringCard: liveRecovery.steeringCard || null,

@@ -7,7 +7,7 @@ import {
   chmodSync, closeSync, copyFileSync, createReadStream, existsSync, fsyncSync, linkSync, mkdirSync, mkdtempSync,
   openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync,
 } from 'node:fs';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { tmpdir } from 'node:os';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import { DEFAULT_MAX_OBJECT_BYTES, DEFAULT_STORE_BUDGET_BYTES, openArtifactStore } from './artifact-store.mjs';
@@ -869,13 +869,59 @@ function normalizeRestoredJsonCollections(stateObj) {
   return stateObj;
 }
 
+function assertSeparateBackupOutput(outputPath, { tier1, artifactStoreDir, wikiRepoDir, sessionLogDbPath, sessionLogBlobDir, sessionLogSpoolDir }) {
+  if (!outputPath) return;
+  const canonical = path => {
+    try { return realpathSync.native(path); }
+    catch (err) {
+      if (err.code !== 'ENOENT') throw err;
+      const parent = dirname(path);
+      return parent === path ? path : join(canonical(parent), basename(path));
+    }
+  };
+  const aliases = path => {
+    const abs = resolve(path);
+    return [abs, canonical(abs), join(canonical(dirname(abs)), basename(abs))]
+      .map(value => process.platform === 'win32' ? value.toLowerCase() : value);
+  };
+  const outputs = aliases(outputPath);
+  const outputStat = statSync(outputPath, { bigint: true, throwIfNoEntry: false });
+  const files = new Set();
+  if (tier1?.statePath) {
+    for (const path of aliases(tier1.statePath)) {
+      for (const suffix of ['', '.lock', '.lock.reclaim', '.resume-guard']) files.add(`${path}${suffix}`);
+    }
+  }
+  for (const dbPath of [tier1?.sqlitePath, sessionLogDbPath].filter(Boolean)) {
+    for (const path of aliases(dbPath)) {
+      for (const suffix of ['', '-wal', '-shm', '-journal']) files.add(`${path}${suffix}`);
+    }
+  }
+  for (const filename of files) {
+    const stat = outputStat?.ino ? statSync(filename, { bigint: true, throwIfNoEntry: false }) : null;
+    if (outputs.includes(filename) || (stat && stat.dev === outputStat.dev && stat.ino === outputStat.ino)) {
+      throw new Error(`Backup output path overlaps a configured source: ${outputPath}`);
+    }
+  }
+  const trees = [artifactStoreDir, wikiRepoDir, sessionLogBlobDir, sessionLogSpoolDir].filter(Boolean);
+  if (sessionLogDbPath) {
+    for (const name of ['blobs', 'spool', 'batches', 'cursors']) trees.push(join(dirname(resolve(sessionLogDbPath)), name));
+  }
+  for (const tree of trees) {
+    for (const root of aliases(tree)) {
+      for (const output of outputs) {
+        const rel = relative(root, output);
+        if (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)) {
+          throw new Error(`Backup output path overlaps a configured source: ${outputPath}`);
+        }
+      }
+    }
+  }
+}
+
 /**
- * Produces a mutually consistent, encrypted whole-system Gateway backup archive covering:
- *   - Tier 1 active control-plane backend (embedded JSON, SQLite, or PostgreSQL custom dump)
- *   - Tier 2 non-regenerable CAS artifact bytes (pinned atomically during cut, verified pre-package)
- *   - Tier 3 local Working Wiki git bundle (pinned to exact headOid)
- *   - Session Logging analytical SQLite catalog + retained sealed blobs/cursors + tombstones & watermarks
- * Optionally writes the archive to `outputPath` and ships it to configured off-host sinks.
+ * Captures a consistent encrypted backup of Tier 1 state, pinned CAS objects, the Working
+ * Wiki, and Session Logging. Optionally writes to a separate path and ships to off-host sinks.
  */
 export async function createWholeSystemBackup({
   tier1 = null,
@@ -895,6 +941,7 @@ export async function createWholeSystemBackup({
   withConsistentCut = null,
   nowMs = Date.now(),
 } = {}) {
+  assertSeparateBackupOutput(outputPath, { tier1, artifactStoreDir, wikiRepoDir, sessionLogDbPath, sessionLogBlobDir, sessionLogSpoolDir });
   const safeKeyId = assertValidKeyId(keyId);
   const createdAt = new Date(nowMs).toISOString();
   const archiveId = `bk-${createdAt.replace(/[-:.TZ]/gu, '').slice(0, 14)}-${randomBytes(4).toString('hex')}`;
@@ -1545,6 +1592,9 @@ function validateRetentionInventory(evidence) {
     return canonical;
   };
   if (!record(evidence)) throw new Error('Invalid Session Logging retention evidence');
+  if (Object.hasOwn(evidence, 'retentionDays') && !positiveDays(evidence.retentionDays)) {
+    throw new Error('Invalid Session Logging retentionDays: expected a finite positive number');
+  }
   const complete = evidence.authoritative === true && evidence.complete === true;
   const entries = name => {
     if (Array.isArray(evidence[name])) return evidence[name];
@@ -2555,9 +2605,7 @@ async function restoreVerifiedWholeSystemBackup({
       stagedTempFiles.push(slStage);
       await writeSourceAsync(slStage, payloadSource(payloads.sessionLogSqliteB64));
       const archivedRetentionDays = positiveDays(manifest.sessionLogging.retentionDays) ? manifest.sessionLogging.retentionDays : 90;
-      const effectiveRetentionDays = positiveDays(effectiveRetentionEvidence.retentionDays)
-        ? Math.min(effectiveRetentionEvidence.retentionDays, archivedRetentionDays)
-        : archivedRetentionDays;
+      const effectiveRetentionDays = Math.min(effectiveRetentionEvidence.retentionDays ?? archivedRetentionDays, archivedRetentionDays);
       const db = new DatabaseSync(slStage);
       try {
         const hasTomb = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tombstones'").get());

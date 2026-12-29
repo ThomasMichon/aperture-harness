@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -610,6 +610,7 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     const options = { archiveBuffer: envelope, targetDir, backupKey, nowMs };
     const evidence = { authoritative: true, complete: true, verifiedAt: new Date(nowMs).toISOString(), extraTombstones: [], watermarks: [] };
     for (const [invalid, message] of [
+      ...['0.5', 0, -1, NaN, Infinity, null].map(retentionDays => [{ retentionDays }, /invalid Session Logging retentionDays/iu]),
       [{ extraTombstones: [{ session_id: 'sess-live' }] }, /tombstone.*sessionId/iu],
       [{ extraTombstones: [null] }, /tombstone/iu],
       [{ watermarks: [{ scopeKey: 'default', expiredBeforeTs: 'not-a-date' }] }, /watermark.*expiredBeforeTs/iu],
@@ -1164,6 +1165,68 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
       syncBuiltinESMExports();
       restoredStore.close();
     }
+  });
+
+  test('[os-boundary] backup rejects output aliases of its source files before capturing data', async () => {
+    const dir = makeTmp('backup-output-collision-');
+    const statePath = join(dir, 'state.json');
+    const alias = join(dir, 'state-alias');
+    const sqlitePath = join(dir, 'tier1.sqlite');
+    const sessionLogDbPath = join(dir, 'catalog.sqlite');
+    const spooled = join(dir, 'spool', 'batches', 'pending.json');
+    mkdirSync(join(dir, 'spool', 'batches'), { recursive: true });
+    const cases = [
+      [statePath, { tier1: { statePath } }],
+      [alias, { tier1: { statePath } }],
+      ...['', '-wal', '-shm'].map(suffix => [`${sqlitePath}${suffix}`, { tier1: { backendKind: 'sqlite', sqlitePath } }]),
+      [sessionLogDbPath, { sessionLogDbPath }],
+      [spooled, { sessionLogDbPath }],
+    ];
+    writeFileSync(statePath, 'source data');
+    linkSync(statePath, alias);
+    for (const [outputPath, sources] of cases) {
+      if (!existsSync(outputPath)) writeFileSync(outputPath, 'source data');
+      await assert.rejects(createWholeSystemBackup({
+        ...sources, outputPath,
+        resolveBackupKey() { assert.fail('Source overlaps must fail before backup starts'); },
+      }), /backup output path overlaps a configured source/iu);
+      assert.equal(readFileSync(outputPath, 'utf8'), 'source data');
+    }
+  });
+
+  test('[os-boundary] Gateway recovery health tracks whether its live state store is writable', async () => {
+    const dir = makeTmp('recovery-writer-health-');
+    const recoveryStatePath = join(dir, 'recovery-state.json');
+    const statePath = join(dir, 'gateway-state.json');
+    writeFileSync(recoveryStatePath, JSON.stringify({
+      mode: 'safe-start-recovery', recoveryEpochId: 'test-epoch', unattendedAutonomyPaused: true, interactiveReady: true,
+    }));
+    writeFileSync(statePath, '{"schemaVersion":1}');
+    const check = async (stateStore, verify) => {
+      const hub = createGatewayHub({
+        verifyAuth: async () => ({ ok: true, principal: 'operator' }),
+        recoveryStatePath, stateStore, closeStateStore: false,
+      });
+      try {
+        const address = await hub.listen(0, '127.0.0.1');
+        const ready = async () => (await (await fetch(`http://127.0.0.1:${address.port}/healthz`)).json()).recovery.interactiveReady;
+        await verify(ready);
+      } finally { await hub.close(); }
+    };
+    await check(null, async ready => assert.equal(await ready(), false));
+    const readOnly = createGatewayStateStore({ statePath, readOnly: true });
+    try { await check(readOnly, async ready => assert.equal(await ready(), false)); }
+    finally { readOnly.close(); }
+    const standby = createGatewayStateStore({ statePath, standby: true });
+    try {
+      await check(standby, async ready => {
+        assert.equal(await ready(), false);
+        standby.promoteToWriter();
+        assert.equal(await ready(), true);
+        standby.close();
+        assert.equal(await ready(), false);
+      });
+    } finally { standby.close(); }
   });
 
   test('[os-boundary] offline backup reclaims expired writer locks but rejects a live Hub', async () => {
