@@ -24,6 +24,8 @@ Part of the [Aperture Harness Roadmap](../../ROADMAP.md).
 The Hub defaults to `<state-file>.forges.sqlite`. Set `forges.storePath` to reuse an existing forge database. For a Gantry-deployed Hub, set `forges` on the Gateway role and keep the database inside the persistent state mount. Use a registered, case-sensitive Vault binding ID such as `GitHub-Personal` (also accepted as `vault:GitHub-Personal`). Allow the required repository API paths, GitHub GraphQL for discussions, and the forge identity endpoint for approvals and Azure DevOps votes.
 
 `prs.wait` reads recorded events without contacting the forge or modifying Gateway state. The visible Workbench drawer uses it to watch the selected Thread's open pull requests. Authorized writers can use `prs.waitReconcile` to poll the forge, update snapshots, and reconcile claims. Before returning a merge or close event, `prs.waitReconcile` settles any outstanding claim if the stored PR is still merged or closed.
+
+Both wait operations return up to 100 events that match `until`. Use `limit` for a smaller page and pass the returned `cursor` as `sinceCursor` to continue. `hasMore` means another matching page is ready. An empty wait leaves the cursor unchanged.
 Gateway commits each PR snapshot and its cursor events in the same transaction. If ownership changes while a forge operation is in flight, subscribers can still observe the committed event, and the current owner can reconcile the claim.
 Gateway rejects refresh responses with a mismatched PR ID or an open PR without a head commit and base branch. PR content cannot include signed object-storage URLs.
 

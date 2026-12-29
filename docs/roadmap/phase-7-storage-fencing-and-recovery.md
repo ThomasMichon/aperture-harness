@@ -46,6 +46,8 @@ Whole-system backup includes the default Forge SQLite database when it exists. U
 
 Safe-Start recovery checks archived open pull requests against live forge state, even when no Gateway task refers to them. Use the repository key and pull request number from `externalRefs` when supplying forge probe results.
 
+Whole-system backup includes the default Agenda database next to JSON state. If Gateway uses a different path, give `gantry gateway backup` the `--agenda-store-path <path>` option. Backup refuses to omit Agenda when sessions have recorded assignments. Restore publishes Agenda beside the restored state with its reservations, Venue locks, and dispatch records intact. You can inspect Agenda during recovery, but it cannot dispatch, preempt, or resume workers until you resume Gateway recovery.
+
 After a restored Hub passes its health check, Gantry records its state binding for that fleet role. Later deployments keep using the restored state directory and Working Wiki, and take authorization policy from the current fleet configuration. If the state directory disappears or its recovery epoch changes, deployment stops rather than starting with empty state. During recovery, automatic Forum sweeps and Wiki distillation stay paused; explicit operator repair remains available. An open pull request, worktree, or repository without a saved head SHA needs operator triage before unattended work resumes.
 
 Sink retention counts only archives that authenticate with an available backup key. It leaves archives with missing keys or invalid authentication untouched and never prunes the requested output of the current backup. Directory sinks accept only byte-identical retries against an existing archive ID when no key is available.

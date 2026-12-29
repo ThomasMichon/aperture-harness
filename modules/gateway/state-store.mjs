@@ -5,6 +5,7 @@ import {
 } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { SUPPORTED_STATE_SCHEMA_VERSION } from '../state-contract.mjs';
+import { snapshotAgendaFile, validateAgendaAssignments } from './agenda-scheduler.mjs';
 import { assertValidName } from './protocol.mjs';
 import { snapshotRoutinesDatabase } from './routines-and-inbox.mjs';
 import {
@@ -18,6 +19,94 @@ import { createWorkRoutingOps } from './state-work.mjs';
 import { snapshotForumDatabase, snapshotSqliteDatabase } from './forum-store.mjs';
 
 export const GATEWAY_STATE_SCHEMA_VERSION = SUPPORTED_STATE_SCHEMA_VERSION;
+
+export function restoreGatewayStateBackup({ backupPath, statePath, agendaStorePath, forumStorePath, routinesStorePath, forgeStorePath }) {
+  const source = resolve(backupPath);
+  const target = resolve(statePath);
+  const agendaTarget = agendaStorePath ? resolve(agendaStorePath) : `${target}.agenda.sqlite`;
+  const forumTarget = forumStorePath ? resolve(forumStorePath) : `${target}.forum.sqlite`;
+  const routinesTarget = routinesStorePath ? resolve(routinesStorePath) : `${target}.routines.sqlite`;
+  const forgeTarget = forgeStorePath ? resolve(forgeStorePath) : `${target}.forges.sqlite`;
+  assertNotSymlink(source, 'backup file');
+  const doc = JSON.parse(readFileSync(source, 'utf8').replace(/^\uFEFF/u, ''));
+  const schemaVersion = doc?.schemaVersion ?? 0;
+  if (!isPlainObject(doc) || !Number.isInteger(schemaVersion)
+    || (doc.schemaVersion != null && schemaVersion < 1) || schemaVersion > GATEWAY_STATE_SCHEMA_VERSION) {
+    throw new StateStoreError('invalid-backup', 'Backup does not contain a supported Gateway state snapshot');
+  }
+  const { gatewayBackup, agendaSnapshotRequired, ...restored } = doc;
+  const forumSource = `${source}.forum.sqlite`;
+  const agendaSource = `${source}.agenda.sqlite`;
+  const routinesSource = `${source}.routines.sqlite`;
+  const forgeSource = `${source}.forges.sqlite`;
+  assertNotSymlink(forumSource, 'Forum backup file');
+  assertNotSymlink(agendaSource, 'Agenda backup file');
+  assertNotSymlink(routinesSource, 'Routines backup file');
+  assertNotSymlink(forgeSource, 'Forge backup file');
+  const hasForum = existsSync(forumSource);
+  if (gatewayBackup?.forumSnapshot === true && !hasForum) {
+    throw new StateStoreError('incomplete-backup', 'The Forum SQLite snapshot must accompany this Gateway state backup');
+  }
+  const agendaRequired = agendaSnapshotRequired === true || gatewayBackup?.agendaSnapshot === true
+    || Object.values(restored.sessions ?? {}).some(session => session?.agendaAssignmentId);
+  if (agendaRequired && !existsSync(agendaSource)) {
+    throw new StateStoreError('incomplete-backup', 'The Gateway backup requires its matching Agenda snapshot');
+  }
+  const hasRoutines = existsSync(routinesSource);
+  if (gatewayBackup?.routinesSnapshot === true && !hasRoutines) {
+    throw new StateStoreError('incomplete-backup', 'The Routines SQLite snapshot must accompany this Gateway state backup');
+  }
+  const hasForge = existsSync(forgeSource);
+  if (gatewayBackup?.forgeSnapshot === true && !hasForge) {
+    throw new StateStoreError('incomplete-backup', 'The Forge SQLite snapshot must accompany this Gateway state backup');
+  }
+  const owner = randomUUID();
+  const lockPath = acquireExclusiveStoreLock(target, owner);
+  try {
+    const paths = [target, ...[agendaTarget, forumTarget, routinesTarget, forgeTarget].flatMap(path => [path, `${path}-wal`, `${path}-shm`, `${path}-journal`])];
+    if (new Set(paths).size !== paths.length || paths.some(path => lstatSync(path, { throwIfNoEntry: false }))) {
+      throw new StateStoreError('conflict', 'Restore requires distinct, fresh Gateway and SQLite companion paths');
+    }
+    let hasAgenda;
+    let restoredForum;
+    let restoredRoutines;
+    let restoredForge;
+    try {
+      if (hasForum) {
+        snapshotForumDatabase(forumSource, forumTarget);
+        restoredForum = true;
+      }
+      if (existsSync(agendaSource)) {
+        mkdirSync(dirname(agendaTarget), { recursive: true, mode: 0o700 });
+        hasAgenda = snapshotAgendaFile(agendaSource, agendaTarget);
+      }
+      if (agendaRequired && !hasAgenda) throw new StateStoreError('incomplete-backup', 'The Gateway backup requires its matching Agenda snapshot');
+      validateAgendaAssignments(hasAgenda ? agendaTarget : null, restored.sessions, (code, message) => new StateStoreError(code, message));
+      if (hasRoutines) {
+        mkdirSync(dirname(routinesTarget), { recursive: true, mode: 0o700 });
+        restoredRoutines = snapshotRoutinesDatabase(routinesSource, routinesTarget);
+        if (!restoredRoutines) throw new StateStoreError('incomplete-backup', 'Routines snapshot disappeared');
+      }
+      if (hasForge) {
+        snapshotSqliteDatabase(forgeSource, forgeTarget);
+        restoredForge = true;
+      }
+      writeExclusiveFileAtomic(target, restored, 0o600);
+    } catch (error) {
+      if (hasAgenda) rmSync(agendaTarget, { force: true });
+      if (restoredForum) rmSync(forumTarget, { force: true });
+      if (restoredRoutines) rmSync(routinesTarget, { force: true });
+      if (restoredForge) rmSync(forgeTarget, { force: true });
+      throw error;
+    }
+    return { statePath: target, ...(hasAgenda && { agendaStorePath: agendaTarget }),
+      ...(restoredForum && { forumStorePath: forumTarget }), ...(restoredRoutines && { routinesStorePath: routinesTarget }),
+      ...(restoredForge && { forgeStorePath: forgeTarget }),
+      schemaVersion, revision: restored.revision };
+  } finally {
+    releaseExclusiveStoreLock(target, lockPath, owner);
+  }
+}
 export const COLLECTIONS = Object.freeze([
   'machines', 'sessions', 'tasks', 'handoffs', 'assets',
   'hosts', 'venueSources', 'venues', 'attachments', 'knowledgePromotionNominations', 'distillationJobs',
@@ -37,76 +126,6 @@ export class StateStoreError extends Error {
     this.name = 'StateStoreError';
     this.code = code;
     if (detail !== null) this.detail = detail;
-  }
-}
-
-export function restoreGatewayStateBackup({ backupPath, statePath, forumStorePath, routinesStorePath, forgeStorePath }) {
-  backupPath = resolve(backupPath);
-  statePath = resolve(statePath);
-  forumStorePath = forumStorePath ? resolve(forumStorePath) : `${statePath}.forum.sqlite`;
-  routinesStorePath = routinesStorePath ? resolve(routinesStorePath) : `${statePath}.routines.sqlite`;
-  forgeStorePath = forgeStorePath ? resolve(forgeStorePath) : `${statePath}.forges.sqlite`;
-  assertNotSymlink(backupPath, 'backup file');
-  const saved = JSON.parse(readFileSync(backupPath, 'utf8').replace(/^\uFEFF/u, ''));
-  if (!isPlainObject(saved) || !Number.isInteger(saved.schemaVersion)
-    || saved.schemaVersion < 1 || saved.schemaVersion > GATEWAY_STATE_SCHEMA_VERSION) {
-    throw new StateStoreError('invalid-backup', 'Backup does not contain a supported Gateway state document');
-  }
-  const { gatewayBackup, ...state } = saved;
-  const forumBackupPath = `${backupPath}.forum.sqlite`;
-  assertNotSymlink(forumBackupPath, 'Forum backup file');
-  const hasForum = existsSync(forumBackupPath);
-  if (gatewayBackup?.forumSnapshot === true && !hasForum) {
-    throw new StateStoreError('incomplete-backup', 'The Forum SQLite snapshot must accompany this Gateway state backup');
-  }
-  const routinesBackupPath = `${backupPath}.routines.sqlite`;
-  assertNotSymlink(routinesBackupPath, 'Routines backup file');
-  const hasRoutines = existsSync(routinesBackupPath);
-  if (gatewayBackup?.routinesSnapshot === true && !hasRoutines) {
-    throw new StateStoreError('incomplete-backup', 'The Routines SQLite snapshot must accompany this Gateway state backup');
-  }
-  const forgeBackupPath = `${backupPath}.forges.sqlite`;
-  assertNotSymlink(forgeBackupPath, 'Forge backup file');
-  const hasForge = existsSync(forgeBackupPath);
-  if (gatewayBackup?.forgeSnapshot === true && !hasForge) {
-    throw new StateStoreError('incomplete-backup', 'The Forge SQLite snapshot must accompany this Gateway state backup');
-  }
-  const lockOwnerId = randomUUID();
-  const lockPath = acquireExclusiveStoreLock(statePath, lockOwnerId);
-  let restoredForum = false;
-  let restoredRoutines = false;
-  let restoredForge = false;
-  try {
-    for (const path of [statePath, forumStorePath, `${forumStorePath}-wal`, `${forumStorePath}-shm`, `${forumStorePath}-journal`,
-      routinesStorePath, `${routinesStorePath}-wal`, `${routinesStorePath}-shm`, `${routinesStorePath}-journal`,
-      forgeStorePath, `${forgeStorePath}-wal`, `${forgeStorePath}-shm`, `${forgeStorePath}-journal`]) {
-      if (lstatSync(path, { throwIfNoEntry: false })) throw new StateStoreError('conflict', 'Restore requires fresh Gateway state and SQLite paths');
-    }
-    if (hasForum) {
-      snapshotForumDatabase(forumBackupPath, forumStorePath);
-      restoredForum = true;
-    }
-    if (hasRoutines) {
-      mkdirSync(dirname(routinesStorePath), { recursive: true, mode: 0o700 });
-      if (!snapshotRoutinesDatabase(routinesBackupPath, routinesStorePath)) throw new StateStoreError('incomplete-backup', 'Routines snapshot disappeared');
-      restoredRoutines = true;
-    }
-    if (hasForge) {
-      snapshotSqliteDatabase(forgeBackupPath, forgeStorePath);
-      restoredForge = true;
-    }
-    writeExclusiveFileAtomic(statePath, state, 0o600);
-    return {
-      statePath, ...(restoredForum ? { forumStorePath } : {}), ...(restoredRoutines ? { routinesStorePath } : {}),
-      ...(restoredForge ? { forgeStorePath } : {}), revision: state.revision,
-    };
-  } catch (err) {
-    if (restoredForum) rmSync(forumStorePath, { force: true });
-    if (restoredRoutines) rmSync(routinesStorePath, { force: true });
-    if (restoredForge) rmSync(forgeStorePath, { force: true });
-    throw err;
-  } finally {
-    releaseExclusiveStoreLock(statePath, lockPath, lockOwnerId);
   }
 }
 
@@ -658,6 +677,8 @@ export function createGatewayStateStore({
     ? resolve(backupDir)
     : (resolvedPath ? join(dirname(resolvedPath), 'backups') : null);
   const lockOwnerId = randomUUID();
+  let writerLeaseId = Symbol('writer-lease');
+  let insideWriterFence = false;
   let lockPath = null;
   let lockTimer = null;
   let lastLockRefreshMs = 0;
@@ -685,6 +706,12 @@ export function createGatewayStateStore({
 
   const currentIso = () => new Date(nowMs()).toISOString();
 
+  function acquireLock() {
+    const path = acquireExclusiveStoreLock(resolvedPath, lockOwnerId, { lockTtlMs, nowMs: lockNowMs });
+    writerLeaseId = Symbol('writer-lease');
+    return path;
+  }
+
   function refreshLockIfDue() {
     if (!lockPath || !resolvedPath) return;
     const now = lockNowMs();
@@ -711,7 +738,7 @@ export function createGatewayStateStore({
         // safely reacquire + reload from disk if clean, or step down to standby if another live writer owns it.
         if (!dirty && resolvedPath) {
           try {
-            lockPath = acquireExclusiveStoreLock(resolvedPath, lockOwnerId, { lockTtlMs, nowMs: lockNowMs });
+            lockPath = acquireLock();
             loadSnapshotFromDisk({ allowPersist: true });
             lastLockRefreshMs = lockNowMs();
             return;
@@ -732,34 +759,18 @@ export function createGatewayStateStore({
     }
   }
 
-  function writeBackupSnapshot(sourceDoc, tag, { forumSnapshot, routinesSnapshot, forgeSnapshot, checkLease = () => {} } = {}) {
+  function backupSnapshotPath(tag) {
     if (!resolvedBackupDir) return null;
     const base = resolvedPath ? basename(resolvedPath, '.json') : 'gateway-state';
     const stamp = new Date(nowMs()).toISOString().replaceAll(/[:.]/gu, '-');
     const safeTag = String(tag || 'snapshot').replaceAll(/[^a-zA-Z0-9._-]/gu, '-');
-    const outPath = join(resolvedBackupDir, `${base}.${safeTag}-${stamp}-${randomBytes(3).toString('hex')}.json`);
-    mkdirSync(resolvedBackupDir, { recursive: true, mode: 0o700 });
-    assertNotSymlink(resolvedBackupDir, 'directory');
-    const forumBackupPath = forumSnapshot ? `${outPath}.forum.sqlite` : null;
-    const routinesBackupPath = routinesSnapshot ? `${outPath}.routines.sqlite` : null;
-    const forgeBackupPath = forgeSnapshot ? `${outPath}.forges.sqlite` : null;
-    try {
-      if (forumSnapshot) forumSnapshot(forumBackupPath);
-      const savedRoutines = routinesSnapshot ? routinesSnapshot(routinesBackupPath) !== false : false;
-      const savedForge = forgeSnapshot ? forgeSnapshot(forgeBackupPath) !== false : false;
-      checkLease();
-      writeFileFn(outPath, forumSnapshot || savedRoutines || savedForge ? { ...sourceDoc, gatewayBackup: {
-        ...(forumSnapshot ? { forumSnapshot: true } : {}), ...(savedRoutines ? { routinesSnapshot: true } : {}),
-        ...(savedForge ? { forgeSnapshot: true } : {}),
-      } } : sourceDoc, 0o600);
-      checkLease();
-    } catch (err) {
-      rmSync(outPath, { force: true });
-      if (forumBackupPath) rmSync(forumBackupPath, { force: true });
-      if (routinesBackupPath) rmSync(routinesBackupPath, { force: true });
-      if (forgeBackupPath) rmSync(forgeBackupPath, { force: true });
-      throw err;
-    }
+    return join(resolvedBackupDir, `${base}.${safeTag}-${stamp}-${randomBytes(3).toString('hex')}.json`);
+  }
+
+  function writeBackupSnapshot(sourceDoc, tag) {
+    const outPath = backupSnapshotPath(tag);
+    if (!outPath) return null;
+    writeFileFn(outPath, sourceDoc, 0o600);
     return outPath;
   }
 
@@ -849,7 +860,7 @@ export function createGatewayStateStore({
   function loadInitial() {
     assertNoInterruptedRestore(resolvedPath);
     if (resolvedPath && !readOnly && !inStandby) {
-      lockPath = acquireExclusiveStoreLock(resolvedPath, lockOwnerId, { lockTtlMs, nowMs: lockNowMs });
+      lockPath = acquireLock();
     }
     try {
       loadSnapshotFromDisk({ allowPersist: !readOnly && !inStandby });
@@ -877,7 +888,7 @@ export function createGatewayStateStore({
       }
     }
     if (resolvedPath) {
-      lockPath = acquireExclusiveStoreLock(resolvedPath, lockOwnerId, { lockTtlMs, nowMs: lockNowMs });
+      lockPath = acquireLock();
     }
     try {
       loadSnapshotFromDisk({ allowPersist: true });
@@ -918,30 +929,44 @@ export function createGatewayStateStore({
     }
   }
 
-  function withWriterLease(fn) {
+  function captureWriterFence() {
     assertWritable();
-    if (!lockPath) return fn(assertWritable);
-    const reclaimPath = `${resolvedPath}.lock.reclaim`;
-    if (!tryAcquireReclaimMutex(reclaimPath, lockOwnerId, lockTtlMs, lockNowMs)) {
-      throw new StateStoreError('concurrent-writer', 'Gateway writer lock takeover is in progress');
-    }
-    try {
+    const id = writerLeaseId;
+    const assert = () => {
       assertWritable();
-      return fn(assertWritable);
-    } finally {
-      releaseReclaimMutex(reclaimPath, lockOwnerId);
-    }
+      if (writerLeaseId !== id) throw new StateStoreError('concurrent-writer', 'Gateway writer lease changed during the operation');
+    };
+    return {
+      id,
+      assert,
+      run(fn) {
+        assert();
+        if (!lockPath || insideWriterFence) return fn();
+        const reclaimPath = `${resolvedPath}.lock.reclaim`;
+        if (!tryAcquireReclaimMutex(reclaimPath, lockOwnerId, lockTtlMs, lockNowMs)) {
+          throw new StateStoreError('concurrent-writer', 'Gateway state writer takeover is in progress');
+        }
+        try {
+          assert();
+          insideWriterFence = true;
+          return fn();
+        } finally {
+          insideWriterFence = false;
+          releaseReclaimMutex(reclaimPath, lockOwnerId);
+        }
+      },
+    };
+  }
+
+  function withWriterLease(fn) {
+    const fence = captureWriterFence();
+    return fence.run(() => fn(fence.assert));
   }
 
   function withWriterFence(write) {
     assertWritable();
     if (!lockPath) return write();
-    // Keep the writer check and disk write under the same mutex used for lock takeover.
-    const reclaimPath = `${resolvedPath}.lock.reclaim`;
-    if (!tryAcquireReclaimMutex(reclaimPath, lockOwnerId, lockTtlMs, lockNowMs)) {
-      throw new StateStoreError('concurrent-writer', `Gateway state ${resolvedPath} lock takeover is in progress`);
-    }
-    try {
+    return captureWriterFence().run(() => {
       const now = lockNowMs();
       const holder = readLockFile(lockPath);
       if (!holder || holder.ownerId !== lockOwnerId || isLockExpired(holder, now, lockPath, lockTtlMs)) {
@@ -963,9 +988,7 @@ export function createGatewayStateStore({
         } catch { /* Next write verifies lock ownership explicitly. */ }
       }
       return result;
-    } finally {
-      releaseReclaimMutex(reclaimPath, lockOwnerId);
-    }
+    });
   }
 
   function writePersistedStateFenced({ durable = false } = {}) {
@@ -1162,36 +1185,67 @@ export function createGatewayStateStore({
   }
 
   function createBackup(reason = 'manual', {
-    routinesStore = null,
-    routinesStorePath = resolvedPath ? `${resolvedPath}.routines.sqlite` : null,
-    forumStore = null,
-    forumStorePath = null,
-    forgeStorePath = resolvedPath ? `${resolvedPath}.forges.sqlite` : null,
+    agendaStorePath = resolvedPath && `${resolvedPath}.agenda.sqlite`, snapshotAgenda,
+    forumStore = null, forumStorePath = resolvedPath && `${resolvedPath}.forum.sqlite`,
+    routinesStore = null, routinesStorePath = resolvedPath && `${resolvedPath}.routines.sqlite`,
+    forgeStorePath = resolvedPath && `${resolvedPath}.forges.sqlite`,
   } = {}) {
-    const backup = checkLease => {
-      if (!resolvedBackupDir) {
-        throw new StateStoreError('invalid-input', 'Backup requires a persistent statePath or backupDir');
+    const fence = captureWriterFence();
+    if (!resolvedBackupDir) {
+      throw new StateStoreError('invalid-input', 'Backup requires a persistent statePath or backupDir');
+    }
+    return fence.run(() => {
+      const backupPath = backupSnapshotPath(`backup-${reason}`);
+      mkdirSync(resolvedBackupDir, { recursive: true, mode: 0o700 });
+      assertNotSymlink(resolvedBackupDir, 'directory');
+      const agendaBackupPath = `${backupPath}.agenda.sqlite`;
+      const forumBackupPath = `${backupPath}.forum.sqlite`;
+      const routinesBackupPath = `${backupPath}.routines.sqlite`;
+      const forgeBackupPath = `${backupPath}.forges.sqlite`;
+      let hasAgenda;
+      let hasForum;
+      let hasRoutines;
+      let hasForge;
+      let wroteJson;
+      try {
+        if (agendaStorePath && agendaStorePath !== ':memory:') assertNotSymlink(agendaStorePath, 'Agenda state file');
+        if (forumStorePath) assertNotSymlink(forumStorePath, 'Forum state file');
+        if (routinesStorePath && routinesStorePath !== ':memory:') assertNotSymlink(routinesStorePath, 'Routines state file');
+        hasAgenda = snapshotAgenda ? snapshotAgenda(agendaBackupPath)
+          : agendaStorePath && snapshotAgendaFile(agendaStorePath, agendaBackupPath);
+        validateAgendaAssignments(hasAgenda ? agendaBackupPath : null, doc.sessions, (code, message) => new StateStoreError(code, message));
+        if (forumStore || (forumStorePath && existsSync(forumStorePath))) {
+          if (forumStore) forumStore.snapshot(forumBackupPath);
+          else snapshotForumDatabase(forumStorePath, forumBackupPath);
+          hasForum = true;
+        }
+        if (routinesStore) hasRoutines = routinesStore.snapshot(routinesBackupPath) !== false;
+        else if (routinesStorePath) hasRoutines = snapshotRoutinesDatabase(routinesStorePath, routinesBackupPath);
+        if (forgeStorePath && forgeStorePath !== ':memory:') {
+          assertNotSymlink(forgeStorePath, 'Forge state file');
+          if (existsSync(forgeStorePath)) {
+            snapshotSqliteDatabase(forgeStorePath, forgeBackupPath);
+            hasForge = true;
+          }
+        }
+        fence.assert();
+        const gatewayBackup = { ...(hasAgenda && { agendaSnapshot: true }), ...(hasForum && { forumSnapshot: true }),
+          ...(hasRoutines && { routinesSnapshot: true }), ...(hasForge && { forgeSnapshot: true }) };
+        writeFileFn(backupPath, Object.keys(gatewayBackup).length ? { ...doc, gatewayBackup } : doc, 0o600);
+        wroteJson = true;
+        fence.assert();
+        return { backupPath, ...(hasAgenda && { agendaBackupPath }), ...(hasForum && { forumBackupPath }),
+          ...(hasRoutines && { routinesBackupPath }), ...(hasForge && { forgeBackupPath }),
+          schemaVersion: doc.schemaVersion, revision: doc.revision, createdAt: currentIso() };
+      } catch (error) {
+        if (hasAgenda) rmSync(agendaBackupPath, { force: true });
+        if (hasForum) rmSync(forumBackupPath, { force: true });
+        if (hasRoutines) rmSync(routinesBackupPath, { force: true });
+        if (hasForge) rmSync(forgeBackupPath, { force: true });
+        if (wroteJson) rmSync(backupPath, { force: true });
+        throw error;
       }
-      const source = forumStorePath || (resolvedPath ? `${resolvedPath}.forum.sqlite` : null);
-      if (source) assertNotSymlink(source, 'Forum state file');
-      if (routinesStorePath && routinesStorePath !== ':memory:') assertNotSymlink(routinesStorePath, 'Routines state file');
-      const forumSnapshot = forumStore ? path => forumStore.snapshot(path)
-        : source && existsSync(source) ? path => snapshotForumDatabase(source, path) : null;
-      const routinesSnapshot = routinesStore ? path => routinesStore.snapshot(path)
-        : routinesStorePath && existsSync(routinesStorePath) ? path => snapshotRoutinesDatabase(routinesStorePath, path) : null;
-      if (forgeStorePath && forgeStorePath !== ':memory:') assertNotSymlink(forgeStorePath, 'Forge state file');
-      const forgeSnapshot = forgeStorePath && forgeStorePath !== ':memory:' && existsSync(forgeStorePath)
-        ? path => snapshotSqliteDatabase(forgeStorePath, path) : null;
-      const backupPath = writeBackupSnapshot(doc, `backup-${reason}`, { forumSnapshot, routinesSnapshot, forgeSnapshot, checkLease });
-      return {
-        backupPath,
-        ...(forumSnapshot ? { forumBackupPath: `${backupPath}.forum.sqlite` } : {}),
-        ...(routinesSnapshot && existsSync(`${backupPath}.routines.sqlite`) ? { routinesBackupPath: `${backupPath}.routines.sqlite` } : {}),
-        ...(forgeSnapshot && existsSync(`${backupPath}.forges.sqlite`) ? { forgeBackupPath: `${backupPath}.forges.sqlite` } : {}),
-        schemaVersion: doc.schemaVersion, revision: doc.revision, createdAt: currentIso(),
-      };
-    };
-    return withWriterLease(backup);
+    });
   }
 
   function flush() {
@@ -1333,6 +1387,7 @@ export function createGatewayStateStore({
       provider: String(provider || existing?.provider || 'bridge'),
       status,
       ...(owner !== null ? { owner: String(owner) } : {}),
+      ...(existing?.hostCloseConfirmed === true && status !== 'closed' ? { hostCloseConfirmed: false } : {}),
       ...(title !== undefined ? { title: String(title) } : {}),
       ...(activity !== undefined ? { activity: activity === null ? null : String(activity) } : {}),
       ...(worktreeAssetId !== undefined ? { worktreeAssetId: worktreeAssetId === null ? null : assertValidId(worktreeAssetId, 'worktreeAssetId') } : {}),
@@ -1375,6 +1430,12 @@ export function createGatewayStateStore({
     activity = undefined,
     title = undefined,
     metadata = undefined,
+    agendaProvenance = undefined,
+    hostCloseConfirmed = false,
+    retirementNeedsSettlement = undefined,
+    settlementRecoveryActive = undefined,
+    lifecycleGeneration = undefined,
+    agendaAssignmentId = undefined,
     expectedRevision = undefined,
   }, { forumBound, hostClosed = false, pendingHostCloseIds, compensatedInstantiation = false } = {}) {
     assertWritable();
@@ -1398,7 +1459,27 @@ export function createGatewayStateStore({
       updatedAt: nowIso,
       revision: existing.revision + 1,
     };
-    doc.sessions[sessionId] = deepMergePreservingUnknown(existing, patch);
+    const nextSession = deepMergePreservingUnknown(existing, patch);
+    if (retirementNeedsSettlement !== undefined) nextSession.retirementNeedsSettlement = retirementNeedsSettlement === true;
+    if (settlementRecoveryActive !== undefined) nextSession.settlementRecoveryActive = settlementRecoveryActive === true;
+    if (lifecycleGeneration !== undefined) nextSession.lifecycleGeneration = lifecycleGeneration;
+    if (agendaAssignmentId !== undefined) nextSession.agendaAssignmentId = agendaAssignmentId;
+    if (existing.hostCloseConfirmed === true || hostCloseConfirmed) {
+      nextSession.hostCloseConfirmed = status === 'closed'
+        && ((existing.status === 'closed' && existing.hostCloseConfirmed === true) || hostCloseConfirmed === true);
+    }
+    if (agendaProvenance !== undefined) {
+      const incoming = assertBoundedJson(agendaProvenance, 'agendaProvenance');
+      const prior = isPlainObject(existing.agendaProvenance) ? existing.agendaProvenance : {};
+      const merged = deepMergePreservingUnknown(prior, incoming);
+      // Authority is refreshed as a snapshot; missing known fields must not retain stale values.
+      for (const field of ['lineageId', 'agentPrincipal', 'threadId', 'prHeadSha']) {
+        if (Object.hasOwn(incoming, field)) merged[field] = incoming[field];
+        else delete merged[field];
+      }
+      nextSession.agendaProvenance = assertBoundedJson(merged, 'agendaProvenance');
+    }
+    doc.sessions[sessionId] = nextSession;
     commitMutation(() => { doc.sessions[sessionId] = existing; });
     return structuredClone(doc.sessions[sessionId]);
   }
@@ -1586,6 +1667,8 @@ export function createGatewayStateStore({
     get readOnly() { return readOnly; },
     get autonomyPaused() { return doc.recoveryAutonomyPaused === true || effectiveIsAutonomyPaused(); },
 
+    captureWriterFence,
+    summary,
     assertWritable,
     withWriterFence,
     summary,

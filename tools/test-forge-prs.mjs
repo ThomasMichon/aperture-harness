@@ -185,6 +185,61 @@ test('waiting with an advanced cursor never moves backwards after a timeout or c
   }
 });
 
+test('PR waits filter before paging and resume from the last returned cursor', async () => {
+  const state = createGatewayStateStore({ statePath: null });
+  const forge = openForgeStore(':memory:', { allowOfflineSimulation: true });
+  const keepAlive = setInterval(() => {}, 100);
+  try {
+    const control = createControlPlane({ stateStore: state, getForgeStore: () => forge, listLiveProviders: () => [] });
+    const actor = { principal: 'reader', roles: ['readonly'] };
+    forge.upsertRepo(github);
+    const { pr: { prId }, cursor: opened } = await forge.openPr({ repo: github.repoKey, title: 'Feature', headRef: 'feature' });
+    const expected = [opened];
+    const checkCursors = [];
+    for (let i = 0; i < 110; i++) {
+      const update = i % 21 === 20 ? { checks: [{ name: 'ci', status: 'pending' }] } : { title: `Edit ${i}` };
+      const { cursor } = await forge.updatePr({ prId, ...update });
+      expected.push(cursor);
+      if (update.checks) checkCursors.push(cursor);
+    }
+    const wait = async params => {
+      const result = await control.dispatch({ op: 'prs.wait', params: { prId, timeoutMs: 15, ...params } }, actor);
+      assert.equal(result.ok, true, result.message);
+      return result.result;
+    };
+    const first = await wait({});
+    assert.deepEqual(first.events.map(e => e.cursor), expected.slice(0, 100));
+    assert.equal(first.cursor, expected[99]);
+    assert.equal(first.hasMore, true);
+    const rest = await wait({ sinceCursor: first.cursor, limit: 10_000 });
+    assert.deepEqual(rest.events.map(e => e.cursor), expected.slice(100));
+    assert.equal(rest.cursor, expected.at(-1));
+    assert.equal(rest.hasMore, false);
+
+    let sinceCursor = opened;
+    const observed = [];
+    for (let page = 0; page < 3; page++) {
+      const response = await wait({ sinceCursor, until: ' CHECKS_CHANGED, pr.merged ', limit: 2 });
+      assert.ok(response.events.every(e => e.eventType === 'checks_changed'));
+      assert.equal(response.hasMore, page < 2);
+      assert.equal(response.cursor, response.events.at(-1).cursor);
+      sinceCursor = response.cursor;
+      observed.push(...response.events.map(e => e.cursor));
+    }
+    assert.deepEqual(observed, checkCursors);
+    const empty = await wait({ sinceCursor, until: 'checks_changed', limit: 2 });
+    assert.equal(empty.timedOut, true);
+    assert.equal(empty.cursor, sinceCursor, 'a trailing nonmatching event must not advance the cursor');
+    assert.equal(empty.hasMore, false);
+    const tail = await wait({ sinceCursor, until: 'any' });
+    assert.deepEqual(tail.events.map(e => e.cursor), expected.filter(cursor => cursor > sinceCursor));
+  } finally {
+    clearInterval(keepAlive);
+    forge.close();
+    state.close();
+  }
+});
+
 test('public write surfaces reject registered private references before publishing', async () => {
   const writes = [];
   const adapterRegistry = registry(github, async (url, { method }) => {
@@ -953,9 +1008,11 @@ test('[os-boundary] a Gateway backup restores the configured forge database and 
     const open = await store.openPr(args);
     const backup = await client.createBackup('test');
     assert.equal(existsSync(backup.forgeBackupPath), true);
+    assert.equal(existsSync(backup.agendaBackupPath), true);
     const restored = restoreGatewayStateBackup({
       backupPath: backup.backupPath, statePath: join(dir, 'fresh', 'state.json'), forgeStorePath: join(dir, 'fresh', 'custom.sqlite'),
     });
+    assert.equal(existsSync(restored.agendaStorePath), true);
     restoredState = createGatewayStateStore({ statePath: restored.statePath });
     restoredForge = openForgeStore(restored.forgeStorePath, { adapterRegistry });
     restoredForge.bindGatewayState(restoredState);

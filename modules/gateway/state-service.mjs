@@ -164,6 +164,17 @@ function resolvePrincipalField(requestedPrincipal, actor, admin) {
   return actor.principal;
 }
 
+function assertPublicSessionLifecycle(existing, params, machineId = existing?.machineId) {
+  if (!existing?.agendaAssignmentId) return;
+  if (params.status !== undefined && params.status !== existing.status) {
+    throw new StateStoreError('agenda-lifecycle-required', 'Use Agenda to change the status of an assigned session');
+  }
+  if (machineId !== existing.machineId || (params.metadata && Object.hasOwn(params.metadata, 'hostId')
+    && params.metadata.hostId !== existing.metadata?.hostId)) {
+    throw new StateStoreError('agenda-lifecycle-required', 'Use the coordinated lifecycle to change the Host of an assigned session');
+  }
+}
+
 export function dispatchStateRpc(stateStore, request, actor, policy = {}, { isAutonomyPaused = null, ...backupOptions } = {}) {
   try {
     if (!isPlainObject(request)) {
@@ -220,18 +231,23 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, { isAu
         if (existing && !admin && (existing.machineId !== actor.machineId || (existing.owner && existing.owner !== actor.principal))) {
           throw new StateStoreError('forbidden', `Refusing overwrite of session "${params.sessionId}" owned by another machine/principal`);
         }
+        assertPublicSessionLifecycle(existing, params, machineId);
         assertPublicSessionMetadata(params.metadata);
         if (!admin && params.metadata?.hostId !== undefined && params.metadata.hostId !== existing?.metadata?.hostId) {
           throw new StateStoreError('forbidden', 'Session Host binding is controlled by Gateway');
         }
         result = stateStore.upsertSession({
           ...params,
+          ...(existing?.agendaAssignmentId && { status: existing.status }),
           machineId,
           owner: resolvePrincipalField(params.owner, actor, admin),
         });
         break;
       }
       case 'sessions.updateStatus': {
+        if (params.agendaProvenance !== undefined && !admin) {
+          throw new StateStoreError('forbidden', 'Only an admin can record Agenda session provenance');
+        }
         const existing = stateStore.getSession(params.sessionId);
         if (existing && !admin && (existing.machineId !== actor.machineId || (existing.owner && existing.owner !== actor.principal))) {
           throw new StateStoreError(
@@ -248,8 +264,12 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, { isAu
             `sessions.updateStatus cannot reassign session "${params.sessionId}" machineId; use sessions.resume with targetHostId`,
           );
         }
+        assertPublicSessionLifecycle(existing, params);
         assertPublicSessionMetadata(params.metadata);
-        result = stateStore.updateSessionStatus(params.sessionId, params);
+        result = stateStore.updateSessionStatus(params.sessionId, {
+          ...params, hostCloseConfirmed: false, retirementNeedsSettlement: undefined,
+          lifecycleGeneration: undefined, agendaAssignmentId: undefined, settlementRecoveryActive: undefined,
+        });
         break;
       }
 

@@ -32,6 +32,7 @@ import {
 const DEFAULT_RECENCY_HALF_LIFE_HOURS = 72;
 const PR_POLL_INTERVAL_MS = 60_000;
 const CREDENTIAL_POLL_INTERVAL_MS = 15_000;
+export const MAX_PR_WAIT_EVENTS = 100;
 
 export function resolvePrOwningThread(threadId, { state, forum, ownerType } = {}) {
   if (typeof threadId !== 'string' || !/^[a-z0-9][a-z0-9._:-]{0,127}$/iu.test(threadId)) return null;
@@ -2024,13 +2025,14 @@ export function openForgeStore(dbPath = ':memory:', {
 
   /**
    * Centralized, cursor-based coalesced PR event waiter (`prs.wait`):
-   * - Returns immediately when any persisted event with `cursor > sinceCursor` matches `until`.
+   * - Returns a cursor-ordered page of matching events; use its cursor to continue.
    * - Passive by default. Explicit reconciliation joins the rate-bounded forge poller.
    */
   async function waitForPrEvents({
     prId,
     sinceCursor = 0,
     until = ['any'],
+    limit = MAX_PR_WAIT_EVENTS,
     timeoutMs = 5000,
     pollIntervalMs = PR_POLL_INTERVAL_MS,
     refreshFn = null,
@@ -2040,18 +2042,28 @@ export function openForgeStore(dbPath = ':memory:', {
     reconcile = false,
   } = {}) {
     const minCursor = Number.isInteger(Number(sinceCursor)) && Number(sinceCursor) >= 0 ? Number(sinceCursor) : 0;
-    if (closed || shutdown.signal.aborted || signal?.aborted) {
-      return { prId: parsePrId(prId).prId, timedOut: true, cancelled: true, cursor: minCursor, events: [] };
-    }
     const parsed = parsePrId(prId);
+    const makeResult = ({ events = [], hasMore = false } = {}, cancelled = false) => ({
+      prId: parsed.prId,
+      timedOut: events.length === 0,
+      ...(cancelled ? { cancelled: true } : {}),
+      cursor: events.at(-1)?.cursor ?? minCursor,
+      hasMore,
+      events,
+    });
+    if (closed || shutdown.signal.aborted || signal?.aborted) return makeResult(undefined, true);
+    if (!Number.isSafeInteger(limit) || limit < 1) throw makeError('invalid-input', 'PR wait limit must be a positive integer');
+    const pageSize = Math.min(limit, MAX_PR_WAIT_EVENTS);
     if (reconcile) {
       assertWritable();
       authorizeClaim?.(getPrClaim(parsed.prId));
     }
-    const untilList = (Array.isArray(until) ? until : String(until || 'any').split(','))
+    const eventTypes = new Set((Array.isArray(until) ? until : String(until || 'any').split(','))
       .map(s => String(s).trim().toLowerCase())
-      .filter(Boolean);
-    const matchesEvent = (ev) => untilList.includes('any') || untilList.includes(String(ev.eventType).toLowerCase());
+      .filter(Boolean));
+    const anyEvent = eventTypes.has('any');
+    if (!anyEvent && eventTypes.size > 32) throw makeError('invalid-input', 'PR wait accepts up to 32 distinct event types');
+    const matchesEvent = ev => anyEvent || eventTypes.has(ev.eventType.toLowerCase());
 
     async function reconcileTerminalEvents(result) {
       if (reconcile && result.events.some(event => event.eventType === 'pr.merged' || event.eventType === 'pr.closed')) {
@@ -2069,27 +2081,27 @@ export function openForgeStore(dbPath = ':memory:', {
     }
 
     const queryPending = () => {
-      if (closed) return [];
-      return db.prepare(
-        'SELECT cursor, pr_id, event_type, payload_json, created_at FROM pr_events WHERE pr_id = ? AND cursor > ? ORDER BY cursor ASC',
-      ).all(parsed.prId, minCursor).map(r => ({
-        cursor: Number(r.cursor),
-        prId: r.pr_id,
-        eventType: r.event_type,
-        payload: JSON.parse(String(r.payload_json)),
-        createdAt: r.created_at,
-      })).filter(matchesEvent);
+      if (closed || !eventTypes.size) return makeResult();
+      const types = anyEvent ? [] : [...eventTypes];
+      const filter = anyEvent ? '' : ` AND event_type COLLATE NOCASE IN (${types.map(() => '?').join(',')})`;
+      const rows = db.prepare(
+        `SELECT cursor, pr_id, event_type, payload_json, created_at
+         FROM pr_events WHERE pr_id = ? AND cursor > ?${filter} ORDER BY cursor ASC LIMIT ?`,
+      ).all(parsed.prId, minCursor, ...types, pageSize + 1);
+      return makeResult({
+        hasMore: rows.length > pageSize,
+        events: rows.slice(0, pageSize).map(r => ({
+          cursor: Number(r.cursor),
+          prId: r.pr_id,
+          eventType: r.event_type,
+          payload: JSON.parse(String(r.payload_json)),
+          createdAt: r.created_at,
+        })),
+      });
     };
 
     const immediate = queryPending();
-    if (immediate.length > 0) {
-      return await reconcileTerminalEvents({
-        prId: parsed.prId,
-        timedOut: false,
-        cursor: immediate[immediate.length - 1].cursor,
-        events: immediate,
-      });
-    }
+    if (immediate.events.length > 0) return await reconcileTerminalEvents(immediate);
 
     const result = await new Promise((resolveWait, rejectWait) => {
       let settled = false;
@@ -2098,7 +2110,7 @@ export function openForgeStore(dbPath = ':memory:', {
       const listenerEntry = {
         onEvent(ev) {
           if (ev.cursor > minCursor && matchesEvent(ev)) {
-            finish([ev], false, false);
+            try { finish(queryPending()); } catch (err) { listenerEntry.onError(err); }
           }
         },
         onError(err) {
@@ -2108,7 +2120,7 @@ export function openForgeStore(dbPath = ':memory:', {
           rejectWait(err);
         },
         cancel() {
-          finish([], true, true);
+          finish(makeResult(undefined, true));
         },
       };
       const cleanup = () => {
@@ -2121,19 +2133,11 @@ export function openForgeStore(dbPath = ':memory:', {
           if (set.size === 0) waitListeners.delete(parsed.prId);
         }
       };
-      const finish = (events, timedOut, cancelled = false) => {
+      const finish = response => {
         if (settled) return;
         settled = true;
         cleanup();
-        let latestCursor = minCursor;
-        if (events.length > 0) {
-          latestCursor = events[events.length - 1].cursor;
-        } else if (!closed) {
-          try {
-            latestCursor = Number(db.prepare('SELECT COALESCE(MAX(cursor), 0) AS c FROM pr_events WHERE pr_id = ?').get(parsed.prId)?.c || minCursor);
-          } catch {}
-        }
-        resolveWait({ prId: parsed.prId, timedOut, ...(cancelled ? { cancelled: true } : {}), cursor: Math.max(minCursor, latestCursor), events });
+        resolveWait(response);
       };
 
       if (!waitListeners.has(parsed.prId)) waitListeners.set(parsed.prId, new Set());
@@ -2153,8 +2157,7 @@ export function openForgeStore(dbPath = ':memory:', {
       }
 
       timeoutTimer = setTimeout(() => {
-        const finalEvents = queryPending();
-        finish(finalEvents, finalEvents.length === 0, false);
+        try { finish(queryPending()); } catch (err) { listenerEntry.onError(err); }
       }, Math.max(10, Number(timeoutMs || 5000)));
       timeoutTimer.unref();
     });

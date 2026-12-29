@@ -20,6 +20,7 @@ import { createGatewayStateStore, StateStoreError } from './state-store.mjs';
 import { createForgeAdapterRegistry } from './forge-adapters.mjs';
 import { openForgeStore } from './forge-store.mjs';
 import { createArtifactApiHandler, openArtifactStore } from './artifact-store.mjs';
+import { AgendaSchedulerError, openAgendaScheduler } from './agenda-scheduler.mjs';
 import { openRoutinesAndInboxStore } from './routines-and-inbox.mjs';
 import { openForumStore } from './forum-store.mjs';
 import {
@@ -60,6 +61,8 @@ export function createGatewayHub({
   forgeVaultRole = null,
   forgeVaultMachineId = null,
   forgeAllowOfflineSimulation = false,
+  agendaScheduler = null,
+  agendaStorePath = null,
   recoveryStatePath = null,
   routinesStore = null,
   routinesStorePath = null,
@@ -102,7 +105,7 @@ export function createGatewayHub({
   const browserAuthHandler = createBrowserAuthHandler(browserAuth);
 
   // Refuse startup if an interrupted restore publication journal exists in the target state/recovery dir!
-  for (const checkPath of [statePath, stateStore?.statePath, recoveryStatePath, artifactStoreDir, workingWikiDir, forumStorePath, routinesStorePath]) {
+  for (const checkPath of [statePath, stateStore?.statePath, recoveryStatePath, artifactStoreDir, workingWikiDir, forumStorePath, routinesStorePath, agendaStorePath]) {
     if (!checkPath) continue;
     const candidateDirs = [dirname(checkPath), checkPath];
     for (const d of candidateDirs) {
@@ -264,6 +267,39 @@ export function createGatewayHub({
   }
   if (forgeStore) forgeStore.bindGatewayState?.(activeStateStore, { getForumStore });
   else getForgeStore();
+
+  const agendaStatePath = activeStateStore?.statePath || statePath;
+  const resolvedAgendaPath = agendaStorePath || (agendaStatePath ? `${agendaStatePath}.agenda.sqlite` : null);
+  let activeAgendaScheduler = agendaScheduler;
+  let agendaUnavailable = null;
+  let configureAgendaDeadlines = null;
+  let stopAgendaDeadlines = null;
+  const captureAgendaWriterFence = activeStateStore?.captureWriterFence;
+  const isAgendaRecoveryPaused = () => Boolean(activeStateStore?.autonomyPaused || readLiveRecoveryState()?.unattendedAutonomyPaused);
+  if (captureAgendaWriterFence) activeAgendaScheduler?.configureWriterFence(captureAgendaWriterFence);
+  activeAgendaScheduler?.configureAutonomyPause?.(isAgendaRecoveryPaused);
+
+  function reportAgendaUnavailable(error) {
+    reportStateError(error, { store: 'agenda' });
+    if (error.code !== 'concurrent-writer') {
+      agendaUnavailable = error instanceof AgendaSchedulerError && error.code === 'unsupported-schema'
+        ? error : new AgendaSchedulerError('agenda-unavailable', 'Agenda store could not be opened; other Gateway operations remain available');
+    }
+  }
+
+  function openAgendaIfWritable() {
+    if (activeAgendaScheduler || agendaUnavailable || !resolvedAgendaPath || activeStateStore?.standby || activeStateStore?.readOnly) return;
+    try {
+      activeAgendaScheduler = openAgendaScheduler(resolvedAgendaPath, {
+        captureWriterFence: captureAgendaWriterFence, isAutonomyPaused: isAgendaRecoveryPaused,
+      });
+      configureAgendaDeadlines?.();
+    } catch (error) {
+      reportAgendaUnavailable(error);
+    }
+  }
+  openAgendaIfWritable();
+  const ownsAgendaScheduler = !agendaScheduler;
   const derivedStatePath = statePath || activeStateStore?.statePath || null;
   const resolvedRoutinesPath = routinesStorePath || routinesStore?.dbPath || (derivedStatePath ? `${derivedStatePath}.routines.sqlite` : null);
   const ownsRoutinesStore = !routinesStore && Boolean(resolvedRoutinesPath);
@@ -358,7 +394,9 @@ export function createGatewayHub({
       }).ok);
     const prov = controlCandidates.find(supportsDecision) || controlCandidates[0];
     if (!prov) {
-      throw new StateStoreError('not-found', 'No authorized live AHP Host control service registered for stateless decision.ask routing');
+      const error = new StateStoreError('not-found', 'No authorized live AHP Host control service registered for stateless decision.ask routing');
+      error.routingNotStarted = true;
+      throw error;
     }
     const opened = await openHubStream({
       service: prov.service,
@@ -368,7 +406,9 @@ export function createGatewayHub({
       timeoutMs: 10_000,
     });
     if (!opened?.ok) {
-      throw new StateStoreError(opened?.code || 'decision-unavailable', opened?.message || 'AHP Host rejected decision.ask stream');
+      const error = new StateStoreError(opened?.code || 'decision-unavailable', opened?.message || 'AHP Host rejected decision.ask stream');
+      error.routingNotStarted = true;
+      throw error;
     }
     const MAX_DECISION_REPLY_BYTES = 64 * 1024;
     return new Promise((resolveCall, rejectCall) => {
@@ -416,8 +456,24 @@ export function createGatewayHub({
       }
     });
   };
+  const askHost = typeof askDecisionHostFn === 'function' ? askDecisionHostFn : defaultAskDecisionHostFn;
   const activeStatelessRouter = statelessRouter || createStatelessRouter({
-    askHostFn: typeof askDecisionHostFn === 'function' ? askDecisionHostFn : defaultAskDecisionHostFn,
+    askHostFn: args => {
+      openAgendaIfWritable();
+      if (agendaUnavailable) throw agendaUnavailable;
+      if (activeAgendaScheduler) return activeAgendaScheduler.runRoutingInference(() => askHost(args), {
+        workClass: args.workClass, threadId: args.threadId,
+        resolveThread: id => {
+          const forum = activeForumStore || (!forumStoreError ? initializeForumStore() : null);
+          if (!forum && resolvedForumPath) {
+            throw new StateStoreError(forumStoreError?.code || 'forum-unavailable', 'Forum budget cannot be checked for model routing');
+          }
+          return forum?.getThread(id);
+        },
+      });
+      if (resolvedAgendaPath) throw new StateStoreError('agenda-unavailable', 'Agenda cannot reserve spend for model routing');
+      return askHost(args);
+    },
   });
   const activeModeratorCoordinator = moderatorCoordinator || (activeStateStore
     ? createModeratorCoordinator({
@@ -705,7 +761,7 @@ export function createGatewayHub({
         consumerMachineId: actor?.machineId ?? null,
         consumerStateAllowed: true,
         grant: null,
-        metadata: { via: 'hub-control' },
+        metadata: { via: 'hub-control', lifecycleProtocol: 2 },
       }));
     });
   }
@@ -746,6 +802,11 @@ export function createGatewayHub({
       if (!forge && forgeStoreError) throw new StateStoreError(forgeStoreError.code, forgeStoreError.message);
       return forge;
     },
+    getAgendaScheduler: () => {
+      openAgendaIfWritable();
+      if (agendaUnavailable) throw agendaUnavailable;
+      return activeAgendaScheduler;
+    },
     getRoutinesStore,
     getRoutinesStoreForInspection,
     onRoutineTickError: (err, context) => reportStateError(err, { subsystem: 'routines-tick', ...context }),
@@ -760,6 +821,28 @@ export function createGatewayHub({
     archiveSweepThreadFn: archiveSweepThreadFn ?? activeStateStore?.archiveDiscussThread?.bind(activeStateStore),
     emitPlanSweepCardFn: emitPlanSweepCardFn ?? activeStateStore?.publishPlanSweepCard?.bind(activeStateStore),
   }) : null;
+  configureAgendaDeadlines = () => {
+    if (controlPlane?.stopExpiredAgendaWorker) {
+      try {
+        stopAgendaDeadlines = activeAgendaScheduler?.configureDeadlineStop?.(controlPlane.stopExpiredAgendaWorker, controlPlane.finishAgendaExecution);
+      } catch (error) {
+        if (ownsAgendaScheduler) activeAgendaScheduler?.close();
+        activeAgendaScheduler = null;
+        reportAgendaUnavailable(error);
+      }
+    }
+  };
+  configureAgendaDeadlines();
+  let closing = false;
+
+  async function reconcileAgendaContinuations() {
+    if (closing || !controlPlane || activeStateStore.closed || activeStateStore.standby || activeStateStore.readOnly) return;
+    try {
+      await activeAgendaScheduler?.reconcilePendingTransitions?.(controlPlane.suspendOrphanedAgendaWorker, controlPlane.bindAgendaWorker);
+    } catch (error) {
+      if (error.code !== 'concurrent-writer') reportStateError(error, { store: 'agenda', op: 'lifecycle-reconcile' });
+    }
+  }
 
   function reportStateError(err, ctx) {
     if (err?.code === 'standby-writer') return;
@@ -1122,6 +1205,9 @@ export function createGatewayHub({
             conn.regIds.add(registrationId);
             syncMachinePresence(machineId);
             conn.sendFrame(encodeControl({ op: 'register-ok', reqId: msg.reqId ?? null, registrationId, service, role, generation }));
+            if (registrations.get(registrationId).capabilities.includes('ahp-host-control/1')) {
+              void reconcileAgendaContinuations();
+            }
           } catch (err) {
             conn.sendFrame(encodeControl({ op: 'register-err', reqId: msg.reqId ?? null, code: 'invalid-register', message: err.message }));
           }
@@ -1209,14 +1295,16 @@ export function createGatewayHub({
               ? controlPlane.createStreamSession({ actor, sendData: sendStreamData, closeStream: closeBuiltInStream })
               : createGatewayStateStreamSession({
                   stateStore: activeStateStore,
+                  backupOptions: () => ({
+                    agendaStorePath: activeAgendaScheduler?.dbPath ?? resolvedAgendaPath,
+                    snapshotAgenda: activeAgendaScheduler?.snapshot,
+                    forumStore: activeForumStore, forumStorePath: resolvedForumPath,
+                    routinesStore: activeRoutinesStore, routinesStorePath: resolvedRoutinesPath,
+                    forgeStorePath: activeForgeStore?.dbPath ?? forgeStorePath,
+                  }),
                   actor,
                   policy: statePolicy,
                   isAutonomyPaused: () => Boolean(readLiveRecoveryState()?.unattendedAutonomyPaused),
-                  backupOptions: () => ({
-                    routinesStore: activeRoutinesStore, routinesStorePath: resolvedRoutinesPath,
-                    forumStore: activeForumStore, forumStorePath: resolvedForumPath,
-                    forgeStorePath: activeForgeStore?.dbPath ?? forgeStorePath,
-                  }),
                   sendData: sendStreamData,
                   closeStream: closeBuiltInStream,
                 });
@@ -1325,6 +1413,7 @@ export function createGatewayHub({
             ? { ...msg.metadata }
             : {};
           delete safeConsumerMetadata.via;
+          delete safeConsumerMetadata.lifecycleProtocol;
           providerConn.sendFrame(encodeControl({
             op: 'open',
             streamId: providerStreamId,
@@ -1984,6 +2073,8 @@ export function createGatewayHub({
 
   // Evict dead/half-open connections promptly (teardown + destroy socket).
   const sweepTimer = setInterval(() => {
+    openAgendaIfWritable();
+    void reconcileAgendaContinuations();
     const now = Date.now();
     for (const conn of [...connections.values()]) {
       if (now - conn.lastSeenMs > heartbeatTimeoutMs) {
@@ -2048,6 +2139,8 @@ export function createGatewayHub({
     artifactStore: activeArtifactStore,
     get forgeStore() { return getForgeStore(); },
     get forgeStoreError() { return forgeStoreError; },
+    get agendaScheduler() { return activeAgendaScheduler; },
+    reconcileAgendaContinuations,
     get routinesStore() { return getRoutinesStore(false); },
     get forumStore() { return getForumStore(); },
     get forumStoreError() { return forumStoreError; },
@@ -2082,10 +2175,12 @@ export function createGatewayHub({
     },
     close() {
       if (closePromise) return closePromise;
+      closing = true;
       maintenanceClosed = true;
       clearInterval(sweepTimer);
       forgeRetiring = true;
       activeForgeStore?.cancelWaits?.();
+      stopAgendaDeadlines?.();
       routinesClosing = true;
       controlPlane?.stopRoutineAdmission();
       if (browserAuthHandler) {
@@ -2130,6 +2225,9 @@ export function createGatewayHub({
             try { activeRoutinesStore.close(); } catch (err) { if (!storeErr) storeErr = err; }
           }
           routinesReader?.close();
+          if (ownsAgendaScheduler && activeAgendaScheduler) {
+            try { activeAgendaScheduler.close(); } catch (err) { if (!storeErr) storeErr = err; }
+          }
           if (ownsForumStore && activeForumStore) {
             try { activeForumStore.close(); } catch (err) { if (!storeErr) storeErr = err; }
           }

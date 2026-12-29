@@ -45,6 +45,92 @@ Verification settles custody only after the worker is quiescent and claims are r
 - Implement pre-dispatch spend reservations across `(threadLineage, routine, fleet)` (covering routing, retries, and child threads), separate non-LLM caps, provider outage circuit breakers, and quota-pressure load shedding.
 - Ensure external forge issues stay external until explicitly admitted into a Thread.
 
+For `excludeAuthor` work, an administrator records verified `agendaProvenance`
+on the authoring session (`lineageId`, `threadId`, and current `prHeadSha`) and
+records `lineageId` on reviewer sessions through `sessions.updateStatus`.
+Record the reviewer's `agentPrincipal`. Review completion must authenticate
+as that principal, which must differ from the author's principal and session
+owner. The operator account that owns both sessions cannot submit the review. Admit
+the review with `authorSessionId` and offer worker session IDs to dispatch.
+The authenticated reviewer submits the `assignmentId`, `reviewerSessionId`,
+and reviewed `prHeadSha` to complete the review. If the completion response
+is lost, the same reviewer can resend that evidence after the session closes.
+If the head changes before verification, cancel the stale assignment and
+admit a new review.
+
+For other assignments, send both `assignmentId` and `workerId` when reporting
+completion. An operator can set `operatorOverride: true` to cancel, supersede,
+or park an item without those IDs. Before releasing the Agenda Venue locks,
+the Gateway detaches the completed worker's Venues and confirms the Host
+closed the session. New work needs a fresh session; preempted work resumes
+in its original session.
+
+To admit work, supply exactly one stable `itemId` or `idempotencyKey`, and use
+the same value on retries. Admit the execution contract in Forum first.
+Agenda checks the Forum mode and execution revision again before dispatch.
+It waits for the prerequisite Threads to verify their current contracts and
+enforces the admitted Forum budget and child-success predicate. A zero-dollar
+contract can run zero-cost non-model work only.
+Dispatch binds the selected session to that same Forum revision, so Forum
+mode changes and Steering Cards can suspend the worker. A worker waiting on
+a Steering Card does not resume until Forum applies the answer for its
+current execution and artifact revisions.
+Once the Host confirms retirement, Agenda clears the matching Forum worker
+but keeps the historical binding. The Thread can then admit a new contract.
+Plan work stays queued until the Host can enforce read-only access.
+For `agenda.dispatchNext`, send a fresh
+`idempotencyKey` for each new dispatch and reuse it with the same worker list
+on retries. If a Hub loses the resume acknowledgement, its successor waits
+for the Host to confirm suspension before allowing a new attempt. The original
+budget reservation stays in place; use a new dispatch key once suspension is
+confirmed. Gateway records the assignment before binding the worker to it.
+If binding is interrupted, retry the same dispatch key; Gateway can finish
+that binding without creating another assignment. A parent does not reserve spend, a worker, or Venue
+locks until its child-success predicate is met. Set `requiresLlm: false` for
+work that can run during a model-provider outage; by default, zero-cost work
+is treated as non-LLM work.
+
+Resume preempted Agenda work through the scheduler, not `sessions.resume`.
+Stop running Agenda work through preemption or Agenda completion, not
+`sessions.stop`. Dispatch requires a worker whose Host control service is
+connected. If the Hub loses a suspension acknowledgement, its successor
+confirms suspension with the Host before releasing the worker's Venue locks.
+Use `agenda.complete` rather than `sessions.close` for a live assignment.
+To verify Forum work, pass the `artifactRevision` you evaluated. If the
+artifact changes before retirement finishes, evaluate the new revision before
+retrying verification.
+During a rollout, the scheduler keeps the suspended item's reservation and
+checks eligibility before the worker resumes.
+The Web Workbench uses Agenda for Stop, Resume, and Close on assigned sessions.
+Stop pauses the assignment without settling its reservation. Resume checks
+current eligibility and reacquires the Venue locks. Close cancels the assignment.
+If retirement stops a worker but a dirty claim blocks closure, send
+`recoverForSettlement: true` to `sessions.resume` to settle the claim. This
+requires the original assignment to still hold its slot and Venue locks.
+Deadline retirement waits while that recovery is active and claims still
+need settlement.
+
+Only `outcome: "confirmed"` can refund unused spend. Other outcomes retain at
+least the reservation, including any known spend above it.
+Model routing for a Thread uses the lineage and routine in its admitted Agenda
+work, or the Thread ID as the lineage when there is no admission. Only routing
+without a Thread uses the shared `gateway-router` lineage.
+Routing also counts toward the current Forum execution budget, even before
+Agenda admits its first item. A zero-dollar Forum contract blocks model routing.
+
+An authenticated administrator or monitoring client can report provider
+outages with `agenda.provider.reportHealth` and quota pressure with
+`agenda.quota.setPressure`. After the provider cooldown, call
+`agenda.provider.claimProbe` to reserve a single recovery probe. Run the probe
+outside the Hub and report the result with its `probeId` before it expires.
+The circuit stays open until an observer confirms recovery.
+Model-bound `router.route` calls reserve the default model estimate of $1
+through Agenda when that store is configured. Without exact provider usage,
+Agenda keeps the estimate. Deterministic routing does not reserve spend.
+Scheduled Moderator sweeps cannot use reserved operator headroom. Moderator
+sweeps and Knowledge Distillation use the higher of the Agenda and external
+quota-pressure levels.
+
 ### 9.3 — Stateless `decision.ask` Router, Sharded Moderators & Knowledge Distillation
 - Deploy the stateless Copilot SDK **`decision.ask` Router** on an AHP Host container (invoked strictly for natural-language ambiguity; zero deterministic state or budget decisions routed through LLM).
 - Deploy sharded/rolling domain **Moderators** as Agenda proposers (with Gateway remaining sole transactional commit and dispatch authority) plus scheduled anti-graveyard sweeps (`Discuss` auto-archive after knowledge check, batched `Plan` Sweep Steering Cards, stalled `Autopilot` surfacing).

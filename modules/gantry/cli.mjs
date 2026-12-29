@@ -500,16 +500,21 @@ export async function main(argv, { drivers = null, platform = process.platform }
       if (forgeStorePath !== null && (typeof forgeStorePath !== 'string' || !forgeStorePath.trim())) {
         throw new Error('--forge-store-path expects a Forge SQLite path');
       }
+      const agendaStorePath = flags['agenda-store-path'] ?? process.env.APERTURE_AGENDA_STORE_PATH ?? null;
+      if (agendaStorePath !== null && (typeof agendaStorePath !== 'string' || !agendaStorePath.trim())) {
+        throw new Error('--agenda-store-path expects an Agenda SQLite path');
+      }
       const retentionDays = flags['session-log-retention-days'] === undefined ? 90 : Number(flags['session-log-retention-days']);
       if (flags['session-log-retention-days'] === true || !Number.isFinite(retentionDays) || retentionDays <= 0) {
         throw new Error('--session-log-retention-days expects a positive number of days');
       }
-      if (!tier1 && !artifactStoreDir && !wikiRepoDir && !sessionLogDbPath && !forumStorePath && !routinesStorePath && !forgeStorePath) {
-        throw new Error('gantry gateway backup requires at least one backup source (--state, --forum-store, --routines-store-path, --forge-store-path, --artifacts-dir, --wiki-dir, or --session-log-db)');
+      if (!tier1 && !artifactStoreDir && !wikiRepoDir && !sessionLogDbPath && !agendaStorePath && !forumStorePath && !routinesStorePath && !forgeStorePath) {
+        throw new Error('gantry gateway backup requires at least one backup source (--state, --agenda-store-path, --forum-store, --routines-store-path, --forge-store-path, --artifacts-dir, --wiki-dir, or --session-log-db)');
       }
       const res = await createWholeSystemBackup({
         tier1,
         forumStorePath: forumStorePath ? resolve(forumStorePath.trim()) : null,
+        agendaStorePath: agendaStorePath ? resolve(agendaStorePath.trim()) : null,
         routinesStorePath: routinesStorePath ? resolve(routinesStorePath.trim()) : null,
         forgeStorePath: forgeStorePath ? resolve(forgeStorePath.trim()) : null,
         artifactStoreDir,
