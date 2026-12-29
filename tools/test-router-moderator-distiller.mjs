@@ -287,10 +287,13 @@ describe('Phase 9.3 Stateless decision.ask Router, Sharded Moderators & Knowledg
     assert.equal(refreshed.nominations.length, 1);
     assert.equal(refreshed.nominations[0].card.proposalRevision, 2);
 
-    // Bounded queue cap prevents unbounded growth under sustained quota pressure!
+    // Bounded queue cap rejects new jobs when full rather than silently evicting previously accepted jobs!
     retryDistiller.enqueueDistillation({ sourceThreadId: 't-a', topicKey: 'cap-1', summary: 's1' });
     retryDistiller.enqueueDistillation({ sourceThreadId: 't-b', topicKey: 'cap-2', summary: 's2' });
-    retryDistiller.enqueueDistillation({ sourceThreadId: 't-c', topicKey: 'cap-3', summary: 's3' });
+    assert.throws(
+      () => retryDistiller.enqueueDistillation({ sourceThreadId: 't-c', topicKey: 'cap-3', summary: 's3' }),
+      /queue is full/iu,
+    );
     assert.equal(retryDistiller.queueLength(), 2);
 
     // Transient wiki read errors propagate rather than overwriting existing pages!

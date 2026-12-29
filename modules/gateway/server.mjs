@@ -159,10 +159,36 @@ export function createGatewayHub({
   const activeStatelessRouter = statelessRouter || createStatelessRouter({
     askHostFn: typeof askDecisionHostFn === 'function' ? askDecisionHostFn : defaultAskDecisionHostFn,
   });
-  const activeModeratorCoordinator = moderatorCoordinator || (activeStateStore && typeof commitAgendaProposalFn === 'function'
+  const defaultCommitAgendaProposalFn = async (proposal) => {
+    if (!activeStateStore || activeStateStore.closed || activeStateStore.standby || activeStateStore.readOnly) {
+      throw new Error('Gateway state store is not writable; cannot commit Agenda proposal');
+    }
+    const created = activeStateStore.createTask({
+      kind: 'task',
+      title: `Agenda ${proposal.kind}: ${proposal.threadId}`,
+      payload: {
+        proposalId: proposal.proposalId,
+        kind: proposal.kind,
+        threadId: proposal.threadId,
+        domainShard: proposal.domainShard,
+        payload: proposal.payload,
+      },
+      createdBy: proposal.proposerId,
+      idempotencyKey: `agenda-proposal:${proposal.proposalId}`,
+      metadata: {
+        agendaProposal: true,
+        proposalId: proposal.proposalId,
+        proposalKind: proposal.kind,
+        threadId: proposal.threadId,
+        domainShard: proposal.domainShard,
+      },
+    });
+    return { committed: true, taskId: created.taskId, proposalId: proposal.proposalId };
+  };
+  const activeModeratorCoordinator = moderatorCoordinator || (activeStateStore
     ? createModeratorCoordinator({
       router: activeStatelessRouter,
-      commitProposalFn: commitAgendaProposalFn,
+      commitProposalFn: typeof commitAgendaProposalFn === 'function' ? commitAgendaProposalFn : defaultCommitAgendaProposalFn,
     })
     : null);
   const assertDistillerWritable = () => {

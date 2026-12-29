@@ -497,13 +497,14 @@ export function createKnowledgeDistiller({
       status: 'queued',
     };
 
-    // Coalesce duplicate queued jobs for the same (topicKey, sourceThreadId) and enforce bounded queue cap!
+    // Coalesce duplicate queued jobs for the same (topicKey, sourceThreadId) and reject new jobs when full
+    // so previously accepted knowledge jobs are NEVER silently evicted after a Discuss thread is archived!
     const existingIdx = pendingJobs.findIndex(j => j.topicKey === cleanTopic && j.sourceThreadId === safeThread);
     if (existingIdx !== -1) {
       pendingJobs[existingIdx] = job;
     } else {
       if (pendingJobs.length >= boundedQueueCap) {
-        pendingJobs.shift(); // Evict oldest queued low-priority job to prevent unbounded memory growth under sustained pressure!
+        throw makeError('queue-full', `Knowledge Distillation queue is full (${boundedQueueCap}); deferring new distillation job`);
       }
       pendingJobs.push(job);
     }
