@@ -912,7 +912,7 @@ export async function startProductionAhpHost({
     boundSession = session;
     boundSessionId = session.sessionId;
     if (!sessionCache.has(session.sessionId)) {
-      sessionCache.set(session.sessionId, { sessionId: session.sessionId, sessionUri: `ahp-session:/${session.sessionId}`, session });
+      sessionCache.set(session.sessionId, { sessionId: session.sessionId, sessionUri: `ahp-session:/${session.sessionId}`, session, published: false });
     }
     return session;
   }
@@ -938,7 +938,7 @@ export async function startProductionAhpHost({
       permissions: { onRequest: approveAll },
     });
     if (!sessionCache.has(targetSessionId)) {
-      sessionCache.set(targetSessionId, { sessionId: targetSessionId, sessionUri: `ahp-session:/${targetSessionId}`, session: resumedRef });
+      sessionCache.set(targetSessionId, { sessionId: targetSessionId, sessionUri: `ahp-session:/${targetSessionId}`, session: resumedRef, published: false });
     }
     return resumedRef;
   }
@@ -1196,10 +1196,22 @@ export async function startProductionAhpHost({
         if (idemKey && idempotencyMap.has(idemKey)) {
           const existingId = idempotencyMap.get(idemKey);
           const rec = sessionCache.get(existingId);
-          if (rec) return { ok: true, sessionId: rec.sessionId, sessionUri: rec.sessionUri, deduplicated: true };
+          if (rec) {
+            if (!rec.published) {
+              const pub = await host.publishSession(rec.sessionId);
+              rec.sessionUri = pub?.resource || pub?.sessionUri || rec.sessionUri;
+              rec.published = true;
+            }
+            return { ok: true, sessionId: rec.sessionId, sessionUri: rec.sessionUri, deduplicated: true };
+          }
         }
         if (req.sessionId && sessionCache.has(req.sessionId)) {
           const rec = sessionCache.get(req.sessionId);
+          if (!rec.published) {
+            const pub = await host.publishSession(rec.sessionId);
+            rec.sessionUri = pub?.resource || pub?.sessionUri || rec.sessionUri;
+            rec.published = true;
+          }
           return { ok: true, sessionId: rec.sessionId, sessionUri: rec.sessionUri, deduplicated: true };
         }
         const sess = await createManagedSession({
@@ -1209,7 +1221,7 @@ export async function startProductionAhpHost({
         });
         const pub = await host.publishSession(sess.sessionId);
         const sessionUri = pub?.resource || pub?.sessionUri || `ahp-session:/${sess.sessionId}`;
-        sessionCache.set(sess.sessionId, { sessionId: sess.sessionId, sessionUri, session: sess });
+        sessionCache.set(sess.sessionId, { sessionId: sess.sessionId, sessionUri, session: sess, published: true });
         if (idemKey) idempotencyMap.set(idemKey, sess.sessionId);
         log({ event: 'host-session-created', hostId, sessionId: sess.sessionId, sessionUri });
         return { ok: true, sessionId: sess.sessionId, sessionUri };
@@ -1219,12 +1231,15 @@ export async function startProductionAhpHost({
         if (!sid) return { ok: false, code: 'invalid-input', message: 'session.suspend requires sessionId' };
         const rec = sessionCache.get(sid);
         if (rec) {
-          sessionCache.delete(sid);
-          // Disconnect live in-memory session handle while preserving durable transcripts under /state for resume.
+          // Disconnect live in-memory session handle FIRST; retain cache entry and propagate failure
+          // if disconnection fails so a still-running session cannot be exported or overwritten.
           try {
             if (typeof rec.session?.disconnect === 'function') await rec.session.disconnect();
             else if (typeof rec.session?.abort === 'function') await rec.session.abort();
-          } catch {}
+          } catch (err) {
+            return { ok: false, code: 'suspend-failed', message: `Failed to suspend session "${sid}": ${err?.message || String(err)}` };
+          }
+          sessionCache.delete(sid);
         }
         log({ event: 'host-session-suspended', hostId, sessionId: sid });
         return { ok: true, sessionId: sid, suspended: true, resumable: true };
@@ -1263,6 +1278,11 @@ export async function startProductionAhpHost({
         if (!sid) return { ok: false, code: 'invalid-input', message: 'session.resume requires sessionId' };
         const existing = sessionCache.get(sid);
         if (existing) {
+          if (!existing.published) {
+            const pub = await host.publishSession(existing.sessionId);
+            existing.sessionUri = pub?.resource || pub?.sessionUri || existing.sessionUri;
+            existing.published = true;
+          }
           return { ok: true, sessionId: existing.sessionId, sessionUri: existing.sessionUri, resumed: true, alreadyActive: true };
         }
         if (inFlightResumes.has(sid)) {
@@ -1273,7 +1293,7 @@ export async function startProductionAhpHost({
           const sess = await resumeManagedSession(sid);
           const pub = await host.publishSession(sid);
           const sessionUri = pub?.resource || pub?.sessionUri || `ahp-session:/${sid}`;
-          sessionCache.set(sid, { sessionId: sid, sessionUri, session: sess });
+          sessionCache.set(sid, { sessionId: sid, sessionUri, session: sess, published: true });
           log({ event: 'host-session-resumed', hostId, sessionId: sid, sessionUri });
           return { sessionId: sid, sessionUri };
         })();

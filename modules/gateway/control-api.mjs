@@ -1305,7 +1305,10 @@ export function createControlPlane({
             if (sess.status === 'closed') {
               throw new StateStoreError('conflict', `Session "${sid}" is already closed and cannot be suspended`);
             }
-            if (sess.status === 'suspended') {
+            const pendingMigHostId = typeof sess.metadata?.pendingMigrationTargetHostId === 'string' && sess.metadata.pendingMigrationTargetHostId.trim()
+              ? sess.metadata.pendingMigrationTargetHostId.trim()
+              : null;
+            if (sess.status === 'suspended' && !pendingMigHostId) {
               return {
                 session: sess,
                 detachedVenueIds: [],
@@ -1380,9 +1383,11 @@ export function createControlPlane({
             }
 
             const hostId = typeof latestBeforeHost.metadata?.hostId === 'string' ? latestBeforeHost.metadata.hostId.trim() : null;
-            const hostRec = hostId ? store.getHost(hostId) : null;
+            const hostIdsToSuspend = [...new Set([hostId, pendingMigHostId].filter(Boolean))];
             let hostSuspended = false;
-            if (hostRec) {
+            for (const targetId of hostIdsToSuspend) {
+              const hostRec = store.getHost(targetId);
+              if (!hostRec) continue;
               const hostControlService = typeof hostRec.metadata?.controlService === 'string' && hostRec.metadata.controlService.trim()
                 ? hostRec.metadata.controlService.trim()
                 : hostRec.service;
@@ -1414,6 +1419,7 @@ export function createControlPlane({
               status: 'suspended',
               metadata: {
                 ...(latestBeforeWrite.metadata || {}),
+                pendingMigrationTargetHostId: null,
                 suspendedAt: new Date().toISOString(),
                 suspendReason: typeof params.reason === 'string' && params.reason.trim() ? params.reason.trim().slice(0, 256) : 'operator-stop',
                 suspendedVenues: savedVenues,
@@ -1765,10 +1771,14 @@ export function createControlPlane({
               }
             }
 
-            // Notify Host to tear down in-memory session handle.
+            // Notify Host (and any pending migration target Host) to tear down in-memory session handles.
             const hostId = typeof sess.metadata?.hostId === 'string' ? sess.metadata.hostId.trim() : null;
-            const hostRec = hostId ? store.getHost(hostId) : null;
-            if (hostRec) {
+            const pendingCloseTarget = typeof sess.metadata?.pendingMigrationTargetHostId === 'string' && sess.metadata.pendingMigrationTargetHostId.trim()
+              ? sess.metadata.pendingMigrationTargetHostId.trim()
+              : null;
+            for (const targetId of [...new Set([hostId, pendingCloseTarget].filter(Boolean))]) {
+              const hostRec = store.getHost(targetId);
+              if (!hostRec) continue;
               const hostControlService = typeof hostRec.metadata?.controlService === 'string' && hostRec.metadata.controlService.trim()
                 ? hostRec.metadata.controlService.trim()
                 : hostRec.service;
@@ -1787,6 +1797,7 @@ export function createControlPlane({
               status: 'closed',
               metadata: {
                 ...(latestSess.metadata || {}),
+                pendingMigrationTargetHostId: null,
                 closedAt: new Date().toISOString(),
                 closeReason: reason,
                 suspendedVenues: [],
