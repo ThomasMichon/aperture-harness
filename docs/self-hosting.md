@@ -472,6 +472,8 @@ The Gateway automatically checks whether detached sessions can be retired. An ac
 
 To save a Thread handback, pass the current worker's `sessionId` and the Thread's current `revision` as `expectedRevision` to `threads.handback` or `threads.upsert`. If you also pass `expectedExecutionRevision`, it must match the current execution generation. Save the handback before moving the execution lease to another worker.
 
+To assign or clear an existing Thread's worker lease, pass its current `revision` as `expectedRevision`. Pass it also when archiving a leased Thread. If the change conflicts, read the Thread again before deciding whether to retry.
+
 ## 9. End-to-End Verification Checklist
 
 1. **Minimal `/healthz`:** `curl -sS https://gateway.example.com/healthz` returns strictly `{"ok":true}`.

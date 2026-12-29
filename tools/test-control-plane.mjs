@@ -1591,5 +1591,201 @@ test('Web UI layout containment invariants prevent sidebar, drawer, toolbar, and
   // Public placeholders must stay org-neutral.
   assert.match(html, /Fix login in my-service/u);
   assert.match(html, /Connect my-repo/u);
+  // Create drawer uses explicit JS validation (novalidate) and Auto least-loaded Host spreading.
+  assert.match(html, /id="form-worktree-session"\s+novalidate/u);
+  assert.match(html, /hostId === '__auto__'/u);
+});
+
+test('Location-agnostic session state export/import and cross-host sessions.resume migration', async () => {
+  const { exportSessionStateFiles, importSessionStateFiles } = await import('../modules/ahp/host-runtime.mjs');
+  const tmp = mkdtempSync(join(tmpdir(), 'aperture-migrate-'));
+  try {
+    const srcBase = join(tmp, 'host-a-state');
+    const dstBase = join(tmp, 'host-b-state');
+    const sid = 'sess-migrate-1';
+    const sessDir = join(srcBase, 'session-state', sid);
+    mkdirSync(join(sessDir, 'checkpoints'), { recursive: true });
+    writeFileSync(join(sessDir, 'events.jsonl'), '{"type":"turn","text":"PORTAL-CAKE-42"}\n');
+    writeFileSync(join(sessDir, 'workspace.yaml'), 'id: sess-migrate-1\ncwd: /workspace\n');
+    writeFileSync(join(sessDir, 'checkpoints', 'index.md'), '# Index\n');
+    writeFileSync(join(sessDir, 'inuse.1.lock'), '1');
+    writeFileSync(join(sessDir, 'inuse.1.hold'), '');
+
+    const exported = exportSessionStateFiles(srcBase, sid);
+    assert.equal(exported.fileCount, 3, 'lock/hold files must be excluded from portable state export');
+    assert.ok(exported.files.every(f => !f.relPath.endsWith('.lock') && !f.relPath.endsWith('.hold')));
+
+    // Path traversal must be rejected on import
+    assert.throws(
+      () => importSessionStateFiles(dstBase, sid, [{ relPath: '../escape.txt', contentBase64: Buffer.from('x').toString('base64') }]),
+      /escapes destination root/u,
+    );
+
+    const imported = importSessionStateFiles(dstBase, sid, exported.files);
+    assert.equal(imported.written, 3);
+    assert.equal(imported.bundleSha256, exported.bundleSha256);
+    assert.equal(readFileSync(join(dstBase, 'session-state', sid, 'events.jsonl'), 'utf8'), '{"type":"turn","text":"PORTAL-CAKE-42"}\n');
+
+    // Atomic snapshot replacement removes stale files on subsequent A->B->A re-imports.
+    writeFileSync(join(dstBase, 'session-state', sid, 'stale-obsolete.txt'), 'old');
+    importSessionStateFiles(dstBase, sid, exported.files);
+    assert.equal(existsSync(join(dstBase, 'session-state', sid, 'stale-obsolete.txt')), false);
+
+    // Crash recovery restores stranded .import-backup-* directory if process died mid-swap.
+    const { recoverInterruptedSessionSwaps, readImportTransferLedger, recordImportTransferLedger } = await import('../modules/ahp/host-runtime.mjs');
+    const strandedBackup = join(dstBase, 'session-state', `.import-backup-${sid}-9999.deadbeef`);
+    mkdirSync(strandedBackup, { recursive: true });
+    writeFileSync(join(strandedBackup, 'events.jsonl'), '{"recovered":true}\n');
+    rmSync(join(dstBase, 'session-state', sid), { recursive: true, force: true });
+    const recov = recoverInterruptedSessionSwaps(dstBase, sid);
+    assert.deepEqual(recov.restored, [sid]);
+    assert.equal(readFileSync(join(dstBase, 'session-state', sid, 'events.jsonl'), 'utf8'), '{"recovered":true}\n');
+
+    // Cross-release state contract on import transfer ledger: N-1 legacy read, N+1 unknown-field preservation on RMW, and v2 refusal.
+    const ledgerDir = join(dstBase, 'aperture-import-ledger');
+    mkdirSync(ledgerDir, { recursive: true });
+    const ledgerFile = join(ledgerDir, `${sid}.json`);
+    // N-1 legacy unversioned file + N+1 unknown field preserved on update:
+    writeFileSync(ledgerFile, JSON.stringify({
+      transfers: [{ transferId: 'tx-legacy', bundleSha256: 'abc123', futureEntryNote: 'keep-me' }],
+      lastBundleSha256: 'abc123',
+      futureTopLevelFlag: { nested: 42 },
+    }));
+    const nMinus1 = readImportTransferLedger(dstBase, sid);
+    assert.equal(nMinus1.raw.schemaVersion, 1);
+    assert.equal(nMinus1.transfers[0].transferId, 'tx-legacy');
+    const updatedLedger = recordImportTransferLedger(dstBase, sid, { transferId: 'tx-new', bundleSha256: exported.bundleSha256 });
+    assert.equal(updatedLedger.schemaVersion, 1);
+    assert.deepEqual(updatedLedger.futureTopLevelFlag, { nested: 42 });
+    assert.equal(updatedLedger.transfers.find(t => t.transferId === 'tx-legacy')?.futureEntryNote, 'keep-me');
+    // Breaking schemaVersion 2 must be refused on both read and write without overwriting!
+    writeFileSync(ledgerFile, JSON.stringify({ schemaVersion: 2, transfers: [], futureBreaking: true }));
+    assert.throws(() => readImportTransferLedger(dstBase, sid), /Unsupported schemaVersion 2/u);
+    assert.throws(() => recordImportTransferLedger(dstBase, sid, { transferId: 'tx-v2', bundleSha256: 'def456' }), /Unsupported schemaVersion 2/u);
+    assert.equal(JSON.parse(readFileSync(ledgerFile, 'utf8')).schemaVersion, 2);
+
+    // Control plane sessions.resume with targetHostId migrates suspended session from host-a -> host-b and reattaches Venues!
+    const store = createGatewayStateStore({ statePath: join(tmp, 'state.json') });
+    store.upsertHost({ hostId: 'host-a', machineId: 'node-a', service: 'ahp-host', role: 'provider', status: 'online', metadata: { controlService: 'ahp-host-control' } });
+    store.upsertHost({ hostId: 'host-b', machineId: 'node-b', service: 'ahp-host', role: 'provider', status: 'online', metadata: { controlService: 'ahp-host-control' } });
+    store.upsertVenue({ venueId: 'v-1', machineId: 'alloc-1', kind: 'dynamic', state: 'available', prefix: 'repo_one', workspace: '/srv/wt/1', metadata: { venueService: 'venue', venueRole: 'provider' } });
+    store.upsertSession({
+      sessionId: sid,
+      machineId: 'node-a',
+      owner: 'op@example.com',
+      provider: 'ahp',
+      status: 'active',
+      metadata: { hostId: 'host-a', suspendedVenues: [{ venueId: 'v-1', prefix: 'repo_one' }] },
+    });
+
+    const rpcLog = [];
+    let targetOnline = true;
+    let targetCloseAcknowledged = false;
+    const cp = createControlPlane({
+      stateStore: store,
+      listLiveProviders: () => [
+        { service: 'ahp-host', role: 'provider', machineId: 'node-a', generation: 1 },
+        { service: 'ahp-host-control', role: 'provider', machineId: 'node-a', generation: 1 },
+        ...(targetOnline ? [
+          { service: 'ahp-host', role: 'provider', machineId: 'node-b', generation: 1 },
+          { service: 'ahp-host-control', role: 'provider', machineId: 'node-b', generation: 1 },
+        ] : []),
+        { service: 'venue', role: 'provider', machineId: 'alloc-1', generation: 1 },
+      ],
+      openHubStream: async ({ service, machineId }) => {
+        let onDataCb = null;
+        return {
+          ok: true,
+          providerMachineId: machineId,
+          providerRole: 'provider',
+          providerGeneration: 1,
+          stream: {
+            onData(fn) { onDataCb = fn; },
+            onClose() {},
+            end() {},
+            write(buf) {
+              const req = JSON.parse(buf.toString('utf8').trim());
+              rpcLog.push({ service, machineId, op: req.op, transferId: req.transferId || null });
+              let reply = { ok: true };
+              if (req.op === 'session.state.export') reply = { ok: true, ...exported };
+              else if (req.op === 'session.state.import') reply = { ok: true, written: req.files.length, totalBytes: exported.totalBytes };
+              else if (req.op === 'session.resume') reply = { ok: true, sessionId: req.sessionId, sessionUri: `ahp-session:/${req.sessionId}` };
+              else if (req.op === 'session.close') reply = {
+                ok: machineId !== 'node-b' || targetCloseAcknowledged,
+                terminalBoundary: {
+                  sourceId: req.sessionId, scopeKey: 'default', sourceGeneration: 1,
+                  terminalPosition: machineId === 'node-b' ? 64 : 32,
+                },
+              };
+              else if (req.op === 'venue.attach') reply = { ok: true, attached: true, prefix: req.prefix, tools: ['repo_one_view'] };
+              setImmediate(() => onDataCb && onDataCb(Buffer.from(`${JSON.stringify(reply)}\n`, 'utf8')));
+            },
+          },
+        };
+      },
+    });
+    const actor = { principal: 'op@example.com', roles: ['admin'] };
+
+    // Active session cannot be migrated without suspending first
+    const activeErr = await cp.dispatch({ op: 'sessions.resume', params: { sessionId: sid, targetHostId: 'host-b' } }, actor);
+    assert.equal(activeErr.ok, false);
+    assert.equal(activeErr.code, 'conflict');
+
+    // Pre-transfer interrupted fence (migrationStateTransferred: false) with offline target is cleared by sessions.stop
+    // so the preserved source session can be recovered on host-a.
+    store.updateSessionStatus(sid, {
+      status: 'suspended',
+      metadata: {
+        ...(store.getSession(sid)?.metadata || {}),
+        pendingMigrationTargetHostId: 'host-b',
+        migrationStateTransferred: false,
+        migrationTransferId: 'tx-interrupted-1',
+      },
+    });
+    targetOnline = false;
+    const stopInterrupted = await cp.dispatch({ op: 'sessions.stop', params: { sessionId: sid, reason: 'abort-pre-transfer' } }, actor);
+    assert.equal(stopInterrupted.ok, true);
+    assert.equal(stopInterrupted.result.session.metadata.pendingMigrationTargetHostId, null);
+    assert.equal(stopInterrupted.result.session.metadata.migrationTransferId, null);
+    targetOnline = true;
+    rpcLog.length = 0;
+
+    // Suspend session, then migrate to host-b in one call!
+    store.updateSessionStatus(sid, { status: 'suspended' });
+    const mig = await cp.dispatch({ op: 'sessions.resume', params: { sessionId: sid, targetHostId: 'host-b', reattachVenues: true } }, actor);
+    assert.equal(mig.ok, true);
+    assert.equal(mig.result.session.status, 'active');
+    assert.equal(mig.result.session.machineId, 'node-b');
+    assert.equal(mig.result.session.metadata.hostId, 'host-b');
+    assert.equal(mig.result.session.metadata.previousHostId, 'host-a');
+    assert.equal(mig.result.session.metadata.migrationTransferId, null);
+    assert.equal(mig.result.attachments.length, 1);
+    assert.equal(mig.result.attachments[0].status, 'attached');
+    assert.deepEqual(
+      rpcLog.map(r => `${r.machineId}:${r.op}`),
+      ['node-a:session.state.export', 'node-b:session.state.import', 'node-b:session.resume', 'alloc-1:venue.attach'],
+    );
+    assert.ok(rpcLog[1].transferId && rpcLog[1].transferId.length >= 16, 'session.state.import must receive a unique transferId');
+
+    // An interrupted post-transfer migration must retain its fence until both Hosts acknowledge close.
+    store.migrateSessionHost(sid, { machineId: 'node-a', status: 'suspended', metadata: {
+      hostId: 'host-a', pendingMigrationTargetHostId: 'host-b', migrationStateTransferred: true, migrationTransferId: 'tx-close',
+    } });
+    const retire = await cp.dispatch({ op: 'sessions.retireIdle', params: { sessionId: sid } }, actor);
+    assert.equal(retire.result.evaluation.reason, 'session-migration-pending');
+    const close = () => cp.dispatch({ op: 'sessions.close', params: { sessionId: sid } }, actor);
+    assert.equal((await close()).code, 'host-unreachable');
+    assert.equal(store.getSession(sid).status, 'suspended');
+    assert.equal(store.getSession(sid).metadata.pendingMigrationTargetHostId, 'host-b');
+    targetCloseAcknowledged = true;
+    const closed = await close();
+    assert.equal(closed.ok, true, closed.message);
+    assert.equal(closed.result.session.metadata.terminalBoundary.terminalPosition, 64);
+    assert.equal(closed.result.session.metadata.pendingMigrationTargetHostId, null);
+    assert.equal(closed.result.session.metadata.migrationStateTransferred, false);
+    store.close();
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });
 

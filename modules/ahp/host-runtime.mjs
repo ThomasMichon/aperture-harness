@@ -1,13 +1,311 @@
-import { randomBytes } from 'node:crypto';
-import { chmodSync, mkdirSync, realpathSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { hostname } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import { createGatewayControlClient } from '../gateway/control-api.mjs';
 import { isGatewayStateId } from '../gateway/state-store.mjs';
 import { markSourceTerminal } from '../session-logging/ingest.mjs';
+import { mergeVersionedState, readVersionedState, SUPPORTED_STATE_SCHEMA_VERSION, writeVersionedStateAtomic } from '../state-contract.mjs';
 import { requestVaultOverGatewayStream } from '../vault/client.mjs';
 import { loadAhpSdkPackages } from './venue-runtime.mjs';
+
+const SAFE_SESSION_DIR_RE = /^[A-Za-z0-9._-]{1,128}$/u;
+const MAX_STATE_BUNDLE_BYTES = 16 * 1024 * 1024;
+const MAX_STATE_BUNDLE_FILES = 512;
+
+function assertSafeSessionDirId(sessionId) {
+  const sid = typeof sessionId === 'string' ? sessionId.trim() : '';
+  if (!SAFE_SESSION_DIR_RE.test(sid) || sid === '.' || sid === '..' || sid.includes('..')) {
+    throw new Error(`Invalid sessionId for state transfer: "${String(sessionId)}"`);
+  }
+  return sid;
+}
+
+function assertNotSymlinkIfExists(targetPath, label) {
+  const st = lstatSync(targetPath, { throwIfNoEntry: false });
+  if (st?.isSymbolicLink()) {
+    throw new Error(`Refusing symlinked ${label}: "${targetPath}"`);
+  }
+  return st;
+}
+
+function computeStateBundleSha256(files) {
+  const h = createHash('sha256');
+  const sorted = [...files].sort((a, b) => a.relPath.localeCompare(b.relPath));
+  for (const f of sorted) {
+    h.update(`${f.relPath}\0${f.contentBase64}\n`, 'utf8');
+  }
+  return h.digest('hex');
+}
+
+export function readImportTransferLedger(baseDir, sessionId) {
+  const sid = assertSafeSessionDirId(sessionId);
+  const absBase = resolve(baseDir);
+  assertNotSymlinkIfExists(absBase, 'state base directory');
+  const ledgerDir = resolve(absBase, 'aperture-import-ledger');
+  assertNotSymlinkIfExists(ledgerDir, 'import ledger directory');
+  const ledgerPath = resolve(ledgerDir, `${sid}.json`);
+  const st = assertNotSymlinkIfExists(ledgerPath, 'import ledger file');
+  if (!st || !st.isFile()) {
+    return { raw: { schemaVersion: SUPPORTED_STATE_SCHEMA_VERSION }, transfers: [], lastBundleSha256: null };
+  }
+  const parsed = readVersionedState(ledgerPath, { label: `import ledger ${sid}` });
+  const transfers = Array.isArray(parsed.transfers)
+    ? parsed.transfers.filter(t => t && typeof t.transferId === 'string' && typeof t.bundleSha256 === 'string')
+    : [];
+  return {
+    raw: parsed,
+    transfers,
+    lastBundleSha256: typeof parsed.lastBundleSha256 === 'string' ? parsed.lastBundleSha256 : null,
+  };
+}
+
+export function recordImportTransferLedger(baseDir, sessionId, { transferId = null, bundleSha256 }) {
+  const sid = assertSafeSessionDirId(sessionId);
+  const absBase = resolve(baseDir);
+  assertNotSymlinkIfExists(absBase, 'state base directory');
+  const ledgerDir = resolve(absBase, 'aperture-import-ledger');
+  assertNotSymlinkIfExists(ledgerDir, 'import ledger directory');
+  mkdirSync(ledgerDir, { recursive: true, mode: 0o700 });
+  const ledger = readImportTransferLedger(absBase, sid);
+  const transfers = [...ledger.transfers];
+  if (transferId) {
+    const existingIdx = transfers.findIndex(t => t.transferId === transferId);
+    const entry = {
+      ...(existingIdx >= 0 ? transfers[existingIdx] : {}),
+      transferId,
+      bundleSha256,
+      importedAt: new Date().toISOString(),
+    };
+    if (existingIdx >= 0) transfers[existingIdx] = entry;
+    else transfers.push(entry);
+  }
+  const bounded = transfers.slice(-64);
+  const ledgerPath = resolve(ledgerDir, `${sid}.json`);
+  assertNotSymlinkIfExists(ledgerPath, 'import ledger file');
+  const merged = mergeVersionedState(
+    ledger.raw,
+    { transfers: bounded, lastBundleSha256: bundleSha256 },
+    { label: `import ledger ${sid}` },
+  );
+  writeVersionedStateAtomic(ledgerPath, merged, { label: `import ledger ${sid}`, mode: 0o600 });
+  return merged;
+}
+
+/**
+ * Recovers any interrupted two-step session directory swap (`.import-backup-<sid>-*` / `.import-stage-<sid>-*`)
+ * if the Host process crashed between moving an old session out of the way and renaming the new stage in.
+ */
+export function recoverInterruptedSessionSwaps(baseDir, targetSessionId = null) {
+  const absBase = resolve(baseDir);
+  const stateParent = resolve(absBase, 'session-state');
+  if (!existsSync(stateParent)) return { restored: [], cleaned: [] };
+  assertNotSymlinkIfExists(absBase, 'state base directory');
+  assertNotSymlinkIfExists(stateParent, 'session-state root');
+  const filterSid = targetSessionId ? assertSafeSessionDirId(targetSessionId) : null;
+  const restored = [];
+  const cleaned = [];
+  const backupsBySid = new Map();
+  const stages = [];
+  for (const entry of readdirSync(stateParent, { withFileTypes: true })) {
+    if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+    const bMatch = /^\.import-backup-(.+)-\d+\.[0-9a-f]{8}$/u.exec(entry.name);
+    if (bMatch) {
+      const sid = bMatch[1];
+      if (!SAFE_SESSION_DIR_RE.test(sid) || (filterSid && sid !== filterSid)) continue;
+      if (!backupsBySid.has(sid)) backupsBySid.set(sid, []);
+      backupsBySid.get(sid).push(join(stateParent, entry.name));
+      continue;
+    }
+    const sMatch = /^\.import-stage-(.+)-\d+\.[0-9a-f]{8}$/u.exec(entry.name);
+    if (sMatch) {
+      const sid = sMatch[1];
+      if (!SAFE_SESSION_DIR_RE.test(sid) || (filterSid && sid !== filterSid)) continue;
+      stages.push(join(stateParent, entry.name));
+    }
+  }
+  for (const [sid, paths] of backupsBySid.entries()) {
+    const canonical = resolve(stateParent, sid);
+    if (!existsSync(canonical)) {
+      // Restore the stranded backup back to canonical path so no durable transcript is lost.
+      const pick = paths.sort().pop();
+      renameSync(pick, canonical);
+      restored.push(sid);
+    }
+    for (const p of paths) {
+      if (existsSync(p)) {
+        try { rmSync(p, { recursive: true, force: true }); cleaned.push(p); } catch {}
+      }
+    }
+  }
+  for (const sp of stages) {
+    try { rmSync(sp, { recursive: true, force: true }); cleaned.push(sp); } catch {}
+  }
+  return { restored, cleaned };
+}
+
+/**
+ * Exports a suspended session's portable `/state/session-state/<sessionId>/` files
+ * (excluding transient `*.lock` / `*.hold` files) as bounded base64 payloads so a session
+ * can migrate cleanly between location-agnostic AHP Host containers across machines.
+ */
+export function exportSessionStateFiles(baseDir, sessionId) {
+  const sid = assertSafeSessionDirId(sessionId);
+  recoverInterruptedSessionSwaps(baseDir, sid);
+  const absBase = resolve(baseDir);
+  const stateParent = resolve(absBase, 'session-state');
+  const rootDir = resolve(stateParent, sid);
+  assertNotSymlinkIfExists(absBase, 'state base directory');
+  assertNotSymlinkIfExists(stateParent, 'session-state root');
+  const rootSt = assertNotSymlinkIfExists(rootDir, 'session state directory');
+  if (!rootSt || !rootSt.isDirectory()) {
+    throw new Error(`Session state directory not found for "${sid}"`);
+  }
+  const realBase = realpathSync(absBase);
+  const realRoot = realpathSync(rootDir);
+  const relFromBase = relative(realBase, realRoot);
+  if (!relFromBase || relFromBase.startsWith('..') || isAbsolute(relFromBase)) {
+    throw new Error(`Session state root escapes configured base directory for "${sid}"`);
+  }
+
+  const files = [];
+  let totalBytes = 0;
+  function walk(dir) {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.name.endsWith('.lock') || entry.name.endsWith('.hold')) continue;
+      const full = join(dir, entry.name);
+      const st = lstatSync(full);
+      if (st.isSymbolicLink()) continue;
+      if (st.isDirectory()) {
+        walk(full);
+      } else if (st.isFile()) {
+        if (files.length >= MAX_STATE_BUNDLE_FILES) {
+          throw new Error(`Session state exceeds max file count (${MAX_STATE_BUNDLE_FILES})`);
+        }
+        // Check file size BEFORE allocating memory with readFileSync.
+        if (totalBytes + st.size > MAX_STATE_BUNDLE_BYTES) {
+          throw new Error(`Session state exceeds max bundle size (${MAX_STATE_BUNDLE_BYTES} bytes)`);
+        }
+        const buf = readFileSync(full);
+        totalBytes += buf.length;
+        if (totalBytes > MAX_STATE_BUNDLE_BYTES) {
+          throw new Error(`Session state exceeds max bundle size (${MAX_STATE_BUNDLE_BYTES} bytes)`);
+        }
+        const relPath = relative(rootDir, full).replaceAll('\\', '/');
+        files.push({ relPath, contentBase64: buf.toString('base64') });
+      }
+    }
+  }
+  walk(rootDir);
+  files.sort((a, b) => a.relPath.localeCompare(b.relPath));
+  const bundleSha256 = computeStateBundleSha256(files);
+  return { sessionId: sid, bundleSha256, totalBytes, fileCount: files.length, files };
+}
+
+/**
+ * Validates, stages, and atomically replaces `<baseDir>/session-state/<sessionId>/`
+ * with strict symlink rejection across all ancestors and `0700`/`0600` permissions.
+ */
+export function importSessionStateFiles(baseDir, sessionId, files) {
+  const sid = assertSafeSessionDirId(sessionId);
+  recoverInterruptedSessionSwaps(baseDir, sid);
+  if (!Array.isArray(files) || files.length === 0 || files.length > MAX_STATE_BUNDLE_FILES) {
+    throw new Error(`Session state import requires 1..${MAX_STATE_BUNDLE_FILES} files`);
+  }
+  const absBase = resolve(baseDir);
+  const stateParent = resolve(absBase, 'session-state');
+  const rootDir = resolve(stateParent, sid);
+  assertNotSymlinkIfExists(absBase, 'state base directory');
+  assertNotSymlinkIfExists(stateParent, 'session-state root');
+  assertNotSymlinkIfExists(rootDir, 'session state directory');
+
+  // Validate every entry and total size budget up front before touching disk.
+  const prepared = [];
+  const seenPaths = new Set();
+  let totalBytes = 0;
+  for (const item of files) {
+    if (!item || typeof item.relPath !== 'string' || typeof item.contentBase64 !== 'string') {
+      throw new Error('Invalid file entry in session state bundle');
+    }
+    const cleanRel = item.relPath.replaceAll('\\', '/');
+    if (!cleanRel || cleanRel.startsWith('/') || isAbsolute(cleanRel) || cleanRel.includes('\0')) {
+      throw new Error(`Invalid relative path in session state bundle: "${item.relPath}"`);
+    }
+    if (cleanRel.endsWith('.lock') || cleanRel.endsWith('.hold')) continue;
+    const segments = cleanRel.split('/');
+    if (segments.some(seg => !seg || seg === '.' || seg === '..')) {
+      throw new Error(`Session state path escapes destination root: "${item.relPath}"`);
+    }
+    const normRel = segments.join('/');
+    if (seenPaths.has(normRel)) {
+      throw new Error(`Duplicate relative path in session state bundle: "${normRel}"`);
+    }
+    seenPaths.add(normRel);
+    const buf = Buffer.from(item.contentBase64, 'base64');
+    totalBytes += buf.length;
+    if (totalBytes > MAX_STATE_BUNDLE_BYTES) {
+      throw new Error(`Session state import exceeds max bundle size (${MAX_STATE_BUNDLE_BYTES} bytes)`);
+    }
+    prepared.push({ relPath: normRel, buf, contentBase64: item.contentBase64 });
+  }
+  if (prepared.length === 0) {
+    throw new Error('Session state bundle contains no importable files');
+  }
+
+  mkdirSync(stateParent, { recursive: true, mode: 0o700 });
+  assertNotSymlinkIfExists(stateParent, 'session-state root');
+  if (process.platform !== 'win32') {
+    try { chmodSync(stateParent, 0o700); } catch {}
+  }
+
+  const realBase = realpathSync(absBase);
+  const realParent = realpathSync(stateParent);
+  const relParent = relative(realBase, realParent);
+  if (relParent.startsWith('..') || isAbsolute(relParent)) {
+    throw new Error('session-state root escapes configured base directory');
+  }
+
+  // Stage complete snapshot into a fresh sibling temp directory, then swap atomically
+  // so partial failures never corrupt existing state and A->B->A migrations leave zero stale files.
+  const suffix = `${process.pid}.${randomBytes(4).toString('hex')}`;
+  const stageDir = join(stateParent, `.import-stage-${sid}-${suffix}`);
+  const backupDir = join(stateParent, `.import-backup-${sid}-${suffix}`);
+  mkdirSync(stageDir, { mode: 0o700 });
+  let movedExisting = false;
+  try {
+    for (const entry of prepared) {
+      const dest = resolve(stageDir, entry.relPath);
+      const relCheck = relative(stageDir, dest);
+      if (!relCheck || relCheck.startsWith('..') || isAbsolute(relCheck)) {
+        throw new Error(`Session state path escapes destination root: "${entry.relPath}"`);
+      }
+      mkdirSync(dirname(dest), { recursive: true, mode: 0o700 });
+      writeFileSync(dest, entry.buf, { mode: 0o600, flag: 'wx' });
+    }
+    if (process.platform !== 'win32') {
+      try { chmodSync(stageDir, 0o700); } catch {}
+    }
+    const existingSt = assertNotSymlinkIfExists(rootDir, 'session state directory');
+    if (existingSt) {
+      renameSync(rootDir, backupDir);
+      movedExisting = true;
+    }
+    renameSync(stageDir, rootDir);
+    if (movedExisting) {
+      try { rmSync(backupDir, { recursive: true, force: true }); } catch {}
+    }
+  } catch (err) {
+    try { rmSync(stageDir, { recursive: true, force: true }); } catch {}
+    if (movedExisting && !existsSync(rootDir) && existsSync(backupDir)) {
+      try { renameSync(backupDir, rootDir); } catch {}
+    }
+    throw err;
+  }
+  const bundleSha256 = computeStateBundleSha256(prepared);
+  return { sessionId: sid, bundleSha256, written: prepared.length, totalBytes };
+}
 
 const AGENT_TOOL_OPS = [
   {
@@ -668,6 +966,7 @@ export async function startProductionAhpHost({
   if (process.platform !== 'win32') {
     try { chmodSync(absBaseDir, 0o700); } catch {}
   }
+  try { recoverInterruptedSessionSwaps(absBaseDir); } catch {}
 
   let sdkPackages = null;
   let client = null;
@@ -682,11 +981,26 @@ export async function startProductionAhpHost({
   const controlClient = createGatewayControlClient({ connector });
   const effectiveHarnessMode = harnessMode || (pluginDir ? 'ro-slot' : 'checkout-free');
   const approveAll = async () => ({ kind: 'approved' });
-  const sessionCache = new Map(); // sessionId -> { sessionId, sessionUri, session }
+  const sessionCache = new Map(); // sessionId -> { sessionId, sessionUri, session, published }
   const activities = new WeakMap();
   const closingSessions = new Set();
   const closedReplies = new Map();
   const idempotencyMap = new Map(); // idempotencyKey -> sessionId
+  const sessionOpQueues = new Map(); // sessionId -> Promise tail (strictly serializes resume/publish/suspend/close/export/import)
+  const sendDeduper = createSendDeduplicator();
+  let hostDraining = false;
+  const activeSendPromises = new Set();
+
+  function withSessionOpLock(sid, fn) {
+    const prev = sessionOpQueues.get(sid) || Promise.resolve();
+    const run = prev.catch(() => {}).then(fn);
+    const tail = run.catch(() => {});
+    sessionOpQueues.set(sid, tail);
+    tail.finally(() => {
+      if (sessionOpQueues.get(sid) === tail) sessionOpQueues.delete(sid);
+    });
+    return run;
+  }
 
   async function acquireCopilotToken() {
     if (githubTokenEnv && process.env[githubTokenEnv]) {
@@ -762,32 +1076,90 @@ export async function startProductionAhpHost({
     boundSession = session;
     boundSessionId = session.sessionId;
     activities.set(session, trackHostSessionActivity(session));
+    if (!sessionCache.has(session.sessionId)) {
+      sessionCache.set(session.sessionId, { sessionId: session.sessionId, sessionUri: `ahp-session:/${session.sessionId}`, session, published: false });
+    }
     return session;
   }
 
-  async function resumeManagedSession(targetSessionId, { config = {} } = {}) {
-    if (closingSessions.has(targetSessionId) || closedReplies.has(targetSessionId)) throw new Error('Session is closing or closed');
-    await ensureHostReady();
-    let resumedRef = null;
-    const tools = buildControlToolsForSession({
-      defineTool: sdkPackages.defineTool,
-      controlClient,
-      getSessionId: () => targetSessionId,
-      getSession: () => resumedRef,
-      dispatchContinuation,
-      onLog: log,
+  async function resumeManagedSession(targetSessionId, { config = {}, publish = false, checkCentralOwnership = false } = {}) {
+    return withSessionOpLock(targetSessionId, async () => {
+      if (closedReplies.has(targetSessionId)) throw new Error('Session is closed');
+      if (hostDraining) {
+        throw new Error(`AHP Host "${hostId}" is briefly paused for upgrade; retry shortly`);
+      }
+      await ensureHostReady();
+      // For direct native AHP client reconnects and boot rehydration (not Hub-mediated session.resume /
+      // rollout.resume, which already verify ownership on the serialized control stream), perform a targeted
+      // single-session `sessions.get` check BEFORE returning any cached handle so centrally suspended,
+      // closed, or migrated sessions can never be revived via a stale cache entry.
+      if (checkCentralOwnership) {
+        let central = null;
+        try {
+          central = await controlClient.call('sessions.get', { sessionId: targetSessionId });
+        } catch (err) {
+          if (err?.code !== 'not-found') throw err;
+        }
+        if (central) {
+          // Reject unauthorized/suspended/closed direct AHP reconnects WITHOUT deleting an existing
+          // live handle from sessionCache so subsequent suspend/close/export/import still see it.
+          if (central.status === 'closed' || central.status === 'suspended' || central.status === 'draining') {
+            throw new Error(`Session "${targetSessionId}" is ${central.status} and cannot be resumed directly on "${hostId}"`);
+          }
+          const pendingTarget = typeof central.metadata?.pendingMigrationTargetHostId === 'string' && central.metadata.pendingMigrationTargetHostId.trim()
+            ? central.metadata.pendingMigrationTargetHostId.trim()
+            : null;
+          if (pendingTarget && pendingTarget !== hostId) {
+            throw new Error(`Session "${targetSessionId}" is migrating to "${pendingTarget}"; refusing resume on "${hostId}"`);
+          }
+          if (pendingTarget === hostId && central.metadata?.migrationStateTransferred !== true) {
+            throw new Error(`Session "${targetSessionId}" state transfer to "${hostId}" has not completed yet; refusing premature resume`);
+          }
+          const ownerHost = typeof central.metadata?.hostId === 'string' && central.metadata.hostId.trim()
+            ? central.metadata.hostId.trim()
+            : null;
+          if (ownerHost && ownerHost !== hostId && pendingTarget !== hostId) {
+            throw new Error(`Session "${targetSessionId}" is owned by Host "${ownerHost}"; refusing resume on "${hostId}"`);
+          }
+        }
+      }
+      const cached = sessionCache.get(targetSessionId);
+      if (cached) {
+        if (publish && !cached.published) {
+          const pub = await host.publishSession(targetSessionId);
+          cached.sessionUri = pub?.resource || pub?.sessionUri || cached.sessionUri;
+          cached.published = true;
+        }
+        return cached;
+      }
+      let resumedRef = null;
+      const tools = buildControlToolsForSession({
+        defineTool: sdkPackages.defineTool,
+        controlClient,
+        getSessionId: () => targetSessionId,
+        getSession: () => resumedRef,
+        dispatchContinuation,
+        onLog: log,
+      });
+      resumedRef = await client.resumeSession(targetSessionId, {
+        ...config,
+        tools: {
+          ...(config.tools || {}),
+          definitions: [...(config.tools?.definitions || []), ...tools],
+        },
+        systemMessage: { mode: 'append', content: HOST_SYSTEM_GUIDANCE },
+        permissions: { onRequest: approveAll },
+      });
+      activities.set(resumedRef, trackHostSessionActivity(resumedRef));
+      const entry = { sessionId: targetSessionId, sessionUri: `ahp-session:/${targetSessionId}`, session: resumedRef, published: false };
+      sessionCache.set(targetSessionId, entry);
+      if (publish) {
+        const pub = await host.publishSession(targetSessionId);
+        entry.sessionUri = pub?.resource || pub?.sessionUri || entry.sessionUri;
+        entry.published = true;
+      }
+      return entry;
     });
-    resumedRef = await client.resumeSession(targetSessionId, {
-      ...config,
-      tools: {
-        ...(config.tools || {}),
-        definitions: [...(config.tools?.definitions || []), ...tools],
-      },
-      systemMessage: { mode: 'append', content: HOST_SYSTEM_GUIDANCE },
-      permissions: { onRequest: approveAll },
-    });
-    activities.set(resumedRef, trackHostSessionActivity(resumedRef));
-    return resumedRef;
   }
 
   async function reconcileActiveSessions() {
@@ -803,18 +1175,16 @@ export async function startProductionAhpHost({
       s
       && s.provider === 'ahp'
       && (s.status === 'active' || s.status === 'idle' || s.status === 'starting')
+      && (!s.metadata?.pendingMigrationTargetHostId || s.metadata.pendingMigrationTargetHostId === hostId)
       && ((s.metadata?.hostId || s.machineId) === hostId || (!s.metadata?.hostId && s.machineId === machineId)),
     );
     let restored = 0;
     for (const s of candidates) {
       if (sessionCache.has(s.sessionId)) continue;
       try {
-        const sess = await resumeManagedSession(s.sessionId);
-        const pub = await host.publishSession(s.sessionId);
-        const sessionUri = pub?.resource || pub?.sessionUri || `ahp-session:/${s.sessionId}`;
-        sessionCache.set(s.sessionId, { sessionId: s.sessionId, sessionUri, session: sess });
+        const rec = await resumeManagedSession(s.sessionId, { publish: true, checkCentralOwnership: true });
         restored += 1;
-        log({ event: 'host-session-rehydrated', hostId, sessionId: s.sessionId, sessionUri });
+        log({ event: 'host-session-rehydrated', hostId, sessionId: s.sessionId, sessionUri: rec.sessionUri });
       } catch (err) {
         log({ event: 'host-session-rehydrate-skipped', hostId, sessionId: s.sessionId, reason: err?.message || String(err) });
       }
@@ -901,7 +1271,7 @@ export async function startProductionAhpHost({
         localServer: { hostname: '127.0.0.1', port: 0, requireConnectionToken: false },
         allowCreatingNewSessions: true,
         createSession: async ({ config }) => createManagedSession({ config }),
-        resumeSession: async ({ sessionId, config }) => resumeManagedSession(sessionId, { config }),
+        resumeSession: async ({ sessionId, config }) => (await resumeManagedSession(sessionId, { config, publish: false, checkCentralOwnership: true })).session,
         onExit: exit => log({ event: 'ahp-host-exit', hostId, exit }),
       });
 
@@ -978,10 +1348,6 @@ export async function startProductionAhpHost({
   });
 
   // 2. Register NDJSON Host control RPC provider (`ping`, `session.create`, `session.close`, `host.drain`), gated strictly to Hub mediation.
-  const sendDeduper = createSendDeduplicator();
-  let hostDraining = false;
-  const activeSendPromises = new Set();
-
   async function handleControlRpc(req) {
     if (!req || typeof req !== 'object') return { ok: false, message: 'Invalid Host control request' };
     try {
@@ -1018,16 +1384,34 @@ export async function startProductionAhpHost({
           ]);
         }
         const pausedSessionIds = [];
-        for (const [sid, rec] of [...sessionCache.entries()]) {
-          sessionCache.delete(sid);
-          try {
-            if (typeof rec.session?.disconnect === 'function') await rec.session.disconnect();
-            else if (typeof rec.session?.abort === 'function') await rec.session.abort();
-          } catch {}
-          pausedSessionIds.push(sid);
+        const failedSessionIds = [];
+        for (const sid of [...sessionCache.keys()]) {
+          await withSessionOpLock(sid, async () => {
+            const rec = sessionCache.get(sid);
+            if (!rec) return;
+            try {
+              if (typeof rec.session?.disconnect === 'function') await rec.session.disconnect();
+              else if (typeof rec.session?.abort === 'function') await rec.session.abort();
+              sessionCache.delete(sid);
+              pausedSessionIds.push(sid);
+            } catch (err) {
+              failedSessionIds.push(sid);
+              log({ event: 'host-drain-session-disconnect-error', hostId, sessionId: sid, error: err?.message || String(err) });
+            }
+          });
         }
-        log({ event: 'host-drained-for-upgrade', hostId, pausedSessionIds, timedOut });
-        return { ok: true, hostId, draining: true, drained: !timedOut, timedOut, pausedSessionIds };
+        const fullyDrained = !timedOut && failedSessionIds.length === 0 && sessionCache.size === 0;
+        log({ event: 'host-drained-for-upgrade', hostId, pausedSessionIds, failedSessionIds, timedOut, drained: fullyDrained });
+        return {
+          ok: failedSessionIds.length === 0,
+          ...(failedSessionIds.length > 0 ? { code: 'drain-failed', message: `Failed disconnecting ${failedSessionIds.length} session(s) during host.drain` } : {}),
+          hostId,
+          draining: true,
+          drained: fullyDrained,
+          timedOut,
+          pausedSessionIds,
+          ...(failedSessionIds.length > 0 ? { failedSessionIds } : {}),
+        };
       }
       if (req.op === 'host.undrain') {
         hostDraining = false;
@@ -1038,62 +1422,131 @@ export async function startProductionAhpHost({
         if (hostDraining) {
           return { ok: false, code: 'host-draining', message: `AHP Host "${hostId}" is briefly paused for upgrade; retry shortly` };
         }
-        await ensureHostReady();
-        if (req.sessionId && (closingSessions.has(req.sessionId) || closedReplies.has(req.sessionId))) {
-          return { ok: false, code: 'session-not-active' };
-        }
-        const idemKey = typeof req.idempotencyKey === 'string' && req.idempotencyKey.trim() ? req.idempotencyKey.trim() : null;
-        if (idemKey && idempotencyMap.has(idemKey)) {
-          const existingId = idempotencyMap.get(idemKey);
-          const rec = sessionCache.get(existingId);
-          if (rec) return { ok: true, sessionId: rec.sessionId, sessionUri: rec.sessionUri, deduplicated: true };
-        }
-        if (req.sessionId && sessionCache.has(req.sessionId)) {
-          const rec = sessionCache.get(req.sessionId);
-          return { ok: true, sessionId: rec.sessionId, sessionUri: rec.sessionUri, deduplicated: true };
-        }
-        const sess = await createManagedSession({
-          sessionId: typeof req.sessionId === 'string' && req.sessionId.trim() ? req.sessionId.trim() : null,
-          title: typeof req.title === 'string' && req.title.trim() ? req.title.trim() : 'Aperture Session',
-          modelOverride: typeof req.model === 'string' && req.model.trim() ? req.model.trim() : null,
-        });
-        const pub = await host.publishSession(sess.sessionId);
-        const sessionUri = pub?.resource || pub?.sessionUri || `ahp-session:/${sess.sessionId}`;
-        sessionCache.set(sess.sessionId, { sessionId: sess.sessionId, sessionUri, session: sess });
-        if (idemKey) idempotencyMap.set(idemKey, sess.sessionId);
-        log({ event: 'host-session-created', hostId, sessionId: sess.sessionId, sessionUri });
-        return { ok: true, sessionId: sess.sessionId, sessionUri };
+        const explicitSid = typeof req.sessionId === 'string' && req.sessionId.trim() ? req.sessionId.trim() : null;
+        const runCreate = async () => {
+          if (hostDraining) {
+            return { ok: false, code: 'host-draining', message: `AHP Host "${hostId}" is briefly paused for upgrade; retry shortly` };
+          }
+          await ensureHostReady();
+          if (explicitSid && closedReplies.has(explicitSid)) return { ok: false, code: 'session-not-active' };
+          const idemKey = typeof req.idempotencyKey === 'string' && req.idempotencyKey.trim() ? req.idempotencyKey.trim() : null;
+          if (idemKey && idempotencyMap.has(idemKey)) {
+            const existingId = idempotencyMap.get(idemKey);
+            if (closingSessions.has(existingId) || closedReplies.has(existingId)) return { ok: false, code: 'session-not-active' };
+            const rec = sessionCache.get(existingId);
+            if (rec) {
+              if (!rec.published) {
+                const pub = await host.publishSession(rec.sessionId);
+                rec.sessionUri = pub?.resource || pub?.sessionUri || rec.sessionUri;
+                rec.published = true;
+              }
+              return { ok: true, sessionId: rec.sessionId, sessionUri: rec.sessionUri, deduplicated: true };
+            }
+          }
+          if (req.sessionId && sessionCache.has(req.sessionId)) {
+            const rec = sessionCache.get(req.sessionId);
+            if (!rec.published) {
+              const pub = await host.publishSession(rec.sessionId);
+              rec.sessionUri = pub?.resource || pub?.sessionUri || rec.sessionUri;
+              rec.published = true;
+            }
+            return { ok: true, sessionId: rec.sessionId, sessionUri: rec.sessionUri, deduplicated: true };
+          }
+          const sess = await createManagedSession({
+            sessionId: typeof req.sessionId === 'string' && req.sessionId.trim() ? req.sessionId.trim() : null,
+            title: typeof req.title === 'string' && req.title.trim() ? req.title.trim() : 'Aperture Session',
+            modelOverride: typeof req.model === 'string' && req.model.trim() ? req.model.trim() : null,
+          });
+          const pub = await host.publishSession(sess.sessionId);
+          const sessionUri = pub?.resource || pub?.sessionUri || `ahp-session:/${sess.sessionId}`;
+          sessionCache.set(sess.sessionId, { sessionId: sess.sessionId, sessionUri, session: sess, published: true });
+          if (idemKey) idempotencyMap.set(idemKey, sess.sessionId);
+          log({ event: 'host-session-created', hostId, sessionId: sess.sessionId, sessionUri });
+          return { ok: true, sessionId: sess.sessionId, sessionUri };
+        };
+        return explicitSid ? await withSessionOpLock(explicitSid, runCreate) : await runCreate();
       }
       if (req.op === 'session.suspend') {
         const sid = typeof req.sessionId === 'string' ? req.sessionId.trim() : '';
         if (!sid) return { ok: false, code: 'invalid-input', message: 'session.suspend requires sessionId' };
-        const rec = sessionCache.get(sid);
-        if (rec) {
-          sessionCache.delete(sid);
-          // Disconnect live in-memory session handle while preserving durable transcripts under /state for resume.
-          try {
-            if (typeof rec.session?.disconnect === 'function') await rec.session.disconnect();
-            else if (typeof rec.session?.abort === 'function') await rec.session.abort();
-          } catch {}
-          activities.get(rec.session)?.dispose();
+        return await withSessionOpLock(sid, async () => {
+          const rec = sessionCache.get(sid);
+          if (rec) {
+            try {
+              if (typeof rec.session?.disconnect === 'function') await rec.session.disconnect();
+              else if (typeof rec.session?.abort === 'function') await rec.session.abort();
+            } catch (err) {
+              return { ok: false, code: 'suspend-failed', message: `Failed to suspend session "${sid}": ${err?.message || String(err)}` };
+            }
+            sessionCache.delete(sid);
+            activities.get(rec.session)?.dispose();
+          }
+          log({ event: 'host-session-suspended', hostId, sessionId: sid });
+          return { ok: true, sessionId: sid, suspended: true, resumable: true };
+        });
+      }
+      if (req.op === 'session.state.export') {
+        const sid = typeof req.sessionId === 'string' ? req.sessionId.trim() : '';
+        if (!sid) return { ok: false, code: 'invalid-input', message: 'session.state.export requires sessionId' };
+        return await withSessionOpLock(sid, async () => {
+          if (sessionCache.has(sid)) {
+            return { ok: false, code: 'session-active', message: `Session "${sid}" is active on "${hostId}"; suspend it before exporting state` };
+          }
+          const exported = exportSessionStateFiles(absBaseDir, sid);
+          log({ event: 'host-session-state-exported', hostId, sessionId: sid, fileCount: exported.fileCount, totalBytes: exported.totalBytes });
+          return { ok: true, ...exported };
+        });
+      }
+      if (req.op === 'session.state.import') {
+        const sid = typeof req.sessionId === 'string' ? req.sessionId.trim() : '';
+        if (!sid) return { ok: false, code: 'invalid-input', message: 'session.state.import requires sessionId' };
+        if (!Array.isArray(req.files) || req.files.length === 0) {
+          return { ok: false, code: 'invalid-input', message: 'session.state.import requires non-empty files array' };
         }
-        log({ event: 'host-session-suspended', hostId, sessionId: sid });
-        return { ok: true, sessionId: sid, suspended: true, resumable: true };
+        const normalizedForHash = req.files
+          .filter(f => f && typeof f.relPath === 'string' && typeof f.contentBase64 === 'string')
+          .map(f => ({ relPath: f.relPath.replaceAll('\\', '/'), contentBase64: f.contentBase64 }))
+          .filter(f => f.relPath && !f.relPath.endsWith('.lock') && !f.relPath.endsWith('.hold'));
+        const actualSha = computeStateBundleSha256(normalizedForHash);
+        const reqSha = typeof req.bundleSha256 === 'string' && req.bundleSha256.trim() ? req.bundleSha256.trim() : null;
+        if (reqSha && reqSha !== actualSha) {
+          return { ok: false, code: 'digest-mismatch', message: `Bundle digest mismatch for session "${sid}"` };
+        }
+        const transferId = typeof req.transferId === 'string' && req.transferId.trim() ? req.transferId.trim().slice(0, 128) : null;
+        return await withSessionOpLock(sid, async () => {
+          const ledger = readImportTransferLedger(absBaseDir, sid);
+          if (transferId) {
+            const prior = ledger.transfers.find(t => t.transferId === transferId);
+            if (prior) {
+              if (prior.bundleSha256 !== actualSha) {
+                return {
+                  ok: false,
+                  code: 'transfer-conflict',
+                  message: `Transfer "${transferId}" for session "${sid}" was already accepted with a different bundle digest`,
+                };
+              }
+              log({ event: 'host-session-state-import-deduplicated', hostId, sessionId: sid, transferId, bundleSha256: actualSha });
+              return { ok: true, sessionId: sid, transferId, bundleSha256: actualSha, deduplicated: true, alreadyActive: sessionCache.has(sid), written: 0, totalBytes: 0 };
+            }
+          } else if (ledger.lastBundleSha256 === actualSha || ledger.transfers.some(t => t.bundleSha256 === actualSha)) {
+            log({ event: 'host-session-state-import-deduplicated', hostId, sessionId: sid, bundleSha256: actualSha });
+            return { ok: true, sessionId: sid, bundleSha256: actualSha, deduplicated: true, alreadyActive: sessionCache.has(sid), written: 0, totalBytes: 0 };
+          }
+          if (sessionCache.has(sid)) {
+            return { ok: false, code: 'session-active', message: `Session "${sid}" is already active on "${hostId}"` };
+          }
+          const imported = importSessionStateFiles(absBaseDir, sid, req.files);
+          recordImportTransferLedger(absBaseDir, sid, { transferId, bundleSha256: imported.bundleSha256 });
+          log({ event: 'host-session-state-imported', hostId, sessionId: sid, ...(transferId ? { transferId } : {}), written: imported.written, totalBytes: imported.totalBytes });
+          return { ok: true, ...(transferId ? { transferId } : {}), ...imported };
+        });
       }
       if (req.op === 'session.resume') {
-        await ensureHostReady();
         const sid = typeof req.sessionId === 'string' ? req.sessionId.trim() : '';
         if (!sid) return { ok: false, code: 'invalid-input', message: 'session.resume requires sessionId' };
-        const existing = sessionCache.get(sid);
-        if (existing) {
-          return { ok: true, sessionId: existing.sessionId, sessionUri: existing.sessionUri, resumed: true, alreadyActive: true };
-        }
-        const sess = await resumeManagedSession(sid);
-        const pub = await host.publishSession(sid);
-        const sessionUri = pub?.resource || pub?.sessionUri || `ahp-session:/${sid}`;
-        sessionCache.set(sid, { sessionId: sid, sessionUri, session: sess });
-        log({ event: 'host-session-resumed', hostId, sessionId: sid, sessionUri });
-        return { ok: true, sessionId: sid, sessionUri, resumed: true };
+        const entry = await resumeManagedSession(sid, { publish: true, checkCentralOwnership: false });
+        log({ event: 'host-session-resumed', hostId, sessionId: sid, sessionUri: entry.sessionUri });
+        return { ok: true, sessionId: sid, sessionUri: entry.sessionUri, resumed: true };
       }
       if (req.op === 'session.quietBoundary') {
         const rec = sessionCache.get(req.sessionId);
@@ -1101,36 +1554,42 @@ export async function startProductionAhpHost({
         return { ok: true, ...activities.get(rec.session).quietBoundary() };
       }
       if (req.op === 'session.close') {
-        const sid = req.sessionId;
-        if (typeof sid !== 'string' || !sid) return { ok: false, code: 'invalid-input', message: 'session.close requires sessionId' };
-        const replay = closedReplies.get(sid);
-        if (replay) return replay;
-        if (closingSessions.has(sid)) return { ok: false, code: 'session-close-in-progress' };
-        const rec = sessionCache.get(sid);
-        const activity = activities.get(rec?.session);
-        const quiet = activity?.quietBoundary();
-        if (req.idleOnly === true && (!quiet?.ahpIdle || quiet.queuedTurns !== 0)) {
-          return { ok: false, code: 'session-not-idle', ...quiet };
-        }
-        closingSessions.add(sid);
-        try {
-          if (rec) {
-            if (typeof rec.session.disconnect === 'function') await rec.session.disconnect();
-            else await rec.session.destroy();
-            sessionCache.delete(sid);
-            activity?.dispose();
+        const sid = typeof req.sessionId === 'string' ? req.sessionId.trim() : '';
+        if (!sid) return { ok: false, code: 'invalid-input', message: 'session.close requires sessionId' };
+        return await withSessionOpLock(sid, async () => {
+          const replay = closedReplies.get(sid);
+          if (replay) return replay;
+          const rec = sessionCache.get(sid);
+          const activity = activities.get(rec?.session);
+          const quiet = activity?.quietBoundary();
+          if (req.idleOnly === true && (!quiet?.ahpIdle || quiet.queuedTurns !== 0)) {
+            return { ok: false, code: 'session-not-idle', ...quiet };
           }
-          let terminalBoundary = null;
-          try { terminalBoundary = captureHostTerminalBoundary(absBaseDir, sid, sessionLogging); }
-          catch (err) { log({ event: 'host-session-terminal-boundary-unavailable', hostId, sessionId: sid, code: err.code || 'capture-failed' }); }
-          const reply = { ok: true, sessionId: sid, closed: true, ...quiet, terminalBoundary };
-          closedReplies.set(sid, reply);
-          if (closedReplies.size > 256) closedReplies.delete(closedReplies.keys().next().value);
-          log({ event: 'host-session-closed', hostId, sessionId: sid });
-          return reply;
-        } finally {
-          closingSessions.delete(sid);
-        }
+          closingSessions.add(sid);
+          try {
+            if (rec) {
+              try {
+                if (req.idleOnly === true && typeof rec.session.disconnect === 'function') await rec.session.disconnect();
+                else if (typeof rec.session.destroy === 'function') await rec.session.destroy();
+                else await rec.session.disconnect();
+              } catch (err) {
+                return { ok: false, code: 'close-failed', message: `Failed to close session "${sid}": ${err?.message || String(err)}` };
+              }
+              sessionCache.delete(sid);
+              activity?.dispose();
+            }
+            let terminalBoundary = null;
+            try { terminalBoundary = captureHostTerminalBoundary(absBaseDir, sid, sessionLogging); }
+            catch (err) { log({ event: 'host-session-terminal-boundary-unavailable', hostId, sessionId: sid, code: err.code || 'capture-failed' }); }
+            const reply = { ok: true, sessionId: sid, closed: true, ...quiet, terminalBoundary };
+            closedReplies.set(sid, reply);
+            if (closedReplies.size > 256) closedReplies.delete(closedReplies.keys().next().value);
+            log({ event: 'host-session-closed', hostId, sessionId: sid });
+            return reply;
+          } finally {
+            closingSessions.delete(sid);
+          }
+        });
       }
       if (req.op === 'session.send' || req.op === 'session.transcript') {
         const sid = typeof req.sessionId === 'string' ? req.sessionId.trim() : '';
@@ -1197,9 +1656,9 @@ export async function startProductionAhpHost({
         return { ok: false, code: 'forbidden', message: 'Host control provider requires Hub gateway-control/1 mediation' };
       }
       let buf = '';
+      const decoder = new StringDecoder('utf8');
       let chain = Promise.resolve();
-      gwStream.onData(chunk => {
-        buf += (Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)).toString('utf8');
+      const drainLines = () => {
         let nl;
         while ((nl = buf.indexOf('\n')) !== -1) {
           const line = buf.slice(0, nl).trim();
@@ -1216,7 +1675,17 @@ export async function startProductionAhpHost({
             gwStream.write(Buffer.from(`${JSON.stringify(reply)}\n`, 'utf8'));
           }).catch(() => {});
         }
+      };
+      gwStream.onData(chunk => {
+        buf += decoder.write(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        drainLines();
       });
+      if (typeof gwStream.onClose === 'function') {
+        gwStream.onClose(() => {
+          buf += decoder.end();
+          drainLines();
+        });
+      }
       return { ok: true };
     },
   });

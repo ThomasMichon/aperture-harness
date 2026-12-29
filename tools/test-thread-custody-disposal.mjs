@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { once } from 'node:events';
@@ -333,6 +333,32 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
     assert.equal(pool.stats().usedBytes, 0);
   });
 
+  test('[os-boundary] cache index rewrites preserve compatible metadata and refuse newer schemas before eviction', () => {
+    const cacheRoot = join(makeTmp('p84-cache-schema-'), 'cache');
+    const indexPath = join(cacheRoot, 'cache-index.json');
+    const pool = createExternalCachePool({ cacheRoot, maxBytes: 1024 });
+    const inputManifestHash = 'first';
+    const first = pool.put({ inputManifestHash, payload: Buffer.alloc(900, 1) });
+    const { schemaVersion, ...legacy } = JSON.parse(readFileSync(indexPath, 'utf8'));
+    assert.equal(schemaVersion, 1);
+    legacy.futureRoot = { option: true };
+    legacy.entries[first.key].futureEntry = { tags: ['retain'] };
+    writeFileSync(indexPath, JSON.stringify(legacy));
+    assert.equal(pool.get({ inputManifestHash }).data[0], 1);
+    pool.put({ inputManifestHash, payload: Buffer.alloc(900, 2) });
+    const migrated = readVersionedState(indexPath);
+    assert.deepEqual(migrated.futureRoot, legacy.futureRoot);
+    assert.deepEqual(migrated.entries[first.key].futureEntry, legacy.entries[first.key].futureEntry);
+    assert.equal(JSON.parse(readFileSync(indexPath, 'utf8')).schemaVersion, 1);
+
+    const future = JSON.stringify({ ...migrated, schemaVersion: 2 });
+    writeFileSync(indexPath, future);
+    assert.throws(() => pool.get({ inputManifestHash }), /Unsupported schemaVersion 2/u);
+    assert.throws(() => pool.put({ inputManifestHash: 'second', payload: Buffer.alloc(900) }), /Unsupported schemaVersion 2/u);
+    assert.equal(readFileSync(indexPath, 'utf8'), future);
+    assert.equal(readFileSync(first.path)[0], 2);
+  });
+
   test('[os-boundary] a second process cannot admit an artifact while the cache pool is exclusively locked', { timeout: 4_000 }, async () => {
     const cacheRoot = join(makeTmp('p84-cache-lock-'), 'cache');
     const pool = createExternalCachePool({ cacheRoot, maxBytes: 1024 });
@@ -586,7 +612,7 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
       assert.ok(afterTransfer.reattachErrors.some(e => e.venueId === 'venue-preserved' && e.code === 'claim-unavailable'));
       await callOp(dispatcher, 'sessions.stop', { sessionId: 'sess-1' }, admin);
       store.upsertSession({ sessionId: 'worker-next', machineId: 'box-1' });
-      store.upsertThread({ threadId: 'thread-1', activeSessionId: 'worker-next' });
+      store.upsertThread({ threadId: 'thread-1', activeSessionId: 'worker-next', expectedRevision: store.getThread('thread-1').revision });
       const stale = await callOp(dispatcher, 'sessions.resume', { sessionId: 'sess-1' }, admin);
       assert.equal(stale.attachments.length, 0);
       assert.ok(stale.reattachErrors.some(e => e.venueId === 'venue-thread-only' && e.code === 'claim-unavailable'));
@@ -604,10 +630,13 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
       openHubStream: mockProvider(req => {
         if (req.op === 'venue.attach') return { ok: true };
         assert.equal(req.op, 'venue.provision');
-        if (reassignDuringAllocation) store.upsertThread({ threadId: 'thread', activeSessionId: 'worker-next' });
+        if (reassignDuringAllocation) setWorker('worker-next');
         return { ok: true, kind: 'worktree', venueId: `venue-${req.prefix}`, prefix: req.prefix,
           workspace: join(process.cwd(), `worktree-${req.prefix}`) };
       }) });
+    const setWorker = (activeSessionId, extra = {}) => store.upsertThread({
+      threadId: 'thread', activeSessionId, expectedRevision: store.getThread('thread').revision, ...extra,
+    });
     try {
       store.upsertVenueSource({ sourceId: 'source', machineId: 'machine', kind: 'worktree-root' });
       for (const sessionId of ['worker-old', 'worker-next']) store.upsertSession({
@@ -618,17 +647,17 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
       const reassigned = await provision('already_reassigned');
       assert.equal(reassigned.claim.ownerKind, 'session');
       assert.equal(reassigned.claim.threadId, null);
-      store.upsertThread({ threadId: 'thread', activeSessionId: 'worker-old' });
+      setWorker('worker-old');
       reassignDuringAllocation = true;
       const reassignedWhileAllocating = await provision('during_allocation');
       assert.equal(reassignedWhileAllocating.claim.ownerKind, 'session');
       assert.equal(reassignedWhileAllocating.claim.threadId, null);
       reassignDuringAllocation = false;
-      store.upsertThread({ threadId: 'thread', activeSessionId: null });
+      setWorker(null);
       assert.equal((await provision('unleased')).claim.ownerKind, 'session');
       store.archiveThread('thread');
       assert.equal((await provision('archived')).claim.ownerKind, 'session');
-      store.upsertThread({ threadId: 'thread', status: 'paused', activeSessionId: 'worker-old' });
+      setWorker('worker-old', { status: 'paused' });
       assert.equal((await provision('paused')).claim.ownerKind, 'session');
       assert.equal(store.listClaims({ threadId: 'thread' }).length, 0);
     } finally {
@@ -684,6 +713,34 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
     const session = { sessionId: 'worker', status: 'active', metadata: { ahpIdle: true, queuedTurns: 0 } };
     assert.equal(evaluateIdleSessionRetirement({ session, quietBoundary: { ahpIdle: false } }).eligible, false);
     assert.equal(evaluateIdleSessionRetirement({ session }).eligible, true);
+  });
+
+  test('reassignment and lease removal require a current Thread revision', async () => {
+    const store = createGatewayStateStore();
+    const actor = { principal: 'operator' };
+    const plane = createControlPlane({ stateStore: store });
+    try {
+      for (const sessionId of ['worker-a', 'worker-b']) store.upsertSession({ sessionId, machineId: 'machine', owner: actor.principal });
+      const threadId = 'thread';
+      const original = store.upsertThread({ threadId, owner: actor.principal });
+      const update = params => plane.dispatch({ op: 'threads.upsert', params: { threadId, ...params } }, actor);
+      const firstAssignment = { activeSessionId: 'worker-a', expectedRevision: original.revision };
+      const first = await update(firstAssignment);
+      assert.equal(first.ok, true);
+      assert.equal((await update({ activeSessionId: 'worker-b', expectedExecutionRevision: first.result.executionRevision })).code, 'invalid-input');
+      const second = await update({ activeSessionId: 'worker-b', expectedRevision: first.result.revision });
+      assert.equal(second.ok, true);
+      assert.equal((await update(firstAssignment)).code, 'conflict');
+      assert.equal((await update({ activeSessionId: null })).code, 'invalid-input');
+      const archive = expectedRevision => plane.dispatch({ op: 'threads.archive', params: { threadId, expectedRevision } }, actor);
+      assert.equal((await archive(undefined)).code, 'invalid-input');
+      assert.equal((await archive(first.result.revision)).code, 'conflict');
+      assert.equal(store.getThread(threadId).activeSessionId, 'worker-b');
+      const cleared = await update({ activeSessionId: null, expectedRevision: second.result.revision });
+      assert.equal(cleared.result.activeSessionId, null);
+    } finally {
+      store.close();
+    }
   });
 
   test('both handback operations require the current worker lease and Thread revision', async () => {

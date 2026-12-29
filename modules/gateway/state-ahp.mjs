@@ -1076,6 +1076,9 @@ export function createAhpControlOps({
         throw new StateStoreError('conflict', `${label} session "${activeSessionId}" cannot hold a Thread execution lease`);
       }
     }
+    if (existing && activeSessionId !== undefined && activeSessionId !== (existing.activeSessionId ?? null) && !hasRecordRevision) {
+      throw new StateStoreError('invalid-input', 'Changing an existing Thread execution lease requires expectedRevision');
+    }
 
     const nowIso = currentIso();
     const nextExecRev = (existing?.executionRevision ?? 1) + (incrementExecutionRevision ? 1 : 0);
@@ -1144,12 +1147,16 @@ export function createAhpControlOps({
   }
 
   // Archiving a Thread or superseding executionRevision NEVER erases open Thread-level custody!
-  function archiveThread(threadId, { reason = null } = {}) {
+  function archiveThread(threadId, { reason = null, expectedRevision } = {}) {
     assertWritable();
     assertValidId(threadId, 'threadId');
     const threads = ensureCollection('threads');
     const existing = threads[threadId];
     if (!existing) throw new StateStoreError('not-found', `Thread not found: ${threadId}`);
+    if (existing.activeSessionId != null && (!Number.isSafeInteger(expectedRevision) || expectedRevision < 1)) {
+      throw new StateStoreError('invalid-input', 'Archiving a leased Thread requires expectedRevision');
+    }
+    checkExpectedRevision(existing, expectedRevision, `threads/${threadId}`);
     const nowIso = currentIso();
     const openClaims = listClaims({ threadId }).filter(c => c.status === 'active' || c.status === 'requires-settlement');
     threads[threadId] = deepMergePreservingUnknown(existing, {

@@ -6,6 +6,7 @@ import {
   realpathSync, renameSync, rmSync, rmdirSync, statSync, writeFileSync,
 } from 'node:fs';
 import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
+import { readVersionedState, writeVersionedStateAtomic } from '../state-contract.mjs';
 
 // Phase 8.4: Strict True-Clean Worktree Disposal & Out-of-Worktree Reproducible Cache Manager.
 // Enforces the "losing nothing unique" contract from `visions/ownership-and-topology.md`:
@@ -23,6 +24,7 @@ const SAFE_CACHE_SCOPE_RE = /^[a-z0-9][a-z0-9._-]{0,127}$/u;
 const DEVICE_NAME_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/u;
 const SAFE_REF_RE = /^[A-Za-z0-9@][A-Za-z0-9._/@{}-]{0,200}$/u;
 const PERSISTENT_REF_RE = /^refs\/(?!bisect\/|rewritten\/|worktree\/).+\/.+$/u;
+const CACHE_INDEX_SCHEMA_VERSION = 1;
 const require = createRequire(import.meta.url);
 
 const IN_PROGRESS_GIT_MARKERS = Object.freeze([
@@ -498,6 +500,7 @@ export function createExternalCachePool({
   }
   const absRoot = resolve(cacheRoot);
   const indexPath = join(absRoot, 'cache-index.json');
+  const indexContract = { supportedVersion: CACHE_INDEX_SCHEMA_VERSION, label: 'worktree cache index' };
 
   function withCacheLock(operation) {
     mkdirSync(absRoot, { recursive: true, mode: 0o700 });
@@ -530,18 +533,20 @@ export function createExternalCachePool({
   }
 
   function loadIndex() {
-    let savedEntries = {};
+    let doc = { schemaVersion: CACHE_INDEX_SCHEMA_VERSION };
     const indexStat = lstatSync(indexPath, { throwIfNoEntry: false });
-    if (indexStat?.isFile()) {
-      try { savedEntries = JSON.parse(readFileSync(indexPath, 'utf8'))?.entries || {}; }
+    if (indexStat) {
+      if (!indexStat.isFile()) throw new Error('Worktree cache index must be a regular file');
+      try { doc = readVersionedState(indexPath, indexContract); }
       catch (err) {
         if (!(err instanceof SyntaxError)) throw err;
-        // Only access times are lost; rebuild quota accounting from the artifacts below.
+        // A truncated legacy index cannot supply metadata; rebuild quota accounting from disk.
       }
     }
+    const savedEntries = doc.entries && typeof doc.entries === 'object' && !Array.isArray(doc.entries) ? doc.entries : {};
     const entries = {};
     let pendingBytes = 0;
-    const temporaryFile = /^(?:artifact\.bin|cache-index\.json)\.[a-f0-9-]{36}\.tmp$/u;
+    const temporaryFile = /^(?:(?:artifact\.bin|cache-index\.json)\.[a-f0-9-]{36}\.tmp|cache-index\.json\.tmp\.\d+\.[a-z0-9]+\.[a-f0-9]{8})$/u;
     function scan(dir, parts) {
       if (!existsSync(dir)) return;
       for (const item of readdirSync(dir, { withFileTypes: true })) {
@@ -568,11 +573,15 @@ export function createExternalCachePool({
       }
     }
     scan(absRoot, []);
-    return { entries, pendingBytes };
+    return { doc, savedEntries, entries, pendingBytes };
   }
 
-  function saveIndex({ entries }) {
-    atomicCacheWrite(indexPath, `${JSON.stringify({ entries }, null, 2)}\n`);
+  function saveIndex({ doc, savedEntries, entries }) {
+    const indexedEntries = Object.fromEntries(Object.entries(entries).map(([key, entry]) => {
+      const saved = savedEntries[key];
+      return [key, saved && typeof saved === 'object' && !Array.isArray(saved) ? { ...saved, ...entry } : entry];
+    }));
+    writeVersionedStateAtomic(indexPath, { ...doc, entries: indexedEntries }, indexContract);
   }
 
   function pruneEmptyCacheParents(file) {
