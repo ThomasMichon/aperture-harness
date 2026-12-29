@@ -5,7 +5,10 @@ import { basename, dirname, join } from 'node:path';
 import { after, describe, test } from 'node:test';
 import { createWorktreeAllocator } from '../modules/ahp/worktree-allocator.mjs';
 import { captureHostTerminalBoundary, trackHostSessionActivity } from '../modules/ahp/host-runtime.mjs';
+import { createStaticTokenVerifier } from '../modules/gateway/auth.mjs';
+import { createGatewayConnector } from '../modules/gateway/connector.mjs';
 import { createControlPlane } from '../modules/gateway/control-api.mjs';
+import { createGatewayHub } from '../modules/gateway/server.mjs';
 import { createGatewayStateStore } from '../modules/gateway/state-store.mjs';
 import {
   evaluateHostStateReclamation,
@@ -66,8 +69,10 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
 
     let porcelainOut = '';
     let stashOut = '';
-    let revListCounts = new Map([['origin/main..HEAD', '0']]);
-    let verifiedRefs = new Set(['HEAD', 'origin/main^{commit}']);
+    let revListCounts = new Map([['refs/remotes/origin/main^{commit}..HEAD', '0']]);
+    const recoveredRef = 'refs/recovery/feat-a';
+    let verifiedRefs = new Map([['HEAD', 'abc123def456'], ['origin/main', 'refs/remotes/origin/main']]);
+    let checkoutBranch = 'feat/a';
 
     const mockGit = async (args) => {
       const cmdIdx = args[0] === '-C' ? 2 : 0;
@@ -76,9 +81,12 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
       if (cmd === 'rev-parse') {
         const ref = args[args.length - 1];
         if (!verifiedRefs.has(ref)) throw new Error(`unknown ref ${ref}`);
-        return { stdout: 'abc123def456\n', stderr: '' };
+        return { stdout: `${verifiedRefs.get(ref)}\n`, stderr: '' };
       }
-      if (cmd === 'symbolic-ref') return { stdout: 'feat/a\n', stderr: '' };
+      if (cmd === 'symbolic-ref') {
+        if (!checkoutBranch) throw new Error('detached HEAD');
+        return { stdout: `${checkoutBranch}\n`, stderr: '' };
+      }
       if (cmd === 'stash') return { stdout: stashOut, stderr: '' };
       if (cmd === 'rev-list') {
         const range = args[args.length - 1];
@@ -128,17 +136,25 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
     const st = await verifyWorktreeTrueClean({ workspaceDir: wtDir, intendedUpstreamRef: 'origin/main', gitRunner: mockGit });
     assert.equal(st.clean, false);
     assert.ok(st.reasons.includes('stash-present'));
+    stashOut = 'deadbeef\tabc123def456\tWIP on feat/unrelated: wip\n';
+    assert.equal((await verifyWorktreeTrueClean({ workspaceDir: wtDir, intendedUpstreamRef: 'origin/main', gitRunner: mockGit })).clean, true);
     stashOut = '';
 
     // 7. Unfetched upstream ref blocks
-    verifiedRefs = new Set(['HEAD']);
+    verifiedRefs = new Map([['HEAD', 'abc123def456'], ['abc123def456', '']]);
     const unf = await verifyWorktreeTrueClean({ workspaceDir: wtDir, intendedUpstreamRef: 'origin/main', gitRunner: mockGit });
     assert.equal(unf.clean, false);
     assert.ok(unf.reasons.includes('upstream-ref-unfetched-or-missing'));
+    checkoutBranch = null;
+    for (const pseudoRef of ['HEAD', 'abc123def456']) {
+      assert.equal((await verifyWorktreeTrueClean({ workspaceDir: wtDir, recoveryRefs: [pseudoRef], gitRunner: mockGit })).clean, false);
+    }
+    checkoutBranch = 'feat/a';
 
     // 8. Squash-merge edge case: local commits ahead of origin/main block until covered by recoveryRef!
-    verifiedRefs = new Set(['HEAD', 'origin/main^{commit}', 'origin/refs/recovery/feat-a^{commit}']);
-    revListCounts = new Map([['origin/main..HEAD', '2'], ['origin/refs/recovery/feat-a..HEAD', '0']]);
+    verifiedRefs.set('origin/main', 'refs/remotes/origin/main');
+    verifiedRefs.set(recoveredRef, recoveredRef);
+    revListCounts = new Map([['refs/remotes/origin/main^{commit}..HEAD', '2'], [`${recoveredRef}^{commit}..HEAD`, '0']]);
     const sqBlocked = await verifyWorktreeTrueClean({ workspaceDir: wtDir, intendedUpstreamRef: 'origin/main', gitRunner: mockGit });
     assert.equal(sqBlocked.clean, false);
     assert.equal(sqBlocked.dirtyState, 'ahead');
@@ -147,7 +163,7 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
     const sqRecovered = await verifyWorktreeTrueClean({
       workspaceDir: wtDir,
       intendedUpstreamRef: 'origin/main',
-      recoveryRefs: ['origin/refs/recovery/feat-a'],
+      recoveryRefs: [recoveredRef],
       gitRunner: mockGit,
     });
     assert.equal(sqRecovered.clean, true);
@@ -198,14 +214,18 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
           assert.ok(runtimeEvents.includes(`stop:venue-${basename(cwd)}`));
           if (existsSync(join(cwd, 'unique.txt'))) stdout = '?? unique.txt\0';
         } else if (op === 'rev-parse') {
-          stdout = sub === '--symbolic-full-name' && branch === 'upstream/dev' ? 'refs/remotes/upstream/dev\n' : 'abc123\n';
+          stdout = sub === '--symbolic-full-name'
+            ? `${branch.startsWith('refs/') ? branch : branch === 'upstream/dev' ? 'refs/remotes/upstream/dev' : 'refs/heads/main'}\n`
+            : 'abc123\n';
         } else if (op === 'symbolic-ref') {
           stdout = `${branches.get(cwd)}\n`;
         } else if (op === 'rev-list') {
           checkedRefs.push(refOrTarget);
           stdout = '0\n';
+        } else if (op === 'stash') {
+          stdout = 'deadbeef\tabc123\tWIP on feat/elsewhere: wip\n';
         } else {
-          assert.equal(op, 'stash');
+          assert.equal(op, 'merge-base');
         }
         return { status: 0, stdout };
       },
@@ -216,7 +236,7 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
       }),
     });
     try {
-      const clean = await allocator.provision({ sourceId: 'source-a', baseRef: 'upstream/dev' });
+      const clean = await allocator.provision({ sourceId: 'source-a', baseRef: 'feat/old-worktree', intendedUpstreamRef: 'upstream/dev' });
       const dirty = await allocator.provision({ sourceId: 'source-a' });
       writeFileSync(join(dirty.workspace, 'unique.txt'), 'preserve me');
       const detach = venueId => allocator.handleVenueRpc({ op: 'venue.detach', venueId, sessionId: 'sess-1', leaseId: 'lease-1', disposeIfClean: true });
@@ -230,7 +250,7 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
         intendedUpstreamRef: clean.metadata.intendedUpstreamRef,
       });
       assert.equal(removed.disposal.disposed, true);
-      assert.deepEqual(checkedRefs, ['main..HEAD', 'refs/remotes/upstream/dev..HEAD']);
+      assert.deepEqual(checkedRefs, ['refs/heads/main^{commit}..HEAD', 'refs/remotes/upstream/dev^{commit}..HEAD']);
       assert.equal(existsSync(clean.workspace), false);
       assert.deepEqual(await detach(clean.venueId), removed);
       assert.deepEqual(runtimeEvents, [
@@ -273,12 +293,27 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
     // Incompatible trust scope cannot read team-a's cached artifact
     assert.equal(pool.get({ trustScope: 'team-b', platform: 'linux', toolchain: 'node22', inputManifestHash: 'lock-1' }), null);
     assert.ok(pool.get({ trustScope: 'team-a', platform: 'linux', toolchain: 'node22', inputManifestHash: 'lock-1' }));
+    for (const invalid of [{ trustScope: 'Team-A' }, { platform: ' linux' }, { toolchain: 'Node22' }]) {
+      assert.throws(() => pool.get({ trustScope: 'team-a', platform: 'linux', toolchain: 'node22', inputManifestHash: 'lock-1', ...invalid }), /Invalid cache/u);
+    }
 
     // Put 2 more entries to exceed 2048 bytes -> oldest LRU entry is evicted cleanly!
     pool.put({ trustScope: 'team-a', platform: 'linux', toolchain: 'node22', inputManifestHash: 'lock-2', payload: Buffer.alloc(900, 0x42), worktreeDir: wtDir });
     const third = pool.put({ trustScope: 'team-a', platform: 'linux', toolchain: 'node22', inputManifestHash: 'lock-3', payload: Buffer.alloc(900, 0x43), worktreeDir: wtDir });
     assert.ok(third.evicted.length >= 1);
     assert.ok(pool.stats().usedBytes <= 2048);
+  });
+
+  test('[os-boundary] cache frees quota before an atomic artifact write even if that write fails', () => {
+    const cacheRoot = join(makeTmp('p84-cache-quota-'), 'cache');
+    const pool = createExternalCachePool({ cacheRoot, maxBytes: 1024 });
+    const put = { trustScope: 'team-a', platform: 'linux', toolchain: 'node22', payload: Buffer.alloc(900) };
+    const initial = pool.put({ ...put, inputManifestHash: '1111111111111111' });
+    const blockedPath = join(dirname(dirname(initial.path)), '2222222222222222', 'artifact.bin');
+    mkdirSync(blockedPath, { recursive: true });
+    assert.throws(() => pool.put({ ...put, inputManifestHash: '2222222222222222' }));
+    assert.equal(existsSync(initial.path), false);
+    assert.equal(pool.stats().usedBytes, 0);
   });
 
   test('[os-boundary] cache rejects canonical worktree aliases and recovers quota from an interrupted index write', () => {
@@ -440,7 +475,8 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
           provisionRequests.push(req);
           const name = req.idempotencyKey?.includes('resume-') ? 'replacement' : req.prefix === 'clean' ? 'clean' : 'preserved';
           return { ok: true, venueId: `venue-${name}`, prefix: req.prefix || 'sample',
-            kind: 'worktree', workspace: join(process.cwd(), `mock-${name}`), branch: 'feat/resume' };
+            kind: 'worktree', workspace: join(process.cwd(), `mock-${name}`), branch: 'feat/resume',
+            metadata: { intendedUpstreamRef: 'refs/remotes/upstream/main' } };
         }
         if (req.op === 'venue.detach') {
           detached.push(req.disposeIfClean);
@@ -466,12 +502,13 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
         .some(c => c.claimId === threadOnly.claimId));
       store.upsertClaim({ ...claim, dirtyState: 'dirty', status: 'requires-settlement' });
       const clean = await callOp(dispatcher, 'venues.provision', { sourceId: 'source-1', sessionId: 'sess-1', prefix: 'clean' }, admin);
-      await callOp(dispatcher, 'sessions.stop', {
+      const stopped = await callOp(dispatcher, 'sessions.stop', {
         sessionId: 'sess-1', disposeIfClean: true, suspensionExpiresAt: '2000-01-01T00:00:00Z',
         venueDescriptors: [
           { claimId: claim.claimId, prefix: 'sample' },
         ],
       }, admin);
+      assert.equal(stopped.suspendedVenueDescriptors.find(d => d.claimId === claim.claimId)?.venueId, 'venue-preserved');
       assert.deepEqual(detached, [true, true]);
       assert.equal(store.getVenue(clean.venue.venueId).metadata.disposedClean, true);
       assert.equal(store.getClaim(clean.claim.claimId).status, 'released');
@@ -488,11 +525,17 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
       assert.deepEqual(resumed.attachments.map(a => a.venueId), ['venue-preserved', 'venue-replacement']);
       assert.equal(resumed.session.metadata.suspensionExpiresAt, null);
       assert.equal(provisionRequests.at(-1).baseRef, 'feat/resume');
+      assert.equal(provisionRequests.at(-1).intendedUpstreamRef, 'refs/remotes/upstream/main');
       assert.deepEqual(resumed.reprovisionRequired.map(d => [d.repoKey, d.ref]), [['github.com/org/clean', 'feat/resume']]);
       assert.equal(store.getClaim(claim.claimId).status, 'requires-settlement');
       const stoppedAgain = await callOp(dispatcher, 'sessions.stop', { sessionId: 'sess-1' }, admin);
       assert.equal(stoppedAgain.session.metadata.suspensionExpiresAt, null);
       assert.ok(stoppedAgain.suspendedVenueDescriptors.some(d => d.repoKey === 'github.com/org/clean' && d.ref === 'feat/resume'));
+      store.upsertThread({ threadId: 'thread-replacement', owner: 'admin-1' });
+      await callOp(dispatcher, 'claims.transfer', { claimId: claim.claimId, toThreadId: 'thread-replacement' }, admin);
+      const afterTransfer = await callOp(dispatcher, 'sessions.resume', { sessionId: 'sess-1' }, admin);
+      assert.ok(!afterTransfer.attachments.some(a => a.venueId === 'venue-preserved'));
+      assert.ok(afterTransfer.reattachErrors.some(e => e.venueId === 'venue-preserved' && e.code === 'claim-unavailable'));
     } finally {
       store.close();
     }
@@ -667,6 +710,105 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
       assert.equal(store.getSession('paused').status, 'suspended');
       assert.equal(store.getSession('attached').status, 'idle');
       assert.equal(store.getSession('dropped').status, 'idle');
+    } finally {
+      store.close();
+    }
+  });
+
+  test('[os-boundary] Hub shutdown waits for an in-flight automatic Host close', { timeout: 4_000 }, async () => {
+    const store = createGatewayStateStore();
+    const hub = createGatewayHub({
+      verifyAuth: createStaticTokenVerifier({ token: { principal: 'operator', roles: ['admin'] } }),
+      stateStore: store, closeStateStore: true, heartbeatTimeoutMs: 15_000,
+    });
+    const { promise: closeEntered, resolve: hostEntered } = Promise.withResolvers();
+    let replyToHostClose;
+    let connector;
+    let shutdown;
+    try {
+      const { port } = await hub.listen();
+      connector = createGatewayConnector({
+        machineId: 'machine', endpoints: [`ws://127.0.0.1:${port}/gw`], auth: { scheme: 'bearer', token: 'token' },
+      });
+      await connector.start();
+      await connector.registerProvider({
+        service: 'host-control', role: 'provider', generation: 1,
+        async onStream(stream) {
+          stream.onData(chunk => {
+            const { op } = JSON.parse(chunk.toString());
+            const reply = () => stream.write(Buffer.from('{"ok":true,"closed":true,"ahpIdle":true,"queuedTurns":0}\n'));
+            if (op === 'session.close') {
+              replyToHostClose = reply;
+              hostEntered();
+            } else reply();
+          });
+          return { ok: true };
+        },
+      });
+      store.upsertHost({ hostId: 'host', machineId: 'machine', service: 'host-control' });
+      store.upsertSession({ sessionId: 'worker', status: 'idle', provider: 'ahp', machineId: 'machine', metadata: { hostId: 'host' } });
+      const sweeping = hub.sweepIdleSessions();
+      await closeEntered;
+      shutdown = hub.close();
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(store.closed, false);
+      assert.equal(store.getSession('worker').status, 'draining');
+      replyToHostClose();
+      await sweeping;
+      await shutdown;
+      assert.equal(store.closed, true);
+    } finally {
+      if (!store.closed) {
+        try { replyToHostClose?.(); } catch {}
+        await (shutdown || hub.close());
+      }
+      await connector?.close();
+    }
+  });
+
+  test('unverified standalone claims block retirement, and claim owner kinds cannot contradict custody', async () => {
+    const store = createGatewayStateStore();
+    const operator = { principal: 'operator' };
+    const plane = createControlPlane({ stateStore: store, openHubStream: mockProvider(() => {
+      assert.fail('Unverified custody must block retirement before any Host call');
+    }) });
+    try {
+      store.upsertHost({ hostId: 'host', machineId: 'machine' });
+      store.upsertThread({ threadId: 'thread' });
+      store.upsertSession({ sessionId: 'worker', status: 'idle', machineId: 'machine', provider: 'ahp', metadata: { hostId: 'host' } });
+      const conflicting = { sessionId: 'worker', threadId: 'thread', ownerKind: 'session', resourceId: 'conflicting' };
+      assert.equal((await plane.dispatch({ op: 'claims.upsert', params: conflicting }, operator)).code, 'invalid-input');
+      const claim = await callOp(plane, 'claims.upsert', { sessionId: 'worker', resourceId: 'unverified' }, operator);
+      const retirement = await callOp(plane, 'sessions.retireIdle', {
+        sessionId: 'worker', quietBoundary: { ahpIdle: true, queuedTurns: 0 },
+      }, operator);
+      assert.equal(retirement.retired, false);
+      assert.deepEqual(retirement.blockingClaims.map(c => c.claimId), [claim.claimId]);
+      assert.equal(store.getSession('worker').status, 'idle');
+    } finally {
+      store.close();
+    }
+  });
+
+  test('a confirmed detach supersedes an earlier expiry only on the same Venue', () => {
+    let now = Date.now();
+    const store = createGatewayStateStore({ nowMs: () => now });
+    try {
+      const session = store.upsertSession({ sessionId: 'worker', status: 'idle', machineId: 'machine', provider: 'ahp' });
+      for (const venueId of ['venue-one', 'venue-two']) store.upsertVenue({ venueId, machineId: 'machine', prefix: venueId.replace('-', '_') });
+      const attach = venueId => store.attachVenue({ sessionId: 'worker', venueId, ttlSec: 1, runtimeConfirmed: true });
+      const eligibility = () => evaluateIdleSessionRetirement({
+        session, attachments: store.listAttachments({ sessionId: session.sessionId }), quietBoundary: { ahpIdle: true, queuedTurns: 0 },
+      });
+      attach('venue-one');
+      now += 2_000;
+      const detachedOther = attach('venue-two');
+      store.detachVenue({ attachmentId: detachedOther.attachmentId, reason: 'operator-detach', cleanupConfirmed: true });
+      assert.equal(eligibility().eligible, false);
+      const replacement = attach('venue-one');
+      store.detachVenue({ attachmentId: replacement.attachmentId, reason: 'operator-detach', cleanupConfirmed: true });
+      assert.ok(store.listAttachments({ sessionId: session.sessionId }).some(a => a.detachReason === 'lease-expired'));
+      assert.equal(eligibility().eligible, true);
     } finally {
       store.close();
     }

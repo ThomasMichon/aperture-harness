@@ -84,11 +84,25 @@ export function evaluateIdleSessionRetirement({
       blockingAttachmentIds: nonDetached.map(a => a.attachmentId),
     };
   }
-  const nonDeliberate = sessionAtts.filter(a => {
+  const confirmedDetach = a => {
     if (a.status !== 'detached') return false;
     const reason = typeof a.detachReason === 'string' ? a.detachReason.trim().toLowerCase() : '';
-    return !reason || AUTOMATIC_DETACH_REASONS.has(reason)
-      || (a.detachCleanupConfirmed !== true && !(a.detachCleanupConfirmed == null && LEGACY_DELIBERATE_DETACH_REASONS.has(reason)));
+    return Boolean(reason) && !AUTOMATIC_DETACH_REASONS.has(reason)
+      && (a.detachCleanupConfirmed === true || (a.detachCleanupConfirmed == null && LEGACY_DELIBERATE_DETACH_REASONS.has(reason)));
+  };
+  const isNewer = (a, b) => Number.isSafeInteger(a.lifecycleSequence) || Number.isSafeInteger(b.lifecycleSequence)
+    ? (a.lifecycleSequence ?? 0) > (b.lifecycleSequence ?? 0)
+    : typeof a.createdAt === 'string' && typeof b.createdAt === 'string' && a.createdAt > b.createdAt;
+  const latestConfirmedDetach = new Map();
+  for (const a of sessionAtts) {
+    if (!a.venueId || !confirmedDetach(a)) continue;
+    const previous = latestConfirmedDetach.get(a.venueId);
+    if (!previous || isNewer(a, previous)) latestConfirmedDetach.set(a.venueId, a);
+  }
+  const nonDeliberate = sessionAtts.filter(a => {
+    if (a.status !== 'detached' || confirmedDetach(a)) return false;
+    const confirmed = latestConfirmedDetach.get(a.venueId);
+    return !confirmed || !isNewer(confirmed, a);
   });
   if (nonDeliberate.length > 0) {
     return {
@@ -224,6 +238,7 @@ export function normalizeSuspendedVenueDescriptors(descriptors = []) {
       kind: disposedClean ? 'reprovision-clean' : 'reattach-preserved',
       repoKey,
       ref,
+      intendedUpstreamRef: typeof d.intendedUpstreamRef === 'string' ? d.intendedUpstreamRef : null,
       sourceId: typeof d.sourceId === 'string' ? d.sourceId : null,
       machineId: typeof d.machineId === 'string' ? d.machineId : null,
       prefix: typeof d.prefix === 'string' ? d.prefix : null,

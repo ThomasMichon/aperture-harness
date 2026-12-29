@@ -720,12 +720,19 @@ export function createAhpControlOps({
     const resolvedHostId = hostId || session.metadata?.hostId || session.machineId;
     const leaseId = (liveLease && venue.lease?.leaseId) || `vlease-${randomUUID().slice(0, 12)}`;
     const leaseExpiresAt = new Date(now + ttl * 1000).toISOString();
+    let lifecycleSequence = 1;
+    for (const prior of Object.values(attachments)) {
+      if (prior.sessionId === sessionId && prior.venueId === venueId) {
+        lifecycleSequence = Math.max(lifecycleSequence, (prior.lifecycleSequence || 0) + 1);
+      }
+    }
 
     const record = {
       attachmentId,
       sessionId,
       hostId: String(resolvedHostId),
       venueId,
+      lifecycleSequence,
       prefix: effectivePrefix,
       leaseId,
       leaseExpiresAt,
@@ -1195,6 +1202,9 @@ export function createAhpControlOps({
       : (effectiveThreadId ? 'thread' : (existing?.ownerKind || 'session'));
     if (effectiveOwnerKind === 'thread' && !effectiveThreadId) {
       throw new StateStoreError('invalid-input', 'ownerKind="thread" requires a non-empty threadId');
+    }
+    if (effectiveOwnerKind === 'session' && effectiveThreadId) {
+      throw new StateStoreError('invalid-input', 'ownerKind="session" cannot include a threadId');
     }
     if (effectiveSessionId && !effectiveThreadId) {
       const target = ensureCollection('sessions')[effectiveSessionId];

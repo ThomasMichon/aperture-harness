@@ -387,6 +387,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
         machineId: { type: 'string', description: 'Optional machineId filter when resolving by repo.' },
         branch: { type: 'string', description: 'Optional Git branch name to create for the worktree.' },
         baseRef: { type: 'string', description: 'Optional base Git ref (for example HEAD or origin/dev).' },
+        intendedUpstreamRef: { type: ['string', 'null'], description: 'Persistent Git ref for safe disposal when it differs from baseRef.' },
         prefix: { type: 'string', description: 'Optional collision-free tool prefix (2..32 lowercase alphanumeric/underscore).' },
         sessionId: { type: 'string', description: 'Optional AHP Host sessionId to immediately attach the provisioned Venue to.' },
         ttlSec: { type: 'integer', description: 'Optional attachment lease TTL in seconds.' },
@@ -1101,6 +1102,14 @@ export function createControlPlane({
       branch: venue.metadata?.branch,
       intendedUpstreamRef: venue.metadata?.intendedUpstreamRef,
     };
+  }
+
+  function claimVenueId(store, claim) {
+    return claim?.venueId || (claim?.resourceKind === 'worktree' ? store.getAsset(claim.resourceId)?.metadata?.venueId : null) || null;
+  }
+
+  function isStandaloneClaim(claim) {
+    return claim.ownerKind === 'session' || !claim.threadId;
   }
 
   function sweepIdleSessions() {
@@ -1828,6 +1837,7 @@ export function createControlPlane({
                   repoKey: (v?.sourceId ? store.getVenueSource(v.sourceId)?.metadata?.repoKey : null)
                     || v?.metadata?.repoKey || v?.metadata?.repo || cl?.repo || null,
                   ref: v?.metadata?.branch || v?.metadata?.ref || cl?.branch || null,
+                  intendedUpstreamRef: v?.metadata?.intendedUpstreamRef ?? null,
                   claimId: cl?.claimId || null,
                   disposedClean: Boolean(v?.metadata?.disposedClean),
                 };
@@ -1838,9 +1848,16 @@ export function createControlPlane({
               ...rawDescriptors,
               ...(Array.isArray(params.venueDescriptors) ? params.venueDescriptors : []),
             ])) {
-              const vid = descriptor.venueId || (descriptor.claimId ? store.getClaim(descriptor.claimId)?.venueId : null);
+              const vid = descriptor.venueId || (descriptor.claimId ? claimVenueId(store, store.getClaim(descriptor.claimId)) : null);
               const key = vid || descriptor.claimId || JSON.stringify([descriptor.repoKey, descriptor.ref, descriptor.machineId, descriptor.prefix]);
-              descriptorMap.set(key, descriptor);
+              const previous = descriptorMap.get(key);
+              descriptorMap.set(key, {
+                ...descriptor,
+                venueId: vid,
+                claimId: descriptor.claimId ?? (descriptor.disposedClean ? null : previous?.claimId ?? null),
+                intendedUpstreamRef: descriptor.intendedUpstreamRef ?? previous?.intendedUpstreamRef
+                  ?? (vid ? store.getVenue(vid)?.metadata?.intendedUpstreamRef : null) ?? null,
+              });
             }
             const suspendedVenueDescriptors = [...descriptorMap.values()];
             const updatedSess = store.updateSessionStatus(sid, {
@@ -1950,22 +1967,23 @@ export function createControlPlane({
               ? normalizeSuspendedVenueDescriptors(latestBeforeWrite.metadata?.suspendedVenueDescriptors)
               : [];
             for (const descriptor of descriptors) {
+              let vid = descriptor.venueId;
               try {
                 if (descriptor.disposedClean) {
                   if (descriptor.venueId) skipVenueIds.add(descriptor.venueId);
                   if (isSelected(descriptor.venueId)) reportReprovision(descriptor);
                   continue;
                 }
-                let vid = descriptor.venueId;
                 if (descriptor.claimId) {
                   const claim = store.getClaim(descriptor.claimId);
+                  vid ||= claimVenueId(store, claim);
                   const thread = claim?.threadId ? store.getThread(claim.threadId) : null;
                   if (!claim || !['active', 'requires-settlement'].includes(claim.status)
                       || (claim.sessionId !== sid && thread?.activeSessionId !== sid)) {
                     throw new StateStoreError('claim-unavailable', `Saved custody claim "${descriptor.claimId}" is no longer held by this session or its Thread`);
                   }
                   assertOwnedOrAdmin(claim, actor, admin, `claim "${claim.claimId}"`);
-                  vid = claim.venueId || (claim.resourceKind === 'worktree' ? store.getAsset(claim.resourceId)?.metadata?.venueId : null) || vid;
+                  vid = claimVenueId(store, claim) || vid;
                 }
                 if (!vid) throw new StateStoreError('not-found', 'Saved descriptor does not identify a preserved Venue');
                 if (descriptor.venueId && descriptor.venueId !== vid) skipVenueIds.add(descriptor.venueId);
@@ -1975,8 +1993,9 @@ export function createControlPlane({
                 }
               } catch (err) {
                 if (descriptor.venueId) skipVenueIds.add(descriptor.venueId);
-                if (isSelected(descriptor.venueId)) {
-                  reattachErrors.push({ venueId: descriptor.venueId, descriptorId: descriptor.descriptorId, code: err.code || 'reattach-error', message: err.message });
+                if (vid) skipVenueIds.add(vid);
+                if (isSelected(vid) || isSelected(descriptor.venueId)) {
+                  reattachErrors.push({ venueId: vid, descriptorId: descriptor.descriptorId, code: err.code || 'reattach-error', message: err.message });
                 }
               }
             }
@@ -1996,6 +2015,7 @@ export function createControlPlane({
                   if (v.metadata?.disposedClean === true) {
                     reportReprovision({
                       kind: 'reprovision-clean', disposedClean: true, venueId: vid,
+                      intendedUpstreamRef: v.metadata.intendedUpstreamRef ?? null,
                       sourceId: v.sourceId, machineId: v.machineId, prefix: spec.prefix || v.prefix,
                       repoKey: (v.sourceId ? store.getVenueSource(v.sourceId)?.metadata?.repoKey : null)
                         || v.metadata.repoKey || v.metadata.repo || null, ref: v.metadata.branch || null,
@@ -2067,10 +2087,10 @@ export function createControlPlane({
                 const provisioned = await dispatch({
                   op: 'venues.provision',
                   params: {
-                    sourceId: sources[0].sourceId, baseRef: descriptor.ref, prefix: descriptor.prefix,
+                    sourceId: sources[0].sourceId, baseRef: descriptor.ref, intendedUpstreamRef: descriptor.intendedUpstreamRef, prefix: descriptor.prefix,
                     sessionId: sid, ttlSec: params.ttlSec,
                     idempotencyKey: `resume-${createHash('sha256').update(JSON.stringify([
-                      sid, descriptor.venueId || null, descriptor.repoKey, descriptor.ref, descriptor.prefix,
+                      sid, descriptor.venueId || null, descriptor.repoKey, descriptor.ref, descriptor.prefix, descriptor.intendedUpstreamRef,
                     ])).digest('hex')}`,
                   },
                 }, actor);
@@ -2156,8 +2176,8 @@ export function createControlPlane({
                 : [];
               // Thread-owned custody survives session retirement and NEVER blocks retiring the worker session!
               // Standalone session-only claims (without a Thread owner) still gate closure unless force=true.
-              const sessionOnlyOpen = currentOpen.filter(c => c.ownerKind !== 'thread' && !c.threadId);
-              const threadOwnedOpen = currentOpen.filter(c => c.ownerKind === 'thread' || Boolean(c.threadId));
+              const sessionOnlyOpen = currentOpen.filter(isStandaloneClaim);
+              const threadOwnedOpen = currentOpen.filter(c => !isStandaloneClaim(c));
               const blocking = sessionOnlyOpen.filter(
                 c => c.dirtyState === 'dirty' || c.dirtyState === 'ahead' || c.status === 'requires-settlement',
               );
@@ -2291,7 +2311,7 @@ export function createControlPlane({
               return { retired: false, session: sess, evaluation: { eligible: false, reason: 'venue-provision-in-progress' } };
             }
             const getBlockingClaims = () => store.listClaims({ sessionId: sid }).filter(c => c.status === 'active' || c.status === 'requires-settlement').filter(
-              c => c.ownerKind !== 'thread' && !c.threadId && (c.dirtyState === 'dirty' || c.dirtyState === 'ahead' || c.status === 'requires-settlement'),
+              c => isStandaloneClaim(c) && (c.dirtyState !== 'clean' || c.status === 'requires-settlement'),
             );
             const blockedByClaims = blockingClaims => ({
               retired: false,
@@ -2318,7 +2338,7 @@ export function createControlPlane({
               throw err;
             }
             const latestClaims = store.listClaims({ sessionId: sid });
-            for (const c of latestClaims.filter(c => c.ownerKind !== 'thread' && !c.threadId && c.status === 'active' && c.dirtyState === 'clean')) {
+            for (const c of latestClaims.filter(c => isStandaloneClaim(c) && c.status === 'active' && c.dirtyState === 'clean')) {
               store.releaseClaim(c.claimId, { force: false, reason: 'idle-retirement-clean' });
             }
             const latestSess = store.getSession(sid) || sess;
@@ -2334,7 +2354,7 @@ export function createControlPlane({
               },
             });
             const preservedThreadClaims = latestClaims.filter(c => ['active', 'requires-settlement'].includes(c.status)
-              && (c.ownerKind === 'thread' || Boolean(c.threadId)));
+              && !isStandaloneClaim(c));
             emitChange('session.retired_idle', { sessionId: sid, reason: evaluation.reason, preservedThreadClaimCount: preservedThreadClaims.length });
             return {
               retired: true,
@@ -2762,6 +2782,12 @@ export function createControlPlane({
             ? params.idempotencyKey.trim()
             : null;
           const scopedIdemKey = provIdemKey ? `${actor.principal}\0${provIdemKey}` : null;
+          const requestedUpstream = Object.hasOwn(params, 'intendedUpstreamRef') ? params.intendedUpstreamRef : undefined;
+          if (requestedUpstream !== undefined && requestedUpstream !== null
+            && (typeof requestedUpstream !== 'string' || !requestedUpstream.trim()
+              || requestedUpstream.startsWith('-') || /\s/u.test(requestedUpstream))) {
+            throw new StateStoreError('invalid-input', 'intendedUpstreamRef must be a Git ref or null');
+          }
           const provFingerprint = JSON.stringify({
             sourceId: source.sourceId,
             machineId: source.machineId,
@@ -2769,6 +2795,7 @@ export function createControlPlane({
             sessionId: targetSessionId,
             branch: reqBranch,
             baseRef: reqBaseRef,
+            intendedUpstreamRef: requestedUpstream,
             prefix: explicitPrefix,
           });
 
@@ -3019,6 +3046,7 @@ export function createControlPlane({
                 ...(source.defaultPrefix ? { defaultPrefix: source.defaultPrefix } : {}),
                 branch: reqBranch,
                 baseRef: reqBaseRef,
+                intendedUpstreamRef: requestedUpstream,
                 prefix: requestedPrefix,
                 sessionId: targetSessionId,
                 owner: effectiveOwner,
@@ -3072,6 +3100,7 @@ export function createControlPlane({
                   machineId: source.machineId,
                   ...(reqBranch ? { branch: reqBranch } : {}),
                   ...(reqBaseRef ? { baseRef: reqBaseRef } : {}),
+                  ...(requestedUpstream !== undefined ? { intendedUpstreamRef: requestedUpstream } : {}),
                   // Preserve caller's original prefix (NOT defaulted source.defaultPrefix) and ttlSec so
                   // resuming produces the exact original idempotency fingerprint and lease duration!
                   ...(typeof params.prefix === 'string' && params.prefix.trim() ? { prefix: params.prefix.trim() } : {}),
@@ -4057,7 +4086,10 @@ export function createControlPlane({
     subscribeEvents,
     buildObservatorySnapshot,
     sweepIdleSessions,
-    stopIdleRetirement() { retirementStopped = true; },
+    async stopIdleRetirement() {
+      retirementStopped = true;
+      await retirementSweep;
+    },
   };
 }
 

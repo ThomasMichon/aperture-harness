@@ -385,6 +385,7 @@ export function createWorktreeAllocator({
       repoPath,
       branch: req.branch || null,
       baseRef: req.baseRef || declared.baseRef || 'HEAD',
+      intendedUpstreamRef: req.intendedUpstreamRef,
       prefix: req.prefix || null,
       kind: declared.kind || req.kind || 'worktree-root',
     });
@@ -420,16 +421,19 @@ export function createWorktreeAllocator({
         ? assertValidGitBranch(String(req.branch).trim())
         : assertValidGitBranch(`aperture/${repoSlug}-${codename}`);
       const baseRef = resolveDefaultBaseRef(req.baseRef || declared.baseRef);
-      let intendedUpstreamRef = baseRef === 'HEAD' ? null : baseRef;
+      const selectedUpstream = req.intendedUpstreamRef === undefined ? baseRef : req.intendedUpstreamRef;
+      let intendedUpstreamRef = selectedUpstream === null || selectedUpstream === 'HEAD' ? null : resolveDefaultBaseRef(selectedUpstream);
 
       const sourceKind = declared.kind || req.kind || 'worktree-root';
       let workspace;
       let createdWorktree = false;
 
       if (sourceKind === 'worktree-root') {
-        const resolvedRef = await gitRunner(['-C', repoPath, 'rev-parse', '--symbolic-full-name', '--verify', baseRef]);
-        const namedRef = resolvedRef.status === 0 ? resolvedRef.stdout.trim() : '';
-        if (namedRef.startsWith('refs/')) intendedUpstreamRef = namedRef;
+        if (selectedUpstream !== null) {
+          const resolvedRef = await gitRunner(['-C', repoPath, 'rev-parse', '--symbolic-full-name', '--verify', selectedUpstream]);
+          const namedRef = resolvedRef.status === 0 ? resolvedRef.stdout.trim() : '';
+          if (namedRef.startsWith('refs/')) intendedUpstreamRef = namedRef;
+        }
         const repoWorktreeBase = assertContainedPath(canonicalRoot, join(canonicalRoot, repoSlug));
         mkdirSync(repoWorktreeBase, { recursive: true });
         // Resolve realpath after mkdir to defeat pre-existing symlink escapes under worktreesRoot!
@@ -704,7 +708,6 @@ export function createWorktreeAllocator({
       const verification = await verifyWorktreeTrueClean({
         workspaceDir: entry.workspace,
         intendedUpstreamRef,
-        strictStashes: true,
         stopWritersFn: async () => {
           const stopped = await entry.runtime.dispose({ requireWriterStop: true });
           if (stopped === false || stopped?.stopped === false) return false;
@@ -714,8 +717,6 @@ export function createWorktreeAllocator({
         gitRunner: runGit,
       });
       if (!verification.clean) return retain(verification.reasons, verification.dirtyState);
-      if (intendedUpstreamRef === 'HEAD' || intendedUpstreamRef === verification.branch
-        || intendedUpstreamRef === `refs/heads/${verification.branch}`) return retain(['upstream-unverified']);
       return await disposeCleanWorktree({
         repoPath: source.path, workspaceDir: entry.workspace, verification, gitRunner: runGit,
       });

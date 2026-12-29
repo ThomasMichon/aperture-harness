@@ -18,8 +18,10 @@ import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep 
 //   6. Keep reproducible dependency/build caches strictly OUTSIDE disposable worktrees under
 //      separate trust/platform/toolchain-scoped quotas and LRU eviction.
 
-const SAFE_ID_RE = /^[a-z0-9][a-z0-9._:-]{0,127}$/iu;
+const SAFE_CACHE_SCOPE_RE = /^[a-z0-9][a-z0-9._-]{0,127}$/u;
+const DEVICE_NAME_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/u;
 const SAFE_REF_RE = /^[A-Za-z0-9@][A-Za-z0-9._/@{}-]{0,200}$/u;
+const PERSISTENT_REF_RE = /^refs\/(?!bisect\/|rewritten\/|worktree\/).+\/.+$/u;
 
 const IN_PROGRESS_GIT_MARKERS = Object.freeze([
   { path: 'rebase-merge', kind: 'rebase' },
@@ -129,7 +131,7 @@ function parsePorcelainStatus(stdout) {
  * - Stops Venue-owned writers FIRST via `stopWritersFn` when provided.
  * - Rejects in-progress Git operations (rebase, merge, cherry-pick, revert, bisect).
  * - Rejects staged, unstaged, untracked, and ANY unknown ignored files outside `declaredDisposablePaths`.
- * - Rejects stashes referencing this worktree's branch/HEAD (or any unverified stash when `strictStashes: true`).
+ * - Rejects stashes referencing this worktree's branch or an unattributed stash sharing its HEAD.
  * - Verifies HEAD is strictly an ancestor of the verified `intendedUpstreamRef` OR an approved durable
  *   `recoveryRefs` entry (preventing silent loss of local commits after an upstream squash merge or
  *   when tracking refs are missing/unfetched).
@@ -140,8 +142,6 @@ export async function verifyWorktreeTrueClean({
   recoveryRefs = [],
   declaredDisposablePaths = [],
   stopWritersFn = null,
-  verifyUpstreamFetched = true,
-  strictStashes = false,
   gitRunner = defaultGitRunner,
 } = {}) {
   if (typeof workspaceDir !== 'string' || !workspaceDir.trim()) {
@@ -281,10 +281,10 @@ export async function verifyWorktreeTrueClean({
     const lines = stashRes.stdout.split(/\r?\n/u).filter(Boolean);
     for (const line of lines) {
       const [stashHash, parentsRaw = '', msg = ''] = line.split('\t');
-      const parents = parentsRaw.split(/\s+/u).filter(Boolean);
-      const matchesHead = Boolean(headSha && parents.includes(headSha));
-      const matchesBranch = Boolean(branch && (msg.includes(`On ${branch}:`) || msg.includes(`WIP on ${branch}:`)));
-      if (strictStashes || matchesHead || matchesBranch) {
+      const stashBranch = /^(?:On|WIP on) ([^:]+):/u.exec(msg)?.[1];
+      const namedBranch = stashBranch && stashBranch !== '(no branch)' && stashBranch !== 'HEAD';
+      const matches = namedBranch ? stashBranch === branch : headSha && parentsRaw.split(/\s+/u)[0] === headSha;
+      if (matches) {
         matchingStashes.push({ stashHash, message: msg });
       }
     }
@@ -302,39 +302,39 @@ export async function verifyWorktreeTrueClean({
   if (headSha) {
     const candidateRefs = [];
     if (intendedUpstreamRef) {
-      candidateRefs.push({ ref: assertSafeRef(intendedUpstreamRef, 'intendedUpstreamRef'), kind: 'intended-upstream' });
+      candidateRefs.push(assertSafeRef(intendedUpstreamRef, 'intendedUpstreamRef'));
     } else if (branch) {
       try {
         const upRes = await gitRunner(['-C', absWs, 'rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}']);
         const tracked = upRes.stdout.trim();
-        if (tracked) candidateRefs.push({ ref: assertSafeRef(tracked, 'trackingUpstream'), kind: 'tracking-upstream' });
+        if (tracked) candidateRefs.push(assertSafeRef(tracked, 'trackingUpstream'));
       } catch { /* No configured tracking upstream. */ }
     }
     for (const recRef of (Array.isArray(recoveryRefs) ? recoveryRefs : [])) {
       if (typeof recRef === 'string' && recRef.trim()) {
-        candidateRefs.push({ ref: assertSafeRef(recRef, 'recoveryRef'), kind: 'recovery-ref' });
+        candidateRefs.push(assertSafeRef(recRef, 'recoveryRef'));
       }
     }
 
     if (candidateRefs.length === 0) {
-      if (verifyUpstreamFetched) {
-        reasons.push('upstream-unverified');
-      }
+      reasons.push('upstream-unverified');
     } else {
       let coveredByRef = null;
       let minAhead = null;
       let anyRefResolved = false;
-      for (const cand of candidateRefs) {
+      for (const candidate of new Set(candidateRefs)) {
         try {
-          await gitRunner(['-C', absWs, 'rev-parse', '--verify', `${cand.ref}^{commit}`]);
+          const resolved = await gitRunner(['-C', absWs, 'rev-parse', '--symbolic-full-name', '--verify', candidate]);
+          const ref = resolved.stdout.trim();
+          if (!PERSISTENT_REF_RE.test(ref) || ref === `refs/heads/${branch}`) continue;
           anyRefResolved = true;
-          const cntRes = await gitRunner(['-C', absWs, 'rev-list', '--count', `${cand.ref}..HEAD`]);
+          const cntRes = await gitRunner(['-C', absWs, 'rev-list', '--count', `${ref}^{commit}..HEAD`]);
           const rawCount = cntRes.stdout.trim();
           const ahead = Number(rawCount);
           if (/^\d+$/u.test(rawCount) && Number.isSafeInteger(ahead)) {
             if (minAhead === null || ahead < minAhead) minAhead = ahead;
             if (ahead === 0) {
-              coveredByRef = cand.ref;
+              coveredByRef = ref;
               break;
             }
           }
@@ -423,13 +423,17 @@ export async function disposeCleanWorktree({
     throw new Error('Refusing worktree disposal: verification does not match target workspace, branch or HEAD');
   }
   const safeBranch = deleteBranch ? assertSafeRef(verification.branch === branch ? branch : null, 'branch') : null;
-  if (!verification.headSha) throw new Error('Refusing worktree disposal: no verified HEAD');
+  if (!verification.headSha || !PERSISTENT_REF_RE.test(verification.upstreamRef || '')
+    || verification.upstreamRef === `refs/heads/${verification.branch}`) {
+    throw new Error('Refusing worktree disposal: no persistent ref covers the verified HEAD');
+  }
   const currentHead = await gitRunner(['-C', absWs, 'rev-parse', '--verify', 'HEAD']);
   let currentBranch = null;
   try { currentBranch = (await gitRunner(['-C', absWs, 'symbolic-ref', '--quiet', '--short', 'HEAD'])).stdout.trim() || null; } catch {}
   if (currentHead.stdout.trim() !== verification.headSha || currentBranch !== verification.branch) {
     throw new Error('Refusing worktree disposal: branch or HEAD changed since verification');
   }
+  await gitRunner(['-C', absWs, 'merge-base', '--is-ancestor', verification.headSha, verification.upstreamRef]);
 
   await gitRunner(['-C', absRepo, 'worktree', 'remove', absWs]);
   let branchDeleted = false;
@@ -494,15 +498,15 @@ export function createExternalCachePool({
   const indexPath = join(absRoot, 'cache-index.json');
 
   function isScopePart(s) {
-    return SAFE_ID_RE.test(s) && !s.includes('..');
+    return typeof s === 'string' && s === s.trim() && SAFE_CACHE_SCOPE_RE.test(s)
+      && !s.includes('..') && !s.endsWith('.') && !DEVICE_NAME_RE.test(s);
   }
 
   function assertSafeScopePart(val, label) {
-    const s = String(val || '').trim().toLowerCase();
-    if (!isScopePart(s)) {
+    if (!isScopePart(val)) {
       throw new Error(`Invalid cache ${label}: "${String(val)}"`);
     }
-    return s;
+    return val;
   }
 
   function loadIndex() {
@@ -572,10 +576,10 @@ export function createExternalCachePool({
     }
   }
 
-  function scopeKeyFor({ trustScope, platform, toolchain, inputManifestHash }) {
-    const t = assertSafeScopePart(trustScope || 'default', 'trustScope');
-    const p = assertSafeScopePart(platform || process.platform, 'platform');
-    const tc = assertSafeScopePart(toolchain || 'default', 'toolchain');
+  function scopeKeyFor({ trustScope = 'default', platform = process.platform, toolchain = 'default', inputManifestHash }) {
+    const t = assertSafeScopePart(trustScope, 'trustScope');
+    const p = assertSafeScopePart(platform, 'platform');
+    const tc = assertSafeScopePart(toolchain, 'toolchain');
     const digest = typeof inputManifestHash === 'string' && /^[a-f0-9]{16,64}$/iu.test(inputManifestHash.trim())
       ? inputManifestHash.trim().toLowerCase()
       : createHash('sha256').update(String(inputManifestHash || ''), 'utf8').digest('hex').slice(0, 32);
@@ -584,6 +588,7 @@ export function createExternalCachePool({
 
   function put({ trustScope, platform, toolchain, inputManifestHash, payload, worktreeDir = null }) {
     assertOutsideWorktree(worktreeDir);
+    const sc = scopeKeyFor({ trustScope, platform, toolchain, inputManifestHash });
     const bytes = Buffer.isBuffer(payload) ? payload : Buffer.from(String(payload || ''), 'utf8');
     const idx = loadIndex();
     if (bytes.length + idx.pendingBytes > maxBytes) {
@@ -591,13 +596,32 @@ export function createExternalCachePool({
       err.code = 'quota-exceeded';
       throw err;
     }
-    const sc = scopeKeyFor({ trustScope, platform, toolchain, inputManifestHash });
     const entryDir = join(absRoot, sc.relDir);
     if (relative(join(realpathWithMissingTail(absRoot), sc.relDir), realpathWithMissingTail(entryDir))) {
       throw new Error('Cache entry directory must not traverse a symbolic link');
     }
-    mkdirSync(entryDir, { recursive: true, mode: 0o700 });
     const dataFile = join(entryDir, 'artifact.bin');
+    const evicted = [];
+    let reservedBytes = Object.values(idx.entries).reduce((sum, entry) => sum + entry.sizeBytes, idx.pendingBytes + bytes.length);
+    const replaced = idx.entries[sc.key];
+    if (replaced && reservedBytes > maxBytes) {
+      // The old contents are about to be replaced, so free them before evicting unrelated entries.
+      rmSync(dataFile, { force: true });
+      delete idx.entries[sc.key];
+      reservedBytes -= replaced.sizeBytes;
+    }
+    const victims = Object.values(idx.entries).filter(entry => entry.key !== sc.key)
+      .sort((a, b) => (a.lastAccessedMs - b.lastAccessedMs) || a.key.localeCompare(b.key));
+    for (const victim of victims) {
+      if (reservedBytes <= maxBytes) break;
+      const victimPath = resolve(absRoot, victim.relPath);
+      rmSync(victimPath, { force: true });
+      pruneEmptyCacheParents(victimPath);
+      delete idx.entries[victim.key];
+      reservedBytes -= victim.sizeBytes;
+      evicted.push(victim.key);
+    }
+    mkdirSync(entryDir, { recursive: true, mode: 0o700 });
     atomicCacheWrite(dataFile, bytes);
 
     idx.entries[sc.key] = {
@@ -611,21 +635,6 @@ export function createExternalCachePool({
       lastAccessedMs: nowMs(),
     };
 
-    // Enforce independent external-cache quota via strict LRU eviction!
-    const evicted = [];
-    const totalBytes = () => Object.values(idx.entries).reduce((sum, e) => sum + e.sizeBytes, idx.pendingBytes);
-    while (totalBytes() > maxBytes) {
-      const victims = Object.values(idx.entries)
-        .filter(e => e.key !== sc.key)
-        .sort((a, b) => (a.lastAccessedMs - b.lastAccessedMs) || a.key.localeCompare(b.key));
-      if (victims.length === 0) break;
-      const victim = victims[0];
-      const victimPath = resolve(absRoot, victim.relPath);
-      rmSync(victimPath, { force: true });
-      pruneEmptyCacheParents(victimPath);
-      delete idx.entries[victim.key];
-      evicted.push(victim.key);
-    }
     saveIndex(idx);
     return { key: sc.key, path: dataFile, sizeBytes: bytes.length, evicted };
   }
