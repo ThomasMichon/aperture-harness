@@ -26,6 +26,8 @@ The Hub persists accepted worker resume requests in its Forum store for the sche
 
 If the Session or Host changes after worker suspension, re-emit the pending card to confirm suspension again before answering it. If a new artifact invalidates a queued resume, the Thread parks with its old Session still bound. Request the same mode or post a steer to fence that Session and make the Thread runnable again.
 
+Plan contracts are read-only. The current Host cannot enforce read-only permissions on an active Session, so Gateway admits Plan contracts without a worker and rejects writable Venue policies. A worker fenced by a downgrade or superseding revision cannot resume with the old grant, even after its Session is no longer active on the Thread. Use a fresh Session for a new Autopilot execution.
+
 ### 9.2 — Deterministic Gateway Scheduler, Global Agenda DAG & Budget Governance
 - Implement Gateway's deterministic Global Agenda DAG scheduler over admitted Thread execution contracts: explicit `dependsOn` edges, parent child-success predicates, Venue exclusivity locks, WIP backpressure caps, eligibility-checked **Preempt**, and soft affinity + trusted-provenance `excludeAuthor` separation of duties.
 - Implement pre-dispatch spend reservations across `(threadLineage, routine, fleet)` (covering routing, retries, and child threads), separate non-LLM caps, provider outage circuit breakers, and quota-pressure load shedding.

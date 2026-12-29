@@ -759,7 +759,7 @@ export async function main(argv) {
         onRetired: () => shutdown('generation-retired'),
         validate(c) {
           if (!c || typeof c !== 'object') throw new Error('gateway-hub.json must be an object');
-          resolveForumStorePath(undefined, c.forumStorePath);
+          resolveForumStorePath(flags['forum-store'], c.forumStorePath);
           if (c.port !== undefined) {
             const p = Number(c.port);
             if (!Number.isSafeInteger(p) || p < 0 || p > 65535) throw new Error(`Invalid gateway-hub port: ${c.port}`);

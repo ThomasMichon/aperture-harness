@@ -188,7 +188,7 @@ If you host Gateway inside an appliance platform (such as a Home Assistant Add-o
 
 ### Back up and restore Gateway state
 
-`aperture gateway state backup` returns a JSON `backupPath` and, when Forum is configured, a `forumBackupPath` ending in `.forum.sqlite`. Keep both files together with their original names. The SQLite snapshot includes committed Forum updates, including answers and pending resume requests. You do not need the live database's WAL files.
+`aperture gateway state backup` returns a JSON `backupPath` and, when Forum is configured, a `forumBackupPath` ending in `.forum.sqlite`. Run it on the active Gateway writer, not a standby. Keep both files together with their original names. The SQLite snapshot includes committed Forum updates, including answers and pending resume requests. You do not need the live database's WAL files.
 
 Restore offline to unused state paths:
 

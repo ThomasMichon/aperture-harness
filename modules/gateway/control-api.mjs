@@ -611,7 +611,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
     op: 'forum.threads.admitContract',
     mcpName: 'forum_admit_execution_contract',
     mutating: true,
-    description: 'Admit a versioned Execution Contract on a Plan or Autopilot Thread (rejected in Discuss mode).',
+    description: 'Admit a read-only Plan contract or an Autopilot contract. Active workers are supported only in Autopilot.',
     inputSchema: {
       type: 'object',
       required: ['threadId'],
@@ -1080,8 +1080,8 @@ export function createControlPlane({
     return forum;
   }
 
-  async function stopForumWorker({ sessionId, reason }, actor) {
-    const response = await dispatch({ op: 'sessions.stop', params: { sessionId, reason, confirmHostSuspension: true } }, actor);
+  async function stopForumWorker({ sessionId, reason }, actor, heldSessionId = null) {
+    const response = await dispatch({ op: 'sessions.stop', params: { sessionId, reason, confirmHostSuspension: true } }, actor, heldSessionId);
     const stopped = response.ok === true && response.result?.hostSuspended === true;
     return {
       stopped,
@@ -1121,7 +1121,34 @@ export function createControlPlane({
     };
   }
 
-  async function dispatch(request, actor) {
+  function assertForumWorkerAuthority(sessionId, { resume = false } = {}) {
+    const forum = getForumStore?.();
+    if (!forum && forumStoreError) {
+      throw new StateStoreError('forum-unavailable', 'Cannot verify Forum worker authority while its store is unavailable');
+    }
+    const binding = forum?.getWorkerBinding(sessionId);
+    if (!binding) return;
+    const thread = forum.getThread(binding.threadId);
+    const allowed = resume ? ['queued', 'running'] : ['running'];
+    if (!thread || binding.mode !== 'Autopilot' || thread.mode !== 'Autopilot'
+      || thread.executionRevision !== binding.executionRevision || thread.activeSessionId !== sessionId
+      || thread.quiescenceState !== 'active' || !allowed.includes(thread.executionStatus)) {
+      throw new StateStoreError('forbidden', 'Session no longer has current writable Forum authority');
+    }
+  }
+
+  function withForumWorker(forum, thread, fn) {
+    const sessionId = thread.activeSessionId;
+    if (!sessionId) return fn(null);
+    return withSessionLifecycleLock(sessionId, () => {
+      if (forum.getThread(thread.threadId)?.activeSessionId !== sessionId) {
+        throw new StateStoreError('conflict', 'Forum worker binding changed; retry against the current Thread');
+      }
+      return fn(sessionId);
+    });
+  }
+
+  async function dispatch(request, actor, heldSessionId = null) {
     try {
       if (!isPlainObject(request)) {
         throw new StateStoreError('invalid-input', 'Control request must be a JSON object');
@@ -1662,7 +1689,7 @@ export function createControlPlane({
             throw new StateStoreError('invalid-input', 'sessions.stop requires sessionId');
           }
           const sid = params.sessionId.trim();
-          result = await withSessionLifecycleLock(sid, async () => {
+          const stop = async () => {
             const sess = store.getSession(sid);
             if (!sess) throw new StateStoreError('not-found', `Session not found: ${sid}`);
             assertMachineAuthorized(sess.machineId, actor, admin);
@@ -1800,7 +1827,8 @@ export function createControlPlane({
               preservedClaims,
               resumable: true,
             };
-          });
+          };
+          result = await (sid === heldSessionId ? stop() : withSessionLifecycleLock(sid, stop));
           break;
         }
         case 'sessions.resume': {
@@ -1816,6 +1844,7 @@ export function createControlPlane({
             if (!sess) throw new StateStoreError('not-found', `Session not found: ${sid}`);
             assertMachineAuthorized(sess.machineId, actor, admin);
             assertOwnedOrAdmin(sess, actor, admin, `session "${sid}"`);
+            assertForumWorkerAuthority(sid, { resume: true });
             if (sess.status === 'closed') {
               throw new StateStoreError('conflict', `Session "${sid}" is closed (terminal) and cannot be resumed; start a new session instead`);
             }
@@ -1841,6 +1870,7 @@ export function createControlPlane({
             if (!resumeAck.ok) {
               throw new StateStoreError('host-unreachable', `AHP Host "${hostRec.hostId}" failed to resume session "${sid}": ${resumeAck.message || 'unknown error'}`);
             }
+            assertForumWorkerAuthority(sid, { resume: true });
 
             const latestBeforeWrite = store.getSession(sid);
             if (!latestBeforeWrite || latestBeforeWrite.status === 'closed') {
@@ -1883,6 +1913,7 @@ export function createControlPlane({
                   if (!v) throw new StateStoreError('not-found', `Venue not found: ${vid}`);
                   assertMachineAuthorized(v.machineId, actor, admin);
                   assertOwnedOrAdmin(v, actor, admin, `venue "${vid}"`);
+                  assertForumWorkerAuthority(sid, { resume: true });
                   const reserved = store.attachVenue({
                     sessionId: sid,
                     hostId: hostRec.hostId,
@@ -2419,6 +2450,7 @@ export function createControlPlane({
           if (store.readOnly || store.standby) {
             throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing Venue provisioning');
           }
+          if (typeof params.sessionId === 'string' && params.sessionId.trim()) assertForumWorkerAuthority(params.sessionId.trim());
           const reqSourceId = typeof params.sourceId === 'string' && params.sourceId.trim() ? params.sourceId.trim() : null;
           const reqRepo = typeof params.repo === 'string' && params.repo.trim() ? params.repo.trim() : null;
           const reqMachineId = typeof params.machineId === 'string' && params.machineId.trim() ? params.machineId.trim() : null;
@@ -2638,6 +2670,7 @@ export function createControlPlane({
                 throw new StateStoreError('conflict', `Target session "${targetSessionId}" is ${targetSession.status} and cannot accept new venues`);
               }
               assertMachineAuthorized(targetSession.machineId, actor, admin);
+              assertForumWorkerAuthority(targetSession.sessionId);
               assertOwnedOrAdmin(targetSession, actor, admin, `session "${targetSessionId}"`);
               if (typeof targetSession.metadata?.hostId === 'string' && targetSession.metadata.hostId.trim()) {
                 resolvedHost = store.getHost(targetSession.metadata.hostId.trim());
@@ -2887,6 +2920,7 @@ export function createControlPlane({
             let attachment = null;
             if (targetSession) {
               attachment = await withVenueLock(venue.venueId, async () => {
+                assertForumWorkerAuthority(targetSession.sessionId);
                 const reserved = store.attachVenue({
                   sessionId: targetSession.sessionId,
                   venueId: venue.venueId,
@@ -3017,6 +3051,7 @@ export function createControlPlane({
             const session = typeof params.sessionId === 'string' ? store.getSession(params.sessionId) : null;
             if (session) assertMachineAuthorized(session.machineId, actor, admin);
             assertOwnedOrAdmin(session, actor, admin, `session "${params.sessionId}"`);
+            if (session) assertForumWorkerAuthority(session.sessionId);
             const venue = typeof params.venueId === 'string' ? store.getVenue(params.venueId) : null;
             if (venue) assertMachineAuthorized(venue.machineId, actor, admin);
             assertOwnedOrAdmin(venue, actor, admin, `venue "${params.venueId}"`);
@@ -3310,12 +3345,13 @@ export function createControlPlane({
           const target = forum.getThread(params.threadId);
           if (!target) throw new StateStoreError('not-found', `Forum thread not found: ${params.threadId}`);
           assertOwnedOrAdmin(target, actor, admin, `forum thread "${params.threadId}"`);
-          result = await forum.postInput({
+          const post = held => forum.postInput({
             ...params,
             actor: actor.principal,
             isOperator: admin,
-            stopActiveWritersFn: info => onStopActiveWriters ? onStopActiveWriters(info) : stopForumWorker(info, actor),
+            stopActiveWritersFn: info => onStopActiveWriters ? onStopActiveWriters(info) : stopForumWorker(info, actor, held),
           });
+          result = params.inputType === 'steer' ? await withForumWorker(forum, target, post) : await post(null);
           emitChange('forum.input.posted', { threadId: result.thread.threadId, inputId: result.input.inputId });
           break;
         }
@@ -3327,11 +3363,11 @@ export function createControlPlane({
           const target = forum.getThread(params.threadId);
           if (!target) throw new StateStoreError('not-found', `Forum thread not found: ${params.threadId}`);
           assertOwnedOrAdmin(target, actor, admin, `forum thread "${params.threadId}"`);
-          result = await forum.setThreadMode({
+          result = await withForumWorker(forum, target, held => forum.setThreadMode({
             ...params,
             actor: actor.principal,
-            stopActiveWritersFn: info => onStopActiveWriters ? onStopActiveWriters(info) : stopForumWorker(info, actor),
-          });
+            stopActiveWritersFn: info => onStopActiveWriters ? onStopActiveWriters(info) : stopForumWorker(info, actor, held),
+          }));
           emitChange('forum.thread.mode_changed', { threadId: result.thread.threadId, mode: result.thread.mode, downgraded: result.downgraded });
           break;
         }
@@ -3343,21 +3379,25 @@ export function createControlPlane({
           const target = forum.getThread(params.threadId);
           if (!target) throw new StateStoreError('not-found', `Forum thread not found: ${params.threadId}`);
           assertOwnedOrAdmin(target, actor, admin, `forum thread "${params.threadId}"`);
-          if (params.activeSessionId) {
-            const sess = store.getSession(params.activeSessionId);
-            if (!sess) throw new StateStoreError('not-found', `Session not found: ${params.activeSessionId}`);
-            assertMachineAuthorized(sess.machineId, actor, admin);
-            assertOwnedOrAdmin(sess, actor, admin, `session "${params.activeSessionId}"`);
-          }
-          result = forum.admitExecutionContract({
-            ...params,
-            actor: actor.principal,
-            validateActiveSessionFn: sessionId => {
-              if (!['active', 'idle'].includes(store.getSession(sessionId)?.status)) {
-                throw new StateStoreError('conflict', 'Admitting an active Forum worker requires an active or idle Session');
-              }
-            },
-          });
+          const workerId = typeof params.activeSessionId === 'string' ? params.activeSessionId.trim() : null;
+          const admit = () => {
+            if (workerId) {
+              const sess = store.getSession(workerId);
+              if (!sess) throw new StateStoreError('not-found', `Session not found: ${workerId}`);
+              assertMachineAuthorized(sess.machineId, actor, admin);
+              assertOwnedOrAdmin(sess, actor, admin, `session "${workerId}"`);
+            }
+            return forum.admitExecutionContract({
+              ...params,
+              actor: actor.principal,
+              validateActiveSessionFn: sessionId => {
+                if (!['active', 'idle'].includes(store.getSession(sessionId)?.status)) {
+                  throw new StateStoreError('conflict', 'Admitting an active Forum worker requires an active or idle Session');
+                }
+              },
+            });
+          };
+          result = workerId ? await withSessionLifecycleLock(workerId, admit) : admit();
           emitChange('forum.contract.admitted', { threadId: result.threadId, executionRevision: result.executionRevision });
           break;
         }
@@ -3370,7 +3410,8 @@ export function createControlPlane({
           if (!target) throw new StateStoreError('not-found', `Forum thread not found: ${params.threadId}`);
           assertOwnedOrAdmin(target, actor, admin, `forum thread "${params.threadId}"`);
           const artStore = typeof getArtifactStore === 'function' ? getArtifactStore() : null;
-          result = forum.attachSanitizedExecutionArtifact({ ...params, artifactStore: artStore, actor: actor.principal });
+          result = await withForumWorker(forum, target, () =>
+            forum.attachSanitizedExecutionArtifact({ ...params, artifactStore: artStore, actor: actor.principal }));
           emitChange('forum.attachment.added', { threadId: result.thread.threadId, attachmentId: result.attachment.attachmentId });
           break;
         }
@@ -3430,7 +3471,12 @@ export function createControlPlane({
               ? handoff => decision.commit({ ...handoff, stateStore: store, forum, actor }) : null,
           });
           result = card.kind === 'worker-blocking' && card.sessionId
-            ? await withSessionLifecycleLock(card.sessionId, answer) : await answer();
+            ? await withSessionLifecycleLock(card.sessionId, () => {
+              const session = store.getSession(card.sessionId);
+              if (!session) throw new StateStoreError('not-found', `Session not found: ${card.sessionId}`);
+              assertMachineAuthorized(session.machineId, actor, admin);
+              return answer();
+            }) : await answer();
           emitChange('forum.steering_card.answered', { cardId: result.card.cardId, applied: result.applied });
           break;
         }

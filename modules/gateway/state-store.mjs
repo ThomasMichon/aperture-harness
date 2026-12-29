@@ -638,22 +638,21 @@ export function createGatewayStateStore({
     }
   }
 
-  function writeBackupSnapshot(sourceDoc, tag, forumSnapshot = null) {
+  function writeBackupSnapshot(sourceDoc, tag, forumSnapshot = null, checkLease = () => {}) {
     if (!resolvedBackupDir) return null;
     const base = resolvedPath ? basename(resolvedPath, '.json') : 'gateway-state';
     const stamp = new Date(nowMs()).toISOString().replaceAll(/[:.]/gu, '-');
     const safeTag = String(tag || 'snapshot').replaceAll(/[^a-zA-Z0-9._-]/gu, '-');
     const outPath = join(resolvedBackupDir, `${base}.${safeTag}-${stamp}-${randomBytes(3).toString('hex')}.json`);
-    if (!forumSnapshot) {
-      writeFileFn(outPath, sourceDoc, 0o600);
-      return outPath;
-    }
-    const forumBackupPath = `${outPath}.forum.sqlite`;
-    forumSnapshot(forumBackupPath);
+    const forumBackupPath = forumSnapshot ? `${outPath}.forum.sqlite` : null;
+    if (forumSnapshot) forumSnapshot(forumBackupPath);
     try {
-      writeFileFn(outPath, { ...sourceDoc, gatewayBackup: { forumSnapshot: true } }, 0o600);
+      checkLease();
+      writeFileFn(outPath, forumSnapshot ? { ...sourceDoc, gatewayBackup: { forumSnapshot: true } } : sourceDoc, 0o600);
+      checkLease();
     } catch (err) {
-      rmSync(forumBackupPath, { force: true });
+      rmSync(outPath, { force: true });
+      if (forumBackupPath) rmSync(forumBackupPath, { force: true });
       throw err;
     }
     return outPath;
@@ -948,20 +947,21 @@ export function createGatewayStateStore({
   }
 
   function createBackup(reason = 'manual', { forumStore = null, forumStorePath = null } = {}) {
-    assertOpen();
-    if (!resolvedBackupDir) {
-      throw new StateStoreError('invalid-input', 'Backup requires a persistent statePath or backupDir');
-    }
-    const source = forumStorePath || (resolvedPath ? `${resolvedPath}.forum.sqlite` : null);
-    if (source) assertNotSymlink(source, 'Forum state file');
-    const snapshot = forumStore ? path => forumStore.snapshot(path)
-      : source && existsSync(source) ? path => snapshotForumDatabase(source, path) : null;
-    const backupPath = writeBackupSnapshot(doc, `backup-${reason}`, snapshot);
-    return {
-      backupPath,
-      ...(snapshot ? { forumBackupPath: `${backupPath}.forum.sqlite` } : {}),
-      schemaVersion: doc.schemaVersion, revision: doc.revision, createdAt: currentIso(),
-    };
+    return withWriterLease(checkLease => {
+      if (!resolvedBackupDir) {
+        throw new StateStoreError('invalid-input', 'Backup requires a persistent statePath or backupDir');
+      }
+      const source = forumStorePath || (resolvedPath ? `${resolvedPath}.forum.sqlite` : null);
+      if (source) assertNotSymlink(source, 'Forum state file');
+      const snapshot = forumStore ? path => forumStore.snapshot(path)
+        : source && existsSync(source) ? path => snapshotForumDatabase(source, path) : null;
+      const backupPath = writeBackupSnapshot(doc, `backup-${reason}`, snapshot, checkLease);
+      return {
+        backupPath,
+        ...(snapshot ? { forumBackupPath: `${backupPath}.forum.sqlite` } : {}),
+        schemaVersion: doc.schemaVersion, revision: doc.revision, createdAt: currentIso(),
+      };
+    });
   }
 
   function flush() {

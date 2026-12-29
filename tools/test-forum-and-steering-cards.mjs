@@ -286,12 +286,18 @@ describe('Phase 9.1 Forum Threads, Typed Inputs, Execution Contracts, Mode Fenci
     const stateStore = createGatewayStateStore({ statePath });
     const hub = createGatewayHub({
       stateStore, closeStateStore: true,
-      verifyAuth: createStaticTokenVerifier({ 'test-token': { principal: 'operator', roles: ['admin'] } }),
+      verifyAuth: createStaticTokenVerifier({
+        'test-token': { principal: 'operator', roles: ['admin'] },
+        'limited-token': { principal: 'restricted-operator', roles: ['admin'], allowedMachines: ['operator-device'] },
+      }),
     });
     assert.equal(hub.forumStore.dbPath, `${statePath}.forum.sqlite`);
     const addr = await hub.listen(0, '127.0.0.1');
     const connector = createGatewayConnector({
       machineId: 'worker-host', endpoints: [`ws://127.0.0.1:${addr.port}/gw`], auth: { scheme: 'bearer', token: 'test-token' },
+    });
+    const limited = createGatewayConnector({
+      machineId: 'operator-device', endpoints: [`ws://127.0.0.1:${addr.port}/gw`], auth: { scheme: 'bearer', token: 'limited-token' },
     });
     let cardId;
     try {
@@ -352,6 +358,9 @@ describe('Phase 9.1 Forum Threads, Typed Inputs, Execution Contracts, Mode Fenci
       assert.equal(quiescent.writersStopped, true);
       assert.equal(quiescent.thread.activeSessionId, null);
       assert.equal(quiescent.thread.executionRevision, pending.thread.executionRevision);
+      await assert.rejects(() => ctrl.call('sessions.resume', { sessionId: 'worker-mode', reattachVenues: false }), { code: 'forbidden' });
+      await assert.rejects(() => ctrl.call('venues.attach', { sessionId: 'worker-mode', venueId: 'work-venue' }), { code: 'forbidden' });
+      assert.equal(stateStore.getSession('worker-mode').status, 'suspended');
       assert.equal((await ctrl.call('forum.steeringCards.emit', cardRequest)).workerSuspended, true);
       const stoppedAgain = await ctrl.call('sessions.stop', { sessionId: 'worker-card' });
       assert.equal(stoppedAgain.deduplicated, true);
@@ -371,6 +380,10 @@ describe('Phase 9.1 Forum Threads, Typed Inputs, Execution Contracts, Mode Fenci
       stateStore.upsertHost({ hostId: 'worker-host', machineId: 'worker-host', service: 'ahp-host', harnessMode: 'checkout-free' });
       await assert.rejects(() => ctrl.call('forum.steeringCards.answer', answer), { code: 'suspend-unconfirmed' });
       assert.equal((await ctrl.call('forum.steeringCards.emit', cardRequest)).workerSuspended, true);
+      await limited.start();
+      const restrictedCtrl = createGatewayControlClient({ connector: limited });
+      await assert.rejects(() => restrictedCtrl.call('forum.steeringCards.answer', answer), { code: 'forbidden' });
+      assert.equal(hub.forumStore.getSteeringCard(cardId).answer, null);
       const ans = await ctrl.call('forum.steeringCards.answer', answer);
       assert.equal(ans.applied, true);
       assert.equal(ans.resumed, true);
@@ -391,11 +404,15 @@ describe('Phase 9.1 Forum Threads, Typed Inputs, Execution Contracts, Mode Fenci
         assert.equal(restoredState.getSession('worker-card').status, 'suspended');
         assert.equal(restoredForum.getSteeringCard(cardId).answer.applied, true);
         assert.equal(restoredForum.listSteeringResumes()[0].cardId, cardId);
+        assert.deepEqual(restoredForum.getWorkerBinding('worker-mode'), {
+          threadId: modeThread.threadId, executionRevision: 1, mode: 'Autopilot',
+        });
       } finally {
         restoredForum.close();
         restoredState.close();
       }
     } finally {
+      await limited.close();
       await connector.close();
       await hub.close();
     }
@@ -429,7 +446,7 @@ describe('Phase 9.1 Forum Threads, Typed Inputs, Execution Contracts, Mode Fenci
   test('Failed resume handoff retries the durable original answer and rechecks revisions', async t => {
     const forum = openForumStore(':memory:');
     t.after(() => forum.close());
-    const { threadId } = forum.createThread({ title: 'Retry the handoff', mode: 'Plan' });
+    const { threadId } = forum.createThread({ title: 'Retry the handoff', mode: 'Autopilot' });
     forum.admitExecutionContract({ threadId, activeSessionId: 'worker-1' });
     const { card: { cardId } } = await forum.emitSteeringCard({ threadId, ...cardDetails, suspendWorkerFn: () => true });
     const request = { cardId, answers: { confirm: true } };
@@ -450,7 +467,7 @@ describe('Phase 9.1 Forum Threads, Typed Inputs, Execution Contracts, Mode Fenci
     assert.equal(forum.listInputs(threadId).length, 1);
     assert.equal(forum.listInputs(threadId)[0].payload.applied, true);
 
-    const next = forum.createThread({ title: 'Reject a stale handoff', mode: 'Plan' });
+    const next = forum.createThread({ title: 'Reject a stale handoff', mode: 'Autopilot' });
     forum.admitExecutionContract({ threadId: next.threadId, activeSessionId: 'worker-2' });
     const card = await forum.emitSteeringCard({ threadId: next.threadId, ...cardDetails, suspendWorkerFn: () => true });
     const nextAnswer = { ...request, cardId: card.card.cardId };
@@ -471,7 +488,7 @@ describe('Phase 9.1 Forum Threads, Typed Inputs, Execution Contracts, Mode Fenci
     t.after(() => { forum.close(); stateStore.close(); });
     const cp = createControlPlane({ stateStore, listLiveProviders: () => [], getForumStore: () => forum });
     const actor = { principal: 'operator', roles: ['admin'] };
-    const { threadId } = await callOp(cp, 'forum.threads.create', { title: 'Current approval', mode: 'Plan' }, actor);
+    const { threadId } = await callOp(cp, 'forum.threads.create', { title: 'Current approval', mode: 'Autopilot' }, actor);
     const statusChange = (op, params) => cp.dispatch({ op, params }, actor);
     const approval = { threadId, inputType: 'approval', body: 'Proceed' };
     for (const [bindings, code] of [
@@ -490,12 +507,19 @@ describe('Phase 9.1 Forum Threads, Typed Inputs, Execution Contracts, Mode Fenci
     }
     stateStore.updateSessionStatus('worker', { status: 'idle' });
     assert.equal((await callOp(cp, 'forum.threads.admitContract', { threadId, activeSessionId: 'worker' }, actor)).executionStatus, 'running');
+    const plan = await callOp(cp, 'forum.threads.create', { title: 'Read-only plan', mode: 'Plan' }, actor);
+    stateStore.upsertSession({ sessionId: 'writable', machineId: 'worker-host', owner: 'operator', status: 'active', metadata: { readOnly: true } });
+    assert.equal((await statusChange('forum.threads.admitContract', { threadId: plan.threadId, activeSessionId: 'writable' })).code, 'forbidden');
+    assert.equal((await statusChange('forum.threads.admitContract', { threadId: plan.threadId, venuePolicy: { readOnly: false } })).code, 'forbidden');
+    const readOnly = await callOp(cp, 'forum.threads.admitContract', { threadId: plan.threadId }, actor);
+    assert.equal(readOnly.executionStatus, 'queued');
+    assert.equal(readOnly.contract.readOnly, true);
   });
 
   test('Required Steering Card answers must remain non-empty after normalization', async t => {
     const forum = openForumStore(':memory:');
     t.after(() => forum.close());
-    const { threadId } = forum.createThread({ title: 'Required decisions', mode: 'Plan' });
+    const { threadId } = forum.createThread({ title: 'Required decisions', mode: 'Autopilot' });
     forum.admitExecutionContract({ threadId, activeSessionId: 'worker' });
     const { card: { cardId } } = await forum.emitSteeringCard({
       threadId, ...cardDetails, suspendWorkerFn: () => true,
@@ -518,14 +542,15 @@ describe('Phase 9.1 Forum Threads, Typed Inputs, Execution Contracts, Mode Fenci
     const forum = openForumStore(':memory:');
     t.after(() => forum.close());
     const first = forum.createThread({ title: 'First contract', mode: 'Autopilot' });
-    const second = forum.createThread({ title: 'Second contract', mode: 'Plan' });
+    const second = forum.createThread({ title: 'Second contract', mode: 'Autopilot' });
     const admitSecond = () => forum.admitExecutionContract({ threadId: second.threadId, activeSessionId: 'worker' });
     forum.admitExecutionContract({ threadId: first.threadId, activeSessionId: 'worker' });
     assert.throws(admitSecond, { code: 'conflict' });
     await forum.setThreadMode({ threadId: first.threadId, mode: 'Plan', stopActiveWritersFn: () => false });
     assert.throws(admitSecond, { code: 'conflict' });
     await forum.setThreadMode({ threadId: first.threadId, mode: 'Plan', stopActiveWritersFn: () => true });
-    assert.equal(admitSecond().activeSessionId, 'worker');
+    assert.throws(admitSecond, { code: 'conflict' });
+    assert.equal(forum.admitExecutionContract({ threadId: second.threadId, activeSessionId: 'new-worker' }).activeSessionId, 'new-worker');
   });
 
   test('[os-boundary] Expired Gateway writer cannot commit Forum writes or a pending suspension completion', async t => {
@@ -535,6 +560,12 @@ describe('Phase 9.1 Forum Threads, Typed Inputs, Execution Contracts, Mode Fenci
     const first = createGatewayHub({ stateStore: createGatewayStateStore(options), closeStateStore: true, verifyAuth: () => null });
     const socketClosed = hub => hub.close();
     t.after(() => socketClosed(first));
+    const standby = createGatewayStateStore({ ...options, standby: true });
+    try {
+      assert.throws(() => standby.createBackup('standby', { forumStore: first.forumStore }), { code: 'standby-writer' });
+    } finally {
+      standby.close();
+    }
     const { threadId } = first.forumStore.createThread({ title: 'Fenced writer', mode: 'Autopilot' });
     first.forumStore.admitExecutionContract({ threadId, activeSessionId: 'old-worker' });
     const began = Promise.withResolvers();
@@ -550,6 +581,7 @@ describe('Phase 9.1 Forum Threads, Typed Inputs, Execution Contracts, Mode Fenci
     confirmation.resolve(true);
     assert.equal(first.stateStore.standby, false);
     assert.throws(() => first.forumStore.createThread({ title: 'Stale write' }), { code: 'concurrent-writer' });
+    assert.throws(() => first.stateStore.createBackup('stale', { forumStore: first.forumStore }), { code: 'concurrent-writer' });
     await rejectedStop;
     assert.equal(next.forumStore.getThread(threadId).activeSessionId, 'old-worker');
     const settled = await next.forumStore.setThreadMode({ threadId, mode: 'Plan', stopActiveWritersFn: () => true });
@@ -559,6 +591,7 @@ describe('Phase 9.1 Forum Threads, Typed Inputs, Execution Contracts, Mode Fenci
   test('Serve resolves the custom Forum database path, with the flag overriding config', () => {
     assert.equal(resolveForumStorePath(undefined, 'restored.sqlite'), resolve('restored.sqlite'));
     assert.equal(resolveForumStorePath('override.sqlite', 'restored.sqlite'), resolve('override.sqlite'));
+    assert.equal(resolveForumStorePath('override.sqlite', true), resolve('override.sqlite'));
     assert.equal(resolveForumStorePath(), null);
     assert.throws(() => resolveForumStorePath(true), /must be a non-empty string/u);
   });

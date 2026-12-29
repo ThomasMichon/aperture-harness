@@ -317,6 +317,12 @@ export function openForumStore(dbPath, {
       created_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_forum_active_session ON forum_threads(active_session_id) WHERE active_session_id IS NOT NULL;
+    CREATE TABLE IF NOT EXISTS forum_worker_bindings (
+      session_id TEXT PRIMARY KEY,
+      thread_id TEXT NOT NULL,
+      execution_revision INTEGER NOT NULL,
+      mode TEXT NOT NULL
+    );
     CREATE INDEX IF NOT EXISTS idx_forum_inputs_thread ON forum_inputs(thread_id, seq);
     CREATE TABLE IF NOT EXISTS forum_attachments (
       attachment_id TEXT PRIMARY KEY,
@@ -423,6 +429,25 @@ export function openForumStore(dbPath, {
   function getThread(threadId) {
     const row = db.prepare('SELECT doc_json FROM forum_threads WHERE thread_id = ?').get(assertSafeId(threadId, 'threadId'));
     return row ? JSON.parse(String(row.doc_json)) : null;
+  }
+
+  function getWorkerBinding(sessionId) {
+    const sid = assertSafeId(sessionId, 'sessionId');
+    const binding = db.prepare('SELECT thread_id AS threadId, execution_revision AS executionRevision, mode FROM forum_worker_bindings WHERE session_id = ?')
+      .get(sid);
+    if (binding) return { ...binding };
+    const threads = db.prepare('SELECT doc_json FROM forum_threads WHERE active_session_id = ? LIMIT 2').all(sid);
+    if (threads.length > 1) throw makeError('conflict', 'Session has multiple Forum Thread bindings');
+    if (!threads.length) return null;
+    const thread = JSON.parse(threads[0].doc_json);
+    return { threadId: thread.threadId, executionRevision: thread.contract?.executionRevision, mode: thread.contract?.mode };
+  }
+
+  function rememberWorkerBinding(thread) {
+    if (thread.activeSessionId && thread.contract) {
+      db.prepare('INSERT OR IGNORE INTO forum_worker_bindings VALUES (?, ?, ?, ?)')
+        .run(thread.activeSessionId, thread.threadId, thread.contract.executionRevision, thread.contract.mode);
+    }
   }
 
   function saveThread(doc) {
@@ -788,26 +813,32 @@ export function openForumStore(dbPath, {
         throw makeError('conflict', 'Cannot admit a new contract while an existing worker is bound; fence it first');
       }
       const worker = activeSessionId ? assertSafeId(activeSessionId, 'activeSessionId') : null;
+      // Active Host sessions use approve-all permissions; a Session metadata flag is not isolation.
+      if (thr.mode === 'Plan' && (worker || venuePolicy?.readOnly === false)) {
+        throw makeError('forbidden', 'Plan requires a read-only worker; this Host cannot run Plan on an active Session or grant writable Venues');
+      }
       if (worker) {
         validateActiveSessionFn?.(worker);
         const existing = db.prepare('SELECT thread_id FROM forum_threads WHERE active_session_id = ? AND thread_id <> ? LIMIT 1')
           .get(worker, thr.threadId);
         if (existing) throw makeError('conflict', 'Session is already bound to another Forum Thread');
+        if (getWorkerBinding(worker)) throw makeError('conflict', 'Forum worker Sessions cannot be reused for another execution revision');
       }
       const nextExecRev = thr.executionStatus === 'unadmitted' ? thr.executionRevision : thr.executionRevision + 1;
       supersedeWorkerBlockingCards(thr.threadId, thr.executionRevision, 'superseded-by-contract', nowIso);
       const contract = {
         executionRevision: nextExecRev,
         mode: thr.mode,
+        readOnly: thr.mode === 'Plan',
         exitCriteria: Array.isArray(exitCriteria) ? exitCriteria.slice(0, 50) : [],
-        venuePolicy: isPlainObject(venuePolicy) ? venuePolicy : {},
+        venuePolicy: { ...(isPlainObject(venuePolicy) ? venuePolicy : {}), ...(thr.mode === 'Plan' ? { readOnly: true } : {}) },
         dependsOn: Array.isArray(dependsOn) ? dependsOn.map(d => assertSafeId(d, 'dependsOn')) : [],
         childSuccessPredicate: typeof childSuccessPredicate === 'string' ? childSuccessPredicate.trim().slice(0, 500) : null,
         budgetUsd: budgetUsd !== null ? Number(budgetUsd) : null,
         admittedBy: String(actor || 'moderator'),
         admittedAt: nowIso,
       };
-      return saveThread({
+      const admitted = saveThread({
         ...thr,
         conversationStatus: 'triaged',
         executionStatus: activeSessionId ? 'running' : 'queued',
@@ -820,6 +851,8 @@ export function openForumStore(dbPath, {
         custodyUnresolved: Boolean(thr.custodyRetained || thr.custodyUnresolved),
         updatedAt: nowIso,
       });
+      rememberWorkerBinding(admitted);
+      return admitted;
     });
     if (!replayed) emit('forum.contract.admitted', { threadId, executionRevision: result.executionRevision, mode: result.mode });
     return result;
@@ -880,6 +913,7 @@ export function openForumStore(dbPath, {
   }
 
   function revokeWriters(thread, nowIso, writerFence) {
+    rememberWorkerBinding(thread);
     return {
       mutationGrantsRevokedAt: nowIso,
       quiescenceState: thread.activeSessionId ? 'pending-quiescence' : 'quiescent',
@@ -1465,6 +1499,7 @@ export function openForumStore(dbPath, {
     dbPath,
     createThread,
     getThread,
+    getWorkerBinding,
     bindWriterLease,
     listThreads,
     listInputs,
