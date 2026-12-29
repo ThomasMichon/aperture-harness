@@ -741,6 +741,9 @@ export function createGatewayHub({
         } : {}),
         stopAttributablePids: (req) => call(instancePayload('compute.stopPids', req)),
         stopPriorProcesses: (req) => call(instancePayload('compute.stopPids', req)),
+        ...(liveProv.capabilities.includes('compute.custody.verify/1') ? {
+          verifyCustody: req => call(instancePayload('compute.verifyCustody', req), 'compute.custody.verify/1'),
+        } : {}),
       };
     };
 

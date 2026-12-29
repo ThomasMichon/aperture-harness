@@ -769,7 +769,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
     op: 'compute.custody.settle',
     mcpName: 'aperture_compute_custody_settle',
     mutating: true,
-    description: 'Settle a retained dirty sub-venue worktree custody record once cleaned or relocated.',
+    description: 'Settle retained dirty workspace custody after the creating compute provider verifies cleanup or durable relocation.',
     inputSchema: {
       type: 'object',
       required: ['custodyId'],
@@ -3914,11 +3914,17 @@ export function createControlPlane({
             throw new StateStoreError('forbidden', `Sub-venue custody "${params.custodyId}" belongs to another principal; admin or lease owner required`);
           }
           const inst = pools.getInstance(custody.instanceId);
-          if (inst?.metadata?.providerMachineId) {
-            assertMachineAuthorized(inst.metadata.providerMachineId, actor, admin);
-          }
+          const machineId = inst?.metadata?.providerMachineId || null;
+          if (machineId) assertMachineAuthorized(machineId, actor, admin);
+          const driver = inst?.profileId ? getComputeDriver?.(inst.profileId, {
+            actor, providerMachineId: machineId, driverRole: inst.metadata?.driverRole || null, engine: inst.engine,
+          }) : null;
           store.assertWritable();
-          result = pools.settleSubVenueCustody(params.custodyId, { reason: params.reason, assertWritable: store.assertWritable });
+          result = await pools.settleSubVenueCustody(params.custodyId, {
+            reason: params.reason,
+            assertWritable: store.assertWritable,
+            verifyCustody: typeof driver?.verifyCustody === 'function' ? req => driver.verifyCustody(req) : null,
+          });
           emitChange('compute.custody.settled', { custodyId: params.custodyId });
           break;
         }
@@ -4306,7 +4312,7 @@ export function createGatewayControlClient({
     // Provision retries and shared release can each make two serial provider calls.
     const defaultOpTimeout = op === 'compute.provision' || op === 'compute.lease.release'
       ? Math.max(timeoutMs, 125_000)
-      : ['venues.provision', 'venue.commission', 'compute.lease.exclusive', 'compute.lease.subvenue', 'rollout.pause', 'rollout.resume'].includes(op)
+      : ['venues.provision', 'venue.commission', 'compute.lease.exclusive', 'compute.lease.subvenue', 'compute.custody.settle', 'rollout.pause', 'rollout.resume'].includes(op)
       ? Math.max(timeoutMs, 65_000)
       : (op === 'sessions.send' && params.wait === true)
         ? Math.max(timeoutMs, (Number.isInteger(params.timeoutMs) ? params.timeoutMs : 60_000) + 10_000)

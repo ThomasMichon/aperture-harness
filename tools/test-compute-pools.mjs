@@ -15,6 +15,15 @@ import { listControlMcpTools } from '../modules/gateway/control-mcp.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
 import { createGatewayStateStore, StateStoreError } from '../modules/gateway/state-store.mjs';
 
+async function recordPriorProcesses(store, instanceId, pids) {
+  const { trustScope, dataScope, credentialScope } = store.getInstance(instanceId);
+  const { lease } = await store.acquireExclusiveLease({ instanceId, ownerId: 'prior-owner', trustScope, dataScope, credentialScope });
+  for (const pid of pids) store.registerLeaseProcess(lease.leaseId, pid, lease);
+  await store.releaseLease({ leaseId: lease.leaseId, dirtyState: 'clean', stopAttributablePids: async () => {} });
+  store.registerInstance({ instanceId, activeProcesses: pids });
+  return lease;
+}
+
 describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Reuse Pools', () => {
   test('Tier A autonomous provisioning, Tier B quota/grant Steering Card gating, and Tier C crash-before-handle reconciliation (zero duplicate billable creates)', async () => {
     let clock = Date.parse('2026-12-28T12:00:00.000Z');
@@ -298,7 +307,9 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
       }), /unsettled dirty sibling worktree custody/iu);
 
       // Settle sub2's dirty custody -> Exclusive Commandeer now succeeds and advances incarnation, fencing old handles!
-      store.settleSubVenueCustody(sub2.lease.custodyId, { reason: 'pushed-and-cleaned' });
+      await store.settleSubVenueCustody(sub2.lease.custodyId, {
+        reason: 'pushed-and-cleaned', verifyCustody: async () => ({ workspaceClean: true }),
+      });
       const ex1 = await store.acquireExclusiveLease({
         instanceId: 'pool-pod-1',
         ownerId: 'sess-exclusive',
@@ -427,8 +438,13 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
         trustScope: 't1',
         dataScope: 'd1',
         credentialScope: 'c1',
-        activeProcesses: [4242],
       });
+      const { lease: prior } = await store.acquireExclusiveLease({
+        instanceId: 'inst-race-1', ownerId: 'prior-owner', trustScope: 't1', dataScope: 'd1', credentialScope: 'c1',
+      });
+      store.registerLeaseProcess(prior.leaseId, 4242, prior);
+      await store.releaseLease({ leaseId: prior.leaseId, dirtyState: 'clean', stopAttributablePids: async () => {} });
+      store.registerInstance({ instanceId: 'inst-race-1', activeProcesses: [4242] });
       let subVenueErr = null;
       const exTakeover = await store.acquireExclusiveLease({
         instanceId: 'inst-race-1',
@@ -657,7 +673,7 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     pools.upsertProfile({ profileId });
     pools.registerInstance({ instanceId: 'pool', profileId });
     const { lease } = await pools.acquireExclusiveLease({ instanceId: 'pool', ownerId: actor.principal });
-    pools.registerInstance({ instanceId: 'dirty' });
+    pools.registerInstance({ instanceId: 'dirty', profileId });
     const dirty = await pools.acquireExclusiveLease({ instanceId: 'dirty', ownerId: actor.principal });
     const { custodyId } = await pools.releaseLease({ leaseId: dirty.lease.leaseId, dirtyState: 'dirty' });
     const revoked = () => { throw new StateStoreError('concurrent-writer', 'Writer lease expired'); };
@@ -693,7 +709,10 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
       ['compute.custody.settle', { custodyId }, () => pools.getCustody(custodyId).status, 'unsettled-dirty', 'settled'],
     ]) {
       const { assertWritable, verify } = fence(read, before, after);
-      const control = createControlPlane({ stateStore: { ...stateStore, assertWritable }, getComputePoolStore: () => pools });
+      const control = createControlPlane({
+        stateStore: { ...stateStore, assertWritable }, getComputePoolStore: () => pools,
+        getComputeDriver: () => ({ verifyCustody: async () => ({ workspaceClean: true }) }),
+      });
       assert.equal((await control.dispatch({ op, params }, actor)).code, 'concurrent-writer', op);
       verify();
     }
@@ -815,7 +834,13 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     try {
       const instanceId = 'takeover';
       const request = { instanceId, ownerId: 'original-owner', idempotencyKey: 'takeover-key' };
+      store.registerInstance({ instanceId });
       store.registerInstance({ instanceId, activeProcesses: [4321] });
+      await assert.rejects(store.acquireExclusiveLease({
+        ...request, stopPriorProcesses: () => assert.fail('Unattributed PIDs must not be sent to the driver'),
+      }), { code: 'prior-processes-unattributed' });
+      store.registerInstance({ instanceId, activeProcesses: [] });
+      const prior = await recordPriorProcesses(store, instanceId, [4321]);
       await assert.rejects(store.acquireExclusiveLease({
         ...request, idempotencyKey: ' ', stopPriorProcesses: () => assert.fail('Unkeyed takeover must not stop processes'),
       }), { code: 'invalid-input' });
@@ -839,7 +864,9 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
         store.acquireExclusiveLease({ ...request, stopPriorProcesses }),
         store.acquireExclusiveLease({ ...request, stopPriorProcesses }),
       ]);
-      assert.deepEqual(calls, [{ instanceId, pids: [4321] }]);
+      assert.deepEqual(calls, [{
+        instanceId, pids: [4321], leaseId: prior.leaseId, fenceToken: prior.fenceToken, incarnation: prior.incarnation,
+      }]);
       assert.equal(acquired.lease.leaseId, reservation.leaseId);
       assert.equal(acquired.lease.status, 'active');
       assert.equal(acquired.instance.incarnation, reservation.incarnation + 1);
@@ -913,7 +940,8 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
       });
       for (const role of [driverRole, 'replacement-driver']) {
         await connector.registerProvider({
-          service: 'compute-driver', role, generation: 2, capabilities: ['compute.subvenue/1', 'compute.subvenue.verified-clean/1'],
+          service: 'compute-driver', role, generation: 2,
+          capabilities: ['compute.subvenue/1', 'compute.subvenue.verified-clean/1', 'compute.custody.verify/1'],
           onStream: async stream => {
             let request = '';
             stream.onData(chunk => {
@@ -929,6 +957,7 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
                 'compute.stopPids': {},
                 'compute.createSubVenue': { status: 'ready' },
                 'compute.releaseSubVenue': { status: 'released', workspaceClean: true },
+                'compute.verifyCustody': { workspaceClean: true },
               }[op];
               stream.write(Buffer.from(`${JSON.stringify({ ok: true, result })}\n`));
             });
@@ -968,7 +997,7 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
       assert.deepEqual(instance.metadata, { providerMachineId, driverRole });
 
       const { instanceId } = instance;
-      store.registerInstance({ instanceId, activeProcesses: [4321] });
+      const prior = await recordPriorProcesses(store, instanceId, [4321]);
       const { lease } = await control.call('compute.lease.exclusive', { instanceId, idempotencyKey: 'lease-key', trustScope: 'original-trust' });
       const { leaseId, fenceToken } = lease;
       await assert.rejects(control.call('compute.lease.registerProcess', { leaseId, fenceToken: 'wrong-fence', pid: 4322 }), { code: 'conflict' });
@@ -980,8 +1009,9 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
       const sub = await control.call('compute.lease.subvenue', request);
       assert.equal(sub.lease.status, 'active');
       assert.equal((await control.call('compute.lease.subvenue', request)).lease.leaseId, sub.lease.leaseId);
-      const released = await control.call('compute.lease.release', { leaseId: sub.lease.leaseId, dirtyState: 'clean' });
-      assert.equal(released.disposable, true);
+      const released = await control.call('compute.lease.release', { leaseId: sub.lease.leaseId, dirtyState: 'dirty' });
+      assert.equal(released.custodyRetained, true);
+      assert.equal((await control.call('compute.custody.settle', { custodyId: released.custodyId })).status, 'settled');
       assert.deepEqual(ops.map(({ role, op }) => [role, op]), [
         [driverRole, 'compute.create'],
         [driverRole, 'compute.lookup'],
@@ -990,6 +1020,7 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
         [driverRole, 'compute.stopPids'],
         [driverRole, 'compute.createSubVenue'],
         [driverRole, 'compute.releaseSubVenue'],
+        [driverRole, 'compute.verifyCustody'],
       ]);
       assert.deepEqual(ops.filter(({ op }) => op === 'compute.stopPids').map(({ pids, providerHandle }) => [pids, providerHandle]), [
         [[4321], 'original-vm'],
@@ -997,10 +1028,15 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
       ]);
       assert.deepEqual(ops[2].profile, ops[0].profile);
       assert.equal(ops[4].fenceToken, fenceToken);
+      assert.equal(ops[3].leaseId, prior.leaseId);
+      assert.equal(ops[3].fenceToken, prior.fenceToken);
+      assert.equal(ops[3].incarnation, prior.incarnation);
       assert.equal(ops[5].workspacePath, sub.lease.workspacePath);
       assert.equal(ops[6].assignedPort, sub.lease.assignedPort);
-      assert.equal(ops[6].preserveWorkspace, false);
-      assert.equal(ops[6].verifyCleanliness, true);
+      assert.equal(ops[6].preserveWorkspace, true);
+      assert.equal(ops[7].custodyId, released.custodyId);
+      assert.equal(ops[7].leaseId, sub.lease.leaseId);
+      assert.equal(ops[7].fenceToken, sub.lease.fenceToken);
       assert.equal(staleCalls, 0);
     } finally {
       control.close();
@@ -1650,8 +1686,9 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     const scope = { ownerId: actor.principal };
     pools.upsertProfile({ profileId });
     for (const instanceId of ['takeover', 'materialize', 'cleanup', 'teardown']) {
-      pools.registerInstance({ instanceId, profileId, activeProcesses: instanceId === 'takeover' ? [4321] : [] });
+      pools.registerInstance({ instanceId, profileId });
     }
+    await recordPriorProcesses(pools, 'takeover', [4321]);
     const { lease: cleanup } = await pools.acquireExclusiveLease({ instanceId: 'cleanup', ...scope });
     pools.registerLeaseProcess(cleanup.leaseId, 4322, cleanup);
     const subRequest = { threadId: 'thread', accountBinding: 'vault:github/team', idempotencyKey: 'shared-key' };
@@ -2116,7 +2153,21 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
       });
       assert.equal(result.disposable, false);
       assert.equal(pools.getCustody(lease.custodyId).status, 'unsettled-dirty');
+      await assert.rejects(pools.settleSubVenueCustody(lease.custodyId), { code: 'custody-unverified' });
+      await assert.rejects(pools.settleSubVenueCustody(lease.custodyId, {
+        verifyCustody: async () => ({ relocated: true }),
+      }), { code: 'custody-unverified' });
       await assert.rejects(pools.acquireExclusiveLease({ instanceId: name, ownerId: request.ownerId }), { code: 'unsettled-sibling-custody' });
+      const verified = await pools.settleSubVenueCustody(lease.custodyId, {
+        verifyCustody: async input => {
+          assert.equal(input.leaseId, lease.leaseId);
+          assert.equal(input.fenceToken, lease.fenceToken);
+          assert.equal(input.workspacePath, lease.workspacePath);
+          return { relocated: true, relocationRef: 'retained-worktree-01' };
+        },
+      });
+      assert.equal(verified.status, 'settled');
+      assert.equal((await pools.acquireExclusiveLease({ instanceId: name, ownerId: request.ownerId })).lease.status, 'active');
     }
   });
 

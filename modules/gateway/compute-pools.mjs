@@ -1308,6 +1308,29 @@ export function openComputePoolStore(dbPath = ':memory:', {
     return { ...JSON.parse(String(row.doc_json)), status: row.status };
   }
 
+  function attributePriorPids(instance, pids) {
+    const requested = new Set(pids);
+    const unassigned = new Set(pids);
+    const groups = [];
+    if (!unassigned.size) return groups;
+    const previous = db.prepare(`
+      SELECT lease_id, fence_token, incarnation, doc_json FROM compute_leases
+      WHERE instance_id = ? AND incarnation = ? AND status = 'released'
+    `).all(instance.instanceId, instance.incarnation);
+    for (const row of previous) {
+      const recorded = JSON.parse(String(row.doc_json)).releasedPids || [];
+      const matching = recorded.filter(pid => requested.has(pid));
+      if (matching.some(pid => !unassigned.delete(pid))) {
+        throw makeError('prior-processes-unattributed', 'Prior PID attribution is ambiguous; use fresh compute');
+      }
+      if (matching.length) groups.push({
+        leaseId: row.lease_id, fenceToken: row.fence_token, incarnation: Number(row.incarnation), pids: matching,
+      });
+    }
+    if (unassigned.size) throw makeError('prior-processes-unattributed', 'Prior PIDs lack lease attribution; use fresh compute');
+    return groups;
+  }
+
   function getCustody(custodyId) {
     const r = db.prepare('SELECT * FROM subvenue_custody WHERE custody_id = ?').get(assertSafeId(custodyId, 'custodyId'));
     if (!r) return null;
@@ -1355,7 +1378,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
     const scopedLeaseKey = rawLeaseKey ? `${safeOwner}\0${rawLeaseKey}` : null;
 
     function activateLease(freshInst, reservation) {
-      const { priorPids, ...lease } = reservation;
+      const { priorPids, priorProcessGroups, ...lease } = reservation;
       const nextIncarnation = reservation.incarnation + 1;
       const nowIso = currentIso();
       const updatedInst = { ...freshInst, mode: 'exclusive', incarnation: nextIncarnation, activeProcesses: [], updatedAt: nowIso };
@@ -1416,6 +1439,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
       if (priorPids.length > 0 && typeof stopPriorProcesses !== 'function') {
         throw makeError('prior-processes-active', `Cannot commandeer "${instanceId}": ${priorPids.length} prior process(es) still active and no stopPriorProcesses verifier supplied`);
       }
+      const priorProcessGroups = attributePriorPids(freshInst, priorPids);
 
       const nowIso = currentIso();
       const reservation = {
@@ -1430,6 +1454,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
         status: 'commandeering',
         trackedPids: [],
         priorPids,
+        priorProcessGroups,
         createdAt: nowIso,
         updatedAt: nowIso,
       };
@@ -1449,7 +1474,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
     }
 
     const { reservation } = reserved;
-    const { leaseId, priorPids } = reservation;
+    const { leaseId, priorProcessGroups } = reservation;
     if (inProcessCommandeeringLeases.has(leaseId)) {
       const result = await whileWritable(assertWritable, () => inProcessCommandeeringLeases.get(leaseId));
       return { ...result, deduplicated: true };
@@ -1457,10 +1482,15 @@ export function openComputePoolStore(dbPath = ':memory:', {
     if (typeof stopPriorProcesses !== 'function') {
       throw makeError('prior-processes-active', `Cannot resume commandeering "${instanceId}" without a stopPriorProcesses verifier`);
     }
+    if (!priorProcessGroups?.length) {
+      throw makeError('prior-processes-unattributed', 'This reservation lacks prior lease attribution; verify processes before reusing compute');
+    }
 
     const takeover = Promise.resolve().then(async () => {
       try {
-        await whileWritable(assertWritable, () => stopPriorProcesses({ instanceId, pids: priorPids }));
+        for (const group of priorProcessGroups) {
+          await whileWritable(assertWritable, () => stopPriorProcesses({ instanceId, ...group }));
+        }
         const result = transaction(() => {
           const freshInst = getInstance(instanceId);
           if (!freshInst) throw makeError('not-found', `Compute instance not found: ${instanceId}`);
@@ -1809,6 +1839,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
         ...lease,
         status: 'released',
         trackedPids: [],
+        releasedPids: trackedPids,
         disposable: isClean,
         custodyRetained: isDirty,
         ...(retainedCustodyId ? { custodyId: retainedCustodyId } : {}),
@@ -1839,9 +1870,29 @@ export function openComputePoolStore(dbPath = ':memory:', {
     }
   }
 
-  function settleSubVenueCustody(custodyId, { reason = 'settled-or-relocated', assertWritable } = {}) {
+  async function settleSubVenueCustody(custodyId, { reason = 'settled-or-relocated', verifyCustody, assertWritable = () => {} } = {}) {
+    assertWritable();
     const id = assertSafeId(custodyId, 'custodyId');
+    const custody = getCustody(id);
+    if (!custody) throw makeError('not-found', `Sub-venue custody not found: ${id}`);
+    if (custody.status === 'settled') return { custodyId: id, status: 'settled', alreadySettled: true };
+    const lease = custody.leaseId ? getLease(custody.leaseId) : null;
+    if (custody.status !== 'unsettled-dirty' || lease?.status !== 'released' || typeof verifyCustody !== 'function') {
+      throw makeError('custody-unverified', 'Dirty workspace custody requires verification by the creating compute provider');
+    }
+    const evidence = await whileWritable(assertWritable, () => verifyCustody({
+      custodyId: id, instanceId: custody.instanceId, leaseId: lease.leaseId,
+      fenceToken: lease.fenceToken, incarnation: lease.incarnation, workspacePath: custody.workspacePath,
+    }));
+    const verified = evidence?.workspaceClean === true
+      || (evidence?.relocated === true && typeof evidence.relocationRef === 'string' && evidence.relocationRef.trim());
+    if (!verified) throw makeError('custody-unverified', 'The provider did not verify cleanup or durable relocation');
     return transaction(() => {
+      const current = getCustody(id);
+      if (current?.status === 'settled') return { custodyId: id, status: 'settled', alreadySettled: true };
+      if (JSON.stringify(current) !== JSON.stringify(custody)) {
+        throw makeError('conflict', 'Workspace custody changed during verification; retry settlement');
+      }
       const nowIso = currentIso();
       const updated = db.prepare("UPDATE subvenue_custody SET dirty_state = 'clean', status = 'settled', updated_at = ? WHERE custody_id = ?")
         .run(nowIso, id);
