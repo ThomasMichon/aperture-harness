@@ -1158,6 +1158,13 @@ function createAdoAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, re
         reviewAuthor ||= author?.uniqueName || author?.displayName || cred.username || null;
         authorIsBot ||= Boolean(author?.isContainer);
       };
+      const commentAuthor = thread => {
+        const author = thread?.comments?.[0]?.author;
+        return {
+          author: author?.uniqueName || author?.displayName || reviewAuthor || 'unknown',
+          isBot: author ? Boolean(author.isContainer || thread.comments[0].commentType === 'system') : authorIsBot,
+        };
+      };
       if (body) {
         const t = await checkpoint('body', () => requestJson(fetchFn, `${base}/pullrequests/${number}/threads?api-version=7.1`, {
           method: 'POST',
@@ -1175,8 +1182,7 @@ function createAdoAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, re
           blocking: verdict === 'request-changes',
           comments: [{
             commentId: String(t?.comments?.[0]?.id || `c-${Date.now()}`),
-            author: reviewAuthor || 'unknown',
-            isBot: authorIsBot,
+            ...commentAuthor(t),
             body,
             createdAt: t?.publishedDate || new Date().toISOString(),
           }],
@@ -1205,8 +1211,7 @@ function createAdoAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, re
           blocking: isBlocking,
           comments: [{
             commentId: String(t?.comments?.[0]?.id || `c-${Date.now()}`),
-            author: reviewAuthor || 'unknown',
-            isBot: authorIsBot,
+            ...commentAuthor(t),
             body: ic.body.trim(),
             createdAt: t?.publishedDate || new Date().toISOString(),
           }],
@@ -1457,10 +1462,13 @@ function createGiteaAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, 
         createdAt: data?.created_at || new Date().toISOString(),
       };
     },
-    async resolveThread(_repo, _number, { threadId, resolved = true }) {
+    async resolveThread(repo, number, { threadId, resolved = true, explicitBinding = null }) {
       if (!/^gt-(?:disc|rev-thr)-\d+$/u.test(threadId)) {
         throw Object.assign(new Error('Refresh the pull request to obtain a stable Gitea thread ID before resolving it'), { code: 'unsupported-operation' });
       }
+      const { headers } = authContextFor(repo, explicitBinding);
+      const base = buildApiBaseUrl(repo);
+      await requestJson(fetchFn, `${base}/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.repo)}/pulls/${number}`, { headers });
       // Normalized fallback persisted by stable threadId in Gateway store when Gitea lacks native thread resolution.
       return { threadId, resolved: Boolean(resolved), fallbackNormalized: true };
     },
@@ -1492,22 +1500,32 @@ function createGiteaAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, 
       let createdThreads = [];
       if (formattedComments.length > 0 && data?.id !== undefined && data?.id !== null) {
         const postedComments = await requestPaginatedItems(fetchFn, `${root}/pulls/${number}/reviews/${encodeURIComponent(data.id)}/comments`, { headers }).catch(() => []);
-        createdThreads = postedComments.map(c => ({
-          threadId: `gt-rev-thr-${c.id}`,
-          kind: 'inline',
-          resolved: Boolean(c.resolved),
-          rawStatus: c.resolved ? 'resolved' : 'active',
-          path: c.path || null,
-          line: Number.isInteger(c.line) ? c.line : (Number.isInteger(c.position) ? c.position : null),
-          blocking: verdict === 'request-changes' || !c.resolved,
-          comments: [{
-            commentId: String(c.id),
-            author: c.user?.login || author || 'unknown',
-            isBot: Boolean(c.user?.is_bot ?? authorIsBot),
-            body: c.body || '',
-            createdAt: c.created_at || data?.submitted_at || new Date().toISOString(),
-          }],
-        }));
+        const unmatched = new Set(formattedComments.keys());
+        createdThreads = postedComments.map(c => {
+          const line = [c.line, c.position, c.original_position].find(Number.isInteger) ?? null;
+          const index = [...unmatched].find(i => {
+            const submitted = formattedComments[i];
+            return submitted.path === c.path && submitted.new_position === line && submitted.body === c.body;
+          });
+          if (index !== undefined) unmatched.delete(index);
+          const explicitBlocking = index === undefined ? undefined : comments[index].blocking;
+          return {
+            threadId: `gt-rev-thr-${c.id}`,
+            kind: 'inline',
+            resolved: Boolean(c.resolved),
+            rawStatus: c.resolved ? 'resolved' : 'active',
+            path: c.path || null,
+            line,
+            blocking: typeof explicitBlocking === 'boolean' ? explicitBlocking : (verdict === 'request-changes' || !c.resolved),
+            comments: [{
+              commentId: String(c.id),
+              author: c.user?.login || author || 'unknown',
+              isBot: Boolean(c.user?.is_bot ?? authorIsBot),
+              body: c.body || '',
+              createdAt: c.created_at || data?.submitted_at || new Date().toISOString(),
+            }],
+          };
+        });
       }
       return {
         reviewId: String(data?.id || `rev-${Date.now()}`),

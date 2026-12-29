@@ -3566,6 +3566,7 @@ export function createControlPlane({
             resolved: params.resolved !== false,
             actor: actor.principal,
             idempotencyKey: params.idempotencyKey,
+            authorizeClaim: authorizePrClaim,
           });
           emitChange('pr.thread.resolved', { prId: result.pr.prId, threadId: result.thread.threadId, resolved: result.thread.resolved });
           break;

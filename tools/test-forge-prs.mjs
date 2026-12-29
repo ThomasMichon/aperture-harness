@@ -51,6 +51,19 @@ test('repository URL errors never echo credentials and Vault IDs retain case', (
   assert.throws(() => assertSafeVaultBindingId('vault:GitHub/Personal'), /binding identifier/u);
 });
 
+test('encoded clone suffixes normalize before binding and repository identity are selected', () => {
+  for (const url of [
+    'https://github.com/example/App',
+    'https://dev.azure.com/example/project/_git/App',
+  ]) {
+    const expected = normalizeForgeRepo(url);
+    assert.equal(normalizeForgeRepo(`${url}.git`).repoKey, expected.repoKey);
+    assert.equal(normalizeForgeRepo(`${url}%2Egit/`).cloneUrl, expected.cloneUrl);
+    assert.equal(normalizeForgeRepo(`${expected.repoKey}%2egit`).repoKey, expected.repoKey);
+    assert.throws(() => normalizeForgeRepo(`${url}%2Fother%2Egit`), /path segment/u);
+  }
+});
+
 test('partial project updates preserve the display name', () => {
   const store = openForgeStore();
   try {
@@ -74,6 +87,34 @@ test('project descriptors preserve forge defaults and qualified public URLs do n
     await store.openPr({ ...args, body: 'Public URL: https://github.com/example/app' });
     await assert.rejects(store.openPr({ ...args, body: 'Private URL: https://code.example.org/example/app' }), { code: 'visibility-violation' });
     await assert.rejects(store.openPr({ ...args, body: 'Ambiguous slug: example/app' }), { code: 'visibility-violation' });
+  } finally { store.close(); }
+});
+
+test('public PRs reject private canonical PR IDs and bare ADO slugs without conflating Gitea mount case', async () => {
+  const store = openForgeStore(':memory:', { allowOfflineSimulation: true });
+  const privateAdo = normalizeForgeRepo('https://dev.azure.com/example/web/_git/private-app');
+  const upperMount = normalizeForgeRepo('https://forge.example.org/ForgeA/team/service', { defaultForgeKind: 'gitea' });
+  const lowerMount = normalizeForgeRepo('https://forge.example.org/forgea/team/service', { defaultForgeKind: 'gitea' });
+  try {
+    store.upsertRepo({ ...github, visibility: 'public' });
+    store.upsertRepo({ ...privateAdo, visibility: 'private' });
+    store.upsertRepo({ ...upperMount, visibility: 'private' });
+    store.upsertRepo({ ...lowerMount, visibility: 'public' });
+    const open = body => store.openPr({ repo: github.repoKey, title: 'Feature', headRef: 'feature', body });
+    for (const ref of [
+      normalizePrId(privateAdo, 88).prId, privateAdo.slug.toUpperCase(),
+      normalizePrId(upperMount, 2).prId, upperMount.repoKey,
+      'https://FORGE.example.org/ForgeA/TEAM/Service%2Egit',
+      'forge.example.org:ForgeA/TEAM/Service',
+    ]) {
+      await assert.rejects(open(`See ${ref}`), { code: 'visibility-violation' });
+    }
+    const publicRefs = [
+      normalizePrId(lowerMount, 3).prId, lowerMount.repoKey,
+      'https://FORGE.example.org/forgea/TEAM/Service',
+      'forge.example.org:forgea/TEAM/Service',
+    ];
+    for (const ref of publicRefs) assert.equal((await open(`See ${ref}`)).pr.body, `See ${ref}`);
   } finally { store.close(); }
 });
 
@@ -331,6 +372,47 @@ test('Gitea retains acknowledged writes when native comment discovery fails', as
   } finally { store.close(); }
 });
 
+test('Gitea local resolution requires both the current Thread owner and authorized Vault access', async () => {
+  let authorizeVault = true;
+  let vaultCalls = 0;
+  const adapterRegistry = registry(gitea, async url => {
+    if (url.endsWith('/issues/1/comments')) return response([{ id: 17, user: { login: 'reviewer' }, body: 'Please address' }]);
+    if (url.endsWith('/reviews') || url.endsWith('/statuses')) return response([]);
+    return response(prPayload);
+  }, async ({ targetUrl }) => {
+    if (targetUrl.endsWith('/pulls/1')) {
+      vaultCalls++;
+      if (!authorizeVault) throw Object.assign(new Error('Vault policy denied'), { code: 'policy_denied' });
+    }
+    return { token: 'fixture-token' };
+  });
+  const state = createGatewayStateStore({ statePath: null });
+  const store = openForgeStore(':memory:', { adapterRegistry });
+  store.bindGatewayState(state);
+  const plane = createControlPlane({ stateStore: state, listLiveProviders: () => [], getForgeStore: () => store });
+  const owner = { principal: 'owner', allowedMachines: ['thread-machine'] };
+  try {
+    state.upsertSession({ sessionId: 'thread-1', machineId: 'thread-machine', owner: 'owner' });
+    store.upsertRepo(gitea);
+    const { pr: { prId } } = await store.openPr({ repo: gitea.repoKey, title: 'Feature', headRef: 'feature', threadId: 'thread-1' });
+    await store.getPr(prId, { refresh: true });
+    const request = { op: 'prs.resolve', params: { prId, threadId: 'gt-disc-17' } };
+    const initialCalls = vaultCalls;
+    assert.equal((await plane.dispatch(request, { principal: 'other' })).code, 'forbidden');
+    assert.equal((await plane.dispatch(request, { ...owner, allowedMachines: ['other-machine'] })).code, 'forbidden');
+    assert.equal(vaultCalls, initialCalls);
+    authorizeVault = false;
+    assert.equal((await plane.dispatch(request, owner)).code, 'policy_denied');
+    assert.equal(store.listPrThreads(prId)[0].resolved, false);
+    authorizeVault = true;
+    assert.equal((await plane.dispatch(request, owner)).ok, true);
+    assert.equal((await store.getPr(prId, { refresh: true })).pr.threads[0].resolved, true);
+  } finally {
+    store.close();
+    state.close();
+  }
+});
+
 test('ADO resumes at the first unacknowledged write after reopening the store', async () => {
   const calls = [];
   const basic = Buffer.from('example:fixture').toString('base64');
@@ -373,6 +455,45 @@ test('ADO resumes at the first unacknowledged write after reopening the store', 
     store.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('Azure DevOps review threads keep blocking decisions and normalized authors after refresh', async () => {
+  const remoteThreads = [];
+  const remote = { pullRequestId: 1, title: 'Feature', status: 'active', createdBy: { id: 'author-id' } };
+  const adapterRegistry = registry(ado, async (url, { method, body }) => {
+    if (url.includes('/connectionData?')) return response({ authenticatedUser: { id: 'reviewer-id' } });
+    if (method === 'PUT') return response({ id: 'reviewer-id', uniqueName: 'reviewer' });
+    if (url.includes('/threads?') && method === 'POST') {
+      const thread = JSON.parse(body);
+      const id = remoteThreads.length + 1;
+      const author = id === 1 ? { uniqueName: 'reviewer' } : { uniqueName: 'automation', isContainer: true };
+      const item = { ...thread, id, comments: thread.comments.map(comment => ({ ...comment, id, author })) };
+      remoteThreads.push(item);
+      return response(item);
+    }
+    if (url.includes('/threads?')) return response({ value: remoteThreads });
+    if (url.includes('/statuses?')) return response({ value: [] });
+    return response(remote);
+  });
+  const store = openForgeStore(':memory:', { adapterRegistry });
+  try {
+    store.upsertRepo(ado);
+    const { pr: { prId } } = await store.openPr({ repo: ado.repoKey, title: 'Feature', headRef: 'feature' });
+    const review = await store.submitPrReview({
+      prId, reviewer: 'worker', verdict: 'request-changes', body: 'Blocking discussion', idempotencyKey: 'mixed-review',
+      comments: [{ path: 'file.mjs', line: 1, blocking: false, body: 'Informational inline comment' }],
+    });
+    const verify = threads => {
+      assert.deepEqual(threads.map(t => t.blocking), [true, false]);
+      assert.deepEqual(threads.map(t => t.comments[0].authorKind), ['human', 'bot']);
+      assert.ok(threads.every(t => !Object.hasOwn(t.comments[0], 'isBot')));
+    };
+    verify(review.pr.threads);
+    verify(store.listPrThreads(prId));
+    const refreshed = await store.getPr(prId, { refresh: true });
+    verify(refreshed.pr.threads);
+    assert.equal(refreshed.pr.unresolvedBlockingCount, 1);
+  } finally { store.close(); }
 });
 
 test('Azure DevOps comment reviews leave an existing changes-requested vote intact', async () => {

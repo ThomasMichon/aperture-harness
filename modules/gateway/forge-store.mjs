@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync, closeSync, existsSync, mkdirSync, openSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { createRequire } from 'node:module';
 import {
   ALLOWED_MERGE_METHODS,
   ALLOWED_REPO_ROLES,
@@ -74,6 +74,12 @@ export function openForgeStore(dbPath = ':memory:', {
   nowMs = () => Date.now(),
   onEvent = null,
 } = {}) {
+  let DatabaseSync;
+  try {
+    ({ DatabaseSync } = createRequire(import.meta.url)('node:sqlite'));
+  } catch (err) {
+    throw new Error('The forge store requires node:sqlite (Node.js 22.13+, or 22.5+ with --experimental-sqlite)', { cause: err });
+  }
   if (dbPath !== ':memory:') {
     const dir = dirname(dbPath);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -695,6 +701,14 @@ export function openForgeStore(dbPath = ':memory:', {
     return `thread:${thread.threadId}`;
   }
 
+  function saveThreadBlocking(prId, thread, { stableThreadOnly = false } = {}) {
+    if (typeof thread.blocking !== 'boolean') return;
+    const identity = stableThreadOnly ? `thread:${thread.threadId}` : blockingIdentity(thread);
+    db.prepare(`INSERT INTO pr_thread_blocking (pr_id, identity, blocking) VALUES (?, ?, ?)
+      ON CONFLICT(pr_id, identity) DO UPDATE SET blocking = excluded.blocking`)
+      .run(prId, identity, Number(thread.blocking));
+  }
+
   function savePrDoc(prDoc, { threadId = null } = {}) {
     assertWritable();
     const existing = db.prepare('SELECT * FROM prs WHERE pr_id = ?').get(prDoc.prId);
@@ -728,7 +742,7 @@ export function openForgeStore(dbPath = ':memory:', {
       const flags = new Map(db.prepare('SELECT identity, blocking FROM pr_thread_blocking WHERE pr_id = ?')
         .all(merged.prId).map(row => [row.identity, Boolean(row.blocking)]));
       merged.threads = merged.threads.map(thread => {
-        const flag = flags.get(blockingIdentity(thread));
+        const flag = flags.get(`thread:${thread.threadId}`) ?? flags.get(blockingIdentity(thread));
         return flag === undefined ? thread : { ...thread, blocking: flag };
       });
     }
@@ -934,28 +948,40 @@ export function openForgeStore(dbPath = ':memory:', {
     for (const ref of Array.isArray(linked) ? linked : []) {
       if (resolveRepo(ref).descriptor.visibility !== 'public') fail();
     }
+    const escapePattern = value => decodeReference(value).replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+    const foldPattern = value => escapePattern(value).replace(/[a-z]/giu, letter => `[${letter.toLowerCase()}${letter.toUpperCase()}]`);
+    const end = '(?=$|[^A-Za-z0-9_.-]|\\.[gG][iI][tT]\\b|\\.(?=\\s|$))';
+    const scheme = '(?:[A-Za-z][A-Za-z0-9+.-]*://)?';
+    const bareContent = content.map(text => text.replace(
+      /(?:[a-z][a-z0-9+.-]*:\/\/|(?:github|ado|gitea):|[a-z0-9_.-]+\.[a-z]{2,}[:/])[^\s<>"'`()[\]]+/giu, ' ',
+    ));
     for (const { doc_json: json } of db.prepare("SELECT doc_json FROM repos WHERE visibility <> 'public'").iterate()) {
-      const { repoKey, cloneUrl, forgeKind, host, org, project, owner, repo } = JSON.parse(json);
-      const location = cloneUrl.replace(/^[a-z]+:\/\//iu, '').replace(/\.git$/iu, '');
+      const { forgeKind, host, port, basePath, org, project, repo, slug } = JSON.parse(json);
+      const hostPort = port ? `${host}:${port}` : host;
+      const instance = foldPattern(hostPort) + escapePattern(basePath || '');
+      const slugPattern = foldPattern(slug);
       const aliases = [
-        repoKey, location, location.replace(/^[^/@]+@/u, ''),
+        `${foldPattern(forgeKind)}:${instance}[/:]${slugPattern}`,
         ...(forgeKind === 'ado'
           ? [
-              `${host}/${org}/${project}/${repo}`, `${host}/${org}/${project}/_apis/git/repositories/${repo}`,
-              ...(host === 'dev.azure.com' ? [`${org}.visualstudio.com/${project}/_git/${repo}`, `ssh.dev.azure.com/v3/${org}/${project}/${repo}`] : []),
+              `${scheme}${instance}/${slugPattern}`,
+              ...[
+                `${hostPort}/${org}/${project}/_git/${repo}`,
+                `${hostPort}/${org}/${project}/_apis/git/repositories/${repo}`,
+                ...(host === 'dev.azure.com' ? [`${org}.visualstudio.com/${project}/_git/${repo}`, `ssh.dev.azure.com/v3/${org}/${project}/${repo}`] : []),
+              ].map(alias => scheme + foldPattern(alias)),
             ]
-          : [`${host}:${owner}/${repo}`]),
+          : [
+              `${scheme}${instance}/${slugPattern}`,
+              `${foldPattern(hostPort)}:${escapePattern(basePath?.slice(1) || '')}${basePath ? '/' : ''}${slugPattern}`,
+            ]),
       ];
       for (const alias of aliases) {
-        const escaped = decodeReference(alias).replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
-        const reference = new RegExp(`(?:^|[^a-z0-9_.-])${escaped}(?=$|[^a-z0-9_.-]|\\.git\\b|\\.(?=\\s|$))`, 'iu');
+        const reference = new RegExp(`(?:^|[^A-Za-z0-9_./:-])${alias}${end}`, 'u');
         if (content.some(text => reference.test(text))) fail();
       }
-      if (forgeKind !== 'ado') {
-        const slug = `${owner}/${repo}`.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
-        const bare = new RegExp(`(?:^|[^a-z0-9_./:@-])${slug}(?=$|[^a-z0-9_.-]|\\.git\\b|\\.(?=\\s|$))`, 'iu');
-        if (content.some(text => bare.test(text.replace(/(?:[a-z][a-z0-9+.-]*:\/\/|(?:github|ado|gitea):|[a-z0-9_.-]+\.[a-z]{2,}[:/])[^\s<>"'`()[\]]+/giu, ' ')))) fail();
-      }
+      const bare = new RegExp(`(?:^|[^A-Za-z0-9_./:@-])${slugPattern}${end}`, 'u');
+      if (bareContent.some(text => bare.test(text))) fail();
     }
   }
 
@@ -1370,9 +1396,7 @@ export function openForgeStore(dbPath = ':memory:', {
         if (!targetThread.comments.some(existing => existing.commentId === comment.commentId)) targetThread.comments.push(comment);
         if (typeof blocking === 'boolean') {
           targetThread.blocking = blocking;
-          db.prepare(`INSERT INTO pr_thread_blocking (pr_id, identity, blocking) VALUES (?, ?, ?)
-            ON CONFLICT(pr_id, identity) DO UPDATE SET blocking = excluded.blocking`)
-            .run(parsed.prId, blockingIdentity(targetThread), Number(blocking));
+          saveThreadBlocking(parsed.prId, targetThread);
         }
 
         const saved = savePrDoc({ ...pr, threads, updatedAt: currentIso() }, { threadId: pr.threadId });
@@ -1382,7 +1406,7 @@ export function openForgeStore(dbPath = ':memory:', {
     });
   }
 
-  async function resolvePrThread({ prId, threadId, resolved = true, explicitBinding = null, actor = 'agent', idempotencyKey = null } = {}) {
+  async function resolvePrThread({ prId, threadId, resolved = true, explicitBinding = null, actor = 'agent', idempotencyKey = null, authorizeClaim = null } = {}) {
     return await withIdempotency({
       principal: actor,
       op: 'prs.resolve',
@@ -1400,6 +1424,15 @@ export function openForgeStore(dbPath = ':memory:', {
           throw makeError('repo-not-registered', `Repository "${resolvedRepo.repoKey}" must be explicitly registered via repos.upsert before resolving pull request threads`);
         }
         const desc = resolvedRepo.descriptor;
+        const assertClaim = () => {
+          if (!authorizeClaim) return;
+          const claim = getPrClaim(parsed.prId);
+          if (claim?.status !== 'active') {
+            throw makeError('forbidden', 'Local thread resolution requires an active PR ownership claim');
+          }
+          authorizeClaim(claim);
+        };
+        if (desc.forgeKind === 'gitea') assertClaim();
 
         const threads = (pr.threads || []).map(t => ({ ...t }));
         const target = threads.find(t => t.threadId === threadId);
@@ -1414,6 +1447,8 @@ export function openForgeStore(dbPath = ':memory:', {
             explicitBinding: explicitBinding || desc.accountBinding || null,
           });
           if (resInfo?.fallbackNormalized) {
+            assertWritable();
+            assertClaim();
             saveThreadOverride(parsed.prId, threadId, Boolean(resolved));
           }
         }
@@ -1496,7 +1531,18 @@ export function openForgeStore(dbPath = ':memory:', {
         const threads = [...(pr.threads || [])];
         if (Array.isArray(remoteRev?.createdThreads) && remoteRev.createdThreads.length > 0) {
           const existingIds = new Set(threads.map(t => t.threadId));
-          threads.push(...remoteRev.createdThreads.filter(t => !existingIds.has(t.threadId)));
+          for (const thread of remoteRev.createdThreads) {
+            saveThreadBlocking(parsed.prId, thread, { stableThreadOnly: true });
+            if (existingIds.has(thread.threadId)) continue;
+            existingIds.add(thread.threadId);
+            threads.push({
+              ...thread,
+              comments: (thread.comments || []).map(({ isBot, ...comment }) => {
+                const author = comment.author || effectiveAuthor || 'unknown';
+                return { ...comment, author, authorKind: classifyParticipantKind(author, isBot === true) };
+              }),
+            });
+          }
         } else if (!adapterRegistry) {
           for (const ic of (Array.isArray(comments) ? comments : [])) {
             if (!ic || typeof ic.body !== 'string' || !ic.body.trim()) continue;

@@ -47,8 +47,9 @@ function assertSafeRepoSegment(val, label) {
   return val;
 }
 
-function assertSafeAdoSegment(val, label) {
-  const decoded = safeDecodeSegment(val, label);
+function assertSafeAdoSegment(val, label, { stripGit = false } = {}) {
+  const raw = safeDecodeSegment(val, label);
+  const decoded = stripGit ? raw.replace(/\.git$/iu, '') : raw;
   if (!SAFE_ADO_SEGMENT_RE.test(decoded) || decoded === '.' || decoded === '..' || decoded.includes('..') || /[/\\:#?%]/u.test(decoded)) {
     throw new Error(`Invalid ${label} path segment`);
   }
@@ -143,7 +144,7 @@ export function normalizeForgeRepo(input, {
     if (forgeKind === 'ado') {
       const org = assertSafeSegment(safeDecodeSegment(String(input.org || input.owner || '').trim(), 'ado org'), 'ado org').toLowerCase();
       const project = assertSafeAdoSegment(String(input.project || '').trim(), 'ado project').toLowerCase();
-      const repo = assertSafeAdoSegment(String(input.repo || '').trim().replace(/\.git$/iu, ''), 'ado repo').toLowerCase();
+      const repo = assertSafeAdoSegment(String(input.repo || '').trim(), 'ado repo', { stripGit: true }).toLowerCase();
       const instance = hostPort;
       const slug = `${encodeURIComponent(org)}/${encodeURIComponent(project)}/${encodeURIComponent(repo)}`;
       const repoKey = `ado:${instance}/${slug}`;
@@ -169,7 +170,7 @@ export function normalizeForgeRepo(input, {
       ? input.basePath.trim().replace(/^\/+|\/+$/gu, '').split('/').filter(Boolean).map(s => assertSafeSegment(safeDecodeSegment(s, 'basePath'), 'basePath'))
       : [];
     const owner = assertSafeSegment(safeDecodeSegment(String(input.owner || input.org || '').trim(), 'owner'), 'owner').toLowerCase();
-    const repo = assertSafeRepoSegment(safeDecodeSegment(String(input.repo || '').trim().replace(/\.git$/iu, ''), 'repo'), 'repo').toLowerCase();
+    const repo = assertSafeRepoSegment(safeDecodeSegment(String(input.repo || '').trim(), 'repo').replace(/\.git$/iu, ''), 'repo').toLowerCase();
     const basePath = baseSegs.length > 0 ? `/${baseSegs.join('/')}` : null;
     const instance = basePath ? `${hostPort}${basePath}` : hostPort;
     const slug = `${owner}/${repo}`;
@@ -207,7 +208,7 @@ export function normalizeForgeRepo(input, {
     const inst = prefixedMatch[2].toLowerCase();
     const [hostPart, portPart] = inst.split(':');
     const port = portPart ? Number(portPart) : null;
-    const parts = prefixedMatch[3].replace(/\.git$/iu, '').replace(/\/+$/u, '').split('/').filter(Boolean);
+    const parts = prefixedMatch[3].replace(/\/+$/u, '').split('/').filter(Boolean);
     if (forgeKind === 'ado') {
       if (parts.length !== 3) {
         throw new Error(`Invalid ADO repoKey "${raw}": expected ado:<host>/<org>/<project>/<repo>`);
@@ -227,7 +228,7 @@ export function normalizeForgeRepo(input, {
   const scpMatch = /^(?:[^@\s]+@)?([a-z0-9.-]+):([^/\s].*)$/iu.exec(raw);
   if (scpMatch && !raw.includes('://')) {
     const host = scpMatch[1].toLowerCase();
-    const pathParts = scpMatch[2].replace(/\.git$/iu, '').replace(/^\/+|\/+$/gu, '').split('/').filter(Boolean);
+    const pathParts = scpMatch[2].replace(/^\/+|\/+$/gu, '').split('/').filter(Boolean);
     if (host === 'ssh.dev.azure.com' && pathParts[0] === 'v3' && pathParts.length === 4) {
       return normalizeForgeRepo({ forgeKind: 'ado', host: 'dev.azure.com', org: pathParts[1], project: pathParts[2], repo: pathParts[3] }, { cloneScheme, transportScheme: 'ssh' });
     }
@@ -254,7 +255,7 @@ export function normalizeForgeRepo(input, {
     const defPort = defaultPortForScheme(parsed.protocol);
     const port = rawPort !== null && rawPort !== defPort ? rawPort : null;
     const scheme = parsed.protocol === 'http:' ? 'http' : 'https';
-    const segs = parsed.pathname.replace(/\.git$/iu, '').replace(/^\/+|\/+$/gu, '').split('/').filter(Boolean);
+    const segs = parsed.pathname.replace(/^\/+|\/+$/gu, '').split('/').filter(Boolean);
     if (host === 'ssh.dev.azure.com' && segs[0] === 'v3' && segs.length === 4) {
       return normalizeForgeRepo({ forgeKind: 'ado', host: 'dev.azure.com', port, org: segs[1], project: segs[2], repo: segs[3] }, { cloneScheme: 'https', transportScheme: origTransport });
     }
@@ -278,7 +279,7 @@ export function normalizeForgeRepo(input, {
   }
 
   // 4. Shorthand `owner/repo` (or ADO `org/project/repo`)
-  const plainParts = raw.replace(/\.git$/iu, '').replace(/^\/+|\/+$/gu, '').split('/').filter(Boolean);
+  const plainParts = raw.replace(/^\/+|\/+$/gu, '').split('/').filter(Boolean);
   if (defaultForgeKind === 'ado' && plainParts.length === 3) {
     return normalizeForgeRepo({
       forgeKind: 'ado',
