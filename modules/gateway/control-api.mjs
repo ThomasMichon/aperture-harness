@@ -730,6 +730,25 @@ function isPlainObject(v) {
  * Runs inside `createGatewayHub` and serves every management read/mutation identically across
  * multiplexed Gateway streams, authenticated HTTP/SSE routes, CLI, and MCP.
  */
+export function assertVenueSourceAllocatable(source, actor, admin) {
+  if (!source) throw new StateStoreError('not-found', 'Declared Venue source not found');
+  // Blueprint sources are available to authorized fleet members; other sources retain their owner restriction.
+  if (source.metadata?.blueprintManaged !== true && !admin && source.owner && source.owner !== actor?.principal) {
+    throw new StateStoreError('forbidden', `Refusing modification of venueSource "${source.sourceId}" owned by "${source.owner}"`);
+  }
+  if (source.metadata?.decommissioned === true) {
+    throw new StateStoreError('forbidden', `Venue source "${source.sourceId}" was removed from the Blueprint (decommissioned); refusing new allocation`);
+  }
+  const role = source.metadata?.role || 'writable';
+  if (role !== 'writable') {
+    throw new StateStoreError('forbidden', `Venue source "${source.sourceId}" has Blueprint role "${role}"; refusing writable allocation`);
+  }
+  const delegateVia = source.metadata?.delegate?.via || 'none';
+  if (delegateVia !== 'none') {
+    throw new StateStoreError('forbidden', `Venue source "${source.sourceId}" is agent-guarded (delegate.via="${delegateVia}"); refusing direct allocation`);
+  }
+}
+
 export function registerProvisionedVenue(store, {
   source, reply, owner, requestedPrefix = null, metadata = {}, authorizeExisting = () => {},
 }) {
@@ -2655,22 +2674,7 @@ export function createControlPlane({
           }
 
           assertMachineAuthorized(source.machineId, actor, admin);
-          // Blueprint-declared sources are authorized fleet-wide for machine-authorized agents (never locked
-          // to the admin principal who ran reconciliation); non-Blueprint sources retain per-owner enforcement.
-          if (source.metadata?.blueprintManaged !== true) {
-            assertOwnedOrAdmin(source, actor, admin, `venueSource "${source.sourceId}"`);
-          }
-          if (source.metadata?.decommissioned === true) {
-            throw new StateStoreError('forbidden', `Venue source "${source.sourceId}" was removed from the Blueprint (decommissioned); refusing new allocation`);
-          }
-          const bpRole = source.metadata?.role || 'writable';
-          if (bpRole !== 'writable') {
-            throw new StateStoreError('forbidden', `Venue source "${source.sourceId}" has Blueprint role "${bpRole}"; refusing writable allocation`);
-          }
-          const bpDelegateVia = source.metadata?.delegate?.via || 'none';
-          if (bpDelegateVia !== 'none') {
-            throw new StateStoreError('forbidden', `Venue source "${source.sourceId}" is agent-guarded (delegate.via="${bpDelegateVia}"); refusing direct allocation`);
-          }
+          assertVenueSourceAllocatable(source, actor, admin);
 
           const targetSessionId = typeof params.sessionId === 'string' && params.sessionId.trim() ? params.sessionId.trim() : null;
           const explicitPrefix = typeof params.prefix === 'string' && params.prefix.trim() ? params.prefix.trim() : null;

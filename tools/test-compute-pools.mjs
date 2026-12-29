@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, test } from 'node:test';
 import { createStaticTokenVerifier } from '../modules/gateway/auth.mjs';
-import { createLocalOciDriver } from '../modules/gateway/autonomous-compute.mjs';
+import { createWorktreeAllocator } from '../modules/ahp/worktree-allocator.mjs';
+import { computeWorktreeBranch, createLocalOciDriver } from '../modules/gateway/autonomous-compute.mjs';
 import { isTrustScopeCompatible, openComputePoolStore } from '../modules/gateway/compute-pools.mjs';
 import { createGatewayConnector } from '../modules/gateway/connector.mjs';
 import { createControlPlane, createGatewayControlClient } from '../modules/gateway/control-api.mjs';
@@ -1087,15 +1089,23 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     const stateStore = createGatewayStateStore({ statePath: null });
     const machineId = 'allocator-test';
     pools.upsertProfile({ profileId: 'declared-worktree', engine: 'worktree', sourceId: 'declared-source', machineId });
+    stateStore.upsertVenueSource({ sourceId: 'declared-source', machineId, kind: 'worktree-root' });
     const hub = createGatewayHub({
       stateStore, computePoolStore: pools,
-      verifyAuth: async () => ({ ok: true, principal: 'operator@example.org', roles: ['admin'] }),
+      statePolicy: { machineOwners: { [machineId]: 'member@example.org' } },
+      verifyAuth: async ({ auth }) => auth.token === 'member'
+        ? { ok: true, principal: 'member@example.org', roles: ['member'] }
+        : { ok: true, principal: 'operator@example.org', roles: ['admin'] },
     });
     const { port } = await hub.listen(0, '127.0.0.1');
     const peer = createGatewayConnector({
       machineId, endpoints: [`ws://127.0.0.1:${port}/gw`], auth: { scheme: 'bearer', token: 'test' },
     });
     const client = createGatewayControlClient({ connector: peer });
+    const memberPeer = createGatewayConnector({
+      machineId: 'member-test', endpoints: [`ws://127.0.0.1:${port}/gw`], auth: { scheme: 'bearer', token: 'member' },
+    });
+    const member = createGatewayControlClient({ connector: memberPeer });
     try {
       await peer.start();
       const request = { profileId: 'declared-worktree', idempotencyKey: 'worktree-request' };
@@ -1144,6 +1154,23 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
           return { ok: true };
         },
       });
+      for (const [sourceId, metadata] of [
+        ['readonly-source', { role: 'read-only' }],
+        ['reference-source', { role: 'reference' }],
+        ['delegated-source', { delegate: { via: 'agent-bridge' } }],
+        ['removed-source', { decommissioned: true }],
+      ]) {
+        stateStore.upsertVenueSource({ sourceId, machineId, kind: 'worktree-root', metadata });
+        const profileId = `profile-${sourceId}`;
+        pools.upsertProfile({ profileId, engine: 'worktree', sourceId, machineId });
+        await assert.rejects(client.call('compute.provision', { profileId }), { code: 'forbidden' });
+      }
+      stateStore.upsertVenueSource({ sourceId: 'private-source', machineId, kind: 'worktree-root', owner: 'other@example.org' });
+      pools.upsertProfile({ profileId: 'private-profile', engine: 'worktree', sourceId: 'private-source', machineId });
+      await memberPeer.start();
+      await assert.rejects(member.call('compute.provision', { profileId: 'private-profile' }), /owned by/u);
+      await assert.rejects(member.call('venues.provision', { sourceId: 'private-source' }), /owned by/u);
+      assert.deepEqual(operations, []);
       const result = await client.call('compute.provision', request);
       assert.equal(result.instance.metadata.driverRole, 'builtin-worktree');
       assert.equal(result.instance.metadata.providerMachineId, machineId);
@@ -1154,10 +1181,10 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
       assert.ok((await client.call('venues.list')).some(v => v.venueId === venue.venueId));
       stateStore.upsertSession({ sessionId: 'compute-session', machineId, owner: 'operator@example.org', status: 'active' });
       assert.equal((await client.call('venues.attach', { sessionId: 'compute-session', venueId: venue.venueId })).status, 'attached');
-      assert.deepEqual(operations, [{
-        op: 'venue.provision', sourceId: 'declared-source', branch: `aperture/compute/${result.instance.correlationId}`,
-        worktreeOnly: true, owner: 'gateway-compute', idempotencyKey: result.instance.correlationId,
-      }]);
+      assert.equal(operations[0].sourceId, 'declared-source');
+      assert.equal(operations[0].branch, `aperture/compute/${result.instance.correlationId}`);
+      assert.equal(operations[0].worktreeOnly, true);
+      assert.equal(operations[0].idempotencyKey, result.instance.correlationId);
       const recovery = { ...request, idempotencyKey: 'reconcile-worktree' };
       await assert.rejects(client.call('compute.provision', recovery), { code: 'lost-reply' });
       const recovered = await client.call('compute.provision', recovery);
@@ -1168,6 +1195,8 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
       assert.equal(operations.length, 3);
     } finally {
       client.close();
+      member.close();
+      await memberPeer.close();
       await peer.close();
       await hub.close();
       stateStore.close();
@@ -1177,7 +1206,7 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
 
   test('Tier A local OCI adapter reuses the managed container and fails cleanly without an engine', async t => {
     const correlationId = 'corr-12345678-abc';
-    const profile = { imageDigest: `sha256:${'a'.repeat(64)}` };
+    const profile = { image: 'example.org/image:latest', imageDigest: `sha256:${'a'.repeat(64)}` };
     let running = false;
     let processPresent = true;
     const command = args => args[0] === '--remote=false' ? args[1] : args[0];
@@ -1201,9 +1230,10 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
         Id: 'b'.repeat(64), Config: { Labels: { 'aperture.compute.correlation': correlationId } }, State: { Running: true },
       }]) };
     });
-    const driver = createLocalOciDriver({ engine: 'podman', machineId: 'hub', assertWritable: () => {}, run });
+    const driver = createLocalOciDriver({ engine: 'podman', machineId: 'hub', assertWritable: () => {}, platform: 'linux', run });
     const first = await driver.create({ correlationId, profile });
     assert.equal(first.state, 'running');
+    assert.equal(first.imageDigest, profile.imageDigest);
     assert.equal((await driver.create({ correlationId, profile })).providerHandle, first.providerHandle);
     assert.equal(run.mock.calls.filter(({ arguments: [, args] }) => command(args) === 'run').length, 1);
     const pools = openComputePoolStore();
@@ -1223,6 +1253,69 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
       run: async () => { throw Object.assign(new Error('missing executable'), { code: 'ENOENT' }); },
     });
     await assert.rejects(missing.create({ correlationId, profile }), { code: 'engine-unavailable' });
+  });
+
+  test('Podman commands explicitly use the configured connection on desktop and optionally on Linux', async t => {
+    const run = t.mock.fn(async () => { throw Object.assign(new Error('missing container'), { stderr: 'no such container' }); });
+    const options = { engine: 'podman', machineId: 'hub', assertWritable: () => {}, run };
+    const lookup = { correlationId: 'corr-12345678-abc' };
+    for (const platform of ['win32', 'darwin']) {
+      assert.throws(() => createLocalOciDriver({ ...options, platform }), { code: 'engine-unavailable' });
+    }
+    for (const platform of ['win32', 'darwin', 'linux']) {
+      const driver = createLocalOciDriver({ ...options, platform, podmanConnection: 'compute-machine' });
+      assert.equal(driver.driverRole, 'builtin-oci-podman:compute-machine');
+      assert.deepEqual(await driver.lookupByCorrelation(lookup), { exists: false });
+      assert.deepEqual(run.mock.calls.at(-1).arguments[1].slice(0, 3), ['--connection', 'compute-machine', 'inspect']);
+    }
+    await createLocalOciDriver({ ...options, platform: 'linux' }).lookupByCorrelation(lookup);
+    assert.equal(run.mock.calls.at(-1).arguments[1].includes('--connection'), false);
+  });
+
+  test('[os-boundary] allocator lookup recovers a surviving compute worktree after restart', async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'ap-recover-wt-'));
+    const repo = join(dir, 'source');
+    const worktreesRoot = join(dir, 'worktrees');
+    const git = (...args) => {
+      const result = spawnSync('git', args, { encoding: 'utf8', windowsHide: true });
+      assert.equal(result.status, 0, result.stderr);
+    };
+    const launched = [];
+    const options = {
+      machineId: 'allocator-test', worktreesRoot,
+      sources: [{ sourceId: 'source', kind: 'worktree-root', path: repo }],
+      launchVenue: async options => {
+        launched.push(options);
+        return { status: () => ({ venueModelRequests: 0 }) };
+      },
+    };
+    let first;
+    let second;
+    t.after(async () => {
+      await first?.disposeAll();
+      await second?.disposeAll();
+      rmSync(dir, { recursive: true, force: true });
+    });
+    git('init', repo);
+    git('-C', repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.org', '-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-m', 'Initial commit');
+    first = createWorktreeAllocator(options);
+    const key = 'corr-12345678-abc';
+    const request = { sourceId: 'source', owner: 'gateway-compute', idempotencyKey: key };
+    const created = await first.handleAllocatorRpc({
+      ...request, op: 'venue.provision', worktreeOnly: true, branch: computeWorktreeBranch(key),
+    });
+    assert.equal(created.ok, true, created.message);
+    await first.disposeAll();
+    second = createWorktreeAllocator(options);
+    const recovered = await second.handleAllocatorRpc({ ...request, op: 'venue.lookupProvisioned' });
+    assert.equal(recovered.state, 'running', recovered.message);
+    assert.equal(recovered.venueId, created.venueId);
+    assert.equal(recovered.workspace, created.workspace);
+    assert.equal(recovered.worktreeAssetId, created.worktreeAssetId);
+    assert.equal(launched.length, 2);
+    assert.deepEqual(await second.handleAllocatorRpc({
+      ...request, op: 'venue.lookupProvisioned', idempotencyKey: 'corr-12345678-def',
+    }), { ok: true });
   });
 
   test('[os-boundary] local OCI fallback honors machine policy on creation and persisted driver resolution', async () => {
@@ -1456,7 +1549,7 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     t.after(() => pools.close());
     const outcomes = [
       ['grant', { permissionGrant: false }, 'permission-grant-required'],
-      ['budget', { quota: { budgetLimitUsd: 1 } }, 'budget-exhausted'],
+      ['budget', { quota: { budgetLimitUsd: 1, defaultEstimatedCostUsd: 0 } }, 'budget-exhausted'],
       ['capacity', { quota: { maxActive: 0 } }, 'quota-exhausted'],
     ];
     for (const [profileId, policyPatch, reason] of outcomes) {
@@ -1789,6 +1882,22 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
       assert.equal(pools.getCustody(lease.custodyId).status, 'unsettled-dirty');
       await assert.rejects(pools.acquireExclusiveLease({ instanceId: name, ownerId: request.ownerId }), { code: 'unsettled-sibling-custody' });
     }
+  });
+
+  test('an exclusive release restored to active does not reuse the failed dirty-state decision', async t => {
+    const pools = openComputePoolStore();
+    t.after(() => pools.close());
+    const instanceId = 'release-rollback';
+    pools.registerInstance({ instanceId });
+    const { lease } = await pools.acquireExclusiveLease({ instanceId, ownerId: 'owner' });
+    pools.registerLeaseProcess(lease.leaseId, 4321, lease);
+    await assert.rejects(pools.releaseLease({
+      leaseId: lease.leaseId, dirtyState: 'clean', stopAttributablePids: async () => { throw new Error('cleanup failed'); },
+    }), /cleanup failed/u);
+    assert.equal(pools.getLease(lease.leaseId).status, 'active');
+    const second = await pools.releaseLease({ leaseId: lease.leaseId, dirtyState: 'dirty', stopAttributablePids: async () => {} });
+    assert.equal(second.disposable, false);
+    assert.equal(pools.getCustody(second.custodyId).dirtyState, 'dirty');
   });
 
   test('exclusive acquisition replay reports an in-progress release as releasing', async t => {

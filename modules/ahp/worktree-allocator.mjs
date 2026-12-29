@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { existsSync, lstatSync, mkdirSync, realpathSync } from 'node:fs';
 import { homedir, hostname } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { computeWorktreeBranch } from '../gateway/autonomous-compute.mjs';
 import { assertValidVenuePrefix } from '../gateway/state-ahp.mjs';
 import { StateStoreError } from '../gateway/state-store.mjs';
 import { generateApertureCodename, isApertureCodename } from './codenames.mjs';
@@ -325,7 +326,7 @@ export function createWorktreeAllocator({
     try { await gitRunner(['-C', repoPath, 'branch', '-D', branch]); } catch {}
   }
 
-  async function provision(req) {
+  function resolveProvisionSource(req) {
     const reqRepoKey = typeof req.repoKey === 'string' && req.repoKey.trim()
       ? req.repoKey.trim()
       : (typeof req.sourceMetadata?.repoKey === 'string' && req.sourceMetadata.repoKey.trim() ? req.sourceMetadata.repoKey.trim() : null);
@@ -373,7 +374,11 @@ export function createWorktreeAllocator({
     if (!repoPath || !existsSync(repoPath)) {
       throw new StateStoreError('not-found', `Declared source path does not exist on ${machineId}: ${repoPath || '(missing)'}`);
     }
+    return { declared, repoPath };
+  }
 
+  async function provision(req) {
+    const { declared, repoPath } = resolveProvisionSource(req);
     const ownerScope = typeof req.owner === 'string' && req.owner.trim() ? req.owner.trim() : 'anonymous';
     const rawIdemKey = typeof req.idempotencyKey === 'string' && req.idempotencyKey.trim() ? req.idempotencyKey.trim() : null;
     const scopedIdemKey = rawIdemKey ? `${ownerScope}\0${rawIdemKey}` : null;
@@ -533,6 +538,34 @@ export function createWorktreeAllocator({
     if (typeof role === 'string' && role.trim()) activeVenueRole = role.trim();
   }
 
+  async function recoverComputeWorktree(req) {
+    const branch = computeWorktreeBranch(req.idempotencyKey);
+    const { declared, repoPath } = resolveProvisionSource({ ...req, worktreeOnly: true });
+    const listed = await gitRunner(['-C', repoPath, 'worktree', 'list', '--porcelain', '-z']);
+    if (listed.status !== 0) return null;
+    const workspace = listed.stdout.split('\0\0').map(entry => entry.split('\0'))
+      .find(fields => fields.includes(`branch refs/heads/${branch}`) && !fields.some(field => field.startsWith('prunable')))
+      ?.find(field => field.startsWith('worktree '))?.slice('worktree '.length);
+    if (!workspace || !existsSync(workspace)) return null;
+    const repo = declared.repo || basename(repoPath);
+    const repoSlug = sanitizeSlug(repo.split('/').pop() || declared.sourceId);
+    const worktreeName = basename(workspace);
+    const codename = worktreeName.startsWith(`${repoSlug}-`) ? worktreeName.slice(repoSlug.length + 1) : null;
+    if (!codename || !isApertureCodename(codename)
+      || !isAllowedRehydrationWorkspace(workspace, declared)) return null;
+    const prefix = deriveVenuePrefix(declared.defaultPrefix || repoSlug);
+    const venueId = `venue-${repoSlug}-${codename}`;
+    const entry = await rehydrateVenue({ venueId, sourceId: declared.sourceId, prefix, workspace, repo, branch, codename });
+    if (!entry) return null;
+    return {
+      ok: true, exists: true, state: 'running',
+      venueId, sourceId: declared.sourceId, workspace: entry.workspace, prefix, repo, branch, codename,
+      kind: 'worktree', platform, tools: entry.tools, venueModelRequests: 0,
+      service: activeVenueService, role: activeVenueRole, worktreeAssetId: `wt-${repoSlug}-${codename}`,
+      metadata: { allocatedBy: machineId, repoAnchor: repoPath, codename },
+    };
+  }
+
   async function handleAllocatorRpc(req) {
     if (!req || typeof req !== 'object') return { ok: false, message: 'Request must be a JSON object' };
     try {
@@ -558,13 +591,16 @@ export function createWorktreeAllocator({
         return await provision(req);
       }
       if (req.op === 'venue.lookupProvisioned') {
+        if (req.owner !== 'gateway-compute') {
+          throw new StateStoreError('invalid-input', 'Expected a Gateway compute worktree lookup');
+        }
         const key = `${req.owner}\0${req.idempotencyKey}`;
         const completed = completedIdempotency.get(key)?.response;
         if (completed && managedVenues.has(completed.venueId)) {
           return { ...completed, exists: true, state: 'running' };
         }
         if (inFlightIdempotency.has(key)) return { ok: true, exists: true, state: 'starting' };
-        return { ok: true }; // Loss of an allocator's in-memory record is not proof of absence.
+        return await recoverComputeWorktree(req) || { ok: true }; // No matching record is not proof of absence.
       }
       if (req.op === 'allocator.drain') {
         allocatorDraining = true;

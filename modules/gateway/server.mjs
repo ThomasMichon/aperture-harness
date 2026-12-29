@@ -8,7 +8,7 @@ import {
   encodeControl, encodeData, encodeWsFrame, packLengthPrefixed,
 } from './protocol.mjs';
 import {
-  GATEWAY_CONTROL_PROTOCOL, GATEWAY_CONTROL_SERVICE, createControlPlane, registerProvisionedVenue,
+  GATEWAY_CONTROL_PROTOCOL, GATEWAY_CONTROL_SERVICE, assertVenueSourceAllocatable, createControlPlane, registerProvisionedVenue,
 } from './control-api.mjs';
 import {
   GATEWAY_STATE_PROTOCOL, GATEWAY_STATE_SERVICE, canActorWriteState, createGatewayStateStreamSession, isAdminActor,
@@ -330,6 +330,7 @@ export function createGatewayHub({
 
   async function callComputeDriverProvider({
     service = 'compute-driver', role = null, machineId = null, actor = null, payload, timeoutMs = 30_000, requiredCapability = null,
+    beforeSend = null,
   }) {
     const callerActor = actor || { principal: hubMachineId, roles: ['admin'] };
     const opened = await openHubStream({ service, role, machineId, actor: callerActor, timeoutMs, requiredCapability });
@@ -375,6 +376,7 @@ export function createGatewayHub({
       opened.stream.onClose(() => { if (!settled) parseReply(Buffer.concat(chunks)); });
       try {
         assertComputeWritable();
+        beforeSend?.();
         opened.stream.write(Buffer.from(`${JSON.stringify(payload)}\n`, 'utf8'));
       } catch (err) {
         finish(err);
@@ -393,7 +395,7 @@ export function createGatewayHub({
     return verdict.ok;
   }
 
-  function autonomousDriver(engine, { profile, actor, machineId }) {
+  function autonomousDriver(engine, { profile, actor, machineId, podmanConnection = null }) {
     if (engine === 'worktree') {
       if (!machineId) {
         const sourceId = profile?.sourceId || profile?.profileId;
@@ -410,25 +412,35 @@ export function createGatewayHub({
       if (!allocator?.capabilities.includes(capability)) {
         throw new StateStoreError('engine-unavailable', 'No authorized worktree compute allocator is available');
       }
-      const call = payload => callComputeDriverProvider({
+      const call = (payload, beforeSend = null) => callComputeDriverProvider({
         service: allocator.service, role: allocator.role, machineId: allocator.machineId, actor,
-        requiredCapability: capability, payload,
+        requiredCapability: capability, payload, beforeSend,
       });
       function identity(correlationId) {
         return { instanceId: `worktree-${correlationId}`, providerHandle: computeWorktreeBranch(correlationId) };
       }
+      function sourceOnAllocator(sourceId) {
+        const source = activeStateStore?.getVenueSource(sourceId);
+        if (!source) throw new StateStoreError('not-found', 'Declared worktree Venue source not found');
+        if (source.machineId !== machineId || source.kind !== 'worktree-root') {
+          throw new StateStoreError('conflict', 'The worktree source does not match its bound allocator');
+        }
+        return source;
+      }
+      const sourceRequest = source => ({
+        sourceId: source.sourceId, repo: source.repo || null, repoKey: source.metadata?.repoKey || null,
+        ...(source.path ? { path: source.path } : {}), kind: source.kind, defaultPrefix: source.defaultPrefix,
+        sourceMetadata: source.metadata,
+      });
       function publishVenue(reply, resource, sourceId, owner) {
         assertComputeWritable();
         if (!activeStateStore || !owner || reply?.kind !== 'worktree' || reply.branch !== resource.providerHandle
           || reply.sourceId !== sourceId || typeof reply.workspace !== 'string' || !reply.workspace.trim()) {
           throw new StateStoreError('driver-failed', 'Allocator did not confirm the declared worktree Venue');
         }
-        const source = activeStateStore.getVenueSource(sourceId);
-        if (source && (source.machineId !== machineId || source.kind !== 'worktree-root')) {
-          throw new StateStoreError('conflict', 'The worktree source no longer matches its bound allocator');
-        }
+        const source = sourceOnAllocator(sourceId);
         const { venue, worktreeAsset } = registerProvisionedVenue(activeStateStore, {
-          source: source || { sourceId, machineId, kind: 'worktree-root' },
+          source,
           reply,
           owner,
           authorizeExisting(existing) {
@@ -454,18 +466,31 @@ export function createGatewayHub({
           if (typeof sourceId !== 'string' || !/^[a-z0-9][a-z0-9._:-]{0,127}$/iu.test(sourceId)) {
             throw new StateStoreError('invalid-input', 'Autonomous worktree compute requires a declared sourceId');
           }
+          const source = sourceOnAllocator(sourceId);
+          const checkSource = latest => assertVenueSourceAllocatable(latest, actor, Boolean(actor && isAdminActor(actor, statePolicy)));
+          checkSource(source);
           const resource = identity(correlationId);
           const reply = await call({
-            op: 'venue.provision', sourceId, baseRef, branch: resource.providerHandle,
+            op: 'venue.provision', ...sourceRequest(source), baseRef, branch: resource.providerHandle,
             worktreeOnly: true, owner: 'gateway-compute', idempotencyKey: correlationId,
+          }, () => {
+            const latest = sourceOnAllocator(sourceId);
+            checkSource(latest);
+            if (latest.revision !== source.revision) {
+              throw new StateStoreError('conflict', 'The worktree source changed before allocation; retry the request');
+            }
           });
           return publishVenue(reply, resource, sourceId, actor?.principal);
         },
         async lookupByCorrelation({ correlationId, intent }) {
-          const reply = await call({ op: 'venue.lookupProvisioned', owner: 'gateway-compute', idempotencyKey: correlationId });
+          const sourceId = intent.profileSnapshot?.sourceId || intent.profileId;
+          const source = sourceOnAllocator(sourceId);
+          const reply = await call({
+            op: 'venue.lookupProvisioned', ...sourceRequest(source), owner: 'gateway-compute', idempotencyKey: correlationId,
+          });
           return reply?.state === 'running'
             ? { exists: true, state: 'running', ...publishVenue(
-              reply, identity(correlationId), intent.profileSnapshot?.sourceId || intent.profileId, intent.actor,
+              reply, identity(correlationId), sourceId, intent.actor,
             ) }
             : (reply?.state === 'starting' ? { exists: true, state: 'starting' } : null);
         },
@@ -481,7 +506,7 @@ export function createGatewayHub({
     if (layers.some(allowed => Array.isArray(allowed) && !allowed.includes(engine))) {
       throw new StateStoreError('engine-disallowed', `The ${engine} engine is not permitted on the Gateway host`);
     }
-    const driver = createLocalOciDriver({ engine, machineId: hubMachineId, assertWritable: assertComputeWritable });
+    const driver = createLocalOciDriver({ engine, machineId: hubMachineId, assertWritable: assertComputeWritable, podmanConnection });
     return {
       ...driver,
       stopAttributablePids: req => {
@@ -501,7 +526,10 @@ export function createGatewayHub({
       if (!role) return null;
       const machineId = providerMachineId || profile?.machineId || null;
       if (driverRole === 'builtin-worktree') return autonomousDriver('worktree', { actor, machineId });
-      if (driverRole?.startsWith('builtin-oci-')) return autonomousDriver(driverRole.slice('builtin-oci-'.length), { actor, machineId });
+      if (driverRole?.startsWith('builtin-oci-')) {
+        const [engine, connection = null] = driverRole.slice('builtin-oci-'.length).split(':');
+        return autonomousDriver(engine, { actor, machineId, podmanConnection: connection });
+      }
       const liveProv = findProvider({
         service: 'compute-driver',
         role,
@@ -510,7 +538,7 @@ export function createGatewayHub({
       });
       if (!liveProv) {
         return !driverRole && profile?.tier === 'A' && role === profile.engine
-          ? autonomousDriver(profile.engine, { profile, actor, machineId })
+          ? autonomousDriver(profile.engine, { profile, actor, machineId, podmanConnection: statePolicy.podmanConnection ?? null })
           : null;
       }
       const callOpts = { service: liveProv.service, role: liveProv.role, machineId: liveProv.machineId, actor };

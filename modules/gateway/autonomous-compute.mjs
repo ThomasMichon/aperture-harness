@@ -15,18 +15,28 @@ export function computeWorktreeBranch(correlationId) {
   return `aperture/compute/${correlationId}`;
 }
 
-export function createLocalOciDriver({ engine, machineId, assertWritable, run = exec }) {
+export function createLocalOciDriver({ engine, machineId, assertWritable, podmanConnection = null, platform = process.platform, run = exec }) {
   if (!AUTONOMOUS_OCI_ENGINES.includes(engine)) throw new StateStoreError('invalid-input', 'Unsupported autonomous OCI engine');
+  if (engine === 'podman') {
+    if (podmanConnection !== null && (typeof podmanConnection !== 'string' || !/^[a-z0-9][a-z0-9._-]{0,62}$/iu.test(podmanConnection))) {
+      throw new StateStoreError('invalid-input', 'Invalid local Podman connection name');
+    }
+    if (platform !== 'linux' && !podmanConnection) {
+      throw new StateStoreError('engine-unavailable', 'Local Podman requires an explicitly configured connection on this platform');
+    }
+  }
   async function command(args) {
     assertWritable();
     try {
       const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => engineEnvironment.has(key.toUpperCase())));
       if (engine === 'docker') {
         const rootless = env.XDG_RUNTIME_DIR && join(env.XDG_RUNTIME_DIR, 'docker.sock');
-        env.DOCKER_HOST = process.platform === 'win32' ? 'npipe:////./pipe/docker_engine'
+        env.DOCKER_HOST = platform === 'win32' ? 'npipe:////./pipe/docker_engine'
           : `unix://${rootless && existsSync(rootless) ? rootless : '/var/run/docker.sock'}`;
       }
-      const engineArgs = engine === 'podman' && process.platform === 'linux' ? ['--remote=false', ...args] : args;
+      const engineArgs = engine === 'podman'
+        ? (podmanConnection ? ['--connection', podmanConnection, ...args] : ['--remote=false', ...args])
+        : args;
       return await run(engine, engineArgs, { env, timeout: 30_000, windowsHide: true, maxBuffer: 256 * 1024 });
     } catch (err) {
       if (err?.code === 'ENOENT') {
@@ -59,10 +69,11 @@ export function createLocalOciDriver({ engine, machineId, assertWritable, run = 
     return {
       exists: true, state: item.State?.Running ? 'running' : 'stopped',
       instanceId: name, providerHandle: name, containerId: item.Id,
+      ...(immutableImage.test(item.Config?.Image || '') ? { imageDigest: item.Config.Image } : {}),
     };
   }
   return {
-    driverRole: `builtin-oci-${engine}`,
+    driverRole: `builtin-oci-${engine}${engine === 'podman' && podmanConnection ? `:${podmanConnection}` : ''}`,
     providerMachineId: machineId,
     lookupByCorrelation,
     async stopAttributablePids({ correlationId, instanceId, leaseId, fenceToken, pids }) {
@@ -89,13 +100,13 @@ export function createLocalOciDriver({ engine, machineId, assertWritable, run = 
       }
     },
     async create({ profile, correlationId }) {
-      const image = profile.image || profile.imageDigest;
+      const image = profile.imageDigest ?? profile.image;
       if (typeof image !== 'string' || !immutableImage.test(image)) {
         throw new StateStoreError('invalid-input', 'Autonomous OCI compute requires a locally available image pinned by SHA-256 digest');
       }
       const name = nameFor(correlationId);
       const existing = await lookupByCorrelation({ correlationId });
-      if (existing.state === 'running') return existing;
+      if (existing.state === 'running') return { ...existing, imageDigest: image };
       try {
         if (existing.exists) {
           await command(['start', name]);
@@ -106,12 +117,12 @@ export function createLocalOciDriver({ engine, machineId, assertWritable, run = 
       } catch (err) {
         if (err instanceof StateStoreError) throw err;
         const concurrent = await lookupByCorrelation({ correlationId });
-        if (concurrent.state === 'running') return concurrent;
+        if (concurrent.state === 'running') return { ...concurrent, imageDigest: image };
         throw new StateStoreError('driver-failed', `The ${engine} runtime could not start the declared compute image`);
       }
       const ready = await lookupByCorrelation({ correlationId });
       if (ready.state !== 'running') throw new StateStoreError('driver-failed', 'The compute container did not stay running');
-      return ready;
+      return { ...ready, imageDigest: image };
     },
   };
 }

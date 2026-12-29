@@ -877,7 +877,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
       const budgetLimitUsd = Number(currentProfile.quota?.budgetLimitUsd ?? 100);
       let cost;
       if (estimatedCostUsd === undefined || estimatedCostUsd === null || estimatedCostUsd === '') {
-        cost = [currentProfile.quota?.defaultEstimatedCostUsd, currentProfile.estimatedCostUsd, retryOf?.budgetUsd]
+        cost = [retryOf?.budgetUsd, currentProfile.quota?.defaultEstimatedCostUsd, currentProfile.estimatedCostUsd]
           .find(value => Number.isFinite(value) && value >= 0);
         if (cost === undefined) {
           return { blocked: {
@@ -1659,7 +1659,8 @@ export function openComputePoolStore(dbPath = ':memory:', {
       trackedPids = [...new Set([...(doc.trackedPids || []), ...finalPids])];
       doc.trackedPids = trackedPids;
       // Teardown retries must use the same workspace retention decision.
-      doc.releaseDirtyState ??= requestedDirtyState;
+      if (row.status === 'releasing') doc.releaseDirtyState ??= requestedDirtyState;
+      else doc.releaseDirtyState = requestedDirtyState;
       if (trackedPids.length > 0 && typeof stopAttributablePids !== 'function') {
         missingStopVerifier = true;
         if (finalPids.length) {
@@ -1692,7 +1693,9 @@ export function openComputePoolStore(dbPath = ':memory:', {
           assertWritable();
           if (row.mode !== 'shared') {
             transaction(() => {
-              db.prepare("UPDATE compute_leases SET status = 'active', updated_at = ? WHERE lease_id = ? AND status = 'releasing'").run(currentIso(), safeLeaseId);
+              const { releaseDirtyState, ...activeLease } = doc;
+              db.prepare("UPDATE compute_leases SET status = 'active', doc_json = ?, updated_at = ? WHERE lease_id = ? AND status = 'releasing'")
+                .run(JSON.stringify(activeLease), currentIso(), safeLeaseId);
             }, assertWritable);
           }
           throw stopErr;
