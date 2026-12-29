@@ -1032,6 +1032,13 @@ export function approveScopeExpansion({
   const locus = typeof src.locus === 'string' && ALLOWED_LOCI.has(src.locus.trim()) ? src.locus.trim() : 'worktree-root';
   const targetMachineId = assertValidMachineId(src.machineId, 'machineId');
   const sourceId = assertSafeId(src.sourceId || deriveDefaultSourceId(norm, targetMachineId), 'sourceId');
+  const localLoci = new Set(['worktree-root', 'singleton-repo', 'static-dir']);
+  const cleanPath = typeof src.path === 'string' && src.path.trim() ? src.path.trim() : null;
+  if (localLoci.has(locus) && !cleanPath) {
+    throw new Error(
+      `Scope expansion for local locus "${locus}" requires an explicit checkout path (--path / proposal.path) so the approved source is immediately commissionable`,
+    );
+  }
 
   const bp = loadKnowledgeBlueprint(blueprintPath);
   if (!bp.machines.some(m => m.machineId === targetMachineId)) {

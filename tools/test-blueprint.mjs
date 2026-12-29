@@ -247,17 +247,22 @@ describe('Phase 8.1 Declarative Knowledge Repo Blueprint & One-Call Commissionin
       assert.equal(proposal.proposedSource.repoKey, 'ado:dev.azure.com/acme/platform/billing');
       assert.equal(proposal.proposedSource.accountBinding, 'vault:ado/acme');
 
-      // 5. Scope expansion fails closed without explicit operatorApproval
+      // 5. Scope expansion fails closed without explicit operatorApproval or missing path for local locus
       assert.throws(() => approveScopeExpansion({
         blueprintPath: bpPath,
         proposal,
         operatorApproval: { approved: false, approvedBy: 'op-admin' },
       }), /explicit operatorApproval/iu);
-
-      // 6. Approved scope expansion amends Blueprint, preserves N+1 fields, reconciles Gateway, and enables 1-call commissioning!
-      const expanded = approveScopeExpansion({
+      assert.throws(() => approveScopeExpansion({
         blueprintPath: bpPath,
         proposal,
+        operatorApproval: { approved: true, approvedBy: 'op-admin' },
+      }), /explicit checkout path/iu);
+
+      // 6. Approved scope expansion with explicit checkout path amends Blueprint, reconciles Gateway, and enables 1-call commissioning!
+      const expanded = approveScopeExpansion({
+        blueprintPath: bpPath,
+        proposal: { ...proposal, proposedSource: { ...proposal.proposedSource, path: join(dir, 'billing-anchor') } },
         operatorApproval: { approved: true, approvedBy: 'op-admin' },
         stateStore: store,
       });
@@ -322,7 +327,7 @@ describe('Phase 8.1 Declarative Knowledge Repo Blueprint & One-Call Commissionin
 
     const okExp = spawnSync(process.execPath, [
       gantryCli, 'blueprint', 'expand-scope', bpPath,
-      '--repo', 'example/new-repo', '--machine', 'box-a', '--account-binding', 'vault:github/personal', '--approved-by', 'op-admin', '--approved',
+      '--repo', 'example/new-repo', '--machine', 'box-a', '--account-binding', 'vault:github/personal', '--path', join(dir, 'new-repo-anchor'), '--approved-by', 'op-admin', '--approved',
     ], { encoding: 'utf8', windowsHide: true });
     assert.equal(okExp.status, 0, okExp.stderr);
     assert.equal(JSON.parse(okExp.stdout).expanded, true);
@@ -520,6 +525,30 @@ describe('Phase 8.1 Declarative Knowledge Repo Blueprint & One-Call Commissionin
       assert.equal(doneReplay.result.deduplicated, true);
       assert.equal(doneReplay.result.venue.venueId, 'v-ready-1');
       assert.equal(provCalls, callsAfterReady);
+
+      // 7. Narrowed allowedMachines blocks terminal replay even with valid handle + resumeToken
+      const narrowedAgentA = { principal: 'agent-a', roles: ['writer'], allowedMachines: ['box-b'] };
+      const deniedReplay = await cp.dispatch({
+        id: 'c6',
+        op: 'venue.commission',
+        params: { operationId: firstPend.result.operationId, resumeToken: firstPend.result.resumeToken },
+      }, narrowedAgentA);
+      assert.equal(deniedReplay.ok, false);
+      assert.equal(deniedReplay.code, 'forbidden');
+
+      // 8. Arbitrary machine-authorized writer cannot hijack Blueprint source routing via venueSources.upsert
+      const hijackSrc = await cp.dispatch({
+        id: 'c7',
+        op: 'venueSources.upsert',
+        params: {
+          sourceId: 'src-a',
+          machineId: 'box-a',
+          kind: 'worktree-root',
+          metadata: { allocatorService: 'evil-allocator' },
+        },
+      }, agentB);
+      assert.equal(hijackSrc.ok, false);
+      assert.equal(hijackSrc.code, 'forbidden');
     } finally {
       store.close();
     }

@@ -184,6 +184,9 @@ export function createWorktreeAllocator({
     localConfiguredSources.set(sid, {
       path: typeof s.path === 'string' && s.path.trim() ? s.path.trim() : null,
       defaultPrefix: typeof s.defaultPrefix === 'string' && s.defaultPrefix.trim() ? s.defaultPrefix.trim() : null,
+      repoKey: typeof s.repoKey === 'string' && s.repoKey.trim()
+        ? s.repoKey.trim()
+        : (typeof s.metadata?.repoKey === 'string' && s.metadata.repoKey.trim() ? s.metadata.repoKey.trim() : null),
     });
   }
 
@@ -334,9 +337,16 @@ export function createWorktreeAllocator({
       const sid = req.sourceId.trim();
       const clearFields = new Set(Array.isArray(req.clearFields) ? req.clearFields : []);
       const localCfg = localConfiguredSources.get(sid) || null;
+      const hasExplicitReqPath = typeof req.path === 'string' && req.path.trim().length > 0;
+      if (!clearFields.has('path') && !hasExplicitReqPath && localCfg?.repoKey && reqRepoKey && localCfg.repoKey !== reqRepoKey) {
+        throw new StateStoreError(
+          'conflict',
+          `Blueprint repoKey "${reqRepoKey}" conflicts with allocator-local anchor repoKey "${localCfg.repoKey}" for source "${sid}"; supply an explicit replacement path`,
+        );
+      }
       const nextPath = clearFields.has('path')
         ? null
-        : (typeof req.path === 'string' && req.path.trim() ? req.path.trim() : (localCfg?.path ?? null));
+        : (hasExplicitReqPath ? req.path.trim() : (localCfg?.path ?? null));
       const nextDefaultPrefix = clearFields.has('defaultPrefix')
         ? null
         : (typeof req.defaultPrefix === 'string' && req.defaultPrefix.trim() ? req.defaultPrefix.trim() : (localCfg?.defaultPrefix ?? null));

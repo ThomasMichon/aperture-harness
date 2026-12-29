@@ -597,7 +597,7 @@ export function createControlPlane({
     'delegate', 'worktreePolicy', 'containerPolicy', 'reconciledAt',
   ]);
   const ALLOCATOR_RUNTIME_META_KEYS = new Set([
-    'allocatorService', 'allocatorRole', 'venueService', 'venueRole', 'baseRef',
+    'baseRef',
   ]);
   const pendingCommissioningOps = new Map(); // operationId -> { operationId, resumeToken, owner, sourceId, machineId, repoKey, params, providerOpId, providerResumeToken, createdAt }
 
@@ -925,10 +925,25 @@ export function createControlPlane({
           assertMachineAuthorized(params.machineId, actor, admin);
           const existing = typeof params.sourceId === 'string' ? store.getVenueSource(params.sourceId) : null;
           if (!admin && existing?.metadata?.blueprintManaged === true) {
-            // Machine-authorized allocators may refresh ONLY runtime registration fields on an existing
-            // Blueprint-managed source without modifying operator-approved identity, path, or policy!
+            // Only the source owner or the authenticated live allocator provider registered for this
+            // Blueprint-managed source may refresh non-routing runtime metadata (never redirecting
+            // allocatorService/allocatorRole or mutating operator-approved identity, path, or policy)!
             if (existing.machineId !== params.machineId) {
               throw new StateStoreError('forbidden', `Cannot reassign Blueprint-managed venueSource "${existing.sourceId}" across machines`);
+            }
+            const allocSvc = typeof existing.metadata?.allocatorService === 'string' && existing.metadata.allocatorService.trim()
+              ? existing.metadata.allocatorService.trim()
+              : 'venue-allocator';
+            const allocRole = typeof existing.metadata?.allocatorRole === 'string' && existing.metadata.allocatorRole.trim()
+              ? existing.metadata.allocatorRole.trim()
+              : 'provider';
+            const liveAllocators = listLiveProviders({ service: allocSvc, role: allocRole, machineId: existing.machineId });
+            const isRegisteredAllocator = liveAllocators.some(p => p && p.principal && p.principal === actor.principal);
+            if (existing.owner !== actor.principal && !isRegisteredAllocator) {
+              throw new StateStoreError(
+                'forbidden',
+                `Updating runtime metadata on Blueprint-managed venueSource "${existing.sourceId}" requires admin or the registered allocator principal`,
+              );
             }
             const runtimeMeta = extractAllocatorRuntimeMetadata(params.metadata);
             result = store.upsertVenueSource({
@@ -2260,6 +2275,13 @@ export function createControlPlane({
                 `Commissioning operation "${resumeGwOpId}" does not match source "${source.sourceId}" on "${source.machineId}"`,
               );
             }
+            const currentRepoKey = source.metadata?.repoKey || null;
+            if ((existingResumeOp.repoKey || null) !== currentRepoKey) {
+              throw new StateStoreError(
+                'conflict',
+                `Commissioning operation "${resumeGwOpId}" repoKey ("${existingResumeOp.repoKey || ''}") no longer matches current source declaration ("${currentRepoKey || ''}")`,
+              );
+            }
             if (existingResumeOp.status === 'ready' && existingResumeOp.terminalResult) {
               result = { ...existingResumeOp.terminalResult, deduplicated: true };
               break;
@@ -2364,8 +2386,10 @@ export function createControlPlane({
               }
             }
 
-            let requestedPrefix = explicitPrefix
-              || (typeof source.defaultPrefix === 'string' && source.defaultPrefix.trim() ? source.defaultPrefix.trim() : null);
+            let requestedPrefix = (existingResumeOp && typeof existingResumeOp.providerPrefix === 'string' && existingResumeOp.providerPrefix.trim())
+              ? existingResumeOp.providerPrefix.trim()
+              : (explicitPrefix
+                || (typeof source.defaultPrefix === 'string' && source.defaultPrefix.trim() ? source.defaultPrefix.trim() : null));
 
             if (targetSession && requestedPrefix) {
               const activePrefixes = new Set(
@@ -2471,6 +2495,7 @@ export function createControlPlane({
                 sourceId: source.sourceId,
                 machineId: source.machineId,
                 repoKey: source.metadata?.repoKey || null,
+                providerPrefix: requestedPrefix || null,
                 idempotencyKey: provIdemKey || existingResumeOp?.idempotencyKey || null,
                 fingerprint: provFingerprint,
                 pollAfterMs,
@@ -3149,6 +3174,7 @@ export function createControlPlane({
             if (!admin && opRecord.owner !== actor.principal) {
               throw new StateStoreError('forbidden', `Commissioning operation "${opRecord.operationId}" belongs to another principal`);
             }
+            assertMachineAuthorized(opRecord.machineId, actor, admin);
             if (typeof params.resumeToken !== 'string' || params.resumeToken.trim() !== opRecord.resumeToken) {
               throw new StateStoreError('forbidden', `Invalid resumeToken for commissioning operation "${opRecord.operationId}"`);
             }
@@ -3157,6 +3183,13 @@ export function createControlPlane({
               result = { ...opRecord.terminalResult, deduplicated: true };
               emitChange('venue.commissioned', { status: result.status, operationId: result.operationId, sourceId: result.sourceId });
               break;
+            }
+            const currentSource = store.getVenueSource(opRecord.sourceId);
+            if (currentSource && (currentSource.metadata?.repoKey || null) !== (opRecord.repoKey || null)) {
+              throw new StateStoreError(
+                'conflict',
+                `Commissioning operation "${opRecord.operationId}" repoKey ("${opRecord.repoKey || ''}") no longer matches current source declaration ("${currentSource.metadata?.repoKey || ''}")`,
+              );
             }
             const resumedResp = await dispatch({
               id: `${request.id ?? 'comm'}:resume`,
