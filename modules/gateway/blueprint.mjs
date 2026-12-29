@@ -1060,6 +1060,16 @@ export function approveScopeExpansion({
   if (!bp.machines.some(m => m.machineId === targetMachineId)) {
     throw new Error(`Scope expansion target machineId "${targetMachineId}" is not declared in Blueprint machines[] inventory`);
   }
+function stableJson(value) {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(v => stableJson(v)).join(',')}]`;
+  const keys = Object.keys(value).filter(k => value[k] !== undefined).sort();
+  return `{${keys.map(k => `${JSON.stringify(k)}:${stableJson(value[k])}`).join(',')}}`;
+}
+
+  const normalizedDelegate = src.delegate && typeof src.delegate === 'object' && !Array.isArray(src.delegate)
+    ? src.delegate
+    : { via: 'none' };
   const addedSource = {
     sourceId,
     repoKey: norm.repoKey,
@@ -1070,14 +1080,22 @@ export function approveScopeExpansion({
     role,
     accountBinding,
     defaultBranch: typeof src.defaultBranch === 'string' && src.defaultBranch.trim() ? src.defaultBranch.trim() : 'main',
+    delegate: normalizedDelegate,
     ...(src.path ? { path: String(src.path).trim() } : {}),
     ...(src.defaultPrefix ? { defaultPrefix: String(src.defaultPrefix).trim() } : {}),
+    ...(src.worktreePolicy && typeof src.worktreePolicy === 'object' && !Array.isArray(src.worktreePolicy)
+      ? { worktreePolicy: src.worktreePolicy }
+      : {}),
+    ...(src.containerPolicy && typeof src.containerPolicy === 'object' && !Array.isArray(src.containerPolicy)
+      ? { containerPolicy: src.containerPolicy }
+      : {}),
     approvedBy: operatorApproval.approvedBy.trim(),
     approvedAt: typeof operatorApproval.approvedAt === 'string' ? operatorApproval.approvedAt : new Date(nowMs).toISOString(),
   };
 
   const existingSrc = bp.venueSources.find(s => s.sourceId === sourceId);
   if (existingSrc) {
+    const existingDelegate = existingSrc.delegate && typeof existingSrc.delegate === 'object' ? existingSrc.delegate : { via: 'none' };
     const sameDecl = existingSrc.repoKey === addedSource.repoKey
       && existingSrc.machineId === addedSource.machineId
       && existingSrc.locus === addedSource.locus
@@ -1085,7 +1103,10 @@ export function approveScopeExpansion({
       && existingSrc.accountBinding === addedSource.accountBinding
       && existingSrc.defaultBranch === addedSource.defaultBranch
       && (existingSrc.path || null) === (addedSource.path || null)
-      && (existingSrc.defaultPrefix || null) === (addedSource.defaultPrefix || null);
+      && (existingSrc.defaultPrefix || null) === (addedSource.defaultPrefix || null)
+      && stableJson(existingDelegate) === stableJson(addedSource.delegate)
+      && stableJson(existingSrc.worktreePolicy || null) === stableJson(addedSource.worktreePolicy || null)
+      && stableJson(existingSrc.containerPolicy || null) === stableJson(addedSource.containerPolicy || null);
     if (!sameDecl) {
       throw new Error(`Blueprint already declares sourceId "${sourceId}" with different parameters`);
     }
