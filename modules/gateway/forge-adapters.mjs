@@ -863,6 +863,7 @@ function createGitHubAdapter({ fetchFn = globalThis.fetch, accountBindings = {},
           commentId: createdCommentId || `c-${Date.now()}`,
           threadId: nativeThreadId || `gh-thr-${createdCommentId || Date.now()}`,
           replyTargetId: createdCommentId,
+          pendingDiscovery: createdCommentId != null && !nativeThreadId,
           kind: 'inline',
           path,
           line,
@@ -1469,7 +1470,17 @@ function createGiteaAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, 
       const base = buildApiBaseUrl(repo);
       const root = `${base}/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.repo)}`;
       const prData = await requestJson(fetchFn, `${root}/pulls/${number}`, { headers });
-      const reviewsRaw = await requestPaginatedItems(fetchFn, `${root}/pulls/${number}/reviews`, { headers });
+      const reviewsRaw = await requestPaginatedItems(fetchFn, `${root}/pulls/${number}/reviews`, {
+        headers,
+        extractItems(data) {
+          if (!Array.isArray(data) || data.some(review =>
+            !review || !Number.isSafeInteger(review.id) || typeof review.state !== 'string' || !review.state.trim()
+          )) {
+            throw Object.assign(new Error('Gitea returned an invalid pull request review list'), { code: 'forge-invalid-response' });
+          }
+          return data;
+        },
+      });
       const reviewCommentsRaw = [];
       for (const rev of reviewsRaw) {
         if (rev?.id === undefined || rev?.id === null) continue;

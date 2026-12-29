@@ -27,9 +27,9 @@ The Hub defaults to `<state-file>.forges.sqlite`. Set `forges.storePath` to reus
 
 For GitHub, Gateway combines the checks in the repository's PR profile with required check names from readable base-branch protection and active rulesets. Keep required checks in the local profile if Vault or GitHub does not allow those policy reads.
 
-After GitHub or Gitea accepts an inline review, Gateway keeps the submitted comment locations and blocking flags until a refresh finds the native threads. Gateway also retains acknowledged Gitea inline replies while their native IDs are unavailable. Azure DevOps team rollup votes do not count toward the required number of individual approvals.
+After GitHub or Gitea accepts an inline review or reply, Gateway keeps the submitted comment locations and blocking flags until a refresh finds the native threads. Azure DevOps team rollup votes do not count toward the required number of individual approvals.
 
-Opening a PR with a Thread ID requires an existing Thread. Reopening restores its claim; if the previous Thread has closed, supply a new `threadId` to `prs.update`. For an Azure DevOps review that includes multiple writes, supply an `idempotencyKey` and reuse it on retry.
+Opening a PR with a Thread ID requires an existing Thread. Reopening restores its claim only if the owning Thread is still eligible, including when Gateway detects the reopen during polling. If the previous Thread has closed, supply a new `threadId` to `prs.update`. For an Azure DevOps review that includes multiple writes, supply an `idempotencyKey` and reuse it on retry.
 
 Version 1 Blueprints can still load legacy references such as `vault:github/personal`. Before using a legacy reference for forge authentication, replace it with the actual registered Vault binding ID; Gateway does not guess which account it names.
 

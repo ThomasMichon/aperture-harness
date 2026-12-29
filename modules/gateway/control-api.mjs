@@ -3625,7 +3625,7 @@ export function createControlPlane({
             timeoutMs: Math.min(60_000, Math.max(50, Number(params.timeoutMs || 5000))),
             signal,
             reconcile,
-            ...(reconcile ? { authorizeClaim: authorizePrClaim } : {}),
+            ...(reconcile ? { authorizeClaim: authorizePrClaim, withOwningThreadLock: withSessionLifecycleLock } : {}),
           });
           break;
         }

@@ -444,7 +444,7 @@ test('Gitea retains acknowledged writes when native comment discovery fails', as
     if (/\/reviews\/\d+\/comments$/u.test(url)) return discover
       ? response(url.endsWith('/1/comments') ? [{ id: 99, path: 'source.mjs', line: 3, body: 'Inline comment' }] : [])
       : response({ message: 'Unavailable' }, 503);
-    if (url.endsWith('/reviews')) return response([{ id: 1 }, { id: 2 }]);
+    if (url.endsWith('/reviews')) return response([{ id: 1, state: 'COMMENT' }, { id: 2, state: 'COMMENT' }]);
     if (url.endsWith('/comments') || url.endsWith('/statuses')) return response([]);
     return response(prPayload);
   }) });

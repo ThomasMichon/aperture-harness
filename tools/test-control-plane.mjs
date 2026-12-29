@@ -201,6 +201,61 @@ test('PR reopening holds the previous or replacement Thread lifecycle lock throu
   }
 });
 
+test('background PR reopening waits for Host teardown and cannot restore a claim to the closed Thread', { timeout: 2000 }, async () => {
+  const state = createGatewayStateStore({ statePath: null });
+  const actor = { principal: 'writer' };
+  let finishHostClose;
+  let markClosing;
+  let markRefreshing;
+  const hostClose = new Promise(resolveClose => { finishHostClose = resolveClose; });
+  const closingHost = new Promise(resolveStarted => { markClosing = resolveStarted; });
+  const refreshing = new Promise(resolveRefreshed => { markRefreshing = resolveRefreshed; });
+  const adapter = {
+    async openPr(repo) { return { ...normalizePrId(repo, 1), state: 'open' }; },
+    async updatePr(repo, number) { return { ...normalizePrId(repo, number), state: 'closed' }; },
+    async getPr(repo, number) {
+      markRefreshing();
+      return { ...normalizePrId(repo, number), state: 'open' };
+    },
+  };
+  const forge = openForgeStore(':memory:', { adapterRegistry: { getAdapter: () => adapter } });
+  forge.bindGatewayState(state);
+  const control = createControlPlane({
+    stateStore: state, listLiveProviders: () => [], getForgeStore: () => forge,
+    async openHubStream() {
+      markClosing();
+      await hostClose;
+      return { ok: false, code: 'host-offline' };
+    },
+  });
+  const dispatch = (op, params) => control.dispatch({ op, params }, actor);
+  try {
+    state.upsertHost({ hostId: 'host-1', machineId: 'work-node', service: 'ahp-host', owner: actor.principal });
+    state.upsertSession({ sessionId: 'thread-1', machineId: 'work-node', owner: actor.principal, metadata: { hostId: 'host-1' } });
+    const repo = forge.upsertRepo({ repoKey: 'github:github.com/example/app' });
+    const opened = await dispatch('prs.open', { repo: repo.repoKey, title: 'Feature', headRef: 'feature', threadId: 'thread-1' });
+    assert.equal(opened.ok, true, opened.message);
+    const { prId } = opened.result.pr;
+    const closedPr = await dispatch('prs.update', { prId, state: 'closed' });
+    assert.equal(closedPr.result.claim.status, 'settled');
+    const closing = dispatch('sessions.close', { sessionId: 'thread-1' });
+    await Promise.race([closingHost, closing.then(reply => assert.fail(`Host teardown was not reached: ${reply.message}`))]);
+    const poll = dispatch('prs.waitReconcile', { prId, sinceCursor: closedPr.result.cursor, until: 'any', timeoutMs: 1000 });
+    await Promise.race([refreshing, poll.then(reply => assert.fail(`Forge refresh was not reached: ${reply.message}`))]);
+    await new Promise(resolveTurn => setImmediate(resolveTurn));
+    assert.equal(forge.getPrClaim(prId).status, 'settled');
+    finishHostClose();
+    assert.equal((await closing).result.session.status, 'closed');
+    const observed = await poll;
+    assert.equal(observed.result.events[0].eventType, 'pr.claim_required');
+    assert.equal(forge.getPrClaim(prId).status, 'settled');
+  } finally {
+    finishHostClose();
+    forge.close();
+    state.close();
+  }
+});
+
 test('repository registration rejects an invalid account binding without exposing it over RPC', async () => {
   const state = createGatewayStateStore({ statePath: null });
   const forge = openForgeStore(':memory:', { allowOfflineSimulation: true });

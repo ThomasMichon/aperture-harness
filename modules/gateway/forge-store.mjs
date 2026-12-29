@@ -722,13 +722,20 @@ export function openForgeStore(dbPath = ':memory:', {
       .run(prId, reviewId, JSON.stringify(doc));
   }
 
-  function reconcileReviewAnchors(prId, threads) {
+  function reconcileReviewAnchors(prId, threads, previousThreads) {
     const nativeThreads = threads.filter(thread => !thread.pendingDiscovery);
+    const cachedPending = new Map([...previousThreads, ...threads]
+      .filter(thread => thread.pendingDiscovery).map(thread => [thread.threadId, thread]));
     const pendingThreads = [];
     for (const row of db.prepare('SELECT review_id, doc_json FROM pr_review_anchors WHERE pr_id = ?').all(prId)) {
       const doc = JSON.parse(row.doc_json);
       const discovered = new Set(doc.discovered || []);
-      const matches = matchReviewThreadAnchors(nativeThreads.filter(thread => !discovered.has(thread.threadId)), row.review_id, doc.anchors);
+      const available = nativeThreads.filter(thread => !discovered.has(thread.threadId));
+      const nativeReply = doc.restCommentId && available.find(thread =>
+        thread.replyTargetId === doc.restCommentId || thread.comments?.some(comment => comment.commentId === doc.restCommentId));
+      const matches = doc.restCommentId
+        ? (nativeReply ? [{ thread: nativeReply, index: 0, anchor: doc.anchors[0] }] : [])
+        : matchReviewThreadAnchors(available, row.review_id, doc.anchors);
       for (const { thread, anchor } of matches) {
         discovered.add(thread.threadId);
         if (typeof anchor.blocking === 'boolean') {
@@ -746,7 +753,7 @@ export function openForgeStore(dbPath = ':memory:', {
         const id = anchor.threadId || `pending-review:${row.review_id}:${anchor.index}`;
         pendingThreads.push({
           threadId: id,
-          sourceReviewId: row.review_id,
+          ...(doc.restCommentId ? { replyTargetId: doc.restCommentId } : { sourceReviewId: row.review_id }),
           pendingDiscovery: true,
           kind: 'inline',
           path: anchor.path,
@@ -754,8 +761,8 @@ export function openForgeStore(dbPath = ':memory:', {
           resolved: false,
           rawStatus: 'active',
           blocking: anchor.blocking ?? true,
-          comments: [{
-            commentId: id, author: doc.author, authorKind: doc.authorKind, body: anchor.body, createdAt: doc.submittedAt,
+          comments: cachedPending.get(id)?.comments || [{
+            commentId: doc.restCommentId || id, author: doc.author, authorKind: doc.authorKind, body: anchor.body, createdAt: doc.submittedAt,
             ...(doc.submittedByPrincipal ? { submittedByPrincipal: doc.submittedByPrincipal } : {}),
           }],
         });
@@ -794,7 +801,7 @@ export function openForgeStore(dbPath = ':memory:', {
       });
     }
     if (Array.isArray(merged.threads)) {
-      merged.threads = reconcileReviewAnchors(merged.prId, merged.threads);
+      merged.threads = reconcileReviewAnchors(merged.prId, merged.threads, prevDoc.threads || []);
       const flags = new Map(db.prepare('SELECT identity, blocking FROM pr_thread_blocking WHERE pr_id = ?')
         .all(merged.prId).map(row => [row.identity, Boolean(row.blocking)]));
       merged.threads = merged.threads.map(thread => {
@@ -1118,7 +1125,9 @@ export function openForgeStore(dbPath = ':memory:', {
     }
   }
 
-  async function refreshPrUnlocked(parsed, { explicitBinding = null, reconcileClaims = false, authorizeClaim = null } = {}) {
+  async function refreshPrUnlocked(parsed, {
+    explicitBinding = null, reconcileClaims = false, authorizeClaim = null, withOwningThreadLock = null,
+  } = {}) {
     assertWritable();
     const row = db.prepare('SELECT * FROM prs WHERE pr_id = ?').get(parsed.prId);
     const localDoc = row ? JSON.parse(String(row.doc_json)) : null;
@@ -1139,9 +1148,22 @@ export function openForgeStore(dbPath = ':memory:', {
     });
     const saved = savePrDoc({ ...remote, prProfile: effectiveProfile }, { threadId: localDoc?.threadId || null });
     if (reconcileClaims) {
-      authorizeClaim?.(getPrClaim(parsed.prId) || (saved.threadId ? { ownerId: saved.threadId } : null));
-      try { reconcilePrClaim(saved); }
-      catch (err) {
+      const ownerToRestore = claimRestorationThread(saved, getPrClaim(parsed.prId));
+      const reconcile = () => {
+        assertWritable();
+        getForgeRequestContext().signal?.throwIfAborted();
+        const currentClaim = getPrClaim(parsed.prId);
+        authorizeClaim?.(currentClaim || (saved.threadId ? { ownerId: saved.threadId } : null));
+        const currentOwnerToRestore = claimRestorationThread(saved, currentClaim);
+        if (currentOwnerToRestore && currentOwnerToRestore !== ownerToRestore) {
+          throw makeError('conflict', 'PR ownership changed while waiting for the Thread lifecycle lock');
+        }
+        reconcilePrClaim(saved);
+      };
+      try {
+        if (ownerToRestore && withOwningThreadLock) await withOwningThreadLock(ownerToRestore, reconcile);
+        else reconcile();
+      } catch (err) {
         if (err.code !== 'thread-reassignment-required') throw err;
         if (localDoc?.state !== saved.state) emitPrEvent(saved.prId, 'pr.claim_required', { state: saved.state });
       }
@@ -1245,13 +1267,19 @@ export function openForgeStore(dbPath = ':memory:', {
     });
   }
 
+  function claimRestorationThread(pr, claim, replacementThreadId = null) {
+    if (pr.state !== 'open' || claim?.status === 'active') return null;
+    if (!replacementThreadId && claim?.settledReason !== 'pr-closed' && (claim || !gatewayState)) return null;
+    return replacementThreadId || claim?.ownerId || pr.threadId;
+  }
+
   function reconcilePrClaim(pr, replacementThreadId = null) {
     if (pr.state === 'closed' || pr.state === 'merged') {
       return settleThreadPrClaim(pr.prId, pr.state === 'merged' ? 'pr-merged' : 'pr-closed');
     }
     const claim = getPrClaim(pr.prId);
-    const threadId = replacementThreadId || claim?.ownerId || pr.threadId;
-    if (threadId && (replacementThreadId || claim?.settledReason === 'pr-closed' || (!claim && gatewayState))) {
+    const threadId = claimRestorationThread(pr, claim, replacementThreadId);
+    if (threadId) {
       if (gatewayState && !replacementThreadId) {
         const owner = gatewayState.getSession(threadId);
         if (!owner || owner.status === 'closed') {
@@ -1368,9 +1396,11 @@ export function openForgeStore(dbPath = ':memory:', {
     return await withPrLock(parsed.prId, async () => refreshPrUnlocked(parsed, { explicitBinding, reconcileClaims: false }));
   }
 
-  async function syncPrBackground(prId, { explicitBinding = null, authorizeClaim = null } = {}) {
+  async function syncPrBackground(prId, { explicitBinding = null, authorizeClaim = null, withOwningThreadLock = null } = {}) {
     const parsed = parsePrId(prId);
-    return await withPrLock(parsed.prId, async () => refreshPrUnlocked(parsed, { explicitBinding, reconcileClaims: true, authorizeClaim }));
+    return await withPrLock(parsed.prId, async () => refreshPrUnlocked(parsed, {
+      explicitBinding, reconcileClaims: true, authorizeClaim, withOwningThreadLock,
+    }));
   }
 
   function listPrs({ repoKey = null, forgeKind = null, state = null, threadId = null, limit = 50 } = {}) {
@@ -1479,7 +1509,9 @@ export function openForgeStore(dbPath = ':memory:', {
         if (!targetThread.comments.some(existing => existing.commentId === comment.commentId)) targetThread.comments.push(comment);
         if (remoteReply?.pendingDiscovery) {
           targetThread.pendingDiscovery = true;
-          saveReviewAnchors(parsed.prId, targetThread.sourceReviewId, {
+          const restCommentId = desc.forgeKind === 'github' ? remoteReply.commentId : null;
+          saveReviewAnchors(parsed.prId, restCommentId ? `gh-comment:${restCommentId}` : targetThread.sourceReviewId, {
+            ...(restCommentId ? { restCommentId } : {}),
             author: comment.author, authorKind: comment.authorKind, submittedAt: comment.createdAt,
             submittedByPrincipal: comment.submittedByPrincipal,
             anchors: [{ threadId: targetThread.threadId, path: targetThread.path, line: targetThread.line, body: comment.body, blocking }],
@@ -1686,14 +1718,14 @@ export function openForgeStore(dbPath = ':memory:', {
     'concurrent-writer',
   ]);
 
-  function ensureSharedPoller(parsed, { intervalMs, refreshFn, onError, authorizeClaim }) {
+  function ensureSharedPoller(parsed, { intervalMs, refreshFn, onError, authorizeClaim, withOwningThreadLock }) {
     const { prId, repoKey } = parsed;
     const repo = getRepo(repoKey);
     const binding = repo && (adapterRegistry?.resolveAccountBinding?.(repo, { explicitBinding: repo.accountBinding })
       || resolveVaultAccountBinding(repo, accountBindings, { explicitBinding: repo.accountBinding }));
     const testRefresh = typeof refreshFn === 'function';
     const key = testRefresh ? `test:${prId}` : `credential:${binding?.bindingId?.replace(/^vault:/u, '') || repo?.instance || repoKey}`;
-    const subscriber = { context: getForgeRequestContext(), refreshFn, onError, authorizeClaim };
+    const subscriber = { context: getForgeRequestContext(), refreshFn, onError, authorizeClaim, withOwningThreadLock };
     let group = pollSchedules.get(key);
     if (!group) {
       group = { key, testRefresh, queue: new Map(), timer: null, running: null };
@@ -1760,7 +1792,7 @@ export function openForgeStore(dbPath = ':memory:', {
     runWithForgeRequestContext({ ...current.context, signal: controller.signal }, async () => {
       assertWritable();
       if (group.testRefresh) await current.refreshFn(job.prId);
-      else await syncPrBackground(job.prId, { authorizeClaim: current.authorizeClaim });
+      else await syncPrBackground(job.prId, { authorizeClaim: current.authorizeClaim, withOwningThreadLock: current.withOwningThreadLock });
     }).catch(err => {
       if (err?.code === 'forge-rate-limited' || err?.status === 429) {
         const hinted = Number.isFinite(err.retryAfterMs) ? err.retryAfterMs : 0;
@@ -1794,6 +1826,7 @@ export function openForgeStore(dbPath = ':memory:', {
     refreshFn = null,
     signal = null,
     authorizeClaim = null,
+    withOwningThreadLock = null,
     reconcile = false,
   } = {}) {
     if (closed || shutdown.signal.aborted || signal?.aborted) {
@@ -1899,7 +1932,9 @@ export function openForgeStore(dbPath = ':memory:', {
 
       if (reconcile && (typeof refreshFn === 'function' || adapterRegistry)) {
         try {
-          releasePoller = ensureSharedPoller(parsed, { intervalMs: pollIntervalMs, refreshFn, onError: listenerEntry.onError, authorizeClaim });
+          releasePoller = ensureSharedPoller(parsed, {
+            intervalMs: pollIntervalMs, refreshFn, onError: listenerEntry.onError, authorizeClaim, withOwningThreadLock,
+          });
         } catch (err) {
           listenerEntry.onError(err);
           return;

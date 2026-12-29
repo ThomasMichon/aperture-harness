@@ -500,6 +500,89 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
     }
   });
 
+  test('malformed Gitea review lists cannot clear a cached changes-requested verdict or permit merges', async () => {
+    const repo = normalizeForgeRepo('gitea:forge.example.org/team/app');
+    const raw = { number: 1, title: 'Feature', state: 'open', head: { ref: 'feature' } };
+    let reviews = makeJsonResponse(200, [{ id: 1, state: 'REQUEST_CHANGES', user: { login: 'reviewer' } }]);
+    let mergePosts = 0;
+    const adapterRegistry = createForgeAdapterRegistry({
+      accountBindings: { [repo.repoKey]: 'example-gitea' },
+      resolveVaultCredential: async () => ({ token: 'fixture-token' }),
+      async fetchFn(url) {
+        const path = new URL(url).pathname;
+        if (path.endsWith('/reviews')) return reviews;
+        if (path.endsWith('/comments')) return makeJsonResponse(200, []);
+        if (path.endsWith('/merge')) mergePosts++;
+        return makeJsonResponse(200, raw);
+      },
+    });
+    const store = openForgeStore(':memory:', { adapterRegistry });
+    try {
+      store.upsertRepo({ ...repo, prProfile: { mergePolicy: 'self-merge', requiredApprovals: 0 } });
+      const { pr: { prId } } = await store.openPr({ repo: repo.repoKey, title: raw.title, headRef: raw.head.ref });
+      assert.equal((await store.getPr(prId, { refresh: true })).pr.reviewDecision, 'CHANGES_REQUESTED');
+      for (const invalid of [
+        new Response('<html>Unavailable</html>'), makeJsonResponse(200, {}), makeJsonResponse(200, [{ id: 1 }]),
+      ]) {
+        reviews = invalid;
+        await assert.rejects(store.mergePr({ prId }), { code: 'forge-invalid-response' });
+        const snapshot = await store.getPr(prId);
+        assert.equal(snapshot.pr.reviewDecision, 'CHANGES_REQUESTED');
+        assert.equal(snapshot.pr.reviews.length, 1);
+      }
+      assert.equal(mergePosts, 0);
+    } finally { store.close(); }
+  });
+
+  test('GitHub REST inline replies retain their blocking thread across empty GraphQL refreshes', async () => {
+    const repo = normalizeForgeRepo('github:github.com/example/app');
+    const body = 'Blocking inline comment';
+    let nativeThreads = null;
+    let posts = 0;
+    const adapterRegistry = createForgeAdapterRegistry({
+      accountBindings: { [repo.repoKey]: 'example-github' },
+      resolveVaultCredential: async () => ({ token: 'fixture-token' }),
+      async fetchFn(url, { method }) {
+        const path = new URL(url).pathname;
+        if (path.endsWith('/graphql')) {
+          if (!nativeThreads) return makeJsonResponse(503, {});
+          return makeJsonResponse(200, { data: { repository: { pullRequest: { reviewThreads: { pageInfo: {}, nodes: nativeThreads } } } } });
+        }
+        if (path.endsWith('/pulls/1/comments') && method === 'POST') {
+          posts++;
+          return makeJsonResponse(201, { id: 17, body });
+        }
+        if (path.endsWith('/reviews') || path.endsWith('/comments')) return makeJsonResponse(200, []);
+        if (path.endsWith('/check-runs')) return makeJsonResponse(200, { check_runs: [] });
+        if (path.endsWith('/status')) return makeJsonResponse(200, { statuses: [] });
+        return makeJsonResponse(200, { number: 1, title: 'Feature', state: 'open', head: { ref: 'feature', sha: 'head-sha' } });
+      },
+    });
+    const store = openForgeStore(':memory:', { adapterRegistry });
+    try {
+      store.upsertRepo(repo);
+      const { pr: { prId } } = await store.openPr({ repo: repo.repoKey, title: 'Feature', headRef: 'feature' });
+      const args = { prId, path: 'x.mjs', line: 1, body, blocking: true, idempotencyKey: 'rest-inline' };
+      const result = await store.replyToPrThread(args);
+      assert.equal(result.thread.threadId, 'gh-thr-17');
+      assert.deepEqual(await store.replyToPrThread(args), result);
+      nativeThreads = [];
+      const empty = await store.getPr(prId, { refresh: true });
+      assert.equal(empty.pr.threads[0].threadId, 'gh-thr-17');
+      assert.equal(empty.pr.threads[0].comments[0].commentId, '17');
+      assert.equal(empty.pr.unresolvedBlockingCount, 1);
+      nativeThreads = [{
+        id: 'native-thread', path: 'x.mjs', line: 8,
+        comments: { nodes: [{ databaseId: 17, body: 'Edited body' }] },
+      }];
+      const refreshed = await store.getPr(prId, { refresh: true });
+      assert.deepEqual(refreshed.pr.threads.map(thread => thread.threadId), ['native-thread']);
+      assert.equal(refreshed.pr.threads[0].blocking, true);
+      assert.equal(refreshed.pr.unresolvedBlockingCount, 1);
+      assert.equal(posts, 1);
+    } finally { store.close(); }
+  });
+
   test('GitHub resolves blocking discussions locally with claim and Vault authorization but keeps inline resolution native', async () => {
     const repo = normalizeForgeRepo('github:github.com/example/app');
     const raw = { number: 1, title: 'Feature', state: 'open', head: { ref: 'feature' }, base: { ref: 'main' } };
