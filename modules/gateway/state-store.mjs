@@ -1150,16 +1150,21 @@ export function createGatewayStateStore({
     maxCoalescedTicks = 1,
   } = {}) {
     assertWritable();
-    // Verify that the recovery document matches this exact live state store (epoch, authority identity, and path)!
+    // Verify that the recovery document matches this exact live state store (backing path, epoch, and authority identity)!
     if (state && typeof state === 'object') {
-      if (state.tier1Path && resolvedPath && resolve(state.tier1Path) !== resolvedPath) {
-        throw new StateStoreError('conflict', `Recovery state tier1Path "${state.tier1Path}" does not match live Gateway state store "${resolvedPath}"`);
+      if (state.tier1Path) {
+        if (!resolvedPath) {
+          throw new StateStoreError('conflict', `Recovery state names Tier 1 file "${state.tier1Path}", but live Gateway state store has no backing file path`);
+        }
+        if (resolve(state.tier1Path) !== resolvedPath) {
+          throw new StateStoreError('conflict', `Recovery state tier1Path "${state.tier1Path}" does not match live Gateway state store "${resolvedPath}"`);
+        }
       }
-      if (state.recoveryEpochId && doc.recoveryEpochId && state.recoveryEpochId !== doc.recoveryEpochId) {
-        throw new StateStoreError('conflict', `Recovery epoch mismatch (${state.recoveryEpochId} != ${doc.recoveryEpochId})`);
+      if (state.recoveryEpochId && (!doc.recoveryEpochId || state.recoveryEpochId !== doc.recoveryEpochId)) {
+        throw new StateStoreError('conflict', `Recovery epoch mismatch (${state.recoveryEpochId} != ${doc.recoveryEpochId ?? 'missing'})`);
       }
-      if (state.authorityIdentity && doc.authorityIdentity && state.authorityIdentity !== doc.authorityIdentity) {
-        throw new StateStoreError('conflict', `Authority identity mismatch (${state.authorityIdentity} != ${doc.authorityIdentity})`);
+      if (state.authorityIdentity && (!doc.authorityIdentity || state.authorityIdentity !== doc.authorityIdentity)) {
+        throw new StateStoreError('conflict', `Authority identity mismatch (${state.authorityIdentity} != ${doc.authorityIdentity ?? 'missing'})`);
       }
     }
     const prevDoc = structuredClone(doc);
