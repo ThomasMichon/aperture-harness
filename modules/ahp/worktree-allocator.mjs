@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import {
-  chownSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync,
+  chownSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync,
 } from 'node:fs';
 import { homedir, hostname, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
@@ -183,28 +183,71 @@ export function defaultVenueCustodyPath(hostFenceDir, authorityId) {
   return join(hostFenceDir, `custody-${scope}.sqlite`);
 }
 
-function deriveHostPhysicalLockKey(resourceKey) {
-  // Strip logical Gateway `machineId` from `<kind>:<machineId>:<canonicalTarget>` AND resolve the
-  // underlying OS filesystem `(dev, ino)` identity when the target exists on disk so two containers
-  // bind-mounting the same host repository at different mount paths hash to the exact same host lock!
+function hostLockTarget(resourceKey) {
   const raw = String(resourceKey || '').trim();
   const c1 = raw.indexOf(':');
   const c2 = c1 !== -1 ? raw.indexOf(':', c1 + 1) : -1;
   if (c1 !== -1 && c2 !== -1) {
-    const kind = raw.slice(0, c1).toLowerCase();
-    const target = raw.slice(c2 + 1);
-    if (target && existsSync(target)) {
-      try {
-        const st = statSync(target, { bigint: true });
-        if (st.dev !== undefined && st.ino !== undefined && (st.dev !== 0n || st.ino !== 0n)) {
-          return `${kind}:fs:${st.dev.toString()}:${st.ino.toString()}`;
-        }
-      } catch {}
-    }
-    const normTarget = process.platform === 'win32' ? target.toLowerCase() : target;
-    return `${kind}:${normTarget}`;
+    return { kind: raw.slice(0, c1).toLowerCase(), target: raw.slice(c2 + 1) };
   }
-  return process.platform === 'win32' ? raw.toLowerCase() : raw;
+  return { kind: 'workspace', target: raw };
+}
+
+function physicalDirectoryId(path) {
+  const st = statSync(path, { bigint: true });
+  if (!st.isDirectory() || st.ino === 0n) throw new Error('Workspace identity requires a directory with a file ID');
+  return `${st.dev}:${st.ino}`;
+}
+
+function deriveHostPhysicalLockKey(resourceKey) {
+  const { kind, target } = hostLockTarget(resourceKey);
+  if (target && existsSync(target)) {
+    try {
+      return `${kind}:fs:${physicalDirectoryId(target)}`;
+    } catch {}
+  }
+  return `${kind}:${process.platform === 'win32' ? target.toLowerCase() : target}`;
+}
+
+function containsFsPath(parent, child) {
+  return parent === child || child.startsWith(parent.endsWith('/') ? parent : `${parent}/`);
+}
+
+function decodeMountPath(path) {
+  return path.replace(/\\([0-7]{3})/gu, (_, octal) => String.fromCharCode(Number.parseInt(octal, 8)));
+}
+
+export function workspaceMountRoots(realPath, mountInfo) {
+  const mounts = mountInfo.trim().split('\n').map(line => {
+    const [, , fs, root, location] = line.split(' ');
+    return { fs, root: root && decodeMountPath(root), location: location && decodeMountPath(location) };
+  }).filter(m => m.location && m.root && m.fs);
+  const covering = mounts.filter(m => containsFsPath(m.location, realPath))
+    .sort((a, b) => a.location.length - b.location.length).at(-1);
+  if (!covering) throw new Error('Workspace has no known mount identity');
+  const suffix = realPath.slice(covering.location.length).replace(/^\/+/u, '');
+  return [
+    { fs: covering.fs, path: `${covering.root.replace(/\/$/u, '')}/${suffix}`.replace(/\/$/u, '') || '/' },
+    ...mounts.filter(m => m.location !== realPath && containsFsPath(realPath, m.location))
+      .map(m => ({ fs: m.fs, path: m.root })),
+  ];
+}
+
+function workspaceLockFootprint(resourceKey) {
+  const realPath = realpathSync(hostLockTarget(resourceKey).target);
+  const dirs = [];
+  for (let path = realPath; ; path = dirname(path)) {
+    dirs.push(physicalDirectoryId(path));
+    if (dirname(path) === path) break;
+  }
+  const mountRoots = process.platform === 'linux' ? workspaceMountRoots(realPath, readFileSync('/proc/self/mountinfo', 'utf8')) : [];
+  return { dirId: dirs[0], ancestorIds: dirs.slice(1), mountRoots };
+}
+
+function workspaceLocksOverlap(a, b) {
+  return a.dirId === b.dirId || a.ancestorIds.includes(b.dirId) || b.ancestorIds.includes(a.dirId)
+    || a.mountRoots.some(x => b.mountRoots.some(y => x.fs === y.fs
+      && (containsFsPath(x.path, y.path) || containsFsPath(y.path, x.path))));
 }
 
 function isHostPidAlive(pid) {
@@ -270,10 +313,34 @@ export function createHostWorkspaceLockManager({
     }
   }
 
+  // Both acquisition and takeover run this scan under the same cross-process SQLite guard.
+  function assertNoOverlap(lockPath, resourceKey, { replacing = false } = {}) {
+    const footprint = workspaceLockFootprint(resourceKey);
+    for (const filename of readdirSync(resolvedHostFenceDir)) {
+      if (!/^[a-f0-9]{32}\.lock$/u.test(filename)) continue;
+      const path = join(resolvedHostFenceDir, filename);
+      if (replacing && path === lockPath) continue;
+      const { holder } = readHostLock(path);
+      const candidates = holder?.pendingTransfer ? [holder.pendingTransfer.previous, holder.pendingTransfer.next].filter(Boolean) : [holder];
+      for (const entry of candidates) {
+        let other = entry?.footprint;
+        if (!other && entry?.resourceKey && hostLockPathFor(entry.resourceKey) === path) {
+          // Upgrade a legacy lock only when its stored path resolves to its original identity here.
+          try { other = workspaceLockFootprint(entry.resourceKey); } catch {}
+        }
+        if (path === lockPath || !other || workspaceLocksOverlap(footprint, other)) {
+          throw new StateStoreError('custody-conflict', `Workspace "${resourceKey}" overlaps a workspace already exclusively held on this host by "${entry?.ownerId ?? 'unsettled'}"`);
+        }
+      }
+    }
+    return footprint;
+  }
+
   function acquire(resourceKey, ownerId, containmentToken) {
     mkdirSync(resolvedHostFenceDir, { recursive: true, mode: 0o700 });
     const lockPath = hostLockPathFor(resourceKey);
     return withLockMutationGuard(() => {
+      const footprint = assertNoOverlap(lockPath, resourceKey);
       try {
         const fd = openSync(lockPath, 'wx', 0o600);
         try {
@@ -283,6 +350,7 @@ export function createHostWorkspaceLockManager({
             resourceKey,
             ownerId,
             containmentToken,
+            footprint,
             acquiredAt: new Date().toISOString(),
           }), 'utf8');
         } finally {
@@ -334,12 +402,14 @@ export function createHostWorkspaceLockManager({
     const lockPath = hostLockPathFor(resourceKey);
     return withLockMutationGuard(() => {
       const { holder } = assertTransferAllowed(resourceKey, oldToken, { managedLocally });
+      const footprint = assertNoOverlap(lockPath, resourceKey, { replacing: Boolean(holder) });
       const next = {
         pid: process.pid,
         machineId,
         resourceKey,
         ownerId: newOwnerId,
         containmentToken: newToken,
+        footprint,
         transferredFrom: oldToken || null,
         acquiredAt: new Date().toISOString(),
       };
@@ -753,7 +823,10 @@ export function createWorktreeAllocator({
 
   function runAllocatorGit(repoPath, args) {
     const nullDevice = process.platform === 'win32' ? 'NUL' : '/dev/null';
-    return gitRunner(['-c', `core.hooksPath=${nullDevice}`, '-c', 'core.fsmonitor=false', '-C', repoPath, ...args], { workerIdentity });
+    const trustedAnchor = realpathSync(repoPath);
+    const trust = workerIdentity ? ['-c', `safe.directory=${trustedAnchor}`] : [];
+    if (workerIdentity && /[/\\]\*$/u.test(trustedAnchor)) throw new Error('Cannot authorize a wildcard Git source anchor');
+    return gitRunner([...trust, '-c', `core.hooksPath=${nullDevice}`, '-c', 'core.fsmonitor=false', '-C', trustedAnchor, ...args], { workerIdentity });
   }
 
   async function provision(req) {
@@ -1058,6 +1131,9 @@ export function createWorktreeAllocator({
         }
         const namedEntry = req.venueId ? managedVenues.get(req.venueId) : null;
         const targetResource = namedEntry?.custody?.resourceKey || req.resource;
+        if (namedEntry && req.resource && req.resource !== targetResource) {
+          throw new StateStoreError('custody-conflict', 'Venue does not own the requested workspace');
+        }
         const existingCur = activeFence.getCustody(targetResource);
         const entry = namedEntry || [...managedVenues.values()].find(v => v.custody?.resourceKey === existingCur?.resourceKey);
         const expectedOldToken = existingCur?.containmentToken || null;
@@ -1071,10 +1147,18 @@ export function createWorktreeAllocator({
           if (existingCur?.state === 'active' && existingCur.ownerKind === 'operator'
               && existingCur.ownerId === req.operatorId.trim()
               && existingCur.authorityIncarnation === activeFence.authorityIncarnation) {
-            if (!hostLockManager.assertTransferAllowed(canonicalTargetKey, expectedOldToken, { managedLocally: true }).exists) {
+            const lock = hostLockManager.assertTransferAllowed(canonicalTargetKey, expectedOldToken, { managedLocally: true });
+            if (!lock.exists) {
               throw new StateStoreError('custody-conflict', 'Operator custody has no matching host workspace lock');
             }
+            if (req.expectedContainmentToken && req.expectedContainmentToken !== expectedOldToken
+                && req.expectedContainmentToken !== lock.holder.transferredFrom) {
+              throw new StateStoreError('custody-conflict', 'Workspace custody changed since takeover was requested');
+            }
             return { ok: true, acquired: true, renewed: false, deduplicated: true, custody: existingCur };
+          }
+          if (req.expectedContainmentToken && req.expectedContainmentToken !== expectedOldToken) {
+            throw new StateStoreError('custody-conflict', 'Workspace custody changed since takeover was requested');
           }
           hostLockManager.assertTransferAllowed(canonicalTargetKey, expectedOldToken, { managedLocally: Boolean(entry) });
         }

@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
@@ -13,7 +13,7 @@ import { DatabaseSync } from 'node:sqlite';
 //   actor + target + operation + payload match, recovers abandoned pending intents to
 //   `outcome-unknown` once their executor stops, and never blind-retries ambiguous writes.
 
-export const WRITE_BROKER_SCHEMA_VERSION = 2;
+export const WRITE_BROKER_SCHEMA_VERSION = 3;
 const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$/u;
 const ALLOWED_OPERATIONS = new Set([
   'git.push', 'pr.create', 'pr.update', 'pr.merge', 'pr.comment', 'issue.create', 'issue.comment',
@@ -23,6 +23,20 @@ const runningIntentIds = new Set();
 const EMBEDDED_HTTP_CREDENTIAL = /https?:\/\/[^/\s@]+@/iu;
 const WRITE_CREDENTIAL_FIELD = /^(?:auth(?:entication|orization)?|proxyauthorization|headers?|cookies?|credentials?|password|passwd|secret|(?:access|refresh|bearer|github|gh|api)?token|apikey|privatekey)$/iu;
 const WRITE_CREDENTIAL_LITERAL = /\b(?:proxy-)?authorization\s*:\s*(?:basic|bearer)\s+\S|-----BEGIN [A-Z ]*PRIVATE KEY-----/iu;
+const WRITE_CREDENTIAL_URL_PARAM = /^(?:token|accesstoken|refreshtoken|apikey|key|password|passwd|pwd|secret|sig|signature|auth|authorization|pat|clientsecret|xamz(?:signature|credential|securitytoken)|xgoog(?:signature|credential))$/iu;
+
+function hasCredentialUrlParams(text) {
+  for (const match of text.replace(/&amp;/giu, '&').matchAll(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>]+/giu)) {
+    let url;
+    try { url = new URL(match[0]); } catch { continue; }
+    const fragment = url.hash.slice(1);
+    const parameters = [url.searchParams, new URLSearchParams(fragment)];
+    if (fragment.includes('?')) parameters.push(new URLSearchParams(fragment.slice(fragment.indexOf('?') + 1)));
+    if (parameters.some(params => [...params].some(([name, value]) => value
+      && WRITE_CREDENTIAL_URL_PARAM.test(name.replace(/[-_]/gu, '').replace(/\[\]$/u, ''))))) return true;
+  }
+  return false;
+}
 
 // Strict allowlist of non-credential runtime environment keys safe to forward into worker shells.
 const WORKER_ENV_ALLOWLIST = new Set([
@@ -47,7 +61,8 @@ function serializeWritePayload(payload) {
   }
   const json = JSON.stringify(payload, (key, value) => {
     if (WRITE_CREDENTIAL_FIELD.test(key.replace(/[-_]/gu, ''))
-      || (typeof value === 'string' && (EMBEDDED_HTTP_CREDENTIAL.test(value) || WRITE_CREDENTIAL_LITERAL.test(value)))) {
+      || (typeof value === 'string' && (EMBEDDED_HTTP_CREDENTIAL.test(value)
+        || WRITE_CREDENTIAL_LITERAL.test(value) || hasCredentialUrlParams(value)))) {
       throw new Error('Broker payload must not contain authentication material');
     }
     return value;
@@ -290,6 +305,12 @@ export function openWriteBroker(dbPath = ':memory:', {
         created_at TEXT NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS grant_requests (
+        request_key TEXT PRIMARY KEY,
+        fingerprint TEXT NOT NULL,
+        grant_id TEXT NOT NULL REFERENCES grants(grant_id)
+      );
+
       CREATE TABLE IF NOT EXISTS write_intents (
         intent_id TEXT PRIMARY KEY,
         idempotency_key TEXT NOT NULL UNIQUE,
@@ -304,6 +325,7 @@ export function openWriteBroker(dbPath = ':memory:', {
         operation TEXT NOT NULL,
         payload_sha256 TEXT NOT NULL,
         payload_json TEXT,
+        executor_guarded INTEGER NOT NULL DEFAULT 0,
         status TEXT NOT NULL,
         provider_receipt_json TEXT,
         error_detail TEXT,
@@ -323,8 +345,9 @@ export function openWriteBroker(dbPath = ':memory:', {
     db.exec('BEGIN IMMEDIATE');
     try {
       const existingVer = db.prepare('SELECT value FROM meta WHERE key = ?').get('schemaVersion');
-      if (existingVer?.value === '1') {
-        db.exec('ALTER TABLE write_intents ADD COLUMN payload_json TEXT');
+      if (existingVer?.value === '1' || existingVer?.value === '2') {
+        if (existingVer.value === '1') db.exec('ALTER TABLE write_intents ADD COLUMN payload_json TEXT');
+        db.exec('ALTER TABLE write_intents ADD COLUMN executor_guarded INTEGER NOT NULL DEFAULT 0');
         db.prepare('UPDATE meta SET value = ? WHERE key = ?').run(String(WRITE_BROKER_SCHEMA_VERSION), 'schemaVersion');
       } else if (!existingVer) {
         db.prepare('INSERT INTO meta (key, value) VALUES (?, ?)').run('schemaVersion', String(WRITE_BROKER_SCHEMA_VERSION));
@@ -405,6 +428,67 @@ export function openWriteBroker(dbPath = ':memory:', {
   }
 
   const activeInFlightControllers = new Map(); // intentId -> { controller: AbortController, grantId }
+  const guardPath = dbPath === ':memory:' ? null : `${realpathSync(dbPath)}.executors.sqlite`;
+  let executorGuard = null;
+  let executorCount = 0;
+
+  function tryLockExecutors() {
+    const guard = new DatabaseSync(guardPath);
+    try {
+      guard.exec('PRAGMA busy_timeout = 0; BEGIN IMMEDIATE');
+      tightenPrivateFile(guardPath);
+      return guard;
+    } catch (err) {
+      guard.close();
+      if (err.errcode === 5 || err.errcode === 6) return null;
+      throw err;
+    }
+  }
+
+  function acquireExecutorGuard() {
+    if (!guardPath) return () => {};
+    if (!executorGuard) {
+      if (!existsSync(guardPath) && db.prepare("SELECT 1 FROM write_intents WHERE status = 'pending' AND executor_guarded = 1 LIMIT 1").get()) {
+        throw new Error('Write executor guard file is missing while protected intents are pending');
+      }
+      executorGuard = tryLockExecutors();
+      if (!executorGuard) throw new Error('Another broker executor is active');
+    }
+    executorCount += 1;
+    return () => {
+      if (--executorCount === 0) {
+        executorGuard.close();
+        executorGuard = null;
+      }
+    };
+  }
+
+  // A guarded intent was admitted only while its executor owned the SQLite lock. Acquiring
+  // that same lock proves it cannot still send; retain the lock until the recovery commits.
+  function recoverStoppedExecutors() {
+    const empty = { recoveredCount: 0, intentIds: [] };
+    if (!guardPath || !existsSync(guardPath)) return empty;
+    if (!db.prepare("SELECT 1 FROM write_intents WHERE status = 'pending' AND executor_guarded = 1 LIMIT 1").get()) return empty;
+    const guard = tryLockExecutors();
+    if (!guard) return { ...empty, executorActive: true };
+    try {
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        assertHandleCurrent(readPersistedIncarnation());
+        const rows = db.prepare(`
+          UPDATE write_intents SET status = 'outcome-unknown', error_detail = 'executor-lock-released', updated_at = ?
+          WHERE status = 'pending' AND executor_guarded = 1 RETURNING intent_id
+        `).all(currentIso());
+        db.exec('COMMIT');
+        return { recoveredCount: rows.length, intentIds: rows.map(row => row.intent_id) };
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
+    } finally {
+      guard.close();
+    }
+  }
 
   function assertExecutorsSettled(nextIncarnation) {
     if (db.prepare("SELECT 1 FROM write_intents WHERE status = 'pending' AND authority_incarnation < ? LIMIT 1").get(nextIncarnation)) {
@@ -451,6 +535,8 @@ export function openWriteBroker(dbPath = ':memory:', {
     repo,
     allowedOperations = ['git.push', 'pr.create', 'pr.update'],
     ttlSec = 3600,
+    idempotencyKey = undefined,
+    issuer = actor,
   } = {}) {
     const safeActor = assertSafeId(actor, 'actor');
     const safeProvider = assertSafeId(provider, 'provider');
@@ -468,17 +554,35 @@ export function openWriteBroker(dbPath = ':memory:', {
     const nowIso = new Date(now).toISOString();
     const expiresAt = new Date(now + Math.floor(ttlSec * 1000)).toISOString();
     const uniqueOps = [...new Set(allowedOperations)];
+    const requestKey = idempotencyKey === undefined ? null : createHash('sha256')
+      .update(JSON.stringify([issuer, assertSafeId(idempotencyKey, 'grant idempotencyKey')])).digest('hex');
+    const fingerprint = requestKey && JSON.stringify([safeActor, safeProvider, safeRepo, [...uniqueOps].sort(), Math.floor(ttlSec * 1000)]);
 
     let issuedIncarnation;
     db.exec('BEGIN IMMEDIATE');
     try {
       const persisted = readPersistedIncarnation();
       assertHandleCurrent(persisted, handleIncarnation);
+      if (requestKey) {
+        const existing = db.prepare('SELECT * FROM grant_requests JOIN grants USING (grant_id) WHERE request_key = ?').get(requestKey);
+        if (existing) {
+          if (existing.fingerprint !== fingerprint) throw new Error('Grant idempotency key was reused with a different request');
+          db.exec('COMMIT');
+          return {
+            grantId: existing.grant_id, actor: existing.actor, provider: existing.provider, repo: existing.repo,
+            allowedOperations: JSON.parse(existing.allowed_ops_json), authorityIncarnation: existing.authority_incarnation,
+            expiresAt: existing.expires_at, deduplicated: true, revoked: Boolean(existing.revoked),
+          };
+        }
+      }
       issuedIncarnation = persisted;
       db.prepare(`
         INSERT INTO grants (grant_id, actor, provider, repo, allowed_ops_json, authority_incarnation, expires_at, revoked, created_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
       `).run(grantId, safeActor, safeProvider, safeRepo, JSON.stringify(uniqueOps), issuedIncarnation, expiresAt, nowIso);
+      if (requestKey) {
+        db.prepare('INSERT INTO grant_requests (request_key, fingerprint, grant_id) VALUES (?, ?, ?)').run(requestKey, fingerprint, grantId);
+      }
       db.exec('COMMIT');
     } catch (err) {
       db.exec('ROLLBACK');
@@ -535,9 +639,10 @@ export function openWriteBroker(dbPath = ':memory:', {
       if (Array.isArray(stoppedExecutorIds) && stoppedExecutorIds.length > 0) {
         const cleanIds = stoppedExecutorIds.map(id => assertSafeId(id, 'stoppedExecutorId'));
         const placeholders = cleanIds.map(() => '?').join(', ');
-        rows = db.prepare(`SELECT intent_id FROM write_intents WHERE status = 'pending' AND executor_id IN (${placeholders})`)
+        rows = db.prepare(`SELECT intent_id, executor_guarded FROM write_intents WHERE status = 'pending' AND executor_id IN (${placeholders})`)
           .all(...cleanIds);
         if (rows.some(row => runningIntentIds.has(row.intent_id))) throw new Error('Cannot recover intents from a running executor');
+        if (rows.some(row => row.executor_guarded)) throw new Error('Guarded intents require executor-lock recovery');
         if (rows.length > 0) {
           db.prepare(`
             UPDATE write_intents
@@ -546,9 +651,10 @@ export function openWriteBroker(dbPath = ':memory:', {
           `).run(detail, nowIso, ...cleanIds);
         }
       } else if (includeAllPriorExecutors) {
-        rows = db.prepare("SELECT intent_id FROM write_intents WHERE status = 'pending' AND executor_id != ?")
+        rows = db.prepare("SELECT intent_id, executor_guarded FROM write_intents WHERE status = 'pending' AND executor_id != ?")
           .all(safeExecutorId);
         if (rows.some(row => runningIntentIds.has(row.intent_id))) throw new Error('Cannot recover intents from a running executor');
+        if (rows.some(row => row.executor_guarded)) throw new Error('Guarded intents require executor-lock recovery');
         if (rows.length > 0) {
           db.prepare(`
             UPDATE write_intents
@@ -573,7 +679,14 @@ export function openWriteBroker(dbPath = ':memory:', {
    * 2. Persists durable intent (`status: 'pending'`) BEFORE invoking `executeFn`.
    * 3. Holds lost-response / ambiguous outcomes strictly as `'outcome-unknown'` and refuses blind retries.
    */
-  async function submitExternalWrite({
+  async function submitExternalWrite(request) {
+    if (brokerClosed || dbClosed) throw new Error('Write broker is closed/shutting down; refusing new external write submission');
+    const releaseGuard = acquireExecutorGuard();
+    try { return await submitGuardedWrite(request); }
+    finally { releaseGuard(); }
+  }
+
+  async function submitGuardedWrite({
     grantId,
     actor,
     authorityIncarnation = handleIncarnation,
@@ -648,16 +761,20 @@ export function openWriteBroker(dbPath = ':memory:', {
         }
         existingReplay = formatIntent(existing);
       } else {
+        const pending = db.prepare("SELECT intent_id FROM write_intents WHERE status = 'pending'").all();
+        if (pending.some(row => !activeInFlightControllers.has(row.intent_id))) {
+          throw new Error('Recover pending writes from the previous executor before admitting new writes');
+        }
         intentId = `wi-${randomUUID()}`;
         db.prepare(`
           INSERT INTO write_intents (
             intent_id, idempotency_key, grant_id, actor, executor_id, authority_incarnation,
-            provider, repo, ref_name, expected_revision, operation, payload_sha256, payload_json,
+            provider, repo, ref_name, expected_revision, operation, payload_sha256, payload_json, executor_guarded,
             status, provider_receipt_json, error_detail, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, ?, ?)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, ?, ?)
         `).run(
           intentId, safeIdemKey, grantId, safeActor, safeExecutorId, persisted,
-          provider, repo, refName, expectedRevision, operation, payloadDigest, payloadJson,
+          provider, repo, refName, expectedRevision, operation, payloadDigest, payloadJson, Number(Boolean(guardPath)),
           nowIso, nowIso,
         );
       }
@@ -831,6 +948,7 @@ export function openWriteBroker(dbPath = ':memory:', {
     issueGrant,
     revokeGrant,
     recoverAbandonedIntents,
+    recoverStoppedExecutors,
     submitExternalWrite,
     reconcileUnknownOutcome,
     listIntents,

@@ -12,7 +12,7 @@ import {
   assertWorkspacePathSafe, buildVenueWorkerEnv, selectBoundarySafeNativeTools, startVenueRuntime,
 } from '../modules/ahp/venue-runtime.mjs';
 import { createLinuxVenueProcessBoundary, createVenueProcessBoundary } from '../modules/ahp/process-boundary.mjs';
-import { createHostWorkspaceLockManager, createWorktreeAllocator, defaultVenueCustodyPath, resolveHostFenceDir } from '../modules/ahp/worktree-allocator.mjs';
+import { createHostWorkspaceLockManager, createWorktreeAllocator, defaultVenueCustodyPath, resolveHostFenceDir, workspaceMountRoots } from '../modules/ahp/worktree-allocator.mjs';
 import { attestCustodyReleases, createCustodyReleaseVerifier } from '../modules/gateway/custody-attestation.mjs';
 import { createControlPlane } from '../modules/gateway/control-api.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
@@ -369,6 +369,18 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
         executeFn: () => assert.fail('Credential-bearing payload must not be sent'),
       }), /authentication material/u);
       assert.equal(broker.listIntents().some(i => i.idempotencyKey === 'reject-secret'), false);
+      for (const url of [
+        'https://forge.example.org/api?format=json&%61ccess_token=example-value',
+        'https://forge.example.org/#token=example-value',
+        'https://forge.example.org/#/callback?client_secret=example-value',
+      ]) {
+        await assert.rejects(broker.submitExternalWrite({
+          grantId: grant.grantId, actor: 'worker-1', idempotencyKey: 'reject-url',
+          target: { repo: 'example/repo' }, operation: 'pr.comment', payload: { body: `See ${url}` },
+          executeFn: () => assert.fail('Credential-bearing URL must not reach the executor'),
+        }), /authentication material/u);
+      }
+      assert.equal(broker.listIntents().some(i => i.idempotencyKey === 'reject-url'), false);
 
       // Advance shared DB to incarnation 2 on broker2 -> stale broker handle cannot issue grants,
       // recover intents, reconcile outcomes, revoke grants, or admit writes!
@@ -409,7 +421,7 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
     });
     initial.close();
     const legacy = new DatabaseSync(dbPath);
-    legacy.exec("ALTER TABLE write_intents DROP COLUMN payload_json; UPDATE meta SET value = '1' WHERE key = 'schemaVersion'");
+    legacy.exec("ALTER TABLE write_intents DROP COLUMN payload_json; ALTER TABLE write_intents DROP COLUMN executor_guarded; UPDATE meta SET value = '1' WHERE key = 'schemaVersion'");
     legacy.close();
     const reopened = openWriteBroker(dbPath);
     try {
@@ -422,6 +434,92 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
     }
   });
 
+  test('[os-boundary] abandoned writes recover before Hub activation only after the executor lock is released', async () => {
+    const dir = makeTmp('fence-broker-recovery-');
+    const dbPath = join(dir, 'broker.sqlite');
+    const broker = openWriteBroker(dbPath);
+    const { grantId } = broker.issueGrant({ actor: 'worker-a', repo: 'example/repo', allowedOperations: ['pr.comment'] });
+    let releaseExecution;
+    const execution = new Promise(resolve => { releaseExecution = resolve; });
+    const writing = broker.submitExternalWrite({
+      grantId, actor: 'worker-a', idempotencyKey: 'pending-comment', target: { repo: 'example/repo' },
+      operation: 'pr.comment', payload: { number: 7, body: 'Build verified' }, executeFn: () => execution,
+    });
+    const hub = createGatewayHub({
+      verifyAuth: async ({ auth }) => auth?.token === 'test-admin'
+        ? { ok: true, principal: 'operator-a', roles: ['admin'] }
+        : { ok: true, principal: 'worker-a', roles: ['provider'] },
+      statePath: join(dir, 'state.json'),
+      resourceFencePath: join(dir, 'fence.sqlite'), writeBrokerPath: dbPath, requireAuthorityActivation: true,
+    });
+    try {
+      const { port } = await hub.listen();
+      async function rpc(token, op, params = {}) {
+        const reply = await fetch(`http://127.0.0.1:${port}/api/v1/rpc`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ op, params }),
+        });
+        return reply.json();
+      }
+      assert.throws(() => hub.activateAuthority(), /prior executors are unsettled/u);
+      assert.equal((await rpc('test-worker', 'broker.recover')).code, 'forbidden');
+      assert.equal((await rpc('test-admin', 'broker.recover')).result.executorActive, true);
+      assert.equal(hub.resourceFence.authorityIncarnation, 1);
+      releaseExecution({});
+      const { intent } = await writing;
+      // Recreate the on-disk state left by an abrupt exit before the provider outcome reached SQLite.
+      const crashed = new DatabaseSync(dbPath);
+      crashed.prepare("UPDATE write_intents SET status = 'pending' WHERE intent_id = ?").run(intent.intentId);
+      crashed.close();
+      assert.equal(hub.activateAuthority(), 2);
+      assert.equal(hub.resourceFence.authorityIncarnation, 2);
+      assert.equal((await rpc('test-worker', 'fence.sync', { machineId: 'independent-host' })).result.authorityIncarnation, 2);
+      const [recovered] = hub.writeBroker.listIntents({ status: 'outcome-unknown' });
+      assert.equal(recovered.intentId, intent.intentId);
+      assert.equal(recovered.errorDetail, 'executor-lock-released');
+      assert.deepEqual(recovered.payload, { number: 7, body: 'Build verified' });
+    } finally {
+      releaseExecution({});
+      await writing;
+      await hub.close();
+      broker.close();
+    }
+  });
+
+  test('grant retries keep the original grant and expiration across reopen and authority changes', async () => {
+    const path = join(makeTmp('grant-retry-'), 'broker.sqlite');
+    const broker = openWriteBroker(path);
+    const request = {
+      actor: 'worker-a', repo: 'example/repo', idempotencyKey: 'grant-request-a',
+      allowedOperations: ['pr.create', 'pr.comment'], ttlSec: 60,
+    };
+    const principal = { principal: 'operator-a', roles: ['admin'] };
+    let grant;
+    try {
+      const plane = createControlPlane({ stateStore: {}, getWriteBroker: () => broker });
+      const response = await plane.dispatch({ op: 'broker.grant', params: request }, principal);
+      assert.equal(response.ok, true);
+      grant = response.result;
+      broker.advanceIncarnation(2);
+    } finally { broker.close(); }
+    const reopened = openWriteBroker(path);
+    try {
+      const plane = createControlPlane({ stateStore: {}, getWriteBroker: () => reopened });
+      const replay = await plane.dispatch({ op: 'broker.grant', params: {
+        ...request, allowedOperations: [...request.allowedOperations].reverse(),
+      } }, principal);
+      assert.equal(replay.result.grantId, grant.grantId);
+      assert.equal(replay.result.expiresAt, grant.expiresAt);
+      assert.equal(replay.result.revoked, true);
+      const conflict = await plane.dispatch({ op: 'broker.grant', params: { ...request, ttlSec: 61 } }, principal);
+      assert.equal(conflict.ok, false);
+      assert.match(conflict.message, /different request/u);
+      const independent = await plane.dispatch({ op: 'broker.grant', params: request }, { ...principal, principal: 'operator-b' });
+      assert.notEqual(independent.result.grantId, grant.grantId);
+    } finally { reopened.close(); }
+  });
+
     test('OCI lock roots must be shared mounts; only custody databases are scoped by Gateway identity', () => {
       const root = makeTmp('fence-mount-');
       assert.throws(() => resolveHostFenceDir({ configured: '', container: true }), /shared host custody mount/iu);
@@ -431,7 +529,39 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
       assert.notEqual(defaultVenueCustodyPath(root, 'gateway-a'), defaultVenueCustodyPath(root, 'gateway-b'));
     });
 
-    test('resource-only takeover rolls back a staged lock on SQLite failure and recovers a committed stage after restart', async () => {
+  test('[os-boundary] shared host locks reject overlapping roots in either order, even through aliases', () => {
+    const dir = makeTmp('fence-overlap-');
+    const parent = join(dir, 'tree');
+    const child = join(parent, 'src');
+    const sibling = join(dir, 'tree-other');
+    const alias = join(dir, 'mounted-child');
+    mkdirSync(child, { recursive: true });
+    mkdirSync(sibling);
+    symlinkSync(child, alias, process.platform === 'win32' ? 'junction' : 'dir');
+    const root = join(dir, 'locks');
+    const one = createHostWorkspaceLockManager({ hostFenceDir: root, machineId: 'box-a' });
+    const two = createHostWorkspaceLockManager({ hostFenceDir: root, machineId: 'box-b' });
+    const parentKey = normalizeResourceKey({ kind: 'worktree', machineId: 'box-a', path: parent });
+    const aliasKey = `worktree:box-b:${alias.replaceAll('\\', '/').toLowerCase()}`;
+    const childKey = process.platform === 'win32' ? aliasKey : `worktree:box-b:${alias}`;
+    const siblingKey = normalizeResourceKey({ kind: 'worktree', machineId: 'box-b', path: sibling });
+    one.acquire(parentKey, 'holder-a', 'ct-parent');
+    assert.throws(() => two.acquire(childKey, 'holder-b', 'ct-child'), /overlaps a workspace/u);
+    assert.throws(() => two.stageTransfer(childKey, null, 'holder-b', 'ct-child', { scope: 'gateway-b' }), /overlaps a workspace/u);
+    two.acquire(siblingKey, 'holder-b', 'ct-sibling');
+    one.release(parentKey, 'ct-parent');
+    two.acquire(childKey, 'holder-b', 'ct-child');
+    assert.throws(() => one.acquire(parentKey, 'holder-a', 'ct-parent'), /overlaps a workspace/u);
+
+    assert.deepEqual(workspaceMountRoots('/repository', '5 1 8:1 /srv/repo /repository rw - ext4 none rw'), [
+      { fs: '8:1', path: '/srv/repo' },
+    ]);
+    assert.deepEqual(workspaceMountRoots('/isolated', '6 1 8:1 /srv/repo/src /isolated rw - ext4 none rw'), [
+      { fs: '8:1', path: '/srv/repo/src' },
+    ]);
+  });
+
+    test('[os-boundary] resource-only takeover rolls back a staged lock on SQLite failure and recovers a committed stage after restart', async () => {
       const dir = makeTmp('custody-transfer-');
       const workspace = join(dir, 'workspace');
       mkdirSync(workspace);
@@ -698,6 +828,48 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
     } finally {
       fence.close();
     }
+  });
+
+  test('Gateway routes custody takeover to the owning allocator and binds it to the administrator and held token', async () => {
+      const fence = openResourceFence();
+      const { custody } = fence.acquireWriteCustody({
+        resource: { kind: 'worktree', machineId: 'box-a', resolvedPath: '/srv/workspace-a' },
+        ownerId: 'venue-a', processGroupId: 'boundary-a',
+      });
+      const calls = [];
+      const plane = createControlPlane({
+        stateStore: {
+          getVenue: id => ({ venueId: id, machineId: 'Box-A', workspace: id === 'venue-a' ? '/srv/workspace-a' : '/srv/workspace-b', sourceId: 'source-a' }),
+          getVenueSource: () => ({ machineId: 'Box-A', metadata: { allocatorService: 'workspace-allocator', allocatorRole: 'provider' } }),
+        },
+        listLiveProviders: () => [{ machineId: 'Box-B' }, { machineId: 'Box-A' }],
+        getResourceFence: () => fence,
+        openHubStream: async ({ service, role, machineId }) => {
+          let onData;
+          return { ok: true, stream: {
+            onData(fn) { onData = fn; }, onClose() {}, end() {},
+            write(buf) {
+              calls.push({ service, role, machineId, request: JSON.parse(buf.toString()) });
+              queueMicrotask(() => onData(Buffer.from('{"ok":true,"acquired":true}\n')));
+            },
+          } };
+        },
+      });
+      const admin = { principal: 'operator-a', roles: ['admin'], allowedMachines: ['box-a'] };
+      const take = (actor, venueId = 'venue-a') => plane.dispatch({
+        op: 'custody.takeover', params: { resourceKey: custody.resourceKey, venueId, operatorId: 'other', settledProof: { stopped: true } },
+      }, actor);
+      try {
+        assert.equal((await take({ ...admin, roles: ['provider'] })).code, 'forbidden');
+        assert.equal((await take({ ...admin, allowedMachines: ['box-b'] })).code, 'forbidden');
+        assert.equal((await take(admin, 'venue-b')).code, 'conflict');
+        assert.equal(calls.length, 0);
+        assert.equal((await take(admin)).ok, true);
+        assert.deepEqual(calls, [{
+          service: 'workspace-allocator', role: 'provider', machineId: 'Box-A',
+          request: { op: 'custody.takeover', resource: custody.resourceKey, operatorId: 'operator-a', expectedContainmentToken: custody.containmentToken },
+        }]);
+      } finally { fence.close(); }
   });
 
   test('a missing machine key denies only its release and a restored key can be used without restarting the verifier', () => {
@@ -1120,10 +1292,17 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
       const grantRes = await fetch(`${baseUrl}/api/v1/broker/grants`, {
         method: 'POST',
         headers: { Authorization: 'Bearer admin-tok', 'Content-Type': 'application/json' },
-        body: JSON.stringify({ actor: 'worker-1', repo: 'example/svc', allowedOperations: ['git.push'] }),
+        body: JSON.stringify({ actor: 'worker-1', repo: 'example/svc', allowedOperations: ['git.push'], idempotencyKey: 'http-grant-1' }),
       });
       assert.equal(grantRes.status, 200);
       const { grant } = await grantRes.json();
+      const retryGrant = await fetch(`${baseUrl}/api/v1/broker/grants`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer admin-tok', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ actor: 'worker-1', repo: 'example/svc', allowedOperations: ['git.push'], idempotencyKey: 'http-grant-1' }),
+      });
+      assert.equal(retryGrant.status, 200);
+      assert.equal((await retryGrant.json()).grant.grantId, grant.grantId);
 
       const writeRes = await fetch(`${baseUrl}/api/v1/broker/writes`, {
         method: 'POST',

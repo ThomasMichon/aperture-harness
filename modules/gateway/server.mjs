@@ -108,6 +108,7 @@ export function createGatewayHub({
   };
   let retiring = false;
   let authorityReady = !requireAuthorityActivation;
+  let brokerRecoveryReady = !requireAuthorityActivation;
   const isStateRestricted = () => Boolean(retiring || activeStateStore?.standby || activeStateStore?.readOnly);
   let authorityTransitionError = null;
   // Defer opening file-backed fence/broker handles while in standby or read-only mode so a promoted
@@ -400,6 +401,7 @@ export function createGatewayHub({
     hasBrokerExecutor,
     executeBrokerWrite: runBrokerProviderWrite,
     verifyHostRelease,
+    canRecoverWriteBroker: () => brokerRecoveryReady && !isStateRestricted(),
   }) : null;
 
   function reportStateError(err, ctx) {
@@ -1329,12 +1331,17 @@ export function createGatewayHub({
         }
         try {
           if (refuseLateAuthorityAdmission(res)) return;
+          if (typeof body?.idempotencyKey !== 'string' || !body.idempotencyKey.trim()) {
+            throw new Error('Broker grant requires idempotencyKey');
+          }
           const grant = activeWriteBroker.issueGrant({
             actor: body.actor,
             provider: body.provider || 'github',
             repo: body.repo,
             allowedOperations: body.allowedOperations,
             ttlSec: body.ttlSec,
+            idempotencyKey: body.idempotencyKey,
+            issuer: authRes.actor.principal,
           });
           res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
           res.end(JSON.stringify({ ok: true, grant }));
@@ -1837,6 +1844,7 @@ export function createGatewayHub({
       throw new Error('Cannot activate Gateway authority while state store is in standby or read-only mode');
     }
     authorityTransitionError = 'authority activation in progress';
+    brokerRecoveryReady = true;
     try {
       if (ownsResourceFence && activeResourceFence && activeResourceFence.handleIncarnation !== activeResourceFence.authorityIncarnation) {
         activeResourceFence.close();
@@ -1852,6 +1860,7 @@ export function createGatewayHub({
       if (ownsWriteBroker && writeBrokerPath && !activeWriteBroker) {
         activeWriteBroker = safeOpenAuthorityDb('write-broker', openWriteBroker, writeBrokerPath);
       }
+      activeWriteBroker?.recoverStoppedExecutors?.();
       if (!activeResourceFence && !activeWriteBroker) {
         authorityTransitionError = null;
         authorityReady = true;
@@ -1878,6 +1887,7 @@ export function createGatewayHub({
     activateAuthority,
     suspendAuthority() {
       authorityReady = false;
+      brokerRecoveryReady = false;
       activeWriteBroker?.abortInFlightExecutions?.('Gateway writer ownership lost');
     },
     reconcileLivePresence,

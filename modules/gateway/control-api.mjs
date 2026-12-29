@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { generateApertureCodename, isApertureCodename } from './codenames.mjs';
+import { normalizeResourceKey } from './resource-fence.mjs';
 import { openPipeStream } from './ssh-bridge.mjs';
 import { assertValidVenuePrefix } from './state-ahp.mjs';
 import { isAdminActor } from './state-service.mjs';
@@ -553,19 +554,35 @@ export const CONTROL_OPERATIONS = Object.freeze([
     },
   },
   {
+    op: 'custody.takeover',
+    mcpName: 'aperture_custody_takeover',
+    mutating: true,
+    description: 'Stop the current Venue writer and take operator custody through its allocator (admin only).',
+    inputSchema: {
+      type: 'object',
+      required: ['resourceKey'],
+      properties: {
+        resourceKey: { type: 'string', description: 'Canonical workspace key from fence.status.' },
+        venueId: { type: 'string', description: 'Optional registered Venue used to resolve the allocator.' },
+        ttlMs: { type: 'integer' },
+      },
+    },
+  },
+  {
     op: 'broker.grant',
     mcpName: 'aperture_broker_grant',
     mutating: true,
     description: 'Issue a scoped external/forge write grant under the current Gateway authority incarnation (admin only).',
     inputSchema: {
       type: 'object',
-      required: ['actor', 'repo'],
+      required: ['actor', 'repo', 'idempotencyKey'],
       properties: {
         actor: { type: 'string' },
         provider: { type: 'string' },
         repo: { type: 'string' },
         allowedOperations: { type: 'array', items: { type: 'string' } },
         ttlSec: { type: 'integer' },
+        idempotencyKey: { type: 'string' },
       },
     },
   },
@@ -585,6 +602,13 @@ export const CONTROL_OPERATIONS = Object.freeze([
         payload: { type: 'object' },
       },
     },
+  },
+  {
+    op: 'broker.recover',
+    mcpName: 'aperture_broker_recover',
+    mutating: true,
+    description: 'Mark pending writes from verified stopped executors outcome-unknown without sending them again (admin only).',
+    inputSchema: { type: 'object', properties: {} },
   },
   {
     op: 'broker.reconcile',
@@ -682,6 +706,7 @@ export function createControlPlane({
   hasBrokerExecutor = null,
   executeBrokerWrite = null,
   verifyHostRelease = null,
+  canRecoverWriteBroker = null,
 }) {
   const sseListeners = new Set();
   const inFlightInstantiations = new Map(); // `${principal}\0${idempotencyKey}` -> Promise<result>
@@ -3335,6 +3360,44 @@ export function createControlPlane({
           emitChange('fence.synced', { machineId: mId, authorityIncarnation: result.authorityIncarnation });
           break;
         }
+        case 'custody.takeover': {
+          if (!admin) throw new StateStoreError('forbidden', 'Taking workspace custody requires admin role');
+          if (store.readOnly || store.standby || isAuthorityRestricted?.()) {
+            throw new StateStoreError('standby-writer', 'Gateway authority admissions are closed; refusing custody takeover');
+          }
+          if (typeof params.resourceKey !== 'string' || !params.resourceKey.trim()) {
+            throw new StateStoreError('invalid-input', 'custody.takeover requires a canonical resourceKey');
+          }
+          if (params.ttlMs !== undefined && (!Number.isSafeInteger(params.ttlMs) || params.ttlMs < 1000)) {
+            throw new StateStoreError('invalid-input', 'custody.takeover ttlMs must be an integer of at least 1000');
+          }
+          const custody = getResourceFence?.()?.getCustody(params.resourceKey);
+          if (!custody || custody.state === 'released') throw new StateStoreError('not-found', 'No held custody for the requested resource');
+          assertMachineAuthorized(custody.machineId, actor, admin);
+          const venue = store.getVenue?.(params.venueId || custody.ownerId);
+          const venueMatches = venue?.workspace && normalizeResourceKey({
+            kind: 'worktree', machineId: venue.machineId, resolvedPath: venue.workspace,
+          }) === custody.resourceKey;
+          if (params.venueId && !venueMatches) throw new StateStoreError('conflict', 'Venue does not own the requested workspace');
+          const source = venueMatches && venue.sourceId ? store.getVenueSource(venue.sourceId) : null;
+          const sourceMatches = source?.machineId?.trim().toLowerCase() === custody.machineId;
+          const service = (sourceMatches && source.metadata?.allocatorService) || 'venue-allocator';
+          const role = (sourceMatches && source.metadata?.allocatorRole) || 'provider';
+          const liveAllocator = listLiveProviders({ service, role }).find(p => p.machineId?.trim().toLowerCase() === custody.machineId);
+          if (!liveAllocator) throw new StateStoreError('allocator-unreachable', `No live allocator on machine "${custody.machineId}"`);
+          const reply = await requestProviderJsonRpc({
+            service, role, machineId: liveAllocator.machineId, actor, timeoutMs: 15_000,
+            request: {
+              op: 'custody.takeover', resource: custody.resourceKey, operatorId: actor.principal,
+              expectedContainmentToken: custody.containmentToken,
+              ...(params.ttlMs === undefined ? {} : { ttlMs: params.ttlMs }),
+            },
+          });
+          if (reply?.ok !== true) throw new StateStoreError(reply?.code || 'takeover-failed', reply?.message || 'Allocator could not take custody');
+          result = reply;
+          if (!reply.deduplicated) emitChange('custody.taken-over', { resourceKey: custody.resourceKey, operatorId: actor.principal });
+          break;
+        }
         case 'broker.grant': {
           const broker = typeof getWriteBroker === 'function' ? getWriteBroker() : null;
           if (!broker) throw new StateStoreError('not-found', 'Gateway write broker is not configured on this Hub');
@@ -3342,14 +3405,29 @@ export function createControlPlane({
             throw new StateStoreError('standby-writer', 'Gateway Hub authority admissions are closed; refusing broker grant');
           }
           if (!admin) throw new StateStoreError('forbidden', 'Issuing external write broker grants requires admin role');
+          if (typeof params.idempotencyKey !== 'string' || !params.idempotencyKey.trim()) {
+            throw new StateStoreError('invalid-input', 'broker.grant requires idempotencyKey');
+          }
           result = broker.issueGrant({
             actor: params.actor,
             provider: params.provider || 'github',
             repo: params.repo,
             allowedOperations: params.allowedOperations,
             ttlSec: params.ttlSec,
+            idempotencyKey: params.idempotencyKey,
+            issuer: actor.principal,
           });
-          emitChange('broker.grant.issued', { grantId: result.grantId, actor: result.actor, repo: result.repo });
+          if (!result.deduplicated) emitChange('broker.grant.issued', { grantId: result.grantId, actor: result.actor, repo: result.repo });
+          break;
+        }
+        case 'broker.recover': {
+          if (!admin) throw new StateStoreError('forbidden', 'Recovering pending broker intents requires admin role');
+          if (store.readOnly || store.standby || canRecoverWriteBroker?.() === false) {
+            throw new StateStoreError('standby-writer', 'Gateway does not own the writer lease for broker recovery');
+          }
+          const broker = getWriteBroker?.();
+          if (!broker) throw new StateStoreError('not-found', 'Gateway write broker is not configured on this Hub');
+          result = broker.recoverStoppedExecutors();
           break;
         }
         case 'broker.write': {
