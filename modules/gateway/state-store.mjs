@@ -598,7 +598,7 @@ export function createGatewayStateStore({
   function installSnapshot(next) {
     doc = next;
     protectedRecords = [];
-    for (const collection of [...COLLECTIONS, 'claims', 'routines']) {
+    for (const collection of [...COLLECTIONS, 'claims', 'routines', 'commissioningOps']) {
       for (const [id, record] of Object.entries(doc[collection] || {})) {
         if (record?.schemaVersion === undefined) continue;
         const version = Number(record.schemaVersion);

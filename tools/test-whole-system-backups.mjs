@@ -1474,6 +1474,7 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
         machines: { 'worker-a': { machineId: 'worker-a', schemaVersion: 2, future: 'preserved' } },
         assets: { 'asset-a': { assetId: 'asset-a', schemaVersion: 2, lease: { leaseId: 'old' } } },
         tasks: { 'task-a': { taskId: 'task-a', schemaVersion: 2, claim: { leaseId: 'old' } } },
+        commissioningOps: { 'commission-a': { operationId: 'commission-a', schemaVersion: 2, status: 'pending' } },
       } },
     });
     const restoreIndependent = name => restoreWholeSystemBackup({
@@ -1492,6 +1493,10 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
       assert.throws(() => live.upsertMachine({ machineId: 'worker-a', status: 'offline' }), /write-blocked/iu);
       assert.throws(() => live.renewTaskLease('task-a', { leaseId: 'old' }), /write-blocked/iu);
       assert.throws(() => live.renewAssetLease('asset-a', { leaseId: 'old' }), /write-blocked/iu);
+      const operation = live.getCommissioningOp('commission-a');
+      assert.throws(() => live.upsertCommissioningOp({ operationId: 'commission-a', status: 'ready' }), /write-blocked/iu);
+      assert.throws(() => live.deleteCommissioningOp('commission-a'), /write-blocked/iu);
+      assert.deepEqual(live.getCommissioningOp('commission-a'), operation);
       assert.equal(live.getMachine('worker-a').future, 'preserved');
       const ask = live.createTask({ taskId: 'ask-a', title: 'Inspect state', kind: 'ask' });
       const { lease } = live.claimTask(ask.taskId, { owner: 'operator', machineId: 'worker-a' });
