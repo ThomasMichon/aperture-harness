@@ -976,10 +976,10 @@ export function createGatewayHub({
         return;
       }
       if (controlPlane && req.method === 'GET' && (reqPath === '/ui' || reqPath === '/ui/')) {
-        if (browserAuthHandler && browserAuthHandler.requireAuthForUi) {
+        if (browserAuthHandler) {
           const authRes = await authenticateHttpActor(req, { requireCsrf: false, requireSameOrigin: false });
           if (!authRes.ok) {
-            if (browserAuthHandler.hasOidc) {
+            if (authRes.status === 401 && browserAuthHandler.hasOidc) {
               res.writeHead(302, {
                 Location: `/auth/login?next=${encodeURIComponent(reqPath)}`,
                 'Cache-Control': 'no-store',
@@ -988,7 +988,7 @@ export function createGatewayHub({
               return;
             }
             res.writeHead(authRes.status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-            res.end(JSON.stringify({ ok: false, code: 'unauthorized', message: authRes.message }));
+            res.end(JSON.stringify({ ok: false, code: authRes.status === 400 ? 'https-required' : 'unauthorized', message: authRes.message }));
             return;
           }
         }

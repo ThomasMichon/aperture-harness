@@ -807,7 +807,7 @@ export async function main(argv) {
 
       const hub = createGatewayHub({
         verifyAuth: buildVerifierFromConfig(cfg.auth),
-        browserAuth: cfg.browserAuth || null,
+        browserAuth: cfg.browserAuth === undefined ? null : cfg.browserAuth,
         heartbeatTimeoutMs: cfg.heartbeatTimeoutMs ?? 90_000,
         path: cfg.path || '/gw',
         healthzMode,

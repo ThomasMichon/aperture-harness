@@ -1030,7 +1030,9 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
     const { createHash } = await import('node:crypto');
     const verify = createStaticTokenVerifier({ 'api-tok': { principal: 'cli@example.org', roles: ['user', 'admin'] } });
 
-    // Fail closed when neither allowedPrincipals nor requiredGroup is provided.
+    // Fail closed when browserAuth is invalid/falsy (non-null) or lacks allowedPrincipals/requiredGroup.
+    assert.throws(() => createGatewayHub({ verifyAuth: verify, browserAuth: '' }), /browserAuth config must be an object/u);
+    assert.throws(() => createGatewayHub({ verifyAuth: verify, browserAuth: 0 }), /browserAuth config must be an object/u);
     assert.throws(
       () => createGatewayHub({
         verifyAuth: verify,
@@ -1044,13 +1046,16 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
     let expectedChallenge = null;
     let issuedNonce = null;
     let forceBadNonce = false;
+    let forceBadDiscoveryIssuer = false;
+    let forceExtraUntrustedAud = false;
+    let lastTokenAuthHeader = null;
     let oidcIssuer = '';
     const oidcIdp = createHttpServer((req, res) => {
       const url = new URL(req.url, oidcIssuer);
       if (url.pathname === '/.well-known/openid-configuration') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({
-          issuer: oidcIssuer,
+          issuer: forceBadDiscoveryIssuer ? 'https://rogue.example.org' : oidcIssuer,
           authorization_endpoint: `${oidcIssuer}/authorize`,
           token_endpoint: `${oidcIssuer}/token`,
           jwks_uri: `${oidcIssuer}/jwks.json`,
@@ -1063,6 +1068,7 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
         return;
       }
       if (url.pathname === '/token' && req.method === 'POST') {
+        lastTokenAuthHeader = req.headers.authorization || null;
         const chunks = [];
         req.on('data', c => chunks.push(c));
         req.on('end', () => {
@@ -1078,7 +1084,7 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
           const hdr = Buffer.from(JSON.stringify({ alg: 'EdDSA', typ: 'JWT', kid: 'idp-k1' })).toString('base64url');
           const pay = Buffer.from(JSON.stringify({
             iss: oidcIssuer,
-            aud: 'gw-ui-client',
+            aud: forceExtraUntrustedAud ? ['gw:client+1', 'untrusted-aud'] : 'gw:client+1',
             sub: 'alice',
             preferred_username: 'alice',
             groups: ['admins'],
@@ -1133,12 +1139,41 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
       };
       const goodEdgeJwt = mkEdgeJwt('Operator@Example.org');
       const otherEdgeJwt = mkEdgeJwt('intruder@example.org');
+      // JWT missing configured `email` claim (only `sub`) MUST be rejected rather than falling back to `sub`.
+      const subOnlyEdgeJwt = (() => {
+        const h = Buffer.from(JSON.stringify({ alg: 'EdDSA', typ: 'JWT', kid: 'idp-k1' })).toString('base64url');
+        const p = Buffer.from(JSON.stringify({ iss: oidcIssuer, aud: 'edge-aud', sub: 'operator@example.org', iat: nowSec - 5, exp: nowSec + 300 })).toString('base64url');
+        const s = cryptoSign(null, Buffer.from(`${h}.${p}`, 'utf8'), idpKeys.privateKey).toString('base64url');
+        return `${h}.${p}.${s}`;
+      })();
 
       assert.equal((await fetch(`${edgeBase}/ui/`, { headers: { 'Cf-Access-Jwt-Assertion': otherEdgeJwt } })).status, 401);
+      assert.equal((await fetch(`${edgeBase}/ui/`, { headers: { 'Cf-Access-Jwt-Assertion': subOnlyEdgeJwt } })).status, 401);
       const okUi = await fetch(`${edgeBase}/ui/`, { headers: { 'Cf-Access-Jwt-Assertion': goodEdgeJwt } });
       assert.equal(okUi.status, 200);
       const html = await okUi.text();
       assert.ok(html.includes('const uiAuthMode = "sso";'));
+
+      // Plain HTTP without allowInsecureHttp rejects browser auth with 400 (never issues/accepts insecure cookies).
+      const httpsOnlyHub = createGatewayHub({
+        verifyAuth: verify,
+        statePath: join(tmpState, 'https-only-state.json'),
+        browserAuth: {
+          edgeJwt: {
+            issuer: 'https://edge.example.org',
+            audience: 'edge-aud',
+            publicKeyPem: idpKeys.publicKey.export({ type: 'spki', format: 'pem' }).toString(),
+            subjectClaim: 'email',
+            allowedPrincipals: ['operator@example.org'],
+          },
+        },
+      });
+      const httpsOnlyAddr = await httpsOnlyHub.listen(0, '127.0.0.1');
+      try {
+        assert.equal((await fetch(`http://127.0.0.1:${httpsOnlyAddr.port}/ui/`)).status, 400);
+      } finally {
+        await httpsOnlyHub.close();
+      }
 
       // CSRF & Origin guards enforced on POST /api/v1/rpc for browser credentials.
       const noCsrf = await fetch(`${edgeBase}/api/v1/rpc`, {
@@ -1165,7 +1200,7 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
       const bearerObs = await fetch(`${edgeBase}/api/v1/observatory`, { headers: { Authorization: 'Bearer api-tok' } });
       assert.equal(bearerObs.status, 200);
 
-      // 2. OIDC Auth Code + PKCE S256 mode.
+      // 2. OIDC Auth Code + PKCE S256 mode (with special chars in client creds for RFC 6749 form-encoding).
       oidcHub = createGatewayHub({
         verifyAuth: verify,
         statePath: join(tmpState, 'oidc-state.json'),
@@ -1173,7 +1208,9 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
           allowInsecureHttp: true,
           oidc: {
             issuer: oidcIssuer,
-            clientId: 'gw-ui-client',
+            clientId: 'gw:client+1',
+            clientSecret: 'sec:ret+val',
+            sessionSecret: 'fixed-test-session-secret',
             redirectUri: 'http://127.0.0.1/auth/callback',
             requiredGroup: 'admins',
             allowInsecureHttp: true,
@@ -1182,6 +1219,11 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
       });
       const oidcAddr = await oidcHub.listen(0, '127.0.0.1');
       const oidcBase = `http://127.0.0.1:${oidcAddr.port}`;
+
+      // Mismatched discovery issuer fails closed before redirecting.
+      forceBadDiscoveryIssuer = true;
+      assert.equal((await fetch(`${oidcBase}/auth/login?next=%2Fui%2F`, { redirect: 'manual' })).status, 500);
+      forceBadDiscoveryIssuer = false;
 
       const uiRedir = await fetch(`${oidcBase}/ui/`, { redirect: 'manual' });
       assert.equal(uiRedir.status, 302);
@@ -1192,6 +1234,7 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
       const txCookie = (loginRes.headers.getSetCookie?.() || [loginRes.headers.get('set-cookie')])[0].split(';')[0];
       const authLoc = new URL(loginRes.headers.get('location'));
       assert.equal(authLoc.searchParams.get('code_challenge_method'), 'S256');
+      assert.equal(authLoc.searchParams.get('scope'), 'openid profile email');
       expectedChallenge = authLoc.searchParams.get('code_challenge');
       issuedNonce = authLoc.searchParams.get('nonce');
       const stateVal = authLoc.searchParams.get('state');
@@ -1212,13 +1255,26 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
       assert.equal(badNonceRes.status, 401);
       forceBadNonce = false;
 
-      // Valid callback issues session cookie and redirects to /ui/.
+      // Untrusted extra audience in ID token rejected.
+      forceExtraUntrustedAud = true;
+      const badAudRes = await fetch(`${oidcBase}/auth/callback?code=c1&state=${encodeURIComponent(stateVal)}`, {
+        headers: { Cookie: txCookie },
+        redirect: 'manual',
+      });
+      assert.equal(badAudRes.status, 401);
+      forceExtraUntrustedAud = false;
+
+      // Valid callback issues policy-bound session cookie, form-encodes Basic auth, and redirects to /ui/.
       const cbRes = await fetch(`${oidcBase}/auth/callback?code=c1&state=${encodeURIComponent(stateVal)}`, {
         headers: { Cookie: txCookie },
         redirect: 'manual',
       });
       assert.equal(cbRes.status, 302);
       assert.equal(cbRes.headers.get('location'), '/ui/');
+      assert.equal(
+        lastTokenAuthHeader,
+        `Basic ${Buffer.from('gw%3Aclient%2B1:sec%3Aret%2Bval', 'utf8').toString('base64')}`,
+      );
       const setCookies = cbRes.headers.getSetCookie?.() || [];
       const sessionCookie = setCookies.find(c => c.startsWith('aperture_ui_session='))?.split(';')[0];
       assert.ok(sessionCookie);
@@ -1232,6 +1288,33 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
       });
       assert.equal(authedRpc.status, 200);
       assert.equal((await authedRpc.json()).ok, true);
+
+      // Policy change (tightened requiredGroup) invalidates previously signed session cookies even with same sessionSecret.
+      const tightenedHub = createGatewayHub({
+        verifyAuth: verify,
+        statePath: join(tmpState, 'oidc-tightened-state.json'),
+        browserAuth: {
+          allowInsecureHttp: true,
+          oidc: {
+            issuer: oidcIssuer,
+            clientId: 'gw:client+1',
+            sessionSecret: 'fixed-test-session-secret',
+            redirectUri: 'http://127.0.0.1/auth/callback',
+            requiredGroup: 'super-admins',
+            allowInsecureHttp: true,
+          },
+        },
+      });
+      const tightenedAddr = await tightenedHub.listen(0, '127.0.0.1');
+      try {
+        const staleCookieRes = await fetch(`http://127.0.0.1:${tightenedAddr.port}/ui/`, {
+          headers: { Cookie: sessionCookie },
+          redirect: 'manual',
+        });
+        assert.equal(staleCookieRes.status, 302);
+      } finally {
+        await tightenedHub.close();
+      }
 
       // Logout clears session cookie.
       const logoutRes = await fetch(`${oidcBase}/auth/logout`, {

@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 import { createAutheliaVerifier } from './auth.mjs';
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
+const LOOPBACK_REMOTE_ADDRS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
 const MAX_OIDC_HTTP_BYTES = 256 * 1024;
 const DEFAULT_SESSION_TTL_SEC = 8 * 3600;
 const TX_TTL_SEC = 300;
@@ -14,12 +15,13 @@ function assertHttpsUrl(rawUrl, label, { allowInsecureHttp = false } = {}) {
   if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
     throw new Error(`${label} requires a valid https:// URL`);
   }
+  const trimmed = rawUrl.trim();
   let parsed;
-  try { parsed = new URL(rawUrl.trim()); }
+  try { parsed = new URL(trimmed); }
   catch { throw new Error(`${label} is not a valid URL`); }
-  if (parsed.protocol === 'https:') return parsed.href;
+  if (parsed.protocol === 'https:') return trimmed;
   if (parsed.protocol === 'http:' && allowInsecureHttp && LOOPBACK_HOSTS.has(parsed.hostname)) {
-    return parsed.href;
+    return trimmed;
   }
   throw new Error(`${label} must use https://`);
 }
@@ -30,6 +32,23 @@ function safeEqualText(a, b) {
   const bb = Buffer.from(b, 'utf8');
   if (ba.length === 0 || ba.length !== bb.length) return false;
   return timingSafeEqual(ba, bb);
+}
+
+function encodeFormBasicPart(value) {
+  return encodeURIComponent(String(value))
+    .replaceAll(/%20/gu, '+')
+    .replaceAll(/[!'()*]/gu, ch => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`);
+}
+
+function decodeJwtClaims(token) {
+  try {
+    const parts = String(token || '').split('.');
+    if (parts.length !== 3) return null;
+    const claims = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+    return claims && typeof claims === 'object' && !Array.isArray(claims) ? claims : null;
+  } catch {
+    return null;
+  }
 }
 
 export function parseCookies(headerValue) {
@@ -47,8 +66,20 @@ export function parseCookies(headerValue) {
   return out;
 }
 
-function isRequestHttps(req, publicOriginUrl = null, trustProxy = false) {
-  if (publicOriginUrl?.protocol === 'https:') return true;
+function isLoopbackRequest(req) {
+  const remoteAddr = String(req?.socket?.remoteAddress || '');
+  if (!LOOPBACK_REMOTE_ADDRS.has(remoteAddr)) return false;
+  const host = String(req?.headers?.host || '').trim();
+  if (!host) return false;
+  try {
+    const parsed = new URL(`http://${host}`);
+    return LOOPBACK_HOSTS.has(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
+function isRequestHttps(req, trustProxy = false) {
   if (req?.socket?.encrypted) return true;
   if (!trustProxy) return false;
   const xfProto = String(req?.headers?.['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
@@ -59,7 +90,7 @@ function expectedOriginForRequest(req, publicOriginUrl = null, trustProxy = fals
   if (publicOriginUrl) return publicOriginUrl.origin;
   const host = String(req?.headers?.host || '').trim();
   if (!host) return null;
-  const proto = isRequestHttps(req, null, trustProxy) ? 'https' : 'http';
+  const proto = isRequestHttps(req, trustProxy) ? 'https' : 'http';
   try { return new URL(`${proto}://${host}`).origin; }
   catch { return null; }
 }
@@ -127,6 +158,7 @@ function normalizeAllowedPrincipals(list, { caseInsensitive = false } = {}) {
   if (cleaned.length === 0) return null;
   return {
     caseInsensitive,
+    sorted: [...new Set(caseInsensitive ? cleaned.map(v => v.toLowerCase()) : cleaned)].sort(),
     set: new Set(caseInsensitive ? cleaned.map(v => v.toLowerCase()) : cleaned),
   };
 }
@@ -179,28 +211,32 @@ async function readBoundedResponseText(res, maxBytes = MAX_OIDC_HTTP_BYTES) {
 /**
  * Creates a zero-dependency browser SSO handler for Aperture Gateway `/ui` and `/api/v1/*`.
  * Supports:
- * - `edgeJwt`: Cryptographically verifies edge-injected identity JWTs (e.g., Cloudflare Access
- *   `Cf-Access-Jwt-Assertion` header or `CF_Authorization` cookie) via HTTPS JWKS + `aud` + allowlist.
- * - `oidc`: Standard OIDC Authorization Code + PKCE (S256) flow (e.g., Authelia OIDC, Entra ID,
- *   Keycloak) with JWKS ID-token verification, nonce binding, and HMAC-signed HttpOnly session cookies.
+ * - `edgeJwt`: Cryptographically verifies edge-injected identity JWTs (e.g., Zero Trust Access
+ *   assertion headers or cookies) via HTTPS JWKS + `aud` + explicit `subjectClaim` allowlist.
+ * - `oidc`: Standard OIDC Authorization Code + PKCE (S256) flow with exact discovery `issuer`
+ *   validation, strict ID-token claim checks (`sub`, `iat`, `aud`, `azp`, `nonce`), policy-bound
+ *   HMAC-signed HttpOnly session cookies (`__Host-` on HTTPS), and HTTPS enforcement (with an
+ *   explicit loopback-only `allowInsecureHttp` option for local tests).
  *
- * Enforces `Origin` and `X-Aperture-CSRF: 1` guards on state-changing requests and WebSocket upgrades
- * whenever a request authenticates via ambient browser credentials (cookie or edge JWT).
+ * Per-route browser request policy when authenticating via ambient browser credentials:
+ * - `GET /ui`, `GET /ui/`: always gated before serving the SPA shell (302 to `/auth/login` for OIDC, 401 otherwise).
+ * - `POST /api/v1/rpc`, `POST /auth/logout`: enforce both same-origin `Origin` and `X-Aperture-CSRF: 1`.
+ * - WebSocket `/api/v1/hosts/:hostId/ahp`: enforces same-origin `Origin` (blocks cross-site WebSocket hijacking).
+ * - Read-only `GET /api/v1/observatory`, `GET /api/v1/events`: authenticate via verified session cookie or edge JWT.
  */
 export function createBrowserAuthHandler(config = null) {
-  if (!config) return null;
+  if (config === null || config === undefined) return null;
   if (typeof config !== 'object' || Array.isArray(config)) {
     throw new Error('browserAuth config must be an object');
   }
-  const requireAuthForUi = config.requireAuthForUi !== false;
   const allowInsecureHttp = Boolean(config.allowInsecureHttp);
   const trustProxy = Boolean(config.trustProxy);
   const publicOriginUrl = typeof config.publicOrigin === 'string' && config.publicOrigin.trim()
     ? new URL(assertHttpsUrl(config.publicOrigin, 'browserAuth.publicOrigin', { allowInsecureHttp }))
     : null;
 
-  const hasEdgeJwt = Boolean(config.edgeJwt);
-  const hasOidc = Boolean(config.oidc);
+  const hasEdgeJwt = config.edgeJwt !== undefined && config.edgeJwt !== null;
+  const hasOidc = config.oidc !== undefined && config.oidc !== null;
   if (!hasEdgeJwt && !hasOidc) {
     throw new Error('browserAuth requires at least one of "edgeJwt" or "oidc"');
   }
@@ -212,6 +248,7 @@ export function createBrowserAuthHandler(config = null) {
     if (!e || typeof e !== 'object' || Array.isArray(e)) {
       throw new Error('browserAuth.edgeJwt must be an object');
     }
+    const edgeAllowInsecure = Boolean(e.allowInsecureHttp ?? allowInsecureHttp);
     const subjectClaim = typeof e.subjectClaim === 'string' && e.subjectClaim.trim() ? e.subjectClaim.trim() : 'email';
     const allowRule = normalizeAllowedPrincipals(e.allowedPrincipals, { caseInsensitive: subjectClaim === 'email' });
     const requiredGroup = typeof e.requiredGroup === 'string' && e.requiredGroup.trim() ? e.requiredGroup.trim() : null;
@@ -230,14 +267,14 @@ export function createBrowserAuthHandler(config = null) {
       jwksCacheTtlMs: e.jwksCacheTtlMs ?? 300_000,
       jwksStaleGraceMs: e.jwksStaleGraceMs ?? 86_400_000,
       fetchImpl: e.fetchImpl || null,
-      allowInsecureHttp: Boolean(e.allowInsecureHttp ?? allowInsecureHttp),
+      allowInsecureHttp: edgeAllowInsecure,
     });
     const headerName = String(e.headerName || 'cf-access-jwt-assertion').trim().toLowerCase();
     const cookieName = e.cookieName === null ? null : String(e.cookieName || 'CF_Authorization').trim();
-    const defaultRoles = Array.isArray(e.roles) && e.roles.length > 0
-      ? e.roles.map(r => String(r).trim()).filter(Boolean)
-      : ['user', 'admin'];
-    edgeJwtCfg = { verifier, allowRule, headerName, cookieName, defaultRoles };
+    const assignedRoles = Array.isArray(e.roles) && e.roles.length > 0
+      ? [...new Set(e.roles.map(r => String(r).trim()).filter(Boolean))]
+      : ['user'];
+    edgeJwtCfg = { verifier, subjectClaim, allowRule, headerName, cookieName, assignedRoles };
   }
 
   // --- OIDC Authorization Code + PKCE (e.g. Authelia OIDC) ---
@@ -248,7 +285,8 @@ export function createBrowserAuthHandler(config = null) {
       throw new Error('browserAuth.oidc must be an object');
     }
     const oidcAllowInsecure = Boolean(o.allowInsecureHttp ?? allowInsecureHttp);
-    const issuer = assertHttpsUrl(o.issuer, 'browserAuth.oidc.issuer', { allowInsecureHttp: oidcAllowInsecure }).replace(/\/+$/u, '');
+    const exactIssuer = assertHttpsUrl(o.issuer, 'browserAuth.oidc.issuer', { allowInsecureHttp: oidcAllowInsecure });
+    const discoveryBase = exactIssuer.replace(/\/+$/u, '');
     const clientId = typeof o.clientId === 'string' && o.clientId.trim() ? o.clientId.trim() : '';
     if (!clientId) throw new Error('browserAuth.oidc requires a non-empty clientId');
     const redirectUri = assertHttpsUrl(o.redirectUri, 'browserAuth.oidc.redirectUri', { allowInsecureHttp: oidcAllowInsecure });
@@ -258,6 +296,11 @@ export function createBrowserAuthHandler(config = null) {
     if (!allowRule && !requiredGroup) {
       throw new Error('browserAuth.oidc requires non-empty allowedPrincipals or requiredGroup');
     }
+    const groupsClaim = typeof o.groupsClaim === 'string' && o.groupsClaim.trim() ? o.groupsClaim.trim() : 'groups';
+    const trustedAudiences = new Set([
+      clientId,
+      ...(Array.isArray(o.trustedAudiences) ? o.trustedAudiences.map(a => String(a || '').trim()).filter(Boolean) : []),
+    ]);
     const clientSecret = loadSecretString({
       inlineValue: o.clientSecret,
       filePath: o.clientSecretFile,
@@ -274,77 +317,132 @@ export function createBrowserAuthHandler(config = null) {
     const sessionTtlSec = Number.isSafeInteger(o.sessionTtlSec) && o.sessionTtlSec >= 60 && o.sessionTtlSec <= 7 * 86400
       ? o.sessionTtlSec
       : DEFAULT_SESSION_TTL_SEC;
-    const authorizationEndpoint = o.authorizationEndpoint
+    const explicitAuthEp = o.authorizationEndpoint
       ? assertHttpsUrl(o.authorizationEndpoint, 'browserAuth.oidc.authorizationEndpoint', { allowInsecureHttp: oidcAllowInsecure })
       : null;
-    const tokenEndpoint = o.tokenEndpoint
+    const explicitTokEp = o.tokenEndpoint
       ? assertHttpsUrl(o.tokenEndpoint, 'browserAuth.oidc.tokenEndpoint', { allowInsecureHttp: oidcAllowInsecure })
       : null;
-    const jwksUri = o.jwksUri
+    const explicitJwksUri = o.jwksUri
       ? assertHttpsUrl(o.jwksUri, 'browserAuth.oidc.jwksUri', { allowInsecureHttp: oidcAllowInsecure })
       : null;
     const doFetch = o.fetchImpl || globalThis.fetch;
     if (typeof doFetch !== 'function') {
       throw new Error('browserAuth.oidc requires Node 22+ fetch or a custom fetchImpl');
     }
-    const idTokenVerifier = createAutheliaVerifier({
-      issuer,
-      audience: clientId,
-      jwksUri,
-      publicKeyPem: o.publicKeyPem || null,
+    const assignedRoles = Array.isArray(o.roles) && o.roles.length > 0
+      ? [...new Set(o.roles.map(r => String(r).trim()).filter(Boolean))]
+      : ['user'];
+    const policyHash = createHash('sha256').update(JSON.stringify({
+      issuer: exactIssuer,
+      clientId,
       requiredGroup,
-      groupsClaim: o.groupsClaim || 'groups',
+      groupsClaim,
       subjectClaim,
-      clockSkewSec: o.clockSkewSec ?? 30,
-      jwksCacheTtlMs: o.jwksCacheTtlMs ?? 300_000,
-      jwksStaleGraceMs: o.jwksStaleGraceMs ?? 86_400_000,
-      fetchImpl: doFetch,
-      allowInsecureHttp: oidcAllowInsecure,
-    });
-    const defaultRoles = Array.isArray(o.roles) && o.roles.length > 0
-      ? o.roles.map(r => String(r).trim()).filter(Boolean)
-      : ['user', 'admin'];
+      allowedPrincipals: allowRule?.sorted || null,
+      assignedRoles: [...assignedRoles].sort(),
+    })).digest('hex').slice(0, 32);
+
     let discoveredMeta = null;
     let discoveredAt = 0;
+    let cachedVerifierJwksUri = explicitJwksUri;
+    let idTokenVerifier = (explicitJwksUri || o.publicKeyPem)
+      ? createAutheliaVerifier({
+          issuer: exactIssuer,
+          audience: clientId,
+          jwksUri: explicitJwksUri,
+          publicKeyPem: o.publicKeyPem || null,
+          requiredGroup,
+          groupsClaim,
+          subjectClaim,
+          clockSkewSec: o.clockSkewSec ?? 30,
+          jwksCacheTtlMs: o.jwksCacheTtlMs ?? 300_000,
+          jwksStaleGraceMs: o.jwksStaleGraceMs ?? 86_400_000,
+          fetchImpl: doFetch,
+          allowInsecureHttp: oidcAllowInsecure,
+        })
+      : null;
 
-    async function getEndpoints() {
-      if (authorizationEndpoint && tokenEndpoint) {
-        return { authorizationEndpoint, tokenEndpoint };
+    async function getValidatedDiscovery() {
+      if (explicitAuthEp && explicitTokEp && (explicitJwksUri || o.publicKeyPem)) {
+        return { authorizationEndpoint: explicitAuthEp, tokenEndpoint: explicitTokEp, jwksUri: explicitJwksUri };
       }
       if (discoveredMeta && Date.now() - discoveredAt < 300_000) {
         return discoveredMeta;
       }
-      const res = await doFetch(`${issuer}/.well-known/openid-configuration`, {
+      const res = await doFetch(`${discoveryBase}/.well-known/openid-configuration`, {
         method: 'GET',
         headers: { accept: 'application/json' },
         redirect: 'error',
         signal: AbortSignal.timeout(10_000),
       });
       if (!res || !res.ok) {
+        try { await res?.body?.cancel?.(); } catch {}
         throw new Error(`OIDC discovery failed (HTTP ${res?.status ?? 'unknown'})`);
       }
-      const meta = JSON.parse(await readBoundedResponseText(res));
-      const authEp = authorizationEndpoint || assertHttpsUrl(meta.authorization_endpoint, 'OIDC authorization_endpoint', { allowInsecureHttp: oidcAllowInsecure });
-      const tokEp = tokenEndpoint || assertHttpsUrl(meta.token_endpoint, 'OIDC token_endpoint', { allowInsecureHttp: oidcAllowInsecure });
-      discoveredMeta = { authorizationEndpoint: authEp, tokenEndpoint: tokEp };
+      let meta;
+      try {
+        meta = JSON.parse(await readBoundedResponseText(res));
+      } catch {
+        throw new Error('OIDC discovery returned invalid JSON');
+      }
+      if (!meta || typeof meta !== 'object' || meta.issuer !== exactIssuer) {
+        throw new Error('OIDC discovery issuer does not match configured issuer');
+      }
+      const authEp = explicitAuthEp || assertHttpsUrl(meta.authorization_endpoint, 'OIDC authorization_endpoint', { allowInsecureHttp: oidcAllowInsecure });
+      const tokEp = explicitTokEp || assertHttpsUrl(meta.token_endpoint, 'OIDC token_endpoint', { allowInsecureHttp: oidcAllowInsecure });
+      const jwksEp = explicitJwksUri || (o.publicKeyPem ? null : assertHttpsUrl(meta.jwks_uri, 'OIDC jwks_uri', { allowInsecureHttp: oidcAllowInsecure }));
+      discoveredMeta = { authorizationEndpoint: authEp, tokenEndpoint: tokEp, jwksUri: jwksEp };
       discoveredAt = Date.now();
       return discoveredMeta;
     }
 
+    async function getIdTokenVerifier(jwksUriFromDiscovery) {
+      const targetJwks = explicitJwksUri || jwksUriFromDiscovery || null;
+      if (!idTokenVerifier || (!o.publicKeyPem && targetJwks && targetJwks !== cachedVerifierJwksUri)) {
+        cachedVerifierJwksUri = targetJwks;
+        idTokenVerifier = createAutheliaVerifier({
+          issuer: exactIssuer,
+          audience: clientId,
+          jwksUri: targetJwks,
+          publicKeyPem: o.publicKeyPem || null,
+          requiredGroup,
+          groupsClaim,
+          subjectClaim,
+          clockSkewSec: o.clockSkewSec ?? 30,
+          jwksCacheTtlMs: o.jwksCacheTtlMs ?? 300_000,
+          jwksStaleGraceMs: o.jwksStaleGraceMs ?? 86_400_000,
+          fetchImpl: doFetch,
+          allowInsecureHttp: oidcAllowInsecure,
+        });
+      }
+      return idTokenVerifier;
+    }
+
     oidcCfg = {
-      issuer,
+      issuer: exactIssuer,
       clientId,
       clientSecret,
       redirectUri,
-      scopes: typeof o.scopes === 'string' && o.scopes.trim() ? o.scopes.trim() : 'openid profile email groups',
+      scopes: typeof o.scopes === 'string' && o.scopes.trim() ? o.scopes.trim() : 'openid profile email',
+      subjectClaim,
       allowRule,
+      trustedAudiences,
       sessionSecret,
       sessionTtlSec,
       doFetch,
-      idTokenVerifier,
-      defaultRoles,
-      getEndpoints,
+      assignedRoles,
+      policyHash,
+      getValidatedDiscovery,
+      getIdTokenVerifier,
     };
+  }
+
+  function resolveTransportSecurity(req) {
+    const https = isRequestHttps(req, trustProxy);
+    if (https) return { ok: true, secure: true };
+    if (allowInsecureHttp && isLoopbackRequest(req)) return { ok: true, secure: false };
+    return { ok: false, secure: false };
   }
 
   function sessionCookieName(secure) {
@@ -356,20 +454,30 @@ export function createBrowserAuthHandler(config = null) {
   }
 
   async function authenticateRequest(req, { requireCsrf = false, requireSameOrigin = false } = {}) {
+    const transport = resolveTransportSecurity(req);
+    if (!transport.ok) {
+      return { ok: false, status: 400, message: 'HTTPS is required for browser authentication' };
+    }
     const cookies = parseCookies(req?.headers?.cookie || '');
-    const secure = isRequestHttps(req, publicOriginUrl, trustProxy);
+    const secure = transport.secure;
     let actor = null;
     let method = null;
 
-    // 1. Check OIDC session cookie first (fast local HMAC verification, zero network round-trip).
-    // On HTTPS, strictly accept the __Host- cookie only (prevents sibling-subdomain cookie tossing).
+    // 1. Check OIDC session cookie first (fast local HMAC verification, bound to active policy hash).
     if (oidcCfg) {
       const rawSession = cookies[sessionCookieName(secure)];
       const session = verifyCookiePayload(rawSession, oidcCfg.sessionSecret);
-      if (session && typeof session.principal === 'string' && session.principal && isPrincipalAllowed(session.principal, oidcCfg.allowRule)) {
+      if (
+        session
+        && typeof session.principal === 'string'
+        && session.principal
+        && typeof session.pol === 'string'
+        && safeEqualText(session.pol, oidcCfg.policyHash)
+        && isPrincipalAllowed(session.principal, oidcCfg.allowRule)
+      ) {
         actor = {
           principal: session.principal,
-          roles: Array.isArray(session.roles) ? session.roles : oidcCfg.defaultRoles,
+          roles: [...oidcCfg.assignedRoles],
           allowedMachines: null,
           machineId: null,
         };
@@ -377,7 +485,7 @@ export function createBrowserAuthHandler(config = null) {
       }
     }
 
-    // 2. Check cryptographically verified edge identity JWT (e.g. Cloudflare Access Cf-Access-Jwt-Assertion).
+    // 2. Check cryptographically verified edge identity JWT (e.g. Zero Trust Access assertion).
     if (!actor && edgeJwtCfg) {
       const headerTok = typeof req?.headers?.[edgeJwtCfg.headerName] === 'string'
         ? req.headers[edgeJwtCfg.headerName].trim()
@@ -392,13 +500,14 @@ export function createBrowserAuthHandler(config = null) {
           machineId: 'browser-sso',
           instanceId: 'edge-jwt',
         });
-        if (verdict?.ok && isPrincipalAllowed(verdict.principal, edgeJwtCfg.allowRule)) {
-          const roles = Array.isArray(verdict.roles) && verdict.roles.length > 0
-            ? [...new Set([...verdict.roles, ...edgeJwtCfg.defaultRoles])]
-            : [...edgeJwtCfg.defaultRoles];
+        const claims = verdict?.ok ? decodeJwtClaims(jwtTok) : null;
+        const exactPrincipal = claims && typeof claims[edgeJwtCfg.subjectClaim] === 'string'
+          ? claims[edgeJwtCfg.subjectClaim].trim()
+          : '';
+        if (verdict?.ok && exactPrincipal && isPrincipalAllowed(exactPrincipal, edgeJwtCfg.allowRule)) {
           actor = {
-            principal: verdict.principal,
-            roles,
+            principal: exactPrincipal,
+            roles: [...edgeJwtCfg.assignedRoles],
             allowedMachines: null,
             machineId: null,
           };
@@ -427,14 +536,20 @@ export function createBrowserAuthHandler(config = null) {
       res.end(JSON.stringify({ ok: false, code: 'not-found', message: 'OIDC login is not enabled' }));
       return;
     }
+    const transport = resolveTransportSecurity(req);
+    if (!transport.ok) {
+      res.writeHead(400, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify({ ok: false, code: 'https-required', message: 'HTTPS is required for browser authentication' }));
+      return;
+    }
     const reqUrl = new URL(req.url || '/auth/login', 'http://localhost');
     const returnTo = sanitizeReturnTo(reqUrl.searchParams.get('next') || '/ui/');
-    const { authorizationEndpoint } = await oidcCfg.getEndpoints();
+    const { authorizationEndpoint } = await oidcCfg.getValidatedDiscovery();
     const state = randomBytes(32).toString('base64url');
     const nonce = randomBytes(32).toString('base64url');
     const codeVerifier = randomBytes(32).toString('base64url');
     const codeChallenge = createHash('sha256').update(codeVerifier, 'ascii').digest('base64url');
-    const secure = isRequestHttps(req, publicOriginUrl, trustProxy);
+    const secure = transport.secure;
     const txToken = signCookiePayload(
       { state, nonce, codeVerifier, returnTo, exp: Math.floor(Date.now() / 1000) + TX_TTL_SEC },
       oidcCfg.sessionSecret,
@@ -462,7 +577,13 @@ export function createBrowserAuthHandler(config = null) {
       res.end(JSON.stringify({ ok: false, code: 'not-found', message: 'OIDC login is not enabled' }));
       return;
     }
-    const secure = isRequestHttps(req, publicOriginUrl, trustProxy);
+    const transport = resolveTransportSecurity(req);
+    if (!transport.ok) {
+      res.writeHead(400, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify({ ok: false, code: 'https-required', message: 'HTTPS is required for browser authentication' }));
+      return;
+    }
+    const secure = transport.secure;
     const clearTx = formatSetCookie(txCookieName(secure), '', { maxAge: 0, secure, sameSite: 'Lax' });
     const reqUrl = new URL(req.url || '/auth/callback', 'http://localhost');
     const oauthErr = reqUrl.searchParams.get('error');
@@ -483,7 +604,7 @@ export function createBrowserAuthHandler(config = null) {
       return;
     }
 
-    const { tokenEndpoint } = await oidcCfg.getEndpoints();
+    const { tokenEndpoint, jwksUri } = await oidcCfg.getValidatedDiscovery();
     const form = new URLSearchParams({
       grant_type: 'authorization_code',
       code,
@@ -496,7 +617,10 @@ export function createBrowserAuthHandler(config = null) {
       Accept: 'application/json',
     };
     if (oidcCfg.clientSecret) {
-      const basicCreds = Buffer.from(`${oidcCfg.clientId}:${oidcCfg.clientSecret}`, 'utf8').toString('base64');
+      const basicCreds = Buffer.from(
+        `${encodeFormBasicPart(oidcCfg.clientId)}:${encodeFormBasicPart(oidcCfg.clientSecret)}`,
+        'utf8',
+      ).toString('base64');
       tokHeaders.Authorization = ['Basic', basicCreds].join(' ');
     }
     const tokRes = await oidcCfg.doFetch(tokenEndpoint, {
@@ -526,33 +650,52 @@ export function createBrowserAuthHandler(config = null) {
       res.end(JSON.stringify({ ok: false, code: 'oidc-id-token-missing', message: 'OIDC provider did not return an id_token' }));
       return;
     }
-    // Verify cryptographic signature, issuer, audience (clientId), exp, nbf, and requiredGroup via JWKS.
-    const verdict = await oidcCfg.idTokenVerifier({
+    // Verify cryptographic signature, exact issuer, audience (clientId), exp, nbf, and requiredGroup via validated JWKS.
+    const verifier = await oidcCfg.getIdTokenVerifier(jwksUri);
+    const verdict = await verifier({
       auth: { scheme: 'jwt', token: idToken },
       machineId: 'browser-sso',
       instanceId: 'oidc',
     });
-    if (!verdict?.ok || !isPrincipalAllowed(verdict.principal, oidcCfg.allowRule)) {
+    const idClaims = verdict?.ok ? decodeJwtClaims(idToken) : null;
+    if (!verdict?.ok || !idClaims) {
       res.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'Set-Cookie': clearTx });
       res.end(JSON.stringify({ ok: false, code: 'oidc-unauthorized', message: 'Authenticated identity is not authorized for this Gateway' }));
       return;
     }
-    // Bind nonce strictly to the PKCE transaction cookie to defeat ID-token replay/injection.
-    let idClaims = null;
-    try { idClaims = JSON.parse(Buffer.from(idToken.split('.')[1], 'base64url').toString('utf8')); } catch {}
-    if (!idClaims || typeof idClaims.nonce !== 'string' || !safeEqualText(idClaims.nonce, tx.nonce)) {
+    // Enforce OIDC Core required claims (`sub`, `iat`), trusted `aud` list, `azp`, `nonce`, and exact `subjectClaim`.
+    const audList = Array.isArray(idClaims.aud) ? idClaims.aud : (typeof idClaims.aud === 'string' ? [idClaims.aud] : []);
+    const audTrusted = audList.length > 0 && audList.every(a => typeof a === 'string' && oidcCfg.trustedAudiences.has(a));
+    const azpOk = (idClaims.azp === undefined && audList.length === 1)
+      || (typeof idClaims.azp === 'string' && idClaims.azp === oidcCfg.clientId);
+    if (
+      typeof idClaims.sub !== 'string' || !idClaims.sub.trim()
+      || typeof idClaims.iat !== 'number' || !Number.isFinite(idClaims.iat)
+      || !audTrusted
+      || !azpOk
+    ) {
+      res.writeHead(401, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'Set-Cookie': clearTx });
+      res.end(JSON.stringify({ ok: false, code: 'oidc-claims-invalid', message: 'OIDC ID token failed required claim validation' }));
+      return;
+    }
+    if (typeof idClaims.nonce !== 'string' || !safeEqualText(idClaims.nonce, tx.nonce)) {
       res.writeHead(401, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'Set-Cookie': clearTx });
       res.end(JSON.stringify({ ok: false, code: 'oidc-nonce-mismatch', message: 'OIDC ID token nonce mismatch' }));
       return;
     }
+    const exactPrincipal = typeof idClaims[oidcCfg.subjectClaim] === 'string'
+      ? idClaims[oidcCfg.subjectClaim].trim()
+      : '';
+    if (!exactPrincipal || !isPrincipalAllowed(exactPrincipal, oidcCfg.allowRule)) {
+      res.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'Set-Cookie': clearTx });
+      res.end(JSON.stringify({ ok: false, code: 'oidc-unauthorized', message: 'Authenticated identity is not authorized for this Gateway' }));
+      return;
+    }
 
-    const roles = Array.isArray(verdict.roles) && verdict.roles.length > 0
-      ? [...new Set([...verdict.roles, ...oidcCfg.defaultRoles])]
-      : [...oidcCfg.defaultRoles];
     const sessionVal = signCookiePayload(
       {
-        principal: verdict.principal,
-        roles,
+        principal: exactPrincipal,
+        pol: oidcCfg.policyHash,
         exp: Math.floor(Date.now() / 1000) + oidcCfg.sessionTtlSec,
       },
       oidcCfg.sessionSecret,
@@ -571,12 +714,18 @@ export function createBrowserAuthHandler(config = null) {
   }
 
   function handleOidcLogout(req, res) {
+    const transport = resolveTransportSecurity(req);
+    if (!transport.ok) {
+      res.writeHead(400, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify({ ok: false, code: 'https-required', message: 'HTTPS is required for browser authentication' }));
+      return;
+    }
     if (!isSameOriginRequest(req, publicOriginUrl, trustProxy) || req?.headers?.['x-aperture-csrf'] !== '1') {
       res.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
       res.end(JSON.stringify({ ok: false, code: 'forbidden', message: 'Invalid logout CSRF/Origin' }));
       return;
     }
-    const secure = isRequestHttps(req, publicOriginUrl, trustProxy);
+    const secure = transport.secure;
     res.writeHead(200, {
       'Content-Type': 'application/json',
       'Cache-Control': 'no-store',
@@ -591,7 +740,6 @@ export function createBrowserAuthHandler(config = null) {
   return {
     hasEdgeJwt,
     hasOidc,
-    requireAuthForUi,
     authenticateRequest,
     handleOidcLogin,
     handleOidcCallback,
