@@ -36,7 +36,17 @@ function normalizeSqlForDdlValidation(sql) {
       i += 2;
       continue;
     }
-    // PostgreSQL escape string literal: E'...' or e'...' (not preceded by an identifier char)
+    // PostgreSQL Unicode/national/bit/hex/escape prefixed string literals: U&'...', E'...', N'...', B'...', X'...'
+    if ((ch === 'U' || ch === 'u') && next === '&' && sql[i + 2] === "'" && (i === 0 || !/[A-Za-z0-9_$]/u.test(sql[i - 1]))) {
+      i += 3;
+      while (i < sql.length) {
+        if (sql[i] === "'" && sql[i + 1] === "'") { i += 2; continue; }
+        if (sql[i] === "'") { i++; break; }
+        i++;
+      }
+      out += "''";
+      continue;
+    }
     if ((ch === 'E' || ch === 'e') && next === "'" && (i === 0 || !/[A-Za-z0-9_$]/u.test(sql[i - 1]))) {
       i += 2;
       while (i < sql.length) {
