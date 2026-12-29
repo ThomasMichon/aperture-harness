@@ -3,7 +3,7 @@ import { assertValidName } from './protocol.mjs';
 
 export const HOST_STATUSES = new Set(['online', 'starting', 'draining', 'offline']);
 export const HARNESS_MODES = new Set(['ro-slot', 'resident-sidecar', 'checkout-free']);
-export const VENUE_SOURCE_KINDS = new Set(['static-dir', 'singleton-repo', 'worktree-root', 'container-template']);
+export const VENUE_SOURCE_KINDS = new Set(['static-dir', 'singleton-repo', 'worktree-root', 'container-template', 'codespace']);
 export const VENUE_KINDS = new Set(['static', 'dynamic']);
 export const VENUE_STATES = new Set(['available', 'assigned', 'claimed', 'proved-usable', 'draining']);
 export const ATTACHMENT_STATUSES = new Set(['pending', 'attached', 'detached', 'failed']);
@@ -196,6 +196,7 @@ export function createAhpControlOps({
     policy = undefined,
     owner = null,
     metadata = undefined,
+    clearFields = undefined,
     expectedRevision = undefined,
   }) {
     assertWritable();
@@ -213,16 +214,17 @@ export function createAhpControlOps({
       checkExpectedRevision(null, expectedRevision, `venueSources/${sourceId}`);
     }
 
+    const clearSet = new Set(Array.isArray(clearFields) ? clearFields : []);
     const nowIso = currentIso();
     const patch = {
       sourceId,
       machineId,
       kind,
-      ...(path !== null ? { path: String(path) } : {}),
-      ...(repo !== null ? { repo: String(repo) } : {}),
-      ...(template !== null ? { template: String(template) } : {}),
-      ...(defaultPrefix !== null ? { defaultPrefix } : {}),
-      ...(platform !== null ? { platform: String(platform) } : {}),
+      ...(path !== null ? { path: String(path) } : (clearSet.has('path') ? { path: null } : {})),
+      ...(repo !== null ? { repo: String(repo) } : (clearSet.has('repo') ? { repo: null } : {})),
+      ...(template !== null ? { template: String(template) } : (clearSet.has('template') ? { template: null } : {})),
+      ...(defaultPrefix !== null ? { defaultPrefix } : (clearSet.has('defaultPrefix') ? { defaultPrefix: null } : {})),
+      ...(platform !== null ? { platform: String(platform) } : (clearSet.has('platform') ? { platform: null } : {})),
       ...(capabilities !== undefined ? { capabilities: normalizeStringList(capabilities) } : {}),
       ...(policy !== undefined ? { policy: assertBoundedJson(policy, 'policy') } : {}),
       ...(owner !== null ? { owner: String(owner) } : {}),
@@ -1225,6 +1227,74 @@ export function createAhpControlOps({
     };
   }
 
+  const MAX_TERMINAL_COMMISSIONING_OPS = 256;
+
+  function upsertCommissioningOp(record) {
+    assertWritable();
+    if (!record || typeof record !== 'object') throw new StateStoreError('invalid-input', 'Commissioning operation must be an object');
+    const opId = assertValidId(record.operationId, 'operationId');
+    const ops = ensureCollection('commissioningOps');
+    const existing = ops[opId] || null;
+    const nowIso = currentIso();
+    const pruned = [];
+    ops[opId] = deepMergePreservingUnknown(existing || { createdAt: nowIso }, {
+      ...record,
+      operationId: opId,
+      updatedAt: nowIso,
+    });
+    // Enforce bounded retention for completed terminal handles while never evicting active converging ops.
+    const terminalEntries = Object.values(ops)
+      .filter(o => o && o.status === 'ready' && o.operationId !== opId)
+      .sort((a, b) => String(a.completedAt || a.updatedAt || '').localeCompare(String(b.completedAt || b.updatedAt || '')));
+    const totalTerminal = terminalEntries.length + (ops[opId].status === 'ready' ? 1 : 0);
+    if (totalTerminal > MAX_TERMINAL_COMMISSIONING_OPS) {
+      const toEvict = totalTerminal - MAX_TERMINAL_COMMISSIONING_OPS;
+      for (let i = 0; i < toEvict && i < terminalEntries.length; i += 1) {
+        const victim = terminalEntries[i];
+        pruned.push(victim);
+        delete ops[victim.operationId];
+      }
+    }
+    commitMutation(() => {
+      if (existing) ops[opId] = existing;
+      else delete ops[opId];
+      for (const victim of pruned) ops[victim.operationId] = victim;
+    });
+    return structuredClone(ops[opId]);
+  }
+
+  function getCommissioningOp(operationId) {
+    assertOpen();
+    assertValidId(operationId, 'operationId');
+    const ops = ensureCollection('commissioningOps');
+    return ops[operationId] ? structuredClone(ops[operationId]) : null;
+  }
+
+  function listCommissioningOps(filter = {}) {
+    assertOpen();
+    const ops = ensureCollection('commissioningOps');
+    const out = [];
+    for (const op of Object.values(ops)) {
+      if (!op) continue;
+      if (filter.owner && op.owner !== filter.owner) continue;
+      if (filter.idempotencyKey && op.idempotencyKey !== filter.idempotencyKey) continue;
+      if (filter.status && op.status !== filter.status) continue;
+      out.push(structuredClone(op));
+    }
+    return out;
+  }
+
+  function deleteCommissioningOp(operationId) {
+    assertWritable();
+    assertValidId(operationId, 'operationId');
+    const ops = ensureCollection('commissioningOps');
+    const existing = ops[operationId] || null;
+    if (!existing) return false;
+    delete ops[operationId];
+    commitMutation(() => { ops[operationId] = existing; });
+    return true;
+  }
+
   return {
     upsertHost,
     getHost,
@@ -1247,5 +1317,9 @@ export function createAhpControlOps({
     listClaims,
     releaseClaim,
     transferClaim,
+    upsertCommissioningOp,
+    getCommissioningOp,
+    listCommissioningOps,
+    deleteCommissioningOp,
   };
 }

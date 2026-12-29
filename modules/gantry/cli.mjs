@@ -611,12 +611,87 @@ export async function main(argv) {
     throw new Error('Usage: gantry gateway <backup|restore|inspect-backup|reconcile-recovery|resume-recovery> ...');
   }
 
+  if (command === 'blueprint') {
+    const sub = positional[1] || 'help';
+    const {
+      approveScopeExpansion,
+      computeBlueprintDigest,
+      loadKnowledgeBlueprint,
+      normalizeRepoKey,
+    } = await import('../gateway/blueprint.mjs');
+
+    if (sub === 'normalize-repo') {
+      const target = positional[2] || (typeof flags.repo === 'string' ? flags.repo : '');
+      if (!target) throw new Error('Usage: gantry blueprint normalize-repo <repo-url-or-slug> [--forge github|ado|gitea] [--host <host>]');
+      const norm = normalizeRepoKey(target, {
+        defaultForgeKind: typeof flags.forge === 'string' ? flags.forge : 'github',
+        defaultHost: typeof flags.host === 'string' ? flags.host : (flags.forge === 'ado' ? 'dev.azure.com' : 'github.com'),
+      });
+      console.log(JSON.stringify({ ok: true, ...norm }, null, 2));
+      return;
+    }
+
+    if (sub === 'validate') {
+      const bpPath = positional[2] || (typeof flags.file === 'string' ? flags.file : '');
+      if (!bpPath) throw new Error('Usage: gantry blueprint validate <blueprint.json>');
+      const bp = loadKnowledgeBlueprint(bpPath);
+      console.log(JSON.stringify({
+        ok: true,
+        schemaVersion: bp.schemaVersion,
+        blueprintDigest: computeBlueprintDigest(bp),
+        counts: {
+          machines: bp.machines.length,
+          venueSources: bp.venueSources.length,
+          ociTemplates: bp.ociTemplates.length,
+          computeProfiles: bp.computeProfiles.length,
+          charters: bp.charters.length,
+          routines: bp.routines.length,
+        },
+      }, null, 2));
+      return;
+    }
+
+    if (sub === 'expand-scope') {
+      const bpPath = positional[2] || (typeof flags.file === 'string' ? flags.file : '');
+      if (!bpPath) {
+        throw new Error('Usage: gantry blueprint expand-scope <blueprint.json> --repo <url-or-key> --machine <id> --account-binding <vault-ref> --approved-by <operator> [--role writable|read-only|reference|delegated] [--locus worktree-root|...] [--source-id <id>]');
+      }
+      if (flags.approved !== true && String(flags.approved || '').toLowerCase() !== 'true') {
+        throw new Error('gantry blueprint expand-scope requires explicit --approved flag confirming operator approval');
+      }
+      const res = approveScopeExpansion({
+        blueprintPath: bpPath,
+        proposal: {
+          sourceId: typeof flags['source-id'] === 'string' ? flags['source-id'] : undefined,
+          repoKey: typeof flags['repo-key'] === 'string' ? flags['repo-key'] : undefined,
+          repo: typeof flags.repo === 'string' ? flags.repo : undefined,
+          forgeKind: typeof flags.forge === 'string' ? flags.forge : undefined,
+          forgeHost: typeof flags.host === 'string' ? flags.host : undefined,
+          machineId: typeof flags.machine === 'string' ? flags.machine : undefined,
+          accountBinding: typeof flags['account-binding'] === 'string' ? flags['account-binding'] : undefined,
+          role: typeof flags.role === 'string' ? flags.role : 'writable',
+          locus: typeof flags.locus === 'string' ? flags.locus : 'worktree-root',
+          defaultBranch: typeof flags['default-branch'] === 'string' ? flags['default-branch'] : 'main',
+          path: typeof flags.path === 'string' ? flags.path : undefined,
+        },
+        operatorApproval: {
+          approved: true,
+          approvedBy: typeof flags['approved-by'] === 'string' ? flags['approved-by'] : '',
+        },
+      });
+      console.log(JSON.stringify({ ok: true, ...res }, null, 2));
+      return;
+    }
+
+    throw new Error('Usage: gantry blueprint <validate|normalize-repo|expand-scope> ...');
+  }
+
   if (command === 'setup') {
     await runSetupCli(argv.slice(1));
     return;
   }
 
-  throw new Error('Commands: status | drivers | machines | reconcile | deploy-gateway | gateway | maintain | bootstrap-scripts | setup | bastion-check | bastion-ssh-proxy | bastion-gateway-carrier');
+  throw new Error('Commands: status | drivers | machines | reconcile | deploy-gateway | gateway | blueprint | maintain | bootstrap-scripts | setup | bastion-check | bastion-ssh-proxy | bastion-gateway-carrier');
 }
 
 function isInvokedDirectly() {
