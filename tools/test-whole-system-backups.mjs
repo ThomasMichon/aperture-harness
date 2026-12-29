@@ -10,6 +10,7 @@ import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { openArtifactStore } from '../modules/gateway/artifact-store.mjs';
 import { openWorkingWiki } from '../modules/gateway/working-wiki.mjs';
 import { openForumStore } from '../modules/gateway/forum-store.mjs';
+import { openRoutinesAndInboxStore } from '../modules/gateway/routines-and-inbox.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
 import { createGatewayStateStore, resumeGuardPath } from '../modules/gateway/state-store.mjs';
 import { fileSource } from '../modules/gateway/backup-stream.mjs';
@@ -538,6 +539,8 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
       sourceState.upsertSession({ sessionId: 'worker', machineId: 'host', status: 'active', metadata: { hostId: 'host' } });
       sourceState.markForumBound('worker');
     } finally { sourceState.close(); }
+    const routines = openRoutinesAndInboxStore(`${statePath}.routines.sqlite`);
+    routines.close();
     const forum = openForumStore(`${statePath}.forum.sqlite`);
     const { threadId } = forum.createThread({ title: 'Retain this decision', mode: 'Autopilot' });
     forum.admitExecutionContract({ threadId, activeSessionId: 'worker' });
@@ -563,6 +566,8 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     try {
       assert.equal(hub.forumStore.getThread(threadId).title, 'Retain this decision');
       assert.equal(hub.forumStore.getSteeringCard(cardId).title, 'Choose an action');
+      assert.equal(restored.paths.routinesStorePath, `${restored.paths.tier1Path}.routines.sqlite`);
+      assert.equal(hub.routinesStore.getRecoveryStatus().phase, 'paused');
       const control = createControlPlane({ stateStore: hub.stateStore, getForumStore: () => hub.forumStore });
       const check = () => control.dispatch({
         op: 'sessions.checkRestoreAuthority', params: { sessionId: 'worker', hostId: 'host' },
@@ -905,6 +910,8 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
       INSERT INTO gateway_meta VALUES ('authorityIncarnation', '4', '2026-06-01T10:00:00.000Z');
       INSERT INTO gateway_records VALUES ('tasks', 't-v1', 'queued', '{"taskId":"t-v1","autopilot":true,"status":"queued"}', 1, '2026-06-01T10:00:00.000Z');
       INSERT INTO gateway_records VALUES ('tasks', 't-v2', 'paused-for-recovery', '{"taskId":"t-v2","autopilot":true,"status":"paused-for-recovery","schemaVersion":2}', 2, '2026-06-01T10:00:00.000Z');
+      INSERT INTO gateway_records VALUES ('tasks', 'column-zero', 'paused-for-recovery', '{"status":"paused-for-recovery"}', 0, '2026-06-01T10:00:00.000Z');
+      INSERT INTO gateway_records VALUES ('routines', 'payload-negative', 'enabled', '{"schemaVersion":-1,"pausedForRecovery":true}', 1, '2026-06-01T10:00:00.000Z');
     `);
     sq.close();
     const sqArchive = join(dir, 'sq-v2.apbk');
@@ -921,8 +928,8 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
       backupKey: key,
       nowMs: t1,
     });
-    assert.equal(sqRestored.recoveryState.incompatibleRecords.length, 1);
-    assert.equal(sqRestored.recoveryState.incompatibleRecords[0].recordId, 't-v2');
+    assert.deepEqual(sqRestored.recoveryState.incompatibleRecords.map(record => record.recordId).sort(),
+      ['column-zero', 'payload-negative', 't-v2']);
     assert.ok(sqRestored.recoveryState.triageDeltas.some(d => d.kind === 'incompatible-record-schema'));
 
     // Reconcile & resume with explicit override for the schema delta: t-v1 unpauses, t-v2 MUST remain untouched!
@@ -933,17 +940,19 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     });
     const sqResumed = await resumeRestoredAutonomy({
       recoveryStatePath: sqRestored.paths.recoveryStatePath,
-      operatorOverrides: ['schema:tasks:t-v2'],
+      operatorOverrides: sqRestored.recoveryState.triageDeltas.map(delta => delta.deltaId),
       nowMs: t1 + 2000,
     });
     assert.equal(sqResumed.unpausedTasks, 1);
-    assert.equal(sqResumed.skippedIncompatibleRecords.length, 1);
+    assert.equal(sqResumed.skippedIncompatibleRecords.length, 3);
     const sqVerify = new DatabaseSync(sqRestored.paths.tier1Path, { readOnly: true });
     try {
       const r1 = sqVerify.prepare("SELECT status FROM gateway_records WHERE record_id='t-v1'").get();
       const r2 = sqVerify.prepare("SELECT status FROM gateway_records WHERE record_id='t-v2'").get();
       assert.equal(r1.status, 'queued');
       assert.equal(r2.status, 'paused-for-recovery', 'schema_version=2 record must remain write-blocked and untouched');
+      assert.equal(sqVerify.prepare("SELECT status FROM gateway_records WHERE record_id='column-zero'").get().status, 'paused-for-recovery');
+      assert.equal(JSON.parse(sqVerify.prepare("SELECT payload FROM gateway_records WHERE record_id='payload-negative'").get().payload).pausedForRecovery, true);
     } finally {
       sqVerify.close();
     }
@@ -1597,6 +1606,54 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     const reopened = await openRelationalGatewayStore({ sqlitePath: paths.tier1Path });
     try { assert.equal((await reopened.getRecord('machines', 'newer')).payload.machineId, 'newer'); }
     finally { await reopened.close(); }
+  });
+
+  test('[os-boundary] offline JSON resume preserves nonpositive record versions even with an override', async () => {
+    const dir = makeTmp('restore-json-invalid-schema-');
+    const backupKey = randomBytes(32);
+    const task = { taskId: 'task', status: 'paused-for-recovery', schemaVersion: 0 };
+    const routine = { routineId: 'routine', pausedForRecovery: true, schemaVersion: -1 };
+    const { envelope } = await createWholeSystemBackup({
+      backupKey, tier1: { snapshot: { schemaVersion: 1, tasks: { task }, routines: { routine } } },
+    });
+    const { paths, recoveryState } = await restoreWholeSystemBackup({ archiveBuffer: envelope, backupKey, targetDir: join(dir, 'restored') });
+    assert.equal(recoveryState.triageDeltas.length, 2);
+    await reconcileRestoredGateway({
+      recoveryStatePath: paths.recoveryStatePath,
+      verifyPriorGatewayFenced: async () => ({ stoppedOrFenced: true, grantsRevoked: true }),
+    });
+    const resumed = await resumeRestoredAutonomy({
+      recoveryStatePath: paths.recoveryStatePath, operatorOverrides: recoveryState.triageDeltas.map(delta => delta.deltaId),
+    });
+    assert.equal(resumed.skippedIncompatibleRecords.length, 2);
+    const state = JSON.parse(readFileSync(paths.tier1Path, 'utf8'));
+    assert.deepEqual(state.tasks.task, task);
+    assert.deepEqual(state.routines.routine, routine);
+  });
+
+  test('[os-boundary] retry reclaims abandoned restore staging but leaves unrelated files alone', async () => {
+    const dir = makeTmp('restore-abandoned-stage-');
+    const backupKey = randomBytes(32);
+    const { envelope } = await createWholeSystemBackup({ backupKey, tier1: { snapshot: { schemaVersion: 1 } } });
+    for (const allowOverwrite of [false, true]) {
+      const targetDir = join(dir, String(allowOverwrite));
+      mkdirSync(targetDir);
+      const stage = join(targetDir, '.restore-t1-deadbeef.json');
+      const abandoned = join(targetDir, '.restore-artifacts-deadbeef');
+      writeFileSync(stage, 'abandoned');
+      mkdirSync(abandoned);
+      if (allowOverwrite) {
+        const foreign = join(targetDir, '.restore-not-ours');
+        writeFileSync(foreign, 'leave intact');
+        await assert.rejects(restoreWholeSystemBackup({ archiveBuffer: envelope, backupKey, targetDir, allowOverwrite }), /unrecognized target layout/iu);
+        assert.equal(readFileSync(foreign, 'utf8'), 'leave intact');
+        rmSync(foreign);
+      }
+      const restored = await restoreWholeSystemBackup({ archiveBuffer: envelope, backupKey, targetDir, allowOverwrite });
+      assert.equal(restored.restored, true);
+      assert.equal(existsSync(stage), false);
+      assert.equal(existsSync(abandoned), false);
+    }
   });
 
   test('[os-boundary] rolls back interrupted mapped publication before attempting a new restore', async () => {

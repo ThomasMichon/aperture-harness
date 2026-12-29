@@ -13,6 +13,7 @@ import { gunzipSync, gzipSync } from 'node:zlib';
 import { DEFAULT_MAX_OBJECT_BYTES, DEFAULT_STORE_BUDGET_BYTES, openArtifactStore } from './artifact-store.mjs';
 import { openWorkingWiki } from './working-wiki.mjs';
 import { FORUM_STORE_SCHEMA_VERSION, snapshotForumDatabase } from './forum-store.mjs';
+import { openRoutinesAndInboxStore, snapshotRoutinesDatabase } from './routines-and-inbox.mjs';
 import { acquireGatewayFileLock, assertNoInterruptedRestore, resumeGuardPath } from './state-store.mjs';
 import { isInteractiveRecoveryTask, readTaskDispatch } from './state-work.mjs';
 import { openSessionLogCatalog } from '../session-logging/catalog.mjs';
@@ -257,7 +258,7 @@ function writeFilePrivateAtomic(filePath, content) {
   const abs = resolve(filePath);
   const dir = dirname(abs);
   ensurePrivateDir(dir);
-  const tmp = join(dir, `.tmp-${process.pid}-${randomBytes(6).toString('hex')}`);
+  const tmp = join(dir, `${basename(abs)}.tmp-${process.pid}-${randomBytes(6).toString('hex')}`);
   try {
     const fd = openSync(tmp, 'wx', 0o600);
     try {
@@ -873,7 +874,7 @@ function normalizeRestoredJsonCollections(stateObj) {
   return stateObj;
 }
 
-function assertSeparateBackupOutput(outputPath, { tier1, artifactStoreDir, wikiRepoDir, sessionLogDbPath, sessionLogBlobDir, sessionLogSpoolDir, forumStorePath }) {
+function assertSeparateBackupOutput(outputPath, { tier1, artifactStoreDir, wikiRepoDir, sessionLogDbPath, sessionLogBlobDir, sessionLogSpoolDir, forumStorePath, routinesStorePath }) {
   if (!outputPath) return;
   const canonical = path => {
     try { return realpathSync.native(path); }
@@ -896,7 +897,7 @@ function assertSeparateBackupOutput(outputPath, { tier1, artifactStoreDir, wikiR
       for (const suffix of ['', '.lock', '.lock.reclaim', '.resume-guard']) files.add(`${path}${suffix}`);
     }
   }
-  for (const dbPath of [tier1?.sqlitePath, sessionLogDbPath, forumStorePath].filter(Boolean)) {
+  for (const dbPath of [tier1?.sqlitePath, sessionLogDbPath, forumStorePath, routinesStorePath].filter(Boolean)) {
     for (const path of aliases(dbPath)) {
       for (const suffix of ['', '-wal', '-shm', '-journal']) files.add(`${path}${suffix}`);
     }
@@ -930,6 +931,7 @@ function assertSeparateBackupOutput(outputPath, { tier1, artifactStoreDir, wikiR
 export async function createWholeSystemBackup({
   tier1 = null,
   forumStorePath = null,
+  routinesStorePath = null,
   artifactStoreDir = null,
   wikiRepoDir = null,
   sessionLogDbPath = null,
@@ -948,7 +950,12 @@ export async function createWholeSystemBackup({
 } = {}) {
   const defaultForumPath = tier1?.statePath ? `${resolve(tier1.statePath)}.forum.sqlite` : null;
   const forumSource = forumStorePath || (defaultForumPath && existsSync(defaultForumPath) ? defaultForumPath : null);
-  assertSeparateBackupOutput(outputPath, { tier1, artifactStoreDir, wikiRepoDir, sessionLogDbPath, sessionLogBlobDir, sessionLogSpoolDir, forumStorePath: forumStorePath || defaultForumPath });
+  const defaultRoutinesPath = tier1?.statePath ? `${resolve(tier1.statePath)}.routines.sqlite` : null;
+  const routinesSource = routinesStorePath || (defaultRoutinesPath && existsSync(defaultRoutinesPath) ? defaultRoutinesPath : null);
+  assertSeparateBackupOutput(outputPath, {
+    tier1, artifactStoreDir, wikiRepoDir, sessionLogDbPath, sessionLogBlobDir, sessionLogSpoolDir,
+    forumStorePath: forumStorePath || defaultForumPath, routinesStorePath: routinesStorePath || defaultRoutinesPath,
+  });
   if (forumStorePath && !existsSync(forumStorePath)) throw new Error('Configured Forum SQLite database not found');
   const safeKeyId = assertValidKeyId(keyId);
   const createdAt = new Date(nowMs).toISOString();
@@ -969,7 +976,7 @@ export async function createWholeSystemBackup({
 
   // Pin Tier 2 non-regenerable CAS objects BEFORE reading Tier 1 (preventing GC deletion) AND re-pin
   // AFTER reading Tier 1 so any artifact added right before Tier 1 was snapshotted is also captured!
-  const hasOtherTiers = Boolean(artifactStoreDir || wikiRepoDir || sessionLogDbPath || forumSource);
+  const hasOtherTiers = Boolean(artifactStoreDir || wikiRepoDir || sessionLogDbPath || forumSource || routinesSource);
   if (
     tier1
     && (tier1.backendKind === 'sqlite' || tier1.backendKind === 'postgres')
@@ -1012,6 +1019,8 @@ export async function createWholeSystemBackup({
   let tier1PayloadB64 = null;
   let forumMeta = null;
   let forumPayloadB64 = null;
+  let routinesMeta = null;
+  let routinesPayloadB64 = null;
   let tier1PreBytesSha = null;
   let capturedAuthorityIncarnation = Number.isInteger(authorityIncarnation) && authorityIncarnation >= 1 ? authorityIncarnation : 1;
   let tier2Meta = { included: false, pinnedCount: 0, totalBytes: 0, objects: [], refs: [] };
@@ -1227,16 +1236,20 @@ export async function createWholeSystemBackup({
       sessionLogSqliteB64 = storeBytes(slBytes);
     }
 
-    if (forumSource) {
-      const forumStage = packed ? null : mkdtempSync(join(tmpdir(), 'apbk-forum-'));
+    for (const [kind, source, snapshotDb] of [
+      ['forum', forumSource, snapshotForumDatabase], ['routines', routinesSource, snapshotRoutinesDatabase],
+    ]) {
+      if (!source) continue;
+      const auxiliaryStage = packed ? null : mkdtempSync(join(tmpdir(), `apbk-${kind}-`));
       try {
-        const path = packed ? nextStageFile() : join(forumStage, 'snapshot.sqlite');
-        snapshotForumDatabase(resolve(forumSource), path);
+        const path = packed ? nextStageFile() : join(auxiliaryStage, 'snapshot.sqlite');
+        if (!snapshotDb(resolve(source), path)) throw new Error(`Configured ${kind} SQLite database not found`);
         const snapshot = packed ? fileSource(path) : readFileSync(path);
-        forumMeta = describeSource(snapshot);
-        forumPayloadB64 = storeBytes(snapshot);
+        const meta = describeSource(snapshot);
+        if (kind === 'forum') { forumMeta = meta; forumPayloadB64 = storeBytes(snapshot); }
+        else { routinesMeta = meta; routinesPayloadB64 = storeBytes(snapshot); }
       } finally {
-        if (forumStage) rmSync(forumStage, { recursive: true, force: true });
+        if (auxiliaryStage) rmSync(auxiliaryStage, { recursive: true, force: true });
       }
     }
 
@@ -1290,6 +1303,7 @@ export async function createWholeSystemBackup({
     authorityIncarnation: capturedAuthorityIncarnation,
     tier1: tier1Meta,
     ...(forumMeta ? { forum: forumMeta } : {}),
+    ...(routinesMeta ? { routines: routinesMeta } : {}),
     tier2: tier2Meta,
     tier3: tier3Meta,
     sessionLogging: sessionLogMeta,
@@ -1300,6 +1314,7 @@ export async function createWholeSystemBackup({
     payloads: {
       tier1B64: tier1PayloadB64,
       ...(forumMeta ? { forumSqliteB64: forumPayloadB64 } : {}),
+      ...(routinesMeta ? { routinesSqliteB64: routinesPayloadB64 } : {}),
       tier2BlobsB64,
       tier3BundleB64,
       sessionLogSqliteB64,
@@ -1508,6 +1523,17 @@ export async function shipBackupToSinks({
 
 const JSON_TIER1_NAMES = ['gateway-state.json', 'state.json', 'tier1-state.json'];
 
+function reclaimAbandonedRestoreStages(targetDir) {
+  const stageFile = /^\.restore-(?:t1-[0-9a-f]{8}\.(?:json|sqlite)|(?:forum|routines|sl|sl-q)-[0-9a-f]{8}\.sqlite|recovery-[0-9a-f]{8}\.json)(?:-(?:wal|shm|journal)|\.tmp-\d+-[0-9a-f]{12})?$/u;
+  const stageDir = /^\.restore-(?:(?:artifacts|wiki-repo|sl-(?:spool|blobs|cursors|batches))-[0-9a-f]{8}|wiki-bundle-[a-zA-Z0-9]{6})$/u;
+  for (const entry of readdirSync(targetDir, { withFileTypes: true })) {
+    if ((entry.isFile() && (stageFile.test(entry.name) || /^\.restore-transition\.json\.tmp-\d+-[0-9a-f]{12}$/u.test(entry.name)))
+      || (entry.isDirectory() && stageDir.test(entry.name))) {
+      rmSync(join(targetDir, entry.name), { recursive: true, force: true });
+    }
+  }
+}
+
 function assertCleanTargetDir(abs, { allowOverwrite = false } = {}) {
   const entries = readdirSync(abs).map(name => process.platform === 'win32' ? name.toLowerCase() : name).filter(name => ![
     ...JSON_TIER1_NAMES.map(name => `${name}.lock`), 'gateway-state.sqlite.restore.lock', 'recovery-state.json.lock',
@@ -1520,7 +1546,8 @@ function assertCleanTargetDir(abs, { allowOverwrite = false } = {}) {
   if (allowOverwrite) {
     const managed = new Set([
       ...JSON_TIER1_NAMES, ...JSON_TIER1_NAMES.map(resumeGuardPath), 'gateway-state.sqlite',
-      ...JSON_TIER1_NAMES.flatMap(name => ['', '-wal', '-shm', '-journal'].map(suffix => `${name}.forum.sqlite${suffix}`)),
+      ...JSON_TIER1_NAMES.flatMap(name => ['forum', 'routines'].flatMap(kind =>
+        ['', '-wal', '-shm', '-journal'].map(suffix => `${name}.${kind}.sqlite${suffix}`))),
       'gateway-state.sqlite-wal', 'gateway-state.sqlite-shm', 'gateway-state.sqlite-journal',
       'recovery-state.json', '.resume-transition.json', 'backups', 'artifacts', 'working-wiki.git',
       'session-logging.sqlite', 'session-logging.sqlite-wal', 'session-logging.sqlite-shm',
@@ -1542,6 +1569,13 @@ if (!isMainThread && workerData?.backupRestoreStage) {
       case 'artifacts': value = restoreArchivedArtifacts(options); break;
       case 'wiki': value = restoreArchivedWiki(options); break;
       case 'forum': value = await validateArchivedForum(options.path); break;
+      case 'routines': {
+        const routines = openRoutinesAndInboxStore(options.path, { readOnly: true });
+        try {
+          if (routines.getRecoveryStatus().phase !== 'paused') throw new Error('Archived Routines snapshot is not in safe-start recovery');
+        } finally { routines.close(); }
+        break;
+      }
       case 'session-policy': value = await restoreSessionPolicy(options); break;
       default: throw new Error('Unknown backup restore stage');
     }
@@ -1689,6 +1723,7 @@ function verifyRestoredBundleChecksums(bundle) {
   };
   if (manifest.tier1) verify(manifest.tier1, payloads.tier1B64, 'Tier 1 backup payload');
   if (manifest.forum) verify(manifest.forum, payloads.forumSqliteB64, 'Forum SQLite snapshot');
+  if (manifest.routines) verify(manifest.routines, payloads.routinesSqliteB64, 'Routines SQLite snapshot');
   if (manifest.tier2?.included) {
     const blobMap = payloads.tier2BlobsB64 || {};
     for (const obj of (manifest.tier2.objects || [])) {
@@ -1891,6 +1926,10 @@ async function restoreSessionPolicy({ path, spoolDir, batches, manifestSessionLo
  *   autonomy (restored mutating Routines & queued unattended Autopilot dispatches) behind a visible
  *   Recovery banner / Steering Card with explicit RPO and skip-missed-ticks default.
  */
+function isSupportedRecordVersion(version, supported) {
+  return Number.isInteger(version) && version >= 1 && version <= supported;
+}
+
 async function applySafeStartToSqliteTier1(sqlitePath, {
   freshAuthorityIncarnation,
   recoveryEpochId,
@@ -1961,14 +2000,15 @@ async function applySafeStartToSqliteTier1(sqlitePath, {
         try { payload = JSON.parse(String(r.payload)); } catch { continue; }
         const payloadVer = payload && payload.schemaVersion !== undefined ? Number(payload.schemaVersion) : 1;
         if (
-          !Number.isInteger(colVer) || colVer > SUPPORTED_RECORD_SCHEMA_VERSION
-          || !Number.isInteger(payloadVer) || payloadVer > SUPPORTED_RECORD_SCHEMA_VERSION
+          !isSupportedRecordVersion(colVer, SUPPORTED_RECORD_SCHEMA_VERSION)
+          || !isSupportedRecordVersion(payloadVer, SUPPORTED_RECORD_SCHEMA_VERSION)
         ) {
           // Preserve newer-format records untouched and keep them write-blocked pending version-aware repair!
           incompatibleRecords.push({
             collection: String(r.collection),
             recordId: String(r.record_id),
-            schemaVersion: Math.max(Number.isFinite(colVer) ? colVer : 999, Number.isFinite(payloadVer) ? payloadVer : 999),
+            schemaVersion: !isSupportedRecordVersion(colVer, SUPPORTED_RECORD_SCHEMA_VERSION) && Number.isFinite(colVer)
+              ? colVer : Number.isFinite(payloadVer) ? payloadVer : 999,
           });
           continue;
         }
@@ -2303,6 +2343,8 @@ async function restoreVerifiedWholeSystemBackup({
       } finally { db.close(); }
     }
   }
+  for (const lock of [...restoreLocks, sqliteGate, recoveryLock]) lock.assertOwnership();
+  reclaimAbandonedRestoreStages(absTarget);
   assertCleanTargetDir(absTarget, { allowOverwrite });
   let jsonAuthorityFloor = 0;
   if (allowOverwrite && existsSync(existingSqlitePath)) {
@@ -2329,6 +2371,8 @@ async function restoreVerifiedWholeSystemBackup({
       { present: hasJsonT1 || hasSqliteT1, included: Boolean(manifest.tier1), label: 'Tier 1 state' },
       { present: jsonPaths.some(path => ['', '-wal', '-shm', '-journal'].some(suffix => existsSync(`${path}.forum.sqlite${suffix}`))),
         included: Boolean(manifest.forum), label: 'Forum SQLite' },
+      { present: jsonPaths.some(path => ['', '-wal', '-shm', '-journal'].some(suffix => existsSync(`${path}.routines.sqlite${suffix}`))),
+        included: Boolean(manifest.routines), label: 'Routines SQLite' },
       { present: existsSync(join(absTarget, 'artifacts')), included: Boolean(manifest.tier2?.included), label: 'Tier 2 artifacts' },
       { present: existsSync(join(absTarget, 'working-wiki.git')), included: Boolean(manifest.tier3?.included), label: 'Tier 3 Working Wiki' },
       { present: ['session-logging.sqlite', 'spool', 'blobs', 'cursors', 'batches'].some(p => existsSync(join(absTarget, p))), included: Boolean(manifest.sessionLogging?.included), label: 'Session Logging' },
@@ -2341,6 +2385,9 @@ async function restoreVerifiedWholeSystemBackup({
     }
     if (jsonPaths.some(path => path !== jsonTier1Path && existsSync(`${path}.forum.sqlite`))) {
       throw new Error('Refusing overwrite restore: Forum SQLite path does not match the incumbent Tier 1 filename');
+    }
+    if (jsonPaths.some(path => path !== jsonTier1Path && existsSync(`${path}.routines.sqlite`))) {
+      throw new Error('Refusing overwrite restore: Routines SQLite path does not match the incumbent Tier 1 filename');
     }
     if (hasJsonT1) {
       const incumbent = JSON.parse(readFileSync(jsonTier1Path, 'utf8').replace(/^\uFEFF/u, ''));
@@ -2406,6 +2453,7 @@ async function restoreVerifiedWholeSystemBackup({
     tier1BackendKind: manifest.tier1?.backendKind || null,
     artifactStoreDir: null,
     forumStorePath: null,
+    routinesStorePath: null,
     wikiRepoDir: null,
     sessionLogDbPath: null,
     quarantinedSessionLogPath: null,
@@ -2592,6 +2640,19 @@ async function restoreVerifiedWholeSystemBackup({
       sidecarTargets: ['-wal', '-shm', '-journal'].map(suffix => `${forumOut}${suffix}`),
     });
     restoredPaths.forumStorePath = forumOut;
+  }
+
+  if (manifest.routines) {
+    const routinesOut = `${jsonTier1Path}.routines.sqlite`;
+    const path = join(absTarget, `.restore-routines-${randomBytes(4).toString('hex')}.sqlite`);
+    stagedTempFiles.push(path);
+    await writeSourceAsync(path, payloadSource(payloads.routinesSqliteB64));
+    await runRestoreStage('routines', { path });
+    stagedPublications.push({
+      stagePath: path, targetPath: routinesOut,
+      sidecarTargets: ['-wal', '-shm', '-journal'].map(suffix => `${routinesOut}${suffix}`),
+    });
+    restoredPaths.routinesStorePath = routinesOut;
   }
 
   // 3. Restore Tier 2 non-regenerable CAS artifacts into a clean staged store, verifying actual persisted
@@ -3463,7 +3524,7 @@ export async function resumeRestoredAutonomy({
       const resumeIso = new Date(nowMs).toISOString();
       for (const rt of iterateCollection(stateObj.routines)) {
         const ver = rt.schemaVersion !== undefined ? Number(rt.schemaVersion) : 1;
-        if (!Number.isInteger(ver) || ver > SUPPORTED_RECORD_SCHEMA_VERSION) {
+        if (!isSupportedRecordVersion(ver, SUPPORTED_RECORD_SCHEMA_VERSION)) {
           skippedIncompatibleRecords.push({ collection: 'routines', recordId: String(rt.routineId || rt.id || 'routine') });
           continue;
         }
@@ -3476,7 +3537,7 @@ export async function resumeRestoredAutonomy({
       }
       for (const t of iterateCollection(stateObj.tasks)) {
         const ver = t.schemaVersion !== undefined ? Number(t.schemaVersion) : 1;
-        if (!Number.isInteger(ver) || ver > SUPPORTED_RECORD_SCHEMA_VERSION) {
+        if (!isSupportedRecordVersion(ver, SUPPORTED_RECORD_SCHEMA_VERSION)) {
           skippedIncompatibleRecords.push({ collection: 'tasks', recordId: String(t.taskId || t.id || 'task') });
           continue;
         }
@@ -3571,7 +3632,7 @@ export async function resumeRestoredAutonomy({
             const colVer = hasSchemaVersionCol && r.schema_version !== null && r.schema_version !== undefined ? Number(r.schema_version) : 1;
             const payload = JSON.parse(String(r.payload));
             const payloadVer = payload && payload.schemaVersion !== undefined ? Number(payload.schemaVersion) : 1;
-            if (!Number.isInteger(colVer) || colVer > SUPPORTED_RECORD_SCHEMA_VERSION || !Number.isInteger(payloadVer) || payloadVer > SUPPORTED_RECORD_SCHEMA_VERSION) {
+            if (!isSupportedRecordVersion(colVer, SUPPORTED_RECORD_SCHEMA_VERSION) || !isSupportedRecordVersion(payloadVer, SUPPORTED_RECORD_SCHEMA_VERSION)) {
               skippedIncompatibleRecords.push({ collection: 'tasks', recordId: String(r.record_id) });
               continue;
             }
@@ -3589,7 +3650,7 @@ export async function resumeRestoredAutonomy({
             const colVer = hasSchemaVersionCol && r.schema_version !== null && r.schema_version !== undefined ? Number(r.schema_version) : 1;
             const payload = JSON.parse(String(r.payload));
             const payloadVer = payload && payload.schemaVersion !== undefined ? Number(payload.schemaVersion) : 1;
-            if (!Number.isInteger(colVer) || colVer > SUPPORTED_RECORD_SCHEMA_VERSION || !Number.isInteger(payloadVer) || payloadVer > SUPPORTED_RECORD_SCHEMA_VERSION) {
+            if (!isSupportedRecordVersion(colVer, SUPPORTED_RECORD_SCHEMA_VERSION) || !isSupportedRecordVersion(payloadVer, SUPPORTED_RECORD_SCHEMA_VERSION)) {
               skippedIncompatibleRecords.push({ collection: 'routines', recordId: String(r.record_id) });
               continue;
             }

@@ -1,8 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { generateApertureCodename, isApertureCodename } from './codenames.mjs';
+import { evaluateRoutineEvidence, MAX_ROUTINE_EXIT_CRITERIA, queryEmptyInbox } from './routines-and-inbox.mjs';
 import { openPipeStream } from './ssh-bridge.mjs';
 import { assertValidVenuePrefix } from './state-ahp.mjs';
-import { isAdminActor } from './state-service.mjs';
+import { assertPublicSessionMetadata, isAdminActor } from './state-service.mjs';
 import { StateStoreError, createNdjsonLineParser } from './state-store.mjs';
 import { ForumStoreError, forumArtifactScope } from './forum-store.mjs';
 
@@ -559,6 +560,51 @@ export const CONTROL_OPERATIONS = Object.freeze([
     },
   },
   {
+    op: 'routines.register',
+    mcpName: 'routines_register',
+    mutating: true,
+    description: 'Register an Automated Routine using a stable routineId or registration idempotencyKey.',
+    inputSchema: {
+      type: 'object',
+      anyOf: [{ required: ['routineId'] }, { required: ['idempotencyKey'] }],
+      properties: {
+        routineId: { type: 'string' },
+        idempotencyKey: { type: 'string' },
+        title: { type: 'string' },
+        sourceThreadId: { type: 'string' },
+        triggerKind: { type: 'string' },
+        scheduleCron: { type: 'string' },
+        instructions: { type: 'string' },
+        exitCriteria: { type: 'array', maxItems: MAX_ROUTINE_EXIT_CRITERIA, items: { type: 'object' } },
+        maxConcurrentOccurrences: { type: 'integer', minimum: 1, maximum: 20 },
+        maxRemediationAttempts: { type: 'integer' },
+        remediationBackoffMs: { type: 'integer' },
+        cannotVerifyBackoffMs: { type: 'integer' },
+        metadata: { type: 'object' },
+      },
+    },
+  },
+  {
+    op: 'routines.graduate',
+    mcpName: 'routines_graduate_thread',
+    mutating: true,
+    description: 'Graduate an approved exploratory Forum Thread into a Gateway-owned Automated Routine.',
+    inputSchema: {
+      type: 'object',
+      required: ['threadId', 'title'],
+      properties: {
+        threadId: { type: 'string' },
+        title: { type: 'string' },
+        idempotencyKey: { type: 'string' },
+        scheduleCron: { type: 'string' },
+        instructions: { type: 'string' },
+        exitCriteria: { type: 'array', maxItems: MAX_ROUTINE_EXIT_CRITERIA, items: { type: 'object' } },
+        maxConcurrentOccurrences: { type: 'integer', minimum: 1, maximum: 20 },
+        maxRemediationAttempts: { type: 'integer' },
+      },
+    },
+  },
+  {
     op: 'forum.threads.create',
     mcpName: 'forum_create_thread',
     mutating: true,
@@ -574,6 +620,82 @@ export const CONTROL_OPERATIONS = Object.freeze([
         initialBody: { type: 'string' },
         metadata: { type: 'object' },
         idempotencyKey: { type: 'string', maxLength: 256 },
+      },
+    },
+  },
+  {
+    op: 'routines.startOccurrence',
+    mcpName: 'routines_start_occurrence',
+    mutating: true,
+    description: 'Start a Routine occurrence with a stable logical occurrence ID, strict idempotency, and a fresh AHP session.',
+    inputSchema: {
+      type: 'object',
+      required: ['routineId', 'scheduleSlotKey'],
+      properties: {
+        routineId: { type: 'string' },
+        scheduleSlotKey: { type: 'string' },
+        idempotencyKey: { type: 'string' },
+      },
+    },
+  },
+  {
+    op: 'routines.evaluateOccurrence',
+    mcpName: 'routines_evaluate_occurrence',
+    mutating: true,
+    description: 'Submit revision-bound observations about a routine’s declared exit criteria.',
+    inputSchema: {
+      type: 'object',
+      required: ['occurrenceId', 'executionRevision', 'artifactRevision', 'evidence'],
+      properties: {
+        occurrenceId: { type: 'string' },
+        executionRevision: { type: 'integer' },
+        artifactRevision: { type: 'integer' },
+        evidence: {
+          type: 'object',
+          required: ['checks'],
+          properties: {
+            evidenceId: { type: 'string', description: 'Stable upstream observation ID; reuse it when retrying the same delivery.' },
+            checks: { type: 'object', additionalProperties: { enum: ['passed', 'failed', 'pending', 'unavailable'] } },
+          },
+        },
+      },
+    },
+  },
+  {
+    op: 'routines.tick',
+    mcpName: 'routines_tick',
+    mutating: true,
+    description: 'Start due scheduled occurrences and retry pending remediation dispatches.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    op: 'routines.retryRemediationDelivery',
+    mcpName: 'routines_retry_remediation_delivery',
+    mutating: true,
+    description: 'Re-arm an exhausted remediation delivery using its original idempotency key.',
+    inputSchema: { type: 'object', required: ['occurrenceId'], properties: { occurrenceId: { type: 'string' } } },
+  },
+  {
+    op: 'routines.recovery.status',
+    mcpName: 'routines_recovery_status',
+    mutating: false,
+    description: 'Inspect the restore hold and the routine occurrences that need reconciliation.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    op: 'routines.recovery.reconcile',
+    mcpName: 'routines_recovery_reconcile',
+    mutating: true,
+    description: 'Record operator verification of Host and forge state and settle the listed restored occurrences.',
+    inputSchema: {
+      type: 'object',
+      required: ['recoveryId', 'priorGatewayFenced', 'hostAndForgeReconciled', 'settledOccurrenceIds', 'evidence'],
+      properties: {
+        recoveryId: { type: 'string' },
+        priorGatewayFenced: { type: 'boolean', const: true },
+        hostAndForgeReconciled: { type: 'boolean', const: true },
+        settledOccurrenceIds: { type: 'array', items: { type: 'string' } },
+        evidence: { type: 'string' },
       },
     },
   },
@@ -656,6 +778,36 @@ export const CONTROL_OPERATIONS = Object.freeze([
     },
   },
   {
+    op: 'routines.recovery.resume',
+    mcpName: 'routines_recovery_resume',
+    mutating: true,
+    description: 'Resume unattended routine scheduling after operator reconciliation of the current restore.',
+    inputSchema: { type: 'object', required: ['recoveryId'], properties: { recoveryId: { type: 'string' } } },
+  },
+  {
+    op: 'inbox.upsert',
+    mcpName: 'inbox_upsert_item',
+    mutating: true,
+    description: 'Upsert a projected Slow-Chat Inbox item for a Forum Lens.',
+    inputSchema: {
+      type: 'object',
+      required: ['itemId'],
+      properties: {
+        itemId: { type: 'string' },
+        lens: { type: 'string', enum: ['operator-inbox', 'automated-routines', 'global-agenda', 'fleet-topology'] },
+        kind: { type: 'string' },
+        priority: { type: 'number' },
+        escalated: { type: 'boolean' },
+        title: { type: 'string' },
+        statusChip: { type: 'string' },
+        threadId: { type: 'string' },
+        routineId: { type: 'string' },
+        cardId: { type: 'string' },
+        doc: { type: 'object' },
+      },
+    },
+  },
+  {
     op: 'forum.threads.setMode',
     mcpName: 'forum_set_thread_mode',
     mutating: true,
@@ -731,6 +883,22 @@ export const CONTROL_OPERATIONS = Object.freeze([
     },
   },
   {
+    op: 'inbox.answerSteeringCard',
+    mcpName: 'inbox_answer_steering_card',
+    mutating: true,
+    description: 'Save the operator’s response to a pending Steering Card.',
+    inputSchema: {
+      type: 'object',
+      required: ['cardId'],
+      properties: {
+        cardId: { type: 'string' },
+        answers: { type: 'object', description: 'Structured responses for a canonical Forum Steering Card.' },
+        actionId: { type: 'string' },
+        text: { type: 'string' },
+      },
+    },
+  },
+  {
     op: 'forum.steeringCards.emit',
     mcpName: 'forum_emit_steering_card',
     mutating: true,
@@ -772,6 +940,21 @@ export const CONTROL_OPERATIONS = Object.freeze([
     },
   },
   {
+    op: 'inbox.query',
+    mcpName: 'inbox_query',
+    mutating: false,
+    description: 'Query a cheap keyset-paginated Slow-Chat Inbox lens with consistent snapshot reload on cursor gap.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        lens: { type: 'string', enum: ['operator-inbox', 'automated-routines', 'global-agenda', 'fleet-topology'] },
+        limit: { type: 'integer' },
+        cursor: { type: 'string' },
+        onlySteeringCards: { type: 'boolean' },
+      },
+    },
+  },
+  {
     op: 'forum.steeringCards.list',
     mcpName: 'forum_list_steering_cards',
     mutating: false,
@@ -783,6 +966,19 @@ export const CONTROL_OPERATIONS = Object.freeze([
         status: { type: 'string', enum: ['pending', 'answered', 'superseded', 'stale'] },
         limit: { type: 'integer', minimum: 1, maximum: 100 },
         cursor: { type: 'integer', minimum: 0 },
+      },
+    },
+  },
+  {
+    op: 'inbox.advanceSteeringTriage',
+    mcpName: 'inbox_advance_steering_triage',
+    mutating: true,
+    description: 'Complete triage of a pending Steering Card and return the next highest-priority pending Steering Card.',
+    inputSchema: {
+      type: 'object',
+      required: ['answeredCardId'],
+      properties: {
+        answeredCardId: { type: 'string' },
       },
     },
   },
@@ -946,6 +1142,9 @@ export function createControlPlane({
   onRecoveryResume = null,
   statePolicy = {},
   onEvent = null,
+  getRoutinesStore = null,
+  getRoutinesStoreForInspection = getRoutinesStore,
+  onRoutineTickError = null,
   getForumStore = null,
   forumStoreError = null,
   getForumStoreError = () => forumStoreError,
@@ -962,6 +1161,12 @@ export function createControlPlane({
 }) {
   const sseListeners = new Set();
   const inFlightInstantiations = new Map(); // `${principal}\0${idempotencyKey}` -> Promise<result>
+  // Object identity marks Hub-owned work, not a principal/role supplied over the wire.
+  const routinesActor = Object.freeze({ principal: 'gateway-routines' });
+  let scheduledStarts = null;
+  let routineRetries = null;
+  let routinesDraining = false;
+  const routineOperations = new Set();
   const inFlightProvisions = new Map(); // `${principal}\0${idempotencyKey}` -> { fingerprint, promise }
   const completedProvisions = new Map(); // `${principal}\0${idempotencyKey}` -> { fingerprint, result }
   const RESERVED_BLUEPRINT_META_KEYS = new Set([
@@ -1027,6 +1232,10 @@ export function createControlPlane({
   }
 
   function emitChange(type, detail = {}) {
+    if (type.startsWith('forum.')) {
+      try { syncForumInbox(stateStore); }
+      catch (err) { onRoutineTickError?.(err, { op: 'forum.inbox.projection' }); }
+    }
     const ev = { type, timestamp: new Date().toISOString(), ...detail };
     for (const fn of sseListeners) {
       try { fn(ev); } catch {}
@@ -1046,6 +1255,7 @@ export function createControlPlane({
     if (!spec) {
       throw new StateStoreError('unknown-op', `Unknown gateway-control operation: ${String(op)}`);
     }
+    if (actor === routinesActor && ['sessions.instantiate', 'sessions.send', 'sessions.close'].includes(op)) return { admin: true, spec };
     if (!actor || typeof actor.principal !== 'string' || !actor.principal) {
       throw new StateStoreError('unauthorized', 'Authenticated principal is required for gateway-control');
     }
@@ -1070,6 +1280,209 @@ export function createControlPlane({
       }
     }
     return { admin, spec };
+  }
+
+  function routineStore(store) {
+    if (store.readOnly || store.standby) throw new StateStoreError('standby-writer', 'Refusing routine or Inbox mutation on a standby Gateway');
+    store.assertWritable?.();
+    const rs = getRoutinesStore?.();
+    if (!rs) throw new StateStoreError('not-found', 'Routines/Inbox store is not configured on this Gateway Hub');
+    return rs;
+  }
+
+  let lastForumInbox = null;
+  function lookupForumCard(cardId) {
+    if (typeof cardId !== 'string' || !/^[a-z0-9][a-z0-9._:-]{0,127}$/iu.test(cardId.trim())) return null;
+    return getForumStore?.()?.getSteeringCard(cardId) ?? null;
+  }
+
+  function syncForumInbox(store) {
+    if (!getRoutinesStore || !store || store.closed || store.readOnly || store.standby) return;
+    const forum = getForumStore?.();
+    if (!forum?.listInboxSources) return;
+    const revision = forum.inboxProjectionRevision();
+    let inbox = getRoutinesStore(false);
+    if (lastForumInbox?.forum === forum && lastForumInbox.inbox === inbox && lastForumInbox.revision === revision) return;
+    const sources = forum.listInboxSources();
+    if (!inbox && (sources.threads.length || sources.cards.length)) inbox = routineStore(store);
+    if (inbox) inbox.reconcileForumInbox(sources);
+    lastForumInbox = { forum, inbox, revision };
+  }
+
+  function routineHostCallbacks(store, caller = routinesActor) {
+    function assertHostScope(host, routine) {
+      if (routine.machineScope?.length && !routine.machineScope.includes(host.machineId)) {
+        throw new StateStoreError('forbidden', 'AHP Host is outside the routine’s machine scope');
+      }
+      assertMachineAuthorized(host.machineId, caller, true);
+    }
+    return {
+      authorizeStart(occurrence, routine) {
+        if (occurrence.sessionId) {
+          assertOccurrenceMachineScope(store, occurrence, caller);
+          return;
+        }
+        const host = occurrence.hostId && store.getHost(occurrence.hostId);
+        if (host) assertHostScope(host, routine);
+        else if (caller.allowedMachines?.length && !caller.allowedMachines.includes('*')) {
+          throw new StateStoreError('forbidden', 'Cannot verify the occurrence’s machine scope');
+        }
+      },
+      selectHost(routine) {
+        const host = store.listHosts({}).find(host => {
+          if (host.status === 'offline' || host.status === 'draining') return false;
+          try { assertHostScope(host, routine); } catch { return false; }
+          return listLiveProviders({ service: host.metadata?.controlService || host.service, role: host.role, machineId: host.machineId }).length > 0;
+        });
+        if (!host) throw new StateStoreError('host-unreachable', 'No eligible live AHP Host is available');
+        return host.hostId;
+      },
+      async spawnFreshSessionFn({ occurrenceId, routine, hostId, assignmentTitle }) {
+        const host = store.getHost(hostId);
+        try {
+          if (!host || ['offline', 'draining'].includes(host.status)) {
+            throw new StateStoreError('host-unreachable', 'The selected AHP Host is no longer available');
+          }
+          assertHostScope(host, routine);
+        } catch (err) {
+          err.beforeSessionCreate = true;
+          throw err;
+        }
+        const reply = await dispatch({
+          op: 'sessions.instantiate',
+          params: {
+            hostId, idempotencyKey: occurrenceId, title: assignmentTitle ?? routine.title,
+            metadata: { routineId: routine.routineId, occurrenceId },
+          },
+        }, routinesActor);
+        if (!reply.ok || !reply.result?.hostAcknowledged) {
+          throw new StateStoreError(reply.code || 'host-unreachable', reply.message || 'AHP Host did not acknowledge session creation');
+        }
+        return { sessionId: reply.result.session.sessionId, deduplicated: reply.result.deduplicated };
+      },
+      async dispatchAssignmentFn(occ) {
+        const text = [
+          `Routine assignment: ${occ.assignmentTitle ?? occ.routine.title}`,
+          occ.instructions ?? occ.routine.instructions,
+          `Occurrence: ${occ.occurrenceId} (execution revision ${occ.executionRevision}, artifact revision ${occ.artifactRevision}).`,
+          `Exit criteria: ${JSON.stringify(occ.exitCriteria ?? occ.routine.exitCriteria ?? [])}`,
+          'Complete the assignment and provide evidence for each exit criterion.',
+        ].filter(Boolean).join('\n\n');
+        await sendRoutineTurn(occ.sessionId, occ.idempotencyKey, text, caller);
+      },
+    };
+  }
+
+  async function sendRoutineTurn(sessionId, idempotencyKey, text, caller) {
+    const reply = await dispatchRequest({ op: 'sessions.send', params: { sessionId, idempotencyKey, text } }, routinesActor, caller);
+    if (!reply.ok || !reply.result?.turnId || !['started', 'completed'].includes(reply.result.status)) {
+      throw new StateStoreError(reply.code || 'dispatch-rejected', reply.message || 'AHP Host did not acknowledge the routine turn');
+    }
+  }
+
+  function remediationDispatcher(rs, caller = routinesActor) {
+    return async ({ occurrenceId, attempt, idempotencyKey, detail }) => {
+      const occ = rs.getOccurrence(occurrenceId);
+      await sendRoutineTurn(occ.sessionId, idempotencyKey, `Routine remediation attempt ${attempt}. Resolve the failing exit criteria and provide updated evidence.${detail ? `\n\n${detail}` : ''}`, caller);
+    };
+  }
+
+  function routineSessionRetirer(store, caller = routinesActor) {
+    return async ({ sessionId, occurrenceId }) => {
+      const session = store.getSession(sessionId);
+      if (!session || session.owner !== routinesActor.principal || session.metadata?.occurrenceId !== occurrenceId) {
+        throw new StateStoreError('not-found', 'No matching Gateway-owned routine session');
+      }
+      const reply = await dispatchRequest({ op: 'sessions.close', params: { sessionId, reason: 'routine-completed' } }, routinesActor, caller);
+      if (!reply.ok || !reply.result?.closed) {
+        throw new StateStoreError(reply.code || 'session-close-failed', reply.message || 'Routine session is still open', reply.detail);
+      }
+    };
+  }
+
+  function trackRoutineOperation(work) {
+    const pending = Promise.resolve().then(work);
+    routineOperations.add(pending);
+    const done = () => { routineOperations.delete(pending); };
+    pending.then(done, done);
+    return pending;
+  }
+
+  function reportRoutineTickErrors(result) {
+    for (const { code, message, ...context } of result.errors) {
+      onRoutineTickError?.(new StateStoreError(code, message), context);
+    }
+    return result;
+  }
+
+  function runRoutineLane(work, lane) {
+    return trackRoutineOperation(async () => {
+      try {
+        return reportRoutineTickErrors(await work());
+      } catch (err) {
+        onRoutineTickError?.(err, { lane });
+        return { started: [], errors: [{ code: err.code || 'routine-tick-failed', message: err.message, lane }], skipped: [], remediationsDispatched: 0 };
+      }
+    });
+  }
+
+  async function tickRoutines({ waitForWork = true } = {}) {
+    if (routinesDraining) throw new StateStoreError('hub-shutdown', 'Gateway is shutting down');
+    const store = requireStore();
+    if (store.autonomyPaused || getRecoveryState?.()?.unattendedAutonomyPaused === true) {
+      throw new StateStoreError('recovery-paused', 'Resume Gateway recovery before ticking routines');
+    }
+    const rs = routineStore(store);
+    if (rs.recoveryPaused?.()) throw new StateStoreError('recovery-paused', 'Reconcile and resume the restored routines before ticking');
+    const options = {
+      ...routineHostCallbacks(store), dispatchRemediationFn: remediationDispatcher(rs), retireSessionFn: routineSessionRetirer(store),
+    };
+    // Admission runs on every timer tick; neither Host lane can block the next minute.
+    const admission = reportRoutineTickErrors(rs.admitScheduledOccurrences(options));
+    scheduledStarts ??= runRoutineLane(() => rs.dispatchScheduledStarts(options), 'scheduled-starts').finally(() => { scheduledStarts = null; });
+    routineRetries ??= runRoutineLane(() => rs.retryPendingWork(options), 'retries').finally(() => { routineRetries = null; });
+    if (!waitForWork) return admission;
+    const [fresh, retries] = await Promise.all([scheduledStarts, routineRetries]);
+    return {
+      started: [...fresh.started, ...retries.started],
+      errors: [...admission.errors, ...fresh.errors, ...retries.errors],
+      skipped: [...admission.skipped, ...fresh.skipped, ...retries.skipped],
+      remediationsDispatched: retries.remediationsDispatched,
+    };
+  }
+
+  function assertFleetAdmin(actor, admin, op) {
+    if (!admin || (actor.allowedMachines?.length && !actor.allowedMachines.includes('*'))) {
+      throw new StateStoreError('forbidden', `${op} requires fleet-wide operator/admin authority`);
+    }
+  }
+
+  function assertRoutineMachineScope(routine, actor) {
+    const allowed = actor.allowedMachines;
+    if (routine && allowed?.length && !allowed.includes('*')
+      && (!routine.machineScope?.length || routine.machineScope.some(machine => !allowed.includes(machine)))) {
+      throw new StateStoreError('forbidden', 'Routine is outside the caller’s machine scope');
+    }
+  }
+
+  function callerRoutineMachineScope(actor) {
+    const allowed = actor.allowedMachines;
+    return allowed?.length && !allowed.includes('*') ? [...new Set(allowed)].sort() : null;
+  }
+
+  function assertOccurrenceMachineScope(store, occurrence, actor) {
+    if (!occurrence || !actor.allowedMachines?.length || actor.allowedMachines.includes('*')) return;
+    const session = occurrence.sessionId && store.getSession(occurrence.sessionId);
+    const hostId = occurrence.sessionId ? session?.metadata?.hostId : occurrence.hostId;
+    const host = hostId && store.getHost(hostId);
+    const pendingHostId = session?.metadata?.pendingMigrationTargetHostId;
+    const pendingHost = pendingHostId && store.getHost(pendingHostId);
+    if (!host || (occurrence.sessionId && !session?.machineId) || (pendingHostId && !pendingHost)) {
+      throw new StateStoreError('forbidden', 'Cannot verify the occurrence’s current machine scope');
+    }
+    for (const machineId of [session?.machineId, host.machineId, pendingHost?.machineId].filter(Boolean)) {
+      assertMachineAuthorized(machineId, actor, true);
+    }
   }
 
   function assertOwnedOrAdmin(record, actor, admin, label) {
@@ -1322,6 +1735,15 @@ export function createControlPlane({
     return { sess, hostRec, hostControlService };
   }
 
+  function dispatch(request, actor, heldSessionId = null) {
+    const op = request?.op;
+    if (typeof op === 'string' && (op.startsWith('routines.') || op.startsWith('inbox.'))) {
+      if (routinesDraining) return Promise.resolve({ ok: false, id: request.id ?? null, op, code: 'hub-shutdown', message: 'Gateway is shutting down' });
+      return trackRoutineOperation(() => dispatchRequest(request, actor, null, heldSessionId));
+    }
+    return dispatchRequest(request, actor, null, heldSessionId);
+  }
+
   function requireForumStore() {
     const forum = getForumStore?.();
     const error = !forum && getForumStoreError();
@@ -1476,7 +1898,7 @@ export function createControlPlane({
     });
   }
 
-  async function dispatch(request, actor, heldSessionId = null) {
+  async function dispatchRequest(request, actor, routineCaller = null, heldSessionId = null) {
     try {
       if (!isPlainObject(request)) {
         throw new StateStoreError('invalid-input', 'Control request must be a JSON object');
@@ -1754,6 +2176,7 @@ export function createControlPlane({
             if (Buffer.byteLength(JSON.stringify(params.metadata), 'utf8') > 120 * 1024) {
               throw new StateStoreError('invalid-input', 'metadata exceeds maximum size limit');
             }
+            assertPublicSessionMetadata(params.metadata);
           }
 
           const requestedSessionId = typeof params.sessionId === 'string' && params.sessionId.trim()
@@ -1902,6 +2325,7 @@ export function createControlPlane({
                 op: 'session.create',
                 sessionId: deterministicSessionId,
                 idempotencyKey: idemKey ? `${actor.principal}:${idemKey}` : null,
+                ...(actor === routinesActor ? { recoverSession: true } : {}),
                 title: typeof params.title === 'string' && params.title.trim() ? params.title.trim() : `Session on ${host.hostId}`,
                 model: typeof params.model === 'string' ? params.model : null,
                 owner: actor.principal,
@@ -1920,6 +2344,9 @@ export function createControlPlane({
             if (cachedAfterAck) return cachedAfterAck;
 
             const sessionId = hostReply.sessionId.trim();
+            if (actor === routinesActor && sessionId !== deterministicSessionId) {
+              throw new StateStoreError('host-unreachable', 'AHP Host did not acknowledge the reserved routine session ID');
+            }
             if (deterministicSessionId && sessionId !== deterministicSessionId) {
               throw new StateStoreError('conflict', 'Host did not acknowledge the requested Session ID');
             }
@@ -2097,7 +2524,7 @@ export function createControlPlane({
                   role: host.role,
                   machineId: host.machineId,
                   actor,
-                  request: { op: 'session.close', sessionId },
+                  request: { op: 'session.close', sessionId, terminal: false },
                   timeoutMs: 2000,
                 });
                 if (!hostCloseAck.ok || hostCloseAck.closed !== true || hostCloseAck.sessionId !== sessionId) cleanupPending = true;
@@ -2132,7 +2559,7 @@ export function createControlPlane({
               session,
               host,
               attachments: reserved,
-              deduplicated: false,
+              deduplicated: hostReply.deduplicated === true,
               hostAcknowledged: true,
               ahpProxyPath: `/api/v1/hosts/${encodeURIComponent(host.hostId)}/ahp`,
             };
@@ -2358,10 +2785,11 @@ export function createControlPlane({
             if (!sess) throw new StateStoreError('not-found', `Session not found: ${sid}`);
             assertMachineAuthorized(sess.machineId, actor, admin);
             assertOwnedOrAdmin(sess, actor, admin, `session "${sid}"`);
-            assertForumWorkerAuthority(sid, { resume: true });
-            if (sess.status === 'closed') {
-              throw new StateStoreError('conflict', `Session "${sid}" is closed (terminal) and cannot be resumed; start a new session instead`);
+            if (sess.status === 'closed' || sess.metadata?.hostClosePending === true
+              || (sess.status === 'draining' && sess.metadata?.hostCloseAcknowledged === true)) {
+              throw new StateStoreError('conflict', `Session "${sid}" is closed or closing and cannot be resumed; start a new session instead`);
             }
+            assertForumWorkerAuthority(sid, { resume: true });
             const sourceHostId = typeof sess.metadata?.hostId === 'string' ? sess.metadata.hostId.trim() : null;
             const pendingTargetHostId = typeof sess.metadata?.pendingMigrationTargetHostId === 'string' && sess.metadata.pendingMigrationTargetHostId.trim()
               ? sess.metadata.pendingMigrationTargetHostId.trim()
@@ -2518,6 +2946,7 @@ export function createControlPlane({
               migrationStateTransferred: false,
               migrationTransferId: null,
               hostSuspended: false,
+              hostCloseAcknowledged: false,
               ...(migrating ? {
                 hostId: hostRec.hostId,
                 computeId: hostRec.computeId || hostRec.hostId,
@@ -2651,7 +3080,40 @@ export function createControlPlane({
             const sess = store.getSession(sid);
             if (!sess) throw new StateStoreError('not-found', `Session not found: ${sid}`);
             assertMachineAuthorized(sess.machineId, actor, admin);
+            if (routineCaller) assertMachineAuthorized(sess.machineId, routineCaller, true);
             assertOwnedOrAdmin(sess, actor, admin, `session "${sid}"`);
+            const hostId = typeof sess.metadata?.hostId === 'string' ? sess.metadata.hostId.trim() : null;
+            const pendingTarget = typeof sess.metadata?.pendingMigrationTargetHostId === 'string' ? sess.metadata.pendingMigrationTargetHostId.trim() : null;
+            const targetsToClose = closeTargetIds(sess);
+            let remaining = targetsToClose;
+            const requireHostAck = actor === routinesActor || (sess.provider === 'ahp' && Boolean(hostId)) || Boolean(pendingTarget);
+            for (const id of targetsToClose) {
+              const host = store.getHost(id);
+              if (!host) continue;
+              assertMachineAuthorized(host.machineId, actor, admin);
+              if (routineCaller) assertMachineAuthorized(host.machineId, routineCaller, true);
+              assertOwnedOrAdmin(host, actor, admin, `host "${host.hostId}"`);
+            }
+            const notifyHostClose = async () => {
+              if (sess.status === 'draining' && sess.metadata?.hostCloseAcknowledged === true) {
+                remaining = [];
+                return true;
+              }
+              if (!targetsToClose.length && requireHostAck && !force) {
+                throw new StateStoreError('host-close-unconfirmed', `AHP Host did not confirm closure of session "${sid}"`);
+              }
+              const { remaining: unclosed, errors } = await closeSessionHosts(store, store.getSession(sid), actor, admin, targetsToClose);
+              remaining = unclosed;
+              for (const id of remaining) {
+                const ack = errors.get(id);
+                if (!force && (requireHostAck || ack?.code === 'close-failed')) {
+                  const code = ack?.code === 'close-failed' ? 'host-close-failed'
+                    : id === pendingTarget ? 'host-unreachable' : 'host-close-unconfirmed';
+                  throw new StateStoreError(code, `AHP Host "${id}" did not confirm closure of session "${sid}": ${ack?.message || 'no reply'}`);
+                }
+              }
+              return targetsToClose.length > 0 && remaining.length === 0;
+            };
             if (sess.status === 'closed') {
               return { ...await reconcileClosedHosts(store, sess, actor, admin), closed: true, deduplicated: true, releasedClaims: [], detachedVenueIds: [] };
             }
@@ -2718,48 +3180,55 @@ export function createControlPlane({
               });
             }
 
-            // Re-read open claims AFTER Venue drain so any claim that became dirty mid-drain blocks closure!
-            const openClaimsAfterDrain = checkBlockingClaims();
+            checkBlockingClaims();
+            if (targetsToClose.length || requireHostAck) {
+              const latest = store.getSession(sid);
+              if (latest.status !== 'draining' || latest.metadata?.hostClosePending !== true) {
+                // Persist intent before the RPC: a lost reply must not let a Host restart rehydrate the worker.
+                store.updateSessionStatus(sid, { status: 'draining', metadata: { hostClosePending: true } });
+              }
+            }
+            const hostCloseAcknowledged = await notifyHostClose();
+            // A late claim update must not permit release or make Host reconciliation restart a stopped worker.
+            let claimsAfterClose;
+            try {
+              claimsAfterClose = checkBlockingClaims();
+            } catch (err) {
+              if (hostCloseAcknowledged) {
+                const latest = store.getSession(sid) || sess;
+                store.updateSessionStatus(sid, { status: 'draining', metadata: { ...latest.metadata, hostCloseAcknowledged: true } });
+              }
+              throw err;
+            }
             const releaseClean = params.releaseCleanClaims !== false;
             const releasedClaims = [];
-            for (const c of openClaimsAfterDrain) {
+            for (const c of claimsAfterClose) {
               if (force || releaseClean) {
                 const rel = store.releaseClaim(c.claimId, { force, reason });
                 releasedClaims.push(rel);
               }
             }
 
-            // Notify Host (and any pending migration target Host) to tear down in-memory session handles.
-            // Require confirmed teardown of a pending migration target before marking the session closed (unless force=true).
-            const pendingCloseTarget = typeof sess.metadata?.pendingMigrationTargetHostId === 'string' && sess.metadata.pendingMigrationTargetHostId.trim()
-              ? sess.metadata.pendingMigrationTargetHostId.trim()
-              : null;
-            const targetsToClose = closeTargetIds(sess);
-            const { remaining, errors } = await closeSessionHosts(store, sess, actor, admin, targetsToClose);
-            if (!force && [...errors.values()].some(ack => ack.code === 'close-failed')) {
-              throw new StateStoreError('host-close-failed', `AHP Host did not close Session "${sid}"`);
-            }
-            if (!force && remaining.includes(pendingCloseTarget)) {
-              throw new StateStoreError('host-unreachable', `Pending migration target Host "${pendingCloseTarget}" did not confirm teardown before closing Session "${sid}"`);
-            }
-            const hostClosed = targetsToClose.length > 0 && remaining.length === 0;
+            const latestSess = store.getSession(sid) || sess;
             const closedSess = store.updateSessionStatus(sid, {
               status: 'closed',
-              expectedRevision: sess.revision,
+              expectedRevision: latestSess.revision,
               metadata: {
-                ...(sess.metadata || {}),
-                pendingMigrationTargetHostId: remaining.includes(pendingCloseTarget) ? pendingCloseTarget : null,
+                ...(latestSess.metadata || {}),
+                pendingMigrationTargetHostId: remaining.includes(pendingTarget) ? pendingTarget : null,
                 closedAt: new Date().toISOString(),
                 closeReason: reason,
+                hostClosePending: false,
+                ...(hostCloseAcknowledged ? { hostCloseAcknowledged } : {}),
                 suspendedVenues: [],
                 suspendedVenueIds: [],
               },
-            }, { hostClosed, pendingHostCloseIds: remaining });
+            }, { hostClosed: hostCloseAcknowledged, pendingHostCloseIds: remaining });
             emitChange('session.closed', { sessionId: sid, detachedVenueIds, releasedClaimCount: releasedClaims.length });
             return {
               session: closedSess,
               closed: true,
-              hostClosed,
+              hostClosed: hostCloseAcknowledged,
               detachedVenueIds,
               releasedClaims,
             };
@@ -2789,7 +3258,11 @@ export function createControlPlane({
           function currentChatTarget() {
             const target = resolveChatHost(store, sid, actor, admin);
             assertForumWorkerAuthority(sid);
-            if (target.sess.status === 'closed' || target.sess.status === 'suspended') {
+            if (routineCaller) {
+              assertMachineAuthorized(target.sess.machineId, routineCaller, true);
+              assertMachineAuthorized(target.hostRec.machineId, routineCaller, true);
+            }
+            if (target.sess.status === 'closed' || target.sess.status === 'suspended' || target.sess.metadata?.hostClosePending === true) {
               throw new StateStoreError('conflict', `Session "${sid}" is ${target.sess.status}; resume it before sending messages`);
             }
             return target;
@@ -2804,7 +3277,8 @@ export function createControlPlane({
             role: hostRec.role,
             machineId: hostRec.machineId,
             actor,
-            request: { op: 'session.send', sessionId: sid, text: params.text, wait, timeoutMs, idempotencyKey: scopedIdempotencyKey },
+            request: { op: 'session.send', sessionId: sid, text: params.text, wait, timeoutMs, idempotencyKey: scopedIdempotencyKey,
+              ...(actor === routinesActor ? { requireAcknowledgement: true } : {}) },
             timeoutMs: wait ? timeoutMs + 5000 : 5000,
             maxReplyBytes: MAX_CONTROL_REPLY_BYTES,
             sendUnderLock: send => withSessionLifecycleLock(sid, () => {
@@ -3967,6 +4441,133 @@ export function createControlPlane({
           emitChange('claim.transferred', { fromClaimId: params.claimId, toClaimId: result.claim.claimId, toSessionId: params.toSessionId });
           break;
         }
+        case 'routines.register': {
+          if (!admin) throw new StateStoreError('forbidden', 'routines.register requires operator/admin authority');
+          const rs = routineStore(store);
+          assertRoutineMachineScope(params.routineId && rs.getRoutine(params.routineId), actor);
+          result = rs.registerRoutine({
+            ...params, owner: actor.principal, machineScope: callerRoutineMachineScope(actor),
+          });
+          break;
+        }
+        case 'routines.graduate': {
+          if (!admin) throw new StateStoreError('forbidden', 'routines.graduate requires operator/admin authority');
+          const rs = routineStore(store);
+          result = rs.graduateThreadToRoutine({
+            ...params, approvedBy: actor.principal, machineScope: callerRoutineMachineScope(actor),
+          });
+          assertRoutineMachineScope(result, actor);
+          break;
+        }
+        case 'routines.startOccurrence': {
+          if (!admin) throw new StateStoreError('forbidden', 'routines.startOccurrence requires operator/admin authority');
+          const rs = routineStore(store);
+          const { routineId, scheduleSlotKey, idempotencyKey } = params;
+          assertRoutineMachineScope(rs.getRoutine(routineId), actor);
+          result = await rs.startOccurrence({ routineId, scheduleSlotKey, idempotencyKey, ...routineHostCallbacks(store, actor), recoverStart: true });
+          break;
+        }
+        case 'routines.evaluateOccurrence': {
+          if (!admin) throw new StateStoreError('forbidden', 'routines.evaluateOccurrence requires operator/admin authority');
+          const rs = routineStore(store);
+          const { occurrenceId, executionRevision, artifactRevision, evidence } = params;
+          if (!Number.isSafeInteger(executionRevision) || executionRevision < 1
+            || !Number.isSafeInteger(artifactRevision) || artifactRevision < 1 || !isPlainObject(evidence?.checks)
+            || (evidence.evidenceId !== undefined && (typeof evidence.evidenceId !== 'string' || !evidence.evidenceId.trim() || evidence.evidenceId.length > 256))
+            || Object.values(evidence.checks).some(status => !['passed', 'failed', 'pending', 'unavailable'].includes(status))) {
+            throw new StateStoreError('invalid-input', 'Submit positive revisions and a checks object with supported observation states');
+          }
+          const authorizeOccurrence = occ => assertOccurrenceMachineScope(store, occ, actor);
+          result = await rs.evaluateOccurrence({
+            occurrenceId, executionRevision, artifactRevision,
+            evidence: { checks: evidence.checks, ...(evidence.evidenceId ? { evidenceId: evidence.evidenceId.trim() } : {}) },
+            authorizeOccurrence, evaluateFn: evaluateRoutineEvidence,
+            dispatchRemediationFn: remediationDispatcher(rs, actor), retireSessionFn: routineSessionRetirer(store, actor),
+          });
+          break;
+        }
+        case 'routines.tick': {
+          assertFleetAdmin(actor, admin, op);
+          result = await tickRoutines();
+          break;
+        }
+        case 'routines.retryRemediationDelivery': {
+          assertFleetAdmin(actor, admin, op);
+          result = await routineStore(store).retryRemediationDelivery(params.occurrenceId);
+          break;
+        }
+        case 'routines.recovery.status': {
+          assertFleetAdmin(actor, admin, op);
+          const recovery = getRoutinesStoreForInspection?.(false)?.getRecoveryStatus();
+          result = recovery ?? { phase: 'not-required', paused: false, occurrences: [] };
+          break;
+        }
+        case 'routines.recovery.reconcile': {
+          assertFleetAdmin(actor, admin, op);
+          result = routineStore(store).reconcileRecovery({ ...params, operator: actor.principal });
+          break;
+        }
+        case 'routines.recovery.resume': {
+          assertFleetAdmin(actor, admin, op);
+          result = routineStore(store).resumeRecovery({ recoveryId: params.recoveryId, operator: actor.principal });
+          break;
+        }
+        case 'inbox.upsert': {
+          assertFleetAdmin(actor, admin, op);
+          if (typeof params.itemId === 'string' && /^forum-(?:thread|card):/u.test(params.itemId.trim())) {
+            throw new StateStoreError('forbidden', 'Forum Inbox items are derived from the Forum store');
+          }
+          result = routineStore(store).upsertInboxItem(params);
+          break;
+        }
+        case 'inbox.query': {
+          if (actor.allowedMachines?.length && !actor.allowedMachines.includes('*')) {
+            throw new StateStoreError('forbidden', 'The fleet Inbox does not support machine-scoped queries');
+          }
+          syncForumInbox(store);
+          const rs = getRoutinesStoreForInspection?.(false);
+          result = rs ? rs.queryInbox(params) : queryEmptyInbox(params);
+          break;
+        }
+        case 'inbox.answerSteeringCard': {
+          assertFleetAdmin(actor, admin, op);
+          const { cardId, actionId, text } = params;
+          const canonical = lookupForumCard(cardId);
+          if (canonical) {
+            if (params.answers === undefined && !canonical.answer) {
+              throw new StateStoreError('invalid-input', 'Supply structured answers for this Forum Steering Card');
+            }
+            const answers = params.answers ?? Object.fromEntries(Object.entries(canonical.answer?.answers ?? {})
+              .flatMap(([id, answer]) => [[id, answer.value], ...(answer.note ? [[`${id}_note`, answer.note]] : [])]));
+            const reply = await dispatchRequest({ op: 'forum.steeringCards.answer', params: { cardId, answers } }, actor);
+            if (!reply.ok || !reply.result?.applied) {
+              throw new StateStoreError(reply.code || 'steering-not-applied', reply.message || reply.result?.staleReason || 'Forum answer has not been applied');
+            }
+            result = reply.result;
+            break;
+          }
+          const inbox = routineStore(store);
+          if (inbox.hasForumCardProjection(cardId)) throw new StateStoreError('forum-unavailable', 'The Forum Steering Card cannot be inspected');
+          result = inbox.answerSteeringCard({ cardId, actionId, text, answeredBy: actor.principal });
+          emitChange('inbox.steering-card.answered', { cardId: result.cardId, threadId: result.threadId });
+          break;
+        }
+        case 'inbox.advanceSteeringTriage': {
+          assertFleetAdmin(actor, admin, op);
+          const { answeredCardId } = params;
+          const canonical = lookupForumCard(answeredCardId);
+          if (canonical) {
+            if (canonical.answer?.applied !== true) throw new StateStoreError('conflict', 'Apply the Forum answer before advancing');
+            syncForumInbox(store);
+            const { items, snapshotRev } = routineStore(store).queryInbox({ onlySteeringCards: true, limit: 1 });
+            result = { answeredCardId, nextCard: items[0] || null, snapshotRev };
+          } else {
+            const inbox = routineStore(store);
+            if (inbox.hasForumCardProjection(answeredCardId)) throw new StateStoreError('forum-unavailable', 'The Forum Steering Card cannot be inspected');
+            result = inbox.advanceSteeringCardTriage(answeredCardId);
+          }
+          break;
+        }
         case 'forum.threads.create': {
           if (store.readOnly || store.standby) {
             throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing forum mutation');
@@ -4551,7 +5152,7 @@ export function createControlPlane({
 
       return { ok: true, id: request.id ?? null, op, result };
     } catch (err) {
-      const code = err instanceof StateStoreError || err instanceof ForumStoreError ? err.code : 'internal-error';
+      const code = err instanceof StateStoreError || err instanceof ForumStoreError || err?.name === 'RoutinesStoreError' ? err.code : 'internal-error';
       return {
         ok: false,
         id: request?.id ?? null,
@@ -4632,6 +5233,9 @@ export function createControlPlane({
   return {
     operations: CONTROL_OPERATIONS,
     dispatch,
+    tickRoutines,
+    stopRoutineAdmission: () => { routinesDraining = true; },
+    drainRoutines: () => Promise.allSettled([...routineOperations]),
     authorizeHostTunnel,
     createStreamSession,
     subscribeEvents,

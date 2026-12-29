@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { createGatewayStateClient } from './state-client.mjs';
+import { assertPublicSessionMetadata } from './state-service.mjs';
 import { createGatewayStateStore, restoreGatewayStateBackup } from './state-store.mjs';
 
 function parseOptionalJson(raw, flagName) {
@@ -40,7 +41,8 @@ export async function runGatewayStateCli(subArgs, flags, { resolvePipe }) {
     if (typeof flags['state-file'] !== 'string' || !subArgs[1]) {
       throw new Error('Usage: gateway state restore <backup.json> --state-file <new-state.json> [--forum-store-path <new-forum.sqlite>]');
     }
-    const restored = restoreGatewayStateBackup({ backupPath: subArgs[1], statePath: flags['state-file'], forumStorePath: flags['forum-store-path'] });
+    const restored = restoreGatewayStateBackup({ backupPath: subArgs[1], statePath: flags['state-file'],
+      forumStorePath: flags['forum-store-path'], routinesStorePath: flags['routines-store-path'] });
     console.log(JSON.stringify(restored, null, 2));
     return;
   }
@@ -83,7 +85,8 @@ export async function runGatewayStateCli(subArgs, flags, { resolvePipe }) {
 
       case 'backup':
         output = localStore
-          ? localStore.createBackup(flags.reason || 'cli', { forumStorePath: flags['forum-store-path'] })
+          ? localStore.createBackup(flags.reason || 'cli', { forumStorePath: flags['forum-store-path'],
+            routinesStorePath: flags['routines-store-path'] ? resolve(flags['routines-store-path']) : undefined })
           : await client.createBackup(flags.reason || 'cli');
         break;
 
@@ -107,7 +110,9 @@ export async function runGatewayStateCli(subArgs, flags, { resolvePipe }) {
         });
         break;
 
-      case 'session-upsert':
+      case 'session-upsert': {
+        const metadata = flags['metadata-json'] ? parseOptionalJson(flags['metadata-json'], 'metadata-json') : undefined;
+        assertPublicSessionMetadata(metadata);
         output = await target.upsertSession({
           sessionId: flags.id || subArgs[1],
           machineId: flags.machine,
@@ -118,10 +123,11 @@ export async function runGatewayStateCli(subArgs, flags, { resolvePipe }) {
           ...(flags.activity !== undefined ? { activity: flags.activity } : {}),
           ...(flags['worktree-asset'] !== undefined ? { worktreeAssetId: flags['worktree-asset'] } : {}),
           ...(flags['container-id'] !== undefined ? { containerId: flags['container-id'] } : {}),
-          ...(flags['metadata-json'] ? { metadata: parseOptionalJson(flags['metadata-json'], 'metadata-json') } : {}),
+          ...(metadata !== undefined ? { metadata } : {}),
           ...(flags['expected-revision'] !== undefined ? { expectedRevision: parseOptionalInt(flags['expected-revision'], 'expected-revision') } : {}),
         });
         break;
+      }
 
       case 'tasks':
         output = await target.listTasks({
