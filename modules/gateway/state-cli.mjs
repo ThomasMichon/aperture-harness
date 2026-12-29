@@ -38,9 +38,12 @@ export async function runGatewayStateCli(subArgs, flags, { resolvePipe }) {
     );
   }
   if (sub === 'restore') {
-    if (!flags['state-file'] || !flags['backup-file']) throw new Error('State restore requires --state-file and --backup-file');
+    const backupPath = flags['backup-file'] ?? subArgs[1];
+    if (typeof flags['state-file'] !== 'string' || typeof backupPath !== 'string') {
+      throw new Error('Usage: gateway state restore <backup.json> --state-file <new-state.json> [--agenda-store-path <path>] [--forum-store-path <path>]');
+    }
     const output = restoreGatewayStateBackup({
-      statePath: flags['state-file'], backupPath: flags['backup-file'], agendaStorePath: agendaStorePath ? resolve(agendaStorePath) : undefined,
+      statePath: flags['state-file'], backupPath, agendaStorePath, forumStorePath: flags['forum-store-path'],
     });
     console.log(JSON.stringify(output, null, 2));
     return;
@@ -84,7 +87,9 @@ export async function runGatewayStateCli(subArgs, flags, { resolvePipe }) {
 
       case 'backup':
         output = localStore
-          ? localStore.createBackup(flags.reason || 'cli', { agendaStorePath: agendaStorePath ? resolve(agendaStorePath) : undefined })
+          ? localStore.createBackup(flags.reason || 'cli', {
+            agendaStorePath: agendaStorePath ? resolve(agendaStorePath) : undefined, forumStorePath: flags['forum-store-path'],
+          })
           : await client.createBackup(flags.reason || 'cli');
         break;
 

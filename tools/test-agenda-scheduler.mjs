@@ -1505,7 +1505,7 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
           const req = JSON.parse(chunk.toString('utf8'));
           assert.equal(req.op, 'session.suspend');
           assert.equal(req.sessionId, 'worker');
-          stream.write(Buffer.from(`${JSON.stringify({ ok: true, suspended: true })}\n`));
+          stream.write(Buffer.from(`${JSON.stringify({ ok: true, suspended: true, sessionId: req.sessionId })}\n`));
         });
         return { ok: true };
       },
@@ -1644,11 +1644,14 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
       const dispatch = hub.agendaScheduler.dispatchNext(options);
       const backup = await client.createBackup('agenda');
       assert.ok(existsSync(backup.agendaBackupPath));
+      assert.ok(existsSync(backup.forumBackupPath));
       const freshPath = join(root, 'fresh.json');
       const incomplete = join(root, 'missing-sidecar.json');
       writeFileSync(incomplete, readFileSync(backup.backupPath));
+      writeFileSync(`${incomplete}.forum.sqlite`, readFileSync(backup.forumBackupPath));
       assert.throws(() => restoreGatewayStateBackup({ backupPath: incomplete, statePath: freshPath }), /matching Agenda snapshot/u);
       const restored = restoreGatewayStateBackup({ backupPath: backup.backupPath, statePath: freshPath });
+      assert.ok(existsSync(restored.forumStorePath));
       assert.throws(() => restoreGatewayStateBackup({ backupPath: backup.backupPath, statePath: freshPath }), { code: 'conflict' });
       const agenda = openAgendaScheduler(restored.agendaStorePath);
       try {

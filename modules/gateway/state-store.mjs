@@ -15,40 +15,60 @@ import {
 } from './state-assets.mjs';
 import { createAhpControlOps } from './state-ahp.mjs';
 import { createWorkRoutingOps } from './state-work.mjs';
+import { snapshotForumDatabase } from './forum-store.mjs';
 
 export const GATEWAY_STATE_SCHEMA_VERSION = SUPPORTED_STATE_SCHEMA_VERSION;
 
-export function restoreGatewayStateBackup({ backupPath, statePath, agendaStorePath = `${statePath}.agenda.sqlite` }) {
+export function restoreGatewayStateBackup({ backupPath, statePath, agendaStorePath, forumStorePath }) {
   const source = resolve(backupPath);
   const target = resolve(statePath);
-  const agendaTarget = resolve(agendaStorePath);
+  const agendaTarget = agendaStorePath ? resolve(agendaStorePath) : `${target}.agenda.sqlite`;
+  const forumTarget = forumStorePath ? resolve(forumStorePath) : `${target}.forum.sqlite`;
+  assertNotSymlink(source, 'backup file');
   const doc = JSON.parse(readFileSync(source, 'utf8').replace(/^\uFEFF/u, ''));
   const schemaVersion = doc?.schemaVersion ?? 0;
   if (!isPlainObject(doc) || !Number.isInteger(schemaVersion)
     || (doc.schemaVersion != null && schemaVersion < 1) || schemaVersion > GATEWAY_STATE_SCHEMA_VERSION) {
-    throw new StateStoreError('invalid-input', 'Backup does not contain a supported Gateway state snapshot');
+    throw new StateStoreError('invalid-backup', 'Backup does not contain a supported Gateway state snapshot');
+  }
+  const { gatewayBackup, agendaSnapshotRequired, ...restored } = doc;
+  const forumSource = `${source}.forum.sqlite`;
+  const agendaSource = `${source}.agenda.sqlite`;
+  assertNotSymlink(forumSource, 'Forum backup file');
+  assertNotSymlink(agendaSource, 'Agenda backup file');
+  const hasForum = existsSync(forumSource);
+  if (gatewayBackup?.forumSnapshot === true && !hasForum) {
+    throw new StateStoreError('incomplete-backup', 'The Forum SQLite snapshot must accompany this Gateway state backup');
+  }
+  if ((agendaSnapshotRequired === true || gatewayBackup?.agendaSnapshot === true) && !existsSync(agendaSource)) {
+    throw new StateStoreError('incomplete-backup', 'The Gateway backup requires its matching Agenda snapshot');
   }
   const owner = randomUUID();
   const lockPath = acquireExclusiveStoreLock(target, owner);
   try {
-    if ([target, agendaTarget, `${agendaTarget}-wal`, `${agendaTarget}-shm`, `${agendaTarget}-journal`].some(existsSync)
-      || target === agendaTarget) {
-      throw new StateStoreError('conflict', 'Restore requires fresh Gateway and Agenda destination paths');
+    const paths = [target, ...[agendaTarget, forumTarget].flatMap(path => [path, `${path}-wal`, `${path}-shm`, `${path}-journal`])];
+    if (new Set(paths).size !== paths.length || paths.some(path => lstatSync(path, { throwIfNoEntry: false }))) {
+      throw new StateStoreError('conflict', 'Restore requires distinct, fresh Gateway, Agenda and Forum paths');
     }
-    mkdirSync(dirname(agendaTarget), { recursive: true, mode: 0o700 });
     let hasAgenda;
+    let restoredForum;
     try {
-      hasAgenda = snapshotAgendaFile(`${source}.agenda.sqlite`, agendaTarget);
-      if (doc.agendaSnapshotRequired === true && !hasAgenda) {
-        throw new StateStoreError('invalid-input', 'The Gateway backup requires its matching Agenda snapshot');
+      if (hasForum) {
+        snapshotForumDatabase(forumSource, forumTarget);
+        restoredForum = true;
       }
-      delete doc.agendaSnapshotRequired;
-      writeExclusiveFileAtomic(target, doc, 0o600);
+      if (existsSync(agendaSource)) {
+        mkdirSync(dirname(agendaTarget), { recursive: true, mode: 0o700 });
+        hasAgenda = snapshotAgendaFile(agendaSource, agendaTarget);
+      }
+      writeExclusiveFileAtomic(target, restored, 0o600);
     } catch (error) {
       if (hasAgenda) rmSync(agendaTarget, { force: true });
+      if (restoredForum) rmSync(forumTarget, { force: true });
       throw error;
     }
-    return { statePath: target, ...(hasAgenda && { agendaStorePath: agendaTarget }), schemaVersion };
+    return { statePath: target, ...(hasAgenda && { agendaStorePath: agendaTarget }),
+      ...(restoredForum && { forumStorePath: forumTarget }), schemaVersion, revision: restored.revision };
   } finally {
     releaseExclusiveStoreLock(target, lockPath, owner);
   }
@@ -842,6 +862,11 @@ export function createGatewayStateStore({
     };
   }
 
+  function withWriterLease(fn) {
+    const fence = captureWriterFence();
+    return fence.run(() => fn(fence.assert));
+  }
+
   function writePersistedStateFenced() {
     if (!resolvedPath) return;
     if (!lockPath) {
@@ -1058,7 +1083,10 @@ export function createGatewayStateStore({
     };
   }
 
-  function createBackup(reason = 'manual', { agendaStorePath = resolvedPath && `${resolvedPath}.agenda.sqlite`, snapshotAgenda } = {}) {
+  function createBackup(reason = 'manual', {
+    agendaStorePath = resolvedPath && `${resolvedPath}.agenda.sqlite`, snapshotAgenda,
+    forumStore = null, forumStorePath = resolvedPath && `${resolvedPath}.forum.sqlite`,
+  } = {}) {
     if (!resolvedBackupDir) {
       throw new StateStoreError('invalid-input', 'Backup requires a persistent statePath or backupDir');
     }
@@ -1067,15 +1095,31 @@ export function createGatewayStateStore({
       const backupPath = backupSnapshotPath(`backup-${reason}`);
       mkdirSync(resolvedBackupDir, { recursive: true, mode: 0o700 });
       const agendaBackupPath = `${backupPath}.agenda.sqlite`;
+      const forumBackupPath = `${backupPath}.forum.sqlite`;
       let hasAgenda;
+      let hasForum;
+      let wroteJson;
       try {
+        if (agendaStorePath && agendaStorePath !== ':memory:') assertNotSymlink(agendaStorePath, 'Agenda state file');
+        if (forumStorePath) assertNotSymlink(forumStorePath, 'Forum state file');
         hasAgenda = snapshotAgenda ? snapshotAgenda(agendaBackupPath)
           : agendaStorePath && snapshotAgendaFile(agendaStorePath, agendaBackupPath);
+        if (forumStore || (forumStorePath && existsSync(forumStorePath))) {
+          if (forumStore) forumStore.snapshot(forumBackupPath);
+          else snapshotForumDatabase(forumStorePath, forumBackupPath);
+          hasForum = true;
+        }
         fence.assert();
-        writeFileFn(backupPath, hasAgenda ? { ...doc, agendaSnapshotRequired: true } : doc, 0o600);
-        return { backupPath, ...(hasAgenda && { agendaBackupPath }), schemaVersion: doc.schemaVersion, revision: doc.revision, createdAt: currentIso() };
+        const gatewayBackup = { ...(hasAgenda && { agendaSnapshot: true }), ...(hasForum && { forumSnapshot: true }) };
+        writeFileFn(backupPath, hasAgenda || hasForum ? { ...doc, gatewayBackup } : doc, 0o600);
+        wroteJson = true;
+        fence.assert();
+        return { backupPath, ...(hasAgenda && { agendaBackupPath }), ...(hasForum && { forumBackupPath }),
+          schemaVersion: doc.schemaVersion, revision: doc.revision, createdAt: currentIso() };
       } catch (error) {
         if (hasAgenda) rmSync(agendaBackupPath, { force: true });
+        if (hasForum) rmSync(forumBackupPath, { force: true });
+        if (wroteJson) rmSync(backupPath, { force: true });
         throw error;
       }
     });
@@ -1270,7 +1314,7 @@ export function createGatewayStateStore({
     lifecycleGeneration = undefined,
     agendaAssignmentId = undefined,
     expectedRevision = undefined,
-  }) {
+  }, { forumBound, hostClosed = false, pendingHostCloseIds, compensatedInstantiation = false } = {}) {
     assertWritable();
     assertValidId(sessionId, 'sessionId');
     assertValidEnum(status, SESSION_STATUSES, 'session status');
@@ -1281,6 +1325,10 @@ export function createGatewayStateStore({
     const nowIso = currentIso();
     const patch = {
       status,
+      ...(forumBound !== undefined ? { forumBound } : {}),
+      ...(hostClosed && status === 'closed' ? { hostClosedRevision: existing.revision + 1 } : {}),
+      ...(pendingHostCloseIds !== undefined ? { pendingHostCloseIds } : {}),
+      ...(compensatedInstantiation && status === 'closed' ? { compensatedInstantiationRevision: existing.revision + 1 } : {}),
       ...(activity !== undefined ? { activity: activity === null ? null : String(activity) } : {}),
       ...(title !== undefined ? { title: String(title) } : {}),
       ...(metadata !== undefined ? { metadata: assertBoundedJson(metadata, 'metadata') } : {}),
@@ -1311,6 +1359,18 @@ export function createGatewayStateStore({
     doc.sessions[sessionId] = nextSession;
     commitMutation(() => { doc.sessions[sessionId] = existing; });
     return structuredClone(doc.sessions[sessionId]);
+  }
+
+  function markForumBound(sessionId) {
+    const session = getSession(sessionId);
+    if (!session) throw new StateStoreError('not-found', `Session not found: ${sessionId}`);
+    return session.forumBound ? session : updateSessionStatus(sessionId, { status: session.status }, { forumBound: true });
+  }
+
+  function clearForumBindingMarkerAfterRollback(sessionId, expectedRevision) {
+    const session = getSession(sessionId);
+    if (session?.forumBound !== true || session.revision !== expectedRevision) return;
+    updateSessionStatus(sessionId, { status: session.status, expectedRevision }, { forumBound: false });
   }
 
   function migrateSessionHost(sessionId, {
@@ -1401,6 +1461,7 @@ export function createGatewayStateStore({
     summary,
     assertWritable,
     createBackup,
+    withWriterLease,
     promoteToWriter,
     flush,
     close,
@@ -1411,6 +1472,8 @@ export function createGatewayStateStore({
 
     upsertSession,
     updateSessionStatus,
+    markForumBound,
+    clearForumBindingMarkerAfterRollback,
     migrateSessionHost,
     getSession,
     listSessions,

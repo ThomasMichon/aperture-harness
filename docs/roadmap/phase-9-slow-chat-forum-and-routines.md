@@ -18,6 +18,28 @@ Part of the [Aperture Harness Roadmap](../../ROADMAP.md).
 - Implement source-side sanitized **Execution Attachments** stored in Tier 2 Object Store (honoring Session Logging content exclusions) and quiet-until-ready status chips.
 - Implement first-class **Steering Cards** (`forum_emit_steering_card`) supporting both worker-blocking cards (bound to `executionRevision` + `artifactRevision`, suspending the worker via `sessions.stop` and queueing resume through the bounded scheduler) and standalone cards (bound to `proposalRevision` for sweeps, Routine graduation, and Knowledge promotion).
 
+Forum mutations accept an optional `idempotencyKey`, scoped to the calling principal and operation. Retry with the same key and request to recover the original mutation. If a steer or downgrade reports pending quiescence, the old worker is still bound; retry the request to confirm suspension. A repeated worker-blocking emission without a key retries suspension for the existing pending card. Approvals, attachments, and verification require both the execution and artifact revisions. New contracts require active or idle worker Sessions and do not clear outstanding custody.
+
+To page Thread history, pass `nextCursors` from `forum.threads.get` as `historyCursors` in the next call. A `null` cursor skips that completed history. History includes attachment references, not their contents. The Thread owner or an admin can use `forum.threads.getAttachment` to read the sanitized content from Tier 2 or the Forum snapshot if Tier 2 is unavailable.
+
+The Hub persists accepted worker resume requests in its Forum store for the scheduler. An answer is not applied until its handoff succeeds. Standalone actions require a registered Gateway handler that reads current proposal and target revisions and commits against those revisions, using the card ID to deduplicate retries. If the Forum schema is incompatible, the Hub keeps its other operations available and reports the Forum error in diagnostics.
+
+If the Session or Host changes after worker suspension, re-emit the pending card to confirm suspension again before answering it. If a new artifact invalidates a pending card, answer handoff, or queued resume, Gateway parks the Thread and attempts to stop the old Session. If the Host cannot confirm suspension, retry the attachment with the same key or request the same mode. The Thread becomes runnable once Gateway confirms suspension.
+
+Worker-blocking card emissions must include `sessionId`, `expectedExecutionRevision`, and `expectedArtifactRevision`. Standalone answers apply only if the entire set of target revisions still matches Gateway state.
+
+`forum.steeringCards.list` returns `{ cards, nextCursor }`. Keep the same filters and pass `nextCursor` as `cursor` for the next page. An unanswered card or a pending handoff keeps the Thread awaiting operator action.
+
+Superseding a worker revision retires its pending card handoffs without erasing their answers. A stale standalone answer stays in history but no longer keeps the Thread awaiting operator action.
+
+Steer, admission, and verification leave the Thread awaiting operator action if a card or answer handoff is still outstanding. Before suspending or resuming a Session, the Host checks the command against the current Gateway writer and Session revision.
+
+Plan contracts are read-only. The current Host cannot enforce read-only permissions on an active Session, so Gateway admits Plan contracts without a worker and rejects writable Venue policies. A worker fenced by a downgrade or superseding revision cannot resume with the old grant, even after its Session is no longer active on the Thread. Use a fresh Session for a new Autopilot execution.
+
+Downgrading queued Autopilot work to Plan parks it even when no worker is bound. Admit a new read-only Plan contract before the Thread can queue again.
+
+Verification settles custody only after the worker is quiescent and claims are reconciled with an explicit zero count. If the count is unknown or the worker remains bound, the Thread reports a verified deliverable with unresolved custody.
+
 ### 9.2 — Deterministic Gateway Scheduler, Global Agenda DAG & Budget Governance
 - Implement Gateway's deterministic Global Agenda DAG scheduler over admitted Thread execution contracts: explicit `dependsOn` edges, parent child-success predicates, Venue exclusivity locks, WIP backpressure caps, eligibility-checked **Preempt**, and soft affinity + trusted-provenance `excludeAuthor` separation of duties.
 - Implement pre-dispatch spend reservations across `(threadLineage, routine, fleet)` (covering routing, retries, and child threads), separate non-LLM caps, provider outage circuit breakers, and quota-pressure load shedding.

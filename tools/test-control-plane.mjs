@@ -1130,7 +1130,7 @@ function initTempGitRepo(dir, fileName, content) {
     const res = spawnSync('git', ['-C', dir, ...args], { encoding: 'utf8', windowsHide: true });
     assert.equal(res.status, 0, `git ${args.join(' ')} failed: ${res.stderr || res.stdout}`);
   };
-  runGit(['init', '-q']);
+  runGit(['init', '-q', '--template=']);
   writeFileSync(join(dir, fileName), content, 'utf8');
   runGit(['add', fileName]);
   runGit(['-c', 'user.email=test@example.com', '-c', 'user.name=Aperture Test', 'commit', '-q', '-m', 'Initial commit']);
