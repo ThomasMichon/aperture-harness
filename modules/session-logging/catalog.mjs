@@ -2,7 +2,7 @@ import { chmodSync, closeSync, existsSync, mkdirSync, openSync, statSync } from 
 import { createRequire } from 'node:module';
 import { dirname } from 'node:path';
 import { compressPayload, decompressPayload, SESSION_LOG_SCHEMA_VERSION, sha256Hex } from './codec.mjs';
-import { assertSafeBatchId, assertSafeMetadataId, sanitizeSessionEvent } from './ingest.mjs';
+import { assertSafeBatchId, assertSafeMetadataId, sanitizeSessionEvent, scrubSessionExcerpt } from './ingest.mjs';
 
 export const DEFAULT_CATALOG_RETENTION_DAYS = 90;
 export const DEFAULT_CATALOG_BUDGET_BYTES = 10 * 1024 * 1024 * 1024; // 10 GiB per fleet
@@ -91,7 +91,7 @@ function sanitizeGapDetail(rawDetail, rawBatchId = null) {
     ? rawDetail.trim()
     : (typeof rawBatchId === 'string' ? `batchId=${rawBatchId.trim().slice(0, 110)}` : '');
   if (!candidate) return null;
-  if (!SAFE_GAP_DETAIL_RE.test(candidate) || GAP_SECRET_RE.test(candidate)) return null;
+  if (!SAFE_GAP_DETAIL_RE.test(candidate) || GAP_SECRET_RE.test(candidate) || scrubSessionExcerpt(candidate).redacted) return null;
   return candidate;
 }
 

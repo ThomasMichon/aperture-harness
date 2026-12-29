@@ -27,11 +27,11 @@ const UNTERMINATED_PRIVATE_KEY_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]
 const AUTH_SCHEME_RE = /\b(?:bearer|basic)\s+\S+/giu;
 const URL_PARAM_RE = /([?&#])([^=&#\s]+)=([^&#\s]+)/gu;
 const HEADER_SECRET_RE = /\b(authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token)\s*:\s*[^\r\n]+/giu;
-const QUOTED_KV_SECRET_RE = /(^|[\s,;{(\[])(["']?)([A-Za-z0-9._%-]+)\2(\s*(?:=(?!=)|:(?!\/\/))\s*)(["'])((?:\\.|(?!\5)[^\\])*)\5/gu;
-const UNTERMINATED_QUOTED_KV_SECRET_RE = /(^|[\s,;{(\[])(["']?)([A-Za-z0-9._%-]+)\2(\s*(?:=(?!=)|:(?!\/\/))\s*)(["'])(?:\\.|(?!\5)[^\\])*\\?$/gu;
+const QUOTED_KV_SECRET_RE = /(^|[\s,;{(\[])(["']?)(?:\$[A-Za-z0-9_]+:)?([A-Za-z0-9._%-]+)\2(\s*(?:=(?!=)|:(?!\/\/))\s*)(["'])((?:\\.|(?!\5)[^\\])*)\5/gu;
+const UNTERMINATED_QUOTED_KV_SECRET_RE = /(^|[\s,;{(\[])(["']?)(?:\$[A-Za-z0-9_]+:)?([A-Za-z0-9._%-]+)\2(\s*(?:=(?!=)|:(?!\/\/))\s*)(["'])(?:\\.|(?!\5)[^\\])*\\?$/gu;
 const ESCAPED_QUOTE_CODEPOINT_RE = /\\(?:u002[27]|u\{0*2[27]\}|x2[27])|\\["']/iu;
-const STRUCTURED_KV_CANDIDATE_RE = /(["']?)([A-Za-z0-9._%-]+)\1\s*(?:=|:(?!\/\/))\s*[\[{]/gu;
-const KV_SECRET_ASSIGN_RE = /(^|[\s,;{(\[])(["']?)([A-Za-z0-9._%-]+)\2(\s*(?:=(?!=)|:(?!\/\/))\s*)(["']?)([^,\s;}"'\)\]]+)(["']?)/gu;
+const STRUCTURED_KV_CANDIDATE_RE = /(["']?)(?:\$[A-Za-z0-9_]+:)?([A-Za-z0-9._%-]+)\1\s*(?:=|:(?!\/\/))\s*[\[{]/gu;
+const KV_SECRET_ASSIGN_RE = /(^|[\s,;{(\[])(["']?)(?:\$[A-Za-z0-9_]+:)?([A-Za-z0-9._%-]+)\2(\s*(?:=(?!=)|:(?!\/\/))\s*)(["']?)([^,\s;}"'\)\]]+)(["']?)/gu;
 const SECRET_PARAM_KEY_RE = /(?:token|secret|password|passwd|pwd|apikey|auth|authorization|credential|sig|signature|privatekey|accesskey|sessionkey|cookie)$/u;
 
 function hasStructuredCredentialValue(text) {
@@ -89,6 +89,7 @@ const METADATA_CREDENTIAL_RE = /(?:gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0
 function isSafeMetadataIdentifier(val) {
   if (typeof val !== 'string' || !SAFE_ID_RE.test(val)) return false;
   if (METADATA_CREDENTIAL_RE.test(val)) return false;
+  if (scrubSessionExcerpt(val).redacted) return false;
   for (const re of SCRUB_PATTERNS) {
     re.lastIndex = 0;
     if (re.test(val)) return false;
@@ -526,6 +527,7 @@ export function markSourceTerminal({ spoolDir, sourceId, sourcePath, scopeKey = 
 export function isTerminalBoundaryAccounted(spoolDir, sourceId, scopeKey = 'default') {
   const safeScope = assertSafeId(scopeKey || 'default', 'scopeKey');
   const cur = loadSourceCursor(spoolDir, sourceId, safeScope);
+  if (cur.terminalRetired === true) return true;
   if (cur.terminalPosition === null || cur.terminalPosition === undefined) return false;
   if (cur.sourceGeneration !== cur.terminalGeneration) return false;
   if (cur.byteOffset < cur.terminalPosition) return false;
@@ -971,7 +973,25 @@ function pruneProducerSpoolUnlocked(spoolDir, {
           && typeof cdoc.sourceId === 'string'
           && isTerminalBoundaryAccounted(spoolDir, cdoc.sourceId, cdoc.scopeKey || 'default')
         ) {
-          rmSync(cf.full, { force: true });
+          if (cdoc.cleanupConfirmed === true) {
+            rmSync(cf.full, { force: true });
+          } else if (cdoc.terminalRetired !== true) {
+            // Compact settled terminal cursor into a tiny receipt preserving terminal accounting
+            // until the source owner confirms cleanup!
+            writeVersionedStateDurable(cf.full, {
+              schemaVersion: SESSION_LOG_SCHEMA_VERSION,
+              sourceId: cdoc.sourceId,
+              scopeKey: cdoc.scopeKey || 'default',
+              sourceGeneration: cdoc.sourceGeneration,
+              terminalGeneration: cdoc.terminalGeneration,
+              terminalPosition: cdoc.terminalPosition,
+              byteOffset: cdoc.terminalPosition,
+              acknowledgedThroughOffset: cdoc.terminalPosition,
+              terminalRetired: true,
+              pendingGaps: [],
+              gaps: [],
+            });
+          }
           totalBytes = computeTotalBytes();
         }
       } catch { /* Leave unreadable cursor intact. */ }
