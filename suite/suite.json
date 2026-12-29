@@ -34,6 +34,13 @@
         "class": "durable",
         "scope": "user-home",
         "description": "Operator-owned ~/.aperture configuration and key material"
+      },
+      {
+        "id": "session-logging-spool",
+        "path": "session-logging",
+        "class": "cache",
+        "scope": "suite-runtime",
+        "description": "Local crash-safe session-logging cursors and bounded Zstd delta spool outside immutable slots"
       }
     ],
     "systemDeps": [
@@ -156,6 +163,15 @@
       "entrypoint": "modules/ahp/cli.mjs",
       "commands": [
         "ahp"
+      ]
+    },
+    {
+      "id": "session-log",
+      "kind": "command",
+      "runtime": "node",
+      "entrypoint": "modules/session-logging/cli.mjs",
+      "commands": [
+        "session-log"
       ]
     },
     {
