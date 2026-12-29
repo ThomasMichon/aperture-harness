@@ -919,39 +919,46 @@ export async function startProductionAhpHost({
 
   async function resumeManagedSession(targetSessionId, { config = {}, publish = false } = {}) {
     if (inFlightResumes.has(targetSessionId)) {
-      const joined = await inFlightResumes.get(targetSessionId);
-      if (publish && !joined.published) {
-        const pub = await host.publishSession(targetSessionId);
-        joined.sessionUri = pub?.resource || pub?.sessionUri || joined.sessionUri;
-        joined.published = true;
+      const prev = inFlightResumes.get(targetSessionId);
+      if (!publish) return await prev;
+      const pubRun = (async () => {
+        const joined = await prev;
+        if (!joined.published) {
+          const pub = await host.publishSession(targetSessionId);
+          joined.sessionUri = pub?.resource || pub?.sessionUri || joined.sessionUri;
+          joined.published = true;
+        }
+        return joined;
+      })();
+      inFlightResumes.set(targetSessionId, pubRun);
+      try {
+        return await pubRun;
+      } finally {
+        if (inFlightResumes.get(targetSessionId) === pubRun) inFlightResumes.delete(targetSessionId);
       }
-      return joined;
     }
     const run = (async () => {
       await ensureHostReady();
-      // Verify central Gateway ownership before resuming so a reconnecting Window on a former source
-      // Host cannot resurrect a session that has already migrated or has a pending migration elsewhere.
-      try {
-        const central = await controlClient.call('sessions.get', { sessionId: targetSessionId });
-        if (central) {
-          if (central.status === 'closed') {
-            throw new Error(`Session "${targetSessionId}" is closed and cannot be resumed on "${hostId}"`);
-          }
-          const pendingTarget = typeof central.metadata?.pendingMigrationTargetHostId === 'string' && central.metadata.pendingMigrationTargetHostId.trim()
-            ? central.metadata.pendingMigrationTargetHostId.trim()
-            : null;
-          if (pendingTarget && pendingTarget !== hostId) {
-            throw new Error(`Session "${targetSessionId}" is migrating to "${pendingTarget}"; refusing resume on "${hostId}"`);
-          }
-          const ownerHost = typeof central.metadata?.hostId === 'string' && central.metadata.hostId.trim()
-            ? central.metadata.hostId.trim()
-            : null;
-          if (ownerHost && ownerHost !== hostId && pendingTarget !== hostId) {
-            throw new Error(`Session "${targetSessionId}" is owned by Host "${ownerHost}"; refusing resume on "${hostId}"`);
-          }
+      // Verify central Gateway ownership via sessions.list before resuming so a reconnecting Window
+      // on a former source Host cannot resurrect a session that has migrated or is migrating elsewhere.
+      const allSessions = await controlClient.call('sessions.list', {});
+      const central = Array.isArray(allSessions) ? allSessions.find(s => s && s.sessionId === targetSessionId) : null;
+      if (central) {
+        if (central.status === 'closed') {
+          throw new Error(`Session "${targetSessionId}" is closed and cannot be resumed on "${hostId}"`);
         }
-      } catch (err) {
-        if (err?.code !== 'not-found') throw err;
+        const pendingTarget = typeof central.metadata?.pendingMigrationTargetHostId === 'string' && central.metadata.pendingMigrationTargetHostId.trim()
+          ? central.metadata.pendingMigrationTargetHostId.trim()
+          : null;
+        if (pendingTarget && pendingTarget !== hostId) {
+          throw new Error(`Session "${targetSessionId}" is migrating to "${pendingTarget}"; refusing resume on "${hostId}"`);
+        }
+        const ownerHost = typeof central.metadata?.hostId === 'string' && central.metadata.hostId.trim()
+          ? central.metadata.hostId.trim()
+          : null;
+        if (ownerHost && ownerHost !== hostId && pendingTarget !== hostId) {
+          throw new Error(`Session "${targetSessionId}" is owned by Host "${ownerHost}"; refusing resume on "${hostId}"`);
+        }
       }
       let resumedRef = null;
       const tools = buildControlToolsForSession({

@@ -1498,80 +1498,107 @@ export function createControlPlane({
               : hostRec.service;
 
             let migratedState = null;
-            const alreadyTransferredToTarget = Boolean(migrating && pendingTargetHostId === hostRec.hostId);
-            if (migrating && !alreadyTransferredToTarget) {
-              const sourceHostRec = sourceHostId ? store.getHost(sourceHostId) : null;
-              if (params.skipStateTransfer === true) {
-                if (sess.metadata?.hostSuspended !== true) {
-                  if (!sourceHostRec) {
-                    throw new StateStoreError('host-suspend-failed', `Source AHP Host "${sourceHostId || 'unknown'}" has not confirmed suspension and is unavailable for skipStateTransfer migration`);
-                  }
-                  assertMachineAuthorized(sourceHostRec.machineId, actor, admin);
-                  const srcCtrl = typeof sourceHostRec.metadata?.controlService === 'string' && sourceHostRec.metadata.controlService.trim()
-                    ? sourceHostRec.metadata.controlService.trim()
-                    : sourceHostRec.service;
-                  const srcSusp = await requestProviderJsonRpc({
-                    service: srcCtrl,
-                    role: sourceHostRec.role,
-                    machineId: sourceHostRec.machineId,
-                    actor,
-                    request: { op: 'session.suspend', sessionId: sid },
-                    timeoutMs: 5000,
-                  });
-                  if (srcSusp.ok !== true) {
-                    throw new StateStoreError('host-suspend-failed', `Source AHP Host "${sourceHostRec.hostId}" did not confirm suspension before skipStateTransfer migration: ${srcSusp.message || 'no reply'}`);
-                  }
-                }
-              } else {
-                if (!sourceHostRec) {
-                  throw new StateStoreError('not-found', `Source AHP Host "${sourceHostId}" not found for state export; pass skipStateTransfer: true if state is already present on "${hostRec.hostId}"`);
-                }
-                assertMachineAuthorized(sourceHostRec.machineId, actor, admin);
-                const sourceControlService = typeof sourceHostRec.metadata?.controlService === 'string' && sourceHostRec.metadata.controlService.trim()
-                  ? sourceHostRec.metadata.controlService.trim()
-                  : sourceHostRec.service;
-                const exported = await requestProviderJsonRpc({
-                  service: sourceControlService,
-                  role: sourceHostRec.role,
-                  machineId: sourceHostRec.machineId,
-                  actor,
-                  request: { op: 'session.state.export', sessionId: sid },
-                  timeoutMs: 30_000,
-                  maxReplyBytes: 24 * 1024 * 1024,
-                });
-                if (!exported.ok || !Array.isArray(exported.files)) {
-                  throw new StateStoreError('host-unreachable', `Failed exporting session state from "${sourceHostRec.hostId}": ${exported.message || 'unknown error'}`);
-                }
-                const imported = await requestProviderJsonRpc({
-                  service: hostControlService,
-                  role: hostRec.role,
-                  machineId: hostRec.machineId,
-                  actor,
-                  request: {
-                    op: 'session.state.import',
-                    sessionId: sid,
-                    files: exported.files,
-                    ...(typeof exported.bundleSha256 === 'string' ? { bundleSha256: exported.bundleSha256 } : {}),
-                  },
-                  timeoutMs: 30_000,
-                });
-                if (!imported.ok) {
-                  throw new StateStoreError('host-unreachable', `Failed importing session state onto "${hostRec.hostId}": ${imported.message || 'unknown error'}`);
-                }
-                migratedState = { fileCount: imported.written ?? exported.files.length, totalBytes: imported.totalBytes ?? exported.totalBytes ?? 0 };
-              }
-            }
-
+            const alreadyTransferredToTarget = Boolean(
+              migrating
+              && pendingTargetHostId === hostRec.hostId
+              && sess.metadata?.migrationStateTransferred === true,
+            );
             if (migrating && pendingTargetHostId !== hostRec.hostId) {
-              // Durably fence the pending migration destination BEFORE invoking session.resume on targetHost
-              // so a lost acknowledgement cannot allow resuming a duplicate runtime on the source Host.
+              // Durably fence the pending migration destination BEFORE exporting state from sourceHost
+              // so a reconnecting client cannot resume the source Host while transfer is in flight.
               store.updateSessionStatus(sid, {
                 status: 'suspended',
                 metadata: {
                   ...(store.getSession(sid)?.metadata || {}),
                   pendingMigrationTargetHostId: hostRec.hostId,
+                  migrationStateTransferred: false,
                 },
               });
+            }
+            if (migrating && !alreadyTransferredToTarget) {
+              const sourceHostRec = sourceHostId ? store.getHost(sourceHostId) : null;
+              try {
+                if (params.skipStateTransfer === true) {
+                  if (sess.metadata?.hostSuspended !== true) {
+                    if (!sourceHostRec) {
+                      throw new StateStoreError('host-suspend-failed', `Source AHP Host "${sourceHostId || 'unknown'}" has not confirmed suspension and is unavailable for skipStateTransfer migration`);
+                    }
+                    assertMachineAuthorized(sourceHostRec.machineId, actor, admin);
+                    const srcCtrl = typeof sourceHostRec.metadata?.controlService === 'string' && sourceHostRec.metadata.controlService.trim()
+                      ? sourceHostRec.metadata.controlService.trim()
+                      : sourceHostRec.service;
+                    const srcSusp = await requestProviderJsonRpc({
+                      service: srcCtrl,
+                      role: sourceHostRec.role,
+                      machineId: sourceHostRec.machineId,
+                      actor,
+                      request: { op: 'session.suspend', sessionId: sid },
+                      timeoutMs: 5000,
+                    });
+                    if (srcSusp.ok !== true) {
+                      throw new StateStoreError('host-suspend-failed', `Source AHP Host "${sourceHostRec.hostId}" did not confirm suspension before skipStateTransfer migration: ${srcSusp.message || 'no reply'}`);
+                    }
+                  }
+                } else {
+                  if (!sourceHostRec) {
+                    throw new StateStoreError('not-found', `Source AHP Host "${sourceHostId}" not found for state export; pass skipStateTransfer: true if state is already present on "${hostRec.hostId}"`);
+                  }
+                  assertMachineAuthorized(sourceHostRec.machineId, actor, admin);
+                  const sourceControlService = typeof sourceHostRec.metadata?.controlService === 'string' && sourceHostRec.metadata.controlService.trim()
+                    ? sourceHostRec.metadata.controlService.trim()
+                    : sourceHostRec.service;
+                  const exported = await requestProviderJsonRpc({
+                    service: sourceControlService,
+                    role: sourceHostRec.role,
+                    machineId: sourceHostRec.machineId,
+                    actor,
+                    request: { op: 'session.state.export', sessionId: sid },
+                    timeoutMs: 30_000,
+                    maxReplyBytes: 24 * 1024 * 1024,
+                  });
+                  if (!exported.ok || !Array.isArray(exported.files)) {
+                    throw new StateStoreError('host-unreachable', `Failed exporting session state from "${sourceHostRec.hostId}": ${exported.message || 'unknown error'}`);
+                  }
+                  const imported = await requestProviderJsonRpc({
+                    service: hostControlService,
+                    role: hostRec.role,
+                    machineId: hostRec.machineId,
+                    actor,
+                    request: {
+                      op: 'session.state.import',
+                      sessionId: sid,
+                      files: exported.files,
+                      ...(typeof exported.bundleSha256 === 'string' ? { bundleSha256: exported.bundleSha256 } : {}),
+                    },
+                    timeoutMs: 30_000,
+                  });
+                  if (!imported.ok) {
+                    throw new StateStoreError('host-unreachable', `Failed importing session state onto "${hostRec.hostId}": ${imported.message || 'unknown error'}`);
+                  }
+                  migratedState = { fileCount: imported.written ?? exported.files.length, totalBytes: imported.totalBytes ?? exported.totalBytes ?? 0 };
+                }
+                store.updateSessionStatus(sid, {
+                  status: 'suspended',
+                  metadata: {
+                    ...(store.getSession(sid)?.metadata || {}),
+                    pendingMigrationTargetHostId: hostRec.hostId,
+                    migrationStateTransferred: true,
+                  },
+                });
+              } catch (transferErr) {
+                // Transfer failed before invoking session.resume on targetHost; safe to release pre-export fence.
+                try {
+                  store.updateSessionStatus(sid, {
+                    status: 'suspended',
+                    metadata: {
+                      ...(store.getSession(sid)?.metadata || {}),
+                      pendingMigrationTargetHostId: null,
+                      migrationStateTransferred: false,
+                    },
+                  });
+                } catch {}
+                throw transferErr;
+              }
             }
 
             const resumeAck = await requestProviderJsonRpc({
