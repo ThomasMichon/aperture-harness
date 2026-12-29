@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { posix as posixPath, win32 as win32Path } from 'node:path';
 import { assertValidName } from './protocol.mjs';
 
@@ -86,6 +86,7 @@ export function createAssetCatalogOps({
     assertBoundedJson,
     parseTtlSec,
     isLeaseLive,
+    newLeaseId,
     checkExpectedRevision,
     applyPagination,
   } = helpers;
@@ -158,6 +159,7 @@ export function createAssetCatalogOps({
       id = existingByPath ? existingByPath.assetId : deriveAssetId(machineId, normalizedPath, StateStoreError);
     }
     const existing = Object.hasOwn(doc.assets, id) ? doc.assets[id] : null;
+    if (existing) assertCompatibleAssetSchema(existing, id);
     if (existing && existing.machineId !== machineId) {
       throw new StateStoreError(
         'conflict',
@@ -281,6 +283,7 @@ export function createAssetCatalogOps({
       }
       batchIds.add(id);
       const existing = Object.hasOwn(doc.assets, id) ? doc.assets[id] : null;
+      if (existing) assertCompatibleAssetSchema(existing, id);
       if (existing && existing.machineId !== machineId) {
         throw new StateStoreError(
           'conflict',
@@ -304,6 +307,18 @@ export function createAssetCatalogOps({
       const headSha = coerceOptionalString(item.headSha, 'headSha');
       const metadata = item.metadata !== undefined ? assertBoundedJson(item.metadata, 'metadata') : undefined;
       prepared.push({ normPath, kind, id, repo, branch, headSha, metadata });
+    }
+
+    // Also pre-validate every existing in-scope asset that would be marked missing BEFORE mutating any records!
+    for (const [id, asset] of Object.entries(doc.assets)) {
+      if (asset.machineId !== machineId) continue;
+      if (scopeKind && asset.kind !== scopeKind) continue;
+      if (normalizedRoot && !isPathWithinRoot(asset.path, normalizedRoot, StateStoreError)) continue;
+      if (ownerFilter && asset.owner !== ownerFilter) continue;
+      if (batchIds.has(id)) continue;
+      if (asset.status !== 'missing' && asset.status !== 'archived') {
+        assertCompatibleAssetSchema(asset, id);
+      }
     }
 
     const now = nowMs();
@@ -424,6 +439,7 @@ export function createAssetCatalogOps({
     const doc = getDoc();
     const existing = doc.assets[assetId];
     if (!existing) throw new StateStoreError('not-found', `Asset not found: ${assetId}`);
+    assertCompatibleAssetSchema(existing, assetId);
     checkExpectedRevision(existing, expectedRevision, `assets/${assetId}`);
 
     const now = nowMs();
@@ -443,7 +459,7 @@ export function createAssetCatalogOps({
     const nowIso = new Date(now).toISOString();
     const continuingLive = isLeaseLive(existing.lease, now);
     const leasePatch = {
-      leaseId: continuingLive ? existing.lease.leaseId : `lease-${randomUUID().slice(0, 12)}`,
+      leaseId: continuingLive ? existing.lease.leaseId : newLeaseId(),
       holder: normHolder,
       sessionId: normSession,
       purpose: String(purpose || 'work'),
@@ -465,12 +481,25 @@ export function createAssetCatalogOps({
     return { asset: structuredClone(doc.assets[assetId]), lease: structuredClone(nextLease) };
   }
 
+  function assertCompatibleAssetSchema(asset, assetId) {
+    if (asset && asset.schemaVersion !== undefined) {
+      const ver = Number(asset.schemaVersion);
+      if (!Number.isInteger(ver) || ver > 1) {
+        throw new StateStoreError(
+          'incompatible-schema',
+          `Asset ${assetId} uses unsupported schemaVersion=${String(asset.schemaVersion)} and is write-blocked pending version-aware repair`,
+        );
+      }
+    }
+  }
+
   function renewAssetLease(assetId, { leaseId, ttlSec = 900 }) {
     assertWritable();
     assertValidId(assetId, 'assetId');
     const doc = getDoc();
     const existing = doc.assets[assetId];
     if (!existing) throw new StateStoreError('not-found', `Asset not found: ${assetId}`);
+    assertCompatibleAssetSchema(existing, assetId);
     if (!existing.lease || existing.lease.leaseId !== leaseId) {
       throw new StateStoreError('lease-conflict', `Asset ${assetId} lease mismatch`);
     }
@@ -498,6 +527,7 @@ export function createAssetCatalogOps({
     const doc = getDoc();
     const existing = doc.assets[assetId];
     if (!existing) throw new StateStoreError('not-found', `Asset not found: ${assetId}`);
+    assertCompatibleAssetSchema(existing, assetId);
     if (!existing.lease) return structuredClone(existing);
     if (!force && existing.lease.leaseId !== leaseId) {
       throw new StateStoreError('lease-conflict', `Asset ${assetId} lease mismatch`);

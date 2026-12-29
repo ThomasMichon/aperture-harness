@@ -72,16 +72,18 @@ function runGit(repoDir, args, { input = null, envExtra = null, allowFailure = f
 }
 
 export function openWorkingWiki(repoDir, {
-  branch = DEFAULT_BRANCH,
+  branch = null,
   defaultAuthorName = 'Aperture Distiller',
   defaultAuthorEmail = 'wiki@example.invalid',
 } = {}) {
   const absRepoDir = resolve(repoDir);
+  const hasHead = existsSync(join(absRepoDir, 'HEAD'));
+  branch ??= hasHead ? runGit(absRepoDir, ['symbolic-ref', 'HEAD']).stdout.trim() : DEFAULT_BRANCH;
   if (!branch.startsWith('refs/heads/') || !/^refs\/heads\/[A-Za-z0-9._/-]{1,64}$/u.test(branch) || branch.includes('..')) {
     throw new Error(`Invalid wiki branch ref: ${branch}`);
   }
 
-  if (!existsSync(join(absRepoDir, 'HEAD'))) {
+  if (!hasHead) {
     ensurePrivateDir(absRepoDir);
     runGit(absRepoDir, ['init', '--bare', '--initial-branch', branch.replace('refs/heads/', ''), absRepoDir]);
     // Lock down bare repo so it can never inadvertently push to an external remote.
