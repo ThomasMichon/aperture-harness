@@ -290,11 +290,12 @@ export async function sendAhpChatTurn({
   AhpClient,
   WebSocketTransport,
   clientId = null,
+  idempotencyKey = null,
 } = {}) {
   if (!hostUrl || !sessionId || typeof text !== 'string' || !text.trim() || !AhpClient || !WebSocketTransport) {
     throw new Error('sendAhpChatTurn requires hostUrl, sessionId, non-empty text, AhpClient, and WebSocketTransport');
   }
-  const turnId = `host-send-${Date.now()}-${randomBytes(3).toString('hex')}`;
+  const turnId = idempotencyKey ? `host-send-${idempotencyKey}` : `host-send-${Date.now()}-${randomBytes(3).toString('hex')}`;
   const replyParts = [];
   const partsById = new Map();
   const toolCalls = [];
@@ -376,7 +377,13 @@ export async function sendAhpChatTurn({
     AhpClient,
     WebSocketTransport,
     clientId,
-    onChatSubscribed: async ({ ahp, defaultChat, chatSub }) => {
+    onChatSubscribed: async ({ ahp, defaultChat, chatSub, chatSnapshot }) => {
+      if (idempotencyKey) {
+        const turns = chatSnapshot?.state?.turns;
+        if (Array.isArray(turns) && turns.some(t => (t?.turnId || t?.id) === turnId)) {
+          return { ok: true, sessionId, turnId, status: 'started', reply: null, toolCalls: [] };
+        }
+      }
       if (chatSub) {
         (async () => {
           try {
@@ -396,6 +403,9 @@ export async function sendAhpChatTurn({
       });
       const confirmed = (await waitFor(started, 3000)) === true;
       if (!wait) {
+        if (idempotencyKey && !confirmed) {
+          throw new Error(`AHP did not acknowledge turn "${turnId}"`);
+        }
         return { ok: true, sessionId, turnId, status: confirmed ? 'started' : 'dispatched', reply: null, toolCalls: [] };
       }
       await waitFor(done, timeoutMs);
@@ -649,6 +659,7 @@ export async function startProductionAhpHost({
   const approveAll = async () => ({ kind: 'approved' });
   const sessionCache = new Map(); // sessionId -> { sessionId, sessionUri, session }
   const idempotencyMap = new Map(); // idempotencyKey -> sessionId
+  const inFlightSessionCreates = new Map();
 
   async function acquireCopilotToken() {
     if (githubTokenEnv && process.env[githubTokenEnv]) {
@@ -1001,21 +1012,38 @@ export async function startProductionAhpHost({
           const rec = sessionCache.get(existingId);
           if (rec) return { ok: true, sessionId: rec.sessionId, sessionUri: rec.sessionUri, deduplicated: true };
         }
-        if (req.sessionId && sessionCache.has(req.sessionId)) {
-          const rec = sessionCache.get(req.sessionId);
+        const requestedId = typeof req.sessionId === 'string' && req.sessionId.trim() ? req.sessionId.trim() : null;
+        if (requestedId && sessionCache.has(requestedId)) {
+          const rec = sessionCache.get(requestedId);
           return { ok: true, sessionId: rec.sessionId, sessionUri: rec.sessionUri, deduplicated: true };
         }
-        const sess = await createManagedSession({
-          sessionId: typeof req.sessionId === 'string' && req.sessionId.trim() ? req.sessionId.trim() : null,
-          title: typeof req.title === 'string' && req.title.trim() ? req.title.trim() : 'Aperture Session',
-          modelOverride: typeof req.model === 'string' && req.model.trim() ? req.model.trim() : null,
-        });
-        const pub = await host.publishSession(sess.sessionId);
-        const sessionUri = pub?.resource || pub?.sessionUri || `ahp-session:/${sess.sessionId}`;
-        sessionCache.set(sess.sessionId, { sessionId: sess.sessionId, sessionUri, session: sess });
-        if (idemKey) idempotencyMap.set(idemKey, sess.sessionId);
-        log({ event: 'host-session-created', hostId, sessionId: sess.sessionId, sessionUri });
-        return { ok: true, sessionId: sess.sessionId, sessionUri };
+        const flightKey = requestedId || idemKey;
+        if (flightKey && inFlightSessionCreates.has(flightKey)) {
+          return { ...await inFlightSessionCreates.get(flightKey), deduplicated: true };
+        }
+        const create = async () => {
+          // A prior Host generation can have created the durable SDK session before Gateway saw its reply.
+          const persisted = requestedId && req.recoverSession === true
+            && (await client.listSessions()).some(s => s.sessionId === requestedId);
+          const sess = persisted ? await resumeManagedSession(requestedId) : await createManagedSession({
+            sessionId: requestedId,
+            title: typeof req.title === 'string' && req.title.trim() ? req.title.trim() : 'Aperture Session',
+            modelOverride: typeof req.model === 'string' && req.model.trim() ? req.model.trim() : null,
+          });
+          const pub = await host.publishSession(sess.sessionId);
+          const sessionUri = pub?.resource || pub?.sessionUri || `ahp-session:/${sess.sessionId}`;
+          sessionCache.set(sess.sessionId, { sessionId: sess.sessionId, sessionUri, session: sess, idempotencyKey: idemKey });
+          if (idemKey) idempotencyMap.set(idemKey, sess.sessionId);
+          log({ event: 'host-session-created', hostId, sessionId: sess.sessionId, sessionUri });
+          return { ok: true, sessionId: sess.sessionId, sessionUri, deduplicated: Boolean(persisted) };
+        };
+        const pending = create();
+        if (flightKey) inFlightSessionCreates.set(flightKey, pending);
+        try {
+          return await pending;
+        } finally {
+          if (flightKey) inFlightSessionCreates.delete(flightKey);
+        }
       }
       if (req.op === 'session.suspend') {
         const sid = typeof req.sessionId === 'string' ? req.sessionId.trim() : '';
@@ -1050,8 +1078,10 @@ export async function startProductionAhpHost({
       if (req.op === 'session.close') {
         const rec = sessionCache.get(req.sessionId);
         if (rec) {
+          if (typeof rec.session?.destroy === 'function') await rec.session.destroy();
+          else if (typeof rec.session?.disconnect === 'function') await rec.session.disconnect();
           sessionCache.delete(req.sessionId);
-          try { await rec.session?.destroy?.(); } catch {}
+          if (rec.idempotencyKey) idempotencyMap.delete(rec.idempotencyKey);
         }
         log({ event: 'host-session-closed', hostId, sessionId: req.sessionId });
         return { ok: true, sessionId: req.sessionId, closed: true };
@@ -1079,7 +1109,13 @@ export async function startProductionAhpHost({
           }
           const timeoutMs = Number.isInteger(req.timeoutMs) ? req.timeoutMs : 60000;
           const idemKey = typeof req.idempotencyKey === 'string' && req.idempotencyKey.trim() ? req.idempotencyKey.trim() : null;
-          const sendTurn = () => sendAhpChatTurn({ ...ahpArgs, text: req.text, wait: req.wait === true, timeoutMs });
+          if (req.requireAcknowledgement === true && !idemKey) {
+            return { ok: false, code: 'invalid-input', message: 'An acknowledged send requires an idempotency key' };
+          }
+          const sendTurn = () => sendAhpChatTurn({
+            ...ahpArgs, text: req.text, wait: req.wait === true, timeoutMs,
+            idempotencyKey: req.requireAcknowledgement === true ? idemKey : null,
+          });
           const runPromise = idemKey
             ? sendDeduper.run(sid, idemKey, sendTurn)
             : sendTurn().then(result => ({ result, deduplicated: false }));

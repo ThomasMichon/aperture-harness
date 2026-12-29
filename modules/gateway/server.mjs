@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { createServer as createHttpServer } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
 import {
@@ -71,13 +72,17 @@ export function createGatewayHub({
   const resolvedRoutinesPath = routinesStorePath || (derivedStatePath ? `${derivedStatePath}.routines.sqlite` : null);
   const ownsRoutinesStore = !routinesStore && Boolean(resolvedRoutinesPath);
   let activeRoutinesStore = routinesStore || null;
-  if (!activeRoutinesStore && resolvedRoutinesPath) {
+  let routinesOpenFailed = false;
+  function getRoutinesStore(create = true) {
+    if (activeRoutinesStore || routinesOpenFailed || !resolvedRoutinesPath) return activeRoutinesStore;
+    if (!create && !existsSync(resolvedRoutinesPath)) return null;
     try {
       activeRoutinesStore = openRoutinesAndInboxStore(resolvedRoutinesPath);
     } catch (err) {
-      // Keep Gateway always bootable & repairable if routines schema is newer/incompatible!
-      if (typeof onStateError === 'function') onStateError(err, { subsystem: 'routines-store' });
+      routinesOpenFailed = true;
+      reportStateError(err, { subsystem: 'routines-store' });
     }
+    return activeRoutinesStore;
   }
   const resolveArtifactScope = (actor) => {
     const raw = typeof actor.scopeKey === 'string' && actor.scopeKey.length > 0
@@ -328,7 +333,7 @@ export function createGatewayHub({
     },
     openHubStream,
     statePolicy,
-    getRoutinesStore: () => activeRoutinesStore,
+    getRoutinesStore,
   }) : null;
 
   function reportStateError(err, ctx) {
@@ -781,6 +786,7 @@ export function createGatewayHub({
                   stateStore: activeStateStore,
                   actor,
                   policy: statePolicy,
+                  createBackup: reason => activeStateStore.createBackup(reason, { routinesStore: activeRoutinesStore, routinesStorePath: resolvedRoutinesPath }),
                   sendData: sendStreamData,
                   closeStream: closeBuiltInStream,
                 });
@@ -1406,17 +1412,18 @@ export function createGatewayHub({
     if (browserAuthHandler && (activeAhpProxies.size > 0 || activeSseClients.size > 0)) {
       browserAuthHandler.checkSecretRotation();
     }
-    if (activeRoutinesStore && activeStateStore && !activeStateStore.closed && !activeStateStore.readOnly && !activeStateStore.standby) {
+    if (activeStateStore && !activeStateStore.closed && !activeStateStore.readOnly && !activeStateStore.standby && getRoutinesStore(false)) {
       controlPlane.tickRoutines().catch(err => reportStateError(err, { subsystem: 'routines-tick' }));
     }
   }, Math.min(30_000, Math.max(5_000, Math.floor(heartbeatTimeoutMs / 3))));
   sweepTimer.unref();
 
+  let closePromise;
   return {
     server,
     stateStore: activeStateStore,
     artifactStore: activeArtifactStore,
-    routinesStore: activeRoutinesStore,
+    get routinesStore() { return getRoutinesStore(false); },
     reconcileLivePresence,
     listProviders,
     attachStdio(readable, writable) {
@@ -1443,7 +1450,9 @@ export function createGatewayHub({
       });
     },
     close() {
+      if (closePromise) return closePromise;
       clearInterval(sweepTimer);
+      controlPlane?.stopRoutineAdmission();
       if (browserAuthHandler) {
         try { browserAuthHandler.close(); } catch {}
       }
@@ -1458,6 +1467,7 @@ export function createGatewayHub({
         if (conn.authenticated && conn.machineId) departedMachines.add(conn.machineId);
         for (const splice of conn.streams.values()) {
           if (splice.builtinSession) splice.builtinSession.onClose();
+          splice.hubConsumer?.onClose({ code: 'hub-shutdown', reason: 'Gateway is shutting down' });
         }
         conn.streams.clear();
         conn.destroy();
@@ -1465,7 +1475,7 @@ export function createGatewayHub({
       connections.clear();
       registrations.clear();
       let storeErr = null;
-      return new Promise((resolve, reject) => {
+      closePromise = new Promise((resolve, reject) => {
         server.close(async () => {
           try { await controlPlane?.drainRoutines(); } catch {}
           if (activeStateStore && !activeStateStore.closed) {
@@ -1490,6 +1500,7 @@ export function createGatewayHub({
           else resolve();
         });
       });
+      return closePromise;
     },
   };
 }

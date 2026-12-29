@@ -60,7 +60,7 @@ async function startFixtureHub(tmp) {
   return { hub, wsUrl: `ws://127.0.0.1:${addr.port}/gw` };
 }
 
-test('Service-API-First gateway-control/1: Observatory, authorization, zero-inference & prefix invariants', async () => {
+test('[os-boundary] Service-API-First gateway-control/1: Observatory, authorization, zero-inference & prefix invariants', async () => {
   const tmp = makeTempDir('ap-ctrl-obs-');
   const { hub, wsUrl } = await startFixtureHub(tmp);
   const hostConn = createGatewayConnector({
@@ -1052,6 +1052,28 @@ test('AHP chat send collects the turn reply and tool calls; transcript projectio
   assert.match(proj.turns[1].prompt, /\[truncated 1000 chars\]$/u);
   assert.equal(projectAhpTurns(rawTurns, 0).turns.length, 1);
   assert.equal(projectAhpTurns(rawTurns, 1000).turns.length, 5);
+});
+
+test('an acknowledged AHP assignment can be replayed from the session snapshot without starting another turn', async () => {
+  const turns = [];
+  let dispatched = 0;
+  const AhpClient = makeFakeChatAhp({
+    turns,
+    onDispatch({ turnId }, client) {
+      dispatched++;
+      turns.push({ turnId });
+      client.emit({ type: 'chat/turnStarted', turnId });
+    },
+  });
+  const request = {
+    hostUrl: 'ws://127.0.0.1:9999', sessionId: 'sess-chat-1', text: 'Verify required checks',
+    idempotencyKey: 'same-assignment', AhpClient, WebSocketTransport: FakeLoopbackTransport,
+  };
+  const initial = await sendAhpChatTurn(request);
+  const replay = await sendAhpChatTurn(request);
+  assert.equal(initial.status, 'started');
+  assert.equal(replay.turnId, initial.turnId);
+  assert.equal(dispatched, 1);
 });
 
 test('sessions.send/transcript gateway guards: ownership, session state, read-only principals, and Host routing', async () => {

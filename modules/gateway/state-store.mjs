@@ -6,6 +6,7 @@ import {
 import { basename, dirname, join, resolve } from 'node:path';
 import { SUPPORTED_STATE_SCHEMA_VERSION } from '../state-contract.mjs';
 import { assertValidName } from './protocol.mjs';
+import { snapshotRoutinesDatabase } from './routines-and-inbox.mjs';
 import {
   canonicalAssetPathKey as canonicalAssetPathKeyImpl,
   createAssetCatalogOps,
@@ -599,13 +600,19 @@ export function createGatewayStateStore({
     }
   }
 
-  function writeBackupSnapshot(sourceDoc, tag) {
+  function writeBackupSnapshot(sourceDoc, tag, prepareCompanion = null) {
     if (!resolvedBackupDir) return null;
     const base = resolvedPath ? basename(resolvedPath, '.json') : 'gateway-state';
     const stamp = new Date(nowMs()).toISOString().replaceAll(/[:.]/gu, '-');
     const safeTag = String(tag || 'snapshot').replaceAll(/[^a-zA-Z0-9._-]/gu, '-');
     const outPath = join(resolvedBackupDir, `${base}.${safeTag}-${stamp}-${randomBytes(3).toString('hex')}.json`);
-    writeFileFn(outPath, sourceDoc, 0o600);
+    const companionPath = prepareCompanion?.(outPath);
+    try {
+      writeFileFn(outPath, sourceDoc, 0o600);
+    } catch (err) {
+      if (companionPath) rmSync(companionPath, { force: true });
+      throw err;
+    }
     return outPath;
   }
 
@@ -882,13 +889,26 @@ export function createGatewayStateStore({
     };
   }
 
-  function createBackup(reason = 'manual') {
+  function createBackup(reason = 'manual', {
+    routinesStore = null,
+    routinesStorePath = resolvedPath ? `${resolvedPath}.routines.sqlite` : null,
+  } = {}) {
     assertOpen();
     if (!resolvedBackupDir) {
       throw new StateStoreError('invalid-input', 'Backup requires a persistent statePath or backupDir');
     }
-    const backupPath = writeBackupSnapshot(doc, `backup-${reason}`);
-    return { backupPath, schemaVersion: doc.schemaVersion, revision: doc.revision, createdAt: currentIso() };
+    let routinesBackupPath;
+    const backupPath = writeBackupSnapshot(doc, `backup-${reason}`, stateBackupPath => {
+      if (!routinesStore && (!routinesStorePath || !existsSync(routinesStorePath))) return null;
+      mkdirSync(resolvedBackupDir, { recursive: true, mode: 0o700 });
+      assertNotSymlink(resolvedBackupDir, 'directory');
+      const destination = `${stateBackupPath}.routines.sqlite`;
+      if (routinesStore) routinesStore.snapshot(destination);
+      else if (!snapshotRoutinesDatabase(routinesStorePath, destination)) return null;
+      routinesBackupPath = destination;
+      return destination;
+    });
+    return { backupPath, ...(routinesBackupPath ? { routinesBackupPath } : {}), schemaVersion: doc.schemaVersion, revision: doc.revision, createdAt: currentIso() };
   }
 
   function flush() {

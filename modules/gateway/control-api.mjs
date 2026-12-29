@@ -523,6 +523,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
         sourceThreadId: { type: 'string' },
         triggerKind: { type: 'string' },
         scheduleCron: { type: 'string' },
+        instructions: { type: 'string' },
         exitCriteria: { type: 'array', items: { type: 'object' } },
         maxRemediationAttempts: { type: 'integer' },
         remediationBackoffMs: { type: 'integer' },
@@ -544,6 +545,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
         title: { type: 'string' },
         idempotencyKey: { type: 'string' },
         scheduleCron: { type: 'string' },
+        instructions: { type: 'string' },
         exitCriteria: { type: 'array', items: { type: 'object' } },
         maxRemediationAttempts: { type: 'integer' },
       },
@@ -746,6 +748,8 @@ export function createControlPlane({
   // Object identity marks Hub-owned work, not a principal/role supplied over the wire.
   const routinesActor = Object.freeze({ principal: 'gateway-routines' });
   let routineTick = null;
+  let routinesDraining = false;
+  const routineOperations = new Set();
   const inFlightProvisions = new Map(); // `${principal}\0${idempotencyKey}` -> { fingerprint, promise }
   const completedProvisions = new Map(); // `${principal}\0${idempotencyKey}` -> { fingerprint, result }
   const RESERVED_BLUEPRINT_META_KEYS = new Set([
@@ -830,7 +834,7 @@ export function createControlPlane({
     if (!spec) {
       throw new StateStoreError('unknown-op', `Unknown gateway-control operation: ${String(op)}`);
     }
-    if (actor === routinesActor && ['sessions.instantiate', 'sessions.send'].includes(op)) return { admin: true, spec };
+    if (actor === routinesActor && ['sessions.instantiate', 'sessions.send', 'sessions.close'].includes(op)) return { admin: true, spec };
     if (!actor || typeof actor.principal !== 'string' || !actor.principal) {
       throw new StateStoreError('unauthorized', 'Authenticated principal is required for gateway-control');
     }
@@ -872,6 +876,13 @@ export function createControlPlane({
       assertMachineAuthorized(host.machineId, caller, true);
     }
     return {
+      authorizeStart(occurrence, routine) {
+        const host = occurrence.hostId && store.getHost(occurrence.hostId);
+        if (host) assertHostScope(host, routine);
+        else if (caller.allowedMachines?.length && !caller.allowedMachines.includes('*')) {
+          throw new StateStoreError('forbidden', 'Cannot verify the occurrence’s machine scope');
+        }
+      },
       selectHost(routine) {
         const host = store.listHosts({}).find(host => {
           if (host.status === 'offline' || host.status === 'draining') return false;
@@ -881,7 +892,7 @@ export function createControlPlane({
         if (!host) throw new StateStoreError('host-unreachable', 'No eligible live AHP Host is available');
         return host.hostId;
       },
-      async spawnFreshSessionFn({ occurrenceId, routine, hostId }) {
+      async spawnFreshSessionFn({ occurrenceId, routine, hostId, assignmentTitle }) {
         const host = store.getHost(hostId);
         try {
           if (!host || ['offline', 'draining'].includes(host.status)) {
@@ -895,7 +906,7 @@ export function createControlPlane({
         const reply = await dispatch({
           op: 'sessions.instantiate',
           params: {
-            hostId, idempotencyKey: occurrenceId, title: routine.title,
+            hostId, idempotencyKey: occurrenceId, title: assignmentTitle ?? routine.title,
             metadata: { routineId: routine.routineId, occurrenceId },
           },
         }, routinesActor);
@@ -904,33 +915,62 @@ export function createControlPlane({
         }
         return { sessionId: reply.result.session.sessionId, deduplicated: reply.result.deduplicated };
       },
-      findAcknowledgedSession(occ) {
-        return store.listSessions({}).find(s => s.owner === routinesActor.principal && s.metadata?.idempotencyKey === occ.occurrenceId
-          && s.metadata?.hostId === occ.hostId && s.metadata?.hostAcknowledged && s.metadata?.instantiationComplete
-          && !s.metadata?.instantiationFailed)?.sessionId;
+      async dispatchAssignmentFn(occ) {
+        const text = [
+          `Routine assignment: ${occ.assignmentTitle ?? occ.routine.title}`,
+          occ.instructions ?? occ.routine.instructions,
+          `Occurrence: ${occ.occurrenceId} (execution revision ${occ.executionRevision}, artifact revision ${occ.artifactRevision}).`,
+          `Exit criteria: ${JSON.stringify(occ.exitCriteria ?? occ.routine.exitCriteria ?? [])}`,
+          'Complete the assignment and provide evidence for each exit criterion.',
+        ].filter(Boolean).join('\n\n');
+        await sendRoutineTurn(occ.sessionId, occ.idempotencyKey, text);
       },
     };
+  }
+
+  async function sendRoutineTurn(sessionId, idempotencyKey, text) {
+    const reply = await dispatch({ op: 'sessions.send', params: { sessionId, idempotencyKey, text } }, routinesActor);
+    if (!reply.ok || !reply.result?.turnId || !['started', 'completed'].includes(reply.result.status)) {
+      throw new StateStoreError(reply.code || 'dispatch-rejected', reply.message || 'AHP Host did not acknowledge the routine turn');
+    }
   }
 
   function remediationDispatcher(rs) {
     return async ({ occurrenceId, attempt, idempotencyKey, detail }) => {
       const occ = rs.getOccurrence(occurrenceId);
-      const reply = await dispatch({
-        op: 'sessions.send',
-        params: { sessionId: occ.sessionId, idempotencyKey, text: `Routine remediation attempt ${attempt}. Resolve the failing exit criteria and provide updated evidence.${detail ? `\n\n${detail}` : ''}` },
-      }, routinesActor);
-      if (!reply.ok || !reply.result?.turnId) {
-        throw new StateStoreError(reply.code || 'dispatch-rejected', reply.message || 'AHP Host did not acknowledge the remediation turn');
+      await sendRoutineTurn(occ.sessionId, idempotencyKey, `Routine remediation attempt ${attempt}. Resolve the failing exit criteria and provide updated evidence.${detail ? `\n\n${detail}` : ''}`);
+    };
+  }
+
+  function routineSessionRetirer(store) {
+    return async ({ sessionId, occurrenceId }) => {
+      const session = store.getSession(sessionId);
+      if (!session || session.owner !== routinesActor.principal || session.metadata?.occurrenceId !== occurrenceId) {
+        throw new StateStoreError('not-found', 'No matching Gateway-owned routine session');
+      }
+      const reply = await dispatch({ op: 'sessions.close', params: { sessionId, reason: 'routine-completed' } }, routinesActor);
+      if (!reply.ok || !reply.result?.closed) {
+        throw new StateStoreError(reply.code || 'session-close-failed', reply.message || 'Routine session is still open');
       }
     };
   }
 
+  function trackRoutineOperation(work) {
+    const pending = Promise.resolve().then(work);
+    routineOperations.add(pending);
+    const done = () => { routineOperations.delete(pending); };
+    pending.then(done, done);
+    return pending;
+  }
+
   function tickRoutines() {
-    const store = requireStore();
-    const rs = routineStore(store);
     if (routineTick) return routineTick;
-    routineTick = rs.tick({ ...routineHostCallbacks(store), dispatchRemediationFn: remediationDispatcher(rs) })
-      .finally(() => { routineTick = null; });
+    if (routinesDraining) return Promise.resolve();
+    routineTick = trackRoutineOperation(() => {
+      const store = requireStore();
+      const rs = routineStore(store);
+      return rs.tick({ ...routineHostCallbacks(store), dispatchRemediationFn: remediationDispatcher(rs), retireSessionFn: routineSessionRetirer(store) });
+    }).finally(() => { routineTick = null; });
     return routineTick;
   }
 
@@ -1110,7 +1150,16 @@ export function createControlPlane({
     return { sess, hostRec, hostControlService };
   }
 
-  async function dispatch(request, actor) {
+  function dispatch(request, actor) {
+    const op = request?.op;
+    if (typeof op === 'string' && (op.startsWith('routines.') || op.startsWith('inbox.'))) {
+      if (routinesDraining) return Promise.resolve({ ok: false, id: request.id ?? null, op, code: 'hub-shutdown', message: 'Gateway is shutting down' });
+      return trackRoutineOperation(() => dispatchRequest(request, actor));
+    }
+    return dispatchRequest(request, actor);
+  }
+
+  async function dispatchRequest(request, actor) {
     try {
       if (!isPlainObject(request)) {
         throw new StateStoreError('invalid-input', 'Control request must be a JSON object');
@@ -1410,6 +1459,7 @@ export function createControlPlane({
                 op: 'session.create',
                 sessionId: deterministicSessionId,
                 idempotencyKey: idemKey ? `${actor.principal}:${idemKey}` : null,
+                ...(actor === routinesActor ? { recoverSession: true } : {}),
                 title: typeof params.title === 'string' && params.title.trim() ? params.title.trim() : `Session on ${host.hostId}`,
                 model: typeof params.model === 'string' ? params.model : null,
                 owner: actor.principal,
@@ -1427,6 +1477,9 @@ export function createControlPlane({
             if (cachedAfterAck) return cachedAfterAck;
 
             const sessionId = hostReply.sessionId.trim();
+            if (actor === routinesActor && sessionId !== deterministicSessionId) {
+              throw new StateStoreError('host-unreachable', 'AHP Host did not acknowledge the reserved routine session ID');
+            }
             const existingAfterAck = store.getSession(sessionId);
             if (existingAfterAck) {
               assertOwnedOrAdmin(existingAfterAck, actor, admin, `session "${sessionId}"`);
@@ -1627,7 +1680,7 @@ export function createControlPlane({
               session,
               host,
               attachments: reserved,
-              deduplicated: false,
+              deduplicated: hostReply.deduplicated === true,
               hostAcknowledged: true,
               ahpProxyPath: `/api/v1/hosts/${encodeURIComponent(host.hostId)}/ahp`,
             };
@@ -1945,6 +1998,7 @@ export function createControlPlane({
           }
           const sid = params.sessionId.trim();
           const force = params.force === true;
+          const requireHostAck = actor === routinesActor;
           const reason = typeof params.reason === 'string' && params.reason.trim()
             ? params.reason.trim().slice(0, 256)
             : (force ? '' : 'session-closed');
@@ -1957,7 +2011,25 @@ export function createControlPlane({
             if (!sess) throw new StateStoreError('not-found', `Session not found: ${sid}`);
             assertMachineAuthorized(sess.machineId, actor, admin);
             assertOwnedOrAdmin(sess, actor, admin, `session "${sid}"`);
+            const notifyHostClose = async () => {
+              const hostId = sess.metadata?.hostId;
+              const host = hostId && store.getHost(hostId);
+              const ack = host && await requestProviderJsonRpc({
+                service: host.metadata?.controlService?.trim() || host.service,
+                role: host.role, machineId: host.machineId, actor,
+                request: { op: 'session.close', sessionId: sid }, timeoutMs: 4000,
+              }).catch(() => null);
+              if (requireHostAck && (!ack?.ok || ack.closed !== true)) {
+                throw new StateStoreError('host-close-unconfirmed', `AHP Host did not confirm closure of session "${sid}"`);
+              }
+              return ack?.ok === true && ack.closed === true;
+            };
             if (sess.status === 'closed') {
+              if (requireHostAck && !sess.metadata?.hostCloseAcknowledged) {
+                await notifyHostClose();
+                const updated = store.updateSessionStatus(sid, { status: 'closed', metadata: { ...sess.metadata, hostCloseAcknowledged: true } });
+                return { session: updated, closed: true, deduplicated: true, releasedClaims: [], detachedVenueIds: [] };
+              }
               return { session: sess, closed: true, deduplicated: true, releasedClaims: [], detachedVenueIds: [] };
             }
 
@@ -2034,22 +2106,7 @@ export function createControlPlane({
               }
             }
 
-            // Notify Host to tear down in-memory session handle.
-            const hostId = typeof sess.metadata?.hostId === 'string' ? sess.metadata.hostId.trim() : null;
-            const hostRec = hostId ? store.getHost(hostId) : null;
-            if (hostRec) {
-              const hostControlService = typeof hostRec.metadata?.controlService === 'string' && hostRec.metadata.controlService.trim()
-                ? hostRec.metadata.controlService.trim()
-                : hostRec.service;
-              await requestProviderJsonRpc({
-                service: hostControlService,
-                role: hostRec.role,
-                machineId: hostRec.machineId,
-                actor,
-                request: { op: 'session.close', sessionId: sid },
-                timeoutMs: 4000,
-              }).catch(() => {});
-            }
+            const hostCloseAcknowledged = await notifyHostClose();
 
             const latestSess = store.getSession(sid) || sess;
             const closedSess = store.updateSessionStatus(sid, {
@@ -2058,6 +2115,7 @@ export function createControlPlane({
                 ...(latestSess.metadata || {}),
                 closedAt: new Date().toISOString(),
                 closeReason: reason,
+                ...(hostCloseAcknowledged ? { hostCloseAcknowledged } : {}),
                 suspendedVenues: [],
                 suspendedVenueIds: [],
               },
@@ -2105,7 +2163,8 @@ export function createControlPlane({
             role: hostRec.role,
             machineId: hostRec.machineId,
             actor,
-            request: { op: 'session.send', sessionId: sid, text: params.text, wait, timeoutMs, idempotencyKey: scopedIdempotencyKey },
+            request: { op: 'session.send', sessionId: sid, text: params.text, wait, timeoutMs, idempotencyKey: scopedIdempotencyKey,
+              ...(actor === routinesActor ? { requireAcknowledgement: true } : {}) },
             timeoutMs: wait ? timeoutMs + 5000 : 5000,
             maxReplyBytes: MAX_CONTROL_REPLY_BYTES,
           });
@@ -3249,12 +3308,8 @@ export function createControlPlane({
           break;
         }
         case 'routines.register': {
-          if (store.readOnly || store.standby) {
-            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing routine mutation');
-          }
-          const rs = typeof getRoutinesStore === 'function' ? getRoutinesStore() : null;
-          if (!rs) throw new StateStoreError('not-found', 'Routines store is not configured on this Gateway Hub');
           if (!admin) throw new StateStoreError('forbidden', 'routines.register requires operator/admin authority');
+          const rs = routineStore(store);
           const { allowedMachines } = actor;
           const existing = params.routineId && rs.getRoutine(params.routineId);
           if (existing && allowedMachines?.length && !allowedMachines.includes('*')
@@ -3267,12 +3322,8 @@ export function createControlPlane({
           break;
         }
         case 'routines.graduate': {
-          if (store.readOnly || store.standby) {
-            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing routine graduation');
-          }
-          const rs = typeof getRoutinesStore === 'function' ? getRoutinesStore() : null;
-          if (!rs) throw new StateStoreError('not-found', 'Routines store is not configured on this Gateway Hub');
           if (!admin) throw new StateStoreError('forbidden', 'routines.graduate requires operator/admin authority');
+          const rs = routineStore(store);
           const { allowedMachines } = actor;
           result = rs.graduateThreadToRoutine({
             ...params, approvedBy: actor.principal, machineScope: allowedMachines?.length && !allowedMachines.includes('*') ? allowedMachines : null,
@@ -3280,14 +3331,10 @@ export function createControlPlane({
           break;
         }
         case 'routines.startOccurrence': {
-          if (store.readOnly || store.standby) {
-            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing routine occurrence start');
-          }
-          const rs = typeof getRoutinesStore === 'function' ? getRoutinesStore() : null;
-          if (!rs) throw new StateStoreError('not-found', 'Routines store is not configured on this Gateway Hub');
           if (!admin) throw new StateStoreError('forbidden', 'routines.startOccurrence requires operator/admin authority');
+          const rs = routineStore(store);
           const { routineId, scheduleSlotKey, idempotencyKey } = params;
-          result = await rs.startOccurrence({ routineId, scheduleSlotKey, idempotencyKey, ...routineHostCallbacks(store, actor) });
+          result = await rs.startOccurrence({ routineId, scheduleSlotKey, idempotencyKey, ...routineHostCallbacks(store, actor), recoverStart: true });
           break;
         }
         case 'routines.evaluateOccurrence': {
@@ -3309,7 +3356,7 @@ export function createControlPlane({
           result = await rs.evaluateOccurrence({
             occurrenceId, executionRevision, artifactRevision,
             evidence: { checks: evidence.checks, ...(evidence.evidenceId ? { evidenceId: evidence.evidenceId.trim() } : {}) },
-            evaluateFn: evaluateRoutineEvidence, dispatchRemediationFn: remediationDispatcher(rs),
+            evaluateFn: evaluateRoutineEvidence, dispatchRemediationFn: remediationDispatcher(rs), retireSessionFn: routineSessionRetirer(store),
           });
           break;
         }
@@ -3321,13 +3368,8 @@ export function createControlPlane({
           break;
         }
         case 'inbox.upsert': {
-          if (store.readOnly || store.standby) {
-            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing inbox mutation');
-          }
-          const rs = typeof getRoutinesStore === 'function' ? getRoutinesStore() : null;
-          if (!rs) throw new StateStoreError('not-found', 'Routines/Inbox store is not configured on this Gateway Hub');
           if (!admin) throw new StateStoreError('forbidden', 'inbox.upsert requires operator/admin authority');
-          result = rs.upsertInboxItem(params);
+          result = routineStore(store).upsertInboxItem(params);
           break;
         }
         case 'inbox.query': {
@@ -3344,13 +3386,8 @@ export function createControlPlane({
           break;
         }
         case 'inbox.advanceSteeringTriage': {
-          if (store.readOnly || store.standby) {
-            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing inbox triage mutation');
-          }
-          const rs = typeof getRoutinesStore === 'function' ? getRoutinesStore() : null;
-          if (!rs) throw new StateStoreError('not-found', 'Routines/Inbox store is not configured on this Gateway Hub');
           if (!admin) throw new StateStoreError('forbidden', 'inbox.advanceSteeringTriage requires operator/admin authority');
-          result = rs.advanceSteeringCardTriage(params.answeredCardId);
+          result = routineStore(store).advanceSteeringCardTriage(params.answeredCardId);
           break;
         }
         case 'connections.validate': {
@@ -3748,7 +3785,8 @@ export function createControlPlane({
     operations: CONTROL_OPERATIONS,
     dispatch,
     tickRoutines,
-    drainRoutines: () => routineTick,
+    stopRoutineAdmission: () => { routinesDraining = true; },
+    drainRoutines: () => Promise.allSettled([...routineOperations]),
     authorizeHostTunnel,
     createStreamSession,
     subscribeEvents,

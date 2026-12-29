@@ -459,9 +459,16 @@ A fresh Gateway Hub starts with `Machines` online but `AHP Hosts: 0`, `Repo Sour
 ### 8.3 Run Automated Routines
 
 - Register a routine with `routines.register`. For a schedule, set `triggerKind` to `schedule` and supply a five-field numeric UTC `scheduleCron`, such as `0 9 * * 1-5`. The active Hub checks the current UTC minute; it does not replay past schedule slots. For an external trigger, call `routines.startOccurrence` with a stable event ID as `scheduleSlotKey`.
-- An occurrence runs only after a live AHP Host acknowledges session creation. If an acknowledgment is lost, the Hub keeps the original claim and checks for a recorded acknowledgment instead of creating another session on a different Host.
+- An occurrence runs only after its AHP Host acknowledges both session creation and the initial assignment. Set `instructions` when you register the routine. The Hub sends those instructions with the declared exit criteria. If an acknowledgment is lost, it retries on the original Host with the same session and assignment keys.
 - Define `exitCriteria` with a unique `id` (or `kind`) for each check. A trusted producer calls `routines.evaluateOccurrence` with `occurrenceId`, `executionRevision`, `artifactRevision`, and evidence such as `{"evidenceId":"check-run-42","checks":{"required-checks":"passed"}}`. Check states are `passed`, `failed`, `pending`, and `unavailable`. Reuse the same `evidenceId` when redelivering an observation. Send a new ID for a new upstream observation, even if its check states have not changed. If the Hub returns `backoff`, wait until the occurrence's `nextBackoffAt` before resending.
 - Review progress in **Slow-Chat Inbox → Automated / Routines**. Actionable exceptions and Steering Cards appear in **Operator Inbox**. Submit a Steering Card response to save it and proceed to the next pending card.
+- Once a routine passes, the Hub closes its session without forcing unsettled resources to release. If closure cannot be confirmed, the Hub retries it on later ticks.
+
+### 8.4 Back Up and Restore Routine State
+
+`aperture gateway state backup` returns `backupPath` and, when the routines database exists, `routinesBackupPath`. Keep both files together. The SQLite snapshot includes committed changes without requiring a copy of the live `-wal` or `-shm` files.
+
+To restore on a fresh Host, stop the Hub before copying the backup files. Copy `backupPath` to the configured central state path and `routinesBackupPath` to the same path with `.routines.sqlite` appended. Then start the Hub. Do not replace only one file from a different backup.
 
 ---
 

@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 
@@ -69,10 +69,14 @@ function mergeFields(old, updates) {
 }
 
 function digest(value) {
-  return createHash('sha256').update(JSON.stringify(value ?? null, (_, v) => {
+  return createHash('sha256').update(canonicalJson(value ?? null)).digest('hex');
+}
+
+function canonicalJson(value) {
+  return JSON.stringify(value, (_, v) => {
     if (!isPlainObject(v)) return v;
     return Object.fromEntries(Object.keys(v).sort().map(key => [key, v[key]]));
-  })).digest('hex');
+  });
 }
 
 function checkSchema(db) {
@@ -135,7 +139,7 @@ function matchesSchedule(cron, slot) {
   const byDay = day.values.has(slot.getUTCDate());
   const byWeekday = weekday.values.has(slot.getUTCDay());
   return minute.values.has(slot.getUTCMinutes()) && hour.values.has(slot.getUTCHours())
-    && month.values.has(slot.getUTCMonth()) && (day.wildcard || weekday.wildcard ? byDay && byWeekday : byDay || byWeekday);
+    && month.values.has(slot.getUTCMonth() + 1) && (day.wildcard || weekday.wildcard ? byDay && byWeekday : byDay || byWeekday);
 }
 
 export function evaluateRoutineEvidence({ occurrence, evidence }) {
@@ -153,6 +157,27 @@ export function evaluateRoutineEvidence({ occurrence, evidence }) {
   if (results.includes('cannot-verify')) return 'cannot-verify';
   if (results.includes('not-yet')) return 'not-yet';
   return 'pass';
+}
+
+function writeSqliteSnapshot(db, destination) {
+  closeSync(openSync(destination, 'wx', 0o600));
+  try {
+    db.prepare('VACUUM INTO ?').run(destination);
+  } catch (err) {
+    rmSync(destination, { force: true });
+    throw err;
+  }
+}
+
+export function snapshotRoutinesDatabase(source, destination) {
+  if (!source || !existsSync(source)) return false;
+  const db = new (loadDatabaseSync())(source, { readOnly: true });
+  try {
+    writeSqliteSnapshot(db, destination);
+    return true;
+  } finally {
+    db.close();
+  }
 }
 
 export function openRoutinesAndInboxStore(dbPath, {
@@ -310,7 +335,7 @@ export function openRoutinesAndInboxStore(dbPath, {
   // --- Automated Routines & Graduation ---
 
   function writeRoutine({
-    routineId, title, sourceThreadId, triggerKind, scheduleCron, exitCriteria,
+    routineId, title, sourceThreadId, triggerKind, scheduleCron, exitCriteria, instructions,
     maxRemediationAttempts, remediationBackoffMs, cannotVerifyBackoffMs, owner, metadata, machineScope,
   }) {
     const id = routineId ? assertSafeId(routineId, 'routineId') : `rtn-${randomUUID().slice(0, 12)}`;
@@ -334,6 +359,7 @@ export function openRoutinesAndInboxStore(dbPath, {
       triggerKind: String(triggerKind ?? existing?.triggerKind ?? 'schedule'),
       scheduleCron: scheduleCron === undefined ? existing?.scheduleCron ?? null : typeof scheduleCron === 'string' ? scheduleCron.trim() || null : null,
       exitCriteria: Array.isArray(exitCriteria) ? exitCriteria.slice(0, 20) : existing?.exitCriteria ?? [],
+      instructions: typeof instructions === 'string' ? instructions.trim().slice(0, 32_000) : existing?.instructions ?? '',
       remediationPolicy: {
         ...policy,
         maxAttempts: integer(maxRemediationAttempts, policy.maxAttempts ?? 2, 0, 20),
@@ -366,7 +392,7 @@ export function openRoutinesAndInboxStore(dbPath, {
     return doc;
   }
 
-  function graduateThreadToRoutine({ threadId, title, idempotencyKey, scheduleCron, exitCriteria, approvedBy = 'operator', maxRemediationAttempts, machineScope }) {
+  function graduateThreadToRoutine({ threadId, title, idempotencyKey, scheduleCron, exitCriteria, instructions, approvedBy = 'operator', maxRemediationAttempts, machineScope }) {
     const safeThread = assertSafeId(threadId, 'threadId');
     if (typeof title !== 'string' || !title.trim()) throw makeError('invalid-input', 'Routine title must be non-empty');
     const key = idempotencyKey == null ? `title:${title.trim()}` : `key:${assertSafeId(idempotencyKey, 'idempotencyKey')}`;
@@ -374,7 +400,7 @@ export function openRoutinesAndInboxStore(dbPath, {
       const prior = db.prepare('SELECT routine_id FROM routine_graduations WHERE source_thread_id = ? AND proposal_key = ?').get(safeThread, key);
       if (prior) return { routine: getRoutine(prior.routine_id), created: false };
       const routine = writeRoutine({
-        title, sourceThreadId: safeThread, triggerKind: 'schedule', scheduleCron, exitCriteria, maxRemediationAttempts,
+        title, sourceThreadId: safeThread, triggerKind: 'schedule', scheduleCron, exitCriteria, instructions, maxRemediationAttempts,
         owner: approvedBy, machineScope, metadata: { graduatedFromThreadId: safeThread, graduatedAt: currentIso() },
       });
       db.prepare('INSERT INTO routine_graduations VALUES (?, ?, ?)').run(safeThread, key, routine.routineId);
@@ -451,6 +477,9 @@ export function openRoutinesAndInboxStore(dbPath, {
     idempotencyKey = null,
     spawnFreshSessionFn = null,
     selectHost = null,
+    authorizeStart = null,
+    dispatchAssignmentFn = null,
+    recoverStart = false,
   } = {}) {
     const occurrenceId = deriveLogicalOccurrenceId(routineId, scheduleSlotKey);
     const idemKey = idempotencyKey == null ? occurrenceId : assertSafeId(idempotencyKey, 'idempotencyKey');
@@ -463,7 +492,12 @@ export function openRoutinesAndInboxStore(dbPath, {
         throw makeError('conflict', 'Occurrence idempotency key belongs to another routine');
       }
       const existing = getOccurrence(occurrenceId) ?? byKey;
-      if (existing && (existing.state !== 'start-failed' || existing.occurrenceId !== occurrenceId)) return { existing };
+      const now = nowMs();
+      if (existing) {
+        authorizeStart?.(existing, routine);
+        const retryable = existing.state === 'start-failed' || (recoverStart && existing.state === 'starting');
+        if (!retryable || (existing.startRetryAt ?? 0) > now) return { existing };
+      }
       if (routine.state === 'paused') throw makeError('conflict', `Routine "${routine.routineId}" is paused`);
       if (typeof spawnFreshSessionFn !== 'function') throw makeError('host-unreachable', 'No AHP session creation callback is configured');
       const nowIso = currentIso();
@@ -472,11 +506,13 @@ export function openRoutinesAndInboxStore(dbPath, {
         scheduleSlotKey: String(scheduleSlotKey).trim(), idempotencyKey: idemKey, sessionId: null, freshSession: false,
         executionRevision: 1, artifactRevision: 1, remediationAttempts: 0, lastEvidenceDigest: null,
         lastVerdict: null, escalatedToInbox: false, createdAt: nowIso,
-        exitCriteria: routine.exitCriteria,
+        exitCriteria: routine.exitCriteria, instructions: routine.instructions, assignmentTitle: routine.title,
       };
       occ.hostId = existing?.hostId ?? selectHost?.(routine) ?? null;
       occ.state = 'starting';
-      occ.startUnconfirmed = false;
+      occ.startUnconfirmed = existing?.state === 'starting';
+      occ.startToken = randomUUID();
+      occ.startRetryAt = now + 30_000;
       occ.updatedAt = nowIso;
       if (existing) updateOccurrence(occ);
       else db.prepare(`INSERT INTO routine_occurrences
@@ -489,33 +525,46 @@ export function openRoutinesAndInboxStore(dbPath, {
     });
     if (claim.existing) return { occurrence: claim.existing, deduplicated: true, freshSessionSpawned: false };
     const { occ, routine } = claim;
-    let spawned;
+    let spawned = null;
     try {
-      spawned = await spawnFreshSessionFn({ ...occ, routine, idempotencyKey: occurrenceId });
-      assertSafeId(spawned?.sessionId, 'acknowledged sessionId');
+      if (!occ.sessionId) {
+        spawned = await spawnFreshSessionFn({ ...occ, routine, idempotencyKey: occ.occurrenceId });
+        const sessionId = assertSafeId(spawned?.sessionId, 'acknowledged sessionId');
+        if (!updateStart(occ, { sessionId, freshSession: true })) return deduplicatedStart(occ.occurrenceId);
+      }
+      if (dispatchAssignmentFn) {
+        const ack = await dispatchAssignmentFn({ ...occ, routine, idempotencyKey: `${occ.occurrenceId}:assignment` });
+        if (ack === false || ack?.ok === false) throw makeError('dispatch-rejected', 'The initial assignment was not acknowledged');
+      }
     } catch (err) {
-      // A lost reply can hide a live session. Keep the claim until Gateway can prove the outcome.
-      finishStart(occurrenceId, null, err?.beforeSessionCreate !== true);
+      const uncertain = Boolean(occ.sessionId) || occ.startUnconfirmed || err?.beforeSessionCreate !== true;
+      updateStart(occ, { state: uncertain ? 'starting' : 'start-failed', startUnconfirmed: uncertain,
+        startRetryAt: nowMs() + 5_000, startToken: null });
       throw err;
     }
-    const occurrence = finishStart(occurrenceId, spawned.sessionId.trim());
-    return { occurrence, deduplicated: Boolean(spawned.deduplicated), freshSessionSpawned: !spawned.deduplicated };
+    if (!updateStart(occ, { state: 'running', startUnconfirmed: false, startToken: null, startRetryAt: null })) {
+      return deduplicatedStart(occ.occurrenceId);
+    }
+    emit('routine.occurrence.started', { routineId: occ.routineId, occurrenceId: occ.occurrenceId, sessionId: occ.sessionId });
+    return { occurrence: occ, deduplicated: !spawned || Boolean(spawned.deduplicated), freshSessionSpawned: Boolean(spawned && !spawned.deduplicated) };
   }
 
-  function finishStart(occurrenceId, sessionId, unconfirmed = false) {
-    const result = transaction(() => {
-      const occ = getOccurrence(occurrenceId);
-      if (occ?.state !== 'starting') return { occ, changed: false };
+  function deduplicatedStart(occurrenceId) {
+    return { occurrence: getOccurrence(occurrenceId), deduplicated: true, freshSessionSpawned: false };
+  }
+
+  function updateStart(attempt, patch) {
+    return transaction(() => {
+      const occ = getOccurrence(attempt.occurrenceId);
+      if (occ?.state !== 'starting' || occ.startToken !== attempt.startToken) return false;
       const routine = getRoutine(occ.routineId);
-      const state = sessionId ? 'running' : unconfirmed ? 'starting' : 'start-failed';
-      Object.assign(occ, { sessionId, freshSession: Boolean(sessionId), state, startUnconfirmed: unconfirmed, updatedAt: currentIso() });
+      Object.assign(occ, patch, { updatedAt: currentIso() });
       updateOccurrence(occ);
       updateRoutineState(routine, occ.state, occ.updatedAt);
       projectOccurrence(occ, routine);
-      return { occ, changed: true };
+      Object.assign(attempt, occ);
+      return true;
     });
-    if (sessionId && result.changed) emit('routine.occurrence.started', { routineId: result.occ.routineId, occurrenceId, sessionId });
-    return result.occ;
   }
 
   async function evaluateOccurrence({
@@ -525,6 +574,7 @@ export function openRoutinesAndInboxStore(dbPath, {
     evidence,
     evaluateFn,
     dispatchRemediationFn = null,
+    retireSessionFn = null,
   } = {}) {
     if (typeof evaluateFn !== 'function') {
       throw makeError('invalid-input', 'evaluateOccurrence requires evaluateFn({ occurrence, evidence })');
@@ -556,6 +606,10 @@ export function openRoutinesAndInboxStore(dbPath, {
         const reply = noChange(reason, before);
         if (reason === 'no-new-evidence' || reason === 'remediation-pending') {
           Object.assign(reply, await dispatchPending(id, dispatchRemediationFn));
+        }
+        if (reason === 'completed') {
+          await retireCompletedSession(id, retireSessionFn);
+          reply.occurrence = getOccurrence(id);
         }
         return reply;
       }
@@ -601,6 +655,7 @@ export function openRoutinesAndInboxStore(dbPath, {
       });
       if (result.evaluated) {
         Object.assign(result, await dispatchPending(id, dispatchRemediationFn));
+        if (result.verdict === 'pass') await retireCompletedSession(id, retireSessionFn);
         result.occurrence = getOccurrence(id);
         result.nextBackoffAt = result.occurrence.nextBackoffAt;
         emit('routine.occurrence.evaluated', { occurrenceId: id, verdict, nextState: result.occurrence.state,
@@ -641,29 +696,69 @@ export function openRoutinesAndInboxStore(dbPath, {
     return { remediationPending: false, remediationDispatched: true };
   }
 
-  async function tick({ spawnFreshSessionFn, selectHost, findAcknowledgedSession, dispatchRemediationFn } = {}) {
+  async function retireCompletedSession(id, retire) {
+    if (!retire) return;
+    const claim = transaction(() => {
+      const occ = getOccurrence(id);
+      if (occ?.state !== 'completed' || !occ.sessionId || occ.sessionRetiredAt || (occ.retireRetryAt ?? 0) > nowMs()) return null;
+      occ.retireRetryAt = nowMs() + 30_000;
+      updateOccurrence(occ);
+      return occ;
+    });
+    if (!claim) return;
+    let failure = null;
+    try {
+      const ack = await retire(claim);
+      if (ack === false || ack?.ok === false) throw makeError('host-close-unconfirmed', 'Closure was not acknowledged');
+    } catch (err) {
+      failure = err.code || 'session-close-failed';
+    }
+    transaction(() => {
+      const occ = getOccurrence(id);
+      if (occ.retireRetryAt !== claim.retireRetryAt) return;
+      occ.retireRetryAt = failure ? nowMs() + 30_000 : null;
+      occ.retireError = failure;
+      if (!failure) occ.sessionRetiredAt = currentIso();
+      updateOccurrence(occ);
+    });
+  }
+
+  async function tick({ spawnFreshSessionFn, selectHost, authorizeStart, dispatchAssignmentFn, dispatchRemediationFn, retireSessionFn } = {}) {
     const slot = new Date(Math.floor(nowMs() / 60_000) * 60_000);
+    const started = [];
+    const errors = [];
     const due = db.prepare('SELECT occurrence_id FROM routine_remediation WHERE dispatched = 0 AND due_at <= ? ORDER BY due_at LIMIT 50').all(nowMs());
     let remediationsDispatched = 0;
     for (const { occurrence_id: id } of due) {
       const result = await serializeOccurrence(id, () => dispatchPending(id, dispatchRemediationFn));
       if (result.remediationDispatched) remediationsDispatched++;
     }
-    if (findAcknowledgedSession) {
-      for (const row of db.prepare("SELECT doc_json FROM routine_occurrences WHERE state = 'starting'").all()) {
-        const occ = JSON.parse(row.doc_json);
-        const sessionId = findAcknowledgedSession(occ);
-        if (sessionId) finishStart(occ.occurrenceId, assertSafeId(sessionId, 'acknowledged sessionId'));
+    if (spawnFreshSessionFn) {
+      for (const row of db.prepare(`SELECT doc_json FROM routine_occurrences WHERE state IN ('starting', 'start-failed')
+        AND coalesce(json_extract(doc_json, '$.startRetryAt'), 0) <= ? ORDER BY updated_at LIMIT 50`).all(nowMs())) {
+        const { routineId, scheduleSlotKey, idempotencyKey } = JSON.parse(row.doc_json);
+        try {
+          const result = await startOccurrence({ routineId, scheduleSlotKey, idempotencyKey, selectHost,
+            spawnFreshSessionFn, authorizeStart, dispatchAssignmentFn, recoverStart: true });
+          if (result.occurrence.state === 'running') started.push(result.occurrence.occurrenceId);
+        } catch (err) {
+          errors.push({ routineId, code: err.code || 'start-failed', message: err.message });
+        }
+      }
+    }
+    if (retireSessionFn) {
+      for (const { occurrence_id: id } of db.prepare(`SELECT occurrence_id FROM routine_occurrences WHERE state = 'completed'
+        AND json_extract(doc_json, '$.sessionRetiredAt') IS NULL
+        AND coalesce(json_extract(doc_json, '$.retireRetryAt'), 0) <= ? ORDER BY updated_at LIMIT 50`).all(nowMs())) {
+        await serializeOccurrence(id, () => retireCompletedSession(id, retireSessionFn));
       }
     }
     const scheduleSlotKey = slot.toISOString();
-    const started = [];
-    const errors = [];
     for (const row of db.prepare("SELECT * FROM routines WHERE state <> 'paused'").all()) {
       const routine = routineDocument(row);
       try {
         if (routine.triggerKind !== 'schedule' || !routine.scheduleCron || !matchesSchedule(routine.scheduleCron, slot)) continue;
-        const result = await startOccurrence({ routineId: routine.routineId, scheduleSlotKey, selectHost, spawnFreshSessionFn });
+        const result = await startOccurrence({ routineId: routine.routineId, scheduleSlotKey, selectHost, spawnFreshSessionFn, dispatchAssignmentFn });
         if (result.freshSessionSpawned) started.push(result.occurrence.occurrenceId);
       } catch (err) {
         errors.push({ routineId: routine.routineId, code: err.code || 'start-failed', message: err.message });
@@ -690,6 +785,14 @@ export function openRoutinesAndInboxStore(dbPath, {
   }) {
     if (!FORUM_LENSES.has(lens)) throw makeError('invalid-input', `Invalid Forum lens "${lens}"`);
     const safeId = assertSafeId(itemId, 'itemId');
+    const content = {
+      lens, kind: String(kind), priority: Number(priority), escalated: escalated ? 1 : 0,
+      title: String(title || safeId).slice(0, 256), status_chip: String(statusChip || 'Open').slice(0, 160),
+      thread_id: threadId || null, routine_id: routineId || null, card_id: cardId || null, doc_json: canonicalJson(doc),
+    };
+    const previous = db.prepare('SELECT * FROM inbox_items WHERE item_id = ?').get(safeId);
+    if (previous && Object.entries(content).every(([key, value]) => key === 'doc_json'
+      ? value === canonicalJson(JSON.parse(previous.doc_json)) : value === previous[key])) return Number(previous.seq);
     const seq = nextInboxSeq();
     db.prepare(`
       INSERT INTO inbox_items (
@@ -708,11 +811,7 @@ export function openRoutinesAndInboxStore(dbPath, {
         card_id = excluded.card_id,
         doc_json = excluded.doc_json,
         updated_at = excluded.updated_at
-    `).run(
-      safeId, seq, lens, String(kind), Number(priority), escalated ? 1 : 0,
-      String(title || safeId).slice(0, 256), String(statusChip || 'Open').slice(0, 160),
-      threadId || null, routineId || null, cardId || null, JSON.stringify(doc), nowIso,
-    );
+    `).run(safeId, seq, ...Object.values(content), nowIso);
     bumpInboxSnapshotRev();
     return seq;
   }
@@ -872,6 +971,7 @@ export function openRoutinesAndInboxStore(dbPath, {
 
   return {
     dbPath,
+    snapshot: destination => writeSqliteSnapshot(db, destination),
     registerRoutine,
     graduateThreadToRoutine,
     getRoutine,

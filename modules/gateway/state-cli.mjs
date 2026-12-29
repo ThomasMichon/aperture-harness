@@ -74,7 +74,8 @@ export async function runGatewayStateCli(subArgs, flags, { resolvePipe }) {
         break;
 
       case 'backup':
-        output = await target.createBackup(flags.reason || 'cli');
+        output = await target.createBackup(flags.reason || 'cli', localStore && flags['routines-store-path']
+          ? { routinesStorePath: resolve(flags['routines-store-path']) } : undefined);
         break;
 
       case 'machines':
