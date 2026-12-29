@@ -1146,7 +1146,7 @@ export function createGatewayStateStore({
     title = undefined,
     metadata = undefined,
     expectedRevision = undefined,
-  }, { forumBound = false, hostClosed = false } = {}) {
+  }, { forumBound, hostClosed = false } = {}) {
     assertWritable();
     assertValidId(sessionId, 'sessionId');
     assertValidEnum(status, SESSION_STATUSES, 'session status');
@@ -1157,7 +1157,7 @@ export function createGatewayStateStore({
     const nowIso = currentIso();
     const patch = {
       status,
-      ...(forumBound ? { forumBound: true } : {}),
+      ...(forumBound !== undefined ? { forumBound } : {}),
       ...(hostClosed && status === 'closed' ? { hostClosedRevision: existing.revision + 1 } : {}),
       ...(activity !== undefined ? { activity: activity === null ? null : String(activity) } : {}),
       ...(title !== undefined ? { title: String(title) } : {}),
@@ -1175,6 +1175,40 @@ export function createGatewayStateStore({
     const session = getSession(sessionId);
     if (!session) throw new StateStoreError('not-found', `Session not found: ${sessionId}`);
     return session.forumBound ? session : updateSessionStatus(sessionId, { status: session.status }, { forumBound: true });
+  }
+
+  function clearForumBindingMarkerAfterRollback(sessionId, expectedRevision) {
+    const session = getSession(sessionId);
+    if (session?.forumBound !== true || session.revision !== expectedRevision) return;
+    updateSessionStatus(sessionId, { status: session.status, expectedRevision }, { forumBound: false });
+  }
+
+  function migrateSessionHost(sessionId, {
+    machineId,
+    status,
+    metadata = undefined,
+    expectedRevision = undefined,
+  }) {
+    assertWritable();
+    assertValidId(sessionId, 'sessionId');
+    assertValidName(machineId, 'machineId');
+    assertValidEnum(status, SESSION_STATUSES, 'session status');
+    const existing = doc.sessions[sessionId];
+    if (!existing) throw new StateStoreError('not-found', `Session not found: ${sessionId}`);
+    checkExpectedRevision(existing, expectedRevision, `sessions/${sessionId}`);
+
+    const nowIso = currentIso();
+    const patch = {
+      machineId,
+      status,
+      ...(metadata !== undefined ? { metadata: assertBoundedJson(metadata, 'metadata') } : {}),
+      lastHeartbeatAt: nowIso,
+      updatedAt: nowIso,
+      revision: existing.revision + 1,
+    };
+    doc.sessions[sessionId] = deepMergePreservingUnknown(existing, patch);
+    commitMutation(() => { doc.sessions[sessionId] = existing; });
+    return structuredClone(doc.sessions[sessionId]);
   }
 
   function getSession(sessionId) {
@@ -1247,6 +1281,8 @@ export function createGatewayStateStore({
     upsertSession,
     updateSessionStatus,
     markForumBound,
+    clearForumBindingMarkerAfterRollback,
+    migrateSessionHost,
     getSession,
     listSessions,
 

@@ -190,6 +190,56 @@ test('Forum repair blocks bound workers without blocking ordinary Host restores'
   assert.equal((await check('worker')).code, 'forum-unavailable');
 });
 
+test('An empty Forum store cannot restore authority for a marked Session', async t => {
+  const stateStore = createGatewayStateStore();
+  const original = openForumStore(':memory:');
+  const empty = openForumStore(':memory:');
+  t.after(() => { original.close(); empty.close(); stateStore.close(); });
+  stateStore.upsertHost({ hostId: 'host', machineId: 'host' });
+  stateStore.upsertSession({ sessionId: 'worker', machineId: 'host', metadata: { hostId: 'host' } });
+  let forum = original;
+  const actor = { principal: 'operator', roles: ['admin'] };
+  const cp = createControlPlane({
+    stateStore, getForumStore: () => forum, listLiveProviders: () => [],
+    openHubStream: () => assert.fail('Unverified worker must not contact the Host'),
+  });
+  const { threadId } = await callOp(cp, 'forum.threads.create', { title: 'Recover binding', mode: 'Autopilot' }, actor);
+  await callOp(cp, 'forum.threads.admitContract', { threadId, activeSessionId: 'worker' }, actor);
+  forum = empty;
+  for (const [op, extra] of [
+    ['sessions.resume', {}],
+    ['sessions.send', { text: 'Proceed' }],
+    ['sessions.checkRestoreAuthority', { hostId: 'host' }],
+  ]) {
+    const result = await cp.dispatch({ op, params: { sessionId: 'worker', ...extra } }, actor);
+    assert.equal(result.code, 'forum-unavailable');
+  }
+});
+
+test('Rejected admission removes only the marker it published', async t => {
+  const stateStore = createGatewayStateStore();
+  const forum = openForumStore(':memory:');
+  t.after(() => { forum.close(); stateStore.close(); });
+  stateStore.upsertHost({ hostId: 'host', machineId: 'host' });
+  for (const sessionId of ['ordinary', 'already-marked']) {
+    stateStore.upsertSession({ sessionId, machineId: 'host', metadata: { hostId: 'host' } });
+  }
+  stateStore.markForumBound('already-marked');
+  const actor = { principal: 'operator', roles: ['admin'] };
+  const cp = createControlPlane({ stateStore, getForumStore: () => forum, listLiveProviders: () => [] });
+  const { threadId } = await callOp(cp, 'forum.threads.create', { title: 'Validate admission', mode: 'Autopilot' }, actor);
+  for (const activeSessionId of ['ordinary', 'already-marked']) {
+    const result = await cp.dispatch({
+      op: 'forum.threads.admitContract', params: { threadId, activeSessionId, budgetUsd: -1 },
+    }, actor);
+    assert.equal(result.code, 'invalid-input');
+    assert.equal(forum.getWorkerBinding(activeSessionId), null);
+  }
+  assert.equal(stateStore.getSession('ordinary').forumBound, false);
+  assert.equal(stateStore.getSession('already-marked').forumBound, true);
+  assert.equal((await callOp(cp, 'sessions.checkRestoreAuthority', { sessionId: 'ordinary', hostId: 'host' }, actor)).allowed, true);
+});
+
 test('Venue attachment and provisioning hold the Session lifecycle lock through provider work', async t => {
   for (const op of ['venues.attach', 'venues.provision']) {
     const stateStore = createGatewayStateStore();

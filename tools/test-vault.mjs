@@ -869,4 +869,97 @@ describe('aperture vault: thin host auth relay, policy, overlays & MCP proxy', (
       rmSync(workDir, { recursive: true, force: true });
     }
   });
+
+  test('allowReusable opt-in permits non-expiring credentials with bounded cache TTL while defaulting to fail-closed', async () => {
+    const mockProvider = {
+      id: 'static-oauth',
+      kind: 'custom',
+      getToken: () => ({ ok: true, token: 'non-expiring-oauth-tok', reusable: true }),
+    };
+    const strictRelay = createVaultRelay({
+      config: {
+        schemaVersion: 1,
+        bindings: {
+          'strict-binding': validateVaultBinding({
+            id: 'strict-binding',
+            provider: 'static-oauth',
+            allowedHosts: ['api.example.org'],
+          }),
+          'reusable-binding': validateVaultBinding({
+            id: 'reusable-binding',
+            provider: 'static-oauth',
+            allowedHosts: ['api.example.org'],
+            maxTtlSec: 1800,
+            allowReusable: true,
+          }),
+        },
+      },
+      providerRegistry: { 'static-oauth': mockProvider },
+    });
+
+    const denied = await strictRelay.handleRequest({
+      op: 'token',
+      bindingId: 'strict-binding',
+      targetUrl: 'https://api.example.org/v1',
+    });
+    assert.equal(denied.ok, false);
+    assert.equal(denied.code, 'policy_denied');
+    assert.match(denied.error, /allowReusable: true/u);
+
+    const allowed = await strictRelay.handleRequest({
+      op: 'token',
+      bindingId: 'reusable-binding',
+      targetUrl: 'https://api.example.org/v1',
+    });
+    assert.equal(allowed.ok, true);
+    assert.equal(allowed.token, 'non-expiring-oauth-tok');
+    assert.ok(Date.parse(allowed.expiresAt) > Date.now());
+    assert.ok(Date.parse(allowed.expiresAt) <= Date.now() + 1805_000);
+
+    // Long-expiry (> maxTtlSec) token is capped to maxTtlSec under allowReusable: true,
+    // and flipping allowReusable -> false does not serve the cached reusable token.
+    const longProviderRegistry = {
+      'long-exp': {
+        id: 'long-exp',
+        kind: 'custom',
+        getToken: () => ({ ok: true, token: 'long-lived-api-tok', ttlSec: 86_400 }),
+      },
+    };
+    const longExpRelay = createVaultRelay({
+      config: {
+        schemaVersion: 1,
+        bindings: {
+          'long-api': validateVaultBinding({
+            id: 'long-api',
+            provider: 'long-exp',
+            allowedHosts: ['api.example.org'],
+            maxTtlSec: 600,
+            allowReusable: true,
+          }),
+        },
+      },
+      providerRegistry: longProviderRegistry,
+    });
+    const capped = await longExpRelay.handleRequest({ op: 'token', bindingId: 'long-api', targetUrl: 'https://api.example.org/v1' });
+    assert.equal(capped.ok, true);
+    assert.ok(Date.parse(capped.expiresAt) <= Date.now() + 605_000);
+    longExpRelay.reload({
+      config: {
+        schemaVersion: 1,
+        bindings: {
+          'long-api': validateVaultBinding({
+            id: 'long-api',
+            provider: 'long-exp',
+            allowedHosts: ['api.example.org'],
+            maxTtlSec: 600,
+            allowReusable: false,
+          }),
+        },
+      },
+      providerRegistry: longProviderRegistry,
+    });
+    const tightened = await longExpRelay.handleRequest({ op: 'token', bindingId: 'long-api', targetUrl: 'https://api.example.org/v1' });
+    assert.equal(tightened.ok, false);
+    assert.equal(tightened.code, 'policy_denied');
+  });
 });

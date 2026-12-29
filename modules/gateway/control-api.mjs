@@ -223,6 +223,19 @@ export const CONTROL_OPERATIONS = Object.freeze([
     },
   },
   {
+    op: 'sessions.get',
+    mcpName: 'aperture_sessions_get',
+    mutating: false,
+    description: 'Get a single agent session record by sessionId (O(1) targeted lookup).',
+    inputSchema: {
+      type: 'object',
+      required: ['sessionId'],
+      properties: {
+        sessionId: { type: 'string' },
+      },
+    },
+  },
+  {
     op: 'sessions.list',
     mcpName: 'aperture_sessions_list',
     mutating: false,
@@ -274,12 +287,14 @@ export const CONTROL_OPERATIONS = Object.freeze([
     op: 'sessions.resume',
     mcpName: 'aperture_sessions_resume',
     mutating: true,
-    description: 'Resume a suspended (or cold-restarted Host) agent session and optionally reattach its saved or specified Venues.',
+    description: 'Resume a suspended (or cold-restarted Host) agent session and optionally migrate it to a different online AHP Host (`targetHostId`) and reattach its saved or specified Venues.',
     inputSchema: {
       type: 'object',
       required: ['sessionId'],
       properties: {
         sessionId: { type: 'string' },
+        targetHostId: { type: 'string', description: 'Optional target online AHP Host ID to migrate a suspended session to (exports durable session state from source Host, imports onto target Host, resumes, and reattaches Venues).' },
+        skipStateTransfer: { type: 'boolean', description: 'When migrating with targetHostId, skip host-to-host state export/import if the target Host already shares or received /state out-of-band.' },
         reattachVenues: { type: 'boolean', description: 'Reattach previously attached Venues (default true).' },
         venueIds: { type: 'array', items: { type: 'string' } },
         ttlSec: { type: 'integer' },
@@ -1144,11 +1159,13 @@ export function createControlPlane({
 
   function assertForumWorkerAuthority(sessionId, { resume = false } = {}) {
     const forum = getForumStore?.();
-    if (!forum && stateStore.getSession(sessionId)?.forumBound === true) {
-      throw new StateStoreError('forum-unavailable', 'Cannot verify Forum worker authority while its store is unavailable');
-    }
     const binding = forum?.getWorkerBinding(sessionId);
-    if (!binding) return;
+    if (!binding || !binding.threadId) {
+      if (stateStore.getSession(sessionId)?.forumBound === true) {
+        throw new StateStoreError('forum-unavailable', 'Forum worker binding cannot be verified; repair the Forum store before restoring authority');
+      }
+      return;
+    }
     const thread = forum.getThread(binding.threadId);
     const allowed = resume ? ['queued', 'running'] : ['running'];
     if (!thread || binding.mode !== 'Autopilot' || thread.mode !== 'Autopilot'
@@ -1194,9 +1211,16 @@ export function createControlPlane({
           if (!sess) throw new StateStoreError('not-found', 'Session not found');
           assertMachineAuthorized(sess.machineId, actor, admin);
           const host = store.getHost(params.hostId);
-          if (!host || host.machineId !== sess.machineId || (sess.metadata?.hostId || sess.machineId) !== host.hostId) {
+          const pending = typeof sess.metadata?.pendingMigrationTargetHostId === 'string'
+            ? sess.metadata.pendingMigrationTargetHostId.trim() : '';
+          const ownerHost = typeof sess.metadata?.hostId === 'string' ? sess.metadata.hostId.trim() : '';
+          const ownsSession = pending
+            ? pending === host?.hostId && sess.metadata?.migrationStateTransferred === true
+            : host?.machineId === sess.machineId && (!ownerHost || ownerHost === host?.hostId);
+          if (!host || !ownsSession) {
             throw new StateStoreError('forbidden', 'Session is not assigned to this Host');
           }
+          assertMachineAuthorized(host.machineId, actor, admin);
           assertOwnedOrAdmin(host, actor, admin, `host "${host.hostId}"`);
           if (!['active', 'idle', 'starting'].includes(sess.status)) {
             throw new StateStoreError('forbidden', 'Session is not active; use an authorized Gateway resume');
@@ -1326,6 +1350,25 @@ export function createControlPlane({
         case 'worktrees.list':
           result = store.listAssets({ ...params, kind: 'worktree' });
           break;
+        case 'sessions.get': {
+          if (typeof params.sessionId !== 'string' || !params.sessionId.trim()) {
+            throw new StateStoreError('invalid-input', 'sessions.get requires sessionId');
+          }
+          const s = store.getSession(params.sessionId.trim());
+          if (!s) throw new StateStoreError('not-found', `Session not found: ${params.sessionId.trim()}`);
+          const pendingTargetHost = typeof s.metadata?.pendingMigrationTargetHostId === 'string' && s.metadata.pendingMigrationTargetHostId.trim()
+            ? store.getHost(s.metadata.pendingMigrationTargetHostId.trim())
+            : null;
+          const isHostingMachine = Boolean(
+            actor?.machineId && (actor.machineId === s.machineId || actor.machineId === pendingTargetHost?.machineId),
+          );
+          if (!isHostingMachine) {
+            assertMachineAuthorized(s.machineId, actor, admin);
+            assertOwnedOrAdmin(s, actor, admin, `session "${s.sessionId}"`);
+          }
+          result = s;
+          break;
+        }
         case 'sessions.list': {
           const attachments = store.listAttachments({});
           result = store.listSessions(params).map(s => ({
@@ -1343,6 +1386,15 @@ export function createControlPlane({
           }
           const host = store.getHost(params.hostId);
           if (!host) throw new StateStoreError('not-found', `AHP Host not found: ${params.hostId}`);
+          if (typeof params.sessionId === 'string' && params.sessionId.trim()) {
+            const existingSess = store.getSession(params.sessionId.trim());
+            if (existingSess?.metadata?.pendingMigrationTargetHostId) {
+              throw new StateStoreError(
+                'conflict',
+                `Session "${existingSess.sessionId}" has an in-flight migration to "${existingSess.metadata.pendingMigrationTargetHostId}" and cannot be re-instantiated`,
+              );
+            }
+          }
           assertMachineAuthorized(host.machineId, actor, admin);
           assertOwnedOrAdmin(host, actor, admin, `host "${host.hostId}"`);
           if (host.status === 'offline' || host.status === 'draining') {
@@ -1431,20 +1483,25 @@ export function createControlPlane({
             break;
           }
 
+          const deterministicSessionId = requestedSessionId || (
+            idemKey
+              ? `sess-${createHash('sha256').update(`${actor.principal}:${host.hostId}:${idemKey}`).digest('hex').slice(0, 12)}`
+              : null
+          );
+
           const runInstantiation = async () => {
             const cachedAfterQueue = findCachedByIdem();
             if (cachedAfterQueue) return cachedAfterQueue;
 
-            // Compute deterministic session ID ONCE before pre-validation so retries after Hub restarts
-            // recognize their own existing reservation/lease rather than conflicting with themselves!
-            const deterministicSessionId = requestedSessionId || (
-              idemKey
-                ? `sess-${createHash('sha256').update(`${actor.principal}:${host.hostId}:${idemKey}`).digest('hex').slice(0, 12)}`
-                : null
-            );
             const preExistingSession = deterministicSessionId ? store.getSession(deterministicSessionId) : null;
             if (preExistingSession) {
               assertOwnedOrAdmin(preExistingSession, actor, admin, `session "${deterministicSessionId}"`);
+              if (preExistingSession.metadata?.pendingMigrationTargetHostId) {
+                throw new StateStoreError(
+                  'conflict',
+                  `Session "${preExistingSession.sessionId}" has an in-flight migration to "${preExistingSession.metadata.pendingMigrationTargetHostId}" and cannot be re-instantiated`,
+                );
+              }
               if (
                 preExistingSession.machineId !== host.machineId
                 || (preExistingSession.metadata?.hostId && preExistingSession.metadata.hostId !== host.hostId)
@@ -1712,13 +1769,17 @@ export function createControlPlane({
             };
           };
 
+          const runGuardedInstantiation = () => (deterministicSessionId
+            ? withSessionLifecycleLock(deterministicSessionId, runInstantiation)
+            : runInstantiation());
+
           if (flightKey) {
-            const p = runInstantiation();
+            const p = runGuardedInstantiation();
             inFlightInstantiations.set(flightKey, p);
             try { result = await p; }
             finally { inFlightInstantiations.delete(flightKey); }
           } else {
-            result = await runInstantiation();
+            result = await runGuardedInstantiation();
           }
           break;
         }
@@ -1751,7 +1812,10 @@ export function createControlPlane({
             }
             const priorBinding = currentSuspensionBinding(store, sess);
             const hostConfirmed = Boolean(priorBinding);
-            if (sess.status === 'suspended' && (!params.confirmHostSuspension || hostConfirmed)) {
+            const pendingMigHostId = typeof sess.metadata?.pendingMigrationTargetHostId === 'string' && sess.metadata.pendingMigrationTargetHostId.trim()
+              ? sess.metadata.pendingMigrationTargetHostId.trim()
+              : null;
+            if (sess.status === 'suspended' && !pendingMigHostId && (!params.confirmHostSuspension || hostConfirmed)) {
               return {
                 session: sess,
                 hostSuspended: hostConfirmed,
@@ -1827,45 +1891,90 @@ export function createControlPlane({
               });
             }
 
-            const targetHost = suspensionHost(store, latestBeforeHost);
-            let hostSuspended = false;
-            if (targetHost) {
-              const suspAck = await requestProviderJsonRpc({
-                ...targetHost,
-                actor,
-                request: { op: 'session.suspend', sessionId: sid },
-                timeoutMs: 5000,
-              });
-              if (suspAck.ok !== true) {
+            const hostId = typeof latestBeforeHost.metadata?.hostId === 'string' ? latestBeforeHost.metadata.hostId.trim() : null;
+            const hostIdsToSuspend = [...new Set([hostId, pendingMigHostId].filter(Boolean))];
+            const confirmedHosts = new Map();
+            let sourceHostSuspended = false;
+            let pendingMigSuspended = !pendingMigHostId;
+            for (const targetId of hostIdsToSuspend) {
+              const hostRec = store.getHost(targetId);
+              if (!hostRec) continue;
+              assertMachineAuthorized(hostRec.machineId, actor, admin);
+              assertOwnedOrAdmin(hostRec, actor, admin, `host "${hostRec.hostId}"`);
+              const hostControlService = typeof hostRec.metadata?.controlService === 'string' && hostRec.metadata.controlService.trim()
+                ? hostRec.metadata.controlService.trim()
+                : hostRec.service;
+              const target = suspensionHost(store, { ...latestBeforeHost, machineId: hostRec.machineId, metadata: { hostId: targetId } });
+              if (target || listLiveProviders({ service: hostControlService, role: hostRec.role, machineId: hostRec.machineId })[0]) {
+                const suspAck = await requestProviderJsonRpc({
+                  service: hostControlService,
+                  role: hostRec.role,
+                  machineId: hostRec.machineId,
+                  registrationId: target?.registrationId,
+                  actor,
+                  request: { op: 'session.suspend', sessionId: sid },
+                  timeoutMs: 5000,
+                });
+                if (suspAck.ok !== true) {
+                  throw new StateStoreError(
+                    'host-suspend-failed',
+                    `AHP Host "${hostRec.hostId}" did not confirm suspension of session "${sid}": ${suspAck.message || 'no reply'}`,
+                  );
+                }
+                if (targetId === hostId) sourceHostSuspended = true;
+                if (targetId === pendingMigHostId) pendingMigSuspended = true;
+                if (target && suspAck.suspended === true && suspAck.sessionId === sid) {
+                  confirmedHosts.set(targetId, target);
+                }
+              } else if (targetId === pendingMigHostId && latestBeforeHost.metadata?.migrationStateTransferred === true) {
                 throw new StateStoreError(
                   'host-suspend-failed',
-                  `AHP Host did not confirm suspension of session "${sid}": ${suspAck.message || 'no reply'}`,
+                  `Pending migration target AHP Host "${hostRec.hostId}" is offline and cannot confirm suspension of session "${sid}"`,
                 );
               }
-              hostSuspended = suspAck.suspended === true && suspAck.sessionId === sid;
             }
 
             const latestBeforeWrite = store.getSession(sid);
             if (latestBeforeWrite?.revision !== latestBeforeHost.revision
-              || (hostSuspended && suspensionHost(store, latestBeforeWrite)?.identity !== targetHost.identity)) {
+              || [...confirmedHosts].some(([id, target]) => suspensionHost(store, {
+                ...latestBeforeWrite, machineId: target.machineId, metadata: { hostId: id },
+              })?.identity !== target.identity)) {
               throw new StateStoreError('conflict', `Session "${sid}" or its Host changed during suspension; retry to confirm`);
             }
-            const updatedSess = store.updateSessionStatus(sid, {
-              status: 'suspended',
-              expectedRevision: latestBeforeHost.revision,
-              metadata: {
-                ...(latestBeforeWrite.metadata || {}),
-                suspendedAt: new Date().toISOString(),
-                suspendReason: typeof params.reason === 'string' && params.reason.trim() ? params.reason.trim().slice(0, 256) : 'operator-stop',
-                suspendedVenues: savedVenues,
-                suspendedVenueIds: savedVenueIds,
-              },
-            });
+            const transferCompleted = latestBeforeWrite.metadata?.migrationStateTransferred === true;
+            const canReconcilePending = Boolean(pendingMigHostId && pendingMigSuspended && transferCompleted);
+            const shouldClearPending = !pendingMigHostId || canReconcilePending || !transferCompleted;
+            const promotedTargetRec = canReconcilePending ? store.getHost(pendingMigHostId) : null;
+            const effectiveHostSuspended = promotedTargetRec
+              ? pendingMigSuspended
+              : (sourceHostSuspended || latestBeforeWrite.metadata?.hostSuspended === true);
+            const suspendedMeta = {
+              ...(latestBeforeWrite.metadata || {}),
+              ...(promotedTargetRec ? {
+                hostId: promotedTargetRec.hostId,
+                computeId: promotedTargetRec.computeId || promotedTargetRec.hostId,
+                hostService: promotedTargetRec.service,
+                hostRole: promotedTargetRec.role,
+                previousHostId: hostId,
+              } : {}),
+              pendingMigrationTargetHostId: shouldClearPending ? null : pendingMigHostId,
+              ...(shouldClearPending ? { migrationStateTransferred: false, migrationTransferId: null } : {}),
+              hostSuspended: effectiveHostSuspended,
+              suspendedAt: new Date().toISOString(),
+              suspendReason: typeof params.reason === 'string' && params.reason.trim() ? params.reason.trim().slice(0, 256) : 'operator-stop',
+              suspendedVenues: savedVenues,
+              suspendedVenueIds: savedVenueIds,
+            };
+            const updatedSess = promotedTargetRec
+              ? store.migrateSessionHost(sid, { status: 'suspended', machineId: promotedTargetRec.machineId, metadata: suspendedMeta, expectedRevision: latestBeforeWrite.revision })
+              : store.updateSessionStatus(sid, { status: 'suspended', metadata: suspendedMeta, expectedRevision: latestBeforeWrite.revision });
+            const identity = suspensionHost(store, updatedSess)?.identity;
+            const hostSuspended = Boolean(identity && hostIdsToSuspend.length && hostIdsToSuspend.every(id => confirmedHosts.has(id)));
             confirmedHostStops.delete(sid);
             const suspensionBinding = hostSuspended ? randomUUID() : null;
             if (hostSuspended) {
               if (confirmedHostStops.size >= 1024) confirmedHostStops.delete(confirmedHostStops.keys().next().value);
-              confirmedHostStops.set(sid, { revision: updatedSess.revision, identity: targetHost.identity, binding: suspensionBinding });
+              confirmedHostStops.set(sid, { revision: updatedSess.revision, identity, binding: suspensionBinding });
             }
             const preservedClaims = typeof store.listClaims === 'function'
               ? store.listClaims({ sessionId: sid }).filter(c => c.status === 'active' || c.status === 'requires-settlement')
@@ -1900,17 +2009,152 @@ export function createControlPlane({
             if (sess.status === 'closed') {
               throw new StateStoreError('conflict', `Session "${sid}" is closed (terminal) and cannot be resumed; start a new session instead`);
             }
-            const hostId = typeof sess.metadata?.hostId === 'string' ? sess.metadata.hostId.trim() : null;
+            const sourceHostId = typeof sess.metadata?.hostId === 'string' ? sess.metadata.hostId.trim() : null;
+            const pendingTargetHostId = typeof sess.metadata?.pendingMigrationTargetHostId === 'string' && sess.metadata.pendingMigrationTargetHostId.trim()
+              ? sess.metadata.pendingMigrationTargetHostId.trim()
+              : null;
+            const reqTargetHostId = typeof params.targetHostId === 'string' && params.targetHostId.trim() ? params.targetHostId.trim() : null;
+            if (pendingTargetHostId && reqTargetHostId !== pendingTargetHostId) {
+              throw new StateStoreError(
+                'conflict',
+                `Session "${sid}" has an unconfirmed migration to "${pendingTargetHostId}"; retry sessions.resume with targetHostId="${pendingTargetHostId}" to reconcile instead of creating a second active runtime`,
+              );
+            }
+            const migrating = Boolean(reqTargetHostId && reqTargetHostId !== sourceHostId);
+            if (migrating && sess.status !== 'suspended') {
+              throw new StateStoreError('conflict', `Session "${sid}" must be suspended before migrating to targetHostId "${reqTargetHostId}" (current status: ${sess.status})`);
+            }
+            const hostId = migrating ? reqTargetHostId : sourceHostId;
             const hostRec = hostId ? store.getHost(hostId) : null;
             if (!hostRec) {
               throw new StateStoreError('not-found', `AHP Host not found for session "${sid}" (hostId=${hostId || 'none'})`);
             }
             assertMachineAuthorized(hostRec.machineId, actor, admin);
             assertOwnedOrAdmin(hostRec, actor, admin, `host "${hostRec.hostId}"`);
+            if (migrating && hostRec.status !== 'online') {
+              throw new StateStoreError('conflict', `Target AHP Host "${hostRec.hostId}" is not online (status=${hostRec.status})`);
+            }
 
             const hostControlService = typeof hostRec.metadata?.controlService === 'string' && hostRec.metadata.controlService.trim()
               ? hostRec.metadata.controlService.trim()
               : hostRec.service;
+
+            let migratedState = null;
+            const alreadyTransferredToTarget = Boolean(
+              migrating
+              && pendingTargetHostId === hostRec.hostId
+              && sess.metadata?.migrationStateTransferred === true,
+            );
+            let migrationTransferId = typeof sess.metadata?.migrationTransferId === 'string' && sess.metadata.migrationTransferId.trim()
+              ? sess.metadata.migrationTransferId.trim()
+              : null;
+            if (migrating && !alreadyTransferredToTarget && (pendingTargetHostId !== hostRec.hostId || !migrationTransferId)) {
+              migrationTransferId = randomUUID();
+              // Durably fence the pending migration destination BEFORE exporting state from sourceHost
+              // so a reconnecting client cannot resume the source Host while transfer is in flight.
+              store.updateSessionStatus(sid, {
+                status: 'suspended',
+                metadata: {
+                  ...(store.getSession(sid)?.metadata || {}),
+                  pendingMigrationTargetHostId: hostRec.hostId,
+                  migrationStateTransferred: false,
+                  migrationTransferId,
+                },
+              });
+            }
+            if (migrating && !alreadyTransferredToTarget) {
+              const sourceHostRec = sourceHostId ? store.getHost(sourceHostId) : null;
+              try {
+                if (params.skipStateTransfer === true) {
+                  if (sourceHostRec) {
+                    assertMachineAuthorized(sourceHostRec.machineId, actor, admin);
+                    const srcCtrl = typeof sourceHostRec.metadata?.controlService === 'string' && sourceHostRec.metadata.controlService.trim()
+                      ? sourceHostRec.metadata.controlService.trim()
+                      : sourceHostRec.service;
+                    const liveSrc = listLiveProviders({ service: srcCtrl, role: sourceHostRec.role, machineId: sourceHostRec.machineId })[0];
+                    if (liveSrc) {
+                      const srcSusp = await requestProviderJsonRpc({
+                        service: srcCtrl,
+                        role: sourceHostRec.role,
+                        machineId: sourceHostRec.machineId,
+                        actor,
+                        request: { op: 'session.suspend', sessionId: sid },
+                        timeoutMs: 5000,
+                      });
+                      if (srcSusp.ok !== true) {
+                        throw new StateStoreError('host-suspend-failed', `Source AHP Host "${sourceHostRec.hostId}" did not confirm suspension before skipStateTransfer migration: ${srcSusp.message || 'no reply'}`);
+                      }
+                    } else if (sess.metadata?.hostSuspended !== true) {
+                      throw new StateStoreError('host-suspend-failed', `Source AHP Host "${sourceHostRec.hostId}" is offline without confirmed suspension; refusing skipStateTransfer migration`);
+                    }
+                  } else if (sess.metadata?.hostSuspended !== true) {
+                    throw new StateStoreError('host-suspend-failed', `Source AHP Host "${sourceHostId || 'unknown'}" has not confirmed suspension and is unavailable for skipStateTransfer migration`);
+                  }
+                } else {
+                  if (!sourceHostRec) {
+                    throw new StateStoreError('not-found', `Source AHP Host "${sourceHostId}" not found for state export; pass skipStateTransfer: true if state is already present on "${hostRec.hostId}"`);
+                  }
+                  assertMachineAuthorized(sourceHostRec.machineId, actor, admin);
+                  const sourceControlService = typeof sourceHostRec.metadata?.controlService === 'string' && sourceHostRec.metadata.controlService.trim()
+                    ? sourceHostRec.metadata.controlService.trim()
+                    : sourceHostRec.service;
+                  const exported = await requestProviderJsonRpc({
+                    service: sourceControlService,
+                    role: sourceHostRec.role,
+                    machineId: sourceHostRec.machineId,
+                    actor,
+                    request: { op: 'session.state.export', sessionId: sid },
+                    timeoutMs: 30_000,
+                    maxReplyBytes: 24 * 1024 * 1024,
+                  });
+                  if (!exported.ok || !Array.isArray(exported.files)) {
+                    throw new StateStoreError('host-unreachable', `Failed exporting session state from "${sourceHostRec.hostId}": ${exported.message || 'unknown error'}`);
+                  }
+                  const imported = await requestProviderJsonRpc({
+                    service: hostControlService,
+                    role: hostRec.role,
+                    machineId: hostRec.machineId,
+                    actor,
+                    request: {
+                      op: 'session.state.import',
+                      sessionId: sid,
+                      files: exported.files,
+                      ...(migrationTransferId ? { transferId: migrationTransferId } : {}),
+                      ...(typeof exported.bundleSha256 === 'string' ? { bundleSha256: exported.bundleSha256 } : {}),
+                    },
+                    timeoutMs: 30_000,
+                  });
+                  if (!imported.ok) {
+                    throw new StateStoreError('host-unreachable', `Failed importing session state onto "${hostRec.hostId}": ${imported.message || 'unknown error'}`);
+                  }
+                  migratedState = { fileCount: imported.written ?? exported.files.length, totalBytes: imported.totalBytes ?? exported.totalBytes ?? 0 };
+                }
+                store.updateSessionStatus(sid, {
+                  status: 'suspended',
+                  metadata: {
+                    ...(store.getSession(sid)?.metadata || {}),
+                    pendingMigrationTargetHostId: hostRec.hostId,
+                    migrationStateTransferred: true,
+                    migrationTransferId,
+                  },
+                });
+              } catch (transferErr) {
+                // Transfer failed before invoking session.resume on targetHost; safe to release pre-export fence.
+                try {
+                  store.updateSessionStatus(sid, {
+                    status: 'suspended',
+                    metadata: {
+                      ...(store.getSession(sid)?.metadata || {}),
+                      pendingMigrationTargetHostId: null,
+                      migrationStateTransferred: false,
+                      migrationTransferId: null,
+                    },
+                  });
+                } catch {}
+                throw transferErr;
+              }
+            }
+
             const resumeAck = await requestProviderJsonRpc({
               service: hostControlService,
               role: hostRec.role,
@@ -1928,14 +2172,28 @@ export function createControlPlane({
             if (!latestBeforeWrite || latestBeforeWrite.status === 'closed') {
               throw new StateStoreError('conflict', `Session "${sid}" was closed concurrently and cannot be resumed`);
             }
-            const updatedSess = store.updateSessionStatus(sid, {
-              status: 'active',
-              metadata: {
-                ...(latestBeforeWrite.metadata || {}),
-                resumedAt: new Date().toISOString(),
-                sessionUri: typeof resumeAck.sessionUri === 'string' ? resumeAck.sessionUri : (latestBeforeWrite.metadata?.sessionUri || `ahp-session:/${sid}`),
-              },
-            });
+            const nowIso = new Date().toISOString();
+            const resumedMeta = {
+              ...(latestBeforeWrite.metadata || {}),
+              pendingMigrationTargetHostId: null,
+              migrationStateTransferred: false,
+              migrationTransferId: null,
+              hostSuspended: false,
+              ...(migrating ? {
+                hostId: hostRec.hostId,
+                computeId: hostRec.computeId || hostRec.hostId,
+                hostService: hostRec.service,
+                hostRole: hostRec.role,
+                previousHostId: sourceHostId,
+                migratedAt: nowIso,
+                ...(migratedState ? { migratedState } : {}),
+              } : {}),
+              resumedAt: nowIso,
+              sessionUri: typeof resumeAck.sessionUri === 'string' ? resumeAck.sessionUri : (latestBeforeWrite.metadata?.sessionUri || `ahp-session:/${sid}`),
+            };
+            const updatedSess = migrating
+              ? store.migrateSessionHost(sid, { status: 'active', machineId: hostRec.machineId, metadata: resumedMeta })
+              : store.updateSessionStatus(sid, { status: 'active', metadata: resumedMeta });
 
             const shouldReattach = params.reattachVenues !== false;
             const savedSpecsMap = new Map();
@@ -2132,23 +2390,58 @@ export function createControlPlane({
               }
             }
 
-            // Notify Host to tear down in-memory session handle.
-            const closeTarget = suspensionHost(store, sess);
-            const closeAck = closeTarget
-              ? await requestProviderJsonRpc({
-                ...closeTarget,
+            // Notify Host (and any pending migration target Host) to tear down in-memory session handles.
+            // Require confirmed teardown of a pending migration target before marking the session closed (unless force=true).
+            const hostId = typeof sess.metadata?.hostId === 'string' ? sess.metadata.hostId.trim() : null;
+            const pendingCloseTarget = typeof sess.metadata?.pendingMigrationTargetHostId === 'string' && sess.metadata.pendingMigrationTargetHostId.trim()
+              ? sess.metadata.pendingMigrationTargetHostId.trim()
+              : null;
+            const targetsToClose = [...new Set([hostId, pendingCloseTarget].filter(Boolean))];
+            const confirmedCloses = new Map();
+            for (const targetId of targetsToClose) {
+              const hostRec = store.getHost(targetId);
+              if (!hostRec) {
+                if (targetId === pendingCloseTarget && !force) {
+                  throw new StateStoreError('host-unreachable', `Pending migration target Host "${targetId}" is missing; cannot confirm teardown before closing session "${sid}" (pass force: true to override)`);
+                }
+                continue;
+              }
+              assertMachineAuthorized(hostRec.machineId, actor, admin);
+              assertOwnedOrAdmin(hostRec, actor, admin, `host "${hostRec.hostId}"`);
+              const hostControlService = typeof hostRec.metadata?.controlService === 'string' && hostRec.metadata.controlService.trim()
+                ? hostRec.metadata.controlService.trim()
+                : hostRec.service;
+              const target = suspensionHost(store, { ...sess, machineId: hostRec.machineId, metadata: { hostId: targetId } });
+              const closeAck = await requestProviderJsonRpc({
+                service: hostControlService,
+                role: hostRec.role,
+                machineId: hostRec.machineId,
+                registrationId: target?.registrationId,
                 actor,
                 request: { op: 'session.close', sessionId: sid },
                 timeoutMs: 4000,
-              }).catch(() => null) : null;
+              }).catch(err => ({ ok: false, message: err?.message || String(err) }));
+              if (target && closeAck.ok === true && closeAck.closed === true && closeAck.sessionId === sid) confirmedCloses.set(targetId, target);
+              if ((targetId === pendingCloseTarget && closeAck.ok !== true && !force)
+                || (closeAck.code === 'close-failed' && !force)) {
+                throw new StateStoreError(
+                  closeAck.code === 'close-failed' ? 'host-close-failed' : 'host-unreachable',
+                  `AHP Host "${hostRec.hostId}" did not confirm close of session "${sid}": ${closeAck.message || 'no reply'}`,
+                );
+              }
+            }
 
             const latestSess = store.getSession(sid) || sess;
-            const hostClosed = closeAck?.ok === true && closeAck.closed === true && closeAck.sessionId === sid
-              && latestSess.revision === sess.revision && suspensionHost(store, latestSess)?.identity === closeTarget.identity;
+            const hostClosed = latestSess.revision === sess.revision && targetsToClose.length > 0
+              && targetsToClose.every(id => {
+                const target = confirmedCloses.get(id);
+                return target && suspensionHost(store, { ...latestSess, machineId: target.machineId, metadata: { hostId: id } })?.identity === target.identity;
+              });
             const closedSess = store.updateSessionStatus(sid, {
               status: 'closed',
               metadata: {
                 ...(latestSess.metadata || {}),
+                pendingMigrationTargetHostId: null,
                 closedAt: new Date().toISOString(),
                 closeReason: reason,
                 suspendedVenues: [],
@@ -3449,27 +3742,35 @@ export function createControlPlane({
           assertOwnedOrAdmin(target, actor, admin, `forum thread "${params.threadId}"`);
           const workerId = typeof params.activeSessionId === 'string' ? params.activeSessionId.trim() : null;
           const admit = () => {
+            let newMarker = null;
             if (workerId) {
               const sess = store.getSession(workerId);
               if (!sess) throw new StateStoreError('not-found', `Session not found: ${workerId}`);
               assertMachineAuthorized(sess.machineId, actor, admin);
               assertOwnedOrAdmin(sess, actor, admin, `session "${workerId}"`);
               const latest = forum.getThread(target.threadId);
-              if (latest.mode === 'Autopilot' && ['active', 'idle'].includes(sess.status) && !latest.activeSessionId
+              if (sess.forumBound !== true && latest.mode === 'Autopilot' && ['active', 'idle'].includes(sess.status) && !latest.activeSessionId
                 && latest.quiescenceState !== 'pending-quiescence' && !forum.getWorkerBinding(workerId)) {
                 // Publish the durable repair marker first; an interrupted admission fails closed.
-                store.markForumBound(workerId);
+                newMarker = store.markForumBound(workerId);
               }
             }
-            return forum.admitExecutionContract({
-              ...params,
-              actor: actor.principal,
-              validateActiveSessionFn: sessionId => {
-                if (!['active', 'idle'].includes(store.getSession(sessionId)?.status)) {
-                  throw new StateStoreError('conflict', 'Admitting an active Forum worker requires an active or idle Session');
-                }
-              },
-            });
+            try {
+              return forum.admitExecutionContract({
+                ...params,
+                actor: actor.principal,
+                validateActiveSessionFn: sessionId => {
+                  if (!['active', 'idle'].includes(store.getSession(sessionId)?.status)) {
+                    throw new StateStoreError('conflict', 'Admitting an active Forum worker requires an active or idle Session');
+                  }
+                },
+              });
+            } catch (err) {
+              if (newMarker && !forum.getWorkerBinding(workerId)) {
+                store.clearForumBindingMarkerAfterRollback(workerId, newMarker.revision);
+              }
+              throw err;
+            }
           };
           result = workerId ? await withSessionLifecycleLock(workerId, admit) : admit();
           emitChange('forum.contract.admitted', { threadId: result.threadId, executionRevision: result.executionRevision });

@@ -202,6 +202,8 @@ Use a real directory and file for the Forum database. Gateway rejects symbolic l
 
 During Gateway handover, the standby defers opening Forum SQLite until it owns the writer lease. If the Forum database is unavailable after startup, Forum-bound workers stay fenced, but ordinary sessions remain available for repair.
 
+An empty database does not restore a Forum worker's authority. If Gateway state marks a Session as Forum-bound but the binding is missing, restore the matching Forum snapshot before resuming that Session.
+
 ---
 
 ## 4. BYO Authelia OIDC Provider (`auth.example.com`)
