@@ -839,6 +839,7 @@ export async function startProductionAhpHost({
   const sessionCache = new Map(); // sessionId -> { sessionId, sessionUri, session }
   const idempotencyMap = new Map(); // idempotencyKey -> sessionId
   const importedBundles = new Map(); // sessionId -> bundleSha256 (for idempotent migration retries)
+  const inFlightResumes = new Map(); // sessionId -> Promise<{ sessionId, sessionUri }>
 
   async function acquireCopilotToken() {
     if (githubTokenEnv && process.env[githubTokenEnv]) {
@@ -1231,8 +1232,8 @@ export async function startProductionAhpHost({
       if (req.op === 'session.state.export') {
         const sid = typeof req.sessionId === 'string' ? req.sessionId.trim() : '';
         if (!sid) return { ok: false, code: 'invalid-input', message: 'session.state.export requires sessionId' };
-        if (sessionCache.has(sid)) {
-          return { ok: false, code: 'session-active', message: `Session "${sid}" is active on "${hostId}"; suspend it before exporting state` };
+        if (sessionCache.has(sid) || inFlightResumes.has(sid)) {
+          return { ok: false, code: 'session-active', message: `Session "${sid}" is active or resuming on "${hostId}"; suspend it before exporting state` };
         }
         const exported = exportSessionStateFiles(absBaseDir, sid);
         log({ event: 'host-session-state-exported', hostId, sessionId: sid, fileCount: exported.fileCount, totalBytes: exported.totalBytes });
@@ -1242,14 +1243,14 @@ export async function startProductionAhpHost({
         const sid = typeof req.sessionId === 'string' ? req.sessionId.trim() : '';
         if (!sid) return { ok: false, code: 'invalid-input', message: 'session.state.import requires sessionId' };
         const reqSha = typeof req.bundleSha256 === 'string' && req.bundleSha256.trim() ? req.bundleSha256.trim() : null;
-        if (sessionCache.has(sid)) {
+        if (sessionCache.has(sid) || inFlightResumes.has(sid)) {
           // Idempotent retry after a lost sessions.resume acknowledgement: if the exact same bundle
-          // was already imported and resumed on this Host, converge cleanly without overwriting active state.
+          // was already imported and is resuming/active on this Host, converge cleanly without touching disk.
           if (reqSha && importedBundles.get(sid) === reqSha) {
             log({ event: 'host-session-state-import-deduplicated', hostId, sessionId: sid, bundleSha256: reqSha });
             return { ok: true, sessionId: sid, bundleSha256: reqSha, deduplicated: true, alreadyActive: true, written: 0, totalBytes: 0 };
           }
-          return { ok: false, code: 'session-active', message: `Session "${sid}" is already active on "${hostId}"` };
+          return { ok: false, code: 'session-active', message: `Session "${sid}" is already active or resuming on "${hostId}"` };
         }
         const imported = importSessionStateFiles(absBaseDir, sid, req.files);
         importedBundles.set(sid, reqSha || imported.bundleSha256);
@@ -1264,12 +1265,25 @@ export async function startProductionAhpHost({
         if (existing) {
           return { ok: true, sessionId: existing.sessionId, sessionUri: existing.sessionUri, resumed: true, alreadyActive: true };
         }
-        const sess = await resumeManagedSession(sid);
-        const pub = await host.publishSession(sid);
-        const sessionUri = pub?.resource || pub?.sessionUri || `ahp-session:/${sid}`;
-        sessionCache.set(sid, { sessionId: sid, sessionUri, session: sess });
-        log({ event: 'host-session-resumed', hostId, sessionId: sid, sessionUri });
-        return { ok: true, sessionId: sid, sessionUri, resumed: true };
+        if (inFlightResumes.has(sid)) {
+          const joined = await inFlightResumes.get(sid);
+          return { ok: true, sessionId: joined.sessionId, sessionUri: joined.sessionUri, resumed: true, deduplicated: true };
+        }
+        const p = (async () => {
+          const sess = await resumeManagedSession(sid);
+          const pub = await host.publishSession(sid);
+          const sessionUri = pub?.resource || pub?.sessionUri || `ahp-session:/${sid}`;
+          sessionCache.set(sid, { sessionId: sid, sessionUri, session: sess });
+          log({ event: 'host-session-resumed', hostId, sessionId: sid, sessionUri });
+          return { sessionId: sid, sessionUri };
+        })();
+        inFlightResumes.set(sid, p);
+        try {
+          const out = await p;
+          return { ok: true, sessionId: out.sessionId, sessionUri: out.sessionUri, resumed: true };
+        } finally {
+          inFlightResumes.delete(sid);
+        }
       }
       if (req.op === 'session.close') {
         const rec = sessionCache.get(req.sessionId);

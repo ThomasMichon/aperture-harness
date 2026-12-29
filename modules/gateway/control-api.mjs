@@ -1481,7 +1481,8 @@ export function createControlPlane({
               : hostRec.service;
 
             let migratedState = null;
-            if (migrating && params.skipStateTransfer !== true) {
+            const alreadyTransferredToTarget = Boolean(migrating && pendingTargetHostId === hostRec.hostId);
+            if (migrating && !alreadyTransferredToTarget && params.skipStateTransfer !== true) {
               const sourceHostRec = sourceHostId ? store.getHost(sourceHostId) : null;
               if (!sourceHostRec) {
                 throw new StateStoreError('not-found', `Source AHP Host "${sourceHostId}" not found for state export; pass skipStateTransfer: true if state is already present on "${hostRec.hostId}"`);
