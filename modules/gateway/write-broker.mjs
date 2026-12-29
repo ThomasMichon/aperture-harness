@@ -45,6 +45,28 @@ function sanitizeDiagnostic(value, fallback = null) {
   return scrubbed?.slice(0, 256) ?? fallback;
 }
 
+function serializeProviderReceipt(receipt) {
+  try {
+    const raw = JSON.stringify(receipt ?? {});
+    if (!raw || Buffer.byteLength(raw) > 64 * 1024) return '{"redacted":true}';
+    return JSON.stringify(JSON.parse(raw), (key, value) => {
+      if (isCredentialName(key, WRITE_CREDENTIAL_FIELD) || hasCredentialLiteral(key) || hasCredentialUrl(key)) return undefined;
+      if (typeof value !== 'string' || !value) return value;
+      if (hasCredentialLiteral(value) || hasCredentialUrl(value)) return '[REDACTED]';
+      return scrubSessionExcerpt(value, value.length).text ?? '[REDACTED]';
+    });
+  } catch {
+    // An unpublishable receipt does not make a confirmed write ambiguous.
+    return '{"redacted":true}';
+  }
+}
+
+function readProviderReceipt(json) {
+  if (!json) return null;
+  try { return JSON.parse(serializeProviderReceipt(JSON.parse(json))); }
+  catch { return { redacted: true }; }
+}
+
 function hasCredentialUrl(text) {
   if (EMBEDDED_HTTP_CREDENTIAL.test(text)) return true;
   for (const match of text.replace(/&amp;/giu, '&').matchAll(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>]+/giu)) {
@@ -489,7 +511,7 @@ export function openWriteBroker(dbPath = ':memory:', {
       payloadSha256: r.payload_sha256,
       payload: r.payload_json === null ? null : JSON.parse(r.payload_json),
       status: r.status,
-      providerReceipt: r.provider_receipt_json ? JSON.parse(r.provider_receipt_json) : null,
+      providerReceipt: readProviderReceipt(r.provider_receipt_json),
       errorDetail: sanitizeDiagnostic(r.error_detail),
       createdAt: r.created_at,
       updatedAt: r.updated_at,
@@ -907,7 +929,7 @@ export function openWriteBroker(dbPath = ':memory:', {
           UPDATE write_intents
           SET status = 'committed', provider_receipt_json = ?, updated_at = ?
           WHERE intent_id = ? AND status = 'pending' AND executor_id = ? AND authority_incarnation = ?
-        `).run(JSON.stringify(outcome.receipt ?? {}), doneIso, intentId, safeExecutorId, admittedIncarnation);
+        `).run(serializeProviderReceipt(outcome.receipt), doneIso, intentId, safeExecutorId, admittedIncarnation);
         return { deduplicated: false, intent: formatIntent(db.prepare('SELECT * FROM write_intents WHERE intent_id = ?').get(intentId)) };
       }
 

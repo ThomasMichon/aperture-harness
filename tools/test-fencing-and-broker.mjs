@@ -525,6 +525,46 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
     } finally { broker.close(); }
   });
 
+  test('broker strips credentials from provider receipts without changing committed outcomes', async () => {
+    const dbPath = join(makeTmp('broker-receipt-'), 'broker.sqlite');
+    const broker = openWriteBroker(dbPath);
+    const { grantId } = broker.issueGrant({ actor: 'worker-a', repo: 'example/repo', allowedOperations: ['pr.comment'] });
+    const credential = 'example-credential-value';
+    const token = `${'ghp'}_${'A9'.repeat(18)}`;
+    const receipt = {
+      commentId: 7,
+      headers: { authorization: `Bearer ${credential}` },
+      details: {
+        access_token: credential,
+        note: token,
+        url: `https://example.org/check?access_token=${credential}`,
+        attachment: `${['-----BEGIN', 'OPENSSH', 'PRIVATE', 'KEY-----'].join(' ')}\n${credential}\n`,
+      },
+    };
+    const submit = (key, receipt) => broker.submitExternalWrite({
+      grantId, actor: 'worker-a', target: { repo: 'example/repo' }, operation: 'pr.comment', idempotencyKey: key,
+      payload: {}, executeFn: async () => ({ ok: true, receipt }),
+    });
+    try {
+      const { intent } = await submit('sanitized-receipt', receipt);
+      assert.equal(intent.status, 'committed');
+      const expected = { commentId: 7, details: { note: '[REDACTED]', url: '[REDACTED]', attachment: '[REDACTED]' } };
+      assert.deepEqual(intent.providerReceipt, expected);
+      const db = new DatabaseSync(dbPath);
+      try {
+        const read = db.prepare('SELECT provider_receipt_json FROM write_intents WHERE intent_id = ?');
+        assert.deepEqual(JSON.parse(read.get(intent.intentId).provider_receipt_json), expected);
+        db.prepare('UPDATE write_intents SET provider_receipt_json = ? WHERE intent_id = ?').run(JSON.stringify(receipt), intent.intentId);
+        assert.deepEqual(broker.listIntents()[0].providerReceipt, expected, 'legacy receipts are also sanitized on read');
+      } finally { db.close(); }
+      const unserializable = {};
+      unserializable.self = unserializable;
+      const second = await submit('unserializable-receipt', unserializable);
+      assert.equal(second.intent.status, 'committed');
+      assert.deepEqual(second.intent.providerReceipt, { redacted: true });
+    } finally { broker.close(); }
+  });
+
   test('broker rejects credential-bearing reconciliation evidence before recording a receipt', async () => {
     const broker = openWriteBroker();
     try {
@@ -1751,7 +1791,7 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
     let terminated;
     const revocation = new Promise(resolve => { terminated = resolve; });
     const boundary = {
-      workerIdentity: { uid: 1000, gid: 1000 },
+      workerIdentity: { uid: process.getuid?.() ?? 1000, gid: process.getgid?.() ?? 1000 },
       createSdkConnection: () => ({}),
       assertSdkEnrolled() {},
       async terminateAll() { this.closed = true; terminated(); },
