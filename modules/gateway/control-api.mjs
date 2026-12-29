@@ -1498,7 +1498,12 @@ export function createControlPlane({
                 role: hostRec.role,
                 machineId: hostRec.machineId,
                 actor,
-                request: { op: 'session.state.import', sessionId: sid, files: exported.files },
+                request: {
+                  op: 'session.state.import',
+                  sessionId: sid,
+                  files: exported.files,
+                  ...(typeof exported.bundleSha256 === 'string' ? { bundleSha256: exported.bundleSha256 } : {}),
+                },
                 timeoutMs: 30_000,
               });
               if (!imported.ok) {

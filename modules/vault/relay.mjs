@@ -91,6 +91,7 @@ export function createVaultRelay({
         headerName: evalRes.binding.headerName,
         scheme: evalRes.binding.scheme,
         maxTtlSec: evalRes.binding.maxTtlSec,
+        allowReusable: evalRes.binding.allowReusable === true,
         account: evalRes.binding.account,
         params: evalRes.binding.params,
       }))
@@ -321,15 +322,19 @@ export function createVaultRelay({
         });
       }
       if (providerExpMs - issuedAt > maxTtlMs) {
-        return vaultRefusal(
-          'policy_denied',
-          `Provider "${evalRes.binding.provider}" issued a credential valid for ${Math.ceil((providerExpMs - issuedAt) / 1000)}s, exceeding binding maxTtlSec (${evalRes.binding.maxTtlSec}s)`,
-          {
-            provider: evalRes.binding.provider,
-            bindingId: evalRes.binding.id,
-            hint: 'Configure the provider to issue shorter-lived tokens or raise the binding maxTtlSec within the allowed ceiling',
-          },
-        );
+        if (allowReusable) {
+          providerExpMs = issuedAt + maxTtlMs;
+        } else {
+          return vaultRefusal(
+            'policy_denied',
+            `Provider "${evalRes.binding.provider}" issued a credential valid for ${Math.ceil((providerExpMs - issuedAt) / 1000)}s, exceeding binding maxTtlSec (${evalRes.binding.maxTtlSec}s)`,
+            {
+              provider: evalRes.binding.provider,
+              bindingId: evalRes.binding.id,
+              hint: 'Configure the provider to issue shorter-lived tokens or raise the binding maxTtlSec within the allowed ceiling',
+            },
+          );
+        }
       }
 
       const cacheUntilMs = providerExpMs - EXPIRY_SKEW_MS;

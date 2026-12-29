@@ -1623,7 +1623,13 @@ test('Location-agnostic session state export/import and cross-host sessions.resu
 
     const imported = importSessionStateFiles(dstBase, sid, exported.files);
     assert.equal(imported.written, 3);
+    assert.equal(imported.bundleSha256, exported.bundleSha256);
     assert.equal(readFileSync(join(dstBase, 'session-state', sid, 'events.jsonl'), 'utf8'), '{"type":"turn","text":"PORTAL-CAKE-42"}\n');
+
+    // Atomic snapshot replacement removes stale files on subsequent A->B->A re-imports.
+    writeFileSync(join(dstBase, 'session-state', sid, 'stale-obsolete.txt'), 'old');
+    importSessionStateFiles(dstBase, sid, exported.files);
+    assert.equal(existsSync(join(dstBase, 'session-state', sid, 'stale-obsolete.txt')), false);
 
     // Control plane sessions.resume with targetHostId migrates suspended session from host-a -> host-b and reattaches Venues!
     const store = createGatewayStateStore({ filePath: join(tmp, 'state.json') });

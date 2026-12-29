@@ -1,5 +1,5 @@
-import { randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { hostname } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
@@ -19,6 +19,23 @@ function assertSafeSessionDirId(sessionId) {
   return sid;
 }
 
+function assertNotSymlinkIfExists(targetPath, label) {
+  const st = lstatSync(targetPath, { throwIfNoEntry: false });
+  if (st?.isSymbolicLink()) {
+    throw new Error(`Refusing symlinked ${label}: "${targetPath}"`);
+  }
+  return st;
+}
+
+function computeStateBundleSha256(files) {
+  const h = createHash('sha256');
+  const sorted = [...files].sort((a, b) => a.relPath.localeCompare(b.relPath));
+  for (const f of sorted) {
+    h.update(`${f.relPath}\0${f.contentBase64}\n`, 'utf8');
+  }
+  return h.digest('hex');
+}
+
 /**
  * Exports a suspended session's portable `/state/session-state/<sessionId>/` files
  * (excluding transient `*.lock` / `*.hold` files) as bounded base64 payloads so a session
@@ -26,10 +43,22 @@ function assertSafeSessionDirId(sessionId) {
  */
 export function exportSessionStateFiles(baseDir, sessionId) {
   const sid = assertSafeSessionDirId(sessionId);
-  const rootDir = resolve(baseDir, 'session-state', sid);
-  if (!existsSync(rootDir)) {
+  const absBase = resolve(baseDir);
+  const stateParent = resolve(absBase, 'session-state');
+  const rootDir = resolve(stateParent, sid);
+  assertNotSymlinkIfExists(absBase, 'state base directory');
+  assertNotSymlinkIfExists(stateParent, 'session-state root');
+  const rootSt = assertNotSymlinkIfExists(rootDir, 'session state directory');
+  if (!rootSt || !rootSt.isDirectory()) {
     throw new Error(`Session state directory not found for "${sid}"`);
   }
+  const realBase = realpathSync(absBase);
+  const realRoot = realpathSync(rootDir);
+  const relFromBase = relative(realBase, realRoot);
+  if (!relFromBase || relFromBase.startsWith('..') || isAbsolute(relFromBase)) {
+    throw new Error(`Session state root escapes configured base directory for "${sid}"`);
+  }
+
   const files = [];
   let totalBytes = 0;
   function walk(dir) {
@@ -44,6 +73,10 @@ export function exportSessionStateFiles(baseDir, sessionId) {
         if (files.length >= MAX_STATE_BUNDLE_FILES) {
           throw new Error(`Session state exceeds max file count (${MAX_STATE_BUNDLE_FILES})`);
         }
+        // Check file size BEFORE allocating memory with readFileSync.
+        if (totalBytes + st.size > MAX_STATE_BUNDLE_BYTES) {
+          throw new Error(`Session state exceeds max bundle size (${MAX_STATE_BUNDLE_BYTES} bytes)`);
+        }
         const buf = readFileSync(full);
         totalBytes += buf.length;
         if (totalBytes > MAX_STATE_BUNDLE_BYTES) {
@@ -56,27 +89,30 @@ export function exportSessionStateFiles(baseDir, sessionId) {
   }
   walk(rootDir);
   files.sort((a, b) => a.relPath.localeCompare(b.relPath));
-  return { sessionId: sid, totalBytes, fileCount: files.length, files };
+  const bundleSha256 = computeStateBundleSha256(files);
+  return { sessionId: sid, bundleSha256, totalBytes, fileCount: files.length, files };
 }
 
 /**
- * Imports a portable session state bundle into `<baseDir>/session-state/<sessionId>/`
- * with strict relative-path confinement and `0700`/`0600` permissions.
+ * Validates, stages, and atomically replaces `<baseDir>/session-state/<sessionId>/`
+ * with strict symlink rejection across all ancestors and `0700`/`0600` permissions.
  */
 export function importSessionStateFiles(baseDir, sessionId, files) {
   const sid = assertSafeSessionDirId(sessionId);
   if (!Array.isArray(files) || files.length === 0 || files.length > MAX_STATE_BUNDLE_FILES) {
     throw new Error(`Session state import requires 1..${MAX_STATE_BUNDLE_FILES} files`);
   }
-  const stateParent = resolve(baseDir, 'session-state');
+  const absBase = resolve(baseDir);
+  const stateParent = resolve(absBase, 'session-state');
   const rootDir = resolve(stateParent, sid);
-  mkdirSync(rootDir, { recursive: true, mode: 0o700 });
-  if (process.platform !== 'win32') {
-    try { chmodSync(stateParent, 0o700); chmodSync(rootDir, 0o700); } catch {}
-  }
+  assertNotSymlinkIfExists(absBase, 'state base directory');
+  assertNotSymlinkIfExists(stateParent, 'session-state root');
+  assertNotSymlinkIfExists(rootDir, 'session state directory');
 
+  // Validate every entry and total size budget up front before touching disk.
+  const prepared = [];
+  const seenPaths = new Set();
   let totalBytes = 0;
-  let written = 0;
   for (const item of files) {
     if (!item || typeof item.relPath !== 'string' || typeof item.contentBase64 !== 'string') {
       throw new Error('Invalid file entry in session state bundle');
@@ -86,26 +122,77 @@ export function importSessionStateFiles(baseDir, sessionId, files) {
       throw new Error(`Invalid relative path in session state bundle: "${item.relPath}"`);
     }
     if (cleanRel.endsWith('.lock') || cleanRel.endsWith('.hold')) continue;
-    const dest = resolve(rootDir, cleanRel);
-    const relCheck = relative(rootDir, dest);
-    if (!relCheck || relCheck.startsWith('..') || isAbsolute(relCheck)) {
+    const segments = cleanRel.split('/');
+    if (segments.some(seg => !seg || seg === '.' || seg === '..')) {
       throw new Error(`Session state path escapes destination root: "${item.relPath}"`);
     }
+    const normRel = segments.join('/');
+    if (seenPaths.has(normRel)) {
+      throw new Error(`Duplicate relative path in session state bundle: "${normRel}"`);
+    }
+    seenPaths.add(normRel);
     const buf = Buffer.from(item.contentBase64, 'base64');
     totalBytes += buf.length;
     if (totalBytes > MAX_STATE_BUNDLE_BYTES) {
       throw new Error(`Session state import exceeds max bundle size (${MAX_STATE_BUNDLE_BYTES} bytes)`);
     }
-    const parentDir = dirname(dest);
-    mkdirSync(parentDir, { recursive: true, mode: 0o700 });
-    const existingSt = lstatSync(dest, { throwIfNoEntry: false });
-    if (existingSt?.isSymbolicLink()) {
-      throw new Error(`Refusing to overwrite symlink in session state: "${cleanRel}"`);
-    }
-    writeFileSync(dest, buf, { mode: 0o600 });
-    written += 1;
+    prepared.push({ relPath: normRel, buf, contentBase64: item.contentBase64 });
   }
-  return { sessionId: sid, written, totalBytes };
+  if (prepared.length === 0) {
+    throw new Error('Session state bundle contains no importable files');
+  }
+
+  mkdirSync(stateParent, { recursive: true, mode: 0o700 });
+  assertNotSymlinkIfExists(stateParent, 'session-state root');
+  if (process.platform !== 'win32') {
+    try { chmodSync(stateParent, 0o700); } catch {}
+  }
+
+  const realBase = realpathSync(absBase);
+  const realParent = realpathSync(stateParent);
+  const relParent = relative(realBase, realParent);
+  if (relParent.startsWith('..') || isAbsolute(relParent)) {
+    throw new Error('session-state root escapes configured base directory');
+  }
+
+  // Stage complete snapshot into a fresh sibling temp directory, then swap atomically
+  // so partial failures never corrupt existing state and A->B->A migrations leave zero stale files.
+  const suffix = `${process.pid}.${randomBytes(4).toString('hex')}`;
+  const stageDir = join(stateParent, `.import-stage-${sid}-${suffix}`);
+  const backupDir = join(stateParent, `.import-backup-${sid}-${suffix}`);
+  mkdirSync(stageDir, { mode: 0o700 });
+  let movedExisting = false;
+  try {
+    for (const entry of prepared) {
+      const dest = resolve(stageDir, entry.relPath);
+      const relCheck = relative(stageDir, dest);
+      if (!relCheck || relCheck.startsWith('..') || isAbsolute(relCheck)) {
+        throw new Error(`Session state path escapes destination root: "${entry.relPath}"`);
+      }
+      mkdirSync(dirname(dest), { recursive: true, mode: 0o700 });
+      writeFileSync(dest, entry.buf, { mode: 0o600, flag: 'wx' });
+    }
+    if (process.platform !== 'win32') {
+      try { chmodSync(stageDir, 0o700); } catch {}
+    }
+    const existingSt = assertNotSymlinkIfExists(rootDir, 'session state directory');
+    if (existingSt) {
+      renameSync(rootDir, backupDir);
+      movedExisting = true;
+    }
+    renameSync(stageDir, rootDir);
+    if (movedExisting) {
+      try { rmSync(backupDir, { recursive: true, force: true }); } catch {}
+    }
+  } catch (err) {
+    try { rmSync(stageDir, { recursive: true, force: true }); } catch {}
+    if (movedExisting && !existsSync(rootDir) && existsSync(backupDir)) {
+      try { renameSync(backupDir, rootDir); } catch {}
+    }
+    throw err;
+  }
+  const bundleSha256 = computeStateBundleSha256(prepared);
+  return { sessionId: sid, bundleSha256, written: prepared.length, totalBytes };
 }
 
 const AGENT_TOOL_OPS = [
@@ -750,6 +837,7 @@ export async function startProductionAhpHost({
   const approveAll = async () => ({ kind: 'approved' });
   const sessionCache = new Map(); // sessionId -> { sessionId, sessionUri, session }
   const idempotencyMap = new Map(); // idempotencyKey -> sessionId
+  const importedBundles = new Map(); // sessionId -> bundleSha256 (for idempotent migration retries)
 
   async function acquireCopilotToken() {
     if (githubTokenEnv && process.env[githubTokenEnv]) {
@@ -1146,10 +1234,18 @@ export async function startProductionAhpHost({
       if (req.op === 'session.state.import') {
         const sid = typeof req.sessionId === 'string' ? req.sessionId.trim() : '';
         if (!sid) return { ok: false, code: 'invalid-input', message: 'session.state.import requires sessionId' };
+        const reqSha = typeof req.bundleSha256 === 'string' && req.bundleSha256.trim() ? req.bundleSha256.trim() : null;
         if (sessionCache.has(sid)) {
+          // Idempotent retry after a lost sessions.resume acknowledgement: if the exact same bundle
+          // was already imported and resumed on this Host, converge cleanly without overwriting active state.
+          if (reqSha && importedBundles.get(sid) === reqSha) {
+            log({ event: 'host-session-state-import-deduplicated', hostId, sessionId: sid, bundleSha256: reqSha });
+            return { ok: true, sessionId: sid, bundleSha256: reqSha, deduplicated: true, alreadyActive: true, written: 0, totalBytes: 0 };
+          }
           return { ok: false, code: 'session-active', message: `Session "${sid}" is already active on "${hostId}"` };
         }
         const imported = importSessionStateFiles(absBaseDir, sid, req.files);
+        importedBundles.set(sid, reqSha || imported.bundleSha256);
         log({ event: 'host-session-state-imported', hostId, sessionId: sid, written: imported.written, totalBytes: imported.totalBytes });
         return { ok: true, ...imported };
       }
