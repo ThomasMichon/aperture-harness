@@ -415,21 +415,29 @@ export async function shipJournalBackfill({
   const state = loadShipperState(stateDir);
   const destState = state.destinations?.[destKey] || {
     shippedOffsets: {},
+    metricOffsets: null,
+    logOffsets: null,
     knownSegmentSizes: {},
     shippedRecords: 0,
     lastShippedAt: null,
     checkpointedLoss: { droppedCount: 0, evictedSegments: 0, unreadGapCount: 0 },
     pendingGaps: [],
   };
-  const prevOffsets = { ...(destState.shippedOffsets || {}) };
+  const legacyOffsets = { ...(destState.shippedOffsets || {}) };
+  const prevMetricOffsets = destState.metricOffsets && typeof destState.metricOffsets === 'object'
+    ? { ...destState.metricOffsets }
+    : { ...legacyOffsets };
+  const prevLogOffsets = destState.logOffsets && typeof destState.logOffsets === 'object'
+    ? { ...destState.logOffsets }
+    : { ...legacyOffsets };
   const prevKnownSizes = { ...(destState.knownSegmentSizes || {}) };
-  const prevNewestSeg = typeof destState.lastNewestSegment === 'string' ? destState.lastNewestSegment : null;
-  const prevMetricsAckKey = typeof destState.pendingMetricsAckKey === 'string' ? destState.pendingMetricsAckKey : null;
+  const prevKnownDays = { ...(destState.knownSegmentDays || {}) };
   const prevLoss = destState.checkpointedLoss || { droppedCount: 0, evictedSegments: 0, unreadGapCount: 0 };
 
   const segments = listLocalSegments(stateDir);
   const survivingNames = new Set(segments.map(s => s.name));
   const newestSegName = segments.length > 0 ? segments[segments.length - 1].name : null;
+  const todayUtc = new Date(nowMs).toISOString().slice(0, 10).replaceAll('-', '');
 
   const newGaps = [];
   const curDropped = journalState.droppedCount || 0;
@@ -442,15 +450,19 @@ export async function shipJournalBackfill({
   if (curUnread > (prevLoss.unreadGapCount || 0)) {
     newGaps.push({ reason: 'journal-unread-gaps', delta: curUnread - (prevLoss.unreadGapCount || 0) });
   }
-  // Distinguish routine retention eviction of fully shipped closed segments from genuine unshipped evidence loss
-  // (including an active newest segment that could have received appends after the last ACK before eviction).
+  // Distinguish routine retention eviction of fully shipped CLOSED prior-day segments from genuine
+  // unshipped evidence loss (any same-day or appendable segment could receive appends after ACK before eviction).
+  const allTrackedNames = new Set([...Object.keys(prevMetricOffsets), ...Object.keys(prevLogOffsets)]);
   let vanishedFullyShipped = 0;
   let vanishedUnshipped = 0;
-  for (const [prevName, prevOff] of Object.entries(prevOffsets)) {
+  for (const prevName of allTrackedNames) {
     if (!survivingNames.has(prevName)) {
+      const mOff = prevMetricOffsets[prevName] ?? 0;
+      const lOff = prevLogOffsets[prevName] ?? 0;
       const knownSz = prevKnownSizes[prevName];
-      const wasActiveSegment = prevNewestSeg !== null && prevName === prevNewestSeg;
-      if (!Number.isInteger(knownSz) || prevOff < knownSz || wasActiveSegment) {
+      const segDay = prevKnownDays[prevName] || null;
+      const isClosedPriorDay = typeof segDay === 'string' && segDay < todayUtc;
+      if (!Number.isInteger(knownSz) || mOff < knownSz || lOff < knownSz || !isClosedPriorDay) {
         vanishedUnshipped++;
         newGaps.push({ segment: prevName, reason: 'missing-unshipped-segment' });
       } else {
@@ -465,21 +477,28 @@ export async function shipJournalBackfill({
 
   const metricRecords = [];
   const logRecords = [];
-  const nextOffsets = {};
+  const nextMetricOffsets = {};
+  const nextLogOffsets = {};
   const nextKnownSizes = {};
+  const nextKnownDays = {};
   let totalScannedBytes = 0;
   let totalRecords = 0;
   let oversizedSegment = null;
 
   for (const seg of segments) {
     nextKnownSizes[seg.name] = seg.size;
-    const startOff = Number.isInteger(prevOffsets[seg.name]) && prevOffsets[seg.name] >= 0 ? prevOffsets[seg.name] : 0;
+    if (seg.day) nextKnownDays[seg.name] = seg.day;
+    const prevM = Number.isInteger(prevMetricOffsets[seg.name]) && prevMetricOffsets[seg.name] >= 0 ? prevMetricOffsets[seg.name] : 0;
+    const prevL = Number.isInteger(prevLogOffsets[seg.name]) && prevLogOffsets[seg.name] >= 0 ? prevLogOffsets[seg.name] : 0;
+    const startOff = Math.min(prevM, prevL);
     if (startOff >= seg.size) {
-      nextOffsets[seg.name] = seg.size;
+      nextMetricOffsets[seg.name] = Math.max(prevM, seg.size);
+      nextLogOffsets[seg.name] = Math.max(prevL, seg.size);
       continue;
     }
     if (totalRecords >= maxRecords || totalScannedBytes >= maxBytes) {
-      nextOffsets[seg.name] = startOff;
+      nextMetricOffsets[seg.name] = prevM;
+      nextLogOffsets[seg.name] = prevL;
       continue;
     }
 
@@ -495,7 +514,8 @@ export async function shipJournalBackfill({
       slice = buf.subarray(0, n);
     } catch {
       newGaps.push({ segment: seg.name, reason: 'read-error' });
-      nextOffsets[seg.name] = startOff;
+      nextMetricOffsets[seg.name] = prevM;
+      nextLogOffsets[seg.name] = prevL;
       continue;
     } finally {
       if (fd !== null) { try { closeSync(fd); } catch { /* Best-effort close. */ } }
@@ -506,18 +526,17 @@ export async function shipJournalBackfill({
     while (pos < slice.length && totalRecords < maxRecords && totalScannedBytes < maxBytes) {
       const nl = slice.indexOf(0x0a, pos);
       if (nl === -1) {
-        // Charge scanned bytes even when no newline is present so corrupted files cannot spin unboundedly.
         const unscanned = slice.length - pos;
         totalScannedBytes += unscanned;
         const reachedSegmentEof = startOff + slice.length >= seg.size;
         if (pos === 0 && totalRecords === 0 && toRead >= maxBytes && !reachedSegmentEof) {
           oversizedSegment = seg.name;
         } else if (reachedSegmentEof && unscanned > 0 && (seg.name !== newestSegName || (seg.mtimeMs && seg.mtimeMs < nowMs - 60_000))) {
-          // Only report an abandoned unterminated tail when the read actually reached EOF of a rotated/idle segment.
           newGaps.push({ segment: seg.name, reason: 'unterminated-journal-tail', bytes: unscanned });
         }
         break;
       }
+      const lineStartAbs = startOff + pos;
       const lineBuf = slice.subarray(pos, nl);
       const lineLen = (nl - pos) + 1;
       totalScannedBytes += lineLen;
@@ -528,20 +547,35 @@ export async function shipJournalBackfill({
       if (!trimmed) continue;
       const parsed = parseStoredTelemetryRecord(trimmed);
       if (!parsed.ok) {
-        newGaps.push({ segment: seg.name, reason: parsed.reason });
+        if (lineStartAbs >= Math.max(prevM, prevL)) {
+          newGaps.push({ segment: seg.name, reason: parsed.reason });
+        }
         continue;
       }
-      // Enforce per-record localRetentionDays cutoff before enqueueing so old records inside a cutoff-day segment are never exported.
       const recTsMs = Date.parse(parsed.record.ts);
       if (Number.isFinite(recTsMs) && recTsMs < retentionCutoffMs) {
-        newGaps.push({ segment: seg.name, reason: 'expired-before-ship' });
+        if (lineStartAbs >= Math.max(prevM, prevL)) {
+          newGaps.push({ segment: seg.name, reason: 'expired-before-ship' });
+        }
         continue;
       }
-      if (parsed.record.kind === 'metric') metricRecords.push(parsed.record);
-      else if (parsed.record.kind === 'event') logRecords.push(parsed.record);
-      totalRecords++;
+      // Enqueue each stream ONLY for offsets not yet acknowledged by that stream's own cursor!
+      if (parsed.record.kind === 'metric' && lineStartAbs >= prevM) {
+        metricRecords.push(parsed.record);
+        totalRecords++;
+      } else if (parsed.record.kind === 'event' && lineStartAbs >= prevL) {
+        logRecords.push(parsed.record);
+        totalRecords++;
+      }
     }
-    nextOffsets[seg.name] = startOff + consumed;
+    const endAbs = startOff + consumed;
+    nextMetricOffsets[seg.name] = Math.max(prevM, endAbs);
+    nextLogOffsets[seg.name] = Math.max(prevL, endAbs);
+  }
+
+  const nextOffsets = {};
+  for (const seg of segments) {
+    nextOffsets[seg.name] = Math.min(nextMetricOffsets[seg.name] ?? 0, nextLogOffsets[seg.name] ?? 0);
   }
 
   // Preserve unknown compatible N+1 fields inside checkpointedLoss.
@@ -572,7 +606,8 @@ export async function shipJournalBackfill({
   };
 
   if (metricRecords.length === 0 && logRecords.length === 0) {
-    const stateChanged = JSON.stringify(prevOffsets) !== JSON.stringify(nextOffsets)
+    const stateChanged = JSON.stringify(prevMetricOffsets) !== JSON.stringify(nextMetricOffsets)
+      || JSON.stringify(prevLogOffsets) !== JSON.stringify(nextLogOffsets)
       || JSON.stringify(prevLoss) !== JSON.stringify(nextCheckpointedLoss)
       || JSON.stringify(destState.pendingGaps || []) !== JSON.stringify(persistedGaps);
     if (stateChanged) {
@@ -584,7 +619,10 @@ export async function shipJournalBackfill({
           [destKey]: {
             ...destState,
             shippedOffsets: nextOffsets,
+            metricOffsets: nextMetricOffsets,
+            logOffsets: nextLogOffsets,
             knownSegmentSizes: nextKnownSizes,
+            knownSegmentDays: nextKnownDays,
             checkpointedLoss: nextCheckpointedLoss,
             pendingGaps: persistedGaps,
           },
@@ -602,10 +640,11 @@ export async function shipJournalBackfill({
 
   let rejectedMetrics = 0;
   let rejectedLogs = 0;
-  const endpointGaps = [];
-  const batchRangeKey = JSON.stringify({ prevOffsets, nextOffsets });
+  let runningGaps = persistedGaps;
+  let runningShipped = destState.shippedRecords || 0;
+  let runningRejected = destState.rejectedRecords || 0;
 
-  if (metricRecords.length > 0 && prevMetricsAckKey !== batchRangeKey) {
+  if (metricRecords.length > 0) {
     const isVmJsonl = metricsFormat === 'vm-jsonl';
     const body = isVmJsonl
       ? encodeVictoriaMetricsJsonl(metricRecords, { machineId, writerId: identity.writerId })
@@ -620,23 +659,34 @@ export async function shipJournalBackfill({
     });
     if (psGap) {
       rejectedMetrics = psGap.rejectedCount;
-      endpointGaps.push(psGap);
+      runningGaps = mergeBoundedGaps(runningGaps, [psGap]);
     }
-    // Checkpoint that metrics for this exact offset range were already accepted so a subsequent logs
-    // retry NEVER resends duplicate metric samples!
-    if (logRecords.length > 0) {
-      saveShipperState(stateDir, {
-        ...state,
-        schemaVersion: TELEMETRY_SCHEMA_VERSION,
-        destinations: {
-          ...(state.destinations || {}),
-          [destKey]: {
-            ...destState,
-            pendingMetricsAckKey: batchRangeKey,
-          },
+    const acceptedM = Math.max(0, metricRecords.length - rejectedMetrics);
+    runningShipped += acceptedM;
+    runningRejected += rejectedMetrics;
+
+    // Immediately persist metricOffsets + partial rejection gaps/counts after metrics 2xx ACK
+    // so a subsequent logs failure NEVER resends acknowledged metric samples or drops rejection evidence!
+    saveShipperState(stateDir, {
+      ...state,
+      schemaVersion: TELEMETRY_SCHEMA_VERSION,
+      destinations: {
+        ...(state.destinations || {}),
+        [destKey]: {
+          ...destState,
+          shippedOffsets: legacyOffsets,
+          metricOffsets: nextMetricOffsets,
+          logOffsets: prevLogOffsets,
+          knownSegmentSizes: nextKnownSizes,
+          knownSegmentDays: nextKnownDays,
+          checkpointedLoss: nextCheckpointedLoss,
+          pendingGaps: runningGaps,
+          shippedRecords: runningShipped,
+          rejectedRecords: runningRejected,
+          lastShippedAt: new Date(nowMs).toISOString(),
         },
-      });
-    }
+      },
+    });
   }
 
   if (logRecords.length > 0) {
@@ -654,16 +704,17 @@ export async function shipJournalBackfill({
     });
     if (psGap) {
       rejectedLogs = psGap.rejectedCount;
-      endpointGaps.push(psGap);
+      runningGaps = mergeBoundedGaps(runningGaps, [psGap]);
     }
+    const acceptedL = Math.max(0, logRecords.length - rejectedLogs);
+    runningShipped += acceptedL;
+    runningRejected += rejectedLogs;
   }
 
-  const finalGaps = mergeBoundedGaps(persistedGaps, endpointGaps);
   const acceptedMetrics = Math.max(0, metricRecords.length - rejectedMetrics);
   const acceptedLogs = Math.max(0, logRecords.length - rejectedLogs);
 
-  // Commit shipper cursor + persisted gaps atomically ONLY after endpoints acknowledged 2xx,
-  // preserving unknown N+1 destination fields.
+  // Commit final unified shipper cursors + persisted gaps atomically after all active streams ACKed 2xx.
   saveShipperState(stateDir, {
     ...state,
     schemaVersion: TELEMETRY_SCHEMA_VERSION,
@@ -672,13 +723,14 @@ export async function shipJournalBackfill({
       [destKey]: {
         ...destState,
         shippedOffsets: nextOffsets,
+        metricOffsets: nextMetricOffsets,
+        logOffsets: nextLogOffsets,
         knownSegmentSizes: nextKnownSizes,
-        lastNewestSegment: newestSegName,
-        pendingMetricsAckKey: null,
+        knownSegmentDays: nextKnownDays,
         checkpointedLoss: nextCheckpointedLoss,
-        pendingGaps: finalGaps,
-        shippedRecords: (destState.shippedRecords || 0) + acceptedMetrics + acceptedLogs,
-        rejectedRecords: (destState.rejectedRecords || 0) + rejectedMetrics + rejectedLogs,
+        pendingGaps: runningGaps,
+        shippedRecords: runningShipped,
+        rejectedRecords: runningRejected,
         lastShippedAt: new Date(nowMs).toISOString(),
       },
     },
@@ -691,7 +743,7 @@ export async function shipJournalBackfill({
     rejectedMetrics,
     rejectedLogs,
     bytesShipped: totalScannedBytes,
-    gaps: finalGaps,
+    gaps: runningGaps,
   };
 }
 

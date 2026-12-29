@@ -147,7 +147,7 @@ describe('Phase 6.2 Gateway OTLP Telemetry Pod & stable-squawk health integratio
         nowMs,
       }), /HTTP 503/u);
 
-      // Retry succeeds -> both JSONL endpoints receive payloads and cursor advances.
+      // Retry succeeds -> already-acknowledged metrics are NOT resent (zero duplicates), logs succeed and commit!
       const s2 = await shipJournalBackfill({
         stateDir,
         machineId: 'box-1',
@@ -156,7 +156,8 @@ describe('Phase 6.2 Gateway OTLP Telemetry Pod & stable-squawk health integratio
         nowMs: nowMs + 2000,
       });
       assert.equal(s2.shipped, true);
-      assert.equal(s2.metricCount, 1);
+      assert.equal(s2.metricCount, 0, 'Already-acknowledged metrics must not be duplicated on logs retry');
+      assert.equal(receivedMetrics.length, 1);
       assert.equal(s2.logCount, 1);
       assert.equal(receivedLogs.length, 1);
       assert.equal(receivedLogs[0][0]._msg, 'gantry:maintain.ok');
