@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
+import { createRequire } from 'node:module';
 import {
   existsSync, lstatSync, mkdirSync, readdirSync, readFileSync,
   realpathSync, renameSync, rmSync, rmdirSync, statSync, writeFileSync,
@@ -22,6 +23,7 @@ const SAFE_CACHE_SCOPE_RE = /^[a-z0-9][a-z0-9._-]{0,127}$/u;
 const DEVICE_NAME_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/u;
 const SAFE_REF_RE = /^[A-Za-z0-9@][A-Za-z0-9._/@{}-]{0,200}$/u;
 const PERSISTENT_REF_RE = /^refs\/(?!bisect\/|rewritten\/|worktree\/).+\/.+$/u;
+const require = createRequire(import.meta.url);
 
 const IN_PROGRESS_GIT_MARKERS = Object.freeze([
   { path: 'rebase-merge', kind: 'rebase' },
@@ -497,6 +499,24 @@ export function createExternalCachePool({
   const absRoot = resolve(cacheRoot);
   const indexPath = join(absRoot, 'cache-index.json');
 
+  function withCacheLock(operation) {
+    mkdirSync(absRoot, { recursive: true, mode: 0o700 });
+    const lockPath = join(realpathSync(absRoot), '.cache.lock');
+    const stat = lstatSync(lockPath, { throwIfNoEntry: false });
+    if (stat && !stat.isFile()) throw new Error('Cache lock must be a regular file');
+    try { writeFileSync(lockPath, '', { flag: 'wx', mode: 0o600 }); }
+    catch (err) { if (err.code !== 'EEXIST') throw err; }
+    // SQLite takes an OS-backed exclusive lock on this file and releases it on process exit.
+    const { DatabaseSync } = require('node:sqlite');
+    const lock = new DatabaseSync(lockPath);
+    try {
+      lock.exec('PRAGMA busy_timeout = 500; BEGIN EXCLUSIVE');
+      return operation();
+    } finally {
+      lock.close();
+    }
+  }
+
   function isScopePart(s) {
     return typeof s === 'string' && s === s.trim() && SAFE_CACHE_SCOPE_RE.test(s)
       && !s.includes('..') && !s.endsWith('.') && !DEVICE_NAME_RE.test(s);
@@ -590,6 +610,10 @@ export function createExternalCachePool({
     assertOutsideWorktree(worktreeDir);
     const sc = scopeKeyFor({ trustScope, platform, toolchain, inputManifestHash });
     const bytes = Buffer.isBuffer(payload) ? payload : Buffer.from(String(payload || ''), 'utf8');
+    return withCacheLock(() => putLocked(sc, bytes));
+  }
+
+  function putLocked(sc, bytes) {
     const idx = loadIndex();
     if (bytes.length + idx.pendingBytes > maxBytes) {
       const err = new Error(`Cache artifact (${bytes.length} bytes) and pending writes exceed external cache pool quota (${maxBytes} bytes)`);
@@ -641,6 +665,11 @@ export function createExternalCachePool({
 
   function get({ trustScope, platform, toolchain, inputManifestHash }) {
     const sc = scopeKeyFor({ trustScope, platform, toolchain, inputManifestHash });
+    if (!existsSync(absRoot)) return null;
+    return withCacheLock(() => getLocked(sc));
+  }
+
+  function getLocked(sc) {
     const idx = loadIndex();
     const entry = idx.entries[sc.key];
     if (!entry) return null;
@@ -656,7 +685,7 @@ export function createExternalCachePool({
   }
 
   function stats() {
-    const idx = loadIndex();
+    const idx = existsSync(absRoot) ? withCacheLock(loadIndex) : { entries: {}, pendingBytes: 0 };
     const entries = Object.values(idx.entries);
     return {
       cacheRoot: absRoot,

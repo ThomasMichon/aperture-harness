@@ -1112,6 +1112,20 @@ export function createControlPlane({
     return claim.ownerKind === 'session' || !claim.threadId;
   }
 
+  function isOpenClaim(claim) {
+    return claim.status === 'active' || claim.status === 'requires-settlement';
+  }
+
+  function listSessionCustody(store, sessionId) {
+    const claims = new Map(store.listClaims({ sessionId }).filter(isOpenClaim).map(claim => [claim.claimId, claim]));
+    for (const thread of store.listThreads({ activeSessionId: sessionId })) {
+      for (const claim of store.listClaims({ threadId: thread.threadId }).filter(isOpenClaim)) {
+        if (!isStandaloneClaim(claim)) claims.set(claim.claimId, claim);
+      }
+    }
+    return [...claims.values()];
+  }
+
   function sweepIdleSessions() {
     const store = stateStore;
     if (retirementStopped || !store || store.closed || store.readOnly || store.standby) return Promise.resolve();
@@ -1713,7 +1727,7 @@ export function createControlPlane({
                 session: sess,
                 detachedVenueIds: [],
                 suspendedVenueDescriptors: normalizeSuspendedVenueDescriptors(sess.metadata?.suspendedVenueDescriptors),
-                preservedClaims: store.listClaims({ sessionId: sid }).filter(c => c.status === 'active' || c.status === 'requires-settlement'),
+                preservedClaims: listSessionCustody(store, sid),
                 resumable: true,
                 deduplicated: true,
               };
@@ -1748,7 +1762,8 @@ export function createControlPlane({
                     actor,
                     request: {
                       op: 'venue.detach', sessionId: sid, venueId: liveAtt.venueId, leaseId: liveAtt.leaseId,
-                      ...(disposeIfClean ? { disposeIfClean: true, ...allocatorWorktreeIdentity(v) } : {}),
+                      ...(v.metadata?.worktreeAssetId ? allocatorWorktreeIdentity(v) : {}),
+                      ...(disposeIfClean ? { disposeIfClean: true } : {}),
                     },
                     timeoutMs: disposeIfClean ? 20_000 : 4000,
                   });
@@ -1759,7 +1774,7 @@ export function createControlPlane({
                       `Venue "${v.venueId}" did not confirm runtime detach (retained lease as draining): ${detAck.message || 'no reply'}`,
                     );
                   }
-                  if (disposeIfClean) disposal = detAck.disposal;
+                  if (v.metadata?.worktreeAssetId) disposal = detAck.disposal;
                 }
                 store.detachVenue({ attachmentId: liveAtt.attachmentId, reason: 'session-suspended', cleanupConfirmed: true });
                 if (disposal) recordWorktreeDisposal(v, disposal);
@@ -1822,26 +1837,33 @@ export function createControlPlane({
             if (!latestBeforeWrite || latestBeforeWrite.status === 'closed') {
               throw new StateStoreError('conflict', `Session "${sid}" was closed concurrently and cannot transition to suspended`);
             }
-            const preservedClaims = typeof store.listClaims === 'function'
-              ? store.listClaims({ sessionId: sid }).filter(c => c.status === 'active' || c.status === 'requires-settlement')
-              : [];
-            const claimByVenue = new Map(preservedClaims.filter(c => c.venueId).map(c => [c.venueId, c]));
-            const rawDescriptors = savedVenues.map(sp => {
-                const v = store.getVenue(sp.venueId);
-                const cl = claimByVenue.get(sp.venueId) || null;
-                return {
-                  venueId: sp.venueId,
-                  prefix: sp.prefix || v?.prefix || null,
-                  machineId: v?.machineId || cl?.machineId || null,
-                  sourceId: v?.sourceId || null,
-                  repoKey: (v?.sourceId ? store.getVenueSource(v.sourceId)?.metadata?.repoKey : null)
-                    || v?.metadata?.repoKey || v?.metadata?.repo || cl?.repo || null,
-                  ref: v?.metadata?.branch || v?.metadata?.ref || cl?.branch || null,
-                  intendedUpstreamRef: v?.metadata?.intendedUpstreamRef ?? null,
-                  claimId: cl?.claimId || null,
-                  disposedClean: Boolean(v?.metadata?.disposedClean),
-                };
-              });
+            const preservedClaims = listSessionCustody(store, sid);
+            const claimsByVenue = new Map();
+            const venueSpecs = new Map(savedVenues.map(spec => [spec.venueId, spec]));
+            for (const claim of preservedClaims) {
+              const venueId = claimVenueId(store, claim);
+              if (!venueId) continue;
+              const prior = claimsByVenue.get(venueId);
+              if (!prior || isStandaloneClaim(prior)) claimsByVenue.set(venueId, claim);
+              if (!isStandaloneClaim(claim) && !venueSpecs.has(venueId)
+                && store.getThread(claim.threadId)?.activeSessionId === sid) venueSpecs.set(venueId, { venueId });
+            }
+            const rawDescriptors = [...venueSpecs.values()].map(sp => {
+              const v = store.getVenue(sp.venueId);
+              const cl = claimsByVenue.get(sp.venueId) || null;
+              return {
+                venueId: sp.venueId,
+                prefix: sp.prefix || v?.prefix || null,
+                machineId: v?.machineId || cl?.machineId || null,
+                sourceId: v?.sourceId || null,
+                repoKey: (v?.sourceId ? store.getVenueSource(v.sourceId)?.metadata?.repoKey : null)
+                  || v?.metadata?.repoKey || v?.metadata?.repo || cl?.repo || null,
+                ref: v?.metadata?.branch || v?.metadata?.ref || cl?.branch || null,
+                intendedUpstreamRef: v?.metadata?.intendedUpstreamRef ?? null,
+                claimId: cl?.claimId || null,
+                disposedClean: Boolean(v?.metadata?.disposedClean),
+              };
+            });
             const descriptorMap = new Map();
             for (const descriptor of normalizeSuspendedVenueDescriptors([
               ...normalizeSuspendedVenueDescriptors(latestBeforeWrite.metadata?.suspendedVenueDescriptors),
@@ -1978,11 +2000,12 @@ export function createControlPlane({
                   const claim = store.getClaim(descriptor.claimId);
                   vid ||= claimVenueId(store, claim);
                   const thread = claim?.threadId ? store.getThread(claim.threadId) : null;
-                  if (!claim || !['active', 'requires-settlement'].includes(claim.status)
-                      || (claim.sessionId !== sid && thread?.activeSessionId !== sid)) {
+                  const holdsCustody = claim && (isStandaloneClaim(claim)
+                    ? claim.sessionId === sid : thread?.activeSessionId === sid);
+                  if (!holdsCustody || !isOpenClaim(claim)) {
                     throw new StateStoreError('claim-unavailable', `Saved custody claim "${descriptor.claimId}" is no longer held by this session or its Thread`);
                   }
-                  assertOwnedOrAdmin(claim, actor, admin, `claim "${claim.claimId}"`);
+                  assertClaimAuthorized(store, claim, actor, admin);
                   vid = claimVenueId(store, claim) || vid;
                 }
                 if (!vid) throw new StateStoreError('not-found', 'Saved descriptor does not identify a preserved Venue');
@@ -2310,8 +2333,10 @@ export function createControlPlane({
             if (sessionProvisionLocks.has(sid)) {
               return { retired: false, session: sess, evaluation: { eligible: false, reason: 'venue-provision-in-progress' } };
             }
-            const getBlockingClaims = () => store.listClaims({ sessionId: sid }).filter(c => c.status === 'active' || c.status === 'requires-settlement').filter(
-              c => isStandaloneClaim(c) && (c.dirtyState !== 'clean' || c.status === 'requires-settlement'),
+            const getBlockingClaims = () => store.listClaims({ sessionId: sid }).filter(
+              // Only the allocator's verified disposal settles an open worktree claim automatically.
+              c => isOpenClaim(c) && isStandaloneClaim(c)
+                && (c.resourceKind === 'worktree' || c.dirtyState !== 'clean' || c.status === 'requires-settlement'),
             );
             const blockedByClaims = blockingClaims => ({
               retired: false,
@@ -2338,7 +2363,9 @@ export function createControlPlane({
               throw err;
             }
             const latestClaims = store.listClaims({ sessionId: sid });
-            for (const c of latestClaims.filter(c => isStandaloneClaim(c) && c.status === 'active' && c.dirtyState === 'clean')) {
+            const preservedThreadClaims = listSessionCustody(store, sid).filter(c => !isStandaloneClaim(c));
+            for (const c of latestClaims.filter(c => isStandaloneClaim(c) && c.resourceKind !== 'worktree'
+              && c.status === 'active' && c.dirtyState === 'clean')) {
               store.releaseClaim(c.claimId, { force: false, reason: 'idle-retirement-clean' });
             }
             const latestSess = store.getSession(sid) || sess;
@@ -2353,8 +2380,6 @@ export function createControlPlane({
                 ...(terminalBoundary ? { terminalBoundary } : {}),
               },
             });
-            const preservedThreadClaims = latestClaims.filter(c => ['active', 'requires-settlement'].includes(c.status)
-              && !isStandaloneClaim(c));
             emitChange('session.retired_idle', { sessionId: sid, reason: evaluation.reason, preservedThreadClaimCount: preservedThreadClaims.length });
             return {
               retired: true,
@@ -3462,8 +3487,11 @@ export function createControlPlane({
             const disposeIfClean = params.disposeIfClean === true && Boolean(v?.metadata?.worktreeAssetId);
             if (disposeIfClean) assertOwnedOrAdmin(v, actor, admin, `venue "${v.venueId}"`);
 
+            const disposeDetached = disposeIfClean && existingAtt.status === 'detached'
+              && v.metadata.disposedClean !== true
+              && !store.listAttachments({ venueId: v.venueId }).some(a => ['attached', 'pending'].includes(a.status));
             const requiresRuntimeCleanup = existingAtt.status === 'attached'
-              || (existingAtt.status === 'pending' && v?.state === 'draining');
+              || (existingAtt.status === 'pending' && v?.state === 'draining') || disposeDetached;
             let disposal = null;
             if (requiresRuntimeCleanup && v) {
               const venueSvc = typeof v.metadata?.service === 'string' ? v.metadata.service : 'venue';
@@ -3483,7 +3511,8 @@ export function createControlPlane({
                 actor,
                 request: {
                   op: 'venue.detach', sessionId: existingAtt.sessionId, venueId: existingAtt.venueId, leaseId: existingAtt.leaseId,
-                  ...(disposeIfClean ? { disposeIfClean: true, ...allocatorWorktreeIdentity(v) } : {}),
+                  ...(v.metadata?.worktreeAssetId ? allocatorWorktreeIdentity(v) : {}),
+                  ...(disposeIfClean ? { disposeIfClean: true } : {}),
                 },
                 timeoutMs: disposeIfClean ? 20_000 : 3000,
               });
@@ -3494,7 +3523,7 @@ export function createControlPlane({
                   `Venue "${v.venueId}" did not confirm runtime detach (retained lease and marked draining): ${detAck.message || 'no reply'}`,
                 );
               }
-              if (disposeIfClean) disposal = detAck.disposal;
+              if (v.metadata?.worktreeAssetId) disposal = detAck.disposal;
             }
             // Pin detach mutation to the exact authorized attachmentId captured before awaiting runtime detach!
             const detached = store.detachVenue({
@@ -3638,8 +3667,7 @@ export function createControlPlane({
         case 'claims.release': {
           const existing = typeof params.claimId === 'string' ? store.getClaim(params.claimId) : null;
           if (!existing) throw new StateStoreError('not-found', `Claim not found: ${params.claimId}`);
-          assertOwnedOrAdmin(existing, actor, admin, `claim "${params.claimId}"`);
-          if (existing.machineId) assertMachineAuthorized(existing.machineId, actor, admin);
+          assertClaimAuthorized(store, existing, actor, admin);
           result = store.releaseClaim(params.claimId, {
             force: Boolean(params.force),
             reason: typeof params.reason === 'string' ? params.reason : null,

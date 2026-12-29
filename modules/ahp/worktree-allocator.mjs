@@ -1,10 +1,12 @@
 import { spawn } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, realpathSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, lstatSync, mkdirSync, realpathSync, rmSync } from 'node:fs';
 import { homedir, hostname } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { assertValidVenuePrefix } from '../gateway/state-ahp.mjs';
 import { StateStoreError } from '../gateway/state-store.mjs';
 import { disposeCleanWorktree, verifyWorktreeTrueClean } from '../gateway/worktree-clean-disposal.mjs';
+import { readVersionedState, writeVersionedStateAtomic } from '../state-contract.mjs';
 import { generateApertureCodename, isApertureCodename } from './codenames.mjs';
 
 const SAFE_BRANCH_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,119}$/u;
@@ -195,7 +197,7 @@ export function createWorktreeAllocator({
   const inFlightRehydrations = new Map(); // venueId -> Promise<record>
   const venueDetachGen = new Map(); // venueId -> monotonic detach generation to cancel stale startup reconciliations
   const disposingVenues = new Set();
-  const disposalReplies = new Map();
+  const disposalDir = join(canonicalRoot, '.disposal-outcomes');
   const completedIdempotency = new Map(); // `${owner}\0${key}` -> { fingerprint, response }
   const inFlightIdempotency = new Map(); // `${owner}\0${key}` -> { fingerprint, promise }
   let allocatorDraining = false;
@@ -204,6 +206,29 @@ export function createWorktreeAllocator({
     const next = (venueDetachGen.get(venueId) || 0) + 1;
     venueDetachGen.set(venueId, next);
     return next;
+  }
+
+  function disposalOutcomePath(venueId) {
+    const digest = createHash('sha256').update(venueId).digest('hex');
+    return join(disposalDir, `${digest}.json`);
+  }
+
+  function readDisposalOutcome(venueId) {
+    if (typeof venueId !== 'string' || !venueId || !existsSync(disposalDir)) return null;
+    if (relative(disposalDir, realpathSync(disposalDir))) throw new Error('Disposal outcomes directory must not be a symbolic link');
+    const path = disposalOutcomePath(venueId);
+    const stat = lstatSync(path, { throwIfNoEntry: false });
+    if (!stat) return null;
+    if (!stat.isFile()) throw new Error('Disposal outcome must be a regular file');
+    const record = readVersionedState(path, { label: 'worktree disposal outcome' });
+    if (record.venueId !== venueId) throw new Error('Disposal outcome does not match the requested Venue');
+    return record;
+  }
+
+  function saveDisposalOutcome(record) {
+    mkdirSync(disposalDir, { mode: 0o700, recursive: true });
+    if (relative(disposalDir, realpathSync(disposalDir))) throw new Error('Disposal outcomes directory must not be a symbolic link');
+    writeVersionedStateAtomic(disposalOutcomePath(record.venueId), record);
   }
 
   function isAllowedRehydrationWorkspace(rawWorkspace, source = null) {
@@ -233,7 +258,7 @@ export function createWorktreeAllocator({
 
   async function rehydrateVenue(req) {
     const venueId = typeof req?.venueId === 'string' ? req.venueId.trim() : '';
-    if (!venueId || disposingVenues.has(venueId) || disposalReplies.has(venueId)) return null;
+    if (!venueId || disposingVenues.has(venueId) || readDisposalOutcome(venueId)?.reply) return null;
     if (managedVenues.has(venueId)) return managedVenues.get(venueId);
     if (inFlightRehydrations.has(venueId)) return inFlightRehydrations.get(venueId);
 
@@ -621,6 +646,13 @@ export function createWorktreeAllocator({
         if (inFlightRehydrations.has(req.venueId)) {
           try { await inFlightRehydrations.get(req.venueId); } catch {}
         }
+        const prior = readDisposalOutcome(req.venueId);
+        if (prior && prior.leaseId === (req.leaseId ?? null) && prior.sessionId === (req.sessionId ?? null)) {
+          if (prior.reply) return prior.reply;
+          if (!existsSync(prior.workspace) || req.disposeIfClean !== true) {
+            return { ok: false, code: 'disposal-unresolved', message: 'Worktree disposal was interrupted and could not be confirmed' };
+          }
+        }
       }
       let entry = managedVenues.get(req.venueId);
       if (!entry && (req.op === 'venue.attach' || req.op === 'status') && req.workspace) {
@@ -632,8 +664,9 @@ export function createWorktreeAllocator({
       if (!entry) {
         // Detaching an already-unloaded venue after an allocator restart (with no in-flight launch) is a clean no-op.
         if (req.op === 'venue.detach') {
-          const previous = disposalReplies.get(req.venueId);
-          if (previous && previous.leaseId === req.leaseId && previous.sessionId === req.sessionId) return previous.reply;
+          if (req.workspace && (req.disposeIfClean === true || !existsSync(req.workspace))) {
+            return { ok: false, code: 'disposal-unresolved', message: 'Worktree could not be loaded and there is no confirmed disposal outcome' };
+          }
           return { ok: true, venueId: req.venueId, sessionId: req.sessionId, detached: true, alreadyUnloaded: true };
         }
         return { ok: false, code: 'not-found', message: `Managed venue not found on ${machineId}: ${req.venueId}` };
@@ -671,11 +704,7 @@ export function createWorktreeAllocator({
         if (checkDisposal) disposingVenues.add(entry.venueId);
         try {
           if (typeof entry.runtime?.detach === 'function') await entry.runtime.detach(req);
-          if (checkDisposal) reply.disposal = await checkAndDisposeWorktree(entry);
-          if (reply.disposal?.disposed) {
-            disposalReplies.set(entry.venueId, { leaseId: req.leaseId, sessionId: req.sessionId, reply });
-            if (disposalReplies.size > 256) disposalReplies.delete(disposalReplies.keys().next().value);
-          }
+          if (checkDisposal) reply.disposal = await checkAndDisposeWorktree(entry, req, reply);
           return reply;
         } finally {
           if (checkDisposal) disposingVenues.delete(entry.venueId);
@@ -687,7 +716,7 @@ export function createWorktreeAllocator({
     }
   }
 
-  async function checkAndDisposeWorktree(entry) {
+  async function checkAndDisposeWorktree(entry, req, reply) {
     const retain = (reasons, dirtyState = 'unknown') => ({ disposed: false, dirtyState, reasons });
     try {
       assertContainedPath(canonicalRoot, realpathSync(entry.workspace));
@@ -717,10 +746,23 @@ export function createWorktreeAllocator({
         gitRunner: runGit,
       });
       if (!verification.clean) return retain(verification.reasons, verification.dirtyState);
-      return await disposeCleanWorktree({
+      const outcome = {
+        venueId: entry.venueId, workspace: entry.workspace,
+        leaseId: req.leaseId ?? null, sessionId: req.sessionId ?? null,
+      };
+      saveDisposalOutcome(outcome);
+      const disposal = await disposeCleanWorktree({
         repoPath: source.path, workspaceDir: entry.workspace, verification, gitRunner: runGit,
       });
+      saveDisposalOutcome({ ...outcome, reply: { ...reply, disposal } });
+      return disposal;
     } catch (err) {
+      if (!existsSync(entry.workspace)) {
+        throw new StateStoreError('disposal-unresolved', 'Worktree has disappeared without a durable disposal acknowledgment');
+      }
+      if (readDisposalOutcome(entry.venueId) && existsSync(entry.workspace)) {
+        rmSync(disposalOutcomePath(entry.venueId), { force: true });
+      }
       return retain([`disposal-unconfirmed:${err.message}`]);
     }
   }
@@ -776,7 +818,7 @@ export function createWorktreeAllocator({
           continue;
         }
         // Abort if an explicit venue.detach arrived while this venue was still launching.
-        if (disposingVenues.has(v.venueId) || disposalReplies.has(v.venueId)
+        if (disposingVenues.has(v.venueId) || readDisposalOutcome(v.venueId)?.reply
             || (venueDetachGen.get(v.venueId) || 0) !== startDetachGen) {
           skipped += 1;
           log({ event: 'venue-reconcile-cancelled-by-detach', venueId: v.venueId, sessionId: att.sessionId });

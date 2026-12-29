@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
+import { once } from 'node:events';
 import { after, describe, test } from 'node:test';
 import { createWorktreeAllocator } from '../modules/ahp/worktree-allocator.mjs';
 import { captureHostTerminalBoundary, trackHostSessionActivity } from '../modules/ahp/host-runtime.mjs';
@@ -17,6 +19,7 @@ import {
   normalizeThreadHandback,
 } from '../modules/gateway/thread-custody.mjs';
 import { renderObservatoryHtml } from '../modules/gateway/web-ui.mjs';
+import { readVersionedState, writeVersionedStateAtomic } from '../modules/state-contract.mjs';
 import {
   createExternalCachePool,
   defaultGitRunner,
@@ -199,7 +202,7 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
     const runtimeEvents = [];
     const checkedRefs = [];
     const branches = new Map();
-    const allocator = createWorktreeAllocator({
+    const options = {
       machineId: 'box-1',
       worktreesRoot: join(root, 'worktrees'),
       sources: [{ sourceId: 'source-a', path: mainDir, kind: 'worktree-root', baseRef: 'main' }],
@@ -234,7 +237,8 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
         status: async () => ({ attachedSessions: [] }),
         dispose: async () => runtimeEvents.push(`stop:${venueId}`),
       }),
-    });
+    };
+    const allocator = createWorktreeAllocator(options);
     try {
       const clean = await allocator.provision({ sourceId: 'source-a', baseRef: 'feat/old-worktree', intendedUpstreamRef: 'upstream/dev' });
       const dirty = await allocator.provision({ sourceId: 'source-a' });
@@ -253,6 +257,19 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
       assert.deepEqual(checkedRefs, ['refs/heads/main^{commit}..HEAD', 'refs/remotes/upstream/dev^{commit}..HEAD']);
       assert.equal(existsSync(clean.workspace), false);
       assert.deepEqual(await detach(clean.venueId), removed);
+      const restarted = createWorktreeAllocator(options);
+      const retried = request => restarted.handleVenueRpc({
+        op: 'venue.detach', venueId: clean.venueId, sessionId: 'sess-1', leaseId: 'lease-1',
+        workspace: clean.workspace, disposeIfClean: true, ...request,
+      });
+      assert.deepEqual(await retried(), removed);
+      const journal = join(options.worktreesRoot, '.disposal-outcomes');
+      const outcomeFile = join(journal, readdirSync(journal)[0]);
+      const { reply: _, ...pending } = readVersionedState(outcomeFile);
+      writeVersionedStateAtomic(outcomeFile, pending);
+      assert.equal((await retried()).code, 'disposal-unresolved');
+      rmSync(outcomeFile);
+      assert.equal((await retried()).code, 'disposal-unresolved');
       assert.deepEqual(runtimeEvents, [
         `detach:${dirty.venueId}`, `stop:${dirty.venueId}`, `detach:${clean.venueId}`, `stop:${clean.venueId}`,
       ]);
@@ -314,6 +331,30 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
     assert.throws(() => pool.put({ ...put, inputManifestHash: '2222222222222222' }));
     assert.equal(existsSync(initial.path), false);
     assert.equal(pool.stats().usedBytes, 0);
+  });
+
+  test('[os-boundary] a second process cannot admit an artifact while the cache pool is exclusively locked', { timeout: 4_000 }, async () => {
+    const cacheRoot = join(makeTmp('p84-cache-lock-'), 'cache');
+    const pool = createExternalCachePool({ cacheRoot, maxBytes: 1024 });
+    pool.put({ inputManifestHash: 'first', payload: Buffer.alloc(900) });
+    const holder = spawn(process.execPath, ['--input-type=module', '-e', `
+      import { DatabaseSync } from 'node:sqlite';
+      const lock = new DatabaseSync(process.argv[1]);
+      lock.exec('BEGIN EXCLUSIVE');
+      process.stdout.write('locked');
+      process.stdin.resume();
+    `, join(cacheRoot, '.cache.lock')], { stdio: ['pipe', 'pipe', 'ignore'] });
+    const completion = once(holder, 'exit');
+    try {
+      assert.equal(String((await once(holder.stdout, 'data'))[0]), 'locked');
+      assert.throws(() => pool.put({ inputManifestHash: 'second', payload: Buffer.alloc(900) }), /locked/u);
+    } finally {
+      holder.stdin.end();
+      await completion;
+    }
+    const next = pool.put({ inputManifestHash: 'second', payload: Buffer.alloc(900) });
+    assert.equal(next.evicted.length, 1);
+    assert.equal(pool.stats().usedBytes, 900);
   });
 
   test('[os-boundary] cache rejects canonical worktree aliases and recovers quota from an interrupted index write', () => {
@@ -502,6 +543,10 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
         .some(c => c.claimId === threadOnly.claimId));
       store.upsertClaim({ ...claim, dirtyState: 'dirty', status: 'requires-settlement' });
       const clean = await callOp(dispatcher, 'venues.provision', { sourceId: 'source-1', sessionId: 'sess-1', prefix: 'clean' }, admin);
+      store.upsertVenue({ venueId: 'venue-thread-only', machineId: 'box-1', prefix: 'thread_only', owner: 'admin-1' });
+      const detachedThreadClaim = await callOp(dispatcher, 'claims.upsert', {
+        threadId: 'thread-1', resourceId: 'detached-worktree', venueId: 'venue-thread-only', dirtyState: 'dirty',
+      }, admin);
       const stopped = await callOp(dispatcher, 'sessions.stop', {
         sessionId: 'sess-1', disposeIfClean: true, suspensionExpiresAt: '2000-01-01T00:00:00Z',
         venueDescriptors: [
@@ -509,6 +554,7 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
         ],
       }, admin);
       assert.equal(stopped.suspendedVenueDescriptors.find(d => d.claimId === claim.claimId)?.venueId, 'venue-preserved');
+      assert.ok(stopped.suspendedVenueDescriptors.some(d => d.claimId === detachedThreadClaim.claimId && d.venueId === 'venue-thread-only'));
       assert.deepEqual(detached, [true, true]);
       assert.equal(store.getVenue(clean.venue.venueId).metadata.disposedClean, true);
       assert.equal(store.getClaim(clean.claim.claimId).status, 'released');
@@ -522,7 +568,7 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
         ],
       } });
       const resumed = await callOp(dispatcher, 'sessions.resume', { sessionId: 'sess-1' }, admin);
-      assert.deepEqual(resumed.attachments.map(a => a.venueId), ['venue-preserved', 'venue-replacement']);
+      assert.deepEqual(resumed.attachments.map(a => a.venueId), ['venue-preserved', 'venue-thread-only', 'venue-replacement']);
       assert.equal(resumed.session.metadata.suspensionExpiresAt, null);
       assert.equal(provisionRequests.at(-1).baseRef, 'feat/resume');
       assert.equal(provisionRequests.at(-1).intendedUpstreamRef, 'refs/remotes/upstream/main');
@@ -536,6 +582,13 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
       const afterTransfer = await callOp(dispatcher, 'sessions.resume', { sessionId: 'sess-1' }, admin);
       assert.ok(!afterTransfer.attachments.some(a => a.venueId === 'venue-preserved'));
       assert.ok(afterTransfer.reattachErrors.some(e => e.venueId === 'venue-preserved' && e.code === 'claim-unavailable'));
+      await callOp(dispatcher, 'sessions.stop', { sessionId: 'sess-1' }, admin);
+      store.upsertSession({ sessionId: 'worker-next', machineId: 'box-1' });
+      store.upsertThread({ threadId: 'thread-1', activeSessionId: 'worker-next' });
+      const stale = await callOp(dispatcher, 'sessions.resume', { sessionId: 'sess-1' }, admin);
+      assert.equal(stale.attachments.length, 0);
+      assert.ok(stale.reattachErrors.some(e => e.venueId === 'venue-thread-only' && e.code === 'claim-unavailable'));
+      assert.ok(stale.reattachErrors.some(e => e.venueId === 'venue-replacement' && e.code === 'claim-unavailable'));
     } finally {
       store.close();
     }
@@ -548,6 +601,7 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
       const result = patch => evaluateHostStateReclamation({
         terminalBoundary, accounting: { [key]: { ...complete, survivesCleanup: true, ...patch } },
       });
+
       assert.equal(result({}).reclaimable, true);
       assert.equal(result({ startPosition: undefined, endPosition: undefined, startOffset: 0, endOffset: 8192 }).reclaimable, true);
       assert.equal(result({ startOffset: 4096, endOffset: 8192 }).reclaimable, false);
@@ -558,6 +612,25 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
         assert.equal(result(patch).reclaimable, false);
       }
     }
+  });
+
+  test('verified adjacent Session Logging ranges and empty boundaries need no single full-length receipt', () => {
+    const identity = { sourceId: 'source-a', scopeKey: 'scope-a', sourceGeneration: 2 };
+    const terminalBoundary = { ...identity, terminalPosition: 8192 };
+    const receipt = { ...identity, startOffset: 0, endOffset: 4096 };
+    const batch = { ...identity, startOffset: 4096, endOffset: 8192, survivesCleanup: true };
+    const verdict = (accounting, boundary = terminalBoundary) => evaluateHostStateReclamation({ terminalBoundary: boundary, accounting });
+    assert.equal(verdict({ gatewayReceipt: receipt, durableSanitizedBatch: batch }).reason, 'verified-ranges-covered');
+    for (const patch of [{ startOffset: 4097 }, { sourceId: 'other' }, { scopeKey: 'other' },
+      { sourceGeneration: 3 }, { survivesCleanup: false }]) {
+      assert.equal(verdict({ gatewayReceipt: receipt, durableSanitizedBatch: { ...batch, ...patch } }).reclaimable, false);
+    }
+    const coveredRanges = [{ ...batch, verified: true, kind: 'durable-batch' }, { ...receipt, verified: true }];
+    assert.equal(verdict({ coveredRanges }).reclaimable, true);
+    assert.equal(verdict({ coveredRanges: [coveredRanges[0], { ...coveredRanges[1], verified: false }] }).reclaimable, false);
+    const empty = { ...terminalBoundary, terminalPosition: 0 };
+    assert.equal(verdict({}, empty).reason, 'empty-terminal-boundary');
+    assert.equal(verdict({ pendingGaps: [{ startOffset: 0, endOffset: 1 }] }, empty).reclaimable, false);
   });
 
   test('[os-boundary] Host captures terminal bytes from the same source used by Session Logging', () => {
@@ -646,6 +719,11 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
         assert.equal((await update({ threadId: 'mine', claimId: claim.claimId, resourceId: data.resourceId, machineId: 'local' })).code, 'forbidden');
         assert.equal((await update({ threadId: data.threadId, resourceId: data.resourceId })).code, 'forbidden');
         assert.deepEqual(store.getClaim(claim.claimId), claim);
+        if (data.threadId === 'theirs') {
+          const release = await plane.dispatch({ op: 'claims.release', params: { claimId: claim.claimId } }, actor);
+          assert.equal(release.code, 'forbidden');
+          assert.equal(store.getClaim(claim.claimId).status, 'active');
+        }
       }
     } finally {
       store.close();
@@ -779,11 +857,12 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
       const conflicting = { sessionId: 'worker', threadId: 'thread', ownerKind: 'session', resourceId: 'conflicting' };
       assert.equal((await plane.dispatch({ op: 'claims.upsert', params: conflicting }, operator)).code, 'invalid-input');
       const claim = await callOp(plane, 'claims.upsert', { sessionId: 'worker', resourceId: 'unverified' }, operator);
+      const staleClean = await callOp(plane, 'claims.upsert', { sessionId: 'worker', resourceId: 'previously-clean', dirtyState: 'clean' }, operator);
       const retirement = await callOp(plane, 'sessions.retireIdle', {
         sessionId: 'worker', quietBoundary: { ahpIdle: true, queuedTurns: 0 },
       }, operator);
       assert.equal(retirement.retired, false);
-      assert.deepEqual(retirement.blockingClaims.map(c => c.claimId), [claim.claimId]);
+      assert.deepEqual(new Set(retirement.blockingClaims.map(c => c.claimId)), new Set([claim.claimId, staleClean.claimId]));
       assert.equal(store.getSession('worker').status, 'idle');
     } finally {
       store.close();

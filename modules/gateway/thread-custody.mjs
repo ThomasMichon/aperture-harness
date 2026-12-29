@@ -136,11 +136,10 @@ export function evaluateIdleSessionRetirement({
 /**
  * Evaluates whether protected Host `/state` for a retired session may be reclaimed safely:
  * - Protects Host `/state` until Session Logging accounts for `(terminalSourceGeneration, terminalPosition)`
- *   through ONE of:
- *     1. A durable sanitized spool batch covering `[0, terminalPosition)` in the terminal source and generation
- *        that survives the cleanup being attempted (`survivesCleanup === true`).
- *     2. A confirmed Gateway Session Logging ingest receipt covering the same complete interval.
- *     3. Explicit policy omission (`policyOmitted === true`, e.g. opt-out / metadata-only omission).
+ *   through continuous coverage of `[0, terminalPosition)` by confirmed Gateway receipts and/or
+ *   durable sanitized spool batches that survive cleanup. `accounting.coveredRanges` may supply
+ *   additional verified ranges; ranges of `kind: 'durable-batch'` must also survive cleanup.
+ *   Empty logs with no pending gaps and explicit policy omissions require no receipt.
  * - If retention expires during prolonged disconnect before coverage arrives, reports an explicit
  *   unrecoverable gap rather than silently dropping turns!
  */
@@ -164,18 +163,31 @@ export function evaluateHostStateReclamation({
     return { reclaimable: true, reason: 'explicit-policy-omission', unrecoverableGap: false };
   }
 
-  const coversBoundary = evidence => evidence
-    && Number(evidence.sourceGeneration) === reqGen
-    && (terminalBoundary.sourceId == null || evidence.sourceId === terminalBoundary.sourceId)
-    && (terminalBoundary.scopeKey == null || evidence.scopeKey === terminalBoundary.scopeKey)
-    && (evidence.startPosition ?? evidence.startOffset) === 0
-    && Number.isSafeInteger(evidence.endPosition ?? evidence.endOffset)
-    && (evidence.endPosition ?? evidence.endOffset) >= reqPos
-    && (evidence.startPosition == null || evidence.startOffset == null || evidence.startPosition === evidence.startOffset)
-    && (evidence.endPosition == null || evidence.endOffset == null || evidence.endPosition === evidence.endOffset)
-    && [accounting.gaps, evidence.gaps, evidence.pendingGaps].every(gaps => gaps == null || (Array.isArray(gaps) && gaps.length === 0));
+  const receipt = accounting.gatewayReceipt;
+  const batch = accounting.durableSanitizedBatch;
+  const noGaps = (...lists) => lists.every(gaps => gaps == null || (Array.isArray(gaps) && gaps.length === 0));
+  const accountingHasNoGaps = noGaps(accounting.gaps, accounting.pendingGaps);
+  const explicitRanges = Array.isArray(accounting.coveredRanges) ? accounting.coveredRanges : [];
+  if (reqPos === 0 && accountingHasNoGaps && [receipt, batch, ...explicitRanges].every(e => noGaps(e?.gaps, e?.pendingGaps))) {
+    return { reclaimable: true, reason: 'empty-terminal-boundary', unrecoverableGap: false };
+  }
 
-  if (coversBoundary(accounting.gatewayReceipt)) {
+  function toRange(evidence) {
+    if (!evidence || Number(evidence.sourceGeneration) !== reqGen
+      || (terminalBoundary.sourceId != null && evidence.sourceId !== terminalBoundary.sourceId)
+      || (terminalBoundary.scopeKey != null && evidence.scopeKey !== terminalBoundary.scopeKey)
+      || !noGaps(evidence.gaps, evidence.pendingGaps)
+      || (evidence.startPosition != null && evidence.startOffset != null && evidence.startPosition !== evidence.startOffset)
+      || (evidence.endPosition != null && evidence.endOffset != null && evidence.endPosition !== evidence.endOffset)) return null;
+    const start = evidence.startPosition ?? evidence.startOffset;
+    const end = evidence.endPosition ?? evidence.endOffset;
+    if (!Number.isSafeInteger(start) || start < 0 || !Number.isSafeInteger(end) || end <= start) return null;
+    return { start, end, sourceId: evidence.sourceId ?? null, scopeKey: evidence.scopeKey ?? null };
+  }
+
+  const receiptRange = toRange(receipt);
+  const batchRange = batch?.survivesCleanup === true ? toRange(batch) : null;
+  if (reqPos > 0 && accountingHasNoGaps && receiptRange?.start === 0 && receiptRange.end >= reqPos) {
     return {
       reclaimable: true,
       reason: 'gateway-receipt-covered',
@@ -184,14 +196,36 @@ export function evaluateHostStateReclamation({
     };
   }
 
-  const batch = accounting.durableSanitizedBatch;
-  if (batch?.survivesCleanup === true && coversBoundary(batch)) {
+  if (reqPos > 0 && accountingHasNoGaps && batchRange?.start === 0 && batchRange.end >= reqPos) {
     return {
       reclaimable: true,
       reason: 'durable-sanitized-batch-covered',
       batchId: batch.batchId || null,
       unrecoverableGap: false,
     };
+  }
+
+  if (reqPos > 0 && accountingHasNoGaps) {
+    const groups = new Map();
+    for (const range of [receiptRange, batchRange, ...explicitRanges.map(r => (
+      r?.verified === true && (r.kind !== 'durable-batch' || r.survivesCleanup === true) ? toRange(r) : null
+    ))]) {
+      if (!range) continue;
+      const key = JSON.stringify([range.sourceId, range.scopeKey]);
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(range);
+    }
+    for (const ranges of groups.values()) {
+      ranges.sort((a, b) => a.start - b.start || b.end - a.end);
+      let through = 0;
+      for (const range of ranges) {
+        if (range.start > through) break;
+        through = Math.max(through, range.end);
+        if (through >= reqPos) {
+          return { reclaimable: true, reason: 'verified-ranges-covered', unrecoverableGap: false };
+        }
+      }
+    }
   }
 
   // 4. Retention expiry during prolonged disconnect -> surface explicit unrecoverable gap!
