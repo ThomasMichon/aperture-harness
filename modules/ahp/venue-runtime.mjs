@@ -10,7 +10,7 @@ import { buildWorkerCredentialEnv } from '../gateway/write-broker.mjs';
 import { createLinuxVenueProcessBoundary, linuxVenueContainmentOptions } from './process-boundary.mjs';
 
 const CREDENTIAL_SENSITIVE_SEGMENTS = new Set([
-  '.ssh', '.gnupg', '.aws', '.azure', '.kube',
+  '.git', '.ssh', '.gnupg', '.aws', '.azure', '.kube',
   '.git-credentials', '.netrc', '.npmrc', '.pypirc',
 ]);
 
@@ -70,7 +70,7 @@ export function assertWorkspacePathSafe(rawPath, workspaceRoot, { realHomeDir = 
     throw new Error(`Venue filesystem boundary violation: path "${rawPath}" escapes workspace "${realWorkspace}"`);
   }
   const normalized = resolvedCandidate.replaceAll('\\', '/').toLowerCase();
-  const segments = normalized.split('/').filter(Boolean);
+  const segments = [candidate, resolvedCandidate].flatMap(p => p.replaceAll('\\', '/').toLowerCase().split('/').filter(Boolean));
   for (const seg of segments) {
     if (CREDENTIAL_SENSITIVE_SEGMENTS.has(seg)) {
       throw new Error(`Venue credential boundary violation: refusing access to sensitive segment "${seg}"`);
@@ -91,34 +91,26 @@ export function assertWorkspacePathSafe(rawPath, workspaceRoot, { realHomeDir = 
 }
 
 /**
- * Computes the allowed tool set for a Venue based on its OS credential isolation boundary.
- * Unrestricted raw shell tools (`bash`/`powershell`) are projected ONLY inside an OS container or
- * dedicated unprivileged OS account boundary (or when `unsafeAllowSameUserShell: true` is explicitly
- * configured for local development, which marks the boundary as degraded).
+ * The worker account and cgroup protect the supervisor, not one Venue from another.
+ * Project only individually checked file operations until workers have separate filesystem and process access.
  */
 export function selectBoundarySafeNativeTools({
-  platform = process.platform,
   containerIsolated = isRunningInContainerBoundary(),
   dedicatedOsAccount = false,
-  unsafeAllowSameUserShell = false,
 } = {}) {
   // The SDK's recursive tools cannot apply our path policy to every traversed file.
   const fileTools = ['view', 'edit', 'create'];
-  const shellTools = platform === 'win32'
-    ? ['powershell', 'read_powershell']
-    : ['bash', 'read_bash'];
   const hasOsCredentialBoundary = Boolean(containerIsolated || dedicatedOsAccount);
   const credentialBoundary = containerIsolated
     ? 'container'
     : (dedicatedOsAccount
       ? 'dedicated-account'
-      : (unsafeAllowSameUserShell ? 'degraded-same-user' : 'workspace-jailed-native'));
-  const includeShell = hasOsCredentialBoundary || Boolean(unsafeAllowSameUserShell);
+      : 'workspace-jailed-native');
   return {
     credentialBoundary,
     hasOsCredentialBoundary,
-    shellToolsAllowed: includeShell,
-    nativeCandidates: includeShell ? [...fileTools, ...shellTools] : fileTools,
+    shellToolsAllowed: false,
+    nativeCandidates: fileTools,
   };
 }
 
@@ -270,7 +262,7 @@ export async function loadAhpSdkPackages({ sdkDir = null } = {}) {
 /**
  * Starts a zero-inference tools-only `@microsoft/copilot-sdk` Venue adapter bound to `workspace`.
  * - Enforces `venueModelRequests === 0` via a counting loopback 503 dummy provider (zero Copilot auth!).
- * - Exposes confined file tools and, within an OS credential boundary, shell tools over AHP.
+ * - Exposes individually confined file tools over AHP.
  * - Supports dynamic `attach(...)` and `detach(...)` driven by Gateway Control Plane `venues.provision` / `venues.attach`.
  */
 export async function startVenueRuntime({
@@ -290,7 +282,6 @@ export async function startVenueRuntime({
   processBoundary = null,
   containerIsolated = null,
   dedicatedOsAccount = false,
-  unsafeAllowSameUserShell = false,
   runtimeExecutable = process.env.COPILOT_CLI_PATH,
   loadSdk = loadAhpSdkPackages,
   onLog = null,
@@ -320,10 +311,8 @@ export async function startVenueRuntime({
   const { CopilotClient, RuntimeConnection, AhpClient, WebSocketTransport } = await loadSdk({ sdkDir });
   const boundary = processBoundary || createLinuxVenueProcessBoundary(linuxVenueContainmentOptions());
   const toolPolicy = selectBoundarySafeNativeTools({
-    platform: process.platform,
     containerIsolated: containerIsolated ?? isRunningInContainerBoundary(),
     dedicatedOsAccount: dedicatedOsAccount || Boolean(boundary.workerIdentity),
-    unsafeAllowSameUserShell,
   });
 
   // Zero-inference proof server: any unexpected model call increments venueModelRequests and fails closed with 503.

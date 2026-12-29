@@ -42,16 +42,20 @@ export function attestCustodyReleases(entries, key) {
 }
 
 export function createCustodyReleaseVerifier(keyFiles, readKey = readCustodyKeyFile) {
-  const keys = new Map();
+  const files = new Map();
   for (const [machineId, file] of Object.entries(keyFiles ?? {})) {
     const id = machineId.trim().toLowerCase();
-    if (!id || keys.has(id)) throw new Error(`Conflicting custody attestation key for machine "${machineId}"`);
-    keys.set(id, readKey(file));
+    if (!id || files.has(id)) throw new Error(`Conflicting custody attestation key for machine "${machineId}"`);
+    files.set(id, file);
   }
   return (machineId, resourceKey, proof) => {
-    const key = keys.get(machineId);
-    return Boolean(key && typeof proof?.attestation === 'string'
-      && /^[0-9a-f]{64}$/u.test(proof.attestation)
-      && timingSafeEqual(Buffer.from(proof.attestation, 'hex'), digest(key, resourceKey, proof)));
+    if (!files.has(machineId) || typeof proof?.attestation !== 'string' || !/^[0-9a-f]{64}$/u.test(proof.attestation)) {
+      return false;
+    }
+    try {
+      return timingSafeEqual(Buffer.from(proof.attestation, 'hex'), digest(readKey(files.get(machineId)), resourceKey, proof));
+    } catch {
+      return false;
+    }
   };
 }

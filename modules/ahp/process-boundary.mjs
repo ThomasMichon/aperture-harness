@@ -53,8 +53,15 @@ export function createLinuxVenueProcessBoundary({ root, uid, gid, boundaryId = n
   const getLivePids = () => removed ? [] : fs.readFileSync(procsPath, 'utf8').trim().split(/\s+/u).filter(Boolean).map(Number);
   // Check these interfaces before spawning anything. cgroup.kill also stops writers
   // that fork or start a new process group during shutdown.
-  populated();
-  if (!removed) fs.accessSync(killPath, constants.W_OK);
+  try {
+    populated();
+    if (!removed) fs.accessSync(killPath, constants.W_OK);
+  } catch (err) {
+    if (!boundaryId) {
+      try { fs.rmdirSync(group); } catch {}
+    }
+    throw err;
+  }
   return {
     get boundaryId() { return id; },
     get closed() { return closed; },
@@ -83,13 +90,13 @@ export function createLinuxVenueProcessBoundary({ root, uid, gid, boundaryId = n
       if (!await waitForExit(populated, graceMs)) throw new Error(`Venue cgroup "${id}" is still populated`);
     },
     verifyStopped({ containmentToken, authorityIncarnation, processGroupId = id, method = 'process-tree-exit' } = {}) {
+      closed = true;
       if (populated()) throw new Error(`Cannot certify stop proof: Venue cgroup "${id}" is still populated`);
       // Removing the empty group also prevents a delayed launcher from joining after verification.
       if (!removed) {
         fs.rmdirSync(group);
         removed = true;
       }
-      closed = true;
       return sealLocalBoundaryStopProof({
         stopped: true, method, boundaryId: id, containmentToken, authorityIncarnation, processGroupId,
         containmentKind: 'cgroup', pids: [], verifiedBy: 'os-process-boundary', verifiedAt: new Date().toISOString(),
@@ -224,6 +231,7 @@ export function createVenueProcessBoundary({
   }
 
   function registerPid(pid, { asProcessGroup = platform !== 'win32', child = null } = {}) {
+    if (closed) throw new Error(`Process boundary "${id}" is closed/fenced; refusing to register a process`);
     if (!Number.isInteger(pid) || pid <= 0) {
       throw new Error(`Invalid PID for process boundary "${id}": ${String(pid)}`);
     }
@@ -386,6 +394,7 @@ export function createVenueProcessBoundary({
     processGroupId = id,
     method = 'process-tree-exit',
   } = {}) {
+    closed = true;
     if (containmentUnverifiedReason) {
       throw new Error(`Cannot certify stop proof for "${id}": ${containmentUnverifiedReason}`);
     }

@@ -48,13 +48,34 @@ export function parseArgs(argv) {
   return { positional, flags };
 }
 
-export function gatewayAuthorityStorePaths({ statePath, runtimeDir, cfg = {}, flags = {} } = {}) {
-  const stateDir = statePath ? dirname(resolve(statePath)) : runtimeDir;
+function canonicalAuthorityPath(path) {
+  const absolute = resolve(path);
+  let canonical;
+  try { canonical = realpathSync(absolute); } catch {
+    const parent = dirname(absolute);
+    canonical = parent === absolute ? absolute : join(canonicalAuthorityPath(parent), basename(absolute));
+  }
+  return process.platform === 'win32' ? canonical.toLowerCase() : canonical;
+}
+
+export function gatewayAuthorityStorePaths({ statePath, relationalPath, runtimeDir, configPath, cfg = {}, flags = {} } = {}) {
+  const stateIdentity = statePath || relationalPath;
+  const identityPath = stateIdentity || configPath;
+  const stateDir = stateIdentity ? dirname(canonicalAuthorityPath(stateIdentity)) : runtimeDir;
+  const namespace = identityPath
+    ? createHash('sha256').update(canonicalAuthorityPath(identityPath)).digest('hex').slice(0, 32)
+    : null;
   function pathFor(flag, configured, filename) {
     if (flags[flag]) return resolve(flags[flag]);
     if (configured === false) return null;
     if (typeof configured === 'string' && configured.trim()) return resolve(configured.trim());
-    return stateDir ? join(stateDir, filename) : null;
+    if (!stateDir) return null;
+    if (!namespace) return join(stateDir, filename);
+    const scoped = join(stateDir, `${namespace}-${filename}`);
+    if (!existsSync(scoped) && existsSync(join(stateDir, filename))) {
+      throw new Error(`Unscoped ${filename} already exists; set --${flag} or its config path explicitly to preserve the Gateway's authority history`);
+    }
+    return scoped;
   }
   return {
     resourceFencePath: pathFor('resource-fence-db', cfg.resourceFencePath, 'resource-fence.sqlite'),
@@ -890,7 +911,7 @@ export async function main(argv) {
       }
 
       const { resourceFencePath, writeBrokerPath } = gatewayAuthorityStorePaths({
-        statePath: stateStore?.statePath, runtimeDir, cfg, flags,
+        statePath: stateStore?.statePath, relationalPath: relSqlitePath, runtimeDir, configPath: cfgPath, cfg, flags,
       });
       const artifactStoreDir = flags['artifact-store-dir']
         ? resolve(flags['artifact-store-dir'])

@@ -127,18 +127,17 @@ export function createGatewayHub({
     || authoritySchemaWarnings.length > 0
     || !isAuthorityAligned();
 
+  const hasBrokerExecutor = operation => typeof executeBrokerWrite === 'function'
+    || Boolean(providerExecutors && Object.hasOwn(providerExecutors, operation) && typeof providerExecutors[operation] === 'function');
+
   async function runBrokerProviderWrite(writeReq, actor) {
     if (typeof executeBrokerWrite === 'function') {
       return await executeBrokerWrite(writeReq, actor);
     }
-    if (providerExecutors && typeof providerExecutors === 'object' && typeof providerExecutors[writeReq.operation] === 'function') {
+    if (hasBrokerExecutor(writeReq.operation)) {
       return await providerExecutors[writeReq.operation](writeReq, actor);
     }
-    return {
-      ok: false,
-      confirmedNotApplied: true,
-      reason: `no-gateway-provider-executor-for-${writeReq.operation}`,
-    };
+    throw new Error('No Gateway provider executor configured');
   }
   if (browserAuthHandler && !activeStateStore) {
     throw new Error('browserAuth requires a Gateway stateStore (statePath or stateStore) to serve /ui and /api/v1/*');
@@ -398,8 +397,7 @@ export function createGatewayHub({
     getResourceFence: () => activeResourceFence,
     getWriteBroker: () => activeWriteBroker,
     isAuthorityRestricted,
-    hasBrokerExecutor: (operation) => typeof executeBrokerWrite === 'function'
-      || Boolean(providerExecutors && typeof providerExecutors === 'object' && typeof providerExecutors[operation] === 'function'),
+    hasBrokerExecutor,
     executeBrokerWrite: runBrokerProviderWrite,
     verifyHostRelease,
   }) : null;
@@ -1378,9 +1376,7 @@ export function createGatewayHub({
           return;
         }
         if (refuseLateAuthorityAdmission(res)) return;
-        const hasExecutor = typeof executeBrokerWrite === 'function'
-          || Boolean(providerExecutors && typeof providerExecutors === 'object' && typeof providerExecutors[body?.operation] === 'function');
-        if (!hasExecutor) {
+        if (!hasBrokerExecutor(body?.operation)) {
           res.writeHead(503, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
           res.end(JSON.stringify({ ok: false, code: 'broker-executor-unavailable', message: `No Gateway provider executor configured for operation "${String(body?.operation || '')}"` }));
           return;

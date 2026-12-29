@@ -39,6 +39,7 @@ const UNIT_FILES = [
   join(REPO_ROOT, 'tools', 'test-session-logging.mjs'),
   join(REPO_ROOT, 'tools', 'test-telemetry-pod.mjs'),
 ];
+const CONTAINER_FILES = [join(REPO_ROOT, 'tools', 'test-venue-process-boundary-container.mjs')];
 
 function parseArgs(argv) {
   const opts = { tier: 'unit', ci: false, report: null, skipStartup: false, inContainer: false };
@@ -200,14 +201,14 @@ async function main() {
   try {
     for (const k of Object.keys(process.env)) delete process.env[k];
     Object.assign(process.env, sandboxEnv);
-    if (opts.inContainer) process.env.APERTURE_IN_CONTAINER = '1';
+    const testFiles = opts.inContainer ? [...UNIT_FILES, ...CONTAINER_FILES] : UNIT_FILES;
 
     const leafCases = [runHygieneLint(sandboxEnv)];
     const suiteFailures = [];
-    const expectedFiles = new Map(UNIT_FILES.map(f => [relative(REPO_ROOT, f).replaceAll('\\', '/'), 0]));
+    const expectedFiles = new Map(testFiles.map(f => [relative(REPO_ROOT, f).replaceAll('\\', '/'), 0]));
     const activeStacks = new Map();
     const stream = runNodeTests({
-      files: UNIT_FILES,
+      files: testFiles,
       timeout: budgets.suiteMaxMs,
     });
 

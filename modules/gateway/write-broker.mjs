@@ -13,13 +13,16 @@ import { DatabaseSync } from 'node:sqlite';
 //   actor + target + operation + payload match, recovers abandoned pending intents to
 //   `outcome-unknown` once their executor stops, and never blind-retries ambiguous writes.
 
-export const WRITE_BROKER_SCHEMA_VERSION = 1;
+export const WRITE_BROKER_SCHEMA_VERSION = 2;
 const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$/u;
 const ALLOWED_OPERATIONS = new Set([
   'git.push', 'pr.create', 'pr.update', 'pr.merge', 'pr.comment', 'issue.create', 'issue.comment',
 ]);
 const REVISION_REQUIRED_OPS = new Set(['git.push', 'pr.merge', 'pr.update']);
 const runningIntentIds = new Set();
+const EMBEDDED_HTTP_CREDENTIAL = /https?:\/\/[^/\s@]+@/iu;
+const WRITE_CREDENTIAL_FIELD = /^(?:auth(?:entication|orization)?|proxyauthorization|headers?|cookies?|credentials?|password|passwd|secret|(?:access|refresh|bearer|github|gh|api)?token|apikey|privatekey)$/iu;
+const WRITE_CREDENTIAL_LITERAL = /\b(?:proxy-)?authorization\s*:\s*(?:basic|bearer)\s+\S|-----BEGIN [A-Z ]*PRIVATE KEY-----/iu;
 
 // Strict allowlist of non-credential runtime environment keys safe to forward into worker shells.
 const WORKER_ENV_ALLOWLIST = new Set([
@@ -38,16 +41,27 @@ function assertSafeId(val, label) {
   return val;
 }
 
-function sha256Json(obj) {
-  return createHash('sha256').update(JSON.stringify(obj ?? null)).digest('hex');
+function serializeWritePayload(payload) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw new Error('Broker payload must be a JSON object');
+  }
+  const json = JSON.stringify(payload, (key, value) => {
+    if (WRITE_CREDENTIAL_FIELD.test(key.replace(/[-_]/gu, ''))
+      || (typeof value === 'string' && (EMBEDDED_HTTP_CREDENTIAL.test(value) || WRITE_CREDENTIAL_LITERAL.test(value)))) {
+      throw new Error('Broker payload must not contain authentication material');
+    }
+    return value;
+  });
+  if (!json?.startsWith('{') || Buffer.byteLength(json) > 64 * 1024) {
+    throw new Error('Broker payload must be a JSON object of at most 64 KiB');
+  }
+  return json;
 }
 
 function tightenPrivateFile(filePath) {
   if (process.platform === 'win32' || !existsSync(filePath)) return;
   try { chmodSync(filePath, 0o600); } catch { /* Best-effort POSIX tightening. */ }
 }
-
-const EMBEDDED_HTTP_CREDENTIAL = /https?:\/\/[^/\s@]+@/iu;
 
 function checkGitConfig(raw, cfgPath) {
   let section = '';
@@ -79,13 +93,19 @@ function checkGitConfig(raw, cfgPath) {
     if (scoped && ((section === 'http' && key === 'extraheader') || (section === 'credential' && key === 'helper'))) {
       throw new Error(`Refusing workspace Git config with URL-scoped credential/extraHeader override: ${cfgPath}`);
     }
+    if (section === 'http' && key === 'extraheader' && !/^(?:"")?\s*(?:[#;].*)?$/u.test(entry[2] ?? '')) {
+      // Clearing an override cannot hide the literal header from a worker that can read the file.
+      throw new Error(`Refusing workspace Git config with an HTTP extraHeader: ${cfgPath}`);
+    }
+    if (section === 'filter' && ['process', 'smudge', 'clean'].includes(key)) {
+      throw new Error(`Refusing workspace Git config with an executable filter: ${cfgPath}`);
+    }
   }
 }
 
 /**
- * Inspects a workspace's `.git/config` (and linked worktree commondir config) for URL-scoped
- * `http.<url>.extraHeader`, `credential.<url>.helper`, or embedded remote credentials that
- * `GIT_CONFIG_KEY_n=http.extraHeader` alone cannot shadow. Fails closed if any are present.
+ * Rejects HTTP headers, scoped credential helpers, and embedded remote credentials in
+ * workspace Git configuration, including linked worktrees.
  */
 export function assertWorkspaceGitConfigSafe(workspaceDir) {
   if (typeof workspaceDir !== 'string' || !workspaceDir.trim()) return { ok: true, checkedFiles: [] };
@@ -115,9 +135,9 @@ export function assertWorkspaceGitConfigSafe(workspaceDir) {
           const commonRel = readFileSync(commonFile, 'utf8').trim();
           const commonDir = isAbsolute(commonRel) ? commonRel : resolve(gitDir, commonRel);
           configPaths.add(join(commonDir, 'config'));
-        } else throw new Error('Invalid .git pointer');
-      } else throw new Error('Invalid .git entry');
-    }
+        }
+      } else throw new Error('Invalid .git pointer');
+    } else throw new Error('Invalid .git entry');
   } catch (err) {
     throw new Error(`Unable to inspect workspace Git config at "${workspaceDir}": ${err?.message || err}`);
   }
@@ -283,6 +303,7 @@ export function openWriteBroker(dbPath = ':memory:', {
         expected_revision TEXT,
         operation TEXT NOT NULL,
         payload_sha256 TEXT NOT NULL,
+        payload_json TEXT,
         status TEXT NOT NULL,
         provider_receipt_json TEXT,
         error_detail TEXT,
@@ -302,8 +323,13 @@ export function openWriteBroker(dbPath = ':memory:', {
     db.exec('BEGIN IMMEDIATE');
     try {
       const existingVer = db.prepare('SELECT value FROM meta WHERE key = ?').get('schemaVersion');
-      if (!existingVer) {
+      if (existingVer?.value === '1') {
+        db.exec('ALTER TABLE write_intents ADD COLUMN payload_json TEXT');
+        db.prepare('UPDATE meta SET value = ? WHERE key = ?').run(String(WRITE_BROKER_SCHEMA_VERSION), 'schemaVersion');
+      } else if (!existingVer) {
         db.prepare('INSERT INTO meta (key, value) VALUES (?, ?)').run('schemaVersion', String(WRITE_BROKER_SCHEMA_VERSION));
+      } else if (Number(existingVer.value) !== WRITE_BROKER_SCHEMA_VERSION) {
+        throw new Error(`Unsupported write-broker schemaVersion ${existingVer.value}`);
       }
       const existingInc = db.prepare('SELECT value FROM meta WHERE key = ?').get('authorityIncarnation');
       const persisted = existingInc ? Number(existingInc.value) : null;
@@ -369,6 +395,7 @@ export function openWriteBroker(dbPath = ':memory:', {
       expectedRevision: r.expected_revision,
       operation: r.operation,
       payloadSha256: r.payload_sha256,
+      payload: r.payload_json === null ? null : JSON.parse(r.payload_json),
       status: r.status,
       providerReceipt: r.provider_receipt_json ? JSON.parse(r.provider_receipt_json) : null,
       errorDetail: r.error_detail,
@@ -575,7 +602,8 @@ export function openWriteBroker(dbPath = ':memory:', {
       throw new Error('Write broker is closed/shutting down; refusing new external write submission');
     }
 
-    const payloadDigest = sha256Json(payload);
+    const payloadJson = serializeWritePayload(payload);
+    const payloadDigest = createHash('sha256').update(payloadJson).digest('hex');
     const nowIso = currentIso();
 
     // Validate persisted authority + grant + full replay match + persist intent BEFORE sending externally.
@@ -624,12 +652,12 @@ export function openWriteBroker(dbPath = ':memory:', {
         db.prepare(`
           INSERT INTO write_intents (
             intent_id, idempotency_key, grant_id, actor, executor_id, authority_incarnation,
-            provider, repo, ref_name, expected_revision, operation, payload_sha256,
+            provider, repo, ref_name, expected_revision, operation, payload_sha256, payload_json,
             status, provider_receipt_json, error_detail, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, ?, ?)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, ?, ?)
         `).run(
           intentId, safeIdemKey, grantId, safeActor, safeExecutorId, persisted,
-          provider, repo, refName, expectedRevision, operation, payloadDigest,
+          provider, repo, refName, expectedRevision, operation, payloadDigest, payloadJson,
           nowIso, nowIso,
         );
       }
@@ -681,7 +709,7 @@ export function openWriteBroker(dbPath = ':memory:', {
         idempotencyKey: safeIdemKey,
         target: { provider, repo, ref: refName, expectedRevision },
         operation,
-        payload,
+        payload: JSON.parse(payloadJson),
         signal: execController.signal,
         assertIncarnationCurrent,
       });

@@ -812,14 +812,17 @@ export function createControlPlane({
       }
     }
     if (admin) return;
+    let configured = false;
     if (statePolicy?.machineOwners && typeof statePolicy.machineOwners === 'object') {
       for (const [k, configuredOwner] of Object.entries(statePolicy.machineOwners)) {
-        if (k.toLowerCase() !== mLower) continue;
+        if (k.trim().toLowerCase() !== mLower) continue;
+        configured = true;
         const owners = Array.isArray(configuredOwner) ? configuredOwner : [configuredOwner];
         if (!owners.includes(actor.principal)) {
           throw new StateStoreError('forbidden', `Principal "${actor.principal}" is not authorized for machine "${machineId}"`);
         }
       }
+      if (configured) return;
     }
     const storeRef = requireStore();
     for (const machine of storeRef.listMachines?.() ?? [storeRef.getMachine?.(machineId)].filter(Boolean)) {

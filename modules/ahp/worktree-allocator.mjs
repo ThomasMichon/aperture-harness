@@ -9,6 +9,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { assertValidVenuePrefix } from '../gateway/state-ahp.mjs';
 import { normalizeResourceKey, openResourceFence } from '../gateway/resource-fence.mjs';
 import { StateStoreError } from '../gateway/state-store.mjs';
+import { assertWorkspaceGitConfigSafe } from '../gateway/write-broker.mjs';
 import { generateApertureCodename, isApertureCodename } from './codenames.mjs';
 import { createVenueProcessBoundary } from './process-boundary.mjs';
 
@@ -746,8 +747,13 @@ export function createWorktreeAllocator({
   }
 
   async function cleanupCreatedWorktree(repoPath, workspace, branch) {
-    try { await gitRunner(['-C', repoPath, 'worktree', 'remove', '--force', workspace], { workerIdentity }); } catch {}
-    try { await gitRunner(['-C', repoPath, 'branch', '-D', branch], { workerIdentity }); } catch {}
+    try { await runAllocatorGit(repoPath, ['worktree', 'remove', '--force', workspace]); } catch {}
+    try { await runAllocatorGit(repoPath, ['branch', '-D', branch]); } catch {}
+  }
+
+  function runAllocatorGit(repoPath, args) {
+    const nullDevice = process.platform === 'win32' ? 'NUL' : '/dev/null';
+    return gitRunner(['-c', `core.hooksPath=${nullDevice}`, '-c', 'core.fsmonitor=false', '-C', repoPath, ...args], { workerIdentity });
   }
 
   async function provision(req) {
@@ -846,6 +852,7 @@ export function createWorktreeAllocator({
       let createdWorktree = false;
 
       if (sourceKind === 'worktree-root') {
+        assertWorkspaceGitConfigSafe(repoPath);
         const repoWorktreeBase = assertContainedPath(canonicalRoot, join(canonicalRoot, repoSlug));
         mkdirSync(repoWorktreeBase, { recursive: true });
         // Resolve realpath after mkdir to defeat pre-existing symlink escapes under worktreesRoot!
@@ -860,7 +867,7 @@ export function createWorktreeAllocator({
             throw new StateStoreError('invalid-input', `Refusing pre-existing symlink at worktree destination: ${workspace}`);
           }
         }
-        const addRes = await gitRunner(['-C', repoPath, 'worktree', 'add', '-b', branch, workspace, baseRef], { workerIdentity });
+        const addRes = await runAllocatorGit(repoPath, ['worktree', 'add', '-b', branch, workspace, baseRef]);
         if (addRes.status !== 0) {
           throw new StateStoreError(
             'git-worktree-failed',
@@ -873,11 +880,12 @@ export function createWorktreeAllocator({
       }
 
       const venueId = `venue-${repoSlug}-${codename}`;
-      const processBoundary = createProcessBoundary({ venueId });
+      let processBoundary = null;
       let custody = null;
       let runtime = null;
       let status = {};
       try {
+        processBoundary = createProcessBoundary({ venueId });
         custody = await acquireWorkspaceCustody(venueId, workspace, processBoundary);
         runtime = await launchVenue({
           venueId,
@@ -905,7 +913,7 @@ export function createWorktreeAllocator({
         // Only release custody and remove worktree files when runtime + OS boundary shutdown is verified!
         if (verifiedStopped) {
           try {
-            await releaseWorkspaceCustody(custody, processBoundary, 'process-tree-exit');
+            if (processBoundary) await releaseWorkspaceCustody(custody, processBoundary, 'process-tree-exit');
             if (createdWorktree) {
               await cleanupCreatedWorktree(repoPath, workspace, branch);
             }
@@ -1060,6 +1068,14 @@ export function createWorktreeAllocator({
           || (typeof targetResource === 'string' ? targetResource : null);
         if (canonicalTargetKey) {
           settleHostTransfer(canonicalTargetKey);
+          if (existingCur?.state === 'active' && existingCur.ownerKind === 'operator'
+              && existingCur.ownerId === req.operatorId.trim()
+              && existingCur.authorityIncarnation === activeFence.authorityIncarnation) {
+            if (!hostLockManager.assertTransferAllowed(canonicalTargetKey, expectedOldToken, { managedLocally: true }).exists) {
+              throw new StateStoreError('custody-conflict', 'Operator custody has no matching host workspace lock');
+            }
+            return { ok: true, acquired: true, renewed: false, deduplicated: true, custody: existingCur };
+          }
           hostLockManager.assertTransferAllowed(canonicalTargetKey, expectedOldToken, { managedLocally: Boolean(entry) });
         }
         if (entry) {

@@ -511,6 +511,7 @@ test('[os-boundary] venues.provision + createWorktreeAllocator: creates real mul
   initTempGitRepo(repoAlpha, 'README.md', '# Repo Alpha\n');
   const repoBeta = join(tmp, 'anchors', 'repo-beta');
   cpSync(repoAlpha, repoBeta, { recursive: true });
+  writeFileSync(join(repoAlpha, '.git', 'hooks', 'post-checkout'), '#!/bin/sh\nprintf ran > hook-ran.txt\n', { mode: 0o755 });
 
   const { hub, wsUrl } = await startFixtureHub(tmp);
   const hostConn = createGatewayConnector({
@@ -629,6 +630,7 @@ test('[os-boundary] venues.provision + createWorktreeAllocator: creates real mul
     assert.equal(provAlpha.venue.prefix, 'repo_alpha');
     assert.equal(provAlpha.attachment.status, 'attached');
     assert.ok(existsSync(join(provAlpha.venue.workspace, 'README.md')));
+    assert.equal(existsSync(join(provAlpha.venue.workspace, 'hook-ran.txt')), false, 'provisioning must not run checkout hooks');
     assert.equal(provAlpha.worktree.kind, 'worktree');
 
     // Replaying idempotencyKey preserves existing attached state & rejects mismatched parameters

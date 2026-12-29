@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, test } from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
 import {
   assertCanonicalResourceKey, normalizeResourceKey, openResourceFence,
 } from '../modules/gateway/resource-fence.mjs';
@@ -36,7 +37,7 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
     for (const d of tempDirs) rmSync(d, { recursive: true, force: true });
   });
 
-  test('resource-boundary fence resolves host identities (symlinks, UNC, drive casing), rejects non-canonical string keys, binds stop proofs, and fences stale handles', () => {
+  test('[os-boundary] resource-boundary fence resolves host identities (symlinks, UNC, drive casing), rejects non-canonical string keys, binds stop proofs, and fences stale handles', () => {
     const dir = makeTmp('fence-');
     const realRepo = join(dir, 'repo-real');
     const linkRepo = join(dir, 'repo-link');
@@ -278,7 +279,7 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
         actor: 'worker-1',
         provider: 'github',
         repo: 'example/repo',
-        allowedOperations: ['git.push', 'pr.create'],
+        allowedOperations: ['git.push', 'pr.create', 'pr.comment'],
       });
       const grantOtherActor = broker.issueGrant({
         actor: 'worker-2',
@@ -303,6 +304,7 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
       });
       assert.equal(sawPendingDuringSend, true);
       assert.equal(pushRes.intent.status, 'committed');
+      assert.deepEqual(pushRes.intent.payload, { commit: 'def5678' });
 
       // Replaying same idempotencyKey with a different ref or different actor MUST fail!
       await assert.rejects(() => broker.submitExternalWrite({
@@ -327,13 +329,14 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
 
       // A second handle must not advance or reconcile while the old executor can still send.
       let releaseHung;
+      const comment = { number: 42, body: 'Build verified' };
       const hungPromise = broker.submitExternalWrite({
         grantId: grant.grantId,
         actor: 'worker-1',
         idempotencyKey: 'idem-crashed-pending',
         target: { provider: 'github', repo: 'example/repo' },
-        operation: 'pr.create',
-        payload: { title: 'Crashed in-flight' },
+        operation: 'pr.comment',
+        payload: comment,
         executeFn: () => new Promise(resolve => { releaseHung = resolve; }),
       });
       // Wait a microtask so the pending row commits before simulated crash recovery.
@@ -343,6 +346,7 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
       broker2 = openWriteBroker(dbFile, { executorId: 'exec-b' });
       const pendingId = broker.listIntents({ status: 'pending' })[0].intentId;
       try {
+        assert.deepEqual(broker2.listIntents({ status: 'pending' })[0].payload, comment);
         assert.throws(() => openWriteBroker(dbFile, { initialIncarnation: 2 }), /prior executors are unsettled/iu);
         assert.throws(() => broker2.advanceIncarnation(2), /prior executors are unsettled/iu);
         assert.throws(() => broker2.recoverAbandonedIntents({ stoppedExecutorIds: ['exec-a'] }), /running executor/iu);
@@ -356,6 +360,15 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
         evidence: { checkedPrList: true },
       });
       assert.equal(reconciled.status, 'not-applied');
+      assert.deepEqual(reconciled.payload, comment);
+
+      await assert.rejects(broker.submitExternalWrite({
+        grantId: grant.grantId, actor: 'worker-1', idempotencyKey: 'reject-secret',
+        target: { repo: 'example/repo' }, operation: 'pr.comment',
+        payload: { ...comment, options: { access_token: 'not-for-persistence' } },
+        executeFn: () => assert.fail('Credential-bearing payload must not be sent'),
+      }), /authentication material/u);
+      assert.equal(broker.listIntents().some(i => i.idempotencyKey === 'reject-secret'), false);
 
       // Advance shared DB to incarnation 2 on broker2 -> stale broker handle cannot issue grants,
       // recover intents, reconcile outcomes, revoke grants, or admit writes!
@@ -383,6 +396,29 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
     } finally {
       if (broker2) broker2.close();
       broker.close();
+    }
+  });
+
+  test('broker upgrades legacy intents without falsely claiming to recover their missing payloads', async () => {
+    const dbPath = join(makeTmp('broker-migrate-'), 'broker.sqlite');
+    const initial = openWriteBroker(dbPath);
+    const { grantId } = initial.issueGrant({ actor: 'worker-a', repo: 'example/repo', allowedOperations: ['pr.comment'] });
+    const submitted = await initial.submitExternalWrite({
+      grantId, actor: 'worker-a', idempotencyKey: 'legacy-comment', target: { repo: 'example/repo' },
+      operation: 'pr.comment', payload: { number: 7, body: 'Build verified' }, executeFn: async () => ({}),
+    });
+    initial.close();
+    const legacy = new DatabaseSync(dbPath);
+    legacy.exec("ALTER TABLE write_intents DROP COLUMN payload_json; UPDATE meta SET value = '1' WHERE key = 'schemaVersion'");
+    legacy.close();
+    const reopened = openWriteBroker(dbPath);
+    try {
+      const [intent] = reopened.listIntents({ status: 'outcome-unknown' });
+      assert.equal(intent.intentId, submitted.intent.intentId);
+      assert.equal(intent.payloadSha256, submitted.intent.payloadSha256);
+      assert.equal(intent.payload, null);
+    } finally {
+      reopened.close();
     }
   });
 
@@ -429,6 +465,12 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
         const takeover = await allocator.handleAllocatorRpc({ op: 'custody.takeover', resource: key, operatorId: 'operator-a' });
         assert.equal(takeover.ok, true, takeover.message);
         assert.equal(JSON.parse(readFileSync(lockPath, 'utf8')).containmentToken, takeover.custody.containmentToken);
+        const retry = await createAllocator().handleAllocatorRpc({ op: 'custody.takeover', resource: key, operatorId: 'operator-a' });
+        assert.equal(retry.deduplicated, true);
+        assert.deepEqual(retry.custody, takeover.custody);
+        assert.equal((await createAllocator().handleAllocatorRpc({
+          op: 'custody.takeover', resource: key, operatorId: 'operator-b',
+        })).ok, false);
 
         fence.releaseCustody({ resource: key, proofOfStop: stoppedProof(takeover.custody) });
         const staged = fence.operatorTakeover({
@@ -446,6 +488,57 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
         fence.close();
       }
     });
+
+  test('worktree provisioning removes the new worktree and branch when containment cannot be created', async () => {
+    const dir = makeTmp('fence-provision-');
+    const repo = join(dir, 'repo');
+    mkdirSync(repo);
+    const removed = [];
+    let workspace, branch;
+    const allocator = createWorktreeAllocator({
+      worktreesRoot: join(dir, 'worktrees'), hostFenceDir: join(dir, 'locks'),
+      sources: [{ sourceId: 'repo', repo: 'example/repo', kind: 'worktree-root', path: repo }],
+      async gitRunner(args) {
+        assert.ok(args.includes(`core.hooksPath=${process.platform === 'win32' ? 'NUL' : '/dev/null'}`));
+        if (args.includes('add')) {
+          [branch, workspace] = args.slice(-3);
+          mkdirSync(workspace);
+        } else if (args.includes('remove')) {
+          rmSync(args.at(-1), { recursive: true });
+          removed.push('worktree');
+        } else if (args.includes('-D')) {
+          assert.equal(args.at(-1), branch);
+          removed.push('branch');
+        }
+        return { status: 0 };
+      },
+      createProcessBoundary() { throw new Error('cgroup delegation unavailable'); },
+      launchVenue: async () => assert.fail('Uncontained Venue must not start'),
+    });
+    try {
+      const result = await allocator.handleAllocatorRpc({ op: 'venue.provision', sourceId: 'repo' });
+      assert.equal(result.ok, false);
+      assert.match(result.message, /delegation unavailable/u);
+      assert.deepEqual(removed, ['worktree', 'branch']);
+      assert.equal(existsSync(workspace), false);
+    } finally {
+      await allocator.disposeAll();
+    }
+  });
+
+  test('certifying an empty boundary permanently closes spawn and PID admissions', () => {
+    let boundary;
+    boundary = createVenueProcessBoundary({
+      platform: 'win32',
+      verifyContainmentEmptyFn() {
+        assert.throws(() => boundary.spawnContained('worker'), /closed\/fenced/u);
+        return true;
+      },
+      spawnFn: () => assert.fail('No worker can start after verification begins'),
+    });
+    assert.equal(boundary.verifyStopped().stopped, true);
+    assert.throws(() => boundary.registerPid(1000), /closed\/fenced/u);
+  });
 
     test('kernel containment holds custody through failed enrollment and verifies stop only after the cgroup is empty and sealed', async () => {
       const dir = makeTmp('venue-containment-');
@@ -503,8 +596,42 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
       mkdirSync(join(workspace, '.git'));
       writeFileSync(join(workspace, '.git', 'config'), '[remote "origin"]\nurl = "https://example-user:example-value@example.org/repo.git"\n');
       await assert.rejects(startVenueRuntime(opts), /embedded remote credentials/u);
+      writeFileSync(join(workspace, '.git', 'config'), '[http]\nextraHeader = "Authorization: Bearer example-value"\n');
+      await assert.rejects(startVenueRuntime(opts), /HTTP extraHeader/u);
       assert.equal(launches, 1, 'Git config is validated before SDK startup');
     });
+
+  test('[os-boundary] shared-account startup projects no shells and terminates its SDK when custody is revoked', async () => {
+    const dir = makeTmp('venue-revoke-');
+    let held = true;
+    let terminated;
+    const revocation = new Promise(resolve => { terminated = resolve; });
+    const boundary = {
+      workerIdentity: { uid: 1000, gid: 1000 },
+      createSdkConnection: () => ({}),
+      assertSdkEnrolled() {},
+      async terminateAll() { this.closed = true; terminated(); },
+    };
+    class FakeSdk {
+      rpc = { tools: { list: async () => ({ tools: [{ name: 'view' }, { name: 'bash' }, { name: 'powershell' }] }) } };
+      async start() {}
+      async stop() {}
+      async createSession() { return { rpc: { tools: { async initializeAndValidate() {} } } }; }
+    }
+    const runtime = await startVenueRuntime({
+      venueId: 'shared-worker', prefix: 'unit', workspace: join(dir, 'workspace'), baseDir: join(dir, 'state'),
+      containerIsolated: true, processBoundary: boundary, isCustodyValid: () => held,
+      loadSdk: async () => ({ CopilotClient: FakeSdk }),
+    });
+    try {
+      assert.deepEqual(runtime.tools, ['unit_view']);
+      held = false;
+      await revocation;
+      await assert.rejects(runtime.attach({ sessionId: 'late-attachment' }), /refusing new attachment/u);
+    } finally {
+      await runtime.dispose();
+    }
+  });
 
     test('control fence sync rejects conflicting canonical ownership and requires attested stop proof', async () => {
       const key = Buffer.alloc(32, 1);
@@ -555,21 +682,84 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
       assert.ok(!selectBoundarySafeNativeTools({ containerIsolated: true }).nativeCandidates.includes('grep'));
     });
 
-    test('[os-boundary] container process-group termination', { skip: process.env.APERTURE_IN_CONTAINER !== '1' }, async () => {
-      const boundary = createVenueProcessBoundary({ venueId: 'venue-proc-container-test' });
-      const child = boundary.spawnContained(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: 'ignore' });
-      try {
-        assert.ok(boundary.getLivePids().includes(child.pid));
-        await boundary.terminateAll({ graceMs: 1000 });
-        assert.deepEqual(boundary.getLivePids(), []);
-      } finally {
-        await boundary.terminateAll({ graceMs: 1000 });
-      }
+  test('explicit machine co-owners can sync even when a different co-owner registered the machine', async () => {
+    const fence = openResourceFence();
+    const plane = createControlPlane({
+      stateStore: { listMachines: () => [{ machineId: 'Box-A', principal: 'alice' }] },
+      statePolicy: { machineOwners: { 'Box-A': ['alice', 'carol'] } },
+      getResourceFence: () => fence,
     });
+    const sync = principal => plane.dispatch({ op: 'fence.sync', params: { machineId: 'box-a' } }, {
+      principal, roles: ['provider'], allowedMachines: ['box-a'],
+    });
+    try {
+      assert.equal((await sync('carol')).ok, true);
+      assert.equal((await sync('other')).code, 'forbidden');
+    } finally {
+      fence.close();
+    }
+  });
 
-  test('stateless startup has no default authority databases and relational standby cannot advance authority', async () => {
+  test('a missing machine key denies only its release and a restored key can be used without restarting the verifier', () => {
+    const dir = makeTmp('fence-key-');
+    const aKey = join(dir, 'host-a.key');
+    const bKey = join(dir, 'host-b.key');
+    const keyA = Buffer.alloc(32, 1);
+    const keyB = Buffer.alloc(32, 2);
+    const storeKey = (path, key) => writeFileSync(path, key.toString('hex'), { mode: 0o600 });
+    storeKey(bKey, keyB);
+    const verify = createCustodyReleaseVerifier({ 'box-a': aKey, 'box-b': bKey });
+    function signed(machineId, key) {
+      const resourceKey = `worktree:${machineId}:/srv/test-workspace`;
+      const proofOfStop = stoppedProof({ processGroupId: 'boundary-a', containmentToken: 'ct-test', authorityIncarnation: 1 });
+      return attestCustodyReleases([{ resourceKey, proofOfStop }], key)[0];
+    }
+    const check = (id, release) => verify(id, release.resourceKey, release.proofOfStop);
+    assert.equal(check('box-a', signed('box-a', keyA)), false);
+    assert.equal(check('box-b', signed('box-b', keyB)), true);
+    storeKey(aKey, keyA);
+    assert.equal(check('box-a', signed('box-a', keyA)), true);
+  });
+
+  test('broker without a Gateway executor declines writes before recording intents', async () => {
+    const broker = openWriteBroker();
+    const plane = createControlPlane({ stateStore: {}, getWriteBroker: () => broker });
+    const { grantId } = broker.issueGrant({ actor: 'worker-a', repo: 'example/repo', allowedOperations: ['pr.comment'] });
+    try {
+      const result = await plane.dispatch({ op: 'broker.write', params: {
+        grantId, idempotencyKey: 'missing-executor', operation: 'pr.comment', target: { repo: 'example/repo' },
+        payload: { number: 7, body: 'Build verified' },
+      } }, { principal: 'worker-a', roles: ['provider'] });
+      assert.equal(result.code, 'unavailable');
+      assert.match(result.message, /no configured provider write executor/u);
+      assert.deepEqual(broker.listIntents(), []);
+    } finally {
+      broker.close();
+    }
+  });
+
+  test('[os-boundary] Gateway authority paths isolate state files and relational standby cannot advance authority', async () => {
     assert.deepEqual(gatewayAuthorityStorePaths(), { resourceFencePath: null, writeBrokerPath: null });
     const dir = makeTmp('relational-fence-');
+    const pathsA = gatewayAuthorityStorePaths({ statePath: join(dir, 'hub-a.json') });
+    const pathsB = gatewayAuthorityStorePaths({ statePath: join(dir, 'hub-b.json') });
+    assert.notEqual(pathsA.resourceFencePath, pathsB.resourceFencePath);
+    assert.notEqual(pathsA.writeBrokerPath, pathsB.writeBrokerPath);
+    const fenceA = openResourceFence(pathsA.resourceFencePath);
+    const fenceB = openResourceFence(pathsB.resourceFencePath);
+    try {
+      fenceB.advanceIncarnation(2);
+      assert.equal(fenceA.authorityIncarnation, 1);
+    } finally {
+      fenceB.close();
+      fenceA.close();
+    }
+    const legacyFence = join(dir, 'resource-fence.sqlite');
+    writeFileSync(legacyFence, '');
+    assert.throws(() => gatewayAuthorityStorePaths({ statePath: join(dir, 'hub-c.json') }), /Unscoped resource-fence.sqlite/u);
+    assert.equal(gatewayAuthorityStorePaths({
+      statePath: join(dir, 'hub-c.json'), cfg: { resourceFencePath: legacyFence },
+    }).resourceFencePath, legacyFence);
     const sqlitePath = join(dir, 'relational.sqlite');
     const primary = await openRelationalGatewayStore({ sqlitePath, generation: 1, writerId: 'writer-a' });
     const successor = await openRelationalGatewayStore({ sqlitePath, generation: 2, writerId: 'writer-b', standby: true });
@@ -734,7 +924,7 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
     mkdirSync(ws, { recursive: true });
 
     // 1. OS credential boundary: same-user native mode excludes raw shell tools & jails file tools inside workspace.
-    const nativePolicy = selectBoundarySafeNativeTools({ containerIsolated: false, dedicatedOsAccount: false, unsafeAllowSameUserShell: false });
+    const nativePolicy = selectBoundarySafeNativeTools({ containerIsolated: false, dedicatedOsAccount: false });
     assert.equal(nativePolicy.credentialBoundary, 'workspace-jailed-native');
     assert.equal(nativePolicy.shellToolsAllowed, false);
     assert.equal(nativePolicy.nativeCandidates.includes('bash'), false);
@@ -742,14 +932,14 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
 
     const containerPolicy = selectBoundarySafeNativeTools({ containerIsolated: true });
     assert.equal(containerPolicy.credentialBoundary, 'container');
-    assert.equal(containerPolicy.shellToolsAllowed, true);
+    assert.equal(containerPolicy.shellToolsAllowed, false);
 
     assert.ok(assertWorkspacePathSafe('src/app.js', ws).includes('workspace'));
     assert.throws(() => assertWorkspacePathSafe('../outside-secret.txt', ws), /escapes workspace/iu);
     assert.throws(() => assertWorkspacePathSafe(join(ws, '.ssh', 'id_ed25519'), ws), /credential boundary/iu);
+    assert.throws(() => assertWorkspacePathSafe(join(ws, '.git', 'config'), ws), /credential boundary/iu);
 
-    // 2. Per-Venue process boundary: pure in-process verification in Tier 1 (plus real OS child-process
-    //    spawn/termination when running inside Tier 2 disposable container via APERTURE_IN_CONTAINER=1).
+    // 2. Boundary verification with a simulated process table; real process tests run in Tier 2.
     const fakeLivePids = new Set();
     const boundary = createVenueProcessBoundary({
       venueId: 'venue-proc-test',
