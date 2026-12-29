@@ -817,6 +817,9 @@ export async function main(argv) {
       const artifactStoreDir = flags['artifact-store-dir']
         ? resolve(flags['artifact-store-dir'])
         : (cfg.artifactStoreDir ? resolve(cfg.artifactStoreDir) : null);
+      const recoveryStatePath = flags['recovery-state']
+        ? resolve(flags['recovery-state'])
+        : (cfg.recoveryStatePath ? resolve(cfg.recoveryStatePath) : null);
 
       const hub = createGatewayHub({
         verifyAuth: buildVerifierFromConfig(cfg.auth),
@@ -826,6 +829,7 @@ export async function main(argv) {
         healthzMode,
         stateStore,
         artifactStoreDir,
+        recoveryStatePath,
         statePolicy: stateCfg?.policy || {},
         providerPolicy: cfg.providerPolicy || {},
         hubMachineId: stateCfg?.machineId || 'gateway-hub',

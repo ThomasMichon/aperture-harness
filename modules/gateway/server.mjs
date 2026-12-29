@@ -1080,6 +1080,13 @@ export function createGatewayHub({
           res.end(JSON.stringify({ ok: false, code: 'unauthorized', message: authRes.message }));
           return;
         }
+        if (Array.isArray(statePolicy?.allowedPrincipals) && statePolicy.allowedPrincipals.length > 0) {
+          if (!statePolicy.allowedPrincipals.includes(authRes.actor.principal)) {
+            res.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+            res.end(JSON.stringify({ ok: false, code: 'forbidden', message: `Principal "${authRes.actor.principal}" is not authorized for recovery state` }));
+            return;
+          }
+        }
         const liveRecovery = readLiveRecoveryState();
         if (!liveRecovery) {
           res.writeHead(404, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });

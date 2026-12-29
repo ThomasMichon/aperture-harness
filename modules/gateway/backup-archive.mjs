@@ -65,20 +65,23 @@ function allocateDurableIncarnation({
 } = {}) {
   let persistedCounter = 0;
   if (authorityCounterPath && existsSync(resolve(authorityCounterPath))) {
+    const absCounter = resolve(authorityCounterPath);
+    let doc;
     try {
-      const doc = JSON.parse(readFileSync(resolve(authorityCounterPath), 'utf8'));
-      if (Number.isInteger(doc?.lastAuthorityIncarnation) && doc.lastAuthorityIncarnation >= 0) {
-        persistedCounter = doc.lastAuthorityIncarnation;
-      }
-    } catch { /* Treat unreadable counter as 0 and advance safely above all known counters. */ }
+      doc = JSON.parse(readFileSync(absCounter, 'utf8'));
+    } catch (err) {
+      throw new Error(`Authority counter file "${absCounter}" is unreadable or corrupt (repair before restore): ${err?.message || err}`);
+    }
+    if (!doc || typeof doc !== 'object' || !Number.isInteger(doc.lastAuthorityIncarnation) || doc.lastAuthorityIncarnation < 0) {
+      throw new Error(`Authority counter file "${absCounter}" contains invalid lastAuthorityIncarnation (repair before restore)`);
+    }
+    persistedCounter = doc.lastAuthorityIncarnation;
   }
   const baseFloor = Math.max(
     Number.isInteger(restoredIncarnation) ? restoredIncarnation : 1,
     Number.isInteger(tier1Incarnation) ? tier1Incarnation : 1,
     Number.isFinite(authorityFloor) ? Math.floor(authorityFloor) : 0,
   );
-  // Always advance monotonically past BOTH persistedCounter AND baseFloor + AUTHORITY_INC_GAP so
-  // restoring the exact same archive twice NEVER reuses an authority incarnation!
   const next = persistedCounter >= baseFloor + AUTHORITY_INC_GAP
     ? persistedCounter + 1
     : baseFloor + AUTHORITY_INC_GAP;
@@ -90,6 +93,36 @@ function allocateDurableIncarnation({
     }, null, 2));
   }
   return next;
+}
+
+function readSqliteTier1Incarnation(sqliteBytes) {
+  const stageDir = mkdtempSync(join(tmpdir(), 'apbk-t1-inc-'));
+  const tmpFile = join(stageDir, 't1.sqlite');
+  try {
+    writeFileSync(tmpFile, sqliteBytes);
+    const db = new DatabaseSync(tmpFile, { readOnly: true });
+    let maxInc = 1;
+    try {
+      const hasTable = (name) => Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name));
+      if (hasTable('gateway_writer_lease')) {
+        const row = db.prepare('SELECT authority_incarnation FROM gateway_writer_lease WHERE slot_id = 1').get();
+        if (row && Number.isInteger(Number(row.authority_incarnation))) {
+          maxInc = Math.max(maxInc, Number(row.authority_incarnation));
+        }
+      }
+      if (hasTable('gateway_meta')) {
+        const row = db.prepare("SELECT value FROM gateway_meta WHERE key = 'authorityIncarnation'").get();
+        if (row && Number.isInteger(Number(row.value))) {
+          maxInc = Math.max(maxInc, Number(row.value));
+        }
+      }
+    } finally {
+      db.close();
+    }
+    return maxInc;
+  } finally {
+    try { rmSync(stageDir, { recursive: true, force: true }); } catch {}
+  }
 }
 
 function sha256Hex(buf) {
@@ -907,7 +940,13 @@ function enforceSessionLogDeletionPolicy(sqlitePath, { manifestSessionLog, nowMs
  *   autonomy (restored mutating Routines & queued unattended Autopilot dispatches) behind a visible
  *   Recovery banner / Steering Card with explicit RPO and skip-missed-ticks default.
  */
-function applySafeStartToSqliteTier1(sqlitePath, { freshAuthorityIncarnation, recoveryEpochId, nowMs }) {
+function applySafeStartToSqliteTier1(sqlitePath, {
+  freshAuthorityIncarnation,
+  recoveryEpochId,
+  coalesceMissedTicks = false,
+  maxCoalescedTicks = 1,
+  nowMs,
+}) {
   const db = new DatabaseSync(sqlitePath);
   const hasTable = (name) => Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name));
   if (!hasTable('gateway_meta') && !hasTable('gateway_records') && !hasTable('gateway_writer_lease')) {
@@ -919,15 +958,11 @@ function applySafeStartToSqliteTier1(sqlitePath, { freshAuthorityIncarnation, re
   const pausedAutopilotItems = [];
   const openExternalRefs = [];
   const trackedDiskAssets = [];
-  let maxRowIncarnation = 0;
+  const boundedKeep = Number.isInteger(maxCoalescedTicks) && maxCoalescedTicks >= 1 ? maxCoalescedTicks : 1;
 
   try {
     db.exec('BEGIN IMMEDIATE');
     if (hasTable('gateway_writer_lease')) {
-      const leaseRow = db.prepare('SELECT authority_incarnation FROM gateway_writer_lease WHERE slot_id = 1').get();
-      if (leaseRow && Number.isInteger(Number(leaseRow.authority_incarnation))) {
-        maxRowIncarnation = Math.max(maxRowIncarnation, Number(leaseRow.authority_incarnation));
-      }
       db.prepare(`
         UPDATE gateway_writer_lease
         SET state = 'drained', authority_incarnation = ?, heartbeat_at = ?
@@ -962,6 +997,44 @@ function applySafeStartToSqliteTier1(sqlitePath, { freshAuthorityIncarnation, re
           payload.status = 'revoked-on-recovery';
           payload.lease = null;
           changed = true;
+        } else if (r.collection === 'routines') {
+          const missedTicks = Array.isArray(payload.scheduledTicks)
+            ? payload.scheduledTicks
+              .filter(t => t && Date.parse(t.dueAt) <= nowMs && t.status === 'pending')
+              .sort((a, b) => Date.parse(a.dueAt) - Date.parse(b.dueAt))
+            : [];
+          const skippedTickIds = [];
+          let retainedCoalescedTicks = [];
+          if (!coalesceMissedTicks) {
+            for (const tk of missedTicks) {
+              tk.status = 'skipped-on-recovery';
+              skippedTickIds.push(tk.occurrenceId || tk.dueAt);
+              changed = true;
+            }
+          } else if (missedTicks.length > boundedKeep) {
+            const toSkip = missedTicks.slice(0, missedTicks.length - boundedKeep);
+            retainedCoalescedTicks = missedTicks.slice(missedTicks.length - boundedKeep).map(tk => tk.occurrenceId || tk.dueAt);
+            for (const tk of toSkip) {
+              tk.status = 'skipped-on-recovery';
+              skippedTickIds.push(tk.occurrenceId || tk.dueAt);
+              changed = true;
+            }
+          } else {
+            retainedCoalescedTicks = missedTicks.map(tk => tk.occurrenceId || tk.dueAt);
+          }
+          if (payload.mutating !== false && payload.enabled !== false) {
+            payload.pausedForRecovery = true;
+            changed = true;
+            pausedRoutines.push({
+              routineId: payload.routineId || r.record_id,
+              name: payload.name || payload.routineId || r.record_id,
+              mutating: true,
+              skippedMissedTicks: skippedTickIds,
+              retainedCoalescedTicks,
+              coalesced: Boolean(coalesceMissedTicks && missedTicks.length > 0),
+              logicalOccurrenceSpacePreserved: true,
+            });
+          }
         } else if (r.collection === 'assets') {
           if (payload.lease) { payload.lease = null; changed = true; }
           if (payload.machineId && payload.path) {
@@ -975,7 +1048,9 @@ function applySafeStartToSqliteTier1(sqlitePath, { freshAuthorityIncarnation, re
             });
           }
         } else if (r.collection === 'tasks') {
-          if (payload.autopilot === true && (payload.status === 'queued' || payload.status === 'running')) {
+          if (payload.lease) { payload.lease = null; changed = true; }
+          if (payload.claim) { payload.claim = null; changed = true; }
+          if (payload.autopilot === true && ['queued', 'running', 'claimed', 'waiting'].includes(payload.status)) {
             payload.status = 'paused-for-recovery';
             changed = true;
             pausedAutopilotItems.push({
@@ -1009,7 +1084,7 @@ function applySafeStartToSqliteTier1(sqlitePath, { freshAuthorityIncarnation, re
   } finally {
     db.close();
   }
-  return { pausedRoutines, pausedAutopilotItems, openExternalRefs, trackedDiskAssets, maxRowIncarnation };
+  return { pausedRoutines, pausedAutopilotItems, openExternalRefs, trackedDiskAssets };
 }
 
 export async function restoreWholeSystemBackup({
@@ -1047,8 +1122,8 @@ export async function restoreWholeSystemBackup({
   const backupTsMs = Date.parse(manifest.createdAt);
   const rpoMs = Number.isFinite(backupTsMs) ? Math.max(0, nowMs - backupTsMs) : null;
 
-  // Read actual Tier 1 authorityIncarnation (never trusting manifest alone) and allocate a durable,
-  // strictly non-reused incarnation via non-restored authorityCounterPath!
+  // Read actual Tier 1 authorityIncarnation (for BOTH JSON and SQLite before allocating) and allocate
+  // a durable, strictly non-reused incarnation via non-restored authorityCounterPath!
   let tier1ObservedIncarnation = 1;
   let parsedJsonTier1 = null;
   if (manifest.tier1?.backendKind === 'json') {
@@ -1056,6 +1131,8 @@ export async function restoreWholeSystemBackup({
     if (Number.isInteger(parsedJsonTier1.authorityIncarnation)) {
       tier1ObservedIncarnation = parsedJsonTier1.authorityIncarnation;
     }
+  } else if (manifest.tier1?.backendKind === 'sqlite') {
+    tier1ObservedIncarnation = readSqliteTier1Incarnation(Buffer.from(payloads.tier1B64, 'base64'));
   }
   const restoredIncarnation = Math.max(
     Number.isInteger(manifest.authorityIncarnation) ? manifest.authorityIncarnation : 1,
@@ -1156,7 +1233,8 @@ export async function restoreWholeSystemBackup({
       }
       for (const t of iterateCollection(stateObj.tasks)) {
         if (t.lease) t.lease = null;
-        if (t.autopilot === true && (t.status === 'queued' || t.status === 'running')) {
+        if (t.claim) t.claim = null;
+        if (t.autopilot === true && ['queued', 'running', 'claimed', 'waiting'].includes(t.status)) {
           t.status = 'paused-for-recovery';
           pausedAutopilotItems.push({
             taskId: t.taskId || t.id,
@@ -1196,8 +1274,14 @@ export async function restoreWholeSystemBackup({
     } else if (manifest.tier1.backendKind === 'sqlite') {
       const tier1Out = join(absTarget, 'gateway-state.sqlite');
       writeFilePrivateAtomic(tier1Out, t1Bytes);
-      // Apply schema-aware safe-start transformation before exposing the SQLite database!
-      const sqliteSafe = applySafeStartToSqliteTier1(tier1Out, { freshAuthorityIncarnation, recoveryEpochId, nowMs });
+      // Apply schema-aware safe-start transformation (including routines & task claims) before exposing SQLite!
+      const sqliteSafe = applySafeStartToSqliteTier1(tier1Out, {
+        freshAuthorityIncarnation,
+        recoveryEpochId,
+        coalesceMissedTicks,
+        maxCoalescedTicks,
+        nowMs,
+      });
       pausedRoutines.push(...sqliteSafe.pausedRoutines);
       pausedAutopilotItems.push(...sqliteSafe.pausedAutopilotItems);
       openExternalRefs.push(...sqliteSafe.openExternalRefs);
@@ -1205,14 +1289,26 @@ export async function restoreWholeSystemBackup({
       restoredPaths.tier1Path = tier1Out;
     } else if (manifest.tier1.backendKind === 'postgres') {
       if (typeof pgRestoreFn !== 'function') {
-        throw new Error('Restoring a PostgreSQL Tier 1 backup requires pgRestoreFn(dumpBuffer, { freshAuthorityIncarnation })');
+        throw new Error('Restoring a PostgreSQL Tier 1 backup requires pgRestoreFn(dumpBuffer, { freshAuthorityIncarnation, recoveryEpochId }) returning safe-start recovery inventory');
       }
-      await pgRestoreFn(t1Bytes, { freshAuthorityIncarnation, recoveryEpochId });
+      const pgSafe = await pgRestoreFn(t1Bytes, {
+        freshAuthorityIncarnation,
+        recoveryEpochId,
+        coalesceMissedTicks,
+        maxCoalescedTicks,
+        nowMs,
+      });
+      if (pgSafe && typeof pgSafe === 'object') {
+        if (Array.isArray(pgSafe.pausedRoutines)) pausedRoutines.push(...pgSafe.pausedRoutines);
+        if (Array.isArray(pgSafe.pausedAutopilotItems)) pausedAutopilotItems.push(...pgSafe.pausedAutopilotItems);
+        if (Array.isArray(pgSafe.externalRefs)) openExternalRefs.push(...pgSafe.externalRefs);
+        if (Array.isArray(pgSafe.diskAssets)) trackedDiskAssets.push(...pgSafe.diskAssets);
+      }
       restoredPaths.tier1Path = 'postgres://restored';
     }
   }
 
-  // 3. Restore Tier 2 non-regenerable CAS artifacts with strict checksum verification.
+  // 3. Restore Tier 2 non-regenerable CAS artifacts with strict checksum verification (skipping expired refs!).
   let tier2RestoredCount = 0;
   if (manifest.tier2?.included) {
     const artDir = join(absTarget, 'artifacts');
@@ -1228,8 +1324,16 @@ export async function restoreWholeSystemBackup({
       for (const obj of (manifest.tier2.objects || [])) {
         const data = Buffer.from(blobMap[obj.sha256], 'base64');
         const refs = refsByHash.get(obj.sha256) || [{ scopeKey: 'default', mediaType: 'application/octet-stream', retentionClass: 'non-regenerable', expiresAt: null }];
+        let restoredAnyRef = false;
         for (const r of refs) {
-          const ttlSec = r.expiresAt ? Math.max(1, Math.floor((Date.parse(r.expiresAt) - nowMs) / 1000)) : null;
+          // Never revive artifact references that already expired after backup!
+          let ttlSec = null;
+          if (r.expiresAt) {
+            const remMs = Date.parse(r.expiresAt) - nowMs;
+            if (!Number.isFinite(remMs) || remMs <= 0) continue;
+            ttlSec = Math.floor(remMs / 1000);
+            if (ttlSec <= 0) continue;
+          }
           const putRes = store.put(data, {
             scopeKey: r.scopeKey || 'default',
             mediaType: r.mediaType || 'application/octet-stream',
@@ -1239,8 +1343,9 @@ export async function restoreWholeSystemBackup({
           if (putRes.sha256 !== obj.sha256) {
             throw new Error(`Restored Tier 2 artifact hash mismatch for ${obj.sha256}`);
           }
+          restoredAnyRef = true;
         }
-        tier2RestoredCount++;
+        if (restoredAnyRef) tier2RestoredCount++;
       }
     } finally {
       store.close();
@@ -1281,17 +1386,19 @@ export async function restoreWholeSystemBackup({
     restoredPaths.wikiRepoDir = wikiDir;
   }
 
-  // 5. Restore Session Logging SQLite catalog: enforce current retention & deletion evidence
-  //    (quarantining restored logs when current retention evidence cannot be independently verified
-  //    so post-backup deletions or shorter retention policies are NEVER resurrected!).
+  // 5. Restore Session Logging SQLite catalog: require gap-covering verification (verifiedAt >= backupCreatedAt)
+  //    and merge current tombstones + retention/budget watermarks monotonically before pruning!
   let sessionLogPolicyResult = null;
   let sessionLogQuarantined = false;
   if (manifest.sessionLogging?.included) {
+    const verifiedAtMs = typeof currentRetentionEvidence?.verifiedAt === 'string'
+      ? Date.parse(currentRetentionEvidence.verifiedAt)
+      : NaN;
     const hasVerifiedEvidence = Boolean(
       currentRetentionEvidence
       && typeof currentRetentionEvidence === 'object'
-      && typeof currentRetentionEvidence.verifiedAt === 'string'
-      && !Number.isNaN(Date.parse(currentRetentionEvidence.verifiedAt)),
+      && Number.isFinite(verifiedAtMs)
+      && (!Number.isFinite(backupTsMs) || verifiedAtMs >= backupTsMs),
     );
     if (hasVerifiedEvidence) {
       const slOut = join(absTarget, 'session-logging.sqlite');
@@ -1299,10 +1406,10 @@ export async function restoreWholeSystemBackup({
       const effectiveRetentionDays = Number.isInteger(currentRetentionEvidence.retentionDays) && currentRetentionEvidence.retentionDays >= 1
         ? Math.min(currentRetentionEvidence.retentionDays, manifest.sessionLogging.retentionDays || 90)
         : (manifest.sessionLogging.retentionDays || 90);
-      if (Array.isArray(currentRetentionEvidence.extraTombstones) && currentRetentionEvidence.extraTombstones.length > 0) {
-        const db = new DatabaseSync(slOut);
-        try {
-          db.exec('BEGIN IMMEDIATE');
+      const db = new DatabaseSync(slOut);
+      try {
+        db.exec('BEGIN IMMEDIATE');
+        if (Array.isArray(currentRetentionEvidence.extraTombstones) && currentRetentionEvidence.extraTombstones.length > 0) {
           const hasTomb = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tombstones'").get());
           if (hasTomb) {
             const stmt = db.prepare(`
@@ -1315,13 +1422,37 @@ export async function restoreWholeSystemBackup({
               }
             }
           }
-          db.exec('COMMIT');
-        } catch (err) {
-          db.exec('ROLLBACK');
-          throw err;
-        } finally {
-          db.close();
         }
+        if (Array.isArray(currentRetentionEvidence.watermarks) && currentRetentionEvidence.watermarks.length > 0) {
+          const hasWm = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='retention_watermarks'").get());
+          if (hasWm) {
+            const stmtWm = db.prepare(`
+              INSERT INTO retention_watermarks (scope_key, expired_before_ts, budget_evicted_through_ts, updated_at)
+              VALUES (?, ?, ?, ?)
+              ON CONFLICT(scope_key) DO UPDATE SET
+                expired_before_ts = CASE
+                  WHEN excluded.expired_before_ts IS NULL THEN retention_watermarks.expired_before_ts
+                  WHEN retention_watermarks.expired_before_ts IS NULL OR excluded.expired_before_ts > retention_watermarks.expired_before_ts
+                  THEN excluded.expired_before_ts ELSE retention_watermarks.expired_before_ts END,
+                budget_evicted_through_ts = CASE
+                  WHEN excluded.budget_evicted_through_ts IS NULL THEN retention_watermarks.budget_evicted_through_ts
+                  WHEN retention_watermarks.budget_evicted_through_ts IS NULL OR excluded.budget_evicted_through_ts > retention_watermarks.budget_evicted_through_ts
+                  THEN excluded.budget_evicted_through_ts ELSE retention_watermarks.budget_evicted_through_ts END,
+                updated_at = excluded.updated_at
+            `);
+            for (const wm of currentRetentionEvidence.watermarks) {
+              if (wm && typeof wm.scopeKey === 'string') {
+                stmtWm.run(wm.scopeKey, wm.expiredBeforeTs || null, wm.budgetEvictedThroughTs || null, restoredAt);
+              }
+            }
+          }
+        }
+        db.exec('COMMIT');
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      } finally {
+        db.close();
       }
       sessionLogPolicyResult = enforceSessionLogDeletionPolicy(slOut, {
         manifestSessionLog: { ...manifest.sessionLogging, retentionDays: effectiveRetentionDays },
@@ -1547,6 +1678,8 @@ export async function reconcileRestoredGateway({
 export function resumeRestoredAutonomy({
   recoveryStatePath,
   operatorOverrides = [],
+  applyLiveResume = null,
+  pgResumeFn = null,
   nowMs = Date.now(),
 } = {}) {
   const absPath = resolve(recoveryStatePath);
@@ -1580,8 +1713,26 @@ export function resumeRestoredAutonomy({
   let skippedMergedTasks = 0;
   let unpausedRoutines = 0;
 
-  if (state.tier1Path && existsSync(state.tier1Path)) {
+  if (typeof applyLiveResume === 'function') {
+    const liveRes = applyLiveResume({ state, skippedTaskIds: [...skippedTaskIds], nowMs });
+    unpausedRoutines = Number(liveRes?.unpausedRoutines || 0);
+    unpausedTasks = Number(liveRes?.unpausedTasks || 0);
+    skippedMergedTasks = Number(liveRes?.skippedMergedTasks || 0);
+  } else if (state.tier1BackendKind === 'postgres') {
+    if (typeof pgResumeFn !== 'function') {
+      throw new Error('Resuming a PostgreSQL Tier 1 restored Gateway requires pgResumeFn({ state, skippedTaskIds, nowMs })');
+    }
+    const pgRes = pgResumeFn({ state, skippedTaskIds: [...skippedTaskIds], nowMs });
+    unpausedRoutines = Number(pgRes?.unpausedRoutines || 0);
+    unpausedTasks = Number(pgRes?.unpausedTasks || 0);
+    skippedMergedTasks = Number(pgRes?.skippedMergedTasks || 0);
+  } else if (state.tier1Path && existsSync(state.tier1Path)) {
     if (state.tier1BackendKind === 'json') {
+      // Refuse offline file mutation while a live Gateway Hub holds the state-store writer lock!
+      const lockPath = `${state.tier1Path}.lock`;
+      if (existsSync(lockPath)) {
+        throw new Error(`Refusing offline JSON resume while active Gateway Hub holds "${lockPath}"; supply applyLiveResume to mutate through the live state store`);
+      }
       const stateObj = JSON.parse(readFileSync(state.tier1Path, 'utf8'));
       for (const rt of iterateCollection(stateObj.routines)) {
         if (rt.pausedForRecovery) {
@@ -1609,16 +1760,25 @@ export function resumeRestoredAutonomy({
         db.exec('BEGIN IMMEDIATE');
         const hasRecords = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='gateway_records'").get());
         if (hasRecords) {
-          const rows = db.prepare("SELECT record_id, payload FROM gateway_records WHERE collection = 'tasks' AND status = 'paused-for-recovery'").all();
-          const stmtUp = db.prepare("UPDATE gateway_records SET status = ?, payload = ?, updated_at = ? WHERE collection = 'tasks' AND record_id = ?");
-          for (const r of rows) {
+          const taskRows = db.prepare("SELECT record_id, payload FROM gateway_records WHERE collection = 'tasks' AND status = 'paused-for-recovery'").all();
+          const stmtUp = db.prepare('UPDATE gateway_records SET status = ?, payload = ?, updated_at = ? WHERE collection = ? AND record_id = ?');
+          for (const r of taskRows) {
             const payload = JSON.parse(String(r.payload));
             const tid = payload.taskId || r.record_id;
             const nextStatus = skippedTaskIds.has(tid) ? 'skipped-on-recovery' : 'queued';
             payload.status = nextStatus;
-            stmtUp.run(nextStatus, JSON.stringify(payload), nowIso, r.record_id);
+            stmtUp.run(nextStatus, JSON.stringify(payload), nowIso, 'tasks', r.record_id);
             if (nextStatus === 'queued') unpausedTasks++;
             else skippedMergedTasks++;
+          }
+          const routineRows = db.prepare("SELECT record_id, payload FROM gateway_records WHERE collection = 'routines'").all();
+          for (const r of routineRows) {
+            const payload = JSON.parse(String(r.payload));
+            if (payload.pausedForRecovery) {
+              payload.pausedForRecovery = false;
+              stmtUp.run(typeof payload.status === 'string' ? payload.status : null, JSON.stringify(payload), nowIso, 'routines', r.record_id);
+              unpausedRoutines++;
+            }
           }
         }
         db.exec('COMMIT');
