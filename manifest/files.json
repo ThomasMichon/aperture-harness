@@ -1,7 +1,7 @@
 {
   "format": 1,
-  "fileCount": 69,
-  "totalBytes": 1884586,
+  "fileCount": 74,
+  "totalBytes": 1986488,
   "files": {
     "modules/ahp/cli.mjs": "3eb76781d22ea0fe8aa14c7d0e069cb3b636c988bc344b94068763911844f74d",
     "modules/ahp/codenames.mjs": "5ed00a41e14872468727556531fa060148159c9b9a93bdf7fa9682140d7f9e9c",
@@ -65,6 +65,11 @@
     "modules/search/protocol.mjs": "ca4a4a4d4c96fbd4dacda6f41670e8115cc9ecaf2b54b73a0016c5e58aee6e29",
     "modules/search/satellite.mjs": "e842178ab4ece0cb2c30835ecac325809bc11d02910da344f72de192f3c51b01",
     "modules/state-contract.mjs": "b14ab79f4256e87fb9a7950d1e6d05563e3967bcb574b1f8cd146235eaa49cad",
+    "modules/telemetry/archive.mjs": "e6d6fb322fc6cdb169e6e882c6302981dcd15a83c6b1f6bd5a8617f801b100df",
+    "modules/telemetry/cli.mjs": "8292eacd71601a9ab1fc9451e0f60390db1eb7141f94fc03442ac6ba96d024b2",
+    "modules/telemetry/journal.mjs": "e11810603c4044272a7c500a197c83486eb88569410e5a9ed802476cf51b8dc0",
+    "modules/telemetry/schema.mjs": "d2f8cf9f1dd02f219f5795f56b7ae38311200ed042a29bc6c6ca67b8212ea634",
+    "modules/telemetry/zip.mjs": "21416d20f75bd4612c2bcba7f86e05351eaead24df1cede1eada20dcb7872e9f",
     "modules/vault/Containerfile": "63888dccf9dd819c82ac2a4df881ef46605c39bb9f234c2a3016871402f6847e",
     "modules/vault/cli.mjs": "34854d317320e56c4fbc461f0f86d12560e071e7a532326499ccd719acc4f3c2",
     "modules/vault/client.mjs": "448087e0130dc627c2b4c35416d0f22fd9bc36e2633797ff8c087349fa693c8b",

@@ -11,12 +11,12 @@
   "manifestDir": "manifest",
   "release": {
     "version": "0.4.0",
-    "promotedAt": "2026-12-28T22:57:18.767Z"
+    "promotedAt": "2026-12-29T01:09:56.602Z"
   },
   "budgets": {
     "maxFileCount": 500,
-    "totalBytes": 1884586,
-    "fileCount": 72
+    "totalBytes": 1986488,
+    "fileCount": 77
   },
   "resources": {
     "stateDirs": [
@@ -40,6 +40,13 @@
         "class": "durable",
         "scope": "user-home",
         "description": "Operator-owned ~/.aperture configuration and key material"
+      },
+      {
+        "id": "telemetry-local",
+        "path": "telemetry",
+        "class": "cache",
+        "scope": "suite-runtime",
+        "description": "Local-first rolling operational telemetry journal and writer cursor outside immutable slots"
       }
     ],
     "systemDeps": [
@@ -162,6 +169,15 @@
       "entrypoint": "modules/ahp/cli.mjs",
       "commands": [
         "ahp"
+      ]
+    },
+    {
+      "id": "telemetry",
+      "kind": "command",
+      "runtime": "node",
+      "entrypoint": "modules/telemetry/cli.mjs",
+      "commands": [
+        "telemetry"
       ]
     },
     {
