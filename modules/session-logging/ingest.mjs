@@ -18,22 +18,29 @@ const ALLOWED_EVENT_TYPES = new Set([
 ]);
 const ALLOWED_OUTCOMES = new Set(['ok', 'failed', 'cancelled', 'degraded', 'unknown']);
 const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$/u;
+const SAFE_BATCH_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
+const MAX_INSPECTABLE_EXCERPT_CHARS = 65_536;
 
-// Source-side secret and user-path scrubbers (applied strictly in memory before anything persists).
+// Source-side secret and user-path scrubbers (applied strictly in memory BEFORE truncation).
 const COMPLETE_PRIVATE_KEY_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/gu;
+const URL_PARAM_RE = /([?&#])([^=&#\s]+)=([^&#\s]+)/gu;
+const SECRET_PARAM_KEY_RE = /(?:token|secret|password|passwd|pwd|apikey|auth|authorization|credential|sig|signature|privatekey|accesskey|sessionkey|cookie)$/u;
 const SCRUB_PATTERNS = [
   /\b(?:bearer|basic)\s+\S+/giu,
   /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/gu,
   /\bgithub_pat_[A-Za-z0-9_]{20,}\b/gu,
   /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/gu,
   COMPLETE_PRIVATE_KEY_RE,
-  // Consume the entire remainder of an unmatched/truncated private-key block so key material never leaks.
+  // Consume the entire remainder of an unmatched private-key block so key material never leaks.
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*/gu,
   /[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/\s@]+@/gu,
-  /([?&#](?:[^=&#\s]*(?:token|secret|password|passwd|pwd|apikey|auth|credential|sig|signature|cookie))=)[^&#\s]+/giu,
   /[A-Za-z]:[\\/]Users[\\/][^\s"'`]+/giu,
-  /(?:^|[\s"'`=:(\/])\/(?:Users|home)\/[A-Za-z0-9._-]+(?:\/[^\s"'`]*)?/gu,
+  /(?:^|[\s"'`=:(\/])(?:\/(?:Users|home)\/[A-Za-z0-9._-]+(?:\/[^\s"'`]*)?|\/root(?:\/[^\s"'`]*)?|~\/[^\s"'`]*)/gu,
 ];
+
+function safeDecodeUri(s) {
+  try { return decodeURIComponent(s); } catch { return s; }
+}
 
 function ensurePrivateDir(dirPath) {
   const existed = existsSync(dirPath);
@@ -45,36 +52,62 @@ function ensurePrivateDir(dirPath) {
 
 export function scrubSessionExcerpt(rawText) {
   if (typeof rawText !== 'string' || rawText.length === 0) return { text: null, redacted: false };
-  // Strip complete private-key blocks on a bounded prefix before excerpt truncation so long keys cannot leak.
-  let redacted = rawText.length > 65_536;
-  const bounded = rawText.slice(0, 65_536);
-  COMPLETE_PRIVATE_KEY_RE.lastIndex = 0;
-  const preScrubbed = bounded.replace(COMPLETE_PRIVATE_KEY_RE, () => {
-    redacted = true;
-    return '[REDACTED]';
+  // Omit inputs exceeding the safe inspection bound rather than truncating before scrubbing.
+  if (rawText.length > MAX_INSPECTABLE_EXCERPT_CHARS) {
+    return { text: '[OMITTED:EXCERPT_EXCEEDS_INSPECTION_BOUND]', redacted: true };
+  }
+  let out = rawText;
+  let redacted = false;
+
+  // Scrub URL query/fragment credentials (recognizing api_key, api-key, access_token, etc.) BEFORE truncation.
+  URL_PARAM_RE.lastIndex = 0;
+  out = out.replace(URL_PARAM_RE, (match, sep, key) => {
+    const norm = safeDecodeUri(key).toLowerCase().replace(/[^a-z0-9]/gu, '');
+    if (SECRET_PARAM_KEY_RE.test(norm)) {
+      redacted = true;
+      return `${sep}${key}=[REDACTED]`;
+    }
+    return match;
   });
-  let out = preScrubbed.slice(0, MAX_EXCERPT_CHARS);
-  if (out.length < preScrubbed.length) redacted = true;
+
   for (const re of SCRUB_PATTERNS) {
     re.lastIndex = 0;
-    const next = out.replace(re, (match, prefix) => {
+    const next = out.replace(re, () => {
       redacted = true;
-      return typeof prefix === 'string' && prefix.length > 0 ? `${prefix}[REDACTED]` : '[REDACTED]';
+      return '[REDACTED]';
     });
     out = next;
+  }
+
+  if (out.length > MAX_EXCERPT_CHARS) {
+    out = out.slice(0, MAX_EXCERPT_CHARS);
+    redacted = true;
   }
   return { text: out, redacted };
 }
 
 function asSafeOptionalNumber(val) {
   if (val === undefined || val === null) return null;
-  const n = Number(val);
-  return Number.isFinite(n) && n >= 0 ? n : null;
+  if (typeof val === 'number') return Number.isFinite(val) && val >= 0 ? val : null;
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    if (!/^\d+(?:\.\d+)?$/u.test(trimmed)) return null;
+    const n = Number(trimmed);
+    return Number.isFinite(n) && n >= 0 ? n : null;
+  }
+  return null;
 }
 
 function assertSafeId(val, label) {
   if (typeof val !== 'string' || !SAFE_ID_RE.test(val)) {
     throw new Error(`Invalid ${label}: expected safe identifier`);
+  }
+  return val;
+}
+
+export function assertSafeBatchId(val) {
+  if (typeof val !== 'string' || !SAFE_BATCH_ID_RE.test(val) || val.includes('..')) {
+    throw new Error('Invalid batchId: expected single safe filename component');
   }
   return val;
 }
@@ -303,39 +336,74 @@ export function listPendingBatches(spoolDir) {
   return items;
 }
 
+function dedupeGaps(list) {
+  const seen = new Set();
+  const out = [];
+  for (const g of list) {
+    if (!g || typeof g !== 'object') continue;
+    const key = `${g.reason || ''}|${g.batchId || ''}|${g.sourceGeneration ?? ''}|${g.startOffset ?? ''}|${g.endOffset ?? ''}|${g.detail || ''}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(g);
+  }
+  return out;
+}
+
 function recordEvictedBatchGap(spoolDir, item) {
-  let env = null;
+  let env;
   try {
     env = readVersionedState(item.fullPath, {
       supportedVersion: SESSION_LOG_SCHEMA_VERSION,
       label: 'session-log batch',
     });
-  } catch { /* Best-effort metadata read before deletion. */ }
-  rmSync(item.fullPath, { force: true });
-  if (env && typeof env.sourceId === 'string' && SAFE_ID_RE.test(env.sourceId)) {
-    const cur = loadSourceCursor(spoolDir, env.sourceId);
-    const gap = {
+  } catch {
+    // Leave unreadable batches intact so history is never silently dropped without a durable omission record.
+    return { evicted: false, gap: null };
+  }
+  if (!env || typeof env.sourceId !== 'string' || !SAFE_ID_RE.test(env.sourceId)) {
+    return { evicted: false, gap: null };
+  }
+
+  const cur = loadSourceCursor(spoolDir, env.sourceId);
+  const gen = env.sourceGeneration ?? cur.sourceGeneration;
+  const carriedGaps = Array.isArray(env.gaps) ? env.gaps.filter(g => g && typeof g === 'object') : [];
+  const hasRange = Number.isInteger(env.startOffset) && Number.isInteger(env.endOffset) && env.endOffset > env.startOffset;
+
+  const newGap = hasRange
+    ? {
       reason: 'spool-batch-evicted-unacknowledged',
       batchId: env.batchId,
-      sourceGeneration: env.sourceGeneration ?? cur.sourceGeneration,
-      startOffset: env.startOffset ?? 0,
-      endOffset: env.endOffset ?? 0,
-    };
-    const evictedEntry = {
+      sourceGeneration: gen,
+      startOffset: env.startOffset,
+      endOffset: env.endOffset,
+    }
+    : null;
+
+  const nextPendingGaps = dedupeGaps([
+    ...(cur.pendingGaps || []),
+    ...carriedGaps,
+    ...(newGap ? [newGap] : []),
+  ]).slice(-200);
+
+  const nextEvictedRanges = [...(cur.evictedRanges || [])];
+  if (hasRange && !nextEvictedRanges.some(r => r && r.batchId === env.batchId)) {
+    nextEvictedRanges.push({
       batchId: env.batchId,
-      generation: env.sourceGeneration ?? cur.sourceGeneration,
-      startOffset: env.startOffset ?? 0,
-      endOffset: env.endOffset ?? 0,
+      generation: gen,
+      startOffset: env.startOffset,
+      endOffset: env.endOffset,
       acknowledged: false,
-    };
-    saveSourceCursor(spoolDir, env.sourceId, {
-      pendingGaps: [...(cur.pendingGaps || []), gap].slice(-200),
-      evictedRanges: [...(cur.evictedRanges || []), evictedEntry].slice(-200),
-      gaps: [...(cur.gaps || []), gap].slice(-200),
     });
-    return gap;
   }
-  return null;
+
+  // Persist eviction range and carried omissions to cursor BEFORE unlinking the batch file.
+  saveSourceCursor(spoolDir, env.sourceId, {
+    pendingGaps: nextPendingGaps,
+    evictedRanges: nextEvictedRanges.slice(-200),
+    gaps: dedupeGaps([...(cur.gaps || []), ...carriedGaps, ...(newGap ? [newGap] : [])]).slice(-200),
+  });
+  rmSync(item.fullPath, { force: true });
+  return { evicted: true, gap: newGap || carriedGaps[0] || null };
 }
 
 export function pruneProducerSpool(spoolDir, {
@@ -354,10 +422,14 @@ export function pruneProducerSpool(spoolDir, {
   for (const item of items) {
     if (item.mtimeMs < cutoffMs) {
       try {
-        const gap = recordEvictedBatchGap(spoolDir, item);
-        if (gap) evictionGaps.push(gap);
-        totalBytes -= item.size;
-        expiredBatchIds.push(item.name.replace(/\.json$/u, ''));
+        const res = recordEvictedBatchGap(spoolDir, item);
+        if (res.evicted) {
+          if (res.gap) evictionGaps.push(res.gap);
+          totalBytes -= item.size;
+          expiredBatchIds.push(item.name.replace(/\.json$/u, ''));
+        } else {
+          remaining.push(item);
+        }
       } catch {
         remaining.push(item);
       }
@@ -371,10 +443,12 @@ export function pruneProducerSpool(spoolDir, {
   while (totalBytes > targetMax && idx < remaining.length) {
     const item = remaining[idx++];
     try {
-      const gap = recordEvictedBatchGap(spoolDir, item);
-      if (gap) evictionGaps.push(gap);
-      totalBytes -= item.size;
-      expiredBatchIds.push(item.name.replace(/\.json$/u, ''));
+      const res = recordEvictedBatchGap(spoolDir, item);
+      if (res.evicted) {
+        if (res.gap) evictionGaps.push(res.gap);
+        totalBytes -= item.size;
+        expiredBatchIds.push(item.name.replace(/\.json$/u, ''));
+      }
     } catch { /* Continue checking older batches. */ }
   }
 
@@ -421,11 +495,13 @@ export function ingestSessionSourceDelta({
 
   let effectiveGen = sourceGeneration ?? cur.sourceGeneration;
   let startOff = cur.byteOffset;
+  let generationChanged = false;
   const gaps = [...(cur.pendingGaps || [])];
 
   // Detect file rotation/replacement via explicit generation, size shrink, inode change, or head-prefix hash change.
   if (sourceGeneration !== null && sourceGeneration !== cur.sourceGeneration) {
     startOff = 0;
+    generationChanged = true;
   } else if (cur.byteOffset > 0) {
     const inoChanged = Boolean(cur.sourceIno && ident.ino && ident.ino !== cur.sourceIno);
     const headChanged = Boolean(
@@ -434,17 +510,22 @@ export function ingestSessionSourceDelta({
     if (ident.size < cur.byteOffset || inoChanged || headChanged) {
       effectiveGen = (cur.sourceGeneration || 1) + 1;
       startOff = 0;
+      generationChanged = true;
       gaps.push({
         reason: 'source-truncated-or-rotated',
-        previousGeneration: cur.sourceGeneration,
-        previousOffset: cur.byteOffset,
-        newSize: ident.size,
+        sourceGeneration: effectiveGen,
+        startOffset: 0,
+        endOffset: ident.size,
+        detail: `previousGen=${cur.sourceGeneration},previousOffset=${cur.byteOffset}`,
       });
     }
   }
 
-  let events = [];
+  const events = [];
+  const serializedLines = [];
+  let serializedBytes = 0;
   let omittedCount = 0;
+  let invalidJsonCount = 0;
   let nextOffset = startOff;
   let hasNewBytes = false;
 
@@ -473,7 +554,7 @@ export function ingestSessionSourceDelta({
             sourceGeneration: effectiveGen,
             startOffset: startOff,
             endOffset: nextOffset,
-            bytes: nextOffset - startOff,
+            detail: `bytes=${nextOffset - startOff}`,
           });
         } else {
           // Wait for partial record at EOF to complete; never advance cursor past an unterminated line.
@@ -481,36 +562,78 @@ export function ingestSessionSourceDelta({
         }
       } else {
         completeChunk = slice.subarray(0, lastNl + 1);
-        nextOffset = startOff + completeChunk.length;
       }
     } finally {
       closeSync(fd);
     }
 
     if (completeChunk) {
-      const lines = completeChunk.toString('utf8').split(/\r?\n/u);
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed) continue;
+      // Iterate line-by-line by byte offsets so `maxBatchBytes` bounds the SERIALIZED sanitized payload
+      // and the cursor advances strictly through the lines included in this batch.
+      let pos = 0;
+      let consumedBytes = 0;
+      while (pos < completeChunk.length) {
+        const nl = completeChunk.indexOf(0x0a, pos);
+        if (nl === -1) break;
+        const lineEnd = nl + 1;
+        const trimmed = completeChunk.subarray(pos, nl).toString('utf8').trim();
+        if (!trimmed) {
+          consumedBytes = lineEnd;
+          pos = lineEnd;
+          continue;
+        }
         let raw;
         try {
           raw = JSON.parse(trimmed);
         } catch {
-          gaps.push({ reason: 'invalid-source-json' });
+          invalidJsonCount++;
+          consumedBytes = lineEnd;
+          pos = lineEnd;
           continue;
         }
         const sanitized = sanitizeSessionEvent(raw, { sourceId, machineId, allowTextExcerpts });
         if (!sanitized.ok) {
           omittedCount++;
+          consumedBytes = lineEnd;
+          pos = lineEnd;
           continue;
         }
+        const jsonLine = `${JSON.stringify(sanitized.event)}\n`;
+        const lineBytes = Buffer.byteLength(jsonLine, 'utf8');
+        if (serializedLines.length > 0 && serializedBytes + lineBytes > maxBatchBytes) {
+          // Stop cleanly before exceeding the serialized batch bound; remaining lines ingest on next call.
+          break;
+        }
         events.push(sanitized.event);
+        serializedLines.push(jsonLine);
+        serializedBytes += lineBytes;
+        consumedBytes = lineEnd;
+        pos = lineEnd;
+      }
+      nextOffset = startOff + consumedBytes;
+      if (invalidJsonCount > 0) {
+        gaps.push({
+          reason: 'invalid-source-json',
+          sourceGeneration: effectiveGen,
+          startOffset: startOff,
+          endOffset: nextOffset,
+          detail: `count=${invalidJsonCount}`,
+        });
+      }
+      if (omittedCount > 0) {
+        gaps.push({
+          reason: 'records-omitted-by-sanitization',
+          sourceGeneration: effectiveGen,
+          startOffset: startOff,
+          endOffset: nextOffset,
+          detail: `count=${omittedCount}`,
+        });
       }
     }
   }
 
-  // Nothing new AND no pending gaps to report.
-  if (!hasNewBytes && gaps.length === 0) {
+  // Nothing new consumed AND no pending gaps to report.
+  if (nextOffset === startOff && gaps.length === 0) {
     return { sealed: false, reason: 'nothing-new', cursor: cur, gaps };
   }
 
@@ -520,26 +643,21 @@ export function ingestSessionSourceDelta({
     sourceIno: nextIdent.ino ?? cur.sourceIno,
     headHash: nextIdent.headHash ?? cur.headHash,
     headBytes: nextIdent.headBytes || cur.headBytes || 0,
+    ...(generationChanged ? { acknowledgedThroughOffset: 0 } : {}),
   };
 
-  // Only skip sealing when there are zero valid events AND zero gaps to communicate to the catalog.
-  if (events.length === 0 && gaps.length === 0) {
-    const updatedCursor = saveSourceCursor(spoolDir, sourceId, {
-      sourceGeneration: effectiveGen,
-      byteOffset: nextOffset,
-      ...cursorIdentPatch,
-    });
-    return { sealed: false, reason: 'all-omitted', omittedCount, gaps, cursor: updatedCursor };
-  }
-
-  const ndjson = events.length > 0
-    ? Buffer.from(`${events.map(e => JSON.stringify(e)).join('\n')}\n`, 'utf8')
-    : Buffer.alloc(0);
+  // Seal coverage for EVERY consumed byte range (including rejected-only, whitespace-only, and gap-only deltas)
+  // so the catalog records omissions and terminal retirement coverage stays continuous.
+  const ndjson = serializedLines.length > 0 ? Buffer.from(serializedLines.join(''), 'utf8') : Buffer.alloc(0);
   const packed = compressPayload(ndjson);
   const batchId = `slb-${randomUUID()}`;
-  const acknowledgedEvictionBatchIds = gaps
-    .filter(g => g.reason === 'spool-batch-evicted-unacknowledged' && typeof g.batchId === 'string')
-    .map(g => g.batchId);
+  const acknowledgedEvictionBatchIds = [
+    ...new Set(
+      gaps
+        .filter(g => g.reason === 'spool-batch-evicted-unacknowledged' && typeof g.batchId === 'string')
+        .map(g => g.batchId),
+    ),
+  ];
 
   const batchEnvelope = {
     schemaVersion: SESSION_LOG_SCHEMA_VERSION,
@@ -575,13 +693,17 @@ export function ingestSessionSourceDelta({
 
   // Reload cursor after pruneProducerSpool so any brand-new eviction gaps created during prune are preserved in pendingGaps!
   const postPruneCur = loadSourceCursor(spoolDir, sourceId);
-  const newEvictionGaps = (postPruneCur.pendingGaps || []).filter(g => !gaps.some(sent => sent.batchId && sent.batchId === g.batchId));
+  const sentKeys = new Set(gaps.map(g => `${g.reason || ''}|${g.batchId || ''}|${g.sourceGeneration ?? ''}|${g.startOffset ?? ''}|${g.endOffset ?? ''}`));
+  const newEvictionGaps = (postPruneCur.pendingGaps || []).filter(g => {
+    const k = `${g.reason || ''}|${g.batchId || ''}|${g.sourceGeneration ?? ''}|${g.startOffset ?? ''}|${g.endOffset ?? ''}`;
+    return !sentKeys.has(k);
+  });
   const updatedCursor = saveSourceCursor(spoolDir, sourceId, {
     sourceGeneration: effectiveGen,
     byteOffset: nextOffset,
     ...cursorIdentPatch,
     pendingGaps: newEvictionGaps,
-    gaps: [...(postPruneCur.gaps || []), ...gaps].slice(-200),
+    gaps: dedupeGaps([...(postPruneCur.gaps || []), ...gaps]).slice(-200),
   });
 
   return {
@@ -602,16 +724,15 @@ export function ingestSessionSourceDelta({
 }
 
 export function acknowledgeBatchReceipt(spoolDir, batchId) {
-  const safeId = assertSafeId(batchId, 'batchId');
+  const safeId = assertSafeBatchId(batchId);
   const p = join(batchesDir(spoolDir), `${safeId}.json`);
   if (!existsSync(p)) return { reclaimed: false, reason: 'already-reclaimed' };
   const batch = readVersionedState(p, { supportedVersion: SESSION_LOG_SCHEMA_VERSION, label: 'session-log batch' });
-  rmSync(p, { force: true });
   const cur = loadSourceCursor(spoolDir, batch.sourceId);
   const gen = batch.sourceGeneration ?? cur.sourceGeneration;
   const patch = {};
 
-  if (batch.endOffset > batch.startOffset) {
+  if (Number.isInteger(batch.startOffset) && Number.isInteger(batch.endOffset) && batch.endOffset > batch.startOffset) {
     const existingRanges = (cur.acknowledgedRanges || []).filter(r => r && r.generation === gen);
     const otherRanges = (cur.acknowledgedRanges || []).filter(r => r && r.generation !== gen);
     const mergedGen = mergeIntervals([
@@ -634,8 +755,10 @@ export function acknowledgeBatchReceipt(spoolDir, batchId) {
     ));
   }
 
+  // Persist acknowledgement coverage BEFORE deleting the spool batch file (crash-safe reclamation).
   if (Object.keys(patch).length > 0) {
     saveSourceCursor(spoolDir, batch.sourceId, patch);
   }
+  rmSync(p, { force: true });
   return { reclaimed: true, batchId: safeId };
 }

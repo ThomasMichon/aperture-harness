@@ -1,13 +1,35 @@
-import { chmodSync, existsSync, mkdirSync, statSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync, statSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { compressPayload, decompressPayload, SESSION_LOG_SCHEMA_VERSION, sha256Hex } from './codec.mjs';
-import { sanitizeSessionEvent } from './ingest.mjs';
+import { assertSafeBatchId, sanitizeSessionEvent } from './ingest.mjs';
 
 export const DEFAULT_CATALOG_RETENTION_DAYS = 90;
 export const DEFAULT_CATALOG_BUDGET_BYTES = 10 * 1024 * 1024 * 1024; // 10 GiB per fleet
 
 const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$/u;
+
+function tightenPrivateFile(filePath) {
+  if (process.platform === 'win32' || !existsSync(filePath)) return;
+  try { chmodSync(filePath, 0o600); } catch { /* Best-effort POSIX tightening. */ }
+}
+
+function precheckExistingSchemaVersion(dbPath) {
+  if (dbPath === ':memory:' || !existsSync(dbPath)) return;
+  const ro = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    const hasMeta = ro.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta'").get();
+    if (!hasMeta) return;
+    const row = ro.prepare('SELECT value FROM meta WHERE key = ?').get('schemaVersion');
+    if (!row) return;
+    const ver = Number(row.value);
+    if (!Number.isInteger(ver) || ver > SESSION_LOG_SCHEMA_VERSION) {
+      throw new Error(`Unsupported session-log catalog schemaVersion ${row.value} (supports <= ${SESSION_LOG_SCHEMA_VERSION})`);
+    }
+  } finally {
+    ro.close();
+  }
+}
 
 function assertSafeId(val, label) {
   if (typeof val !== 'string' || !SAFE_ID_RE.test(val)) {
@@ -48,10 +70,22 @@ export function openSessionLogCatalog(dbPath, {
     if (!existed && process.platform !== 'win32') {
       try { chmodSync(dir, 0o700); } catch { /* Best-effort POSIX tightening. */ }
     }
+    if (existsSync(dbPath)) {
+      // Inspect existing schemaVersion read-only BEFORE running mutating pragmas or DDL.
+      precheckExistingSchemaVersion(dbPath);
+      tightenPrivateFile(dbPath);
+    } else if (process.platform !== 'win32') {
+      // Create new DB file with 0600 permissions before SQLite initializes it.
+      try {
+        const fd = openSync(dbPath, 'wx', 0o600);
+        closeSync(fd);
+      } catch { /* Proceed if created concurrently. */ }
+    }
   }
 
   const db = new DatabaseSync(dbPath);
   db.exec(`
+    PRAGMA auto_vacuum = INCREMENTAL;
     PRAGMA journal_mode = WAL;
     PRAGMA foreign_keys = ON;
     PRAGMA busy_timeout = 5000;
@@ -136,6 +170,10 @@ export function openSessionLogCatalog(dbPath, {
       source_id TEXT NOT NULL,
       batch_id TEXT,
       reason TEXT NOT NULL,
+      source_generation INTEGER,
+      start_offset INTEGER,
+      end_offset INTEGER,
+      detail TEXT,
       recorded_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_gaps_scope_id ON gaps(scope_key, id);
@@ -150,10 +188,17 @@ export function openSessionLogCatalog(dbPath, {
 
     CREATE TABLE IF NOT EXISTS retention_watermarks (
       scope_key TEXT PRIMARY KEY,
-      expired_before_ts TEXT NOT NULL,
+      expired_before_ts TEXT,
+      budget_evicted_through_ts TEXT,
       updated_at TEXT NOT NULL
     );
   `);
+
+  if (dbPath !== ':memory:') {
+    tightenPrivateFile(dbPath);
+    tightenPrivateFile(`${dbPath}-wal`);
+    tightenPrivateFile(`${dbPath}-shm`);
+  }
 
   const existingVer = db.prepare('SELECT value FROM meta WHERE key = ?').get('schemaVersion');
   if (!existingVer) {
@@ -181,15 +226,25 @@ export function openSessionLogCatalog(dbPath, {
     VALUES (?, ?, ?, ?, ?, ?, ?)
   `);
   const stmtIsTombstoned = db.prepare('SELECT 1 FROM tombstones WHERE scope_key = ? AND session_id = ?');
-  const stmtGetWatermark = db.prepare('SELECT expired_before_ts FROM retention_watermarks WHERE scope_key = ?');
-  const stmtUpsertWatermark = prepWrite(`
-    INSERT INTO retention_watermarks (scope_key, expired_before_ts, updated_at) VALUES (?, ?, ?)
+  const stmtGetWatermark = db.prepare('SELECT expired_before_ts, budget_evicted_through_ts FROM retention_watermarks WHERE scope_key = ?');
+  const stmtUpsertAgeWatermark = prepWrite(`
+    INSERT INTO retention_watermarks (scope_key, expired_before_ts, budget_evicted_through_ts, updated_at) VALUES (?, ?, NULL, ?)
     ON CONFLICT(scope_key) DO UPDATE SET
-      expired_before_ts = CASE WHEN excluded.expired_before_ts > retention_watermarks.expired_before_ts
-                               THEN excluded.expired_before_ts ELSE retention_watermarks.expired_before_ts END,
+      expired_before_ts = CASE
+        WHEN retention_watermarks.expired_before_ts IS NULL OR excluded.expired_before_ts > retention_watermarks.expired_before_ts
+        THEN excluded.expired_before_ts ELSE retention_watermarks.expired_before_ts END,
+      updated_at = excluded.updated_at
+  `);
+  const stmtUpsertBudgetWatermark = prepWrite(`
+    INSERT INTO retention_watermarks (scope_key, expired_before_ts, budget_evicted_through_ts, updated_at) VALUES (?, NULL, ?, ?)
+    ON CONFLICT(scope_key) DO UPDATE SET
+      budget_evicted_through_ts = CASE
+        WHEN retention_watermarks.budget_evicted_through_ts IS NULL OR excluded.budget_evicted_through_ts > retention_watermarks.budget_evicted_through_ts
+        THEN excluded.budget_evicted_through_ts ELSE retention_watermarks.budget_evicted_through_ts END,
       updated_at = excluded.updated_at
   `);
   const stmtEventExists = db.prepare('SELECT 1 FROM events WHERE scope_key = ? AND source_id = ? AND event_id = ?');
+  const stmtBlobExists = db.prepare('SELECT 1 FROM blobs WHERE blob_hash = ? AND scope_key = ?');
   const stmtUpsertBlob = prepWrite(`
     INSERT INTO blobs (blob_hash, scope_key, codec, uncompressed_bytes, compressed_bytes, payload, ref_count)
     VALUES (?, ?, ?, ?, ?, ?, 1)
@@ -213,7 +268,10 @@ export function openSessionLogCatalog(dbPath, {
       turn_count = sessions.turn_count + excluded.turn_count,
       request_count = sessions.request_count + excluded.request_count
   `);
-  const stmtInsertGap = prepWrite('INSERT INTO gaps (scope_key, source_id, batch_id, reason, recorded_at) VALUES (?, ?, ?, ?, ?)');
+  const stmtInsertGap = prepWrite(`
+    INSERT INTO gaps (scope_key, source_id, batch_id, reason, source_generation, start_offset, end_offset, detail, recorded_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
   const stmtDecBlob = prepWrite('UPDATE blobs SET ref_count = ref_count - 1 WHERE blob_hash = ? AND scope_key = ?');
   const stmtDelZeroBlob = prepWrite('DELETE FROM blobs WHERE blob_hash = ? AND scope_key = ? AND ref_count <= 0');
   const stmtDelEventById = prepWrite('DELETE FROM events WHERE id = ?');
@@ -263,11 +321,24 @@ export function openSessionLogCatalog(dbPath, {
   }
 
   function measureLogicalScopeBytes(scopeKey) {
-    const b = db.prepare('SELECT COALESCE(SUM(compressed_bytes + 96), 0) AS bytes FROM blobs WHERE scope_key = ?').get(scopeKey)?.bytes || 0;
+    // Full overhead estimate covering blobs, events + B-tree/FTS5 indexes, sessions, tombstones, gaps, and batch receipts.
+    const b = db.prepare('SELECT COALESCE(SUM(compressed_bytes + 128), 0) AS bytes FROM blobs WHERE scope_key = ?').get(scopeKey)?.bytes || 0;
     const e = db.prepare('SELECT COUNT(*) AS cnt FROM events WHERE scope_key = ?').get(scopeKey)?.cnt || 0;
+    const s = db.prepare('SELECT COUNT(*) AS cnt FROM sessions WHERE scope_key = ?').get(scopeKey)?.cnt || 0;
+    const t = db.prepare('SELECT COUNT(*) AS cnt FROM tombstones WHERE scope_key = ?').get(scopeKey)?.cnt || 0;
     const g = db.prepare('SELECT COUNT(*) AS cnt FROM gaps WHERE scope_key = ?').get(scopeKey)?.cnt || 0;
     const ib = db.prepare('SELECT COUNT(*) AS cnt FROM ingest_batches WHERE scope_key = ?').get(scopeKey)?.cnt || 0;
-    return b + e * 384 + g * 192 + ib * 192;
+    return b + e * 512 + s * 256 + t * 160 + g * 256 + ib * 256;
+  }
+
+  function reclaimFreedPages() {
+    try { db.exec('PRAGMA incremental_vacuum(256)'); } catch { /* Best-effort incremental vacuum. */ }
+    if (dbPath !== ':memory:') {
+      try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch { /* Best-effort WAL truncate. */ }
+      tightenPrivateFile(dbPath);
+      tightenPrivateFile(`${dbPath}-wal`);
+      tightenPrivateFile(`${dbPath}-shm`);
+    }
   }
 
   function decrementAndReclaimBlob(blobHash, scopeKey) {
@@ -298,8 +369,9 @@ export function openSessionLogCatalog(dbPath, {
     if (evictedEvents > 0) {
       // Clean orphaned sessions with zero remaining events.
       stmtDelOrphanSessions.run(scopeKey);
-      if (maxEvictedTs) stmtUpsertWatermark.run(scopeKey, maxEvictedTs, nowIso);
-      stmtInsertGap.run(scopeKey, 'catalog', null, `budget-evicted-events:${evictedEvents}`, nowIso);
+      // Record inclusive budget-eviction watermark so evicted events at maxEvictedTs can never resurrect.
+      if (maxEvictedTs) stmtUpsertBudgetWatermark.run(scopeKey, maxEvictedTs, nowIso);
+      stmtInsertGap.run(scopeKey, 'catalog', null, 'budget-evicted-events', null, null, null, `count=${evictedEvents}`, nowIso);
     }
     // Cap historical gap and receipt rows per scope so metadata can never grow unbounded under pressure.
     stmtCapGaps.run(scopeKey, scopeKey);
@@ -315,7 +387,7 @@ export function openSessionLogCatalog(dbPath, {
     if (!Number.isInteger(ver) || ver < 1 || ver > SESSION_LOG_SCHEMA_VERSION) {
       throw new Error(`Unsupported batch schemaVersion: ${String(ver)}`);
     }
-    const batchId = assertSafeId(batchEnvelope.batchId, 'batchId');
+    const batchId = assertSafeBatchId(batchEnvelope.batchId);
     const sourceId = assertSafeId(batchEnvelope.sourceId, 'sourceId');
     const scopeKey = assertSafeId(batchEnvelope.scopeKey || 'default', 'scopeKey');
 
@@ -334,20 +406,7 @@ export function openSessionLogCatalog(dbPath, {
       : Buffer.alloc(0);
 
     const lines = rawBuf.length > 0 ? rawBuf.toString('utf8').split(/\r?\n/u) : [];
-    const estimatedIncomingBytes = compressedBuf.length + lines.length * 384 + 256;
     const nowIso = new Date(nowMs).toISOString();
-
-    // Enforce catalog storage budget before accepting new history (defer acceptance if batch cannot fit).
-    if (estimatedIncomingBytes > safeMaxBudgetBytes) {
-      return {
-        accepted: false,
-        reason: 'catalog-budget-exceeded',
-        batchId,
-        currentBytes: Math.max(measureLogicalScopeBytes(scopeKey), measureCatalogDiskBytes()),
-        estimatedIncomingBytes,
-        maxBudgetBytes: safeMaxBudgetBytes,
-      };
-    }
 
     let insertedCount = 0;
     let skippedDuplicates = 0;
@@ -358,24 +417,15 @@ export function openSessionLogCatalog(dbPath, {
 
     db.exec('BEGIN IMMEDIATE');
     try {
-      const targetBefore = Math.max(0, safeMaxBudgetBytes - estimatedIncomingBytes);
-      if (measureLogicalScopeBytes(scopeKey) > targetBefore) {
-        budgetEvicted = evictOldestForBudget(scopeKey, targetBefore, nowIso);
-      }
-      if (measureLogicalScopeBytes(scopeKey) + estimatedIncomingBytes > safeMaxBudgetBytes) {
-        db.exec('ROLLBACK');
-        return {
-          accepted: false,
-          reason: 'catalog-budget-exceeded',
-          batchId,
-          currentBytes: measureLogicalScopeBytes(scopeKey),
-          estimatedIncomingBytes,
-          maxBudgetBytes: safeMaxBudgetBytes,
-        };
-      }
-
       const watermarkRow = stmtGetWatermark.get(scopeKey);
       const expiredBeforeTs = watermarkRow?.expired_before_ts || null;
+      const budgetEvictedThroughTs = watermarkRow?.budget_evicted_through_ts || null;
+
+      // Stage and deduplicate incoming records BEFORE budget eviction so replayed batches never evict history.
+      const stagedEvents = [];
+      const seenInBatch = new Set();
+      const newBlobs = new Map();
+      let newBlobBytes = 0;
 
       for (const line of lines) {
         const trimmed = line.trim();
@@ -383,7 +433,6 @@ export function openSessionLogCatalog(dbPath, {
         let parsed;
         try { parsed = JSON.parse(trimmed); } catch { skippedInvalid++; continue; }
 
-        // Gateway verifies admitted shape and scrubbing while preserving incoming redaction flags.
         const check = sanitizeSessionEvent(parsed, {
           sourceId,
           machineId: batchEnvelope.machineId || parsed.machineId || 'unknown',
@@ -392,25 +441,73 @@ export function openSessionLogCatalog(dbPath, {
         if (!check.ok) { skippedInvalid++; continue; }
         const ev = check.event;
 
-        // Respect scope-bound operator deletion tombstones.
         if (stmtIsTombstoned.get(scopeKey, ev.sessionId)) {
           skippedTombstoned++;
           continue;
         }
-        // Respect retention expiry watermark so pruned events cannot be resurrected by late replay.
-        if (expiredBeforeTs && ev.ts < expiredBeforeTs) {
+        // Exclusive cutoff for age-based pruning; inclusive cutoff for budget eviction.
+        if ((expiredBeforeTs && ev.ts < expiredBeforeTs) || (budgetEvictedThroughTs && ev.ts <= budgetEvictedThroughTs)) {
           skippedExpired++;
           continue;
         }
-        // Retry is never another event: deduplicate by (scope_key, source_id, event_id).
-        if (stmtEventExists.get(scopeKey, ev.sourceId, ev.eventId)) {
+        const evKey = `${ev.sourceId}\0${ev.eventId}`;
+        if (seenInBatch.has(evKey) || stmtEventExists.get(scopeKey, ev.sourceId, ev.eventId)) {
           skippedDuplicates++;
           continue;
         }
+        seenInBatch.add(evKey);
 
-        let blobHash = null;
+        let packedExcerpt = null;
         if (ev.excerpt) {
-          const packedExcerpt = compressPayload(Buffer.from(ev.excerpt, 'utf8'));
+          packedExcerpt = compressPayload(Buffer.from(ev.excerpt, 'utf8'));
+          if (!newBlobs.has(packedExcerpt.sha256) && !stmtBlobExists.get(packedExcerpt.sha256, scopeKey)) {
+            newBlobs.set(packedExcerpt.sha256, packedExcerpt);
+            newBlobBytes += packedExcerpt.compressedBytes + 128;
+          }
+        }
+        stagedEvents.push({ ev, packedExcerpt });
+      }
+
+      const incomingGaps = Array.isArray(batchEnvelope.gaps)
+        ? batchEnvelope.gaps.filter(g => g && typeof g.reason === 'string')
+        : [];
+      const gapCount = incomingGaps.length + (skippedInvalid > 0 ? 1 : 0);
+      const exactIncomingBytes = stagedEvents.length * 512 + newBlobBytes + gapCount * 256 + 256;
+
+      // Enforce full catalog storage budget (logical per-scope overhead + incoming staged data).
+      if (exactIncomingBytes > safeMaxBudgetBytes) {
+        db.exec('ROLLBACK');
+        return {
+          accepted: false,
+          reason: 'catalog-budget-exceeded',
+          batchId,
+          currentBytes: measureLogicalScopeBytes(scopeKey),
+          estimatedIncomingBytes: exactIncomingBytes,
+          maxBudgetBytes: safeMaxBudgetBytes,
+        };
+      }
+
+      if (stagedEvents.length > 0 || gapCount > 0) {
+        const targetBefore = Math.max(0, safeMaxBudgetBytes - exactIncomingBytes);
+        if (measureLogicalScopeBytes(scopeKey) > targetBefore) {
+          budgetEvicted = evictOldestForBudget(scopeKey, targetBefore, nowIso);
+        }
+        if (measureLogicalScopeBytes(scopeKey) + exactIncomingBytes > safeMaxBudgetBytes) {
+          db.exec('ROLLBACK');
+          return {
+            accepted: false,
+            reason: 'catalog-budget-exceeded',
+            batchId,
+            currentBytes: measureLogicalScopeBytes(scopeKey),
+            estimatedIncomingBytes: exactIncomingBytes,
+            maxBudgetBytes: safeMaxBudgetBytes,
+          };
+        }
+      }
+
+      for (const { ev, packedExcerpt } of stagedEvents) {
+        let blobHash = null;
+        if (packedExcerpt) {
           blobHash = packedExcerpt.sha256;
           stmtUpsertBlob.run(
             blobHash,
@@ -454,15 +551,17 @@ export function openSessionLogCatalog(dbPath, {
         insertedCount++;
       }
 
-      if (Array.isArray(batchEnvelope.gaps)) {
-        for (const g of batchEnvelope.gaps) {
-          if (g && typeof g.reason === 'string') {
-            stmtInsertGap.run(scopeKey, sourceId, batchId, g.reason.slice(0, 128), nowIso);
-          }
-        }
+      for (const g of incomingGaps) {
+        const gen = Number.isInteger(g.sourceGeneration) ? g.sourceGeneration : null;
+        const sOff = Number.isInteger(g.startOffset) ? g.startOffset : null;
+        const eOff = Number.isInteger(g.endOffset) ? g.endOffset : null;
+        const detail = typeof g.detail === 'string'
+          ? g.detail.slice(0, 256)
+          : (typeof g.batchId === 'string' ? `batchId=${g.batchId.slice(0, 128)}` : null);
+        stmtInsertGap.run(scopeKey, sourceId, batchId, g.reason.slice(0, 128), gen, sOff, eOff, detail, nowIso);
       }
       if (skippedInvalid > 0) {
-        stmtInsertGap.run(scopeKey, sourceId, batchId, `skipped-invalid-records:${skippedInvalid}`, nowIso);
+        stmtInsertGap.run(scopeKey, sourceId, batchId, 'skipped-invalid-records', null, null, null, `count=${skippedInvalid}`, nowIso);
       }
 
       stmtInsertBatch.run(
@@ -478,6 +577,10 @@ export function openSessionLogCatalog(dbPath, {
     } catch (err) {
       db.exec('ROLLBACK');
       throw err;
+    }
+
+    if (budgetEvicted > 0) {
+      reclaimFreedPages();
     }
 
     return {
@@ -574,10 +677,13 @@ export function openSessionLogCatalog(dbPath, {
     const range = db.prepare(
       'SELECT MIN(ts) AS minTs, MAX(ts) AS maxTs, COUNT(*) AS totalEvents FROM events WHERE scope_key = ?',
     ).get(safeScope);
-    // Strictly scope-bound gaps query so no cross-scope metadata ever leaks.
-    const gaps = db.prepare(
-      'SELECT source_id AS sourceId, batch_id AS batchId, reason, recorded_at AS recordedAt FROM gaps WHERE scope_key = ? ORDER BY id DESC LIMIT 50',
-    ).all(safeScope);
+    // Strictly scope-bound gaps query preserving structured range/generation metadata.
+    const gaps = db.prepare(`
+      SELECT source_id AS sourceId, batch_id AS batchId, reason,
+             source_generation AS sourceGeneration, start_offset AS startOffset,
+             end_offset AS endOffset, detail, recorded_at AS recordedAt
+      FROM gaps WHERE scope_key = ? ORDER BY id DESC LIMIT 50
+    `).all(safeScope);
 
     return {
       indexedFrom: range?.minTs || null,
@@ -753,34 +859,40 @@ export function openSessionLogCatalog(dbPath, {
           ]),
         ];
 
-      const expired = safeScope
-        ? db.prepare('SELECT id, scope_key, blob_hash FROM events WHERE scope_key = ? AND ts < ?').all(safeScope, cutoffIso)
-        : db.prepare('SELECT id, scope_key, blob_hash FROM events WHERE ts < ?').all(cutoffIso);
-
-      for (const e of expired) {
-        if (e.blob_hash) {
-          stmtDeleteFtsById.run(e.id);
-          decrementAndReclaimBlob(e.blob_hash, e.scope_key);
+      // Prune expired events in bounded 500-row chunks so large catalogs never materialize the full corpus in JS.
+      const selectChunk = safeScope
+        ? db.prepare('SELECT id, scope_key, blob_hash FROM events WHERE scope_key = ? AND ts < ? LIMIT 500')
+        : db.prepare('SELECT id, scope_key, blob_hash FROM events WHERE ts < ? LIMIT 500');
+      let expiredEvents = 0;
+      while (true) {
+        const chunk = safeScope ? selectChunk.all(safeScope, cutoffIso) : selectChunk.all(cutoffIso);
+        if (chunk.length === 0) break;
+        for (const e of chunk) {
+          if (e.blob_hash) {
+            stmtDeleteFtsById.run(e.id);
+            decrementAndReclaimBlob(e.blob_hash, e.scope_key);
+          }
+          stmtDelEventById.run(e.id);
+          expiredEvents++;
         }
       }
       if (safeScope) {
-        stmtPruneEventsScope.run(safeScope, cutoffIso);
         stmtPruneSessionsScope.run(safeScope, cutoffIso);
         stmtPruneBatchesScope.run(safeScope, cutoffIso);
         stmtPruneGapsScope.run(safeScope, cutoffIso);
       } else {
-        stmtPruneEventsAll.run(cutoffIso);
         stmtPruneSessionsAll.run(cutoffIso);
         stmtPruneBatchesAll.run(cutoffIso);
         stmtPruneGapsAll.run(cutoffIso);
       }
 
       for (const s of scopes) {
-        stmtUpsertWatermark.run(s, cutoffIso, nowIso);
+        stmtUpsertAgeWatermark.run(s, cutoffIso, nowIso);
       }
 
       db.exec('COMMIT');
-      return { expiredEvents: expired.length, cutoffIso };
+      if (expiredEvents > 0) reclaimFreedPages();
+      return { expiredEvents, cutoffIso };
     } catch (err) {
       db.exec('ROLLBACK');
       throw err;

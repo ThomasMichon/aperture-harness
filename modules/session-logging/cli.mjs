@@ -156,7 +156,10 @@ export function runSessionLogCli(argv, { stdout = process.stdout, stderr = proce
 
     if (cmd === 'prune') {
       const days = flags['retention-days'] !== undefined ? Number(flags['retention-days']) : 90;
-      const res = catalog.prune({ retentionDays: days });
+      const res = catalog.prune({
+        retentionDays: days,
+        ...(typeof flags.scope === 'string' ? { scopeKey: flags.scope } : {}),
+      });
       emit({ ok: true, ...res });
       return 0;
     }

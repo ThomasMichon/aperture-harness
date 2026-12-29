@@ -379,5 +379,45 @@ describe('Phase 6.3 incremental compressed session logging (Zstd + SQLite/FTS5)'
     } finally {
       tinyCat.close();
     }
+
+    // Additional regressions: api_key/api-key scrubbing, scrub-before-truncate, malformed numbers,
+    // traversal batchId rejection, structured gap metadata, and non-destructive replay.
+    const apiKeyEv = sanitizeSessionEvent({
+      sessionId: 's-api', eventId: 'e-api', ts: '2026-12-28T16:00:00.000Z', eventType: 'model.request',
+      inputTokens: '', outputTokens: ' ', cacheReadTokens: false, providerCostUsd: [],
+      excerpt: `${'x'.repeat(1000)} ${['https://', 'demo:', 'pw_across_boundary', '@example.com/?api_key=k1&api-key=k2'].join('')}`,
+    }, { sourceId: 'h-api', allowTextExcerpts: true });
+    assert.equal(apiKeyEv.event.inputTokens, null);
+    assert.equal(apiKeyEv.event.outputTokens, null);
+    assert.equal(apiKeyEv.event.cacheReadTokens, null);
+    assert.equal(apiKeyEv.event.providerCostUsd, null);
+    assert.ok(!apiKeyEv.event.excerpt.includes('pw_across_boundary'));
+    assert.ok(!apiKeyEv.event.excerpt.includes('k1'));
+    assert.ok(!apiKeyEv.event.excerpt.includes('k2'));
+
+    assert.throws(() => acknowledgeBatchReceipt(spoolDir, 'a/../../victim'), /Invalid batchId/u);
+
+    // Structured gap metadata survives compaction and replay under a new batchId is non-destructive.
+    const gCat = openSessionLogCatalog(':memory:', { maxBudgetBytes: 6144 });
+    try {
+      const gSrc = join(dir, 'gapmeta.jsonl');
+      writeFileSync(gSrc, `${JSON.stringify({ sessionId: 'sg', eventId: 'g1', ts: '2026-12-28T16:00:00.000Z', eventType: 'turn.user' })}\n{bad-json\n`);
+      const gBatch = ingestSessionSourceDelta({ spoolDir, sourceId: 'gap-src', sourcePath: gSrc, scopeKey: 's-meta' });
+      const r1 = gCat.compactBatch(gBatch.batch);
+      assert.equal(r1.accepted, true);
+      const qg = gCat.query({ scopeKey: 's-meta' });
+      assert.equal(qg.gaps[0].sourceGeneration, 1);
+      assert.ok(Number.isInteger(qg.gaps[0].startOffset));
+      assert.ok(Number.isInteger(qg.gaps[0].endOffset));
+
+      // Replay exact same events under a fresh batchId: must NOT evict the existing event!
+      const r2 = gCat.compactBatch({ ...gBatch.batch, batchId: 'slb-replay-nondestructive', gaps: [] });
+      assert.equal(r2.accepted, true);
+      assert.equal(r2.budgetEvicted, 0);
+      assert.equal(r2.skippedDuplicates, 1);
+      assert.equal(gCat.query({ scopeKey: 's-meta' }).events.length, 1);
+    } finally {
+      gCat.close();
+    }
   });
 });
