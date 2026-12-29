@@ -317,7 +317,9 @@ export function openComputePoolStore(dbPath = ':memory:', {
       mode: existing ? existing.mode : (input.mode || 'idle'),
       incarnation: existing ? Number(existing.incarnation) : 1,
       status: input.status || existing?.status || 'running',
-      activeProcesses: Array.isArray(prevDoc.activeProcesses) ? prevDoc.activeProcesses : [],
+      activeProcesses: Array.isArray(input.activeProcesses)
+        ? [...new Set(input.activeProcesses.filter(p => Number.isInteger(p) && p > 0))]
+        : (Array.isArray(prevDoc.activeProcesses) ? prevDoc.activeProcesses : []),
       updatedAt: nowIso,
     });
     db.prepare(`
@@ -533,82 +535,94 @@ export function openComputePoolStore(dbPath = ':memory:', {
     const effCred = String(credentialScope || profile.credentialScope || 'default').trim().toLowerCase();
     const driverMachineId = driver?.providerMachineId || null;
 
-    // Support interactive continuation by resumeToken even when initial Tier C request omitted idempotencyKey,
-    // including repeat-safe replay after completion!
-    if (resumeToken && !scopedIdemKey) {
+    // Resolve interactive continuation by resumeToken independently of whether an idempotencyKey was
+    // supplied (rejecting conflicting token/key pairs so a continuation can never create a duplicate VM!).
+    if (resumeToken) {
       const tokStr = String(resumeToken).trim();
       const matchingByToken = listIntents({ profileId: profile.profileId })
         .find(i => i.resumeToken === tokStr);
-      if (!matchingByToken) {
+      if (!matchingByToken && !scopedIdemKey) {
         throw makeError('not-found', `Unknown compute resumeToken for profile "${profile.profileId}"`);
       }
-      if (matchingByToken.actor && matchingByToken.actor !== safeActor) {
-        throw makeError('forbidden', 'resumeToken belongs to another principal');
-      }
-      if (
-        (matchingByToken.trustScope && matchingByToken.trustScope !== effTrust)
-        || (matchingByToken.dataScope && matchingByToken.dataScope !== effData)
-        || (matchingByToken.credentialScope && matchingByToken.credentialScope !== effCred)
-      ) {
-        throw makeError('conflict', 'resumeToken scope does not match requested trust/data/credential scopes');
-      }
-      if (matchingByToken.status === 'ready') {
-        return {
-          status: 'ready',
-          deduplicated: true,
-          tier,
-          intent: matchingByToken,
-          instance: matchingByToken.instanceId ? getInstance(matchingByToken.instanceId) : null,
-        };
-      }
-      if (matchingByToken.status !== 'awaiting-interactive') {
-        throw makeError('conflict', `Compute intent "${matchingByToken.intentId}" is "${matchingByToken.status}" and can no longer be resumed`);
-      }
-      if (driver && typeof driver.resumeInteractive === 'function') {
-        const resumeKey = `${safeActor}\0${matchingByToken.intentId}`;
-        if (inFlightResumes.has(resumeKey)) {
-          const shared = await inFlightResumes.get(resumeKey);
-          return { ...shared, deduplicated: true };
+      if (matchingByToken) {
+        if (scopedIdemKey && matchingByToken.idempotencyKey && matchingByToken.idempotencyKey !== scopedIdemKey && matchingByToken.idempotencyKey !== rawIdemKey) {
+          throw makeError('conflict', 'resumeToken conflicts with supplied idempotencyKey');
         }
-        const resumePromise = (async () => {
-          acquireLiveIntentGuard(matchingByToken.intentId);
-          let resRes;
-          try {
-            resRes = await driver.resumeInteractive({ intent: matchingByToken, resumeToken: tokStr, profile });
-          } finally {
-            releaseLiveIntentGuard(matchingByToken.intentId);
+        if (scopedIdemKey) {
+          const otherByKey = db.prepare('SELECT doc_json FROM compute_intents WHERE idempotency_key = ?').get(scopedIdemKey)
+            || db.prepare('SELECT doc_json FROM compute_intents WHERE idempotency_key = ?').get(rawIdemKey);
+          if (otherByKey && JSON.parse(String(otherByKey.doc_json)).intentId !== matchingByToken.intentId) {
+            throw makeError('conflict', 'idempotencyKey belongs to a different compute intent than resumeToken');
           }
-          const handled = applyInteractiveResumeResult({
-            intent: matchingByToken,
-            resRes,
-            profile,
-            tier,
-            effTrust,
-            effData,
-            effCred,
-            providerMachineId: driverMachineId,
-          });
-          if (handled) return handled;
+        }
+        if (matchingByToken.actor && matchingByToken.actor !== safeActor) {
+          throw makeError('forbidden', 'resumeToken belongs to another principal');
+        }
+        if (
+          (matchingByToken.trustScope && matchingByToken.trustScope !== effTrust)
+          || (matchingByToken.dataScope && matchingByToken.dataScope !== effData)
+          || (matchingByToken.credentialScope && matchingByToken.credentialScope !== effCred)
+        ) {
+          throw makeError('conflict', 'resumeToken scope does not match requested trust/data/credential scopes');
+        }
+        if (matchingByToken.status === 'ready') {
           return {
-            status: 'awaiting-interactive',
+            status: 'ready',
             deduplicated: true,
             tier,
             intent: matchingByToken,
-            interactivePrompt: matchingByToken.interactivePrompt,
-            resumeToken: matchingByToken.resumeToken,
+            instance: matchingByToken.instanceId ? getInstance(matchingByToken.instanceId) : null,
           };
-        })().finally(() => { inFlightResumes.delete(resumeKey); });
-        inFlightResumes.set(resumeKey, resumePromise);
-        return await resumePromise;
+        }
+        if (matchingByToken.status !== 'awaiting-interactive') {
+          throw makeError('conflict', `Compute intent "${matchingByToken.intentId}" is "${matchingByToken.status}" and can no longer be resumed`);
+        }
+        if (driver && typeof driver.resumeInteractive === 'function') {
+          const resumeKey = `${safeActor}\0${matchingByToken.intentId}`;
+          if (inFlightResumes.has(resumeKey)) {
+            const shared = await inFlightResumes.get(resumeKey);
+            return { ...shared, deduplicated: true };
+          }
+          const resumePromise = (async () => {
+            acquireLiveIntentGuard(matchingByToken.intentId);
+            let resRes;
+            try {
+              resRes = await driver.resumeInteractive({ intent: matchingByToken, resumeToken: tokStr, profile });
+            } finally {
+              releaseLiveIntentGuard(matchingByToken.intentId);
+            }
+            const handled = applyInteractiveResumeResult({
+              intent: matchingByToken,
+              resRes,
+              profile,
+              tier,
+              effTrust,
+              effData,
+              effCred,
+              providerMachineId: driverMachineId || matchingByToken.providerMachineId || null,
+            });
+            if (handled) return handled;
+            return {
+              status: 'awaiting-interactive',
+              deduplicated: true,
+              tier,
+              intent: matchingByToken,
+              interactivePrompt: matchingByToken.interactivePrompt,
+              resumeToken: matchingByToken.resumeToken,
+            };
+          })().finally(() => { inFlightResumes.delete(resumeKey); });
+          inFlightResumes.set(resumeKey, resumePromise);
+          return await resumePromise;
+        }
+        return {
+          status: 'awaiting-interactive',
+          deduplicated: true,
+          tier,
+          intent: matchingByToken,
+          interactivePrompt: matchingByToken.interactivePrompt,
+          resumeToken: matchingByToken.resumeToken,
+        };
       }
-      return {
-        status: 'awaiting-interactive',
-        deduplicated: true,
-        tier,
-        intent: matchingByToken,
-        interactivePrompt: matchingByToken.interactivePrompt,
-        resumeToken: matchingByToken.resumeToken,
-      };
     }
 
     // Principal-scoped, scope-validated idempotency lookup BEFORE checking quota or spending!
@@ -678,28 +692,47 @@ export function openComputePoolStore(dbPath = ':memory:', {
           && driver
           && typeof driver.lookupByCorrelation === 'function'
         ) {
-          const found = await driver.lookupByCorrelation({ correlationId: existingIntent.correlationId, intent: existingIntent });
+          acquireLiveIntentGuard(existingIntent.intentId);
+          let found;
+          try {
+            found = await driver.lookupByCorrelation({ correlationId: existingIntent.correlationId, intent: existingIntent });
+          } finally {
+            releaseLiveIntentGuard(existingIntent.intentId);
+          }
           if (found && found.exists !== false && found.state === 'running' && found.unused !== true) {
-            const inst = registerInstance({
-              instanceId: found.instanceId || `comp-${existingIntent.correlationId}`,
-              profileId: profile.profileId,
-              engine: profile.engine,
-              imageDigest: found.imageDigest || profile.imageDigest || null,
-              trustScope: effTrust,
-              dataScope: effData,
-              credentialScope: effCred,
-              status: 'running',
-              providerHandle: found.providerHandle || found.instanceId,
-              correlationId: existingIntent.correlationId,
-            });
-            const done = saveIntent({
+            const candidateInstanceId = found.instanceId || `comp-${existingIntent.correlationId}`;
+            const adoptedProviderMachineId = existingIntent.providerMachineId || driverMachineId || null;
+            // Atomically claim the still-provisional intent BEFORE registering the instance so retry adoption
+            // can NEVER overwrite an in-flight or committed cleanup claim!
+            const done = saveIntentIfStatusIn({
               ...existingIntent,
               status: 'ready',
-              providerHandle: found.providerHandle || inst.instanceId,
-              instanceId: inst.instanceId,
+              providerHandle: found.providerHandle || candidateInstanceId,
+              ...(adoptedProviderMachineId ? { providerMachineId: adoptedProviderMachineId } : {}),
+              instanceId: candidateInstanceId,
               reconciledAt: currentIso(),
-            });
-            return { status: 'ready', deduplicated: true, tier, intent: done, instance: inst };
+            }, ['pending-create', 'awaiting-interactive']);
+            if (done) {
+              const inst = registerInstance({
+                instanceId: candidateInstanceId,
+                profileId: profile.profileId,
+                engine: profile.engine,
+                imageDigest: found.imageDigest || profile.imageDigest || null,
+                trustScope: effTrust,
+                dataScope: effData,
+                credentialScope: effCred,
+                status: 'running',
+                providerHandle: found.providerHandle || found.instanceId,
+                correlationId: existingIntent.correlationId,
+                metadata: {
+                  ...(found.metadata || {}),
+                  ...(adoptedProviderMachineId ? { providerMachineId: adoptedProviderMachineId } : {}),
+                },
+              });
+              return { status: 'ready', deduplicated: true, tier, intent: done, instance: inst };
+            }
+            const refreshedRow = db.prepare('SELECT doc_json FROM compute_intents WHERE intent_id = ?').get(existingIntent.intentId);
+            if (refreshedRow) Object.assign(existingIntent, JSON.parse(String(refreshedRow.doc_json)));
           }
           if (!found || found.exists === false) {
             const isExpiredInteractive = existingIntent.status === 'awaiting-interactive' && Date.parse(existingIntent.expiresAt) <= nowMs();
@@ -828,14 +861,14 @@ export function openComputePoolStore(dbPath = ':memory:', {
       const registeredActive = db.prepare(
         "SELECT COUNT(*) AS cnt FROM compute_instances WHERE profile_id = ? AND status IN ('running', 'starting', 'stopped')",
       ).get(profile.profileId)?.cnt || 0;
-      // Count unresolved intents without a registered instance as active reservations (without double-counting)!
+      // Count unresolved intents (including interrupted cleaning-up) without a registered instance as active reservations!
       const pendingReserved = db.prepare(
-        "SELECT COUNT(*) AS cnt FROM compute_intents WHERE profile_id = ? AND status IN ('pending-create', 'awaiting-interactive', 'billing-exception') AND (json_extract(doc_json, '$.instanceId') IS NULL)",
+        "SELECT COUNT(*) AS cnt FROM compute_intents WHERE profile_id = ? AND status IN ('pending-create', 'awaiting-interactive', 'billing-exception', 'cleaning-up') AND (json_extract(doc_json, '$.instanceId') IS NULL)",
       ).get(profile.profileId)?.cnt || 0;
       const activeForProfile = registeredActive + pendingReserved;
-      // Keep unresolved billing-exception VMs counted against budget until explicitly deleted/settled!
+      // Keep unresolved billing-exception and cleaning-up VMs counted against budget until confirmed deleted/absent!
       const spentUsd = db.prepare(
-        "SELECT COALESCE(SUM(budget_usd), 0) AS total FROM compute_intents WHERE profile_id = ? AND status IN ('pending-create', 'awaiting-interactive', 'ready', 'billing-exception')",
+        "SELECT COALESCE(SUM(budget_usd), 0) AS total FROM compute_intents WHERE profile_id = ? AND status IN ('pending-create', 'awaiting-interactive', 'ready', 'billing-exception', 'cleaning-up')",
       ).get(profile.profileId)?.total || 0;
 
       if (activeForProfile >= maxActive || (spentUsd + cost) > budgetLimitUsd) {
@@ -923,6 +956,21 @@ export function openComputePoolStore(dbPath = ':memory:', {
       };
     }
 
+    const explicitCreateStatus = typeof createRes.status === 'string' ? createRes.status.trim().toLowerCase() : null;
+    if (explicitCreateStatus === 'failed' || explicitCreateStatus === 'error') {
+      throw makeError('driver-failed', createRes.message || `Compute driver reported "${explicitCreateStatus}" for "${profile.profileId}"; provisional intent "${intentId}" remains reconcilable`);
+    }
+    if (explicitCreateStatus === 'starting' || explicitCreateStatus === 'pending' || explicitCreateStatus === 'provisioning' || explicitCreateStatus === 'pending-create') {
+      const pending = saveIntent({
+        ...preIntent,
+        status: 'pending-create',
+        providerHandle: createRes.providerHandle || createRes.instanceId || null,
+      });
+      return { status: 'pending-create', tier, intent: pending };
+    }
+    if (explicitCreateStatus !== null && explicitCreateStatus !== 'ready' && explicitCreateStatus !== 'running') {
+      throw makeError('driver-failed', `Compute driver returned unrecognized creation status "${createRes.status}" for "${profile.profileId}"`);
+    }
     if (!createRes.instanceId && !createRes.providerHandle) {
       throw makeError('driver-failed', `Compute driver for "${profile.profileId}" returned neither instanceId nor providerHandle; provisional intent "${intentId}" remains reconcilable`);
     }
@@ -970,7 +1018,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
       throw makeError('invalid-input', 'reconcileProvisionalIntents requires lookupByCorrelation({ correlationId, intent })');
     }
     const pending = listIntents({ profileId }).filter(i =>
-      (i.status === 'pending-create' || i.status === 'awaiting-interactive' || i.status === 'billing-exception')
+      (i.status === 'pending-create' || i.status === 'awaiting-interactive' || i.status === 'billing-exception' || i.status === 'cleaning-up')
       && !isLiveIntentGuarded(i.intentId),
     );
     const resumed = [];
@@ -983,7 +1031,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
       const profile = getProfile(intent.profileId);
       const found = await lookupByCorrelation({ correlationId: intent.correlationId, intent });
       if (isLiveIntentGuarded(intent.intentId)) continue;
-      const reconcilableStatuses = ['pending-create', 'awaiting-interactive', 'billing-exception'];
+      const reconcilableStatuses = ['pending-create', 'awaiting-interactive', 'billing-exception', 'cleaning-up'];
       const expired = Date.parse(intent.expiresAt) <= nowMs();
       if (!found || found.exists === false) {
         // Preserve unexpired awaiting-interactive intents while browser login/MFA is pending before VM creation!
@@ -995,7 +1043,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
         continue;
       }
 
-      const healthyAndUsable = intent.status !== 'billing-exception' && found.state === 'running' && !expired && found.unused !== true;
+      const healthyAndUsable = intent.status !== 'billing-exception' && intent.status !== 'cleaning-up' && found.state === 'running' && !expired && found.unused !== true;
       if (healthyAndUsable) {
         const inst = registerInstance({
           instanceId: found.instanceId || `comp-${intent.correlationId}`,

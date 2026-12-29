@@ -3302,9 +3302,15 @@ export function createControlPlane({
             );
             if (matched?.providerMachineId) existingProviderMachineId = matched.providerMachineId;
           }
+          if (existingProviderMachineId) {
+            assertMachineAuthorized(existingProviderMachineId, actor, admin);
+          }
           const driver = typeof getComputeDriver === 'function'
             ? getComputeDriver(params.profileId, { actor, providerMachineId: existingProviderMachineId })
             : null;
+          if (driver?.providerMachineId) {
+            assertMachineAuthorized(driver.providerMachineId, actor, admin);
+          }
           result = await pools.provisionCompute({
             ...params,
             actor: actor.principal,
@@ -3764,7 +3770,7 @@ export function createGatewayControlClient({
   async function call(op, params = {}, callOpts = {}) {
     const t = await ensureTransport();
     const id = randomUUID();
-    const defaultOpTimeout = op === 'venues.provision' || op === 'venue.commission' || op === 'rollout.pause' || op === 'rollout.resume'
+    const defaultOpTimeout = op === 'venues.provision' || op === 'venue.commission' || op === 'compute.provision' || op === 'rollout.pause' || op === 'rollout.resume'
       ? Math.max(timeoutMs, 65_000)
       : (op === 'sessions.send' && params.wait === true)
         ? Math.max(timeoutMs, (Number.isInteger(params.timeoutMs) ? params.timeoutMs : 60_000) + 10_000)

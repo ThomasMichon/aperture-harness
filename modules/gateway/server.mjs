@@ -405,7 +405,7 @@ export function createGatewayHub({
     if (computeReconcileInFlight || !activeComputePoolStore) return;
     if (activeStateStore && (activeStateStore.closed || activeStateStore.standby || activeStateStore.readOnly)) return;
     const pending = activeComputePoolStore.listIntents({})
-      .filter(i => i.status === 'pending-create' || i.status === 'awaiting-interactive' || i.status === 'billing-exception');
+      .filter(i => i.status === 'pending-create' || i.status === 'awaiting-interactive' || i.status === 'billing-exception' || i.status === 'cleaning-up');
     if (pending.length === 0) return;
     computeReconcileInFlight = true;
     const profileIds = [...new Set(pending.map(i => i.profileId))];
