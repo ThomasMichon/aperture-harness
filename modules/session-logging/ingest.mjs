@@ -32,6 +32,7 @@ const QUOTED_KV_SECRET_RE = /(^|[\s,;{(\[])(["']?)(?:\$[A-Za-z0-9_]+:)?([A-Za-z0
 const UNTERMINATED_QUOTED_KV_SECRET_RE = /(^|[\s,;{(\[])(["']?)(?:\$[A-Za-z0-9_]+:)?([A-Za-z0-9._%-]+)\2(\s*(?:=(?!=)|:(?!\/\/))\s*)(["'])(?:\\.|(?:\5\5)|(?!\5)[^\\])*\\?$/gu;
 const ESCAPED_QUOTE_CODEPOINT_RE = /\\(?:u002[27]|u\{0*2[27]\}|x2[27])|\\["']/iu;
 const BACKSLASH_CONTINUATION_SECRET_RE = /(?:password|passwd|pwd|secret|secretkey|token|apikey|api_key|api-key|auth|authorization|credential|privatekey|accesskey|sessionkey|cookie)\s*[:=]\s*[^\r\n]*\\[\s\r\n]/iu;
+const PREFIXED_QUOTED_SECRET_RE = /(?:password|passwd|pwd|secret|secretkey|token|apikey|api_key|api-key|auth|authorization|credential|privatekey|accesskey|sessionkey|cookie)\s*(?:=|:(?!\/\/))\s*[A-Za-z]{1,4}["']/iu;
 const STRUCTURED_KV_CANDIDATE_RE = /(["']?)(?:\$[A-Za-z0-9_]+:)?([A-Za-z0-9._%-]+)\1\s*(?:=|:(?!\/\/))\s*(?:[\[{]|[|>](?:[+-]?\d*|\d+[+-]?)(?:\s*(?:#[^\r\n]*)?(?:\r?\n|$)))/gu;
 const KV_SECRET_ASSIGN_RE = /(^|[\s,;{(\["'])((?:\$[A-Za-z0-9_]+:)?([A-Za-z0-9._%-]+))(\s*(?:=(?!=)|:(?!\/\/))\s*)(["']?)([^,\s;}"'\)\]]+)(["']?)/gu;
 const SECRET_PARAM_KEY_RE = /(?:token|secret|secretkey|password|passwd|pwd|apikey|auth|authorization|credential|sig|signature|privatekey|accesskey|sessionkey|cookie)$/u;
@@ -127,7 +128,12 @@ export function scrubSessionExcerpt(rawText) {
   }
   // Fail closed on escaped quote delimiters (`\"`, `\'`, `\u0022`, `\x22`, etc.) or structured
   // container credential values (`{"password":[...]}`, `{"%70assword":[...]}`) whose boundaries cannot be safely scrubbed token-by-token.
-  if (ESCAPED_QUOTE_CODEPOINT_RE.test(rawText) || BACKSLASH_CONTINUATION_SECRET_RE.test(rawText) || hasStructuredCredentialValue(rawText)) {
+  if (
+    ESCAPED_QUOTE_CODEPOINT_RE.test(rawText)
+    || BACKSLASH_CONTINUATION_SECRET_RE.test(rawText)
+    || PREFIXED_QUOTED_SECRET_RE.test(rawText)
+    || hasStructuredCredentialValue(rawText)
+  ) {
     return { text: '[OMITTED:AMBIGUOUS_CREDENTIAL_STRUCTURE]', redacted: true };
   }
   let out = decodeSupportedEscapes(rawText);
@@ -863,26 +869,33 @@ function withSpoolLock(spoolDir, fn, { timeoutMs = 10_000 } = {}) {
     try { process.kill(pid, 0); return true; } catch (e) { return e?.code === 'EPERM'; }
   };
   while (!acquired) {
+    // Serialize BOTH lock creation AND dead-PID stale-lock recovery under the same exclusive `.spool.lock.reclaim`
+    // gate so a contender can NEVER read an old dead PID and unlink a replacement live owner's lockfile!
+    let gateFd = null;
     try {
-      const fd = openSync(lockPath, 'wx', 0o600);
+      gateFd = openSync(reclaimPath, 'wx', 0o600);
       try {
-        writeFileSync(fd, JSON.stringify({ pid: process.pid, token: lockToken, acquiredAt: new Date().toISOString() }), 'utf8');
-      } finally {
-        closeSync(fd);
-      }
-      acquired = true;
-    } catch (err) {
-      if (err?.code !== 'EEXIST') throw err;
-      // Atomic stale-lock recovery guarded by a dedicated `.spool.lock.reclaim` exclusive lock so two
-      // contenders can never race and unlink a newly acquired live owner's lockfile!
-      let reclaimFd = null;
-      try {
-        reclaimFd = openSync(reclaimPath, 'wx', 0o600);
+        const fd = openSync(lockPath, 'wx', 0o600);
+        try {
+          writeFileSync(fd, JSON.stringify({ pid: process.pid, token: lockToken, acquiredAt: new Date().toISOString() }), 'utf8');
+        } finally {
+          closeSync(fd);
+        }
+        acquired = true;
+      } catch (err) {
+        if (err?.code !== 'EEXIST') throw err;
         try {
           const raw = readFileSync(lockPath, 'utf8');
           const info = JSON.parse(raw);
           if (!isPidAlive(info?.pid)) {
             rmSync(lockPath, { force: true });
+            const fd = openSync(lockPath, 'wx', 0o600);
+            try {
+              writeFileSync(fd, JSON.stringify({ pid: process.pid, token: lockToken, acquiredAt: new Date().toISOString() }), 'utf8');
+            } finally {
+              closeSync(fd);
+            }
+            acquired = true;
           }
         } catch {
           try {
@@ -890,19 +903,20 @@ function withSpoolLock(spoolDir, fn, { timeoutMs = 10_000 } = {}) {
             if (Date.now() - st.mtimeMs > 5000) rmSync(lockPath, { force: true });
           } catch { /* Vanished. */ }
         }
-      } catch (recErr) {
-        if (recErr?.code === 'EEXIST') {
-          try {
-            const rst = statSync(reclaimPath);
-            if (Date.now() - rst.mtimeMs > 5000) rmSync(reclaimPath, { force: true });
-          } catch {}
-        }
-      } finally {
-        if (reclaimFd !== null) {
-          try { closeSync(reclaimFd); } catch {}
-          try { rmSync(reclaimPath, { force: true }); } catch {}
-        }
       }
+    } catch (recErr) {
+      if (recErr?.code !== 'EEXIST') throw recErr;
+      try {
+        const rst = statSync(reclaimPath);
+        if (Date.now() - rst.mtimeMs > 5000) rmSync(reclaimPath, { force: true });
+      } catch {}
+    } finally {
+      if (gateFd !== null) {
+        try { closeSync(gateFd); } catch {}
+        try { rmSync(reclaimPath, { force: true }); } catch {}
+      }
+    }
+    if (!acquired) {
       if (Date.now() >= deadline) {
         throw new Error(`Timed out acquiring session-log spool lock "${lockPath}"`);
       }

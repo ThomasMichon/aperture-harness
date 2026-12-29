@@ -450,7 +450,7 @@ describe('Phase 6.3 incremental compressed session logging (Zstd + SQLite/FTS5)'
     assert.ok(!authKvEv.event.excerpt.includes('opaque-bearer-val'));
     assert.ok(!authKvEv.event.excerpt.includes('opaque-basic-val'));
 
-    // YAML doubled single quotes inside single-quoted credential values must never leak tail bytes!
+    // YAML doubled single quotes and Python raw-string credential assignments must never leak!
     const yamlDoubledEv = sanitizeSessionEvent({
       sessionId: 's-yamlq', eventId: 'e-yamlq', ts: '2026-12-28T17:00:00.000Z', eventType: 'turn.user',
       excerpt: "password: 'prefix''credential-tail'",
@@ -459,6 +459,14 @@ describe('Phase 6.3 incremental compressed session logging (Zstd + SQLite/FTS5)'
     assert.equal(yamlDoubledEv.event.redacted, true);
     assert.ok(!yamlDoubledEv.event.excerpt.includes('prefix'));
     assert.ok(!yamlDoubledEv.event.excerpt.includes('credential-tail'));
+
+    const pyRawEv = sanitizeSessionEvent({
+      sessionId: 's-pyraw', eventId: 'e-pyraw', ts: '2026-12-28T17:00:00.000Z', eventType: 'turn.user',
+      excerpt: 'password = r"RAW_PREFIX_CREDENTIAL"',
+    }, { sourceId: 'h-pyraw', allowTextExcerpts: true });
+    assert.equal(pyRawEv.ok, true);
+    assert.equal(pyRawEv.event.redacted, true);
+    assert.ok(!pyRawEv.event.excerpt.includes('RAW_PREFIX_CREDENTIAL'));
 
     const credMeta = sanitizeSessionEvent({
       sessionId: 's-cred', eventId: 'e-cred', ts: '2026-12-28T17:00:00.000Z', eventType: 'model.request',
