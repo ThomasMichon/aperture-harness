@@ -1895,6 +1895,28 @@ test('AHP chat send collects the turn reply and tool calls; transcript projectio
   assert.equal(projectAhpTurns(rawTurns, 1000).turns.length, 5);
 });
 
+test('an acknowledged AHP assignment can be replayed from the session snapshot without starting another turn', async () => {
+  const turns = [];
+  let dispatched = 0;
+  const AhpClient = makeFakeChatAhp({
+    turns,
+    onDispatch({ turnId }, client) {
+      dispatched++;
+      turns.push({ turnId });
+      client.emit({ type: 'chat/turnStarted', turnId });
+    },
+  });
+  const request = {
+    hostUrl: 'ws://127.0.0.1:9999', sessionId: 'sess-chat-1', text: 'Verify required checks',
+    idempotencyKey: 'same-assignment', AhpClient, WebSocketTransport: FakeLoopbackTransport,
+  };
+  const initial = await sendAhpChatTurn(request);
+  const replay = await sendAhpChatTurn(request);
+  assert.equal(initial.status, 'started');
+  assert.equal(replay.turnId, initial.turnId);
+  assert.equal(dispatched, 1);
+});
+
 test('sessions.send/transcript gateway guards: ownership, session state, read-only principals, and Host routing', async () => {
   const hostCalls = [];
   const hostOpenCalls = [];
