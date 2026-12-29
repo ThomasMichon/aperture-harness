@@ -739,8 +739,24 @@ export const CONTROL_OPERATIONS = Object.freeze([
   {
     op: 'prs.wait',
     mcpName: 'aperture_prs_wait',
+    mutating: false,
+    description: 'Wait for recorded pull request events without contacting the forge or modifying Gateway state.',
+    inputSchema: {
+      type: 'object',
+      required: ['prId'],
+      properties: {
+        prId: { type: 'string' },
+        sinceCursor: { type: 'integer' },
+        until: { type: 'string' },
+        timeoutMs: { type: 'integer' },
+      },
+    },
+  },
+  {
+    op: 'prs.waitReconcile',
+    mcpName: 'aperture_prs_wait_reconcile',
     mutating: true,
-    description: 'Wait for pull request events and refresh the snapshot. Requires Gateway write access because refresh can settle claims.',
+    description: 'Wait for pull request events and allow the forge poller to refresh snapshots and reconcile claims. Requires Gateway write access.',
     inputSchema: {
       type: 'object',
       required: ['prId'],
@@ -3583,8 +3599,10 @@ export function createControlPlane({
           emitChange('pr.reviewed', { prId: result.pr.prId, verdict: result.review.verdict });
           break;
         }
-        case 'prs.wait': {
-          if (store.readOnly || store.standby) {
+        case 'prs.wait':
+        case 'prs.waitReconcile': {
+          const reconcile = op === 'prs.waitReconcile';
+          if (reconcile && (store.readOnly || store.standby)) {
             throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing forge background polling');
           }
           const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
@@ -3595,7 +3613,8 @@ export function createControlPlane({
             until: params.until || 'any',
             timeoutMs: Math.min(60_000, Math.max(50, Number(params.timeoutMs || 5000))),
             signal,
-            authorizeClaim: authorizePrClaim,
+            reconcile,
+            ...(reconcile ? { authorizeClaim: authorizePrClaim } : {}),
           });
           break;
         }
@@ -4004,7 +4023,7 @@ export function createGatewayControlClient({
     const id = randomUUID();
     const defaultOpTimeout = op === 'venues.provision' || op === 'venue.commission' || op === 'rollout.pause' || op === 'rollout.resume'
       ? Math.max(timeoutMs, 65_000)
-      : op === 'prs.wait'
+      : (op === 'prs.wait' || op === 'prs.waitReconcile')
         ? Math.max(timeoutMs, Math.min(60_000, Math.max(50, Number(params.timeoutMs || 5000))) + 10_000)
         : (op === 'sessions.send' && params.wait === true)
           ? Math.max(timeoutMs, (Number.isInteger(params.timeoutMs) ? params.timeoutMs : 60_000) + 10_000)

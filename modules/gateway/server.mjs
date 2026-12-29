@@ -28,6 +28,7 @@ import { createWs101SubprotocolInjector, renderObservatoryHtml } from './web-ui.
 // immediately while active streams on older generations drain cleanly.
 
 const VALID_HEALTHZ_MODES = new Set(['full', 'minimal']);
+const MAX_VAULT_RESPONSE_BYTES = 128 * 1024;
 
 export function createGatewayHub({
   verifyAuth,
@@ -99,6 +100,7 @@ export function createGatewayHub({
       actor,
       signal,
       timeoutMs: 5000,
+      maxBufferedBytes: MAX_VAULT_RESPONSE_BYTES,
     });
     if (!opened?.ok || !opened.stream) {
       const err = new Error(opened?.message || `Vault provider "${target.machineId}" rejected stream open for "${bindingId}"`);
@@ -109,6 +111,7 @@ export function createGatewayHub({
     return await new Promise((resolveCred, rejectCred) => {
       const decoder = new StringDecoder('utf8');
       let buf = '';
+      let replyBytes = 0;
       let settled = false;
       const done = (fn, val) => {
         if (settled) return;
@@ -129,6 +132,11 @@ export function createGatewayHub({
       signal?.addEventListener('abort', abort, { once: true });
       stream.onData((chunk) => {
         if (settled) return;
+        replyBytes += chunk.byteLength;
+        if (replyBytes > MAX_VAULT_RESPONSE_BYTES) {
+          done(rejectCred, Object.assign(new Error('Vault credential response exceeds 128 KiB'), { code: 'vault-response-too-large' }));
+          return;
+        }
         buf += decoder.write(Buffer.from(chunk));
         const nl = buf.indexOf('\n');
         if (nl === -1) return;
@@ -153,7 +161,11 @@ export function createGatewayHub({
           done(rejectCred, parseErr);
         }
       });
-      stream.onClose(() => {
+      stream.onClose(info => {
+        if (info?.reason === 'vault-response-too-large') {
+          done(rejectCred, Object.assign(new Error('Vault credential response exceeds 128 KiB'), { code: 'vault-response-too-large' }));
+          return;
+        }
         const err = new Error(`Vault provider stream closed before returning credential for "${bindingId}"`);
         err.code = 'vault-credential-unavailable';
         done(rejectCred, err);
@@ -301,7 +313,7 @@ export function createGatewayHub({
 
   // Opens a Hub-initiated multiplexed stream to a live registered provider (used for
   // active connection probing, Host acknowledgement, and direct Hub AHP WebSocket proxying).
-  function openHubStream({ service, role = null, machineId = null, actor = null, timeoutMs = 5000, signal = null }) {
+  function openHubStream({ service, role = null, machineId = null, actor = null, timeoutMs = 5000, signal = null, maxBufferedBytes = Infinity }) {
     const providerReg = findProvider({ service, role, machineId });
     if (!providerReg || providerReg.builtin) {
       return Promise.resolve({
@@ -327,12 +339,16 @@ export function createGatewayHub({
     return new Promise(resolveOpen => {
       let settled = false;
       let streamClosed = false;
+      let bufferedBytes = 0;
+      let closeInfo = null;
       const dataListeners = [];
       const closeListeners = [];
       const buffered = [];
       const stopOpen = (code, message) => {
         if (settled) return;
         settled = true;
+        streamClosed = true;
+        buffered.length = 0;
         clearTimeout(timer);
         signal?.removeEventListener('abort', abort);
         providerConn.streams.delete(providerStreamId);
@@ -356,6 +372,8 @@ export function createGatewayHub({
         end(code = 0, reason = '') {
           if (streamClosed) return;
           streamClosed = true;
+          closeInfo = { code, reason };
+          buffered.length = 0;
           providerConn.streams.delete(providerStreamId);
           try { providerConn.sendFrame(encodeClose(providerStreamId, code, reason)); } catch {}
           for (const fn of closeListeners) { try { fn({ code, reason }); } catch {} }
@@ -368,7 +386,7 @@ export function createGatewayHub({
         },
         onClose(fn) {
           closeListeners.push(fn);
-          if (streamClosed) { try { fn({ code: 0, reason: 'closed' }); } catch {} }
+          if (streamClosed) { try { fn(closeInfo || { code: 0, reason: 'closed' }); } catch {} }
         },
       };
 
@@ -398,8 +416,13 @@ export function createGatewayHub({
             resolveOpen({ ok: false, code: code || 'provider-rejected', message: message || 'Provider rejected stream' });
           },
           onData(buf) {
-            if (dataListeners.length === 0) buffered.push(buf);
-            else for (const fn of dataListeners) { try { fn(buf); } catch {} }
+            if (dataListeners.length === 0) {
+              bufferedBytes += buf.byteLength;
+              if (bufferedBytes > maxBufferedBytes) {
+                if (settled) streamHandle.end(1009, 'vault-response-too-large');
+                else stopOpen('vault-response-too-large', 'Vault credential response exceeds 128 KiB');
+              } else buffered.push(buf);
+            } else for (const fn of dataListeners) { try { fn(buf); } catch {} }
           },
           onClose(info) {
             if (!settled) {
@@ -410,6 +433,7 @@ export function createGatewayHub({
             }
             if (!streamClosed) {
               streamClosed = true;
+              closeInfo = info || null;
               for (const fn of closeListeners) { try { fn(info || { code: 0, reason: 'closed' }); } catch {} }
             }
           },
@@ -1278,7 +1302,7 @@ export function createGatewayHub({
           res.end(JSON.stringify({ ok: false, code: 'invalid-json', message: err.message }));
           return;
         }
-        const controller = body?.op === 'prs.wait' ? new AbortController() : null;
+        const controller = (body?.op === 'prs.wait' || body?.op === 'prs.waitReconcile') ? new AbortController() : null;
         if (controller) {
           if (res.destroyed) controller.abort();
           else res.once('close', () => controller.abort());

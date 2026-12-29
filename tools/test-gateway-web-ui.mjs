@@ -23,6 +23,7 @@ test('the PR drawer watches one conversation at a time and cancels on hide or co
     async rpc(op, params, signal) {
       calls.push({ op, params });
       if (op === 'prs.list') return { prs: ids.map(prId => ({ prId })) };
+      assert.equal(op, 'prs.wait');
       return new Promise((resolve, reject) => {
         pending.push({ resolve, signal });
         signal.addEventListener('abort', () => reject(signal.reason), { once: true });

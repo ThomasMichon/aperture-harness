@@ -262,10 +262,13 @@ test('GitHub verifies the forge author before approval and keeps acknowledged re
     assert.equal((await store.replyToPrThread(inline)).thread.threadId, 'gh-thr-50');
     assert.equal((await store.replyToPrThread(inline)).thread.threadId, 'gh-thr-50');
     assert.equal(inlinePosts, 1);
-    const flat = await store.replyToPrThread({ prId, threadId: 'gh-disc-7', body: 'Flat comment', blocking: true });
+    const flat = await store.replyToPrThread({ prId, body: 'Flat comment', blocking: true });
     assert.equal(flat.thread.threadId, 'gh-disc-51');
     graphAvailable = true;
     assert.equal((await store.getPr(prId, { refresh: true })).pr.threads.find(t => t.threadId === flat.thread.threadId)?.blocking, true);
+    await assert.rejects(store.replyToPrThread({
+      prId, threadId: flat.thread.threadId, body: 'Reply', blocking: false,
+    }), { code: 'invalid-input' });
     assert.equal(discussionPosts, 1);
     assert.ok(targets.includes('https://api.github.com/repos/example/app/pulls/1/comments'));
     assert.ok(targets.includes('https://api.github.com/graphql'));
@@ -278,6 +281,44 @@ test('GitHub verifies the forge author before approval and keeps acknowledged re
     assert.equal(retry.claim.settledReason, 'pr-merged');
     assert.equal(mergeRequests, 1);
   } finally { store.close(); }
+});
+
+test('empty or malformed forge merge acknowledgments do not settle claims', async () => {
+  for (const repo of [github, gitea]) {
+    let remoteMerged = false;
+    let mergeOnPost = false;
+    let reply = new Response(null, { status: 204 });
+    const adapterRegistry = registry(repo, async url => {
+      if (url.endsWith('/merge')) {
+        if (mergeOnPost) remoteMerged = true;
+        return reply;
+      }
+      if (url.endsWith('/graphql')) {
+        return response({ data: { repository: { pullRequest: { reviewThreads: { pageInfo: {}, nodes: [] } } } } });
+      }
+      if (/\/(?:comments|reviews|check-runs|status(?:es)?)(?:\?|$)/u.test(url)) return response([]);
+      return response({ ...prPayload, state: remoteMerged ? 'closed' : 'open', merged: remoteMerged, merge_commit_sha: 'merged-head' });
+    });
+    const store = openForgeStore(':memory:', { adapterRegistry });
+    try {
+      store.upsertRepo({ ...repo, prProfile: { mergePolicy: 'self-merge', requiredApprovals: 0 } });
+      const { pr: { prId } } = await store.openPr({ repo: repo.repoKey, title: 'Feature', headRef: 'feature', threadId: 'thread-1' });
+      for (const ack of [reply, response({ merged: 'true' })]) {
+        reply = ack;
+        await assert.rejects(store.mergePr({ prId }), { code: 'merge-failed' });
+        const current = await store.getPr(prId);
+        assert.equal(current.pr.state, 'open');
+        assert.equal(current.claim.status, 'active');
+      }
+      if (repo.forgeKind === 'gitea') {
+        reply = new Response(null, { status: 204 });
+        mergeOnPost = true;
+      } else reply = response({ merged: true, sha: 'merged-head' });
+      const result = await store.mergePr({ prId });
+      assert.equal(result.pr.state, 'merged');
+      assert.equal(result.claim.status, 'settled');
+    } finally { store.close(); }
+  }
 });
 
 test('lost create acknowledgments recover PRs, comments and reviews without resending', async () => {
@@ -547,14 +588,15 @@ test('forge polling needs write access and settles the central Thread-owned clai
     const opened = await dispatch('prs.open', { repo: github.repoKey, title: 'Feature', headRef: 'feature', threadId: 'thread-1' });
     const { pr: { prId }, claim } = opened.result;
     assert.equal((await dispatch('prs.update', { prId, state: 'closed' }, { principal: 'other', roles: [] })).code, 'forbidden');
-    assert.equal((await dispatch('prs.wait', { prId }, { principal: 'other', roles: [] })).code, 'forbidden');
+    assert.equal((await dispatch('prs.waitReconcile', { prId }, { principal: 'other', roles: [] })).code, 'forbidden');
     assert.equal((await dispatch('prs.update', { prId, state: 'closed' }, { principal: 'writer', roles: [], allowedMachines: ['other-machine'] })).code, 'forbidden');
     assert.equal(state.getClaim(claim.claimId).status, 'requires-settlement');
     const snapshot = await dispatch('observatory.snapshot', {});
     const record = snapshot.result.claims.find(c => c.claimId === claim.claimId);
     assert.equal(record.sessionId, 'thread-1');
     assert.equal(record.metadata.prId, prId);
-    assert.equal((await dispatch('prs.wait', { prId }, reader)).code, 'forbidden');
+    assert.equal((await dispatch('prs.waitReconcile', { prId }, reader)).code, 'forbidden');
+    assert.equal((await dispatch('prs.wait', { prId }, reader)).ok, true);
     assert.equal((await dispatch('prs.get', { prId, refresh: true }, reader)).code, 'forbidden');
     assert.equal((await dispatch('prs.get', { prId }, reader)).ok, true);
     state.upsertSession({ sessionId: 'thread-2', machineId: 'example-machine', owner: 'writer' });
@@ -578,6 +620,45 @@ test('forge polling needs write access and settles the central Thread-owned clai
     store.cancelWaits();
     assert.equal((await dispatch('prs.open', { repo: github.repoKey, title: 'Another feature', headRef: 'more' })).code, 'standby-writer');
   } finally {
+    store.close();
+    state.close();
+  }
+});
+
+test('read-only wait observes recorded events without starting the claim reconciler', async () => {
+  let upstreamReads = 0;
+  let merged = false;
+  const adapterRegistry = registry(ado, async (url, { method }) => {
+    if (method === 'GET') upstreamReads++;
+    if (/\/(threads|statuses)\?/u.test(url)) return response({ value: [] });
+    return response({ pullRequestId: 1, title: 'Feature', status: merged ? 'completed' : 'active', createdBy: { id: 'author-id' } });
+  });
+  const state = createGatewayStateStore({ statePath: null });
+  const store = openForgeStore(':memory:', { adapterRegistry });
+  store.bindGatewayState(state);
+  const control = createControlPlane({ stateStore: state, listLiveProviders: () => [], getForgeStore: () => store });
+  const writer = { principal: 'writer' };
+  const reader = { principal: 'reader', roles: ['state-reader'] };
+  const keepAlive = setInterval(() => {}, 100);
+  try {
+    state.upsertSession({ sessionId: 'thread-1', machineId: 'example-machine', owner: writer.principal });
+    store.upsertRepo(ado);
+    const opened = await store.openPr({ repo: ado.repoKey, title: 'Feature', headRef: 'feature', threadId: 'thread-1' });
+    const params = { prId: opened.pr.prId, sinceCursor: opened.cursor, until: 'pr.merged', timeoutMs: 50 };
+    merged = true;
+    const passive = await control.dispatch({ op: 'prs.wait', params }, reader);
+    assert.equal(passive.result.timedOut, true);
+    assert.equal(upstreamReads, 0);
+    assert.equal((await store.getPr(params.prId)).pr.state, 'open');
+    assert.equal(state.getClaim(opened.claim.claimId).status, 'requires-settlement');
+    const waiting = control.dispatch({ op: 'prs.wait', params: { ...params, timeoutMs: 1000 } }, reader);
+    const reconciled = await control.dispatch({ op: 'prs.waitReconcile', params: { ...params, timeoutMs: 1000 } }, writer);
+    assert.equal(reconciled.ok, true, reconciled.message);
+    const observed = await waiting;
+    assert.equal(observed.result.events[0].eventType, 'pr.merged');
+    assert.equal(state.getClaim(opened.claim.claimId).status, 'released');
+  } finally {
+    clearInterval(keepAlive);
     store.close();
     state.close();
   }
@@ -611,7 +692,7 @@ test('background reconciliation restores a closed PR claim when the forge reopen
   }
 });
 
-test('Hub Vault streams use the requester machine policy and preserve split UTF-8', async () => {
+test('Hub Vault streams honor requester scope, preserve split UTF-8 and reject oversized replies', async () => {
   const seen = [];
   const forgeServer = createServer((req, res) => {
     seen.push({ url: req.url, authorization: req.headers.authorization });
@@ -641,6 +722,9 @@ test('Hub Vault streams use the requester machine policy and preserve split UTF-
   let lookup;
   let consumer;
   let refusal = false;
+  let oversized = false;
+  let closedOversized;
+  const oversizedClosed = new Promise(resolve => { closedOversized = resolve; });
   const token = 'caf\u00e9';
   try {
     await provider.start();
@@ -650,6 +734,13 @@ test('Hub Vault streams use the requester machine policy and preserve split UTF-
         consumer = context.consumerPrincipal;
         stream.onData(chunk => {
           lookup = JSON.parse(chunk.toString('utf8'));
+          if (oversized) {
+            stream.onClose(closedOversized);
+            stream.write(Buffer.alloc(64 * 1024, 0x61));
+            stream.write(Buffer.alloc(64 * 1024, 0x61));
+            stream.write(Buffer.from('a'));
+            return;
+          }
           const reply = Buffer.from(JSON.stringify(refusal
             ? { ok: false, code: 'policy_denied', error: 'Allow this repository path in the Vault binding', hint: 'Update allowedPathPrefixes' }
             : { ok: true, token, scheme: 'token' }) + '\n', 'utf8');
@@ -682,6 +773,10 @@ test('Hub Vault streams use the requester machine policy and preserve split UTF-
     assert.equal(denied.code, 'policy_denied');
     assert.match(denied.message, /Allow this repository path/u);
     assert.equal(denied.detail.hint, 'Update allowedPathPrefixes');
+    oversized = true;
+    const tooLarge = await rpc('prs.open', args, 'worker');
+    assert.equal(tooLarge.code, 'vault-response-too-large');
+    await oversizedClosed;
     assert.equal(seen.length, 1);
   } finally {
     await provider.close();
@@ -699,6 +794,7 @@ test('a long forge cooldown survives waiter turnover', async () => {
     store.upsertRepo(github);
     const { pr: { prId }, cursor } = await store.openPr({ repo: github.repoKey, title: 'Feature', headRef: 'feature' });
     const wait = () => store.waitForPrEvents({
+      reconcile: true,
       prId, sinceCursor: cursor, timeoutMs: 15, pollIntervalMs: 50,
       refreshFn() {
         attempts++;
@@ -741,7 +837,7 @@ test('six busy PRs share the binding budget in round-robin order across successi
     const open = headRef => store.openPr({ repo: github.repoKey, title: 'Feature', headRef });
     const prs = await Promise.all(Array.from({ length: 6 }, (_, index) => open(`feature-${index}`)));
     const wait = ({ pr, cursor }, signal = controller.signal) => store.waitForPrEvents({
-      prId: pr.prId, sinceCursor: cursor, timeoutMs: 30_000, signal,
+      prId: pr.prId, sinceCursor: cursor, timeoutMs: 30_000, signal, reconcile: true,
     });
     const waiters = prs.map(pr => wait(pr));
     const flush = () => new Promise(resolve => setImmediate(resolve));

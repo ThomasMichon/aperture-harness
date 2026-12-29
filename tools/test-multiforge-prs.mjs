@@ -452,9 +452,9 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
         await new Promise(r => setTimeout(r, 40));
       };
       const waiters = Promise.all([
-        store.waitForPrEvents({ prId, sinceCursor: cursorBefore, until: 'thread.resolved', timeoutMs: 2000, pollIntervalMs: 500, refreshFn: slowPoll }),
-        store.waitForPrEvents({ prId, sinceCursor: cursorBefore, until: 'thread.resolved', timeoutMs: 2000, pollIntervalMs: 500, refreshFn: slowPoll }),
-        store.waitForPrEvents({ prId, sinceCursor: cursorBefore, until: 'thread.resolved', timeoutMs: 2000, pollIntervalMs: 500, refreshFn: slowPoll }),
+        store.waitForPrEvents({ prId, sinceCursor: cursorBefore, until: 'thread.resolved', timeoutMs: 2000, pollIntervalMs: 500, refreshFn: slowPoll, reconcile: true }),
+        store.waitForPrEvents({ prId, sinceCursor: cursorBefore, until: 'thread.resolved', timeoutMs: 2000, pollIntervalMs: 500, refreshFn: slowPoll, reconcile: true }),
+        store.waitForPrEvents({ prId, sinceCursor: cursorBefore, until: 'thread.resolved', timeoutMs: 2000, pollIntervalMs: 500, refreshFn: slowPoll, reconcile: true }),
       ]);
       await new Promise(r => setTimeout(r, 15));
       await store.resolvePrThread({ prId, threadId: replied.thread.threadId, resolved: true });

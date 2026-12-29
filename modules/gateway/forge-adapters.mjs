@@ -419,6 +419,10 @@ export function computeReviewDecision(reviews = [], prAuthor = '') {
   };
 }
 
+function hasMergeConfirmation(raw) {
+  return raw?.merged === true || (typeof raw?.merged_at === 'string' && Number.isFinite(Date.parse(raw.merged_at)));
+}
+
 function computeNormalizedPr({
   repo,
   number,
@@ -537,7 +541,7 @@ function createGitHubAdapter({ fetchFn = globalThis.fetch, accountBindings = {},
       title: raw.title,
       body: raw.body || '',
       state: raw.state,
-      merged: Boolean(raw.merged || raw.merged_at),
+      merged: hasMergeConfirmation(raw),
       draft: Boolean(raw.draft),
       author: raw.user?.login || raw.author || 'unknown',
       extra: { authorId: raw.user?.id ?? null, ...(raw.merged ? { mergeSha: raw.merge_commit_sha || null } : {}) },
@@ -915,7 +919,7 @@ function createGitHubAdapter({ fetchFn = globalThis.fetch, accountBindings = {},
           ...(expectedHeadSha ? { sha: expectedHeadSha } : {}),
         },
       });
-      return { merged: Boolean(data?.merged ?? true), sha: data?.sha || null, message: data?.message || 'merged' };
+      return { merged: data?.merged === true, sha: data?.sha || null, message: data?.message || 'unconfirmed' };
     },
   };
 }
@@ -1261,7 +1265,7 @@ function createGiteaAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, 
   }
 
   function mapGiteaPr(repo, raw, { reviewsRaw = [], reviewCommentsRaw = [], commentsRaw = [], statusesRaw = [], prProfile = {} } = {}) {
-    const merged = Boolean(raw.merged || raw.merged_at);
+    const merged = hasMergeConfirmation(raw);
     const reviews = (Array.isArray(reviewsRaw) ? reviewsRaw : []).map(r => ({
       reviewId: String(r.id),
       author: r.user?.login || 'unknown',
@@ -1542,7 +1546,7 @@ function createGiteaAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, 
       const base = buildApiBaseUrl(repo);
       const root = `${base}/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.repo)}`;
       const Do = method === 'squash' ? 'squash' : (method === 'rebase' ? 'rebase' : 'merge');
-      await requestJson(fetchFn, `${root}/pulls/${number}/merge`, {
+      const result = await requestJson(fetchFn, `${root}/pulls/${number}/merge`, {
         method: 'POST',
         headers,
         body: {
@@ -1552,12 +1556,13 @@ function createGiteaAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, 
           delete_branch_after_merge: true,
         },
       });
-      let mergeSha = null;
+      if (result?.merged === true) return { merged: true, sha: result.sha || null };
       try {
         const afterPr = await requestJson(fetchFn, `${root}/pulls/${number}`, { headers });
-        mergeSha = afterPr?.merge_commit_sha || null;
-      } catch { /* Leave mergeSha null rather than substituting source headSha. */ }
-      return { merged: true, sha: mergeSha, message: 'merged' };
+        return { merged: hasMergeConfirmation(afterPr), sha: afterPr?.merge_commit_sha || null };
+      } catch {
+        return { merged: false, message: 'Could not verify the pull request state after the merge request' };
+      }
     },
   };
 }

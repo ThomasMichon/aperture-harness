@@ -1327,6 +1327,9 @@ export function openForgeStore(dbPath = ':memory:', {
   }
 
   async function replyToPrThread({ prId, threadId = null, body, author = 'agent', isBot = false, path = null, line = null, blocking = undefined, explicitBinding = null, idempotencyKey = null } = {}) {
+    if (threadId != null && blocking !== undefined) {
+      throw makeError('invalid-input', 'Set blocking only when opening a new discussion, not when replying to a thread');
+    }
     return await withIdempotency({
       principal: author,
       op: 'prs.reply',
@@ -1685,8 +1688,7 @@ export function openForgeStore(dbPath = ':memory:', {
   /**
    * Centralized, cursor-based coalesced PR event waiter (`prs.wait`):
    * - Returns immediately when any persisted event with `cursor > sinceCursor` matches `until`.
-   * - Maintains ONE shared rate-bounded poll schedule per `prId` across all waiting sessions
-   *   (with persistent 429 rate-limit backoff and background claim reconciliation on terminal PR states).
+   * - Passive by default. Explicit reconciliation joins the rate-bounded forge poller.
    */
   async function waitForPrEvents({
     prId,
@@ -1697,12 +1699,16 @@ export function openForgeStore(dbPath = ':memory:', {
     refreshFn = null,
     signal = null,
     authorizeClaim = null,
+    reconcile = false,
   } = {}) {
     if (closed || shutdown.signal.aborted || signal?.aborted) {
       return { prId: parsePrId(prId).prId, timedOut: true, cancelled: true, cursor: Number(sinceCursor || 0), events: [] };
     }
     const parsed = parsePrId(prId);
-    authorizeClaim?.(getPrClaim(parsed.prId));
+    if (reconcile) {
+      assertWritable();
+      authorizeClaim?.(getPrClaim(parsed.prId));
+    }
     const minCursor = Number.isInteger(Number(sinceCursor)) && Number(sinceCursor) >= 0 ? Number(sinceCursor) : 0;
     const untilList = (Array.isArray(until) ? until : String(until || 'any').split(','))
       .map(s => String(s).trim().toLowerCase())
@@ -1781,7 +1787,7 @@ export function openForgeStore(dbPath = ':memory:', {
       waitListeners.get(parsed.prId).add(listenerEntry);
       signal?.addEventListener('abort', listenerEntry.cancel, { once: true });
 
-      if (typeof refreshFn === 'function' || adapterRegistry) {
+      if (reconcile && (typeof refreshFn === 'function' || adapterRegistry)) {
         try {
           releasePoller = ensureSharedPoller(parsed, { intervalMs: pollIntervalMs, refreshFn, onError: listenerEntry.onError, authorizeClaim });
         } catch (err) {
@@ -1918,7 +1924,7 @@ export function openForgeStore(dbPath = ':memory:', {
             explicitBinding: explicitBinding || repoDesc.accountBinding || null,
           });
         }
-        if (!mergeResult?.merged) {
+        if (mergeResult?.merged !== true) {
           throw makeError('merge-failed', `Forge did not confirm merge for ${parsed.prId}: ${mergeResult?.message || 'unconfirmed'}`);
         }
 
