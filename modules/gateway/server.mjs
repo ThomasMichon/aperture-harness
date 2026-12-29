@@ -1503,24 +1503,55 @@ export function createGatewayHub({
     return { ok: false, status: 401, message: lastReason };
   }
 
-  function readHttpJsonBody(req, maxBytes = 256 * 1024) {
+  function readHttpJsonBody(req, { maxBytes = 256 * 1024, trim = false } = {}) {
     return new Promise((resolveBody, rejectBody) => {
+      const disconnected = () => new Error('Client disconnected before the request body was read');
+      if (req.aborted || req.destroyed || (req.readableEnded && !req.complete)) {
+        rejectBody(disconnected());
+        return;
+      }
+      if (req.readableEnded) {
+        rejectBody(new Error('Request body has already been read'));
+        return;
+      }
       const chunks = [];
       let total = 0;
-      req.on('data', chunk => {
+      const cleanup = () => {
+        req.off('data', onData);
+        req.off('end', onEnd);
+        req.off('error', onError);
+        req.off('aborted', onAborted);
+        req.off('close', onAborted);
+      };
+      const onError = err => {
+        cleanup();
+        rejectBody(err);
+      };
+      const onAborted = () => onError(disconnected());
+      const onData = chunk => {
         total += chunk.length;
         if (total > maxBytes) {
-          rejectBody(new Error(`Request body exceeds ${maxBytes} bytes`));
+          onError(new Error(`Request body exceeds ${maxBytes} bytes`));
           req.destroy();
           return;
         }
         chunks.push(chunk);
-      });
-      req.on('end', () => {
-        try { resolveBody(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')); }
+      };
+      const onEnd = () => {
+        cleanup();
+        if (!req.complete) {
+          rejectBody(disconnected());
+          return;
+        }
+        const raw = Buffer.concat(chunks).toString('utf8');
+        try { resolveBody(JSON.parse((trim ? raw.trim() : raw) || '{}')); }
         catch (err) { rejectBody(err); }
-      });
-      req.on('error', rejectBody);
+      };
+      req.once('end', onEnd);
+      req.once('error', onError);
+      req.once('aborted', onAborted);
+      req.once('close', onAborted);
+      req.on('data', onData);
     });
   }
 
@@ -1666,17 +1697,9 @@ export function createGatewayHub({
           res.end(JSON.stringify({ ok: false, code: 'state-unavailable', message: 'Live writable Gateway state store is unavailable' }));
           return;
         }
-        let body = {};
+        let body;
         try {
-          const chunks = [];
-          let total = 0;
-          for await (const chunk of req) {
-            total += chunk.length;
-            if (total > 64 * 1024) throw new Error('Request body exceeds 64 KiB');
-            chunks.push(chunk);
-          }
-          const raw = Buffer.concat(chunks).toString('utf8').trim();
-          body = raw ? JSON.parse(raw) : {};
+          body = await readHttpJsonBody(req, { maxBytes: 64 * 1024, trim: true });
         } catch (err) {
           res.writeHead(400, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
           res.end(JSON.stringify({ ok: false, code: 'invalid-json', message: err?.message || 'Invalid JSON body' }));

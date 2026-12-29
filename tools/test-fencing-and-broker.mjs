@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, rmdirSync, symlinkSync, writeFileSync } from 'node:fs';
+import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, test } from 'node:test';
@@ -2654,6 +2655,66 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
     assert.deepEqual(restoredAuthorityAdmission(recoveryPath), { ready: true, floor: 20 });
     writeFileSync(recoveryPath, JSON.stringify(doc));
     assert.deepEqual(restoredAuthorityAdmission(recoveryPath), { ready: true, floor: 20 });
+  });
+
+  test('[os-boundary] HTTP requests disconnected before or during body reads do not pin the Gateway writer', async () => {
+    const dir = makeTmp('fence-disconnected-http-');
+    for (const disconnectDuringAuth of [true, false]) {
+      const statePath = join(dir, `state-${disconnectDuringAuth}.json`);
+      const stateStore = createGatewayStateStore({ statePath });
+      const authStarted = Promise.withResolvers();
+      const authResult = Promise.withResolvers();
+      const requestClosed = Promise.withResolvers();
+      const bodyReading = Promise.withResolvers();
+      const hub = createGatewayHub({
+        stateStore, closeStateStore: true,
+        async verifyAuth() {
+          authStarted.resolve();
+          return authResult.promise;
+        },
+      });
+      hub.server.once('request', req => {
+        req.once('close', () => requestClosed.resolve(req));
+        req.on('newListener', event => { if (event === 'data') bodyReading.resolve(); });
+      });
+      const { port } = await hub.listen();
+      const client = httpRequest({
+        hostname: '127.0.0.1', port, path: '/api/v1/rpc', method: 'POST',
+        headers: { Authorization: 'Bearer test-token', 'Content-Length': '32' },
+      });
+      client.on('error', () => {});
+      const allowAuth = () => authResult.resolve({ ok: true, principal: 'operator', roles: ['admin'] });
+      let timeout;
+      try {
+        const run = async () => {
+          client.write('{"op":');
+          await authStarted.promise;
+          if (!disconnectDuringAuth) {
+            allowAuth();
+            await bodyReading.promise;
+          }
+          client.destroy();
+          const req = await requestClosed.promise;
+          assert.equal(req.aborted, true);
+          const closing = hub.close();
+          allowAuth();
+          await closing;
+          assert.equal(req.listenerCount('data'), 0);
+          assert.equal(stateStore.closed, true);
+          createGatewayStateStore({ statePath }).close();
+        };
+        const deadline = new Promise((_, reject) => {
+          timeout = setTimeout(() => reject(new Error('Gateway did not release its writer after a client disconnected')), 3500);
+        });
+        await Promise.race([run(), deadline]);
+      } finally {
+        clearTimeout(timeout);
+        client.destroy();
+        allowAuth();
+        void hub.close();
+        if (!stateStore.closed) stateStore.close();
+      }
+    }
   });
 
   test('[os-boundary] Hub retirement cancels broker execution and retains state writer ownership until it settles', async () => {
