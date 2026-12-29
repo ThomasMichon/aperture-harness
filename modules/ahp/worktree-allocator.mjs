@@ -149,8 +149,11 @@ function defaultGitRunner(args, { cwd = null, timeoutMs = 30_000 } = {}) {
 }
 
 export function defaultHostFenceDir() {
-  // Per-user lock directory under homedir (never a shared `/tmp` mode-0700 folder) so independent
-  // OS accounts on multi-user POSIX hosts never block each other's workspace custody locks!
+  // Prefer an explicitly mounted shared per-host custody-lock directory (required for cross-container
+  // exclusivity on container hosts), falling back to a per-user host directory on native workstations.
+  if (typeof process.env.APERTURE_HOST_FENCE_DIR === 'string' && process.env.APERTURE_HOST_FENCE_DIR.trim()) {
+    return resolve(process.env.APERTURE_HOST_FENCE_DIR.trim());
+  }
   return join(homedir(), '.aperture', 'host-custody-locks');
 }
 
@@ -221,12 +224,9 @@ export function createHostWorkspaceLockManager({
         acquired = true;
       } catch (err) {
         if (err?.code !== 'EEXIST') throw err;
-        try {
-          const info = JSON.parse(readFileSync(txPath, 'utf8'));
-          if (!isHostPidAlive(info?.pid)) rmSync(txPath, { force: true });
-        } catch {}
+        // Fail closed on an existing guard lock rather than unlinking based on a non-atomic PID check!
         if (Date.now() >= deadline) {
-          throw new StateStoreError('custody-conflict', `Timed out serializing host workspace lock mutation for "${lockPath}"`);
+          throw new StateStoreError('custody-conflict', `Timed out serializing host workspace lock mutation for "${lockPath}" (guard "${txPath}" remains held)`);
         }
         Atomics.wait(sleepBuf, 0, 0, 10);
       }

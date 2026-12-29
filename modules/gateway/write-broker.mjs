@@ -292,10 +292,22 @@ export function openWriteBroker(dbPath = ':memory:', {
     };
   }
 
+  const activeInFlightControllers = new Map(); // intentId -> AbortController
+
+  function abortInFlightExecutions(reason = 'authority-incarnation-advanced') {
+    for (const [id, ctrl] of [...activeInFlightControllers.entries()]) {
+      try { ctrl.abort(new Error(reason)); } catch {}
+      activeInFlightControllers.delete(id);
+    }
+  }
+
   function advanceIncarnation(nextIncarnation) {
     if (!Number.isInteger(nextIncarnation) || nextIncarnation < 1) {
       throw new Error(`nextIncarnation (${String(nextIncarnation)}) must be a positive integer`);
     }
+    // Abort every in-flight local provider execution BEFORE advancing the incarnation so stale
+    // executors receive immediate cancellation at the provider-send boundary!
+    abortInFlightExecutions(`authority incarnation advancing to ${nextIncarnation}`);
     const nowIso = currentIso();
     db.exec('BEGIN IMMEDIATE');
     try {
@@ -552,13 +564,24 @@ export function openWriteBroker(dbPath = ':memory:', {
     // Guard every completion/error update against stale executor ownership and incarnation so a late
     // response can NEVER overwrite a recovery, reconciliation, or prior-incarnation hold.
     const admittedIncarnation = handleIncarnation;
+    const execController = new AbortController();
+    activeInFlightControllers.set(intentId, execController);
+    const assertIncarnationCurrent = () => {
+      const livePersisted = readPersistedIncarnation();
+      if (execController.signal.aborted || livePersisted !== admittedIncarnation) {
+        throw new Error(`External write intent "${intentId}" fenced at provider-send boundary (incarnation ${admittedIncarnation} != ${livePersisted})`);
+      }
+    };
     try {
+      assertIncarnationCurrent();
       const outcome = await executeFn({
         intentId,
         idempotencyKey: safeIdemKey,
         target: { provider, repo, ref: refName, expectedRevision },
         operation,
         payload,
+        signal: execController.signal,
+        assertIncarnationCurrent,
       });
 
       const doneIso = currentIso();
@@ -597,6 +620,8 @@ export function openWriteBroker(dbPath = ':memory:', {
         WHERE intent_id = ? AND status = 'pending' AND executor_id = ? AND authority_incarnation = ?
       `).run(nextStatus, String(err?.message || 'transport-error').slice(0, 256), failIso, intentId, safeExecutorId, admittedIncarnation);
       return { deduplicated: false, intent: formatIntent(db.prepare('SELECT * FROM write_intents WHERE intent_id = ?').get(intentId)) };
+    } finally {
+      activeInFlightControllers.delete(intentId);
     }
   }
 

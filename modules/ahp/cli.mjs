@@ -183,12 +183,16 @@ export async function main(argv) {
     await connector.start();
     const controlClient = createGatewayControlClient({ connector });
 
+    const allocatorHostFenceDir = typeof flags['host-fence-dir'] === 'string' && flags['host-fence-dir'].trim()
+      ? resolve(flags['host-fence-dir'].trim())
+      : (process.env.APERTURE_HOST_FENCE_DIR ? resolve(process.env.APERTURE_HOST_FENCE_DIR) : null);
     const allocator = createWorktreeAllocator({
       machineId: connOpts.machineId,
       worktreesRoot: resolve(flags['worktrees-root']),
       resourceFencePath: typeof flags['resource-fence-db'] === 'string'
         ? resolve(flags['resource-fence-db'])
         : join(resolve(flags['worktrees-root']), '.aperture-custody.sqlite'),
+      ...(allocatorHostFenceDir ? { hostFenceDir: allocatorHostFenceDir } : {}),
       sources,
       launchVenue: ({ venueId, prefix, workspace, repo, branch, processBoundary, isCustodyValid }) => startVenueRuntime({
         venueId,
