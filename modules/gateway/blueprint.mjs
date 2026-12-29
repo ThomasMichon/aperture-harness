@@ -689,6 +689,15 @@ export function reconcileBlueprintToGateway({
   for (const s of bp.venueSources) {
     declaredSourceIds.add(s.sourceId);
     const existing = typeof stateStore.getVenueSource === 'function' ? stateStore.getVenueSource(s.sourceId) : null;
+    const adoptingLegacy = Boolean(existing && existing.metadata?.blueprintManaged !== true);
+    const baseExistingMeta = { ...(existing?.metadata || {}) };
+    if (adoptingLegacy) {
+      // Never inherit non-admin legacy routing fields when adopting a source into the operator-approved Blueprint!
+      delete baseExistingMeta.allocatorService;
+      delete baseExistingMeta.allocatorRole;
+      delete baseExistingMeta.venueService;
+      delete baseExistingMeta.venueRole;
+    }
     const clearFields = [];
     if (!s.path) clearFields.push('path');
     if (!s.defaultPrefix) clearFields.push('defaultPrefix');
@@ -700,9 +709,11 @@ export function reconcileBlueprintToGateway({
       path: s.path || undefined,
       defaultPrefix: s.defaultPrefix || undefined,
       ...(clearFields.length > 0 ? { clearFields } : {}),
-      owner: existing?.owner || actor,
+      owner: adoptingLegacy ? actor : (existing?.owner || actor),
       metadata: {
-        ...(existing?.metadata || {}),
+        ...baseExistingMeta,
+        ...(typeof s.allocatorService === 'string' && s.allocatorService.trim() ? { allocatorService: s.allocatorService.trim() } : {}),
+        ...(typeof s.allocatorRole === 'string' && s.allocatorRole.trim() ? { allocatorRole: s.allocatorRole.trim() } : {}),
         blueprintManaged: true,
         blueprintDigest: digest,
         decommissioned: false,

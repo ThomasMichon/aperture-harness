@@ -624,6 +624,7 @@ export function createControlPlane({
   const venueLocks = new Map(); // venueId -> Promise tail for strict per-venue lifecycle serialization
   const sessionProvisionLocks = new Map(); // sessionId -> Promise tail for serialized prefix selection + attach
   const sessionLifecycleLocks = new Map(); // sessionId -> Promise tail for serialized Stop / Resume / Close transitions
+  const commissioningOpLocks = new Map(); // operationId -> Promise tail for serialized commissioning resume transitions
 
   async function withKeyedLock(lockMap, key, fn) {
     const k = String(key || '');
@@ -2402,10 +2403,12 @@ export function createControlPlane({
               }
             }
 
-            let requestedPrefix = (existingResumeOp && typeof existingResumeOp.providerPrefix === 'string' && existingResumeOp.providerPrefix.trim())
+            const savedResumePrefix = (existingResumeOp && typeof existingResumeOp.providerPrefix === 'string' && existingResumeOp.providerPrefix.trim())
               ? existingResumeOp.providerPrefix.trim()
-              : (explicitPrefix
-                || (typeof source.defaultPrefix === 'string' && source.defaultPrefix.trim() ? source.defaultPrefix.trim() : null));
+              : null;
+            let requestedPrefix = savedResumePrefix
+              || explicitPrefix
+              || (typeof source.defaultPrefix === 'string' && source.defaultPrefix.trim() ? source.defaultPrefix.trim() : null);
 
             if (targetSession && requestedPrefix) {
               const activePrefixes = new Set(
@@ -2413,11 +2416,18 @@ export function createControlPlane({
                   .filter(a => a.status === 'pending' || a.status === 'attached')
                   .map(a => a.prefix),
               );
+              // Also reserve prefixes held by converging commissioning operations targeting this session!
+              for (const pendingOp of listCommOps({ status: 'converging' })) {
+                if (existingResumeOp && pendingOp.operationId === existingResumeOp.operationId) continue;
+                if (pendingOp.params?.sessionId === targetSession.sessionId && pendingOp.providerPrefix) {
+                  activePrefixes.add(pendingOp.providerPrefix);
+                }
+              }
               if (activePrefixes.has(requestedPrefix)) {
-                if (explicitPrefix) {
+                if (explicitPrefix || savedResumePrefix) {
                   throw new StateStoreError(
                     'prefix-collision',
-                    `Tool prefix "${requestedPrefix}" is already attached to session "${targetSession.sessionId}"`,
+                    `Tool prefix "${requestedPrefix}" is already attached or reserved on session "${targetSession.sessionId}"`,
                   );
                 }
                 // Truncate base so `<base>_<suffix>` always fits within the 32-char venue prefix limit.
@@ -2533,6 +2543,11 @@ export function createControlPlane({
                 },
                 createdAt: existingResumeOp?.createdAt || new Date().toISOString(),
               };
+              // Never regress an already-completed terminal operation back to converging!
+              const latestSavedOp = existingResumeOp ? getCommOp(opId) : null;
+              if (latestSavedOp && latestSavedOp.status === 'ready' && latestSavedOp.terminalResult) {
+                return { ...latestSavedOp.terminalResult, deduplicated: true };
+              }
               saveCommOp(opRecord);
               return {
                 status: 'converging',
@@ -3181,56 +3196,55 @@ export function createControlPlane({
           // Support resuming/polling a persisted converging commissioning operation by (operationId, resumeToken)!
           if (typeof params.operationId === 'string' && params.operationId.trim()) {
             const lookupId = params.operationId.trim();
-            const opRecord = typeof store.getCommissioningOp === 'function'
-              ? store.getCommissioningOp(lookupId)
-              : pendingCommissioningOps.get(lookupId);
-            if (!opRecord) {
-              throw new StateStoreError('not-found', `Unknown or completed commissioning operationId: "${lookupId}"`);
-            }
-            if (!admin && opRecord.owner !== actor.principal) {
-              throw new StateStoreError('forbidden', `Commissioning operation "${opRecord.operationId}" belongs to another principal`);
-            }
-            assertMachineAuthorized(opRecord.machineId, actor, admin);
-            if (typeof params.resumeToken !== 'string' || params.resumeToken.trim() !== opRecord.resumeToken) {
-              throw new StateStoreError('forbidden', `Invalid resumeToken for commissioning operation "${opRecord.operationId}"`);
-            }
-            // Replay persisted terminal result on authenticated retries so lost completion responses are repeat-safe!
-            if (opRecord.status === 'ready' && opRecord.terminalResult) {
-              result = { ...opRecord.terminalResult, deduplicated: true };
-              emitChange('venue.commissioned', { status: result.status, operationId: result.operationId, sourceId: result.sourceId });
-              break;
-            }
-            const currentSource = store.getVenueSource(opRecord.sourceId);
-            if (currentSource && (currentSource.metadata?.repoKey || null) !== (opRecord.repoKey || null)) {
-              throw new StateStoreError(
-                'conflict',
-                `Commissioning operation "${opRecord.operationId}" repoKey ("${opRecord.repoKey || ''}") no longer matches current source declaration ("${currentSource.metadata?.repoKey || ''}")`,
-              );
-            }
-            const resumedResp = await dispatch({
-              id: `${request.id ?? 'comm'}:resume`,
-              op: 'venues.provision',
-              params: {
-                ...opRecord.params,
-                _gatewayOperationId: opRecord.operationId,
-                _gatewayResumeToken: opRecord.resumeToken,
-                ...(opRecord.providerOperationId ? { operationId: opRecord.providerOperationId } : {}),
-                ...(opRecord.providerResumeToken ? { resumeToken: opRecord.providerResumeToken } : {}),
-              },
-            }, actor);
-            if (!resumedResp.ok) {
-              throw new StateStoreError(resumedResp.code || 'provision-failed', resumedResp.message || 'Resumed Venue provisioning failed');
-            }
-            if (resumedResp.result?.status === 'converging' || resumedResp.result?.status === 'pending') {
-              result = {
-                ...resumedResp.result,
-                commissioned: false,
-                resumable: true,
-                operationId: opRecord.operationId,
-                resumeToken: opRecord.resumeToken,
-              };
-            } else {
-              result = {
+            result = await withKeyedLock(commissioningOpLocks, lookupId, async () => {
+              const opRecord = typeof store.getCommissioningOp === 'function'
+                ? store.getCommissioningOp(lookupId)
+                : pendingCommissioningOps.get(lookupId);
+              if (!opRecord) {
+                throw new StateStoreError('not-found', `Unknown or completed commissioning operationId: "${lookupId}"`);
+              }
+              if (!admin && opRecord.owner !== actor.principal) {
+                throw new StateStoreError('forbidden', `Commissioning operation "${opRecord.operationId}" belongs to another principal`);
+              }
+              assertMachineAuthorized(opRecord.machineId, actor, admin);
+              if (typeof params.resumeToken !== 'string' || params.resumeToken.trim() !== opRecord.resumeToken) {
+                throw new StateStoreError('forbidden', `Invalid resumeToken for commissioning operation "${opRecord.operationId}"`);
+              }
+              // Replay persisted terminal result on authenticated retries so lost completion responses are repeat-safe!
+              if (opRecord.status === 'ready' && opRecord.terminalResult) {
+                return { ...opRecord.terminalResult, deduplicated: true };
+              }
+              const currentSource = store.getVenueSource(opRecord.sourceId);
+              if (currentSource && (currentSource.metadata?.repoKey || null) !== (opRecord.repoKey || null)) {
+                throw new StateStoreError(
+                  'conflict',
+                  `Commissioning operation "${opRecord.operationId}" repoKey ("${opRecord.repoKey || ''}") no longer matches current source declaration ("${currentSource.metadata?.repoKey || ''}")`,
+                );
+              }
+              const resumedResp = await dispatch({
+                id: `${request.id ?? 'comm'}:resume`,
+                op: 'venues.provision',
+                params: {
+                  ...opRecord.params,
+                  _gatewayOperationId: opRecord.operationId,
+                  _gatewayResumeToken: opRecord.resumeToken,
+                  ...(opRecord.providerOperationId ? { operationId: opRecord.providerOperationId } : {}),
+                  ...(opRecord.providerResumeToken ? { resumeToken: opRecord.providerResumeToken } : {}),
+                },
+              }, actor);
+              if (!resumedResp.ok) {
+                throw new StateStoreError(resumedResp.code || 'provision-failed', resumedResp.message || 'Resumed Venue provisioning failed');
+              }
+              if (resumedResp.result?.status === 'converging' || resumedResp.result?.status === 'pending') {
+                return {
+                  ...resumedResp.result,
+                  commissioned: false,
+                  resumable: true,
+                  operationId: opRecord.operationId,
+                  resumeToken: opRecord.resumeToken,
+                };
+              }
+              const readyResult = {
                 status: 'ready',
                 commissioned: true,
                 operationId: opRecord.operationId,
@@ -3243,7 +3257,7 @@ export function createControlPlane({
                 ...opRecord,
                 status: 'ready',
                 completedAt: new Date().toISOString(),
-                terminalResult: result,
+                terminalResult: readyResult,
               };
               if (typeof store.upsertCommissioningOp === 'function') {
                 store.upsertCommissioningOp(completedRecord);
@@ -3257,7 +3271,8 @@ export function createControlPlane({
                   if (victim) pendingCommissioningOps.delete(victim.operationId);
                 }
               }
-            }
+              return readyResult;
+            });
             emitChange('venue.commissioned', { status: result.status, operationId: result.operationId, sourceId: result.sourceId });
             break;
           }
