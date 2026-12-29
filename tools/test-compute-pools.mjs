@@ -752,7 +752,9 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     const deleteProvisional = t.mock.fn(async () => {});
     await assert.rejects(pools.reconcileProvisionalIntents({
       profileId: cloud,
-      lookupByCorrelation: async ({ intent }) => intent.resumeToken === waiting.resumeToken ? { state: 'stopped', unused: true } : null,
+      lookupByCorrelation: async ({ intent }) => intent.resumeToken === waiting.resumeToken
+        ? { state: 'stopped', unused: true, operationsSettled: true, settledOperationId: intent.providerOperation?.operationId }
+        : null,
       deleteProvisional,
       assertWritable: revokeBeforeCommit('rotate', intent => intent?.status === 'cleaning-up'),
     }), { code: 'concurrent-writer' });
@@ -1034,7 +1036,9 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
         calls.push([id, binding]);
         if (binding?.driverRole !== driverRole || binding.providerMachineId !== providerMachineId) return null;
         return {
-          lookupByCorrelation: async () => ({ state: 'stopped', unused: true }),
+          lookupByCorrelation: async ({ intent }) => ({
+            state: 'stopped', unused: true, operationsSettled: true, settledOperationId: intent.providerOperation.operationId,
+          }),
           deleteProvisional: async req => { deleted.push(req.providerHandle); },
         };
       },
@@ -1299,6 +1303,91 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     assert.equal(run.mock.calls.at(-1).arguments[1].includes('--connection'), false);
   });
 
+  test('OCI provisioning retries proved-unsent failures but reconciles ambiguous launch errors', async t => {
+    const pools = openComputePoolStore();
+    t.after(() => pools.close());
+    const profileId = 'recover-oci';
+    pools.upsertProfile({ profileId, engine: 'podman', image: 'example.org/image:tag' });
+    let missingEngine = false;
+    let launched = false;
+    const run = t.mock.fn(async (_engine, args) => {
+      if (missingEngine) throw Object.assign(new Error('missing binary'), { code: 'ENOENT' });
+      if (args.includes('run')) {
+        launched = true;
+        throw new Error('lost launch response');
+      }
+      throw Object.assign(new Error('not visible'), { stderr: 'no such container' });
+    });
+    const driver = createLocalOciDriver({ engine: 'podman', platform: 'linux', machineId: 'hub', assertWritable: () => {}, run });
+    const initial = { profileId, idempotencyKey: 'invalid-image', driver };
+    await assert.rejects(pools.provisionCompute(initial), { code: 'invalid-input' });
+    assert.equal(run.mock.callCount(), 0);
+    assert.deepEqual(pools.listIntents(), []);
+    pools.upsertProfile({ profileId, imageDigest: `sha256:${'a'.repeat(64)}` });
+    const request = initial;
+    missingEngine = true;
+    await assert.rejects(pools.provisionCompute(request), { code: 'engine-unavailable' });
+    const [unsent] = pools.listIntents({ status: 'confirmed-absent' });
+    assert.ok(unsent);
+    missingEngine = false;
+    await assert.rejects(pools.provisionCompute(request), { code: 'driver-failed' });
+    const replay = await pools.provisionCompute(request);
+    assert.equal(launched, true);
+    assert.equal(replay.status, 'pending-create');
+    assert.equal(replay.intent.correlationId, unsent.correlationId);
+  });
+
+  test('[os-boundary] a continuation that expires while its provider stream opens sends no resume', async t => {
+    let clock = Date.now();
+    t.mock.method(Date, 'now', () => clock);
+    const pools = openComputePoolStore(':memory:', { nowMs: () => clock });
+    const stateStore = createGatewayStateStore({ statePath: null });
+    const token = 'compute-test-token';
+    const hub = createGatewayHub({
+      stateStore, computePoolStore: pools,
+      verifyAuth: createStaticTokenVerifier({ [token]: { principal: 'operator@example.org', roles: ['admin'] } }),
+    });
+    const { port } = await hub.listen(0, '127.0.0.1');
+    const peer = createGatewayConnector({
+      machineId: 'expiry-provider', endpoints: [`ws://127.0.0.1:${port}/gw`], auth: { scheme: 'bearer', token },
+    });
+    const client = createGatewayControlClient({ connector: peer });
+    try {
+      await peer.start();
+      pools.upsertProfile({ profileId: 'queued-resume', tier: 'C', estimatedCostUsd: 1 });
+      const operations = [];
+      let openContinuation = false;
+      await peer.registerProvider({
+        service: 'compute-driver', role: 'cloud-vm',
+        onStream: async stream => {
+          if (openContinuation) clock += 1_000;
+          stream.onData(chunk => {
+            const { op } = JSON.parse(chunk.toString('utf8'));
+            operations.push(op);
+            stream.write(Buffer.from(`${JSON.stringify({ ok: true, result: { status: 'awaiting-interactive' } })}\n`));
+          });
+          return { ok: true };
+        },
+      });
+      const { resumeToken, intent } = await client.call('compute.provision', {
+        profileId: 'queued-resume', idempotencyKey: 'queue-key', ttlSec: 60,
+      });
+      clock = Date.parse(intent.expiresAt) - 500;
+      openContinuation = true;
+      await assert.rejects(client.call('compute.provision', { profileId: 'queued-resume', resumeToken }), {
+        code: 'expired', message: /before sending/u,
+      });
+      assert.deepEqual(operations, ['compute.create']);
+      assert.equal(pools.listIntents()[0].providerOperation, null);
+    } finally {
+      client.close();
+      await peer.close();
+      await hub.close();
+      stateStore.close();
+      pools.close();
+    }
+  });
+
   test('[os-boundary] allocator lookup recovers a surviving compute worktree after restart', async t => {
     const dir = mkdtempSync(join(tmpdir(), 'wt-'));
     const repo = join(dir, 'r');
@@ -1485,6 +1574,64 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     assert.equal(newPool.listIntents()[0].status, 'ready');
   });
 
+  test('[os-boundary] successor cleanup requires proof that the persisted create or resume operation settled', async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'op-'));
+    const path = join(dir, 'pools.sqlite');
+    const outgoing = openComputePoolStore(path);
+    const successor = openComputePoolStore(path);
+    t.after(() => {
+      outgoing.close();
+      successor.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+    const profileId = 'handover-provider-operation';
+    outgoing.upsertProfile({ profileId, tier: 'C', estimatedCostUsd: 1, cleanupPreauthorized: true });
+    let writable = true;
+    const assertWritable = () => {
+      if (!writable) throw new StateStoreError('concurrent-writer', 'Writer lease expired');
+    };
+    const waiting = await outgoing.provisionCompute({
+      profileId, idempotencyKey: 'resume-source',
+      driver: { create: async () => ({ status: 'awaiting-interactive', providerHandle: 'resume-vm' }) },
+    });
+    const operations = ['create', 'resume'].map(kind => ({ kind, entered: Promise.withResolvers(), result: Promise.withResolvers() }));
+    const [creating, resuming] = operations;
+    const pending = [
+      outgoing.provisionCompute({
+        profileId, idempotencyKey: 'new-create', assertWritable,
+        driver: { create: ({ operationId }) => { creating.entered.resolve(operationId); return creating.result.promise; } },
+      }),
+      outgoing.provisionCompute({
+        profileId, resumeToken: waiting.resumeToken, assertWritable,
+        driver: { resumeInteractive: ({ operationId }) => { resuming.entered.resolve(operationId); return resuming.result.promise; } },
+      }),
+    ].map(result => assert.rejects(result, { code: 'concurrent-writer' }));
+    const operationIds = await Promise.all(operations.map(op => op.entered.promise));
+    writable = false;
+    const deleteProvisional = t.mock.fn(async () => {});
+    const reconcile = (settledOperationId) => successor.reconcileProvisionalIntents({
+      profileId, deleteProvisional,
+      lookupByCorrelation: async ({ intent }) => ({
+        state: 'stopped', unused: true, providerHandle: intent.providerHandle || 'create-vm',
+        ...(settledOperationId ? { operationsSettled: true, settledOperationId: settledOperationId(intent) } : {}),
+      }),
+    });
+    try {
+      const markerIds = successor.listIntents({ profileId }).map(i => i.providerOperation.operationId);
+      assert.deepEqual(new Set(markerIds), new Set(operationIds));
+      await reconcile();
+      await reconcile(() => 'stale-operation');
+      assert.equal(deleteProvisional.mock.callCount(), 0);
+      assert.equal(successor.listIntents({ profileId, unresolvedOnly: true }).length, 2);
+    } finally {
+      for (const op of operations) op.result.resolve({ status: 'ready', providerHandle: `${op.kind}-vm` });
+      await Promise.all(pending);
+    }
+    const settled = await reconcile(intent => intent.providerOperation.operationId);
+    assert.equal(settled.cleanedUp.length, 2);
+    assert.equal(deleteProvisional.mock.callCount(), 2);
+  });
+
   test('[os-boundary] compute control rejects stale writes and leaves interrupted lease operations resumable', async t => {
     const dir = mkdtempSync(join(tmpdir(), 'ap-lease-handover-'));
     let clock = Date.now();
@@ -1617,6 +1764,7 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     const result = await pools.reconcileProvisionalIntents({
       lookupByCorrelation: async ({ intent }) => ({
         exists: true, state: intent.providerHandle === 'recorded-running' ? 'running' : 'stopped',
+        operationsSettled: true, settledOperationId: intent.providerOperation.operationId,
       }),
     });
     assert.equal(result.reconciledCount, 2);

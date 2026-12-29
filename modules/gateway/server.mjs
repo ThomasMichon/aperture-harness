@@ -382,9 +382,9 @@ export function createGatewayHub({
       opened.stream.onClose(() => { if (!settled) parseReply(Buffer.concat(chunks)); });
       let requestBytes;
       try {
+        requestBytes = Buffer.from(`${JSON.stringify(payload)}\n`, 'utf8');
         assertComputeWritable();
         beforeSend?.();
-        requestBytes = Buffer.from(`${JSON.stringify(payload)}\n`, 'utf8');
       } catch (err) {
         finish(preSendError(err));
         return;
@@ -567,8 +567,13 @@ export function createGatewayHub({
       const callOpts = { service: liveProv.service, role: liveProv.role, machineId: liveProv.machineId, actor };
       const call = (payload, requiredCapability = null) => callComputeDriverProvider({
         ...callOpts, payload, requiredCapability,
-        beforeSend: () => assertComputeEngineAllowed(boundEngine, liveProv.machineId),
-        classifyPreSend: payload.op === 'compute.create',
+        beforeSend: () => {
+          assertComputeEngineAllowed(boundEngine, liveProv.machineId);
+          if (payload.op === 'compute.resume' && !(Date.parse(payload.intent?.expiresAt) > Date.now())) {
+            throw new StateStoreError('expired', 'Interactive compute intent expired before sending the continuation');
+          }
+        },
+        classifyPreSend: payload.op === 'compute.create' || payload.op === 'compute.resume',
       });
       const instancePayload = (op, req) => {
         const inst = req?.instanceId && activeComputePoolStore ? activeComputePoolStore.getInstance(req.instanceId) : null;

@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
+import { ComputeCreateNotSentError } from './compute-pools.mjs';
 import { StateStoreError } from './state-store.mjs';
 
 export const AUTONOMOUS_OCI_ENGINES = ['podman', 'docker', 'nerdctl'];
@@ -72,10 +73,19 @@ export function createLocalOciDriver({ engine, machineId, assertWritable, podman
       ...(immutableImage.test(item.Config?.Image || '') ? { imageDigest: item.Config.Image } : {}),
     };
   }
+  function validateCreate(profile) {
+    const image = profile.imageDigest ?? profile.image;
+    if (typeof image !== 'string' || !immutableImage.test(image)) {
+      throw new ComputeCreateNotSentError(new StateStoreError('invalid-input',
+        'Autonomous OCI compute requires a locally available image pinned by SHA-256 digest'));
+    }
+    return image;
+  }
   return {
     driverRole: `builtin-oci-${engine}${engine === 'podman' && podmanConnection ? `:${podmanConnection}` : ''}`,
     providerMachineId: machineId,
     lookupByCorrelation,
+    validateCreate,
     async stopAttributablePids({ correlationId, instanceId, leaseId, fenceToken, pids }) {
       if (instanceId !== nameFor(correlationId) || !leaseId || !fenceToken
         || !Array.isArray(pids) || !pids.every(pid => Number.isSafeInteger(pid) && pid > 0)) {
@@ -100,12 +110,15 @@ export function createLocalOciDriver({ engine, machineId, assertWritable, podman
       }
     },
     async create({ profile, correlationId }) {
-      const image = profile.imageDigest ?? profile.image;
-      if (typeof image !== 'string' || !immutableImage.test(image)) {
-        throw new StateStoreError('invalid-input', 'Autonomous OCI compute requires a locally available image pinned by SHA-256 digest');
+      const image = validateCreate(profile);
+      let name;
+      let existing;
+      try {
+        name = nameFor(correlationId);
+        existing = await lookupByCorrelation({ correlationId });
+      } catch (err) {
+        throw new ComputeCreateNotSentError(err);
       }
-      const name = nameFor(correlationId);
-      const existing = await lookupByCorrelation({ correlationId });
       if (existing.state === 'running') return { ...existing, imageDigest: image };
       try {
         if (existing.exists) {
