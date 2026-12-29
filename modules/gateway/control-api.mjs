@@ -3304,7 +3304,14 @@ export function createControlPlane({
             profiles: pools.listProfiles(),
             instances: pools.listInstances(params),
             intents: pools.listIntents({}).map(intent => {
-              if (admin || intent.actor === actor.principal) return intent;
+              if (admin || intent.actor === actor.principal) {
+                try {
+                  assertMachineAuthorized(intent.providerMachineId, actor, admin);
+                  return intent;
+                } catch (err) {
+                  if (err?.code !== 'forbidden') throw err;
+                }
+              }
               const { resumeToken, interactivePrompt, profileSnapshot, ...summary } = intent;
               return summary;
             }),
@@ -3322,6 +3329,7 @@ export function createControlPlane({
             ...params,
             actor: actor.principal,
             operatorGrant: Boolean(params.operatorGrant && admin),
+            assertWritable: () => store.assertWritable(),
             resolveDriver: intent => {
               const { providerMachineId = null, driverRole = null } = intent || {};
               if (providerMachineId) assertMachineAuthorized(providerMachineId, actor, admin);
@@ -3330,6 +3338,8 @@ export function createControlPlane({
               return driver;
             },
           });
+          const intentMachine = result.intent?.providerMachineId || result.instance?.metadata?.providerMachineId;
+          if (intentMachine) assertMachineAuthorized(intentMachine, actor, admin);
           emitChange('compute.provisioned', { profileId: params.profileId, status: result.status });
           break;
         }
@@ -3820,10 +3830,10 @@ export function createGatewayControlClient({
   async function call(op, params = {}, callOpts = {}) {
     const t = await ensureTransport();
     const id = randomUUID();
-    // Shared release may make two serial provider calls: PID cleanup and teardown.
-    const defaultOpTimeout = op === 'compute.lease.release'
+    // Provision retries and shared release can each make two serial provider calls.
+    const defaultOpTimeout = op === 'compute.provision' || op === 'compute.lease.release'
       ? Math.max(timeoutMs, 125_000)
-      : ['venues.provision', 'venue.commission', 'compute.provision', 'compute.lease.exclusive', 'compute.lease.subvenue', 'rollout.pause', 'rollout.resume'].includes(op)
+      : ['venues.provision', 'venue.commission', 'compute.lease.exclusive', 'compute.lease.subvenue', 'rollout.pause', 'rollout.resume'].includes(op)
       ? Math.max(timeoutMs, 65_000)
       : (op === 'sessions.send' && params.wait === true)
         ? Math.max(timeoutMs, (Number.isInteger(params.timeoutMs) ? params.timeoutMs : 60_000) + 10_000)

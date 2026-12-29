@@ -34,6 +34,8 @@ function loadDatabaseSync() {
 export const COMPUTE_POOL_SCHEMA_VERSION = 1;
 
 const ALLOWED_TIERS = new Set(['A', 'B', 'C']);
+const UNRESOLVED_INTENT_STATUSES = ['pending-create', 'awaiting-interactive', 'billing-exception', 'cleaning-up'];
+const UNRESOLVED_INTENT_FILTER = `status IN (${UNRESOLVED_INTENT_STATUSES.map(() => '?').join(', ')})`;
 const ALLOWED_ENGINES = new Set(['worktree', 'podman', 'docker', 'nerdctl', 'codespace', 'cloud-vm']);
 const SAFE_ID_RE = /^[a-z0-9][a-z0-9._:-]{0,127}$/iu;
 const SAFE_VAULT_BINDING_RE = /^[a-z0-9][a-z0-9._:/@-]{1,127}$/iu;
@@ -149,6 +151,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
+    CREATE INDEX IF NOT EXISTS idx_compute_intents_status_profile ON compute_intents(status, profile_id);
 
     CREATE TABLE IF NOT EXISTS compute_instances (
       instance_id TEXT PRIMARY KEY,
@@ -381,13 +384,22 @@ export function openComputePoolStore(dbPath = ':memory:', {
     }));
   }
 
-  function listIntents({ status = null, profileId = null } = {}) {
+  function listIntents({ status = null, profileId = null, unresolvedOnly = false } = {}) {
     const clauses = [];
     const params = [];
     if (status) { clauses.push('status = ?'); params.push(status); }
+    if (unresolvedOnly) {
+      clauses.push(UNRESOLVED_INTENT_FILTER);
+      params.push(...UNRESOLVED_INTENT_STATUSES);
+    }
     if (profileId) { clauses.push('profile_id = ?'); params.push(profileId); }
     const sql = `SELECT doc_json FROM compute_intents${clauses.length ? ` WHERE ${clauses.join(' AND ')}` : ''} ORDER BY created_at ASC`;
     return db.prepare(sql).all(...params).map(r => JSON.parse(String(r.doc_json)));
+  }
+
+  function listUnresolvedIntentProfileIds() {
+    return db.prepare(`SELECT DISTINCT profile_id FROM compute_intents WHERE ${UNRESOLVED_INTENT_FILTER}`)
+      .all(...UNRESOLVED_INTENT_STATUSES).map(row => row.profile_id);
   }
 
   function saveIntent(doc) {
@@ -594,10 +606,12 @@ export function openComputePoolStore(dbPath = ':memory:', {
     operatorGrant = false,
     driver = null,
     resolveDriver = null,
+    assertWritable = () => {},
     trustScope = null,
     dataScope = null,
     credentialScope = null,
   }, profile, safeActor, rawIdemKey, scopedIdemKey) {
+    assertWritable();
     const requestedScopes = { trustScope, dataScope, credentialScope };
     let retryOf = null;
     const getDriver = intent => {
@@ -652,6 +666,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
               if (Date.parse(matchingByToken.expiresAt) <= nowMs()) {
                 throw makeError('expired', `Compute intent "${matchingByToken.intentId}" has expired and can no longer be resumed`);
               }
+              assertWritable();
               const resRes = await resumeDriver.resumeInteractive({
                 intent: structuredClone(matchingByToken),
                 resumeToken: tokStr,
@@ -663,6 +678,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
                   ...effectiveScopes({}, matchingByToken),
                 }),
               });
+              assertWritable();
               return applyInteractiveResumeResult({ intent: matchingByToken, resRes, profile }) || replayIntent(matchingByToken);
             } finally {
               releaseLiveIntentGuard(matchingByToken.intentId);
@@ -706,6 +722,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
           } finally {
             releaseLiveIntentGuard(existingIntent.intentId);
           }
+          assertWritable();
           const refreshedRow = db.prepare('SELECT doc_json FROM compute_intents WHERE intent_id = ?').get(existingIntent.intentId);
           if (isLiveIntentGuarded(existingIntent.intentId) || refreshedRow?.doc_json !== existingRow.doc_json) {
             return replayIntent(refreshedRow ? JSON.parse(String(refreshedRow.doc_json)) : existingIntent);
@@ -789,6 +806,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
       } finally {
         releaseLiveIntentGuard(intentId);
       }
+      assertWritable();
       if (!createdMeta || typeof createdMeta !== 'object' || ![createdMeta.instanceId, createdMeta.providerHandle].some(usableProviderReference)) {
         throw makeError('driver-failed', `Tier A driver for "${profile.profileId}" returned neither instanceId nor providerHandle`);
       }
@@ -930,6 +948,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
     } finally {
       releaseLiveIntentGuard(intentId);
     }
+    assertWritable();
 
     if (!createRes || typeof createRes !== 'object') {
       throw makeError('driver-failed', `Compute driver for "${profile.profileId}" returned empty creation response; provisional intent "${intentId}" remains reconcilable`);
@@ -988,14 +1007,13 @@ export function openComputePoolStore(dbPath = ':memory:', {
     profileId = null,
     lookupByCorrelation,
     deleteProvisional = null,
+    assertWritable = () => {},
   } = {}) {
     if (typeof lookupByCorrelation !== 'function') {
       throw makeError('invalid-input', 'reconcileProvisionalIntents requires lookupByCorrelation({ correlationId, intent })');
     }
-    const pending = listIntents({ profileId }).filter(i =>
-      (i.status === 'pending-create' || i.status === 'awaiting-interactive' || i.status === 'billing-exception' || i.status === 'cleaning-up')
-      && !isLiveIntentGuarded(i.intentId),
-    );
+    assertWritable();
+    const pending = listIntents({ profileId, unresolvedOnly: true }).filter(i => !isLiveIntentGuarded(i.intentId));
     const resumed = [];
     const cleanedUp = [];
     const billingExceptions = [];
@@ -1003,6 +1021,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
     const errors = [];
 
     for (const intent of pending) {
+      assertWritable();
       if (isLiveIntentGuarded(intent.intentId)) continue;
       const profile = getProfile(intent.profileId);
       let found;
@@ -1017,10 +1036,11 @@ export function openComputePoolStore(dbPath = ':memory:', {
         });
         continue;
       }
+      assertWritable();
       if (isLiveIntentGuarded(intent.intentId)) continue;
       const current = db.prepare('SELECT doc_json FROM compute_intents WHERE intent_id = ?').get(intent.intentId);
       if (current?.doc_json !== JSON.stringify(intent)) continue;
-      const reconcilableStatuses = ['pending-create', 'awaiting-interactive', 'billing-exception', 'cleaning-up'];
+      const reconcilableStatuses = UNRESOLVED_INTENT_STATUSES;
       const expired = Date.parse(intent.expiresAt) <= nowMs();
       if (!found) continue;
       if (found.exists === false) {
@@ -1033,6 +1053,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
         continue;
       }
 
+      const providerHandle = [found.providerHandle, found.instanceId, intent.providerHandle].find(usableProviderReference) || null;
       const healthyAndUsable = intent.status !== 'billing-exception' && intent.status !== 'cleaning-up' && found.state === 'running' && !expired && found.unused !== true;
       if (healthyAndUsable) {
         try {
@@ -1054,7 +1075,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
       // Keep unexpired VMs that are still starting/provisioning pending rather than permanently failing them!
       if (intent.status !== 'billing-exception' && !expired && (found.state === 'starting' || found.state === 'pending' || found.state === 'provisioning')) {
         saveIntentIfStatusIn(intent, ['pending-create', 'awaiting-interactive'], {
-          providerHandle: found.providerHandle || found.instanceId || intent.providerHandle || null,
+          providerHandle,
         });
         continue;
       }
@@ -1062,7 +1083,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
       // Preserve unexpired awaiting-interactive intents when the VM is stopped unless explicitly flagged unused!
       if (intent.status === 'awaiting-interactive' && !expired && found.state === 'stopped' && found.unused !== true) {
         saveIntentIfStatusIn(intent, 'awaiting-interactive', {
-          providerHandle: found.providerHandle || found.instanceId || intent.providerHandle || null,
+          providerHandle,
         });
         continue;
       }
@@ -1070,14 +1091,16 @@ export function openComputePoolStore(dbPath = ':memory:', {
       // Automatic deletion requires BOTH cleanupPreauthorized AND positive `found.unused === true`
       // identification, AND atomically claiming status='cleaning-up' BEFORE deleting so an interactive
       // resume or adoption can NEVER race with VM deletion!
-      if (found.unused === true && intent.cleanupPreauthorized && typeof deleteProvisional === 'function') {
+      if (found.unused === true && providerHandle && intent.cleanupPreauthorized && typeof deleteProvisional === 'function') {
         const claimedForDelete = saveIntentIfStatusIn(intent, reconcilableStatuses, {
           status: 'cleaning-up',
-          providerHandle: found.providerHandle || found.instanceId,
+          providerHandle,
         });
         if (!claimedForDelete) continue;
+        assertWritable();
         try {
-          await deleteProvisional({ providerHandle: found.providerHandle || found.instanceId, correlationId: intent.correlationId, intent: claimedForDelete });
+          await deleteProvisional({ providerHandle, correlationId: intent.correlationId, intent: claimedForDelete });
+          assertWritable();
           const cleaned = saveIntentIfStatusIn(claimedForDelete, 'cleaning-up', {
             status: 'cleaned-up',
             cleanedAt: currentIso(),
@@ -1085,6 +1108,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
           if (cleaned) cleanedUp.push(cleaned);
           continue;
         } catch (delErr) {
+          assertWritable();
           const ex = saveIntentIfStatusIn(claimedForDelete, 'cleaning-up', {
             status: 'billing-exception',
             billingException: intent.billingException || {
@@ -1108,7 +1132,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
       // Not preauthorized for automatic deletion -> surface ONE actionable billing exception!
       const ex = saveIntentIfStatusIn(intent, reconcilableStatuses, {
         status: 'billing-exception',
-        providerHandle: found.providerHandle || found.instanceId,
+        providerHandle,
         billingException: {
           reason: expired ? 'Provisional cloud VM expired without preauthorized cleanup' : `Orphaned provisional VM found in state "${found.state || 'unknown'}"`,
           providerState: found.state || 'unknown',
@@ -1725,6 +1749,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
     getInstance,
     listInstances,
     listIntents,
+    listUnresolvedIntentProfileIds,
     provisionCompute,
     reconcileProvisionalIntents,
     acquireExclusiveLease,

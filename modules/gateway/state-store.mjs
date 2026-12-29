@@ -1152,6 +1152,7 @@ export function createGatewayStateStore({
     get standby() { return inStandby; },
     get readOnly() { return readOnly; },
 
+    assertWritable,
     summary,
     createBackup,
     promoteToWriter,

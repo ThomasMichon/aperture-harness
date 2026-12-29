@@ -648,6 +648,8 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     const token = 'compute-test-token';
     const readerToken = 'compute-reader-token';
     const readerOwnerToken = 'compute-reader-owner-token';
+    const restrictedAdminToken = 'compute-restricted-admin-token';
+    const restrictedOwnerToken = 'compute-restricted-owner-token';
     const hub = createGatewayHub({
       computePoolStore: store,
       stateStore,
@@ -655,6 +657,8 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
         [token]: { principal: 'operator@example.org', roles: ['admin'] },
         [readerToken]: { principal: 'reader@example.org', roles: ['readonly'] },
         [readerOwnerToken]: { principal: 'operator@example.org', roles: ['readonly'] },
+        [restrictedAdminToken]: { principal: 'operator@example.org', roles: ['admin'], allowedMachines: ['restricted-admin-machine'] },
+        [restrictedOwnerToken]: { principal: 'operator@example.org', roles: ['readonly'], allowedMachines: ['restricted-owner-machine'] },
       }),
     });
     const { port } = await hub.listen(0, '127.0.0.1');
@@ -677,8 +681,15 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     });
     const readerControl = createGatewayControlClient({ connector: reader });
     const ownerControl = createGatewayControlClient({ connector: readerOwner });
+    const restrictedConnectors = [
+      ['restricted-admin-machine', restrictedAdminToken],
+      ['restricted-owner-machine', restrictedOwnerToken],
+    ].map(([machineId, token]) => createGatewayConnector({
+      machineId, endpoints: [`ws://127.0.0.1:${port}/gw`], auth: { scheme: 'bearer', token },
+    }));
+    const restrictedClients = restrictedConnectors.map(connector => createGatewayControlClient({ connector }));
     try {
-      await Promise.all([connector.start(), reader.start(), readerOwner.start()]);
+      await Promise.all([connector, reader, readerOwner, ...restrictedConnectors].map(peer => peer.start()));
       const ops = [];
       const profileId = 'changing-profile';
       const driverRole = 'cloud-vm';
@@ -686,9 +697,14 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
       await assert.rejects(reader.registerProvider({
         service: 'compute-driver', role: driverRole, onStream: async () => ({ ok: true }),
       }), /not authorized/u);
+      let staleCalls = 0;
+      await connector.registerProvider({
+        service: 'compute-driver', role: driverRole, generation: 1,
+        onStream: async () => { staleCalls += 1; return { ok: false, message: 'Stale driver' }; },
+      });
       for (const role of [driverRole, 'replacement-driver']) {
         await connector.registerProvider({
-          service: 'compute-driver', role, generation: 1, capabilities: ['compute.subvenue/1'],
+          service: 'compute-driver', role, generation: 2, capabilities: ['compute.subvenue/1'],
           onStream: async stream => {
             let request = '';
             stream.onData(chunk => {
@@ -724,6 +740,13 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
       const { intents: [ownerIntent] } = await ownerControl.call('compute.pools.list');
       assert.equal(ownerIntent.resumeToken, waiting.resumeToken);
       assert.equal(ownerIntent.interactivePrompt, 'Continue enrollment');
+      for (const client of restrictedClients) {
+        const { intents: [intent] } = await client.call('compute.pools.list');
+        assert.equal(intent.intentId, waiting.intent.intentId);
+        assert.equal(Object.hasOwn(intent, 'resumeToken'), false);
+        assert.equal(Object.hasOwn(intent, 'interactivePrompt'), false);
+      }
+      await assert.rejects(restrictedClients[0].call('compute.provision', { profileId, idempotencyKey: 'provision-key' }), { code: 'forbidden' });
       store.upsertProfile({
         profileId, engine: 'codespace', driver: 'replacement-driver',
         trustScope: 'edited-trust', dataScope: 'edited-data', credentialScope: 'edited-credentials', imageDigest: 'sha256:edited',
@@ -767,11 +790,13 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
       assert.equal(ops[5].workspacePath, sub.lease.workspacePath);
       assert.equal(ops[6].assignedPort, sub.lease.assignedPort);
       assert.equal(ops[6].preserveWorkspace, true);
+      assert.equal(staleCalls, 0);
     } finally {
       control.close();
       readerControl.close();
       ownerControl.close();
-      await Promise.all([connector.close(), reader.close(), readerOwner.close()]);
+      for (const client of restrictedClients) client.close();
+      await Promise.all([connector, reader, readerOwner, ...restrictedConnectors].map(peer => peer.close()));
       await hub.close();
       stateStore.close();
       store.close();
@@ -788,10 +813,11 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     await store.provisionCompute({
       profileId,
       idempotencyKey: 'startup-provisional',
-      driver: { providerMachineId, create: async () => ({ status: 'pending-create' }) },
+      driver: { providerMachineId, create: async () => ({ status: 'pending-create', providerHandle: 'recorded-vm' }) },
     });
     store.upsertProfile({ profileId, driver: 'replacement-driver' });
     const calls = [];
+    const deleted = [];
     const hub = createGatewayHub({
       computePoolStore: store,
       verifyAuth: async () => ({ ok: false }),
@@ -799,18 +825,106 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
         calls.push([id, binding]);
         if (binding?.driverRole !== driverRole || binding.providerMachineId !== providerMachineId) return null;
         return {
-          lookupByCorrelation: async () => ({ state: 'stopped', unused: true, providerHandle: 'unused-vm' }),
-          deleteProvisional: async () => {},
+          lookupByCorrelation: async () => ({ state: 'stopped', unused: true }),
+          deleteProvisional: async req => { deleted.push(req.providerHandle); },
         };
       },
     });
     try {
       await new Promise(resolve => setImmediate(resolve));
       assert.deepEqual(calls, Array.from({ length: 2 }, () => [profileId, { providerMachineId, driverRole }]));
+      assert.deepEqual(deleted, ['recorded-vm']);
       assert.equal(store.listIntents({ profileId })[0].status, 'cleaned-up');
     } finally {
       await hub.close();
     }
+  });
+
+  test('an outgoing writer cannot claim cleanup while the new writer continues enrollment', async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'ap-pools-handover-'));
+    const statePath = join(dir, 'state.json');
+    const poolPath = join(dir, 'pools.sqlite');
+    let clock = Date.now();
+    const stateOpts = { statePath, lockTtlMs: 900, lockNowMs: () => clock };
+    const outgoing = createGatewayStateStore(stateOpts);
+    const incoming = createGatewayStateStore({ ...stateOpts, standby: true });
+    const oldPool = openComputePoolStore(poolPath);
+    const newPool = openComputePoolStore(poolPath);
+    t.after(() => {
+      incoming.close();
+      outgoing.close();
+      newPool.close();
+      oldPool.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+    const profileId = 'handover-enrollment';
+    oldPool.upsertProfile({ profileId, tier: 'C', estimatedCostUsd: 1, cleanupPreauthorized: true });
+    const waiting = await oldPool.provisionCompute({
+      profileId,
+      idempotencyKey: 'handover',
+      driver: { create: async () => ({ status: 'awaiting-interactive', providerHandle: 'handover-vm' }) },
+    });
+    const lookup = Promise.withResolvers();
+    const enrollment = Promise.withResolvers();
+    const deleteProvisional = t.mock.fn(async () => {});
+    const sweeping = oldPool.reconcileProvisionalIntents({
+      lookupByCorrelation: () => lookup.promise, deleteProvisional, assertWritable: outgoing.assertWritable,
+    });
+    const fenced = assert.rejects(sweeping, { code: 'concurrent-writer' });
+    clock += 1_000;
+    incoming.promoteToWriter();
+    const resumed = newPool.provisionCompute({
+      profileId,
+      resumeToken: waiting.resumeToken,
+      driver: { resumeInteractive: () => enrollment.promise },
+      assertWritable: incoming.assertWritable,
+    });
+    try {
+      lookup.resolve({ state: 'stopped', unused: true });
+      await fenced;
+      assert.equal(deleteProvisional.mock.callCount(), 0);
+      assert.equal(newPool.listIntents()[0].status, 'awaiting-interactive');
+    } finally {
+      enrollment.resolve({ status: 'ready', providerHandle: 'handover-vm' });
+      await resumed;
+    }
+    assert.equal(newPool.listIntents()[0].status, 'ready');
+  });
+
+  test('maintenance lists only unresolved profiles and never loads terminal documents', async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'ap-pools-maintenance-'));
+    const path = join(dir, 'pools.sqlite');
+    const pools = openComputePoolStore(path);
+    t.after(() => {
+      pools.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+    pools.upsertProfile({ profileId: 'historical' });
+    await pools.provisionCompute({
+      profileId: 'historical', driver: { create: async () => ({ instanceId: 'completed' }) },
+    });
+    pools.upsertProfile({ profileId: 'unresolved', tier: 'C', estimatedCostUsd: 1, cleanupPreauthorized: true });
+    for (const [idempotencyKey, providerHandle] of [['adopt', 'recorded-running'], ['manual', 'recorded-manual']]) {
+      await pools.provisionCompute({
+        profileId: 'unresolved', idempotencyKey,
+        driver: { create: async () => ({ status: 'pending-create', providerHandle }) },
+      });
+    }
+    const sql = new DatabaseSync(path);
+    try {
+      sql.exec("UPDATE compute_intents SET doc_json = 'invalid history' WHERE status = 'ready'");
+    } finally {
+      sql.close();
+    }
+    assert.deepEqual(pools.listUnresolvedIntentProfileIds(), ['unresolved']);
+    const result = await pools.reconcileProvisionalIntents({
+      lookupByCorrelation: async ({ intent }) => ({
+        exists: true, state: intent.providerHandle === 'recorded-running' ? 'running' : 'stopped',
+      }),
+    });
+    assert.equal(result.reconciledCount, 2);
+    assert.equal(result.resumed[0].instance.providerHandle, 'recorded-running');
+    assert.equal(result.billingExceptions[0].providerHandle, 'recorded-manual');
   });
 
   test('only explicit absence permits a replacement, which uses the original provisioning inputs', async t => {
@@ -1053,11 +1167,16 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
         } }),
       },
     });
+
     t.after(() => client.close());
     const calls = Promise.allSettled(slowOps.map(op => client.call(op)));
     await sent.promise;
     t.mock.timers.tick(30_000);
-    for (const { id, op } of requests) receive(Buffer.from(`${JSON.stringify({ id, ok: true, result: op })}\n`));
+    const serial = op => op === 'compute.provision' || op === 'compute.lease.release';
+    const reply = ({ id, op }) => receive(Buffer.from(`${JSON.stringify({ id, ok: true, result: op })}\n`));
+    requests.filter(({ op }) => !serial(op)).forEach(reply);
+    t.mock.timers.tick(89_000);
+    requests.filter(({ op }) => serial(op)).forEach(reply);
     assert.deepEqual(await calls, requests.map(({ op }) => ({ status: 'fulfilled', value: op })));
   });
 });

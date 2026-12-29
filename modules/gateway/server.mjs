@@ -181,13 +181,20 @@ export function createGatewayHub({
 
   // Opens a Hub-initiated multiplexed stream to a live registered provider (used for
   // active connection probing, Host acknowledgement, and direct Hub AHP WebSocket proxying).
-  function openHubStream({ service, role = null, machineId = null, actor = null, timeoutMs = 5000 }) {
+  function openHubStream({ service, role = null, machineId = null, actor = null, timeoutMs = 5000, requiredCapability = null }) {
     const providerReg = findProvider({ service, role, machineId });
     if (!providerReg || providerReg.builtin) {
       return Promise.resolve({
         ok: false,
         code: 'provider-not-found',
         message: `No live provider for service="${service}"${role ? ` role="${role}"` : ''}${machineId ? ` machine="${machineId}"` : ''}`,
+      });
+    }
+    if (requiredCapability && !providerReg.capabilities.includes(requiredCapability)) {
+      return Promise.resolve({
+        ok: false,
+        code: 'provider-capability-unavailable',
+        message: `Provider "${service}" does not support "${requiredCapability}"`,
       });
     }
     if (Array.isArray(actor?.allowedMachines) && actor.allowedMachines.length > 0 && !actor.allowedMachines.includes('*')) {
@@ -305,9 +312,13 @@ export function createGatewayHub({
 
   const MAX_COMPUTE_DRIVER_REPLY_BYTES = 128 * 1024;
 
-  async function callComputeDriverProvider({ service = 'compute-driver', role = null, machineId = null, actor = null, payload, timeoutMs = 30_000 }) {
+  const assertComputeWritable = () => activeStateStore?.assertWritable();
+
+  async function callComputeDriverProvider({
+    service = 'compute-driver', role = null, machineId = null, actor = null, payload, timeoutMs = 30_000, requiredCapability = null,
+  }) {
     const callerActor = actor || { principal: hubMachineId, roles: ['admin'] };
-    const opened = await openHubStream({ service, role, machineId, actor: callerActor, timeoutMs });
+    const opened = await openHubStream({ service, role, machineId, actor: callerActor, timeoutMs, requiredCapability });
     if (!opened?.ok) {
       throw new Error(opened?.message || `No live compute driver provider for "${service}"`);
     }
@@ -349,6 +360,7 @@ export function createGatewayHub({
       });
       opened.stream.onClose(() => { if (!settled) parseReply(Buffer.concat(chunks)); });
       try {
+        assertComputeWritable();
         opened.stream.write(Buffer.from(`${JSON.stringify(payload)}\n`, 'utf8'));
       } catch (err) {
         finish(err);
@@ -375,11 +387,12 @@ export function createGatewayHub({
       // A stored role takes precedence over the current profile.
       const role = driverRole || profile?.driver || profile?.engine;
       if (!role) return null;
-      const candidates = listProviders({ service: 'compute-driver', role })
-        .filter(p => isProviderMachineAllowedForActor(p.machineId, actor));
-      const liveProv = providerMachineId
-        ? candidates.find(p => p.machineId === providerMachineId) || null
-        : (candidates[0] || null);
+      const liveProv = findProvider({
+        service: 'compute-driver',
+        role,
+        machineId: providerMachineId,
+        predicate: reg => isProviderMachineAllowedForActor(reg.machineId, actor),
+      });
       if (!liveProv) return null;
       const callOpts = { service: liveProv.service, role: liveProv.role, machineId: liveProv.machineId, actor };
       const instancePayload = (op, req) => {
@@ -399,8 +412,12 @@ export function createGatewayHub({
         resumeInteractive: (req) => callComputeDriverProvider({ ...callOpts, payload: { op: 'compute.resume', ...req } }),
         deleteProvisional: (req) => callComputeDriverProvider({ ...callOpts, payload: { op: 'compute.delete', ...req } }),
         ...(liveProv.capabilities.includes('compute.subvenue/1') ? {
-          createSubVenue: (req) => callComputeDriverProvider({ ...callOpts, payload: instancePayload('compute.createSubVenue', req) }),
-          releaseSubVenue: (req) => callComputeDriverProvider({ ...callOpts, payload: instancePayload('compute.releaseSubVenue', req) }),
+          createSubVenue: (req) => callComputeDriverProvider({
+            ...callOpts, requiredCapability: 'compute.subvenue/1', payload: instancePayload('compute.createSubVenue', req),
+          }),
+          releaseSubVenue: (req) => callComputeDriverProvider({
+            ...callOpts, requiredCapability: 'compute.subvenue/1', payload: instancePayload('compute.releaseSubVenue', req),
+          }),
         } : {}),
         stopAttributablePids: (req) => callComputeDriverProvider({ ...callOpts, payload: instancePayload('compute.stopPids', req) }),
         stopPriorProcesses: (req) => callComputeDriverProvider({ ...callOpts, payload: instancePayload('compute.stopPids', req) }),
@@ -411,11 +428,9 @@ export function createGatewayHub({
   function runComputeProvisionalReconciliation() {
     if (computeReconcileInFlight || !activeComputePoolStore) return;
     if (activeStateStore && (activeStateStore.closed || activeStateStore.standby || activeStateStore.readOnly)) return;
-    const pending = activeComputePoolStore.listIntents({})
-      .filter(i => i.status === 'pending-create' || i.status === 'awaiting-interactive' || i.status === 'billing-exception' || i.status === 'cleaning-up');
-    if (pending.length === 0) return;
+    const profileIds = activeComputePoolStore.listUnresolvedIntentProfileIds();
+    if (profileIds.length === 0) return;
     computeReconcileInFlight = true;
-    const profileIds = [...new Set(pending.map(i => i.profileId))];
     Promise.allSettled(profileIds.map(async (pid) => {
       const resolveIntentDriver = intent => effectiveGetComputeDriver(pid, {
         providerMachineId: intent.providerMachineId || null,
@@ -423,6 +438,7 @@ export function createGatewayHub({
       });
       await activeComputePoolStore.reconcileProvisionalIntents({
         profileId: pid,
+        assertWritable: assertComputeWritable,
         lookupByCorrelation: (req) => {
           const targetDrv = resolveIntentDriver(req.intent);
           if (typeof targetDrv?.lookupByCorrelation !== 'function') {
@@ -589,17 +605,17 @@ export function createGatewayHub({
     return true;
   }
 
-  function findProvider({ service, role = null, machineId = null }) {
+  function findProvider({ service, role = null, machineId = null, predicate = () => true }) {
     const matches = [];
-    if (builtinStateProvider && matchesFilter(builtinStateProvider, { service, role, machineId })) {
+    if (builtinStateProvider && matchesFilter(builtinStateProvider, { service, role, machineId }) && predicate(builtinStateProvider)) {
       matches.push(builtinStateProvider);
     }
-    if (builtinControlProvider && matchesFilter(builtinControlProvider, { service, role, machineId })) {
+    if (builtinControlProvider && matchesFilter(builtinControlProvider, { service, role, machineId }) && predicate(builtinControlProvider)) {
       matches.push(builtinControlProvider);
     }
     for (const reg of registrations.values()) {
       if (!matchesFilter(reg, { service, role, machineId })) continue;
-      if (!connections.has(reg.connId)) continue;
+      if (!connections.has(reg.connId) || !predicate(reg)) continue;
       matches.push(reg);
     }
     if (!matches.length) return null;
