@@ -574,6 +574,13 @@ export const CONTROL_OPERATIONS = Object.freeze([
     },
   },
   {
+    op: 'moderator.getPlanSweepCard',
+    mcpName: 'aperture_moderator_get_plan_sweep_card',
+    mutating: false,
+    description: 'Get the latest persisted Plan sweep Steering Card for operator review.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
     op: 'distiller.enqueue',
     mcpName: 'aperture_distiller_enqueue',
     mutating: true,
@@ -862,6 +869,15 @@ export function createControlPlane({
     store.assertWritable?.();
   }
 
+  const pressureLevels = ['normal', 'elevated', 'critical'];
+  async function readQuotaPressureLevel() {
+    const pressure = (await getQuotaPressureLevel?.()) ?? 'normal';
+    if (!pressureLevels.includes(pressure)) {
+      throw new StateStoreError('invalid-quota-pressure', 'Gateway returned an invalid quota pressure level');
+    }
+    return pressure;
+  }
+
   async function runModeratorSweep(params, actor) {
     assertMaintenanceWritable();
     const coordinator = getModeratorCoordinator?.();
@@ -870,6 +886,7 @@ export function createControlPlane({
     const result = await coordinator.runAntiGraveyardSweep({
       ...params,
       actor,
+      getQuotaPressureLevel: readQuotaPressureLevel,
       ...(dist ? {
         enqueueDistillationFn: job => dist.enqueueDistillation(job),
         listDistillationTopicKeysFn: () => dist.listTopicKeys?.(),
@@ -900,13 +917,11 @@ export function createControlPlane({
     assertMaintenanceWritable();
     const dist = getKnowledgeDistiller?.();
     if (!dist) throw new StateStoreError('not-found', 'Knowledge Distiller is not configured on this Gateway Hub');
-    const levels = ['normal', 'elevated', 'critical'];
-    const requested = levels.indexOf(quotaPressureLevel);
+    const requested = pressureLevels.indexOf(quotaPressureLevel);
     if (requested < 0) throw new StateStoreError('invalid-input', 'Invalid quotaPressureLevel');
-    const authoritative = levels.indexOf((await getQuotaPressureLevel?.()) ?? 'normal');
-    if (authoritative < 0) throw new StateStoreError('invalid-quota-pressure', 'Gateway returned an invalid quota pressure level');
+    const authoritative = pressureLevels.indexOf(await readQuotaPressureLevel());
     assertMaintenanceWritable();
-    return dist.processIdleBatch({ maxJobs, quotaPressureLevel: levels[Math.max(authoritative, requested)] });
+    return dist.processIdleBatch({ maxJobs, quotaPressureLevel: pressureLevels[Math.max(authoritative, requested)] });
   }
 
   function buildObservatorySnapshot(filter = {}) {
@@ -3443,6 +3458,11 @@ export function createControlPlane({
         case 'moderator.sweep': {
           if (!admin) throw new StateStoreError('forbidden', 'moderator.sweep requires admin/moderator authority');
           result = await runModeratorSweep(params, actor);
+          break;
+        }
+        case 'moderator.getPlanSweepCard': {
+          if (!admin) throw new StateStoreError('forbidden', 'moderator.getPlanSweepCard requires admin authority');
+          result = store.getPlanSweepCard?.() ?? null;
           break;
         }
         case 'distiller.enqueue': {

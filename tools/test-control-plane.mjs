@@ -242,7 +242,7 @@ test('[os-boundary] Discuss archival persists the job before acknowledgement and
   }
 });
 
-test('[os-boundary] bundled AHP Host routes decisions through its Vault-authenticated SDK, not a session', async () => {
+test('[os-boundary] bundled AHP Host routes decisions through its Vault-authenticated SDK, not a session', async (t) => {
   const tmp = makeTempDir('ap-ctrl-host-decisions-');
   const stateStore = createGatewayStateStore();
   const { hub, wsUrl } = await startFixtureHub(tmp, { stateStore, closeStateStore: true });
@@ -250,7 +250,16 @@ test('[os-boundary] bundled AHP Host routes decisions through its Vault-authenti
     machineId: 'host-box', endpoints: [wsUrl], auth: { scheme: 'bearer', token: 'tok-op' },
   });
   const ctrl = createGatewayControlClient({ connector: conn });
+  const concurrentCtrl = createGatewayControlClient({ connector: conn });
   const calls = [];
+  const decisionClients = [];
+  let clientCount = 0;
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const refreshStarted = Promise.withResolvers();
+  const resumeRefresh = Promise.withResolvers();
+  const secondDecisionReceived = Promise.withResolvers();
+  const refreshRequests = [];
   let refuseKnowledge = false;
   let duplicateOf = 'thread-b';
   let topicKey = 'writer-recovery';
@@ -261,23 +270,45 @@ test('[os-boundary] bundled AHP Host routes decisions through its Vault-authenti
       service: 'vault', role: 'user', generation: 1,
       onStream: makeJsonRpcProviderHandler(req => {
         assert.equal(req.op, 'token');
-        return { ok: true, token: 'test-copilot-token' };
+        return { ok: true, token: 'test-copilot-token', expiresAt: new Date(now + 180_000).toISOString() };
       }),
     });
+    const hostConnector = {
+      ...conn,
+      registerProvider(config) {
+        if (config.service !== 'custom-host-control') return conn.registerProvider(config);
+        return conn.registerProvider({ ...config, onStream: (stream, meta) => config.onStream({
+          ...stream,
+          onData: handler => stream.onData(chunk => {
+            handler(chunk);
+            if (chunk.toString().includes('concurrent decision during refresh')) {
+              setImmediate(secondDecisionReceived.resolve);
+            }
+          }),
+        }, meta) });
+      },
+    };
     host = await startProductionAhpHost({
-      connector: conn, hostId: 'host-1', machineId: 'host-box', controlService: 'custom-host-control',
+      connector: hostConnector, hostId: 'host-1', machineId: 'host-box', controlService: 'custom-host-control',
       workspace: join(tmp, 'workspace'), baseDir: join(tmp, 'host-state'),
       loadSdkPackages: async () => ({
         RuntimeConnection: { forDefault: () => ({}) },
         CopilotClient: class {
+          id = ++clientCount;
           constructor(config) { assert.equal(config.github.token, 'test-copilot-token'); }
           start() {}
-          stop() {}
+          async stop() {
+            if (this.id === 1) {
+              refreshStarted.resolve();
+              await resumeRefresh.promise;
+            }
+          }
           startAhpHost() { return { url: 'ws://127.0.0.1:1' }; }
           createSession() { assert.fail('Routing must not create a session'); }
           decisions = {
             ask: async (request) => {
               calls.push(request);
+              decisionClients.push(this.id);
               return { answers: request.questions.map(({ name, options }) => {
                 if (name === 'domainShard') return { name, kind: 'choice', value: 'platform', confidence: 0.95 };
                 if (name === 'classification') return { name, kind: 'choice', value: options.some(o => o.value === 'duplicate') ? 'duplicate' : 'actionable', confidence: 0.95 };
@@ -319,8 +350,24 @@ test('[os-boundary] bundled AHP Host routes decisions through its Vault-authenti
     duplicateOf = 'thread-other';
     await assert.rejects(triage(candidates), { code: 'invalid-router-output' });
     assert.deepEqual((await triage(payload)).decision, { classification: 'actionable', priorityBand: 'normal', duplicateOf: null });
+    const priorCalls = calls.length;
+    now += 61_000;
+    const startDecision = (control, text) => control.call('router.route', { eventType: 'domain-routing', payload: { text } });
+    const first = startDecision(ctrl, 'trigger credential refresh');
+    refreshRequests.push(first);
+    await Promise.race([refreshStarted.promise, first.then(() => assert.fail('Expected a credential refresh'))]);
+    const second = startDecision(concurrentCtrl, 'concurrent decision during refresh');
+    refreshRequests.push(second);
+    await Promise.race([secondDecisionReceived.promise, second.then(() => assert.fail('Decision finished before refresh'))]);
+    assert.equal(calls.length, priorCalls, 'Requests must not use the retiring client');
+    resumeRefresh.resolve();
+    await Promise.all(refreshRequests);
+    assert.deepEqual(decisionClients.slice(priorCalls), [2, 2]);
   } finally {
+    resumeRefresh.resolve();
+    await Promise.allSettled(refreshRequests);
     await host?.dispose();
+    concurrentCtrl.close();
     ctrl.close();
     await conn.close();
     await hub.close();
@@ -328,24 +375,27 @@ test('[os-boundary] bundled AHP Host routes decisions through its Vault-authenti
   }
 });
 
-test('Gateway runs recurring backend sweeps only on the writer and does not overlap scans', async (t) => {
+test('[os-boundary] writer-only recurring sweeps defer inference under pressure and persist Plan sweep cards', async (t) => {
   const start = Date.parse('2026-01-20T00:00:00.000Z');
   t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: start });
-  const store = createGatewayStateStore({ standby: true });
+  const tmp = makeTempDir('ap-plan-sweep-');
+  const statePath = join(tmp, 'state.json');
+  const store = createGatewayStateStore({ statePath, standby: true, flushMode: 'manual' });
   const threads = [
     { threadId: 'quiet-discuss', title: 'Discuss', mode: 'Discuss', updatedAt: '2026-01-01T00:00:00.000Z' },
     { threadId: 'quiet-plan', title: 'Plan', mode: 'Plan', executionRevision: 2, updatedAt: '2026-01-01T00:00:00.000Z' },
   ];
   const locks = [];
   const archived = [];
-  const cards = [];
   const errors = [];
+  let pressure = 'critical';
+  let modelCalls = 0;
   store.listThreads = () => new Promise(resolve => locks.push(() => resolve(threads)));
   store.archiveDiscussThread = ({ threadId }) => { archived.push(threadId); };
   const hub = createGatewayHub({
     stateStore: store, verifyAuth: async () => null, heartbeatTimeoutMs: 15_000, moderatorSweepIntervalMs: 10_000,
-    askDecisionHostFn: async () => ({ valuable: false }),
-    emitPlanSweepCardFn: card => { cards.push(card); return card; },
+    askDecisionHostFn: async () => { modelCalls += 1; return { valuable: false }; },
+    getQuotaPressureLevel: () => pressure,
     onStateError: err => { errors.push(err); },
   });
   const tick = async ms => {
@@ -362,16 +412,76 @@ test('Gateway runs recurring backend sweeps only on the writer and does not over
     assert.equal(locks.length, 1);
     locks.shift()();
     await tick(0);
-    assert.deepEqual(archived, ['quiet-discuss']);
-    assert.deepEqual(cards[0].targetRevisions, { 'quiet-plan': 2 });
+    assert.deepEqual(archived, []);
+    assert.equal(modelCalls, 0);
+    const readCard = () => {
+      const snapshot = createGatewayStateStore({ statePath, readOnly: true });
+      try { return snapshot.getPlanSweepCard(); }
+      finally { snapshot.close(); }
+    };
+    const card = readCard();
+    assert.deepEqual(card.targetRevisions, { 'quiet-plan': 2 });
+    assert.equal(card.questions[0].id, 'quiet-plan');
+    const plane = createControlPlane({ stateStore: store });
+    const read = await plane.dispatch({ op: 'moderator.getPlanSweepCard' }, { principal: 'operator@example.com', roles: ['admin'] });
+    assert.deepEqual(read.result, card);
+
+    pressure = 'normal';
     await tick(5_000);
     assert.equal(locks.length, 1);
     locks.shift()();
     await tick(0);
-    assert.equal(cards.length, 2);
+    assert.equal(modelCalls, 1);
+    assert.deepEqual(archived, ['quiet-discuss']);
+    assert.deepEqual(readCard(), card, 'An unchanged sweep must not replace the card');
+
+    threads[1].executionRevision = 3;
+    await tick(10_000);
+    assert.equal(locks.length, 1);
+    locks.shift()();
+    await tick(0);
+    assert.equal(readCard().proposalRevision, card.proposalRevision + 1);
+    assert.deepEqual(readCard().targetRevisions, { 'quiet-plan': 3 });
     assert.deepEqual(errors, []);
   } finally {
     await hub.close();
+    store.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('manual Moderator sweep defers knowledge checks under pressure but reports stalled Autopilot', async () => {
+  const store = createGatewayStateStore();
+  const events = [];
+  const threads = [
+    { threadId: 'quiet-discuss', mode: 'Discuss', updatedAt: '2026-01-01T00:00:00.000Z' },
+    { threadId: 'stalled-run', mode: 'Autopilot', executionStatus: 'running', updatedAt: '2026-01-01T00:00:00.000Z' },
+  ];
+  let modelCalls = 0;
+  const coordinator = createModeratorCoordinator({
+    router: { async routeEvent() { modelCalls += 1; return { decision: { valuable: false } }; } },
+    commitProposalFn: () => assert.fail('Sweep must not commit a proposal'),
+    nowMs: () => Date.parse('2026-01-20T00:00:00.000Z'),
+  });
+  try {
+    for (const pressure of ['elevated', 'critical']) {
+      const plane = createControlPlane({
+        stateStore: store,
+        getModeratorCoordinator: () => coordinator,
+        getQuotaPressureLevel: async () => pressure,
+        onEvent: event => events.push(event),
+      });
+      const response = await plane.dispatch({ op: 'moderator.sweep', params: { threads, quotaPressureLevel: 'normal' } },
+        { principal: 'operator@example.com', roles: ['admin'] });
+      assert.equal(response.ok, true, response.message);
+      assert.deepEqual(response.result.deferredDiscuss, [{ threadId: 'quiet-discuss', reason: `quota-pressure:${pressure}` }]);
+      assert.equal(response.result.stalledAutopilot[0].threadId, 'stalled-run');
+    }
+    assert.equal(modelCalls, 0);
+    assert.deepEqual(events.map(event => [event.type, event.threadId]), [
+      ['moderator.thread-stalled', 'stalled-run'], ['moderator.thread-stalled', 'stalled-run'],
+    ]);
+  } finally {
     store.close();
   }
 });

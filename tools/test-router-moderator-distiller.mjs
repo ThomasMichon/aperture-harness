@@ -229,6 +229,54 @@ describe('Phase 9.3 Stateless decision.ask Router, Sharded Moderators & Knowledg
     assert.equal(pages.get(path).content, original.replace(job.summary, () => `Updated: ${job.summary}`));
   });
 
+  test('rejects NUL-bearing distillation input without queueing or archiving the thread', async () => {
+    const writes = [];
+    const distiller = createKnowledgeDistiller({
+      workingWiki: { putPage(path, content) { writes.push({ path, content }); return { commitOid: 'oid-1' }; } },
+    });
+    const job = { sourceThreadId: 'thread-a', topicKey: 'writer-recovery', summary: 'A valid brief' };
+    for (const params of [{ summary: `${'a'.repeat(4000)}\0` }, { title: 'Bad\0title' }, { tags: ['storage', 'bad\0tag'] }]) {
+      assert.throws(() => distiller.enqueueDistillation({ ...job, ...params }), { code: 'invalid-input', message: /must not contain NUL/u });
+    }
+    const coordinator = createModeratorCoordinator({
+      router: createStatelessRouter({ askHostFn: async () => ({ valuable: true }) }),
+      commitProposalFn: () => assert.fail('Sweep must not commit a proposal'),
+      nowMs: () => Date.parse('2026-01-20T00:00:00.000Z'),
+    });
+    const sweep = await coordinator.runAntiGraveyardSweep({
+      threads: [{ threadId: 'thread-a', title: 'Writer recovery', summary: 'Bad\0summary', mode: 'Discuss', updatedAt: '2026-01-01T00:00:00.000Z' }],
+      enqueueDistillationFn: distiller.enqueueDistillation,
+      archiveThreadFn: () => assert.fail('Invalid job must not allow archival'),
+    });
+    assert.equal(distiller.queueLength(), 0);
+    assert.match(sweep.deferredDiscuss[0].reason, /distiller-error:.*NUL/u);
+    distiller.enqueueDistillation(job);
+    assert.equal((await distiller.processIdleBatch()).remainingQueue, 0);
+    assert.match(writes[0].content, /A valid brief/u);
+  });
+
+  test('Wiki replay preserves operator-authored sections after a generated entry', async () => {
+    for (const nextHeading of ['## Notes', '### References']) {
+      const operatorSections = `${nextHeading}\r\n\r\nKeep this exact text.\r\n\r\n## More references\r\n- Keep this too.\r\n`;
+      const initial = `# Topic\r\n\r\n## Entry from \`thread-a\`\r\n\r\nOriginal brief\r\n\r\n${operatorSections}`;
+      let content = initial;
+      let writes = 0;
+      const wiki = {
+        getPage: () => ({ content, commitOid: 'oid-1' }),
+        putPage(_path, text) { content = text; writes += 1; return { commitOid: 'oid-new' }; },
+      };
+      const distiller = createKnowledgeDistiller({ workingWiki: wiki });
+      const job = { sourceThreadId: 'thread-a', topicKey: 'writer-recovery', summary: 'Original brief' };
+      distiller.enqueueDistillation(job);
+      await distiller.processIdleBatch();
+      assert.equal(writes, 0);
+      distiller.enqueueDistillation({ ...job, summary: 'New brief\n\n## Source heading\n\nNew evidence.' });
+      await distiller.processIdleBatch();
+      assert.equal(content, initial.replace('Original brief', 'New brief\r\n\r\n\\## Source heading\r\n\r\nNew evidence.'));
+      assert.ok(content.endsWith(operatorSections));
+    }
+  });
+
   test('a restarted distiller counts three distinct threads already recorded under a shared topic', async () => {
     const pages = new Map();
     let rev = 0;

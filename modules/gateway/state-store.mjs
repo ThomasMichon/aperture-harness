@@ -905,6 +905,32 @@ export function createGatewayStateStore({
     return structuredClone(newestFirst.slice(offset, offset + limit));
   }
 
+  function publishPlanSweepCard(spec) {
+    assertWritable();
+    const card = assertBoundedJson(spec, 'Plan sweep card');
+    const previous = doc.latestPlanSweepCard;
+    const targets = revisions => JSON.stringify(Object.entries(revisions || {}).sort(([a], [b]) => a.localeCompare(b)));
+    if (previous && targets(previous.targetRevisions) === targets(card.targetRevisions)) {
+      return structuredClone(previous);
+    }
+    doc.latestPlanSweepCard = {
+      ...card,
+      cardId: 'plan-sweep',
+      proposalRevision: (previous?.proposalRevision ?? 0) + 1,
+      createdAt: currentIso(),
+    };
+    commitMutation(() => {
+      if (previous === undefined) delete doc.latestPlanSweepCard;
+      else doc.latestPlanSweepCard = previous;
+    }, { flushNow: true });
+    return structuredClone(doc.latestPlanSweepCard);
+  }
+
+  function getPlanSweepCard() {
+    assertOpen();
+    return structuredClone(doc.latestPlanSweepCard ?? null);
+  }
+
   // --- Summary & Lifecycle ---
 
   function summary() {
@@ -1275,6 +1301,8 @@ export function createGatewayStateStore({
 
     publishPromotionNomination,
     listPromotionNominations,
+    publishPlanSweepCard,
+    getPlanSweepCard,
     queueDistillationJob,
     peekDistillationJob,
     completeDistillationJob,

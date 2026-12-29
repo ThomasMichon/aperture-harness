@@ -463,7 +463,7 @@ export function createGatewayHub({
     getKnowledgeDistiller: () => getEffectiveKnowledgeDistiller(),
     getQuotaPressureLevel,
     archiveSweepThreadFn: archiveSweepThreadFn ?? activeStateStore?.archiveDiscussThread?.bind(activeStateStore),
-    emitPlanSweepCardFn,
+    emitPlanSweepCardFn: emitPlanSweepCardFn ?? activeStateStore?.publishPlanSweepCard?.bind(activeStateStore),
   }) : null;
 
   function reportStateError(err, ctx) {

@@ -40,6 +40,7 @@ export const PROPOSAL_KINDS = Object.freeze(new Set([
 const SAFE_ID_RE = /^[a-z0-9][a-z0-9._:/-]{0,127}$/iu;
 const SAFE_TOPIC_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,79}$/u;
 const WIKI_ENTRY_HEADING = '## Entry from `([A-Za-z0-9][A-Za-z0-9._:/-]{0,127})`';
+const WIKI_SECTION_HEADING = ' {0,3}#{1,3}(?=[ \\t\\r\\n]|$)';
 
 function topicSlug(value) {
   return String(value || '').trim().toLowerCase().replace(/[^a-z0-9_-]+/gu, '-').replace(/^-+|-+$/gu, '');
@@ -286,6 +287,7 @@ export function createModeratorCoordinator({
     archiveThreadFn = null,
     enqueueDistillationFn = null,
     listDistillationTopicKeysFn = null,
+    getQuotaPressureLevel = null,
     emitPlanSweepCardFn = null,
     proposalRevision = 1,
   } = {}) {
@@ -331,6 +333,11 @@ export function createModeratorCoordinator({
         }
         let knowledgeCheck;
         try {
+          const pressure = await getQuotaPressureLevel?.();
+          if (pressure === 'elevated' || pressure === 'critical') {
+            deferredDiscuss.push({ threadId: thr.threadId, reason: `quota-pressure:${pressure}` });
+            continue;
+          }
           topicKeys ??= new Set((await listDistillationTopicKeysFn?.() ?? []).filter(key => SAFE_TOPIC_SLUG_RE.test(key)));
           const suggestedTopic = topicSlug(thr.topicKey || thr.title).slice(0, 80);
           const topicKey = SAFE_TOPIC_SLUG_RE.test(suggestedTopic) ? suggestedTopic : null;
@@ -358,6 +365,8 @@ export function createModeratorCoordinator({
               sourceThreadId: thr.threadId,
               topicKey: knowledgeCheck.topicKey || thr.threadId,
               summary: knowledgeCheck.summary || (typeof thr.summary === 'string' && thr.summary.trim()) || thr.title,
+              title: thr.title,
+              tags: thr.tags,
               suggestExternalPromotion: Boolean(knowledgeCheck.suggestExternalPromotion),
             });
             distillationJobs.push(job);
@@ -496,6 +505,13 @@ export function createKnowledgeDistiller({
     if (!cleanTopic || !SAFE_TOPIC_SLUG_RE.test(cleanTopic)) {
       throw new StateStoreError('invalid-input', `Invalid topicKey "${String(topicKey)}": must normalize to a valid slug`);
     }
+    const rawTitle = title == null ? '' : String(title);
+    const rawTags = Array.isArray(tags) ? tags.map(String) : [];
+    for (const [field, values] of [['summary', [summary]], ['title', [rawTitle]], ['tags', rawTags]]) {
+      if (values.some(value => typeof value === 'string' && value.includes('\0'))) {
+        throw new StateStoreError('invalid-input', `${field} must not contain NUL characters`);
+      }
+    }
     const cleanSummary = typeof summary === 'string' ? summary.trim().slice(0, 4000) : '';
     if (!cleanSummary) throw new StateStoreError('invalid-input', 'summary must be non-empty');
 
@@ -504,9 +520,9 @@ export function createKnowledgeDistiller({
       workClass: 'distillation',
       sourceThreadId: safeThread,
       topicKey: cleanTopic,
-      title: title ? String(title).trim().slice(0, 200) : cleanTopic,
+      title: rawTitle.trim().slice(0, 200) || cleanTopic,
       summary: cleanSummary,
-      tags: Array.isArray(tags) ? tags.slice(0, 10).map(t => String(t).trim()).filter(Boolean) : [],
+      tags: rawTags.slice(0, 10).map(tag => tag.trim()).filter(Boolean),
       suggestExternalPromotion: Boolean(suggestExternalPromotion),
       wikiWritten: false,
       contentChanged: false,
@@ -581,8 +597,10 @@ export function createKnowledgeDistiller({
 
         const sectionHeader = `## Entry from \`${job.sourceThreadId}\``;
         const escapedHeader = sectionHeader.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
-        const entryPattern = new RegExp(`^${escapedHeader}(?=\\r?$)[\\s\\S]*?(?=^${WIKI_ENTRY_HEADING}(?=\\r?$)|(?![\\s\\S]))`, 'mu');
-        const escapedSummary = job.summary.replace(new RegExp(`^${WIKI_ENTRY_HEADING}(?=\\r?$)`, 'gmu'), heading => `\\${heading}`);
+        const entryPattern = new RegExp(`^${escapedHeader}(?=\\r?$)[\\s\\S]*?(?=^${WIKI_SECTION_HEADING}|(?![\\s\\S]))`, 'mu');
+        // Keep heading-like text in summaries from splitting the generated entry.
+        const escapedSummary = job.summary.replace(new RegExp(`^(${WIKI_SECTION_HEADING})`, 'gmu'),
+          heading => heading.replace('#', '\\#'));
         const newSection = [
           sectionHeader,
           ...(job.tags.length > 0 ? [`- **Tags:** ${job.tags.join(', ').replace(/[\r\n]+/gu, ' ')}`] : []),

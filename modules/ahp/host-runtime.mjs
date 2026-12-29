@@ -1192,11 +1192,10 @@ export async function startProductionAhpHost({
   }
 
   async function ensureHostReady() {
-    // Only recycle the SDK client for proactive credential refresh when NO sessions are active so
-    // live chats and Venue transports are never interrupted mid-session.
+    if (initPromise) return initPromise;
+    // Do not recycle the SDK client during active sessions or decisions.
     const nearExpiry = tokenExpiresAtMs > 0 && Date.now() >= (tokenExpiresAtMs - 120_000);
     if (host && client && (!nearExpiry || sessionCache.size > 0 || activeDecisions.size > 0)) return;
-    if (initPromise) return initPromise;
 
     initPromise = (async () => {
       const copilotToken = await acquireCopilotToken();
