@@ -495,6 +495,31 @@ export function openForumStore(dbPath, {
     }
   }
 
+  function bindDispatchedWorker(threadId, executionRevision, sessionId) {
+    const sid = assertSafeId(sessionId, 'sessionId');
+    return transaction(() => {
+      const thread = getThread(threadId);
+      if (thread?.mode !== 'Autopilot' || thread.executionRevision !== executionRevision
+        || thread.contract?.executionRevision !== executionRevision || thread.contract.mode !== thread.mode
+        || !['queued', 'running'].includes(thread.executionStatus) || thread.quiescenceState === 'pending-quiescence') {
+        throw makeError('stale-revision', 'Forum execution changed before Agenda could bind its worker');
+      }
+      const binding = getWorkerBinding(sid);
+      if (thread.activeSessionId === sid && binding?.threadId === threadId && binding.executionRevision === executionRevision) {
+        return thread;
+      }
+      if (binding || thread.activeSessionId || thread.executionStatus !== 'queued') {
+        throw makeError('conflict', 'Forum execution or Session already has a different worker binding');
+      }
+      const updated = saveThread({
+        ...thread, activeSessionId: sid, executionStatus: 'running', quiescenceState: 'active',
+        statusChip: 'Active: worker running (Autopilot)', updatedAt: currentIso(),
+      });
+      rememberWorkerBinding(updated);
+      return updated;
+    });
+  }
+
   function saveThread(doc) {
     db.prepare(`
       INSERT INTO forum_threads (
@@ -1612,6 +1637,17 @@ export function openForumStore(dbPath, {
       .filter(item => getSteeringCard(item.cardId)?.answer?.applied && !workerCardStaleReason(item, getThread(item.threadId), 'queued'));
   }
 
+  function hasSteeringResume({ cardId, threadId, executionRevision, sessionId }) {
+    const card = getSteeringCard(cardId);
+    const thread = card && getThread(card.threadId);
+    if (!thread || card.kind !== 'worker-blocking' || !card.answer?.applied || card.threadId !== threadId
+      || card.executionRevision !== executionRevision || card.sessionId !== sessionId) return false;
+    // Keep the last acknowledgement usable if Agenda loses its writer before committing the resume.
+    if (thread.steeringResumeCardId === cardId && !workerCardStaleReason(card, thread, 'running')) return true;
+    return !workerCardStaleReason(card, thread, 'queued')
+      && Boolean(db.prepare('SELECT 1 FROM forum_steering_resumes WHERE card_id = ?').get(cardId));
+  }
+
   function acknowledgeSteeringResume(cardId) {
     return transaction(() => {
       const row = db.prepare('SELECT doc_json FROM forum_steering_resumes WHERE card_id = ?').get(cardId);
@@ -1620,7 +1656,8 @@ export function openForumStore(dbPath, {
       const thread = getThread(item.threadId);
       if (!getSteeringCard(cardId)?.answer?.applied || workerCardStaleReason(item, thread, 'queued')) return false;
       db.prepare('DELETE FROM forum_steering_resumes WHERE card_id = ?').run(cardId);
-      saveThread({ ...thread, executionStatus: 'running', statusChip: `Active: worker running (${thread.mode})`, updatedAt: currentIso() });
+      saveThread({ ...thread, executionStatus: 'running', steeringResumeCardId: cardId,
+        statusChip: `Active: worker running (${thread.mode})`, updatedAt: currentIso() });
       return true;
     });
   }
@@ -1634,6 +1671,7 @@ export function openForumStore(dbPath, {
     createThread,
     getThread,
     getWorkerBinding,
+    bindDispatchedWorker,
     bindWriterLease,
     listThreads,
     listInputs,
@@ -1652,6 +1690,7 @@ export function openForumStore(dbPath, {
     answerSteeringCard,
     queueSteeringResume,
     listSteeringResumes,
+    hasSteeringResume,
     acknowledgeSteeringResume,
     snapshot: destination => writeDatabaseSnapshot(db, destination),
     close,

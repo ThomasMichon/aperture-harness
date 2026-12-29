@@ -1626,13 +1626,33 @@ export function createControlPlane({
     };
     ids.forEach(resolveWorker);
     const forum = getForumStore?.();
+    const steeringResume = item => ({
+      cardId: item.steeringCardId, threadId: item.threadId, executionRevision: item.executionRevision, sessionId: item.workerId,
+    });
     return {
       availableWorkers: ids,
       resolveWorker,
       ...(forum && { resolveThread: threadId => forum.getThread(threadId) }),
-      bindWorker: (workerId, agendaAssignmentId) => {
+      ...(forum && {
+        canBindWorker: (item, workerId) => {
+          const binding = forum.getWorkerBinding(workerId);
+          if (!binding) return store.getSession(workerId)?.forumBound !== true;
+          return binding.threadId === item.threadId && binding.executionRevision === item.executionRevision
+            && binding.mode === item.mode && forum.getThread(item.threadId)?.activeSessionId === workerId;
+        },
+        hasSteeringResume: item => forum.hasSteeringResume(steeringResume(item)),
+        finishSteeringResume: item => {
+          if (!forum.acknowledgeSteeringResume(item.steeringCardId) && !forum.hasSteeringResume(steeringResume(item))) {
+            throw new StateStoreError('stale-revision', 'Forum Steering Card continuation is no longer current');
+          }
+        },
+      }),
+      bindWorker: (workerId, agendaAssignmentId, item) => {
         const session = store.getSession(workerId);
-        store.updateSessionStatus(workerId, { status: session.status, agendaAssignmentId });
+        // Publish the durable repair marker before giving the worker Forum authority.
+        store.updateSessionStatus(workerId, { status: session.status, agendaAssignmentId },
+          forum ? { forumBound: true } : undefined);
+        if (forum) forum.bindDispatchedWorker(item.threadId, item.executionRevision, workerId);
       },
       resolveAuthor: item => agendaAuthor(store, item),
       suspendWorkerFn: worker => stopAgendaWorker(store, actor, worker),
@@ -1684,7 +1704,7 @@ export function createControlPlane({
         await requireAgendaScheduler(store, true).pauseWorker(sessionId, async worker => {
           response = await dispatch(req, actor, agendaSuspensionAuthority, worker.assertWriter, heldSessionId);
           return response.ok && response.result?.hostSuspended === true;
-        });
+        }, { steeringCardId: cardId });
       } catch (error) {
         return { stopped: false, suspensionBinding: null, detail: response?.message || error.message };
       }
@@ -1764,7 +1784,7 @@ export function createControlPlane({
     const current = store.getSession(session.sessionId);
     // Agenda revalidates the reviewer's provenance after retirement. A provenance-only
     // refresh does not invalidate the Host close acknowledgement for this execution.
-    const sameAgendaExecution = agenda && assertWriter && !session.forumBound && !current?.forumBound
+    const sameAgendaExecution = agenda && assertWriter && session.forumBound === current?.forumBound
       && current?.lifecycleGeneration === lifecycleGeneration && current.agendaAssignmentId === session.agendaAssignmentId
       && current.status === session.status && current.machineId === session.machineId && current.owner === session.owner
       && current.metadata?.hostId === session.metadata?.hostId
@@ -1818,11 +1838,18 @@ export function createControlPlane({
   function assertForumWorkerAuthority(sessionId, { resume = false } = {}) {
     const forum = getForumStore?.();
     const binding = forum?.getWorkerBinding(sessionId);
+    const session = stateStore.getSession(sessionId);
     if (!binding || !binding.threadId) {
-      if (stateStore.getSession(sessionId)?.forumBound === true) {
+      if (session?.forumBound === true) {
         throw new StateStoreError('forum-unavailable', 'Forum worker binding cannot be verified; repair the Forum store before restoring authority');
       }
       return;
+    }
+    if (session?.agendaAssignmentId) {
+      const assignment = findAgendaAssignment(session);
+      if (!assignment || assignment.status !== 'running' || (!resume && (assignment.resumePending || assignment.transitioning))) {
+        throw new StateStoreError('agenda-continuation-required', 'The Forum worker has no confirmed Agenda assignment');
+      }
     }
     const thread = forum.getThread(binding.threadId);
     const allowed = resume ? ['queued', 'running'] : ['running'];

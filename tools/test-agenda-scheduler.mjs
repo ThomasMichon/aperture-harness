@@ -529,7 +529,8 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     store.upsertHost({ hostId: 'host', machineId: 'host', owner: actor.principal });
     store.upsertSession({ sessionId: 'worker', machineId: 'host', provider: 'ahp', owner: actor.principal, metadata: { hostId: 'host' } });
     forum.createThread({ threadId: 'thread', title: 'Thread', mode: 'Autopilot' });
-    forum.admitExecutionContract({ threadId: 'thread', activeSessionId: 'worker' });
+    const contract = forum.admitExecutionContract({ threadId: 'thread' });
+    assert.equal(forum.getThread('thread').activeSessionId, null);
     let stops = 0;
     const api = createControlPlane({
       stateStore: store, getAgendaScheduler: () => sched, ...fixture,
@@ -543,12 +544,63 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     const call = (op, params) => api.dispatch({ op, params }, actor);
     assert.equal((await call('agenda.admit', { itemId: 'work', threadId: 'thread', requiredVenueLocks: ['shared'] })).ok, true);
     const original = (await call('agenda.dispatchNext', { availableWorkerIds: ['worker'] })).result.dispatched;
+    assert.equal(store.getSession('worker').forumBound, true);
+    assert.equal(forum.getThread('thread').activeSessionId, 'worker');
+    assert.equal(forum.getThread('thread').executionRevision, contract.executionRevision);
+    assert.deepEqual(forum.getWorkerBinding('worker'), { threadId: 'thread', executionRevision: contract.executionRevision, mode: 'Autopilot' });
     assert.equal((await call('sessions.stop', { sessionId: 'worker' })).code, 'agenda-stop-required');
     assert.equal((await call('forum.threads.setMode', { threadId: 'thread', mode: 'Discuss' })).ok, true);
     assert.equal(stops, 1);
     assert.equal(forum.getThread('thread').quiescenceState, 'quiescent');
     assert.equal(sched.getItem('work').status, 'suspended');
     assert.equal(sched.getItem('work').activeReservationId, original.reservationId);
+  });
+
+  test('An Agenda worker waits for its current Steering Card answer and resumes with the original reservation', async t => {
+    const store = createGatewayStateStore();
+    const sched = openAgendaScheduler(':memory:');
+    const fixture = forumFixture(t, 'thread');
+    const forum = fixture.getForumStore();
+    t.after(() => { sched.close(); store.close(); });
+    const actor = { principal: 'operator', roles: ['admin'] };
+    store.upsertHost({ hostId: 'host', machineId: 'host', owner: actor.principal });
+    store.upsertSession({ sessionId: 'worker', machineId: 'host', provider: 'ahp', owner: actor.principal, metadata: { hostId: 'host' } });
+    const ops = [];
+    const api = createControlPlane({
+      stateStore: store, getAgendaScheduler: () => sched, ...fixture,
+      ...agendaProviders(req => {
+        ops.push(req.op);
+        return { ok: true, suspended: true, sessionId: req.sessionId };
+      }),
+      listLiveProviders: () => [{ service: 'ahp-host', role: 'provider', machineId: 'host', registrationId: 'registered', generation: 1 }],
+    });
+    const call = (op, params) => api.dispatch({ op, params }, actor);
+    const next = () => call('agenda.dispatchNext', { availableWorkerIds: ['worker'] });
+    assert.equal((await call('agenda.admit', { itemId: 'work', threadId: 'thread', requiredVenueLocks: ['shared'] })).ok, true);
+    const initial = (await next()).result.dispatched;
+    const { executionRevision, artifactRevision } = forum.getThread('thread');
+    const emitted = await call('forum.steeringCards.emit', {
+      threadId: 'thread', sessionId: 'worker', title: 'Confirm work', contextBrief: 'Ready to continue.',
+      expectedExecutionRevision: executionRevision, expectedArtifactRevision: artifactRevision,
+      questions: [{ id: 'confirm', type: 'boolean', prompt: 'Continue?' }],
+    });
+    assert.equal(emitted.result.workerSuspended, true);
+    const { cardId } = emitted.result.card;
+    assert.equal(sched.getItem('work').steeringCardId, cardId);
+    assert.notEqual(sched.getItem('work').operatorPaused, true);
+    assert.equal((await next()).result.dispatched, null);
+    assert.deepEqual(ops, ['session.suspend']);
+    const answer = await call('forum.steeringCards.answer', { cardId, answers: { confirm: true } });
+    assert.equal(answer.result.applied, true);
+    assert.equal(forum.listSteeringResumes()[0].cardId, cardId);
+    const resumed = (await next()).result.dispatched;
+    assert.equal(resumed.reservationId, initial.reservationId);
+    assert.equal(resumed.item.resumePending, false);
+    assert.equal(resumed.item.steeringCardId, null);
+    assert.equal(forum.getThread('thread').executionRevision, executionRevision);
+    assert.equal(forum.getThread('thread').executionStatus, 'running');
+    assert.deepEqual(forum.listSteeringResumes(), []);
+    assert.deepEqual(ops, ['session.suspend', 'session.resume']);
   });
 
   test('A dirty claim after deadline suspension authorizes settlement recovery', async t => {
@@ -977,7 +1029,7 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     let closeCount = 0;
     const api = createControlPlane({
       stateStore: store, getAgendaScheduler: () => sched,
-      ...forumFixture(t, 'review-thread'),
+      ...forumFixture(t, 'review-thread', 'racing-thread'),
       ...agendaProviders(req => {
         closeCount += 1;
         if (req.sessionId === 'racing-reviewer' && closing) {
@@ -1052,7 +1104,8 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     assert.equal((await verified(proof, admin)).code, 'forbidden');
     assert.equal(closeCount, 1);
 
-    assert.equal((await admitReview({ itemId: 'racing-review', authorSessionId: authorId })).ok, true);
+    revise(authorId, { ...authorFact, threadId: 'racing-thread', prHeadSha: nextHead });
+    assert.equal((await admitReview({ itemId: 'racing-review', threadId: 'racing-thread', authorSessionId: authorId })).ok, true);
     const race = await call('agenda.dispatchNext', { availableWorkerIds: ['racing-reviewer'] });
     closing = { started: Promise.withResolvers(), ack: Promise.withResolvers() };
     const completion = call('agenda.complete', {

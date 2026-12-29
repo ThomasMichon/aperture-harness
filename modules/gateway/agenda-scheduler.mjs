@@ -821,6 +821,7 @@ export function openAgendaScheduler(dbPath, {
     const running = executions.filter(e => e.status === 'running' && !victims.has(e.itemId));
     if (!threadContractCurrent(item, options)) return { reason: 'stale-forum-contract' };
     if (item.mode === 'Plan') return { reason: 'read-only-worker-required' };
+    if (item.steeringCardId && !options.hasSteeringResume?.(item)) return { reason: 'steering-answer-required' };
     const gate = dispatchGate(item);
     if (gate) return gate;
     if (isNonLlm(item)) {
@@ -846,7 +847,7 @@ export function openAgendaScheduler(dbPath, {
     for (const [id, workerId] of transitions) if (id !== item.itemId && workerId) busy.add(workerId);
     const boundWorkerId = options.resolveThread?.(item.threadId)?.activeSessionId;
     const workers = availableWorkers.map(resolveWorker).filter(w => w?.workerId && (!boundWorkerId || w.workerId === boundWorkerId)
-      && !busy.has(w.workerId) && !completedWorker.get(w.workerId)
+      && !busy.has(w.workerId) && !completedWorker.get(w.workerId) && (!options.canBindWorker || options.canBindWorker(item, w.workerId))
       && (continuing ? w.workerId === item.workerId && (!w.status || w.status === 'suspended') : (!w.status || w.status === 'active')));
     const author = item.excludeAuthor ? resolveAuthor(item) : null;
     if (continuing && item.excludeAuthor && !isDeepStrictEqual(item.assignedAuthorProvenance, author)) {
@@ -930,7 +931,6 @@ export function openAgendaScheduler(dbPath, {
     const now = nowMs();
     const nowIso = new Date(now).toISOString();
     const assignmentId = randomUUID();
-    bindWorker?.(worker.workerId, assignmentId);
     let reservationId = item.activeReservationId;
     if (hold) {
       reservationId = hold.reservationId;
@@ -955,6 +955,7 @@ export function openAgendaScheduler(dbPath, {
       nonLlmAttempts: (item.nonLlmAttempts ?? 0) + (isNonLlm(item) ? 1 : 0),
       softLimitAlerts: budget.softAlerts, updatedAt: nowIso,
     });
+    bindWorker?.(worker.workerId, assignmentId, item);
     return { item: runningItem, worker, reservationId, softLimitExceeded: budget.softLimitExceeded, softAlerts: budget.softAlerts };
   }
 
@@ -967,13 +968,16 @@ export function openAgendaScheduler(dbPath, {
       message: error?.message ?? 'Agenda continuation did not complete; use a new dispatch key' }), item.assignmentId);
   }
 
-  function suspendAssignment(item, error, { rolloutPaused = item.rolloutPaused, operatorPaused = item.operatorPaused } = {}) {
+  function suspendAssignment(item, error, {
+    rolloutPaused = item.rolloutPaused, operatorPaused = item.operatorPaused, steeringCardId = item.steeringCardId,
+  } = {}) {
     const current = getItem(item.itemId);
     if (!sameExecution(current, item)) return false;
     db.prepare('DELETE FROM venue_locks WHERE item_id = ?').run(item.itemId);
     saveItem({
       ...current, status: 'suspended', resumePending: false, ...(rolloutPaused && { rolloutPaused: true }),
       ...(operatorPaused && { operatorPaused: true }),
+      ...(steeringCardId && { steeringCardId }),
       nonLlmActiveMs: isNonLlm(current) ? elapsedMs(current, nowMs()) : 0,
       activeSinceMs: null, updatedAt: currentIso(),
     });
@@ -1027,6 +1031,9 @@ export function openAgendaScheduler(dbPath, {
           throw makeError('execution-changed', 'Agenda execution changed while resuming');
         }
         if (!threadContractCurrent(current, options)) throw makeError('stale-forum-contract', 'Forum execution changed while resuming');
+        if (current.steeringCardId && !options.hasSteeringResume?.(current)) {
+          throw makeError('steering-answer-required', 'The Forum Steering Card handoff is no longer current');
+        }
         checkResumedReview(current, options);
         const gate = dispatchGate(current);
         if (gate) throw makeError(gate.code, gate.reason);
@@ -1037,8 +1044,10 @@ export function openAgendaScheduler(dbPath, {
         if (!budget.allowed) throw makeError('blocked-on-budget', budget.reason, budget);
         dispatched.softLimitExceeded = budget.softLimitExceeded;
         dispatched.softAlerts = budget.softAlerts;
+        if (current.steeringCardId) options.finishSteeringResume?.(current);
         dispatched.item = saveItem({
           ...current, resumePending: false, rolloutPaused: false, operatorPaused: false,
+          ...(current.steeringCardId && { steeringCardId: null }),
           softLimitAlerts: budget.softAlerts, updatedAt: currentIso(),
         });
         if (receipt) saveDispatchReceipt(receipt, 'done', { dispatched, skipped: receipt.skipped });
@@ -1087,7 +1096,7 @@ export function openAgendaScheduler(dbPath, {
     return recovered;
   }
 
-  async function pauseWorker(workerId, suspendWorkerFn, { rollout = false } = {}) {
+  async function pauseWorker(workerId, suspendWorkerFn, { rollout = false, steeringCardId } = {}) {
     const fence = captureWriterFence();
     const item = transaction(() => {
       const assignment = getWorkerAssignment(workerId);
@@ -1098,8 +1107,8 @@ export function openAgendaScheduler(dbPath, {
     }, fence);
     transitions.set(item.itemId, workerId);
     try {
-      await callWorker(suspendWorkerFn, item, rollout ? 'upgrade-pause' : 'operator-pause', 'suspend-unconfirmed', fence);
-      if (!transaction(() => suspendAssignment(item, null, { rolloutPaused: rollout, operatorPaused: !rollout }), fence)) {
+      await callWorker(suspendWorkerFn, item, steeringCardId ? 'steering-wait' : rollout ? 'upgrade-pause' : 'operator-pause', 'suspend-unconfirmed', fence);
+      if (!transaction(() => suspendAssignment(item, null, { rolloutPaused: rollout, operatorPaused: !rollout && !steeringCardId, steeringCardId }), fence)) {
         throw makeError('execution-changed', 'Agenda assignment changed while pausing');
       }
     } finally {
