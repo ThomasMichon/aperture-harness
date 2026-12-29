@@ -1012,6 +1012,7 @@ export async function main(argv) {
           if (stateStore && !stateStore.closed && stateStore.standby) {
             try {
               stateStore.promoteToWriter();
+              hub.initializeForumStore();
               hub.reconcileLivePresence();
               console.log(JSON.stringify({ event: 'gateway-state-writer-promoted', generation, revision: stateStore.revision }));
             } catch (err) {

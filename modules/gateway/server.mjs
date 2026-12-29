@@ -73,17 +73,23 @@ export function createGatewayHub({
   const ownsForumStore = !forumStore && Boolean(resolvedForumPath);
   let activeForumStore = forumStore;
   let forumStoreError = null;
-  if (ownsForumStore) {
+  function initializeForumStore() {
+    if (!ownsForumStore || activeForumStore || activeStateStore?.standby || activeStateStore?.readOnly) return activeForumStore;
     try {
-      activeForumStore = openForumStore(resolvedForumPath);
+      const open = () => openForumStore(resolvedForumPath);
+      activeForumStore = activeStateStore?.withWriterLease ? activeStateStore.withWriterLease(open) : open();
+      forumStoreError = null;
     } catch (err) {
       forumStoreError = err.code === 'unsupported-schema'
         ? { code: err.code, message: err.message }
         : { code: 'forum-unavailable', message: 'Forum store could not be opened; check Gateway diagnostics' };
       reportStateError(err, { op: 'forum.open' });
     }
+    if (activeStateStore?.withWriterLease) activeForumStore?.bindWriterLease?.(activeStateStore.withWriterLease);
+    return activeForumStore;
   }
   if (activeStateStore?.withWriterLease) activeForumStore?.bindWriterLease?.(activeStateStore.withWriterLease);
+  initializeForumStore();
   const resolveArtifactScope = (actor) => {
     const raw = typeof actor.scopeKey === 'string' && actor.scopeKey.length > 0
       ? `scope:${actor.scopeKey}`
@@ -333,10 +339,9 @@ export function createGatewayHub({
     },
     openHubStream,
     statePolicy,
-    getForumStore: () => activeForumStore,
-    forumStoreError,
+    getForumStore: () => activeForumStore || (!forumStoreError ? initializeForumStore() : null),
+    getForumStoreError: () => forumStoreError,
     getArtifactStore: () => activeArtifactStore,
-    onQueueSteeringResume: activeForumStore?.queueSteeringResume,
     steeringDecisionHandlers,
   }) : null;
 
@@ -1424,8 +1429,9 @@ export function createGatewayHub({
     server,
     stateStore: activeStateStore,
     artifactStore: activeArtifactStore,
-    forumStore: activeForumStore,
-    forumStoreError,
+    get forumStore() { return activeForumStore || (!forumStoreError ? initializeForumStore() : null); },
+    get forumStoreError() { return forumStoreError; },
+    initializeForumStore,
     reconcileLivePresence,
     listProviders,
     attachStdio(readable, writable) {

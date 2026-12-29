@@ -35,6 +35,11 @@ const MODE_RANK = Object.freeze({ Discuss: 0, Plan: 1, Autopilot: 2 });
 const SAFE_ID_RE = /^[a-z0-9][a-z0-9._:-]{0,127}$/iu;
 const MAX_HISTORY_BYTES_PER_KIND = 2 * 1024 * 1024;
 
+export function forumArtifactScope(threadId) {
+  const scope = `forum/${threadId}`;
+  return scope.length <= 128 ? scope : `forum/sha256/${createHash('sha256').update(threadId).digest('hex')}`;
+}
+
 // Excluded raw fields that MUST NEVER enter Gateway storage, search indexes, or backups
 // (matching Session Logging content exclusions in visions/session-logging.md & visions/forum-and-agenda.md).
 const FORBIDDEN_ATTACHMENT_KEYS = new Set([
@@ -1041,7 +1046,7 @@ export function openForumStore(dbPath, {
       }
       const bytes = Buffer.from(`${JSON.stringify(sanitized)}\n`, 'utf8');
       const put = typeof artifactStore?.put === 'function' ? artifactStore.put(bytes, {
-        scopeKey: `forum/${thr.threadId}`,
+        scopeKey: forumArtifactScope(thr.threadId),
         mediaType: 'application/json',
         retentionClass: 'non-regenerable',
       }) : null;
@@ -1109,6 +1114,8 @@ export function openForumStore(dbPath, {
     evidenceLinks = [],
     questions,
     sessionId = null,
+    expectedExecutionRevision,
+    expectedArtifactRevision,
     bindArtifactRevision = true,
     proposalRevision = 1,
     targetRevisions = {},
@@ -1130,7 +1137,8 @@ export function openForumStore(dbPath, {
       : [];
 
     const { result, replayed } = mutate('emitSteeringCard', actor, idempotencyKey, {
-      threadId, kind, title, contextBrief, evidenceLinks, questions, sessionId, bindArtifactRevision, proposalRevision, targetRevisions, proposalAction,
+      threadId, kind, title, contextBrief, evidenceLinks, questions, sessionId, expectedExecutionRevision, expectedArtifactRevision,
+      bindArtifactRevision, proposalRevision, targetRevisions, proposalAction,
     }, () => {
       const thr = getThread(threadId);
       if (!thr) throw makeError('not-found', `Forum thread not found: ${threadId}`);
@@ -1139,7 +1147,8 @@ export function openForumStore(dbPath, {
       let cardDoc;
       let updatedThread;
       if (kind === 'worker-blocking') {
-        const effSession = sessionId ? assertSafeId(sessionId, 'sessionId') : thr.activeSessionId;
+        const effSession = assertSafeId(sessionId, 'sessionId');
+        assertCurrentRevisions(thr, expectedExecutionRevision, expectedArtifactRevision);
         if (effSession && thr.executionStatus === 'blocked-on-steer') {
           const existing = db.prepare(`
             SELECT doc_json FROM forum_steering_cards
@@ -1228,7 +1237,11 @@ export function openForumStore(dbPath, {
       return { card: cardDoc, thread: updatedThread, workerSuspended: false };
     });
     if (!replayed && !result.recovered) emit('forum.steering_card.emitted', { cardId: result.card.cardId, threadId, kind });
-    return kind === 'worker-blocking' ? finishCardSuspension(result.card.cardId, suspendWorkerFn, isSuspensionCurrentFn) : result;
+    if (kind !== 'worker-blocking') return result;
+    const thread = getThread(threadId);
+    assertCurrentRevisions(thread, expectedExecutionRevision, expectedArtifactRevision);
+    if (thread.activeSessionId !== sessionId.trim()) throw makeError('stale-revision', 'Steering Card worker is no longer bound');
+    return finishCardSuspension(result.card.cardId, suspendWorkerFn, isSuspensionCurrentFn);
   }
 
   function saveCard(card) {
@@ -1393,7 +1406,8 @@ export function openForumStore(dbPath, {
           staleReason = 'authoritative-revisions-unavailable';
         } else if (card.proposalRevision !== current.proposalRevision) {
           staleReason = 'proposalRevision-mismatch';
-        } else if (Object.entries(card.targetRevisions).some(([key, rev]) =>
+        } else if (Object.keys(card.targetRevisions).length !== Object.keys(current.targetRevisions).length
+          || Object.entries(card.targetRevisions).some(([key, rev]) =>
           !Object.hasOwn(current.targetRevisions, key) || current.targetRevisions[key] !== rev)) {
           staleReason = 'targetRevision-mismatch';
         } else {

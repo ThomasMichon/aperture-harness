@@ -1146,7 +1146,7 @@ export function createGatewayStateStore({
     title = undefined,
     metadata = undefined,
     expectedRevision = undefined,
-  }) {
+  }, { forumBound = false, hostClosed = false } = {}) {
     assertWritable();
     assertValidId(sessionId, 'sessionId');
     assertValidEnum(status, SESSION_STATUSES, 'session status');
@@ -1157,6 +1157,8 @@ export function createGatewayStateStore({
     const nowIso = currentIso();
     const patch = {
       status,
+      ...(forumBound ? { forumBound: true } : {}),
+      ...(hostClosed && status === 'closed' ? { hostClosedRevision: existing.revision + 1 } : {}),
       ...(activity !== undefined ? { activity: activity === null ? null : String(activity) } : {}),
       ...(title !== undefined ? { title: String(title) } : {}),
       ...(metadata !== undefined ? { metadata: assertBoundedJson(metadata, 'metadata') } : {}),
@@ -1167,6 +1169,12 @@ export function createGatewayStateStore({
     doc.sessions[sessionId] = deepMergePreservingUnknown(existing, patch);
     commitMutation(() => { doc.sessions[sessionId] = existing; });
     return structuredClone(doc.sessions[sessionId]);
+  }
+
+  function markForumBound(sessionId) {
+    const session = getSession(sessionId);
+    if (!session) throw new StateStoreError('not-found', `Session not found: ${sessionId}`);
+    return session.forumBound ? session : updateSessionStatus(sessionId, { status: session.status }, { forumBound: true });
   }
 
   function getSession(sessionId) {
@@ -1238,6 +1246,7 @@ export function createGatewayStateStore({
 
     upsertSession,
     updateSessionStatus,
+    markForumBound,
     getSession,
     listSessions,
 

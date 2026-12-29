@@ -200,6 +200,8 @@ If using a non-default Forum database path, pass `--forum-store-path <new-forum.
 
 Use a real directory and file for the Forum database. Gateway rejects symbolic links at the database and its SQLite sidecar paths.
 
+During Gateway handover, the standby defers opening Forum SQLite until it owns the writer lease. If the Forum database is unavailable after startup, Forum-bound workers stay fenced, but ordinary sessions remain available for repair.
+
 ---
 
 ## 4. BYO Authelia OIDC Provider (`auth.example.com`)

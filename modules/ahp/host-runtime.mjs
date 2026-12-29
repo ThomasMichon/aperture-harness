@@ -797,6 +797,7 @@ export async function startProductionAhpHost({
       try {
         const record = await sessionLifecycle.restore(s.sessionId, async () => {
           if (hostDraining || sessionCache.has(s.sessionId)) return null;
+          await assertRawRestoreAuthority(s.sessionId);
           return publishManagedSession(await resumeManagedSession(s.sessionId));
         });
         if (!record) continue;
@@ -824,6 +825,11 @@ export async function startProductionAhpHost({
     if (candidates.length > 0) {
       log({ event: 'host-reconcile-complete', hostId, candidates: candidates.length, restored });
     }
+  }
+
+  async function assertRawRestoreAuthority(sessionId) {
+    const authority = await controlClient.call('sessions.checkRestoreAuthority', { sessionId, hostId });
+    if (authority?.allowed !== true) throw new Error('Gateway did not authorize the Session restore');
   }
 
   async function upsertHostRecord(statusVal) {
@@ -930,6 +936,7 @@ export async function startProductionAhpHost({
         resumeSession: async ({ sessionId, config }) => {
           const session = await sessionLifecycle.restore(sessionId, async () => {
             if (hostDraining) return null;
+            await assertRawRestoreAuthority(sessionId);
             const existing = sessionCache.get(sessionId);
             if (existing) return existing.session;
             const resumed = await resumeManagedSession(sessionId, { config });

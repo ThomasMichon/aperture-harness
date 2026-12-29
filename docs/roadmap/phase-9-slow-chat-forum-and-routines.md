@@ -26,6 +26,8 @@ The Hub persists accepted worker resume requests in its Forum store for the sche
 
 If the Session or Host changes after worker suspension, re-emit the pending card to confirm suspension again before answering it. If a new artifact invalidates a queued resume, the Thread parks with its old Session still bound. Request the same mode or post a steer to fence that Session and make the Thread runnable again.
 
+Worker-blocking card emissions must include `sessionId`, `expectedExecutionRevision`, and `expectedArtifactRevision`. Standalone answers apply only if the entire set of target revisions still matches Gateway state.
+
 Plan contracts are read-only. The current Host cannot enforce read-only permissions on an active Session, so Gateway admits Plan contracts without a worker and rejects writable Venue policies. A worker fenced by a downgrade or superseding revision cannot resume with the old grant, even after its Session is no longer active on the Thread. Use a fresh Session for a new Autopilot execution.
 
 Verification settles custody only after the worker is quiescent and claims are reconciled with an explicit zero count. If the count is unknown or the worker remains bound, the Thread reports a verified deliverable with unresolved custody.
