@@ -73,7 +73,7 @@ export function createStatelessRouter({
   let llmCallCount = 0;
   let deterministicShortCircuitCount = 0;
 
-  async function routeEvent({ eventType, task = null, payload = {} } = {}) {
+  async function routeEvent({ eventType, task = null, payload = {}, actor = null } = {}) {
     // 1. Deterministic-First Guard: NEVER route mechanical events or budget checks through decision.ask!
     if (DETERMINISTIC_EVENT_TYPES.has(eventType)) {
       deterministicShortCircuitCount += 1;
@@ -96,10 +96,12 @@ export function createStatelessRouter({
     }
 
     llmCallCount += 1;
-    // Strictly stateless: ALWAYS pass empty transcript and stateless=true to the AHP Host container!
+    // Strictly stateless: ALWAYS pass empty transcript and stateless=true to the AHP Host container,
+    // propagating the authenticated caller's actor so machine allowlists are never bypassed!
     const raw = await askHostFn({
       task: effectiveTask,
       payload,
+      actor,
       stateless: true,
       transcript: [],
     });
@@ -445,6 +447,7 @@ export function createKnowledgeDistiller({
   const pendingJobs = [];
   const topicSightings = new Map(); // topicKey -> Set<sourceThreadId>
   const promotedNominations = new Map(); // topicKey -> { commitRev, proposalRevision }
+  const pendingNominations = new Map(); // topicKey -> { topicKey, commitRev, proposalRevision, card }
   const SAFE_TOPIC_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,79}$/u;
   let batchTail = Promise.resolve();
 
@@ -624,8 +627,11 @@ export function createKnowledgeDistiller({
           nominationPublished = true;
           // Mark nomination completed ONLY once an operator-visible Steering Card was actually published!
           promotedNominations.set(job.topicKey, { commitRev: currentCommitRev, proposalRevision: nextProposalRev });
+          pendingNominations.delete(job.topicKey);
         } else {
           nominationCard = cardSpec;
+          // Retain unpublished nomination durably in pendingNominations so it is never lost before an emitter runs!
+          pendingNominations.set(job.topicKey, { topicKey: job.topicKey, commitRev: currentCommitRev, proposalRevision: nextProposalRev, card: cardSpec });
         }
         nominations.push({ topicKey: job.topicKey, card: nominationCard, published: nominationPublished });
       }
@@ -645,9 +651,23 @@ export function createKnowledgeDistiller({
     return run;
   }
 
+  async function flushPendingNominations(emitFn = emitPromotionCardFn) {
+    if (typeof emitFn !== 'function') return { published: [], remaining: pendingNominations.size };
+    const published = [];
+    for (const [topicKey, entry] of [...pendingNominations.entries()]) {
+      const card = await emitFn(entry.card);
+      promotedNominations.set(topicKey, { commitRev: entry.commitRev, proposalRevision: entry.proposalRevision });
+      pendingNominations.delete(topicKey);
+      published.push({ topicKey, card });
+    }
+    return { published, remaining: pendingNominations.size };
+  }
+
   return {
     enqueueDistillation,
     processIdleBatch,
+    flushPendingNominations,
+    listPendingNominations: () => [...pendingNominations.values()],
     queueLength: () => pendingJobs.length,
   };
 }

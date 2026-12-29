@@ -53,6 +53,7 @@ export function createGatewayHub({
   archiveSweepThreadFn = null,
   emitPlanSweepCardFn = null,
   emitPromotionCardFn = null,
+  getQuotaPressureLevel = null,
   knowledgeDistiller = null,
   statePolicy = {},
   providerPolicy = {},
@@ -81,16 +82,31 @@ export function createGatewayHub({
   const ownsArtifactStore = !artifactStore && Boolean(artifactStoreDir);
   const activeArtifactStore = artifactStore || (artifactStoreDir ? openArtifactStore(artifactStoreDir) : null);
   const activeWorkingWiki = workingWiki || (workingWikiDir ? openWorkingWiki(workingWikiDir) : null);
-  const defaultAskDecisionHostFn = async ({ task, payload, stateless, transcript }) => {
-    const prov = listProviders({ service: 'ahp-host' })[0];
+  const defaultAskDecisionHostFn = async ({ task, payload, actor = null, stateless, transcript }) => {
+    const callerActor = actor || { principal: hubMachineId, roles: ['admin'] };
+    const allowedByActor = (machineId) => {
+      if (!Array.isArray(callerActor.allowedMachines) || callerActor.allowedMachines.length === 0 || callerActor.allowedMachines.includes('*')) {
+        return true;
+      }
+      return callerActor.allowedMachines.includes(machineId);
+    };
+    // Target the structured Host control service (`ahp-host-control` or configured controlService), NEVER raw TCP tunnels!
+    const controlCandidates = listProviders({ service: 'ahp-host-control' })
+      .filter(p => allowedByActor(p.machineId) && isMachineAuthorizedForPrincipal({
+        machineId: p.machineId,
+        principal: callerActor.principal,
+        roles: Array.isArray(callerActor.roles) ? callerActor.roles : [],
+        allowedMachines: Array.isArray(callerActor.allowedMachines) ? callerActor.allowedMachines : null,
+      }).ok);
+    const prov = controlCandidates[0];
     if (!prov) {
-      throw new Error('No live AHP Host provider registered for stateless decision.ask routing');
+      throw new Error('No authorized live AHP Host control service (ahp-host-control) registered for stateless decision.ask routing');
     }
     const opened = await openHubStream({
       service: prov.service,
       role: prov.role,
       machineId: prov.machineId,
-      actor: { principal: hubMachineId, roles: ['admin'] },
+      actor: callerActor,
       timeoutMs: 10_000,
     });
     if (!opened?.ok) {
@@ -1494,8 +1510,22 @@ export function createGatewayHub({
     if (browserAuthHandler && (activeAhpProxies.size > 0 || activeSseClients.size > 0)) {
       browserAuthHandler.checkSecretRotation();
     }
-    if (lazyKnowledgeDistiller && lazyKnowledgeDistiller.queueLength() > 0 && activeStateStore && !activeStateStore.closed && !activeStateStore.standby) {
-      lazyKnowledgeDistiller.processIdleBatch({ maxJobs: 2 }).catch(() => {});
+    if (
+      lazyKnowledgeDistiller
+      && lazyKnowledgeDistiller.queueLength() > 0
+      && activeStateStore
+      && !activeStateStore.closed
+      && !activeStateStore.standby
+      && !activeStateStore.readOnly
+    ) {
+      const pressure = typeof getQuotaPressureLevel === 'function' ? String(getQuotaPressureLevel() || 'normal') : 'normal';
+      let canWrite = true;
+      if (typeof activeStateStore.assertWritable === 'function') {
+        try { activeStateStore.assertWritable(); } catch { canWrite = false; }
+      }
+      if (canWrite) {
+        lazyKnowledgeDistiller.processIdleBatch({ quotaPressureLevel: pressure, maxJobs: 2 }).catch(() => {});
+      }
     }
   }, Math.min(30_000, Math.max(5_000, Math.floor(heartbeatTimeoutMs / 3))));
   sweepTimer.unref();

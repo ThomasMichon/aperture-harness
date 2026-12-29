@@ -3103,7 +3103,7 @@ export function createControlPlane({
         case 'router.route': {
           const router = typeof getStatelessRouter === 'function' ? getStatelessRouter() : null;
           if (!router) throw new StateStoreError('not-found', 'Stateless decision.ask router is not configured on this Gateway Hub');
-          result = await router.routeEvent(params);
+          result = await router.routeEvent({ ...params, actor });
           break;
         }
         case 'moderator.propose': {
