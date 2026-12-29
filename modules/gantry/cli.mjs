@@ -11,6 +11,12 @@ import {
 } from './bootstrap.mjs';
 import { main as runSetupCli } from './setup.mjs';
 import {
+  createWholeSystemBackup,
+  inspectBackupEnvelopeHeader,
+  restoreWholeSystemBackup,
+  resumeRestoredAutonomy,
+} from '../gateway/backup-archive.mjs';
+import {
   createDriverRegistry, defaultGatewaySourceDir, deployGatewayRole,
   discoverSwitchframeSuiteOverlays, loadExternalDriverConfig, reconcileFleet,
 } from './fleet.mjs';
@@ -421,12 +427,118 @@ export async function main(argv) {
     throw new Error('Usage: gantry bootstrap-scripts <emit|status|receipts> [--sync-root <dir>] [--spec <json>] [--switchframe-config <path>] [--connector-config <path>] [--include-local-suites] [--dry-run]');
   }
 
+  if (command === 'gateway') {
+    const sub = positional[1] || 'help';
+    const resolveKeyFromFlags = () => {
+      if (typeof flags['key-file'] === 'string' && flags['key-file'].trim()) {
+        return readFileSync(resolve(flags['key-file'].trim()), 'utf8').trim();
+      }
+      if (typeof process.env.APERTURE_BACKUP_KEY_FILE === 'string' && process.env.APERTURE_BACKUP_KEY_FILE.trim()) {
+        return readFileSync(resolve(process.env.APERTURE_BACKUP_KEY_FILE.trim()), 'utf8').trim();
+      }
+      throw new Error('Vault backup key is required: pass --key-file <path> or set APERTURE_BACKUP_KEY_FILE');
+    };
+
+    if (sub === 'backup') {
+      const backupKey = resolveKeyFromFlags();
+      const keyId = typeof flags['key-id'] === 'string' && flags['key-id'].trim() ? flags['key-id'].trim() : 'vault-backup-primary';
+      const backendKind = typeof flags.backend === 'string' ? flags.backend : 'json';
+      let tier1 = null;
+      if (typeof flags.state === 'string' && flags.state.trim()) {
+        tier1 = backendKind === 'sqlite'
+          ? { backendKind: 'sqlite', sqlitePath: resolve(flags.state.trim()) }
+          : { backendKind: 'json', statePath: resolve(flags.state.trim()) };
+      }
+      const sinks = [];
+      if (typeof flags.sink === 'string' && flags.sink.trim()) {
+        sinks.push({
+          kind: 'sync-root',
+          dir: resolve(flags.sink.trim()),
+          ...(flags['max-archives'] ? { maxArchives: Number(flags['max-archives']) } : {}),
+        });
+      }
+      const res = await createWholeSystemBackup({
+        tier1,
+        artifactStoreDir: typeof flags['artifacts-dir'] === 'string' ? resolve(flags['artifacts-dir']) : null,
+        wikiRepoDir: typeof flags['wiki-dir'] === 'string' ? resolve(flags['wiki-dir']) : null,
+        sessionLogDbPath: typeof flags['session-log-db'] === 'string' ? resolve(flags['session-log-db']) : null,
+        authorityIncarnation: flags.incarnation ? Number(flags.incarnation) : 1,
+        releaseVersion: typeof flags['release-version'] === 'string' ? flags['release-version'] : '0.0.0-dev',
+        keyId,
+        backupKey,
+        outputPath: typeof flags.out === 'string' ? resolve(flags.out) : null,
+        sinks,
+      });
+      console.log(JSON.stringify({
+        ok: true,
+        archiveId: res.archiveId,
+        createdAt: res.createdAt,
+        keyId: res.keyId,
+        envelopeSha256: res.envelopeSha256,
+        archiveBytes: res.archiveBytes,
+        outputPath: res.outputPath,
+        sinks: res.sinks,
+        manifest: res.manifest,
+      }, null, 2));
+      return;
+    }
+
+    if (sub === 'restore') {
+      const archiveArg = positional[2] || (typeof flags.archive === 'string' ? flags.archive : null);
+      if (!archiveArg) {
+        throw new Error('Usage: gantry gateway restore <archive> --target-dir <dir> --key-file <path> [--allow-overwrite]');
+      }
+      if (typeof flags['target-dir'] !== 'string' || !flags['target-dir'].trim()) {
+        throw new Error('gantry gateway restore requires --target-dir <dir>');
+      }
+      const backupKey = resolveKeyFromFlags();
+      const res = await restoreWholeSystemBackup({
+        archivePath: resolve(archiveArg),
+        targetDir: resolve(flags['target-dir'].trim()),
+        backupKey,
+        allowOverwrite: Boolean(flags['allow-overwrite']),
+        coalesceMissedTicks: Boolean(flags['coalesce-missed-ticks']),
+      });
+      console.log(JSON.stringify({
+        ok: true,
+        restored: res.restored,
+        paths: res.paths,
+        recoveryState: res.recoveryState,
+      }, null, 2));
+      return;
+    }
+
+    if (sub === 'inspect-backup') {
+      const archiveArg = positional[2] || (typeof flags.archive === 'string' ? flags.archive : null);
+      if (!archiveArg) throw new Error('Usage: gantry gateway inspect-backup <archive>');
+      const { header } = inspectBackupEnvelopeHeader(readFileSync(resolve(archiveArg)));
+      console.log(JSON.stringify({ ok: true, header }, null, 2));
+      return;
+    }
+
+    if (sub === 'resume-recovery') {
+      const stateArg = positional[2] || (typeof flags['recovery-state'] === 'string' ? flags['recovery-state'] : null);
+      if (!stateArg) throw new Error('Usage: gantry gateway resume-recovery <recovery-state.json> [--override <id1,id2>]');
+      const overrides = typeof flags.override === 'string'
+        ? flags.override.split(',').map(s => s.trim()).filter(Boolean)
+        : [];
+      const res = resumeRestoredAutonomy({
+        recoveryStatePath: resolve(stateArg),
+        operatorOverrides: overrides,
+      });
+      console.log(JSON.stringify({ ok: true, ...res }, null, 2));
+      return;
+    }
+
+    throw new Error('Usage: gantry gateway <backup|restore|inspect-backup|resume-recovery> ...');
+  }
+
   if (command === 'setup') {
     await runSetupCli(argv.slice(1));
     return;
   }
 
-  throw new Error('Commands: status | drivers | machines | reconcile | deploy-gateway | maintain | bootstrap-scripts | setup | bastion-check | bastion-ssh-proxy | bastion-gateway-carrier');
+  throw new Error('Commands: status | drivers | machines | reconcile | deploy-gateway | gateway | maintain | bootstrap-scripts | setup | bastion-check | bastion-ssh-proxy | bastion-gateway-carrier');
 }
 
 function isInvokedDirectly() {
