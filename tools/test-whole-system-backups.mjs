@@ -685,7 +685,7 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     sq.close();
     const sqArchive = join(dir, 'sq-v2.apbk');
     await createWholeSystemBackup({
-      tier1: { backendKind: 'sqlite', statePath: sqPath, schemaVersion: 1 },
+      tier1: { backendKind: 'sqlite', sqlitePath: sqPath, schemaVersion: 1 },
       backupKey: key,
       outputPath: sqArchive,
       nowMs: t0,
