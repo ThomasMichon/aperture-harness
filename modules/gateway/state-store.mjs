@@ -1143,13 +1143,27 @@ export function createGatewayStateStore({
   const ahpOps = createAhpControlOps(opsCtx);
 
   function applyRecoveryResume({
+    state = null,
     skippedTaskIds = [],
     nowMs: resumeNowMs = nowMs(),
     coalesceMissedTicks = false,
     maxCoalescedTicks = 1,
   } = {}) {
     assertWritable();
+    // Verify that the recovery document matches this exact live state store (epoch, authority identity, and path)!
+    if (state && typeof state === 'object') {
+      if (state.tier1Path && resolvedPath && resolve(state.tier1Path) !== resolvedPath) {
+        throw new StateStoreError('conflict', `Recovery state tier1Path "${state.tier1Path}" does not match live Gateway state store "${resolvedPath}"`);
+      }
+      if (state.recoveryEpochId && doc.recoveryEpochId && state.recoveryEpochId !== doc.recoveryEpochId) {
+        throw new StateStoreError('conflict', `Recovery epoch mismatch (${state.recoveryEpochId} != ${doc.recoveryEpochId})`);
+      }
+      if (state.authorityIdentity && doc.authorityIdentity && state.authorityIdentity !== doc.authorityIdentity) {
+        throw new StateStoreError('conflict', `Authority identity mismatch (${state.authorityIdentity} != ${doc.authorityIdentity})`);
+      }
+    }
     const prevDoc = structuredClone(doc);
+    const resumeIso = new Date(resumeNowMs).toISOString();
     const skipSet = new Set(Array.isArray(skippedTaskIds) ? skippedTaskIds.map(String) : []);
     const boundedKeep = Number.isInteger(maxCoalescedTicks) && maxCoalescedTicks >= 1 ? maxCoalescedTicks : 1;
     let unpausedRoutines = 0;
@@ -1172,6 +1186,7 @@ export function createGatewayStateStore({
         for (const tk of missedTicks.slice(0, missedTicks.length - boundedKeep)) tk.status = 'skipped-on-recovery';
       }
       rt.pausedForRecovery = false;
+      rt.updatedAt = resumeIso;
       unpausedRoutines++;
     }
     for (const t of iter(doc.tasks)) {
@@ -1184,6 +1199,8 @@ export function createGatewayStateStore({
         t.status = 'queued';
         unpausedTasks++;
       }
+      t.revision = (Number.isInteger(t.revision) ? t.revision : 0) + 1;
+      t.updatedAt = resumeIso;
     }
     commitMutation(() => { doc = prevDoc; });
     return { unpausedRoutines, unpausedTasks, skippedMergedTasks, revision: doc.revision };

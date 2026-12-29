@@ -698,15 +698,26 @@ export async function createWholeSystemBackup({
       let totalBytes = 0;
       for (const hash of combinedHashes) {
         const scope = refByHash.get(hash) || 'default';
+        let blobBytes = null;
         const got = artStore.get(hash, { scopeKey: scope, verifyChecksum: true });
-        if (!got) throw new Error(`Pinned Tier 2 artifact ${hash} could not be read for backup cut`);
-        const verifiedSha = sha256Hex(got.data);
+        if (got) {
+          blobBytes = got.data;
+        } else {
+          // If a live reference was removed concurrently while our backup pin still protects the physical blob,
+          // read the pinned CAS object directly from disk and verify its SHA-256 checksum!
+          const directBlobPath = join(resolve(artifactStoreDir), 'blobs', hash.slice(0, 2), hash);
+          if (existsSync(directBlobPath)) {
+            blobBytes = readFileSync(directBlobPath);
+          }
+        }
+        if (!blobBytes) throw new Error(`Pinned Tier 2 artifact ${hash} could not be read for backup cut`);
+        const verifiedSha = sha256Hex(blobBytes);
         if (verifiedSha !== hash) {
           throw new Error(`Tier 2 artifact checksum mismatch during backup for ${hash}`);
         }
-        objects.push({ sha256: hash, sizeBytes: got.data.length });
-        tier2BlobsB64[hash] = got.data.toString('base64');
-        totalBytes += got.data.length;
+        objects.push({ sha256: hash, sizeBytes: blobBytes.length });
+        tier2BlobsB64[hash] = blobBytes.toString('base64');
+        totalBytes += blobBytes.length;
       }
       tier2Meta = {
         included: true,
@@ -902,13 +913,12 @@ export async function shipBackupToSinks({
         })
         .sort((a, b) => b.name.localeCompare(a.name)); // Newest archiveId timestamp first
 
-      // Reserve 1 retention slot for the newly shipped archive so total count NEVER exceeds maxArchives!
-      const otherFiles = files.filter(f => f.name !== fileName);
-      const maxOther = maxArchives !== null ? Math.max(0, maxArchives - 1) : null;
+      // Apply retention strictly by newest archive creation order across ALL archives (including the incoming one)
+      // so retrying an older archive can NEVER evict a newer recovery point!
       const ageCutoffMs = maxAgeDays !== null ? nowMs - (maxAgeDays * 86_400_000) : null;
-      for (let i = 0; i < otherFiles.length; i++) {
-        const f = otherFiles[i];
-        const overCount = maxOther !== null && i >= maxOther;
+      for (let i = 0; i < files.length; i++) {
+        const f = files[i];
+        const overCount = maxArchives !== null && i >= maxArchives;
         const overAge = ageCutoffMs !== null && f.mtimeMs > 0 && f.mtimeMs < ageCutoffMs;
         if (overCount || overAge) {
           try {
@@ -1120,8 +1130,11 @@ async function applySafeStartToSqliteTier1(sqlitePath, {
         } else if (r.collection === 'venues' && payload.lease) {
           payload.lease = null;
           changed = true;
-        } else if (r.collection === 'claims' && payload.status !== 'released' && payload.status !== 'revoked-on-recovery') {
-          payload.status = 'revoked-on-recovery';
+        } else if (r.collection === 'claims' && payload.status !== 'released') {
+          // Revoke writer authority while preserving `requires-settlement` so dirty claims still gate sessions.close!
+          payload.status = 'requires-settlement';
+          payload.writerAuthorityRevoked = true;
+          payload.revokedReason = 'restored-fresh-incarnation';
           payload.lease = null;
           changed = true;
         } else if (r.collection === 'routines') {
@@ -1204,6 +1217,7 @@ export async function restoreWholeSystemBackup({
   authorityCounterPath = null,
   allocateAuthorityIncarnation = null,
   currentRetentionEvidence = null,
+  resolveRetentionEvidence = null,
   allowOverwrite = false,
   coalesceMissedTicks = false,
   maxCoalescedTicks = 1,
@@ -1239,6 +1253,22 @@ export async function restoreWholeSystemBackup({
   const targetStateLock = join(absTarget, 'gateway-state.json.lock');
   if (existsSync(targetStateLock)) {
     throw new Error(`Refusing restore into "${absTarget}": active Gateway Hub holds writer lock "${targetStateLock}"`);
+  }
+  // With allowOverwrite, refuse partial-tier archives over a target containing existing managed tiers
+  // that this archive will NOT replace (preventing mixed-authority state)!
+  if (allowOverwrite) {
+    const existingManaged = [
+      { present: existsSync(join(absTarget, 'gateway-state.json')) || existsSync(join(absTarget, 'gateway-state.sqlite')), included: Boolean(manifest.tier1), label: 'Tier 1 state' },
+      { present: existsSync(join(absTarget, 'artifacts')), included: Boolean(manifest.tier2?.included), label: 'Tier 2 artifacts' },
+      { present: existsSync(join(absTarget, 'working-wiki.git')), included: Boolean(manifest.tier3?.included), label: 'Tier 3 Working Wiki' },
+      { present: existsSync(join(absTarget, 'session-logging.sqlite')), included: Boolean(manifest.sessionLogging?.included), label: 'Session Logging catalog' },
+    ];
+    const unreplaced = existingManaged.filter(t => t.present && !t.included).map(t => t.label);
+    if (unreplaced.length > 0) {
+      throw new Error(
+        `Refusing partial overwrite restore into "${absTarget}": archive omits existing managed tier(s) (${unreplaced.join(', ')})`,
+      );
+    }
   }
   const restoredAt = new Date(nowMs).toISOString();
   const backupTsMs = Date.parse(manifest.createdAt);
@@ -1322,10 +1352,12 @@ export async function restoreWholeSystemBackup({
       for (const v of iterateCollection(stateObj.venues)) {
         if (v.lease) v.lease = null;
       }
-      // Revoke restored task/resource claims so prior holders cannot renew unexpired claims!
+      // Revoke writer authority on restored claims while keeping `requires-settlement` so sessions.close
+      // and Observatory still enforce settlement on dirty/ahead claims!
       for (const cl of iterateCollection(stateObj.claims)) {
-        if (cl.status !== 'released' && cl.status !== 'revoked-on-recovery') {
-          cl.status = 'revoked-on-recovery';
+        if (cl.status !== 'released') {
+          cl.status = 'requires-settlement';
+          cl.writerAuthorityRevoked = true;
           cl.revokedReason = 'restored-fresh-incarnation';
         }
         if (cl.lease) cl.lease = null;
@@ -1388,21 +1420,33 @@ export async function restoreWholeSystemBackup({
       restoredPaths.tier1Path = tier1Out;
     } else if (manifest.tier1.backendKind === 'sqlite') {
       const tier1Out = join(absTarget, 'gateway-state.sqlite');
-      writeFilePrivateAtomic(tier1Out, t1Bytes);
-      // Apply schema-aware safe-start transformation (including routines & task claims) before exposing SQLite!
-      const sqliteSafe = await applySafeStartToSqliteTier1(tier1Out, {
-        freshAuthorityIncarnation,
-        recoveryEpochId,
-        authorityIdentity,
-        coalesceMissedTicks,
-        maxCoalescedTicks,
-        nowMs,
-      });
-      pausedRoutines.push(...sqliteSafe.pausedRoutines);
-      pausedAutopilotItems.push(...sqliteSafe.pausedAutopilotItems);
-      openExternalRefs.push(...sqliteSafe.openExternalRefs);
-      trackedDiskAssets.push(...sqliteSafe.trackedDiskAssets);
-      restoredPaths.tier1Path = tier1Out;
+      const tier1Stage = join(absTarget, `.restore-t1-${randomBytes(4).toString('hex')}.sqlite`);
+      try {
+        // Transform and validate inside a clean staged SQLite file BEFORE retiring destination sidecars and publishing!
+        writeFilePrivateAtomic(tier1Stage, t1Bytes);
+        const sqliteSafe = await applySafeStartToSqliteTier1(tier1Stage, {
+          freshAuthorityIncarnation,
+          recoveryEpochId,
+          authorityIdentity,
+          coalesceMissedTicks,
+          maxCoalescedTicks,
+          nowMs,
+        });
+        for (const p of [tier1Out, `${tier1Out}-wal`, `${tier1Out}-shm`]) {
+          if (existsSync(p)) rmSync(p, { force: true });
+        }
+        renameSync(tier1Stage, tier1Out);
+        pausedRoutines.push(...sqliteSafe.pausedRoutines);
+        pausedAutopilotItems.push(...sqliteSafe.pausedAutopilotItems);
+        openExternalRefs.push(...sqliteSafe.openExternalRefs);
+        trackedDiskAssets.push(...sqliteSafe.trackedDiskAssets);
+        restoredPaths.tier1Path = tier1Out;
+      } catch (err) {
+        try { rmSync(tier1Stage, { force: true }); } catch {}
+        try { rmSync(`${tier1Stage}-wal`, { force: true }); } catch {}
+        try { rmSync(`${tier1Stage}-shm`, { force: true }); } catch {}
+        throw err;
+      }
     } else if (manifest.tier1.backendKind === 'postgres') {
       if (typeof pgRestoreFn !== 'function') {
         throw new Error('Restoring a PostgreSQL Tier 1 backup requires pgRestoreFn(dumpBuffer, { freshAuthorityIncarnation, recoveryEpochId, authorityIdentity }) returning safe-start recovery inventory');
@@ -1552,30 +1596,36 @@ export async function restoreWholeSystemBackup({
         if (existsSync(p)) rmSync(p, { force: true });
       }
     };
-    const verifiedAtMs = typeof currentRetentionEvidence?.verifiedAt === 'string'
-      ? Date.parse(currentRetentionEvidence.verifiedAt)
+    const effectiveRetentionEvidence = typeof resolveRetentionEvidence === 'function'
+      ? await resolveRetentionEvidence({ backupCreatedAt: manifest.createdAt, restoredAt, manifest })
+      : currentRetentionEvidence;
+    const verifiedAtMs = typeof effectiveRetentionEvidence?.verifiedAt === 'string'
+      ? Date.parse(effectiveRetentionEvidence.verifiedAt)
       : NaN;
+    // Accept evidence verified within a 60s pre-call fetch window of `restoredAt` (or via resolveRetentionEvidence)
+    // while strictly rejecting stale evidence verified only at backup time when restore happens later!
     const hasVerifiedEvidence = Boolean(
-      currentRetentionEvidence
-      && typeof currentRetentionEvidence === 'object'
+      effectiveRetentionEvidence
+      && typeof effectiveRetentionEvidence === 'object'
       && Number.isFinite(verifiedAtMs)
-      && verifiedAtMs >= nowMs
-      && (!Number.isFinite(backupTsMs) || verifiedAtMs >= backupTsMs),
+      && verifiedAtMs >= (nowMs - 60_000)
+      && (!Number.isFinite(backupTsMs) || verifiedAtMs >= backupTsMs)
+      && (!Number.isFinite(backupTsMs) || (nowMs - backupTsMs) <= 60_000 || verifiedAtMs > backupTsMs),
     );
     let quarantineReason = hasVerifiedEvidence ? null : 'current-retention-evidence-unverified';
     if (hasVerifiedEvidence) {
       const DatabaseSync = await getDatabaseSync();
       const slStage = join(absTarget, `.restore-sl-${randomBytes(4).toString('hex')}.sqlite`);
       writeFilePrivateAtomic(slStage, Buffer.from(payloads.sessionLogSqliteB64, 'base64'));
-      const effectiveRetentionDays = Number.isInteger(currentRetentionEvidence.retentionDays) && currentRetentionEvidence.retentionDays >= 1
-        ? Math.min(currentRetentionEvidence.retentionDays, manifest.sessionLogging.retentionDays || 90)
+      const effectiveRetentionDays = Number.isInteger(effectiveRetentionEvidence.retentionDays) && effectiveRetentionEvidence.retentionDays >= 1
+        ? Math.min(effectiveRetentionEvidence.retentionDays, manifest.sessionLogging.retentionDays || 90)
         : (manifest.sessionLogging.retentionDays || 90);
       const db = new DatabaseSync(slStage);
       try {
         const hasTomb = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tombstones'").get());
         const hasWm = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='retention_watermarks'").get());
-        const needTomb = Array.isArray(currentRetentionEvidence.extraTombstones) && currentRetentionEvidence.extraTombstones.length > 0;
-        const needWm = Array.isArray(currentRetentionEvidence.watermarks) && currentRetentionEvidence.watermarks.length > 0;
+        const needTomb = Array.isArray(effectiveRetentionEvidence.extraTombstones) && effectiveRetentionEvidence.extraTombstones.length > 0;
+        const needWm = Array.isArray(effectiveRetentionEvidence.watermarks) && effectiveRetentionEvidence.watermarks.length > 0;
         if ((needTomb && !hasTomb) || (needWm && !hasWm)) {
           quarantineReason = 'missing-deletion-evidence-tables';
         } else {
@@ -1586,7 +1636,7 @@ export async function restoreWholeSystemBackup({
                 INSERT INTO tombstones (scope_key, session_id, deleted_at, reason) VALUES (?, ?, ?, ?)
                 ON CONFLICT(scope_key, session_id) DO NOTHING
               `);
-              for (const tb of currentRetentionEvidence.extraTombstones) {
+              for (const tb of effectiveRetentionEvidence.extraTombstones) {
                 if (tb && typeof tb.sessionId === 'string') {
                   stmt.run(tb.scopeKey || 'default', tb.sessionId, tb.deletedAt || restoredAt, tb.reason || 'post-backup-delete');
                 }
@@ -1607,7 +1657,7 @@ export async function restoreWholeSystemBackup({
                     THEN excluded.budget_evicted_through_ts ELSE retention_watermarks.budget_evicted_through_ts END,
                   updated_at = excluded.updated_at
               `);
-              for (const wm of currentRetentionEvidence.watermarks) {
+              for (const wm of effectiveRetentionEvidence.watermarks) {
                 if (wm && typeof wm.scopeKey === 'string') {
                   stmtWm.run(wm.scopeKey, wm.expiredBeforeTs || null, wm.budgetEvictedThroughTs || null, restoredAt);
                 }
@@ -1651,6 +1701,7 @@ export async function restoreWholeSystemBackup({
   //    Report `gatewayStarted: false` / `interactiveReady: false` until a live Gateway Hub boots with this recovery state!
   const recoveryState = {
     schemaVersion: RECOVERY_STATE_SCHEMA_VERSION,
+    recoveryRevision: 1,
     mode: 'safe-start-recovery',
     recoveryEpochId,
     authorityIdentity,
@@ -1713,6 +1764,7 @@ export async function reconcileRestoredGateway({
 } = {}) {
   const absPath = resolve(recoveryStatePath);
   const state = JSON.parse(readFileSync(absPath, 'utf8'));
+  const startRevision = Number.isInteger(state.recoveryRevision) ? state.recoveryRevision : 1;
   const reconciledAt = new Date(nowMs).toISOString();
 
   // Preserve existing deltas for any scope whose probe was NOT executed in this call!
@@ -1861,6 +1913,17 @@ export async function reconcileRestoredGateway({
     unresolvedDeltas: deltas.length,
   };
 
+  // Re-check persisted recoveryRevision & mode after async external probes so an in-flight
+  // reconciliation can NEVER overwrite a concurrent resume or newer recovery transition!
+  const latestOnDisk = JSON.parse(readFileSync(absPath, 'utf8'));
+  const latestRevision = Number.isInteger(latestOnDisk.recoveryRevision) ? latestOnDisk.recoveryRevision : 1;
+  if (latestOnDisk.mode === 'active' || latestOnDisk.unattendedAutonomyPaused === false) {
+    throw new Error('Reconciliation aborted: recovery state was already resumed concurrently');
+  }
+  if (latestRevision !== startRevision) {
+    throw new Error(`Reconciliation conflict: recoveryRevision changed concurrently (${startRevision} -> ${latestRevision}); retry reconciliation`);
+  }
+  state.recoveryRevision = startRevision + 1;
   writeFilePrivateAtomic(absPath, JSON.stringify(state, null, 2));
   return {
     reconciled: state.reconciliationCompleted,
@@ -1962,11 +2025,13 @@ export async function resumeRestoredAutonomy({
       if (existsSync(lockPath)) {
         throw new Error(`Refusing offline JSON resume while active Gateway Hub holds "${lockPath}"; supply applyLiveResume to mutate through the live state store`);
       }
-      const stateObj = JSON.parse(readFileSync(state.tier1Path, 'utf8'));
+      const stateObj = JSON.parse(readFileSync(state.tier1Path, 'utf8').replace(/^\uFEFF/u, ''));
+      const resumeIso = new Date(nowMs).toISOString();
       for (const rt of iterateCollection(stateObj.routines)) {
         if (rt.pausedForRecovery) {
           applyMissedTickPolicy(rt, { nowMs, coalesceMissedTicks, maxCoalescedTicks });
           rt.pausedForRecovery = false;
+          rt.updatedAt = resumeIso;
           unpausedRoutines++;
         }
       }
@@ -1980,8 +2045,12 @@ export async function resumeRestoredAutonomy({
             t.status = 'queued';
             unpausedTasks++;
           }
+          t.revision = (Number.isInteger(t.revision) ? t.revision : 0) + 1;
+          t.updatedAt = resumeIso;
         }
       }
+      stateObj.revision = (Number.isInteger(stateObj.revision) ? stateObj.revision : 0) + 1;
+      stateObj.updatedAt = resumeIso;
       writeFilePrivateAtomic(state.tier1Path, JSON.stringify(stateObj, null, 2));
     } else if (state.tier1BackendKind === 'sqlite') {
       const DatabaseSync = await getDatabaseSync();
@@ -2025,6 +2094,7 @@ export async function resumeRestoredAutonomy({
 
   state.unattendedAutonomyPaused = false;
   state.mode = 'active';
+  state.recoveryRevision = (Number.isInteger(state.recoveryRevision) ? state.recoveryRevision : 1) + 1;
   state.resumedAt = new Date(nowMs).toISOString();
   state.operatorOverrides = [...new Set([...(state.operatorOverrides || []), ...overrideSet])];
   state.steeringCard = {

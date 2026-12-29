@@ -315,7 +315,9 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     const restoredTier1 = JSON.parse(readFileSync(restored.paths.tier1Path, 'utf8'));
     assert.equal(restoredTier1.attachments['att-1'].status, 'detached');
     assert.equal(restoredTier1.venues['v-1'].lease, null);
-    assert.equal(restoredTier1.claims['cl-1'].status, 'revoked-on-recovery');
+    assert.equal(restoredTier1.claims['cl-1'].status, 'requires-settlement');
+    assert.equal(restoredTier1.claims['cl-1'].writerAuthorityRevoked, true);
+    assert.equal(restoredTier1.claims['cl-1'].lease, null);
     assert.equal(restoredTier1.assets['wt-1'].lease, null);
     assert.equal(restoredTier1.routines['rt-nightly'].pausedForRecovery, true);
     assert.equal(restoredTier1.tasks['task-auto-1'].status, 'paused-for-recovery');

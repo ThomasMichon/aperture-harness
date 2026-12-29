@@ -779,6 +779,11 @@ export async function main(argv) {
               throw new Error('gateway-hub artifactStoreDir must be a non-empty string');
             }
           }
+          if (c.recoveryStatePath !== undefined && c.recoveryStatePath !== null) {
+            if (typeof c.recoveryStatePath !== 'string' || !c.recoveryStatePath.trim()) {
+              throw new Error('gateway-hub recoveryStatePath must be a non-empty string');
+            }
+          }
           buildVerifierFromConfig(c.auth);
         },
       });
