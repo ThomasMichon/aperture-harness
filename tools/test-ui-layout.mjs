@@ -17,6 +17,7 @@ import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { computeWebSocketAccept, createWsServerFrameParser, encodeWsFrame } from '../modules/gateway/protocol.mjs';
 import { renderObservatoryHtml } from '../modules/gateway/web-ui.mjs';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -243,6 +244,66 @@ async function main() {
     res.end();
   });
 
+  srv.on('upgrade', (req, socket, head) => {
+    const key = req.headers['sec-websocket-key'];
+    if (!key || !req.url?.startsWith('/api/v1/hosts/')) {
+      socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    const accept = computeWebSocketAccept(key);
+    socket.write(
+      'HTTP/1.1 101 Switching Protocols\r\n'
+      + 'Upgrade: websocket\r\n'
+      + 'Connection: Upgrade\r\n'
+      + `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
+    );
+    const parser = createWsServerFrameParser({
+      onMessage(payload) {
+        let msg;
+        try { msg = JSON.parse(payload.toString('utf8')); } catch { return; }
+        if (msg?.id === undefined) return;
+        let result = {};
+        if (msg.method === 'initialize') {
+          result = { protocolVersion: '1.0.0', serverInfo: { name: 'fixture-ahp-host', version: '1.0.0' } };
+        } else if (msg.method === 'subscribe') {
+          const ch = String(msg.params?.channel || '');
+          if (ch.startsWith('ahp-session:/')) {
+            const sid = ch.slice('ahp-session:/'.length);
+            result = { snapshot: { state: { defaultChat: `ahp-chat:/${sid}/default` } } };
+          } else {
+            result = {
+              snapshot: {
+                state: {
+                  turns: [
+                    {
+                      id: 'turn-1',
+                      userMessage: { text: 'Inspect the attached worktree and verify responsive alignment.' },
+                      responseParts: [
+                        { type: 'text', text: 'Worktree attached and verified cleanly across desktop and mobile viewports.' },
+                      ],
+                    },
+                  ],
+                },
+              },
+            };
+          }
+        }
+        const reply = JSON.stringify({ jsonrpc: '2.0', id: msg.id, result });
+        socket.write(encodeWsFrame(0x1, Buffer.from(reply, 'utf8')));
+      },
+      onPing(payload) {
+        socket.write(encodeWsFrame(0xA, payload));
+      },
+      onClose() {
+        try { socket.end(); } catch {}
+      },
+    });
+    if (head && head.length) parser(head);
+    socket.on('data', parser);
+    socket.on('error', () => {});
+  });
+
   await new Promise(r => srv.listen(0, '127.0.0.1', r));
   const { port } = srv.address();
   const url = `http://127.0.0.1:${port}/ui`;
@@ -277,11 +338,12 @@ async function main() {
           await page.click('details.adv summary');
           report.push(await auditPage(page, `${bName}/${vp.name}/workbench-create-advanced`));
 
-          // 3. Active Chat Session view (unconditionally require fixture session card)
+          // 3. Active Chat Session view (unconditionally require fixture session card & live AHP WebSocket init)
           await page.click('#btn-cancel-create');
           await page.waitForSelector('.session-card');
           await page.locator('.session-card').first().click();
           await page.waitForSelector('#chat-shell.active');
+          await page.waitForSelector('#btn-chat-send:not([disabled])');
           report.push(await auditPage(page, `${bName}/${vp.name}/workbench-chat-active`));
           if (shotDir && (vp.name === '1280x800' || vp.name === '390x844')) {
             await page.screenshot({ path: join(shotDir, `${bName}-${vp.name}-chat.png`) });
