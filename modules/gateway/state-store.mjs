@@ -60,7 +60,7 @@ export function restoreGatewayStateBackup({ backupPath, statePath, forumStorePat
   const lockPath = acquireExclusiveStoreLock(statePath, lockOwnerId);
   let restoredForum = false;
   try {
-    for (const path of [statePath, forumStorePath, `${forumStorePath}-wal`, `${forumStorePath}-shm`]) {
+    for (const path of [statePath, forumStorePath, `${forumStorePath}-wal`, `${forumStorePath}-shm`, `${forumStorePath}-journal`]) {
       if (lstatSync(path, { throwIfNoEntry: false })) throw new StateStoreError('conflict', 'Restore requires fresh Gateway state and Forum paths');
     }
     if (hasForum) {
