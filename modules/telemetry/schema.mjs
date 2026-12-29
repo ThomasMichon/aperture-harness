@@ -126,7 +126,7 @@ function normalizeRelease(raw) {
   return Object.keys(out).length ? out : undefined;
 }
 
-function normalizeMetricLabels(raw) {
+export function normalizeMetricLabels(raw) {
   if (raw === undefined || raw === null) return {};
   if (typeof raw !== 'object' || Array.isArray(raw)) {
     throw new Error('Invalid metric labels: expected plain object');
@@ -381,6 +381,12 @@ export function parseStoredTelemetryRecord(line) {
         : undefined,
     });
     const preserved = { ...doc, ...validated, schemaVersion: TELEMETRY_SCHEMA_VERSION };
+    // Never allow persisted/archived JSON payloads to carry transport-only authority claims
+    // (live provenance and authenticated sender MUST be bound strictly by Gateway transport metadata).
+    delete preserved._authenticatedSender;
+    delete preserved.authenticatedSender;
+    delete preserved._provenance;
+    delete preserved.provenance;
     if (doc.release) preserved.release = { ...doc.release, ...(validated.release || {}) };
     if (doc.labels) preserved.labels = { ...doc.labels, ...(validated.labels || {}) };
     if (doc.attrs) preserved.attrs = { ...doc.attrs, ...(validated.attrs || {}) };
