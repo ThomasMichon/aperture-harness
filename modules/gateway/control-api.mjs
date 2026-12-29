@@ -944,8 +944,10 @@ export function createControlPlane({
     // Durably settle any unfinished pending broker writes as outcome-unknown BEFORE SQLite closes!
     if (activeDispatches.size > 0 && typeof getWriteBroker === 'function') {
       const broker = getWriteBroker();
-      if (broker && typeof broker.recoverAbandonedPendingWrites === 'function') {
-        try { broker.recoverAbandonedPendingWrites({ maxAgeMs: 0 }); } catch {}
+      if (broker && typeof broker.shutdown === 'function') {
+        try { broker.shutdown({ reason: 'server-closing-drain-timeout' }); } catch {}
+      } else if (broker && typeof broker.recoverAbandonedIntents === 'function') {
+        try { broker.recoverAbandonedIntents({ stoppedExecutorIds: [broker.executorId], reason: 'server-closing-drain-timeout' }); } catch {}
       }
     }
   }
@@ -3054,7 +3056,7 @@ export function createControlPlane({
             target: params.target,
             operation: params.operation,
             payload: params.payload || {},
-            executeFn: writeReq => executeBrokerWrite(writeReq, actor),
+            executeFn: writeReq => executeBrokerWrite({ ...writeReq, signal: shutdownController.signal }, actor),
           });
           emitChange('broker.write.processed', { intentId: result.intent?.intentId, status: result.intent?.status });
           break;

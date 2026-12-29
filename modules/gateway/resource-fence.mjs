@@ -972,7 +972,7 @@ export function openResourceFence(dbPath = ':memory:', {
     };
   }
 
-  function operatorTakeover({ resource, operatorId, settledProof, ttlMs = 300_000 } = {}) {
+  function operatorTakeover({ resource, operatorId, settledProof, ttlMs = 300_000, recordReleaseOutbox = false } = {}) {
     const { resourceKey, machineId: safeMachine } = resolveKeyAndMachine(resource);
     const safeOp = assertSafeId(operatorId, 'operatorId');
     if (!Number.isFinite(ttlMs) || ttlMs < 1000) throw new Error('ttlMs must be >= 1000');
@@ -990,6 +990,13 @@ export function openResourceFence(dbPath = ':memory:', {
       const existing = db.prepare('SELECT * FROM resource_custody WHERE resource_key = ?').get(resourceKey);
       if (existing && existing.state !== 'released') {
         assertValidStopProof(existing, settledProof);
+        // Atomically enqueue the validated old-owner stop proof inside the SAME transaction as custody replacement!
+        if (recordReleaseOutbox && settledProof && typeof settledProof.containmentToken === 'string' && settledProof.containmentToken) {
+          db.prepare(`
+            INSERT OR REPLACE INTO pending_hub_releases (resource_key, containment_token, proof_json, created_at)
+            VALUES (?, ?, ?, ?)
+          `).run(resourceKey, settledProof.containmentToken, JSON.stringify(settledProof), nowIso);
+        }
       } else {
         assertValidStopProof(null, settledProof);
       }

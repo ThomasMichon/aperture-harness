@@ -937,16 +937,13 @@ export function createWorktreeAllocator({
             method: 'operator-settled',
           });
         }
-        // Durably queue the old resource's verified release proof BEFORE replacing custody (for BOTH
-        // managed-Venue and resource-based takeovers) so the Hub always settles the prior token!
-        const releaseKey = entry?.custody?.resourceKey || existingCur?.resourceKey || null;
-        if (releaseKey && settledProof && settledProof.stopped === true) {
-          queueHubRelease(releaseKey, settledProof);
-        }
+        // Validate the stop proof and atomically persist the Hub release outbox INSIDE operatorTakeover's
+        // transaction so an invalid/stale proof NEVER pollutes pending_hub_releases!
         const res = activeFence.operatorTakeover({
           resource: targetResource,
           operatorId: req.operatorId.trim(),
           settledProof,
+          recordReleaseOutbox: true,
           ...(req.ttlMs !== undefined ? { ttlMs: Number(req.ttlMs) } : {}),
         });
         if (res?.custody) {

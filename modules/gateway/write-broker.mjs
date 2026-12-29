@@ -567,6 +567,9 @@ export function openWriteBroker(dbPath = ':memory:', {
     const execController = new AbortController();
     activeInFlightControllers.set(intentId, execController);
     const assertIncarnationCurrent = () => {
+      if (brokerClosed) {
+        throw new Error(`External write intent "${intentId}" cancelled: write broker is shutting down`);
+      }
       const livePersisted = readPersistedIncarnation();
       if (execController.signal.aborted || livePersisted !== admittedIncarnation) {
         throw new Error(`External write intent "${intentId}" fenced at provider-send boundary (incarnation ${admittedIncarnation} != ${livePersisted})`);
@@ -584,6 +587,9 @@ export function openWriteBroker(dbPath = ':memory:', {
         assertIncarnationCurrent,
       });
 
+      if (brokerClosed) {
+        return { deduplicated: false, intent: { intentId, status: 'outcome-unknown', errorDetail: 'broker-closed-during-write' } };
+      }
       const doneIso = currentIso();
       if (outcome && outcome.ok === true) {
         db.prepare(`
@@ -611,6 +617,9 @@ export function openWriteBroker(dbPath = ':memory:', {
       `).run(String(outcome?.reason || 'ambiguous-provider-response').slice(0, 256), doneIso, intentId, safeExecutorId, admittedIncarnation);
       return { deduplicated: false, intent: formatIntent(db.prepare('SELECT * FROM write_intents WHERE intent_id = ?').get(intentId)) };
     } catch (err) {
+      if (brokerClosed) {
+        return { deduplicated: false, intent: { intentId, status: 'outcome-unknown', errorDetail: String(err?.message || 'broker-closed') } };
+      }
       const failIso = currentIso();
       const confirmedNotSent = err?.confirmedNotApplied === true;
       const nextStatus = confirmedNotSent ? 'rejected' : 'outcome-unknown';
@@ -664,8 +673,28 @@ export function openWriteBroker(dbPath = ':memory:', {
     return rows.map(formatIntent);
   }
 
+  let brokerClosed = false;
+  let dbClosed = false;
+
+  function shutdown({ reason = 'broker-shutdown' } = {}) {
+    for (const ctrl of activeInFlightControllers.values()) {
+      try { ctrl.abort(new Error(reason)); } catch {}
+    }
+    activeInFlightControllers.clear();
+    if (!brokerClosed && !dbClosed) {
+      try {
+        recoverAbandonedIntents({ stoppedExecutorIds: [safeExecutorId], reason });
+      } catch {}
+    }
+    brokerClosed = true;
+  }
+
   function close() {
-    db.close();
+    if (!brokerClosed) shutdown({ reason: 'broker-closed' });
+    if (!dbClosed) {
+      dbClosed = true;
+      db.close();
+    }
   }
 
   return {
@@ -679,6 +708,7 @@ export function openWriteBroker(dbPath = ':memory:', {
     submitExternalWrite,
     reconcileUnknownOutcome,
     listIntents,
+    shutdown,
     close,
   };
 }
