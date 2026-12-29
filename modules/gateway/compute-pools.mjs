@@ -230,9 +230,11 @@ export function openComputePoolStore(dbPath = ':memory:', {
     const defaultEngine = tier === 'A' ? 'podman' : (tier === 'B' ? 'codespace' : 'cloud-vm');
     const engine = String(input.engine || prev.engine || defaultEngine).trim().toLowerCase();
     if (!ALLOWED_ENGINES.has(engine)) throw makeError('invalid-input', `Invalid compute engine "${engine}"`);
+    const prevDriver = typeof prev.driver === 'string' && prev.driver.trim() ? prev.driver.trim() : null;
+    const prevExplicitDriver = prevDriver && prevDriver !== prev.engine ? prevDriver : null;
     const driver = typeof input.driver === 'string' && input.driver.trim()
       ? input.driver.trim()
-      : (typeof prev.driver === 'string' && prev.driver.trim() ? prev.driver.trim() : engine);
+      : (prevExplicitDriver || engine);
     const nowIso = currentIso();
     const doc = deepMergePreservingUnknown(prev, {
       ...input,
@@ -487,7 +489,8 @@ export function openComputePoolStore(dbPath = ':memory:', {
         resumeToken: updated.resumeToken,
       };
     }
-    const isReady = explicitStatus === 'ready' || (explicitStatus === null && Boolean(resRes.instanceId || resRes.providerHandle));
+    const isReady = explicitStatus === 'ready' || explicitStatus === 'running'
+      || (explicitStatus === null && Boolean(resRes.instanceId || resRes.providerHandle));
     if (!isReady) return null;
     const inst = registerInstance({
       instanceId: resRes.instanceId || `comp-${intent.correlationId}`,
@@ -541,7 +544,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
       const tokStr = String(resumeToken).trim();
       const matchingByToken = listIntents({ profileId: profile.profileId })
         .find(i => i.resumeToken === tokStr);
-      if (!matchingByToken && !scopedIdemKey) {
+      if (!matchingByToken) {
         throw makeError('not-found', `Unknown compute resumeToken for profile "${profile.profileId}"`);
       }
       if (matchingByToken) {
@@ -702,33 +705,44 @@ export function openComputePoolStore(dbPath = ':memory:', {
           if (found && found.exists !== false && found.state === 'running' && found.unused !== true) {
             const candidateInstanceId = found.instanceId || `comp-${existingIntent.correlationId}`;
             const adoptedProviderMachineId = existingIntent.providerMachineId || driverMachineId || null;
-            // Atomically claim the still-provisional intent BEFORE registering the instance so retry adoption
-            // can NEVER overwrite an in-flight or committed cleanup claim!
-            const done = saveIntentIfStatusIn({
-              ...existingIntent,
-              status: 'ready',
-              providerHandle: found.providerHandle || candidateInstanceId,
-              ...(adoptedProviderMachineId ? { providerMachineId: adoptedProviderMachineId } : {}),
-              instanceId: candidateInstanceId,
-              reconciledAt: currentIso(),
-            }, ['pending-create', 'awaiting-interactive']);
-            if (done) {
-              const inst = registerInstance({
+            // Atomically claim the still-provisional intent AND register the instance inside one SQLite TX so
+            // retry adoption can NEVER overwrite a cleanup claim or leave an orphaned ready intent/instance!
+            let done = null;
+            let inst = null;
+            db.exec('BEGIN IMMEDIATE');
+            try {
+              done = saveIntentIfStatusIn({
+                ...existingIntent,
+                status: 'ready',
+                providerHandle: found.providerHandle || candidateInstanceId,
+                ...(adoptedProviderMachineId ? { providerMachineId: adoptedProviderMachineId } : {}),
                 instanceId: candidateInstanceId,
-                profileId: profile.profileId,
-                engine: profile.engine,
-                imageDigest: found.imageDigest || profile.imageDigest || null,
-                trustScope: effTrust,
-                dataScope: effData,
-                credentialScope: effCred,
-                status: 'running',
-                providerHandle: found.providerHandle || found.instanceId,
-                correlationId: existingIntent.correlationId,
-                metadata: {
-                  ...(found.metadata || {}),
-                  ...(adoptedProviderMachineId ? { providerMachineId: adoptedProviderMachineId } : {}),
-                },
-              });
+                reconciledAt: currentIso(),
+              }, ['pending-create', 'awaiting-interactive']);
+              if (done) {
+                inst = registerInstance({
+                  instanceId: candidateInstanceId,
+                  profileId: profile.profileId,
+                  engine: profile.engine,
+                  imageDigest: found.imageDigest || profile.imageDigest || null,
+                  trustScope: effTrust,
+                  dataScope: effData,
+                  credentialScope: effCred,
+                  status: 'running',
+                  providerHandle: found.providerHandle || found.instanceId,
+                  correlationId: existingIntent.correlationId,
+                  metadata: {
+                    ...(found.metadata || {}),
+                    ...(adoptedProviderMachineId ? { providerMachineId: adoptedProviderMachineId } : {}),
+                  },
+                });
+              }
+              db.exec('COMMIT');
+            } catch (txErr) {
+              db.exec('ROLLBACK');
+              throw txErr;
+            }
+            if (done && inst) {
               return { status: 'ready', deduplicated: true, tier, intent: done, instance: inst };
             }
             const refreshedRow = db.prepare('SELECT doc_json FROM compute_intents WHERE intent_id = ?').get(existingIntent.intentId);
@@ -752,8 +766,10 @@ export function openComputePoolStore(dbPath = ':memory:', {
             instance: existingIntent.instanceId ? getInstance(existingIntent.instanceId) : null,
           };
         }
-        // Clear old confirmed-absent idempotency key so the fresh creation attempt can safely own it.
-        db.prepare('UPDATE compute_intents SET idempotency_key = NULL WHERE intent_id = ?').run(existingIntent.intentId);
+        // Clear old confirmed-absent idempotency key in BOTH SQL column and doc_json so the fresh creation attempt can safely own it.
+        const clearedDoc = { ...existingIntent, idempotencyKey: null, updatedAt: currentIso() };
+        db.prepare('UPDATE compute_intents SET idempotency_key = NULL, doc_json = ?, updated_at = ? WHERE intent_id = ?')
+          .run(JSON.stringify(clearedDoc), clearedDoc.updatedAt, existingIntent.intentId);
       }
     }
 
@@ -796,6 +812,10 @@ export function openComputePoolStore(dbPath = ':memory:', {
       if (!createdMeta || typeof createdMeta !== 'object' || (!createdMeta.instanceId && !createdMeta.providerHandle)) {
         throw makeError('driver-failed', `Tier A driver for "${profile.profileId}" returned neither instanceId nor providerHandle`);
       }
+      const explicitTierAStatus = typeof createdMeta.status === 'string' ? createdMeta.status.trim().toLowerCase() : null;
+      if (explicitTierAStatus && explicitTierAStatus !== 'running' && explicitTierAStatus !== 'ready') {
+        throw makeError('driver-failed', `Tier A driver for "${profile.profileId}" returned non-ready status "${explicitTierAStatus}"`);
+      }
       const instance = registerInstance({
         instanceId: createdMeta.instanceId || `tierA-${randomUUID().slice(0, 10)}`,
         profileId: profile.profileId,
@@ -829,7 +849,11 @@ export function openComputePoolStore(dbPath = ':memory:', {
     // and operator permission grant AND reserve the pre-spend intent inside BEGIN IMMEDIATE BEFORE calling driver!
     const maxActive = Number(profile.quota?.maxActive ?? 4);
     const budgetLimitUsd = Number(profile.quota?.budgetLimitUsd ?? 100);
-    const cost = Math.max(0, Number(estimatedCostUsd || 0));
+    const rawCost = (estimatedCostUsd === undefined || estimatedCostUsd === null || estimatedCostUsd === '') ? 0 : Number(estimatedCostUsd);
+    if (!Number.isFinite(rawCost) || rawCost < 0) {
+      throw makeError('invalid-input', `Invalid estimatedCostUsd "${String(estimatedCostUsd)}": expected a finite non-negative number`);
+    }
+    const cost = rawCost;
 
     if (tier === 'B' && !profile.permissionGrant && operatorGrant !== true) {
       return {
@@ -1025,11 +1049,23 @@ export function openComputePoolStore(dbPath = ':memory:', {
     const cleanedUp = [];
     const billingExceptions = [];
     const confirmedAbsent = [];
+    const errors = [];
 
     for (const intent of pending) {
       if (isLiveIntentGuarded(intent.intentId)) continue;
       const profile = getProfile(intent.profileId);
-      const found = await lookupByCorrelation({ correlationId: intent.correlationId, intent });
+      let found;
+      try {
+        found = await lookupByCorrelation({ correlationId: intent.correlationId, intent });
+      } catch (lookupErr) {
+        errors.push({
+          intentId: intent.intentId,
+          profileId: intent.profileId,
+          correlationId: intent.correlationId,
+          error: lookupErr?.message || String(lookupErr),
+        });
+        continue;
+      }
       if (isLiveIntentGuarded(intent.intentId)) continue;
       const reconcilableStatuses = ['pending-create', 'awaiting-interactive', 'billing-exception', 'cleaning-up'];
       const expired = Date.parse(intent.expiresAt) <= nowMs();
@@ -1045,26 +1081,44 @@ export function openComputePoolStore(dbPath = ':memory:', {
 
       const healthyAndUsable = intent.status !== 'billing-exception' && intent.status !== 'cleaning-up' && found.state === 'running' && !expired && found.unused !== true;
       if (healthyAndUsable) {
-        const inst = registerInstance({
-          instanceId: found.instanceId || `comp-${intent.correlationId}`,
-          profileId: intent.profileId,
-          engine: profile?.engine || 'cloud-vm',
-          trustScope: intent.trustScope || 'default',
-          dataScope: intent.dataScope || 'default',
-          credentialScope: intent.credentialScope || 'default',
-          status: 'running',
-          providerHandle: found.providerHandle || found.instanceId,
-          correlationId: intent.correlationId,
-          metadata: intent.providerMachineId ? { providerMachineId: intent.providerMachineId } : {},
-        });
-        const done = saveIntentIfStatusIn({
-          ...intent,
-          status: 'ready',
-          providerHandle: found.providerHandle || inst.instanceId,
-          instanceId: inst.instanceId,
-          reconciledAt: currentIso(),
-        }, ['pending-create', 'awaiting-interactive']);
-        if (done) resumed.push({ intent: done, instance: inst });
+        const candidateInstanceId = found.instanceId || `comp-${intent.correlationId}`;
+        let done = null;
+        let inst = null;
+        db.exec('BEGIN IMMEDIATE');
+        try {
+          done = saveIntentIfStatusIn({
+            ...intent,
+            status: 'ready',
+            providerHandle: found.providerHandle || candidateInstanceId,
+            instanceId: candidateInstanceId,
+            reconciledAt: currentIso(),
+          }, ['pending-create', 'awaiting-interactive']);
+          if (done) {
+            inst = registerInstance({
+              instanceId: candidateInstanceId,
+              profileId: intent.profileId,
+              engine: profile?.engine || 'cloud-vm',
+              trustScope: intent.trustScope || 'default',
+              dataScope: intent.dataScope || 'default',
+              credentialScope: intent.credentialScope || 'default',
+              status: 'running',
+              providerHandle: found.providerHandle || found.instanceId,
+              correlationId: intent.correlationId,
+              metadata: intent.providerMachineId ? { providerMachineId: intent.providerMachineId } : {},
+            });
+          }
+          db.exec('COMMIT');
+        } catch (txErr) {
+          db.exec('ROLLBACK');
+          errors.push({
+            intentId: intent.intentId,
+            profileId: intent.profileId,
+            correlationId: intent.correlationId,
+            error: txErr?.message || String(txErr),
+          });
+          continue;
+        }
+        if (done && inst) resumed.push({ intent: done, instance: inst });
         continue;
       }
 
@@ -1074,6 +1128,15 @@ export function openComputePoolStore(dbPath = ':memory:', {
           ...intent,
           providerHandle: found.providerHandle || found.instanceId || intent.providerHandle || null,
         }, ['pending-create', 'awaiting-interactive']);
+        continue;
+      }
+
+      // Preserve unexpired awaiting-interactive intents when the VM is stopped unless explicitly flagged unused!
+      if (intent.status === 'awaiting-interactive' && !expired && found.state === 'stopped' && found.unused !== true) {
+        saveIntentIfStatusIn({
+          ...intent,
+          providerHandle: found.providerHandle || found.instanceId || intent.providerHandle || null,
+        }, ['awaiting-interactive']);
         continue;
       }
 
@@ -1139,15 +1202,16 @@ export function openComputePoolStore(dbPath = ':memory:', {
       cleanedUp,
       confirmedAbsent,
       billingExceptions,
+      errors,
     };
   }
 
   // --- Managed Container / Codespace Reuse Pools ---
 
   function listActiveLeases(instanceId) {
-    // Include 'releasing' leases so neither exclusive acquisition nor sub-venue attachment can race
-    // with in-flight PID termination or dirty custody persistence!
-    return db.prepare("SELECT * FROM compute_leases WHERE instance_id = ? AND status IN ('active', 'releasing') ORDER BY created_at ASC")
+    // Include 'releasing' and 'commandeering' leases so neither exclusive acquisition nor sub-venue
+    // attachment can race with in-flight PID termination or dirty custody persistence!
+    return db.prepare("SELECT * FROM compute_leases WHERE instance_id = ? AND status IN ('active', 'releasing', 'commandeering') ORDER BY created_at ASC")
       .all(instanceId)
       .map(r => JSON.parse(String(r.doc_json)));
   }
@@ -1245,65 +1309,172 @@ export function openComputePoolStore(dbPath = ':memory:', {
       }
     }
 
-    const activeLeases = listActiveLeases(instanceId);
-    if (activeLeases.length > 0) {
-      throw makeError(
-        'shared-siblings-active',
-        `Cannot acquire exclusive lease on "${instanceId}": ${activeLeases.length} active sibling lease(s) attached/running; drain siblings cleanly first or allocate another instance`,
-        { activeLeaseIds: activeLeases.map(l => l.leaseId) },
-      );
-    }
-
-    const unsettled = listUnsettledCustody(instanceId).filter(c => c.dirtyState !== 'clean');
-    if (unsettled.length > 0) {
-      throw makeError(
-        'unsettled-sibling-custody',
-        `Cannot upgrade "${instanceId}" to exclusive mode: ${unsettled.length} unsettled dirty sibling worktree custody record(s) remain; settle or relocate custody first or allocate another instance`,
-        { custodyIds: unsettled.map(c => c.custodyId) },
-      );
-    }
-
-    // Stop any lingering prior tracked processes BEFORE advancing incarnation and granting exclusive lease!
-    const priorPids = Array.isArray(inst.activeProcesses) ? [...inst.activeProcesses] : [];
-    if (priorPids.length > 0) {
-      if (typeof stopPriorProcesses !== 'function') {
-        throw makeError('prior-processes-active', `Cannot commandeer "${instanceId}": ${priorPids.length} prior process(es) still active and no stopPriorProcesses verifier supplied`);
-      }
-      await stopPriorProcesses({ instanceId, pids: priorPids });
-    }
-
-    const nextIncarnation = Number(inst.incarnation || 1) + 1;
+    // Atomically check leases, unsettled custody, and reserve the instance BEFORE stopping prior processes!
     const leaseId = `lease-ex-${randomUUID().slice(0, 12)}`;
     const fenceToken = `ft-${randomUUID()}`;
-    const nowIso = currentIso();
-
-    const updatedInst = { ...inst, mode: 'exclusive', incarnation: nextIncarnation, activeProcesses: [], updatedAt: nowIso };
-    const leaseDoc = {
-      schemaVersion: COMPUTE_POOL_SCHEMA_VERSION,
-      leaseId,
-      instanceId,
-      mode: 'exclusive',
-      ownerId: safeOwner,
-      threadId: threadId || null,
-      fenceToken,
-      incarnation: nextIncarnation,
-      status: 'active',
-      trackedPids: [],
-      createdAt: nowIso,
-      updatedAt: nowIso,
-    };
+    let priorPids = [];
+    let reservedInDb = false;
+    let committedImmediate = null;
+    let initialIncarnation = Number(inst.incarnation || 1);
 
     db.exec('BEGIN IMMEDIATE');
     try {
-      db.prepare('UPDATE compute_instances SET mode = ?, incarnation = ?, doc_json = ?, updated_at = ? WHERE instance_id = ?')
-        .run('exclusive', nextIncarnation, JSON.stringify(updatedInst), nowIso, instanceId);
-      db.prepare(`
-        INSERT INTO compute_leases (lease_id, instance_id, mode, owner_id, thread_id, idempotency_key, fence_token, incarnation, status, doc_json, created_at, updated_at)
-        VALUES (?, ?, 'exclusive', ?, ?, ?, ?, ?, 'active', ?, ?, ?)
-      `).run(leaseId, instanceId, safeOwner, threadId || null, scopedLeaseKey, fenceToken, nextIncarnation, JSON.stringify(leaseDoc), nowIso, nowIso);
+      const freshInst = getInstance(instanceId);
+      if (!freshInst) throw makeError('not-found', `Compute instance not found: ${instanceId}`);
+      initialIncarnation = Number(freshInst.incarnation || 1);
+
+      if (scopedLeaseKey) {
+        const existingLeaseRow = db.prepare('SELECT * FROM compute_leases WHERE idempotency_key = ?').get(scopedLeaseKey);
+        if (existingLeaseRow) {
+          const existingLease = JSON.parse(String(existingLeaseRow.doc_json));
+          if (existingLeaseRow.instance_id !== instanceId || existingLeaseRow.mode !== 'exclusive') {
+            throw makeError('conflict', `Lease idempotencyKey "${idempotencyKey}" already used for a different instance or mode`);
+          }
+          db.exec('COMMIT');
+          return { lease: existingLease, instance: freshInst, deduplicated: true, fencedPriorIncarnation: Math.max(0, Number(existingLease.incarnation || 1) - 1) };
+        }
+      }
+
+      const activeLeases = listActiveLeases(instanceId);
+      if (activeLeases.length > 0) {
+        throw makeError(
+          'shared-siblings-active',
+          `Cannot acquire exclusive lease on "${instanceId}": ${activeLeases.length} active sibling lease(s) attached/running; drain siblings cleanly first or allocate another instance`,
+          { activeLeaseIds: activeLeases.map(l => l.leaseId) },
+        );
+      }
+
+      const unsettled = listUnsettledCustody(instanceId).filter(c => c.dirtyState !== 'clean');
+      if (unsettled.length > 0) {
+        throw makeError(
+          'unsettled-sibling-custody',
+          `Cannot upgrade "${instanceId}" to exclusive mode: ${unsettled.length} unsettled dirty sibling worktree custody record(s) remain; settle or relocate custody first or allocate another instance`,
+          { custodyIds: unsettled.map(c => c.custodyId) },
+        );
+      }
+
+      priorPids = Array.isArray(freshInst.activeProcesses) ? [...freshInst.activeProcesses] : [];
+      if (priorPids.length > 0 && typeof stopPriorProcesses !== 'function') {
+        throw makeError('prior-processes-active', `Cannot commandeer "${instanceId}": ${priorPids.length} prior process(es) still active and no stopPriorProcesses verifier supplied`);
+      }
+
+      const nowIso = currentIso();
+      if (priorPids.length === 0) {
+        const nextIncarnation = initialIncarnation + 1;
+        const updatedInst = { ...freshInst, mode: 'exclusive', incarnation: nextIncarnation, activeProcesses: [], updatedAt: nowIso };
+        const leaseDoc = {
+          schemaVersion: COMPUTE_POOL_SCHEMA_VERSION,
+          leaseId,
+          instanceId,
+          mode: 'exclusive',
+          ownerId: safeOwner,
+          threadId: threadId || null,
+          fenceToken,
+          incarnation: nextIncarnation,
+          status: 'active',
+          trackedPids: [],
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+        db.prepare('UPDATE compute_instances SET mode = ?, incarnation = ?, doc_json = ?, updated_at = ? WHERE instance_id = ?')
+          .run('exclusive', nextIncarnation, JSON.stringify(updatedInst), nowIso, instanceId);
+        db.prepare(`
+          INSERT INTO compute_leases (lease_id, instance_id, mode, owner_id, thread_id, idempotency_key, fence_token, incarnation, status, doc_json, created_at, updated_at)
+          VALUES (?, ?, 'exclusive', ?, ?, ?, ?, ?, 'active', ?, ?, ?)
+        `).run(leaseId, instanceId, safeOwner, threadId || null, scopedLeaseKey, fenceToken, nextIncarnation, JSON.stringify(leaseDoc), nowIso, nowIso);
+        committedImmediate = { lease: leaseDoc, instance: updatedInst, fencedPriorIncarnation: nextIncarnation - 1 };
+      } else {
+        const reserveDoc = {
+          schemaVersion: COMPUTE_POOL_SCHEMA_VERSION,
+          leaseId,
+          instanceId,
+          mode: 'exclusive',
+          ownerId: safeOwner,
+          threadId: threadId || null,
+          fenceToken,
+          incarnation: initialIncarnation,
+          status: 'commandeering',
+          trackedPids: [],
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+        db.prepare(`
+          INSERT INTO compute_leases (lease_id, instance_id, mode, owner_id, thread_id, idempotency_key, fence_token, incarnation, status, doc_json, created_at, updated_at)
+          VALUES (?, ?, 'exclusive', ?, ?, NULL, ?, ?, 'commandeering', ?, ?, ?)
+        `).run(leaseId, instanceId, safeOwner, threadId || null, fenceToken, initialIncarnation, JSON.stringify(reserveDoc), nowIso, nowIso);
+        reservedInDb = true;
+      }
       db.exec('COMMIT');
     } catch (err) {
       db.exec('ROLLBACK');
+      throw err;
+    }
+
+    if (committedImmediate) {
+      emit('compute.lease.exclusive', { instanceId, leaseId, incarnation: committedImmediate.instance.incarnation });
+      return committedImmediate;
+    }
+
+    // Stop lingering prior tracked processes while holding the durable 'commandeering' reservation!
+    try {
+      await stopPriorProcesses({ instanceId, pids: priorPids });
+    } catch (stopErr) {
+      if (reservedInDb) {
+        db.prepare("DELETE FROM compute_leases WHERE lease_id = ? AND status = 'commandeering'").run(leaseId);
+      }
+      throw stopErr;
+    }
+
+    // Atomically re-verify reservation, absence of other leases/dirty custody, and incarnation before granting exclusivity!
+    let updatedInst;
+    let leaseDoc;
+    let nextIncarnation;
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const freshInst = getInstance(instanceId);
+      if (!freshInst) throw makeError('not-found', `Compute instance not found: ${instanceId}`);
+      if (Number(freshInst.incarnation || 1) !== initialIncarnation) {
+        throw makeError('conflict', `Compute instance "${instanceId}" incarnation changed during exclusive takeover`);
+      }
+      const otherLeases = listActiveLeases(instanceId).filter(l => l.leaseId !== leaseId);
+      if (otherLeases.length > 0) {
+        throw makeError('shared-siblings-active', `Cannot finalize exclusive lease on "${instanceId}": competing lease(s) became active`, { activeLeaseIds: otherLeases.map(l => l.leaseId) });
+      }
+      const unsettled = listUnsettledCustody(instanceId).filter(c => c.dirtyState !== 'clean');
+      if (unsettled.length > 0) {
+        throw makeError('unsettled-sibling-custody', `Cannot finalize exclusive lease on "${instanceId}": unsettled dirty custody appeared`, { custodyIds: unsettled.map(c => c.custodyId) });
+      }
+      nextIncarnation = initialIncarnation + 1;
+      const nowIso = currentIso();
+      updatedInst = { ...freshInst, mode: 'exclusive', incarnation: nextIncarnation, activeProcesses: [], updatedAt: nowIso };
+      leaseDoc = {
+        schemaVersion: COMPUTE_POOL_SCHEMA_VERSION,
+        leaseId,
+        instanceId,
+        mode: 'exclusive',
+        ownerId: safeOwner,
+        threadId: threadId || null,
+        fenceToken,
+        incarnation: nextIncarnation,
+        status: 'active',
+        trackedPids: [],
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      db.prepare('UPDATE compute_instances SET mode = ?, incarnation = ?, doc_json = ?, updated_at = ? WHERE instance_id = ?')
+        .run('exclusive', nextIncarnation, JSON.stringify(updatedInst), nowIso, instanceId);
+      const upd = db.prepare(`
+        UPDATE compute_leases
+        SET idempotency_key = ?, incarnation = ?, status = 'active', doc_json = ?, updated_at = ?
+        WHERE lease_id = ? AND status = 'commandeering'
+      `).run(scopedLeaseKey, nextIncarnation, JSON.stringify(leaseDoc), nowIso, leaseId);
+      if (!upd || Number(upd.changes || 0) === 0) {
+        throw makeError('conflict', `Exclusive lease reservation "${leaseId}" was lost before activation`);
+      }
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      db.prepare("DELETE FROM compute_leases WHERE lease_id = ? AND status = 'commandeering'").run(leaseId);
       throw err;
     }
 
@@ -1360,52 +1531,75 @@ export function openComputePoolStore(dbPath = ':memory:', {
       }
     }
 
-    const active = listActiveLeases(instanceId);
-    if (inst.mode === 'exclusive' && active.some(l => l.mode === 'exclusive')) {
-      throw makeError('exclusive-lease-held', `Instance "${instanceId}" is currently held under an exclusive Commandeer lease`);
-    }
-
-    const leaseId = `subv-${randomUUID().slice(0, 12)}`;
-    const custodyId = `cust-${randomUUID().slice(0, 12)}`;
-    const fenceToken = `ft-${randomUUID()}`;
-    const assignedPort = allocateUniquePort(instanceId);
-    const scratchDir = `/tmp/aperture-subvenues/${leaseId}/scratch`;
-    const configDir = `/tmp/aperture-subvenues/${leaseId}/config`;
-    const workspacePath = `/workspaces/aperture-subvenues/${leaseId}`;
-    const nowIso = currentIso();
-
-    const leaseDoc = {
-      schemaVersion: COMPUTE_POOL_SCHEMA_VERSION,
-      leaseId,
-      instanceId,
-      mode: 'shared',
-      ownerId: safeOwner,
-      threadId: safeThread,
-      repoKey: repoKey || null,
-      fenceToken,
-      incarnation: Number(inst.incarnation || 1),
-      status: 'active',
-      assignedPort,
-      scratchDir,
-      configDir,
-      workspacePath,
-      accountBinding: safeBinding,
-      trackedPids: [],
-      custodyId,
-      createdAt: nowIso,
-      updatedAt: nowIso,
-    };
-
-    const updatedInst = { ...inst, mode: 'shared', updatedAt: nowIso };
+    let leaseDoc;
+    let updatedInst;
+    let assignedPort;
     db.exec('BEGIN IMMEDIATE');
     try {
+      const freshInst = getInstance(instanceId);
+      if (!freshInst) throw makeError('not-found', `Compute instance not found: ${instanceId}`);
+      if (scopedLeaseKey) {
+        const existingLeaseRow = db.prepare('SELECT * FROM compute_leases WHERE idempotency_key = ?').get(scopedLeaseKey);
+        if (existingLeaseRow) {
+          const existingLease = JSON.parse(String(existingLeaseRow.doc_json));
+          if (
+            existingLeaseRow.instance_id !== instanceId
+            || existingLeaseRow.mode !== 'shared'
+            || existingLease.threadId !== safeThread
+            || existingLease.accountBinding !== safeBinding
+            || (existingLease.repoKey || null) !== (repoKey || null)
+          ) {
+            throw makeError('conflict', `Sub-venue lease idempotencyKey "${idempotencyKey}" already used with different parameters, binding, or repository`);
+          }
+          db.exec('COMMIT');
+          return { lease: existingLease, instance: freshInst, deduplicated: true };
+        }
+      }
+
+      const active = listActiveLeases(instanceId);
+      if (active.some(l => l.mode === 'exclusive')) {
+        throw makeError('exclusive-lease-held', `Instance "${instanceId}" is currently held or being commandeered under an exclusive lease`);
+      }
+
+      const leaseId = `subv-${randomUUID().slice(0, 12)}`;
+      const custodyId = `cust-${randomUUID().slice(0, 12)}`;
+      const fenceToken = `ft-${randomUUID()}`;
+      assignedPort = allocateUniquePort(instanceId);
+      const scratchDir = `/tmp/aperture-subvenues/${leaseId}/scratch`;
+      const configDir = `/tmp/aperture-subvenues/${leaseId}/config`;
+      const workspacePath = `/workspaces/aperture-subvenues/${leaseId}`;
+      const nowIso = currentIso();
+
+      leaseDoc = {
+        schemaVersion: COMPUTE_POOL_SCHEMA_VERSION,
+        leaseId,
+        instanceId,
+        mode: 'shared',
+        ownerId: safeOwner,
+        threadId: safeThread,
+        repoKey: repoKey || null,
+        fenceToken,
+        incarnation: Number(freshInst.incarnation || 1),
+        status: 'active',
+        assignedPort,
+        scratchDir,
+        configDir,
+        workspacePath,
+        accountBinding: safeBinding,
+        trackedPids: [],
+        custodyId,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+
+      updatedInst = { ...freshInst, mode: 'shared', updatedAt: nowIso };
       db.prepare('UPDATE compute_instances SET mode = ?, doc_json = ?, updated_at = ? WHERE instance_id = ?')
         .run('shared', JSON.stringify(updatedInst), nowIso, instanceId);
       db.prepare(`
         INSERT INTO compute_leases (lease_id, instance_id, mode, owner_id, thread_id, idempotency_key, fence_token, incarnation, status, assigned_port, scratch_dir, config_dir, account_binding, doc_json, created_at, updated_at)
         VALUES (?, ?, 'shared', ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?)
       `).run(
-        leaseId, instanceId, safeOwner, safeThread, scopedLeaseKey, fenceToken, Number(inst.incarnation || 1),
+        leaseId, instanceId, safeOwner, safeThread, scopedLeaseKey, fenceToken, Number(freshInst.incarnation || 1),
         assignedPort, scratchDir, configDir, safeBinding, JSON.stringify(leaseDoc), nowIso, nowIso,
       );
       db.prepare(`
@@ -1418,7 +1612,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
       throw err;
     }
 
-    emit('compute.lease.subvenue', { instanceId, leaseId, assignedPort, threadId: safeThread });
+    emit('compute.lease.subvenue', { instanceId, leaseId: leaseDoc.leaseId, assignedPort, threadId: safeThread });
     return { lease: leaseDoc, instance: updatedInst };
   }
 

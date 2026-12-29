@@ -357,10 +357,14 @@ export function createGatewayHub({
   }
 
   function isProviderMachineAllowedForActor(machineId, actor) {
-    if (!actor || !Array.isArray(actor.allowedMachines) || actor.allowedMachines.length === 0 || actor.allowedMachines.includes('*')) {
-      return true;
-    }
-    return actor.allowedMachines.includes(machineId);
+    if (!actor) return true;
+    const verdict = isMachineAuthorizedForPrincipal({
+      machineId,
+      principal: actor.principal,
+      roles: Array.isArray(actor.roles) ? actor.roles : [],
+      allowedMachines: Array.isArray(actor.allowedMachines) ? actor.allowedMachines : null,
+    });
+    return verdict.ok;
   }
 
   const effectiveGetComputeDriver = typeof getComputeDriver === 'function'

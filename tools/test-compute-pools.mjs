@@ -295,4 +295,129 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
       store.close();
     }
   });
+
+  test('regression: engine driver tracking, resumeToken validation, Tier A status, finite cost, reconciliation error isolation & exclusive takeover reservation', async () => {
+    const store = openComputePoolStore(':memory:');
+    try {
+      // 1. Default driver follows engine change unless explicitly overridden
+      const p1 = store.upsertProfile({ profileId: 'prof-switch', tier: 'A', engine: 'podman' });
+      assert.equal(p1.driver, 'podman');
+      const p2 = store.upsertProfile({ profileId: 'prof-switch', engine: 'docker' });
+      assert.equal(p2.driver, 'docker');
+      const p3 = store.upsertProfile({ profileId: 'prof-switch', driver: 'custom-drv' });
+      assert.equal(p3.driver, 'custom-drv');
+      const p4 = store.upsertProfile({ profileId: 'prof-switch', engine: 'podman' });
+      assert.equal(p4.driver, 'custom-drv');
+
+      // 2. Tier A rejects explicit non-ready statuses
+      await assert.rejects(() => store.provisionCompute({
+        profileId: 'prof-switch',
+        driver: { create: async () => ({ instanceId: 'bad-tier-a', status: 'failed' }) },
+      }), /non-ready status/iu);
+
+      // 3. Invalid estimatedCostUsd rejected
+      store.upsertProfile({ profileId: 'prof-c-reg', tier: 'C', engine: 'cloud-vm', quota: { maxActive: 3, budgetLimitUsd: 100 } });
+      await assert.rejects(() => store.provisionCompute({
+        profileId: 'prof-c-reg',
+        estimatedCostUsd: 'not-a-number',
+        driver: { create: async () => ({ instanceId: 'vm-x', status: 'ready' }) },
+      }), /Invalid estimatedCostUsd/iu);
+
+      // 4. Unknown resumeToken rejected even when idempotencyKey is supplied
+      await assert.rejects(() => store.provisionCompute({
+        profileId: 'prof-c-reg',
+        idempotencyKey: 'idem-unknown-tok',
+        resumeToken: 'tok-does-not-exist',
+        driver: { create: async () => ({ instanceId: 'vm-x', status: 'ready' }) },
+      }), /Unknown compute resumeToken/iu);
+
+      // 5. Interactive resume accepts status: 'running'
+      const inter = await store.provisionCompute({
+        profileId: 'prof-c-reg',
+        idempotencyKey: 'idem-run-resume',
+        driver: {
+          create: async () => ({ status: 'awaiting-interactive', resumeToken: 'tok-run-1', interactivePrompt: 'Sign in' }),
+        },
+      });
+      assert.equal(inter.status, 'awaiting-interactive');
+      const resumedRun = await store.provisionCompute({
+        profileId: 'prof-c-reg',
+        resumeToken: 'tok-run-1',
+        driver: {
+          resumeInteractive: async () => ({ status: 'running', instanceId: 'vm-resumed-run', providerHandle: 'prov-run-1' }),
+        },
+      });
+      assert.equal(resumedRun.status, 'ready');
+      assert.equal(resumedRun.instance.instanceId, 'vm-resumed-run');
+
+      // 6. Reconciliation catches per-intent lookup failures & preserves unexpired stopped awaiting-interactive intents
+      const awaiting2 = await store.provisionCompute({
+        profileId: 'prof-c-reg',
+        idempotencyKey: 'idem-stopped-await',
+        ttlSec: 3600,
+        driver: {
+          create: async () => ({ status: 'awaiting-interactive', resumeToken: 'tok-stop-1', interactivePrompt: 'MFA' }),
+        },
+      });
+      const pendingFail = await store.provisionCompute({
+        profileId: 'prof-c-reg',
+        idempotencyKey: 'idem-lookup-err',
+        ttlSec: 3600,
+        driver: {
+          create: async () => { throw new Error('transient network timeout'); },
+        },
+      }).catch(() => null);
+      assert.equal(pendingFail, null);
+      const rec = await store.reconcileProvisionalIntents({
+        profileId: 'prof-c-reg',
+        lookupByCorrelation: async ({ correlationId }) => {
+          if (correlationId === awaiting2.intent.correlationId) {
+            return { exists: true, state: 'stopped', providerHandle: 'vm-stopped-mfa' };
+          }
+          throw new Error('provider offline');
+        },
+      });
+      assert.equal(rec.errors.length, 1);
+      assert.equal(rec.billingExceptions.length, 0);
+      const stillAwaiting = store.listIntents({ profileId: 'prof-c-reg' }).find(i => i.intentId === awaiting2.intent.intentId);
+      assert.equal(stillAwaiting.status, 'awaiting-interactive');
+
+      // 7. acquireExclusiveLease reserves instance before stopPriorProcesses so concurrent sub-venue cannot slip in
+      store.registerInstance({
+        instanceId: 'inst-race-1',
+        engine: 'podman',
+        trustScope: 't1',
+        dataScope: 'd1',
+        credentialScope: 'c1',
+        activeProcesses: [4242],
+      });
+      let subVenueErr = null;
+      const exTakeover = await store.acquireExclusiveLease({
+        instanceId: 'inst-race-1',
+        ownerId: 'owner-ex',
+        trustScope: 't1',
+        dataScope: 'd1',
+        credentialScope: 'c1',
+        stopPriorProcesses: async () => {
+          try {
+            store.acquireSubVenueLease({
+              instanceId: 'inst-race-1',
+              ownerId: 'owner-sub',
+              threadId: 'th-race',
+              accountBinding: 'vault:acc',
+              trustScope: 't1',
+              dataScope: 'd1',
+              credentialScope: 'c1',
+            });
+          } catch (err) {
+            subVenueErr = err;
+          }
+        },
+      });
+      assert.equal(exTakeover.lease.status, 'active');
+      assert.ok(subVenueErr && /exclusive/iu.test(subVenueErr.message));
+    } finally {
+      store.close();
+    }
+  });
 });

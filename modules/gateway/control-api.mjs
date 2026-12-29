@@ -3365,6 +3365,9 @@ export function createControlPlane({
             throw new StateStoreError('forbidden', `Compute lease "${params.leaseId}" belongs to "${targetLease.ownerId}", not "${actor.principal}"`);
           }
           const inst = pools.getInstance(targetLease.instanceId);
+          if (inst?.metadata?.providerMachineId) {
+            assertMachineAuthorized(inst.metadata.providerMachineId, actor, admin);
+          }
           const driver = inst?.profileId && typeof getComputeDriver === 'function'
             ? getComputeDriver(inst.profileId, { actor, providerMachineId: inst?.metadata?.providerMachineId || null })
             : null;
@@ -3386,6 +3389,10 @@ export function createControlPlane({
           const owningLease = custody.leaseId ? pools.getLease(custody.leaseId) : null;
           if (!admin && (!owningLease || owningLease.ownerId !== actor.principal)) {
             throw new StateStoreError('forbidden', `Sub-venue custody "${params.custodyId}" belongs to another principal; admin or lease owner required`);
+          }
+          const inst = pools.getInstance(custody.instanceId);
+          if (inst?.metadata?.providerMachineId) {
+            assertMachineAuthorized(inst.metadata.providerMachineId, actor, admin);
           }
           result = pools.settleSubVenueCustody(params.custodyId, { reason: params.reason });
           emitChange('compute.custody.settled', { custodyId: params.custodyId });
