@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { chmodSync, closeSync, existsSync, mkdirSync, openSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync } from 'node:fs';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 // Phase 7.3: External & Forge Write Broker for Aperture Gateway.
@@ -46,6 +46,62 @@ function tightenPrivateFile(filePath) {
   try { chmodSync(filePath, 0o600); } catch { /* Best-effort POSIX tightening. */ }
 }
 
+const CREDENTIAL_URL_CONFIG_RE = /(?:^|\r?\n)\s*(?:extraheader\s*=|helper\s*=|url\s*=\s*https?:\/\/[^/\s@]+:[^/\s@]+@)/imu;
+const SCOPED_HTTP_HEADER_SECTION_RE = /\[(?:http|credential)\s+"[^"]+"\][\s\S]*?(?=\r?\n\[|$)/giu;
+
+/**
+ * Inspects a workspace's `.git/config` (and linked worktree commondir config) for URL-scoped
+ * `http.<url>.extraHeader`, `credential.<url>.helper`, or embedded remote credentials that
+ * `GIT_CONFIG_KEY_n=http.extraHeader` alone cannot shadow. Fails closed if any are present.
+ */
+export function assertWorkspaceGitConfigSafe(workspaceDir) {
+  if (typeof workspaceDir !== 'string' || !workspaceDir.trim()) return { ok: true, checkedFiles: [] };
+  const dotGit = join(resolve(workspaceDir), '.git');
+  if (!existsSync(dotGit)) return { ok: true, checkedFiles: [] };
+
+  const configPaths = new Set();
+  try {
+    const st = statSync(dotGit);
+    if (st.isDirectory()) {
+      configPaths.add(join(dotGit, 'config'));
+    } else if (st.isFile()) {
+      const content = readFileSync(dotGit, 'utf8');
+      const m = /^gitdir:\s*(.+)$/imu.exec(content);
+      if (m) {
+        const gitDir = isAbsolute(m[1].trim()) ? m[1].trim() : resolve(resolve(workspaceDir), m[1].trim());
+        configPaths.add(join(gitDir, 'config'));
+        const commonFile = join(gitDir, 'commondir');
+        if (existsSync(commonFile)) {
+          const commonRel = readFileSync(commonFile, 'utf8').trim();
+          const commonDir = isAbsolute(commonRel) ? commonRel : resolve(gitDir, commonRel);
+          configPaths.add(join(commonDir, 'config'));
+        }
+      }
+    }
+  } catch (err) {
+    throw new Error(`Unable to inspect workspace Git config at "${workspaceDir}": ${err?.message || err}`);
+  }
+
+  const checkedFiles = [];
+  for (const cfgPath of configPaths) {
+    if (!existsSync(cfgPath)) continue;
+    checkedFiles.push(cfgPath);
+    const raw = readFileSync(cfgPath, 'utf8');
+    // 1. Reject embedded user:pass@ credentials in any remote/url entry
+    if (/^\s*(?:url|pushurl)\s*=\s*https?:\/\/[^/\s@]+:[^/\s@]+@/imu.test(raw)) {
+      throw new Error(`Refusing workspace Git config with embedded remote credentials: ${cfgPath}`);
+    }
+    // 2. Reject URL-scoped `[http "<url>"]` extraHeader or `[credential "<url>"]` helper overrides
+    const matches = raw.match(SCOPED_HTTP_HEADER_SECTION_RE) || [];
+    for (const section of matches) {
+      if (CREDENTIAL_URL_CONFIG_RE.test(section)) {
+        throw new Error(`Refusing workspace Git config with URL-scoped credential/extraHeader override: ${cfgPath}`);
+      }
+    }
+  }
+  return { ok: true, checkedFiles };
+}
+
 /**
  * Produces an allowlisted, Git-isolated read-only runtime environment for worker-callable Venue
  * shells so autonomous runtimes never inherit write tokens, SSH agents, `GIT_ASKPASS`, or
@@ -55,9 +111,13 @@ export function buildWorkerCredentialEnv(baseEnv = {}, {
   readOnlyToken = null,
   readOnlyCredentialHelper = null,
   isolatedHomeDir = null,
+  workspaceDir = null,
   extraAllowedKeys = [],
   platform = process.platform,
 } = {}) {
+  if (workspaceDir) {
+    assertWorkspaceGitConfigSafe(workspaceDir);
+  }
   const allowed = new Set(WORKER_ENV_ALLOWLIST);
   if (Array.isArray(extraAllowedKeys)) {
     for (const key of extraAllowedKeys) {

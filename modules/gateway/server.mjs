@@ -1874,26 +1874,42 @@ export function createGatewayHub({
           storeErr = err;
         }
       }
-      return new Promise((resolve, reject) => {
-        server.close(async () => {
-          // Await ALL in-flight async Gateway control dispatches (including broker.write on closed streams)
-          // BEFORE closing SQLite handles for resource fence, write broker, and artifact store!
-          if (controlPlane && typeof controlPlane.drain === 'function') {
-            try { await controlPlane.drain({ timeoutMs: 5000 }); } catch {}
-          }
-          if (ownsResourceFence && activeResourceFence) {
-            try { activeResourceFence.close(); } catch (err) { if (!storeErr) storeErr = err; }
-          }
-          if (ownsWriteBroker && activeWriteBroker) {
-            try { activeWriteBroker.close(); } catch (err) { if (!storeErr) storeErr = err; }
-          }
-          if (ownsArtifactStore && activeArtifactStore) {
-            try { activeArtifactStore.close(); } catch (err) { if (!storeErr) storeErr = err; }
-          }
-          if (storeErr) reject(storeErr);
-          else resolve();
+      return (async () => {
+        // Begin bounded draining and broker cancellation BEFORE waiting for active HTTP handlers
+        // (such as an in-flight /api/v1/broker/writes call) so hanging executors can never block Hub shutdown!
+        if (controlPlane && typeof controlPlane.drain === 'function') {
+          try { await controlPlane.drain({ timeoutMs: 5000 }); } catch {}
+        }
+        if (activeWriteBroker && typeof activeWriteBroker.shutdown === 'function') {
+          try { activeWriteBroker.shutdown(); } catch {}
+        }
+        await new Promise((resolveClose) => {
+          let settled = false;
+          const done = () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(closeTimer);
+            resolveClose();
+          };
+          const closeTimer = setTimeout(() => {
+            try { server.closeAllConnections?.(); } catch {}
+            done();
+          }, 5000);
+          closeTimer.unref();
+          try { server.closeIdleConnections?.(); } catch {}
+          server.close(done);
         });
-      });
+        if (ownsResourceFence && activeResourceFence) {
+          try { activeResourceFence.close(); } catch (err) { if (!storeErr) storeErr = err; }
+        }
+        if (ownsWriteBroker && activeWriteBroker) {
+          try { activeWriteBroker.close(); } catch (err) { if (!storeErr) storeErr = err; }
+        }
+        if (ownsArtifactStore && activeArtifactStore) {
+          try { activeArtifactStore.close(); } catch (err) { if (!storeErr) storeErr = err; }
+        }
+        if (storeErr) throw storeErr;
+      })();
     },
   };
 }

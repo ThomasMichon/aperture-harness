@@ -190,11 +190,13 @@ export function buildVenueWorkerEnv({
   readOnlyToken = null,
   readOnlyCredentialHelper = null,
   isolatedHomeDir = null,
+  workspaceDir = null,
 } = {}) {
   const sanitized = buildWorkerCredentialEnv(env, {
     readOnlyToken,
     readOnlyCredentialHelper,
     isolatedHomeDir,
+    workspaceDir,
     platform,
   });
   const enrichedPath = buildEnrichedVenuePath({ env: sanitized, platform, homeDir, execPath, fileExists });

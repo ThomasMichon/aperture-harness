@@ -499,6 +499,7 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
     const fakeLivePids = new Set();
     const boundary = createVenueProcessBoundary({
       venueId: 'venue-proc-test',
+      verifyContainmentEmptyFn: () => fakeLivePids.size === 0,
       spawnFn: () => {
         const pid = 99001;
         fakeLivePids.add(pid);
@@ -507,6 +508,26 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
       isAliveFn: (pid) => fakeLivePids.has(pid),
       killPidFn: async (pid) => { fakeLivePids.delete(pid); },
     });
+    // Default requireEnforcedContainment MUST reject process-group-only stop certification when PIDs were spawned!
+    const unenforced = createVenueProcessBoundary({
+      venueId: 'venue-proc-unenforced',
+      spawnFn: () => ({ pid: 99002, once() {} }),
+      isAliveFn: () => false,
+      killPidFn: async () => {},
+    });
+    unenforced.spawnContained(process.execPath, ['-e', '0']);
+    await unenforced.terminateAll({ graceMs: 100 });
+    assert.throws(() => unenforced.verifyStopped({
+      containmentToken: 'ct-unenforced',
+      authorityIncarnation: 1,
+      processGroupId: unenforced.boundaryId,
+    }), /verifiable enforced containment/iu);
+
+    // URL-scoped http.<url>.extraHeader in workspace .git/config MUST be rejected by buildWorkerCredentialEnv!
+    const badGitWs = join(dir, 'bad-git-ws');
+    mkdirSync(join(badGitWs, '.git'), { recursive: true });
+    writeFileSync(join(badGitWs, '.git', 'config'), '[http "https://github.com/"]\n\textraHeader = AUTHORIZATION: basic secret\n');
+    assert.throws(() => buildWorkerCredentialEnv({}, { workspaceDir: badGitWs }), /URL-scoped credential\/extraHeader override/iu);
     const sleeper = boundary.spawnContained(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: 'ignore' });
     try {
       assert.ok(Number.isInteger(sleeper.pid) && sleeper.pid > 0);

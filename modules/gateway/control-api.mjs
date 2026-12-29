@@ -3056,7 +3056,13 @@ export function createControlPlane({
             target: params.target,
             operation: params.operation,
             payload: params.payload || {},
-            executeFn: writeReq => executeBrokerWrite({ ...writeReq, signal: shutdownController.signal }, actor),
+            executeFn: (writeReq) => {
+              const signals = [writeReq?.signal, shutdownController.signal].filter(Boolean);
+              const combinedSignal = signals.length > 1 && typeof AbortSignal?.any === 'function'
+                ? AbortSignal.any(signals)
+                : (signals[0] || shutdownController.signal);
+              return executeBrokerWrite({ ...writeReq, signal: combinedSignal }, actor);
+            },
           });
           emitChange('broker.write.processed', { intentId: result.intent?.intentId, status: result.intent?.status });
           break;

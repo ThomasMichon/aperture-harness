@@ -80,7 +80,7 @@ export function createVenueProcessBoundary({
   containmentKind = null,
   cgroupProcsPath = null,
   verifyContainmentEmptyFn = null,
-  requireEnforcedContainment = false,
+  requireEnforcedContainment = true,
   spawnFn = spawn,
   isAliveFn = null,
   killPidFn = null,
@@ -298,14 +298,11 @@ export function createVenueProcessBoundary({
       throw new Error(`Cannot certify stop proof for "${id}": ${lastTerminationError}`);
     }
     const enforcedBoundary = Boolean(
-      containmentKind === 'container'
-      || containmentKind === 'cgroup'
-      || containmentKind === 'job-object'
-      || cgroupProcsPath
+      cgroupProcsPath
       || typeof verifyContainmentEmptyFn === 'function',
     );
     if (requireEnforcedContainment && entries.size > 0 && !enforcedBoundary) {
-      throw new Error(`Cannot certify stop proof for "${id}": enforced containment (container/cgroup/job-object) is required to rule out orphaned descendants`);
+      throw new Error(`Cannot certify stop proof for "${id}": verifiable enforced containment (cgroupProcsPath or verifyContainmentEmptyFn) is required to rule out detached descendants`);
     }
     if (typeof verifyContainmentEmptyFn === 'function') {
       const empty = verifyContainmentEmptyFn();
