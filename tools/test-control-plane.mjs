@@ -1584,6 +1584,10 @@ test('Web UI layout containment invariants prevent sidebar, drawer, toolbar, and
   assert.match(html, /\.obs-header\s*\{[^}]*flex-wrap:\s*wrap/u);
   assert.match(html, /\.obs-grid\s*\{[^}]*minmax\(min\(420px,\s*100%\),\s*1fr\)/u);
   assert.match(html, /\.create-drawer-actions\s*\{[^}]*flex-wrap:\s*wrap/u);
+  // Mobile @media override must appear after base .workspace rule so it wins the CSS cascade.
+  const baseWorkspaceIdx = html.indexOf('.workspace {');
+  const mobileWbIdx = html.indexOf('#view-workbench.active { display: flex; flex-direction: column;');
+  assert.ok(baseWorkspaceIdx !== -1 && mobileWbIdx > baseWorkspaceIdx);
   // Public placeholders must stay org-neutral.
   assert.match(html, /Fix login in my-service/u);
   assert.match(html, /Connect my-repo/u);

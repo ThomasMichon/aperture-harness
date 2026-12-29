@@ -136,13 +136,6 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
     /* Tab 1: Clean Workspace & Chat two-pane layout */
     #view-workbench { flex: 1; min-height: 0; min-width: 0; display: none; grid-template-columns: minmax(0, 330px) minmax(0, 1fr); }
     #view-workbench.active { display: grid; }
-    @media (max-width: 900px) {
-      #view-workbench.active { display: flex; flex-direction: column; overflow-y: auto; }
-      aside.sidebar { flex: 0 0 auto; border-right: none; border-bottom: 1px solid var(--border); overflow: visible; }
-      .sidebar-top { max-height: none; overflow-y: visible; }
-      .session-list { flex: 0 0 auto; overflow-y: visible; }
-      .workspace { flex: 1 0 auto; min-height: 360px; }
-    }
     aside.sidebar { border-right: 1px solid var(--border); background: var(--panel); display: flex; flex-direction: column; min-height: 0; min-width: 0; overflow-x: hidden; }
     .sidebar-top { padding: 14px; border-bottom: 1px solid var(--border); display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; min-width: 0; overflow-y: auto; max-height: 75vh; flex-shrink: 0; }
     .create-drawer { background: var(--panel2); border: 1px solid var(--border); border-radius: 8px; padding: 12px; display: none; grid-template-columns: minmax(0, 1fr); gap: 10px; min-width: 0; max-width: 100%; overflow: hidden; }
@@ -174,6 +167,13 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
 
     /* Main chat workspace */
     .workspace { display: flex; flex-direction: column; min-height: 0; min-width: 0; background: var(--bg); }
+    @media (max-width: 900px) {
+      #view-workbench.active { display: flex; flex-direction: column; overflow-y: auto; }
+      aside.sidebar { flex: 0 0 auto; border-right: none; border-bottom: 1px solid var(--border); overflow: visible; }
+      .sidebar-top { max-height: none; overflow: visible; }
+      .session-list { flex: 0 0 auto; overflow: visible; }
+      .workspace { flex: 1 0 auto; min-height: 360px; }
+    }
     .empty-state { flex: 1; display: grid; place-items: center; padding: 24px; min-width: 0; }
     .empty-card { width: 100%; max-width: 560px; min-width: 0; background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 24px 28px; display: grid; gap: 14px; }
     .empty-card h2 { margin: 0; font-size: 18px; }

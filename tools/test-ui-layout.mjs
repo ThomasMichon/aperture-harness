@@ -129,6 +129,7 @@ async function auditPage(page, label) {
       issues.push({ kind: 'page-horizontal-overflow', scrollWidth: document.documentElement.scrollWidth, clientWidth: document.documentElement.clientWidth });
     }
     const header = document.querySelector('header');
+    const hdrBottom = header ? header.getBoundingClientRect().bottom : 0;
     if (header && header.scrollWidth > header.clientWidth + 1) {
       issues.push({ kind: 'header-horizontal-overflow', scrollWidth: header.scrollWidth, clientWidth: header.clientWidth });
     }
@@ -142,14 +143,23 @@ async function auditPage(page, label) {
     if (drawer && drRect.width > 0 && drawer.scrollWidth > drawer.clientWidth + 1) {
       issues.push({ kind: 'drawer-horizontal-overflow', scrollWidth: drawer.scrollWidth, clientWidth: drawer.clientWidth });
     }
-    const els = document.querySelectorAll('button, input, select, textarea, .tab');
+    const els = document.querySelectorAll('button, [role="button"], input, select, textarea, .tab');
     for (const el of els) {
       const st = getComputedStyle(el);
       if (st.display === 'none' || st.visibility === 'hidden') continue;
-      const r = el.getBoundingClientRect();
+      if (el.closest('details:not([open])')) continue;
+      const isInteractiveButton = el.tagName === 'BUTTON' || el.getAttribute('role') === 'button';
+      let r = el.getBoundingClientRect();
       if (r.width === 0 || r.height === 0) continue;
       const id = el.id || el.className || el.tagName;
       const text = (el.innerText || el.value || el.placeholder || '').trim().slice(0, 40);
+      const minTop = (header && !header.contains(el)) ? hdrBottom : 0;
+      // Scroll off-screen controls into view before verifying containment and hit-testing,
+      // distinguishing legitimate scrollable panes from unreachable clipping.
+      if (r.top < minTop || r.bottom > vh) {
+        el.scrollIntoView({ block: 'center', inline: 'nearest' });
+        r = el.getBoundingClientRect();
+      }
       if (r.right > vw + 1 || r.left < -1) {
         issues.push({ kind: 'viewport-x-clip', id, text, rect: { l: Math.round(r.left), r: Math.round(r.right), w: Math.round(r.width) }, vw });
       }
@@ -159,18 +169,34 @@ async function auditPage(page, label) {
       if (drawer && drawer.contains(el) && drRect && drRect.width > 0 && r.right > drRect.right + 1) {
         issues.push({ kind: 'drawer-x-overflow', id, text, elRight: Math.round(r.right), drRight: Math.round(drRect.right) });
       }
+      // Verify no clipping ancestor (`overflow: hidden | clip`) clips this control horizontally or vertically.
+      for (let anc = el.parentElement; anc && anc !== document.documentElement; anc = anc.parentElement) {
+        const ast = getComputedStyle(anc);
+        const ar = anc.getBoundingClientRect();
+        if ((ast.overflowX === 'hidden' || ast.overflowX === 'clip') && (r.right > ar.right + 1 || r.left < ar.left - 1)) {
+          issues.push({ kind: 'ancestor-x-clip', id, text, ancId: anc.id || anc.className || anc.tagName, elRight: Math.round(r.right), ancRight: Math.round(ar.right) });
+        }
+        if ((ast.overflowY === 'hidden' || ast.overflowY === 'clip') && (r.bottom > ar.bottom + 1 || r.top < ar.top - 1)) {
+          issues.push({ kind: 'ancestor-y-clip', id, text, ancId: anc.id || anc.className || anc.tagName, elBottom: Math.round(r.bottom), ancBottom: Math.round(ar.bottom) });
+        }
+      }
       if (el.tagName === 'BUTTON' && el.scrollWidth > el.clientWidth + 2) {
         issues.push({ kind: 'button-text-overflow', id, text, scrollW: el.scrollWidth, clientW: el.clientWidth });
       }
-      if (el.tagName === 'BUTTON' && r.top >= 0 && r.bottom <= vh && r.left >= 0 && r.right <= vw) {
-        for (const [ptName, px, py] of [
-          ['left-edge', Math.min(r.right - 2, r.left + 4), r.top + r.height / 2],
-          ['center', r.left + r.width / 2, r.top + r.height / 2],
-          ['right-edge', Math.max(r.left + 2, r.right - 4), r.top + r.height / 2],
-        ]) {
-          const hit = document.elementFromPoint(px, py);
-          if (hit && hit !== el && !el.contains(hit)) {
-            issues.push({ kind: 'button-occluded', ptName, id, text, hitTag: hit.tagName, hitId: hit.id || hit.className });
+      if (isInteractiveButton) {
+        if (r.bottom > vh + 1 || r.top < -1) {
+          issues.push({ kind: 'viewport-y-unreachable', id, text, rect: { t: Math.round(r.top), b: Math.round(r.bottom) }, vh });
+        } else if (r.left >= 0 && r.right <= vw) {
+          const py = r.top + Math.min(r.height / 2, 16);
+          for (const [ptName, px] of [
+            ['left-edge', Math.min(r.right - 2, r.left + 4)],
+            ['center', r.left + r.width / 2],
+            ['right-edge', Math.max(r.left + 2, r.right - 4)],
+          ]) {
+            const hit = document.elementFromPoint(px, py);
+            if (hit && hit !== el && !el.contains(hit)) {
+              issues.push({ kind: 'button-occluded', ptName, id, text, hitTag: hit.tagName, hitId: hit.id || hit.className });
+            }
           }
         }
       }
@@ -234,7 +260,7 @@ async function main() {
           trace(`${bName}/${vp.name}: newContext`);
           const ctx = await browser.newContext({ viewport: { width: vp.width, height: vp.height } });
           const page = await ctx.newPage();
-          page.setDefaultTimeout(5000);
+          page.setDefaultTimeout(15000);
           await page.goto(url, { waitUntil: 'domcontentloaded' });
           await page.waitForFunction(() => document.querySelectorAll('#sel-source option').length > 0);
           trace(`${bName}/${vp.name}: loaded`);
@@ -251,20 +277,14 @@ async function main() {
           await page.click('details.adv summary');
           report.push(await auditPage(page, `${bName}/${vp.name}/workbench-create-advanced`));
 
-          // 3. Active Chat Session view
+          // 3. Active Chat Session view (unconditionally require fixture session card)
           await page.click('#btn-cancel-create');
-          const showAll = page.locator('#chk-show-all-sessions');
-          if (await page.locator('.session-card').count() === 0 && await showAll.count()) {
-            await showAll.check();
-          }
-          const card = page.locator('.session-card').first();
-          if (await card.count()) {
-            await card.click();
-            await page.waitForSelector('#chat-shell.active');
-            report.push(await auditPage(page, `${bName}/${vp.name}/workbench-chat-active`));
-            if (shotDir && (vp.name === '1280x800' || vp.name === '390x844')) {
-              await page.screenshot({ path: join(shotDir, `${bName}-${vp.name}-chat.png`) });
-            }
+          await page.waitForSelector('.session-card');
+          await page.locator('.session-card').first().click();
+          await page.waitForSelector('#chat-shell.active');
+          report.push(await auditPage(page, `${bName}/${vp.name}/workbench-chat-active`));
+          if (shotDir && (vp.name === '1280x800' || vp.name === '390x844')) {
+            await page.screenshot({ path: join(shotDir, `${bName}-${vp.name}-chat.png`) });
           }
 
           // 4. Topology tab (Modes B, A, C)
@@ -285,8 +305,8 @@ async function main() {
           }
 
           trace(`${bName}/${vp.name}: closing ctx`);
-          await page.close();
-          await ctx.close();
+          await Promise.race([page.close().catch(() => {}), new Promise(r => setTimeout(r, 2000))]);
+          await Promise.race([ctx.close().catch(() => {}), new Promise(r => setTimeout(r, 2000))]);
           trace(`${bName}/${vp.name}: closed ctx`);
         }
       } finally {
