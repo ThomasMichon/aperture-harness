@@ -100,15 +100,15 @@ function tightenPrivateFile(filePath) {
   try { chmodSync(filePath, 0o600); } catch {}
 }
 
-function assertSafeDatabasePaths(path) {
+export function assertSafeDatabasePaths(path, error = makeError) {
   for (const file of [dirname(path), path, `${path}-wal`, `${path}-shm`, `${path}-journal`]) {
     if (lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) {
-      throw makeError('unsafe-path', 'Forum SQLite files and their directory must not be symbolic links');
+      throw error('unsafe-path', 'SQLite files and their directory must not be symbolic links');
     }
   }
 }
 
-function makeSnapshotStagingPrivate(path) {
+export function makeSnapshotStagingPrivate(path, error = makeError) {
   if (process.platform !== 'win32') {
     chmodSync(path, 0o700);
     return;
@@ -130,7 +130,7 @@ function makeSnapshotStagingPrivate(path) {
       env: { ...process.env, APERTURE_SNAPSHOT_STAGING: path }, windowsHide: true, timeout: 5000, encoding: 'utf8',
     });
   if (secured.error || secured.status !== 0) {
-    throw makeError('unsafe-path', 'Could not restrict Forum snapshot staging to its owner');
+    throw error('unsafe-path', 'Could not restrict snapshot staging to its owner');
   }
 }
 
@@ -434,6 +434,7 @@ export function openForumStore(dbPath, {
   }
 
   const assertWriterLease = () => withWriterLease(check => check());
+  let inboxWriteRevision = 0;
 
   function transaction(fn) {
     return withWriterLease(assertWritable => {
@@ -443,6 +444,7 @@ export function openForumStore(dbPath, {
         const result = fn();
         assertWritable();
         db.exec('COMMIT');
+        inboxWriteRevision++;
         return result;
       } catch (err) {
         db.exec('ROLLBACK');
@@ -517,6 +519,24 @@ export function openForumStore(dbPath, {
       });
       rememberWorkerBinding(updated);
       return updated;
+    });
+  }
+
+  function finishAgendaExecution(threadId, executionRevision, sessionId, outcome) {
+    return transaction(() => {
+      const thread = getThread(threadId);
+      const binding = getWorkerBinding(sessionId);
+      if (thread?.executionRevision !== executionRevision || thread.activeSessionId !== sessionId
+        || binding?.executionRevision !== executionRevision || binding.threadId !== threadId) return false;
+      const now = currentIso();
+      supersedeWorkerBlockingCards(threadId, executionRevision, 'agenda-execution-finished', now);
+      const status = outcome === 'verified' ? 'verified' : ['canceled', 'superseded'].includes(outcome) ? 'canceled' : 'parked';
+      saveThread({
+        ...thread, activeSessionId: null, executionStatus: status, quiescenceState: 'quiescent',
+        deliverableVerified: status === 'verified', custodyUnresolved: false, custodyRetained: false,
+        statusChip: `Agenda · ${status}`, updatedAt: now,
+      });
+      return true;
     });
   }
 
@@ -660,6 +680,22 @@ export function openForumStore(dbPath, {
     const lim = Math.max(1, Math.min(500, Number(limit || 100)));
     const sql = `SELECT doc_json FROM forum_threads${clauses.length ? ` WHERE ${clauses.join(' AND ')}` : ''} ORDER BY updated_at DESC LIMIT ?`;
     return db.prepare(sql).all(...params, lim).map(r => JSON.parse(String(r.doc_json)));
+  }
+
+  function inboxProjectionRevision() {
+    return `${inboxWriteRevision}:${db.prepare('PRAGMA data_version').get().data_version}`;
+  }
+
+  function listInboxSources() {
+    const documents = rows => rows.map(row => JSON.parse(row.doc_json));
+    return {
+      threads: documents(db.prepare(`SELECT doc_json FROM forum_threads
+        WHERE conversation_status NOT IN ('resolved', 'archived') ORDER BY thread_id`).all()),
+      cards: documents(db.prepare(`SELECT c.doc_json FROM forum_steering_cards AS c JOIN forum_threads AS t USING (thread_id)
+        WHERE t.conversation_status NOT IN ('resolved', 'archived')
+          AND (c.status = 'pending' OR (c.status = 'answered' AND json_extract(c.doc_json, '$.handoffPending') = 1))
+        ORDER BY c.card_id`).all()),
+    };
   }
 
   function listInputs(threadId) {
@@ -1670,8 +1706,11 @@ export function openForumStore(dbPath, {
     dbPath,
     createThread,
     getThread,
+    listInboxSources,
+    inboxProjectionRevision,
     getWorkerBinding,
     bindDispatchedWorker,
+    finishAgendaExecution,
     bindWriterLease,
     listThreads,
     listInputs,

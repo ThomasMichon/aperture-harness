@@ -24,12 +24,13 @@ const UNIT_FILES = [
   join(REPO_ROOT, 'tools', 'test-postgres-store.mjs'),
   join(REPO_ROOT, 'tools', 'test-tier2-tier3-storage.mjs'),
   join(REPO_ROOT, 'tools', 'test-control-plane.mjs'),
+  join(REPO_ROOT, 'tools', 'test-ahp.mjs'),
   join(REPO_ROOT, 'tools', 'test-ssh-and-broker.mjs'),
   join(REPO_ROOT, 'tools', 'test-containers.mjs'),
   join(REPO_ROOT, 'tools', 'test-gantry.mjs'),
   join(REPO_ROOT, 'tools', 'test-blueprint.mjs'),
   join(REPO_ROOT, 'tools', 'test-agenda-scheduler.mjs'),
-  join(REPO_ROOT, 'tools', 'test-ahp.mjs'),
+  join(REPO_ROOT, 'tools', 'test-routines-and-inbox.mjs'),
   join(REPO_ROOT, 'tools', 'test-forum-and-steering-cards.mjs'),
   join(REPO_ROOT, 'tools', 'test-router-moderator-distiller.mjs'),
   join(REPO_ROOT, 'tools', 'test-maintenance.mjs'),
@@ -41,6 +42,10 @@ const UNIT_FILES = [
   join(REPO_ROOT, 'tools', 'test-telemetry.mjs'),
   join(REPO_ROOT, 'tools', 'test-session-logging.mjs'),
   join(REPO_ROOT, 'tools', 'test-telemetry-pod.mjs'),
+];
+
+const INTEGRATION_FILES = [
+  join(REPO_ROOT, 'tools', 'test-routines-and-inbox-integration.mjs'),
 ];
 
 function parseArgs(argv) {
@@ -193,6 +198,7 @@ async function main() {
   if (opts.tier !== 'unit') {
     throw new Error(`Unsupported --tier "${opts.tier}" (expected: unit | container)`);
   }
+  const files = opts.inContainer ? [...UNIT_FILES, ...INTEGRATION_FILES] : UNIT_FILES;
 
   const budgets = JSON.parse(readFileSync(join(REPO_ROOT, 'budgets.json'), 'utf8'));
   const sandboxRoot = mkdtempSync(join(tmpdir(), 'aperture-harness-sandbox-'));
@@ -206,10 +212,10 @@ async function main() {
 
     const leafCases = [runHygieneLint(sandboxEnv)];
     const suiteFailures = [];
-    const expectedFiles = new Map(UNIT_FILES.map(f => [relative(REPO_ROOT, f).replaceAll('\\', '/'), 0]));
+    const expectedFiles = new Map(files.map(f => [relative(REPO_ROOT, f).replaceAll('\\', '/'), 0]));
     const activeStacks = new Map();
     const stream = runNodeTests({
-      files: UNIT_FILES,
+      files,
       timeout: budgets.suiteMaxMs,
     });
 

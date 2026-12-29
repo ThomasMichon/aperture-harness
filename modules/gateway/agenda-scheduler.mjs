@@ -258,6 +258,7 @@ export function openAgendaScheduler(dbPath, {
   let lastWriterLeaseId = null;
   let deadlineTimer = null;
   let deadlineStop = null;
+  let finishDeadlineExecution = null;
   let deadlineSweep = false;
   let reconcilingResumes = false;
   let closed = false;
@@ -568,6 +569,7 @@ export function openAgendaScheduler(dbPath, {
     idempotencyKey = null,
     threadId,
     executionRevision = null,
+    contractBudgetUsd = null,
     lineageId = null,
     routineId = null,
     mode = 'Autopilot',
@@ -627,6 +629,7 @@ export function openAgendaScheduler(dbPath, {
       itemId: id,
       threadId: safeThreadId,
       executionRevision,
+      contractBudgetUsd,
       lineageId: safeLineage,
       routineId: safeRoutine,
       mode,
@@ -679,15 +682,35 @@ export function openAgendaScheduler(dbPath, {
     return result;
   }
 
-  function areDependenciesSatisfied(item) {
+  function areDependenciesSatisfied(item, resolveThread) {
     const blockingDeps = [];
     for (const depId of (item.dependsOn || [])) {
-      const dep = getItem(depId);
-      if (!dep || dep.status !== 'verified') {
-        blockingDeps.push({ itemId: depId, status: dep ? dep.status : 'missing' });
+      if (item.executionRevision != null) {
+        const thread = resolveThread?.(depId);
+        const verified = thread?.mode !== 'Discuss' && thread?.executionStatus === 'verified'
+          && thread.contract?.executionRevision === thread.executionRevision;
+        if (!verified) blockingDeps.push({ threadId: depId, status: thread?.executionStatus ?? 'missing' });
+      } else {
+        const dep = getItem(depId);
+        if (!dep || dep.status !== 'verified') blockingDeps.push({ itemId: depId, status: dep ? dep.status : 'missing' });
       }
     }
     return { satisfied: blockingDeps.length === 0, blockingDeps };
+  }
+
+  function checkExecutionBudget(item, incrementalCostUsd = item.estimatedCostUsd) {
+    if (item.contractBudgetUsd != null) {
+      const used = db.prepare(`
+        SELECT COALESCE(SUM(COALESCE(reservation.settled_usd, reservation.reserved_usd)), 0) AS total
+        FROM budget_reservations reservation JOIN agenda_items item ON item.item_id = reservation.item_id
+        WHERE item.thread_id = ? AND json_extract(item.doc_json, '$.executionRevision') = ?
+      `).get(item.threadId, item.executionRevision).total;
+      if (used + incrementalCostUsd > item.contractBudgetUsd + 1e-9
+        || (item.contractBudgetUsd === 0 && !isNonLlm(item))) {
+        return { allowed: false, blockedScope: 'forumExecution', reason: 'Forum execution budget cap exceeded' };
+      }
+    }
+    return checkBudgetAvailability({ ...item, estimatedCostUsd: incrementalCostUsd });
   }
 
   /**
@@ -828,7 +851,7 @@ export function openAgendaScheduler(dbPath, {
       if ((item.nonLlmAttempts ?? 0) >= maxAttempts) return { reason: 'non-llm-attempt-cap-reached' };
       if (elapsedMs(item, nowMs()) >= maxWallClockMs) return { reason: 'non-llm-wall-clock-cap-reached' };
     }
-    const depCheck = areDependenciesSatisfied(item);
+    const depCheck = areDependenciesSatisfied(item, options.resolveThread);
     if (!depCheck.satisfied) return { reason: 'dependencies-unsatisfied', blocker: 'dependency', status: 'blocked-on-dep', blockingDeps: depCheck.blockingDeps };
     const children = evaluateChildSuccess(item);
     if (!children.satisfied) {
@@ -869,7 +892,7 @@ export function openAgendaScheduler(dbPath, {
       return { reason: 'reservation-lost', blocker: 'budget' };
     }
     // Existing holds already count toward spend in all scopes.
-    const budget = checkBudgetAvailability(reservationId ? { ...item, estimatedCostUsd: 0 } : item);
+    const budget = checkExecutionBudget(item, reservationId ? 0 : item.estimatedCostUsd);
     if (!budget.allowed) return { reason: budget.reason, blocker: 'budget', status: 'blocked-on-budget', blockedScope: budget.blockedScope, budget };
     return { worker: pick.worker, budget, continuing, author, bindWorker: options.bindWorker };
   }
@@ -1040,7 +1063,7 @@ export function openAgendaScheduler(dbPath, {
         if (!hasReservation(current.itemId, current.activeReservationId)) {
           throw makeError('reservation-lost', 'Agenda continuation no longer owns its budget reservation');
         }
-        const budget = checkBudgetAvailability({ ...current, estimatedCostUsd: 0 });
+        const budget = checkExecutionBudget(current, 0);
         if (!budget.allowed) throw makeError('blocked-on-budget', budget.reason, budget);
         dispatched.softLimitExceeded = budget.softLimitExceeded;
         dispatched.softAlerts = budget.softAlerts;
@@ -1282,10 +1305,11 @@ export function openAgendaScheduler(dbPath, {
     return { preempted: true, suspendedItems, dispatched };
   }
 
-  function finishItem(item, { status, actualCostUsd = null, outcome, reviewEvidence } = {}) {
+  function finishItem(item, { status, actualCostUsd = null, outcome, reviewEvidence, finishExecution } = {}) {
     db.prepare('DELETE FROM venue_locks WHERE item_id = ?').run(item.itemId);
     const settlement = item.activeReservationId
       ? settleReservation({ reservationId: item.activeReservationId, actualCostUsd, outcome }) : null;
+    if (item.workerId) finishExecution?.(item, status);
     failPendingResumeReceipt(item);
     const updated = saveItem({
       ...item, status, workerId: null, activeReservationId: null, activeSinceMs: null, resumePending: false,
@@ -1309,7 +1333,7 @@ export function openAgendaScheduler(dbPath, {
   function completeItem({
     itemId, status = 'verified', actualCostUsd = null, outcome,
     reviewerWorker, prHeadSha, assignmentId, workerId = reviewerWorker?.workerId,
-    operatorOverride = false, suspendWorkerFn, retireWorkerFn, resolveAuthor = savedAuthor, resolveReviewer,
+    operatorOverride = false, suspendWorkerFn, retireWorkerFn, resolveAuthor = savedAuthor, resolveReviewer, resolveThread, finishExecution,
   }) {
     if (!TERMINAL_STATUSES.has(status)) {
       throw makeError('invalid-input', `Invalid completion status "${status}"`);
@@ -1357,7 +1381,7 @@ export function openAgendaScheduler(dbPath, {
           const code = item.excludeAuthor ? 'review-evidence-required' : 'execution-not-running';
           throw makeError(code, 'Verified completion requires an active execution assignment and budget reservation');
         }
-        const depCheck = areDependenciesSatisfied(item);
+        const depCheck = areDependenciesSatisfied(item, resolveThread);
         if (!depCheck.satisfied) throw makeError('dependencies-unsatisfied', 'Execution dependencies are not verified', depCheck);
         const children = evaluateChildSuccess(item);
         if (!children.satisfied) throw makeError('child-success-unsatisfied', 'Required child success predicate is not satisfied', children);
@@ -1372,7 +1396,7 @@ export function openAgendaScheduler(dbPath, {
           reviewEvidence = { assignmentId, reviewerSessionId: reviewerWorker.workerId, prHeadSha };
         }
       }
-      const result = { status, actualCostUsd, outcome, reviewEvidence };
+      const result = { status, actualCostUsd, outcome, reviewEvidence, finishExecution };
       if (item.workerId && (retireWorkerFn || (interrupting && item.status === 'running'))) {
         if (transitions.has(itemId)) throw makeError('execution-transition-in-progress', `Agenda item "${itemId}" is already changing execution state`);
         return { item, result };
@@ -1423,7 +1447,7 @@ export function openAgendaScheduler(dbPath, {
           if (!closed && transaction(() => {
             const latest = getItem(item.itemId);
             if (!sameExecution(latest, item)) return false;
-            finishItem(latest, { status: 'failed', outcome: 'non-llm-wall-clock-cap-reached' });
+            finishItem(latest, { status: 'failed', outcome: 'non-llm-wall-clock-cap-reached', finishExecution: finishDeadlineExecution });
             return true;
           }, fence)) expired.push(item.itemId);
         } catch (error) {
@@ -1458,12 +1482,14 @@ export function openAgendaScheduler(dbPath, {
     deadlineTimer.unref();
   }
 
-  function configureDeadlineStop(suspendWorkerFn) {
+  function configureDeadlineStop(suspendWorkerFn, finishExecution) {
     deadlineStop = suspendWorkerFn;
+    finishDeadlineExecution = finishExecution;
     armDeadline();
     return () => {
       if (deadlineStop === suspendWorkerFn) {
         deadlineStop = null;
+        finishDeadlineExecution = null;
         armDeadline();
       }
     };

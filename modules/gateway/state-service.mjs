@@ -56,6 +56,14 @@ export function isAdminActor(actor, policy = {}) {
   return roles.some(r => adminRoles.includes(r));
 }
 
+export function assertPublicSessionMetadata(metadata) {
+  for (const key of ['hostClosePending', 'hostCloseAcknowledged']) {
+    if (isPlainObject(metadata) && Object.hasOwn(metadata, key)) {
+      throw new StateStoreError('invalid-input', `${key} is reserved for Gateway session teardown`);
+    }
+  }
+}
+
 export function canActorWriteState(actor, policy = {}) {
   if (!actor || typeof actor.principal !== 'string' || !actor.principal) return false;
   if (Array.isArray(policy.allowedPrincipals) && policy.allowedPrincipals.length > 0) {
@@ -185,7 +193,7 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, backup
         result = stateStore.summary();
         break;
       case 'backup.create':
-        result = stateStore.createBackup(params.reason || 'rpc', backupOptions);
+        result = stateStore.createBackup(params.reason || 'rpc', typeof backupOptions === 'function' ? backupOptions() : backupOptions);
         break;
 
       case 'machines.list':
@@ -223,6 +231,7 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, backup
           throw new StateStoreError('forbidden', `Refusing overwrite of session "${params.sessionId}" owned by another machine/principal`);
         }
         assertPublicSessionLifecycle(existing, params, machineId);
+        assertPublicSessionMetadata(params.metadata);
         if (!admin && params.metadata?.hostId !== undefined && params.metadata.hostId !== existing?.metadata?.hostId) {
           throw new StateStoreError('forbidden', 'Session Host binding is controlled by Gateway');
         }
@@ -255,6 +264,7 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, backup
           );
         }
         assertPublicSessionLifecycle(existing, params);
+        assertPublicSessionMetadata(params.metadata);
         result = stateStore.updateSessionStatus(params.sessionId, {
           ...params, hostCloseConfirmed: false, retirementNeedsSettlement: undefined,
           lifecycleGeneration: undefined, agendaAssignmentId: undefined, settlementRecoveryActive: undefined,

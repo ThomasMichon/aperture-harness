@@ -7,6 +7,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { SUPPORTED_STATE_SCHEMA_VERSION } from '../state-contract.mjs';
 import { snapshotAgendaFile } from './agenda-scheduler.mjs';
 import { assertValidName } from './protocol.mjs';
+import { snapshotRoutinesDatabase } from './routines-and-inbox.mjs';
 import {
   canonicalAssetPathKey as canonicalAssetPathKeyImpl,
   createAssetCatalogOps,
@@ -19,11 +20,12 @@ import { snapshotForumDatabase } from './forum-store.mjs';
 
 export const GATEWAY_STATE_SCHEMA_VERSION = SUPPORTED_STATE_SCHEMA_VERSION;
 
-export function restoreGatewayStateBackup({ backupPath, statePath, agendaStorePath, forumStorePath }) {
+export function restoreGatewayStateBackup({ backupPath, statePath, agendaStorePath, forumStorePath, routinesStorePath }) {
   const source = resolve(backupPath);
   const target = resolve(statePath);
   const agendaTarget = agendaStorePath ? resolve(agendaStorePath) : `${target}.agenda.sqlite`;
   const forumTarget = forumStorePath ? resolve(forumStorePath) : `${target}.forum.sqlite`;
+  const routinesTarget = routinesStorePath ? resolve(routinesStorePath) : `${target}.routines.sqlite`;
   assertNotSymlink(source, 'backup file');
   const doc = JSON.parse(readFileSync(source, 'utf8').replace(/^\uFEFF/u, ''));
   const schemaVersion = doc?.schemaVersion ?? 0;
@@ -34,24 +36,32 @@ export function restoreGatewayStateBackup({ backupPath, statePath, agendaStorePa
   const { gatewayBackup, agendaSnapshotRequired, ...restored } = doc;
   const forumSource = `${source}.forum.sqlite`;
   const agendaSource = `${source}.agenda.sqlite`;
+  const routinesSource = `${source}.routines.sqlite`;
   assertNotSymlink(forumSource, 'Forum backup file');
   assertNotSymlink(agendaSource, 'Agenda backup file');
+  assertNotSymlink(routinesSource, 'Routines backup file');
   const hasForum = existsSync(forumSource);
   if (gatewayBackup?.forumSnapshot === true && !hasForum) {
     throw new StateStoreError('incomplete-backup', 'The Forum SQLite snapshot must accompany this Gateway state backup');
   }
-  if ((agendaSnapshotRequired === true || gatewayBackup?.agendaSnapshot === true) && !existsSync(agendaSource)) {
+  if ((agendaSnapshotRequired === true || gatewayBackup?.agendaSnapshot === true
+    || Object.values(restored.sessions ?? {}).some(session => session?.agendaAssignmentId)) && !existsSync(agendaSource)) {
     throw new StateStoreError('incomplete-backup', 'The Gateway backup requires its matching Agenda snapshot');
+  }
+  const hasRoutines = existsSync(routinesSource);
+  if (gatewayBackup?.routinesSnapshot === true && !hasRoutines) {
+    throw new StateStoreError('incomplete-backup', 'The Routines SQLite snapshot must accompany this Gateway state backup');
   }
   const owner = randomUUID();
   const lockPath = acquireExclusiveStoreLock(target, owner);
   try {
-    const paths = [target, ...[agendaTarget, forumTarget].flatMap(path => [path, `${path}-wal`, `${path}-shm`, `${path}-journal`])];
+    const paths = [target, ...[agendaTarget, forumTarget, routinesTarget].flatMap(path => [path, `${path}-wal`, `${path}-shm`, `${path}-journal`])];
     if (new Set(paths).size !== paths.length || paths.some(path => lstatSync(path, { throwIfNoEntry: false }))) {
       throw new StateStoreError('conflict', 'Restore requires distinct, fresh Gateway, Agenda and Forum paths');
     }
     let hasAgenda;
     let restoredForum;
+    let restoredRoutines;
     try {
       if (hasForum) {
         snapshotForumDatabase(forumSource, forumTarget);
@@ -61,14 +71,21 @@ export function restoreGatewayStateBackup({ backupPath, statePath, agendaStorePa
         mkdirSync(dirname(agendaTarget), { recursive: true, mode: 0o700 });
         hasAgenda = snapshotAgendaFile(agendaSource, agendaTarget);
       }
+      if (hasRoutines) {
+        mkdirSync(dirname(routinesTarget), { recursive: true, mode: 0o700 });
+        restoredRoutines = snapshotRoutinesDatabase(routinesSource, routinesTarget);
+        if (!restoredRoutines) throw new StateStoreError('incomplete-backup', 'Routines snapshot disappeared');
+      }
       writeExclusiveFileAtomic(target, restored, 0o600);
     } catch (error) {
       if (hasAgenda) rmSync(agendaTarget, { force: true });
       if (restoredForum) rmSync(forumTarget, { force: true });
+      if (restoredRoutines) rmSync(routinesTarget, { force: true });
       throw error;
     }
     return { statePath: target, ...(hasAgenda && { agendaStorePath: agendaTarget }),
-      ...(restoredForum && { forumStorePath: forumTarget }), schemaVersion, revision: restored.revision };
+      ...(restoredForum && { forumStorePath: forumTarget }), ...(restoredRoutines && { routinesStorePath: routinesTarget }),
+      schemaVersion, revision: restored.revision };
   } finally {
     releaseExclusiveStoreLock(target, lockPath, owner);
   }
@@ -867,15 +884,10 @@ export function createGatewayStateStore({
     return fence.run(() => fn(fence.assert));
   }
 
-  function writePersistedStateFenced() {
-    if (!resolvedPath) return;
-    if (!lockPath) {
-      writeFileFn(resolvedPath, doc, 0o600);
-      return;
-    }
-    // Serialize the final ownership check + disk write under the reclaim mutex so an expired
-    // writer cannot overwrite a successor's committed snapshot during or after synchronous I/O.
-    captureWriterFence().run(() => {
+  function withWriterFence(write) {
+    assertWritable();
+    if (!lockPath) return write();
+    return captureWriterFence().run(() => {
       const now = lockNowMs();
       const holder = readLockFile(lockPath);
       if (!holder || holder.ownerId !== lockOwnerId || isLockExpired(holder, now, lockPath, lockTtlMs)) {
@@ -884,7 +896,7 @@ export function createGatewayStateStore({
           `Gateway state writer lock expired or was superseded before persistence (owner=${holder?.ownerId ?? 'none'})`,
         );
       }
-      writeFileFn(resolvedPath, doc, 0o600);
+      const result = write();
       if (now - lastLockRefreshMs >= Math.max(250, Math.floor(lockTtlMs / 3))) {
         try {
           atomicWriteJsonSecure(lockPath, {
@@ -896,7 +908,12 @@ export function createGatewayStateStore({
           lastLockRefreshMs = now;
         } catch { /* Next write verifies lock ownership explicitly. */ }
       }
+      return result;
     });
+  }
+
+  function writePersistedStateFenced() {
+    if (resolvedPath) withWriterFence(() => writeFileFn(resolvedPath, doc, 0o600));
   }
 
   function commitMutation(rollback = null, { flushNow = false } = {}) {
@@ -1086,39 +1103,52 @@ export function createGatewayStateStore({
   function createBackup(reason = 'manual', {
     agendaStorePath = resolvedPath && `${resolvedPath}.agenda.sqlite`, snapshotAgenda,
     forumStore = null, forumStorePath = resolvedPath && `${resolvedPath}.forum.sqlite`,
+    routinesStore = null, routinesStorePath = resolvedPath && `${resolvedPath}.routines.sqlite`,
   } = {}) {
+    const fence = captureWriterFence();
     if (!resolvedBackupDir) {
       throw new StateStoreError('invalid-input', 'Backup requires a persistent statePath or backupDir');
     }
-    const fence = captureWriterFence();
     return fence.run(() => {
       const backupPath = backupSnapshotPath(`backup-${reason}`);
       mkdirSync(resolvedBackupDir, { recursive: true, mode: 0o700 });
+      assertNotSymlink(resolvedBackupDir, 'directory');
       const agendaBackupPath = `${backupPath}.agenda.sqlite`;
       const forumBackupPath = `${backupPath}.forum.sqlite`;
+      const routinesBackupPath = `${backupPath}.routines.sqlite`;
       let hasAgenda;
       let hasForum;
+      let hasRoutines;
       let wroteJson;
       try {
         if (agendaStorePath && agendaStorePath !== ':memory:') assertNotSymlink(agendaStorePath, 'Agenda state file');
         if (forumStorePath) assertNotSymlink(forumStorePath, 'Forum state file');
+        if (routinesStorePath && routinesStorePath !== ':memory:') assertNotSymlink(routinesStorePath, 'Routines state file');
         hasAgenda = snapshotAgenda ? snapshotAgenda(agendaBackupPath)
           : agendaStorePath && snapshotAgendaFile(agendaStorePath, agendaBackupPath);
+        if (!hasAgenda && Object.values(doc.sessions).some(session => session?.agendaAssignmentId)) {
+          throw new StateStoreError('incomplete-backup', 'Assigned sessions require an Agenda snapshot; specify the active Agenda store path');
+        }
         if (forumStore || (forumStorePath && existsSync(forumStorePath))) {
           if (forumStore) forumStore.snapshot(forumBackupPath);
           else snapshotForumDatabase(forumStorePath, forumBackupPath);
           hasForum = true;
         }
+        if (routinesStore) hasRoutines = routinesStore.snapshot(routinesBackupPath) !== false;
+        else if (routinesStorePath) hasRoutines = snapshotRoutinesDatabase(routinesStorePath, routinesBackupPath);
         fence.assert();
-        const gatewayBackup = { ...(hasAgenda && { agendaSnapshot: true }), ...(hasForum && { forumSnapshot: true }) };
-        writeFileFn(backupPath, hasAgenda || hasForum ? { ...doc, gatewayBackup } : doc, 0o600);
+        const gatewayBackup = { ...(hasAgenda && { agendaSnapshot: true }), ...(hasForum && { forumSnapshot: true }),
+          ...(hasRoutines && { routinesSnapshot: true }) };
+        writeFileFn(backupPath, Object.keys(gatewayBackup).length ? { ...doc, gatewayBackup } : doc, 0o600);
         wroteJson = true;
         fence.assert();
         return { backupPath, ...(hasAgenda && { agendaBackupPath }), ...(hasForum && { forumBackupPath }),
+          ...(hasRoutines && { routinesBackupPath }),
           schemaVersion: doc.schemaVersion, revision: doc.revision, createdAt: currentIso() };
       } catch (error) {
         if (hasAgenda) rmSync(agendaBackupPath, { force: true });
         if (hasForum) rmSync(forumBackupPath, { force: true });
+        if (hasRoutines) rmSync(routinesBackupPath, { force: true });
         if (wroteJson) rmSync(backupPath, { force: true });
         throw error;
       }
@@ -1460,6 +1490,8 @@ export function createGatewayStateStore({
     captureWriterFence,
     summary,
     assertWritable,
+    withWriterFence,
+    summary,
     createBackup,
     withWriterLease,
     promoteToWriter,

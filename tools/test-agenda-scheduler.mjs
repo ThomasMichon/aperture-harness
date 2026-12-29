@@ -556,6 +556,57 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     assert.equal(sched.getItem('work').activeReservationId, original.reservationId);
   });
 
+  test('Agenda enforces Forum prerequisite Thread IDs and retires the exact worker binding', async t => {
+      const store = createGatewayStateStore();
+      let now = 1000;
+      const sched = openAgendaScheduler(':memory:', { nowMs: () => now, nonLlmCaps: { maxWallClockMs: 100 } });
+      const fixture = forumFixture(t, 'prerequisite');
+      const forum = fixture.getForumStore();
+      t.after(() => { sched.close(); store.close(); });
+      const actor = { principal: 'operator', roles: ['admin'] };
+      store.upsertHost({ hostId: 'host', machineId: 'host', owner: actor.principal });
+      for (const sessionId of ['worker-one', 'worker-two', 'worker-three']) {
+        store.upsertSession({ sessionId, machineId: 'host', owner: actor.principal, metadata: { hostId: 'host' } });
+      }
+      for (const threadId of ['dependent', 'deadline']) forum.createThread({ threadId, title: threadId, mode: 'Autopilot' });
+      forum.admitExecutionContract({ threadId: 'dependent', dependsOn: ['prerequisite'], budgetUsd: 0 });
+      forum.admitExecutionContract({ threadId: 'deadline', budgetUsd: 0 });
+      const api = createControlPlane({
+        stateStore: store, getAgendaScheduler: () => sched, ...fixture,
+        ...agendaProviders(req => ({ ok: true, sessionId: req.sessionId, closed: true, suspended: true })),
+      });
+      const call = (op, params) => api.dispatch({ op, params }, actor);
+      const admitThread = (itemId, threadId, params) => call('agenda.admit', { itemId, threadId, ...params });
+      const next = workerId => call('agenda.dispatchNext', { availableWorkerIds: [workerId] });
+      assert.equal((await admitThread('blocked', 'dependent', { dependsOn: [] })).code, 'invalid-input');
+      assert.equal((await admitThread('blocked', 'dependent', { budgetUsd: 1 })).code, 'invalid-input');
+      assert.equal((await admitThread('blocked', 'dependent')).ok, true);
+      assert.equal((await next('worker-one')).result.skipped[0].reason, 'dependencies-unsatisfied');
+      await admitThread('different-agenda-id', 'prerequisite');
+      const first = (await next('worker-one')).result.dispatched;
+      assert.equal(first.item.itemId, 'different-agenda-id');
+      assert.equal((await call('agenda.complete', resultFor(sched, first.item.itemId))).ok, true);
+      assert.equal(forum.getThread('prerequisite').activeSessionId, null);
+      assert.equal(forum.getThread('prerequisite').executionStatus, 'verified');
+      assert.equal(forum.getWorkerBinding('worker-one').threadId, 'prerequisite');
+      assert.equal((await next('worker-two')).result.skipped[0].blockedScope, 'forumExecution');
+      await call('agenda.complete', { itemId: 'blocked', status: 'canceled' });
+      await admitThread('zero-compute', 'dependent', { estimatedCostUsd: 0 });
+      assert.equal((await next('worker-two')).result.dispatched.item.itemId, 'zero-compute');
+      assert.equal((await call('sessions.close', { sessionId: 'worker-two', agendaAction: true })).ok, true);
+      assert.equal(forum.getThread('dependent').activeSessionId, null);
+      assert.equal(forum.getThread('dependent').executionStatus, 'canceled');
+      await admitThread('expiry', 'deadline', { estimatedCostUsd: 0 });
+      assert.equal((await next('worker-three')).result.dispatched.item.itemId, 'expiry');
+      const stop = sched.configureDeadlineStop(api.stopExpiredAgendaWorker, api.finishAgendaExecution);
+      t.after(stop);
+      now += 100;
+      assert.deepEqual(await sched.expireNonLlmWork(), ['expiry']);
+      assert.equal(forum.getThread('deadline').activeSessionId, null);
+      assert.equal(forum.getThread('deadline').executionStatus, 'parked');
+      assert.ok(forum.admitExecutionContract({ threadId: 'deadline' }).executionRevision > first.item.executionRevision);
+  });
+
   test('An Agenda worker waits for its current Steering Card answer and resumes with the original reservation', async t => {
     const store = createGatewayStateStore();
     const sched = openAgendaScheduler(':memory:');
@@ -1029,7 +1080,7 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     let closeCount = 0;
     const api = createControlPlane({
       stateStore: store, getAgendaScheduler: () => sched,
-      ...forumFixture(t, 'review-thread', 'racing-thread'),
+      ...forumFixture(t, 'review-thread', 'racing-thread', 'unattributed-thread'),
       ...agendaProviders(req => {
         closeCount += 1;
         if (req.sessionId === 'racing-reviewer' && closing) {
@@ -1129,7 +1180,7 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     assert.equal(closeCount, closesBeforeRetry);
 
     const noProof = 'no-author';
-    assert.equal((await admitReview({ itemId: noProof, authorProvenance: author })).ok, true);
+    assert.equal((await admitReview({ itemId: noProof, threadId: 'unattributed-thread', authorProvenance: author })).ok, true);
     await call('agenda.dispatchNext', { availableWorkerIds: ['reviewer'] });
     assert.equal(sched.getItem(noProof).status, 'paused-missing-provenance');
     assert.equal((await call('agenda.complete', { itemId: noProof, ...proof }, reviewerActor)).code, 'forbidden');
@@ -1786,6 +1837,9 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
       admit(hub.agendaScheduler, 'second', { requiredVenueLocks: ['shared'] });
       const options = { ...asWorker('first-worker'), idempotencyKey: 'tick' };
       const dispatch = hub.agendaScheduler.dispatchNext(options);
+      hub.stateStore.upsertSession({ sessionId: 'first-worker', machineId: 'host' });
+      hub.stateStore.updateSessionStatus('first-worker', { status: 'active', agendaAssignmentId: dispatch.dispatched.item.assignmentId });
+      assert.throws(() => hub.stateStore.createBackup('missing-custom-path'), { code: 'incomplete-backup' });
       const backup = await client.createBackup('agenda');
       assert.ok(existsSync(backup.agendaBackupPath));
       assert.ok(existsSync(backup.forumBackupPath));

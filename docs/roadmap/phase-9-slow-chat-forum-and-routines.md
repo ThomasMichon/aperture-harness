@@ -68,10 +68,15 @@ in its original session.
 To admit work, supply exactly one stable `itemId` or `idempotencyKey`, and use
 the same value on retries. Admit the execution contract in Forum first.
 Agenda checks the Forum mode and execution revision again before dispatch.
+It waits for the prerequisite Threads to verify their current contracts and
+enforces the admitted Forum budget across the execution. A zero-dollar
+contract can run zero-cost non-model work only.
 Dispatch binds the selected session to that same Forum revision, so Forum
 mode changes and Steering Cards can suspend the worker. A worker waiting on
 a Steering Card does not resume until Forum applies the answer for its
 current execution and artifact revisions.
+Once the Host confirms retirement, Agenda clears the matching Forum worker
+but keeps the historical binding. The Thread can then admit a new contract.
 Plan work stays queued until the Host can enforce read-only access.
 For `agenda.dispatchNext`, send a fresh
 `idempotencyKey` for each new dispatch and reuse it with the same worker list
