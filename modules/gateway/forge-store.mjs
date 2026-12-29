@@ -1093,10 +1093,13 @@ export function openForgeStore(dbPath = ':memory:', {
               ...[
                 `${hostPort}/${org}/${project}/_git/${repo}`,
                 `${hostPort}/${org}/${project}/_apis/git/repositories/${repo}`,
-                ...(host === 'dev.azure.com' ? [`${org}.visualstudio.com/${project}/_git/${repo}`, `ssh.dev.azure.com/v3/${org}/${project}/${repo}`] : []),
+                ...(host === 'dev.azure.com' ? [`ssh.dev.azure.com/v3/${org}/${project}/${repo}`] : []),
               ].map(alias => scheme + foldPattern(alias)),
               ...(host === 'dev.azure.com'
-                ? [`(?:[A-Za-z0-9._-]+@)?${foldPattern('ssh.dev.azure.com:v3/')}${slugPattern}`]
+                ? [
+                    `${scheme}${foldPattern(`${org}.visualstudio.com/`)}(?:[A-Za-z0-9_.~ -]+/)*${foldPattern(`${project}/_git/${repo}`)}`,
+                    `(?:[A-Za-z0-9._-]+@)?${foldPattern('ssh.dev.azure.com:v3/')}${slugPattern}`,
+                  ]
                 : []),
             ]
           : [

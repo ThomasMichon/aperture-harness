@@ -28,20 +28,34 @@ export function classifyParticipantKind(login, explicitBot = false) {
 
 export function matchReviewThreadAnchors(threads, reviewId, anchors) {
   const unused = new Set(anchors.keys());
+  const available = new Set(threads.filter(thread => thread.sourceReviewId === String(reviewId)));
   const matches = [];
-  for (const thread of threads) {
-    if (thread.sourceReviewId !== String(reviewId)) continue;
-    const root = thread.comments?.[0];
-    const index = [...unused].find(i => {
-      const anchor = anchors[i];
-      return thread.path === anchor.path && (thread.originalLine === anchor.line || thread.line === anchor.line)
-        && root?.body?.trim() === anchor.body.trim();
-    });
-    if (index !== undefined) {
+
+  function matchUnique(predicate) {
+    const candidates = new Map();
+    const contenders = new Map();
+    for (const index of unused) {
+      for (const thread of available) {
+        if (!predicate(thread, anchors[index])) continue;
+        if (!candidates.has(index)) candidates.set(index, []);
+        candidates.get(index).push(thread);
+        contenders.set(thread, (contenders.get(thread) || 0) + 1);
+      }
+    }
+    for (const [index, [thread, ...others]] of candidates) {
+      if (others.length || contenders.get(thread) !== 1) continue;
       matches.push({ thread, index, anchor: anchors[index] });
       unused.delete(index);
+      available.delete(thread);
     }
   }
+
+  matchUnique((thread, anchor) => thread.path === anchor.path
+    && (thread.originalLine === anchor.line || thread.line === anchor.line)
+    && String(thread.comments?.[0]?.body ?? '').trim() === anchor.body.trim());
+  // Editing a comment changes its body, not its original review anchor.
+  matchUnique((thread, anchor) => thread.path === anchor.path
+    && ((thread.originalLine > 0 ? thread.originalLine : thread.line) === anchor.line));
   return matches;
 }
 

@@ -14,7 +14,7 @@ import {
   resolveVaultAccountBinding,
   strengthenPrProfile,
 } from '../modules/forges/normalize.mjs';
-import { createForgeAdapterRegistry } from '../modules/forges/adapters.mjs';
+import { createForgeAdapterRegistry, matchReviewThreadAnchors } from '../modules/forges/adapters.mjs';
 import { openForgeStore } from '../modules/forges/store.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
 import { createControlPlane } from '../modules/gateway/control-api.mjs';
@@ -857,6 +857,8 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
         const github = forgeKind === 'github';
         const nativeId = github ? 'native-thread-40' : 'gt-rev-thr-40';
         const body = 'Informational inline note';
+        const blocking = !initiallyAvailable;
+        const nativeBody = initiallyAvailable ? body : 'Edited inline note';
         const rawPr = {
           number: 1, title: 'Feature', state: 'open', user: { login: 'author' },
           head: { ref: 'feature' }, base: { ref: 'main' },
@@ -875,15 +877,15 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
             if (path.endsWith('/graphql')) {
               if (!discover) return makeJsonResponse(503, {});
               const thread = (id, reviewId) => ({
-                id, path: 'source.mjs', line: 7, originalLine: 3,
-                comments: { nodes: [{ databaseId: reviewId === 20 ? 40 : 41, body, pullRequestReview: { databaseId: reviewId }, author: { login: 'reviewer' } }] },
+                id, path: 'source.mjs', line: 7, originalLine: 3, isResolved: reviewId === 20 && blocking,
+                comments: { nodes: [{ databaseId: reviewId === 20 ? 40 : 41, body: nativeBody, pullRequestReview: { databaseId: reviewId }, author: { login: 'reviewer' } }] },
               });
               return makeJsonResponse(200, { data: { repository: { pullRequest: {
                 reviewThreads: { pageInfo: {}, nodes: [thread('other-review-thread', 99), thread(nativeId, 20)] },
               } } } });
             }
             if (path.endsWith('/reviews/20/comments')) {
-              return discover ? makeJsonResponse(200, [{ id: 40, path: 'source.mjs', line: 7, original_position: 3, body }])
+              return discover ? makeJsonResponse(200, [{ id: 40, path: 'source.mjs', line: 7, original_position: 3, body: nativeBody, resolved: blocking }])
                 : makeJsonResponse(503, {});
             }
             if (path.endsWith('/reviews')) return makeJsonResponse(200, [{ id: 20, state: github ? 'COMMENTED' : 'COMMENT', user: { login: 'reviewer' } }]);
@@ -898,28 +900,39 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
           const { pr: { prId } } = await store.openPr({ repo: repo.repoKey, title: rawPr.title, headRef: rawPr.head.ref });
           const request = {
             prId, reviewer: 'writer', verdict: 'comment', idempotencyKey: 'inline-review',
-            comments: [{ path: 'source.mjs', line: 3, body, blocking: false }],
+            comments: [{ path: 'source.mjs', line: 3, body, blocking }],
           };
           const initial = await store.submitPrReview(request);
           assert.equal(initial.pr.threads.length, 1);
           assert.equal(initial.pr.threads[0].threadId, initiallyAvailable ? nativeId : 'pending-review:20:0');
-          assert.equal(initial.pr.threads[0].blocking, false);
+          assert.equal(initial.pr.threads[0].blocking, blocking);
           assert.equal(initial.pr.unresolvedThreadCount, 1);
-          assert.equal(initial.pr.unresolvedBlockingCount, 0);
+          assert.equal(initial.pr.unresolvedBlockingCount, Number(blocking));
           assert.deepEqual(await store.submitPrReview(request), initial);
           assert.equal(reviewPosts, 1);
           discover = true;
           for (let index = 0; index < 2; index++) {
             const { pr } = await store.getPr(prId, { refresh: true });
             const native = pr.threads.find(thread => thread.threadId === nativeId);
-            assert.equal(native?.blocking, false);
-            assert.equal(native?.comments[0].body, body);
+            assert.equal(native?.blocking, blocking);
+            assert.equal(native?.comments[0].body, nativeBody);
+            assert.equal(native?.resolved, blocking);
             assert.equal(pr.threads.some(thread => thread.pendingDiscovery), false);
+            assert.equal(pr.unresolvedBlockingCount, github ? 1 : 0);
             if (github) assert.equal(pr.threads.find(thread => thread.threadId === 'other-review-thread')?.blocking, true);
           }
         } finally { store.close(); }
       }
     }
+  });
+
+  test('an edited comment cannot transfer a blocking flag between ambiguous review anchors', () => {
+    const anchor = { path: 'source.mjs', line: 3, body: 'Original', blocking: true };
+    const native = id => ({
+      sourceReviewId: '20', threadId: id, path: anchor.path, originalLine: anchor.line, comments: [{ body: `Edited ${id}` }],
+    });
+    assert.deepEqual(matchReviewThreadAnchors([native('one'), native('two')], '20', [anchor]), []);
+    assert.deepEqual(matchReviewThreadAnchors([native('one')], '20', [anchor, { ...anchor, body: 'Another original' }]), []);
   });
 
   test('malformed Gitea review lists cannot clear a cached changes-requested verdict or permit merges', async () => {

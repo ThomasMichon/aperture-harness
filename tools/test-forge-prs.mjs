@@ -124,6 +124,8 @@ test('public PRs reject private canonical PR IDs and bare ADO slugs without conf
     const open = body => store.openPr({ repo: github.repoKey, title: 'Feature', headRef: 'feature', body });
     for (const ref of [
       normalizePrId(privateAdo, 88).prId, privateAdo.slug.toUpperCase(),
+      'https://example.visualstudio.com/DefaultCollection/web/_git/private-app',
+      'https://example.visualstudio.com/Team%20Collection/web/_git/private-app/pullrequest/88',
       ['git', 'ssh.dev.azure.com:v3/example/web/private-app'].join('@'),
       ['git', 'SSH.dev.azure.com:V3/Example/Web/Private-App%2Egit'].join('@'),
       normalizePrId(upperMount, 2).prId, upperMount.repoKey,
@@ -133,6 +135,7 @@ test('public PRs reject private canonical PR IDs and bare ADO slugs without conf
       await assert.rejects(open(`See ${ref}`), { code: 'visibility-violation' });
     }
     const publicRefs = [
+      'https://example.visualstudio.com/DefaultCollection/web/_git/public-app',
       ['git', 'ssh.dev.azure.com:v3/example/web/public-app'].join('@'),
       normalizePrId(lowerMount, 3).prId, lowerMount.repoKey,
       'https://FORGE.example.org/forgea/TEAM/Service',
