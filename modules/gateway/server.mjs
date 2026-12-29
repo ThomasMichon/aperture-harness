@@ -231,7 +231,7 @@ export function createGatewayHub({
     askHostFn: args => {
       openAgendaIfWritable();
       if (agendaUnavailable) throw agendaUnavailable;
-      if (activeAgendaScheduler) return activeAgendaScheduler.runRoutingInference(() => askHost(args));
+      if (activeAgendaScheduler) return activeAgendaScheduler.runRoutingInference(() => askHost(args), { workClass: args.workClass });
       if (resolvedAgendaPath) throw new StateStoreError('agenda-unavailable', 'Agenda cannot reserve spend for model routing');
       return askHost(args);
     },

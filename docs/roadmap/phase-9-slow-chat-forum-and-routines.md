@@ -66,7 +66,10 @@ closed the session. New work needs a fresh session; preempted work resumes
 in its original session.
 
 To admit work, supply exactly one stable `itemId` or `idempotencyKey`, and use
-the same value on retries. For `agenda.dispatchNext`, send a fresh
+the same value on retries. Admit the execution contract in Forum first.
+Agenda checks the Forum mode and execution revision again before dispatch.
+Plan work stays queued until the Host can enforce read-only access.
+For `agenda.dispatchNext`, send a fresh
 `idempotencyKey` for each new dispatch and reuse it with the same worker list
 on retries. If a Hub loses the resume acknowledgement, its successor waits
 for the Host to confirm suspension before allowing a new attempt. The original
@@ -103,6 +106,9 @@ The circuit stays open until an observer confirms recovery.
 Model-bound `router.route` calls reserve the default model estimate of $1
 through Agenda when that store is configured. Without exact provider usage,
 Agenda keeps the estimate. Deterministic routing does not reserve spend.
+Scheduled Moderator sweeps cannot use reserved operator headroom. Moderator
+sweeps and Knowledge Distillation use the higher of the Agenda and external
+quota-pressure levels.
 
 ### 9.3 — Stateless `decision.ask` Router, Sharded Moderators & Knowledge Distillation
 - Deploy the stateless Copilot SDK **`decision.ask` Router** on an AHP Host container (invoked strictly for natural-language ambiguity; zero deterministic state or budget decisions routed through LLM).

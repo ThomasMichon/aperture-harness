@@ -119,10 +119,18 @@ test('[os-boundary] Model-bound router RPC reserves Agenda spend and honors the 
     const cap = hardLimitUsd => ctrl.call('agenda.budget.setCap', { scopeKind: 'fleet', hardLimitUsd });
     const health = healthy => ctrl.call('agenda.provider.reportHealth', { healthy });
     const route = eventType => ctrl.call('router.route', { eventType });
+    const sweep = () => ctrl.call('moderator.sweep', {
+      threads: [{ threadId: 'quiet', title: 'Quiet', mode: 'Discuss', updatedAt: '2000-01-01T00:00:00.000Z' }],
+    });
     await cap(0);
     assert.equal((await route('budget-check')).deterministic, true);
     await assert.rejects(route('domain-routing'), { code: 'blocked-on-budget' });
     await cap(2);
+    assert.match((await sweep()).deferredDiscuss[0].reason, /Budget cap exceeded/u);
+    assert.equal(calls, 0, 'a background sweep cannot spend reserved operator headroom');
+    await ctrl.call('agenda.quota.setPressure', { level: 'elevated' });
+    assert.equal((await sweep()).deferredDiscuss[0].reason, 'quota-pressure:elevated');
+    await ctrl.call('agenda.quota.setPressure', { level: 'normal' });
     await health(false);
     await assert.rejects(route('domain-routing'), { code: 'provider-circuit-open' });
     assert.equal(calls, 0);
@@ -632,10 +640,12 @@ test('manual Moderator sweep defers knowledge checks under pressure but reports 
 
 test('distiller.processIdle RPC cannot override Gateway quota pressure', async () => {
   const stateStore = createGatewayStateStore();
+  const agendaScheduler = openAgendaScheduler(':memory:');
   let pressure = 'critical';
   let writes = 0;
   const { hub, wsUrl } = await startFixtureHub(null, {
     statePath: null, stateStore, closeStateStore: true,
+    agendaScheduler,
     getQuotaPressureLevel: () => pressure,
     workingWiki: { putPage() { writes += 1; return { commitOid: 'oid-1' }; } },
   });
@@ -652,13 +662,18 @@ test('distiller.processIdle RPC cannot override Gateway quota pressure', async (
       assert.equal(result.remainingQueue, 1);
     }
     assert.equal(writes, 0);
+    await ctrl.call('agenda.quota.setPressure', { level: 'elevated' });
+    assert.equal((await ctrl.call('distiller.processIdle')).reason, 'quota-pressure:critical');
     pressure = 'normal';
+    assert.equal((await ctrl.call('distiller.processIdle')).reason, 'quota-pressure:elevated');
+    await ctrl.call('agenda.quota.setPressure', { level: 'normal' });
     assert.equal((await ctrl.call('distiller.processIdle')).remainingQueue, 0);
     assert.equal(writes, 1);
   } finally {
     ctrl.close();
     await conn.close();
     await hub.close();
+    agendaScheduler.close();
   }
 });
 

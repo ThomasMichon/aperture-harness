@@ -303,9 +303,18 @@ export function openAgendaScheduler(dbPath, {
     if (!row) return null;
     const item = JSON.parse(row.doc_json);
     return {
-      itemId: item.itemId, status: item.status, resumePending: item.resumePending,
+      itemId: item.itemId, assignmentId: item.assignmentId, status: item.status, resumePending: item.resumePending,
       operatorPaused: item.operatorPaused, transitioning: transitions.has(item.itemId),
     };
+  }
+
+  function hasCompletedAssignment(workerId, assignmentId) {
+    const item = db.prepare(`
+      SELECT 1 FROM agenda_items
+      WHERE json_extract(doc_json, '$.completedWorkerId') = ?
+        AND json_extract(doc_json, '$.assignmentId') = ?
+    `).get(workerId, assignmentId);
+    return Boolean(item);
   }
 
   function listItems({ status = null, lineageId = null, routineId = null } = {}) {
@@ -525,6 +534,10 @@ export function openAgendaScheduler(dbPath, {
     return { quotaPressureLevel: level };
   }
 
+  function getQuotaPressureLevel() {
+    return db.prepare("SELECT value FROM agenda_meta WHERE key = 'quotaPressureLevel'").get()?.value ?? 'normal';
+  }
+
   function isShedUnderQuotaPressure(workClass, quotaPressureLevel) {
     if (quotaPressureLevel === 'normal') return false;
     if (quotaPressureLevel === 'elevated') {
@@ -554,6 +567,7 @@ export function openAgendaScheduler(dbPath, {
     itemId = null,
     idempotencyKey = null,
     threadId,
+    executionRevision = null,
     lineageId = null,
     routineId = null,
     mode = 'Autopilot',
@@ -612,6 +626,7 @@ export function openAgendaScheduler(dbPath, {
       schemaVersion: AGENDA_SCHEMA_VERSION,
       itemId: id,
       threadId: safeThreadId,
+      executionRevision,
       lineageId: safeLineage,
       routineId: safeRoutine,
       mode,
@@ -782,7 +797,7 @@ export function openAgendaScheduler(dbPath, {
   const completedWorker = db.prepare("SELECT 1 FROM agenda_items WHERE json_extract(doc_json, '$.completedWorkerId') = ? LIMIT 1");
 
   function dispatchGate(item) {
-    const quotaPressureLevel = db.prepare("SELECT value FROM agenda_meta WHERE key = 'quotaPressureLevel'").get()?.value ?? 'normal';
+    const quotaPressureLevel = getQuotaPressureLevel();
     if (isShedUnderQuotaPressure(item.workClass, quotaPressureLevel)) {
       return { code: 'quota-pressure', reason: `shed-under-quota-pressure:${quotaPressureLevel}` };
     }
@@ -792,9 +807,20 @@ export function openAgendaScheduler(dbPath, {
     return null;
   }
 
+  function threadContractCurrent(item, options) {
+    if (item.executionRevision == null && !options.resolveThread) return true;
+    const thread = options.resolveThread?.(item.threadId);
+    return item.executionRevision != null && thread?.contract?.executionRevision === item.executionRevision
+      && thread.executionRevision === item.executionRevision && thread.mode === item.mode
+      && thread.contract.mode === item.mode && ['queued', 'running'].includes(thread.executionStatus)
+      && thread.quiescenceState !== 'pending-quiescence';
+  }
+
   function eligibility(item, options, executions, victims = new Set(), hold = null) {
     const { availableWorkers = [], resolveWorker = worker => worker, resolveAuthor = savedAuthor, resumeWorkerFn } = options;
     const running = executions.filter(e => e.status === 'running' && !victims.has(e.itemId));
+    if (!threadContractCurrent(item, options)) return { reason: 'stale-forum-contract' };
+    if (item.mode === 'Plan') return { reason: 'read-only-worker-required' };
     const gate = dispatchGate(item);
     if (gate) return gate;
     if (isNonLlm(item)) {
@@ -818,7 +844,9 @@ export function openAgendaScheduler(dbPath, {
     // An evicted session is still reserved for its own continuation, not a new task.
     const busy = new Set(executions.filter(e => e.itemId !== item.itemId).map(e => e.workerId));
     for (const [id, workerId] of transitions) if (id !== item.itemId && workerId) busy.add(workerId);
-    const workers = availableWorkers.map(resolveWorker).filter(w => w?.workerId && !busy.has(w.workerId) && !completedWorker.get(w.workerId)
+    const boundWorkerId = options.resolveThread?.(item.threadId)?.activeSessionId;
+    const workers = availableWorkers.map(resolveWorker).filter(w => w?.workerId && (!boundWorkerId || w.workerId === boundWorkerId)
+      && !busy.has(w.workerId) && !completedWorker.get(w.workerId)
       && (continuing ? w.workerId === item.workerId && (!w.status || w.status === 'suspended') : (!w.status || w.status === 'active')));
     const author = item.excludeAuthor ? resolveAuthor(item) : null;
     if (continuing && item.excludeAuthor && !isDeepStrictEqual(item.assignedAuthorProvenance, author)) {
@@ -860,15 +888,16 @@ export function openAgendaScheduler(dbPath, {
     db.prepare(`
       INSERT INTO budget_reservations (reservation_id, item_id, lineage_id, routine_id, reserved_usd, settled_usd, status, outcome, created_at, updated_at)
       VALUES (?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?)
-    `).run(reservationId, item.itemId, item.lineageId, item.routineId, item.estimatedCostUsd, status, nowIso, nowIso);
+    `).run(reservationId, item.itemId, item.lineageId, item.routineId ?? null, item.estimatedCostUsd, status, nowIso, nowIso);
     return reservationId;
   }
 
-  async function runRoutingInference(invoke) {
+  async function runRoutingInference(invoke, { workClass = 'interactive' } = {}) {
+    if (!WORK_CLASSES.has(workClass)) throw makeError('invalid-input', 'Invalid routing work class');
     const fence = captureWriterFence();
     const call = {
       itemId: `route-${randomUUID()}`, lineageId: 'gateway-router', providerId: 'default',
-      workClass: 'interactive', estimatedCostUsd: 1,
+      workClass, estimatedCostUsd: 1,
     };
     const reservationId = transaction(() => {
       const gate = dispatchGate(call);
@@ -997,6 +1026,7 @@ export function openAgendaScheduler(dbPath, {
         if (!sameExecution(current, item) || !current.resumePending) {
           throw makeError('execution-changed', 'Agenda execution changed while resuming');
         }
+        if (!threadContractCurrent(current, options)) throw makeError('stale-forum-contract', 'Forum execution changed while resuming');
         checkResumedReview(current, options);
         const gate = dispatchGate(current);
         if (gate) throw makeError(gate.code, gate.reason);
@@ -1463,11 +1493,13 @@ export function openAgendaScheduler(dbPath, {
     admitAgendaItem,
     getItem,
     getWorkerAssignment,
+    hasCompletedAssignment,
     listItems,
     setBudgetCap: input => transaction(() => setBudgetCap(input)),
     getAccountedSpendUsd,
     checkBudgetAvailability,
     runRoutingInference,
+    getQuotaPressureLevel,
     settleReservation: input => transaction(() => settleReservation(input)),
     reportProviderHealth: input => transaction(() => reportProviderHealth(input)),
     claimProviderProbe: input => transaction(() => claimProviderProbe(input)),

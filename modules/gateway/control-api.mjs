@@ -1260,7 +1260,13 @@ export function createControlPlane({
     if (!pressureLevels.includes(pressure)) {
       throw new StateStoreError('invalid-quota-pressure', 'Gateway returned an invalid quota pressure level');
     }
-    return pressure;
+    let agendaPressure = 'normal';
+    try {
+      agendaPressure = getAgendaScheduler?.()?.getQuotaPressureLevel() ?? 'normal';
+    } catch (error) {
+      if (!['agenda-unavailable', 'unsupported-schema'].includes(error.code)) throw error;
+    }
+    return pressureLevels[Math.max(pressureLevels.indexOf(pressure), pressureLevels.indexOf(agendaPressure))];
   }
 
   async function runModeratorSweep(params, actor) {
@@ -1464,7 +1470,12 @@ export function createControlPlane({
   function findAgendaAssignment(session) {
     try {
       const scheduler = getAgendaScheduler?.();
-      if (scheduler) return scheduler.getWorkerAssignment(session.sessionId);
+      if (scheduler) {
+        const current = scheduler.getWorkerAssignment(session.sessionId);
+        if (!session.agendaAssignmentId || current?.assignmentId === session.agendaAssignmentId) return current;
+        if (!current && scheduler.hasCompletedAssignment(session.sessionId, session.agendaAssignmentId)) return null;
+        throw new StateStoreError('agenda-assignment-unmatched', 'The durable session assignment does not match Agenda; restore or repair the Agenda store');
+      }
       if (session.agendaAssignmentId) throw new StateStoreError('agenda-unavailable', 'Agenda is unavailable for this assigned session');
     } catch (error) {
       if (session.agendaAssignmentId || !['agenda-unavailable', 'unsupported-schema'].includes(error.code)) throw error;
@@ -1610,13 +1621,15 @@ export function createControlPlane({
       const session = store.getSession(worker.workerId);
       const hostId = typeof session.metadata?.hostId === 'string' ? session.metadata.hostId.trim() : null;
       const host = hostId ? store.getHost(hostId) : null;
-      if (!host || host.machineId !== worker.machineId || host.status === 'draining') return null;
+      if (!host || host.machineId !== worker.machineId || host.status !== 'online') return null;
       return worker;
     };
     ids.forEach(resolveWorker);
+    const forum = getForumStore?.();
     return {
       availableWorkers: ids,
       resolveWorker,
+      ...(forum && { resolveThread: threadId => forum.getThread(threadId) }),
       bindWorker: (workerId, agendaAssignmentId) => {
         const session = store.getSession(workerId);
         store.updateSessionStatus(workerId, { status: session.status, agendaAssignmentId });
@@ -1661,7 +1674,23 @@ export function createControlPlane({
   }
 
   async function stopForumWorker({ sessionId, reason, cardId }, actor, heldSessionId = null) {
-    const response = await dispatch({ op: 'sessions.stop', params: { sessionId, reason, confirmHostSuspension: true } }, actor, heldSessionId);
+    const store = requireStore();
+    const session = store.getSession(sessionId);
+    const assignment = session && findAgendaAssignment(session);
+    const req = { op: 'sessions.stop', params: { sessionId, reason, confirmHostSuspension: true } };
+    let response;
+    if (assignment?.status === 'running') {
+      try {
+        await requireAgendaScheduler(store, true).pauseWorker(sessionId, async worker => {
+          response = await dispatch(req, actor, agendaSuspensionAuthority, worker.assertWriter, heldSessionId);
+          return response.ok && response.result?.hostSuspended === true;
+        });
+      } catch (error) {
+        return { stopped: false, suspensionBinding: null, detail: response?.message || error.message };
+      }
+    } else {
+      response = await dispatch(req, actor, heldSessionId);
+    }
     const stopped = response.ok === true && (response.result?.hostSuspended === true || (!cardId && response.result?.hostClosed === true));
     return {
       stopped,
@@ -1819,8 +1848,8 @@ export function createControlPlane({
     });
   }
 
-  async function dispatch(request, actor, authority = null, assertAgendaWriter = null) {
-    const heldSessionId = typeof authority === 'string' ? authority : null;
+  async function dispatch(request, actor, authority = null, assertAgendaWriter = null, heldSessionOverride = null) {
+    const heldSessionId = heldSessionOverride ?? (typeof authority === 'string' ? authority : null);
     try {
       if (!isPlainObject(request)) {
         throw new StateStoreError('invalid-input', 'Control request must be a JSON object');
@@ -4434,7 +4463,16 @@ export function createControlPlane({
         case 'agenda.admit': {
           if (!admin) throw new StateStoreError('forbidden', 'agenda.admit requires admin/moderator authority');
           const sched = requireAgendaScheduler(store, true);
-          result = sched.admitAgendaItem({ ...params, authorProvenance: null });
+          const thread = requireForumStore().getThread(params.threadId);
+          if (!thread) throw new StateStoreError('not-found', `Forum Thread "${params.threadId}" does not exist`);
+          if (thread.mode === 'Discuss') throw new StateStoreError('forbidden', 'Discuss-mode Threads cannot enter Agenda');
+          if (!thread.contract || thread.contract.mode !== thread.mode || thread.contract.executionRevision !== thread.executionRevision) {
+            throw new StateStoreError('conflict', 'Forum Thread has no current admitted execution contract');
+          }
+          if (params.mode !== undefined && params.mode !== thread.mode) {
+            throw new StateStoreError('invalid-input', 'Agenda mode must match the Forum execution contract');
+          }
+          result = sched.admitAgendaItem({ ...params, mode: thread.mode, executionRevision: thread.executionRevision, authorProvenance: null });
           if (!result.deduplicated) emitChange('agenda.item.admitted', { itemId: result.item.itemId, backpressure: result.backpressure });
           break;
         }
@@ -4722,7 +4760,7 @@ export function createControlPlane({
         case 'router.route': {
           const router = typeof getStatelessRouter === 'function' ? getStatelessRouter() : null;
           if (!router) throw new StateStoreError('not-found', 'Stateless decision.ask router is not configured on this Gateway Hub');
-          result = await router.routeEvent({ ...params, actor });
+          result = await router.routeEvent({ ...params, actor, workClass: 'interactive' });
           break;
         }
         case 'moderator.propose': {
