@@ -1549,4 +1549,88 @@ assert "build" in commands and "stop" in commands, commands
       syncBuiltinESMExports();
     }
   });
+
+  test('[os-boundary] regular file sync failures prevent publication of counters and transition journals', async (t) => {
+    const dir = makeTmp('restore-file-sync-');
+    const targetDir = join(dir, 'restored');
+    const authorityCounterPath = join(dir, 'authority.json');
+    const counterBytes = '{"schemaVersion":1,"lastAuthorityIncarnation":7}';
+    writeFileSync(authorityCounterPath, counterBytes);
+    const backupKey = randomBytes(32);
+    const { envelope } = await createWholeSystemBackup({ backupKey, tier1: { snapshot: { schemaVersion: 1 } } });
+    const options = { archiveBuffer: envelope, backupKey, targetDir, authorityCounterPath };
+    const fs = createRequire(import.meta.url)('node:fs');
+    const originalWrite = fs.writeFileSync;
+    const originalSync = fs.fsyncSync;
+    let failWrite;
+    let pending;
+    const write = t.mock.method(fs, 'writeFileSync', (file, contents, ...args) => {
+      if (typeof file === 'number' && typeof contents === 'string' && contents.includes(failWrite?.marker)) pending = file;
+      return originalWrite(file, contents, ...args);
+    });
+    const sync = t.mock.method(fs, 'fsyncSync', fd => {
+      if (fd !== pending) return originalSync(fd);
+      pending = undefined;
+      throw Object.assign(new Error('Injected file sync failure'), { code: failWrite.code });
+    });
+    syncBuiltinESMExports();
+    try {
+      failWrite = { marker: '"lastAuthorityIncarnation"', code: 'ENOSPC' };
+      await assert.rejects(restoreWholeSystemBackup(options), { code: 'ENOSPC' });
+      assert.equal(readFileSync(authorityCounterPath, 'utf8'), counterBytes);
+      assert.deepEqual(readdirSync(targetDir), []);
+      assert.ok(readdirSync(dir).every(name => !name.startsWith('.tmp-')));
+
+      failWrite = { marker: '"mappings"', code: 'EIO' };
+      await assert.rejects(restoreWholeSystemBackup(options), { code: 'EIO' });
+      assert.deepEqual(readdirSync(targetDir), []);
+
+      failWrite = undefined;
+      const { paths } = await restoreWholeSystemBackup(options);
+      const rec = { recoveryStatePath: paths.recoveryStatePath };
+      await reconcileRestoredGateway({
+        ...rec, verifyPriorGatewayFenced: async () => ({ stoppedOrFenced: true, grantsRevoked: true }),
+      });
+      const before = readFileSync(paths.recoveryStatePath, 'utf8');
+      const files = readdirSync(targetDir).sort();
+      failWrite = { marker: '"targetRevision"', code: 'EIO' };
+      await assert.rejects(resumeRestoredAutonomy(rec), { code: 'EIO' });
+      assert.equal(readFileSync(paths.recoveryStatePath, 'utf8'), before);
+      assert.deepEqual(readdirSync(targetDir).sort(), files);
+    } finally {
+      write.mock.restore();
+      sync.mock.restore();
+      syncBuiltinESMExports();
+    }
+  });
+
+  test('[os-boundary] SQLite overwrite honors the incumbent metadata incarnation even without a writer lease table', async () => {
+    const dir = makeTmp('restore-sqlite-authority-');
+    const sqlitePath = join(dir, 'source.sqlite');
+    const source = await openRelationalGatewayStore({ sqlitePath });
+    await source.close();
+    const backupKey = randomBytes(32);
+    const { envelope } = await createWholeSystemBackup({ backupKey, tier1: { backendKind: 'sqlite', sqlitePath } });
+    for (const variant of ['lease', 'metadata-only']) {
+      const targetDir = join(dir, variant);
+      mkdirSync(targetDir);
+      const targetPath = join(targetDir, 'gateway-state.sqlite');
+      writeFileSync(targetPath, readFileSync(sqlitePath));
+      const db = new DatabaseSync(targetPath);
+      try {
+        db.prepare("INSERT INTO gateway_meta (key, value, updated_at) VALUES ('authorityIncarnation', ?, ?)").run('4000000000', new Date().toISOString());
+        if (variant === 'metadata-only') db.exec('DROP TABLE gateway_writer_lease');
+      } finally { db.close(); }
+      const restored = await restoreWholeSystemBackup({
+        archiveBuffer: envelope, backupKey, targetDir, allowOverwrite: true,
+        authorityCounterPath: join(dir, `${variant}-counter.json`),
+        allocateAuthorityIncarnation: ({ minAllowed }) => minAllowed,
+      });
+      assert.ok(restored.recoveryState.freshAuthorityIncarnation > 4_000_000_000);
+      const restoredDb = new DatabaseSync(targetPath, { readOnly: true });
+      try {
+        assert.equal(Number(restoredDb.prepare("SELECT value FROM gateway_meta WHERE key = 'authorityIncarnation'").get().value), restored.recoveryState.freshAuthorityIncarnation);
+      } finally { restoredDb.close(); }
+    }
+  });
 });

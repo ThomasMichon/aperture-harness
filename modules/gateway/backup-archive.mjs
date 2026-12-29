@@ -227,25 +227,11 @@ async function readSqliteTier1Incarnation(sqliteBytes) {
   try {
     await writeSourceAsync(tmpFile, sqliteBytes);
     const db = new DatabaseSync(tmpFile, { readOnly: true });
-    let maxInc = 1;
     try {
-      const hasTable = (name) => Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name));
-      if (hasTable('gateway_writer_lease')) {
-        const row = db.prepare('SELECT authority_incarnation FROM gateway_writer_lease WHERE slot_id = 1').get();
-        if (row && Number.isInteger(Number(row.authority_incarnation))) {
-          maxInc = Math.max(maxInc, Number(row.authority_incarnation));
-        }
-      }
-      if (hasTable('gateway_meta')) {
-        const row = db.prepare("SELECT value FROM gateway_meta WHERE key = 'authorityIncarnation'").get();
-        if (row && Number.isInteger(Number(row.value))) {
-          maxInc = Math.max(maxInc, Number(row.value));
-        }
-      }
+      return Math.max(1, readSqliteAuthorityFloor(db, readSqliteWriter(db)));
     } finally {
       db.close();
     }
-    return maxInc;
   } finally {
     try { rmSync(stageDir, { recursive: true, force: true }); } catch {}
   }
@@ -268,17 +254,21 @@ function writeFilePrivateAtomic(filePath, content) {
   const dir = dirname(abs);
   ensurePrivateDir(dir);
   const tmp = join(dir, `.tmp-${process.pid}-${randomBytes(6).toString('hex')}`);
-  const fd = openSync(tmp, 'wx', 0o600);
   try {
-    writeFileSync(fd, content);
-    try { fsyncSync(fd); } catch { /* Some virtual FS skip fsync. */ }
+    const fd = openSync(tmp, 'wx', 0o600);
+    try {
+      writeFileSync(fd, content);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    if (process.platform !== 'win32') {
+      try { chmodSync(tmp, 0o600); } catch {}
+    }
+    renameSync(tmp, abs);
   } finally {
-    closeSync(fd);
+    try { rmSync(tmp, { force: true }); } catch { /* Preserve the original write or publication error. */ }
   }
-  if (process.platform !== 'win32') {
-    try { chmodSync(tmp, 0o600); } catch {}
-  }
-  renameSync(tmp, abs);
   return abs;
 }
 
@@ -1971,6 +1961,19 @@ function readSqliteWriter(db) {
   return hasLease ? db.prepare('SELECT * FROM gateway_writer_lease WHERE slot_id = 1').get() : null;
 }
 
+function readSqliteAuthorityFloor(db, writer) {
+  const hasMeta = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='gateway_meta'").get();
+  const meta = hasMeta && db.prepare("SELECT value FROM gateway_meta WHERE key = 'authorityIncarnation'").get();
+  const values = [];
+  if (writer) values.push(['gateway_writer_lease', writer.authority_incarnation]);
+  if (meta) values.push(['gateway_meta', meta.value]);
+  return values.reduce((floor, [source, raw]) => {
+    const value = Number(raw);
+    if (!Number.isSafeInteger(value) || value < 1) throw new Error(`Invalid SQLite ${source} authority incarnation`);
+    return Math.max(floor, value);
+  }, 0);
+}
+
 function assertSqliteWriterOffline(writer) {
   if (writer && writer.state !== 'drained' && Date.parse(writer.lease_expires_at) > Date.now()) {
     throw new Error(`Active SQLite Tier 1 writer "${writer.writer_id}" holds gateway_writer_lease until ${writer.lease_expires_at}; drain and stop the Hub first`);
@@ -1995,8 +1998,9 @@ async function holdSqliteRestoreLease(path) {
   const initial = transaction(db => {
     const writer = readSqliteWriter(db);
     assertSqliteWriterOffline(writer);
+    const incarnation = readSqliteAuthorityFloor(db, writer);
     const hasLease = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='gateway_writer_lease'").get();
-    if (!hasLease) return null;
+    if (!hasLease) return { incarnation, leased: false };
     const at = new Date().toISOString();
     db.prepare(`
       INSERT INTO gateway_writer_lease (slot_id, writer_id, generation, authority_incarnation, state, acquired_at, heartbeat_at, lease_expires_at)
@@ -2004,9 +2008,9 @@ async function holdSqliteRestoreLease(path) {
       ON CONFLICT(slot_id) DO UPDATE SET writer_id = excluded.writer_id, state = 'active',
         heartbeat_at = excluded.heartbeat_at, lease_expires_at = excluded.lease_expires_at
     `).run(writerId, at, at, new Date(Date.now() + ttlMs).toISOString());
-    return { incarnation: Number(writer?.authority_incarnation) || 0, previous: writer };
+    return { incarnation, leased: true, previous: writer };
   });
-  if (!initial) return null; // Legacy database: the filesystem gate still excludes SQLite starts.
+  if (!initial.leased) return { incarnation: initial.incarnation }; // The filesystem gate still excludes SQLite starts.
   const renew = () => transaction(db => {
     const at = Date.now();
     const change = db.prepare(`
@@ -2081,7 +2085,7 @@ function syncDirectory(dir) {
     fd = openSync(dir, 'r');
     fsyncSync(fd);
   } catch (err) {
-    if (!['EISDIR', 'EPERM', 'EINVAL', 'ENOTSUP', 'EOPNOTSUPP'].includes(err.code)
+    if (!['EISDIR', 'EPERM', 'EINVAL', 'EBADF', 'ENOTSUP', 'EOPNOTSUPP'].includes(err.code)
       && !(process.platform === 'win32' && err.code === 'EACCES')) throw err;
   } finally {
     if (fd !== undefined) closeSync(fd);
@@ -2813,13 +2817,13 @@ async function restoreVerifiedWholeSystemBackup({
   restoreLock.assertOwnership();
   sqliteGate.assertOwnership();
   recoveryLock.assertOwnership();
-  sqliteLease?.assertOwnership();
+  sqliteLease?.assertOwnership?.();
   // Closing the lease-check handle can checkpoint and remove SQLite sidecars.
   for (const mapping of mappings) mapping.hadTarget = existsSync(mapping.targetPath);
   restoreMappings(absTarget, journal);
   persistJournal();
   // The journal now excludes startups; the SQLite lease must not follow a replaced file.
-  sqliteLease?.stopRenewing();
+  sqliteLease?.stopRenewing?.();
   try {
     for (const { targetPath, stagePath, backupPath, hadTarget } of mappings) {
       if (hadTarget) {
@@ -2877,7 +2881,7 @@ async function restoreVerifiedWholeSystemBackup({
     throw err;
   }
   } finally {
-    try { sqliteLease?.release({ published: sqlitePublished || existsSync(transitionJournalPath) }); }
+    try { sqliteLease?.release?.({ published: sqlitePublished || existsSync(transitionJournalPath) }); }
     finally {
       sqliteGate?.release();
       recoveryLock?.release();
@@ -3190,12 +3194,12 @@ export async function resumeRestoredAutonomy({
   const recoveryBackupPath = `${absPath}.prev-${randomBytes(4).toString('hex')}.bak`;
   const resumeDir = dirname(absPath);
   const resumeTransitionPath = join(resumeDir, '.resume-transition.json');
-  writeFilePrivateAtomic(stagedRecoveryPath, JSON.stringify(nextRecoveryState, null, 2));
-  writeFilePrivateAtomic(recoveryBackupPath, readFileSync(absPath));
   let recoveryPublished = false;
   let tier1Committed = false;
   let stagedTier1Path = null;
   try {
+  writeFilePrivateAtomic(stagedRecoveryPath, JSON.stringify(nextRecoveryState, null, 2));
+  writeFilePrivateAtomic(recoveryBackupPath, readFileSync(absPath));
   // Record an authoritative crash-safe resume transition journal BEFORE publishing either side.
   // While `.resume-transition.json` exists, Gateway Hub keeps unattended autonomy paused!
   writeFilePrivateAtomic(resumeTransitionPath, JSON.stringify({
