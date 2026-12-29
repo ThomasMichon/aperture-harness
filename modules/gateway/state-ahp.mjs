@@ -1357,6 +1357,33 @@ export function createAhpControlOps({
     return structuredClone(claims[claimId]);
   }
 
+  function recordWorktreeClaimDisposal(claimId, { disposed, dirtyState }) {
+    assertWritable();
+    assertValidId(claimId, 'claimId');
+    const claims = ensureCollection('claims');
+    const existing = claims[claimId];
+    if (!existing || existing.resourceKind !== 'worktree') {
+      throw new StateStoreError('not-found', `Worktree claim "${claimId}" not found`);
+    }
+    if (existing.status !== 'active' && existing.status !== 'requires-settlement') return structuredClone(existing);
+
+    const nowIso = currentIso();
+    const verified = disposed === true;
+    const observedState = verified ? 'clean' : assertValidEnum(dirtyState, CLAIM_DIRTY_STATES, 'claim dirtyState');
+    const nextDirtyState = observedState === 'unknown' && ['dirty', 'ahead'].includes(existing.dirtyState)
+      ? existing.dirtyState : observedState;
+    claims[claimId] = {
+      ...existing,
+      dirtyState: nextDirtyState,
+      status: verified ? 'released' : 'requires-settlement',
+      ...(verified ? { settledAt: nowIso, settlementReason: 'verified-clean-worktree-disposed' } : {}),
+      updatedAt: nowIso,
+      revision: existing.revision + 1,
+    };
+    commitMutation(() => { claims[claimId] = existing; });
+    return structuredClone(claims[claimId]);
+  }
+
   function transferClaim(claimId, { toThreadId = null, toSessionId = null, reason = null } = {}) {
     assertWritable();
     assertValidId(claimId, 'claimId');
@@ -1531,6 +1558,7 @@ export function createAhpControlOps({
     getClaim,
     listClaims,
     releaseClaim,
+    recordWorktreeClaimDisposal,
     transferClaim,
     upsertCommissioningOp,
     getCommissioningOp,

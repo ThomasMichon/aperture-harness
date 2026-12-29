@@ -119,9 +119,9 @@ export function evaluateIdleSessionRetirement({
   if (suspended) return { eligible: true, reason: 'suspension-ttl-expired', closeImmediately: true };
 
   // Require a true quiet boundary: AHP idle event + zero queued continuation turns!
-  const ahpIdle = quietBoundary?.ahpIdle === true || session.metadata?.ahpIdle === true;
+  const ahpIdle = quietBoundary?.ahpIdle === undefined ? session.metadata?.ahpIdle : quietBoundary.ahpIdle;
   const queuedTurns = Number(quietBoundary?.queuedTurns ?? session.metadata?.queuedTurns ?? 0);
-  if (!ahpIdle) {
+  if (ahpIdle !== true) {
     return { eligible: false, reason: 'awaiting-ahp-idle-quiet-boundary' };
   }
   if (queuedTurns !== 0) {

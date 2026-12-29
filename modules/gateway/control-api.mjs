@@ -1079,23 +1079,19 @@ export function createControlPlane({
     const current = store.getVenue(venue.venueId);
     const assetId = current.metadata?.worktreeAssetId;
     if (!assetId) return;
+    for (const claim of store.listClaims({ resourceKind: 'worktree', resourceId: assetId })) {
+      if (claimVenueId(store, claim) === venue.venueId && isOpenClaim(claim)) {
+        store.recordWorktreeClaimDisposal(claim.claimId, disposal);
+      }
+    }
     if (disposal.disposed === true) {
+      const asset = store.getAsset(assetId);
+      if (asset) store.upsertAsset({ ...asset, status: 'archived', headSha: disposal.headSha || asset.headSha });
       store.upsertVenue({
         ...current,
         state: 'draining',
         metadata: { ...current.metadata, disposedClean: true },
       });
-      const asset = store.getAsset(assetId);
-      if (asset) store.upsertAsset({ ...asset, status: 'archived', headSha: disposal.headSha || asset.headSha });
-    }
-    for (const claim of store.listClaims({ resourceKind: 'worktree', resourceId: assetId })) {
-      if (claim.venueId === venue.venueId && ['active', 'requires-settlement'].includes(claim.status)) {
-        const disposed = disposal.disposed === true;
-        const dirtyState = disposal.dirtyState === 'unknown' && ['dirty', 'ahead'].includes(claim.dirtyState)
-          ? claim.dirtyState : disposal.dirtyState;
-        store.upsertClaim({ ...claim, dirtyState: disposed ? 'clean' : dirtyState, status: disposed ? 'active' : 'requires-settlement' });
-        if (disposed) store.releaseClaim(claim.claimId, { reason: 'verified-clean-worktree-disposed' });
-      }
     }
   }
 
@@ -3236,12 +3232,7 @@ export function createControlPlane({
 
             let claim = null;
             if (targetSession && worktreeAsset) {
-              const currentSession = store.getSession(targetSessionId);
-              const metadataThreadId = currentSession?.metadata?.threadId;
-              const owningThread = store.listThreads({ activeSessionId: targetSessionId })[0]
-                || (typeof metadataThreadId === 'string'
-                  ? store.listThreads({}).find(t => t.threadId === metadataThreadId && t.activeSessionId == null
-                    && (!t.owner || t.owner === currentSession.owner || admin)) : null);
+              const [owningThread] = store.listThreads({ activeSessionId: targetSessionId, status: 'active' });
               claim = store.upsertClaim({
                 sessionId: targetSession.sessionId,
                 ...(owningThread ? { threadId: owningThread.threadId, ownerKind: 'thread' } : {}),

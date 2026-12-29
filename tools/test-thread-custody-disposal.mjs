@@ -596,7 +596,7 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
     }
   });
 
-  test('a reassigned Thread does not own worktrees provisioned by its former worker', async () => {
+  test('only an active Thread with the current worker lease owns provisioned worktrees', async () => {
     const store = createGatewayStateStore();
     const actor = { principal: 'operator' };
     let reassignDuringAllocation = false;
@@ -623,10 +623,67 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
       const reassignedWhileAllocating = await provision('during_allocation');
       assert.equal(reassignedWhileAllocating.claim.ownerKind, 'session');
       assert.equal(reassignedWhileAllocating.claim.threadId, null);
+      reassignDuringAllocation = false;
+      store.upsertThread({ threadId: 'thread', activeSessionId: null });
+      assert.equal((await provision('unleased')).claim.ownerKind, 'session');
+      store.archiveThread('thread');
+      assert.equal((await provision('archived')).claim.ownerKind, 'session');
+      store.upsertThread({ threadId: 'thread', status: 'paused', activeSessionId: 'worker-old' });
+      assert.equal((await provision('paused')).claim.ownerKind, 'session');
       assert.equal(store.listClaims({ threadId: 'thread' }).length, 0);
     } finally {
       store.close();
     }
+  });
+
+  test('verified detach can settle retained worktree custody after its session closes', async () => {
+    const store = createGatewayStateStore();
+    const actor = { principal: 'operator' };
+    let verifiedClean = false;
+    const plane = createControlPlane({ stateStore: store, listLiveProviders: () => [{}],
+      openHubStream: mockProvider(req => {
+        if (req.op === 'venue.provision') return {
+          ok: true, kind: 'worktree', venueId: 'venue-work', prefix: 'sample', workspace: join(process.cwd(), 'worktree-sample'),
+        };
+        if (req.op === 'venue.detach' && req.disposeIfClean) return {
+          ok: true, detached: true, disposal: verifiedClean ? { disposed: true } : { disposed: false, dirtyState: 'dirty' },
+        };
+        return { ok: true };
+      }) });
+    try {
+      const sessionId = 'worker';
+      store.upsertVenueSource({ sourceId: 'source', machineId: 'machine', kind: 'worktree-root' });
+      store.upsertSession({ sessionId, machineId: 'machine', owner: actor.principal });
+      const { attachment, claim, venue } = await callOp(plane, 'venues.provision', { sourceId: 'source', sessionId, prefix: 'sample' }, actor);
+      await callOp(plane, 'sessions.close', { sessionId, releaseCleanClaims: false }, actor);
+      assert.equal(store.getSession(sessionId).status, 'closed');
+      assert.equal(store.getClaim(claim.claimId).status, 'active');
+      const detach = () => callOp(plane, 'venues.detach', { attachmentId: attachment.attachmentId, disposeIfClean: true }, actor);
+      assert.equal((await detach()).disposal.disposed, false);
+      assert.equal(store.getClaim(claim.claimId).status, 'requires-settlement');
+      verifiedClean = true;
+      assert.equal((await detach()).disposal.disposed, true);
+      const settled = store.getClaim(claim.claimId);
+      assert.equal(settled.status, 'released');
+      assert.equal(settled.dirtyState, 'clean');
+      assert.equal(settled.sessionId, sessionId);
+      assert.equal(settled.settlementReason, 'verified-clean-worktree-disposed');
+      assert.ok(settled.settledAt);
+      assert.equal(store.getVenue(venue.venueId).metadata.disposedClean, true);
+      await detach();
+      assert.deepEqual(store.getClaim(claim.claimId), settled);
+      const upsert = params => plane.dispatch({ op: 'claims.upsert', params: { sessionId, ...params } }, actor);
+      assert.equal((await upsert({ resourceId: 'new-worktree' })).code, 'conflict');
+      assert.equal((await upsert({ claimId: claim.claimId, resourceId: claim.resourceId })).code, 'conflict');
+    } finally {
+      store.close();
+    }
+  });
+
+  test('an explicit busy boundary overrides stale idle metadata', () => {
+    const session = { sessionId: 'worker', status: 'active', metadata: { ahpIdle: true, queuedTurns: 0 } };
+    assert.equal(evaluateIdleSessionRetirement({ session, quietBoundary: { ahpIdle: false } }).eligible, false);
+    assert.equal(evaluateIdleSessionRetirement({ session }).eligible, true);
   });
 
   test('both handback operations require the current worker lease and Thread revision', async () => {
