@@ -3520,7 +3520,8 @@ export function createControlPlane({
             return forge.openPr({ ...safeParams, actor: actor.principal, idempotencyKey: params.idempotencyKey });
           };
           result = params.threadId == null ? await open() : await withSessionLifecycleLock(params.threadId, open);
-          emitChange('pr.opened', { prId: result.pr.prId, repoKey: result.pr.repoKey, threadId: result.pr.threadId });
+          const eventType = result.pr.state === 'merged' || result.pr.state === 'closed' ? `pr.${result.pr.state}` : 'pr.opened';
+          emitChange(eventType, { prId: result.pr.prId, repoKey: result.pr.repoKey, threadId: result.pr.threadId });
           break;
         }
         case 'prs.update': {

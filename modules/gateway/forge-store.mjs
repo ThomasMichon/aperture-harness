@@ -1260,9 +1260,11 @@ export function openForgeStore(dbPath = ':memory:', {
       }
 
       const saved = savePrDoc({ ...prDoc, prProfile: effectiveProfile }, { threadId });
-      const claim = ensureThreadPrClaim(saved.prId, saved.repoKey, threadId);
+      const terminal = saved.state === 'merged' || saved.state === 'closed';
+      const claim = terminal ? reconcilePrClaim(saved) : ensureThreadPrClaim(saved.prId, saved.repoKey, threadId);
       touchRepoActivity(desc.repoKey, { weight: 2 });
-      const ev = emitPrEvent(saved.prId, 'pr.opened', { number: saved.number, headSha: saved.headSha, threadId });
+      const eventType = terminal ? `pr.${saved.state}` : 'pr.opened';
+      const ev = emitPrEvent(saved.prId, eventType, { number: saved.number, headSha: saved.headSha, threadId, state: saved.state });
       return { pr: saved, claim, cursor: ev.cursor };
     });
   }

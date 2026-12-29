@@ -523,6 +523,7 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
       assert.equal((await store.getPr(prId, { refresh: true })).pr.reviewDecision, 'CHANGES_REQUESTED');
       for (const invalid of [
         new Response('<html>Unavailable</html>'), makeJsonResponse(200, {}), makeJsonResponse(200, [{ id: 1 }]),
+        makeJsonResponse(200, [{ id: 1, state: 'UNKNOWN', user: { login: 'reviewer' } }]),
       ]) {
         reviews = invalid;
         await assert.rejects(store.mergePr({ prId }), { code: 'forge-invalid-response' });
@@ -631,11 +632,44 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
       classic = makeJsonResponse(403, {});
       rules = makeJsonResponse(200, {});
       await assertRejected();
+      for (const parameters of [{}, { required_status_checks: null }, { required_status_checks: [{ context: '' }] }]) {
+        rules = makeJsonResponse(200, [{ type: 'required_status_checks', parameters }]);
+        await assertRejected();
+      }
       rules = makeJsonResponse(404, {});
       discussions = makeJsonResponse(200, {});
       await assertRejected();
       discussions = makeJsonResponse(200, []);
       assert.equal((await store.getPr(prId, { refresh: true })).pr.threads.length, 0);
+    } finally { store.close(); }
+  });
+
+  test('anonymous forge reviews stay visible but cannot satisfy an approval gate', async () => {
+    const repo = normalizeForgeRepo('github:github.com/example/app');
+    const reviews = [{ id: 1, state: 'APPROVED' }];
+    const adapterRegistry = createForgeAdapterRegistry({
+      accountBindings: { [repo.repoKey]: 'example-github' },
+      resolveVaultCredential: async () => ({ token: 'fixture-token' }),
+      async fetchFn(url) {
+        const path = new URL(url).pathname;
+        if (path.endsWith('/graphql')) {
+          return makeJsonResponse(200, { data: { repository: { pullRequest: { reviewThreads: { pageInfo: {}, nodes: [] } } } } });
+        }
+        if (path.endsWith('/reviews')) return makeJsonResponse(200, reviews);
+        if (path.endsWith('/comments')) return makeJsonResponse(200, []);
+        if (path.endsWith('/merge')) return makeJsonResponse(200, { merged: true });
+        return makeJsonResponse(200, { number: 1, title: 'Feature', state: 'open', user: { login: 'author' } });
+      },
+    });
+    const store = openForgeStore(':memory:', { adapterRegistry });
+    try {
+      store.upsertRepo({ ...repo, prProfile: { mergePolicy: 'self-merge', requiredApprovals: 1 } });
+      const { pr: { prId } } = await store.openPr({ repo: repo.repoKey, title: 'Feature', headRef: 'feature' });
+      await assert.rejects(store.mergePr({ prId }), /requires 1 approval\(s\), found 0/u);
+      const { pr } = await store.getPr(prId);
+      assert.deepEqual(pr.reviews.map(({ author, verdict }) => ({ author, verdict })), [{ author: 'unknown', verdict: 'approve' }]);
+      reviews.push({ id: 2, state: 'APPROVED', user: { login: 'reviewer' } });
+      assert.equal((await store.mergePr({ prId })).merged, true);
     } finally { store.close(); }
   });
 
@@ -681,6 +715,101 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
       await assert.rejects(store.mergePr({ prId: first.pr.prId }), /new-required-check.*pending/u);
       assert.equal(mergeWrites, 0);
     } finally { store.close(); }
+  });
+
+  test('incomplete replies and reviews stay pending until recovery finds native IDs', async () => {
+    for (const kind of ['github', 'gitea', 'ado']) {
+      const repo = normalizeForgeRepo({
+        github: 'github:github.com/example/app', gitea: 'gitea:forge.example.org/example/app', ado: 'ado:dev.azure.com/example/web/app',
+      }[kind]);
+      const raw = kind === 'ado'
+        ? { pullRequestId: 1, title: 'Feature', status: 'active' }
+        : { number: 1, title: 'Feature', state: 'open' };
+      let attempts = 0;
+      let storedRequest;
+      let complete = false;
+      const adapterRegistry = createForgeAdapterRegistry({
+        accountBindings: { [repo.repoKey]: 'example-forge' },
+        resolveVaultCredential: async () => ({ token: 'fixture-token' }),
+        async fetchFn(url, { method, body }) {
+          const path = new URL(url).pathname;
+          if (path.endsWith('/pulls') || path.endsWith('/pullrequests')) return makeJsonResponse(200, raw);
+          if (method === 'POST') {
+            attempts++;
+            storedRequest = JSON.parse(body);
+            return makeJsonResponse(200, {});
+          }
+          if (kind === 'ado') {
+            return makeJsonResponse(200, { value: [{
+              id: 20, comments: [{ content: storedRequest.comments[0].content, ...(complete ? { id: 25 } : {}) }],
+            }] });
+          }
+          return makeJsonResponse(200, [{ body: storedRequest.body, ...(complete ? { id: 20 } : {}) }]);
+        },
+      });
+      const store = openForgeStore(':memory:', { adapterRegistry });
+      try {
+        store.upsertRepo(repo);
+        const { pr: { prId } } = await store.openPr({ repo: repo.repoKey, title: raw.title, headRef: 'feature' });
+        const args = { prId, body: 'Comment', idempotencyKey: 'same-write' };
+        const write = kind === 'github'
+          ? () => store.replyToPrThread(args)
+          : () => store.submitPrReview({ ...args, reviewer: 'reviewer', verdict: 'comment' });
+        await assert.rejects(write(), { code: 'forge-write-unconfirmed' });
+        await assert.rejects(write(), { code: 'forge-write-unconfirmed' });
+        assert.equal(attempts, 1);
+        const { pr } = await store.getPr(prId);
+        assert.deepEqual(pr.threads, []);
+        assert.deepEqual(pr.reviews, []);
+        complete = true;
+        const recovered = await write();
+        if (kind === 'github') assert.equal(recovered.comment.commentId, '20');
+        else if (kind === 'gitea') assert.equal(recovered.review.reviewId, '20');
+        else assert.equal(recovered.pr.threads[0].comments[0].commentId, '25');
+        assert.deepEqual(await write(), recovered);
+        assert.equal(attempts, 1);
+      } finally { store.close(); }
+    }
+  });
+
+  test('recovering an already terminal creation does not leave an active Thread claim', async () => {
+    for (const finalState of ['closed', 'merged']) {
+      const repo = normalizeForgeRepo('github:github.com/example/app');
+      let markedBody;
+      let posts = 0;
+      const adapterRegistry = createForgeAdapterRegistry({
+        accountBindings: { [repo.repoKey]: 'example-github' },
+        resolveVaultCredential: async () => ({ token: 'fixture-token' }),
+        async fetchFn(url, { body, method }) {
+          if (method === 'POST') {
+            posts++;
+            markedBody = JSON.parse(body).body;
+            throw new Error('Lost creation response');
+          }
+          assert.equal(new URL(url).searchParams.get('state'), 'all');
+          return makeJsonResponse(200, [{ number: 1, state: 'closed', merged: finalState === 'merged', body: markedBody }]);
+        },
+      });
+      const state = createGatewayStateStore({ statePath: null });
+      const store = openForgeStore(':memory:', { adapterRegistry });
+      store.bindGatewayState(state);
+      try {
+        state.upsertSession({ sessionId: 'thread-1', machineId: 'example-machine', owner: 'writer' });
+        store.upsertRepo(repo);
+        const args = { repo: repo.repoKey, title: 'Feature', headRef: 'feature', threadId: 'thread-1', idempotencyKey: 'open-recovery' };
+        await assert.rejects(store.openPr(args), /Lost creation response/u);
+        const result = await store.openPr(args);
+        assert.equal(result.pr.state, finalState);
+        assert.equal(result.claim, null);
+        assert.deepEqual(state.listClaims({ sessionId: 'thread-1' }), []);
+        const event = await store.waitForPrEvents({ prId: result.pr.prId });
+        assert.equal(event.events[0].eventType, `pr.${finalState}`);
+        assert.equal(posts, 1);
+      } finally {
+        store.close();
+        state.close();
+      }
+    }
   });
 
   test('GitHub REST inline replies retain their blocking thread across empty GraphQL refreshes', async () => {

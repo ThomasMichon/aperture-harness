@@ -35,6 +35,7 @@ Opening a PR with a Thread ID requires an existing Thread. Reopening restores it
 Version 1 Blueprints can still load legacy references such as `vault:github/personal`. Before using a legacy reference for forge authentication, replace it with the actual registered Vault binding ID; Gateway does not guess which account it names.
 
 For repeat-safe PR creation, comments, and reviews, supply an `idempotencyKey`. On a lost response, retry with the same key: Gateway looks for the original write on the forge rather than submitting it again. If Gateway cannot confirm the result, it reports `forge-write-unconfirmed`; do not switch to a new key until you confirm the previous write did not take effect.
+Gateway also treats a response without the expected native write ID as unconfirmed. If recovery finds the PR already merged or closed, it does not open a new ownership claim.
 
 Gateway saves resolution locally for GitHub discussions and for Gitea threads without native resolution. This requires an active PR claim, permission to manage that claim, and Vault access to the pull request. GitHub inline review threads still use native resolution.
 

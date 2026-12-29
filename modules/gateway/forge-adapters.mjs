@@ -228,7 +228,17 @@ async function recoverForgeCreate(fetchFn, url, headers, marker) {
   return matching.length === 1 ? visitForgeText(matching[0], text => text.replace(markerPattern, '')) : null;
 }
 
-async function requestJsonWithMeta(fetchFn, url, { method = 'GET', headers = {}, body = undefined, preserveMarkers = false } = {}) {
+const hasNativeNumericId = id => (Number.isSafeInteger(id) && id > 0) || (typeof id === 'string' && /^[1-9]\d*$/u.test(id));
+const hasNativeId = data => hasNativeNumericId(data?.id);
+const hasAdoThreadIds = data => hasNativeId(data) && hasNativeId(data?.comments?.[0]);
+
+function assertWriteAcknowledged(data, acknowledges) {
+  if (!acknowledges(data)) {
+    throw Object.assign(new Error('The forge response lacks a valid native write ID; retry with the same key to reconcile'), { code: 'forge-write-unconfirmed' });
+  }
+}
+
+async function requestJsonWithMeta(fetchFn, url, { method = 'GET', headers = {}, body = undefined, preserveMarkers = false, acknowledges = null } = {}) {
   const { signal: shutdownSignal, timeoutMs = 15_000, assertWritable, writeTracker, beforeWrite } = getForgeRequestContext();
   const tracked = method === 'POST' && writeTracker;
   if (tracked?.uncertain) {
@@ -237,7 +247,10 @@ async function requestJsonWithMeta(fetchFn, url, { method = 'GET', headers = {},
     catch (err) {
       if (err?.code && !['forge-api-error', 'forge-incomplete-snapshot'].includes(err.code)) throw err;
     }
-    if (recovered) return { data: recovered, headers: null, status: 200 };
+    if (recovered) {
+      if (acknowledges) assertWriteAcknowledged(recovered, acknowledges);
+      return { data: recovered, headers: null, status: 200 };
+    }
     throw Object.assign(new Error('The forge has not confirmed the previous write; reuse the same key to retry reconciliation without repeating the write'), { code: 'forge-write-unconfirmed' });
   }
   const deadline = AbortSignal.timeout(timeoutMs);
@@ -292,6 +305,7 @@ async function requestJsonWithMeta(fetchFn, url, { method = 'GET', headers = {},
   if (tracked && (!data || Array.isArray(data) || Object.hasOwn(data, 'raw'))) {
     throw Object.assign(new Error('The forge did not return a usable write acknowledgment; retry with the same key to reconcile'), { code: 'forge-write-unconfirmed' });
   }
+  if (acknowledges) assertWriteAcknowledged(data, acknowledges);
   return { data: preserveMarkers ? data : visitForgeText(data, text => text.replace(markerPattern, '')), headers: res.headers || null, status: res.status };
 }
 
@@ -420,6 +434,7 @@ export function computeReviewDecision(reviews = [], prAuthor = '') {
     const reviewerKey = String(review?.author || '').trim().toLowerCase();
     if (!reviewerKey) continue;
     const verdict = normalizeReviewVerdict(review?.verdict ?? review?.state ?? review?.vote);
+    if (reviewerKey === 'unknown' && verdict !== 'request-changes') continue;
     if (verdict === 'approve' || verdict === 'request-changes') {
       effectiveByReviewer.set(reviewerKey, verdict);
     } else if (verdict === 'dismissed') {
@@ -591,6 +606,17 @@ function createGitHubAdapter({ fetchFn = globalThis.fetch, accountBindings = {},
     return [...contexts, ...checks.map(check => check.context)];
   }
 
+  function extractRulesetRequiredChecks(rules) {
+    return (rules || []).flatMap(rule => {
+      if (rule?.type !== 'required_status_checks') return [];
+      const checks = rule.parameters?.required_status_checks;
+      if (!Array.isArray(checks) || !checks.every(check => typeof check?.context === 'string' && check.context.trim())) {
+        throw Object.assign(new Error('GitHub returned invalid required status checks for a branch ruleset'), { code: 'forge-invalid-response' });
+      }
+      return checks.map(check => check.context);
+    });
+  }
+
   async function requiredChecksForBranch(root, branch, headers) {
     if (typeof branch !== 'string' || !branch) return [];
     const ref = encodeURIComponent(branch);
@@ -605,9 +631,8 @@ function createGitHubAdapter({ fetchFn = globalThis.fetch, accountBindings = {},
     ]);
     return [
       ...(classic || []),
-      ...(rules || []).flatMap(rule => rule?.type === 'required_status_checks' && Array.isArray(rule.parameters?.required_status_checks)
-        ? rule.parameters.required_status_checks.map(check => check?.context) : []),
-    ].filter(context => typeof context === 'string' && context.length > 0);
+      ...extractRulesetRequiredChecks(rules),
+    ];
   }
 
   function mapPrPayload(repo, raw, { checks = [], threads = [], reviews = [], prProfile = {} } = {}) {
@@ -883,9 +908,10 @@ function createGitHubAdapter({ fetchFn = globalThis.fetch, accountBindings = {},
         const data = await checkpoint('reply', () => requestJson(fetchFn, `${root}/pulls/${number}/comments`, {
           method: 'POST',
           headers,
+          acknowledges: hasNativeId,
           body: { body, commit_id: commitId, path, line, side: 'RIGHT' },
         }));
-        const createdCommentId = data?.id !== undefined && data?.id !== null ? String(data.id) : null;
+        const createdCommentId = String(data.id);
         let nativeThreadId = null;
         if (createdCommentId) {
           const allThreads = await fetchGitHubReviewThreadsGraphql(repo, number, headers, data?.created_at || new Date().toISOString()).catch(() => []);
@@ -893,8 +919,8 @@ function createGitHubAdapter({ fetchFn = globalThis.fetch, accountBindings = {},
           if (matched) nativeThreadId = matched.threadId;
         }
         return {
-          commentId: createdCommentId || `c-${Date.now()}`,
-          threadId: nativeThreadId || `gh-thr-${createdCommentId || Date.now()}`,
+          commentId: createdCommentId,
+          threadId: nativeThreadId || `gh-thr-${createdCommentId}`,
           replyTargetId: createdCommentId,
           pendingDiscovery: createdCommentId != null && !nativeThreadId,
           kind: 'inline',
@@ -914,10 +940,11 @@ function createGitHubAdapter({ fetchFn = globalThis.fetch, accountBindings = {},
         const data = await checkpoint('reply', () => requestJson(fetchFn, `${root}/pulls/${number}/comments/${encodeURIComponent(rootCommentId)}/replies`, {
           method: 'POST',
           headers,
+          acknowledges: hasNativeId,
           body: { body },
         }));
         return {
-          commentId: String(data?.id || `c-${Date.now()}`),
+          commentId: String(data.id),
           threadId: threadId || `gh-thr-${rootCommentId}`,
           replyTargetId: rootCommentId,
           author: data?.user?.login || cred.username || null,
@@ -933,10 +960,12 @@ function createGitHubAdapter({ fetchFn = globalThis.fetch, accountBindings = {},
         throw err;
       }
 
-      const data = await checkpoint('reply', () => requestJson(fetchFn, `${root}/issues/${number}/comments`, { method: 'POST', headers, body: { body } }));
+      const data = await checkpoint('reply', () => requestJson(fetchFn, `${root}/issues/${number}/comments`, {
+        method: 'POST', headers, body: { body }, acknowledges: hasNativeId,
+      }));
       return {
-        commentId: String(data?.id || `c-${Date.now()}`),
-        threadId: `gh-disc-${data?.id || Date.now()}`,
+        commentId: String(data.id),
+        threadId: `gh-disc-${data.id}`,
         author: data?.user?.login || cred.username || null,
         authorIsBot: data?.user?.type === 'Bot',
         body: data?.body || body,
@@ -986,6 +1015,7 @@ function createGitHubAdapter({ fetchFn = globalThis.fetch, accountBindings = {},
       });
       const data = await checkpoint('review', () => requestJson(fetchFn, `${base}/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.repo)}/pulls/${number}/reviews`, {
         method: 'POST',
+        acknowledges: hasNativeId,
         headers: verdict === 'approve' ? approvalHeaders(fetchFn, headers, `${base}/user`, prAuthor, prAuthorId) : headers,
         body: {
           event,
@@ -994,7 +1024,7 @@ function createGitHubAdapter({ fetchFn = globalThis.fetch, accountBindings = {},
           ...(formattedComments.length > 0 ? { comments: formattedComments } : {}),
         },
       }));
-      const reviewId = String(data?.id || `rev-${Date.now()}`);
+      const reviewId = String(data.id);
       const submittedAt = data?.submitted_at || new Date().toISOString();
       const reviewAnchors = formattedComments.map((comment, index) => ({ ...comment, blocking: comments[index]?.blocking }));
       const createdThreads = reviewAnchors.length && data?.id != null
@@ -1196,11 +1226,13 @@ function createAdoAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, re
             status: 'active',
             ...(threadContext ? { threadContext } : {}),
           };
-      const data = await checkpoint('reply', () => requestJson(fetchFn, url, { method: 'POST', headers, body: payload }));
-      const firstComment = Array.isArray(data?.comments) ? data.comments[0] : data;
+      const data = await checkpoint('reply', () => requestJson(fetchFn, url, {
+        method: 'POST', headers, body: payload, acknowledges: numericId ? hasNativeId : hasAdoThreadIds,
+      }));
+      const firstComment = numericId ? data : data.comments[0];
       return {
-        commentId: String(firstComment?.id || data?.id || `c-${Date.now()}`),
-        threadId: threadId || `ado-thr-${data?.id || 'new'}`,
+        commentId: String(firstComment.id),
+        threadId: threadId || `ado-thr-${data.id}`,
         ...(path ? { kind: 'inline', path, line: Number.isInteger(line) ? line : null } : {}),
         author: firstComment?.author?.uniqueName || firstComment?.author?.displayName || cred.username || null,
         authorIsBot: Boolean(firstComment?.author?.isContainer),
@@ -1252,6 +1284,7 @@ function createAdoAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, re
         const vote = verdict === 'approve' ? 10 : -10;
         return await requestJson(fetchFn, `${base}/pullrequests/${number}/reviewers/${encodeURIComponent(effectiveReviewerId)}?api-version=7.1`, {
           method: 'PUT',
+          acknowledges: data => typeof data?.id === 'string' && data.id.toLowerCase() === String(effectiveReviewerId).toLowerCase(),
           headers: {
             ...headers,
             async [scopedCredential](targetUrl, signal) {
@@ -1283,11 +1316,12 @@ function createAdoAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, re
         const t = await checkpoint('body', () => requestJson(fetchFn, `${base}/pullrequests/${number}/threads?api-version=7.1`, {
           method: 'POST',
           headers,
+          acknowledges: hasAdoThreadIds,
           body: { comments: [{ content: body, commentType: 'text' }], status: verdict === 'request-changes' ? 'active' : 'closed' },
         }));
         rememberAuthor(t);
         createdThreads.push({
-          threadId: `ado-thr-${t?.id || Date.now()}`,
+          threadId: `ado-thr-${t.id}`,
           kind: 'discussion',
           resolved: verdict !== 'request-changes',
           rawStatus: verdict === 'request-changes' ? 'active' : 'closed',
@@ -1295,7 +1329,7 @@ function createAdoAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, re
           line: null,
           blocking: verdict === 'request-changes',
           comments: [{
-            commentId: String(t?.comments?.[0]?.id || `c-${Date.now()}`),
+            commentId: String(t.comments[0].id),
             ...commentAuthor(t),
             body,
             createdAt: t?.publishedDate || new Date().toISOString(),
@@ -1308,6 +1342,7 @@ function createAdoAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, re
         const t = await checkpoint(`inline:${index}`, () => requestJson(fetchFn, `${base}/pullrequests/${number}/threads?api-version=7.1`, {
           method: 'POST',
           headers,
+          acknowledges: hasAdoThreadIds,
           body: {
             comments: [{ content: ic.body.trim(), commentType: 'text' }],
             status: 'active',
@@ -1316,7 +1351,7 @@ function createAdoAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, re
         }));
         rememberAuthor(t);
         createdThreads.push({
-          threadId: `ado-thr-${t?.id || Date.now()}`,
+          threadId: `ado-thr-${t.id}`,
           kind: ic.path ? 'inline' : 'discussion',
           resolved: false,
           rawStatus: 'active',
@@ -1324,7 +1359,7 @@ function createAdoAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, re
           line: Number.isInteger(ic.line) ? ic.line : null,
           blocking: isBlocking,
           comments: [{
-            commentId: String(t?.comments?.[0]?.id || `c-${Date.now()}`),
+            commentId: String(t.comments[0].id),
             ...commentAuthor(t),
             body: ic.body.trim(),
             createdAt: t?.publishedDate || new Date().toISOString(),
@@ -1332,7 +1367,7 @@ function createAdoAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, re
         });
       }
       return {
-        reviewId: `ado-rev-${revData?.id || Date.now()}`,
+        reviewId: revData ? `ado-rev-${revData.id}` : `ado-comment-review-${createdThreads[0].threadId}`,
         author: reviewAuthor,
         authorIsBot,
         verdict,
@@ -1370,6 +1405,7 @@ function createGiteaAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, 
   const authContextFor = (repo, explicitBinding) =>
     createAuthContext(repo, explicitBinding, { accountBindings, resolveVaultCredential });
   const isCommentResolved = comment => Boolean(comment.resolved || comment.resolver);
+  const reviewStates = new Set(['APPROVED', 'REQUEST_CHANGES', 'COMMENT', 'REQUEST_REVIEW', 'PENDING']);
 
   function isGiteaWipTitle(title) {
     return /^(?:\[?wip\]?|draft)\s*:/iu.test(String(title || '').trim());
@@ -1507,7 +1543,7 @@ function createGiteaAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, 
         headers,
         extractItems(data) {
           if (!Array.isArray(data) || data.some(review =>
-            !review || !Number.isSafeInteger(review.id) || typeof review.state !== 'string' || !review.state.trim()
+            !hasNativeId(review) || !reviewStates.has(review.state)
           )) {
             throw Object.assign(new Error('Gitea returned an invalid pull request review list'), { code: 'forge-invalid-response' });
           }
@@ -1542,6 +1578,7 @@ function createGiteaAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, 
         const data = await checkpoint('reply', () => requestJson(fetchFn, `${root}/pulls/${number}/reviews`, {
           method: 'POST',
           headers,
+          acknowledges: hasNativeId,
           body: {
             event: 'COMMENT',
             body: '',
@@ -1552,10 +1589,10 @@ function createGiteaAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, 
         let postedComment = null;
         if (data?.id !== undefined && data?.id !== null) {
           const revComments = await requestPaginatedItems(fetchFn, `${root}/pulls/${number}/reviews/${encodeURIComponent(data.id)}/comments`, { headers }).catch(() => []);
-          postedComment = revComments.find(c => c.path === path && (c.line === line || c.position === line || c.body === body)) || revComments[0] || null;
+          postedComment = revComments.find(c => hasNativeId(c) && c.path === path && (c.line === line || c.position === line || c.body === body)) || null;
         }
         const nativeCommentId = postedComment?.id;
-        const fallbackId = `gt-rev-pending-${data?.id ?? Date.now()}`;
+        const fallbackId = `gt-rev-pending-${data.id}`;
         return {
           commentId: String(nativeCommentId ?? fallbackId),
           threadId: nativeCommentId != null ? `gt-rev-thr-${nativeCommentId}` : fallbackId,
@@ -1580,11 +1617,12 @@ function createGiteaAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, 
       const data = await checkpoint('reply', () => requestJson(fetchFn, `${root}/issues/${number}/comments`, {
         method: 'POST',
         headers,
+        acknowledges: hasNativeId,
         body: { body },
       }));
       return {
-        commentId: String(data?.id || `c-${Date.now()}`),
-        threadId: `gt-disc-${data?.id || Date.now()}`,
+        commentId: String(data.id),
+        threadId: `gt-disc-${data.id}`,
         author: data?.user?.login || cred.username || null,
         authorIsBot: Boolean(data?.user?.is_bot),
         body: data?.body || body,
@@ -1616,6 +1654,7 @@ function createGiteaAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, 
       const event = verdict === 'approve' ? 'APPROVED' : (verdict === 'request-changes' ? 'REQUEST_CHANGES' : 'COMMENT');
       const data = await checkpoint('review', () => requestJson(fetchFn, `${root}/pulls/${number}/reviews`, {
         method: 'POST',
+        acknowledges: hasNativeId,
         headers: verdict === 'approve' ? approvalHeaders(fetchFn, headers, `${base}/user`, prAuthor, prAuthorId) : headers,
         body: {
           event,
@@ -1626,14 +1665,14 @@ function createGiteaAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, 
       }));
       const author = data?.user?.login || cred.username || null;
       const authorIsBot = Boolean(data?.user?.is_bot);
-      const reviewId = String(data?.id || `rev-${Date.now()}`);
+      const reviewId = String(data.id);
       const reviewAnchors = formattedComments.map((comment, index) => ({
         path: comment.path, line: comment.new_position, body: comment.body, blocking: comments[index]?.blocking,
       }));
       let createdThreads = [];
       if (formattedComments.length > 0 && data?.id !== undefined && data?.id !== null) {
         const postedComments = await requestPaginatedItems(fetchFn, `${root}/pulls/${number}/reviews/${encodeURIComponent(data.id)}/comments`, { headers }).catch(() => []);
-        createdThreads = postedComments.map(c => {
+        createdThreads = postedComments.filter(hasNativeId).map(c => {
           const line = [c.line, c.position, c.original_position].find(Number.isInteger) ?? null;
           const resolved = isCommentResolved(c);
           return {
