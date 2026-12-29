@@ -606,7 +606,9 @@ export async function shipJournalBackfill({
       }
       const recTsMs = Date.parse(parsed.record.ts);
       if (Number.isFinite(recTsMs) && recTsMs < retentionCutoffMs) {
-        if (lineStartAbs >= Math.max(prevM, prevL)) {
+        const unshippedForStream = (parsed.record.kind === 'metric' && lineStartAbs >= prevM)
+          || (parsed.record.kind === 'event' && lineStartAbs >= prevL);
+        if (unshippedForStream) {
           newGaps.push({ segment: seg.name, reason: 'expired-before-ship' });
         }
         continue;
@@ -825,6 +827,9 @@ export function evaluateCandidateTelemetryHealth(records, {
   if (typeof candidateRevision !== 'string' || candidateRevision.trim().length === 0) {
     throw new Error('candidateRevision is required to evaluate candidate telemetry health');
   }
+  if (typeof maxAgeMs !== 'number' || !Number.isFinite(maxAgeMs) || maxAgeMs <= 0) {
+    throw new Error(`Invalid maxAgeMs freshness limit: expected positive finite number (got ${String(maxAgeMs)})`);
+  }
   const effectiveTrack = typeof track === 'string' && track.trim().length > 0 ? track.trim() : 'current';
   const normCandidateRev = candidateRevision.trim().toLowerCase();
   const safeMinPilots = Number.isInteger(minPilots) && minPilots >= 1 ? minPilots : 1;
@@ -851,11 +856,15 @@ export function evaluateCandidateTelemetryHealth(records, {
     if (candidateSuite && rec.release?.suite !== candidateSuite) continue;
     if (candidateDigest && rec.release?.digest !== candidateDigest) continue;
 
+    const isRollbackOrFailure = rec.eventType === 'update.rollback'
+      || isPriorityFailureRecord(rec)
+      || rec.attrs?.squawking === true;
+
     // Apply observation-window bounds to failure detection; classify missing/invalid failure timestamps
     // as evidence gaps instead of silently discarding them!
     const tsMs = typeof rec.ts === 'string' ? Date.parse(rec.ts) : NaN;
     if (!Number.isFinite(tsMs)) {
-      if (isPriorityFailureRecord(rec) || rec.attrs?.squawking === true) {
+      if (isRollbackOrFailure) {
         schemaGapReasons.push({
           reason: 'invalid-failure-timestamp',
           component: rec.component || 'telemetry',
@@ -879,8 +888,8 @@ export function evaluateCandidateTelemetryHealth(records, {
 
     matching.push(rec);
 
-    // Failures inside the observation window from any source still block promotion!
-    if (isPriorityFailureRecord(rec) || rec.attrs?.squawking === true) {
+    // Failures and update.rollback events inside the observation window from any source always block promotion!
+    if (isRollbackOrFailure) {
       blockingReasons.push({
         severity: 'block',
         code: rec.failureCode || rec.eventType || 'telemetry-failure',
