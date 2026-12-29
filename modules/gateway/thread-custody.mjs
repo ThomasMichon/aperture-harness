@@ -21,6 +21,13 @@ const MAX_HANDBACK_TEXT_LEN = 2000;
 const LEGACY_DELIBERATE_DETACH_REASONS = new Set(['session-suspended', 'session-closed', 'upgrade-pause']);
 const AUTOMATIC_DETACH_REASONS = new Set(['lease-expired', 'transport-drop', 'auto-detached']);
 
+export function isConfirmedDeliberateDetach(attachment) {
+  if (attachment?.status !== 'detached') return false;
+  const reason = typeof attachment.detachReason === 'string' ? attachment.detachReason.trim().toLowerCase() : '';
+  return Boolean(reason) && !AUTOMATIC_DETACH_REASONS.has(reason)
+    && (attachment.detachCleanupConfirmed === true || (attachment.detachCleanupConfirmed == null && LEGACY_DELIBERATE_DETACH_REASONS.has(reason)));
+}
+
 function trimBoundedList(items, limit = MAX_HANDBACK_ITEMS) {
   if (!Array.isArray(items)) return [];
   return items
@@ -88,23 +95,17 @@ export function evaluateIdleSessionRetirement({
       blockingAttachmentIds: nonDetached.map(a => a.attachmentId),
     };
   }
-  const confirmedDetach = a => {
-    if (a.status !== 'detached') return false;
-    const reason = typeof a.detachReason === 'string' ? a.detachReason.trim().toLowerCase() : '';
-    return Boolean(reason) && !AUTOMATIC_DETACH_REASONS.has(reason)
-      && (a.detachCleanupConfirmed === true || (a.detachCleanupConfirmed == null && LEGACY_DELIBERATE_DETACH_REASONS.has(reason)));
-  };
   const isNewer = (a, b) => Number.isSafeInteger(a.lifecycleSequence) || Number.isSafeInteger(b.lifecycleSequence)
     ? (a.lifecycleSequence ?? 0) > (b.lifecycleSequence ?? 0)
     : typeof a.createdAt === 'string' && typeof b.createdAt === 'string' && a.createdAt > b.createdAt;
   const latestConfirmedDetach = new Map();
   for (const a of sessionAtts) {
-    if (!a.venueId || !confirmedDetach(a)) continue;
+    if (!a.venueId || !isConfirmedDeliberateDetach(a)) continue;
     const previous = latestConfirmedDetach.get(a.venueId);
     if (!previous || isNewer(a, previous)) latestConfirmedDetach.set(a.venueId, a);
   }
   const nonDeliberate = sessionAtts.filter(a => {
-    if (a.status !== 'detached' || confirmedDetach(a)) return false;
+    if (a.status !== 'detached' || isConfirmedDeliberateDetach(a)) return false;
     const confirmed = latestConfirmedDetach.get(a.venueId);
     return !confirmed || !isNewer(confirmed, a);
   });
@@ -263,6 +264,7 @@ export function normalizeSuspendedVenueDescriptors(descriptors = []) {
     if (!repoKey && !venueId && !claimId) continue;
     const disposedClean = d.disposedClean === true || d.kind === 'reprovision-clean';
     out.push({
+      ...d,
       descriptorId: d.descriptorId || `svd-${randomUUID().slice(0, 8)}`,
       kind: disposedClean ? 'reprovision-clean' : 'reattach-preserved',
       repoKey,

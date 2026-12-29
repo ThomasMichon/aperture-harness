@@ -236,6 +236,7 @@ export async function startVenueRuntime({
 
   const activeAttachments = new Map(); // sessionId -> attRecord
   const desiredAttachments = new Map(); // sessionId -> { req, leaseId, health, reconnectCount, consecutiveFailures, lastConnectedAt, lastError, retryTimer, renewTimer }
+  const attachingLeases = new Map();
   const sessionAttachGen = new Map(); // sessionId -> monotonic generation counter (cancels stale/concurrent attaches on detach!)
   const inFlightToolCalls = new Map(); // `${sessionId}:${leaseId || ''}:${toolCallId}` -> Promise<result> (NEVER evicted!)
   const completedToolCalls = new Map(); // `${sessionId}:${leaseId || ''}:${toolCallId}` -> result (LRU bounded)
@@ -347,14 +348,20 @@ export async function startVenueRuntime({
     completedToolCalls.set(key, result);
   }
 
-  async function detach({ sessionId, leaseId = null, force = false } = {}) {
+  async function detach({ sessionId, leaseId = null, force = false, historicalLease = false } = {}) {
     const keys = sessionId ? [sessionId] : [...new Set([...activeAttachments.keys(), ...desiredAttachments.keys(), ...sessionAttachGen.keys()])];
     for (const sid of keys) {
       const att = activeAttachments.get(sid);
       const desired = desiredAttachments.get(sid);
+      const attaching = attachingLeases.get(sid);
+      if (historicalLease && attaching?.leaseId && attaching.leaseId !== leaseId) continue;
+      if (historicalLease && !att && !desired && !attaching) continue;
       if (att && !force && leaseId && att.leaseId && att.leaseId !== leaseId) {
         log({ event: 'venue-detach-ignored-superseded', venueId, sessionId: sid, requestedLeaseId: leaseId, activeLeaseId: att.leaseId });
         continue;
+      }
+      if (historicalLease && sessionId && leaseId) {
+        await Promise.allSettled([...inFlightToolCalls].filter(([key]) => key.startsWith(`${sessionId}:${leaseId}:`)).map(([, work]) => work));
       }
       if (desired && !force && leaseId && desired.leaseId && desired.leaseId !== leaseId) {
         continue;
@@ -446,6 +453,7 @@ export async function startVenueRuntime({
       }
     }
     const myGen = bumpSessionGen(sessionId);
+    attachingLeases.set(sessionId, { leaseId, generation: myGen });
     const isCurrent = () => sessionAttachGen.get(sessionId) === myGen;
     const clientId = `aperture-venue-${venueId}-${process.pid}`;
 
@@ -823,6 +831,8 @@ export async function startVenueRuntime({
       try { await transport?.close?.(); } catch {}
       try { await closeRelay(); } catch {}
       throw err;
+    } finally {
+      if (attachingLeases.get(sessionId)?.generation === myGen) attachingLeases.delete(sessionId);
     }
   }
 

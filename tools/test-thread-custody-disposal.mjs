@@ -6,7 +6,7 @@ import { basename, dirname, join } from 'node:path';
 import { once } from 'node:events';
 import { after, describe, test } from 'node:test';
 import { createWorktreeAllocator } from '../modules/ahp/worktree-allocator.mjs';
-import { captureHostTerminalBoundary, trackHostSessionActivity } from '../modules/ahp/host-runtime.mjs';
+import { captureHostTerminalBoundary, persistHostRetirementReply, readHostRetirementRecord, readHostSessionForAdmission, trackHostSessionActivity } from '../modules/ahp/host-runtime.mjs';
 import { createStaticTokenVerifier } from '../modules/gateway/auth.mjs';
 import { createGatewayConnector } from '../modules/gateway/connector.mjs';
 import { createControlPlane } from '../modules/gateway/control-api.mjs';
@@ -468,13 +468,16 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
       }, admin);
       assert.equal(withHb.handback.decisions[0], 'Use streaming decoder');
 
+      const threadOnly = await callOp(dispatcher, 'claims.upsert', {
+        threadId: thr.threadId, resourceKind: 'pr', resourceId: 'thread-only-pr',
+      }, admin);
       // Closing sess-w1 MUST succeed immediately WITHOUT blocking on Thread-owned dirty worktree!
       const closed = await callOp(dispatcher, 'sessions.close', {
         sessionId: 'sess-w1',
         terminalBoundary: { sourceId: 'sess-w1', scopeKey: 'default', sourceGeneration: 1, terminalPosition: 4096 },
       }, admin);
       assert.equal(closed.closed, true);
-      assert.equal(closed.preservedThreadClaims.length, 1);
+      assert.deepEqual(new Set(closed.preservedThreadClaims.map(c => c.claimId)), new Set([claim.claimId, threadOnly.claimId]));
       assert.equal(store.getThread('thr-feature-x').activeSessionId, null);
       assert.equal(store.getClaim(claim.claimId).status, 'requires-settlement');
 
@@ -504,7 +507,7 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
         reason: 'topic-concluded',
       }, admin);
       assert.equal(archived.thread.status, 'archived');
-      assert.equal(archived.openClaimsCount, 1);
+      assert.equal(archived.openClaimsCount, 2);
       assert.equal(store.getClaim(claim.claimId).status, 'requires-settlement');
 
       // Transfer Thread custody atomically to a second Thread
@@ -592,7 +595,7 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
         suspendedVenueIds: [],
         suspendedVenueDescriptors: [
           ...suspended.metadata.suspendedVenueDescriptors,
-          { repoKey: 'github.com/org/clean', ref: 'feat/resume', disposedClean: true },
+          { repoKey: 'github.com/org/clean', ref: 'feat/resume', disposedClean: true, newerResumeMetadata: { format: 2 } },
         ],
       } });
       const resumed = await callOp(dispatcher, 'sessions.resume', { sessionId: 'sess-1' }, admin);
@@ -604,7 +607,8 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
       assert.equal(store.getClaim(claim.claimId).status, 'requires-settlement');
       const stoppedAgain = await callOp(dispatcher, 'sessions.stop', { sessionId: 'sess-1' }, admin);
       assert.equal(stoppedAgain.session.metadata.suspensionExpiresAt, null);
-      assert.ok(stoppedAgain.suspendedVenueDescriptors.some(d => d.repoKey === 'github.com/org/clean' && d.ref === 'feat/resume'));
+      const unresolved = stoppedAgain.suspendedVenueDescriptors.find(d => d.repoKey === 'github.com/org/clean' && d.ref === 'feat/resume');
+      assert.deepEqual(unresolved?.newerResumeMetadata, { format: 2 });
       store.upsertThread({ threadId: 'thread-replacement', owner: 'admin-1' });
       await callOp(dispatcher, 'claims.transfer', { claimId: claim.claimId, toThreadId: 'thread-replacement' }, admin);
       const afterTransfer = await callOp(dispatcher, 'sessions.resume', { sessionId: 'sess-1' }, admin);
@@ -723,6 +727,13 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
       for (const sessionId of ['worker-a', 'worker-b']) store.upsertSession({ sessionId, machineId: 'machine', owner: actor.principal });
       const threadId = 'thread';
       const original = store.upsertThread({ threadId, owner: actor.principal });
+      assert.throws(() => store.upsertThread({ title: 'No repeat key' }), /threadId/u);
+      const create = params => plane.dispatch({ op: 'threads.upsert', params }, actor);
+      assert.equal((await create({ title: 'No repeat key' })).code, 'invalid-input');
+      const repeatedCreate = { threadId: 'repeat-create', title: 'One custody owner' };
+      assert.equal((await create(repeatedCreate)).result.threadId, repeatedCreate.threadId);
+      assert.equal((await create(repeatedCreate)).result.threadId, repeatedCreate.threadId);
+      assert.equal(store.listThreads({}).filter(thread => thread.title === repeatedCreate.title).length, 1);
       const update = params => plane.dispatch({ op: 'threads.upsert', params: { threadId, ...params } }, actor);
       const firstAssignment = { activeSessionId: 'worker-a', expectedRevision: original.revision };
       const first = await update(firstAssignment);
@@ -738,6 +749,33 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
       assert.equal(store.getThread(threadId).activeSessionId, 'worker-b');
       const cleared = await update({ activeSessionId: null, expectedRevision: second.result.revision });
       assert.equal(cleared.result.activeSessionId, null);
+    } finally {
+      store.close();
+    }
+  });
+
+  test('Host admission checks persisted terminal state even without a cached close reply', async () => {
+    const store = createGatewayStateStore();
+    const hostActor = { principal: 'operator', machineId: 'machine' };
+    const plane = createControlPlane({ stateStore: store });
+    let lookups = 0;
+    const controlClient = { async call(op, params) {
+      lookups += 1;
+      const response = await plane.dispatch({ op, params }, hostActor);
+      if (response.ok) return response.result;
+      throw Object.assign(new Error(response.message), { code: response.code });
+    } };
+    try {
+      store.upsertSession({ sessionId: 'retired', machineId: 'machine', status: 'closed' });
+      store.upsertSession({ sessionId: 'pending', machineId: 'machine', status: 'draining' });
+      store.upsertSession({ sessionId: 'suspended', machineId: 'machine', status: 'suspended' });
+      for (const sessionId of ['retired', 'pending']) {
+        await assert.rejects(readHostSessionForAdmission(controlClient, sessionId), { code: 'session-not-active' });
+        await assert.rejects(readHostSessionForAdmission(controlClient, sessionId, { allowCompensatedCreate: true }), { code: 'session-not-active' });
+      }
+      assert.equal((await readHostSessionForAdmission(controlClient, 'suspended')).status, 'suspended');
+      assert.equal(await readHostSessionForAdmission(controlClient, 'new-worker'), null);
+      assert.equal(lookups, 6);
     } finally {
       store.close();
     }
@@ -885,7 +923,7 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
     const { promise: closing, resolve: hostEntered } = Promise.withResolvers();
     const { promise: hostReply, resolve: finishClose } = Promise.withResolvers();
     const plane = createControlPlane({ stateStore: store, statePolicy: { adminPrincipals: ['operator'] },
-      openHubStream: mockProvider(() => { hostEntered(); return hostReply; }) });
+      openHubStream: mockProvider(async req => { hostEntered(); return { ...await hostReply, retirementId: req.retirementId }; }) });
     try {
       store.upsertHost({ hostId: 'host', machineId: 'machine' });
       store.upsertSession({ sessionId: 'worker', machineId: 'machine', provider: 'ahp', status: 'idle', metadata: { hostId: 'host' } });
@@ -979,7 +1017,7 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
       openHubStream: mockProvider(req => {
         calls.push([req.op, req.sessionId]);
         if (req.sessionId === 'busy') return { ok: true, ahpIdle: false, queuedTurns: 1 };
-        return { ok: true, ahpIdle: true, queuedTurns: 0, closed: true };
+        return { ok: true, ahpIdle: true, queuedTurns: 0, closed: true, retirementId: req.retirementId };
       }) });
     try {
       store.upsertHost({ hostId: 'host', machineId: 'machine' });
@@ -1007,6 +1045,54 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
     }
   });
 
+  test('[os-boundary] a restarted Gateway completes draining retirement using the durable Host close reply', async () => {
+    const root = makeTmp('p84-retirement-recovery-');
+    const statePath = join(root, 'gateway.json');
+    const sessionId = 'worker';
+    const actor = { principal: 'operator' };
+    const store = createGatewayStateStore({ statePath });
+    let restarted;
+    let recordedId;
+    try {
+      store.upsertHost({ hostId: 'host', machineId: 'machine' });
+      store.upsertSession({ sessionId, machineId: 'machine', provider: 'ahp', status: 'idle', metadata: { hostId: 'host' } });
+      store.upsertThread({ threadId: 'thread', activeSessionId: sessionId });
+      const first = createControlPlane({ stateStore: store, openHubStream: async () => ({
+        ok: true, stream: { onData() {}, end() {}, onClose(fn) { this.finish = fn; }, write(chunk) {
+          const { retirementId } = JSON.parse(chunk.toString());
+          recordedId = retirementId;
+          assert.equal(store.getSession(sessionId).metadata.idleRetirement.id, retirementId);
+          persistHostRetirementReply(root, sessionId, {
+            ok: true, closed: true, sessionId, retirementId, ahpIdle: true, queuedTurns: 0,
+            terminalBoundary: { sourceId: sessionId, scopeKey: 'default', sourceGeneration: 1, terminalPosition: 123 },
+          });
+          this.finish();
+        } },
+      }) });
+      const failed = await first.dispatch({ op: 'sessions.retireIdle', params: { sessionId, quietBoundary: { ahpIdle: true } } }, actor);
+      assert.equal(failed.code, 'host-close-failed');
+      assert.equal(store.getSession(sessionId).status, 'draining');
+      assert.equal(store.getThread('thread').activeSessionId, sessionId);
+      store.close();
+
+      restarted = createGatewayStateStore({ statePath });
+      const second = createControlPlane({ stateStore: restarted, listLiveProviders: () => [{}],
+        openHubStream: mockProvider(req => {
+          assert.equal(req.op, 'session.close');
+          assert.equal(req.retirementId, recordedId);
+          return readHostRetirementRecord(root, sessionId, req.retirementId);
+        }) });
+      await second.sweepIdleSessions();
+      assert.equal(restarted.getSession(sessionId).status, 'closed');
+      assert.equal(restarted.getSession(sessionId).metadata.idleRetirement, null);
+      assert.equal(restarted.getSession(sessionId).metadata.terminalBoundary.terminalPosition, 123);
+      assert.equal(restarted.getThread('thread').activeSessionId, null);
+    } finally {
+      if (!store.closed) store.close();
+      restarted?.close();
+    }
+  });
+
   test('[os-boundary] Hub shutdown waits for an in-flight automatic Host close', { timeout: 4_000 }, async () => {
     const store = createGatewayStateStore();
     const hub = createGatewayHub({
@@ -1027,8 +1113,8 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
         service: 'host-control', role: 'provider', generation: 1,
         async onStream(stream) {
           stream.onData(chunk => {
-            const { op } = JSON.parse(chunk.toString());
-            const reply = () => stream.write(Buffer.from('{"ok":true,"closed":true,"ahpIdle":true,"queuedTurns":0}\n'));
+            const { op, retirementId } = JSON.parse(chunk.toString());
+            const reply = () => stream.write(Buffer.from(`${JSON.stringify({ ok: true, closed: true, ahpIdle: true, queuedTurns: 0, retirementId })}\n`));
             if (op === 'session.close') {
               replyToHostClose = reply;
               hostEntered();
@@ -1083,6 +1169,45 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
     }
   });
 
+  test('an explicit detach repairs an expired attachment without mutating the replacement lease', async () => {
+    let now = Date.now();
+    const store = createGatewayStateStore({ nowMs: () => now });
+    const requests = [];
+    let acknowledge = false;
+    const actor = { principal: 'operator' };
+    const plane = createControlPlane({ stateStore: store, listLiveProviders: () => [{}],
+      openHubStream: mockProvider(req => {
+        requests.push(req);
+        return { ok: acknowledge };
+      }) });
+    try {
+      const worker = store.upsertSession({ sessionId: 'worker', status: 'idle', machineId: 'machine', owner: actor.principal });
+      store.upsertSession({ sessionId: 'replacement', machineId: 'machine', owner: actor.principal });
+      store.upsertVenue({ venueId: 'venue', machineId: 'machine', prefix: 'sample', owner: actor.principal });
+      const old = store.attachVenue({ sessionId: 'worker', venueId: 'venue', ttlSec: 1, runtimeConfirmed: true });
+      now += 2_000;
+      const current = store.attachVenue({ sessionId: 'replacement', venueId: 'venue', runtimeConfirmed: true });
+      const before = store.getVenue('venue');
+      const detach = () => plane.dispatch({ op: 'venues.detach', params: { attachmentId: old.attachmentId } }, actor);
+      assert.equal((await detach()).code, 'detach-unconfirmed');
+      assert.equal(store.findAttachmentForDetach({ attachmentId: old.attachmentId }).detachReason, 'lease-expired');
+      assert.deepEqual(store.getVenue('venue'), before);
+      acknowledge = true;
+      assert.equal((await detach()).result.detachCleanupConfirmed, true);
+      assert.equal(requests.length, 2);
+      for (const req of requests) assert.deepEqual(req, {
+        op: 'venue.detach', sessionId: 'worker', venueId: 'venue', leaseId: old.leaseId, historicalLease: true,
+      });
+      assert.deepEqual(store.getVenue('venue'), before);
+      assert.equal(store.getVenue('venue').lease.leaseId, current.leaseId);
+      assert.equal(evaluateIdleSessionRetirement({
+        session: worker, quietBoundary: { ahpIdle: true }, attachments: store.listAttachments({ sessionId: 'worker' }),
+      }).eligible, true);
+    } finally {
+      store.close();
+    }
+  });
+
   test('a confirmed detach supersedes an earlier expiry only on the same Venue', () => {
     let now = Date.now();
     const store = createGatewayStateStore({ nowMs: () => now });
@@ -1125,7 +1250,7 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
           assert.equal((await dispatcher.dispatch({ op: 'venues.attach', params: { sessionId: req.sessionId, venueId: 'venue-idle' } }, admin)).code, 'conflict');
           hostCloses.push(req.sessionId);
           return busy ? { ok: false, code: 'session-not-idle', ahpIdle: false, queuedTurns: 1 }
-            : { ok: acceptClose, ahpIdle: true, queuedTurns: 0, closed: true,
+            : { ok: acceptClose, ahpIdle: true, queuedTurns: 0, closed: true, retirementId: req.retirementId,
               terminalBoundary: { sourceId: req.sessionId, scopeKey: 'default', sourceGeneration: 2, terminalPosition: 8192 } };
         }),
       });

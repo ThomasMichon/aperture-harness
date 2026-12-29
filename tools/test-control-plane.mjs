@@ -60,7 +60,7 @@ async function startFixtureHub(tmp) {
   return { hub, wsUrl: `ws://127.0.0.1:${addr.port}/gw` };
 }
 
-test('Service-API-First gateway-control/1: Observatory, authorization, zero-inference & prefix invariants', async () => {
+test('[os-boundary] Service-API-First gateway-control/1: Observatory, authorization, zero-inference & prefix invariants', async () => {
   const tmp = makeTempDir('ap-ctrl-obs-');
   const { hub, wsUrl } = await startFixtureHub(tmp);
   const hostConn = createGatewayConnector({
@@ -217,7 +217,7 @@ test('Service-API-First gateway-control/1: Observatory, authorization, zero-infe
   }
 });
 
-test('Service-API-First gateway-control/1: atomic idempotent session instantiation, 1-to-N attachments, lease exclusivity, and idempotent detach', async () => {
+test('[os-boundary] Service-API-First gateway-control/1: atomic idempotent session instantiation, 1-to-N attachments, lease exclusivity, and idempotent detach', async () => {
   const tmp = makeTempDir('ap-ctrl-life-');
   const { hub, wsUrl } = await startFixtureHub(tmp);
   const hostConn = createGatewayConnector({
@@ -331,7 +331,7 @@ test('Service-API-First gateway-control/1: atomic idempotent session instantiati
   }
 });
 
-test('Gateway-served HTTP API, SSE events, /ui/ HTML, localhost reverse proxy security, and schema-derived MCP toolset', async () => {
+test('[os-boundary] Gateway-served HTTP API, SSE events, /ui/ HTML, localhost reverse proxy security, and schema-derived MCP toolset', async () => {
   const tmp = makeTempDir('ap-ui-mcp-');
   const { hub, wsUrl } = await startFixtureHub(tmp);
   const opConn = createGatewayConnector({
@@ -1409,7 +1409,7 @@ test('[os-boundary] Session lifecycle (stop/resume/close with claim gate), fuzzy
   }
 });
 
-test('Containerfile import closure: every OCI image copies all relative ESM imports it executes', () => {
+test('[os-boundary] Containerfile import closure: every OCI image copies all relative ESM imports it executes', () => {
   const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
   const modulesDir = join(repoRoot, 'modules');
   const containerfiles = readdirSync(modulesDir, { withFileTypes: true })
@@ -1596,7 +1596,7 @@ test('Web UI layout containment invariants prevent sidebar, drawer, toolbar, and
   assert.match(html, /hostId === '__auto__'/u);
 });
 
-test('Location-agnostic session state export/import and cross-host sessions.resume migration', async () => {
+test('[os-boundary] Location-agnostic session state export/import and cross-host sessions.resume migration', async () => {
   const { exportSessionStateFiles, importSessionStateFiles } = await import('../modules/ahp/host-runtime.mjs');
   const tmp = mkdtempSync(join(tmpdir(), 'aperture-migrate-'));
   try {

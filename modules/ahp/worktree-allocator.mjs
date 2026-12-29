@@ -642,7 +642,7 @@ export function createWorktreeAllocator({
           return { ok: false, code: 'venue-draining', message: 'Venue is checking worktree disposal; retry shortly' };
         }
         // Invalidate any stale in-flight startup reconciliation before awaiting any concurrent rehydration.
-        bumpVenueDetachGen(req.venueId);
+        if (req.historicalLease !== true) bumpVenueDetachGen(req.venueId);
         if (inFlightRehydrations.has(req.venueId)) {
           try { await inFlightRehydrations.get(req.venueId); } catch {}
         }

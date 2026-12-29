@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { assertValidName } from './protocol.mjs';
-import { CLAIM_OWNER_KINDS, normalizeThreadHandback, THREAD_STATUSES } from './thread-custody.mjs';
+import { CLAIM_OWNER_KINDS, isConfirmedDeliberateDetach, normalizeThreadHandback, THREAD_STATUSES } from './thread-custody.mjs';
 
 export const HOST_STATUSES = new Set(['online', 'starting', 'draining', 'offline']);
 export const HARNESS_MODES = new Set(['ro-slot', 'resident-sidecar', 'checkout-free']);
@@ -821,12 +821,13 @@ export function createAhpControlOps({
     throw new StateStoreError('invalid-input', 'detachVenue requires attachmentId or (sessionId, venueId)');
   }
 
-  function detachVenue({ attachmentId = null, sessionId = null, venueId = null, reason = null, cleanupConfirmed = false }) {
+  function detachVenue({ attachmentId = null, sessionId = null, venueId = null, reason = null, cleanupConfirmed = false, leaseId = null }) {
     assertWritable();
     const target = findAttachmentForDetach({ attachmentId, sessionId, venueId });
     if (!target) throw new StateStoreError('not-found', 'Venue attachment not found');
-    // Idempotent repeated detach: return already-detached record unchanged without touching newer venue leases!
-    if (target.status === 'detached') {
+    const historical = target.status === 'detached';
+    if (historical && (isConfirmedDeliberateDetach(target) || cleanupConfirmed !== true || !leaseId || leaseId !== target.leaseId
+      || !isConfirmedDeliberateDetach({ ...target, detachReason: reason, detachCleanupConfirmed: true }))) {
       return structuredClone(target);
     }
 
@@ -839,7 +840,7 @@ export function createAhpControlOps({
 
     attachments[target.attachmentId] = deepMergePreservingUnknown(target, {
       status: 'detached',
-      detachedAt: nowIso,
+      detachedAt: historical ? target.detachedAt || nowIso : nowIso,
       detachReason: reason ? String(reason) : null,
       detachCleanupConfirmed: cleanupConfirmed === true,
       updatedAt: nowIso,
@@ -847,7 +848,7 @@ export function createAhpControlOps({
     });
 
     // Release venue lease ONLY if the venue's current lease belongs to this detached session and no other active attachment uses it.
-    if (prevVenue) {
+    if (prevVenue && !historical) {
       const stillUsed = Object.values(attachments).some(
         a => a.attachmentId !== target.attachmentId
           && a.venueId === target.venueId
@@ -855,7 +856,8 @@ export function createAhpControlOps({
           && isLeaseLive(prevVenue.lease, now)
           && (!prevVenue.lease?.sessionId || a.sessionId === prevVenue.lease.sessionId),
       );
-      const leaseOwnedByDetached = !prevVenue.lease?.sessionId || prevVenue.lease.sessionId === target.sessionId;
+      const leaseOwnedByDetached = prevVenue.lease?.leaseId === target.leaseId
+        && (!prevVenue.lease?.sessionId || prevVenue.lease.sessionId === target.sessionId);
       if (!stillUsed && leaseOwnedByDetached) {
         venues[target.venueId] = deepMergePreservingUnknown(prevVenue, {
           state: prevVenue.state === 'draining' ? 'draining' : 'available',
@@ -1049,14 +1051,14 @@ export function createAhpControlOps({
     expectedExecutionRevision = undefined,
   } = {}) {
     assertWritable();
+    const id = assertValidId(threadId, 'threadId');
     const hasRecordRevision = Number.isSafeInteger(expectedRevision) && expectedRevision >= 0;
     if (expectedExecutionRevision !== undefined && (!Number.isSafeInteger(expectedExecutionRevision) || expectedExecutionRevision < 1)) {
       throw new StateStoreError('invalid-input', 'Invalid expectedExecutionRevision');
     }
-    if (incrementExecutionRevision && (!threadId || (!hasRecordRevision && expectedExecutionRevision === undefined))) {
+    if (incrementExecutionRevision && !hasRecordRevision && expectedExecutionRevision === undefined) {
       throw new StateStoreError('invalid-input', 'Advancing executionRevision requires threadId and an expected revision');
     }
-    const id = threadId ? (assertValidId(threadId, 'threadId'), threadId) : `thr-${randomUUID().slice(0, 12)}`;
     const threads = ensureCollection('threads');
     const existing = threads[id] || null;
     if (expectedExecutionRevision !== undefined && (existing?.executionRevision ?? 1) !== expectedExecutionRevision) {
