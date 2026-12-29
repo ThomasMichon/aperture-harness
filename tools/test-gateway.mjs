@@ -754,7 +754,7 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
     assert.equal(bad.ok, false);
   });
 
-  test('healthzMode "minimal" omits inventory counts and state summary while "full" preserves them', async () => {
+  test('[os-boundary] healthzMode "minimal" omits inventory counts and state summary while "full" preserves them', async () => {
     const verify = createStaticTokenVerifier({ tok: { principal: 'op@example.org', roles: ['gateway-client'] } });
     assert.throws(() => createGatewayHub({ verifyAuth: verify, healthzMode: 'invalid' }), /Invalid healthzMode/u);
 
@@ -1025,7 +1025,7 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
     }
   });
 
-  test('browserAuth edgeJwt and OIDC PKCE gate /ui, authenticate /api/v1/* without Bearer prompt, and enforce CSRF/Origin', async () => {
+  test('[os-boundary] browserAuth edgeJwt and OIDC PKCE gate /ui, authenticate /api/v1/* without Bearer prompt, and enforce CSRF/Origin', async () => {
     const { createServer: createHttpServer } = await import('node:http');
     const { createHash } = await import('node:crypto');
     const verify = createStaticTokenVerifier({ 'api-tok': { principal: 'cli@example.org', roles: ['user', 'admin'] } });

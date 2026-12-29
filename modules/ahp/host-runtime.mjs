@@ -591,10 +591,14 @@ function buildControlToolsForSession({
   }));
 }
 
-export function createHostSessionLifecycle({ sessionCache, resumeSession, onLog = () => {} }) {
+export function createHostSessionLifecycle({ sessionCache, resumeSession, getSessionStatus, onLog = () => {} }) {
   const tails = new Map();
   // A Gateway snapshot may still report active after the Host has acknowledged a stop.
   const stoppedLocally = new Set();
+  const awaitingClosure = new Set();
+  let pruneTimer = null;
+  let pruning = false;
+  let disposed = false;
 
   function withSessionLifecycleLock(sessionId, run) {
     const next = (tails.get(sessionId) ?? Promise.resolve()).then(run);
@@ -626,6 +630,7 @@ export function createHostSessionLifecycle({ sessionCache, resumeSession, onLog 
 
   function resume(sessionId) {
     return withSessionLifecycleLock(sessionId, async () => {
+      if (awaitingClosure.has(sessionId)) return { ok: false, code: 'conflict', message: 'Session is closing' };
       const existing = sessionCache.get(sessionId);
       if (existing) {
         return { ok: true, sessionId, sessionUri: existing.sessionUri, resumed: true, alreadyActive: true };
@@ -636,6 +641,43 @@ export function createHostSessionLifecycle({ sessionCache, resumeSession, onLog 
       onLog({ event: 'host-session-resumed', sessionId, sessionUri: record.sessionUri });
       return { ok: true, sessionId, sessionUri: record.sessionUri, resumed: true };
     });
+  }
+
+  function armClosurePrune(delay = 1000) {
+    if (disposed || pruning || pruneTimer || !getSessionStatus || !awaitingClosure.size) return;
+    pruneTimer = setTimeout(() => { pruneTimer = null; void pruneClosedTombstones(); }, delay);
+    pruneTimer.unref();
+  }
+
+  async function pruneClosedTombstones() {
+    if (disposed || pruning || !getSessionStatus) return;
+    pruning = true;
+    let removed = 0;
+    try {
+      const batch = [];
+      for (const sessionId of awaitingClosure) {
+        batch.push(sessionId);
+        if (batch.length === 32) break;
+      }
+      for (const sessionId of batch) {
+        if (disposed) break;
+        await withSessionLifecycleLock(sessionId, async () => {
+          if (!awaitingClosure.has(sessionId)) return;
+          let status;
+          try { status = await getSessionStatus(sessionId); } catch { /* Keep the tombstone until closure is confirmed. */ }
+          awaitingClosure.delete(sessionId);
+          if (status === 'closed') {
+            stoppedLocally.delete(sessionId);
+            removed += 1;
+          } else {
+            awaitingClosure.add(sessionId);
+          }
+        });
+      }
+    } finally {
+      pruning = false;
+      armClosurePrune(removed > 0 ? 1000 : 30_000);
+    }
   }
 
   function rehydrate(sessionId, isStillActive) {
@@ -661,12 +703,17 @@ export function createHostSessionLifecycle({ sessionCache, resumeSession, onLog 
         sessionCache.delete(sessionId);
       }
       stoppedLocally.add(sessionId);
+      awaitingClosure.add(sessionId);
+      armClosurePrune();
       onLog({ event: 'host-session-closed', sessionId });
       return { ok: true, sessionId, closed: true };
     });
   }
 
-  return { withSessionLifecycleLock, suspend, resume, rehydrate, close };
+  return {
+    withSessionLifecycleLock, suspend, resume, rehydrate, close, pruneClosedTombstones,
+    dispose() { disposed = true; clearTimeout(pruneTimer); },
+  };
 }
 
 /**
@@ -731,6 +778,7 @@ export async function startProductionAhpHost({
   const idempotencyMap = new Map(); // idempotencyKey -> sessionId
   const sessionLifecycle = createHostSessionLifecycle({
     sessionCache,
+    getSessionStatus: async sessionId => (await stateClient.getSession(sessionId))?.status,
     resumeSession: async sessionId => {
       const session = await resumeManagedSession(sessionId);
       const pub = await host.publishSession(sessionId);
@@ -1206,6 +1254,7 @@ export async function startProductionAhpHost({
     ahpReg,
     controlReg,
     async dispose() {
+      sessionLifecycle.dispose();
       try { await upsertHostRecord('offline'); } catch {}
       controlClient.close();
       stateClient.close();

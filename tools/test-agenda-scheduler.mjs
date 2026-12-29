@@ -38,7 +38,10 @@ function agendaProviders(replyFor, isLive = () => true) {
         onData: handler => { onData = handler; },
         onClose() {},
         end() {},
-        write: chunk => onData(Buffer.from(`${JSON.stringify(replyFor(JSON.parse(chunk), service))}\n`)),
+        write: chunk => {
+          const reply = replyFor(JSON.parse(chunk), service);
+          void Promise.resolve(reply).then(body => onData(Buffer.from(`${JSON.stringify(body)}\n`)));
+        },
       } };
     },
   };
@@ -297,6 +300,10 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     for (const mode of ['discuss', 'autopilot', 'Execute', null]) {
       assert.equal((await send({ itemId: 'invalid-mode', mode })).code, 'invalid-input');
     }
+    for (const evictable of ['false', 0, null]) {
+      assert.match((await send({ itemId: 'invalid-evictable', evictable })).message, /evictable must be a boolean/u);
+    }
+    assert.equal((await send({ itemId: 'non-evictable', evictable: false, priority: 1 })).result.item.evictable, false);
     const params = { idempotencyKey: 'thread:revision-1', mode: 'Plan' };
     const original = (await send(params)).result.item;
     const active = sched.dispatchNext(asWorker('first')).dispatched.item;
@@ -305,8 +312,9 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     assert.equal(active.itemId, original.itemId);
     assert.deepEqual(replay.item, active);
     assert.equal((await send({ ...params, priority: 90 })).code, 'conflicting-admission');
-    assert.equal(sched.dispatchNext(asWorker('second')).dispatched, null);
-    assert.equal(sched.getAccountedSpendUsd('fleet', 'global'), 1);
+    assert.equal(sched.dispatchNext(asWorker('second')).dispatched.item.itemId, 'non-evictable');
+    assert.equal(sched.dispatchNext(asWorker('third')).dispatched, null);
+    assert.equal(sched.getAccountedSpendUsd('fleet', 'global'), 2);
   });
 
   test('An uncertain settlement retains known overages in every budget scope', t => {
@@ -583,9 +591,18 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     t.after(() => { sched.close(); store.close(); });
     const admin = { principal: 'operator', roles: ['admin'] };
     store.upsertHost({ hostId: 'host', machineId: 'host', service: 'ahp-host', owner: admin.principal });
+    let closing;
+    let closeCount = 0;
     const api = createControlPlane({
       stateStore: store, getAgendaScheduler: () => sched,
-      ...agendaProviders(() => ({ ok: true, closed: true })),
+      ...agendaProviders(req => {
+        closeCount += 1;
+        if (req.sessionId === 'racing-reviewer' && closing) {
+          closing.started.resolve();
+          return closing.ack.promise;
+        }
+        return { ok: true, closed: true };
+      }),
     });
     const call = (op, params, actor = admin) => api.dispatch({ op, params }, actor);
     const authorId = 'author-session';
@@ -599,6 +616,7 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
       ['same-principal', 'author', 'other-lineage'],
       ['reviewer', 'reviewer-owner', 'reviewer-lineage'],
       ['alternate-reviewer', 'alternate-owner', 'alternate-lineage'],
+      ['racing-reviewer', 'race-owner', 'race-lineage'],
     ]) {
       store.upsertSession({ sessionId, owner, machineId: 'host', metadata: { hostId: 'host', lineageId: 'untrusted' } });
       assert.equal(revise(sessionId, sessionId === authorId ? authorFact : { lineageId }).ok, true);
@@ -636,6 +654,28 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     assert.equal(sched.getItem(itemId).status, 'running');
     revise(authorId, authorFact);
     assert.deepEqual((await verified(proof)).result.item.reviewEvidence, proof);
+    assert.equal(store.getSession('reviewer').status, 'closed');
+    revise(authorId, { ...authorFact, prHeadSha: nextHead });
+    const retry = await verified(proof);
+    assert.equal(retry.result.deduplicated, true);
+    assert.deepEqual(retry.result.item.reviewEvidence, proof);
+    assert.equal((await verified({ ...proof, prHeadSha: nextHead })).code, 'review-evidence-required');
+    assert.equal((await verified(proof, admin)).code, 'forbidden');
+    assert.equal(closeCount, 1);
+
+    assert.equal((await admitReview({ itemId: 'racing-review', authorSessionId: authorId })).ok, true);
+    const race = await call('agenda.dispatchNext', { availableWorkerIds: ['racing-reviewer'] });
+    closing = { started: Promise.withResolvers(), ack: Promise.withResolvers() };
+    const completion = call('agenda.complete', {
+      itemId: 'racing-review', assignmentId: race.result.dispatched.item.assignmentId,
+      reviewerSessionId: 'racing-reviewer', prHeadSha: nextHead,
+    }, { principal: 'race-owner', machineId: 'host' });
+    await closing.started.promise;
+    assert.equal(revise('racing-reviewer', { lineageId: 'author-lineage' }).ok, true);
+    closing.ack.resolve({ ok: true, closed: true });
+    assert.equal((await completion).code, 'review-evidence-required');
+    assert.equal(sched.getItem('racing-review').status, 'running');
+    assert.equal(sched.getItem('racing-review').activeReservationId, race.result.dispatched.reservationId);
 
     const noProof = 'no-author';
     assert.equal((await admitReview({ itemId: noProof, authorProvenance: author })).ok, true);
@@ -671,10 +711,17 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     store.attachVenue({ sessionId: 'used', hostId: 'host', venueId: 'venue', owner: actor.principal, runtimeConfirmed: true });
     const operations = [];
     let confirmed = false;
+    let dirtyDuringClose = false;
+    const updateClaim = dirtyState => store.upsertClaim({
+      sessionId: 'used', resourceId: 'worktree', venueId: 'venue', machineId: 'host', owner: actor.principal, dirtyState,
+    });
+    updateClaim('clean');
     const api = createControlPlane({
       stateStore: store, getAgendaScheduler: () => sched,
       ...agendaProviders(req => {
         operations.push(req.op);
+        if (req.op === 'venue.detach') updateClaim('dirty');
+        if (req.op === 'session.close' && dirtyDuringClose) updateClaim('dirty');
         return req.op === 'session.close' ? { ok: confirmed, closed: confirmed } : { ok: true };
       }),
     });
@@ -685,11 +732,20 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     await next('used');
     admit(sched, 'unrelated', contract);
     const evidence = resultFor(sched, 'done');
+    assert.equal((await call('agenda.complete', evidence)).code, 'requires-settlement');
+    assert.deepEqual(operations, ['venue.detach']);
+    assert.equal(store.getSession('used').status, 'active');
+    updateClaim('clean');
     assert.equal((await call('agenda.complete', evidence)).code, 'host-close-failed');
     assert.deepEqual(operations, ['venue.detach', 'session.close']);
     assert.equal(sched.getItem('done').status, 'running');
     assert.equal((await next('fresh')).result.dispatched, null);
     confirmed = true;
+    dirtyDuringClose = true;
+    assert.equal((await call('agenda.complete', evidence)).code, 'requires-settlement');
+    assert.equal(sched.getItem('done').status, 'running');
+    dirtyDuringClose = false;
+    updateClaim('clean');
     assert.equal((await call('agenda.complete', evidence)).result.item.status, 'verified');
     assert.equal(store.getSession('used').status, 'closed');
     assert.equal((await next('used')).result.dispatched, null);

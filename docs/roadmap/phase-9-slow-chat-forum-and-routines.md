@@ -28,8 +28,10 @@ on the authoring session (`lineageId`, `threadId`, and current `prHeadSha`) and
 records `lineageId` on reviewer sessions through `sessions.updateStatus`. Admit
 the review with `authorSessionId` and offer worker session IDs to dispatch.
 The authenticated reviewer submits the `assignmentId`, `reviewerSessionId`,
-and reviewed `prHeadSha` to complete the review. If the head changes, cancel
-the stale assignment and admit a new review.
+and reviewed `prHeadSha` to complete the review. If the completion response
+is lost, the same reviewer can resend that evidence after the session closes.
+If the head changes before verification, cancel the stale assignment and
+admit a new review.
 
 For other assignments, send both `assignmentId` and `workerId` when reporting
 completion. An operator can set `operatorOverride: true` to cancel, supersede,

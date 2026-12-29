@@ -2019,6 +2019,8 @@ export function createControlPlane({
               });
             }
 
+            // Refuse teardown if a claim became dirty while the Venue was detaching.
+            checkBlockingClaims();
             // Notify Host to tear down in-memory session handle.
             assertAgendaWriter?.();
             const hostId = typeof sess.metadata?.hostId === 'string' ? sess.metadata.hostId.trim() : null;
@@ -3277,11 +3279,16 @@ export function createControlPlane({
           if (!verifyingReview && !admin) {
             throw new StateStoreError('forbidden', 'agenda.complete requires admin/scheduler authority outside review verification');
           }
-          const reviewer = verifyingReview ? agendaWorker(store, params.reviewerSessionId) : null;
-          if (reviewer?.principal && reviewer.principal !== actor.principal) {
-            throw new StateStoreError('forbidden', 'Review evidence must come from the authenticated reviewer principal');
-          }
-          if (reviewer) assertMachineAuthorized(reviewer.machineId, actor, admin);
+          const resolveReviewer = sessionId => {
+            const reviewer = agendaWorker(store, sessionId);
+            if (!reviewer?.principal) return null;
+            if (reviewer.principal !== actor.principal) {
+              throw new StateStoreError('forbidden', 'Review evidence must come from the authenticated reviewer principal');
+            }
+            assertMachineAuthorized(reviewer.machineId, actor, admin);
+            return reviewer;
+          };
+          const reviewer = verifyingReview ? resolveReviewer(params.reviewerSessionId) : null;
           const assignedWorkerId = item?.workerId ?? item?.completedWorkerId;
           if (assignedWorkerId) {
             const worker = agendaWorker(store, assignedWorkerId);
@@ -3292,8 +3299,13 @@ export function createControlPlane({
           }
           result = await sched.completeItem({
             ...params,
-            reviewerWorker: reviewer?.status === 'active' ? reviewer : null,
+            reviewerWorker: reviewer?.status === 'active' || (item?.status === 'verified' && reviewer?.status === 'closed')
+              ? reviewer : null,
             resolveAuthor: item => agendaAuthor(store, item),
+            resolveReviewer: sessionId => {
+              const current = resolveReviewer(sessionId);
+              return current?.status === 'closed' ? current : null;
+            },
             retireWorkerFn: worker => retireAgendaWorker(actor, worker),
           });
           break;

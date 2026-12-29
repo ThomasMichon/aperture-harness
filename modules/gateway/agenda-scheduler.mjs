@@ -519,6 +519,9 @@ export function openAgendaScheduler(dbPath, {
     if (requiresLlm !== undefined && typeof requiresLlm !== 'boolean') {
       throw makeError('invalid-input', 'requiresLlm must be a boolean');
     }
+    if (typeof evictable !== 'boolean') {
+      throw makeError('invalid-input', 'evictable must be a boolean');
+    }
     const deps = assertIdList(dependsOn, 'dependsOn');
     const children = assertIdList(childIds, 'childIds');
     const locks = assertIdList(requiredVenueLocks, 'requiredVenueLocks');
@@ -544,7 +547,7 @@ export function openAgendaScheduler(dbPath, {
       authorSessionId: authorSessionId ? assertSafeId(authorSessionId, 'authorSessionId') : null,
       authorProvenance: isPlainObject(authorProvenance) ? authorProvenance : null,
       providerId: assertSafeId(providerId || 'default', 'providerId'),
-      evictable: Boolean(evictable),
+      evictable,
     };
     const result = transaction(() => {
       const existing = getItem(id);
@@ -987,10 +990,18 @@ export function openAgendaScheduler(dbPath, {
     return { item: updated, settlement };
   }
 
+  function verifyAssignedReview(item, reviewerWorker, prHeadSha, resolveAuthor) {
+    if (!item.assignedAuthorProvenance?.prHeadSha || !reviewerWorker?.workerId || reviewerWorker.workerId !== item.workerId
+      || !isDeepStrictEqual(item.assignedReviewerIdentity, workerIdentity(reviewerWorker))) {
+      throw makeError('review-evidence-required', 'Review evidence must identify the reviewer and current execution assignment');
+    }
+    acceptReviewEvidence({ itemId: item.itemId, reviewerWorker, prHeadSha, resolveAuthor });
+  }
+
   function completeItem({
     itemId, status = 'verified', actualCostUsd = null, outcome,
     reviewerWorker, prHeadSha, assignmentId, workerId = reviewerWorker?.workerId,
-    operatorOverride = false, suspendWorkerFn, retireWorkerFn, resolveAuthor = savedAuthor,
+    operatorOverride = false, suspendWorkerFn, retireWorkerFn, resolveAuthor = savedAuthor, resolveReviewer,
   }) {
     if (!TERMINAL_STATUSES.has(status)) {
       throw makeError('invalid-input', `Invalid completion status "${status}"`);
@@ -1012,8 +1023,16 @@ export function openAgendaScheduler(dbPath, {
         throw makeError(code, 'Completion must identify the current execution assignment and its worker');
       }
       if (TERMINAL_STATUSES.has(item.status)) {
-        if (item.status === status) return { done: { item, settlement: null, deduplicated: true } };
-        throw makeError('conflict', `Cannot change terminal Agenda item "${itemId}" from ${item.status} to ${status}`);
+        if (item.status !== status) throw makeError('conflict', `Cannot change terminal Agenda item "${itemId}" from ${item.status} to ${status}`);
+        if (status === 'verified' && item.excludeAuthor) {
+          const evidence = item.reviewEvidence;
+          if (!evidence || evidence.assignmentId !== assignmentId || evidence.reviewerSessionId !== reviewerWorker?.workerId
+            || evidence.prHeadSha !== prHeadSha || !reviewerWorker?.principal
+            || item.assignedReviewerIdentity?.principal !== reviewerWorker.principal) {
+            throw makeError('review-evidence-required', 'Retry must match the authenticated reviewer and recorded evidence');
+          }
+        }
+        return { done: { item, settlement: null, deduplicated: true } };
       }
       if (!interrupting && item.resumePending) {
         throw makeError('resume-unconfirmed', `Cannot complete Agenda item "${itemId}" before resume is confirmed`);
@@ -1036,12 +1055,10 @@ export function openAgendaScheduler(dbPath, {
           throw makeError('non-llm-wall-clock-cap-reached', 'Non-LLM work exceeded its active wall-clock limit');
         }
         if (item.excludeAuthor) {
-          if (!item.assignedAuthorProvenance?.prHeadSha
-            || !reviewerWorker?.workerId || reviewerWorker.workerId !== item.workerId
-            || !isDeepStrictEqual(item.assignedReviewerIdentity, workerIdentity(reviewerWorker))) {
-            throw makeError('review-evidence-required', 'Review evidence must identify the reviewer and current execution assignment');
+          verifyAssignedReview(item, reviewerWorker, prHeadSha, resolveAuthor);
+          if (retireWorkerFn && typeof resolveReviewer !== 'function') {
+            throw makeError('review-evidence-required', 'Review completion requires current trusted reviewer provenance');
           }
-          acceptReviewEvidence({ itemId, reviewerWorker, prHeadSha, resolveAuthor });
           reviewEvidence = { assignmentId, reviewerSessionId: reviewerWorker.workerId, prHeadSha };
         }
       }
@@ -1058,10 +1075,10 @@ export function openAgendaScheduler(dbPath, {
     }
     const action = retireWorkerFn ?? suspendWorkerFn;
     const unconfirmed = retireWorkerFn ? 'retirement-unconfirmed' : 'suspend-unconfirmed';
-    return finalizeAssignment(completion, action, unconfirmed, fence, resolveAuthor, reviewerWorker);
+    return finalizeAssignment(completion, action, unconfirmed, fence, resolveAuthor, resolveReviewer);
   }
 
-  async function finalizeAssignment({ item, result }, workerAction, unconfirmed, fence, resolveAuthor, reviewerWorker) {
+  async function finalizeAssignment({ item, result }, workerAction, unconfirmed, fence, resolveAuthor, resolveReviewer) {
     transitions.set(item.itemId, item.workerId);
     try {
       await callWorker(workerAction, item, `agenda-${result.status}`, unconfirmed, fence);
@@ -1069,7 +1086,8 @@ export function openAgendaScheduler(dbPath, {
         const current = getItem(item.itemId);
         if (!sameExecution(current, item)) throw makeError('execution-changed', 'Agenda execution changed while finalizing its worker');
         if (result.reviewEvidence) {
-          acceptReviewEvidence({ itemId: item.itemId, reviewerWorker, prHeadSha: result.reviewEvidence.prHeadSha, resolveAuthor });
+          const { reviewerSessionId, prHeadSha } = result.reviewEvidence;
+          verifyAssignedReview(current, resolveReviewer(reviewerSessionId), prHeadSha, resolveAuthor);
         }
         return finishItem(current, result);
       }, fence);
