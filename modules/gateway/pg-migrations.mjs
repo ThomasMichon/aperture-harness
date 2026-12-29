@@ -95,10 +95,10 @@ function normalizeSqlForDdlValidation(sql) {
 
 // Matches either a double-quoted SQL identifier (preserving spaces and escaped quotes) or an unquoted identifier.
 const SQL_IDENT = '(?:"(?:""|[^"])+"|[^\\s,;()]+)';
-// Forbidden destructive DDL inside any expand-phase migration (any DROP, TRUNCATE, schema move,
-// partition detach, or destructive ALTER TABLE DROP/RENAME/TYPE/NOT NULL including double-quoted identifiers).
+// Forbidden destructive DDL inside any expand-phase migration (any DROP, TRUNCATE, executable DO block,
+// schema move, partition detach, or destructive ALTER TABLE DROP/RENAME/TYPE/NOT NULL including double-quoted identifiers).
 const FORBIDDEN_EXPAND_DDL_RE = new RegExp(
-  `\\b(?:DROP\\s+${SQL_IDENT}|TRUNCATE\\s+(?:TABLE\\s+)?${SQL_IDENT}|ALTER\\s+TABLE\\s+[\\s\\S]*?\\b(?:SET\\s+SCHEMA\\b|DETACH\\s+PARTITION\\b|DROP\\s+(?:COLUMN\\s+)?(?:IF\\s+EXISTS\\s+)?${SQL_IDENT}|RENAME\\s+(?:TO\\b|COLUMN\\b|CONSTRAINT\\b|${SQL_IDENT}\\s+TO\\b)|ALTER\\s+(?:COLUMN\\s+)?${SQL_IDENT}\\s+(?:(?:SET\\s+DATA\\s+)?TYPE|SET\\s+NOT\\s+NULL)\\b))`,
+  `\\b(?:DO\\s+(?:LANGUAGE\\s+${SQL_IDENT}\\s+)?''|DO\\s+''|DROP\\s+${SQL_IDENT}|TRUNCATE\\s+(?:TABLE\\s+)?${SQL_IDENT}|ALTER\\s+TABLE\\s+[\\s\\S]*?\\b(?:SET\\s+SCHEMA\\b|DETACH\\s+PARTITION\\b|DROP\\s+(?:COLUMN\\s+)?(?:IF\\s+EXISTS\\s+)?${SQL_IDENT}|RENAME\\s+(?:TO\\b|COLUMN\\b|CONSTRAINT\\b|${SQL_IDENT}\\s+TO\\b)|ALTER\\s+(?:COLUMN\\s+)?${SQL_IDENT}\\s+(?:(?:SET\\s+DATA\\s+)?TYPE|SET\\s+NOT\\s+NULL)\\b))`,
   'iu',
 );
 // Splits top-level SQL clauses on `,` or `;` while respecting parentheses (e.g. NUMERIC(10,2)) and quoted strings.

@@ -148,8 +148,18 @@ export function createSqliteExecutor(dbPath = ':memory:') {
   const queryOne = (sql, params = []) => enqueue(() => queryOneUnlocked(sql, params));
   const transaction = (fn) => enqueue(async () => {
     db.exec('BEGIN IMMEDIATE');
+    let txActive = true;
+    const assertTxActive = () => {
+      if (!txActive) throw new Error('SQLite transaction handle cannot be used after COMMIT or ROLLBACK');
+    };
+    const tx = {
+      exec: async (sql) => { assertTxActive(); return execUnlocked(sql); },
+      query: async (sql, params = []) => { assertTxActive(); return queryUnlocked(sql, params); },
+      queryOne: async (sql, params = []) => { assertTxActive(); return queryOneUnlocked(sql, params); },
+    };
     try {
-      const res = await fn({ exec: execUnlocked, query: queryUnlocked, queryOne: queryOneUnlocked });
+      const res = await fn(tx);
+      txActive = false;
       db.exec('COMMIT');
       if (dbPath !== ':memory:') {
         tightenPrivateFile(`${dbPath}-wal`);
@@ -157,6 +167,7 @@ export function createSqliteExecutor(dbPath = ':memory:') {
       }
       return res;
     } catch (err) {
+      txActive = false;
       db.exec('ROLLBACK');
       throw err;
     }
