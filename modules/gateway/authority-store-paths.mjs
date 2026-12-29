@@ -2,6 +2,8 @@ import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 
+export const RECOVERY_STATE_SCHEMA_VERSION = 1;
+
 export const AUTHORITY_STORES = [
   { key: 'resourceFence', option: 'resourceFencePath', flag: 'resource-fence-db', file: 'resource-fence.sqlite' },
   { key: 'writeBroker', option: 'writeBrokerPath', flag: 'write-broker-db', file: 'write-broker.sqlite' },
@@ -13,7 +15,13 @@ export function isAuthorityStoreFilename(name, file) {
 }
 
 function readRecoveryState(path) {
-  return path && existsSync(path) ? JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/u, '')) : null;
+  return path && existsSync(path) ? JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/u, '')) : undefined;
+}
+
+export function hasSupportedRecoverySchema(recovery) {
+  if (!recovery || typeof recovery !== 'object' || Array.isArray(recovery)) return false;
+  const version = Object.hasOwn(recovery, 'schemaVersion') ? recovery.schemaVersion : 1;
+  return Number.isInteger(version) && version >= 1 && version <= RECOVERY_STATE_SCHEMA_VERSION;
 }
 
 export function findAuthorityRecoveryState(statePath) {
@@ -22,7 +30,8 @@ export function findAuthorityRecoveryState(statePath) {
   try { state = realpathSync.native(state); } catch { /* A new Gateway may not have a state file yet. */ }
   const candidate = join(dirname(state), 'recovery-state.json');
   const recovery = readRecoveryState(candidate);
-  if (!recovery?.authorityStores || typeof recovery.tier1Path !== 'string' || basename(recovery.tier1Path) !== recovery.tier1Path) {
+  if (!recovery || (!recovery.authorityStores && hasSupportedRecoverySchema(recovery))
+      || typeof recovery.tier1Path !== 'string' || basename(recovery.tier1Path) !== recovery.tier1Path) {
     return null;
   }
   return canonicalAuthorityPath(join(dirname(candidate), recovery.tier1Path)) === canonicalAuthorityPath(state) ? candidate : null;
@@ -30,6 +39,7 @@ export function findAuthorityRecoveryState(statePath) {
 
 export function restoredAuthorityAdmission(path) {
   const recovery = readRecoveryState(path);
+  if (recovery !== undefined && !hasSupportedRecoverySchema(recovery)) return { ready: false, floor: 1 };
   if (!recovery?.authorityStores) return { ready: true, floor: 1 };
   const floor = recovery.freshAuthorityIncarnation;
   if (!Number.isSafeInteger(floor) || floor < 1) throw new Error('Restored authority incarnation is invalid');

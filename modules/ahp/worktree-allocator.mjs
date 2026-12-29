@@ -14,6 +14,9 @@ import { createVenueProcessBoundary } from './process-boundary.mjs';
 
 const SAFE_BRANCH_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,119}$/u;
 const SAFE_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/u;
+const HOST_WORKSPACE_LOCK_SCHEMA_VERSION = 1;
+const HOST_WORKSPACE_LOCK_FILENAME = /^[a-f0-9]{32}\.lock$/u;
+const SUPERVISOR_GUARD_FILENAME = /^\.supervisor-([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.sqlite$/u;
 
 const CLEAN_GIT_ENV_KEYS = [
   'PATH', 'Path', 'PATHEXT', 'SYSTEMROOT', 'SystemRoot', 'SYSTEMDRIVE', 'WINDIR', 'COMSPEC',
@@ -303,7 +306,10 @@ export function createHostWorkspaceLockManager({
 
   function ownSupervisorGuard() {
     if (supervisorClosed) throw new Error('Workspace supervisor ownership is closed');
-    if (!supervisorGuard) supervisorGuard = tryFileGuard(supervisorPath(supervisorId));
+    if (!supervisorGuard) {
+      reclaimStoppedSupervisorGuards();
+      supervisorGuard = tryFileGuard(supervisorPath(supervisorId));
+    }
     if (!supervisorGuard) throw new Error('Unable to acquire workspace supervisor ownership');
   }
 
@@ -318,11 +324,16 @@ export function createHostWorkspaceLockManager({
   }
 
   function close() {
+    if (supervisorClosed) return;
     supervisorClosed = true;
     supervisorGuard?.close();
     supervisorGuard = null;
     for (const guard of reservationGuards.values()) guard.close();
     reservationGuards.clear();
+    if (existsSync(resolvedHostFenceDir)) {
+      // A subsequent supervisor can retry housekeeping if the directory is unavailable.
+      try { withLockMutationGuard(reclaimStoppedSupervisorGuards); } catch {}
+    }
   }
 
   function hostLockPathFor(resourceKey) {
@@ -333,11 +344,48 @@ export function createHostWorkspaceLockManager({
 
   function readHostLock(lockPath) {
     if (!existsSync(lockPath)) return { exists: false, holder: null };
+    let holder;
     try {
-      const parsed = JSON.parse(readFileSync(lockPath, 'utf8'));
-      return { exists: true, holder: parsed && typeof parsed === 'object' ? parsed : null };
+      holder = JSON.parse(readFileSync(lockPath, 'utf8'));
     } catch {
       return { exists: true, holder: null };
+    }
+    if (!holder || typeof holder !== 'object' || Array.isArray(holder)) return { exists: true, holder: null };
+    for (const record of [holder, holder.pendingTransfer?.previous, holder.pendingTransfer?.next]) {
+      // Unversioned records from earlier supervisors use the v1 layout.
+      if (record && Object.hasOwn(record, 'schemaVersion') && record.schemaVersion !== HOST_WORKSPACE_LOCK_SCHEMA_VERSION) {
+        throw new StateStoreError('custody-conflict', `Unsupported host workspace lock schemaVersion in "${basename(lockPath)}"`);
+      }
+    }
+    return { exists: true, holder };
+  }
+
+  // All supervisor guard creation and probing use the same mutation lock as reclamation.
+  function reclaimStoppedSupervisorGuards() {
+    const files = readdirSync(resolvedHostFenceDir, { withFileTypes: true });
+    const candidates = files.filter(file => file.isFile() && SUPERVISOR_GUARD_FILENAME.test(file.name));
+    if (!candidates.length) return;
+    const referenced = new Set();
+    for (const file of files) {
+      if (!HOST_WORKSPACE_LOCK_FILENAME.test(file.name)) continue;
+      if (!file.isFile()) return;
+      let holder;
+      try { ({ holder } = readHostLock(join(resolvedHostFenceDir, file.name))); }
+      catch { return; }
+      if (!holder) return;
+      for (const record of [holder, holder.pendingTransfer?.previous, holder.pendingTransfer?.next]) {
+        if (record?.supervisorId) referenced.add(record.supervisorId);
+      }
+    }
+    for (const { name } of candidates) {
+      if (referenced.has(SUPERVISOR_GUARD_FILENAME.exec(name)[1])) continue;
+      const path = join(resolvedHostFenceDir, name);
+      try {
+        const probe = tryFileGuard(path);
+        if (!probe) continue;
+        probe.close();
+        rmSync(path, { force: true });
+      } catch { /* Keep guards that cannot be positively checked and removed. */ }
     }
   }
 
@@ -349,7 +397,7 @@ export function createHostWorkspaceLockManager({
     // In that case we cannot recompute the original device/inode-based name.
     if (existsSync(resolvedHostFenceDir)) {
       for (const filename of readdirSync(resolvedHostFenceDir)) {
-        if (!/^[a-f0-9]{32}\.lock$/u.test(filename)) continue;
+        if (!HOST_WORKSPACE_LOCK_FILENAME.test(filename)) continue;
         const lockPath = join(resolvedHostFenceDir, filename);
         if (lockPath === currentPath) continue;
         const original = readHostLock(lockPath);
@@ -377,7 +425,7 @@ export function createHostWorkspaceLockManager({
   function writeLock(lockPath, holder) {
     const next = `${lockPath}.${randomUUID()}.new`;
     try {
-      writeFileSync(next, JSON.stringify(holder), { flag: 'wx', mode: 0o600, flush: true });
+      writeFileSync(next, JSON.stringify({ ...holder, schemaVersion: HOST_WORKSPACE_LOCK_SCHEMA_VERSION }), { flag: 'wx', mode: 0o600, flush: true });
       renameLock(next, lockPath);
     } finally {
       rmSync(next, { force: true });
@@ -388,7 +436,7 @@ export function createHostWorkspaceLockManager({
   function assertNoOverlap(lockPath, resourceKey, { replacing = false, reservationPath = null, allowMissing = false } = {}) {
     const footprint = workspaceLockFootprint(resourceKey, { allowMissing });
     for (const filename of readdirSync(resolvedHostFenceDir)) {
-      if (!/^[a-f0-9]{32}\.lock$/u.test(filename)) continue;
+      if (!HOST_WORKSPACE_LOCK_FILENAME.test(filename)) continue;
       const path = join(resolvedHostFenceDir, filename);
       if (path === reservationPath) continue;
       if (replacing && path === lockPath) continue;
@@ -471,7 +519,7 @@ export function createHostWorkspaceLockManager({
     if (!recoverBoundary) return;
     const footprint = workspaceLockFootprint(resourceKey, { allowMissing: true });
     const candidates = withLockMutationGuard(() => readdirSync(resolvedHostFenceDir)
-      .filter(name => /^[a-f0-9]{32}\.lock$/u.test(name))
+      .filter(name => HOST_WORKSPACE_LOCK_FILENAME.test(name))
       .map(name => join(resolvedHostFenceDir, name))
       .filter(path => {
         const record = readHostLock(path).holder;
@@ -529,7 +577,7 @@ export function createHostWorkspaceLockManager({
     });
   }
 
-  function assertTransferAllowed(resourceKey, oldToken, { managedLocally = false, inspectOnly = false } = {}) {
+  function assertTransferAllowedUnderGuard(resourceKey, oldToken, { managedLocally = false, inspectOnly = false } = {}) {
     const { exists, holder, lockPath } = findRecordedHostLock(resourceKey,
       row => row?.resourceKey === resourceKey && row.containmentToken === oldToken);
     if (!exists) return { exists: false, lockPath, holder: null };
@@ -549,15 +597,22 @@ export function createHostWorkspaceLockManager({
     return { exists: true, lockPath, holder };
   }
 
+  function assertTransferAllowed(resourceKey, oldToken, opts = {}) {
+    const inspect = () => assertTransferAllowedUnderGuard(resourceKey, oldToken, opts);
+    return opts.inspectOnly ? inspect() : withLockMutationGuard(inspect);
+  }
+
   function stageTransfer(resourceKey, oldToken, newOwnerId, newToken, { managedLocally = false, scope } = {}) {
     if (!scope) throw new StateStoreError('custody-conflict', 'Host lock transfer requires a durable custody store identity');
     mkdirSync(resolvedHostFenceDir, { recursive: true, mode: 0o700 });
     const lockPath = hostLockPathFor(resourceKey);
     return withLockMutationGuard(() => {
-      const { holder } = assertTransferAllowed(resourceKey, oldToken, { managedLocally });
+      const { holder } = assertTransferAllowedUnderGuard(resourceKey, oldToken, { managedLocally });
       const footprint = assertNoOverlap(lockPath, resourceKey, { replacing: Boolean(holder) });
       ownSupervisorGuard();
       const next = {
+        ...holder,
+        schemaVersion: HOST_WORKSPACE_LOCK_SCHEMA_VERSION,
         supervisorId,
         machineId,
         resourceKey,

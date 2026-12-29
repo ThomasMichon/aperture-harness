@@ -20,6 +20,7 @@ import { createStandaloneShutdown, dispatchStandaloneCustody, reserveStandaloneW
 import { attestCustodyReleases, createCustodyReleaseVerifier } from '../modules/gateway/custody-attestation.mjs';
 import { createControlPlane, createGatewayControlClient } from '../modules/gateway/control-api.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
+import { findAuthorityRecoveryState, restoredAuthorityAdmission } from '../modules/gateway/authority-store-paths.mjs';
 import { createHubCloseOnce, gatewayAuthorityStorePaths, gatewayAuthorityWritersReady, promoteGatewayStateWriter } from '../modules/gateway/cli.mjs';
 import { createGatewayConnector } from '../modules/gateway/connector.mjs';
 import { openRelationalGatewayStore } from '../modules/gateway/pg-state-store.mjs';
@@ -808,6 +809,103 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
       assert.equal(existsSync(locks.hostLockPathFor(asResource(root))), false);
       peer.acquire(asResource(other), 'second-owner', 'ct-second');
       peer.release(asResource(other), 'ct-second');
+    } finally {
+      locks.close();
+      peer.close();
+    }
+  });
+
+  test('[os-boundary] supervisor guards are reclaimed only after their last lock reference and live owner are gone', () => {
+    const dir = makeTmp('fence-guard-reclaim-');
+    const workspaces = ['held', 'staged', 'unreferenced', 'trigger'].map(name => {
+      const path = join(dir, name);
+      mkdirSync(path);
+      return normalizeResourceKey({ kind: 'worktree', machineId: 'box-a', path });
+    });
+    const [held, staged, unreferenced, trigger] = workspaces;
+    const hostFenceDir = join(dir, 'locks');
+    const first = createHostWorkspaceLockManager({ hostFenceDir });
+    const next = createHostWorkspaceLockManager({ hostFenceDir });
+    const live = createHostWorkspaceLockManager({ hostFenceDir });
+    const recovery = createHostWorkspaceLockManager({ hostFenceDir });
+    const readLock = path => JSON.parse(readFileSync(path, 'utf8'));
+    const guardPath = id => join(hostFenceDir, `.supervisor-${id}.sqlite`);
+    try {
+      const heldPath = first.acquire(held, 'worker-a', 'ct-held');
+      const firstGuard = guardPath(readLock(heldPath).supervisorId);
+      const stagedPath = first.acquire(staged, 'worker-a', 'ct-old');
+      first.close();
+      next.stageTransfer(staged, 'ct-old', 'worker-b', 'ct-new', { scope: 'gateway-a' });
+      const nextGuard = guardPath(readLock(stagedPath).pendingTransfer.next.supervisorId);
+      next.close();
+      recovery.releaseRecovered(held, 'ct-held');
+      const livePath = live.acquire(unreferenced, 'worker-c', 'ct-unreferenced');
+      const liveGuard = guardPath(readLock(livePath).supervisorId);
+      live.release(unreferenced, 'ct-unreferenced');
+
+      // Closing a live guard is not required for crash recovery: another manager can
+      // collect an abandoned file after acquiring its SQLite lock under the mutation guard.
+      const orphanedGuard = guardPath('12345678-1234-1234-1234-123456789abc');
+      const orphan = new DatabaseSync(orphanedGuard);
+      try { orphan.exec('BEGIN EXCLUSIVE'); } finally { orphan.close(); }
+      const triggerPath = recovery.acquire(trigger, 'worker-d', 'ct-trigger');
+      const recoveryGuard = guardPath(readLock(triggerPath).supervisorId);
+      assert.equal(existsSync(orphanedGuard), false);
+      for (const path of [firstGuard, nextGuard, liveGuard, recoveryGuard]) assert.equal(existsSync(path), true, path);
+
+      recovery.settleTransfer(staged, 'gateway-a', () => ({ containmentToken: 'ct-new' }));
+      recovery.releaseRecovered(staged, 'ct-new');
+      recovery.release(trigger, 'ct-trigger');
+      recovery.close();
+      for (const path of [firstGuard, nextGuard, recoveryGuard]) assert.equal(existsSync(path), false, path);
+      assert.equal(existsSync(liveGuard), true);
+      live.close();
+      assert.equal(existsSync(liveGuard), false);
+    } finally {
+      first.close();
+      next.close();
+      live.close();
+      recovery.close();
+    }
+  });
+
+  test('[os-boundary] workspace lock updates version legacy records, preserve additive fields, and reject future versions', () => {
+    const dir = makeTmp('fence-lock-version-');
+    const workspace = join(dir, 'workspace');
+    mkdirSync(workspace);
+    const resource = normalizeResourceKey({ kind: 'worktree', machineId: 'box-a', path: workspace });
+    const locks = createHostWorkspaceLockManager({ hostFenceDir: join(dir, 'locks') });
+    const peer = createHostWorkspaceLockManager({ hostFenceDir: join(dir, 'locks') });
+    try {
+      const reservation = locks.reserve(resource, 'worker-a', 'provision-initial');
+      const { lockPath } = reservation;
+      const { schemaVersion, ...initial } = JSON.parse(readFileSync(lockPath, 'utf8'));
+      assert.equal(schemaVersion, 1);
+      const extra = { futureHint: [1, 2] };
+      writeFileSync(lockPath, JSON.stringify({ ...initial, extra }));
+      locks.updateReservationBoundary(reservation, 'provision-retry');
+      const updated = JSON.parse(readFileSync(lockPath, 'utf8'));
+      assert.equal(updated.schemaVersion, 1);
+      assert.equal(updated.boundaryId, 'provision-retry');
+      assert.deepEqual(updated.extra, extra);
+
+      const unsupported = JSON.stringify({ ...updated, schemaVersion: 2 });
+      writeFileSync(lockPath, unsupported);
+      assert.throws(() => locks.updateReservationBoundary(reservation, 'unsupported'), /unsupported.*schemaVersion/iu);
+      assert.throws(() => peer.acquire(resource, 'worker-b', 'ct-peer'), /unsupported.*schemaVersion/iu);
+      assert.equal(readFileSync(lockPath, 'utf8'), unsupported);
+      writeFileSync(lockPath, JSON.stringify(updated));
+      locks.releaseReservation(reservation);
+
+      const heldPath = locks.acquire(resource, 'worker-a', 'ct-old');
+      const held = JSON.parse(readFileSync(heldPath, 'utf8'));
+      writeFileSync(heldPath, JSON.stringify({ ...held, extra }));
+      locks.stageTransfer(resource, 'ct-old', 'worker-b', 'ct-new', { managedLocally: true, scope: 'gateway-a' });
+      const pending = JSON.parse(readFileSync(heldPath, 'utf8'));
+      assert.equal(pending.schemaVersion, 1);
+      locks.settleTransfer(resource, 'gateway-a', () => ({ containmentToken: 'ct-new' }));
+      assert.deepEqual(JSON.parse(readFileSync(heldPath, 'utf8')).extra, extra);
+      locks.release(resource, 'ct-new');
     } finally {
       locks.close();
       peer.close();
@@ -2453,6 +2551,30 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
     }
   });
 
+  test('unsupported recovery schemas remain discoverable but cannot admit authority writes', () => {
+    const dir = makeTmp('authority-recovery-version-');
+    const statePath = join(dir, 'gateway-state.json');
+    const recoveryPath = join(dir, 'recovery-state.json');
+    const doc = {
+      tier1Path: 'gateway-state.json',
+      authorityStores: { writeBroker: 'write-broker.sqlite' },
+      priorGatewayStoppedOrFenced: true,
+      priorIncarnationGrantsRevoked: true,
+      freshAuthorityIncarnation: 20,
+    };
+    for (const schemaVersion of [0, 2, '1', null]) {
+      writeFileSync(recoveryPath, JSON.stringify({ ...doc, schemaVersion }));
+      assert.equal(restoredAuthorityAdmission(recoveryPath).ready, false);
+    }
+    writeFileSync(recoveryPath, JSON.stringify({ ...doc, schemaVersion: 2, authorityStores: undefined }));
+    assert.equal(findAuthorityRecoveryState(statePath), recoveryPath);
+    assert.equal(restoredAuthorityAdmission(recoveryPath).ready, false);
+    writeFileSync(recoveryPath, JSON.stringify({ ...doc, schemaVersion: 1 }));
+    assert.deepEqual(restoredAuthorityAdmission(recoveryPath), { ready: true, floor: 20 });
+    writeFileSync(recoveryPath, JSON.stringify(doc));
+    assert.deepEqual(restoredAuthorityAdmission(recoveryPath), { ready: true, floor: 20 });
+  });
+
   test('[os-boundary] Hub retirement cancels broker execution and retains state writer ownership until it settles', async () => {
     const dir = makeTmp('broker-retire-');
     const statePath = join(dir, 'state.json');
@@ -2565,10 +2687,17 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
 
       // Closing the machine connector triggers Gateway Hub disconnect fencing -> await deterministic signal!
       await connector.close();
-      await Promise.race([
-        disconnectSignaled,
-        new Promise((_, rej) => setTimeout(() => rej(new Error('Timed out waiting for Hub reportMachineDisconnect')), 5000)),
-      ]);
+      let disconnectTimeout;
+      try {
+        await Promise.race([
+          disconnectSignaled,
+          new Promise((_, reject) => {
+            disconnectTimeout = setTimeout(() => reject(new Error('Timed out waiting for Hub reportMachineDisconnect')), 5000);
+          }),
+        ]);
+      } finally {
+        clearTimeout(disconnectTimeout);
+      }
       const realStatic = realpathSync(staticRepo);
       const afterDisc = fence.getCustody({ kind: 'worktree', machineId: 'worker-box', path: realStatic });
       assert.equal(afterDisc.state, 'disconnect-grace');

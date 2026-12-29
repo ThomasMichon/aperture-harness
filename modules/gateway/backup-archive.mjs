@@ -1,5 +1,8 @@
 import { spawnSync } from 'node:child_process';
-import { AUTHORITY_STORES, findAuthorityRecoveryState, gatewayAuthorityStorePaths, isAuthorityStoreFilename } from './authority-store-paths.mjs';
+import {
+  AUTHORITY_STORES, findAuthorityRecoveryState, gatewayAuthorityStorePaths, hasSupportedRecoverySchema,
+  isAuthorityStoreFilename, RECOVERY_STATE_SCHEMA_VERSION,
+} from './authority-store-paths.mjs';
 import { isMainThread, parentPort, Worker, workerData } from 'node:worker_threads';
 import { rename } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -45,7 +48,7 @@ async function getDatabaseSync() {
 
 export const BACKUP_ARCHIVE_FORMAT_VERSION = 1;
 export const BACKUP_MANIFEST_SCHEMA_VERSION = 2;
-export const RECOVERY_STATE_SCHEMA_VERSION = 1;
+export { RECOVERY_STATE_SCHEMA_VERSION };
 
 const ARCHIVE_MAGIC = Buffer.from('APBK\x01', 'binary');
 const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$/u;
@@ -3288,8 +3291,7 @@ export async function reconcileRestoredGateway({
 } = {}) {
   return withRecoveryStateLock(recoveryStatePath, async (absPath, assertRecoveryOwnership) => {
   const state = JSON.parse(readFileSync(absPath, 'utf8'));
-  const recVer = Number(state?.schemaVersion ?? 1);
-  if (!Number.isInteger(recVer) || recVer < 1 || recVer > RECOVERY_STATE_SCHEMA_VERSION) {
+  if (!hasSupportedRecoverySchema(state)) {
     throw new Error(`Unsupported recovery-state schemaVersion ${String(state?.schemaVersion)} (supported <= ${RECOVERY_STATE_SCHEMA_VERSION})`);
   }
   const startRevision = Number.isInteger(state.recoveryRevision) ? state.recoveryRevision : 1;
@@ -3541,8 +3543,7 @@ export async function resumeRestoredAutonomy({
 } = {}) {
   return withRecoveryStateLock(recoveryStatePath, async (absPath, assertRecoveryOwnership) => {
   const state = JSON.parse(readFileSync(absPath, 'utf8'));
-  const recVer = Number(state?.schemaVersion ?? 1);
-  if (!Number.isInteger(recVer) || recVer < 1 || recVer > RECOVERY_STATE_SCHEMA_VERSION) {
+  if (!hasSupportedRecoverySchema(state)) {
     throw new Error(`Unsupported recovery-state schemaVersion ${String(state?.schemaVersion)} (supported <= ${RECOVERY_STATE_SCHEMA_VERSION})`);
   }
   const startRevision = Number.isInteger(state.recoveryRevision) ? state.recoveryRevision : 1;
