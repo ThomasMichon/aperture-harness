@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 import {
-  chmodSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync,
+  chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync,
   renameSync, rmSync, statSync, writeFileSync,
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -66,15 +66,33 @@ function tightenPrivateFile(filePath) {
   try { chmodSync(filePath, 0o600); } catch { /* Best-effort POSIX tightening. */ }
 }
 
+function fsyncDirBestEffort(dirPath) {
+  if (process.platform === 'win32') return;
+  let fd = null;
+  try {
+    fd = openSync(dirPath, 'r');
+    fsyncSync(fd);
+  } catch { /* Some filesystems do not support directory fsync. */ }
+  finally {
+    if (fd !== null) { try { closeSync(fd); } catch {} }
+  }
+}
+
 function atomicWriteBlob(blobPath, dataBuf) {
   if (existsSync(blobPath)) return false;
-  ensurePrivateDir(dirname(blobPath));
+  const parentDir = dirname(blobPath);
+  ensurePrivateDir(parentDir);
   const tmp = `${blobPath}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`;
   try {
     writeFileSync(tmp, dataBuf, { mode: 0o600, flag: 'wx' });
+    // Flush blob file data before atomic rename, then flush parent directory entries for crash durability.
+    const syncFd = openSync(tmp, 'r+');
+    try { fsyncSync(syncFd); } finally { closeSync(syncFd); }
     tightenPrivateFile(tmp);
     try {
       renameSync(tmp, blobPath);
+      fsyncDirBestEffort(parentDir);
+      fsyncDirBestEffort(dirname(parentDir));
     } catch (err) {
       // Another writer may have published the identical content-addressed blob concurrently.
       if (existsSync(blobPath)) {
@@ -348,8 +366,10 @@ export function openArtifactStore(rootDir, {
       const stmtHasBlob = db.prepare('SELECT 1 FROM blobs WHERE sha256 = ?');
       for (const hash of candidateHashes) {
         if (!stmtHasBlob.get(hash)) {
-          try { rmSync(blobPathFor(hash), { force: true }); } catch { /* Best-effort file cleanup. */ }
-          unlinked.push(hash);
+          try {
+            rmSync(blobPathFor(hash), { force: true });
+            if (!existsSync(blobPathFor(hash))) unlinked.push(hash);
+          } catch { /* Do not claim reclamation when unlink fails (e.g., EACCES/EBUSY). */ }
         }
       }
       db.exec('COMMIT');

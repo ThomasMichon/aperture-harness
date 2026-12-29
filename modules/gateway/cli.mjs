@@ -801,12 +801,17 @@ export async function main(argv) {
         throw new Error(`Invalid --healthz-mode value: "${healthzMode}" (expected "full" or "minimal")`);
       }
 
+      const artifactStoreDir = flags['artifact-store-dir']
+        ? resolve(flags['artifact-store-dir'])
+        : (cfg.artifactStoreDir ? resolve(cfg.artifactStoreDir) : null);
+
       const hub = createGatewayHub({
         verifyAuth: buildVerifierFromConfig(cfg.auth),
         heartbeatTimeoutMs: cfg.heartbeatTimeoutMs ?? 90_000,
         path: cfg.path || '/gw',
         healthzMode,
         stateStore,
+        artifactStoreDir,
         statePolicy: stateCfg?.policy || {},
         providerPolicy: cfg.providerPolicy || {},
         hubMachineId: stateCfg?.machineId || 'gateway-hub',

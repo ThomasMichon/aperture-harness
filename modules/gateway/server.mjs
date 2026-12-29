@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createServer as createHttpServer } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
 import {
@@ -58,13 +58,20 @@ export function createGatewayHub({
 
   const ownsArtifactStore = !artifactStore && Boolean(artifactStoreDir);
   const activeArtifactStore = artifactStore || (artifactStoreDir ? openArtifactStore(artifactStoreDir) : null);
+  const SAFE_ARTIFACT_SCOPE_RE = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$/u;
+  const resolveArtifactScope = (actor) => {
+    const raw = String(actor.scopeKey || actor.principal || 'default');
+    if (SAFE_ARTIFACT_SCOPE_RE.test(raw)) return raw;
+    // Deterministically hash valid principals containing characters like '+' or '|' without collapsing distinct identities.
+    return `principal:${createHash('sha256').update(raw, 'utf8').digest('hex').slice(0, 32)}`;
+  };
   const handleArtifactsHttp = activeArtifactStore
     ? createArtifactApiHandler(activeArtifactStore, {
       authenticate: async (req) => {
         const authRes = await authenticateHttpActor(req);
         if (!authRes.ok) return null;
         return {
-          scopeKey: authRes.actor.scopeKey || authRes.actor.principal || 'default',
+          scopeKey: resolveArtifactScope(authRes.actor),
           admin: isAdminActor(authRes.actor, statePolicy),
         };
       },
@@ -1305,11 +1312,12 @@ export function createGatewayHub({
           storeErr = err;
         }
       }
-      if (ownsArtifactStore && activeArtifactStore) {
-        try { activeArtifactStore.close(); } catch (err) { if (!storeErr) storeErr = err; }
-      }
       return new Promise((resolve, reject) => {
         server.close(() => {
+          // Close owned artifact store ONLY after active HTTP requests finish draining.
+          if (ownsArtifactStore && activeArtifactStore) {
+            try { activeArtifactStore.close(); } catch (err) { if (!storeErr) storeErr = err; }
+          }
           if (storeErr) reject(storeErr);
           else resolve();
         });

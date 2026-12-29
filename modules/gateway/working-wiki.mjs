@@ -88,20 +88,12 @@ export function openWorkingWiki(repoDir, {
     runGit(absRepoDir, ['config', 'receive.denyDeleteCurrent', 'true']);
   }
 
-  let verifiedConfigMtimeMs = -1;
   function assertLocalOnlyNoRemotes() {
-    // Query Git's effective remote list via `git remote` on open and whenever repo config changes,
-    // catching include/includeIf and legacy remote sections while avoiding redundant spawns when unchanged.
-    const cfgPath = join(absRepoDir, 'config');
-    let curMtime = -2;
-    try { curMtime = statSync(cfgPath).mtimeMs; } catch { curMtime = -2; }
-    if (verifiedConfigMtimeMs >= 0 && curMtime === verifiedConfigMtimeMs) return;
+    // Always query Git's effective remote list so remotes added via include/includeIf files can never bypass the guard.
     const out = runGit(absRepoDir, ['remote']).stdout.trim();
     if (out.length > 0) {
-      verifiedConfigMtimeMs = -1;
       throw new Error(`Working Wiki must remain local-only with zero Git remotes (found: ${out.split(/\r?\n/u).join(', ')})`);
     }
-    verifiedConfigMtimeMs = curMtime;
   }
   assertLocalOnlyNoRemotes();
 
