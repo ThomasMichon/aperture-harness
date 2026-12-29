@@ -401,8 +401,21 @@ export function openComputePoolStore(dbPath = ':memory:', {
    *   returns irreducible interactive prompts when login/MFA is needed, and reconciles on retry!
    */
   const inFlightCreations = new Map(); // scopedIdemKey -> { profileId, trustScope, dataScope, credentialScope, promise }
-  const liveCreateIntentIds = new Set(); // intentIds currently inside driver.create / driver.resumeInteractive
+  const inFlightResumes = new Map(); // `${actor}\0${intentId}` -> Promise<result>
+  const liveCreateIntentCounts = new Map(); // intentId -> refCount while driver.create/resumeInteractive runs
   const inProcessReleasingLeases = new Set(); // leaseIds currently stopping PIDs in this process
+
+  function acquireLiveIntentGuard(intentId) {
+    liveCreateIntentCounts.set(intentId, (liveCreateIntentCounts.get(intentId) || 0) + 1);
+  }
+  function releaseLiveIntentGuard(intentId) {
+    const next = (liveCreateIntentCounts.get(intentId) || 1) - 1;
+    if (next <= 0) liveCreateIntentCounts.delete(intentId);
+    else liveCreateIntentCounts.set(intentId, next);
+  }
+  function isLiveIntentGuarded(intentId) {
+    return (liveCreateIntentCounts.get(intentId) || 0) > 0;
+  }
 
   function saveIntentIfStatusIn(intent, allowedStatuses) {
     const allowed = Array.isArray(allowedStatuses) ? allowedStatuses : [allowedStatuses];
@@ -552,24 +565,41 @@ export function openComputePoolStore(dbPath = ':memory:', {
         throw makeError('conflict', `Compute intent "${matchingByToken.intentId}" is "${matchingByToken.status}" and can no longer be resumed`);
       }
       if (driver && typeof driver.resumeInteractive === 'function') {
-        liveCreateIntentIds.add(matchingByToken.intentId);
-        let resRes;
-        try {
-          resRes = await driver.resumeInteractive({ intent: matchingByToken, resumeToken: tokStr, profile });
-        } finally {
-          liveCreateIntentIds.delete(matchingByToken.intentId);
+        const resumeKey = `${safeActor}\0${matchingByToken.intentId}`;
+        if (inFlightResumes.has(resumeKey)) {
+          const shared = await inFlightResumes.get(resumeKey);
+          return { ...shared, deduplicated: true };
         }
-        const handled = applyInteractiveResumeResult({
-          intent: matchingByToken,
-          resRes,
-          profile,
-          tier,
-          effTrust,
-          effData,
-          effCred,
-          providerMachineId: driverMachineId,
-        });
-        if (handled) return handled;
+        const resumePromise = (async () => {
+          acquireLiveIntentGuard(matchingByToken.intentId);
+          let resRes;
+          try {
+            resRes = await driver.resumeInteractive({ intent: matchingByToken, resumeToken: tokStr, profile });
+          } finally {
+            releaseLiveIntentGuard(matchingByToken.intentId);
+          }
+          const handled = applyInteractiveResumeResult({
+            intent: matchingByToken,
+            resRes,
+            profile,
+            tier,
+            effTrust,
+            effData,
+            effCred,
+            providerMachineId: driverMachineId,
+          });
+          if (handled) return handled;
+          return {
+            status: 'awaiting-interactive',
+            deduplicated: true,
+            tier,
+            intent: matchingByToken,
+            interactivePrompt: matchingByToken.interactivePrompt,
+            resumeToken: matchingByToken.resumeToken,
+          };
+        })().finally(() => { inFlightResumes.delete(resumeKey); });
+        inFlightResumes.set(resumeKey, resumePromise);
+        return await resumePromise;
       }
       return {
         status: 'awaiting-interactive',
@@ -606,32 +636,41 @@ export function openComputePoolStore(dbPath = ':memory:', {
           && driver
           && typeof driver.resumeInteractive === 'function'
         ) {
-          liveCreateIntentIds.add(existingIntent.intentId);
-          let resRes;
-          try {
-            resRes = await driver.resumeInteractive({ intent: existingIntent, resumeToken: String(resumeToken), profile });
-          } finally {
-            liveCreateIntentIds.delete(existingIntent.intentId);
+          const resumeKey = `${safeActor}\0${existingIntent.intentId}`;
+          if (inFlightResumes.has(resumeKey)) {
+            const shared = await inFlightResumes.get(resumeKey);
+            return { ...shared, deduplicated: true };
           }
-          const handled = applyInteractiveResumeResult({
-            intent: existingIntent,
-            resRes,
-            profile,
-            tier,
-            effTrust,
-            effData,
-            effCred,
-            providerMachineId: driverMachineId,
-          });
-          if (handled) return handled;
-          return {
-            status: 'awaiting-interactive',
-            deduplicated: true,
-            tier,
-            intent: existingIntent,
-            interactivePrompt: existingIntent.interactivePrompt,
-            resumeToken: existingIntent.resumeToken,
-          };
+          const resumePromise = (async () => {
+            acquireLiveIntentGuard(existingIntent.intentId);
+            let resRes;
+            try {
+              resRes = await driver.resumeInteractive({ intent: existingIntent, resumeToken: String(resumeToken), profile });
+            } finally {
+              releaseLiveIntentGuard(existingIntent.intentId);
+            }
+            const handled = applyInteractiveResumeResult({
+              intent: existingIntent,
+              resRes,
+              profile,
+              tier,
+              effTrust,
+              effData,
+              effCred,
+              providerMachineId: driverMachineId,
+            });
+            if (handled) return handled;
+            return {
+              status: 'awaiting-interactive',
+              deduplicated: true,
+              tier,
+              intent: existingIntent,
+              interactivePrompt: existingIntent.interactivePrompt,
+              resumeToken: existingIntent.resumeToken,
+            };
+          })().finally(() => { inFlightResumes.delete(resumeKey); });
+          inFlightResumes.set(resumeKey, resumePromise);
+          return await resumePromise;
         }
         // Correlation-based reconciliation on retry for pending-create / awaiting-interactive intents!
         if (
@@ -663,8 +702,11 @@ export function openComputePoolStore(dbPath = ':memory:', {
             return { status: 'ready', deduplicated: true, tier, intent: done, instance: inst };
           }
           if (!found || found.exists === false) {
-            saveIntent({ ...existingIntent, status: 'confirmed-absent' });
-            existingIntent.status = 'confirmed-absent';
+            const isExpiredInteractive = existingIntent.status === 'awaiting-interactive' && Date.parse(existingIntent.expiresAt) <= nowMs();
+            if (existingIntent.status !== 'awaiting-interactive' || isExpiredInteractive) {
+              const marked = saveIntentIfStatusIn({ ...existingIntent, status: 'confirmed-absent' }, ['pending-create', 'awaiting-interactive']);
+              if (marked) existingIntent.status = 'confirmed-absent';
+            }
           }
         }
         // Allow retry creation ONLY after confirmed absence; otherwise replay the existing intent!
@@ -682,7 +724,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
       }
     }
 
-    // Tier A: 1-call autonomous provisioning (requires a usable creation driver; persists idempotency key!).
+    // Tier A: 1-call autonomous provisioning (requires a usable creation driver; persists idempotency key & providerMachineId!).
     if (tier === 'A') {
       if (!driver || typeof driver.create !== 'function') {
         throw makeError('driver-unavailable', `No compute driver supplied for Tier A profile "${profile.profileId}"`);
@@ -703,6 +745,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
         expiresAt,
         status: 'pending-create',
         providerHandle: null,
+        ...(driverMachineId ? { providerMachineId: driverMachineId } : {}),
         instanceId: null,
         trustScope: effTrust,
         dataScope: effData,
@@ -710,9 +753,15 @@ export function openComputePoolStore(dbPath = ':memory:', {
         cleanupPreauthorized: Boolean(profile.cleanupPreauthorized),
         createdAt,
       }) : null;
-      const createdMeta = await driver.create({ profile, correlationId, trustScope: effTrust, dataScope: effData, credentialScope: effCred });
-      if (!createdMeta || typeof createdMeta !== 'object') {
-        throw makeError('driver-failed', `Tier A driver for "${profile.profileId}" returned invalid creation metadata`);
+      acquireLiveIntentGuard(intentId);
+      let createdMeta;
+      try {
+        createdMeta = await driver.create({ profile, correlationId, trustScope: effTrust, dataScope: effData, credentialScope: effCred });
+      } finally {
+        releaseLiveIntentGuard(intentId);
+      }
+      if (!createdMeta || typeof createdMeta !== 'object' || (!createdMeta.instanceId && !createdMeta.providerHandle)) {
+        throw makeError('driver-failed', `Tier A driver for "${profile.profileId}" returned neither instanceId nor providerHandle`);
       }
       const instance = registerInstance({
         instanceId: createdMeta.instanceId || `tierA-${randomUUID().slice(0, 10)}`,
@@ -723,13 +772,19 @@ export function openComputePoolStore(dbPath = ':memory:', {
         dataScope: effData,
         credentialScope: effCred,
         status: 'running',
-        metadata: createdMeta.metadata || {},
+        providerHandle: createdMeta.providerHandle || createdMeta.instanceId || null,
+        correlationId,
+        metadata: {
+          ...(createdMeta.metadata || {}),
+          ...(driverMachineId ? { providerMachineId: driverMachineId } : {}),
+        },
       });
       if (preIntent) {
         saveIntent({
           ...preIntent,
           status: 'ready',
           providerHandle: createdMeta.providerHandle || instance.instanceId,
+          ...(driverMachineId ? { providerMachineId: driverMachineId } : {}),
           instanceId: instance.instanceId,
         });
       }
@@ -811,6 +866,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
           expiresAt,
           status: 'pending-create',
           providerHandle: null,
+          ...(driverMachineId ? { providerMachineId: driverMachineId } : {}),
           instanceId: null,
           trustScope: effTrust,
           dataScope: effData,
@@ -829,7 +885,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
     emit('compute.intent.recorded', { intentId, correlationId, tier, profileId: profile.profileId });
 
     // Invoke billable cloud provider AFTER intent is durably persisted (excluding live create from reconciliation)!
-    liveCreateIntentIds.add(intentId);
+    acquireLiveIntentGuard(intentId);
     let createRes;
     try {
       createRes = await driver.create({
@@ -843,7 +899,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
         credentialScope: effCred,
       });
     } finally {
-      liveCreateIntentIds.delete(intentId);
+      releaseLiveIntentGuard(intentId);
     }
 
     if (!createRes || typeof createRes !== 'object') {
@@ -882,7 +938,10 @@ export function openComputePoolStore(dbPath = ':memory:', {
       status: 'running',
       providerHandle: createRes.providerHandle || null,
       correlationId,
-      metadata: createRes.metadata || {},
+      metadata: {
+        ...(createRes.metadata || {}),
+        ...(driverMachineId ? { providerMachineId: driverMachineId } : {}),
+      },
     });
     const finalized = saveIntent({
       ...preIntent,
@@ -912,7 +971,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
     }
     const pending = listIntents({ profileId }).filter(i =>
       (i.status === 'pending-create' || i.status === 'awaiting-interactive' || i.status === 'billing-exception')
-      && !liveCreateIntentIds.has(i.intentId),
+      && !isLiveIntentGuarded(i.intentId),
     );
     const resumed = [];
     const cleanedUp = [];
@@ -920,18 +979,22 @@ export function openComputePoolStore(dbPath = ':memory:', {
     const confirmedAbsent = [];
 
     for (const intent of pending) {
-      if (liveCreateIntentIds.has(intent.intentId)) continue;
+      if (isLiveIntentGuarded(intent.intentId)) continue;
       const profile = getProfile(intent.profileId);
       const found = await lookupByCorrelation({ correlationId: intent.correlationId, intent });
-      if (liveCreateIntentIds.has(intent.intentId)) continue;
+      if (isLiveIntentGuarded(intent.intentId)) continue;
       const reconcilableStatuses = ['pending-create', 'awaiting-interactive', 'billing-exception'];
+      const expired = Date.parse(intent.expiresAt) <= nowMs();
       if (!found || found.exists === false) {
+        // Preserve unexpired awaiting-interactive intents while browser login/MFA is pending before VM creation!
+        if (intent.status === 'awaiting-interactive' && !expired) {
+          continue;
+        }
         const absent = saveIntentIfStatusIn({ ...intent, status: 'confirmed-absent' }, reconcilableStatuses);
         if (absent) confirmedAbsent.push(absent);
         continue;
       }
 
-      const expired = Date.parse(intent.expiresAt) <= nowMs();
       const healthyAndUsable = intent.status !== 'billing-exception' && found.state === 'running' && !expired && found.unused !== true;
       if (healthyAndUsable) {
         const inst = registerInstance({
@@ -967,30 +1030,35 @@ export function openComputePoolStore(dbPath = ':memory:', {
       }
 
       // Automatic deletion requires BOTH cleanupPreauthorized AND positive `found.unused === true`
-      // identification! Never auto-delete an expired running VM with `unused !== true` or a starting VM.
+      // identification, AND atomically claiming status='cleaning-up' BEFORE deleting so an interactive
+      // resume or adoption can NEVER race with VM deletion!
       if (found.unused === true && intent.cleanupPreauthorized && typeof deleteProvisional === 'function') {
+        const claimedForDelete = saveIntentIfStatusIn({
+          ...intent,
+          status: 'cleaning-up',
+          providerHandle: found.providerHandle || found.instanceId,
+        }, reconcilableStatuses);
+        if (!claimedForDelete) continue;
         try {
-          await deleteProvisional({ providerHandle: found.providerHandle || found.instanceId, correlationId: intent.correlationId, intent });
+          await deleteProvisional({ providerHandle: found.providerHandle || found.instanceId, correlationId: intent.correlationId, intent: claimedForDelete });
           const cleaned = saveIntentIfStatusIn({
-            ...intent,
+            ...claimedForDelete,
             status: 'cleaned-up',
-            providerHandle: found.providerHandle || found.instanceId,
             cleanedAt: currentIso(),
-          }, reconcilableStatuses);
+          }, ['cleaning-up']);
           if (cleaned) cleanedUp.push(cleaned);
           continue;
         } catch (delErr) {
           const ex = saveIntentIfStatusIn({
-            ...intent,
+            ...claimedForDelete,
             status: 'billing-exception',
-            providerHandle: found.providerHandle || found.instanceId,
             billingException: intent.billingException || {
               reason: `Preauthorized cleanup failed: ${delErr?.message || String(delErr)}`,
               providerState: found.state || 'unknown',
               stoppedIsNotZeroCost: true,
               actionRequired: 'Verify and delete provisional cloud VM manually to halt ongoing disk/IP/compute billing.',
             },
-          }, reconcilableStatuses);
+          }, ['cleaning-up']);
           if (ex) billingExceptions.push(ex);
           continue;
         }

@@ -380,14 +380,23 @@ export function createGatewayHub({
         : (candidates[0] || null);
       if (!liveProv) return null;
       const callOpts = { service: liveProv.service, role: liveProv.role, machineId: liveProv.machineId, actor };
+      const enrichStopPayload = (req) => {
+        const inst = req?.instanceId && activeComputePoolStore ? activeComputePoolStore.getInstance(req.instanceId) : null;
+        return {
+          op: 'compute.stopPids',
+          ...req,
+          ...(inst?.providerHandle ? { providerHandle: inst.providerHandle } : {}),
+          ...(inst?.correlationId ? { correlationId: inst.correlationId } : {}),
+        };
+      };
       return {
         providerMachineId: liveProv.machineId,
         create: (req) => callComputeDriverProvider({ ...callOpts, payload: { op: 'compute.create', ...req } }),
         lookupByCorrelation: (req) => callComputeDriverProvider({ ...callOpts, payload: { op: 'compute.lookup', ...req } }),
         resumeInteractive: (req) => callComputeDriverProvider({ ...callOpts, payload: { op: 'compute.resume', ...req } }),
         deleteProvisional: (req) => callComputeDriverProvider({ ...callOpts, payload: { op: 'compute.delete', ...req } }),
-        stopAttributablePids: (req) => callComputeDriverProvider({ ...callOpts, payload: { op: 'compute.stopPids', ...req } }),
-        stopPriorProcesses: (req) => callComputeDriverProvider({ ...callOpts, payload: { op: 'compute.stopPids', ...req } }),
+        stopAttributablePids: (req) => callComputeDriverProvider({ ...callOpts, payload: enrichStopPayload(req) }),
+        stopPriorProcesses: (req) => callComputeDriverProvider({ ...callOpts, payload: enrichStopPayload(req) }),
       };
     };
 

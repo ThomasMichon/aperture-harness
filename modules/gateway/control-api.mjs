@@ -2979,7 +2979,18 @@ export function createControlPlane({
           }
           const pools = typeof getComputePoolStore === 'function' ? getComputePoolStore() : null;
           if (!pools) throw new StateStoreError('not-found', 'Compute pool store is not configured on this Gateway Hub');
-          const driver = typeof getComputeDriver === 'function' ? getComputeDriver(params.profileId, { actor }) : null;
+          let existingProviderMachineId = null;
+          if (params.resumeToken || params.idempotencyKey) {
+            const intents = pools.listIntents({ profileId: params.profileId });
+            const matched = intents.find(i =>
+              (params.resumeToken && i.resumeToken === String(params.resumeToken))
+              || (params.idempotencyKey && (i.idempotencyKey === `${actor.principal}\0${String(params.idempotencyKey).trim()}` || i.idempotencyKey === String(params.idempotencyKey).trim())),
+            );
+            if (matched?.providerMachineId) existingProviderMachineId = matched.providerMachineId;
+          }
+          const driver = typeof getComputeDriver === 'function'
+            ? getComputeDriver(params.profileId, { actor, providerMachineId: existingProviderMachineId })
+            : null;
           result = await pools.provisionCompute({
             ...params,
             actor: actor.principal,
@@ -2996,8 +3007,10 @@ export function createControlPlane({
           const pools = typeof getComputePoolStore === 'function' ? getComputePoolStore() : null;
           if (!pools) throw new StateStoreError('not-found', 'Compute pool store is not configured on this Gateway Hub');
           const inst = params.instanceId ? pools.getInstance(params.instanceId) : null;
+          const instMachineId = inst?.providerMachineId || inst?.metadata?.providerMachineId || null;
+          if (instMachineId) assertMachineAuthorized(instMachineId, actor, admin);
           const driver = inst?.profileId && typeof getComputeDriver === 'function'
-            ? getComputeDriver(inst.profileId, { actor, providerMachineId: inst?.metadata?.providerMachineId || null })
+            ? getComputeDriver(inst.profileId, { actor, providerMachineId: instMachineId })
             : null;
           result = await pools.acquireExclusiveLease({
             ...params,
@@ -3013,6 +3026,9 @@ export function createControlPlane({
           }
           const pools = typeof getComputePoolStore === 'function' ? getComputePoolStore() : null;
           if (!pools) throw new StateStoreError('not-found', 'Compute pool store is not configured on this Gateway Hub');
+          const inst = params.instanceId ? pools.getInstance(params.instanceId) : null;
+          const instMachineId = inst?.providerMachineId || inst?.metadata?.providerMachineId || null;
+          if (instMachineId) assertMachineAuthorized(instMachineId, actor, admin);
           result = pools.acquireSubVenueLease({ ...params, ownerId: actor.principal });
           emitChange('compute.lease.subvenue', { instanceId: params.instanceId, leaseId: result.lease.leaseId });
           break;
