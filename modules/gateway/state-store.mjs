@@ -1142,6 +1142,53 @@ export function createGatewayStateStore({
   const assetOps = createAssetCatalogOps(opsCtx);
   const ahpOps = createAhpControlOps(opsCtx);
 
+  function applyRecoveryResume({
+    skippedTaskIds = [],
+    nowMs: resumeNowMs = nowMs(),
+    coalesceMissedTicks = false,
+    maxCoalescedTicks = 1,
+  } = {}) {
+    assertWritable();
+    const prevDoc = structuredClone(doc);
+    const skipSet = new Set(Array.isArray(skippedTaskIds) ? skippedTaskIds.map(String) : []);
+    const boundedKeep = Number.isInteger(maxCoalescedTicks) && maxCoalescedTicks >= 1 ? maxCoalescedTicks : 1;
+    let unpausedRoutines = 0;
+    let unpausedTasks = 0;
+    let skippedMergedTasks = 0;
+
+    const iter = (col) => (Array.isArray(col) ? col : (col && typeof col === 'object' ? Object.values(col) : []))
+      .filter(v => v && typeof v === 'object');
+
+    for (const rt of iter(doc.routines)) {
+      if (!rt.pausedForRecovery) continue;
+      const missedTicks = Array.isArray(rt.scheduledTicks)
+        ? rt.scheduledTicks
+          .filter(t => t && Date.parse(t.dueAt) <= resumeNowMs && t.status === 'pending')
+          .sort((a, b) => Date.parse(a.dueAt) - Date.parse(b.dueAt))
+        : [];
+      if (!coalesceMissedTicks) {
+        for (const tk of missedTicks) tk.status = 'skipped-on-recovery';
+      } else if (missedTicks.length > boundedKeep) {
+        for (const tk of missedTicks.slice(0, missedTicks.length - boundedKeep)) tk.status = 'skipped-on-recovery';
+      }
+      rt.pausedForRecovery = false;
+      unpausedRoutines++;
+    }
+    for (const t of iter(doc.tasks)) {
+      if (t.status !== 'paused-for-recovery') continue;
+      const tid = t.taskId || t.id;
+      if (skipSet.has(tid)) {
+        t.status = 'skipped-on-recovery';
+        skippedMergedTasks++;
+      } else {
+        t.status = 'queued';
+        unpausedTasks++;
+      }
+    }
+    commitMutation(() => { doc = prevDoc; });
+    return { unpausedRoutines, unpausedTasks, skippedMergedTasks, revision: doc.revision };
+  }
+
   return {
     get statePath() { return resolvedPath; },
     get backupDir() { return resolvedBackupDir; },
@@ -1155,6 +1202,7 @@ export function createGatewayStateStore({
     summary,
     createBackup,
     promoteToWriter,
+    applyRecoveryResume,
     flush,
     close,
 

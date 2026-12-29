@@ -1097,6 +1097,66 @@ export function createGatewayHub({
         res.end(JSON.stringify({ ok: true, recovery: liveRecovery }));
         return;
       }
+      if (reqPath === '/api/v1/recovery/resume' && req.method === 'POST') {
+        const authRes = await authenticateHttpActor(req, { requireCsrf: true, requireSameOrigin: true });
+        if (!authRes.ok) {
+          res.writeHead(authRes.status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: authRes.status === 403 ? 'forbidden' : 'unauthorized', message: authRes.message }));
+          return;
+        }
+        if (Array.isArray(statePolicy?.allowedPrincipals) && statePolicy.allowedPrincipals.length > 0) {
+          if (!statePolicy.allowedPrincipals.includes(authRes.actor.principal)) {
+            res.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+            res.end(JSON.stringify({ ok: false, code: 'forbidden', message: `Principal "${authRes.actor.principal}" is not authorized for recovery mutations` }));
+            return;
+          }
+        }
+        if (!isAdminActor(authRes.actor, statePolicy)) {
+          res.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: 'forbidden', message: 'Resuming restored autonomy requires admin role' }));
+          return;
+        }
+        if (!recoveryStatePath || !existsSync(recoveryStatePath)) {
+          res.writeHead(404, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: 'not-found', message: 'No active recovery state configured' }));
+          return;
+        }
+        if (!activeStateStore || activeStateStore.closed || activeStateStore.standby || activeStateStore.readOnly) {
+          res.writeHead(503, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: 'state-unavailable', message: 'Live writable Gateway state store is unavailable' }));
+          return;
+        }
+        let body = {};
+        try {
+          const chunks = [];
+          let total = 0;
+          for await (const chunk of req) {
+            total += chunk.length;
+            if (total > 64 * 1024) throw new Error('Request body exceeds 64 KiB');
+            chunks.push(chunk);
+          }
+          const raw = Buffer.concat(chunks).toString('utf8').trim();
+          body = raw ? JSON.parse(raw) : {};
+        } catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: 'invalid-json', message: err?.message || 'Invalid JSON body' }));
+          return;
+        }
+        try {
+          const { resumeRestoredAutonomy } = await import('./backup-archive.mjs');
+          const out = await resumeRestoredAutonomy({
+            recoveryStatePath,
+            operatorOverrides: Array.isArray(body?.operatorOverrides) ? body.operatorOverrides : [],
+            applyLiveResume: (ctx) => activeStateStore.applyRecoveryResume(ctx),
+          });
+          res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: true, ...out }));
+        } catch (err) {
+          res.writeHead(409, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: 'recovery-resume-blocked', message: err?.message || String(err) }));
+        }
+        return;
+      }
       if (handleArtifactsHttp && reqPath.startsWith('/api/v1/artifacts')) {
         const handled = await handleArtifactsHttp(req, res);
         if (handled) return;

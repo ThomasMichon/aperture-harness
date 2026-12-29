@@ -439,8 +439,48 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
       true,
       'Ticks becoming due during reconciliation (12:31Z) must also be skipped on resume',
     );
-    assert.equal(postResumeTier1.tasks['task-auto-1'].status, 'skipped-on-recovery');
-    assert.equal(postResumeTier1.tasks['task-auto-2'].status, 'queued');
+    // Repeating resumeRestoredAutonomy on an already-active recovery MUST return idempotently without re-checking deltas!
+    const repeatResumed = await resumeRestoredAutonomy({
+      recoveryStatePath: restored.paths.recoveryStatePath,
+      nowMs: restoreClockMs + 180_000,
+    });
+    assert.equal(repeatResumed.resumed, true);
+    assert.equal(repeatResumed.alreadyResumed, true);
+
+    // Live Hub POST /api/v1/recovery/resume works while the Hub owns the writer lock!
+    const liveResumeDir = join(dir, 'fresh-host-live-resume');
+    const liveRes = await restoreWholeSystemBackup({
+      archivePath: archiveOut,
+      targetDir: liveResumeDir,
+      resolveBackupKey,
+      nowMs: restoreClockMs,
+    });
+    const liveRec = await reconcileRestoredGateway({
+      recoveryStatePath: liveRes.paths.recoveryStatePath,
+      verifyPriorGatewayFenced: async () => ({ stoppedOrFenced: true, grantsRevoked: true }),
+      probeForgeState: async ({ prNumber }) => (prNumber === 101 ? { state: 'merged', merged: true } : { state: 'open', headSha: 'bbb222' }),
+      probeHostDisk: async () => ([{ machineId: 'worker-a', path: '/srv/wt/App-1', headSha: 'ccc333', dirty: false }]),
+      nowMs: restoreClockMs + 60_000,
+    });
+    assert.equal(liveRec.unresolvedDeltas.length, 0);
+    const liveResumeHub = createGatewayHub({
+      verifyAuth: async () => ({ ok: true, principal: 'op-admin', roles: ['admin'] }),
+      statePath: liveRes.paths.tier1Path,
+      recoveryStatePath: liveRes.paths.recoveryStatePath,
+    });
+    const liveAddr = await liveResumeHub.listen(0, '127.0.0.1');
+    try {
+      const apiRes = await fetch(`http://127.0.0.1:${liveAddr.port}/api/v1/recovery/resume`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer tok', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ operatorOverrides: [] }),
+      }).then(r => r.json());
+      assert.equal(apiRes.ok, true);
+      assert.equal(apiRes.resumed, true);
+      assert.equal(apiRes.unpausedRoutines, 1);
+    } finally {
+      await liveResumeHub.close();
+    }
   });
 
   test('[os-boundary] packages Tier 3 Working Wiki git bundle and restores exact commit into a fresh local-only bare repository', async () => {

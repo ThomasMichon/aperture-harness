@@ -48,6 +48,18 @@ export function parseArgs(argv) {
   return { positional, flags };
 }
 
+function parseStrictBoolFlag(val, name) {
+  if (val === undefined) return false;
+  if (val === true) return true;
+  if (val === false) return false;
+  if (typeof val === 'string') {
+    const low = val.trim().toLowerCase();
+    if (low === 'true' || low === '1') return true;
+    if (low === 'false' || low === '0') return false;
+  }
+  throw new Error(`Invalid boolean value for --${name}: "${String(val)}" (expected true or false)`);
+}
+
 function resolveBastionFlags(flags) {
   const bastionName = flags['bastion-name'];
   const bastionResourceGroup = flags['bastion-rg'];
@@ -503,8 +515,8 @@ export async function main(argv) {
         targetDir: resolve(flags['target-dir'].trim()),
         backupKey,
         allowedTier1Backends: ['json'],
-        allowOverwrite: Boolean(flags['allow-overwrite']),
-        coalesceMissedTicks: Boolean(flags['coalesce-missed-ticks']),
+        allowOverwrite: parseStrictBoolFlag(flags['allow-overwrite'], 'allow-overwrite'),
+        coalesceMissedTicks: parseStrictBoolFlag(flags['coalesce-missed-ticks'], 'coalesce-missed-ticks'),
       });
       console.log(JSON.stringify({
         ok: true,
@@ -530,8 +542,8 @@ export async function main(argv) {
       }
       const verifyPriorGatewayFenced = (flags['prior-gateway-stopped'] !== undefined || flags['grants-revoked'] !== undefined)
         ? async () => ({
-          stoppedOrFenced: Boolean(flags['prior-gateway-stopped']),
-          grantsRevoked: Boolean(flags['grants-revoked']),
+          stoppedOrFenced: parseStrictBoolFlag(flags['prior-gateway-stopped'], 'prior-gateway-stopped'),
+          grantsRevoked: parseStrictBoolFlag(flags['grants-revoked'], 'grants-revoked'),
         })
         : null;
       let probeForgeState = null;
@@ -558,11 +570,30 @@ export async function main(argv) {
     }
 
     if (sub === 'resume-recovery') {
-      const stateArg = positional[2] || (typeof flags['recovery-state'] === 'string' ? flags['recovery-state'] : null);
-      if (!stateArg) throw new Error('Usage: gantry gateway resume-recovery <recovery-state.json> [--override <id1,id2>]');
       const overrides = typeof flags.override === 'string'
         ? flags.override.split(',').map(s => s.trim()).filter(Boolean)
         : [];
+      if (typeof flags['hub-url'] === 'string' && flags['hub-url'].trim()) {
+        const hubBase = flags['hub-url'].trim().replace(/\/+$/u, '');
+        const token = typeof flags['token-file'] === 'string' && flags['token-file'].trim()
+          ? readFileSync(resolve(flags['token-file'].trim()), 'utf8').trim()
+          : (typeof flags.token === 'string' ? flags.token.trim() : '');
+        const headers = { 'Content-Type': 'application/json' };
+        if (token) headers.Authorization = `Bearer ${token}`;
+        const resp = await fetch(`${hubBase}/api/v1/recovery/resume`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ operatorOverrides: overrides }),
+        });
+        const data = await resp.json().catch(() => ({ ok: false, message: `HTTP ${resp.status}` }));
+        if (!resp.ok || !data?.ok) {
+          throw new Error(data?.message || `Hub recovery resume failed (HTTP ${resp.status})`);
+        }
+        console.log(JSON.stringify(data, null, 2));
+        return;
+      }
+      const stateArg = positional[2] || (typeof flags['recovery-state'] === 'string' ? flags['recovery-state'] : null);
+      if (!stateArg) throw new Error('Usage: gantry gateway resume-recovery <recovery-state.json> [--override <id1,id2>] [--hub-url <url> --token-file <path>]');
       const res = await resumeRestoredAutonomy({
         recoveryStatePath: resolve(stateArg),
         operatorOverrides: overrides,

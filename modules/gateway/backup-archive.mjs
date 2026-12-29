@@ -94,7 +94,8 @@ function iterateCollection(collection) {
 }
 
 function canonicalAssetPathKey(machineId, rawPath) {
-  const safeMachine = String(machineId || '').trim().toLowerCase();
+  // Preserve exact machineId case (matching Gateway state-store.mjs case-sensitive machine IDs).
+  const safeMachine = String(machineId || '').trim();
   const normPath = String(rawPath || '').trim().replaceAll('\\', '/').replace(/\/+$/u, '') || '/';
   // Lowercase ONLY Windows drive-letter or UNC paths; preserve exact case on POSIX filesystems!
   const isWin = /^[A-Za-z]:\//u.test(normPath) || normPath.startsWith('//');
@@ -109,18 +110,23 @@ async function allocateDurableIncarnation({
   authorityFloor = 0,
 } = {}) {
   let persistedCounter = 0;
+  let existingDoc = null;
   if (authorityCounterPath && existsSync(resolve(authorityCounterPath))) {
     const absCounter = resolve(authorityCounterPath);
     let doc;
     try {
-      doc = JSON.parse(readFileSync(absCounter, 'utf8'));
+      doc = JSON.parse(readFileSync(absCounter, 'utf8').replace(/^\uFEFF/u, ''));
     } catch (err) {
       throw new Error(`Authority counter file "${absCounter}" is unreadable or corrupt (repair before restore): ${err?.message || err}`);
     }
-    if (!doc || typeof doc !== 'object' || !Number.isInteger(doc.lastAuthorityIncarnation) || doc.lastAuthorityIncarnation < 0) {
+    if (!doc || typeof doc !== 'object' || Array.isArray(doc) || !Number.isInteger(doc.lastAuthorityIncarnation) || doc.lastAuthorityIncarnation < 0) {
       throw new Error(`Authority counter file "${absCounter}" contains invalid lastAuthorityIncarnation (repair before restore)`);
     }
+    if (doc.schemaVersion !== undefined && (!Number.isInteger(doc.schemaVersion) || doc.schemaVersion < 1 || doc.schemaVersion > 1)) {
+      throw new Error(`Authority counter file "${absCounter}" uses unsupported schemaVersion ${String(doc.schemaVersion)} (supported <= 1)`);
+    }
     persistedCounter = doc.lastAuthorityIncarnation;
+    existingDoc = doc;
   }
   const baseFloor = Math.max(
     Number.isInteger(restoredIncarnation) ? restoredIncarnation : 1,
@@ -151,7 +157,8 @@ async function allocateDurableIncarnation({
   }
   if (authorityCounterPath) {
     writeFilePrivateAtomic(authorityCounterPath, JSON.stringify({
-      schemaVersion: 1,
+      ...(existingDoc || {}),
+      schemaVersion: existingDoc?.schemaVersion ?? 1,
       lastAuthorityIncarnation: next,
       updatedAt: new Date().toISOString(),
     }, null, 2));
@@ -562,6 +569,17 @@ export async function createWholeSystemBackup({
     }
   }
 
+  // Reject explicitly configured but missing backup source paths instead of silently omitting tiers!
+  if (artifactStoreDir && !existsSync(resolve(artifactStoreDir))) {
+    throw new Error(`Configured Tier 2 artifactStoreDir not found: ${resolve(artifactStoreDir)}`);
+  }
+  if (wikiRepoDir && !existsSync(resolve(wikiRepoDir))) {
+    throw new Error(`Configured Tier 3 wikiRepoDir not found: ${resolve(wikiRepoDir)}`);
+  }
+  if (sessionLogDbPath && !existsSync(resolve(sessionLogDbPath))) {
+    throw new Error(`Configured Session Logging database not found: ${resolve(sessionLogDbPath)}`);
+  }
+
   // Pin Tier 2 non-regenerable CAS objects BEFORE reading Tier 1 (preventing GC deletion) AND re-pin
   // AFTER reading Tier 1 so any artifact added right before Tier 1 was snapshotted is also captured!
   let artStore = null;
@@ -599,7 +617,7 @@ export async function createWholeSystemBackup({
       if (backendKind === 'json') {
         if (tier1.statePath) {
           const raw = readFileSync(resolve(tier1.statePath));
-          const parsed = JSON.parse(raw.toString('utf8'));
+          const parsed = JSON.parse(raw.toString('utf8').replace(/^\uFEFF/u, ''));
           schemaVersion = Number(parsed.schemaVersion || schemaVersion);
           revision = Number(parsed.revision || revision);
           if (Number.isInteger(parsed.authorityIncarnation) && parsed.authorityIncarnation > capturedAuthorityIncarnation) {
@@ -699,10 +717,13 @@ export async function createWholeSystemBackup({
       };
     }
 
-    // 4. Capture Tier 3 local-only Working Wiki git bundle pinned to exact headOid.
-    if (wikiRepoDir && existsSync(resolve(wikiRepoDir))) {
-      const wiki = openWorkingWiki(resolve(wikiRepoDir));
-      const stageDir = mkdtempSync(join(dirname(resolve(wikiRepoDir)), '.apbk-wiki-'));
+    // 4. Capture Tier 3 local-only Working Wiki git bundle pinned to exact headOid & actual HEAD branch.
+    if (wikiRepoDir) {
+      const absWiki = resolve(wikiRepoDir);
+      const symRes = runGit(['symbolic-ref', 'HEAD'], { cwd: absWiki, allowFailure: true });
+      const detectedBranch = symRes.status === 0 && symRes.stdout.trim() ? symRes.stdout.trim() : 'refs/heads/main';
+      const wiki = openWorkingWiki(absWiki, { branch: detectedBranch });
+      const stageDir = mkdtempSync(join(dirname(absWiki), '.apbk-wiki-'));
       try {
         const bundlePath = join(stageDir, 'working-wiki.bundle');
         const bRes = wiki.createBundle(bundlePath);
@@ -1214,16 +1235,33 @@ export async function restoreWholeSystemBackup({
   }
 
   const absTarget = assertCleanTargetDir(targetDir, { allowOverwrite });
+  // Refuse overwrite restore while an active Gateway Hub holds the target JSON state lock!
+  const targetStateLock = join(absTarget, 'gateway-state.json.lock');
+  if (existsSync(targetStateLock)) {
+    throw new Error(`Refusing restore into "${absTarget}": active Gateway Hub holds writer lock "${targetStateLock}"`);
+  }
   const restoredAt = new Date(nowMs).toISOString();
   const backupTsMs = Date.parse(manifest.createdAt);
   const rpoMs = Number.isFinite(backupTsMs) ? Math.max(0, nowMs - backupTsMs) : null;
 
-  // Read actual Tier 1 authorityIncarnation (for BOTH JSON and SQLite before allocating) and allocate
-  // a durable, globally unique recovery epoch + strictly non-reused incarnation!
+  // Read actual Tier 1 authorityIncarnation (for BOTH JSON and SQLite before allocating), validate
+  // supported Tier 1 schemaVersion BEFORE modifying any files, and allocate a fresh incarnation!
   let tier1ObservedIncarnation = 1;
   let parsedJsonTier1 = null;
   if (manifest.tier1?.backendKind === 'json') {
-    parsedJsonTier1 = JSON.parse(Buffer.from(payloads.tier1B64, 'base64').toString('utf8'));
+    parsedJsonTier1 = JSON.parse(Buffer.from(payloads.tier1B64, 'base64').toString('utf8').replace(/^\uFEFF/u, ''));
+    if (!parsedJsonTier1 || typeof parsedJsonTier1 !== 'object' || Array.isArray(parsedJsonTier1)) {
+      throw new Error('Restored Tier 1 JSON payload is not a valid JSON object');
+    }
+    if (
+      parsedJsonTier1.schemaVersion !== undefined
+      && parsedJsonTier1.schemaVersion !== null
+      && (!Number.isInteger(parsedJsonTier1.schemaVersion) || parsedJsonTier1.schemaVersion < 1 || parsedJsonTier1.schemaVersion > 1)
+    ) {
+      throw new Error(
+        `Refusing Tier 1 JSON restore: unsupported schemaVersion ${String(parsedJsonTier1.schemaVersion)} (supported <= 1)`,
+      );
+    }
     if (Number.isInteger(parsedJsonTier1.authorityIncarnation)) {
       tier1ObservedIncarnation = parsedJsonTier1.authorityIncarnation;
     }
@@ -1458,45 +1496,62 @@ export async function restoreWholeSystemBackup({
     restoredPaths.artifactStoreDir = artDir;
   }
 
-  // 4. Restore Tier 3 local-only bare Working Wiki from verified git bundle (zero remotes!).
+  // 4. Restore Tier 3 local-only bare Working Wiki into a fresh staged repo bound to the manifest branch,
+  //    verify exact headOid, and swap cleanly into place (preventing partial overwrite failures!).
   let tier3RestoredHead = null;
   if (manifest.tier3?.included) {
     const wikiDir = join(absTarget, 'working-wiki.git');
-    ensurePrivateDir(wikiDir);
-    const wiki = openWorkingWiki(wikiDir);
-    if (!manifest.tier3.empty && payloads.tier3BundleB64) {
-      const stageDir = mkdtempSync(join(absTarget, '.restore-wiki-'));
-      try {
-        const bundleFile = join(stageDir, 'wiki.bundle');
-        writeFilePrivateAtomic(bundleFile, Buffer.from(payloads.tier3BundleB64, 'base64'));
-        runGit(['bundle', 'verify', bundleFile], { cwd: wikiDir });
-        const headsOut = runGit(['bundle', 'list-heads', bundleFile], { cwd: wikiDir }).stdout.trim();
-        const firstLine = headsOut.split(/\r?\n/u)[0] || '';
-        const [bundleOid, bundleRef] = firstLine.trim().split(/\s+/u);
-        if (bundleOid !== manifest.tier3.headOid) {
-          throw new Error(`Restored Working Wiki bundle head mismatch: expected ${manifest.tier3.headOid}, got ${bundleOid}`);
+    const targetBranch = manifest.tier3.branch || 'refs/heads/main';
+    const stageWikiDir = join(absTarget, `.restore-wiki-repo-${randomBytes(4).toString('hex')}`);
+    ensurePrivateDir(stageWikiDir);
+    try {
+      const wiki = openWorkingWiki(stageWikiDir, { branch: targetBranch });
+      if (!manifest.tier3.empty && payloads.tier3BundleB64) {
+        const stageBundleDir = mkdtempSync(join(absTarget, '.restore-wiki-bundle-'));
+        try {
+          const bundleFile = join(stageBundleDir, 'wiki.bundle');
+          writeFilePrivateAtomic(bundleFile, Buffer.from(payloads.tier3BundleB64, 'base64'));
+          runGit(['bundle', 'verify', bundleFile], { cwd: stageWikiDir });
+          const headsOut = runGit(['bundle', 'list-heads', bundleFile], { cwd: stageWikiDir }).stdout.trim();
+          const firstLine = headsOut.split(/\r?\n/u)[0] || '';
+          const [bundleOid, bundleRef] = firstLine.trim().split(/\s+/u);
+          if (bundleOid !== manifest.tier3.headOid) {
+            throw new Error(`Restored Working Wiki bundle head mismatch: expected ${manifest.tier3.headOid}, got ${bundleOid}`);
+          }
+          runGit(['fetch', '--no-tags', bundleFile, `${bundleRef}:${targetBranch}`], { cwd: stageWikiDir });
+          runGit(['symbolic-ref', 'HEAD', targetBranch], { cwd: stageWikiDir });
+          wiki.assertLocalOnlyNoRemotes();
+          tier3RestoredHead = wiki.headOid();
+          if (tier3RestoredHead !== manifest.tier3.headOid) {
+            throw new Error(`Restored Working Wiki HEAD ${tier3RestoredHead} != manifest ${manifest.tier3.headOid}`);
+          }
+        } finally {
+          try { rmSync(stageBundleDir, { recursive: true, force: true }); } catch {}
         }
-        const targetBranch = manifest.tier3.branch || 'refs/heads/main';
-        runGit(['fetch', '--no-tags', bundleFile, `${bundleRef}:${targetBranch}`], { cwd: wikiDir });
-        runGit(['symbolic-ref', 'HEAD', targetBranch], { cwd: wikiDir });
-        wiki.assertLocalOnlyNoRemotes();
-        tier3RestoredHead = wiki.headOid();
-        if (tier3RestoredHead !== manifest.tier3.headOid) {
-          throw new Error(`Restored Working Wiki HEAD ${tier3RestoredHead} != manifest ${manifest.tier3.headOid}`);
-        }
-      } finally {
-        try { rmSync(stageDir, { recursive: true, force: true }); } catch {}
       }
+      if (existsSync(wikiDir)) {
+        rmSync(wikiDir, { recursive: true, force: true });
+      }
+      renameSync(stageWikiDir, wikiDir);
+    } catch (err) {
+      try { rmSync(stageWikiDir, { recursive: true, force: true }); } catch {}
+      throw err;
     }
     restoredPaths.wikiRepoDir = wikiDir;
   }
 
   // 5. Restore Session Logging SQLite catalog: require authoritative gap-covering verification
-  //    (verifiedAt >= restoredAt AND >= backupCreatedAt) so sessions deleted during the restore gap
-  //    are never resurrected; otherwise quarantine the catalog!
+  //    (verifiedAt >= restoredAt AND >= backupCreatedAt) AND verify deletion/watermark tables exist
+  //    when applying deletion evidence; otherwise retire any live catalog and quarantine!
   let sessionLogPolicyResult = null;
   let sessionLogQuarantined = false;
   if (manifest.sessionLogging?.included) {
+    const slOut = join(absTarget, 'session-logging.sqlite');
+    const retireExistingLiveSessionLog = () => {
+      for (const p of [slOut, `${slOut}-wal`, `${slOut}-shm`]) {
+        if (existsSync(p)) rmSync(p, { force: true });
+      }
+    };
     const verifiedAtMs = typeof currentRetentionEvidence?.verifiedAt === 'string'
       ? Date.parse(currentRetentionEvidence.verifiedAt)
       : NaN;
@@ -1507,74 +1562,87 @@ export async function restoreWholeSystemBackup({
       && verifiedAtMs >= nowMs
       && (!Number.isFinite(backupTsMs) || verifiedAtMs >= backupTsMs),
     );
+    let quarantineReason = hasVerifiedEvidence ? null : 'current-retention-evidence-unverified';
     if (hasVerifiedEvidence) {
       const DatabaseSync = await getDatabaseSync();
-      const slOut = join(absTarget, 'session-logging.sqlite');
-      writeFilePrivateAtomic(slOut, Buffer.from(payloads.sessionLogSqliteB64, 'base64'));
+      const slStage = join(absTarget, `.restore-sl-${randomBytes(4).toString('hex')}.sqlite`);
+      writeFilePrivateAtomic(slStage, Buffer.from(payloads.sessionLogSqliteB64, 'base64'));
       const effectiveRetentionDays = Number.isInteger(currentRetentionEvidence.retentionDays) && currentRetentionEvidence.retentionDays >= 1
         ? Math.min(currentRetentionEvidence.retentionDays, manifest.sessionLogging.retentionDays || 90)
         : (manifest.sessionLogging.retentionDays || 90);
-      const db = new DatabaseSync(slOut);
+      const db = new DatabaseSync(slStage);
       try {
-        db.exec('BEGIN IMMEDIATE');
-        if (Array.isArray(currentRetentionEvidence.extraTombstones) && currentRetentionEvidence.extraTombstones.length > 0) {
-          const hasTomb = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tombstones'").get());
-          if (hasTomb) {
-            const stmt = db.prepare(`
-              INSERT INTO tombstones (scope_key, session_id, deleted_at, reason) VALUES (?, ?, ?, ?)
-              ON CONFLICT(scope_key, session_id) DO NOTHING
-            `);
-            for (const tb of currentRetentionEvidence.extraTombstones) {
-              if (tb && typeof tb.sessionId === 'string') {
-                stmt.run(tb.scopeKey || 'default', tb.sessionId, tb.deletedAt || restoredAt, tb.reason || 'post-backup-delete');
+        const hasTomb = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tombstones'").get());
+        const hasWm = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='retention_watermarks'").get());
+        const needTomb = Array.isArray(currentRetentionEvidence.extraTombstones) && currentRetentionEvidence.extraTombstones.length > 0;
+        const needWm = Array.isArray(currentRetentionEvidence.watermarks) && currentRetentionEvidence.watermarks.length > 0;
+        if ((needTomb && !hasTomb) || (needWm && !hasWm)) {
+          quarantineReason = 'missing-deletion-evidence-tables';
+        } else {
+          db.exec('BEGIN IMMEDIATE');
+          try {
+            if (needTomb) {
+              const stmt = db.prepare(`
+                INSERT INTO tombstones (scope_key, session_id, deleted_at, reason) VALUES (?, ?, ?, ?)
+                ON CONFLICT(scope_key, session_id) DO NOTHING
+              `);
+              for (const tb of currentRetentionEvidence.extraTombstones) {
+                if (tb && typeof tb.sessionId === 'string') {
+                  stmt.run(tb.scopeKey || 'default', tb.sessionId, tb.deletedAt || restoredAt, tb.reason || 'post-backup-delete');
+                }
               }
             }
-          }
-        }
-        if (Array.isArray(currentRetentionEvidence.watermarks) && currentRetentionEvidence.watermarks.length > 0) {
-          const hasWm = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='retention_watermarks'").get());
-          if (hasWm) {
-            const stmtWm = db.prepare(`
-              INSERT INTO retention_watermarks (scope_key, expired_before_ts, budget_evicted_through_ts, updated_at)
-              VALUES (?, ?, ?, ?)
-              ON CONFLICT(scope_key) DO UPDATE SET
-                expired_before_ts = CASE
-                  WHEN excluded.expired_before_ts IS NULL THEN retention_watermarks.expired_before_ts
-                  WHEN retention_watermarks.expired_before_ts IS NULL OR excluded.expired_before_ts > retention_watermarks.expired_before_ts
-                  THEN excluded.expired_before_ts ELSE retention_watermarks.expired_before_ts END,
-                budget_evicted_through_ts = CASE
-                  WHEN excluded.budget_evicted_through_ts IS NULL THEN retention_watermarks.budget_evicted_through_ts
-                  WHEN retention_watermarks.budget_evicted_through_ts IS NULL OR excluded.budget_evicted_through_ts > retention_watermarks.budget_evicted_through_ts
-                  THEN excluded.budget_evicted_through_ts ELSE retention_watermarks.budget_evicted_through_ts END,
-                updated_at = excluded.updated_at
-            `);
-            for (const wm of currentRetentionEvidence.watermarks) {
-              if (wm && typeof wm.scopeKey === 'string') {
-                stmtWm.run(wm.scopeKey, wm.expiredBeforeTs || null, wm.budgetEvictedThroughTs || null, restoredAt);
+            if (needWm) {
+              const stmtWm = db.prepare(`
+                INSERT INTO retention_watermarks (scope_key, expired_before_ts, budget_evicted_through_ts, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(scope_key) DO UPDATE SET
+                  expired_before_ts = CASE
+                    WHEN excluded.expired_before_ts IS NULL THEN retention_watermarks.expired_before_ts
+                    WHEN retention_watermarks.expired_before_ts IS NULL OR excluded.expired_before_ts > retention_watermarks.expired_before_ts
+                    THEN excluded.expired_before_ts ELSE retention_watermarks.expired_before_ts END,
+                  budget_evicted_through_ts = CASE
+                    WHEN excluded.budget_evicted_through_ts IS NULL THEN retention_watermarks.budget_evicted_through_ts
+                    WHEN retention_watermarks.budget_evicted_through_ts IS NULL OR excluded.budget_evicted_through_ts > retention_watermarks.budget_evicted_through_ts
+                    THEN excluded.budget_evicted_through_ts ELSE retention_watermarks.budget_evicted_through_ts END,
+                  updated_at = excluded.updated_at
+              `);
+              for (const wm of currentRetentionEvidence.watermarks) {
+                if (wm && typeof wm.scopeKey === 'string') {
+                  stmtWm.run(wm.scopeKey, wm.expiredBeforeTs || null, wm.budgetEvictedThroughTs || null, restoredAt);
+                }
               }
             }
+            db.exec('COMMIT');
+          } catch (err) {
+            db.exec('ROLLBACK');
+            throw err;
           }
         }
-        db.exec('COMMIT');
-      } catch (err) {
-        db.exec('ROLLBACK');
-        throw err;
       } finally {
         db.close();
       }
-      sessionLogPolicyResult = await enforceSessionLogDeletionPolicy(slOut, {
-        manifestSessionLog: { ...manifest.sessionLogging, retentionDays: effectiveRetentionDays },
-        nowMs,
-      });
-      restoredPaths.sessionLogDbPath = slOut;
-    } else {
+      if (!quarantineReason) {
+        sessionLogPolicyResult = await enforceSessionLogDeletionPolicy(slStage, {
+          manifestSessionLog: { ...manifest.sessionLogging, retentionDays: effectiveRetentionDays },
+          nowMs,
+        });
+        retireExistingLiveSessionLog();
+        renameSync(slStage, slOut);
+        restoredPaths.sessionLogDbPath = slOut;
+      } else {
+        try { rmSync(slStage, { force: true }); } catch {}
+      }
+    }
+    if (quarantineReason) {
+      retireExistingLiveSessionLog();
       const quarantinePath = join(absTarget, 'session-logging.quarantined.sqlite');
       writeFilePrivateAtomic(quarantinePath, Buffer.from(payloads.sessionLogSqliteB64, 'base64'));
       sessionLogQuarantined = true;
       restoredPaths.quarantinedSessionLogPath = quarantinePath;
       sessionLogPolicyResult = {
         quarantined: true,
-        reason: 'current-retention-evidence-unverified',
+        reason: quarantineReason,
       };
     }
   }
@@ -1812,6 +1880,20 @@ export async function resumeRestoredAutonomy({
 } = {}) {
   const absPath = resolve(recoveryStatePath);
   const state = JSON.parse(readFileSync(absPath, 'utf8'));
+  // Idempotent return when recovery has already completed and Gateway is active!
+  if (state.mode === 'active' && state.unattendedAutonomyPaused === false) {
+    return {
+      resumed: true,
+      alreadyResumed: true,
+      authorityIncarnation: state.freshAuthorityIncarnation,
+      resumedAt: state.resumedAt || null,
+      unpausedRoutines: 0,
+      unpausedTasks: 0,
+      skippedMergedTasks: 0,
+      overriddenDeltas: state.operatorOverrides || [],
+      recoveryState: state,
+    };
+  }
   const overrideSet = new Set(Array.isArray(operatorOverrides) ? operatorOverrides.map(String) : []);
 
   if (!state.priorGatewayStoppedOrFenced || !state.priorIncarnationGrantsRevoked) {
