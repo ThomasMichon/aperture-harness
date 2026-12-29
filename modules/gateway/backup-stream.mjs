@@ -48,10 +48,19 @@ export function describeSource(source) {
   return { sizeBytes: Buffer.isBuffer(source) ? source.length : source.size, sha256: hash.digest('hex') };
 }
 
-export function writeSource(path, source) {
+export function writeSource(path, source, expected = null) {
   const fd = openSync(path, 'wx', 0o600);
   try {
-    visitSource(source, bytes => writeAll(fd, bytes));
+    const hash = expected && createHash('sha256');
+    let size = 0;
+    visitSource(source, bytes => {
+      hash?.update(bytes);
+      size += bytes.length;
+      writeAll(fd, bytes);
+    });
+    if (expected && (size !== expected.sizeBytes || hash.digest('hex') !== expected.sha256)) {
+      throw new Error(`Artifact size or checksum mismatch for ${expected.sha256}`);
+    }
     fsyncSync(fd);
   } finally { closeSync(fd); }
 }

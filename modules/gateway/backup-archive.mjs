@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import { DEFAULT_MAX_OBJECT_BYTES, DEFAULT_STORE_BUDGET_BYTES, openArtifactStore } from './artifact-store.mjs';
 import { openWorkingWiki } from './working-wiki.mjs';
-import { acquireGatewayFileLock, assertNoInterruptedRestore } from './state-store.mjs';
+import { acquireGatewayFileLock, assertNoInterruptedRestore, resumeGuardPath } from './state-store.mjs';
 import { isInteractiveRecoveryTask, readTaskDispatch } from './state-work.mjs';
 import { openSessionLogCatalog } from '../session-logging/catalog.mjs';
 import { acknowledgeBatchReceipt, assertSafeMetadataId } from '../session-logging/ingest.mjs';
@@ -935,7 +935,7 @@ export async function createWholeSystemBackup({
   let jsonCutLock;
   let lastRenewal = 0;
   const nextStageFile = () => join(stage, `entry-${++entryId}`);
-  const store = source => {
+  const store = (source, expected = null) => {
     if (jsonCutLock && Date.now() - lastRenewal >= 5000) {
       jsonCutLock.assertOwnership();
       lastRenewal = Date.now();
@@ -943,7 +943,7 @@ export async function createWholeSystemBackup({
     stagedBytes += Buffer.isBuffer(source) ? source.length : source.size;
     if (stagedBytes > MAX_PACKED_BYTES) throw new Error('Whole-system backup exceeds the packed archive capacity');
     const path = nextStageFile();
-    writeSource(path, source);
+    writeSource(path, source, expected);
     return fileSource(path);
   };
   const storeBytes = bytes => packed ? (Buffer.isBuffer(bytes) ? store(bytes) : bytes) : bytes.toString('base64');
@@ -1032,8 +1032,9 @@ export async function createWholeSystemBackup({
     //    is guaranteed to be included in the pinned union, using transactional refs returned by pinForBackup!
     if (artStore && artCutPre) {
       artCutPost = artStore.pinForBackup(pinIdPost, { includeCache: false });
-      const combinedHashes = [...new Set([...(artCutPre.hashes || []), ...(artCutPost.hashes || [])])].sort();
-      const combinedHashSet = new Set(combinedHashes);
+      const objects = [...new Map([...artCutPre.objects, ...artCutPost.objects].map(obj => [obj.sha256, obj])).values()]
+        .sort((a, b) => a.sha256.localeCompare(b.sha256));
+      const combinedHashSet = new Set(objects.map(obj => obj.sha256));
       const postRefs = Array.isArray(artCutPost.refs) ? artCutPost.refs : [];
       const mergedRefMap = new Map();
       for (const r of [...artPreRefs, ...postRefs]) {
@@ -1041,34 +1042,20 @@ export async function createWholeSystemBackup({
         mergedRefMap.set(`${r.scopeKey}\0${r.sha256}`, r);
       }
       const refs = [...mergedRefMap.values()].sort((a, b) => a.scopeKey.localeCompare(b.scopeKey) || a.sha256.localeCompare(b.sha256));
-      const objects = [];
-      const refByHash = new Map();
-      for (const r of refs) {
-        if (!refByHash.has(r.sha256)) refByHash.set(r.sha256, r.scopeKey);
-      }
       let totalBytes = 0;
-      for (const hash of combinedHashes) {
-        const scope = refByHash.get(hash) || 'default';
-        let blobBytes = null;
-        const got = artStore.get(hash, { scopeKey: scope, verifyChecksum: true });
-        if (got) {
-          blobBytes = got.data;
+      for (const obj of objects) {
+        const hash = obj.sha256;
+        if (!SHA256_RE.test(hash)) throw new Error('Invalid hash in pinned Tier 2 artifact metadata');
+        const source = fileSource(join(resolve(artifactStoreDir), 'blobs', hash.slice(0, 2), hash.slice(2, 4), hash));
+        if (source.size !== obj.sizeBytes) throw new Error(`Pinned Tier 2 artifact size mismatch for ${hash}`);
+        if (packed) {
+          tier2BlobsB64[hash] = store(source, obj);
         } else {
-          // If a live reference was removed concurrently while our backup pin still protects the physical blob,
-          // read the pinned CAS object directly from disk and verify its SHA-256 checksum!
-          const directBlobPath = join(resolve(artifactStoreDir), 'blobs', hash.slice(0, 2), hash.slice(2, 4), hash);
-          if (existsSync(directBlobPath)) {
-            blobBytes = readFileSync(directBlobPath);
-          }
+          const bytes = readSource(source);
+          if (sha256Hex(bytes) !== hash) throw new Error(`Tier 2 artifact checksum mismatch during backup for ${hash}`);
+          tier2BlobsB64[hash] = storeBytes(bytes);
         }
-        if (!blobBytes) throw new Error(`Pinned Tier 2 artifact ${hash} could not be read for backup cut`);
-        const verifiedSha = sha256Hex(blobBytes);
-        if (verifiedSha !== hash) {
-          throw new Error(`Tier 2 artifact checksum mismatch during backup for ${hash}`);
-        }
-        objects.push({ sha256: hash, sizeBytes: blobBytes.length });
-        tier2BlobsB64[hash] = storeBytes(blobBytes);
-        totalBytes += blobBytes.length;
+        totalBytes += obj.sizeBytes;
       }
       tier2Meta = {
         included: true,
@@ -1368,6 +1355,7 @@ export async function shipBackupToSinks({
       } finally {
         rmSync(part, { force: true });
       }
+      syncDirectory(absDir);
 
       // Ignore unreadable archives: retention cannot determine where they belong.
       const pruned = [];
@@ -1515,13 +1503,9 @@ function restoreArchivedArtifacts({ stageDir, tier, blobMap, nowMs, limits }) {
       for (const ref of refs) {
         const ttlSec = ref.expiresAt ? Math.floor((Date.parse(ref.expiresAt) - nowMs) / 1000) : null;
         if (ttlSec !== null && (!Number.isFinite(ttlSec) || ttlSec <= 0)) continue;
-        data ??= readSource(payloadSource(blobMap[object.sha256]));
+        data ??= payloadSource(blobMap[object.sha256]);
         const scopeKey = ref.scopeKey || 'default';
-        const put = store.put(data, { scopeKey, mediaType: ref.mediaType || 'application/octet-stream', ttlSec });
-        const verified = store.get(object.sha256, { scopeKey, verifyChecksum: true });
-        if (put.sha256 !== object.sha256 || !verified?.data.equals(data)) {
-          throw new Error(`Restored Tier 2 artifact verification failed for ${object.sha256}`);
-        }
+        store.putVerifiedSource(data, object, { scopeKey, mediaType: ref.mediaType || 'application/octet-stream', ttlSec });
         any = true;
       }
       if (any) restored++;
@@ -2790,7 +2774,7 @@ async function restoreVerifiedWholeSystemBackup({
   writeFilePrivateAtomic(recoveryStage, JSON.stringify(recoveryState, null, 2));
   stagedPublications.push({
     stagePath: recoveryStage, targetPath: recoveryPath,
-    retireTargets: [join(absTarget, '.resume-transition.json')],
+    retireTargets: [join(absTarget, '.resume-transition.json'), resumeGuardPath(existingJsonPath)],
   });
   restoredPaths.recoveryStatePath = recoveryPath;
 
@@ -3150,9 +3134,27 @@ export async function resumeRestoredAutonomy({
   if (existsSync(transitionMarker)) {
     throw new Error(`Cannot resume restored autonomy: incomplete restore transition journal "${transitionMarker}" detected`);
   }
-  const existingResumeMarker = join(dirname(absPath), '.resume-transition.json');
-  if (existsSync(existingResumeMarker)) {
-    throw new Error(`Cannot resume restored autonomy: interrupted resume transition journal "${existingResumeMarker}" detected; repair before resuming`);
+  const resumeDir = dirname(absPath);
+  const resumeTransitionPath = join(resumeDir, '.resume-transition.json');
+  if (existsSync(resumeTransitionPath)) {
+    throw new Error(`Cannot resume restored autonomy: interrupted resume transition journal "${resumeTransitionPath}" detected; repair before resuming`);
+  }
+  const tier1Path = state.tier1Path && state.tier1BackendKind !== 'postgres'
+    ? resolve(resumeDir, state.tier1Path) : state.tier1Path;
+  const guardPath = tier1Path && state.tier1BackendKind === 'json' && dirname(tier1Path) !== resumeDir
+    ? resumeGuardPath(tier1Path) : null;
+  const clearGuard = () => {
+    rmSync(guardPath, { force: true });
+    syncDirectory(dirname(guardPath));
+  };
+  if (guardPath && existsSync(guardPath)) {
+    const guard = JSON.parse(readFileSync(guardPath, 'utf8'));
+    if (guard.recoveryStatePath !== absPath || guard.recoveryEpochId !== state.recoveryEpochId) {
+      throw new Error(`Cannot resume restored autonomy: Tier 1 resume guard belongs to another recovery: "${guardPath}"`);
+    }
+    // The journal was durably removed before guard cleanup. Complete interrupted cleanup.
+    syncDirectory(resumeDir);
+    clearGuard();
   }
   // Idempotent return ONLY when recovery has cleanly completed with no pending transition journal!
   if (state.mode === 'active' && state.unattendedAutonomyPaused === false) {
@@ -3204,10 +3206,9 @@ export async function resumeRestoredAutonomy({
   };
   const stagedRecoveryPath = `${absPath}.resume-${randomBytes(4).toString('hex')}.tmp`;
   const recoveryBackupPath = `${absPath}.prev-${randomBytes(4).toString('hex')}.bak`;
-  const resumeDir = dirname(absPath);
-  const resumeTransitionPath = join(resumeDir, '.resume-transition.json');
   let recoveryPublished = false;
   let tier1Committed = false;
+  let guardCreated = false;
   let stagedTier1Path = null;
   try {
   writeFilePrivateAtomic(stagedRecoveryPath, JSON.stringify(nextRecoveryState, null, 2));
@@ -3222,6 +3223,15 @@ export async function resumeRestoredAutonomy({
     recoveryBackupPath,
   }, null, 2));
   syncDirectory(resumeDir);
+  if (guardPath) {
+    const fd = openSync(guardPath, 'wx', 0o600);
+    guardCreated = true;
+    try {
+      writeFileSync(fd, JSON.stringify({ recoveryStatePath: absPath, recoveryEpochId: state.recoveryEpochId }));
+      fsyncSync(fd);
+    } finally { closeSync(fd); }
+    syncDirectory(dirname(guardPath));
+  }
 
   // Transition eligible restored Tier 1 routines & tasks out of `paused-for-recovery` while keeping
   // already-merged or closed PR tasks skipped and applying missed-tick policy through resume time!
@@ -3239,8 +3249,6 @@ export async function resumeRestoredAutonomy({
   let unpausedRoutines = 0;
   const skippedIncompatibleRecords = [];
   const SUPPORTED_RECORD_SCHEMA_VERSION = 1;
-  const tier1Path = state.tier1Path && state.tier1BackendKind !== 'postgres'
-    ? resolve(dirname(absPath), state.tier1Path) : state.tier1Path;
 
   const verifyCurrentRevision = () => {
     assertRecoveryOwnership();
@@ -3479,6 +3487,7 @@ export async function resumeRestoredAutonomy({
   syncDirectory(resumeDir);
   if (existsSync(resumeTransitionPath)) rmSync(resumeTransitionPath);
   syncDirectory(resumeDir);
+  if (guardCreated) clearGuard();
   try { rmSync(recoveryBackupPath, { force: true }); } catch {}
   return {
     resumed: true,
@@ -3511,6 +3520,7 @@ export async function resumeRestoredAutonomy({
           syncDirectory(resumeDir);
           rmSync(resumeTransitionPath, { force: true });
           syncDirectory(resumeDir);
+          if (guardCreated) clearGuard();
           rmSync(recoveryBackupPath, { force: true });
         } catch { /* Keep the backup if finalizing the rollback fails. */ }
       }

@@ -438,6 +438,8 @@ export function assertNoInterruptedRestore(...paths) {
   }
 }
 
+export const resumeGuardPath = statePath => `${statePath}.resume-guard`;
+
 /**
  * Streaming per-line NDJSON parser that enforces `maxLineBytes` strictly per line
  * (and on any incomplete line tail) without rejecting coalesced chunks of valid lines.
@@ -1198,7 +1200,8 @@ export function createGatewayStateStore({
     applyPagination,
   };
   const effectiveIsAutonomyPaused = () => {
-    if (resolvedPath && existsSync(join(dirname(resolvedPath), '.resume-transition.json'))) {
+    if (resolvedPath && (existsSync(join(dirname(resolvedPath), '.resume-transition.json'))
+      || existsSync(resumeGuardPath(resolvedPath)))) {
       return true;
     }
     return typeof isAutonomyPaused === 'function' ? Boolean(isAutonomyPaused()) : false;

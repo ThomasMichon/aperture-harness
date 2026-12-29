@@ -5,6 +5,7 @@ import {
 } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
+import { writeSource } from './backup-stream.mjs';
 
 let cachedDatabaseSync = null;
 function loadDatabaseSync() {
@@ -91,16 +92,13 @@ function fsyncDirBestEffort(dirPath) {
   }
 }
 
-function atomicWriteBlob(blobPath, dataBuf) {
+function atomicWriteBlob(blobPath, writeContents) {
   if (existsSync(blobPath)) return false;
   const parentDir = dirname(blobPath);
   ensurePrivateDir(parentDir);
   const tmp = `${blobPath}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`;
   try {
-    writeFileSync(tmp, dataBuf, { mode: 0o600, flag: 'wx' });
-    // Flush blob file data before atomic rename, then flush parent directory entries for crash durability.
-    const syncFd = openSync(tmp, 'r+');
-    try { fsyncSync(syncFd); } finally { closeSync(syncFd); }
+    writeContents(tmp);
     tightenPrivateFile(tmp);
     try {
       renameSync(tmp, blobPath);
@@ -240,7 +238,28 @@ export function openArtifactStore(rootDir, {
     return db.prepare('SELECT COALESCE(SUM(size_bytes), 0) AS bytes FROM blobs').get()?.bytes || 0;
   }
 
-  function put(data, {
+  function put(data, options) {
+    assertWritable();
+    const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
+    assertObjectSize(buf.length);
+    return putObject(sha256Hex(buf), buf.length, tmp => writeSource(tmp, buf), options);
+  }
+
+  function putVerifiedSource(source, { sha256, sizeBytes }, options) {
+    const hash = assertSha256(sha256);
+    if (!Number.isSafeInteger(sizeBytes) || sizeBytes < 0 || sizeBytes !== (Buffer.isBuffer(source) ? source.length : source.size)) {
+      throw new Error(`Artifact size mismatch for ${hash}`);
+    }
+    return putObject(hash, sizeBytes, tmp => writeSource(tmp, source, { sha256: hash, sizeBytes }), options);
+  }
+
+  function assertObjectSize(sizeBytes) {
+    if (sizeBytes > maxObjectBytes) {
+      throw new Error(`Artifact exceeds maxObjectBytes (${sizeBytes} > ${maxObjectBytes})`);
+    }
+  }
+
+  function putObject(hash, sizeBytes, writeContents, {
     scopeKey = 'default',
     mediaType = 'application/octet-stream',
     retentionClass = 'non-regenerable',
@@ -250,10 +269,7 @@ export function openArtifactStore(rootDir, {
     const safeScope = assertSafeScope(scopeKey);
     const safeMedia = assertMediaType(mediaType);
     const safeRet = assertRetentionClass(retentionClass);
-    const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
-    if (buf.length > maxObjectBytes) {
-      throw new Error(`Artifact exceeds maxObjectBytes (${buf.length} > ${maxObjectBytes})`);
-    }
+    assertObjectSize(sizeBytes);
     let expiresAt = null;
     if (ttlSec !== null && ttlSec !== undefined) {
       const n = Number(ttlSec);
@@ -261,7 +277,6 @@ export function openArtifactStore(rootDir, {
       expiresAt = new Date(nowMs() + Math.floor(n * 1000)).toISOString();
     }
 
-    const hash = sha256Hex(buf);
     const nowIso = currentIso();
     const targetPath = blobPathFor(hash);
 
@@ -280,18 +295,18 @@ export function openArtifactStore(rootDir, {
 
       // Enforce admission budget uniformly BEFORE checking global blob presence so cross-scope
       // blob existence can never be probed through budget-exceeded vs success side channels.
-      if (!existingRef && totalStoredBytes() + buf.length > maxStoreBytes) {
-        throw new Error(`Artifact store budget exceeded (${totalStoredBytes() + buf.length} > ${maxStoreBytes})`);
+      if (!existingRef && totalStoredBytes() + sizeBytes > maxStoreBytes) {
+        throw new Error(`Artifact store budget exceeded (${totalStoredBytes() + sizeBytes} > ${maxStoreBytes})`);
       }
 
       const blobRow = db.prepare('SELECT sha256, size_bytes FROM blobs WHERE sha256 = ?').get(hash);
       if (!blobRow) {
-        atomicWriteBlob(targetPath, buf);
-        db.prepare('INSERT INTO blobs (sha256, size_bytes, created_at) VALUES (?, ?, ?)').run(hash, buf.length, nowIso);
+        atomicWriteBlob(targetPath, writeContents);
+        db.prepare('INSERT INTO blobs (sha256, size_bytes, created_at) VALUES (?, ?, ?)').run(hash, sizeBytes, nowIso);
       } else {
         // Deduplicate physical blob storage transparently without leaking cross-scope existence via `deduplicated`.
         if (!existsSync(targetPath)) {
-          atomicWriteBlob(targetPath, buf);
+          atomicWriteBlob(targetPath, writeContents);
         }
       }
 
@@ -327,7 +342,7 @@ export function openArtifactStore(rootDir, {
     return {
       sha256: hash,
       scopeKey: safeScope,
-      sizeBytes: buf.length,
+      sizeBytes,
       mediaType: effectiveMediaType,
       retentionClass: effectiveRetentionClass,
       expiresAt: effectiveExpiresAt,
@@ -481,6 +496,7 @@ export function openArtifactStore(rootDir, {
           pinnedCount: stored.length,
           totalBytes: stored.reduce((s, r) => s + r.size_bytes, 0),
           hashes: stored.map(r => r.sha256),
+          objects: stored.map(r => ({ sha256: r.sha256, sizeBytes: r.size_bytes })),
           refs: storedRefs,
         };
       }
@@ -527,6 +543,7 @@ export function openArtifactStore(rootDir, {
         pinnedCount: rows.length,
         totalBytes: rows.reduce((s, r) => s + r.size_bytes, 0),
         hashes: rows.map(r => r.sha256),
+        objects: rows.map(r => ({ sha256: r.sha256, sizeBytes: r.size_bytes })),
         refs,
       };
     } catch (err) {
@@ -681,6 +698,7 @@ export function openArtifactStore(rootDir, {
   return {
     get safeStartReadOnly() { return safeStartReadOnly; },
     put,
+    putVerifiedSource,
     stat,
     get,
     remove,

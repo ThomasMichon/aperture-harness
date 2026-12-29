@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,7 +10,8 @@ import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { openArtifactStore } from '../modules/gateway/artifact-store.mjs';
 import { openWorkingWiki } from '../modules/gateway/working-wiki.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
-import { createGatewayStateStore } from '../modules/gateway/state-store.mjs';
+import { createGatewayStateStore, resumeGuardPath } from '../modules/gateway/state-store.mjs';
+import { fileSource } from '../modules/gateway/backup-stream.mjs';
 import { dispatchStateRpc } from '../modules/gateway/state-service.mjs';
 import { openRelationalGatewayStore } from '../modules/gateway/pg-state-store.mjs';
 import { openSessionLogCatalog } from '../modules/session-logging/catalog.mjs';
@@ -1000,6 +1001,37 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     assert.equal(existsSync(outputPath), true);
   });
 
+  test('[os-boundary] directory sinks sync publication before pruning previous recovery points', async (t) => {
+    const dir = makeTmp('sink-publication-sync-');
+    const backupKey = randomBytes(32);
+    const fixture = (archiveId, createdAt) => encryptBackupEnvelope({}, { archiveId, createdAt, backupKey }).envelope;
+    const old = join(dir, 'old.apbk');
+    writeFileSync(old, fixture('old', '2026-01-01T00:00:00Z'));
+    const fs = createRequire(import.meta.url)('node:fs');
+    const original = { open: fs.openSync, fsync: fs.fsyncSync, close: fs.closeSync };
+    let fail = true;
+    const mocks = [
+      t.mock.method(fs, 'openSync', (path, ...args) => path === dir ? -1 : original.open(path, ...args)),
+      t.mock.method(fs, 'closeSync', fd => { if (fd !== -1) original.close(fd); }),
+      t.mock.method(fs, 'fsyncSync', fd => {
+        if (fd !== -1) return original.fsync(fd);
+        assert.deepEqual(readdirSync(dir).sort(), ['new.apbk', 'old.apbk']);
+        if (fail) throw Object.assign(new Error('Injected sink directory sync failure'), { code: 'EIO' });
+      }),
+    ];
+    syncBuiltinESMExports();
+    try {
+      const options = { archiveId: 'new', envelope: fixture('new', '2026-01-02T00:00:00Z'), backupKey, sinks: [{ dir, maxArchives: 1 }] };
+      await assert.rejects(shipBackupToSinks(options), { code: 'EIO' });
+      assert.equal(existsSync(old), true);
+      fail = false;
+      assert.deepEqual((await shipBackupToSinks(options))[0].pruned, ['old.apbk']);
+    } finally {
+      for (const mock of mocks) mock.mock.restore();
+      syncBuiltinESMExports();
+    }
+  });
+
   test('[os-boundary] corrupt newer archives cannot evict complete backups, and unlimited sinks skip existing archives', async (t) => {
     const dir = makeTmp('sink-integrity-');
     const backupKey = randomBytes(32);
@@ -1072,6 +1104,66 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     const targetDir = join(dir, 'truncated');
     await assert.rejects(restoreWholeSystemBackup({ archivePath: outputPath, backupKey, targetDir }), /truncated archive/iu);
     assert.equal(existsSync(targetDir), false);
+  });
+
+  test('[os-boundary] file-backed CAS capture and import read bounded chunks and reject corrupted payloads', async (t) => {
+    const dir = makeTmp('cas-bounded-copy-');
+    const backupKey = randomBytes(32);
+    const artifactStoreDir = join(dir, 'source');
+    const store = openArtifactStore(artifactStoreDir);
+    const bytes = randomBytes(2 * 1024 * 1024 + 7);
+    const { sha256 } = store.put(bytes);
+    store.close();
+    const objectPath = join(artifactStoreDir, 'blobs', sha256.slice(0, 2), sha256.slice(2, 4), sha256);
+    const expected = { sha256, sizeBytes: bytes.length };
+    const outputPath = join(dir, 'streamed.apbk');
+    const restoredStore = openArtifactStore(join(dir, 'restored'));
+    const fs = createRequire(import.meta.url)('node:fs');
+    const original = { open: fs.openSync, read: fs.readSync, readFile: fs.readFileSync, close: fs.closeSync };
+    const objectFds = new Set();
+    let bytesRead = 0;
+    const mocks = [
+      t.mock.method(fs, 'openSync', (path, ...args) => {
+        const fd = original.open(path, ...args);
+        if (path === objectPath) objectFds.add(fd);
+        return fd;
+      }),
+      t.mock.method(fs, 'closeSync', fd => { objectFds.delete(fd); original.close(fd); }),
+      t.mock.method(fs, 'readSync', (fd, buffer, offset, length, ...args) => {
+        if (objectFds.has(fd)) assert.ok(length <= 1024 * 1024, `Oversized CAS read: ${length}`);
+        const count = original.read(fd, buffer, offset, length, ...args);
+        if (objectFds.has(fd)) bytesRead += count;
+        return count;
+      }),
+      t.mock.method(fs, 'readFileSync', (path, ...args) => {
+        assert.notEqual(path, objectPath, 'CAS reads must not materialize an entire file');
+        return original.readFile(path, ...args);
+      }),
+    ];
+    syncBuiltinESMExports();
+    try {
+      await createWholeSystemBackup({ backupKey, artifactStoreDir, outputPath });
+      assert.equal(bytesRead, bytes.length);
+      restoredStore.putVerifiedSource(fileSource(objectPath), expected);
+      assert.equal(bytesRead, bytes.length * 2);
+      const bad = Buffer.from(bytes);
+      bad[0] ^= 1;
+      writeFileSync(objectPath, bad);
+      const wrongHash = createHash('sha256').update('another object').digest('hex');
+      assert.throws(() => restoredStore.putVerifiedSource(fileSource(objectPath), { ...expected, sha256: wrongHash }), /checksum mismatch/iu);
+      assert.equal(restoredStore.stat(wrongHash), null);
+      await assert.rejects(createWholeSystemBackup({
+        backupKey, artifactStoreDir, outputPath: join(dir, 'corrupt.apbk'),
+      }), /checksum mismatch/iu);
+      truncateSync(objectPath, bytes.length - 1);
+      await assert.rejects(createWholeSystemBackup({
+        backupKey, artifactStoreDir, outputPath: join(dir, 'short.apbk'),
+      }), /size mismatch/iu);
+    } finally {
+      for (const mock of mocks) mock.mock.restore();
+      syncBuiltinESMExports();
+      restoredStore.close();
+    }
   });
 
   test('[os-boundary] offline backup reclaims expired writer locks but rejects a live Hub', async () => {
@@ -1565,6 +1657,7 @@ assert "build" in commands and "stop" in commands, commands
     const fs = createRequire(import.meta.url)('node:fs');
     const original = { open: fs.openSync, fsync: fs.fsyncSync, close: fs.closeSync };
     const marker = join(targetDir, '.resume-transition.json');
+    const guard = resumeGuardPath(tier1Path);
     const dirs = new Map([[targetDir, -1], [tier1Dir, -2]]);
     const syncs = [];
     const mocks = [
@@ -1572,17 +1665,26 @@ assert "build" in commands and "stop" in commands, commands
       t.mock.method(fs, 'closeSync', fd => { if (fd >= 0) original.close(fd); }),
       t.mock.method(fs, 'fsyncSync', fd => {
         if (fd >= 0) return original.fsync(fd);
-        syncs.push([fd, existsSync(marker), readJson(paths.recoveryStatePath).mode, readJson(tier1Path).tasks.queued.status]);
+        const mode = readJson(paths.recoveryStatePath).mode;
+        syncs.push([fd, existsSync(marker), existsSync(guard), mode, readJson(tier1Path).tasks.queued.status]);
+        if (fd === -2 && mode === 'active' && existsSync(marker)) {
+          const offline = createGatewayStateStore({ statePath: tier1Path });
+          try {
+            assert.throws(() => offline.claimTask('queued', { owner: 'worker', machineId: 'worker-a' }), { code: 'recovery-paused' });
+          } finally { offline.close(); }
+        }
       }),
     ];
     syncBuiltinESMExports();
     try {
       assert.equal((await resumeRestoredAutonomy({ recoveryStatePath: paths.recoveryStatePath })).resumed, true);
       assert.deepEqual(syncs, [
-        [-1, true, 'safe-start-recovery', 'paused-for-recovery'],
-        [-2, true, 'active', 'queued'],
-        [-1, true, 'active', 'queued'],
-        [-1, false, 'active', 'queued'],
+        [-1, true, false, 'safe-start-recovery', 'paused-for-recovery'],
+        [-2, true, true, 'safe-start-recovery', 'paused-for-recovery'],
+        [-2, true, true, 'active', 'queued'],
+        [-1, true, true, 'active', 'queued'],
+        [-1, false, true, 'active', 'queued'],
+        [-2, false, false, 'active', 'queued'],
       ]);
     } finally {
       for (const mock of mocks) mock.mock.restore();
