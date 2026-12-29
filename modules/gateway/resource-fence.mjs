@@ -698,12 +698,22 @@ export function openResourceFence(dbPath = ':memory:', {
    * Synchronizes a host-side fence forward to a newer authoritative Gateway incarnation and/or
    * explicitly fenced resource keys received over an authenticated Hub control message.
    */
-  function syncFromAuthority({ authorityIncarnation, fencedResourceKeys = [] } = {}) {
+  function syncFromAuthority({
+    authorityIncarnation,
+    fencedResourceKeys = [],
+    fencedTargets = [],
+    expectedTokensByResource = null,
+  } = {}) {
     if (!Number.isInteger(authorityIncarnation) || authorityIncarnation < 1) {
       throw new Error(`Invalid authoritative authorityIncarnation: ${String(authorityIncarnation)}`);
     }
     const nowIso = currentIso();
     const fencedKeys = [];
+    const expectedMap = expectedTokensByResource instanceof Map
+      ? expectedTokensByResource
+      : (expectedTokensByResource && typeof expectedTokensByResource === 'object'
+        ? new Map(Object.entries(expectedTokensByResource))
+        : null);
     db.exec('BEGIN IMMEDIATE');
     try {
       const persisted = readPersistedIncarnation();
@@ -727,14 +737,36 @@ export function openResourceFence(dbPath = ':memory:', {
       } else {
         handleIncarnation = persisted;
       }
+      // Bind explicit fences to the reported containmentToken when supplied so delayed out-of-order
+      // sync replies for custody A can NEVER fence newly acquired custody B on the same workspace!
+      const tokenBoundTargets = new Map();
+      if (Array.isArray(fencedTargets)) {
+        for (const t of fencedTargets) {
+          if (t && typeof t.resourceKey === 'string' && t.resourceKey) {
+            tokenBoundTargets.set(t.resourceKey, typeof t.containmentToken === 'string' && t.containmentToken ? t.containmentToken : null);
+          }
+        }
+      }
       if (Array.isArray(fencedResourceKeys)) {
         for (const rk of fencedResourceKeys) {
           if (typeof rk !== 'string' || !rk) continue;
-          const res = db.prepare(`
-            UPDATE resource_custody
-            SET state = 'fenced-prior-incarnation', updated_at = ?
-            WHERE resource_key = ? AND state IN ('active', 'disconnect-grace')
-          `).run(nowIso, rk);
+          const boundToken = tokenBoundTargets.has(rk)
+            ? tokenBoundTargets.get(rk)
+            : (expectedMap ? (expectedMap.get(rk) || null) : null);
+          let res;
+          if (boundToken) {
+            res = db.prepare(`
+              UPDATE resource_custody
+              SET state = 'fenced-prior-incarnation', updated_at = ?
+              WHERE resource_key = ? AND containment_token = ? AND state IN ('active', 'disconnect-grace')
+            `).run(nowIso, rk, boundToken);
+          } else {
+            res = db.prepare(`
+              UPDATE resource_custody
+              SET state = 'fenced-prior-incarnation', updated_at = ?
+              WHERE resource_key = ? AND state IN ('active', 'disconnect-grace')
+            `).run(nowIso, rk);
+          }
           if (Number(res.changes) > 0 && !fencedKeys.includes(rk)) fencedKeys.push(rk);
         }
       }
@@ -750,7 +782,12 @@ export function openResourceFence(dbPath = ':memory:', {
     const safeMachine = assertSafeId(machineId, 'machineId').toLowerCase();
     const nowIso = currentIso();
     const fencedResourceKeys = [];
+    const fencedTargets = [];
     const acceptedKeys = [];
+    const pushFenced = (resourceKey, containmentToken = null) => {
+      if (!fencedResourceKeys.includes(resourceKey)) fencedResourceKeys.push(resourceKey);
+      fencedTargets.push({ resourceKey, containmentToken: typeof containmentToken === 'string' ? containmentToken : null });
+    };
     db.exec('BEGIN IMMEDIATE');
     try {
       const persisted = readPersistedIncarnation();
@@ -806,17 +843,17 @@ export function openResourceFence(dbPath = ':memory:', {
           const entryInc = Number(entry.authorityIncarnation);
           // Admit host custody ONLY when reported incarnation EXACTLY matches Hub's authoritative incarnation!
           if (!Number.isInteger(entryInc) || entryInc !== persisted) {
-            fencedResourceKeys.push(parsed.resourceKey);
+            pushFenced(parsed.resourceKey, entry.containmentToken);
             continue;
           }
           const existing = db.prepare('SELECT * FROM resource_custody WHERE resource_key = ?').get(parsed.resourceKey);
           if (existing && existing.state !== 'released') {
             if (existing.state === 'fenced-prior-incarnation' || existing.state === 'awaiting-machine') {
-              fencedResourceKeys.push(parsed.resourceKey);
+              pushFenced(parsed.resourceKey, entry.containmentToken);
               continue;
             }
             if (existing.owner_id !== entry.ownerId || existing.containment_token !== entry.containmentToken) {
-              fencedResourceKeys.push(parsed.resourceKey);
+              pushFenced(parsed.resourceKey, entry.containmentToken);
               continue;
             }
             // Same active owner reconnecting during grace -> restore active state within current incarnation.
@@ -865,17 +902,18 @@ export function openResourceFence(dbPath = ':memory:', {
       }
 
       const holds = db.prepare(`
-        SELECT resource_key, state, owner_id FROM resource_custody
+        SELECT resource_key, state, owner_id, containment_token FROM resource_custody
         WHERE machine_id = ? AND state IN ('awaiting-machine', 'fenced-prior-incarnation')
-      `).all(safeMachine).map(r => ({ resourceKey: r.resource_key, state: r.state, ownerId: r.owner_id }));
+      `).all(safeMachine).map(r => ({ resourceKey: r.resource_key, state: r.state, ownerId: r.owner_id, containmentToken: r.containment_token }));
       for (const h of holds) {
-        if (!fencedResourceKeys.includes(h.resourceKey)) fencedResourceKeys.push(h.resourceKey);
+        pushFenced(h.resourceKey, h.containmentToken);
       }
       db.exec('COMMIT');
       return {
         authorityIncarnation: persisted,
         acceptedKeys,
         fencedResourceKeys,
+        fencedTargets,
         holds,
       };
     } catch (err) {

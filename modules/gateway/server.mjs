@@ -437,15 +437,22 @@ export function createGatewayHub({
     return { ok: true };
   }
 
+  function isAllowedPrincipal(actor) {
+    if (Array.isArray(statePolicy?.allowedPrincipals) && statePolicy.allowedPrincipals.length > 0) {
+      return statePolicy.allowedPrincipals.includes(actor?.principal);
+    }
+    return true;
+  }
+
   function syncMachinePresence(targetMachineId) {
     if (!targetMachineId) return;
     const liveConns = [];
     for (const c of connections.values()) {
       if (c.authenticated && c.machineId === targetMachineId) liveConns.push(c);
     }
-    // Only the selected active authority reports global machine disconnects; a standby Hub must never
-    // place a healthy machine's resources into disconnect-grace during peer-restart overlap.
-    if (liveConns.length === 0 && activeResourceFence && !activeStateStore?.standby) {
+    // Only the selected active writable authority reports global machine disconnects; a standby or
+    // read-only Hub must never place a healthy machine's resources into disconnect-grace.
+    if (liveConns.length === 0 && activeResourceFence && !isStateRestricted()) {
       try { activeResourceFence.reportMachineDisconnect(targetMachineId); } catch {}
     }
     if (!activeStateStore || activeStateStore.closed || activeStateStore.readOnly) return;
@@ -1138,6 +1145,11 @@ export function createGatewayHub({
           res.end(JSON.stringify({ ok: false, code: 'unauthorized', message: authRes.message }));
           return;
         }
+        if (!isAllowedPrincipal(authRes.actor)) {
+          res.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: 'forbidden', message: 'Principal is not permitted to access Gateway custody state' }));
+          return;
+        }
         if (!activeResourceFence) {
           res.writeHead(404, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
           res.end(JSON.stringify({ ok: false, code: 'not-found', message: 'Resource fence not configured' }));
@@ -1160,9 +1172,9 @@ export function createGatewayHub({
           res.end(JSON.stringify({ ok: false, code: authRes.status === 403 ? 'forbidden' : 'unauthorized', message: authRes.message }));
           return;
         }
-        if (!canActorWriteState(authRes.actor, statePolicy)) {
+        if (!isAllowedPrincipal(authRes.actor) || !canActorWriteState(authRes.actor, statePolicy)) {
           res.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-          res.end(JSON.stringify({ ok: false, code: 'forbidden', message: 'Custody synchronization requires write permission' }));
+          res.end(JSON.stringify({ ok: false, code: 'forbidden', message: 'Custody synchronization requires permitted write permission' }));
           return;
         }
         if (!activeResourceFence || isStateRestricted()) {
@@ -1217,9 +1229,9 @@ export function createGatewayHub({
           res.end(JSON.stringify({ ok: false, code: authRes.status === 403 ? 'forbidden' : 'unauthorized', message: authRes.message }));
           return;
         }
-        if (!isAdminActor(authRes.actor, statePolicy)) {
+        if (!isAllowedPrincipal(authRes.actor) || !isAdminActor(authRes.actor, statePolicy)) {
           res.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-          res.end(JSON.stringify({ ok: false, code: 'forbidden', message: 'Issuing broker write grants requires admin role' }));
+          res.end(JSON.stringify({ ok: false, code: 'forbidden', message: 'Issuing broker write grants requires permitted admin role' }));
           return;
         }
         if (!activeWriteBroker || isStateRestricted()) {
@@ -1257,9 +1269,9 @@ export function createGatewayHub({
           res.end(JSON.stringify({ ok: false, code: authRes.status === 403 ? 'forbidden' : 'unauthorized', message: authRes.message }));
           return;
         }
-        if (!canActorWriteState(authRes.actor, statePolicy)) {
+        if (!isAllowedPrincipal(authRes.actor) || !canActorWriteState(authRes.actor, statePolicy)) {
           res.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-          res.end(JSON.stringify({ ok: false, code: 'forbidden', message: 'External write execution requires write permission' }));
+          res.end(JSON.stringify({ ok: false, code: 'forbidden', message: 'External write execution requires permitted write permission' }));
           return;
         }
         if (!activeWriteBroker || isStateRestricted()) {
@@ -1306,9 +1318,9 @@ export function createGatewayHub({
           res.end(JSON.stringify({ ok: false, code: authRes.status === 403 ? 'forbidden' : 'unauthorized', message: authRes.message }));
           return;
         }
-        if (!isAdminActor(authRes.actor, statePolicy)) {
+        if (!isAllowedPrincipal(authRes.actor) || !isAdminActor(authRes.actor, statePolicy)) {
           res.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-          res.end(JSON.stringify({ ok: false, code: 'forbidden', message: 'Reconciling unknown writes requires admin role' }));
+          res.end(JSON.stringify({ ok: false, code: 'forbidden', message: 'Reconciling unknown writes requires permitted admin role' }));
           return;
         }
         if (!activeWriteBroker || isStateRestricted()) {
@@ -1341,6 +1353,11 @@ export function createGatewayHub({
         if (!authRes.ok) {
           res.writeHead(authRes.status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
           res.end(JSON.stringify({ ok: false, code: 'unauthorized', message: authRes.message }));
+          return;
+        }
+        if (!isAllowedPrincipal(authRes.actor)) {
+          res.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: 'forbidden', message: 'Principal is not permitted to inspect broker intents' }));
           return;
         }
         if (!activeWriteBroker) {
@@ -1680,7 +1697,7 @@ export function createGatewayHub({
         syncMachinePresence(machineId);
       }
     }
-    if (activeResourceFence) {
+    if (activeResourceFence && !isStateRestricted()) {
       try { activeResourceFence.evaluatePartitions(); } catch {}
     }
     if (browserAuthHandler && (activeAhpProxies.size > 0 || activeSseClients.size > 0)) {

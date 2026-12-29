@@ -83,11 +83,35 @@ export function createVenueProcessBoundary({
   let closed = false;
   let lastTerminationError = null;
 
+  function isProcessGroupLeader(pid) {
+    if (platform === 'win32') return false;
+    try {
+      process.kill(-pid, 0);
+      return true;
+    } catch (err) {
+      return err?.code !== 'ESRCH';
+    }
+  }
+
+  let containmentUnverifiedReason = null;
+
+  function markContainmentUnverified(reason) {
+    containmentUnverifiedReason = String(reason || 'containment-unverified');
+  }
+
   function registerPid(pid, { asProcessGroup = platform !== 'win32', child = null } = {}) {
     if (!Number.isInteger(pid) || pid <= 0) {
       throw new Error(`Invalid PID for process boundary "${id}": ${String(pid)}`);
     }
-    const rec = { pid, asProcessGroup: Boolean(asProcessGroup && platform !== 'win32'), child, exited: false };
+    const wantGroup = Boolean(asProcessGroup && platform !== 'win32');
+    // On POSIX, refuse registering a non-group-leader PID as a process-group boundary so
+    // whole-tree termination can NEVER falsely certify stopped while descendants survive!
+    if (wantGroup && !isProcessGroupLeader(pid)) {
+      throw new Error(
+        `Cannot register PID ${pid} as a POSIX process-group boundary "${id}": process is not a process-group leader (launch detached via spawnContained)`,
+      );
+    }
+    const rec = { pid, asProcessGroup: wantGroup, child, exited: false };
     entries.set(pid, rec);
     if (child && typeof child.once === 'function') {
       child.once('exit', () => { rec.exited = true; });
@@ -184,6 +208,9 @@ export function createVenueProcessBoundary({
     processGroupId = id,
     method = 'process-tree-exit',
   } = {}) {
+    if (containmentUnverifiedReason) {
+      throw new Error(`Cannot certify stop proof for "${id}": ${containmentUnverifiedReason}`);
+    }
     if (lastTerminationError) {
       throw new Error(`Cannot certify stop proof for "${id}": ${lastTerminationError}`);
     }
@@ -207,6 +234,7 @@ export function createVenueProcessBoundary({
   return {
     get boundaryId() { return id; },
     get closed() { return closed; },
+    markContainmentUnverified,
     registerPid,
     spawnContained,
     getLivePids,

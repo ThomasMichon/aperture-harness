@@ -1,6 +1,9 @@
 import { spawn } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, realpathSync } from 'node:fs';
-import { homedir, hostname } from 'node:os';
+import { createHash } from 'node:crypto';
+import {
+  closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync,
+} from 'node:fs';
+import { homedir, hostname, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { assertValidVenuePrefix } from '../gateway/state-ahp.mjs';
 import { openResourceFence } from '../gateway/resource-fence.mjs';
@@ -165,6 +168,7 @@ export function createWorktreeAllocator({
   platform = process.platform === 'win32' ? 'windows' : (process.platform === 'darwin' ? 'macos' : 'linux'),
   resourceFence = null,
   resourceFencePath = null,
+  hostFenceDir = null,
 } = {}) {
   if (!worktreesRoot || typeof worktreesRoot !== 'string') {
     throw new Error('createWorktreeAllocator requires worktreesRoot');
@@ -179,6 +183,61 @@ export function createWorktreeAllocator({
   const ownsResourceFence = !resourceFence;
   const activeFence = resourceFence || openResourceFence(resourceFencePath || ':memory:');
   const pendingHubReleases = [];
+  const resolvedHostFenceDir = resolve(hostFenceDir || join(tmpdir(), 'aperture-host-custody-locks'));
+  const heldHostLocks = new Map(); // resourceKey -> { lockPath, ownerId, containmentToken }
+
+  function hostLockPathFor(resourceKey) {
+    const hash = createHash('sha256').update(resourceKey, 'utf8').digest('hex').slice(0, 32);
+    return join(resolvedHostFenceDir, `${hash}.lock`);
+  }
+
+  function acquireHostWorkspaceLock(resourceKey, ownerId, containmentToken) {
+    mkdirSync(resolvedHostFenceDir, { recursive: true, mode: 0o700 });
+    const lockPath = hostLockPathFor(resourceKey);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const fd = openSync(lockPath, 'wx', 0o600);
+        try {
+          writeFileSync(fd, JSON.stringify({
+            pid: process.pid,
+            machineId,
+            resourceKey,
+            ownerId,
+            containmentToken,
+            acquiredAt: new Date().toISOString(),
+          }), 'utf8');
+        } finally {
+          closeSync(fd);
+        }
+        heldHostLocks.set(resourceKey, { lockPath, ownerId, containmentToken });
+        return lockPath;
+      } catch (err) {
+        if (err?.code !== 'EEXIST') throw err;
+        let holder = null;
+        try { holder = JSON.parse(readFileSync(lockPath, 'utf8')); } catch {}
+        let alive = false;
+        if (Number.isInteger(holder?.pid) && holder.pid > 0) {
+          try { process.kill(holder.pid, 0); alive = true; } catch (e) { alive = e?.code === 'EPERM'; }
+        }
+        if (!alive && attempt === 0) {
+          try { rmSync(lockPath, { force: true }); } catch {}
+          continue;
+        }
+        throw new StateStoreError(
+          'custody-conflict',
+          `Workspace "${resourceKey}" is already exclusively held on this host by allocator PID ${holder?.pid ?? 'unknown'} (owner "${holder?.ownerId ?? 'unknown'}")`,
+        );
+      }
+    }
+  }
+
+  function releaseHostWorkspaceLock(resourceKey, containmentToken = null) {
+    const held = heldHostLocks.get(resourceKey);
+    if (!held) return;
+    if (containmentToken && held.containmentToken !== containmentToken) return;
+    heldHostLocks.delete(resourceKey);
+    try { rmSync(held.lockPath, { force: true }); } catch {}
+  }
 
   function acquireWorkspaceCustody(venueId, workspacePath, processBoundary) {
     const resolvedWs = existsSync(workspacePath) ? realpathSync(workspacePath) : resolve(workspacePath);
@@ -188,6 +247,21 @@ export function createWorktreeAllocator({
       ownerKind: 'worker',
       processGroupId: processBoundary.boundaryId,
     });
+    try {
+      acquireHostWorkspaceLock(res.custody.resourceKey, venueId, res.custody.containmentToken);
+    } catch (lockErr) {
+      // Roll back local DB custody immediately if another allocator on this host already owns the workspace!
+      try {
+        const proof = processBoundary.verifyStopped({
+          containmentToken: res.custody.containmentToken,
+          authorityIncarnation: res.custody.authorityIncarnation,
+          processGroupId: res.custody.processGroupId,
+          method: 'pre-launch-rollback',
+        });
+        activeFence.releaseCustody({ resource: res.custody.resourceKey, ownerId: venueId, proofOfStop: proof });
+      } catch {}
+      throw lockErr;
+    }
     return res.custody;
   }
 
@@ -235,6 +309,7 @@ export function createWorktreeAllocator({
       ownerId: custody.ownerId,
       proofOfStop,
     });
+    releaseHostWorkspaceLock(custody.resourceKey, custody.containmentToken);
     pendingHubReleases.push({ resourceKey: custody.resourceKey, proofOfStop });
     return proofOfStop;
   }
@@ -658,6 +733,10 @@ export function createWorktreeAllocator({
           settledProof,
           ...(req.ttlMs !== undefined ? { ttlMs: req.ttlMs } : {}),
         });
+        if (entry?.custody && settledProof) {
+          releaseHostWorkspaceLock(entry.custody.resourceKey, entry.custody.containmentToken);
+          pendingHubReleases.push({ resourceKey: entry.custody.resourceKey, proofOfStop: settledProof });
+        }
         return { ok: true, ...res };
       }
       return { ok: false, code: 'unknown-op', message: `Unsupported allocator op: ${req.op}` };
@@ -836,6 +915,7 @@ export function createWorktreeAllocator({
       throw new Error('syncWithHubAuthority requires a syncFn callback');
     }
     const activeEntries = activeFence.listCustody({ state: 'active', machineId });
+    const sentTokensByResource = new Map(activeEntries.map(e => [e.resourceKey, e.containmentToken]));
     const releasesToSend = pendingHubReleases.splice(0, pendingHubReleases.length);
     let reply;
     try {
@@ -851,12 +931,15 @@ export function createWorktreeAllocator({
     }
     const authInc = Number(reply?.authorityIncarnation);
     const fencedKeys = Array.isArray(reply?.fencedResourceKeys) ? reply.fencedResourceKeys : [];
+    const fencedTargets = Array.isArray(reply?.fencedTargets) ? reply.fencedTargets : [];
     let syncOut = { authorityIncarnation: activeFence.authorityIncarnation, fencedResourceKeys: [] };
     if (Number.isInteger(authInc) && authInc >= 1) {
       try {
         syncOut = activeFence.syncFromAuthority({
           authorityIncarnation: authInc,
           fencedResourceKeys: fencedKeys,
+          fencedTargets,
+          expectedTokensByResource: sentTokensByResource,
         });
       } catch (err) {
         // Restore queued releases if the Hub reply was stale/rejected so no verified release is lost!
@@ -869,7 +952,9 @@ export function createWorktreeAllocator({
     const failedTerminations = [];
     for (const entry of [...managedVenues.values()]) {
       const stillValid = makeCustodyValidator(entry.custody)();
-      if (!stillValid || fencedSet.has(entry.custody?.resourceKey)) {
+      // Check per-custody validity (token-bound!) rather than raw resourceKey so a delayed sync reply
+      // for a previous owner on the same workspace never terminates a newly acquired replacement Venue!
+      if (!stillValid) {
         try {
           if (typeof entry.runtime?.dispose === 'function') await entry.runtime.dispose();
           await releaseWorkspaceCustody(entry.custody, entry.processBoundary, 'process-tree-exit');
@@ -879,8 +964,12 @@ export function createWorktreeAllocator({
           // Retain the managed Venue & held custody when shutdown cannot be verified!
           failedTerminations.push({ venueId: entry.venueId, error: err?.message || String(err) });
         }
-      } else if (Array.isArray(reply?.acceptedKeys) && reply.acceptedKeys.includes(entry.custody?.resourceKey)) {
-        // Renew bounded local mutation lease strictly after Hub acknowledges current authority sync!
+      } else if (
+        Array.isArray(reply?.acceptedKeys)
+        && reply.acceptedKeys.includes(entry.custody?.resourceKey)
+        && sentTokensByResource.get(entry.custody?.resourceKey) === entry.custody?.containmentToken
+      ) {
+        // Renew bounded local mutation lease strictly after Hub acknowledges this exact custody grant!
         try {
           activeFence.acquireWriteCustody({
             resource: entry.custody.resourceKey,

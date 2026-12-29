@@ -345,7 +345,13 @@ export async function startVenueRuntime({
     await venueSdk.start();
     const sdkPid = venueSdk?.process?.pid ?? venueSdk?.runtime?.pid ?? venueSdk?._process?.pid ?? null;
     if (Number.isInteger(sdkPid) && sdkPid > 0) {
-      boundary.registerPid(sdkPid, { asProcessGroup: process.platform !== 'win32' });
+      try {
+        boundary.registerPid(sdkPid, { asProcessGroup: process.platform !== 'win32' });
+      } catch (regErr) {
+        if (!toolPolicy.containerIsolated) {
+          boundary.markContainmentUnverified?.(regErr?.message || 'sdk-child-not-pgid-leader');
+        }
+      }
     }
 
     const listedTools = await venueSdk.rpc.tools.list({});
@@ -842,21 +848,24 @@ export async function startVenueRuntime({
           }
         }
 
-        // Enforce workspace filesystem & credential-path confinement on file/search tools.
+        // Enforce workspace filesystem & credential-path confinement on file/search tools,
+        // forwarding the validated canonical paths (never the raw unverified spelling) to tools.execute!
+        let safeToolArgs = parsedArgs;
         if (['view', 'grep', 'glob', 'edit', 'create'].includes(mapped.nativeName)) {
           try {
+            safeToolArgs = { ...parsedArgs };
             const pathFields = ['path', 'file_path', 'directory'];
             for (const key of pathFields) {
               if (typeof parsedArgs[key] === 'string' && parsedArgs[key].trim().length > 0) {
-                assertWorkspacePathSafe(parsedArgs[key], workspace);
+                safeToolArgs[key] = assertWorkspacePathSafe(parsedArgs[key], workspace);
               }
             }
             if (typeof parsedArgs.paths === 'string' && parsedArgs.paths.trim().length > 0) {
-              assertWorkspacePathSafe(parsedArgs.paths, workspace);
+              safeToolArgs.paths = assertWorkspacePathSafe(parsedArgs.paths, workspace);
             } else if (Array.isArray(parsedArgs.paths)) {
-              for (const p of parsedArgs.paths) {
-                if (typeof p === 'string' && p.trim().length > 0) assertWorkspacePathSafe(p, workspace);
-              }
+              safeToolArgs.paths = parsedArgs.paths.map(p => (
+                typeof p === 'string' && p.trim().length > 0 ? assertWorkspacePathSafe(p, workspace) : p
+              ));
             }
           } catch (pathErr) {
             ahp.dispatch(execReq.chat, {
@@ -879,7 +888,7 @@ export async function startVenueRuntime({
           try {
             const execRes = await venueSession.rpc.tools.execute({
               name: mapped.nativeName,
-              arguments: parsedArgs,
+              arguments: safeToolArgs,
               toolCallId: callId,
             });
             const text = typeof execRes?.textResultForLlm === 'string'
