@@ -671,6 +671,21 @@ export const CONTROL_OPERATIONS = Object.freeze([
     },
   },
   {
+    op: 'custody.release',
+    mcpName: 'aperture_custody_release',
+    mutating: true,
+    description: 'Release operator custody after confirming manual writers stopped and verifying the workspace boundary.',
+    inputSchema: {
+      type: 'object',
+      required: ['resourceKey', 'confirmStopped'],
+      properties: {
+        resourceKey: { type: 'string' },
+        venueId: { type: 'string' },
+        confirmStopped: { type: 'boolean' },
+      },
+    },
+  },
+  {
     op: 'custody.takeover',
     mcpName: 'aperture_custody_takeover',
     mutating: true,
@@ -3820,23 +3835,35 @@ export function createControlPlane({
           emitChange('fence.synced', { machineId: mId, authorityIncarnation: result.authorityIncarnation });
           break;
         }
+        case 'custody.release':
         case 'custody.takeover': {
-          if (!admin) throw new StateStoreError('forbidden', 'Taking workspace custody requires admin role');
+          const releasing = op === 'custody.release';
+          if (!admin) throw new StateStoreError('forbidden', 'Managing operator custody requires admin role');
           let operatorId;
           try { operatorId = assertCustodyOperatorId(actor.principal); }
           catch (err) { throw new StateStoreError('invalid-input', err.message); }
           if (store.readOnly || store.standby || isAuthorityRestricted?.()) {
-            throw new StateStoreError('standby-writer', 'Gateway authority admissions are closed; refusing custody takeover');
+            throw new StateStoreError('standby-writer', `Gateway authority admissions are closed; refusing ${op}`);
           }
           if (typeof params.resourceKey !== 'string' || !params.resourceKey.trim()) {
-            throw new StateStoreError('invalid-input', 'custody.takeover requires a canonical resourceKey');
+            throw new StateStoreError('invalid-input', `${op} requires a canonical resourceKey`);
           }
-          if (params.ttlMs !== undefined && (!Number.isSafeInteger(params.ttlMs) || params.ttlMs < 1000)) {
+          if (releasing && params.confirmStopped !== true) {
+            throw new StateStoreError('invalid-input', 'Confirm all operator workspace writers have stopped');
+          }
+          if (!releasing && params.ttlMs !== undefined && (!Number.isSafeInteger(params.ttlMs) || params.ttlMs < 1000)) {
             throw new StateStoreError('invalid-input', 'custody.takeover ttlMs must be an integer of at least 1000');
           }
           const custody = getResourceFence?.()?.getCustody(params.resourceKey);
-          if (!custody || custody.state === 'released') throw new StateStoreError('not-found', 'No held custody for the requested resource');
+          if (!custody || (!releasing && custody.state === 'released')) throw new StateStoreError('not-found', 'No held custody for the requested resource');
           assertMachineAuthorized(custody.machineId, actor, admin);
+          if (releasing && (custody.ownerKind !== 'operator' || custody.ownerId !== operatorId)) {
+            throw new StateStoreError('forbidden', 'Only the current operator can settle this workspace');
+          }
+          if (releasing && custody.state === 'released') {
+            result = { ok: true, released: true, deduplicated: true };
+            break;
+          }
           function matchesWorkspace(venue) {
             if (!venue?.workspace || venue.machineId?.trim().toLowerCase() !== custody.machineId) return false;
             try {
@@ -3867,14 +3894,16 @@ export function createControlPlane({
           const reply = await requestProviderJsonRpc({
             service, role, machineId: liveAllocator.machineId, actor, timeoutMs: 15_000,
             request: {
-              op: 'custody.takeover', resource: custody.resourceKey, operatorId,
+              op, resource: custody.resourceKey, operatorId,
               expectedContainmentToken: custody.containmentToken,
-              ...(params.ttlMs === undefined ? {} : { ttlMs: params.ttlMs }),
+              ...(releasing ? { confirmStopped: true } : (params.ttlMs === undefined ? {} : { ttlMs: params.ttlMs })),
             },
           });
-          if (reply?.ok !== true) throw new StateStoreError(reply?.code || 'takeover-failed', reply?.message || 'Allocator could not take custody');
+          if (reply?.ok !== true) {
+            throw new StateStoreError(reply?.code || 'custody-operation-failed', reply?.message || `Allocator could not complete ${op}`);
+          }
           result = reply;
-          if (!reply.deduplicated) emitChange('custody.taken-over', { resourceKey: custody.resourceKey, operatorId });
+          if (!reply.deduplicated) emitChange(releasing ? 'custody.released' : 'custody.taken-over', { resourceKey: custody.resourceKey, operatorId });
           break;
         }
         case 'broker.grant': {

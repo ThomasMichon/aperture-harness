@@ -115,6 +115,16 @@ export const WORKSPACE_FILE_TOOLS = [
 
 const helperPath = fileURLToPath(import.meta.url);
 
+export function workspaceFileSegments(root, path) {
+  const within = relative(root, resolve(root, path));
+  if (isAbsolute(within) || within === '..' || within.startsWith(`..${sep}`)) {
+    throw new Error('File path escapes the Venue workspace');
+  }
+  const segments = within ? within.split(sep) : [];
+  checkSegments([...resolve(root).split(sep).filter(Boolean), ...segments]);
+  return segments;
+}
+
 export function createWorkspaceFileTools(workspace, boundary) {
   const root = resolve(workspace);
   const rootSegments = root.split(sep).filter(Boolean);
@@ -132,10 +142,7 @@ export function createWorkspaceFileTools(workspace, boundary) {
   return {
     execute(name, args) {
       if (rootFd === null || typeof args?.path !== 'string' || !args.path.trim()) throw new Error('A workspace file path is required');
-      const absolute = resolve(root, args.path);
-      const path = relative(root, absolute);
-      if (isAbsolute(path) || path === '..' || path.startsWith('../')) throw new Error('File path escapes the Venue workspace');
-      const segments = path ? path.split('/') : [];
+      const segments = workspaceFileSegments(root, args.path);
       if (segments.length || name !== 'view') checkSegments(segments);
       const input = JSON.stringify({ name, segments, args });
       if (Buffer.byteLength(input) > 4 * MAX_BYTES) throw new Error('Workspace file request is too large');

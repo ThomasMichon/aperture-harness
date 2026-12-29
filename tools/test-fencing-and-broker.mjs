@@ -14,7 +14,7 @@ import {
   assertWorkspacePathSafe, buildVenueWorkerEnv, selectBoundarySafeNativeTools, startVenueRuntime,
 } from '../modules/ahp/venue-runtime.mjs';
 import { createLinuxVenueProcessBoundary, createVenueProcessBoundary } from '../modules/ahp/process-boundary.mjs';
-import { createWorkspaceFileTools, executeWorkspaceFileTool } from '../modules/ahp/workspace-file-tools.mjs';
+import { createWorkspaceFileTools, executeWorkspaceFileTool, workspaceFileSegments } from '../modules/ahp/workspace-file-tools.mjs';
 import { createHostWorkspaceLockManager, createWorktreeAllocator, defaultGitRunner, defaultVenueCustodyPath, resolveHostFenceDir, workspaceMountRoots } from '../modules/ahp/worktree-allocator.mjs';
 import { reserveStandaloneWorkspace } from '../modules/ahp/cli.mjs';
 import { attestCustodyReleases, createCustodyReleaseVerifier } from '../modules/gateway/custody-attestation.mjs';
@@ -201,6 +201,7 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
       const op = fence.operatorTakeover({
         resource: acq.custody.resourceKey,
         operatorId: 'operator-1',
+        processGroupId: 'operator-boundary',
         settledProof: stoppedProof(xfer.custody, 'operator-settled'),
       });
       assert.equal(op.custody.ownerKind, 'operator');
@@ -680,6 +681,7 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
         const interrupted = createHostWorkspaceLockManager({ hostFenceDir, machineId: 'box' });
         const staged = fence.operatorTakeover({
           resource: key, operatorId: 'operator-b', settledProof: { stopped: true, method: 'operator-settled' },
+          processGroupId: 'replacement-operator-boundary',
           beforeCommitFn(next) {
             interrupted.stageTransfer(key, takeover.custody.containmentToken, next.ownerId, next.containmentToken, { scope: 'gateway-a' });
           },
@@ -698,6 +700,62 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
         fence.close();
       }
     });
+
+  test('[os-boundary] operator custody survives restart and incarnation advance until verified release', async () => {
+    const dir = makeTmp('fence-operator-lifecycle-');
+    const workspace = join(dir, 'workspace');
+    mkdirSync(workspace);
+    const path = join(dir, 'custody.sqlite');
+    const fence = openResourceFence(path, { localMachineId: 'box' });
+    let stopped = true;
+    let recoveredBoundary;
+    const makeAllocator = () => createWorktreeAllocator({
+      machineId: 'box', worktreesRoot: join(dir, 'venues'), hostFenceDir: join(dir, 'locks'),
+      resourceFence: fence, custodyScope: 'gateway-a',
+      sources: [{ sourceId: 'repo', repo: 'example/repo', kind: 'static-dir', path: workspace }],
+      launchVenue: async () => ({ async dispose() {} }),
+      recoverProcessBoundary(boundaryId) {
+        recoveredBoundary = boundaryId;
+        return createVenueProcessBoundary({ boundaryId, verifyContainmentEmptyFn: () => stopped });
+      },
+    });
+    const initial = makeAllocator();
+    let replacement;
+    try {
+      assert.equal((await initial.handleAllocatorRpc({ op: 'venue.provision', sourceId: 'repo' })).ok, true);
+      const [worker] = fence.listCustody();
+      const resource = worker.resourceKey;
+      const result = await initial.handleAllocatorRpc({ op: 'custody.takeover', resource, operatorId: 'operator-a' });
+      assert.equal(result.ok, true, result.message);
+      assert.ok(result.custody.processGroupId);
+      assert.notEqual(result.custody.processGroupId, worker.processGroupId);
+      await initial.disposeAll();
+      fence.advanceIncarnation(2);
+      replacement = makeAllocator();
+      assert.equal(fence.getCustody(resource).state, 'fenced-prior-incarnation');
+      const release = {
+        op: 'custody.release', resource, operatorId: 'operator-a',
+        expectedContainmentToken: result.custody.containmentToken, confirmStopped: true,
+      };
+      assert.equal((await replacement.handleAllocatorRpc({ ...release, operatorId: 'operator-b' })).code, 'forbidden');
+      assert.equal((await replacement.handleAllocatorRpc({ ...release, confirmStopped: false })).code, 'invalid-input');
+      stopped = false;
+      assert.equal((await replacement.handleAllocatorRpc(release)).ok, false);
+      assert.equal(fence.getCustody(resource).state, 'fenced-prior-incarnation');
+      stopped = true;
+      const released = await replacement.handleAllocatorRpc(release);
+      assert.equal(released.ok, true, released.message);
+      assert.equal((await replacement.handleAllocatorRpc(release)).deduplicated, true);
+      assert.equal(recoveredBoundary, result.custody.processGroupId);
+      assert.equal(fence.getCustody(resource).state, 'released');
+      assert.ok(fence.listPendingHubReleases().some(r => r.containmentToken === result.custody.containmentToken));
+      assert.equal((await replacement.handleAllocatorRpc({ op: 'venue.provision', sourceId: 'repo' })).ok, true);
+    } finally {
+      await initial.disposeAll();
+      await replacement?.disposeAll();
+      fence.close();
+    }
+  });
 
   test('[os-boundary] standalone creation does not modify a held workspace and keeps its reservation until cleanup', () => {
     const dir = makeTmp('standalone-reserve-');
@@ -1070,6 +1128,14 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
     }
   });
 
+  test('workspace root and relative path are checked together for credential stores', () => {
+    const root = join(makeTmp('fence-combined-root-'), '.config');
+    for (const path of ['gh/hosts.yml', 'GH/hosts.yml', join(root, 'gh', 'hosts.yml')]) {
+      assert.throws(() => workspaceFileSegments(root, path), /credential boundary/u);
+    }
+    assert.deepEqual(workspaceFileSegments(root, 'editor/settings.json'), ['editor', 'settings.json']);
+  });
+
   test('descriptor file tools reject traversal and credential paths before touching the filesystem', () => {
     assert.throws(() => executeWorkspaceFileTool(-1, 'view', ['..', 'readme.txt'], {}), /relative file path/u);
     assert.throws(() => executeWorkspaceFileTool(-1, 'view', ['.git', 'config'], {}), /credential boundary/u);
@@ -1409,12 +1475,26 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
         assert.equal((await take(admin)).ok, true);
         const takeover = fence.operatorTakeover({
           resource: custody.resourceKey, operatorId: admin.principal, settledProof: stoppedProof(custody, 'operator-settled'),
+          processGroupId: 'operator-boundary',
         });
         assert.equal((await take(admin)).ok, true);
         assert.deepEqual(calls, [custody, takeover.custody].map(({ containmentToken }) => ({
           service: 'workspace-allocator', role: 'custodian', machineId: 'Box-A',
           request: { op: 'custody.takeover', resource: custody.resourceKey, operatorId: 'operator-a', expectedContainmentToken: containmentToken },
         })));
+        const release = (actor, confirmStopped) => plane.dispatch({
+          op: 'custody.release', params: { resourceKey: custody.resourceKey, confirmStopped },
+        }, actor);
+        assert.equal((await release({ ...admin, principal: 'operator-b' }, true)).code, 'forbidden');
+        assert.equal((await release(admin, false)).code, 'invalid-input');
+        assert.equal((await release(admin, true)).ok, true);
+        assert.deepEqual(calls.at(-1), {
+          service: 'workspace-allocator', role: 'custodian', machineId: 'Box-A',
+          request: {
+            op: 'custody.release', resource: custody.resourceKey, operatorId: 'operator-a',
+            expectedContainmentToken: takeover.custody.containmentToken, confirmStopped: true,
+          },
+        });
       } finally { fence.close(); }
   });
 

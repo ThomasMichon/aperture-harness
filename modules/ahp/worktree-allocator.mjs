@@ -809,6 +809,7 @@ export function createWorktreeAllocator({
   }
 
   const managedVenues = new Map(); // venueId -> { venueId, sourceId, prefix, workspace, branch, repo, codename, runtime }
+  const operatorBoundaries = new Map(); // containmentToken -> recoverable boundary
   const inFlightRehydrations = new Map(); // venueId -> Promise<record>
   const venueDetachGen = new Map(); // venueId -> monotonic detach generation to cancel stale startup reconciliations
   const completedIdempotency = new Map(); // `${owner}\0${key}` -> { fingerprint, response }
@@ -1326,6 +1327,37 @@ export function createWorktreeAllocator({
       if (req.op === 'custody.disconnect') {
         return { ok: true, ...activeFence.reportMachineDisconnect(req.machineId || machineId, req.graceMs !== undefined ? { graceMs: req.graceMs } : {}) };
       }
+      if (req.op === 'custody.release') {
+        const operatorId = assertCustodyOperatorId(req.operatorId);
+        if (req.confirmStopped !== true) throw new StateStoreError('invalid-input', 'Confirm all operator workspace writers have stopped');
+        const custody = activeFence.getCustody(req.resource);
+        if (!custody || custody.ownerKind !== 'operator' || custody.ownerId !== operatorId) {
+          throw new StateStoreError('forbidden', 'Only the current operator can settle this workspace');
+        }
+        if (req.expectedContainmentToken !== custody.containmentToken) {
+          throw new StateStoreError('custody-conflict', 'Workspace custody changed since release was requested');
+        }
+        settleHostTransfer(custody.resourceKey);
+        if (custody.state === 'released') {
+          hostLockManager.releaseRecovered(custody.resourceKey, custody.containmentToken);
+          operatorBoundaries.delete(custody.containmentToken);
+          return { ok: true, released: true, deduplicated: true };
+        }
+        hostLockManager.assertTransferAllowed(custody.resourceKey, custody.containmentToken, { managedLocally: true });
+        const localBoundary = operatorBoundaries.get(custody.containmentToken);
+        let proof;
+        if (localBoundary) {
+          await localBoundary.terminateAll();
+          proof = localBoundary.verifyStopped({ ...custody, method: 'operator-settled' });
+        } else {
+          proof = await recoverStoppedCustody(custody, 'operator-settled');
+        }
+        queueHubRelease(custody.resourceKey, proof);
+        activeFence.releaseCustody({ resource: custody.resourceKey, ownerId: operatorId, proofOfStop: proof });
+        hostLockManager.releaseRecovered(custody.resourceKey, custody.containmentToken);
+        operatorBoundaries.delete(custody.containmentToken);
+        return { ok: true, released: true };
+      }
       if (req.op === 'custody.takeover') {
         // Validate takeover inputs BEFORE disposing any live managed Venue or mutating custody!
         let operatorId;
@@ -1363,6 +1395,9 @@ export function createWorktreeAllocator({
             }
             return { ok: true, acquired: true, renewed: false, deduplicated: true, custody: existingCur };
           }
+          if (existingCur?.ownerKind === 'operator' && existingCur.state !== 'released') {
+            throw new StateStoreError('custody-conflict', 'Current operator must settle and release custody before another takeover');
+          }
           if (req.expectedContainmentToken && req.expectedContainmentToken !== expectedOldToken) {
             throw new StateStoreError('custody-conflict', 'Workspace custody changed since takeover was requested');
           }
@@ -1385,10 +1420,12 @@ export function createWorktreeAllocator({
         }
         let stagedKey = null;
         let res;
+        const operatorBoundary = createProcessBoundary({ venueId: `operator-${operatorId}` });
         try {
           res = activeFence.operatorTakeover({
             resource: targetResource,
             operatorId,
+            processGroupId: operatorBoundary.boundaryId,
             settledProof,
             recordReleaseOutbox: true,
             ...(req.ttlMs !== undefined ? { ttlMs: Number(req.ttlMs) } : {}),
@@ -1403,9 +1440,14 @@ export function createWorktreeAllocator({
               );
             },
           });
+        } catch (err) {
+          await operatorBoundary.terminateAll();
+          operatorBoundary.verifyStopped();
+          throw err;
         } finally {
           if (stagedKey) settleHostTransfer(stagedKey);
         }
+        operatorBoundaries.set(res.custody.containmentToken, operatorBoundary);
         // Forget the managed Venue ONLY AFTER custody takeover and host-lock transfer have both succeeded!
         if (entry) {
           managedVenues.delete(entry.venueId);

@@ -994,9 +994,10 @@ export function openResourceFence(dbPath = ':memory:', {
     };
   }
 
-  function operatorTakeover({ resource, operatorId, settledProof, ttlMs = 300_000, recordReleaseOutbox = false, beforeCommitFn = null } = {}) {
+  function operatorTakeover({ resource, operatorId, processGroupId, settledProof, ttlMs = 300_000, recordReleaseOutbox = false, beforeCommitFn = null } = {}) {
     const { resourceKey, machineId: safeMachine } = resolveKeyAndMachine(resource);
     const safeOp = assertCustodyOperatorId(operatorId);
+    const safeBoundary = assertSafeId(processGroupId, 'operator processGroupId');
     if (!Number.isFinite(ttlMs) || ttlMs < 1000) throw new Error('ttlMs must be >= 1000');
 
     const now = nowMs();
@@ -1030,13 +1031,13 @@ export function openResourceFence(dbPath = ':memory:', {
           resource_key, owner_id, owner_kind, machine_id, authority_incarnation,
           process_group_id, containment_token, state, acquired_at, lease_expires_at,
           disconnected_at, grace_until, updated_at
-        ) VALUES (?, ?, 'operator', ?, ?, NULL, ?, 'active', ?, ?, NULL, NULL, ?)
+        ) VALUES (?, ?, 'operator', ?, ?, ?, ?, 'active', ?, ?, NULL, NULL, ?)
         ON CONFLICT(resource_key) DO UPDATE SET
           owner_id = excluded.owner_id,
           owner_kind = 'operator',
           machine_id = excluded.machine_id,
           authority_incarnation = excluded.authority_incarnation,
-          process_group_id = NULL,
+          process_group_id = excluded.process_group_id,
           containment_token = excluded.containment_token,
           state = 'active',
           acquired_at = excluded.acquired_at,
@@ -1044,7 +1045,7 @@ export function openResourceFence(dbPath = ':memory:', {
           disconnected_at = NULL,
           grace_until = NULL,
           updated_at = excluded.updated_at
-      `).run(resourceKey, safeOp, safeMachine, persisted, containmentToken, nowIso, expIso, nowIso);
+      `).run(resourceKey, safeOp, safeMachine, persisted, safeBoundary, containmentToken, nowIso, expIso, nowIso);
 
       const saved = db.prepare('SELECT * FROM resource_custody WHERE resource_key = ?').get(resourceKey);
       const formatted = formatRow(saved);
