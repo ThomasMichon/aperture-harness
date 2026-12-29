@@ -1162,6 +1162,7 @@ export function createControlPlane({
   onEvent = null,
   getComputePoolStore = null,
   getComputeDriver = null,
+  assertComputeWritable = () => stateStore.assertWritable(),
   getForumStore = null,
   forumStoreError = null,
   getForumStoreError = () => forumStoreError,
@@ -4482,8 +4483,8 @@ export function createControlPlane({
           const pools = typeof getComputePoolStore === 'function' ? getComputePoolStore() : null;
           if (!pools) throw new StateStoreError('not-found', 'Compute pool store is not configured on this Gateway Hub');
           if (!admin) throw new StateStoreError('forbidden', 'compute.profiles.upsert requires admin role');
-          store.assertWritable();
-          result = pools.upsertProfile(params, { assertWritable: store.assertWritable });
+          assertComputeWritable();
+          result = pools.upsertProfile(params, { assertWritable: assertComputeWritable });
           emitChange('compute.profile.upserted', { profileId: result.profileId, tier: result.tier });
           break;
         }
@@ -4519,7 +4520,7 @@ export function createControlPlane({
             ...params,
             actor: actor.principal,
             operatorGrant: params.operatorGrant === true && admin,
-            assertWritable: store.assertWritable,
+            assertWritable: assertComputeWritable,
             resolveDriver: intent => {
               const { providerMachineId = null, driverRole = null, engine = null } = intent || {};
               if (providerMachineId) assertMachineAuthorized(providerMachineId, actor, admin);
@@ -4528,7 +4529,7 @@ export function createControlPlane({
               return driver;
             },
           });
-          store.assertWritable();
+          assertComputeWritable();
           const intentMachine = result.intent?.providerMachineId || computeProviderMachine(result.instance);
           if (intentMachine) assertMachineAuthorized(intentMachine, actor, admin);
           emitChange('compute.provisioned', { profileId: params.profileId, status: result.status });
@@ -4546,10 +4547,10 @@ export function createControlPlane({
           result = await pools.acquireExclusiveLease({
             ...params,
             ownerId: actor.principal,
-            assertWritable: store.assertWritable,
+            assertWritable: assertComputeWritable,
             stopPriorProcesses: typeof driver?.stopPriorProcesses === 'function' ? req => driver.stopPriorProcesses(req) : null,
           });
-          store.assertWritable();
+          assertComputeWritable();
           emitChange('compute.lease.exclusive', { instanceId: params.instanceId, leaseId: result.lease.leaseId });
           break;
         }
@@ -4565,12 +4566,12 @@ export function createControlPlane({
           result = await pools.acquireSubVenueLease({
             ...params,
             ownerId: actor.principal,
-            assertWritable: store.assertWritable,
+            assertWritable: assertComputeWritable,
             createSubVenue: typeof driver?.createSubVenue === 'function'
               && typeof (driver.releaseSubVenue ?? driver.deleteSubVenue) === 'function'
               ? req => driver.createSubVenue(req) : null,
           });
-          store.assertWritable();
+          assertComputeWritable();
           emitChange('compute.lease.subvenue', { instanceId: params.instanceId, leaseId: result.lease.leaseId });
           break;
         }
@@ -4583,11 +4584,11 @@ export function createControlPlane({
           const inst = pools.getInstance(lease.instanceId);
           const machineId = computeProviderMachine(inst);
           if (machineId) assertMachineAuthorized(machineId, actor, admin);
-          store.assertWritable();
+          assertComputeWritable();
           pools.registerLeaseProcess(params.leaseId, params.pid, {
             ownerId: actor.principal,
             fenceToken: params.fenceToken,
-            assertWritable: store.assertWritable,
+            assertWritable: assertComputeWritable,
           });
           result = { registered: true };
           break;
@@ -4613,13 +4614,13 @@ export function createControlPlane({
             ownerId: actor.principal,
             fenceToken: params.fenceToken,
             reportedPids: params.pids,
-            assertWritable: store.assertWritable,
+            assertWritable: assertComputeWritable,
             stopAttributablePids: typeof driver?.stopAttributablePids === 'function' ? req => driver.stopAttributablePids(req) : null,
             releaseSubVenue: typeof releaseSubVenue === 'function' ? req => releaseSubVenue.call(driver, req) : null,
             verifiesSubVenueCleanliness: driver?.verifiesSubVenueCleanliness === true,
             verifyExclusiveWorkspace: typeof driver?.verifyCustody === 'function' ? req => driver.verifyCustody(req) : null,
           });
-          store.assertWritable();
+          assertComputeWritable();
           emitChange('compute.lease.released', { leaseId: params.leaseId, disposable: result.disposable });
           break;
         }
@@ -4638,12 +4639,13 @@ export function createControlPlane({
           const driver = inst?.profileId ? getComputeDriver?.(inst.profileId, {
             actor, providerMachineId: machineId, driverRole: inst.metadata?.driverRole || null, engine: inst.engine,
           }) : null;
-          store.assertWritable();
+          assertComputeWritable();
           result = await pools.settleSubVenueCustody(params.custodyId, {
             reason: params.reason,
-            assertWritable: store.assertWritable,
+            assertWritable: assertComputeWritable,
             verifyCustody: typeof driver?.verifyCustody === 'function' ? req => driver.verifyCustody(req) : null,
           });
+          assertComputeWritable();
           emitChange('compute.custody.settled', { custodyId: params.custodyId });
           break;
         }

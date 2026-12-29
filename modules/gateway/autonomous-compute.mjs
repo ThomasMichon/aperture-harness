@@ -74,6 +74,8 @@ export function createLocalOciDriver({ engine, machineId, assertWritable, podman
     return {
       exists: true, state: item.State?.Running ? 'running' : 'stopped',
       instanceId: name, providerHandle: name, containerId: item.Id,
+      workspacePath: '/',
+      hasNoMounts: Array.isArray(item.Mounts) && item.Mounts.length === 0,
       ...(immutableImage.test(item.Config?.Image || '') ? { imageDigest: item.Config.Image } : {}),
     };
   }
@@ -90,6 +92,17 @@ export function createLocalOciDriver({ engine, machineId, assertWritable, podman
     providerMachineId: machineId,
     lookupByCorrelation,
     validateCreate,
+    async verifyCustody({ correlationId, instanceId, workspacePath, leaseId, fenceToken }) {
+      if (workspacePath !== '/' || instanceId !== nameFor(correlationId) || !leaseId || !fenceToken) {
+        return { workspaceClean: false };
+      }
+      const current = await lookupByCorrelation({ correlationId });
+      if (!current.exists || !current.hasNoMounts || !/^[a-f0-9]{64}$/u.test(current.containerId || '')) {
+        return { workspaceClean: false };
+      }
+      const { stdout } = await command(['diff', current.containerId]);
+      return { workspaceClean: typeof stdout === 'string' && !stdout.trim() };
+    },
     async stopAttributablePids({ correlationId, instanceId, leaseId, fenceToken, pids }) {
       if (instanceId !== nameFor(correlationId) || !leaseId || !fenceToken
         || !Array.isArray(pids) || !pids.every(pid => Number.isSafeInteger(pid) && pid > 0)) {

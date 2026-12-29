@@ -566,7 +566,7 @@ export function createWorktreeAllocator({
     if (typeof role === 'string' && role.trim()) activeVenueRole = role.trim();
   }
 
-  async function recoverComputeWorktree(req) {
+  async function findComputeWorktree(req) {
     const branch = computeWorktreeBranch(req.idempotencyKey);
     const { declared, repoPath } = resolveProvisionSource({ ...req, worktreeOnly: true });
     const repo = declared.repo || req.repo || basename(repoPath);
@@ -601,6 +601,13 @@ export function createWorktreeAllocator({
     if (!workspace) return null;
     const prefix = deriveVenuePrefix(declared.defaultPrefix || repoSlug);
     const venueId = `venue-${repoSlug}-${codename}`;
+    return { declared, repoPath, repoSlug, branch, workspace, repo, prefix, codename, venueId };
+  }
+
+  async function recoverComputeWorktree(req) {
+    const found = await findComputeWorktree(req);
+    if (!found) return null;
+    const { declared, repoPath, repoSlug, branch, workspace, repo, prefix, codename, venueId } = found;
     const entry = await rehydrateVenue({ venueId, sourceId: declared.sourceId, prefix, workspace, repo, branch, codename });
     if (!entry) return null;
     return {
@@ -610,6 +617,27 @@ export function createWorktreeAllocator({
       service: activeVenueService, role: activeVenueRole, worktreeAssetId: `wt-${repoSlug}-${codename}`,
       metadata: { allocatedBy: machineId, repoAnchor: repoPath, codename },
     };
+  }
+
+  async function verifyComputeWorkspace(req) {
+    const found = await findComputeWorktree(req);
+    if (!found || req.venueId !== found.venueId || req.branch !== found.branch || !req.leaseId || !req.fenceToken
+      || !Number.isSafeInteger(req.incarnation) || typeof req.workspacePath !== 'string' || !existsSync(req.workspacePath)
+      || relative(realpathSync(found.workspace), realpathSync(req.workspacePath)) !== '') {
+      return { ok: true, workspaceClean: false };
+    }
+    const status = await gitRunner([
+      '-C', found.workspace, '--no-optional-locks', 'status',
+      '--porcelain=v1', '-z', '--untracked-files=all', '--ignored=matching', '--ignore-submodules=none',
+    ]);
+    if (status.status !== 0 || status.stdout.length) return { ok: true, workspaceClean: false };
+    const branch = await gitRunner(['-C', found.workspace, 'symbolic-ref', 'HEAD']);
+    if (branch.status !== 0 || branch.stdout.trim() !== `refs/heads/${found.branch}`) return { ok: true, workspaceClean: false };
+    // The worktree branch itself is not evidence that its commits survive removal.
+    const unique = await gitRunner([
+      '-C', found.workspace, 'rev-list', '--count', 'HEAD', '--not', `--exclude=${found.branch}`, '--branches', '--remotes',
+    ]);
+    return { ok: true, workspaceClean: unique.status === 0 && unique.stdout.trim() === '0' };
   }
 
   async function handleAllocatorRpc(req) {
@@ -633,6 +661,9 @@ export function createWorktreeAllocator({
       if (req.op === 'venue.provision') {
         if (allocatorDraining) return drainingReply();
         return await trackAllocation(() => provision(req));
+      }
+      if (req.op === 'venue.verifyWorkspace') {
+        return await verifyComputeWorkspace(req);
       }
       if (req.op === 'venue.lookupProvisioned') {
         if (req.owner !== 'gateway-compute') {

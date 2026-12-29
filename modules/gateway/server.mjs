@@ -497,7 +497,11 @@ export function createGatewayHub({
 
   const MAX_COMPUTE_DRIVER_REPLY_BYTES = 128 * 1024;
 
-  const assertComputeWritable = () => activeStateStore?.assertWritable();
+  let maintenanceClosed = false;
+  function assertComputeWritable() {
+    if (maintenanceClosed) throw new StateStoreError('hub-closed', 'Compute effects are disabled while the Gateway Hub closes');
+    activeStateStore?.assertWritable();
+  }
 
   async function callComputeDriverProvider({
     service = 'compute-driver', role = null, machineId = null, actor = null, payload, timeoutMs = 30_000, requiredCapability = null,
@@ -647,6 +651,7 @@ export function createGatewayHub({
           ...resource,
           metadata: {
             venueId: venue.venueId,
+            sourceId: source.sourceId,
             workspace: venue.workspace,
             service: venue.metadata.service,
             role: venue.metadata.role,
@@ -658,6 +663,27 @@ export function createGatewayHub({
         providerMachineId: allocator.machineId,
         driverRole: routing.service === 'venue-allocator' && routing.role === 'provider'
           ? 'builtin-worktree' : `builtin-worktree:${routing.service}:${routing.role}`,
+        async verifyCustody(req) {
+          const instance = activeComputePoolStore.getInstance(req.instanceId);
+          const venueId = instance?.metadata?.venueId;
+          const venue = venueId ? activeStateStore?.getVenue(venueId) : null;
+          if (!venue || venue.machineId !== machineId || venue.workspace !== req.workspacePath
+            || venue.metadata?.branch !== instance.providerHandle) return { workspaceClean: false };
+          const isAttached = () => activeStateStore.listAttachments({ venueId })
+            .some(attachment => attachment.status === 'pending' || attachment.status === 'attached');
+          if (isAttached()) return { workspaceClean: false };
+          const source = sourceOnAllocator(venue.sourceId);
+          const reply = await call({
+            ...req,
+            ...sourceRequest(source),
+            op: 'venue.verifyWorkspace',
+            venueId,
+            branch: instance.providerHandle,
+            idempotencyKey: instance.correlationId,
+          });
+          assertComputeWritable();
+          return { workspaceClean: reply?.workspaceClean === true && !isAttached() };
+        },
         async create({ profile: template, correlationId }) {
           const { sourceId = template.profileId, baseRef } = template;
           const checkSource = latest => assertVenueSourceAllocatable(latest, actor, Boolean(actor && isAdminActor(actor, statePolicy)));
@@ -713,6 +739,10 @@ export function createGatewayHub({
     });
     return {
       ...driver,
+      verifyCustody: req => {
+        const instance = activeComputePoolStore.getInstance(req.instanceId);
+        return driver.verifyCustody({ ...req, correlationId: instance?.correlationId });
+      },
       stopAttributablePids: req => {
         const instance = activeComputePoolStore.getInstance(req.instanceId);
         return driver.stopAttributablePids({ ...req, correlationId: instance?.correlationId });
@@ -794,7 +824,7 @@ export function createGatewayHub({
 
   let computeReconcileInFlight = false;
   function runComputeProvisionalReconciliation() {
-    if (computeReconcileInFlight || !activeComputePoolStore) return;
+    if (maintenanceClosed || computeReconcileInFlight || !activeComputePoolStore) return;
     if (activeStateStore && (activeStateStore.closed || activeStateStore.standby || activeStateStore.readOnly)) return;
     const profileIds = activeComputePoolStore.listUnresolvedIntentProfileIds();
     if (profileIds.length === 0) return;
@@ -849,6 +879,7 @@ export function createGatewayHub({
       return activeComputePoolStore;
     },
     getComputeDriver: effectiveGetComputeDriver,
+    assertComputeWritable,
     getForumStore: () => activeForumStore || (!forumStoreError ? initializeForumStore() : null),
     getForumStoreError: () => forumStoreError,
     getArtifactStore: () => activeArtifactStore,
@@ -1914,7 +1945,6 @@ export function createGatewayHub({
 
   let moderatorSweepInFlight = false;
   let distillationInFlight = false;
-  let maintenanceClosed = false;
   let nextModeratorSweepAt = 0;
   function canRunMaintenance() {
     if (maintenanceClosed || !activeStateStore || activeStateStore.closed || activeStateStore.standby || activeStateStore.readOnly) return false;
