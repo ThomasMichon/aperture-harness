@@ -14,7 +14,7 @@ import {
   GATEWAY_STATE_PROTOCOL, GATEWAY_STATE_SERVICE, canActorWriteState, createGatewayStateStreamSession, isAdminActor,
 } from './state-service.mjs';
 import { createGatewayStateStore, StateStoreError } from './state-store.mjs';
-import { openComputePoolStore } from './compute-pools.mjs';
+import { ComputeCreateNotSentError, openComputePoolStore } from './compute-pools.mjs';
 import { AUTONOMOUS_OCI_ENGINES, computeWorktreeBranch, createLocalOciDriver } from './autonomous-compute.mjs';
 import { createArtifactApiHandler, openArtifactStore } from './artifact-store.mjs';
 import { createBrowserAuthHandler } from './browser-auth.mjs';
@@ -330,12 +330,18 @@ export function createGatewayHub({
 
   async function callComputeDriverProvider({
     service = 'compute-driver', role = null, machineId = null, actor = null, payload, timeoutMs = 30_000, requiredCapability = null,
-    beforeSend = null,
+    beforeSend = null, classifyPreSend = false,
   }) {
+    const preSendError = err => classifyPreSend ? new ComputeCreateNotSentError(err) : err;
     const callerActor = actor || { principal: hubMachineId, roles: ['admin'] };
-    const opened = await openHubStream({ service, role, machineId, actor: callerActor, timeoutMs, requiredCapability });
+    let opened;
+    try {
+      opened = await openHubStream({ service, role, machineId, actor: callerActor, timeoutMs, requiredCapability });
+    } catch (err) {
+      throw preSendError(err);
+    }
     if (!opened?.ok) {
-      throw new StateStoreError(opened?.code || 'driver-unavailable', opened?.message || `No live compute driver provider for "${service}"`);
+      throw preSendError(new StateStoreError(opened?.code || 'driver-unavailable', opened?.message || `No live compute driver provider for "${service}"`));
     }
     return new Promise((resolveCall, rejectCall) => {
       let settled = false;
@@ -374,13 +380,17 @@ export function createGatewayHub({
         if (buf.includes(0x0a)) parseReply(Buffer.concat(chunks));
       });
       opened.stream.onClose(() => { if (!settled) parseReply(Buffer.concat(chunks)); });
+      let requestBytes;
       try {
         assertComputeWritable();
         beforeSend?.();
-        opened.stream.write(Buffer.from(`${JSON.stringify(payload)}\n`, 'utf8'));
+        requestBytes = Buffer.from(`${JSON.stringify(payload)}\n`, 'utf8');
       } catch (err) {
-        finish(err);
+        finish(preSendError(err));
+        return;
       }
+      // A failed write may have sent bytes. Only errors before this point prove that no create was sent.
+      try { opened.stream.write(requestBytes); } catch (err) { finish(err); }
     });
   }
 
@@ -393,6 +403,16 @@ export function createGatewayHub({
       allowedMachines: Array.isArray(actor.allowedMachines) ? actor.allowedMachines : null,
     });
     return verdict.ok;
+  }
+
+  function assertComputeEngineAllowed(engine, machineId) {
+    if (!AUTONOMOUS_OCI_ENGINES.includes(engine)) return;
+    const machinePolicy = activeStateStore?.getMachine(machineId)?.metadata;
+    const layers = [statePolicy?.allowedEngines, statePolicy?.containerPolicy?.allowedEngines,
+      machinePolicy?.allowedEngines, machinePolicy?.containerPolicy?.allowedEngines];
+    if (layers.some(allowed => Array.isArray(allowed) && !allowed.includes(engine))) {
+      throw new StateStoreError('engine-disallowed', `The ${engine} engine is not permitted on machine "${machineId}"`);
+    }
   }
 
   function autonomousDriver(engine, { profile, actor, machineId, podmanConnection = null }) {
@@ -414,7 +434,7 @@ export function createGatewayHub({
       }
       const call = (payload, beforeSend = null) => callComputeDriverProvider({
         service: allocator.service, role: allocator.role, machineId: allocator.machineId, actor,
-        requiredCapability: capability, payload, beforeSend,
+        requiredCapability: capability, payload, beforeSend, classifyPreSend: payload.op === 'venue.provision',
       });
       function identity(correlationId) {
         return { instanceId: `worktree-${correlationId}`, providerHandle: computeWorktreeBranch(correlationId) };
@@ -463,13 +483,19 @@ export function createGatewayHub({
         driverRole: 'builtin-worktree',
         async create({ profile: template, correlationId }) {
           const { sourceId = profile?.profileId, baseRef } = template;
-          if (typeof sourceId !== 'string' || !/^[a-z0-9][a-z0-9._:-]{0,127}$/iu.test(sourceId)) {
-            throw new StateStoreError('invalid-input', 'Autonomous worktree compute requires a declared sourceId');
-          }
-          const source = sourceOnAllocator(sourceId);
           const checkSource = latest => assertVenueSourceAllocatable(latest, actor, Boolean(actor && isAdminActor(actor, statePolicy)));
-          checkSource(source);
-          const resource = identity(correlationId);
+          let source;
+          let resource;
+          try {
+            if (typeof sourceId !== 'string' || !/^[a-z0-9][a-z0-9._:-]{0,127}$/iu.test(sourceId)) {
+              throw new StateStoreError('invalid-input', 'Autonomous worktree compute requires a declared sourceId');
+            }
+            source = sourceOnAllocator(sourceId);
+            checkSource(source);
+            resource = identity(correlationId);
+          } catch (err) {
+            throw new ComputeCreateNotSentError(err);
+          }
           const reply = await call({
             op: 'venue.provision', ...sourceRequest(source), baseRef, branch: resource.providerHandle,
             worktreeOnly: true, owner: 'gateway-compute', idempotencyKey: correlationId,
@@ -500,12 +526,7 @@ export function createGatewayHub({
     if ((machineId && machineId !== hubMachineId) || !isProviderMachineAllowedForActor(hubMachineId, actor)) {
       throw new StateStoreError('engine-unavailable', 'No authorized local OCI runtime is available for the selected machine');
     }
-    const machinePolicy = activeStateStore?.getMachine(hubMachineId)?.metadata;
-    const layers = [statePolicy?.allowedEngines, statePolicy?.containerPolicy?.allowedEngines,
-      machinePolicy?.allowedEngines, machinePolicy?.containerPolicy?.allowedEngines];
-    if (layers.some(allowed => Array.isArray(allowed) && !allowed.includes(engine))) {
-      throw new StateStoreError('engine-disallowed', `The ${engine} engine is not permitted on the Gateway host`);
-    }
+    assertComputeEngineAllowed(engine, hubMachineId);
     const driver = createLocalOciDriver({ engine, machineId: hubMachineId, assertWritable: assertComputeWritable, podmanConnection });
     return {
       ...driver,
@@ -518,9 +539,9 @@ export function createGatewayHub({
 
   const effectiveGetComputeDriver = typeof getComputeDriver === 'function'
     ? getComputeDriver
-    : (profileId, { actor = null, providerMachineId = null, driverRole = null } = {}) => {
+    : (profileId, { actor = null, providerMachineId = null, driverRole = null, engine = null } = {}) => {
       if (!activeComputePoolStore || !profileId) return null;
-      const profile = driverRole ? null : activeComputePoolStore.getProfile(profileId);
+      const profile = !driverRole || !engine ? activeComputePoolStore.getProfile(profileId) : null;
       // A stored role takes precedence over the current profile.
       const role = driverRole || profile?.driver || profile?.engine;
       if (!role) return null;
@@ -541,7 +562,14 @@ export function createGatewayHub({
           ? autonomousDriver(profile.engine, { profile, actor, machineId, podmanConnection: statePolicy.podmanConnection ?? null })
           : null;
       }
+      const boundEngine = engine || profile?.engine;
+      assertComputeEngineAllowed(boundEngine, liveProv.machineId);
       const callOpts = { service: liveProv.service, role: liveProv.role, machineId: liveProv.machineId, actor };
+      const call = (payload, requiredCapability = null) => callComputeDriverProvider({
+        ...callOpts, payload, requiredCapability,
+        beforeSend: () => assertComputeEngineAllowed(boundEngine, liveProv.machineId),
+        classifyPreSend: payload.op === 'compute.create',
+      });
       const instancePayload = (op, req) => {
         const inst = req?.instanceId && activeComputePoolStore ? activeComputePoolStore.getInstance(req.instanceId) : null;
         return {
@@ -554,23 +582,18 @@ export function createGatewayHub({
       return {
         providerMachineId: liveProv.machineId,
         driverRole: liveProv.role,
-        create: (req) => callComputeDriverProvider({ ...callOpts, payload: { op: 'compute.create', ...req } }),
-        lookupByCorrelation: (req) => callComputeDriverProvider({ ...callOpts, payload: { op: 'compute.lookup', ...req } }),
-        resumeInteractive: (req) => callComputeDriverProvider({ ...callOpts, payload: { op: 'compute.resume', ...req } }),
-        deleteProvisional: (req) => callComputeDriverProvider({ ...callOpts, payload: { op: 'compute.delete', ...req } }),
+        create: (req) => call({ ...req, op: 'compute.create' }),
+        lookupByCorrelation: (req) => call({ ...req, op: 'compute.lookup' }),
+        resumeInteractive: (req) => call({ ...req, op: 'compute.resume' }),
+        deleteProvisional: (req) => call({ ...req, op: 'compute.delete' }),
         ...(liveProv.capabilities.includes('compute.subvenue/1') ? {
           verifiesSubVenueCleanliness: liveProv.capabilities.includes('compute.subvenue.verified-clean/1'),
-          createSubVenue: (req) => callComputeDriverProvider({
-            ...callOpts, requiredCapability: 'compute.subvenue/1', payload: instancePayload('compute.createSubVenue', req),
-          }),
-          releaseSubVenue: (req) => callComputeDriverProvider({
-            ...callOpts,
-            requiredCapability: req.verifyCleanliness === true ? 'compute.subvenue.verified-clean/1' : 'compute.subvenue/1',
-            payload: instancePayload('compute.releaseSubVenue', req),
-          }),
+          createSubVenue: (req) => call(instancePayload('compute.createSubVenue', req), 'compute.subvenue/1'),
+          releaseSubVenue: (req) => call(instancePayload('compute.releaseSubVenue', req),
+            req.verifyCleanliness === true ? 'compute.subvenue.verified-clean/1' : 'compute.subvenue/1'),
         } : {}),
-        stopAttributablePids: (req) => callComputeDriverProvider({ ...callOpts, payload: instancePayload('compute.stopPids', req) }),
-        stopPriorProcesses: (req) => callComputeDriverProvider({ ...callOpts, payload: instancePayload('compute.stopPids', req) }),
+        stopAttributablePids: (req) => call(instancePayload('compute.stopPids', req)),
+        stopPriorProcesses: (req) => call(instancePayload('compute.stopPids', req)),
       };
     };
 
@@ -585,6 +608,7 @@ export function createGatewayHub({
       const resolveIntentDriver = intent => effectiveGetComputeDriver(pid, {
         providerMachineId: intent.providerMachineId || null,
         driverRole: intent.driverRole || null,
+        engine: intent.engine || intent.profileSnapshot?.engine || null,
       });
       await activeComputePoolStore.reconcileProvisionalIntents({
         profileId: pid,

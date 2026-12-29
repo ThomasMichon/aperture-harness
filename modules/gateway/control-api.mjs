@@ -3585,9 +3585,9 @@ export function createControlPlane({
             operatorGrant: params.operatorGrant === true && admin,
             assertWritable: store.assertWritable,
             resolveDriver: intent => {
-              const { providerMachineId = null, driverRole = null } = intent || {};
+              const { providerMachineId = null, driverRole = null, engine = null } = intent || {};
               if (providerMachineId) assertMachineAuthorized(providerMachineId, actor, admin);
-              const driver = getComputeDriver?.(params.profileId, { actor, providerMachineId, driverRole });
+              const driver = getComputeDriver?.(params.profileId, { actor, providerMachineId, driverRole, engine: engine || intent?.profileSnapshot?.engine });
               if (driver?.providerMachineId) assertMachineAuthorized(driver.providerMachineId, actor, admin);
               return driver;
             },
@@ -3605,7 +3605,7 @@ export function createControlPlane({
           const instMachineId = inst?.providerMachineId || inst?.metadata?.providerMachineId || null;
           if (instMachineId) assertMachineAuthorized(instMachineId, actor, admin);
           const driver = inst?.profileId && typeof getComputeDriver === 'function'
-            ? getComputeDriver(inst.profileId, { actor, providerMachineId: instMachineId, driverRole: inst.metadata?.driverRole || null })
+            ? getComputeDriver(inst.profileId, { actor, providerMachineId: instMachineId, driverRole: inst.metadata?.driverRole || null, engine: inst.engine })
             : null;
           result = await pools.acquireExclusiveLease({
             ...params,
@@ -3624,7 +3624,7 @@ export function createControlPlane({
           const instMachineId = inst?.providerMachineId || inst?.metadata?.providerMachineId || null;
           if (instMachineId) assertMachineAuthorized(instMachineId, actor, admin);
           const driver = inst?.profileId && typeof getComputeDriver === 'function'
-            ? getComputeDriver(inst.profileId, { actor, providerMachineId: instMachineId, driverRole: inst.metadata?.driverRole || null })
+            ? getComputeDriver(inst.profileId, { actor, providerMachineId: instMachineId, driverRole: inst.metadata?.driverRole || null, engine: inst.engine })
             : null;
           result = await pools.acquireSubVenueLease({
             ...params,
@@ -3668,7 +3668,7 @@ export function createControlPlane({
           const instMachineId = inst?.providerMachineId || inst?.metadata?.providerMachineId || null;
           if (instMachineId) assertMachineAuthorized(instMachineId, actor, admin);
           const driver = inst?.profileId && typeof getComputeDriver === 'function'
-            ? getComputeDriver(inst.profileId, { actor, providerMachineId: instMachineId, driverRole: inst.metadata?.driverRole || null })
+            ? getComputeDriver(inst.profileId, { actor, providerMachineId: instMachineId, driverRole: inst.metadata?.driverRole || null, engine: inst.engine })
             : null;
           const releaseSubVenue = driver?.releaseSubVenue ?? driver?.deleteSubVenue;
           result = await pools.releaseLease({

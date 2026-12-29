@@ -514,6 +514,21 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
       await assert.rejects(pools.provisionCompute({ ...request, operatorGrant: value, driver: { create } }), {
         code: 'invalid-input',
       });
+
+      test('billable engines cannot enter autonomous Tier A on profile creation or update', t => {
+        const pools = openComputePoolStore();
+        t.after(() => pools.close());
+        for (const engine of ['codespace', 'cloud-vm']) {
+          assert.throws(() => pools.upsertProfile({ profileId: engine, tier: 'A', engine }), { code: 'invalid-input' });
+          assert.equal(pools.getProfile(engine), null);
+          pools.upsertProfile({ profileId: engine, tier: 'B', engine });
+          assert.throws(() => pools.upsertProfile({ profileId: engine, tier: 'A' }), { code: 'invalid-input' });
+          assert.equal(pools.getProfile(engine).tier, 'B');
+        }
+        pools.upsertProfile({ profileId: 'local', tier: 'A', engine: 'podman' });
+        assert.throws(() => pools.upsertProfile({ profileId: 'local', engine: 'cloud-vm' }), { code: 'invalid-input' });
+        assert.equal(pools.getProfile('local').engine, 'podman');
+      });
     }
     assert.equal(pools.getProfile(profileId).permissionGrant, false);
     assert.equal(pools.getProfile(profileId).cleanupPreauthorized, false);
@@ -1025,7 +1040,7 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     });
     try {
       await new Promise(resolve => setImmediate(resolve));
-      assert.deepEqual(calls, Array.from({ length: 2 }, () => [profileId, { providerMachineId, driverRole }]));
+      assert.deepEqual(calls, Array.from({ length: 2 }, () => [profileId, { providerMachineId, driverRole, engine: 'cloud-vm' }]));
       assert.deepEqual(deleted, ['recorded-vm']);
       assert.equal(store.listIntents({ profileId })[0].status, 'cleaned-up');
     } finally {
@@ -1118,6 +1133,7 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
       }
       const operations = [];
       const allocations = new Map();
+      let changeSourceBeforeSend = true;
       await peer.registerProvider({
         service: 'venue', role: 'provider',
         onStream: async stream => {
@@ -1133,6 +1149,10 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
       const allocator = await peer.registerProvider({
         service: 'venue-allocator', role: 'provider', capabilities: ['venue-allocator.compute-worktree/1'],
         onStream: async stream => {
+          if (changeSourceBeforeSend) {
+            changeSourceBeforeSend = false;
+            stateStore.upsertVenueSource({ sourceId: 'declared-source', machineId, kind: 'worktree-root', metadata: { changed: true } });
+          }
           let buffer = '';
           stream.onData(chunk => {
             buffer += chunk.toString('utf8');
@@ -1171,7 +1191,12 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
       await assert.rejects(member.call('compute.provision', { profileId: 'private-profile' }), /owned by/u);
       await assert.rejects(member.call('venues.provision', { sourceId: 'private-source' }), /owned by/u);
       assert.deepEqual(operations, []);
+      await assert.rejects(client.call('compute.provision', request), /changed before allocation/u);
+      const [notSent] = pools.listIntents({ profileId: request.profileId });
+      assert.equal(notSent.status, 'confirmed-absent');
+      assert.deepEqual(operations, []);
       const result = await client.call('compute.provision', request);
+      assert.equal(result.instance.correlationId, notSent.correlationId);
       assert.equal(result.instance.metadata.driverRole, 'builtin-worktree');
       assert.equal(result.instance.metadata.providerMachineId, machineId);
       const venue = stateStore.getVenue(result.instance.metadata.venueId);
@@ -1187,6 +1212,7 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
       assert.equal(operations[0].idempotencyKey, result.instance.correlationId);
       const recovery = { ...request, idempotencyKey: 'reconcile-worktree' };
       await assert.rejects(client.call('compute.provision', recovery), { code: 'lost-reply' });
+      assert.equal(pools.listIntents({ profileId: request.profileId, status: 'pending-create' }).length, 1);
       const recovered = await client.call('compute.provision', recovery);
       assert.equal(operations.at(-1).op, 'venue.lookupProvisioned');
       assert.equal(stateStore.getVenue(recovered.instance.metadata.venueId).workspace, recovered.instance.metadata.workspace);
@@ -1300,7 +1326,7 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     git('-C', repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.org', '-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-m', 'Initial commit');
     first = createWorktreeAllocator(options);
     const key = 'corr-12345678-abc';
-    const request = { sourceId: 'source', owner: 'gateway-compute', idempotencyKey: key };
+    const request = { sourceId: 'source', repo: 'org/project', owner: 'gateway-compute', idempotencyKey: key };
     const created = await first.handleAllocatorRpc({
       ...request, op: 'venue.provision', worktreeOnly: true, branch: computeWorktreeBranch(key),
     });
@@ -1328,6 +1354,59 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     const { instance } = await pools.provisionCompute({
       profileId: 'old-docker',
       driver: { providerMachineId: hubMachineId, driverRole: 'builtin-oci-docker', create: async () => ({ instanceId: 'older-instance' }) },
+    });
+
+    test('[os-boundary] external OCI drivers enforce layered policy against the bound engine', async () => {
+      const pools = openComputePoolStore();
+      const stateStore = createGatewayStateStore({ statePath: null });
+      const machineId = 'compute-worker';
+      const permitted = allowedEngines => stateStore.upsertMachine({ machineId, metadata: { allowedEngines } });
+      permitted(['podman']);
+      for (const [profileId, engine] of [['docker-profile', 'docker'], ['nerdctl-profile', 'nerdctl']]) {
+        pools.upsertProfile({ profileId, engine, machineId, driver: 'external-driver' });
+      }
+      const hub = createGatewayHub({
+        stateStore, computePoolStore: pools, statePolicy: { allowedEngines: ['podman', 'docker'] },
+        verifyAuth: async () => ({ ok: true, principal: 'operator@example.org', roles: ['admin'] }),
+      });
+      const { port } = await hub.listen(0, '127.0.0.1');
+      const peer = createGatewayConnector({
+        machineId, endpoints: [`ws://127.0.0.1:${port}/gw`], auth: { scheme: 'bearer', token: 'test' },
+      });
+      const client = createGatewayControlClient({ connector: peer });
+      const seen = [];
+      try {
+        await peer.start();
+        await peer.registerProvider({
+          service: 'compute-driver', role: 'external-driver',
+          onStream: async stream => {
+            stream.onData(chunk => {
+              const request = JSON.parse(chunk.toString('utf8'));
+              seen.push(request.op);
+              stream.write(Buffer.from(`${JSON.stringify({ ok: true, result: { instanceId: 'external-instance' } })}\n`));
+            });
+            return { ok: true };
+          },
+        });
+        const request = { profileId: 'docker-profile', idempotencyKey: 'initial' };
+        await assert.rejects(client.call('compute.provision', request), { code: 'engine-disallowed' });
+        permitted(['podman', 'docker', 'nerdctl']);
+        await assert.rejects(client.call('compute.provision', { profileId: 'nerdctl-profile' }), { code: 'engine-disallowed' });
+        const { instance } = await client.call('compute.provision', request);
+        const { lease } = await client.call('compute.lease.exclusive', { instanceId: instance.instanceId });
+        await client.call('compute.lease.registerProcess', { leaseId: lease.leaseId, fenceToken: lease.fenceToken, pid: 4321 });
+        pools.upsertProfile({ profileId: request.profileId, engine: 'podman' });
+        permitted(['podman']);
+        await assert.rejects(client.call('compute.lease.release', { leaseId: lease.leaseId, dirtyState: 'clean' }), { code: 'engine-disallowed' });
+        assert.deepEqual(seen, ['compute.create']);
+        assert.equal(pools.getLease(lease.leaseId).status, 'active');
+      } finally {
+        client.close();
+        await peer.close();
+        await hub.close();
+        stateStore.close();
+        pools.close();
+      }
     });
     const { lease } = await pools.acquireExclusiveLease({ instanceId: instance.instanceId, ownerId: 'operator@example.org' });
     const hub = createGatewayHub({

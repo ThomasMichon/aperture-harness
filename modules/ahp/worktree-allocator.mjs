@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir, hostname } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { computeWorktreeBranch } from '../gateway/autonomous-compute.mjs';
@@ -541,18 +541,40 @@ export function createWorktreeAllocator({
   async function recoverComputeWorktree(req) {
     const branch = computeWorktreeBranch(req.idempotencyKey);
     const { declared, repoPath } = resolveProvisionSource({ ...req, worktreeOnly: true });
-    const listed = await gitRunner(['-C', repoPath, 'worktree', 'list', '--porcelain', '-z']);
-    if (listed.status !== 0) return null;
-    const workspace = listed.stdout.split('\0\0').map(entry => entry.split('\0'))
-      .find(fields => fields.includes(`branch refs/heads/${branch}`) && !fields.some(field => field.startsWith('prunable')))
-      ?.find(field => field.startsWith('worktree '))?.slice('worktree '.length);
-    if (!workspace || !existsSync(workspace)) return null;
-    const repo = declared.repo || basename(repoPath);
+    const repo = declared.repo || req.repo || basename(repoPath);
     const repoSlug = sanitizeSlug(repo.split('/').pop() || declared.sourceId);
-    const worktreeName = basename(workspace);
-    const codename = worktreeName.startsWith(`${repoSlug}-`) ? worktreeName.slice(repoSlug.length + 1) : null;
-    if (!codename || !isApertureCodename(codename)
-      || !isAllowedRehydrationWorkspace(workspace, declared)) return null;
+    const repoBase = join(canonicalRoot, repoSlug);
+    if (!existsSync(repoBase)) return null;
+    const safeRepoBase = assertContainedPath(canonicalRoot, realpathSync(repoBase));
+    const common = await gitRunner(['-C', repoPath, 'rev-parse', '--git-common-dir']);
+    if (common.status !== 0 || !common.stdout.trim()) return null;
+    const adminRoot = join(resolve(repoPath, common.stdout.trim()), 'worktrees');
+    if (!existsSync(adminRoot)) return null;
+    const canonicalAdminRoot = realpathSync(adminRoot);
+    let workspace;
+    let codename;
+    // Read the linked worktree's Git metadata directly, not a platform-formatted path in Git's listing.
+    for (const entry of readdirSync(safeRepoBase, { withFileTypes: true })) {
+      if (!entry.isDirectory() || !entry.name.startsWith(`${repoSlug}-`)) continue;
+      const candidateCodename = entry.name.slice(repoSlug.length + 1);
+      if (!isApertureCodename(candidateCodename)) continue;
+      const candidate = join(safeRepoBase, entry.name);
+      try {
+        const pointer = /^gitdir: (.+)$/u.exec(readFileSync(join(candidate, '.git'), 'utf8').trim());
+        if (!pointer) continue;
+        const adminDir = realpathSync(resolve(candidate, pointer[1]));
+        if (relative(canonicalAdminRoot, dirname(adminDir)) !== '') continue;
+        if (readFileSync(join(adminDir, 'HEAD'), 'utf8').trim() !== `ref: refs/heads/${branch}`) continue;
+        const backReference = readFileSync(join(adminDir, 'gitdir'), 'utf8').trim();
+        if (relative(realpathSync(join(candidate, '.git')), realpathSync(resolve(adminDir, backReference))) !== '') continue;
+        workspace = candidate;
+        codename = candidateCodename;
+        break;
+      } catch {
+        // Missing or incomplete Git metadata is not proof of absence.
+      }
+    }
+    if (!workspace) return null;
     const prefix = deriveVenuePrefix(declared.defaultPrefix || repoSlug);
     const venueId = `venue-${repoSlug}-${codename}`;
     const entry = await rehydrateVenue({ venueId, sourceId: declared.sourceId, prefix, workspace, repo, branch, codename });

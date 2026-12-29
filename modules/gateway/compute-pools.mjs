@@ -38,12 +38,25 @@ const ALLOWED_TIERS = new Set(['A', 'B', 'C']);
 const UNRESOLVED_INTENT_STATUSES = ['pending-create', 'awaiting-interactive', 'billing-exception', 'cleaning-up'];
 const UNRESOLVED_INTENT_FILTER = `status IN (${UNRESOLVED_INTENT_STATUSES.map(() => '?').join(', ')})`;
 const ALLOWED_ENGINES = new Set(['worktree', 'podman', 'docker', 'nerdctl', 'codespace', 'cloud-vm']);
+const BILLABLE_ENGINES = new Set(['codespace', 'cloud-vm']);
 const SAFE_ID_RE = /^[a-z0-9][a-z0-9._:-]{0,127}$/iu;
 const SAFE_VAULT_BINDING_RE = /^[a-z0-9][a-z0-9._:/@-]{1,127}$/iu;
 const RAW_SECRET_RE = /(?:gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,}|sk-[A-Za-z0-9_-]{12,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|bearer\s+\S+|basic\s+\S+)/iu;
 
 function makeError(code, message, detail = null) {
   return new StateStoreError(code, message, detail ?? undefined);
+}
+
+export class ComputeCreateNotSentError extends StateStoreError {
+  constructor(err) {
+    super(err?.code || 'driver-unavailable', err?.message || 'The compute create request was not sent', err?.detail);
+  }
+}
+
+function assertTierEngine(tier, engine) {
+  if (tier === 'A' && BILLABLE_ENGINES.has(engine)) {
+    throw makeError('invalid-input', `Billable compute engine "${engine}" requires Tier B or C`);
+  }
 }
 
 function assertSafeId(val, label) {
@@ -277,6 +290,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
     const defaultEngine = tier === 'A' ? 'podman' : (tier === 'B' ? 'codespace' : 'cloud-vm');
     const engine = String(input.engine || prev.engine || defaultEngine).trim().toLowerCase();
     if (!ALLOWED_ENGINES.has(engine)) throw makeError('invalid-input', `Invalid compute engine "${engine}"`);
+    assertTierEngine(tier, engine);
     const prevDriver = typeof prev.driver === 'string' && prev.driver.trim() ? prev.driver.trim() : null;
     const prevExplicitDriver = prevDriver && prevDriver !== prev.engine ? prevDriver : null;
     const driver = typeof input.driver === 'string' && input.driver.trim()
@@ -800,6 +814,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
     const tier = retryOf?.tier || profile.tier;
     const scopes = effectiveScopes(requestedScopes, retryOf || profile);
     const creatingProfile = { ...(retryOf?.profileSnapshot || profile), ...scopes };
+    assertTierEngine(tier, retryOf?.engine || creatingProfile.engine);
     const intentId = retryOf?.intentId || `cint-${randomUUID().slice(0, 12)}`;
     const correlationId = retryOf?.correlationId || `corr-${randomUUID().slice(0, 12)}`;
     const createdAt = retryOf?.createdAt || currentIso();
@@ -821,6 +836,20 @@ export function openComputePoolStore(dbPath = ':memory:', {
       providerMachineId: selectedDriver?.providerMachineId || null,
       profileSnapshot: creatingProfile,
     });
+
+    async function createWithIntent(intent, send) {
+      acquireLiveIntentGuard(intent.intentId);
+      try {
+        return await whileWritable(assertWritable, send);
+      } catch (err) {
+        if (err instanceof ComputeCreateNotSentError) {
+          saveIntentIfStatusIn(intent, 'pending-create', { status: 'confirmed-absent' }, assertWritable);
+        }
+        throw err;
+      } finally {
+        releaseLiveIntentGuard(intent.intentId);
+      }
+    }
 
     // Tier A: 1-call autonomous provisioning (requires a usable creation driver; persists idempotency key & providerMachineId!).
     if (tier === 'A') {
@@ -847,14 +876,8 @@ export function openComputePoolStore(dbPath = ':memory:', {
         cleanupPreauthorized: profile.cleanupPreauthorized === true,
         createdAt,
       }), assertWritable);
-      acquireLiveIntentGuard(intentId);
-      let createdMeta;
-      try {
-        createdMeta = await whileWritable(assertWritable, () =>
-          selectedDriver.create({ profile: structuredClone(creatingProfile), correlationId, ...scopes }));
-      } finally {
-        releaseLiveIntentGuard(intentId);
-      }
+      const createdMeta = await createWithIntent(preIntent, () =>
+        selectedDriver.create({ profile: structuredClone(creatingProfile), correlationId, ...scopes }));
       if (!createdMeta || typeof createdMeta !== 'object' || ![createdMeta.instanceId, createdMeta.providerHandle].some(usableProviderReference)) {
         throw makeError('driver-failed', `Tier A driver for "${profile.profileId}" returned neither instanceId nor providerHandle`);
       }
@@ -975,20 +998,14 @@ export function openComputePoolStore(dbPath = ':memory:', {
     emit('compute.intent.recorded', { intentId, correlationId, tier, profileId: profile.profileId });
 
     // Invoke billable cloud provider AFTER intent is durably persisted (excluding live create from reconciliation)!
-    acquireLiveIntentGuard(intentId);
-    let createRes;
-    try {
-      createRes = await whileWritable(assertWritable, () => selectedDriver.create({
+    const createRes = await createWithIntent(preIntent, () => selectedDriver.create({
         intentId,
         correlationId,
         profile: structuredClone(creatingProfile),
         budgetUsd: preIntent.budgetUsd,
         expiresAt: preIntent.expiresAt,
         ...scopes,
-      }));
-    } finally {
-      releaseLiveIntentGuard(intentId);
-    }
+    }));
     assertWritable();
 
     if (!createRes || typeof createRes !== 'object') {
