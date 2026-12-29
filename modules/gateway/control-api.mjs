@@ -18,6 +18,20 @@ export const MAX_CONTROL_REPLY_BYTES = 16 * 1024 * 1024;
 //   - Schema-driven MCP toolset (`gateway mcp`)
 export const CONTROL_OPERATIONS = Object.freeze([
   {
+    op: 'sessions.checkLifecycleAuthority',
+    mcpName: 'aperture_sessions_check_lifecycle_authority',
+    mutating: false,
+    description: 'Verify an in-flight Gateway lifecycle command before the authenticated AHP Host acts on it.',
+    inputSchema: {
+      type: 'object', required: ['sessionId', 'hostId', 'operation', 'authorityToken'],
+      properties: {
+        sessionId: { type: 'string' }, hostId: { type: 'string' },
+        operation: { type: 'string', enum: ['session.suspend', 'session.resume'] },
+        authorityToken: { type: 'string' },
+      },
+    },
+  },
+  {
     op: 'sessions.registerNative',
     mcpName: 'aperture_sessions_register_native',
     mutating: true,
@@ -1322,6 +1336,27 @@ export function createControlPlane({
     return Boolean(card.suspensionBinding && card.suspensionBinding === currentSuspensionBinding(store, store.getSession(card.sessionId)));
   }
 
+  const lifecycleCommands = new Map();
+  async function requestSessionLifecycle(store, sessionId, host, actor, operation, timeoutMs, registrationId = null) {
+    const session = store.getSession(sessionId);
+    if (!session) throw new StateStoreError('not-found', `Session not found: ${sessionId}`);
+    store.withWriterLease(check => check());
+    const authorityToken = randomUUID();
+    lifecycleCommands.set(authorityToken, {
+      sessionId, sessionRevision: session.revision, hostId: host.hostId, hostRevision: host.revision, operation,
+    });
+    try {
+      const service = typeof host.metadata?.controlService === 'string' && host.metadata.controlService.trim()
+        ? host.metadata.controlService.trim() : host.service;
+      return await requestProviderJsonRpc({
+        service, role: host.role, machineId: host.machineId, registrationId, actor, timeoutMs,
+        request: { op: operation, sessionId, authorityToken },
+      });
+    } finally {
+      lifecycleCommands.delete(authorityToken);
+    }
+  }
+
   function closeTargetIds(session) {
     const persisted = session.pendingHostCloseIds;
     if (persisted?.length) return persisted;
@@ -1439,6 +1474,28 @@ export function createControlPlane({
       let result;
 
       switch (op) {
+        case 'sessions.checkLifecycleAuthority': {
+          const command = lifecycleCommands.get(params.authorityToken);
+          if (!command || command.sessionId !== params.sessionId || command.hostId !== params.hostId
+            || command.operation !== params.operation) {
+            throw new StateStoreError('stale-authority', 'Lifecycle command is not authorized by this Gateway');
+          }
+          store.withWriterLease(check => check());
+          const session = store.getSession(command.sessionId);
+          const host = store.getHost(command.hostId);
+          if (session?.revision !== command.sessionRevision || host?.revision !== command.hostRevision) {
+            throw new StateStoreError('stale-authority', 'Session or Host changed before the lifecycle command was applied');
+          }
+          assertMachineAuthorized(host.machineId, actor, admin);
+          if (actor.machineId !== host.machineId || !isAuthenticatedProviderPrincipal?.({
+            service: host.service, role: host.role, machineId: host.machineId, principal: actor.principal,
+          })) {
+            throw new StateStoreError('forbidden', 'Only the registered AHP Host can verify lifecycle commands');
+          }
+          if (command.operation === 'session.resume') assertForumWorkerAuthority(command.sessionId, { resume: true });
+          result = { allowed: true };
+          break;
+        }
         case 'sessions.registerNative': {
           const host = store.getHost(params.hostId);
           if (!host) throw new StateStoreError('not-found', 'AHP Host is not registered');
@@ -2186,15 +2243,7 @@ export function createControlPlane({
                 : hostRec.service;
               const target = suspensionHost(store, { ...latestBeforeHost, machineId: hostRec.machineId, metadata: { hostId: targetId } });
               if (target || listLiveProviders({ service: hostControlService, role: hostRec.role, machineId: hostRec.machineId })[0]) {
-                const suspAck = await requestProviderJsonRpc({
-                  service: hostControlService,
-                  role: hostRec.role,
-                  machineId: hostRec.machineId,
-                  registrationId: target?.registrationId,
-                  actor,
-                  request: { op: 'session.suspend', sessionId: sid },
-                  timeoutMs: 5000,
-                });
+                const suspAck = await requestSessionLifecycle(store, sid, hostRec, actor, 'session.suspend', 5000, target?.registrationId);
                 if (suspAck.ok !== true) {
                   throw new StateStoreError(
                     'host-suspend-failed',
@@ -2353,14 +2402,7 @@ export function createControlPlane({
                       : sourceHostRec.service;
                     const liveSrc = listLiveProviders({ service: srcCtrl, role: sourceHostRec.role, machineId: sourceHostRec.machineId })[0];
                     if (liveSrc) {
-                      const srcSusp = await requestProviderJsonRpc({
-                        service: srcCtrl,
-                        role: sourceHostRec.role,
-                        machineId: sourceHostRec.machineId,
-                        actor,
-                        request: { op: 'session.suspend', sessionId: sid },
-                        timeoutMs: 5000,
-                      });
+                      const srcSusp = await requestSessionLifecycle(store, sid, sourceHostRec, actor, 'session.suspend', 5000, liveSrc.registrationId);
                       if (srcSusp.ok !== true) {
                         throw new StateStoreError('host-suspend-failed', `Source AHP Host "${sourceHostRec.hostId}" did not confirm suspension before skipStateTransfer migration: ${srcSusp.message || 'no reply'}`);
                       }
@@ -2435,14 +2477,7 @@ export function createControlPlane({
               }
             }
 
-            const resumeAck = await requestProviderJsonRpc({
-              service: hostControlService,
-              role: hostRec.role,
-              machineId: hostRec.machineId,
-              actor,
-              request: { op: 'session.resume', sessionId: sid },
-              timeoutMs: 10_000,
-            });
+            const resumeAck = await requestSessionLifecycle(store, sid, hostRec, actor, 'session.resume', 10_000);
             if (!resumeAck.ok) {
               throw new StateStoreError('host-unreachable', `AHP Host "${hostRec.hostId}" failed to resume session "${sid}": ${resumeAck.message || 'unknown error'}`);
             }

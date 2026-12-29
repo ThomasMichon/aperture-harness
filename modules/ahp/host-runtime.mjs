@@ -985,6 +985,8 @@ export async function startProductionAhpHost({
   let initPromise = null;
 
   const controlClient = createGatewayControlClient({ connector });
+  // Authority callbacks must not wait behind the Host's own rollout.resume request.
+  const lifecycleAuthorityClient = createGatewayControlClient({ connector });
   const effectiveHarnessMode = harnessMode || (pluginDir ? 'ro-slot' : 'checkout-free');
   const approveAll = async () => ({ kind: 'approved' });
   const sessionCache = new Map(); // sessionId -> { sessionId, sessionUri, session, published }
@@ -1072,12 +1074,13 @@ export async function startProductionAhpHost({
     return session;
   }
 
-  async function resumeManagedSession(targetSessionId, { config = {}, publish = false, checkCentralOwnership = false } = {}) {
+  async function resumeManagedSession(targetSessionId, { config = {}, publish = false, checkCentralOwnership = false, authorize = null } = {}) {
     const restored = await sessionLifecycle.restore(targetSessionId, async () => {
       if (hostDraining) {
         throw new Error(`AHP Host "${hostId}" is briefly paused for upgrade; retry shortly`);
       }
       await ensureHostReady();
+      if (authorize) await authorize();
       // Check Gateway ownership and the Forum fence before returning even a cached native session.
       if (checkCentralOwnership) await assertRawRestoreAuthority(targetSessionId);
       const cached = sessionCache.get(targetSessionId);
@@ -1171,6 +1174,13 @@ export async function startProductionAhpHost({
     if (authority?.allowed !== true) throw new Error('Gateway did not authorize the Session restore');
   }
 
+  async function assertLifecycleAuthority(operation, sessionId, authorityToken) {
+    const authority = await lifecycleAuthorityClient.call('sessions.checkLifecycleAuthority', {
+      sessionId, hostId, operation, authorityToken,
+    });
+    if (authority?.allowed !== true) throw new Error('Gateway did not authorize the Session lifecycle command');
+  }
+
   async function upsertHostRecord(statusVal) {
     hostStatus = statusVal;
     return controlClient.call('hosts.upsert', {
@@ -1194,8 +1204,9 @@ export async function startProductionAhpHost({
     });
   }
 
-  function suspendManagedSession(sid) {
+  function suspendManagedSession(sid, authorize = null) {
     return sessionLifecycle.suspend(sid, async () => {
+      if (authorize) await authorize();
       const record = sessionCache.get(sid);
       if (record) {
         if (typeof record.session?.disconnect !== 'function') {
@@ -1469,7 +1480,7 @@ export async function startProductionAhpHost({
       if (req.op === 'session.suspend') {
         const sid = typeof req.sessionId === 'string' ? req.sessionId.trim() : '';
         if (!sid) return { ok: false, code: 'invalid-input', message: 'session.suspend requires sessionId' };
-        const suspended = await suspendManagedSession(sid);
+        const suspended = await suspendManagedSession(sid, () => assertLifecycleAuthority(req.op, sid, req.authorityToken));
         if (suspended.ok) log({ event: 'host-session-suspended', hostId, sessionId: sid });
         return suspended;
       }
@@ -1532,7 +1543,10 @@ export async function startProductionAhpHost({
       if (req.op === 'session.resume') {
         const sid = typeof req.sessionId === 'string' ? req.sessionId.trim() : '';
         if (!sid) return { ok: false, code: 'invalid-input', message: 'session.resume requires sessionId' };
-        const entry = await resumeManagedSession(sid, { publish: true, checkCentralOwnership: false });
+        const entry = await resumeManagedSession(sid, {
+          publish: true,
+          authorize: () => assertLifecycleAuthority(req.op, sid, req.authorityToken),
+        });
         log({ event: 'host-session-resumed', hostId, sessionId: sid, sessionUri: entry.sessionUri });
         return { ok: true, sessionId: sid, sessionUri: entry.sessionUri, resumed: true };
       }
@@ -1656,6 +1670,7 @@ export async function startProductionAhpHost({
     async dispose() {
       try { await upsertHostRecord('offline'); } catch {}
       controlClient.close();
+      lifecycleAuthorityClient.close();
       try { await host?.dispose?.(); } catch {}
       try { await client?.stop?.(); } catch {}
     },

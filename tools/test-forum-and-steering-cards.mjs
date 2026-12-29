@@ -92,7 +92,7 @@ test('Terminal tombstones are bounded and only compensated creates can clear the
   assert.deepEqual(await lifecycle.restore('recent', confirm, false, true), { ok: true });
 });
 
-test('[os-boundary] Host resumes uncached and cached Sessions, rehydrates on startup, and reconnects native Sessions', { timeout: 5000 }, async t => {
+test('[os-boundary] Host resumes current Sessions and rejects an expired resume after suspension', { timeout: 5000 }, async t => {
   const stateStore = createGatewayStateStore();
   stateStore.upsertHost({ hostId: 'host', machineId: 'host', owner: 'operator', metadata: { controlService: 'ahp-host-control' } });
   for (const [sessionId, status] of [['cold-session', 'suspended'], ['boot-session', 'active']]) {
@@ -120,13 +120,37 @@ test('[os-boundary] Host resumes uncached and cached Sessions, rehydrates on sta
   const hostDrainStarted = Promise.withResolvers();
   const resumed = [];
   const disconnected = [];
+  let controlProvider;
+  let lastResumeRequest;
+  const runtimeConnector = {
+    ...connector,
+    registerProvider: spec => {
+      if (spec.service === 'ahp-host-control') {
+        controlProvider = spec;
+        return connector.registerProvider({
+          ...spec,
+          onStream: (stream, meta) => spec.onStream({
+            ...stream,
+            onData(fn) {
+              stream.onData(chunk => {
+                const request = JSON.parse(chunk.toString('utf8'));
+                if (request.op === 'session.resume') lastResumeRequest = request;
+                fn(chunk);
+              });
+            },
+          }, meta),
+        });
+      }
+      return connector.registerProvider(spec);
+    },
+  };
   let nativeCreateGate;
   let callbacks;
   const makeSession = sessionId => ({ sessionId, async disconnect() { disconnected.push(sessionId); }, async destroy() {} });
   await connector.start();
   const dir = makeTmp('forum-ahp-');
   runtime = await startProductionAhpHost({
-    connector, hostId: 'host', machineId: 'host', workspace: dir, baseDir: dir, githubTokenEnv: envName,
+    connector: runtimeConnector, hostId: 'host', machineId: 'host', workspace: dir, baseDir: dir, githubTokenEnv: envName,
     loadSdkPackages: async () => ({
       CopilotClient: class {
         async start() {}
@@ -159,6 +183,21 @@ test('[os-boundary] Host resumes uncached and cached Sessions, rehydrates on sta
   assert.equal((await callbacks.resumeSession({ sessionId: 'cold-session' })).sessionId, 'cold-session');
   assert.equal((await callbacks.resumeSession({ sessionId: 'boot-session' })).sessionId, 'boot-session');
   assert.deepEqual(resumed, ['boot-session', 'cold-session']);
+  const expiredResume = lastResumeRequest;
+  await ctrl.call('sessions.stop', { sessionId: 'cold-session' });
+  const reply = Promise.withResolvers();
+  let onRequest;
+  await controlProvider.onStream({
+    onData(fn) { onRequest = fn; },
+    write(chunk) { reply.resolve(JSON.parse(chunk.toString('utf8'))); },
+  }, { metadata: { via: 'hub-control' } });
+  onRequest(Buffer.from(`${JSON.stringify(expiredResume)}\n`));
+  const denied = await reply.promise;
+  assert.equal(denied.ok, false);
+  assert.match(denied.message, /not authorized by this Gateway/u);
+  assert.deepEqual(resumed, ['boot-session', 'cold-session']);
+  assert.equal((await ctrl.call('sessions.resume', { sessionId: 'cold-session' })).session.status, 'active');
+  assert.deepEqual(resumed, ['boot-session', 'cold-session', 'cold-session']);
   const native = await callbacks.createSession({ config: {} });
   assert.equal(stateStore.getSession(native.sessionId).metadata.hostId, 'host');
   assert.equal(await callbacks.resumeSession({ sessionId: native.sessionId }), native);
@@ -173,6 +212,33 @@ test('[os-boundary] Host resumes uncached and cached Sessions, rehydrates on sta
   await drain;
   assert.ok(disconnected.includes(nativeId));
   assert.equal(stateStore.getSession(nativeId).status, 'suspended');
+});
+
+test('Steer, admission, and verification retain operator attention for outstanding cards', async t => {
+  const forum = openForumStore(':memory:');
+  t.after(() => forum.close());
+  const { threadId } = forum.createThread({ title: 'Outstanding decision', mode: 'Autopilot' });
+  forum.admitExecutionContract({ threadId, activeSessionId: 'worker' });
+  const worker = await forum.emitSteeringCard({
+    threadId, ...cardDetails, ...boundCard('worker'), suspendWorkerFn: () => true,
+  });
+  const standalone = await forum.emitSteeringCard({ threadId, ...cardDetails, kind: 'standalone' });
+  const steer = await forum.postInput({ threadId, inputType: 'steer', body: 'New direction', stopActiveWritersFn: () => true });
+  assert.deepEqual(steer.supersededCardIds, [worker.card.cardId]);
+  assert.equal(steer.thread.conversationStatus, 'awaiting-operator');
+  const admitted = forum.admitExecutionContract({ threadId });
+  assert.equal(admitted.conversationStatus, 'awaiting-operator');
+  await assert.rejects(() => forum.answerSteeringCard({
+    cardId: standalone.card.cardId, answers: { confirm: true },
+    resolveDecisionRevisionsFn: () => ({ proposalRevision: 1, targetRevisions: {} }),
+    commitDecisionFn: () => false,
+  }), { code: 'decision-unavailable' });
+  const verified = forum.recordDeliverableVerification({
+    threadId, executionRevision: admitted.executionRevision, artifactRevision: admitted.artifactRevision, openCustodyCount: 0,
+  });
+  assert.equal(verified.deliverableVerified, true);
+  assert.equal(verified.custodyUnresolved, false);
+  assert.equal(verified.conversationStatus, 'awaiting-operator');
 });
 
 test('[os-boundary] Forum snapshots use private staging and publish without replacing the destination', t => {

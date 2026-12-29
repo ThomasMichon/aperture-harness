@@ -802,7 +802,7 @@ export function openForumStore(dbPath, {
           supersededCardIds = supersedeWorkerBlockingCards(thr.threadId, thr.executionRevision, 'superseded-by-steer', nowIso);
           fence = revokeWriters(thr, nowIso, { reason: 'superseded-by-steer', previousMode: thr.mode, runnableAfterStop: true });
           nextExecStatus = thr.activeSessionId ? 'parked' : 'queued';
-          nextConvStatus = 'triaged';
+          nextConvStatus = hasOutstandingCards(thr.threadId) ? 'awaiting-operator' : 'triaged';
         }
       } else if (inputType === 'approval') {
         // Explicit operator approval binds to current (executionRevision, artifactRevision).
@@ -919,7 +919,7 @@ export function openForumStore(dbPath, {
       };
       const admitted = saveThread({
         ...thr,
-        conversationStatus: 'triaged',
+        conversationStatus: hasOutstandingCards(thr.threadId) ? 'awaiting-operator' : 'triaged',
         executionStatus: activeSessionId ? 'running' : 'queued',
         executionRevision: nextExecRev,
         activeSessionId: worker,
@@ -1075,7 +1075,7 @@ export function openForumStore(dbPath, {
         deliverableVerified: true,
         custodyUnresolved: hasCustody,
         custodyRetained: hasCustody && thr.custodyRetained,
-        conversationStatus: hasCustody ? 'awaiting-operator' : 'resolved',
+        conversationStatus: hasCustody || hasOutstandingCards(thr.threadId) ? 'awaiting-operator' : 'resolved',
         statusChip: hasCustody ? 'Deliverable verified · custody unresolved' : 'Verified · settled',
         updatedAt: currentIso(),
       });
