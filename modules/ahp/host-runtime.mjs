@@ -5,6 +5,7 @@ import { hostname } from 'node:os';
 import { resolve } from 'node:path';
 import { createGatewayControlClient } from '../gateway/control-api.mjs';
 import { requestVaultOverGatewayStream } from '../vault/client.mjs';
+import { askHostDecision } from './host-decisions.mjs';
 import { loadAhpSdkPackages } from './venue-runtime.mjs';
 
 const AGENT_TOOL_OPS = [
@@ -594,7 +595,7 @@ function buildControlToolsForSession({
  * Starts a production Aperture AHP Host:
  * - Acquires Copilot inference credentials on demand via Aperture Vault over Gateway (or explicit env var).
  * - Runs `@microsoft/copilot-sdk` `startAhpHost` on loopback with durable `0700` state storage.
- * - Registers BOTH `ahp-host` (raw AHP WebSocket tunnel) and `ahp-host-control` (`ping` / `session.create` / `session.close`)
+ * - Registers BOTH `ahp-host` (raw AHP WebSocket tunnel) and `ahp-host-control` (including stateless `decision.ask`)
  *   on Gateway and upserts itself into `gateway-control/1` (`hosts.upsert`).
  * - Equips every session with live Gateway Control Plane tools (`aperture_venues_provision`, etc.) so agents
  *   can dynamically provision and attach additional repo worktree Venues on demand.
@@ -619,6 +620,7 @@ export async function startProductionAhpHost({
   vaultTargetUrl = 'https://api.github.com',
   githubTokenEnv = null,
   sdkDir = null,
+  loadSdkPackages = loadAhpSdkPackages,
   onLog = null,
 } = {}) {
   if (!connector || !hostId || !machineId || !workspace || !baseDir) {
@@ -649,6 +651,7 @@ export async function startProductionAhpHost({
   const approveAll = async () => ({ kind: 'approved' });
   const sessionCache = new Map(); // sessionId -> { sessionId, sessionUri, session }
   const idempotencyMap = new Map(); // idempotencyKey -> sessionId
+  const activeDecisions = new Set();
 
   async function acquireCopilotToken() {
     if (githubTokenEnv && process.env[githubTokenEnv]) {
@@ -822,12 +825,12 @@ export async function startProductionAhpHost({
     // Only recycle the SDK client for proactive credential refresh when NO sessions are active so
     // live chats and Venue transports are never interrupted mid-session.
     const nearExpiry = tokenExpiresAtMs > 0 && Date.now() >= (tokenExpiresAtMs - 120_000);
-    if (host && client && (!nearExpiry || sessionCache.size > 0)) return;
+    if (host && client && (!nearExpiry || sessionCache.size > 0 || activeDecisions.size > 0)) return;
     if (initPromise) return initPromise;
 
     initPromise = (async () => {
       const copilotToken = await acquireCopilotToken();
-      if (!sdkPackages) sdkPackages = await loadAhpSdkPackages({ sdkDir });
+      if (!sdkPackages) sdkPackages = await loadSdkPackages({ sdkDir });
 
       // Recycle idle client cleanly and clear stale session/idempotency caches.
       if (host || client) {
@@ -933,7 +936,7 @@ export async function startProductionAhpHost({
     },
   });
 
-  // 2. Register NDJSON Host control RPC provider (`ping`, `session.create`, `session.close`, `host.drain`), gated strictly to Hub mediation.
+  // 2. Register the NDJSON Host control RPC provider, gated strictly to Hub mediation.
   const sendDeduper = createSendDeduplicator();
   let hostDraining = false;
   const activeSendPromises = new Set();
@@ -964,9 +967,9 @@ export async function startProductionAhpHost({
         hostDraining = true;
         const waitIdleMs = Number.isFinite(Number(req.waitIdleMs)) ? Math.max(100, Number(req.waitIdleMs)) : 30_000;
         let timedOut = false;
-        if (activeSendPromises.size > 0) {
+        if (activeSendPromises.size > 0 || activeDecisions.size > 0) {
           await Promise.race([
-            Promise.allSettled([...activeSendPromises]),
+            Promise.allSettled([...activeSendPromises, ...activeDecisions]),
             new Promise(r => {
               const t = setTimeout(() => { timedOut = true; r(); }, waitIdleMs);
               t.unref();
@@ -989,6 +992,19 @@ export async function startProductionAhpHost({
         hostDraining = false;
         log({ event: 'host-undrained', hostId });
         return { ok: true, hostId, draining: false };
+      }
+      if (req.op === 'decision.ask') {
+        if (hostDraining) return { ok: false, code: 'host-draining', message: 'AHP Host is draining for upgrade' };
+        const decision = askHostDecision(req, async () => {
+          await ensureHostReady();
+          return client?.decisions ?? client?.rpc?.decisions;
+        });
+        activeDecisions.add(decision);
+        try {
+          return await decision;
+        } finally {
+          activeDecisions.delete(decision);
+        }
       }
       if (req.op === 'session.create') {
         if (hostDraining) {
@@ -1105,7 +1121,7 @@ export async function startProductionAhpHost({
     service: controlService,
     role,
     generation,
-    capabilities: ['ahp-host-control/1'],
+    capabilities: ['ahp-host-control/1', 'ahp-host-decision/1'],
     metadata: { hostId, ahpService: service },
     async onStream(gwStream, streamMeta) {
       if (streamMeta?.metadata?.via !== 'hub-control') {

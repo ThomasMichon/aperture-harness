@@ -28,6 +28,10 @@ Part of the [Aperture Harness Roadmap](../../ROADMAP.md).
 - Deploy sharded/rolling domain **Moderators** as Agenda proposers (with Gateway remaining sole transactional commit and dispatch authority) plus scheduled anti-graveyard sweeps (`Discuss` auto-archive after knowledge check, batched `Plan` Sweep Steering Cards, stalled `Autopilot` surfacing).
 - Wire low-priority idle-capacity **Knowledge Distiller** jobs updating Gateway's Tier 3 Internal Working Wiki (indexed by Aperture Search for recency-weighted contextual ramp-in—strictly rejecting silent auto-memory—and nominating mature rules for deliberate promotion to the external GitHub Knowledge Repo via Steering Card).
 
+On builds without a Forum/Agenda transaction backend, `moderator.propose` returns `unsupported-mutation` instead of queuing a task. A configured backend must validate the target and check `expectedRevision` in the same transaction as the change.
+
+The bundled Host uses its Vault-authenticated Copilot SDK's stateless decision API. It does not create a chat session. If the installed SDK lacks that API, routing returns `decision-unavailable`. Gateway persists promotion nominations by default; operators can list them with `distiller.listNominations`. A nomination does not write to the external Knowledge Repo.
+
 ### 9.4 — Automated Routines, 4-State Evaluators & Prioritized Slow-Chat Inbox UI
 - Implement Gateway-owned **Automated Routines** (typed state machines, stable logical occurrence IDs, idempotency, fresh AHP session per occurrence, graceful Forum-to-Routine graduation) and deterministic **four-state programmatic evaluators** (`pass`, `fail`, `not-yet`, `cannot-verify`) executing strictly on new evidence.
 - Add **Forum Lenses** (`Operator Inbox`, `Automated / Routines`, `Global Agenda`, `Fleet Topology`) to the Web Workbench with a cheap paginated Inbox projection (measured local p95 latency target at stated fleet load, consistent snapshot reload on cursor gap, zero runtime dependency on Grafana/telemetry) and sequential Steering Card triage.

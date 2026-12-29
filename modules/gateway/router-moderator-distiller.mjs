@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import { StateStoreError } from './state-store.mjs';
 
 // Phase 9.3: Stateless `decision.ask` Router, Sharded/Rolling Moderators & Idle-Capacity Knowledge Distiller.
 // Architectural invariants from `visions/forum-and-agenda.md` (§§3, 7, 8):
@@ -37,20 +39,13 @@ export const PROPOSAL_KINDS = Object.freeze(new Set([
 
 const SAFE_ID_RE = /^[a-z0-9][a-z0-9._:/-]{0,127}$/iu;
 
-function makeError(code, message, detail = null) {
-  const err = new Error(message);
-  err.code = code;
-  if (detail) err.detail = detail;
-  return err;
-}
-
 function isPlainObject(v) {
   return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
 }
 
 function assertSafeId(val, label) {
   if (typeof val !== 'string' || !val.trim() || !SAFE_ID_RE.test(val.trim())) {
-    throw makeError('invalid-input', `Invalid ${label}: "${String(val)}"`);
+    throw new StateStoreError('invalid-input', `Invalid ${label}: "${String(val)}"`);
   }
   return val.trim();
 }
@@ -67,7 +62,7 @@ export function createStatelessRouter({
   maxPromptChars = 12_000,
 } = {}) {
   if (typeof askHostFn !== 'function') {
-    throw makeError('invalid-input', 'createStatelessRouter requires askHostFn({ task, payload, stateless, transcript })');
+    throw new StateStoreError('invalid-input', 'createStatelessRouter requires askHostFn({ task, payload, stateless, transcript })');
   }
   const domainSet = new Set(allowedDomains.map(d => String(d).trim().toLowerCase()).filter(Boolean));
   let llmCallCount = 0;
@@ -87,12 +82,12 @@ export function createStatelessRouter({
 
     const effectiveTask = task || eventType;
     if (!AMBIGUOUS_ROUTER_TASKS.has(effectiveTask)) {
-      throw makeError('invalid-input', `Unsupported router task "${String(effectiveTask)}"`);
+      throw new StateStoreError('invalid-input', `Unsupported router task "${String(effectiveTask)}"`);
     }
 
     const serialized = JSON.stringify(payload || {});
     if (serialized.length > maxPromptChars) {
-      throw makeError('payload-too-large', `Router payload (${serialized.length} chars) exceeds maxPromptChars (${maxPromptChars})`);
+      throw new StateStoreError('payload-too-large', `Router payload (${serialized.length} chars) exceeds maxPromptChars (${maxPromptChars})`);
     }
 
     llmCallCount += 1;
@@ -106,7 +101,7 @@ export function createStatelessRouter({
       transcript: [],
     });
     if (!isPlainObject(raw)) {
-      throw makeError('invalid-router-output', `decision.ask (${effectiveTask}) must return a structured JSON object`);
+      throw new StateStoreError('invalid-router-output', `decision.ask (${effectiveTask}) must return a structured JSON object`);
     }
 
     const validated = validateRouterDecision(effectiveTask, raw, domainSet);
@@ -121,12 +116,12 @@ export function createStatelessRouter({
   function parseStrictBoolean(val, field, defaultVal = undefined) {
     if (val === undefined) {
       if (defaultVal === undefined) {
-        throw makeError('invalid-router-output', `decision.ask field "${field}" is required and must be a boolean`);
+        throw new StateStoreError('invalid-router-output', `decision.ask field "${field}" is required and must be a boolean`);
       }
       return defaultVal;
     }
     if (typeof val !== 'boolean') {
-      throw makeError('invalid-router-output', `decision.ask field "${field}" must be a boolean (got ${typeof val})`);
+      throw new StateStoreError('invalid-router-output', `decision.ask field "${field}" must be a boolean (got ${typeof val})`);
     }
     return val;
   }
@@ -136,7 +131,7 @@ export function createStatelessRouter({
       const shard = String(raw.domainShard || 'general').trim().toLowerCase();
       const rawConf = raw.confidence === undefined ? 0.5 : Number(raw.confidence);
       if (!Number.isFinite(rawConf) || rawConf < 0 || rawConf > 1) {
-        throw makeError('invalid-router-output', `decision.ask confidence must be a finite number in [0, 1] (got "${String(raw.confidence)}")`);
+        throw new StateStoreError('invalid-router-output', `decision.ask confidence must be a finite number in [0, 1] (got "${String(raw.confidence)}")`);
       }
       return {
         domainShard: domains.has(shard) ? shard : 'general',
@@ -173,7 +168,7 @@ export function createStatelessRouter({
         summary: typeof raw.summary === 'string' ? raw.summary.trim().slice(0, 1000) : '',
       };
     }
-    throw makeError('invalid-input', `Unknown router task "${task}"`);
+    throw new StateStoreError('invalid-input', `Unknown router task "${task}"`);
   }
 
   function stats() {
@@ -199,7 +194,7 @@ export function createModeratorCoordinator({
   nowMs = () => Date.now(),
 } = {}) {
   if (typeof commitProposalFn !== 'function') {
-    throw makeError('invalid-input', 'createModeratorCoordinator requires commitProposalFn(proposal)');
+    throw new StateStoreError('invalid-input', 'createModeratorCoordinator requires commitProposalFn(proposal)');
   }
   const allowedProposers = new Set(['router', ...registeredModerators]);
   const proposals = [];
@@ -217,35 +212,26 @@ export function createModeratorCoordinator({
     expectedRevision = undefined,
   } = {}) {
     if (!PROPOSAL_KINDS.has(kind)) {
-      throw makeError('invalid-input', `Invalid proposal kind "${kind}"`);
+      throw new StateStoreError('invalid-input', `Invalid proposal kind "${kind}"`);
     }
     const safeProposer = assertSafeId(proposerId, 'proposerId');
     const safeThread = assertSafeId(threadId, 'threadId');
     // Enforce Moderator-only Agenda proposals (workers cannot mutate Global Agenda directly in v1!).
     if ((proposerRole !== 'moderator' && proposerRole !== 'router') || !allowedProposers.has(safeProposer)) {
-      throw makeError(
+      throw new StateStoreError(
         'forbidden',
         `Principal "${safeProposer}" (role=${proposerRole}) is not an authorized Moderator/Router; only Moderators and Router may propose Agenda mutations`,
       );
     }
 
-    const effectiveId = proposalId ? assertSafeId(proposalId, 'proposalId') : `prop-${randomUUID().slice(0, 12)}`;
-    if (proposalsById.has(effectiveId)) {
-      const prior = proposalsById.get(effectiveId);
-      if (prior.proposerId !== safeProposer || prior.kind !== kind || prior.threadId !== safeThread) {
-        throw makeError('conflict', `proposalId "${effectiveId}" already used with different proposer, kind, or threadId`);
-      }
-      return { ...prior, deduplicated: true };
+    if (!isPlainObject(payload)) {
+      throw new StateStoreError('invalid-input', 'Proposal payload must be an object');
     }
-    if (inFlightProposals.has(effectiveId)) {
-      const inflight = inFlightProposals.get(effectiveId);
-      if (inflight.proposerId !== safeProposer || inflight.kind !== kind || inflight.threadId !== safeThread) {
-        throw makeError('conflict', `proposalId "${effectiveId}" is in flight with different proposer, kind, or threadId`);
-      }
-      const res = await inflight.promise;
-      return { ...res, deduplicated: true };
+    if (expectedRevision !== undefined && (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0)) {
+      throw new StateStoreError('invalid-input', 'expectedRevision must be a non-negative integer');
     }
 
+    const effectiveId = proposalId === null ? `prop-${randomUUID().slice(0, 12)}` : assertSafeId(proposalId, 'proposalId');
     const proposal = {
       proposalId: effectiveId,
       proposerId: safeProposer,
@@ -253,10 +239,21 @@ export function createModeratorCoordinator({
       domainShard: String(domainShard || 'general').trim().toLowerCase(),
       kind,
       threadId: safeThread,
-      payload: isPlainObject(payload) ? payload : {},
+      payload,
       ...(expectedRevision !== undefined ? { expectedRevision } : {}),
       createdAt: new Date(nowMs()).toISOString(),
     };
+
+    const prior = proposalsById.get(effectiveId);
+    const inFlight = inFlightProposals.get(effectiveId);
+    const original = prior || inFlight?.proposal;
+    if (original) {
+      const fields = ['proposerId', 'proposerRole', 'domainShard', 'kind', 'threadId', 'payload', 'expectedRevision'];
+      if (fields.some(field => !isDeepStrictEqual(original[field], proposal[field]))) {
+        throw new StateStoreError('conflict', `proposalId "${effectiveId}" already used with different proposal parameters`);
+      }
+      return { ...(prior || await inFlight.promise), deduplicated: true };
+    }
 
     // Reserve effectiveId synchronously before awaiting commitProposalFn so overlapping retries deduplicate cleanly!
     const commitPromise = (async () => {
@@ -266,7 +263,7 @@ export function createModeratorCoordinator({
       proposalsById.set(effectiveId, record);
       return record;
     })();
-    inFlightProposals.set(effectiveId, { proposerId: safeProposer, kind, threadId: safeThread, promise: commitPromise });
+    inFlightProposals.set(effectiveId, { proposal, promise: commitPromise });
     try {
       return await commitPromise;
     } finally {
@@ -444,7 +441,7 @@ export function createKnowledgeDistiller({
   maxQueueSize = 256,
 } = {}) {
   if (!workingWiki || (typeof workingWiki.putPage !== 'function' && typeof workingWiki.writeEntry !== 'function')) {
-    throw makeError('invalid-input', 'createKnowledgeDistiller requires a Tier 3 workingWiki instance with putPage()');
+    throw new StateStoreError('invalid-input', 'createKnowledgeDistiller requires a Tier 3 workingWiki instance with putPage()');
   }
   const boundedQueueCap = Math.max(1, Number(maxQueueSize || 256));
   const pendingJobs = [];
@@ -465,7 +462,7 @@ export function createKnowledgeDistiller({
   } = {}) {
     // Strict Anti-Auto-Memory guard: silent direct writes to external GitHub Knowledge Repo are NEVER permitted!
     if (directExternalWrite) {
-      throw makeError(
+      throw new StateStoreError(
         'anti-auto-memory-violation',
         'Silent auto-memory or direct external Knowledge Repo writes are strictly prohibited; distill to local Working Wiki and nominate via Steering Card instead',
       );
@@ -473,14 +470,14 @@ export function createKnowledgeDistiller({
     const safeThread = assertSafeId(sourceThreadId, 'sourceThreadId');
     const rawTopic = String(topicKey || '').trim().toLowerCase();
     if (rawTopic.includes('..') || rawTopic.includes('/') || rawTopic.includes('\\') || rawTopic.startsWith('.')) {
-      throw makeError('invalid-input', `Invalid topicKey "${String(topicKey)}": path traversal or leading dot is forbidden`);
+      throw new StateStoreError('invalid-input', `Invalid topicKey "${String(topicKey)}": path traversal or leading dot is forbidden`);
     }
     const cleanTopic = rawTopic.replace(/[^a-z0-9_-]+/gu, '-').replace(/^-+|-+$/gu, '');
     if (!cleanTopic || !SAFE_TOPIC_SLUG_RE.test(cleanTopic)) {
-      throw makeError('invalid-input', `Invalid topicKey "${String(topicKey)}": must normalize to a valid slug`);
+      throw new StateStoreError('invalid-input', `Invalid topicKey "${String(topicKey)}": must normalize to a valid slug`);
     }
     const cleanSummary = typeof summary === 'string' ? summary.trim().slice(0, 4000) : '';
-    if (!cleanSummary) throw makeError('invalid-input', 'summary must be non-empty');
+    if (!cleanSummary) throw new StateStoreError('invalid-input', 'summary must be non-empty');
 
     const job = {
       jobId: `dist-${randomUUID().slice(0, 12)}`,
@@ -504,7 +501,7 @@ export function createKnowledgeDistiller({
       pendingJobs[existingIdx] = job;
     } else {
       if (pendingJobs.length >= boundedQueueCap) {
-        throw makeError('queue-full', `Knowledge Distillation queue is full (${boundedQueueCap}); deferring new distillation job`);
+        throw new StateStoreError('queue-full', `Knowledge Distillation queue is full (${boundedQueueCap}); deferring new distillation job`);
       }
       pendingJobs.push(job);
     }
@@ -635,7 +632,7 @@ export function createKnowledgeDistiller({
           pendingNominations.delete(job.topicKey);
         } else {
           nominationCard = cardSpec;
-          // Retain unpublished nomination durably in pendingNominations so it is never lost before an emitter runs!
+          // Retain unpublished nominations for an emitter to flush later.
           pendingNominations.set(job.topicKey, { topicKey: job.topicKey, commitRev: currentCommitRev, proposalRevision: nextProposalRev, card: cardSpec });
         }
         nominations.push({ topicKey: job.topicKey, card: nominationCard, published: nominationPublished });

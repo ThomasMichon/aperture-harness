@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import {
   chmodSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync,
   renameSync, rmSync, statSync, writeFileSync,
@@ -18,7 +18,7 @@ import { createWorkRoutingOps } from './state-work.mjs';
 export const GATEWAY_STATE_SCHEMA_VERSION = SUPPORTED_STATE_SCHEMA_VERSION;
 export const COLLECTIONS = Object.freeze([
   'machines', 'sessions', 'tasks', 'handoffs', 'assets',
-  'hosts', 'venueSources', 'venues', 'attachments',
+  'hosts', 'venueSources', 'venues', 'attachments', 'knowledgePromotionNominations',
 ]);
 
 const MACHINE_STATUSES = new Set(['online', 'offline', 'draining', 'unknown']);
@@ -488,6 +488,7 @@ function makeEmptyStore(nowIso, version = GATEWAY_STATE_SCHEMA_VERSION) {
     venueSources: Object.create(null),
     venues: Object.create(null),
     attachments: Object.create(null),
+    knowledgePromotionNominations: Object.create(null),
   };
 }
 
@@ -831,6 +832,32 @@ export function createGatewayStateStore({
 
   // --- Summary & Lifecycle ---
 
+  function publishPromotionNomination(spec) {
+    assertWritable();
+    const card = assertBoundedJson(spec, 'promotion nomination');
+    const targets = Object.entries(card.targetRevisions || {});
+    if (card.kind !== 'standalone' || card.proposalAction !== 'knowledge.promote' || targets.length !== 1
+      || !/^wiki:topics\/[a-z0-9_-]+\.md$/u.test(targets[0][0]) || typeof targets[0][1] !== 'string' || !targets[0][1]) {
+      throw new StateStoreError('invalid-input', 'Promotion nomination must target one Working Wiki topic revision');
+    }
+    const nominationId = `promotion-${createHash('sha256').update(JSON.stringify(targets)).digest('hex')}`;
+    const nominations = doc.knowledgePromotionNominations;
+    if (nominations[nominationId]) return structuredClone(nominations[nominationId]);
+    const record = { ...card, nominationId, createdAt: currentIso(), revision: 1 };
+    nominations[nominationId] = record;
+    commitMutation(() => { delete nominations[nominationId]; });
+    return structuredClone(record);
+  }
+
+  function listPromotionNominations({ limit = 100, offset = 0 } = {}) {
+    assertOpen();
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100 || !Number.isSafeInteger(offset) || offset < 0) {
+      throw new StateStoreError('invalid-input', 'Expected a nomination limit of 1–100 and a non-negative offset');
+    }
+    const newestFirst = Object.values(doc.knowledgePromotionNominations).reverse();
+    return structuredClone(newestFirst.slice(offset, offset + limit));
+  }
+
   function summary() {
     assertOpen();
     const now = nowMs();
@@ -1153,6 +1180,7 @@ export function createGatewayStateStore({
     get readOnly() { return readOnly; },
 
     summary,
+    assertWritable,
     createBackup,
     promoteToWriter,
     flush,
@@ -1166,6 +1194,9 @@ export function createGatewayStateStore({
     updateSessionStatus,
     getSession,
     listSessions,
+
+    publishPromotionNomination,
+    listPromotionNominations,
 
     ...workOps,
     ...assetOps,

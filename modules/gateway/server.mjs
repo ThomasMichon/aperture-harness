@@ -13,7 +13,7 @@ import {
 import {
   GATEWAY_STATE_PROTOCOL, GATEWAY_STATE_SERVICE, canActorWriteState, createGatewayStateStreamSession, isAdminActor,
 } from './state-service.mjs';
-import { createGatewayStateStore } from './state-store.mjs';
+import { createGatewayStateStore, StateStoreError } from './state-store.mjs';
 import { createArtifactApiHandler, openArtifactStore } from './artifact-store.mjs';
 import {
   createKnowledgeDistiller,
@@ -91,16 +91,18 @@ export function createGatewayHub({
       return callerActor.allowedMachines.includes(machineId);
     };
     // Target the structured Host control service (`ahp-host-control` or configured controlService), NEVER raw TCP tunnels!
-    const controlCandidates = listProviders({ service: 'ahp-host-control' })
+    const supportsDecision = p => p.capabilities.includes('ahp-host-control/1') && p.capabilities.includes('ahp-host-decision/1');
+    const controlCandidates = listProviders()
+      .filter(p => p.service === 'ahp-host-control' || supportsDecision(p))
       .filter(p => allowedByActor(p.machineId) && isMachineAuthorizedForPrincipal({
         machineId: p.machineId,
         principal: callerActor.principal,
         roles: Array.isArray(callerActor.roles) ? callerActor.roles : [],
         allowedMachines: Array.isArray(callerActor.allowedMachines) ? callerActor.allowedMachines : null,
       }).ok);
-    const prov = controlCandidates[0];
+    const prov = controlCandidates.find(supportsDecision) || controlCandidates[0];
     if (!prov) {
-      throw new Error('No authorized live AHP Host control service (ahp-host-control) registered for stateless decision.ask routing');
+      throw new StateStoreError('not-found', 'No authorized live AHP Host control service registered for stateless decision.ask routing');
     }
     const opened = await openHubStream({
       service: prov.service,
@@ -110,7 +112,7 @@ export function createGatewayHub({
       timeoutMs: 10_000,
     });
     if (!opened?.ok) {
-      throw new Error(opened?.message || 'AHP Host rejected decision.ask stream');
+      throw new StateStoreError(opened?.code || 'decision-unavailable', opened?.message || 'AHP Host rejected decision.ask stream');
     }
     const MAX_DECISION_REPLY_BYTES = 64 * 1024;
     return new Promise((resolveCall, rejectCall) => {
@@ -141,8 +143,10 @@ export function createGatewayHub({
           const nl = text.indexOf('\n');
           try {
             const parsed = JSON.parse(text.slice(0, nl).trim());
-            if (parsed?.ok === false) finish(new Error(parsed.message || 'decision.ask failed'));
-            else finish(null, parsed?.result !== undefined ? parsed.result : parsed);
+            if (parsed?.ok === false) {
+              const code = typeof parsed.code === 'string' && parsed.code ? parsed.code : 'host-error';
+              finish(new StateStoreError(code, parsed.message || 'decision.ask failed'));
+            } else finish(null, parsed?.result !== undefined ? parsed.result : parsed);
           } catch {
             finish(new Error('Invalid JSON from decision.ask AHP Host'));
           }
@@ -159,63 +163,36 @@ export function createGatewayHub({
   const activeStatelessRouter = statelessRouter || createStatelessRouter({
     askHostFn: typeof askDecisionHostFn === 'function' ? askDecisionHostFn : defaultAskDecisionHostFn,
   });
-  const defaultCommitAgendaProposalFn = async (proposal) => {
-    if (!activeStateStore || activeStateStore.closed || activeStateStore.standby || activeStateStore.readOnly) {
-      throw new Error('Gateway state store is not writable; cannot commit Agenda proposal');
-    }
-    const created = activeStateStore.createTask({
-      kind: 'task',
-      title: `Agenda ${proposal.kind}: ${proposal.threadId}`,
-      payload: {
-        proposalId: proposal.proposalId,
-        kind: proposal.kind,
-        threadId: proposal.threadId,
-        domainShard: proposal.domainShard,
-        payload: proposal.payload,
-      },
-      createdBy: proposal.proposerId,
-      idempotencyKey: `agenda-proposal:${proposal.proposalId}`,
-      metadata: {
-        agendaProposal: true,
-        proposalId: proposal.proposalId,
-        proposalKind: proposal.kind,
-        threadId: proposal.threadId,
-        domainShard: proposal.domainShard,
-      },
-    });
-    return { committed: true, taskId: created.taskId, proposalId: proposal.proposalId };
-  };
   const activeModeratorCoordinator = moderatorCoordinator || (activeStateStore
     ? createModeratorCoordinator({
       router: activeStatelessRouter,
-      commitProposalFn: typeof commitAgendaProposalFn === 'function' ? commitAgendaProposalFn : defaultCommitAgendaProposalFn,
+      commitProposalFn: commitAgendaProposalFn ?? (({ kind }) => {
+        throw new StateStoreError('unsupported-mutation', `Cannot commit Agenda mutation "${kind}": no Forum/Agenda transaction backend is configured`);
+      }),
     })
     : null);
   const assertDistillerWritable = () => {
     if (!activeStateStore || activeStateStore.closed || activeStateStore.standby || activeStateStore.readOnly) {
-      throw new Error('Gateway state store is not writable; refusing Working Wiki distillation write');
+      throw new StateStoreError('standby-writer', 'Gateway state store is not writable; refusing Working Wiki distillation write');
     }
     if (typeof activeStateStore.assertWritable === 'function') activeStateStore.assertWritable();
   };
+  const makeDistiller = (wiki) => createKnowledgeDistiller({
+    workingWiki: wiki,
+    assertWritableFn: assertDistillerWritable,
+    emitPromotionCardFn: emitPromotionCardFn ?? (activeStateStore?.publishPromotionNomination
+      ? (card) => activeStateStore.publishPromotionNomination(card)
+      : null),
+  });
   let lazyWorkingWiki = activeWorkingWiki;
-  let lazyKnowledgeDistiller = knowledgeDistiller || (activeWorkingWiki
-    ? createKnowledgeDistiller({
-      workingWiki: activeWorkingWiki,
-      assertWritableFn: assertDistillerWritable,
-      ...(typeof emitPromotionCardFn === 'function' ? { emitPromotionCardFn } : {}),
-    })
-    : null);
+  let lazyKnowledgeDistiller = knowledgeDistiller || (activeWorkingWiki ? makeDistiller(activeWorkingWiki) : null);
   const derivedWikiDir = workingWikiDir || (statePath ? `${statePath}.working-wiki` : (activeStateStore?.statePath ? `${activeStateStore.statePath}.working-wiki` : null));
   function getEffectiveKnowledgeDistiller() {
     if (lazyKnowledgeDistiller) return lazyKnowledgeDistiller;
     if (!derivedWikiDir) return null;
     try {
       lazyWorkingWiki = openWorkingWiki(derivedWikiDir);
-      lazyKnowledgeDistiller = createKnowledgeDistiller({
-        workingWiki: lazyWorkingWiki,
-        assertWritableFn: assertDistillerWritable,
-        ...(typeof emitPromotionCardFn === 'function' ? { emitPromotionCardFn } : {}),
-      });
+      lazyKnowledgeDistiller = makeDistiller(lazyWorkingWiki);
       return lazyKnowledgeDistiller;
     } catch (err) {
       if (typeof onStateError === 'function') onStateError(err, { subsystem: 'working-wiki' });

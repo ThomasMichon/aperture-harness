@@ -7,7 +7,7 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { generateApertureCodename, isApertureCodename } from '../modules/ahp/codenames.mjs';
-import { createSendDeduplicator, dispatchAhpContinuationTurn, projectAhpTurns, schedulePostIdleContinuation, sendAhpChatTurn } from '../modules/ahp/host-runtime.mjs';
+import { createSendDeduplicator, dispatchAhpContinuationTurn, projectAhpTurns, schedulePostIdleContinuation, sendAhpChatTurn, startProductionAhpHost } from '../modules/ahp/host-runtime.mjs';
 import { buildEnrichedVenuePath } from '../modules/ahp/venue-runtime.mjs';
 import { buildCleanGitEnv, createWorktreeAllocator, registerWorktreeAllocatorOnGateway, resolveGitExecutable } from '../modules/ahp/worktree-allocator.mjs';
 import { createStaticTokenVerifier } from '../modules/gateway/auth.mjs';
@@ -17,7 +17,8 @@ import { CONTROL_OPERATIONS, createControlPlane, createGatewayControlClient } fr
 import { createControlMcpHandler, listControlMcpTools } from '../modules/gateway/control-mcp.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
 import { createGatewayStateClient } from '../modules/gateway/state-client.mjs';
-import { createGatewayStateStore } from '../modules/gateway/state-store.mjs';
+import { createGatewayStateStore, StateStoreError } from '../modules/gateway/state-store.mjs';
+import { createKnowledgeDistiller, createModeratorCoordinator } from '../modules/gateway/router-moderator-distiller.mjs';
 import { renderObservatoryHtml, startLocalUiProxy } from '../modules/gateway/web-ui.mjs';
 
 function makeTempDir(prefix) {
@@ -47,7 +48,7 @@ function makeJsonRpcProviderHandler(responder) {
   };
 }
 
-async function startFixtureHub(tmp) {
+async function startFixtureHub(tmp, options = {}) {
   const tokens = {
     'tok-op': { principal: 'operator@example.com', roles: ['admin'] },
     'tok-ro': { principal: 'viewer@example.com', roles: ['readonly'] },
@@ -55,10 +56,193 @@ async function startFixtureHub(tmp) {
   const hub = createGatewayHub({
     verifyAuth: createStaticTokenVerifier(tokens),
     statePath: join(tmp, 'gateway-state.json'),
+    ...options,
   });
   const addr = await hub.listen(0, '127.0.0.1');
   return { hub, wsUrl: `ws://127.0.0.1:${addr.port}/gw` };
 }
+
+test('default Agenda proposals reject without creating any work; validation errors keep their RPC codes', async () => {
+  const tmp = makeTempDir('ap-ctrl-agenda-');
+  const stateStore = createGatewayStateStore();
+  const { hub, wsUrl } = await startFixtureHub(tmp, { stateStore, closeStateStore: true });
+  const conn = createGatewayConnector({
+    machineId: 'operator-box', endpoints: [wsUrl], auth: { scheme: 'bearer', token: 'tok-op' },
+  });
+  const ctrl = createGatewayControlClient({ connector: conn });
+  try {
+    await conn.start();
+    const propose = (params) => ctrl.call('moderator.propose', {
+      proposerId: 'mod-platform', kind: 'archive', threadId: 'thread-1', ...params,
+    });
+    await assert.rejects(propose({ kind: 'invented' }), { code: 'invalid-input' });
+    await assert.rejects(propose({ expectedRevision: '1' }), { code: 'invalid-input' });
+    await assert.rejects(propose({ proposerId: 'unknown-moderator' }), { code: 'forbidden' });
+    for (const kind of ['archive', 'set-priority', 'reorder']) {
+      await assert.rejects(propose({ kind, expectedRevision: 1 }), { code: 'unsupported-mutation' });
+    }
+    assert.deepEqual(hub.stateStore.listTasks(), []);
+    assert.deepEqual(hub.moderatorCoordinator.listProposals(), []);
+    await assert.rejects(ctrl.call('router.route', { eventType: 'invented' }), { code: 'invalid-input' });
+    await assert.rejects(ctrl.call('router.route', { eventType: 'domain-routing' }), { code: 'not-found' });
+  } finally {
+    ctrl.close();
+    await conn.close();
+    await hub.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Agenda RPC forwards a commit revision and preserves backend errors and retry conflicts', async () => {
+  const store = createGatewayStateStore();
+  const distiller = createKnowledgeDistiller({ workingWiki: { putPage() {} }, maxQueueSize: 1 });
+  let item = { threadId: 'thread-1', revision: 3, priority: 10 };
+  const coordinator = createModeratorCoordinator({
+    commitProposalFn: ({ threadId, expectedRevision, payload }) => {
+      if (threadId !== item.threadId) throw new StateStoreError('not-found', 'Thread not found');
+      if (expectedRevision !== item.revision) {
+        throw new StateStoreError('conflict', 'Stale Thread revision', { expectedRevision, actualRevision: item.revision });
+      }
+      item = { ...item, revision: item.revision + 1, priority: payload.priority };
+      return item;
+    },
+  });
+  const plane = createControlPlane({
+    stateStore: store,
+    getModeratorCoordinator: () => coordinator,
+    getKnowledgeDistiller: () => distiller,
+  });
+  const actor = { principal: 'operator@example.com', roles: ['admin'] };
+  const dispatch = (op, params) => plane.dispatch({ op, params }, actor);
+  const params = {
+    proposalId: 'proposal-1', proposerId: 'mod-platform', kind: 'set-priority',
+    threadId: 'thread-1', expectedRevision: 3, payload: { priority: 85 },
+  };
+  try {
+    assert.equal((await dispatch('moderator.propose', { ...params, threadId: 'missing-thread' })).code, 'not-found');
+    const stale = await dispatch('moderator.propose', { ...params, expectedRevision: 2 });
+    assert.equal(stale.code, 'conflict');
+    assert.deepEqual(stale.detail, { expectedRevision: 2, actualRevision: 3 });
+    assert.equal(item.priority, 10);
+    assert.deepEqual(coordinator.listProposals(), []);
+    const committed = await dispatch('moderator.propose', params);
+    assert.deepEqual(committed.result.commitResult, { threadId: 'thread-1', revision: 4, priority: 85 });
+    assert.equal((await dispatch('moderator.propose', params)).result.deduplicated, true);
+    assert.equal((await dispatch('moderator.propose', { ...params, expectedRevision: 4 })).code, 'conflict');
+    assert.equal((await dispatch('moderator.propose', { ...params, payload: { priority: 99 } })).code, 'conflict');
+    assert.equal(item.priority, 85);
+
+    const job = { sourceThreadId: 'thread-1', topicKey: 'routing', summary: 'Reusable context' };
+    assert.equal((await dispatch('distiller.enqueue', { ...job, directExternalWrite: true })).code, 'anti-auto-memory-violation');
+    assert.equal((await dispatch('distiller.enqueue', job)).ok, true);
+    assert.equal((await dispatch('distiller.enqueue', { ...job, sourceThreadId: 'thread-2' })).code, 'queue-full');
+  } finally {
+    store.close();
+  }
+});
+
+test('[os-boundary] default promotion publisher retains nominations across a Gateway restart', async () => {
+  const tmp = makeTempDir('ap-ctrl-promotions-');
+  const statePath = join(tmp, 'gateway-state.json');
+  const workingWiki = { putPage: () => ({ commitOid: 'a'.repeat(40) }) };
+  const { hub, wsUrl } = await startFixtureHub(tmp, { workingWiki });
+  const conn = createGatewayConnector({
+    machineId: 'operator-box', endpoints: [wsUrl], auth: { scheme: 'bearer', token: 'tok-op' },
+  });
+  const ctrl = createGatewayControlClient({ connector: conn });
+  try {
+    await conn.start();
+    await ctrl.call('distiller.enqueue', {
+      sourceThreadId: 'thread-1', topicKey: 'routing', summary: 'Reusable context', suggestExternalPromotion: true,
+    });
+    const { nominations: [nomination] } = await ctrl.call('distiller.processIdle');
+    assert.equal(nomination.published, true);
+    assert.equal(nomination.card.proposalAction, 'knowledge.promote');
+    assert.equal(nomination.card.questions[0].recommendedDefault, 'keep-local');
+    assert.deepEqual(await ctrl.call('distiller.listNominations'), [nomination.card]);
+    ctrl.close();
+    await conn.close();
+    await hub.close();
+
+    const restored = createGatewayStateStore({ statePath, readOnly: true });
+    try {
+      assert.deepEqual(restored.listPromotionNominations(), [nomination.card]);
+    } finally {
+      restored.close();
+    }
+  } finally {
+    ctrl.close();
+    await conn.close();
+    if (!hub.stateStore.closed) await hub.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('[os-boundary] bundled AHP Host routes decisions through its Vault-authenticated SDK, not a session', async () => {
+  const tmp = makeTempDir('ap-ctrl-host-decisions-');
+  const stateStore = createGatewayStateStore();
+  const { hub, wsUrl } = await startFixtureHub(tmp, { stateStore, closeStateStore: true });
+  const conn = createGatewayConnector({
+    machineId: 'host-box', endpoints: [wsUrl], auth: { scheme: 'bearer', token: 'tok-op' },
+  });
+  const ctrl = createGatewayControlClient({ connector: conn });
+  const calls = [];
+  let refuseKnowledge = false;
+  let host;
+  try {
+    await conn.start();
+    await conn.registerProvider({
+      service: 'vault', role: 'user', generation: 1,
+      onStream: makeJsonRpcProviderHandler(req => {
+        assert.equal(req.op, 'token');
+        return { ok: true, token: 'test-copilot-token' };
+      }),
+    });
+    host = await startProductionAhpHost({
+      connector: conn, hostId: 'host-1', machineId: 'host-box', controlService: 'custom-host-control',
+      workspace: join(tmp, 'workspace'), baseDir: join(tmp, 'host-state'),
+      loadSdkPackages: async () => ({
+        RuntimeConnection: { forDefault: () => ({}) },
+        CopilotClient: class {
+          constructor(config) { assert.equal(config.github.token, 'test-copilot-token'); }
+          start() {}
+          stop() {}
+          startAhpHost() { return { url: 'ws://127.0.0.1:1' }; }
+          createSession() { assert.fail('Routing must not create a session'); }
+          decisions = {
+            ask: async (request) => {
+              calls.push(request);
+              return { answers: request.questions.map(({ name }) => {
+                if (name === 'domainShard') return { name, kind: 'choice', value: 'platform', confidence: 0.95 };
+                if (refuseKnowledge) return { name, kind: 'refused' };
+                return { name, kind: 'boolean', probability: name === 'valuable' ? 0.8 : 0.1 };
+              }) };
+            },
+          };
+        },
+      }),
+    });
+    assert.equal(host.status, 'online');
+    assert.equal((await ctrl.call('router.route', { eventType: 'budget-check' })).deterministic, true);
+    assert.equal(calls.length, 0);
+    const payload = { text: 'Storage topic' };
+    const route = await ctrl.call('router.route', { eventType: 'domain-routing', payload });
+    assert.equal(route.decision.domainShard, 'platform');
+    assert.equal(route.decision.confidence, 0.95);
+    assert.deepEqual(JSON.parse(calls[0].context.text), payload);
+    const gate = await ctrl.call('router.route', { eventType: 'knowledge-gate', payload });
+    assert.equal(gate.decision.valuable, true);
+    assert.equal(gate.decision.suggestExternalPromotion, false);
+    refuseKnowledge = true;
+    await assert.rejects(ctrl.call('router.route', { eventType: 'knowledge-gate', payload }), { code: 'invalid-router-output' });
+  } finally {
+    await host?.dispose();
+    ctrl.close();
+    await conn.close();
+    await hub.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
 
 test('Service-API-First gateway-control/1: Observatory, authorization, zero-inference & prefix invariants', async () => {
   const tmp = makeTempDir('ap-ctrl-obs-');

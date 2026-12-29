@@ -539,6 +539,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
         kind: { type: 'string' },
         threadId: { type: 'string' },
         payload: { type: 'object' },
+        expectedRevision: { type: 'integer', minimum: 0 },
       },
     },
   },
@@ -586,6 +587,19 @@ export const CONTROL_OPERATIONS = Object.freeze([
       properties: {
         quotaPressureLevel: { type: 'string', enum: ['normal', 'elevated', 'critical'] },
         maxJobs: { type: 'integer' },
+      },
+    },
+  },
+  {
+    op: 'distiller.listNominations',
+    mcpName: 'aperture_distiller_list_nominations',
+    mutating: false,
+    description: 'List persisted Working Wiki promotion nominations for operator review; listing does not approve a promotion.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        limit: { type: 'integer', minimum: 1, maximum: 100 },
+        offset: { type: 'integer', minimum: 0 },
       },
     },
   },
@@ -3151,6 +3165,14 @@ export function createControlPlane({
           if (!dist) throw new StateStoreError('not-found', 'Knowledge Distiller is not configured on this Gateway Hub');
           if (!admin) throw new StateStoreError('forbidden', 'distiller.processIdle requires admin/moderator authority');
           result = await dist.processIdleBatch(params);
+          break;
+        }
+        case 'distiller.listNominations': {
+          if (!admin) throw new StateStoreError('forbidden', 'distiller.listNominations requires admin authority');
+          if (typeof store.listPromotionNominations !== 'function') {
+            throw new StateStoreError('not-found', 'Promotion nomination store is not configured on this Gateway Hub');
+          }
+          result = store.listPromotionNominations(params);
           break;
         }
         case 'connections.validate': {
