@@ -248,7 +248,7 @@ describe('Phase 7.2 Tier 2 Content-Addressed Object Store & Tier 3 Local Working
       const roFuture = openArtifactStore(join(v2Dir, 'cas'));
       try {
         assert.equal(roFuture.safeStartReadOnly, true);
-        assert.throws(() => roFuture.put(Buffer.from('blocked'), { scopeKey: 's1' }), /read-only/iu);
+        assert.throws(() => roFuture.put(Buffer.from('blocked'), { scopeKey: 's1' }), /safe-start/iu);
       } finally {
         roFuture.close();
       }
