@@ -362,12 +362,14 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
       assert.equal(reconciled.status, 'not-applied');
       assert.deepEqual(reconciled.payload, comment);
 
-      await assert.rejects(broker.submitExternalWrite({
-        grantId: grant.grantId, actor: 'worker-1', idempotencyKey: 'reject-secret',
-        target: { repo: 'example/repo' }, operation: 'pr.comment',
-        payload: { ...comment, options: { access_token: 'not-for-persistence' } },
-        executeFn: () => assert.fail('Credential-bearing payload must not be sent'),
-      }), /authentication material/u);
+      for (const key of ['access_token', 'client_secret', 'clientSecret']) {
+        await assert.rejects(broker.submitExternalWrite({
+          grantId: grant.grantId, actor: 'worker-1', idempotencyKey: 'reject-secret',
+          target: { repo: 'example/repo' }, operation: 'pr.comment',
+          payload: { ...comment, options: { [key]: 'not-for-persistence' } },
+          executeFn: () => assert.fail('Credential-bearing payload must not be sent'),
+        }), /authentication material/u);
+      }
       assert.equal(broker.listIntents().some(i => i.idempotencyKey === 'reject-secret'), false);
       for (const url of [
         'https://forge.example.org/api?format=json&%61ccess_token=example-value',
@@ -830,19 +832,55 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
     }
   });
 
-  test('Gateway routes custody takeover to the owning allocator and binds it to the administrator and held token', async () => {
+  test('[os-boundary] HTTP and control both enforce all matching machine-owner policies', async () => {
+    const fence = openResourceFence();
+    const hub = createGatewayHub({
+      resourceFence: fence,
+      statePath: join(makeTmp('fence-machine-policy-'), 'state.json'),
+      statePolicy: {
+        machineOwners: { 'Box-A': ['alice', 'carol'], 'box-a': ['bob', 'carol'] },
+      },
+      verifyAuth: async ({ auth }) => ({ ok: true, principal: auth.token, roles: ['provider'] }),
+    });
+    try {
+      const { port } = await hub.listen();
+      for (const [principal, expectedStatus] of [['alice', 403], ['bob', 403], ['carol', 200]]) {
+        for (const [path, body] of [
+          ['/api/v1/fence/sync', { machineId: 'BOX-A' }],
+          ['/api/v1/rpc', { op: 'fence.sync', params: { machineId: 'BOX-A' } }],
+        ]) {
+          const res = await fetch(`http://127.0.0.1:${port}${path}`, {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${principal}`, 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+          });
+          assert.equal(res.status, expectedStatus, `${path}: ${principal}`);
+          await res.json();
+        }
+      }
+    } finally {
+      await hub.close();
+      fence.close();
+    }
+  });
+
+  test('Gateway routes custody takeover to the owning allocator before and after the owner changes', async () => {
       const fence = openResourceFence();
       const { custody } = fence.acquireWriteCustody({
         resource: { kind: 'worktree', machineId: 'box-a', resolvedPath: '/srv/workspace-a' },
         ownerId: 'venue-a', processGroupId: 'boundary-a',
       });
       const calls = [];
+      const venueA = { venueId: 'venue-a', machineId: 'Box-A', workspace: '/srv/workspace-a', sourceId: 'source-a' };
+      const venueB = { ...venueA, venueId: 'venue-b', workspace: '/srv/workspace-b' };
       const plane = createControlPlane({
         stateStore: {
-          getVenue: id => ({ venueId: id, machineId: 'Box-A', workspace: id === 'venue-a' ? '/srv/workspace-a' : '/srv/workspace-b', sourceId: 'source-a' }),
-          getVenueSource: () => ({ machineId: 'Box-A', metadata: { allocatorService: 'workspace-allocator', allocatorRole: 'provider' } }),
+          getVenue: id => [venueA, venueB].find(v => v.venueId === id),
+          listVenues: () => [venueB, venueA],
+          getVenueSource: () => ({ machineId: 'Box-A', metadata: { allocatorService: 'workspace-allocator', allocatorRole: 'custodian' } }),
         },
-        listLiveProviders: () => [{ machineId: 'Box-B' }, { machineId: 'Box-A' }],
+        listLiveProviders: filter => filter.service === 'workspace-allocator' && filter.role === 'custodian'
+          ? [{ machineId: 'Box-B' }, { machineId: 'Box-A' }] : [],
         getResourceFence: () => fence,
         openHubStream: async ({ service, role, machineId }) => {
           let onData;
@@ -856,19 +894,24 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
         },
       });
       const admin = { principal: 'operator-a', roles: ['admin'], allowedMachines: ['box-a'] };
-      const take = (actor, venueId = 'venue-a') => plane.dispatch({
+      const take = (actor, venueId) => plane.dispatch({
         op: 'custody.takeover', params: { resourceKey: custody.resourceKey, venueId, operatorId: 'other', settledProof: { stopped: true } },
       }, actor);
       try {
         assert.equal((await take({ ...admin, roles: ['provider'] })).code, 'forbidden');
         assert.equal((await take({ ...admin, allowedMachines: ['box-b'] })).code, 'forbidden');
+        assert.equal((await take({ ...admin, principal: 'operator with spaces' })).code, 'invalid-input');
         assert.equal((await take(admin, 'venue-b')).code, 'conflict');
         assert.equal(calls.length, 0);
         assert.equal((await take(admin)).ok, true);
-        assert.deepEqual(calls, [{
-          service: 'workspace-allocator', role: 'provider', machineId: 'Box-A',
-          request: { op: 'custody.takeover', resource: custody.resourceKey, operatorId: 'operator-a', expectedContainmentToken: custody.containmentToken },
-        }]);
+        const takeover = fence.operatorTakeover({
+          resource: custody.resourceKey, operatorId: admin.principal, settledProof: stoppedProof(custody, 'operator-settled'),
+        });
+        assert.equal((await take(admin)).ok, true);
+        assert.deepEqual(calls, [custody, takeover.custody].map(({ containmentToken }) => ({
+          service: 'workspace-allocator', role: 'custodian', machineId: 'Box-A',
+          request: { op: 'custody.takeover', resource: custody.resourceKey, operatorId: 'operator-a', expectedContainmentToken: containmentToken },
+        })));
       } finally { fence.close(); }
   });
 
@@ -1057,6 +1100,13 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
       // Provisioning acquires exclusive write custody on the realpath-resolved workspace!
       const p1 = await allocator.handleAllocatorRpc({ op: 'venue.provision', sourceId: 'src-1' });
       assert.equal(p1.ok, true);
+      const held = fence.getCustody({ kind: 'worktree', machineId: 'worker-box', path: staticRepo });
+      const badTakeover = await allocator.handleAllocatorRpc({
+        op: 'custody.takeover', resource: held.resourceKey, operatorId: 'operator with spaces',
+      });
+      assert.equal(badTakeover.code, 'invalid-input');
+      assert.equal(disposedVenues.length, 0);
+      assert.equal(fence.getCustody(held.resourceKey).containmentToken, held.containmentToken);
 
       // Second provision against the exact same static workspace MUST fail closed with custody conflict!
       const p2 = await allocator.handleAllocatorRpc({ op: 'venue.provision', sourceId: 'src-1' });

@@ -34,6 +34,10 @@ function assertSafeId(val, label) {
   return val;
 }
 
+export function assertCustodyOperatorId(value) {
+  return assertSafeId(typeof value === 'string' ? value.trim() : value, 'operatorId');
+}
+
 /**
  * Verifies whether a local OS process / process group ID has exited (`ESRCH`).
  * Useful as a host-side stop-evidence check before releasing or transferring custody.
@@ -984,7 +988,7 @@ export function openResourceFence(dbPath = ':memory:', {
 
   function operatorTakeover({ resource, operatorId, settledProof, ttlMs = 300_000, recordReleaseOutbox = false, beforeCommitFn = null } = {}) {
     const { resourceKey, machineId: safeMachine } = resolveKeyAndMachine(resource);
-    const safeOp = assertSafeId(operatorId, 'operatorId');
+    const safeOp = assertCustodyOperatorId(operatorId);
     if (!Number.isFinite(ttlMs) || ttlMs < 1000) throw new Error('ttlMs must be >= 1000');
 
     const now = nowMs();

@@ -7,7 +7,7 @@ import { homedir, hostname, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { assertValidVenuePrefix } from '../gateway/state-ahp.mjs';
-import { normalizeResourceKey, openResourceFence } from '../gateway/resource-fence.mjs';
+import { assertCustodyOperatorId, normalizeResourceKey, openResourceFence } from '../gateway/resource-fence.mjs';
 import { StateStoreError } from '../gateway/state-store.mjs';
 import { assertWorkspaceGitConfigSafe } from '../gateway/write-broker.mjs';
 import { generateApertureCodename, isApertureCodename } from './codenames.mjs';
@@ -1123,9 +1123,9 @@ export function createWorktreeAllocator({
       }
       if (req.op === 'custody.takeover') {
         // Validate takeover inputs BEFORE disposing any live managed Venue or mutating custody!
-        if (typeof req.operatorId !== 'string' || !req.operatorId.trim()) {
-          throw new StateStoreError('invalid-input', 'custody.takeover requires a non-empty operatorId');
-        }
+        let operatorId;
+        try { operatorId = assertCustodyOperatorId(req.operatorId); }
+        catch (err) { throw new StateStoreError('invalid-input', err.message); }
         if (req.ttlMs !== undefined && (!Number.isFinite(Number(req.ttlMs)) || Number(req.ttlMs) < 1000)) {
           throw new StateStoreError('invalid-input', `Invalid custody.takeover ttlMs: "${String(req.ttlMs)}"`);
         }
@@ -1145,7 +1145,7 @@ export function createWorktreeAllocator({
         if (canonicalTargetKey) {
           settleHostTransfer(canonicalTargetKey);
           if (existingCur?.state === 'active' && existingCur.ownerKind === 'operator'
-              && existingCur.ownerId === req.operatorId.trim()
+              && existingCur.ownerId === operatorId
               && existingCur.authorityIncarnation === activeFence.authorityIncarnation) {
             const lock = hostLockManager.assertTransferAllowed(canonicalTargetKey, expectedOldToken, { managedLocally: true });
             if (!lock.exists) {
@@ -1181,7 +1181,7 @@ export function createWorktreeAllocator({
         try {
           res = activeFence.operatorTakeover({
             resource: targetResource,
-            operatorId: req.operatorId.trim(),
+            operatorId,
             settledProof,
             recordReleaseOutbox: true,
             ...(req.ttlMs !== undefined ? { ttlMs: Number(req.ttlMs) } : {}),

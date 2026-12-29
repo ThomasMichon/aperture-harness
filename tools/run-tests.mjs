@@ -166,6 +166,7 @@ function runInContainer(opts) {
     'run', '--rm', '--network=none',
     '-v', `${REPO_ROOT}:/workspace:ro`,
     '--tmpfs', '/tmp:rw,size=256m',
+    '--tmpfs', '/aperture-test-fixtures:rw,size=32m,mode=0755',
     '-e', 'HOME=/tmp/home',
     '-e', 'TMPDIR=/tmp',
     '-w', '/workspace',
@@ -201,6 +202,7 @@ async function main() {
   try {
     for (const k of Object.keys(process.env)) delete process.env[k];
     Object.assign(process.env, sandboxEnv);
+    if (opts.inContainer) process.env.APERTURE_CONTAINER_FIXTURE_ROOT = '/aperture-test-fixtures';
     const testFiles = opts.inContainer ? [...UNIT_FILES, ...CONTAINER_FILES] : UNIT_FILES;
 
     const leafCases = [runHygieneLint(sandboxEnv)];

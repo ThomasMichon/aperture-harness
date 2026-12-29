@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { chmodSync, chownSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { createVenueProcessBoundary } from '../modules/ahp/process-boundary.mjs';
@@ -20,7 +19,7 @@ test('[os-boundary] container process-group termination', async () => {
 });
 
 test('[os-boundary] worker Git can provision from a supervisor-owned source with scoped trust', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'venue-supervisor-'));
+  const root = mkdtempSync(join(process.env.APERTURE_CONTAINER_FIXTURE_ROOT, 'venue-supervisor-'));
   const anchor = join(root, 'anchor');
   const workerIdentity = { uid: 65534, gid: 65534 };
   let allocator;

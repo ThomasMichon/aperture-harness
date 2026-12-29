@@ -21,7 +21,7 @@ const ALLOWED_OPERATIONS = new Set([
 const REVISION_REQUIRED_OPS = new Set(['git.push', 'pr.merge', 'pr.update']);
 const runningIntentIds = new Set();
 const EMBEDDED_HTTP_CREDENTIAL = /https?:\/\/[^/\s@]+@/iu;
-const WRITE_CREDENTIAL_FIELD = /^(?:auth(?:entication|orization)?|proxyauthorization|headers?|cookies?|credentials?|password|passwd|secret|(?:access|refresh|bearer|github|gh|api)?token|apikey|privatekey)$/iu;
+const WRITE_CREDENTIAL_FIELD = /^(?:auth(?:entication|orization)?|proxyauthorization|headers?|cookies?|credentials?|password|passwd|(?:client)?secret|(?:access|refresh|bearer|github|gh|api)?token|apikey|privatekey)$/iu;
 const WRITE_CREDENTIAL_LITERAL = /\b(?:proxy-)?authorization\s*:\s*(?:basic|bearer)\s+\S|-----BEGIN [A-Z ]*PRIVATE KEY-----/iu;
 const WRITE_CREDENTIAL_URL_PARAM = /^(?:token|accesstoken|refreshtoken|apikey|key|password|passwd|pwd|secret|sig|signature|auth|authorization|pat|clientsecret|xamz(?:signature|credential|securitytoken)|xgoog(?:signature|credential))$/iu;
 

@@ -1,9 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { generateApertureCodename, isApertureCodename } from './codenames.mjs';
-import { normalizeResourceKey } from './resource-fence.mjs';
+import { assertCustodyOperatorId, normalizeResourceKey } from './resource-fence.mjs';
 import { openPipeStream } from './ssh-bridge.mjs';
 import { assertValidVenuePrefix } from './state-ahp.mjs';
-import { isAdminActor } from './state-service.mjs';
+import { configuredMachineOwnerAllows, isAdminActor } from './state-service.mjs';
 import { StateStoreError, createNdjsonLineParser } from './state-store.mjs';
 
 export const GATEWAY_CONTROL_SERVICE = 'gateway-control';
@@ -837,18 +837,9 @@ export function createControlPlane({
       }
     }
     if (admin) return;
-    let configured = false;
-    if (statePolicy?.machineOwners && typeof statePolicy.machineOwners === 'object') {
-      for (const [k, configuredOwner] of Object.entries(statePolicy.machineOwners)) {
-        if (k.trim().toLowerCase() !== mLower) continue;
-        configured = true;
-        const owners = Array.isArray(configuredOwner) ? configuredOwner : [configuredOwner];
-        if (!owners.includes(actor.principal)) {
-          throw new StateStoreError('forbidden', `Principal "${actor.principal}" is not authorized for machine "${machineId}"`);
-        }
-      }
-      if (configured) return;
-    }
+    const configured = configuredMachineOwnerAllows(statePolicy?.machineOwners, mLower, actor.principal);
+    if (configured === false) throw new StateStoreError('forbidden', `Principal "${actor.principal}" is not authorized for machine "${machineId}"`);
+    if (configured === true) return;
     const storeRef = requireStore();
     for (const machine of storeRef.listMachines?.() ?? [storeRef.getMachine?.(machineId)].filter(Boolean)) {
       if (machine.machineId?.trim().toLowerCase() === mLower && machine.principal && machine.principal !== actor.principal) {
@@ -3362,6 +3353,9 @@ export function createControlPlane({
         }
         case 'custody.takeover': {
           if (!admin) throw new StateStoreError('forbidden', 'Taking workspace custody requires admin role');
+          let operatorId;
+          try { operatorId = assertCustodyOperatorId(actor.principal); }
+          catch (err) { throw new StateStoreError('invalid-input', err.message); }
           if (store.readOnly || store.standby || isAuthorityRestricted?.()) {
             throw new StateStoreError('standby-writer', 'Gateway authority admissions are closed; refusing custody takeover');
           }
@@ -3374,28 +3368,44 @@ export function createControlPlane({
           const custody = getResourceFence?.()?.getCustody(params.resourceKey);
           if (!custody || custody.state === 'released') throw new StateStoreError('not-found', 'No held custody for the requested resource');
           assertMachineAuthorized(custody.machineId, actor, admin);
-          const venue = store.getVenue?.(params.venueId || custody.ownerId);
-          const venueMatches = venue?.workspace && normalizeResourceKey({
-            kind: 'worktree', machineId: venue.machineId, resolvedPath: venue.workspace,
-          }) === custody.resourceKey;
-          if (params.venueId && !venueMatches) throw new StateStoreError('conflict', 'Venue does not own the requested workspace');
-          const source = venueMatches && venue.sourceId ? store.getVenueSource(venue.sourceId) : null;
-          const sourceMatches = source?.machineId?.trim().toLowerCase() === custody.machineId;
-          const service = (sourceMatches && source.metadata?.allocatorService) || 'venue-allocator';
-          const role = (sourceMatches && source.metadata?.allocatorRole) || 'provider';
+          function matchesWorkspace(venue) {
+            if (!venue?.workspace || venue.machineId?.trim().toLowerCase() !== custody.machineId) return false;
+            try {
+              return normalizeResourceKey({
+                kind: 'worktree', machineId: venue.machineId, resolvedPath: venue.workspace,
+              }) === custody.resourceKey;
+            } catch { return false; }
+          }
+          const requestedVenue = params.venueId ? store.getVenue?.(params.venueId) : null;
+          if (params.venueId && (!matchesWorkspace(requestedVenue)
+              || (custody.ownerKind === 'worker' && params.venueId !== custody.ownerId))) {
+            throw new StateStoreError('conflict', 'Venue does not own the requested workspace');
+          }
+          const ownerVenue = custody.ownerKind === 'worker' ? store.getVenue?.(custody.ownerId) : null;
+          const venues = requestedVenue ? [requestedVenue] : (matchesWorkspace(ownerVenue) ? [ownerVenue]
+            : (store.listVenues?.() ?? []).filter(matchesWorkspace));
+          const routes = new Map();
+          for (const venue of venues) {
+            const source = venue.sourceId ? store.getVenueSource?.(venue.sourceId) : null;
+            const metadata = source?.machineId?.trim().toLowerCase() === custody.machineId ? source.metadata : null;
+            const route = [metadata?.allocatorService || 'venue-allocator', metadata?.allocatorRole || 'provider'];
+            routes.set(JSON.stringify(route), route);
+          }
+          if (routes.size > 1) throw new StateStoreError('conflict', 'Multiple allocators are registered for this workspace; specify venueId');
+          const [service, role] = routes.values().next().value ?? ['venue-allocator', 'provider'];
           const liveAllocator = listLiveProviders({ service, role }).find(p => p.machineId?.trim().toLowerCase() === custody.machineId);
           if (!liveAllocator) throw new StateStoreError('allocator-unreachable', `No live allocator on machine "${custody.machineId}"`);
           const reply = await requestProviderJsonRpc({
             service, role, machineId: liveAllocator.machineId, actor, timeoutMs: 15_000,
             request: {
-              op: 'custody.takeover', resource: custody.resourceKey, operatorId: actor.principal,
+              op: 'custody.takeover', resource: custody.resourceKey, operatorId,
               expectedContainmentToken: custody.containmentToken,
               ...(params.ttlMs === undefined ? {} : { ttlMs: params.ttlMs }),
             },
           });
           if (reply?.ok !== true) throw new StateStoreError(reply?.code || 'takeover-failed', reply?.message || 'Allocator could not take custody');
           result = reply;
-          if (!reply.deduplicated) emitChange('custody.taken-over', { resourceKey: custody.resourceKey, operatorId: actor.principal });
+          if (!reply.deduplicated) emitChange('custody.taken-over', { resourceKey: custody.resourceKey, operatorId });
           break;
         }
         case 'broker.grant': {

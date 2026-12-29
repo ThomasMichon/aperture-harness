@@ -11,7 +11,7 @@ import {
   GATEWAY_CONTROL_PROTOCOL, GATEWAY_CONTROL_SERVICE, createControlPlane,
 } from './control-api.mjs';
 import {
-  GATEWAY_STATE_PROTOCOL, GATEWAY_STATE_SERVICE, canActorWriteState, createGatewayStateStreamSession, isAdminActor,
+  GATEWAY_STATE_PROTOCOL, GATEWAY_STATE_SERVICE, canActorWriteState, configuredMachineOwnerAllows, createGatewayStateStreamSession, isAdminActor,
 } from './state-service.mjs';
 import { createGatewayStateStore } from './state-store.mjs';
 import { openResourceFence } from './resource-fence.mjs';
@@ -451,21 +451,10 @@ export function createGatewayHub({
       }
     }
     const admin = isAdminActor({ principal, roles }, statePolicy);
-    let configuredOwner = null;
-    if (statePolicy?.machineOwners && typeof statePolicy.machineOwners === 'object') {
-      for (const [k, v] of Object.entries(statePolicy.machineOwners)) {
-        if (String(k).trim().toLowerCase() === canonicalMachine) {
-          configuredOwner = v;
-          break;
-        }
-      }
-    }
-    if (!admin && configuredOwner) {
-      const owners = Array.isArray(configuredOwner) ? configuredOwner : [configuredOwner];
-      if (!owners.includes(principal)) {
-        return { ok: false, message: `Machine "${machineId}" is restricted to authorized principal(s)` };
-      }
-    } else if (!admin) {
+    if (!admin) {
+      const configured = configuredMachineOwnerAllows(statePolicy?.machineOwners, canonicalMachine, principal);
+      if (configured === false) return { ok: false, message: `Machine "${machineId}" is restricted to authorized principal(s)` };
+      if (configured === true) return { ok: true };
       for (const c of connections.values()) {
         if (c.authenticated && String(c.machineId || '').trim().toLowerCase() === canonicalMachine && c.principal && c.principal !== principal) {
           return { ok: false, message: `Machine "${machineId}" already has a live connection owned by "${c.principal}"` };

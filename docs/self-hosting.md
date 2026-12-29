@@ -466,7 +466,7 @@ Authority database defaults are specific to the Gateway's state file. If you use
 
 The allocator tells Git to trust only the canonical source path for the current command. Set filesystem permissions separately: the worker needs read access to the source and write access to Git's worktree metadata and branch refs. Do not use a wildcard Git trust setting.
 
-To take over a held workspace, an authorized Gateway administrator can use `aperture gateway api custody.takeover --params '{"resourceKey":"<key from fence.status>"}'`. The Gateway routes the request to the owning allocator. The allocator stops the old writer and verifies shutdown before transferring the lock to the signed-in operator.
+To take over a held workspace, an authorized Gateway administrator can use `aperture gateway api custody.takeover --params '{"resourceKey":"<key from fence.status>"}'`. The Gateway routes the request to the owning allocator. The allocator stops the old writer and verifies shutdown before transferring the lock to the signed-in operator. Retry with the same resource key if the response is lost. If multiple allocators are registered for that workspace, also specify its `venueId`.
 
 The Gateway reports forge-write execution as unavailable when no provider executor is configured. It does not record an intent in that case. Send a unique `idempotencyKey` with each `broker.grant` request and reuse it when retrying the same request. For accepted writes the broker stores the payload for recovery. Supply only non-secret operation data; provider credentials must stay with the executor.
 
