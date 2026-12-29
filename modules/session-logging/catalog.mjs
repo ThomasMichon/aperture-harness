@@ -376,6 +376,16 @@ export function openSessionLogCatalog(dbPath, {
   const stmtPruneBatchesAll = prepWrite('DELETE FROM ingest_batches WHERE accepted_at < ?');
   const stmtPruneGapsAll = prepWrite('DELETE FROM gaps WHERE recorded_at < ?');
 
+  function measureReusableFreelistBytes() {
+    try {
+      const fl = db.prepare('PRAGMA freelist_count').get()?.freelist_count || 0;
+      const ps = db.prepare('PRAGMA page_size').get()?.page_size || 4096;
+      return fl * ps;
+    } catch {
+      return 0;
+    }
+  }
+
   function measureCatalogDiskBytes() {
     if (dbPath === ':memory:') {
       const pc = db.prepare('PRAGMA page_count').get()?.page_count || 0;
@@ -928,6 +938,22 @@ export function openSessionLogCatalog(dbPath, {
             finalTrackedScopeBytes = Math.max(0, finalTrackedScopeBytes - receiptBytes);
           }
           finalTrackedScopeBytes += exactIncomingBytes;
+        }
+        // Apply allocation-aware physical disk ceiling across ALL batch types (including gap-only & receipt-only),
+        // accounting for actual SQLite reusable freelist pages rather than estimated logical row bytes!
+        if (safeMaxPhysicalBytes !== null) {
+          const effectivePhysical = Math.max(0, measureCatalogDiskBytes() - measureReusableFreelistBytes()) + estimatedPhysicalDelta;
+          if (effectivePhysical > safeMaxPhysicalBytes) {
+            db.exec('ROLLBACK');
+            return {
+              accepted: false,
+              reason: 'catalog-physical-budget-exceeded',
+              batchId,
+              currentPhysicalBytes: measureCatalogDiskBytes(),
+              reusableFreelistBytes: measureReusableFreelistBytes(),
+              maxPhysicalBytes: safeMaxPhysicalBytes,
+            };
+          }
         }
         setTrackedScopeBytes(scopeKey, finalTrackedScopeBytes);
 

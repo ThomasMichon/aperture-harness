@@ -27,7 +27,8 @@ const URL_PARAM_RE = /([?&#])([^=&#\s]+)=([^&#\s]+)/gu;
 const HEADER_SECRET_RE = /\b(authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token)\s*:\s*[^\r\n]+/giu;
 const QUOTED_KV_SECRET_RE = /(^|[\s,;{])(["']?)([A-Za-z0-9._%-]+)\2(\s*(?:=(?!=)|:(?!\/\/))\s*)(["'])((?:\\.|(?!\5)[^\\])*)\5/gu;
 const UNTERMINATED_QUOTED_KV_SECRET_RE = /(^|[\s,;{])(["']?)([A-Za-z0-9._%-]+)\2(\s*(?:=(?!=)|:(?!\/\/))\s*)(["'])(?:\\.|(?!\5)[^\\])*\\?$/gu;
-const ESCAPED_QUOTE_CODEPOINT_RE = /\\(?:u002[27]|u\{0*2[27]\}|x2[27])/iu;
+const ESCAPED_QUOTE_CODEPOINT_RE = /\\(?:u002[27]|u\{0*2[27]\}|x2[27])|\\["']/iu;
+const STRUCTURED_CREDENTIAL_VALUE_RE = /(?:token|secret|password|passwd|pwd|api[_-]?key|auth(?:orization)?|credential|sig(?:nature)?|private[_-]?key|access[_-]?key|session[_-]?key|cookie)["']?\s*(?:=|:(?!\/\/))\s*[\[{]/iu;
 const KV_SECRET_ASSIGN_RE = /(^|[\s,;{])(["']?)([A-Za-z0-9._%-]+)\2(\s*(?:=(?!=)|:(?!\/\/))\s*)(["']?)([^,\s;}"']+)(["']?)/gu;
 const SECRET_PARAM_KEY_RE = /(?:token|secret|password|passwd|pwd|apikey|auth|authorization|credential|sig|signature|privatekey|accesskey|sessionkey|cookie)$/u;
 const SCRUB_PATTERNS = [
@@ -109,12 +110,15 @@ export function scrubSessionExcerpt(rawText) {
   if (rawText.length > MAX_INSPECTABLE_EXCERPT_CHARS) {
     return { text: '[OMITTED:EXCERPT_EXCEEDS_INSPECTION_BOUND]', redacted: true };
   }
-  // Fail closed on Unicode/hex-escaped quote delimiters (`\u0022`, `\x22`, `\u0027`, etc.) whose decoding
-  // makes JSON/quoted credential boundaries ambiguous and could otherwise bypass or truncate secret scrubbing.
-  if (ESCAPED_QUOTE_CODEPOINT_RE.test(rawText)) {
-    return { text: '[OMITTED:AMBIGUOUS_ESCAPED_QUOTES]', redacted: true };
+  // Fail closed on escaped quote delimiters (`\"`, `\'`, `\u0022`, `\x22`, etc.) or structured
+  // container credential values (`{"password":[...]}`) whose boundaries cannot be safely scrubbed token-by-token.
+  if (ESCAPED_QUOTE_CODEPOINT_RE.test(rawText) || STRUCTURED_CREDENTIAL_VALUE_RE.test(rawText)) {
+    return { text: '[OMITTED:AMBIGUOUS_CREDENTIAL_STRUCTURE]', redacted: true };
   }
   let out = decodeSupportedEscapes(rawText);
+  if (STRUCTURED_CREDENTIAL_VALUE_RE.test(out)) {
+    return { text: '[OMITTED:AMBIGUOUS_CREDENTIAL_STRUCTURE]', redacted: true };
+  }
   let redacted = out !== rawText;
 
   // Scrub HTTP credential headers (Authorization, Cookie, X-API-Key, etc.) regardless of value length.
