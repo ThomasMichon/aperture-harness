@@ -509,6 +509,87 @@ export const CONTROL_OPERATIONS = Object.freeze([
     },
   },
   {
+    op: 'router.route',
+    mcpName: 'aperture_router_route',
+    mutating: false,
+    description: 'Route an event deterministically first, falling back to the stateless AHP Host decision.ask router only for natural-language ambiguity.',
+    inputSchema: {
+      type: 'object',
+      required: ['eventType'],
+      properties: {
+        eventType: { type: 'string' },
+        task: { type: 'string' },
+        payload: { type: 'object' },
+      },
+    },
+  },
+  {
+    op: 'moderator.propose',
+    mcpName: 'aperture_moderator_propose',
+    mutating: true,
+    description: 'Submit an Agenda proposal from a registered Moderator or stateless Router for Gateway transactional validation and commit.',
+    inputSchema: {
+      type: 'object',
+      required: ['proposerId', 'kind', 'threadId'],
+      properties: {
+        proposalId: { type: 'string' },
+        proposerId: { type: 'string' },
+        proposerRole: { type: 'string' },
+        domainShard: { type: 'string' },
+        kind: { type: 'string' },
+        threadId: { type: 'string' },
+        payload: { type: 'object' },
+      },
+    },
+  },
+  {
+    op: 'moderator.sweep',
+    mcpName: 'aperture_moderator_sweep',
+    mutating: true,
+    description: 'Run the scheduled anti-graveyard sweep over quiet Discuss/Plan threads and stalled Autopilot executions.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        threads: { type: 'array', items: { type: 'object' } },
+        discussQuietDays: { type: 'number' },
+        planQuietDays: { type: 'number' },
+        autopilotStallHours: { type: 'number' },
+      },
+    },
+  },
+  {
+    op: 'distiller.enqueue',
+    mcpName: 'aperture_distiller_enqueue',
+    mutating: true,
+    description: 'Enqueue a low-priority idle-capacity Knowledge Distillation job targeting Gateway local Tier 3 Working Wiki (rejecting silent external writes).',
+    inputSchema: {
+      type: 'object',
+      required: ['sourceThreadId', 'topicKey', 'summary'],
+      properties: {
+        sourceThreadId: { type: 'string' },
+        topicKey: { type: 'string' },
+        summary: { type: 'string' },
+        title: { type: 'string' },
+        tags: { type: 'array', items: { type: 'string' } },
+        suggestExternalPromotion: { type: 'boolean' },
+        directExternalWrite: { type: 'boolean' },
+      },
+    },
+  },
+  {
+    op: 'distiller.processIdle',
+    mcpName: 'aperture_distiller_process_idle',
+    mutating: true,
+    description: 'Process queued idle-capacity Knowledge Distillation jobs (shedding automatically under quota pressure).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        quotaPressureLevel: { type: 'string', enum: ['normal', 'elevated', 'critical'] },
+        maxJobs: { type: 'integer' },
+      },
+    },
+  },
+  {
     op: 'connections.validate',
     mcpName: 'aperture_connections_validate',
     mutating: false,
@@ -587,6 +668,9 @@ export function createControlPlane({
   openHubStream = null,
   statePolicy = {},
   onEvent = null,
+  getStatelessRouter = null,
+  getModeratorCoordinator = null,
+  getKnowledgeDistiller = null,
 }) {
   const sseListeners = new Set();
   const inFlightInstantiations = new Map(); // `${principal}\0${idempotencyKey}` -> Promise<result>
@@ -3012,6 +3096,56 @@ export function createControlPlane({
             reason: typeof params.reason === 'string' ? params.reason : null,
           });
           emitChange('claim.transferred', { fromClaimId: params.claimId, toClaimId: result.claim.claimId, toSessionId: params.toSessionId });
+          break;
+        }
+        case 'router.route': {
+          const router = typeof getStatelessRouter === 'function' ? getStatelessRouter() : null;
+          if (!router) throw new StateStoreError('not-found', 'Stateless decision.ask router is not configured on this Gateway Hub');
+          result = await router.routeEvent(params);
+          break;
+        }
+        case 'moderator.propose': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing moderator proposal');
+          }
+          const coord = typeof getModeratorCoordinator === 'function' ? getModeratorCoordinator() : null;
+          if (!coord) throw new StateStoreError('not-found', 'Moderator coordinator is not configured on this Gateway Hub');
+          if (!admin) throw new StateStoreError('forbidden', 'moderator.propose requires admin/moderator authority');
+          result = await coord.submitAgendaProposal(params);
+          break;
+        }
+        case 'moderator.sweep': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing moderator sweep');
+          }
+          const coord = typeof getModeratorCoordinator === 'function' ? getModeratorCoordinator() : null;
+          if (!coord) throw new StateStoreError('not-found', 'Moderator coordinator is not configured on this Gateway Hub');
+          if (!admin) throw new StateStoreError('forbidden', 'moderator.sweep requires admin/moderator authority');
+          const dist = typeof getKnowledgeDistiller === 'function' ? getKnowledgeDistiller() : null;
+          result = await coord.runAntiGraveyardSweep({
+            ...params,
+            ...(dist ? { enqueueDistillationFn: (j) => dist.enqueueDistillation(j) } : {}),
+          });
+          break;
+        }
+        case 'distiller.enqueue': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing distillation enqueue');
+          }
+          const dist = typeof getKnowledgeDistiller === 'function' ? getKnowledgeDistiller() : null;
+          if (!dist) throw new StateStoreError('not-found', 'Knowledge Distiller is not configured on this Gateway Hub');
+          if (!admin) throw new StateStoreError('forbidden', 'distiller.enqueue requires admin/moderator authority');
+          result = dist.enqueueDistillation(params);
+          break;
+        }
+        case 'distiller.processIdle': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing distillation processing');
+          }
+          const dist = typeof getKnowledgeDistiller === 'function' ? getKnowledgeDistiller() : null;
+          if (!dist) throw new StateStoreError('not-found', 'Knowledge Distiller is not configured on this Gateway Hub');
+          if (!admin) throw new StateStoreError('forbidden', 'distiller.processIdle requires admin/moderator authority');
+          result = await dist.processIdleBatch(params);
           break;
         }
         case 'connections.validate': {

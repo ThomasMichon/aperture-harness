@@ -302,5 +302,31 @@ describe('Phase 9.3 Stateless decision.ask Router, Sharded Moderators & Knowledg
     errDistiller.enqueueDistillation({ sourceThreadId: 't-err', topicKey: 'err-topic', summary: 'safe' });
     await assert.rejects(() => errDistiller.processIdleBatch(), /transient disk read error/iu);
     assert.equal(errDistiller.queueLength(), 1);
+
+    // Conditional archival defers when archiveThreadFn reports state changed mid-sweep!
+    const changedSw = await noArchiveCoord.runAntiGraveyardSweep({
+      threads: [{ threadId: 'thr-race', title: 'Race', mode: 'Discuss', conversationStatus: 'open', executionRevision: 3, updatedAt: '2026-12-01T00:00:00.000Z' }],
+      archiveThreadFn: async (req) => {
+        assert.equal(req.expectedMode, 'Discuss');
+        assert.equal(req.expectedExecutionRevision, 3);
+        return { archived: false, reason: 'mode-promoted-to-autopilot' };
+      },
+    });
+    assert.equal(changedSw.archivedDiscuss.length, 0);
+    assert.equal(changedSw.deferredDiscuss.length, 1);
+
+    // Recreated distiller over existing wiki preserves real existing commitOid on unchanged brief promotion!
+    const existingWiki = {
+      getPage: async () => ({
+        content: '# reuse-topic\n\n> Recency-weighted contextual ramp-in brief (local Working Wiki; never silent standing authority).\n\n## Entry from `thr-x`\n\nSame brief\n',
+        commitOid: 'commit-real-abc123',
+      }),
+      putPage: async () => { throw new Error('must not rewrite unchanged content'); },
+    };
+    const reused = createKnowledgeDistiller({ workingWiki: existingWiki, maturityMinSightings: 1 });
+    reused.enqueueDistillation({ sourceThreadId: 'thr-x', topicKey: 'reuse-topic', summary: 'Same brief' });
+    const reusedRes = await reused.processIdleBatch();
+    assert.equal(reusedRes.nominations.length, 1);
+    assert.equal(reusedRes.nominations[0].card.targetRevisions['wiki:topics/reuse-topic.md'], 'commit-real-abc123');
   });
 });

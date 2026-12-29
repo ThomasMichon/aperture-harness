@@ -15,6 +15,12 @@ import {
 } from './state-service.mjs';
 import { createGatewayStateStore } from './state-store.mjs';
 import { createArtifactApiHandler, openArtifactStore } from './artifact-store.mjs';
+import {
+  createKnowledgeDistiller,
+  createModeratorCoordinator,
+  createStatelessRouter,
+} from './router-moderator-distiller.mjs';
+import { openWorkingWiki } from './working-wiki.mjs';
 import { createBrowserAuthHandler } from './browser-auth.mjs';
 import { createWs101SubprotocolInjector, renderObservatoryHtml } from './web-ui.mjs';
 
@@ -38,6 +44,12 @@ export function createGatewayHub({
   stateBackupDir = null,
   artifactStore = null,
   artifactStoreDir = null,
+  workingWiki = null,
+  workingWikiDir = null,
+  statelessRouter = null,
+  askDecisionHostFn = null,
+  moderatorCoordinator = null,
+  knowledgeDistiller = null,
   statePolicy = {},
   providerPolicy = {},
   hubMachineId = 'gateway-hub',
@@ -64,6 +76,19 @@ export function createGatewayHub({
 
   const ownsArtifactStore = !artifactStore && Boolean(artifactStoreDir);
   const activeArtifactStore = artifactStore || (artifactStoreDir ? openArtifactStore(artifactStoreDir) : null);
+  const activeWorkingWiki = workingWiki || (workingWikiDir ? openWorkingWiki(workingWikiDir) : null);
+  const activeStatelessRouter = statelessRouter || (typeof askDecisionHostFn === 'function'
+    ? createStatelessRouter({ askHostFn: askDecisionHostFn })
+    : null);
+  const activeModeratorCoordinator = moderatorCoordinator || (activeStateStore
+    ? createModeratorCoordinator({
+      router: activeStatelessRouter,
+      commitProposalFn: async (proposal) => ({ accepted: true, proposalId: proposal.proposalId }),
+    })
+    : null);
+  const activeKnowledgeDistiller = knowledgeDistiller || (activeWorkingWiki
+    ? createKnowledgeDistiller({ workingWiki: activeWorkingWiki })
+    : null);
   const resolveArtifactScope = (actor) => {
     const raw = typeof actor.scopeKey === 'string' && actor.scopeKey.length > 0
       ? `scope:${actor.scopeKey}`
@@ -313,6 +338,9 @@ export function createGatewayHub({
     },
     openHubStream,
     statePolicy,
+    getStatelessRouter: () => activeStatelessRouter,
+    getModeratorCoordinator: () => activeModeratorCoordinator,
+    getKnowledgeDistiller: () => activeKnowledgeDistiller,
   }) : null;
 
   function reportStateError(err, ctx) {
@@ -1397,6 +1425,9 @@ export function createGatewayHub({
     server,
     stateStore: activeStateStore,
     artifactStore: activeArtifactStore,
+    statelessRouter: activeStatelessRouter,
+    moderatorCoordinator: activeModeratorCoordinator,
+    knowledgeDistiller: activeKnowledgeDistiller,
     reconcileLivePresence,
     listProviders,
     attachStdio(readable, writable) {

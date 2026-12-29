@@ -343,8 +343,20 @@ export function createModeratorCoordinator({
           distillationJobs.push(job);
         }
         if (typeof archiveThreadFn === 'function') {
-          await archiveThreadFn({ threadId: thr.threadId, reason: 'discuss-quiet-auto-archive', knowledgeChecked: true });
-          archivedDiscuss.push({ threadId: thr.threadId, knowledgeValuable: knowledgeCheck.valuable });
+          const archRes = await archiveThreadFn({
+            threadId: thr.threadId,
+            reason: 'discuss-quiet-auto-archive',
+            knowledgeChecked: true,
+            expectedMode: 'Discuss',
+            expectedUpdatedAt: thr.updatedAt || thr.createdAt || null,
+            expectedExecutionRevision: thr.executionRevision ?? null,
+            expectedConversationStatus: thr.conversationStatus || 'open',
+          });
+          if (archRes === false || archRes?.archived === false) {
+            deferredDiscuss.push({ threadId: thr.threadId, reason: archRes?.reason || 'thread-state-changed' });
+          } else {
+            archivedDiscuss.push({ threadId: thr.threadId, knowledgeValuable: knowledgeCheck.valuable });
+          }
         } else {
           deferredDiscuss.push({ threadId: thr.threadId, reason: 'archive-handler-unavailable' });
         }
@@ -498,12 +510,19 @@ export function createKnowledgeDistiller({
       if (!job.wikiWritten) {
         // Propagate transient wiki read errors rather than treating them as a missing page and overwriting accumulated entries!
         let existingContent = '';
+        let existingCommitRev = null;
         const readFn = typeof workingWiki.getPage === 'function'
           ? workingWiki.getPage
           : (typeof workingWiki.readPage === 'function' ? workingWiki.readPage : null);
         if (readFn) {
           const prev = await readFn(relPath);
-          if (prev && typeof prev.content === 'string') existingContent = prev.content;
+          if (prev && typeof prev.content === 'string') {
+            existingContent = prev.content;
+            existingCommitRev = prev.commitOid || prev.commitSha || prev.oid || null;
+          }
+        }
+        if (!existingCommitRev && typeof workingWiki.getHeadOid === 'function') {
+          try { existingCommitRev = await workingWiki.getHeadOid(); } catch {}
         }
 
         const sectionHeader = `## Entry from \`${job.sourceThreadId}\``;
@@ -540,6 +559,8 @@ export function createKnowledgeDistiller({
           });
           job.contentChanged = true;
           job.lastCommitRev = wikiRes?.commitOid || wikiRes?.commitSha || null;
+        } else if (existingCommitRev) {
+          job.lastCommitRev = existingCommitRev;
         }
         job.wikiWritten = true;
       }
@@ -583,8 +604,9 @@ export function createKnowledgeDistiller({
         nominations.push({ topicKey: job.topicKey, card: nominationCard });
       }
 
-      // Remove job ONLY after wiki write AND optional nomination emission both succeed!
-      pendingJobs.shift();
+      // Remove the exact processed job by identity so concurrent queue coalescing/replacement is never discarded!
+      const doneIdx = pendingJobs.indexOf(job);
+      if (doneIdx !== -1) pendingJobs.splice(doneIdx, 1);
       processed.push({ jobId: job.jobId, topicKey: job.topicKey, relPath, wikiRes, contentChanged: job.contentChanged, nominated: Boolean(nominationCard) });
     }
     return { processed, nominations, shed: false, remainingQueue: pendingJobs.length };
