@@ -129,12 +129,19 @@ function parsePorcelainStatus(stdout) {
   return { staged, unstaged, untracked, ignored };
 }
 
+async function hasHiddenIndexFlags(workspaceDir, gitRunner) {
+  const { stdout } = await gitRunner(['-C', workspaceDir, 'ls-files', '-v', '-z']);
+  // Lowercase marks assume-unchanged; S marks skip-worktree. Match only the tag of each record.
+  return /(?:^|\0)[a-zS] /u.test(stdout);
+}
+
 /**
  * Verifies whether a Git worktree is strictly **true-clean** ("losing nothing unique") and therefore
  * eligible for immediate automatic teardown upon Venue detach:
  * - Stops Venue-owned writers FIRST via `stopWritersFn` when provided.
  * - Rejects in-progress Git operations (rebase, merge, cherry-pick, revert, bisect).
  * - Rejects staged, unstaged, untracked, and ANY unknown ignored files outside `declaredDisposablePaths`.
+ * - Rejects index flags that can hide tracked-file edits from Git status.
  * - Rejects stashes referencing this worktree's branch or an unattributed stash sharing its HEAD.
  * - Verifies HEAD is strictly an ancestor of the verified `intendedUpstreamRef` OR an approved durable
  *   `recoveryRefs` entry (preventing silent loss of local commits after an upstream squash merge or
@@ -260,6 +267,11 @@ export async function verifyWorktreeTrueClean({
   const unknownIgnoredFiles = statusParsed.ignored.filter(p => !isDeclaredDisposablePath(p, declaredDisposablePaths));
   if (unknownIgnoredFiles.length > 0) {
     reasons.push('unknown-ignored-files');
+  }
+  try {
+    if (await hasHiddenIndexFlags(absWs, gitRunner)) reasons.push('hidden-index-flags');
+  } catch (err) {
+    reasons.push(`git-index-flags-check-failed:${err?.message || String(err)}`);
   }
 
   // 4. Resolve current HEAD and branch name.
@@ -439,6 +451,11 @@ export async function disposeCleanWorktree({
   }
   await gitRunner(['-C', absWs, 'merge-base', '--is-ancestor', verification.headSha, verification.upstreamRef]);
 
+  if (await hasHiddenIndexFlags(absWs, gitRunner)) {
+    const err = new Error('Refusing worktree disposal: hidden-index-flags');
+    err.code = 'requires-settlement';
+    throw err;
+  }
   await gitRunner(['-C', absRepo, 'worktree', 'remove', absWs]);
   let branchDeleted = false;
   if (safeBranch) {

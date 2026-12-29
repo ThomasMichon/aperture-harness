@@ -216,6 +216,39 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
     assert.equal(existsSync(wtDir), false);
   });
 
+  test('hidden tracked-file edits prevent disposal of a linked worktree', async t => {
+    const root = makeTmp('p84-hidden-index-');
+    const repoPath = join(root, 'anchor');
+    const workspaceDir = join(root, 'linked');
+    const file = 'local config.txt';
+    await defaultGitRunner(['init', '-b', 'main', repoPath]);
+    writeFileSync(join(repoPath, file), 'baseline\n');
+    await defaultGitRunner(['-C', repoPath, 'add', '--', file]);
+    await defaultGitRunner(['-C', repoPath, '-c', 'user.email=test@example.com', '-c', 'user.name=Test', 'commit', '-m', 'init']);
+    await defaultGitRunner(['-C', repoPath, 'worktree', 'add', '-b', 'feat/hidden', workspaceDir, 'main']);
+    const verify = () => verifyWorktreeTrueClean({ workspaceDir, intendedUpstreamRef: 'main' });
+    const previouslyClean = await verify();
+    assert.equal(previouslyClean.clean, true);
+    for (const flag of ['assume-unchanged', 'skip-worktree']) {
+      await t.test(`[os-boundary] refuses ${flag} even with a prior clean verification`, async () => {
+        await defaultGitRunner(['-C', workspaceDir, 'update-index', `--${flag}`, '--', file]);
+        writeFileSync(join(workspaceDir, file), `unique ${flag}\n`);
+        const verification = await verify();
+        assert.deepEqual(verification.unstagedFiles, []);
+        assert.equal(verification.clean, false);
+        assert.ok(verification.reasons.includes('hidden-index-flags'));
+        for (const result of [verification, previouslyClean]) {
+          await assert.rejects(disposeCleanWorktree({ repoPath, workspaceDir, verification: result }), {
+            code: 'requires-settlement', message: /hidden-index-flags/u,
+          });
+        }
+        assert.equal(readFileSync(join(workspaceDir, file), 'utf8'), `unique ${flag}\n`);
+        writeFileSync(join(workspaceDir, file), 'baseline\n');
+        await defaultGitRunner(['-C', workspaceDir, 'update-index', `--no-${flag}`, '--', file]);
+      });
+    }
+  });
+
   test('[os-boundary] allocator stops Venue writers and disposes only clean worktrees with upstream coverage', async () => {
     const root = makeTmp('p84-allocator-detach-');
     const mainDir = join(root, 'anchor');
@@ -237,6 +270,8 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
         } else if (op === 'status') {
           assert.ok(runtimeEvents.includes(`stop:venue-${basename(cwd)}`));
           if (existsSync(join(cwd, 'unique.txt'))) stdout = '?? unique.txt\0';
+        } else if (op === 'ls-files') {
+          assert.deepEqual([sub, refOrTarget], ['-v', '-z']);
         } else if (op === 'rev-parse') {
           stdout = sub === '--symbolic-full-name'
             ? `${branch.startsWith('refs/') ? branch : branch === 'upstream/dev' ? 'refs/remotes/upstream/dev' : 'refs/heads/main'}\n`

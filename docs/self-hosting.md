@@ -510,6 +510,8 @@ For backups created before the recovery hold was added, do not start the Hub on 
 
 Set `disposeIfClean: true` on `venues.detach` or `sessions.stop` to let the allocator remove a worktree after its Venue stops writing to it. The allocator checks the Git ref selected at provisioning. It keeps the worktree and its ownership claim if it finds local changes, commits missing from the verified ref, or any other reason it cannot confirm safe removal.
 
+The allocator also keeps worktrees with `assume-unchanged` or `skip-worktree` index flags. These flags can hide local edits from `git status`.
+
 If `sessions.close` retained a worktree claim, an explicit `venues.detach` with `disposeIfClean: true` can still settle it after the session closes. The allocator must confirm removal before the Gateway releases the claim.
 
 When a Venue detaches, it stops accepting new tool calls and cancels reconnects for that lease. It waits for admitted tool calls to finish before confirming detach. A replacement lease is independent.
