@@ -286,10 +286,17 @@ function saveJournalState(stateDir, patch) {
   ensurePrivateDir(stateDir);
   const stPath = journalStatePath(stateDir);
   const existing = loadJournalState(stateDir);
-  const merged = mergeVersionedState(existing, patch, {
+  const hasWholesaleFinalSizes = Object.prototype.hasOwnProperty.call(patch, 'closedSegmentFinalSizes');
+  const patchWithoutMap = hasWholesaleFinalSizes ? { ...patch } : patch;
+  if (hasWholesaleFinalSizes) delete patchWithoutMap.closedSegmentFinalSizes;
+  const merged = mergeVersionedState(existing, patchWithoutMap, {
     supportedVersion: TELEMETRY_SCHEMA_VERSION,
     label: 'journal-state',
   });
+  if (hasWholesaleFinalSizes) {
+    // Replace bounded eviction-size map wholesale so recursive state merging never defeats the 512-entry cap.
+    merged.closedSegmentFinalSizes = patch.closedSegmentFinalSizes;
+  }
   writeVersionedStateAtomic(stPath, merged, {
     supportedVersion: TELEMETRY_SCHEMA_VERSION,
     label: 'journal-state',
@@ -352,7 +359,7 @@ function hasAnyExpiredSegment(segments, cutoffMs) {
  */
 function measureMetadataAndHeadroomBytes(stateDir) {
   let bytes = 0;
-  for (const name of ['config.json', 'writer-identity.json', 'journal-state.json', 'archive-state.json']) {
+  for (const name of ['config.json', 'writer-identity.json', 'journal-state.json', 'archive-state.json', 'otlp-shipper-state.json']) {
     try {
       const st = statSync(join(stateDir, name));
       if (st.isFile()) bytes += st.size;
@@ -453,6 +460,7 @@ function pruneLocalJournalUnlocked(stateDir, {
   let totalBytes = segmentBytes + metadataBytes;
   let evictedCount = 0;
   let evictedBytes = 0;
+  const evictedFinalSizes = {};
   const remaining = [];
 
   // 1. Expire by age first (applies to all segments independent of byte pressure).
@@ -465,6 +473,7 @@ function pruneLocalJournalUnlocked(stateDir, {
         totalBytes -= seg.size;
         evictedCount++;
         evictedBytes += seg.size;
+        evictedFinalSizes[seg.name] = seg.size;
       } catch {
         remaining.push(seg);
       }
@@ -488,14 +497,27 @@ function pruneLocalJournalUnlocked(stateDir, {
         totalBytes -= seg.size;
         evictedCount++;
         evictedBytes += seg.size;
+        evictedFinalSizes[seg.name] = seg.size;
       } catch { /* Continue attempting older segments. */ }
     }
   }
 
   if (evictedCount > 0) {
     const prev = loadJournalState(stateDir);
+    const mergedFinalSizes = {
+      ...(prev.closedSegmentFinalSizes && typeof prev.closedSegmentFinalSizes === 'object' ? prev.closedSegmentFinalSizes : {}),
+      ...evictedFinalSizes,
+    };
+    // Bound retained final-size metadata relative to localBudgetBytes (<= 5% of budget, capped at 512 entries,
+    // ~40 bytes per entry) so tiny 4 KiB budgets can NEVER be exhausted by historical segment-size metadata!
+    const maxFinalEntries = Math.max(4, Math.min(512, Math.floor((maxBytes * 0.05) / 40)));
+    const finalKeys = Object.keys(mergedFinalSizes);
+    const boundedFinalSizes = finalKeys.length > maxFinalEntries
+      ? Object.fromEntries(finalKeys.slice(-maxFinalEntries).map(k => [k, mergedFinalSizes[k]]))
+      : mergedFinalSizes;
     saveJournalState(stateDir, {
       evictedSegments: (prev.evictedSegments || 0) + evictedCount,
+      closedSegmentFinalSizes: boundedFinalSizes,
       lastGapReason: ageOnly ? 'local-age-expiry' : 'local-budget-eviction',
       lastPrunedAt: new Date(nowMs).toISOString(),
     });
