@@ -1751,11 +1751,11 @@ export function createControlPlane({
   // Application-level JSON-RPC exchange over a Hub-initiated provider stream.
   // Used for Vault (`{ op: "status" }`), Host session creation (`{ op: "session.create", ... }`),
   // Host readiness (`{ op: "ping" }`), and Venue readiness/attachment (`{ op: "status" | "venue.attach" }`).
-  async function requestProviderJsonRpc({ service, role = null, machineId = null, registrationId = null, actor, request, timeoutMs = 3000, maxReplyBytes = 128 * 1024, sendUnderLock = null }) {
+  async function requestProviderJsonRpc({ service, role = null, machineId = null, registrationId = null, providerVenueId = null, actor, request, timeoutMs = 3000, maxReplyBytes = 128 * 1024, sendUnderLock = null }) {
     if (typeof openHubStream !== 'function') {
       return { ok: false, code: 'probe-unavailable', message: 'Hub stream probing is unavailable' };
     }
-    const opened = await openHubStream({ service, role, machineId, registrationId, actor, timeoutMs });
+    const opened = await openHubStream({ service, role, machineId, registrationId, providerVenueId, actor, timeoutMs });
     if (!opened?.ok) {
       return { ok: false, code: opened?.code || 'stream-rejected', message: opened?.message || 'Provider rejected stream' };
     }
@@ -5195,15 +5195,20 @@ export function createControlPlane({
           for (const venue of venues) {
             const source = venue.sourceId ? store.getVenueSource?.(venue.sourceId) : null;
             const metadata = source?.machineId?.trim().toLowerCase() === custody.machineId ? source.metadata : null;
-            const route = [metadata?.allocatorService || 'venue-allocator', metadata?.allocatorRole || 'provider'];
+            const standalone = venue.kind === 'static' && !venue.sourceId && venue.metadata?.service;
+            const route = standalone
+              ? [venue.metadata.service, venue.metadata.role || 'provider', venue.venueId]
+              : [metadata?.allocatorService || 'venue-allocator', metadata?.allocatorRole || 'provider', null];
             routes.set(JSON.stringify(route), route);
           }
           if (routes.size > 1) throw new StateStoreError('conflict', 'Multiple allocators are registered for this workspace; specify venueId');
-          const [service, role] = routes.values().next().value ?? ['venue-allocator', 'provider'];
-          const liveAllocator = listLiveProviders({ service, role }).find(p => p.machineId?.trim().toLowerCase() === custody.machineId);
+          const [service, role, standaloneVenueId] = routes.values().next().value ?? ['venue-allocator', 'provider', null];
+          const liveAllocator = listLiveProviders({ service, role }).find(p =>
+            p.machineId?.trim().toLowerCase() === custody.machineId && (!standaloneVenueId || p.metadata?.venueId === standaloneVenueId));
           if (!liveAllocator) throw new StateStoreError('allocator-unreachable', `No live allocator on machine "${custody.machineId}"`);
           const reply = await requestProviderJsonRpc({
             service, role, machineId: liveAllocator.machineId, actor, timeoutMs: 15_000,
+            ...(standaloneVenueId ? { providerVenueId: standaloneVenueId } : {}),
             request: {
               op, resource: custody.resourceKey, operatorId,
               expectedContainmentToken: custody.containmentToken,

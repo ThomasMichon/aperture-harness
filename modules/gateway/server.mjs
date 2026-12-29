@@ -482,8 +482,8 @@ export function createGatewayHub({
 
   // Opens a Hub-initiated multiplexed stream to a live registered provider (used for
   // active connection probing, Host acknowledgement, and direct Hub AHP WebSocket proxying).
-  function openHubStream({ service, role = null, machineId = null, registrationId = null, actor = null, timeoutMs = 5000 }) {
-    const providerReg = findProvider({ service, role, machineId });
+  function openHubStream({ service, role = null, machineId = null, registrationId = null, providerVenueId = null, actor = null, timeoutMs = 5000 }) {
+    const providerReg = findProvider({ service, role, machineId, providerVenueId });
     if (!providerReg || providerReg.builtin || (registrationId && providerReg.registrationId !== registrationId)) {
       return Promise.resolve({
         ok: false,
@@ -800,16 +800,17 @@ export function createGatewayHub({
     return true;
   }
 
-  function findProvider({ service, role = null, machineId = null }) {
+  function findProvider({ service, role = null, machineId = null, providerVenueId = null }) {
     const matches = [];
-    if (builtinStateProvider && matchesFilter(builtinStateProvider, { service, role, machineId })) {
+    if (!providerVenueId && builtinStateProvider && matchesFilter(builtinStateProvider, { service, role, machineId })) {
       matches.push(builtinStateProvider);
     }
-    if (builtinControlProvider && matchesFilter(builtinControlProvider, { service, role, machineId })) {
+    if (!providerVenueId && builtinControlProvider && matchesFilter(builtinControlProvider, { service, role, machineId })) {
       matches.push(builtinControlProvider);
     }
     for (const reg of registrations.values()) {
       if (!matchesFilter(reg, { service, role, machineId })) continue;
+      if (providerVenueId && reg.metadata?.venueId !== providerVenueId) continue;
       if (!connections.has(reg.connId)) continue;
       matches.push(reg);
     }

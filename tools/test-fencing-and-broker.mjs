@@ -11,12 +11,12 @@ import {
 } from '../modules/gateway/resource-fence.mjs';
 import { buildWorkerCredentialEnv, openWriteBroker } from '../modules/gateway/write-broker.mjs';
 import {
-  assertWorkspacePathSafe, buildVenueWorkerEnv, selectBoundarySafeNativeTools, startVenueRuntime,
+  assertWorkspacePathSafe, buildVenueWorkerEnv, createVenueStateDirectories, selectBoundarySafeNativeTools, startVenueRuntime,
 } from '../modules/ahp/venue-runtime.mjs';
 import { createLinuxVenueProcessBoundary, createVenueProcessBoundary } from '../modules/ahp/process-boundary.mjs';
 import { createWorkspaceFileDispatcher, createWorkspaceFileTools, executeWorkspaceFileTool, workspaceFileSegments } from '../modules/ahp/workspace-file-tools.mjs';
 import { createHostWorkspaceLockManager, createWorktreeAllocator, defaultGitRunner, defaultVenueCustodyPath, resolveHostFenceDir, workspaceMountRoots } from '../modules/ahp/worktree-allocator.mjs';
-import { createStandaloneShutdown, reserveStandaloneWorkspace, startAllocatorAuthority, waitForShutdown } from '../modules/ahp/cli.mjs';
+import { createStandaloneShutdown, dispatchStandaloneCustody, reserveStandaloneWorkspace, startAllocatorAuthority, waitForShutdown } from '../modules/ahp/cli.mjs';
 import { attestCustodyReleases, createCustodyReleaseVerifier } from '../modules/gateway/custody-attestation.mjs';
 import { createControlPlane, createGatewayControlClient } from '../modules/gateway/control-api.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
@@ -522,6 +522,30 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
         const details = stored.prepare('SELECT error_detail FROM write_intents').all().map(row => row.error_detail);
         assert.ok(details.every(detail => !detail.includes(credential) && !detail.includes(token.slice(0, 8))));
       } finally { stored.close(); }
+    } finally { broker.close(); }
+  });
+
+  test('broker rejects credential-bearing reconciliation evidence before recording a receipt', async () => {
+    const broker = openWriteBroker();
+    try {
+      const { grantId } = broker.issueGrant({ actor: 'worker-a', repo: 'example/repo', allowedOperations: ['pr.comment'] });
+      const { intent } = await broker.submitExternalWrite({
+        grantId, actor: 'worker-a', idempotencyKey: 'evidence-validation', target: { repo: 'example/repo' },
+        operation: 'pr.comment', payload: {}, executeFn: async () => ({ reason: 'No provider response' }),
+      });
+      for (const evidence of [
+        { headers: { authorization: 'example-value' } },
+        { details: { access_token: 'example-value' } },
+        { note: 'Authorization: Bearer example-value' },
+        { note: 'https://example.org/check?access_token=example-value' },
+      ]) {
+        assert.throws(() => broker.reconcileUnknownOutcome(intent.intentId, { resolvedStatus: 'committed', evidence }), /authentication material/u);
+      }
+      assert.equal(broker.listIntents()[0].status, 'outcome-unknown');
+      assert.equal(broker.listIntents()[0].providerReceipt, null);
+      const evidence = { revision: 'example-revision', checked: true };
+      broker.reconcileUnknownOutcome(intent.intentId, { resolvedStatus: 'committed', evidence });
+      assert.deepEqual(broker.listIntents()[0].providerReceipt, { reconciled: true, evidence });
     } finally { broker.close(); }
   });
 
@@ -1533,6 +1557,24 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
     } finally { fence.close(); }
   });
 
+  test('Venue state is unique by default and refuses pre-existing state or worker-home links', () => {
+    const parent = realpathSync(makeTmp('venue-state-'));
+    const first = createVenueStateDirectories({ tempRoot: parent });
+    const second = createVenueStateDirectories({ tempRoot: parent });
+    assert.notEqual(first.stateDir, second.stateDir);
+    assert.ok(existsSync(first.workerHomeDir) && existsSync(second.workerHomeDir));
+    const alias = join(parent, 'state-link');
+    const unrelated = join(parent, 'unrelated');
+    mkdirSync(unrelated);
+    symlinkSync(unrelated, alias, process.platform === 'win32' ? 'junction' : 'dir');
+    assert.throws(() => createVenueStateDirectories({ baseDir: alias }), { code: 'EEXIST' });
+    assert.equal(existsSync(join(unrelated, 'worker-home')), false);
+    const existing = join(parent, 'existing');
+    mkdirSync(existing);
+    symlinkSync(unrelated, join(existing, 'worker-home'), process.platform === 'win32' ? 'junction' : 'dir');
+    assert.throws(() => createVenueStateDirectories({ baseDir: existing }), { code: 'EEXIST' });
+  });
+
   test('descriptor file tools reject a credential directory as the workspace root', () => {
     const root = makeTmp('fence-credential-root-');
     for (const segments of [['.ssh'], ['.AWS', 'workspace'], ['.config', 'gh']]) {
@@ -2045,6 +2087,76 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
     } finally {
       await allocator.disposeAll();
       fence.close();
+    }
+  });
+
+  test('[os-boundary] standalone custody uses its registered lifecycle provider for takeover and release', async () => {
+    const dir = makeTmp('fence-standalone-control-');
+    const workspace = join(dir, 'workspace');
+    const machineId = 'box-a';
+    const venueId = 'standalone';
+    mkdirSync(workspace);
+    const local = openResourceFence(join(dir, 'local.sqlite'), { localMachineId: machineId });
+    const hub = openResourceFence();
+    const key = Buffer.alloc(32, 2);
+    const verifyRelease = createCustodyReleaseVerifier({ [machineId]: 'test-file' }, () => key);
+    const lockManager = createHostWorkspaceLockManager({ hostFenceDir: join(dir, 'locks'), machineId });
+    const boundary = createVenueProcessBoundary({ venueId });
+    const resource = { kind: 'worktree', machineId, path: workspace };
+    const { custody } = local.acquireWriteCustody({ resource, ownerId: venueId, processGroupId: boundary.boundaryId });
+    lockManager.acquire(custody.resourceKey, venueId, custody.containmentToken);
+    let disposed = 0;
+    const allocator = createWorktreeAllocator({
+      machineId, worktreesRoot: dir, workspaceLocks: lockManager, resourceFence: local, custodyScope: 'gateway-a',
+      async launchVenue() { assert.fail('Operator custody cannot start a Venue'); },
+      async syncOperatorCustody() { return sync(); },
+    });
+    allocator.managedVenues.set(venueId, {
+      venueId, custody, processBoundary: boundary, runtime: { async dispose() { disposed += 1; } },
+    });
+    const sync = () => allocator.syncWithHubAuthority({ syncFn: ({ releasedKeys, ...payload }) =>
+      hub.reconcileHostCustody({ ...payload, releasedKeys: attestCustodyReleases(releasedKeys, key) }, verifyRelease) });
+    const routes = [];
+    const venue = { venueId, machineId, workspace, kind: 'static', metadata: { service: 'workspace-lifecycle', role: 'custodian' } };
+    const plane = createControlPlane({
+      stateStore: { getVenue: id => id === venueId ? venue : null, listVenues: () => [venue] },
+      getResourceFence: () => hub,
+      listLiveProviders: query => query.service === venue.metadata.service && query.role === venue.metadata.role
+        ? [{ machineId, metadata: { venueId: 'other-venue' } }, { machineId, metadata: { venueId } }] : [],
+      async openHubStream({ service, role, providerVenueId }) {
+        routes.push({ service, role, providerVenueId });
+        let onData;
+        return { ok: true, stream: {
+          onData(fn) { onData = fn; }, onClose() {}, end() {},
+          write(buf) {
+            dispatchStandaloneCustody(allocator, custody.resourceKey, JSON.parse(buf.toString())).then(reply => {
+              onData(Buffer.from(`${JSON.stringify(reply)}\n`));
+            });
+          },
+        } };
+      },
+    });
+    const actor = { principal: 'operator-a', roles: ['admin'], allowedMachines: [machineId] };
+    try {
+      await sync();
+      assert.equal((await dispatchStandaloneCustody(allocator, custody.resourceKey, {
+        op: 'custody.takeover', resource: 'worktree:box-a:/other',
+      })).code, 'forbidden');
+      const takeover = await plane.dispatch({ op: 'custody.takeover', params: { resourceKey: custody.resourceKey } }, actor);
+      assert.equal(takeover.ok, true, takeover.message);
+      assert.equal(disposed, 1);
+      assert.equal(hub.getCustody(custody.resourceKey).ownerId, actor.principal);
+      const release = await plane.dispatch({
+        op: 'custody.release', params: { resourceKey: custody.resourceKey, confirmStopped: true },
+      }, actor);
+      assert.equal(release.ok, true, release.message);
+      await sync();
+      assert.equal(hub.getCustody(custody.resourceKey).state, 'released');
+      assert.deepEqual(routes, Array(2).fill({ service: 'workspace-lifecycle', role: 'custodian', providerVenueId: venueId }));
+    } finally {
+      await allocator.disposeAll();
+      local.close();
+      hub.close();
     }
   });
 

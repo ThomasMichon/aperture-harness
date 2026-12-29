@@ -195,6 +195,13 @@ export function createStandaloneShutdown(settle, controlClient, connector) {
   });
 }
 
+export async function dispatchStandaloneCustody(allocator, resourceKey, request) {
+  if (!['custody.takeover', 'custody.release'].includes(request.op) || request.resource !== resourceKey) {
+    return { ok: false, code: 'forbidden', message: 'Standalone Venue cannot manage custody for another workspace' };
+  }
+  return allocator.handleAllocatorRpc(request);
+}
+
 export async function main(argv) {
   const { positional, flags } = parseArgs(argv);
   const [command] = positional;
@@ -403,6 +410,17 @@ export async function main(argv) {
     let fenceSyncTimer = null;
     let retireStandalone = null;
     let cleanupStarted = false;
+    let retirementRequested = false;
+    let custodyOperations = Promise.resolve();
+    const resourceKey = normalizeResourceKey(resource);
+    const custodyAllocator = createWorktreeAllocator({
+      machineId: effectiveMachineId, worktreesRoot: dirname(venueWorkspace),
+      resourceFence: standaloneFence, workspaceLocks: hostLockManager, custodyScope: custodyOptions.custodyScope,
+      createProcessBoundary: () => createLinuxVenueProcessBoundary(custodyOptions.containment),
+      recoverProcessBoundary: boundaryId => createLinuxVenueProcessBoundary({ ...custodyOptions.containment, boundaryId }),
+      syncOperatorCustody: () => syncStandaloneWithHub({ custodyOnly: true }),
+      async launchVenue() { throw new Error('Standalone custody provider cannot launch Venues'); },
+    });
 
     const isCustodyValid = () => {
       if (!standaloneCustody) return false;
@@ -436,6 +454,8 @@ export async function main(argv) {
     };
 
     const releaseAndCloseStandalone = createStandaloneShutdown(async ({ startupFailed = false } = {}) => {
+      retirementRequested = true;
+      await custodyOperations;
       cleanupStarted = true;
       if (fenceSyncTimer) {
         clearInterval(fenceSyncTimer);
@@ -460,7 +480,7 @@ export async function main(argv) {
         verifiedStopped = false;
       }
       if (startupFailed && verifiedStopped && workspaceSetup) removeEmptyStandaloneDirectories(workspaceSetup.created);
-      if (standaloneCustody && verifiedStopped) {
+      if (standaloneCustody?.ownerKind === 'worker' && verifiedStopped) {
         try {
           // Persist verified stop-proof outbox BEFORE committing local release so a crash or outbox
           // write failure never leaves the Hub holding an unreleasable custody token!
@@ -485,11 +505,12 @@ export async function main(argv) {
       try { standaloneFence.close(); } catch {}
     }, controlClient, connector);
 
-    const syncStandaloneWithHub = async () => {
+    const syncStandaloneWithHub = async ({ custodyOnly = false } = {}) => {
       if (cleanupStarted) return;
       const canonicalMach = String(effectiveMachineId || '').trim().toLowerCase();
-      const current = standaloneCustody ? standaloneFence.getCustody(resource) : null;
-      const activeEntries = current?.state === 'active' && current.containmentToken === standaloneCustody.containmentToken ? [current] : [];
+      const current = standaloneFence.getCustody(resource);
+      const activeEntries = current?.state === 'active'
+        && (current.ownerKind === 'operator' || current.containmentToken === standaloneCustody?.containmentToken) ? [current] : [];
       const sentTokens = new Map(activeEntries.map(e => [e.resourceKey, e.containmentToken]));
       // Filter shared-DB pending releases strictly to this machine's canonical ID so other machines' proofs are never lost!
       const queuedReleases = standaloneFence.listPendingHubReleases()
@@ -512,7 +533,8 @@ export async function main(argv) {
       if (queuedReleases.length > 0) {
         standaloneFence.clearPendingHubReleases(queuedReleases);
       }
-      if (standaloneCustody) {
+      if (!custodyOnly && standaloneCustody?.ownerKind === 'worker'
+          && standaloneFence.getCustody(resource)?.ownerKind !== 'operator') {
         if (!isCustodyValid()) {
           // Hub fenced or superseded this standalone Venue: stop boundary and release custody cleanly.
           log({ event: 'standalone-venue-fenced-by-hub', venueId, resourceKey: standaloneCustody.resourceKey });
@@ -542,7 +564,6 @@ export async function main(argv) {
       // Fail closed if initial Hub authority synchronization fails: never acquire writable custody
       // or start a standalone Venue under a potentially stale local authority incarnation!
       await syncStandaloneWithHub();
-      const resourceKey = normalizeResourceKey(resource);
       await hostLockManager.recoverReservations(resourceKey, boundaryId =>
         createLinuxVenueProcessBoundary({ ...custodyOptions.containment, boundaryId }));
       standaloneFence.withCustodyWriteLock(() =>
@@ -550,7 +571,7 @@ export async function main(argv) {
       const previous = standaloneFence.getCustody(resourceKey);
       if (previous?.state === 'released') {
         hostLockManager.releaseRecovered(resourceKey, previous.containmentToken);
-      } else if (previous?.ownerId === venueId && previous.processGroupId) {
+      } else if (previous?.ownerKind === 'worker' && previous.ownerId === venueId && previous.processGroupId) {
         hostLockManager.assertTransferAllowed(resourceKey, previous.containmentToken);
         const prior = createLinuxVenueProcessBoundary({ ...custodyOptions.containment, boundaryId: previous.processGroupId });
         await prior.terminateAll();
@@ -560,58 +581,66 @@ export async function main(argv) {
         hostLockManager.releaseRecovered(resourceKey, previous.containmentToken);
       }
 
-      workspaceSetup = reserveStandaloneWorkspace({
-        workspace: venueWorkspace, machineId: effectiveMachineId, hostLockManager, venueId, boundaryId: processBoundary.boundaryId,
-        workerIdentity: processBoundary.workerIdentity,
-      });
-      const custodyRes = standaloneFence.acquireWriteCustody({
-        resource,
-        ownerId: venueId,
-        ownerKind: 'worker',
-        processGroupId: processBoundary.boundaryId,
-      });
-      standaloneCustody = custodyRes.custody;
-      try {
-        hostLockManager.acquire(standaloneCustody.resourceKey, venueId, standaloneCustody.containmentToken, {
-          reservation: workspaceSetup?.reservation,
+      if (previous?.ownerKind === 'operator' && previous.state !== 'released') {
+        // Keep serving custody RPCs after restart, but do not start a second writer.
+        standaloneCustody = previous;
+      } else {
+        workspaceSetup = reserveStandaloneWorkspace({
+          workspace: venueWorkspace, machineId: effectiveMachineId, hostLockManager, venueId, boundaryId: processBoundary.boundaryId,
+          workerIdentity: processBoundary.workerIdentity,
         });
-      } catch (lockErr) {
-        // Roll back local DB custody immediately if another allocator or standalone Venue holds the host lock!
+        const custodyRes = standaloneFence.acquireWriteCustody({
+          resource,
+          ownerId: venueId,
+          ownerKind: 'worker',
+          processGroupId: processBoundary.boundaryId,
+        });
+        standaloneCustody = custodyRes.custody;
         try {
-          const rollbackProof = processBoundary.verifyStopped({
-            containmentToken: standaloneCustody.containmentToken,
-            authorityIncarnation: standaloneCustody.authorityIncarnation,
-            processGroupId: standaloneCustody.processGroupId,
-            method: 'process-tree-exit',
+          hostLockManager.acquire(standaloneCustody.resourceKey, venueId, standaloneCustody.containmentToken, {
+            reservation: workspaceSetup?.reservation,
           });
-          standaloneFence.releaseCustody({
-            resource: standaloneCustody.resourceKey,
-            ownerId: venueId,
-            proofOfStop: rollbackProof,
-          });
-        } catch {}
-        standaloneCustody = null;
-        throw lockErr;
-      }
+        } catch (lockErr) {
+          // Roll back local DB custody immediately if another supervisor holds the host lock.
+          try {
+            const rollbackProof = processBoundary.verifyStopped({
+              containmentToken: standaloneCustody.containmentToken,
+              authorityIncarnation: standaloneCustody.authorityIncarnation,
+              processGroupId: standaloneCustody.processGroupId,
+              method: 'process-tree-exit',
+            });
+            standaloneFence.releaseCustody({
+              resource: standaloneCustody.resourceKey,
+              ownerId: venueId,
+              proofOfStop: rollbackProof,
+            });
+          } catch {}
+          standaloneCustody = null;
+          throw lockErr;
+        }
 
-      const admission = await syncStandaloneWithHub();
-      if (!admission?.acceptedKeys?.includes(standaloneCustody?.resourceKey) || !isCustodyValid()) {
-        throw new Error('Gateway did not admit the Venue custody grant');
+        const admission = await syncStandaloneWithHub();
+        if (!admission?.acceptedKeys?.includes(standaloneCustody?.resourceKey) || !isCustodyValid()) {
+          throw new Error('Gateway did not admit the Venue custody grant');
+        }
+        runtime = await startVenueRuntime({
+          venueId,
+          prefix: flags.prefix,
+          workspace: venueWorkspace,
+          repo: typeof flags.repo === 'string' ? flags.repo : null,
+          branch: typeof flags.branch === 'string' ? flags.branch : null,
+          sdkDir,
+          runtimeExecutable: custodyOptions.runtimeExecutable,
+          connector,
+          controlClient,
+          processBoundary,
+          isCustodyValid,
+          onLog: log,
+        });
+        custodyAllocator.managedVenues.set(venueId, {
+          venueId, workspace: venueWorkspace, custody: standaloneCustody, processBoundary, runtime,
+        });
       }
-      runtime = await startVenueRuntime({
-        venueId,
-        prefix: flags.prefix,
-        workspace: venueWorkspace,
-        repo: typeof flags.repo === 'string' ? flags.repo : null,
-        branch: typeof flags.branch === 'string' ? flags.branch : null,
-        sdkDir,
-        runtimeExecutable: custodyOptions.runtimeExecutable,
-        connector,
-        controlClient,
-        processBoundary,
-        isCustodyValid,
-        onLog: log,
-      });
 
       const venueService = typeof flags.service === 'string' ? flags.service : 'venue';
       const venueRole = typeof flags.role === 'string' ? flags.role : 'provider';
@@ -642,7 +671,23 @@ export async function main(argv) {
                 }
                 let reply;
                 try {
-                  if (req.op === 'status') reply = await runtime.status();
+                  if (['custody.takeover', 'custody.release'].includes(req.op)) {
+                    if (retirementRequested) throw new Error('Standalone Venue is shutting down');
+                    const operation = custodyOperations.then(async () => {
+                      const result = await dispatchStandaloneCustody(custodyAllocator, resourceKey, req);
+                      const current = standaloneFence.getCustody(resourceKey);
+                      if (current?.ownerKind === 'operator') {
+                        standaloneCustody = current;
+                        runtime = null;
+                      }
+                      if (req.op === 'custody.release' && result.ok) await syncStandaloneWithHub({ custodyOnly: true });
+                      return result;
+                    });
+                    custodyOperations = operation.catch(() => {});
+                    reply = await operation;
+                  } else if (!runtime || !isCustodyValid()) {
+                    reply = { ok: false, code: 'venue-unsettled', message: 'Standalone Venue is not accepting tool calls' };
+                  } else if (req.op === 'status') reply = await runtime.status();
                   else if (req.op === 'venue.attach') reply = { ok: true, ...(await runtime.attach(req)) };
                   else if (req.op === 'venue.detach') { await runtime.detach(req); reply = { ok: true, detached: true }; }
                   else reply = { ok: false, message: `Unsupported op: ${req.op}` };
@@ -664,8 +709,8 @@ export async function main(argv) {
         prefix: flags.prefix,
         platform: process.platform === 'win32' ? 'windows' : (process.platform === 'darwin' ? 'macos' : 'linux'),
         workspace: venueWorkspace,
-        tools: runtime.tools,
-        state: 'available',
+        tools: runtime?.tools ?? [],
+        state: runtime ? 'available' : 'draining',
         venueModelRequests: 0,
         metadata: { service: venueService, role: venueRole },
       });
@@ -690,7 +735,7 @@ export async function main(argv) {
       throw startupErr;
     }
 
-    log({ event: 'standalone-venue-ready', venueId, machineId: effectiveMachineId, prefix: flags.prefix, tools: runtime.tools });
+    log({ event: 'standalone-venue-ready', venueId, machineId: effectiveMachineId, prefix: flags.prefix, tools: runtime?.tools ?? [] });
     retireStandalone = waitForShutdown(releaseAndCloseStandalone);
     return;
   }

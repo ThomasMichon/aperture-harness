@@ -949,6 +949,7 @@ export function openWriteBroker(dbPath = ':memory:', {
     if (resolvedStatus !== 'committed' && resolvedStatus !== 'not-applied') {
       throw new Error('resolvedStatus must be "committed" or "not-applied"');
     }
+    const safeEvidence = JSON.parse(serializeWritePayload(evidence));
     const nowIso = currentIso();
     db.exec('BEGIN IMMEDIATE');
     try {
@@ -966,7 +967,7 @@ export function openWriteBroker(dbPath = ':memory:', {
       }
       db.prepare(`
         UPDATE write_intents SET status = ?, provider_receipt_json = ?, updated_at = ? WHERE intent_id = ?
-      `).run(resolvedStatus, JSON.stringify({ reconciled: true, evidence }), nowIso, intentId);
+      `).run(resolvedStatus, JSON.stringify({ reconciled: true, evidence: safeEvidence }), nowIso, intentId);
       const updated = db.prepare('SELECT * FROM write_intents WHERE intent_id = ?').get(intentId);
       db.exec('COMMIT');
       return formatIntent(updated);

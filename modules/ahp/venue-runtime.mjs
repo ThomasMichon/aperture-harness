@@ -1,6 +1,6 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer as createHttpServer } from 'node:http';
-import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
+import { closeSync, constants, existsSync, fchownSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { homedir, hostname, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -267,6 +267,37 @@ export async function loadAhpSdkPackages({ sdkDir = null } = {}) {
  * - Exposes individually confined file tools over AHP.
  * - Supports dynamic `attach(...)` and `detach(...)` driven by Gateway Control Plane `venues.provision` / `venues.attach`.
  */
+export function createVenueStateDirectories({ baseDir = null, tempRoot = tmpdir(), workerIdentity = null } = {}) {
+  const parent = baseDir ? dirname(resolve(baseDir)) : realpathSync(tempRoot);
+  if (realpathSync(parent) !== parent || !statSync(parent).isDirectory()) throw new Error('Venue state parent must be a canonical directory');
+  if (process.geteuid) {
+    for (let path = parent; ; path = dirname(path)) {
+      const st = statSync(path);
+      if ((st.uid !== 0 && st.uid !== process.geteuid()) || ((st.mode & 0o022) && !(st.mode & 0o1000))) {
+        throw new Error('Venue state parent is not trusted');
+      }
+      if (dirname(path) === path) break;
+    }
+  }
+  const stateDir = baseDir ? resolve(baseDir) : mkdtempSync(join(parent, 'aperture-venue-'));
+  if (baseDir) mkdirSync(stateDir, { mode: 0o700 });
+  const workerHomeDir = join(stateDir, 'worker-home');
+  mkdirSync(workerHomeDir, { mode: 0o700 });
+  if (workerIdentity && process.geteuid) {
+    for (const path of [workerHomeDir, stateDir]) {
+      const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_DIRECTORY);
+      try {
+        const st = fstatSync(fd);
+        if (!st.isDirectory() || st.uid !== process.geteuid() || (st.mode & 0o077)) {
+          throw new Error('Refusing untrusted Venue state directory');
+        }
+        fchownSync(fd, workerIdentity.uid, workerIdentity.gid);
+      } finally { closeSync(fd); }
+    }
+  }
+  return { stateDir, workerHomeDir };
+}
+
 export async function startVenueRuntime({
   venueId,
   prefix,
@@ -296,23 +327,18 @@ export async function startVenueRuntime({
     throw new Error('Venue startup requires active workspace custody');
   }
   const log = ev => { if (typeof onLog === 'function') onLog(ev); };
-  const stateDir = resolve(baseDir || join(tmpdir(), `aperture-venue-state-${venueId}-${process.pid}`));
-  const workerHomeDir = join(stateDir, 'worker-home');
   mkdirSync(workspace, { recursive: true });
-  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
-  mkdirSync(workerHomeDir, { recursive: true, mode: 0o700 });
+  const workerBaseEnv = { env: process.env, readOnlyToken, readOnlyCredentialHelper, workspaceDir: workspace };
   // Build an allowlisted, Git-isolated read-only worker environment with an isolated HOME so Venue shells
   // never read ambient ~/.git-credentials, ~/.ssh, or repository-local credential helpers.
-  const workerEnv = buildVenueWorkerEnv({
-    env: process.env,
-    readOnlyToken,
-    readOnlyCredentialHelper,
-    isolatedHomeDir: workerHomeDir,
-    workspaceDir: workspace,
-  });
+  const workerEnv = buildVenueWorkerEnv(workerBaseEnv);
 
   const { CopilotClient, RuntimeConnection, AhpClient, WebSocketTransport } = await loadSdk({ sdkDir });
   const boundary = processBoundary || createLinuxVenueProcessBoundary(linuxVenueContainmentOptions());
+  const { stateDir, workerHomeDir } = createVenueStateDirectories({ baseDir, workerIdentity: boundary.workerIdentity });
+  Object.assign(workerEnv, { HOME: workerHomeDir, USERPROFILE: workerHomeDir, XDG_CONFIG_HOME: workerHomeDir });
+  delete workerEnv.APPDATA;
+  delete workerEnv.LOCALAPPDATA;
   const toolPolicy = selectBoundarySafeNativeTools({
     containerIsolated: containerIsolated ?? isRunningInContainerBoundary(),
     dedicatedOsAccount: dedicatedOsAccount || Boolean(boundary.workerIdentity),
@@ -334,8 +360,6 @@ export async function startVenueRuntime({
   const nativeMap = new Map();
   const projectedTools = [];
   try {
-    boundary.prepareWorkerDirectory?.(stateDir);
-    boundary.prepareWorkerDirectory?.(workerHomeDir);
     venueSdk = new CopilotClient({
       mode: 'coding-agent',
       runtime: boundary.createSdkConnection(RuntimeConnection, {

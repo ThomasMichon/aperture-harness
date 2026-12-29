@@ -658,6 +658,7 @@ export function createWorktreeAllocator({
   resourceFencePath = null,
   hostFenceDir = null,
   custodyScope = null,
+  workspaceLocks = null,
   createProcessBoundary = createVenueProcessBoundary,
   createProvisioningBoundary = null,
   recoverProcessBoundary = null,
@@ -673,7 +674,7 @@ export function createWorktreeAllocator({
   }
   const absRoot = resolve(worktreesRoot);
   const canonicalRoot = resolveWorkspaceLocation(absRoot).path;
-  const hostLockManager = createHostWorkspaceLockManager({ hostFenceDir, machineId });
+  const hostLockManager = workspaceLocks || createHostWorkspaceLockManager({ hostFenceDir, machineId });
 
   const ownsResourceFence = !resourceFence;
   const dbPath = resourceFencePath || defaultVenueCustodyPath(hostLockManager.dir, JSON.stringify([machineId, canonicalRoot]));
