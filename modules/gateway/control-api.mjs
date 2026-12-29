@@ -567,6 +567,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
       properties: {
         profileId: { type: 'string' },
         idempotencyKey: { type: 'string' },
+        resumeToken: { type: 'string' },
         estimatedCostUsd: { type: 'number' },
         ttlSec: { type: 'integer' },
         operatorGrant: { type: 'boolean' },
@@ -2968,6 +2969,7 @@ export function createControlPlane({
             profiles: pools.listProfiles(),
             instances: pools.listInstances(params),
             intents: pools.listIntents({}),
+            custodies: pools.listUnsettledCustody(params.instanceId || null),
           };
           break;
         }

@@ -303,13 +303,96 @@ export function createGatewayHub({
     });
   }
 
+  async function callComputeDriverProvider({ service = 'compute-driver', role = null, machineId = null, payload, timeoutMs = 30_000 }) {
+    const opened = await openHubStream({ service, role, machineId, actor: { principal: hubMachineId, roles: ['admin'] }, timeoutMs });
+    if (!opened?.ok) {
+      throw new Error(opened?.message || `No live compute driver provider for "${service}"`);
+    }
+    return new Promise((resolveCall, rejectCall) => {
+      let settled = false;
+      const chunks = [];
+      const finish = (err, val) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        try { opened.stream.end(0, 'rpc-done'); } catch {}
+        if (err) rejectCall(err);
+        else resolveCall(val);
+      };
+      const timer = setTimeout(() => finish(new Error(`Compute driver "${service}" timed out (${timeoutMs}ms)`)), timeoutMs);
+      timer.unref();
+      const parseReply = (buf) => {
+        const line = buf.toString('utf8').split('\n')[0].trim();
+        if (!line) return finish(new Error(`Compute driver "${service}" closed without reply`));
+        try {
+          const parsed = JSON.parse(line);
+          if (parsed?.ok === false) return finish(new Error(parsed.message || `Compute driver "${service}" error`));
+          finish(null, parsed?.result !== undefined ? parsed.result : parsed);
+        } catch {
+          finish(new Error(`Compute driver "${service}" returned invalid JSON`));
+        }
+      };
+      opened.stream.onData(chunk => {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        if (chunks[chunks.length - 1].includes(0x0a)) parseReply(Buffer.concat(chunks));
+      });
+      opened.stream.onClose(() => { if (!settled) parseReply(Buffer.concat(chunks)); });
+      try {
+        opened.stream.write(Buffer.from(`${JSON.stringify(payload)}\n`, 'utf8'));
+      } catch (err) {
+        finish(err);
+      }
+    });
+  }
+
+  const effectiveGetComputeDriver = typeof getComputeDriver === 'function'
+    ? getComputeDriver
+    : (profileId) => {
+      if (!activeComputePoolStore || !profileId) return null;
+      const profile = activeComputePoolStore.getProfile(profileId);
+      if (!profile) return null;
+      const driverRole = profile.driver || profile.engine || 'provider';
+      const liveProv = findProvider({ service: 'compute-driver', role: driverRole })
+        || findProvider({ service: 'compute-driver', role: null });
+      if (!liveProv) return null;
+      const callOpts = { service: liveProv.service, role: liveProv.role, machineId: liveProv.machineId };
+      return {
+        create: (req) => callComputeDriverProvider({ ...callOpts, payload: { op: 'compute.create', ...req } }),
+        lookupByCorrelation: (req) => callComputeDriverProvider({ ...callOpts, payload: { op: 'compute.lookup', ...req } }),
+        resumeInteractive: (req) => callComputeDriverProvider({ ...callOpts, payload: { op: 'compute.resume', ...req } }),
+        deleteProvisional: (req) => callComputeDriverProvider({ ...callOpts, payload: { op: 'compute.delete', ...req } }),
+        stopAttributablePids: (req) => callComputeDriverProvider({ ...callOpts, payload: { op: 'compute.stopPids', ...req } }),
+        stopPriorProcesses: (req) => callComputeDriverProvider({ ...callOpts, payload: { op: 'compute.stopPids', ...req } }),
+      };
+    };
+
+  let computeReconcileInFlight = false;
+  function runComputeProvisionalReconciliation() {
+    if (computeReconcileInFlight || !activeComputePoolStore) return;
+    if (activeStateStore && (activeStateStore.closed || activeStateStore.standby || activeStateStore.readOnly)) return;
+    const pending = activeComputePoolStore.listIntents({})
+      .filter(i => i.status === 'pending-create' || i.status === 'awaiting-interactive');
+    if (pending.length === 0) return;
+    computeReconcileInFlight = true;
+    const profileIds = [...new Set(pending.map(i => i.profileId))];
+    Promise.allSettled(profileIds.map(async (pid) => {
+      const drv = effectiveGetComputeDriver(pid);
+      if (!drv || typeof drv.lookupByCorrelation !== 'function') return;
+      await activeComputePoolStore.reconcileProvisionalIntents({
+        profileId: pid,
+        lookupByCorrelation: drv.lookupByCorrelation,
+        deleteProvisional: typeof drv.deleteProvisional === 'function' ? drv.deleteProvisional : null,
+      });
+    })).catch(() => {}).finally(() => { computeReconcileInFlight = false; });
+  }
+
   const controlPlane = activeStateStore ? createControlPlane({
     stateStore: activeStateStore,
     listLiveProviders: filter => listProviders(filter),
     openHubStream,
     statePolicy,
     getComputePoolStore: () => activeComputePoolStore,
-    getComputeDriver,
+    getComputeDriver: effectiveGetComputeDriver,
   }) : null;
 
   function reportStateError(err, ctx) {
@@ -1387,8 +1470,10 @@ export function createGatewayHub({
     if (browserAuthHandler && (activeAhpProxies.size > 0 || activeSseClients.size > 0)) {
       browserAuthHandler.checkSecretRotation();
     }
+    runComputeProvisionalReconciliation();
   }, Math.min(30_000, Math.max(5_000, Math.floor(heartbeatTimeoutMs / 3))));
   sweepTimer.unref();
+  queueMicrotask(() => { try { runComputeProvisionalReconciliation(); } catch {} });
 
   return {
     server,

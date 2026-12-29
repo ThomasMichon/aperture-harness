@@ -881,7 +881,7 @@ export async function main(argv) {
         ? resolve(flags['compute-pool-db'])
         : (cfg.computePoolStorePath
           ? resolve(cfg.computePoolStorePath)
-          : (statePath ? join(dirname(resolve(statePath)), 'compute-pools.sqlite') : null));
+          : (statePath ? `${resolve(statePath)}.compute-pools.sqlite` : null));
 
       const hub = createGatewayHub({
         verifyAuth: buildVerifierFromConfig(cfg.auth),
