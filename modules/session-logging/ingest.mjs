@@ -464,46 +464,48 @@ function saveSourceCursor(spoolDir, sourceId, patch, scopeKey = 'default') {
  * coverage can never satisfy retirement for an unlogged replacement file.
  */
 export function markSourceTerminal({ spoolDir, sourceId, sourcePath, scopeKey = 'default', sourceGeneration = null } = {}) {
-  const safeScope = assertSafeId(scopeKey || 'default', 'scopeKey');
-  const cur = loadSourceCursor(spoolDir, sourceId, safeScope);
-  const ident = readSourceFileIdentity(sourcePath, cur.headBytes || 256, cur.byteOffset);
-  let targetGen = sourceGeneration ?? cur.sourceGeneration;
-  const patch = {};
+  return withSpoolLock(spoolDir, () => {
+    const safeScope = assertSafeId(scopeKey || 'default', 'scopeKey');
+    const cur = loadSourceCursor(spoolDir, sourceId, safeScope);
+    const ident = readSourceFileIdentity(sourcePath, cur.headBytes || 256, cur.byteOffset);
+    let targetGen = sourceGeneration ?? cur.sourceGeneration;
+    const patch = {};
 
-  if (sourceGeneration !== null && sourceGeneration !== cur.sourceGeneration) {
-    patch.sourceGeneration = sourceGeneration;
-    patch.byteOffset = 0;
-    patch.acknowledgedThroughOffset = 0;
-    patch.tailHash = null;
-    patch.tailBytes = 0;
-  } else if (isSourceReplaced(cur, ident)) {
-    targetGen = (cur.sourceGeneration || 1) + 1;
-    const freshIdent = readSourceFileIdentity(sourcePath, 256, 0);
-    patch.sourceGeneration = targetGen;
-    patch.byteOffset = 0;
-    patch.acknowledgedThroughOffset = 0;
-    patch.sourceIno = freshIdent.ino;
-    patch.headHash = freshIdent.headHash;
-    patch.headBytes = freshIdent.headBytes;
-    patch.tailHash = null;
-    patch.tailBytes = 0;
-    patch.pendingGaps = coalescePendingGaps([
-      ...(cur.pendingGaps || []),
-      {
-        reason: 'source-truncated-or-rotated',
-        sourceGeneration: targetGen,
-        startOffset: 0,
-        endOffset: ident.size,
-        detail: `previousGen=${cur.sourceGeneration},previousOffset=${cur.byteOffset}`,
-      },
-    ]);
-  }
+    if (sourceGeneration !== null && sourceGeneration !== cur.sourceGeneration) {
+      patch.sourceGeneration = sourceGeneration;
+      patch.byteOffset = 0;
+      patch.acknowledgedThroughOffset = 0;
+      patch.tailHash = null;
+      patch.tailBytes = 0;
+    } else if (isSourceReplaced(cur, ident)) {
+      targetGen = (cur.sourceGeneration || 1) + 1;
+      const freshIdent = readSourceFileIdentity(sourcePath, 256, 0);
+      patch.sourceGeneration = targetGen;
+      patch.byteOffset = 0;
+      patch.acknowledgedThroughOffset = 0;
+      patch.sourceIno = freshIdent.ino;
+      patch.headHash = freshIdent.headHash;
+      patch.headBytes = freshIdent.headBytes;
+      patch.tailHash = null;
+      patch.tailBytes = 0;
+      patch.pendingGaps = coalescePendingGaps([
+        ...(cur.pendingGaps || []),
+        {
+          reason: 'source-truncated-or-rotated',
+          sourceGeneration: targetGen,
+          startOffset: 0,
+          endOffset: ident.size,
+          detail: `previousGen=${cur.sourceGeneration},previousOffset=${cur.byteOffset}`,
+        },
+      ]);
+    }
 
-  return saveSourceCursor(spoolDir, sourceId, {
-    ...patch,
-    terminalPosition: ident.size,
-    terminalGeneration: targetGen,
-  }, safeScope);
+    return saveSourceCursor(spoolDir, sourceId, {
+      ...patch,
+      terminalPosition: ident.size,
+      terminalGeneration: targetGen,
+    }, safeScope);
+  });
 }
 
 /**
@@ -798,37 +800,54 @@ function withSpoolLock(spoolDir, fn, { timeoutMs = 10_000 } = {}) {
 
   ensurePrivateDir(absSpool);
   const lockPath = join(absSpool, '.spool.lock');
+  const reclaimPath = join(absSpool, '.spool.lock.reclaim');
+  const lockToken = randomUUID();
   const deadline = Date.now() + timeoutMs;
   let acquired = false;
+  const isPidAlive = (pid) => {
+    if (!Number.isInteger(pid) || pid <= 0) return false;
+    try { process.kill(pid, 0); return true; } catch (e) { return e?.code === 'EPERM'; }
+  };
   while (!acquired) {
     try {
       const fd = openSync(lockPath, 'wx', 0o600);
       try {
-        writeFileSync(fd, JSON.stringify({ pid: process.pid, acquiredAt: new Date().toISOString() }), 'utf8');
+        writeFileSync(fd, JSON.stringify({ pid: process.pid, token: lockToken, acquiredAt: new Date().toISOString() }), 'utf8');
       } finally {
         closeSync(fd);
       }
       acquired = true;
     } catch (err) {
       if (err?.code !== 'EEXIST') throw err;
-      // Reclaim stale lock if owning process is dead.
+      // Atomic stale-lock recovery guarded by a dedicated `.spool.lock.reclaim` exclusive lock so two
+      // contenders can never race and unlink a newly acquired live owner's lockfile!
+      let reclaimFd = null;
       try {
-        const raw = readFileSync(lockPath, 'utf8');
-        const info = JSON.parse(raw);
-        let alive = false;
-        if (Number.isInteger(info?.pid) && info.pid > 0) {
-          try { process.kill(info.pid, 0); alive = true; } catch (e) { alive = e?.code === 'EPERM'; }
-        }
-        if (!alive) {
-          rmSync(lockPath, { force: true });
-          continue;
-        }
-      } catch {
-        // Lock file may be mid-write or vanished; retry after brief backoff.
+        reclaimFd = openSync(reclaimPath, 'wx', 0o600);
         try {
-          const st = statSync(lockPath);
-          if (Date.now() - st.mtimeMs > 5000) rmSync(lockPath, { force: true });
-        } catch { /* Vanished. */ }
+          const raw = readFileSync(lockPath, 'utf8');
+          const info = JSON.parse(raw);
+          if (!isPidAlive(info?.pid)) {
+            rmSync(lockPath, { force: true });
+          }
+        } catch {
+          try {
+            const st = statSync(lockPath);
+            if (Date.now() - st.mtimeMs > 5000) rmSync(lockPath, { force: true });
+          } catch { /* Vanished. */ }
+        }
+      } catch (recErr) {
+        if (recErr?.code === 'EEXIST') {
+          try {
+            const rst = statSync(reclaimPath);
+            if (Date.now() - rst.mtimeMs > 5000) rmSync(reclaimPath, { force: true });
+          } catch {}
+        }
+      } finally {
+        if (reclaimFd !== null) {
+          try { closeSync(reclaimFd); } catch {}
+          try { rmSync(reclaimPath, { force: true }); } catch {}
+        }
       }
       if (Date.now() >= deadline) {
         throw new Error(`Timed out acquiring session-log spool lock "${lockPath}"`);
@@ -842,7 +861,13 @@ function withSpoolLock(spoolDir, fn, { timeoutMs = 10_000 } = {}) {
     return fn();
   } finally {
     SPOOL_LOCK_DEPTH.delete(absSpool);
-    try { rmSync(lockPath, { force: true }); } catch {}
+    // Unlink ONLY if the lockfile still belongs to our exact `lockToken`!
+    try {
+      const curLock = JSON.parse(readFileSync(lockPath, 'utf8'));
+      if (curLock?.token === lockToken) {
+        rmSync(lockPath, { force: true });
+      }
+    } catch {}
   }
 }
 
@@ -907,6 +932,44 @@ function pruneProducerSpoolUnlocked(spoolDir, {
         totalBytes = computeTotalBytes();
       }
     } catch { /* Continue checking older batches. */ }
+  }
+
+  // Retire completed terminal cursors (no pending gaps & fully accounted) that aged past retention
+  // or whenever cursor storage needs room under `targetMax`, preventing unbounded cursor accumulation!
+  const retireCompletedCursors = (forceForBudget) => {
+    if (!existsSync(cursorDir)) return;
+    const cursorFiles = readdirSync(cursorDir)
+      .filter(f => f.endsWith('.json'))
+      .map(f => {
+        const full = join(cursorDir, f);
+        try {
+          const st = statSync(full);
+          return st.isFile() ? { name: f, full, mtimeMs: st.mtimeMs, size: st.size } : null;
+        } catch { return null; }
+      })
+      .filter(Boolean)
+      .sort((a, b) => a.mtimeMs - b.mtimeMs);
+    for (const cf of cursorFiles) {
+      if (!forceForBudget && cf.mtimeMs >= cutoffMs) continue;
+      if (forceForBudget && totalBytes <= targetMax) break;
+      try {
+        const cdoc = readVersionedState(cf.full, { supportedVersion: SESSION_LOG_SCHEMA_VERSION, label: 'session-log cursor' });
+        if (
+          cdoc
+          && Number.isInteger(cdoc.terminalPosition)
+          && Array.isArray(cdoc.pendingGaps) && cdoc.pendingGaps.length === 0
+          && typeof cdoc.sourceId === 'string'
+          && isTerminalBoundaryAccounted(spoolDir, cdoc.sourceId, cdoc.scopeKey || 'default')
+        ) {
+          rmSync(cf.full, { force: true });
+          totalBytes = computeTotalBytes();
+        }
+      } catch { /* Leave unreadable cursor intact. */ }
+    }
+  };
+  retireCompletedCursors(false);
+  if (totalBytes > targetMax) {
+    retireCompletedCursors(true);
   }
 
   return { expiredCount: expiredBatchIds.length, expiredBatchIds, evictionGaps, totalBytes };
@@ -1352,6 +1415,19 @@ export function acknowledgeBatchReceipt(spoolDir, batchId) {
         }
       }
       patch.evictedRanges = coalesceEvictedRanges(splitResult);
+    }
+
+    // Compact settled old-generation coverage so long-lived rotated sources never grow cursor files unboundedly!
+    const currentGen = cur.sourceGeneration || 1;
+    const effectiveEvicted = patch.evictedRanges || cur.evictedRanges || [];
+    const activeOldGens = new Set(
+      effectiveEvicted.filter(r => r && r.generation < currentGen && r.acknowledged !== true).map(r => r.generation),
+    );
+    if (patch.acknowledgedRanges) {
+      patch.acknowledgedRanges = patch.acknowledgedRanges.filter(r => r && (r.generation >= currentGen || activeOldGens.has(r.generation)));
+    }
+    if (patch.evictedRanges) {
+      patch.evictedRanges = patch.evictedRanges.filter(r => r && (r.generation >= currentGen || activeOldGens.has(r.generation)));
     }
 
     // Persist acknowledgement coverage BEFORE deleting the spool batch file (crash-safe reclamation).

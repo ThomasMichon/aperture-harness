@@ -135,14 +135,15 @@ describe('Phase 6.3 incremental compressed session logging (Zstd + SQLite/FTS5)'
     const ingested = ingestSessionSourceDelta({ spoolDir, sourceId: 'host-1', sourcePath: srcPath, allowTextExcerpts: true });
     assert.equal(ingested.sealed, true);
 
+    const fixtureNowMs = Date.parse('2026-12-28T12:00:00.000Z');
     const catalog = openSessionLogCatalog(dbPath, { retentionDays: 400 });
     try {
-      const c1 = catalog.compactBatch(ingested.batch);
+      const c1 = catalog.compactBatch(ingested.batch, { nowMs: fixtureNowMs });
       assert.equal(c1.accepted, true);
       assert.equal(c1.insertedCount, 4);
 
       // Replaying the exact same batch is idempotent (retry is never another event).
-      const c1Replay = catalog.compactBatch(ingested.batch);
+      const c1Replay = catalog.compactBatch(ingested.batch, { nowMs: fixtureNowMs });
       assert.equal(c1Replay.accepted, true);
       assert.equal(c1Replay.duplicateBatch, true);
 
@@ -192,7 +193,8 @@ describe('Phase 6.3 incremental compressed session logging (Zstd + SQLite/FTS5)'
     const dir = makeTmp('sl-cli-');
     const stateDir = join(dir, 'state');
     const srcPath = join(dir, 'src.jsonl');
-    writeFileSync(srcPath, `${JSON.stringify({ sessionId: 'cli-ses', eventId: 'ce-1', ts: '2026-12-28T14:00:00.000Z', eventType: 'turn.assistant', model: 'gpt-5', durationMs: 90, excerpt: 'CLI end-to-end session logging verification' })}\n`);
+    const recentTs = new Date(Date.now() - 60_000).toISOString();
+    writeFileSync(srcPath, `${JSON.stringify({ sessionId: 'cli-ses', eventId: 'ce-1', ts: recentTs, eventType: 'turn.assistant', model: 'gpt-5', durationMs: 90, excerpt: 'CLI end-to-end session logging verification' })}\n`);
 
     const run = (args) => {
       let out = '';

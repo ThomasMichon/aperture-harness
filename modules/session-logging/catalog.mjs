@@ -1317,7 +1317,7 @@ export function openSessionLogCatalog(dbPath, {
    * unreferenced Zstd blobs, and stale receipts/gaps in one transactional boundary while advancing
    * per-scope expiry watermarks so late replay of expired events can never resurrect them.
    */
-  function prune({ retentionDays = DEFAULT_CATALOG_RETENTION_DAYS, scopeKey = null, nowMs = Date.now() } = {}) {
+  function prune({ retentionDays = safeRetentionDays, scopeKey = null, nowMs = Date.now() } = {}) {
     if (typeof retentionDays !== 'number' || !Number.isFinite(retentionDays) || retentionDays < 0) {
       throw new Error(`Invalid retentionDays: expected non-negative finite number (got ${String(retentionDays)})`);
     }

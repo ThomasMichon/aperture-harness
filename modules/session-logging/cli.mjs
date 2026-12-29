@@ -115,10 +115,16 @@ export function runSessionLogCli(argv, { stdout = process.stdout, stderr = proce
       const pending = listPendingBatches(spoolDir);
       const results = [];
       for (const item of pending) {
-        const envelope = readVersionedState(item.fullPath, {
-          supportedVersion: SESSION_LOG_SCHEMA_VERSION,
-          label: 'session-log batch',
-        });
+        let envelope;
+        try {
+          envelope = readVersionedState(item.fullPath, {
+            supportedVersion: SESSION_LOG_SCHEMA_VERSION,
+            label: 'session-log batch',
+          });
+        } catch (err) {
+          if (err?.code === 'ENOENT') continue;
+          throw err;
+        }
         // Commit-before-reclaim: reclaim spool batch ONLY after SQLite transaction commits.
         const compacted = catalog.compactBatch(envelope, {
           allowTextExcerpts: flags['deny-excerpts'] !== true,
