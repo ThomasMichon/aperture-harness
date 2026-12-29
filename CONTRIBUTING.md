@@ -13,6 +13,12 @@ node tools/test-gateway.mjs
 node tools/test-ssh-and-broker.mjs
 ```
 
+When modifying web UI markup or styles (`modules/gateway/web-ui.mjs`), also run Playwright UX alignment verification across desktop, narrow, and mobile viewports (Firefox + Chromium/Edge):
+
+```bash
+node tools/test-ui-layout.mjs
+```
+
 ## Public repository hygiene
 
 Keep all code, documentation, tests, and fixtures organization-neutral and portable:

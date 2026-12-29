@@ -27,6 +27,7 @@ const UNIT_FILES = [
   join(REPO_ROOT, 'tools', 'test-ssh-and-broker.mjs'),
   join(REPO_ROOT, 'tools', 'test-containers.mjs'),
   join(REPO_ROOT, 'tools', 'test-gantry.mjs'),
+  join(REPO_ROOT, 'tools', 'test-blueprint.mjs'),
   join(REPO_ROOT, 'tools', 'test-maintenance.mjs'),
   join(REPO_ROOT, 'tools', 'test-vault.mjs'),
   join(REPO_ROOT, 'tools', 'test-bridge.mjs'),
@@ -35,6 +36,7 @@ const UNIT_FILES = [
   join(REPO_ROOT, 'tools', 'test-chronicle.mjs'),
   join(REPO_ROOT, 'tools', 'test-telemetry.mjs'),
   join(REPO_ROOT, 'tools', 'test-fencing-and-broker.mjs'),
+  join(REPO_ROOT, 'tools', 'test-session-logging.mjs'),
   join(REPO_ROOT, 'tools', 'test-telemetry-pod.mjs'),
 ];
 

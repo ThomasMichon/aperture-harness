@@ -377,6 +377,17 @@ export function createGatewayHub({
   const controlPlane = activeStateStore ? createControlPlane({
     stateStore: activeStateStore,
     listLiveProviders: filter => listProviders(filter),
+    isAuthenticatedProviderPrincipal: ({ service, role, machineId, principal }) => {
+      for (const reg of registrations.values()) {
+        const conn = connections.get(reg.connId);
+        if (!conn || !conn.authenticated) continue;
+        if (service && reg.service !== service) continue;
+        if (role && reg.role !== role) continue;
+        if (machineId && reg.machineId !== machineId) continue;
+        if (conn.principal === principal) return true;
+      }
+      return false;
+    },
     openHubStream,
     statePolicy,
     getResourceFence: () => activeResourceFence,

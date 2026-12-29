@@ -1,0 +1,413 @@
+#!/usr/bin/env node
+/**
+ * Playwright UX layout & alignment validator for Aperture Gateway Web UI (`modules/gateway/web-ui.mjs`).
+ *
+ * Verifies zero clipping, zero horizontal overflow, and zero button occlusion across desktop,
+ * narrow, and mobile viewports in Firefox and Chromium/Edge:
+ *   - Page, header, sidebar, and create-drawer horizontal overflow checks
+ *   - Viewport and container bounding-box containment for all visible controls
+ *   - Button text overflow (`scrollWidth <= clientWidth`)
+ *   - Button hit-test occlusion (`document.elementFromPoint` at left, center, right edges)
+ *
+ * Usage:
+ *   node tools/test-ui-layout.mjs [--browsers firefox,msedge] [--screenshots <dir>] [--playwright-path <pkg.json>]
+ */
+import { existsSync, mkdirSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { createRequire } from 'node:module';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { computeWebSocketAccept, createWsServerFrameParser, encodeWsFrame } from '../modules/gateway/protocol.mjs';
+import { renderObservatoryHtml } from '../modules/gateway/web-ui.mjs';
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+
+function parseArgs(argv) {
+  const flags = {};
+  for (let i = 0; i < argv.length; i++) {
+    const t = argv[i];
+    if (!t.startsWith('--')) continue;
+    const eq = t.indexOf('=');
+    if (eq !== -1) flags[t.slice(2, eq)] = t.slice(eq + 1);
+    else if (argv[i + 1] && !argv[i + 1].startsWith('--')) { flags[t.slice(2)] = argv[++i]; }
+    else flags[t.slice(2)] = true;
+  }
+  return flags;
+}
+
+function loadPlaywright(explicitPath = null) {
+  const candidates = [];
+  if (explicitPath) candidates.push(resolve(explicitPath));
+  if (process.env.PLAYWRIGHT_PATH) candidates.push(resolve(process.env.PLAYWRIGHT_PATH));
+  candidates.push(join(REPO_ROOT, 'package.json'));
+  if (process.env.APPDATA) {
+    candidates.push(join(process.env.APPDATA, 'npm', 'node_modules', '@playwright', 'cli', 'package.json'));
+    candidates.push(join(process.env.APPDATA, 'npm', 'node_modules', 'playwright', 'package.json'));
+  }
+  for (const base of ['/usr/local/lib/node_modules/@playwright/cli/package.json', '/usr/lib/node_modules/@playwright/cli/package.json']) {
+    candidates.push(base);
+  }
+  for (const cand of candidates) {
+    if (!existsSync(cand)) continue;
+    try {
+      const req = createRequire(cand);
+      try { return req('playwright'); } catch {}
+      try { return req('playwright-core'); } catch {}
+    } catch {}
+  }
+  throw new Error(
+    'Playwright not found. Install playwright / @playwright/cli or pass --playwright-path <path-to-package.json> (or set PLAYWRIGHT_PATH).',
+  );
+}
+
+const FIXTURE_SNAPSHOT = {
+  protocol: 'gateway-control/1',
+  observedAt: '2026-12-29T00:00:00.000Z',
+  summary: { counts: { machines: 4, onlineMachines: 4, hosts: 1, venueSources: 4, venues: 1, sessions: 1, attachments: 1 } },
+  machines: [
+    { machineId: 'node-alpha', status: 'online', generation: 4, providers: [{ service: 'ssh', role: 'user' }] },
+    { machineId: 'node-beta-wsl', status: 'online', generation: 4, providers: [{ service: 'ssh', role: 'user' }, { service: 'vault', role: 'user' }] },
+    { machineId: 'workstation-primary', status: 'online', generation: 1, providers: [] },
+    { machineId: 'node-edge', status: 'online', generation: 4, providers: [{ service: 'ssh', role: 'user' }] },
+  ],
+  hosts: [
+    { hostId: 'ahp-host-primary', machineId: 'node-beta-wsl', status: 'online', harnessMode: 'ro-slot' },
+  ],
+  venueSources: [
+    { sourceId: 'knowledge-repo', machineId: 'node-beta-wsl', kind: 'worktree-root', repo: 'example-org/knowledge-repo', path: '/srv/repos/knowledge-repo', defaultPrefix: 'knowledge_repo' },
+    { sourceId: 'knowledge-repo-replica-long-source-name', machineId: 'node-alpha', kind: 'worktree-root', repo: 'example-org/knowledge-repo-replica-workspace', path: '/srv/repos/knowledge-repo', defaultPrefix: 'knowledge_repo' },
+    { sourceId: 'platform-extensions', machineId: 'node-beta-wsl', kind: 'worktree-root', repo: 'example-org/platform-extensions', path: '/srv/repos/platform-extensions', defaultPrefix: 'platform_extensions' },
+    { sourceId: 'fleet-overlay-suite', machineId: 'workstation-primary', kind: 'worktree-root', repo: 'example-org/fleet-overlay-suite', path: '/srv/repos/fleet-overlay-suite', defaultPrefix: 'fleet_overlay' },
+  ],
+  venues: [
+    {
+      venueId: 'venue-knowledge-repo-crimson-1234',
+      machineId: 'node-beta-wsl',
+      sourceId: 'knowledge-repo',
+      kind: 'dynamic',
+      state: 'proved-usable',
+      workspace: '/srv/worktrees/knowledge-repo/crimson-1234',
+      prefix: 'knowledge_repo',
+      metadata: { repo: 'example-org/knowledge-repo', codename: 'crimson-1234', branch: 'feat/ui-layout-audit' },
+      tools: ['view', 'edit', 'bash'],
+    },
+  ],
+  assets: [
+    { kind: 'worktree', machineId: 'node-beta-wsl', repo: 'example-org/knowledge-repo', branch: 'feat/ui-layout-audit', path: '/srv/worktrees/knowledge-repo/crimson-1234' },
+  ],
+  sessions: [
+    {
+      sessionId: 'sess-demo-0001-abcd-ef01',
+      provider: 'ahp',
+      title: 'Validate Workbench layout alignment across viewports',
+      machineId: 'node-beta-wsl',
+      status: 'active',
+      updatedAt: '2026-12-29T00:00:00.000Z',
+      metadata: { hostId: 'ahp-host-primary', codename: 'cobalt-hinge-1024', sessionUri: 'ahp-session:/sess-demo-0001-abcd-ef01' },
+      attachments: [
+        { attachmentId: 'att-1', venueId: 'venue-knowledge-repo-crimson-1234', prefix: 'knowledge_repo', status: 'attached', connectivity: { health: 'connected' } },
+      ],
+    },
+  ],
+  claims: [
+    { claimId: 'clm-1', sessionId: 'sess-demo-0001-abcd-ef01', venueId: 'venue-knowledge-repo-crimson-1234', status: 'active', resourceKind: 'worktree' },
+  ],
+};
+
+const VIEWPORTS = [
+  { name: '1440x900', width: 1440, height: 900 },
+  { name: '1280x800', width: 1280, height: 800 },
+  { name: '1024x768', width: 1024, height: 768 },
+  { name: '390x844', width: 390, height: 844 },
+];
+
+async function auditPage(page, label) {
+  return page.evaluate((lbl) => {
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const issues = [];
+    if (document.documentElement.scrollWidth > document.documentElement.clientWidth + 1) {
+      issues.push({ kind: 'page-horizontal-overflow', scrollWidth: document.documentElement.scrollWidth, clientWidth: document.documentElement.clientWidth });
+    }
+    const header = document.querySelector('header');
+    const hdrBottom = header ? header.getBoundingClientRect().bottom : 0;
+    if (header && header.scrollWidth > header.clientWidth + 1) {
+      issues.push({ kind: 'header-horizontal-overflow', scrollWidth: header.scrollWidth, clientWidth: header.clientWidth });
+    }
+    const sidebar = document.querySelector('aside.sidebar');
+    const sbRect = sidebar ? sidebar.getBoundingClientRect() : null;
+    if (sidebar && sbRect.width > 0 && sidebar.scrollWidth > sidebar.clientWidth + 1) {
+      issues.push({ kind: 'sidebar-horizontal-overflow', scrollWidth: sidebar.scrollWidth, clientWidth: sidebar.clientWidth });
+    }
+    const drawer = document.querySelector('#form-worktree-session.open');
+    const drRect = drawer ? drawer.getBoundingClientRect() : null;
+    if (drawer && drRect.width > 0 && drawer.scrollWidth > drawer.clientWidth + 1) {
+      issues.push({ kind: 'drawer-horizontal-overflow', scrollWidth: drawer.scrollWidth, clientWidth: drawer.clientWidth });
+    }
+    const els = document.querySelectorAll('button, [role="button"], input, select, textarea, .tab');
+    for (const el of els) {
+      const st = getComputedStyle(el);
+      if (st.display === 'none' || st.visibility === 'hidden') continue;
+      if (el.closest('details:not([open])')) continue;
+      const isInteractiveButton = el.tagName === 'BUTTON' || el.getAttribute('role') === 'button';
+      let r = el.getBoundingClientRect();
+      if (r.width === 0 || r.height === 0) continue;
+      const id = el.id || el.className || el.tagName;
+      const text = (el.innerText || el.value || el.placeholder || '').trim().slice(0, 40);
+      const minTop = (header && !header.contains(el)) ? hdrBottom : 0;
+      const isOutsideScrollport = (rect) => {
+        if (rect.top < minTop || rect.bottom > vh || rect.left < 0 || rect.right > vw) return true;
+        for (let anc = el.parentElement; anc && anc !== document.documentElement; anc = anc.parentElement) {
+          const ast = getComputedStyle(anc);
+          const ar = anc.getBoundingClientRect();
+          if ((ast.overflowY === 'auto' || ast.overflowY === 'scroll') && (rect.top < ar.top - 1 || rect.bottom > ar.bottom + 1)) return true;
+          if ((ast.overflowX === 'auto' || ast.overflowX === 'scroll') && (rect.left < ar.left - 1 || rect.right > ar.right + 1)) return true;
+        }
+        return false;
+      };
+      // Scroll controls into view within both the viewport and any scrollable (`auto`/`scroll`) ancestors
+      // before verifying containment and hit-testing, distinguishing scrollable panes from clipping.
+      if (isOutsideScrollport(r)) {
+        el.scrollIntoView({ block: 'center', inline: 'nearest' });
+        r = el.getBoundingClientRect();
+      }
+      if (r.right > vw + 1 || r.left < -1) {
+        issues.push({ kind: 'viewport-x-clip', id, text, rect: { l: Math.round(r.left), r: Math.round(r.right), w: Math.round(r.width) }, vw });
+      }
+      if (sidebar && sidebar.contains(el) && sbRect && sbRect.width > 0 && r.right > sbRect.right + 1) {
+        issues.push({ kind: 'sidebar-x-overflow', id, text, elRight: Math.round(r.right), sbRight: Math.round(sbRect.right) });
+      }
+      if (drawer && drawer.contains(el) && drRect && drRect.width > 0 && r.right > drRect.right + 1) {
+        issues.push({ kind: 'drawer-x-overflow', id, text, elRight: Math.round(r.right), drRight: Math.round(drRect.right) });
+      }
+      // Verify no clipping (`hidden`/`clip`) or scrollport (`auto`/`scroll`) ancestor clips this control after scrolling into view.
+      const CLIP_MODES = new Set(['hidden', 'clip', 'auto', 'scroll']);
+      for (let anc = el.parentElement; anc && anc !== document.documentElement; anc = anc.parentElement) {
+        const ast = getComputedStyle(anc);
+        const ar = anc.getBoundingClientRect();
+        if (CLIP_MODES.has(ast.overflowX) && (r.right > ar.right + 1 || r.left < ar.left - 1)) {
+          issues.push({ kind: 'ancestor-x-clip', id, text, ancId: anc.id || anc.className || anc.tagName, elRight: Math.round(r.right), ancRight: Math.round(ar.right) });
+        }
+        if (CLIP_MODES.has(ast.overflowY) && (r.bottom > ar.bottom + 1 || r.top < ar.top - 1)) {
+          issues.push({ kind: 'ancestor-y-clip', id, text, ancId: anc.id || anc.className || anc.tagName, elBottom: Math.round(r.bottom), ancBottom: Math.round(ar.bottom) });
+        }
+      }
+      if (el.tagName === 'BUTTON' && el.scrollWidth > el.clientWidth + 2) {
+        issues.push({ kind: 'button-text-overflow', id, text, scrollW: el.scrollWidth, clientW: el.clientWidth });
+      }
+      if (isInteractiveButton) {
+        if (r.bottom > vh + 1 || r.top < -1) {
+          issues.push({ kind: 'viewport-y-unreachable', id, text, rect: { t: Math.round(r.top), b: Math.round(r.bottom) }, vh });
+        } else if (r.left >= 0 && r.right <= vw) {
+          const py = r.top + Math.min(r.height / 2, 16);
+          for (const [ptName, px] of [
+            ['left-edge', Math.min(r.right - 2, r.left + 4)],
+            ['center', r.left + r.width / 2],
+            ['right-edge', Math.max(r.left + 2, r.right - 4)],
+          ]) {
+            const hit = document.elementFromPoint(px, py);
+            if (hit && hit !== el && !el.contains(hit)) {
+              issues.push({ kind: 'button-occluded', ptName, id, text, hitTag: hit.tagName, hitId: hit.id || hit.className });
+            }
+          }
+        }
+      }
+    }
+    return { label: lbl, vw, vh, issueCount: issues.length, issues };
+  }, label);
+}
+
+async function launchBrowser(pw, name) {
+  if (name === 'firefox') return pw.firefox.launch({ headless: true });
+  if (name === 'msedge') return pw.chromium.launch({ channel: 'msedge', headless: true, args: ['--disable-gpu', '--disable-crash-reporter'] });
+  if (name === 'chromium') return pw.chromium.launch({ headless: true, args: ['--disable-gpu', '--disable-crash-reporter'] });
+  throw new Error(`Unsupported browser "${name}" (expected firefox, msedge, or chromium)`);
+}
+
+async function main() {
+  const flags = parseArgs(process.argv.slice(2));
+  const pw = loadPlaywright(typeof flags['playwright-path'] === 'string' ? flags['playwright-path'] : null);
+  const browserNames = typeof flags.browsers === 'string'
+    ? flags.browsers.split(',').map(s => s.trim()).filter(Boolean)
+    : ['firefox', 'msedge'];
+  const shotDir = typeof flags.screenshots === 'string' ? resolve(flags.screenshots) : null;
+  if (shotDir) mkdirSync(shotDir, { recursive: true });
+
+  const html = renderObservatoryHtml({ title: 'Aperture Fleet Observatory', namespace: 'example', authMode: 'sso' });
+  const srv = createServer((req, res) => {
+    if (req.url === '/ui' || req.url === '/ui/') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end(html);
+      return;
+    }
+    if (req.url === '/api/v1/rpc' && req.method === 'POST') {
+      let body = '';
+      req.on('data', c => { body += c; });
+      req.on('end', () => {
+        const parsed = JSON.parse(body || '{}');
+        res.writeHead(200, { 'content-type': 'application/json' });
+        if (parsed.op === 'observatory.snapshot') res.end(JSON.stringify({ ok: true, result: FIXTURE_SNAPSHOT }));
+        else res.end(JSON.stringify({ ok: true, result: { checks: [{ target: 'gateway-hub', ok: true, detail: 'Live' }] } }));
+      });
+      return;
+    }
+    res.writeHead(204);
+    res.end();
+  });
+
+  srv.on('upgrade', (req, socket, head) => {
+    const key = req.headers['sec-websocket-key'];
+    if (!key || !req.url?.startsWith('/api/v1/hosts/')) {
+      socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    const accept = computeWebSocketAccept(key);
+    socket.write(
+      'HTTP/1.1 101 Switching Protocols\r\n'
+      + 'Upgrade: websocket\r\n'
+      + 'Connection: Upgrade\r\n'
+      + `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
+    );
+    const parser = createWsServerFrameParser({
+      onMessage(payload) {
+        let msg;
+        try { msg = JSON.parse(payload.toString('utf8')); } catch { return; }
+        if (msg?.id === undefined) return;
+        let result = {};
+        if (msg.method === 'initialize') {
+          result = { protocolVersion: '1.0.0', serverInfo: { name: 'fixture-ahp-host', version: '1.0.0' } };
+        } else if (msg.method === 'subscribe') {
+          const ch = String(msg.params?.channel || '');
+          if (ch.startsWith('ahp-session:/')) {
+            const sid = ch.slice('ahp-session:/'.length);
+            result = { snapshot: { state: { defaultChat: `ahp-chat:/${sid}/default` } } };
+          } else {
+            result = {
+              snapshot: {
+                state: {
+                  turns: [
+                    {
+                      id: 'turn-1',
+                      userMessage: { text: 'Inspect the attached worktree and verify responsive alignment.' },
+                      responseParts: [
+                        { kind: 'markdown', content: 'Worktree attached and verified cleanly across desktop and mobile viewports.' },
+                      ],
+                    },
+                  ],
+                },
+              },
+            };
+          }
+        }
+        const reply = JSON.stringify({ jsonrpc: '2.0', id: msg.id, result });
+        socket.write(encodeWsFrame(0x1, Buffer.from(reply, 'utf8')));
+      },
+      onPing(payload) {
+        socket.write(encodeWsFrame(0xA, payload));
+      },
+      onClose() {
+        try { socket.end(); } catch {}
+      },
+    });
+    if (head && head.length) parser(head);
+    socket.on('data', parser);
+    socket.on('error', () => {});
+  });
+
+  await new Promise(r => srv.listen(0, '127.0.0.1', r));
+  const { port } = srv.address();
+  const url = `http://127.0.0.1:${port}/ui`;
+
+  const verbose = Boolean(flags.verbose);
+  const trace = msg => { if (verbose) console.error(`[ui-layout] ${msg}`); };
+  const report = [];
+  try {
+    for (const bName of browserNames) {
+      trace(`launch ${bName}`);
+      const browser = await launchBrowser(pw, bName);
+      trace(`launched ${bName}`);
+      try {
+        for (const vp of VIEWPORTS) {
+          trace(`${bName}/${vp.name}: newContext`);
+          const ctx = await browser.newContext({ viewport: { width: vp.width, height: vp.height } });
+          const page = await ctx.newPage();
+          page.setDefaultTimeout(15000);
+          await page.goto(url, { waitUntil: 'domcontentloaded' });
+          await page.waitForFunction(() => document.querySelectorAll('#sel-source option').length > 0);
+          trace(`${bName}/${vp.name}: loaded`);
+
+          // 1. Workbench with Create Drawer open
+          await page.click('#btn-toggle-create');
+          await page.waitForSelector('#form-worktree-session.open');
+          report.push(await auditPage(page, `${bName}/${vp.name}/workbench-create-drawer`));
+          if (shotDir && (vp.name === '1280x800' || vp.name === '390x844')) {
+            await page.screenshot({ path: join(shotDir, `${bName}-${vp.name}-create-drawer.png`) });
+          }
+
+          // 2. Workbench Create Drawer with Advanced options open
+          await page.click('details.adv summary');
+          report.push(await auditPage(page, `${bName}/${vp.name}/workbench-create-advanced`));
+
+          // 3. Active Chat Session view (unconditionally require fixture session card & live AHP WebSocket init)
+          await page.click('#btn-cancel-create');
+          await page.waitForSelector('.session-card');
+          await page.locator('.session-card').first().click();
+          await page.waitForSelector('#chat-shell.active');
+          await page.waitForSelector('#btn-chat-send:not([disabled])');
+          await page.waitForSelector('#chat-transcript .msg.assistant');
+          report.push(await auditPage(page, `${bName}/${vp.name}/workbench-chat-active`));
+          if (shotDir && (vp.name === '1280x800' || vp.name === '390x844')) {
+            await page.screenshot({ path: join(shotDir, `${bName}-${vp.name}-chat.png`) });
+          }
+
+          // 4. Topology tab (Modes B, A, C)
+          await page.click('#tab-topology');
+          await page.waitForSelector('#view-topology.active');
+          report.push(await auditPage(page, `${bName}/${vp.name}/topology-b`));
+          await page.click('#topo-mode-a');
+          report.push(await auditPage(page, `${bName}/${vp.name}/topology-a`));
+          await page.click('#topo-mode-c');
+          report.push(await auditPage(page, `${bName}/${vp.name}/topology-c`));
+
+          // 5. Fleet Observatory tab
+          await page.click('#tab-observatory');
+          await page.waitForSelector('#view-observatory.active');
+          report.push(await auditPage(page, `${bName}/${vp.name}/observatory`));
+          if (shotDir && (vp.name === '1280x800' || vp.name === '390x844')) {
+            await page.screenshot({ path: join(shotDir, `${bName}-${vp.name}-observatory.png`) });
+          }
+
+          trace(`${bName}/${vp.name}: closing ctx`);
+          await Promise.race([page.close().catch(() => {}), new Promise(r => setTimeout(r, 2000))]);
+          await Promise.race([ctx.close().catch(() => {}), new Promise(r => setTimeout(r, 2000))]);
+          trace(`${bName}/${vp.name}: closed ctx`);
+        }
+      } finally {
+        trace(`closing ${bName}`);
+        await Promise.race([browser.close().catch(() => {}), new Promise(r => setTimeout(r, 3000))]);
+        trace(`closed ${bName}`);
+      }
+    }
+  } finally {
+    srv.closeAllConnections();
+    srv.close();
+  }
+
+  const withIssues = report.filter(r => r.issueCount > 0);
+  console.log(JSON.stringify({
+    passed: withIssues.length === 0,
+    scenariosChecked: report.length,
+    scenariosWithIssues: withIssues.length,
+    browsers: browserNames,
+    viewports: VIEWPORTS.map(v => v.name),
+    ...(shotDir ? { screenshots: shotDir } : {}),
+    issues: withIssues,
+  }, null, 2));
+  process.exit(withIssues.length === 0 ? 0 : 1);
+}
+
+main().catch(err => {
+  console.error(err?.stack || err?.message || String(err));
+  process.exit(1);
+});
