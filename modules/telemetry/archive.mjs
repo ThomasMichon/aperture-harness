@@ -9,7 +9,7 @@ import { readVersionedState, writeVersionedStateAtomic } from '../state-contract
 import {
   acquireExclusiveLock, defaultTelemetryStateDir, ensureWriterIdentity, isProcessAlive,
   listLocalSegments, loadJournalState, loadTelemetryConfig, matchesTelemetryFilter, normalizeQueryFilter,
-  pruneLocalJournal,
+  pruneLocalJournal, pushBoundedRecordWindow,
 } from './journal.mjs';
 import { parseStoredTelemetryRecord, TELEMETRY_SCHEMA_VERSION } from './schema.mjs';
 import { createZipBuffer, readZipBuffer } from './zip.mjs';
@@ -553,16 +553,23 @@ export function queryArchiveTelemetry(rawFilter = {}, {
     };
   }
 
+  if (writerId !== null && writerId !== undefined && !SAFE_WRITER_ID_RE.test(String(writerId))) {
+    throw new Error(`Invalid writerId filter: ${String(writerId)}`);
+  }
+
   const machineDirs = machineId
     ? [assertValidMachineId(machineId)]
     : readdirSync(telemetryRoot, { withFileTypes: true }).filter(d => d.isDirectory()).map(d => d.name).sort();
 
-  const seenIds = new Set();
-  const matched = [];
+  const seenHashes = new Set();
+  const MAX_SEEN_HASHES = 100_000;
+  const MAX_GAPS = 500;
+  const records = [];
   const gaps = [];
-  const maxLossByWriter = new Map(); // `${mId}/${wId}` -> { droppedCount, evictedSegments }
+  const maxLossByWriter = new Map();
   let archiveCount = 0;
   let verifiedCount = 0;
+  let matchedCount = 0;
   let availableFrom = null;
   let availableTo = null;
 
@@ -570,8 +577,11 @@ export function queryArchiveTelemetry(rawFilter = {}, {
     const mDir = join(telemetryRoot, mId);
     if (!existsSync(mDir)) continue;
     const writers = writerId
-      ? [writerId]
-      : readdirSync(mDir, { withFileTypes: true }).filter(d => d.isDirectory()).map(d => d.name).sort();
+      ? [String(writerId)]
+      : readdirSync(mDir, { withFileTypes: true })
+        .filter(d => d.isDirectory() && SAFE_WRITER_ID_RE.test(d.name))
+        .map(d => d.name)
+        .sort();
 
     for (const wId of writers) {
       const wDir = join(mDir, wId);
@@ -643,7 +653,7 @@ export function queryArchiveTelemetry(rawFilter = {}, {
         // Surface manifest-recorded seal-time gaps and aggregate per-writer cumulative loss counters without double-counting.
         if (Array.isArray(manifest.gaps)) {
           for (const g of manifest.gaps) {
-            if (g && typeof g === 'object') {
+            if (g && typeof g === 'object' && gaps.length < MAX_GAPS) {
               gaps.push({ archive: archiveRef, writerId: wId, ...g });
             }
           }
@@ -661,16 +671,20 @@ export function queryArchiveTelemetry(rawFilter = {}, {
           if (!line) continue;
           const parsed = parseStoredTelemetryRecord(line);
           if (!parsed.ok) {
-            gaps.push({ archive: archiveRef, line: i + 1, reason: parsed.reason, error: parsed.error });
+            if (gaps.length < MAX_GAPS) {
+              gaps.push({ archive: archiveRef, line: i + 1, reason: parsed.reason, error: parsed.error });
+            }
             continue;
           }
           const rec = parsed.record;
           if (!availableFrom || rec.ts < availableFrom) availableFrom = rec.ts;
           if (!availableTo || rec.ts > availableTo) availableTo = rec.ts;
-          if (seenIds.has(rec.recordId)) continue;
-          seenIds.add(rec.recordId);
+          const idHash = createHash('sha256').update(rec.recordId).digest('hex').slice(0, 16);
+          if (seenHashes.has(idHash)) continue;
+          if (seenHashes.size < MAX_SEEN_HASHES) seenHashes.add(idHash);
           if (matchesTelemetryFilter(rec, filter)) {
-            matched.push(rec);
+            matchedCount++;
+            pushBoundedRecordWindow(records, rec, filter.limit);
           }
         }
       }
@@ -686,15 +700,14 @@ export function queryArchiveTelemetry(rawFilter = {}, {
     evictedSegments += loss.evictedSegments;
   }
 
-  matched.sort((a, b) => a.ts.localeCompare(b.ts));
-  const truncated = matched.length > filter.limit;
-  const records = truncated ? matched.slice(matched.length - filter.limit) : matched;
+  records.sort((a, b) => a.ts.localeCompare(b.ts));
+  const truncated = matchedCount > filter.limit;
 
   return {
     source: 'archive',
     archiveCount,
     verifiedCount,
-    matchedCount: matched.length,
+    matchedCount,
     truncated,
     availableFrom,
     availableTo,

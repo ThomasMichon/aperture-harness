@@ -59,8 +59,9 @@ const UNSAFE_VALUE_PATTERNS = [
   { id: 'posix-user-path', re: /(?:^|[\s"'`=:(\/])\/(?:Users|home)\/[A-Za-z0-9._-]+(?:\/|\b)/u },
 ];
 
-const SECRET_ASSIGNMENT_RE = /(?:^|[\s?&#;,])([^=&#\s;,]+)=[^&#\s;,]+/gu;
-const SECRET_PARAM_KEY_RE = /(?:token|secret|password|passwd|pwd|apikey|auth|credential|sig|signature|privatekey|accesskey|sessionkey|cookie)$/u;
+const URL_PARAM_ASSIGN_RE = /[?&#]([^=&#\s]+)=[^&#\s]+/gu;
+const KV_SECRET_ASSIGN_RE = /(?:^|[\s,;{])["']?([A-Za-z0-9._%-]+)["']?\s*(?:=(?!=)|:(?!\/\/))\s*["']?[^,\s;}"']+/gu;
+const SECRET_PARAM_KEY_RE = /(?:token|secret|password|passwd|pwd|apikey|auth|authorization|credential|sig|signature|privatekey|accesskey|sessionkey|cookie)$/u;
 
 function safeDecodeUriComponent(str) {
   try { return decodeURIComponent(str); } catch { return str; }
@@ -71,12 +72,14 @@ export function detectUnsafeTelemetryValue(value) {
   for (const rule of UNSAFE_VALUE_PATTERNS) {
     if (rule.re.test(value)) return rule.id;
   }
-  SECRET_ASSIGNMENT_RE.lastIndex = 0;
-  let m;
-  while ((m = SECRET_ASSIGNMENT_RE.exec(value)) !== null) {
-    const decoded = safeDecodeUriComponent(m[1]).toLowerCase().replace(/[^a-z0-9]/gu, '');
-    if (SECRET_PARAM_KEY_RE.test(decoded)) {
-      return 'secret-assignment';
+  for (const re of [URL_PARAM_ASSIGN_RE, KV_SECRET_ASSIGN_RE]) {
+    re.lastIndex = 0;
+    let m;
+    while ((m = re.exec(value)) !== null) {
+      const decoded = safeDecodeUriComponent(m[1]).toLowerCase().replace(/[^a-z0-9]/gu, '');
+      if (SECRET_PARAM_KEY_RE.test(decoded)) {
+        return 'secret-assignment';
+      }
     }
   }
   return null;
@@ -279,6 +282,27 @@ export function admitTelemetryRecord(raw, { defaultInstallationId = null } = {})
   return record;
 }
 
+function scanPreservedForUnsafe(val, depth = 0) {
+  if (depth > 8 || val === null || val === undefined) return null;
+  if (typeof val === 'string') return detectUnsafeTelemetryValue(val);
+  if (Array.isArray(val)) {
+    for (const item of val) {
+      const hit = scanPreservedForUnsafe(item, depth + 1);
+      if (hit) return hit;
+    }
+    return null;
+  }
+  if (typeof val === 'object') {
+    for (const [k, v] of Object.entries(val)) {
+      const kHit = detectUnsafeTelemetryValue(k);
+      if (kHit) return kHit;
+      const vHit = scanPreservedForUnsafe(v, depth + 1);
+      if (vHit) return vHit;
+    }
+  }
+  return null;
+}
+
 /**
  * Cross-release reader for already-admitted records (from local NDJSON or ZIP archives):
  * - Tolerates N-1 (unversioned -> schemaVersion 1) and N+1 (preserves unknown fields without authority).
@@ -342,6 +366,10 @@ export function parseStoredTelemetryRecord(line) {
     if (doc.release) preserved.release = { ...doc.release, ...(validated.release || {}) };
     if (doc.labels) preserved.labels = { ...doc.labels, ...(validated.labels || {}) };
     if (doc.attrs) preserved.attrs = { ...doc.attrs, ...(validated.attrs || {}) };
+    const unsafeUnknown = scanPreservedForUnsafe(preserved);
+    if (unsafeUnknown) {
+      return { ok: false, reason: 'unsafe-preserved-field', error: `Rejected unsafe value in preserved field (${unsafeUnknown})` };
+    }
     return { ok: true, record: preserved };
   } catch (err) {
     return { ok: false, reason: 'validation-failed', error: err.message };

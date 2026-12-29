@@ -402,11 +402,12 @@ function hasRetainedRecordIdIncremental(stateDir, recordId) {
         const slice = buf.subarray(0, bytesRead);
         const lastNl = slice.lastIndexOf(0x0a);
         if (lastNl !== -1) {
-          const text = slice.subarray(0, lastNl + 1).toString('utf8');
-          const re = /"recordId":"([^"]+)"/gu;
-          let m;
-          while ((m = re.exec(text)) !== null) {
-            entry.ids.add(hashRecordId(m[1]));
+          const lines = slice.subarray(0, lastNl + 1).toString('utf8').split(/\r?\n/u);
+          for (const line of lines) {
+            const trimmed = line.trim();
+            if (!trimmed) continue;
+            const parsed = parseStoredTelemetryRecord(trimmed);
+            if (parsed.ok) entry.ids.add(hashRecordId(parsed.record.recordId));
           }
           entry.offset += lastNl + 1;
         }
@@ -605,7 +606,8 @@ export function recordLocalTelemetry(rawRecord, {
       const st = loadJournalState(stateDir);
       const highestExisting = segsNow.reduce((max, s) => Math.max(max, s.seq), 0);
       const nextSeq = Math.max(st.nextSegmentSeq || 1, highestExisting + 1);
-      statePatch.nextSegmentSeq = nextSeq + 1;
+      // Persist nextSegmentSeq BEFORE appending so a crash after append can never allow segment-name reuse.
+      saveJournalState(stateDir, { nextSegmentSeq: nextSeq + 1 });
       const name = `seg-${day}-${segClass}-${String(nextSeq).padStart(6, '0')}.ndjson`;
       targetSeg = { name, fullPath: join(segmentsDir(stateDir), name), day, segClass, seq: nextSeq, size: 0 };
     } else if (targetSeg.size > 0) {
@@ -670,6 +672,23 @@ export function normalizeQueryFilter(raw = {}) {
  * On-demand local query over the rolling NDJSON journal with recordId deduplication
  * and explicit reporting of available window, unread/incompatible gaps, and drops.
  */
+export function pushBoundedRecordWindow(windowArr, rec, limit) {
+  // Maintain at most `limit` newest records in sorted ascending `ts` order without retaining unbounded matches.
+  if (windowArr.length < limit) {
+    windowArr.push(rec);
+    if (windowArr.length === limit) windowArr.sort((a, b) => a.ts.localeCompare(b.ts));
+    return;
+  }
+  if (rec.ts <= windowArr[0].ts) return;
+  windowArr[0] = rec;
+  // Bubble into position (O(limit) worst-case, O(1) for chronological input).
+  for (let i = 0; i + 1 < windowArr.length && windowArr[i].ts > windowArr[i + 1].ts; i++) {
+    const tmp = windowArr[i];
+    windowArr[i] = windowArr[i + 1];
+    windowArr[i + 1] = tmp;
+  }
+}
+
 export function queryLocalTelemetry(rawFilter = {}, {
   stateDir = defaultTelemetryStateDir(),
   nowMs = Date.now(),
@@ -687,19 +706,22 @@ export function queryLocalTelemetry(rawFilter = {}, {
     : null;
   const segments = listLocalSegments(stateDir);
   const state = loadJournalState(stateDir);
-  const seenIds = new Set();
-  const matched = [];
+  const seenHashes = new Set();
+  const MAX_SEEN_HASHES = 100_000;
+  const MAX_GAPS = 500;
+  const records = [];
   const gaps = [];
   let availableFrom = null;
   let availableTo = null;
   let totalRead = 0;
+  let matchedCount = 0;
 
   for (const seg of segments) {
     let text;
     try {
       text = readFileSync(seg.fullPath, 'utf8');
     } catch (err) {
-      gaps.push({ segment: seg.name, reason: 'read-error', code: err?.code || 'EIO' });
+      if (gaps.length < MAX_GAPS) gaps.push({ segment: seg.name, reason: 'read-error', code: err?.code || 'EIO' });
       continue;
     }
     const lines = text.split(/\r?\n/u);
@@ -708,24 +730,25 @@ export function queryLocalTelemetry(rawFilter = {}, {
       if (!line) continue;
       const parsed = parseStoredTelemetryRecord(line);
       if (!parsed.ok) {
-        gaps.push({ segment: seg.name, line: i + 1, reason: parsed.reason, error: parsed.error });
+        if (gaps.length < MAX_GAPS) gaps.push({ segment: seg.name, line: i + 1, reason: parsed.reason, error: parsed.error });
         continue;
       }
       const rec = parsed.record;
       totalRead++;
       if (!availableFrom || rec.ts < availableFrom) availableFrom = rec.ts;
       if (!availableTo || rec.ts > availableTo) availableTo = rec.ts;
-      if (seenIds.has(rec.recordId)) continue;
-      seenIds.add(rec.recordId);
+      const h = hashRecordId(rec.recordId);
+      if (seenHashes.has(h)) continue;
+      if (seenHashes.size < MAX_SEEN_HASHES) seenHashes.add(h);
       if (matchesTelemetryFilter(rec, filter)) {
-        matched.push(rec);
+        matchedCount++;
+        pushBoundedRecordWindow(records, rec, filter.limit);
       }
     }
   }
 
-  matched.sort((a, b) => a.ts.localeCompare(b.ts));
-  const truncated = matched.length > filter.limit;
-  const records = truncated ? matched.slice(matched.length - filter.limit) : matched;
+  records.sort((a, b) => a.ts.localeCompare(b.ts));
+  const truncated = matchedCount > filter.limit;
 
   const writerId = identity?.writerId || null;
   const droppedCount = state.droppedCount || 0;
@@ -736,7 +759,7 @@ export function queryLocalTelemetry(rawFilter = {}, {
     segmentCount: segments.length,
     totalBytes: segments.reduce((sum, s) => sum + s.size, 0),
     totalRead,
-    matchedCount: matched.length,
+    matchedCount,
     truncated,
     availableFrom,
     availableTo,
