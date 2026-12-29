@@ -1328,6 +1328,9 @@ export function createGatewayHub({
         syncMachinePresence(machineId);
       }
     }
+    if (browserAuthHandler && (activeAhpProxies.size > 0 || activeSseClients.size > 0)) {
+      browserAuthHandler.checkSecretRotation();
+    }
   }, Math.min(30_000, Math.max(5_000, Math.floor(heartbeatTimeoutMs / 3))));
   sweepTimer.unref();
 
@@ -1361,6 +1364,9 @@ export function createGatewayHub({
     },
     close() {
       clearInterval(sweepTimer);
+      if (browserAuthHandler) {
+        try { browserAuthHandler.close(); } catch {}
+      }
       for (const sse of [...activeSseClients]) {
         try { sse.close(); } catch {}
       }

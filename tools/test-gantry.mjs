@@ -732,7 +732,7 @@ describe('gantry fleet manager, Bastion, carriers, and state contracts', () => {
         }
         const port = server.address().port;
         res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ jwks_uri: `http://127.0.0.1:${port}/oidc/jwks.json` }));
+        res.end(JSON.stringify({ issuer: `http://127.0.0.1:${port}`, jwks_uri: `http://127.0.0.1:${port}/oidc/jwks.json` }));
         return;
       }
       if (req.url === '/oidc/jwks.json') {

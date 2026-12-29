@@ -1,7 +1,7 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, watch } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import { createAutheliaVerifier } from './auth.mjs';
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
@@ -282,6 +282,18 @@ function createReloadableSecret({ inlineValue = null, filePath = null, label = '
         try { onRotate(); } catch {}
       }
     }
+    let dirWatcher = null;
+    if (typeof onRotate === 'function') {
+      try {
+        const dir = dirname(abs);
+        if (existsSync(dir)) {
+          dirWatcher = watch(dir, { persistent: false }, () => {
+            refreshIfChanged().catch(() => {});
+          });
+          dirWatcher.on('error', () => {});
+        }
+      } catch {}
+    }
     return {
       async getString() {
         await refreshIfChanged();
@@ -291,20 +303,31 @@ function createReloadableSecret({ inlineValue = null, filePath = null, label = '
         await refreshIfChanged();
         return lastKeyBuf;
       },
+      checkRotation() {
+        return refreshIfChanged().catch(() => {});
+      },
+      close() {
+        if (dirWatcher) {
+          try { dirWatcher.close(); } catch {}
+          dirWatcher = null;
+        }
+      },
     };
   }
   if (decodeKey) {
     if (inlineValue === undefined || inlineValue === null) {
-      return { getString: async () => null, getKeyBuffer: async () => fallbackBytes };
+      return { getString: async () => null, getKeyBuffer: async () => fallbackBytes, checkRotation: () => Promise.resolve(), close: () => {} };
     }
     const keyBuf = decodeSessionKeyMaterial(inlineValue, label);
-    return { getString: async () => inlineValue.trim(), getKeyBuffer: async () => keyBuf };
+    return { getString: async () => inlineValue.trim(), getKeyBuffer: async () => keyBuf, checkRotation: () => Promise.resolve(), close: () => {} };
   }
   const fixed = loadSecretString({ inlineValue, label });
   const keyBuf = fixed ? createHash('sha256').update(fixed, 'utf8').digest() : fallbackBytes;
   return {
     getString: async () => fixed,
     getKeyBuffer: async () => keyBuf,
+    checkRotation: () => Promise.resolve(),
+    close: () => {},
   };
 }
 
@@ -1090,6 +1113,19 @@ export function createBrowserAuthHandler(config = null) {
     res.end(JSON.stringify({ ok: true }));
   }
 
+  function checkSecretRotation() {
+    if (!oidcCfg) return Promise.resolve();
+    return oidcCfg.sessionSecretHolder.checkRotation();
+  }
+
+  function close() {
+    if (oidcCfg) {
+      oidcCfg.sessionSecretHolder.close();
+      oidcCfg.clientSecretHolder.close();
+    }
+    revokeListeners.clear();
+  }
+
   return {
     hasEdgeJwt,
     hasOidc,
@@ -1098,5 +1134,7 @@ export function createBrowserAuthHandler(config = null) {
     handleOidcCallback,
     handleOidcLogout,
     onSessionRevoked,
+    checkSecretRotation,
+    close,
   };
 }
