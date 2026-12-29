@@ -517,8 +517,10 @@ export const CONTROL_OPERATIONS = Object.freeze([
     inputSchema: {
       type: 'object',
       required: ['threadId'],
+      oneOf: [{ required: ['itemId'] }, { required: ['idempotencyKey'] }],
       properties: {
         itemId: { type: 'string' },
+        idempotencyKey: { type: 'string' },
         threadId: { type: 'string' },
         lineageId: { type: 'string' },
         routineId: { type: 'string' },
@@ -526,6 +528,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
         workClass: { type: 'string' },
         priority: { type: 'number' },
         estimatedCostUsd: { type: 'number' },
+        requiresLlm: { type: 'boolean' },
         dependsOn: { type: 'array', items: { type: 'string' } },
         childIds: { type: 'array', items: { type: 'string' } },
         childSuccessPredicate: { type: 'string' },

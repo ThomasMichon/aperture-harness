@@ -590,6 +590,64 @@ function buildControlToolsForSession({
   }));
 }
 
+export function createHostSessionLifecycle({ sessionCache, resumeSession, onLog = () => {} }) {
+  const tails = new Map();
+
+  function withSessionLifecycleLock(sessionId, run) {
+    const next = (tails.get(sessionId) ?? Promise.resolve()).then(run);
+    const tail = next.catch(() => {});
+    tails.set(sessionId, tail);
+    return next.finally(() => {
+      if (tails.get(sessionId) === tail) tails.delete(sessionId);
+    });
+  }
+
+  function suspend(sessionId) {
+    return withSessionLifecycleLock(sessionId, async () => {
+      const record = sessionCache.get(sessionId);
+      if (record) {
+        try {
+          if (typeof record.session?.disconnect === 'function') await record.session.disconnect();
+          else if (typeof record.session?.abort === 'function') await record.session.abort();
+          else return { ok: false, code: 'host-suspend-failed', message: 'Session handle cannot be suspended' };
+        } catch (error) {
+          return { ok: false, code: 'host-suspend-failed', message: error.message };
+        }
+        sessionCache.delete(sessionId);
+      }
+      onLog({ event: 'host-session-suspended', sessionId });
+      return { ok: true, sessionId, suspended: true, resumable: true };
+    });
+  }
+
+  function resume(sessionId) {
+    return withSessionLifecycleLock(sessionId, async () => {
+      const existing = sessionCache.get(sessionId);
+      if (existing) {
+        return { ok: true, sessionId, sessionUri: existing.sessionUri, resumed: true, alreadyActive: true };
+      }
+      const record = await resumeSession(sessionId);
+      sessionCache.set(sessionId, record);
+      onLog({ event: 'host-session-resumed', sessionId, sessionUri: record.sessionUri });
+      return { ok: true, sessionId, sessionUri: record.sessionUri, resumed: true };
+    });
+  }
+
+  function close(sessionId) {
+    return withSessionLifecycleLock(sessionId, async () => {
+      const record = sessionCache.get(sessionId);
+      if (record) {
+        sessionCache.delete(sessionId);
+        try { await record.session?.destroy?.(); } catch {}
+      }
+      onLog({ event: 'host-session-closed', sessionId });
+      return { ok: true, sessionId, closed: true };
+    });
+  }
+
+  return { withSessionLifecycleLock, suspend, resume, close };
+}
+
 /**
  * Starts a production Aperture AHP Host:
  * - Acquires Copilot inference credentials on demand via Aperture Vault over Gateway (or explicit env var).
@@ -649,6 +707,15 @@ export async function startProductionAhpHost({
   const approveAll = async () => ({ kind: 'approved' });
   const sessionCache = new Map(); // sessionId -> { sessionId, sessionUri, session }
   const idempotencyMap = new Map(); // idempotencyKey -> sessionId
+  const sessionLifecycle = createHostSessionLifecycle({
+    sessionCache,
+    resumeSession: async sessionId => {
+      const session = await resumeManagedSession(sessionId);
+      const pub = await host.publishSession(sessionId);
+      return { sessionId, session, sessionUri: pub?.resource || pub?.sessionUri || `ahp-session:/${sessionId}` };
+    },
+    onLog: event => log({ hostId, ...event }),
+  });
 
   async function acquireCopilotToken() {
     if (githubTokenEnv && process.env[githubTokenEnv]) {
@@ -974,13 +1041,17 @@ export async function startProductionAhpHost({
           ]);
         }
         const pausedSessionIds = [];
-        for (const [sid, rec] of [...sessionCache.entries()]) {
-          sessionCache.delete(sid);
-          try {
-            if (typeof rec.session?.disconnect === 'function') await rec.session.disconnect();
-            else if (typeof rec.session?.abort === 'function') await rec.session.abort();
-          } catch {}
-          pausedSessionIds.push(sid);
+        for (const sid of [...sessionCache.keys()]) {
+          await sessionLifecycle.withSessionLifecycleLock(sid, async () => {
+            const rec = sessionCache.get(sid);
+            if (!rec) return;
+            sessionCache.delete(sid);
+            try {
+              if (typeof rec.session?.disconnect === 'function') await rec.session.disconnect();
+              else if (typeof rec.session?.abort === 'function') await rec.session.abort();
+            } catch {}
+            pausedSessionIds.push(sid);
+          });
         }
         log({ event: 'host-drained-for-upgrade', hostId, pausedSessionIds, timedOut });
         return { ok: true, hostId, draining: true, drained: !timedOut, timedOut, pausedSessionIds };
@@ -1017,46 +1088,12 @@ export async function startProductionAhpHost({
         log({ event: 'host-session-created', hostId, sessionId: sess.sessionId, sessionUri });
         return { ok: true, sessionId: sess.sessionId, sessionUri };
       }
-      if (req.op === 'session.suspend') {
+      if (['session.suspend', 'session.resume', 'session.close'].includes(req.op)) {
         const sid = typeof req.sessionId === 'string' ? req.sessionId.trim() : '';
-        if (!sid) return { ok: false, code: 'invalid-input', message: 'session.suspend requires sessionId' };
-        const rec = sessionCache.get(sid);
-        if (rec) {
-          try {
-            if (typeof rec.session?.disconnect === 'function') await rec.session.disconnect();
-            else if (typeof rec.session?.abort === 'function') await rec.session.abort();
-            else return { ok: false, code: 'host-suspend-failed', message: 'Session handle cannot be suspended' };
-          } catch (error) {
-            return { ok: false, code: 'host-suspend-failed', message: error.message };
-          }
-          sessionCache.delete(sid);
-        }
-        log({ event: 'host-session-suspended', hostId, sessionId: sid });
-        return { ok: true, sessionId: sid, suspended: true, resumable: true };
-      }
-      if (req.op === 'session.resume') {
-        await ensureHostReady();
-        const sid = typeof req.sessionId === 'string' ? req.sessionId.trim() : '';
-        if (!sid) return { ok: false, code: 'invalid-input', message: 'session.resume requires sessionId' };
-        const existing = sessionCache.get(sid);
-        if (existing) {
-          return { ok: true, sessionId: existing.sessionId, sessionUri: existing.sessionUri, resumed: true, alreadyActive: true };
-        }
-        const sess = await resumeManagedSession(sid);
-        const pub = await host.publishSession(sid);
-        const sessionUri = pub?.resource || pub?.sessionUri || `ahp-session:/${sid}`;
-        sessionCache.set(sid, { sessionId: sid, sessionUri, session: sess });
-        log({ event: 'host-session-resumed', hostId, sessionId: sid, sessionUri });
-        return { ok: true, sessionId: sid, sessionUri, resumed: true };
-      }
-      if (req.op === 'session.close') {
-        const rec = sessionCache.get(req.sessionId);
-        if (rec) {
-          sessionCache.delete(req.sessionId);
-          try { await rec.session?.destroy?.(); } catch {}
-        }
-        log({ event: 'host-session-closed', hostId, sessionId: req.sessionId });
-        return { ok: true, sessionId: req.sessionId, closed: true };
+        if (!sid) return { ok: false, code: 'invalid-input', message: `${req.op} requires sessionId` };
+        if (req.op === 'session.suspend') return await sessionLifecycle.suspend(sid);
+        if (req.op === 'session.resume') return await sessionLifecycle.resume(sid);
+        return await sessionLifecycle.close(sid);
       }
       if (req.op === 'session.send' || req.op === 'session.transcript') {
         const sid = typeof req.sessionId === 'string' ? req.sessionId.trim() : '';

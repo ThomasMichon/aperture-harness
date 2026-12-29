@@ -36,6 +36,12 @@ completion. An operator can set `operatorOverride: true` to cancel, supersede,
 or park an item without those IDs. In either case, the Gateway keeps the Venue
 locks on running work until the Host confirms suspension.
 
+To admit work, supply exactly one stable `itemId` or `idempotencyKey`, and use
+the same value on retries. A parent does not reserve spend, a worker, or Venue
+locks until its child-success predicate is met. Set `requiresLlm: false` for
+work that can run during a model-provider outage; by default, zero-cost work
+is treated as non-LLM work.
+
 ### 9.3 — Stateless `decision.ask` Router, Sharded Moderators & Knowledge Distillation
 - Deploy the stateless Copilot SDK **`decision.ask` Router** on an AHP Host container (invoked strictly for natural-language ambiguity; zero deterministic state or budget decisions routed through LLM).
 - Deploy sharded/rolling domain **Moderators** as Agenda proposers (with Gateway remaining sole transactional commit and dispatch authority) plus scheduled anti-graveyard sweeps (`Discuss` auto-archive after knowledge check, batched `Plan` Sweep Steering Cards, stalled `Autopilot` surfacing).

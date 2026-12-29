@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
@@ -312,7 +312,7 @@ export function openAgendaScheduler(dbPath, {
     return { hardLimitUsd: Number(row.hard_limit_usd), softLimitUsd: row.soft_limit_usd !== null ? Number(row.soft_limit_usd) : null };
   }
 
-  // Accounted spend = active reservations (`reserved_usd`) + settled spend (`settled_usd`; ambiguous outcomes retain full `reserved_usd`!).
+  // Accounted spend includes active reservations, preemption holds, and settled spend.
   function getAccountedSpendUsd(scopeKind, scopeId) {
     let row;
     if (scopeKind === 'fleet') {
@@ -381,17 +381,21 @@ export function openAgendaScheduler(dbPath, {
     if (!row) throw makeError('not-found', `Budget reservation not found: ${safeId}`);
     if (row.status === 'settled') return { reservationId: safeId, settledUsd: Number(row.settled_usd), outcome: row.outcome, deduplicated: true };
     const reserved = Number(row.reserved_usd);
-    // Ambiguous/unknown provider calls NEVER silently refund spend — retain full reserved amount!
-    const isAmbiguous = outcome === 'ambiguous' || outcome === 'unknown';
-    const settledUsd = isAmbiguous
-      ? reserved
-      : (actualCostUsd !== null && actualCostUsd !== undefined ? assertFiniteNonNeg(actualCostUsd, 'actualCostUsd') : reserved);
+    // Uncertain outcomes retain at least the reservation, including any known overage.
+    const isAmbiguous = ['ambiguous', 'unknown', 'uncertain'].includes(outcome);
+    const reported = actualCostUsd == null ? reserved : assertFiniteNonNeg(actualCostUsd, 'actualCostUsd');
+    const settledUsd = isAmbiguous ? Math.max(reserved, reported) : reported;
     const nowIso = currentIso();
     db.prepare(`
       UPDATE budget_reservations SET settled_usd = ?, status = 'settled', outcome = ?, updated_at = ?
       WHERE reservation_id = ?
     `).run(settledUsd, String(outcome), nowIso, safeId);
     return { reservationId: safeId, reservedUsd: reserved, settledUsd, outcome: String(outcome), refunded: !isAmbiguous && settledUsd < reserved };
+  }
+
+  function hasReservation(itemId, reservationId, status = 'reserved') {
+    return Boolean(reservationId && db.prepare('SELECT 1 FROM budget_reservations WHERE reservation_id = ? AND item_id = ? AND status = ?')
+      .get(reservationId, itemId, status));
   }
 
   // --- Provider Outage Circuit Breakers & Quota Pressure ---
@@ -450,24 +454,23 @@ export function openAgendaScheduler(dbPath, {
 
   // --- DAG Admission, Cycle Check, Child-Success Predicates & Deduplication ---
 
-  function wouldCreateCycle(itemId, dependsOn) {
+  function wouldCreateCycle(itemId, prerequisites) {
     const visited = new Set();
-    const stack = [...dependsOn];
+    const stack = [...prerequisites];
     while (stack.length > 0) {
       const cur = stack.pop();
       if (cur === itemId) return true;
       if (visited.has(cur)) continue;
       visited.add(cur);
       const node = getItem(cur);
-      if (node && Array.isArray(node.dependsOn)) {
-        for (const dep of node.dependsOn) stack.push(dep);
-      }
+      if (node) stack.push(...(node.dependsOn ?? []), ...(node.childIds ?? []));
     }
     return false;
   }
 
   function admitAgendaItem({
     itemId = null,
+    idempotencyKey = null,
     threadId,
     lineageId = null,
     routineId = null,
@@ -475,6 +478,7 @@ export function openAgendaScheduler(dbPath, {
     workClass = 'autopilot',
     priority = 50,
     estimatedCostUsd = 1,
+    requiresLlm,
     dependsOn = [],
     childIds = [],
     childSuccessPredicate = 'all-verified',
@@ -495,14 +499,25 @@ export function openAgendaScheduler(dbPath, {
     if (mode === 'Discuss') {
       throw makeError('forbidden', 'Discuss-mode threads cannot be admitted into the Global Agenda');
     }
+    if (mode !== 'Plan' && mode !== 'Autopilot') {
+      throw makeError('invalid-input', 'Agenda execution mode must be Plan or Autopilot');
+    }
     if (!WORK_CLASSES.has(workClass)) {
       throw makeError('invalid-input', `Invalid workClass "${workClass}"`);
     }
     const safeThreadId = assertSafeId(threadId, 'threadId');
-    const id = itemId ? assertSafeId(itemId, 'itemId') : `ag-${randomUUID().slice(0, 12)}`;
+    if ((itemId === null) === (idempotencyKey === null)) {
+      throw makeError('invalid-input', 'Agenda admission requires exactly one of itemId or idempotencyKey');
+    }
+    const id = itemId !== null
+      ? assertSafeId(itemId, 'itemId')
+      : `ag-key-${createHash('sha256').update(assertSafeId(idempotencyKey, 'idempotencyKey')).digest('hex')}`;
     const safeLineage = lineageId ? assertSafeId(lineageId, 'lineageId') : safeThreadId;
     const safeRoutine = routineId ? assertSafeId(routineId, 'routineId') : null;
     const cost = assertFiniteNonNeg(estimatedCostUsd, 'estimatedCostUsd');
+    if (requiresLlm !== undefined && typeof requiresLlm !== 'boolean') {
+      throw makeError('invalid-input', 'requiresLlm must be a boolean');
+    }
     const deps = assertIdList(dependsOn, 'dependsOn');
     const children = assertIdList(childIds, 'childIds');
     const locks = assertIdList(requiredVenueLocks, 'requiredVenueLocks');
@@ -518,6 +533,7 @@ export function openAgendaScheduler(dbPath, {
       workClass,
       priority: Number.isFinite(Number(priority)) ? Number(priority) : 50,
       estimatedCostUsd: cost,
+      requiresLlm: requiresLlm ?? (cost > 0),
       dependsOn: deps,
       childIds: children,
       childSuccessPredicate,
@@ -531,8 +547,8 @@ export function openAgendaScheduler(dbPath, {
     };
     const result = transaction(() => {
       const existing = getItem(id);
-      if (wouldCreateCycle(id, deps)) {
-        throw makeError('dag-cycle', `Admitting "${id}" with dependsOn=[${deps.join(',')}] would introduce a dependency cycle`);
+      if (wouldCreateCycle(id, [...deps, ...children])) {
+        throw makeError('dag-cycle', `Admitting "${id}" would introduce a dependency cycle through prerequisites or children`);
       }
       const activeAutopilot = db.prepare(
         `SELECT COUNT(*) AS cnt FROM agenda_items WHERE mode = 'Autopilot'
@@ -541,7 +557,8 @@ export function openAgendaScheduler(dbPath, {
       const backpressure = mode === 'Autopilot' && activeAutopilot >= maxConcurrentAutopilot;
       const wip = { backpressure, activeAutopilot, maxConcurrentAutopilot };
       if (existing) {
-        const matches = Object.entries(contract).every(([key, value]) => isDeepStrictEqual(existing[key] ?? null, value));
+        const currentContract = { requiresLlm: existing.estimatedCostUsd > 0, ...existing };
+        const matches = Object.entries(contract).every(([key, value]) => isDeepStrictEqual(currentContract[key] ?? null, value));
         if (!matches) throw makeError('conflicting-admission', `Agenda item "${id}" already has a different execution contract`);
         return { item: existing, ...wip, deduplicated: true };
       }
@@ -577,9 +594,7 @@ export function openAgendaScheduler(dbPath, {
    * Evaluates explicit parent child-success predicate:
    * A `canceled`, `superseded`, `failed`, or `parked` child NEVER satisfies parent completion!
    */
-  function evaluateParentCompletion(parentItemId) {
-    const parent = getItem(parentItemId);
-    if (!parent) throw makeError('not-found', `Agenda item not found: ${parentItemId}`);
+  function evaluateChildSuccess(parent) {
     const children = (parent.childIds || []).map(cid => ({ itemId: cid, item: getItem(cid) }));
     if (children.length === 0) return { satisfied: true, verifiedCount: 0, total: 0, unsatisfied: [] };
     const verified = children.filter(c => c.item && c.item.status === 'verified');
@@ -590,6 +605,12 @@ export function openAgendaScheduler(dbPath, {
       ? verified.length >= 1
       : verified.length === children.length;
     return { satisfied, verifiedCount: verified.length, total: children.length, unsatisfied };
+  }
+
+  function evaluateParentCompletion(parentItemId) {
+    const parent = getItem(parentItemId);
+    if (!parent) throw makeError('not-found', `Agenda item not found: ${parentItemId}`);
+    return evaluateChildSuccess(parent);
   }
 
   function getVenueLockConflicts(requiredVenueLocks, excludeItemIds = new Set()) {
@@ -664,7 +685,7 @@ export function openAgendaScheduler(dbPath, {
 
   const savedAuthor = item => item.authorProvenance;
   const workerIdentity = worker => ({ principal: worker.principal ?? null, lineageId: worker.lineageId ?? null });
-  const isNonLlm = item => item.estimatedCostUsd === 0;
+  const isNonLlm = item => !(item.requiresLlm ?? (item.estimatedCostUsd > 0));
   const elapsedMs = (item, now) => (item.nonLlmActiveMs ?? 0) + (item.status === 'running'
     ? Math.max(0, now - (item.activeSinceMs ?? Date.parse(item.updatedAt))) : 0);
   const sameExecution = (a, b) => Boolean(a && b && a.status === b.status
@@ -675,13 +696,19 @@ export function openAgendaScheduler(dbPath, {
     const { availableWorkers = [], resolveWorker = worker => worker, resolveAuthor = savedAuthor, resumeWorkerFn } = options;
     const running = executions.filter(e => e.status === 'running' && !victims.has(e.itemId));
     if (isShedUnderQuotaPressure(item.workClass)) return { reason: `shed-under-quota-pressure:${quotaPressureLevel}` };
-    if (isProviderCircuitOpen(item.providerId)) return { reason: `provider-circuit-open:${item.providerId}`, blocker: 'circuit-breaker' };
+    if (!isNonLlm(item) && isProviderCircuitOpen(item.providerId)) {
+      return { reason: `provider-circuit-open:${item.providerId}`, blocker: 'circuit-breaker' };
+    }
     if (isNonLlm(item)) {
       if ((item.nonLlmAttempts ?? 0) >= maxAttempts) return { reason: 'non-llm-attempt-cap-reached' };
       if (elapsedMs(item, nowMs()) >= maxWallClockMs) return { reason: 'non-llm-wall-clock-cap-reached' };
     }
     const depCheck = areDependenciesSatisfied(item);
     if (!depCheck.satisfied) return { reason: 'dependencies-unsatisfied', blocker: 'dependency', status: 'blocked-on-dep', blockingDeps: depCheck.blockingDeps };
+    const children = evaluateChildSuccess(item);
+    if (!children.satisfied) {
+      return { reason: 'child-success-unsatisfied', blocker: 'dependency', status: 'blocked-on-dep', blockingDeps: children.unsatisfied };
+    }
     const lockConflicts = getVenueLockConflicts(item.requiredVenueLocks, victims);
     if (lockConflicts.length) return { reason: 'venue-lock-held', blocker: 'venue-lock', lockConflicts };
     const continuing = item.status === 'suspended';
@@ -707,9 +734,12 @@ export function openAgendaScheduler(dbPath, {
     if (isNonLlm(item) && running.filter(isNonLlm).length >= maxNonLlmConcurrent) {
       return { reason: 'non-llm-concurrency-cap-reached' };
     }
-    const budget = hold?.budget ?? (continuing
-      ? { allowed: true, softLimitExceeded: Boolean(item.softLimitAlerts?.length), softAlerts: item.softLimitAlerts ?? [] }
-      : checkBudgetAvailability(item));
+    const reservationId = hold?.reservationId ?? (continuing ? item.activeReservationId : null);
+    if (reservationId && !hasReservation(item.itemId, reservationId, hold ? 'preempt-held' : 'reserved')) {
+      return { reason: 'reservation-lost', blocker: 'budget' };
+    }
+    // Existing holds already count toward spend in all scopes.
+    const budget = checkBudgetAvailability(reservationId ? { ...item, estimatedCostUsd: 0 } : item);
     if (!budget.allowed) return { reason: budget.reason, blocker: 'budget', status: 'blocked-on-budget', blockedScope: budget.blockedScope, budget };
     return { worker: pick.worker, budget, continuing, author };
   }
@@ -797,7 +827,14 @@ export function openAgendaScheduler(dbPath, {
       dispatched.item = transaction(() => {
         const current = getItem(item.itemId);
         if (!sameExecution(current, item)) throw makeError('execution-changed', 'Agenda execution changed while resuming');
-        return saveItem({ ...current, resumePending: false, updatedAt: currentIso() });
+        if (!hasReservation(current.itemId, current.activeReservationId)) {
+          throw makeError('reservation-lost', 'Agenda continuation no longer owns its budget reservation');
+        }
+        const budget = checkBudgetAvailability({ ...current, estimatedCostUsd: 0 });
+        if (!budget.allowed) throw makeError('blocked-on-budget', budget.reason, budget);
+        dispatched.softLimitExceeded = budget.softLimitExceeded;
+        dispatched.softAlerts = budget.softAlerts;
+        return saveItem({ ...current, resumePending: false, softLimitAlerts: budget.softAlerts, updatedAt: currentIso() });
       }, fence);
       return publishDispatch(dispatched);
     } catch (err) {
@@ -885,7 +922,7 @@ export function openAgendaScheduler(dbPath, {
       }
       if (victims.length === 0) return { dispatched: startItem(item, check) };
       recordBlocker(item, check, true);
-      const hold = check.continuing ? null : { budget: check.budget, reservationId: reserveBudget(item, 'preempt-held', currentIso()) };
+      const hold = check.continuing ? null : { reservationId: reserveBudget(item, 'preempt-held', currentIso()) };
       return { item: getItem(itemId), victims, workerId: check.worker.workerId, hold };
     }, fence);
     if (plan.done) return plan.done;
@@ -984,13 +1021,20 @@ export function openAgendaScheduler(dbPath, {
       }
       let reviewEvidence;
       if (status === 'verified') {
-        const children = evaluateParentCompletion(itemId);
+        if (item.status !== 'running' || !item.assignmentId || !item.workerId
+          || !hasReservation(item.itemId, item.activeReservationId)) {
+          const code = item.excludeAuthor ? 'review-evidence-required' : 'execution-not-running';
+          throw makeError(code, 'Verified completion requires an active execution assignment and budget reservation');
+        }
+        const depCheck = areDependenciesSatisfied(item);
+        if (!depCheck.satisfied) throw makeError('dependencies-unsatisfied', 'Execution dependencies are not verified', depCheck);
+        const children = evaluateChildSuccess(item);
         if (!children.satisfied) throw makeError('child-success-unsatisfied', 'Required child success predicate is not satisfied', children);
         if (isNonLlm(item) && elapsedMs(item, nowMs()) >= maxWallClockMs) {
           throw makeError('non-llm-wall-clock-cap-reached', 'Non-LLM work exceeded its active wall-clock limit');
         }
         if (item.excludeAuthor) {
-          if (item.status !== 'running' || !item.assignedAuthorProvenance?.prHeadSha || !assignmentId || assignmentId !== item.assignmentId
+          if (!item.assignedAuthorProvenance?.prHeadSha
             || !reviewerWorker?.workerId || reviewerWorker.workerId !== item.workerId
             || !isDeepStrictEqual(item.assignedReviewerIdentity, workerIdentity(reviewerWorker))) {
             throw makeError('review-evidence-required', 'Review evidence must identify the reviewer and current execution assignment');

@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, test } from 'node:test';
+import { createHostSessionLifecycle } from '../modules/ahp/host-runtime.mjs';
 import { AGENDA_SCHEMA_VERSION, openAgendaScheduler } from '../modules/gateway/agenda-scheduler.mjs';
 import { createStaticTokenVerifier } from '../modules/gateway/auth.mjs';
 import { createControlPlane } from '../modules/gateway/control-api.mjs';
@@ -30,7 +31,7 @@ function scratch(t) {
 
 describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Budget Governance', () => {
   test('DAG admission rejects external un-admitted issues, Discuss mode, and dependency cycles; enforces parent child-success predicates and Venue exclusivity locks', () => {
-    const sched = openAgendaScheduler(':memory:', { maxPoolWorkers: 3, maxConcurrentAutopilot: 2, fleetBudgetUsd: 100 });
+    const sched = openAgendaScheduler(':memory:', { maxPoolWorkers: 1, maxConcurrentAutopilot: 2, fleetBudgetUsd: 8, operatorHeadroomUsd: 0 });
     try {
       // 1. External forge issue stays external until explicitly admitted!
       assert.throws(() => sched.admitAgendaItem({
@@ -54,7 +55,9 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
         lineageId: 'lin-1',
         childIds: ['child-1', 'child-2'],
         childSuccessPredicate: 'all-verified',
-        priority: 40,
+        priority: 100,
+        requiredVenueLocks: ['repo:app'],
+        estimatedCostUsd: 7,
       });
       assert.equal(parent.backpressure, true);
 
@@ -65,14 +68,16 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
       const workers = [{ workerId: 'w1', lineageId: 'lin-a', principal: 'p-a' }, { workerId: 'w2', lineageId: 'lin-b', principal: 'p-b' }];
       const d1 = sched.dispatchNext({ availableWorkers: workers });
       assert.equal(d1.dispatched.item.itemId, 'child-1');
+      assert.equal(d1.skipped[0].reason, 'child-success-unsatisfied');
+      assert.equal(sched.getAccountedSpendUsd('fleet', 'global'), 1);
 
-      // child-2 is blocked on child-1 (dependency)
+      // The parent neither ties up the only worker slot nor reserves funds needed by the children.
       const d2 = sched.dispatchNext({ availableWorkers: [workers[1]] });
-      assert.equal(d2.dispatched.item.itemId, 'parent-1');
+      assert.equal(d2.dispatched, null);
 
       // A pending child cannot satisfy parent completion or unblock a dependent.
       assert.equal(sched.evaluateParentCompletion('parent-1').satisfied, false);
-      assert.throws(() => sched.completeItem(resultFor(sched, 'parent-1')), { code: 'child-success-unsatisfied' });
+      assert.throws(() => sched.completeItem(resultFor(sched, 'parent-1')), { code: 'execution-not-running' });
 
       // Complete child-1 as verified & child-2 as verified -> parent child-success predicate satisfied!
       sched.completeItem(resultFor(sched, 'child-1', { actualCostUsd: 0.5 }));
@@ -80,6 +85,7 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
       assert.equal(d3.dispatched.item.itemId, 'child-2');
       sched.completeItem(resultFor(sched, 'child-2', { actualCostUsd: 0.5 }));
       assert.equal(sched.evaluateParentCompletion('parent-1').satisfied, true);
+      assert.equal(sched.dispatchNext({ availableWorkers: workers }).dispatched.item.itemId, 'parent-1');
       assert.equal(sched.completeItem(resultFor(sched, 'parent-1')).item.status, 'verified');
     } finally {
       sched.close();
@@ -264,6 +270,114 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     assert.equal(sched.dispatchNext(asWorker('first')).dispatched.item.itemId, 'conflicting');
   });
 
+  test('Admission RPC requires a stable identity and supports replay without an item ID', async t => {
+    const store = createGatewayStateStore();
+    const sched = openAgendaScheduler(':memory:');
+    t.after(() => { sched.close(); store.close(); });
+    const actor = { principal: 'operator', roles: ['admin'] };
+    const api = createControlPlane({ stateStore: store, listLiveProviders: () => [], getAgendaScheduler: () => sched });
+    const send = params => api.dispatch({ op: 'agenda.admit', params: { threadId: 'thread', ...params } }, actor);
+    assert.equal((await send({})).code, 'invalid-input');
+    assert.equal((await send({ itemId: 'item', idempotencyKey: 'revision-1' })).code, 'invalid-input');
+    for (const mode of ['discuss', 'autopilot', 'Execute', null]) {
+      assert.equal((await send({ itemId: 'invalid-mode', mode })).code, 'invalid-input');
+    }
+    const params = { idempotencyKey: 'thread:revision-1', mode: 'Plan' };
+    const original = (await send(params)).result.item;
+    const active = sched.dispatchNext(asWorker('first')).dispatched.item;
+    const replay = (await send(params)).result;
+    assert.equal(replay.deduplicated, true);
+    assert.equal(active.itemId, original.itemId);
+    assert.deepEqual(replay.item, active);
+    assert.equal((await send({ ...params, priority: 90 })).code, 'conflicting-admission');
+    assert.equal(sched.dispatchNext(asWorker('second')).dispatched, null);
+    assert.equal(sched.getAccountedSpendUsd('fleet', 'global'), 1);
+  });
+
+  test('An uncertain settlement retains known overages in every budget scope', t => {
+    const sched = openAgendaScheduler(':memory:', { fleetBudgetUsd: 12, operatorHeadroomUsd: 0 });
+    t.after(() => sched.close());
+    sched.setBudgetCap({ scopeKind: 'threadLineage', scopeId: 'lineage', hardLimitUsd: 10 });
+    sched.setBudgetCap({ scopeKind: 'routine', scopeId: 'routine', hardLimitUsd: 10 });
+    const scope = { lineageId: 'lineage', routineId: 'routine' };
+    admit(sched, 'overage', { ...scope, estimatedCostUsd: 7 });
+    sched.dispatchNext(asWorker('first'));
+    const completion = sched.completeItem(resultFor(sched, 'overage', { status: 'failed', actualCostUsd: 9, outcome: 'unknown' }));
+    assert.equal(completion.settlement.settledUsd, 9);
+    for (const [kind, id] of [['threadLineage', 'lineage'], ['routine', 'routine'], ['fleet', 'global']]) {
+      assert.equal(sched.getAccountedSpendUsd(kind, id), 9);
+    }
+    admit(sched, 'second', { ...scope, estimatedCostUsd: 2 });
+    assert.equal(sched.dispatchNext(asWorker('second')).skipped[0].blockedScope, 'threadLineage');
+  });
+
+  test('LLM outages do not block non-LLM work or bypass its concurrency cap', t => {
+    const sched = openAgendaScheduler(':memory:', { nonLlmCaps: { maxConcurrent: 1 } });
+    t.after(() => sched.close());
+    sched.reportProviderHealth({ healthy: false });
+    admit(sched, 'llm', { priority: 90, estimatedCostUsd: 0, requiresLlm: true });
+    admit(sched, 'non-llm', { priority: 80, requiresLlm: false });
+    admit(sched, 'legacy-zero', { estimatedCostUsd: 0 });
+    const first = sched.dispatchNext(asWorker('first'));
+    assert.equal(first.dispatched.item.itemId, 'non-llm');
+    assert.equal(first.skipped[0].reason, 'provider-circuit-open:default');
+    assert.equal(sched.dispatchNext(asWorker('second')).skipped[1].reason, 'non-llm-concurrency-cap-reached');
+    sched.completeItem(resultFor(sched, 'non-llm'));
+    assert.equal(sched.dispatchNext(asWorker('second')).dispatched.item.itemId, 'legacy-zero');
+  });
+
+  test('Agenda cannot verify undispatched prerequisites or accept a completion from an unauthorized caller', async t => {
+    const store = createGatewayStateStore();
+    const sched = openAgendaScheduler(':memory:');
+    t.after(() => { sched.close(); store.close(); });
+    const api = createControlPlane({ stateStore: store, listLiveProviders: () => [], getAgendaScheduler: () => sched });
+    const admin = { principal: 'operator', roles: ['admin'] };
+    const verify = (params, actor = admin) => api.dispatch({ op: 'agenda.complete', params }, actor);
+    admit(sched, 'prerequisite');
+    admit(sched, 'dependent', { dependsOn: ['prerequisite'], priority: 90 });
+    assert.equal((await verify({ itemId: 'prerequisite' })).code, 'execution-not-running');
+    assert.equal(sched.dispatchNext().dispatched, null);
+    assert.equal(sched.getItem('dependent').status, 'blocked-on-dep');
+    assert.equal((await verify({ itemId: 'dependent' })).code, 'execution-not-running');
+    const first = sched.dispatchNext(asWorker('first'));
+    assert.equal(first.dispatched.item.itemId, 'prerequisite');
+    const evidence = resultFor(sched, 'prerequisite');
+    assert.equal((await verify(evidence, { principal: 'other' })).code, 'forbidden');
+    assert.equal((await verify(evidence)).result.item.status, 'verified');
+    assert.equal(sched.dispatchNext(asWorker('first')).dispatched.item.itemId, 'dependent');
+  });
+
+  test('Host lifecycle queues operations for one session without blocking other sessions', async () => {
+    const startedDisconnect = Promise.withResolvers();
+    const disconnect = Promise.withResolvers();
+    const resumedSessions = [];
+    const destroyed = [];
+    const old = { sessionUri: 'old', session: { async disconnect() { startedDisconnect.resolve(); await disconnect.promise; } } };
+    const cache = new Map([['same', old]]);
+    const lifecycle = createHostSessionLifecycle({
+      sessionCache: cache,
+      resumeSession: async sessionId => {
+        resumedSessions.push(sessionId);
+        return { sessionUri: `new:${sessionId}`, session: { destroy: async () => { destroyed.push(sessionId); } } };
+      },
+    });
+    const suspending = lifecycle.suspend('same');
+    await startedDisconnect.promise;
+    const resuming = lifecycle.resume('same');
+    const closing = lifecycle.close('same');
+    assert.equal((await lifecycle.resume('other')).sessionUri, 'new:other');
+    assert.deepEqual(resumedSessions, ['other']);
+    assert.equal(cache.get('same'), old);
+    disconnect.resolve();
+    assert.equal((await suspending).suspended, true);
+    const resumed = await resuming;
+    assert.equal(resumed.sessionUri, 'new:same');
+    assert.notEqual(resumed.alreadyActive, true);
+    assert.equal((await closing).closed, true);
+    assert.deepEqual(destroyed, ['same']);
+    assert.equal(cache.has('same'), false);
+  });
+
   test('Preempt checks all gates, counts non-evictable occupancy, and resumes the original reservation', async t => {
     const sched = openAgendaScheduler(':memory:', { maxPoolWorkers: 2, nonLlmCaps: { maxAttempts: 0 } });
     t.after(() => sched.close());
@@ -388,15 +502,16 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     }
     admit(sched, 'parent', { childIds: ['failed-child', 'canceled-child', 'missing-child'] });
     admit(sched, 'dependent', { dependsOn: ['parent'], priority: 90 });
-    assert.throws(() => sched.completeItem({ itemId: 'parent' }), {
-      code: 'child-success-unsatisfied',
-      detail: { satisfied: false, verifiedCount: 0, total: 3, unsatisfied: [
+    assert.throws(() => sched.completeItem({ itemId: 'parent' }), { code: 'execution-not-running' });
+    assert.deepEqual(sched.evaluateParentCompletion('parent'), {
+      satisfied: false, verifiedCount: 0, total: 3, unsatisfied: [
         { itemId: 'failed-child', status: 'failed' },
         { itemId: 'canceled-child', status: 'canceled' },
         { itemId: 'missing-child', status: 'missing' },
-      ] },
+      ],
     });
     const result = sched.dispatchNext(asWorker('first'));
+    assert.equal(result.dispatched, null);
     assert.ok(result.skipped.some(item => item.itemId === 'dependent' && item.reason === 'dependencies-unsatisfied'));
   });
 
@@ -523,7 +638,7 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     const actor = { principal: 'operator', roles: ['admin'], allowedMachines: ['local-host'] };
     store.upsertSession({ sessionId: 'other-worker', machineId: 'other-host', owner: actor.principal });
     for (const field of ['dependsOn', 'childIds', 'requiredVenueLocks']) {
-      const invalid = await api.dispatch({ op: 'agenda.admit', params: { threadId: 'invalid', [field]: 'not-a-list' } }, actor);
+      const invalid = await api.dispatch({ op: 'agenda.admit', params: { itemId: 'invalid', threadId: 'invalid', [field]: 'not-a-list' } }, actor);
       assert.equal(invalid.code, 'invalid-input');
     }
     admit(sched, 'restricted');
@@ -558,6 +673,36 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     });
     assert.equal(successful.dispatched.item.itemId, 'target');
     assert.equal(sched.getAccountedSpendUsd('fleet', 'global'), 8);
+  });
+
+  test('Preemption holds and suspended continuations recheck current caps without charging twice', async t => {
+    const sched = openAgendaScheduler(':memory:', { fleetBudgetUsd: 9, operatorHeadroomUsd: 0 });
+    t.after(() => sched.close());
+    admit(sched, 'first', { requiredVenueLocks: ['shared'], estimatedCostUsd: 2, lineageId: 'first-lineage' });
+    const first = sched.dispatchNext(asWorker('worker-1')).dispatched;
+    admit(sched, 'second', { requiredVenueLocks: ['shared'], estimatedCostUsd: 6, lineageId: 'second-lineage' });
+    const host = Promise.withResolvers();
+    const pending = sched.requestPreempt({
+      itemId: 'second', ...asWorker('worker-2'), suspendWorkerFn: () => host.promise,
+    });
+    sched.setBudgetCap({ scopeKind: 'threadLineage', scopeId: 'second-lineage', hardLimitUsd: 5 });
+    host.resolve(true);
+    const refused = await pending;
+    assert.equal(refused.blocker, 'budget');
+    assert.equal(sched.getItem('second').status, 'blocked-on-budget');
+    assert.equal(sched.getAccountedSpendUsd('threadLineage', 'second-lineage'), 0);
+    assert.equal(sched.getItem('first').status, 'suspended');
+    let resumes = 0;
+    const options = { ...asWorker('worker-1'), resumeWorkerFn: async () => { resumes += 1; return true; } };
+    sched.setBudgetCap({ scopeKind: 'threadLineage', scopeId: 'first-lineage', hardLimitUsd: 1 });
+    const blockedResume = await sched.dispatchNext(options);
+    assert.equal(blockedResume.dispatched, null);
+    assert.equal(resumes, 0);
+    sched.setBudgetCap({ scopeKind: 'threadLineage', scopeId: 'first-lineage', hardLimitUsd: 2 });
+    const resumed = await sched.dispatchNext(options);
+    assert.equal(resumed.dispatched.reservationId, first.reservationId);
+    assert.equal(resumes, 1);
+    assert.equal(sched.getAccountedSpendUsd('threadLineage', 'first-lineage'), 2);
   });
 
   test('[os-boundary] An expired writer cannot dispatch, settle or release locks after an in-flight Host call', async t => {
