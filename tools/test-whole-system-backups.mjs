@@ -14,6 +14,7 @@ import { createGatewayHub } from '../modules/gateway/server.mjs';
 import { createGatewayStateStore, resumeGuardPath } from '../modules/gateway/state-store.mjs';
 import { fileSource } from '../modules/gateway/backup-stream.mjs';
 import { dispatchStateRpc } from '../modules/gateway/state-service.mjs';
+import { createControlPlane } from '../modules/gateway/control-api.mjs';
 import { openRelationalGatewayStore } from '../modules/gateway/pg-state-store.mjs';
 import { openSessionLogCatalog } from '../modules/session-logging/catalog.mjs';
 import { ingestSessionSourceDelta, isTerminalBoundaryAccounted, loadSourceCursor, markSourceTerminal } from '../modules/session-logging/ingest.mjs';
@@ -531,9 +532,15 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
   test('[os-boundary] whole-system restore publishes Forum threads and Steering Cards beside Tier 1', async () => {
     const dir = makeTmp('restore-forum-cut-');
     const statePath = join(dir, 'state.json');
-    writeFileSync(statePath, '{"schemaVersion":1}');
+    const sourceState = createGatewayStateStore({ statePath });
+    try {
+      sourceState.upsertHost({ hostId: 'host', machineId: 'host' });
+      sourceState.upsertSession({ sessionId: 'worker', machineId: 'host', status: 'active', metadata: { hostId: 'host' } });
+      sourceState.markForumBound('worker');
+    } finally { sourceState.close(); }
     const forum = openForumStore(`${statePath}.forum.sqlite`);
-    const { threadId } = forum.createThread({ title: 'Retain this decision' });
+    const { threadId } = forum.createThread({ title: 'Retain this decision', mode: 'Autopilot' });
+    forum.admitExecutionContract({ threadId, activeSessionId: 'worker' });
     let cardId;
     let backup;
     const backupKey = randomBytes(32);
@@ -556,6 +563,18 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     try {
       assert.equal(hub.forumStore.getThread(threadId).title, 'Retain this decision');
       assert.equal(hub.forumStore.getSteeringCard(cardId).title, 'Choose an action');
+      const control = createControlPlane({ stateStore: hub.stateStore, getForumStore: () => hub.forumStore });
+      const check = () => control.dispatch({
+        op: 'sessions.checkRestoreAuthority', params: { sessionId: 'worker', hostId: 'host' },
+      }, { principal: 'operator', roles: ['admin'] });
+      assert.equal((await check()).code, 'recovery-paused');
+      const recoveryStatePath = restored.paths.recoveryStatePath;
+      await reconcileRestoredGateway({
+        recoveryStatePath, verifyPriorGatewayFenced: async () => ({ stoppedOrFenced: true, grantsRevoked: true }),
+      });
+      assert.equal((await check()).code, 'recovery-paused');
+      await resumeRestoredAutonomy({ recoveryStatePath, applyLiveResume: ctx => hub.stateStore.applyRecoveryResume(ctx) });
+      assert.equal((await check()).result.allowed, true);
     } finally { await hub.close(); }
   });
 

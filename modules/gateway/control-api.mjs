@@ -1565,8 +1565,13 @@ export function createControlPlane({
           if (!['active', 'idle', 'starting'].includes(sess.status)) {
             throw new StateStoreError('forbidden', 'Session is not active; use an authorized Gateway resume');
           }
-          assertForumWorkerAuthority(sess.sessionId);
-          store.withWriterLease(check => check());
+          store.withWriterLease(check => {
+            check();
+            if (store.autonomyPaused || getRecoveryState?.()?.unattendedAutonomyPaused === true) {
+              throw new StateStoreError('recovery-paused', 'Automatic Session restoration is paused during Gateway recovery');
+            }
+            assertForumWorkerAuthority(sess.sessionId);
+          });
           result = { allowed: true };
           break;
         }
