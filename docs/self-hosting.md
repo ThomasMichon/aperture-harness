@@ -47,6 +47,17 @@ It combines:
 
 Store generated secrets inside the host directory you will bind-mount into the container at `/data` (for example `/srv/aperture-gateway/data/keys`, mode `0700` dir / `0600` files) so backups preserve state without committing credentials to Git. Keep `fleet-jwt.key.pem` strictly on the signing/operator host—never mount the private signing key inside the Gateway container.
 
+`aperture gateway state backup` returns a JSON `backupPath` and, when Agenda
+is configured, an `agendaBackupPath`. Keep both files together without
+renaming them. To restore to a fresh state directory before starting the Hub,
+run `aperture gateway state restore --backup-file <backupPath> --state-file
+<new-state-path>`. The command refuses to overwrite either destination.
+For a custom SQLite path, set `--agenda-store-path` when restoring or making
+an offline backup with `--state-file`. Start the Hub with `gateway serve
+--agenda-store-path <same-path>` or set `APERTURE_AGENDA_STORE_PATH` for both
+restore and startup. The serve flag takes precedence over the environment and
+the `agendaStorePath` setting in the Hub config.
+
 ```bash
 # Create host directories owned by the non-root user running rootless Podman
 sudo install -d -o "$USER" -g "$(id -gn)" -m 0700 \
@@ -188,7 +199,7 @@ If you host Gateway inside an appliance platform (such as a Home Assistant Add-o
 
 ### Back up and restore Gateway state
 
-`aperture gateway state backup` returns a JSON `backupPath` and the available SQLite companions: `forumBackupPath` and `routinesBackupPath`. Run it on the active Gateway writer, not a standby. Keep the files together with their original names. The SQLite snapshots include committed updates; you do not need the live databases' WAL files.
+`aperture gateway state backup` returns a JSON `backupPath` and the available SQLite companions: `agendaBackupPath`, `forumBackupPath`, and `routinesBackupPath`. Run it on the active Gateway writer, not a standby. Keep the files together with their original names. The SQLite snapshots include committed updates; you do not need the live databases' WAL files. If the Gateway state contains assigned Agenda sessions, backup refuses to proceed without the Agenda database. Supply `--agenda-store-path` for an offline backup when Agenda uses a custom path.
 
 Restore offline to unused state paths. The destination must not contain SQLite sidecar files (`-wal`, `-shm`, or `-journal`).
 
@@ -196,10 +207,10 @@ Restore offline to unused state paths. The destination must not contain SQLite s
 aperture gateway state restore <backup.json> --state-file <new-state.json>
 ```
 
-If using a non-default Forum or Routines database path, pass `--forum-store-path <forum.sqlite>` or `--routines-store-path <routines.sqlite>` to restore and to offline backups. To start the Hub on the restored files, set `forumStorePath` and `routinesStorePath` in its config or pass `--forum-store <forum.sqlite>` and `--routines-store-path <routines.sqlite>` to `gateway serve`. This command restores Gateway state and both SQLite companions; it does not copy the separate Tier 2 object store.
+If using a non-default Forum or Routines database path, pass `--forum-store-path <forum.sqlite>` or `--routines-store-path <routines.sqlite>` to restore and to offline backups. To start the Hub on the restored files, set `forumStorePath` and `routinesStorePath` in its config or pass `--forum-store <forum.sqlite>` and `--routines-store-path <routines.sqlite>` to `gateway serve`. Restore copies Gateway state and its SQLite companions, not the separate Tier 2 object store.
 
-Use a real directory and file for the Forum database. Gateway rejects symbolic links at the database and its SQLite sidecar paths.
-Forum snapshots are staged in an owner-only directory before publication. On Windows this requires a filesystem with access-control lists and Windows PowerShell.
+Use real directories and files for the Agenda and Forum databases. Gateway rejects symbolic links at their database, directory, and SQLite sidecar paths.
+Agenda and Forum snapshots are staged in owner-only directories before publication. On Windows this requires a filesystem with access-control lists and Windows PowerShell.
 
 During Gateway handover, the standby defers opening Forum SQLite until it owns the writer lease. If the Forum database is unavailable after startup, Forum-bound workers stay fenced, but ordinary sessions remain available for repair.
 

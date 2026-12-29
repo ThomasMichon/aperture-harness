@@ -11,6 +11,7 @@ import { createSendDeduplicator, dispatchAhpContinuationTurn, projectAhpTurns, s
 import { buildEnrichedVenuePath } from '../modules/ahp/venue-runtime.mjs';
 import { buildCleanGitEnv, createWorktreeAllocator, registerWorktreeAllocatorOnGateway, resolveGitExecutable } from '../modules/ahp/worktree-allocator.mjs';
 import { createStaticTokenVerifier } from '../modules/gateway/auth.mjs';
+import { openAgendaScheduler } from '../modules/gateway/agenda-scheduler.mjs';
 import { resolveClientPipe, resolveCopilotExecutable } from '../modules/gateway/cli.mjs';
 import { createGatewayConnector } from '../modules/gateway/connector.mjs';
 import { CONTROL_OPERATIONS, createControlPlane, createGatewayControlClient } from '../modules/gateway/control-api.mjs';
@@ -62,7 +63,7 @@ async function startFixtureHub(tmp, options = {}) {
   return { hub, wsUrl: `ws://127.0.0.1:${addr.port}/gw` };
 }
 
-test('default Agenda proposals reject without creating any work; validation errors keep their RPC codes', async () => {
+test('[os-boundary] default Agenda proposals reject without creating any work; validation errors keep their RPC codes', async () => {
   const tmp = makeTempDir('ap-ctrl-agenda-');
   const stateStore = createGatewayStateStore();
   const { hub, wsUrl } = await startFixtureHub(tmp, { stateStore, closeStateStore: true });
@@ -90,6 +91,117 @@ test('default Agenda proposals reject without creating any work; validation erro
     await conn.close();
     await hub.close();
     rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('[os-boundary] Model-bound router RPC reserves Agenda spend and honors the provider circuit', async () => {
+  const stateStore = createGatewayStateStore();
+  const agendaScheduler = openAgendaScheduler(':memory:');
+  const { hub, wsUrl } = await startFixtureHub(null, { stateStore, agendaScheduler, closeStateStore: true });
+  const connector = createGatewayConnector({
+    machineId: 'operator-box', endpoints: [wsUrl], auth: { scheme: 'bearer', token: 'tok-op' },
+  });
+  const ctrl = createGatewayControlClient({ connector });
+  let calls = 0;
+  let accountedDuringCall;
+  try {
+    await connector.start();
+    await connector.registerProvider({
+      service: 'ahp-host-control', role: 'provider', capabilities: ['ahp-host-control/1', 'ahp-host-decision/1'],
+      onStream: makeJsonRpcProviderHandler(req => {
+        assert.equal(req.op, 'decision.ask');
+        accountedDuringCall = hub.agendaScheduler.getAccountedSpendUsd('fleet', 'global');
+        calls += 1;
+        if (calls === 2) return { ok: false, code: 'host-error', message: 'Provider response unknown' };
+        return { ok: true, result: { domainShard: 'platform', confidence: 1 } };
+      }),
+    });
+    const cap = hardLimitUsd => ctrl.call('agenda.budget.setCap', { scopeKind: 'fleet', hardLimitUsd });
+    const health = healthy => ctrl.call('agenda.provider.reportHealth', { healthy });
+    const route = eventType => ctrl.call('router.route', { eventType });
+    const sweep = () => ctrl.call('moderator.sweep', {
+      threads: [{ threadId: 'quiet', title: 'Quiet', mode: 'Discuss', updatedAt: '2000-01-01T00:00:00.000Z' }],
+    });
+    await cap(0);
+    assert.equal((await route('budget-check')).deterministic, true);
+    await assert.rejects(route('domain-routing'), { code: 'blocked-on-budget' });
+    await cap(2);
+    assert.match((await sweep()).deferredDiscuss[0].reason, /Budget cap exceeded/u);
+    assert.equal(calls, 0, 'a background sweep cannot spend reserved operator headroom');
+    await ctrl.call('agenda.quota.setPressure', { level: 'elevated' });
+    assert.equal((await sweep()).deferredDiscuss[0].reason, 'quota-pressure:elevated');
+    await ctrl.call('agenda.quota.setPressure', { level: 'normal' });
+    await health(false);
+    await assert.rejects(route('domain-routing'), { code: 'provider-circuit-open' });
+    assert.equal(calls, 0);
+    assert.equal(hub.agendaScheduler.getAccountedSpendUsd('fleet', 'global'), 0);
+    await health(true);
+    assert.equal((await route('domain-routing')).decision.domainShard, 'platform');
+    assert.equal(accountedDuringCall, 1);
+    await assert.rejects(route('domain-routing'), { code: 'host-error' });
+    assert.equal(accountedDuringCall, 2);
+    assert.equal(hub.agendaScheduler.getAccountedSpendUsd('fleet', 'global'), 2);
+    await assert.rejects(route('domain-routing'), { code: 'blocked-on-budget' });
+    assert.equal(calls, 2);
+  } finally {
+    ctrl.close();
+    await connector.close();
+    await hub.close();
+    agendaScheduler.close();
+  }
+});
+
+test('[os-boundary] Thread routing and Moderator sweeps charge stored Agenda lineage and routine scopes', async () => {
+  const stateStore = createGatewayStateStore();
+  const agendaScheduler = openAgendaScheduler(':memory:');
+  agendaScheduler.admitAgendaItem({
+    itemId: 'admitted', threadId: 'quiet', lineageId: 'research', routineId: 'daily',
+  });
+  const calls = [];
+  const { hub, wsUrl } = await startFixtureHub(null, {
+    stateStore, agendaScheduler, closeStateStore: true,
+    askDecisionHostFn: ({ task }) => {
+      calls.push(task);
+      return task === 'knowledge-gate' ? { valuable: false } : { domainShard: 'platform', confidence: 1 };
+    },
+  });
+  const connector = createGatewayConnector({
+    machineId: 'operator-box', endpoints: [wsUrl], auth: { scheme: 'bearer', token: 'tok-op' },
+  });
+  const ctrl = createGatewayControlClient({ connector });
+  try {
+    await connector.start();
+    const cap = (scopeKind, scopeId, hardLimitUsd) => ctrl.call('agenda.budget.setCap', { scopeKind, scopeId, hardLimitUsd });
+    const route = params => ctrl.call('router.route', { eventType: 'domain-routing', ...params });
+    const sweep = () => ctrl.call('moderator.sweep', {
+      threads: [{ threadId: 'quiet', title: 'Quiet', mode: 'Discuss', updatedAt: '2000-01-01T00:00:00.000Z' }],
+    });
+    const spoofed = { lineageId: 'cheap', routineId: 'other-routine' };
+    await cap('threadLineage', 'quiet', 0);
+    await cap('threadLineage', 'research', 0);
+    await assert.rejects(route({ threadId: 'quiet', payload: { threadId: 'different' } }), { code: 'invalid-input' });
+    await assert.rejects(route({ threadId: 'quiet', ...spoofed }), { code: 'blocked-on-budget' });
+    assert.match((await sweep()).deferredDiscuss[0].reason, /threadLineage:research/u);
+    await cap('threadLineage', 'research', 2);
+    await cap('routine', 'daily', 0);
+    await assert.rejects(route({ payload: { threadId: 'quiet', ...spoofed } }), { code: 'blocked-on-budget' });
+    assert.deepEqual(calls, []);
+    await cap('routine', 'daily', 2);
+    await route({ payload: { threadId: 'quiet', ...spoofed } });
+    await sweep();
+    assert.deepEqual(calls, ['domain-routing', 'knowledge-gate']);
+    assert.equal(agendaScheduler.getAccountedSpendUsd('threadLineage', 'research'), 2);
+    assert.equal(agendaScheduler.getAccountedSpendUsd('routine', 'daily'), 2);
+    await cap('threadLineage', 'unadmitted', 0);
+    await assert.rejects(route({ threadId: 'unadmitted' }), { code: 'blocked-on-budget' });
+    assert.equal(agendaScheduler.getAccountedSpendUsd('threadLineage', 'gateway-router'), 0);
+    await route();
+    assert.equal(agendaScheduler.getAccountedSpendUsd('threadLineage', 'gateway-router'), 1);
+  } finally {
+    ctrl.close();
+    await connector.close();
+    await hub.close();
+    agendaScheduler.close();
   }
 });
 
@@ -582,10 +694,12 @@ test('manual Moderator sweep defers knowledge checks under pressure but reports 
 
 test('distiller.processIdle RPC cannot override Gateway quota pressure', async () => {
   const stateStore = createGatewayStateStore();
+  const agendaScheduler = openAgendaScheduler(':memory:');
   let pressure = 'critical';
   let writes = 0;
   const { hub, wsUrl } = await startFixtureHub(null, {
     statePath: null, stateStore, closeStateStore: true,
+    agendaScheduler,
     getQuotaPressureLevel: () => pressure,
     workingWiki: { putPage() { writes += 1; return { commitOid: 'oid-1' }; } },
   });
@@ -602,13 +716,18 @@ test('distiller.processIdle RPC cannot override Gateway quota pressure', async (
       assert.equal(result.remainingQueue, 1);
     }
     assert.equal(writes, 0);
+    await ctrl.call('agenda.quota.setPressure', { level: 'elevated' });
+    assert.equal((await ctrl.call('distiller.processIdle')).reason, 'quota-pressure:critical');
     pressure = 'normal';
+    assert.equal((await ctrl.call('distiller.processIdle')).reason, 'quota-pressure:elevated');
+    await ctrl.call('agenda.quota.setPressure', { level: 'normal' });
     assert.equal((await ctrl.call('distiller.processIdle')).remainingQueue, 0);
     assert.equal(writes, 1);
   } finally {
     ctrl.close();
     await conn.close();
     await hub.close();
+    agendaScheduler.close();
   }
 });
 

@@ -75,7 +75,7 @@ export function createStatelessRouter({
   let llmCallCount = 0;
   let deterministicShortCircuitCount = 0;
 
-  async function routeEvent({ eventType, task = null, payload = {}, actor = null } = {}) {
+  async function routeEvent({ eventType, task = null, payload = {}, threadId = payload?.threadId, actor = null, workClass = 'interactive' } = {}) {
     // 1. Deterministic-First Guard: NEVER route mechanical events or budget checks through decision.ask!
     if (DETERMINISTIC_EVENT_TYPES.has(eventType)) {
       deterministicShortCircuitCount += 1;
@@ -103,7 +103,9 @@ export function createStatelessRouter({
     const raw = await askHostFn({
       task: effectiveTask,
       payload,
+      threadId,
       actor,
+      workClass,
       stateless: true,
       transcript: [],
     });
@@ -348,6 +350,7 @@ export function createModeratorCoordinator({
             eventType: 'sweep-classify',
             task: 'knowledge-gate',
             actor,
+            workClass: 'sweep',
             payload: { threadId: thr.threadId, title: thr.title, summary: thr.summary || '', topicKey, candidateTopicKeys },
           });
           knowledgeCheck = routed.decision;
