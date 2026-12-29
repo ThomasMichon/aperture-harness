@@ -189,7 +189,7 @@ export function normalizeRepoKey(input, { defaultForgeKind = 'github', defaultHo
       throw new Error(`Unsupported forgeKind "${forgeKind}" (expected github|ado|gitea)`);
     }
     const rawHost = String(input.host || (forgeKind === 'ado' ? 'dev.azure.com' : defaultHost)).trim().toLowerCase();
-    if (!SAFE_HOST_RE.test(rawHost)) throw new Error(`Invalid forge host: "${rawHost}"`);
+    if (!SAFE_HOST_RE.test(rawHost)) throw new Error('Invalid forge host');
     const portNum = input.port !== undefined && input.port !== null && input.port !== '' ? Number(input.port) : null;
     if (portNum !== null && (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535)) {
       throw new Error(`Invalid forge port: "${String(input.port)}"`);

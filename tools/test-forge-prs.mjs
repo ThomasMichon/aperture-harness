@@ -4,6 +4,7 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { normalizeRepoKey } from '../modules/gateway/blueprint.mjs';
 import { createControlPlane } from '../modules/gateway/control-api.mjs';
 import { createGatewayConnector } from '../modules/gateway/connector.mjs';
 import { createForgeAdapterRegistry, runWithForgeRequestContext } from '../modules/gateway/forge-adapters.mjs';
@@ -61,6 +62,25 @@ test('encoded clone suffixes normalize before binding and repository identity ar
     assert.equal(normalizeForgeRepo(`${url}%2Egit/`).cloneUrl, expected.cloneUrl);
     assert.equal(normalizeForgeRepo(`${expected.repoKey}%2egit`).repoKey, expected.repoKey);
     assert.throws(() => normalizeForgeRepo(`${url}%2Fother%2Egit`), /path segment/u);
+  }
+});
+
+test('structured repository host errors omit credentials directly and over RPC', async () => {
+  const repo = { forgeKind: 'gitea', host: `${['fixture-user', 'fixture-value'].join(':')}@code.example.org`, owner: 'example', repo: 'app' };
+  for (const normalize of [normalizeForgeRepo, normalizeRepoKey]) {
+    assert.throws(() => normalize(repo), { message: 'Invalid forge host' });
+  }
+  const state = createGatewayStateStore({ statePath: null });
+  const store = openForgeStore();
+  try {
+    const control = createControlPlane({ stateStore: state, listLiveProviders: () => [], getForgeStore: () => store });
+    const reply = await control.dispatch({ op: 'repos.resolve', params: { repo } }, { principal: 'reader' });
+    assert.equal(reply.ok, false);
+    assert.equal(reply.message, 'Invalid forge host');
+    assert.doesNotMatch(JSON.stringify(reply), /fixture-user|fixture-value/u);
+  } finally {
+    store.close();
+    state.close();
   }
 });
 
@@ -141,6 +161,35 @@ test('public write surfaces reject registered private references before publishi
       prId, reviewer: 'other', verdict: 'comment', comments: [{ path: 'x', line: 1, body: 'See code.example.org/private/service.git' }],
     }), blocked);
     assert.equal(writes.length, 1);
+  } finally { store.close(); }
+});
+
+test('public PR writes treat explicit HTTP and HTTPS default ports as the same private repository', async () => {
+  const store = openForgeStore(':memory:', { allowOfflineSimulation: true });
+  const prProfile = { mergePolicy: 'self-merge', requiredApprovals: 0 };
+  const mount = (scheme, authority, path = 'Forge') => `${scheme}://${authority}/${path}/team/app`;
+  try {
+    store.upsertRepo({ ...github, visibility: 'public', prProfile });
+    store.upsertRepo({ cloneUrl: mount('https', 'code.example.org'), forgeKind: 'gitea', visibility: 'private' });
+    store.upsertRepo({ cloneUrl: mount('https', 'code.example.org:8443'), forgeKind: 'gitea', visibility: 'public' });
+    store.upsertRepo({ cloneUrl: mount('https', 'code.example.org', 'forge'), forgeKind: 'gitea', visibility: 'public' });
+    store.upsertRepo({ cloneUrl: mount('http', 'git.example.org'), forgeKind: 'gitea', visibility: 'private' });
+    const open = body => store.openPr({ repo: github.repoKey, title: 'Feature', headRef: 'feature', body });
+    const https = mount('https', 'code.example.org:443');
+    const http = mount('http', 'git.example.org:80');
+    const blocked = { code: 'visibility-violation' };
+    await assert.rejects(open(`See [repository](${https}.git)`), blocked);
+    await assert.rejects(open(`See ${http}/pulls/1`), blocked);
+    await assert.rejects(open(`See ${mount('HTTPS', 'CODE.example.org:00443')}`), blocked);
+    const { pr: { prId } } = await open([
+      mount('https', 'code.example.org:8443'),
+      mount('https', 'code.example.org:443', 'forge'),
+    ].join(' '));
+    await assert.rejects(store.updatePr({ prId, body: https }), blocked);
+    await assert.rejects(store.replyToPrThread({ prId, body: http }), blocked);
+    await assert.rejects(store.submitPrReview({ prId, reviewer: 'other', verdict: 'comment', body: https }), blocked);
+    await assert.rejects(store.mergePr({ prId, commitTitle: `Merge ${http}` }), blocked);
+    assert.equal((await store.getPr(prId)).pr.state, 'open');
   } finally { store.close(); }
 });
 

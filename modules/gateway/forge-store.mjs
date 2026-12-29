@@ -939,7 +939,6 @@ export function openForgeStore(dbPath = ':memory:', {
     const decodeReference = value => String(value).replace(/(?:%[0-9a-f]{2})+/giu, encoded => {
         try { return decodeURIComponent(encoded); } catch { return encoded; }
     });
-    const content = fields.filter(value => value != null).map(decodeReference);
     if (fields.some(containsForgeCredential)) {
       throw makeError('credential-in-content', 'Pull request content must not include credentials or credential-bearing URLs');
     }
@@ -948,6 +947,16 @@ export function openForgeStore(dbPath = ':memory:', {
     for (const ref of Array.isArray(linked) ? linked : []) {
       if (resolveRepo(ref).descriptor.visibility !== 'public') fail();
     }
+    // Canonicalize only the URL authority; keep repository paths and mount case intact.
+    const content = fields.filter(value => value != null).map(value => decodeReference(value).replace(
+      /\bhttps?:\/\/[a-z0-9.-]+:\d+(?=$|[/?#\s<>"'`()[\],;])/giu,
+      authority => {
+        try {
+          const url = new URL(authority);
+          return `${url.protocol}//${url.host}`;
+        } catch { return authority; }
+      },
+    ));
     const escapePattern = value => decodeReference(value).replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
     const foldPattern = value => escapePattern(value).replace(/[a-z]/giu, letter => `[${letter.toLowerCase()}${letter.toUpperCase()}]`);
     const end = '(?=$|[^A-Za-z0-9_.-]|\\.[gG][iI][tT]\\b|\\.(?=\\s|$))';

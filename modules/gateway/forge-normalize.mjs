@@ -130,7 +130,7 @@ export function normalizeForgeRepo(input, {
       throw new Error(`Unsupported forgeKind "${forgeKind}" (expected github|ado|gitea)`);
     }
     const rawHost = String(input.host || (forgeKind === 'ado' ? 'dev.azure.com' : defaultHost)).trim().toLowerCase();
-    if (!SAFE_HOST_RE.test(rawHost)) throw new Error(`Invalid forge host: "${rawHost}"`);
+    if (!SAFE_HOST_RE.test(rawHost)) throw new Error('Invalid forge host');
     const effectiveTransport = normalizeTransportScheme(input.transportScheme || input.scheme || transportScheme || cloneScheme);
     const effectiveScheme = normalizeSchemeOption(input.scheme || cloneScheme);
     const rawPort = input.port !== undefined && input.port !== null && input.port !== '' ? Number(input.port) : null;
