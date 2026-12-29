@@ -209,8 +209,8 @@ aperture gateway state restore <backup.json> --state-file <new-state.json>
 
 If using a non-default Forum or Routines database path, pass `--forum-store-path <forum.sqlite>` or `--routines-store-path <routines.sqlite>` to restore and to offline backups. To start the Hub on the restored files, set `forumStorePath` and `routinesStorePath` in its config or pass `--forum-store <forum.sqlite>` and `--routines-store-path <routines.sqlite>` to `gateway serve`. Restore copies Gateway state and its SQLite companions, not the separate Tier 2 object store.
 
-Use a real directory and file for the Forum database. Gateway rejects symbolic links at the database and its SQLite sidecar paths.
-Forum snapshots are staged in an owner-only directory before publication. On Windows this requires a filesystem with access-control lists and Windows PowerShell.
+Use real directories and files for the Agenda and Forum databases. Gateway rejects symbolic links at their database, directory, and SQLite sidecar paths.
+Agenda and Forum snapshots are staged in owner-only directories before publication. On Windows this requires a filesystem with access-control lists and Windows PowerShell.
 
 During Gateway handover, the standby defers opening Forum SQLite until it owns the writer lease. If the Forum database is unavailable after startup, Forum-bound workers stay fenced, but ordinary sessions remain available for repair.
 

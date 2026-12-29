@@ -1,15 +1,15 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createHostSessionLifecycle } from '../modules/ahp/host-runtime.mjs';
-import { AGENDA_SCHEMA_VERSION, openAgendaScheduler } from '../modules/gateway/agenda-scheduler.mjs';
+import { AGENDA_SCHEMA_VERSION, openAgendaScheduler, snapshotAgendaFile } from '../modules/gateway/agenda-scheduler.mjs';
 import { createStaticTokenVerifier } from '../modules/gateway/auth.mjs';
 import { createControlPlane } from '../modules/gateway/control-api.mjs';
 import { createGatewayConnector } from '../modules/gateway/connector.mjs';
@@ -606,6 +606,94 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
       assert.equal(forum.getThread('deadline').executionStatus, 'parked');
       assert.ok(forum.admitExecutionContract({ threadId: 'deadline' }).executionRevision > first.item.executionRevision);
   });
+
+  test('Agenda rejects mixed Forum prerequisite and Agenda child cycles in either admission order', async t => {
+    const store = createGatewayStateStore();
+    const sched = openAgendaScheduler(':memory:');
+    const fixture = forumFixture(t, 'thread-parent-first', 'thread-child-first', 'unrelated');
+    const forum = fixture.getForumStore();
+    t.after(() => { sched.close(); store.close(); });
+    const api = createControlPlane({ stateStore: store, getAgendaScheduler: () => sched, ...fixture });
+    const admitThread = (itemId, threadId, params) => api.dispatch({
+      op: 'agenda.admit', params: { itemId, threadId, ...params },
+    }, { principal: 'operator', roles: ['admin'] });
+    for (const order of ['parent-first', 'child-first']) {
+      const parent = `thread-${order}`;
+      const child = `child-thread-${order}`;
+      const parentItem = `parent-item-${order}`;
+      const childItem = `child-item-${order}`;
+      forum.createThread({ threadId: child, title: child, mode: 'Autopilot' });
+      forum.admitExecutionContract({ threadId: child, dependsOn: [parent] });
+      const addParent = () => admitThread(parentItem, parent, { childIds: [childItem] });
+      const addChild = () => admitThread(childItem, child);
+      if (order === 'parent-first') {
+        assert.equal((await addParent()).ok, true);
+        assert.equal((await addChild()).code, 'dag-cycle');
+        forum.admitExecutionContract({ threadId: parent });
+        // An obsolete revision with this child edge is not the prerequisite execution.
+        assert.equal((await addChild()).ok, true);
+        assert.equal((await admitThread('current-parent', parent, { childIds: [childItem] })).code, 'dag-cycle');
+      } else {
+        assert.equal((await admitThread(parent, 'unrelated', { childIds: [childItem] })).ok, true);
+        // The prerequisite names a Thread, not the unrelated Agenda item with the same ID.
+        assert.equal((await addChild()).ok, true);
+        assert.equal((await addParent()).code, 'dag-cycle');
+      }
+    }
+  });
+
+  for (const change of ['prerequisite-readmitted', 'worker-revision-changed']) {
+    test(`Agenda refuses verified completion after Host retirement when ${change}`, async t => {
+      const store = createGatewayStateStore();
+      const sched = openAgendaScheduler(':memory:');
+      const fixture = forumFixture(t, 'prerequisite', 'dependent', 'contender');
+      const forum = fixture.getForumStore();
+      t.after(() => { sched.close(); store.close(); });
+      forum.admitExecutionContract({ threadId: 'dependent', dependsOn: ['prerequisite'] });
+      const actor = { principal: 'operator', roles: ['admin'] };
+      store.upsertHost({ hostId: 'host', machineId: 'host', owner: actor.principal });
+      for (const sessionId of ['first', 'second', 'third']) {
+        store.upsertSession({ sessionId, machineId: 'host', owner: actor.principal, metadata: { hostId: 'host' } });
+      }
+      const closeSent = Promise.withResolvers();
+      const closeAck = Promise.withResolvers();
+      const api = createControlPlane({
+        stateStore: store, getAgendaScheduler: () => sched, ...fixture,
+        ...agendaProviders(req => {
+          const ack = { ok: true, sessionId: req.sessionId, closed: true };
+          if (req.op === 'session.close' && req.sessionId === 'second') {
+            closeSent.resolve();
+            return closeAck.promise.then(() => ack);
+          }
+          return ack;
+        }),
+      });
+      const call = (op, params) => api.dispatch({ op, params }, actor);
+      const next = workerId => call('agenda.dispatchNext', { availableWorkerIds: [workerId] });
+      assert.equal((await call('agenda.admit', { itemId: 'first-item', threadId: 'prerequisite' })).ok, true);
+      assert.equal((await next('first')).result.dispatched.item.itemId, 'first-item');
+      assert.equal((await call('agenda.complete', resultFor(sched, 'first-item'))).ok, true);
+      const locks = { requiredVenueLocks: ['shared'] };
+      assert.equal((await call('agenda.admit', { itemId: 'work', threadId: 'dependent', ...locks })).ok, true);
+      const running = (await next('second')).result.dispatched;
+      assert.equal((await call('agenda.admit', { itemId: 'contender', threadId: 'contender', ...locks })).ok, true);
+      const completion = call('agenda.complete', resultFor(sched, 'work', { actualCostUsd: 0, outcome: 'confirmed' }));
+      await Promise.race([closeSent.promise, completion.then(() => assert.fail('Completion returned before Host close'))]);
+      try {
+        if (change === 'prerequisite-readmitted') forum.admitExecutionContract({ threadId: 'prerequisite' });
+        else await forum.setThreadMode({ threadId: 'dependent', mode: 'Discuss' });
+      } finally {
+        closeAck.resolve();
+      }
+      assert.equal((await completion).code, change === 'prerequisite-readmitted' ? 'dependencies-unsatisfied' : 'stale-revision');
+      assert.equal(store.getSession('second').status, 'closed');
+      assert.notEqual(forum.getThread('dependent').executionStatus, 'verified');
+      assert.equal(sched.getItem('work').status, 'running');
+      assert.equal(sched.getItem('work').activeReservationId, running.reservationId);
+      assert.equal(sched.getAccountedSpendUsd('fleet', 'global'), 2);
+      assert.equal((await next('third')).result.dispatched, null);
+    });
+  }
 
   test('An Agenda worker waits for its current Steering Card answer and resumes with the original reservation', async t => {
     const store = createGatewayStateStore();
@@ -1814,6 +1902,90 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
       lines.close();
       child.kill();
       await exited;
+    }
+  });
+
+  test('[os-boundary] Agenda opens and snapshots only real database directories, files, and sidecars', async t => {
+    const root = scratch(t);
+    const real = join(root, 'real');
+    mkdirSync(real);
+    const source = join(real, 'agenda.sqlite');
+    openAgendaScheduler(source).close();
+    const destination = join(root, 'copy.sqlite');
+    const directoryLink = join(root, 'directory-link');
+    symlinkSync(real, directoryLink, process.platform === 'win32' ? 'junction' : 'dir');
+    const reject = path => {
+      assert.throws(() => { openAgendaScheduler(path).close(); }, { code: 'unsafe-path' });
+      assert.throws(() => snapshotAgendaFile(path, destination), { code: 'unsafe-path' });
+      assert.equal(existsSync(destination), false);
+    };
+    reject(join(directoryLink, 'agenda.sqlite'));
+    for (const suffix of ['', '-wal', '-shm', '-journal']) {
+      await t.test(`database${suffix} symlink`, part => {
+        const path = suffix ? source : join(root, 'database-link.sqlite');
+        const link = `${path}${suffix}`;
+        try {
+          symlinkSync(suffix ? join(root, 'absent') : source, link, 'file');
+        } catch (error) {
+          if (process.platform === 'win32' && ['EACCES', 'EPERM'].includes(error.code)) return part.skip('Runner cannot create file symlinks');
+          throw error;
+        }
+        try {
+          reject(path);
+        } finally {
+          rmSync(link);
+        }
+      });
+    }
+  });
+
+  test('[os-boundary] Agenda publishes online and offline snapshots from private staging without overwriting files', t => {
+    const root = scratch(t);
+    const source = join(root, 'agenda.sqlite');
+    const dest = join(root, 'copy.sqlite');
+    const sched = openAgendaScheduler(source);
+    const prepare = DatabaseSync.prototype.prepare;
+    let stages = 0;
+    DatabaseSync.prototype.prepare = function(sql) {
+      const stmt = prepare.call(this, sql);
+      if (!sql.startsWith('VACUUM INTO')) return stmt;
+      return { run(path) {
+        stages++;
+        assert.equal(dirname(dirname(path)), root);
+        if (process.platform !== 'win32') assert.equal(statSync(dirname(path)).mode & 0o777, 0o700);
+        return stmt.run(path);
+      } };
+    };
+    try {
+      admit(sched, 'queued');
+      assert.equal(sched.snapshot(dest), true);
+      const original = readFileSync(dest);
+      assert.throws(() => snapshotAgendaFile(source, dest), { code: 'EEXIST' });
+      assert.deepEqual(readFileSync(dest), original);
+      assert.equal(stages, 2);
+    } finally {
+      DatabaseSync.prototype.prepare = prepare;
+      sched.close();
+    }
+    if (process.platform === 'win32') {
+      const powershell = join(process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows',
+        'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+      const acl = spawnSync(powershell, ['-NoProfile', '-NonInteractive', '-Command', `
+        $ErrorActionPreference = 'Stop'
+        $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
+        $rules = [IO.File]::GetAccessControl($env:AGENDA_TEST_SNAPSHOT).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
+        if (!$rules.Count -or @($rules | Where-Object { $_.IdentityReference -ne $user }).Count) { exit 1 }
+      `], { env: { ...process.env, AGENDA_TEST_SNAPSHOT: dest }, encoding: 'utf8', timeout: 5000 });
+      assert.equal(acl.status, 0, acl.error?.message ?? acl.stderr);
+    } else {
+      assert.equal(statSync(dest).mode & 0o777, 0o600);
+    }
+    assert.equal(readdirSync(root).some(name => name.startsWith('.agenda-')), false);
+    const restored = openAgendaScheduler(dest);
+    try {
+      assert.equal(restored.getItem('queued').status, 'queued');
+    } finally {
+      restored.close();
     }
   });
 

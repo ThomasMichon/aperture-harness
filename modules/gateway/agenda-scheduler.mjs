@@ -1,8 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { chmodSync, closeSync, existsSync, mkdirSync, openSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { assertSafeDatabasePaths, writeDatabaseSnapshot } from './forum-store.mjs';
 
 let cachedDatabaseSync = null;
 function loadDatabaseSync() {
@@ -80,16 +81,12 @@ function tightenPrivateFile(filePath) {
 }
 
 function vacuumSnapshot(db, destination) {
-  closeSync(openSync(destination, 'wx', 0o600));
-  try {
-    db.prepare('VACUUM INTO ?').run(destination);
-  } catch (error) {
-    rmSync(destination, { force: true });
-    throw error;
-  }
+  writeDatabaseSnapshot(db, destination, { error: makeError, stagingPrefix: '.agenda-' });
 }
 
 export function snapshotAgendaFile(source, destination) {
+  source = resolve(source);
+  assertSafeDatabasePaths(source, makeError);
   if (!existsSync(source)) return false;
   const DatabaseSync = loadDatabaseSync();
   const db = new DatabaseSync(source, { readOnly: true });
@@ -107,6 +104,7 @@ export function snapshotAgendaFile(source, destination) {
 
 function initializeDatabase(db, dbPath, nowMs, fleetBudgetUsd, fleetSoftBudgetUsd) {
   if (dbPath !== ':memory:') {
+    assertSafeDatabasePaths(dbPath, makeError);
     db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 5000;');
     tightenPrivateFile(dbPath);
   }
@@ -228,6 +226,7 @@ export function openAgendaScheduler(dbPath, {
   if (dbPath !== ':memory:') dbPath = resolve(dbPath);
   const db = captureWriterFence().run(() => {
     if (dbPath !== ':memory:') {
+      assertSafeDatabasePaths(dbPath, makeError);
       if (existsSync(dbPath)) {
         const readOnly = new DatabaseSync(dbPath, { readOnly: true });
         try {
@@ -241,6 +240,7 @@ export function openAgendaScheduler(dbPath, {
         }
       }
       mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
+      assertSafeDatabasePaths(dbPath, makeError);
     }
     const opened = new DatabaseSync(dbPath);
     try {
@@ -550,16 +550,33 @@ export function openAgendaScheduler(dbPath, {
 
   // --- DAG Admission, Cycle Check, Child-Success Predicates & Deduplication ---
 
-  function wouldCreateCycle(itemId, prerequisites) {
+  function wouldCreateCycle(candidate, resolveThread) {
     const visited = new Set();
-    const stack = [...prerequisites];
+    const threadItems = new Map();
+    const item = id => id === candidate.itemId ? candidate : getItem(id);
+    function executionItems(threadId) {
+      if (!threadItems.has(threadId)) {
+        const currentRevision = resolveThread?.(threadId)?.executionRevision;
+        const stored = db.prepare('SELECT doc_json FROM agenda_items WHERE thread_id = ? AND item_id <> ?')
+          .all(threadId, candidate.itemId).map(row => JSON.parse(row.doc_json));
+        if (threadId === candidate.threadId) stored.push(candidate);
+        threadItems.set(threadId, stored.filter(other => other.executionRevision != null
+          && (!resolveThread || other.executionRevision === currentRevision)));
+      }
+      return threadItems.get(threadId);
+    }
+    function prerequisites(node) {
+      const children = (node.childIds ?? []).map(item);
+      const deps = node.dependsOn ?? [];
+      return children.concat(node.executionRevision == null ? deps.map(item) : deps.flatMap(executionItems));
+    }
+    const stack = prerequisites(candidate);
     while (stack.length > 0) {
-      const cur = stack.pop();
-      if (cur === itemId) return true;
-      if (visited.has(cur)) continue;
-      visited.add(cur);
-      const node = getItem(cur);
-      if (node) stack.push(...(node.dependsOn ?? []), ...(node.childIds ?? []));
+      const node = stack.pop();
+      if (!node || visited.has(node.itemId)) continue;
+      if (node.itemId === candidate.itemId) return true;
+      visited.add(node.itemId);
+      stack.push(...prerequisites(node));
     }
     return false;
   }
@@ -589,7 +606,7 @@ export function openAgendaScheduler(dbPath, {
     evictable = true,
     isExternalTrackerIssue = false,
     explicitAdmission = false,
-  } = {}) {
+  } = {}, { resolveThread } = {}) {
     // External forge issues stay external until explicitly admitted into a Thread!
     if (isExternalTrackerIssue && !explicitAdmission) {
       throw makeError('external-issue-not-admitted', 'External forge issues remain external until explicitly admitted into a Thread');
@@ -650,9 +667,6 @@ export function openAgendaScheduler(dbPath, {
     };
     const result = transaction(() => {
       const existing = getItem(id);
-      if (wouldCreateCycle(id, [...deps, ...children])) {
-        throw makeError('dag-cycle', `Admitting "${id}" would introduce a dependency cycle through prerequisites or children`);
-      }
       const activeAutopilot = db.prepare(
         `SELECT COUNT(*) AS cnt FROM agenda_items WHERE mode = 'Autopilot'
          AND status NOT IN (${[...TERMINAL_STATUSES].map(() => '?').join(', ')})`,
@@ -662,9 +676,12 @@ export function openAgendaScheduler(dbPath, {
       if (existing) {
         const currentContract = { requiresLlm: existing.estimatedCostUsd > 0, ...existing };
         const matches = Object.entries(contract).every(([key, value]) => isDeepStrictEqual(currentContract[key] ?? null, value));
-        if (!matches) throw makeError('conflicting-admission', `Agenda item "${id}" already has a different execution contract`);
-        return { item: existing, ...wip, deduplicated: true };
+        if (matches) return { item: existing, ...wip, deduplicated: true };
       }
+      if (wouldCreateCycle(contract, resolveThread)) {
+        throw makeError('dag-cycle', `Admitting "${id}" would introduce a dependency cycle through prerequisites or children`);
+      }
+      if (existing) throw makeError('conflicting-admission', `Agenda item "${id}" already has a different execution contract`);
       const item = saveItem({
         ...contract,
         preemptRequested: false,
@@ -1330,6 +1347,13 @@ export function openAgendaScheduler(dbPath, {
     acceptReviewEvidence({ itemId: item.itemId, reviewerWorker, prHeadSha, resolveAuthor });
   }
 
+  function assertCompletionPredicates(item, resolveThread) {
+    const deps = areDependenciesSatisfied(item, resolveThread);
+    if (!deps.satisfied) throw makeError('dependencies-unsatisfied', 'Execution dependencies are not verified', deps);
+    const children = evaluateChildSuccess(item);
+    if (!children.satisfied) throw makeError('child-success-unsatisfied', 'Required child success predicate is not satisfied', children);
+  }
+
   function completeItem({
     itemId, status = 'verified', actualCostUsd = null, outcome,
     reviewerWorker, prHeadSha, assignmentId, workerId = reviewerWorker?.workerId,
@@ -1381,10 +1405,7 @@ export function openAgendaScheduler(dbPath, {
           const code = item.excludeAuthor ? 'review-evidence-required' : 'execution-not-running';
           throw makeError(code, 'Verified completion requires an active execution assignment and budget reservation');
         }
-        const depCheck = areDependenciesSatisfied(item, resolveThread);
-        if (!depCheck.satisfied) throw makeError('dependencies-unsatisfied', 'Execution dependencies are not verified', depCheck);
-        const children = evaluateChildSuccess(item);
-        if (!children.satisfied) throw makeError('child-success-unsatisfied', 'Required child success predicate is not satisfied', children);
+        assertCompletionPredicates(item, resolveThread);
         if (isNonLlm(item) && elapsedMs(item, nowMs()) >= maxWallClockMs) {
           throw makeError('non-llm-wall-clock-cap-reached', 'Non-LLM work exceeded its active wall-clock limit');
         }
@@ -1409,10 +1430,10 @@ export function openAgendaScheduler(dbPath, {
     }
     const action = retireWorkerFn ?? suspendWorkerFn;
     const unconfirmed = retireWorkerFn ? 'retirement-unconfirmed' : 'suspend-unconfirmed';
-    return finalizeAssignment(completion, action, unconfirmed, fence, resolveAuthor, resolveReviewer);
+    return finalizeAssignment(completion, action, unconfirmed, fence, resolveAuthor, resolveReviewer, resolveThread);
   }
 
-  async function finalizeAssignment({ item, result }, workerAction, unconfirmed, fence, resolveAuthor, resolveReviewer) {
+  async function finalizeAssignment({ item, result }, workerAction, unconfirmed, fence, resolveAuthor, resolveReviewer, resolveThread) {
     transitions.set(item.itemId, item.workerId);
     try {
       await callWorker(workerAction, item, `agenda-${result.status}`, unconfirmed, fence);
@@ -1423,6 +1444,7 @@ export function openAgendaScheduler(dbPath, {
           const { reviewerSessionId, prHeadSha } = result.reviewEvidence;
           verifyAssignedReview(current, resolveReviewer(reviewerSessionId), prHeadSha, resolveAuthor);
         }
+        if (result.status === 'verified') assertCompletionPredicates(current, resolveThread);
         return finishItem(current, result);
       }, fence);
     } finally {

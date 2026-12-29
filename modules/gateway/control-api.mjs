@@ -1899,7 +1899,10 @@ export function createControlPlane({
 
   function finishAgendaExecution(item, status) {
     if (item.executionRevision == null) return;
-    requireForumStore().finishAgendaExecution(item.threadId, item.executionRevision, item.workerId, status);
+    const finished = requireForumStore().finishAgendaExecution(item.threadId, item.executionRevision, item.workerId, status);
+    if (!finished && status === 'verified') {
+      throw new StateStoreError('stale-revision', 'The Forum execution revision or worker no longer matches this Agenda assignment');
+    }
   }
 
   function advanceSessionLifecycle(store, session, assertWriter) {
@@ -4996,7 +4999,7 @@ export function createControlPlane({
           }
           result = sched.admitAgendaItem({
             ...params, mode: thread.mode, executionRevision: thread.executionRevision, dependsOn, contractBudgetUsd: budgetUsd, authorProvenance: null,
-          });
+          }, { resolveThread: resolveAgendaThread });
           if (!result.deduplicated) emitChange('agenda.item.admitted', { itemId: result.item.itemId, backpressure: result.backpressure });
           break;
         }

@@ -134,14 +134,16 @@ export function makeSnapshotStagingPrivate(path, error = makeError) {
   }
 }
 
-function writeDatabaseSnapshot(db, destination) {
+export function writeDatabaseSnapshot(db, destination, { error = makeError, stagingPrefix = '.forum-' } = {}) {
   const path = resolve(destination);
   const dir = dirname(path);
+  assertSafeDatabasePaths(path, error);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const staging = mkdtempSync(join(dir, '.forum-'));
+  assertSafeDatabasePaths(path, error);
+  const staging = mkdtempSync(join(dir, stagingPrefix));
   const temporary = join(staging, 'snapshot');
   try {
-    makeSnapshotStagingPrivate(staging);
+    makeSnapshotStagingPrivate(staging, error);
     db.prepare('VACUUM INTO ?').run(temporary);
     if (process.platform !== 'win32') chmodSync(temporary, 0o600);
     linkSync(temporary, path);
