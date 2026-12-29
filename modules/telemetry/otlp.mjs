@@ -296,14 +296,18 @@ async function inspectOtlpPartialSuccess(res, kind) {
   // Propagate response-body read errors so truncated/disconnected 2xx responses remain retryable.
   const text = typeof res.text === 'function' ? await res.text() : '';
   const trimmed = text.trim();
-  if (!trimmed || !trimmed.startsWith('{')) return null;
+  if (!trimmed) return null;
+  const contentType = typeof res.headers?.get === 'function' ? String(res.headers.get('content-type') || '').toLowerCase() : '';
+  const expectsJson = contentType.includes('json') || trimmed.startsWith('{') || trimmed.startsWith('[');
+  if (!expectsJson) return null;
   let body;
   try {
     body = JSON.parse(trimmed);
-  } catch {
-    return null;
+  } catch (err) {
+    throw new Error(`Malformed JSON in ${kind} telemetry acknowledgement: ${err?.message || 'parse error'}`);
   }
-  const ps = body?.partialSuccess;
+  if (!body || typeof body !== 'object') return null;
+  const ps = body.partialSuccess;
   if (!ps || typeof ps !== 'object') return null;
   const rejected = Number(kind === 'metric' ? ps.rejectedDataPoints : ps.rejectedLogRecords) || 0;
   if (rejected > 0) {
@@ -450,8 +454,12 @@ export async function shipJournalBackfill({
   if (curUnread > (prevLoss.unreadGapCount || 0)) {
     newGaps.push({ reason: 'journal-unread-gaps', delta: curUnread - (prevLoss.unreadGapCount || 0) });
   }
-  // Distinguish routine retention eviction of fully shipped CLOSED prior-day segments from genuine
-  // unshipped evidence loss (any same-day or appendable segment could receive appends after ACK before eviction).
+  // Because local segments remain appendable for backdated records, conservatively report any
+  // vanished tracked segment as potentially unshipped unless the writer recorded a sealed final size
+  // proving both streams acknowledged every byte prior to eviction.
+  const closedFinalSizes = journalState.closedSegmentFinalSizes && typeof journalState.closedSegmentFinalSizes === 'object'
+    ? journalState.closedSegmentFinalSizes
+    : {};
   const allTrackedNames = new Set([...Object.keys(prevMetricOffsets), ...Object.keys(prevLogOffsets)]);
   let vanishedFullyShipped = 0;
   let vanishedUnshipped = 0;
@@ -459,10 +467,9 @@ export async function shipJournalBackfill({
     if (!survivingNames.has(prevName)) {
       const mOff = prevMetricOffsets[prevName] ?? 0;
       const lOff = prevLogOffsets[prevName] ?? 0;
-      const knownSz = prevKnownSizes[prevName];
-      const segDay = prevKnownDays[prevName] || null;
-      const isClosedPriorDay = typeof segDay === 'string' && segDay < todayUtc;
-      if (!Number.isInteger(knownSz) || mOff < knownSz || lOff < knownSz || !isClosedPriorDay) {
+      const sealedSize = closedFinalSizes[prevName];
+      const verifiedFullyShipped = Number.isInteger(sealedSize) && sealedSize >= 0 && mOff >= sealedSize && lOff >= sealedSize;
+      if (!verifiedFullyShipped) {
         vanishedUnshipped++;
         newGaps.push({ segment: prevName, reason: 'missing-unshipped-segment' });
       } else {
@@ -775,7 +782,10 @@ export function evaluateCandidateTelemetryHealth(records, {
   }
   const normCandidateRev = candidateRevision.trim().toLowerCase();
   const safeMinPilots = Number.isInteger(minPilots) && minPilots >= 1 ? minPilots : 1;
-  const windowStartMs = Number.isFinite(sinceMs) ? sinceMs : (nowMs - maxAgeMs);
+  const failureWindowStartMs = Number.isFinite(sinceMs) ? sinceMs : (nowMs - maxAgeMs);
+  // Enforce the freshness cutoff (`maxAgeMs`) independently of `sinceMs` when counting readiness,
+  // while keeping the full declared observation window (`sinceMs`) for failure detection.
+  const readinessCutoffMs = Math.max(nowMs - maxAgeMs, Number.isFinite(sinceMs) ? sinceMs : -Infinity);
 
   const trustedSet = trustedPilots instanceof Set
     ? trustedPilots
@@ -784,6 +794,7 @@ export function evaluateCandidateTelemetryHealth(records, {
   const matching = [];
   const readyPilots = new Set();
   const blockingReasons = [];
+  const schemaGapReasons = [];
 
   for (const rec of (records || [])) {
     if (!rec || typeof rec !== 'object') continue;
@@ -794,10 +805,21 @@ export function evaluateCandidateTelemetryHealth(records, {
     if (candidateSuite && rec.release?.suite !== candidateSuite) continue;
     if (candidateDigest && rec.release?.digest !== candidateDigest) continue;
 
-    // Apply observation-window bounds consistently to BOTH failure and readiness evidence.
+    // Apply observation-window bounds to failure detection; enforce maxAgeMs freshness for readiness.
     const tsMs = typeof rec.ts === 'string' ? Date.parse(rec.ts) : NaN;
-    const isInWindow = Number.isFinite(tsMs) && tsMs >= windowStartMs && tsMs <= nowMs + 300_000;
-    if (!isInWindow) continue;
+    const isInFailureWindow = Number.isFinite(tsMs) && tsMs >= failureWindowStartMs && tsMs <= nowMs + 300_000;
+    if (!isInFailureWindow) continue;
+
+    // Reject unsupported or invalid schemaVersion records as evidence gaps (preserving unversioned records).
+    if (rec.schemaVersion !== undefined) {
+      if (!Number.isInteger(rec.schemaVersion) || rec.schemaVersion < 1 || rec.schemaVersion > TELEMETRY_SCHEMA_VERSION) {
+        schemaGapReasons.push({
+          reason: 'unsupported-telemetry-schema-version',
+          schemaVersion: rec.schemaVersion,
+        });
+        continue;
+      }
+    }
 
     matching.push(rec);
 
@@ -809,6 +831,11 @@ export function evaluateCandidateTelemetryHealth(records, {
         component: rec.component || 'telemetry',
         detail: `Candidate ${normCandidateRev} reported ${rec.outcome || rec.severity || 'failure'} (${rec.eventType || rec.metricName || 'event'})`,
       });
+      continue;
+    }
+
+    // Readiness MUST be fresh within `maxAgeMs` even when `sinceMs` starts earlier!
+    if (tsMs < readinessCutoffMs) {
       continue;
     }
 
@@ -838,7 +865,7 @@ export function evaluateCandidateTelemetryHealth(records, {
     }
   }
 
-  const gapList = Array.isArray(gaps) ? gaps : [];
+  const gapList = [...(Array.isArray(gaps) ? gaps : []), ...schemaGapReasons];
   if (blockingReasons.length > 0) {
     return {
       candidateRevision,

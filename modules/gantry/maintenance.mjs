@@ -3043,18 +3043,24 @@ export function evaluateFleetPromotionGate({
   }
   let telemetryHealth = null;
   if (telemetryEvidence && typeof telemetryEvidence === 'object') {
-    if (!candLower) {
+    const candSuite = typeof telemetryEvidence.candidateSuite === 'string' && telemetryEvidence.candidateSuite.trim()
+      ? telemetryEvidence.candidateSuite.trim()
+      : null;
+    const candDigest = typeof telemetryEvidence.candidateDigest === 'string' && telemetryEvidence.candidateDigest.trim()
+      ? telemetryEvidence.candidateDigest.trim()
+      : null;
+    if (!candLower || !candSuite || !candDigest) {
       blocking.push({
         severity: 'block',
-        code: 'candidate-commit-required',
+        code: 'missing-candidate-artifact-identity',
         component: 'telemetry',
-        detail: 'telemetryEvidence requires a non-empty candidateCommit for exact-artifact promotion gating',
+        detail: 'telemetryEvidence requires non-empty candidateCommit, candidateSuite, and candidateDigest for exact-artifact promotion gating',
       });
     } else {
       telemetryHealth = evaluateCandidateTelemetryHealth(telemetryEvidence.records || [], {
         candidateRevision: candLower,
-        candidateSuite: telemetryEvidence.candidateSuite ?? null,
-        candidateDigest: telemetryEvidence.candidateDigest ?? null,
+        candidateSuite: candSuite,
+        candidateDigest: candDigest,
         track: telemetryEvidence.track ?? 'current',
         minPilots: telemetryEvidence.minPilots ?? 1,
         gaps: telemetryEvidence.gaps || [],
