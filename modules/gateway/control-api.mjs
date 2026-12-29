@@ -509,6 +509,108 @@ export const CONTROL_OPERATIONS = Object.freeze([
     },
   },
   {
+    op: 'routines.register',
+    mcpName: 'routines_register',
+    mutating: true,
+    description: 'Register a Gateway-owned Automated Routine with typed state machine and bounded remediation policy.',
+    inputSchema: {
+      type: 'object',
+      required: ['title'],
+      properties: {
+        routineId: { type: 'string' },
+        title: { type: 'string' },
+        sourceThreadId: { type: 'string' },
+        triggerKind: { type: 'string' },
+        scheduleCron: { type: 'string' },
+        exitCriteria: { type: 'array', items: { type: 'object' } },
+        maxRemediationAttempts: { type: 'integer' },
+        remediationBackoffMs: { type: 'integer' },
+      },
+    },
+  },
+  {
+    op: 'routines.graduate',
+    mcpName: 'routines_graduate_thread',
+    mutating: true,
+    description: 'Graduate an approved exploratory Forum Thread into a Gateway-owned Automated Routine.',
+    inputSchema: {
+      type: 'object',
+      required: ['threadId', 'title'],
+      properties: {
+        threadId: { type: 'string' },
+        title: { type: 'string' },
+        scheduleCron: { type: 'string' },
+        exitCriteria: { type: 'array', items: { type: 'object' } },
+        maxRemediationAttempts: { type: 'integer' },
+      },
+    },
+  },
+  {
+    op: 'routines.startOccurrence',
+    mcpName: 'routines_start_occurrence',
+    mutating: true,
+    description: 'Start a Routine occurrence with a stable logical occurrence ID, strict idempotency, and a fresh AHP session.',
+    inputSchema: {
+      type: 'object',
+      required: ['routineId', 'scheduleSlotKey'],
+      properties: {
+        routineId: { type: 'string' },
+        scheduleSlotKey: { type: 'string' },
+        idempotencyKey: { type: 'string' },
+      },
+    },
+  },
+  {
+    op: 'inbox.upsert',
+    mcpName: 'inbox_upsert_item',
+    mutating: true,
+    description: 'Upsert a projected Slow-Chat Inbox item for a Forum Lens.',
+    inputSchema: {
+      type: 'object',
+      required: ['itemId', 'title'],
+      properties: {
+        itemId: { type: 'string' },
+        lens: { type: 'string', enum: ['operator-inbox', 'automated-routines', 'global-agenda', 'fleet-topology'] },
+        kind: { type: 'string' },
+        priority: { type: 'number' },
+        escalated: { type: 'boolean' },
+        title: { type: 'string' },
+        statusChip: { type: 'string' },
+        threadId: { type: 'string' },
+        routineId: { type: 'string' },
+        cardId: { type: 'string' },
+      },
+    },
+  },
+  {
+    op: 'inbox.query',
+    mcpName: 'inbox_query',
+    mutating: false,
+    description: 'Query a cheap keyset-paginated Slow-Chat Inbox lens with consistent snapshot reload on cursor gap.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        lens: { type: 'string', enum: ['operator-inbox', 'automated-routines', 'global-agenda', 'fleet-topology'] },
+        limit: { type: 'integer' },
+        cursor: { type: 'string' },
+        onlySteeringCards: { type: 'boolean' },
+      },
+    },
+  },
+  {
+    op: 'inbox.advanceSteeringTriage',
+    mcpName: 'inbox_advance_steering_triage',
+    mutating: true,
+    description: 'Complete triage of a pending Steering Card and return the next highest-priority pending Steering Card.',
+    inputSchema: {
+      type: 'object',
+      required: ['answeredCardId'],
+      properties: {
+        answeredCardId: { type: 'string' },
+      },
+    },
+  },
+  {
     op: 'connections.validate',
     mcpName: 'aperture_connections_validate',
     mutating: false,
@@ -587,6 +689,7 @@ export function createControlPlane({
   openHubStream = null,
   statePolicy = {},
   onEvent = null,
+  getRoutinesStore = null,
 }) {
   const sseListeners = new Set();
   const inFlightInstantiations = new Map(); // `${principal}\0${idempotencyKey}` -> Promise<result>
@@ -3012,6 +3115,62 @@ export function createControlPlane({
             reason: typeof params.reason === 'string' ? params.reason : null,
           });
           emitChange('claim.transferred', { fromClaimId: params.claimId, toClaimId: result.claim.claimId, toSessionId: params.toSessionId });
+          break;
+        }
+        case 'routines.register': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing routine mutation');
+          }
+          const rs = typeof getRoutinesStore === 'function' ? getRoutinesStore() : null;
+          if (!rs) throw new StateStoreError('not-found', 'Routines store is not configured on this Gateway Hub');
+          if (!admin) throw new StateStoreError('forbidden', 'routines.register requires operator/admin authority');
+          result = rs.registerRoutine({ ...params, owner: actor.principal });
+          break;
+        }
+        case 'routines.graduate': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing routine graduation');
+          }
+          const rs = typeof getRoutinesStore === 'function' ? getRoutinesStore() : null;
+          if (!rs) throw new StateStoreError('not-found', 'Routines store is not configured on this Gateway Hub');
+          if (!admin) throw new StateStoreError('forbidden', 'routines.graduate requires operator/admin authority');
+          result = rs.graduateThreadToRoutine({ ...params, approvedBy: actor.principal });
+          break;
+        }
+        case 'routines.startOccurrence': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing routine occurrence start');
+          }
+          const rs = typeof getRoutinesStore === 'function' ? getRoutinesStore() : null;
+          if (!rs) throw new StateStoreError('not-found', 'Routines store is not configured on this Gateway Hub');
+          if (!admin) throw new StateStoreError('forbidden', 'routines.startOccurrence requires operator/admin authority');
+          result = await rs.startOccurrence(params);
+          break;
+        }
+        case 'inbox.upsert': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing inbox mutation');
+          }
+          const rs = typeof getRoutinesStore === 'function' ? getRoutinesStore() : null;
+          if (!rs) throw new StateStoreError('not-found', 'Routines/Inbox store is not configured on this Gateway Hub');
+          if (!admin) throw new StateStoreError('forbidden', 'inbox.upsert requires operator/admin authority');
+          result = rs.upsertInboxItem(params);
+          break;
+        }
+        case 'inbox.query': {
+          const rs = typeof getRoutinesStore === 'function' ? getRoutinesStore() : null;
+          if (!rs) throw new StateStoreError('not-found', 'Routines/Inbox store is not configured on this Gateway Hub');
+          result = rs.queryInbox(params);
+          break;
+        }
+        case 'inbox.advanceSteeringTriage': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing inbox triage mutation');
+          }
+          const rs = typeof getRoutinesStore === 'function' ? getRoutinesStore() : null;
+          if (!rs) throw new StateStoreError('not-found', 'Routines/Inbox store is not configured on this Gateway Hub');
+          if (!admin) throw new StateStoreError('forbidden', 'inbox.advanceSteeringTriage requires operator/admin authority');
+          result = rs.advanceSteeringCardTriage(params.answeredCardId);
           break;
         }
         case 'connections.validate': {

@@ -207,6 +207,10 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
     /* Tab 2: Interactive Fleet Topology (Designs A, B, C) */
     #view-topology { flex: 1; min-height: 0; display: none; flex-direction: column; overflow: hidden; }
     #view-topology.active { display: flex; }
+    #view-inbox { flex: 1; min-height: 0; display: none; flex-direction: column; overflow: hidden; padding: 14px 16px; gap: 12px; }
+    #view-inbox.active { display: flex; }
+    .inbox-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+    .inbox-list { flex: 1; min-height: 0; overflow: auto; display: grid; gap: 8px; align-content: start; }
     .topo-bar { padding: 10px 18px; border-bottom: 1px solid var(--border); background: var(--panel); display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; flex-shrink: 0; min-width: 0; }
     .topo-controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0; max-width: 100%; }
     #topo-focus-session { max-width: 100%; min-width: 0; width: min(320px, 100%); text-overflow: ellipsis; }
@@ -276,6 +280,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       <h1>Aperture Workbench</h1>
       <nav class="tabs" aria-label="Workbench views">
         <button type="button" class="tab active" id="tab-workbench">Workspaces &amp; Chat</button>
+        <button type="button" class="tab" id="tab-inbox">Slow-Chat Inbox</button>
         <button type="button" class="tab" id="tab-topology">Topology</button>
         <button type="button" class="tab" id="tab-observatory">Fleet Observatory</button>
       </nav>
@@ -387,6 +392,26 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
         </form>
       </div>
     </main>
+  </div>
+
+  <div id="view-inbox">
+    <div class="inbox-bar">
+      <div class="seg" role="group" aria-label="Forum Lenses">
+        <button type="button" id="lens-operator-inbox" class="active" data-lens="operator-inbox">Operator Inbox</button>
+        <button type="button" id="lens-automated-routines" data-lens="automated-routines">Automated / Routines</button>
+        <button type="button" id="lens-global-agenda" data-lens="global-agenda">Global Agenda</button>
+        <button type="button" id="lens-fleet-topology" data-lens="fleet-topology">Fleet Topology</button>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;">
+        <span id="inbox-snapshot-rev" class="pill">rev 1</span>
+        <button type="button" id="btn-inbox-reload" class="small">Reload Snapshot</button>
+      </div>
+    </div>
+    <div id="inbox-triage-banner" class="card" style="display:none;padding:10px 12px;"></div>
+    <div id="inbox-list" class="inbox-list"></div>
+    <div style="display:flex;justify-content:flex-end;">
+      <button type="button" id="btn-inbox-more" class="small" style="display:none;">Load Next Page</button>
+    </div>
   </div>
 
   <div id="view-topology">
@@ -604,25 +629,77 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
 
     // --- Tab switching ---
     const tabWb = document.getElementById('tab-workbench');
+    const tabInbox = document.getElementById('tab-inbox');
     const tabTopo = document.getElementById('tab-topology');
     const tabObs = document.getElementById('tab-observatory');
     const viewWb = document.getElementById('view-workbench');
+    const viewInbox = document.getElementById('view-inbox');
     const viewTopo = document.getElementById('view-topology');
     const viewObs = document.getElementById('view-observatory');
     let activeTab = uiGet('activeTab', 'workbench');
-    if (!['workbench', 'topology', 'observatory'].includes(activeTab)) activeTab = 'workbench';
+    if (!['workbench', 'inbox', 'topology', 'observatory'].includes(activeTab)) activeTab = 'workbench';
+    let activeLens = uiGet('activeLens', 'operator-inbox');
+    let inboxCursor = null;
+    async function loadInboxPage(reset = true) {
+      const listEl = document.getElementById('inbox-list');
+      const revEl = document.getElementById('inbox-snapshot-rev');
+      const moreBtn = document.getElementById('btn-inbox-more');
+      const bannerEl = document.getElementById('inbox-triage-banner');
+      if (reset) { inboxCursor = null; listEl.replaceChildren(); }
+      if (activeLens === 'fleet-topology') { selectTab('topology'); return; }
+      try {
+        const res = await rpc('inbox.query', { lens: activeLens, limit: 25, ...(inboxCursor ? { cursor: inboxCursor } : {}) });
+        if (res.reloadRequired) {
+          bannerEl.style.display = 'block';
+          bannerEl.textContent = 'Snapshot advanced (' + res.reason + '); reloading consistent Inbox snapshot...';
+          return await loadInboxPage(true);
+        }
+        bannerEl.style.display = 'none';
+        revEl.textContent = 'rev ' + res.snapshotRev;
+        if (reset && res.items.length === 0) {
+          listEl.append(el('div', 'No items in lens "' + activeLens + '".', 'ep-sub'));
+        }
+        for (const it of res.items) {
+          const row = el('div', '', 'entity-pill');
+          row.style.borderLeftColor = it.escalated ? '#f85149' : (it.kind === 'steering-card' ? '#d29922' : '#58a6ff');
+          const top = el('div', '', 'ep-top');
+          top.append(el('span', it.title), el('span', it.statusChip, 'pill ' + (it.escalated ? 'bad' : 'ok')));
+          row.append(top, el('div', it.kind + ' · priority ' + it.priority, 'ep-sub'));
+          listEl.append(row);
+        }
+        inboxCursor = res.nextCursor;
+        moreBtn.style.display = inboxCursor ? 'inline-block' : 'none';
+      } catch (err) {
+        listEl.replaceChildren(el('div', 'Inbox unavailable: ' + err.message, 'ep-sub'));
+      }
+    }
+    document.querySelectorAll('[data-lens]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        activeLens = btn.getAttribute('data-lens') || 'operator-inbox';
+        uiSet('activeLens', activeLens);
+        document.querySelectorAll('[data-lens]').forEach(b => b.classList.toggle('active', b === btn));
+        loadInboxPage(true);
+      });
+    });
+    document.getElementById('btn-inbox-reload').addEventListener('click', () => loadInboxPage(true));
+    document.getElementById('btn-inbox-more').addEventListener('click', () => loadInboxPage(false));
+
     function selectTab(which) {
       activeTab = which;
       uiSet('activeTab', which);
       tabWb.classList.toggle('active', which === 'workbench');
+      tabInbox.classList.toggle('active', which === 'inbox');
       tabTopo.classList.toggle('active', which === 'topology');
       tabObs.classList.toggle('active', which === 'observatory');
       viewWb.classList.toggle('active', which === 'workbench');
+      viewInbox.classList.toggle('active', which === 'inbox');
       viewTopo.classList.toggle('active', which === 'topology');
       viewObs.classList.toggle('active', which === 'observatory');
       if (which === 'topology') renderTopology();
+      if (which === 'inbox') loadInboxPage(true);
     }
     tabWb.addEventListener('click', () => selectTab('workbench'));
+    tabInbox.addEventListener('click', () => selectTab('inbox'));
     tabTopo.addEventListener('click', () => selectTab('topology'));
     tabObs.addEventListener('click', () => selectTab('observatory'));
 
