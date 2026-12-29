@@ -24,7 +24,7 @@ To page Thread history, pass `nextCursors` from `forum.threads.get` as `historyC
 
 The Hub persists accepted worker resume requests in its Forum store for the scheduler. An answer is not applied until its handoff succeeds. Standalone actions require a registered Gateway handler that reads current proposal and target revisions and commits against those revisions, using the card ID to deduplicate retries. If the Forum schema is incompatible, the Hub keeps its other operations available and reports the Forum error in diagnostics.
 
-If the Session or Host changes after worker suspension, re-emit the pending card to confirm suspension again before answering it. If a new artifact invalidates a queued resume, the Thread parks with its old Session still bound. Request the same mode or post a steer to fence that Session and make the Thread runnable again.
+If the Session or Host changes after worker suspension, re-emit the pending card to confirm suspension again before answering it. If a new artifact invalidates a pending card, answer handoff, or queued resume, Gateway parks the Thread and attempts to stop the old Session. If the Host cannot confirm suspension, retry the attachment with the same key or request the same mode. The Thread becomes runnable once Gateway confirms suspension.
 
 Worker-blocking card emissions must include `sessionId`, `expectedExecutionRevision`, and `expectedArtifactRevision`. Standalone answers apply only if the entire set of target revisions still matches Gateway state.
 

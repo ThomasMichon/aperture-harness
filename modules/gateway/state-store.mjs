@@ -1146,7 +1146,7 @@ export function createGatewayStateStore({
     title = undefined,
     metadata = undefined,
     expectedRevision = undefined,
-  }, { forumBound, hostClosed = false } = {}) {
+  }, { forumBound, hostClosed = false, pendingHostCloseIds, compensatedInstantiation = false } = {}) {
     assertWritable();
     assertValidId(sessionId, 'sessionId');
     assertValidEnum(status, SESSION_STATUSES, 'session status');
@@ -1159,6 +1159,8 @@ export function createGatewayStateStore({
       status,
       ...(forumBound !== undefined ? { forumBound } : {}),
       ...(hostClosed && status === 'closed' ? { hostClosedRevision: existing.revision + 1 } : {}),
+      ...(pendingHostCloseIds !== undefined ? { pendingHostCloseIds } : {}),
+      ...(compensatedInstantiation && status === 'closed' ? { compensatedInstantiationRevision: existing.revision + 1 } : {}),
       ...(activity !== undefined ? { activity: activity === null ? null : String(activity) } : {}),
       ...(title !== undefined ? { title: String(title) } : {}),
       ...(metadata !== undefined ? { metadata: assertBoundedJson(metadata, 'metadata') } : {}),

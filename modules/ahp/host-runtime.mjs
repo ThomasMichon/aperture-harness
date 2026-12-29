@@ -888,9 +888,10 @@ function buildControlToolsForSession({
   }));
 }
 
-export function createHostSessionLifecycle() {
+export function createHostSessionLifecycle({ maxTerminalEntries = 1024 } = {}) {
   const locks = new Map();
   const suspended = new Set();
+  const terminal = new Set();
 
   async function withSessionLifecycleLock(sessionId, fn) {
     const previous = locks.get(sessionId) || Promise.resolve();
@@ -906,15 +907,21 @@ export function createHostSessionLifecycle() {
   return {
     run: withSessionLifecycleLock,
     pendingSessionIds: () => [...locks.keys()],
-    restore: (sessionId, fn, explicit = false) => withSessionLifecycleLock(sessionId, async () => {
-      if (!explicit && suspended.has(sessionId)) return null;
+    restore: (sessionId, fn, explicit = false, freshCreate = false) => withSessionLifecycleLock(sessionId, async () => {
+      if ((!explicit && suspended.has(sessionId)) || (!freshCreate && terminal.has(sessionId))) return null;
       const result = await fn();
       if (explicit && result && result.ok !== false) suspended.delete(sessionId);
+      if (freshCreate && result?.ok) terminal.delete(sessionId);
       return result;
     }),
-    suspend: (sessionId, fn) => withSessionLifecycleLock(sessionId, async () => {
+    suspend: (sessionId, fn, closed = false) => withSessionLifecycleLock(sessionId, async () => {
       const result = await fn();
-      if (result?.ok) suspended.add(sessionId);
+      if (result?.ok && closed) {
+        suspended.delete(sessionId);
+        terminal.delete(sessionId);
+        terminal.add(sessionId);
+        if (terminal.size > maxTerminalEntries) terminal.delete(terminal.values().next().value);
+      } else if (result?.ok && !terminal.has(sessionId)) suspended.add(sessionId);
       return result;
     }),
   };
@@ -1241,22 +1248,21 @@ export async function startProductionAhpHost({
         allowCreatingNewSessions: true,
         createSession: async ({ config }) => {
           if (hostDraining) throw new Error('Host is draining');
-          const session = await createManagedSession({ sessionId: `sess-${randomUUID()}`, config });
-          try {
-            await controlClient.call('sessions.registerNative', { hostId, sessionId: session.sessionId });
-            return session;
-          } catch (err) {
-            await sessionLifecycle.suspend(session.sessionId, async () => {
+          const sessionId = `sess-${randomUUID()}`;
+          return sessionLifecycle.run(sessionId, async () => {
+            if (hostDraining) throw new Error('Host is draining');
+            const session = await createManagedSession({ sessionId, config });
+            try {
+              await controlClient.call('sessions.registerNative', { hostId, sessionId });
+              return session;
+            } catch (err) {
               try {
                 await session.destroy();
-                sessionCache.delete(session.sessionId);
-                return { ok: true };
-              } catch {
-                return { ok: false };
-              }
-            });
-            throw err;
-          }
+                sessionCache.delete(sessionId);
+              } catch {}
+              throw err;
+            }
+          });
         },
         resumeSession: async ({ sessionId, config }) => (await resumeManagedSession(sessionId, { config, publish: false, checkCentralOwnership: true })).session,
         onExit: exit => log({ event: 'ahp-host-exit', hostId, exit }),
@@ -1359,6 +1365,7 @@ export async function startProductionAhpHost({
       }
       if (req.op === 'host.drain') {
         hostDraining = true;
+        log({ event: 'host-drain-started', hostId });
         const waitIdleMs = Number.isFinite(Number(req.waitIdleMs)) ? Math.max(100, Number(req.waitIdleMs)) : 30_000;
         let timedOut = false;
         if (activeSendPromises.size > 0) {
@@ -1439,7 +1446,8 @@ export async function startProductionAhpHost({
           return { ok: true, sessionId: sess.sessionId, sessionUri };
         };
         const explicitSid = typeof req.sessionId === 'string' && req.sessionId.trim() ? req.sessionId.trim() : null;
-        const result = explicitSid ? await sessionLifecycle.restore(explicitSid, runCreate) : await runCreate();
+        const result = explicitSid
+          ? await sessionLifecycle.restore(explicitSid, runCreate, false, req.recreateCompensated === true) : await runCreate();
         return result || { ok: false, code: 'session-suspended', message: 'Session is suspended; resume it through Gateway' };
       }
       if (req.op === 'session.suspend') {
@@ -1518,7 +1526,7 @@ export async function startProductionAhpHost({
         return await sessionLifecycle.suspend(targetSid, async () => {
           const rec = sessionCache.get(targetSid);
           if (rec) {
-            try { await rec.session?.destroy?.(); }
+            try { await rec.session.destroy(); }
             catch (err) {
               return { ok: false, code: 'close-failed', message: `Failed to close session "${targetSid}": ${err?.message || String(err)}` };
             }
@@ -1526,7 +1534,7 @@ export async function startProductionAhpHost({
           }
           log({ event: 'host-session-closed', hostId, sessionId: targetSid });
           return { ok: true, sessionId: targetSid, closed: true };
-        });
+        }, true);
       }
       if (req.op === 'session.send' || req.op === 'session.transcript') {
         const sid = typeof req.sessionId === 'string' ? req.sessionId.trim() : '';

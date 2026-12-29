@@ -728,6 +728,14 @@ export function openForumStore(dbPath, {
     return row ? JSON.parse(String(row.doc_json)) : null;
   }
 
+  function hasOutstandingCards(threadId) {
+    return Boolean(db.prepare(`
+      SELECT 1 FROM forum_steering_cards WHERE thread_id = ? AND
+        (status = 'pending' OR (status = 'answered' AND json_extract(doc_json, '$.handoffPending') = 1))
+      LIMIT 1
+    `).get(threadId));
+  }
+
   /**
    * Records a typed input (`reply`, `steer`, `approval`, `external-evidence`) durably on a Thread:
    * - `reply`: conversation only; NEVER grants authority, promotes execution mode, or reopens completed execution!
@@ -798,7 +806,7 @@ export function openForumStore(dbPath, {
         }
       } else if (inputType === 'approval') {
         // Explicit operator approval binds to current (executionRevision, artifactRevision).
-        if (nextConvStatus === 'awaiting-operator') nextConvStatus = 'triaged';
+        if (nextConvStatus === 'awaiting-operator' && !hasOutstandingCards(thr.threadId)) nextConvStatus = 'triaged';
       }
 
       const thread = {
@@ -1021,6 +1029,7 @@ export function openForumStore(dbPath, {
       } catch (err) {
         detail = err?.message || String(err);
       }
+
       return transaction(() => {
         const latest = getThread(threadId);
         if (!matchesFence(latest)) return resultFor(latest);
@@ -1038,6 +1047,12 @@ export function openForumStore(dbPath, {
         }));
       });
     });
+  }
+
+  function retryWriterFence(threadId, stopActiveWritersFn) {
+    const thread = getThread(threadId);
+    if (!thread) throw makeError('not-found', `Forum thread not found: ${threadId}`);
+    return finishWriterFence(thread, stopActiveWritersFn);
   }
 
   /**
@@ -1126,6 +1141,8 @@ export function openForumStore(dbPath, {
       const resume = bumpArtifactRevision && db.prepare('SELECT doc_json FROM forum_steering_resumes WHERE thread_id = ?').get(thr.threadId);
       const invalidatedResume = resume && JSON.parse(resume.doc_json).artifactRevision !== null;
       if (invalidatedResume) db.prepare('DELETE FROM forum_steering_resumes WHERE thread_id = ?').run(thr.threadId);
+      const invalidatedCards = bumpArtifactRevision && invalidateArtifactBoundCards(thr, nowIso);
+      const fenceWorker = invalidatedResume || invalidatedCards;
       const thread = saveThread({
         ...thr,
         artifactRevision: nextArtRev,
@@ -1136,9 +1153,10 @@ export function openForumStore(dbPath, {
           statusChip: 'Artifact changed · awaiting evaluation',
         } : {}),
         ...(cleanStatus ? { statusChip: cleanStatus } : {}),
-        ...(invalidatedResume ? {
+        ...(fenceWorker ? {
           ...revokeWriters(thr, nowIso, { reason: 'artifact-changed-after-steering', previousMode: thr.mode, runnableAfterStop: true }),
           executionStatus: 'parked',
+          ...(thr.conversationStatus === 'awaiting-operator' && !hasOutstandingCards(thr.threadId) ? { conversationStatus: 'triaged' } : {}),
           statusChip: 'Artifact changed · confirm worker suspension to requeue',
         } : {}),
         updatedAt: nowIso,
@@ -1147,6 +1165,30 @@ export function openForumStore(dbPath, {
     });
     if (!replayed) emit('forum.attachment.added', { threadId, attachmentId: result.attachment.attachmentId, sha256: result.attachment.sha256 });
     return result;
+  }
+
+  function invalidateArtifactBoundCards(thread, nowIso) {
+    if (!thread.activeSessionId || !['blocked-on-steer', 'queued'].includes(thread.executionStatus)) return false;
+    const rows = db.prepare(`
+      SELECT doc_json FROM forum_steering_cards WHERE thread_id = ? AND kind = 'worker-blocking'
+        AND execution_revision = ? AND artifact_revision <= ? AND session_id = ?
+        AND (status = 'pending' OR status = 'answered')
+    `).all(thread.threadId, thread.executionRevision, thread.artifactRevision, thread.activeSessionId);
+    let invalidated = false;
+    const staleReason = 'artifactRevision-mismatch';
+    for (const row of rows) {
+      const card = JSON.parse(row.doc_json);
+      if (card.status === 'answered' && !card.handoffPending) {
+        // A remote resume queue can also have an accepted answer without a local outbox row.
+        if (thread.executionStatus === 'queued' && card.artifactRevision === thread.artifactRevision && card.answer?.applied) invalidated = true;
+        continue;
+      }
+      invalidated = true;
+      const answer = card.answer ? { ...card.answer, applied: false, staleReason } : null;
+      saveCard({ ...card, status: 'stale', staleReason, answer, handoffPending: false, updatedAt: nowIso });
+      if (answer) updateCardAnswerHistory(card, answer, staleReason);
+    }
+    return invalidated;
   }
 
   /**
@@ -1489,16 +1531,8 @@ export function openForumStore(dbPath, {
           ...(commitResult != null && !staleReason ? { commitResult } : {}),
           updatedAt: nowIso,
         });
-        const record = db.prepare('SELECT doc_json FROM forum_inputs WHERE input_id = ?').get(latest.answerInputId);
-        if (record) {
-          const input = { ...JSON.parse(record.doc_json), body: cardAnswerBody(latest, staleReason), payload: { cardId, kind: latest.kind, ...answer } };
-          db.prepare('UPDATE forum_inputs SET doc_json = ? WHERE input_id = ?').run(JSON.stringify(input), latest.answerInputId);
-        }
-        const awaitingCards = thr.conversationStatus === 'awaiting-operator' && db.prepare(`
-          SELECT 1 FROM forum_steering_cards WHERE thread_id = ? AND
-            (status = 'pending' OR (status = 'answered' AND json_extract(doc_json, '$.handoffPending') = 1))
-          LIMIT 1
-        `).get(thr.threadId);
+        updateCardAnswerHistory(latest, answer, staleReason);
+        const awaitingCards = thr.conversationStatus === 'awaiting-operator' && hasOutstandingCards(thr.threadId);
         if (!staleReason) saveThread({
           ...thr,
           conversationStatus: thr.conversationStatus === 'awaiting-operator' && !awaitingCards ? 'triaged' : thr.conversationStatus,
@@ -1518,6 +1552,17 @@ export function openForumStore(dbPath, {
 
   function cardAnswerBody(card, staleReason) {
     return `Answered Steering Card "${card.title}"${staleReason ? ` (recorded only — stale: ${staleReason})` : ''}`;
+  }
+
+  function updateCardAnswerHistory(card, answer, staleReason) {
+    const record = db.prepare('SELECT doc_json FROM forum_inputs WHERE input_id = ?').get(card.answerInputId);
+    if (!record) return;
+    const input = {
+      ...JSON.parse(record.doc_json),
+      body: cardAnswerBody(card, staleReason),
+      payload: { cardId: card.cardId, kind: card.kind, ...answer },
+    };
+    db.prepare('UPDATE forum_inputs SET doc_json = ? WHERE input_id = ?').run(JSON.stringify(input), card.answerInputId);
   }
 
   function cardAnswerResult(card) {
@@ -1591,6 +1636,7 @@ export function openForumStore(dbPath, {
     admitExecutionContract,
     setThreadMode,
     recordDeliverableVerification,
+    retryWriterFence,
     attachSanitizedExecutionArtifact,
     emitSteeringCard,
     getSteeringCard,

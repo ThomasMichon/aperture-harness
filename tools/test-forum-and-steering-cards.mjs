@@ -36,6 +36,24 @@ async function callOp(cp, op, params, actor) {
   return res.result;
 }
 
+function localRpcProvider(respond) {
+  return async route => {
+    let onData;
+    return {
+      ok: true,
+      stream: {
+        onData(fn) { onData = fn; },
+        onClose() {},
+        end() {},
+        write(chunk) {
+          const result = respond(JSON.parse(chunk.toString('utf8')), route);
+          onData(Buffer.from(`${JSON.stringify(result)}\n`));
+        },
+      },
+    };
+  };
+}
+
 test('Host waits for restoration before acknowledging suspension and skips stale restores', async () => {
   const lifecycle = createHostSessionLifecycle();
   const restoring = Promise.withResolvers();
@@ -60,6 +78,18 @@ test('Host waits for restoration before acknowledging suspension and skips stale
   assert.equal(await lifecycle.restore('worker', () => assert.fail('Stale restore restarted the worker')), null);
   assert.equal((await lifecycle.restore('worker', () => ({ ok: true }), true)).ok, true);
   assert.equal(await lifecycle.restore('worker', () => 'current'), 'current');
+});
+
+test('Terminal tombstones are bounded and only compensated creates can clear them', async () => {
+  const lifecycle = createHostSessionLifecycle({ maxTerminalEntries: 1 });
+  const confirm = () => ({ ok: true });
+  await lifecycle.suspend('ordinary', confirm);
+  await lifecycle.suspend('old', confirm, true);
+  await lifecycle.suspend('recent', confirm, true);
+  assert.deepEqual(await lifecycle.restore('old', confirm), { ok: true });
+  assert.equal(await lifecycle.restore('recent', () => assert.fail('Unapproved terminal reuse')), null);
+  assert.equal(await lifecycle.restore('ordinary', () => assert.fail('Fresh-create authority must not lift an ordinary suspension'), false, true), null);
+  assert.deepEqual(await lifecycle.restore('recent', confirm, false, true), { ok: true });
 });
 
 test('[os-boundary] Host resumes uncached and cached Sessions, rehydrates on startup, and reconnects native Sessions', { timeout: 5000 }, async t => {
@@ -87,9 +117,12 @@ test('[os-boundary] Host resumes uncached and cached Sessions, rehydrates on sta
     await hub.close();
   });
   const rehydrated = Promise.withResolvers();
+  const hostDrainStarted = Promise.withResolvers();
   const resumed = [];
+  const disconnected = [];
+  let nativeCreateGate;
   let callbacks;
-  const makeSession = sessionId => ({ sessionId, async disconnect() {}, async destroy() {} });
+  const makeSession = sessionId => ({ sessionId, async disconnect() { disconnected.push(sessionId); }, async destroy() {} });
   await connector.start();
   const dir = makeTmp('forum-ahp-');
   runtime = await startProductionAhpHost({
@@ -102,13 +135,22 @@ test('[os-boundary] Host resumes uncached and cached Sessions, rehydrates on sta
           callbacks = options;
           return { url: 'http://127.0.0.1:1', async publishSession() {}, async dispose() {} };
         }
-        async createSession({ sessionId }) { return makeSession(sessionId); }
+        async createSession({ sessionId }) {
+          if (nativeCreateGate) {
+            nativeCreateGate.started.resolve(sessionId);
+            await nativeCreateGate.finish.promise;
+          }
+          return makeSession(sessionId);
+        }
         async resumeSession(sessionId) { resumed.push(sessionId); return makeSession(sessionId); }
       },
       RuntimeConnection: { forDefault() {} },
       defineTool: (_name, definition) => definition,
     }),
-    onLog(event) { if (event.event === 'host-session-rehydrated' && event.sessionId === 'boot-session') rehydrated.resolve(); },
+    onLog(event) {
+      if (event.event === 'host-session-rehydrated' && event.sessionId === 'boot-session') rehydrated.resolve();
+      if (event.event === 'host-drain-started') hostDrainStarted.resolve();
+    },
   });
   await rehydrated.promise;
   const ctrl = createGatewayControlClient({ connector });
@@ -120,6 +162,17 @@ test('[os-boundary] Host resumes uncached and cached Sessions, rehydrates on sta
   const native = await callbacks.createSession({ config: {} });
   assert.equal(stateStore.getSession(native.sessionId).metadata.hostId, 'host');
   assert.equal(await callbacks.resumeSession({ sessionId: native.sessionId }), native);
+
+  nativeCreateGate = { started: Promise.withResolvers(), finish: Promise.withResolvers() };
+  const creating = callbacks.createSession({ config: {} });
+  const nativeId = await nativeCreateGate.started.promise;
+  const drain = ctrl.call('rollout.pause', { hostId: 'host', waitIdleMs: 500 });
+  await hostDrainStarted.promise;
+  nativeCreateGate.finish.resolve();
+  await creating;
+  await drain;
+  assert.ok(disconnected.includes(nativeId));
+  assert.equal(stateStore.getSession(nativeId).status, 'suspended');
 });
 
 test('[os-boundary] Forum snapshots use private staging and publish without replacing the destination', t => {
@@ -396,13 +449,168 @@ test('Steering Card listing paginates and answering one card leaves other decisi
   const last = await callOp(cp, 'forum.steeringCards.list', { threadId, limit: 2, cursor: first.nextCursor, status: 'pending' }, actor);
   assert.deepEqual(last.cards.map(card => card.cardId), ids.slice(2));
   assert.equal(last.nextCursor, null);
+  const approval = await callOp(cp, 'forum.threads.postInput', {
+    threadId, inputType: 'approval', body: 'Proceed with current contract', expectedExecutionRevision: 1, expectedArtifactRevision: 1,
+  }, actor);
+  assert.equal(approval.thread.conversationStatus, 'awaiting-operator');
   assert.equal((await cp.dispatch({ op: 'forum.steeringCards.list', params: { limit: 101 } }, actor)).code, 'invalid-input');
   const answer = (cardId, confirm) => ({ op: 'forum.steeringCards.answer', params: { cardId, answers: { confirm } } });
   assert.equal((await cp.dispatch(answer(ids[0], true), actor)).result.thread.conversationStatus, 'awaiting-operator');
   assert.equal((await cp.dispatch(answer(ids[1], false), actor)).ok, false);
   assert.equal((await cp.dispatch(answer(ids[2], true), actor)).result.thread.conversationStatus, 'awaiting-operator');
+  const waitingHandoff = await callOp(cp, 'forum.threads.postInput', {
+    threadId, inputType: 'approval', body: 'Approval is separate from the answer', expectedExecutionRevision: 1, expectedArtifactRevision: 1,
+  }, actor);
+  assert.equal(waitingHandoff.thread.conversationStatus, 'awaiting-operator');
   failHandoff = false;
   assert.equal((await cp.dispatch(answer(ids[1], false), actor)).result.thread.conversationStatus, 'triaged');
+});
+
+test('Instantiation rolls back using the Host control service and retries only confirmed compensations', async t => {
+  const stateStore = createGatewayStateStore();
+  t.after(() => stateStore.close());
+  stateStore.upsertHost({ hostId: 'host', machineId: 'host', metadata: { controlService: 'host-control' } });
+  stateStore.upsertVenueSource({ sourceId: 'source', machineId: 'host' });
+  stateStore.upsertVenue({ venueId: 'venue', sourceId: 'source', machineId: 'host', prefix: 'sample' });
+  const lifecycle = createHostSessionLifecycle();
+  const actor = { principal: 'operator', roles: ['admin'] };
+  const operations = [];
+  let rejectAttach = true;
+  const cp = createControlPlane({
+    stateStore, listLiveProviders: () => [{ machineId: 'host' }],
+    openHubStream: async route => {
+      let onData;
+      return { ok: true, stream: {
+        onData(fn) { onData = fn; }, onClose() {}, end() {},
+        write(chunk) {
+          const req = JSON.parse(chunk.toString());
+          operations.push([route.service, req.op, req.recreateCompensated]);
+          const respond = async () => {
+            if (req.op === 'session.create') {
+              return await lifecycle.restore(req.sessionId, () => ({ ok: true, sessionId: req.sessionId }), false, req.recreateCompensated === true)
+                || { ok: false, code: 'session-suspended' };
+            }
+            if (req.op === 'session.close') {
+              return lifecycle.suspend(req.sessionId, () => ({ ok: true, sessionId: req.sessionId, closed: true }), true);
+            }
+            if (req.op === 'venue.attach') return { ok: !rejectAttach };
+            return { ok: true };
+          };
+          respond().then(result => onData(Buffer.from(`${JSON.stringify(result)}\n`)));
+        },
+      } };
+    },
+  });
+  const params = { hostId: 'host', sessionId: 'retry-session', idempotencyKey: 'same-session', venueIds: ['venue'] };
+  const failed = await cp.dispatch({ op: 'sessions.instantiate', params }, actor);
+  assert.equal(failed.code, 'venue-attach-rejected');
+  assert.equal(stateStore.getSession('retry-session').status, 'closed');
+  assert.ok(operations.some(([service, op]) => service === 'host-control' && op === 'session.close'));
+  rejectAttach = false;
+  const retried = await callOp(cp, 'sessions.instantiate', params, actor);
+  assert.equal(retried.session.status, 'active');
+  assert.equal(retried.attachments[0].status, 'attached');
+  assert.deepEqual(operations.filter(([, op]) => op === 'session.create').map(([, , approved]) => approved), [undefined, true]);
+  stateStore.upsertSession({
+    sessionId: 'ordinary', machineId: 'host', status: 'closed',
+    metadata: { hostId: 'host', instantiationFailed: true, cleanupPending: false },
+  });
+  assert.equal((await cp.dispatch({ op: 'sessions.instantiate', params: { hostId: 'host', sessionId: 'ordinary' } }, actor)).code, 'conflict');
+});
+
+test('Forced close retains the interrupted migration target until every Host confirms', async t => {
+  const stateStore = createGatewayStateStore();
+  const forum = openForumStore(':memory:');
+  t.after(() => { forum.close(); stateStore.close(); });
+  for (const hostId of ['source', 'target']) stateStore.upsertHost({ hostId, machineId: hostId });
+  stateStore.upsertSession({
+    sessionId: 'worker', machineId: 'source',
+    metadata: { hostId: 'source', pendingMigrationTargetHostId: 'target', migrationStateTransferred: true },
+  });
+  const { threadId } = forum.createThread({ title: 'Interrupted migration', mode: 'Autopilot' });
+  forum.admitExecutionContract({ threadId, activeSessionId: 'worker' });
+  const confirmed = [];
+  let targetAvailable = false;
+  const cp = createControlPlane({
+    stateStore, getForumStore: () => forum,
+    listLiveProviders: ({ machineId }) => machineId === 'target' && !targetAvailable ? []
+      : [{ machineId, generation: 1, registrationId: machineId }],
+    openHubStream: localRpcProvider((req, route) => {
+      confirmed.push(route.machineId);
+      return { ok: true, sessionId: req.sessionId, closed: true };
+    }),
+  });
+  const actor = { principal: 'operator', roles: ['admin'] };
+  const closed = await callOp(cp, 'sessions.close', { sessionId: 'worker', force: true, reason: 'Interrupted migration' }, actor);
+  assert.equal(closed.hostClosed, false);
+  assert.equal(closed.session.metadata.pendingMigrationTargetHostId, 'target');
+  const downgrade = { threadId, mode: 'Plan' };
+  const waiting = await callOp(cp, 'forum.threads.setMode', downgrade, actor);
+  assert.equal(waiting.writersStopped, false);
+  assert.equal(waiting.thread.activeSessionId, 'worker');
+  assert.deepEqual(confirmed, ['source']);
+  targetAvailable = true;
+  const settled = await callOp(cp, 'forum.threads.setMode', downgrade, actor);
+  assert.deepEqual(confirmed, ['source', 'target']);
+  assert.equal(settled.writersStopped, true);
+  assert.equal(settled.thread.activeSessionId, null);
+  assert.equal(settled.thread.custodyRetained, true);
+  assert.equal(stateStore.getSession('worker').metadata.pendingMigrationTargetHostId, null);
+});
+
+test('Artifact changes fence pending, failed, and queued steering before the worker can continue', async t => {
+  for (const phase of ['pending', 'failed-handoff', 'queued']) {
+    const stateStore = createGatewayStateStore();
+    const forum = openForumStore(':memory:');
+    t.after(() => { forum.close(); stateStore.close(); });
+    stateStore.upsertHost({ hostId: 'host', machineId: 'host' });
+    stateStore.upsertSession({ sessionId: 'worker', machineId: 'host', metadata: { hostId: 'host' } });
+    const { threadId } = forum.createThread({ title: phase, mode: 'Autopilot' });
+    forum.admitExecutionContract({ threadId, activeSessionId: 'worker' });
+    const { card: { cardId } } = await forum.emitSteeringCard({ threadId, ...cardDetails, ...boundCard('worker'), suspendWorkerFn: () => true });
+    if (phase !== 'pending') {
+      const request = {
+        cardId, answers: { confirm: true },
+        queueResumeFn: phase === 'queued' ? forum.queueSteeringResume : () => false,
+      };
+      if (phase === 'queued') await forum.answerSteeringCard(request);
+      else await assert.rejects(() => forum.answerSteeringCard(request), { code: 'resume-unavailable' });
+    }
+    const actor = { principal: 'operator', roles: ['admin'] };
+    let hostConfirmed = phase !== 'failed-handoff';
+    let stops = 0;
+    const cp = createControlPlane({
+      stateStore, getForumStore: () => forum,
+      listLiveProviders: () => [{ machineId: 'host', generation: 1, registrationId: 'host' }],
+      openHubStream: localRpcProvider(req => {
+        assert.equal(req.op, 'session.suspend');
+        stops += 1;
+        assert.equal(forum.getThread(threadId).quiescenceState, 'pending-quiescence');
+        return { ok: true, sessionId: req.sessionId, suspended: hostConfirmed };
+      }),
+    });
+    const artifact = {
+      threadId, executionRevision: 1, artifactRevision: 1, payload: { summary: 'Updated evidence' },
+      bumpArtifactRevision: true, idempotencyKey: 'evidence',
+    };
+    const updated = await callOp(cp, 'forum.threads.attachArtifact', artifact, actor);
+    assert.equal(stops, 1);
+    assert.equal(updated.thread.custodyRetained, true);
+    assert.equal(updated.thread.executionStatus, phase === 'failed-handoff' ? 'parked' : 'queued');
+    assert.equal(forum.getSteeringCard(cardId).handoffPending, false);
+    assert.equal(forum.listSteeringResumes().length, 0);
+    if (phase !== 'queued') assert.equal(forum.getSteeringCard(cardId).status, 'stale');
+    if (phase === 'failed-handoff') {
+      const storedAnswer = forum.listInputs(threadId).find(item => item.payload?.cardId === cardId);
+      assert.equal(storedAnswer.payload.staleReason, 'artifactRevision-mismatch');
+      hostConfirmed = true;
+      const retried = await callOp(cp, 'forum.threads.attachArtifact', artifact, actor);
+      assert.equal(retried.thread.executionStatus, 'queued');
+      assert.equal(retried.thread.activeSessionId, null);
+      assert.equal(forum.listAttachments(threadId).length, 1);
+      assert.equal(stops, 2);
+    }
+  }
 });
 
 describe('Phase 9.1 Forum Threads, Typed Inputs, Execution Contracts, Mode Fencing & Steering Cards', () => {

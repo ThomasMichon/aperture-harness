@@ -1151,6 +1151,56 @@ export function createControlPlane({
     return Boolean(card.suspensionBinding && card.suspensionBinding === currentSuspensionBinding(store, store.getSession(card.sessionId)));
   }
 
+  function closeTargetIds(session) {
+    const persisted = session.pendingHostCloseIds;
+    if (persisted?.length) return persisted;
+    return [...new Set([session.metadata?.hostId, session.metadata?.pendingMigrationTargetHostId]
+      .filter(id => typeof id === 'string' && id.trim()).map(id => id.trim()))];
+  }
+
+  async function closeSessionHosts(store, session, actor, admin, targetIds) {
+    const confirmed = new Map();
+    const errors = new Map();
+    for (const id of targetIds) {
+      const host = store.getHost(id);
+      if (!host) continue;
+      assertMachineAuthorized(host.machineId, actor, admin);
+      assertOwnedOrAdmin(host, actor, admin, `host "${id}"`);
+      const target = suspensionHost(store, { ...session, machineId: host.machineId, metadata: { hostId: id } });
+      if (!target) continue;
+      const ack = await requestProviderJsonRpc({
+        ...target, actor, request: { op: 'session.close', sessionId: session.sessionId }, timeoutMs: 4000,
+      });
+      if (ack.ok && ack.closed === true && ack.sessionId === session.sessionId) confirmed.set(id, target);
+      else errors.set(id, ack);
+    }
+    const current = store.getSession(session.sessionId);
+    if (current?.revision !== session.revision) {
+      throw new StateStoreError('conflict', 'Session changed while closing its Hosts; retry to confirm');
+    }
+    const remaining = targetIds.filter(id => {
+      const target = confirmed.get(id);
+      return !target || suspensionHost(store, {
+        ...current, machineId: target.machineId, metadata: { hostId: id },
+      })?.identity !== target.identity;
+    });
+    return { remaining, errors };
+  }
+
+  async function reconcileClosedHosts(store, session, actor, admin) {
+    if (session.hostClosedRevision === session.revision) return { session, hostClosed: true };
+    const ids = closeTargetIds(session);
+    if (!ids.length) return { session, hostClosed: false };
+    const { remaining } = await closeSessionHosts(store, session, actor, admin, ids);
+    const hostClosed = remaining.length === 0;
+    const metadata = { ...session.metadata };
+    if (!remaining.includes(metadata.pendingMigrationTargetHostId)) metadata.pendingMigrationTargetHostId = null;
+    const updated = store.updateSessionStatus(session.sessionId, {
+      status: 'closed', metadata, expectedRevision: session.revision,
+    }, { hostClosed, pendingHostCloseIds: remaining });
+    return { session: updated, hostClosed };
+  }
+
   function suspensionHost(store, session) {
     const metadata = session.metadata ?? {};
     const hostId = Object.hasOwn(metadata, 'hostId') && typeof metadata.hostId === 'string' ? metadata.hostId.trim() : '';
@@ -1537,15 +1587,22 @@ export function createControlPlane({
               ? `sess-${createHash('sha256').update(`${actor.principal}:${host.hostId}:${idemKey}`).digest('hex').slice(0, 12)}`
               : null
           );
+          const hostControlService = typeof host.metadata?.controlService === 'string' && host.metadata.controlService.trim()
+            ? host.metadata.controlService.trim() : host.service;
 
           const runInstantiation = async () => {
             const cachedAfterQueue = findCachedByIdem();
             if (cachedAfterQueue) return cachedAfterQueue;
 
             const preExistingSession = deterministicSessionId ? store.getSession(deterministicSessionId) : null;
+            const recreateCompensated = preExistingSession?.status === 'closed'
+              && preExistingSession.compensatedInstantiationRevision === preExistingSession.revision;
             if (preExistingSession) {
               assertOwnedOrAdmin(preExistingSession, actor, admin, `session "${deterministicSessionId}"`);
               assertForumWorkerAuthority(deterministicSessionId);
+              if (!recreateCompensated && ['closed', 'draining', 'suspended'].includes(preExistingSession.status)) {
+                throw new StateStoreError('conflict', `Session "${deterministicSessionId}" is ${preExistingSession.status} and cannot be instantiated`);
+              }
               if (preExistingSession.metadata?.pendingMigrationTargetHostId) {
                 throw new StateStoreError(
                   'conflict',
@@ -1584,9 +1641,6 @@ export function createControlPlane({
               seenPrefixes.add(v.prefix);
             }
 
-            const hostControlService = typeof host.metadata?.controlService === 'string' && host.metadata.controlService.trim()
-              ? host.metadata.controlService.trim()
-              : host.service;
             const hostReply = await requestProviderJsonRpc({
               service: hostControlService,
               role: host.role,
@@ -1599,6 +1653,7 @@ export function createControlPlane({
                 title: typeof params.title === 'string' && params.title.trim() ? params.title.trim() : `Session on ${host.hostId}`,
                 model: typeof params.model === 'string' ? params.model : null,
                 owner: actor.principal,
+                ...(recreateCompensated ? { recreateCompensated: true } : {}),
               },
               timeoutMs: 5000,
             });
@@ -1634,7 +1689,8 @@ export function createControlPlane({
               }
             }
             // Treat a previously failed+closed instantiation as a fresh Host runtime creation so retries reset cleanly!
-            const isCompensatedRetry = Boolean(existingAfterAck?.metadata?.instantiationFailed && existingAfterAck?.status === 'closed');
+            const isCompensatedRetry = existingAfterAck?.status === 'closed'
+              && existingAfterAck.compensatedInstantiationRevision === existingAfterAck.revision;
             const createdHostSession = !existingAfterAck || isCompensatedRetry;
             const prevSessionStatus = isCompensatedRetry ? null : (existingAfterAck?.status || null);
             const preExistingVenueIds = new Set(
@@ -1792,7 +1848,7 @@ export function createControlPlane({
                   request: { op: 'session.close', sessionId },
                   timeoutMs: 2000,
                 });
-                if (!hostCloseAck.ok) cleanupPending = true;
+                if (!hostCloseAck.ok || hostCloseAck.closed !== true || hostCloseAck.sessionId !== sessionId) cleanupPending = true;
                 if (session) {
                   try {
                     store.updateSessionStatus(session.sessionId, {
@@ -1805,7 +1861,7 @@ export function createControlPlane({
                         cleanupPending,
                         idempotencyKey: null,
                       },
-                    });
+                    }, { compensatedInstantiation: !cleanupPending });
                   } catch {}
                 }
               } else if (session && prevSessionStatus) {
@@ -1859,15 +1915,7 @@ export function createControlPlane({
             assertOwnedOrAdmin(sess, actor, admin, `session "${sid}"`);
             if (sess.status === 'closed') {
               if (params.confirmHostSuspension) {
-                if (sess.hostClosedRevision === sess.revision) return { session: sess, hostClosed: true, resumable: false };
-                const host = suspensionHost(store, sess);
-                const ack = host && await requestProviderJsonRpc({ ...host, actor, request: { op: 'session.close', sessionId: sid }, timeoutMs: 4000 });
-                const current = store.getSession(sid);
-                if (ack?.ok && ack.closed === true && ack.sessionId === sid && current?.revision === sess.revision
-                  && suspensionHost(store, current)?.identity === host.identity) {
-                  const closed = store.updateSessionStatus(sid, { status: 'closed', expectedRevision: current.revision }, { hostClosed: true });
-                  return { session: closed, hostClosed: true, resumable: false };
-                }
+                return { ...await reconcileClosedHosts(store, sess, actor, admin), resumable: false };
               }
               throw new StateStoreError('conflict', `Session "${sid}" is already closed and cannot be suspended`);
             }
@@ -2375,7 +2423,7 @@ export function createControlPlane({
             assertMachineAuthorized(sess.machineId, actor, admin);
             assertOwnedOrAdmin(sess, actor, admin, `session "${sid}"`);
             if (sess.status === 'closed') {
-              return { session: sess, closed: true, deduplicated: true, releasedClaims: [], detachedVenueIds: [] };
+              return { ...await reconcileClosedHosts(store, sess, actor, admin), closed: true, deduplicated: true, releasedClaims: [], detachedVenueIds: [] };
             }
 
             const checkBlockingClaims = () => {
@@ -2453,66 +2501,35 @@ export function createControlPlane({
 
             // Notify Host (and any pending migration target Host) to tear down in-memory session handles.
             // Require confirmed teardown of a pending migration target before marking the session closed (unless force=true).
-            const hostId = typeof sess.metadata?.hostId === 'string' ? sess.metadata.hostId.trim() : null;
             const pendingCloseTarget = typeof sess.metadata?.pendingMigrationTargetHostId === 'string' && sess.metadata.pendingMigrationTargetHostId.trim()
               ? sess.metadata.pendingMigrationTargetHostId.trim()
               : null;
-            const targetsToClose = [...new Set([hostId, pendingCloseTarget].filter(Boolean))];
-            const confirmedCloses = new Map();
-            for (const targetId of targetsToClose) {
-              const hostRec = store.getHost(targetId);
-              if (!hostRec) {
-                if (targetId === pendingCloseTarget && !force) {
-                  throw new StateStoreError('host-unreachable', `Pending migration target Host "${targetId}" is missing; cannot confirm teardown before closing session "${sid}" (pass force: true to override)`);
-                }
-                continue;
-              }
-              assertMachineAuthorized(hostRec.machineId, actor, admin);
-              assertOwnedOrAdmin(hostRec, actor, admin, `host "${hostRec.hostId}"`);
-              const hostControlService = typeof hostRec.metadata?.controlService === 'string' && hostRec.metadata.controlService.trim()
-                ? hostRec.metadata.controlService.trim()
-                : hostRec.service;
-              const target = suspensionHost(store, { ...sess, machineId: hostRec.machineId, metadata: { hostId: targetId } });
-              const closeAck = await requestProviderJsonRpc({
-                service: hostControlService,
-                role: hostRec.role,
-                machineId: hostRec.machineId,
-                registrationId: target?.registrationId,
-                actor,
-                request: { op: 'session.close', sessionId: sid },
-                timeoutMs: 4000,
-              }).catch(err => ({ ok: false, message: err?.message || String(err) }));
-              if (target && closeAck.ok === true && closeAck.closed === true && closeAck.sessionId === sid) confirmedCloses.set(targetId, target);
-              if ((targetId === pendingCloseTarget && closeAck.ok !== true && !force)
-                || (closeAck.code === 'close-failed' && !force)) {
-                throw new StateStoreError(
-                  closeAck.code === 'close-failed' ? 'host-close-failed' : 'host-unreachable',
-                  `AHP Host "${hostRec.hostId}" did not confirm close of session "${sid}": ${closeAck.message || 'no reply'}`,
-                );
-              }
+            const targetsToClose = closeTargetIds(sess);
+            const { remaining, errors } = await closeSessionHosts(store, sess, actor, admin, targetsToClose);
+            if (!force && [...errors.values()].some(ack => ack.code === 'close-failed')) {
+              throw new StateStoreError('host-close-failed', `AHP Host did not close Session "${sid}"`);
             }
-
-            const latestSess = store.getSession(sid) || sess;
-            const hostClosed = latestSess.revision === sess.revision && targetsToClose.length > 0
-              && targetsToClose.every(id => {
-                const target = confirmedCloses.get(id);
-                return target && suspensionHost(store, { ...latestSess, machineId: target.machineId, metadata: { hostId: id } })?.identity === target.identity;
-              });
+            if (!force && remaining.includes(pendingCloseTarget)) {
+              throw new StateStoreError('host-unreachable', `Pending migration target Host "${pendingCloseTarget}" did not confirm teardown before closing Session "${sid}"`);
+            }
+            const hostClosed = targetsToClose.length > 0 && remaining.length === 0;
             const closedSess = store.updateSessionStatus(sid, {
               status: 'closed',
+              expectedRevision: sess.revision,
               metadata: {
-                ...(latestSess.metadata || {}),
-                pendingMigrationTargetHostId: null,
+                ...(sess.metadata || {}),
+                pendingMigrationTargetHostId: remaining.includes(pendingCloseTarget) ? pendingCloseTarget : null,
                 closedAt: new Date().toISOString(),
                 closeReason: reason,
                 suspendedVenues: [],
                 suspendedVenueIds: [],
               },
-            }, { hostClosed });
+            }, { hostClosed, pendingHostCloseIds: remaining });
             emitChange('session.closed', { sessionId: sid, detachedVenueIds, releasedClaimCount: releasedClaims.length });
             return {
               session: closedSess,
               closed: true,
+              hostClosed,
               detachedVenueIds,
               releasedClaims,
             };
@@ -3846,8 +3863,13 @@ export function createControlPlane({
           if (!target) throw new StateStoreError('not-found', `Forum thread not found: ${params.threadId}`);
           assertOwnedOrAdmin(target, actor, admin, `forum thread "${params.threadId}"`);
           const artStore = typeof getArtifactStore === 'function' ? getArtifactStore() : null;
-          result = await withForumWorker(forum, target, store, actor, admin, () =>
-            forum.attachSanitizedExecutionArtifact({ ...params, artifactStore: artStore, actor: actor.principal }));
+          result = await withForumWorker(forum, target, store, actor, admin, async held => {
+            const attached = forum.attachSanitizedExecutionArtifact({ ...params, artifactStore: artStore, actor: actor.principal });
+            if (held && attached.thread.quiescenceState === 'pending-quiescence') {
+              return { ...attached, ...await forum.retryWriterFence(target.threadId, info => stopForumWorker(info, actor, held)) };
+            }
+            return attached;
+          });
           emitChange('forum.attachment.added', { threadId: result.thread.threadId, attachmentId: result.attachment.attachmentId });
           break;
         }
