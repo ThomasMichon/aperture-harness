@@ -277,6 +277,10 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
     th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
     th { color: var(--muted); font-weight: 500; }
     pre.log { background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 10px; font-size: 12px; max-height: 220px; overflow: auto; margin: 8px 0 0; }
+    .recovery-banner { display: none; padding: 10px 18px; background: rgba(210,153,34,0.14); border-bottom: 1px solid rgba(210,153,34,0.5); color: var(--fg); align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; flex-shrink: 0; font-size: 13px; }
+    .recovery-banner.show { display: flex; }
+    .recovery-meta { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .recovery-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   </style>
 </head>
 <body>
@@ -295,6 +299,16 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       <button type="button" id="btn-refresh" class="small">Refresh</button>
     </div>
   </header>
+  <section id="recovery-banner" class="recovery-banner" aria-live="polite">
+    <div class="recovery-meta">
+      <span class="pill warn" id="recovery-badge">Safe-Start Recovery</span>
+      <strong id="recovery-title"></strong>
+      <span id="recovery-detail"></span>
+    </div>
+    <div class="recovery-actions">
+      <button type="button" id="btn-resume-recovery" class="primary small">Resume Autonomy</button>
+    </div>
+  </section>
 
   <div id="view-workbench" class="active">
     <aside class="sidebar">
@@ -1666,10 +1680,46 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       renderSessionList();
     });
 
+    function renderRecoveryBanner(recovery) {
+      const banner = document.getElementById('recovery-banner');
+      if (!banner) return;
+      if (!recovery || (!recovery.unattendedAutonomyPaused && recovery.mode !== 'safe-start-recovery')) {
+        banner.classList.remove('show');
+        return;
+      }
+      banner.classList.add('show');
+      const titleEl = document.getElementById('recovery-title');
+      const detailEl = document.getElementById('recovery-detail');
+      const badgeEl = document.getElementById('recovery-badge');
+      const btn = document.getElementById('btn-resume-recovery');
+      badgeEl.textContent = recovery.unattendedAutonomyPaused ? 'Autonomy Paused' : 'Recovery';
+      titleEl.textContent = recovery.steeringCard?.title || ('Safe-Start Recovery (RPO: ' + (recovery.rpoHuman || 'unknown') + ')');
+      const pausedR = (recovery.pausedRoutines || []).length;
+      const pausedT = (recovery.pausedAutopilotItems || []).length;
+      const deltas = (recovery.triageDeltas || []).length;
+      detailEl.textContent = 'RPO: ' + (recovery.rpoHuman || 'unknown')
+        + ' · Paused routines: ' + pausedR
+        + ' · Paused autopilot: ' + pausedT
+        + ' · Unresolved deltas: ' + deltas;
+      btn.disabled = false;
+      btn.onclick = async () => {
+        btn.disabled = true;
+        try {
+          const data = await rpc('recovery.resume', {});
+          log('Recovery autonomy resumed (incarnation ' + data.authorityIncarnation + ')');
+          await refresh();
+        } catch (err) {
+          btn.disabled = false;
+          log('Resume recovery blocked: ' + err.message);
+        }
+      };
+    }
+
     async function refresh() {
       try {
         const snap = await rpc('observatory.snapshot', {});
         activeSnap = snap;
+        renderRecoveryBanner(snap.recovery || null);
         const c = snap.summary?.counts || {};
         const liveMachineIds = new Set((snap.machines || []).filter(m => m.status === 'online').map(m => m.machineId));
         const onlineHosts = (snap.hosts || []).filter(h => h.status === 'online' && h.liveProvider !== false && (liveMachineIds.size === 0 || liveMachineIds.has(h.machineId)));
