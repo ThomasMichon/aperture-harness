@@ -12,7 +12,8 @@ import { createForgeAdapterRegistry, runWithForgeRequestContext } from '../modul
 import { assertSafeVaultBindingId, normalizeForgeRepo, normalizePrId, strengthenPrProfile } from '../modules/gateway/forge-normalize.mjs';
 import { openForgeStore } from '../modules/gateway/forge-store.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
-import { createGatewayStateStore } from '../modules/gateway/state-store.mjs';
+import { createGatewayStateStore, restoreGatewayStateBackup } from '../modules/gateway/state-store.mjs';
+import { createGatewayStateClient } from '../modules/gateway/state-client.mjs';
 
 const github = normalizeForgeRepo('https://github.com/example/app');
 const gitea = normalizeForgeRepo('https://forge.example.org/example/app', { defaultForgeKind: 'gitea' });
@@ -834,6 +835,92 @@ test('reconciling waits settle claims before returning stored terminal events, w
   }
 });
 
+test('forge writes roll back if the Gateway lease fails at commit and never hold it across network calls', async () => {
+  let leaseHeld = false;
+  let refuseCommit = false;
+  let calls = 0;
+  const adapterRegistry = registry(github, async () => {
+    assert.equal(leaseHeld, false);
+    calls++;
+    return response(prPayload);
+  });
+  const store = openForgeStore(':memory:', { adapterRegistry });
+  store.bindGatewayState({
+    withWriterLease(fn) {
+      assert.equal(leaseHeld, false);
+      leaseHeld = true;
+      try {
+        return fn(() => {
+          if (refuseCommit) throw Object.assign(new Error('Writer lease expired'), { code: 'concurrent-writer' });
+        });
+      } finally { leaseHeld = false; }
+    },
+  });
+  try {
+    refuseCommit = true;
+    assert.throws(() => store.upsertRepo(github), { code: 'concurrent-writer' });
+    assert.equal(store.getRepo(github), null);
+    refuseCommit = false;
+    store.upsertRepo(github);
+    const args = { repo: github.repoKey, title: 'Feature', headRef: 'feature', idempotencyKey: 'same-open' };
+    refuseCommit = true;
+    await assert.rejects(store.openPr(args), { code: 'concurrent-writer' });
+    assert.equal(calls, 0, 'The checkpoint must commit before the provider write');
+    refuseCommit = false;
+    assert.equal((await store.openPr(args)).pr.state, 'open');
+    assert.equal(calls, 1);
+    refuseCommit = true;
+    await assert.rejects(store.replyToPrThread({ prId: normalizePrId(github, 1).prId, body: 'Reply', idempotencyKey: 'reply-key' }),
+      { code: 'concurrent-writer' });
+    assert.equal(calls, 1);
+  } finally { store.close(); }
+});
+
+test('a Gateway backup restores the configured forge database and completed PR retry checkpoints', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'forge-backup-'));
+  const file = join(dir, 'custom.sqlite');
+  const statePath = join(dir, 'gateway.json');
+  let posts = 0;
+  const adapterRegistry = registry(github, async () => { posts++; return response(prPayload); });
+  const hub = createGatewayHub({
+    statePath, forgeStorePath: file, forgeAdapterRegistry: adapterRegistry,
+    verifyAuth: async () => ({ ok: true, principal: 'writer', roles: ['admin'] }),
+  });
+  let connector, restoredState, restoredForge;
+  try {
+    const { port } = await hub.listen();
+    connector = createGatewayConnector({
+      machineId: 'reader-node', endpoints: [`ws://127.0.0.1:${port}/gw`], auth: { scheme: 'bearer', token: 'fixture' },
+    });
+    await connector.start();
+    const client = createGatewayStateClient({ connector });
+    const store = hub.forgeStore;
+    store.upsertRepo(github);
+    store.upsertProject({ projectId: 'example-project' });
+    hub.stateStore.upsertSession({ sessionId: 'thread-1', machineId: 'reader-node', owner: 'writer' });
+    const args = { repo: github.repoKey, title: 'Feature', headRef: 'feature', threadId: 'thread-1', idempotencyKey: 'open-key' };
+    const open = await store.openPr(args);
+    const backup = await client.createBackup('test');
+    assert.equal(existsSync(backup.forgeBackupPath), true);
+    const restored = restoreGatewayStateBackup({
+      backupPath: backup.backupPath, statePath: join(dir, 'fresh', 'state.json'), forgeStorePath: join(dir, 'fresh', 'custom.sqlite'),
+    });
+    restoredState = createGatewayStateStore({ statePath: restored.statePath });
+    restoredForge = openForgeStore(restored.forgeStorePath, { adapterRegistry });
+    restoredForge.bindGatewayState(restoredState);
+    assert.equal(restoredForge.getProject('example-project').projectId, 'example-project');
+    assert.equal((await restoredForge.getPr(open.pr.prId)).claim.claimId, open.claim.claimId);
+    assert.deepEqual(await restoredForge.openPr(args), open);
+    assert.equal(posts, 1);
+  } finally {
+    restoredForge?.close();
+    restoredState?.close();
+    await connector?.close();
+    await hub.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('terminal snapshots and cursor rows commit or roll back together before claim reconciliation', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'forge-atomic-'));
   const file = join(dir, 'forges.sqlite');
@@ -1095,6 +1182,44 @@ test('Hub Vault streams honor requester scope, preserve split UTF-8 and reject o
     await provider.close();
     await hub.close();
     await new Promise(resolve => forgeServer.close(resolve));
+  }
+});
+
+test('shared permanent poll errors reach every same-PR subscriber but authorization errors do not', async () => {
+  for (const code of ['vault-binding-unconfigured', 'forbidden']) {
+    const started = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const adapter = {
+      async openPr(repo) { return { ...normalizePrId(repo, 1), state: 'open' }; },
+      async getPr(repo) {
+        if (!release.firstFinished) {
+          started.resolve();
+          await release.promise;
+          release.firstFinished = true;
+          throw Object.assign(new Error('Polling failed'), { code });
+        }
+        return { ...normalizePrId(repo, 1), state: 'closed' };
+      },
+    };
+    const store = openForgeStore(':memory:', { adapterRegistry: { getAdapter: () => adapter } });
+    const keepAlive = setInterval(() => {}, 100);
+    try {
+      store.upsertRepo(github);
+      const { pr: { prId }, cursor } = await store.openPr({ repo: github.repoKey, title: 'Feature', headRef: 'feature' });
+      const args = { prId, sinceCursor: cursor, until: 'pr.closed', timeoutMs: 500, reconcile: true };
+      const first = assert.rejects(store.waitForPrEvents(args), { code });
+      await started.promise;
+      const secondWait = store.waitForPrEvents(args);
+      const second = code === 'forbidden' ? secondWait : assert.rejects(secondWait, { code });
+      release.resolve();
+      await first;
+      if (code === 'forbidden') assert.equal((await second).events[0].eventType, 'pr.closed');
+      else await second;
+    } finally {
+      release.resolve();
+      clearInterval(keepAlive);
+      store.close();
+    }
   }
 });
 

@@ -260,6 +260,10 @@ export function normalizeForgeRepo(input, {
     const port = rawPort !== null && rawPort !== defPort ? rawPort : null;
     const scheme = parsed.protocol === 'http:' ? 'http' : 'https';
     const segs = parsed.pathname.replace(/^\/+|\/+$/gu, '').split('/').filter(Boolean);
+    if (origTransport === 'ssh' && host === 'ssh.github.com' && rawPort === 443 && segs.length === 2) {
+      return normalizeForgeRepo({ forgeKind: 'github', host: 'github.com', owner: segs[0], repo: segs[1] },
+        { cloneScheme: 'https', transportScheme: 'ssh' });
+    }
     if (host === 'ssh.dev.azure.com' && segs[0] === 'v3' && segs.length === 4) {
       return normalizeForgeRepo({ forgeKind: 'ado', host: 'dev.azure.com', port, org: segs[1], project: segs[2], repo: segs[3] }, { cloneScheme: 'https', transportScheme: origTransport });
     }

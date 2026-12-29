@@ -151,7 +151,7 @@ function writeDatabaseSnapshot(db, destination) {
   return path;
 }
 
-export function snapshotForumDatabase(source, destination) {
+export function snapshotSqliteDatabase(source, destination) {
   const DatabaseSync = loadDatabaseSync();
   assertSafeDatabasePaths(resolve(source));
   const db = new DatabaseSync(source, { readOnly: true });
@@ -161,6 +161,8 @@ export function snapshotForumDatabase(source, destination) {
     db.close();
   }
 }
+
+export const snapshotForumDatabase = snapshotSqliteDatabase;
 
 /**
  * Source-side policy-authorized sanitization for Execution Attachments BEFORE entering Tier 2 CAS

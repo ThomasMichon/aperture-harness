@@ -73,6 +73,7 @@ export function openForgeStore(dbPath = ':memory:', {
   recencyHalfLifeHours = DEFAULT_RECENCY_HALF_LIFE_HOURS,
   nowMs = () => Date.now(),
   onEvent = null,
+  checkWriterLease = () => {},
 } = {}) {
   let DatabaseSync;
   try {
@@ -107,11 +108,10 @@ export function openForgeStore(dbPath = ':memory:', {
   const db = new DatabaseSync(dbPath);
   const currentIso = () => new Date(nowMs()).toISOString();
 
-  db.exec(`
-    PRAGMA journal_mode = WAL;
-    PRAGMA foreign_keys = ON;
-    PRAGMA busy_timeout = 5000;
-
+  try {
+    checkWriterLease();
+    db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE;');
+    db.exec(`
     CREATE TABLE IF NOT EXISTS meta (
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL
@@ -202,17 +202,19 @@ export function openForgeStore(dbPath = ':memory:', {
       created_at TEXT NOT NULL,
       PRIMARY KEY (principal, op, idempotency_key)
     );
-  `);
+    `);
+    db.prepare("INSERT OR IGNORE INTO meta (key, value) VALUES ('schemaVersion', ?)").run(String(FORGE_SCHEMA_VERSION));
+    checkWriterLease();
+    db.exec('COMMIT');
+  } catch (err) {
+    db.close();
+    throw err;
+  }
 
   if (dbPath !== ':memory:') {
     tightenPrivateFile(dbPath);
     tightenPrivateFile(`${dbPath}-wal`);
     tightenPrivateFile(`${dbPath}-shm`);
-  }
-
-  const existingVer = db.prepare('SELECT value FROM meta WHERE key = ?').get('schemaVersion');
-  if (!existingVer) {
-    db.prepare('INSERT INTO meta (key, value) VALUES (?, ?)').run('schemaVersion', String(FORGE_SCHEMA_VERSION));
   }
 
   const waitListeners = new Map(); // prId -> Set<{ onEvent, onError, cancel }>
@@ -234,6 +236,32 @@ export function openForgeStore(dbPath = ':memory:', {
 
   function bindGatewayState(store) {
     gatewayState = store;
+  }
+
+  let sqliteWriteActive = false;
+  function sqliteMutation(write) {
+    if (sqliteWriteActive) return write();
+    assertWritable();
+    const transaction = check => {
+      db.exec('BEGIN IMMEDIATE');
+      sqliteWriteActive = true;
+      try {
+        const value = write();
+        check();
+        db.exec('COMMIT');
+        return value;
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      } finally {
+        sqliteWriteActive = false;
+      }
+    };
+    return gatewayState?.withWriterLease ? gatewayState.withWriterLease(transaction) : transaction(assertWritable);
+  }
+
+  function runWrite(sql, ...params) {
+    return sqliteMutation(() => db.prepare(sql).run(...params));
   }
 
   async function runWithWriter(fn) {
@@ -307,11 +335,11 @@ export function openForgeStore(dbPath = ':memory:', {
     }
 
     const save = result => {
-      db.prepare(`
+      runWrite(`
         INSERT INTO pr_idempotency (principal, op, idempotency_key, request_hash, response_json, created_at)
         VALUES (?, ?, ?, ?, ?, ?)
         ON CONFLICT(principal, op, idempotency_key) DO UPDATE SET response_json = excluded.response_json
-      `).run(cleanPrincipal, op, cleanKey, requestHash, JSON.stringify(result), currentIso());
+      `, cleanPrincipal, op, cleanKey, requestHash, JSON.stringify(result), currentIso());
     };
     const saveProgress = () => save({
       _progress: progress,
@@ -353,9 +381,10 @@ export function openForgeStore(dbPath = ':memory:', {
 
   function recordPrEvent(prId, eventType, payload = {}) {
     const createdAt = currentIso();
-    const res = db.prepare(
+    const res = runWrite(
       'INSERT INTO pr_events (pr_id, event_type, payload_json, created_at) VALUES (?, ?, ?, ?)',
-    ).run(prId, eventType, JSON.stringify(payload), createdAt);
+      prId, eventType, JSON.stringify(payload), createdAt,
+    );
     return {
       cursor: Number(res.lastInsertRowid),
       prId,
@@ -378,21 +407,13 @@ export function openForgeStore(dbPath = ':memory:', {
   }
 
   function commitPrChange(write) {
-    assertWritable();
     const events = [];
-    db.exec('BEGIN IMMEDIATE');
-    try {
-      const value = write((...args) => {
-        const event = recordPrEvent(...args);
-        events.push(event);
-        return event;
-      });
-      db.exec('COMMIT');
-      return { value, events };
-    } catch (err) {
-      db.exec('ROLLBACK');
-      throw err;
-    }
+    const value = sqliteMutation(() => write((...args) => {
+      const event = recordPrEvent(...args);
+      events.push(event);
+      return event;
+    }));
+    return { value, events };
   }
 
   function commitPrSnapshot(prDoc, options, eventType, payloadFor) {
@@ -474,7 +495,7 @@ export function openForgeStore(dbPath = ':memory:', {
       updatedAt,
     });
 
-    db.prepare(`
+    runWrite(`
       INSERT INTO repos (repo_key, forge_kind, instance, slug, visibility, pinned, recency_score, last_activity_ms, doc_json, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(repo_key) DO UPDATE SET
@@ -487,7 +508,7 @@ export function openForgeStore(dbPath = ':memory:', {
         last_activity_ms = excluded.last_activity_ms,
         doc_json = excluded.doc_json,
         updated_at = excluded.updated_at
-    `).run(
+    `,
       norm.repoKey,
       norm.forgeKind,
       norm.instance,
@@ -552,8 +573,8 @@ export function openForgeStore(dbPath = ':memory:', {
     }
     const decayed = computeDecayedScore(row.recency_score, row.last_activity_ms, atMs);
     const nextScore = Number((decayed + Math.max(0.1, Number(weight || 1))).toFixed(4));
-    db.prepare('UPDATE repos SET recency_score = ?, last_activity_ms = ?, updated_at = ? WHERE repo_key = ?')
-      .run(nextScore, atMs, new Date(atMs).toISOString(), norm.repoKey);
+    runWrite('UPDATE repos SET recency_score = ?, last_activity_ms = ?, updated_at = ? WHERE repo_key = ?',
+      nextScore, atMs, new Date(atMs).toISOString(), norm.repoKey);
     return getRepo(norm.repoKey, { atMs });
   }
 
@@ -567,8 +588,8 @@ export function openForgeStore(dbPath = ':memory:', {
     const doc = JSON.parse(String(row.doc_json));
     doc.pinned = true;
     doc.updatedAt = new Date(atMs).toISOString();
-    db.prepare('UPDATE repos SET pinned = 1, doc_json = ?, updated_at = ? WHERE repo_key = ?')
-      .run(JSON.stringify(doc), doc.updatedAt, norm.repoKey);
+    runWrite('UPDATE repos SET pinned = 1, doc_json = ?, updated_at = ? WHERE repo_key = ?',
+      JSON.stringify(doc), doc.updatedAt, norm.repoKey);
     return getRepo(norm.repoKey, { atMs });
   }
 
@@ -580,8 +601,8 @@ export function openForgeStore(dbPath = ':memory:', {
     const doc = JSON.parse(String(row.doc_json));
     doc.pinned = false;
     doc.updatedAt = new Date(atMs).toISOString();
-    db.prepare('UPDATE repos SET pinned = 0, doc_json = ?, updated_at = ? WHERE repo_key = ?')
-      .run(JSON.stringify(doc), doc.updatedAt, norm.repoKey);
+    runWrite('UPDATE repos SET pinned = 0, doc_json = ?, updated_at = ? WHERE repo_key = ?',
+      JSON.stringify(doc), doc.updatedAt, norm.repoKey);
     return getRepo(norm.repoKey, { atMs });
   }
 
@@ -708,14 +729,14 @@ export function openForgeStore(dbPath = ':memory:', {
       updatedAt,
     });
 
-    db.prepare(`
+    runWrite(`
       INSERT INTO projects (project_id, name, doc_json, updated_at)
       VALUES (?, ?, ?, ?)
       ON CONFLICT(project_id) DO UPDATE SET
         name = excluded.name,
         doc_json = excluded.doc_json,
         updated_at = excluded.updated_at
-    `).run(projectId, name, JSON.stringify(merged), updatedAt);
+    `, projectId, name, JSON.stringify(merged), updatedAt);
 
     return merged;
   }
@@ -739,13 +760,13 @@ export function openForgeStore(dbPath = ':memory:', {
   }
 
   function saveThreadOverride(prId, threadId, resolved) {
-    db.prepare(`
+    runWrite(`
       INSERT INTO pr_thread_overrides (pr_id, thread_id, resolved, updated_at)
       VALUES (?, ?, ?, ?)
       ON CONFLICT(pr_id, thread_id) DO UPDATE SET
         resolved = excluded.resolved,
         updated_at = excluded.updated_at
-    `).run(prId, threadId, resolved ? 1 : 0, currentIso());
+    `, prId, threadId, resolved ? 1 : 0, currentIso());
   }
 
   function blockingIdentity(thread) {
@@ -757,15 +778,15 @@ export function openForgeStore(dbPath = ':memory:', {
   function saveThreadBlocking(prId, thread, { stableThreadOnly = false } = {}) {
     if (typeof thread.blocking !== 'boolean') return;
     const identity = stableThreadOnly ? `thread:${thread.threadId}` : blockingIdentity(thread);
-    db.prepare(`INSERT INTO pr_thread_blocking (pr_id, identity, blocking) VALUES (?, ?, ?)
-      ON CONFLICT(pr_id, identity) DO UPDATE SET blocking = excluded.blocking`)
-      .run(prId, identity, Number(thread.blocking));
+    runWrite(`INSERT INTO pr_thread_blocking (pr_id, identity, blocking) VALUES (?, ?, ?)
+      ON CONFLICT(pr_id, identity) DO UPDATE SET blocking = excluded.blocking`,
+      prId, identity, Number(thread.blocking));
   }
 
   function saveReviewAnchors(prId, reviewId, doc) {
-    db.prepare(`INSERT INTO pr_review_anchors (pr_id, review_id, doc_json) VALUES (?, ?, ?)
-      ON CONFLICT(pr_id, review_id) DO UPDATE SET doc_json = excluded.doc_json`)
-      .run(prId, reviewId, JSON.stringify(doc));
+    runWrite(`INSERT INTO pr_review_anchors (pr_id, review_id, doc_json) VALUES (?, ?, ?)
+      ON CONFLICT(pr_id, review_id) DO UPDATE SET doc_json = excluded.doc_json`,
+      prId, reviewId, JSON.stringify(doc));
   }
 
   function reconcileReviewAnchors(prId, threads, previousThreads) {
@@ -791,7 +812,7 @@ export function openForgeStore(dbPath = ':memory:', {
       const matched = new Set(matches.map(({ index }) => index));
       const remaining = doc.anchors.filter((_, index) => !matched.has(index));
       if (!remaining.length) {
-        db.prepare('DELETE FROM pr_review_anchors WHERE pr_id = ? AND review_id = ?').run(prId, row.review_id);
+        runWrite('DELETE FROM pr_review_anchors WHERE pr_id = ? AND review_id = ?', prId, row.review_id);
       } else if (matched.size) {
         saveReviewAnchors(prId, row.review_id, { ...doc, anchors: remaining, discovered: [...discovered] });
       }
@@ -895,7 +916,7 @@ export function openForgeStore(dbPath = ':memory:', {
     merged.unresolvedThreadCount = (merged.threads || []).filter(t => !t.resolved).length;
     merged.unresolvedBlockingCount = (merged.threads || []).filter(t => !t.resolved && t.blocking).length;
 
-    db.prepare(`
+    runWrite(`
       INSERT INTO prs (pr_id, repo_key, forge_kind, number, state, thread_id, doc_json, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(pr_id) DO UPDATE SET
@@ -903,7 +924,7 @@ export function openForgeStore(dbPath = ':memory:', {
         thread_id = excluded.thread_id,
         doc_json = excluded.doc_json,
         updated_at = excluded.updated_at
-    `).run(
+    `,
       merged.prId,
       merged.repoKey,
       merged.forgeKind,
@@ -936,16 +957,16 @@ export function openForgeStore(dbPath = ':memory:', {
     const existing = db.prepare('SELECT * FROM pr_claims WHERE pr_id = ?').get(prId);
     if (existing) {
       if (existing.status === 'settled') {
-        db.prepare("UPDATE pr_claims SET status = 'active', settled_at = NULL, settled_reason = NULL WHERE pr_id = ?").run(prId);
+        runWrite("UPDATE pr_claims SET status = 'active', settled_at = NULL, settled_reason = NULL WHERE pr_id = ?", prId);
       }
       return getPrClaim(prId);
     }
     const claimId = `claim-pr-${randomUUID().slice(0, 12)}`;
     const createdAt = currentIso();
-    db.prepare(`
+    runWrite(`
       INSERT INTO pr_claims (claim_id, pr_id, repo_key, owner_kind, owner_id, status, created_at)
       VALUES (?, ?, ?, 'thread', ?, 'active', ?)
-    `).run(claimId, prId, repoKey, threadId, createdAt);
+    `, claimId, prId, repoKey, threadId, createdAt);
     return {
       claimId,
       prId,
@@ -986,8 +1007,7 @@ export function openForgeStore(dbPath = ':memory:', {
       };
     }
     const settledAt = currentIso();
-    db.prepare("UPDATE pr_claims SET status = 'settled', settled_at = ?, settled_reason = ? WHERE pr_id = ?")
-      .run(settledAt, reason, prId);
+    runWrite("UPDATE pr_claims SET status = 'settled', settled_at = ?, settled_reason = ? WHERE pr_id = ?", settledAt, reason, prId);
     return {
       claimId: existing.claim_id,
       prId: existing.pr_id,
@@ -1711,7 +1731,7 @@ export function openForgeStore(dbPath = ':memory:', {
             assertClaim();
             saveThreadOverride(parsed.prId, threadId, Boolean(resolved));
           } else {
-            db.prepare('DELETE FROM pr_thread_overrides WHERE pr_id = ? AND thread_id = ?').run(parsed.prId, threadId);
+            runWrite('DELETE FROM pr_thread_overrides WHERE pr_id = ? AND thread_id = ?', parsed.prId, threadId);
             delete target.fallbackResolved;
           }
         }
@@ -1848,18 +1868,20 @@ export function openForgeStore(dbPath = ':memory:', {
     });
   }
 
-  const PERMANENT_WAIT_ERROR_CODES = new Set([
+  const SHARED_WAIT_ERROR_CODES = new Set([
     'vault-binding-unconfigured',
     'vault-resolver-unavailable',
+    'repo-not-registered',
+    'forge-unsafe-pagination',
+    'standby-writer',
+    'concurrent-writer',
+  ]);
+  const ACTOR_WAIT_ERROR_CODES = new Set([
     'vault-credential-unavailable',
     'policy_denied',
     'sign_in_required',
     'forge-auth-failed',
-    'repo-not-registered',
-    'forge-unsafe-pagination',
     'forbidden',
-    'standby-writer',
-    'concurrent-writer',
   ]);
 
   function ensureSharedPoller(parsed, { intervalMs, refreshFn, onError, authorizeClaim, withOwningThreadLock }) {
@@ -1943,7 +1965,9 @@ export function openForgeStore(dbPath = ':memory:', {
         const deadline = nowMs() + Math.max(hinted, job.cadence * 2);
         pollDeadlines.set(prKey, deadline);
         if (!group.testRefresh) pollDeadlines.set(group.key, deadline);
-      } else if (PERMANENT_WAIT_ERROR_CODES.has(err?.code)) {
+      } else if (SHARED_WAIT_ERROR_CODES.has(err?.code)) {
+        for (const subscriber of [...job.subscribers]) subscriber.onError(err);
+      } else if (ACTOR_WAIT_ERROR_CODES.has(err?.code)) {
         if (err.code === 'forbidden' || err.code === 'vault-credential-unavailable') {
           pollDeadlines.delete(prKey);
           if (pollDeadlines.get(group.key) === budgetDeadline) pollDeadlines.delete(group.key);
@@ -2283,6 +2307,7 @@ export function openForgeStore(dbPath = ':memory:', {
 
   return {
     schemaVersion: FORGE_SCHEMA_VERSION,
+    dbPath,
     bindGatewayState,
     drain,
     upsertRepo,

@@ -228,10 +228,11 @@ export function createGatewayHub({
     if (activeForgeStore || forgeRetiring || forgeStoreError || !forgeStorePath || !activeStateStore
         || activeStateStore.closed || activeStateStore.standby || activeStateStore.readOnly) return activeForgeStore;
     try {
-      activeForgeStore = activeStateStore.withWriterLease(() => openForgeStore(forgeStorePath, {
+      activeForgeStore = activeStateStore.withWriterLease(checkWriterLease => openForgeStore(forgeStorePath, {
         adapterRegistry: effectiveForgeAdapterRegistry,
         accountBindings: forgeAccountBindings,
         allowOfflineSimulation: Boolean(forgeAllowOfflineSimulation),
+        checkWriterLease,
       }));
       activeForgeStore.bindGatewayState(activeStateStore);
     } catch (err) {
@@ -1177,6 +1178,7 @@ export function createGatewayHub({
                   backupOptions: () => ({
                     routinesStore: activeRoutinesStore, routinesStorePath: resolvedRoutinesPath,
                     forumStore: activeForumStore, forumStorePath: resolvedForumPath,
+                    forgeStorePath: activeForgeStore?.dbPath ?? forgeStorePath,
                   }),
                   sendData: sendStreamData,
                   closeStream: closeBuiltInStream,

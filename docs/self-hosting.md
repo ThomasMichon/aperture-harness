@@ -188,7 +188,7 @@ If you host Gateway inside an appliance platform (such as a Home Assistant Add-o
 
 ### Back up and restore Gateway state
 
-`aperture gateway state backup` returns a JSON `backupPath` and the available SQLite companions: `forumBackupPath` and `routinesBackupPath`. Run it on the active Gateway writer, not a standby. Keep the files together with their original names. The SQLite snapshots include committed updates; you do not need the live databases' WAL files.
+`aperture gateway state backup` returns a JSON `backupPath` and the available SQLite companions: `forumBackupPath`, `routinesBackupPath`, and `forgeBackupPath`. Run it on the active Gateway writer, not a standby. Keep the files together with their original names. The SQLite snapshots include committed updates; you do not need the live databases' WAL files.
 
 Restore offline to unused state paths. The destination must not contain SQLite sidecar files (`-wal`, `-shm`, or `-journal`).
 
@@ -196,7 +196,7 @@ Restore offline to unused state paths. The destination must not contain SQLite s
 aperture gateway state restore <backup.json> --state-file <new-state.json>
 ```
 
-If using a non-default Forum or Routines database path, pass `--forum-store-path <forum.sqlite>` or `--routines-store-path <routines.sqlite>` to restore and to offline backups. To start the Hub on the restored files, set `forumStorePath` and `routinesStorePath` in its config or pass `--forum-store <forum.sqlite>` and `--routines-store-path <routines.sqlite>` to `gateway serve`. This command restores Gateway state and both SQLite companions; it does not copy the separate Tier 2 object store.
+For a non-default database path, pass `--forum-store-path`, `--routines-store-path`, or `--forge-store-path` to restore and to offline backups. To start the Hub on the restored files, set `forumStorePath`, `routinesStorePath`, and `forges.storePath` in its config as needed. The equivalent `gateway serve` flags are `--forum-store`, `--routines-store-path`, and `--forge-store-file`. Restore does not copy the separate Tier 2 object store.
 
 Use a real directory and file for the Forum database. Gateway rejects symbolic links at the database and its SQLite sidecar paths.
 Forum snapshots are staged in an owner-only directory before publication. On Windows this requires a filesystem with access-control lists and Windows PowerShell.

@@ -183,6 +183,23 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
       'ado:dev.azure.com/example/project/app');
   });
 
+  test('GitHub SSH-over-443 shares the HTTPS API and Vault identity', async () => {
+    const alias = normalizeForgeRepo(`ssh://${['git', 'ssh.github.com:443/team/app.git'].join('@')}`, { defaultForgeKind: 'gitea' });
+    const ssh = normalizeForgeRepo(['git', 'github.com:team/app.git'].join('@'));
+    assert.equal(alias.repoKey, ssh.repoKey);
+    assert.equal(alias.cloneUrl, ssh.cloneUrl);
+    const registry = createForgeAdapterRegistry({
+      accountBindings: { 'github:github.com': 'github-account' },
+      async resolveVaultCredential({ bindingId, targetUrl }) {
+        assert.equal(bindingId, 'github-account');
+        assert.equal(targetUrl, 'https://api.github.com/repos/team/app/pulls');
+        return { token: 'fixture-token' };
+      },
+      async fetchFn() { return makeJsonResponse(200, { number: 1, state: 'open' }); },
+    });
+    assert.equal((await registry.getAdapter(alias).openPr(alias, { title: 'Feature', headRef: 'feature', baseRef: 'main' })).repoKey, ssh.repoKey);
+  });
+
   test('protocol-relative repository links normalize default ports using the publishing scheme', async () => {
     const store = openForgeStore(':memory:', { allowOfflineSimulation: true });
     try {

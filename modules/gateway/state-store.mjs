@@ -15,7 +15,7 @@ import {
 } from './state-assets.mjs';
 import { createAhpControlOps } from './state-ahp.mjs';
 import { createWorkRoutingOps } from './state-work.mjs';
-import { snapshotForumDatabase } from './forum-store.mjs';
+import { snapshotForumDatabase, snapshotSqliteDatabase } from './forum-store.mjs';
 
 export const GATEWAY_STATE_SCHEMA_VERSION = SUPPORTED_STATE_SCHEMA_VERSION;
 export const COLLECTIONS = Object.freeze([
@@ -40,11 +40,12 @@ export class StateStoreError extends Error {
   }
 }
 
-export function restoreGatewayStateBackup({ backupPath, statePath, forumStorePath, routinesStorePath }) {
+export function restoreGatewayStateBackup({ backupPath, statePath, forumStorePath, routinesStorePath, forgeStorePath }) {
   backupPath = resolve(backupPath);
   statePath = resolve(statePath);
   forumStorePath = forumStorePath ? resolve(forumStorePath) : `${statePath}.forum.sqlite`;
   routinesStorePath = routinesStorePath ? resolve(routinesStorePath) : `${statePath}.routines.sqlite`;
+  forgeStorePath = forgeStorePath ? resolve(forgeStorePath) : `${statePath}.forges.sqlite`;
   assertNotSymlink(backupPath, 'backup file');
   const saved = JSON.parse(readFileSync(backupPath, 'utf8').replace(/^\uFEFF/u, ''));
   if (!isPlainObject(saved) || !Number.isInteger(saved.schemaVersion)
@@ -64,13 +65,21 @@ export function restoreGatewayStateBackup({ backupPath, statePath, forumStorePat
   if (gatewayBackup?.routinesSnapshot === true && !hasRoutines) {
     throw new StateStoreError('incomplete-backup', 'The Routines SQLite snapshot must accompany this Gateway state backup');
   }
+  const forgeBackupPath = `${backupPath}.forges.sqlite`;
+  assertNotSymlink(forgeBackupPath, 'Forge backup file');
+  const hasForge = existsSync(forgeBackupPath);
+  if (gatewayBackup?.forgeSnapshot === true && !hasForge) {
+    throw new StateStoreError('incomplete-backup', 'The Forge SQLite snapshot must accompany this Gateway state backup');
+  }
   const lockOwnerId = randomUUID();
   const lockPath = acquireExclusiveStoreLock(statePath, lockOwnerId);
   let restoredForum = false;
   let restoredRoutines = false;
+  let restoredForge = false;
   try {
     for (const path of [statePath, forumStorePath, `${forumStorePath}-wal`, `${forumStorePath}-shm`, `${forumStorePath}-journal`,
-      routinesStorePath, `${routinesStorePath}-wal`, `${routinesStorePath}-shm`, `${routinesStorePath}-journal`]) {
+      routinesStorePath, `${routinesStorePath}-wal`, `${routinesStorePath}-shm`, `${routinesStorePath}-journal`,
+      forgeStorePath, `${forgeStorePath}-wal`, `${forgeStorePath}-shm`, `${forgeStorePath}-journal`]) {
       if (lstatSync(path, { throwIfNoEntry: false })) throw new StateStoreError('conflict', 'Restore requires fresh Gateway state and SQLite paths');
     }
     if (hasForum) {
@@ -82,11 +91,19 @@ export function restoreGatewayStateBackup({ backupPath, statePath, forumStorePat
       if (!snapshotRoutinesDatabase(routinesBackupPath, routinesStorePath)) throw new StateStoreError('incomplete-backup', 'Routines snapshot disappeared');
       restoredRoutines = true;
     }
+    if (hasForge) {
+      snapshotSqliteDatabase(forgeBackupPath, forgeStorePath);
+      restoredForge = true;
+    }
     writeExclusiveFileAtomic(statePath, state, 0o600);
-    return { statePath, ...(restoredForum ? { forumStorePath } : {}), ...(restoredRoutines ? { routinesStorePath } : {}), revision: state.revision };
+    return {
+      statePath, ...(restoredForum ? { forumStorePath } : {}), ...(restoredRoutines ? { routinesStorePath } : {}),
+      ...(restoredForge ? { forgeStorePath } : {}), revision: state.revision,
+    };
   } catch (err) {
     if (restoredForum) rmSync(forumStorePath, { force: true });
     if (restoredRoutines) rmSync(routinesStorePath, { force: true });
+    if (restoredForge) rmSync(forgeStorePath, { force: true });
     throw err;
   } finally {
     releaseExclusiveStoreLock(statePath, lockPath, lockOwnerId);
@@ -656,7 +673,7 @@ export function createGatewayStateStore({
     }
   }
 
-  function writeBackupSnapshot(sourceDoc, tag, { forumSnapshot, routinesSnapshot, checkLease = () => {} } = {}) {
+  function writeBackupSnapshot(sourceDoc, tag, { forumSnapshot, routinesSnapshot, forgeSnapshot, checkLease = () => {} } = {}) {
     if (!resolvedBackupDir) return null;
     const base = resolvedPath ? basename(resolvedPath, '.json') : 'gateway-state';
     const stamp = new Date(nowMs()).toISOString().replaceAll(/[:.]/gu, '-');
@@ -666,18 +683,22 @@ export function createGatewayStateStore({
     assertNotSymlink(resolvedBackupDir, 'directory');
     const forumBackupPath = forumSnapshot ? `${outPath}.forum.sqlite` : null;
     const routinesBackupPath = routinesSnapshot ? `${outPath}.routines.sqlite` : null;
+    const forgeBackupPath = forgeSnapshot ? `${outPath}.forges.sqlite` : null;
     try {
       if (forumSnapshot) forumSnapshot(forumBackupPath);
       const savedRoutines = routinesSnapshot ? routinesSnapshot(routinesBackupPath) !== false : false;
+      const savedForge = forgeSnapshot ? forgeSnapshot(forgeBackupPath) !== false : false;
       checkLease();
-      writeFileFn(outPath, forumSnapshot || savedRoutines ? { ...sourceDoc, gatewayBackup: {
+      writeFileFn(outPath, forumSnapshot || savedRoutines || savedForge ? { ...sourceDoc, gatewayBackup: {
         ...(forumSnapshot ? { forumSnapshot: true } : {}), ...(savedRoutines ? { routinesSnapshot: true } : {}),
+        ...(savedForge ? { forgeSnapshot: true } : {}),
       } } : sourceDoc, 0o600);
       checkLease();
     } catch (err) {
       rmSync(outPath, { force: true });
       if (forumBackupPath) rmSync(forumBackupPath, { force: true });
       if (routinesBackupPath) rmSync(routinesBackupPath, { force: true });
+      if (forgeBackupPath) rmSync(forgeBackupPath, { force: true });
       throw err;
     }
     return outPath;
@@ -1078,6 +1099,7 @@ export function createGatewayStateStore({
     routinesStorePath = resolvedPath ? `${resolvedPath}.routines.sqlite` : null,
     forumStore = null,
     forumStorePath = null,
+    forgeStorePath = resolvedPath ? `${resolvedPath}.forges.sqlite` : null,
   } = {}) {
     const backup = checkLease => {
       if (!resolvedBackupDir) {
@@ -1090,11 +1112,15 @@ export function createGatewayStateStore({
         : source && existsSync(source) ? path => snapshotForumDatabase(source, path) : null;
       const routinesSnapshot = routinesStore ? path => routinesStore.snapshot(path)
         : routinesStorePath && existsSync(routinesStorePath) ? path => snapshotRoutinesDatabase(routinesStorePath, path) : null;
-      const backupPath = writeBackupSnapshot(doc, `backup-${reason}`, { forumSnapshot, routinesSnapshot, checkLease });
+      if (forgeStorePath && forgeStorePath !== ':memory:') assertNotSymlink(forgeStorePath, 'Forge state file');
+      const forgeSnapshot = forgeStorePath && forgeStorePath !== ':memory:' && existsSync(forgeStorePath)
+        ? path => snapshotSqliteDatabase(forgeStorePath, path) : null;
+      const backupPath = writeBackupSnapshot(doc, `backup-${reason}`, { forumSnapshot, routinesSnapshot, forgeSnapshot, checkLease });
       return {
         backupPath,
         ...(forumSnapshot ? { forumBackupPath: `${backupPath}.forum.sqlite` } : {}),
         ...(routinesSnapshot && existsSync(`${backupPath}.routines.sqlite`) ? { routinesBackupPath: `${backupPath}.routines.sqlite` } : {}),
+        ...(forgeSnapshot && existsSync(`${backupPath}.forges.sqlite`) ? { forgeBackupPath: `${backupPath}.forges.sqlite` } : {}),
         schemaVersion: doc.schemaVersion, revision: doc.revision, createdAt: currentIso(),
       };
     };
