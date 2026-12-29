@@ -367,6 +367,9 @@ export function createWorktreeAllocator({
     if (!declared) {
       throw new StateStoreError('not-found', `Allocator has no declared source matching "${req.sourceId || req.repo || ''}"`);
     }
+    if (req.worktreeOnly === true && (declared.kind || 'worktree-root') !== 'worktree-root') {
+      throw new StateStoreError('invalid-input', 'Autonomous worktree compute requires a declared worktree source');
+    }
     if (!repoPath || !existsSync(repoPath)) {
       throw new StateStoreError('not-found', `Declared source path does not exist on ${machineId}: ${repoPath || '(missing)'}`);
     }
@@ -553,6 +556,15 @@ export function createWorktreeAllocator({
           return { ok: false, code: 'allocator-draining', message: `Allocator on ${machineId} is briefly paused for upgrade; retry shortly` };
         }
         return await provision(req);
+      }
+      if (req.op === 'venue.lookupProvisioned') {
+        const key = `${req.owner}\0${req.idempotencyKey}`;
+        const completed = completedIdempotency.get(key)?.response;
+        if (completed && managedVenues.has(completed.venueId)) {
+          return { ok: true, exists: true, state: 'running', branch: completed.branch, kind: completed.kind };
+        }
+        if (inFlightIdempotency.has(key)) return { ok: true, exists: true, state: 'starting' };
+        return { ok: true }; // Loss of an allocator's in-memory record is not proof of absence.
       }
       if (req.op === 'allocator.drain') {
         allocatorDraining = true;
@@ -825,7 +837,7 @@ export async function registerWorktreeAllocatorOnGateway({
     service: allocatorService,
     role: allocatorRole,
     generation,
-    capabilities: ['venue-allocator/1', 'git-worktree', 'zero-inference'],
+    capabilities: ['venue-allocator/1', 'git-worktree', 'zero-inference', 'venue-allocator.compute-worktree/1'],
     metadata: { worktreesRoot: allocator.worktreesRoot, sourceCount: allocator.sources.length },
     onStream: makeNdjsonStreamHandler(req => allocator.handleAllocatorRpc(req)),
   });

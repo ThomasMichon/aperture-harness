@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, test } from 'node:test';
 import { createStaticTokenVerifier } from '../modules/gateway/auth.mjs';
+import { createLocalOciDriver } from '../modules/gateway/autonomous-compute.mjs';
 import { isTrustScopeCompatible, openComputePoolStore } from '../modules/gateway/compute-pools.mjs';
 import { createGatewayConnector } from '../modules/gateway/connector.mjs';
 import { createControlPlane, createGatewayControlClient } from '../modules/gateway/control-api.mjs';
@@ -544,6 +545,8 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
       { endpoint: `https://user:${marker}@example.org/compute` },
       { endpoint: `https://example.org/?accessToken=${marker}` },
       { endpoint: `https://example.org/#/signin?client_secret=${marker}` },
+      { endpoint: `https://example.org/#access_token=${marker}&redirect=/next?view=1` },
+      { endpoint: `https://example.org/#/signin?api_key=${marker}&redirect=/next?view=1` },
       { customValue: ['basic ' + marker] },
     ]) {
       const reply = await control.dispatch({ op: 'compute.profiles.upsert', params: { profileId, ...invalid } }, admin);
@@ -1028,6 +1031,138 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     }
   });
 
+  test('[os-boundary] damaged and future compute stores do not prevent Hub startup', async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'ap-bad-compute-'));
+    const path = join(dir, 'pools.sqlite');
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    for (const code of ['compute-store-open-failed', 'unsupported-schema']) {
+      if (code === 'compute-store-open-failed') {
+        writeFileSync(path, 'not a SQLite database');
+      } else {
+        rmSync(path, { force: true });
+        const db = new DatabaseSync(path);
+        db.exec("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL); INSERT INTO meta VALUES('schemaVersion', '99');");
+        db.close();
+      }
+      const errors = [];
+      const stateStore = createGatewayStateStore({ statePath: null });
+      const hub = createGatewayHub({
+        stateStore,
+        computePoolStorePath: path,
+        verifyAuth: async () => ({ ok: true, principal: 'operator@example.org', roles: ['admin'] }),
+        onStateError: (_err, ctx) => errors.push(ctx),
+      });
+      const { port } = await hub.listen(0, '127.0.0.1');
+      const connector = createGatewayConnector({
+        machineId: 'operator', endpoints: [`ws://127.0.0.1:${port}/gw`], auth: { scheme: 'bearer', token: 'test' },
+      });
+      const client = createGatewayControlClient({ connector });
+      try {
+        const health = await (await fetch(`http://127.0.0.1:${port}/healthz`)).json();
+        assert.equal(health.ok, true);
+        assert.deepEqual(health.compute, { status: 'unavailable', code });
+        assert.deepEqual(errors.filter(x => x.op === 'openComputePoolStore').map(x => x.code), [code]);
+        await connector.start();
+        await client.call('machines.list');
+        await assert.rejects(client.call('compute.pools.list'), { code: 'compute-store-unavailable' });
+      } finally {
+        client.close();
+        await connector.close();
+        await hub.close();
+        stateStore.close();
+      }
+      if (code === 'unsupported-schema') {
+        const db = new DatabaseSync(path);
+        try {
+          assert.deepEqual(db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table'").all().map(row => row.name), ['meta']);
+        } finally {
+          db.close();
+        }
+      }
+    }
+  });
+
+  test('[os-boundary] Tier A dispatches to a declared worktree allocator without a registered compute driver', async () => {
+    const pools = openComputePoolStore();
+    const stateStore = createGatewayStateStore({ statePath: null });
+    const machineId = 'allocator-test';
+    pools.upsertProfile({ profileId: 'declared-worktree', engine: 'worktree', sourceId: 'declared-source', machineId });
+    const hub = createGatewayHub({
+      stateStore, computePoolStore: pools,
+      verifyAuth: async () => ({ ok: true, principal: 'operator@example.org', roles: ['admin'] }),
+    });
+    const { port } = await hub.listen(0, '127.0.0.1');
+    const peer = createGatewayConnector({
+      machineId, endpoints: [`ws://127.0.0.1:${port}/gw`], auth: { scheme: 'bearer', token: 'test' },
+    });
+    const client = createGatewayControlClient({ connector: peer });
+    try {
+      await peer.start();
+      const request = { profileId: 'declared-worktree', idempotencyKey: 'worktree-request' };
+      await assert.rejects(client.call('compute.provision', request), { code: 'engine-unavailable' });
+      assert.deepEqual(pools.listIntents(), []);
+      const operations = [];
+      await peer.registerProvider({
+        service: 'venue-allocator', role: 'provider', capabilities: ['venue-allocator.compute-worktree/1'],
+        onStream: async stream => {
+          let buffer = '';
+          stream.onData(chunk => {
+            buffer += chunk.toString('utf8');
+            if (!buffer.endsWith('\n')) return;
+            const req = JSON.parse(buffer);
+            operations.push(req);
+            stream.write(Buffer.from(`${JSON.stringify({ ok: true, kind: 'worktree', branch: req.branch })}\n`));
+          });
+          return { ok: true };
+        },
+      });
+      const result = await client.call('compute.provision', request);
+      assert.equal(result.instance.metadata.driverRole, 'builtin-worktree');
+      assert.equal(result.instance.metadata.providerMachineId, machineId);
+      assert.deepEqual(operations, [{
+        op: 'venue.provision', sourceId: 'declared-source', branch: `aperture/compute/${result.instance.correlationId}`,
+        worktreeOnly: true, owner: 'gateway-compute', idempotencyKey: result.instance.correlationId,
+      }]);
+      assert.equal((await client.call('compute.provision', request)).instance.instanceId, result.instance.instanceId);
+      assert.equal(operations.length, 1);
+    } finally {
+      client.close();
+      await peer.close();
+      await hub.close();
+      stateStore.close();
+      pools.close();
+    }
+  });
+
+  test('Tier A local OCI adapter reuses the managed container and fails cleanly without an engine', async t => {
+    const correlationId = 'corr-12345678-abc';
+    const profile = { imageDigest: `sha256:${'a'.repeat(64)}` };
+    let running = false;
+    const command = args => args[0] === '--remote=false' ? args[1] : args[0];
+    const run = t.mock.fn(async (_engine, args) => {
+      if (command(args) === 'run') {
+        assert.ok(args.includes('--pull=never'));
+        assert.ok(args.includes('--network=none'));
+        assert.equal(args.at(-1), profile.imageDigest);
+        running = true;
+        return {};
+      }
+      assert.equal(command(args), 'inspect');
+      if (!running) throw Object.assign(new Error('missing container'), { stderr: 'no such container' });
+      return { stdout: JSON.stringify([{ Config: { Labels: { 'aperture.compute.correlation': correlationId } }, State: { Running: true } }]) };
+    });
+    const driver = createLocalOciDriver({ engine: 'podman', machineId: 'hub', assertWritable: () => {}, run });
+    const first = await driver.create({ correlationId, profile });
+    assert.equal(first.state, 'running');
+    assert.equal((await driver.create({ correlationId, profile })).providerHandle, first.providerHandle);
+    assert.equal(run.mock.calls.filter(({ arguments: [, args] }) => command(args) === 'run').length, 1);
+    const missing = createLocalOciDriver({
+      engine: 'docker', machineId: 'hub', assertWritable: () => {},
+      run: async () => { throw Object.assign(new Error('missing executable'), { code: 'ENOENT' }); },
+    });
+    await assert.rejects(missing.create({ correlationId, profile }), { code: 'engine-unavailable' });
+  });
+
   test('[os-boundary] an outgoing writer cannot claim cleanup while the new writer continues enrollment', async t => {
     const dir = mkdtempSync(join(tmpdir(), 'ap-pools-handover-'));
     const statePath = join(dir, 'state.json');
@@ -1265,6 +1400,37 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     assert.equal(replaced.status, 'ready');
     assert.equal(replaced.instance.imageDigest, 'sha256:original');
     assert.deepEqual(creates, [creates[0], creates[0]]);
+  });
+
+  test('[os-boundary] retrying an absent intent preserves fields from newer schema writers', async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'ap-retry-forward-'));
+    const path = join(dir, 'pools.sqlite');
+    const pools = openComputePoolStore(path);
+    t.after(() => {
+      pools.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+    const profileId = 'forward-fields';
+    pools.upsertProfile({ profileId, tier: 'C', estimatedCostUsd: 1 });
+    const request = { profileId, idempotencyKey: 'same-attempt' };
+    const pending = await pools.provisionCompute({
+      ...request, driver: { create: async () => ({ status: 'pending-create' }) },
+    });
+    const future = { policyRevision: 2, detail: ['keep'] };
+    const db = new DatabaseSync(path);
+    try {
+      db.prepare("UPDATE compute_intents SET doc_json = json_set(doc_json, '$.futureContract', json(?)) WHERE intent_id = ?")
+        .run(JSON.stringify(future), pending.intent.intentId);
+    } finally {
+      db.close();
+    }
+    const ready = await pools.provisionCompute({
+      ...request,
+      driver: { lookupByCorrelation: async () => ({ exists: false }), create: async () => ({ instanceId: 'forward-ready' }) },
+    });
+    assert.equal(ready.intent.intentId, pending.intent.intentId);
+    assert.deepEqual(ready.intent.futureContract, future);
+    assert.deepEqual(pools.listIntents()[0].futureContract, future);
   });
 
   test('[os-boundary] a second writer reuses the provider create identity while the original call is in flight', async t => {
@@ -1537,6 +1703,31 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
       stop.resolve();
       await release;
     }
+  });
+
+  test('lease acquisition and PID reporting use canonical IDs and replay binds the Thread', async t => {
+    const pools = openComputePoolStore(':memory:', { portRangeStart: 20_000, portRangeEnd: 20_000 });
+    t.after(() => pools.close());
+    pools.registerInstance({ instanceId: 'pool' });
+    const exclusive = { instanceId: ' pool ', ownerId: 'owner', threadId: 'thread-a', idempotencyKey: 'exclusive-key' };
+    const { lease } = await pools.acquireExclusiveLease(exclusive);
+    assert.equal(lease.instanceId, 'pool');
+    assert.equal((await pools.acquireExclusiveLease({ ...exclusive, instanceId: 'pool' })).lease.leaseId, lease.leaseId);
+    await assert.rejects(pools.acquireExclusiveLease({ ...exclusive, threadId: 'thread-b' }), { code: 'conflict' });
+    const shared = { ...exclusive, idempotencyKey: 'shared-key', accountBinding: 'vault:github/team' };
+    const createSubVenue = t.mock.fn(async req => {
+      assert.equal(req.instanceId, 'pool');
+      return { status: 'ready' };
+    });
+    await assert.rejects(pools.acquireSubVenueLease({ ...shared, createSubVenue }), { code: 'exclusive-lease-held' });
+    pools.registerLeaseProcess(` ${lease.leaseId} `, 4321, lease);
+    await pools.releaseLease({
+      leaseId: lease.leaseId, dirtyState: 'clean', stopAttributablePids: async ({ pids }) => assert.deepEqual(pids, [4321]),
+    });
+    assert.equal((await pools.acquireSubVenueLease({ ...shared, createSubVenue })).lease.instanceId, 'pool');
+    await assert.rejects(pools.acquireSubVenueLease({ ...shared, idempotencyKey: 'another', createSubVenue }), { code: 'resource-exhausted' });
+    await assert.rejects(pools.acquireExclusiveLease({ ...exclusive, idempotencyKey: 'another' }), { code: 'shared-siblings-active' });
+    assert.equal(createSubVenue.mock.callCount(), 1);
   });
 
   test('public lease tools expose retry keys and slow PID cleanup can outlast the default RPC deadline', async t => {

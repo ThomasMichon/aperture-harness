@@ -13,8 +13,9 @@ import {
 import {
   GATEWAY_STATE_PROTOCOL, GATEWAY_STATE_SERVICE, canActorWriteState, createGatewayStateStreamSession, isAdminActor,
 } from './state-service.mjs';
-import { createGatewayStateStore } from './state-store.mjs';
+import { createGatewayStateStore, StateStoreError } from './state-store.mjs';
 import { openComputePoolStore } from './compute-pools.mjs';
+import { AUTONOMOUS_OCI_ENGINES, computeWorktreeBranch, createLocalOciDriver } from './autonomous-compute.mjs';
 import { createArtifactApiHandler, openArtifactStore } from './artifact-store.mjs';
 import { createBrowserAuthHandler } from './browser-auth.mjs';
 import { createWs101SubprotocolInjector, renderObservatoryHtml } from './web-ui.mjs';
@@ -69,7 +70,20 @@ export function createGatewayHub({
   const ownsArtifactStore = !artifactStore && Boolean(artifactStoreDir);
   const activeArtifactStore = artifactStore || (artifactStoreDir ? openArtifactStore(artifactStoreDir) : null);
   const ownsComputePoolStore = !computePoolStore && Boolean(computePoolStorePath);
-  const activeComputePoolStore = computePoolStore || (computePoolStorePath ? openComputePoolStore(computePoolStorePath) : null);
+  let activeComputePoolStore = computePoolStore;
+  let computeOpenError = null;
+  if (ownsComputePoolStore) {
+    try {
+      activeComputePoolStore = openComputePoolStore(computePoolStorePath);
+    } catch (err) {
+      computeOpenError = {
+        status: 'unavailable',
+        code: err instanceof StateStoreError ? err.code : 'compute-store-open-failed',
+      };
+      reportStateError(err, { op: 'openComputePoolStore', ...computeOpenError });
+    }
+  }
+  const computeHealth = () => computeOpenError || { status: activeComputePoolStore ? 'available' : 'unconfigured' };
   const resolveArtifactScope = (actor) => {
     const raw = typeof actor.scopeKey === 'string' && actor.scopeKey.length > 0
       ? `scope:${actor.scopeKey}`
@@ -320,7 +334,7 @@ export function createGatewayHub({
     const callerActor = actor || { principal: hubMachineId, roles: ['admin'] };
     const opened = await openHubStream({ service, role, machineId, actor: callerActor, timeoutMs, requiredCapability });
     if (!opened?.ok) {
-      throw new Error(opened?.message || `No live compute driver provider for "${service}"`);
+      throw new StateStoreError(opened?.code || 'driver-unavailable', opened?.message || `No live compute driver provider for "${service}"`);
     }
     return new Promise((resolveCall, rejectCall) => {
       let settled = false;
@@ -341,7 +355,7 @@ export function createGatewayHub({
         if (!line) return finish(new Error(`Compute driver "${service}" closed without reply`));
         try {
           const parsed = JSON.parse(line);
-          if (parsed?.ok === false) return finish(new Error(parsed.message || `Compute driver "${service}" error`));
+          if (parsed?.ok === false) return finish(new StateStoreError(parsed.code || 'driver-failed', parsed.message || `Compute driver "${service}" error`));
           finish(null, parsed?.result !== undefined ? parsed.result : parsed);
         } catch {
           finish(new Error(`Compute driver "${service}" returned invalid JSON`));
@@ -379,6 +393,64 @@ export function createGatewayHub({
     return verdict.ok;
   }
 
+  function autonomousDriver(engine, { profile, actor, machineId }) {
+    if (engine === 'worktree') {
+      if (!machineId) {
+        const sourceId = profile?.sourceId || profile?.profileId;
+        machineId = sourceId ? activeStateStore?.getVenueSource(sourceId)?.machineId : null;
+      }
+      if (!machineId) {
+        throw new StateStoreError('invalid-input', 'Declare a worktree allocator machine on the compute profile or its venue source');
+      }
+      const capability = 'venue-allocator.compute-worktree/1';
+      const allocator = findProvider({
+        service: 'venue-allocator', role: 'provider', machineId,
+        predicate: reg => isProviderMachineAllowedForActor(reg.machineId, actor),
+      });
+      if (!allocator?.capabilities.includes(capability)) {
+        throw new StateStoreError('engine-unavailable', 'No authorized worktree compute allocator is available');
+      }
+      const call = payload => callComputeDriverProvider({
+        service: allocator.service, role: allocator.role, machineId: allocator.machineId, actor,
+        requiredCapability: capability, payload,
+      });
+      function identity(correlationId) {
+        return { instanceId: `worktree-${correlationId}`, providerHandle: computeWorktreeBranch(correlationId) };
+      }
+      return {
+        providerMachineId: allocator.machineId,
+        driverRole: 'builtin-worktree',
+        async create({ profile: template, correlationId }) {
+          const { sourceId = profile?.profileId, baseRef } = template;
+          if (typeof sourceId !== 'string' || !/^[a-z0-9][a-z0-9._:-]{0,127}$/iu.test(sourceId)) {
+            throw new StateStoreError('invalid-input', 'Autonomous worktree compute requires a declared sourceId');
+          }
+          const resource = identity(correlationId);
+          const reply = await call({
+            op: 'venue.provision', sourceId, baseRef, branch: resource.providerHandle,
+            worktreeOnly: true, owner: 'gateway-compute', idempotencyKey: correlationId,
+          });
+          if (reply?.kind !== 'worktree' || reply.branch !== resource.providerHandle) {
+            throw new StateStoreError('driver-failed', 'Allocator did not confirm the declared worktree');
+          }
+          return resource;
+        },
+        async lookupByCorrelation({ correlationId }) {
+          const reply = await call({ op: 'venue.lookupProvisioned', owner: 'gateway-compute', idempotencyKey: correlationId });
+          const resource = identity(correlationId);
+          return reply?.state === 'running' && reply.kind === 'worktree' && reply.branch === resource.providerHandle
+            ? { exists: true, state: 'running', ...resource }
+            : (reply?.state === 'starting' ? { exists: true, state: 'starting' } : null);
+        },
+      };
+    }
+    if (!AUTONOMOUS_OCI_ENGINES.includes(engine)) return null;
+    if ((machineId && machineId !== hubMachineId) || !isProviderMachineAllowedForActor(hubMachineId, actor)) {
+      throw new StateStoreError('engine-unavailable', 'No authorized local OCI runtime is available for the selected machine');
+    }
+    return createLocalOciDriver({ engine, machineId: hubMachineId, assertWritable: assertComputeWritable });
+  }
+
   const effectiveGetComputeDriver = typeof getComputeDriver === 'function'
     ? getComputeDriver
     : (profileId, { actor = null, providerMachineId = null, driverRole = null } = {}) => {
@@ -387,13 +459,20 @@ export function createGatewayHub({
       // A stored role takes precedence over the current profile.
       const role = driverRole || profile?.driver || profile?.engine;
       if (!role) return null;
+      const machineId = providerMachineId || profile?.machineId || null;
+      if (driverRole === 'builtin-worktree') return autonomousDriver('worktree', { actor, machineId });
+      if (driverRole?.startsWith('builtin-oci-')) return autonomousDriver(driverRole.slice('builtin-oci-'.length), { actor, machineId });
       const liveProv = findProvider({
         service: 'compute-driver',
         role,
-        machineId: providerMachineId,
+        machineId,
         predicate: reg => isProviderMachineAllowedForActor(reg.machineId, actor),
       });
-      if (!liveProv) return null;
+      if (!liveProv) {
+        return !driverRole && profile?.tier === 'A' && role === profile.engine
+          ? autonomousDriver(profile.engine, { profile, actor, machineId })
+          : null;
+      }
       const callOpts = { service: liveProv.service, role: liveProv.role, machineId: liveProv.machineId, actor };
       const instancePayload = (op, req) => {
         const inst = req?.instanceId && activeComputePoolStore ? activeComputePoolStore.getInstance(req.instanceId) : null;
@@ -476,7 +555,12 @@ export function createGatewayHub({
     },
     openHubStream,
     statePolicy,
-    getComputePoolStore: () => activeComputePoolStore,
+    getComputePoolStore: () => {
+      if (computeOpenError) {
+        throw new StateStoreError('compute-store-unavailable', 'Compute store unavailable; repair it and restart the Hub', computeHealth());
+      }
+      return activeComputePoolStore;
+    },
     getComputeDriver: effectiveGetComputeDriver,
   }) : null;
 
@@ -1221,6 +1305,7 @@ export function createGatewayHub({
           connections: connections.size,
           providers: registrations.size + (builtinStateProvider ? 1 : 0) + (builtinControlProvider ? 1 : 0),
           state: activeStateStore && !activeStateStore.closed ? activeStateStore.summary() : null,
+          compute: computeHealth(),
         }));
         return;
       }

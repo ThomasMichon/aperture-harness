@@ -77,11 +77,14 @@ function assertNoUrlCredentials(val, label) {
       }
     }
     if (parsed.hash && parsed.hash.length > 1) {
-      const frag = parsed.hash.slice(1).split('?').at(-1);
-      const fragParams = new URLSearchParams(frag);
-      for (const [fk, fv] of fragParams.entries()) {
-        if (fv && (SECRET_QUERY_PARAM_RE.test(fk) || isSecretProperty(fk))) {
-          throw new Error(`${label} contains credential-bearing URL fragment parameter "${fk}"`);
+      const fragment = parsed.hash.slice(1);
+      const queryStart = fragment.indexOf('?');
+      const parts = queryStart === -1 ? [fragment] : [fragment, fragment.slice(queryStart + 1), ...fragment.split('?').slice(2)];
+      for (const part of parts) {
+        for (const [fk, fv] of new URLSearchParams(part)) {
+          if (fv && (SECRET_QUERY_PARAM_RE.test(fk) || isSecretProperty(fk))) {
+            throw new Error(`${label} contains credential-bearing URL fragment parameter "${fk}"`);
+          }
         }
       }
     }

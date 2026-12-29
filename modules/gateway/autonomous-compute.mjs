@@ -1,0 +1,94 @@
+import { execFile } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
+import { promisify } from 'node:util';
+import { StateStoreError } from './state-store.mjs';
+
+export const AUTONOMOUS_OCI_ENGINES = ['podman', 'docker', 'nerdctl'];
+const exec = promisify(execFile);
+const immutableImage = /^(?:[a-z0-9][a-z0-9._:/-]*@)?sha256:[a-f0-9]{64}$/u;
+const correlationPattern = /^corr-[a-f0-9]{8}-[a-f0-9]{3}$/u;
+const engineEnvironment = new Set(['PATH', 'SYSTEMROOT', 'SYSTEMDRIVE', 'WINDIR', 'HOME', 'USERPROFILE', 'XDG_RUNTIME_DIR', 'TEMP', 'TMP', 'TMPDIR']);
+
+export function computeWorktreeBranch(correlationId) {
+  if (!correlationPattern.test(correlationId)) throw new StateStoreError('invalid-input', 'Invalid compute correlation ID');
+  return `aperture/compute/${correlationId}`;
+}
+
+export function createLocalOciDriver({ engine, machineId, assertWritable, run = exec }) {
+  if (!AUTONOMOUS_OCI_ENGINES.includes(engine)) throw new StateStoreError('invalid-input', 'Unsupported autonomous OCI engine');
+  async function command(args) {
+    assertWritable();
+    try {
+      const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => engineEnvironment.has(key.toUpperCase())));
+      if (engine === 'docker') {
+        const rootless = env.XDG_RUNTIME_DIR && join(env.XDG_RUNTIME_DIR, 'docker.sock');
+        env.DOCKER_HOST = process.platform === 'win32' ? 'npipe:////./pipe/docker_engine'
+          : `unix://${rootless && existsSync(rootless) ? rootless : '/var/run/docker.sock'}`;
+      }
+      const engineArgs = engine === 'podman' && process.platform === 'linux' ? ['--remote=false', ...args] : args;
+      return await run(engine, engineArgs, { env, timeout: 30_000, windowsHide: true, maxBuffer: 256 * 1024 });
+    } catch (err) {
+      if (err?.code === 'ENOENT') {
+        throw new StateStoreError('engine-unavailable', `The ${engine} executable is unavailable on the Gateway host`);
+      }
+      throw err;
+    }
+  }
+  function nameFor(correlationId) {
+    if (!correlationPattern.test(correlationId)) throw new StateStoreError('invalid-input', 'Invalid compute correlation ID');
+    return `aperture-compute-${correlationId}`;
+  }
+  async function lookupByCorrelation({ correlationId }) {
+    const name = nameFor(correlationId);
+    let stdout;
+    try {
+      ({ stdout } = await command(['inspect', '--type', 'container', name]));
+    } catch (err) {
+      if (err instanceof StateStoreError) throw err;
+      if (/\b(?:no such (?:container|object)|no container with name or id)\b/iu.test(err.stderr || '')) return { exists: false };
+      throw new StateStoreError('engine-unavailable', `The ${engine} runtime could not inspect the compute container`);
+    }
+    let item;
+    try { [item] = JSON.parse(stdout); } catch {
+      throw new StateStoreError('driver-failed', `The ${engine} runtime returned invalid compute inspection data`);
+    }
+    if (item?.Config?.Labels?.['aperture.compute.correlation'] !== correlationId) {
+      throw new StateStoreError('conflict', 'Compute container name is held by another resource');
+    }
+    return {
+      exists: true, state: item.State?.Running ? 'running' : 'stopped',
+      instanceId: name, providerHandle: name,
+    };
+  }
+  return {
+    driverRole: `builtin-oci-${engine}`,
+    providerMachineId: machineId,
+    lookupByCorrelation,
+    async create({ profile, correlationId }) {
+      const image = profile.image || profile.imageDigest;
+      if (typeof image !== 'string' || !immutableImage.test(image)) {
+        throw new StateStoreError('invalid-input', 'Autonomous OCI compute requires a locally available image pinned by SHA-256 digest');
+      }
+      const name = nameFor(correlationId);
+      const existing = await lookupByCorrelation({ correlationId });
+      if (existing.state === 'running') return existing;
+      try {
+        if (existing.exists) {
+          await command(['start', name]);
+        } else {
+          await command(['run', '--detach', '--pull=never', '--network=none', '--name', name,
+            '--label', `aperture.compute.correlation=${correlationId}`, image]);
+        }
+      } catch (err) {
+        if (err instanceof StateStoreError) throw err;
+        const concurrent = await lookupByCorrelation({ correlationId });
+        if (concurrent.state === 'running') return concurrent;
+        throw new StateStoreError('driver-failed', `The ${engine} runtime could not start the declared compute image`);
+      }
+      const ready = await lookupByCorrelation({ correlationId });
+      if (ready.state !== 'running') throw new StateStoreError('driver-failed', 'The compute container did not stay running');
+      return ready;
+    },
+  };
+}

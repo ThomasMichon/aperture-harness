@@ -120,7 +120,13 @@ export function openComputePoolStore(dbPath = ':memory:', {
   const db = new DatabaseSync(dbPath);
   const currentIso = () => new Date(nowMs()).toISOString();
 
-  db.exec(`
+  try {
+    const metaExists = db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'meta'").get();
+    const existingVer = metaExists ? db.prepare('SELECT value FROM meta WHERE key = ?').get('schemaVersion') : null;
+    if (existingVer && Number(existingVer.value) > COMPUTE_POOL_SCHEMA_VERSION) {
+      throw makeError('unsupported-schema', `Unsupported compute-pools schemaVersion ${existingVer.value}`);
+    }
+    db.exec(`
     PRAGMA journal_mode = WAL;
     PRAGMA foreign_keys = ON;
     PRAGMA busy_timeout = 5000;
@@ -202,18 +208,18 @@ export function openComputePoolStore(dbPath = ':memory:', {
     CREATE INDEX IF NOT EXISTS idx_subvenue_custody_inst ON subvenue_custody(instance_id, status);
   `);
 
-  if (dbPath !== ':memory:') {
-    tightenPrivateFile(dbPath);
-    tightenPrivateFile(`${dbPath}-wal`);
-    tightenPrivateFile(`${dbPath}-shm`);
-  }
+    if (dbPath !== ':memory:') {
+      tightenPrivateFile(dbPath);
+      tightenPrivateFile(`${dbPath}-wal`);
+      tightenPrivateFile(`${dbPath}-shm`);
+    }
 
-  const existingVer = db.prepare('SELECT value FROM meta WHERE key = ?').get('schemaVersion');
-  if (!existingVer) {
-    db.prepare('INSERT INTO meta (key, value) VALUES (?, ?)').run('schemaVersion', String(COMPUTE_POOL_SCHEMA_VERSION));
-  } else if (Number(existingVer.value) > COMPUTE_POOL_SCHEMA_VERSION) {
-    db.close();
-    throw makeError('unsupported-schema', `Unsupported compute-pools schemaVersion ${existingVer.value}`);
+    if (!existingVer) {
+      db.prepare('INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)').run('schemaVersion', String(COMPUTE_POOL_SCHEMA_VERSION));
+    }
+  } catch (err) {
+    try { db.close(); } catch {}
+    throw err;
   }
 
   function emit(type, detail = {}) {
@@ -799,7 +805,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
     function reserveIntent(intent) {
       if (!retryOf) return saveIntent(intent);
       // Absence is only a snapshot: the original create may still reach the provider.
-      const reserved = { ...intent, idempotencyKey: retryOf.idempotencyKey, updatedAt: currentIso() };
+      const reserved = { ...retryOf, ...intent, idempotencyKey: retryOf.idempotencyKey, updatedAt: currentIso() };
       const result = db.prepare(`
         UPDATE compute_intents SET status = 'pending-create', provider_handle = NULL, budget_usd = ?,
           expires_at = ?, doc_json = ?, updated_at = ?
@@ -1260,7 +1266,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
   }
 
   async function acquireExclusiveLease({
-    instanceId,
+    instanceId: requestedInstanceId,
     ownerId,
     threadId = null,
     idempotencyKey = null,
@@ -1271,6 +1277,8 @@ export function openComputePoolStore(dbPath = ':memory:', {
     assertWritable = () => {},
   } = {}) {
     assertWritable();
+    const instanceId = assertSafeId(requestedInstanceId, 'instanceId');
+    const safeThread = threadId == null ? null : assertSafeId(threadId, 'threadId');
     const inst = getInstance(instanceId);
     if (!inst) throw makeError('not-found', `Compute instance not found: ${instanceId}`);
     const safeOwner = assertNonEmptyPrincipal(ownerId, 'ownerId');
@@ -1315,8 +1323,9 @@ export function openComputePoolStore(dbPath = ':memory:', {
         const existingLeaseRow = db.prepare('SELECT * FROM compute_leases WHERE idempotency_key = ?').get(scopedLeaseKey);
         if (existingLeaseRow) {
           const existingLease = { ...JSON.parse(String(existingLeaseRow.doc_json)), status: existingLeaseRow.status };
-          if (existingLeaseRow.instance_id !== instanceId || existingLeaseRow.mode !== 'exclusive' || existingLeaseRow.owner_id !== safeOwner) {
-            throw makeError('conflict', `Lease idempotencyKey "${idempotencyKey}" already used for a different instance or mode`);
+          if (existingLeaseRow.instance_id !== instanceId || existingLeaseRow.mode !== 'exclusive'
+            || existingLeaseRow.owner_id !== safeOwner || (existingLease.threadId ?? null) !== safeThread) {
+            throw makeError('conflict', `Lease idempotencyKey "${idempotencyKey}" already used for a different instance, mode, owner, or Thread`);
           }
           if (existingLeaseRow.status === 'commandeering') return { reservation: existingLease };
           return { result: { lease: existingLease, instance: freshInst, deduplicated: true, fencedPriorIncarnation: Math.max(0, Number(existingLease.incarnation || 1) - 1) } };
@@ -1356,7 +1365,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
         instanceId,
         mode: 'exclusive',
         ownerId: safeOwner,
-        threadId: threadId || null,
+        threadId: safeThread,
         fenceToken: `ft-${randomUUID()}`,
         incarnation: Number(freshInst.incarnation || 1),
         status: 'commandeering',
@@ -1428,7 +1437,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
   const inFlightSubVenues = new Map();
 
   async function acquireSubVenueLease({
-    instanceId,
+    instanceId: requestedInstanceId,
     ownerId,
     threadId,
     repoKey = null,
@@ -1441,6 +1450,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
     assertWritable = () => {},
   } = {}) {
     assertWritable();
+    const instanceId = assertSafeId(requestedInstanceId, 'instanceId');
     const inst = getInstance(instanceId);
     if (!inst) throw makeError('not-found', `Compute instance not found: ${instanceId}`);
     const safeOwner = assertNonEmptyPrincipal(ownerId, 'ownerId');
@@ -1577,7 +1587,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
       if (doc.ownerId !== ownerId) throw makeError('forbidden', `Compute lease "${leaseId}" belongs to another principal`);
       if (!doc.trackedPids.includes(numPid)) doc.trackedPids.push(numPid);
       doc.updatedAt = currentIso();
-      db.prepare('UPDATE compute_leases SET doc_json = ?, updated_at = ? WHERE lease_id = ?').run(JSON.stringify(doc), doc.updatedAt, leaseId);
+      db.prepare('UPDATE compute_leases SET doc_json = ?, updated_at = ? WHERE lease_id = ?').run(JSON.stringify(doc), doc.updatedAt, doc.leaseId);
       return doc;
     }, assertWritable);
   }
