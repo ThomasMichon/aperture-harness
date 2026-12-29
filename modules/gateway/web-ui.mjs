@@ -207,6 +207,11 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
     /* Tab 2: Interactive Fleet Topology (Designs A, B, C) */
     #view-topology { flex: 1; min-height: 0; display: none; flex-direction: column; overflow: hidden; }
     #view-topology.active { display: flex; }
+    #view-inbox { flex: 1; min-height: 0; display: none; flex-direction: column; overflow: hidden; padding: 14px 16px; gap: 12px; }
+    #view-inbox.active { display: flex; }
+    .inbox-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+    .inbox-list { flex: 1; min-height: 0; overflow: auto; display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; align-content: start; }
+    .inbox-item-title, .inbox-card-prompt { min-width: 0; overflow-wrap: anywhere; }
     .topo-bar { padding: 10px 18px; border-bottom: 1px solid var(--border); background: var(--panel); display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; flex-shrink: 0; min-width: 0; }
     .topo-controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0; max-width: 100%; }
     #topo-focus-session { max-width: 100%; min-width: 0; width: min(320px, 100%); text-overflow: ellipsis; }
@@ -242,6 +247,10 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
     .entity-pill .ep-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; font-weight: 600; }
     .entity-pill .ep-top, .entity-pill .ep-top > :first-child { overflow-wrap: anywhere; word-break: break-word; min-width: 0; }
     .entity-pill .ep-sub { font-size: 11px; color: var(--muted); font-family: ui-monospace, Consolas, monospace; word-break: break-all; }
+    .steering-response { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; max-width: 36rem; margin-top: 6px; }
+    .steering-response select, .steering-response textarea { width: 100%; min-width: 0; }
+    .steering-response button { justify-self: start; }
+    .inbox-exception-detail { white-space: pre-wrap; overflow-wrap: anywhere; }
 
     /* Design A: Spatial Machine Swimlanes */
     .topo-lanes { position: relative; z-index: 3; display: flex; gap: 28px; align-items: flex-start; min-height: 460px; flex-wrap: nowrap; }
@@ -277,6 +286,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       <h1>Aperture Workbench</h1>
       <nav class="tabs" aria-label="Workbench views">
         <button type="button" class="tab active" id="tab-workbench">Workspaces &amp; Chat</button>
+        <button type="button" class="tab" id="tab-inbox">Slow-Chat Inbox</button>
         <button type="button" class="tab" id="tab-topology">Topology</button>
         <button type="button" class="tab" id="tab-observatory">Fleet Observatory</button>
       </nav>
@@ -388,6 +398,26 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
         </form>
       </div>
     </main>
+  </div>
+
+  <div id="view-inbox">
+    <div class="inbox-bar">
+      <div class="seg" role="group" aria-label="Forum Lenses">
+        <button type="button" id="lens-operator-inbox" class="active" data-lens="operator-inbox">Operator Inbox</button>
+        <button type="button" id="lens-automated-routines" data-lens="automated-routines">Automated / Routines</button>
+        <button type="button" id="lens-global-agenda" data-lens="global-agenda">Global Agenda</button>
+        <button type="button" id="lens-fleet-topology" data-lens="fleet-topology">Fleet Topology</button>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;">
+        <span id="inbox-snapshot-rev" class="pill">rev 1</span>
+        <button type="button" id="btn-inbox-reload" class="small">Reload Snapshot</button>
+      </div>
+    </div>
+    <div id="inbox-triage-banner" class="card" role="status" style="display:none;padding:10px 12px;"></div>
+    <div id="inbox-list" class="inbox-list"></div>
+    <div style="display:flex;justify-content:flex-end;">
+      <button type="button" id="btn-inbox-more" class="small" style="display:none;">Load Next Page</button>
+    </div>
   </div>
 
   <div id="view-topology">
@@ -605,25 +635,324 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
 
     // --- Tab switching ---
     const tabWb = document.getElementById('tab-workbench');
+    const tabInbox = document.getElementById('tab-inbox');
     const tabTopo = document.getElementById('tab-topology');
     const tabObs = document.getElementById('tab-observatory');
     const viewWb = document.getElementById('view-workbench');
+    const viewInbox = document.getElementById('view-inbox');
     const viewTopo = document.getElementById('view-topology');
     const viewObs = document.getElementById('view-observatory');
     let activeTab = uiGet('activeTab', 'workbench');
-    if (!['workbench', 'topology', 'observatory'].includes(activeTab)) activeTab = 'workbench';
+    if (!['workbench', 'inbox', 'topology', 'observatory'].includes(activeTab)) activeTab = 'workbench';
+    let activeLens = uiGet('activeLens', 'operator-inbox');
+    if (!['operator-inbox', 'automated-routines', 'global-agenda'].includes(activeLens)) {
+      activeLens = 'operator-inbox';
+      uiSet('activeLens', activeLens);
+    }
+    let inboxCursor = null;
+    let inboxRequest = 0;
+    let inboxLoading = false;
+    let reloadSteeringSnapshot = false;
+    let steeringSubmitting = false;
+    const renderedInboxItems = new Map();
+
+    function renderInboxItem(item) {
+      const row = el('div', '', 'entity-pill');
+      row.style.borderLeftColor = item.escalated ? '#f85149' : (item.kind === 'steering-card' ? '#d29922' : '#58a6ff');
+      const top = el('div', '', 'ep-top');
+      top.append(el('span', item.title, 'inbox-item-title'), el('span', item.statusChip, 'pill ' + (item.escalated ? 'bad' : 'ok')));
+      row.append(top, el('div', item.kind + ' · priority ' + item.priority, 'ep-sub'));
+      const doc = item.doc || {};
+      if (item.kind === 'routine-exception') {
+        if (typeof doc.detail === 'string' && doc.detail) row.append(el('div', doc.detail, 'inbox-exception-detail'));
+        if (typeof doc.sessionId === 'string' && doc.sessionId) row.append(el('div', 'Session: ' + doc.sessionId, 'ep-sub'));
+      }
+      if (item.kind !== 'steering-card' || !item.cardId) return row;
+      function renderAdvanceControls(message = '') {
+        form.replaceChildren(el('div', 'Response saved.', 'ep-sub'));
+        const next = el('button', 'Continue Triage', 'small');
+        next.type = 'button';
+        next.dataset.steeringContinue = '';
+        const status = el('span', message, 'ep-sub');
+        status.setAttribute('role', 'status');
+        form.append(next, status);
+        next.addEventListener('click', async () => {
+          if (steeringSubmitting) return;
+          steeringSubmitting = true;
+          next.disabled = true;
+          status.textContent = '';
+          try { await advance(); }
+          catch (err) { status.textContent = 'Could not advance: ' + err.message; }
+          finally { steeringSubmitting = false; next.disabled = false; }
+        });
+        return next;
+      }
+      async function advance() {
+        await rpc('inbox.advanceSteeringTriage', { answeredCardId: item.cardId });
+        if (activeTab === 'inbox' && activeLens === 'operator-inbox') await loadInboxPage(true, true);
+      }
+      const form = el('form', '', 'steering-response');
+      if (typeof doc.prompt === 'string') row.append(el('div', doc.prompt, 'inbox-card-prompt'));
+      row.append(form);
+      if (Array.isArray(doc.forumQuestions)) {
+        const readAnswers = [];
+        if (!doc.forumAnswer) {
+          for (const q of doc.forumQuestions) {
+            const label = el('label', q.prompt, 'inbox-card-prompt');
+            const multi = q.type === 'multi-select';
+            const typedChoice = q.type === 'single-select' && q.allowFreeText;
+            const field = q.type === 'text' ? el('textarea') : el('select');
+            field.setAttribute('aria-label', q.prompt);
+            field.required = q.required && !multi;
+            if (field.tagName === 'TEXTAREA') {
+              field.rows = 2;
+              field.maxLength = 4000;
+            } else {
+              field.multiple = multi;
+              if (!multi) {
+                const option = el('option', 'Choose an answer');
+                option.value = '';
+                field.append(option);
+              }
+              for (const choice of q.type === 'boolean' ? [{ value: 'yes', label: 'Yes' }, { value: 'no', label: 'No' }] : q.options) {
+                const option = el('option', choice.label);
+                option.value = choice.value;
+                field.append(option);
+              }
+            }
+            form.append(label, field);
+            let otherAnswer = null;
+            let otherChoice = null;
+            if (typedChoice) {
+              otherChoice = el('option', 'Enter another answer');
+              field.append(otherChoice);
+              otherAnswer = el('textarea');
+              otherAnswer.rows = 2;
+              otherAnswer.maxLength = 4000;
+              otherAnswer.setAttribute('aria-label', 'Other answer for ' + q.prompt);
+              otherAnswer.hidden = true;
+              otherAnswer.disabled = true;
+              field.addEventListener('change', () => {
+                const selected = field.options[field.selectedIndex] === otherChoice;
+                otherAnswer.hidden = !selected;
+                otherAnswer.disabled = !selected;
+                otherAnswer.required = selected;
+              });
+              form.append(otherAnswer);
+            }
+            const extras = multi && q.allowFreeText ? el('textarea') : null;
+            if (extras) {
+              extras.rows = 2;
+              extras.maxLength = 4000;
+              extras.setAttribute('aria-label', 'Other choices for ' + q.prompt);
+              extras.placeholder = 'Optional: enter other choices, one per line';
+              form.append(extras);
+            }
+            readAnswers.push(() => {
+              if (multi) return [q.id, [...new Set([
+                ...Array.from(field.selectedOptions, option => option.value),
+                ...(extras ? extras.value.split(/\\r?\\n/).map(value => value.trim()).filter(Boolean) : []),
+              ])]];
+              if (q.type === 'boolean') return [q.id, field.value ? field.value === 'yes' : null];
+              if (otherAnswer && field.options[field.selectedIndex] === otherChoice) return [q.id, otherAnswer.value.trim()];
+              return [q.id, field.value];
+            });
+          }
+        }
+        const submit = el('button', doc.forumAnswer ? 'Retry Application' : 'Submit Response', 'small');
+        submit.type = 'submit';
+        const status = el('span', '', 'ep-sub');
+        status.setAttribute('role', 'status');
+        form.append(submit, status);
+        form.addEventListener('submit', async ev => {
+          ev.preventDefault();
+          if (steeringSubmitting) return;
+          steeringSubmitting = true;
+          submit.disabled = true;
+          status.textContent = '';
+          try {
+            await rpc('inbox.answerSteeringCard', { cardId: item.cardId, ...(doc.forumAnswer ? {} : { answers: Object.fromEntries(readAnswers.map(read => read())) }) });
+            await advance();
+          } catch (err) {
+            status.textContent = 'Could not apply the Forum answer: ' + err.message;
+            if (activeTab === 'inbox' && activeLens === 'operator-inbox') {
+              document.getElementById('inbox-triage-banner').textContent = 'Reload Snapshot to check whether the Forum saved the answer.';
+              document.getElementById('inbox-triage-banner').style.display = 'block';
+            }
+          } finally {
+            steeringSubmitting = false;
+            submit.disabled = false;
+          }
+        });
+        return row;
+      }
+      if (item.answered) {
+        renderAdvanceControls();
+        return row;
+      }
+      const actions = Array.isArray(doc.actions) ? doc.actions.filter(a => a && typeof a.id === 'string') : [];
+      const select = el('select');
+      if (actions.length) {
+        select.required = true;
+        select.setAttribute('aria-label', 'Steering action');
+        const placeholder = el('option', 'Choose an action');
+        placeholder.value = '';
+        select.append(placeholder);
+        for (const action of actions) {
+          const option = el('option', action.label || action.id);
+          option.value = action.id;
+          select.append(option);
+        }
+        form.append(select);
+      }
+      const text = el('textarea');
+      text.rows = 2;
+      text.maxLength = 4000;
+      text.required = !actions.length;
+      text.setAttribute('aria-label', 'Steering response');
+      text.placeholder = text.required ? 'Enter a response' : 'Add a note (optional)';
+      select.addEventListener('change', () => {
+        text.required = Boolean(actions.find(a => a.id === select.value)?.requiresText);
+        text.placeholder = text.required ? 'Enter a response' : 'Add a note (optional)';
+      });
+      const submit = el('button', 'Submit Response', 'small');
+      submit.type = 'submit';
+      const status = el('span', '', 'ep-sub');
+      status.setAttribute('role', 'status');
+      form.append(text, submit, status);
+      form.addEventListener('submit', async ev => {
+        ev.preventDefault();
+        if (steeringSubmitting) return;
+        steeringSubmitting = true;
+        submit.disabled = true;
+        status.textContent = '';
+        let saved = false;
+        try {
+          await rpc('inbox.answerSteeringCard', { cardId: item.cardId, text: text.value, ...(select.value ? { actionId: select.value } : {}) });
+          saved = true;
+          await advance();
+        } catch (err) {
+          if (saved) renderAdvanceControls('Could not advance: ' + err.message).focus();
+          else status.textContent = 'Could not submit: ' + err.message;
+        } finally {
+          steeringSubmitting = false;
+          submit.disabled = false;
+        }
+      });
+      return row;
+    }
+
+    async function loadInboxPage(reset = true, restoreSteeringFocus = false, retryDrift = true) {
+      const listEl = document.getElementById('inbox-list');
+      const revEl = document.getElementById('inbox-snapshot-rev');
+      const moreBtn = document.getElementById('btn-inbox-more');
+      const bannerEl = document.getElementById('inbox-triage-banner');
+      if (!reset && (inboxLoading || !inboxCursor)) return;
+      const lens = activeLens;
+      const request = ++inboxRequest;
+      const isCurrent = () => request === inboxRequest && lens === activeLens && activeTab === 'inbox';
+      if (reset) {
+        reloadSteeringSnapshot = restoreSteeringFocus;
+        inboxCursor = null;
+        listEl.replaceChildren();
+        renderedInboxItems.clear();
+        moreBtn.style.display = 'none';
+        revEl.textContent = '—';
+      }
+      inboxLoading = true;
+      moreBtn.disabled = true;
+      let focusCardId;
+      try {
+        const res = await rpc('inbox.query', { lens, limit: 25, ...(inboxCursor ? { cursor: inboxCursor } : {}) });
+        if (!isCurrent()) return;
+        if (res.reloadRequired) {
+          bannerEl.style.display = 'block';
+          if (!reset) {
+            bannerEl.textContent = 'Inbox changed. Reloading…';
+            return await loadInboxPage(true, restoreSteeringFocus);
+          }
+          bannerEl.textContent = 'Reload the Inbox to get the current snapshot.';
+          return;
+        }
+        let nextCard = null;
+        bannerEl.style.display = 'none';
+        if (restoreSteeringFocus) {
+          let steering;
+          try {
+            steering = await rpc('inbox.query', { lens, limit: 1, onlySteeringCards: true });
+          } catch (err) {
+            if (!isCurrent()) return;
+            bannerEl.textContent = 'Could not load the next Steering Card: ' + err.message;
+            bannerEl.style.display = 'block';
+          }
+          if (!isCurrent()) return;
+          if (steering && (steering.reloadRequired || steering.snapshotRev !== res.snapshotRev)) {
+            if (retryDrift) return await loadInboxPage(true, true, false);
+            reloadSteeringSnapshot = true;
+            bannerEl.textContent = 'The Inbox changed during triage. Reload Snapshot to continue.';
+            bannerEl.style.display = 'block';
+            return;
+          }
+          nextCard = steering?.items[0] || null;
+          focusCardId = steering ? nextCard?.itemId ?? null : undefined;
+          if (steering) reloadSteeringSnapshot = false;
+        }
+        revEl.textContent = 'rev ' + res.snapshotRev;
+        if (reset && !res.items.length && !nextCard) listEl.append(el('div', 'No items in this lens.', 'ep-sub'));
+        for (const item of nextCard ? [nextCard, ...res.items] : res.items) {
+          if (renderedInboxItems.has(item.itemId)) continue;
+          const row = renderInboxItem(item);
+          renderedInboxItems.set(item.itemId, row);
+          listEl.append(row);
+        }
+        inboxCursor = res.nextCursor;
+        moreBtn.style.display = inboxCursor ? 'inline-block' : 'none';
+      } catch (err) {
+        if (!isCurrent()) return;
+        bannerEl.style.display = 'block';
+        bannerEl.textContent = 'Inbox unavailable: ' + err.message;
+      } finally {
+        if (isCurrent()) {
+          inboxLoading = false;
+          moreBtn.disabled = false;
+          if (restoreSteeringFocus) {
+            const controls = '.steering-response select, .steering-response textarea, .steering-response button';
+            const currentCard = focusCardId === undefined ? listEl : renderedInboxItems.get(focusCardId);
+            (currentCard?.querySelector(controls) || document.getElementById('btn-inbox-reload')).focus();
+          }
+        }
+      }
+    }
+    document.querySelectorAll('[data-lens]').forEach(btn => {
+      btn.classList.toggle('active', btn.dataset.lens === activeLens);
+      btn.addEventListener('click', () => {
+        if (btn.dataset.lens === 'fleet-topology') { selectTab('topology'); return; }
+        activeLens = btn.dataset.lens;
+        uiSet('activeLens', activeLens);
+        document.querySelectorAll('[data-lens]').forEach(b => b.classList.toggle('active', b === btn));
+        loadInboxPage(true);
+      });
+    });
+    document.getElementById('btn-inbox-reload').addEventListener('click', () => loadInboxPage(true, reloadSteeringSnapshot));
+    document.getElementById('btn-inbox-more').addEventListener('click', () => loadInboxPage(false));
+
     function selectTab(which) {
+      if (which !== 'inbox') inboxRequest++;
       activeTab = which;
       uiSet('activeTab', which);
       tabWb.classList.toggle('active', which === 'workbench');
+      tabInbox.classList.toggle('active', which === 'inbox');
       tabTopo.classList.toggle('active', which === 'topology');
       tabObs.classList.toggle('active', which === 'observatory');
       viewWb.classList.toggle('active', which === 'workbench');
+      viewInbox.classList.toggle('active', which === 'inbox');
       viewTopo.classList.toggle('active', which === 'topology');
       viewObs.classList.toggle('active', which === 'observatory');
       if (which === 'topology') renderTopology();
+      if (which === 'inbox') loadInboxPage(true);
     }
     tabWb.addEventListener('click', () => selectTab('workbench'));
+    tabInbox.addEventListener('click', () => selectTab('inbox'));
     tabTopo.addEventListener('click', () => selectTab('topology'));
     tabObs.addEventListener('click', () => selectTab('observatory'));
 

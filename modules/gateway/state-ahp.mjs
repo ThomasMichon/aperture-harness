@@ -1255,7 +1255,11 @@ export function createAhpControlOps({
     }
     if (effectiveSessionId && !effectiveThreadId) {
       const target = ensureCollection('sessions')[effectiveSessionId];
-      if (target && (target.status === 'closed' || target.status === 'draining')) {
+      // A pending close still needs late dirtiness reports for already-held resources.
+      const updatesExistingCustody = existing?.sessionId === effectiveSessionId && !existing.threadId
+        && existing.resourceKind === resourceKind && existing.resourceId === resourceId
+        && ['active', 'requires-settlement'].includes(existing.status);
+      if (target?.status === 'closed' || (target?.status === 'draining' && !updatesExistingCustody)) {
         throw new StateStoreError('conflict', `Session "${effectiveSessionId}" is ${target.status} and cannot hold standalone custody`);
       }
     }

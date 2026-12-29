@@ -21,6 +21,7 @@ import {
   normalizeThreadHandback,
 } from '../modules/gateway/thread-custody.mjs';
 import { renderObservatoryHtml } from '../modules/gateway/web-ui.mjs';
+import { ingestSessionSourceDelta, isTerminalBoundaryAccounted, markSourceTerminal } from '../modules/session-logging/ingest.mjs';
 import { readVersionedState, writeVersionedStateAtomic } from '../modules/state-contract.mjs';
 import {
   createExternalCachePool,
@@ -1211,6 +1212,32 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
     assert.equal(verdict({ pendingGaps: [{ startOffset: 0, endOffset: 1 }] }, empty).reclaimable, false);
   });
 
+  test('[os-boundary] surviving Session Logging batches cover sanitization omissions but not pending gaps', () => {
+    const root = makeTmp('p84-omission-');
+    const spoolDir = join(root, 'spool');
+    const sourcePath = join(root, 'events.jsonl');
+    const sourceId = 'worker';
+    const scopeKey = 'test-scope';
+    const source = { spoolDir, sourceId, sourcePath, scopeKey };
+    writeFileSync(sourcePath, `${JSON.stringify({ type: 'unrecognized-event' })}\n`);
+    markSourceTerminal(source);
+    const { batch } = ingestSessionSourceDelta(source);
+    assert.equal(batch.gapOnly, true);
+    assert.equal(batch.gaps[0].reason, 'records-omitted-by-sanitization');
+    assert.equal(isTerminalBoundaryAccounted(spoolDir, sourceId, scopeKey), true);
+    const terminalBoundary = { sourceId, scopeKey, sourceGeneration: batch.sourceGeneration, terminalPosition: batch.endOffset };
+    const verdict = (batchPatch, accounting = {}) => evaluateHostStateReclamation({
+      terminalBoundary,
+      accounting: { durableSanitizedBatch: { ...batch, survivesCleanup: true, ...batchPatch }, ...accounting },
+    });
+    assert.equal(verdict({}).reason, 'durable-sanitized-batch-covered');
+    assert.equal(verdict({ survivesCleanup: false }).reclaimable, false);
+    assert.equal(verdict({}, { pendingGaps: batch.gaps }).reclaimable, false);
+    assert.equal(verdict({ pendingGaps: batch.gaps }).reclaimable, false);
+    assert.equal(verdict({ gaps: [{ ...batch.gaps[0], reason: 'invalid-source-json' }] }).reclaimable, false);
+    assert.equal(verdict({ gaps: [{ ...batch.gaps[0], sourceGeneration: batch.sourceGeneration + 1 }] }).reclaimable, false);
+  });
+
   test('[os-boundary] Host captures terminal bytes from the same source used by Session Logging', () => {
     const root = makeTmp('p84-host-log-');
     const contents = '{"type":"session.idle"}\n';
@@ -1397,6 +1424,54 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
       assert.equal(store.getThread('thread').activeSessionId, 'worker');
     } finally {
       store.close();
+    }
+  });
+
+  test('only the migration target supplies the terminal boundary after a partial forced close', async t => {
+    const store = createGatewayStateStore();
+    t.after(() => store.close());
+    const actor = { principal: 'operator' };
+    const sessionId = 'migrating-worker';
+    let sourceAvailable = false;
+    let targetBoundaryAvailable = true;
+    const calls = [];
+    const boundary = (sid, terminalPosition) => ({ sourceId: sid, scopeKey: 'default', sourceGeneration: 1, terminalPosition });
+    store.upsertHost({ hostId: 'source', machineId: 'source-machine' });
+    store.upsertHost({ hostId: 'target', machineId: 'target-machine' });
+    const makePlane = () => createControlPlane({
+      stateStore: store,
+      listLiveProviders: ({ machineId }) => machineId === 'target-machine' || sourceAvailable
+        ? [{ registrationId: machineId, generation: 1 }] : [],
+      openHubStream: route => mockProvider(req => {
+        assert.equal(req.op, 'session.close');
+        calls.push(route.registrationId);
+        return { ok: true, sessionId: req.sessionId, closed: true,
+          terminalBoundary: route.machineId === 'source-machine' || targetBoundaryAvailable
+            ? boundary(req.sessionId, route.machineId === 'target-machine' ? 90 : 10) : undefined };
+      })(),
+    });
+    for (const requireFallback of [false, true]) {
+      const sid = requireFallback ? `${sessionId}-fallback` : sessionId;
+      sourceAvailable = false;
+      targetBoundaryAvailable = !requireFallback;
+      calls.length = 0;
+      store.upsertSession({ sessionId: sid, machineId: 'source-machine', provider: 'ahp', metadata: {
+        hostId: 'source', pendingMigrationTargetHostId: 'target', migrationStateTransferred: true,
+      } });
+      const forced = await callOp(makePlane(), 'sessions.close', { sessionId: sid, force: true, reason: 'Source offline' }, actor);
+      assert.equal(forced.hostClosed, false);
+      assert.deepEqual(forced.session.pendingHostCloseIds, ['source']);
+      assert.equal(forced.session.metadata.pendingMigrationTargetHostId, null);
+      sourceAvailable = true;
+      const final = await callOp(makePlane(), 'sessions.close', { sessionId: sid }, actor);
+      assert.equal(final.hostClosed, true);
+      assert.deepEqual(calls, ['target-machine', 'source-machine']);
+      assert.equal(final.session.metadata.terminalBoundary?.terminalPosition, requireFallback ? undefined : 90);
+      assert.deepEqual(final.session.metadata.terminalBoundary, forced.session.metadata.terminalBoundary);
+      const verdict = await callOp(makePlane(), 'sessions.checkStateReclamation', {
+        sessionId: sid, accounting: { gatewayReceipt: { ...boundary(sid, 10), startOffset: 0, endOffset: 10 } },
+      }, actor);
+      assert.equal(verdict.reclaimable, false);
     }
   });
 

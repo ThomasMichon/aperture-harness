@@ -171,22 +171,29 @@ export function evaluateHostStateReclamation({
   const receipt = accounting.gatewayReceipt;
   const batch = accounting.durableSanitizedBatch;
   const identified = hasTerminalLogIdentity(terminalBoundary);
-  const noGaps = (...lists) => lists.every(gaps => gaps == null || (Array.isArray(gaps) && gaps.length === 0));
-  const accountingHasNoGaps = noGaps(accounting.gaps, accounting.pendingGaps);
+  const noGaps = gaps => gaps == null || (Array.isArray(gaps) && gaps.length === 0);
+  const onlySanitizationOmissions = (gaps, start = 0, end = reqPos) => noGaps(gaps) || (Array.isArray(gaps) && gaps.every(gap =>
+    gap?.reason === 'records-omitted-by-sanitization' && gap.sourceGeneration === reqGen
+    && Number.isSafeInteger(gap.startOffset) && Number.isSafeInteger(gap.endOffset)
+    && gap.startOffset >= start && gap.endOffset <= end && gap.startOffset < gap.endOffset));
+  const accountingHasNoGaps = noGaps(accounting.pendingGaps) && onlySanitizationOmissions(accounting.gaps);
   const explicitRanges = Array.isArray(accounting.coveredRanges) ? accounting.coveredRanges : [];
-  if (identified && reqPos === 0 && accountingHasNoGaps && [receipt, batch, ...explicitRanges].every(e => noGaps(e?.gaps, e?.pendingGaps))) {
+  if (identified && reqPos === 0 && accountingHasNoGaps
+    && [receipt, batch, ...explicitRanges].every(e => noGaps(e?.gaps) && noGaps(e?.pendingGaps))) {
     return { reclaimable: true, reason: 'empty-terminal-boundary', unrecoverableGap: false };
   }
 
   function toRange(evidence) {
     if (!identified || !evidence || Number(evidence.sourceGeneration) !== reqGen
       || evidence.sourceId !== terminalBoundary.sourceId || evidence.scopeKey !== terminalBoundary.scopeKey
-      || !noGaps(evidence.gaps, evidence.pendingGaps)
+      || !noGaps(evidence.pendingGaps)
       || (evidence.startPosition != null && evidence.startOffset != null && evidence.startPosition !== evidence.startOffset)
       || (evidence.endPosition != null && evidence.endOffset != null && evidence.endPosition !== evidence.endOffset)) return null;
     const start = evidence.startPosition ?? evidence.startOffset;
     const end = evidence.endPosition ?? evidence.endOffset;
-    if (!Number.isSafeInteger(start) || start < 0 || !Number.isSafeInteger(end) || end <= start) return null;
+    // Sealed batches and receipts already cover byte spans omitted by sanitization.
+    if (!Number.isSafeInteger(start) || start < 0 || !Number.isSafeInteger(end) || end <= start
+      || !onlySanitizationOmissions(evidence.gaps, start, end)) return null;
     return { start, end };
   }
 

@@ -6,6 +6,7 @@ import {
 import { basename, dirname, join, resolve } from 'node:path';
 import { SUPPORTED_STATE_SCHEMA_VERSION } from '../state-contract.mjs';
 import { assertValidName } from './protocol.mjs';
+import { snapshotRoutinesDatabase } from './routines-and-inbox.mjs';
 import {
   canonicalAssetPathKey as canonicalAssetPathKeyImpl,
   createAssetCatalogOps,
@@ -40,10 +41,11 @@ export class StateStoreError extends Error {
   }
 }
 
-export function restoreGatewayStateBackup({ backupPath, statePath, forumStorePath }) {
+export function restoreGatewayStateBackup({ backupPath, statePath, forumStorePath, routinesStorePath }) {
   backupPath = resolve(backupPath);
   statePath = resolve(statePath);
   forumStorePath = forumStorePath ? resolve(forumStorePath) : `${statePath}.forum.sqlite`;
+  routinesStorePath = routinesStorePath ? resolve(routinesStorePath) : `${statePath}.routines.sqlite`;
   assertNotSymlink(backupPath, 'backup file');
   const saved = JSON.parse(readFileSync(backupPath, 'utf8').replace(/^\uFEFF/u, ''));
   if (!isPlainObject(saved) || !Number.isInteger(saved.schemaVersion)
@@ -57,21 +59,35 @@ export function restoreGatewayStateBackup({ backupPath, statePath, forumStorePat
   if (gatewayBackup?.forumSnapshot === true && !hasForum) {
     throw new StateStoreError('incomplete-backup', 'The Forum SQLite snapshot must accompany this Gateway state backup');
   }
+  const routinesBackupPath = `${backupPath}.routines.sqlite`;
+  assertNotSymlink(routinesBackupPath, 'Routines backup file');
+  const hasRoutines = existsSync(routinesBackupPath);
+  if (gatewayBackup?.routinesSnapshot === true && !hasRoutines) {
+    throw new StateStoreError('incomplete-backup', 'The Routines SQLite snapshot must accompany this Gateway state backup');
+  }
   const lockOwnerId = randomUUID();
   const lockPath = acquireExclusiveStoreLock(statePath, lockOwnerId);
   let restoredForum = false;
+  let restoredRoutines = false;
   try {
-    for (const path of [statePath, forumStorePath, `${forumStorePath}-wal`, `${forumStorePath}-shm`, `${forumStorePath}-journal`]) {
-      if (lstatSync(path, { throwIfNoEntry: false })) throw new StateStoreError('conflict', 'Restore requires fresh Gateway state and Forum paths');
+    for (const path of [statePath, forumStorePath, `${forumStorePath}-wal`, `${forumStorePath}-shm`, `${forumStorePath}-journal`,
+      routinesStorePath, `${routinesStorePath}-wal`, `${routinesStorePath}-shm`, `${routinesStorePath}-journal`]) {
+      if (lstatSync(path, { throwIfNoEntry: false })) throw new StateStoreError('conflict', 'Restore requires fresh Gateway state and SQLite paths');
     }
     if (hasForum) {
       snapshotForumDatabase(forumBackupPath, forumStorePath);
       restoredForum = true;
     }
+    if (hasRoutines) {
+      mkdirSync(dirname(routinesStorePath), { recursive: true, mode: 0o700 });
+      if (!snapshotRoutinesDatabase(routinesBackupPath, routinesStorePath)) throw new StateStoreError('incomplete-backup', 'Routines snapshot disappeared');
+      restoredRoutines = true;
+    }
     writeExclusiveFileAtomic(statePath, state, 0o600);
-    return { statePath, ...(restoredForum ? { forumStorePath } : {}), revision: state.revision };
+    return { statePath, ...(restoredForum ? { forumStorePath } : {}), ...(restoredRoutines ? { routinesStorePath } : {}), revision: state.revision };
   } catch (err) {
     if (restoredForum) rmSync(forumStorePath, { force: true });
+    if (restoredRoutines) rmSync(routinesStorePath, { force: true });
     throw err;
   } finally {
     releaseExclusiveStoreLock(statePath, lockPath, lockOwnerId);
@@ -646,21 +662,28 @@ export function createGatewayStateStore({
     }
   }
 
-  function writeBackupSnapshot(sourceDoc, tag, forumSnapshot = null, checkLease = () => {}) {
+  function writeBackupSnapshot(sourceDoc, tag, { forumSnapshot, routinesSnapshot, checkLease = () => {} } = {}) {
     if (!resolvedBackupDir) return null;
     const base = resolvedPath ? basename(resolvedPath, '.json') : 'gateway-state';
     const stamp = new Date(nowMs()).toISOString().replaceAll(/[:.]/gu, '-');
     const safeTag = String(tag || 'snapshot').replaceAll(/[^a-zA-Z0-9._-]/gu, '-');
     const outPath = join(resolvedBackupDir, `${base}.${safeTag}-${stamp}-${randomBytes(3).toString('hex')}.json`);
+    mkdirSync(resolvedBackupDir, { recursive: true, mode: 0o700 });
+    assertNotSymlink(resolvedBackupDir, 'directory');
     const forumBackupPath = forumSnapshot ? `${outPath}.forum.sqlite` : null;
-    if (forumSnapshot) forumSnapshot(forumBackupPath);
+    const routinesBackupPath = routinesSnapshot ? `${outPath}.routines.sqlite` : null;
     try {
+      if (forumSnapshot) forumSnapshot(forumBackupPath);
+      const savedRoutines = routinesSnapshot ? routinesSnapshot(routinesBackupPath) !== false : false;
       checkLease();
-      writeFileFn(outPath, forumSnapshot ? { ...sourceDoc, gatewayBackup: { forumSnapshot: true } } : sourceDoc, 0o600);
+      writeFileFn(outPath, forumSnapshot || savedRoutines ? { ...sourceDoc, gatewayBackup: {
+        ...(forumSnapshot ? { forumSnapshot: true } : {}), ...(savedRoutines ? { routinesSnapshot: true } : {}),
+      } } : sourceDoc, 0o600);
       checkLease();
     } catch (err) {
       rmSync(outPath, { force: true });
       if (forumBackupPath) rmSync(forumBackupPath, { force: true });
+      if (routinesBackupPath) rmSync(routinesBackupPath, { force: true });
       throw err;
     }
     return outPath;
@@ -833,14 +856,10 @@ export function createGatewayStateStore({
     }
   }
 
-  function writePersistedStateFenced() {
-    if (!resolvedPath) return;
-    if (!lockPath) {
-      writeFileFn(resolvedPath, doc, 0o600);
-      return;
-    }
-    // Serialize the final ownership check + disk write under the reclaim mutex so an expired
-    // writer cannot overwrite a successor's committed snapshot during or after synchronous I/O.
+  function withWriterFence(write) {
+    assertWritable();
+    if (!lockPath) return write();
+    // Keep the writer check and disk write under the same mutex used for lock takeover.
     const reclaimPath = `${resolvedPath}.lock.reclaim`;
     if (!tryAcquireReclaimMutex(reclaimPath, lockOwnerId, lockTtlMs, lockNowMs)) {
       throw new StateStoreError('concurrent-writer', `Gateway state ${resolvedPath} lock takeover is in progress`);
@@ -854,7 +873,7 @@ export function createGatewayStateStore({
           `Gateway state writer lock expired or was superseded before persistence (owner=${holder?.ownerId ?? 'none'})`,
         );
       }
-      writeFileFn(resolvedPath, doc, 0o600);
+      const result = write();
       if (now - lastLockRefreshMs >= Math.max(250, Math.floor(lockTtlMs / 3))) {
         try {
           atomicWriteJsonSecure(lockPath, {
@@ -866,9 +885,14 @@ export function createGatewayStateStore({
           lastLockRefreshMs = now;
         } catch { /* Next write verifies lock ownership explicitly. */ }
       }
+      return result;
     } finally {
       releaseReclaimMutex(reclaimPath, lockOwnerId);
     }
+  }
+
+  function writePersistedStateFenced() {
+    if (resolvedPath) withWriterFence(() => writeFileFn(resolvedPath, doc, 0o600));
   }
 
   function commitMutation(rollback = null, { flushNow = false } = {}) {
@@ -1055,22 +1079,32 @@ export function createGatewayStateStore({
     };
   }
 
-  function createBackup(reason = 'manual', { forumStore = null, forumStorePath = null } = {}) {
-    return withWriterLease(checkLease => {
+  function createBackup(reason = 'manual', {
+    routinesStore = null,
+    routinesStorePath = resolvedPath ? `${resolvedPath}.routines.sqlite` : null,
+    forumStore = null,
+    forumStorePath = null,
+  } = {}) {
+    const backup = checkLease => {
       if (!resolvedBackupDir) {
         throw new StateStoreError('invalid-input', 'Backup requires a persistent statePath or backupDir');
       }
       const source = forumStorePath || (resolvedPath ? `${resolvedPath}.forum.sqlite` : null);
       if (source) assertNotSymlink(source, 'Forum state file');
-      const snapshot = forumStore ? path => forumStore.snapshot(path)
+      if (routinesStorePath && routinesStorePath !== ':memory:') assertNotSymlink(routinesStorePath, 'Routines state file');
+      const forumSnapshot = forumStore ? path => forumStore.snapshot(path)
         : source && existsSync(source) ? path => snapshotForumDatabase(source, path) : null;
-      const backupPath = writeBackupSnapshot(doc, `backup-${reason}`, snapshot, checkLease);
+      const routinesSnapshot = routinesStore ? path => routinesStore.snapshot(path)
+        : routinesStorePath && existsSync(routinesStorePath) ? path => snapshotRoutinesDatabase(routinesStorePath, path) : null;
+      const backupPath = writeBackupSnapshot(doc, `backup-${reason}`, { forumSnapshot, routinesSnapshot, checkLease });
       return {
         backupPath,
-        ...(snapshot ? { forumBackupPath: `${backupPath}.forum.sqlite` } : {}),
+        ...(forumSnapshot ? { forumBackupPath: `${backupPath}.forum.sqlite` } : {}),
+        ...(routinesSnapshot && existsSync(`${backupPath}.routines.sqlite`) ? { routinesBackupPath: `${backupPath}.routines.sqlite` } : {}),
         schemaVersion: doc.schemaVersion, revision: doc.revision, createdAt: currentIso(),
       };
-    });
+    };
+    return withWriterLease(backup);
   }
 
   function flush() {
@@ -1388,8 +1422,9 @@ export function createGatewayStateStore({
     get standby() { return inStandby; },
     get readOnly() { return readOnly; },
 
-    summary,
     assertWritable,
+    withWriterFence,
+    summary,
     createBackup,
     withWriterLease,
     promoteToWriter,
