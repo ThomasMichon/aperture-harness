@@ -737,37 +737,50 @@ export function openResourceFence(dbPath = ':memory:', {
       } else {
         handleIncarnation = persisted;
       }
-      // Bind explicit fences to the reported containmentToken when supplied so delayed out-of-order
-      // sync replies for custody A can NEVER fence newly acquired custody B on the same workspace!
-      const tokenBoundTargets = new Map();
+      // Bind explicit fences to ALL reported containmentTokens per resourceKey so when
+      // `reconcileHostCustody` reports multiple tokens for one resource (e.g. rejected token B
+      // plus held token A), a later target NEVER overwrites an earlier rejected token!
+      const tokenBoundTargets = new Map(); // resourceKey -> Set<string> | null (null = wildcard)
       if (Array.isArray(fencedTargets)) {
         for (const t of fencedTargets) {
-          if (t && typeof t.resourceKey === 'string' && t.resourceKey) {
-            tokenBoundTargets.set(t.resourceKey, typeof t.containmentToken === 'string' && t.containmentToken ? t.containmentToken : null);
+          if (!t || typeof t.resourceKey !== 'string' || !t.resourceKey) continue;
+          if (typeof t.containmentToken === 'string' && t.containmentToken) {
+            if (!tokenBoundTargets.has(t.resourceKey)) tokenBoundTargets.set(t.resourceKey, new Set());
+            const existingSet = tokenBoundTargets.get(t.resourceKey);
+            if (existingSet) existingSet.add(t.containmentToken);
+          } else {
+            tokenBoundTargets.set(t.resourceKey, null);
           }
         }
       }
       if (Array.isArray(fencedResourceKeys)) {
         for (const rk of fencedResourceKeys) {
           if (typeof rk !== 'string' || !rk) continue;
-          const boundToken = tokenBoundTargets.has(rk)
-            ? tokenBoundTargets.get(rk)
-            : (expectedMap ? (expectedMap.get(rk) || null) : null);
-          let res;
-          if (boundToken) {
-            res = db.prepare(`
-              UPDATE resource_custody
-              SET state = 'fenced-prior-incarnation', updated_at = ?
-              WHERE resource_key = ? AND containment_token = ? AND state IN ('active', 'disconnect-grace')
-            `).run(nowIso, rk, boundToken);
+          let targetTokens = null;
+          if (tokenBoundTargets.has(rk)) {
+            targetTokens = tokenBoundTargets.get(rk);
+          } else if (expectedMap && expectedMap.get(rk)) {
+            targetTokens = new Set([expectedMap.get(rk)]);
+          }
+          let changed = 0;
+          if (targetTokens instanceof Set && targetTokens.size > 0) {
+            for (const tok of targetTokens) {
+              const res = db.prepare(`
+                UPDATE resource_custody
+                SET state = 'fenced-prior-incarnation', updated_at = ?
+                WHERE resource_key = ? AND containment_token = ? AND state IN ('active', 'disconnect-grace')
+              `).run(nowIso, rk, tok);
+              changed += Number(res.changes || 0);
+            }
           } else {
-            res = db.prepare(`
+            const res = db.prepare(`
               UPDATE resource_custody
               SET state = 'fenced-prior-incarnation', updated_at = ?
               WHERE resource_key = ? AND state IN ('active', 'disconnect-grace')
             `).run(nowIso, rk);
+            changed += Number(res.changes || 0);
           }
-          if (Number(res.changes) > 0 && !fencedKeys.includes(rk)) fencedKeys.push(rk);
+          if (changed > 0 && !fencedKeys.includes(rk)) fencedKeys.push(rk);
         }
       }
       db.exec('COMMIT');

@@ -264,15 +264,51 @@ export async function main(argv) {
     await connector.start();
     const controlClient = createGatewayControlClient({ connector });
 
+    // Acquire exclusive workspace custody before starting a standalone Venue runtime so standalone
+    // Venues obey the exact same resource-boundary fencing as allocator-managed Venues!
+    const { openResourceFence } = await import('../gateway/resource-fence.mjs');
+    const { createVenueProcessBoundary } = await import('./process-boundary.mjs');
+    const venueWorkspace = resolve(flags.workspace);
+    const fencePath = typeof flags['resource-fence-db'] === 'string' && flags['resource-fence-db'].trim()
+      ? resolve(flags['resource-fence-db'].trim())
+      : join(homedir(), '.aperture', 'resource-fence.sqlite');
+    const standaloneFence = openResourceFence(fencePath);
+    const processBoundary = createVenueProcessBoundary({ venueId });
+    const custodyRes = standaloneFence.acquireWriteCustody({
+      resource: { kind: 'worktree', machineId, path: venueWorkspace, resolvedPath: venueWorkspace },
+      ownerId: venueId,
+      ownerKind: 'worker',
+      processGroupId: processBoundary.boundaryId,
+    });
+    const standaloneCustody = custodyRes.custody;
+    const isCustodyValid = () => {
+      try {
+        const cur = standaloneFence.getCustody(standaloneCustody.resourceKey);
+        if (
+          !cur
+          || cur.state !== 'active'
+          || cur.ownerId !== standaloneCustody.ownerId
+          || cur.containmentToken !== standaloneCustody.containmentToken
+          || cur.authorityIncarnation !== standaloneFence.authorityIncarnation
+        ) return false;
+        const expMs = Date.parse(cur.leaseExpiresAt);
+        return Number.isFinite(expMs) && Date.now() < expMs;
+      } catch {
+        return false;
+      }
+    };
+
     const runtime = await startVenueRuntime({
       venueId,
       prefix: flags.prefix,
-      workspace: resolve(flags.workspace),
+      workspace: venueWorkspace,
       repo: typeof flags.repo === 'string' ? flags.repo : null,
       branch: typeof flags.branch === 'string' ? flags.branch : null,
       sdkDir,
       connector,
       controlClient,
+      processBoundary,
+      isCustodyValid,
       onLog: log,
     });
 
