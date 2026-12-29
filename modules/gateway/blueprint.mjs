@@ -692,11 +692,11 @@ export function reconcileBlueprintToGateway({
     const adoptingLegacy = Boolean(existing && existing.metadata?.blueprintManaged !== true);
     const baseExistingMeta = { ...(existing?.metadata || {}) };
     if (adoptingLegacy) {
-      // Never inherit non-admin legacy routing fields when adopting a source into the operator-approved Blueprint!
-      delete baseExistingMeta.allocatorService;
-      delete baseExistingMeta.allocatorRole;
-      delete baseExistingMeta.venueService;
-      delete baseExistingMeta.venueRole;
+      // Explicitly null out non-admin legacy routing fields because upsertVenueSource deep-merges metadata!
+      baseExistingMeta.allocatorService = null;
+      baseExistingMeta.allocatorRole = null;
+      baseExistingMeta.venueService = null;
+      baseExistingMeta.venueRole = null;
     }
     const clearFields = [];
     if (!s.path) clearFields.push('path');

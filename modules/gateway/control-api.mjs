@@ -2465,6 +2465,7 @@ export function createControlPlane({
               );
             }
 
+            const effectiveOwner = existingResumeOp ? existingResumeOp.owner : actor.principal;
             const allocReply = await requestProviderJsonRpc({
               service: allocatorSvc,
               role: allocatorRole,
@@ -2482,8 +2483,8 @@ export function createControlPlane({
                 baseRef: reqBaseRef,
                 prefix: requestedPrefix,
                 sessionId: targetSessionId,
-                owner: actor.principal,
-                idempotencyKey: provIdemKey ? `${actor.principal}:${provIdemKey}` : null,
+                owner: effectiveOwner,
+                idempotencyKey: provIdemKey ? `${effectiveOwner}:${provIdemKey}` : null,
                 sourceMetadata: source.metadata || {},
                 metadata: isPlainObject(params.metadata) ? params.metadata : {},
                 ...(typeof params.operationId === 'string' && params.operationId.trim() ? { operationId: params.operationId.trim() } : {}),
@@ -2587,7 +2588,7 @@ export function createControlPlane({
                 path: allocReply.workspace.trim(),
                 repo: allocReply.repo || source.repo || null,
                 branch: allocReply.branch || null,
-                owner: actor.principal,
+                owner: effectiveOwner,
                 status: 'active',
                 metadata: {
                   sourceId: source.sourceId,
@@ -2621,7 +2622,7 @@ export function createControlPlane({
                   tools: Array.isArray(allocReply.tools) ? allocReply.tools.map(String) : [],
                   state: 'available',
                   venueModelRequests: 0,
-                  owner: actor.principal,
+                  owner: effectiveOwner,
                   metadata: {
                     service: typeof allocReply.service === 'string' && allocReply.service.trim() ? allocReply.service.trim() : 'venue',
                     role: typeof allocReply.role === 'string' && allocReply.role.trim() ? allocReply.role.trim() : 'provider',
@@ -2645,7 +2646,7 @@ export function createControlPlane({
                   idempotencyKey: provIdemKey ? `${provIdemKey}:attach` : null,
                   ttlSec: params.ttlSec,
                   metadata: isPlainObject(params.metadata) ? params.metadata : undefined,
-                  owner: actor.principal,
+                  owner: effectiveOwner,
                   runtimeConfirmed: false,
                 });
                 if (reserved.status === 'attached') return reserved;
