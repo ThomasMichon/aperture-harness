@@ -185,6 +185,7 @@ export function waitForValidConfig({
   selectionFile = null,
   backupIntervalMs = 15_000,
   onRetired = null,
+  requireValid = false,
 }) {
   const tryLoad = () => {
     if (!cfgPath || !existsSync(cfgPath)) return { ok: false, reason: 'missing', detail: `Config not found: ${cfgPath}` };
@@ -201,6 +202,7 @@ export function waitForValidConfig({
 
   const immediate = tryLoad();
   if (immediate.ok) return Promise.resolve(immediate.config);
+  if (requireValid) return Promise.reject(new Error(immediate.detail));
 
   writePeerHeartbeat(runtimeDir, appId, generation, 'ready', { standby: true, reason: immediate.reason, detail: immediate.detail });
   console.log(JSON.stringify({ event: 'service-awaiting-config', appId, cfgPath, reason: immediate.reason, detail: immediate.detail }));
@@ -705,7 +707,7 @@ function buildVerifierFromConfig(authCfg) {
   throw new Error(`Unsupported auth scheme: ${authCfg.scheme}`);
 }
 
-export async function main(argv) {
+export async function main(argv, { onListening = null } = {}) {
   const { positional, flags } = parseArgs(argv);
   const [command] = positional;
   const dataDir = flags['data-dir'] || null;
@@ -742,6 +744,7 @@ export async function main(argv) {
     while (!terminating) {
       const cfg = await waitForValidConfig({
         cfgPath,
+        requireValid: Boolean(onListening),
         runtimeDir,
         appId: 'gateway-hub',
         generation,
@@ -825,6 +828,13 @@ export async function main(argv) {
         : (cfg.state && typeof cfg.state === 'object' ? cfg.state : null);
       const statePath = flags['state-file'] || stateCfg?.path || null;
       const stateBackupDir = flags['backup-dir'] || stateCfg?.backupDir || null;
+      const artifactStoreDir = flags['artifact-store-dir']
+        ? resolve(flags['artifact-store-dir'])
+        : (cfg.artifactStoreDir ? resolve(cfg.artifactStoreDir) : null);
+      const relCfg = cfg.relationalState && typeof cfg.relationalState === 'object' ? cfg.relationalState : null;
+      const relSqlitePath = flags['relational-state-sqlite'] || relCfg?.sqlitePath || null;
+      const { assertNoInterruptedRestore } = await import('./state-store.mjs');
+      assertNoInterruptedRestore(statePath, relSqlitePath, recoveryStatePath, artifactStoreDir);
       let stateStore = null;
       if (statePath) {
         const { createGatewayStateStore } = await import('./state-store.mjs');
@@ -846,8 +856,6 @@ export async function main(argv) {
         }
       }
 
-      const relCfg = cfg.relationalState && typeof cfg.relationalState === 'object' ? cfg.relationalState : null;
-      const relSqlitePath = flags['relational-state-sqlite'] || relCfg?.sqlitePath || null;
       const relPg = flags['relational-state-pg-url'] || relCfg?.pg || null;
       const relLeaseTtlMs = Number.isFinite(relCfg?.leaseTtlMs) && relCfg.leaseTtlMs >= 1000 ? relCfg.leaseTtlMs : 15_000;
       let relationalStore = null;
@@ -891,10 +899,6 @@ export async function main(argv) {
         throw new Error(`Invalid --healthz-mode value: "${healthzMode}" (expected "full" or "minimal")`);
       }
 
-      const artifactStoreDir = flags['artifact-store-dir']
-        ? resolve(flags['artifact-store-dir'])
-        : (cfg.artifactStoreDir ? resolve(cfg.artifactStoreDir) : null);
-
       const hub = createGatewayHub({
         verifyAuth: buildVerifierFromConfig(cfg.auth),
         browserAuth: cfg.browserAuth === undefined ? null : cfg.browserAuth,
@@ -913,7 +917,14 @@ export async function main(argv) {
           console.error(JSON.stringify({ event: 'gateway-state-error', ...ctx, code: err?.code || 'error', message: err?.message || String(err) }));
         },
       });
-      const addr = await hub.listen(cfg.port ?? 0, cfg.host || '127.0.0.1');
+      let addr;
+      try {
+        addr = await hub.listen(cfg.port ?? 0, cfg.host || '127.0.0.1');
+      } catch (err) {
+        await relationalStore?.close();
+        await hub.close();
+        throw err;
+      }
       let promoteTimer = null;
       let leaseRenewTimer = null;
       let relReconnectTimer = null;
@@ -1072,7 +1083,7 @@ export async function main(argv) {
         ...(stateStore ? { statePath: stateStore.statePath, stateSchemaVersion: stateStore.schemaVersion, stateStandby: stateStore.standby } : {}),
         ...(relationalStore ? { relationalDialect: relationalStore.dialect, relationalIncarnation: relationalStore.authorityIncarnation, relationalStandby } : {}),
       });
-      console.log(JSON.stringify({
+      const listening = {
         event: 'gateway-hub-listening',
         host: addr.address,
         port: addr.port,
@@ -1080,7 +1091,13 @@ export async function main(argv) {
         healthzMode,
         ...(stateStore ? { statePath: stateStore.statePath, stateRevision: stateStore.revision, stateStandby: stateStore.standby } : {}),
         ...(relationalStore ? { relationalDialect: relationalStore.dialect, relationalIncarnation: relationalStore.authorityIncarnation, relationalStandby } : {}),
-      }));
+      };
+      if (onListening) {
+        onListening(listening);
+        onListening = null;
+      } else {
+        console.log(JSON.stringify(listening));
+      }
 
       await new Promise(resolveReload => {
         let done = false;

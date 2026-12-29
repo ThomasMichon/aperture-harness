@@ -9,6 +9,9 @@ import { tmpdir } from 'node:os';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import { openArtifactStore } from './artifact-store.mjs';
 import { openWorkingWiki } from './working-wiki.mjs';
+import { acquireGatewayFileLock, assertNoInterruptedRestore } from './state-store.mjs';
+import { readTaskDispatch } from './state-work.mjs';
+import { openSessionLogCatalog } from '../session-logging/catalog.mjs';
 
 let cachedDatabaseSync = null;
 async function getDatabaseSync() {
@@ -40,6 +43,7 @@ const SHA256_RE = /^[0-9a-f]{64}$/u;
 const MAX_ARCHIVE_HEADER_BYTES = 64 * 1024;
 const MAX_ARCHIVE_PAYLOAD_BYTES = 512 * 1024 * 1024;
 const AUTHORITY_INC_GAP = 1000;
+const positiveDays = value => Number.isFinite(value) && value > 0;
 
 function assertSafeArchiveId(val) {
   if (typeof val !== 'string' || !SAFE_ARCHIVE_ID_RE.test(val) || val.includes('..')) {
@@ -90,7 +94,24 @@ function iterateCollection(collection) {
   if (collection && typeof collection === 'object') {
     return Object.values(collection).filter(v => v && typeof v === 'object');
   }
+
   return [];
+}
+
+function recoverTask(task, taskId, pausedAutopilotItems, openExternalRefs) {
+  const { autopilot, repo, prNumber, targetRef, expectedHeadSha } = readTaskDispatch(task);
+  let changed = Boolean(task.lease || task.claim);
+  if (task.lease) task.lease = null;
+  if (task.claim) task.claim = null;
+  if (autopilot && ['queued', 'running', 'claimed', 'waiting'].includes(task.status)) {
+    task.status = 'paused-for-recovery';
+    changed = true;
+    pausedAutopilotItems.push({ taskId, title: task.title || taskId, repo, prNumber, targetRef });
+  }
+  if (repo && prNumber !== null) {
+    openExternalRefs.push({ itemId: taskId, kind: 'pr', repo, prNumber, expectedHeadSha, status: 'pending-reconciliation' });
+  }
+  return changed;
 }
 
 function canonicalAssetPathKey(machineId, rawPath) {
@@ -109,40 +130,31 @@ async function allocateDurableIncarnation({
   tier1Incarnation = 1,
   authorityFloor = 0,
 } = {}) {
-  let persistedCounter = 0;
-  let existingDoc = null;
-  if (authorityCounterPath && existsSync(resolve(authorityCounterPath))) {
-    const absCounter = resolve(authorityCounterPath);
+  const readCounter = () => {
+    if (!authorityCounterPath || !existsSync(authorityCounterPath)) return null;
+    const absCounter = authorityCounterPath;
     let doc;
     try {
       doc = JSON.parse(readFileSync(absCounter, 'utf8').replace(/^\uFEFF/u, ''));
     } catch (err) {
       throw new Error(`Authority counter file "${absCounter}" is unreadable or corrupt (repair before restore): ${err?.message || err}`);
     }
-    if (!doc || typeof doc !== 'object' || Array.isArray(doc) || !Number.isInteger(doc.lastAuthorityIncarnation) || doc.lastAuthorityIncarnation < 0) {
+    if (!doc || typeof doc !== 'object' || Array.isArray(doc) || !Number.isSafeInteger(doc.lastAuthorityIncarnation) || doc.lastAuthorityIncarnation < 0) {
       throw new Error(`Authority counter file "${absCounter}" contains invalid lastAuthorityIncarnation (repair before restore)`);
     }
     if (doc.schemaVersion !== undefined && (!Number.isInteger(doc.schemaVersion) || doc.schemaVersion < 1 || doc.schemaVersion > 1)) {
       throw new Error(`Authority counter file "${absCounter}" uses unsupported schemaVersion ${String(doc.schemaVersion)} (supported <= 1)`);
     }
-    persistedCounter = doc.lastAuthorityIncarnation;
-    existingDoc = doc;
-  }
+    return doc;
+  };
   const baseFloor = Math.max(
     Number.isInteger(restoredIncarnation) ? restoredIncarnation : 1,
     Number.isInteger(tier1Incarnation) ? tier1Incarnation : 1,
     Number.isFinite(authorityFloor) ? Math.floor(authorityFloor) : 0,
   );
-  const runCounterAllocation = async () => {
-    let persistedCounter = 0;
-    let existingDoc = null;
-    if (authorityCounterPath && existsSync(authorityCounterPath)) {
-      try {
-        existingDoc = JSON.parse(readFileSync(authorityCounterPath, 'utf8'));
-        const v = Number(existingDoc?.lastAuthorityIncarnation || 0);
-        if (Number.isInteger(v) && v >= 0) persistedCounter = v;
-      } catch {}
-    }
+  const runCounterAllocation = async (lock) => {
+    const existingDoc = readCounter();
+    const persistedCounter = existingDoc?.lastAuthorityIncarnation ?? 0;
     const minAllowed = Math.max(persistedCounter + 1, baseFloor + AUTHORITY_INC_GAP);
     let next;
     if (typeof allocateAuthorityIncarnation === 'function') {
@@ -153,7 +165,7 @@ async function allocateDurableIncarnation({
         persistedCounter,
         minAllowed,
       });
-      if (!Number.isInteger(allocated) || allocated < minAllowed) {
+      if (!Number.isSafeInteger(allocated) || allocated < minAllowed) {
         throw new Error(`External authority allocator returned invalid incarnation ${String(allocated)} (must be integer >= ${minAllowed})`);
       }
       next = allocated;
@@ -165,7 +177,9 @@ async function allocateDurableIncarnation({
         ? persistedCounter + 1 + randomInt(0, 1000)
         : baseFloor + AUTHORITY_INC_GAP + jump;
     }
+    if (!Number.isSafeInteger(next)) throw new Error('Authority incarnation counter exhausted');
     if (authorityCounterPath) {
+      lock.assertOwnership();
       writeFilePrivateAtomic(authorityCounterPath, JSON.stringify({
         ...(existingDoc || {}),
         schemaVersion: existingDoc?.schemaVersion ?? 1,
@@ -177,11 +191,10 @@ async function allocateDurableIncarnation({
   };
   if (!authorityCounterPath) return await runCounterAllocation();
   // Serialize read/allocate/persist across concurrent restores sharing the same parent counter file!
-  const counterLockPath = `${authorityCounterPath}.lock`;
   let counterLock = null;
   for (let attempt = 0; attempt < 20; attempt++) {
     try {
-      counterLock = acquireRenewableStateWriterLock(counterLockPath, { purpose: 'authority-counter', lockTtlMs: 10_000 });
+      counterLock = acquireGatewayFileLock(authorityCounterPath, { purpose: 'authority-counter', lockTtlMs: 10_000 });
       break;
     } catch (err) {
       if (attempt === 19) throw err;
@@ -189,7 +202,7 @@ async function allocateDurableIncarnation({
     }
   }
   try {
-    return await runCounterAllocation();
+    return await runCounterAllocation(counterLock);
   } finally {
     try { counterLock?.release(); } catch {}
   }
@@ -558,7 +571,6 @@ async function readSessionLoggingMetadata(sqliteBytes) {
 }
 
 const RECOVERY_MUTEXES = new Map();
-const RECOVERY_LOCK_SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
 
 async function withRecoveryStateLock(recoveryStatePath, fn, { timeoutMs = 15_000 } = {}) {
   const absPath = resolve(recoveryStatePath);
@@ -569,56 +581,22 @@ async function withRecoveryStateLock(recoveryStatePath, fn, { timeoutMs = 15_000
   RECOVERY_MUTEXES.set(absPath, tail);
   await prev;
 
-  const lockPath = `${absPath}.lock`;
-  const lockToken = randomUUID();
   const deadline = Date.now() + timeoutMs;
-  let acquired = false;
-  while (!acquired) {
-    try {
-      ensurePrivateDir(dirname(lockPath));
-      const fd = openSync(lockPath, 'wx', 0o600);
-      try {
-        writeFileSync(fd, JSON.stringify({ pid: process.pid, token: lockToken, acquiredAt: new Date().toISOString() }), 'utf8');
-      } finally {
-        closeSync(fd);
-      }
-      acquired = true;
-    } catch (err) {
-      if (err?.code !== 'EEXIST') {
-        releaseInProcess();
-        if (RECOVERY_MUTEXES.get(absPath) === tail) RECOVERY_MUTEXES.delete(absPath);
-        throw err;
-      }
-      try {
-        const raw = JSON.parse(readFileSync(lockPath, 'utf8'));
-        let alive = false;
-        if (Number.isInteger(raw?.pid) && raw.pid > 0) {
-          try { process.kill(raw.pid, 0); alive = true; } catch (e) { alive = e?.code === 'EPERM'; }
-        }
-        if (!alive) rmSync(lockPath, { force: true });
-      } catch {
-        try {
-          const st = statSync(lockPath);
-          if (Date.now() - st.mtimeMs > 10_000) rmSync(lockPath, { force: true });
-        } catch {}
-      }
-      if (Date.now() >= deadline) {
-        releaseInProcess();
-        if (RECOVERY_MUTEXES.get(absPath) === tail) RECOVERY_MUTEXES.delete(absPath);
-        throw new Error(`Timed out acquiring recovery state lock "${lockPath}"`);
-      }
-      // Yield asynchronously instead of blocking Node's event loop with Atomics.wait!
-      await new Promise(r => setTimeout(r, 15));
-    }
-  }
-
+  let lock;
   try {
-    return await fn(absPath);
+    while (!lock) {
+      try {
+        assertNoInterruptedRestore(absPath);
+        lock = acquireGatewayFileLock(absPath, { purpose: 'recovery-state-change' });
+      } catch (err) {
+        if (err?.code !== 'concurrent-writer' || Date.now() >= deadline) throw err;
+        await new Promise(r => setTimeout(r, 25));
+      }
+    }
+    assertNoInterruptedRestore(absPath);
+    return await fn(absPath, lock.assertOwnership);
   } finally {
-    try {
-      const cur = JSON.parse(readFileSync(lockPath, 'utf8'));
-      if (cur?.token === lockToken) rmSync(lockPath, { force: true });
-    } catch {}
+    lock?.release();
     releaseInProcess();
     if (RECOVERY_MUTEXES.get(absPath) === tail) RECOVERY_MUTEXES.delete(absPath);
   }
@@ -970,55 +948,36 @@ export async function createWholeSystemBackup({
       } else if (existsSync(join(dirname(slAbs), 'blobs'))) {
         resolvedBlobDir = join(dirname(slAbs), 'blobs');
       }
-      let resolvedCursorsDir = null;
-      let resolvedBatchesDir = null;
+      const legacyCursorsDir = join(dirname(slAbs), 'cursors');
+      const legacyBatchesDir = join(dirname(slAbs), 'batches');
+      const resolvedCursorsDir = join(resolve(sessionLogSpoolDir || join(dirname(slAbs), 'spool')), 'cursors');
+      const resolvedBatchesDir = join(dirname(resolvedCursorsDir), 'batches');
       if (sessionLogSpoolDir) {
         const absSpool = resolve(sessionLogSpoolDir);
         if (!existsSync(absSpool) || !statSync(absSpool).isDirectory()) {
           throw new Error(`Configured sessionLogSpoolDir does not exist or is not a directory: ${absSpool}`);
         }
-        const subCursors = join(absSpool, 'cursors');
-        resolvedCursorsDir = existsSync(subCursors) && statSync(subCursors).isDirectory() ? subCursors : absSpool;
-        const subBatches = join(absSpool, 'batches');
-        if (existsSync(subBatches) && statSync(subBatches).isDirectory()) resolvedBatchesDir = subBatches;
-      } else {
-        if (existsSync(join(dirname(slAbs), 'cursors'))) resolvedCursorsDir = join(dirname(slAbs), 'cursors');
-        if (existsSync(join(dirname(slAbs), 'batches'))) resolvedBatchesDir = join(dirname(slAbs), 'batches');
       }
-      // Capture pre-cut file digests when running without an external coordinator so concurrent
-      // ingestion/reclamation between catalog snapshot and blob/cursor/batch capture is detected and aborted!
-      const preCursorDigest = typeof withConsistentCut !== 'function' && resolvedCursorsDir
-        ? sha256Hex(JSON.stringify(collectSafeRelativeFiles(resolvedCursorsDir).map(f => [f.relPath, f.sha256])))
-        : null;
-      const preBatchesDigest = typeof withConsistentCut !== 'function' && resolvedBatchesDir
-        ? sha256Hex(JSON.stringify(collectSafeRelativeFiles(resolvedBatchesDir).map(f => [f.relPath, f.sha256])))
-        : null;
+      const scan = (primary, legacy) => collectSafeRelativeFiles(
+        !sessionLogSpoolDir && !existsSync(dirname(primary)) ? legacy : primary,
+      );
+      const scanFiles = () => [
+        collectSafeRelativeFiles(resolvedBlobDir || join(dirname(slAbs), 'blobs')),
+        scan(resolvedCursorsDir, legacyCursorsDir),
+        scan(resolvedBatchesDir, legacyBatchesDir).filter(f => !f.relPath.includes('/') && f.relPath.endsWith('.json')),
+      ];
+      const fingerprint = (files) => JSON.stringify(files.map(group => group.map(f => [f.relPath, f.sha256])));
+      // Bracket the catalog cut with filesystem scans, including paths that do not yet exist.
+      const beforeFiles = typeof withConsistentCut !== 'function' ? fingerprint(scanFiles()) : null;
       const slBytes = await readConsistentSqliteSnapshotBytes(slAbs);
       const parsedMeta = await readSessionLoggingMetadata(slBytes);
-      const blobFiles = resolvedBlobDir ? collectSafeRelativeFiles(resolvedBlobDir) : [];
-      const cursorFiles = resolvedCursorsDir ? collectSafeRelativeFiles(resolvedCursorsDir) : [];
-      const batchFiles = resolvedBatchesDir ? collectSafeRelativeFiles(resolvedBatchesDir) : [];
-      if (typeof withConsistentCut !== 'function') {
-        if (preCursorDigest !== null) {
-          const postCursorDigest = sha256Hex(JSON.stringify(cursorFiles.map(f => [f.relPath, f.sha256])));
-          if (postCursorDigest !== preCursorDigest) {
-            throw new Error(
-              'Consistent cross-tier backup cut aborted: Session Logging cursors changed concurrently during snapshot; pause ingestion or pass withConsistentCut',
-            );
-          }
-        }
-        if (preBatchesDigest !== null) {
-          const postBatchesDigest = sha256Hex(JSON.stringify(batchFiles.map(f => [f.relPath, f.sha256])));
-          if (postBatchesDigest !== preBatchesDigest) {
-            throw new Error(
-              'Consistent cross-tier backup cut aborted: Session Logging spool batches changed concurrently during snapshot; pause ingestion or pass withConsistentCut',
-            );
-          }
-        }
+      const capturedFiles = scanFiles();
+      const [blobFiles, cursorFiles, batchFiles] = capturedFiles;
+      if (beforeFiles !== null) {
         const slPostBytes = await readConsistentSqliteSnapshotBytes(slAbs);
-        if (sha256Hex(slPostBytes) !== sha256Hex(slBytes)) {
+        if (beforeFiles !== fingerprint(capturedFiles) || !slPostBytes.equals(slBytes)) {
           throw new Error(
-            'Consistent cross-tier backup cut aborted: Session Logging catalog changed concurrently during snapshot; pause ingestion or pass withConsistentCut',
+            'Consistent cross-tier backup cut aborted: Session Logging files or catalog changed concurrently during snapshot; pause ingestion or pass withConsistentCut',
           );
         }
       }
@@ -1031,7 +990,7 @@ export async function createWholeSystemBackup({
       sessionLogMeta = {
         included: true,
         schemaVersion: parsedMeta.schemaVersion,
-        retentionDays: Number.isInteger(sessionLogRetentionDays) && sessionLogRetentionDays >= 1 ? sessionLogRetentionDays : 90,
+        retentionDays: positiveDays(sessionLogRetentionDays) ? sessionLogRetentionDays : 90,
         eventCount: parsedMeta.eventCount,
         tombstones: parsedMeta.tombstones,
         watermarks: parsedMeta.watermarks,
@@ -1166,7 +1125,7 @@ export async function shipBackupToSinks({
         throw new Error(`Off-host sink checksum mismatch after write to ${destPath}`);
       }
 
-      // Enforce rolling retention per sink without ever removing the newly shipped archive.
+      // Ignore unreadable archives: retention cannot determine where they belong.
       const pruned = [];
       const maxArchives = Number.isInteger(sink.maxArchives) && sink.maxArchives >= 1 ? sink.maxArchives : null;
       const maxAgeDays = Number.isFinite(sink.maxAgeDays) && sink.maxAgeDays > 0 ? sink.maxAgeDays : null;
@@ -1174,11 +1133,13 @@ export async function shipBackupToSinks({
         .filter(f => f.endsWith('.apbk'))
         .map(f => {
           const full = join(absDir, f);
-          let mtimeMs = 0;
-          try { mtimeMs = statSync(full).mtimeMs; } catch {}
-          return { name: f, full, mtimeMs };
+          try {
+            const { header } = inspectBackupEnvelopeHeader(readFileSync(full));
+            return { name: f, full, createdMs: Date.parse(header.createdAt) };
+          } catch { return null; }
         })
-        .sort((a, b) => b.name.localeCompare(a.name)); // Newest archiveId timestamp first
+        .filter(f => f && Number.isFinite(f.createdMs))
+        .sort((a, b) => b.createdMs - a.createdMs || a.name.localeCompare(b.name));
 
       // Apply retention strictly by newest archive creation order across ALL archives (including the incoming one)
       // so retrying an older archive can NEVER evict a newer recovery point!
@@ -1186,7 +1147,7 @@ export async function shipBackupToSinks({
       for (let i = 0; i < files.length; i++) {
         const f = files[i];
         const overCount = maxArchives !== null && i >= maxArchives;
-        const overAge = ageCutoffMs !== null && f.mtimeMs > 0 && f.mtimeMs < ageCutoffMs;
+        const overAge = ageCutoffMs !== null && f.createdMs < ageCutoffMs;
         if (overCount || overAge) {
           try {
             rmSync(f.full, { force: true });
@@ -1223,19 +1184,15 @@ export async function shipBackupToSinks({
   return results;
 }
 
-function assertCleanTargetDir(targetDir, { allowOverwrite = false } = {}) {
-  const abs = resolve(targetDir);
-  if (!existsSync(abs)) {
-    ensurePrivateDir(abs);
-    return abs;
-  }
-  const entries = readdirSync(abs);
+function assertCleanTargetDir(abs, { allowOverwrite = false } = {}) {
+  const entries = readdirSync(abs).filter(name => ![
+    'gateway-state.json.lock', 'gateway-state.sqlite.restore.lock', 'recovery-state.json.lock',
+  ].includes(name));
   if (entries.length > 0 && !allowOverwrite) {
     throw new Error(
       `Refusing to restore into non-empty target directory "${abs}" without allowOverwrite: true`,
     );
   }
-  return abs;
 }
 
 function verifyRestoredBundleChecksums(bundle) {
@@ -1313,7 +1270,7 @@ function verifyRestoredBundleChecksums(bundle) {
 async function enforceSessionLogDeletionPolicy(sqlitePath, { manifestSessionLog, nowMs }) {
   const DatabaseSync = await getDatabaseSync();
   const db = new DatabaseSync(sqlitePath);
-  const retentionDays = manifestSessionLog.retentionDays || 90;
+  const retentionDays = positiveDays(manifestSessionLog.retentionDays) ? manifestSessionLog.retentionDays : 90;
   const retentionCutoffIso = new Date(nowMs - (retentionDays * 86_400_000)).toISOString();
   const nowIso = new Date(nowMs).toISOString();
   const hasTable = (name) => Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name));
@@ -1582,29 +1539,7 @@ async function applySafeStartToSqliteTier1(sqlitePath, {
             });
           }
         } else if (r.collection === 'tasks') {
-          if (payload.lease) { payload.lease = null; changed = true; }
-          if (payload.claim) { payload.claim = null; changed = true; }
-          if (payload.autopilot === true && ['queued', 'running', 'claimed', 'waiting'].includes(payload.status)) {
-            payload.status = 'paused-for-recovery';
-            changed = true;
-            pausedAutopilotItems.push({
-              taskId: payload.taskId || r.record_id,
-              title: payload.title || r.record_id,
-              repo: payload.repo || null,
-              prNumber: payload.prNumber ?? null,
-              targetRef: payload.targetRef || null,
-            });
-          }
-          if (payload.repo && Number.isInteger(payload.prNumber)) {
-            openExternalRefs.push({
-              itemId: payload.taskId || r.record_id,
-              kind: 'pr',
-              repo: payload.repo,
-              prNumber: payload.prNumber,
-              expectedHeadSha: payload.expectedHeadSha || null,
-              status: 'pending-reconciliation',
-            });
-          }
+          changed = recoverTask(payload, payload.taskId || r.record_id, pausedAutopilotItems, openExternalRefs);
         }
         if (changed) {
           const baseRev = hasRevisionCol && Number.isInteger(r.revision)
@@ -1631,98 +1566,149 @@ async function applySafeStartToSqliteTier1(sqlitePath, {
   return { pausedRoutines, pausedAutopilotItems, openExternalRefs, trackedDiskAssets, incompatibleRecords };
 }
 
-function acquireRenewableStateWriterLock(lockPath, { purpose, lockTtlMs = 15_000 } = {}) {
-  const ownerId = `${purpose}-${randomUUID()}`;
-  const reclaimPath = `${lockPath}.reclaim`;
-  const writePayload = () => {
-    const now = Date.now();
-    return {
-      ownerId,
-      pid: process.pid,
-      purpose,
-      acquiredAt: new Date(now).toISOString(),
-      expiresAtMs: now + lockTtlMs,
-    };
-  };
-  let fd = null;
-  try {
-    fd = openSync(lockPath, 'wx', 0o600);
-    writeFileSync(fd, `${JSON.stringify(writePayload())}\n`, 'utf8');
-    closeSync(fd);
-    fd = null;
-  } catch (lockErr) {
-    if (fd !== null) { try { closeSync(fd); } catch {} }
-    if (lockErr?.code === 'EEXIST') {
-      throw new Error(`Refusing ${purpose}: active Gateway Hub or writer holds lock "${lockPath}"`);
-    }
-    throw lockErr;
+function readSqliteWriter(db) {
+  const hasLease = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='gateway_writer_lease'").get();
+  return hasLease ? db.prepare('SELECT * FROM gateway_writer_lease WHERE slot_id = 1').get() : null;
+}
+
+function assertSqliteWriterOffline(writer) {
+  if (writer && writer.state !== 'drained' && Date.parse(writer.lease_expires_at) > Date.now()) {
+    throw new Error(`Active SQLite Tier 1 writer "${writer.writer_id}" holds gateway_writer_lease until ${writer.lease_expires_at}; drain and stop the Hub first`);
   }
+}
 
-  let released = false;
-  let lost = false;
-  const renewOnce = () => {
-    const cur = JSON.parse(readFileSync(lockPath, 'utf8'));
-    if (cur?.ownerId !== ownerId || !Number.isFinite(cur?.expiresAtMs) || Date.now() >= cur.expiresAtMs) {
-      lost = true;
-      return false;
-    }
-    const tmp = `${lockPath}.renew.${process.pid}.${randomBytes(4).toString('hex')}`;
-    writeFileSync(tmp, `${JSON.stringify(writePayload())}\n`, { encoding: 'utf8', mode: 0o600 });
-    renameSync(tmp, lockPath);
-    return true;
-  };
-  const renewTimer = setInterval(() => {
-    if (released || lost) return;
-    try { renewOnce(); } catch { lost = true; }
-  }, Math.max(1000, Math.floor(lockTtlMs / 3)));
-  renewTimer.unref();
-
-  // Fences final publication under the state-store reclaim mutex so a Hub cannot concurrently reclaim
-  // the writer lock while restore or offline JSON resume renames staged state!
-  const assertOwnership = () => {
-    if (released || lost) {
-      throw new Error(`Writer lock ownership lost for "${lockPath}" during ${purpose}; aborting publication`);
-    }
-    let recFd = null;
+async function holdSqliteRestoreLease(path) {
+  const DatabaseSync = await getDatabaseSync();
+  const writerId = `whole-system-restore-${randomUUID()}`;
+  const ttlMs = 60_000;
+  const transaction = fn => {
+    const db = new DatabaseSync(path);
     try {
-      recFd = openSync(reclaimPath, 'wx', 0o600);
-      writeFileSync(recFd, `${JSON.stringify({ ownerId, expiresAtMs: Date.now() + lockTtlMs })}\n`, 'utf8');
-      closeSync(recFd);
-      recFd = null;
-      if (!existsSync(lockPath) || !renewOnce()) {
-        throw new Error(`Writer lock ownership lost for "${lockPath}" during ${purpose}; aborting publication`);
-      }
-    } catch (err) {
-      if (recFd !== null) { try { closeSync(recFd); } catch {} }
-      if (err?.code === 'EEXIST') {
-        throw new Error(`Concurrent writer lock reclaim in progress for "${lockPath}" during ${purpose}; aborting publication`);
-      }
-      throw err;
+      db.exec('PRAGMA busy_timeout = 100; BEGIN IMMEDIATE');
+      const result = fn(db);
+      db.exec('COMMIT');
+      return result;
     } finally {
-      try {
-        if (existsSync(reclaimPath)) {
-          const h = JSON.parse(readFileSync(reclaimPath, 'utf8'));
-          if (h?.ownerId === ownerId) rmSync(reclaimPath, { force: true });
-        }
-      } catch {}
+      db.close();
     }
   };
-
-  const release = () => {
-    if (released) return;
-    released = true;
-    clearInterval(renewTimer);
-    try {
-      if (existsSync(lockPath)) {
-        const cur = JSON.parse(readFileSync(lockPath, 'utf8'));
-        if (cur?.ownerId === ownerId) {
-          rmSync(lockPath, { force: true });
-        }
+  const initial = transaction(db => {
+    const writer = readSqliteWriter(db);
+    assertSqliteWriterOffline(writer);
+    const hasLease = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='gateway_writer_lease'").get();
+    if (!hasLease) return null;
+    const at = new Date().toISOString();
+    db.prepare(`
+      INSERT INTO gateway_writer_lease (slot_id, writer_id, generation, authority_incarnation, state, acquired_at, heartbeat_at, lease_expires_at)
+      VALUES (1, ?, 1, 1, 'active', ?, ?, ?)
+      ON CONFLICT(slot_id) DO UPDATE SET writer_id = excluded.writer_id, state = 'active',
+        heartbeat_at = excluded.heartbeat_at, lease_expires_at = excluded.lease_expires_at
+    `).run(writerId, at, at, new Date(Date.now() + ttlMs).toISOString());
+    return { incarnation: Number(writer?.authority_incarnation) || 0, previous: writer };
+  });
+  if (!initial) return null; // Legacy database: the filesystem gate still excludes SQLite starts.
+  const renew = () => transaction(db => {
+    const at = Date.now();
+    const change = db.prepare(`
+      UPDATE gateway_writer_lease SET heartbeat_at = ?, lease_expires_at = ?
+      WHERE slot_id = 1 AND writer_id = ? AND state = 'active' AND lease_expires_at > ?
+    `).run(new Date(at).toISOString(), new Date(at + ttlMs).toISOString(), writerId, new Date(at).toISOString());
+    if (change.changes !== 1) throw new Error('SQLite restore lease expired or lost; aborting publication');
+  });
+  const timer = setInterval(() => { try { renew(); } catch {} }, ttlMs / 3);
+  timer.unref();
+  return {
+    incarnation: initial.incarnation,
+    writerId,
+    assertOwnership() {
+      renew();
+      const db = new DatabaseSync(path);
+      try {
+        // Leaving WAL mode requires other connected WAL handles to close.
+        // The filesystem gate prevents an Aperture writer from opening a new one.
+        db.exec('PRAGMA busy_timeout = 100');
+        const mode = db.prepare('PRAGMA journal_mode = DELETE').get()?.journal_mode;
+        if (mode !== 'delete') throw new Error('SQLite journal is still in use');
+      } catch (err) {
+        throw new Error('Close all SQLite Tier 1 connections before restore publication', { cause: err });
+      } finally {
+        db.close();
       }
-    } catch { /* Never unlink a lock whose ownership cannot be verified. */ }
+    },
+    release({ published }) {
+      clearInterval(timer);
+      if (published || !existsSync(path)) return;
+      transaction(db => {
+        if (initial.previous) {
+          const { writer_id, state, heartbeat_at, lease_expires_at } = initial.previous;
+          db.prepare(`
+            UPDATE gateway_writer_lease SET writer_id = ?, state = ?, heartbeat_at = ?, lease_expires_at = ?
+            WHERE slot_id = 1 AND writer_id = ?
+          `).run(writer_id, state, heartbeat_at, lease_expires_at, writerId);
+        } else {
+          db.prepare('DELETE FROM gateway_writer_lease WHERE slot_id = 1 AND writer_id = ?').run(writerId);
+        }
+      });
+    },
   };
+}
 
-  return { release, assertOwnership };
+function restoreMappings(targetDir, journal) {
+  if (!Array.isArray(journal.mappings) || journal.mappings.length === 0) {
+    throw new Error('Incomplete restore journal has no recoverable mappings; inspect the target and its staged backups');
+  }
+  const targetSet = new Set();
+  for (const { targetPath, stagePath, backupPath, hadTarget } of journal.mappings) {
+    for (const path of [targetPath, backupPath, ...(stagePath === null ? [] : [stagePath])]) {
+      if (typeof path !== 'string' || dirname(resolve(path)) !== targetDir || path !== resolve(path) || targetSet.has(path)) {
+        throw new Error('Incomplete restore journal contains invalid or duplicate paths');
+      }
+      targetSet.add(path);
+    }
+    if (!backupPath.startsWith(join(targetDir, '.restore-prev-'))
+      || (stagePath && !stagePath.startsWith(join(targetDir, '.restore-')))
+      || typeof hadTarget !== 'boolean') {
+      throw new Error('Incomplete restore journal contains invalid mappings');
+    }
+  }
+  return journal.mappings;
+}
+
+function syncDirectory(dir) {
+  if (process.platform === 'win32') return;
+  const fd = openSync(dir, 'r');
+  try { fsyncSync(fd); } finally { closeSync(fd); }
+}
+
+function finishRestoreJournal(targetDir, journalPath, journal) {
+  const mappings = restoreMappings(targetDir, journal);
+  if (journal.status === 'committing') {
+    for (const { targetPath, stagePath, backupPath, hadTarget } of [...mappings].reverse()) {
+      const hasBackup = existsSync(backupPath);
+      if (stagePath && !existsSync(stagePath)) {
+        if ((hadTarget && !hasBackup) || !existsSync(targetPath)) {
+          throw new Error(`Cannot determine interrupted restore state for "${targetPath}"; journal retained`);
+        }
+        renameSync(targetPath, stagePath);
+        syncDirectory(targetDir);
+      }
+      if (hasBackup) {
+        renameSync(backupPath, targetPath);
+      } else if (hadTarget && !existsSync(targetPath)) {
+        throw new Error(`Missing original restore target "${targetPath}"; journal retained`);
+      }
+    }
+  } else if (journal.status !== 'committed') {
+    throw new Error('Restore journal requires external PostgreSQL commit verification before recovery');
+  }
+  syncDirectory(targetDir);
+  rmSync(journalPath);
+  syncDirectory(targetDir);
+  for (const { stagePath, backupPath } of mappings) {
+    for (const path of [stagePath, backupPath].filter(Boolean)) {
+      try { rmSync(path, { recursive: true, force: true }); } catch {}
+    }
+  }
 }
 
 export async function restoreWholeSystemBackup({
@@ -1732,7 +1718,9 @@ export async function restoreWholeSystemBackup({
   backupKey = null,
   resolveBackupKey = null,
   pgRestoreFn = null,
+  resolveInterruptedPostgresCommit = null,
   allowedTier1Backends = null,
+  requireTier1 = false,
   authorityFloor = 0,
   authorityCounterPath = null,
   allocateAuthorityIncarnation = null,
@@ -1758,6 +1746,7 @@ export async function restoreWholeSystemBackup({
   verifyRestoredBundleChecksums(bundle);
 
   const { manifest, payloads } = bundle;
+  if (requireTier1 && !manifest.tier1) throw new Error('Starting a restored Gateway requires a Tier 1 backup');
   if (
     Array.isArray(allowedTier1Backends)
     && manifest.tier1?.backendKind
@@ -1768,59 +1757,46 @@ export async function restoreWholeSystemBackup({
     );
   }
 
-  const absTarget = assertCleanTargetDir(targetDir, { allowOverwrite });
-  // Acquire and renew Gateway's exclusive JSON writer lock (with valid expiresAtMs & ownership check)
-  // THROUGHOUT restore staging and publication so no Hub can reclaim or overwrite state mid-restore!
-  const targetStateLock = join(absTarget, 'gateway-state.json.lock');
-  const restoreLock = acquireRenewableStateWriterLock(targetStateLock, { purpose: 'whole-system-restore' });
-  const releaseRestoreLock = restoreLock.release;
-  let sqliteWriterHoldDb = null;
-  try {
-  // If an existing SQLite Tier 1 database is present under allowOverwrite, acquire a real restore
-  // writer lease inside `gateway_writer_lease` (verifying no live non-drained writer holds an unexpired
-  // `lease_expires_at` timestamp!) so relational writers are excluded throughout staging & publication!
+  const absTarget = resolve(targetDir);
+  ensurePrivateDir(absTarget);
+  const restoreLock = acquireGatewayFileLock(join(absTarget, 'gateway-state.json'), { purpose: 'whole-system-restore' });
   const existingSqlitePath = join(absTarget, 'gateway-state.sqlite');
-  let sqliteRestoreWriterId = null;
-  if (allowOverwrite && existsSync(existingSqlitePath)) {
-    const DatabaseSync = await getDatabaseSync();
-    sqliteWriterHoldDb = new DatabaseSync(existingSqlitePath);
-    try {
-      sqliteWriterHoldDb.exec('PRAGMA busy_timeout = 100');
-      sqliteWriterHoldDb.exec('BEGIN EXCLUSIVE');
-      const hasLeaseTbl = Boolean(sqliteWriterHoldDb.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='gateway_writer_lease'").get());
-      if (hasLeaseTbl) {
-        const nowIsoCheck = new Date().toISOString();
-        const activeLease = sqliteWriterHoldDb.prepare(
-          "SELECT writer_id, state, lease_expires_at FROM gateway_writer_lease WHERE slot_id = 1 AND state != 'drained' AND lease_expires_at > ?",
-        ).get(nowIsoCheck);
-        if (activeLease) {
-          throw new Error(
-            `Refusing overwrite restore into "${absTarget}": active SQLite Tier 1 writer "${activeLease.writer_id}" holds gateway_writer_lease until ${activeLease.lease_expires_at}; drain and stop the Hub first`,
-          );
-        }
-        // Claim the SQLite writer lease slot for this restore so no relational writer can start during staging!
-        sqliteRestoreWriterId = `whole-system-restore-${randomUUID()}`;
-        const leaseExpIso = new Date(Date.now() + 60_000).toISOString();
-        sqliteWriterHoldDb.prepare(`
-          INSERT INTO gateway_writer_lease (slot_id, writer_id, generation, authority_incarnation, state, acquired_at, heartbeat_at, lease_expires_at)
-          VALUES (1, ?, 1, 1, 'active', ?, ?, ?)
-          ON CONFLICT(slot_id) DO UPDATE SET
-            writer_id = excluded.writer_id,
-            state = 'active',
-            heartbeat_at = excluded.heartbeat_at,
-            lease_expires_at = excluded.lease_expires_at,
-            draining_since = NULL
-        `).run(sqliteRestoreWriterId, nowIsoCheck, nowIsoCheck, leaseExpIso);
-      }
-      sqliteWriterHoldDb.exec('COMMIT');
-    } catch (sqErr) {
-      try { sqliteWriterHoldDb.exec('ROLLBACK'); } catch {}
-      try { sqliteWriterHoldDb.close(); } catch {}
-      sqliteWriterHoldDb = null;
-      throw sqErr;
+  const transitionJournalPath = join(absTarget, '.restore-transition.json');
+  const recoveryPath = join(absTarget, 'recovery-state.json');
+  let sqliteGate = null;
+  let recoveryLock = null;
+  let sqliteLease = null;
+  let sqlitePublished = false;
+  try {
+  sqliteGate = acquireGatewayFileLock(`${existingSqlitePath}.restore`, { purpose: 'whole-system-restore' });
+  recoveryLock = acquireGatewayFileLock(recoveryPath, { purpose: 'whole-system-restore' });
+  if (existsSync(transitionJournalPath)) {
+    const interrupted = JSON.parse(readFileSync(transitionJournalPath, 'utf8'));
+    if (interrupted.status === 'verifying-postgres-commit' && typeof resolveInterruptedPostgresCommit === 'function') {
+      const committed = await resolveInterruptedPostgresCommit({
+        archiveId: interrupted.archiveId,
+        authorityIdentity: interrupted.authorityIdentity,
+      });
+      if (typeof committed !== 'boolean') throw new Error('Unable to verify interrupted PostgreSQL commit; journal retained');
+      restoreLock.assertOwnership();
+      sqliteGate.assertOwnership();
+      recoveryLock.assertOwnership();
+      interrupted.status = committed ? 'committed' : 'committing';
+      writeFilePrivateAtomic(transitionJournalPath, JSON.stringify(interrupted, null, 2));
+      syncDirectory(absTarget);
     }
-    sqliteWriterHoldDb.close();
-    sqliteWriterHoldDb = null;
+    finishRestoreJournal(absTarget, transitionJournalPath, interrupted);
+    if (interrupted.sqliteWriterId && existsSync(existingSqlitePath)) {
+      const DatabaseSync = await getDatabaseSync();
+      const db = new DatabaseSync(existingSqlitePath);
+      try {
+        db.prepare("UPDATE gateway_writer_lease SET state = 'drained' WHERE slot_id = 1 AND writer_id = ?").run(interrupted.sqliteWriterId);
+      } finally { db.close(); }
+    }
+  }
+  assertCleanTargetDir(absTarget, { allowOverwrite });
+  if (allowOverwrite && existsSync(existingSqlitePath)) {
+    sqliteLease = await holdSqliteRestoreLease(existingSqlitePath);
   }
   // With allowOverwrite, refuse partial-tier archives OR backend-mismatched Tier 1 restores over
   // existing managed tiers (preventing mixed-authority / unreplaced-backend state)!
@@ -1840,7 +1816,7 @@ export async function restoreWholeSystemBackup({
       { present: hasJsonT1 || hasSqliteT1, included: Boolean(manifest.tier1), label: 'Tier 1 state' },
       { present: existsSync(join(absTarget, 'artifacts')), included: Boolean(manifest.tier2?.included), label: 'Tier 2 artifacts' },
       { present: existsSync(join(absTarget, 'working-wiki.git')), included: Boolean(manifest.tier3?.included), label: 'Tier 3 Working Wiki' },
-      { present: existsSync(join(absTarget, 'session-logging.sqlite')), included: Boolean(manifest.sessionLogging?.included), label: 'Session Logging catalog' },
+      { present: ['session-logging.sqlite', 'spool', 'blobs', 'cursors', 'batches'].some(p => existsSync(join(absTarget, p))), included: Boolean(manifest.sessionLogging?.included), label: 'Session Logging' },
     ];
     const unreplaced = existingManaged.filter(t => t.present && !t.included).map(t => t.label);
     if (unreplaced.length > 0) {
@@ -1889,7 +1865,7 @@ export async function restoreWholeSystemBackup({
     allocateAuthorityIncarnation,
     restoredIncarnation,
     tier1Incarnation: tier1ObservedIncarnation,
-    authorityFloor,
+    authorityFloor: Math.max(Number.isFinite(authorityFloor) ? authorityFloor : 0, sqliteLease?.incarnation || 0),
   });
   const recoveryEpochId = `rec-${randomUUID()}`;
   const authorityIdentity = `${freshAuthorityIncarnation}:${recoveryEpochId}`;
@@ -2003,28 +1979,7 @@ export async function restoreWholeSystemBackup({
       }
       for (const t of iterateCollection(stateObj.tasks)) {
         if (isIncompatibleJsonRecord(t, 'tasks', 'task')) continue;
-        if (t.lease) t.lease = null;
-        if (t.claim) t.claim = null;
-        if (t.autopilot === true && ['queued', 'running', 'claimed', 'waiting'].includes(t.status)) {
-          t.status = 'paused-for-recovery';
-          pausedAutopilotItems.push({
-            taskId: t.taskId || t.id,
-            title: t.title || t.taskId || 'autopilot-task',
-            repo: t.repo || null,
-            prNumber: t.prNumber ?? null,
-            targetRef: t.targetRef || null,
-          });
-        }
-        if (t.repo && Number.isInteger(t.prNumber)) {
-          openExternalRefs.push({
-            itemId: t.taskId || t.id || `pr-${t.repo}#${t.prNumber}`,
-            kind: 'pr',
-            repo: t.repo,
-            prNumber: t.prNumber,
-            expectedHeadSha: t.expectedHeadSha || null,
-            status: 'pending-reconciliation',
-          });
-        }
+        recoverTask(t, t.taskId || t.id, pausedAutopilotItems, openExternalRefs);
       }
       for (const a of iterateCollection(stateObj.assets)) {
         if (isIncompatibleJsonRecord(a, 'assets', 'asset')) continue;
@@ -2041,6 +1996,11 @@ export async function restoreWholeSystemBackup({
         }
       }
       normalizeRestoredJsonCollections(stateObj);
+      for (const collection of ['machines', 'hosts', 'venueSources', 'sessions', 'handoffs']) {
+        for (const [id, record] of Object.entries(stateObj[collection] || {})) {
+          isIncompatibleJsonRecord(record, collection, id);
+        }
+      }
       const tier1Out = join(absTarget, 'gateway-state.json');
       const tier1Stage = join(absTarget, `.restore-t1-${randomBytes(4).toString('hex')}.json`);
       writeFilePrivateAtomic(tier1Stage, JSON.stringify(stateObj, null, 2));
@@ -2240,9 +2200,10 @@ export async function restoreWholeSystemBackup({
       const slStage = join(absTarget, `.restore-sl-${randomBytes(4).toString('hex')}.sqlite`);
       stagedTempFiles.push(slStage);
       writeFilePrivateAtomic(slStage, Buffer.from(payloads.sessionLogSqliteB64, 'base64'));
-      const effectiveRetentionDays = Number.isInteger(effectiveRetentionEvidence.retentionDays) && effectiveRetentionEvidence.retentionDays >= 1
-        ? Math.min(effectiveRetentionEvidence.retentionDays, manifest.sessionLogging.retentionDays || 90)
-        : (manifest.sessionLogging.retentionDays || 90);
+      const archivedRetentionDays = positiveDays(manifest.sessionLogging.retentionDays) ? manifest.sessionLogging.retentionDays : 90;
+      const effectiveRetentionDays = positiveDays(effectiveRetentionEvidence.retentionDays)
+        ? Math.min(effectiveRetentionEvidence.retentionDays, archivedRetentionDays)
+        : archivedRetentionDays;
       const db = new DatabaseSync(slStage);
       try {
         const hasTomb = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tombstones'").get());
@@ -2298,6 +2259,22 @@ export async function restoreWholeSystemBackup({
         db.close();
       }
       if (!quarantineReason) {
+        const rawBatchesMeta = Array.isArray(manifest.sessionLogging.batches) ? manifest.sessionLogging.batches : [];
+        if (rawBatchesMeta.length > 0) {
+          // Commit sealed deltas with their original receipt IDs before publishing their
+          // cursors. The catalog applies current expiry, watermarks, and tombstones to replay.
+          const catalog = openSessionLogCatalog(slStage, { retentionDays: effectiveRetentionDays });
+          try {
+            const batches = rawBatchesMeta.map(({ relPath }) => JSON.parse(
+              Buffer.from(payloads.sessionLogBatchesB64[relPath], 'base64').toString('utf8'),
+            ));
+            batches.sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || ''))
+              || String(a.batchId).localeCompare(String(b.batchId)));
+            for (const batch of batches) catalog.compactBatch(batch, { nowMs });
+          } finally {
+            catalog.close();
+          }
+        }
         sessionLogPolicyResult = await enforceSessionLogDeletionPolicy(slStage, {
           manifestSessionLog: { ...manifest.sessionLogging, retentionDays: effectiveRetentionDays },
           nowMs,
@@ -2327,9 +2304,7 @@ export async function restoreWholeSystemBackup({
         });
         restoredPaths.sessionLogDbPath = slOut;
 
-        // Filter blobs against surviving catalog references; if deletion purged events and blobs cannot
-        // be matched by hash, quarantine those blobs rather than restoring deleted text!
-        const purgedCount = (sessionLogPolicyResult?.purgedExpired || 0) + (sessionLogPolicyResult?.purgedTombstoned || 0);
+        // Only publish blobs whose references survived policy enforcement.
         const rawBlobsMeta = Array.isArray(manifest.sessionLogging.blobs) ? manifest.sessionLogging.blobs : [];
         let filteredBlobsMeta = rawBlobsMeta;
         if (rawBlobsMeta.length > 0) {
@@ -2339,12 +2314,11 @@ export async function restoreWholeSystemBackup({
               const stem = base.replace(/\.(?:zst|json|bin)$/iu, '');
               return permittedBlobHashes.has(base) || permittedBlobHashes.has(stem) || permittedBlobHashes.has(b.sha256);
             });
-          } else if (purgedCount > 0) {
+          } else {
             filteredBlobsMeta = [];
           }
         }
-        // Always stage a replacement directory (even when empty!) so `allowOverwrite` cleanly replaces
-        // any prior `blobs/` and `cursors/` directories instead of leaving stale files active!
+        // Replace managed directories even when empty so no stale files stay active.
         const blobsStage = stageSafeFileTree(filteredBlobsMeta, payloads.sessionLogBlobsB64 || {}, 'sl-blobs')
           || (() => { const d = join(absTarget, `.restore-sl-blobs-${randomBytes(4).toString('hex')}`); ensurePrivateDir(d); return d; })();
         const blobsOut = join(absTarget, 'blobs');
@@ -2354,16 +2328,19 @@ export async function restoreWholeSystemBackup({
         const rawCursorsMeta = Array.isArray(manifest.sessionLogging.cursors) ? manifest.sessionLogging.cursors : [];
         const cursorsStage = stageSafeFileTree(rawCursorsMeta, payloads.sessionLogCursorsB64 || {}, 'sl-cursors')
           || (() => { const d = join(absTarget, `.restore-sl-cursors-${randomBytes(4).toString('hex')}`); ensurePrivateDir(d); return d; })();
-        const cursorsOut = join(absTarget, 'cursors');
-        stagedPublications.push({ stagePath: cursorsStage, targetPath: cursorsOut, isDir: true });
-        restoredPaths.sessionLogCursorDir = cursorsOut;
-
-        const rawBatchesMeta = Array.isArray(manifest.sessionLogging.batches) ? manifest.sessionLogging.batches : [];
-        const batchesStage = stageSafeFileTree(rawBatchesMeta, payloads.sessionLogBatchesB64 || {}, 'sl-batches')
-          || (() => { const d = join(absTarget, `.restore-sl-batches-${randomBytes(4).toString('hex')}`); ensurePrivateDir(d); return d; })();
-        const batchesOut = join(absTarget, 'batches');
-        stagedPublications.push({ stagePath: batchesStage, targetPath: batchesOut, isDir: true });
-        restoredPaths.sessionLogBatchesDir = batchesOut;
+        stagedTempFiles.push(cursorsStage);
+        const spoolStage = join(absTarget, `.restore-sl-spool-${randomBytes(4).toString('hex')}`);
+        stagedTempFiles.push(spoolStage);
+        ensurePrivateDir(join(spoolStage, 'batches'));
+        renameSync(cursorsStage, join(spoolStage, 'cursors'));
+        const spoolOut = join(absTarget, 'spool');
+        stagedPublications.push({
+          stagePath: spoolStage, targetPath: spoolOut, isDir: true,
+          retireTargets: [join(absTarget, 'cursors'), join(absTarget, 'batches')],
+        });
+        restoredPaths.sessionLogSpoolDir = spoolOut;
+        restoredPaths.sessionLogCursorDir = join(spoolOut, 'cursors');
+        restoredPaths.sessionLogBatchesDir = join(spoolOut, 'batches');
       } else {
         try { rmSync(slStage, { force: true }); } catch {}
       }
@@ -2376,7 +2353,7 @@ export async function restoreWholeSystemBackup({
         stagePath: quarantineStage,
         targetPath: quarantinePath,
         // Retire active catalog AND managed blobs/cursors/batches trees when Session Logging is quarantined!
-        retireTargets: [slOut, `${slOut}-wal`, `${slOut}-shm`, join(absTarget, 'blobs'), join(absTarget, 'cursors'), join(absTarget, 'batches')],
+        retireTargets: [slOut, `${slOut}-wal`, `${slOut}-shm`, join(absTarget, 'blobs'), join(absTarget, 'cursors'), join(absTarget, 'batches'), join(absTarget, 'spool')],
       });
       sessionLogQuarantined = true;
       restoredPaths.quarantinedSessionLogPath = quarantinePath;
@@ -2479,85 +2456,82 @@ export async function restoreWholeSystemBackup({
       summary: `Restored archive ${manifest.archiveId} under fresh authorityIncarnation=${freshAuthorityIncarnation}. Start Gateway Hub with recoveryStatePath to activate interactive recovery; unattended autonomy remains paused until prior-Gateway fencing and host/forge reconciliation complete.`,
     },
   };
-  const recoveryPath = join(absTarget, 'recovery-state.json');
   const recoveryStage = join(absTarget, `.restore-recovery-${randomBytes(4).toString('hex')}.json`);
   writeFilePrivateAtomic(recoveryStage, JSON.stringify(recoveryState, null, 2));
   stagedPublications.push({ stagePath: recoveryStage, targetPath: recoveryPath });
   restoredPaths.recoveryStatePath = recoveryPath;
 
-  // Recoverable all-or-nothing publication commit across every staged tier and recovery-state file!
-  // Persist a crash-recovery transition journal BEFORE swapping targets and unlink it ONLY after
-  // every target has published cleanly so an interrupted restore is detectable and recoverable.
   const swapTag = randomBytes(4).toString('hex');
-  const transitionJournalPath = join(absTarget, '.restore-transition.json');
-  const movedBackups = []; // { targetPath, backupPath }
-  const publishedTargets = []; // { targetPath, stagePath }
-  // Verify and renew writer-lock ownership under the reclaim mutex BEFORE publishing any staged tier!
-  restoreLock.assertOwnership();
-  writeFilePrivateAtomic(transitionJournalPath, JSON.stringify({
+  const mappings = stagedPublications.flatMap(pub => [
+    ...[...(pub.sidecarTargets || []), ...(pub.retireTargets || [])].map(targetPath => ({ targetPath, stagePath: null })),
+    { targetPath: pub.targetPath, stagePath: pub.stagePath },
+  ]).map((mapping, i) => ({
+    ...mapping,
+    backupPath: join(absTarget, `.restore-prev-${swapTag}-${i}`),
+    hadTarget: existsSync(mapping.targetPath),
+  }));
+  const journal = {
     status: 'committing',
-    swapTag,
     archiveId: manifest.archiveId,
-    startedAt: new Date(nowMs).toISOString(),
-    targets: stagedPublications.map(p => p.targetPath),
-  }, null, 2));
-  let transitionCommitted = false;
+    authorityIdentity,
+    mappings,
+    sqliteWriterId: sqliteLease?.writerId,
+  };
+  const persistJournal = () => {
+    writeFilePrivateAtomic(transitionJournalPath, JSON.stringify(journal, null, 2));
+    syncDirectory(absTarget);
+  };
+  // Both lease checks happen before any rename. The journal also blocks new opens
+  // if the process stalls or dies while the filesystem paths are being replaced.
+  restoreLock.assertOwnership();
+  sqliteGate.assertOwnership();
+  recoveryLock.assertOwnership();
+  sqliteLease?.assertOwnership();
+  // Closing the lease-check handle can checkpoint and remove SQLite sidecars.
+  for (const mapping of mappings) mapping.hadTarget = existsSync(mapping.targetPath);
+  restoreMappings(absTarget, journal);
+  persistJournal();
   try {
-    for (let i = 0; i < stagedPublications.length; i++) {
-      const pub = stagedPublications[i];
-      for (const extra of [...(pub.sidecarTargets || []), ...(pub.retireTargets || [])]) {
-        if (existsSync(extra)) {
-          const bkp = join(absTarget, `.restore-prev-${swapTag}-extra-${i}-${randomBytes(3).toString('hex')}`);
-          renameSync(extra, bkp);
-          movedBackups.push({ targetPath: extra, backupPath: bkp });
-        }
+    for (const { targetPath, stagePath, backupPath, hadTarget } of mappings) {
+      if (hadTarget) {
+        renameSync(targetPath, backupPath);
+        syncDirectory(absTarget);
       }
-      if (existsSync(pub.targetPath)) {
-        const bkp = join(absTarget, `.restore-prev-${swapTag}-${i}`);
-        renameSync(pub.targetPath, bkp);
-        movedBackups.push({ targetPath: pub.targetPath, backupPath: bkp });
-      }
-      renameSync(pub.stagePath, pub.targetPath);
-      publishedTargets.push({ targetPath: pub.targetPath, stagePath: pub.stagePath });
+      if (stagePath) renameSync(stagePath, targetPath);
     }
     if (typeof pgCommitFn === 'function') {
+      journal.status = 'verifying-postgres-commit';
+      persistJournal();
       await pgCommitFn();
       pgCommitFn = null;
       pgRollbackFn = null;
     }
-    transitionCommitted = true;
   } catch (commitErr) {
-    // Roll back PostgreSQL AND every published filesystem target; keep .restore-transition.json if ANY
-    // rollback step fails so Gateway startup stays blocked instead of opening mixed-tier state!
-    let rollbackClean = true;
     if (typeof pgRollbackFn === 'function') {
       const rb = pgRollbackFn;
       pgRollbackFn = null;
-      try { await rb(); } catch { rollbackClean = false; }
-    }
-    for (let i = publishedTargets.length - 1; i >= 0; i--) {
-      try { rmSync(publishedTargets[i].targetPath, { recursive: true, force: true }); } catch { rollbackClean = false; }
-    }
-    for (let i = movedBackups.length - 1; i >= 0; i--) {
+      let rollbackConfirmed;
       try {
-        if (existsSync(movedBackups[i].backupPath)) {
-          renameSync(movedBackups[i].backupPath, movedBackups[i].targetPath);
-        }
-      } catch { rollbackClean = false; }
+        rollbackConfirmed = await rb();
+      } catch (rollbackError) {
+        throw new AggregateError([commitErr, rollbackError], 'Restore and PostgreSQL rollback failed; journal retained');
+      }
+      // A lost COMMIT response does not prove PostgreSQL rolled back.
+      if (journal.status === 'verifying-postgres-commit' && rollbackConfirmed !== true) throw commitErr;
+      journal.status = 'committing';
+      persistJournal();
     }
-    if (rollbackClean) {
-      try { rmSync(transitionJournalPath, { force: true }); } catch {}
+    try {
+      finishRestoreJournal(absTarget, transitionJournalPath, journal);
+    } catch (rollbackError) {
+      throw new AggregateError([commitErr, rollbackError], 'Restore and filesystem rollback failed; journal retained');
     }
     throw commitErr;
   }
-  // Treat transition marker removal as required finalization: retain previous-tier backups if removal fails
-  // (without rolling back an already-committed transition)!
-  if (transitionCommitted) {
-    if (existsSync(transitionJournalPath)) rmSync(transitionJournalPath);
-    for (const m of movedBackups) {
-      try { rmSync(m.backupPath, { recursive: true, force: true }); } catch {}
-    }
-  }
+  sqlitePublished = true;
+  journal.status = 'committed';
+  persistJournal();
+  finishRestoreJournal(absTarget, transitionJournalPath, journal);
 
   return {
     restored: true,
@@ -2570,11 +2544,16 @@ export async function restoreWholeSystemBackup({
       pgRollbackFn = null;
       try { await rb(); } catch {}
     }
-    cleanupStaged();
+    if (!existsSync(transitionJournalPath)) cleanupStaged();
     throw err;
   }
   } finally {
-    releaseRestoreLock();
+    try { sqliteLease?.release({ published: sqlitePublished || existsSync(transitionJournalPath) }); }
+    finally {
+      sqliteGate?.release();
+      recoveryLock?.release();
+      restoreLock.release();
+    }
   }
 }
 
@@ -2585,7 +2564,7 @@ export async function reconcileRestoredGateway({
   verifyPriorGatewayFenced = null,
   nowMs = Date.now(),
 } = {}) {
-  return withRecoveryStateLock(recoveryStatePath, async (absPath) => {
+  return withRecoveryStateLock(recoveryStatePath, async (absPath, assertRecoveryOwnership) => {
   const state = JSON.parse(readFileSync(absPath, 'utf8'));
   const recVer = Number(state?.schemaVersion ?? 1);
   if (!Number.isInteger(recVer) || recVer < 1 || recVer > RECOVERY_STATE_SCHEMA_VERSION) {
@@ -2604,6 +2583,7 @@ export async function reconcileRestoredGateway({
     const verdict = await verifyPriorGatewayFenced({
       restoredAuthorityIncarnation: state.restoredAuthorityIncarnation,
       freshAuthorityIncarnation: state.freshAuthorityIncarnation,
+      authorityIdentity: state.authorityIdentity,
     });
     state.priorGatewayStoppedOrFenced = verdict?.stoppedOrFenced === true;
     state.priorIncarnationGrantsRevoked = verdict?.grantsRevoked === true;
@@ -2765,6 +2745,7 @@ export async function reconcileRestoredGateway({
     throw new Error(`Reconciliation conflict: recoveryRevision changed concurrently (${startRevision} -> ${latestRevision}); retry reconciliation`);
   }
   state.recoveryRevision = startRevision + 1;
+  assertRecoveryOwnership();
   writeFilePrivateAtomic(absPath, JSON.stringify(state, null, 2));
   return {
     reconciled: state.reconciliationCompleted,
@@ -2783,7 +2764,7 @@ export async function resumeRestoredAutonomy({
   pgResumeFn = null,
   nowMs = Date.now(),
 } = {}) {
-  return withRecoveryStateLock(recoveryStatePath, async (absPath) => {
+  return withRecoveryStateLock(recoveryStatePath, async (absPath, assertRecoveryOwnership) => {
   const state = JSON.parse(readFileSync(absPath, 'utf8'));
   const recVer = Number(state?.schemaVersion ?? 1);
   if (!Number.isInteger(recVer) || recVer < 1 || recVer > RECOVERY_STATE_SCHEMA_VERSION) {
@@ -2884,6 +2865,7 @@ export async function resumeRestoredAutonomy({
   const SUPPORTED_RECORD_SCHEMA_VERSION = 1;
 
   const verifyCurrentRevision = () => {
+    assertRecoveryOwnership();
     const latestBeforePublish = JSON.parse(readFileSync(absPath, 'utf8'));
     const latestRevBeforePublish = Number.isInteger(latestBeforePublish.recoveryRevision) ? latestBeforePublish.recoveryRevision : 1;
     if (latestRevBeforePublish !== startRevision) {
@@ -2932,8 +2914,7 @@ export async function resumeRestoredAutonomy({
     if (state.tier1BackendKind === 'json') {
       // Acquire and hold the actual renewable Tier 1 writer lock across offline read -> mutate -> atomic write
       // so no Gateway Hub can start mid-resume and race with or overwrite the resumed file!
-      const lockPath = `${state.tier1Path}.lock`;
-      const resumeLock = acquireRenewableStateWriterLock(lockPath, { purpose: 'offline-json-resume' });
+      const resumeLock = acquireGatewayFileLock(state.tier1Path, { purpose: 'offline-json-resume' });
       const releaseResumeLock = resumeLock.release;
       try {
       const stateObj = JSON.parse(readFileSync(state.tier1Path, 'utf8').replace(/^\uFEFF/u, ''));
@@ -3000,10 +2981,13 @@ export async function resumeRestoredAutonomy({
       }
     } else if (state.tier1BackendKind === 'sqlite') {
       const DatabaseSync = await getDatabaseSync();
-      const db = new DatabaseSync(state.tier1Path);
+      const gate = acquireGatewayFileLock(`${state.tier1Path}.restore`, { purpose: 'offline-sqlite-resume' });
+      let db;
       const nowIso = new Date(nowMs).toISOString();
       try {
+        db = new DatabaseSync(state.tier1Path);
         db.exec('BEGIN IMMEDIATE');
+        assertSqliteWriterOffline(readSqliteWriter(db));
         // Verify `gateway_meta` inside the transaction matches the recovery document's incarnation,
         // epoch, and authority identity so an older recovery document can NEVER unpause a newer restore!
         const hasMeta = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='gateway_meta'").get());
@@ -3096,7 +3080,7 @@ export async function resumeRestoredAutonomy({
         try { db.exec('ROLLBACK'); } catch {}
         throw err;
       } finally {
-        db.close();
+        try { db?.close(); } finally { gate.release(); }
       }
     }
   } else {

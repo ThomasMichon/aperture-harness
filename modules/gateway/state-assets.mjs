@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { posix as posixPath, win32 as win32Path } from 'node:path';
 import { assertValidName } from './protocol.mjs';
 
@@ -86,6 +86,7 @@ export function createAssetCatalogOps({
     assertBoundedJson,
     parseTtlSec,
     isLeaseLive,
+    newLeaseId,
     checkExpectedRevision,
     applyPagination,
   } = helpers;
@@ -458,7 +459,7 @@ export function createAssetCatalogOps({
     const nowIso = new Date(now).toISOString();
     const continuingLive = isLeaseLive(existing.lease, now);
     const leasePatch = {
-      leaseId: continuingLive ? existing.lease.leaseId : `lease-${randomUUID().slice(0, 12)}`,
+      leaseId: continuingLive ? existing.lease.leaseId : newLeaseId(),
       holder: normHolder,
       sessionId: normSession,
       purpose: String(purpose || 'work'),

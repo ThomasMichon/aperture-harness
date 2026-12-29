@@ -5,13 +5,20 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { after, describe, test } from 'node:test';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import { openArtifactStore } from '../modules/gateway/artifact-store.mjs';
 import { openWorkingWiki } from '../modules/gateway/working-wiki.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
+import { createGatewayStateStore } from '../modules/gateway/state-store.mjs';
+import { dispatchStateRpc } from '../modules/gateway/state-service.mjs';
+import { openRelationalGatewayStore } from '../modules/gateway/pg-state-store.mjs';
+import { openSessionLogCatalog } from '../modules/session-logging/catalog.mjs';
+import { ingestSessionSourceDelta, loadSourceCursor } from '../modules/session-logging/ingest.mjs';
 import {
   createWholeSystemBackup,
   decryptBackupEnvelope,
+  encryptBackupEnvelope,
   inspectBackupEnvelopeHeader,
   reconcileRestoredGateway,
   restoreWholeSystemBackup,
@@ -161,8 +168,11 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     // Create two off-host sinks (sync-root directory with rolling maxArchives=2 + custom object-store uploader).
     const syncSinkDir = join(dir, 'sync-root-sink');
     mkdirSync(syncSinkDir, { recursive: true });
-    writeFileSync(join(syncSinkDir, 'bk-20261220010000-old1.apbk'), Buffer.from('old-archive-1'));
-    writeFileSync(join(syncSinkDir, 'bk-20261221010000-old2.apbk'), Buffer.from('old-archive-2'));
+    const fixtureEnvelope = (archiveId, createdAt) => encryptBackupEnvelope({}, {
+      archiveId, createdAt, backupKey: vaultKeys.get('vault-backup-2026'),
+    }).envelope;
+    writeFileSync(join(syncSinkDir, 'zz-old.apbk'), fixtureEnvelope('zz-old', '2026-12-20T01:00:00Z'));
+    writeFileSync(join(syncSinkDir, 'aa-recent.apbk'), fixtureEnvelope('aa-recent', '2026-12-21T01:00:00Z'));
     const uploadedReceipts = [];
 
     const archiveOut = join(dir, 'whole-system.apbk');
@@ -196,6 +206,7 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     // Off-host sync-root sink retains max 2 archives and never contains plaintext key or artifact payload.
     const sinkFiles = readdirSync(syncSinkDir).filter(f => f.endsWith('.apbk'));
     assert.equal(sinkFiles.length, 2);
+    assert.ok(sinkFiles.includes('aa-recent.apbk'));
     const shippedBytes = readFileSync(bk.sinks[0].destination);
     assert.equal(shippedBytes.includes(Buffer.from('important-non-regenerable-note-artifact')), false);
     assert.equal(shippedBytes.includes(Buffer.from(vaultKeys.get('vault-backup-2026'))), false);
@@ -228,12 +239,13 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
 
     // Shipping an older-named archive into a sink containing 2 newer archives with maxArchives=2 MUST keep exactly 2!
     const olderShipRes = await shipBackupToSinks({
-      archiveId: 'bk-20261201000000-older',
-      envelope: shippedBytes,
+      archiveId: 'zz-retry',
+      envelope: fixtureEnvelope('zz-retry', '2026-12-01T00:00:00Z'),
       sinks: [{ kind: 'sync-root', dir: syncSinkDir, maxArchives: 2 }],
       nowMs: backupClockMs,
     });
     assert.equal(olderShipRes.length, 1);
+    assert.equal(olderShipRes[0].retained, false);
     assert.equal(readdirSync(syncSinkDir).filter(f => f.endsWith('.apbk')).length, 2, 'Shipping older archive must still respect maxArchives=2');
 
     // Fresh-host Safe-Start Restore Drill into a brand-new host directory with verified gap-covering retention evidence!
@@ -566,6 +578,7 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
       gantryCli, 'gateway', 'restore', archiveFile,
       '--target-dir', restoreDir,
       '--key-file', keyFile,
+      '--offline',
     ], { encoding: 'utf8', windowsHide: true });
     assert.equal(resRun.status, 0, resRun.stderr);
     const resOut = JSON.parse(resRun.stdout);
@@ -755,5 +768,305 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
       nowMs: t1,
     }), /simulated pg commit failure/iu);
     assert.equal(rolledBack, true, 'PostgreSQL rollback callback must run on subsequent failure');
+    const pgTarget = join(dir, 'pg-rb-target');
+    const pgMarker = join(pgTarget, '.restore-transition.json');
+    assert.equal(JSON.parse(readFileSync(pgMarker, 'utf8')).status, 'verifying-postgres-commit');
+    await assert.rejects(restoreWholeSystemBackup({
+      archivePath: pgArc, backupKey: key, targetDir: pgTarget,
+      resolveInterruptedPostgresCommit: async () => false,
+      allocateAuthorityIncarnation() { throw new Error('stop after verified rollback'); },
+    }), /stop after verified rollback/iu);
+    assert.equal(existsSync(pgMarker), false);
+  });
+
+  test('[os-boundary] reclaims expired restore and resume locks without losing the BOM-prefixed counter floor', async () => {
+    const dir = makeTmp('restore-locks-');
+    const targetDir = join(dir, 'target');
+    mkdirSync(targetDir);
+    const backupKey = randomBytes(32);
+    const { envelope } = await createWholeSystemBackup({
+      backupKey, tier1: { snapshot: { schemaVersion: 1, authorityIncarnation: 7 } },
+    });
+    const authorityCounterPath = join(dir, 'counter.json');
+    writeFileSync(authorityCounterPath, '\uFEFF{"schemaVersion":1,"lastAuthorityIncarnation":4000000000,"extra":"keep"}');
+    const expired = JSON.stringify({ ownerId: 'crashed-writer', expiresAtMs: 1 });
+    const targetLock = join(targetDir, 'gateway-state.json.lock');
+    writeFileSync(targetLock, JSON.stringify({ ownerId: 'live-writer', expiresAtMs: Date.now() + 60_000 }));
+    const options = { archiveBuffer: envelope, backupKey, targetDir, authorityCounterPath };
+    await assert.rejects(() => restoreWholeSystemBackup(options), /active writer/iu);
+    writeFileSync(targetLock, expired);
+    writeFileSync(`${authorityCounterPath}.lock`, expired);
+    const restored = await restoreWholeSystemBackup({
+      ...options,
+      allocateAuthorityIncarnation({ minAllowed, persistedCounter }) {
+        assert.equal(persistedCounter, 4_000_000_000);
+        return minAllowed;
+      },
+    });
+    assert.equal(restored.recoveryState.freshAuthorityIncarnation, 4_000_000_001);
+    assert.equal(JSON.parse(readFileSync(authorityCounterPath, 'utf8')).extra, 'keep');
+    await reconcileRestoredGateway({
+      recoveryStatePath: restored.paths.recoveryStatePath,
+      verifyPriorGatewayFenced: async () => ({ stoppedOrFenced: true, grantsRevoked: true }),
+    });
+    writeFileSync(`${restored.paths.recoveryStatePath}.lock`, expired);
+    writeFileSync(targetLock, expired);
+    assert.equal((await resumeRestoredAutonomy({ recoveryStatePath: restored.paths.recoveryStatePath })).resumed, true);
+  });
+
+  test('[os-boundary] uses archived creation time for sink age and preserves unreadable archives for inspection', async () => {
+    const dir = makeTmp('sink-retention-');
+    const backupKey = randomBytes(32);
+    writeFileSync(join(dir, 'unreadable.apbk'), 'not an archive');
+    const { envelope } = encryptBackupEnvelope({}, { archiveId: 'retry', backupKey, createdAt: '2026-01-01T00:00:00Z' });
+    const [result] = await shipBackupToSinks({
+      archiveId: 'retry', envelope,
+      sinks: [{ dir, maxAgeDays: 1 }], nowMs: Date.parse('2026-01-03T00:00:00Z'),
+    });
+    assert.deepEqual(result.pruned, ['retry.apbk']);
+    assert.deepEqual(readdirSync(dir), ['unreadable.apbk']);
+  });
+
+  test('[os-boundary] replays default Session Logging spool batches under fractional policy before publishing their cursors', async () => {
+    const dir = makeTmp('restore-spool-');
+    const nowMs = Date.parse('2026-12-29T12:00:00Z');
+    const backupKey = randomBytes(32);
+    const sessionLogDbPath = join(dir, 'catalog.sqlite');
+    const spoolDir = join(dir, 'spool');
+    const sourcePath = join(dir, 'source.jsonl');
+    const catalog = openSessionLogCatalog(sessionLogDbPath);
+    try { catalog.deleteSession('deleted', { nowMs }); }
+    finally { catalog.close(); }
+    writeFileSync(sourcePath, ['expired', 'deleted', 'live'].map((sessionId, i) => JSON.stringify({
+      sessionId, eventId: `event-${i}`, eventType: 'session.start',
+      ts: new Date(nowMs - (i === 0 ? 13 : 1) * 3_600_000).toISOString(),
+    })).join('\n') + '\n');
+    const sealed = ingestSessionSourceDelta({ spoolDir, sourceId: 'source', sourcePath, nowMs });
+    assert.equal(sealed.recordCount, 3);
+    const options = { backupKey, sessionLogDbPath, nowMs };
+    const short = await createWholeSystemBackup({ ...options, sessionLogRetentionDays: 0.5 });
+    assert.equal(short.manifest.sessionLogging.retentionDays, 0.5);
+    const backup = await createWholeSystemBackup(options);
+    assert.equal(backup.manifest.sessionLogging.batches.length, 1);
+    assert.equal(backup.manifest.sessionLogging.cursors.length, 1);
+    for (const [name, envelope, retentionDays] of [['archive', short.envelope, 90], ['current', backup.envelope, 0.5]]) {
+      const restored = await restoreWholeSystemBackup({
+        archiveBuffer: envelope, backupKey, targetDir: join(dir, name), nowMs,
+        currentRetentionEvidence: { authoritative: true, complete: true, verifiedAt: new Date(nowMs).toISOString(), retentionDays, extraTombstones: [], watermarks: [] },
+      });
+      const restoredCatalog = new DatabaseSync(restored.paths.sessionLogDbPath, { readOnly: true });
+      try {
+        assert.deepEqual(restoredCatalog.prepare('SELECT session_id FROM events').all().map(r => r.session_id), ['live']);
+      } finally { restoredCatalog.close(); }
+      assert.deepEqual(loadSourceCursor(restored.paths.sessionLogSpoolDir, 'source'), loadSourceCursor(spoolDir, 'source'));
+      assert.deepEqual(readdirSync(restored.paths.sessionLogBatchesDir), []);
+    }
+    const cutting = createWholeSystemBackup(options);
+    queueMicrotask(() => {
+      mkdirSync(join(dir, 'blobs'), { recursive: true });
+      writeFileSync(join(dir, 'blobs', 'changed'), 'changed during cut');
+    });
+    await assert.rejects(cutting, /Session Logging files or catalog changed concurrently/iu);
+  });
+
+  test('[os-boundary] does not activate unmatchable blobs even when the restore purges no events', async () => {
+    const dir = makeTmp('restore-blobs-');
+    const backupKey = randomBytes(32);
+    const nowMs = Date.now();
+    const sessionLogDbPath = join(dir, 'catalog.sqlite');
+    createSampleSessionLogDb(sessionLogDbPath, { nowMs });
+    const db = new DatabaseSync(sessionLogDbPath);
+    db.exec("DELETE FROM events WHERE session_id != 'sess-live'");
+    db.close();
+    mkdirSync(join(dir, 'blobs'));
+    writeFileSync(join(dir, 'blobs', 'unmatched.zst'), 'old text');
+    const backup = await createWholeSystemBackup({ sessionLogDbPath, backupKey, nowMs });
+    const restored = await restoreWholeSystemBackup({
+      archiveBuffer: backup.envelope, backupKey, targetDir: join(dir, 'restored'), nowMs,
+      currentRetentionEvidence: { authoritative: true, complete: true, verifiedAt: new Date(nowMs).toISOString(), extraTombstones: [], watermarks: [] },
+    });
+    assert.equal(restored.recoveryState.sessionLogPolicyResult.purgedTombstoned, 0);
+    assert.deepEqual(readdirSync(restored.paths.sessionLogBlobDir), []);
+  });
+
+  test('[os-boundary] blocks SQLite startup and offline resume under live authority and aborts publication if the restore lease is lost', async (t) => {
+    const dir = makeTmp('restore-sqlite-');
+    const backupKey = randomBytes(32);
+    const sqlitePath = join(dir, 'source.sqlite');
+    const source = await openRelationalGatewayStore({ sqlitePath });
+    await source.putRecord('tasks', 'queued', { taskId: 'queued', status: 'queued', payload: { autopilot: true } });
+    await source.close();
+    const targetDir = join(dir, 'restored');
+    const sessionLogDbPath = join(dir, 'catalog.sqlite');
+    const catalog = openSessionLogCatalog(sessionLogDbPath);
+    catalog.close();
+    const backup = await createWholeSystemBackup({
+      backupKey, sessionLogDbPath, tier1: { backendKind: 'sqlite', sqlitePath, quiesced: true },
+    });
+    const restoreOpts = { targetDir, backupKey, archiveBuffer: backup.envelope };
+    const { paths } = await restoreWholeSystemBackup(restoreOpts);
+    await reconcileRestoredGateway({
+      recoveryStatePath: paths.recoveryStatePath,
+      verifyPriorGatewayFenced: async () => ({ stoppedOrFenced: true, grantsRevoked: true }),
+    });
+    const writer = await openRelationalGatewayStore({ sqlitePath: paths.tier1Path, writerId: 'live-writer' });
+    try {
+      await assert.rejects(restoreWholeSystemBackup({ ...restoreOpts, allowOverwrite: true }), /active SQLite Tier 1 writer/iu);
+      await assert.rejects(resumeRestoredAutonomy({ recoveryStatePath: paths.recoveryStatePath }), /active SQLite Tier 1 writer/iu);
+      assert.equal((await writer.getRecord('tasks', 'queued')).status, 'paused-for-recovery');
+      await writer.putRecord('machines', 'newer', { machineId: 'newer' });
+    } finally { await writer.close(); }
+
+    const standby = await openRelationalGatewayStore({ sqlitePath: paths.tier1Path, standby: true });
+    try {
+      await assert.rejects(restoreWholeSystemBackup({ ...restoreOpts, allowOverwrite: true }), /Close all SQLite Tier 1 connections/iu);
+    } finally { await standby.close(); }
+
+    t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: Date.now() });
+    await assert.rejects(restoreWholeSystemBackup({
+      ...restoreOpts, allowOverwrite: true,
+      async resolveRetentionEvidence() {
+        await assert.rejects(openRelationalGatewayStore({ sqlitePath: paths.tier1Path }), /active writer/iu);
+        const db = new DatabaseSync(paths.tier1Path);
+        try {
+          const deadline = db.prepare('SELECT lease_expires_at FROM gateway_writer_lease WHERE slot_id = 1');
+          const before = deadline.get().lease_expires_at;
+          for (let i = 0; i < 4; i++) t.mock.timers.tick(5000);
+          assert.ok(deadline.get().lease_expires_at > before);
+          db.exec("UPDATE gateway_writer_lease SET lease_expires_at = '2000-01-01T00:00:00Z'");
+        } finally { db.close(); }
+        return null;
+      },
+    }), /SQLite restore lease expired or lost/iu);
+    const reopened = await openRelationalGatewayStore({ sqlitePath: paths.tier1Path });
+    try { assert.equal((await reopened.getRecord('machines', 'newer')).payload.machineId, 'newer'); }
+    finally { await reopened.close(); }
+  });
+
+  test('[os-boundary] rolls back interrupted mapped publication before attempting a new restore', async () => {
+    const dir = makeTmp('restore-journal-');
+    const backupKey = randomBytes(32);
+    const { envelope } = await createWholeSystemBackup({ backupKey, tier1: { snapshot: { schemaVersion: 1 } } });
+    const marker = join(dir, '.restore-transition.json');
+    const statePath = join(dir, 'gateway-state.json');
+    const savedPath = join(dir, '.restore-prev-test-0');
+    const extraPath = join(dir, 'recovery-state.json');
+    writeFileSync(savedPath, '{"schemaVersion":1,"marker":"old"}');
+    writeFileSync(statePath, '{"schemaVersion":1,"marker":"new"}');
+    writeFileSync(extraPath, '{"marker":"new"}');
+    writeFileSync(marker, JSON.stringify({ status: 'committing', mappings: [
+      { targetPath: statePath, backupPath: savedPath, stagePath: join(dir, '.restore-test-state'), hadTarget: true },
+      { targetPath: extraPath, backupPath: join(dir, '.restore-prev-test-1'), stagePath: join(dir, '.restore-test-recovery'), hadTarget: false },
+    ] }));
+    assert.throws(() => createGatewayStateStore({ statePath }), /Incomplete restore transition journal/iu);
+    await assert.rejects(openRelationalGatewayStore({ sqlitePath: join(dir, 'gateway-state.sqlite') }), /Incomplete restore transition journal/iu);
+    await assert.rejects(restoreWholeSystemBackup({
+      archiveBuffer: envelope, backupKey, targetDir: dir, allowOverwrite: true,
+      allocateAuthorityIncarnation() { throw new Error('stop after rollback'); },
+    }), /stop after rollback/iu);
+    assert.equal(existsSync(marker), false);
+    assert.equal(existsSync(extraPath), false);
+    assert.equal(JSON.parse(readFileSync(statePath, 'utf8')).marker, 'old');
+  });
+
+  test('[os-boundary] inventories API-created dispatches and requires authenticated authority for a recovery repair claim', async () => {
+    const dir = makeTmp('restore-dispatch-');
+    const backupKey = randomBytes(32);
+    const statePath = join(dir, 'source.json');
+    const store = createGatewayStateStore({ statePath });
+    store.createTask({
+      taskId: 'pull-request', title: 'Review a PR', kind: 'ask',
+      payload: { autopilot: true, repo: 'example/app', prNumber: 42 },
+      metadata: { expectedHeadSha: 'abcd1234', operatorDirectedRepair: true },
+    });
+    store.close();
+    const backup = await createWholeSystemBackup({ backupKey, tier1: { statePath } });
+    const restored = await restoreWholeSystemBackup({ backupKey, archiveBuffer: backup.envelope, targetDir: join(dir, 'restored') });
+    assert.equal(restored.recoveryState.externalRefs[0].prNumber, 42);
+    assert.equal(restored.recoveryState.externalRefs[0].expectedHeadSha, 'abcd1234');
+    const live = createGatewayStateStore({ statePath: restored.paths.tier1Path });
+    try {
+      assert.equal(live.getTask('pull-request').status, 'paused-for-recovery');
+      const request = { op: 'tasks.claim', params: { taskId: 'pull-request', operatorDirectedRepair: true } };
+      const actor = { principal: 'operator', machineId: 'worker-a', roles: ['worker'] };
+      const denied = dispatchStateRpc(live, request, actor, { writeRoles: ['worker'] });
+      assert.equal(denied.code, 'recovery-paused');
+      assert.equal(dispatchStateRpc(live, request, { ...actor, roles: ['admin'] }).ok, true);
+    } finally { live.close(); }
+  });
+
+  test('[os-boundary] rejects a different recovery epoch at the same incarnation and write-blocks restored newer records', async () => {
+    const dir = makeTmp('restore-epoch-');
+    const backupKey = randomBytes(32);
+    const { envelope } = await createWholeSystemBackup({
+      backupKey, tier1: { snapshot: {
+        schemaVersion: 1,
+        machines: { 'worker-a': { machineId: 'worker-a', schemaVersion: 2, future: 'preserved' } },
+        assets: { 'asset-a': { assetId: 'asset-a', schemaVersion: 2, lease: { leaseId: 'old' } } },
+        tasks: { 'task-a': { taskId: 'task-a', schemaVersion: 2, claim: { leaseId: 'old' } } },
+      } },
+    });
+    const restoreIndependent = name => restoreWholeSystemBackup({
+      backupKey, archiveBuffer: envelope, targetDir: join(dir, name), authorityCounterPath: join(dir, `${name}-counter.json`),
+      allocateAuthorityIncarnation: ({ minAllowed }) => minAllowed,
+    });
+    const first = await restoreIndependent('first');
+    const second = await restoreIndependent('second');
+    assert.equal(first.recoveryState.freshAuthorityIncarnation, second.recoveryState.freshAuthorityIncarnation);
+    assert.notEqual(first.recoveryState.authorityIdentity, second.recoveryState.authorityIdentity);
+    const live = createGatewayStateStore({ statePath: second.paths.tier1Path });
+    try {
+      assert.throws(() => live.applyRecoveryResume({
+        state: { ...first.recoveryState, tier1Path: second.paths.tier1Path },
+      }), /Recovery epoch mismatch/iu);
+      assert.throws(() => live.upsertMachine({ machineId: 'worker-a', status: 'offline' }), /write-blocked/iu);
+      assert.throws(() => live.renewTaskLease('task-a', { leaseId: 'old' }), /write-blocked/iu);
+      assert.throws(() => live.renewAssetLease('asset-a', { leaseId: 'old' }), /write-blocked/iu);
+      assert.equal(live.getMachine('worker-a').future, 'preserved');
+      const ask = live.createTask({ taskId: 'ask-a', title: 'Inspect state', kind: 'ask' });
+      const { lease } = live.claimTask(ask.taskId, { owner: 'operator', machineId: 'worker-a' });
+      assert.ok(lease.leaseId.includes(second.recoveryState.recoveryEpochId));
+      const staleLeaseId = lease.leaseId.replace(second.recoveryState.recoveryEpochId, first.recoveryState.recoveryEpochId);
+      assert.throws(() => live.renewTaskLease(ask.taskId, { leaseId: staleLeaseId }), /lease/iu);
+    } finally { live.close(); }
+  });
+
+  test('[os-boundary] Gantry starts the restored Gateway with its recovery document before reporting readiness', { timeout: 20_000 }, async () => {
+    const dir = makeTmp('restore-launch-');
+    const backupKey = randomBytes(32).toString('hex');
+    const archivePath = join(dir, 'source.apbk');
+    const keyPath = join(dir, 'key');
+    const configPath = join(dir, 'gateway-hub.json');
+    writeFileSync(keyPath, backupKey);
+    const tokens = { [randomBytes(32).toString('hex')]: { principal: 'operator', roles: ['admin'] } };
+    writeFileSync(configPath, JSON.stringify({ port: 0, auth: { scheme: 'static-tokens', tokens } }));
+    await createWholeSystemBackup({ backupKey, outputPath: archivePath, tier1: { snapshot: { schemaVersion: 1 } } });
+    const child = spawn(process.execPath, [
+      join(process.cwd(), 'modules', 'gantry', 'cli.mjs'), 'gateway', 'restore', archivePath,
+      '--key-file', keyPath, '--target-dir', join(dir, 'restored'), '--gateway-config', configPath,
+    ], { stdio: ['ignore', 'pipe', 'pipe'] });
+    const exited = once(child, 'exit');
+    try {
+      let stderr = '';
+      child.stderr.on('data', data => { stderr += data; });
+      const ready = await Promise.race([
+        new Promise(resolve => {
+          let stdout = '';
+          child.stdout.on('data', data => {
+            stdout += data;
+            try { resolve(JSON.parse(stdout)); } catch { /* Wait for the rest of the JSON report. */ }
+          });
+        }),
+        exited.then(([code]) => { throw new Error(`Gateway exited before readiness (${code}): ${stderr}`); }),
+      ]);
+      assert.equal(ready.recoveryState.gatewayStarted, true);
+      assert.equal(ready.recoveryState.interactiveReady, true);
+      const health = await (await fetch(`http://127.0.0.1:${ready.gateway.port}/healthz`)).json();
+      assert.equal(health.recovery.unattendedAutonomyPaused, true);
+      assert.equal(health.recovery.mode, 'safe-start-recovery');
+    } finally {
+      child.kill();
+      await exited;
+    }
   });
 });

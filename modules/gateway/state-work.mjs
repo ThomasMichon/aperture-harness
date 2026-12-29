@@ -4,6 +4,19 @@ import { assertValidName } from './protocol.mjs';
 
 const TASK_KINDS = new Set(['task', 'ask', 'review', 'maintenance']);
 
+export function readTaskDispatch(task) {
+  const sources = [task.payload, task.metadata, task];
+  const field = (key, valid) => sources.map(source => source?.[key]).find(valid) ?? null;
+  const text = value => typeof value === 'string' && value.length > 0;
+  return {
+    autopilot: sources.some(source => source?.autopilot === true),
+    repo: field('repo', text),
+    prNumber: field('prNumber', value => Number.isSafeInteger(value) && value > 0),
+    targetRef: field('targetRef', text),
+    expectedHeadSha: field('expectedHeadSha', text),
+  };
+}
+
 /**
  * Queued task/ask dispatch and exactly-once handoff baton operations
  * backed by Gateway's central versioned state store.
@@ -27,6 +40,7 @@ export function createWorkRoutingOps({
     parseTtlSec,
     normalizeStringList,
     isLeaseLive,
+    newLeaseId,
     checkExpectedRevision,
     applyPagination,
   } = helpers;
@@ -92,7 +106,7 @@ export function createWorkRoutingOps({
   function assertCompatibleTaskSchema(task, taskId) {
     if (task && task.schemaVersion !== undefined) {
       const ver = Number(task.schemaVersion);
-      if (!Number.isInteger(ver) || ver > 1) {
+      if (!Number.isInteger(ver) || ver < 1 || ver > 1) {
         throw new StateStoreError(
           'incompatible-schema',
           `Task ${taskId} uses unsupported schemaVersion=${String(task.schemaVersion)} and is write-blocked pending version-aware repair`,
@@ -127,7 +141,7 @@ export function createWorkRoutingOps({
     const autonomyPaused = doc.recoveryAutonomyPaused === true
       || (typeof isAutonomyPaused === 'function' && Boolean(isAutonomyPaused()));
     // Interactive operator questions (`kind === 'ask'` without autopilot) remain available during safe-start recovery!
-    const interactiveAskAllowed = existing.kind === 'ask' && existing.autopilot !== true;
+    const interactiveAskAllowed = existing.kind === 'ask' && !readTaskDispatch(existing).autopilot;
     if (autonomyPaused && operatorDirectedRepair !== true && !interactiveAskAllowed) {
       throw new StateStoreError(
         'recovery-paused',
@@ -168,7 +182,7 @@ export function createWorkRoutingOps({
 
     const nowIso = new Date(now).toISOString();
     const lease = {
-      leaseId: `lease-${randomUUID().slice(0, 12)}`,
+      leaseId: newLeaseId(),
       owner: normOwner,
       machineId,
       sessionId: normSession,

@@ -7,6 +7,7 @@ FROM docker.io/library/node:22-alpine
 WORKDIR /app
 COPY modules/state-contract.mjs /app/modules/state-contract.mjs
 COPY modules/gateway /app/modules/gateway
+COPY modules/session-logging /app/modules/session-logging
 COPY modules/vault /app/modules/vault
 COPY modules/bridge /app/modules/bridge
 

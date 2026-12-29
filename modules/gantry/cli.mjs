@@ -478,6 +478,10 @@ export async function main(argv) {
       const artifactStoreDir = typeof flags['artifacts-dir'] === 'string' && flags['artifacts-dir'].trim() ? resolve(flags['artifacts-dir'].trim()) : null;
       const wikiRepoDir = typeof flags['wiki-dir'] === 'string' && flags['wiki-dir'].trim() ? resolve(flags['wiki-dir'].trim()) : null;
       const sessionLogDbPath = typeof flags['session-log-db'] === 'string' && flags['session-log-db'].trim() ? resolve(flags['session-log-db'].trim()) : null;
+      const retentionDays = flags['session-log-retention-days'] === undefined ? 90 : Number(flags['session-log-retention-days']);
+      if (flags['session-log-retention-days'] === true || !Number.isFinite(retentionDays) || retentionDays <= 0) {
+        throw new Error('--session-log-retention-days expects a positive number of days');
+      }
       if (!tier1 && !artifactStoreDir && !wikiRepoDir && !sessionLogDbPath) {
         throw new Error('gantry gateway backup requires at least one backup source (--state, --artifacts-dir, --wiki-dir, or --session-log-db)');
       }
@@ -486,6 +490,7 @@ export async function main(argv) {
         artifactStoreDir,
         wikiRepoDir,
         sessionLogDbPath,
+        sessionLogRetentionDays: retentionDays,
         authorityIncarnation: flags.incarnation ? Number(flags.incarnation) : 1,
         releaseVersion: typeof flags['release-version'] === 'string' ? flags['release-version'] : '0.0.0-dev',
         keyId,
@@ -510,26 +515,57 @@ export async function main(argv) {
     if (sub === 'restore') {
       const archiveArg = positional[2] || (typeof flags.archive === 'string' ? flags.archive : null);
       if (!archiveArg) {
-        throw new Error('Usage: gantry gateway restore <archive> --target-dir <dir> --key-file <path> [--allow-overwrite]');
+        throw new Error('Usage: gantry gateway restore <archive> --target-dir <dir> --key-file <path> (--gateway-config <path> | --offline) [--allow-overwrite]');
       }
       if (typeof flags['target-dir'] !== 'string' || !flags['target-dir'].trim()) {
         throw new Error('gantry gateway restore requires --target-dir <dir>');
       }
+      const offline = parseStrictBoolFlag(flags.offline, 'offline');
+      const gatewayConfig = typeof flags['gateway-config'] === 'string' && flags['gateway-config'].trim()
+        ? resolve(flags['gateway-config'].trim()) : null;
+      if (offline === Boolean(gatewayConfig)) {
+        throw new Error('Specify --gateway-config to start the restored Hub in the foreground, or --offline to restore files only');
+      }
+      if (gatewayConfig) JSON.parse(readFileSync(gatewayConfig, 'utf8').replace(/^\uFEFF/u, ''));
+      const readOptionalPath = name => {
+        if (flags[name] === undefined) return null;
+        if (typeof flags[name] !== 'string' || !flags[name].trim()) throw new Error(`--${name} expects a path`);
+        return resolve(flags[name].trim());
+      };
+      const authorityCounterPath = readOptionalPath('authority-counter');
+      const retentionEvidencePath = readOptionalPath('retention-evidence-file');
+      const currentRetentionEvidence = retentionEvidencePath
+        ? JSON.parse(readFileSync(retentionEvidencePath, 'utf8').replace(/^\uFEFF/u, '')) : null;
       const backupKey = resolveKeyFromFlags();
       const res = await restoreWholeSystemBackup({
         archivePath: resolve(archiveArg),
         targetDir: resolve(flags['target-dir'].trim()),
         backupKey,
+        authorityCounterPath,
+        currentRetentionEvidence,
         allowedTier1Backends: ['json'],
+        requireTier1: !offline,
         allowOverwrite: parseStrictBoolFlag(flags['allow-overwrite'], 'allow-overwrite'),
         coalesceMissedTicks: parseStrictBoolFlag(flags['coalesce-missed-ticks'], 'coalesce-missed-ticks'),
       });
-      console.log(JSON.stringify({
+      const report = (gateway = null) => console.log(JSON.stringify({
         ok: true,
         restored: res.restored,
         paths: res.paths,
-        recoveryState: res.recoveryState,
+        recoveryState: gateway ? { ...res.recoveryState, gatewayStarted: true, interactiveReady: true } : res.recoveryState,
+        ...(gateway ? { gateway } : {}),
       }, null, 2));
+      if (offline) {
+        report();
+        return;
+      }
+      const { main: runGateway } = await import('../gateway/cli.mjs');
+      await runGateway([
+        'serve', '--config', gatewayConfig,
+        '--state-file', res.paths.tier1Path,
+        '--recovery-state', res.paths.recoveryStatePath,
+        ...(res.paths.artifactStoreDir ? ['--artifact-store-dir', res.paths.artifactStoreDir] : []),
+      ], { onListening: report });
       return;
     }
 

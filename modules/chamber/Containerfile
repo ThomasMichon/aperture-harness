@@ -10,6 +10,7 @@ WORKDIR /app
 COPY modules/state-contract.mjs /app/modules/state-contract.mjs
 COPY modules/containers /app/modules/containers
 COPY modules/gateway /app/modules/gateway
+COPY modules/session-logging /app/modules/session-logging
 COPY modules/vault /app/modules/vault
 COPY modules/chamber /app/modules/chamber
 

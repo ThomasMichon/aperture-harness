@@ -8,6 +8,7 @@ RUN apk add --no-cache git
 WORKDIR /app
 COPY modules/state-contract.mjs /app/modules/state-contract.mjs
 COPY modules/gateway /app/modules/gateway
+COPY modules/session-logging /app/modules/session-logging
 
 # Run strictly as an unprivileged user inside the container.
 USER node

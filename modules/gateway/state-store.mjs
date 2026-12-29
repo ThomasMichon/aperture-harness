@@ -386,6 +386,7 @@ function releaseExclusiveStoreLock(statePath, lockPath, ownerId, lockTtlMs = DEF
   if (!tryAcquireReclaimMutex(reclaimPath, ownerId, lockTtlMs, nowMs)) {
     return;
   }
+
   try {
     const holder = readLockFile(lockPath);
     if (holder?.ownerId === ownerId) {
@@ -394,6 +395,35 @@ function releaseExclusiveStoreLock(statePath, lockPath, ownerId, lockTtlMs = DEF
   } catch { /* Best-effort lock cleanup. */ }
   finally {
     releaseReclaimMutex(reclaimPath, ownerId);
+  }
+}
+
+export function acquireGatewayFileLock(statePath, { purpose, lockTtlMs = DEFAULT_LOCK_TTL_MS } = {}) {
+  const ownerId = `${purpose}-${randomUUID()}`;
+  const now = () => Date.now();
+  const lockPath = acquireExclusiveStoreLock(statePath, ownerId, { lockTtlMs, nowMs: now });
+  const renew = () => renewExclusiveStoreLock(statePath, lockPath, ownerId, lockTtlMs, now);
+  const timer = setInterval(() => { try { renew(); } catch {} }, Math.max(250, Math.floor(lockTtlMs / 3)));
+  timer.unref();
+  return {
+    assertOwnership() {
+      if (!renew()) {
+        throw new StateStoreError('concurrent-writer', `Writer lock ownership lost for "${lockPath}" during ${purpose}`);
+      }
+    },
+    release() {
+      clearInterval(timer);
+      releaseExclusiveStoreLock(statePath, lockPath, ownerId, lockTtlMs, now);
+    },
+  };
+}
+
+export function assertNoInterruptedRestore(...paths) {
+  for (const path of paths.filter(Boolean)) {
+    const marker = join(dirname(resolve(path)), '.restore-transition.json');
+    if (existsSync(marker)) {
+      throw new StateStoreError('incomplete-restore', `Incomplete restore transition journal "${marker}"; rerun restore to recover before opening Gateway state`);
+    }
   }
 }
 
@@ -550,6 +580,21 @@ export function createGatewayStateStore({
   let dirty = false;
   let lastMigration = null;
   let doc;
+  let protectedRecords = [];
+
+  function installSnapshot(next) {
+    doc = next;
+    protectedRecords = [];
+    for (const collection of [...COLLECTIONS, 'claims', 'routines']) {
+      for (const [id, record] of Object.entries(doc[collection] || {})) {
+        if (record?.schemaVersion === undefined) continue;
+        const version = Number(record.schemaVersion);
+        if (!Number.isInteger(version) || version < 1 || version > supportedVersion) {
+          protectedRecords.push({ collection, id, serialized: JSON.stringify(record) });
+        }
+      }
+    }
+  }
 
   const currentIso = () => new Date(nowMs()).toISOString();
 
@@ -611,9 +656,10 @@ export function createGatewayStateStore({
   }
 
   function loadSnapshotFromDisk({ allowPersist }) {
+    assertNoInterruptedRestore(resolvedPath);
     const nowIso = currentIso();
     if (!resolvedPath || !existsSync(resolvedPath)) {
-      doc = makeEmptyStore(nowIso, supportedVersion);
+      installSnapshot(makeEmptyStore(nowIso, supportedVersion));
       if (resolvedPath && allowPersist) writeFileFn(resolvedPath, doc, 0o600);
       return;
     }
@@ -674,7 +720,7 @@ export function createGatewayStateStore({
             working = migrations[v](structuredClone(working));
           }
         }
-        doc = normalizeLoadedStore(working, nowIso, supportedVersion);
+        installSnapshot(normalizeLoadedStore(working, nowIso, supportedVersion));
         return;
       }
       const backupPath = writeBackupSnapshot(parsed, `pre-migrate-v${effectiveVer}-to-v${supportedVersion}`);
@@ -683,25 +729,17 @@ export function createGatewayStateStore({
           working = migrations[v](structuredClone(working));
         }
       }
-      doc = normalizeLoadedStore(working, nowIso, supportedVersion);
+      installSnapshot(normalizeLoadedStore(working, nowIso, supportedVersion));
       writeFileFn(resolvedPath, doc, 0o600);
       lastMigration = { fromVersion: effectiveVer, toVersion: supportedVersion, backupPath };
       return;
     }
 
-    doc = normalizeLoadedStore(working, nowIso, supportedVersion);
+    installSnapshot(normalizeLoadedStore(working, nowIso, supportedVersion));
   }
 
   function loadInitial() {
-    if (resolvedPath) {
-      const restoreMarker = join(dirname(resolvedPath), '.restore-transition.json');
-      if (existsSync(restoreMarker)) {
-        throw new StateStoreError(
-          'incomplete-restore',
-          `Incomplete restore transition journal "${restoreMarker}" detected; recover or quarantine before opening Gateway state store`,
-        );
-      }
-    }
+    assertNoInterruptedRestore(resolvedPath);
     if (resolvedPath && !readOnly && !inStandby) {
       lockPath = acquireExclusiveStoreLock(resolvedPath, lockOwnerId, { lockTtlMs, nowMs: lockNowMs });
     }
@@ -754,6 +792,7 @@ export function createGatewayStateStore({
 
   function assertWritable() {
     assertOpen();
+    assertNoInterruptedRestore(resolvedPath);
     if (readOnly) {
       throw new StateStoreError('read-only', 'Gateway state store was opened read-only');
     }
@@ -812,6 +851,11 @@ export function createGatewayStateStore({
   function commitMutation(rollback = null) {
     try {
       assertWritable();
+      for (const { collection, id, serialized } of protectedRecords) {
+        if (JSON.stringify(doc[collection]?.[id]) !== serialized) {
+          throw new StateStoreError('incompatible-schema', `${collection}/${id} is write-blocked pending version-aware repair`);
+        }
+      }
     } catch (err) {
       if (typeof rollback === 'function') {
         try { rollback(); } catch {}
@@ -1136,6 +1180,9 @@ export function createGatewayStateStore({
     parseTtlSec,
     normalizeStringList,
     isLeaseLive,
+    newLeaseId: () => doc.recoveryEpochId
+      ? `lease-${doc.recoveryEpochId}-${randomUUID()}`
+      : `lease-${randomUUID().slice(0, 12)}`,
     checkExpectedRevision,
     applyPagination,
   };
@@ -1177,10 +1224,10 @@ export function createGatewayStateStore({
           throw new StateStoreError('conflict', `Recovery state tier1Path "${state.tier1Path}" does not match live Gateway state store "${resolvedPath}"`);
         }
       }
-      if (state.recoveryEpochId && (!doc.recoveryEpochId || state.recoveryEpochId !== doc.recoveryEpochId)) {
+      if (!state.recoveryEpochId || state.recoveryEpochId !== doc.recoveryEpochId) {
         throw new StateStoreError('conflict', `Recovery epoch mismatch (${state.recoveryEpochId} != ${doc.recoveryEpochId ?? 'missing'})`);
       }
-      if (state.authorityIdentity && (!doc.authorityIdentity || state.authorityIdentity !== doc.authorityIdentity)) {
+      if (!state.authorityIdentity || state.authorityIdentity !== doc.authorityIdentity) {
         throw new StateStoreError('conflict', `Authority identity mismatch (${state.authorityIdentity} != ${doc.authorityIdentity ?? 'missing'})`);
       }
     }
@@ -1197,7 +1244,7 @@ export function createGatewayStateStore({
 
     for (const rt of iter(doc.routines)) {
       const ver = rt.schemaVersion !== undefined ? Number(rt.schemaVersion) : 1;
-      if (!Number.isInteger(ver) || ver > 1) continue;
+      if (!Number.isInteger(ver) || ver < 1 || ver > 1) continue;
       if (!rt.pausedForRecovery) continue;
       const missedTicks = Array.isArray(rt.scheduledTicks)
         ? rt.scheduledTicks
@@ -1215,7 +1262,7 @@ export function createGatewayStateStore({
     }
     for (const t of iter(doc.tasks)) {
       const ver = t.schemaVersion !== undefined ? Number(t.schemaVersion) : 1;
-      if (!Number.isInteger(ver) || ver > 1) continue;
+      if (!Number.isInteger(ver) || ver < 1 || ver > 1) continue;
       if (t.status !== 'paused-for-recovery') continue;
       const tid = t.taskId || t.id;
       if (skipSet.has(tid)) {
