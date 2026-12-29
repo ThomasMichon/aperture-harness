@@ -25,9 +25,10 @@ function assertAbsPath(val, label) {
 export function buildTelemetryPodSpec({
   namespace = 'default',
   podName = null,
-  network = 'aperture-telemetry-internal',
-  dataRoot = '/var/lib/aperture-gateway/telemetry-pod',
-  grafanaPasswordFile = '/run/aperture-telemetry/grafana-admin.password',
+  network = null,
+  dataRoot = null,
+  grafanaPasswordFile = null,
+  grafanaDatasourcesFile = null,
   metricsRetentionDays = 90,
   logsRetentionDays = 30,
   logsMaxDiskGiB = 10,
@@ -39,11 +40,18 @@ export function buildTelemetryPodSpec({
   restart = 'unless-stopped',
 } = {}) {
   if (!SAFE_NAMESPACE_RE.test(namespace)) throw new Error(`Invalid telemetry pod namespace: ${String(namespace)}`);
-  if (!podName && (!network || !SAFE_NETWORK_RE.test(network))) {
-    throw new Error(`Invalid private telemetry network: ${String(network)}`);
+  // Namespace default storage roots, secret files, and internal networks so multiple harness instances never collide.
+  const effectiveNetwork = network ?? `aperture-telemetry-${namespace}`;
+  const effectiveDataRoot = dataRoot ?? `/var/lib/aperture-gateway/telemetry-pod/${namespace}`;
+  const effectivePasswordFile = grafanaPasswordFile ?? `/run/aperture-telemetry/${namespace}/grafana-admin.password`;
+  const effectiveDatasourcesFile = grafanaDatasourcesFile ?? `${effectiveDataRoot}/grafana-provisioning/datasources/aperture.yaml`;
+
+  if (!podName && (!effectiveNetwork || !SAFE_NETWORK_RE.test(effectiveNetwork))) {
+    throw new Error(`Invalid private telemetry network: ${String(effectiveNetwork)}`);
   }
-  assertAbsPath(dataRoot, 'dataRoot');
-  assertAbsPath(grafanaPasswordFile, 'grafanaPasswordFile');
+  assertAbsPath(effectiveDataRoot, 'dataRoot');
+  assertAbsPath(effectivePasswordFile, 'grafanaPasswordFile');
+  assertAbsPath(effectiveDatasourcesFile, 'grafanaDatasourcesFile');
   for (const [img, label] of [
     [victoriaMetricsImage, 'victoriaMetricsImage'],
     [victoriaLogsImage, 'victoriaLogsImage'],
@@ -98,10 +106,14 @@ export function buildTelemetryPodSpec({
     kind: 'gateway-telemetry-pod',
     namespace,
     podName: podName || null,
-    network: podName ? null : network,
+    // In pod mode, Podman requires loopback port publishing on the pod creation call, not on sibling containers.
+    podPublishPort: podName ? `${grafanaBindHost}:${grafanaPort}:3000` : null,
+    network: podName ? null : effectiveNetwork,
     restart,
     endpoints: Object.freeze({
-      otlpMetrics: `http://${vmHost}:8428/opentelemetry/v1/metrics`,
+      // VictoriaMetrics native JSONL import endpoint (zero-protobuf compatibility) + OTLP protobuf endpoint.
+      metricsImport: `http://${vmHost}:8428/api/v1/import`,
+      otlpMetricsProtobuf: `http://${vmHost}:8428/opentelemetry/v1/metrics`,
       otlpLogs: `http://${vlHost}:9428/insert/opentelemetry/v1/logs`,
       grafanaUi: `http://${grafanaBindHost}:${grafanaPort}`,
     }),
@@ -112,7 +124,7 @@ export function buildTelemetryPodSpec({
         role: 'telemetry-metrics',
         image: victoriaMetricsImage,
         publishPort: false,
-        dataDir: `${dataRoot}/victoriametrics`,
+        dataDir: `${effectiveDataRoot}/victoriametrics`,
         args: Object.freeze([
           '-storageDataPath=/victoria-metrics-data',
           `-retentionPeriod=${metricsRetentionDays}d`,
@@ -125,7 +137,7 @@ export function buildTelemetryPodSpec({
         role: 'telemetry-logs',
         image: victoriaLogsImage,
         publishPort: false,
-        dataDir: `${dataRoot}/victorialogs`,
+        dataDir: `${effectiveDataRoot}/victorialogs`,
         args: Object.freeze([
           '-storageDataPath=/victoria-logs-data',
           `-retentionPeriod=${logsRetentionDays}d`,
@@ -139,13 +151,15 @@ export function buildTelemetryPodSpec({
         image: grafanaImage,
         bindHost: grafanaBindHost,
         port: grafanaPort,
-        dataDir: `${dataRoot}/grafana`,
-        passwordFile: grafanaPasswordFile,
+        dataDir: `${effectiveDataRoot}/grafana`,
+        passwordFile: effectivePasswordFile,
+        datasourcesFile: effectiveDatasourcesFile,
         env: Object.freeze({
           GF_AUTH_ANONYMOUS_ENABLED: 'false',
           GF_USERS_ALLOW_SIGN_UP: 'false',
           GF_SECURITY_ADMIN_USER: 'aperture-admin',
           GF_SECURITY_ADMIN_PASSWORD__FILE: '/run/secrets/grafana_admin_password',
+          GF_INSTALL_PLUGINS: 'victoriametrics-logs-datasource 0.12.0',
           GF_ANALYTICS_REPORTING_ENABLED: 'false',
           GF_ANALYTICS_CHECK_FOR_UPDATES: 'false',
         }),
@@ -204,9 +218,11 @@ export function buildTelemetryPodRunArgs(spec, { configHash = computeTelemetryPo
       '--restart', spec.restart,
       ...baseLabels(gf.role),
       ...netArgs,
-      '-p', `${gf.bindHost}:${gf.port}:3000`,
+      // Omit container-level `-p` when joining a Podman pod (port mapping is declared on the pod).
+      ...(spec.podName ? [] : ['-p', `${gf.bindHost}:${gf.port}:3000`]),
       '-v', `${gf.dataDir}:/var/lib/grafana`,
       '-v', `${gf.passwordFile}:/run/secrets/grafana_admin_password:ro`,
+      '-v', `${gf.datasourcesFile}:/etc/grafana/provisioning/datasources/aperture.yaml:ro`,
       ...Object.entries(gf.env).flatMap(([k, v]) => ['-e', `${k}=${v}`]),
       gf.image,
     ],
