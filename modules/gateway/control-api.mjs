@@ -2027,6 +2027,7 @@ export function createControlPlane({
       sourceId: venue.sourceId,
       repo: venue.metadata?.repo,
       branch: venue.metadata?.branch,
+      repoAnchor: venue.metadata?.repoAnchor,
       intendedUpstreamRef: venue.metadata?.intendedUpstreamRef,
     };
   }
@@ -2945,6 +2946,7 @@ export function createControlPlane({
                       expiresAt: resAtt.leaseExpiresAt,
                       workspace: v.workspace || null,
                       sourceId: v.sourceId || null,
+                      repoAnchor: v.metadata?.repoAnchor ?? null,
                       intendedUpstreamRef: v.metadata?.intendedUpstreamRef ?? null,
                       repo: v.metadata?.repo || null,
                       branch: v.metadata?.branch || null,
@@ -3640,6 +3642,7 @@ export function createControlPlane({
                       expiresAt: reserved.leaseExpiresAt,
                       workspace: v.workspace || null,
                       sourceId: v.sourceId || null,
+                      repoAnchor: v.metadata?.repoAnchor ?? null,
                       intendedUpstreamRef: v.metadata?.intendedUpstreamRef ?? null,
                       repo: v.metadata?.repo || null,
                       branch: v.metadata?.branch || null,
@@ -4964,6 +4967,7 @@ export function createControlPlane({
                     expiresAt: reserved.leaseExpiresAt,
                     workspace: venue.workspace || null,
                     sourceId: venue.sourceId || null,
+                    repoAnchor: venue.metadata?.repoAnchor ?? null,
                     intendedUpstreamRef: venue.metadata?.intendedUpstreamRef ?? null,
                     repo: venue.metadata?.repo || null,
                     branch: venue.metadata?.branch || null,
@@ -5113,6 +5117,7 @@ export function createControlPlane({
                 expiresAt: reserved.leaseExpiresAt,
                 workspace: venue.workspace || null,
                 sourceId: venue.sourceId || null,
+                repoAnchor: venue.metadata?.repoAnchor ?? null,
                 intendedUpstreamRef: venue.metadata?.intendedUpstreamRef ?? null,
                 repo: venue.metadata?.repo || null,
                 branch: venue.metadata?.branch || null,
@@ -5298,12 +5303,10 @@ export function createControlPlane({
           if (store.readOnly || store.standby) {
             throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing thread mutation');
           }
-          if (typeof params.threadId === 'string') {
-            const existing = store.getThread(params.threadId);
-            if (existing) assertOwnedOrAdmin(existing, actor, admin, `thread "${params.threadId}"`);
-            if (existing?.metadata?.forumCustodyProjection === true || params.metadata?.forumCustodyProjection !== undefined) {
-              throw new StateStoreError('conflict', 'Forum custody Thread records are managed by the Gateway');
-            }
+          const existing = typeof params.threadId === 'string' ? store.getThread(params.threadId) : null;
+          if (existing) assertOwnedOrAdmin(existing, actor, admin, `thread "${params.threadId}"`);
+          if (existing?.metadata?.forumCustodyProjection === true || params.metadata?.forumCustodyProjection !== undefined) {
+            throw new StateStoreError('conflict', 'Forum custody Thread records are managed by the Gateway');
           }
           if (params.handback !== undefined) authorizeHandbackSession(store, params.sessionId, actor, admin);
           if (typeof params.activeSessionId === 'string') {
@@ -5317,7 +5320,7 @@ export function createControlPlane({
           }
           result = store.upsertThread({
             ...params,
-            owner: admin && params.owner ? params.owner : actor.principal,
+            owner: admin && typeof params.owner === 'string' && params.owner.trim() ? params.owner.trim() : existing ? null : actor.principal,
           });
           emitChange('thread.upserted', { threadId: result.threadId, status: result.status, executionRevision: result.executionRevision });
           break;

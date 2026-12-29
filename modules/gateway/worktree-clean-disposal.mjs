@@ -135,6 +135,11 @@ async function hasHiddenIndexFlags(workspaceDir, gitRunner) {
   return /(?:^|\0)[a-zS] /u.test(stdout);
 }
 
+async function readWorktreeStatus(workspaceDir, gitRunner) {
+  const { stdout } = await gitRunner(['-C', workspaceDir, 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignored=matching']);
+  return parsePorcelainStatus(stdout);
+}
+
 /**
  * Verifies whether a Git worktree is strictly **true-clean** ("losing nothing unique") and therefore
  * eligible for immediate automatic teardown upon Venue detach:
@@ -178,6 +183,7 @@ export async function verifyWorktreeTrueClean({
     };
   }
   absWs = realpathSync(absWs);
+  const disposablePaths = Array.isArray(declaredDisposablePaths) ? [...declaredDisposablePaths] : [];
 
   // 1. Stop Venue-owned writers BEFORE probing workspace state!
   if (typeof stopWritersFn === 'function') {
@@ -254,8 +260,7 @@ export async function verifyWorktreeTrueClean({
   // 3. Check staged, unstaged, untracked, AND ignored files (never blindly allowing node_modules/target!).
   let statusParsed = { staged: [], unstaged: [], untracked: [], ignored: [] };
   try {
-    const st = await gitRunner(['-C', absWs, 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignored=matching']);
-    statusParsed = parsePorcelainStatus(st.stdout);
+    statusParsed = await readWorktreeStatus(absWs, gitRunner);
   } catch (err) {
     reasons.push(`git-status-failed:${err?.message || String(err)}`);
   }
@@ -264,7 +269,7 @@ export async function verifyWorktreeTrueClean({
   if (statusParsed.unstaged.length > 0) reasons.push('unstaged-changes');
   if (statusParsed.untracked.length > 0) reasons.push('untracked-files');
 
-  const unknownIgnoredFiles = statusParsed.ignored.filter(p => !isDeclaredDisposablePath(p, declaredDisposablePaths));
+  const unknownIgnoredFiles = statusParsed.ignored.filter(p => !isDeclaredDisposablePath(p, disposablePaths));
   if (unknownIgnoredFiles.length > 0) {
     reasons.push('unknown-ignored-files');
   }
@@ -400,6 +405,7 @@ export async function verifyWorktreeTrueClean({
     unstagedFiles: statusParsed.unstaged,
     untrackedFiles: statusParsed.untracked,
     unknownIgnoredFiles,
+    declaredDisposablePaths: disposablePaths,
     matchingStashes,
     unpushedCommitCount,
   };
@@ -456,6 +462,12 @@ export async function disposeCleanWorktree({
     err.code = 'requires-settlement';
     throw err;
   }
+  const { ignored } = await readWorktreeStatus(absWs, gitRunner);
+  if (ignored.some(path => !isDeclaredDisposablePath(path, verification.declaredDisposablePaths))) {
+    const err = new Error('Refusing worktree disposal: unknown-ignored-files');
+    err.code = 'requires-settlement';
+    throw err;
+  }
   await gitRunner(['-C', absRepo, 'worktree', 'remove', absWs]);
   let branchDeleted = false;
   if (safeBranch) {
@@ -486,6 +498,11 @@ function realpathWithMissingTail(path) {
     if (parent === path) throw err;
     return join(realpathWithMissingTail(parent), basename(path));
   }
+}
+
+function containsPath(parent, child) {
+  const rel = relative(parent, child);
+  return !isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${sep}`);
 }
 
 function atomicCacheWrite(path, data) {
@@ -623,9 +640,18 @@ export function createExternalCachePool({
     if (!worktreeDir) return;
     const realWt = realpathWithMissingTail(resolve(worktreeDir));
     const realRoot = realpathWithMissingTail(absRoot);
-    const rel = relative(realWt, realRoot);
-    if (!isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${sep}`)) {
+    if (containsPath(realWt, realRoot)) {
       throw new Error(`External cacheRoot "${realRoot}" must live strictly outside disposable worktree "${realWt}"`);
+    }
+  }
+
+  function assertEntryOutsideWorktree(worktreeDir, entryDir) {
+    assertOutsideWorktree(worktreeDir);
+    if (!worktreeDir) return;
+    const realWt = realpathWithMissingTail(resolve(worktreeDir));
+    const realEntry = realpathWithMissingTail(entryDir);
+    if (containsPath(realWt, realEntry) || containsPath(realEntry, realWt)) {
+      throw new Error('External cache entry directory must not overlap the disposable worktree');
     }
   }
 
@@ -641,13 +667,15 @@ export function createExternalCachePool({
   }
 
   function put({ trustScope, platform, toolchain, inputManifestHash, payload, worktreeDir = null }) {
-    assertOutsideWorktree(worktreeDir);
     const sc = scopeKeyFor({ trustScope, platform, toolchain, inputManifestHash });
     const bytes = Buffer.isBuffer(payload) ? payload : Buffer.from(String(payload || ''), 'utf8');
-    return withCacheLock(() => putLocked(sc, bytes));
+    const entryDir = join(absRoot, sc.relDir);
+    assertEntryOutsideWorktree(worktreeDir, entryDir);
+    return withCacheLock(() => putLocked(sc, bytes, worktreeDir, entryDir));
   }
 
-  function putLocked(sc, bytes) {
+  function putLocked(sc, bytes, worktreeDir, entryDir) {
+    assertEntryOutsideWorktree(worktreeDir, entryDir);
     const idx = loadIndex();
     const pendingBytes = idx.pendingBytes.get(sc.scopeKey) ?? 0;
     if (bytes.length + pendingBytes > maxBytes) {
@@ -655,7 +683,6 @@ export function createExternalCachePool({
       err.code = 'quota-exceeded';
       throw err;
     }
-    const entryDir = join(absRoot, sc.relDir);
     if (relative(join(realpathWithMissingTail(absRoot), sc.relDir), realpathWithMissingTail(entryDir))) {
       throw new Error('Cache entry directory must not traverse a symbolic link');
     }

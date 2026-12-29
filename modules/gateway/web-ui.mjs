@@ -2289,11 +2289,12 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       } else {
         // DESIGN C: Session-Centric Focus Orbit + Unsettled Obligations
         const focused = model.ahpSessions.find(s => s.sessionId === topoFocusSessionId) || model.ahpSessions[0];
+        const wrap = el('div', '', 'topo-orbit-wrap');
+        if (model.threads.length > 0) wrap.append(makeThreadGroup(model, 'machine-box'));
         if (!focused) {
-          canvas.replaceChildren(el('div', 'No active AHP sessions to inspect. Create one in Workspaces & Chat first.', 'pill'));
+          wrap.append(el('div', 'No active AHP sessions to inspect. Create one in Workspaces & Chat first.', 'pill'));
           currentTopoEdges = [];
         } else {
-          const wrap = el('div', '', 'topo-orbit-wrap');
           const grid = el('div', '', 'orbit-grid');
           const hostId = focused.metadata?.hostId || focused.machineId;
           const hostRec = model.hostsById.get(hostId);
@@ -2371,8 +2372,8 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
             }
           }
           wrap.append(oblBox);
-          canvas.replaceChildren(wrap);
         }
+        canvas.replaceChildren(wrap);
       }
 
       requestAnimationFrame(() => drawTopoTendrils());

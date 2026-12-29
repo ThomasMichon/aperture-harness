@@ -48,6 +48,7 @@ const UNIT_FILES = [
 
 const INTEGRATION_FILES = [
   join(REPO_ROOT, 'tools', 'test-routines-and-inbox-integration.mjs'),
+  join(REPO_ROOT, 'tools', 'test-thread-custody-disposal-integration.mjs'),
 ];
 
 function parseArgs(argv) {

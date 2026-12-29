@@ -246,6 +246,7 @@ export async function startVenueRuntime({
   const activeAttachments = new Map(); // sessionId -> attRecord
   const desiredAttachments = new Map(); // sessionId -> { req, leaseId, health, reconnectCount, consecutiveFailures, lastConnectedAt, lastError, retryTimer, renewTimer }
   const attachingLeases = new Map();
+  const detachingLeases = new Map(); // sessionId -> Map(leaseId -> teardown)
   const revokedLeases = new Map(); // sessionId -> exact lease IDs that can no longer attach
   const locallyExpiredLeases = new Map(); // sessionId -> Map(leaseId -> local teardown)
   const sessionAttachGen = new Map(); // sessionId -> monotonic generation counter (cancels stale/concurrent attaches on detach!)
@@ -407,13 +408,26 @@ export async function startVenueRuntime({
     } catch {}
   }
 
+  function trackLeaseTeardown(sessionId, leaseId, work) {
+    let pending = detachingLeases.get(sessionId);
+    if (!pending) detachingLeases.set(sessionId, pending = new Map());
+    const prior = pending.get(leaseId);
+    const teardown = (prior ? Promise.all([prior, work]) : work).finally(() => {
+      if (pending.get(leaseId) === teardown) pending.delete(leaseId);
+      if (!pending.size) detachingLeases.delete(sessionId);
+    });
+    pending.set(leaseId, teardown);
+    return teardown;
+  }
+
   async function detach({ sessionId, leaseId = null, force = false } = {}, { localExpiry = false } = {}) {
-    const keys = sessionId ? [sessionId] : [...new Set([...activeAttachments.keys(), ...desiredAttachments.keys(), ...sessionAttachGen.keys()])];
+    const keys = sessionId ? [sessionId] : [...new Set([...activeAttachments.keys(), ...desiredAttachments.keys(), ...sessionAttachGen.keys(), ...detachingLeases.keys()])];
     const matches = record => record && (force || !leaseId || record.leaseId === leaseId);
-    const retiringAttachments = [];
-    const cancelledAttaches = [];
-    const expiring = [];
+    const teardowns = [];
     for (const sid of keys) {
+      for (const [pendingLease, teardown] of detachingLeases.get(sid) || []) {
+        if (force || !leaseId || pendingLease === leaseId) teardowns.push(teardown);
+      }
       if (!localExpiry) revokeLease(sid, leaseId);
       const att = activeAttachments.get(sid);
       const desired = desiredAttachments.get(sid);
@@ -425,7 +439,7 @@ export async function startVenueRuntime({
           if (!expiry) continue;
           revokeLease(sid, expiredId);
           expiries.delete(expiredId);
-          expiring.push(expiry.cleanup);
+          teardowns.push(trackLeaseTeardown(sid, expiredId, expiry.cleanup));
         }
         if (!expiries.size) locallyExpiredLeases.delete(sid);
       }
@@ -438,7 +452,7 @@ export async function startVenueRuntime({
       }
       if (matches(attaching)) {
         attaching.controller.abort();
-        cancelledAttaches.push(attaching.finished);
+        teardowns.push(trackLeaseTeardown(sid, attaching.leaseId, attaching.finished));
       }
       if (matches(attaching) || (!attaching && matches(att))) bumpSessionGen(sid);
       if (!matches(att)) continue;
@@ -446,19 +460,19 @@ export async function startVenueRuntime({
       att.explicitlyDetached = true;
       activeAttachments.delete(sid);
       if (att.expiryTimer) clearTimeout(att.expiryTimer);
-      retiringAttachments.push([sid, att]);
+      teardowns.push(trackLeaseTeardown(sid, att.leaseId, Promise.resolve().then(async () => {
+        clearProjectedTools(att);
+        try { await att.subscription?.close?.(); } catch {}
+        try { await att.ahp?.close?.(); } catch {}
+        try { await att.transport?.close?.(); } catch {}
+        try { await att.closeRelay(); } catch {}
+        await Promise.allSettled(att.inFlightExecutions);
+        log({ event: 'venue-detached', venueId, sessionId: sid, leaseId: att.leaseId || null });
+      })));
     }
     // Everything above is synchronous: no matching reconnect can admit work while cleanup waits.
     const drains = keys.map(sid => drainVenueLeaseTools(sid, force ? null : leaseId, inFlightToolCalls));
-    await Promise.all([...drains, ...expiring, ...cancelledAttaches, ...retiringAttachments.map(async ([sid, att]) => {
-      clearProjectedTools(att);
-      try { await att.subscription?.close?.(); } catch {}
-      try { await att.ahp?.close?.(); } catch {}
-      try { await att.transport?.close?.(); } catch {}
-      try { await att.closeRelay(); } catch {}
-      await Promise.allSettled(att.inFlightExecutions);
-      log({ event: 'venue-detached', venueId, sessionId: sid, leaseId: att.leaseId || null });
-    })]);
+    await Promise.all([...drains, ...teardowns]);
   }
 
   function revokedAttachError() {

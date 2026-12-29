@@ -256,13 +256,13 @@ export function createWorktreeAllocator({
     return null;
   }
 
-  async function rehydrateVenue(req) {
+  async function rehydrateVenue(req, gatewaySource = null) {
     const venueId = typeof req?.venueId === 'string' ? req.venueId.trim() : '';
     if (!venueId || disposingVenues.has(venueId) || readDisposalOutcome(venueId)?.reply) return null;
     if (managedVenues.has(venueId)) return managedVenues.get(venueId);
     if (inFlightRehydrations.has(venueId)) return inFlightRehydrations.get(venueId);
 
-    const declared = resolveSource({ sourceId: req.sourceId, repo: req.repo });
+    const declared = rehydrationSource(req, gatewaySource);
     const safeWorkspace = isAllowedRehydrationWorkspace(req.workspace, declared);
     if (!safeWorkspace) return null;
 
@@ -296,7 +296,7 @@ export function createWorktreeAllocator({
         repo: repoLabel,
         branch,
         codename: typeof req.codename === 'string' ? req.codename : null,
-        kind: 'worktree',
+        kind: declared?.kind === 'static-dir' || declared?.kind === 'singleton-repo' ? declared.kind : 'worktree',
         source: declared,
         intendedUpstreamRef: req.intendedUpstreamRef ?? null,
         platform,
@@ -310,6 +310,16 @@ export function createWorktreeAllocator({
     inFlightRehydrations.set(venueId, p);
     try { return await p; }
     finally { inFlightRehydrations.delete(venueId); }
+  }
+
+  function rehydrationSource(req, gatewaySource = null) {
+    const configured = req.sourceId ? sourceMap.get(req.sourceId) : resolveSource({ repo: req.repo });
+    const declared = configured || gatewaySource ? { ...configured, ...gatewaySource, path: gatewaySource?.path ?? configured?.path } : null;
+    const anchor = typeof req.repoAnchor === 'string' && isAbsolute(req.repoAnchor) ? req.repoAnchor : null;
+    if (anchor && req.sourceId && (!declared?.kind || declared.kind === 'worktree-root')) {
+      return { ...declared, sourceId: req.sourceId, repo: req.repo || declared?.repo, kind: 'worktree-root', path: anchor };
+    }
+    return declared || null;
   }
 
   function resolveSource({ sourceId = null, repo = null, repoKey = null } = {}) {
@@ -664,7 +674,7 @@ export function createWorktreeAllocator({
       if (!entry) {
         // Detaching an already-unloaded venue after an allocator restart (with no in-flight launch) is a clean no-op.
         if (req.op === 'venue.detach') {
-          if (req.workspace && (req.disposeIfClean === true || !existsSync(req.workspace))) {
+          if (req.disposeIfClean === true || (req.workspace && !existsSync(req.workspace))) {
             return { ok: false, code: 'disposal-unresolved', message: 'Worktree could not be loaded and there is no confirmed disposal outcome' };
           }
           return { ok: true, venueId: req.venueId, sessionId: req.sessionId, detached: true, alreadyUnloaded: true };
@@ -699,12 +709,15 @@ export function createWorktreeAllocator({
           return { ok: false, code: 'venue-draining', message: 'Venue is checking worktree disposal; retry shortly' };
         }
         const reply = { ok: true, venueId: entry.venueId, sessionId: req.sessionId, detached: true };
-        const checkDisposal = req.disposeIfClean === true && entry.kind === 'worktree'
-          && entry.source?.path && (entry.source.kind || 'worktree-root') === 'worktree-root';
+        const checkDisposal = req.disposeIfClean === true && entry.kind === 'worktree';
         if (checkDisposal) disposingVenues.add(entry.venueId);
         try {
           if (typeof entry.runtime?.detach === 'function') await entry.runtime.detach(req);
-          if (checkDisposal) reply.disposal = await checkAndDisposeWorktree(entry, req, reply);
+          if (checkDisposal) {
+            const source = entry.source?.path && existsSync(entry.source.path)
+              ? entry.source : rehydrationSource({ ...req, sourceId: entry.sourceId });
+            reply.disposal = await checkAndDisposeWorktree({ ...entry, source }, req, reply);
+          }
           return reply;
         } finally {
           if (checkDisposal) disposingVenues.delete(entry.venueId);
@@ -719,6 +732,9 @@ export function createWorktreeAllocator({
   async function checkAndDisposeWorktree(entry, req, reply) {
     const retain = (reasons, dirtyState = 'unknown') => ({ disposed: false, dirtyState, reasons });
     try {
+      if (!entry.source?.path || (entry.source.kind || 'worktree-root') !== 'worktree-root' || !existsSync(entry.source.path)) {
+        return retain(['disposal-unconfirmed:source-anchor-unavailable']);
+      }
       assertContainedPath(canonicalRoot, realpathSync(entry.workspace));
       if (typeof entry.runtime?.status !== 'function' || typeof entry.runtime?.dispose !== 'function') {
         return retain(['writers-not-stopped']);
@@ -779,6 +795,7 @@ export function createWorktreeAllocator({
     const log = ev => { if (typeof onLog === 'function') onLog(ev); };
     const snap = await controlClient.call('observatory.snapshot', {});
     const venuesById = new Map((snap.venues || []).map(v => [v.venueId, v]));
+    const sourcesById = new Map((snap.venueSources || []).filter(s => s.machineId === machineId).map(s => [s.sourceId, s]));
     const sessionsById = new Map((snap.sessions || []).map(s => [s.sessionId, s]));
     const hostsById = new Map((snap.hosts || []).map(h => [h.hostId, h]));
 
@@ -808,10 +825,11 @@ export function createWorktreeAllocator({
           prefix: v.prefix,
           workspace: v.workspace,
           repo: v.metadata?.repo || null,
+          repoAnchor: v.metadata?.repoAnchor || null,
           branch: v.metadata?.branch || null,
           intendedUpstreamRef: v.metadata?.intendedUpstreamRef || null,
           codename: v.metadata?.codename || null,
-        });
+        }, sourcesById.get(v.sourceId));
         if (!entry) {
           skipped += 1;
           log({ event: 'venue-reconcile-skipped', venueId: v.venueId, reason: 'workspace-missing-or-unconfined', workspace: v.workspace });

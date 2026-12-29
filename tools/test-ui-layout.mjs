@@ -501,7 +501,22 @@ async function main() {
           }
           report.push(await auditPage(page, `${bName}/${vp.name}/topology-a`));
           await page.click('#topo-mode-c');
+          await page.waitForSelector(`.topo-orbit-wrap ${threadNode}`);
           report.push(await auditPage(page, `${bName}/${vp.name}/topology-c`));
+          const snapshotRoute = async route => {
+            if (route.request().postDataJSON()?.op !== 'observatory.snapshot') return route.fallback();
+            return route.fulfill({ json: { ok: true, result: { ...FIXTURE_SNAPSHOT, sessions: [] } } });
+          };
+          await page.route('**/api/v1/rpc', snapshotRoute);
+          await page.click('#btn-refresh');
+          await page.getByText('No active AHP sessions to inspect.', { exact: false }).waitFor();
+          await assertThreadTitleFits();
+          const drawer = page.locator(`.topo-orbit-wrap ${threadNode} .thread-obligation-drawer`);
+          if (!await drawer.evaluate(details => details.open)) await drawer.locator('summary').click();
+          await drawer.getByText('example-pr', { exact: false }).waitFor();
+          report.push(await auditPage(page, `${bName}/${vp.name}/topology-c-retired`));
+          if (shotDir && vp.name === '390x844') await page.screenshot({ path: join(shotDir, `${bName}-${vp.name}-topology-c-retired.png`) });
+          await page.unroute('**/api/v1/rpc', snapshotRoute);
 
           // 5. Fleet Observatory tab
           await page.click('#tab-observatory');

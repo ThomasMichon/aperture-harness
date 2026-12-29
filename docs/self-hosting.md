@@ -510,11 +510,11 @@ For backups created before the recovery hold was added, do not start the Hub on 
 
 Set `disposeIfClean: true` on `venues.detach` or `sessions.stop` to let the allocator remove a worktree after its Venue stops writing to it. The allocator checks the Git ref selected at provisioning. It keeps the worktree and its ownership claim if it finds local changes, commits missing from the verified ref, or any other reason it cannot confirm safe removal.
 
-The allocator also keeps worktrees with `assume-unchanged` or `skip-worktree` index flags. These flags can hide local edits from `git status`.
+The allocator checks again for undeclared ignored files and for `assume-unchanged` or `skip-worktree` flags immediately before removal. These flags can hide local edits from `git status`. If the allocator cannot recover the repository anchor after a restart, it leaves the worktree and reports that disposal is unconfirmed.
 
 If `sessions.close` retained a worktree claim, an explicit `venues.detach` with `disposeIfClean: true` can still settle it after the session closes. The allocator must confirm removal before the Gateway releases the claim.
 
-When a Venue detaches, it stops accepting new tool calls and cancels reconnects for that lease. It waits for admitted tool calls to finish before confirming detach. A replacement lease is independent.
+When a Venue detaches, it stops accepting new tool calls and cancels reconnects for that lease. It waits for admitted tool calls and subscription cleanup before confirming detach, even on a retry. A replacement lease is independent.
 Local expiry also stops the projection, but a later Gateway renewal can restore the same lease. A deliberate detach cannot be undone by renewal.
 
 The external cache pool limits stored bytes and artifact count separately for each combination of trust scope, platform, and toolchain. Even an empty artifact takes one entry. If a write would exceed either limit, the pool evicts the least recently used entries in that scope only.
