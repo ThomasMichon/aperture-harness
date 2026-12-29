@@ -1692,6 +1692,41 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
     }
   });
 
+  test('safe-start recovery pauses idle retirement even after the Host quiet probe starts', async t => {
+    const stateStore = createGatewayStateStore();
+    t.after(() => stateStore.close());
+    stateStore.upsertHost({ hostId: 'host', machineId: 'machine' });
+    stateStore.upsertSession({ sessionId: 'worker', provider: 'ahp', machineId: 'machine', status: 'idle', metadata: { hostId: 'host' } });
+    const entered = Promise.withResolvers();
+    const allowProbe = Promise.withResolvers();
+    const calls = [];
+    let paused = false;
+    const plane = createControlPlane({
+      stateStore, getRecoveryState: () => ({ unattendedAutonomyPaused: paused }),
+      listLiveProviders: () => [{ registrationId: 'host-registration', generation: 1 }],
+      openHubStream: mockProvider(async req => {
+        calls.push(req.op);
+        if (req.op === 'session.quietBoundary') {
+          entered.resolve();
+          await allowProbe.promise;
+        }
+        return { ok: true, sessionId: req.sessionId, closed: true, ahpIdle: true, queuedTurns: 0, retirementId: req.retirementId };
+      }),
+    });
+    const sweep = plane.sweepIdleSessions();
+    await Promise.race([entered.promise, sweep.then(() => assert.fail('Idle retirement did not probe the Host'))]);
+    paused = true;
+    allowProbe.resolve();
+    await sweep;
+    await plane.sweepIdleSessions();
+    assert.deepEqual(calls, ['session.quietBoundary']);
+    assert.equal(stateStore.getSession('worker').status, 'idle');
+    paused = false;
+    await plane.sweepIdleSessions();
+    assert.deepEqual(calls, ['session.quietBoundary', 'session.quietBoundary', 'session.close']);
+    assert.equal(stateStore.getSession('worker').status, 'closed');
+  });
+
   test('automatic retirement checks live Host idleness and excludes suspended and unconfirmed detachments', async () => {
     const store = createGatewayStateStore();
     const calls = [];

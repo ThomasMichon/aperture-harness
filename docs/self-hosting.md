@@ -523,7 +523,7 @@ The external cache pool limits stored bytes and artifact count separately for ea
 
 The Host marks the session log terminal after it closes the runtime session. If the Session Logging producer uses nondefault paths, pass `--session-state-dir`, `--session-log-spool-dir`, and `--session-log-scope` to `aperture ahp host` to make it use the same source and cursor as the producer. If the Host cannot report a boundary, a close request can supply one with the session ID as `sourceId` and the producer's exact `scopeKey`.
 
-The Gateway automatically checks whether detached sessions can be retired. An active session can retire when the Host confirms it is idle and has no queued turns. An open standalone worktree claim blocks retirement until the allocator verifies and disposes of the worktree, or the claim is explicitly settled or transferred. Suspended sessions stay resumable unless their explicit suspension deadline expires.
+The Gateway automatically checks whether detached sessions can be retired. It pauses these checks during Safe-Start Recovery. An active session can retire when the Host confirms it is idle and has no queued turns. An open standalone worktree claim blocks retirement until the allocator verifies and disposes of the worktree, or the claim is explicitly settled or transferred. Suspended sessions stay resumable unless their explicit suspension deadline expires.
 
 If the Gateway restarts during idle retirement, its next sweep retries the recorded close request. The current Host can return its saved acknowledgment without reopening the session. After it confirms a Forum worker closed, the Gateway releases that worker's Forum lease. The Thread keeps its contract and resource claims, and can admit a replacement worker.
 

@@ -1,4 +1,5 @@
 import { StateStoreError, createNdjsonLineParser, deriveAssetId } from './state-store.mjs';
+import { isInteractiveRecoveryTask } from './state-work.mjs';
 
 export const GATEWAY_STATE_SERVICE = 'gateway-state';
 export const GATEWAY_STATE_PROTOCOL = 'gateway-state/1';
@@ -174,8 +175,9 @@ function assertAhpSessionWritable(session, params) {
   }
 }
 
-export function dispatchStateRpc(stateStore, request, actor, policy = {}, backupOptions = {}) {
+export function dispatchStateRpc(stateStore, request, actor, policy = {}, options = {}) {
   try {
+    const { isAutonomyPaused = null, ...backupOptions } = typeof options === 'function' ? {} : options;
     if (!isPlainObject(request)) {
       throw new StateStoreError('invalid-input', 'Request must be a JSON object');
     }
@@ -193,7 +195,7 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, backup
         result = stateStore.summary();
         break;
       case 'backup.create':
-        result = stateStore.createBackup(params.reason || 'rpc', typeof backupOptions === 'function' ? backupOptions() : backupOptions);
+        result = stateStore.createBackup(params.reason || 'rpc', typeof options === 'function' ? options() : backupOptions);
         break;
 
       case 'machines.list':
@@ -279,6 +281,15 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, backup
         break;
       case 'tasks.claim': {
         const machineId = resolveTargetMachine(stateStore, params.machineId, actor, admin, policy);
+        const repairAuthorized = Boolean(admin && params.operatorDirectedRepair === true);
+        const targetTask = stateStore.getTask(params.taskId);
+        const interactiveAskAllowed = Boolean(targetTask && isInteractiveRecoveryTask(targetTask));
+        if (typeof isAutonomyPaused === 'function' && isAutonomyPaused() && !repairAuthorized && !interactiveAskAllowed) {
+          throw new StateStoreError(
+            'recovery-paused',
+            `Unattended task claim for ${params.taskId} is blocked while Gateway is in safe-start recovery or interrupted resume transition`,
+          );
+        }
         result = stateStore.claimTask(params.taskId, {
           owner: resolvePrincipalField(params.owner, actor, admin),
           machineId,
@@ -286,6 +297,7 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, backup
           ttlSec: params.ttlSec,
           claimKey: params.claimKey ?? null,
           expectedRevision: params.expectedRevision,
+          operatorDirectedRepair: repairAuthorized,
         });
         break;
       }
@@ -501,7 +513,7 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, backup
 /**
  * Attaches an NDJSON RPC stream session to an in-Hub virtual `gateway-state` stream.
  */
-export function createGatewayStateStreamSession({ stateStore, actor, policy = {}, backupOptions = {}, sendData, closeStream }) {
+export function createGatewayStateStreamSession({ stateStore, actor, policy = {}, isAutonomyPaused = null, backupOptions = {}, sendData, closeStream }) {
   let closed = false;
   const parser = createNdjsonLineParser({
     maxLineBytes: MAX_STATE_MESSAGE_BYTES,
@@ -522,7 +534,8 @@ export function createGatewayStateStreamSession({ stateStore, actor, policy = {}
         sendData(Buffer.from(`${JSON.stringify({ id: null, ok: false, code: 'bad-json', message: err.message })}\n`, 'utf8'));
         return;
       }
-      const reply = dispatchStateRpc(stateStore, req, actor, policy, backupOptions);
+      const options = typeof backupOptions === 'function' ? backupOptions() : backupOptions;
+      const reply = dispatchStateRpc(stateStore, req, actor, policy, { ...options, isAutonomyPaused });
       const payload = { id: req?.id ?? null, ...reply };
       const encoded = Buffer.from(`${JSON.stringify(payload)}\n`, 'utf8');
       if (encoded.length > MAX_STATE_REPLY_BYTES) {

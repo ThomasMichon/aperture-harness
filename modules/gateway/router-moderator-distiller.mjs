@@ -549,7 +549,8 @@ export function createKnowledgeDistiller({
     return job;
   }
 
-  async function processIdleBatchInternal({ quotaPressureLevel = 'normal', maxJobs = 5 } = {}) {
+  async function processIdleBatchInternal({ quotaPressureLevel = 'normal', maxJobs = 5, assertAllowed } = {}) {
+    assertAllowed?.();
     // Shed low-priority Knowledge Distillation automatically under quota pressure!
     if (quotaPressureLevel === 'elevated' || quotaPressureLevel === 'critical') {
       return { processed: [], shed: true, reason: `quota-pressure:${quotaPressureLevel}`, remainingQueue: queueLength() };
@@ -631,6 +632,7 @@ export function createKnowledgeDistiller({
         }
 
         if (content !== existingContent) {
+          assertAllowed?.();
           if (typeof assertWritableFn === 'function') assertWritableFn();
           const writePage = typeof workingWiki.putPage === 'function' ? workingWiki.putPage : workingWiki.writeEntry;
           wikiRes = await writePage(relPath, content, {
@@ -674,6 +676,7 @@ export function createKnowledgeDistiller({
           }],
         };
         if (typeof emitPromotionCardFn === 'function') {
+          assertAllowed?.();
           nominationCard = await emitPromotionCardFn(cardSpec);
           nominationPublished = true;
           // Mark nomination completed ONLY once an operator-visible Steering Card was actually published!
@@ -688,6 +691,7 @@ export function createKnowledgeDistiller({
       }
 
       // Remove the exact processed job by identity so concurrent queue coalescing/replacement is never discarded!
+      assertAllowed?.();
       if (jobStore) {
         jobStore.completeDistillationJob(job);
       } else {

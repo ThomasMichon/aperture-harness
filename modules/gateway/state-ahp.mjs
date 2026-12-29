@@ -317,8 +317,10 @@ export function createAhpControlOps({
     }
     const venues = ensureCollection('venues');
     const existing = venues[venueId] || null;
-    if (existing) checkExpectedRevision(existing, expectedRevision, `venues/${venueId}`);
-    else if (expectedRevision !== undefined && expectedRevision !== 0) {
+    if (existing) {
+      assertCompatibleAhpSchema(existing, `Venue ${venueId}`);
+      checkExpectedRevision(existing, expectedRevision, `venues/${venueId}`);
+    } else if (expectedRevision !== undefined && expectedRevision !== 0) {
       checkExpectedRevision(null, expectedRevision, `venues/${venueId}`);
     }
 
@@ -437,18 +439,25 @@ export function createAhpControlOps({
     if (!venue || venue.state === 'draining') return; // Never auto-retire draining venues on lease expiry until confirmed detach!
     const leaseLive = isLeaseLive(venue.lease, now);
     const activeLeaseSession = leaseLive ? venue.lease?.sessionId : null;
+    // Validate ALL attachments selected for retirement BEFORE mutating any of them so a throwing
+    // schemaVersion > 1 guard never leaves partially detached records in memory!
+    const toDetach = [];
     for (const att of Object.values(attachments)) {
       if (att.venueId !== venueId) continue;
       if (att.status !== 'pending' && att.status !== 'attached') continue;
       if (!leaseLive || (activeLeaseSession && att.sessionId !== activeLeaseSession)) {
-        attachments[att.attachmentId] = deepMergePreservingUnknown(att, {
-          status: 'detached',
-          detachedAt: nowIso,
-          detachReason: 'lease-expired',
-          updatedAt: nowIso,
-          revision: att.revision + 1,
-        });
+        assertCompatibleAhpSchema(att, `Attachment ${att.attachmentId}`);
+        toDetach.push(att);
       }
+    }
+    for (const att of toDetach) {
+      attachments[att.attachmentId] = deepMergePreservingUnknown(att, {
+        status: 'detached',
+        detachedAt: nowIso,
+        detachReason: 'lease-expired',
+        updatedAt: nowIso,
+        revision: att.revision + 1,
+      });
     }
   }
 
@@ -465,6 +474,18 @@ export function createAhpControlOps({
     );
   }
 
+  function assertCompatibleAhpSchema(rec, label) {
+    if (rec && rec.schemaVersion !== undefined) {
+      const ver = Number(rec.schemaVersion);
+      if (!Number.isInteger(ver) || ver > 1) {
+        throw new StateStoreError(
+          'incompatible-schema',
+          `${label} uses unsupported schemaVersion=${String(rec.schemaVersion)} and is write-blocked pending version-aware repair`,
+        );
+      }
+    }
+  }
+
   function transitionVenueState(venueId, {
     state,
     leaseOwner = null,
@@ -478,6 +499,7 @@ export function createAhpControlOps({
     const venues = ensureCollection('venues');
     const existing = venues[venueId];
     if (!existing) throw new StateStoreError('not-found', `Venue not found: ${venueId}`);
+    assertCompatibleAhpSchema(existing, `Venue ${venueId}`);
     checkExpectedRevision(existing, expectedRevision, `venues/${venueId}`);
 
     const now = nowMs();
@@ -581,6 +603,7 @@ export function createAhpControlOps({
     const venues = ensureCollection('venues');
     const venue = venues[venueId];
     if (!venue) throw new StateStoreError('not-found', `Venue not found: ${venueId}`);
+    assertCompatibleAhpSchema(venue, `Venue ${venueId}`);
 
     const now = nowMs();
     const nowIso = currentIso();
@@ -614,6 +637,7 @@ export function createAhpControlOps({
         }
         const keyStillLive = liveLease && (!venue.lease?.sessionId || venue.lease.sessionId === sessionId);
         if (!keyStillLive) {
+          assertCompatibleAhpSchema(existingByKey, `Attachment ${existingByKey.attachmentId}`);
           const prevExpired = existingByKey;
           attachments[existingByKey.attachmentId] = deepMergePreservingUnknown(existingByKey, {
             status: 'detached',
@@ -667,6 +691,7 @@ export function createAhpControlOps({
           );
         }
         if (runtimeConfirmed && att.status === 'pending') {
+          assertCompatibleAhpSchema(att, `Attachment ${att.attachmentId}`);
           const prevAtt = att;
           attachments[att.attachmentId] = deepMergePreservingUnknown(att, {
             status: 'attached',
@@ -776,6 +801,7 @@ export function createAhpControlOps({
     const venues = ensureCollection('venues');
     const existing = attachments[attachmentId];
     if (!existing) throw new StateStoreError('not-found', `Attachment not found: ${attachmentId}`);
+    assertCompatibleAhpSchema(existing, `Attachment ${attachmentId}`);
     if (existing.status === 'attached') return structuredClone(existing);
     if (existing.status !== 'pending') {
       throw new StateStoreError('conflict', `Attachment "${attachmentId}" is "${existing.status}" and can no longer be confirmed`);
@@ -789,6 +815,7 @@ export function createAhpControlOps({
     if (!venue || !isLeaseLive(venue.lease, now) || (venue.lease?.sessionId && venue.lease.sessionId !== existing.sessionId)) {
       throw new StateStoreError('conflict', `Lease for attachment "${attachmentId}" is no longer held by session "${existing.sessionId}"`);
     }
+    assertCompatibleAhpSchema(venue, `Venue ${existing.venueId}`);
     const nowIso = currentIso();
     const prevVenue = venue;
     attachments[attachmentId] = deepMergePreservingUnknown(existing, {
@@ -829,6 +856,7 @@ export function createAhpControlOps({
     assertWritable();
     const target = findAttachmentForDetach({ attachmentId, sessionId, venueId });
     if (!target) throw new StateStoreError('not-found', 'Venue attachment not found');
+    assertCompatibleAhpSchema(target, `Attachment ${target.attachmentId}`);
     const historical = target.status === 'detached';
     if (historical && (isConfirmedDeliberateDetach(target) || cleanupConfirmed !== true || !leaseId || leaseId !== target.leaseId
       || !isConfirmedDeliberateDetach({ ...target, detachReason: reason, detachCleanupConfirmed: true }))) {
@@ -841,6 +869,7 @@ export function createAhpControlOps({
     const prevAtt = target;
     const venues = ensureCollection('venues');
     const prevVenue = venues[target.venueId] || null;
+    if (prevVenue && !historical) assertCompatibleAhpSchema(prevVenue, `Venue ${target.venueId}`);
 
     attachments[target.attachmentId] = deepMergePreservingUnknown(target, {
       status: 'detached',
@@ -910,9 +939,11 @@ export function createAhpControlOps({
     if (!target) {
       throw new StateStoreError('not-found', 'Active venue attachment not found for renewal');
     }
+    assertCompatibleAhpSchema(target, `Attachment ${target.attachmentId}`);
     if (target.status !== 'pending' && target.status !== 'attached') {
       throw new StateStoreError('conflict', `Attachment "${target.attachmentId}" is "${target.status}" and cannot be renewed`);
     }
+    if (venues[target.venueId]) assertCompatibleAhpSchema(venues[target.venueId], `Venue ${target.venueId}`);
     const venue = venues[target.venueId];
     if (!venue) {
       throw new StateStoreError('not-found', `Venue not found: ${target.venueId}`);
@@ -1265,6 +1296,7 @@ export function createAhpControlOps({
     }
 
     const id = existing?.claimId || claimId || `claim-${randomUUID().slice(0, 12)}`;
+    if (existing) assertCompatibleAhpSchema(existing, `Claim ${id}`);
     const nowIso = currentIso();
     const computedStatus = status !== undefined
       ? (assertValidEnum(status, CLAIM_STATUSES, 'claim status'), status)
@@ -1363,6 +1395,7 @@ export function createAhpControlOps({
     const claims = ensureCollection('claims');
     const existing = claims[claimId];
     if (!existing) throw new StateStoreError('not-found', `Claim not found: ${claimId}`);
+    assertCompatibleAhpSchema(existing, `Claim ${claimId}`);
     if (existing.status === 'released' || existing.status === 'transferred') {
       return structuredClone(existing);
     }
@@ -1426,6 +1459,7 @@ export function createAhpControlOps({
     const threads = ensureCollection('threads');
     const existing = claims[claimId];
     if (!existing) throw new StateStoreError('not-found', `Claim not found: ${claimId}`);
+    assertCompatibleAhpSchema(existing, `Claim ${claimId}`);
     if (existing.status === 'released' || existing.status === 'transferred') {
       throw new StateStoreError('conflict', `Claim "${claimId}" is already "${existing.status}" and cannot be transferred`);
     }

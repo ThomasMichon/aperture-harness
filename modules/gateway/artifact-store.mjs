@@ -5,6 +5,7 @@ import {
 } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
+import { describeSource, fileSource, writeSource } from './backup-stream.mjs';
 
 let cachedDatabaseSync = null;
 function loadDatabaseSync() {
@@ -91,16 +92,13 @@ function fsyncDirBestEffort(dirPath) {
   }
 }
 
-function atomicWriteBlob(blobPath, dataBuf) {
-  if (existsSync(blobPath)) return false;
+function atomicWriteBlob(blobPath, writeContents, { replace = false } = {}) {
+  if (!replace && existsSync(blobPath)) return false;
   const parentDir = dirname(blobPath);
   ensurePrivateDir(parentDir);
   const tmp = `${blobPath}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`;
   try {
-    writeFileSync(tmp, dataBuf, { mode: 0o600, flag: 'wx' });
-    // Flush blob file data before atomic rename, then flush parent directory entries for crash durability.
-    const syncFd = openSync(tmp, 'r+');
-    try { fsyncSync(syncFd); } finally { closeSync(syncFd); }
+    writeContents(tmp);
     tightenPrivateFile(tmp);
     try {
       renameSync(tmp, blobPath);
@@ -109,7 +107,7 @@ function atomicWriteBlob(blobPath, dataBuf) {
       fsyncDirBestEffort(dirname(dirname(parentDir)));
     } catch (err) {
       // Another writer may have published the identical content-addressed blob concurrently.
-      if (existsSync(blobPath)) {
+      if (!replace && existsSync(blobPath)) {
         try { rmSync(tmp, { force: true }); } catch {}
         return false;
       }
@@ -203,7 +201,8 @@ export function openArtifactStore(rootDir, {
 
       CREATE TABLE IF NOT EXISTS pin_cuts (
         pin_id TEXT PRIMARY KEY,
-        created_at TEXT NOT NULL
+        created_at TEXT NOT NULL,
+        refs_json TEXT
       );
 
       CREATE TABLE IF NOT EXISTS pins (
@@ -239,7 +238,37 @@ export function openArtifactStore(rootDir, {
     return db.prepare('SELECT COALESCE(SUM(size_bytes), 0) AS bytes FROM blobs').get()?.bytes || 0;
   }
 
-  function put(data, {
+  function put(data, options) {
+    assertWritable();
+    const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
+    assertObjectSize(buf.length);
+    return putObject(sha256Hex(buf), buf.length, path => atomicWriteBlob(path, tmp => writeSource(tmp, buf)), options);
+  }
+
+  function putVerifiedSource(source, { sha256, sizeBytes }, options) {
+    const hash = assertSha256(sha256);
+    if (!Number.isSafeInteger(sizeBytes) || sizeBytes < 0 || sizeBytes !== (Buffer.isBuffer(source) ? source.length : source.size)) {
+      throw new Error(`Artifact size mismatch for ${hash}`);
+    }
+    const expected = { sha256: hash, sizeBytes };
+    return putObject(hash, sizeBytes, path => {
+      const stored = statSync(path, { throwIfNoEntry: false });
+      if (stored?.isFile() && stored.size === sizeBytes
+        && describeSource(fileSource(path, 0, sizeBytes)).sha256 === hash) {
+        if (describeSource(source).sha256 !== hash) throw new Error(`Artifact checksum mismatch for ${hash}`);
+      } else {
+        atomicWriteBlob(path, tmp => writeSource(tmp, source, expected), { replace: true });
+      }
+    }, options);
+  }
+
+  function assertObjectSize(sizeBytes) {
+    if (sizeBytes > maxObjectBytes) {
+      throw new Error(`Artifact exceeds maxObjectBytes (${sizeBytes} > ${maxObjectBytes})`);
+    }
+  }
+
+  function putObject(hash, sizeBytes, ensureBlob, {
     scopeKey = 'default',
     mediaType = 'application/octet-stream',
     retentionClass = 'non-regenerable',
@@ -249,10 +278,7 @@ export function openArtifactStore(rootDir, {
     const safeScope = assertSafeScope(scopeKey);
     const safeMedia = assertMediaType(mediaType);
     const safeRet = assertRetentionClass(retentionClass);
-    const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
-    if (buf.length > maxObjectBytes) {
-      throw new Error(`Artifact exceeds maxObjectBytes (${buf.length} > ${maxObjectBytes})`);
-    }
+    assertObjectSize(sizeBytes);
     let expiresAt = null;
     if (ttlSec !== null && ttlSec !== undefined) {
       const n = Number(ttlSec);
@@ -260,7 +286,6 @@ export function openArtifactStore(rootDir, {
       expiresAt = new Date(nowMs() + Math.floor(n * 1000)).toISOString();
     }
 
-    const hash = sha256Hex(buf);
     const nowIso = currentIso();
     const targetPath = blobPathFor(hash);
 
@@ -279,19 +304,14 @@ export function openArtifactStore(rootDir, {
 
       // Enforce admission budget uniformly BEFORE checking global blob presence so cross-scope
       // blob existence can never be probed through budget-exceeded vs success side channels.
-      if (!existingRef && totalStoredBytes() + buf.length > maxStoreBytes) {
-        throw new Error(`Artifact store budget exceeded (${totalStoredBytes() + buf.length} > ${maxStoreBytes})`);
+      if (!existingRef && totalStoredBytes() + sizeBytes > maxStoreBytes) {
+        throw new Error(`Artifact store budget exceeded (${totalStoredBytes() + sizeBytes} > ${maxStoreBytes})`);
       }
 
       const blobRow = db.prepare('SELECT sha256, size_bytes FROM blobs WHERE sha256 = ?').get(hash);
+      ensureBlob(targetPath);
       if (!blobRow) {
-        atomicWriteBlob(targetPath, buf);
-        db.prepare('INSERT INTO blobs (sha256, size_bytes, created_at) VALUES (?, ?, ?)').run(hash, buf.length, nowIso);
-      } else {
-        // Deduplicate physical blob storage transparently without leaking cross-scope existence via `deduplicated`.
-        if (!existsSync(targetPath)) {
-          atomicWriteBlob(targetPath, buf);
-        }
+        db.prepare('INSERT INTO blobs (sha256, size_bytes, created_at) VALUES (?, ?, ?)').run(hash, sizeBytes, nowIso);
       }
 
       if (existingRef) {
@@ -326,7 +346,7 @@ export function openArtifactStore(rootDir, {
     return {
       sha256: hash,
       scopeKey: safeScope,
-      sizeBytes: buf.length,
+      sizeBytes,
       mediaType: effectiveMediaType,
       retentionClass: effectiveRetentionClass,
       expiresAt: effectiveExpiresAt,
@@ -436,7 +456,11 @@ export function openArtifactStore(rootDir, {
     // (including empty cuts) so retries return the exact original backup cut idempotently.
     db.exec('BEGIN IMMEDIATE');
     try {
-      const existingCut = db.prepare('SELECT pin_id FROM pin_cuts WHERE pin_id = ?').get(pinId);
+      const pinCutCols = db.prepare('PRAGMA table_info(pin_cuts)').all().map(c => c.name);
+      if (!pinCutCols.includes('refs_json')) {
+        db.exec('ALTER TABLE pin_cuts ADD COLUMN refs_json TEXT');
+      }
+      const existingCut = db.prepare('SELECT pin_id, refs_json FROM pin_cuts WHERE pin_id = ?').get(pinId);
       if (existingCut) {
         const stored = db.prepare(`
           SELECT p.sha256, b.size_bytes FROM pins p
@@ -444,6 +468,31 @@ export function openArtifactStore(rootDir, {
           WHERE p.pin_id = ?
           ORDER BY p.sha256 ASC
         `).all(pinId);
+        let storedRefs = [];
+        if (typeof existingCut.refs_json === 'string' && existingCut.refs_json.length > 0) {
+          storedRefs = JSON.parse(existingCut.refs_json);
+        } else {
+          const refWhere = ['(r.expires_at IS NULL OR r.expires_at > ?)', 'r.sha256 IN (SELECT sha256 FROM pins WHERE pin_id = ?)'];
+          const refParams = [nowIso, pinId];
+          if (scopeKey) { refWhere.push('r.scope_key = ?'); refParams.push(assertSafeScope(scopeKey)); }
+          if (!includeCache) { refWhere.push("r.retention_class = 'non-regenerable'"); }
+          const refRows = db.prepare(`
+            SELECT r.scope_key, r.sha256, r.media_type, r.retention_class, r.created_at, r.updated_at, r.expires_at, r.ref_count
+            FROM artifact_refs r
+            WHERE ${refWhere.join(' AND ')}
+            ORDER BY r.scope_key ASC, r.sha256 ASC
+          `).all(...refParams);
+          storedRefs = refRows.map(r => ({
+            scopeKey: r.scope_key,
+            sha256: r.sha256,
+            mediaType: r.media_type,
+            retentionClass: r.retention_class,
+            createdAt: r.created_at,
+            updatedAt: r.updated_at,
+            expiresAt: r.expires_at,
+            refCount: r.ref_count,
+          }));
+        }
         db.exec('COMMIT');
         return {
           pinId,
@@ -451,6 +500,8 @@ export function openArtifactStore(rootDir, {
           pinnedCount: stored.length,
           totalBytes: stored.reduce((s, r) => s + r.size_bytes, 0),
           hashes: stored.map(r => r.sha256),
+          objects: stored.map(r => ({ sha256: r.sha256, sizeBytes: r.size_bytes })),
+          refs: storedRefs,
         };
       }
 
@@ -467,7 +518,25 @@ export function openArtifactStore(rootDir, {
         ORDER BY r.sha256 ASC
       `).all(...params);
 
-      db.prepare('INSERT INTO pin_cuts (pin_id, created_at) VALUES (?, ?)').run(pinId, nowIso);
+      const refRows = db.prepare(`
+        SELECT r.scope_key, r.sha256, r.media_type, r.retention_class, r.created_at, r.updated_at, r.expires_at, r.ref_count
+        FROM artifact_refs r
+        WHERE ${where.join(' AND ')}
+        ORDER BY r.scope_key ASC, r.sha256 ASC
+      `).all(...params);
+
+      const refs = refRows.map(r => ({
+        scopeKey: r.scope_key,
+        sha256: r.sha256,
+        mediaType: r.media_type,
+        retentionClass: r.retention_class,
+        createdAt: r.created_at,
+        updatedAt: r.updated_at,
+        expiresAt: r.expires_at,
+        refCount: r.ref_count,
+      }));
+
+      db.prepare('INSERT INTO pin_cuts (pin_id, created_at, refs_json) VALUES (?, ?, ?)').run(pinId, nowIso, JSON.stringify(refs));
       const ins = db.prepare('INSERT OR IGNORE INTO pins (pin_id, sha256, created_at) VALUES (?, ?, ?)');
       for (const r of rows) ins.run(pinId, r.sha256, nowIso);
       db.exec('COMMIT');
@@ -478,6 +547,8 @@ export function openArtifactStore(rootDir, {
         pinnedCount: rows.length,
         totalBytes: rows.reduce((s, r) => s + r.size_bytes, 0),
         hashes: rows.map(r => r.sha256),
+        objects: rows.map(r => ({ sha256: r.sha256, sizeBytes: r.size_bytes })),
+        refs,
       };
     } catch (err) {
       db.exec('ROLLBACK');
@@ -631,6 +702,7 @@ export function openArtifactStore(rootDir, {
   return {
     get safeStartReadOnly() { return safeStartReadOnly; },
     put,
+    putVerifiedSource,
     stat,
     get,
     remove,
