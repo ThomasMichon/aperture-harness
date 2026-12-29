@@ -918,29 +918,40 @@ export async function startProductionAhpHost({
   }
 
   async function resumeManagedSession(targetSessionId, { config = {} } = {}) {
-    await ensureHostReady();
-    let resumedRef = null;
-    const tools = buildControlToolsForSession({
-      defineTool: sdkPackages.defineTool,
-      controlClient,
-      getSessionId: () => targetSessionId,
-      getSession: () => resumedRef,
-      dispatchContinuation,
-      onLog: log,
-    });
-    resumedRef = await client.resumeSession(targetSessionId, {
-      ...config,
-      tools: {
-        ...(config.tools || {}),
-        definitions: [...(config.tools?.definitions || []), ...tools],
-      },
-      systemMessage: { mode: 'append', content: HOST_SYSTEM_GUIDANCE },
-      permissions: { onRequest: approveAll },
-    });
-    if (!sessionCache.has(targetSessionId)) {
-      sessionCache.set(targetSessionId, { sessionId: targetSessionId, sessionUri: `ahp-session:/${targetSessionId}`, session: resumedRef, published: false });
+    if (inFlightResumes.has(targetSessionId)) {
+      return await inFlightResumes.get(targetSessionId);
     }
-    return resumedRef;
+    const run = (async () => {
+      await ensureHostReady();
+      let resumedRef = null;
+      const tools = buildControlToolsForSession({
+        defineTool: sdkPackages.defineTool,
+        controlClient,
+        getSessionId: () => targetSessionId,
+        getSession: () => resumedRef,
+        dispatchContinuation,
+        onLog: log,
+      });
+      resumedRef = await client.resumeSession(targetSessionId, {
+        ...config,
+        tools: {
+          ...(config.tools || {}),
+          definitions: [...(config.tools?.definitions || []), ...tools],
+        },
+        systemMessage: { mode: 'append', content: HOST_SYSTEM_GUIDANCE },
+        permissions: { onRequest: approveAll },
+      });
+      if (!sessionCache.has(targetSessionId)) {
+        sessionCache.set(targetSessionId, { sessionId: targetSessionId, sessionUri: `ahp-session:/${targetSessionId}`, session: resumedRef, published: false });
+      }
+      return resumedRef;
+    })();
+    inFlightResumes.set(targetSessionId, run);
+    try {
+      return await run;
+    } finally {
+      if (inFlightResumes.get(targetSessionId) === run) inFlightResumes.delete(targetSessionId);
+    }
   }
 
   async function reconcileActiveSessions() {
@@ -1276,11 +1287,11 @@ export async function startProductionAhpHost({
         return { ok: true, ...imported };
       }
       if (req.op === 'session.resume') {
-        await ensureHostReady();
         const sid = typeof req.sessionId === 'string' ? req.sessionId.trim() : '';
         if (!sid) return { ok: false, code: 'invalid-input', message: 'session.resume requires sessionId' };
         const existing = sessionCache.get(sid);
         if (existing) {
+          await ensureHostReady();
           if (!existing.published) {
             const pub = await host.publishSession(existing.sessionId);
             existing.sessionUri = pub?.resource || pub?.sessionUri || existing.sessionUri;
@@ -1288,25 +1299,12 @@ export async function startProductionAhpHost({
           }
           return { ok: true, sessionId: existing.sessionId, sessionUri: existing.sessionUri, resumed: true, alreadyActive: true };
         }
-        if (inFlightResumes.has(sid)) {
-          const joined = await inFlightResumes.get(sid);
-          return { ok: true, sessionId: joined.sessionId, sessionUri: joined.sessionUri, resumed: true, deduplicated: true };
-        }
-        const p = (async () => {
-          const sess = await resumeManagedSession(sid);
-          const pub = await host.publishSession(sid);
-          const sessionUri = pub?.resource || pub?.sessionUri || `ahp-session:/${sid}`;
-          sessionCache.set(sid, { sessionId: sid, sessionUri, session: sess, published: true });
-          log({ event: 'host-session-resumed', hostId, sessionId: sid, sessionUri });
-          return { sessionId: sid, sessionUri };
-        })();
-        inFlightResumes.set(sid, p);
-        try {
-          const out = await p;
-          return { ok: true, sessionId: out.sessionId, sessionUri: out.sessionUri, resumed: true };
-        } finally {
-          inFlightResumes.delete(sid);
-        }
+        const sess = await resumeManagedSession(sid);
+        const pub = await host.publishSession(sid);
+        const sessionUri = pub?.resource || pub?.sessionUri || `ahp-session:/${sid}`;
+        sessionCache.set(sid, { sessionId: sid, sessionUri, session: sess, published: true });
+        log({ event: 'host-session-resumed', hostId, sessionId: sid, sessionUri });
+        return { ok: true, sessionId: sid, sessionUri, resumed: true };
       }
       if (req.op === 'session.close') {
         const sid = typeof req.sessionId === 'string' ? req.sessionId.trim() : '';

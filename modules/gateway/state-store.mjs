@@ -1069,7 +1069,6 @@ export function createGatewayStateStore({
 
   function updateSessionStatus(sessionId, {
     status,
-    machineId = undefined,
     activity = undefined,
     title = undefined,
     metadata = undefined,
@@ -1078,7 +1077,6 @@ export function createGatewayStateStore({
     assertWritable();
     assertValidId(sessionId, 'sessionId');
     assertValidEnum(status, SESSION_STATUSES, 'session status');
-    if (machineId !== undefined) assertValidName(machineId, 'machineId');
     const existing = doc.sessions[sessionId];
     if (!existing) throw new StateStoreError('not-found', `Session not found: ${sessionId}`);
     checkExpectedRevision(existing, expectedRevision, `sessions/${sessionId}`);
@@ -1086,9 +1084,36 @@ export function createGatewayStateStore({
     const nowIso = currentIso();
     const patch = {
       status,
-      ...(machineId !== undefined ? { machineId } : {}),
       ...(activity !== undefined ? { activity: activity === null ? null : String(activity) } : {}),
       ...(title !== undefined ? { title: String(title) } : {}),
+      ...(metadata !== undefined ? { metadata: assertBoundedJson(metadata, 'metadata') } : {}),
+      lastHeartbeatAt: nowIso,
+      updatedAt: nowIso,
+      revision: existing.revision + 1,
+    };
+    doc.sessions[sessionId] = deepMergePreservingUnknown(existing, patch);
+    commitMutation(() => { doc.sessions[sessionId] = existing; });
+    return structuredClone(doc.sessions[sessionId]);
+  }
+
+  function migrateSessionHost(sessionId, {
+    machineId,
+    status,
+    metadata = undefined,
+    expectedRevision = undefined,
+  }) {
+    assertWritable();
+    assertValidId(sessionId, 'sessionId');
+    assertValidName(machineId, 'machineId');
+    assertValidEnum(status, SESSION_STATUSES, 'session status');
+    const existing = doc.sessions[sessionId];
+    if (!existing) throw new StateStoreError('not-found', `Session not found: ${sessionId}`);
+    checkExpectedRevision(existing, expectedRevision, `sessions/${sessionId}`);
+
+    const nowIso = currentIso();
+    const patch = {
+      machineId,
+      status,
       ...(metadata !== undefined ? { metadata: assertBoundedJson(metadata, 'metadata') } : {}),
       lastHeartbeatAt: nowIso,
       updatedAt: nowIso,
@@ -1167,6 +1192,7 @@ export function createGatewayStateStore({
 
     upsertSession,
     updateSessionStatus,
+    migrateSessionHost,
     getSession,
     listSessions,
 
