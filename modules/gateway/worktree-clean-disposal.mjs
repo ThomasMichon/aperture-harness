@@ -7,6 +7,7 @@ import {
 } from 'node:fs';
 import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
 import { readVersionedState, writeVersionedStateAtomic } from '../state-contract.mjs';
+import { buildCleanGitEnv } from './git-env.mjs';
 
 // Phase 8.4: Strict True-Clean Worktree Disposal & Out-of-Worktree Reproducible Cache Manager.
 // Enforces the "losing nothing unique" contract from `visions/ownership-and-topology.md`:
@@ -41,6 +42,7 @@ export function defaultGitRunner(args, { cwd = undefined, timeoutMs = 15_000 } =
   return new Promise((resolveRun, rejectRun) => {
     execFile('git', args, {
       cwd,
+      env: buildCleanGitEnv(),
       timeout: timeoutMs,
       windowsHide: true,
       maxBuffer: 8 * 1024 * 1024,

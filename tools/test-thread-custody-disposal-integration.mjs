@@ -56,18 +56,42 @@ describe('Thread custody, worktree disposal & retirement integration', () => {
     for (const d of tempDirs) rmSync(d, { recursive: true, force: true });
   });
 
-  test('[os-boundary] verify and safely remove a clean linked Git worktree', async () => {
+  test('[os-boundary] verify and remove a linked worktree without inheriting Git overrides', async t => {
     const root = makeTmp('p84-realgit-');
     const mainDir = join(root, 'main-anchor');
     await defaultGitRunner(['init', '-b', 'main', mainDir]);
     await defaultGitRunner(['-C', mainDir, '-c', 'user.email=test@example.com', '-c', 'user.name=Test', 'commit', '--allow-empty', '-m', 'init']);
     const wtDir = join(root, 'wt-real-1');
     await defaultGitRunner(['-C', mainDir, 'worktree', 'add', '-b', 'feat/real', wtDir, 'main']);
+    const gitOverrides = {
+      GIT_DIR: join(mainDir, '.git'),
+      GIT_WORK_TREE: mainDir,
+      GIT_INDEX_FILE: join(root, 'foreign-index'),
+      GIT_COMMON_DIR: join(root, 'foreign-common'),
+      GIT_OBJECT_DIRECTORY: join(root, 'foreign-objects'),
+      GIT_ALTERNATE_OBJECT_DIRECTORIES: join(root, 'foreign-alternates'),
+      GIT_PREFIX: 'foreign/',
+      GIT_CONFIG_PARAMETERS: 'invalid',
+      GIT_CONFIG_COUNT: 'invalid',
+    };
+    const oldEnv = Object.entries(gitOverrides).map(([key, value]) => {
+      const previous = process.env[key];
+      process.env[key] = value;
+      return [key, previous];
+    });
+    t.after(() => {
+      for (const [key, previous] of oldEnv) {
+        if (previous === undefined) delete process.env[key];
+        else process.env[key] = previous;
+      }
+    });
     const clean = await verifyWorktreeTrueClean({ workspaceDir: wtDir, intendedUpstreamRef: 'main' });
-    assert.equal(clean.clean, true);
+    assert.equal(clean.clean, true, clean.reasons.join(', '));
+    assert.equal(clean.branch, 'feat/real');
     const res = await disposeCleanWorktree({ repoPath: mainDir, workspaceDir: wtDir, branch: 'feat/real', verification: clean });
     assert.equal(res.disposed, true);
     assert.equal(existsSync(wtDir), false);
+    assert.equal(existsSync(mainDir), true);
   });
 
   test('hidden tracked-file edits prevent disposal of a linked worktree', async t => {

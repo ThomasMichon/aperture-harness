@@ -510,7 +510,7 @@ For backups created before the recovery hold was added, do not start the Hub on 
 
 Set `disposeIfClean: true` on `venues.detach` or `sessions.stop` to let the allocator remove a worktree after its Venue stops writing to it. The allocator checks the Git ref selected at provisioning. It keeps the worktree and its ownership claim if it finds local changes, commits missing from the verified ref, or any other reason it cannot confirm safe removal.
 
-The allocator checks again for undeclared ignored files and for `assume-unchanged` or `skip-worktree` flags immediately before removal. These flags can hide local edits from `git status`. If the allocator cannot recover the repository anchor after a restart, it leaves the worktree and reports that disposal is unconfirmed.
+The allocator ignores Git environment overrides and checks again for undeclared ignored files and for `assume-unchanged` or `skip-worktree` flags immediately before removal. These flags can hide local edits from `git status`. If the allocator cannot recover the repository anchor after a restart, it leaves the worktree and reports that disposal is unconfirmed.
 
 If `sessions.close` retained a worktree claim, an explicit `venues.detach` with `disposeIfClean: true` can still settle it after the session closes. The allocator must confirm removal before the Gateway releases the claim.
 
@@ -538,7 +538,7 @@ To save a Thread handback, pass the current worker's `sessionId` and the Thread'
 To assign or clear an existing Thread's worker lease, pass its current `revision` as `expectedRevision`. Use `threads.archive` to archive a Thread, and pass `expectedRevision` if it has a worker lease. If the change conflicts, read the Thread again before deciding whether to retry.
 Supply a stable `threadId` when creating a Thread, and reuse it if you retry the request.
 
-A worktree provisioned for a Forum worker belongs to the worker's current Forum Thread. The topology shows the worker and execution revision from the Forum store. After the Host confirms closure, `sessions.close` releases the worker's Forum lease, including on a retry. The Thread keeps its worktree claims and can admit a replacement worker.
+A worktree provisioned for a Forum worker belongs to the worker's current Forum Thread. The topology shows the worker and execution revision from the Forum store, and Focus Orbit still shows Thread-owned resources and their connections when no worker is active. After the Host confirms closure, `sessions.close` releases the worker's Forum lease, including on a retry. The Thread keeps its worktree claims and can admit a replacement worker.
 
 ## 9. End-to-End Verification Checklist
 

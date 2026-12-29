@@ -258,8 +258,9 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
 
     /* Design C: Session Focus Orbit */
     .topo-orbit-wrap { position: relative; z-index: 3; display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px; max-width: 1160px; margin: 0 auto; }
+    .orbit-custody { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 32px; align-items: start; }
     .orbit-grid { display: grid; grid-template-columns: minmax(220px, 0.9fr) minmax(240px, 1fr) minmax(300px, 1.3fr); gap: 36px; align-items: center; min-height: 260px; }
-    @media (max-width: 900px) { .orbit-grid { grid-template-columns: minmax(0, 1fr); gap: 16px; } }
+    @media (max-width: 900px) { .orbit-grid, .orbit-custody { grid-template-columns: minmax(0, 1fr); gap: 16px; } }
     .orbit-hub { background: #132036; border: 2px solid var(--accent); border-radius: 12px; padding: 16px; display: grid; gap: 8px; min-width: 0; }
     .orbit-obligations { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px; display: grid; gap: 10px; min-width: 0; }
 
@@ -2290,10 +2291,12 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
         // DESIGN C: Session-Centric Focus Orbit + Unsettled Obligations
         const focused = model.ahpSessions.find(s => s.sessionId === topoFocusSessionId) || model.ahpSessions[0];
         const wrap = el('div', '', 'topo-orbit-wrap');
-        if (model.threads.length > 0) wrap.append(makeThreadGroup(model, 'machine-box'));
+        const resourcesById = new Map(model.resources.map(resource => [resource.nodeId, resource]));
+        const shownTargets = new Set();
+        const threadEdges = model.edges.filter(e => e.kind === 'owned-detached' && e.threadId);
+        currentTopoEdges = [...threadEdges];
         if (!focused) {
           wrap.append(el('div', 'No active AHP sessions to inspect. Create one in Workspaces & Chat first.', 'pill'));
-          currentTopoEdges = [];
         } else {
           const grid = el('div', '', 'orbit-grid');
           const hostId = focused.metadata?.hostId || focused.machineId;
@@ -2326,14 +2329,17 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
           const liveAtts = (focused.attachments || []).filter(a => a.status === 'attached' || a.status === 'pending');
           if (liveAtts.length === 0) rightBox.append(el('div', 'No live Venues attached.', 'pill warn'));
           for (const a of liveAtts) {
-            const r = model.resources.find(item => item.nodeId === 'venue:' + a.venueId);
-            if (r) rightBox.append(makeResourceNode(r));
+            const nodeId = 'venue:' + a.venueId;
+            const r = resourcesById.get(nodeId);
+            if (!r || shownTargets.has(nodeId)) continue;
+            rightBox.append(makeResourceNode(r));
+            shownTargets.add(nodeId);
           }
 
-          currentTopoEdges = [
+          currentTopoEdges.push(
             { id: 'lin:' + hostId, fromNodeId: 'host:' + hostId, toNodeId: 'sess:' + focused.sessionId, kind: 'live', color: '#58a6ff', sessionId: focused.sessionId },
             ...model.edges.filter(e => e.sessionId === focused.sessionId && e.kind !== 'owned-detached'),
-          ];
+          );
           grid.append(lineageBox, hubCard, rightBox);
           wrap.append(grid);
 
@@ -2372,6 +2378,25 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
             }
           }
           wrap.append(oblBox);
+        }
+        if (model.threads.length > 0) {
+          const group = makeThreadGroup(model, 'machine-box');
+          const targets = el('div', '', 'topo-col');
+          for (const { toNodeId } of threadEdges) {
+            if (shownTargets.has(toNodeId)) continue;
+            const target = resourcesById.get(toNodeId);
+            if (!target) continue;
+            targets.append(makeResourceNode(target));
+            shownTargets.add(toNodeId);
+          }
+          if (targets.childElementCount > 0) {
+            targets.prepend(el('div', 'Thread-Owned Resources', 'topo-col-title'));
+            const custody = el('div', '', 'orbit-custody');
+            custody.append(group, targets);
+            wrap.prepend(custody);
+          } else {
+            wrap.prepend(group);
+          }
         }
         canvas.replaceChildren(wrap);
       }

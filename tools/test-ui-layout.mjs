@@ -106,7 +106,8 @@ const FIXTURE_SNAPSHOT = {
       updatedAt: '2026-12-29T00:00:00.000Z',
       metadata: { hostId: 'ahp-host-primary', codename: 'cobalt-hinge-1024', sessionUri: 'ahp-session:/sess-demo-0001-abcd-ef01' },
       attachments: [
-        { attachmentId: 'att-1', venueId: 'venue-knowledge-repo-crimson-1234', prefix: 'knowledge_repo', status: 'attached', connectivity: { health: 'connected' } },
+        { attachmentId: 'att-1', sessionId: 'sess-demo-0001-abcd-ef01', venueId: 'venue-knowledge-repo-crimson-1234',
+          prefix: 'knowledge_repo', status: 'attached', connectivity: { health: 'connected' } },
       ],
     },
   ],
@@ -116,6 +117,8 @@ const FIXTURE_SNAPSHOT = {
   claims: [
     { claimId: 'clm-1', sessionId: 'sess-demo-0001-abcd-ef01', venueId: 'venue-knowledge-repo-crimson-1234', status: 'active', resourceKind: 'worktree' },
     { claimId: 'clm-thread', threadId: 'thread-layout', status: 'requires-settlement', dirtyState: 'dirty', resourceKind: 'pr', resourceId: 'example-pr' },
+    { claimId: 'clm-thread-venue', threadId: 'thread-layout', status: 'active', dirtyState: 'clean', resourceKind: 'worktree',
+      resourceId: 'knowledge-repo-worktree', venueId: 'venue-knowledge-repo-crimson-1234' },
   ],
 };
 
@@ -502,6 +505,17 @@ async function main() {
           report.push(await auditPage(page, `${bName}/${vp.name}/topology-a`));
           await page.click('#topo-mode-c');
           await page.waitForSelector(`.topo-orbit-wrap ${threadNode}`);
+          const ownedPr = page.locator('.topo-orbit-wrap [data-topo-node="claim:clm-thread"]');
+          const ownedVenue = page.locator('.topo-orbit-wrap [data-topo-node="venue:venue-knowledge-repo-crimson-1234"]');
+          const venueCustodyEdge = '#topo-svg path[data-edge-id="own:clm-thread-venue"]';
+          const checkOrbitCustody = async () => {
+            await ownedPr.waitFor();
+            await page.waitForSelector(custodyEdge, { state: 'attached' });
+            await page.waitForSelector(venueCustodyEdge, { state: 'attached' });
+            if (await ownedVenue.count() !== 1) throw new Error('Focus Orbit must render each Thread-owned Venue once');
+          };
+          await checkOrbitCustody();
+          await page.waitForSelector('#topo-svg path[data-edge-id="att:att-1"]', { state: 'attached' });
           report.push(await auditPage(page, `${bName}/${vp.name}/topology-c`));
           const snapshotRoute = async route => {
             if (route.request().postDataJSON()?.op !== 'observatory.snapshot') return route.fallback();
@@ -510,6 +524,8 @@ async function main() {
           await page.route('**/api/v1/rpc', snapshotRoute);
           await page.click('#btn-refresh');
           await page.getByText('No active AHP sessions to inspect.', { exact: false }).waitFor();
+          await checkOrbitCustody();
+          await page.waitForSelector('#topo-svg path[data-edge-id="att:att-1"]', { state: 'detached' });
           await assertThreadTitleFits();
           const drawer = page.locator(`.topo-orbit-wrap ${threadNode} .thread-obligation-drawer`);
           if (!await drawer.evaluate(details => details.open)) await drawer.locator('summary').click();
