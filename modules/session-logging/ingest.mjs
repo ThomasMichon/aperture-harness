@@ -26,7 +26,7 @@ const COMPLETE_PRIVATE_KEY_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?--
 const URL_PARAM_RE = /([?&#])([^=&#\s]+)=([^&#\s]+)/gu;
 const HEADER_SECRET_RE = /\b(authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token)\s*:\s*[^\r\n]+/giu;
 const QUOTED_KV_SECRET_RE = /(^|[\s,;{])(["']?)([A-Za-z0-9._%-]+)\2(\s*(?:=(?!=)|:(?!\/\/))\s*)(["'])((?:\\.|(?!\5)[^\\])*)\5/gu;
-const UNTERMINATED_QUOTED_KV_SECRET_RE = /(^|[\s,;{])(["']?)([A-Za-z0-9._%-]+)\2(\s*(?:=(?!=)|:(?!\/\/))\s*)(["'])[\s\S]*$/gu;
+const UNTERMINATED_QUOTED_KV_SECRET_RE = /(^|[\s,;{])(["']?)([A-Za-z0-9._%-]+)\2(\s*(?:=(?!=)|:(?!\/\/))\s*)(["'])(?:\\.|(?!\5)[^\\])*\\?$/gu;
 const ESCAPED_QUOTE_CODEPOINT_RE = /\\(?:u002[27]|u\{0*2[27]\}|x2[27])/iu;
 const KV_SECRET_ASSIGN_RE = /(^|[\s,;{])(["']?)([A-Za-z0-9._%-]+)\2(\s*(?:=(?!=)|:(?!\/\/))\s*)(["']?)([^,\s;}"']+)(["']?)/gu;
 const SECRET_PARAM_KEY_RE = /(?:token|secret|password|passwd|pwd|apikey|auth|authorization|credential|sig|signature|privatekey|accesskey|sessionkey|cookie)$/u;

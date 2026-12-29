@@ -873,8 +873,16 @@ export function openSessionLogCatalog(dbPath, {
             );
             stmtCapGaps.run(scopeKey, scopeKey);
             stmtCapBatches.run(scopeKey, scopeKey);
-            // Re-sync exact accounted bytes after orphan-session & capped gap/receipt deletions so zero phantom usage accumulates.
+            // Re-sync exact accounted bytes AND staged cost (sessions recreated after orphan cleanup!)
+            // and continue selection if the corrected total exceeds budget.
             runningExistingBytes = measureLogicalScopeBytes(scopeKey);
+            exactIncomingBytes = computeStagedCost(admittedStaged);
+            if (runningExistingBytes + exactIncomingBytes > safeMaxBudgetBytes) {
+              runOldestFirstSelection();
+              if (budgetEvicted > 0) stmtDelOrphanSessions.run(scopeKey);
+              runningExistingBytes = measureLogicalScopeBytes(scopeKey);
+              exactIncomingBytes = computeStagedCost(admittedStaged);
+            }
           }
           if (maxCutoffTs && maxCutoffTs !== budgetEvictedThroughTs) {
             stmtUpsertBudgetWatermark.run(scopeKey, maxCutoffTs, nowIso);
