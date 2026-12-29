@@ -5,7 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes, randomInt, randomUUID } from 'node:crypto';
 import {
   chmodSync, closeSync, copyFileSync, createReadStream, existsSync, fsyncSync, linkSync, mkdirSync, mkdtempSync,
-  openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync,
+  lstatSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync,
 } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -1025,6 +1025,9 @@ export async function createWholeSystemBackup({
   let tier1PayloadB64 = null;
   let forumMeta = null;
   let forumPayloadB64 = null;
+  let forumProbe = null;
+  let forumVersion;
+  let forumIdentity;
   let routinesMeta = null;
   let routinesPayloadB64 = null;
   let tier1PreBytesSha = null;
@@ -1100,7 +1103,27 @@ export async function createWholeSystemBackup({
       tier1PayloadB64 = storeBytes(bytes);
     }
 
-    // 3. Post-pin Tier 2 AFTER Tier 1 snapshot so any artifact written just before Tier 1 was read
+    if (forumSource) {
+      const source = resolve(forumSource);
+      const stageDir = packed ? null : mkdtempSync(join(tmpdir(), 'apbk-forum-'));
+      try {
+        const path = packed ? nextStageFile() : join(stageDir, 'snapshot.sqlite');
+        if (artifactStoreDir) {
+          forumIdentity = statSync(source, { bigint: true });
+          const DatabaseSync = await getDatabaseSync();
+          forumProbe = new DatabaseSync(source, { readOnly: true });
+          forumVersion = forumProbe.prepare('PRAGMA data_version').get().data_version;
+        }
+        snapshotForumDatabase(source, path);
+        const snapshot = packed ? fileSource(path) : readFileSync(path);
+        forumMeta = describeSource(snapshot);
+        forumPayloadB64 = storeBytes(snapshot);
+      } finally {
+        if (stageDir) rmSync(stageDir, { recursive: true, force: true });
+      }
+    }
+
+    // 3. Post-pin Tier 2 AFTER Tier 1 and Forum snapshots so any artifact written just before either read
     //    is guaranteed to be included in the pinned union, using transactional refs returned by pinForBackup!
     if (artStore && artCutPre) {
       artCutPost = artStore.pinForBackup(pinIdPost, { includeCache: false });
@@ -1242,20 +1265,24 @@ export async function createWholeSystemBackup({
       sessionLogSqliteB64 = storeBytes(slBytes);
     }
 
-    for (const [kind, source, snapshotDb] of [
-      ['forum', forumSource, snapshotForumDatabase], ['routines', routinesSource, snapshotRoutinesDatabase],
-    ]) {
-      if (!source) continue;
-      const auxiliaryStage = packed ? null : mkdtempSync(join(tmpdir(), `apbk-${kind}-`));
+    if (routinesSource) {
+      const auxiliaryStage = packed ? null : mkdtempSync(join(tmpdir(), 'apbk-routines-'));
       try {
         const path = packed ? nextStageFile() : join(auxiliaryStage, 'snapshot.sqlite');
-        if (!snapshotDb(resolve(source), path)) throw new Error(`Configured ${kind} SQLite database not found`);
+        if (!snapshotRoutinesDatabase(resolve(routinesSource), path)) throw new Error('Configured Routines SQLite database not found');
         const snapshot = packed ? fileSource(path) : readFileSync(path);
-        const meta = describeSource(snapshot);
-        if (kind === 'forum') { forumMeta = meta; forumPayloadB64 = storeBytes(snapshot); }
-        else { routinesMeta = meta; routinesPayloadB64 = storeBytes(snapshot); }
+        routinesMeta = describeSource(snapshot);
+        routinesPayloadB64 = storeBytes(snapshot);
       } finally {
         if (auxiliaryStage) rmSync(auxiliaryStage, { recursive: true, force: true });
+      }
+    }
+
+    if (forumProbe) {
+      const latest = statSync(forumSource, { bigint: true });
+      if (latest.dev !== forumIdentity.dev || latest.ino !== forumIdentity.ino
+        || forumProbe.prepare('PRAGMA data_version').get().data_version !== forumVersion) {
+        throw new Error('Consistent cross-tier backup cut aborted: Forum SQLite changed during snapshot');
       }
     }
 
@@ -1294,6 +1321,7 @@ export async function createWholeSystemBackup({
     }
   } finally {
     jsonCutLock?.release();
+    forumProbe?.close();
     if (artStore) {
       try { artStore.unpin(pinIdPre); } catch {}
       try { artStore.unpin(pinIdPost); } catch {}
@@ -1961,7 +1989,14 @@ async function applySafeStartToSqliteTier1(sqlitePath, {
 
   try {
     db.exec('BEGIN IMMEDIATE');
-    if (hasTable('gateway_writer_lease')) {
+    {
+      db.exec(`CREATE TABLE IF NOT EXISTS gateway_writer_lease (
+        slot_id INTEGER PRIMARY KEY CHECK (slot_id = 1),
+        writer_id TEXT NOT NULL, generation INTEGER NOT NULL,
+        authority_incarnation INTEGER NOT NULL DEFAULT 1, state TEXT NOT NULL,
+        acquired_at TEXT NOT NULL, heartbeat_at TEXT NOT NULL, lease_expires_at TEXT NOT NULL,
+        draining_since TEXT, handoff_target_writer_id TEXT
+      )`);
       db.prepare(`
         INSERT INTO gateway_writer_lease (slot_id, writer_id, generation, authority_incarnation, state, acquired_at, heartbeat_at, lease_expires_at)
         VALUES (1, ?, 1, ?, 'drained', ?, ?, ?)
@@ -2096,6 +2131,16 @@ function readSqliteWriter(db) {
   return hasLease ? db.prepare('SELECT * FROM gateway_writer_lease WHERE slot_id = 1').get() : null;
 }
 
+function assertLocalRestoreSqlite(path) {
+  const root = realpathSync.native(dirname(path));
+  for (const candidate of [path, `${path}-wal`, `${path}-shm`, `${path}-journal`]) {
+    const stat = lstatSync(candidate, { throwIfNoEntry: false });
+    if (stat && (!stat.isFile() || stat.nlink !== 1 || dirname(realpathSync.native(candidate)) !== root)) {
+      throw new Error(`Unsafe SQLite restore target "${candidate}": expected a local regular file, not a symlink`);
+    }
+  }
+}
+
 function readSqliteAuthorityFloor(db, writer) {
   const hasMeta = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='gateway_meta'").get();
   const meta = hasMeta && db.prepare("SELECT value FROM gateway_meta WHERE key = 'authorityIncarnation'").get();
@@ -2120,6 +2165,7 @@ async function holdSqliteRestoreLease(path) {
   const writerId = `whole-system-restore-${randomUUID()}`;
   const ttlMs = 60_000;
   const transaction = fn => {
+    assertLocalRestoreSqlite(path);
     const db = new DatabaseSync(path);
     try {
       db.exec('PRAGMA busy_timeout = 100; BEGIN IMMEDIATE');
@@ -2331,6 +2377,7 @@ async function restoreVerifiedWholeSystemBackup({
   for (const path of jsonPaths) restoreLocks.push(acquireGatewayFileLock(path, { purpose: 'whole-system-restore' }));
   sqliteGate = acquireGatewayFileLock(`${existingSqlitePath}.restore`, { purpose: 'whole-system-restore' });
   recoveryLock = acquireGatewayFileLock(recoveryPath, { purpose: 'whole-system-restore' });
+  assertLocalRestoreSqlite(existingSqlitePath);
   if (existsSync(transitionJournalPath)) {
     const interrupted = JSON.parse(readFileSync(transitionJournalPath, 'utf8'));
     if (interrupted.status === 'verifying-postgres-commit' && typeof resolveInterruptedPostgresCommit === 'function') {
@@ -2347,6 +2394,7 @@ async function restoreVerifiedWholeSystemBackup({
       syncDirectory(absTarget);
     }
     finishRestoreJournal(absTarget, transitionJournalPath, interrupted);
+    assertLocalRestoreSqlite(existingSqlitePath);
     if (interrupted.sqliteWriterId && existsSync(existingSqlitePath)) {
       const DatabaseSync = await getDatabaseSync();
       const db = new DatabaseSync(existingSqlitePath);

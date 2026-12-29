@@ -583,6 +583,43 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     } finally { await hub.close(); }
   });
 
+  describe('Forum and CAS backup coordination', () => {
+    let forumStorePath;
+    let forum;
+    let artifactStoreDir;
+    before(() => {
+      const dir = makeTmp('backup-forum-drift-');
+      forumStorePath = join(dir, 'forum.sqlite');
+      forum = openForumStore(forumStorePath);
+      artifactStoreDir = join(dir, 'artifacts');
+      openArtifactStore(artifactStoreDir).close();
+    });
+    after(() => forum?.close());
+    test('[os-boundary] backup rejects Forum drift between the Forum snapshot and CAS cut', async (t) => {
+      const fs = createRequire(import.meta.url)('node:fs');
+      const read = fs.readFileSync;
+      let changed = false;
+      const snapshotRead = t.mock.method(fs, 'readFileSync', (path, ...args) => {
+        const data = read(path, ...args);
+        if (typeof path === 'string' && path.includes('apbk-forum-') && path.endsWith('snapshot.sqlite') && !changed) {
+          changed = true;
+          forum.createThread({ title: 'A decision added during capture' });
+        }
+        return data;
+      });
+      syncBuiltinESMExports();
+      try {
+        await assert.rejects(createWholeSystemBackup({
+          backupKey: randomBytes(32), artifactStoreDir, forumStorePath,
+        }), /Forum SQLite changed during snapshot/iu);
+        assert.equal(changed, true);
+      } finally {
+        snapshotRead.mock.restore();
+        syncBuiltinESMExports();
+      }
+    });
+  });
+
   test('[os-boundary] packages Tier 3 Working Wiki git bundle and restores exact commit into a fresh local-only bare repository', async () => {
     const dir = makeTmp('backup-wiki-');
     const keyHex = randomBytes(32).toString('hex');
@@ -2146,14 +2183,12 @@ for had_binding in (True, False):
     assert.deepEqual(readdirSync(targetDir), []);
   });
 
-  test('[os-boundary] SQLite overwrite retires an orphaned rollback journal and advances a standby archive incarnation', async () => {
+  test('[os-boundary] SQLite overwrite seeds a missing lease table and retires an orphaned rollback journal', async () => {
     const dir = makeTmp('restore-sqlite-standby-');
     const sqlitePath = join(dir, 'standby.sqlite');
-    const source = await openRelationalGatewayStore({ sqlitePath, standby: true });
-    await source.close();
-    const db = new DatabaseSync(sqlitePath, { readOnly: true });
+    const db = new DatabaseSync(sqlitePath);
     try {
-      assert.equal(db.prepare('SELECT COUNT(*) AS count FROM gateway_writer_lease').get().count, 0);
+      db.exec('CREATE TABLE gateway_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)');
     } finally { db.close(); }
     const backupKey = randomBytes(32);
     const { envelope } = await createWholeSystemBackup({ backupKey, tier1: { backendKind: 'sqlite', sqlitePath } });
@@ -2166,10 +2201,46 @@ for had_binding in (True, False):
       allocateAuthorityIncarnation: ({ minAllowed }) => minAllowed,
     });
     assert.equal(existsSync(journal), false);
-    const writer = await openRelationalGatewayStore({ sqlitePath: restored.paths.tier1Path });
+    const writer = new DatabaseSync(restored.paths.tier1Path, { readOnly: true });
     try {
-      assert.equal(writer.authorityIncarnation, restored.recoveryState.freshAuthorityIncarnation + 1);
-    } finally { await writer.close(); }
+      const lease = writer.prepare('SELECT state, authority_incarnation FROM gateway_writer_lease WHERE slot_id = 1').get();
+      assert.equal(lease.state, 'drained');
+      assert.equal(lease.authority_incarnation, restored.recoveryState.freshAuthorityIncarnation);
+    } finally { writer.close(); }
+  });
+
+  test('[os-boundary] overwrite refuses linked SQLite targets before opening another Gateway database', async () => {
+    const dir = makeTmp('restore-linked-sqlite-');
+    const targetDir = join(dir, 'restore');
+    mkdirSync(targetDir);
+    const sqlitePath = join(dir, 'external.sqlite');
+    const source = await openRelationalGatewayStore({ sqlitePath });
+    await source.close();
+    const backupKey = randomBytes(32);
+    const { envelope } = await createWholeSystemBackup({
+      backupKey, tier1: { backendKind: 'sqlite', sqlitePath },
+    });
+    const target = join(targetDir, 'gateway-state.sqlite');
+    const before = readFileSync(sqlitePath);
+    let linked = false;
+    try {
+      symlinkSync(sqlitePath, target, 'file');
+      linked = true;
+    } catch (err) {
+      if (process.platform !== 'win32' || !['EPERM', 'EACCES'].includes(err.code)) throw err;
+    }
+    const check = async () => {
+      await assert.rejects(restoreWholeSystemBackup({
+        backupKey, archiveBuffer: envelope, targetDir, allowOverwrite: true,
+      }), /unsafe SQLite restore target/iu);
+      assert.deepEqual(readFileSync(sqlitePath), before);
+    };
+    if (linked) {
+      await check();
+      rmSync(target);
+    }
+    linkSync(sqlitePath, target);
+    await check();
   });
 
   test('[os-boundary] SQLite overwrite honors the incumbent metadata incarnation even without a writer lease table', async () => {
