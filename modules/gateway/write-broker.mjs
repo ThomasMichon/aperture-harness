@@ -612,6 +612,11 @@ export function openWriteBroker(dbPath = ':memory:', {
       assertHandleCurrent(persisted, handleIncarnation);
       const row = db.prepare('SELECT * FROM write_intents WHERE intent_id = ?').get(intentId);
       if (!row) throw new Error(`Unknown write intent: ${intentId}`);
+      if (row.status === resolvedStatus) {
+        // Idempotent replay after a lost reconciliation reply returns the settled intent safely!
+        db.exec('COMMIT');
+        return formatIntent(row);
+      }
       if (row.status !== 'outcome-unknown') {
         throw new Error(`Intent "${intentId}" is in status "${row.status}", not "outcome-unknown"`);
       }

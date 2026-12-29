@@ -348,7 +348,7 @@ export async function startVenueRuntime({
       try {
         boundary.registerPid(sdkPid, { asProcessGroup: process.platform !== 'win32' });
       } catch (regErr) {
-        if (!toolPolicy.containerIsolated) {
+        if (toolPolicy.credentialBoundary !== 'container') {
           boundary.markContainmentUnverified?.(regErr?.message || 'sdk-child-not-pgid-leader');
         }
       }

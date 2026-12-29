@@ -208,35 +208,65 @@ export function createHostWorkspaceLockManager({
     }
   }
 
+  function withLockMutationGuard(lockPath, fn) {
+    mkdirSync(resolvedHostFenceDir, { recursive: true, mode: 0o700 });
+    const txPath = `${lockPath}.tx.lock`;
+    const deadline = Date.now() + 5000;
+    const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
+    let acquired = false;
+    while (!acquired) {
+      try {
+        const fd = openSync(txPath, 'wx', 0o600);
+        try { writeFileSync(fd, JSON.stringify({ pid: process.pid, at: Date.now() }), 'utf8'); } finally { closeSync(fd); }
+        acquired = true;
+      } catch (err) {
+        if (err?.code !== 'EEXIST') throw err;
+        try {
+          const info = JSON.parse(readFileSync(txPath, 'utf8'));
+          if (!isHostPidAlive(info?.pid)) rmSync(txPath, { force: true });
+        } catch {}
+        if (Date.now() >= deadline) {
+          throw new StateStoreError('custody-conflict', `Timed out serializing host workspace lock mutation for "${lockPath}"`);
+        }
+        Atomics.wait(sleepBuf, 0, 0, 10);
+      }
+    }
+    try {
+      return fn();
+    } finally {
+      try { rmSync(txPath, { force: true }); } catch {}
+    }
+  }
+
   function acquire(resourceKey, ownerId, containmentToken) {
     mkdirSync(resolvedHostFenceDir, { recursive: true, mode: 0o700 });
     const lockPath = hostLockPathFor(resourceKey);
-    try {
-      const fd = openSync(lockPath, 'wx', 0o600);
+    return withLockMutationGuard(lockPath, () => {
       try {
-        writeFileSync(fd, JSON.stringify({
-          pid: process.pid,
-          machineId,
-          resourceKey,
-          ownerId,
-          containmentToken,
-          acquiredAt: new Date().toISOString(),
-        }), 'utf8');
-      } finally {
-        closeSync(fd);
+        const fd = openSync(lockPath, 'wx', 0o600);
+        try {
+          writeFileSync(fd, JSON.stringify({
+            pid: process.pid,
+            machineId,
+            resourceKey,
+            ownerId,
+            containmentToken,
+            acquiredAt: new Date().toISOString(),
+          }), 'utf8');
+        } finally {
+          closeSync(fd);
+        }
+        heldHostLocks.set(resourceKey, { lockPath, ownerId, containmentToken });
+        return lockPath;
+      } catch (err) {
+        if (err?.code !== 'EEXIST') throw err;
+        const { holder } = readHostLock(lockPath);
+        throw new StateStoreError(
+          'custody-conflict',
+          `Workspace "${resourceKey}" is already exclusively held on this host by PID ${holder?.pid ?? 'unknown'} (owner "${holder?.ownerId ?? 'unsettled'}")`,
+        );
       }
-      heldHostLocks.set(resourceKey, { lockPath, ownerId, containmentToken });
-      return lockPath;
-    } catch (err) {
-      if (err?.code !== 'EEXIST') throw err;
-      // Fail closed on ANY pre-existing or unreadable host workspace lockfile: a dead allocator PID
-      // does NOT prove detached Venue descendants stopped, and an empty lock may be mid-publication!
-      const { holder } = readHostLock(lockPath);
-      throw new StateStoreError(
-        'custody-conflict',
-        `Workspace "${resourceKey}" is already exclusively held on this host by PID ${holder?.pid ?? 'unknown'} (owner "${holder?.ownerId ?? 'unsettled'}")`,
-      );
-    }
+    });
   }
 
   function assertTransferAllowed(resourceKey, oldToken, { managedLocally = false } = {}) {
@@ -268,29 +298,30 @@ export function createHostWorkspaceLockManager({
 
   function transfer(resourceKey, oldToken, newOwnerId, newToken, { managedLocally = false } = {}) {
     mkdirSync(resolvedHostFenceDir, { recursive: true, mode: 0o700 });
-    const { exists, lockPath } = assertTransferAllowed(resourceKey, oldToken, { managedLocally });
-    const payload = JSON.stringify({
-      pid: process.pid,
-      machineId,
-      resourceKey,
-      ownerId: newOwnerId,
-      containmentToken: newToken,
-      transferredFrom: oldToken || null,
-      acquiredAt: new Date().toISOString(),
+    const lockPath = hostLockPathFor(resourceKey);
+    return withLockMutationGuard(lockPath, () => {
+      const { exists } = assertTransferAllowed(resourceKey, oldToken, { managedLocally });
+      const payload = JSON.stringify({
+        pid: process.pid,
+        machineId,
+        resourceKey,
+        ownerId: newOwnerId,
+        containmentToken: newToken,
+        transferredFrom: oldToken || null,
+        acquiredAt: new Date().toISOString(),
+      });
+      if (!exists) {
+        const fd = openSync(lockPath, 'wx', 0o600);
+        try { writeFileSync(fd, payload, 'utf8'); } finally { closeSync(fd); }
+      } else {
+        const tmpPath = `${lockPath}.tmp.${process.pid}.${Date.now()}`;
+        const fd = openSync(tmpPath, 'wx', 0o600);
+        try { writeFileSync(fd, payload, 'utf8'); } finally { closeSync(fd); }
+        renameSync(tmpPath, lockPath);
+      }
+      heldHostLocks.set(resourceKey, { lockPath, ownerId: newOwnerId, containmentToken: newToken });
+      return lockPath;
     });
-    if (!exists) {
-      // No pre-existing lock: acquire exclusively via `wx` so a racing writer cannot be silently overwritten.
-      const fd = openSync(lockPath, 'wx', 0o600);
-      try { writeFileSync(fd, payload, 'utf8'); } finally { closeSync(fd); }
-    } else {
-      // Atomic replacement via sibling temp file + rename so readers never observe a truncated lockfile.
-      const tmpPath = `${lockPath}.tmp.${process.pid}.${Date.now()}`;
-      const fd = openSync(tmpPath, 'wx', 0o600);
-      try { writeFileSync(fd, payload, 'utf8'); } finally { closeSync(fd); }
-      renameSync(tmpPath, lockPath);
-    }
-    heldHostLocks.set(resourceKey, { lockPath, ownerId: newOwnerId, containmentToken: newToken });
-    return lockPath;
   }
 
   function release(resourceKey, containmentToken = null) {
@@ -299,10 +330,12 @@ export function createHostWorkspaceLockManager({
     if (containmentToken && held.containmentToken !== containmentToken) return;
     heldHostLocks.delete(resourceKey);
     try {
-      const { exists, holder } = readHostLock(held.lockPath);
-      if (exists && (!holder || holder.containmentToken === held.containmentToken)) {
-        rmSync(held.lockPath, { force: true });
-      }
+      withLockMutationGuard(held.lockPath, () => {
+        const { exists, holder } = readHostLock(held.lockPath);
+        if (exists && (!holder || holder.containmentToken === held.containmentToken)) {
+          rmSync(held.lockPath, { force: true });
+        }
+      });
     } catch {}
   }
 

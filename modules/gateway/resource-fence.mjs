@@ -829,6 +829,9 @@ export function openResourceFence(dbPath = ':memory:', {
           }
           const existing = db.prepare('SELECT * FROM resource_custody WHERE resource_key = ?').get(parsed.resourceKey);
           if (!existing || existing.state === 'released') {
+            // Validate the stop proof BEFORE recording an unseen token as consumed so an invalid
+            // release lacking `stopped: true` / valid `method` can never poison a live writer's token!
+            assertValidStopProof(null, rel.proofOfStop);
             if (proofToken) {
               db.prepare(
                 'INSERT OR IGNORE INTO consumed_releases (resource_key, containment_token, released_at) VALUES (?, ?, ?)',

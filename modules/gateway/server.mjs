@@ -117,7 +117,10 @@ export function createGatewayHub({
     }
     return true;
   };
-  const isAuthorityRestricted = () => isStateRestricted() || Boolean(authorityTransitionError) || !isAuthorityAligned();
+  const isAuthorityRestricted = () => isStateRestricted()
+    || Boolean(authorityTransitionError)
+    || authoritySchemaWarnings.length > 0
+    || !isAuthorityAligned();
 
   async function runBrokerProviderWrite(writeReq, actor) {
     if (typeof executeBrokerWrite === 'function') {
