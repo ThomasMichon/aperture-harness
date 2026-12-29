@@ -141,6 +141,46 @@ test('Agenda RPC forwards a commit revision and preserves backend errors and ret
   }
 });
 
+test('[os-boundary] explicitly configured Working Wiki opens on demand and can recover without restarting Gateway', async () => {
+  const tmp = makeTempDir('ap-wiki-recovery-');
+  const workingWikiDir = join(tmp, 'working-wiki');
+  writeFileSync(workingWikiDir, 'Not a directory', 'utf8');
+  const stateStore = createGatewayStateStore();
+  const wikiErrors = [];
+  let hub;
+  let conn;
+  let ctrl;
+  try {
+    const fixture = await startFixtureHub(tmp, {
+      stateStore, workingWikiDir, onStateError: (_err, ctx) => wikiErrors.push(ctx.subsystem),
+    });
+    hub = fixture.hub;
+    conn = createGatewayConnector({
+      machineId: 'operator-box', endpoints: [fixture.wsUrl], auth: { scheme: 'bearer', token: 'tok-op' },
+    });
+    ctrl = createGatewayControlClient({ connector: conn });
+    await conn.start();
+    assert.equal((await ctrl.call('router.route', { eventType: 'budget-check' })).deterministic, true);
+    assert.deepEqual(wikiErrors, [], 'Startup must not open the configured Wiki');
+
+    const params = { sourceThreadId: 'thread-a', topicKey: 'writer-recovery', summary: 'Preserve writer state.' };
+    await assert.rejects(ctrl.call('distiller.enqueue', params), { code: 'not-found' });
+    assert.deepEqual(wikiErrors, ['working-wiki']);
+    assert.equal((await ctrl.call('router.route', { eventType: 'budget-check' })).deterministic, true);
+
+    rmSync(workingWikiDir);
+    const job = await ctrl.call('distiller.enqueue', params);
+    assert.equal(job.summary, params.summary);
+    assert.ok(existsSync(join(workingWikiDir, 'HEAD')));
+  } finally {
+    ctrl?.close();
+    await conn?.close();
+    await hub?.close();
+    stateStore.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test('[os-boundary] default promotion publisher retains nominations across a Gateway restart', async () => {
   const tmp = makeTempDir('ap-ctrl-promotions-');
   const statePath = join(tmp, 'gateway-state.json');
@@ -446,6 +486,35 @@ test('[os-boundary] writer-only recurring sweeps defer inference under pressure 
   } finally {
     await hub.close();
     store.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('[os-boundary] replacing a Plan sweep card preserves fields written by a newer release', () => {
+  const tmp = makeTempDir('ap-plan-card-');
+  const statePath = join(tmp, 'state.json');
+  const base = { kind: 'standalone', proposalAction: 'plan-sweep.apply', title: 'Plan sweep' };
+  let store;
+  try {
+    store = createGatewayStateStore({ statePath });
+    const previous = store.publishPlanSweepCard({ ...base, targetRevisions: { 'thread-a': 1, 'thread-b': 2 } });
+    store.close();
+    const doc = JSON.parse(readFileSync(statePath, 'utf8'));
+    const newerReleaseField = { presentation: 'compact' };
+    doc.latestPlanSweepCard.newerReleaseField = newerReleaseField;
+    writeFileSync(statePath, JSON.stringify(doc), 'utf8');
+
+    store = createGatewayStateStore({ statePath });
+    const updated = store.publishPlanSweepCard({ ...base, targetRevisions: { 'thread-a': 3 } });
+    store.close();
+    store = createGatewayStateStore({ statePath, readOnly: true });
+    const saved = store.getPlanSweepCard();
+    assert.deepEqual(saved, updated);
+    assert.deepEqual(saved.newerReleaseField, newerReleaseField);
+    assert.deepEqual(saved.targetRevisions, { 'thread-a': 3 });
+    assert.equal(saved.proposalRevision, previous.proposalRevision + 1);
+  } finally {
+    store?.close();
     rmSync(tmp, { recursive: true, force: true });
   }
 });

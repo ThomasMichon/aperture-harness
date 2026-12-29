@@ -914,6 +914,7 @@ export function createGatewayStateStore({
       return structuredClone(previous);
     }
     doc.latestPlanSweepCard = {
+      ...previous,
       ...card,
       cardId: 'plan-sweep',
       proposalRevision: (previous?.proposalRevision ?? 0) + 1,

@@ -87,7 +87,6 @@ export function createGatewayHub({
 
   const ownsArtifactStore = !artifactStore && Boolean(artifactStoreDir);
   const activeArtifactStore = artifactStore || (artifactStoreDir ? openArtifactStore(artifactStoreDir) : null);
-  const activeWorkingWiki = workingWiki || (workingWikiDir ? openWorkingWiki(workingWikiDir) : null);
   const defaultAskDecisionHostFn = async ({ task, payload, actor = null, stateless, transcript }) => {
     const callerActor = actor || { principal: hubMachineId, roles: ['admin'] };
     const allowedByActor = (machineId) => {
@@ -194,18 +193,16 @@ export function createGatewayHub({
       ? (card) => activeStateStore.publishPromotionNomination(card)
       : null),
   });
-  let lazyWorkingWiki = activeWorkingWiki;
-  let lazyKnowledgeDistiller = knowledgeDistiller || (activeWorkingWiki ? makeDistiller(activeWorkingWiki) : null);
+  let lazyKnowledgeDistiller = knowledgeDistiller;
   const derivedWikiDir = workingWikiDir || (statePath ? `${statePath}.working-wiki` : (activeStateStore?.statePath ? `${activeStateStore.statePath}.working-wiki` : null));
   function getEffectiveKnowledgeDistiller() {
     if (lazyKnowledgeDistiller) return lazyKnowledgeDistiller;
-    if (!derivedWikiDir) return null;
+    if (!workingWiki && !derivedWikiDir) return null;
     try {
-      lazyWorkingWiki = openWorkingWiki(derivedWikiDir);
-      lazyKnowledgeDistiller = makeDistiller(lazyWorkingWiki);
+      lazyKnowledgeDistiller = makeDistiller(workingWiki || openWorkingWiki(derivedWikiDir));
       return lazyKnowledgeDistiller;
     } catch (err) {
-      if (typeof onStateError === 'function') onStateError(err, { subsystem: 'working-wiki' });
+      reportStateError(err, { subsystem: 'working-wiki' });
       return null;
     }
   }
