@@ -1465,6 +1465,8 @@ export function createGatewayHub({
                   policy: statePolicy,
                   isAutonomyPaused: () => Boolean(readLiveRecoveryState()?.unattendedAutonomyPaused),
                   backupOptions: () => ({
+                    computePoolStore: activeComputePoolStore,
+                    computePoolStorePath,
                     routinesStore: activeRoutinesStore, routinesStorePath: resolvedRoutinesPath,
                     forumStore: activeForumStore, forumStorePath: resolvedForumPath,
                   }),

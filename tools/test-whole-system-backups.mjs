@@ -8,11 +8,12 @@ import { after, before, describe, test } from 'node:test';
 import { spawnSync } from 'node:child_process';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { openArtifactStore } from '../modules/gateway/artifact-store.mjs';
+import { openComputePoolStore } from '../modules/gateway/compute-pools.mjs';
 import { openWorkingWiki } from '../modules/gateway/working-wiki.mjs';
 import { openForumStore } from '../modules/gateway/forum-store.mjs';
 import { openRoutinesAndInboxStore } from '../modules/gateway/routines-and-inbox.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
-import { createGatewayStateStore, resumeGuardPath } from '../modules/gateway/state-store.mjs';
+import { createGatewayStateStore, restoreGatewayStateBackup, resumeGuardPath } from '../modules/gateway/state-store.mjs';
 import { fileSource } from '../modules/gateway/backup-stream.mjs';
 import { dispatchStateRpc } from '../modules/gateway/state-service.mjs';
 import { createControlPlane } from '../modules/gateway/control-api.mjs';
@@ -581,6 +582,70 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
       await resumeRestoredAutonomy({ recoveryStatePath, applyLiveResume: ctx => hub.stateStore.applyRecoveryResume(ctx) });
       assert.equal((await check()).result.allowed, true);
     } finally { await hub.close(); }
+  });
+
+  test('[os-boundary] Gateway and encrypted backups restore compute reservations, lease fences, and relocation evidence', async () => {
+    const dir = makeTmp('compute-backup-');
+    const statePath = join(dir, 'state.json');
+    const state = createGatewayStateStore({ statePath });
+    const sourcePath = `${statePath}.compute-pools.sqlite`;
+    const pools = openComputePoolStore(sourcePath);
+    const backupKey = randomBytes(32);
+    let backup;
+    let pending;
+    let active;
+    let custody;
+    try {
+      pools.upsertProfile({ profileId: 'cloud', tier: 'C', estimatedCostUsd: 7, quota: { budgetLimitUsd: 7 } });
+      ({ intent: pending } = await pools.provisionCompute({
+        profileId: 'cloud', idempotencyKey: 'cloud-create',
+        driver: { create: async () => ({ status: 'pending-create' }) },
+      }));
+      pools.registerInstance({ instanceId: 'leased', workspacePath: '/workspaces/leased' });
+      ({ lease: active } = await pools.acquireExclusiveLease({ instanceId: 'leased', ownerId: 'owner' }));
+      pools.registerInstance({ instanceId: 'relocated', workspacePath: '/workspaces/relocated' });
+      const { lease } = await pools.acquireExclusiveLease({ instanceId: 'relocated', ownerId: 'owner' });
+      ({ custodyId: custody } = await pools.releaseLease({ leaseId: lease.leaseId, dirtyState: 'dirty' }));
+      await pools.settleSubVenueCustody(custody, {
+        verifyCustody: async () => ({ relocated: true, relocationRef: 'retained-worktree-01' }),
+      });
+      backup = state.createBackup('compute');
+    } finally {
+      state.close();
+    }
+    const archivePath = join(dir, 'compute.apbk');
+    try {
+      assert.ok(existsSync(`${sourcePath}-wal`), 'Both snapshots must include committed WAL data');
+      const archive = await createWholeSystemBackup({ backupKey, tier1: { statePath }, outputPath: archivePath });
+      assert.ok(archive.manifest.compute.sizeBytes > 0);
+      pools.upsertProfile({ profileId: 'cloud', quota: { budgetLimitUsd: 70 } });
+    } finally {
+      pools.close();
+    }
+    assert.equal(backup.computeBackupPath, `${backup.backupPath}.compute-pools.sqlite`);
+    const incomplete = join(dir, 'incomplete.json');
+    writeFileSync(incomplete, readFileSync(backup.backupPath));
+    assert.throws(() => restoreGatewayStateBackup({ backupPath: incomplete, statePath: join(dir, 'incomplete-restore.json') }),
+      { code: 'incomplete-backup' });
+    const local = restoreGatewayStateBackup({ backupPath: backup.backupPath, statePath: join(dir, 'restored.json') });
+    const whole = await restoreWholeSystemBackup({ backupKey, archivePath, targetDir: join(dir, 'restored') });
+    assert.equal(whole.paths.computePoolStorePath, `${whole.paths.tier1Path}.compute-pools.sqlite`);
+    for (const path of [local.computePoolStorePath, whole.paths.computePoolStorePath]) {
+      const restored = openComputePoolStore(path);
+      try {
+        assert.equal(restored.getProfile('cloud').quota.budgetLimitUsd, 7);
+        assert.deepEqual(restored.listIntents()[0], pending);
+        assert.equal(restored.verifyLeaseHandle(active).valid, true);
+        assert.equal(restored.getCustody(custody).relocationRef, 'retained-worktree-01');
+        const blocked = await restored.provisionCompute({
+          profileId: 'cloud', idempotencyKey: 'new-key',
+          driver: { create: () => assert.fail('Restored budget must prevent a new create') },
+        });
+        assert.equal(blocked.reason, 'budget-exhausted');
+      } finally {
+        restored.close();
+      }
+    }
   });
 
   describe('Forum and CAS backup coordination', () => {

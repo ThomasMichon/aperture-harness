@@ -16,6 +16,7 @@ import {
 import { createAhpControlOps } from './state-ahp.mjs';
 import { createWorkRoutingOps } from './state-work.mjs';
 import { snapshotForumDatabase } from './forum-store.mjs';
+import { snapshotComputeDatabase } from './compute-snapshot.mjs';
 
 export const GATEWAY_STATE_SCHEMA_VERSION = SUPPORTED_STATE_SCHEMA_VERSION;
 export const COLLECTIONS = Object.freeze([
@@ -40,11 +41,12 @@ export class StateStoreError extends Error {
   }
 }
 
-export function restoreGatewayStateBackup({ backupPath, statePath, forumStorePath, routinesStorePath }) {
+export function restoreGatewayStateBackup({ backupPath, statePath, forumStorePath, routinesStorePath, computePoolStorePath }) {
   backupPath = resolve(backupPath);
   statePath = resolve(statePath);
   forumStorePath = forumStorePath ? resolve(forumStorePath) : `${statePath}.forum.sqlite`;
   routinesStorePath = routinesStorePath ? resolve(routinesStorePath) : `${statePath}.routines.sqlite`;
+  computePoolStorePath = computePoolStorePath ? resolve(computePoolStorePath) : `${statePath}.compute-pools.sqlite`;
   assertNotSymlink(backupPath, 'backup file');
   const saved = JSON.parse(readFileSync(backupPath, 'utf8').replace(/^\uFEFF/u, ''));
   if (!isPlainObject(saved) || !Number.isInteger(saved.schemaVersion)
@@ -64,13 +66,21 @@ export function restoreGatewayStateBackup({ backupPath, statePath, forumStorePat
   if (gatewayBackup?.routinesSnapshot === true && !hasRoutines) {
     throw new StateStoreError('incomplete-backup', 'The Routines SQLite snapshot must accompany this Gateway state backup');
   }
+  const computeBackupPath = `${backupPath}.compute-pools.sqlite`;
+  assertNotSymlink(computeBackupPath, 'Compute backup file');
+  const hasCompute = existsSync(computeBackupPath);
+  if (gatewayBackup?.computeSnapshot === true && !hasCompute) {
+    throw new StateStoreError('incomplete-backup', 'The compute SQLite snapshot must accompany this Gateway state backup');
+  }
   const lockOwnerId = randomUUID();
   const lockPath = acquireExclusiveStoreLock(statePath, lockOwnerId);
   let restoredForum = false;
   let restoredRoutines = false;
+  let restoredCompute = false;
   try {
     for (const path of [statePath, forumStorePath, `${forumStorePath}-wal`, `${forumStorePath}-shm`, `${forumStorePath}-journal`,
-      routinesStorePath, `${routinesStorePath}-wal`, `${routinesStorePath}-shm`, `${routinesStorePath}-journal`]) {
+      routinesStorePath, `${routinesStorePath}-wal`, `${routinesStorePath}-shm`, `${routinesStorePath}-journal`,
+      ...['', '-wal', '-shm', '-journal'].map(suffix => `${computePoolStorePath}${suffix}`)]) {
       if (lstatSync(path, { throwIfNoEntry: false })) throw new StateStoreError('conflict', 'Restore requires fresh Gateway state and SQLite paths');
     }
     if (hasForum) {
@@ -82,11 +92,18 @@ export function restoreGatewayStateBackup({ backupPath, statePath, forumStorePat
       if (!snapshotRoutinesDatabase(routinesBackupPath, routinesStorePath)) throw new StateStoreError('incomplete-backup', 'Routines snapshot disappeared');
       restoredRoutines = true;
     }
+    if (hasCompute) {
+      mkdirSync(dirname(computePoolStorePath), { recursive: true, mode: 0o700 });
+      if (!snapshotComputeDatabase(computeBackupPath, computePoolStorePath)) throw new StateStoreError('incomplete-backup', 'Compute snapshot disappeared');
+      restoredCompute = true;
+    }
     writeExclusiveFileAtomic(statePath, state, 0o600);
-    return { statePath, ...(restoredForum ? { forumStorePath } : {}), ...(restoredRoutines ? { routinesStorePath } : {}), revision: state.revision };
+    return { statePath, ...(restoredForum ? { forumStorePath } : {}), ...(restoredRoutines ? { routinesStorePath } : {}),
+      ...(restoredCompute ? { computePoolStorePath } : {}), revision: state.revision };
   } catch (err) {
     if (restoredForum) rmSync(forumStorePath, { force: true });
     if (restoredRoutines) rmSync(routinesStorePath, { force: true });
+    if (restoredCompute) rmSync(computePoolStorePath, { force: true });
     throw err;
   } finally {
     releaseExclusiveStoreLock(statePath, lockPath, lockOwnerId);
@@ -715,7 +732,7 @@ export function createGatewayStateStore({
     }
   }
 
-  function writeBackupSnapshot(sourceDoc, tag, { forumSnapshot, routinesSnapshot, checkLease = () => {} } = {}) {
+  function writeBackupSnapshot(sourceDoc, tag, { forumSnapshot, routinesSnapshot, computeSnapshot, checkLease = () => {} } = {}) {
     if (!resolvedBackupDir) return null;
     const base = resolvedPath ? basename(resolvedPath, '.json') : 'gateway-state';
     const stamp = new Date(nowMs()).toISOString().replaceAll(/[:.]/gu, '-');
@@ -725,18 +742,24 @@ export function createGatewayStateStore({
     assertNotSymlink(resolvedBackupDir, 'directory');
     const forumBackupPath = forumSnapshot ? `${outPath}.forum.sqlite` : null;
     const routinesBackupPath = routinesSnapshot ? `${outPath}.routines.sqlite` : null;
+    const computeBackupPath = computeSnapshot ? `${outPath}.compute-pools.sqlite` : null;
     try {
       if (forumSnapshot) forumSnapshot(forumBackupPath);
       const savedRoutines = routinesSnapshot ? routinesSnapshot(routinesBackupPath) !== false : false;
+      if (computeSnapshot && computeSnapshot(computeBackupPath) === false) {
+        throw new StateStoreError('incomplete-backup', 'Compute store disappeared during Gateway backup');
+      }
       checkLease();
-      writeFileFn(outPath, forumSnapshot || savedRoutines ? { ...sourceDoc, gatewayBackup: {
+      writeFileFn(outPath, forumSnapshot || savedRoutines || computeSnapshot ? { ...sourceDoc, gatewayBackup: {
         ...(forumSnapshot ? { forumSnapshot: true } : {}), ...(savedRoutines ? { routinesSnapshot: true } : {}),
+        ...(computeSnapshot ? { computeSnapshot: true } : {}),
       } } : sourceDoc, 0o600);
       checkLease();
     } catch (err) {
       rmSync(outPath, { force: true });
       if (forumBackupPath) rmSync(forumBackupPath, { force: true });
       if (routinesBackupPath) rmSync(routinesBackupPath, { force: true });
+      if (computeBackupPath) rmSync(computeBackupPath, { force: true });
       throw err;
     }
     return outPath;
@@ -1143,6 +1166,8 @@ export function createGatewayStateStore({
   function createBackup(reason = 'manual', {
     routinesStore = null,
     routinesStorePath = resolvedPath ? `${resolvedPath}.routines.sqlite` : null,
+    computePoolStore = null,
+    computePoolStorePath = resolvedPath ? `${resolvedPath}.compute-pools.sqlite` : null,
     forumStore = null,
     forumStorePath = null,
   } = {}) {
@@ -1157,11 +1182,15 @@ export function createGatewayStateStore({
         : source && existsSync(source) ? path => snapshotForumDatabase(source, path) : null;
       const routinesSnapshot = routinesStore ? path => routinesStore.snapshot(path)
         : routinesStorePath && existsSync(routinesStorePath) ? path => snapshotRoutinesDatabase(routinesStorePath, path) : null;
-      const backupPath = writeBackupSnapshot(doc, `backup-${reason}`, { forumSnapshot, routinesSnapshot, checkLease });
+      if (computePoolStorePath && computePoolStorePath !== ':memory:') assertNotSymlink(computePoolStorePath, 'Compute SQLite state file');
+      const computeSnapshot = computePoolStore ? path => computePoolStore.snapshot(path)
+        : computePoolStorePath && existsSync(computePoolStorePath) ? path => snapshotComputeDatabase(computePoolStorePath, path) : null;
+      const backupPath = writeBackupSnapshot(doc, `backup-${reason}`, { forumSnapshot, routinesSnapshot, computeSnapshot, checkLease });
       return {
         backupPath,
         ...(forumSnapshot ? { forumBackupPath: `${backupPath}.forum.sqlite` } : {}),
         ...(routinesSnapshot && existsSync(`${backupPath}.routines.sqlite`) ? { routinesBackupPath: `${backupPath}.routines.sqlite` } : {}),
+        ...(computeSnapshot ? { computeBackupPath: `${backupPath}.compute-pools.sqlite` } : {}),
         schemaVersion: doc.schemaVersion, revision: doc.revision, createdAt: currentIso(),
       };
     };

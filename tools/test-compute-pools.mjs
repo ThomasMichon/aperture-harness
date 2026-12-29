@@ -1556,6 +1556,7 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     let processPresent = true;
     const command = args => args[0] === '--remote=false' ? args[1] : args[0];
     const run = t.mock.fn(async (_engine, args) => {
+      if (command(args) === 'image') return { stdout: '[]' };
       if (command(args) === 'run') {
         assert.ok(args.includes('--pull=never'));
         assert.ok(args.includes('--network=none'));
@@ -1609,6 +1610,7 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     let name;
     let correlationId;
     const run = t.mock.fn(async (_engine, args) => {
+      if (args[0] === 'image') return { stdout: '[]' };
       if (args[0] === 'run') {
         name = args[args.indexOf('--name') + 1];
         correlationId = args[args.indexOf('--label') + 1].split('=')[1];
@@ -1688,9 +1690,14 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     const profileId = 'recover-oci';
     pools.upsertProfile({ profileId, engine: 'podman', image: 'example.org/image:tag' });
     let missingEngine = false;
+    let imageMissing = true;
     let launched = false;
     const run = t.mock.fn(async (_engine, args) => {
       if (missingEngine) throw Object.assign(new Error('missing binary'), { code: 'ENOENT' });
+      if (args.includes('image')) {
+        if (imageMissing) throw Object.assign(new Error('image not loaded'), { stderr: 'no such image' });
+        return { stdout: '[]' };
+      }
       if (args.includes('run')) {
         launched = true;
         throw new Error('lost launch response');
@@ -1709,6 +1716,10 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     const [unsent] = pools.listIntents({ status: 'confirmed-absent' });
     assert.ok(unsent);
     missingEngine = false;
+    await assert.rejects(pools.provisionCompute(request), { code: 'image-unavailable' });
+    assert.equal(launched, false);
+    assert.equal(pools.listIntents({ profileId })[0].status, 'confirmed-absent');
+    imageMissing = false;
     await assert.rejects(pools.provisionCompute(request), { code: 'driver-failed' });
     const replay = await pools.provisionCompute(request);
     assert.equal(launched, true);
@@ -2799,6 +2810,24 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     assert.equal((await store.acquireSubVenueLease(second)).lease.assignedPort, lease.assignedPort);
   });
 
+  test('sub-venue binding validation rejects compact signed credentials before reserving or calling the provider', async t => {
+    const pools = openComputePoolStore();
+    t.after(() => pools.close());
+    const instanceId = 'binding-check';
+    pools.registerInstance({ instanceId });
+    const createSubVenue = t.mock.fn(async () => ({ status: 'ready' }));
+    const encode = value => Buffer.from(JSON.stringify(value)).toString('base64url');
+    const accountBinding = `${encode({ alg: 'HS256' })}.${encode({ sub: 'sample-principal' })}.${'x'.repeat(43)}`;
+    const request = { instanceId, ownerId: 'owner', threadId: 'thread', idempotencyKey: 'binding-key', createSubVenue };
+    await assert.rejects(pools.acquireSubVenueLease({ ...request, accountBinding }), {
+      code: 'invalid-input', message: /Vault binding ID/u,
+    });
+    assert.equal(createSubVenue.mock.callCount(), 0);
+    assert.deepEqual(pools.listActiveLeases(instanceId), []);
+    await pools.acquireSubVenueLease({ ...request, accountBinding: 'vault:github/team' });
+    assert.equal(createSubVenue.mock.calls[0].arguments[0].accountBinding, 'vault:github/team');
+  });
+
   test('caller-reported cleanliness never releases shared custody without provider verification', async t => {
     const pools = openComputePoolStore();
     t.after(() => pools.close());
@@ -2838,6 +2867,9 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
         },
       });
       assert.equal(verified.status, 'settled');
+      assert.equal(verified.relocationRef, 'retained-worktree-01');
+      assert.equal(pools.getCustody(lease.custodyId).relocationRef, 'retained-worktree-01');
+      assert.equal((await pools.settleSubVenueCustody(lease.custodyId)).relocationRef, 'retained-worktree-01');
       assert.equal((await pools.acquireExclusiveLease({ instanceId: name, ownerId: request.ownerId })).lease.status, 'active');
     }
   });

@@ -3,7 +3,8 @@ import { chmodSync, closeSync, existsSync, mkdirSync, openSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname } from 'node:path';
 import { assertTreeContainsNoSecrets } from './blueprint.mjs';
-import { StateStoreError } from './state-store.mjs';
+import { COMPUTE_POOL_SCHEMA_VERSION, snapshotComputeConnection } from './compute-snapshot.mjs';
+import { assertNoInterruptedRestore, StateStoreError } from './state-store.mjs';
 
 let cachedDatabaseSync = null;
 function loadDatabaseSync() {
@@ -32,7 +33,7 @@ function loadDatabaseSync() {
 //        process lifetimes, per-operation Vault binding; blocks in-place exclusive upgrade while
 //        siblings are attached, running, or hold unsettled dirty custody).
 
-export const COMPUTE_POOL_SCHEMA_VERSION = 1;
+export { COMPUTE_POOL_SCHEMA_VERSION };
 
 const ALLOWED_TIERS = new Set(['A', 'B', 'C']);
 const UNRESOLVED_INTENT_STATUSES = ['pending-create', 'awaiting-interactive', 'billing-exception', 'cleaning-up'];
@@ -78,6 +79,9 @@ function assertSafeVaultBinding(val, label = 'accountBinding') {
     throw makeError('invalid-input', `${label} must be a non-empty Aperture Vault binding reference`);
   }
   const trimmed = val.trim();
+  try { assertTreeContainsNoSecrets(trimmed, label); } catch {
+    throw makeError('invalid-input', `Invalid ${label}: credentials must be referenced by Vault binding ID`);
+  }
   if (RAW_SECRET_RE.test(trimmed) || trimmed.includes('..') || trimmed.includes('://') || !SAFE_VAULT_BINDING_RE.test(trimmed)) {
     throw makeError('invalid-input', `Invalid ${label}: expected Vault binding ID (e.g. vault:github/personal)`);
   }
@@ -128,6 +132,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
   onEvent = null,
 } = {}) {
   if (dbPath !== ':memory:') {
+    assertNoInterruptedRestore(dbPath);
     mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
     if (!existsSync(dbPath) && process.platform !== 'win32') {
       try { const fd = openSync(dbPath, 'wx', 0o600); closeSync(fd); } catch {}
@@ -221,6 +226,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
       thread_id TEXT NOT NULL,
       repo_key TEXT,
       workspace_path TEXT NOT NULL,
+      relocation_ref TEXT,
       dirty_state TEXT NOT NULL DEFAULT 'clean',
       status TEXT NOT NULL DEFAULT 'active',
       updated_at TEXT NOT NULL
@@ -236,6 +242,16 @@ export function openComputePoolStore(dbPath = ':memory:', {
 
     if (!existingVer) {
       db.prepare('INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)').run('schemaVersion', String(COMPUTE_POOL_SCHEMA_VERSION));
+    }
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      if (!db.prepare('PRAGMA table_info(subvenue_custody)').all().some(column => column.name === 'relocation_ref')) {
+        db.exec('ALTER TABLE subvenue_custody ADD COLUMN relocation_ref TEXT');
+      }
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
     }
   } catch (err) {
     try { db.close(); } catch {}
@@ -1337,6 +1353,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
       threadId: r.thread_id,
       repoKey: r.repo_key,
       workspacePath: r.workspace_path || null,
+      relocationRef: r.relocation_ref || null,
       dirtyState: r.dirty_state,
       status: r.status,
       updatedAt: r.updated_at,
@@ -1401,6 +1418,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
       threadId: r.thread_id,
       repoKey: r.repo_key,
       workspacePath: r.workspace_path || null,
+      relocationRef: r.relocation_ref || null,
       dirtyState: r.dirty_state,
       status: r.status,
       updatedAt: r.updated_at,
@@ -1970,7 +1988,8 @@ export function openComputePoolStore(dbPath = ':memory:', {
     const id = assertSafeId(custodyId, 'custodyId');
     const custody = getCustody(id);
     if (!custody) throw makeError('not-found', `Sub-venue custody not found: ${id}`);
-    if (custody.status === 'settled') return { custodyId: id, status: 'settled', alreadySettled: true };
+    const replay = current => ({ custodyId: id, status: 'settled', alreadySettled: true, relocationRef: current.relocationRef });
+    if (custody.status === 'settled') return replay(custody);
     const lease = custody.leaseId ? getLease(custody.leaseId) : null;
     if (custody.status !== 'unsettled-dirty' || lease?.status !== 'released' || typeof verifyCustody !== 'function') {
       throw makeError('custody-unverified', 'Dirty workspace custody requires verification by the creating compute provider');
@@ -1979,20 +1998,21 @@ export function openComputePoolStore(dbPath = ':memory:', {
       custodyId: id, instanceId: custody.instanceId, leaseId: lease.leaseId,
       fenceToken: lease.fenceToken, incarnation: lease.incarnation, workspacePath: custody.workspacePath,
     }));
-    const verified = (custody.workspacePath !== null && evidence?.workspaceClean === true)
-      || (evidence?.relocated === true && typeof evidence.relocationRef === 'string' && evidence.relocationRef.trim());
+    const relocationRef = evidence?.relocated === true && typeof evidence.relocationRef === 'string'
+      ? evidence.relocationRef.trim() || null : null;
+    const verified = (custody.workspacePath !== null && evidence?.workspaceClean === true) || relocationRef;
     if (!verified) throw makeError('custody-unverified', 'The provider did not verify cleanup or durable relocation');
     return transaction(() => {
       const current = getCustody(id);
-      if (current?.status === 'settled') return { custodyId: id, status: 'settled', alreadySettled: true };
+      if (current?.status === 'settled') return replay(current);
       if (JSON.stringify(current) !== JSON.stringify(custody)) {
         throw makeError('conflict', 'Workspace custody changed during verification; retry settlement');
       }
       const nowIso = currentIso();
-      const updated = db.prepare("UPDATE subvenue_custody SET dirty_state = 'clean', status = 'settled', updated_at = ? WHERE custody_id = ?")
-        .run(nowIso, id);
+      const updated = db.prepare("UPDATE subvenue_custody SET dirty_state = 'clean', status = 'settled', relocation_ref = ?, updated_at = ? WHERE custody_id = ?")
+        .run(relocationRef, nowIso, id);
       if (!updated.changes) throw makeError('not-found', `Sub-venue custody not found: ${id}`);
-      return { custodyId: id, status: 'settled', reason, settledAt: nowIso };
+      return { custodyId: id, status: 'settled', reason, settledAt: nowIso, relocationRef };
     }, assertWritable);
   }
 
@@ -2002,6 +2022,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
 
   return {
     schemaVersion: COMPUTE_POOL_SCHEMA_VERSION,
+    snapshot: target => snapshotComputeConnection(db, target),
     upsertProfile,
     getProfile,
     listProfiles,

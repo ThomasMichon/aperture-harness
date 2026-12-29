@@ -133,6 +133,17 @@ export function createLocalOciDriver({ engine, machineId, assertWritable, podman
       try {
         name = nameFor(correlationId);
         existing = await lookupByCorrelation({ correlationId });
+        if (!existing.exists) {
+          try {
+            await command(['image', 'inspect', image]);
+          } catch (err) {
+            if (err instanceof StateStoreError) throw err;
+            if (/\b(?:no such (?:image|object)|image not known|image not found)\b/iu.test(err.stderr || '')) {
+              throw new StateStoreError('image-unavailable', 'Preload the pinned compute image before provisioning');
+            }
+            throw new StateStoreError('driver-failed', `The ${engine} runtime could not verify the pinned compute image`);
+          }
+        }
       } catch (err) {
         throw new ComputeCreateNotSentError(err);
       }
