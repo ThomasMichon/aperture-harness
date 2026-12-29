@@ -51,12 +51,18 @@ function applySubmittedBlockingFlags(threads, reviewId, anchors) {
   return threads.map(thread => flags.has(thread.threadId) ? { ...thread, blocking: flags.get(thread.threadId) } : thread);
 }
 
+function gitHubCloudApiOrigin(repo) {
+  if (repo.host.endsWith('.ghe.com') || (repo.host === 'github.com' && !repo.port && repo.scheme !== 'http')) {
+    return `https://api.${repo.host}`;
+  }
+  return null;
+}
+
 function buildApiBaseUrl(repo) {
   const scheme = repo.scheme === 'http' ? 'http' : 'https';
   const portPart = repo.port ? `:${repo.port}` : '';
   if (repo.forgeKind === 'github') {
-    if (repo.host === 'github.com' && !repo.port && scheme === 'https') return 'https://api.github.com';
-    return `${scheme}://${repo.host}${portPart}/api/v3`;
+    return gitHubCloudApiOrigin(repo) || `${scheme}://${repo.host}${portPart}/api/v3`;
   }
   if (repo.forgeKind === 'ado') {
     return `${scheme}://${repo.host}${portPart}/${encodeURIComponent(repo.org)}/${encodeURIComponent(repo.project)}/_apis/git/repositories/${encodeURIComponent(repo.repo)}`;
@@ -68,7 +74,8 @@ function buildApiBaseUrl(repo) {
 function buildGitHubGraphqlUrl(repo) {
   const scheme = repo.scheme === 'http' ? 'http' : 'https';
   const portPart = repo.port ? `:${repo.port}` : '';
-  if (repo.host === 'github.com' && !repo.port && scheme === 'https') return 'https://api.github.com/graphql';
+  const cloud = gitHubCloudApiOrigin(repo);
+  if (cloud) return `${cloud}/graphql`;
   return `${scheme}://${repo.host}${portPart}/api/graphql`;
 }
 
@@ -495,6 +502,7 @@ function computeNormalizedPr({
   const idInfo = normalizePrId(repo, number);
   const normState = merged ? 'merged' : (String(state).toLowerCase() === 'closed' || String(state).toLowerCase() === 'abandoned' ? 'closed' : 'open');
   const normChecks = (Array.isArray(checks) ? checks : []).map(c => ({
+    ...(c.checkId ? { checkId: String(c.checkId) } : {}),
     name: String(c.name || 'check'),
     status: normalizeCheckState(c.status || c.conclusion || c.state),
     required: Boolean(c.required),
@@ -850,6 +858,7 @@ function createGitHubAdapter({ fetchFn = globalThis.fetch, accountBindings = {},
       // GitHub's combined-status endpoint returns the current status for each context.
       const checks = [
         ...checkRunsRaw.map(c => ({
+          ...(hasNativeId(c) ? { checkId: `gh-run:${c.id}` } : {}),
           name: c.name,
           status: c.status === 'completed' && c.conclusion ? c.conclusion : 'pending',
           required: required.has(c.name),
@@ -857,6 +866,7 @@ function createGitHubAdapter({ fetchFn = globalThis.fetch, accountBindings = {},
           url: c.html_url || null,
         })),
         ...latestGitHubStatuses(commitStatusesRaw).map(s => ({
+          checkId: `gh-status:${s.context || s.name || 'commit-status'}`,
           name: s.context || s.name || 'commit-status',
           status: s.state || s.status || 'pending',
           required: required.has(s.context || s.name || 'commit-status'),
@@ -866,7 +876,7 @@ function createGitHubAdapter({ fetchFn = globalThis.fetch, accountBindings = {},
       ];
       const reported = new Set(checks.map(check => check.name));
       for (const name of required) {
-        if (!reported.has(name)) checks.push({ name, status: 'pending', required: true, requiredByForge: requiredByForge.has(name), url: null });
+        if (!reported.has(name)) checks.push({ checkId: `gh-missing:${name}`, name, status: 'pending', required: true, requiredByForge: requiredByForge.has(name), url: null });
       }
       const reviews = reviewsRaw.map(r => ({
         reviewId: String(r.id),
@@ -1126,7 +1136,15 @@ function createAdoAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, re
         body: '',
         submittedAt: raw.closedDate || raw.creationDate,
       }));
-    const checks = (Array.isArray(statusesRaw) ? statusesRaw : []).map(s => ({
+    const latest = new Map();
+    for (const status of statusesRaw) {
+      const key = JSON.stringify([status.context?.genre || '', status.context?.name || status.description || 'ado-status']);
+      const prior = latest.get(key);
+      const byDate = (Date.parse(status.creationDate) - Date.parse(prior?.creationDate)) || 0;
+      if (!prior || byDate > 0 || (byDate === 0 && Number(status.id) > Number(prior.id))) latest.set(key, status);
+    }
+    const checks = [...latest].map(([context, s]) => ({
+      checkId: `ado-status:${context}`,
       name: s.context?.name || s.description || 'ado-status',
       status: s.state || 'pending',
       required: Boolean(s.required),
@@ -1474,6 +1492,7 @@ function createGiteaAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, 
       }
     }
     const checks = [...latestStatusByContext.values()].map(s => ({
+      checkId: `gt-status:${s.context || s.name || 'commit-status'}`,
       name: s.context || 'gitea-status',
       status: s.status || s.state || 'pending',
       required: Boolean(s.required),
@@ -1642,7 +1661,22 @@ function createGiteaAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, 
       }
       const { headers } = authContextFor(repo, explicitBinding);
       const base = buildApiBaseUrl(repo);
-      await requestJson(fetchFn, `${base}/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.repo)}/pulls/${number}`, { headers });
+      const root = `${base}/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.repo)}`;
+      const inline = /^gt-rev-thr-(\d+)$/u.exec(threadId);
+      if (inline) {
+        try {
+          const { status } = await requestJsonWithMeta(fetchFn, `${root}/pulls/comments/${inline[1]}/${resolved ? 'resolve' : 'unresolve'}`, {
+            method: 'POST', headers,
+          });
+          if (status !== 204) {
+            throw Object.assign(new Error('Gitea did not confirm the requested thread resolution'), { code: 'forge-invalid-response' });
+          }
+          return { threadId, resolved: Boolean(resolved) };
+        } catch (err) {
+          if (![404, 405, 501].includes(err?.status)) throw err;
+        }
+      }
+      await requestJson(fetchFn, `${root}/pulls/${number}`, { headers });
       // Normalized fallback persisted by stable threadId in Gateway store when Gitea lacks native thread resolution.
       return { threadId, resolved: Boolean(resolved), fallbackNormalized: true };
     },

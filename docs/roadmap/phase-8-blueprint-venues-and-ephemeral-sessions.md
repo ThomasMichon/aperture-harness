@@ -38,7 +38,7 @@ Version 1 Blueprints can still load legacy references such as `vault:github/pers
 For repeat-safe PR creation, comments, and reviews, supply an `idempotencyKey`. On a lost response, retry with the same key: Gateway looks for the original write on the forge rather than submitting it again. If Gateway cannot confirm the result, it reports `forge-write-unconfirmed`; do not switch to a new key until you confirm the previous write did not take effect.
 Gateway also treats a response without the expected native write ID as unconfirmed. If recovery finds the PR already merged or closed, it does not open a new ownership claim.
 
-Gateway saves resolution locally for GitHub discussions and for Gitea threads without native resolution. This requires an active PR claim, permission to manage that claim, and Vault access to the pull request. GitHub inline review threads still use native resolution.
+Gateway uses native resolution for GitHub inline review threads and on Gitea instances that support it. Gateway saves resolution locally for GitHub discussions and for Gitea threads without native resolution. Local resolution requires an active PR claim, permission to manage that claim, and Vault access to the pull request.
 
 ### 8.3 — Tiered Compute Provisioning & Managed Container/Codespace Reuse Pools
 - Implement Tier A (1-call worktrees & declared OCI containers), Tier B (quota/permission-gated cloud Linux dev-environment drivers), and Tier C (guided programmatic wrappers for interactive cloud VMs recording creation intent, budget, expiry, and provider correlation in Gateway **before** calling billable providers, with crash reconciliation and billing-exception surfacing).

@@ -91,13 +91,13 @@ function normalizeSchemeOption(rawScheme, fallback = 'https') {
   const s = String(rawScheme || fallback).trim().toLowerCase().replace(/:$/u, '');
   if (s === 'http' || s === 'https') return s;
   if (s === 'ssh') return 'https';
-  throw new Error(`Unsupported repository transport scheme: "${String(rawScheme)}"`);
+  throw new Error('Unsupported repository transport scheme');
 }
 
 function normalizeTransportScheme(rawScheme, fallback = 'https') {
   const s = String(rawScheme || fallback).trim().toLowerCase().replace(/:$/u, '');
   if (s === 'http' || s === 'https' || s === 'ssh') return s;
-  throw new Error(`Unsupported repository transport scheme: "${String(rawScheme)}"`);
+  throw new Error('Unsupported repository transport scheme');
 }
 
 /**
@@ -127,7 +127,7 @@ export function normalizeForgeRepo(input, {
   if (typeof input === 'object' && !Array.isArray(input)) {
     const forgeKind = String(input.forgeKind || defaultForgeKind).trim().toLowerCase();
     if (!ALLOWED_FORGE_KINDS.has(forgeKind)) {
-      throw new Error(`Unsupported forgeKind "${forgeKind}" (expected github|ado|gitea)`);
+      throw new Error('Unsupported forgeKind (expected github|ado|gitea)');
     }
     const rawHost = String(input.host || (forgeKind === 'ado' ? 'dev.azure.com' : defaultHost)).trim().toLowerCase();
     if (!SAFE_HOST_RE.test(rawHost)) throw new Error('Invalid forge host');
@@ -135,7 +135,7 @@ export function normalizeForgeRepo(input, {
     const effectiveScheme = normalizeSchemeOption(input.scheme || cloneScheme);
     const rawPort = input.port !== undefined && input.port !== null && input.port !== '' ? Number(input.port) : null;
     if (rawPort !== null && (!Number.isInteger(rawPort) || rawPort < 1 || rawPort > 65535)) {
-      throw new Error(`Invalid forge port: "${String(input.port)}"`);
+      throw new Error('Invalid forge port');
     }
     const defPort = defaultPortForScheme(`${effectiveTransport}:`);
     const portNum = rawPort !== null && (preservePort || rawPort !== defPort) ? rawPort : null;
@@ -211,12 +211,12 @@ export function normalizeForgeRepo(input, {
     const parts = prefixedMatch[3].replace(/\/+$/u, '').split('/').filter(Boolean);
     if (forgeKind === 'ado') {
       if (parts.length !== 3) {
-        throw new Error(`Invalid ADO repoKey "${raw}": expected ado:<host>/<org>/<project>/<repo>`);
+        throw new Error('Invalid ADO repoKey: expected ado:<host>/<org>/<project>/<repo>');
       }
       return normalizeForgeRepo({ forgeKind: 'ado', host: hostPart, port, org: parts[0], project: parts[1], repo: parts[2] }, { cloneScheme, transportScheme: transportScheme || cloneScheme, preservePort: true });
     }
     if (parts.length < 2) {
-      throw new Error(`Invalid ${forgeKind} repoKey "${raw}": expected ${forgeKind}:<host>[/<basePath>]/<owner>/<repo>`);
+      throw new Error(`Invalid ${forgeKind} repoKey: expected ${forgeKind}:<host>[/<basePath>]/<owner>/<repo>`);
     }
     const repo = parts[parts.length - 1];
     const owner = parts[parts.length - 2];
@@ -236,7 +236,7 @@ export function normalizeForgeRepo(input, {
     if (inferredForge === 'ado' && pathParts.length >= 3) {
       return normalizeForgeRepo({ forgeKind: 'ado', host, org: pathParts[0], project: pathParts[1], repo: pathParts[2] }, { cloneScheme, transportScheme: 'ssh' });
     }
-    if (pathParts.length < 2) throw new Error(`Cannot parse SSH repository remote "${raw}"`);
+    if (pathParts.length < 2) throw new Error('Cannot parse SSH repository remote');
     const repo = pathParts[pathParts.length - 1];
     const owner = pathParts[pathParts.length - 2];
     const basePath = pathParts.length > 2 ? pathParts.slice(0, -2).join('/') : null;

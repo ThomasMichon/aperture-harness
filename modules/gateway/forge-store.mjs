@@ -781,6 +781,34 @@ export function openForgeStore(dbPath = ':memory:', {
     return [...nativeThreads, ...pendingThreads];
   }
 
+  const checkFields = new Set(['checkId', 'name', 'status', 'required', 'requiredByForge', 'url']);
+  const reviewFields = new Set(['reviewId', 'author', 'authorKind', 'verdict', 'commitSha', 'body', 'submittedAt']);
+  const threadFields = new Set([
+    'threadId', 'replyTargetId', 'sourceReviewId', 'originalLine', 'kind', 'resolved', 'rawStatus',
+    'path', 'line', 'severity', 'blocking', 'comments', 'fallbackResolved', 'pendingDiscovery',
+  ]);
+  const commentFields = new Set(['commentId', 'author', 'authorKind', 'body', 'createdAt']);
+
+  function mergeSnapshotEntries(previous, incoming, keyOf, authoritativeFields, enrich = (_prior, item) => item) {
+    const byId = new Map();
+    for (const item of Array.isArray(previous) ? previous : []) {
+      const key = keyOf(item);
+      if (key != null) byId.set(key, byId.has(key) ? null : item);
+    }
+    const seen = new Set();
+    for (const item of incoming) {
+      const key = keyOf(item);
+      if (seen.has(key)) byId.delete(key);
+      seen.add(key);
+    }
+    return incoming.map(item => {
+      const prior = byId.get(keyOf(item));
+      if (!prior) return item;
+      const extensions = Object.fromEntries(Object.entries(prior).filter(([key]) => !authoritativeFields.has(key)));
+      return deepMergePreservingUnknown(extensions, enrich(prior, item));
+    });
+  }
+
   function savePrDoc(prDoc, { threadId = null } = {}) {
     assertWritable();
     const existing = db.prepare('SELECT * FROM prs WHERE pr_id = ?').get(prDoc.prId);
@@ -791,10 +819,18 @@ export function openForgeStore(dbPath = ':memory:', {
       schemaVersion: FORGE_SCHEMA_VERSION,
       threadId: effectiveThreadId,
     });
-    // Always replace arrays that represent authoritative normalized state (checks, threads, reviews).
-    if (Array.isArray(prDoc.checks)) merged.checks = prDoc.checks;
-    if (Array.isArray(prDoc.threads)) merged.threads = prDoc.threads;
-    if (Array.isArray(prDoc.reviews)) merged.reviews = prDoc.reviews;
+    if (Array.isArray(prDoc.checks)) {
+      merged.checks = mergeSnapshotEntries(prevDoc.checks, prDoc.checks, check => check.checkId || check.name, checkFields);
+    }
+    if (Array.isArray(prDoc.reviews)) {
+      merged.reviews = mergeSnapshotEntries(prevDoc.reviews, prDoc.reviews, review => review.reviewId, reviewFields);
+    }
+    if (Array.isArray(prDoc.threads)) {
+      merged.threads = mergeSnapshotEntries(prevDoc.threads, prDoc.threads, thread => thread.threadId, threadFields, (prior, thread) => ({
+        ...thread,
+        comments: mergeSnapshotEntries(prior.comments, thread.comments || [], comment => comment.commentId, commentFields),
+      }));
+    }
 
     // Reapply Gateway-persisted fallback thread resolution overrides (e.g. Gitea instances without native resolution).
     const overrides = loadThreadOverrides(merged.prId);
@@ -1033,9 +1069,9 @@ export function openForgeStore(dbPath = ':memory:', {
     const escapePattern = value => decodeReference(value).replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
     const foldPattern = value => escapePattern(value).replace(/[a-z]/giu, letter => `[${letter.toLowerCase()}${letter.toUpperCase()}]`);
     const end = '(?=$|[^A-Za-z0-9_.-]|\\.[gG][iI][tT]\\b|\\.(?=\\s|$))';
-    const scheme = '(?:[A-Za-z][A-Za-z0-9+.-]*://)?';
+    const scheme = '(?:(?:[A-Za-z][A-Za-z0-9+.-]*:)?//)?';
     const bareContent = content.map(text => text.replace(
-      /(?:[a-z][a-z0-9+.-]*:\/\/|(?:github|ado|gitea):|[a-z0-9_.-]+\.[a-z]{2,}[:/])[^\s<>"'`()[\]]+/giu, ' ',
+      /(?:(?:[a-z][a-z0-9+.-]*:)?\/\/|(?:github|ado|gitea):|[a-z0-9_.-]+\.[a-z]{2,}[:/])[^\s<>"'`()[\]]+/giu, ' ',
     ));
     for (const { doc_json: json } of db.prepare("SELECT doc_json FROM repos WHERE visibility <> 'public'").iterate()) {
       const { forgeKind, host, port, basePath, org, project, repo, slug } = JSON.parse(json);
@@ -1586,6 +1622,9 @@ export function openForgeStore(dbPath = ':memory:', {
             assertWritable();
             assertClaim();
             saveThreadOverride(parsed.prId, threadId, Boolean(resolved));
+          } else {
+            db.prepare('DELETE FROM pr_thread_overrides WHERE pr_id = ? AND thread_id = ?').run(parsed.prId, threadId);
+            delete target.fallbackResolved;
           }
         }
 
