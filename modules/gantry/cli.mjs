@@ -442,13 +442,7 @@ export async function main(argv) {
     if (sub === 'backup') {
       const backupKey = resolveKeyFromFlags();
       const keyId = typeof flags['key-id'] === 'string' && flags['key-id'].trim() ? flags['key-id'].trim() : 'vault-backup-primary';
-      const backendKind = typeof flags.backend === 'string' ? flags.backend : 'json';
-      let tier1 = null;
-      if (typeof flags.state === 'string' && flags.state.trim()) {
-        tier1 = backendKind === 'sqlite'
-          ? { backendKind: 'sqlite', sqlitePath: resolve(flags.state.trim()) }
-          : { backendKind: 'json', statePath: resolve(flags.state.trim()) };
-      }
+      const outputPath = typeof flags.out === 'string' && flags.out.trim() ? resolve(flags.out.trim()) : null;
       const sinks = [];
       if (typeof flags.sink === 'string' && flags.sink.trim()) {
         sinks.push({
@@ -456,6 +450,16 @@ export async function main(argv) {
           dir: resolve(flags.sink.trim()),
           ...(flags['max-archives'] ? { maxArchives: Number(flags['max-archives']) } : {}),
         });
+      }
+      if (!outputPath && sinks.length === 0) {
+        throw new Error('gantry gateway backup requires at least one destination (--out <path> and/or --sink <dir>)');
+      }
+      const backendKind = typeof flags.backend === 'string' ? flags.backend : 'json';
+      let tier1 = null;
+      if (typeof flags.state === 'string' && flags.state.trim()) {
+        tier1 = backendKind === 'sqlite'
+          ? { backendKind: 'sqlite', sqlitePath: resolve(flags.state.trim()) }
+          : { backendKind: 'json', statePath: resolve(flags.state.trim()) };
       }
       const res = await createWholeSystemBackup({
         tier1,
@@ -466,7 +470,7 @@ export async function main(argv) {
         releaseVersion: typeof flags['release-version'] === 'string' ? flags['release-version'] : '0.0.0-dev',
         keyId,
         backupKey,
-        outputPath: typeof flags.out === 'string' ? resolve(flags.out) : null,
+        outputPath,
         sinks,
       });
       console.log(JSON.stringify({

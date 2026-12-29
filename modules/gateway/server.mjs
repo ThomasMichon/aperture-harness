@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
 import { createServer as createHttpServer } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
 import {
@@ -38,6 +39,7 @@ export function createGatewayHub({
   stateBackupDir = null,
   artifactStore = null,
   artifactStoreDir = null,
+  recoveryStatePath = null,
   statePolicy = {},
   providerPolicy = {},
   hubMachineId = 'gateway-hub',
@@ -1029,6 +1031,20 @@ export function createGatewayHub({
     });
   }
 
+  function readLiveRecoveryState() {
+    if (!recoveryStatePath || !existsSync(recoveryStatePath)) return null;
+    try {
+      const doc = JSON.parse(readFileSync(recoveryStatePath, 'utf8'));
+      return {
+        ...doc,
+        gatewayStarted: true,
+        interactiveReady: true,
+      };
+    } catch {
+      return null;
+    }
+  }
+
   const requestHandler = (req, res) => {
     Promise.resolve((async () => {
       const reqPath = (req.url || '/').split('?')[0];
@@ -1038,13 +1054,40 @@ export function createGatewayHub({
           res.end(JSON.stringify({ ok: true }));
           return;
         }
+        const liveRecovery = readLiveRecoveryState();
         res.end(JSON.stringify({
           ok: true,
           protocol: PROTOCOL_V1,
           connections: connections.size,
           providers: registrations.size + (builtinStateProvider ? 1 : 0) + (builtinControlProvider ? 1 : 0),
           state: activeStateStore && !activeStateStore.closed ? activeStateStore.summary() : null,
+          ...(liveRecovery ? {
+            recovery: {
+              mode: liveRecovery.mode,
+              interactiveReady: true,
+              unattendedAutonomyPaused: Boolean(liveRecovery.unattendedAutonomyPaused),
+              rpoHuman: liveRecovery.rpoHuman,
+              steeringCard: liveRecovery.steeringCard || null,
+            },
+          } : {}),
         }));
+        return;
+      }
+      if (reqPath === '/api/v1/recovery' && req.method === 'GET') {
+        const authRes = await authenticateHttpActor(req);
+        if (!authRes.ok) {
+          res.writeHead(authRes.status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: 'unauthorized', message: authRes.message }));
+          return;
+        }
+        const liveRecovery = readLiveRecoveryState();
+        if (!liveRecovery) {
+          res.writeHead(404, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: 'not-found', message: 'No active recovery state configured' }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify({ ok: true, recovery: liveRecovery }));
         return;
       }
       if (handleArtifactsHttp && reqPath.startsWith('/api/v1/artifacts')) {

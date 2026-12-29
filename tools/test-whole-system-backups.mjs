@@ -8,6 +8,7 @@ import { after, describe, test } from 'node:test';
 import { spawnSync } from 'node:child_process';
 import { openArtifactStore } from '../modules/gateway/artifact-store.mjs';
 import { openWorkingWiki } from '../modules/gateway/working-wiki.mjs';
+import { createGatewayHub } from '../modules/gateway/server.mjs';
 import {
   createWholeSystemBackup,
   decryptBackupEnvelope,
@@ -15,6 +16,7 @@ import {
   reconcileRestoredGateway,
   restoreWholeSystemBackup,
   resumeRestoredAutonomy,
+  shipBackupToSinks,
   verifyBackupKeyAccess,
 } from '../modules/gateway/backup-archive.mjs';
 
@@ -88,26 +90,30 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     assert.equal(keyAccess.accessible, true);
     assert.equal(keyAccess.keyBytes, 32);
 
-    // Populate Tier 1 JSON state (with active attachment, mutating routine + missed ticks, autopilot task, PR ref, disk asset).
+    // Populate Tier 1 JSON state using REAL ID-keyed object collections (matching state-store.mjs!),
+    // including active claims, asset leases, attachments, mutating routine + missed ticks, autopilot tasks, PR refs, and POSIX case-sensitive disk assets.
     const tier1Path = join(dir, 'gateway-state.json');
     writeFileSync(tier1Path, JSON.stringify({
       schemaVersion: 1,
       revision: 42,
       authorityIncarnation: 7,
-      attachments: [{ attachmentId: 'att-1', venueId: 'v-1', status: 'attached' }],
-      venues: [{ venueId: 'v-1', lease: { sessionId: 's-1', expiresAt: '2026-12-29T00:00:00.000Z' } }],
-      routines: [{
-        routineId: 'rt-nightly',
-        name: 'Nightly Dependency Check',
-        mutating: true,
-        enabled: true,
-        scheduledTicks: [
-          { occurrenceId: 'rt-nightly:2026-12-28T11:00Z', dueAt: '2026-12-28T11:00:00.000Z', status: 'pending' },
-          { occurrenceId: 'rt-nightly:2026-12-28T12:00Z', dueAt: '2026-12-28T12:00:00.000Z', status: 'pending' },
-        ],
-      }],
-      tasks: [
-        {
+      attachments: { 'att-1': { attachmentId: 'att-1', venueId: 'v-1', status: 'attached' } },
+      venues: { 'v-1': { venueId: 'v-1', lease: { sessionId: 's-1', expiresAt: '2026-12-29T00:00:00.000Z' } } },
+      claims: { 'cl-1': { claimId: 'cl-1', status: 'active', lease: { holder: 'old-worker' } } },
+      routines: {
+        'rt-nightly': {
+          routineId: 'rt-nightly',
+          name: 'Nightly Dependency Check',
+          mutating: true,
+          enabled: true,
+          scheduledTicks: [
+            { occurrenceId: 'rt-nightly:2026-12-28T11:00Z', dueAt: '2026-12-28T11:00:00.000Z', status: 'pending' },
+            { occurrenceId: 'rt-nightly:2026-12-28T12:00Z', dueAt: '2026-12-28T12:00:00.000Z', status: 'pending' },
+          ],
+        },
+      },
+      tasks: {
+        'task-auto-1': {
           taskId: 'task-auto-1',
           title: 'Merged upstream PR',
           autopilot: true,
@@ -116,7 +122,7 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
           prNumber: 101,
           expectedHeadSha: 'aaa111',
         },
-        {
+        'task-auto-2': {
           taskId: 'task-auto-2',
           title: 'Diverged post-backup PR',
           autopilot: true,
@@ -125,10 +131,10 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
           prNumber: 102,
           expectedHeadSha: 'bbb222',
         },
-      ],
-      assets: [
-        { assetId: 'wt-1', machineId: 'worker-a', path: '/srv/wt/app-1', headSha: 'ccc333' },
-      ],
+      },
+      assets: {
+        'wt-1': { assetId: 'wt-1', machineId: 'worker-a', path: '/srv/wt/App-1', headSha: 'ccc333', lease: { owner: 'old-worker' } },
+      },
     }, null, 2));
 
     // Populate Tier 2 CAS store with one non-regenerable artifact and one rebuildable cache object.
@@ -204,17 +210,29 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     tampered[tampered.length - 1] ^= 0xff;
     await assert.rejects(() => decryptBackupEnvelope(tampered, { resolveBackupKey }), /checksum mismatch/iu);
 
-    // Fresh-host Safe-Start Restore Drill into a brand-new host directory!
+    // Path-traversal archiveId MUST be rejected by off-host sink shipping!
+    await assert.rejects(() => shipBackupToSinks({
+      archiveId: 'x/../../outside',
+      envelope: shippedBytes,
+      sinks: [{ kind: 'sync-root', dir: syncSinkDir }],
+    }), /filename-safe identifier/iu);
+
+    // Fresh-host Safe-Start Restore Drill into a brand-new host directory with verified retention evidence!
     const freshHostDir = join(dir, 'fresh-host-gateway');
+    const counterFile = join(dir, 'authority-counter.json');
     const restored = await restoreWholeSystemBackup({
       archivePath: bk.sinks[0].destination,
       targetDir: freshHostDir,
+      authorityCounterPath: counterFile,
+      currentRetentionEvidence: { verifiedAt: new Date(restoreClockMs).toISOString(), retentionDays: 90 },
       resolveBackupKey,
       nowMs: restoreClockMs,
     });
 
     assert.equal(restored.restored, true);
-    assert.equal(restored.recoveryState.interactiveReady, true);
+    assert.equal(restored.recoveryState.filesRestored, true);
+    assert.equal(restored.recoveryState.gatewayStarted, false, 'Restore alone must not claim Gateway is started');
+    assert.equal(restored.recoveryState.interactiveReady, false);
     assert.equal(restored.recoveryState.unattendedAutonomyPaused, true);
     assert.equal(restored.recoveryState.rpoHuman, '2h 30m');
     assert.ok(restored.recoveryState.freshAuthorityIncarnation >= 1007, 'Fresh incarnation must sit outside restored counter space');
@@ -222,12 +240,47 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     assert.equal(restored.recoveryState.pausedRoutines[0].skippedMissedTicks.length, 2, 'Missed wall-clock ticks skipped by default');
     assert.equal(restored.recoveryState.pausedAutopilotItems.length, 2);
 
-    // Verify Tier 1 stale leases/attachments invalidated & routines/tasks paused.
+    // Restoring the exact same archive a second time MUST allocate a strictly higher non-reused incarnation,
+    // AND omitting currentRetentionEvidence MUST quarantine restored session logs!
+    const secondRestore = await restoreWholeSystemBackup({
+      archivePath: bk.sinks[0].destination,
+      targetDir: join(dir, 'fresh-host-gateway-2'),
+      authorityCounterPath: counterFile,
+      resolveBackupKey,
+      nowMs: restoreClockMs,
+    });
+    assert.ok(secondRestore.recoveryState.freshAuthorityIncarnation > restored.recoveryState.freshAuthorityIncarnation);
+    assert.equal(secondRestore.recoveryState.sessionLogQuarantined, true);
+    assert.equal(secondRestore.paths.sessionLogDbPath, null);
+    assert.ok(existsSync(secondRestore.paths.quarantinedSessionLogPath));
+
+    // Verify Tier 1 stale leases/claims/attachments invalidated & routines/tasks paused (object-backed shape preserved!).
     const restoredTier1 = JSON.parse(readFileSync(restored.paths.tier1Path, 'utf8'));
-    assert.equal(restoredTier1.attachments[0].status, 'detached');
-    assert.equal(restoredTier1.venues[0].lease, null);
-    assert.equal(restoredTier1.routines[0].pausedForRecovery, true);
-    assert.equal(restoredTier1.tasks[0].status, 'paused-for-recovery');
+    assert.equal(restoredTier1.attachments['att-1'].status, 'detached');
+    assert.equal(restoredTier1.venues['v-1'].lease, null);
+    assert.equal(restoredTier1.claims['cl-1'].status, 'revoked-on-recovery');
+    assert.equal(restoredTier1.assets['wt-1'].lease, null);
+    assert.equal(restoredTier1.routines['rt-nightly'].pausedForRecovery, true);
+    assert.equal(restoredTier1.tasks['task-auto-1'].status, 'paused-for-recovery');
+
+    // Boot a live Gateway Hub consuming recoveryStatePath -> /healthz & /api/v1/recovery report interactiveReady: true!
+    const liveHub = createGatewayHub({
+      verifyAuth: async () => ({ ok: true, principal: 'op-admin', roles: ['admin'] }),
+      recoveryStatePath: restored.paths.recoveryStatePath,
+    });
+    const hubAddr = await liveHub.listen(0, '127.0.0.1');
+    try {
+      const hz = await fetch(`http://127.0.0.1:${hubAddr.port}/healthz`).then(r => r.json());
+      assert.equal(hz.recovery.interactiveReady, true);
+      assert.equal(hz.recovery.unattendedAutonomyPaused, true);
+      const recApi = await fetch(`http://127.0.0.1:${hubAddr.port}/api/v1/recovery`, {
+        headers: { Authorization: 'Bearer tok' },
+      }).then(r => r.json());
+      assert.equal(recApi.ok, true);
+      assert.equal(recApi.recovery.rpoHuman, '2h 30m');
+    } finally {
+      await liveHub.close();
+    }
 
     // Verify Tier 2 restored bytes match checksum & cache object was excluded.
     const restoredArt = openArtifactStore(restored.paths.artifactStoreDir, { nowMs: () => restoreClockMs });
@@ -260,7 +313,17 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
       recoveryStatePath: restored.paths.recoveryStatePath,
     }), /prior Gateway instance/iu);
 
-    // Run live host disk + mock forge PR reconciliation against deltas!
+    // Verify partial reconciliation (fencing without explicit grantsRevoked: true, or missing disk probe) cannot clear resume gate!
+    const partialRec = await reconcileRestoredGateway({
+      recoveryStatePath: restored.paths.recoveryStatePath,
+      verifyPriorGatewayFenced: async () => ({ stoppedOrFenced: true }),
+      probeForgeState: async ({ prNumber }) => (prNumber === 101 ? { state: 'merged', merged: true } : { state: 'open', headSha: 'bbb999-post-backup' }),
+      nowMs: restoreClockMs + 30_000,
+    });
+    assert.equal(partialRec.reconciled, false, 'Omitting disk probe must keep reconciliation incomplete');
+    assert.equal(partialRec.priorIncarnationGrantsRevoked, false, 'stoppedOrFenced alone must not imply grantsRevoked');
+
+    // Run complete live host disk + mock forge PR reconciliation (including POSIX case-sensitive path `/srv/wt/app-1` vs `/srv/wt/App-1`)!
     const rec = await reconcileRestoredGateway({
       recoveryStatePath: restored.paths.recoveryStatePath,
       verifyPriorGatewayFenced: async () => ({ stoppedOrFenced: true, grantsRevoked: true }),
@@ -270,8 +333,8 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
         return null;
       },
       probeHostDisk: async () => ([
-        { machineId: 'worker-a', path: '/srv/wt/app-1', headSha: 'ccc333', dirty: false },
-        { machineId: 'worker-a', path: '/srv/wt/unknown-post-backup', headSha: 'ddd444', dirty: true },
+        { machineId: 'worker-a', path: '/srv/wt/App-1', headSha: 'ccc333', dirty: false },
+        { machineId: 'worker-a', path: '/srv/wt/app-1', headSha: 'ddd444', dirty: true },
       ]),
       nowMs: restoreClockMs + 60_000,
     });
@@ -280,9 +343,9 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     const pr102 = rec.recoveryState.externalRefs.find(r => r.prNumber === 102);
     assert.equal(pr101.status, 'skipped-already-merged', 'Already-merged PR must be skipped, never replayed');
     assert.equal(pr102.status, 'ambiguous-delta', 'Diverged PR must be flagged for triage');
-    assert.equal(rec.unresolvedDeltas.length, 2, 'Should flag diverged PR #102 and unknown post-backup worktree');
+    assert.equal(rec.unresolvedDeltas.length, 2, 'Should flag diverged PR #102 and case-distinct POSIX unknown worktree /srv/wt/app-1');
 
-    // Resume still blocks while unresolved deltas exist; explicit operatorOverrides unblocks cleanly!
+    // Resume still blocks while unresolved deltas exist; explicit operatorOverrides unblocks & updates Tier 1 state cleanly!
     assert.throws(() => resumeRestoredAutonomy({
       recoveryStatePath: restored.paths.recoveryStatePath,
     }), /unresolved post-backup delta/iu);
@@ -295,6 +358,13 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     assert.equal(resumed.resumed, true);
     assert.equal(resumed.recoveryState.unattendedAutonomyPaused, false);
     assert.equal(resumed.recoveryState.mode, 'active');
+    assert.equal(resumed.unpausedRoutines, 1);
+    assert.equal(resumed.unpausedTasks, 1);
+    assert.equal(resumed.skippedMergedTasks, 1);
+    const postResumeTier1 = JSON.parse(readFileSync(restored.paths.tier1Path, 'utf8'));
+    assert.equal(postResumeTier1.routines['rt-nightly'].pausedForRecovery, false);
+    assert.equal(postResumeTier1.tasks['task-auto-1'].status, 'skipped-on-recovery');
+    assert.equal(postResumeTier1.tasks['task-auto-2'].status, 'queued');
   });
 
   test('[os-boundary] packages Tier 3 Working Wiki git bundle and restores exact commit into a fresh local-only bare repository', async () => {
@@ -360,8 +430,15 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     assert.equal(resRun.status, 0, resRun.stderr);
     const resOut = JSON.parse(resRun.stdout);
     assert.equal(resOut.ok, true);
-    assert.equal(resOut.recoveryState.interactiveReady, true);
+    assert.equal(resOut.recoveryState.filesRestored, true);
+    assert.equal(resOut.recoveryState.gatewayStarted, false);
     assert.ok(resOut.recoveryState.freshAuthorityIncarnation >= 1002);
+
+    // Backup CLI without --out or --sink MUST fail closed rather than discarding the archive silently!
+    const noDestRun = spawnSync(process.execPath, [
+      gantryCli, 'gateway', 'backup', '--state', stateFile, '--key-file', keyFile,
+    ], { encoding: 'utf8', windowsHide: true });
+    assert.notEqual(noDestRun.status, 0);
 
     // PostgreSQL custom-format dump & restore hook path.
     const pgDumpBytes = Buffer.from('PGDMP-synthetic-custom-format-dump-payload', 'utf8');
