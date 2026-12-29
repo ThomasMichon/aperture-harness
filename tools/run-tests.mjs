@@ -41,6 +41,10 @@ const UNIT_FILES = [
   join(REPO_ROOT, 'tools', 'test-telemetry-pod.mjs'),
 ];
 
+const INTEGRATION_FILES = [
+  join(REPO_ROOT, 'tools', 'test-routines-and-inbox-integration.mjs'),
+];
+
 function parseArgs(argv) {
   const opts = { tier: 'unit', ci: false, report: null, skipStartup: false, inContainer: false };
   for (let i = 0; i < argv.length; i++) {
@@ -191,6 +195,7 @@ async function main() {
   if (opts.tier !== 'unit') {
     throw new Error(`Unsupported --tier "${opts.tier}" (expected: unit | container)`);
   }
+  const files = opts.inContainer ? [...UNIT_FILES, ...INTEGRATION_FILES] : UNIT_FILES;
 
   const budgets = JSON.parse(readFileSync(join(REPO_ROOT, 'budgets.json'), 'utf8'));
   const sandboxRoot = mkdtempSync(join(tmpdir(), 'aperture-harness-sandbox-'));
@@ -204,10 +209,10 @@ async function main() {
 
     const leafCases = [runHygieneLint(sandboxEnv)];
     const suiteFailures = [];
-    const expectedFiles = new Map(UNIT_FILES.map(f => [relative(REPO_ROOT, f).replaceAll('\\', '/'), 0]));
+    const expectedFiles = new Map(files.map(f => [relative(REPO_ROOT, f).replaceAll('\\', '/'), 0]));
     const activeStacks = new Map();
     const stream = runNodeTests({
-      files: UNIT_FILES,
+      files,
       timeout: budgets.suiteMaxMs,
     });
 

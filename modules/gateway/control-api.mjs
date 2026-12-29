@@ -2039,8 +2039,9 @@ export function createControlPlane({
             if (!sess) throw new StateStoreError('not-found', `Session not found: ${sid}`);
             assertMachineAuthorized(sess.machineId, actor, admin);
             assertOwnedOrAdmin(sess, actor, admin, `session "${sid}"`);
-            if (sess.status === 'closed') {
-              throw new StateStoreError('conflict', `Session "${sid}" is closed (terminal) and cannot be resumed; start a new session instead`);
+            if (sess.status === 'closed' || sess.metadata?.hostClosePending === true
+              || (sess.status === 'draining' && sess.metadata?.hostCloseAcknowledged === true)) {
+              throw new StateStoreError('conflict', `Session "${sid}" is closed or closing and cannot be resumed; start a new session instead`);
             }
             const sourceHostId = typeof sess.metadata?.hostId === 'string' ? sess.metadata.hostId.trim() : null;
             const pendingTargetHostId = typeof sess.metadata?.pendingMigrationTargetHostId === 'string' && sess.metadata.pendingMigrationTargetHostId.trim()
@@ -2452,6 +2453,13 @@ export function createControlPlane({
             }
 
             checkBlockingClaims();
+            if (closeTargets.length || requireHostAck) {
+              const latest = store.getSession(sid);
+              if (latest.status !== 'draining' || latest.metadata?.hostClosePending !== true) {
+                // Persist intent before the RPC: a lost reply must not let a Host restart rehydrate the worker.
+                store.updateSessionStatus(sid, { status: 'draining', metadata: { hostClosePending: true } });
+              }
+            }
             const hostCloseAcknowledged = await notifyHostClose();
             // A late claim update must not permit release or make Host reconciliation restart a stopped worker.
             let claimsAfterClose;
@@ -2481,6 +2489,7 @@ export function createControlPlane({
                 pendingMigrationTargetHostId: null,
                 closedAt: new Date().toISOString(),
                 closeReason: reason,
+                hostClosePending: false,
                 ...(hostCloseAcknowledged ? { hostCloseAcknowledged } : {}),
                 suspendedVenues: [],
                 suspendedVenueIds: [],
@@ -2521,7 +2530,7 @@ export function createControlPlane({
             assertMachineAuthorized(sess.machineId, routineCaller, true);
             assertMachineAuthorized(hostRec.machineId, routineCaller, true);
           }
-          if (sess.status === 'closed' || sess.status === 'suspended') {
+          if (sess.status === 'closed' || sess.status === 'suspended' || sess.metadata?.hostClosePending === true) {
             throw new StateStoreError('conflict', `Session "${sid}" is ${sess.status}; resume it before sending messages`);
           }
           // Keys are scoped to the caller so one principal cannot collide with or replay another's sends.
@@ -3701,6 +3710,7 @@ export function createControlPlane({
           if (!admin) throw new StateStoreError('forbidden', 'routines.startOccurrence requires operator/admin authority');
           const rs = routineStore(store);
           const { routineId, scheduleSlotKey, idempotencyKey } = params;
+          assertRoutineMachineScope(rs.getRoutine(routineId), actor);
           result = await rs.startOccurrence({ routineId, scheduleSlotKey, idempotencyKey, ...routineHostCallbacks(store, actor), recoverStart: true });
           break;
         }

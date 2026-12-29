@@ -600,8 +600,9 @@ export function createHostSessionCloseGate(sessions, onClosed) {
 
 export function assertDirectSessionResumable(session, sessionId, hostId) {
   const stopped = session.status === 'draining' && session.metadata?.hostCloseAcknowledged === true;
-  if (session.status === 'closed' || session.status === 'suspended' || stopped) {
-    throw new Error(`Session "${sessionId}" is ${stopped ? 'stopped pending custody settlement' : session.status} and cannot be resumed directly on "${hostId}"`);
+  if (session.status === 'closed' || session.status === 'suspended' || stopped || session.metadata?.hostClosePending === true) {
+    const status = stopped ? 'stopped pending custody settlement' : session.metadata?.hostClosePending === true ? 'closing' : session.status;
+    throw new Error(`Session "${sessionId}" is ${status} and cannot be resumed directly on "${hostId}"`);
   }
 }
 
@@ -1194,6 +1195,7 @@ export async function startProductionAhpHost({
       s
       && s.provider === 'ahp'
       && (s.status === 'active' || s.status === 'idle' || s.status === 'starting')
+      && s.metadata?.hostClosePending !== true
       && (!s.metadata?.pendingMigrationTargetHostId || s.metadata.pendingMigrationTargetHostId === hostId)
       && ((s.metadata?.hostId || s.machineId) === hostId || (!s.metadata?.hostId && s.machineId === machineId)),
     );
@@ -1212,6 +1214,7 @@ export async function startProductionAhpHost({
       s
       && s.provider === 'ahp'
       && s.status === 'suspended'
+      && s.metadata?.hostClosePending !== true
       && s.metadata?.pauseKind === 'upgrade'
       && ((s.metadata?.hostId || s.machineId) === hostId || (!s.metadata?.hostId && s.machineId === machineId)),
     );

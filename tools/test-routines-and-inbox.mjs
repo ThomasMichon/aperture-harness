@@ -1,14 +1,12 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, test } from 'node:test';
-import { createGatewayConnector } from '../modules/gateway/connector.mjs';
-import { createControlPlane, createGatewayControlClient } from '../modules/gateway/control-api.mjs';
+import { createControlPlane } from '../modules/gateway/control-api.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
-import { createGatewayStateClient } from '../modules/gateway/state-client.mjs';
 import { dispatchStateRpc } from '../modules/gateway/state-service.mjs';
 import { createGatewayStateStore } from '../modules/gateway/state-store.mjs';
 import {
@@ -72,22 +70,26 @@ describe('Routine and Inbox regression cases', () => {
       store.upsertHost({ hostId: 'host-a', machineId: 'machine-a', owner: actor.principal });
       store.upsertSession({ sessionId: 'worker', machineId: 'machine-a', owner: actor.principal, provider: 'ahp',
         status: 'active', metadata: { hostId: 'host-a' } });
-      const metadata = { hostCloseAcknowledged: true };
-      const forged = { sessionId: 'worker', status: 'draining', metadata };
-      for (const op of ['sessions.upsert', 'sessions.updateStatus']) {
-        assert.equal(dispatchStateRpc(store, { op, params: forged }, { ...actor, roles: [] }).code, 'invalid-input');
+      for (const metadata of [{ hostCloseAcknowledged: true }, { hostClosePending: true }]) {
+        const forged = { sessionId: 'worker', status: 'draining', metadata };
+        for (const op of ['sessions.upsert', 'sessions.updateStatus']) {
+          assert.equal(dispatchStateRpc(store, { op, params: forged }, { ...actor, roles: [] }).code, 'invalid-input');
+        }
       }
       let contacted = 0;
       const control = createControlPlane({
         stateStore: store, listLiveProviders: () => [],
         openHubStream: () => { contacted++; return { ok: false, code: 'host-unreachable' }; },
       });
-      assert.equal((await control.dispatch({ op: 'sessions.instantiate', params: { hostId: 'host-a', metadata } }, actor)).code, 'invalid-input');
+      for (const metadata of [{ hostCloseAcknowledged: true }, { hostClosePending: true }]) {
+        assert.equal((await control.dispatch({ op: 'sessions.instantiate', params: { hostId: 'host-a', metadata } }, actor)).code, 'invalid-input');
+      }
       assert.equal(contacted, 0);
       const close = await control.dispatch({ op: 'sessions.close', params: { sessionId: 'worker' } }, actor);
       assert.equal(close.code, 'host-close-unconfirmed');
       assert.equal(contacted, 1);
-      assert.equal(store.getSession('worker').status, 'active');
+      assert.equal(store.getSession('worker').status, 'draining');
+      assert.equal(store.getSession('worker').metadata.hostClosePending, true);
     } finally {
       store.close();
     }
@@ -162,6 +164,50 @@ describe('Routine and Inbox regression cases', () => {
     } finally {
       store.close();
       routines.close();
+    }
+  });
+
+  test('starting a routine authorizes its entire machine scope before selecting a Host', async () => {
+    const store = createGatewayStateStore();
+    const routines = openRoutinesAndInboxStore(':memory:');
+    try {
+      const actor = { principal: 'operator@example.invalid', roles: ['admin'], allowedMachines: ['machine-a'] };
+      store.upsertHost({ hostId: 'host-a', machineId: 'machine-a', service: 'ahp-host', role: 'provider' });
+      routines.registerRoutine({ routineId: 'fleet', title: 'Fleet routine' });
+      routines.registerRoutine({ routineId: 'broader', title: 'Broader routine', machineScope: ['machine-a', 'machine-b'] });
+      routines.registerRoutine({ routineId: 'local', title: 'Local routine', machineScope: ['machine-a'] });
+      let hostSelections = 0;
+      const control = createControlPlane({
+        stateStore: store, getRoutinesStore: () => routines, listLiveProviders: () => {
+          hostSelections++;
+          return [{ machineId: 'machine-a' }];
+        },
+        async openHubStream() {
+          let onData;
+          return { ok: true, stream: {
+            onData(fn) { onData = fn; }, onClose() {}, end() {},
+            write(bytes) {
+              const { op, sessionId } = JSON.parse(bytes.toString());
+              const reply = op === 'session.create' ? { ok: true, sessionId }
+                : { ok: true, turnId: 'assignment', status: 'started' };
+              onData(Buffer.from(`${JSON.stringify(reply)}\n`));
+            },
+          } };
+        },
+      });
+      const startRpc = routineId => control.dispatch({
+        op: 'routines.startOccurrence', params: { routineId, scheduleSlotKey: 'manual' },
+      }, actor);
+      for (const routineId of ['fleet', 'broader']) {
+        assert.equal((await startRpc(routineId)).code, 'forbidden');
+        assert.equal(routines.getOccurrence(deriveLogicalOccurrenceId(routineId, 'manual')), null);
+      }
+      assert.equal(hostSelections, 0);
+      assert.equal((await startRpc('local')).result.occurrence.state, 'running');
+      assert.equal(hostSelections, 1);
+    } finally {
+      routines.close();
+      store.close();
     }
   });
 
@@ -582,137 +628,6 @@ describe('Routine and Inbox regression cases', () => {
     }
   });
 
-  test('[os-boundary] Hub retries lost Host create and assignment acknowledgements, then retires the completed session', async () => {
-    let now = Date.UTC(2026, 0, 1, 9, 0);
-    const routinesStore = openRoutinesAndInboxStore(':memory:', { nowMs: () => now });
-    const stateStore = createGatewayStateStore();
-    const identity = 'operator@example.invalid';
-    const hub = createGatewayHub({
-      verifyAuth: () => ({ ok: true, principal: identity, roles: ['admin'] }), stateStore, routinesStore,
-      statePolicy: { allowedPrincipals: [identity] }, closeStateStore: true,
-    });
-    const { port } = await hub.listen();
-    const conn = createGatewayConnector({
-      machineId: 'host-machine', endpoints: [`ws://127.0.0.1:${port}/gw`], auth: { scheme: 'bearer', token: 'fixture' },
-    });
-    const client = createGatewayControlClient({ connector: conn });
-    const creates = new Map();
-    const sends = new Map();
-    let closes = 0;
-    let claim;
-    try {
-      await conn.start();
-      const routine = await client.call('routines.register', {
-        idempotencyKey: 'register-daily-checks', title: 'Verify daily checks', scheduleCron: '0 9 * 1 1-5', instructions: 'Check the required jobs.',
-        exitCriteria: [{ kind: 'checks-green' }], remediationBackoffMs: 1000,
-      });
-      await assert.rejects(client.call('routines.startOccurrence', { routineId: routine.routineId, scheduleSlotKey: 'manual' }),
-        { code: 'host-unreachable' });
-      assert.equal(stateStore.listSessions({}).length, 0);
-      await conn.registerProvider({
-        service: 'ahp-host', role: 'provider', generation: 1,
-        onStream(stream) {
-          stream.onData(bytes => {
-            const req = JSON.parse(bytes.toString());
-            let reply = { ok: false };
-            if (req.op === 'session.create') {
-              const prior = creates.get(req.idempotencyKey);
-              if (!prior) {
-                creates.set(req.idempotencyKey, req.sessionId);
-                stream.end();
-                return;
-              }
-              assert.equal(req.sessionId, prior);
-              reply = { ok: true, sessionId: prior, deduplicated: true };
-            } else if (req.op === 'session.send') {
-              const isAssignment = req.text.startsWith('Routine assignment');
-              if (!sends.has(req.idempotencyKey)) {
-                sends.set(req.idempotencyKey, req.text);
-                if (isAssignment) {
-                  stream.end();
-                  return;
-                }
-              } else assert.equal(req.text, sends.get(req.idempotencyKey));
-              reply = { ok: true, turnId: isAssignment ? 'assignment-turn' : 'remediation-turn', status: 'started' };
-            } else if (req.op === 'session.close') {
-              closes++;
-              assert.equal(stateStore.getClaim(claim.claimId).status, 'active', 'Claims must remain held while awaiting Host close');
-              if (closes === 2) stateStore.upsertClaim({ ...claim, status: undefined, dirtyState: 'dirty' });
-              reply = closes === 1 ? { ok: false, message: 'Host did not complete close' } : { ok: true, closed: true };
-            }
-            stream.write(Buffer.from(`${JSON.stringify(reply)}\n`));
-          });
-          return { ok: true };
-        },
-      });
-      await client.call('hosts.upsert', { hostId: 'host-1', machineId: 'host-machine', service: 'ahp-host', role: 'provider' });
-      const slot = new Date(now).toISOString();
-      const occurrenceId = deriveLogicalOccurrenceId(routine.routineId, slot);
-      assert.equal((await client.call('routines.tick')).started.length, 0);
-      assert.equal(routinesStore.getOccurrence(occurrenceId).sessionId, null);
-      assert.equal(stateStore.listSessions({}).length, 0);
-      now += 5_000;
-      assert.equal((await client.call('routines.tick')).started.length, 0);
-      const pending = routinesStore.getOccurrence(occurrenceId);
-      assert.equal(pending.state, 'starting');
-      assert.ok(pending.sessionId);
-      assert.equal(sends.size, 1);
-      assert.match([...sends.values()][0], /Check the required jobs\.[\s\S]*checks-green/u);
-      await client.call('routines.register', { routineId: routine.routineId, title: routine.title, instructions: 'Do not alter a pending assignment.' });
-      now += 5_000;
-      assert.deepEqual((await client.call('routines.tick')).started, [occurrenceId]);
-      assert.equal((await client.call('routines.tick')).started.length, 0);
-      assert.equal(creates.size, 1);
-      assert.equal(sends.size, 1);
-      const occurrence = routinesStore.getOccurrence(occurrenceId);
-      assert.equal(occurrence.state, 'running');
-      assert.equal(stateStore.getSession(occurrence.sessionId).metadata.hostAcknowledged, true);
-      const stale = await client.call('routines.evaluateOccurrence', {
-        ...makeEvidence(occurrence, { checks: { 'checks-green': 'failed' } }), artifactRevision: 2,
-      });
-      assert.equal(stale.reason, 'stale-revision');
-      const failed = await client.call('routines.evaluateOccurrence', makeEvidence(occurrence, { checks: { 'checks-green': 'failed' } }));
-      assert.equal(failed.remediationDispatched, true);
-      assert.equal(sends.size, 2);
-      claim = stateStore.upsertClaim({
-        sessionId: occurrence.sessionId, resourceKind: 'external', resourceId: 'routine-output',
-        machineId: 'host-machine', owner: identity, dirtyState: 'clean',
-      });
-      now = Date.parse(failed.nextBackoffAt);
-      const completed = await client.call('routines.evaluateOccurrence', makeEvidence(occurrence, { checks: { 'checks-green': 'passed' } }));
-      assert.equal(completed.occurrence.state, 'completed');
-      assert.equal(completed.occurrence.retireError, 'host-close-unconfirmed');
-      assert.notEqual(stateStore.getSession(occurrence.sessionId).status, 'closed');
-      assert.equal(closes, 1);
-      assert.equal(stateStore.getClaim(claim.claimId).status, 'active');
-      now += 30_000;
-      await client.call('routines.tick');
-      assert.equal(stateStore.getSession(occurrence.sessionId).status, 'draining');
-      assert.equal(stateStore.getClaim(claim.claimId).status, 'requires-settlement');
-      assert.equal(routinesStore.queryInbox({ lens: 'automated-routines' }).items[0].statusChip, 'Deliverable verified · custody unresolved');
-      const exceptions = () => routinesStore.queryInbox().items.filter(item => item.doc.occurrenceId === occurrenceId);
-      assert.equal(exceptions().length, 1);
-      assert.equal(exceptions()[0].statusChip, 'Settle or transfer ownership claims');
-      now += 30_000;
-      await client.call('routines.tick');
-      assert.equal(exceptions().length, 1);
-      stateStore.upsertClaim({ ...claim, status: undefined, dirtyState: 'clean' });
-      now += 30_000;
-      await client.call('routines.tick');
-      assert.equal(closes, 2);
-      assert.equal(stateStore.getSession(occurrence.sessionId).status, 'closed');
-      assert.equal(stateStore.getClaim(claim.claimId).status, 'released');
-      assert.ok(routinesStore.getOccurrence(occurrenceId).sessionRetiredAt);
-      assert.equal(exceptions().length, 0);
-      assert.equal(sends.size, 2);
-    } finally {
-      await client.close();
-      await conn.close();
-      await hub.close();
-      routinesStore.close();
-    }
-  });
-
   test('cron months match January and December without shifting to adjacent months', async () => {
     let now = Date.UTC(2026, 0, 1, 9);
     const store = openRoutinesAndInboxStore(':memory:', { nowMs: () => now });
@@ -879,7 +794,6 @@ describe('Routine and Inbox regression cases', () => {
       onStateError: (err, context) => reports.push({ code: err.code, ...context }),
     });
     timer.mock.restore();
-    await hub.listen();
     try {
       sweep();
       assert.deepEqual(reports, [{
@@ -889,55 +803,6 @@ describe('Routine and Inbox regression cases', () => {
     } finally {
       await hub.close();
       routinesStore.close();
-    }
-  });
-
-  test('[os-boundary] standby and read-only Inbox queries never initialize or migrate the SQLite database', async t => {
-    const path = fixtureDb(t);
-    const stateStore = createGatewayStateStore({ standby: true });
-    const verifyAuth = () => ({ ok: true, principal: 'operator@example.invalid', roles: ['admin'] });
-    const hub = createGatewayHub({ stateStore, routinesStorePath: path, verifyAuth, closeStateStore: true });
-    const { port } = await hub.listen();
-    const conn = createGatewayConnector({
-      machineId: 'client-machine', endpoints: [`ws://127.0.0.1:${port}/gw`], auth: { scheme: 'bearer', token: 'fixture' },
-    });
-    const client = createGatewayControlClient({ connector: conn });
-    try {
-      await conn.start();
-      await assert.rejects(client.call('inbox.query'), { code: 'not-found' });
-      assert.equal(existsSync(path), false);
-      const writer = openRoutinesAndInboxStore(path);
-      try {
-        writer.upsertInboxItem({ itemId: 'from-writer', title: 'Live WAL item' });
-        assert.equal((await client.call('inbox.query')).items[0].title, 'Live WAL item');
-        writer.upsertInboxItem({ itemId: 'next-writer-item', title: 'Next write' });
-        assert.equal((await client.call('inbox.query')).items.length, 2);
-      } finally {
-        writer.close();
-      }
-      const raw = new DatabaseSync(path);
-      try {
-        raw.exec("DROP TABLE occurrence_evidence; DELETE FROM routines_meta WHERE key = 'evidenceHistoryReady';");
-      } finally {
-        raw.close();
-      }
-      const before = readFileSync(path);
-      assert.equal((await client.call('inbox.query')).items.length, 2);
-      const readOnlyState = createGatewayStateStore({ readOnly: true });
-      const readOnlyHub = createGatewayHub({ stateStore: readOnlyState, routinesStorePath: path, verifyAuth, closeStateStore: true });
-      try {
-        assert.equal(readOnlyHub.routinesStore.queryInbox().items.length, 2);
-        assert.equal(typeof readOnlyHub.routinesStore.upsertInboxItem, 'undefined');
-      } finally {
-        await readOnlyHub.close();
-      }
-      assert.equal(existsSync(`${path}-wal`), false);
-      assert.equal(existsSync(`${path}-shm`), false);
-      assert.deepEqual(readFileSync(path), before);
-    } finally {
-      await client.close();
-      await conn.close();
-      await hub.close();
     }
   });
 
@@ -966,179 +831,6 @@ describe('Routine and Inbox regression cases', () => {
     }
   });
 
-  test('[os-boundary] Hub shutdown drains pending start and evaluation RPCs before closing its stores', async t => {
-    const path = fixtureDb(t);
-    const stateStore = createGatewayStateStore({ statePath: `${path}.json` });
-    const holdStart = Promise.withResolvers();
-    const holdEvaluation = Promise.withResolvers();
-    const startEntered = Promise.withResolvers();
-    const evaluationEntered = Promise.withResolvers();
-    const hub = createGatewayHub({
-      verifyAuth: () => ({ ok: true, principal: 'operator@example.invalid', roles: ['admin'] }), stateStore, closeStateStore: true,
-      routinesStore: {
-        getOccurrence: () => null,
-        async startOccurrence() { startEntered.resolve(); await holdStart.promise; },
-        async evaluateOccurrence() { evaluationEntered.resolve(); await holdEvaluation.promise; },
-      },
-    });
-    const { port } = await hub.listen();
-    const conn = createGatewayConnector({
-      machineId: 'client-machine', endpoints: [`ws://127.0.0.1:${port}/gw`], auth: { scheme: 'bearer', token: 'fixture' },
-    });
-    const clients = [0, 1].map(() => createGatewayControlClient({ connector: conn }));
-    try {
-      await conn.start();
-      const requests = [
-        clients[0].call('routines.startOccurrence', { routineId: 'daily', scheduleSlotKey: 'manual' }),
-        clients[1].call('routines.evaluateOccurrence', { occurrenceId: 'occ-active', executionRevision: 1, artifactRevision: 1, evidence: { checks: {} } }),
-      ].map(pending => pending.catch(() => {}));
-      await Promise.all([startEntered.promise, evaluationEntered.promise]);
-      const closing = hub.close();
-      holdStart.resolve();
-      await new Promise(setImmediate);
-      assert.equal(stateStore.closed, false);
-      holdEvaluation.resolve();
-      await closing;
-      assert.equal(stateStore.closed, true);
-      await Promise.all(requests);
-    } finally {
-      holdStart.resolve();
-      holdEvaluation.resolve();
-      await Promise.all(clients.map(client => client.close()));
-      await conn.close();
-      await hub.close();
-    }
-  });
-
-  test('[os-boundary] live and offline backups include a restorable routines SQLite database', async t => {
-    const path = fixtureDb(t);
-    const statePath = `${path}.json`;
-    const dbPath = `${statePath}.routines.sqlite`;
-    const hub = createGatewayHub({ statePath, verifyAuth: () => ({ ok: true, principal: 'operator@example.invalid', roles: ['admin'] }) });
-    const { port } = await hub.listen();
-    const conn = createGatewayConnector({
-      machineId: 'client-machine', endpoints: [`ws://127.0.0.1:${port}/gw`], auth: { scheme: 'bearer', token: 'fixture' },
-    });
-    const control = createGatewayControlClient({ connector: conn });
-    const state = createGatewayStateClient({ connector: conn });
-    let routine;
-    const confirmBackup = snapshot => {
-      assert.equal(snapshot.routinesBackupPath, `${snapshot.backupPath}.routines.sqlite`);
-      assert.ok(existsSync(snapshot.backupPath));
-      const restored = openRoutinesAndInboxStore(snapshot.routinesBackupPath);
-      try {
-        assert.equal(restored.getRoutine(routine.routineId).title, 'Backup test');
-        const [card] = restored.queryInbox({ onlySteeringCards: true }).items;
-        assert.equal(card.cardId, 'card-backup');
-        assert.equal(card.answered, true);
-        assert.equal(restored.getRecoveryStatus().paused, true);
-        assert.equal(restored.answerSteeringCard({ cardId: 'card-backup', text: 'Proceed' }).answeredBy, 'operator@example.invalid');
-      } finally {
-        restored.close();
-      }
-    };
-    try {
-      await conn.start();
-      assert.equal(existsSync(dbPath), false);
-      assert.equal((await state.createBackup('before-routines')).routinesBackupPath, undefined);
-      assert.equal(existsSync(dbPath), false);
-      routine = await control.call('routines.register', { routineId: 'backup-test', title: 'Backup test' });
-      await control.call('inbox.upsert', { itemId: 'test-card', cardId: 'card-backup', kind: 'steering-card', title: 'Proceed?' });
-      await control.call('inbox.answerSteeringCard', { cardId: 'card-backup', text: 'Proceed' });
-      confirmBackup(await state.createBackup('live-routines'));
-    } finally {
-      await control.close();
-      await state.close();
-      await conn.close();
-      await hub.close();
-    }
-    const offline = createGatewayStateStore({ statePath, readOnly: true });
-    try {
-      confirmBackup(offline.createBackup('offline-routines'));
-    } finally {
-      offline.close();
-    }
-  });
-
-  test('[os-boundary] restored routine sweeps stay paused until reconciliation and explicit operator resume', async t => {
-    const path = fixtureDb(t);
-    const source = openRoutinesAndInboxStore(':memory:');
-    const routine = source.registerRoutine({ routineId: 'restored-checks', title: 'Restored checks', scheduleCron: '* * * * *' });
-    const { occurrence } = await start(source, routine, 'before-backup');
-    await source.evaluateOccurrence({ ...makeEvidence(occurrence, { failed: true }), evaluateFn: () => 'fail' });
-    source.snapshot(path);
-    assert.equal(source.getRecoveryStatus().paused, false);
-    source.close();
-
-    let now = Date.UTC(2026, 0, 1, 9, 0, 30);
-    const routinesStore = openRoutinesAndInboxStore(path, { nowMs: () => now });
-    let sweep;
-    const originalSetInterval = globalThis.setInterval;
-    const timer = t.mock.method(globalThis, 'setInterval', (fn, delay) => {
-      sweep = fn;
-      return originalSetInterval(fn, delay);
-    });
-    const hub = createGatewayHub({
-      stateStore: createGatewayStateStore(), routinesStore, closeStateStore: true,
-      verifyAuth: () => ({ ok: true, principal: 'operator@example.invalid', roles: ['admin'] }),
-    });
-    timer.mock.restore();
-    const { port } = await hub.listen();
-    const conn = createGatewayConnector({
-      machineId: 'worker-machine', endpoints: [`ws://127.0.0.1:${port}/gw`], auth: { scheme: 'bearer', token: 'fixture' },
-    });
-    const client = createGatewayControlClient({ connector: conn });
-    const hostRequests = [];
-    try {
-      await conn.start();
-      await conn.registerProvider({
-        service: 'ahp-host', role: 'provider', generation: 1,
-        onStream(stream) {
-          stream.onData(bytes => {
-            const req = JSON.parse(bytes.toString());
-            hostRequests.push(req);
-            stream.write(Buffer.from(`${JSON.stringify(req.op === 'session.create'
-              ? { ok: true, sessionId: req.sessionId } : { ok: true, turnId: 'assignment', status: 'started' })}\n`));
-          });
-          return { ok: true };
-        },
-      });
-      await client.call('hosts.upsert', { hostId: 'worker-host', machineId: 'worker-machine', service: 'ahp-host', role: 'provider' });
-      const status = await client.call('routines.recovery.status');
-      assert.equal(status.phase, 'paused');
-      assert.deepEqual(status.occurrences.map(occ => occ.occurrenceId), [occurrence.occurrenceId]);
-      assert.equal((await client.call('inbox.query')).items[0].statusChip, 'Reconciliation required');
-      const { recoveryId } = status;
-      await assert.rejects(client.call('routines.recovery.resume', { recoveryId }), { code: 'conflict' });
-      await assert.rejects(client.call('routines.tick'), { code: 'recovery-paused' });
-      sweep();
-      await new Promise(setImmediate);
-      assert.deepEqual(hostRequests, []);
-      const receipt = {
-        recoveryId, priorGatewayFenced: true, hostAndForgeReconciled: true,
-        settledOccurrenceIds: [occurrence.occurrenceId], evidence: 'Confirmed previous worker stopped and checked forge state.',
-      };
-      await assert.rejects(client.call('routines.recovery.reconcile', { ...receipt, settledOccurrenceIds: [] }), { code: 'conflict' });
-      assert.equal((await client.call('routines.recovery.reconcile', receipt)).phase, 'reconciled');
-      sweep();
-      await new Promise(setImmediate);
-      assert.deepEqual(hostRequests, []);
-      assert.equal(hub.routinesStore.getOccurrence(occurrence.occurrenceId).state, 'recovery-skipped');
-      assert.equal((await client.call('routines.recovery.resume', { recoveryId })).paused, false);
-      assert.deepEqual((await client.call('routines.tick')).started, []);
-      now += 60_000;
-      const tick = await client.call('routines.tick');
-      assert.equal(tick.started.length, 1);
-      assert.notEqual(tick.started[0], occurrence.occurrenceId);
-      assert.deepEqual(hostRequests.map(req => req.op), ['session.create', 'session.send']);
-      assert.equal((await client.call('inbox.query')).items.some(item => item.itemId === 'routine-recovery'), false);
-    } finally {
-      await client.close();
-      await conn.close();
-      await hub.close();
-      routinesStore.close();
-    }
-  });
 });
 
 function makeEvidence(occurrence, evidence) {

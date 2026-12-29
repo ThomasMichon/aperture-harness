@@ -57,8 +57,10 @@ export function isAdminActor(actor, policy = {}) {
 }
 
 export function assertPublicSessionMetadata(metadata) {
-  if (isPlainObject(metadata) && Object.hasOwn(metadata, 'hostCloseAcknowledged')) {
-    throw new StateStoreError('invalid-input', 'hostCloseAcknowledged is reserved for Gateway-confirmed session teardown');
+  for (const key of ['hostClosePending', 'hostCloseAcknowledged']) {
+    if (isPlainObject(metadata) && Object.hasOwn(metadata, key)) {
+      throw new StateStoreError('invalid-input', `${key} is reserved for Gateway session teardown`);
+    }
   }
 }
 
