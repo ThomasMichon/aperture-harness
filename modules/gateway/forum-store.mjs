@@ -1009,6 +1009,27 @@ export function openForumStore(dbPath, {
   }
 
   const writerStops = new Map();
+
+  function retireWorkerLease({ threadId, sessionId, executionRevision, hasOpenCustody = false }) {
+    return transaction(() => {
+      const thread = getThread(threadId);
+      if (thread?.activeSessionId !== sessionId || thread.executionRevision !== executionRevision) return false;
+      const binding = getWorkerBinding(sessionId);
+      if (binding?.threadId !== threadId || binding.executionRevision !== executionRevision) return false;
+      const wasRunning = thread.executionStatus === 'running';
+      saveThread({
+        ...thread,
+        activeSessionId: null,
+        quiescenceState: 'quiescent',
+        ...(wasRunning ? { executionStatus: 'queued', statusChip: `Queued · ${thread.mode}` } : {}),
+        custodyRetained: thread.custodyRetained || hasOpenCustody,
+        custodyUnresolved: thread.custodyUnresolved || hasOpenCustody,
+        updatedAt: currentIso(),
+      });
+      return true;
+    });
+  }
+
   async function finishWriterFence(captured, stopActiveWritersFn) {
     const { threadId, activeSessionId: sessionId, executionRevision, mode, writerFence } = captured;
     const matchesFence = latest => latest?.executionRevision === executionRevision && latest.mode === mode
@@ -1642,6 +1663,7 @@ export function openForumStore(dbPath, {
     pageThreadHistory,
     postInput,
     admitExecutionContract,
+    retireWorkerLease,
     setThreadMode,
     recordDeliverableVerification,
     retryWriterFence: finishWriterFence,

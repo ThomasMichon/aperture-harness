@@ -1552,6 +1552,64 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
     }
   });
 
+  test('idle retirement restores the worker when its Host record is missing', async t => {
+    const store = createGatewayStateStore();
+    t.after(() => store.close());
+    const actor = { principal: 'operator' };
+    const sessionId = 'worker';
+    store.upsertSession({ sessionId, machineId: 'machine', provider: 'ahp', status: 'idle', metadata: { hostId: 'missing' } });
+    store.upsertThread({ threadId: 'thread', activeSessionId: sessionId });
+    const plane = createControlPlane({ stateStore: store, openHubStream: async () => {
+      assert.fail('No Host RPC can be sent without a Host record');
+    } });
+    const result = await plane.dispatch({ op: 'sessions.retireIdle', params: { sessionId, quietBoundary: { ahpIdle: true } } }, actor);
+    assert.equal(result.code, 'host-close-failed');
+    assert.equal(result.detail.explicitRejection, true);
+    assert.equal(store.getSession(sessionId).status, 'idle');
+    assert.equal(store.getSession(sessionId).metadata.idleRetirement, null);
+    assert.equal(store.getThread('thread').activeSessionId, sessionId);
+  });
+
+  test('idle retirement discards a superseded Host acknowledgment and retries on the current registration', async t => {
+    const store = createGatewayStateStore();
+    t.after(() => store.close());
+    const actor = { principal: 'operator' };
+    const sessionId = 'worker';
+    store.upsertHost({ hostId: 'host', machineId: 'machine' });
+    store.upsertSession({ sessionId, machineId: 'machine', provider: 'ahp', status: 'idle', metadata: { hostId: 'host' } });
+    store.upsertThread({ threadId: 'thread', activeSessionId: sessionId });
+    const firstRequest = Promise.withResolvers();
+    const firstAck = Promise.withResolvers();
+    let provider = { registrationId: 'first-host', generation: 1 };
+    const routes = [];
+    const confirmation = request => ({
+      ok: true, sessionId, closed: true, ahpIdle: true, queuedTurns: 0, retirementId: request.retirementId,
+    });
+    const plane = createControlPlane({
+      stateStore: store, listLiveProviders: () => [provider],
+      openHubStream(route) {
+        routes.push(route.registrationId);
+        return mockProvider(request => {
+          if (routes.length !== 1) return confirmation(request);
+          firstRequest.resolve(request);
+          return firstAck.promise;
+        })();
+      },
+    });
+    const retire = () => plane.dispatch({ op: 'sessions.retireIdle', params: { sessionId, quietBoundary: { ahpIdle: true } } }, actor);
+    const attempt = retire();
+    const request = await Promise.race([firstRequest.promise, attempt.then(result => assert.fail(result.message))]);
+    provider = { registrationId: 'replacement-host', generation: 2 };
+    firstAck.resolve(confirmation(request));
+    assert.equal((await attempt).code, 'host-close-failed');
+    assert.equal(store.getSession(sessionId).status, 'draining');
+    assert.equal(store.getSession(sessionId).metadata.idleRetirement.id, request.retirementId);
+    assert.equal(store.getThread('thread').activeSessionId, sessionId);
+    assert.equal((await retire()).result.retired, true);
+    assert.deepEqual(routes, ['first-host', 'replacement-host']);
+    assert.equal(store.getThread('thread').activeSessionId, null);
+  });
+
   test('[os-boundary] a restarted Gateway completes draining retirement using the durable Host close reply', async () => {
     const root = makeTmp('p84-retirement-recovery-');
     const statePath = join(root, 'gateway.json');

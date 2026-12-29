@@ -1493,7 +1493,7 @@ export function createControlPlane({
     }
     const host = stateStore.getHost(hostId);
     if (!host) {
-      if (required) throw new StateStoreError(targetHostId ? 'host-unreachable' : 'host-close-failed', `AHP Host "${hostId}" is not registered`);
+      if (required) throw new StateStoreError(targetHostId ? 'host-unreachable' : 'host-close-failed', `AHP Host "${hostId}" is not registered`, { explicitRejection: true });
       return;
     }
     if (actor !== retirementActor) {
@@ -1505,10 +1505,16 @@ export function createControlPlane({
       }
     }
     const controlService = typeof host.metadata?.controlService === 'string' ? host.metadata.controlService.trim() : '';
+    const route = { service: controlService || host.service, role: host.role, machineId: host.machineId };
+    const resolveTarget = current => suspensionHost(stateStore, {
+      ...current, machineId: host.machineId, metadata: { hostId },
+    });
+    const target = resolveTarget(session);
+    if (!target && listLiveProviders && !listLiveProviders(route).length) {
+      throw new StateStoreError('host-close-failed', `AHP Host "${hostId}" is offline`, { explicitRejection: true });
+    }
     const ack = await requestProviderJsonRpc({
-      service: controlService || host.service,
-      role: host.role,
-      machineId: host.machineId,
+      ...(target || route),
       actor,
       request: {
         op: 'session.close', sessionId: session.sessionId,
@@ -1526,7 +1532,15 @@ export function createControlPlane({
         explicitRejection: ack.notSent === true || ack.closeRefused === true,
       });
     }
-    return ack.ok ? ack : null;
+    if (!ack.ok) return null;
+    return {
+      ack,
+      stillCurrent() {
+        const current = stateStore.getSession(session.sessionId);
+        return current?.revision === session.revision && stateStore.getHost(hostId)?.revision === host.revision
+          && resolveTarget(current)?.identity === target?.identity;
+      },
+    };
   }
 
   function validTerminalBoundary(session, b) {
@@ -1606,9 +1620,10 @@ export function createControlPlane({
     assertOwnedOrAdmin(session, actor, admin, `session "${sessionId}"`);
   }
 
-  function listSessionCustody(store, sessionId) {
+  function listSessionCustody(store, sessionId, retiringForumThreadId = null) {
     const claims = new Map(store.listClaims({ sessionId }).filter(isOpenClaim).map(claim => [claim.claimId, claim]));
     const threadIds = new Set(store.listThreads({ activeSessionId: sessionId }).map(thread => thread.threadId));
+    if (retiringForumThreadId) threadIds.add(retiringForumThreadId);
     const forum = getForumStore?.();
     const binding = forum?.getWorkerBinding(sessionId);
     if (binding?.threadId && forum.getThread(binding.threadId)?.activeSessionId === sessionId) threadIds.add(binding.threadId);
@@ -1881,6 +1896,14 @@ export function createControlPlane({
       threadId: forumThread.threadId, owner: forumThread.owner, title: forumThread.title,
       metadata: { forumCustodyProjection: true },
     });
+  }
+
+  function forumRetirementLease(session) {
+    const forum = session.forumBound ? requireForumStore() : getForumStore?.();
+    const binding = forum?.getWorkerBinding(session.sessionId);
+    const thread = binding?.threadId ? forum.getThread(binding.threadId) : null;
+    if (thread?.activeSessionId !== session.sessionId || thread.executionRevision !== binding.executionRevision) return null;
+    return { threadId: thread.threadId, executionRevision: thread.executionRevision };
   }
 
   function withForumWorker(forum, thread, store, actor, admin, fn) {
@@ -3437,13 +3460,15 @@ export function createControlPlane({
             });
             const blocking = getBlockingClaims();
             if (blocking.length) return blockedByClaims(blocking);
+            const forumLease = pending && Object.hasOwn(pending, 'forumLease') ? pending.forumLease : forumRetirementLease(sess);
             const intent = pending || {
               id: randomUUID(), priorStatus: sess.status, reason: evaluation.reason,
               idleOnly: evaluation.reason !== 'suspension-ttl-expired',
               closeReason: typeof params.reason === 'string' && params.reason.trim() ? params.reason.trim().slice(0, 256) : evaluation.reason,
               fallbackBoundary: terminalBoundaryForClose(sess, null, params.terminalBoundary),
+              forumLease,
             };
-            if (!pending) store.updateSessionStatus(sid, {
+            const draining = pending ? sess : store.updateSessionStatus(sid, {
               status: 'draining', expectedRevision: sess.revision, metadata: { idleRetirement: intent },
             });
             const restore = () => store.updateSessionStatus(sid, {
@@ -3456,7 +3481,7 @@ export function createControlPlane({
                 const restored = pending ? sess : restore();
                 return { ...blockedByClaims(latestBlocking), session: restored };
               }
-              hostClose = await closeHostSession(sess, actor, { required: true, idleOnly: intent.idleOnly, admin, retirementId: intent.id });
+              hostClose = await closeHostSession(draining, actor, { required: true, idleOnly: intent.idleOnly, admin, retirementId: intent.id });
             } catch (err) {
               const hostRefused = err.code === 'session-not-idle' || err.detail?.explicitRejection === true;
               if (!pending && hostRefused && pendingIdleRetirement(store.getSession(sid))?.id === intent.id) restore();
@@ -3465,16 +3490,26 @@ export function createControlPlane({
               }
               throw err;
             }
+            if (hostClose && !hostClose.stillCurrent()) {
+              throw new StateStoreError('host-close-failed', `AHP Host or Session changed during closure of "${sid}"; retry retirement`);
+            }
             const latestClaims = store.listClaims({ sessionId: sid });
-            const preservedThreadClaims = listSessionCustody(store, sid).filter(c => !isStandaloneClaim(c));
+            const preservedThreadClaims = listSessionCustody(store, sid, forumLease?.threadId).filter(c => !isStandaloneClaim(c));
+            if (forumLease) {
+              requireForumStore().retireWorkerLease({
+                ...forumLease, sessionId: sid,
+                hasOpenCustody: preservedThreadClaims.some(claim => claim.threadId === forumLease.threadId),
+              });
+            }
             for (const c of latestClaims.filter(c => isStandaloneClaim(c) && c.resourceKind !== 'worktree'
               && c.status === 'active' && c.dirtyState === 'clean')) {
               store.releaseClaim(c.claimId, { force: false, reason: 'idle-retirement-clean' });
             }
             const latestSess = store.getSession(sid) || sess;
-            const terminalBoundary = terminalBoundaryForClose(latestSess, hostClose?.terminalBoundary, intent.fallbackBoundary);
+            const terminalBoundary = terminalBoundaryForClose(latestSess, hostClose?.ack.terminalBoundary, intent.fallbackBoundary);
             const closedSess = store.updateSessionStatus(sid, {
               status: 'closed',
+              expectedRevision: latestSess.revision,
               metadata: {
                 ...(latestSess.metadata || {}),
                 closedAt: new Date().toISOString(),
@@ -3483,7 +3518,7 @@ export function createControlPlane({
                 suspensionExpiresAt: null,
                 ...(terminalBoundary ? { terminalBoundary } : {}),
               },
-            });
+            }, { hostClosed: Boolean(hostClose) });
             emitChange('session.retired_idle', { sessionId: sid, reason: evaluation.reason, preservedThreadClaimCount: preservedThreadClaims.length });
             return {
               retired: true,
@@ -4776,10 +4811,13 @@ export function createControlPlane({
           if (!existing) throw new StateStoreError('not-found', `Thread not found: ${params.threadId}`);
           assertOwnedOrAdmin(existing, actor, admin, `thread "${params.threadId}"`);
           authorizeHandbackSession(store, params.sessionId, actor, admin);
+          const forumWorker = existing.metadata?.forumCustodyProjection === true
+            ? assertForumWorkerAuthority(params.sessionId) : null;
           result = store.recordThreadHandback(params.threadId, params.handback, {
             sessionId: params.sessionId,
             expectedRevision: params.expectedRevision,
             expectedExecutionRevision: params.expectedExecutionRevision,
+            forumWorker,
           });
           emitChange('thread.handback', { threadId: params.threadId });
           break;

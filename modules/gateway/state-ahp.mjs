@@ -1019,22 +1019,29 @@ export function createAhpControlOps({
 
   // --- Durable Threads (Custody Owners) ---
 
-  function normalizeLeasedHandback(thread, handback, { sessionId, expectedRevision, expectedExecutionRevision, nowIso }) {
+  function normalizeLeasedHandback(thread, handback, { sessionId, expectedRevision, expectedExecutionRevision, nowIso, forumWorker = null }) {
     if (!thread) throw new StateStoreError('not-found', 'Thread not found for handback');
     assertValidId(sessionId, 'sessionId');
     if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 1) {
       throw new StateStoreError('invalid-input', 'Writing a handback requires expectedRevision');
     }
     const worker = ensureCollection('sessions')[sessionId];
-    if (thread.status === 'archived' || thread.activeSessionId !== sessionId || !worker || !['active', 'idle'].includes(worker.status)) {
+    const projected = thread.metadata?.forumCustodyProjection === true;
+    const holdsLease = projected
+      ? forumWorker?.threadId === thread.threadId && forumWorker?.activeSessionId === sessionId
+      : thread.activeSessionId === sessionId;
+    if (thread.status === 'archived' || !holdsLease || !worker || !['active', 'idle'].includes(worker.status)) {
       throw new StateStoreError('conflict', `Session "${sessionId}" does not hold the active execution lease for Thread "${thread.threadId}"`);
     }
     checkExpectedRevision(thread, expectedRevision, `threads/${thread.threadId}`);
+    if (projected && expectedExecutionRevision === undefined) {
+      throw new StateStoreError('invalid-input', 'Writing a Forum Thread handback requires expectedExecutionRevision');
+    }
     if (expectedExecutionRevision !== undefined) {
       if (!Number.isSafeInteger(expectedExecutionRevision) || expectedExecutionRevision < 1) {
         throw new StateStoreError('invalid-input', 'Invalid expectedExecutionRevision');
       }
-      if (expectedExecutionRevision !== thread.executionRevision) {
+      if (expectedExecutionRevision !== (projected ? forumWorker.executionRevision : thread.executionRevision)) {
         throw new StateStoreError('conflict', `Thread "${thread.threadId}" execution revision has changed`);
       }
     }
@@ -1185,14 +1192,14 @@ export function createAhpControlOps({
     };
   }
 
-  function recordThreadHandback(threadId, handback, { sessionId, expectedRevision, expectedExecutionRevision } = {}) {
+  function recordThreadHandback(threadId, handback, { sessionId, expectedRevision, expectedExecutionRevision, forumWorker } = {}) {
     assertWritable();
     assertValidId(threadId, 'threadId');
     const threads = ensureCollection('threads');
     const existing = Object.hasOwn(threads, threadId) ? threads[threadId] : null;
     if (!existing) throw new StateStoreError('not-found', `Thread not found: ${threadId}`);
     const nowIso = currentIso();
-    const normalized = normalizeLeasedHandback(existing, handback, { sessionId, expectedRevision, expectedExecutionRevision, nowIso });
+    const normalized = normalizeLeasedHandback(existing, handback, { sessionId, expectedRevision, expectedExecutionRevision, nowIso, forumWorker });
     threads[threadId] = deepMergePreservingUnknown(existing, {
       handback: normalized,
       updatedAt: nowIso,

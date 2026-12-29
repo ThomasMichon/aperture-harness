@@ -494,13 +494,13 @@ The Host marks the session log terminal after it closes the runtime session. If 
 
 The Gateway automatically checks whether detached sessions can be retired. An active session can retire when the Host confirms it is idle and has no queued turns. An open standalone worktree claim blocks retirement until the allocator verifies and disposes of the worktree, or the claim is explicitly settled or transferred. Suspended sessions stay resumable unless their explicit suspension deadline expires.
 
-If the Gateway restarts during idle retirement, its next sweep retries the recorded close request. The Host can return its saved acknowledgment without reopening the session.
+If the Gateway restarts during idle retirement, its next sweep retries the recorded close request. The current Host can return its saved acknowledgment without reopening the session. After it confirms a Forum worker closed, the Gateway releases that worker's Forum lease. The Thread keeps its contract and resource claims, and can admit a replacement worker.
 
 If `sessions.close` cannot confirm whether the Host closed the session, the Gateway leaves it `draining` and blocks new work. Retry `sessions.close` to confirm the outcome.
 
 After a forced close, retry `sessions.close` when the Host is available. The Gateway saves the Host's terminal log boundary if it was not available before. If the Host has already confirmed closure but has no boundary, supply the fallback `terminalBoundary` on that retry.
 
-To save a Thread handback, pass the current worker's `sessionId` and the Thread's current `revision` as `expectedRevision` to `threads.handback` or `threads.upsert`. If you also pass `expectedExecutionRevision`, it must match the current execution generation. Save the handback before moving the execution lease to another worker.
+To save a Thread handback, pass the current worker's `sessionId` and the Thread's current `revision` as `expectedRevision` to `threads.handback` or `threads.upsert`. If you also pass `expectedExecutionRevision`, it must match the current execution generation. For a Forum Thread, use `threads.handback` with the custody record's `revision` and the Forum Thread's `executionRevision`; both are required. Save the handback before moving the execution lease to another worker.
 
 To assign or clear an existing Thread's worker lease, pass its current `revision` as `expectedRevision`. Use `threads.archive` to archive a Thread, and pass `expectedRevision` if it has a worker lease. If the change conflicts, read the Thread again before deciding whether to retry.
 Supply a stable `threadId` when creating a Thread, and reuse it if you retry the request.
