@@ -1096,6 +1096,13 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
       }),
       /at least 32 random bytes/u,
     );
+    assert.throws(
+      () => createGatewayHub({
+        verifyAuth: verify,
+        browserAuth: { edgeJwt: { issuer: 'https://edge.example.org', audience: 'aud-1', jwksUri: 'https://edge.example.org/certs', allowedPrincipals: ['a@example.org'], roles: 'readonly' } },
+      }),
+      /roles must be a non-empty array/u,
+    );
 
     const idpKeys = generateKeyPairSync('ed25519');
     const idpJwk = { ...idpKeys.publicKey.export({ format: 'jwk' }), kid: 'idp-k1', use: 'sig', alg: 'EdDSA' };
@@ -1379,12 +1386,14 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
         await tightenedHub.close();
       }
 
-      // Logout clears session cookie.
+      // Logout revokes session server-side so replaying the prior cookie fails closed.
       const logoutRes = await fetch(`${oidcBase}/auth/logout`, {
         method: 'POST',
         headers: { Cookie: sessionCookie, 'X-Aperture-CSRF': '1', Origin: oidcBase },
       });
       assert.equal(logoutRes.status, 200);
+      const afterLogoutUi = await fetch(`${oidcBase}/ui/`, { headers: { Cookie: sessionCookie }, redirect: 'manual' });
+      assert.equal(afterLogoutUi.status, 302);
     } finally {
       if (oidcHub) await oidcHub.close();
       if (edgeHub) await edgeHub.close();

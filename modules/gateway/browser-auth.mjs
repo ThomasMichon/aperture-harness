@@ -312,6 +312,21 @@ function parseOptionalRequiredGroup(raw, label) {
   return raw.trim();
 }
 
+function parseOptionalRoles(raw, label) {
+  if (raw === undefined || raw === null) return ['user'];
+  if (!Array.isArray(raw) || raw.length === 0) {
+    throw new Error(`${label} must be a non-empty array of strings when provided`);
+  }
+  const out = [];
+  for (const item of raw) {
+    if (typeof item !== 'string' || !item.trim()) {
+      throw new Error(`${label} entries must be non-empty strings`);
+    }
+    out.push(item.trim());
+  }
+  return [...new Set(out)];
+}
+
 function parseClockSkewSec(raw, label) {
   const val = raw === undefined || raw === null ? 30 : raw;
   if (typeof val !== 'number' || !Number.isFinite(val) || val < 0 || val > 300) {
@@ -461,9 +476,7 @@ export function createBrowserAuthHandler(config = null) {
     });
     const headerName = String(e.headerName || 'cf-access-jwt-assertion').trim().toLowerCase();
     const cookieName = e.cookieName === null ? null : String(e.cookieName || 'CF_Authorization').trim();
-    const assignedRoles = Array.isArray(e.roles) && e.roles.length > 0
-      ? [...new Set(e.roles.map(r => String(r).trim()).filter(Boolean))]
-      : ['user'];
+    const assignedRoles = parseOptionalRoles(e.roles, 'browserAuth.edgeJwt.roles');
     edgeJwtCfg = { issuer: exactEdgeIssuer, verifier, subjectClaim, allowRule, headerName, cookieName, assignedRoles };
   }
 
@@ -524,9 +537,7 @@ export function createBrowserAuthHandler(config = null) {
     if (typeof doFetch !== 'function') {
       throw new Error('browserAuth.oidc requires Node 22+ fetch or a custom fetchImpl');
     }
-    const assignedRoles = Array.isArray(o.roles) && o.roles.length > 0
-      ? [...new Set(o.roles.map(r => String(r).trim()).filter(Boolean))]
-      : ['user'];
+    const assignedRoles = parseOptionalRoles(o.roles, 'browserAuth.oidc.roles');
     const verificationSource = o.publicKeyPem
       ? `pem:${createHash('sha256').update(String(o.publicKeyPem), 'utf8').digest('hex').slice(0, 32)}`
       : (explicitJwksUri ? `jwks:${explicitJwksUri}` : 'discovery');
@@ -660,6 +671,30 @@ export function createBrowserAuthHandler(config = null) {
     return secure ? `__Host-${base}` : base;
   }
 
+  const revokedSessions = new Map(); // sid -> expMs
+  const revokeListeners = new Set();
+
+  function pruneRevokedSessions(nowMs = Date.now()) {
+    for (const [sid, expMs] of revokedSessions.entries()) {
+      if (expMs <= nowMs) revokedSessions.delete(sid);
+    }
+  }
+
+  function revokeSessionId(sid, expMs) {
+    if (typeof sid !== 'string' || !sid) return;
+    pruneRevokedSessions();
+    revokedSessions.set(sid, Number.isFinite(expMs) ? expMs : Date.now() + DEFAULT_SESSION_TTL_SEC * 1000);
+    for (const fn of revokeListeners) {
+      try { fn(sid); } catch {}
+    }
+  }
+
+  function onSessionRevoked(fn) {
+    if (typeof fn !== 'function') return () => {};
+    revokeListeners.add(fn);
+    return () => revokeListeners.delete(fn);
+  }
+
   async function authenticateRequest(req, { requireCsrf = false, requireSameOrigin = false } = {}) {
     const transport = resolveTransportSecurity(req);
     if (!transport.ok) {
@@ -669,6 +704,8 @@ export function createBrowserAuthHandler(config = null) {
     const secure = transport.secure;
     let actor = null;
     let method = null;
+    let sessionId = null;
+    let expiresAtMs = null;
 
     // 1. Check OIDC session cookie first (defer reading session secret until an OIDC cookie is actually present).
     if (oidcCfg) {
@@ -681,8 +718,12 @@ export function createBrowserAuthHandler(config = null) {
         } catch {
           session = null;
         }
+        pruneRevokedSessions();
         if (
           session
+          && typeof session.sid === 'string'
+          && session.sid
+          && !revokedSessions.has(session.sid)
           && typeof session.principal === 'string'
           && session.principal
           && typeof session.claimVal === 'string'
@@ -698,6 +739,8 @@ export function createBrowserAuthHandler(config = null) {
             machineId: null,
           };
           method = 'oidc-session';
+          sessionId = session.sid;
+          expiresAtMs = session.exp * 1000;
         }
       }
     }
@@ -732,6 +775,7 @@ export function createBrowserAuthHandler(config = null) {
             machineId: null,
           };
           method = 'edge-jwt';
+          expiresAtMs = claims.exp * 1000;
         }
       }
     }
@@ -747,7 +791,7 @@ export function createBrowserAuthHandler(config = null) {
       return { ok: false, status: 403, message: 'Missing X-Aperture-CSRF header' };
     }
 
-    return { ok: true, method, actor };
+    return { ok: true, method, actor, sessionId, expiresAtMs };
   }
 
   async function handleOidcLogin(req, res) {
@@ -981,8 +1025,10 @@ export function createBrowserAuthHandler(config = null) {
 
     // Always key Gateway resource ownership by issuer + immutable OIDC `sub` (never a mutable email/username).
     const scopedPrincipal = `${oidcCfg.issuer}#${idClaims.sub}`;
+    const sid = randomBytes(16).toString('base64url');
     const sessionVal = signCookiePayload(
       {
+        sid,
         principal: scopedPrincipal,
         claimVal: admissionClaimVal,
         pol: oidcCfg.policyHash,
@@ -1003,7 +1049,7 @@ export function createBrowserAuthHandler(config = null) {
     res.end();
   }
 
-  function handleOidcLogout(req, res) {
+  async function handleOidcLogout(req, res) {
     const transport = resolveTransportSecurity(req);
     if (!transport.ok) {
       res.writeHead(400, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
@@ -1016,6 +1062,17 @@ export function createBrowserAuthHandler(config = null) {
       return;
     }
     const secure = transport.secure;
+    if (oidcCfg) {
+      const cookies = parseCookies(req?.headers?.cookie || '');
+      const rawSession = cookies[sessionCookieName(secure)];
+      if (rawSession) {
+        try {
+          const keyBuf = await oidcCfg.sessionSecretHolder.getKeyBuffer();
+          const session = verifyCookiePayload(rawSession, keyBuf);
+          if (session?.sid) revokeSessionId(session.sid, session.exp * 1000);
+        } catch {}
+      }
+    }
     res.writeHead(200, {
       'Content-Type': 'application/json',
       'Cache-Control': 'no-store',
@@ -1031,5 +1088,6 @@ export function createBrowserAuthHandler(config = null) {
     handleOidcLogin,
     handleOidcCallback,
     handleOidcLogout,
+    onSessionRevoked,
   };
 }

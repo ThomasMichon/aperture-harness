@@ -90,8 +90,45 @@ export function createGatewayHub({
   const connections = new Map(); // connId -> conn
   const registrations = new Map(); // regId -> { registrationId, connId, service, role, machineId, generation, capabilities, metadata, registeredAt }
   const pendingPresenceResync = new Set();
-  const activeSseClients = new Set(); // { res, unsub }
-  const activeAhpProxies = new Set(); // { close() }
+  const activeSseClients = new Set(); // { res, unsub, sessionId, close() }
+  const activeAhpProxies = new Set(); // { sessionId, close() }
+
+  function scheduleExpiryClose(expiresAtMs, onExpire) {
+    if (!Number.isFinite(expiresAtMs)) return () => {};
+    let timer = null;
+    let cancelled = false;
+    const arm = () => {
+      if (cancelled) return;
+      const remaining = expiresAtMs - Date.now();
+      if (remaining <= 0) {
+        onExpire();
+        return;
+      }
+      const delay = Math.min(remaining, 2_147_483_647);
+      timer = setTimeout(() => {
+        timer = null;
+        if (Date.now() >= expiresAtMs) onExpire();
+        else arm();
+      }, delay);
+      timer.unref();
+    };
+    arm();
+    return () => {
+      cancelled = true;
+      if (timer) { clearTimeout(timer); timer = null; }
+    };
+  }
+
+  if (browserAuthHandler) {
+    browserAuthHandler.onSessionRevoked(sid => {
+      for (const proxy of [...activeAhpProxies]) {
+        if (proxy.sessionId === sid) proxy.close();
+      }
+      for (const sse of [...activeSseClients]) {
+        if (sse.sessionId === sid) sse.close();
+      }
+    });
+  }
 
   // Opens a Hub-initiated multiplexed stream to a live registered provider (used for
   // active connection probing, Host acknowledgement, and direct Hub AHP WebSocket proxying).
@@ -989,7 +1026,7 @@ export function createGatewayHub({
         return;
       }
       if (browserAuthHandler?.hasOidc && reqPath === '/auth/logout' && req.method === 'POST') {
-        browserAuthHandler.handleOidcLogout(req, res);
+        await browserAuthHandler.handleOidcLogout(req, res);
         return;
       }
       if (controlPlane && req.method === 'GET' && (reqPath === '/ui' || reqPath === '/ui/')) {
@@ -1074,12 +1111,24 @@ export function createGatewayHub({
         const unsub = controlPlane.subscribeEvents(ev => {
           if (!res.writableEnded) res.write(`event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`);
         });
-        const sseEntry = { res, unsub };
-        activeSseClients.add(sseEntry);
+        let cancelSseExpiry = () => {};
+        const sseEntry = {
+          res,
+          unsub,
+          sessionId: authRes.sessionId || null,
+          close() {
+            cleanupSse();
+            if (!res.writableEnded) { try { res.end(); } catch {} }
+          },
+        };
         const cleanupSse = () => {
+          if (!activeSseClients.has(sseEntry)) return;
           activeSseClients.delete(sseEntry);
+          cancelSseExpiry();
           unsub();
         };
+        activeSseClients.add(sseEntry);
+        cancelSseExpiry = scheduleExpiryClose(authRes.expiresAtMs, () => sseEntry.close());
         req.on('close', cleanupSse);
         res.on('close', cleanupSse);
         return;
@@ -1110,10 +1159,13 @@ export function createGatewayHub({
     if (ahpMatch && upgrade === 'websocket' && typeof wsKey === 'string') {
       let cleaned = false;
       let streamCleanup = null;
+      let cancelExpiry = () => {};
       const entry = {
+        sessionId: null,
         close() {
           if (cleaned) return;
           cleaned = true;
+          cancelExpiry();
           activeAhpProxies.delete(entry);
           if (streamCleanup) { try { streamCleanup(); } catch {} }
           if (!socket.destroyed) { try { socket.destroy(); } catch {} }
@@ -1136,6 +1188,8 @@ export function createGatewayHub({
           entry.close();
           return;
         }
+        entry.sessionId = authRes.sessionId || null;
+        cancelExpiry = scheduleExpiryClose(authRes.expiresAtMs, () => entry.close());
         let hostId;
         try {
           hostId = decodeURIComponent(ahpMatch[1]);
