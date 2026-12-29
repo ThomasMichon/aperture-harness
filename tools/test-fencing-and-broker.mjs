@@ -499,6 +499,7 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
     const fakeLivePids = new Set();
     const boundary = createVenueProcessBoundary({
       venueId: 'venue-proc-test',
+      platform: 'win32',
       verifyContainmentEmptyFn: () => fakeLivePids.size === 0,
       spawnFn: () => {
         const pid = 99001;
@@ -511,6 +512,7 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
     // Default requireEnforcedContainment MUST reject process-group-only stop certification when PIDs were spawned!
     const unenforced = createVenueProcessBoundary({
       venueId: 'venue-proc-unenforced',
+      platform: 'win32',
       spawnFn: () => ({ pid: 99002, once() {} }),
       isAliveFn: () => false,
       killPidFn: async () => {},
