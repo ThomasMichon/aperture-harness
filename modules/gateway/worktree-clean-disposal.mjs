@@ -34,6 +34,8 @@ const IN_PROGRESS_GIT_MARKERS = Object.freeze([
   { path: 'MERGE_HEAD', kind: 'merge' },
   { path: 'CHERRY_PICK_HEAD', kind: 'cherry-pick' },
   { path: 'REVERT_HEAD', kind: 'revert' },
+  { path: 'BISECT_START', kind: 'bisect' },
+  { path: 'BISECT_HEAD', kind: 'bisect' },
   { path: 'BISECT_LOG', kind: 'bisect' },
   { path: 'sequencer', kind: 'sequencer' },
 ]);
@@ -85,6 +87,12 @@ function resolveWorktreeGitDir(workspaceDir) {
     return isAbsolute(raw) ? raw : resolve(absWs, raw);
   }
   return null;
+}
+
+function findInProgressGitOperations(gitDir) {
+  return [...new Set(IN_PROGRESS_GIT_MARKERS
+    .filter(({ path }) => lstatSync(join(gitDir, path), { throwIfNoEntry: false }))
+    .map(({ kind }) => kind))];
 }
 
 function normalizeRelativePosix(p) {
@@ -230,7 +238,6 @@ export async function verifyWorktreeTrueClean({
   }
 
   const reasons = [];
-  const inProgressOps = [];
 
   // 2. Inspect worktree gitdir for in-progress Git operations (rebase/merge/cherry-pick/revert/bisect).
   const gitDir = resolveWorktreeGitDir(absWs);
@@ -252,12 +259,8 @@ export async function verifyWorktreeTrueClean({
       unpushedCommitCount: null,
     };
   }
-  for (const marker of IN_PROGRESS_GIT_MARKERS) {
-    if (existsSync(join(gitDir, marker.path))) {
-      inProgressOps.push(marker.kind);
-      reasons.push(`in-progress-git-op:${marker.kind}`);
-    }
-  }
+  const inProgressOps = findInProgressGitOperations(gitDir);
+  reasons.push(...inProgressOps.map(kind => `in-progress-git-op:${kind}`));
 
   // 3. Check staged, unstaged, untracked, AND ignored files (never blindly allowing node_modules/target!).
   let statusParsed = { staged: [], unstaged: [], untracked: [], ignored: [] };
@@ -467,6 +470,18 @@ export async function disposeCleanWorktree({
   const { ignored } = await readWorktreeStatus(absWs, gitRunner);
   if (ignored.some(path => !isDeclaredDisposablePath(path, verification.declaredDisposablePaths))) {
     const err = new Error('Refusing worktree disposal: unknown-ignored-files');
+    err.code = 'requires-settlement';
+    throw err;
+  }
+  const gitDir = resolveWorktreeGitDir(absWs);
+  if (!gitDir || !statSync(gitDir, { throwIfNoEntry: false })?.isDirectory()) {
+    const err = new Error('Refusing worktree disposal: worktree gitdir unavailable');
+    err.code = 'requires-settlement';
+    throw err;
+  }
+  const inProgressOps = findInProgressGitOperations(gitDir);
+  if (inProgressOps.length > 0) {
+    const err = new Error(`Refusing worktree disposal: ${inProgressOps.map(kind => `in-progress-git-op:${kind}`).join(', ')}`);
     err.code = 'requires-settlement';
     throw err;
   }

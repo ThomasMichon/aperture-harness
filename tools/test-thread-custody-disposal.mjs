@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, test } from 'node:test';
@@ -194,6 +194,38 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
     await assert.rejects(() => disposeCleanWorktree({ repoPath: root, workspaceDir: other, verification: sqRecovered, gitRunner: mockGit }), /verification does not match/u);
     await assert.rejects(() => disposeCleanWorktree({ repoPath: root, workspaceDir: wtDir, branch: 'feat/other', deleteBranch: true, verification: sqRecovered, gitRunner: mockGit }), /verification does not match/u);
     await assert.rejects(() => disposeCleanWorktree({ repoPath: root, workspaceDir: wtDir, headSha: 'different', verification: sqRecovered, gitRunner: mockGit }), /verification does not match/u);
+  });
+
+  test('disposal rejects Git operations started after verification in the linked worktree gitdir', async () => {
+    const root = makeTmp('p84-late-git-op-');
+    const workspaceDir = join(root, 'worktree');
+    const gitDir = join(root, 'worktrees', 'worktree');
+    mkdirSync(workspaceDir);
+    mkdirSync(gitDir, { recursive: true });
+    writeFileSync(join(workspaceDir, '.git'), 'gitdir: ../worktrees/worktree\n');
+    let lateMarker = null;
+    const gitRunner = async ([, , op, , , ref]) => {
+      switch (op) {
+        case 'rev-parse': return { stdout: ref === 'main' ? 'refs/heads/main\n' : 'abc123\n' };
+        case 'symbolic-ref': return { stdout: 'feat/worker\n' };
+        case 'rev-list': return { stdout: '0\n' };
+        case 'status':
+          if (lateMarker) writeFileSync(join(gitDir, lateMarker), 'in progress\n');
+          return { stdout: '' };
+        case 'worktree': assert.fail('Must not invoke worktree remove while a Git operation is in progress');
+        default: return { stdout: '' };
+      }
+    };
+    const verification = await verifyWorktreeTrueClean({ workspaceDir, intendedUpstreamRef: 'main', gitRunner });
+    assert.equal(verification.clean, true, verification.reasons.join(', '));
+    for (const [marker, kind] of [['BISECT_START', 'bisect'], ['MERGE_HEAD', 'merge']]) {
+      lateMarker = marker;
+      await assert.rejects(disposeCleanWorktree({ repoPath: root, workspaceDir, verification, gitRunner }), {
+        code: 'requires-settlement', message: new RegExp(`in-progress-git-op:${kind}`, 'u'),
+      });
+      assert.equal(existsSync(join(gitDir, marker)), true);
+      rmSync(join(gitDir, marker));
+    }
   });
 
   test('provisioning binds custody to the active Thread and resume uses saved claim and clean descriptors', async () => {
