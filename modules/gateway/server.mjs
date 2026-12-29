@@ -58,12 +58,12 @@ export function createGatewayHub({
 
   const ownsArtifactStore = !artifactStore && Boolean(artifactStoreDir);
   const activeArtifactStore = artifactStore || (artifactStoreDir ? openArtifactStore(artifactStoreDir) : null);
-  const SAFE_ARTIFACT_SCOPE_RE = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$/u;
   const resolveArtifactScope = (actor) => {
-    const raw = String(actor.scopeKey || actor.principal || 'default');
-    if (SAFE_ARTIFACT_SCOPE_RE.test(raw)) return raw;
-    // Deterministically hash valid principals containing characters like '+' or '|' without collapsing distinct identities.
-    return `principal:${createHash('sha256').update(raw, 'utf8').digest('hex').slice(0, 32)}`;
+    const raw = typeof actor.scopeKey === 'string' && actor.scopeKey.length > 0
+      ? `scope:${actor.scopeKey}`
+      : `principal:${String(actor.principal || 'default')}`;
+    // Canonicalize every identity through the same SHA-256 encoding so raw and hashed forms can never collide.
+    return `id:${createHash('sha256').update(raw, 'utf8').digest('hex')}`;
   };
   const handleArtifactsHttp = activeArtifactStore
     ? createArtifactApiHandler(activeArtifactStore, {
@@ -926,6 +926,7 @@ export function createGatewayHub({
             ok: true,
             actor: {
               principal: verdict.principal,
+              scopeKey: typeof verdict.scopeKey === 'string' && verdict.scopeKey.length > 0 ? verdict.scopeKey : null,
               roles: Array.isArray(verdict.roles) ? verdict.roles : [],
               allowedMachines: Array.isArray(verdict.allowedMachines) ? [...verdict.allowedMachines] : null,
               machineId: null,

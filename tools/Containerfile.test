@@ -1,0 +1,4 @@
+# Disposable Git-equipped Node 22 test image for `node tools/run-tests.mjs --tier container`.
+FROM docker.io/library/node:22-alpine
+
+RUN apk add --no-cache git

@@ -142,6 +142,19 @@ function runInContainer(opts) {
   if (opts.report) {
     throw new Error('--report is not supported with --tier container (read-only workspace mount)');
   }
+  const testImage = process.env.APERTURE_TEST_IMAGE || 'aperture-harness-test:local';
+  if (!process.env.APERTURE_TEST_IMAGE) {
+    const inspect = spawnSync('podman', ['image', 'exists', testImage], { stdio: 'ignore', windowsHide: true });
+    if (inspect.status !== 0) {
+      const build = spawnSync('podman', [
+        'build', '-t', testImage, '-f', join(REPO_ROOT, 'tools', 'Containerfile.test'), REPO_ROOT,
+      ], { stdio: 'inherit', windowsHide: true });
+      if (build.error || build.status !== 0) {
+        console.error(`Failed to build Git-equipped test image "${testImage}": ${build.error?.message || `exit=${build.status}`}`);
+        process.exit(1);
+      }
+    }
+  }
   const args = [
     'run', '--rm', '--network=none',
     '-v', `${REPO_ROOT}:/workspace:ro`,
@@ -149,7 +162,7 @@ function runInContainer(opts) {
     '-e', 'HOME=/tmp/home',
     '-e', 'TMPDIR=/tmp',
     '-w', '/workspace',
-    'node:22-alpine',
+    testImage,
     'node', 'tools/run-tests.mjs', '--tier', 'unit', '--in-container',
     ...(opts.ci ? ['--ci'] : []),
     ...(opts.skipStartup ? ['--no-startup-check'] : []),

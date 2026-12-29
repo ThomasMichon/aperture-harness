@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 
 // Tier 3 Internal Working Wiki for Aperture Gateway:
@@ -309,18 +309,29 @@ export function openWorkingWiki(repoDir, {
       return { bundled: false, reason: 'empty-wiki', headOid: null };
     }
     const absOut = resolve(outputPath);
-    ensurePrivateDir(dirname(absOut));
+    const outDir = dirname(absOut);
+    ensurePrivateDir(outDir);
+    const stageDir = mkdtempSync(join(outDir, '.wiki-bundle-'));
+    if (process.platform !== 'win32') {
+      try { chmodSync(stageDir, 0o700); } catch { /* Best-effort POSIX tightening. */ }
+    }
+    const stagedBundle = join(stageDir, 'wiki.bundle');
     const tmpRef = `refs/aperture-tmp/bundle-${process.pid}-${randomBytes(6).toString('hex')}`;
     runGit(absRepoDir, ['update-ref', tmpRef, rev]);
     try {
-      runGit(absRepoDir, ['bundle', 'create', absOut, tmpRef]);
-      runGit(absRepoDir, ['bundle', 'verify', absOut]);
-      const heads = runGit(absRepoDir, ['bundle', 'list-heads', absOut]).stdout.trim();
+      runGit(absRepoDir, ['bundle', 'create', stagedBundle, tmpRef]);
+      if (process.platform !== 'win32') {
+        chmodSync(stagedBundle, 0o600);
+      }
+      runGit(absRepoDir, ['bundle', 'verify', stagedBundle]);
+      const heads = runGit(absRepoDir, ['bundle', 'list-heads', stagedBundle]).stdout.trim();
       if (!heads.startsWith(rev)) {
         throw new Error(`Bundle head verification failed: expected ${rev}, got "${heads}"`);
       }
+      renameSync(stagedBundle, absOut);
     } finally {
       runGit(absRepoDir, ['update-ref', '-d', tmpRef], { allowFailure: true });
+      try { rmSync(stageDir, { recursive: true, force: true }); } catch { /* Best-effort staging cleanup. */ }
     }
     return { bundled: true, bundlePath: absOut, headOid: rev, branch };
   }

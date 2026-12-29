@@ -93,6 +93,7 @@ function atomicWriteBlob(blobPath, dataBuf) {
       renameSync(tmp, blobPath);
       fsyncDirBestEffort(parentDir);
       fsyncDirBestEffort(dirname(parentDir));
+      fsyncDirBestEffort(dirname(dirname(parentDir)));
     } catch (err) {
       // Another writer may have published the identical content-addressed blob concurrently.
       if (existsSync(blobPath)) {

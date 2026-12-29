@@ -1,15 +1,15 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, test } from 'node:test';
+import { buildDefaultGatewayHubConfig } from '../modules/gantry/fleet.mjs';
 import { createArtifactApiHandler, openArtifactStore } from '../modules/gateway/artifact-store.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
 import { openWorkingWiki } from '../modules/gateway/working-wiki.mjs';
-
-const HAS_GIT = spawnSync('git', ['--version'], { windowsHide: true }).status === 0;
 
 const tempDirs = [];
 function makeTmp(prefix) {
@@ -147,24 +147,54 @@ describe('Phase 7.2 Tier 2 Content-Addressed Object Store & Tier 3 Local Working
 
     // Live Gateway Hub integration: verify createGatewayHub mounts /api/v1/artifacts cleanly.
     const hubDir = makeTmp('tier2-hub-');
+    const collidingDigest = createHash('sha256').update('a+b', 'utf8').digest('hex').slice(0, 32);
     const hub = createGatewayHub({
       artifactStoreDir: join(hubDir, 'cas'),
-      verifyAuth: async ({ auth }) => (auth?.token === 'valid-tok' ? { ok: true, principal: 'op-1', roles: ['admin'] } : { ok: false }),
+      verifyAuth: async ({ auth }) => {
+        if (auth?.token === 'tok-scope-a') return { ok: true, principal: 'op-1', scopeKey: 'tenant-a', roles: ['user'] };
+        if (auth?.token === 'tok-scope-b') return { ok: true, principal: 'op-1', scopeKey: 'tenant-b', roles: ['user'] };
+        if (auth?.token === 'tok-plus') return { ok: true, principal: 'a+b', roles: ['user'] };
+        if (auth?.token === 'tok-literal') return { ok: true, principal: `principal:${collidingDigest}`, roles: ['user'] };
+        return { ok: false };
+      },
     });
     const addr = await hub.listen(0, '127.0.0.1');
     try {
       const hubUp = await fetch(`http://127.0.0.1:${addr.port}/api/v1/artifacts`, {
         method: 'POST',
-        headers: { authorization: 'Bearer valid-tok', 'content-type': 'text/plain' },
+        headers: { authorization: 'Bearer tok-scope-a', 'content-type': 'text/plain' },
         body: 'via-gateway-hub',
       });
       assert.equal(hubUp.status, 201);
       const hubMeta = await hubUp.json();
       const hubGet = await fetch(`http://127.0.0.1:${addr.port}/api/v1/artifacts/${hubMeta.sha256}`, {
-        headers: { authorization: 'Bearer valid-tok' },
+        headers: { authorization: 'Bearer tok-scope-a' },
       });
       assert.equal(hubGet.status, 200);
       assert.equal(await hubGet.text(), 'via-gateway-hub');
+
+      // Same principal under a different verified scopeKey MUST NOT access tenant-a's artifact.
+      const crossScope = await fetch(`http://127.0.0.1:${addr.port}/api/v1/artifacts/${hubMeta.sha256}`, {
+        headers: { authorization: 'Bearer tok-scope-b' },
+      });
+      assert.equal(crossScope.status, 404);
+
+      // Principal 'a+b' and literal 'principal:<digest>' MUST NOT collide in artifact namespace.
+      const plusUp = await fetch(`http://127.0.0.1:${addr.port}/api/v1/artifacts`, {
+        method: 'POST',
+        headers: { authorization: 'Bearer tok-plus', 'content-type': 'text/plain' },
+        body: 'plus-secret',
+      });
+      assert.equal(plusUp.status, 201);
+      const plusMeta = await plusUp.json();
+      const literalGet = await fetch(`http://127.0.0.1:${addr.port}/api/v1/artifacts/${plusMeta.sha256}`, {
+        headers: { authorization: 'Bearer tok-literal' },
+      });
+      assert.equal(literalGet.status, 404);
+
+      // Gateway deployment config wires artifactStoreDir inside the persistent volume by default.
+      const deployCfg = buildDefaultGatewayHubConfig({ state: true });
+      assert.equal(deployCfg.artifactStoreDir, '/var/lib/aperture-gateway/artifacts');
     } finally {
       await hub.close();
     }
@@ -174,7 +204,7 @@ describe('Phase 7.2 Tier 2 Content-Addressed Object Store & Tier 3 Local Working
   let sharedC1 = null;
   let sharedC2 = null;
 
-  test('[os-boundary] Tier 3 Working Wiki commits atomically in bare Git with optimistic concurrency', { skip: !HAS_GIT }, () => {
+  test('[os-boundary] Tier 3 Working Wiki commits atomically in bare Git with optimistic concurrency', () => {
     const dir = makeTmp('tier3-wiki-shared-');
     const repoDir = join(dir, 'working-wiki.git');
     sharedWiki = openWorkingWiki(repoDir);
@@ -193,7 +223,7 @@ describe('Phase 7.2 Tier 2 Content-Addressed Object Store & Tier 3 Local Working
     sharedC2 = sharedWiki.putPage('topics/brief.md', 'Section A: degraded.\n\nSection B: baseline.\n', { expectedCommitOid: sharedC1.commitOid });
   });
 
-  test('[os-boundary] Tier 3 Working Wiki diffs across commits', { skip: !HAS_GIT }, () => {
+  test('[os-boundary] Tier 3 Working Wiki diffs across commits', () => {
     const c3 = sharedWiki.putPage('topics/brief.md', 'Section A: degraded.\n\nSection B: baseline.\n\nSection C: later valid addition.\n', { expectedCommitOid: sharedC2.commitOid });
     assert.equal(c3.commitOid.length, 40);
     const d = sharedWiki.diff(sharedC1.commitOid, sharedC2.commitOid, { path: 'topics/brief.md' });
@@ -201,7 +231,7 @@ describe('Phase 7.2 Tier 2 Content-Addressed Object Store & Tier 3 Local Working
     assert.ok(d.includes('+Section A: degraded.'));
   });
 
-  test('[os-boundary] Tier 3 Working Wiki 3-way reverts degraded edits while preserving later unrelated edits', { skip: !HAS_GIT }, () => {
+  test('[os-boundary] Tier 3 Working Wiki 3-way reverts degraded edits while preserving later unrelated edits', () => {
     const rev = sharedWiki.revertCommit(sharedC2.commitOid, { reason: 'distiller degraded section A' });
     assert.equal(rev.reverted, true);
     const afterText = sharedWiki.getPage('topics/brief.md').content;
@@ -210,7 +240,7 @@ describe('Phase 7.2 Tier 2 Content-Addressed Object Store & Tier 3 Local Working
     assert.equal(sharedWiki.history('topics/brief.md').length, 4, 'Audit history must remain intact after revert');
   });
 
-  test('[os-boundary] Tier 3 Working Wiki exports read-only Search docs, creates verified git bundles, and refuses remotes', { skip: !HAS_GIT }, () => {
+  test('[os-boundary] Tier 3 Working Wiki exports read-only Search docs, creates verified git bundles, and refuses remotes', () => {
     const dir = makeTmp('tier3-wiki-bundle-');
     const docs = sharedWiki.readIndexableDocuments({ prefix: 'topics' });
     assert.equal(docs.length, 1);
