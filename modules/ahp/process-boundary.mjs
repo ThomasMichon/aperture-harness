@@ -145,6 +145,7 @@ function killWindowsProcessTree(pid, timeoutMs = 3000) {
     const sysRoot = process.env.SYSTEMROOT || process.env.WINDIR || 'C:\\Windows';
     const taskkill = join(sysRoot, 'System32', 'taskkill.exe');
     let settled = false;
+    let timer;
     const finish = (ok, detail = null) => {
       if (settled) return;
       settled = true;
@@ -162,7 +163,7 @@ function killWindowsProcessTree(pid, timeoutMs = 3000) {
       finish(false, err?.message || String(err));
       return;
     }
-    const timer = setTimeout(() => {
+    timer = setTimeout(() => {
       try { killer.kill(); } catch {}
       finish(false, `taskkill timed out for PID ${pid}`);
     }, timeoutMs);

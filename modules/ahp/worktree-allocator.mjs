@@ -1,4 +1,3 @@
-import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   chownSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync,
@@ -109,12 +108,12 @@ export function assertContainedPath(rootDir, targetPath) {
   return absTarget;
 }
 
-export function defaultGitRunner(args, { cwd = null, timeoutMs = 30_000, workerIdentity = null, processBoundary = null, spawnFn = spawn } = {}) {
+export function defaultGitRunner(args, { cwd = null, timeoutMs = 30_000, workerIdentity = null, processBoundary = null } = {}) {
   const gitExe = resolveGitExecutable();
   const extraPath = gitExe !== 'git' ? [dirname(gitExe)] : [];
   return new Promise(resolveGit => {
-    const start = processBoundary ? processBoundary.spawnContained.bind(processBoundary) : spawnFn;
-    const child = start(gitExe, args, {
+    const boundary = processBoundary || createVenueProcessBoundary({ venueId: 'allocator-git' });
+    const child = boundary.spawnContained(gitExe, args, {
       ...(cwd ? { cwd } : {}),
       ...(!processBoundary && workerIdentity ? workerIdentity : {}),
       env: buildCleanGitEnv(process.env, { extraPath }),
@@ -131,23 +130,32 @@ export function defaultGitRunner(args, { cwd = null, timeoutMs = 30_000, workerI
       clearTimeout(timer);
       resolveGit(val);
     };
-    const timer = setTimeout(() => {
+    const capture = (status, error) => ({
+      status, stdout: Buffer.concat(outChunks).toString('utf8'), stderr: Buffer.concat(errChunks).toString('utf8'), error,
+    });
+    const timer = setTimeout(async () => {
       timedOut = true;
-      // Wait for the child to exit before releasing the workspace reservation.
-      try { child.kill('SIGKILL'); } catch {}
+      let stopError;
+      try { await boundary.terminateAll(); } catch (err) { stopError = err; }
+      // Pipes can remain open even when the tracked process has exited.
+      child.stdout.destroy();
+      child.stderr.destroy();
+      const reason = `git timed out after ${timeoutMs}ms`;
+      if (stopError) {
+        finish({ ...capture(1, `${reason}; process termination failed: ${stopError.message}`), terminationUnverified: true });
+      } else {
+        finish(capture(1, reason));
+      }
     }, timeoutMs);
     timer.unref();
     child.stdout.on('data', chunk => outChunks.push(chunk));
     child.stderr.on('data', chunk => errChunks.push(chunk));
     child.once('error', err => {
-      if (!child.pid) finish({ status: 1, stdout: '', stderr: '', error: err.message });
+      if (!timedOut && !child.pid) finish({ status: 1, stdout: '', stderr: '', error: err.message });
     });
-    child.once('close', code => finish({
-      status: timedOut ? 1 : (code ?? 1),
-      stdout: Buffer.concat(outChunks).toString('utf8'),
-      stderr: Buffer.concat(errChunks).toString('utf8'),
-      error: timedOut ? `git timed out after ${timeoutMs}ms` : null,
-    }));
+    child.once('close', code => {
+      if (!timedOut) finish(capture(code ?? 1, null));
+    });
   });
 }
 
@@ -1063,10 +1071,18 @@ export function createWorktreeAllocator({
       let reservation = null;
       let provisioningBoundary = null;
       let processBoundary = null;
+      let unverifiedFallback = false;
       let custody = null;
       let runtime = null;
       let status = {};
+      const runProvisioningGit = async args => {
+        if (unverifiedFallback) throw new Error('Git process termination could not be verified; workspace remains reserved');
+        const result = await runAllocatorGit(repoPath, args, provisioningBoundary);
+        if (result.terminationUnverified && !provisioningBoundary) unverifiedFallback = true;
+        return result;
+      };
       const finishProvisioning = async () => {
+        if (unverifiedFallback) throw new Error('Git process termination could not be verified; workspace remains reserved');
         if (provisioningBoundary) {
           await provisioningBoundary.terminateAll();
           if (provisioningBoundary.verifyStopped().stopped !== true) {
@@ -1080,12 +1096,12 @@ export function createWorktreeAllocator({
       const cleanupProvisioning = async () => {
         if (createdWorktree) {
           if (!worktreeRemoved) {
-            const result = await runAllocatorGit(repoPath, ['worktree', 'remove', '--force', workspace], provisioningBoundary);
+            const result = await runProvisioningGit(['worktree', 'remove', '--force', workspace]);
             if (result.status !== 0) throw new Error('Could not remove the failed Venue worktree');
             worktreeRemoved = true;
           }
           if (!branchRemoved) {
-            const result = await runAllocatorGit(repoPath, ['branch', '-D', branch], provisioningBoundary);
+            const result = await runProvisioningGit(['branch', '-D', branch]);
             if (result.status !== 0) throw new Error('Could not remove the failed Venue branch');
             branchRemoved = true;
           }
@@ -1117,11 +1133,11 @@ export function createWorktreeAllocator({
             throw new StateStoreError('invalid-input', 'Worktree base changed during provisioning');
           }
           if (workerIdentity) chownSync(repoWorktreeBase, workerIdentity.uid, workerIdentity.gid);
-          const addRes = await runAllocatorGit(repoPath, ['worktree', 'add', '-b', branch, workspace, baseRef], provisioningBoundary);
+          const addRes = await runProvisioningGit(['worktree', 'add', '-b', branch, workspace, baseRef]);
           if (addRes.status !== 0) {
             throw new StateStoreError(
               'git-worktree-failed',
-              `git worktree add failed for "${repoLabel}" (${addRes.status}): ${(addRes.stderr || addRes.stdout || addRes.error || '').trim()}`,
+              `git worktree add failed for "${repoLabel}" (${addRes.status}): ${(addRes.error || addRes.stderr || addRes.stdout || '').trim()}`,
             );
           }
           createdWorktree = true;

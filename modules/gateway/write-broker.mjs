@@ -80,6 +80,14 @@ function serializeWritePayload(payload) {
   return json;
 }
 
+function canonicalPayload(json) {
+  return JSON.stringify(JSON.parse(json), (_key, value) => (
+    value && typeof value === 'object' && !Array.isArray(value)
+      ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]))
+      : value
+  ));
+}
+
 function tightenPrivateFile(filePath) {
   if (process.platform === 'win32' || !existsSync(filePath)) return;
   try { chmodSync(filePath, 0o600); } catch { /* Best-effort POSIX tightening. */ }
@@ -795,7 +803,8 @@ export function openWriteBroker(dbPath = ':memory:', {
           && (existing.ref_name ?? null) === (refName ?? null)
           && (existing.expected_revision ?? null) === (expectedRevision ?? null)
           && existing.operation === operation
-          && existing.payload_sha256 === payloadDigest
+          && (existing.payload_sha256 === payloadDigest || (existing.payload_json !== null
+            && canonicalPayload(existing.payload_json) === canonicalPayload(payloadJson)))
         );
         if (!sameRequest) {
           throw new Error(`Idempotency key "${safeIdemKey}" reused with different actor/target/operation/payload`);

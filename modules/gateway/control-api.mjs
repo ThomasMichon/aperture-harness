@@ -3317,17 +3317,14 @@ export function createControlPlane({
           if (!fence) throw new StateStoreError('not-found', 'Gateway resource fence is not configured on this Hub');
           const mId = typeof params.machineId === 'string' && params.machineId.trim() ? params.machineId.trim().toLowerCase() : null;
           if (mId) assertMachineAuthorized(mId, actor, admin);
-          let entries = fence.listCustody({ state: params.state || null, machineId: mId });
-          if (!admin) {
-            entries = entries.filter(e => {
-              try {
-                assertMachineAuthorized(e.machineId, actor, admin);
-                return true;
-              } catch {
-                return false;
-              }
-            });
-          }
+          const entries = fence.listCustody({ state: params.state || null, machineId: mId }).filter(e => {
+            try {
+              assertMachineAuthorized(e.machineId, actor, admin);
+              return true;
+            } catch {
+              return false;
+            }
+          });
           result = {
             authorityIncarnation: fence.authorityIncarnation,
             custody: entries,

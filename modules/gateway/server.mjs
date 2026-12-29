@@ -1209,16 +1209,12 @@ export function createGatewayHub({
           res.end(JSON.stringify({ ok: false, code: 'not-found', message: 'Resource fence not configured' }));
           return;
         }
-        const admin = isAdminActor(authRes.actor, statePolicy);
-        let custody = activeResourceFence.listCustody();
-        if (!admin) {
-          custody = custody.filter(e => isMachineAuthorizedForPrincipal({
-            machineId: e.machineId,
-            principal: authRes.actor.principal,
-            roles: authRes.actor.roles,
-            allowedMachines: authRes.actor.allowedMachines,
-          }).ok);
-        }
+        const custody = activeResourceFence.listCustody().filter(e => isMachineAuthorizedForPrincipal({
+          machineId: e.machineId,
+          principal: authRes.actor.principal,
+          roles: authRes.actor.roles,
+          allowedMachines: authRes.actor.allowedMachines,
+        }).ok);
         res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
         res.end(JSON.stringify({ ok: true, authorityIncarnation: activeResourceFence.authorityIncarnation, custody }));
         return;

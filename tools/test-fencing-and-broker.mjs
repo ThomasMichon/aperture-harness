@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, rmdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -423,6 +424,34 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
     }
   });
 
+  test('broker replays reordered object payloads across reopen but not reordered arrays', async () => {
+    const path = join(makeTmp('broker-reordered-replay-'), 'broker.sqlite');
+    let broker = openWriteBroker(path);
+    const { grantId } = broker.issueGrant({ actor: 'worker-a', repo: 'example/repo', allowedOperations: ['pr.comment'] });
+    let executions = 0;
+    const command = {
+      grantId, actor: 'worker-a', idempotencyKey: 'same-payload', target: { repo: 'example/repo' }, operation: 'pr.comment',
+      executeFn: async () => { executions += 1; return { ok: true }; },
+    };
+    try {
+      const original = await broker.submitExternalWrite({
+        ...command, payload: { number: 7, options: { blocks: [{ text: 'one', kind: 'text' }, { text: 'two' }], style: 'plain' } },
+      });
+      broker.close();
+      broker = openWriteBroker(path);
+      const replay = await broker.submitExternalWrite({
+        ...command, payload: { options: { style: 'plain', blocks: [{ kind: 'text', text: 'one' }, { text: 'two' }] }, number: 7 },
+      });
+      assert.equal(replay.deduplicated, true);
+      assert.equal(replay.intent.intentId, original.intent.intentId);
+      assert.equal(replay.intent.payloadSha256, original.intent.payloadSha256);
+      await assert.rejects(broker.submitExternalWrite({
+        ...command, payload: { number: 7, options: { style: 'plain', blocks: [{ text: 'two' }, { kind: 'text', text: 'one' }] } },
+      }), /reused with different/u);
+      assert.equal(executions, 1);
+    } finally { broker.close(); }
+  });
+
   test('broker upgrades legacy intents without falsely claiming to recover their missing payloads', async () => {
     const dbPath = join(makeTmp('broker-migrate-'), 'broker.sqlite');
     const initial = openWriteBroker(dbPath);
@@ -734,18 +763,33 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
     replacement.releaseReservation(renewed);
   });
 
-  test('Git timeout reports the reason even without stdout or stderr', async () => {
+  test('Git timeout waits for the boundary, not for the Git process pipes to close', async () => {
     const child = new EventEmitter();
-    Object.assign(child, { pid: 1234, stdout: new EventEmitter(), stderr: new EventEmitter() });
-    child.kill = signal => {
-      assert.equal(signal, 'SIGKILL');
-      child.emit('close', null);
+    Object.assign(child, { pid: 1234, stdout: new PassThrough(), stderr: new PassThrough() });
+    let stop;
+    let markTerminationStarted;
+    const terminationStarted = new Promise(resolve => { markTerminationStarted = resolve; });
+    const stopped = new Promise(resolve => { stop = resolve; });
+    const boundary = {
+      spawnContained: () => child,
+      async terminateAll() { markTerminationStarted(); await stopped; },
     };
-    const keepAlive = setTimeout(() => {}, 100);
+    const keepAlive = setTimeout(() => {}, 1000);
     try {
-      const out = await defaultGitRunner(['worktree', 'add'], { timeoutMs: 15, spawnFn: () => child });
+      let completed = false;
+      const running = defaultGitRunner(['worktree', 'add'], { timeoutMs: 15, processBoundary: boundary }).then(result => {
+        completed = true;
+        return result;
+      });
+      await terminationStarted;
+      assert.equal(completed, false);
+      assert.equal(child.stdout.destroyed, false);
+      stop();
+      const out = await running;
       assert.deepEqual(out, { status: 1, stdout: '', stderr: '', error: 'git timed out after 15ms' });
-    } finally { clearTimeout(keepAlive); }
+      assert.equal(child.stdout.destroyed, true);
+      assert.equal(child.stderr.destroyed, true);
+    } finally { stop(); clearTimeout(keepAlive); }
   });
 
   test('provisioning refuses a held ancestor before creating any directories or running Git', async () => {
@@ -1250,6 +1294,43 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
       assert.equal((await sync('carol')).ok, true);
       assert.equal((await sync('other')).code, 'forbidden');
     } finally {
+      fence.close();
+    }
+  });
+
+  test('[os-boundary] custody status filters machine scope for administrators over HTTP and control', async () => {
+    const fence = openResourceFence();
+    for (const machineId of ['box-a', 'box-b']) {
+      fence.acquireWriteCustody({
+        resource: { kind: 'worktree', machineId, resolvedPath: '/srv/venue' }, ownerId: 'worker-a',
+      });
+    }
+    const hub = createGatewayHub({
+      resourceFence: fence,
+      statePath: join(makeTmp('fence-admin-scope-'), 'state.json'),
+      async verifyAuth({ auth }) {
+        return {
+          ok: true, principal: 'operator-a', roles: ['admin'],
+          allowedMachines: auth.token === 'scoped' ? ['Box-A'] : ['*'],
+        };
+      },
+    });
+    try {
+      const { port } = await hub.listen();
+      for (const [token, expected] of [['scoped', ['box-a']], ['all-machines', ['box-a', 'box-b']]]) {
+        const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
+        const url = `http://127.0.0.1:${port}`;
+        const http = await fetch(`${url}/api/v1/fence/status`, { headers });
+        const control = await fetch(`${url}/api/v1/rpc`, {
+          method: 'POST', headers, body: JSON.stringify({ op: 'fence.status' }),
+        });
+        assert.equal(http.status, 200);
+        assert.equal(control.status, 200);
+        assert.deepEqual((await http.json()).custody.map(e => e.machineId), expected);
+        assert.deepEqual((await control.json()).result.custody.map(e => e.machineId), expected);
+      }
+    } finally {
+      await hub.close();
       fence.close();
     }
   });
