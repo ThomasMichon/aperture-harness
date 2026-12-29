@@ -8,9 +8,11 @@ import { createHostSessionLifecycle } from '../modules/ahp/host-runtime.mjs';
 import { AGENDA_SCHEMA_VERSION, openAgendaScheduler } from '../modules/gateway/agenda-scheduler.mjs';
 import { createStaticTokenVerifier } from '../modules/gateway/auth.mjs';
 import { createControlPlane } from '../modules/gateway/control-api.mjs';
+import { createGatewayConnector } from '../modules/gateway/connector.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
+import { createGatewayStateClient } from '../modules/gateway/state-client.mjs';
 import { dispatchStateRpc } from '../modules/gateway/state-service.mjs';
-import { createGatewayStateStore } from '../modules/gateway/state-store.mjs';
+import { createGatewayStateStore, restoreGatewayStateBackup } from '../modules/gateway/state-store.mjs';
 
 const worker = workerId => ({ workerId });
 const asWorker = (...ids) => ({ availableWorkers: ids.map(worker) });
@@ -334,6 +336,48 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     assert.equal(sched.dispatchNext(asWorker('second')).skipped[0].blockedScope, 'threadLineage');
   });
 
+  test('Dispatch RPC replays a lost response instead of taking another queued assignment', async t => {
+    const store = createGatewayStateStore();
+    const sched = openAgendaScheduler(':memory:');
+    t.after(() => { sched.close(); store.close(); });
+    const actor = { principal: 'operator', roles: ['admin'] };
+    for (const sessionId of ['w1', 'w2']) store.upsertSession({ sessionId, machineId: 'host', owner: actor.principal });
+    const api = createControlPlane({ stateStore: store, getAgendaScheduler: () => sched, listLiveProviders: () => [] });
+    const dispatch = (idempotencyKey, availableWorkerIds = ['w1', 'w2']) => api.dispatch({
+      op: 'agenda.dispatchNext', params: { idempotencyKey, availableWorkerIds },
+    }, actor);
+    admit(sched, 'first', { estimatedCostUsd: 3 });
+    admit(sched, 'second', { estimatedCostUsd: 5 });
+    const original = (await dispatch('tick-1')).result;
+    assert.equal(original.dispatched.item.itemId, 'first');
+    assert.deepEqual((await dispatch('tick-1')).result, original);
+    assert.equal((await dispatch('tick-1', ['w2'])).code, 'idempotency-conflict');
+    assert.equal(sched.getItem('second').status, 'queued');
+    assert.equal(sched.getAccountedSpendUsd('fleet', 'global'), 3);
+    assert.equal((await dispatch('tick-2')).result.dispatched.item.itemId, 'second');
+  });
+
+  test('The same dispatch key cannot start new work while a continuation is pending', async t => {
+    const sched = openAgendaScheduler(':memory:');
+    t.after(() => sched.close());
+    const contract = { requiredVenueLocks: ['shared'] };
+    admit(sched, 'original', contract);
+    sched.dispatchNext(asWorker('first'));
+    admit(sched, 'replacement', contract);
+    await sched.requestPreempt({ itemId: 'replacement', ...asWorker('second'), suspendWorkerFn: async () => true });
+    sched.completeItem(resultFor(sched, 'replacement'));
+    admit(sched, 'other', { priority: 1 });
+    const host = Promise.withResolvers();
+    const options = { ...asWorker('first', 'third'), idempotencyKey: 'tick', resumeWorkerFn: () => host.promise };
+    const pending = sched.dispatchNext(options);
+    assert.equal(sched.dispatchNext(options).reason, 'dispatch-in-progress');
+    assert.equal(sched.getItem('other').status, 'queued');
+    host.resolve(true);
+    const resumed = await pending;
+    assert.deepEqual(sched.dispatchNext(options), resumed);
+    assert.equal(sched.getAccountedSpendUsd('fleet', 'global'), 2);
+  });
+
   test('Only an explicit confirmed outcome can refund a reservation', t => {
     const sched = openAgendaScheduler(':memory:');
     t.after(() => sched.close());
@@ -606,20 +650,20 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     });
     const call = (op, params, actor = admin) => api.dispatch({ op, params }, actor);
     const authorId = 'author-session';
-    const authorFact = { threadId: 'review-thread', lineageId: 'author-lineage', prHeadSha: head };
-    const revise = (sessionId, agendaProvenance, actor = admin) => dispatchStateRpc(store, {
-      op: 'sessions.updateStatus', params: { sessionId, agendaProvenance, status: 'active' },
+    const authorFact = { threadId: 'review-thread', lineageId: 'author-lineage', agentPrincipal: 'author-agent', prHeadSha: head };
+    const revise = (sessionId, agendaProvenance, actor = admin, status = 'active') => dispatchStateRpc(store, {
+      op: 'sessions.updateStatus', params: { sessionId, agendaProvenance, status },
     }, actor);
-    for (const [sessionId, owner, lineageId] of [
-      [authorId, 'author', 'author-lineage'],
-      ['same-lineage', 'other', 'author-lineage'],
-      ['same-principal', 'author', 'other-lineage'],
-      ['reviewer', 'reviewer-owner', 'reviewer-lineage'],
-      ['alternate-reviewer', 'alternate-owner', 'alternate-lineage'],
-      ['racing-reviewer', 'race-owner', 'race-lineage'],
+    for (const [sessionId, owner, lineageId, agentPrincipal] of [
+      [authorId, 'reviewer-owner', 'author-lineage', 'author-agent'],
+      ['same-lineage', 'other', 'author-lineage', 'other-agent'],
+      ['same-principal', 'other', 'other-lineage', 'author-agent'],
+      ['reviewer', 'reviewer-owner', 'reviewer-lineage', 'reviewer-agent'],
+      ['alternate-reviewer', 'alternate-owner', 'alternate-lineage', 'alternate-agent'],
+      ['racing-reviewer', 'race-owner', 'race-lineage', 'race-agent'],
     ]) {
       store.upsertSession({ sessionId, owner, machineId: 'host', metadata: { hostId: 'host', lineageId: 'untrusted' } });
-      assert.equal(revise(sessionId, sessionId === authorId ? authorFact : { lineageId }).ok, true);
+      assert.equal(revise(sessionId, sessionId === authorId ? authorFact : { lineageId, agentPrincipal }).ok, true);
     }
     const forge = revise('same-lineage', { lineageId: 'independent' }, { principal: 'other', machineId: 'host' });
     assert.equal(forge.code, 'forbidden');
@@ -644,7 +688,7 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     assert.equal((await verified({ status: 'canceled' })).code, 'forbidden');
     revise('reviewer', { lineageId: 'changed-reviewer-lineage' });
     assert.equal((await verified(proof)).code, 'review-evidence-required');
-    revise('reviewer', { lineageId: 'reviewer-lineage' });
+    revise('reviewer', { lineageId: 'reviewer-lineage', agentPrincipal: 'reviewer-agent' });
     assert.equal((await verified({ ...proof, prHeadSha: nextHead })).code, 'stale-head-sha');
     revise(authorId, { ...authorFact, prHeadSha: nextHead });
     assert.equal((await verified(proof)).code, 'stale-head-sha');
@@ -676,6 +720,15 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     assert.equal((await completion).code, 'review-evidence-required');
     assert.equal(sched.getItem('racing-review').status, 'running');
     assert.equal(sched.getItem('racing-review').activeReservationId, race.result.dispatched.reservationId);
+    assert.equal(store.getSession('racing-reviewer').status, 'closed');
+    const closesBeforeRetry = closeCount;
+    revise('racing-reviewer', { lineageId: 'race-lineage', agentPrincipal: 'race-agent' }, admin, 'closed');
+    const retried = await call('agenda.complete', {
+      itemId: 'racing-review', assignmentId: race.result.dispatched.item.assignmentId,
+      reviewerSessionId: 'racing-reviewer', prHeadSha: nextHead,
+    }, { principal: 'race-owner', machineId: 'host' });
+    assert.equal(retried.result.item.status, 'verified');
+    assert.equal(closeCount, closesBeforeRetry);
 
     const noProof = 'no-author';
     assert.equal((await admitReview({ itemId: noProof, authorProvenance: author })).ok, true);
@@ -722,6 +775,10 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
         operations.push(req.op);
         if (req.op === 'venue.detach') updateClaim('dirty');
         if (req.op === 'session.close' && dirtyDuringClose) updateClaim('dirty');
+        if (req.op === 'session.resume') {
+          assert.equal(req.recoverPendingClose, true);
+          return { ok: true, resumed: true };
+        }
         return req.op === 'session.close' ? { ok: confirmed, closed: confirmed } : { ok: true };
       }),
     });
@@ -744,6 +801,8 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     dirtyDuringClose = true;
     assert.equal((await call('agenda.complete', evidence)).code, 'requires-settlement');
     assert.equal(sched.getItem('done').status, 'running');
+    assert.equal(store.getSession('used').status, 'suspended');
+    assert.equal((await call('sessions.resume', { sessionId: 'used' })).result.session.status, 'active');
     dirtyDuringClose = false;
     updateClaim('clean');
     assert.equal((await call('agenda.complete', evidence)).result.item.status, 'verified');
@@ -788,13 +847,22 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     const cancel = () => api.dispatch({
       op: 'agenda.complete', params: { itemId: 'original', status: 'canceled', operatorOverride: true },
     }, admin);
-    assert.equal((await cancel()).code, 'host-close-failed');
+    assert.equal((await cancel()).code, 'host-suspend-failed');
     hostAvailable = false;
     assert.equal((await preempt('target')).code, 'host-suspend-failed');
     assert.equal(sched.getItem('original').status, 'running');
     assert.equal(sched.dispatchNext(asWorker('second')).dispatched, null);
     hostAvailable = true;
     hostReply = { ok: true, suspended: true };
+    const updateClaim = dirtyState => store.upsertClaim({
+      sessionId: 'first', resourceId: 'worktree', machineId: 'host', owner: admin.principal, dirtyState,
+    });
+    updateClaim('dirty');
+    assert.equal((await cancel()).code, 'requires-settlement');
+    assert.equal(store.getSession('first').status, 'suspended');
+    assert.equal(sched.getItem('original').status, 'running');
+    assert.equal(sched.dispatchNext(asWorker('third')).dispatched, null);
+    updateClaim('clean');
     assert.equal((await preempt('target')).result.preempted, true);
     sched.completeItem(resultFor(sched, 'target'));
     sched.completeItem(resultFor(sched, 'original', { status: 'parked' }));
@@ -1036,6 +1104,50 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
       assert.ok(current.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_wake_accepted_item'").get());
     } finally {
       current.close();
+    }
+  });
+
+  test('[os-boundary] Hub backup restores Agenda reservations, Venue locks and dispatch receipts with Gateway state', async t => {
+    const root = scratch(t);
+    const statePath = join(root, 'owner.json');
+    const agendaPath = join(root, 'custom.sqlite');
+    const token = 'fixture-token';
+    const hub = createGatewayHub({
+      statePath, agendaStorePath: agendaPath,
+      verifyAuth: createStaticTokenVerifier({ [token]: { principal: 'operator', roles: ['admin'] } }),
+    });
+    const address = await hub.listen(0, '127.0.0.1');
+    const connector = createGatewayConnector({
+      machineId: 'operator', endpoints: [`ws://127.0.0.1:${address.port}/gw`], auth: { scheme: 'bearer', token },
+    });
+    const client = createGatewayStateClient({ connector });
+    try {
+      await connector.start();
+      admit(hub.agendaScheduler, 'first', { requiredVenueLocks: ['shared'], estimatedCostUsd: 7 });
+      admit(hub.agendaScheduler, 'second', { requiredVenueLocks: ['shared'] });
+      const options = { ...asWorker('first-worker'), idempotencyKey: 'tick' };
+      const dispatch = hub.agendaScheduler.dispatchNext(options);
+      const backup = await client.createBackup('agenda');
+      assert.ok(existsSync(backup.agendaBackupPath));
+      const freshPath = join(root, 'fresh.json');
+      const incomplete = join(root, 'missing-sidecar.json');
+      writeFileSync(incomplete, readFileSync(backup.backupPath));
+      assert.throws(() => restoreGatewayStateBackup({ backupPath: incomplete, statePath: freshPath }), /matching Agenda snapshot/u);
+      const restored = restoreGatewayStateBackup({ backupPath: backup.backupPath, statePath: freshPath });
+      assert.throws(() => restoreGatewayStateBackup({ backupPath: backup.backupPath, statePath: freshPath }), { code: 'conflict' });
+      const agenda = openAgendaScheduler(restored.agendaStorePath);
+      try {
+        assert.deepEqual(agenda.dispatchNext(options), dispatch);
+        assert.equal(agenda.getAccountedSpendUsd('fleet', 'global'), 7);
+        assert.equal(agenda.getItem('second').status, 'queued');
+        assert.equal(agenda.dispatchNext(asWorker('other-worker')).skipped[0].reason, 'venue-lock-held');
+      } finally {
+        agenda.close();
+      }
+    } finally {
+      client.close();
+      await connector.close();
+      await hub.close();
     }
   });
 

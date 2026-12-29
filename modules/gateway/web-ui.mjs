@@ -290,9 +290,9 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
     <aside class="sidebar">
       <div class="sidebar-top">
         <button type="button" class="primary" id="btn-toggle-create">+ New Worktree Session</button>
-        <form class="create-drawer" id="form-worktree-session">
+        <form class="create-drawer" id="form-worktree-session" novalidate>
           <label class="field">Repository to create a Git worktree for
-            <select id="sel-source" required></select>
+            <select id="sel-source"></select>
           </label>
           <label class="field">Session Title
             <input id="inp-wt-title" placeholder="e.g. Fix login in my-service" />
@@ -301,7 +301,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
             <summary>Advanced options (Host, branch, tool prefix)</summary>
             <div class="adv-grid">
               <label class="field">AHP Host
-                <select id="sel-host" required></select>
+                <select id="sel-host"></select>
               </label>
               <label class="field">Branch Name (optional)
                 <input id="inp-wt-branch" placeholder="auto: aperture/<repo>-<id>" />
@@ -1179,13 +1179,32 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       setStepState(3, '', '3. Connect live AHP chat');
 
       try {
-        const hostId = document.getElementById('sel-host').value;
+        let hostId = document.getElementById('sel-host').value;
         const sourceId = document.getElementById('sel-source').value;
         const branch = document.getElementById('inp-wt-branch').value.trim();
         const prefix = document.getElementById('inp-wt-prefix').value.trim();
         const title = document.getElementById('inp-wt-title').value.trim() || (sourceId + ' worktree');
-        if (!hostId) throw new Error('No online AHP Host available.');
-        if (!sourceId) throw new Error('No repository Venue source registered.');
+        const onlineMachineIds = new Set((activeSnap?.machines || []).filter(m => m.status === 'online').map(m => m.machineId));
+        if (hostId === '__auto__' || !hostId) {
+          const onlineHosts = (activeSnap?.hosts || []).filter(h => h.status === 'online' && h.liveProvider !== false && (onlineMachineIds.size === 0 || onlineMachineIds.has(h.machineId)));
+          const activeByHost = new Map();
+          for (const s of (activeSnap?.sessions || [])) {
+            if (s.status === 'active' || s.status === 'idle' || s.status === 'starting') {
+              const hid = s.metadata?.hostId || s.machineId;
+              activeByHost.set(hid, (activeByHost.get(hid) || 0) + 1);
+            }
+          }
+          const ranked = [...onlineHosts].sort((a, b) => (activeByHost.get(a.hostId) || 0) - (activeByHost.get(b.hostId) || 0));
+          hostId = ranked[0]?.hostId || '';
+        }
+        if (!hostId) {
+          stepsEl.classList.remove('show');
+          throw new Error('No online AHP Host is available in this fleet. Start an AHP Host container ("aperture ahp host") or inspect the Fleet Observatory tab.');
+        }
+        if (!sourceId) {
+          stepsEl.classList.remove('show');
+          throw new Error('No repository Venue source is registered yet. Start a Worktree Venue Allocator ("aperture ahp allocator") or register a repo source.');
+        }
 
         const inst = await rpc('sessions.instantiate', { hostId, title });
         const sid = inst.session.sessionId;
@@ -1323,7 +1342,8 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
         const snap = await rpc('observatory.snapshot', {});
         activeSnap = snap;
         const c = snap.summary?.counts || {};
-        const onlineHosts = (snap.hosts || []).filter(h => h.status !== 'offline');
+        const liveMachineIds = new Set((snap.machines || []).filter(m => m.status === 'online').map(m => m.machineId));
+        const onlineHosts = (snap.hosts || []).filter(h => h.status === 'online' && h.liveProvider !== false && (liveMachineIds.size === 0 || liveMachineIds.has(h.machineId)));
         const hdrHealth = document.getElementById('hdr-health');
         if (onlineHosts.length > 0 && (snap.venueSources || []).length > 0) {
           hdrHealth.textContent = onlineHosts.length + ' Host ready · ' + snap.venueSources.length + ' repos available';
@@ -1336,7 +1356,10 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
           document.getElementById('empty-host-name').textContent = onlineHosts[0].hostId;
         }
 
-        populateSelect('sel-host', onlineHosts.length ? onlineHosts : (snap.hosts || []), h => h.hostId + ' (' + h.machineId + ')', h => h.hostId);
+        const hostChoices = onlineHosts.length > 0
+          ? [{ hostId: '__auto__', machineId: 'least-loaded' }, ...onlineHosts]
+          : (snap.hosts || []);
+        populateSelect('sel-host', hostChoices, h => h.hostId === '__auto__' ? 'Auto (least-loaded online Host)' : (h.hostId + ' (' + h.machineId + ')'), h => h.hostId);
         populateSelect('sel-source', snap.venueSources || [], s => (s.sourceId || s.repo) + ' (' + (s.repo || '') + ')', s => s.sourceId);
         if (pendingCreateDraftSourceId) {
           const selSrc = document.getElementById('sel-source');

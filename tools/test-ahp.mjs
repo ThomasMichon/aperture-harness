@@ -18,6 +18,7 @@ test('Host only prunes tombstones confirmed closed by Gateway', async t => {
       return { sessionUri: sessionId };
     },
   });
+
   t.after(() => lifecycle.dispose());
   await lifecycle.close('retired');
   await lifecycle.suspend('paused');
@@ -35,4 +36,22 @@ test('Host only prunes tombstones confirmed closed by Gateway', async t => {
   assert.equal(checked, 1, 'the pruned entry is checked against current Gateway state');
   assert.equal(await lifecycle.rehydrate('paused', () => true), null);
   assert.deepEqual(restored, []);
+});
+
+test('Only explicit Gateway recovery can resume a pending retirement', async t => {
+  let disconnected = false;
+  const lifecycle = createHostSessionLifecycle({
+    sessionCache: new Map([['worker', { session: {
+      disconnect: async () => { disconnected = true; },
+      destroy: async () => assert.fail('Retirement must preserve recoverable state'),
+    } }]]),
+    resumeSession: async sessionId => ({ sessionUri: sessionId }),
+  });
+  t.after(() => lifecycle.dispose());
+  assert.equal((await lifecycle.close('worker', { preserveState: true })).closed, true);
+  assert.equal(disconnected, true);
+  assert.equal(await lifecycle.rehydrate('worker', () => true), null);
+  assert.equal((await lifecycle.resume('worker')).code, 'conflict');
+  assert.equal((await lifecycle.resume('worker', { recoverPendingClose: true })).resumed, true);
+  assert.equal(lifecycle.isStoppedLocally('worker'), false);
 });

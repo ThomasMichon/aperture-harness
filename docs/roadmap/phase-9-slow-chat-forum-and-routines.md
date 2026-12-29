@@ -25,7 +25,9 @@ Part of the [Aperture Harness Roadmap](../../ROADMAP.md).
 
 For `excludeAuthor` work, an administrator records verified `agendaProvenance`
 on the authoring session (`lineageId`, `threadId`, and current `prHeadSha`) and
-records `lineageId` on reviewer sessions through `sessions.updateStatus`. Admit
+records `lineageId` on reviewer sessions through `sessions.updateStatus`.
+Set `agentPrincipal` when a distinct agent identity is known. The session's
+operator account authorizes requests; it does not determine agent independence. Admit
 the review with `authorSessionId` and offer worker session IDs to dispatch.
 The authenticated reviewer submits the `assignmentId`, `reviewerSessionId`,
 and reviewed `prHeadSha` to complete the review. If the completion response
@@ -41,7 +43,9 @@ closed the session. New work needs a fresh session; preempted work resumes
 in its original session.
 
 To admit work, supply exactly one stable `itemId` or `idempotencyKey`, and use
-the same value on retries. A parent does not reserve spend, a worker, or Venue
+the same value on retries. For `agenda.dispatchNext`, send a fresh
+`idempotencyKey` for each new dispatch and reuse it with the same worker list
+on retries. A parent does not reserve spend, a worker, or Venue
 locks until its child-success predicate is met. Set `requiresLlm: false` for
 work that can run during a model-provider outage; by default, zero-cost work
 is treated as non-LLM work.

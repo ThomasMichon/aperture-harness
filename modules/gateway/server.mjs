@@ -811,6 +811,10 @@ export function createGatewayHub({
               ? controlPlane.createStreamSession({ actor, sendData: sendStreamData, closeStream: closeBuiltInStream })
               : createGatewayStateStreamSession({
                   stateStore: activeStateStore,
+                  createBackup: reason => activeStateStore.createBackup(reason, {
+                    agendaStorePath: activeAgendaScheduler?.dbPath ?? resolvedAgendaPath,
+                    snapshotAgenda: activeAgendaScheduler?.snapshot,
+                  }),
                   actor,
                   policy: statePolicy,
                   sendData: sendStreamData,

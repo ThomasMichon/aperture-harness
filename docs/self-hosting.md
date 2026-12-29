@@ -47,6 +47,14 @@ It combines:
 
 Store generated secrets inside the host directory you will bind-mount into the container at `/data` (for example `/srv/aperture-gateway/data/keys`, mode `0700` dir / `0600` files) so backups preserve state without committing credentials to Git. Keep `fleet-jwt.key.pem` strictly on the signing/operator host—never mount the private signing key inside the Gateway container.
 
+`aperture gateway state backup` returns a JSON `backupPath` and, when Agenda
+is configured, an `agendaBackupPath`. Keep both files together without
+renaming them. To restore to a fresh state directory before starting the Hub,
+run `aperture gateway state restore --backup-file <backupPath> --state-file
+<new-state-path>`. The command refuses to overwrite either destination.
+For a custom SQLite path, set `--agenda-store-path` when restoring or making
+an offline backup with `--state-file`.
+
 ```bash
 # Create host directories owned by the non-root user running rootless Podman
 sudo install -d -o "$USER" -g "$(id -gn)" -m 0700 \

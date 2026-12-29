@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
@@ -79,6 +79,32 @@ function tightenPrivateFile(filePath) {
   try { chmodSync(filePath, 0o600); } catch {}
 }
 
+function vacuumSnapshot(db, destination) {
+  closeSync(openSync(destination, 'wx', 0o600));
+  try {
+    db.prepare('VACUUM INTO ?').run(destination);
+  } catch (error) {
+    rmSync(destination, { force: true });
+    throw error;
+  }
+}
+
+export function snapshotAgendaFile(source, destination) {
+  if (!existsSync(source)) return false;
+  const DatabaseSync = loadDatabaseSync();
+  const db = new DatabaseSync(source, { readOnly: true });
+  try {
+    const version = db.prepare("SELECT value FROM agenda_meta WHERE key = 'schemaVersion'").get();
+    if (Number(version?.value) !== AGENDA_SCHEMA_VERSION) {
+      throw makeError('unsupported-schema', 'Cannot snapshot an incompatible Agenda database');
+    }
+    vacuumSnapshot(db, destination);
+    return true;
+  } finally {
+    db.close();
+  }
+}
+
 function initializeDatabase(db, dbPath, nowMs, fleetBudgetUsd, fleetSoftBudgetUsd) {
   if (dbPath !== ':memory:') {
     db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 5000;');
@@ -149,6 +175,12 @@ function initializeDatabase(db, dbPath, nowMs, fleetBudgetUsd, fleetSoftBudgetUs
       progress_digest TEXT NOT NULL,
       seen_at TEXT NOT NULL,
       accepted INTEGER NOT NULL DEFAULT 1
+    );
+    CREATE TABLE IF NOT EXISTS dispatch_receipts (
+      receipt_key TEXT PRIMARY KEY,
+      request_json TEXT NOT NULL,
+      state TEXT NOT NULL,
+      result_json TEXT NOT NULL
     );
   `);
 
@@ -793,6 +825,7 @@ export function openAgendaScheduler(dbPath, {
       ...item, status: 'running', workerId: worker.workerId, assignmentId, activeReservationId: reservationId,
       activeSinceMs: now, assignedAuthorProvenance: author, resumePending: continuing, preemptRequested: false,
       assignedReviewerIdentity: item.excludeAuthor ? workerIdentity(worker) : null,
+      assignedReviewerOwner: item.excludeAuthor ? worker.owner ?? null : null,
       nonLlmAttempts: (item.nonLlmAttempts ?? 0) + (isNonLlm(item) ? 1 : 0),
       softLimitAlerts: budget.softAlerts, updatedAt: nowIso,
     });
@@ -824,12 +857,12 @@ export function openAgendaScheduler(dbPath, {
     return dispatched;
   }
 
-  async function resumeDispatch(dispatched, options, fence) {
+  async function resumeDispatch(dispatched, options, fence, receipt = null) {
     const { item } = dispatched;
     transitions.set(item.itemId, item.workerId);
     try {
       await callWorker(options.resumeWorkerFn, item, 'agenda-continuation', 'resume-unconfirmed', fence);
-      dispatched.item = transaction(() => {
+      transaction(() => {
         const current = getItem(item.itemId);
         if (!sameExecution(current, item)) throw makeError('execution-changed', 'Agenda execution changed while resuming');
         if (!hasReservation(current.itemId, current.activeReservationId)) {
@@ -839,7 +872,8 @@ export function openAgendaScheduler(dbPath, {
         if (!budget.allowed) throw makeError('blocked-on-budget', budget.reason, budget);
         dispatched.softLimitExceeded = budget.softLimitExceeded;
         dispatched.softAlerts = budget.softAlerts;
-        return saveItem({ ...current, resumePending: false, softLimitAlerts: budget.softAlerts, updatedAt: currentIso() });
+        dispatched.item = saveItem({ ...current, resumePending: false, softLimitAlerts: budget.softAlerts, updatedAt: currentIso() });
+        if (receipt) saveDispatchReceipt(receipt, 'done', { dispatched, skipped: receipt.skipped });
       }, fence);
       return publishDispatch(dispatched);
     } catch (err) {
@@ -850,6 +884,13 @@ export function openAgendaScheduler(dbPath, {
       } catch {
         emit('agenda.resume.unconfirmed', { itemId: item.itemId, workerId: item.workerId });
       }
+      if (receipt) {
+        try {
+          transaction(() => saveDispatchReceipt(receipt, 'failed', { code: err.code ?? 'resume-unconfirmed', message: err.message }), fence);
+        } catch {
+          // A successor keeps the original pending receipt fenced rather than dispatching a second item.
+        }
+      }
       throw err;
     } finally {
       transitions.delete(item.itemId);
@@ -857,31 +898,62 @@ export function openAgendaScheduler(dbPath, {
     }
   }
 
+  function saveDispatchReceipt(receipt, state, result) {
+    db.prepare(`
+      INSERT INTO dispatch_receipts (receipt_key, request_json, state, result_json) VALUES (?, ?, ?, ?)
+      ON CONFLICT(receipt_key) DO UPDATE SET state = excluded.state, result_json = excluded.result_json
+    `).run(receipt.key, receipt.request, state, JSON.stringify(result));
+  }
+
+  function dispatchCandidate(options, skipped) {
+    const executions = executionItems();
+    const runningCount = executions.filter(e => e.status === 'running').length;
+    if (runningCount >= maxPoolWorkers) return { dispatched: null, reason: 'pool-concurrency-full', runningCount, maxPoolWorkers, skipped };
+    const candidates = db.prepare(`
+      SELECT doc_json FROM agenda_items
+      WHERE status IN ('queued', 'blocked-on-dep', 'blocked-on-budget', 'suspended', 'paused-missing-provenance')
+      ORDER BY json_extract(doc_json, '$.preemptRequested') DESC, priority DESC, created_at ASC, rowid ASC
+    `).all().map(r => JSON.parse(r.doc_json));
+    for (const item of candidates) {
+      if (transitions.has(item.itemId)) continue;
+      const check = eligibility(item, options, executions);
+      if (check.worker) return { dispatched: startItem(item, check), skipped };
+      recordBlocker(item, check);
+      const { reason, blockingDeps, lockConflicts, blockedScope } = check;
+      skipped.push({ itemId: item.itemId, reason, ...(blockingDeps && { blockingDeps }), ...(lockConflicts && { lockConflicts }), ...(blockedScope && { blockedScope }) });
+    }
+    return { dispatched: null, skipped };
+  }
+
   function dispatchNext(options = {}) {
     const fence = captureWriterFence();
     const skipped = [];
-    const result = transaction(() => {
-      const executions = executionItems();
-      const runningCount = executions.filter(e => e.status === 'running').length;
-      if (runningCount >= maxPoolWorkers) return { dispatched: null, reason: 'pool-concurrency-full', runningCount, maxPoolWorkers, skipped };
-      const candidates = db.prepare(`
-        SELECT doc_json FROM agenda_items
-        WHERE status IN ('queued', 'blocked-on-dep', 'blocked-on-budget', 'suspended', 'paused-missing-provenance')
-        ORDER BY json_extract(doc_json, '$.preemptRequested') DESC, priority DESC, created_at ASC, rowid ASC
-      `).all().map(r => JSON.parse(r.doc_json));
-      for (const item of candidates) {
-        if (transitions.has(item.itemId)) continue;
-        const check = eligibility(item, options, executions);
-        if (check.worker) return { dispatched: startItem(item, check), skipped };
-        recordBlocker(item, check);
-        const { reason, blockingDeps, lockConflicts, blockedScope } = check;
-        skipped.push({ itemId: item.itemId, reason, ...(blockingDeps && { blockingDeps }), ...(lockConflicts && { lockConflicts }), ...(blockedScope && { blockedScope }) });
+    const receipt = options.idempotencyKey === undefined ? null : {
+      key: createHash('sha256').update(JSON.stringify([options.idempotencyScope ?? '', assertSafeId(options.idempotencyKey, 'idempotencyKey')])).digest('hex'),
+      request: JSON.stringify((options.availableWorkers ?? []).map(worker => typeof worker === 'string' ? worker : worker?.workerId ?? null)),
+      skipped,
+    };
+    const { result, replay } = transaction(() => {
+      if (receipt) {
+        const prior = db.prepare('SELECT request_json, state, result_json FROM dispatch_receipts WHERE receipt_key = ?').get(receipt.key);
+        if (prior) {
+          if (prior.request_json !== receipt.request) throw makeError('idempotency-conflict', 'Dispatch idempotency key already belongs to a different worker list');
+          const original = JSON.parse(prior.result_json);
+          if (prior.state === 'failed') throw makeError(original.code, original.message);
+          if (prior.state === 'pending') {
+            return { replay: true, result: { dispatched: null, reason: 'dispatch-in-progress', itemId: original.dispatched.item.itemId } };
+          }
+          return { replay: true, result: original };
+        }
       }
-      return { dispatched: null, skipped };
+      const result = dispatchCandidate(options, skipped);
+      if (receipt) saveDispatchReceipt(receipt, result.dispatched?.item.resumePending ? 'pending' : 'done', result);
+      return { result, replay: false };
     }, fence);
+    if (replay) return result;
     if (!result.dispatched) return result;
     if (result.dispatched.item.resumePending) {
-      return resumeDispatch(result.dispatched, options, fence).then(dispatched => ({ dispatched, skipped }));
+      return resumeDispatch(result.dispatched, options, fence, receipt).then(dispatched => ({ dispatched, skipped }));
     }
     publishDispatch(result.dispatched);
     return result;
@@ -992,6 +1064,7 @@ export function openAgendaScheduler(dbPath, {
 
   function verifyAssignedReview(item, reviewerWorker, prHeadSha, resolveAuthor) {
     if (!item.assignedAuthorProvenance?.prHeadSha || !reviewerWorker?.workerId || reviewerWorker.workerId !== item.workerId
+      || (item.assignedReviewerOwner && item.assignedReviewerOwner !== reviewerWorker.owner)
       || !isDeepStrictEqual(item.assignedReviewerIdentity, workerIdentity(reviewerWorker))) {
       throw makeError('review-evidence-required', 'Review evidence must identify the reviewer and current execution assignment');
     }
@@ -1027,8 +1100,9 @@ export function openAgendaScheduler(dbPath, {
         if (status === 'verified' && item.excludeAuthor) {
           const evidence = item.reviewEvidence;
           if (!evidence || evidence.assignmentId !== assignmentId || evidence.reviewerSessionId !== reviewerWorker?.workerId
-            || evidence.prHeadSha !== prHeadSha || !reviewerWorker?.principal
-            || item.assignedReviewerIdentity?.principal !== reviewerWorker.principal) {
+            || evidence.prHeadSha !== prHeadSha
+            || !(reviewerWorker?.owner ?? reviewerWorker?.principal)
+            || (item.assignedReviewerOwner ?? item.assignedReviewerIdentity?.principal) !== (reviewerWorker.owner ?? reviewerWorker.principal)) {
             throw makeError('review-evidence-required', 'Retry must match the authenticated reviewer and recorded evidence');
           }
         }
@@ -1185,6 +1259,7 @@ export function openAgendaScheduler(dbPath, {
 
   return {
     dbPath,
+    snapshot: destination => { vacuumSnapshot(db, destination); return true; },
     configureWriterFence,
     admitAgendaItem,
     getItem,

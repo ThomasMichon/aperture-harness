@@ -5,6 +5,7 @@ import {
 } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { SUPPORTED_STATE_SCHEMA_VERSION } from '../state-contract.mjs';
+import { snapshotAgendaFile } from './agenda-scheduler.mjs';
 import { assertValidName } from './protocol.mjs';
 import {
   canonicalAssetPathKey as canonicalAssetPathKeyImpl,
@@ -16,6 +17,41 @@ import { createAhpControlOps } from './state-ahp.mjs';
 import { createWorkRoutingOps } from './state-work.mjs';
 
 export const GATEWAY_STATE_SCHEMA_VERSION = SUPPORTED_STATE_SCHEMA_VERSION;
+
+export function restoreGatewayStateBackup({ backupPath, statePath, agendaStorePath = `${statePath}.agenda.sqlite` }) {
+  const source = resolve(backupPath);
+  const target = resolve(statePath);
+  const agendaTarget = resolve(agendaStorePath);
+  const doc = JSON.parse(readFileSync(source, 'utf8').replace(/^\uFEFF/u, ''));
+  if (!isPlainObject(doc) || !Number.isInteger(doc.schemaVersion) || doc.schemaVersion < 1
+    || doc.schemaVersion > GATEWAY_STATE_SCHEMA_VERSION) {
+    throw new StateStoreError('invalid-input', 'Backup does not contain a supported Gateway state snapshot');
+  }
+  const owner = randomUUID();
+  const lockPath = acquireExclusiveStoreLock(target, owner);
+  try {
+    if ([target, agendaTarget, `${agendaTarget}-wal`, `${agendaTarget}-shm`, `${agendaTarget}-journal`].some(existsSync)
+      || target === agendaTarget) {
+      throw new StateStoreError('conflict', 'Restore requires fresh Gateway and Agenda destination paths');
+    }
+    mkdirSync(dirname(agendaTarget), { recursive: true, mode: 0o700 });
+    let hasAgenda;
+    try {
+      hasAgenda = snapshotAgendaFile(`${source}.agenda.sqlite`, agendaTarget);
+      if (doc.agendaSnapshotRequired === true && !hasAgenda) {
+        throw new StateStoreError('invalid-input', 'The Gateway backup requires its matching Agenda snapshot');
+      }
+      delete doc.agendaSnapshotRequired;
+      writeExclusiveFileAtomic(target, doc, 0o600);
+    } catch (error) {
+      if (hasAgenda) rmSync(agendaTarget, { force: true });
+      throw error;
+    }
+    return { statePath: target, ...(hasAgenda && { agendaStorePath: agendaTarget }), schemaVersion: doc.schemaVersion };
+  } finally {
+    releaseExclusiveStoreLock(target, lockPath, owner);
+  }
+}
 export const COLLECTIONS = Object.freeze([
   'machines', 'sessions', 'tasks', 'handoffs', 'assets',
   'hosts', 'venueSources', 'venues', 'attachments',
@@ -606,12 +642,17 @@ export function createGatewayStateStore({
     }
   }
 
-  function writeBackupSnapshot(sourceDoc, tag) {
+  function backupSnapshotPath(tag) {
     if (!resolvedBackupDir) return null;
     const base = resolvedPath ? basename(resolvedPath, '.json') : 'gateway-state';
     const stamp = new Date(nowMs()).toISOString().replaceAll(/[:.]/gu, '-');
     const safeTag = String(tag || 'snapshot').replaceAll(/[^a-zA-Z0-9._-]/gu, '-');
-    const outPath = join(resolvedBackupDir, `${base}.${safeTag}-${stamp}-${randomBytes(3).toString('hex')}.json`);
+    return join(resolvedBackupDir, `${base}.${safeTag}-${stamp}-${randomBytes(3).toString('hex')}.json`);
+  }
+
+  function writeBackupSnapshot(sourceDoc, tag) {
+    const outPath = backupSnapshotPath(tag);
+    if (!outPath) return null;
     writeFileFn(outPath, sourceDoc, 0o600);
     return outPath;
   }
@@ -916,13 +957,27 @@ export function createGatewayStateStore({
     };
   }
 
-  function createBackup(reason = 'manual') {
-    assertOpen();
+  function createBackup(reason = 'manual', { agendaStorePath = resolvedPath && `${resolvedPath}.agenda.sqlite`, snapshotAgenda } = {}) {
     if (!resolvedBackupDir) {
       throw new StateStoreError('invalid-input', 'Backup requires a persistent statePath or backupDir');
     }
-    const backupPath = writeBackupSnapshot(doc, `backup-${reason}`);
-    return { backupPath, schemaVersion: doc.schemaVersion, revision: doc.revision, createdAt: currentIso() };
+    const fence = captureWriterFence();
+    return fence.run(() => {
+      const backupPath = backupSnapshotPath(`backup-${reason}`);
+      mkdirSync(resolvedBackupDir, { recursive: true, mode: 0o700 });
+      const agendaBackupPath = `${backupPath}.agenda.sqlite`;
+      let hasAgenda;
+      try {
+        hasAgenda = snapshotAgenda ? snapshotAgenda(agendaBackupPath)
+          : agendaStorePath && snapshotAgendaFile(agendaStorePath, agendaBackupPath);
+        fence.assert();
+        writeFileFn(backupPath, hasAgenda ? { ...doc, agendaSnapshotRequired: true } : doc, 0o600);
+        return { backupPath, ...(hasAgenda && { agendaBackupPath }), schemaVersion: doc.schemaVersion, revision: doc.revision, createdAt: currentIso() };
+      } catch (error) {
+        if (hasAgenda) rmSync(agendaBackupPath, { force: true });
+        throw error;
+      }
+    });
   }
 
   function flush() {
@@ -1064,6 +1119,7 @@ export function createGatewayStateStore({
       provider: String(provider || existing?.provider || 'bridge'),
       status,
       ...(owner !== null ? { owner: String(owner) } : {}),
+      ...(existing?.hostCloseConfirmed === true && status !== 'closed' ? { hostCloseConfirmed: false } : {}),
       ...(title !== undefined ? { title: String(title) } : {}),
       ...(activity !== undefined ? { activity: activity === null ? null : String(activity) } : {}),
       ...(worktreeAssetId !== undefined ? { worktreeAssetId: worktreeAssetId === null ? null : assertValidId(worktreeAssetId, 'worktreeAssetId') } : {}),
@@ -1107,6 +1163,7 @@ export function createGatewayStateStore({
     title = undefined,
     metadata = undefined,
     agendaProvenance = undefined,
+    hostCloseConfirmed = false,
     expectedRevision = undefined,
   }) {
     assertWritable();
@@ -1127,18 +1184,50 @@ export function createGatewayStateStore({
       revision: existing.revision + 1,
     };
     const nextSession = deepMergePreservingUnknown(existing, patch);
+    if (existing.hostCloseConfirmed === true || hostCloseConfirmed) {
+      nextSession.hostCloseConfirmed = status === 'closed'
+        && ((existing.status === 'closed' && existing.hostCloseConfirmed === true) || hostCloseConfirmed === true);
+    }
     if (agendaProvenance !== undefined) {
       const incoming = assertBoundedJson(agendaProvenance, 'agendaProvenance');
       const prior = isPlainObject(existing.agendaProvenance) ? existing.agendaProvenance : {};
       const merged = deepMergePreservingUnknown(prior, incoming);
       // Authority is refreshed as a snapshot; missing known fields must not retain stale values.
-      for (const field of ['lineageId', 'threadId', 'prHeadSha']) {
+      for (const field of ['lineageId', 'agentPrincipal', 'threadId', 'prHeadSha']) {
         if (Object.hasOwn(incoming, field)) merged[field] = incoming[field];
         else delete merged[field];
       }
       nextSession.agendaProvenance = assertBoundedJson(merged, 'agendaProvenance');
     }
     doc.sessions[sessionId] = nextSession;
+    commitMutation(() => { doc.sessions[sessionId] = existing; });
+    return structuredClone(doc.sessions[sessionId]);
+  }
+
+  function migrateSessionHost(sessionId, {
+    machineId,
+    status,
+    metadata = undefined,
+    expectedRevision = undefined,
+  }) {
+    assertWritable();
+    assertValidId(sessionId, 'sessionId');
+    assertValidName(machineId, 'machineId');
+    assertValidEnum(status, SESSION_STATUSES, 'session status');
+    const existing = doc.sessions[sessionId];
+    if (!existing) throw new StateStoreError('not-found', `Session not found: ${sessionId}`);
+    checkExpectedRevision(existing, expectedRevision, `sessions/${sessionId}`);
+
+    const nowIso = currentIso();
+    const patch = {
+      machineId,
+      status,
+      ...(metadata !== undefined ? { metadata: assertBoundedJson(metadata, 'metadata') } : {}),
+      lastHeartbeatAt: nowIso,
+      updatedAt: nowIso,
+      revision: existing.revision + 1,
+    };
+    doc.sessions[sessionId] = deepMergePreservingUnknown(existing, patch);
     commitMutation(() => { doc.sessions[sessionId] = existing; });
     return structuredClone(doc.sessions[sessionId]);
   }
@@ -1212,6 +1301,7 @@ export function createGatewayStateStore({
 
     upsertSession,
     updateSessionStatus,
+    migrateSessionHost,
     getSession,
     listSessions,
 
