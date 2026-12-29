@@ -285,6 +285,15 @@ describe('Phase 7.1 Tier 1 PostgreSQL control store, expand-and-contract migrati
       sql: { postgres: 'ALTER TABLE gateway_records DROP COLUMN status;' },
     }];
     assert.throws(() => validateMigrationPlan(badExpand, { dialect: 'postgres' }), /forbidden destructive DDL/iu);
+    assert.throws(() => validateMigrationPlan([{
+      id: '900_trunc', schemaVersion: 1, phase: 'expand', sql: { postgres: 'TRUNCATE gateway_records;' },
+    }], { dialect: 'postgres' }), /forbidden destructive DDL/iu);
+    assert.throws(() => validateMigrationPlan([{
+      id: '900_drop_short', schemaVersion: 1, phase: 'expand', sql: { postgres: 'ALTER TABLE gateway_records DROP status;' },
+    }], { dialect: 'postgres' }), /forbidden destructive DDL/iu);
+    assert.throws(() => validateMigrationPlan([{
+      id: '900_rename', schemaVersion: 1, phase: 'expand', sql: { postgres: 'ALTER TABLE gateway_records RENAME TO archived;' },
+    }], { dialect: 'postgres' }), /forbidden destructive DDL/iu);
 
     const contractStep = [{
       id: '901_contract',
@@ -453,15 +462,31 @@ describe('Phase 7.1 Tier 1 PostgreSQL control store, expand-and-contract migrati
     try {
       const mig = await migrateEmbeddedJsonToRelationalStore({ jsonStatePath: jsonPath, targetStore: relStore });
       assert.equal(mig.migrated, true);
+      assert.equal(mig.alreadyImported, false);
       assert.equal(mig.totalImported, 3);
       assert.equal(mig.importedCounts.machines, 1);
       assert.equal(mig.importedCounts.sessions, 1);
       assert.equal(mig.importedCounts.tasks, 1);
       assert.ok(mig.backupId.startsWith('bk-'));
       assert.equal(mig.digestSha256.length, 64);
+      assert.equal(mig.verifiedDigestSha256, mig.digestSha256);
+
+      // Re-running migration on the identical snapshot is repeat-safe (does not overwrite or bump revisions).
+      const migRepeat = await migrateEmbeddedJsonToRelationalStore({ jsonStatePath: jsonPath, targetStore: relStore });
+      assert.equal(migRepeat.alreadyImported, true);
+
+      // Concurrent writes serialize cleanly inside the executor without nested-transaction errors, and promoteToWriter is idempotent.
+      const [w1, w2] = await Promise.all([
+        relStore.putRecord('machines', 'concurrent-1', { status: 'online' }),
+        relStore.putRecord('machines', 'concurrent-2', { status: 'online' }),
+      ]);
+      assert.equal(w1.revision, 1);
+      assert.equal(w2.revision, 1);
+      const repromote = await relStore.promoteToWriter();
+      assert.equal(repromote.transition, 'renew');
 
       const sum = await relStore.summary();
-      assert.equal(sum.counts.machines, 1);
+      assert.equal(sum.counts.machines, 3);
       assert.equal(sum.counts.sessions, 1);
       assert.equal(sum.counts.tasks, 1);
     } finally {

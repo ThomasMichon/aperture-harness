@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { applyRelationalMigrations, GATEWAY_RELATIONAL_SCHEMA_VERSION } from './pg-migrations.mjs';
 import { createPgWireClient } from './pg-wire.mjs';
@@ -61,10 +61,24 @@ function bindQuery(dialect, sql, params = []) {
   return { sql: translated, params: remapped };
 }
 
+function tightenPrivateFile(filePath) {
+  if (process.platform === 'win32' || !existsSync(filePath)) return;
+  try { chmodSync(filePath, 0o600); } catch { /* Best-effort POSIX tightening. */ }
+}
+
+function canonicalizeForDigest(val) {
+  if (val === null || val === undefined || typeof val !== 'object') return JSON.stringify(val);
+  if (Array.isArray(val)) return `[${val.map(canonicalizeForDigest).join(',')}]`;
+  const keys = Object.keys(val).sort();
+  return `{${keys.map(k => `${JSON.stringify(k)}:${canonicalizeForDigest(val[k])}`).join(',')}}`;
+}
+
 /**
  * Lightweight SQLite `SqlExecutor` adapter backed by built-in `node:sqlite`.
  * Serves minimal/bootstrap deployments and fast zero-container unit tests under the
  * exact same relational schema, migration, safe-start, and drain contract as PostgreSQL.
+ * Serializes all queries and complete transactions through one FIFO queue so concurrent
+ * async callers can never interleave statements or trigger nested `BEGIN IMMEDIATE`.
  */
 export function createSqliteExecutor(dbPath = ':memory:') {
   if (dbPath !== ':memory:') {
@@ -74,12 +88,30 @@ export function createSqliteExecutor(dbPath = ':memory:') {
     if (!existed && process.platform !== 'win32') {
       try { chmodSync(dir, 0o700); } catch { /* Best-effort POSIX tightening. */ }
     }
+    if (!existsSync(dbPath) && process.platform !== 'win32') {
+      try {
+        const fd = openSync(dbPath, 'wx', 0o600);
+        closeSync(fd);
+      } catch { /* Proceed if created concurrently. */ }
+    }
   }
   const db = new DatabaseSync(dbPath);
   db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
+  if (dbPath !== ':memory:') {
+    tightenPrivateFile(dbPath);
+    tightenPrivateFile(`${dbPath}-wal`);
+    tightenPrivateFile(`${dbPath}-shm`);
+  }
 
-  const exec = async (sql) => { db.exec(sql); };
-  const query = async (sql, params = []) => {
+  let queueTail = Promise.resolve();
+  function enqueue(fn) {
+    const run = queueTail.then(fn, fn);
+    queueTail = run.catch(() => {});
+    return run;
+  }
+
+  const execUnlocked = async (sql) => { db.exec(sql); };
+  const queryUnlocked = async (sql, params = []) => {
     const bound = bindQuery('sqlite', sql, params);
     const stmt = db.prepare(bound.sql);
     const trimmed = bound.sql.trim().toUpperCase();
@@ -89,21 +121,29 @@ export function createSqliteExecutor(dbPath = ':memory:') {
     stmt.run(...bound.params);
     return { rows: [] };
   };
-  const queryOne = async (sql, params = []) => {
-    const res = await query(sql, params);
+  const queryOneUnlocked = async (sql, params = []) => {
+    const res = await queryUnlocked(sql, params);
     return res.rows[0] || null;
   };
-  const transaction = async (fn) => {
+
+  const exec = (sql) => enqueue(() => execUnlocked(sql));
+  const query = (sql, params = []) => enqueue(() => queryUnlocked(sql, params));
+  const queryOne = (sql, params = []) => enqueue(() => queryOneUnlocked(sql, params));
+  const transaction = (fn) => enqueue(async () => {
     db.exec('BEGIN IMMEDIATE');
     try {
-      const res = await fn({ exec, query, queryOne });
+      const res = await fn({ exec: execUnlocked, query: queryUnlocked, queryOne: queryOneUnlocked });
       db.exec('COMMIT');
+      if (dbPath !== ':memory:') {
+        tightenPrivateFile(`${dbPath}-wal`);
+        tightenPrivateFile(`${dbPath}-shm`);
+      }
       return res;
     } catch (err) {
       db.exec('ROLLBACK');
       throw err;
     }
-  };
+  });
 
   return {
     dialect: 'sqlite',
@@ -115,7 +155,7 @@ export function createSqliteExecutor(dbPath = ':memory:') {
     // Single-process SQLite enforces fencing via atomic `gateway_writer_lease` rows inside BEGIN IMMEDIATE.
     tryAdvisoryLock: async () => true,
     unlockAdvisoryLock: async () => true,
-    close: async () => { db.close(); },
+    close: async () => enqueue(async () => { db.close(); }),
   };
 }
 
@@ -199,6 +239,8 @@ export async function openRelationalGatewayStore({
   let schemaWarnings = await scanSchemaWarnings();
   let safeStartMode = schemaWarnings.length > 0;
   let activeWriter = false;
+  let advisoryLockHeld = false;
+  let promoteInFlight = null;
   let draining = false;
   let drained = false;
   let authorityIncarnation = 0;
@@ -206,16 +248,23 @@ export async function openRelationalGatewayStore({
   let drainResolvers = [];
   let closed = false;
 
-  async function acquireWriterLease() {
+  async function acquireWriterLeaseInner() {
+    if (closed) throw new StateStoreError('closed', 'Gateway relational store is closed');
     if (readOnly) {
       throw new StateStoreError('read-only', 'Cannot acquire writer lease on a read-only Gateway store');
     }
-    const gotAdv = await execClient.tryAdvisoryLock(advisoryLockKey);
-    if (!gotAdv) {
-      throw new StateStoreError(
-        'concurrent-writer',
-        `PostgreSQL advisory lock is held by an active Gateway generation; complete single-writer drain before promoting ${writerId}`,
-      );
+    // Idempotent promotion: if this writer is already active, renew lease without re-acquiring a reentrant advisory lock.
+    if (activeWriter && !draining && !drained) {
+      await renewLease();
+      return { incarnation: authorityIncarnation, transition: 'renew' };
+    }
+
+    // Attempt PostgreSQL session advisory lock as mutual-exclusion fast path, but STILL inspect
+    // `gateway_writer_lease` inside a fenced transaction so an expired lease from a crashed/stalled
+    // session can recover cleanly via monotonic `authority_incarnation` fencing.
+    let gotAdv = false;
+    if (!advisoryLockHeld) {
+      gotAdv = await execClient.tryAdvisoryLock(advisoryLockKey);
     }
 
     try {
@@ -226,9 +275,18 @@ export async function openRelationalGatewayStore({
       const result = await execClient.transaction(async (tx) => {
         const txQ = (sql, params = []) => { const b = bindQuery(dialect, sql, params); return tx.query(b.sql, b.params); };
         const txQ1 = (sql, params = []) => { const b = bindQuery(dialect, sql, params); return tx.queryOne(b.sql, b.params); };
+        if (dialect === 'postgres') {
+          await txQ('SELECT pg_advisory_xact_lock($1)', [advisoryLockKey + 1n]);
+        }
         const existing = await txQ1('SELECT * FROM gateway_writer_lease WHERE slot_id = 1');
 
         if (!existing) {
+          if (!gotAdv && !advisoryLockHeld) {
+            throw new StateStoreError(
+              'concurrent-writer',
+              `PostgreSQL advisory lock is held by another Gateway writer during bootstrap; retry after drain`,
+            );
+          }
           await txQ(`
             INSERT INTO gateway_writer_lease (
               slot_id, writer_id, generation, authority_incarnation, state,
@@ -285,15 +343,23 @@ export async function openRelationalGatewayStore({
         return { incarnation: nextIncarnation, transition: transitionKind };
       });
 
+      if (gotAdv) advisoryLockHeld = true;
       authorityIncarnation = result.incarnation;
       activeWriter = true;
       draining = false;
       drained = false;
       return result;
     } catch (err) {
-      await execClient.unlockAdvisoryLock(advisoryLockKey);
+      if (gotAdv) await execClient.unlockAdvisoryLock(advisoryLockKey);
       throw err;
     }
+  }
+
+  function acquireWriterLease() {
+    if (promoteInFlight) return promoteInFlight;
+    const p = acquireWriterLeaseInner().finally(() => { promoteInFlight = null; });
+    promoteInFlight = p;
+    return p;
   }
 
   if (!readOnly && !standby) {
@@ -319,7 +385,9 @@ export async function openRelationalGatewayStore({
   async function verifyLeaseOwnershipInTx(tx) {
     const b = bindQuery(dialect, 'SELECT writer_id, authority_incarnation, state FROM gateway_writer_lease WHERE slot_id = 1');
     const row = await tx.queryOne(b.sql, b.params);
-    if (!row || row.writer_id !== writerId || Number(row.authority_incarnation) !== authorityIncarnation || row.state !== 'active') {
+    // Allow already-admitted in-flight mutations to finish while the same writer/incarnation is in 'draining' state.
+    const stateOk = row && (row.state === 'active' || (draining && row.state === 'draining'));
+    if (!row || row.writer_id !== writerId || Number(row.authority_incarnation) !== authorityIncarnation || !stateOk) {
       activeWriter = false;
       throw new StateStoreError(
         'fenced-writer',
@@ -347,36 +415,64 @@ export async function openRelationalGatewayStore({
     }
   }
 
+  function raceDeadline(promise, deadlineMs, label) {
+    const remaining = deadlineMs - Date.now();
+    if (remaining <= 0) {
+      return Promise.reject(new StateStoreError('drain-timeout', `${label} exceeded drain deadline`));
+    }
+    return new Promise((res, rej) => {
+      const timer = setTimeout(() => {
+        rej(new StateStoreError('drain-timeout', `${label} exceeded drain deadline`));
+      }, remaining);
+      timer.unref();
+      promise.then(
+        (v) => { clearTimeout(timer); res(v); },
+        (e) => { clearTimeout(timer); rej(e); },
+      );
+    });
+  }
+
   /**
    * Bounded single-writer drain for zero-downtime `N -> N+1` upgrade handover:
-   * stops admitting new state writes immediately, waits for in-flight mutations to finish
-   * within `timeoutMs`, marks the lease `'drained'`, and releases the PostgreSQL advisory lock
-   * so generation `N+1` can promote cleanly with zero concurrent state writes.
+   * applies ONE deadline across the entire drain operation, stops admitting new state writes
+   * immediately, lets already-admitted mutations finish, marks the lease `'drained'`, and
+   * releases the PostgreSQL advisory lock so generation `N+1` promotes cleanly with zero dual writers.
    */
   async function beginDrain({ handoffTargetWriterId = null, timeoutMs = drainTimeoutMs } = {}) {
     if (!activeWriter) return { drained: true, writerId, authorityIncarnation };
+    const deadlineMs = Date.now() + Math.max(1, Number(timeoutMs) || drainTimeoutMs);
     draining = true;
     const nowIso = currentIso();
-    await q(
-      'UPDATE gateway_writer_lease SET state = $1, draining_since = $2, handoff_target_writer_id = $3 WHERE slot_id = 1 AND writer_id = $4',
-      ['draining', nowIso, handoffTargetWriterId, writerId],
+
+    await raceDeadline(
+      q(
+        'UPDATE gateway_writer_lease SET state = $1, draining_since = $2, handoff_target_writer_id = $3 WHERE slot_id = 1 AND writer_id = $4 AND authority_incarnation = $5',
+        ['draining', nowIso, handoffTargetWriterId, writerId, authorityIncarnation],
+      ),
+      deadlineMs,
+      `Writer "${writerId}" draining-state update`,
     );
 
     if (inFlightMutations > 0) {
-      await new Promise((resolveWait, rejectWait) => {
-        const timer = setTimeout(() => {
-          rejectWait(new StateStoreError('drain-timeout', `Writer "${writerId}" still has ${inFlightMutations} in-flight mutation(s) after ${timeoutMs} ms`));
-        }, timeoutMs);
-        timer.unref();
-        drainResolvers.push(() => { clearTimeout(timer); resolveWait(); });
-      });
+      await raceDeadline(
+        new Promise((resolveWait) => { drainResolvers.push(resolveWait); }),
+        deadlineMs,
+        `Writer "${writerId}" waiting for ${inFlightMutations} in-flight mutation(s)`,
+      );
     }
 
-    await q(
-      'UPDATE gateway_writer_lease SET state = $1, heartbeat_at = $2 WHERE slot_id = 1 AND writer_id = $3',
-      ['drained', currentIso(), writerId],
+    await raceDeadline(
+      q(
+        'UPDATE gateway_writer_lease SET state = $1, heartbeat_at = $2 WHERE slot_id = 1 AND writer_id = $3 AND authority_incarnation = $4',
+        ['drained', currentIso(), writerId, authorityIncarnation],
+      ),
+      deadlineMs,
+      `Writer "${writerId}" final drained commit`,
     );
-    await execClient.unlockAdvisoryLock(advisoryLockKey);
+    if (advisoryLockHeld) {
+      await execClient.unlockAdvisoryLock(advisoryLockKey);
+      advisoryLockHeld = false;
+    }
     activeWriter = false;
     drained = true;
     return { drained: true, writerId, generation, authorityIncarnation };
@@ -394,10 +490,13 @@ export async function openRelationalGatewayStore({
     return true;
   }
 
-  async function createSnapshotBackup(reason = 'manual') {
+  async function createSnapshotBackupInTx(tx, reason = 'manual') {
+    const txQ = (sql, params = []) => { const b = bindQuery(dialect, sql, params); return tx.query(b.sql, b.params); };
     const backupId = `bk-${randomUUID()}`;
     const nowIso = currentIso();
-    const allRows = (await q('SELECT collection, record_id, schema_version, revision, payload, created_at, updated_at FROM gateway_records ORDER BY collection, record_id')).rows;
+    const allRows = (await txQ(
+      'SELECT collection, record_id, schema_version, revision, payload, created_at, updated_at FROM gateway_records ORDER BY collection, record_id',
+    )).rows;
     const snapshot = {
       schemaVersion: supportedVersion,
       storeId,
@@ -413,12 +512,20 @@ export async function openRelationalGatewayStore({
         updatedAt: r.updated_at,
       })),
     };
-    const jsonText = JSON.stringify(snapshot);
-    await q(
+    await txQ(
       'INSERT INTO gateway_backups (backup_id, reason, schema_version, created_at, snapshot) VALUES ($1, $2, $3, $4, $5)',
-      [backupId, String(reason).slice(0, 128), supportedVersion, nowIso, jsonText],
+      [backupId, String(reason).slice(0, 128), supportedVersion, nowIso, JSON.stringify(snapshot)],
     );
     return { backupId, recordCount: allRows.length, createdAt: nowIso };
+  }
+
+  async function createSnapshotBackup(reason = 'manual') {
+    return withMutationTracking(async () => {
+      return execClient.transaction(async (tx) => {
+        await verifyLeaseOwnershipInTx(tx);
+        return createSnapshotBackupInTx(tx, reason);
+      });
+    });
   }
 
   async function getRecord(collection, recordId) {
@@ -588,10 +695,10 @@ export async function openRelationalGatewayStore({
     }
 
     return withMutationTracking(async () => {
-      const backup = await createSnapshotBackup(`pre-repair:${collection}/${recordId}:${reason}`);
       const nowIso = currentIso();
       const updated = await execClient.transaction(async (tx) => {
         await verifyLeaseOwnershipInTx(tx);
+        const backup = await createSnapshotBackupInTx(tx, `pre-repair:${collection}/${recordId}:${reason}`);
         const txQ = (sql, params = []) => { const b = bindQuery(dialect, sql, params); return tx.query(b.sql, b.params); };
         const txQ1 = (sql, params = []) => { const b = bindQuery(dialect, sql, params); return tx.queryOne(b.sql, b.params); };
         const existing = await txQ1(
@@ -619,11 +726,11 @@ export async function openRelationalGatewayStore({
           collection,
           recordId,
         ]);
-        return { collection, recordId, schemaVersion: nextSchemaVersion, revision: nextRev, payload };
+        return { backupId: backup.backupId, collection, recordId, schemaVersion: nextSchemaVersion, revision: nextRev, payload };
       });
       schemaWarnings = await scanSchemaWarnings();
       safeStartMode = schemaWarnings.length > 0;
-      return { repaired: true, backupId: backup.backupId, ...updated, remainingWarnings: schemaWarnings.length };
+      return { repaired: true, ...updated, remainingWarnings: schemaWarnings.length };
     });
   }
 
@@ -692,6 +799,141 @@ export async function openRelationalGatewayStore({
     }
   }
 
+  /**
+   * Atomically imports a batch of embedded JSON records in ONE fenced transaction:
+   * - Idempotent on repeated identical imports (tracked by `sourceDigest` in `gateway_meta`).
+   * - Refuses conflicting pre-existing records so a stale snapshot can never overwrite advanced state.
+   * - Takes a pre-migration backup snapshot inside the transaction and verifies canonical read-back
+   *   SHA-256 digests against the expected destination payloads before committing.
+   */
+  async function importRecordsAtomically(entries, {
+    sourceStoreId = 'unknown',
+    sourceSchemaVersion = supportedVersion,
+    sourceDigest,
+  } = {}) {
+    return withMutationTracking(async () => {
+      return execClient.transaction(async (tx) => {
+        await verifyLeaseOwnershipInTx(tx);
+        const txQ = (sql, params = []) => { const b = bindQuery(dialect, sql, params); return tx.query(b.sql, b.params); };
+        const txQ1 = (sql, params = []) => { const b = bindQuery(dialect, sql, params); return tx.queryOne(b.sql, b.params); };
+
+        const markerKey = `imported_json_digest:${sourceDigest}`;
+        const existingMarker = await txQ1('SELECT value FROM gateway_meta WHERE key = $1', [markerKey]);
+        if (existingMarker) {
+          const prev = JSON.parse(existingMarker.value);
+          return {
+            migrated: true,
+            alreadyImported: true,
+            backupId: prev.backupId,
+            totalImported: prev.totalImported,
+            importedCounts: prev.importedCounts,
+            digestSha256: sourceDigest,
+            verifiedDigestSha256: sourceDigest,
+          };
+        }
+
+        // Validate every entry and refuse conflicting pre-existing records before writing anything.
+        for (const entry of entries) {
+          assertValidCollection(entry.collection);
+          assertValidRecordId(entry.recordId);
+          if (!isPlainObject(entry.payload)) {
+            throw new StateStoreError('invalid-input', `Invalid record payload for ${entry.collection}/${entry.recordId}`);
+          }
+          const existing = await txQ1(
+            'SELECT revision FROM gateway_records WHERE collection = $1 AND record_id = $2',
+            [entry.collection, entry.recordId],
+          );
+          if (existing) {
+            throw new StateStoreError(
+              'migration-conflict',
+              `Refusing JSON import overwrite of existing record ${entry.collection}/${entry.recordId} (revision=${existing.revision})`,
+              { collection: entry.collection, recordId: entry.recordId, existingRevision: Number(existing.revision) },
+            );
+          }
+        }
+
+        const backup = await createSnapshotBackupInTx(tx, `pre-json-migration:${sourceStoreId}`);
+        const nowIso = currentIso();
+        const importedCounts = Object.fromEntries(COLLECTIONS.map(c => [c, 0]));
+        const expectedHash = createHash('sha256');
+        const readbackHash = createHash('sha256');
+
+        for (const entry of entries) {
+          const rev = Number.isInteger(entry.payload.revision) && entry.payload.revision >= 1 ? entry.payload.revision : 1;
+          const createdAt = typeof entry.payload.createdAt === 'string' ? entry.payload.createdAt : nowIso;
+          const updatedAt = typeof entry.payload.updatedAt === 'string' ? entry.payload.updatedAt : nowIso;
+          const normalized = { ...entry.payload, revision: rev, createdAt, updatedAt };
+          const status = typeof normalized.status === 'string' ? normalized.status : null;
+          const machineId = typeof normalized.machineId === 'string' ? normalized.machineId : null;
+          const owner = typeof normalized.owner === 'string' ? normalized.owner : null;
+
+          await txQ(`
+            INSERT INTO gateway_records (
+              collection, record_id, schema_version, revision, status, machine_id, owner,
+              payload, created_at, updated_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+          `, [
+            entry.collection,
+            entry.recordId,
+            sourceSchemaVersion,
+            rev,
+            status,
+            machineId,
+            owner,
+            JSON.stringify(normalized),
+            createdAt,
+            updatedAt,
+          ]);
+          importedCounts[entry.collection]++;
+          expectedHash.update(`${entry.collection}/${entry.recordId}:${canonicalizeForDigest(normalized)}\n`);
+        }
+
+        // Read back every imported row from the destination table and verify canonical SHA-256 digest equality.
+        for (const entry of entries) {
+          const row = await txQ1(
+            'SELECT payload FROM gateway_records WHERE collection = $1 AND record_id = $2',
+            [entry.collection, entry.recordId],
+          );
+          if (!row) {
+            throw new StateStoreError('migration-verify-failed', `Missing read-back record ${entry.collection}/${entry.recordId}`);
+          }
+          const destPayload = parseJsonColumn(row.payload);
+          readbackHash.update(`${entry.collection}/${entry.recordId}:${canonicalizeForDigest(destPayload)}\n`);
+        }
+
+        const expectedDigest = expectedHash.digest('hex');
+        const actualDigest = readbackHash.digest('hex');
+        if (expectedDigest !== actualDigest) {
+          throw new StateStoreError(
+            'migration-verify-failed',
+            `Post-migration read-back digest mismatch (expected ${expectedDigest}, got ${actualDigest})`,
+          );
+        }
+
+        const markerVal = JSON.stringify({
+          backupId: backup.backupId,
+          totalImported: entries.length,
+          importedCounts,
+          verifiedDigestSha256: actualDigest,
+        });
+        await txQ(
+          'INSERT INTO gateway_meta (key, value, updated_at) VALUES ($1, $2, $3)',
+          [markerKey, markerVal, nowIso],
+        );
+
+        return {
+          migrated: true,
+          alreadyImported: false,
+          backupId: backup.backupId,
+          totalImported: entries.length,
+          importedCounts,
+          digestSha256: expectedDigest,
+          verifiedDigestSha256: actualDigest,
+        };
+      });
+    });
+  }
+
   return {
     dialect,
     storeId,
@@ -704,6 +946,7 @@ export async function openRelationalGatewayStore({
     beginDrain,
     renewLease,
     createSnapshotBackup,
+    importRecordsAtomically,
     getRecord,
     listRecords,
     putRecord,
@@ -716,8 +959,9 @@ export async function openRelationalGatewayStore({
 
 /**
  * Clean one-way migration from an embedded JSON `gateway-state.json` file into a Tier 1
- * relational store (PostgreSQL or SQLite prototype), taking an automatic pre-migration backup
- * snapshot and verifying record counts + SHA-256 content digest.
+ * relational store (PostgreSQL or SQLite prototype): executes atomically inside ONE fenced
+ * transaction, prevents overwriting advanced records, is repeat-safe on identical re-runs,
+ * and verifies destination read-back SHA-256 payload digests before committing.
  */
 export async function migrateEmbeddedJsonToRelationalStore({
   jsonStatePath,
@@ -729,39 +973,29 @@ export async function migrateEmbeddedJsonToRelationalStore({
     throw new StateStoreError('corrupt-state', `Invalid embedded JSON state file: ${srcPath}`);
   }
   const srcSchemaVersion = Number.isInteger(raw.schemaVersion) ? raw.schemaVersion : 1;
-  const backup = await targetStore.createSnapshotBackup(`pre-json-migration:${raw.storeId || 'unknown'}`);
-
-  const importedCounts = Object.fromEntries(COLLECTIONS.map(c => [c, 0]));
-  const hash = createHash('sha256');
-  let totalImported = 0;
-
+  const entries = [];
+  const srcDigestHash = createHash('sha256');
   for (const col of COLLECTIONS) {
     const bucket = raw[col];
     if (!isPlainObject(bucket)) continue;
     for (const id of Object.keys(bucket).sort()) {
       const rec = bucket[id];
       if (!isPlainObject(rec)) continue;
-      await targetStore.putRecord(col, id, rec, { recordSchemaVersion: srcSchemaVersion });
-      importedCounts[col]++;
-      totalImported++;
-      hash.update(`${col}/${id}:${JSON.stringify(rec)}\n`);
+      entries.push({ collection: col, recordId: id, payload: rec });
+      srcDigestHash.update(`${col}/${id}:${canonicalizeForDigest(rec)}\n`);
     }
   }
+  const sourceDigest = srcDigestHash.digest('hex');
 
-  const after = await targetStore.summary();
-  for (const col of COLLECTIONS) {
-    if (after.counts[col] < importedCounts[col]) {
-      throw new StateStoreError('migration-verify-failed', `Post-migration count mismatch on ${col}`);
-    }
-  }
+  const res = await targetStore.importRecordsAtomically(entries, {
+    sourceStoreId: raw.storeId || 'unknown',
+    sourceSchemaVersion: srcSchemaVersion,
+    sourceDigest,
+  });
 
   return {
-    migrated: true,
+    ...res,
     sourcePath: srcPath,
     sourceSchemaVersion: srcSchemaVersion,
-    backupId: backup.backupId,
-    totalImported,
-    importedCounts,
-    digestSha256: hash.digest('hex'),
   };
 }

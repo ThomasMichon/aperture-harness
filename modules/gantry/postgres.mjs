@@ -155,7 +155,11 @@ run_args = payload["runArgs"]
 name = spec["containerName"]
 
 def detect_engine(preferred, allowed):
-    valid = [e for e in (allowed or ["podman", "nerdctl", "docker"]) if e in ("podman", "nerdctl", "docker")]
+    if allowed is None:
+        allowed = ["podman", "nerdctl", "docker"]
+    valid = [e for e in allowed if e in ("podman", "nerdctl", "docker")]
+    if not valid:
+        raise RuntimeError("No supported OCI engines in allowedEngines policy")
     if preferred and preferred != "auto":
         if preferred not in valid:
             raise RuntimeError(f"Disallowed OCI engine: {preferred}")
@@ -187,30 +191,70 @@ def inspect_container(cname):
         "running": bool(state.get("Running")),
         "configHash": labels.get("aperture.configHash"),
         "managed": labels.get("aperture.managed") == "true",
+        "role": labels.get("aperture.role"),
+        "namespace": labels.get("aperture.namespace"),
     }
+
+def ensure_internal_network(net_name):
+    rc, out, err = run_oci(["network", "inspect", "--format", "json", net_name], timeout=20)
+    if rc == 0:
+        data = json.loads(out)
+        item = data[0] if isinstance(data, list) else data
+        is_internal = bool(item.get("Internal") or item.get("internal"))
+        if not is_internal:
+            raise RuntimeError(f"Refusing to attach PostgreSQL to non-internal network: {net_name}")
+        return
+    rc, out, err = run_oci(["network", "create", "--internal", net_name], timeout=20)
+    if rc != 0:
+        raise RuntimeError(f"Failed creating internal PostgreSQL network {net_name}: {err or out}")
 
 def check_pg_ready(cname):
     rc, out, err = run_oci(["exec", cname, "pg_isready", "-U", spec["user"], "-d", spec["database"], "-h", "127.0.0.1"], timeout=10)
     return rc == 0, out or err
 
+def restore_backup(bname):
+    # Remove any failed replacement container occupying name before restoring backup_name.
+    failed_existing = inspect_container(name)
+    if failed_existing:
+        if not failed_existing["managed"] or failed_existing["role"] != spec["kind"]:
+            raise RuntimeError(f"Refusing to remove unowned container during rollback: {name}")
+        rc_rm, out_rm, err_rm = run_oci(["rm", "-f", name], timeout=20)
+        if rc_rm != 0:
+            raise RuntimeError(f"Failed removing failed replacement {name}: {err_rm or out_rm}")
+    rc_ren, out_ren, err_ren = run_oci(["rename", bname, name], timeout=20)
+    if rc_ren != 0:
+        raise RuntimeError(f"Failed restoring backup container {bname} -> {name}: {err_ren or out_ren}")
+    rc_st, out_st, err_st = run_oci(["start", name], timeout=30)
+    if rc_st != 0:
+        raise RuntimeError(f"Failed restarting restored PostgreSQL container {name}: {err_st or out_st}")
+
 existing = inspect_container(name)
-if existing and existing["running"] and existing["configHash"] == config_hash:
-    ready, msg = check_pg_ready(name)
-    if ready:
-        print(json.dumps({"ok": True, "action": "noop", "engine": engine_name, "containerName": name, "configHash": config_hash}))
-        sys.exit(0)
+if existing:
+    if not existing["managed"] or existing["role"] != spec["kind"] or existing["namespace"] != spec["namespace"]:
+        raise RuntimeError(
+            f"Refusing to reconcile container '{name}': ownership/role/namespace mismatch "
+            f"(managed={existing['managed']}, role={existing['role']}, namespace={existing['namespace']})"
+        )
+    if existing["running"] and existing["configHash"] == config_hash:
+        ready, msg = check_pg_ready(name)
+        if ready:
+            print(json.dumps({"ok": True, "action": "noop", "engine": engine_name, "containerName": name, "configHash": config_hash}))
+            sys.exit(0)
 
 os.makedirs(spec["dataDir"], mode=0o700, exist_ok=True)
 if not os.path.isfile(spec["passwordFile"]):
     raise RuntimeError(f"Missing PostgreSQL secret file: {spec['passwordFile']}")
 
 if not spec.get("podName") and spec.get("network"):
-    run_oci(["network", "create", "--internal", spec["network"]], timeout=20)
+    ensure_internal_network(spec["network"])
 
 backup_name = f"{name}-prev-{int(time.time())}"
 renamed = False
 if existing:
-    run_oci(["stop", "-t", "15", name], timeout=30)
+    if existing["running"]:
+        rc_stop, out_stop, err_stop = run_oci(["stop", "-t", "15", name], timeout=30)
+        if rc_stop != 0:
+            raise RuntimeError(f"Refusing replacement because stopping previous PostgreSQL container failed: {err_stop or out_stop}")
     rc, _, err = run_oci(["rename", name, backup_name], timeout=20)
     if rc != 0:
         raise RuntimeError(f"Failed renaming previous PostgreSQL container: {err}")
@@ -219,8 +263,7 @@ if existing:
 rc, out, err = run_oci(run_args, timeout=180)
 if rc != 0:
     if renamed:
-        run_oci(["rename", backup_name, name], timeout=20)
-        run_oci(["start", name], timeout=30)
+        restore_backup(backup_name)
     raise RuntimeError(f"Failed starting PostgreSQL container: {err or out}")
 
 ready = False
@@ -232,14 +275,16 @@ for _ in range(30):
     time.sleep(1)
 
 if not ready:
-    run_oci(["rm", "-f", name], timeout=20)
     if renamed:
-        run_oci(["rename", backup_name, name], timeout=20)
-        run_oci(["start", name], timeout=30)
+        restore_backup(backup_name)
+    else:
+        run_oci(["rm", "-f", name], timeout=20)
     raise RuntimeError(f"PostgreSQL container failed pg_isready health check: {last_msg}")
 
 if renamed:
-    run_oci(["rm", "-f", backup_name], timeout=20)
+    rc_rm, out_rm, err_rm = run_oci(["rm", "-f", backup_name], timeout=20)
+    if rc_rm != 0:
+        raise RuntimeError(f"New PostgreSQL container is healthy, but failed removing old backup {backup_name}: {err_rm or out_rm}")
 
 print(json.dumps({"ok": True, "action": "reconciled", "engine": engine_name, "containerName": name, "configHash": config_hash}))
 `;

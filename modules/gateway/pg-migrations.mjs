@@ -3,9 +3,11 @@
 // across the `N-1 -> N -> N+1 -> N` rollback window.
 
 export const GATEWAY_RELATIONAL_SCHEMA_VERSION = 1;
+const GATEWAY_MIGRATION_XACT_LOCK_KEY = 4_910_722_831_102n;
 
-// Forbidden destructive DDL inside any expand-phase migration (would break N-1 / N rollback safety).
-const FORBIDDEN_EXPAND_DDL_RE = /\b(?:DROP\s+TABLE|DROP\s+COLUMN|TRUNCATE\s+TABLE|ALTER\s+COLUMN\s+\S+\s+(?:TYPE|SET\s+NOT\s+NULL)|RENAME\s+(?:TABLE|COLUMN))\b/iu;
+// Forbidden destructive DDL inside any expand-phase migration (including PostgreSQL optional-keyword forms
+// such as `TRUNCATE tbl`, `ALTER TABLE tbl DROP col`, `ALTER TABLE tbl RENAME TO ...`, `ALTER col TYPE ...`).
+const FORBIDDEN_EXPAND_DDL_RE = /\b(?:DROP\s+(?:TABLE|VIEW|INDEX|CONSTRAINT|COLUMN)\b|TRUNCATE\s+(?:TABLE\s+)?\S+|ALTER\s+TABLE\s+[\s\S]*?\b(?:DROP\s+(?:COLUMN\s+)?(?:IF\s+EXISTS\s+)?\S+|RENAME\s+(?:TO|COLUMN)\b|ALTER\s+(?:COLUMN\s+)?\S+\s+(?:(?:SET\s+DATA\s+)?TYPE|SET\s+NOT\s+NULL)\b))/iu;
 
 export const GATEWAY_RELATIONAL_MIGRATIONS = Object.freeze([
   {
@@ -194,32 +196,36 @@ export async function applyRelationalMigrations(executor, {
   const dialect = executor.dialect || 'postgres';
   validateMigrationPlan(migrations, { dialect, allowContract, rollbackWindowClosed });
 
-  // Ensure migration tracking table exists first so fresh and resumed databases behave identically.
-  await executor.exec(`
-    CREATE TABLE IF NOT EXISTS gateway_schema_migrations (
-      migration_id TEXT PRIMARY KEY,
-      schema_version INTEGER NOT NULL,
-      phase TEXT NOT NULL,
-      applied_at TEXT NOT NULL
-    );
-  `);
+  // Serialize migration check + apply across connections inside one locked transaction so
+  // concurrent Gateway startups never collide on migration_id.
+  return executor.transaction(async (tx) => {
+    if (dialect === 'postgres') {
+      await tx.query('SELECT pg_advisory_xact_lock($1)', [GATEWAY_MIGRATION_XACT_LOCK_KEY]);
+    }
+    await tx.exec(`
+      CREATE TABLE IF NOT EXISTS gateway_schema_migrations (
+        migration_id TEXT PRIMARY KEY,
+        schema_version INTEGER NOT NULL,
+        phase TEXT NOT NULL,
+        applied_at TEXT NOT NULL
+      );
+    `);
 
-  const appliedRows = (await executor.query('SELECT migration_id FROM gateway_schema_migrations')).rows;
-  const applied = new Set(appliedRows.map(r => r.migration_id));
-  const newlyApplied = [];
+    const appliedRows = (await tx.query('SELECT migration_id FROM gateway_schema_migrations')).rows;
+    const applied = new Set(appliedRows.map(r => r.migration_id));
+    const newlyApplied = [];
 
-  for (const m of migrations) {
-    if (applied.has(m.id)) continue;
-    const ddl = typeof m.sql === 'string' ? m.sql : m.sql[dialect];
-    await executor.transaction(async (tx) => {
+    for (const m of migrations) {
+      if (applied.has(m.id)) continue;
+      const ddl = typeof m.sql === 'string' ? m.sql : m.sql[dialect];
       await tx.exec(ddl);
       const insertSql = dialect === 'postgres'
-        ? 'INSERT INTO gateway_schema_migrations (migration_id, schema_version, phase, applied_at) VALUES ($1, $2, $3, $4)'
-        : 'INSERT INTO gateway_schema_migrations (migration_id, schema_version, phase, applied_at) VALUES (?, ?, ?, ?)';
+        ? 'INSERT INTO gateway_schema_migrations (migration_id, schema_version, phase, applied_at) VALUES ($1, $2, $3, $4) ON CONFLICT (migration_id) DO NOTHING'
+        : 'INSERT OR IGNORE INTO gateway_schema_migrations (migration_id, schema_version, phase, applied_at) VALUES (?, ?, ?, ?)';
       await tx.query(insertSql, [m.id, m.schemaVersion, m.phase, nowIso]);
-    });
-    newlyApplied.push(m.id);
-  }
+      newlyApplied.push(m.id);
+    }
 
-  return { dialect, newlyApplied, totalApplied: applied.size + newlyApplied.length };
+    return { dialect, newlyApplied, totalApplied: applied.size + newlyApplied.length };
+  });
 }

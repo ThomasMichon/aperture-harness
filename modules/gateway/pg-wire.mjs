@@ -279,9 +279,12 @@ export async function createPgWireClient({
     if (closed) return Promise.reject(new Error('PostgreSQL connection closed'));
     return new Promise((res, rej) => {
       const timer = setTimeout(() => {
-        const idx = waiters.findIndex(w => w.resolve === wrappedResolve);
-        if (idx >= 0) waiters.splice(idx, 1);
-        rej(new Error(`PostgreSQL response timeout (${timeoutMs} ms)`));
+        // Treat query timeouts as fatal connection errors so delayed responses can never desync subsequent queries.
+        const err = new Error(`PostgreSQL response timeout (${timeoutMs} ms)`);
+        fatalErr = err;
+        closed = true;
+        try { sock.destroy(err); } catch { /* Best-effort socket destroy. */ }
+        while (waiters.length > 0) waiters.shift().reject(err);
       }, timeoutMs);
       timer.unref();
       const wrappedResolve = (m) => { clearTimeout(timer); res(m); };
@@ -372,7 +375,7 @@ export async function createPgWireClient({
     // Ignore ParameterStatus ('S'), BackendKeyData ('K'), NoticeResponse ('N').
   }
 
-  // Serialize queries strictly on a single connection.
+  // Serialize queries and complete transactions strictly on this single connection.
   let queueTail = Promise.resolve();
   function enqueue(fn) {
     const run = queueTail.then(fn, fn);
@@ -380,70 +383,77 @@ export async function createPgWireClient({
     return run;
   }
 
-  function execSimple(sql) {
-    return enqueue(async () => {
-      sock.write(frameMessage('Q', encodeCString(sql)));
-      let cols = [];
-      const rows = [];
-      let errObj = null;
-      while (true) {
-        const msg = await nextMessage();
-        if (msg.type === 'T') cols = parseRowDescription(msg.payload);
-        else if (msg.type === 'D') rows.push(parseDataRow(msg.payload, cols));
-        else if (msg.type === 'E') errObj = new PgWireError(parseErrorFields(msg.payload));
-        else if (msg.type === 'Z') break;
+  async function execSimpleUnlocked(sql) {
+    sock.write(frameMessage('Q', encodeCString(sql)));
+    let cols = [];
+    const rows = [];
+    let errObj = null;
+    while (true) {
+      const msg = await nextMessage();
+      if (msg.type === 'T') cols = parseRowDescription(msg.payload);
+      else if (msg.type === 'D') rows.push(parseDataRow(msg.payload, cols));
+      else if (msg.type === 'E') errObj = new PgWireError(parseErrorFields(msg.payload));
+      else if (msg.type === 'Z') break;
+    }
+    if (errObj) throw errObj;
+    return { rows };
+  }
+
+  async function queryUnlocked(sql, params = []) {
+    if (!params || params.length === 0) return execSimpleUnlocked(sql);
+    const parseBody = Buffer.concat([encodeCString(''), encodeCString(sql), Buffer.from([0, 0])]);
+    const paramCountBuf = Buffer.allocUnsafe(2);
+    paramCountBuf.writeInt16BE(params.length, 0);
+    const paramParts = [encodeCString(''), encodeCString(''), Buffer.from([0, 0]), paramCountBuf];
+    for (const p of params) {
+      const encoded = encodeParamValue(p);
+      const lenBuf = Buffer.allocUnsafe(4);
+      if (encoded === null) {
+        lenBuf.writeInt32BE(-1, 0);
+        paramParts.push(lenBuf);
+      } else {
+        lenBuf.writeInt32BE(encoded.length, 0);
+        paramParts.push(lenBuf, encoded);
       }
-      if (errObj) throw errObj;
-      return { rows };
-    });
+    }
+    paramParts.push(Buffer.from([0, 0]));
+    const bindBody = Buffer.concat(paramParts);
+    const describeBody = Buffer.concat([Buffer.from('P', 'ascii'), encodeCString('')]);
+    const executeBody = Buffer.concat([encodeCString(''), Buffer.from([0, 0, 0, 0])]);
+
+    sock.write(Buffer.concat([
+      frameMessage('P', parseBody),
+      frameMessage('B', bindBody),
+      frameMessage('D', describeBody),
+      frameMessage('E', executeBody),
+      frameMessage('S', Buffer.alloc(0)),
+    ]));
+
+    let cols = [];
+    const rows = [];
+    let errObj = null;
+    while (true) {
+      const msg = await nextMessage();
+      if (msg.type === 'T') cols = parseRowDescription(msg.payload);
+      else if (msg.type === 'D') rows.push(parseDataRow(msg.payload, cols));
+      else if (msg.type === 'E') errObj = new PgWireError(parseErrorFields(msg.payload));
+      else if (msg.type === 'Z') break;
+    }
+    if (errObj) throw errObj;
+    return { rows };
+  }
+
+  async function queryOneUnlocked(sql, params = []) {
+    const res = await queryUnlocked(sql, params);
+    return res.rows[0] || null;
+  }
+
+  function execSimple(sql) {
+    return enqueue(() => execSimpleUnlocked(sql));
   }
 
   function query(sql, params = []) {
-    if (!params || params.length === 0) return execSimple(sql);
-    return enqueue(async () => {
-      // Parse (unnamed stmt) + Bind (unnamed portal, text params) + Describe portal + Execute + Sync
-      const parseBody = Buffer.concat([encodeCString(''), encodeCString(sql), Buffer.from([0, 0])]);
-      const paramCountBuf = Buffer.allocUnsafe(2);
-      paramCountBuf.writeInt16BE(params.length, 0);
-      const paramParts = [encodeCString(''), encodeCString(''), Buffer.from([0, 0]), paramCountBuf];
-      for (const p of params) {
-        const encoded = encodeParamValue(p);
-        const lenBuf = Buffer.allocUnsafe(4);
-        if (encoded === null) {
-          lenBuf.writeInt32BE(-1, 0);
-          paramParts.push(lenBuf);
-        } else {
-          lenBuf.writeInt32BE(encoded.length, 0);
-          paramParts.push(lenBuf, encoded);
-        }
-      }
-      // Result column format codes: 0 (all text)
-      paramParts.push(Buffer.from([0, 0]));
-      const bindBody = Buffer.concat(paramParts);
-      const describeBody = Buffer.concat([Buffer.from('P', 'ascii'), encodeCString('')]);
-      const executeBody = Buffer.concat([encodeCString(''), Buffer.from([0, 0, 0, 0])]);
-
-      sock.write(Buffer.concat([
-        frameMessage('P', parseBody),
-        frameMessage('B', bindBody),
-        frameMessage('D', describeBody),
-        frameMessage('E', executeBody),
-        frameMessage('S', Buffer.alloc(0)),
-      ]));
-
-      let cols = [];
-      const rows = [];
-      let errObj = null;
-      while (true) {
-        const msg = await nextMessage();
-        if (msg.type === 'T') cols = parseRowDescription(msg.payload);
-        else if (msg.type === 'D') rows.push(parseDataRow(msg.payload, cols));
-        else if (msg.type === 'E') errObj = new PgWireError(parseErrorFields(msg.payload));
-        else if (msg.type === 'Z') break;
-      }
-      if (errObj) throw errObj;
-      return { rows };
-    });
+    return enqueue(() => queryUnlocked(sql, params));
   }
 
   async function queryOne(sql, params = []) {
@@ -451,16 +461,24 @@ export async function createPgWireClient({
     return res.rows[0] || null;
   }
 
-  async function transaction(fn) {
-    await execSimple('BEGIN');
-    try {
-      const result = await fn({ exec: execSimple, query, queryOne });
-      await execSimple('COMMIT');
-      return result;
-    } catch (err) {
-      try { await execSimple('ROLLBACK'); } catch { /* Best-effort rollback. */ }
-      throw err;
-    }
+  // Entire transaction executes atomically inside one queue slot with transaction-local query methods
+  // so concurrent callers can never interleave BEGIN/WRITE/ROLLBACK/COMMIT frames on this connection.
+  function transaction(fn) {
+    return enqueue(async () => {
+      await execSimpleUnlocked('BEGIN');
+      try {
+        const result = await fn({
+          exec: execSimpleUnlocked,
+          query: queryUnlocked,
+          queryOne: queryOneUnlocked,
+        });
+        await execSimpleUnlocked('COMMIT');
+        return result;
+      } catch (err) {
+        try { await execSimpleUnlocked('ROLLBACK'); } catch { /* Best-effort rollback. */ }
+        throw err;
+      }
+    });
   }
 
   async function tryAdvisoryLock(lockKey) {
