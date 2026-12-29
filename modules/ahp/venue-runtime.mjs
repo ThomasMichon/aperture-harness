@@ -121,6 +121,33 @@ export async function loadAhpSdkPackages({ sdkDir = null } = {}) {
   };
 }
 
+export async function drainVenueAttachments(attachments, waitIdleMs = 30_000) {
+  const pending = [];
+  for (const attachment of attachments) {
+    attachment.admitting = false;
+    for (const execution of attachment.inFlightExecutions) pending.push(execution);
+  }
+  const inFlightAtStart = pending.length;
+  if (!inFlightAtStart) return { drained: true, inFlightAtStart, timedOut: false };
+  const requestedMs = Number(waitIdleMs);
+  const remainingMs = Number.isFinite(requestedMs) && requestedMs >= 0 ? requestedMs : 30_000;
+  if (remainingMs === 0) return { drained: false, inFlightAtStart, timedOut: true };
+
+  let timeout;
+  try {
+    const drained = await Promise.race([
+      Promise.allSettled(pending).then(() => true),
+      new Promise(resolveWait => {
+        timeout = setTimeout(() => resolveWait(false), remainingMs);
+        timeout.unref();
+      }),
+    ]);
+    return { drained, inFlightAtStart, timedOut: !drained };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
 /**
  * Starts a zero-inference tools-only `@microsoft/copilot-sdk` Venue adapter bound to `workspace`.
  * - Enforces `venueModelRequests === 0` via a counting loopback 503 dummy provider (zero Copilot auth!).
@@ -860,21 +887,7 @@ export async function startVenueRuntime({
    * up to `waitIdleMs` for already-admitted in-flight tool executions to reach a quiet boundary.
    */
   async function drainInFlight({ waitIdleMs = 30_000 } = {}) {
-    const pending = [];
-    for (const att of activeAttachments.values()) {
-      att.admitting = false;
-      for (const p of att.inFlightExecutions) pending.push(p);
-    }
-    if (pending.length === 0) return { ok: true, venueId, drained: true, inFlightAtStart: 0, timedOut: false };
-    let timedOut = false;
-    await Promise.race([
-      Promise.allSettled(pending),
-      new Promise(r => {
-        const t = setTimeout(() => { timedOut = true; r(); }, Math.max(100, Number(waitIdleMs) || 30_000));
-        t.unref();
-      }),
-    ]);
-    return { ok: true, venueId, drained: !timedOut, inFlightAtStart: pending.length, timedOut };
+    return { ok: true, venueId, ...await drainVenueAttachments(activeAttachments.values(), waitIdleMs) };
   }
 
   function resumeAdmission() {

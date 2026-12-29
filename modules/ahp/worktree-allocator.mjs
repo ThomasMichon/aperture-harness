@@ -658,6 +658,7 @@ export function createWorktreeAllocator({
         }
         const drainedVenues = await Promise.all([...managedVenues.values()].map(entry => {
           if (typeof entry.runtime?.drainInFlight === 'function') {
+            // Still close admission when launches consumed the budget; zero permits no further wait.
             return entry.runtime.drainInFlight({ waitIdleMs: Math.max(0, Math.floor(deadline - performance.now())) });
           }
           return { ok: true, venueId: entry.venueId, drained: true, inFlightAtStart: 0, timedOut: false };

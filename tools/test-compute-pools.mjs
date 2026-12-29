@@ -7,6 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { describe, test } from 'node:test';
 import { createStaticTokenVerifier } from '../modules/gateway/auth.mjs';
 import { createWorktreeAllocator } from '../modules/ahp/worktree-allocator.mjs';
+import { drainVenueAttachments } from '../modules/ahp/venue-runtime.mjs';
 import { computeWorktreeBranch, createLocalOciDriver } from '../modules/gateway/autonomous-compute.mjs';
 import { isTrustScopeCompatible, openComputePoolStore } from '../modules/gateway/compute-pools.mjs';
 import { createGatewayConnector } from '../modules/gateway/connector.mjs';
@@ -1512,6 +1513,8 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     const launched = [];
     const recoveryStarted = Promise.withResolvers();
     const finishRecovery = Promise.withResolvers();
+    const busyTool = Promise.withResolvers();
+    const attachment = { admitting: true, inFlightExecutions: new Set([busyTool.promise]) };
     let pauseRecovery = false;
     const drained = [];
     const options = {
@@ -1525,9 +1528,9 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
         }
         return {
           status: () => ({ venueModelRequests: 0 }),
-          drainInFlight() {
-            drained.push(options.venueId);
-            return { venueId: options.venueId, drained: true };
+          async drainInFlight({ waitIdleMs }) {
+            drained.push({ venueId: options.venueId, waitIdleMs });
+            return { venueId: options.venueId, ...await drainVenueAttachments([attachment], waitIdleMs) };
           },
         };
       },
@@ -1535,6 +1538,7 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     let first;
     let second;
     t.after(async () => {
+      busyTool.resolve();
       await first?.disposeAll();
       await second?.disposeAll();
       rmSync(dir, { recursive: true, force: true });
@@ -1560,6 +1564,8 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     pauseRecovery = true;
     const recovering = second.handleAllocatorRpc({ ...request, op: 'venue.lookupProvisioned' });
     await recoveryStarted.promise;
+    let clock = 0;
+    t.mock.method(performance, 'now', () => clock);
     let drainReturned = false;
     const drain = second.handleAllocatorRpc({ op: 'allocator.drain', waitIdleMs: 2_000 })
       .then(result => { drainReturned = true; return result; });
@@ -1568,11 +1574,20 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
       assert.equal(drainReturned, false);
       assert.equal((await second.handleAllocatorRpc({ ...request, op: 'venue.lookupProvisioned' })).code, 'allocator-draining');
     } finally {
+      clock = 2_000;
       finishRecovery.resolve();
     }
     const recovered = await recovering;
-    assert.equal((await drain).drained, true);
-    assert.deepEqual(drained, [created.venueId]);
+    const exhausted = await drain;
+    assert.equal(exhausted.drained, false);
+    assert.deepEqual(exhausted.drainedVenues, [{
+      venueId: created.venueId, drained: false, inFlightAtStart: 1, timedOut: true,
+    }]);
+    assert.deepEqual(drained, [{ venueId: created.venueId, waitIdleMs: 0 }]);
+    assert.equal(attachment.admitting, false);
+    busyTool.resolve();
+    attachment.inFlightExecutions.clear();
+    assert.equal((await second.handleAllocatorRpc({ op: 'allocator.drain' })).drained, true);
     assert.equal(recovered.state, 'running', recovered.message);
     assert.equal(recovered.venueId, created.venueId);
     assert.equal(recovered.workspace, created.workspace);
