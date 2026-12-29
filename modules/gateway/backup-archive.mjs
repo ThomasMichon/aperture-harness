@@ -780,6 +780,7 @@ export async function createWholeSystemBackup({
   let sessionLogSqliteB64 = null;
   let sessionLogBlobsB64 = {};
   let sessionLogCursorsB64 = {};
+  let sessionLogBatchesB64 = {};
   let artPreRefs = [];
 
   const captureCut = async () => {
@@ -941,6 +942,7 @@ export async function createWholeSystemBackup({
         resolvedBlobDir = join(dirname(slAbs), 'blobs');
       }
       let resolvedCursorsDir = null;
+      let resolvedBatchesDir = null;
       if (sessionLogSpoolDir) {
         const absSpool = resolve(sessionLogSpoolDir);
         if (!existsSync(absSpool) || !statSync(absSpool).isDirectory()) {
@@ -948,24 +950,39 @@ export async function createWholeSystemBackup({
         }
         const subCursors = join(absSpool, 'cursors');
         resolvedCursorsDir = existsSync(subCursors) && statSync(subCursors).isDirectory() ? subCursors : absSpool;
-      } else if (existsSync(join(dirname(slAbs), 'cursors'))) {
-        resolvedCursorsDir = join(dirname(slAbs), 'cursors');
+        const subBatches = join(absSpool, 'batches');
+        if (existsSync(subBatches) && statSync(subBatches).isDirectory()) resolvedBatchesDir = subBatches;
+      } else {
+        if (existsSync(join(dirname(slAbs), 'cursors'))) resolvedCursorsDir = join(dirname(slAbs), 'cursors');
+        if (existsSync(join(dirname(slAbs), 'batches'))) resolvedBatchesDir = join(dirname(slAbs), 'batches');
       }
       // Capture pre-cut file digests when running without an external coordinator so concurrent
-      // ingestion/reclamation between catalog snapshot and blob/cursor capture is detected and aborted!
+      // ingestion/reclamation between catalog snapshot and blob/cursor/batch capture is detected and aborted!
       const preCursorDigest = typeof withConsistentCut !== 'function' && resolvedCursorsDir
         ? sha256Hex(JSON.stringify(collectSafeRelativeFiles(resolvedCursorsDir).map(f => [f.relPath, f.sha256])))
+        : null;
+      const preBatchesDigest = typeof withConsistentCut !== 'function' && resolvedBatchesDir
+        ? sha256Hex(JSON.stringify(collectSafeRelativeFiles(resolvedBatchesDir).map(f => [f.relPath, f.sha256])))
         : null;
       const slBytes = await readConsistentSqliteSnapshotBytes(slAbs);
       const parsedMeta = await readSessionLoggingMetadata(slBytes);
       const blobFiles = resolvedBlobDir ? collectSafeRelativeFiles(resolvedBlobDir) : [];
       const cursorFiles = resolvedCursorsDir ? collectSafeRelativeFiles(resolvedCursorsDir) : [];
+      const batchFiles = resolvedBatchesDir ? collectSafeRelativeFiles(resolvedBatchesDir) : [];
       if (typeof withConsistentCut !== 'function') {
         if (preCursorDigest !== null) {
           const postCursorDigest = sha256Hex(JSON.stringify(cursorFiles.map(f => [f.relPath, f.sha256])));
           if (postCursorDigest !== preCursorDigest) {
             throw new Error(
               'Consistent cross-tier backup cut aborted: Session Logging cursors changed concurrently during snapshot; pause ingestion or pass withConsistentCut',
+            );
+          }
+        }
+        if (preBatchesDigest !== null) {
+          const postBatchesDigest = sha256Hex(JSON.stringify(batchFiles.map(f => [f.relPath, f.sha256])));
+          if (postBatchesDigest !== preBatchesDigest) {
+            throw new Error(
+              'Consistent cross-tier backup cut aborted: Session Logging spool batches changed concurrently during snapshot; pause ingestion or pass withConsistentCut',
             );
           }
         }
@@ -978,8 +995,10 @@ export async function createWholeSystemBackup({
       }
       sessionLogBlobsB64 = {};
       sessionLogCursorsB64 = {};
+      sessionLogBatchesB64 = {};
       for (const bf of blobFiles) sessionLogBlobsB64[bf.relPath] = bf.b64;
       for (const cf of cursorFiles) sessionLogCursorsB64[cf.relPath] = cf.b64;
+      for (const sf of batchFiles) sessionLogBatchesB64[sf.relPath] = sf.b64;
       sessionLogMeta = {
         included: true,
         schemaVersion: parsedMeta.schemaVersion,
@@ -991,6 +1010,7 @@ export async function createWholeSystemBackup({
         sha256: sha256Hex(slBytes),
         blobs: blobFiles.map(({ relPath, sizeBytes, sha256 }) => ({ relPath, sizeBytes, sha256 })),
         cursors: cursorFiles.map(({ relPath, sizeBytes, sha256 }) => ({ relPath, sizeBytes, sha256 })),
+        batches: batchFiles.map(({ relPath, sizeBytes, sha256 }) => ({ relPath, sizeBytes, sha256 })),
       };
       sessionLogSqliteB64 = slBytes.toString('base64');
     }
@@ -1041,6 +1061,7 @@ export async function createWholeSystemBackup({
       sessionLogSqliteB64,
       sessionLogBlobsB64,
       sessionLogCursorsB64,
+      sessionLogBatchesB64,
     },
   };
 
@@ -1144,7 +1165,16 @@ export async function shipBackupToSinks({
           } catch {}
         }
       }
-      results.push({ kind, destination: destPath, sha256: verifiedSha, bytes: envelope.length, pruned });
+      const retained = !pruned.includes(fileName);
+      results.push({
+        kind,
+        retained,
+        destination: retained ? destPath : null,
+        ...(retained ? {} : { prunedIncoming: true }),
+        sha256: verifiedSha,
+        bytes: envelope.length,
+        pruned,
+      });
     } else if (kind === 'object-store' || kind === 'custom') {
       if (typeof sink.uploadFn !== 'function') {
         throw new Error(`Backup sink (${kind}) requires an uploadFn({ archiveId, fileName, envelope, sha256, createdAt })`);
@@ -1247,6 +1277,7 @@ async function enforceSessionLogDeletionPolicy(sqlitePath, { manifestSessionLog,
   const db = new DatabaseSync(sqlitePath);
   const retentionDays = manifestSessionLog.retentionDays || 90;
   const retentionCutoffIso = new Date(nowMs - (retentionDays * 86_400_000)).toISOString();
+  const nowIso = new Date(nowMs).toISOString();
   const hasTable = (name) => Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name));
   let purgedExpired = 0;
   let purgedTombstoned = 0;
@@ -1254,30 +1285,109 @@ async function enforceSessionLogDeletionPolicy(sqlitePath, { manifestSessionLog,
   try {
     db.exec('BEGIN IMMEDIATE');
     if (hasTable('events')) {
-      // Never resurrect expired records past configured retention, per-scope watermarks, or tombstones!
-      const expRes = db.prepare('DELETE FROM events WHERE ts < ?').run(retentionCutoffIso);
-      purgedExpired += Number(expRes.changes || 0);
-      if (hasTable('retention_watermarks')) {
+      const eventCols = db.prepare('PRAGMA table_info(events)').all().map(c => c.name);
+      const hasEventId = eventCols.includes('id');
+      const hasBlobHash = eventCols.includes('blob_hash');
+      const hasScopeKey = eventCols.includes('scope_key');
+      const hasFts = hasTable('excerpts_fts');
+      const hasBlobs = hasTable('blobs');
+      const hasWatermarks = hasTable('retention_watermarks');
+      const hasScopeUsage = hasTable('scope_usage');
+
+      const stmtDelFts = hasFts ? db.prepare('DELETE FROM excerpts_fts WHERE rowid = ?') : null;
+      const stmtDecBlob = hasBlobs ? db.prepare('UPDATE blobs SET ref_count = ref_count - 1 WHERE blob_hash = ? AND scope_key = ?') : null;
+      const stmtDelZeroBlob = hasBlobs ? db.prepare('DELETE FROM blobs WHERE blob_hash = ? AND scope_key = ? AND ref_count <= 0') : null;
+      const stmtDelEvent = hasEventId ? db.prepare('DELETE FROM events WHERE id = ?') : null;
+
+      // 1. Advance per-scope expiry watermark BEFORE deleting expired events so reopening with a longer
+      //    retention period can NEVER resurrect expired history through replay!
+      if (hasWatermarks && hasScopeKey) {
+        const scopes = new Set([
+          ...db.prepare('SELECT DISTINCT scope_key AS s FROM events').all().map(r => r.s),
+          ...(hasTable('sessions') ? db.prepare('SELECT DISTINCT scope_key AS s FROM sessions').all().map(r => r.s) : []),
+          ...(hasTable('ingest_batches') ? db.prepare('SELECT DISTINCT scope_key AS s FROM ingest_batches').all().map(r => r.s) : []),
+          ...db.prepare('SELECT DISTINCT scope_key AS s FROM retention_watermarks').all().map(r => r.s),
+        ].filter(Boolean));
+        const stmtAdvanceWm = db.prepare(`
+          INSERT INTO retention_watermarks (scope_key, expired_before_ts, budget_evicted_through_ts, updated_at)
+          VALUES (?, ?, NULL, ?)
+          ON CONFLICT(scope_key) DO UPDATE SET
+            expired_before_ts = CASE
+              WHEN retention_watermarks.expired_before_ts IS NULL OR excluded.expired_before_ts > retention_watermarks.expired_before_ts
+              THEN excluded.expired_before_ts ELSE retention_watermarks.expired_before_ts END,
+            updated_at = excluded.updated_at
+        `);
+        for (const sc of scopes) stmtAdvanceWm.run(sc, retentionCutoffIso, nowIso);
+      }
+
+      const deleteEventRows = (rows) => {
+        for (const row of rows) {
+          if (stmtDelFts && row.id !== undefined) stmtDelFts.run(row.id);
+          if (stmtDelEvent && row.id !== undefined) stmtDelEvent.run(row.id);
+          if (stmtDecBlob && row.blob_hash && row.scope_key) {
+            stmtDecBlob.run(row.blob_hash, row.scope_key);
+            stmtDelZeroBlob.run(row.blob_hash, row.scope_key);
+          }
+        }
+        return rows.length;
+      };
+
+      const selCols = `${hasEventId ? 'id' : 'rowid AS id'}${hasScopeKey ? ', scope_key' : ", 'default' AS scope_key"}${hasBlobHash ? ', blob_hash' : ', NULL AS blob_hash'}`;
+
+      // 2. Purge expired events past configured retention cutoff
+      if (hasEventId) {
+        const expRows = db.prepare(`SELECT ${selCols} FROM events WHERE ts < ?`).all(retentionCutoffIso);
+        purgedExpired += deleteEventRows(expRows);
+      } else {
+        const expRes = db.prepare('DELETE FROM events WHERE ts < ?').run(retentionCutoffIso);
+        purgedExpired += Number(expRes.changes || 0);
+      }
+
+      // 3. Purge events below per-scope expiry or budget eviction watermarks
+      if (hasWatermarks && hasScopeKey) {
         const wmRows = db.prepare('SELECT scope_key, expired_before_ts, budget_evicted_through_ts FROM retention_watermarks').all();
         for (const wm of wmRows) {
           if (typeof wm.expired_before_ts === 'string' && wm.expired_before_ts) {
-            const r = db.prepare('DELETE FROM events WHERE scope_key = ? AND ts < ?').run(wm.scope_key, wm.expired_before_ts);
-            purgedExpired += Number(r.changes || 0);
+            if (hasEventId) {
+              purgedExpired += deleteEventRows(db.prepare(`SELECT ${selCols} FROM events WHERE scope_key = ? AND ts < ?`).all(wm.scope_key, wm.expired_before_ts));
+            } else {
+              purgedExpired += Number(db.prepare('DELETE FROM events WHERE scope_key = ? AND ts < ?').run(wm.scope_key, wm.expired_before_ts).changes || 0);
+            }
           }
           if (typeof wm.budget_evicted_through_ts === 'string' && wm.budget_evicted_through_ts) {
-            const r = db.prepare('DELETE FROM events WHERE scope_key = ? AND ts <= ?').run(wm.scope_key, wm.budget_evicted_through_ts);
-            purgedExpired += Number(r.changes || 0);
+            if (hasEventId) {
+              purgedExpired += deleteEventRows(db.prepare(`SELECT ${selCols} FROM events WHERE scope_key = ? AND ts <= ?`).all(wm.scope_key, wm.budget_evicted_through_ts));
+            } else {
+              purgedExpired += Number(db.prepare('DELETE FROM events WHERE scope_key = ? AND ts <= ?').run(wm.scope_key, wm.budget_evicted_through_ts).changes || 0);
+            }
           }
         }
       }
+
+      // 4. Purge tombstoned sessions (removing events, contentless FTS5 entries, and embedded Zstd blob payloads!)
       if (hasTable('tombstones')) {
-        const tombRes = db.prepare(`
-          DELETE FROM events WHERE EXISTS (
-            SELECT 1 FROM tombstones t
-            WHERE t.scope_key = events.scope_key AND t.session_id = events.session_id
-          )
-        `).run();
-        purgedTombstoned += Number(tombRes.changes || 0);
+        if (hasEventId) {
+          const tombRows = db.prepare(`
+            SELECT ${selCols} FROM events WHERE EXISTS (
+              SELECT 1 FROM tombstones t
+              WHERE t.scope_key = events.scope_key AND t.session_id = events.session_id
+            )
+          `).all();
+          purgedTombstoned += deleteEventRows(tombRows);
+        } else {
+          const tombRes = db.prepare(`
+            DELETE FROM events WHERE EXISTS (
+              SELECT 1 FROM tombstones t
+              WHERE t.scope_key = events.scope_key AND t.session_id = events.session_id
+            )
+          `).run();
+          purgedTombstoned += Number(tombRes.changes || 0);
+        }
+      }
+
+      // 5. Reclaim any orphaned blobs (ref_count <= 0) and orphaned session rows, and invalidate cached scope_usage!
+      if (hasBlobs) {
+        db.prepare('DELETE FROM blobs WHERE ref_count <= 0').run();
       }
       if (hasTable('sessions')) {
         db.prepare(`
@@ -1285,6 +1395,9 @@ async function enforceSessionLogDeletionPolicy(sqlitePath, { manifestSessionLog,
             SELECT 1 FROM events e WHERE e.scope_key = sessions.scope_key AND e.session_id = sessions.session_id
           )
         `).run();
+      }
+      if (hasScopeUsage) {
+        db.prepare('DELETE FROM scope_usage').run();
       }
     }
     db.exec('COMMIT');
@@ -1623,7 +1736,36 @@ export async function restoreWholeSystemBackup({
   const targetStateLock = join(absTarget, 'gateway-state.json.lock');
   const restoreLock = acquireRenewableStateWriterLock(targetStateLock, { purpose: 'whole-system-restore' });
   const releaseRestoreLock = restoreLock.release;
+  let sqliteWriterHoldDb = null;
   try {
+  // If an existing SQLite Tier 1 database is present under allowOverwrite, verify no live SQLite writer
+  // holds an unexpired `gateway_writer_lease` AND acquire a short exclusive lock check before replacing files!
+  const existingSqlitePath = join(absTarget, 'gateway-state.sqlite');
+  if (allowOverwrite && existsSync(existingSqlitePath)) {
+    const DatabaseSync = await getDatabaseSync();
+    sqliteWriterHoldDb = new DatabaseSync(existingSqlitePath);
+    try {
+      sqliteWriterHoldDb.exec('PRAGMA busy_timeout = 100');
+      sqliteWriterHoldDb.exec('BEGIN EXCLUSIVE');
+      const hasLeaseTbl = Boolean(sqliteWriterHoldDb.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='gateway_writer_lease'").get());
+      if (hasLeaseTbl) {
+        const activeLease = sqliteWriterHoldDb.prepare('SELECT writer_id, expires_at_ms FROM gateway_writer_lease WHERE expires_at_ms > ? LIMIT 1').get(Date.now());
+        if (activeLease) {
+          throw new Error(
+            `Refusing overwrite restore into "${absTarget}": active SQLite Tier 1 writer "${activeLease.writer_id}" holds gateway_writer_lease; drain and stop the Hub first`,
+          );
+        }
+      }
+      sqliteWriterHoldDb.exec('ROLLBACK');
+    } catch (sqErr) {
+      try { sqliteWriterHoldDb.exec('ROLLBACK'); } catch {}
+      try { sqliteWriterHoldDb.close(); } catch {}
+      sqliteWriterHoldDb = null;
+      throw sqErr;
+    }
+    sqliteWriterHoldDb.close();
+    sqliteWriterHoldDb = null;
+  }
   // With allowOverwrite, refuse partial-tier archives OR backend-mismatched Tier 1 restores over
   // existing managed tiers (preventing mixed-authority / unreplaced-backend state)!
   if (allowOverwrite) {
@@ -2157,6 +2299,13 @@ export async function restoreWholeSystemBackup({
         const cursorsOut = join(absTarget, 'cursors');
         stagedPublications.push({ stagePath: cursorsStage, targetPath: cursorsOut, isDir: true });
         restoredPaths.sessionLogCursorDir = cursorsOut;
+
+        const rawBatchesMeta = Array.isArray(manifest.sessionLogging.batches) ? manifest.sessionLogging.batches : [];
+        const batchesStage = stageSafeFileTree(rawBatchesMeta, payloads.sessionLogBatchesB64 || {}, 'sl-batches')
+          || (() => { const d = join(absTarget, `.restore-sl-batches-${randomBytes(4).toString('hex')}`); ensurePrivateDir(d); return d; })();
+        const batchesOut = join(absTarget, 'batches');
+        stagedPublications.push({ stagePath: batchesStage, targetPath: batchesOut, isDir: true });
+        restoredPaths.sessionLogBatchesDir = batchesOut;
       } else {
         try { rmSync(slStage, { force: true }); } catch {}
       }
@@ -2168,8 +2317,8 @@ export async function restoreWholeSystemBackup({
       stagedPublications.push({
         stagePath: quarantineStage,
         targetPath: quarantinePath,
-        // Retire active catalog AND managed blobs/cursors trees when Session Logging is quarantined!
-        retireTargets: [slOut, `${slOut}-wal`, `${slOut}-shm`, join(absTarget, 'blobs'), join(absTarget, 'cursors')],
+        // Retire active catalog AND managed blobs/cursors/batches trees when Session Logging is quarantined!
+        retireTargets: [slOut, `${slOut}-wal`, `${slOut}-shm`, join(absTarget, 'blobs'), join(absTarget, 'cursors'), join(absTarget, 'batches')],
       });
       sessionLogQuarantined = true;
       restoredPaths.quarantinedSessionLogPath = quarantinePath;

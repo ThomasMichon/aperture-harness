@@ -438,19 +438,25 @@ export function createAhpControlOps({
     if (!venue || venue.state === 'draining') return; // Never auto-retire draining venues on lease expiry until confirmed detach!
     const leaseLive = isLeaseLive(venue.lease, now);
     const activeLeaseSession = leaseLive ? venue.lease?.sessionId : null;
+    // Validate ALL attachments selected for retirement BEFORE mutating any of them so a throwing
+    // schemaVersion > 1 guard never leaves partially detached records in memory!
+    const toDetach = [];
     for (const att of Object.values(attachments)) {
       if (att.venueId !== venueId) continue;
       if (att.status !== 'pending' && att.status !== 'attached') continue;
       if (!leaseLive || (activeLeaseSession && att.sessionId !== activeLeaseSession)) {
         assertCompatibleAhpSchema(att, `Attachment ${att.attachmentId}`);
-        attachments[att.attachmentId] = deepMergePreservingUnknown(att, {
-          status: 'detached',
-          detachedAt: nowIso,
-          detachReason: 'lease-expired',
-          updatedAt: nowIso,
-          revision: att.revision + 1,
-        });
+        toDetach.push(att);
       }
+    }
+    for (const att of toDetach) {
+      attachments[att.attachmentId] = deepMergePreservingUnknown(att, {
+        status: 'detached',
+        detachedAt: nowIso,
+        detachReason: 'lease-expired',
+        updatedAt: nowIso,
+        revision: att.revision + 1,
+      });
     }
   }
 
