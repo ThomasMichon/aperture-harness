@@ -983,8 +983,9 @@ export function createGatewayHub({
           const authRes = await authenticateHttpActor(req, { requireCsrf: false, requireSameOrigin: false });
           if (!authRes.ok) {
             if (authRes.status === 401 && browserAuthHandler.hasOidc) {
+              // Append `#` to clear any browser URL fragment before redirecting through `/auth/login` to the IdP.
               res.writeHead(302, {
-                Location: `/auth/login?next=${encodeURIComponent(reqPath)}`,
+                Location: `/auth/login?next=${encodeURIComponent(reqPath)}#`,
                 'Cache-Control': 'no-store',
               });
               res.end();

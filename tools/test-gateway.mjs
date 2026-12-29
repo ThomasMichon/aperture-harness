@@ -1064,6 +1064,27 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
     assert.throws(
       () => createGatewayHub({
         verifyAuth: verify,
+        browserAuth: { trustedProxyIps: ['10.0.0.0/'], edgeJwt: { issuer: 'https://edge.example.org', audience: 'aud-1', jwksUri: 'https://edge.example.org/certs', allowedPrincipals: ['a@example.org'] } },
+      }),
+      /Invalid IPv4 CIDR/u,
+    );
+    assert.throws(
+      () => createGatewayHub({
+        verifyAuth: verify,
+        browserAuth: { edgeJwt: { issuer: 'https://edge.example.org', audience: 'aud-1', jwksUri: 'https://edge.example.org/certs', allowedPrincipals: ['a@example.org'], requiredGroup: '' } },
+      }),
+      /requiredGroup must be a non-empty string/u,
+    );
+    assert.throws(
+      () => createGatewayHub({
+        verifyAuth: verify,
+        browserAuth: { edgeJwt: { issuer: 'https://edge.example.org', audience: 'aud-1', jwksUri: 'https://edge.example.org/certs', allowedPrincipals: ['a@example.org'], clockSkewSec: '30' } },
+      }),
+      /clockSkewSec must be a finite number/u,
+    );
+    assert.throws(
+      () => createGatewayHub({
+        verifyAuth: verify,
         browserAuth: { oidc: { issuer: 'https://acct:pw@example.org', clientId: 'c1', redirectUri: 'https://gw.example.org/auth/callback', requiredGroup: 'admins' } },
       }),
       /userinfo/u,
@@ -1258,12 +1279,14 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
 
       const uiRedir = await fetch(`${oidcBase}/ui/`, { redirect: 'manual' });
       assert.equal(uiRedir.status, 302);
-      assert.equal(uiRedir.headers.get('location'), '/auth/login?next=%2Fui%2F');
+      assert.equal(uiRedir.headers.get('location'), '/auth/login?next=%2Fui%2F#');
 
       const loginRes = await fetch(`${oidcBase}/auth/login?next=%2Fui%2F`, { redirect: 'manual' });
       assert.equal(loginRes.status, 302);
       const txCookie = (loginRes.headers.getSetCookie?.() || [loginRes.headers.get('set-cookie')])[0].split(';')[0];
-      const authLoc = new URL(loginRes.headers.get('location'));
+      const rawAuthLoc = loginRes.headers.get('location');
+      assert.ok(rawAuthLoc.endsWith('#'));
+      const authLoc = new URL(rawAuthLoc);
       assert.equal(authLoc.searchParams.get('code_challenge_method'), 'S256');
       assert.equal(authLoc.searchParams.get('scope'), 'openid profile email');
       expectedChallenge = authLoc.searchParams.get('code_challenge');

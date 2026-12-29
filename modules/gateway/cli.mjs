@@ -873,12 +873,7 @@ export async function main(argv) {
           resolveReload();
         };
         activeClose = closeHub;
-        const hubWatchFiles = [
-          cfgPath,
-          cfg.browserAuth?.oidc?.clientSecretFile,
-          cfg.browserAuth?.oidc?.sessionSecretFile,
-        ].filter(p => typeof p === 'string' && p.trim().length > 0);
-        const stopConfigWatch = watchConfigFiles(hubWatchFiles, changedPath => {
+        const stopConfigWatch = watchConfigFiles([cfgPath], changedPath => {
           console.log(JSON.stringify({ event: 'gateway-hub-config-changed', path: changedPath }));
           closeHub();
         });

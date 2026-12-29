@@ -116,8 +116,9 @@ function buildTrustedProxyMatcher(trustedProxyIps) {
     const slash = raw.indexOf('/');
     if (slash !== -1) {
       const baseInt = parseIpv4Int(raw.slice(0, slash));
-      const prefix = Number(raw.slice(slash + 1));
-      if (baseInt === null || !Number.isInteger(prefix) || prefix < 0 || prefix > 32) {
+      const prefixStr = raw.slice(slash + 1);
+      const prefix = /^\d{1,2}$/u.test(prefixStr) ? Number(prefixStr) : -1;
+      if (baseInt === null || prefix < 0 || prefix > 32) {
         throw new Error(`Invalid IPv4 CIDR in browserAuth.trustedProxyIps: "${entry}"`);
       }
       const mask = prefix === 0 ? 0 : (0xFFFFFFFF << (32 - prefix)) >>> 0;
@@ -211,6 +212,55 @@ function loadSecretString({ inlineValue = null, filePath = null, label = 'secret
     return inlineValue.trim();
   }
   return null;
+}
+
+function createReloadableSecret({ inlineValue = null, filePath = null, label = 'secret', fallbackBytes = null }) {
+  if (filePath !== undefined && filePath !== null) {
+    if (typeof filePath !== 'string' || !filePath.trim()) {
+      throw new Error(`${label} file path must be a non-empty string`);
+    }
+    const abs = resolve(filePath.trim());
+    // Fail fast at startup if missing/empty, then reload in-place on subsequent calls without disconnecting Gateway streams.
+    const initial = loadSecretString({ filePath: abs, label });
+    let lastRaw = initial;
+    let lastKeyBuf = createHash('sha256').update(initial, 'utf8').digest();
+    return {
+      getString() {
+        const cur = loadSecretString({ filePath: abs, label });
+        if (cur !== lastRaw) {
+          lastRaw = cur;
+          lastKeyBuf = createHash('sha256').update(cur, 'utf8').digest();
+        }
+        return cur;
+      },
+      getKeyBuffer() {
+        this.getString();
+        return lastKeyBuf;
+      },
+    };
+  }
+  const fixed = loadSecretString({ inlineValue, label });
+  const keyBuf = fixed ? createHash('sha256').update(fixed, 'utf8').digest() : fallbackBytes;
+  return {
+    getString: () => fixed,
+    getKeyBuffer: () => keyBuf,
+  };
+}
+
+function parseOptionalRequiredGroup(raw, label) {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== 'string' || !raw.trim()) {
+    throw new Error(`${label} must be a non-empty string when provided`);
+  }
+  return raw.trim();
+}
+
+function parseClockSkewSec(raw, label) {
+  const val = raw === undefined || raw === null ? 30 : raw;
+  if (typeof val !== 'number' || !Number.isFinite(val) || val < 0 || val > 300) {
+    throw new Error(`${label} must be a finite number between 0 and 300`);
+  }
+  return val;
 }
 
 function normalizeAllowedPrincipals(list, { caseInsensitive = false, label = 'allowedPrincipals' } = {}) {
@@ -326,10 +376,11 @@ export function createBrowserAuthHandler(config = null) {
       caseInsensitive: subjectClaim === 'email',
       label: 'browserAuth.edgeJwt.allowedPrincipals',
     });
-    const requiredGroup = typeof e.requiredGroup === 'string' && e.requiredGroup.trim() ? e.requiredGroup.trim() : null;
+    const requiredGroup = parseOptionalRequiredGroup(e.requiredGroup, 'browserAuth.edgeJwt.requiredGroup');
     if (!allowRule && !requiredGroup) {
       throw new Error('browserAuth.edgeJwt requires non-empty allowedPrincipals or requiredGroup');
     }
+    const clockSkewSec = parseClockSkewSec(e.clockSkewSec, 'browserAuth.edgeJwt.clockSkewSec');
     const verifier = createAutheliaVerifier({
       issuer: e.issuer,
       audience: e.audience,
@@ -338,7 +389,7 @@ export function createBrowserAuthHandler(config = null) {
       requiredGroup,
       groupsClaim: e.groupsClaim || 'groups',
       subjectClaim,
-      clockSkewSec: e.clockSkewSec ?? 30,
+      clockSkewSec,
       jwksCacheTtlMs: e.jwksCacheTtlMs ?? 300_000,
       jwksStaleGraceMs: e.jwksStaleGraceMs ?? 86_400_000,
       fetchImpl: e.fetchImpl || null,
@@ -370,28 +421,27 @@ export function createBrowserAuthHandler(config = null) {
       caseInsensitive: subjectClaim === 'email',
       label: 'browserAuth.oidc.allowedPrincipals',
     });
-    const requiredGroup = typeof o.requiredGroup === 'string' && o.requiredGroup.trim() ? o.requiredGroup.trim() : null;
+    const requiredGroup = parseOptionalRequiredGroup(o.requiredGroup, 'browserAuth.oidc.requiredGroup');
     if (!allowRule && !requiredGroup) {
       throw new Error('browserAuth.oidc requires non-empty allowedPrincipals or requiredGroup');
     }
+    const clockSkewSec = parseClockSkewSec(o.clockSkewSec, 'browserAuth.oidc.clockSkewSec');
     const groupsClaim = typeof o.groupsClaim === 'string' && o.groupsClaim.trim() ? o.groupsClaim.trim() : 'groups';
     const trustedAudiences = new Set([
       clientId,
       ...(Array.isArray(o.trustedAudiences) ? o.trustedAudiences.map(a => String(a || '').trim()).filter(Boolean) : []),
     ]);
-    const clientSecret = loadSecretString({
+    const clientSecretHolder = createReloadableSecret({
       inlineValue: o.clientSecret,
       filePath: o.clientSecretFile,
       label: 'browserAuth.oidc.clientSecret',
     });
-    const sessionSecretStr = loadSecretString({
+    const sessionSecretHolder = createReloadableSecret({
       inlineValue: o.sessionSecret,
       filePath: o.sessionSecretFile,
       label: 'browserAuth.oidc.sessionSecret',
+      fallbackBytes: randomBytes(32),
     });
-    const sessionSecret = sessionSecretStr
-      ? createHash('sha256').update(sessionSecretStr, 'utf8').digest()
-      : randomBytes(32);
     const sessionTtlSec = Number.isSafeInteger(o.sessionTtlSec) && o.sessionTtlSec >= 60 && o.sessionTtlSec <= 7 * 86400
       ? o.sessionTtlSec
       : DEFAULT_SESSION_TTL_SEC;
@@ -434,7 +484,7 @@ export function createBrowserAuthHandler(config = null) {
           requiredGroup,
           groupsClaim,
           subjectClaim,
-          clockSkewSec: o.clockSkewSec ?? 30,
+          clockSkewSec,
           jwksCacheTtlMs: o.jwksCacheTtlMs ?? 300_000,
           jwksStaleGraceMs: o.jwksStaleGraceMs ?? 86_400_000,
           fetchImpl: doFetch,
@@ -488,7 +538,7 @@ export function createBrowserAuthHandler(config = null) {
           requiredGroup,
           groupsClaim,
           subjectClaim,
-          clockSkewSec: o.clockSkewSec ?? 30,
+          clockSkewSec,
           jwksCacheTtlMs: o.jwksCacheTtlMs ?? 300_000,
           jwksStaleGraceMs: o.jwksStaleGraceMs ?? 86_400_000,
           fetchImpl: doFetch,
@@ -501,13 +551,13 @@ export function createBrowserAuthHandler(config = null) {
     oidcCfg = {
       issuer: exactIssuer,
       clientId,
-      clientSecret,
+      clientSecretHolder,
       redirectUri,
       scopes: typeof o.scopes === 'string' && o.scopes.trim() ? o.scopes.trim() : 'openid profile email',
       subjectClaim,
       allowRule,
       trustedAudiences,
-      sessionSecret,
+      sessionSecretHolder,
       sessionTtlSec,
       doFetch,
       assignedRoles,
@@ -542,17 +592,19 @@ export function createBrowserAuthHandler(config = null) {
     let actor = null;
     let method = null;
 
-    // 1. Check OIDC session cookie first (fast local HMAC verification, bound to active policy hash).
+    // 1. Check OIDC session cookie first (fast local HMAC verification, bound to active policy hash & reloaded secret).
     if (oidcCfg) {
       const rawSession = cookies[sessionCookieName(secure)];
-      const session = verifyCookiePayload(rawSession, oidcCfg.sessionSecret);
+      const session = verifyCookiePayload(rawSession, oidcCfg.sessionSecretHolder.getKeyBuffer());
       if (
         session
         && typeof session.principal === 'string'
         && session.principal
+        && typeof session.claimVal === 'string'
+        && session.claimVal
         && typeof session.pol === 'string'
         && safeEqualText(session.pol, oidcCfg.policyHash)
-        && isPrincipalAllowed(session.principal, oidcCfg.allowRule)
+        && isPrincipalAllowed(session.claimVal, oidcCfg.allowRule)
       ) {
         actor = {
           principal: session.principal,
@@ -631,7 +683,7 @@ export function createBrowserAuthHandler(config = null) {
     const secure = transport.secure;
     const txToken = signCookiePayload(
       { state, nonce, codeVerifier, returnTo, exp: Math.floor(Date.now() / 1000) + TX_TTL_SEC },
-      oidcCfg.sessionSecret,
+      oidcCfg.sessionSecretHolder.getKeyBuffer(),
     );
     const authUrl = new URL(authorizationEndpoint);
     authUrl.searchParams.set('response_type', 'code');
@@ -642,8 +694,9 @@ export function createBrowserAuthHandler(config = null) {
     authUrl.searchParams.set('nonce', nonce);
     authUrl.searchParams.set('code_challenge', codeChallenge);
     authUrl.searchParams.set('code_challenge_method', 'S256');
+    // Append empty `#` fragment so browsers clear any local URL fragment (e.g. `#bearer=...`) before navigating to the IdP.
     res.writeHead(302, {
-      Location: authUrl.href,
+      Location: `${authUrl.href}#`,
       'Cache-Control': 'no-store',
       'Set-Cookie': formatSetCookie(txCookieName(secure), txToken, { maxAge: TX_TTL_SEC, secure, sameSite: 'Lax' }),
     });
@@ -668,7 +721,8 @@ export function createBrowserAuthHandler(config = null) {
     const state = reqUrl.searchParams.get('state') || '';
     const cookies = parseCookies(req?.headers?.cookie || '');
     const txRaw = cookies[txCookieName(secure)];
-    const tx = verifyCookiePayload(txRaw, oidcCfg.sessionSecret);
+    const sessionKeyBuf = oidcCfg.sessionSecretHolder.getKeyBuffer();
+    const tx = verifyCookiePayload(txRaw, sessionKeyBuf);
     const stateMatchesTx = Boolean(tx && state && safeEqualText(state, tx.state));
     const oauthErr = reqUrl.searchParams.get('error');
     if (oauthErr) {
@@ -702,9 +756,10 @@ export function createBrowserAuthHandler(config = null) {
       'Content-Type': 'application/x-www-form-urlencoded',
       Accept: 'application/json',
     };
-    if (oidcCfg.clientSecret) {
+    const currentClientSecret = oidcCfg.clientSecretHolder.getString();
+    if (currentClientSecret) {
       const basicCreds = Buffer.from(
-        `${encodeFormBasicPart(oidcCfg.clientId)}:${encodeFormBasicPart(oidcCfg.clientSecret)}`,
+        `${encodeFormBasicPart(oidcCfg.clientId)}:${encodeFormBasicPart(currentClientSecret)}`,
         'utf8',
       ).toString('base64');
       tokHeaders.Authorization = ['Basic', basicCreds].join(' ');
@@ -783,13 +838,18 @@ export function createBrowserAuthHandler(config = null) {
       return;
     }
 
+    // Scope OIDC ownership identities to their issuer so subjects from distinct IdPs cannot collide in Gateway ownership checks.
+    const scopedPrincipal = oidcCfg.subjectClaim === 'email'
+      ? exactPrincipal
+      : `${oidcCfg.issuer}#${exactPrincipal}`;
     const sessionVal = signCookiePayload(
       {
-        principal: exactPrincipal,
+        principal: scopedPrincipal,
+        claimVal: exactPrincipal,
         pol: oidcCfg.policyHash,
         exp: Math.floor(Date.now() / 1000) + oidcCfg.sessionTtlSec,
       },
-      oidcCfg.sessionSecret,
+      sessionKeyBuf,
     );
     const setSession = formatSetCookie(sessionCookieName(secure), sessionVal, {
       maxAge: oidcCfg.sessionTtlSec,
