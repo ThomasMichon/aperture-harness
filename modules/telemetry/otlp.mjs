@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import {
   chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, rmSync, statSync, writeFileSync,
 } from 'node:fs';
@@ -35,34 +36,53 @@ async function withTelemetryShipLock(stateDir, fn, { timeoutMs = 30_000 } = {}) 
       try { chmodSync(absDir, 0o700); } catch { /* Best-effort POSIX tightening. */ }
     }
     const lockPath = join(absDir, '.shipper.lock');
+    const reclaimPath = join(absDir, '.shipper.lock.reclaim');
+    const lockToken = randomUUID();
     const deadline = Date.now() + timeoutMs;
+    const isPidAlive = (pid) => {
+      if (!Number.isInteger(pid) || pid <= 0) return false;
+      try { process.kill(pid, 0); return true; } catch (e) { return e?.code === 'EPERM'; }
+    };
     let acquired = false;
     while (!acquired) {
       try {
         const fd = openSync(lockPath, 'wx', 0o600);
         try {
-          writeFileSync(fd, JSON.stringify({ pid: process.pid, acquiredAt: new Date().toISOString() }), 'utf8');
+          writeFileSync(fd, JSON.stringify({ pid: process.pid, token: lockToken, acquiredAt: new Date().toISOString() }), 'utf8');
         } finally {
           closeSync(fd);
         }
         acquired = true;
       } catch (err) {
         if (err?.code !== 'EEXIST') throw err;
+        // Serialize stale-lock reclamation with an exclusive `.shipper.lock.reclaim` guard so two
+        // racing CLI processes can NEVER unlink a newly acquired live replacement lock!
+        let reclaimFd = null;
         try {
-          const info = JSON.parse(readFileSync(lockPath, 'utf8'));
-          let alive = false;
-          if (Number.isInteger(info?.pid) && info.pid > 0) {
-            try { process.kill(info.pid, 0); alive = true; } catch (e) { alive = e?.code === 'EPERM'; }
-          }
-          if (!alive) {
-            rmSync(lockPath, { force: true });
-            continue;
-          }
-        } catch {
+          reclaimFd = openSync(reclaimPath, 'wx', 0o600);
           try {
-            const st = statSync(lockPath);
-            if (Date.now() - st.mtimeMs > 10_000) rmSync(lockPath, { force: true });
-          } catch { /* Vanished. */ }
+            const info = JSON.parse(readFileSync(lockPath, 'utf8'));
+            if (!isPidAlive(info?.pid)) {
+              rmSync(lockPath, { force: true });
+            }
+          } catch {
+            try {
+              const st = statSync(lockPath);
+              if (Date.now() - st.mtimeMs > 10_000) rmSync(lockPath, { force: true });
+            } catch { /* Vanished. */ }
+          }
+        } catch (recErr) {
+          if (recErr?.code === 'EEXIST') {
+            try {
+              const rst = statSync(reclaimPath);
+              if (Date.now() - rst.mtimeMs > 10_000) rmSync(reclaimPath, { force: true });
+            } catch {}
+          }
+        } finally {
+          if (reclaimFd !== null) {
+            try { closeSync(reclaimFd); } catch {}
+            try { rmSync(reclaimPath, { force: true }); } catch {}
+          }
         }
         if (Date.now() >= deadline) {
           throw new Error(`Timed out acquiring telemetry shipper lock "${lockPath}"`);
@@ -73,7 +93,10 @@ async function withTelemetryShipLock(stateDir, fn, { timeoutMs = 30_000 } = {}) 
     try {
       return await fn();
     } finally {
-      try { rmSync(lockPath, { force: true }); } catch {}
+      try {
+        const cur = JSON.parse(readFileSync(lockPath, 'utf8'));
+        if (cur?.token === lockToken) rmSync(lockPath, { force: true });
+      } catch {}
     }
   });
   const nextTail = run.catch(() => {});

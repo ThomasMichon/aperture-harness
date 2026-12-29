@@ -261,8 +261,10 @@ export function computeTelemetryPodConfigHash(spec) {
 export function buildTelemetryPodRunArgs(spec, {
   configHash = computeTelemetryPodConfigHash(spec),
   engine = 'podman',
+  rootless = true,
 } = {}) {
   const isPodman = String(engine || 'podman').toLowerCase() === 'podman';
+  const nonPodmanUser = rootless ? '0:0' : (spec?.containers?.grafana?.hostUser || '1000:1000');
   if (!isPodman && spec.podName) {
     throw new Error('Docker engine does not support Podman --pod mode; omit podName and configure a private bridge network for Docker');
   }
@@ -305,10 +307,10 @@ export function buildTelemetryPodRunArgs(spec, {
       '--restart', spec.restart,
       ...baseLabels(gf.role),
       ...netArgs,
-      // On Podman, map UID 472 -> host operator via `--userns keep-id`; on Docker/nerdctl, run Grafana
-      // directly as the host operator's `uid:gid` (`--user`) so owner-only 0600 password & data mounts work cleanly!
+      // On Podman, map UID 472 -> host operator via `--userns keep-id`; on rootless Docker/nerdctl
+      // container UID 0 maps to the host operator, while rootful engines run directly as `hostUser` (`uid:gid`)!
       ...(!spec.podName && isPodman && gf.usernsMode ? ['--userns', gf.usernsMode] : []),
-      ...(!isPodman && gf.hostUser ? ['--user', gf.hostUser] : []),
+      ...(!isPodman ? ['--user', nonPodmanUser] : []),
       ...(spec.podName ? [] : ['-p', `${gf.bindHostFormatted || gf.bindHost}:${gf.port}:3000`]),
       '-v', `${gf.dataDir}:/var/lib/grafana`,
       '-v', `${gf.passwordFile}:/run/secrets/grafana_admin_password:ro`,
