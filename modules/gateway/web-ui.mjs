@@ -1357,12 +1357,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       btn.onclick = async () => {
         btn.disabled = true;
         try {
-          const headers = { 'Content-Type': 'application/json', 'X-Aperture-CSRF': '1' };
-          if (launchToken) headers['X-Aperture-Launch-Token'] = launchToken;
-          else if (directBearer) headers['Authorization'] = 'Bearer ' + directBearer;
-          const res = await fetch('/api/v1/recovery/resume', { method: 'POST', credentials: 'same-origin', headers, body: JSON.stringify({}) });
-          const data = await res.json();
-          if (!res.ok || !data.ok) throw new Error(data.message || ('HTTP ' + res.status));
+          const data = await rpc('recovery.resume', {});
           log('Recovery autonomy resumed (incarnation ' + data.authorityIncarnation + ')');
           await refresh();
         } catch (err) {

@@ -534,6 +534,7 @@ export function createGatewayStateStore({
   lockNowMs = () => Date.now(),
   writeFileFn = atomicWriteJsonSecure,
   nowMs = () => Date.now(),
+  isAutonomyPaused = null,
 } = {}) {
   const resolvedPath = statePath ? resolve(statePath) : null;
   const resolvedBackupDir = backupDir
@@ -1136,6 +1137,7 @@ export function createGatewayStateStore({
     commitMutation,
     nowMs,
     currentIso,
+    isAutonomyPaused,
     helpers: sharedHelpers,
   };
   const workOps = createWorkRoutingOps(opsCtx);
@@ -1179,6 +1181,8 @@ export function createGatewayStateStore({
       .filter(v => v && typeof v === 'object');
 
     for (const rt of iter(doc.routines)) {
+      const ver = rt.schemaVersion !== undefined ? Number(rt.schemaVersion) : 1;
+      if (!Number.isInteger(ver) || ver > 1) continue;
       if (!rt.pausedForRecovery) continue;
       const missedTicks = Array.isArray(rt.scheduledTicks)
         ? rt.scheduledTicks
@@ -1195,6 +1199,8 @@ export function createGatewayStateStore({
       unpausedRoutines++;
     }
     for (const t of iter(doc.tasks)) {
+      const ver = t.schemaVersion !== undefined ? Number(t.schemaVersion) : 1;
+      if (!Number.isInteger(ver) || ver > 1) continue;
       if (t.status !== 'paused-for-recovery') continue;
       const tid = t.taskId || t.id;
       if (skipSet.has(tid)) {
@@ -1207,6 +1213,7 @@ export function createGatewayStateStore({
       t.revision = (Number.isInteger(t.revision) ? t.revision : 0) + 1;
       t.updatedAt = resumeIso;
     }
+    doc.recoveryAutonomyPaused = false;
     commitMutation(() => { doc = prevDoc; });
     return { unpausedRoutines, unpausedTasks, skippedMergedTasks, revision: doc.revision };
   }

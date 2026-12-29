@@ -524,6 +524,18 @@ export const CONTROL_OPERATIONS = Object.freeze([
       },
     },
   },
+  {
+    op: 'recovery.resume',
+    mcpName: 'aperture_recovery_resume',
+    mutating: true,
+    description: 'Resume unattended background autonomy on a restored Gateway Hub after fencing and reconciliation complete (admin only).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        operatorOverrides: { type: 'array', items: { type: 'string' } },
+      },
+    },
+  },
 ]);
 
 const OP_MAP = new Map(CONTROL_OPERATIONS.map(entry => [entry.op, entry]));
@@ -542,6 +554,7 @@ export function createControlPlane({
   listLiveProviders,
   openHubStream = null,
   getRecoveryState = null,
+  onRecoveryResume = null,
   statePolicy = {},
   onEvent = null,
 }) {
@@ -2837,6 +2850,24 @@ export function createControlPlane({
             checks,
           };
           emitChange('connection.validated', { ok: allOk, hops: checks.length });
+          break;
+        }
+        case 'recovery.resume': {
+          if (!admin) {
+            throw new StateStoreError('forbidden', 'Resuming restored autonomy requires admin role');
+          }
+          if (typeof onRecoveryResume !== 'function') {
+            throw new StateStoreError('not-found', 'Recovery resume is not configured on this Gateway Hub');
+          }
+          try {
+            result = await onRecoveryResume({
+              operatorOverrides: Array.isArray(params.operatorOverrides) ? params.operatorOverrides : [],
+            });
+          } catch (err) {
+            if (err instanceof StateStoreError) throw err;
+            throw new StateStoreError('recovery-resume-blocked', err?.message || String(err));
+          }
+          emitChange('recovery.resumed', { authorityIncarnation: result.authorityIncarnation ?? null });
           break;
         }
         default:

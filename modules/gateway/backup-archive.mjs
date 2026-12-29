@@ -1574,7 +1574,16 @@ export async function restoreWholeSystemBackup({
   // Stage EVERY restored tier and recovery-state file completely BEFORE publishing any final target so
   // a late artifact/wiki/session-logging/retention failure under `allowOverwrite` never leaves partial state!
   const stagedPublications = []; // { stagePath, targetPath, sidecarTargets?: string[], isDir?: boolean }
+  const stagedTempFiles = []; // Any temp paths created before becoming eligible for publication
   const cleanupStaged = () => {
+    for (const tmp of stagedTempFiles) {
+      if (tmp && existsSync(tmp)) {
+        try { rmSync(tmp, { recursive: true, force: true }); } catch {}
+      }
+      for (const s of [`${tmp}-wal`, `${tmp}-shm`]) {
+        if (existsSync(s)) try { rmSync(s, { force: true }); } catch {}
+      }
+    }
     for (const pub of stagedPublications) {
       if (pub.stagePath && existsSync(pub.stagePath)) {
         try { rmSync(pub.stagePath, { recursive: true, force: true }); } catch {}
@@ -1599,18 +1608,33 @@ export async function restoreWholeSystemBackup({
       stateObj.recoveryAutonomyPaused = true;
       stateObj.restoredFromArchiveId = manifest.archiveId;
 
+      const isIncompatibleJsonRecord = (rec, collection, fallbackId) => {
+        if (!rec || rec.schemaVersion === undefined) return false;
+        const ver = Number(rec.schemaVersion);
+        if (Number.isInteger(ver) && ver >= 1 && ver <= 1) return false;
+        incompatibleRecords.push({
+          collection,
+          recordId: String(rec.taskId || rec.routineId || rec.claimId || rec.attachmentId || rec.venueId || rec.assetId || rec.id || fallbackId),
+          schemaVersion: Number.isFinite(ver) ? ver : 999,
+        });
+        return true;
+      };
+
       for (const att of iterateCollection(stateObj.attachments)) {
+        if (isIncompatibleJsonRecord(att, 'attachments', 'attachment')) continue;
         if (att.status === 'attached' || att.status === 'pending') {
           att.status = 'detached';
           att.detachedReason = 'restored-fresh-incarnation';
         }
       }
       for (const v of iterateCollection(stateObj.venues)) {
+        if (isIncompatibleJsonRecord(v, 'venues', 'venue')) continue;
         if (v.lease) v.lease = null;
       }
       // Revoke writer authority on restored non-terminal claims while keeping `requires-settlement` so
       // sessions.close and Observatory enforce settlement (preserving terminal `released` and `transferred`!).
       for (const cl of iterateCollection(stateObj.claims)) {
+        if (isIncompatibleJsonRecord(cl, 'claims', 'claim')) continue;
         if (cl.status !== 'released' && cl.status !== 'transferred') {
           cl.status = 'requires-settlement';
           cl.writerAuthorityRevoked = true;
@@ -1620,6 +1644,7 @@ export async function restoreWholeSystemBackup({
       }
       // Pause restored unattended mutating routines & enforce skip-by-default or bounded coalescing!
       for (const rt of iterateCollection(stateObj.routines)) {
+        if (isIncompatibleJsonRecord(rt, 'routines', 'routine')) continue;
         const tickRes = applyMissedTickPolicy(rt, { nowMs, coalesceMissedTicks, maxCoalescedTicks });
         if (rt.mutating !== false && rt.enabled !== false) {
           rt.pausedForRecovery = true;
@@ -1635,6 +1660,7 @@ export async function restoreWholeSystemBackup({
         }
       }
       for (const t of iterateCollection(stateObj.tasks)) {
+        if (isIncompatibleJsonRecord(t, 'tasks', 'task')) continue;
         if (t.lease) t.lease = null;
         if (t.claim) t.claim = null;
         if (t.autopilot === true && ['queued', 'running', 'claimed', 'waiting'].includes(t.status)) {
@@ -1659,6 +1685,7 @@ export async function restoreWholeSystemBackup({
         }
       }
       for (const a of iterateCollection(stateObj.assets)) {
+        if (isIncompatibleJsonRecord(a, 'assets', 'asset')) continue;
         if (a.lease) a.lease = null;
         if (a.machineId && a.path) {
           trackedDiskAssets.push({
@@ -1865,6 +1892,7 @@ export async function restoreWholeSystemBackup({
     if (hasVerifiedEvidence) {
       const DatabaseSync = await getDatabaseSync();
       const slStage = join(absTarget, `.restore-sl-${randomBytes(4).toString('hex')}.sqlite`);
+      stagedTempFiles.push(slStage);
       writeFilePrivateAtomic(slStage, Buffer.from(payloads.sessionLogSqliteB64, 'base64'));
       const effectiveRetentionDays = Number.isInteger(effectiveRetentionEvidence.retentionDays) && effectiveRetentionEvidence.retentionDays >= 1
         ? Math.min(effectiveRetentionEvidence.retentionDays, manifest.sessionLogging.retentionDays || 90)
@@ -2314,13 +2342,16 @@ export async function reconcileRestoredGateway({
     state.diskReconciliationCompleted = true;
   }
 
+  const keptOtherDeltas = existingDeltas.filter(
+    d => d.scope !== 'forge' && d.scope !== 'disk' && !String(d.deltaId).startsWith('forge:') && !String(d.deltaId).startsWith('disk-'),
+  );
   const keptForgeDeltas = forgeProbed
     ? nextForgeDeltas
     : existingDeltas.filter(d => d.scope === 'forge' || String(d.deltaId).startsWith('forge:'));
   const keptDiskDeltas = diskProbed
     ? nextDiskDeltas
     : existingDeltas.filter(d => d.scope === 'disk' || String(d.deltaId).startsWith('disk-'));
-  const deltas = [...keptForgeDeltas, ...keptDiskDeltas];
+  const deltas = [...keptOtherDeltas, ...keptForgeDeltas, ...keptDiskDeltas];
 
   const forgeComplete = (state.externalRefs || []).length === 0 || state.forgeReconciliationCompleted === true;
   const diskComplete = (state.diskAssets || []).length === 0 || state.diskReconciliationCompleted === true;
@@ -2368,7 +2399,16 @@ export async function resumeRestoredAutonomy({
   return withRecoveryStateLock(recoveryStatePath, async (absPath) => {
   const state = JSON.parse(readFileSync(absPath, 'utf8'));
   const startRevision = Number.isInteger(state.recoveryRevision) ? state.recoveryRevision : 1;
-  // Idempotent return when recovery has already completed and Gateway is active!
+  // Always check restore/resume transition journals BEFORE treating `mode: 'active'` as completed!
+  const transitionMarker = join(dirname(absPath), '.restore-transition.json');
+  if (existsSync(transitionMarker)) {
+    throw new Error(`Cannot resume restored autonomy: incomplete restore transition journal "${transitionMarker}" detected`);
+  }
+  const existingResumeMarker = join(dirname(absPath), '.resume-transition.json');
+  if (existsSync(existingResumeMarker)) {
+    throw new Error(`Cannot resume restored autonomy: interrupted resume transition journal "${existingResumeMarker}" detected; repair before resuming`);
+  }
+  // Idempotent return ONLY when recovery has cleanly completed with no pending transition journal!
   if (state.mode === 'active' && state.unattendedAutonomyPaused === false) {
     return {
       resumed: true,
@@ -2398,10 +2438,6 @@ export async function resumeRestoredAutonomy({
     throw new Error(
       `Cannot resume unattended autonomy: ${remainingDeltas.length} unresolved post-backup delta(s) require triage or explicit operatorOverrides (${remainingDeltas.map(d => d.deltaId).join(', ')})`,
     );
-  }
-  const transitionMarker = join(dirname(absPath), '.restore-transition.json');
-  if (existsSync(transitionMarker)) {
-    throw new Error(`Cannot resume restored autonomy: incomplete restore transition journal "${transitionMarker}" detected`);
   }
 
   // Pre-stage the resumed recovery-state JSON on disk BEFORE mutating Tier 1 so ENOSPC or permission
@@ -2521,6 +2557,11 @@ export async function resumeRestoredAutonomy({
       }
       const resumeIso = new Date(nowMs).toISOString();
       for (const rt of iterateCollection(stateObj.routines)) {
+        const ver = rt.schemaVersion !== undefined ? Number(rt.schemaVersion) : 1;
+        if (!Number.isInteger(ver) || ver > SUPPORTED_RECORD_SCHEMA_VERSION) {
+          skippedIncompatibleRecords.push({ collection: 'routines', recordId: String(rt.routineId || rt.id || 'routine') });
+          continue;
+        }
         if (rt.pausedForRecovery) {
           applyMissedTickPolicy(rt, { nowMs, coalesceMissedTicks, maxCoalescedTicks });
           rt.pausedForRecovery = false;
@@ -2529,6 +2570,11 @@ export async function resumeRestoredAutonomy({
         }
       }
       for (const t of iterateCollection(stateObj.tasks)) {
+        const ver = t.schemaVersion !== undefined ? Number(t.schemaVersion) : 1;
+        if (!Number.isInteger(ver) || ver > SUPPORTED_RECORD_SCHEMA_VERSION) {
+          skippedIncompatibleRecords.push({ collection: 'tasks', recordId: String(t.taskId || t.id || 'task') });
+          continue;
+        }
         if (t.status === 'paused-for-recovery') {
           const tid = t.taskId || t.id;
           if (skippedTaskIds.has(tid)) {

@@ -58,7 +58,11 @@ export function createGatewayHub({
 
   const ownsStateStore = !stateStore && Boolean(statePath);
   const activeStateStore = stateStore || (statePath
-    ? createGatewayStateStore({ statePath, backupDir: stateBackupDir })
+    ? createGatewayStateStore({
+      statePath,
+      backupDir: stateBackupDir,
+      isAutonomyPaused: () => Boolean(readLiveRecoveryState()?.unattendedAutonomyPaused),
+    })
     : null);
   const shouldCloseStore = closeStateStore ?? ownsStateStore;
   if (browserAuthHandler && !activeStateStore) {
@@ -305,6 +309,20 @@ export function createGatewayHub({
     listLiveProviders: filter => listProviders(filter),
     openHubStream,
     getRecoveryState: () => readLiveRecoveryState(),
+    onRecoveryResume: async ({ operatorOverrides = [] } = {}) => {
+      if (!recoveryStatePath || !existsSync(recoveryStatePath)) {
+        throw new Error('No active recovery state configured');
+      }
+      if (!activeStateStore || activeStateStore.closed || activeStateStore.standby || activeStateStore.readOnly) {
+        throw new Error('Live writable Gateway state store is unavailable');
+      }
+      const { resumeRestoredAutonomy } = await import('./backup-archive.mjs');
+      return resumeRestoredAutonomy({
+        recoveryStatePath,
+        operatorOverrides: Array.isArray(operatorOverrides) ? operatorOverrides : [],
+        applyLiveResume: (ctx) => activeStateStore.applyRecoveryResume(ctx),
+      });
+    },
     statePolicy,
   }) : null;
 

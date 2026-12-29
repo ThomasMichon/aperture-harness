@@ -15,6 +15,7 @@ export function createWorkRoutingOps({
   commitMutation,
   nowMs,
   currentIso,
+  isAutonomyPaused = null,
   helpers,
 }) {
   const {
@@ -109,6 +110,20 @@ export function createWorkRoutingOps({
     const doc = getDoc();
     const existing = doc.tasks[taskId];
     if (!existing) throw new StateStoreError('not-found', `Task not found: ${taskId}`);
+    if (existing.schemaVersion !== undefined && (!Number.isInteger(Number(existing.schemaVersion)) || Number(existing.schemaVersion) > 1)) {
+      throw new StateStoreError(
+        'incompatible-schema',
+        `Task ${taskId} uses unsupported schemaVersion=${String(existing.schemaVersion)} and is write-blocked pending version-aware repair`,
+      );
+    }
+    const autonomyPaused = doc.recoveryAutonomyPaused === true
+      || (typeof isAutonomyPaused === 'function' && Boolean(isAutonomyPaused()));
+    if (autonomyPaused && existing.metadata?.operatorDirectedRepair !== true) {
+      throw new StateStoreError(
+        'recovery-paused',
+        `Unattended task claim for ${taskId} is blocked while Gateway is in safe-start recovery or interrupted resume transition`,
+      );
+    }
 
     const now = nowMs();
     const liveClaim = isLeaseLive(existing.claim, now);
