@@ -482,7 +482,7 @@ export function createGatewayHub({
         providerMachineId: allocator.machineId,
         driverRole: 'builtin-worktree',
         async create({ profile: template, correlationId }) {
-          const { sourceId = profile?.profileId, baseRef } = template;
+          const { sourceId = template.profileId, baseRef } = template;
           const checkSource = latest => assertVenueSourceAllocatable(latest, actor, Boolean(actor && isAdminActor(actor, statePolicy)));
           let source;
           let resource;

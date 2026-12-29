@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync } from 'node:fs';
 import { homedir, hostname } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { computeWorktreeBranch } from '../gateway/autonomous-compute.mjs';
@@ -546,27 +546,23 @@ export function createWorktreeAllocator({
     const repoBase = join(canonicalRoot, repoSlug);
     if (!existsSync(repoBase)) return null;
     const safeRepoBase = assertContainedPath(canonicalRoot, realpathSync(repoBase));
-    const common = await gitRunner(['-C', repoPath, 'rev-parse', '--git-common-dir']);
+    const common = await gitRunner(['-C', repoPath, 'rev-parse', '--path-format=absolute', '--git-common-dir']);
     if (common.status !== 0 || !common.stdout.trim()) return null;
-    const adminRoot = join(resolve(repoPath, common.stdout.trim()), 'worktrees');
-    if (!existsSync(adminRoot)) return null;
-    const canonicalAdminRoot = realpathSync(adminRoot);
+    const canonicalCommonDir = realpathSync(common.stdout.trim());
     let workspace;
     let codename;
-    // Read the linked worktree's Git metadata directly, not a platform-formatted path in Git's listing.
+    // Let Git resolve the linked repository and checked-out branch, without parsing worktree listing paths or backlinks.
     for (const entry of readdirSync(safeRepoBase, { withFileTypes: true })) {
       if (!entry.isDirectory() || !entry.name.startsWith(`${repoSlug}-`)) continue;
       const candidateCodename = entry.name.slice(repoSlug.length + 1);
       if (!isApertureCodename(candidateCodename)) continue;
       const candidate = join(safeRepoBase, entry.name);
       try {
-        const pointer = /^gitdir: (.+)$/u.exec(readFileSync(join(candidate, '.git'), 'utf8').trim());
-        if (!pointer) continue;
-        const adminDir = realpathSync(resolve(candidate, pointer[1]));
-        if (relative(canonicalAdminRoot, dirname(adminDir)) !== '') continue;
-        if (readFileSync(join(adminDir, 'HEAD'), 'utf8').trim() !== `ref: refs/heads/${branch}`) continue;
-        const backReference = readFileSync(join(adminDir, 'gitdir'), 'utf8').trim();
-        if (relative(realpathSync(join(candidate, '.git')), realpathSync(resolve(adminDir, backReference))) !== '') continue;
+        if (!lstatSync(join(candidate, '.git')).isFile()) continue;
+        const resolved = await gitRunner(['-C', candidate, 'rev-parse', '--path-format=absolute', '--git-common-dir', '--symbolic-full-name', 'HEAD']);
+        const [commonDir, ref] = resolved.stdout.trim().split(/\r?\n/u);
+        if (resolved.status !== 0 || ref !== `refs/heads/${branch}`
+          || relative(canonicalCommonDir, realpathSync(commonDir)) !== '') continue;
         workspace = candidate;
         codename = candidateCodename;
         break;

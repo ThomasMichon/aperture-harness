@@ -532,6 +532,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
   const matchesExplicitScopes = (request, intent) => scopeKeys.every(key =>
     request[key] == null || !intent[key] || String(request[key]).trim().toLowerCase() === intent[key]);
   const usableProviderReference = value => typeof value === 'string' && Boolean(value.trim());
+  const isTerminalAbsence = found => found?.exists === false && found.terminal === true;
   const expiredInteractive = intent => intent.status !== 'ready'
     && (intent.status === 'awaiting-interactive' || Boolean(intent.resumeToken))
     && Date.parse(intent.expiresAt) <= nowMs();
@@ -800,7 +801,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
             const currentRow = db.prepare('SELECT doc_json FROM compute_intents WHERE intent_id = ?').get(existingIntent.intentId);
             if (currentRow) return replayIntent(JSON.parse(String(currentRow.doc_json)));
           }
-          if (found?.exists === false && existingIntent.status !== 'awaiting-interactive') {
+          if (isTerminalAbsence(found) && existingIntent.status !== 'awaiting-interactive') {
             const marked = saveIntentIfStatusIn(existingIntent, 'pending-create', { status: 'confirmed-absent' }, assertWritable);
             if (marked) Object.assign(existingIntent, marked);
           }
@@ -1103,6 +1104,8 @@ export function openComputePoolStore(dbPath = ':memory:', {
       const expired = Date.parse(intent.expiresAt) <= nowMs();
       if (!found) continue;
       if (found.exists === false) {
+        // A point-in-time miss cannot rule out an already-sent create still reaching the provider.
+        if (!isTerminalAbsence(found)) continue;
         // Preserve unexpired awaiting-interactive intents while browser login/MFA is pending before VM creation!
         if (intent.status === 'awaiting-interactive' && !expired) {
           continue;
