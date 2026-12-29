@@ -1572,3 +1572,20 @@ test('[os-boundary] Hardening: sole-pipe namespace auto-discovery, coalesced hea
   }
 });
 
+test('Web UI layout containment invariants prevent sidebar, drawer, toolbar, and observatory button clipping', () => {
+  const html = renderObservatoryHtml({ title: 'Layout Check', namespace: 'demo', authMode: 'sso' });
+  // Grid tracks must use minmax(0, ...) so long <select> options cannot blow past the 330px sidebar and clip buttons.
+  assert.match(html, /#view-workbench\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*330px\)\s+minmax\(0,\s*1fr\)/u);
+  assert.match(html, /\.sidebar-top\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/u);
+  assert.match(html, /\.create-drawer\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/u);
+  assert.match(html, /label\.field\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/u);
+  // Header and Observatory action bars must wrap on narrow/mobile viewports without slicing buttons.
+  assert.match(html, /header\s*\{[^}]*flex-wrap:\s*wrap/u);
+  assert.match(html, /\.obs-header\s*\{[^}]*flex-wrap:\s*wrap/u);
+  assert.match(html, /\.obs-grid\s*\{[^}]*minmax\(min\(420px,\s*100%\),\s*1fr\)/u);
+  assert.match(html, /\.create-drawer-actions\s*\{[^}]*flex-wrap:\s*wrap/u);
+  // Public placeholders must stay org-neutral.
+  assert.match(html, /Fix login in my-service/u);
+  assert.match(html, /Connect my-repo/u);
+});
+
