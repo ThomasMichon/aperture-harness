@@ -1632,7 +1632,7 @@ test('Location-agnostic session state export/import and cross-host sessions.resu
     assert.equal(existsSync(join(dstBase, 'session-state', sid, 'stale-obsolete.txt')), false);
 
     // Crash recovery restores stranded .import-backup-* directory if process died mid-swap.
-    const { recoverInterruptedSessionSwaps } = await import('../modules/ahp/host-runtime.mjs');
+    const { recoverInterruptedSessionSwaps, readImportTransferLedger, recordImportTransferLedger } = await import('../modules/ahp/host-runtime.mjs');
     const strandedBackup = join(dstBase, 'session-state', `.import-backup-${sid}-9999.deadbeef`);
     mkdirSync(strandedBackup, { recursive: true });
     writeFileSync(join(strandedBackup, 'events.jsonl'), '{"recovered":true}\n');
@@ -1640,6 +1640,29 @@ test('Location-agnostic session state export/import and cross-host sessions.resu
     const recov = recoverInterruptedSessionSwaps(dstBase, sid);
     assert.deepEqual(recov.restored, [sid]);
     assert.equal(readFileSync(join(dstBase, 'session-state', sid, 'events.jsonl'), 'utf8'), '{"recovered":true}\n');
+
+    // Cross-release state contract on import transfer ledger: N-1 legacy read, N+1 unknown-field preservation on RMW, and v2 refusal.
+    const ledgerDir = join(dstBase, 'aperture-import-ledger');
+    mkdirSync(ledgerDir, { recursive: true });
+    const ledgerFile = join(ledgerDir, `${sid}.json`);
+    // N-1 legacy unversioned file + N+1 unknown field preserved on update:
+    writeFileSync(ledgerFile, JSON.stringify({
+      transfers: [{ transferId: 'tx-legacy', bundleSha256: 'abc123', futureEntryNote: 'keep-me' }],
+      lastBundleSha256: 'abc123',
+      futureTopLevelFlag: { nested: 42 },
+    }));
+    const nMinus1 = readImportTransferLedger(dstBase, sid);
+    assert.equal(nMinus1.raw.schemaVersion, 1);
+    assert.equal(nMinus1.transfers[0].transferId, 'tx-legacy');
+    const updatedLedger = recordImportTransferLedger(dstBase, sid, { transferId: 'tx-new', bundleSha256: exported.bundleSha256 });
+    assert.equal(updatedLedger.schemaVersion, 1);
+    assert.deepEqual(updatedLedger.futureTopLevelFlag, { nested: 42 });
+    assert.equal(updatedLedger.transfers.find(t => t.transferId === 'tx-legacy')?.futureEntryNote, 'keep-me');
+    // Breaking schemaVersion 2 must be refused on both read and write without overwriting!
+    writeFileSync(ledgerFile, JSON.stringify({ schemaVersion: 2, transfers: [], futureBreaking: true }));
+    assert.throws(() => readImportTransferLedger(dstBase, sid), /Unsupported schemaVersion 2/u);
+    assert.throws(() => recordImportTransferLedger(dstBase, sid, { transferId: 'tx-v2', bundleSha256: 'def456' }), /Unsupported schemaVersion 2/u);
+    assert.equal(JSON.parse(readFileSync(ledgerFile, 'utf8')).schemaVersion, 2);
 
     // Control plane sessions.resume with targetHostId migrates suspended session from host-a -> host-b and reattaches Venues!
     const store = createGatewayStateStore({ statePath: join(tmp, 'state.json') });

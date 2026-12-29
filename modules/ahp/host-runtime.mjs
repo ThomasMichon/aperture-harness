@@ -5,6 +5,7 @@ import { hostname } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { createGatewayControlClient } from '../gateway/control-api.mjs';
+import { mergeVersionedState, readVersionedState, SUPPORTED_STATE_SCHEMA_VERSION, writeVersionedStateAtomic } from '../state-contract.mjs';
 import { requestVaultOverGatewayStream } from '../vault/client.mjs';
 import { loadAhpSdkPackages } from './venue-runtime.mjs';
 
@@ -37,7 +38,7 @@ function computeStateBundleSha256(files) {
   return h.digest('hex');
 }
 
-function readImportTransferLedger(baseDir, sessionId) {
+export function readImportTransferLedger(baseDir, sessionId) {
   const sid = assertSafeSessionDirId(sessionId);
   const absBase = resolve(baseDir);
   assertNotSymlinkIfExists(absBase, 'state base directory');
@@ -45,22 +46,21 @@ function readImportTransferLedger(baseDir, sessionId) {
   assertNotSymlinkIfExists(ledgerDir, 'import ledger directory');
   const ledgerPath = resolve(ledgerDir, `${sid}.json`);
   const st = assertNotSymlinkIfExists(ledgerPath, 'import ledger file');
-  if (!st || !st.isFile()) return { transfers: [], lastBundleSha256: null };
-  try {
-    const parsed = JSON.parse(readFileSync(ledgerPath, 'utf8'));
-    const transfers = Array.isArray(parsed?.transfers)
-      ? parsed.transfers.filter(t => t && typeof t.transferId === 'string' && typeof t.bundleSha256 === 'string')
-      : [];
-    return {
-      transfers,
-      lastBundleSha256: typeof parsed?.lastBundleSha256 === 'string' ? parsed.lastBundleSha256 : null,
-    };
-  } catch {
-    return { transfers: [], lastBundleSha256: null };
+  if (!st || !st.isFile()) {
+    return { raw: { schemaVersion: SUPPORTED_STATE_SCHEMA_VERSION }, transfers: [], lastBundleSha256: null };
   }
+  const parsed = readVersionedState(ledgerPath, { label: `import ledger ${sid}` });
+  const transfers = Array.isArray(parsed.transfers)
+    ? parsed.transfers.filter(t => t && typeof t.transferId === 'string' && typeof t.bundleSha256 === 'string')
+    : [];
+  return {
+    raw: parsed,
+    transfers,
+    lastBundleSha256: typeof parsed.lastBundleSha256 === 'string' ? parsed.lastBundleSha256 : null,
+  };
 }
 
-function recordImportTransferLedger(baseDir, sessionId, { transferId = null, bundleSha256 }) {
+export function recordImportTransferLedger(baseDir, sessionId, { transferId = null, bundleSha256 }) {
   const sid = assertSafeSessionDirId(sessionId);
   const absBase = resolve(baseDir);
   assertNotSymlinkIfExists(absBase, 'state base directory');
@@ -71,16 +71,25 @@ function recordImportTransferLedger(baseDir, sessionId, { transferId = null, bun
   const transfers = [...ledger.transfers];
   if (transferId) {
     const existingIdx = transfers.findIndex(t => t.transferId === transferId);
-    const entry = { transferId, bundleSha256, importedAt: new Date().toISOString() };
+    const entry = {
+      ...(existingIdx >= 0 ? transfers[existingIdx] : {}),
+      transferId,
+      bundleSha256,
+      importedAt: new Date().toISOString(),
+    };
     if (existingIdx >= 0) transfers[existingIdx] = entry;
     else transfers.push(entry);
   }
   const bounded = transfers.slice(-64);
   const ledgerPath = resolve(ledgerDir, `${sid}.json`);
   assertNotSymlinkIfExists(ledgerPath, 'import ledger file');
-  const tmpPath = resolve(ledgerDir, `.${sid}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`);
-  writeFileSync(tmpPath, JSON.stringify({ transfers: bounded, lastBundleSha256: bundleSha256 }, null, 2), { encoding: 'utf8', mode: 0o600 });
-  renameSync(tmpPath, ledgerPath);
+  const merged = mergeVersionedState(
+    ledger.raw,
+    { transfers: bounded, lastBundleSha256: bundleSha256 },
+    { label: `import ledger ${sid}` },
+  );
+  writeVersionedStateAtomic(ledgerPath, merged, { label: `import ledger ${sid}`, mode: 0o600 });
+  return merged;
 }
 
 /**
