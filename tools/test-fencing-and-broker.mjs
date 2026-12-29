@@ -29,7 +29,9 @@ function makeTmp(prefix) {
 }
 
 function stoppedProof(custody, method = 'process-tree-exit') {
-  return createVenueProcessBoundary({ boundaryId: custody.processGroupId }).verifyStopped({ ...custody, method });
+  return createVenueProcessBoundary({
+    boundaryId: custody.processGroupId, verifyContainmentEmptyFn: () => true,
+  }).verifyStopped({ ...custody, method });
 }
 
 describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', () => {
@@ -573,7 +575,7 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
       const createAllocator = () => createWorktreeAllocator({
         machineId: 'box', worktreesRoot: join(dir, 'venues'), launchVenue: async () => assert.fail('No worker launch expected'),
         hostFenceDir, resourceFence: fence, custodyScope: 'gateway-a',
-        recoverProcessBoundary: boundaryId => createVenueProcessBoundary({ boundaryId }),
+        recoverProcessBoundary: boundaryId => createVenueProcessBoundary({ boundaryId, verifyContainmentEmptyFn: () => true }),
       });
       const allocator = createAllocator();
       try {
@@ -621,21 +623,53 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
       }
     });
 
-  test('worktree provisioning removes the new worktree and branch when containment cannot be created', async () => {
+  test('provisioning refuses a held ancestor before creating any directories or running Git', async () => {
+    const dir = makeTmp('fence-provision-overlap-');
+    const anchor = join(dir, 'anchor');
+    const held = join(dir, 'held');
+    const worktreesRoot = join(held, 'generated');
+    const hostFenceDir = join(dir, 'locks');
+    mkdirSync(anchor);
+    mkdirSync(held);
+    const locks = createHostWorkspaceLockManager({ hostFenceDir, machineId: 'box-a' });
+    const heldKey = normalizeResourceKey({ kind: 'worktree', machineId: 'box-a', path: held });
+    locks.acquire(heldKey, 'held-venue', 'ct-held');
+    const allocator = createWorktreeAllocator({
+      worktreesRoot, hostFenceDir, machineId: 'box-b',
+      sources: [{ sourceId: 'repo', repo: 'example/repo', kind: 'worktree-root', path: anchor }],
+      async gitRunner() { assert.fail('Overlapping provisioning must not run Git'); },
+      async launchVenue() { assert.fail('Overlapping provisioning must not launch a Venue'); },
+    });
+    try {
+      const result = await allocator.handleAllocatorRpc({ op: 'venue.provision', sourceId: 'repo' });
+      assert.equal(result.code, 'custody-conflict', result.message);
+      assert.equal(existsSync(worktreesRoot), false);
+    } finally {
+      await allocator.disposeAll();
+      locks.release(heldKey, 'ct-held');
+    }
+  });
+
+  test('worktree provisioning keeps its reservation through cleanup when containment cannot be created', async () => {
     const dir = makeTmp('fence-provision-');
     const repo = join(dir, 'repo');
     mkdirSync(repo);
+    const hostFenceDir = join(dir, 'locks');
+    const peer = createHostWorkspaceLockManager({ hostFenceDir, machineId: 'peer' });
     const removed = [];
-    let workspace, branch;
+    let workspace, branch, rootKey;
     const allocator = createWorktreeAllocator({
-      worktreesRoot: join(dir, 'worktrees'), hostFenceDir: join(dir, 'locks'),
+      worktreesRoot: join(dir, 'worktrees'), hostFenceDir,
       sources: [{ sourceId: 'repo', repo: 'example/repo', kind: 'worktree-root', path: repo }],
       async gitRunner(args) {
         assert.ok(args.includes(`core.hooksPath=${process.platform === 'win32' ? 'NUL' : '/dev/null'}`));
         if (args.includes('add')) {
           [branch, workspace] = args.slice(-3);
+          rootKey = normalizeResourceKey({ kind: 'worktree', machineId: 'peer', path: join(dir, 'worktrees') });
+          assert.throws(() => peer.acquire(rootKey, 'peer-worker', 'ct-peer'), /overlaps a workspace/u);
           mkdirSync(workspace);
         } else if (args.includes('remove')) {
+          assert.throws(() => peer.acquire(rootKey, 'peer-worker', 'ct-peer'), /overlaps a workspace/u);
           rmSync(args.at(-1), { recursive: true });
           removed.push('worktree');
         } else if (args.includes('-D')) {
@@ -653,9 +687,34 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
       assert.match(result.message, /delegation unavailable/u);
       assert.deepEqual(removed, ['worktree', 'branch']);
       assert.equal(existsSync(workspace), false);
+      peer.acquire(rootKey, 'peer-worker', 'ct-peer');
+      peer.release(rootKey, 'ct-peer');
     } finally {
       await allocator.disposeAll();
     }
+  });
+
+  test('allocator rejects executable filters from a bare Git source before running any Git command', async () => {
+    const dir = makeTmp('fence-bare-source-');
+    const anchor = join(dir, 'bare');
+    mkdirSync(join(anchor, 'objects'), { recursive: true });
+    writeFileSync(join(anchor, 'HEAD'), 'ref: refs/heads/main\n');
+    writeFileSync(join(anchor, 'config'), '[core]\n bare = true\n[filter "sample"]\n smudge = example-filter\n');
+    const worktreesRoot = join(dir, 'worktrees');
+    const allocator = createWorktreeAllocator({
+      worktreesRoot, hostFenceDir: join(dir, 'locks'),
+      sources: [{ sourceId: 'bare', repo: 'example/repo', kind: 'worktree-root', path: anchor }],
+      async gitRunner() { assert.fail('Unsafe Git config must be rejected before Git runs'); },
+      async launchVenue() { assert.fail('Unsafe Git config must not launch a Venue'); },
+    });
+    try {
+      const result = await allocator.handleAllocatorRpc({ op: 'venue.provision', sourceId: 'bare' });
+      assert.equal(result.ok, false);
+      assert.match(result.message, /executable filter/u);
+      assert.equal(existsSync(worktreesRoot), false);
+      writeFileSync(join(anchor, 'config'), '[core]\n bare = true\n');
+      assert.doesNotThrow(() => buildWorkerCredentialEnv({}, { workspaceDir: anchor }));
+    } finally { await allocator.disposeAll(); }
   });
 
   test('certifying an empty boundary permanently closes spawn and PID admissions', () => {
@@ -670,6 +729,28 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
     });
     assert.equal(boundary.verifyStopped().stopped, true);
     assert.throws(() => boundary.registerPid(1000), /closed\/fenced/u);
+  });
+
+  test('a reconstructed boundary cannot certify shutdown from an empty local PID list', async () => {
+    const boundaryId = 'prior-worker';
+    const unknown = createVenueProcessBoundary({ boundaryId, requireEnforcedContainment: false, cgroupProcsPath: ' ' });
+    await unknown.terminateAll();
+    assert.throws(() => unknown.verifyStopped(), /verifiable enforced containment/u);
+
+    let populated = true;
+    const recovered = createVenueProcessBoundary({ boundaryId, verifyContainmentEmptyFn: () => !populated });
+    assert.throws(() => recovered.verifyStopped(), /not verified empty/u);
+    populated = false;
+    assert.equal(recovered.verifyStopped().stopped, true);
+
+    const procs = join(makeTmp('fence-recovered-procs-'), 'cgroup.procs');
+    const cgroup = createVenueProcessBoundary({
+      boundaryId, cgroupProcsPath: procs, isAliveFn: () => false,
+    });
+    writeFileSync(procs, '1234\n');
+    assert.throws(() => cgroup.verifyStopped(), /live PIDs still running/u);
+    writeFileSync(procs, '');
+    assert.equal(cgroup.verifyStopped().stopped, true);
   });
 
     test('kernel containment holds custody through failed enrollment and verifies stop only after the cgroup is empty and sealed', async () => {

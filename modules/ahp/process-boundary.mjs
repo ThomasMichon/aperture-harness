@@ -41,8 +41,16 @@ export function createLinuxVenueProcessBoundary({ root, uid, gid, boundaryId = n
     let raw;
     try { raw = fs.readFileSync(eventsPath, 'utf8'); } catch (err) {
       if (boundaryId && err.code === 'ENOENT') {
-        removed = true;
-        return false;
+        const currentRoot = fs.statSync(root);
+        if (currentRoot.dev === rootStat.dev && currentRoot.ino === rootStat.ino) {
+          try { fs.statSync(group); } catch (groupError) {
+            if (groupError.code === 'ENOENT') {
+              removed = true;
+              return false;
+            }
+            throw groupError;
+          }
+        }
       }
       throw err;
     }
@@ -190,6 +198,7 @@ export function createVenueProcessBoundary({
   const safeVenueId = typeof venueId === 'string' && venueId.trim() ? venueId.trim() : 'venue';
   const id = boundaryId || `pb-${safeVenueId}-${randomUUID().slice(0, 8)}`;
   const entries = new Map(); // pid -> { pid, asProcessGroup, child, exited }
+  const hasCgroupProcs = typeof cgroupProcsPath === 'string' && cgroupProcsPath.trim().length > 0;
   let closed = false;
   let verifiedTerminated = false;
   let lastTerminationError = null;
@@ -200,17 +209,16 @@ export function createVenueProcessBoundary({
   );
 
   function readCgroupLivePids() {
-    if (typeof cgroupProcsPath !== 'string' || !cgroupProcsPath.trim()) {
-      return [];
-    }
+    if (!hasCgroupProcs) return [];
     if (!existsSync(cgroupProcsPath)) {
       throw new Error(`Configured cgroupProcsPath "${cgroupProcsPath}" is missing; cannot verify containment is empty`);
     }
     const raw = readFileSync(cgroupProcsPath, 'utf8');
-    return raw
-      .split(/\s+/u)
-      .map(s => Number(s.trim()))
-      .filter(n => Number.isInteger(n) && n > 0);
+    const pids = raw.trim().split(/\s+/u).filter(Boolean).map(Number);
+    if (pids.some(pid => !Number.isSafeInteger(pid) || pid <= 0)) {
+      throw new Error('Cannot verify cgroup containment: invalid PID in cgroup.procs');
+    }
+    return pids;
   }
 
   function isProcessGroupLeader(pid) {
@@ -275,11 +283,7 @@ export function createVenueProcessBoundary({
         live.add(rec.pid);
       }
     }
-    for (const cgPid of readCgroupLivePids()) {
-      if (checkPidAlive(cgPid, { asProcessGroup: false, platform })) {
-        live.add(cgPid);
-      }
-    }
+    for (const cgPid of readCgroupLivePids()) live.add(cgPid);
     return [...live];
   }
 
@@ -402,10 +406,10 @@ export function createVenueProcessBoundary({
       throw new Error(`Cannot certify stop proof for "${id}": ${lastTerminationError}`);
     }
     const enforcedBoundary = Boolean(
-      cgroupProcsPath
+      hasCgroupProcs
       || typeof verifyContainmentEmptyFn === 'function',
     );
-    if (requireEnforcedContainment && entries.size > 0 && !enforcedBoundary) {
+    if ((boundaryId || (requireEnforcedContainment && entries.size > 0)) && !enforcedBoundary) {
       throw new Error(`Cannot certify stop proof for "${id}": verifiable enforced containment (cgroupProcsPath or verifyContainmentEmptyFn) is required to rule out detached descendants`);
     }
     const live = getLivePids();
@@ -425,7 +429,7 @@ export function createVenueProcessBoundary({
       containmentToken,
       authorityIncarnation,
       processGroupId,
-      containmentKind: containmentKind || (cgroupProcsPath ? 'cgroup' : 'process-group'),
+      containmentKind: containmentKind || (hasCgroupProcs ? 'cgroup' : 'process-group'),
       pids: [...entries.keys()],
       verifiedBy: 'os-process-boundary',
       verifiedAt: new Date().toISOString(),

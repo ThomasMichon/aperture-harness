@@ -464,7 +464,7 @@ Both the allocator and `aperture ahp venue` require:
 
 Authority database defaults are specific to the Gateway's state file. If you used an earlier build with unscoped `resource-fence.sqlite` or `write-broker.sqlite` defaults, set `resourceFencePath` and `writeBrokerPath` to the existing databases for the Gateway that owns them before restarting. Do not share them with a second Gateway.
 
-The allocator tells Git to trust only the canonical source path for the current command. Set filesystem permissions separately: the worker needs read access to the source and write access to Git's worktree metadata and branch refs. Do not use a wildcard Git trust setting.
+The allocator reserves the destination before creating directories or running Git, and holds the reservation through any cleanup. It checks bare and linked repository configuration for executable filters and credentials before running Git. It tells Git to trust only the canonical source path for the current command. Set filesystem permissions separately: the worker needs read access to the source and write access to Git's worktree metadata and branch refs. Do not use a wildcard Git trust setting.
 
 To take over a held workspace, an authorized Gateway administrator can use `aperture gateway api custody.takeover --params '{"resourceKey":"<key from fence.status>"}'`. The Gateway routes the request to the owning allocator. The allocator stops the old writer and verifies shutdown before transferring the lock to the signed-in operator. Retry with the same resource key if the response is lost. If multiple allocators are registered for that workspace, also specify its `venueId`.
 

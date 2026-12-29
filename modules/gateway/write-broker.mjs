@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 // Phase 7.3: External & Forge Write Broker for Aperture Gateway.
@@ -120,48 +120,50 @@ function checkGitConfig(raw, cfgPath) {
 
 /**
  * Rejects HTTP headers, scoped credential helpers, and embedded remote credentials in
- * workspace Git configuration, including linked worktrees.
+ * workspace Git configuration, including bare repositories and linked worktrees.
  */
 export function assertWorkspaceGitConfigSafe(workspaceDir) {
   if (typeof workspaceDir !== 'string' || !workspaceDir.trim()) return { ok: true, checkedFiles: [] };
   let root = resolve(workspaceDir);
-  while (!existsSync(join(root, '.git'))) {
+  let gitDir = null;
+  for (;;) {
+    const gitMarker = join(root, '.git');
+    if (existsSync(gitMarker)) {
+      const st = statSync(gitMarker);
+      if (st.isDirectory()) gitDir = gitMarker;
+      else if (st.isFile()) {
+        const pointer = /^gitdir:\s*(.+)$/imu.exec(readFileSync(gitMarker, 'utf8'));
+        if (!pointer) throw new Error(`Invalid Git directory pointer at "${gitMarker}"`);
+        gitDir = resolve(root, pointer[1].trim());
+      } else throw new Error(`Invalid Git directory entry at "${gitMarker}"`);
+      break;
+    }
+    if (existsSync(join(root, 'HEAD')) && (existsSync(join(root, 'objects')) || existsSync(join(root, 'commondir')))) {
+      gitDir = root;
+      break;
+    }
     const parent = dirname(root);
     if (parent === root) return { ok: true, checkedFiles: [] };
     root = parent;
   }
-  const dotGit = join(root, '.git');
 
-  const configPaths = new Set();
-  try {
-    const st = statSync(dotGit);
-    if (st.isDirectory()) {
-      configPaths.add(join(dotGit, 'config'));
-      configPaths.add(join(dotGit, 'config.worktree'));
-    } else if (st.isFile()) {
-      const content = readFileSync(dotGit, 'utf8');
-      const m = /^gitdir:\s*(.+)$/imu.exec(content);
-      if (m) {
-        const gitDir = isAbsolute(m[1].trim()) ? m[1].trim() : resolve(root, m[1].trim());
-        configPaths.add(join(gitDir, 'config'));
-        configPaths.add(join(gitDir, 'config.worktree'));
-        const commonFile = join(gitDir, 'commondir');
-        if (existsSync(commonFile)) {
-          const commonRel = readFileSync(commonFile, 'utf8').trim();
-          const commonDir = isAbsolute(commonRel) ? commonRel : resolve(gitDir, commonRel);
-          configPaths.add(join(commonDir, 'config'));
-        }
-      } else throw new Error('Invalid .git pointer');
-    } else throw new Error('Invalid .git entry');
-  } catch (err) {
-    throw new Error(`Unable to inspect workspace Git config at "${workspaceDir}": ${err?.message || err}`);
+  const configPaths = new Set([join(gitDir, 'config'), join(gitDir, 'config.worktree')]);
+  const commonFile = join(gitDir, 'commondir');
+  if (existsSync(commonFile)) {
+    const commonDir = resolve(gitDir, readFileSync(commonFile, 'utf8').trim());
+    configPaths.add(join(commonDir, 'config'));
   }
 
   const checkedFiles = [];
   for (const cfgPath of configPaths) {
-    if (!existsSync(cfgPath)) continue;
+    let contents;
+    try { contents = readFileSync(cfgPath, 'utf8'); }
+    catch (err) {
+      if (err.code === 'ENOENT') continue;
+      throw err;
+    }
     checkedFiles.push(cfgPath);
-    checkGitConfig(readFileSync(cfgPath, 'utf8'), cfgPath);
+    checkGitConfig(contents, cfgPath);
   }
   return { ok: true, checkedFiles };
 }
