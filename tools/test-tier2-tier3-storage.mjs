@@ -193,20 +193,21 @@ describe('Phase 7.2 Tier 2 Content-Addressed Object Store & Tier 3 Local Working
     sharedC2 = sharedWiki.putPage('topics/brief.md', 'Section A: degraded.\n\nSection B: baseline.\n', { expectedCommitOid: sharedC1.commitOid });
   });
 
-  test('[os-boundary] Tier 3 Working Wiki 3-way reverts degraded edits while preserving later unrelated edits', { skip: !HAS_GIT }, () => {
-    // c2 degraded Section A; c3 adds Section C. Reverting c2 must restore Section A WITHOUT losing Section C!
+  test('[os-boundary] Tier 3 Working Wiki diffs across commits', { skip: !HAS_GIT }, () => {
     const c3 = sharedWiki.putPage('topics/brief.md', 'Section A: degraded.\n\nSection B: baseline.\n\nSection C: later valid addition.\n', { expectedCommitOid: sharedC2.commitOid });
+    assert.equal(c3.commitOid.length, 40);
     const d = sharedWiki.diff(sharedC1.commitOid, sharedC2.commitOid, { path: 'topics/brief.md' });
     assert.ok(d.includes('-Section A: clean.'));
     assert.ok(d.includes('+Section A: degraded.'));
+  });
 
+  test('[os-boundary] Tier 3 Working Wiki 3-way reverts degraded edits while preserving later unrelated edits', { skip: !HAS_GIT }, () => {
     const rev = sharedWiki.revertCommit(sharedC2.commitOid, { reason: 'distiller degraded section A' });
     assert.equal(rev.reverted, true);
     const afterText = sharedWiki.getPage('topics/brief.md').content;
     assert.ok(afterText.includes('Section A: clean.'), 'Reverted section A must be restored');
     assert.ok(afterText.includes('Section C: later valid addition.'), 'Later unrelated edits must be preserved by 3-way revert');
     assert.equal(sharedWiki.history('topics/brief.md').length, 4, 'Audit history must remain intact after revert');
-    assert.ok(c3.commitOid.length === 40);
   });
 
   test('[os-boundary] Tier 3 Working Wiki exports read-only Search docs, creates verified git bundles, and refuses remotes', { skip: !HAS_GIT }, () => {
