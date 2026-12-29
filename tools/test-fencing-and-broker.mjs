@@ -28,7 +28,7 @@ import { createGatewayStateStore } from '../modules/gateway/state-store.mjs';
 
 const tempDirs = [];
 function makeTmp(prefix) {
-  const dir = mkdtempSync(join(tmpdir(), prefix));
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
   tempDirs.push(dir);
   return dir;
 }
@@ -2798,6 +2798,31 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
       await hub.close();
       fence.close();
     }
+  });
+
+  test('[os-boundary] static Venue provisioning launches and records the real workspace through a linked ancestor', async () => {
+    const dir = makeTmp('fence-static-link-');
+    const parent = join(dir, 'source');
+    const workspace = join(parent, 'repo');
+    const alias = join(dir, 'alias');
+    mkdirSync(workspace, { recursive: true });
+    symlinkSync(parent, alias, process.platform === 'win32' ? 'junction' : 'dir');
+    const canonical = realpathSync(workspace);
+    const allocator = createWorktreeAllocator({
+      machineId: 'box-a', worktreesRoot: join(dir, 'venues'), hostFenceDir: join(dir, 'locks'),
+      sources: [{ sourceId: 'repo', repo: 'example/repo', kind: 'static-dir', path: join(alias, 'repo') }],
+      async launchVenue(details) {
+        assert.equal(details.workspace, canonical);
+        assert.equal(details.custody.resourceKey, normalizeResourceKey({ kind: 'worktree', machineId: 'box-a', path: canonical }));
+        return { async dispose() {} };
+      },
+    });
+    try {
+      const provisioned = await allocator.handleAllocatorRpc({ op: 'venue.provision', sourceId: 'repo' });
+      assert.equal(provisioned.ok, true, provisioned.message);
+      assert.equal(provisioned.workspace, canonical);
+      assert.equal(allocator.managedVenues.get(provisioned.venueId).workspace, canonical);
+    } finally { await allocator.disposeAll(); }
   });
 
   test('[os-boundary] allocator closes admissions and disposes pending provision and rehydration before closing custody', async () => {

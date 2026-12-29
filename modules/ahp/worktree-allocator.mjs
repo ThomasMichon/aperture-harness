@@ -1317,6 +1317,8 @@ export function createWorktreeAllocator({
             );
           }
           createdWorktree = true;
+        } else if (existsSync(workspace)) {
+          workspace = realpathSync(workspace);
         }
         processBoundary = createProcessBoundary({ venueId });
         custody = await acquireWorkspaceCustody(venueId, workspace, processBoundary, { reservation });
