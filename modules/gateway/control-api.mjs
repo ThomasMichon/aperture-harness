@@ -1201,6 +1201,18 @@ export const CONTROL_OPERATIONS = Object.freeze([
     },
   },
   {
+    op: 'recovery.resume',
+    mcpName: 'aperture_recovery_resume',
+    mutating: true,
+    description: 'Resume unattended background autonomy on a restored Gateway Hub after fencing and reconciliation complete (admin only).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        operatorOverrides: { type: 'array', items: { type: 'string' } },
+      },
+    },
+  },
+  {
     op: 'blueprint.reconcile',
     mcpName: 'aperture_blueprint_reconcile',
     mutating: true,
@@ -1358,6 +1370,8 @@ export function createControlPlane({
   listLiveProviders,
   isAuthenticatedProviderPrincipal = null,
   openHubStream = null,
+  getRecoveryState = null,
+  onRecoveryResume = null,
   statePolicy = {},
   onEvent = null,
   getComputePoolStore = null,
@@ -1667,6 +1681,9 @@ export function createControlPlane({
   async function tickRoutines({ waitForWork = true } = {}) {
     if (routinesDraining) throw new StateStoreError('hub-shutdown', 'Gateway is shutting down');
     const store = requireStore();
+    if (store.autonomyPaused || getRecoveryState?.()?.unattendedAutonomyPaused === true) {
+      throw new StateStoreError('recovery-paused', 'Resume Gateway recovery before ticking routines');
+    }
     const rs = routineStore(store);
     if (rs.recoveryPaused?.()) throw new StateStoreError('recovery-paused', 'Reconcile and resume the restored routines before ticking');
     const options = {
@@ -1775,8 +1792,8 @@ export function createControlPlane({
     return pressure;
   }
 
-  async function runModeratorSweep(params, actor) {
-    assertMaintenanceWritable();
+  async function runModeratorSweep(params, actor, assertAllowed = assertMaintenanceWritable) {
+    assertAllowed();
     const coordinator = getModeratorCoordinator?.();
     if (!coordinator) throw new StateStoreError('not-found', 'Moderator coordinator is not configured on this Gateway Hub');
     const dist = getKnowledgeDistiller?.();
@@ -1785,24 +1802,27 @@ export function createControlPlane({
       actor,
       getQuotaPressureLevel: readQuotaPressureLevel,
       ...(dist ? {
-        enqueueDistillationFn: job => dist.enqueueDistillation(job),
+        enqueueDistillationFn: job => {
+          assertAllowed();
+          return dist.enqueueDistillation(job);
+        },
         listDistillationTopicKeysFn: () => dist.listTopicKeys?.(),
       } : {}),
       ...(typeof archiveSweepThreadFn === 'function' ? {
         archiveThreadFn: req => {
-          assertMaintenanceWritable();
+          assertAllowed();
           return archiveSweepThreadFn(req);
         },
       } : {}),
       ...(typeof emitPlanSweepCardFn === 'function' ? {
         emitPlanSweepCardFn: spec => {
-          assertMaintenanceWritable();
+          assertAllowed();
           return emitPlanSweepCardFn(spec);
         },
       } : {}),
     });
     if (result.stalledAutopilot?.length) {
-      assertMaintenanceWritable();
+      assertAllowed();
       for (const { threadId, executionStatus, stalledHours } of result.stalledAutopilot) {
         emitChange('moderator.thread-stalled', { threadId, executionStatus, stalledHours });
       }
@@ -1810,15 +1830,15 @@ export function createControlPlane({
     return result;
   }
 
-  async function processIdleDistillation({ quotaPressureLevel = 'normal', maxJobs } = {}) {
-    assertMaintenanceWritable();
+  async function processIdleDistillation({ quotaPressureLevel = 'normal', maxJobs } = {}, assertAllowed = assertMaintenanceWritable) {
+    assertAllowed();
     const dist = getKnowledgeDistiller?.();
     if (!dist) throw new StateStoreError('not-found', 'Knowledge Distiller is not configured on this Gateway Hub');
     const requested = pressureLevels.indexOf(quotaPressureLevel);
     if (requested < 0) throw new StateStoreError('invalid-input', 'Invalid quotaPressureLevel');
     const authoritative = pressureLevels.indexOf(await readQuotaPressureLevel());
-    assertMaintenanceWritable();
-    return dist.processIdleBatch({ maxJobs, quotaPressureLevel: pressureLevels[Math.max(authoritative, requested)] });
+    assertAllowed();
+    return dist.processIdleBatch({ maxJobs, quotaPressureLevel: pressureLevels[Math.max(authoritative, requested)], assertAllowed });
   }
 
   function buildObservatorySnapshot(filter = {}) {
@@ -1855,6 +1875,7 @@ export function createControlPlane({
       protocol: GATEWAY_CONTROL_PROTOCOL,
       observedAt: new Date().toISOString(),
       summary: store.summary(),
+      recovery: typeof getRecoveryState === 'function' ? getRecoveryState() : null,
       machines: filteredMachines,
       roles: providers,
       hosts,
@@ -2218,8 +2239,13 @@ export function createControlPlane({
           if (!['active', 'idle', 'starting'].includes(sess.status)) {
             throw new StateStoreError('forbidden', 'Session is not active; use an authorized Gateway resume');
           }
-          assertForumWorkerAuthority(sess.sessionId);
-          store.withWriterLease(check => check());
+          store.withWriterLease(check => {
+            check();
+            if (store.autonomyPaused || getRecoveryState?.()?.unattendedAutonomyPaused === true) {
+              throw new StateStoreError('recovery-paused', 'Automatic Session restoration is paused during Gateway recovery');
+            }
+            assertForumWorkerAuthority(sess.sessionId);
+          });
           result = { allowed: true };
           break;
         }
@@ -5312,6 +5338,24 @@ export function createControlPlane({
           result = venueId ? await withVenueLock(venueId, settle) : await settle();
           assertComputeWritable();
           emitChange('compute.custody.settled', { custodyId: params.custodyId });
+          break;
+        }
+        case 'recovery.resume': {
+          if (!admin) {
+            throw new StateStoreError('forbidden', 'Resuming restored autonomy requires admin role');
+          }
+          if (typeof onRecoveryResume !== 'function') {
+            throw new StateStoreError('not-found', 'Recovery resume is not configured on this Gateway Hub');
+          }
+          try {
+            result = await onRecoveryResume({
+              operatorOverrides: Array.isArray(params.operatorOverrides) ? params.operatorOverrides : [],
+            });
+          } catch (err) {
+            if (err instanceof StateStoreError) throw err;
+            throw new StateStoreError('recovery-resume-blocked', err?.message || String(err));
+          }
+          emitChange('recovery.resumed', { authorityIncarnation: result.authorityIncarnation ?? null });
           break;
         }
         case 'blueprint.reconcile': {
