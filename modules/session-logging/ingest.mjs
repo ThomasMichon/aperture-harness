@@ -253,7 +253,7 @@ export function assertSafeBatchId(val) {
   if (typeof val !== 'string' || !SAFE_BATCH_ID_RE.test(val) || val.includes('..')) {
     throw new Error('Invalid batchId: expected single safe filename component');
   }
-  return val;
+  return assertSafeMetadataId(val, 'batchId');
 }
 
 /**

@@ -735,12 +735,12 @@ export function openSessionLogCatalog(dbPath, {
         }
 
         let finalTrackedScopeBytes = getTrackedScopeBytes(scopeKey);
+        const stmtOldestExisting = db.prepare(`
+          SELECT id, ts, source_id, event_id, session_id, machine_id, event_type, outcome,
+                 model, pricing_basis, blob_hash
+          FROM events WHERE scope_key = ? ORDER BY ts ASC, id ASC LIMIT 1
+        `);
         if (admittedStaged.length > 0 || gapCount > 0) {
-          const stmtOldestExisting = db.prepare(`
-            SELECT id, ts, source_id, event_id, session_id, machine_id, event_type, outcome,
-                   model, pricing_basis, blob_hash
-            FROM events WHERE scope_key = ? ORDER BY ts ASC, id ASC LIMIT 1
-          `);
           const stmtBlobMeta = db.prepare('SELECT compressed_bytes, ref_count FROM blobs WHERE blob_hash = ? AND scope_key = ?');
           const scopeKeyLen = Buffer.byteLength(scopeKey, 'utf8');
           let runningExistingBytes = finalTrackedScopeBytes;
@@ -958,6 +958,8 @@ export function openSessionLogCatalog(dbPath, {
           // If eviction is still needed for actual SQLite page allocation headroom, evict older events
           // until freelist/reclamation brings effectivePhysical within ceiling or no older events remain!
           const newestStagedTs = admittedStaged.length > 0 ? admittedStaged[admittedStaged.length - 1].ev.ts : null;
+          let physicalMaxCutoffTs = null;
+          let physicalEvicted = 0;
           while (
             admittedStaged.length > 0
             && (currentDisk + Math.max(0, admittedPhysicalDelta - freelistBytes)) > safeMaxPhysicalBytes
@@ -970,8 +972,15 @@ export function openSessionLogCatalog(dbPath, {
             }
             stmtDelEventById.run(oldestExisting.id);
             budgetEvicted++;
+            physicalEvicted++;
+            if (!physicalMaxCutoffTs || oldestExisting.ts > physicalMaxCutoffTs) physicalMaxCutoffTs = oldestExisting.ts;
             freelistBytes = measureReusableFreelistBytes();
             currentDisk = measureCatalogDiskBytes();
+          }
+          if (physicalEvicted > 0) {
+            stmtDelOrphanSessions.run(scopeKey);
+            if (physicalMaxCutoffTs) stmtUpsertBudgetWatermark.run(scopeKey, physicalMaxCutoffTs, nowIso);
+            finalTrackedScopeBytes = measureLogicalScopeBytes(scopeKey) + exactIncomingBytes;
           }
           const effectivePhysical = currentDisk + Math.max(0, admittedPhysicalDelta - freelistBytes);
           if (effectivePhysical > safeMaxPhysicalBytes) {
