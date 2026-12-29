@@ -673,7 +673,7 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     pools.upsertProfile({ profileId });
     pools.registerInstance({ instanceId: 'pool', profileId });
     const { lease } = await pools.acquireExclusiveLease({ instanceId: 'pool', ownerId: actor.principal });
-    pools.registerInstance({ instanceId: 'dirty', profileId });
+    pools.registerInstance({ instanceId: 'dirty', profileId, workspacePath: '/workspaces/dirty' });
     const dirty = await pools.acquireExclusiveLease({ instanceId: 'dirty', ownerId: actor.principal });
     const { custodyId } = await pools.releaseLease({ leaseId: dirty.lease.leaseId, dirtyState: 'dirty' });
     const revoked = () => { throw new StateStoreError('concurrent-writer', 'Writer lease expired'); };
@@ -757,16 +757,30 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
       assert.equal(observeIntent(status).providerHandle, null);
     }
 
-    const waiting = await pools.provisionCompute(fixture('rotate', {
-      create: async () => ({ status: 'awaiting-interactive', resumeToken: 'original-token', providerHandle: 'recorded-handle' }),
-    }));
+    const waiting = await pools.provisionCompute({
+      ...fixture('rotate', {
+        create: async () => ({ status: 'awaiting-interactive', resumeToken: 'original-token', providerHandle: 'recorded-handle' }),
+      }), actor: 'owner@example.org',
+    });
+    probe.prepare("UPDATE compute_intents SET idempotency_key = NULL, doc_json = json_set(doc_json, '$.idempotencyKey', NULL) WHERE intent_id = ?")
+      .run(waiting.intent.intentId);
+    const legacy = () => pools.listIntents({ profileId: cloud }).find(intent => intent.intentId === waiting.intent.intentId);
+    await assert.rejects(pools.provisionCompute({
+      profileId: cloud, resumeToken: waiting.resumeToken, actor: 'other@example.org',
+      driver: { resumeInteractive: () => assert.fail('A foreign principal must not resume enrollment') },
+    }), { code: 'forbidden' });
     await assert.rejects(pools.provisionCompute({
       profileId: cloud,
       resumeToken: waiting.resumeToken,
+      actor: 'owner@example.org',
       driver: { resumeInteractive: async () => ({ status: 'awaiting-interactive', resumeToken: 'rotated-token' }) },
-      assertWritable: revokeBeforeCommit('rotate', intent => intent?.resumeToken === 'rotated-token'),
+      assertWritable: () => {
+        if (legacy()?.resumeToken !== 'rotated-token') return;
+        assert.equal(transactionLocked(), true);
+        revoked();
+      },
     }), { code: 'concurrent-writer' });
-    assert.equal(observeIntent('rotate').resumeToken, waiting.resumeToken);
+    assert.equal(legacy().resumeToken, waiting.resumeToken);
 
     const deleteProvisional = t.mock.fn(async () => {});
     await assert.rejects(pools.reconcileProvisionalIntents({
@@ -775,9 +789,13 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
         ? { state: 'stopped', unused: true, operationsSettled: true, settledOperationId: intent.providerOperation?.operationId }
         : null,
       deleteProvisional,
-      assertWritable: revokeBeforeCommit('rotate', intent => intent?.status === 'cleaning-up'),
+      assertWritable: () => {
+        if (legacy()?.status !== 'cleaning-up') return;
+        assert.equal(transactionLocked(), true);
+        revoked();
+      },
     }), { code: 'concurrent-writer' });
-    assert.equal(observeIntent('rotate').status, 'awaiting-interactive');
+    assert.equal(legacy().status, 'awaiting-interactive');
     assert.equal(deleteProvisional.mock.callCount(), 0);
   });
 
@@ -2176,6 +2194,49 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     assert.equal(store.listUnsettledCustody(instanceId).length, 1);
   });
 
+  test('exclusive custody keeps its original workspace and verifies on the bound machine', async t => {
+    const pools = openComputePoolStore();
+    const stateStore = createGatewayStateStore({ statePath: null });
+    t.after(() => { stateStore.close(); pools.close(); });
+    const profileId = 'custody-profile';
+    const machineId = 'original-machine';
+    const actor = { principal: 'operator@example.org', roles: ['admin'] };
+    const path = '/workspaces/original';
+    pools.upsertProfile({ profileId, machineId: 'replacement-machine' });
+    pools.registerInstance({
+      instanceId: 'known-workspace', profileId, providerMachineId: machineId, metadata: { workspace: path },
+    });
+    const { lease } = await pools.acquireExclusiveLease({ instanceId: 'known-workspace', ownerId: actor.principal });
+    pools.registerInstance({ instanceId: 'known-workspace', metadata: { workspace: '/workspaces/edited' } });
+    assert.equal(lease.workspacePath, path);
+    const { custodyId } = await pools.releaseLease({ leaseId: lease.leaseId, dirtyState: 'dirty' });
+    assert.equal(pools.getCustody(custodyId).workspacePath, path);
+
+    const verifyCustody = t.mock.fn(async req => {
+      assert.equal(req.workspacePath, path);
+      return { workspaceClean: true };
+    });
+    const getComputeDriver = t.mock.fn(() => ({ verifyCustody }));
+    const control = createControlPlane({ stateStore, getComputePoolStore: () => pools, getComputeDriver });
+    const request = { op: 'compute.custody.settle', params: { custodyId } };
+    assert.equal((await control.dispatch(request, { ...actor, allowedMachines: ['replacement-machine'] })).code, 'forbidden');
+    assert.equal(getComputeDriver.mock.callCount(), 0);
+    assert.equal((await control.dispatch(request, actor)).result.status, 'settled');
+    assert.equal(getComputeDriver.mock.calls[0].arguments[1].providerMachineId, machineId);
+    assert.equal(verifyCustody.mock.callCount(), 1);
+
+    pools.registerInstance({ instanceId: 'unknown-workspace' });
+    const unknown = await pools.acquireExclusiveLease({ instanceId: 'unknown-workspace', ownerId: actor.principal });
+    const retained = await pools.releaseLease({ leaseId: unknown.lease.leaseId, dirtyState: 'dirty' });
+    assert.equal(pools.getCustody(retained.custodyId).workspacePath, null);
+    await assert.rejects(pools.settleSubVenueCustody(retained.custodyId, {
+      verifyCustody: async () => ({ workspaceClean: true }),
+    }), { code: 'custody-unverified' });
+    await assert.rejects(pools.acquireExclusiveLease({ instanceId: 'unknown-workspace', ownerId: actor.principal }), {
+      code: 'unsettled-sibling-custody',
+    });
+  });
+
   test('teardown keeps the port reserved until provider acknowledgement and preserves dirty custody', async t => {
     const store = openComputePoolStore(':memory:', { portRangeStart: 20_000, portRangeEnd: 20_000 });
     t.after(() => store.close());
@@ -2313,6 +2374,9 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     for (const name of ['aperture_compute_lease_exclusive', 'aperture_compute_lease_subvenue']) {
       assert.deepEqual(listControlMcpTools().find(tool => tool.name === name).inputSchema.properties.idempotencyKey, { type: 'string' });
     }
+    const provision = listControlMcpTools().find(tool => tool.name === 'aperture_compute_provision');
+    assert.equal(provision.inputSchema.properties.resumeToken.type, 'string');
+    assert.equal(provision.inputSchema.required.includes('idempotencyKey'), false);
     t.mock.timers.enable({ apis: ['setTimeout'] });
     let receive;
     const requests = [];

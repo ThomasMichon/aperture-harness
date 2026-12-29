@@ -840,6 +840,10 @@ export function getVenueAllocatorRouting(source) {
   };
 }
 
+function computeProviderMachine(instance) {
+  return instance?.providerMachineId || instance?.metadata?.providerMachineId || null;
+}
+
 export function assertVenueSourceAllocatable(source, actor, admin) {
   if (!source) throw new StateStoreError('not-found', 'Declared Venue source not found');
   // Blueprint sources are available to authorized fleet members; other sources retain their owner restriction.
@@ -3814,7 +3818,7 @@ export function createControlPlane({
             },
           });
           store.assertWritable();
-          const intentMachine = result.intent?.providerMachineId || result.instance?.metadata?.providerMachineId;
+          const intentMachine = result.intent?.providerMachineId || computeProviderMachine(result.instance);
           if (intentMachine) assertMachineAuthorized(intentMachine, actor, admin);
           emitChange('compute.provisioned', { profileId: params.profileId, status: result.status });
           break;
@@ -3823,7 +3827,7 @@ export function createControlPlane({
           const pools = typeof getComputePoolStore === 'function' ? getComputePoolStore() : null;
           if (!pools) throw new StateStoreError('not-found', 'Compute pool store is not configured on this Gateway Hub');
           const inst = params.instanceId ? pools.getInstance(params.instanceId) : null;
-          const instMachineId = inst?.providerMachineId || inst?.metadata?.providerMachineId || null;
+          const instMachineId = computeProviderMachine(inst);
           if (instMachineId) assertMachineAuthorized(instMachineId, actor, admin);
           const driver = inst?.profileId && typeof getComputeDriver === 'function'
             ? getComputeDriver(inst.profileId, { actor, providerMachineId: instMachineId, driverRole: inst.metadata?.driverRole || null, engine: inst.engine })
@@ -3842,7 +3846,7 @@ export function createControlPlane({
           const pools = typeof getComputePoolStore === 'function' ? getComputePoolStore() : null;
           if (!pools) throw new StateStoreError('not-found', 'Compute pool store is not configured on this Gateway Hub');
           const inst = params.instanceId ? pools.getInstance(params.instanceId) : null;
-          const instMachineId = inst?.providerMachineId || inst?.metadata?.providerMachineId || null;
+          const instMachineId = computeProviderMachine(inst);
           if (instMachineId) assertMachineAuthorized(instMachineId, actor, admin);
           const driver = inst?.profileId && typeof getComputeDriver === 'function'
             ? getComputeDriver(inst.profileId, { actor, providerMachineId: instMachineId, driverRole: inst.metadata?.driverRole || null, engine: inst.engine })
@@ -3866,7 +3870,7 @@ export function createControlPlane({
           if (!lease) throw new StateStoreError('not-found', `Compute lease not found: ${params.leaseId}`);
           if (lease.ownerId !== actor.principal) throw new StateStoreError('forbidden', `Compute lease "${params.leaseId}" belongs to another principal`);
           const inst = pools.getInstance(lease.instanceId);
-          const machineId = inst?.providerMachineId || inst?.metadata?.providerMachineId;
+          const machineId = computeProviderMachine(inst);
           if (machineId) assertMachineAuthorized(machineId, actor, admin);
           store.assertWritable();
           pools.registerLeaseProcess(params.leaseId, params.pid, {
@@ -3886,7 +3890,7 @@ export function createControlPlane({
             throw new StateStoreError('forbidden', `Compute lease "${params.leaseId}" belongs to "${targetLease.ownerId}", not "${actor.principal}"`);
           }
           const inst = pools.getInstance(targetLease.instanceId);
-          const instMachineId = inst?.providerMachineId || inst?.metadata?.providerMachineId || null;
+          const instMachineId = computeProviderMachine(inst);
           if (instMachineId) assertMachineAuthorized(instMachineId, actor, admin);
           const driver = inst?.profileId && typeof getComputeDriver === 'function'
             ? getComputeDriver(inst.profileId, { actor, providerMachineId: instMachineId, driverRole: inst.metadata?.driverRole || null, engine: inst.engine })
@@ -3917,7 +3921,7 @@ export function createControlPlane({
             throw new StateStoreError('forbidden', `Sub-venue custody "${params.custodyId}" belongs to another principal; admin or lease owner required`);
           }
           const inst = pools.getInstance(custody.instanceId);
-          const machineId = inst?.metadata?.providerMachineId || null;
+          const machineId = computeProviderMachine(inst);
           if (machineId) assertMachineAuthorized(machineId, actor, admin);
           const driver = inst?.profileId ? getComputeDriver?.(inst.profileId, {
             actor, providerMachineId: machineId, driverRole: inst.metadata?.driverRole || null, engine: inst.engine,

@@ -88,6 +88,11 @@ function isPlainObject(v) {
   return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
 }
 
+function instanceWorkspace(instance) {
+  return [instance?.workspacePath, instance?.metadata?.workspacePath, instance?.metadata?.workspace, instance?.workspace]
+    .find(path => typeof path === 'string' && path.trim()) || null;
+}
+
 function deepMergePreservingUnknown(base, patch) {
   const out = { ...(isPlainObject(base) ? base : {}) };
   for (const [k, v] of Object.entries(patch || {})) {
@@ -588,6 +593,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
     const creatingProfile = intent.profileSnapshot || profile;
     const instanceId = usableProviderReference(result.instanceId) ? result.instanceId.trim() : `comp-${intent.correlationId}`;
     const providerHandle = [result.providerHandle, result.instanceId, intent.providerHandle].find(usableProviderReference);
+    const workspacePath = instanceWorkspace(result);
     if (!providerHandle) throw makeError('driver-failed', `Provider returned no usable handle for intent "${intent.intentId}"`);
     const ready = { status: 'ready', providerHandle, instanceId, providerOperation: null,
       ...(allowedStatuses ? { reconciledAt: currentIso() } : {}) };
@@ -599,6 +605,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
         profileId: intent.profileId,
         engine: intent.engine || creatingProfile?.engine || 'cloud-vm',
         imageDigest: result.imageDigest || creatingProfile?.imageDigest || null,
+        ...(workspacePath ? { workspacePath } : {}),
         trustScope: intent.trustScope || 'default',
         dataScope: intent.dataScope || 'default',
         credentialScope: intent.credentialScope || 'default',
@@ -701,7 +708,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
             throw makeError('conflict', 'idempotencyKey belongs to a different compute intent than resumeToken');
           }
         }
-        if (matchingByToken.actor && matchingByToken.actor !== safeActor) {
+        if (matchingByToken.actor !== safeActor) {
           throw makeError('forbidden', 'resumeToken belongs to another principal');
         }
         if (!matchesExplicitScopes(requestedScopes, matchingByToken)) {
@@ -1284,7 +1291,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
       leaseId: r.lease_id,
       threadId: r.thread_id,
       repoKey: r.repo_key,
-      workspacePath: r.workspace_path,
+      workspacePath: r.workspace_path || null,
       dirtyState: r.dirty_state,
       status: r.status,
       updatedAt: r.updated_at,
@@ -1348,7 +1355,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
       leaseId: r.lease_id,
       threadId: r.thread_id,
       repoKey: r.repo_key,
-      workspacePath: r.workspace_path,
+      workspacePath: r.workspace_path || null,
       dirtyState: r.dirty_state,
       status: r.status,
       updatedAt: r.updated_at,
@@ -1457,6 +1464,8 @@ export function openComputePoolStore(dbPath = ':memory:', {
         mode: 'exclusive',
         ownerId: safeOwner,
         threadId: safeThread,
+        workspacePath: instanceWorkspace(freshInst),
+        repoKey: freshInst.repoKey || freshInst.metadata?.repoKey || null,
         fenceToken: `ft-${randomUUID()}`,
         incarnation: Number(freshInst.incarnation || 1),
         status: 'commandeering',
@@ -1749,6 +1758,9 @@ export function openComputePoolStore(dbPath = ':memory:', {
         throw makeError('conflict', `Compute lease "${safeLeaseId}" is already releasing`);
       }
       const instance = getInstance(row.instance_id);
+      if (row.mode === 'exclusive' && !Object.hasOwn(doc, 'workspacePath')) {
+        doc.workspacePath = instanceWorkspace(instance);
+      }
       if (finalPids.length && instance?.incarnation !== Number(row.incarnation)) {
         throw makeError('conflict', `Lease "${safeLeaseId}" is fenced by a newer incarnation`);
       }
@@ -1840,7 +1852,8 @@ export function openComputePoolStore(dbPath = ':memory:', {
         db.prepare(`
           INSERT INTO subvenue_custody (custody_id, instance_id, lease_id, thread_id, repo_key, workspace_path, dirty_state, status, updated_at)
           VALUES (?, ?, ?, ?, ?, ?, ?, 'unsettled-dirty', ?)
-        `).run(retainedCustodyId, row.instance_id, safeLeaseId, doc.threadId || doc.ownerId, doc.repoKey || null, doc.workspacePath || '/workspace', normalizedDirtyState, nowIso);
+        `).run(retainedCustodyId, row.instance_id, safeLeaseId, doc.threadId || doc.ownerId, doc.repoKey || null,
+          doc.workspacePath ?? '', normalizedDirtyState, nowIso);
       }
       const { releaseDirtyState, ...lease } = doc;
       const nextDoc = {
@@ -1892,7 +1905,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
       custodyId: id, instanceId: custody.instanceId, leaseId: lease.leaseId,
       fenceToken: lease.fenceToken, incarnation: lease.incarnation, workspacePath: custody.workspacePath,
     }));
-    const verified = evidence?.workspaceClean === true
+    const verified = (custody.workspacePath !== null && evidence?.workspaceClean === true)
       || (evidence?.relocated === true && typeof evidence.relocationRef === 'string' && evidence.relocationRef.trim());
     if (!verified) throw makeError('custody-unverified', 'The provider did not verify cleanup or durable relocation');
     return transaction(() => {
