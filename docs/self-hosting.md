@@ -464,9 +464,11 @@ Set `disposeIfClean: true` on `venues.detach` or `sessions.stop` to let the allo
 
 `sessions.resume` reattaches preserved Venues and provisions replacements for cleanly removed worktrees when the saved repository and ref are available. The saved checkout ref reconstructs the worktree; the original upstream ref still controls whether it is safe to remove. If a replacement cannot be attached, the response lists its repository and ref in `reprovisionRequired`. The session keeps those descriptors for a later attempt.
 
-The Host marks the session log terminal after it closes the runtime session. If the Session Logging producer uses nondefault paths, pass `--session-state-dir`, `--session-log-spool-dir`, and `--session-log-scope` to `aperture ahp host` to make it use the same source and cursor as the producer.
+The Host marks the session log terminal after it closes the runtime session. If the Session Logging producer uses nondefault paths, pass `--session-state-dir`, `--session-log-spool-dir`, and `--session-log-scope` to `aperture ahp host` to make it use the same source and cursor as the producer. If the Host cannot report a boundary, a close request can supply one with the session ID as `sourceId` and the producer's exact `scopeKey`.
 
 The Gateway automatically checks whether detached sessions can be retired. An active session can retire when the Host confirms it is idle and has no queued turns. An open standalone worktree claim blocks retirement until the allocator verifies and disposes of the worktree, or the claim is explicitly settled or transferred. Suspended sessions stay resumable unless their explicit suspension deadline expires.
+
+To save a Thread handback, pass the current worker's `sessionId` and the Thread's current `revision` as `expectedRevision` to `threads.handback` or `threads.upsert`. If you also pass `expectedExecutionRevision`, it must match the current execution generation. Save the handback before moving the execution lease to another worker.
 
 ## 9. End-to-End Verification Checklist
 

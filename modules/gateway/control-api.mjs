@@ -7,6 +7,7 @@ import { StateStoreError, createNdjsonLineParser } from './state-store.mjs';
 import {
   evaluateHostStateReclamation,
   evaluateIdleSessionRetirement,
+  hasTerminalLogIdentity,
   normalizeSuspendedVenueDescriptors,
 } from './thread-custody.mjs';
 
@@ -563,8 +564,9 @@ export const CONTROL_OPERATIONS = Object.freeze([
         status: { type: 'string', enum: ['active', 'paused', 'archived', 'done'] },
         activeSessionId: { type: ['string', 'null'] },
         incrementExecutionRevision: { type: 'boolean' },
-        expectedRevision: { type: 'integer', minimum: 0, description: 'Required with threadId when advancing executionRevision; refresh the Thread before attempting a new advancement.' },
-        expectedExecutionRevision: { type: 'integer', minimum: 1, description: 'Alternative to expectedRevision when advancing the execution generation.' },
+        expectedRevision: { type: 'integer', minimum: 0, description: 'Required for a handback. To advance executionRevision, supply this or expectedExecutionRevision with threadId.' },
+        expectedExecutionRevision: { type: 'integer', minimum: 1, description: 'Check the current execution generation.' },
+        sessionId: { type: 'string', description: 'Current worker session; required when writing a handback.' },
         handback: { type: 'object' },
         metadata: { type: 'object' },
       },
@@ -591,10 +593,12 @@ export const CONTROL_OPERATIONS = Object.freeze([
     description: 'Write a concise durable Thread handback (decisions, pending work, custody pointers, artifact refs) for fast fresh-session ramp-in.',
     inputSchema: {
       type: 'object',
-      required: ['threadId', 'handback'],
+      required: ['threadId', 'sessionId', 'expectedRevision', 'handback'],
       properties: {
         threadId: { type: 'string' },
         sessionId: { type: 'string' },
+        expectedRevision: { type: 'integer', minimum: 1 },
+        expectedExecutionRevision: { type: 'integer', minimum: 1 },
         handback: { type: 'object' },
       },
     },
@@ -1055,15 +1059,16 @@ export function createControlPlane({
 
   function terminalBoundaryForClose(session, observed, requested) {
     const valid = b => isPlainObject(b) && Number.isSafeInteger(b.sourceGeneration) && b.sourceGeneration > 0
-      && Number.isSafeInteger(b.terminalPosition) && b.terminalPosition >= 0;
+      && Number.isSafeInteger(b.terminalPosition) && b.terminalPosition >= 0
+      && hasTerminalLogIdentity(b) && b.sourceId === session.sessionId;
     const supplied = [session.metadata?.terminalBoundary, requested].find(valid);
     const boundary = valid(observed) ? observed : supplied;
     if (!boundary) return null;
     return {
       sourceGeneration: boundary.sourceGeneration,
       terminalPosition: boundary.terminalPosition,
-      ...(typeof boundary.sourceId === 'string' ? { sourceId: boundary.sourceId } : {}),
-      ...(typeof boundary.scopeKey === 'string' ? { scopeKey: boundary.scopeKey } : {}),
+      sourceId: boundary.sourceId,
+      scopeKey: boundary.scopeKey,
       recordedAt: new Date().toISOString(),
     };
   }
@@ -1114,6 +1119,14 @@ export function createControlPlane({
 
   function isOpenClaim(claim) {
     return claim.status === 'active' || claim.status === 'requires-settlement';
+  }
+
+  function authorizeHandbackSession(store, sessionId, actor, admin) {
+    if (typeof sessionId !== 'string' || !sessionId) throw new StateStoreError('invalid-input', 'Writing a handback requires sessionId');
+    const session = store.getSession(sessionId);
+    if (!session) throw new StateStoreError('not-found', `Session not found: ${sessionId}`);
+    assertMachineAuthorized(session.machineId, actor, admin);
+    assertOwnedOrAdmin(session, actor, admin, `session "${sessionId}"`);
   }
 
   function listSessionCustody(store, sessionId) {
@@ -2402,7 +2415,7 @@ export function createControlPlane({
             break;
           }
           result = evaluateHostStateReclamation({
-            terminalBoundary: sess.metadata?.terminalBoundary ?? null,
+            terminalBoundary: sess.metadata?.terminalBoundary?.sourceId === sid ? sess.metadata.terminalBoundary : null,
             accounting: params.accounting || {},
             retentionExpiresAtMs: params.retentionExpiresAtMs ?? null,
           });
@@ -2965,7 +2978,6 @@ export function createControlPlane({
             if (replayInLock) return replayInLock;
 
             let targetSession = null;
-            let owningThread = null;
             let resolvedHost = null;
             if (targetSessionId) {
               targetSession = store.getSession(targetSessionId);
@@ -2975,11 +2987,6 @@ export function createControlPlane({
               }
               assertMachineAuthorized(targetSession.machineId, actor, admin);
               assertOwnedOrAdmin(targetSession, actor, admin, `session "${targetSessionId}"`);
-              const metadataThreadId = targetSession.metadata?.threadId;
-              owningThread = store.listThreads({ activeSessionId: targetSessionId })[0]
-                || (typeof metadataThreadId === 'string'
-                  ? store.listThreads({}).find(t => t.threadId === metadataThreadId
-                    && (!t.owner || t.owner === targetSession.owner || admin)) : null);
               if (typeof targetSession.metadata?.hostId === 'string' && targetSession.metadata.hostId.trim()) {
                 resolvedHost = store.getHost(targetSession.metadata.hostId.trim());
                 if (!resolvedHost) {
@@ -3229,6 +3236,12 @@ export function createControlPlane({
 
             let claim = null;
             if (targetSession && worktreeAsset) {
+              const currentSession = store.getSession(targetSessionId);
+              const metadataThreadId = currentSession?.metadata?.threadId;
+              const owningThread = store.listThreads({ activeSessionId: targetSessionId })[0]
+                || (typeof metadataThreadId === 'string'
+                  ? store.listThreads({}).find(t => t.threadId === metadataThreadId && t.activeSessionId == null
+                    && (!t.owner || t.owner === currentSession.owner || admin)) : null);
               claim = store.upsertClaim({
                 sessionId: targetSession.sessionId,
                 ...(owningThread ? { threadId: owningThread.threadId, ownerKind: 'thread' } : {}),
@@ -3594,6 +3607,7 @@ export function createControlPlane({
             const existing = store.getThread(params.threadId);
             if (existing) assertOwnedOrAdmin(existing, actor, admin, `thread "${params.threadId}"`);
           }
+          if (params.handback !== undefined) authorizeHandbackSession(store, params.sessionId, actor, admin);
           if (typeof params.activeSessionId === 'string') {
             const sess = store.getSession(params.activeSessionId);
             if (!sess) throw new StateStoreError('not-found', `Session not found: ${params.activeSessionId}`);
@@ -3628,8 +3642,11 @@ export function createControlPlane({
           const existing = typeof params.threadId === 'string' ? store.getThread(params.threadId) : null;
           if (!existing) throw new StateStoreError('not-found', `Thread not found: ${params.threadId}`);
           assertOwnedOrAdmin(existing, actor, admin, `thread "${params.threadId}"`);
+          authorizeHandbackSession(store, params.sessionId, actor, admin);
           result = store.recordThreadHandback(params.threadId, params.handback, {
-            sessionId: typeof params.sessionId === 'string' ? params.sessionId : null,
+            sessionId: params.sessionId,
+            expectedRevision: params.expectedRevision,
+            expectedExecutionRevision: params.expectedExecutionRevision,
           });
           emitChange('thread.handback', { threadId: params.threadId });
           break;

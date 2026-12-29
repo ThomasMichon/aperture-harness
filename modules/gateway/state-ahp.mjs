@@ -1013,6 +1013,28 @@ export function createAhpControlOps({
 
   // --- Durable Threads (Custody Owners) ---
 
+  function normalizeLeasedHandback(thread, handback, { sessionId, expectedRevision, expectedExecutionRevision, nowIso }) {
+    if (!thread) throw new StateStoreError('not-found', 'Thread not found for handback');
+    assertValidId(sessionId, 'sessionId');
+    if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 1) {
+      throw new StateStoreError('invalid-input', 'Writing a handback requires expectedRevision');
+    }
+    const worker = ensureCollection('sessions')[sessionId];
+    if (thread.activeSessionId !== sessionId || !worker || !['active', 'idle'].includes(worker.status)) {
+      throw new StateStoreError('conflict', `Session "${sessionId}" does not hold the active execution lease for Thread "${thread.threadId}"`);
+    }
+    checkExpectedRevision(thread, expectedRevision, `threads/${thread.threadId}`);
+    if (expectedExecutionRevision !== undefined) {
+      if (!Number.isSafeInteger(expectedExecutionRevision) || expectedExecutionRevision < 1) {
+        throw new StateStoreError('invalid-input', 'Invalid expectedExecutionRevision');
+      }
+      if (expectedExecutionRevision !== thread.executionRevision) {
+        throw new StateStoreError('conflict', `Thread "${thread.threadId}" execution revision has changed`);
+      }
+    }
+    return normalizeThreadHandback(handback, { updatedBySessionId: sessionId, nowIso });
+  }
+
   function upsertThread({
     threadId = null,
     title = null,
@@ -1021,6 +1043,7 @@ export function createAhpControlOps({
     incrementExecutionRevision = false,
     owner = null,
     handback = undefined,
+    sessionId = undefined,
     metadata = undefined,
     expectedRevision = undefined,
     expectedExecutionRevision = undefined,
@@ -1056,8 +1079,11 @@ export function createAhpControlOps({
 
     const nowIso = currentIso();
     const nextExecRev = (existing?.executionRevision ?? 1) + (incrementExecutionRevision ? 1 : 0);
+    if (handback !== undefined && (incrementExecutionRevision || (activeSessionId !== undefined && activeSessionId !== existing?.activeSessionId))) {
+      throw new StateStoreError('invalid-input', 'Write the handback separately from changes to the execution lease');
+    }
     const normalizedHandback = handback !== undefined
-      ? normalizeThreadHandback(handback, { updatedBySessionId: activeSessionId ?? existing?.activeSessionId ?? null, nowIso })
+      ? normalizeLeasedHandback(existing, handback, { sessionId, expectedRevision, expectedExecutionRevision, nowIso })
       : undefined;
 
     const base = existing || {
@@ -1142,17 +1168,14 @@ export function createAhpControlOps({
     };
   }
 
-  function recordThreadHandback(threadId, handback, { sessionId = null } = {}) {
+  function recordThreadHandback(threadId, handback, { sessionId, expectedRevision, expectedExecutionRevision } = {}) {
     assertWritable();
     assertValidId(threadId, 'threadId');
     const threads = ensureCollection('threads');
     const existing = threads[threadId];
     if (!existing) throw new StateStoreError('not-found', `Thread not found: ${threadId}`);
     const nowIso = currentIso();
-    const normalized = normalizeThreadHandback(handback, {
-      updatedBySessionId: sessionId || existing.activeSessionId || null,
-      nowIso,
-    });
+    const normalized = normalizeLeasedHandback(existing, handback, { sessionId, expectedRevision, expectedExecutionRevision, nowIso });
     threads[threadId] = deepMergePreservingUnknown(existing, {
       handback: normalized,
       updatedAt: nowIso,

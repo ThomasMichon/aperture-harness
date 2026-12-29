@@ -430,6 +430,8 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
       const withHb = await callOp(dispatcher, 'threads.handback', {
         threadId: 'thr-feature-x',
         sessionId: 'sess-w1',
+        expectedRevision: thr.revision,
+        expectedExecutionRevision: thr.executionRevision,
         handback: {
           summary: 'Parser refactored; 1 failing edge case left in wt-feature-x',
           decisions: ['Use streaming decoder'],
@@ -443,7 +445,7 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
       // Closing sess-w1 MUST succeed immediately WITHOUT blocking on Thread-owned dirty worktree!
       const closed = await callOp(dispatcher, 'sessions.close', {
         sessionId: 'sess-w1',
-        terminalBoundary: { sourceGeneration: 1, terminalPosition: 4096 },
+        terminalBoundary: { sourceId: 'sess-w1', scopeKey: 'default', sourceGeneration: 1, terminalPosition: 4096 },
       }, admin);
       assert.equal(closed.closed, true);
       assert.equal(closed.preservedThreadClaims.length, 1);
@@ -594,6 +596,98 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
     }
   });
 
+  test('a reassigned Thread does not own worktrees provisioned by its former worker', async () => {
+    const store = createGatewayStateStore();
+    const actor = { principal: 'operator' };
+    let reassignDuringAllocation = false;
+    const plane = createControlPlane({ stateStore: store, listLiveProviders: () => [{}],
+      openHubStream: mockProvider(req => {
+        if (req.op === 'venue.attach') return { ok: true };
+        assert.equal(req.op, 'venue.provision');
+        if (reassignDuringAllocation) store.upsertThread({ threadId: 'thread', activeSessionId: 'worker-next' });
+        return { ok: true, kind: 'worktree', venueId: `venue-${req.prefix}`, prefix: req.prefix,
+          workspace: join(process.cwd(), `worktree-${req.prefix}`) };
+      }) });
+    try {
+      store.upsertVenueSource({ sourceId: 'source', machineId: 'machine', kind: 'worktree-root' });
+      for (const sessionId of ['worker-old', 'worker-next']) store.upsertSession({
+        sessionId, machineId: 'machine', owner: actor.principal, metadata: { threadId: 'thread' },
+      });
+      store.upsertThread({ threadId: 'thread', activeSessionId: 'worker-next', owner: actor.principal });
+      const provision = prefix => callOp(plane, 'venues.provision', { sourceId: 'source', sessionId: 'worker-old', prefix }, actor);
+      const reassigned = await provision('already_reassigned');
+      assert.equal(reassigned.claim.ownerKind, 'session');
+      assert.equal(reassigned.claim.threadId, null);
+      store.upsertThread({ threadId: 'thread', activeSessionId: 'worker-old' });
+      reassignDuringAllocation = true;
+      const reassignedWhileAllocating = await provision('during_allocation');
+      assert.equal(reassignedWhileAllocating.claim.ownerKind, 'session');
+      assert.equal(reassignedWhileAllocating.claim.threadId, null);
+      assert.equal(store.listClaims({ threadId: 'thread' }).length, 0);
+    } finally {
+      store.close();
+    }
+  });
+
+  test('both handback operations require the current worker lease and Thread revision', async () => {
+    const store = createGatewayStateStore();
+    const actor = { principal: 'operator' };
+    const plane = createControlPlane({ stateStore: store });
+    try {
+      for (const sessionId of ['worker-old', 'worker-next']) store.upsertSession({ sessionId, machineId: 'machine', owner: actor.principal });
+      const former = store.upsertThread({ threadId: 'thread', activeSessionId: 'worker-old', owner: actor.principal });
+      const current = store.upsertThread({ threadId: 'thread', activeSessionId: 'worker-next', incrementExecutionRevision: true, expectedRevision: former.revision });
+      for (const op of ['threads.handback', 'threads.upsert']) {
+        const latest = store.getThread('thread');
+        const params = {
+          threadId: 'thread', sessionId: 'worker-next', expectedRevision: latest.revision,
+          expectedExecutionRevision: current.executionRevision, handback: { summary: `Current work via ${op}` },
+        };
+        const submit = override => plane.dispatch({ op, params: { ...params, ...override } }, actor);
+        assert.equal((await submit({ sessionId: 'worker-old' })).code, 'conflict');
+        assert.equal((await submit({ expectedRevision: former.revision })).code, 'conflict');
+        assert.equal((await submit({ expectedExecutionRevision: former.executionRevision })).code, 'conflict');
+        assert.equal((await submit({ expectedRevision: undefined })).code, 'invalid-input');
+        assert.deepEqual(store.getThread('thread'), latest);
+        const result = await submit();
+        assert.equal(result.ok, true, result.message);
+        assert.equal(result.result.handback.updatedBySessionId, 'worker-next');
+        assert.equal((await submit()).code, 'conflict');
+        assert.equal(store.getThread('thread').handback.summary, params.handback.summary);
+      }
+    } finally {
+      store.close();
+    }
+  });
+
+  test('without a Host boundary, closing accepts only a fallback for this session with an explicit scope', async () => {
+    const store = createGatewayStateStore();
+    const actor = { principal: 'operator' };
+    const plane = createControlPlane({ stateStore: store, openHubStream: mockProvider(() => ({ ok: true, closed: true })) });
+    try {
+      store.upsertHost({ hostId: 'host', machineId: 'machine' });
+      for (const sessionId of ['unscoped', 'foreign-source', 'scoped']) {
+        store.upsertSession({ sessionId, machineId: 'machine', provider: 'ahp', metadata: { hostId: 'host' } });
+        const boundary = { sourceGeneration: 1, terminalPosition: 64 };
+        if (sessionId !== 'unscoped') Object.assign(boundary, { scopeKey: 'scope-a', sourceId: sessionId === 'scoped' ? sessionId : 'another-session' });
+        const closed = await callOp(plane, 'sessions.close', { sessionId, terminalBoundary: boundary }, actor);
+        const receipt = { sourceGeneration: 1, startOffset: 0, endOffset: 64, sourceId: 'another-session', scopeKey: 'scope-a' };
+        const check = gatewayReceipt => callOp(plane, 'sessions.checkStateReclamation', { sessionId, accounting: { gatewayReceipt } }, actor);
+        assert.equal((await check(receipt)).reclaimable, false);
+        if (sessionId === 'scoped') {
+          assert.equal(closed.session.metadata.terminalBoundary.sourceId, sessionId);
+          assert.equal((await check({ ...receipt, sourceId: sessionId, scopeKey: 'scope-b' })).reclaimable, false);
+          assert.equal((await check({ ...receipt, sourceId: sessionId })).reclaimable, true);
+        } else {
+          assert.equal(closed.session.metadata.terminalBoundary, undefined);
+          assert.equal((await check({ ...receipt, sourceId: sessionId })).reclaimable, false);
+        }
+      }
+    } finally {
+      store.close();
+    }
+  });
+
   test('terminal log coverage starts at zero, has no gaps, and matches source, scope and generation', () => {
     const terminalBoundary = { sourceGeneration: 2, terminalPosition: 8192, sourceId: 'source-a', scopeKey: 'scope-a' };
     const complete = { sourceGeneration: 2, startPosition: 0, endPosition: 8192, sourceId: 'source-a', scopeKey: 'scope-a' };
@@ -601,8 +695,14 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
       const result = patch => evaluateHostStateReclamation({
         terminalBoundary, accounting: { [key]: { ...complete, survivesCleanup: true, ...patch } },
       });
-
       assert.equal(result({}).reclaimable, true);
+      for (const keyToOmit of ['sourceId', 'scopeKey']) {
+        assert.equal(evaluateHostStateReclamation({
+          terminalBoundary: { ...terminalBoundary, [keyToOmit]: undefined },
+          accounting: { [key]: { ...complete, survivesCleanup: true } },
+        }).reclaimable, false);
+        assert.equal(result({ [keyToOmit]: undefined }).reclaimable, false);
+      }
       assert.equal(result({ startPosition: undefined, endPosition: undefined, startOffset: 0, endOffset: 8192 }).reclaimable, true);
       assert.equal(result({ startOffset: 4096, endOffset: 8192 }).reclaimable, false);
       for (const patch of [
@@ -912,7 +1012,7 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
           hostCloses.push(req.sessionId);
           return busy ? { ok: false, code: 'session-not-idle', ahpIdle: false, queuedTurns: 1 }
             : { ok: acceptClose, ahpIdle: true, queuedTurns: 0, closed: true,
-              terminalBoundary: { sourceGeneration: 2, terminalPosition: 8192 } };
+              terminalBoundary: { sourceId: req.sessionId, scopeKey: 'default', sourceGeneration: 2, terminalPosition: 8192 } };
         }),
       });
       const admin = { principal: 'admin-1', roles: ['admin'] };
@@ -991,21 +1091,21 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
       const notYet = await callOp(dispatcher, 'sessions.checkStateReclamation', {
         sessionId: 'sess-idle',
         terminalBoundary: { sourceGeneration: 2, terminalPosition: 4096 },
-        accounting: { gatewayReceipt: { sourceGeneration: 2, startPosition: 0, endPosition: 4096 } },
+        accounting: { gatewayReceipt: { sourceId: 'sess-idle', scopeKey: 'default', sourceGeneration: 2, startPosition: 0, endPosition: 4096 } },
       }, admin);
       assert.equal(notYet.reclaimable, false);
       assert.equal(notYet.reason, 'awaiting-session-logging-accounting');
 
       // Non-surviving batch does NOT unlock reclamation; surviving durable batch or Gateway receipt DOES!
       const nonSurviving = evaluateHostStateReclamation({
-        terminalBoundary: { sourceGeneration: 2, terminalPosition: 8192 },
-        accounting: { durableSanitizedBatch: { sourceGeneration: 2, startPosition: 0, endPosition: 9000, survivesCleanup: false } },
+        terminalBoundary: { sourceId: 'sess-idle', scopeKey: 'default', sourceGeneration: 2, terminalPosition: 8192 },
+        accounting: { durableSanitizedBatch: { sourceId: 'sess-idle', scopeKey: 'default', sourceGeneration: 2, startPosition: 0, endPosition: 9000, survivesCleanup: false } },
       });
       assert.equal(nonSurviving.reclaimable, false);
 
       const receiptCovered = await callOp(dispatcher, 'sessions.checkStateReclamation', {
         sessionId: 'sess-idle',
-        accounting: { gatewayReceipt: { sourceGeneration: 2, startPosition: 0, endPosition: 8192, batchId: 'b-99' } },
+        accounting: { gatewayReceipt: { sourceId: 'sess-idle', scopeKey: 'default', sourceGeneration: 2, startPosition: 0, endPosition: 8192, batchId: 'b-99' } },
       }, admin);
       assert.equal(receiptCovered.reclaimable, true);
       assert.equal(receiptCovered.reason, 'gateway-receipt-covered');

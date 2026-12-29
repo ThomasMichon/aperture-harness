@@ -44,6 +44,10 @@ export function normalizeThreadHandback(input = {}, { updatedBySessionId = null,
   };
 }
 
+export function hasTerminalLogIdentity(boundary) {
+  return [boundary?.sourceId, boundary?.scopeKey].every(id => typeof id === 'string' && id.length > 0 && id === id.trim());
+}
+
 /**
  * Evaluates whether a Worker Session is eligible for aggressive idle retirement at a true quiet boundary:
  * - `suspended` sessions are strictly EXCLUDED (resumable until resumed, closed, or explicit suspension TTL).
@@ -165,24 +169,24 @@ export function evaluateHostStateReclamation({
 
   const receipt = accounting.gatewayReceipt;
   const batch = accounting.durableSanitizedBatch;
+  const identified = hasTerminalLogIdentity(terminalBoundary);
   const noGaps = (...lists) => lists.every(gaps => gaps == null || (Array.isArray(gaps) && gaps.length === 0));
   const accountingHasNoGaps = noGaps(accounting.gaps, accounting.pendingGaps);
   const explicitRanges = Array.isArray(accounting.coveredRanges) ? accounting.coveredRanges : [];
-  if (reqPos === 0 && accountingHasNoGaps && [receipt, batch, ...explicitRanges].every(e => noGaps(e?.gaps, e?.pendingGaps))) {
+  if (identified && reqPos === 0 && accountingHasNoGaps && [receipt, batch, ...explicitRanges].every(e => noGaps(e?.gaps, e?.pendingGaps))) {
     return { reclaimable: true, reason: 'empty-terminal-boundary', unrecoverableGap: false };
   }
 
   function toRange(evidence) {
-    if (!evidence || Number(evidence.sourceGeneration) !== reqGen
-      || (terminalBoundary.sourceId != null && evidence.sourceId !== terminalBoundary.sourceId)
-      || (terminalBoundary.scopeKey != null && evidence.scopeKey !== terminalBoundary.scopeKey)
+    if (!identified || !evidence || Number(evidence.sourceGeneration) !== reqGen
+      || evidence.sourceId !== terminalBoundary.sourceId || evidence.scopeKey !== terminalBoundary.scopeKey
       || !noGaps(evidence.gaps, evidence.pendingGaps)
       || (evidence.startPosition != null && evidence.startOffset != null && evidence.startPosition !== evidence.startOffset)
       || (evidence.endPosition != null && evidence.endOffset != null && evidence.endPosition !== evidence.endOffset)) return null;
     const start = evidence.startPosition ?? evidence.startOffset;
     const end = evidence.endPosition ?? evidence.endOffset;
     if (!Number.isSafeInteger(start) || start < 0 || !Number.isSafeInteger(end) || end <= start) return null;
-    return { start, end, sourceId: evidence.sourceId ?? null, scopeKey: evidence.scopeKey ?? null };
+    return { start, end };
   }
 
   const receiptRange = toRange(receipt);
@@ -206,24 +210,15 @@ export function evaluateHostStateReclamation({
   }
 
   if (reqPos > 0 && accountingHasNoGaps) {
-    const groups = new Map();
-    for (const range of [receiptRange, batchRange, ...explicitRanges.map(r => (
+    const ranges = [receiptRange, batchRange, ...explicitRanges.map(r => (
       r?.verified === true && (r.kind !== 'durable-batch' || r.survivesCleanup === true) ? toRange(r) : null
-    ))]) {
-      if (!range) continue;
-      const key = JSON.stringify([range.sourceId, range.scopeKey]);
-      if (!groups.has(key)) groups.set(key, []);
-      groups.get(key).push(range);
-    }
-    for (const ranges of groups.values()) {
-      ranges.sort((a, b) => a.start - b.start || b.end - a.end);
-      let through = 0;
-      for (const range of ranges) {
-        if (range.start > through) break;
-        through = Math.max(through, range.end);
-        if (through >= reqPos) {
-          return { reclaimable: true, reason: 'verified-ranges-covered', unrecoverableGap: false };
-        }
+    ))].filter(Boolean).sort((a, b) => a.start - b.start || b.end - a.end);
+    let through = 0;
+    for (const range of ranges) {
+      if (range.start > through) break;
+      through = Math.max(through, range.end);
+      if (through >= reqPos) {
+        return { reclaimable: true, reason: 'verified-ranges-covered', unrecoverableGap: false };
       }
     }
   }
@@ -245,7 +240,7 @@ export function evaluateHostStateReclamation({
 
   return {
     reclaimable: false,
-    reason: 'awaiting-session-logging-accounting',
+    reason: identified ? 'awaiting-session-logging-accounting' : 'missing-terminal-log-identity',
     unrecoverableGap: false,
     requiredBoundary: { sourceGeneration: reqGen, terminalPosition: reqPos },
   };
