@@ -155,6 +155,14 @@ function resolvePrincipalField(requestedPrincipal, actor, admin) {
   return actor.principal;
 }
 
+function assertAhpSessionWritable(session, params) {
+  const isAhp = session?.provider === 'ahp' || params.provider === 'ahp';
+  const terminalTransition = ['draining', 'closed'].includes(params.status) || ['draining', 'closed'].includes(session?.status);
+  if (isAhp && terminalTransition) {
+    throw new StateStoreError('conflict', `Use Gateway control to drain or close AHP session "${params.sessionId}"`);
+  }
+}
+
 export function dispatchStateRpc(stateStore, request, actor, policy = {}) {
   try {
     if (!isPlainObject(request)) {
@@ -211,6 +219,7 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}) {
         if (existing && !admin && (existing.machineId !== actor.machineId || (existing.owner && existing.owner !== actor.principal))) {
           throw new StateStoreError('forbidden', `Refusing overwrite of session "${params.sessionId}" owned by another machine/principal`);
         }
+        assertAhpSessionWritable(existing, params);
         result = stateStore.upsertSession({
           ...params,
           machineId,
@@ -226,6 +235,7 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}) {
             `Refusing update to session "${params.sessionId}" owned by another machine/principal`,
           );
         }
+        assertAhpSessionWritable(existing, params);
         if (params.machineId !== undefined) {
           throw new StateStoreError(
             'forbidden',

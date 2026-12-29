@@ -479,7 +479,7 @@ If the Gateway restarts during idle retirement, its next sweep retries the recor
 
 To save a Thread handback, pass the current worker's `sessionId` and the Thread's current `revision` as `expectedRevision` to `threads.handback` or `threads.upsert`. If you also pass `expectedExecutionRevision`, it must match the current execution generation. Save the handback before moving the execution lease to another worker.
 
-To assign or clear an existing Thread's worker lease, pass its current `revision` as `expectedRevision`. Pass it also when archiving a leased Thread. If the change conflicts, read the Thread again before deciding whether to retry.
+To assign or clear an existing Thread's worker lease, pass its current `revision` as `expectedRevision`. Use `threads.archive` to archive a Thread, and pass `expectedRevision` if it has a worker lease. If the change conflicts, read the Thread again before deciding whether to retry.
 Supply a stable `threadId` when creating a Thread, and reuse it if you retry the request.
 
 ## 9. End-to-End Verification Checklist

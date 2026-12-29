@@ -391,6 +391,7 @@ const AGENT_TOOL_OPS = [
         venueId: { type: 'string' },
         sessionId: { type: 'string' },
         reason: { type: 'string' },
+        disposeIfClean: { type: 'boolean', description: 'Remove a worktree only if the allocator verifies it is safe to dispose.' },
       },
     },
   },

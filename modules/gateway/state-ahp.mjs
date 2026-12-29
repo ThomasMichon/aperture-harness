@@ -780,6 +780,10 @@ export function createAhpControlOps({
     if (existing.status !== 'pending') {
       throw new StateStoreError('conflict', `Attachment "${attachmentId}" is "${existing.status}" and can no longer be confirmed`);
     }
+    const session = ensureCollection('sessions')[existing.sessionId];
+    if (!session || session.status === 'draining' || session.status === 'closed') {
+      throw new StateStoreError('conflict', `Session "${existing.sessionId}" is not accepting Venue attachments`);
+    }
     const now = nowMs();
     const venue = venues[existing.venueId];
     if (!venue || !isLeaseLive(venue.lease, now) || (venue.lease?.sessionId && venue.lease.sessionId !== existing.sessionId)) {
@@ -1022,7 +1026,7 @@ export function createAhpControlOps({
       throw new StateStoreError('invalid-input', 'Writing a handback requires expectedRevision');
     }
     const worker = ensureCollection('sessions')[sessionId];
-    if (thread.activeSessionId !== sessionId || !worker || !['active', 'idle'].includes(worker.status)) {
+    if (thread.status === 'archived' || thread.activeSessionId !== sessionId || !worker || !['active', 'idle'].includes(worker.status)) {
       throw new StateStoreError('conflict', `Session "${sessionId}" does not hold the active execution lease for Thread "${thread.threadId}"`);
     }
     checkExpectedRevision(thread, expectedRevision, `threads/${thread.threadId}`);
@@ -1069,7 +1073,11 @@ export function createAhpControlOps({
       checkExpectedRevision(null, expectedRevision, `threads/${id}`);
     }
     if (status !== undefined) assertValidEnum(status, THREAD_STATUSES, 'thread status');
+    if (status === 'archived') throw new StateStoreError('invalid-input', 'Use threads.archive to archive a Thread');
     if (activeSessionId !== undefined && activeSessionId !== null) {
+      if (existing?.status === 'archived' && status === undefined) {
+        throw new StateStoreError('conflict', `Thread "${id}" is archived and cannot hold an execution lease`);
+      }
       assertValidId(activeSessionId, 'activeSessionId');
       const session = ensureCollection('sessions')[activeSessionId];
       if (!session) throw new StateStoreError('not-found', `Session not found: ${activeSessionId}`);

@@ -593,7 +593,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
       properties: {
         threadId: { type: 'string', description: 'Caller-supplied stable Thread ID. Reuse it when retrying creation.' },
         title: { type: 'string' },
-        status: { type: 'string', enum: ['active', 'paused', 'archived', 'done'] },
+        status: { type: 'string', enum: ['active', 'paused', 'done'] },
         activeSessionId: { type: ['string', 'null'] },
         incrementExecutionRevision: { type: 'boolean' },
         expectedRevision: { type: 'integer', minimum: 0, description: 'Required for a handback or a change to an existing worker lease. To advance executionRevision without changing the lease, supply this or expectedExecutionRevision with threadId.' },
@@ -823,6 +823,12 @@ function isPlainObject(v) {
 
 function isCompensatedSessionCreation(session) {
   return session?.status === 'closed' && session.metadata?.instantiationFailed === true && !session.metadata.closedAt;
+}
+
+function selectProvisioningThread(store, session) {
+  const activeThreads = store.listThreads({ activeSessionId: session.sessionId, status: 'active' });
+  const preferred = activeThreads.find(thread => thread.threadId === session.metadata?.threadId);
+  return preferred || activeThreads[0] || null;
 }
 
 function assertSessionCanInstantiate(session) {
@@ -1263,8 +1269,9 @@ export function createControlPlane({
       },
       timeoutMs: 4000,
     }).catch(err => ({ ok: false, message: err.message }));
-    if (required && (!ack.ok || (idleOnly && (ack.ahpIdle !== true || ack.queuedTurns !== 0 || ack.closed !== true))
-      || (retirementId && (ack.retirementId !== retirementId || ack.closed !== true)))) {
+    const quietConfirmed = !idleOnly || (ack.ahpIdle === true && ack.queuedTurns === 0);
+    const retirementConfirmed = (!idleOnly && !retirementId) || (ack.closed === true && (!retirementId || ack.retirementId === retirementId));
+    if (required && (!ack.ok || !quietConfirmed || !retirementConfirmed)) {
       const code = ack.code === 'session-not-idle' ? ack.code
         : targetHostId && ack.code !== 'close-failed' ? 'host-unreachable' : 'host-close-failed';
       throw new StateStoreError(code, `AHP Host "${hostId}" did not confirm close of session "${session.sessionId}": ${ack.message || 'no valid reply'}`, {
@@ -3712,12 +3719,14 @@ export function createControlPlane({
                   },
                 });
 
+            const currentWorker = targetSession && store.getSession(targetSession.sessionId);
+            const owningThread = currentWorker ? selectProvisioningThread(store, currentWorker) : null;
             let claim = null;
             if (targetSession && worktreeAsset) {
-              const [owningThread] = store.listThreads({ activeSessionId: targetSessionId, status: 'active' });
               claim = store.upsertClaim({
                 sessionId: targetSession.sessionId,
-                ...(owningThread ? { threadId: owningThread.threadId, ownerKind: 'thread' } : {}),
+                threadId: owningThread?.threadId ?? null,
+                ownerKind: owningThread ? 'thread' : 'session',
                 resourceKind: 'worktree', resourceId: worktreeAsset.assetId, machineId: source.machineId,
                 repo: worktreeAsset.repo || source.repo || null, branch: worktreeAsset.branch || null,
                 path: worktreeAsset.path || null, venueId: venue.venueId, dirtyState: 'clean', owner: effectiveOwner,
