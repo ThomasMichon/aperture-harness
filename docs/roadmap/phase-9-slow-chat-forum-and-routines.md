@@ -26,8 +26,9 @@ Part of the [Aperture Harness Roadmap](../../ROADMAP.md).
 For `excludeAuthor` work, an administrator records verified `agendaProvenance`
 on the authoring session (`lineageId`, `threadId`, and current `prHeadSha`) and
 records `lineageId` on reviewer sessions through `sessions.updateStatus`.
-Set `agentPrincipal` when a distinct agent identity is known. The session's
-operator account authorizes requests; it does not determine agent independence. Admit
+Record the reviewer's `agentPrincipal`. Review completion must authenticate
+as that principal, which must differ from the author's principal and session
+owner. The operator account that owns both sessions cannot submit the review. Admit
 the review with `authorSessionId` and offer worker session IDs to dispatch.
 The authenticated reviewer submits the `assignmentId`, `reviewerSessionId`,
 and reviewed `prHeadSha` to complete the review. If the completion response
@@ -54,6 +55,8 @@ work that can run during a model-provider outage; by default, zero-cost work
 is treated as non-LLM work.
 
 Resume preempted Agenda work through the scheduler, not `sessions.resume`.
+Stop running Agenda work through preemption or Agenda completion, not
+`sessions.stop`. Dispatch requires a worker with a registered lifecycle Host.
 If retirement stops a worker but a dirty claim blocks closure, send
 `recoverForSettlement: true` to `sessions.resume` to settle the claim. This
 requires the original assignment to still hold its slot and Venue locks.

@@ -723,7 +723,7 @@ export function openAgendaScheduler(dbPath, {
         };
       }
       const eligible = availableWorkers.filter(w => {
-        if (!w || !w.workerId) return false;
+        if (!w?.workerId || !w.principal || w.principal === prov.authoringOwner) return false;
         // Must have trusted worker provenance; fresh session ID from same lineage is NOT independent!
         if (prov.authoringLineageId && (!w.lineageId || w.lineageId === prov.authoringLineageId)) return false;
         if (prov.authoringPrincipal && (!w.principal || w.principal === prov.authoringPrincipal)) return false;
@@ -750,6 +750,9 @@ export function openAgendaScheduler(dbPath, {
         throw makeError('missing-provenance', 'Cannot accept review evidence without trusted author provenance and PR head SHA');
       }
       for (const author of [prov, item.assignedAuthorProvenance].filter(Boolean)) {
+        if (author.authoringOwner && reviewerWorker?.principal === author.authoringOwner) {
+          throw makeError('separation-of-duties-violation', 'Reviewer principal matches author session owner');
+        }
         if (author.authoringLineageId && (!reviewerWorker?.lineageId || reviewerWorker.lineageId === author.authoringLineageId)) {
           throw makeError('separation-of-duties-violation', 'Reviewer shares authoring lineage (fresh session ID is not independent)');
         }
@@ -1207,6 +1210,7 @@ export function openAgendaScheduler(dbPath, {
           if (!evidence || evidence.assignmentId !== assignmentId || evidence.reviewerSessionId !== reviewerWorker?.workerId
             || evidence.prHeadSha !== prHeadSha
             || !(reviewerWorker?.owner ?? reviewerWorker?.principal)
+            || item.assignedReviewerIdentity?.principal !== reviewerWorker.principal
             || (item.assignedReviewerOwner ?? item.assignedReviewerIdentity?.principal) !== (reviewerWorker.owner ?? reviewerWorker.principal)) {
             throw makeError('review-evidence-required', 'Retry must match the authenticated reviewer and recorded evidence');
           }

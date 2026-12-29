@@ -1038,6 +1038,8 @@ export function createControlPlane({
 
   const agendaLifecycleAuthority = Symbol('agenda-lifecycle');
   const agendaContinuationAuthority = Symbol('agenda-continuation');
+  const agendaSuspensionAuthority = Symbol('agenda-suspension');
+  const agendaReviewRetirementAuthority = Symbol('agenda-review-retirement');
 
   function needsClaimSettlement(claim) {
     return claim.status === 'requires-settlement' || (claim.status === 'active' && ['dirty', 'ahead'].includes(claim.dirtyState));
@@ -1067,7 +1069,10 @@ export function createControlPlane({
       || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(fact.prHeadSha)) return null;
     const worker = agendaWorker(store, item.authorSessionId);
     if (!worker || (!worker.principal && !worker.lineageId)) return null;
-    return { authoringLineageId: worker.lineageId, authoringPrincipal: worker.principal, prHeadSha: fact.prHeadSha };
+    return {
+      authoringLineageId: worker.lineageId, authoringPrincipal: worker.principal,
+      authoringOwner: worker.owner, prHeadSha: fact.prHeadSha,
+    };
   }
 
   async function stopAgendaWorker(store, actor, { workerId, reason, assertWriter }, authority = null) {
@@ -1076,7 +1081,7 @@ export function createControlPlane({
     }
     const reply = await dispatch({
       op: 'sessions.stop', params: { sessionId: workerId, reason, requireHostConfirmation: true },
-    }, actor, authority, assertWriter);
+    }, actor, authority ?? agendaSuspensionAuthority, assertWriter);
     if (!reply.ok || reply.result?.hostSuspended !== true || reply.result.session?.status !== 'suspended') {
       throw new StateStoreError(reply.code || 'suspend-unconfirmed', reply.message || `Agenda worker "${workerId}" did not confirm suspension`);
     }
@@ -1107,8 +1112,14 @@ export function createControlPlane({
     const ids = params.availableWorkerIds ?? params.availableWorkers ?? [];
     if (!Array.isArray(ids)) throw new StateStoreError('invalid-input', 'Available Agenda workers must be a list of session IDs');
     const resolveWorker = candidate => {
-      const worker = agendaWorker(store, typeof candidate === 'string' ? candidate : candidate?.workerId);
-      if (worker) assertMachineAuthorized(worker.machineId, actor, admin);
+      const workerId = typeof candidate === 'string' ? candidate : candidate?.workerId;
+      const worker = agendaWorker(store, workerId);
+      if (!worker) return null;
+      assertMachineAuthorized(worker.machineId, actor, admin);
+      const session = store.getSession(worker.workerId);
+      const hostId = typeof session.metadata?.hostId === 'string' ? session.metadata.hostId.trim() : null;
+      const host = hostId ? store.getHost(hostId) : null;
+      if (!host || host.machineId !== worker.machineId) return null;
       return worker;
     };
     ids.forEach(resolveWorker);
@@ -1732,6 +1743,11 @@ export function createControlPlane({
             if (sess.status === 'closed') {
               throw new StateStoreError('conflict', `Session "${sid}" is already closed and cannot be suspended`);
             }
+            if (authority !== agendaSuspensionAuthority && authority !== agendaLifecycleAuthority
+              && getAgendaScheduler?.()?.getWorkerAssignment(sid)?.status === 'running') {
+              throw new StateStoreError('agenda-stop-required',
+                `Session "${sid}" belongs to a running Agenda assignment; suspend or complete it through Agenda`);
+            }
             const pendingMigHostId = typeof sess.metadata?.pendingMigrationTargetHostId === 'string' && sess.metadata.pendingMigrationTargetHostId.trim()
               ? sess.metadata.pendingMigrationTargetHostId.trim()
               : null;
@@ -2245,7 +2261,13 @@ export function createControlPlane({
             const sess = store.getSession(sid);
             if (!sess) throw new StateStoreError('not-found', `Session not found: ${sid}`);
             assertMachineAuthorized(sess.machineId, actor, admin);
-            assertOwnedOrAdmin(sess, actor, admin, `session "${sid}"`);
+            if (authority === agendaReviewRetirementAuthority) {
+              if (agendaWorker(store, sid)?.principal !== actor.principal) {
+                throw new StateStoreError('forbidden', 'Only the assigned reviewer principal may retire the review session');
+              }
+            } else {
+              assertOwnedOrAdmin(sess, actor, admin, `session "${sid}"`);
+            }
             if (sess.status === 'closed' && (!requireHostConfirmation || sess.hostCloseConfirmed === true)) {
               return { session: sess, closed: true, deduplicated: true, releasedClaims: [], detachedVenueIds: [] };
             }
@@ -3627,8 +3649,8 @@ export function createControlPlane({
           const resolveReviewer = sessionId => {
             const reviewer = agendaWorker(store, sessionId);
             if (!reviewer?.owner) return null;
-            if (reviewer.owner !== actor.principal) {
-              throw new StateStoreError('forbidden', 'Review evidence must come from the authenticated reviewer principal');
+            if (!reviewer.principal || reviewer.principal !== actor.principal) {
+              throw new StateStoreError('forbidden', 'Review evidence requires the authenticated reviewer session principal');
             }
             assertMachineAuthorized(reviewer.machineId, actor, admin);
             return reviewer;
@@ -3651,7 +3673,7 @@ export function createControlPlane({
               const current = resolveReviewer(sessionId);
               return current?.status === 'closed' ? current : null;
             },
-            retireWorkerFn: worker => retireAgendaWorker(actor, worker),
+            retireWorkerFn: worker => retireAgendaWorker(actor, worker, verifyingReview ? agendaReviewRetirementAuthority : null),
           });
           break;
         }

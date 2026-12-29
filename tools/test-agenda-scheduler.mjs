@@ -345,7 +345,10 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     const sched = openAgendaScheduler(':memory:');
     t.after(() => { sched.close(); store.close(); });
     const actor = { principal: 'operator', roles: ['admin'] };
-    for (const sessionId of ['w1', 'w2']) store.upsertSession({ sessionId, machineId: 'host', owner: actor.principal });
+    store.upsertHost({ hostId: 'host', machineId: 'host', service: 'ahp-host', owner: actor.principal });
+    for (const sessionId of ['w1', 'w2']) {
+      store.upsertSession({ sessionId, machineId: 'host', owner: actor.principal, metadata: { hostId: 'host' } });
+    }
     const api = createControlPlane({ stateStore: store, getAgendaScheduler: () => sched, listLiveProviders: () => [] });
     const dispatch = (idempotencyKey, availableWorkerIds = ['w1', 'w2']) => api.dispatch({
       op: 'agenda.dispatchNext', params: { idempotencyKey, availableWorkerIds },
@@ -359,6 +362,48 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     assert.equal(sched.getItem('second').status, 'queued');
     assert.equal(sched.getAccountedSpendUsd('fleet', 'global'), 3);
     assert.equal((await dispatch('tick-2')).result.dispatched.item.itemId, 'second');
+  });
+
+  test('Agenda skips workers without a lifecycle Host and blocks direct stops of running assignments', async t => {
+    const store = createGatewayStateStore();
+    const sched = openAgendaScheduler(':memory:', { maxPoolWorkers: 1 });
+    t.after(() => { sched.close(); store.close(); });
+    const actor = { principal: 'operator', roles: ['admin'] };
+    store.upsertHost({ hostId: 'host', machineId: 'host', service: 'ahp-host', owner: actor.principal });
+    for (const [sessionId, machineId, hostId] of [
+      ['no-host-id', 'host', undefined], ['removed-host', 'host', 'missing'],
+      ['mismatched-host', 'elsewhere', 'host'], ['valid', 'host', 'host'], ['replacement', 'host', 'host'],
+    ]) {
+      store.upsertSession({ sessionId, machineId, owner: actor.principal, metadata: hostId ? { hostId } : {} });
+    }
+    const hostOps = [];
+    const api = createControlPlane({
+      stateStore: store, getAgendaScheduler: () => sched,
+      ...agendaProviders(req => {
+        hostOps.push(req.op);
+        return { ok: true, suspended: true };
+      }),
+    });
+    const call = (op, params) => api.dispatch({ op, params }, actor);
+    const unbound = ['no-host-id', 'removed-host', 'mismatched-host'];
+    const contract = { requiredVenueLocks: ['shared'] };
+    admit(sched, 'first', contract);
+    assert.equal((await call('agenda.dispatchNext', { availableWorkerIds: unbound })).result.dispatched, null);
+    assert.equal(sched.getAccountedSpendUsd('fleet', 'global'), 0);
+    const first = await call('agenda.dispatchNext', { availableWorkerIds: [...unbound, 'valid'] });
+    assert.equal(first.result.dispatched.worker.workerId, 'valid');
+    const session = store.getSession('valid');
+    assert.equal((await call('sessions.stop', { sessionId: 'valid', requireHostConfirmation: true })).code, 'agenda-stop-required');
+    assert.deepEqual(store.getSession('valid'), session);
+    admit(sched, 'urgent', contract);
+    const preempt = availableWorkerIds => call('agenda.preempt', { itemId: 'urgent', availableWorkerIds });
+    assert.equal((await preempt(unbound)).result.preempted, false);
+    assert.deepEqual(hostOps, []);
+    assert.equal(sched.getItem('first').status, 'running');
+    assert.equal(sched.getAccountedSpendUsd('fleet', 'global'), 1);
+    assert.equal((await preempt(['replacement'])).result.preempted, true);
+    assert.deepEqual(hostOps, ['session.suspend']);
+    assert.equal(sched.getItem('first').status, 'suspended');
   });
 
   test('The same dispatch key cannot start new work while a continuation is pending', async t => {
@@ -433,7 +478,8 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     const health = 'agenda.provider.reportHealth';
     const claim = 'agenda.provider.claimProbe';
     const quota = 'agenda.quota.setPressure';
-    store.upsertSession({ sessionId: 'worker', machineId: 'host', owner: 'operator' });
+    store.upsertHost({ hostId: 'host', machineId: 'host', service: 'ahp-host', owner: 'operator' });
+    store.upsertSession({ sessionId: 'worker', machineId: 'host', owner: 'operator', metadata: { hostId: 'host' } });
     assert.equal((await call(health, { healthy: false }, 'health-observer')).code, 'forbidden');
     assert.equal((await call(health, { healthy: 'false' })).code, 'invalid-input');
     assert.equal((await call(health, { healthy: false, probeCooldownMs: 1000 })).result.state, 'open');
@@ -457,7 +503,7 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     now += 30_000;
     const retry = (await call(claim, {})).result;
     assert.equal((await call(health, { healthy: true, probeId: retry.probeId })).result.state, 'closed');
-    store.upsertSession({ sessionId: 'new-worker', machineId: 'host', owner: 'operator' });
+    store.upsertSession({ sessionId: 'new-worker', machineId: 'host', owner: 'operator', metadata: { hostId: 'host' } });
     assert.equal((await call('agenda.dispatchNext', { availableWorkerIds: ['new-worker'] })).result.dispatched.item.itemId, 'model');
   });
 
@@ -730,17 +776,22 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     assert.equal(forged.result.dispatched, null);
     const result = await call('agenda.dispatchNext', { availableWorkerIds: ['reviewer'] });
     const assignmentId = result.result.dispatched.item.assignmentId;
-    const reviewerActor = { principal: 'reviewer-owner', machineId: 'host' };
+    const reviewerActor = { principal: 'reviewer-agent', machineId: 'host' };
     const verified = (params, actor = reviewerActor) => call('agenda.complete', { itemId, status: 'verified', ...params }, actor);
     assert.equal((await verified({})).code, 'review-evidence-required');
     assert.equal((await verified({ assignmentId, reviewerSessionId: 'alternate-reviewer', prHeadSha: head }, {
-      principal: 'alternate-owner', machineId: 'host',
+      principal: 'alternate-agent', machineId: 'host',
     })).code, 'review-evidence-required');
     assert.equal((await verified({ assignmentId: 'stale-id', reviewerSessionId: 'reviewer', prHeadSha: head })).code, 'review-evidence-required');
     const proof = { assignmentId, reviewerSessionId: 'reviewer', prHeadSha: head };
     assert.equal((await verified(proof, admin)).code, 'forbidden');
+    assert.equal((await verified({ ...proof, workerId: 'reviewer', principal: 'reviewer-agent' }, {
+      principal: 'reviewer-owner', machineId: 'host',
+    })).code, 'forbidden');
+    assert.equal((await verified(proof, { principal: 'author-agent', machineId: 'host' })).code, 'forbidden');
+    assert.equal(closeCount, 0);
     assert.equal((await verified({ status: 'canceled' })).code, 'forbidden');
-    revise('reviewer', { lineageId: 'changed-reviewer-lineage' });
+    revise('reviewer', { lineageId: 'changed-reviewer-lineage', agentPrincipal: 'reviewer-agent' });
     assert.equal((await verified(proof)).code, 'review-evidence-required');
     revise('reviewer', { lineageId: 'reviewer-lineage', agentPrincipal: 'reviewer-agent' });
     assert.equal((await verified({ ...proof, prHeadSha: nextHead })).code, 'stale-head-sha');
@@ -767,9 +818,9 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     const completion = call('agenda.complete', {
       itemId: 'racing-review', assignmentId: race.result.dispatched.item.assignmentId,
       reviewerSessionId: 'racing-reviewer', prHeadSha: nextHead,
-    }, { principal: 'race-owner', machineId: 'host' });
+    }, { principal: 'race-agent', machineId: 'host' });
     await closing.started.promise;
-    assert.equal(revise('racing-reviewer', { lineageId: 'author-lineage' }).ok, true);
+    assert.equal(revise('racing-reviewer', { lineageId: 'author-lineage', agentPrincipal: 'race-agent' }).ok, true);
     closing.ack.resolve({ ok: true, closed: true });
     assert.equal((await completion).code, 'review-evidence-required');
     assert.equal(sched.getItem('racing-review').status, 'running');
@@ -780,7 +831,7 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     const retried = await call('agenda.complete', {
       itemId: 'racing-review', assignmentId: race.result.dispatched.item.assignmentId,
       reviewerSessionId: 'racing-reviewer', prHeadSha: nextHead,
-    }, { principal: 'race-owner', machineId: 'host' });
+    }, { principal: 'race-agent', machineId: 'host' });
     assert.equal(retried.result.item.status, 'verified');
     assert.equal(closeCount, closesBeforeRetry);
 
@@ -879,8 +930,8 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     let hostReply = { ok: false, message: 'suspend failed' };
     store.upsertHost({ hostId: 'host', machineId: 'host', service: 'ahp-host', owner: admin.principal });
     store.upsertSession({ sessionId: 'first', owner: admin.principal, machineId: 'host', metadata: { hostId: 'host' } });
-    store.upsertSession({ sessionId: 'second', owner: admin.principal, machineId: 'host' });
-    store.upsertSession({ sessionId: 'third', owner: admin.principal, machineId: 'host' });
+    store.upsertSession({ sessionId: 'second', owner: admin.principal, machineId: 'host', metadata: { hostId: 'host' } });
+    store.upsertSession({ sessionId: 'third', owner: admin.principal, machineId: 'host', metadata: { hostId: 'host' } });
     const api = createControlPlane({
       stateStore: store, getAgendaScheduler: () => sched,
       listLiveProviders: () => hostAvailable ? [{ service: 'ahp-host', role: 'provider', machineId: 'host' }] : [],
@@ -1175,9 +1226,10 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     }
     const authorFact = { threadId: 'review', lineageId: 'author-lineage', prHeadSha: head };
     const authorRevision = fact => store.updateSessionStatus('author', { status: 'active', agendaProvenance: fact });
-    const reviewerRevision = lineageId => store.updateSessionStatus('reviewer', { status: 'suspended', agendaProvenance: { lineageId } });
+    const reviewerFact = lineageId => ({ lineageId, agentPrincipal: 'reviewer-agent' });
+    const reviewerRevision = lineageId => store.updateSessionStatus('reviewer', { status: 'suspended', agendaProvenance: reviewerFact(lineageId) });
     authorRevision(authorFact);
-    store.updateSessionStatus('reviewer', { status: 'active', agendaProvenance: { lineageId: 'reviewer-lineage' } });
+    store.updateSessionStatus('reviewer', { status: 'active', agendaProvenance: reviewerFact('reviewer-lineage') });
     let duringResume = () => {};
     let stops = 0;
     const api = createControlPlane({
