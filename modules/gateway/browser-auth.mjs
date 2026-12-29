@@ -265,7 +265,23 @@ function createReloadableSecret({ inlineValue = null, filePath = null, label = '
     let lastSig = '';
     let lastRaw = null;
     let lastKeyBuf = null;
+    let dirWatcher = null;
+    let closed = false;
+    function ensureWatcher() {
+      if (closed || dirWatcher || typeof onRotate !== 'function') return;
+      try {
+        const dir = dirname(abs);
+        if (existsSync(dir)) {
+          dirWatcher = watch(dir, { persistent: false }, () => {
+            refreshIfChanged().catch(() => {});
+          });
+          dirWatcher.on('error', () => {});
+        }
+      } catch {}
+    }
     async function refreshIfChanged() {
+      if (closed) return;
+      ensureWatcher();
       const st = await stat(abs);
       const sig = `${st.dev}:${st.ino}:${st.ctimeMs}:${st.mtimeMs}:${st.size}`;
       if (sig === lastSig && lastRaw !== null) return;
@@ -282,18 +298,6 @@ function createReloadableSecret({ inlineValue = null, filePath = null, label = '
         try { onRotate(); } catch {}
       }
     }
-    let dirWatcher = null;
-    if (typeof onRotate === 'function') {
-      try {
-        const dir = dirname(abs);
-        if (existsSync(dir)) {
-          dirWatcher = watch(dir, { persistent: false }, () => {
-            refreshIfChanged().catch(() => {});
-          });
-          dirWatcher.on('error', () => {});
-        }
-      } catch {}
-    }
     return {
       async getString() {
         await refreshIfChanged();
@@ -307,6 +311,7 @@ function createReloadableSecret({ inlineValue = null, filePath = null, label = '
         return refreshIfChanged().catch(() => {});
       },
       close() {
+        closed = true;
         if (dirWatcher) {
           try { dirWatcher.close(); } catch {}
           dirWatcher = null;
