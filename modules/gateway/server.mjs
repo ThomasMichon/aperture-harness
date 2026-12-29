@@ -49,6 +49,10 @@ export function createGatewayHub({
   statelessRouter = null,
   askDecisionHostFn = null,
   moderatorCoordinator = null,
+  commitAgendaProposalFn = null,
+  archiveSweepThreadFn = null,
+  emitPlanSweepCardFn = null,
+  emitPromotionCardFn = null,
   knowledgeDistiller = null,
   statePolicy = {},
   providerPolicy = {},
@@ -80,14 +84,17 @@ export function createGatewayHub({
   const activeStatelessRouter = statelessRouter || (typeof askDecisionHostFn === 'function'
     ? createStatelessRouter({ askHostFn: askDecisionHostFn })
     : null);
-  const activeModeratorCoordinator = moderatorCoordinator || (activeStateStore
+  const activeModeratorCoordinator = moderatorCoordinator || (activeStateStore && typeof commitAgendaProposalFn === 'function'
     ? createModeratorCoordinator({
       router: activeStatelessRouter,
-      commitProposalFn: async (proposal) => ({ accepted: true, proposalId: proposal.proposalId }),
+      commitProposalFn: commitAgendaProposalFn,
     })
     : null);
   const activeKnowledgeDistiller = knowledgeDistiller || (activeWorkingWiki
-    ? createKnowledgeDistiller({ workingWiki: activeWorkingWiki })
+    ? createKnowledgeDistiller({
+      workingWiki: activeWorkingWiki,
+      ...(typeof emitPromotionCardFn === 'function' ? { emitPromotionCardFn } : {}),
+    })
     : null);
   const resolveArtifactScope = (actor) => {
     const raw = typeof actor.scopeKey === 'string' && actor.scopeKey.length > 0
@@ -341,6 +348,8 @@ export function createGatewayHub({
     getStatelessRouter: () => activeStatelessRouter,
     getModeratorCoordinator: () => activeModeratorCoordinator,
     getKnowledgeDistiller: () => activeKnowledgeDistiller,
+    archiveSweepThreadFn,
+    emitPlanSweepCardFn,
   }) : null;
 
   function reportStateError(err, ctx) {

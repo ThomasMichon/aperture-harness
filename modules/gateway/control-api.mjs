@@ -671,6 +671,8 @@ export function createControlPlane({
   getStatelessRouter = null,
   getModeratorCoordinator = null,
   getKnowledgeDistiller = null,
+  archiveSweepThreadFn = null,
+  emitPlanSweepCardFn = null,
 }) {
   const sseListeners = new Set();
   const inFlightInstantiations = new Map(); // `${principal}\0${idempotencyKey}` -> Promise<result>
@@ -3125,6 +3127,8 @@ export function createControlPlane({
           result = await coord.runAntiGraveyardSweep({
             ...params,
             ...(dist ? { enqueueDistillationFn: (j) => dist.enqueueDistillation(j) } : {}),
+            ...(typeof archiveSweepThreadFn === 'function' ? { archiveThreadFn: archiveSweepThreadFn } : {}),
+            ...(typeof emitPlanSweepCardFn === 'function' ? { emitPlanSweepCardFn } : {}),
           });
           break;
         }

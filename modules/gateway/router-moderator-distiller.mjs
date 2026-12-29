@@ -333,14 +333,23 @@ export function createModeratorCoordinator({
           deferredDiscuss.push({ threadId: thr.threadId, reason: `knowledge-router-error:${err?.message || String(err)}` });
           continue;
         }
-        if (knowledgeCheck.valuable && typeof enqueueDistillationFn === 'function') {
-          const job = await enqueueDistillationFn({
-            sourceThreadId: thr.threadId,
-            topicKey: knowledgeCheck.topicKey || thr.threadId,
-            summary: knowledgeCheck.summary || thr.title,
-            suggestExternalPromotion: Boolean(knowledgeCheck.suggestExternalPromotion),
-          });
-          distillationJobs.push(job);
+        if (knowledgeCheck.valuable) {
+          if (typeof enqueueDistillationFn !== 'function') {
+            deferredDiscuss.push({ threadId: thr.threadId, reason: 'distiller-unavailable' });
+            continue;
+          }
+          try {
+            const job = await enqueueDistillationFn({
+              sourceThreadId: thr.threadId,
+              topicKey: knowledgeCheck.topicKey || thr.threadId,
+              summary: knowledgeCheck.summary || thr.title,
+              suggestExternalPromotion: Boolean(knowledgeCheck.suggestExternalPromotion),
+            });
+            distillationJobs.push(job);
+          } catch (distErr) {
+            deferredDiscuss.push({ threadId: thr.threadId, reason: `distiller-error:${distErr?.message || String(distErr)}` });
+            continue;
+          }
         }
         if (typeof archiveThreadFn === 'function') {
           const archRes = await archiveThreadFn({
@@ -521,6 +530,15 @@ export function createKnowledgeDistiller({
             existingCommitRev = prev.commitOid || prev.commitSha || prev.oid || null;
           }
         }
+        if (!existingCommitRev && typeof workingWiki.history === 'function') {
+          try {
+            const hist = await workingWiki.history(relPath, { limit: 1 });
+            if (Array.isArray(hist) && hist[0]?.commitOid) existingCommitRev = hist[0].commitOid;
+          } catch {}
+        }
+        if (!existingCommitRev && typeof workingWiki.headOid === 'function') {
+          try { existingCommitRev = await workingWiki.headOid(); } catch {}
+        }
         if (!existingCommitRev && typeof workingWiki.getHeadOid === 'function') {
           try { existingCommitRev = await workingWiki.getHeadOid(); } catch {}
         }
@@ -570,10 +588,11 @@ export function createKnowledgeDistiller({
       set.add(job.sourceThreadId);
 
       const prevNom = promotedNominations.get(job.topicKey) || null;
-      const currentCommitRev = job.lastCommitRev || prevNom?.commitRev || String(set.size);
+      const currentCommitRev = job.lastCommitRev || prevNom?.commitRev || null;
       let nominationCard = null;
+      let nominationPublished = false;
       const isMature = set.size >= maturityMinSightings || job.suggestExternalPromotion;
-      const revisionChanged = !prevNom || (job.contentChanged && prevNom.commitRev !== currentCommitRev);
+      const revisionChanged = Boolean(currentCommitRev) && (!prevNom || (job.contentChanged && prevNom.commitRev !== currentCommitRev));
       if (isMature && revisionChanged) {
         const nextProposalRev = (prevNom?.proposalRevision || 0) + 1;
         const cardSpec = {
@@ -597,11 +616,13 @@ export function createKnowledgeDistiller({
         };
         if (typeof emitPromotionCardFn === 'function') {
           nominationCard = await emitPromotionCardFn(cardSpec);
+          nominationPublished = true;
+          // Mark nomination completed ONLY once an operator-visible Steering Card was actually published!
+          promotedNominations.set(job.topicKey, { commitRev: currentCommitRev, proposalRevision: nextProposalRev });
         } else {
           nominationCard = cardSpec;
         }
-        promotedNominations.set(job.topicKey, { commitRev: currentCommitRev, proposalRevision: nextProposalRev });
-        nominations.push({ topicKey: job.topicKey, card: nominationCard });
+        nominations.push({ topicKey: job.topicKey, card: nominationCard, published: nominationPublished });
       }
 
       // Remove the exact processed job by identity so concurrent queue coalescing/replacement is never discarded!
