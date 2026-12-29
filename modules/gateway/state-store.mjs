@@ -540,6 +540,7 @@ export function createGatewayStateStore({
     ? resolve(backupDir)
     : (resolvedPath ? join(dirname(resolvedPath), 'backups') : null);
   const lockOwnerId = randomUUID();
+  let writerLeaseId = Symbol('writer-lease');
   let lockPath = null;
   let lockTimer = null;
   let lastLockRefreshMs = 0;
@@ -551,6 +552,12 @@ export function createGatewayStateStore({
   let doc;
 
   const currentIso = () => new Date(nowMs()).toISOString();
+
+  function acquireLock() {
+    const path = acquireExclusiveStoreLock(resolvedPath, lockOwnerId, { lockTtlMs, nowMs: lockNowMs });
+    writerLeaseId = Symbol('writer-lease');
+    return path;
+  }
 
   function refreshLockIfDue() {
     if (!lockPath || !resolvedPath) return;
@@ -578,7 +585,7 @@ export function createGatewayStateStore({
         // safely reacquire + reload from disk if clean, or step down to standby if another live writer owns it.
         if (!dirty && resolvedPath) {
           try {
-            lockPath = acquireExclusiveStoreLock(resolvedPath, lockOwnerId, { lockTtlMs, nowMs: lockNowMs });
+            lockPath = acquireLock();
             loadSnapshotFromDisk({ allowPersist: true });
             lastLockRefreshMs = lockNowMs();
             return;
@@ -693,7 +700,7 @@ export function createGatewayStateStore({
 
   function loadInitial() {
     if (resolvedPath && !readOnly && !inStandby) {
-      lockPath = acquireExclusiveStoreLock(resolvedPath, lockOwnerId, { lockTtlMs, nowMs: lockNowMs });
+      lockPath = acquireLock();
     }
     try {
       loadSnapshotFromDisk({ allowPersist: !readOnly && !inStandby });
@@ -721,7 +728,7 @@ export function createGatewayStateStore({
       }
     }
     if (resolvedPath) {
-      lockPath = acquireExclusiveStoreLock(resolvedPath, lockOwnerId, { lockTtlMs, nowMs: lockNowMs });
+      lockPath = acquireLock();
     }
     try {
       loadSnapshotFromDisk({ allowPersist: true });
@@ -759,6 +766,33 @@ export function createGatewayStateStore({
         );
       }
     }
+  }
+
+  function captureWriterFence() {
+    assertWritable();
+    const id = writerLeaseId;
+    const assert = () => {
+      assertWritable();
+      if (writerLeaseId !== id) throw new StateStoreError('concurrent-writer', 'Gateway writer lease changed during the operation');
+    };
+    return {
+      id,
+      assert,
+      run(fn) {
+        assert();
+        if (!lockPath) return fn();
+        const reclaimPath = `${resolvedPath}.lock.reclaim`;
+        if (!tryAcquireReclaimMutex(reclaimPath, lockOwnerId, lockTtlMs, lockNowMs)) {
+          throw new StateStoreError('concurrent-writer', 'Gateway state writer takeover is in progress');
+        }
+        try {
+          assert();
+          return fn();
+        } finally {
+          releaseReclaimMutex(reclaimPath, lockOwnerId);
+        }
+      },
+    };
   }
 
   function writePersistedStateFenced() {
@@ -1157,6 +1191,7 @@ export function createGatewayStateStore({
     get standby() { return inStandby; },
     get readOnly() { return readOnly; },
 
+    captureWriterFence,
     summary,
     createBackup,
     promoteToWriter,

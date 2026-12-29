@@ -594,6 +594,8 @@ export const CONTROL_OPERATIONS = Object.freeze([
         actualCostUsd: { type: 'number' },
         outcome: { type: 'string' },
         assignmentId: { type: 'string' },
+        workerId: { type: 'string' },
+        operatorOverride: { type: 'boolean' },
         reviewerSessionId: { type: 'string' },
         prHeadSha: { type: 'string' },
       },
@@ -1011,36 +1013,60 @@ export function createControlPlane({
     return { authoringLineageId: worker.lineageId, authoringPrincipal: worker.principal, prHeadSha: fact.prHeadSha };
   }
 
-  async function stopAgendaWorker(store, actor, { workerId, reason }, authority = null) {
+  async function stopAgendaWorker(store, actor, { workerId, reason, assertWriter }, authority = null) {
     if (!workerId || !store.getSession(workerId)) {
       throw new StateStoreError('not-found', `Agenda worker session not found: ${workerId}`);
     }
     const reply = await dispatch({
       op: 'sessions.stop', params: { sessionId: workerId, reason, requireHostConfirmation: true },
-    }, actor, authority);
+    }, actor, authority, assertWriter);
     if (!reply.ok || reply.result?.hostSuspended !== true || reply.result.session?.status !== 'suspended') {
       throw new StateStoreError(reply.code || 'suspend-unconfirmed', reply.message || `Agenda worker "${workerId}" did not confirm suspension`);
     }
+    return true;
   }
 
-  function agendaDispatchOptions(store, actor, params) {
+  function agendaDispatchOptions(store, actor, admin, params) {
     const ids = params.availableWorkerIds ?? params.availableWorkers ?? [];
     if (!Array.isArray(ids)) throw new StateStoreError('invalid-input', 'Available Agenda workers must be a list of session IDs');
+    const resolveWorker = candidate => {
+      const worker = agendaWorker(store, typeof candidate === 'string' ? candidate : candidate?.workerId);
+      if (worker) assertMachineAuthorized(worker.machineId, actor, admin);
+      return worker;
+    };
+    ids.forEach(resolveWorker);
     return {
       availableWorkers: ids,
-      resolveWorker: candidate => agendaWorker(store, typeof candidate === 'string' ? candidate : candidate?.workerId),
+      resolveWorker,
       resolveAuthor: item => agendaAuthor(store, item),
       suspendWorkerFn: worker => stopAgendaWorker(store, actor, worker),
-      resumeWorkerFn: async ({ workerId }) => {
-        const reply = await dispatch({ op: 'sessions.resume', params: { sessionId: workerId } }, actor);
-        if (!reply.ok || reply.result?.session?.status !== 'active' || reply.result.reattachErrors?.length) {
+      resumeWorkerFn: async ({ workerId, assertWriter }) => {
+        const reply = await dispatch({ op: 'sessions.resume', params: { sessionId: workerId } }, actor, null, assertWriter);
+        if (!reply.ok || reply.result?.session?.status !== 'active' || reply.result.reattachErrors?.length
+          || !Array.isArray(reply.result.attachments) || reply.result.attachments.some(att => att?.status !== 'attached')) {
           throw new StateStoreError(reply.code || 'resume-unconfirmed', reply.message || `Agenda worker "${workerId}" did not resume with its Venues`);
         }
+        return true;
       },
     };
   }
 
-  async function dispatch(request, actor, authority = null) {
+  function requireAgendaScheduler(store, write = false) {
+    if (write && (store.readOnly || store.standby)) {
+      throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing Agenda mutation');
+    }
+    const sched = getAgendaScheduler?.();
+    if (!sched) throw new StateStoreError('not-found', 'Agenda scheduler is not configured on this Gateway Hub');
+    if (write) {
+      if (typeof store.captureWriterFence !== 'function') {
+        throw new StateStoreError('writer-unavailable', 'Agenda mutations require a Gateway writer lease');
+      }
+      sched.configureWriterFence(store.captureWriterFence);
+    }
+    return sched;
+  }
+
+  async function dispatch(request, actor, authority = null, assertAgendaWriter = null) {
     try {
       if (!isPlainObject(request)) {
         throw new StateStoreError('invalid-input', 'Control request must be a JSON object');
@@ -1584,6 +1610,7 @@ export function createControlPlane({
           const sid = params.sessionId.trim();
           const requireHostConfirmation = params.requireHostConfirmation === true;
           result = await withSessionLifecycleLock(sid, async () => {
+            assertAgendaWriter?.();
             const sess = store.getSession(sid);
             if (!sess) throw new StateStoreError('not-found', `Session not found: ${sid}`);
             assertMachineAuthorized(sess.machineId, actor, admin);
@@ -1605,6 +1632,7 @@ export function createControlPlane({
             const detachedSpecs = [];
             for (const att of activeAtts) {
               await withVenueLock(att.venueId, async () => {
+                assertAgendaWriter?.();
                 const liveAtt = store.findAttachmentForDetach({ attachmentId: att.attachmentId });
                 if (!liveAtt || liveAtt.status === 'detached') return;
                 const v = store.getVenue(liveAtt.venueId);
@@ -1623,6 +1651,7 @@ export function createControlPlane({
                       `Venue "${v.venueId}" provider is absent; retained lease and marked venue draining until runtime detach is confirmed`,
                     );
                   }
+                  assertAgendaWriter?.();
                   const detAck = await requestProviderJsonRpc({
                     service: venueSvc,
                     role: venueRole,
@@ -1631,6 +1660,7 @@ export function createControlPlane({
                     request: { op: 'venue.detach', sessionId: sid, venueId: liveAtt.venueId, leaseId: liveAtt.leaseId },
                     timeoutMs: 4000,
                   });
+                  assertAgendaWriter?.();
                   if (detAck.ok !== true) {
                     try { store.transitionVenueState(v.venueId, { state: 'draining' }); } catch {}
                     throw new StateStoreError(
@@ -1657,6 +1687,7 @@ export function createControlPlane({
             if (!latestBeforeHost || latestBeforeHost.status === 'closed') {
               throw new StateStoreError('conflict', `Session "${sid}" became closed before suspension completed`);
             }
+            assertAgendaWriter?.();
             if (detachedSpecs.length > 0) {
               store.updateSessionStatus(sid, {
                 status: latestBeforeHost.status,
@@ -1677,6 +1708,7 @@ export function createControlPlane({
                 : hostRec.service;
               const liveHostProv = listLiveProviders({ service: hostControlService, role: hostRec.role, machineId: hostRec.machineId })[0];
               if (liveHostProv) {
+                assertAgendaWriter?.();
                 const suspAck = await requestProviderJsonRpc({
                   service: hostControlService,
                   role: hostRec.role,
@@ -1698,6 +1730,7 @@ export function createControlPlane({
             if (requireHostConfirmation && !hostSuspended) {
               throw new StateStoreError('host-suspend-failed', `No live AHP Host confirmed suspension of session "${sid}"`);
             }
+            assertAgendaWriter?.();
             const latestBeforeWrite = store.getSession(sid);
             if (!latestBeforeWrite || latestBeforeWrite.status === 'closed') {
               throw new StateStoreError('conflict', `Session "${sid}" was closed concurrently and cannot transition to suspended`);
@@ -1735,6 +1768,7 @@ export function createControlPlane({
           }
           const sid = params.sessionId.trim();
           result = await withSessionLifecycleLock(sid, async () => {
+            assertAgendaWriter?.();
             const sess = store.getSession(sid);
             if (!sess) throw new StateStoreError('not-found', `Session not found: ${sid}`);
             assertMachineAuthorized(sess.machineId, actor, admin);
@@ -1765,6 +1799,7 @@ export function createControlPlane({
               throw new StateStoreError('host-unreachable', `AHP Host "${hostRec.hostId}" failed to resume session "${sid}": ${resumeAck.message || 'unknown error'}`);
             }
 
+            assertAgendaWriter?.();
             const latestBeforeWrite = store.getSession(sid);
             if (!latestBeforeWrite || latestBeforeWrite.status === 'closed') {
               throw new StateStoreError('conflict', `Session "${sid}" was closed concurrently and cannot be resumed`);
@@ -1802,6 +1837,7 @@ export function createControlPlane({
               const vid = spec.venueId;
               try {
                 const att = await withVenueLock(vid, async () => {
+                  assertAgendaWriter?.();
                   const v = store.getVenue(vid);
                   if (!v) throw new StateStoreError('not-found', `Venue not found: ${vid}`);
                   assertMachineAuthorized(v.machineId, actor, admin);
@@ -1845,6 +1881,7 @@ export function createControlPlane({
                     },
                     timeoutMs: 15_000,
                   });
+                  assertAgendaWriter?.();
                   if (ack.ok === true) return store.confirmAttachment(reserved.attachmentId);
                   if (ack.explicitRejection) {
                     try { store.detachVenue({ attachmentId: reserved.attachmentId, reason: 'resume-reattach-rejected' }); } catch {}
@@ -3187,50 +3224,33 @@ export function createControlPlane({
           break;
         }
         case 'agenda.admit': {
-          if (store.readOnly || store.standby) {
-            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing agenda mutation');
-          }
-          const sched = typeof getAgendaScheduler === 'function' ? getAgendaScheduler() : null;
-          if (!sched) throw new StateStoreError('not-found', 'Agenda scheduler is not configured on this Gateway Hub');
           if (!admin) throw new StateStoreError('forbidden', 'agenda.admit requires admin/moderator authority');
+          const sched = requireAgendaScheduler(store, true);
           result = sched.admitAgendaItem({ ...params, authorProvenance: null });
           if (!result.deduplicated) emitChange('agenda.item.admitted', { itemId: result.item.itemId, backpressure: result.backpressure });
           break;
         }
         case 'agenda.list': {
-          const sched = typeof getAgendaScheduler === 'function' ? getAgendaScheduler() : null;
-          if (!sched) throw new StateStoreError('not-found', 'Agenda scheduler is not configured on this Gateway Hub');
+          const sched = requireAgendaScheduler(store);
           result = sched.listItems(params);
           break;
         }
         case 'agenda.dispatchNext': {
-          if (store.readOnly || store.standby) {
-            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing agenda dispatch');
-          }
-          const sched = typeof getAgendaScheduler === 'function' ? getAgendaScheduler() : null;
-          if (!sched) throw new StateStoreError('not-found', 'Agenda scheduler is not configured on this Gateway Hub');
           if (!admin) throw new StateStoreError('forbidden', 'agenda.dispatchNext requires admin/scheduler authority');
-          result = await sched.dispatchNext(agendaDispatchOptions(store, actor, params));
+          const sched = requireAgendaScheduler(store, true);
+          result = await sched.dispatchNext(agendaDispatchOptions(store, actor, admin, params));
           break;
         }
         case 'agenda.preempt': {
-          if (store.readOnly || store.standby) {
-            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing agenda preempt');
-          }
-          const sched = typeof getAgendaScheduler === 'function' ? getAgendaScheduler() : null;
-          if (!sched) throw new StateStoreError('not-found', 'Agenda scheduler is not configured on this Gateway Hub');
           if (!admin) throw new StateStoreError('forbidden', 'agenda.preempt requires operator/admin authority');
-          result = await sched.requestPreempt({ itemId: params.itemId, ...agendaDispatchOptions(store, actor, params) });
+          const sched = requireAgendaScheduler(store, true);
+          result = await sched.requestPreempt({ itemId: params.itemId, ...agendaDispatchOptions(store, actor, admin, params) });
           break;
         }
         case 'agenda.complete': {
-          if (store.readOnly || store.standby) {
-            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing agenda completion');
-          }
-          const sched = typeof getAgendaScheduler === 'function' ? getAgendaScheduler() : null;
-          if (!sched) throw new StateStoreError('not-found', 'Agenda scheduler is not configured on this Gateway Hub');
-          const verifyingReview = (params.status === undefined || params.status === 'verified')
-            && sched.getItem(params.itemId)?.excludeAuthor;
+          const sched = requireAgendaScheduler(store, true);
+          const item = sched.getItem(params.itemId);
+          const verifyingReview = (params.status === undefined || params.status === 'verified') && item?.excludeAuthor;
           if (!verifyingReview && !admin) {
             throw new StateStoreError('forbidden', 'agenda.complete requires admin/scheduler authority outside review verification');
           }
@@ -3239,20 +3259,25 @@ export function createControlPlane({
             throw new StateStoreError('forbidden', 'Review evidence must come from the authenticated reviewer principal');
           }
           if (reviewer) assertMachineAuthorized(reviewer.machineId, actor, admin);
-          result = sched.completeItem({
+          const assignedWorkerId = item?.workerId ?? item?.completedWorkerId;
+          if (assignedWorkerId) {
+            const worker = agendaWorker(store, assignedWorkerId);
+            if (worker) assertMachineAuthorized(worker.machineId, actor, admin);
+            else if (actor.allowedMachines?.length && !actor.allowedMachines.includes('*')) {
+              throw new StateStoreError('forbidden', 'Cannot authorize the machine of the missing Agenda worker');
+            }
+          }
+          result = await sched.completeItem({
             ...params,
             reviewerWorker: reviewer?.status === 'active' ? reviewer : null,
             resolveAuthor: item => agendaAuthor(store, item),
+            suspendWorkerFn: worker => stopAgendaWorker(store, actor, worker),
           });
           break;
         }
         case 'agenda.budget.setCap': {
-          if (store.readOnly || store.standby) {
-            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing budget cap mutation');
-          }
-          const sched = typeof getAgendaScheduler === 'function' ? getAgendaScheduler() : null;
-          if (!sched) throw new StateStoreError('not-found', 'Agenda scheduler is not configured on this Gateway Hub');
           if (!admin) throw new StateStoreError('forbidden', 'agenda.budget.setCap requires operator/admin authority');
+          const sched = requireAgendaScheduler(store, true);
           result = sched.setBudgetCap(params);
           break;
         }

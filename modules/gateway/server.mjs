@@ -15,7 +15,7 @@ import {
 } from './state-service.mjs';
 import { createGatewayStateStore } from './state-store.mjs';
 import { createArtifactApiHandler, openArtifactStore } from './artifact-store.mjs';
-import { openAgendaScheduler } from './agenda-scheduler.mjs';
+import { AgendaSchedulerError, openAgendaScheduler } from './agenda-scheduler.mjs';
 import { createBrowserAuthHandler } from './browser-auth.mjs';
 import { createWs101SubprotocolInjector, renderObservatoryHtml } from './web-ui.mjs';
 
@@ -71,16 +71,30 @@ export function createGatewayHub({
   const resolvedAgendaPath = agendaStorePath || (agendaStatePath ? `${agendaStatePath}.agenda.sqlite` : null);
   let activeAgendaScheduler = agendaScheduler;
   let agendaUnavailable = null;
-  if (!activeAgendaScheduler && resolvedAgendaPath) {
-    try {
-      activeAgendaScheduler = openAgendaScheduler(resolvedAgendaPath);
-    } catch (error) {
-      if (error.code !== 'unsupported-schema') throw error;
-      agendaUnavailable = error;
-      reportStateError(error, { store: 'agenda' });
+  let configureAgendaDeadlines = null;
+  let stopAgendaDeadlines = null;
+  const captureAgendaWriterFence = activeStateStore?.captureWriterFence;
+  if (captureAgendaWriterFence) activeAgendaScheduler?.configureWriterFence(captureAgendaWriterFence);
+
+  function reportAgendaUnavailable(error) {
+    reportStateError(error, { store: 'agenda' });
+    if (error.code !== 'concurrent-writer') {
+      agendaUnavailable = error instanceof AgendaSchedulerError && error.code === 'unsupported-schema'
+        ? error : new AgendaSchedulerError('agenda-unavailable', 'Agenda store could not be opened; other Gateway operations remain available');
     }
   }
-  const ownsAgendaScheduler = !agendaScheduler && Boolean(activeAgendaScheduler);
+
+  function openAgendaIfWritable() {
+    if (activeAgendaScheduler || agendaUnavailable || !resolvedAgendaPath || activeStateStore?.standby || activeStateStore?.readOnly) return;
+    try {
+      activeAgendaScheduler = openAgendaScheduler(resolvedAgendaPath, { captureWriterFence: captureAgendaWriterFence });
+      configureAgendaDeadlines?.();
+    } catch (error) {
+      reportAgendaUnavailable(error);
+    }
+  }
+  openAgendaIfWritable();
+  const ownsAgendaScheduler = !agendaScheduler;
   const resolveArtifactScope = (actor) => {
     const raw = typeof actor.scopeKey === 'string' && actor.scopeKey.length > 0
       ? `scope:${actor.scopeKey}`
@@ -331,11 +345,23 @@ export function createGatewayHub({
     openHubStream,
     statePolicy,
     getAgendaScheduler: () => {
+      openAgendaIfWritable();
       if (agendaUnavailable) throw agendaUnavailable;
       return activeAgendaScheduler;
     },
   }) : null;
-  const stopAgendaDeadlines = controlPlane && activeAgendaScheduler?.configureDeadlineStop?.(controlPlane.stopExpiredAgendaWorker);
+  configureAgendaDeadlines = () => {
+    if (controlPlane?.stopExpiredAgendaWorker) {
+      try {
+        stopAgendaDeadlines = activeAgendaScheduler?.configureDeadlineStop?.(controlPlane.stopExpiredAgendaWorker);
+      } catch (error) {
+        if (ownsAgendaScheduler) activeAgendaScheduler?.close();
+        activeAgendaScheduler = null;
+        reportAgendaUnavailable(error);
+      }
+    }
+  };
+  configureAgendaDeadlines();
 
   function reportStateError(err, ctx) {
     if (err?.code === 'standby-writer') return;
@@ -1382,6 +1408,7 @@ export function createGatewayHub({
 
   // Evict dead/half-open connections promptly (teardown + destroy socket).
   const sweepTimer = setInterval(() => {
+    openAgendaIfWritable();
     const now = Date.now();
     for (const conn of [...connections.values()]) {
       if (now - conn.lastSeenMs > heartbeatTimeoutMs) {
@@ -1419,7 +1446,7 @@ export function createGatewayHub({
     server,
     stateStore: activeStateStore,
     artifactStore: activeArtifactStore,
-    agendaScheduler: activeAgendaScheduler,
+    get agendaScheduler() { return activeAgendaScheduler; },
     reconcileLivePresence,
     listProviders,
     attachStdio(readable, writable) {

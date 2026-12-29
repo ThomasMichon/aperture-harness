@@ -37,6 +37,8 @@ export const WORK_CLASSES = Object.freeze(new Set([
 
 const SAFE_ID_RE = /^[a-z0-9][a-z0-9._:/-]{0,127}$/iu;
 const TERMINAL_STATUSES = new Set(['verified', 'failed', 'canceled', 'superseded', 'parked']);
+const INTERRUPTING_STATUSES = new Set(['canceled', 'superseded', 'parked']);
+const standaloneFence = { id: Symbol('standalone'), assert() {}, run: fn => fn() };
 
 export class AgendaSchedulerError extends Error {
   constructor(code, message, detail = null) {
@@ -67,47 +69,18 @@ function assertFiniteNonNeg(val, label) {
   return n;
 }
 
+function assertIdList(values, label) {
+  if (!Array.isArray(values)) throw makeError('invalid-input', `${label} must be an array`);
+  return [...new Set(values.map(value => assertSafeId(value, label)))];
+}
+
 function tightenPrivateFile(filePath) {
   if (process.platform === 'win32' || !existsSync(filePath)) return;
   try { chmodSync(filePath, 0o600); } catch {}
 }
 
-export function openAgendaScheduler(dbPath, {
-  nowMs = () => Date.now(),
-  maxPoolWorkers = 4,
-  maxConcurrentAutopilot = 3,
-  fleetBudgetUsd = 100,
-  fleetSoftBudgetUsd = 80,
-  operatorHeadroomUsd = 5,
-  nonLlmCaps = { maxAttempts: 5, maxConcurrent: 4, maxWallClockMs: 300_000 },
-  onEvent = null,
-} = {}) {
-  const maxAttempts = assertFiniteNonNeg(nonLlmCaps.maxAttempts ?? 5, 'nonLlmCaps.maxAttempts');
-  const maxNonLlmConcurrent = assertFiniteNonNeg(nonLlmCaps.maxConcurrent ?? 4, 'nonLlmCaps.maxConcurrent');
-  const maxWallClockMs = assertFiniteNonNeg(nonLlmCaps.maxWallClockMs ?? 300_000, 'nonLlmCaps.maxWallClockMs');
-  if (!Number.isSafeInteger(maxAttempts) || !Number.isSafeInteger(maxNonLlmConcurrent)) {
-    throw makeError('invalid-input', 'Non-LLM attempt and concurrency caps must be integers');
-  }
-  const DatabaseSync = loadDatabaseSync();
-  const isMemory = dbPath === ':memory:';
-  if (!isMemory) {
-    dbPath = resolve(dbPath);
-    if (existsSync(dbPath)) {
-      const readOnly = new DatabaseSync(dbPath, { readOnly: true });
-      try {
-        const hasMeta = readOnly.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'agenda_meta'").get();
-        const version = hasMeta && readOnly.prepare("SELECT value FROM agenda_meta WHERE key = 'schemaVersion'").get();
-        if (version && Number(version.value) !== AGENDA_SCHEMA_VERSION) {
-          throw makeError('unsupported-schema', `Unsupported agenda schemaVersion ${version.value}`);
-        }
-      } finally {
-        readOnly.close();
-      }
-    }
-    mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
-  }
-  const db = new DatabaseSync(dbPath);
-  if (!isMemory) {
+function initializeDatabase(db, dbPath, nowMs, fleetBudgetUsd, fleetSoftBudgetUsd) {
+  if (dbPath !== ':memory:') {
     db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 5000;');
     tightenPrivateFile(dbPath);
   }
@@ -178,6 +151,11 @@ export function openAgendaScheduler(dbPath, {
     );
   `);
 
+  if (!db.prepare("PRAGMA table_info('wake_dedup')").all().some(column => column.name === 'accepted')) {
+    db.exec('ALTER TABLE wake_dedup ADD COLUMN accepted INTEGER NOT NULL DEFAULT 1');
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_wake_accepted_item ON wake_dedup(item_id) WHERE accepted = 1');
+
   db.prepare('INSERT OR IGNORE INTO agenda_meta (key, value) VALUES (?, ?)').run('schemaVersion', String(AGENDA_SCHEMA_VERSION));
 
   // Seed default fleet budget cap if absent.
@@ -186,11 +164,58 @@ export function openAgendaScheduler(dbPath, {
     INSERT OR IGNORE INTO budget_caps (scope_kind, scope_id, hard_limit_usd, soft_limit_usd, updated_at)
     VALUES ('fleet', 'global', ?, ?, ?)
   `).run(assertFiniteNonNeg(fleetBudgetUsd, 'fleetBudgetUsd'), assertFiniteNonNeg(fleetSoftBudgetUsd, 'fleetSoftBudgetUsd'), nowInit);
+}
+
+export function openAgendaScheduler(dbPath, {
+  nowMs = () => Date.now(),
+  maxPoolWorkers = 4,
+  maxConcurrentAutopilot = 3,
+  fleetBudgetUsd = 100,
+  fleetSoftBudgetUsd = 80,
+  operatorHeadroomUsd = 5,
+  nonLlmCaps = { maxAttempts: 5, maxConcurrent: 4, maxWallClockMs: 300_000 },
+  onEvent = null,
+  captureWriterFence = () => standaloneFence,
+} = {}) {
+  const maxAttempts = assertFiniteNonNeg(nonLlmCaps.maxAttempts ?? 5, 'nonLlmCaps.maxAttempts');
+  const maxNonLlmConcurrent = assertFiniteNonNeg(nonLlmCaps.maxConcurrent ?? 4, 'nonLlmCaps.maxConcurrent');
+  const maxWallClockMs = assertFiniteNonNeg(nonLlmCaps.maxWallClockMs ?? 300_000, 'nonLlmCaps.maxWallClockMs');
+  if (!Number.isSafeInteger(maxAttempts) || !Number.isSafeInteger(maxNonLlmConcurrent)) {
+    throw makeError('invalid-input', 'Non-LLM attempt and concurrency caps must be integers');
+  }
+  const DatabaseSync = loadDatabaseSync();
+  if (dbPath !== ':memory:') dbPath = resolve(dbPath);
+  const db = captureWriterFence().run(() => {
+    if (dbPath !== ':memory:') {
+      if (existsSync(dbPath)) {
+        const readOnly = new DatabaseSync(dbPath, { readOnly: true });
+        try {
+          const hasMeta = readOnly.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'agenda_meta'").get();
+          const version = hasMeta && readOnly.prepare("SELECT value FROM agenda_meta WHERE key = 'schemaVersion'").get();
+          if (version && Number(version.value) !== AGENDA_SCHEMA_VERSION) {
+            throw makeError('unsupported-schema', `Unsupported agenda schemaVersion ${version.value}`);
+          }
+        } finally {
+          readOnly.close();
+        }
+      }
+      mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
+    }
+    const opened = new DatabaseSync(dbPath);
+    try {
+      initializeDatabase(opened, dbPath, nowMs, fleetBudgetUsd, fleetSoftBudgetUsd);
+      return opened;
+    } catch (error) {
+      opened.close();
+      throw error;
+    }
+  });
 
   let quotaPressureLevel = 'normal'; // 'normal' | 'elevated' | 'critical'
   const currentIso = () => new Date(nowMs()).toISOString();
   // Hub is the sole execution writer. Keep in-flight Host calls outside SQLite transactions.
   const transitions = new Map();
+  let lastWriterLeaseId = null;
   let deadlineTimer = null;
   let deadlineStop = null;
   let deadlineSweep = false;
@@ -201,23 +226,28 @@ export function openAgendaScheduler(dbPath, {
     }
   };
 
-  function transaction(fn) {
-    db.exec('BEGIN IMMEDIATE');
-    try {
-      const result = fn();
-      db.exec('COMMIT');
-      return result;
-    } catch (err) {
-      db.exec('ROLLBACK');
-      throw err;
-    }
-
-    transaction(() => {
-      if (!db.prepare("PRAGMA table_info('wake_dedup')").all().some(column => column.name === 'accepted')) {
-        db.exec('ALTER TABLE wake_dedup ADD COLUMN accepted INTEGER NOT NULL DEFAULT 1');
+  function transaction(fn, fence = captureWriterFence()) {
+    return fence.run(() => {
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        if (lastWriterLeaseId !== fence.id) {
+          // A former writer cannot start a preemption after its lease ends.
+          db.exec("DELETE FROM budget_reservations WHERE status = 'preempt-held'");
+        }
+        const result = fn();
+        fence.assert();
+        db.exec('COMMIT');
+        lastWriterLeaseId = fence.id;
+        return result;
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
       }
-      db.exec('CREATE INDEX IF NOT EXISTS idx_wake_accepted_item ON wake_dedup(item_id) WHERE accepted = 1');
     });
+  }
+
+  function configureWriterFence(capture) {
+    captureWriterFence = capture;
   }
 
   function getItem(itemId) {
@@ -473,9 +503,9 @@ export function openAgendaScheduler(dbPath, {
     const safeLineage = lineageId ? assertSafeId(lineageId, 'lineageId') : safeThreadId;
     const safeRoutine = routineId ? assertSafeId(routineId, 'routineId') : null;
     const cost = assertFiniteNonNeg(estimatedCostUsd, 'estimatedCostUsd');
-    const deps = Array.isArray(dependsOn) ? [...new Set(dependsOn.map(d => assertSafeId(d, 'dependsOn')))] : [];
-    const children = Array.isArray(childIds) ? [...new Set(childIds.map(c => assertSafeId(c, 'childIds')))] : [];
-    const locks = Array.isArray(requiredVenueLocks) ? [...new Set(requiredVenueLocks.map(l => assertSafeId(l, 'requiredVenueLocks')))] : [];
+    const deps = assertIdList(dependsOn, 'dependsOn');
+    const children = assertIdList(childIds, 'childIds');
+    const locks = assertIdList(requiredVenueLocks, 'requiredVenueLocks');
 
     const nowIso = currentIso();
     const contract = {
@@ -505,8 +535,9 @@ export function openAgendaScheduler(dbPath, {
         throw makeError('dag-cycle', `Admitting "${id}" with dependsOn=[${deps.join(',')}] would introduce a dependency cycle`);
       }
       const activeAutopilot = db.prepare(
-        "SELECT COUNT(*) AS cnt FROM agenda_items WHERE mode = 'Autopilot' AND status IN ('queued', 'running', 'blocked-on-dep')",
-      ).get().cnt;
+        `SELECT COUNT(*) AS cnt FROM agenda_items WHERE mode = 'Autopilot'
+         AND status NOT IN (${[...TERMINAL_STATUSES].map(() => '?').join(', ')})`,
+      ).get(...TERMINAL_STATUSES).cnt;
       const backpressure = mode === 'Autopilot' && activeAutopilot >= maxConcurrentAutopilot;
       const wip = { backpressure, activeAutopilot, maxConcurrentAutopilot };
       if (existing) {
@@ -640,7 +671,7 @@ export function openAgendaScheduler(dbPath, {
     && a.assignmentId === b.assignmentId && a.workerId === b.workerId && a.activeReservationId === b.activeReservationId);
   const executionItems = () => [...listItems({ status: 'running' }), ...listItems({ status: 'suspended' })];
 
-  function eligibility(item, options, executions, victims = new Set()) {
+  function eligibility(item, options, executions, victims = new Set(), hold = null) {
     const { availableWorkers = [], resolveWorker = worker => worker, resolveAuthor = savedAuthor, resumeWorkerFn } = options;
     const running = executions.filter(e => e.status === 'running' && !victims.has(e.itemId));
     if (isShedUnderQuotaPressure(item.workClass)) return { reason: `shed-under-quota-pressure:${quotaPressureLevel}` };
@@ -676,9 +707,9 @@ export function openAgendaScheduler(dbPath, {
     if (isNonLlm(item) && running.filter(isNonLlm).length >= maxNonLlmConcurrent) {
       return { reason: 'non-llm-concurrency-cap-reached' };
     }
-    const budget = continuing
+    const budget = hold?.budget ?? (continuing
       ? { allowed: true, softLimitExceeded: Boolean(item.softLimitAlerts?.length), softAlerts: item.softLimitAlerts ?? [] }
-      : checkBudgetAvailability(item);
+      : checkBudgetAvailability(item));
     if (!budget.allowed) return { reason: budget.reason, blocker: 'budget', status: 'blocked-on-budget', blockedScope: budget.blockedScope, budget };
     return { worker: pick.worker, budget, continuing, author };
   }
@@ -693,17 +724,30 @@ export function openAgendaScheduler(dbPath, {
     }
   }
 
-  // The reservation, locks, and execution identity change in the same transaction.
-  function startItem(item, { worker, budget, continuing, author }) {
+  function reserveBudget(item, status, nowIso) {
+    const reservationId = `bres-${randomUUID()}`;
+    db.prepare(`
+      INSERT INTO budget_reservations (reservation_id, item_id, lineage_id, routine_id, reserved_usd, settled_usd, status, outcome, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?)
+    `).run(reservationId, item.itemId, item.lineageId, item.routineId, item.estimatedCostUsd, status, nowIso, nowIso);
+    return reservationId;
+  }
+
+  // Promote an existing hold and acquire the locks in the transaction that starts the execution.
+  function startItem(item, { worker, budget, continuing, author }, hold = null) {
     const now = nowMs();
     const nowIso = new Date(now).toISOString();
     const assignmentId = randomUUID();
-    const reservationId = continuing ? item.activeReservationId : `bres-${assignmentId}`;
-    if (!continuing) {
-      db.prepare(`
-        INSERT INTO budget_reservations (reservation_id, item_id, lineage_id, routine_id, reserved_usd, settled_usd, status, outcome, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, NULL, 'reserved', NULL, ?, ?)
-      `).run(reservationId, item.itemId, item.lineageId, item.routineId, item.estimatedCostUsd, nowIso, nowIso);
+    let reservationId = item.activeReservationId;
+    if (hold) {
+      reservationId = hold.reservationId;
+      const promoted = db.prepare(`
+        UPDATE budget_reservations SET status = 'reserved', updated_at = ?
+        WHERE reservation_id = ? AND item_id = ? AND status = 'preempt-held'
+      `).run(nowIso, reservationId, item.itemId);
+      if (promoted.changes !== 1) throw makeError('reservation-lost', 'Agenda preemption no longer owns its budget hold');
+    } else if (!continuing) {
+      reservationId = reserveBudget(item, 'reserved', nowIso);
     }
     for (const lockKey of item.requiredVenueLocks) {
       db.prepare(`
@@ -732,10 +776,11 @@ export function openAgendaScheduler(dbPath, {
     return true;
   }
 
-  async function callWorker(fn, item, reason, code) {
+  async function callWorker(fn, item, reason, code, fence) {
     if (typeof fn !== 'function') throw makeError(code, `No Host callback for ${item.workerId}`);
-    const ack = await fn({ itemId: item.itemId, workerId: item.workerId, reason });
-    if (ack === false || ack?.ok === false) throw makeError(ack?.code || code, ack?.message || `Host did not confirm ${reason}`);
+    fence.assert();
+    const ack = await fn({ itemId: item.itemId, workerId: item.workerId, reason, assertWriter: fence.assert });
+    if (ack !== true && ack?.ok !== true) throw makeError(ack?.code || code, ack?.message || `Host did not confirm ${reason}`);
   }
 
   function publishDispatch(dispatched) {
@@ -744,22 +789,22 @@ export function openAgendaScheduler(dbPath, {
     return dispatched;
   }
 
-  async function resumeDispatch(dispatched, options) {
+  async function resumeDispatch(dispatched, options, fence) {
     const { item } = dispatched;
     transitions.set(item.itemId, item.workerId);
     try {
-      await callWorker(options.resumeWorkerFn, item, 'agenda-continuation', 'resume-unconfirmed');
+      await callWorker(options.resumeWorkerFn, item, 'agenda-continuation', 'resume-unconfirmed', fence);
       dispatched.item = transaction(() => {
         const current = getItem(item.itemId);
         if (!sameExecution(current, item)) throw makeError('execution-changed', 'Agenda execution changed while resuming');
         return saveItem({ ...current, resumePending: false, updatedAt: currentIso() });
-      });
+      }, fence);
       return publishDispatch(dispatched);
     } catch (err) {
       // A lost resume acknowledgement is not proof the session is still suspended.
       try {
-        await callWorker(options.suspendWorkerFn, item, 'resume-recovery', 'suspend-unconfirmed');
-        transaction(() => suspendAssignment(item));
+        await callWorker(options.suspendWorkerFn, item, 'resume-recovery', 'suspend-unconfirmed', fence);
+        transaction(() => suspendAssignment(item), fence);
       } catch {
         emit('agenda.resume.unconfirmed', { itemId: item.itemId, workerId: item.workerId });
       }
@@ -771,6 +816,7 @@ export function openAgendaScheduler(dbPath, {
   }
 
   function dispatchNext(options = {}) {
+    const fence = captureWriterFence();
     const skipped = [];
     const result = transaction(() => {
       const executions = executionItems();
@@ -790,10 +836,10 @@ export function openAgendaScheduler(dbPath, {
         skipped.push({ itemId: item.itemId, reason, ...(blockingDeps && { blockingDeps }), ...(lockConflicts && { lockConflicts }), ...(blockedScope && { blockedScope }) });
       }
       return { dispatched: null, skipped };
-    });
+    }, fence);
     if (!result.dispatched) return result;
     if (result.dispatched.item.resumePending) {
-      return resumeDispatch(result.dispatched, options).then(dispatched => ({ dispatched, skipped }));
+      return resumeDispatch(result.dispatched, options, fence).then(dispatched => ({ dispatched, skipped }));
     }
     publishDispatch(result.dispatched);
     return result;
@@ -801,6 +847,7 @@ export function openAgendaScheduler(dbPath, {
 
   async function requestPreempt(options = {}) {
     const { itemId, suspendWorkerFn } = options;
+    const fence = captureWriterFence();
     const blocked = check => ({
       preempted: false, heldAtHead: true, blocker: check.blocker ?? check.reason,
       detail: check.blockingDeps ?? check.lockConflicts ?? check.budget,
@@ -838,8 +885,9 @@ export function openAgendaScheduler(dbPath, {
       }
       if (victims.length === 0) return { dispatched: startItem(item, check) };
       recordBlocker(item, check, true);
-      return { item: getItem(itemId), victims, workerId: check.worker.workerId };
-    });
+      const hold = check.continuing ? null : { budget: check.budget, reservationId: reserveBudget(item, 'preempt-held', currentIso()) };
+      return { item: getItem(itemId), victims, workerId: check.worker.workerId, hold };
+    }, fence);
     if (plan.done) return plan.done;
     const suspendedItems = [];
     let dispatched = plan.dispatched;
@@ -852,29 +900,37 @@ export function openAgendaScheduler(dbPath, {
             const item = getItem(itemId);
             if (!sameExecution(item, plan.item)) return null;
             const remaining = plan.victims.slice(index).filter(v => sameExecution(getItem(v.itemId), v));
-            return eligibility(item, options, executionItems(), new Set(remaining.map(v => v.itemId)));
-          });
+            return eligibility(item, options, executionItems(), new Set(remaining.map(v => v.itemId)), plan.hold);
+          }, fence);
           if (!check?.worker) break;
           if (!sameExecution(getItem(victim.itemId), victim)) continue;
-          await callWorker(suspendWorkerFn, victim, `preempted-by:${itemId}`, 'suspend-unconfirmed');
-          if (transaction(() => suspendAssignment(victim))) suspendedItems.push(victim.itemId);
+          await callWorker(suspendWorkerFn, victim, `preempted-by:${itemId}`, 'suspend-unconfirmed', fence);
+          if (transaction(() => suspendAssignment(victim), fence)) suspendedItems.push(victim.itemId);
         }
         const outcome = transaction(() => {
           const item = getItem(itemId);
           if (!sameExecution(item, plan.item)) return { reason: 'execution-changed' };
-          const check = eligibility(item, options, executionItems());
+          const check = eligibility(item, options, executionItems(), new Set(), plan.hold);
           if (!check.worker) recordBlocker(item, check, true);
-          return check.worker ? { dispatched: startItem(item, check) } : check;
-        });
+          return check.worker ? { dispatched: startItem(item, check, plan.hold) } : check;
+        }, fence);
         if (!outcome.dispatched) return { ...blocked(outcome), suspendedItems };
         dispatched = outcome.dispatched;
       } finally {
         transitions.delete(itemId);
         for (const victim of plan.victims) transitions.delete(victim.itemId);
+        if (plan.hold && !dispatched) {
+          try {
+            transaction(() => db.prepare("DELETE FROM budget_reservations WHERE reservation_id = ? AND status = 'preempt-held'")
+              .run(plan.hold.reservationId), fence);
+          } catch (error) {
+            emit('agenda.preempt.hold-unreleased', { itemId, code: error.code });
+          }
+        }
         armDeadline();
       }
     }
-    dispatched = dispatched.item.resumePending ? await resumeDispatch(dispatched, options) : publishDispatch(dispatched);
+    dispatched = dispatched.item.resumePending ? await resumeDispatch(dispatched, options, fence) : publishDispatch(dispatched);
     return { preempted: true, suspendedItems, dispatched };
   }
 
@@ -884,6 +940,7 @@ export function openAgendaScheduler(dbPath, {
       ? settleReservation({ reservationId: item.activeReservationId, actualCostUsd, outcome }) : null;
     const updated = saveItem({
       ...item, status, workerId: null, activeReservationId: null, activeSinceMs: null, resumePending: false,
+      completedWorkerId: item.workerId,
       nonLlmActiveMs: isNonLlm(item) ? elapsedMs(item, nowMs()) : 0,
       ...(reviewEvidence && { reviewEvidence }),
       updatedAt: currentIso(),
@@ -893,19 +950,38 @@ export function openAgendaScheduler(dbPath, {
 
   function completeItem({
     itemId, status = 'verified', actualCostUsd = null, outcome = 'confirmed',
-    reviewerWorker, prHeadSha, assignmentId, resolveAuthor = savedAuthor,
+    reviewerWorker, prHeadSha, assignmentId, workerId = reviewerWorker?.workerId,
+    operatorOverride = false, suspendWorkerFn, resolveAuthor = savedAuthor,
   }) {
     if (!TERMINAL_STATUSES.has(status)) {
       throw makeError('invalid-input', `Invalid completion status "${status}"`);
     }
-    const result = transaction(() => {
+    const interrupting = INTERRUPTING_STATUSES.has(status);
+    if (typeof operatorOverride !== 'boolean' || (operatorOverride && (!interrupting || assignmentId !== undefined || workerId !== undefined))) {
+      throw makeError('invalid-input', 'Operator override requires an interrupting status and cannot specify an execution assignment');
+    }
+    if (actualCostUsd !== null) assertFiniteNonNeg(actualCostUsd, 'actualCostUsd');
+    const fence = captureWriterFence();
+    const completion = transaction(() => {
       const item = getItem(itemId);
       if (!item) throw makeError('not-found', `Agenda item not found: ${itemId}`);
+      const expectedWorkerId = item.workerId ?? item.completedWorkerId;
+      const executionBound = Boolean(item.assignmentId || expectedWorkerId || item.activeReservationId);
+      if (!operatorOverride && (executionBound || assignmentId !== undefined || workerId !== undefined)
+        && (!item.assignmentId || assignmentId !== item.assignmentId || !expectedWorkerId || workerId !== expectedWorkerId)) {
+        const code = item.excludeAuthor && status === 'verified' ? 'review-evidence-required' : 'stale-assignment';
+        throw makeError(code, 'Completion must identify the current execution assignment and its worker');
+      }
       if (TERMINAL_STATUSES.has(item.status)) {
-        if (item.status === status) return { item, settlement: null, deduplicated: true };
+        if (item.status === status) return { done: { item, settlement: null, deduplicated: true } };
         throw makeError('conflict', `Cannot change terminal Agenda item "${itemId}" from ${item.status} to ${status}`);
       }
-      if (item.resumePending) throw makeError('resume-unconfirmed', `Cannot complete Agenda item "${itemId}" before resume is confirmed`);
+      if (!interrupting && item.resumePending) {
+        throw makeError('resume-unconfirmed', `Cannot complete Agenda item "${itemId}" before resume is confirmed`);
+      }
+      if (!interrupting && item.status === 'suspended') {
+        throw makeError('stale-assignment', `Cannot report an outcome for suspended Agenda item "${itemId}"`);
+      }
       let reviewEvidence;
       if (status === 'verified') {
         const children = evaluateParentCompletion(itemId);
@@ -923,10 +999,33 @@ export function openAgendaScheduler(dbPath, {
           reviewEvidence = { assignmentId, reviewerSessionId: reviewerWorker.workerId, prHeadSha };
         }
       }
-      return finishItem(item, { status, actualCostUsd, outcome, reviewEvidence });
-    });
-    armDeadline();
-    return result;
+      const result = { status, actualCostUsd, outcome, reviewEvidence };
+      if (interrupting && item.status === 'running') {
+        if (transitions.has(itemId)) throw makeError('execution-transition-in-progress', `Agenda item "${itemId}" is already changing execution state`);
+        return { item, result };
+      }
+      return { done: finishItem(item, result) };
+    }, fence);
+    if (completion.done) {
+      armDeadline();
+      return completion.done;
+    }
+    return interruptAssignment(completion, suspendWorkerFn, fence);
+  }
+
+  async function interruptAssignment({ item, result }, suspendWorkerFn, fence) {
+    transitions.set(item.itemId, item.workerId);
+    try {
+      await callWorker(suspendWorkerFn, item, `agenda-${result.status}`, 'suspend-unconfirmed', fence);
+      return transaction(() => {
+        const current = getItem(item.itemId);
+        if (!sameExecution(current, item)) throw makeError('execution-changed', 'Agenda execution changed while suspending');
+        return finishItem(current, result);
+      }, fence);
+    } finally {
+      transitions.delete(item.itemId);
+      armDeadline();
+    }
   }
 
   async function expireNonLlmWork(suspendWorkerFn = deadlineStop) {
@@ -940,13 +1039,14 @@ export function openAgendaScheduler(dbPath, {
           || !sameExecution(getItem(item.itemId), item)) continue;
         transitions.set(item.itemId, item.workerId);
         try {
-          await callWorker(suspendWorkerFn, item, 'non-llm-wall-clock-cap-reached', 'suspend-unconfirmed');
+          const fence = captureWriterFence();
+          await callWorker(suspendWorkerFn, item, 'non-llm-wall-clock-cap-reached', 'suspend-unconfirmed', fence);
           if (!closed && transaction(() => {
             const latest = getItem(item.itemId);
             if (!sameExecution(latest, item)) return false;
             finishItem(latest, { status: 'failed', outcome: 'non-llm-wall-clock-cap-reached' });
             return true;
-          })) expired.push(item.itemId);
+          }, fence)) expired.push(item.itemId);
         } catch (error) {
           retry = true;
           emit('agenda.deadline.unconfirmed', { itemId: item.itemId, workerId: item.workerId, code: error.code });
@@ -1016,16 +1116,17 @@ export function openAgendaScheduler(dbPath, {
 
   return {
     dbPath,
+    configureWriterFence,
     admitAgendaItem,
     getItem,
     listItems,
-    setBudgetCap,
+    setBudgetCap: input => transaction(() => setBudgetCap(input)),
     getAccountedSpendUsd,
     checkBudgetAvailability,
-    settleReservation,
-    reportProviderHealth,
+    settleReservation: input => transaction(() => settleReservation(input)),
+    reportProviderHealth: input => transaction(() => reportProviderHealth(input)),
     isProviderCircuitOpen,
-    setQuotaPressure,
+    setQuotaPressure: level => captureWriterFence().run(() => setQuotaPressure(level)),
     evaluateParentCompletion,
     acceptReviewEvidence,
     dispatchNext,

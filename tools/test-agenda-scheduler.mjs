@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -14,6 +14,10 @@ import { createGatewayStateStore } from '../modules/gateway/state-store.mjs';
 const worker = workerId => ({ workerId });
 const asWorker = (...ids) => ({ availableWorkers: ids.map(worker) });
 const admit = (sched, itemId, fields = {}) => sched.admitAgendaItem({ itemId, threadId: itemId, ...fields });
+const resultFor = (sched, itemId, fields = {}) => {
+  const { workerId, assignmentId } = sched.getItem(itemId);
+  return { itemId, ...(assignmentId && { workerId, assignmentId }), ...fields };
+};
 const head = 'a'.repeat(40);
 const nextHead = 'b'.repeat(40);
 const author = { authoringLineageId: 'author-lineage', authoringPrincipal: 'author', prHeadSha: head };
@@ -68,15 +72,15 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
 
       // A pending child cannot satisfy parent completion or unblock a dependent.
       assert.equal(sched.evaluateParentCompletion('parent-1').satisfied, false);
-      assert.throws(() => sched.completeItem({ itemId: 'parent-1' }), { code: 'child-success-unsatisfied' });
+      assert.throws(() => sched.completeItem(resultFor(sched, 'parent-1')), { code: 'child-success-unsatisfied' });
 
       // Complete child-1 as verified & child-2 as verified -> parent child-success predicate satisfied!
-      sched.completeItem({ itemId: 'child-1', status: 'verified', actualCostUsd: 0.5 });
+      sched.completeItem(resultFor(sched, 'child-1', { actualCostUsd: 0.5 }));
       const d3 = sched.dispatchNext({ availableWorkers: workers });
       assert.equal(d3.dispatched.item.itemId, 'child-2');
-      sched.completeItem({ itemId: 'child-2', status: 'verified', actualCostUsd: 0.5 });
+      sched.completeItem(resultFor(sched, 'child-2', { actualCostUsd: 0.5 }));
       assert.equal(sched.evaluateParentCompletion('parent-1').satisfied, true);
-      assert.equal(sched.completeItem({ itemId: 'parent-1' }).item.status, 'verified');
+      assert.equal(sched.completeItem(resultFor(sched, 'parent-1')).item.status, 'verified');
     } finally {
       sched.close();
     }
@@ -100,7 +104,7 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
       const pBlocked = await sched.requestPreempt({
         itemId: 'blocked-b',
         availableWorkers: w,
-        suspendWorkerFn: async () => { suspendCalls += 1; },
+        suspendWorkerFn: async () => { suspendCalls += 1; return true; },
       });
       assert.equal(pBlocked.preempted, false);
       assert.equal(pBlocked.blocker, 'dependency');
@@ -111,7 +115,7 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
       const pOk = await sched.requestPreempt({
         itemId: 'urgent-c',
         availableWorkers: [...w, worker('w2')],
-        suspendWorkerFn: async () => { suspendCalls += 1; },
+        suspendWorkerFn: async () => { suspendCalls += 1; return true; },
       });
       assert.equal(pOk.preempted, true);
       assert.equal(suspendCalls, 1);
@@ -211,7 +215,7 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
       assert.equal(sched.getItem('b2').status, 'blocked-on-budget');
 
       // Ambiguous outcome on b1 NEVER silently refunds its $7 reservation!
-      const comp = sched.completeItem({ itemId: 'b1', status: 'failed', actualCostUsd: 0, outcome: 'ambiguous' });
+      const comp = sched.completeItem(resultFor(sched, 'b1', { status: 'failed', actualCostUsd: 0, outcome: 'ambiguous' }));
       assert.equal(comp.settlement.settledUsd, 7);
       assert.equal(comp.settlement.refunded, false);
       assert.equal(sched.getAccountedSpendUsd('threadLineage', 'lin-x'), 7);
@@ -255,7 +259,7 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     assert.equal(sched.dispatchNext(asWorker('first')).dispatched, null);
     assert.equal(sched.dispatchNext(asWorker('first', 'second')).dispatched.worker.workerId, 'second');
     assert.equal(sched.getAccountedSpendUsd('threadLineage', 'original'), 3);
-    const completion = sched.completeItem({ itemId: 'original', actualCostUsd: 1 });
+    const completion = sched.completeItem(resultFor(sched, 'original', { actualCostUsd: 1 }));
     assert.deepEqual(admit(sched, 'original', contract).item, completion.item);
     assert.equal(sched.dispatchNext(asWorker('first')).dispatched.item.itemId, 'conflicting');
   });
@@ -269,7 +273,7 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     const victim = sched.dispatchNext(asWorker('victim-worker')).dispatched;
     let stops = 0;
     const preempt = (itemId, availableWorkers = [worker('spare')]) => sched.requestPreempt({
-      itemId, availableWorkers, suspendWorkerFn: async () => { stops += 1; },
+      itemId, availableWorkers, suspendWorkerFn: async () => { stops += 1; return true; },
     });
     assert.equal((await preempt('victim')).alreadyRunning, true);
     admit(sched, 'done');
@@ -289,10 +293,13 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     assert.deepEqual(sched.getItem('fixed'), fixed);
     assert.equal(sched.getItem('victim').workerId, 'victim-worker');
     assert.equal((await preempt('urgent')).alreadyRunning, true);
-    sched.completeItem({ itemId: 'urgent' });
+    sched.completeItem(resultFor(sched, 'urgent'));
     const continued = await sched.dispatchNext({
       ...asWorker('victim-worker'),
-      resumeWorkerFn: async ({ workerId, itemId }) => { assert.deepEqual([workerId, itemId], ['victim-worker', 'victim']); },
+      resumeWorkerFn: async ({ workerId, itemId }) => {
+        assert.deepEqual([workerId, itemId], ['victim-worker', 'victim']);
+        return true;
+      },
     });
     assert.equal(continued.dispatched.item.status, 'running');
     assert.notEqual(continued.dispatched.item.assignmentId, victim.item.assignmentId);
@@ -313,10 +320,10 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     const resumed = Promise.withResolvers();
     const preemption = attempt(() => resumed.promise);
     assert.equal((await attempt(async () => assert.fail('duplicate suspension'))).blocker, 'preempt-in-progress');
-    sched.completeItem({ itemId: 'victim' });
+    sched.completeItem(resultFor(sched, 'victim'));
     assert.equal(sched.dispatchNext(asWorker('second')).dispatched, null);
     sched.completeItem({ itemId: 'target', status: 'canceled' });
-    resumed.resolve();
+    resumed.resolve(true);
     assert.equal((await preemption).blocker, 'execution-changed');
     assert.equal(sched.getItem('victim').status, 'verified');
     assert.equal(sched.getItem('target').status, 'canceled');
@@ -335,15 +342,15 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     assert.equal(sched.dispatchNext(asWorker('spare')).skipped[0].reason, 'non-llm-concurrency-cap-reached');
     admit(sched, 'llm', { requiredVenueLocks: ['exclusive'] });
     now += 40;
-    await sched.requestPreempt({ itemId: 'llm', ...asWorker('spare'), suspendWorkerFn: async () => {} });
-    sched.completeItem({ itemId: 'llm' });
+    await sched.requestPreempt({ itemId: 'llm', ...asWorker('spare'), suspendWorkerFn: async () => true });
+    sched.completeItem(resultFor(sched, 'llm'));
     sched.close();
     now += 10_000;
     sched = openAgendaScheduler(path, config);
-    const continuation = await sched.dispatchNext({ ...asWorker('zero-worker'), resumeWorkerFn: async () => {} });
+    const continuation = await sched.dispatchNext({ ...asWorker('zero-worker'), resumeWorkerFn: async () => true });
     assert.equal(continuation.dispatched.item.nonLlmAttempts, 2);
     now += 60;
-    assert.throws(() => sched.completeItem({ itemId: 'zero' }), { code: 'non-llm-wall-clock-cap-reached' });
+    assert.throws(() => sched.completeItem(resultFor(sched, 'zero')), { code: 'non-llm-wall-clock-cap-reached' });
     assert.deepEqual(await sched.expireNonLlmWork(async () => false), []);
     assert.equal(sched.getItem('zero').status, 'running');
     assert.deepEqual(await sched.expireNonLlmWork(async () => true), ['zero']);
@@ -360,12 +367,12 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     const first = sched.dispatchNext(asWorker('first')).dispatched;
     admit(sched, 'replacement', contract);
     await sched.requestPreempt({ itemId: 'replacement', ...asWorker('second'), suspendWorkerFn: async () => true });
-    sched.completeItem({ itemId: 'replacement' });
+    sched.completeItem(resultFor(sched, 'replacement'));
     const options = { ...asWorker('first'), resumeWorkerFn: async () => false };
     await assert.rejects(sched.dispatchNext({ ...options, suspendWorkerFn: async () => true }), { code: 'resume-unconfirmed' });
     assert.equal(sched.getItem('original').status, 'suspended');
     await assert.rejects(sched.dispatchNext({ ...options, suspendWorkerFn: async () => false }), { code: 'resume-unconfirmed' });
-    assert.throws(() => sched.completeItem({ itemId: 'original', status: 'canceled' }), { code: 'resume-unconfirmed' });
+    assert.throws(() => sched.completeItem(resultFor(sched, 'original')), { code: 'resume-unconfirmed' });
     assert.equal(sched.getItem('original').activeReservationId, first.reservationId);
     admit(sched, 'conflict', contract);
     const preemption = await sched.requestPreempt({ itemId: 'conflict', ...asWorker('second'), suspendWorkerFn: async () => true });
@@ -488,6 +495,10 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     sched.dispatchNext(asWorker('first'));
     admit(sched, 'target', contract);
     assert.equal((await preempt('target')).code, 'host-suspend-failed');
+    const cancel = () => api.dispatch({
+      op: 'agenda.complete', params: { itemId: 'original', status: 'canceled', operatorOverride: true },
+    }, admin);
+    assert.equal((await cancel()).code, 'host-suspend-failed');
     hostAvailable = false;
     assert.equal((await preempt('target')).code, 'host-suspend-failed');
     assert.equal(sched.getItem('original').status, 'running');
@@ -495,8 +506,8 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     hostAvailable = true;
     hostReply = { ok: true, suspended: true };
     assert.equal((await preempt('target')).result.preempted, true);
-    sched.completeItem({ itemId: 'target' });
-    sched.completeItem({ itemId: 'original', status: 'parked' });
+    sched.completeItem(resultFor(sched, 'target'));
+    sched.completeItem(resultFor(sched, 'original', { status: 'parked' }));
     admit(sched, 'missing', contract);
     sched.dispatchNext(asWorker('missing-session'));
     admit(sched, 'new-target', contract);
@@ -504,7 +515,211 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     assert.equal(sched.getItem('missing').status, 'running');
   });
 
-  test('Hub derives Agenda from an injected state path and remains bootable without changing an incompatible DB', async t => {
+  test('Control rejects workers beyond an admin token’s machine scope before taking locks or reserving funds', async t => {
+    const store = createGatewayStateStore();
+    const sched = openAgendaScheduler(':memory:');
+    t.after(() => { sched.close(); store.close(); });
+    const api = createControlPlane({ stateStore: store, listLiveProviders: () => [], getAgendaScheduler: () => sched });
+    const actor = { principal: 'operator', roles: ['admin'], allowedMachines: ['local-host'] };
+    store.upsertSession({ sessionId: 'other-worker', machineId: 'other-host', owner: actor.principal });
+    for (const field of ['dependsOn', 'childIds', 'requiredVenueLocks']) {
+      const invalid = await api.dispatch({ op: 'agenda.admit', params: { threadId: 'invalid', [field]: 'not-a-list' } }, actor);
+      assert.equal(invalid.code, 'invalid-input');
+    }
+    admit(sched, 'restricted');
+    for (const op of ['agenda.dispatchNext', 'agenda.preempt']) {
+      const reply = await api.dispatch({
+        op, params: { itemId: 'restricted', availableWorkerIds: ['other-worker'] },
+      }, actor);
+      assert.equal(reply.code, 'forbidden');
+    }
+    assert.equal(sched.getItem('restricted').status, 'queued');
+    assert.equal(sched.getAccountedSpendUsd('fleet', 'global'), 0);
+  });
+
+  test('Preemption holds spend before calling the Host and releases unused holds on refusal', async t => {
+    const sched = openAgendaScheduler(':memory:', { fleetBudgetUsd: 8, operatorHeadroomUsd: 0 });
+    t.after(() => sched.close());
+    admit(sched, 'victim', { requiredVenueLocks: ['shared'], estimatedCostUsd: 2 });
+    sched.dispatchNext(asWorker('first'));
+    admit(sched, 'target', { requiredVenueLocks: ['shared'], estimatedCostUsd: 6 });
+    admit(sched, 'other', { estimatedCostUsd: 2 });
+    const host = Promise.withResolvers();
+    const preempt = suspendWorkerFn => sched.requestPreempt({ itemId: 'target', ...asWorker('second'), suspendWorkerFn });
+    const pending = preempt(() => host.promise);
+    assert.equal(sched.getAccountedSpendUsd('threadLineage', 'target'), 6);
+    assert.equal(sched.dispatchNext(asWorker('third')).dispatched, null);
+    host.resolve(false);
+    await assert.rejects(pending, { code: 'suspend-unconfirmed' });
+    assert.equal(sched.getAccountedSpendUsd('threadLineage', 'target'), 0);
+    const successful = await preempt(async () => {
+      assert.equal(sched.dispatchNext(asWorker('third')).dispatched, null);
+      return true;
+    });
+    assert.equal(successful.dispatched.item.itemId, 'target');
+    assert.equal(sched.getAccountedSpendUsd('fleet', 'global'), 8);
+  });
+
+  test('[os-boundary] An expired writer cannot dispatch, settle or release locks after an in-flight Host call', async t => {
+    let first;
+    let second;
+    let oldHub;
+    let newHub;
+    t.after(async () => {
+      await oldHub?.close();
+      await newHub?.close();
+      first?.close();
+      second?.close();
+    });
+    const statePath = join(scratch(t), 'state.json');
+    let clock = Date.now();
+    const config = { statePath, lockTtlMs: 9000, lockNowMs: () => clock };
+    first = createGatewayStateStore(config);
+    const verifyAuth = () => null;
+    oldHub = createGatewayHub({ stateStore: first, verifyAuth });
+    const old = oldHub.agendaScheduler;
+    admit(old, 'victim', { requiredVenueLocks: ['exclusive'], estimatedCostUsd: 3 });
+    old.dispatchNext(asWorker('first'));
+    admit(old, 'target', { requiredVenueLocks: ['exclusive'], estimatedCostUsd: 7 });
+    const host = Promise.withResolvers();
+    const pending = old.requestPreempt({
+      itemId: 'target', ...asWorker('second'), suspendWorkerFn: () => host.promise,
+    });
+    clock += 9001;
+    assert.equal(first.standby, false);
+    assert.throws(() => old.dispatchNext(asWorker('third')), { code: 'concurrent-writer' });
+    assert.throws(() => old.completeItem(resultFor(old, 'victim')), { code: 'concurrent-writer' });
+    assert.throws(() => old.setBudgetCap({ scopeKind: 'fleet', hardLimitUsd: 5 }), { code: 'concurrent-writer' });
+
+    second = createGatewayStateStore(config);
+    newHub = createGatewayHub({ stateStore: second, verifyAuth });
+    const successor = newHub.agendaScheduler;
+    assert.equal(successor.dispatchNext(asWorker('second')).dispatched, null);
+    assert.equal(successor.getAccountedSpendUsd('threadLineage', 'target'), 0);
+    host.resolve(true);
+    await assert.rejects(pending, { code: 'concurrent-writer' });
+    assert.equal(successor.getItem('victim').status, 'running');
+    assert.equal(successor.dispatchNext(asWorker('second')).dispatched, null);
+  });
+
+  test('Interrupting an execution waits for isolation; stale completions cannot settle a resumed assignment', async t => {
+    const sched = openAgendaScheduler(':memory:');
+    t.after(() => sched.close());
+    const contract = { requiredVenueLocks: ['shared'], estimatedCostUsd: 2 };
+    admit(sched, 'work', contract);
+    sched.dispatchNext(asWorker('first'));
+    const stale = resultFor(sched, 'work');
+    admit(sched, 'replacement', contract);
+    await sched.requestPreempt({ itemId: 'replacement', ...asWorker('second'), suspendWorkerFn: async () => true });
+    sched.completeItem(resultFor(sched, 'replacement'));
+    await sched.dispatchNext({ ...asWorker('first'), resumeWorkerFn: async () => true });
+    for (const status of ['verified', 'failed', 'canceled', 'superseded', 'parked']) {
+      assert.throws(() => sched.completeItem({ ...stale, status }), { code: 'stale-assignment' });
+    }
+    assert.throws(() => sched.completeItem({ itemId: 'work' }), { code: 'stale-assignment' });
+    assert.throws(() => sched.completeItem(resultFor(sched, 'work', { workerId: 'second' })), { code: 'stale-assignment' });
+    admit(sched, 'contender', contract);
+    for (const status of ['canceled', 'superseded', 'parked']) {
+      await assert.rejects(sched.completeItem(resultFor(sched, 'work', { status, suspendWorkerFn: async () => false })), { code: 'suspend-unconfirmed' });
+      assert.equal(sched.dispatchNext(asWorker('second')).dispatched, null);
+    }
+    const stopped = Promise.withResolvers();
+    const parking = sched.completeItem({ itemId: 'work', status: 'parked', operatorOverride: true, suspendWorkerFn: () => stopped.promise });
+    assert.equal(sched.dispatchNext(asWorker('second')).dispatched, null);
+    stopped.resolve(true);
+    assert.equal((await parking).item.status, 'parked');
+    assert.equal(sched.dispatchNext(asWorker('second')).dispatched.item.itemId, 'contender');
+  });
+
+  test('Agenda treats a pending Venue attachment as an unconfirmed continuation', async t => {
+    const store = createGatewayStateStore();
+    const sched = openAgendaScheduler(':memory:');
+    t.after(() => { sched.close(); store.close(); });
+    const actor = { principal: 'operator', roles: ['admin'] };
+    store.upsertHost({ hostId: 'host', machineId: 'host', service: 'ahp-host', owner: actor.principal });
+    store.upsertSession({ sessionId: 'first', owner: actor.principal, machineId: 'host', metadata: { hostId: 'host' } });
+    store.upsertVenue({ venueId: 'worktree', machineId: 'host', kind: 'dynamic', prefix: 'worktree_venue', owner: actor.principal });
+    let venueAvailable = false;
+    let attached = false;
+    const api = createControlPlane({
+      stateStore: store, getAgendaScheduler: () => sched,
+      listLiveProviders: ({ service }) => service === 'ahp-host' || venueAvailable ? [{ service, role: 'provider', machineId: 'host' }] : [],
+      openHubStream: async () => {
+        let onData;
+        return { ok: true, stream: {
+          onData: handler => { onData = handler; },
+          onClose() {},
+          end() {},
+          write: chunk => {
+            const { op } = JSON.parse(chunk);
+            if (op === 'venue.attach') attached = true;
+            onData(Buffer.from(`${JSON.stringify({ ok: true, suspended: op === 'session.suspend' })}\n`));
+          },
+        } };
+      },
+    });
+    const contract = { requiredVenueLocks: ['shared'] };
+    admit(sched, 'original', contract);
+    const assignment = sched.dispatchNext(asWorker('first')).dispatched;
+    admit(sched, 'replacement', contract);
+    await sched.requestPreempt({ itemId: 'replacement', ...asWorker('second'), suspendWorkerFn: async () => true });
+    sched.completeItem(resultFor(sched, 'replacement'));
+    store.updateSessionStatus('first', { status: 'suspended', metadata: { suspendedVenueIds: ['worktree'] } });
+    const resume = () => api.dispatch({ op: 'agenda.dispatchNext', params: { availableWorkerIds: ['first'] } }, actor);
+    assert.equal((await resume()).code, 'resume-unconfirmed');
+    assert.equal(sched.getItem('original').status, 'suspended');
+    assert.equal(attached, false);
+    venueAvailable = true;
+    const confirmed = await resume();
+    assert.equal(confirmed.result.dispatched.reservationId, assignment.reservationId);
+    assert.equal(confirmed.result.dispatched.item.resumePending, false);
+    assert.equal(attached, true);
+  });
+
+  test('Autopilot backpressure counts blocked, paused and suspended obligations, but not terminal work', async t => {
+    const sched = openAgendaScheduler(':memory:', { fleetBudgetUsd: 10, operatorHeadroomUsd: 0, maxConcurrentAutopilot: 6 });
+    t.after(() => sched.close());
+    admit(sched, 'suspended', { requiredVenueLocks: ['shared'] });
+    sched.dispatchNext(asWorker('first'));
+    admit(sched, 'replacement', { mode: 'Plan', requiredVenueLocks: ['shared'] });
+    await sched.requestPreempt({ itemId: 'replacement', ...asWorker('second'), suspendWorkerFn: async () => true });
+    admit(sched, 'blocked-budget', { estimatedCostUsd: 100, priority: 90 });
+    admit(sched, 'blocked-dep', { dependsOn: ['missing'], priority: 90 });
+    admit(sched, 'paused', { excludeAuthor: true, priority: 90 });
+    admit(sched, 'running');
+    sched.dispatchNext(asWorker('third'));
+    admit(sched, 'queued');
+    admit(sched, 'done');
+    sched.completeItem({ itemId: 'done', status: 'canceled' });
+    const result = admit(sched, 'probe');
+    assert.equal(result.activeAutopilot, 6);
+    assert.equal(result.backpressure, true);
+  });
+
+  test('[os-boundary] Opening a legacy wake table migrates existing wake digests before accepting deliveries', t => {
+    const path = join(scratch(t), 'agenda.sqlite');
+    const db = new DatabaseSync(path);
+    db.exec(`
+      CREATE TABLE wake_dedup (dedup_key TEXT PRIMARY KEY, item_id TEXT NOT NULL, progress_digest TEXT NOT NULL, seen_at TEXT NOT NULL);
+      INSERT INTO wake_dedup VALUES ('initial', 'item', 'same', '2000-01-01T00:00:00.000Z');
+    `);
+    db.close();
+    const sched = openAgendaScheduler(path);
+    try {
+      assert.equal(sched.shouldAcceptWake({ dedupKey: 'repeat', itemId: 'item', progressDigest: 'same' }).reason, 'no-progress-self-wake-suppressed');
+      assert.equal(sched.shouldAcceptWake({ dedupKey: 'progress', itemId: 'item', progressDigest: 'new' }).accepted, true);
+    } finally {
+      sched.close();
+    }
+    const current = new DatabaseSync(path, { readOnly: true });
+    try {
+      assert.ok(current.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_wake_accepted_item'").get());
+    } finally {
+      current.close();
+    }
+  });
+
+  test('[os-boundary] Hub stays bootable when the Agenda sidecar is incompatible or corrupt', async t => {
     let hub;
     let store;
     t.after(async () => {
@@ -544,5 +759,23 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     assert.deepEqual(errors, ['unsupported-schema']);
     assert.deepEqual(readFileSync(agendaPath), before);
     assert.equal(existsSync(`${agendaPath}-wal`), false);
+
+    await hub.close();
+    hub = null;
+    const corrupt = 'Not a SQLite database';
+    writeFileSync(agendaPath, corrupt);
+    hub = makeHub();
+    const corruptAddress = await hub.listen(0, '127.0.0.1');
+    const corruptUrl = `http://127.0.0.1:${corruptAddress.port}`;
+    assert.equal((await fetch(`${corruptUrl}/healthz`)).ok, true);
+    const call = op => fetch(`${corruptUrl}/api/v1/rpc`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer test-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ op, params: {} }),
+    }).then(response => response.json());
+    assert.equal((await call('machines.list')).ok, true);
+    assert.equal((await call('agenda.list')).code, 'agenda-unavailable');
+    assert.equal(errors.length, 2);
+    assert.equal(readFileSync(agendaPath, 'utf8'), corrupt);
   });
 });

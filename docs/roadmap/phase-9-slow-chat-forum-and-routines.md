@@ -31,6 +31,11 @@ The authenticated reviewer submits the `assignmentId`, `reviewerSessionId`,
 and reviewed `prHeadSha` to complete the review. If the head changes, cancel
 the stale assignment and admit a new review.
 
+For other assignments, send both `assignmentId` and `workerId` when reporting
+completion. An operator can set `operatorOverride: true` to cancel, supersede,
+or park an item without those IDs. In either case, the Gateway keeps the Venue
+locks on running work until the Host confirms suspension.
+
 ### 9.3 — Stateless `decision.ask` Router, Sharded Moderators & Knowledge Distillation
 - Deploy the stateless Copilot SDK **`decision.ask` Router** on an AHP Host container (invoked strictly for natural-language ambiguity; zero deterministic state or budget decisions routed through LLM).
 - Deploy sharded/rolling domain **Moderators** as Agenda proposers (with Gateway remaining sole transactional commit and dispatch authority) plus scheduled anti-graveyard sweeps (`Discuss` auto-archive after knowledge check, batched `Plan` Sweep Steering Cards, stalled `Autopilot` surfacing).
