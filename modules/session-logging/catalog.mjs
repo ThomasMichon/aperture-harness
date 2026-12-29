@@ -244,6 +244,11 @@ export function openSessionLogCatalog(dbPath, {
       budget_evicted_through_ts TEXT,
       updated_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS scope_usage (
+      scope_key TEXT PRIMARY KEY,
+      logical_bytes INTEGER NOT NULL
+    );
   `);
 
   if (dbPath !== ':memory:') {
@@ -411,6 +416,26 @@ export function openSessionLogCatalog(dbPath, {
       'SELECT COALESCE(SUM(LENGTH(batch_id) + LENGTH(source_id) + LENGTH(scope_key) + 256), 0) AS bytes FROM ingest_batches WHERE scope_key = ?',
     ).get(scopeKey)?.bytes || 0;
     return b + e + s + t + g + ib;
+  }
+
+  const stmtGetScopeUsage = db.prepare('SELECT logical_bytes FROM scope_usage WHERE scope_key = ?');
+  const stmtSetScopeUsage = prepWrite(`
+    INSERT INTO scope_usage (scope_key, logical_bytes) VALUES (?, ?)
+    ON CONFLICT(scope_key) DO UPDATE SET logical_bytes = excluded.logical_bytes
+  `);
+  const stmtClearScopeUsage = prepWrite('DELETE FROM scope_usage WHERE scope_key = ?');
+  const stmtClearAllScopeUsage = prepWrite('DELETE FROM scope_usage');
+
+  function getTrackedScopeBytes(scopeKey) {
+    const row = stmtGetScopeUsage.get(scopeKey);
+    if (row && Number.isFinite(Number(row.logical_bytes))) return Number(row.logical_bytes);
+    const computed = measureLogicalScopeBytes(scopeKey);
+    stmtSetScopeUsage.run(scopeKey, computed);
+    return computed;
+  }
+
+  function setTrackedScopeBytes(scopeKey, bytes) {
+    stmtSetScopeUsage.run(scopeKey, Math.max(0, Math.floor(bytes)));
   }
 
   function reclaimFreedPages() {
@@ -688,12 +713,13 @@ export function openSessionLogCatalog(dbPath, {
             accepted: false,
             reason: 'catalog-budget-exceeded',
             batchId,
-            currentBytes: measureLogicalScopeBytes(scopeKey),
+            currentBytes: getTrackedScopeBytes(scopeKey),
             estimatedIncomingBytes: exactIncomingBytes,
             maxBudgetBytes: safeMaxBudgetBytes,
           };
         }
 
+        let finalTrackedScopeBytes = getTrackedScopeBytes(scopeKey);
         if (admittedStaged.length > 0 || gapCount > 0) {
           const stmtOldestExisting = db.prepare(`
             SELECT id, ts, source_id, event_id, session_id, machine_id, event_type, outcome,
@@ -702,7 +728,7 @@ export function openSessionLogCatalog(dbPath, {
           `);
           const stmtBlobMeta = db.prepare('SELECT compressed_bytes, ref_count FROM blobs WHERE blob_hash = ? AND scope_key = ?');
           const scopeKeyLen = Buffer.byteLength(scopeKey, 'utf8');
-          let runningExistingBytes = measureLogicalScopeBytes(scopeKey);
+          let runningExistingBytes = finalTrackedScopeBytes;
           let maxCutoffTs = budgetEvictedThroughTs;
           const evictionGapBytes = scopeKeyLen + 256;
 
@@ -771,43 +797,11 @@ export function openSessionLogCatalog(dbPath, {
             runOldestFirstSelection();
           }
 
-          if (budgetEvicted > 0 || budgetDroppedStaged > 0) {
-            if (budgetEvicted > 0) stmtDelOrphanSessions.run(scopeKey);
-            stmtInsertGap.run(
-              scopeKey,
-              'catalog',
-              null,
-              'budget-evicted-events',
-              null,
-              null,
-              null,
-              `evicted=${budgetEvicted},droppedStaged=${budgetDroppedStaged}`,
-              nowIso,
-            );
-            stmtCapGaps.run(scopeKey, scopeKey);
-            stmtCapBatches.run(scopeKey, scopeKey);
-          }
-          if (maxCutoffTs && maxCutoffTs !== budgetEvictedThroughTs) {
-            stmtUpsertBudgetWatermark.run(scopeKey, maxCutoffTs, nowIso);
-            budgetEvictedThroughTs = maxCutoffTs;
-          }
-
-          if (measureLogicalScopeBytes(scopeKey) + exactIncomingBytes > safeMaxBudgetBytes) {
-            db.exec('ROLLBACK');
-            return {
-              accepted: false,
-              reason: 'catalog-budget-exceeded',
-              batchId,
-              currentBytes: measureLogicalScopeBytes(scopeKey),
-              estimatedIncomingBytes: exactIncomingBytes,
-              maxBudgetBytes: safeMaxBudgetBytes,
-            };
-          }
-
           // After logical retention selection, if the physical database file ceiling would still be
-          // exceeded, evict strictly older existing history to free pages before rejecting!
+          // exceeded, evict strictly older existing history BEFORE checking the ceiling, and ALWAYS
+          // reject if freed space is still insufficient (never bypassing rejection when budgetEvicted > 0).
           if (admittedStaged.length > 0 && safeMaxPhysicalBytes !== null && measureCatalogDiskBytes() + estimatedPhysicalDelta > safeMaxPhysicalBytes) {
-            let physicalOverage = (measureCatalogDiskBytes() + estimatedPhysicalDelta) - safeMaxPhysicalBytes;
+            const physicalOverage = (measureCatalogDiskBytes() + estimatedPhysicalDelta) - safeMaxPhysicalBytes;
             let freedForPhysical = 0;
             const newestStagedTs = admittedStaged[admittedStaged.length - 1].ev.ts;
             while (freedForPhysical < physicalOverage) {
@@ -833,17 +827,12 @@ export function openSessionLogCatalog(dbPath, {
                 }
               }
               stmtDelEventById.run(oldestExisting.id);
+              runningExistingBytes = Math.max(0, runningExistingBytes - rowBytes - freedBlobBytes);
               freedForPhysical += rowBytes + freedBlobBytes;
               if (!maxCutoffTs || oldestExisting.ts > maxCutoffTs) maxCutoffTs = oldestExisting.ts;
               budgetEvicted++;
             }
             if (freedForPhysical > 0) {
-              stmtDelOrphanSessions.run(scopeKey);
-              if (maxCutoffTs && maxCutoffTs !== budgetEvictedThroughTs) {
-                stmtUpsertBudgetWatermark.run(scopeKey, maxCutoffTs, nowIso);
-                budgetEvictedThroughTs = maxCutoffTs;
-              }
-              // Drop any staged events now at or below the raised physical eviction cutoff.
               const nextAdmitted = [];
               for (const item of admittedStaged) {
                 if (maxCutoffTs && item.ev.ts <= maxCutoffTs) {
@@ -854,8 +843,9 @@ export function openSessionLogCatalog(dbPath, {
                 }
               }
               admittedStaged = nextAdmitted;
+              exactIncomingBytes = computeStagedCost(admittedStaged);
             }
-            if (admittedStaged.length > 0 && freedForPhysical < physicalOverage && budgetEvicted === 0) {
+            if (admittedStaged.length > 0 && freedForPhysical < physicalOverage) {
               db.exec('ROLLBACK');
               return {
                 accepted: false,
@@ -866,10 +856,46 @@ export function openSessionLogCatalog(dbPath, {
               };
             }
           }
+
+          // Record transactional omission gap & watermark AFTER BOTH logical and physical eviction loops!
+          if (budgetEvicted > 0 || budgetDroppedStaged > 0) {
+            if (budgetEvicted > 0) stmtDelOrphanSessions.run(scopeKey);
+            stmtInsertGap.run(
+              scopeKey,
+              'catalog',
+              null,
+              'budget-evicted-events',
+              null,
+              null,
+              null,
+              `evicted=${budgetEvicted},droppedStaged=${budgetDroppedStaged}`,
+              nowIso,
+            );
+            runningExistingBytes += evictionGapBytes;
+            stmtCapGaps.run(scopeKey, scopeKey);
+            stmtCapBatches.run(scopeKey, scopeKey);
+          }
+          if (maxCutoffTs && maxCutoffTs !== budgetEvictedThroughTs) {
+            stmtUpsertBudgetWatermark.run(scopeKey, maxCutoffTs, nowIso);
+            budgetEvictedThroughTs = maxCutoffTs;
+          }
+
+          if (runningExistingBytes + exactIncomingBytes > safeMaxBudgetBytes) {
+            db.exec('ROLLBACK');
+            return {
+              accepted: false,
+              reason: 'catalog-budget-exceeded',
+              batchId,
+              currentBytes: runningExistingBytes,
+              estimatedIncomingBytes: exactIncomingBytes,
+              maxBudgetBytes: safeMaxBudgetBytes,
+            };
+          }
+          finalTrackedScopeBytes = runningExistingBytes + exactIncomingBytes;
         } else {
-          // Receipt-only batch (e.g. replay under a new batchId): trim oldest receipts using exact incoming receipt cost.
+          // Receipt-only batch (e.g. replay under a new batchId): trim oldest receipts using tracked per-scope bytes.
           stmtCapBatches.run(scopeKey, scopeKey);
-          while (measureLogicalScopeBytes(scopeKey) + exactIncomingBytes > safeMaxBudgetBytes) {
+          while (finalTrackedScopeBytes + exactIncomingBytes > safeMaxBudgetBytes) {
             const prevBatches = db.prepare('SELECT COUNT(*) AS cnt FROM ingest_batches WHERE scope_key = ?').get(scopeKey)?.cnt || 0;
             if (prevBatches === 0) {
               db.exec('ROLLBACK');
@@ -877,14 +903,17 @@ export function openSessionLogCatalog(dbPath, {
                 accepted: false,
                 reason: 'catalog-budget-exceeded',
                 batchId,
-                currentBytes: measureLogicalScopeBytes(scopeKey),
+                currentBytes: finalTrackedScopeBytes,
                 estimatedIncomingBytes: exactIncomingBytes,
                 maxBudgetBytes: safeMaxBudgetBytes,
               };
             }
             stmtTrimOldestReceipt.run(scopeKey);
+            finalTrackedScopeBytes = Math.max(0, finalTrackedScopeBytes - (Buffer.byteLength(scopeKey, 'utf8') + 256));
           }
+          finalTrackedScopeBytes += exactIncomingBytes;
         }
+        setTrackedScopeBytes(scopeKey, finalTrackedScopeBytes);
 
         for (const { ev, packedExcerpt } of admittedStaged) {
           let blobHash = null;
@@ -1231,6 +1260,7 @@ export function openSessionLogCatalog(dbPath, {
       stmtDelSession.run(safeScope, safeSession);
       const safeDeleteReason = sanitizeGapDetail(reason) || 'operator-delete';
       stmtUpsertTombstone.run(safeScope, safeSession, new Date(nowMs).toISOString(), safeDeleteReason);
+      stmtClearScopeUsage.run(safeScope);
       db.exec('COMMIT');
       if (deletedEvents > 0) reclaimFreedPages();
       return { deleted: true, scopeKey: safeScope, sessionId: safeSession, deletedEvents };
@@ -1295,6 +1325,8 @@ export function openSessionLogCatalog(dbPath, {
       for (const s of scopes) {
         stmtUpsertAgeWatermark.run(s, cutoffIso, nowIso);
       }
+      if (safeScope) stmtClearScopeUsage.run(safeScope);
+      else stmtClearAllScopeUsage.run();
 
       db.exec('COMMIT');
       if (expiredEvents > 0) reclaimFreedPages();

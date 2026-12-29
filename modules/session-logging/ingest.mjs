@@ -25,7 +25,7 @@ const MAX_INSPECTABLE_EXCERPT_CHARS = 65_536;
 const COMPLETE_PRIVATE_KEY_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/gu;
 const URL_PARAM_RE = /([?&#])([^=&#\s]+)=([^&#\s]+)/gu;
 const HEADER_SECRET_RE = /\b(authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token)\s*:\s*[^\r\n]+/giu;
-const QUOTED_KV_SECRET_RE = /(^|[\s,;{])(["']?)([A-Za-z0-9._%-]+)\2(\s*(?:=(?!=)|:(?!\/\/))\s*)(["'])((?:\\.|(?!\5)[^\\\r\n])*)\5/gu;
+const QUOTED_KV_SECRET_RE = /(^|[\s,;{])(["']?)([A-Za-z0-9._%-]+)\2(\s*(?:=(?!=)|:(?!\/\/))\s*)(["'])((?:\\.|(?!\5)[^\\])*)\5/gu;
 const KV_SECRET_ASSIGN_RE = /(^|[\s,;{])(["']?)([A-Za-z0-9._%-]+)\2(\s*(?:=(?!=)|:(?!\/\/))\s*)(["']?)([^,\s;}"']+)(["']?)/gu;
 const SECRET_PARAM_KEY_RE = /(?:token|secret|password|passwd|pwd|apikey|auth|authorization|credential|sig|signature|privatekey|accesskey|sessionkey|cookie)$/u;
 const SCRUB_PATTERNS = [
@@ -723,16 +723,8 @@ function reclaimOrphanedSpoolTempFiles(dirPath, nowMs) {
   return survivingTempBytes;
 }
 
-export function pruneProducerSpool(spoolDir, {
-  nowMs = Date.now(),
-  maxAgeHours = DEFAULT_PRODUCER_RETENTION_HOURS,
-  maxBytes = DEFAULT_PRODUCER_BUDGET_BYTES,
-  reserveBytes = 0,
-} = {}) {
-  const cutoffMs = nowMs - maxAgeHours * 3_600_000;
+function measureCursorDirBytes(spoolDir) {
   const cursorDir = join(spoolDir, 'cursors');
-  const tempBytes = reclaimOrphanedSpoolTempFiles(batchesDir(spoolDir), nowMs)
-    + reclaimOrphanedSpoolTempFiles(cursorDir, nowMs);
   let cursorBytes = 0;
   if (existsSync(cursorDir)) {
     for (const name of readdirSync(cursorDir)) {
@@ -743,9 +735,23 @@ export function pruneProducerSpool(spoolDir, {
       } catch { /* Ignore vanished cursor. */ }
     }
   }
+  return cursorBytes;
+}
+
+export function pruneProducerSpool(spoolDir, {
+  nowMs = Date.now(),
+  maxAgeHours = DEFAULT_PRODUCER_RETENTION_HOURS,
+  maxBytes = DEFAULT_PRODUCER_BUDGET_BYTES,
+  reserveBytes = 0,
+} = {}) {
+  const cutoffMs = nowMs - maxAgeHours * 3_600_000;
+  const cursorDir = join(spoolDir, 'cursors');
+  const tempBytes = reclaimOrphanedSpoolTempFiles(batchesDir(spoolDir), nowMs)
+    + reclaimOrphanedSpoolTempFiles(cursorDir, nowMs);
   const items = listPendingBatches(spoolDir);
-  // Account for cursor files (plus 1x atomic-write staging headroom) alongside pending batches and temp files.
-  let totalBytes = tempBytes + cursorBytes * 2 + items.reduce((s, i) => s + i.size, 0);
+  let batchBytes = items.reduce((s, i) => s + i.size, 0);
+  const computeTotalBytes = () => tempBytes + measureCursorDirBytes(spoolDir) * 2 + batchBytes;
+  let totalBytes = computeTotalBytes();
   const expiredBatchIds = [];
   const evictionGaps = [];
   const remaining = [];
@@ -756,8 +762,9 @@ export function pruneProducerSpool(spoolDir, {
         const res = recordEvictedBatchGap(spoolDir, item);
         if (res.evicted) {
           if (res.gap) evictionGaps.push(res.gap);
-          totalBytes -= item.size;
+          batchBytes -= item.size;
           expiredBatchIds.push(item.name.replace(/\.json$/u, ''));
+          totalBytes = computeTotalBytes();
         } else {
           remaining.push(item);
         }
@@ -777,8 +784,10 @@ export function pruneProducerSpool(spoolDir, {
       const res = recordEvictedBatchGap(spoolDir, item);
       if (res.evicted) {
         if (res.gap) evictionGaps.push(res.gap);
-        totalBytes -= item.size;
+        batchBytes -= item.size;
         expiredBatchIds.push(item.name.replace(/\.json$/u, ''));
+        // Refresh cursor byte accounting after each eviction write because eviction ranges grow the cursor file!
+        totalBytes = computeTotalBytes();
       }
     } catch { /* Continue checking older batches. */ }
   }
@@ -1064,21 +1073,35 @@ export function ingestSessionSourceDelta({
   };
 
   const batchPath = join(batchesDir(spoolDir), `${batchId}.json`);
-  // Measure exact pretty-printed bytes BEFORE reserve-driven pruning so an individually oversized
-  // envelope can NEVER evict existing retainable batches before being rejected!
+  // Measure exact pretty-printed bytes plus projected cursor growth and atomic-write temp headroom
+  // BEFORE reserve-driven pruning so an individually oversized write never evicts retainable batches!
   const actualEnvelopeBytes = Buffer.byteLength(`${JSON.stringify(batchEnvelope, null, 2)}\n`, 'utf8');
-  if (actualEnvelopeBytes > maxSpoolBytes) {
+  const curCursorFile = cursorPath(spoolDir, sourceId, safeScope);
+  const existingCursorSize = existsSync(curCursorFile) ? statSync(curCursorFile).size : 0;
+  const projectedCursorObj = {
+    ...cur,
+    sourceGeneration: effectiveGen,
+    byteOffset: nextOffset,
+    ...cursorIdentPatch,
+    pendingGaps: [],
+    gaps: dedupeGaps([...(cur.gaps || []), ...gaps]).slice(-200),
+  };
+  const projectedCursorBytes = Buffer.byteLength(`${JSON.stringify(projectedCursorObj, null, 2)}\n`, 'utf8');
+  const cursorGrowthReserve = Math.max(0, projectedCursorBytes - existingCursorSize) * 2;
+  // Reserve atomic-write staging headroom (1x temp file alongside final envelope) + cursor growth.
+  const admissionReserveBytes = actualEnvelopeBytes * 2 + cursorGrowthReserve;
+  if (admissionReserveBytes > maxSpoolBytes) {
     return {
       sealed: false,
       reason: 'spool-budget-exceeded',
       batchBytes: actualEnvelopeBytes,
-      spoolBytes: listPendingBatches(spoolDir).reduce((s, b) => s + b.size, 0),
+      spoolBytes: listPendingBatches(spoolDir).reduce((s, b) => s + b.size, 0) + measureCursorDirBytes(spoolDir) * 2,
       maxSpoolBytes,
       cursor: loadSourceCursor(spoolDir, sourceId, safeScope),
     };
   }
-  const pruneRes = pruneProducerSpool(spoolDir, { nowMs, maxBytes: maxSpoolBytes, reserveBytes: actualEnvelopeBytes });
-  if (pruneRes.totalBytes + actualEnvelopeBytes > maxSpoolBytes) {
+  const pruneRes = pruneProducerSpool(spoolDir, { nowMs, maxBytes: maxSpoolBytes, reserveBytes: admissionReserveBytes });
+  if (pruneRes.totalBytes + admissionReserveBytes > maxSpoolBytes) {
     return {
       sealed: false,
       reason: 'spool-budget-exceeded',
