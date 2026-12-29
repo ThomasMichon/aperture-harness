@@ -111,8 +111,9 @@ export function buildTelemetryPodSpec({
     kind: 'gateway-telemetry-pod',
     namespace,
     podName: podName || null,
-    // In pod mode, Podman requires loopback port publishing on the pod creation call, not on sibling containers.
+    // In pod mode, Podman requires loopback port publishing and userns on the pod creation call, not on sibling containers.
     podPublishPort: podName ? `${bindHostFormatted}:${grafanaPort}:3000` : null,
+    podUsernsMode: podName ? (grafanaUsernsMode || null) : null,
     network: podName ? null : effectiveNetwork,
     restart,
     endpoints: Object.freeze({
@@ -136,6 +137,7 @@ export function buildTelemetryPodSpec({
           '-storageDataPath=/victoria-metrics-data',
           `-retentionPeriod=${metricsRetentionDays}d`,
           '-httpListenAddr=:8428',
+          '-dedup.minScrapeInterval=1ms',
           '-opentelemetry.usePrometheusNaming=true',
         ]),
       }),
@@ -256,9 +258,8 @@ export function buildTelemetryPodRunArgs(spec, { configHash = computeTelemetryPo
       '--restart', spec.restart,
       ...baseLabels(gf.role),
       ...netArgs,
-      // Map rootless container UID 472 (Grafana's non-root user) to the invoking host UID so 0600 secret files stay readable and data mounts stay writable.
-      ...(gf.usernsMode ? ['--userns', gf.usernsMode] : []),
-      // Omit container-level `-p` when joining a Podman pod (port mapping is declared on the pod).
+      // Omit container-level `--userns` and `-p` when joining a Podman pod (both must be declared on the pod).
+      ...(!spec.podName && gf.usernsMode ? ['--userns', gf.usernsMode] : []),
       ...(spec.podName ? [] : ['-p', `${gf.bindHostFormatted || gf.bindHost}:${gf.port}:3000`]),
       '-v', `${gf.dataDir}:/var/lib/grafana`,
       '-v', `${gf.passwordFile}:/run/secrets/grafana_admin_password:ro`,

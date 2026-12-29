@@ -3042,23 +3042,32 @@ export function evaluateFleetPromotionGate({
     else warnings.push(sq);
   }
   let telemetryHealth = null;
-  if (telemetryEvidence && typeof telemetryEvidence === 'object' && candLower) {
-    telemetryHealth = evaluateCandidateTelemetryHealth(telemetryEvidence.records || [], {
-      candidateRevision: candLower,
-      candidateSuite: telemetryEvidence.candidateSuite ?? null,
-      candidateDigest: telemetryEvidence.candidateDigest ?? null,
-      track: telemetryEvidence.track ?? 'current',
-      minPilots: telemetryEvidence.minPilots ?? 1,
-      gaps: telemetryEvidence.gaps || [],
-      trustedPilots: telemetryEvidence.trustedPilots ?? null,
-      resolvePilotId: telemetryEvidence.resolvePilotId ?? null,
-      nowMs,
-      ...(telemetryEvidence.maxAgeMs !== undefined ? { maxAgeMs: telemetryEvidence.maxAgeMs } : {}),
-      ...(telemetryEvidence.sinceMs !== undefined ? { sinceMs: telemetryEvidence.sinceMs } : {}),
-    });
-    if (telemetryHealth.squawk?.squawking) {
-      for (const r of telemetryHealth.squawk.reasons || []) {
-        blocking.push(r);
+  if (telemetryEvidence && typeof telemetryEvidence === 'object') {
+    if (!candLower) {
+      blocking.push({
+        severity: 'block',
+        code: 'candidate-commit-required',
+        component: 'telemetry',
+        detail: 'telemetryEvidence requires a non-empty candidateCommit for exact-artifact promotion gating',
+      });
+    } else {
+      telemetryHealth = evaluateCandidateTelemetryHealth(telemetryEvidence.records || [], {
+        candidateRevision: candLower,
+        candidateSuite: telemetryEvidence.candidateSuite ?? null,
+        candidateDigest: telemetryEvidence.candidateDigest ?? null,
+        track: telemetryEvidence.track ?? 'current',
+        minPilots: telemetryEvidence.minPilots ?? 1,
+        gaps: telemetryEvidence.gaps || [],
+        trustedPilots: telemetryEvidence.trustedPilots ?? null,
+        resolvePilotId: telemetryEvidence.resolvePilotId ?? null,
+        nowMs,
+        ...(telemetryEvidence.maxAgeMs !== undefined ? { maxAgeMs: telemetryEvidence.maxAgeMs } : {}),
+        ...(telemetryEvidence.sinceMs !== undefined ? { sinceMs: telemetryEvidence.sinceMs } : {}),
+      });
+      if (telemetryHealth.squawk?.squawking) {
+        for (const r of telemetryHealth.squawk.reasons || []) {
+          blocking.push(r);
+        }
       }
     }
   }

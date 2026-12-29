@@ -423,6 +423,8 @@ export async function shipJournalBackfill({
   };
   const prevOffsets = { ...(destState.shippedOffsets || {}) };
   const prevKnownSizes = { ...(destState.knownSegmentSizes || {}) };
+  const prevNewestSeg = typeof destState.lastNewestSegment === 'string' ? destState.lastNewestSegment : null;
+  const prevMetricsAckKey = typeof destState.pendingMetricsAckKey === 'string' ? destState.pendingMetricsAckKey : null;
   const prevLoss = destState.checkpointedLoss || { droppedCount: 0, evictedSegments: 0, unreadGapCount: 0 };
 
   const segments = listLocalSegments(stateDir);
@@ -440,13 +442,15 @@ export async function shipJournalBackfill({
   if (curUnread > (prevLoss.unreadGapCount || 0)) {
     newGaps.push({ reason: 'journal-unread-gaps', delta: curUnread - (prevLoss.unreadGapCount || 0) });
   }
-  // Distinguish routine retention eviction of fully shipped segments from genuine unshipped evidence loss.
+  // Distinguish routine retention eviction of fully shipped closed segments from genuine unshipped evidence loss
+  // (including an active newest segment that could have received appends after the last ACK before eviction).
   let vanishedFullyShipped = 0;
   let vanishedUnshipped = 0;
   for (const [prevName, prevOff] of Object.entries(prevOffsets)) {
     if (!survivingNames.has(prevName)) {
       const knownSz = prevKnownSizes[prevName];
-      if (!Number.isInteger(knownSz) || prevOff < knownSz) {
+      const wasActiveSegment = prevNewestSeg !== null && prevName === prevNewestSeg;
+      if (!Number.isInteger(knownSz) || prevOff < knownSz || wasActiveSegment) {
         vanishedUnshipped++;
         newGaps.push({ segment: prevName, reason: 'missing-unshipped-segment' });
       } else {
@@ -505,10 +509,11 @@ export async function shipJournalBackfill({
         // Charge scanned bytes even when no newline is present so corrupted files cannot spin unboundedly.
         const unscanned = slice.length - pos;
         totalScannedBytes += unscanned;
-        if (pos === 0 && totalRecords === 0 && toRead >= maxBytes && startOff + slice.length < seg.size) {
+        const reachedSegmentEof = startOff + slice.length >= seg.size;
+        if (pos === 0 && totalRecords === 0 && toRead >= maxBytes && !reachedSegmentEof) {
           oversizedSegment = seg.name;
-        } else if (unscanned > 0 && (seg.name !== newestSegName || (seg.mtimeMs && seg.mtimeMs < nowMs - 60_000))) {
-          // Abandoned unterminated tail on a rotated or idle segment indicates incomplete evidence.
+        } else if (reachedSegmentEof && unscanned > 0 && (seg.name !== newestSegName || (seg.mtimeMs && seg.mtimeMs < nowMs - 60_000))) {
+          // Only report an abandoned unterminated tail when the read actually reached EOF of a rotated/idle segment.
           newGaps.push({ segment: seg.name, reason: 'unterminated-journal-tail', bytes: unscanned });
         }
         break;
@@ -598,8 +603,9 @@ export async function shipJournalBackfill({
   let rejectedMetrics = 0;
   let rejectedLogs = 0;
   const endpointGaps = [];
+  const batchRangeKey = JSON.stringify({ prevOffsets, nextOffsets });
 
-  if (metricRecords.length > 0) {
+  if (metricRecords.length > 0 && prevMetricsAckKey !== batchRangeKey) {
     const isVmJsonl = metricsFormat === 'vm-jsonl';
     const body = isVmJsonl
       ? encodeVictoriaMetricsJsonl(metricRecords, { machineId, writerId: identity.writerId })
@@ -615,6 +621,21 @@ export async function shipJournalBackfill({
     if (psGap) {
       rejectedMetrics = psGap.rejectedCount;
       endpointGaps.push(psGap);
+    }
+    // Checkpoint that metrics for this exact offset range were already accepted so a subsequent logs
+    // retry NEVER resends duplicate metric samples!
+    if (logRecords.length > 0) {
+      saveShipperState(stateDir, {
+        ...state,
+        schemaVersion: TELEMETRY_SCHEMA_VERSION,
+        destinations: {
+          ...(state.destinations || {}),
+          [destKey]: {
+            ...destState,
+            pendingMetricsAckKey: batchRangeKey,
+          },
+        },
+      });
     }
   }
 
@@ -652,6 +673,8 @@ export async function shipJournalBackfill({
         ...destState,
         shippedOffsets: nextOffsets,
         knownSegmentSizes: nextKnownSizes,
+        lastNewestSegment: newestSegName,
+        pendingMetricsAckKey: null,
         checkpointedLoss: nextCheckpointedLoss,
         pendingGaps: finalGaps,
         shippedRecords: (destState.shippedRecords || 0) + acceptedMetrics + acceptedLogs,
