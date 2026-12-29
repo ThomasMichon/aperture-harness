@@ -109,13 +109,14 @@ export function assertContainedPath(rootDir, targetPath) {
   return absTarget;
 }
 
-function defaultGitRunner(args, { cwd = null, timeoutMs = 30_000, workerIdentity = null } = {}) {
+export function defaultGitRunner(args, { cwd = null, timeoutMs = 30_000, workerIdentity = null, processBoundary = null, spawnFn = spawn } = {}) {
   const gitExe = resolveGitExecutable();
   const extraPath = gitExe !== 'git' ? [dirname(gitExe)] : [];
   return new Promise(resolveGit => {
-    const child = spawn(gitExe, args, {
+    const start = processBoundary ? processBoundary.spawnContained.bind(processBoundary) : spawnFn;
+    const child = start(gitExe, args, {
       ...(cwd ? { cwd } : {}),
-      ...(workerIdentity || {}),
+      ...(!processBoundary && workerIdentity ? workerIdentity : {}),
       env: buildCleanGitEnv(process.env, { extraPath }),
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -145,8 +146,7 @@ function defaultGitRunner(args, { cwd = null, timeoutMs = 30_000, workerIdentity
       status: timedOut ? 1 : (code ?? 1),
       stdout: Buffer.concat(outChunks).toString('utf8'),
       stderr: Buffer.concat(errChunks).toString('utf8'),
-      ...(timedOut ? { error: `git timed out after ${timeoutMs}ms` } : {}),
-      error: null,
+      error: timedOut ? `git timed out after ${timeoutMs}ms` : null,
     }));
   });
 }
@@ -233,7 +233,7 @@ export function workspaceMountRoots(realPath, mountInfo) {
   ];
 }
 
-function resolveWorkspaceLocation(path) {
+export function resolveWorkspaceLocation(path) {
   try { return { path: realpathSync(path), existing: true }; }
   catch (err) {
     if (err.code !== 'ENOENT' || dirname(path) === path) throw err;
@@ -291,6 +291,7 @@ export function createHostWorkspaceLockManager({
 } = {}) {
   const resolvedHostFenceDir = resolve(hostFenceDir || resolveHostFenceDir());
   const heldHostLocks = new Map(); // resourceKey -> { lockPath, ownerId, containmentToken }
+  const reservationGuards = new Map();
 
   function hostLockPathFor(resourceKey) {
     const physicalKey = deriveHostPhysicalLockKey(resourceKey);
@@ -357,23 +358,91 @@ export function createHostWorkspaceLockManager({
     return footprint;
   }
 
-  function reserve(resourceKey, ownerId) {
+  function tryReservationGuard(lockPath) {
+    const guard = new DatabaseSync(`${lockPath}.supervisor.sqlite`);
+    try {
+      guard.exec('PRAGMA busy_timeout = 0; BEGIN EXCLUSIVE');
+      return guard;
+    } catch (err) {
+      guard.close();
+      if (err.errcode === 5 || err.errcode === 6) return null;
+      throw err;
+    }
+  }
+
+  function reserve(resourceKey, ownerId, boundaryId = null) {
     const token = randomUUID();
     const lockPath = join(resolvedHostFenceDir, `${token.replaceAll('-', '')}.lock`);
     return withLockMutationGuard(() => {
       const footprint = assertNoOverlap(lockPath, resourceKey, { allowMissing: true });
-      writeLock(lockPath, { resourceKey, ownerId, footprint, reservationToken: token });
+      const guard = tryReservationGuard(lockPath);
+      if (!guard) throw new StateStoreError('custody-conflict', 'Workspace reservation supervisor lock is held');
+      try {
+        writeLock(lockPath, { resourceKey, ownerId, footprint, reservationToken: token, boundaryId });
+        reservationGuards.set(token, guard);
+      } catch (err) {
+        guard.close();
+        throw err;
+      }
       return { resourceKey, lockPath, token };
     });
   }
 
-  function releaseReservation(reservation) {
+  function releaseReservation(reservation, { settled = true } = {}) {
     if (!reservation) return;
+    const guard = reservationGuards.get(reservation.token);
+    if (!guard) return;
     withLockMutationGuard(() => {
-      if (readHostLock(reservation.lockPath).holder?.reservationToken === reservation.token) {
-        rmSync(reservation.lockPath, { force: true });
+      try {
+        if (settled && readHostLock(reservation.lockPath).holder?.reservationToken === reservation.token) {
+          rmSync(reservation.lockPath, { force: true });
+        } else {
+          settled = false;
+        }
+      } finally {
+        guard.close();
+        reservationGuards.delete(reservation.token);
       }
+      if (settled) rmSync(`${reservation.lockPath}.supervisor.sqlite`, { force: true });
     });
+  }
+
+  async function recoverReservations(resourceKey, recoverBoundary) {
+    if (!recoverBoundary) return;
+    const footprint = workspaceLockFootprint(resourceKey, { allowMissing: true });
+    const candidates = withLockMutationGuard(() => readdirSync(resolvedHostFenceDir)
+      .filter(name => /^[a-f0-9]{32}\.lock$/u.test(name))
+      .map(name => join(resolvedHostFenceDir, name))
+      .filter(path => {
+        const record = readHostLock(path).holder;
+        return record?.reservationToken && record.boundaryId && record.footprint
+          && workspaceLocksOverlap(footprint, record.footprint);
+      }));
+    for (const path of candidates) {
+      const claim = withLockMutationGuard(() => {
+        const record = readHostLock(path).holder;
+        if (!record?.reservationToken || !record.boundaryId || reservationGuards.has(record.reservationToken)
+            || !existsSync(`${path}.supervisor.sqlite`)) return null;
+        const guard = tryReservationGuard(path);
+        return guard ? { record, guard } : null;
+      });
+      if (!claim) continue;
+      let stopped = false;
+      try {
+        const boundary = recoverBoundary(claim.record.boundaryId);
+        if (boundary.boundaryId !== claim.record.boundaryId) throw new Error('Reservation containment identity does not match');
+        await boundary.terminateAll();
+        stopped = boundary.verifyStopped().stopped === true;
+      } finally {
+        withLockMutationGuard(() => {
+          try {
+            if (stopped && readHostLock(path).holder?.reservationToken === claim.record.reservationToken) rmSync(path, { force: true });
+            else stopped = false;
+          } finally { claim.guard.close(); }
+          if (stopped) rmSync(`${path}.supervisor.sqlite`, { force: true });
+        });
+      }
+    }
   }
 
   function acquire(resourceKey, ownerId, containmentToken, { reservation = null } = {}) {
@@ -507,6 +576,7 @@ export function createHostWorkspaceLockManager({
     hostLockPathFor,
     acquire,
     reserve,
+    recoverReservations,
     releaseReservation,
     assertTransferAllowed,
     stageTransfer,
@@ -539,6 +609,7 @@ export function createWorktreeAllocator({
   hostFenceDir = null,
   custodyScope = null,
   createProcessBoundary = createVenueProcessBoundary,
+  createProvisioningBoundary = null,
   recoverProcessBoundary = null,
   workerIdentity = null,
 } = {}) {
@@ -858,17 +929,17 @@ export function createWorktreeAllocator({
     return 'HEAD';
   }
 
-  async function cleanupCreatedWorktree(repoPath, workspace, branch) {
-    try { await runAllocatorGit(repoPath, ['worktree', 'remove', '--force', workspace]); } catch {}
-    try { await runAllocatorGit(repoPath, ['branch', '-D', branch]); } catch {}
+  async function cleanupCreatedWorktree(repoPath, workspace, branch, processBoundary) {
+    try { await runAllocatorGit(repoPath, ['worktree', 'remove', '--force', workspace], processBoundary); } catch {}
+    try { await runAllocatorGit(repoPath, ['branch', '-D', branch], processBoundary); } catch {}
   }
 
-  function runAllocatorGit(repoPath, args) {
+  function runAllocatorGit(repoPath, args, processBoundary) {
     const nullDevice = process.platform === 'win32' ? 'NUL' : '/dev/null';
     const trustedAnchor = realpathSync(repoPath);
     const trust = workerIdentity ? ['-c', `safe.directory=${trustedAnchor}`] : [];
     if (workerIdentity && /[/\\]\*$/u.test(trustedAnchor)) throw new Error('Cannot authorize a wildcard Git source anchor');
-    return gitRunner([...trust, '-c', `core.hooksPath=${nullDevice}`, '-c', 'core.fsmonitor=false', '-C', trustedAnchor, ...args], { workerIdentity });
+    return gitRunner([...trust, '-c', `core.hooksPath=${nullDevice}`, '-c', 'core.fsmonitor=false', '-C', trustedAnchor, ...args], { workerIdentity, processBoundary });
   }
 
   async function provision(req) {
@@ -967,6 +1038,7 @@ export function createWorktreeAllocator({
       let workspace = resolve(repoPath);
       let createdWorktree = false;
       let reservation = null;
+      let provisioningBoundary = null;
       let processBoundary = null;
       let custody = null;
       let runtime = null;
@@ -977,17 +1049,19 @@ export function createWorktreeAllocator({
           const requestedBase = assertContainedPath(canonicalRoot, join(canonicalRoot, repoSlug));
           const repoWorktreeBase = assertContainedPath(canonicalRoot, resolveWorkspaceLocation(requestedBase).path);
           workspace = assertContainedPath(repoWorktreeBase, join(repoWorktreeBase, `${repoSlug}-${codename}`));
+          const resourceKey = normalizeResourceKey({ kind: 'worktree', machineId, resolvedPath: workspace });
+          if (recoverProcessBoundary) await hostLockManager.recoverReservations(resourceKey, recoverProcessBoundary);
           if (lstatSync(workspace, { throwIfNoEntry: false })) {
             throw new StateStoreError('invalid-input', `Refusing pre-existing worktree destination: ${workspace}`);
           }
-          const resourceKey = normalizeResourceKey({ kind: 'worktree', machineId, resolvedPath: workspace });
-          reservation = hostLockManager.reserve(resourceKey, venueId);
+          provisioningBoundary = createProvisioningBoundary?.({ venueId });
+          reservation = hostLockManager.reserve(resourceKey, venueId, provisioningBoundary?.boundaryId);
           mkdirSync(repoWorktreeBase, { recursive: true });
           if (realpathSync(repoWorktreeBase) !== repoWorktreeBase) {
             throw new StateStoreError('invalid-input', 'Worktree base changed during provisioning');
           }
           if (workerIdentity) chownSync(repoWorktreeBase, workerIdentity.uid, workerIdentity.gid);
-          const addRes = await runAllocatorGit(repoPath, ['worktree', 'add', '-b', branch, workspace, baseRef]);
+          const addRes = await runAllocatorGit(repoPath, ['worktree', 'add', '-b', branch, workspace, baseRef], provisioningBoundary);
           if (addRes.status !== 0) {
             throw new StateStoreError(
               'git-worktree-failed',
@@ -1024,14 +1098,22 @@ export function createWorktreeAllocator({
         // Only release custody and remove worktree files when runtime + OS boundary shutdown is verified!
         if (verifiedStopped) {
           try {
-            const cleanup = createdWorktree ? () => cleanupCreatedWorktree(repoPath, workspace, branch) : null;
+            const cleanup = createdWorktree ? () => cleanupCreatedWorktree(repoPath, workspace, branch, provisioningBoundary) : null;
             if (processBoundary) await releaseWorkspaceCustody(custody, processBoundary, 'process-tree-exit', cleanup);
             else await cleanup?.();
           } catch {}
         }
         throw err;
       } finally {
-        hostLockManager.releaseReservation(reservation);
+        let settled = !provisioningBoundary;
+        try {
+          if (provisioningBoundary) {
+            await provisioningBoundary.terminateAll();
+            settled = provisioningBoundary.verifyStopped().stopped === true;
+          }
+        } finally {
+          hostLockManager.releaseReservation(reservation, { settled });
+        }
       }
 
       const record = {
@@ -1182,6 +1264,7 @@ export function createWorktreeAllocator({
         const canonicalTargetKey = existingCur?.resourceKey
           || (typeof targetResource === 'string' ? targetResource : null);
         if (canonicalTargetKey) {
+          if (recoverProcessBoundary) await hostLockManager.recoverReservations(canonicalTargetKey, recoverProcessBoundary);
           settleHostTransfer(canonicalTargetKey);
           if (existingCur?.state === 'active' && existingCur.ownerKind === 'operator'
               && existingCur.ownerId === operatorId

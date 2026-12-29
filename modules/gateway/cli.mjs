@@ -88,6 +88,11 @@ export function gatewayAuthorityWritersReady({ stateStore, relationalConfigured,
     && (!relationalConfigured || Boolean(relationalStore && !relationalStandby && !relationalStore.safeStartMode));
 }
 
+export function promoteGatewayStateWriter(stateStore, hub) {
+  stateStore.promoteToWriter();
+  hub.reconcileLivePresence();
+}
+
 function readJsonFile(filePath) {
   return readVersionedState(filePath, { label: filePath });
 }
@@ -945,6 +950,7 @@ export async function main(argv) {
       const writersReady = () => gatewayAuthorityWritersReady({
         stateStore, relationalConfigured, relationalStore, relationalStandby,
       });
+      let reportedBrokerBackup = null;
       const tryActivateAuthority = () => {
         if (authorityActivated || !writersReady()) return;
         try {
@@ -953,6 +959,12 @@ export async function main(argv) {
           hub.reconcileLivePresence();
         } catch (err) {
           console.error(JSON.stringify({ event: 'gateway-authority-activate-error', code: err?.code || 'error', message: err?.message || String(err) }));
+        } finally {
+          const backupPath = hub.writeBroker?.migrationBackupPath;
+          if (backupPath && backupPath !== reportedBrokerBackup) {
+            reportedBrokerBackup = backupPath;
+            console.log(JSON.stringify({ event: 'gateway-write-broker-migration-backup', backupPath }));
+          }
         }
       };
       tryActivateAuthority();
@@ -1071,7 +1083,7 @@ export async function main(argv) {
           }
           if (stateStore && !stateStore.closed && stateStore.standby) {
             try {
-              stateStore.promoteToWriter();
+              promoteGatewayStateWriter(stateStore, hub);
               console.log(JSON.stringify({ event: 'gateway-state-writer-promoted', generation, revision: stateStore.revision }));
             } catch (err) {
               if (err?.code !== 'concurrent-writer') {

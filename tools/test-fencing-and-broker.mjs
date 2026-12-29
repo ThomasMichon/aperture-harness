@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { EventEmitter } from 'node:events';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, rmdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, test } from 'node:test';
@@ -12,11 +13,12 @@ import {
   assertWorkspacePathSafe, buildVenueWorkerEnv, selectBoundarySafeNativeTools, startVenueRuntime,
 } from '../modules/ahp/venue-runtime.mjs';
 import { createLinuxVenueProcessBoundary, createVenueProcessBoundary } from '../modules/ahp/process-boundary.mjs';
-import { createHostWorkspaceLockManager, createWorktreeAllocator, defaultVenueCustodyPath, resolveHostFenceDir, workspaceMountRoots } from '../modules/ahp/worktree-allocator.mjs';
+import { createHostWorkspaceLockManager, createWorktreeAllocator, defaultGitRunner, defaultVenueCustodyPath, resolveHostFenceDir, workspaceMountRoots } from '../modules/ahp/worktree-allocator.mjs';
+import { reserveStandaloneWorkspace } from '../modules/ahp/cli.mjs';
 import { attestCustodyReleases, createCustodyReleaseVerifier } from '../modules/gateway/custody-attestation.mjs';
 import { createControlPlane } from '../modules/gateway/control-api.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
-import { gatewayAuthorityStorePaths, gatewayAuthorityWritersReady } from '../modules/gateway/cli.mjs';
+import { gatewayAuthorityStorePaths, gatewayAuthorityWritersReady, promoteGatewayStateWriter } from '../modules/gateway/cli.mjs';
 import { createGatewayConnector } from '../modules/gateway/connector.mjs';
 import { openRelationalGatewayStore } from '../modules/gateway/pg-state-store.mjs';
 import { createGatewayStateStore } from '../modules/gateway/state-store.mjs';
@@ -433,9 +435,35 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
       assert.equal(intent.intentId, submitted.intent.intentId);
       assert.equal(intent.payloadSha256, submitted.intent.payloadSha256);
       assert.equal(intent.payload, null);
+      const backup = new DatabaseSync(reopened.migrationBackupPath, { readOnly: true });
+      try {
+        assert.equal(backup.prepare("SELECT value FROM meta WHERE key = 'schemaVersion'").get().value, '1');
+        assert.equal(backup.prepare('SELECT intent_id FROM write_intents').get().intent_id, intent.intentId);
+        assert.equal(backup.prepare("SELECT name FROM pragma_table_info('write_intents') WHERE name = 'executor_guarded'").get(), undefined);
+      } finally { backup.close(); }
     } finally {
       reopened.close();
     }
+  });
+
+  test('schema-2 broker backup retains the committed WAL state and needs no version-3 fields', () => {
+    const dbPath = join(makeTmp('broker-wal-backup-'), 'broker.sqlite');
+    const fresh = openWriteBroker(dbPath);
+    fresh.close();
+    const v2 = new DatabaseSync(dbPath);
+    try {
+      v2.exec("ALTER TABLE write_intents DROP COLUMN executor_guarded; UPDATE meta SET value = '2' WHERE key = 'schemaVersion'; UPDATE meta SET value = '7' WHERE key = 'authorityIncarnation'");
+      assert.ok(existsSync(`${dbPath}-wal`));
+      const migrated = openWriteBroker(dbPath);
+      try {
+        const backup = new DatabaseSync(migrated.migrationBackupPath, { readOnly: true });
+        try {
+          assert.equal(backup.prepare("SELECT value FROM meta WHERE key = 'schemaVersion'").get().value, '2');
+          assert.equal(backup.prepare("SELECT value FROM meta WHERE key = 'authorityIncarnation'").get().value, '7');
+          assert.equal(backup.prepare("SELECT name FROM pragma_table_info('write_intents') WHERE name = 'executor_guarded'").get(), undefined);
+        } finally { backup.close(); }
+      } finally { migrated.close(); }
+    } finally { v2.close(); }
   });
 
   test('[os-boundary] abandoned writes recover before Hub activation only after the executor lock is released', async () => {
@@ -622,6 +650,74 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
         fence.close();
       }
     });
+
+  test('[os-boundary] standalone creation does not modify a held workspace and keeps its reservation until cleanup', () => {
+    const dir = makeTmp('standalone-reserve-');
+    const root = join(dir, 'workspace');
+    mkdirSync(root);
+    const child = join(realpathSync(root), 'unborn');
+    const hostFenceDir = join(dir, 'locks');
+    const home = createHostWorkspaceLockManager({ hostFenceDir, machineId: 'box-a' });
+    const peer = createHostWorkspaceLockManager({ hostFenceDir, machineId: 'box-b' });
+    const parentKey = normalizeResourceKey({ kind: 'worktree', machineId: 'box-a', path: root });
+    home.acquire(parentKey, 'held-venue', 'ct-held');
+    const opts = { workspace: child, machineId: 'box-b', hostLockManager: peer, venueId: 'standalone', boundaryId: 'test-boundary' };
+    assert.throws(() => reserveStandaloneWorkspace(opts), /overlaps a workspace/u);
+    assert.equal(existsSync(child), false);
+    home.release(parentKey, 'ct-held');
+    const setup = reserveStandaloneWorkspace(opts);
+    assert.ok(existsSync(child));
+    assert.throws(() => home.acquire(parentKey, 'held-venue', 'ct-held'), /overlaps a workspace/u);
+    try { rmdirSync(child); }
+    finally { peer.releaseReservation(setup.reservation); }
+    home.acquire(parentKey, 'held-venue', 'ct-held');
+    home.release(parentKey, 'ct-held');
+  });
+
+  test('[os-boundary] orphan reservation recovery requires supervisor exit and verified boundary shutdown', async () => {
+    const dir = makeTmp('orphan-reserve-');
+    const root = join(dir, 'workspace');
+    mkdirSync(root);
+    const hostFenceDir = join(dir, 'locks');
+    const parent = createHostWorkspaceLockManager({ hostFenceDir, machineId: 'allocator-a' });
+    const replacement = createHostWorkspaceLockManager({ hostFenceDir, machineId: 'allocator-b' });
+    const resourceKey = normalizeResourceKey({ kind: 'worktree', machineId: 'allocator-a', path: root });
+    const held = parent.reserve(resourceKey, 'pending-venue', 'original-boundary');
+    let live = true;
+    let stops = 0;
+    const recover = boundaryId => ({
+      boundaryId,
+      async terminateAll() { stops += 1; },
+      verifyStopped() {
+        assert.equal(boundaryId, 'original-boundary');
+        if (live) throw new Error('containment still populated');
+        return { stopped: true };
+      },
+    });
+    await replacement.recoverReservations(resourceKey, recover);
+    assert.equal(stops, 0, 'a live supervisor still owns the reservation');
+    parent.releaseReservation(held, { settled: false });
+    await assert.rejects(replacement.recoverReservations(resourceKey, recover), /still populated/u);
+    assert.throws(() => replacement.reserve(resourceKey, 'new-venue'), /overlaps a workspace/u);
+    live = false;
+    await replacement.recoverReservations(resourceKey, recover);
+    const renewed = replacement.reserve(resourceKey, 'new-venue');
+    replacement.releaseReservation(renewed);
+  });
+
+  test('Git timeout reports the reason even without stdout or stderr', async () => {
+    const child = new EventEmitter();
+    Object.assign(child, { pid: 1234, stdout: new EventEmitter(), stderr: new EventEmitter() });
+    child.kill = signal => {
+      assert.equal(signal, 'SIGKILL');
+      child.emit('close', null);
+    };
+    const keepAlive = setTimeout(() => {}, 100);
+    try {
+      const out = await defaultGitRunner(['worktree', 'add'], { timeoutMs: 15, spawnFn: () => child });
+      assert.deepEqual(out, { status: 1, stdout: '', stderr: '', error: 'git timed out after 15ms' });
+    } finally { clearTimeout(keepAlive); }
+  });
 
   test('provisioning refuses a held ancestor before creating any directories or running Git', async () => {
     const dir = makeTmp('fence-provision-overlap-');
@@ -889,7 +985,9 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
       assert.throws(() => buildWorkerCredentialEnv({}, { workspaceDir: workspace }), /Git config includes/u);
       writeFileSync(join(root, 'git-state', 'config'), '[extensions]\nworktreeConfig = true\n');
       writeFileSync(join(gitdir, 'config.worktree'), '[credential "https://example.org"]\nhelper = custom\n');
-      assert.throws(() => buildWorkerCredentialEnv({}, { workspaceDir: workspace }), /URL-scoped credential/u);
+      assert.throws(() => buildWorkerCredentialEnv({}, { workspaceDir: workspace }), /local credential helper/u);
+      writeFileSync(join(gitdir, 'config.worktree'), '[credential]\nhelper = "!example-helper example-value"\n');
+      assert.throws(() => buildWorkerCredentialEnv({}, { workspaceDir: workspace }), /local credential helper/u);
       writeFileSync(join(gitdir, 'config.worktree'), '[remote "origin"]\nurl = "https://example.org/repo.git"\n');
       assert.doesNotThrow(() => buildWorkerCredentialEnv({}, { workspaceDir: workspace }));
       assert.ok(!selectBoundarySafeNativeTools({ containerIsolated: true }).nativeCandidates.includes('grep'));
@@ -1031,6 +1129,26 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
       assert.deepEqual(broker.listIntents(), []);
     } finally {
       broker.close();
+    }
+  });
+
+  test('promoting a state writer reconciles stale presence even with no authority databases', async () => {
+    const statePath = join(makeTmp('presence-promotion-'), 'gateway.json');
+    const oldWriter = createGatewayStateStore({ statePath });
+    oldWriter.upsertMachine({ machineId: 'stale-machine', status: 'online' });
+    const successor = createGatewayStateStore({ statePath, standby: true });
+    const hub = createGatewayHub({ stateStore: successor, verifyAuth: async () => ({ ok: true }) });
+    try {
+      assert.equal(successor.getMachine('stale-machine').status, 'online');
+      oldWriter.close();
+      promoteGatewayStateWriter(successor, hub);
+      assert.equal(successor.getMachine('stale-machine').status, 'offline');
+      assert.equal(hub.resourceFence, null);
+      assert.equal(hub.writeBroker, null);
+    } finally {
+      await hub.close();
+      if (!successor.closed) successor.close();
+      if (!oldWriter.closed) oldWriter.close();
     }
   });
 

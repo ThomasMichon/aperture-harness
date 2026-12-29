@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmdirSync, statSync } from 'node:fs';
 import { hostname, homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { openStdioCommandCarrier } from '../gateway/carriers.mjs';
 import { attestCustodyReleases, readCustodyKeyFile } from '../gateway/custody-attestation.mjs';
@@ -14,8 +14,23 @@ import { startVenueRuntime } from './venue-runtime.mjs';
 import { createLinuxVenueProcessBoundary, linuxVenueContainmentOptions } from './process-boundary.mjs';
 import {
   createHostWorkspaceLockManager, createWorktreeAllocator, defaultVenueCustodyPath,
-  isRunningInOciContainer, registerWorktreeAllocatorOnGateway, resolveHostFenceDir,
+  isRunningInOciContainer, registerWorktreeAllocatorOnGateway, resolveHostFenceDir, resolveWorkspaceLocation,
 } from './worktree-allocator.mjs';
+
+export function reserveStandaloneWorkspace({ workspace, machineId, hostLockManager, venueId, boundaryId }) {
+  const location = resolveWorkspaceLocation(workspace);
+  if (location.path !== workspace) throw new Error('Standalone workspace path changed during provisioning');
+  if (location.existing) return null;
+  const resourceKey = normalizeResourceKey({ kind: 'worktree', machineId, resolvedPath: workspace });
+  const reservation = hostLockManager.reserve(resourceKey, venueId, boundaryId);
+  try {
+    const firstCreated = mkdirSync(workspace, { recursive: true });
+    return { reservation, firstCreated };
+  } catch (err) {
+    hostLockManager.releaseReservation(reservation);
+    throw err;
+  }
+}
 
 function parseArgs(argv) {
   const positional = [];
@@ -218,6 +233,7 @@ export async function main(argv) {
       custodyScope: custodyOptions.custodyScope,
       workerIdentity: { uid: custodyOptions.containment.uid, gid: custodyOptions.containment.gid },
       createProcessBoundary: () => createLinuxVenueProcessBoundary(custodyOptions.containment),
+      createProvisioningBoundary: () => createLinuxVenueProcessBoundary(custodyOptions.containment),
       recoverProcessBoundary: boundaryId => createLinuxVenueProcessBoundary({ ...custodyOptions.containment, boundaryId }),
       sources,
       async launchVenue({ venueId, prefix, workspace, repo, branch, processBoundary, isCustodyValid, custody }) {
@@ -302,9 +318,7 @@ export async function main(argv) {
     // Resolve the realpath of the workspace on the host FIRST so symlinks/junctions always collapse
     // to the exact same canonical custody key, then acquire BOTH local DB custody AND the shared
     // host-wide workspace lock used by createWorktreeAllocator().
-    const rawWorkspace = resolve(flags.workspace);
-    if (!existsSync(rawWorkspace)) mkdirSync(rawWorkspace, { recursive: true });
-    const venueWorkspace = realpathSync(rawWorkspace);
+    const venueWorkspace = resolveWorkspaceLocation(resolve(flags.workspace)).path;
     const venueId = typeof flags['venue-id'] === 'string' ? flags['venue-id']
       : `venue-${flags.prefix}-${createHash('sha256').update(venueWorkspace).digest('hex').slice(0, 12)}`;
     const standaloneFence = openResourceFence(custodyOptions.fencePath);
@@ -313,6 +327,7 @@ export async function main(argv) {
     const resource = { kind: 'worktree', machineId: effectiveMachineId, path: venueWorkspace, resolvedPath: venueWorkspace };
 
     let standaloneCustody = null;
+    let workspaceSetup = null;
     let runtime = null;
     let fenceSyncTimer = null;
     let cleanedUp = false;
@@ -348,7 +363,7 @@ export async function main(argv) {
       }
     };
 
-    const releaseAndCloseStandalone = async () => {
+    const releaseAndCloseStandalone = async ({ startupFailed = false } = {}) => {
       if (cleanedUp) return;
       cleanedUp = true;
       if (fenceSyncTimer) {
@@ -356,22 +371,35 @@ export async function main(argv) {
         fenceSyncTimer = null;
       }
       let verifiedStopped = !runtime;
+      let proofOfStop = null;
       if (runtime && typeof runtime.dispose === 'function') {
         try { await runtime.dispose(); verifiedStopped = true; } catch { verifiedStopped = false; }
       }
       try {
         await processBoundary.terminateAll();
+        if (verifiedStopped) {
+          proofOfStop = processBoundary.verifyStopped({
+            containmentToken: standaloneCustody?.containmentToken,
+            authorityIncarnation: standaloneCustody?.authorityIncarnation,
+            processGroupId: standaloneCustody?.processGroupId,
+          });
+          verifiedStopped = proofOfStop.stopped === true;
+        }
       } catch {
         verifiedStopped = false;
       }
+      if (startupFailed && verifiedStopped && workspaceSetup?.firstCreated) {
+        // Only remove empty directories created by this attempt, while the reservation is held.
+        for (let path = venueWorkspace; ; path = dirname(path)) {
+          try {
+            if (realpathSync(path) !== path) break;
+            rmdirSync(path);
+          } catch { break; }
+          if (path === workspaceSetup.firstCreated) break;
+        }
+      }
       if (standaloneCustody && verifiedStopped) {
         try {
-          const proofOfStop = processBoundary.verifyStopped({
-            containmentToken: standaloneCustody.containmentToken,
-            authorityIncarnation: standaloneCustody.authorityIncarnation,
-            processGroupId: standaloneCustody.processGroupId,
-            method: 'process-tree-exit',
-          });
           // Persist verified stop-proof outbox BEFORE committing local release so a crash or outbox
           // write failure never leaves the Hub holding an unreleasable custody token!
           standaloneFence.recordPendingHubRelease(standaloneCustody.resourceKey, proofOfStop);
@@ -386,8 +414,10 @@ export async function main(argv) {
         } catch (err) {
           log({ event: 'standalone-venue-custody-release-error', venueId, error: err?.message || String(err) });
         }
-      } else if (verifiedStopped) {
-        try { processBoundary.verifyStopped(); } catch {}
+      }
+      if (workspaceSetup) {
+        hostLockManager.releaseReservation(workspaceSetup.reservation, { settled: verifiedStopped });
+        workspaceSetup = null;
       }
       try { standaloneFence.close(); } catch {}
     };
@@ -447,6 +477,8 @@ export async function main(argv) {
       // or start a standalone Venue under a potentially stale local authority incarnation!
       await syncStandaloneWithHub();
       const resourceKey = normalizeResourceKey(resource);
+      await hostLockManager.recoverReservations(resourceKey, boundaryId =>
+        createLinuxVenueProcessBoundary({ ...custodyOptions.containment, boundaryId }));
       standaloneFence.withCustodyWriteLock(() =>
         hostLockManager.settleTransfer(resourceKey, custodyOptions.custodyScope, standaloneFence.getCustody));
       const previous = standaloneFence.getCustody(resourceKey);
@@ -462,6 +494,9 @@ export async function main(argv) {
         hostLockManager.releaseRecovered(resourceKey, previous.containmentToken);
       }
 
+      workspaceSetup = reserveStandaloneWorkspace({
+        workspace: venueWorkspace, machineId: effectiveMachineId, hostLockManager, venueId, boundaryId: processBoundary.boundaryId,
+      });
       const custodyRes = standaloneFence.acquireWriteCustody({
         resource,
         ownerId: venueId,
@@ -470,7 +505,9 @@ export async function main(argv) {
       });
       standaloneCustody = custodyRes.custody;
       try {
-        hostLockManager.acquire(standaloneCustody.resourceKey, venueId, standaloneCustody.containmentToken);
+        hostLockManager.acquire(standaloneCustody.resourceKey, venueId, standaloneCustody.containmentToken, {
+          reservation: workspaceSetup?.reservation,
+        });
       } catch (lockErr) {
         // Roll back local DB custody immediately if another allocator or standalone Venue holds the host lock!
         try {
@@ -576,8 +613,12 @@ export async function main(argv) {
         });
       }, 15_000);
       fenceSyncTimer.unref();
+      if (workspaceSetup) {
+        hostLockManager.releaseReservation(workspaceSetup.reservation);
+        workspaceSetup = null;
+      }
     } catch (startupErr) {
-      await releaseAndCloseStandalone();
+      await releaseAndCloseStandalone({ startupFailed: true });
       controlClient.close();
       await connector.close().catch(() => {});
       throw startupErr;

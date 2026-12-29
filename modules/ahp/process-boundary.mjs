@@ -70,19 +70,26 @@ export function createLinuxVenueProcessBoundary({ root, uid, gid, boundaryId = n
     }
     throw err;
   }
+  function containedArgs(command, args) {
+    if (closed) throw new Error(`Venue cgroup "${id}" is closed`);
+    return ['-ec', 'printf "%s\\n" "$$" > "$1"; uid=$2 gid=$3; shift 3; exec /usr/bin/setpriv --no-new-privs --reuid "$uid" --regid "$gid" --clear-groups --inh-caps=-all --ambient-caps=-all --bounding-set=-all -- "$@"', 'aperture-venue', procsPath, String(uid), String(gid), command, ...args];
+  }
   return {
     get boundaryId() { return id; },
     get closed() { return closed; },
     workerIdentity: { uid, gid },
     prepareWorkerDirectory(path) { fs.chownSync(path, uid, gid); },
     getLivePids,
+    spawnContained(command, args, opts) {
+      return spawn('/bin/sh', containedArgs(command, args), opts);
+    },
     createSdkConnection(RuntimeConnection, { runtimePath, baseDirectory, env }) {
       if (closed || !runtimePath || !isAbsolute(runtimePath)) {
         throw new Error('A contained Venue requires an absolute Copilot runtime executable (--runtime-executable)');
       }
       return RuntimeConnection.forSpawnedStdio({
         path: '/bin/sh',
-        args: ['-ec', 'printf "%s\\n" "$$" > "$1"; uid=$2 gid=$3; shift 3; exec /usr/bin/setpriv --no-new-privs --reuid "$uid" --regid "$gid" --clear-groups --inh-caps=-all --ambient-caps=-all --bounding-set=-all -- "$@"', 'aperture-venue', procsPath, String(uid), String(gid), runtimePath],
+        args: containedArgs(runtimePath, []),
         env,
         baseDirectory,
       });

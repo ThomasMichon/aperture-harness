@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
@@ -78,6 +78,25 @@ function tightenPrivateFile(filePath) {
   try { chmodSync(filePath, 0o600); } catch { /* Best-effort POSIX tightening. */ }
 }
 
+function snapshotBeforeMigration(dbPath, version) {
+  const parent = `${realpathSync(dbPath)}.backups`;
+  mkdirSync(parent, { recursive: true, mode: 0o700 });
+  const dir = mkdtempSync(join(parent, `schema-${version}-`));
+  const snapshot = join(dir, 'write-broker.sqlite');
+  let reader;
+  try {
+    // The migrating connection holds the writer lock. This reader copies the last
+    // committed state, including any committed pages still in the WAL.
+    reader = new DatabaseSync(dbPath, { readOnly: true });
+    reader.prepare('VACUUM INTO ?').run(snapshot);
+    tightenPrivateFile(snapshot);
+    return snapshot;
+  } catch (err) {
+    rmSync(dir, { recursive: true, force: true });
+    throw err;
+  } finally { reader?.close(); }
+}
+
 function checkGitConfig(raw, cfgPath) {
   let section = '';
   let scoped = false;
@@ -105,7 +124,10 @@ function checkGitConfig(raw, cfgPath) {
     if ((key === 'url' || key === 'pushurl') && EMBEDDED_HTTP_CREDENTIAL.test((entry[2] ?? '').replace(/"/gu, ''))) {
       throw new Error(`Refusing workspace Git config with embedded remote credentials: ${cfgPath}`);
     }
-    if (scoped && ((section === 'http' && key === 'extraheader') || (section === 'credential' && key === 'helper'))) {
+    if (section === 'credential' && key === 'helper' && !/^(?:"")?\s*(?:[#;].*)?$/u.test(entry[2] ?? '')) {
+      throw new Error(`Refusing workspace Git config with a local credential helper: ${cfgPath}`);
+    }
+    if (scoped && section === 'http' && key === 'extraheader') {
       throw new Error(`Refusing workspace Git config with URL-scoped credential/extraHeader override: ${cfgPath}`);
     }
     if (section === 'http' && key === 'extraheader' && !/^(?:"")?\s*(?:[#;].*)?$/u.test(entry[2] ?? '')) {
@@ -283,12 +305,26 @@ export function openWriteBroker(dbPath = ':memory:', {
   const db = new DatabaseSync(dbPath);
   const currentIso = () => new Date(nowMs()).toISOString();
   let handleIncarnation = 1;
+  let migrationBackupPath = null;
 
   try {
     db.exec(`
       PRAGMA journal_mode = WAL;
       PRAGMA foreign_keys = ON;
       PRAGMA busy_timeout = 5000;
+    `);
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const hasMeta = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta'").get();
+      const existingVer = hasMeta && db.prepare('SELECT value FROM meta WHERE key = ?').get('schemaVersion');
+      const priorVersion = Number(existingVer?.value);
+      if (existingVer && ![1, 2, WRITE_BROKER_SCHEMA_VERSION].includes(priorVersion)) {
+        throw new Error(`Unsupported write-broker schemaVersion ${existingVer.value}`);
+      }
+      if (dbPath !== ':memory:' && (priorVersion === 1 || priorVersion === 2)) {
+        migrationBackupPath = snapshotBeforeMigration(dbPath, priorVersion);
+      }
+      db.exec(`
 
       CREATE TABLE IF NOT EXISTS meta (
         key TEXT PRIMARY KEY,
@@ -335,26 +371,20 @@ export function openWriteBroker(dbPath = ':memory:', {
         updated_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_intents_status ON write_intents(status);
-    `);
+      `);
 
-    if (dbPath !== ':memory:') {
-      tightenPrivateFile(dbPath);
-      tightenPrivateFile(`${dbPath}-wal`);
-      tightenPrivateFile(`${dbPath}-shm`);
-    }
+      if (dbPath !== ':memory:') {
+        tightenPrivateFile(dbPath);
+        tightenPrivateFile(`${dbPath}-wal`);
+        tightenPrivateFile(`${dbPath}-shm`);
+      }
 
-    // Initialize metadata and authorityIncarnation atomically and monotonically.
-    db.exec('BEGIN IMMEDIATE');
-    try {
-      const existingVer = db.prepare('SELECT value FROM meta WHERE key = ?').get('schemaVersion');
-      if (existingVer?.value === '1' || existingVer?.value === '2') {
-        if (existingVer.value === '1') db.exec('ALTER TABLE write_intents ADD COLUMN payload_json TEXT');
+      if (priorVersion === 1 || priorVersion === 2) {
+        if (priorVersion === 1) db.exec('ALTER TABLE write_intents ADD COLUMN payload_json TEXT');
         db.exec('ALTER TABLE write_intents ADD COLUMN executor_guarded INTEGER NOT NULL DEFAULT 0');
         db.prepare('UPDATE meta SET value = ? WHERE key = ?').run(String(WRITE_BROKER_SCHEMA_VERSION), 'schemaVersion');
       } else if (!existingVer) {
         db.prepare('INSERT INTO meta (key, value) VALUES (?, ?)').run('schemaVersion', String(WRITE_BROKER_SCHEMA_VERSION));
-      } else if (Number(existingVer.value) !== WRITE_BROKER_SCHEMA_VERSION) {
-        throw new Error(`Unsupported write-broker schemaVersion ${existingVer.value}`);
       }
       const existingInc = db.prepare('SELECT value FROM meta WHERE key = ?').get('authorityIncarnation');
       const persisted = existingInc ? Number(existingInc.value) : null;
@@ -945,6 +975,7 @@ export function openWriteBroker(dbPath = ':memory:', {
     get authorityIncarnation() { return readPersistedIncarnation(); },
     get handleIncarnation() { return handleIncarnation; },
     get executorId() { return safeExecutorId; },
+    get migrationBackupPath() { return migrationBackupPath; },
     abortInFlightExecutions,
     advanceIncarnation,
     issueGrant,
