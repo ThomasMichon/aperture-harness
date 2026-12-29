@@ -1341,7 +1341,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
         const snap = await rpc('observatory.snapshot', {});
         activeSnap = snap;
         const c = snap.summary?.counts || {};
-        const onlineHosts = (snap.hosts || []).filter(h => h.status !== 'offline');
+        const onlineHosts = (snap.hosts || []).filter(h => h.status === 'online');
         const hdrHealth = document.getElementById('hdr-health');
         if (onlineHosts.length > 0 && (snap.venueSources || []).length > 0) {
           hdrHealth.textContent = onlineHosts.length + ' Host ready · ' + snap.venueSources.length + ' repos available';

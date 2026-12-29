@@ -910,6 +910,15 @@ export function createControlPlane({
           }
           const host = store.getHost(params.hostId);
           if (!host) throw new StateStoreError('not-found', `AHP Host not found: ${params.hostId}`);
+          if (typeof params.sessionId === 'string' && params.sessionId.trim()) {
+            const existingSess = store.getSession(params.sessionId.trim());
+            if (existingSess?.metadata?.pendingMigrationTargetHostId) {
+              throw new StateStoreError(
+                'conflict',
+                `Session "${existingSess.sessionId}" has an in-flight migration to "${existingSess.metadata.pendingMigrationTargetHostId}" and cannot be re-instantiated`,
+              );
+            }
+          }
           assertMachineAuthorized(host.machineId, actor, admin);
           assertOwnedOrAdmin(host, actor, admin, `host "${host.hostId}"`);
           if (host.status === 'offline' || host.status === 'draining') {
@@ -1412,6 +1421,11 @@ export function createControlPlane({
                 }
                 hostSuspended = true;
                 if (targetId === pendingMigHostId) pendingMigSuspended = true;
+              } else if (targetId === pendingMigHostId && latestBeforeHost.metadata?.migrationStateTransferred === true) {
+                throw new StateStoreError(
+                  'host-suspend-failed',
+                  `Pending migration target AHP Host "${hostRec.hostId}" is offline and cannot confirm suspension of session "${sid}"`,
+                );
               }
             }
 

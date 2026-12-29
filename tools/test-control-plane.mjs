@@ -1632,7 +1632,7 @@ test('Location-agnostic session state export/import and cross-host sessions.resu
     assert.equal(existsSync(join(dstBase, 'session-state', sid, 'stale-obsolete.txt')), false);
 
     // Control plane sessions.resume with targetHostId migrates suspended session from host-a -> host-b and reattaches Venues!
-    const store = createGatewayStateStore({ filePath: join(tmp, 'state.json') });
+    const store = createGatewayStateStore({ statePath: join(tmp, 'state.json') });
     store.upsertHost({ hostId: 'host-a', machineId: 'node-a', service: 'ahp-host', role: 'provider', status: 'online', metadata: { controlService: 'ahp-host-control' } });
     store.upsertHost({ hostId: 'host-b', machineId: 'node-b', service: 'ahp-host', role: 'provider', status: 'online', metadata: { controlService: 'ahp-host-control' } });
     store.upsertVenue({ venueId: 'v-1', machineId: 'alloc-1', kind: 'dynamic', state: 'available', prefix: 'repo_one', workspace: '/srv/wt/1', metadata: { venueService: 'venue', venueRole: 'provider' } });

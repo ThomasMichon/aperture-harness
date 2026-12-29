@@ -1009,13 +1009,14 @@ export async function startProductionAhpHost({
       s
       && s.provider === 'ahp'
       && (s.status === 'active' || s.status === 'idle' || s.status === 'starting')
+      && (!s.metadata?.pendingMigrationTargetHostId || s.metadata.pendingMigrationTargetHostId === hostId)
       && ((s.metadata?.hostId || s.machineId) === hostId || (!s.metadata?.hostId && s.machineId === machineId)),
     );
     let restored = 0;
     for (const s of candidates) {
       if (sessionCache.has(s.sessionId)) continue;
       try {
-        const rec = await resumeManagedSession(s.sessionId, { publish: true });
+        const rec = await resumeManagedSession(s.sessionId, { publish: true, checkCentralOwnership: true });
         restored += 1;
         log({ event: 'host-session-rehydrated', hostId, sessionId: s.sessionId, sessionUri: rec.sessionUri });
       } catch (err) {
