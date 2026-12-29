@@ -100,4 +100,5 @@ node tools/run-tests.mjs --tier unit
 - [Aperture Gateway Vision](visions/gateway.md)
 - [Aperture Vault Vision](visions/vault.md)
 - [Wire Protocol Specification (`aperture-gw/1`)](docs/gateway-protocol-v1.md)
+- [Self-Hosting Gateway & Fleet Setup Guide](docs/self-hosting.md)
 - [Contributing](CONTRIBUTING.md)
