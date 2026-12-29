@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { generateApertureCodename, isApertureCodename } from './codenames.mjs';
-import { evaluateRoutineEvidence } from './routines-and-inbox.mjs';
+import { evaluateRoutineEvidence, queryEmptyInbox } from './routines-and-inbox.mjs';
 import { openPipeStream } from './ssh-bridge.mjs';
 import { assertValidVenuePrefix } from './state-ahp.mjs';
 import { assertPublicSessionMetadata, isAdminActor } from './state-service.mjs';
@@ -893,7 +893,7 @@ export function createControlPlane({
   statePolicy = {},
   onEvent = null,
   getRoutinesStore = null,
-  getRoutinesRecoveryStatus = null,
+  getRoutinesStoreForInspection = getRoutinesStore,
   onRoutineTickError = null,
   getStatelessRouter = null,
   getModeratorCoordinator = null,
@@ -3915,7 +3915,7 @@ export function createControlPlane({
         }
         case 'routines.recovery.status': {
           assertFleetAdmin(actor, admin, op);
-          const recovery = getRoutinesRecoveryStatus ? getRoutinesRecoveryStatus() : getRoutinesStore?.(false)?.getRecoveryStatus();
+          const recovery = getRoutinesStoreForInspection?.(false)?.getRecoveryStatus();
           result = recovery ?? { phase: 'not-required', paused: false, occurrences: [] };
           break;
         }
@@ -3938,9 +3938,8 @@ export function createControlPlane({
           if (actor.allowedMachines?.length && !actor.allowedMachines.includes('*')) {
             throw new StateStoreError('forbidden', 'The fleet Inbox does not support machine-scoped queries');
           }
-          const rs = getRoutinesStore?.();
-          if (!rs) throw new StateStoreError('not-found', 'Routines/Inbox store is not configured on this Gateway Hub');
-          result = rs.queryInbox(params);
+          const rs = getRoutinesStoreForInspection?.(false);
+          result = rs ? rs.queryInbox(params) : queryEmptyInbox(params);
           break;
         }
         case 'inbox.answerSteeringCard': {

@@ -128,9 +128,9 @@ export function createGatewayHub({
       return null;
     }
   }
-  function getRoutinesRecoveryStatus() {
+  function getRoutinesStoreForInspection() {
     const store = getRoutinesStore(false);
-    if (store) return store.getRecoveryStatus();
+    if (store) return store;
     if (!routinesStore && !resolvedRoutinesPath) return null;
     if (!routinesStore && resolvedRoutinesPath) {
       try { statSync(resolvedRoutinesPath); }
@@ -138,7 +138,7 @@ export function createGatewayHub({
         if (err?.code === 'ENOENT') return null;
       }
     }
-    throw new StateStoreError('routines-store-unavailable', 'The routines database cannot be inspected; recovery status is unknown');
+    throw new StateStoreError('routines-store-unavailable', 'The routines database cannot be inspected');
   }
   const defaultAskDecisionHostFn = async ({ task, payload, actor = null, stateless, transcript }) => {
     const callerActor = actor || { principal: hubMachineId, roles: ['admin'] };
@@ -509,7 +509,7 @@ export function createGatewayHub({
     openHubStream,
     statePolicy,
     getRoutinesStore,
-    getRoutinesRecoveryStatus,
+    getRoutinesStoreForInspection,
     onRoutineTickError: (err, context) => reportStateError(err, { subsystem: 'routines-tick', ...context }),
     getStatelessRouter: () => activeStatelessRouter,
     getModeratorCoordinator: () => activeModeratorCoordinator,
@@ -969,7 +969,10 @@ export function createGatewayHub({
                   stateStore: activeStateStore,
                   actor,
                   policy: statePolicy,
-                  createBackup: reason => activeStateStore.createBackup(reason, { routinesStore: activeRoutinesStore, routinesStorePath: resolvedRoutinesPath }),
+                  createBackup: reason => writerAuthority.withWriterFence(() => {
+                    writerAuthority.assertWritable();
+                    return activeStateStore.createBackup(reason, { routinesStore: activeRoutinesStore, routinesStorePath: resolvedRoutinesPath });
+                  }),
                   sendData: sendStreamData,
                   closeStream: closeBuiltInStream,
                 });

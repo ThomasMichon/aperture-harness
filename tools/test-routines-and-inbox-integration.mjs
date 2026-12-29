@@ -173,9 +173,13 @@ test('[os-boundary] standby and read-only Inbox queries never initialize or migr
   const stateStore = createGatewayStateStore({ standby: true });
   const hub = createGatewayHub({ stateStore, routinesStorePath: path, verifyAuth, closeStateStore: true });
   const { conn, client } = await connect(hub);
+  const state = createGatewayStateClient({ connector: conn });
   try {
     await conn.start();
-    await assert.rejects(client.call('inbox.query'), { code: 'not-found' });
+    assert.deepEqual(await client.call('inbox.query'), {
+      lens: 'operator-inbox', snapshotRev: 0, items: [], nextCursor: null, reloadRequired: false,
+    });
+    assert.equal((await client.call('inbox.query', { cursor: 'opaque-cursor' })).reloadRequired, true);
     assert.equal(existsSync(path), false);
     assert.equal((await client.call('routines.recovery.status')).phase, 'not-required');
     const writer = openRoutinesAndInboxStore(path);
@@ -206,8 +210,10 @@ test('[os-boundary] standby and read-only Inbox queries never initialize or migr
     assert.equal(existsSync(`${path}-wal`), false);
     assert.equal(existsSync(`${path}-shm`), false);
     assert.deepEqual(readFileSync(path), before);
+    await assert.rejects(state.createBackup('standby'), { code: 'standby-writer' });
   } finally {
     await client.close();
+    await state.close();
     await conn.close();
     await hub.close();
   }
@@ -226,6 +232,7 @@ test('[os-boundary] recovery inspection rejects an existing unavailable database
     await conn.start();
     for (let i = 0; i < 2; i++) {
       await assert.rejects(client.call('routines.recovery.status'), { code: 'routines-store-unavailable' });
+      await assert.rejects(client.call('inbox.query'), { code: 'routines-store-unavailable' });
     }
     assert.ok(errors.length >= 1);
   } finally {
@@ -283,17 +290,23 @@ test('[os-boundary] live and offline backups include a restorable routines SQLit
   const { conn, client: control } = await connect(hub);
   const state = createGatewayStateClient({ connector: conn });
   let routine;
+  let occurrence;
   const confirmBackup = snapshot => {
     assert.equal(snapshot.routinesBackupPath, `${snapshot.backupPath}.routines.sqlite`);
     assert.ok(existsSync(snapshot.backupPath));
     const restored = openRoutinesAndInboxStore(snapshot.routinesBackupPath);
     try {
       assert.equal(restored.getRoutine(routine.routineId).title, 'Backup test');
+      const saved = restored.getOccurrence(occurrence.occurrenceId);
+      assert.equal(saved.sessionId, occurrence.sessionId);
+      assert.equal(saved.lastVerdict, 'not-yet');
       const [card] = restored.queryInbox({ onlySteeringCards: true }).items;
       assert.equal(card.cardId, 'card-backup');
       assert.equal(card.answered, true);
       assert.equal(restored.getRecoveryStatus().paused, true);
       assert.equal(restored.answerSteeringCard({ cardId: 'card-backup', text: 'Proceed' }).answeredBy, identity);
+      assert.equal(restored.advanceSteeringCardTriage('card-backup').nextCard, null);
+      assert.deepEqual(restored.queryInbox({ onlySteeringCards: true }).items, []);
     } finally {
       restored.close();
     }
@@ -304,6 +317,10 @@ test('[os-boundary] live and offline backups include a restorable routines SQLit
     assert.equal((await state.createBackup('before-routines')).routinesBackupPath, undefined);
     assert.equal(existsSync(dbPath), false);
     routine = await control.call('routines.register', { routineId: 'backup-test', title: 'Backup test' });
+    ({ occurrence } = await hub.routinesStore.startOccurrence({
+      routineId: routine.routineId, scheduleSlotKey: 'backup', spawnFreshSessionFn: () => ({ sessionId: 'backed-up-worker' }),
+    }));
+    await hub.routinesStore.evaluateOccurrence({ ...evidence(occurrence, 'pending'), evaluateFn: () => 'not-yet' });
     await control.call('inbox.upsert', { itemId: 'test-card', cardId: 'card-backup', kind: 'steering-card', title: 'Proceed?' });
     await control.call('inbox.answerSteeringCard', { cardId: 'card-backup', text: 'Proceed' });
     confirmBackup(await state.createBackup('live-routines'));

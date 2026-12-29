@@ -460,6 +460,7 @@ A fresh Gateway Hub starts with `Machines` online but `AHP Hosts: 0`, `Repo Sour
 
 - Register a routine with `routines.register` and supply either a stable `routineId` or an `idempotencyKey`. Use the same key and inputs to retry a registration after a lost response. Use `routineId` to update a registered routine. For a schedule, set `triggerKind` to `schedule` and supply a five-field numeric UTC `scheduleCron`, such as `0 9 * * 1-5`. The active Hub checks the current UTC minute; it does not replay past schedule slots. For an external trigger, call `routines.startOccurrence` with a stable event ID as `scheduleSlotKey`.
 - A routine admits one occurrence at a time by default. Set `maxConcurrentOccurrences` from 1 to 20 to change the limit. The Hub skips starts at capacity instead of queuing them. A completed occurrence still counts until its Host session closes.
+- If a routine has concurrent occurrences, its status reflects the remaining active work. An unresolved escalation takes precedence over running or waiting occurrences.
 - The Hub records admitted schedule slots before contacting Hosts. It dispatches new starts separately from retry work. The Hub reports start failures with the routine ID and UTC slot.
 - An occurrence runs only after its AHP Host acknowledges both session creation and the initial assignment. Set `instructions` when you register the routine. The Hub sends those instructions with the declared exit criteria. If an acknowledgment is lost, it retries on the original Host with the same session and assignment keys.
 - If you supply an `idempotencyKey` to `routines.startOccurrence`, reuse it only for the same routine and slot. The Hub rejects that key for any other occurrence.
@@ -470,7 +471,7 @@ A fresh Gateway Hub starts with `Machines` online but `AHP Hosts: 0`, `Repo Sour
 
 ### 8.4 Back Up and Restore Routine State
 
-`aperture gateway state backup` returns `backupPath` and, when the routines database exists, `routinesBackupPath`. Keep both files together. The SQLite snapshot includes committed changes without requiring a copy of the live `-wal` or `-shm` files.
+`aperture gateway state backup` returns `backupPath` and, when the routines database exists, `routinesBackupPath`. Run a live backup on the active writer, not a standby Hub. Keep both files together. The SQLite snapshot includes committed changes without requiring a copy of the live `-wal` or `-shm` files.
 
 To restore on a fresh Host, stop the Hub before copying the backup files. Copy `backupPath` to the configured central state path and `routinesBackupPath` to the same path with `.routines.sqlite` appended. Then start the Hub. Do not replace only one file from a different backup.
 

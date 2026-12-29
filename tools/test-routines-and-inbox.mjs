@@ -28,6 +28,32 @@ function start(store, routine, scheduleSlotKey) {
 }
 
 describe('Routine and Inbox regression cases', () => {
+  test('finishing an occurrence leaves the routine in the strongest remaining active state', async () => {
+    let now = Date.UTC(2026, 0, 1);
+    const store = openRoutinesAndInboxStore(':memory:', { nowMs: () => now });
+    try {
+      const routine = store.registerRoutine({ routineId: 'parallel', title: 'Parallel checks', maxConcurrentOccurrences: 3,
+        maxRemediationAttempts: 0, cannotVerifyBackoffMs: 1000 });
+      const { occurrence: first } = await start(store, routine, 'first');
+      const { occurrence: second } = await start(store, routine, 'second');
+      const { occurrence: third } = await start(store, routine, 'third');
+      const verdict = (occ, status) => store.evaluateOccurrence({
+        ...makeEvidence(occ, { status }), evaluateFn: () => status,
+      });
+      await verdict(first, 'pass');
+      assert.equal(store.getRoutine(routine.routineId).state, 'running');
+      await verdict(second, 'cannot-verify');
+      assert.equal(store.getRoutine(routine.routineId).state, 'escalated');
+      await verdict(third, 'pass');
+      assert.equal(store.getRoutine(routine.routineId).state, 'escalated');
+      now += 1000;
+      await verdict(second, 'pass');
+      assert.equal(store.getRoutine(routine.routineId).state, 'idle');
+    } finally {
+      store.close();
+    }
+  });
+
   test('registration replays treat machine permissions as a set', async () => {
     const stateStore = createGatewayStateStore();
     const routinesStore = openRoutinesAndInboxStore(':memory:');
@@ -78,6 +104,30 @@ describe('Routine and Inbox regression cases', () => {
       assert.equal(retry.started.length, 2);
     } finally {
       store.close();
+    }
+  });
+
+  test('[os-boundary] opening an older routines database repairs a stale aggregate state', async t => {
+    const path = fixtureDb(t);
+    const store = openRoutinesAndInboxStore(path);
+    try {
+      const routine = store.registerRoutine({ routineId: 'older-aggregate', title: 'Older aggregate' });
+      await start(store, routine, 'running-slot');
+    } finally {
+      store.close();
+    }
+    const raw = new DatabaseSync(path);
+    try {
+      raw.exec(`UPDATE routines SET state = 'idle', doc_json = json_set(doc_json, '$.state', 'idle');
+        DELETE FROM routines_meta WHERE key = 'routineAggregateReady';`);
+    } finally {
+      raw.close();
+    }
+    const reopened = openRoutinesAndInboxStore(path);
+    try {
+      assert.equal(reopened.getRoutine('older-aggregate').state, 'running');
+    } finally {
+      reopened.close();
     }
   });
 
@@ -598,7 +648,7 @@ describe('Routine and Inbox regression cases', () => {
     }
   });
 
-  test('evaluations serialize, recheck terminal state across SQLite connections, and remember nonconsecutive evidence', async t => {
+  test('[os-boundary] evaluations serialize, recheck terminal state across SQLite connections, and remember nonconsecutive evidence', async t => {
     const path = fixtureDb(t);
     const store = openRoutinesAndInboxStore(path);
     const peer = openRoutinesAndInboxStore(path);
@@ -1084,7 +1134,7 @@ describe('Phase 9.4 Automated Routines, 4-State Evaluators & Prioritized Slow-Ch
       });
       assert.equal(ok.verdict, 'pass');
       assert.equal(ok.occurrence.state, 'completed');
-      assert.equal(store.getRoutine(rtn.routineId).state, 'idle');
+      assert.equal(store.getRoutine(rtn.routineId).state, 'escalated');
       assert.equal(store.queryInbox({ lens: 'operator-inbox' }).items.some(i => i.doc.occurrenceId === occ2.occurrenceId), false);
       assert.equal(store.queryInbox({ lens: 'automated-routines' }).items.find(i => i.doc.occurrenceId === occ2.occurrenceId).statusChip, 'Completed');
       assert.equal(store.queryInbox({ lens: 'automated-routines', cursor: pageBefore.nextCursor }).reloadRequired, true);

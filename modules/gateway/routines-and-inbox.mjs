@@ -46,6 +46,14 @@ export const FORUM_LENSES = Object.freeze(new Set([
   'operator-inbox', 'automated-routines', 'global-agenda', 'fleet-topology',
 ]));
 
+export function queryEmptyInbox({ lens = 'operator-inbox', cursor = null } = {}) {
+  if (!FORUM_LENSES.has(lens)) throw makeError('invalid-input', `Invalid Forum lens "${lens}"`);
+  return {
+    lens, snapshotRev: 0, items: [], nextCursor: null, reloadRequired: Boolean(cursor),
+    ...(cursor ? { reason: 'snapshot-drift-cursor-gap' } : {}),
+  };
+}
+
 const SAFE_ID_RE = /^[a-z0-9][a-z0-9._:/-]{0,127}$/iu;
 const ROUTINE_WORK_BATCH = 4;
 const ACTIVE_OCCURRENCE = `state IN ('starting', 'running', 'awaiting-eval', 'escalated', 'paused')
@@ -356,6 +364,13 @@ export function openRoutinesAndInboxStore(dbPath, {
           SELECT occurrence_id, execution_revision, artifact_revision, last_evidence_digest
           FROM routine_occurrences WHERE last_evidence_digest IS NOT NULL`);
       }
+      const aggregateMigration = db.prepare("INSERT OR IGNORE INTO routines_meta VALUES ('routineAggregateReady', '1')").run();
+      if (aggregateMigration.changes) {
+        for (const row of db.prepare('SELECT * FROM routines').all()) {
+          const routine = routineDocument(row);
+          updateRoutineState(routine, routine.updatedAt, routine.state === 'start-failed' ? 'start-failed' : 'idle');
+        }
+      }
       const recovery = readRecovery(db);
       if (recovery && recovery.phase !== 'resumed') projectRecovery(recovery, recovery.backedUpAt);
     });
@@ -483,7 +498,7 @@ export function openRoutinesAndInboxStore(dbPath, {
           retireRetryAt: null, retireError: null, retireErrorDetail: null, custodyIssue: null, escalatedToInbox: false });
         const routine = getRoutine(occ.routineId);
         updateOccurrence(occ);
-        updateRoutineState(routine, 'idle', now);
+        updateRoutineState(routine, now);
         projectOccurrence(occ, routine);
       }
       Object.assign(recovery, { phase: 'reconciled', reconciledAt: now, reconciledBy: operator, evidence: evidence.trim() });
@@ -628,8 +643,15 @@ export function openRoutinesAndInboxStore(dbPath, {
     return row ? routineDocument(row) : null;
   }
 
-  function updateRoutineState(routine, state, updatedAt) {
+  function updateRoutineState(routine, updatedAt, fallback = 'idle') {
     if (routine.state === 'paused') return;
+    const active = db.prepare(`SELECT state FROM routine_occurrences WHERE routine_id = ?
+      AND (${ACTIVE_OCCURRENCE}) AND state <> 'completed'
+      ORDER BY CASE state WHEN 'escalated' THEN 1 WHEN 'running' THEN 2 WHEN 'starting' THEN 3
+        WHEN 'awaiting-eval' THEN 4 ELSE 5 END
+      LIMIT 1`).get(routine.routineId);
+    const state = active?.state ?? fallback;
+    if (routine.state === state && routine.updatedAt === updatedAt) return;
     const doc = { ...routine, state, updatedAt };
     db.prepare('UPDATE routines SET state = ?, doc_json = ?, updated_at = ? WHERE routine_id = ?')
       .run(state, JSON.stringify(doc), updatedAt, routine.routineId);
@@ -761,7 +783,7 @@ export function openRoutinesAndInboxStore(dbPath, {
         (occurrence_id, routine_id, idempotency_key, session_id, state, doc_json, created_at, updated_at)
         VALUES (?, ?, ?, '', 'starting', ?, ?, ?)`)
         .run(occurrenceId, routine.routineId, idemKey, JSON.stringify(occ), nowIso, nowIso);
-      updateRoutineState(routine, 'starting', nowIso);
+      updateRoutineState(routine, nowIso);
       projectOccurrence(occ, routine);
       return { occ, routine };
     });
@@ -807,7 +829,7 @@ export function openRoutinesAndInboxStore(dbPath, {
       const routine = getRoutine(occ.routineId);
       Object.assign(occ, patch, { updatedAt: currentIso() });
       updateOccurrence(occ);
-      updateRoutineState(routine, occ.state, occ.updatedAt);
+      updateRoutineState(routine, occ.updatedAt, occ.state === 'start-failed' ? 'start-failed' : 'idle');
       projectOccurrence(occ, routine);
       Object.assign(attempt, occ);
       return true;
@@ -904,7 +926,7 @@ export function openRoutinesAndInboxStore(dbPath, {
             .run(id, attempt, now, JSON.stringify(dispatch));
         }
         updateOccurrence(updated);
-        updateRoutineState(routine, state === 'completed' ? 'idle' : state, updated.updatedAt);
+        updateRoutineState(routine, updated.updatedAt);
         projectOccurrence(updated, routine);
         return { evaluated: true, verdict, occurrence: updated, remediationDispatched: false,
           remediationPending: verdict === 'fail' && (pending || enqueue), escalatedToInbox, nextBackoffAt };
