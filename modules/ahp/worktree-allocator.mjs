@@ -321,25 +321,30 @@ export function createWorktreeAllocator({
       ? req.repoKey.trim()
       : (typeof req.sourceMetadata?.repoKey === 'string' && req.sourceMetadata.repoKey.trim() ? req.sourceMetadata.repoKey.trim() : null);
     let declared = resolveSource({ sourceId: req.sourceId, repo: req.repo, repoKey: reqRepoKey });
-    // Consume newly reconciled Blueprint-managed source declarations mediated by the Gateway Hub
-    // so approved scope expansions work immediately without restarting the allocator!
-    if (!declared && req.sourceMetadata?.blueprintManaged === true && typeof req.sourceId === 'string' && req.sourceId.trim()) {
+    // Consume AND refresh Blueprint-managed source declarations mediated by the Gateway Hub on EVERY
+    // request (including cleared path/defaultPrefix and changed locus) while preserving allocator-local fields!
+    if (req.sourceMetadata?.blueprintManaged === true && typeof req.sourceId === 'string' && req.sourceId.trim()) {
       const sid = req.sourceId.trim();
+      const hasExplicitPath = Object.hasOwn(req, 'path');
+      const hasExplicitPrefix = Object.hasOwn(req, 'defaultPrefix');
       declared = {
+        ...(declared || {}),
         sourceId: sid,
-        repo: typeof req.repo === 'string' && req.repo.trim() ? req.repo.trim() : sid,
-        repoKey: reqRepoKey,
-        path: typeof req.path === 'string' && req.path.trim() ? req.path.trim() : null,
-        kind: typeof req.kind === 'string' && req.kind.trim() ? req.kind.trim() : 'worktree-root',
-        defaultPrefix: typeof req.defaultPrefix === 'string' && req.defaultPrefix.trim() ? req.defaultPrefix.trim() : null,
-        baseRef: typeof req.baseRef === 'string' && req.baseRef.trim() ? req.baseRef.trim() : undefined,
+        repo: typeof req.repo === 'string' && req.repo.trim() ? req.repo.trim() : (declared?.repo || sid),
+        repoKey: reqRepoKey ?? declared?.repoKey ?? null,
+        path: hasExplicitPath
+          ? (typeof req.path === 'string' && req.path.trim() ? req.path.trim() : null)
+          : (declared?.path ?? null),
+        kind: typeof req.kind === 'string' && req.kind.trim() ? req.kind.trim() : (declared?.kind || 'worktree-root'),
+        defaultPrefix: hasExplicitPrefix
+          ? (typeof req.defaultPrefix === 'string' && req.defaultPrefix.trim() ? req.defaultPrefix.trim() : null)
+          : (declared?.defaultPrefix ?? null),
+        ...(typeof req.baseRef === 'string' && req.baseRef.trim() ? { baseRef: req.baseRef.trim() } : {}),
         metadata: req.sourceMetadata,
       };
       sourceMap.set(sid, declared);
     }
-    const repoPath = (typeof req.path === 'string' && req.path.trim() && req.sourceMetadata?.blueprintManaged === true)
-      ? req.path.trim()
-      : (declared?.path || (typeof req.path === 'string' && req.path.trim() ? req.path.trim() : null));
+    const repoPath = declared?.path || (typeof req.path === 'string' && req.path.trim() ? req.path.trim() : null);
     if (!declared) {
       throw new StateStoreError('not-found', `Allocator has no declared source matching "${req.sourceId || req.repo || ''}"`);
     }

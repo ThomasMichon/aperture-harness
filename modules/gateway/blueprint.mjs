@@ -27,6 +27,7 @@ const ALLOWED_TIERS = new Set(['A', 'B', 'C']);
 
 const SAFE_ID_RE = /^[a-z0-9][a-z0-9._:-]{0,127}$/iu;
 const SAFE_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
+const SAFE_ADO_SEGMENT_RE = /^[A-Za-z0-9](?:[A-Za-z0-9 ._-]{0,126}[A-Za-z0-9._-])?$/u;
 const SAFE_HOST_RE = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/iu;
 const SAFE_PREFIX_RE = /^[a-z][a-z0-9_]{1,31}$/u;
 const SAFE_BRANCH_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,119}$/u;
@@ -135,6 +136,20 @@ function assertSafeSegment(val, label) {
   return val;
 }
 
+function assertSafeAdoSegment(val, label) {
+  if (typeof val !== 'string') throw new Error(`Invalid ${label} path segment: "${String(val)}"`);
+  let decoded = val;
+  try { decoded = decodeURIComponent(val); } catch {
+    throw new Error(`Invalid percent-encoding in ${label} path segment: "${val}"`);
+  }
+  const trimmed = decoded.trim();
+  if (!SAFE_ADO_SEGMENT_RE.test(trimmed) || trimmed === '.' || trimmed === '..' || trimmed.includes('..') || /[/\\]/u.test(trimmed)) {
+    throw new Error(`Invalid ${label} path segment: "${String(val)}"`);
+  }
+  // Canonicalize spaces as `%20` inside repoKey while rejecting traversal and path separators!
+  return encodeURIComponent(trimmed.toLowerCase());
+}
+
 function assertSafeVaultBinding(val, label = 'accountBinding') {
   if (typeof val !== 'string' || !val.trim()) {
     throw new Error(`${label} must be a non-empty Aperture Vault credential binding reference`);
@@ -178,8 +193,8 @@ export function normalizeRepoKey(input, { defaultForgeKind = 'github', defaultHo
 
     if (forgeKind === 'ado') {
       const org = assertSafeSegment(String(input.org || input.owner || '').trim(), 'ado org').toLowerCase();
-      const project = assertSafeSegment(String(input.project || '').trim(), 'ado project').toLowerCase();
-      const repo = assertSafeSegment(String(input.repo || '').trim().replace(/\.git$/iu, ''), 'ado repo').toLowerCase();
+      const project = assertSafeAdoSegment(String(input.project || '').trim(), 'ado project');
+      const repo = assertSafeAdoSegment(String(input.repo || '').trim().replace(/\.git$/iu, ''), 'ado repo');
       return {
         repoKey: `ado:${instance}/${org}/${project}/${repo}`,
         forgeKind: 'ado',
@@ -255,7 +270,9 @@ export function normalizeRepoKey(input, { defaultForgeKind = 'github', defaultHo
     if (host === 'ssh.dev.azure.com' && pathParts[0] === 'v3' && pathParts.length === 4) {
       return normalizeRepoKey({ forgeKind: 'ado', host: 'dev.azure.com', org: pathParts[1], project: pathParts[2], repo: pathParts[3] });
     }
-    const inferredForge = host.includes('github') ? 'github' : (host.includes('azure.com') || host.includes('visualstudio.com') ? 'ado' : defaultForgeKind);
+    const inferredForge = (host === 'github.com' || host.endsWith('.github.com'))
+      ? 'github'
+      : ((host === 'dev.azure.com' || host.endsWith('.visualstudio.com')) ? 'ado' : defaultForgeKind);
     if (inferredForge === 'ado' && pathParts.length >= 3) {
       return normalizeRepoKey({ forgeKind: 'ado', host, org: pathParts[0], project: pathParts[1], repo: pathParts[2] });
     }

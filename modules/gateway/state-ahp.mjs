@@ -1199,6 +1199,43 @@ export function createAhpControlOps({
     };
   }
 
+  function upsertCommissioningOp(record) {
+    assertWritable();
+    if (!record || typeof record !== 'object') throw new StateStoreError('invalid-input', 'Commissioning operation must be an object');
+    const opId = assertValidId(record.operationId, 'operationId');
+    const ops = ensureCollection('commissioningOps');
+    const existing = ops[opId] || null;
+    const nowIso = currentIso();
+    ops[opId] = deepMergePreservingUnknown(existing || { createdAt: nowIso }, {
+      ...record,
+      operationId: opId,
+      updatedAt: nowIso,
+    });
+    commitMutation(() => {
+      if (existing) ops[opId] = existing;
+      else delete ops[opId];
+    });
+    return structuredClone(ops[opId]);
+  }
+
+  function getCommissioningOp(operationId) {
+    assertOpen();
+    assertValidId(operationId, 'operationId');
+    const ops = ensureCollection('commissioningOps');
+    return ops[operationId] ? structuredClone(ops[operationId]) : null;
+  }
+
+  function deleteCommissioningOp(operationId) {
+    assertWritable();
+    assertValidId(operationId, 'operationId');
+    const ops = ensureCollection('commissioningOps');
+    const existing = ops[operationId] || null;
+    if (!existing) return false;
+    delete ops[operationId];
+    commitMutation(() => { ops[operationId] = existing; });
+    return true;
+  }
+
   return {
     upsertHost,
     getHost,
@@ -1221,5 +1258,8 @@ export function createAhpControlOps({
     listClaims,
     releaseClaim,
     transferClaim,
+    upsertCommissioningOp,
+    getCommissioningOp,
+    deleteCommissioningOp,
   };
 }

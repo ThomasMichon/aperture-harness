@@ -557,6 +557,8 @@ export const CONTROL_OPERATIONS = Object.freeze([
         sessionId: { type: 'string' },
         ttlSec: { type: 'integer' },
         readOnly: { type: 'boolean' },
+        operationId: { type: 'string', description: 'Persisted converging commissioning operationId to poll or resume.' },
+        resumeToken: { type: 'string', description: 'Resume token paired with operationId for polling or resuming a converging operation.' },
         proposedAccountBinding: { type: 'string' },
         proposedRole: { type: 'string', enum: ['writable', 'read-only', 'reference', 'delegated'] },
         proposedLocus: { type: 'string', enum: ['worktree-root', 'singleton-repo', 'static-dir', 'container-template', 'codespace'] },
@@ -2369,9 +2371,16 @@ export function createControlPlane({
             if (allocReply.ok && (allocReply.status === 'pending' || allocReply.status === 'converging')) {
               const hasProviderHandle = typeof allocReply.operationId === 'string' && allocReply.operationId.trim().length > 0
                 && typeof allocReply.resumeToken === 'string' && allocReply.resumeToken.trim().length > 0;
-              const opId = hasProviderHandle ? allocReply.operationId.trim() : `prov-${randomUUID()}`;
-              const rTok = hasProviderHandle ? allocReply.resumeToken.trim() : `res-${randomUUID()}`;
-              pendingCommissioningOps.set(opId, {
+              // Always use a Gateway-generated handle (never trusting provider-scoped operationIds as global keys)
+              // and persist the correlation in Gateway's versioned state so resume survives restarts & handovers!
+              const existingGwOpId = typeof params._gatewayOperationId === 'string' && params._gatewayOperationId.trim()
+                ? params._gatewayOperationId.trim()
+                : null;
+              const opId = existingGwOpId || `comm-${randomUUID()}`;
+              const rTok = (typeof params._gatewayResumeToken === 'string' && params._gatewayResumeToken.trim())
+                ? params._gatewayResumeToken.trim()
+                : `res-${randomUUID()}`;
+              const opRecord = {
                 operationId: opId,
                 resumeToken: rTok,
                 owner: actor.principal,
@@ -2383,15 +2392,23 @@ export function createControlPlane({
                 params: {
                   sourceId: source.sourceId,
                   machineId: source.machineId,
-                  branch: reqBranch,
-                  baseRef: reqBaseRef,
-                  prefix: requestedPrefix,
-                  sessionId: targetSessionId,
-                  idempotencyKey: provIdemKey,
-                  metadata: isPlainObject(params.metadata) ? params.metadata : {},
+                  ...(reqBranch ? { branch: reqBranch } : {}),
+                  ...(reqBaseRef ? { baseRef: reqBaseRef } : {}),
+                  // Preserve caller's original prefix (NOT defaulted source.defaultPrefix) and ttlSec so
+                  // resuming produces the exact original idempotency fingerprint and lease duration!
+                  ...(typeof params.prefix === 'string' && params.prefix.trim() ? { prefix: params.prefix.trim() } : {}),
+                  ...(targetSessionId ? { sessionId: targetSessionId } : {}),
+                  ...(params.ttlSec !== undefined ? { ttlSec: params.ttlSec } : {}),
+                  ...(provIdemKey ? { idempotencyKey: provIdemKey } : {}),
+                  ...(isPlainObject(params.metadata) ? { metadata: params.metadata } : {}),
                 },
                 createdAt: new Date().toISOString(),
-              });
+              };
+              if (typeof store.upsertCommissioningOp === 'function') {
+                store.upsertCommissioningOp(opRecord);
+              } else {
+                pendingCommissioningOps.set(opId, opRecord);
+              }
               return {
                 status: 'converging',
                 resumable: true,
@@ -3000,9 +3017,28 @@ export function createControlPlane({
           if (store.readOnly || store.standby) {
             throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing Blueprint reconciliation');
           }
-          const { reconcileBlueprintToGateway } = await import('./blueprint.mjs');
+          const { reconcileBlueprintToGateway, validateKnowledgeBlueprint } = await import('./blueprint.mjs');
+          const validatedBp = validateKnowledgeBlueprint(params.blueprint);
+          // Authorize EVERY affected machine against `actor.allowedMachines` BEFORE mutating Gateway state
+          // (including declared machines, sources, existing sources being reassigned, and sources being decommissioned)!
+          const affectedMachines = new Set();
+          for (const m of validatedBp.machines) affectedMachines.add(m.machineId);
+          const declaredIds = new Set();
+          for (const s of validatedBp.venueSources) {
+            declaredIds.add(s.sourceId);
+            affectedMachines.add(s.machineId);
+          }
+          for (const ex of store.listVenueSources({})) {
+            if (ex?.metadata?.blueprintManaged !== true) continue;
+            if (!declaredIds.has(ex.sourceId) || validatedBp.venueSources.some(s => s.sourceId === ex.sourceId)) {
+              if (ex.machineId) affectedMachines.add(ex.machineId);
+            }
+          }
+          for (const mId of affectedMachines) {
+            assertMachineAuthorized(mId, actor, admin);
+          }
           result = reconcileBlueprintToGateway({
-            blueprint: params.blueprint,
+            blueprint: validatedBp,
             stateStore: store,
             actor: actor.principal,
           });
@@ -3019,9 +3055,12 @@ export function createControlPlane({
           }
           // Support resuming/polling a persisted converging commissioning operation by (operationId, resumeToken)!
           if (typeof params.operationId === 'string' && params.operationId.trim()) {
-            const opRecord = pendingCommissioningOps.get(params.operationId.trim());
+            const lookupId = params.operationId.trim();
+            const opRecord = typeof store.getCommissioningOp === 'function'
+              ? store.getCommissioningOp(lookupId)
+              : pendingCommissioningOps.get(lookupId);
             if (!opRecord) {
-              throw new StateStoreError('not-found', `Unknown or completed commissioning operationId: "${params.operationId.trim()}"`);
+              throw new StateStoreError('not-found', `Unknown or completed commissioning operationId: "${lookupId}"`);
             }
             if (!admin && opRecord.owner !== actor.principal) {
               throw new StateStoreError('forbidden', `Commissioning operation "${opRecord.operationId}" belongs to another principal`);
@@ -3034,6 +3073,8 @@ export function createControlPlane({
               op: 'venues.provision',
               params: {
                 ...opRecord.params,
+                _gatewayOperationId: opRecord.operationId,
+                _gatewayResumeToken: opRecord.resumeToken,
                 ...(opRecord.providerOperationId ? { operationId: opRecord.providerOperationId } : {}),
                 ...(opRecord.providerResumeToken ? { resumeToken: opRecord.providerResumeToken } : {}),
               },
@@ -3050,7 +3091,11 @@ export function createControlPlane({
                 resumeToken: opRecord.resumeToken,
               };
             } else {
-              pendingCommissioningOps.delete(opRecord.operationId);
+              if (typeof store.deleteCommissioningOp === 'function') {
+                store.deleteCommissioningOp(opRecord.operationId);
+              } else {
+                pendingCommissioningOps.delete(opRecord.operationId);
+              }
               result = {
                 status: 'ready',
                 commissioned: true,
