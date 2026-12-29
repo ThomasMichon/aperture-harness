@@ -524,6 +524,108 @@ export const CONTROL_OPERATIONS = Object.freeze([
     },
   },
   {
+    op: 'router.route',
+    mcpName: 'aperture_router_route',
+    mutating: false,
+    description: 'Route an event deterministically first, falling back to the stateless AHP Host decision.ask router only for natural-language ambiguity.',
+    inputSchema: {
+      type: 'object',
+      required: ['eventType'],
+      properties: {
+        eventType: { type: 'string' },
+        task: { type: 'string' },
+        payload: { type: 'object' },
+      },
+    },
+  },
+  {
+    op: 'moderator.propose',
+    mcpName: 'aperture_moderator_propose',
+    mutating: true,
+    description: 'Submit an Agenda proposal from a registered Moderator or stateless Router for Gateway transactional validation and commit.',
+    inputSchema: {
+      type: 'object',
+      required: ['proposerId', 'kind', 'threadId'],
+      properties: {
+        proposalId: { type: 'string' },
+        proposerId: { type: 'string' },
+        proposerRole: { type: 'string' },
+        domainShard: { type: 'string' },
+        kind: { type: 'string' },
+        threadId: { type: 'string' },
+        payload: { type: 'object' },
+        expectedRevision: { type: 'integer', minimum: 0 },
+      },
+    },
+  },
+  {
+    op: 'moderator.sweep',
+    mcpName: 'aperture_moderator_sweep',
+    mutating: true,
+    description: 'Run the scheduled anti-graveyard sweep over quiet Discuss/Plan threads and stalled Autopilot executions.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        threads: { type: 'array', items: { type: 'object' } },
+        discussQuietDays: { type: 'number' },
+        planQuietDays: { type: 'number' },
+        autopilotStallHours: { type: 'number' },
+      },
+    },
+  },
+  {
+    op: 'moderator.getPlanSweepCard',
+    mcpName: 'aperture_moderator_get_plan_sweep_card',
+    mutating: false,
+    description: 'Get the latest persisted Plan sweep Steering Card for operator review.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    op: 'distiller.enqueue',
+    mcpName: 'aperture_distiller_enqueue',
+    mutating: true,
+    description: 'Enqueue a low-priority idle-capacity Knowledge Distillation job targeting Gateway local Tier 3 Working Wiki (rejecting silent external writes).',
+    inputSchema: {
+      type: 'object',
+      required: ['sourceThreadId', 'topicKey', 'summary'],
+      properties: {
+        sourceThreadId: { type: 'string' },
+        topicKey: { type: 'string' },
+        summary: { type: 'string' },
+        title: { type: 'string' },
+        tags: { type: 'array', items: { type: 'string' } },
+        suggestExternalPromotion: { type: 'boolean' },
+        directExternalWrite: { type: 'boolean' },
+      },
+    },
+  },
+  {
+    op: 'distiller.processIdle',
+    mcpName: 'aperture_distiller_process_idle',
+    mutating: true,
+    description: 'Process queued idle-capacity Knowledge Distillation jobs (shedding automatically under quota pressure).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        quotaPressureLevel: { type: 'string', enum: ['normal', 'elevated', 'critical'] },
+        maxJobs: { type: 'integer' },
+      },
+    },
+  },
+  {
+    op: 'distiller.listNominations',
+    mcpName: 'aperture_distiller_list_nominations',
+    mutating: false,
+    description: 'List persisted Working Wiki promotion nominations for operator review; listing does not approve a promotion.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        limit: { type: 'integer', minimum: 1, maximum: 100 },
+        offset: { type: 'integer', minimum: 0 },
+      },
+    },
+  },
+  {
     op: 'connections.validate',
     mcpName: 'aperture_connections_validate',
     mutating: false,
@@ -602,6 +704,12 @@ export function createControlPlane({
   openHubStream = null,
   statePolicy = {},
   onEvent = null,
+  getStatelessRouter = null,
+  getModeratorCoordinator = null,
+  getKnowledgeDistiller = null,
+  getQuotaPressureLevel = null,
+  archiveSweepThreadFn = null,
+  emitPlanSweepCardFn = null,
 }) {
   const sseListeners = new Set();
   const inFlightInstantiations = new Map(); // `${principal}\0${idempotencyKey}` -> Promise<result>
@@ -751,6 +859,69 @@ export function createControlPlane({
       throw new StateStoreError('store-unavailable', 'Gateway central state store is unavailable');
     }
     return stateStore;
+  }
+
+  function assertMaintenanceWritable() {
+    const store = requireStore();
+    if (store.readOnly || store.standby) {
+      throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing maintenance');
+    }
+    store.assertWritable?.();
+  }
+
+  const pressureLevels = ['normal', 'elevated', 'critical'];
+  async function readQuotaPressureLevel() {
+    const pressure = (await getQuotaPressureLevel?.()) ?? 'normal';
+    if (!pressureLevels.includes(pressure)) {
+      throw new StateStoreError('invalid-quota-pressure', 'Gateway returned an invalid quota pressure level');
+    }
+    return pressure;
+  }
+
+  async function runModeratorSweep(params, actor) {
+    assertMaintenanceWritable();
+    const coordinator = getModeratorCoordinator?.();
+    if (!coordinator) throw new StateStoreError('not-found', 'Moderator coordinator is not configured on this Gateway Hub');
+    const dist = getKnowledgeDistiller?.();
+    const result = await coordinator.runAntiGraveyardSweep({
+      ...params,
+      actor,
+      getQuotaPressureLevel: readQuotaPressureLevel,
+      ...(dist ? {
+        enqueueDistillationFn: job => dist.enqueueDistillation(job),
+        listDistillationTopicKeysFn: () => dist.listTopicKeys?.(),
+      } : {}),
+      ...(typeof archiveSweepThreadFn === 'function' ? {
+        archiveThreadFn: req => {
+          assertMaintenanceWritable();
+          return archiveSweepThreadFn(req);
+        },
+      } : {}),
+      ...(typeof emitPlanSweepCardFn === 'function' ? {
+        emitPlanSweepCardFn: spec => {
+          assertMaintenanceWritable();
+          return emitPlanSweepCardFn(spec);
+        },
+      } : {}),
+    });
+    if (result.stalledAutopilot?.length) {
+      assertMaintenanceWritable();
+      for (const { threadId, executionStatus, stalledHours } of result.stalledAutopilot) {
+        emitChange('moderator.thread-stalled', { threadId, executionStatus, stalledHours });
+      }
+    }
+    return result;
+  }
+
+  async function processIdleDistillation({ quotaPressureLevel = 'normal', maxJobs } = {}) {
+    assertMaintenanceWritable();
+    const dist = getKnowledgeDistiller?.();
+    if (!dist) throw new StateStoreError('not-found', 'Knowledge Distiller is not configured on this Gateway Hub');
+    const requested = pressureLevels.indexOf(quotaPressureLevel);
+    if (requested < 0) throw new StateStoreError('invalid-input', 'Invalid quotaPressureLevel');
+    const authoritative = pressureLevels.indexOf(await readQuotaPressureLevel());
+    assertMaintenanceWritable();
+    return dist.processIdleBatch({ maxJobs, quotaPressureLevel: pressureLevels[Math.max(authoritative, requested)] });
   }
 
   function buildObservatorySnapshot(filter = {}) {
@@ -3268,6 +3439,53 @@ export function createControlPlane({
           emitChange('claim.transferred', { fromClaimId: params.claimId, toClaimId: result.claim.claimId, toSessionId: params.toSessionId });
           break;
         }
+        case 'router.route': {
+          const router = typeof getStatelessRouter === 'function' ? getStatelessRouter() : null;
+          if (!router) throw new StateStoreError('not-found', 'Stateless decision.ask router is not configured on this Gateway Hub');
+          result = await router.routeEvent({ ...params, actor });
+          break;
+        }
+        case 'moderator.propose': {
+          if (!admin) throw new StateStoreError('forbidden', 'moderator.propose requires admin/moderator authority');
+          const coord = typeof getModeratorCoordinator === 'function' ? getModeratorCoordinator() : null;
+          if (!coord) throw new StateStoreError('not-found', 'Moderator coordinator is not configured on this Gateway Hub');
+          assertMaintenanceWritable();
+          result = await coord.submitAgendaProposal(params);
+          break;
+        }
+        case 'moderator.sweep': {
+          if (!admin) throw new StateStoreError('forbidden', 'moderator.sweep requires admin/moderator authority');
+          result = await runModeratorSweep(params, actor);
+          break;
+        }
+        case 'moderator.getPlanSweepCard': {
+          if (!admin) throw new StateStoreError('forbidden', 'moderator.getPlanSweepCard requires admin authority');
+          result = store.getPlanSweepCard?.() ?? null;
+          break;
+        }
+        case 'distiller.enqueue': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing distillation enqueue');
+          }
+          const dist = typeof getKnowledgeDistiller === 'function' ? getKnowledgeDistiller() : null;
+          if (!dist) throw new StateStoreError('not-found', 'Knowledge Distiller is not configured on this Gateway Hub');
+          if (!admin) throw new StateStoreError('forbidden', 'distiller.enqueue requires admin/moderator authority');
+          result = dist.enqueueDistillation(params);
+          break;
+        }
+        case 'distiller.processIdle': {
+          if (!admin) throw new StateStoreError('forbidden', 'distiller.processIdle requires admin/moderator authority');
+          result = await processIdleDistillation(params);
+          break;
+        }
+        case 'distiller.listNominations': {
+          if (!admin) throw new StateStoreError('forbidden', 'distiller.listNominations requires admin authority');
+          if (typeof store.listPromotionNominations !== 'function') {
+            throw new StateStoreError('not-found', 'Promotion nomination store is not configured on this Gateway Hub');
+          }
+          result = store.listPromotionNominations(params);
+          break;
+        }
         case 'connections.validate': {
           const providers = listLiveProviders({});
           const checks = [];
@@ -3665,6 +3883,8 @@ export function createControlPlane({
     authorizeHostTunnel,
     createStreamSession,
     subscribeEvents,
+    runModeratorSweep,
+    processIdleDistillation,
     buildObservatorySnapshot,
   };
 }
