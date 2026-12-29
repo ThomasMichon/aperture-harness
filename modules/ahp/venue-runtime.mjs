@@ -121,6 +121,14 @@ export async function loadAhpSdkPackages({ sdkDir = null } = {}) {
   };
 }
 
+export async function drainVenueLeaseTools(sessionId, leaseId, inFlightToolCalls) {
+  const pending = [];
+  for (const call of inFlightToolCalls.values()) {
+    if (call.sessionId === sessionId && call.leaseId === leaseId) pending.push(call.promise);
+  }
+  if (pending.length) await Promise.allSettled(pending);
+}
+
 /**
  * Starts a zero-inference tools-only `@microsoft/copilot-sdk` Venue adapter bound to `workspace`.
  * - Enforces `venueModelRequests === 0` via a counting loopback 503 dummy provider (zero Copilot auth!).
@@ -238,7 +246,7 @@ export async function startVenueRuntime({
   const desiredAttachments = new Map(); // sessionId -> { req, leaseId, health, reconnectCount, consecutiveFailures, lastConnectedAt, lastError, retryTimer, renewTimer }
   const attachingLeases = new Map();
   const sessionAttachGen = new Map(); // sessionId -> monotonic generation counter (cancels stale/concurrent attaches on detach!)
-  const inFlightToolCalls = new Map(); // `${sessionId}:${leaseId || ''}:${toolCallId}` -> Promise<result> (NEVER evicted!)
+  const inFlightToolCalls = new Map(); // call key -> { sessionId, leaseId, promise } (NEVER evicted!)
   const completedToolCalls = new Map(); // `${sessionId}:${leaseId || ''}:${toolCallId}` -> result (LRU bounded)
   const MAX_COMPLETED_TOOL_CACHE = 500;
   const RECONNECT_BACKOFF_MS = [1000, 2000, 4000, 8000, 15_000, 30_000];
@@ -351,17 +359,20 @@ export async function startVenueRuntime({
   async function detach({ sessionId, leaseId = null, force = false, historicalLease = false } = {}) {
     const keys = sessionId ? [sessionId] : [...new Set([...activeAttachments.keys(), ...desiredAttachments.keys(), ...sessionAttachGen.keys()])];
     for (const sid of keys) {
+      if (leaseId) {
+        const current = activeAttachments.get(sid);
+        if (current?.leaseId === leaseId) current.admitting = false;
+        // Expiry may already have removed the attachment record while its tools are still running.
+        await drainVenueLeaseTools(sid, leaseId, inFlightToolCalls);
+      }
       const att = activeAttachments.get(sid);
       const desired = desiredAttachments.get(sid);
       const attaching = attachingLeases.get(sid);
-      if (historicalLease && attaching?.leaseId && attaching.leaseId !== leaseId) continue;
+      if (!force && leaseId && attaching && attaching.leaseId !== leaseId) continue;
       if (historicalLease && !att && !desired && !attaching) continue;
       if (att && !force && leaseId && att.leaseId && att.leaseId !== leaseId) {
         log({ event: 'venue-detach-ignored-superseded', venueId, sessionId: sid, requestedLeaseId: leaseId, activeLeaseId: att.leaseId });
         continue;
-      }
-      if (historicalLease && sessionId && leaseId) {
-        await Promise.allSettled([...inFlightToolCalls].filter(([key]) => key.startsWith(`${sessionId}:${leaseId}:`)).map(([, work]) => work));
       }
       if (desired && !force && leaseId && desired.leaseId && desired.leaseId !== leaseId) {
         continue;
@@ -613,7 +624,7 @@ export async function startVenueRuntime({
         const mapped = activeNativeMap.get(toolName);
         if (!mapped) return;
 
-        const cacheKey = `${sessionId}:${leaseId || ''}:${callId}`;
+        const cacheKey = JSON.stringify([sessionId, leaseId, callId]);
         if (completedToolCalls.has(cacheKey)) {
           try {
             ahp.dispatch(execReq.chat, {
@@ -626,7 +637,7 @@ export async function startVenueRuntime({
           return;
         }
         if (inFlightToolCalls.has(cacheKey)) {
-          const replayResult = await inFlightToolCalls.get(cacheKey);
+          const replayResult = await inFlightToolCalls.get(cacheKey).promise;
           try {
             ahp.dispatch(execReq.chat, {
               type: 'chat/toolCallComplete',
@@ -701,7 +712,7 @@ export async function startVenueRuntime({
           return finalResult;
         })();
 
-        inFlightToolCalls.set(cacheKey, execPromise);
+        inFlightToolCalls.set(cacheKey, { sessionId, leaseId, promise: execPromise });
         attRecord.inFlightExecutions.add(execPromise);
         let finalResult;
         try {

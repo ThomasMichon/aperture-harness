@@ -7,9 +7,10 @@ import { once } from 'node:events';
 import { after, describe, test } from 'node:test';
 import { createWorktreeAllocator } from '../modules/ahp/worktree-allocator.mjs';
 import { captureHostTerminalBoundary, persistHostRetirementReply, readHostRetirementRecord, readHostSessionForAdmission, trackHostSessionActivity } from '../modules/ahp/host-runtime.mjs';
+import { drainVenueLeaseTools } from '../modules/ahp/venue-runtime.mjs';
 import { createStaticTokenVerifier } from '../modules/gateway/auth.mjs';
 import { createGatewayConnector } from '../modules/gateway/connector.mjs';
-import { createControlPlane } from '../modules/gateway/control-api.mjs';
+import { createControlPlane, createGatewayControlClient } from '../modules/gateway/control-api.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
 import { createGatewayStateStore } from '../modules/gateway/state-store.mjs';
 import {
@@ -57,6 +58,24 @@ function mockProvider(handle) {
       },
     };
   };
+}
+
+function connectControl(plane, actor) {
+  const opened = [];
+  const closed = [];
+  const connector = { async openStream() {
+    const id = opened.length;
+    opened.push([]);
+    let reply;
+    const server = plane.createStreamSession({ actor, sendData: chunk => reply(chunk), closeStream() {} });
+    return { stream: {
+      onData(callback) { reply = callback; },
+      onClose() {},
+      end() { closed.push(id); server.onClose(); },
+      write(chunk) { opened[id].push(JSON.parse(chunk.toString()).op); server.onData(chunk); },
+    } };
+  } };
+  return { connector, opened, closed };
 }
 
 describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggressive Session Retirement', () => {
@@ -331,6 +350,22 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
     assert.throws(() => pool.put({ ...put, inputManifestHash: '2222222222222222' }));
     assert.equal(existsSync(initial.path), false);
     assert.equal(pool.stats().usedBytes, 0);
+  });
+
+  test('[os-boundary] cache entry quota bounds zero-byte artifacts and prunes evicted directories', () => {
+    const cacheRoot = join(makeTmp('p84-cache-entry-quota-'), 'cache');
+    let tick = 0;
+    const pool = createExternalCachePool({ cacheRoot, maxBytes: 1024, maxEntries: 2, nowMs: () => ++tick });
+    const put = inputManifestHash => pool.put({ inputManifestHash, payload: '' });
+    const oldest = put('oldest');
+    const recent = put('recent');
+    assert.equal(pool.get({ inputManifestHash: 'oldest' }).sizeBytes, 0);
+    assert.deepEqual(put('third').evicted, [recent.key]);
+    assert.deepEqual(put('third').evicted, []);
+    assert.equal(existsSync(oldest.path), true);
+    assert.equal(existsSync(dirname(recent.path)), false);
+    assert.equal(pool.stats().entryCount, 2);
+    assert.equal(Object.keys(readVersionedState(join(cacheRoot, 'cache-index.json')).entries).length, 2);
   });
 
   test('[os-boundary] cache index rewrites preserve compatible metadata and refuse newer schemas before eviction', () => {
@@ -758,27 +793,66 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
     const store = createGatewayStateStore();
     const hostActor = { principal: 'operator', machineId: 'machine' };
     const plane = createControlPlane({ stateStore: store });
-    let lookups = 0;
-    const controlClient = { async call(op, params) {
-      lookups += 1;
-      const response = await plane.dispatch({ op, params }, hostActor);
-      if (response.ok) return response.result;
-      throw Object.assign(new Error(response.message), { code: response.code });
-    } };
+    const { connector, opened, closed } = connectControl(plane, hostActor);
     try {
       store.upsertSession({ sessionId: 'retired', machineId: 'machine', status: 'closed' });
       store.upsertSession({ sessionId: 'pending', machineId: 'machine', status: 'draining' });
       store.upsertSession({ sessionId: 'suspended', machineId: 'machine', status: 'suspended' });
       for (const sessionId of ['retired', 'pending']) {
-        await assert.rejects(readHostSessionForAdmission(controlClient, sessionId), { code: 'session-not-active' });
-        await assert.rejects(readHostSessionForAdmission(controlClient, sessionId, { allowCompensatedCreate: true }), { code: 'session-not-active' });
+        await assert.rejects(readHostSessionForAdmission(connector, sessionId), { code: 'session-not-active' });
+        await assert.rejects(readHostSessionForAdmission(connector, sessionId, { allowCompensatedCreate: true }), { code: 'session-not-active' });
       }
-      assert.equal((await readHostSessionForAdmission(controlClient, 'suspended')).status, 'suspended');
-      assert.equal(await readHostSessionForAdmission(controlClient, 'new-worker'), null);
-      assert.equal(lookups, 6);
+      assert.equal((await readHostSessionForAdmission(connector, 'suspended')).status, 'suspended');
+      assert.equal(await readHostSessionForAdmission(connector, 'new-worker'), null);
+      assert.deepEqual(opened, Array.from({ length: 6 }, () => ['sessions.get']));
+      assert.deepEqual(closed, [0, 1, 2, 3, 4, 5]);
     } finally {
       store.close();
     }
+  });
+
+  test('Host resume admission completes on a separate stream while its rollout RPC is pending', { timeout: 900 }, async () => {
+    const store = createGatewayStateStore();
+    const actor = { principal: 'operator', machineId: 'machine' };
+    let connector;
+    const plane = createControlPlane({ stateStore: store, listLiveProviders: () => [{}],
+      openHubStream: mockProvider(async req => {
+        if (req.op === 'session.resume') {
+          const session = await readHostSessionForAdmission(connector, req.sessionId);
+          assert.equal(session.status, 'suspended');
+        }
+        return { ok: true };
+      }) });
+    const streams = connectControl(plane, actor);
+    connector = streams.connector;
+    const shared = createGatewayControlClient({ connector });
+    try {
+      store.upsertHost({ hostId: 'host', machineId: 'machine' });
+      store.upsertSession({ sessionId: 'worker', provider: 'ahp', machineId: 'machine', status: 'suspended', metadata: { hostId: 'host', pauseKind: 'upgrade' } });
+      const result = await shared.call('rollout.resume', { hostId: 'host' });
+      assert.deepEqual(result.resumedSessionIds, ['worker']);
+      assert.deepEqual(streams.opened, [['rollout.resume'], ['sessions.get']]);
+      assert.deepEqual(streams.closed, [1]);
+    } finally {
+      shared.close();
+      store.close();
+    }
+  });
+
+  test('detaching an expired Venue lease waits for its tools, not replacement work', async () => {
+    const old = Promise.withResolvers();
+    const replacement = Promise.withResolvers();
+    const inFlight = new Map([
+      ['old-tool', { sessionId: 'worker', leaseId: 'lease-old', promise: old.promise }],
+      ['new-tool', { sessionId: 'worker', leaseId: 'lease-current', promise: replacement.promise }],
+    ]);
+    let acknowledged = false;
+    const drain = drainVenueLeaseTools('worker', 'lease-old', inFlight).then(() => { acknowledged = true; });
+    await Promise.resolve();
+    assert.equal(acknowledged, false);
+    old.resolve();
+    await drain;
+    assert.equal(acknowledged, true);
   });
 
   test('both handback operations require the current worker lease and Thread revision', async () => {

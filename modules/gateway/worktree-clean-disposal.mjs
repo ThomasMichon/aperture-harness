@@ -483,13 +483,14 @@ function atomicCacheWrite(path, data) {
 
 /**
  * Out-of-worktree reproducible dependency/build cache pool:
- * - Lives strictly OUTSIDE disposable worktrees under an independent disk quota & LRU eviction policy.
+ * - Lives strictly OUTSIDE disposable worktrees, with byte and entry quotas and LRU eviction.
  * - Scoped by `(trustScope, platform, toolchain)` so incompatible trust boundaries never share caches.
  * - Entries are addressed by verified input manifest SHA-256 digest rather than arbitrary writable output.
  */
 export function createExternalCachePool({
   cacheRoot,
   maxBytes = 512 * 1024 * 1024,
+  maxEntries = 4096,
   nowMs = () => Date.now(),
 } = {}) {
   if (typeof cacheRoot !== 'string' || !cacheRoot.trim()) {
@@ -497,6 +498,9 @@ export function createExternalCachePool({
   }
   if (!Number.isFinite(maxBytes) || maxBytes < 1024) {
     throw new Error('createExternalCachePool maxBytes must be >= 1024');
+  }
+  if (!Number.isSafeInteger(maxEntries) || maxEntries < 1) {
+    throw new Error('createExternalCachePool maxEntries must be a positive integer');
   }
   const absRoot = resolve(cacheRoot);
   const indexPath = join(absRoot, 'cache-index.json');
@@ -637,6 +641,7 @@ export function createExternalCachePool({
     const evicted = [];
     let reservedBytes = Object.values(idx.entries).reduce((sum, entry) => sum + entry.sizeBytes, idx.pendingBytes + bytes.length);
     const replaced = idx.entries[sc.key];
+    let reservedEntries = Object.keys(idx.entries).length + (replaced ? 0 : 1);
     if (replaced && reservedBytes > maxBytes) {
       // The old contents are about to be replaced, so free them before evicting unrelated entries.
       rmSync(dataFile, { force: true });
@@ -646,12 +651,13 @@ export function createExternalCachePool({
     const victims = Object.values(idx.entries).filter(entry => entry.key !== sc.key)
       .sort((a, b) => (a.lastAccessedMs - b.lastAccessedMs) || a.key.localeCompare(b.key));
     for (const victim of victims) {
-      if (reservedBytes <= maxBytes) break;
+      if (reservedBytes <= maxBytes && reservedEntries <= maxEntries) break;
       const victimPath = resolve(absRoot, victim.relPath);
       rmSync(victimPath, { force: true });
       pruneEmptyCacheParents(victimPath);
       delete idx.entries[victim.key];
       reservedBytes -= victim.sizeBytes;
+      reservedEntries -= 1;
       evicted.push(victim.key);
     }
     mkdirSync(entryDir, { recursive: true, mode: 0o700 });
@@ -699,6 +705,7 @@ export function createExternalCachePool({
     return {
       cacheRoot: absRoot,
       maxBytes,
+      maxEntries,
       entryCount: entries.length,
       usedBytes: entries.reduce((sum, e) => sum + e.sizeBytes, idx.pendingBytes),
     };

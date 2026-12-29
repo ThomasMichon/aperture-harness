@@ -786,12 +786,16 @@ export function trackHostSessionActivity(session) {
   return activity;
 }
 
-export async function readHostSessionForAdmission(controlClient, sessionId, { allowCompensatedCreate = false } = {}) {
+export async function readHostSessionForAdmission(connector, sessionId, { allowCompensatedCreate = false } = {}) {
+  // A rollout on the shared control stream may be waiting for this admission.
+  const lookup = createGatewayControlClient({ connector, timeoutMs: 5_000 });
   let session;
-  try { session = await controlClient.call('sessions.get', { sessionId }); }
+  try { session = await lookup.call('sessions.get', { sessionId }); }
   catch (err) {
     if (err?.code === 'not-found') return null;
     throw err;
+  } finally {
+    lookup.close();
   }
   const compensated = allowCompensatedCreate && session?.metadata?.instantiationFailed === true && !session.metadata.closedAt;
   if ((session?.status === 'closed' && !compensated) || session?.status === 'draining') {
@@ -1125,7 +1129,7 @@ export async function startProductionAhpHost({
       if (hostDraining) {
         throw new Error(`AHP Host "${hostId}" is briefly paused for upgrade; retry shortly`);
       }
-      const central = await readHostSessionForAdmission(controlClient, targetSessionId);
+      const central = await readHostSessionForAdmission(connector, targetSessionId);
       if (checkCentralOwnership && central) {
         // Keep cached handles available for suspend, close, and state transfer.
         if (central.status === 'suspended') {
@@ -1453,7 +1457,7 @@ export async function startProductionAhpHost({
             return { ok: false, code: 'host-draining', message: `AHP Host "${hostId}" is briefly paused for upgrade; retry shortly` };
           }
           if (explicitSid) {
-            const central = await readHostSessionForAdmission(controlClient, explicitSid, { allowCompensatedCreate: true });
+            const central = await readHostSessionForAdmission(connector, explicitSid, { allowCompensatedCreate: true });
             const compensated = central?.status === 'closed' && central.metadata?.instantiationFailed === true && !central.metadata.closedAt;
             if (closedReplies.has(explicitSid) && !compensated) return { ok: false, code: 'session-not-active' };
             if (compensated) closedReplies.delete(explicitSid);
@@ -1463,7 +1467,7 @@ export async function startProductionAhpHost({
           if (idemKey && idempotencyMap.has(idemKey)) {
             const existingId = idempotencyMap.get(idemKey);
             if (closingSessions.has(existingId) || closedReplies.has(existingId)) return { ok: false, code: 'session-not-active' };
-            if (existingId !== explicitSid) await readHostSessionForAdmission(controlClient, existingId);
+            if (existingId !== explicitSid) await readHostSessionForAdmission(connector, existingId);
             const rec = sessionCache.get(existingId);
             if (rec) {
               if (!rec.published) {
