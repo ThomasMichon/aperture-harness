@@ -362,6 +362,11 @@ test('An empty Forum store cannot restore authority for a marked Session', async
     const result = await cp.dispatch({ op, params: { sessionId: 'worker', ...extra } }, actor);
     assert.equal(result.code, 'forum-unavailable');
   }
+  const replacement = await callOp(cp, 'forum.threads.create', { title: 'New Thread', mode: 'Autopilot' }, actor);
+  const request = { op: 'forum.threads.admitContract', params: { threadId: replacement.threadId, activeSessionId: 'worker' } };
+  assert.equal((await cp.dispatch(request, actor)).code, 'forum-unavailable');
+  assert.equal(empty.getWorkerBinding('worker'), null);
+  assert.equal(empty.getThread(replacement.threadId).executionStatus, 'unadmitted');
 });
 
 test('Rejected admission removes only the marker it published', async t => {
@@ -380,7 +385,7 @@ test('Rejected admission removes only the marker it published', async t => {
     const result = await cp.dispatch({
       op: 'forum.threads.admitContract', params: { threadId, activeSessionId, budgetUsd: -1 },
     }, actor);
-    assert.equal(result.code, 'invalid-input');
+    assert.equal(result.code, activeSessionId === 'ordinary' ? 'invalid-input' : 'forum-unavailable');
     assert.equal(forum.getWorkerBinding(activeSessionId), null);
   }
   assert.equal(stateStore.getSession('ordinary').forumBound, false);
@@ -610,7 +615,73 @@ test('Artifact changes fence pending, failed, and queued steering before the wor
       assert.equal(forum.listAttachments(threadId).length, 1);
       assert.equal(stops, 2);
     }
+    const replayed = await callOp(cp, 'forum.threads.attachArtifact', artifact, actor);
+    assert.equal(replayed.attachment.attachmentId, updated.attachment.attachmentId);
+    assert.equal(replayed.thread.executionStatus, 'queued');
+    assert.equal(replayed.thread.quiescenceState, 'quiescent');
+    assert.equal(replayed.thread.activeSessionId, null);
+    assert.equal(stops, phase === 'failed-handoff' ? 2 : 1);
   }
+});
+
+test('Superseding a worker revision retires failed answer handoffs and preserves their history', async t => {
+  const forum = openForumStore(':memory:');
+  t.after(() => forum.close());
+  for (const change of ['steer', 'downgrade']) {
+    const { threadId } = forum.createThread({ title: change, mode: 'Autopilot' });
+    forum.admitExecutionContract({ threadId, activeSessionId: `worker-${change}` });
+    const { card: { cardId } } = await forum.emitSteeringCard({
+      threadId, ...cardDetails, ...boundCard(`worker-${change}`), suspendWorkerFn: () => true,
+    });
+    await assert.rejects(() => forum.answerSteeringCard({
+      cardId, answers: { confirm: true }, queueResumeFn: () => false,
+    }), { code: 'resume-unavailable' });
+    const updated = change === 'steer'
+      ? await forum.postInput({ threadId, inputType: 'steer', body: 'Use a new direction', stopActiveWritersFn: () => true })
+      : await forum.setThreadMode({ threadId, mode: 'Plan', stopActiveWritersFn: () => true });
+    assert.deepEqual(updated.supersededCardIds, [cardId]);
+    const card = forum.getSteeringCard(cardId);
+    assert.equal(card.status, 'superseded');
+    assert.equal(card.handoffPending, false);
+    assert.equal(card.answer.applied, false);
+    assert.equal(card.answer.staleReason, card.supersededReason);
+    const storedAnswer = forum.listInputs(threadId).filter(i => i.payload?.cardId === cardId);
+    assert.equal(storedAnswer.length, 1);
+    assert.equal(storedAnswer[0].payload.staleReason, card.supersededReason);
+    const repeated = await forum.answerSteeringCard({
+      cardId, answers: { confirm: true }, queueResumeFn: () => assert.fail('Obsolete answer handoff must not run'),
+    });
+    assert.equal(repeated.staleReason, card.supersededReason);
+    const approval = await forum.postInput({
+      threadId, inputType: 'approval', isOperator: true, body: 'Approve the current revision',
+      expectedExecutionRevision: updated.thread.executionRevision, expectedArtifactRevision: 1,
+    });
+    assert.equal(approval.thread.conversationStatus, 'triaged');
+  }
+});
+
+test('Stale standalone answers clear operator attention only after all cards settle', async t => {
+  const forum = openForumStore(':memory:');
+  t.after(() => forum.close());
+  const { threadId } = forum.createThread({ title: 'Independent execution', mode: 'Autopilot' });
+  const admitted = forum.admitExecutionContract({ threadId, activeSessionId: 'worker' });
+  const emit = () => forum.emitSteeringCard({
+    threadId, ...cardDetails, kind: 'standalone', proposalRevision: 1, targetRevisions: { report: 1 },
+  });
+  const [first, second] = [await emit(), await emit()];
+  const answer = cardId => forum.answerSteeringCard({
+    cardId, answers: { confirm: true },
+    resolveDecisionRevisionsFn: () => ({ proposalRevision: 1, targetRevisions: { report: 2 } }),
+    commitDecisionFn: () => assert.fail('Changed targets must not commit'),
+  });
+  assert.equal((await answer(first.card.cardId)).thread.conversationStatus, 'awaiting-operator');
+  const stale = await answer(second.card.cardId);
+  assert.equal(stale.staleReason, 'targetRevision-mismatch');
+  assert.equal(stale.thread.conversationStatus, 'triaged');
+  assert.deepEqual(
+    { status: stale.thread.executionStatus, revision: stale.thread.executionRevision, session: stale.thread.activeSessionId },
+    { status: admitted.executionStatus, revision: admitted.executionRevision, session: admitted.activeSessionId },
+  );
 });
 
 describe('Phase 9.1 Forum Threads, Typed Inputs, Execution Contracts, Mode Fencing & Steering Cards', () => {

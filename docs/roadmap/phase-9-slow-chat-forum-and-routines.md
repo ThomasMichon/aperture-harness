@@ -30,6 +30,8 @@ Worker-blocking card emissions must include `sessionId`, `expectedExecutionRevis
 
 `forum.steeringCards.list` returns `{ cards, nextCursor }`. Keep the same filters and pass `nextCursor` as `cursor` for the next page. An unanswered card or a pending handoff keeps the Thread awaiting operator action.
 
+Superseding a worker revision retires its pending card handoffs without erasing their answers. A stale standalone answer stays in history but no longer keeps the Thread awaiting operator action.
+
 Plan contracts are read-only. The current Host cannot enforce read-only permissions on an active Session, so Gateway admits Plan contracts without a worker and rejects writable Venue policies. A worker fenced by a downgrade or superseding revision cannot resume with the old grant, even after its Session is no longer active on the Thread. Use a fresh Session for a new Autopilot execution.
 
 Verification settles custody only after the worker is quiescent and claims are reconciled with an explicit zero count. If the count is unknown or the worker remains bound, the Thread reports a verified deliverable with unresolved custody.

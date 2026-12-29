@@ -203,7 +203,7 @@ Forum snapshots are staged in an owner-only directory before publication. On Win
 
 During Gateway handover, the standby defers opening Forum SQLite until it owns the writer lease. If the Forum database is unavailable after startup, Forum-bound workers stay fenced, but ordinary sessions remain available for repair.
 
-An empty database does not restore a Forum worker's authority. If Gateway state marks a Session as Forum-bound but the binding is missing, restore the matching Forum snapshot before resuming that Session.
+An empty database does not restore a Forum worker's authority. If Gateway state marks a Session as Forum-bound but the binding is missing, restore the matching Forum snapshot or use a fresh Session. Admitting the old Session to a new Thread does not repair the binding.
 
 ---
 

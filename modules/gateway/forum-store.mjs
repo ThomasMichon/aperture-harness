@@ -841,15 +841,20 @@ export function openForumStore(dbPath, {
 
   function supersedeWorkerBlockingCards(threadId, oldExecRev, reason, nowIso) {
     db.prepare('DELETE FROM forum_steering_resumes WHERE thread_id = ?').run(threadId);
-    const rows = db.prepare(
-      "SELECT card_id, doc_json FROM forum_steering_cards WHERE thread_id = ? AND kind = 'worker-blocking' AND status = 'pending' AND execution_revision <= ?",
-    ).all(threadId, oldExecRev);
+    const rows = db.prepare(`
+      SELECT doc_json FROM forum_steering_cards
+      WHERE thread_id = ? AND kind = 'worker-blocking' AND execution_revision <= ?
+        AND (status = 'pending' OR (status = 'answered' AND json_extract(doc_json, '$.handoffPending') = 1))
+    `).all(threadId, oldExecRev);
     const ids = [];
     for (const r of rows) {
       const card = JSON.parse(String(r.doc_json));
-      const next = { ...card, status: 'superseded', supersededReason: reason, updatedAt: nowIso };
-      db.prepare('UPDATE forum_steering_cards SET status = ?, doc_json = ?, updated_at = ? WHERE card_id = ?')
-        .run('superseded', JSON.stringify(next), nowIso, card.cardId);
+      const answer = card.answer ? { ...card.answer, applied: false, staleReason: reason } : null;
+      saveCard({
+        ...card, status: 'superseded', supersededReason: reason, handoffPending: false,
+        ...(answer ? { answer, staleReason: reason } : {}), updatedAt: nowIso,
+      });
+      if (answer) updateCardAnswerHistory(card, answer, reason);
       ids.push(card.cardId);
     }
     return ids;
@@ -1047,12 +1052,6 @@ export function openForumStore(dbPath, {
         }));
       });
     });
-  }
-
-  function retryWriterFence(threadId, stopActiveWritersFn) {
-    const thread = getThread(threadId);
-    if (!thread) throw makeError('not-found', `Forum thread not found: ${threadId}`);
-    return finishWriterFence(thread, stopActiveWritersFn);
   }
 
   /**
@@ -1532,19 +1531,22 @@ export function openForumStore(dbPath, {
           updatedAt: nowIso,
         });
         updateCardAnswerHistory(latest, answer, staleReason);
-        const awaitingCards = thr.conversationStatus === 'awaiting-operator' && hasOutstandingCards(thr.threadId);
-        if (!staleReason) saveThread({
-          ...thr,
-          conversationStatus: thr.conversationStatus === 'awaiting-operator' && !awaitingCards ? 'triaged' : thr.conversationStatus,
-          ...(latest.kind === 'worker-blocking' ? {
-            executionStatus: 'queued',
-            statusChip: 'Steer answered · queued for worker resume',
-          } : {}),
-          updatedAt: nowIso,
-        });
+        const clearAwaiting = thr.conversationStatus === 'awaiting-operator' && !hasOutstandingCards(thr.threadId);
+        const queuedWorker = !staleReason && latest.kind === 'worker-blocking';
+        if (queuedWorker || (clearAwaiting && (!staleReason || latest.kind === 'standalone'))) {
+          saveThread({
+            ...thr,
+            conversationStatus: clearAwaiting ? 'triaged' : thr.conversationStatus,
+            ...(queuedWorker ? {
+              executionStatus: 'queued',
+              statusChip: 'Steer answered · queued for worker resume',
+            } : {}),
+            updatedAt: nowIso,
+          });
+        }
         return updated;
       });
-      emit('forum.steering_card.answered', { cardId, threadId: card.threadId, applied: finished.answer.applied, staleReason });
+      emit('forum.steering_card.answered', { cardId, threadId: card.threadId, applied: finished.answer.applied, staleReason: finished.staleReason ?? staleReason });
       return cardAnswerResult(finished);
     });
     return { ...result, deduplicated: replayed || alreadyAnswered };
@@ -1636,7 +1638,7 @@ export function openForumStore(dbPath, {
     admitExecutionContract,
     setThreadMode,
     recordDeliverableVerification,
-    retryWriterFence,
+    retryWriterFence: finishWriterFence,
     attachSanitizedExecutionArtifact,
     emitSteeringCard,
     getSteeringCard,

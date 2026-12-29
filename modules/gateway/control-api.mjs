@@ -3827,8 +3827,12 @@ export function createControlPlane({
               assertMachineAuthorized(sess.machineId, actor, admin);
               assertOwnedOrAdmin(sess, actor, admin, `session "${workerId}"`);
               const latest = forum.getThread(target.threadId);
+              const binding = forum.getWorkerBinding(workerId);
+              if (sess.forumBound === true && !binding?.threadId) {
+                throw new StateStoreError('forum-unavailable', 'Forum worker binding cannot be verified; restore the matching snapshot or use a fresh Session');
+              }
               if (sess.forumBound !== true && latest.mode === 'Autopilot' && ['active', 'idle'].includes(sess.status) && !latest.activeSessionId
-                && latest.quiescenceState !== 'pending-quiescence' && !forum.getWorkerBinding(workerId)) {
+                && latest.quiescenceState !== 'pending-quiescence' && !binding) {
                 // Publish the durable repair marker first; an interrupted admission fails closed.
                 newMarker = store.markForumBound(workerId);
               }
@@ -3865,8 +3869,9 @@ export function createControlPlane({
           const artStore = typeof getArtifactStore === 'function' ? getArtifactStore() : null;
           result = await withForumWorker(forum, target, store, actor, admin, async held => {
             const attached = forum.attachSanitizedExecutionArtifact({ ...params, artifactStore: artStore, actor: actor.principal });
-            if (held && attached.thread.quiescenceState === 'pending-quiescence') {
-              return { ...attached, ...await forum.retryWriterFence(target.threadId, info => stopForumWorker(info, actor, held)) };
+            if (attached.thread.quiescenceState === 'pending-quiescence') {
+              const stop = held ? info => stopForumWorker(info, actor, held) : null;
+              return { ...attached, ...await forum.retryWriterFence(attached.thread, stop) };
             }
             return attached;
           });
