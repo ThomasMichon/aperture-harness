@@ -24,6 +24,8 @@ const MAX_INSPECTABLE_EXCERPT_CHARS = 65_536;
 // Source-side secret and user-path scrubbers (applied strictly in memory BEFORE truncation).
 const COMPLETE_PRIVATE_KEY_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/gu;
 const URL_PARAM_RE = /([?&#])([^=&#\s]+)=([^&#\s]+)/gu;
+const HEADER_SECRET_RE = /\b(authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token)\s*:\s*[^\r\n]+/giu;
+const KV_SECRET_ASSIGN_RE = /(^|[\s,;{])(["']?)([A-Za-z0-9._%-]+)\2(\s*(?:=(?!=)|:(?!\/\/))\s*)(["']?)([^,\s;}"']+)(["']?)/gu;
 const SECRET_PARAM_KEY_RE = /(?:token|secret|password|passwd|pwd|apikey|auth|authorization|credential|sig|signature|privatekey|accesskey|sessionkey|cookie)$/u;
 const SCRUB_PATTERNS = [
   /\b(?:bearer|basic)\s+\S+/giu,
@@ -59,6 +61,13 @@ export function scrubSessionExcerpt(rawText) {
   let out = rawText;
   let redacted = false;
 
+  // Scrub HTTP credential headers (Authorization, Cookie, X-API-Key, etc.) regardless of value length.
+  HEADER_SECRET_RE.lastIndex = 0;
+  out = out.replace(HEADER_SECRET_RE, (_m, hdr) => {
+    redacted = true;
+    return `${hdr}: [REDACTED]`;
+  });
+
   // Scrub URL query/fragment credentials (recognizing api_key, api-key, access_token, etc.) BEFORE truncation.
   URL_PARAM_RE.lastIndex = 0;
   out = out.replace(URL_PARAM_RE, (match, sep, key) => {
@@ -66,6 +75,17 @@ export function scrubSessionExcerpt(rawText) {
     if (SECRET_PARAM_KEY_RE.test(norm)) {
       redacted = true;
       return `${sep}${key}=[REDACTED]`;
+    }
+    return match;
+  });
+
+  // Scrub general key=value / key: value credential assignments regardless of value length.
+  KV_SECRET_ASSIGN_RE.lastIndex = 0;
+  out = out.replace(KV_SECRET_ASSIGN_RE, (match, lead, kq, key, sep, vq, _val, vqEnd) => {
+    const norm = safeDecodeUri(key).toLowerCase().replace(/[^a-z0-9]/gu, '');
+    if (SECRET_PARAM_KEY_RE.test(norm)) {
+      redacted = true;
+      return `${lead}${kq}${key}${kq}${sep}${vq}[REDACTED]${vqEnd}`;
     }
     return match;
   });
@@ -263,13 +283,50 @@ function saveSourceCursor(spoolDir, sourceId, patch) {
 /**
  * Records the terminal source position once an AHP session writer is quiescent so host `/state`
  * cleanup knows the exact boundary that must be accounted for before reclaiming files.
+ * Detects source replacement/rotation before binding `terminalGeneration` so stale prior-generation
+ * coverage can never satisfy retirement for an unlogged replacement file.
  */
 export function markSourceTerminal({ spoolDir, sourceId, sourcePath, sourceGeneration = null } = {}) {
   const cur = loadSourceCursor(spoolDir, sourceId);
-  const st = statSync(sourcePath);
+  const ident = readSourceFileIdentity(sourcePath, cur.headBytes || 256);
+  let targetGen = sourceGeneration ?? cur.sourceGeneration;
+  const patch = {};
+
+  if (sourceGeneration !== null && sourceGeneration !== cur.sourceGeneration) {
+    patch.sourceGeneration = sourceGeneration;
+    patch.byteOffset = 0;
+    patch.acknowledgedThroughOffset = 0;
+  } else if (cur.byteOffset > 0) {
+    const inoChanged = Boolean(cur.sourceIno && ident.ino && ident.ino !== cur.sourceIno);
+    const headChanged = Boolean(
+      cur.headHash && ident.headHash && cur.headBytes > 0 && ident.size >= cur.headBytes && ident.headHash !== cur.headHash,
+    );
+    if (ident.size < cur.byteOffset || inoChanged || headChanged) {
+      targetGen = (cur.sourceGeneration || 1) + 1;
+      const freshIdent = readSourceFileIdentity(sourcePath, 256);
+      patch.sourceGeneration = targetGen;
+      patch.byteOffset = 0;
+      patch.acknowledgedThroughOffset = 0;
+      patch.sourceIno = freshIdent.ino;
+      patch.headHash = freshIdent.headHash;
+      patch.headBytes = freshIdent.headBytes;
+      patch.pendingGaps = coalescePendingGaps([
+        ...(cur.pendingGaps || []),
+        {
+          reason: 'source-truncated-or-rotated',
+          sourceGeneration: targetGen,
+          startOffset: 0,
+          endOffset: ident.size,
+          detail: `previousGen=${cur.sourceGeneration},previousOffset=${cur.byteOffset}`,
+        },
+      ]);
+    }
+  }
+
   return saveSourceCursor(spoolDir, sourceId, {
-    terminalPosition: st.size,
-    terminalGeneration: sourceGeneration ?? cur.sourceGeneration,
+    ...patch,
+    terminalPosition: ident.size,
+    terminalGeneration: targetGen,
   });
 }
 
@@ -349,6 +406,90 @@ function dedupeGaps(list) {
   return out;
 }
 
+function coalesceEvictedRanges(ranges) {
+  // Coalesce contiguous/overlapping evicted ranges per (generation, acknowledged) so unbounded
+  // evictions never lose offset-0 coverage or permanently block terminal retirement.
+  const groups = new Map();
+  for (const r of (ranges || [])) {
+    if (!r || !Number.isInteger(r.startOffset) || !Number.isInteger(r.endOffset) || r.endOffset <= r.startOffset) continue;
+    const gen = r.generation ?? 1;
+    const ack = Boolean(r.acknowledged);
+    const key = `${gen}|${ack ? '1' : '0'}`;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(r);
+  }
+  const out = [];
+  for (const [key, list] of groups.entries()) {
+    const [genStr, ackStr] = key.split('|');
+    const gen = Number(genStr);
+    const ack = ackStr === '1';
+    const sorted = list.sort((a, b) => a.startOffset - b.startOffset || a.endOffset - b.endOffset);
+    let cur = null;
+    for (const item of sorted) {
+      const ids = Array.isArray(item.batchIds) ? item.batchIds : (item.batchId ? [item.batchId] : []);
+      if (!cur) {
+        cur = { generation: gen, startOffset: item.startOffset, endOffset: item.endOffset, acknowledged: ack, batchId: ids[0] || item.batchId || null, batchIds: [...new Set(ids)] };
+      } else if (item.startOffset <= cur.endOffset) {
+        if (item.endOffset > cur.endOffset) cur.endOffset = item.endOffset;
+        cur.batchIds = [...new Set([...cur.batchIds, ...ids])].slice(-64);
+        if (!cur.batchId && ids[0]) cur.batchId = ids[0];
+      } else {
+        out.push(cur);
+        cur = { generation: gen, startOffset: item.startOffset, endOffset: item.endOffset, acknowledged: ack, batchId: ids[0] || item.batchId || null, batchIds: [...new Set(ids)] };
+      }
+    }
+    if (cur) out.push(cur);
+  }
+  return out;
+}
+
+function coalescePendingGaps(list) {
+  const evictionsByGen = new Map();
+  const others = [];
+  for (const g of dedupeGaps(list || [])) {
+    if (g.reason === 'spool-batch-evicted-unacknowledged' && Number.isInteger(g.startOffset) && Number.isInteger(g.endOffset)) {
+      const gen = g.sourceGeneration ?? 1;
+      if (!evictionsByGen.has(gen)) evictionsByGen.set(gen, []);
+      evictionsByGen.get(gen).push(g);
+    } else {
+      others.push(g);
+    }
+  }
+  const mergedEvictions = [];
+  for (const [gen, items] of evictionsByGen.entries()) {
+    const sorted = items.sort((a, b) => a.startOffset - b.startOffset || a.endOffset - b.endOffset);
+    let cur = null;
+    for (const item of sorted) {
+      const ids = Array.isArray(item.batchIds) ? item.batchIds : (item.batchId ? [item.batchId] : []);
+      if (!cur) {
+        cur = {
+          reason: 'spool-batch-evicted-unacknowledged',
+          sourceGeneration: gen,
+          startOffset: item.startOffset,
+          endOffset: item.endOffset,
+          batchId: ids[0] || null,
+          batchIds: [...new Set(ids)],
+        };
+      } else if (item.startOffset <= cur.endOffset) {
+        if (item.endOffset > cur.endOffset) cur.endOffset = item.endOffset;
+        cur.batchIds = [...new Set([...cur.batchIds, ...ids])].slice(-64);
+      } else {
+        mergedEvictions.push(cur);
+        cur = {
+          reason: 'spool-batch-evicted-unacknowledged',
+          sourceGeneration: gen,
+          startOffset: item.startOffset,
+          endOffset: item.endOffset,
+          batchId: ids[0] || null,
+          batchIds: [...new Set(ids)],
+        };
+      }
+    }
+    if (cur) mergedEvictions.push(cur);
+  }
+  return [...mergedEvictions, ...others.slice(-100)];
+}
+
 function recordEvictedBatchGap(spoolDir, item) {
   let env;
   try {
@@ -373,33 +514,37 @@ function recordEvictedBatchGap(spoolDir, item) {
     ? {
       reason: 'spool-batch-evicted-unacknowledged',
       batchId: env.batchId,
+      batchIds: [env.batchId],
       sourceGeneration: gen,
       startOffset: env.startOffset,
       endOffset: env.endOffset,
     }
     : null;
 
-  const nextPendingGaps = dedupeGaps([
+  const nextPendingGaps = coalescePendingGaps([
     ...(cur.pendingGaps || []),
     ...carriedGaps,
     ...(newGap ? [newGap] : []),
-  ]).slice(-200);
+  ]);
 
-  const nextEvictedRanges = [...(cur.evictedRanges || [])];
-  if (hasRange && !nextEvictedRanges.some(r => r && r.batchId === env.batchId)) {
-    nextEvictedRanges.push({
-      batchId: env.batchId,
-      generation: gen,
-      startOffset: env.startOffset,
-      endOffset: env.endOffset,
-      acknowledged: false,
-    });
-  }
+  const nextEvictedRanges = coalesceEvictedRanges([
+    ...(cur.evictedRanges || []),
+    ...(hasRange
+      ? [{
+        batchId: env.batchId,
+        batchIds: [env.batchId],
+        generation: gen,
+        startOffset: env.startOffset,
+        endOffset: env.endOffset,
+        acknowledged: false,
+      }]
+      : []),
+  ]);
 
   // Persist eviction range and carried omissions to cursor BEFORE unlinking the batch file.
   saveSourceCursor(spoolDir, env.sourceId, {
     pendingGaps: nextPendingGaps,
-    evictedRanges: nextEvictedRanges.slice(-200),
+    evictedRanges: nextEvictedRanges,
     gaps: dedupeGaps([...(cur.gaps || []), ...carriedGaps, ...(newGap ? [newGap] : [])]).slice(-200),
   });
   rmSync(item.fullPath, { force: true });
@@ -545,12 +690,36 @@ export function ingestSessionSourceDelta({
           // Single JSONL record exceeds maxBatchBytes: scan forward for its terminator and record an explicit omission.
           const termPos = scanForLineTerminator(fd, startOff + bytesRead, ident.size);
           if (termPos === -1) {
-            return { sealed: false, reason: 'partial-record-pending', cursor: cur, gaps };
+            if (cur.terminalPosition !== null && effectiveGen === cur.terminalGeneration && ident.size >= cur.terminalPosition) {
+              nextOffset = ident.size;
+              omittedCount++;
+              gaps.push({
+                reason: 'unterminated-terminal-tail-omitted',
+                sourceGeneration: effectiveGen,
+                startOffset: startOff,
+                endOffset: nextOffset,
+                detail: `bytes=${nextOffset - startOff}`,
+              });
+            } else {
+              return { sealed: false, reason: 'partial-record-pending', cursor: cur, gaps };
+            }
+          } else {
+            nextOffset = termPos + 1;
+            omittedCount++;
+            gaps.push({
+              reason: 'oversized-source-record-omitted',
+              sourceGeneration: effectiveGen,
+              startOffset: startOff,
+              endOffset: nextOffset,
+              detail: `bytes=${nextOffset - startOff}`,
+            });
           }
-          nextOffset = termPos + 1;
+        } else if (cur.terminalPosition !== null && effectiveGen === cur.terminalGeneration && ident.size >= cur.terminalPosition) {
+          // Source is declared quiescent (terminal) with an unrecoverable unterminated tail: seal explicit omission.
+          nextOffset = ident.size;
           omittedCount++;
           gaps.push({
-            reason: 'oversized-source-record-omitted',
+            reason: 'unterminated-terminal-tail-omitted',
             sourceGeneration: effectiveGen,
             startOffset: startOff,
             endOffset: nextOffset,
@@ -569,7 +738,7 @@ export function ingestSessionSourceDelta({
 
     if (completeChunk) {
       // Iterate line-by-line by byte offsets so `maxBatchBytes` bounds the SERIALIZED sanitized payload
-      // and the cursor advances strictly through the lines included in this batch.
+      // (including the very first record) and the cursor advances strictly through included lines.
       let pos = 0;
       let consumedBytes = 0;
       while (pos < completeChunk.length) {
@@ -600,6 +769,20 @@ export function ingestSessionSourceDelta({
         }
         const jsonLine = `${JSON.stringify(sanitized.event)}\n`;
         const lineBytes = Buffer.byteLength(jsonLine, 'utf8');
+        if (lineBytes > maxBatchBytes) {
+          // Individually oversized sanitized record: omit with explicit gap rather than emitting an oversized batch.
+          omittedCount++;
+          gaps.push({
+            reason: 'oversized-sanitized-record-omitted',
+            sourceGeneration: effectiveGen,
+            startOffset: startOff + pos,
+            endOffset: startOff + lineEnd,
+            detail: `bytes=${lineBytes}`,
+          });
+          consumedBytes = lineEnd;
+          pos = lineEnd;
+          continue;
+        }
         if (serializedLines.length > 0 && serializedBytes + lineBytes > maxBatchBytes) {
           // Stop cleanly before exceeding the serialized batch bound; remaining lines ingest on next call.
           break;
@@ -654,10 +837,13 @@ export function ingestSessionSourceDelta({
   const acknowledgedEvictionBatchIds = [
     ...new Set(
       gaps
-        .filter(g => g.reason === 'spool-batch-evicted-unacknowledged' && typeof g.batchId === 'string')
-        .map(g => g.batchId),
+        .filter(g => g.reason === 'spool-batch-evicted-unacknowledged')
+        .flatMap(g => (Array.isArray(g.batchIds) ? g.batchIds : (typeof g.batchId === 'string' ? [g.batchId] : []))),
     ),
   ];
+  const acknowledgedEvictionRanges = gaps
+    .filter(g => g.reason === 'spool-batch-evicted-unacknowledged' && Number.isInteger(g.startOffset) && Number.isInteger(g.endOffset))
+    .map(g => ({ generation: g.sourceGeneration ?? effectiveGen, startOffset: g.startOffset, endOffset: g.endOffset }));
 
   const batchEnvelope = {
     schemaVersion: SESSION_LOG_SCHEMA_VERSION,
@@ -678,12 +864,24 @@ export function ingestSessionSourceDelta({
     payloadSha256: packed.sha256,
     gaps,
     acknowledgedEvictionBatchIds,
+    acknowledgedEvictionRanges,
     payloadB64: packed.compressed.toString('base64'),
   };
 
   const batchPath = join(batchesDir(spoolDir), `${batchId}.json`);
-  const approxBytes = Buffer.byteLength(JSON.stringify(batchEnvelope), 'utf8');
-  const pruneRes = pruneProducerSpool(spoolDir, { nowMs, maxBytes: maxSpoolBytes, reserveBytes: approxBytes });
+  // Measure exact pretty-printed bytes matching writeVersionedStateAtomic and defer if spool cannot fit it.
+  const actualEnvelopeBytes = Buffer.byteLength(`${JSON.stringify(batchEnvelope, null, 2)}\n`, 'utf8');
+  const pruneRes = pruneProducerSpool(spoolDir, { nowMs, maxBytes: maxSpoolBytes, reserveBytes: actualEnvelopeBytes });
+  if (pruneRes.totalBytes + actualEnvelopeBytes > maxSpoolBytes) {
+    return {
+      sealed: false,
+      reason: 'spool-budget-exceeded',
+      batchBytes: actualEnvelopeBytes,
+      spoolBytes: pruneRes.totalBytes,
+      maxSpoolBytes,
+      cursor: loadSourceCursor(spoolDir, sourceId),
+    };
+  }
 
   // Persist sealed batch BEFORE advancing cursor (crash-safe progress).
   writeVersionedStateAtomic(batchPath, batchEnvelope, {
@@ -702,7 +900,7 @@ export function ingestSessionSourceDelta({
     sourceGeneration: effectiveGen,
     byteOffset: nextOffset,
     ...cursorIdentPatch,
-    pendingGaps: newEvictionGaps,
+    pendingGaps: coalescePendingGaps(newEvictionGaps),
     gaps: dedupeGaps([...(postPruneCur.gaps || []), ...gaps]).slice(-200),
   });
 
@@ -748,11 +946,18 @@ export function acknowledgeBatchReceipt(spoolDir, batchId) {
     }
   }
 
-  if (Array.isArray(batch.acknowledgedEvictionBatchIds) && batch.acknowledgedEvictionBatchIds.length > 0) {
-    const ackSet = new Set(batch.acknowledgedEvictionBatchIds);
-    patch.evictedRanges = (cur.evictedRanges || []).map(r => (
-      r && ackSet.has(r.batchId) ? { ...r, acknowledged: true } : r
-    ));
+  const ackIds = new Set(Array.isArray(batch.acknowledgedEvictionBatchIds) ? batch.acknowledgedEvictionBatchIds : []);
+  const ackRanges = Array.isArray(batch.acknowledgedEvictionRanges) ? batch.acknowledgedEvictionRanges : [];
+  if (ackIds.size > 0 || ackRanges.length > 0) {
+    patch.evictedRanges = coalesceEvictedRanges((cur.evictedRanges || []).map(r => {
+      if (!r) return r;
+      const matchedId = (r.batchId && ackIds.has(r.batchId))
+        || (Array.isArray(r.batchIds) && r.batchIds.some(id => ackIds.has(id)));
+      const matchedRange = ackRanges.some(ar => (
+        ar && ar.generation === r.generation && ar.startOffset <= r.startOffset && ar.endOffset >= r.endOffset
+      ));
+      return (matchedId || matchedRange) ? { ...r, acknowledged: true } : r;
+    }));
   }
 
   // Persist acknowledgement coverage BEFORE deleting the spool batch file (crash-safe reclamation).
