@@ -91,6 +91,7 @@ export function createVaultRelay({
         headerName: evalRes.binding.headerName,
         scheme: evalRes.binding.scheme,
         maxTtlSec: evalRes.binding.maxTtlSec,
+        allowReusable: evalRes.binding.allowReusable === true,
         account: evalRes.binding.account,
         params: evalRes.binding.params,
       }))
@@ -274,19 +275,20 @@ export function createVaultRelay({
         );
       }
 
-      // Strictly enforce visions/vault.md short-lived credential contract on all client RPCs:
-      // Reusable/non-expiring credentials stay host-side and are never exported over IPC or Gateway,
-      // and actual credential lifetime must not exceed the binding's configured maxTtlSec.
+      // Enforce short-lived credential policy by default; permit non-expiring/reusable credentials
+      // only when the operator explicitly opts in (`allowReusable: true`) on a binding whose
+      // upstream token cannot be rotated automatically, bounding relay cache lifetime to maxTtlSec.
       const hasExplicitExpiry = Boolean(issued.expiresAt) || (Number.isSafeInteger(issued.ttlSec) && issued.ttlSec > 0);
       const isReusable = Boolean(issued.reusable) || !hasExplicitExpiry;
-      if (isReusable) {
+      const allowReusable = evalRes.binding.allowReusable === true;
+      if (isReusable && !allowReusable) {
         return vaultRefusal(
           'policy_denied',
-          `Provider "${evalRes.binding.provider}" returned a reusable/non-expiring credential; Aperture Vault only issues genuinely short-lived credentials`,
+          `Provider "${evalRes.binding.provider}" returned a reusable/non-expiring credential; Aperture Vault requires short-lived credentials unless the binding explicitly sets allowReusable: true`,
           {
             provider: evalRes.binding.provider,
             bindingId: evalRes.binding.id,
-            hint: 'Use a short-lived token provider (e.g. Entra/OIDC broker or expiring token exchange) instead of exporting reusable secrets',
+            hint: 'Use a short-lived token provider or set allowReusable: true on this binding if the credential cannot be automatically rotated',
           },
         );
       }
@@ -304,11 +306,14 @@ export function createVaultRelay({
       const issuedAt = nowFn();
       const maxTtlMs = (evalRes.binding.maxTtlSec || DEFAULT_MAX_TTL_SEC) * 1000;
       let providerExpMs = null;
-      if (issued.expiresAt) {
+      if (issued.expiresAt !== undefined && issued.expiresAt !== null) {
         const parsedExp = Date.parse(issued.expiresAt);
         if (Number.isFinite(parsedExp)) providerExpMs = parsedExp;
-      } else if (Number.isSafeInteger(issued.ttlSec) && issued.ttlSec > 0) {
-        providerExpMs = issuedAt + issued.ttlSec * 1000;
+      } else if (issued.ttlSec !== undefined && issued.ttlSec !== null) {
+        const ttlNum = Number(issued.ttlSec);
+        if (Number.isFinite(ttlNum)) providerExpMs = issuedAt + ttlNum * 1000;
+      } else if (allowReusable) {
+        providerExpMs = issuedAt + maxTtlMs;
       }
       if (providerExpMs === null || providerExpMs <= issuedAt) {
         return vaultRefusal('sign_in_required', `Provider "${evalRes.binding.provider}" returned an already-expired credential`, {
@@ -318,15 +323,19 @@ export function createVaultRelay({
         });
       }
       if (providerExpMs - issuedAt > maxTtlMs) {
-        return vaultRefusal(
-          'policy_denied',
-          `Provider "${evalRes.binding.provider}" issued a credential valid for ${Math.ceil((providerExpMs - issuedAt) / 1000)}s, exceeding binding maxTtlSec (${evalRes.binding.maxTtlSec}s)`,
-          {
-            provider: evalRes.binding.provider,
-            bindingId: evalRes.binding.id,
-            hint: 'Configure the provider to issue shorter-lived tokens or raise the binding maxTtlSec within the allowed ceiling',
-          },
-        );
+        if (allowReusable) {
+          providerExpMs = issuedAt + maxTtlMs;
+        } else {
+          return vaultRefusal(
+            'policy_denied',
+            `Provider "${evalRes.binding.provider}" issued a credential valid for ${Math.ceil((providerExpMs - issuedAt) / 1000)}s, exceeding binding maxTtlSec (${evalRes.binding.maxTtlSec}s)`,
+            {
+              provider: evalRes.binding.provider,
+              bindingId: evalRes.binding.id,
+              hint: 'Configure the provider to issue shorter-lived tokens or raise the binding maxTtlSec within the allowed ceiling',
+            },
+          );
+        }
       }
 
       const cacheUntilMs = providerExpMs - EXPIRY_SKEW_MS;
