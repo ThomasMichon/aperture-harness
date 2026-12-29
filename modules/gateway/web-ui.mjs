@@ -693,6 +693,79 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       const form = el('form', '', 'steering-response');
       if (typeof doc.prompt === 'string') row.append(el('div', doc.prompt, 'inbox-card-prompt'));
       row.append(form);
+      if (Array.isArray(doc.forumQuestions)) {
+        const readAnswers = [];
+        if (!doc.forumAnswer) {
+          for (const q of doc.forumQuestions) {
+            const label = el('label', q.prompt, 'inbox-card-prompt');
+            const multi = q.type === 'multi-select';
+            const typedChoice = q.type === 'single-select' && q.allowFreeText;
+            const field = q.type === 'text' || typedChoice ? el('textarea') : el('select');
+            field.setAttribute('aria-label', q.prompt);
+            field.required = q.required && !multi;
+            if (field.tagName === 'TEXTAREA') {
+              field.rows = 2;
+              field.maxLength = 4000;
+              if (typedChoice) field.placeholder = q.options.map(o => o.label).join(' · ');
+            } else {
+              field.multiple = multi;
+              if (!multi) {
+                const option = el('option', 'Choose an answer');
+                option.value = '';
+                field.append(option);
+              }
+              for (const choice of q.type === 'boolean' ? [{ value: 'yes', label: 'Yes' }, { value: 'no', label: 'No' }] : q.options) {
+                const option = el('option', choice.label);
+                option.value = choice.value;
+                field.append(option);
+              }
+            }
+            form.append(label, field);
+            const extras = multi && q.allowFreeText ? el('textarea') : null;
+            if (extras) {
+              extras.rows = 2;
+              extras.maxLength = 4000;
+              extras.setAttribute('aria-label', 'Other choices for ' + q.prompt);
+              extras.placeholder = 'Optional: enter other choices, one per line';
+              form.append(extras);
+            }
+            readAnswers.push(() => {
+              if (multi) return [q.id, [...new Set([
+                ...Array.from(field.selectedOptions, option => option.value),
+                ...(extras ? extras.value.split(/\\r?\\n/).map(value => value.trim()).filter(Boolean) : []),
+              ])]];
+              if (q.type === 'boolean') return [q.id, field.value ? field.value === 'yes' : null];
+              return [q.id, field.value];
+            });
+          }
+        }
+        const submit = el('button', doc.forumAnswer ? 'Retry Application' : 'Submit Response', 'small');
+        submit.type = 'submit';
+        const status = el('span', '', 'ep-sub');
+        status.setAttribute('role', 'status');
+        form.append(submit, status);
+        form.addEventListener('submit', async ev => {
+          ev.preventDefault();
+          if (steeringSubmitting) return;
+          steeringSubmitting = true;
+          submit.disabled = true;
+          status.textContent = '';
+          try {
+            await rpc('inbox.answerSteeringCard', { cardId: item.cardId, ...(doc.forumAnswer ? {} : { answers: Object.fromEntries(readAnswers.map(read => read())) }) });
+            await advance();
+          } catch (err) {
+            status.textContent = 'Could not apply the Forum answer: ' + err.message;
+            if (activeTab === 'inbox' && activeLens === 'operator-inbox') {
+              document.getElementById('inbox-triage-banner').textContent = 'Reload Snapshot to check whether the Forum saved the answer.';
+              document.getElementById('inbox-triage-banner').style.display = 'block';
+            }
+          } finally {
+            steeringSubmitting = false;
+            submit.disabled = false;
+          }
+        });
+        return row;
+      }
       if (item.answered) {
         renderAdvanceControls();
         return row;
@@ -823,7 +896,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
           inboxLoading = false;
           moreBtn.disabled = false;
           if (restoreSteeringFocus) {
-            const controls = '.steering-response select, .steering-response textarea, [data-steering-continue]';
+            const controls = '.steering-response select, .steering-response textarea, .steering-response button';
             const currentCard = focusCardId === undefined ? listEl : renderedInboxItems.get(focusCardId);
             (currentCard?.querySelector(controls) || document.getElementById('btn-inbox-reload')).focus();
           }

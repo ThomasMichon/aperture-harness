@@ -235,7 +235,8 @@ async function installInboxFixture(page) {
   const cards = [
     { itemId: 'steer-first', cardId: 'card-first', kind: 'steering-card', title: `Review next steps: ${longUrl}`, statusChip: 'Needs answer', priority: 90,
       doc: { prompt: `How should this work proceed? ${longUrl}`, actions: [{ id: 'plan', label: 'Make a plan', requiresText: true }] } },
-    { itemId: 'steer-second', cardId: 'card-second', kind: 'steering-card', title: 'Confirm timing', statusChip: 'Needs answer', priority: 85, doc: {} },
+    { itemId: 'steer-second', cardId: 'card-second', kind: 'steering-card', title: 'Confirm timing', statusChip: 'Needs answer', priority: 85,
+      doc: { forumQuestions: [{ id: 'confirm', type: 'boolean', prompt: 'Confirm the timing?', required: true }] } },
   ];
   const exception = {
     itemId: 'routine-exception', kind: 'routine-exception', title: 'Routine custody needs settlement', statusChip: 'Needs action',
@@ -294,7 +295,7 @@ async function installInboxFixture(page) {
         result = { items, snapshotRev, nextCursor: 'next' };
       }
     } else if (op === 'inbox.answerSteeringCard') {
-      if (params.text !== 'Proceed tomorrow') error = 'Answer was rejected';
+      if (params.cardId === 'card-second' ? params.answers?.confirm !== true : params.text !== 'Proceed tomorrow') error = 'Answer was rejected';
       else {
         cards.find(card => card.cardId === params.cardId).answered = true;
         snapshotRev++;
@@ -496,7 +497,7 @@ async function main() {
             await page.getByText('Could not advance: Advancement did not commit').waitFor();
             await page.reload({ waitUntil: 'domcontentloaded' });
             await page.getByText('Response saved.').waitFor();
-            assert.equal(await page.locator('#view-inbox textarea').count(), 1);
+            assert.equal(await page.locator('#view-inbox textarea').count(), 0);
             await page.getByRole('button', { name: 'Continue Triage' }).click();
             await page.getByText('Inbox unavailable: Snapshot query unavailable').waitFor();
             await page.click('#btn-inbox-reload');
@@ -509,15 +510,16 @@ async function main() {
             assert.equal(await page.locator('#inbox-snapshot-rev').textContent(), '—');
             await page.click('#btn-inbox-reload');
             await page.getByText('Review next steps').waitFor({ state: 'detached' });
-            await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === 'Steering response');
+            await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === 'Confirm the timing?');
             await page.getByText('Confirm timing').waitFor();
             assert.deepEqual(inbox.calls.find(c => c.op === 'inbox.advanceSteeringTriage')?.params, { answeredCardId: 'card-first' });
             assert.equal(await page.locator('#inbox-snapshot-rev').textContent(), 'rev 9');
             assert.equal(inbox.calls.filter(c => c.op === 'inbox.answerSteeringCard' && c.params.cardId === 'card-first').length, 2);
             assert.ok(inbox.calls.some(c => c.op === 'inbox.query' && c.params.onlySteeringCards && c.params.limit === 1));
-            await page.locator('#view-inbox textarea').fill('Proceed tomorrow');
+            await page.getByLabel('Confirm the timing?').selectOption('yes');
             await page.getByRole('button', { name: 'Submit Response' }).click();
             await page.getByText('Confirm timing').waitFor({ state: 'detached' });
+            assert.deepEqual(inbox.calls.find(c => c.op === 'inbox.answerSteeringCard' && c.params.cardId === 'card-second')?.params.answers, { confirm: true });
             await page.waitForFunction(() => document.activeElement?.id === 'btn-inbox-reload');
 
             await page.click('#btn-inbox-more');

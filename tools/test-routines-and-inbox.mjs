@@ -1,17 +1,20 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, test } from 'node:test';
 import { createControlPlane } from '../modules/gateway/control-api.mjs';
+import { resolveRoutinesStorePath } from '../modules/gateway/cli.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
 import { dispatchStateRpc } from '../modules/gateway/state-service.mjs';
 import { createGatewayStateStore } from '../modules/gateway/state-store.mjs';
 import {
   deriveLogicalOccurrenceId,
   openRoutinesAndInboxStore,
+  snapshotRoutinesDatabase,
 } from '../modules/gateway/routines-and-inbox.mjs';
 import { renderObservatoryHtml } from '../modules/gateway/web-ui.mjs';
 
@@ -28,6 +31,98 @@ function start(store, routine, scheduleSlotKey) {
 }
 
 describe('Routine and Inbox regression cases', () => {
+  test('routines serve path resolves overrides and rejects invalid restore paths', () => {
+    assert.equal(resolveRoutinesStorePath(undefined, 'restored.sqlite'), resolve('restored.sqlite'));
+    assert.equal(resolveRoutinesStorePath('other.sqlite', 'restored.sqlite'), resolve('other.sqlite'));
+    for (const bad of [null, false, ' ', ':memory:', 'a\0b']) assert.throws(() => resolveRoutinesStorePath(bad), /file path/u);
+    assert.throws(() => createGatewayHub({ verifyAuth: () => ({ ok: false }), routinesStorePath: ' ' }), /file path/u);
+  });
+
+  test('[os-boundary] routines SQLite rejects database, parent, and sidecar symlinks on every open path', t => {
+    const dbPath = fixtureDb(t);
+    const dir = dirname(dbPath);
+    const target = join(dir, 'target');
+    writeFileSync(target, 'protected');
+    for (const suffix of ['', '-wal', '-shm', '-journal']) {
+      const path = `${dbPath}${suffix}`;
+      try { symlinkSync(target, path, 'file'); } catch (err) {
+        if (process.platform === 'win32' && ['EPERM', 'EACCES'].includes(err.code)) { t.skip('Windows file symlinks are not permitted'); return; }
+        throw err;
+      }
+      try {
+        assert.throws(() => openRoutinesAndInboxStore(dbPath), { code: 'unsafe-path' });
+        assert.throws(() => openRoutinesAndInboxStore(dbPath, { readOnly: true }), { code: 'unsafe-path' });
+        assert.throws(() => snapshotRoutinesDatabase(dbPath, join(dir, 'snapshot')), { code: 'unsafe-path' });
+      } finally {
+        rmSync(path, { force: true });
+      }
+    }
+    const directory = join(dir, 'linked-directory');
+    symlinkSync(dir, directory, process.platform === 'win32' ? 'junction' : 'dir');
+    for (const open of [path => openRoutinesAndInboxStore(path), path => openRoutinesAndInboxStore(path, { readOnly: true }),
+      path => snapshotRoutinesDatabase(path, join(dir, 'snapshot'))]) {
+      assert.throws(() => open(join(directory, 'target')), { code: 'unsafe-path' });
+    }
+    assert.equal(readFileSync(target, 'utf8'), 'protected');
+  });
+
+  test('[os-boundary] routine snapshots publish privately without overwriting a destination', t => {
+    const path = fixtureDb(t);
+    const store = openRoutinesAndInboxStore(':memory:');
+    try {
+      store.registerRoutine({ routineId: 'snapshotted', title: 'Private routine' });
+      store.snapshot(path);
+      if (process.platform !== 'win32') assert.equal(statSync(path).mode & 0o777, 0o600);
+      else {
+        const powershell = join(process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows',
+          'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+        const result = spawnSync(powershell, ['-NoProfile', '-NonInteractive', '-Command', `
+          $ErrorActionPreference = 'Stop'
+          $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
+          $rules = [IO.File]::GetAccessControl($env:APERTURE_TEST_SNAPSHOT).GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])
+          if (!$rules.Count -or ($rules | Where-Object { $_.IdentityReference -ne $user })) { exit 1 }
+        `], { env: { ...process.env, APERTURE_TEST_SNAPSHOT: path }, windowsHide: true, timeout: 5000, encoding: 'utf8' });
+        assert.equal(result.status, 0, result.stderr);
+      }
+      const saved = readFileSync(path);
+      assert.throws(() => store.snapshot(path), { code: 'EEXIST' });
+      assert.deepEqual(readFileSync(path), saved);
+      assert.deepEqual(readdirSync(dirname(path)), ['routines.sqlite']);
+    } finally {
+      store.close();
+    }
+  });
+
+  test('delivery failures stop at the limit, show one exception, and an explicit retry uses the same key', async () => {
+    let now = Date.UTC(2026, 0, 1);
+    const store = openRoutinesAndInboxStore(':memory:', { nowMs: () => now });
+    try {
+      const routine = store.registerRoutine({ routineId: 'delivery-limit', title: 'Deliver once', remediationBackoffMs: 1000 });
+      const { occurrence } = await start(store, routine, 'one');
+      const keys = [];
+      const dispatchRemediationFn = ({ idempotencyKey }) => { keys.push(idempotencyKey); throw new Error('Host unavailable'); };
+      await store.evaluateOccurrence({ ...makeEvidence(occurrence, { failed: true }), evaluateFn: () => 'fail', dispatchRemediationFn });
+      for (let i = 0; i < 5; i++) {
+        now += 1000;
+        await store.tick({ dispatchRemediationFn });
+      }
+      assert.equal(keys.length, 3);
+      assert.equal(new Set(keys).size, 1);
+      const [exception] = store.queryInbox().items;
+      assert.equal(store.queryInbox().items.length, 1);
+      assert.match(exception.doc.detail, /Host unavailable.*\nRestore Host connectivity/u);
+      const retry = await store.retryRemediationDelivery(occurrence.occurrenceId);
+      assert.equal(retry.idempotencyKey, keys[0]);
+      assert.equal((await store.tick({ dispatchRemediationFn: job => {
+        assert.equal(job.idempotencyKey, keys[0]);
+        return { ok: true };
+      } })).remediationsDispatched, 1);
+      assert.deepEqual(store.queryInbox().items, []);
+    } finally {
+      store.close();
+    }
+  });
+
   test('routine registration and graduation reject oversized criteria without changing the contract', async () => {
     const stateStore = createGatewayStateStore();
     const routinesStore = openRoutinesAndInboxStore(':memory:');

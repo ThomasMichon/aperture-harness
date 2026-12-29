@@ -1,8 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { chmodSync, closeSync, existsSync, mkdirSync, openSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { dirname, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { assertSafeDatabasePaths, makeSnapshotStagingPrivate } from './forum-store.mjs';
 
 let cachedDatabaseSync = null;
 function loadDatabaseSync() {
@@ -63,6 +64,7 @@ export function queryEmptyInbox({ lens = 'operator-inbox', cursor = null } = {})
 
 const SAFE_ID_RE = /^[a-z0-9][a-z0-9._:/-]{0,127}$/iu;
 const ROUTINE_WORK_BATCH = 4;
+const MAX_REMEDIATION_DELIVERY_FAILURES = 3;
 const ACTIVE_OCCURRENCE = `state IN ('starting', 'running', 'awaiting-eval', 'escalated', 'paused')
   OR (state = 'completed' AND session_id <> '' AND json_extract(doc_json, '$.sessionRetiredAt') IS NULL)`;
 const RECOVERY_META_KEY = 'routineRecovery';
@@ -188,10 +190,17 @@ export function evaluateRoutineEvidence({ occurrence, evidence }) {
 }
 
 function writeSqliteSnapshot(db, destination) {
-  closeSync(openSync(destination, 'wx', 0o600));
+  destination = resolve(destination);
+  assertSafeDatabasePaths(destination, makeError);
+  if (existsSync(destination)) throw makeError('EEXIST', 'Routines snapshot destination already exists');
+  const dir = dirname(destination);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const staging = mkdtempSync(join(dir, '.routines-'));
   try {
-    db.prepare('VACUUM INTO ?').run(destination);
-    const copy = new (loadDatabaseSync())(destination);
+    makeSnapshotStagingPrivate(staging, makeError);
+    const temporary = join(staging, 'snapshot');
+    db.prepare('VACUUM INTO ?').run(temporary);
+    const copy = new (loadDatabaseSync())(temporary);
     try {
       copy.prepare('INSERT OR REPLACE INTO routines_meta (key, value) VALUES (?, ?)').run(RECOVERY_META_KEY, JSON.stringify({
         recoveryId: randomUUID(), phase: 'paused', backedUpAt: new Date().toISOString(),
@@ -199,13 +208,15 @@ function writeSqliteSnapshot(db, destination) {
     } finally {
       copy.close();
     }
-  } catch (err) {
-    rmSync(destination, { force: true });
-    throw err;
+    tightenPrivateFile(temporary);
+    linkSync(temporary, destination);
+  } finally {
+    rmSync(staging, { recursive: true, force: true });
   }
 }
 
 function openReadOnlyDatabase(path) {
+  assertSafeDatabasePaths(path, makeError);
   const wal = existsSync(`${path}-wal`);
   const shm = existsSync(`${path}-shm`);
   if (wal !== shm) throw makeError('store-unavailable', 'SQLite WAL is not ready for a read-only connection');
@@ -216,8 +227,11 @@ function openReadOnlyDatabase(path) {
 }
 
 export function snapshotRoutinesDatabase(source, destination) {
-  if (!source || !existsSync(source)) return false;
-  const db = openReadOnlyDatabase(resolve(source));
+  if (!source) return false;
+  source = resolve(source);
+  assertSafeDatabasePaths(source, makeError);
+  if (!existsSync(source)) return false;
+  const db = openReadOnlyDatabase(source);
   try {
     writeSqliteSnapshot(db, destination);
     return true;
@@ -253,11 +267,13 @@ export function openRoutinesAndInboxStore(dbPath, {
     read(reader => reader.prepare('SELECT 1 FROM inbox_items LIMIT 1').get());
     return {
       dbPath, queryInbox: opts => read(reader => readInbox(opts, reader)),
+      hasForumCardProjection: cardId => read(reader => hasForumCardProjection(cardId, reader)),
       getRecoveryStatus: () => read(reader => recoveryStatus(reader)), close() { closed = true; },
     };
   }
   const db = withWriterFence(() => {
     if (!isMemory) {
+      assertSafeDatabasePaths(dbPath, makeError);
       if (existsSync(dbPath)) {
         // The admitted writer may recover SQLite's WAL after a crash, including missing lock sidecars.
         const probe = new DatabaseSync(dbPath, { readOnly: true });
@@ -695,6 +711,7 @@ export function openRoutinesAndInboxStore(dbPath, {
       completed: 'Completed', escalated: 'Escalated', 'recovery-skipped': 'Skipped after restore',
     };
     const custodyUnresolved = occ.state === 'completed' && Boolean(occ.custodyIssue);
+    const deliveryFailed = occ.state === 'escalated' && Boolean(occ.remediationDeliveryError);
     const retirementFailed = occ.state === 'completed' && !occ.sessionRetiredAt && Boolean(occ.retireError);
     const retirementDetail = retirementFailed
       ? [...new Set([occ.custodyIssue, occ.retireErrorDetail || `Session closure failed (${occ.retireError}).`].filter(Boolean))].join('\n')
@@ -702,6 +719,7 @@ export function openRoutinesAndInboxStore(dbPath, {
     const retirementFields = {
       custodyIssue: custodyUnresolved ? occ.custodyIssue : undefined,
       retireError: retirementFailed ? occ.retireError : undefined,
+      remediationDeliveryError: deliveryFailed ? occ.remediationDeliveryError : undefined,
     };
     upsertOccurrenceProjection({
       itemId: `occ:${occ.occurrenceId}`, lens: 'automated-routines',
@@ -723,12 +741,16 @@ export function openRoutinesAndInboxStore(dbPath, {
       itemId, lens: 'operator-inbox', kind: 'routine-exception', priority: 90, escalated: true,
       title: custodyUnresolved ? `Routine custody needs settlement: ${routine.title} (${occ.scheduleSlotKey})`
         : retirementFailed ? `Routine session could not close: ${routine.title} (${occ.scheduleSlotKey})`
+          : deliveryFailed ? `Routine remediation could not be delivered: ${routine.title}`
           : `Routine exception (${occ.lastVerdict}): ${routine.title}`,
       statusChip: custodyUnresolved ? 'Settle or transfer ownership claims'
-        : retirementFailed ? 'Session closure will retry' : `${occ.lastVerdict} · ${occ.lastVerdictDetail || 'action required'}`.slice(0, 120),
+        : retirementFailed ? 'Session closure will retry' : deliveryFailed ? 'Host delivery requires attention'
+          : `${occ.lastVerdict} · ${occ.lastVerdictDetail || 'action required'}`.slice(0, 120),
       threadId: routine.sourceThreadId, routineId: occ.routineId,
       doc: { occurrenceId: occ.occurrenceId, sessionId: occ.sessionId, state: occ.state, verdict: occ.lastVerdict,
-        detail: retirementDetail ?? occ.custodyIssue ?? occ.lastVerdictDetail, nextBackoffAt: occ.nextBackoffAt, ...retirementFields },
+        detail: deliveryFailed
+          ? `${occ.remediationDeliveryError}\nRestore Host connectivity, then use routines.retryRemediationDelivery for this occurrence.`
+          : retirementDetail ?? occ.custodyIssue ?? occ.lastVerdictDetail, nextBackoffAt: occ.nextBackoffAt, ...retirementFields },
       nowIso: occ.updatedAt,
     });
   }
@@ -910,8 +932,9 @@ export function openRoutinesAndInboxStore(dbPath, {
         const now = nowMs();
         const pending = Boolean(hasPendingRemediation.get(id));
         const enqueue = verdict === 'fail' && !pending && occ.remediationAttempts < maxAttempts;
+        const deliveryError = verdict === 'fail' && pending ? occ.remediationDeliveryError : null;
         const state = verdict === 'pass' ? 'completed' : verdict === 'not-yet' ? 'awaiting-eval'
-          : verdict === 'fail' && (enqueue || pending) ? 'running' : 'escalated';
+          : verdict === 'fail' && (enqueue || pending) && !deliveryError ? 'running' : 'escalated';
         const attempt = occ.remediationAttempts + (enqueue ? 1 : 0);
         const delay = enqueue ? backoffMs * attempt : verdict === 'cannot-verify' ? cannotVerifyBackoffMs : 0;
         const nextBackoffAt = delay ? new Date(now + delay).toISOString()
@@ -920,6 +943,7 @@ export function openRoutinesAndInboxStore(dbPath, {
         const updated = {
           ...occ, state, remediationAttempts: attempt, lastEvidenceDigest: evidenceDigest,
           lastVerdict: verdict, lastVerdictDetail: detail, nextBackoffAt,
+          remediationDeliveryError: deliveryError,
           escalatedToInbox: state === 'escalated', updatedAt: new Date(now).toISOString(),
         };
         db.prepare('INSERT INTO occurrence_evidence VALUES (?, ?, ?, ?)').run(...evidenceKey);
@@ -944,6 +968,7 @@ export function openRoutinesAndInboxStore(dbPath, {
         if (result.verdict === 'fail') Object.assign(result, await dispatchPending(id, dispatchRemediationFn));
         if (result.verdict === 'pass') await retireCompletedSession(id, retireSessionFn);
         result.occurrence = getOccurrence(id);
+        if (result.remediationDeliveryExhausted) result.escalatedToInbox = true;
         result.nextBackoffAt = result.occurrence.nextBackoffAt;
         emit('routine.occurrence.evaluated', { occurrenceId: id, verdict, nextState: result.occurrence.state,
           remediationDispatched: result.remediationDispatched, escalated: result.escalatedToInbox });
@@ -959,11 +984,12 @@ export function openRoutinesAndInboxStore(dbPath, {
       if (!pending) return null;
       const occ = getOccurrence(id);
       const job = JSON.parse(pending.doc_json);
-      if (occ?.state !== 'running' || occ.lastVerdict !== 'fail'
+      if (!occ || !['running', 'escalated'].includes(occ.state) || occ.lastVerdict !== 'fail'
         || occ.executionRevision !== job.executionRevision || occ.artifactRevision !== job.artifactRevision) {
         db.prepare('DELETE FROM routine_remediation WHERE occurrence_id = ? AND attempt = ? AND dispatched = 0').run(id, pending.attempt);
         return null;
       }
+      if (job.deliveryExhausted) return { ...pending, deliveryExhausted: true };
       if (pending.due_at > nowMs() || typeof dispatch !== 'function') return pending;
       // A lost process leaves an expiring claim, not an acknowledged dispatch.
       const lease = nowMs() + 30_000;
@@ -971,17 +997,34 @@ export function openRoutinesAndInboxStore(dbPath, {
       return { ...pending, lease };
     });
     if (!row) return { remediationPending: false };
+    if (row.deliveryExhausted) return { remediationPending: true, remediationDeliveryExhausted: true };
     if (!row.lease) return { remediationPending: true };
     const job = JSON.parse(row.doc_json);
     try {
       const ack = await dispatch(job);
       if (ack === false || ack?.ok === false) throw makeError('dispatch-rejected', 'Remediation was not acknowledged');
     } catch (err) {
-      const retry = transaction(() => db.prepare(`UPDATE routine_remediation SET due_at = ?
-        WHERE occurrence_id = ? AND attempt = ? AND dispatched = 0 AND due_at = ?`)
-        .run(nowMs() + job.backoffMs, id, row.attempt, row.lease).changes);
-      if (retry) emit('routine.remediation.pending', { occurrenceId: id, attempt: row.attempt, code: err?.code || 'dispatch-failed' });
-      return { remediationPending: Boolean(retry || pendingRemediation(id)), remediationDispatched: false };
+      const deliveryFailures = (job.deliveryFailures ?? 0) + 1;
+      const exhausted = deliveryFailures >= MAX_REMEDIATION_DELIVERY_FAILURES;
+      const retry = transaction(() => {
+        const changed = db.prepare(`UPDATE routine_remediation SET due_at = ?, doc_json = ?
+          WHERE occurrence_id = ? AND attempt = ? AND dispatched = 0 AND due_at = ?`)
+          .run(nowMs() + job.backoffMs, JSON.stringify({ ...job, deliveryFailures, deliveryExhausted: exhausted }), id, row.attempt, row.lease).changes;
+        if (changed && exhausted) {
+          const occ = getOccurrence(id);
+          const routine = getRoutine(occ.routineId);
+          Object.assign(occ, { state: 'escalated', escalatedToInbox: true, updatedAt: currentIso(),
+            remediationDeliveryError: `Host did not acknowledge remediation after ${deliveryFailures} deliveries: ${String(err?.message || err).slice(0, 1500)}` });
+          updateOccurrence(occ);
+          updateRoutineState(routine, occ.updatedAt);
+          projectOccurrence(occ, routine);
+        }
+        return changed;
+      });
+      if (retry) emit(exhausted ? 'routine.remediation.exhausted' : 'routine.remediation.pending',
+        { occurrenceId: id, attempt: row.attempt, code: err?.code || 'dispatch-failed' });
+      return { remediationPending: Boolean(retry || pendingRemediation(id)), remediationDispatched: false,
+        remediationDeliveryExhausted: Boolean(retry && exhausted) };
     }
     const acknowledged = transaction(() => {
       if (!db.prepare('UPDATE routine_remediation SET dispatched = 1 WHERE occurrence_id = ? AND attempt = ? AND dispatched = 0')
@@ -996,6 +1039,31 @@ export function openRoutinesAndInboxStore(dbPath, {
 
   function pendingRemediation(id) {
     return Boolean(db.prepare('SELECT 1 FROM routine_remediation WHERE occurrence_id = ? AND dispatched = 0').get(id));
+  }
+
+  function retryRemediationDelivery(occurrenceId, authorizeOccurrence) {
+    const id = assertSafeId(occurrenceId, 'occurrenceId');
+    return serializeOccurrence(id, () => transaction(() => {
+      if (recoveryPaused()) throw makeError('recovery-paused', 'Resume restored routines before retrying remediation');
+      const occ = getOccurrence(id);
+      if (!occ) throw makeError('not-found', 'Routine occurrence not found');
+      authorizeOccurrence?.(occ);
+      const row = db.prepare(`SELECT attempt, doc_json FROM routine_remediation WHERE occurrence_id = ? AND dispatched = 0
+        AND json_extract(doc_json, '$.deliveryExhausted') = 1`).get(id);
+      if (!row || occ.lastVerdict !== 'fail') throw makeError('conflict', 'No exhausted remediation is available for retry');
+      const job = JSON.parse(row.doc_json);
+      if (job.executionRevision !== occ.executionRevision || job.artifactRevision !== occ.artifactRevision) {
+        throw makeError('stale-revision', 'The remediation no longer matches this occurrence');
+      }
+      db.prepare('UPDATE routine_remediation SET due_at = ?, doc_json = ? WHERE occurrence_id = ? AND attempt = ?')
+        .run(nowMs(), JSON.stringify({ ...job, deliveryExhausted: false, deliveryFailures: 0 }), id, row.attempt);
+      const routine = getRoutine(occ.routineId);
+      Object.assign(occ, { state: 'running', escalatedToInbox: false, remediationDeliveryError: null, updatedAt: currentIso() });
+      updateOccurrence(occ);
+      updateRoutineState(routine, occ.updatedAt);
+      projectOccurrence(occ, routine);
+      return { occurrence: occ, idempotencyKey: job.idempotencyKey };
+    }));
   }
 
   async function retireCompletedSession(id, retire) {
@@ -1089,7 +1157,8 @@ export function openRoutinesAndInboxStore(dbPath, {
     if (recoveryPaused()) return { started: [], errors: [], skipped: [], remediationsDispatched: 0, paused: true };
     const { dispatchRemediationFn, retireSessionFn } = options;
     const due = dispatchRemediationFn ? db.prepare(`SELECT occurrence_id FROM routine_remediation
-      WHERE dispatched = 0 AND due_at <= ? ORDER BY due_at LIMIT ?`).all(nowMs(), ROUTINE_WORK_BATCH) : [];
+      WHERE dispatched = 0 AND due_at <= ? AND coalesce(json_extract(doc_json, '$.deliveryExhausted'), 0) = 0
+      ORDER BY due_at LIMIT ?`).all(nowMs(), ROUTINE_WORK_BATCH) : [];
     const completed = retireSessionFn ? db.prepare(`SELECT occurrence_id FROM routine_occurrences WHERE state = 'completed'
       AND json_extract(doc_json, '$.sessionRetiredAt') IS NULL
       AND coalesce(json_extract(doc_json, '$.retireRetryAt'), 0) <= ?
@@ -1182,6 +1251,38 @@ export function openRoutinesAndInboxStore(dbPath, {
       const seq = upsertInboxItemInternal({ ...retained, ...opts, itemId, doc }, previous ?? null);
       return { itemId, seq, snapshotRev: getInboxSnapshotRev() };
     });
+  }
+
+  function reconcileForumInbox({ threads, cards }) {
+    return transaction(() => {
+      const live = new Set();
+      for (const thread of threads) {
+        const itemId = `forum-thread:${digest(thread.threadId)}`;
+        live.add(itemId);
+        upsertOccurrenceProjection({ itemId, kind: 'thread', lens: 'operator-inbox', threadId: thread.threadId,
+          title: thread.title, priority: thread.conversationStatus === 'awaiting-operator' ? 75 : 50,
+          statusChip: thread.statusChip || thread.conversationStatus, nowIso: thread.updatedAt,
+          doc: { mode: thread.mode, conversationStatus: thread.conversationStatus, executionStatus: thread.executionStatus } });
+      }
+      for (const card of cards) {
+        const itemId = `forum-card:${digest(card.cardId)}`;
+        live.add(itemId);
+        upsertOccurrenceProjection({ itemId, kind: 'steering-card', lens: 'operator-inbox',
+          threadId: card.threadId, cardId: card.cardId, title: card.title, priority: 95, nowIso: card.updatedAt,
+          statusChip: card.handoffPending ? 'Answer saved · retry application' : 'Needs answer',
+          doc: { forumQuestions: card.questions, prompt: card.contextBrief, forumAnswer: card.handoffPending === true } });
+      }
+      let removed = false;
+      for (const { item_id: id } of db.prepare(`SELECT item_id FROM inbox_items
+        WHERE item_id GLOB 'forum-thread:*' OR item_id GLOB 'forum-card:*'`).all()) {
+        if (!live.has(id)) removed = Boolean(db.prepare('DELETE FROM inbox_items WHERE item_id = ?').run(id).changes) || removed;
+      }
+      if (removed) bumpInboxSnapshotRev();
+    });
+  }
+
+  function hasForumCardProjection(cardId, connection = db) {
+    return Boolean(connection.prepare('SELECT 1 FROM inbox_items WHERE item_id = ?').get(`forum-card:${digest(assertSafeId(cardId, 'cardId'))}`));
   }
 
   /**
@@ -1343,18 +1444,24 @@ export function openRoutinesAndInboxStore(dbPath, {
     reconcileRecovery,
     resumeRecovery,
     bindWriterAuthority(authority) { writerAuthority = authority; },
-    snapshot: destination => writeSqliteSnapshot(db, destination),
+    snapshot: destination => {
+      if (!isMemory) assertSafeDatabasePaths(dbPath, makeError);
+      writeSqliteSnapshot(db, destination);
+    },
     registerRoutine,
     graduateThreadToRoutine,
     getRoutine,
     getOccurrence,
     startOccurrence,
     evaluateOccurrence,
+    retryRemediationDelivery,
     tick,
     admitScheduledOccurrences,
     dispatchScheduledStarts: options => runPendingStarts(options, true),
     retryPendingWork,
     upsertInboxItem,
+    reconcileForumInbox,
+    hasForumCardProjection,
     answerSteeringCard,
     queryInbox,
     advanceSteeringCardTriage,

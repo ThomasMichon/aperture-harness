@@ -78,6 +78,10 @@ export function createGatewayHub({
   if (!VALID_HEALTHZ_MODES.has(healthzMode)) {
     throw new Error(`Invalid healthzMode "${healthzMode}": expected "full" or "minimal"`);
   }
+  if (routinesStorePath !== null && (typeof routinesStorePath !== 'string' || !routinesStorePath.trim()
+    || routinesStorePath.includes('\0') || routinesStorePath.trim() === ':memory:')) {
+    throw new Error('routinesStorePath must be a non-empty file path');
+  }
   if (!Number.isSafeInteger(moderatorSweepIntervalMs) || moderatorSweepIntervalMs < 1) {
     throw new Error('moderatorSweepIntervalMs must be a positive integer');
   }

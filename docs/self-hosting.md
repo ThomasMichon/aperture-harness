@@ -196,7 +196,7 @@ Restore offline to unused state paths. The destination must not contain SQLite s
 aperture gateway state restore <backup.json> --state-file <new-state.json>
 ```
 
-If using a non-default Forum or Routines database path, pass `--forum-store-path <forum.sqlite>` or `--routines-store-path <routines.sqlite>` to restore and to offline backups. Set the same Forum path in `forumStorePath` in the Hub config or pass `--forum-store <forum.sqlite>` to `gateway serve`. Configure the Hub to use the restored state paths before starting it. This command restores Gateway state and both SQLite companions; it does not copy the separate Tier 2 object store.
+If using a non-default Forum or Routines database path, pass `--forum-store-path <forum.sqlite>` or `--routines-store-path <routines.sqlite>` to restore and to offline backups. To start the Hub on the restored files, set `forumStorePath` and `routinesStorePath` in its config or pass `--forum-store <forum.sqlite>` and `--routines-store-path <routines.sqlite>` to `gateway serve`. This command restores Gateway state and both SQLite companions; it does not copy the separate Tier 2 object store.
 
 Use a real directory and file for the Forum database. Gateway rejects symbolic links at the database and its SQLite sidecar paths.
 Forum snapshots are staged in an owner-only directory before publication. On Windows this requires a filesystem with access-control lists and Windows PowerShell.
@@ -487,6 +487,7 @@ A fresh Gateway Hub starts with `Machines` online but `AHP Hosts: 0`, `Repo Sour
 - Review progress in **Slow-Chat Inbox → Automated / Routines**. Actionable exceptions and Steering Cards appear in **Operator Inbox**. Submit a Steering Card response to save it and proceed to the next card. If advancement fails after a response was saved, select **Continue Triage** without re-entering the response.
 - Use `inbox.upsert` with the item ID and only the fields to change. The Gateway keeps the existing values and document fields you omit.
 - Passing evidence cancels remediation that has not been delivered. The Hub confirms session closure before releasing ownership claims. If closure fails, the Operator Inbox shows the session and error until closure succeeds. Settle or transfer claims if the exception requests it. The Hub retries closure without rerunning the work.
+- After three failed Host deliveries for one remediation, the Hub stops automatic retries and shows one exception. Fix Host connectivity, then call `routines.retryRemediationDelivery` with the occurrence ID to retry with the original dispatch key.
 
 ### 8.4 Back Up and Restore Routine State
 

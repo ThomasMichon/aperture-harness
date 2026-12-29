@@ -669,6 +669,13 @@ export const CONTROL_OPERATIONS = Object.freeze([
     inputSchema: { type: 'object', properties: {} },
   },
   {
+    op: 'routines.retryRemediationDelivery',
+    mcpName: 'routines_retry_remediation_delivery',
+    mutating: true,
+    description: 'Re-arm an exhausted remediation delivery using its original idempotency key.',
+    inputSchema: { type: 'object', required: ['occurrenceId'], properties: { occurrenceId: { type: 'string' } } },
+  },
+  {
     op: 'routines.recovery.status',
     mcpName: 'routines_recovery_status',
     mutating: false,
@@ -885,6 +892,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
       required: ['cardId'],
       properties: {
         cardId: { type: 'string' },
+        answers: { type: 'object', description: 'Structured responses for a canonical Forum Steering Card.' },
         actionId: { type: 'string' },
         text: { type: 'string' },
       },
@@ -1210,6 +1218,10 @@ export function createControlPlane({
   }
 
   function emitChange(type, detail = {}) {
+    if (type.startsWith('forum.')) {
+      try { syncForumInbox(stateStore); }
+      catch (err) { onRoutineTickError?.(err, { op: 'forum.inbox.projection' }); }
+    }
     const ev = { type, timestamp: new Date().toISOString(), ...detail };
     for (const fn of sseListeners) {
       try { fn(ev); } catch {}
@@ -1262,6 +1274,25 @@ export function createControlPlane({
     const rs = getRoutinesStore?.();
     if (!rs) throw new StateStoreError('not-found', 'Routines/Inbox store is not configured on this Gateway Hub');
     return rs;
+  }
+
+  let lastForumInbox = null;
+  function lookupForumCard(cardId) {
+    if (typeof cardId !== 'string' || !/^[a-z0-9][a-z0-9._:-]{0,127}$/iu.test(cardId.trim())) return null;
+    return getForumStore?.()?.getSteeringCard(cardId) ?? null;
+  }
+
+  function syncForumInbox(store) {
+    if (!getRoutinesStore || !store || store.closed || store.readOnly || store.standby) return;
+    const forum = getForumStore?.();
+    if (!forum?.listInboxSources) return;
+    const revision = forum.inboxProjectionRevision();
+    let inbox = getRoutinesStore(false);
+    if (lastForumInbox?.forum === forum && lastForumInbox.inbox === inbox && lastForumInbox.revision === revision) return;
+    const sources = forum.listInboxSources();
+    if (!inbox && (sources.threads.length || sources.cards.length)) inbox = routineStore(store);
+    if (inbox) inbox.reconcileForumInbox(sources);
+    lastForumInbox = { forum, inbox, revision };
   }
 
   function routineHostCallbacks(store, caller = routinesActor) {
@@ -4434,6 +4465,11 @@ export function createControlPlane({
           result = await tickRoutines();
           break;
         }
+        case 'routines.retryRemediationDelivery': {
+          assertFleetAdmin(actor, admin, op);
+          result = await routineStore(store).retryRemediationDelivery(params.occurrenceId);
+          break;
+        }
         case 'routines.recovery.status': {
           assertFleetAdmin(actor, admin, op);
           const recovery = getRoutinesStoreForInspection?.(false)?.getRecoveryStatus();
@@ -4452,6 +4488,9 @@ export function createControlPlane({
         }
         case 'inbox.upsert': {
           assertFleetAdmin(actor, admin, op);
+          if (typeof params.itemId === 'string' && /^forum-(?:thread|card):/u.test(params.itemId.trim())) {
+            throw new StateStoreError('forbidden', 'Forum Inbox items are derived from the Forum store');
+          }
           result = routineStore(store).upsertInboxItem(params);
           break;
         }
@@ -4459,6 +4498,7 @@ export function createControlPlane({
           if (actor.allowedMachines?.length && !actor.allowedMachines.includes('*')) {
             throw new StateStoreError('forbidden', 'The fleet Inbox does not support machine-scoped queries');
           }
+          syncForumInbox(store);
           const rs = getRoutinesStoreForInspection?.(false);
           result = rs ? rs.queryInbox(params) : queryEmptyInbox(params);
           break;
@@ -4466,13 +4506,40 @@ export function createControlPlane({
         case 'inbox.answerSteeringCard': {
           assertFleetAdmin(actor, admin, op);
           const { cardId, actionId, text } = params;
-          result = routineStore(store).answerSteeringCard({ cardId, actionId, text, answeredBy: actor.principal });
+          const canonical = lookupForumCard(cardId);
+          if (canonical) {
+            if (params.answers === undefined && !canonical.answer) {
+              throw new StateStoreError('invalid-input', 'Supply structured answers for this Forum Steering Card');
+            }
+            const answers = params.answers ?? Object.fromEntries(Object.entries(canonical.answer?.answers ?? {})
+              .flatMap(([id, answer]) => [[id, answer.value], ...(answer.note ? [[`${id}_note`, answer.note]] : [])]));
+            const reply = await dispatchRequest({ op: 'forum.steeringCards.answer', params: { cardId, answers } }, actor);
+            if (!reply.ok || !reply.result?.applied) {
+              throw new StateStoreError(reply.code || 'steering-not-applied', reply.message || reply.result?.staleReason || 'Forum answer has not been applied');
+            }
+            result = reply.result;
+            break;
+          }
+          const inbox = routineStore(store);
+          if (inbox.hasForumCardProjection(cardId)) throw new StateStoreError('forum-unavailable', 'The Forum Steering Card cannot be inspected');
+          result = inbox.answerSteeringCard({ cardId, actionId, text, answeredBy: actor.principal });
           emitChange('inbox.steering-card.answered', { cardId: result.cardId, threadId: result.threadId });
           break;
         }
         case 'inbox.advanceSteeringTriage': {
           assertFleetAdmin(actor, admin, op);
-          result = routineStore(store).advanceSteeringCardTriage(params.answeredCardId);
+          const { answeredCardId } = params;
+          const canonical = lookupForumCard(answeredCardId);
+          if (canonical) {
+            if (canonical.answer?.applied !== true) throw new StateStoreError('conflict', 'Apply the Forum answer before advancing');
+            syncForumInbox(store);
+            const { items, snapshotRev } = routineStore(store).queryInbox({ onlySteeringCards: true, limit: 1 });
+            result = { answeredCardId, nextCard: items[0] || null, snapshotRev };
+          } else {
+            const inbox = routineStore(store);
+            if (inbox.hasForumCardProjection(answeredCardId)) throw new StateStoreError('forum-unavailable', 'The Forum Steering Card cannot be inspected');
+            result = inbox.advanceSteeringCardTriage(answeredCardId);
+          }
           break;
         }
         case 'forum.threads.create': {
