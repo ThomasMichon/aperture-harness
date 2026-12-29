@@ -1147,22 +1147,31 @@ export function openComputePoolStore(dbPath = ':memory:', {
         && (!intent.providerOperation || found.settledOperationId === intent.providerOperation.operationId));
       const clearProviderOperation = providerOperationsSettled ? { providerOperation: null } : {};
       const providerHandle = [found?.providerHandle, found?.instanceId, intent.providerHandle].find(usableProviderReference) || null;
-      if (intent.providerOperation !== null && !providerOperationsSettled) {
-        if (intent.status === 'billing-exception' && intent.billingException) {
-          billingExceptions.push(intent);
-        } else if (intent.status === 'pending-create' && expired) {
-          const ex = saveIntentIfStatusIn(intent, 'pending-create', {
-            status: 'billing-exception',
-            providerHandle,
-            billingException: {
-              reason: 'Provisional cloud VM expired before the provider confirmed the operation settled',
-              providerState: found?.state || 'unknown',
-              stoppedIsNotZeroCost: true,
-              actionRequired: 'Confirm that provisioning finished or was cancelled before authorizing deletion. The resource can still incur charges.',
-            },
-          }, assertWritable);
-          if (ex) billingExceptions.push(ex);
-        }
+      const operationUnsettled = intent.providerOperation !== null && !providerOperationsSettled;
+      const resourceUnconfirmed = !found || (found.exists === false && !isTerminalAbsence(found));
+      const waitingForEvidence = (intent.status === 'pending-create' && operationUnsettled)
+        || (intent.status === 'awaiting-interactive' && (operationUnsettled || resourceUnconfirmed));
+      if (expired && waitingForEvidence) {
+        const ex = saveIntentIfStatusIn(intent, intent.status, {
+          status: 'billing-exception',
+          providerHandle,
+          billingException: {
+            reason: operationUnsettled
+              ? 'Provisional cloud VM expired before the provider confirmed the operation settled'
+              : 'Interactive provisioning expired without conclusive evidence of resource state',
+            providerState: found?.state || 'unknown',
+            stoppedIsNotZeroCost: true,
+            actionRequired: operationUnsettled
+              ? 'Confirm that provisioning finished or was cancelled before authorizing deletion. The resource can still incur charges.'
+              : 'Check the provider for the recorded resource. Confirm its terminal absence or verify that it is unused before deletion.',
+          },
+        }, assertWritable);
+        if (ex) billingExceptions.push(ex);
+        continue;
+      }
+      if (intent.status === 'billing-exception' && intent.billingException && (operationUnsettled || resourceUnconfirmed)) {
+        billingExceptions.push(intent);
+        continue;
       }
       if (!found) continue;
       if (found.exists === false) {

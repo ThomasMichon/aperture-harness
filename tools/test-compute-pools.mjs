@@ -2468,6 +2468,57 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     assert.equal((await store.provisionCompute(request)).status, 'ready');
   });
 
+  test('expired interactive intents retain resources and operation evidence until the provider can confirm cleanup', async t => {
+    let clock = Date.now();
+    const pools = openComputePoolStore(':memory:', { nowMs: () => clock });
+    t.after(() => pools.close());
+    for (const interrupted of [false, true]) {
+      const profileId = interrupted ? 'expired-continuation' : 'expired-interaction';
+      pools.upsertProfile({ profileId, tier: 'C', estimatedCostUsd: 1, cleanupPreauthorized: true,
+        quota: { budgetLimitUsd: 1, maxActive: 2 } });
+      const create = t.mock.fn(async () => ({ status: 'awaiting-interactive', providerHandle: `${profileId}-vm` }));
+      const request = { profileId, idempotencyKey: `${profileId}-key`, driver: { create }, ttlSec: 60 };
+      const initial = await pools.provisionCompute(request);
+      if (interrupted) {
+        await assert.rejects(pools.provisionCompute({
+          profileId, resumeToken: initial.resumeToken,
+          driver: { resumeInteractive: async () => { throw new Error('Lost continuation response'); } },
+        }), /lost continuation response/iu);
+      }
+      const [waiting] = pools.listIntents({ profileId });
+      assert.equal(Boolean(waiting.providerOperation), interrupted);
+      let observation = interrupted ? { state: 'stopped', unused: true } : undefined;
+      const deleteProvisional = t.mock.fn(async () => ({ deleted: true }));
+      const sweep = () => pools.reconcileProvisionalIntents({ profileId, lookupByCorrelation: async () => observation, deleteProvisional });
+      assert.deepEqual((await sweep()).billingExceptions, []);
+      clock = Date.parse(waiting.expiresAt);
+      const [exception] = (await sweep()).billingExceptions;
+      assert.equal(exception.status, 'billing-exception');
+      assert.equal(exception.providerHandle, waiting.providerHandle);
+      assert.deepEqual(exception.providerOperation, waiting.providerOperation);
+      assert.match(exception.billingException.actionRequired, interrupted ? /finished or was cancelled/u : /check the provider/iu);
+      assert.deepEqual((await sweep()).billingExceptions, [exception]);
+      assert.equal(deleteProvisional.mock.callCount(), 0);
+      assert.equal((await pools.provisionCompute({ ...request, idempotencyKey: `${profileId}-next` })).reason, 'budget-exhausted');
+      assert.equal(create.mock.callCount(), 1);
+
+      if (interrupted) {
+        observation = { state: 'stopped', unused: true, operationsSettled: true, settledOperationId: 'different-operation' };
+        assert.deepEqual((await sweep()).cleanedUp, []);
+        assert.equal(deleteProvisional.mock.callCount(), 0);
+        observation.settledOperationId = waiting.providerOperation.operationId;
+        assert.equal((await sweep()).cleanedUp[0].status, 'cleaned-up');
+        assert.equal(deleteProvisional.mock.callCount(), 1);
+      } else {
+        observation = { exists: false };
+        assert.deepEqual((await sweep()).confirmedAbsent, []);
+        observation.terminal = true;
+        assert.equal((await sweep()).confirmedAbsent[0].status, 'confirmed-absent');
+      }
+      assert.equal((await pools.provisionCompute({ ...request, idempotencyKey: `${profileId}-next` })).status, 'awaiting-interactive');
+    }
+  });
+
   test('expired interactive keys cannot create a replacement, even after confirmed absence', async t => {
     let clock = Date.now();
     const store = openComputePoolStore(':memory:', { nowMs: () => clock });
