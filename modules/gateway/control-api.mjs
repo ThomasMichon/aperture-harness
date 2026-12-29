@@ -1385,6 +1385,7 @@ export function createControlPlane({
             const hostId = typeof latestBeforeHost.metadata?.hostId === 'string' ? latestBeforeHost.metadata.hostId.trim() : null;
             const hostIdsToSuspend = [...new Set([hostId, pendingMigHostId].filter(Boolean))];
             let hostSuspended = false;
+            let pendingMigSuspended = !pendingMigHostId;
             for (const targetId of hostIdsToSuspend) {
               const hostRec = store.getHost(targetId);
               if (!hostRec) continue;
@@ -1408,6 +1409,7 @@ export function createControlPlane({
                   );
                 }
                 hostSuspended = true;
+                if (targetId === pendingMigHostId) pendingMigSuspended = true;
               }
             }
 
@@ -1419,7 +1421,7 @@ export function createControlPlane({
               status: 'suspended',
               metadata: {
                 ...(latestBeforeWrite.metadata || {}),
-                pendingMigrationTargetHostId: null,
+                pendingMigrationTargetHostId: pendingMigSuspended ? null : pendingMigHostId,
                 suspendedAt: new Date().toISOString(),
                 suspendReason: typeof params.reason === 'string' && params.reason.trim() ? params.reason.trim().slice(0, 256) : 'operator-stop',
                 suspendedVenues: savedVenues,
@@ -1772,24 +1774,36 @@ export function createControlPlane({
             }
 
             // Notify Host (and any pending migration target Host) to tear down in-memory session handles.
+            // Require confirmed teardown of a pending migration target before marking the session closed (unless force=true).
             const hostId = typeof sess.metadata?.hostId === 'string' ? sess.metadata.hostId.trim() : null;
             const pendingCloseTarget = typeof sess.metadata?.pendingMigrationTargetHostId === 'string' && sess.metadata.pendingMigrationTargetHostId.trim()
               ? sess.metadata.pendingMigrationTargetHostId.trim()
               : null;
             for (const targetId of [...new Set([hostId, pendingCloseTarget].filter(Boolean))]) {
               const hostRec = store.getHost(targetId);
-              if (!hostRec) continue;
+              if (!hostRec) {
+                if (targetId === pendingCloseTarget && !force) {
+                  throw new StateStoreError('host-unreachable', `Pending migration target Host "${targetId}" is missing; cannot confirm teardown before closing session "${sid}" (pass force: true to override)`);
+                }
+                continue;
+              }
               const hostControlService = typeof hostRec.metadata?.controlService === 'string' && hostRec.metadata.controlService.trim()
                 ? hostRec.metadata.controlService.trim()
                 : hostRec.service;
-              await requestProviderJsonRpc({
+              const closeAck = await requestProviderJsonRpc({
                 service: hostControlService,
                 role: hostRec.role,
                 machineId: hostRec.machineId,
                 actor,
                 request: { op: 'session.close', sessionId: sid },
                 timeoutMs: 4000,
-              }).catch(() => {});
+              }).catch(err => ({ ok: false, message: err?.message || String(err) }));
+              if (targetId === pendingCloseTarget && closeAck.ok !== true && !force) {
+                throw new StateStoreError(
+                  'host-unreachable',
+                  `Pending migration target Host "${hostRec.hostId}" did not confirm close of session "${sid}": ${closeAck.message || 'no reply'}`,
+                );
+              }
             }
 
             const latestSess = store.getSession(sid) || sess;

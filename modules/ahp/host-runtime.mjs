@@ -1229,6 +1229,9 @@ export async function startProductionAhpHost({
       if (req.op === 'session.suspend') {
         const sid = typeof req.sessionId === 'string' ? req.sessionId.trim() : '';
         if (!sid) return { ok: false, code: 'invalid-input', message: 'session.suspend requires sessionId' };
+        if (inFlightResumes.has(sid)) {
+          try { await inFlightResumes.get(sid); } catch {}
+        }
         const rec = sessionCache.get(sid);
         if (rec) {
           // Disconnect live in-memory session handle FIRST; retain cache entry and propagate failure
@@ -1306,13 +1309,20 @@ export async function startProductionAhpHost({
         }
       }
       if (req.op === 'session.close') {
-        const rec = sessionCache.get(req.sessionId);
-        if (rec) {
-          sessionCache.delete(req.sessionId);
-          try { await rec.session?.destroy?.(); } catch {}
+        const sid = typeof req.sessionId === 'string' ? req.sessionId.trim() : '';
+        if (sid && inFlightResumes.has(sid)) {
+          try { await inFlightResumes.get(sid); } catch {}
         }
-        log({ event: 'host-session-closed', hostId, sessionId: req.sessionId });
-        return { ok: true, sessionId: req.sessionId, closed: true };
+        const rec = sessionCache.get(sid || req.sessionId);
+        if (rec) {
+          try { await rec.session?.destroy?.(); }
+          catch (err) {
+            return { ok: false, code: 'close-failed', message: `Failed to close session "${sid || req.sessionId}": ${err?.message || String(err)}` };
+          }
+          sessionCache.delete(sid || req.sessionId);
+        }
+        log({ event: 'host-session-closed', hostId, sessionId: sid || req.sessionId });
+        return { ok: true, sessionId: sid || req.sessionId, closed: true };
       }
       if (req.op === 'session.send' || req.op === 'session.transcript') {
         const sid = typeof req.sessionId === 'string' ? req.sessionId.trim() : '';
