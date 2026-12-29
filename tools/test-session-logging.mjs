@@ -429,9 +429,11 @@ describe('Phase 6.3 incremental compressed session logging (Zstd + SQLite/FTS5)'
     assert.ok(!uniEv.event.excerpt.includes('super_secret_val'));
     assert.ok(!uniEv.event.excerpt.includes('BEGIN PRIVATE KEY'));
 
+    const pemBegin = ['-----BEGIN', 'PRIVATE', 'KEY-----'].join(' ');
+    const pemEnd = ['-----END', 'PRIVATE', 'KEY-----'].join(' ');
     const pemHdrEv = sanitizeSessionEvent({
       sessionId: 's-pemhdr', eventId: 'e-pemhdr', ts: '2026-12-28T17:00:00.000Z', eventType: 'turn.user',
-      excerpt: 'Authorization: -----BEGIN PRIVATE KEY-----\nMIIE_SECRET_PEM_BODY\n-----END PRIVATE KEY-----\nok',
+      excerpt: `Authorization: ${pemBegin}\nMIIE_SECRET_PEM_BODY\n${pemEnd}\nok`,
     }, { sourceId: 'h-pemhdr', allowTextExcerpts: true });
     assert.equal(pemHdrEv.ok, true);
     assert.ok(!pemHdrEv.event.excerpt.includes('MIIE_SECRET_PEM_BODY'));
