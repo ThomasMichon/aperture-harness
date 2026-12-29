@@ -424,6 +424,7 @@ export function createAssetCatalogOps({
     const doc = getDoc();
     const existing = doc.assets[assetId];
     if (!existing) throw new StateStoreError('not-found', `Asset not found: ${assetId}`);
+    assertCompatibleAssetSchema(existing, assetId);
     checkExpectedRevision(existing, expectedRevision, `assets/${assetId}`);
 
     const now = nowMs();
@@ -465,12 +466,25 @@ export function createAssetCatalogOps({
     return { asset: structuredClone(doc.assets[assetId]), lease: structuredClone(nextLease) };
   }
 
+  function assertCompatibleAssetSchema(asset, assetId) {
+    if (asset && asset.schemaVersion !== undefined) {
+      const ver = Number(asset.schemaVersion);
+      if (!Number.isInteger(ver) || ver > 1) {
+        throw new StateStoreError(
+          'incompatible-schema',
+          `Asset ${assetId} uses unsupported schemaVersion=${String(asset.schemaVersion)} and is write-blocked pending version-aware repair`,
+        );
+      }
+    }
+  }
+
   function renewAssetLease(assetId, { leaseId, ttlSec = 900 }) {
     assertWritable();
     assertValidId(assetId, 'assetId');
     const doc = getDoc();
     const existing = doc.assets[assetId];
     if (!existing) throw new StateStoreError('not-found', `Asset not found: ${assetId}`);
+    assertCompatibleAssetSchema(existing, assetId);
     if (!existing.lease || existing.lease.leaseId !== leaseId) {
       throw new StateStoreError('lease-conflict', `Asset ${assetId} lease mismatch`);
     }
@@ -498,6 +512,7 @@ export function createAssetCatalogOps({
     const doc = getDoc();
     const existing = doc.assets[assetId];
     if (!existing) throw new StateStoreError('not-found', `Asset not found: ${assetId}`);
+    assertCompatibleAssetSchema(existing, assetId);
     if (!existing.lease) return structuredClone(existing);
     if (!force && existing.lease.leaseId !== leaseId) {
       throw new StateStoreError('lease-conflict', `Asset ${assetId} lease mismatch`);

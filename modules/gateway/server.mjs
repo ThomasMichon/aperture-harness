@@ -56,6 +56,18 @@ export function createGatewayHub({
   }
   const browserAuthHandler = createBrowserAuthHandler(browserAuth);
 
+  // Refuse startup if an interrupted restore publication journal exists in the target state/recovery dir!
+  for (const checkPath of [statePath, recoveryStatePath, artifactStoreDir]) {
+    if (!checkPath) continue;
+    const candidateDirs = [dirname(checkPath), checkPath];
+    for (const d of candidateDirs) {
+      const marker = join(d, '.restore-transition.json');
+      if (existsSync(marker)) {
+        throw new Error(`Refusing Gateway Hub startup: incomplete restore transition journal "${marker}" detected; recover or quarantine before starting`);
+      }
+    }
+  }
+
   const ownsStateStore = !stateStore && Boolean(statePath);
   const activeStateStore = stateStore || (statePath
     ? createGatewayStateStore({
@@ -776,6 +788,7 @@ export function createGatewayHub({
                   stateStore: activeStateStore,
                   actor,
                   policy: statePolicy,
+                  isAutonomyPaused: () => Boolean(readLiveRecoveryState()?.unattendedAutonomyPaused),
                   sendData: sendStreamData,
                   closeStream: closeBuiltInStream,
                 });

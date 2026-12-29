@@ -804,6 +804,20 @@ export async function main(argv) {
       });
       if (terminating) break;
 
+      const recoveryStatePath = flags['recovery-state']
+        ? resolve(flags['recovery-state'])
+        : (cfg.recoveryStatePath ? resolve(cfg.recoveryStatePath) : null);
+      const isCliRecoveryPaused = () => {
+        if (!recoveryStatePath || !existsSync(recoveryStatePath)) return false;
+        try {
+          if (existsSync(join(dirname(recoveryStatePath), '.resume-transition.json'))) return true;
+          const doc = JSON.parse(readFileSync(recoveryStatePath, 'utf8'));
+          return Boolean(doc?.unattendedAutonomyPaused);
+        } catch {
+          return true;
+        }
+      };
+
       const stateCfg = typeof cfg.state === 'string'
         ? { path: cfg.state }
         : (cfg.state && typeof cfg.state === 'object' ? cfg.state : null);
@@ -816,6 +830,7 @@ export async function main(argv) {
           statePath: resolve(statePath),
           backupDir: stateBackupDir ? resolve(stateBackupDir) : null,
           autoMigrate: stateCfg?.autoMigrate !== false,
+          isAutonomyPaused: isCliRecoveryPaused,
         };
         try {
           stateStore = createGatewayStateStore(storeOpts);
@@ -877,9 +892,6 @@ export async function main(argv) {
       const artifactStoreDir = flags['artifact-store-dir']
         ? resolve(flags['artifact-store-dir'])
         : (cfg.artifactStoreDir ? resolve(cfg.artifactStoreDir) : null);
-      const recoveryStatePath = flags['recovery-state']
-        ? resolve(flags['recovery-state'])
-        : (cfg.recoveryStatePath ? resolve(cfg.recoveryStatePath) : null);
 
       const hub = createGatewayHub({
         verifyAuth: buildVerifierFromConfig(cfg.auth),

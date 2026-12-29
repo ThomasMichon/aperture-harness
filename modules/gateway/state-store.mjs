@@ -693,6 +693,15 @@ export function createGatewayStateStore({
   }
 
   function loadInitial() {
+    if (resolvedPath) {
+      const restoreMarker = join(dirname(resolvedPath), '.restore-transition.json');
+      if (existsSync(restoreMarker)) {
+        throw new StateStoreError(
+          'incomplete-restore',
+          `Incomplete restore transition journal "${restoreMarker}" detected; recover or quarantine before opening Gateway state store`,
+        );
+      }
+    }
     if (resolvedPath && !readOnly && !inStandby) {
       lockPath = acquireExclusiveStoreLock(resolvedPath, lockOwnerId, { lockTtlMs, nowMs: lockNowMs });
     }

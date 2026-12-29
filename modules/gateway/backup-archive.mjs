@@ -1494,6 +1494,9 @@ export async function restoreWholeSystemBackup({
     if (manifest.tier1?.backendKind === 'sqlite' && hasJsonT1) {
       throw new Error(`Refusing overwrite restore into "${absTarget}": target contains gateway-state.json but archive Tier 1 backend is "sqlite"`);
     }
+    if (manifest.tier1?.backendKind === 'postgres' && (hasJsonT1 || hasSqliteT1)) {
+      throw new Error(`Refusing overwrite restore into "${absTarget}": target contains file-backed Tier 1 state (gateway-state.json/sqlite) but archive Tier 1 backend is "postgres"`);
+    }
     const existingManaged = [
       { present: hasJsonT1 || hasSqliteT1, included: Boolean(manifest.tier1), label: 'Tier 1 state' },
       { present: existsSync(join(absTarget, 'artifacts')), included: Boolean(manifest.tier2?.included), label: 'Tier 2 artifacts' },
