@@ -874,31 +874,38 @@ function normalizeRestoredJsonCollections(stateObj) {
   return stateObj;
 }
 
+function canonicalPath(path) {
+  try { return realpathSync.native(path); }
+  catch (err) {
+    if (err.code !== 'ENOENT') throw err;
+    const parent = dirname(path);
+    return parent === path ? path : join(canonicalPath(parent), basename(path));
+  }
+}
+
+function pathAliases(path) {
+  const abs = resolve(path);
+  return [abs, canonicalPath(abs), join(canonicalPath(dirname(abs)), basename(abs))]
+    .map(value => process.platform === 'win32' ? value.toLowerCase() : value);
+}
+
+function isWithinDirectory(root, path) {
+  const rel = relative(root, path);
+  return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
 function assertSeparateBackupOutput(outputPath, { tier1, artifactStoreDir, wikiRepoDir, sessionLogDbPath, sessionLogBlobDir, sessionLogSpoolDir, forumStorePath, routinesStorePath }) {
   if (!outputPath) return;
-  const canonical = path => {
-    try { return realpathSync.native(path); }
-    catch (err) {
-      if (err.code !== 'ENOENT') throw err;
-      const parent = dirname(path);
-      return parent === path ? path : join(canonical(parent), basename(path));
-    }
-  };
-  const aliases = path => {
-    const abs = resolve(path);
-    return [abs, canonical(abs), join(canonical(dirname(abs)), basename(abs))]
-      .map(value => process.platform === 'win32' ? value.toLowerCase() : value);
-  };
-  const outputs = aliases(outputPath);
+  const outputs = pathAliases(outputPath);
   const outputStat = statSync(outputPath, { bigint: true, throwIfNoEntry: false });
   const files = new Set();
   if (tier1?.statePath) {
-    for (const path of aliases(tier1.statePath)) {
+    for (const path of pathAliases(tier1.statePath)) {
       for (const suffix of ['', '.lock', '.lock.reclaim', '.resume-guard']) files.add(`${path}${suffix}`);
     }
   }
   for (const dbPath of [tier1?.sqlitePath, sessionLogDbPath, forumStorePath, routinesStorePath].filter(Boolean)) {
-    for (const path of aliases(dbPath)) {
+    for (const path of pathAliases(dbPath)) {
       for (const suffix of ['', '-wal', '-shm', '-journal']) files.add(`${path}${suffix}`);
     }
   }
@@ -913,10 +920,9 @@ function assertSeparateBackupOutput(outputPath, { tier1, artifactStoreDir, wikiR
     for (const name of ['blobs', 'spool', 'batches', 'cursors']) trees.push(join(dirname(resolve(sessionLogDbPath)), name));
   }
   for (const tree of trees) {
-    for (const root of aliases(tree)) {
+    for (const root of pathAliases(tree)) {
       for (const output of outputs) {
-        const rel = relative(root, output);
-        if (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)) {
+        if (isWithinDirectory(root, output)) {
           throw new Error(`Backup output path overlaps a configured source: ${outputPath}`);
         }
       }
@@ -2304,6 +2310,12 @@ async function restoreVerifiedWholeSystemBackup({
   }
 
   const absTarget = resolve(targetDir);
+  const effectiveCounterPath = authorityCounterPath
+    ? resolve(authorityCounterPath)
+    : join(dirname(absTarget), '.aperture-authority-counter.json');
+  if (pathAliases(absTarget).some(root => pathAliases(effectiveCounterPath).some(path => isWithinDirectory(root, path)))) {
+    throw new Error('Authority counter path must be outside the restore target directory');
+  }
   ensurePrivateDir(absTarget);
   const jsonPaths = JSON_TIER1_NAMES.map(name => join(absTarget, name));
   const restoreLocks = [];
@@ -2434,9 +2446,6 @@ async function restoreVerifiedWholeSystemBackup({
     Number.isInteger(manifest.authorityIncarnation) ? manifest.authorityIncarnation : 1,
     tier1ObservedIncarnation,
   );
-  const effectiveCounterPath = authorityCounterPath
-    ? resolve(authorityCounterPath)
-    : join(dirname(absTarget), '.aperture-authority-counter.json');
   const freshAuthorityIncarnation = await allocateDurableIncarnation({
     authorityCounterPath: effectiveCounterPath,
     allocateAuthorityIncarnation,
@@ -2597,7 +2606,7 @@ async function restoreVerifiedWholeSystemBackup({
       stagedPublications.push({
         stagePath: tier1Stage,
         targetPath: tier1Out,
-        sidecarTargets: [`${tier1Out}-wal`, `${tier1Out}-shm`],
+        sidecarTargets: ['-wal', '-shm', '-journal'].map(suffix => `${tier1Out}${suffix}`),
       });
       // Transform and validate inside a clean staged SQLite file BEFORE publishing!
       await writeSourceAsync(tier1Stage, payloadSource(payloads.tier1B64));

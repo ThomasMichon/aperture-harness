@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { after, describe, test } from 'node:test';
+import { after, before, describe, test } from 'node:test';
 import { spawnSync } from 'node:child_process';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { openArtifactStore } from '../modules/gateway/artifact-store.mjs';
@@ -696,29 +696,35 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     } finally { db.close(); }
   });
 
-  test('[os-boundary] Session Logging overwrite retires rollback journals before activation or quarantine', async () => {
-    const dir = makeTmp('restore-session-journal-');
+  describe('Session Logging overwrite', () => {
+    let dir;
+    let envelope;
     const backupKey = randomBytes(32);
     const nowMs = Date.parse('2026-01-20T00:00:00Z');
-    const sessionLogDbPath = join(dir, 'source.sqlite');
-    createSampleSessionLogDb(sessionLogDbPath, { nowMs });
-    const { envelope } = await createWholeSystemBackup({ backupKey, nowMs, sessionLogDbPath });
+    before(async () => {
+      dir = makeTmp('restore-session-journal-');
+      const sessionLogDbPath = join(dir, 'source.sqlite');
+      createSampleSessionLogDb(sessionLogDbPath, { nowMs });
+      ({ envelope } = await createWholeSystemBackup({ backupKey, nowMs, sessionLogDbPath }));
+    });
     for (const verified of [true, false]) {
-      const targetDir = join(dir, verified ? 'activate' : 'quarantine');
-      mkdirSync(targetDir);
-      const target = join(targetDir, 'session-logging.sqlite');
-      const journal = `${target}-journal`;
-      writeFileSync(target, 'incumbent catalog');
-      writeFileSync(journal, 'incumbent journal');
-      const restored = await restoreWholeSystemBackup({
-        archiveBuffer: envelope, backupKey, targetDir, nowMs, allowOverwrite: true,
-        currentRetentionEvidence: verified ? {
-          authoritative: true, complete: true, verifiedAt: new Date(nowMs).toISOString(), extraTombstones: [], watermarks: [],
-        } : null,
+      test(`[os-boundary] retires the rollback journal before ${verified ? 'activation' : 'quarantine'}`, async () => {
+        const targetDir = join(dir, verified ? 'activate' : 'quarantine');
+        mkdirSync(targetDir);
+        const target = join(targetDir, 'session-logging.sqlite');
+        const journal = `${target}-journal`;
+        writeFileSync(target, 'incumbent catalog');
+        writeFileSync(journal, 'incumbent journal');
+        const restored = await restoreWholeSystemBackup({
+          archiveBuffer: envelope, backupKey, targetDir, nowMs, allowOverwrite: true,
+          currentRetentionEvidence: verified ? {
+            authoritative: true, complete: true, verifiedAt: new Date(nowMs).toISOString(), extraTombstones: [], watermarks: [],
+          } : null,
+        });
+        assert.equal(existsSync(journal), false);
+        assert.equal(restored.recoveryState.sessionLogQuarantined, !verified);
+        assert.equal(existsSync(target), verified);
       });
-      assert.equal(existsSync(journal), false);
-      assert.equal(restored.recoveryState.sessionLogQuarantined, !verified);
-      assert.equal(existsSync(target), verified);
     }
   });
 
@@ -2117,7 +2123,30 @@ for had_binding in (True, False):
     }
   });
 
-  test('[os-boundary] the first writer on a restored standby SQLite store advances the restored incarnation', async () => {
+  test('[os-boundary] restore rejects authority counters inside the target before allocating or creating files', async () => {
+    const dir = makeTmp('restore-counter-placement-');
+    const targetDir = join(dir, 'target');
+    const backupKey = randomBytes(32);
+    const { envelope } = await createWholeSystemBackup({ backupKey, tier1: { snapshot: { schemaVersion: 1 } } });
+    const options = {
+      archiveBuffer: envelope, backupKey, targetDir,
+      allocateAuthorityIncarnation() { assert.fail('An unsafe counter path must be rejected before allocation'); },
+    };
+    const nested = join(targetDir, 'artifacts', 'counter.json');
+    await assert.rejects(restoreWholeSystemBackup({ ...options, authorityCounterPath: nested }), /authority counter path must be outside/iu);
+    assert.equal(existsSync(targetDir), false);
+
+    // An alias outside the target can still resolve into it.
+    mkdirSync(targetDir);
+    const alias = join(dir, 'target-alias');
+    symlinkSync(targetDir, alias, process.platform === 'win32' ? 'junction' : 'dir');
+    await assert.rejects(restoreWholeSystemBackup({
+      ...options, authorityCounterPath: join(alias, 'artifacts', 'counter.json'),
+    }), /authority counter path must be outside/iu);
+    assert.deepEqual(readdirSync(targetDir), []);
+  });
+
+  test('[os-boundary] SQLite overwrite retires an orphaned rollback journal and advances a standby archive incarnation', async () => {
     const dir = makeTmp('restore-sqlite-standby-');
     const sqlitePath = join(dir, 'standby.sqlite');
     const source = await openRelationalGatewayStore({ sqlitePath, standby: true });
@@ -2128,10 +2157,15 @@ for had_binding in (True, False):
     } finally { db.close(); }
     const backupKey = randomBytes(32);
     const { envelope } = await createWholeSystemBackup({ backupKey, tier1: { backendKind: 'sqlite', sqlitePath } });
+    const targetDir = join(dir, 'restored');
+    mkdirSync(targetDir);
+    const journal = join(targetDir, 'gateway-state.sqlite-journal');
+    writeFileSync(journal, 'incumbent rollback journal');
     const restored = await restoreWholeSystemBackup({
-      archiveBuffer: envelope, backupKey, targetDir: join(dir, 'restored'),
+      archiveBuffer: envelope, backupKey, targetDir, allowOverwrite: true,
       allocateAuthorityIncarnation: ({ minAllowed }) => minAllowed,
     });
+    assert.equal(existsSync(journal), false);
     const writer = await openRelationalGatewayStore({ sqlitePath: restored.paths.tier1Path });
     try {
       assert.equal(writer.authorityIncarnation, restored.recoveryState.freshAuthorityIncarnation + 1);
