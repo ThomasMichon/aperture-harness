@@ -574,7 +574,7 @@ export async function lookupHostSession(connector, sessionId) {
   }
 }
 
-export function createHostSessionCloseGate(sessions, onClosed, { maxClosedIds = 512, lookupSession = null } = {}) {
+export function createHostSessionCloseGate(sessions, onClosed, { maxClosedIds = 512, lookupSession = null, onTerminalClose } = {}) {
   const closing = new Map();
   const closed = new Set();
   const operations = new Map();
@@ -640,6 +640,7 @@ export function createHostSessionCloseGate(sessions, onClosed, { maxClosedIds = 
         onClosed?.(record, id);
         onConfirmed?.();
         if (request.terminal) {
+          onTerminalClose?.(id);
           closed.add(id);
           if (closed.size > maxClosedIds) closed.delete(closed.values().next().value);
         }
@@ -1305,6 +1306,7 @@ export async function startProductionAhpHost({
     sessionLifecycle.forgetSuspended(sessionId);
   }, {
     lookupSession: sessionId => lookupHostSession(connector, sessionId),
+    onTerminalClose: sessionId => sessionLifecycle.markClosed(sessionId),
   });
   const withSessionOpLock = sessionClose.run;
   const sessionLifecycle = createHostSessionLifecycle({

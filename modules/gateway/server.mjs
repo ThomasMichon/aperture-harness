@@ -312,6 +312,13 @@ export function createGatewayHub({
       if (agendaUnavailable) throw agendaUnavailable;
       if (activeAgendaScheduler) return activeAgendaScheduler.runRoutingInference(() => askHost(args), {
         workClass: args.workClass, threadId: args.threadId,
+        resolveThread: id => {
+          const forum = activeForumStore || (!forumStoreError ? initializeForumStore() : null);
+          if (!forum && resolvedForumPath) {
+            throw new StateStoreError(forumStoreError?.code || 'forum-unavailable', 'Forum budget cannot be checked for model routing');
+          }
+          return forum?.getThread(id);
+        },
       });
       if (resolvedAgendaPath) throw new StateStoreError('agenda-unavailable', 'Agenda cannot reserve spend for model routing');
       return askHost(args);

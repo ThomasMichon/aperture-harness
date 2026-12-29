@@ -111,6 +111,8 @@ least the reservation, including any known spend above it.
 Model routing for a Thread uses the lineage and routine in its admitted Agenda
 work, or the Thread ID as the lineage when there is no admission. Only routing
 without a Thread uses the shared `gateway-router` lineage.
+Routing also counts toward the current Forum execution budget, even before
+Agenda admits its first item. A zero-dollar Forum contract blocks model routing.
 
 An authenticated administrator or monitoring client can report provider
 outages with `agenda.provider.reportHealth` and quota pressure with

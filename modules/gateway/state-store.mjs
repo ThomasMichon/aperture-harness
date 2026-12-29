@@ -5,7 +5,7 @@ import {
 } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { SUPPORTED_STATE_SCHEMA_VERSION } from '../state-contract.mjs';
-import { snapshotAgendaFile } from './agenda-scheduler.mjs';
+import { snapshotAgendaFile, validateAgendaAssignments } from './agenda-scheduler.mjs';
 import { assertValidName } from './protocol.mjs';
 import { snapshotRoutinesDatabase } from './routines-and-inbox.mjs';
 import {
@@ -44,8 +44,9 @@ export function restoreGatewayStateBackup({ backupPath, statePath, agendaStorePa
   if (gatewayBackup?.forumSnapshot === true && !hasForum) {
     throw new StateStoreError('incomplete-backup', 'The Forum SQLite snapshot must accompany this Gateway state backup');
   }
-  if ((agendaSnapshotRequired === true || gatewayBackup?.agendaSnapshot === true
-    || Object.values(restored.sessions ?? {}).some(session => session?.agendaAssignmentId)) && !existsSync(agendaSource)) {
+  const agendaRequired = agendaSnapshotRequired === true || gatewayBackup?.agendaSnapshot === true
+    || Object.values(restored.sessions ?? {}).some(session => session?.agendaAssignmentId);
+  if (agendaRequired && !existsSync(agendaSource)) {
     throw new StateStoreError('incomplete-backup', 'The Gateway backup requires its matching Agenda snapshot');
   }
   const hasRoutines = existsSync(routinesSource);
@@ -71,6 +72,8 @@ export function restoreGatewayStateBackup({ backupPath, statePath, agendaStorePa
         mkdirSync(dirname(agendaTarget), { recursive: true, mode: 0o700 });
         hasAgenda = snapshotAgendaFile(agendaSource, agendaTarget);
       }
+      if (agendaRequired && !hasAgenda) throw new StateStoreError('incomplete-backup', 'The Gateway backup requires its matching Agenda snapshot');
+      validateAgendaAssignments(hasAgenda ? agendaTarget : null, restored.sessions, (code, message) => new StateStoreError(code, message));
       if (hasRoutines) {
         mkdirSync(dirname(routinesTarget), { recursive: true, mode: 0o700 });
         restoredRoutines = snapshotRoutinesDatabase(routinesSource, routinesTarget);
@@ -1193,9 +1196,7 @@ export function createGatewayStateStore({
         if (routinesStorePath && routinesStorePath !== ':memory:') assertNotSymlink(routinesStorePath, 'Routines state file');
         hasAgenda = snapshotAgenda ? snapshotAgenda(agendaBackupPath)
           : agendaStorePath && snapshotAgendaFile(agendaStorePath, agendaBackupPath);
-        if (!hasAgenda && Object.values(doc.sessions).some(session => session?.agendaAssignmentId)) {
-          throw new StateStoreError('incomplete-backup', 'Assigned sessions require an Agenda snapshot; specify the active Agenda store path');
-        }
+        validateAgendaAssignments(hasAgenda ? agendaBackupPath : null, doc.sessions, (code, message) => new StateStoreError(code, message));
         if (forumStore || (forumStorePath && existsSync(forumStorePath))) {
           if (forumStore) forumStore.snapshot(forumBackupPath);
           else snapshotForumDatabase(forumStorePath, forumBackupPath);

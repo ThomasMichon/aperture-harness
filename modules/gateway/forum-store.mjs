@@ -370,6 +370,13 @@ export function openForumStore(dbPath, {
       execution_revision INTEGER NOT NULL,
       mode TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS forum_agenda_completions (
+      session_id TEXT PRIMARY KEY,
+      thread_id TEXT NOT NULL,
+      execution_revision INTEGER NOT NULL,
+      artifact_revision INTEGER,
+      outcome TEXT NOT NULL
+    );
     CREATE INDEX IF NOT EXISTS idx_forum_inputs_thread ON forum_inputs(thread_id, seq);
     CREATE TABLE IF NOT EXISTS forum_attachments (
       attachment_id TEXT PRIMARY KEY,
@@ -524,8 +531,16 @@ export function openForumStore(dbPath, {
     });
   }
 
+  function hasAgendaCompletion(threadId, executionRevision, sessionId, outcome, artifactRevision) {
+    return Boolean(db.prepare(`
+      SELECT 1 FROM forum_agenda_completions
+      WHERE session_id = ? AND thread_id = ? AND execution_revision = ? AND outcome = ? AND artifact_revision IS ?
+    `).get(sessionId, threadId, executionRevision, outcome, artifactRevision ?? null));
+  }
+
   function finishAgendaExecution(threadId, executionRevision, sessionId, outcome, artifactRevision) {
     return transaction(() => {
+      if (hasAgendaCompletion(threadId, executionRevision, sessionId, outcome, artifactRevision)) return true;
       const thread = getThread(threadId);
       const binding = getWorkerBinding(sessionId);
       if (thread?.executionRevision !== executionRevision || thread.activeSessionId !== sessionId
@@ -539,6 +554,8 @@ export function openForumStore(dbPath, {
         deliverableVerified: status === 'verified', custodyUnresolved: false, custodyRetained: false,
         statusChip: `Agenda · ${status}`, updatedAt: now,
       });
+      db.prepare('INSERT INTO forum_agenda_completions VALUES (?, ?, ?, ?, ?)')
+        .run(sessionId, threadId, executionRevision, artifactRevision ?? null, outcome);
       return true;
     });
   }
@@ -1713,6 +1730,7 @@ export function openForumStore(dbPath, {
     inboxProjectionRevision,
     getWorkerBinding,
     bindDispatchedWorker,
+    hasAgendaCompletion,
     finishAgendaExecution,
     bindWriterLease,
     listThreads,

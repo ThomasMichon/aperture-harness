@@ -10,7 +10,7 @@ import {
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { tmpdir } from 'node:os';
 import { gunzipSync, gzipSync } from 'node:zlib';
-import { AGENDA_SCHEMA_VERSION, snapshotAgendaFile } from './agenda-scheduler.mjs';
+import { AGENDA_SCHEMA_VERSION, snapshotAgendaFile, validateAgendaAssignments } from './agenda-scheduler.mjs';
 import { DEFAULT_MAX_OBJECT_BYTES, DEFAULT_STORE_BUDGET_BYTES, openArtifactStore } from './artifact-store.mjs';
 import { openWorkingWiki } from './working-wiki.mjs';
 import { assertSafeDatabasePaths, FORUM_STORE_SCHEMA_VERSION, snapshotForumDatabase } from './forum-store.mjs';
@@ -895,26 +895,12 @@ function isWithinDirectory(root, path) {
   return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 }
 
-function requiredAgendaAssignments(state, snapshot) {
-  const assignments = Object.entries(state.sessions ?? {})
-    .filter(([, session]) => session?.agendaAssignmentId)
-    .map(([key, session]) => [session.sessionId ?? session.id ?? key, session.agendaAssignmentId]);
-  if (!snapshot && (state.gatewayBackup?.agendaSnapshot === true || assignments.length > 0)) {
-    throw new Error('Assigned sessions require a matching Agenda SQLite snapshot; specify the active Agenda store path');
+function agendaSessionsForSnapshot(state, snapshot) {
+  if (!snapshot) {
+    if (state.gatewayBackup?.agendaSnapshot === true) throw new Error('The Gateway backup requires its matching Agenda snapshot');
+    validateAgendaAssignments(null, state.sessions);
   }
-  return assignments;
-}
-
-function validateAgendaAssignments(db, assignments) {
-  if (!assignments.length) return;
-  const matching = db.prepare(`
-    SELECT 1 FROM agenda_items
-    WHERE json_extract(doc_json, '$.assignmentId') = ?
-      AND (worker_id = ? OR json_extract(doc_json, '$.completedWorkerId') = ?)
-  `);
-  if (assignments.some(([sessionId, assignmentId]) => !matching.get(assignmentId, sessionId, sessionId))) {
-    throw new Error('Agenda SQLite snapshot does not match the assigned sessions in Tier 1');
-  }
+  return state.sessions;
 }
 
 function assertSeparateBackupOutput(outputPath, { tier1, artifactStoreDir, wikiRepoDir, sessionLogDbPath, sessionLogBlobDir, sessionLogSpoolDir, agendaStorePath, forumStorePath, routinesStorePath }) {
@@ -1066,7 +1052,7 @@ export async function createWholeSystemBackup({
   let agendaProbe = null;
   let agendaVersion;
   let agendaIdentity;
-  let agendaAssignments = [];
+  let agendaSessions;
   let routinesMeta = null;
   let routinesPayloadB64 = null;
   let tier1PreBytesSha = null;
@@ -1105,7 +1091,7 @@ export async function createWholeSystemBackup({
         if (tier1.statePath) {
           const raw = readFileSync(resolve(tier1.statePath));
           const parsed = JSON.parse(raw.toString('utf8').replace(/^\uFEFF/u, ''));
-          agendaAssignments = requiredAgendaAssignments(parsed, agendaSource);
+          agendaSessions = agendaSessionsForSnapshot(parsed, agendaSource);
           schemaVersion = Number(parsed.schemaVersion || schemaVersion);
           revision = Number(parsed.revision || revision);
           if (Number.isInteger(parsed.authorityIncarnation) && parsed.authorityIncarnation > capturedAuthorityIncarnation) {
@@ -1114,7 +1100,7 @@ export async function createWholeSystemBackup({
           bytes = raw;
           tier1PreBytesSha = sha256Hex(raw);
         } else if (tier1.snapshot && typeof tier1.snapshot === 'object') {
-          agendaAssignments = requiredAgendaAssignments(tier1.snapshot, agendaSource);
+          agendaSessions = agendaSessionsForSnapshot(tier1.snapshot, agendaSource);
           schemaVersion = Number(tier1.snapshot.schemaVersion || schemaVersion);
           revision = Number(tier1.snapshot.revision || revision);
           if (Number.isInteger(tier1.snapshot.authorityIncarnation) && tier1.snapshot.authorityIncarnation > capturedAuthorityIncarnation) {
@@ -1156,10 +1142,7 @@ export async function createWholeSystemBackup({
         agendaVersion = agendaProbe.prepare('PRAGMA data_version').get().data_version;
         const path = packed ? nextStageFile() : join(stageDir, 'snapshot.sqlite');
         if (!snapshotAgendaFile(agendaSource, path)) throw new Error('Configured Agenda SQLite database not found');
-        if (agendaAssignments.length) {
-          const snapshotDb = new DatabaseSync(path, { readOnly: true });
-          try { validateAgendaAssignments(snapshotDb, agendaAssignments); } finally { snapshotDb.close(); }
-        }
+        validateAgendaAssignments(path, agendaSessions);
         const snapshot = packed ? fileSource(path) : readFileSync(path);
         agendaMeta = describeSource(snapshot);
         agendaPayloadB64 = storeBytes(snapshot);
@@ -1679,7 +1662,7 @@ if (!isMainThread && workerData?.backupRestoreStage) {
       case 'sqlite-tier1': value = await applySafeStartToSqliteTier1(options.path, options); break;
       case 'artifacts': value = restoreArchivedArtifacts(options); break;
       case 'wiki': value = restoreArchivedWiki(options); break;
-      case 'agenda': value = await validateArchivedStore(options.path, 'agenda', AGENDA_SCHEMA_VERSION, options.assignments); break;
+      case 'agenda': value = await validateArchivedStore(options.path, 'agenda', AGENDA_SCHEMA_VERSION, options.sessions); break;
       case 'forum': value = await validateArchivedStore(options.path, 'forum', FORUM_STORE_SCHEMA_VERSION); break;
       case 'routines': {
         const routines = openRoutinesAndInboxStore(options.path, { readOnly: true });
@@ -1809,7 +1792,7 @@ function validateRetentionInventory(evidence) {
   return { complete, extraTombstones, watermarks };
 }
 
-async function validateArchivedStore(path, kind, schemaVersion, assignments = []) {
+async function validateArchivedStore(path, kind, schemaVersion, sessions) {
   const DatabaseSync = await getDatabaseSync();
   const db = new DatabaseSync(path, { readOnly: true });
   try {
@@ -1818,7 +1801,7 @@ async function validateArchivedStore(path, kind, schemaVersion, assignments = []
     if (version !== String(schemaVersion)) throw new Error(`Unsupported archived ${label} SQLite schema version`);
     const checks = db.prepare('PRAGMA quick_check').all();
     if (checks.length !== 1 || checks[0].quick_check !== 'ok') throw new Error(`Archived ${label} SQLite integrity check failed`);
-    if (kind === 'agenda') validateAgendaAssignments(db, assignments);
+    if (kind === 'agenda') validateAgendaAssignments(db, sessions);
   } finally { db.close(); }
 }
 
@@ -2612,7 +2595,7 @@ async function restoreVerifiedWholeSystemBackup({
   const incompatibleRecords = [];
   let pgRollbackFn = null;
   let pgCommitFn = null;
-  let agendaAssignments = [];
+  let agendaSessions;
   // Stage EVERY restored tier and recovery-state file completely BEFORE publishing any final target so
   // a late artifact/wiki/session-logging/retention failure under `allowOverwrite` never leaves partial state!
   const stagedPublications = []; // { stagePath, targetPath, sidecarTargets?: string[], isDir?: boolean }
@@ -2643,7 +2626,7 @@ async function restoreVerifiedWholeSystemBackup({
   if (manifest.tier1) {
     if (manifest.tier1.backendKind === 'json') {
       const stateObj = parsedJsonTier1;
-      agendaAssignments = requiredAgendaAssignments(stateObj, manifest.agenda);
+      agendaSessions = agendaSessionsForSnapshot(stateObj, manifest.agenda);
       stateObj.schemaVersion ??= 1;
       stateObj.authorityIncarnation = freshAuthorityIncarnation;
       stateObj.recoveryEpochId = recoveryEpochId;
@@ -2780,7 +2763,7 @@ async function restoreVerifiedWholeSystemBackup({
     const agendaStage = join(absTarget, `.restore-agenda-${randomBytes(4).toString('hex')}.sqlite`);
     stagedTempFiles.push(agendaStage);
     await writeSourceAsync(agendaStage, payloadSource(payloads.agendaSqliteB64));
-    await runRestoreStage('agenda', { path: agendaStage, assignments: agendaAssignments });
+    await runRestoreStage('agenda', { path: agendaStage, sessions: agendaSessions });
     stagedPublications.push({
       stagePath: agendaStage, targetPath: agendaOut,
       sidecarTargets: ['-wal', '-shm', '-journal'].map(suffix => `${agendaOut}${suffix}`),

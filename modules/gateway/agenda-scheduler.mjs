@@ -102,6 +102,29 @@ export function snapshotAgendaFile(source, destination) {
   }
 }
 
+export function validateAgendaAssignments(source, sessions, error = makeError) {
+  const assignments = Object.entries(sessions ?? {})
+    .filter(([, session]) => session?.agendaAssignmentId)
+    .map(([key, session]) => [session.sessionId ?? session.id ?? key, session.agendaAssignmentId]);
+  if (!assignments.length) return;
+  if (!source) throw error('incomplete-backup', 'Assigned sessions require a matching Agenda SQLite snapshot');
+  const validate = db => {
+    const matching = db.prepare(`
+      SELECT 1 FROM agenda_items
+      WHERE json_extract(doc_json, '$.assignmentId') = ?
+        AND (worker_id = ? OR json_extract(doc_json, '$.completedWorkerId') = ?)
+    `);
+    if (assignments.some(([sessionId, assignmentId]) => !matching.get(assignmentId, sessionId, sessionId))) {
+      throw error('incomplete-backup', 'Agenda SQLite snapshot does not match the assigned sessions in Tier 1');
+    }
+  };
+  if (typeof source !== 'string') return validate(source);
+  assertSafeDatabasePaths(source, error);
+  const DatabaseSync = loadDatabaseSync();
+  const db = new DatabaseSync(source, { readOnly: true });
+  try { validate(db); } finally { db.close(); }
+}
+
 function initializeDatabase(db, dbPath, nowMs, fleetBudgetUsd, fleetSoftBudgetUsd) {
   if (dbPath !== ':memory:') {
     assertSafeDatabasePaths(dbPath, makeError);
@@ -145,6 +168,8 @@ function initializeDatabase(db, dbPath, nowMs, fleetBudgetUsd, fleetSoftBudgetUs
       item_id TEXT NOT NULL,
       lineage_id TEXT NOT NULL,
       routine_id TEXT,
+      thread_id TEXT,
+      execution_revision INTEGER,
       reserved_usd REAL NOT NULL,
       settled_usd REAL,
       status TEXT NOT NULL,
@@ -193,6 +218,10 @@ function initializeDatabase(db, dbPath, nowMs, fleetBudgetUsd, fleetSoftBudgetUs
   if (!db.prepare("PRAGMA table_info('provider_circuits')").all().some(column => column.name === 'probe_id')) {
     db.exec('ALTER TABLE provider_circuits ADD COLUMN probe_id TEXT');
   }
+  const reservationColumns = new Set(db.prepare("PRAGMA table_info('budget_reservations')").all().map(column => column.name));
+  if (!reservationColumns.has('thread_id')) db.exec('ALTER TABLE budget_reservations ADD COLUMN thread_id TEXT');
+  if (!reservationColumns.has('execution_revision')) db.exec('ALTER TABLE budget_reservations ADD COLUMN execution_revision INTEGER');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_res_execution ON budget_reservations(thread_id, execution_revision)');
   db.exec('CREATE INDEX IF NOT EXISTS idx_wake_accepted_item ON wake_dedup(item_id) WHERE accepted = 1');
 
   db.prepare('INSERT OR IGNORE INTO agenda_meta (key, value) VALUES (?, ?)').run('schemaVersion', String(AGENDA_SCHEMA_VERSION));
@@ -727,13 +756,47 @@ export function openAgendaScheduler(dbPath, {
     return { satisfied: blockingDeps.length === 0, blockingDeps };
   }
 
+  function prerequisiteClosure(item, resolveThread) {
+    const itemIds = new Set();
+    const threadIds = new Set();
+    const pending = [];
+    const visitItem = node => {
+      const forumBacked = node.executionRevision != null;
+      const thread = forumBacked ? resolveThread?.(node.threadId) : null;
+      const deps = thread?.contract?.dependsOn ?? node.dependsOn;
+      for (const id of deps ?? []) pending.push({ id, forumBacked });
+    };
+    visitItem(item);
+    while (pending.length) {
+      const { id, forumBacked } = pending.pop();
+      const seen = forumBacked ? threadIds : itemIds;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      if (forumBacked) {
+        const thread = resolveThread?.(id);
+        if (thread?.contract?.executionRevision === thread?.executionRevision) {
+          for (const dep of thread?.contract?.dependsOn ?? []) pending.push({ id: dep, forumBacked: true });
+        }
+      } else {
+        const node = getItem(id);
+        if (node) visitItem(node);
+      }
+    }
+    return { itemIds, threadIds };
+  }
+
   function checkExecutionBudget(item, incrementalCostUsd = item.estimatedCostUsd) {
     if (item.contractBudgetUsd != null) {
       const used = db.prepare(`
-        SELECT COALESCE(SUM(COALESCE(reservation.settled_usd, reservation.reserved_usd)), 0) AS total
-        FROM budget_reservations reservation JOIN agenda_items item ON item.item_id = reservation.item_id
-        WHERE item.thread_id = ? AND json_extract(item.doc_json, '$.executionRevision') = ?
-      `).get(item.threadId, item.executionRevision).total;
+        SELECT COALESCE(SUM(cost), 0) AS total FROM (
+          SELECT COALESCE(settled_usd, reserved_usd) AS cost FROM budget_reservations
+          WHERE thread_id = ? AND execution_revision = ?
+          UNION ALL
+          SELECT COALESCE(reservation.settled_usd, reservation.reserved_usd)
+          FROM budget_reservations reservation JOIN agenda_items item ON item.item_id = reservation.item_id
+          WHERE reservation.thread_id IS NULL AND item.thread_id = ? AND json_extract(item.doc_json, '$.executionRevision') = ?
+        )
+      `).get(item.threadId, item.executionRevision, item.threadId, item.executionRevision).total;
       if (used + incrementalCostUsd > item.contractBudgetUsd + 1e-9
         || (item.contractBudgetUsd === 0 && !isNonLlm(item))) {
         return { allowed: false, blockedScope: 'forumExecution', reason: 'Forum execution budget cap exceeded' };
@@ -939,29 +1002,37 @@ export function openAgendaScheduler(dbPath, {
   function reserveBudget(item, status, nowIso) {
     const reservationId = `bres-${randomUUID()}`;
     db.prepare(`
-      INSERT INTO budget_reservations (reservation_id, item_id, lineage_id, routine_id, reserved_usd, settled_usd, status, outcome, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?)
-    `).run(reservationId, item.itemId, item.lineageId, item.routineId ?? null, item.estimatedCostUsd, status, nowIso, nowIso);
+      INSERT INTO budget_reservations (reservation_id, item_id, lineage_id, routine_id, thread_id, execution_revision,
+        reserved_usd, settled_usd, status, outcome, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?)
+    `).run(reservationId, item.itemId, item.lineageId, item.routineId ?? null, item.threadId ?? null,
+      item.executionRevision ?? null, item.estimatedCostUsd, status, nowIso, nowIso);
     return reservationId;
   }
 
-  function routingBudgetScope(threadId) {
+  function routingBudgetScope(threadId, resolveThread) {
     if (threadId === undefined) return { lineageId: 'gateway-router', routineId: null };
     const id = assertSafeId(threadId, 'threadId');
+    const thread = resolveThread?.(id);
+    const contract = thread?.contract?.executionRevision === thread?.executionRevision ? thread?.contract : null;
     // An admitted Agenda contract, not the routing payload, selects the budget accounts.
     const scopes = db.prepare(`
       WITH admitted AS (
-        SELECT lineage_id, routine_id, json_extract(doc_json, '$.executionRevision') AS revision
+        SELECT lineage_id, routine_id, json_extract(doc_json, '$.executionRevision') AS revision,
+          json_extract(doc_json, '$.contractBudgetUsd') AS contractBudgetUsd
         FROM agenda_items WHERE thread_id = ?
       )
-      SELECT DISTINCT lineage_id AS lineageId, routine_id AS routineId FROM admitted
-      WHERE revision IS (SELECT MAX(revision) FROM admitted)
-    `).all(id);
+      SELECT DISTINCT lineage_id AS lineageId, routine_id AS routineId, revision AS executionRevision, contractBudgetUsd
+      FROM admitted WHERE revision IS ${thread ? '?' : '(SELECT MAX(revision) FROM admitted)'}
+    `).all(id, ...(thread ? [contract?.executionRevision ?? null] : []));
     if (scopes.length > 1) throw makeError('conflicting-budget-scope', 'Thread has multiple current Agenda budget scopes');
-    return scopes[0] ?? { lineageId: id, routineId: null };
+    return {
+      threadId: id, lineageId: id, routineId: null, ...scopes[0],
+      ...(contract && { executionRevision: contract.executionRevision, contractBudgetUsd: contract.budgetUsd }),
+    };
   }
 
-  async function runRoutingInference(invoke, { workClass = 'interactive', threadId } = {}) {
+  async function runRoutingInference(invoke, { workClass = 'interactive', threadId, resolveThread } = {}) {
     if (!WORK_CLASSES.has(workClass)) throw makeError('invalid-input', 'Invalid routing work class');
     const fence = captureWriterFence();
     const call = {
@@ -970,10 +1041,10 @@ export function openAgendaScheduler(dbPath, {
     };
     const reservationId = transaction(() => {
       if (workClass !== 'interactive') assertAutonomyAllowed();
-      Object.assign(call, routingBudgetScope(threadId));
+      Object.assign(call, routingBudgetScope(threadId, resolveThread));
       const gate = dispatchGate(call);
       if (gate) throw makeError(gate.code, gate.reason);
-      const budget = checkBudgetAvailability(call);
+      const budget = checkExecutionBudget(call);
       if (!budget.allowed) throw makeError('blocked-on-budget', budget.reason, budget);
       return reserveBudget(call, 'reserved', currentIso());
     }, fence);
@@ -1103,6 +1174,7 @@ export function openAgendaScheduler(dbPath, {
           throw makeError('execution-changed', 'Agenda execution changed while resuming');
         }
         if (!threadContractCurrent(current, options)) throw makeError('stale-forum-contract', 'Forum execution changed while resuming');
+        assertCompletionPredicates(current, options.resolveThread);
         if (current.steeringCardId && !options.hasSteeringResume?.(current)) {
           throw makeError('steering-answer-required', 'The Forum Steering Card handoff is no longer current');
         }
@@ -1283,8 +1355,9 @@ export function openAgendaScheduler(dbPath, {
       if (TERMINAL_STATUSES.has(item.status)) throw makeError('conflict', `Cannot preempt terminal Agenda item "${itemId}"`);
       if (transitions.has(itemId)) return { done: blocked({ reason: 'preempt-in-progress' }) };
       const executions = executionItems();
+      const prerequisites = prerequisiteClosure(item, options.resolveThread);
       const evictable = executions.filter(e => e.status === 'running' && e.evictable && e.workerId
-        && !item.dependsOn.includes(item.executionRevision == null ? e.itemId : e.threadId)
+        && !prerequisites.itemIds.has(e.itemId) && !prerequisites.threadIds.has(e.threadId)
         && !transitions.has(e.itemId)).sort((a, b) => a.priority - b.priority || b.createdAt.localeCompare(a.createdAt));
       const locks = getVenueLockConflicts(item.requiredVenueLocks);
       const needed = new Set(locks.map(lock => lock.holderItemId));
@@ -1325,6 +1398,8 @@ export function openAgendaScheduler(dbPath, {
             assertAutonomyAllowed();
             const item = getItem(itemId);
             if (!sameExecution(item, plan.item)) return null;
+            const prerequisites = prerequisiteClosure(item, options.resolveThread);
+            if (prerequisites.itemIds.has(victim.itemId) || prerequisites.threadIds.has(victim.threadId)) return null;
             const remaining = plan.victims.slice(index).filter(v => sameExecution(getItem(v.itemId), v));
             return eligibility(item, options, executionItems(), new Set(remaining.map(v => v.itemId)), plan.hold);
           }, fence);
@@ -1404,7 +1479,8 @@ export function openAgendaScheduler(dbPath, {
   function completeItem({
     itemId, status = 'verified', actualCostUsd = null, outcome,
     reviewerWorker, prHeadSha, assignmentId, artifactRevision, workerId = reviewerWorker?.workerId,
-    operatorOverride = false, suspendWorkerFn, retireWorkerFn, resolveAuthor = savedAuthor, resolveReviewer, resolveThread, finishExecution,
+    operatorOverride = false, suspendWorkerFn, retireWorkerFn, resolveAuthor = savedAuthor, resolveReviewer, resolveThread,
+    hasCommittedForumCompletion, finishExecution,
   }) {
     if (!TERMINAL_STATUSES.has(status)) {
       throw makeError('invalid-input', `Invalid completion status "${status}"`);
@@ -1459,7 +1535,9 @@ export function openAgendaScheduler(dbPath, {
           const code = item.excludeAuthor ? 'review-evidence-required' : 'execution-not-running';
           throw makeError(code, 'Verified completion requires an active execution assignment and budget reservation');
         }
-        if (verifyingForum) assertEvaluatedForumRevision(item, artifactRevision, resolveThread);
+        if (verifyingForum && !hasCommittedForumCompletion?.(item, status, artifactRevision)) {
+          assertEvaluatedForumRevision(item, artifactRevision, resolveThread);
+        }
         assertCompletionPredicates(item, resolveThread);
         if (isNonLlm(item) && elapsedMs(item, nowMs()) >= maxWallClockMs) {
           throw makeError('non-llm-wall-clock-cap-reached', 'Non-LLM work exceeded its active wall-clock limit');

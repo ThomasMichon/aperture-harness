@@ -8,7 +8,7 @@ import { createInterface } from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { createHostSessionLifecycle } from '../modules/ahp/host-runtime.mjs';
+import { createHostSessionCloseGate, createHostSessionLifecycle } from '../modules/ahp/host-runtime.mjs';
 import { AGENDA_SCHEMA_VERSION, openAgendaScheduler, snapshotAgendaFile } from '../modules/gateway/agenda-scheduler.mjs';
 import { createStaticTokenVerifier } from '../modules/gateway/auth.mjs';
 import { createControlPlane } from '../modules/gateway/control-api.mjs';
@@ -672,11 +672,19 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     assert.equal((await call('agenda.dispatchNext', { availableWorkerIds: ['worker'] })).result.dispatched.item.itemId, 'any');
   });
 
-  test('A Forum dependent cannot preempt its verified prerequisite while its worker holds custody', async t => {
+  for (const transitive of [false, true]) {
+  test(`A Forum dependent cannot preempt its ${transitive ? 'transitive' : 'direct'} prerequisite while its worker holds custody`, async t => {
     const sched = openAgendaScheduler(':memory:', { maxPoolWorkers: 1 });
-    const forum = forumFixture(t, 'prerequisite', 'dependent').getForumStore();
+    const forum = forumFixture(t, 'prerequisite', 'intermediate', 'dependent').getForumStore();
     t.after(() => sched.close());
-    forum.admitExecutionContract({ threadId: 'dependent', dependsOn: ['prerequisite'] });
+    const parent = transitive ? 'intermediate' : 'prerequisite';
+    forum.admitExecutionContract({ threadId: 'dependent', dependsOn: [parent] });
+    if (transitive) {
+      const current = forum.admitExecutionContract({ threadId: parent, dependsOn: ['prerequisite'] });
+      forum.recordDeliverableVerification({
+        threadId: parent, executionRevision: current.executionRevision, artifactRevision: current.artifactRevision, openCustodyCount: 0,
+      });
+    }
     const options = { ...asWorker('first', 'second'), resolveThread: id => forum.getThread(id) };
     const prerequisite = forum.getThread('prerequisite');
     sched.admitAgendaItem({ itemId: 'other-id', threadId: 'prerequisite', executionRevision: prerequisite.executionRevision });
@@ -688,7 +696,7 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
       openCustodyCount: 1,
     }).custodyUnresolved, true);
     sched.admitAgendaItem({
-      itemId: 'job', threadId: 'dependent', executionRevision: forum.getThread('dependent').executionRevision, dependsOn: ['prerequisite'],
+      itemId: 'job', threadId: 'dependent', executionRevision: forum.getThread('dependent').executionRevision, dependsOn: [parent],
     });
     let suspends = 0;
     const preempt = await sched.requestPreempt({
@@ -699,6 +707,7 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     assert.equal(suspends, 0);
     assert.equal(sched.getItem('other-id').status, 'running');
   });
+  }
 
   for (const change of ['prerequisite-readmitted', 'worker-revision-changed', 'artifact-revision-changed']) {
     test(`Agenda refuses verified completion after Host retirement when ${change}`, async t => {
@@ -1030,6 +1039,32 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     assert.equal(sched.dispatchNext(asWorker('second')).dispatched.item.itemId, 'dependent');
   });
 
+  test('Only confirmed terminal Host closes queue lifecycle generation pruning', async t => {
+    const records = new Map(['terminal', 'cleanup', 'failed'].map(id => [id, { status: 'active', lifecycleGeneration: 2 }]));
+    const cache = new Map([['failed', { session: { destroy: async () => { throw new Error('not closed'); } } }]]);
+    const checked = [];
+    const lifecycle = createHostSessionLifecycle({
+      sessionCache: cache, getSessionRecord: id => records.get(id),
+      getSessionStatus: id => { checked.push(id); return records.get(id).status; },
+    });
+    t.after(() => lifecycle.dispose());
+    const closeGate = createHostSessionCloseGate(cache, null, { onTerminalClose: lifecycle.markClosed });
+    const close = (id, terminal) => closeGate.close(id, { terminal, authorize: () => lifecycle.checkLifecycle(id, 2) });
+    await close('terminal', true);
+    await close('cleanup', false);
+    await assert.rejects(close('failed', true), /not closed/u);
+    await lifecycle.pruneClosedTombstones();
+    assert.deepEqual(checked, ['terminal']);
+    assert.equal(lifecycle.isStoppedLocally('terminal'), true);
+    records.set('terminal', { status: 'closed', lifecycleGeneration: 2 });
+    await lifecycle.pruneClosedTombstones();
+    assert.equal(lifecycle.isStoppedLocally('terminal'), false);
+    assert.equal(lifecycle.isStoppedLocally('cleanup'), false);
+    for (const id of records.keys()) records.set(id, { status: 'closed', lifecycleGeneration: 1 });
+    assert.equal((await lifecycle.checkLifecycle('terminal', 1)).status, 'closed');
+    for (const id of ['cleanup', 'failed']) assert.equal((await lifecycle.checkLifecycle(id, 1)).code, 'stale-lifecycle-generation');
+  });
+
   test('Host lifecycle queues operations for one session without blocking other sessions', async () => {
     const startedDisconnect = Promise.withResolvers();
     const disconnect = Promise.withResolvers();
@@ -1358,6 +1393,49 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     });
     assert.deepEqual(status({ agendaProvenance: null }), future);
     assert.deepEqual(status({}), future);
+  });
+
+  test('Agenda completion retries the exact Forum receipt after an Agenda commit failure', async t => {
+    const store = createGatewayStateStore();
+    const sched = openAgendaScheduler(':memory:');
+    const fixture = forumFixture(t, 'thread');
+    const forum = fixture.getForumStore();
+    t.after(() => { sched.close(); store.close(); });
+    const actor = { principal: 'operator', roles: ['admin'] };
+    store.upsertHost({ hostId: 'host', machineId: 'host', owner: actor.principal });
+    store.upsertSession({ sessionId: 'worker', machineId: 'host', owner: actor.principal, metadata: { hostId: 'host' } });
+    let closes = 0;
+    const api = createControlPlane({
+      stateStore: store, getAgendaScheduler: () => sched, ...fixture,
+      ...agendaProviders(() => { closes++; return { ok: true, closed: true }; }),
+    });
+    const call = (op, params) => api.dispatch({ op, params }, actor);
+    assert.equal((await call('agenda.admit', { itemId: 'work', threadId: 'thread', requiredVenueLocks: ['shared'] })).ok, true);
+    assert.equal((await call('agenda.dispatchNext', { availableWorkerIds: ['worker'] })).ok, true);
+    const original = forum.getThread('thread');
+    const evidence = resultFor(sched, 'work', { artifactRevision: original.artifactRevision, outcome: 'confirmed', actualCostUsd: 0 });
+    const exec = DatabaseSync.prototype.exec;
+    DatabaseSync.prototype.exec = function(sql) {
+      if (sql === 'COMMIT' && this.prepare("SELECT 1 FROM sqlite_master WHERE name = 'agenda_items'").get()
+        && store.getSession('worker').status === 'closed' && forum.getThread('thread').executionStatus === 'verified') {
+        throw new Error('Agenda commit interrupted');
+      }
+      return exec.call(this, sql);
+    };
+    try {
+      assert.match((await call('agenda.complete', evidence)).message, /commit interrupted/u);
+    } finally {
+      DatabaseSync.prototype.exec = exec;
+    }
+    assert.equal(forum.getThread('thread').executionStatus, 'verified');
+    assert.equal(sched.getItem('work').status, 'running');
+    assert.equal(sched.getAccountedSpendUsd('fleet', 'global'), 1);
+    const next = forum.admitExecutionContract({ threadId: 'thread' });
+    assert.equal((await call('agenda.complete', { ...evidence, artifactRevision: evidence.artifactRevision + 1 })).code, 'stale-revision');
+    assert.equal((await call('agenda.complete', evidence)).result.item.status, 'verified');
+    assert.equal(sched.getAccountedSpendUsd('fleet', 'global'), 0);
+    assert.equal(closes, 1);
+    assert.deepEqual(forum.getThread('thread'), next);
   });
 
   test('Agenda completion confirms Venue detach and Host retirement before dispatching a fresh worker', async t => {
@@ -1798,6 +1876,61 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     assert.equal(suspends, 2);
   });
 
+  test('A Forum continuation keeps its reservation but suspends when a prerequisite is readmitted during Host resume', async t => {
+    const sched = openAgendaScheduler(':memory:');
+    const forum = forumFixture(t, 'prerequisite', 'dependent').getForumStore();
+    t.after(() => sched.close());
+    const prior = forum.getThread('prerequisite');
+    forum.recordDeliverableVerification({
+      threadId: prior.threadId, executionRevision: prior.executionRevision, artifactRevision: prior.artifactRevision, openCustodyCount: 0,
+    });
+    const contract = forum.admitExecutionContract({ threadId: 'dependent', dependsOn: ['prerequisite'] });
+    sched.admitAgendaItem({
+      itemId: 'work', threadId: 'dependent', executionRevision: contract.executionRevision,
+      dependsOn: contract.contract.dependsOn, requiredVenueLocks: ['shared'],
+    });
+    const options = { ...asWorker('worker'), resolveThread: forum.getThread };
+    const original = sched.dispatchNext(options).dispatched;
+    await sched.pauseWorker('worker', async () => true);
+    let suspends = 0;
+    await assert.rejects(sched.resumeWorker('worker', {
+      ...options,
+      resumeWorkerFn: async () => { forum.admitExecutionContract({ threadId: 'prerequisite' }); return true; },
+      suspendWorkerFn: async () => { suspends++; return true; },
+    }), { code: 'dependencies-unsatisfied' });
+    assert.equal(suspends, 1);
+    assert.equal(sched.getItem('work').status, 'suspended');
+    assert.equal(sched.getItem('work').activeReservationId, original.reservationId);
+  });
+
+  test('Model routing and dispatch share the current Forum execution budget, including routing before Agenda admission', async t => {
+    const sched = openAgendaScheduler(':memory:');
+    const forum = forumFixture(t, 'thread').getForumStore();
+    t.after(() => sched.close());
+    const options = { threadId: 'thread', resolveThread: forum.getThread };
+    let calls = 0;
+    const invoke = () => { calls++; return { ok: true }; };
+    forum.admitExecutionContract({ threadId: 'thread', budgetUsd: 0 });
+    await assert.rejects(sched.runRoutingInference(invoke, options), {
+      code: 'blocked-on-budget', detail: { allowed: false, blockedScope: 'forumExecution', reason: 'Forum execution budget cap exceeded' },
+    });
+    assert.equal(calls, 0);
+    const current = forum.admitExecutionContract({ threadId: 'thread', budgetUsd: 2 });
+    await sched.runRoutingInference(invoke, options);
+    sched.admitAgendaItem({
+      threadId: current.threadId, itemId: 'expensive', executionRevision: current.executionRevision, contractBudgetUsd: 2, estimatedCostUsd: 2,
+    });
+    assert.equal(sched.dispatchNext({ ...asWorker('worker'), resolveThread: forum.getThread }).skipped[0].blockedScope, 'forumExecution');
+    sched.admitAgendaItem({ itemId: 'fits', threadId: 'thread', executionRevision: current.executionRevision, contractBudgetUsd: 2 });
+    assert.equal(sched.dispatchNext({ ...asWorker('worker'), resolveThread: forum.getThread }).dispatched.item.itemId, 'fits');
+    await assert.rejects(sched.runRoutingInference(invoke, options), { code: 'blocked-on-budget' });
+    assert.equal(calls, 1);
+    const next = forum.admitExecutionContract({ threadId: 'thread', budgetUsd: 1 });
+    assert.ok(next.executionRevision > current.executionRevision);
+    await sched.runRoutingInference(invoke, options);
+    assert.equal(calls, 2);
+  });
+
   test('[os-boundary] Successor Hub suspends an orphaned continuation before allowing a new attempt', { timeout: 12_000 }, async t => {
     let newStore;
     let old;
@@ -2109,6 +2242,29 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
       await connector.close();
       await hub.close();
     }
+  });
+
+  test('[os-boundary] JSON backup and restore reject an Agenda companion without the matching session assignment', t => {
+    const root = scratch(t);
+    const sourcePath = join(root, 'source.json');
+    const wrongPath = join(root, 'unrelated.sqlite');
+    const backupDir = join(root, 'backups');
+    openAgendaScheduler(wrongPath).close();
+    const store = createGatewayStateStore({ statePath: sourcePath, backupDir });
+    try {
+      store.upsertSession({ sessionId: 'worker', machineId: 'host' });
+      store.updateSessionStatus('worker', { status: 'active', agendaAssignmentId: 'missing-assignment' });
+      assert.throws(() => store.createBackup('wrong-custom-path', { agendaStorePath: wrongPath }), { code: 'incomplete-backup' });
+      assert.deepEqual(readdirSync(backupDir), []);
+    } finally {
+      store.close();
+    }
+    const backupPath = join(root, 'bad-backup.json');
+    writeFileSync(backupPath, readFileSync(sourcePath));
+    writeFileSync(`${backupPath}.agenda.sqlite`, readFileSync(wrongPath));
+    const statePath = join(root, 'restored.json');
+    assert.throws(() => restoreGatewayStateBackup({ backupPath, statePath }), { code: 'incomplete-backup' });
+    for (const suffix of ['', '.agenda.sqlite']) assert.equal(existsSync(`${statePath}${suffix}`), false);
   });
 
   test('[os-boundary] Hub stays bootable when the Agenda sidecar is incompatible or corrupt', async t => {

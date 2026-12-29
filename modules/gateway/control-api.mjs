@@ -5092,6 +5092,8 @@ export function createControlPlane({
               ? reviewer : null,
             resolveAuthor: item => agendaAuthor(store, item),
             resolveThread: resolveAgendaThread,
+            hasCommittedForumCompletion: (item, status, artifactRevision) =>
+              requireForumStore().hasAgendaCompletion(item.threadId, item.executionRevision, item.workerId, status, artifactRevision),
             finishExecution: finishAgendaExecution,
             resolveReviewer: sessionId => {
               const current = resolveReviewer(sessionId);
