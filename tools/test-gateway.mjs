@@ -1064,7 +1064,7 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
     assert.throws(
       () => createGatewayHub({
         verifyAuth: verify,
-        browserAuth: { oidc: { issuer: 'https://user:pass@idp.example.org', clientId: 'c1', redirectUri: 'https://gw.example.org/auth/callback', requiredGroup: 'admins' } },
+        browserAuth: { oidc: { issuer: 'https://acct:pw@example.org', clientId: 'c1', redirectUri: 'https://gw.example.org/auth/callback', requiredGroup: 'admins' } },
       }),
       /userinfo/u,
     );
