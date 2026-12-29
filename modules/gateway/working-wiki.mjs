@@ -37,13 +37,26 @@ export function normalizeWikiPagePath(rawPath) {
   return parts.join('/');
 }
 
+const EMPTY_TREE_OID = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
+
+function buildIsolatedGitEnv(envExtra = null) {
+  // Strip ALL inherited GIT_* variables so ambient GIT_OBJECT_DIRECTORY, GIT_COMMON_DIR,
+  // GIT_DEFAULT_HASH, or GIT_CONFIG_* can never redirect or corrupt the bare Working Wiki volume.
+  const env = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (v === undefined) continue;
+    if (k.toUpperCase().startsWith('GIT_')) continue;
+    env[k] = v;
+  }
+  env.GIT_TERMINAL_PROMPT = '0';
+  env.GIT_CONFIG_NOSYSTEM = '1';
+  env.GIT_CONFIG_GLOBAL = process.platform === 'win32' ? 'NUL' : '/dev/null';
+  if (envExtra) Object.assign(env, envExtra);
+  return env;
+}
+
 function runGit(repoDir, args, { input = null, envExtra = null, allowFailure = false } = {}) {
-  const env = {
-    ...process.env,
-    GIT_TERMINAL_PROMPT: '0',
-    GIT_CONFIG_NOSYSTEM: '1',
-    ...(envExtra || {}),
-  };
+  const env = buildIsolatedGitEnv(envExtra);
   const res = spawnSync('git', ['--git-dir', repoDir, ...args], {
     input,
     env,
@@ -76,14 +89,7 @@ export function openWorkingWiki(repoDir, {
   }
 
   function assertLocalOnlyNoRemotes() {
-    const cfgPath = join(absRepoDir, 'config');
-    if (existsSync(cfgPath)) {
-      const cfgText = readFileSync(cfgPath, 'utf8');
-      if (/^\s*\[remote\s+"/imu.test(cfgText)) {
-        throw new Error('Working Wiki must remain local-only with zero Git remotes');
-      }
-      return;
-    }
+    // Query Git's effective remote list so remotes supplied via include/includeIf or legacy sections cannot bypass the guard.
     const out = runGit(absRepoDir, ['remote']).stdout.trim();
     if (out.length > 0) {
       throw new Error(`Working Wiki must remain local-only with zero Git remotes (found: ${out.split(/\r?\n/u).join(', ')})`);
@@ -193,8 +199,8 @@ export function openWorkingWiki(repoDir, {
     return pages;
   }
 
-  function history(rawPath = null, { limit = 50 } = {}) {
-    const rev = headOid();
+  function history(rawPath = null, { limit = 50, ref = branch } = {}) {
+    const rev = ref === branch ? headOid() : ref;
     if (!rev) return [];
     const safeLimit = Number.isInteger(limit) && limit > 0 ? Math.min(limit, 500) : 50;
     const args = ['log', '-n', String(safeLimit), '--format=%H%x1f%an%x1f%aI%x1f%s', rev];
@@ -216,8 +222,10 @@ export function openWorkingWiki(repoDir, {
   }
 
   /**
-   * Reverts a single commit non-destructively (creating a new commit that restores the
-   * pre-commit state of every file touched by `targetCommitOid` while keeping full audit history).
+   * Reverts a single commit non-destructively using a 3-way bare-repository merge
+   * (`git merge-tree --write-tree --merge-base <target> <currentHead> <targetParent>`)
+   * so unrelated later edits to the same page are preserved and conflicts fail closed
+   * without advancing the branch ref.
    */
   function revertCommit(targetCommitOid, {
     reason = null,
@@ -232,37 +240,29 @@ export function openWorkingWiki(repoDir, {
     if (!currentHead) throw new Error('Cannot revert commit on an empty Working Wiki');
 
     const parentsOut = runGit(absRepoDir, ['rev-list', '--parents', '-n', '1', targetCommitOid]).stdout.trim().split(/\s+/u);
-    const targetParent = parentsOut[1] || null;
+    const targetParent = parentsOut[1] || EMPTY_TREE_OID;
 
-    // Identify files changed by targetCommitOid relative to its parent.
-    const changed = targetParent
-      ? runGit(absRepoDir, ['diff-tree', '--no-commit-id', '--name-only', '-r', targetParent, targetCommitOid]).stdout.trim().split(/\r?\n/u).filter(Boolean)
-      : runGit(absRepoDir, ['ls-tree', '-r', '--name-only', targetCommitOid]).stdout.trim().split(/\r?\n/u).filter(Boolean);
-
-    if (changed.length === 0) {
-      return { reverted: false, reason: 'empty-commit', headOid: currentHead };
+    // 3-way inverse merge: base=targetCommitOid, branch1=currentHead, branch2=targetParent.
+    const mergeRes = runGit(
+      absRepoDir,
+      ['merge-tree', '--write-tree', '--merge-base', targetCommitOid, currentHead, targetParent],
+      { allowFailure: true },
+    );
+    if (mergeRes.status !== 0) {
+      throw new Error(`Revert conflict for commit ${targetCommitOid.slice(0, 12)}: later edits conflict with reverting this commit`);
+    }
+    const treeOid = mergeRes.stdout.trim().split(/\r?\n/u)[0].trim();
+    if (!OID_RE.test(treeOid)) {
+      throw new Error(`Unexpected tree OID from git merge-tree: ${treeOid}`);
     }
 
-    const treeOid = withTempIndex((envExtra) => {
-      runGit(absRepoDir, ['read-tree', currentHead], { envExtra });
-      for (const filePath of changed) {
-        if (!targetParent) {
-          runGit(absRepoDir, ['update-index', '--force-remove', '--', filePath], { envExtra });
-          continue;
-        }
-        const ls = runGit(absRepoDir, ['ls-tree', targetParent, '--', filePath], { allowFailure: true }).stdout.trim();
-        if (!ls) {
-          runGit(absRepoDir, ['update-index', '--force-remove', '--', filePath], { envExtra });
-        } else {
-          // Format: "<mode> <type> <oid>\t<path>"
-          const parts = ls.split(/\s+/u);
-          const mode = parts[0];
-          const oid = parts[2];
-          runGit(absRepoDir, ['update-index', '--add', '--cacheinfo', `${mode},${oid},${filePath}`], { envExtra });
-        }
-      }
-      return runGit(absRepoDir, ['write-tree'], { envExtra }).stdout.trim();
-    });
+    const headTree = runGit(absRepoDir, ['rev-parse', `${currentHead}^{tree}`]).stdout.trim();
+    if (treeOid === headTree) {
+      return { reverted: false, reason: 'no-op', headOid: currentHead };
+    }
+
+    const changed = runGit(absRepoDir, ['diff-tree', '--no-commit-id', '--name-only', '-r', headTree, treeOid])
+      .stdout.trim().split(/\r?\n/u).filter(Boolean);
 
     const msg = reason
       ? `Revert ${targetCommitOid.slice(0, 12)}: ${String(reason).trim()}`
@@ -286,8 +286,9 @@ export function openWorkingWiki(repoDir, {
   }
 
   /**
-   * Produces a self-contained `git bundle` archive of the Working Wiki pinned at the current
-   * commit for Phase 7.4 consistent whole-system archival backups.
+   * Produces a self-contained `git bundle` archive of the Working Wiki pinned strictly
+   * at the captured `rev` (via an immutable temporary ref) so concurrent writes can never
+   * cause the bundle's tip to diverge from the reported `headOid`.
    */
   function createBundle(outputPath) {
     assertLocalOnlyNoRemotes();
@@ -297,13 +298,24 @@ export function openWorkingWiki(repoDir, {
     }
     const absOut = resolve(outputPath);
     ensurePrivateDir(dirname(absOut));
-    runGit(absRepoDir, ['bundle', 'create', absOut, branch]);
-    runGit(absRepoDir, ['bundle', 'verify', absOut]);
+    const tmpRef = `refs/aperture-tmp/bundle-${process.pid}-${randomBytes(6).toString('hex')}`;
+    runGit(absRepoDir, ['update-ref', tmpRef, rev]);
+    try {
+      runGit(absRepoDir, ['bundle', 'create', absOut, tmpRef]);
+      runGit(absRepoDir, ['bundle', 'verify', absOut]);
+      const heads = runGit(absRepoDir, ['bundle', 'list-heads', absOut]).stdout.trim();
+      if (!heads.startsWith(rev)) {
+        throw new Error(`Bundle head verification failed: expected ${rev}, got "${heads}"`);
+      }
+    } finally {
+      runGit(absRepoDir, ['update-ref', '-d', tmpRef], { allowFailure: true });
+    }
     return { bundled: true, bundlePath: absOut, headOid: rev, branch };
   }
 
   /**
-   * Read-only document snapshot for Aperture Search indexing (never mutating wiki refs).
+   * Read-only document snapshot for Aperture Search indexing (never mutating wiki refs;
+   * reads both page content and latest commit history from the same captured `rev`).
    */
   function readIndexableDocuments({ prefix = null } = {}) {
     const rev = headOid();
@@ -311,7 +323,7 @@ export function openWorkingWiki(repoDir, {
     const pages = listPages({ prefix, ref: rev });
     return pages.map(p => {
       const page = getPage(p, { ref: rev });
-      const log = history(p, { limit: 1 })[0] || null;
+      const log = history(p, { limit: 1, ref: rev })[0] || null;
       return {
         path: p,
         commitOid: log?.commitOid || rev,

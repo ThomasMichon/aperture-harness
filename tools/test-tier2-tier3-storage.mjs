@@ -27,9 +27,12 @@ describe('Phase 7.2 Tier 2 Content-Addressed Object Store & Tier 3 Local Working
     try {
       const payload = Buffer.from('Gateway execution attachment payload bytes', 'utf8');
       const p1 = store.put(payload, { scopeKey: 'fleet-a', mediaType: 'text/plain', retentionClass: 'non-regenerable' });
-      const p2 = store.put(payload, { scopeKey: 'fleet-a', mediaType: 'text/plain', retentionClass: 'non-regenerable' });
+      const p2 = store.put(payload, { scopeKey: 'fleet-a', mediaType: 'application/json', retentionClass: 'cache', ttlSec: 30 });
       assert.equal(p1.deduplicated, false);
       assert.equal(p2.deduplicated, true);
+      assert.equal(p2.retentionClass, 'non-regenerable', 'Deduplicated put must return persisted durability class');
+      assert.equal(p2.mediaType, 'text/plain', 'Deduplicated put must return persisted mediaType');
+      assert.equal(p2.expiresAt, null, 'Deduplicated put must return persisted non-expiring TTL');
       assert.equal(p1.sha256, p2.sha256);
       assert.equal(store.stats().blobs, 1, 'Identical uploads must deduplicate to 1 CAS blob');
 
@@ -145,11 +148,11 @@ describe('Phase 7.2 Tier 2 Content-Addressed Object Store & Tier 3 Local Working
     const repoDir = join(dir, 'working-wiki.git');
     sharedWiki = openWorkingWiki(repoDir);
 
-    sharedC1 = sharedWiki.putPage('topics/brief.md', 'Initial clean brief.\n', {
+    sharedC1 = sharedWiki.putPage('topics/brief.md', 'Section A: clean.\n\nSection B: baseline.\n', {
       message: 'Seed gateway storage dossier',
     });
     assert.equal(sharedC1.committed, true);
-    assert.equal(sharedWiki.getPage('topics/brief.md').content, 'Initial clean brief.\n');
+    assert.equal(sharedWiki.getPage('topics/brief.md').content, 'Section A: clean.\n\nSection B: baseline.\n');
 
     // Optimistic concurrency rejects stale expectedCommitOid.
     assert.throws(() => sharedWiki.putPage('topics/brief.md', 'stale', {
@@ -157,16 +160,21 @@ describe('Phase 7.2 Tier 2 Content-Addressed Object Store & Tier 3 Local Working
     }), /conflict/iu);
   });
 
-  test('[os-boundary] Tier 3 Working Wiki diffs and reverts degraded briefs non-destructively', () => {
-    const c2 = sharedWiki.putPage('topics/brief.md', 'Degraded brief.\n', { expectedCommitOid: sharedC1.commitOid });
+  test('[os-boundary] Tier 3 Working Wiki 3-way reverts degraded edits while preserving later unrelated edits', () => {
+    // c2 degrades Section A; c3 adds Section C. Reverting c2 must restore Section A WITHOUT losing Section C!
+    const c2 = sharedWiki.putPage('topics/brief.md', 'Section A: degraded.\n\nSection B: baseline.\n', { expectedCommitOid: sharedC1.commitOid });
+    const c3 = sharedWiki.putPage('topics/brief.md', 'Section A: degraded.\n\nSection B: baseline.\n\nSection C: later valid addition.\n', { expectedCommitOid: c2.commitOid });
     const d = sharedWiki.diff(sharedC1.commitOid, c2.commitOid, { path: 'topics/brief.md' });
-    assert.ok(d.includes('-Initial clean brief.'));
-    assert.ok(d.includes('+Degraded brief.'));
+    assert.ok(d.includes('-Section A: clean.'));
+    assert.ok(d.includes('+Section A: degraded.'));
 
-    const rev = sharedWiki.revertCommit(c2.commitOid, { reason: 'distiller degraded brief' });
+    const rev = sharedWiki.revertCommit(c2.commitOid, { reason: 'distiller degraded section A' });
     assert.equal(rev.reverted, true);
-    assert.equal(sharedWiki.getPage('topics/brief.md').content, 'Initial clean brief.\n');
-    assert.equal(sharedWiki.history('topics/brief.md').length, 3, 'Audit history must remain intact after revert');
+    const afterText = sharedWiki.getPage('topics/brief.md').content;
+    assert.ok(afterText.includes('Section A: clean.'), 'Reverted section A must be restored');
+    assert.ok(afterText.includes('Section C: later valid addition.'), 'Later unrelated edits must be preserved by 3-way revert');
+    assert.equal(sharedWiki.history('topics/brief.md').length, 4, 'Audit history must remain intact after revert');
+    assert.ok(c3.commitOid.length === 40);
   });
 
   test('[os-boundary] Tier 3 Working Wiki exports read-only Search docs, creates verified git bundles, and refuses remotes', () => {
