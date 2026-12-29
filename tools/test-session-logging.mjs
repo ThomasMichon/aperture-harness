@@ -8,7 +8,7 @@ import { runSessionLogCli } from '../modules/session-logging/cli.mjs';
 import { compressPayload, decompressPayload, hasNativeZstd } from '../modules/session-logging/codec.mjs';
 import {
   acknowledgeBatchReceipt, ingestSessionSourceDelta, isTerminalBoundaryAccounted,
-  listPendingBatches, markSourceTerminal, sanitizeSessionEvent,
+  listPendingBatches, markSourceTerminal, pruneProducerSpool, sanitizeSessionEvent,
 } from '../modules/session-logging/ingest.mjs';
 
 const tempDirs = [];
@@ -225,5 +225,159 @@ describe('Phase 6.3 incremental compressed session logging (Zstd + SQLite/FTS5)'
     const del = run(['delete', '--state-dir', stateDir, '--session-id', 'cli-ses']);
     assert.equal(del.code, 0);
     assert.equal(del.json.deleted, true);
+  });
+
+  test('regression: long private keys, redaction preservation, cursor collisions, equal-size rotation, oversized lines, gap-only batches, and spool eviction retirement safety', () => {
+    // 1. Long private key exceeding MAX_EXCERPT_CHARS never leaks key body bytes.
+    const keyHeader = ['-----BEGIN', ' RSA PRIVATE KEY-----'].join('');
+    const keyFooter = ['-----END', ' RSA PRIVATE KEY-----'].join('');
+    const longKey = `${keyHeader}\n${'SECRETKEYBODY999'.repeat(120)}\n${keyFooter}`;
+    const scrubbedLong = sanitizeSessionEvent({
+      sessionId: 's-key', eventId: 'e-key', ts: '2026-12-28T15:00:00.000Z', eventType: 'turn.user',
+      excerpt: `prefix ${longKey}`,
+    }, { sourceId: 'h1', allowTextExcerpts: true });
+    assert.equal(scrubbedLong.event.redacted, true);
+    assert.ok(!scrubbedLong.event.excerpt.includes('SECRETKEYBODY999'));
+
+    // Unterminated private key near end of excerpt also redacts entire remainder.
+    const unterminated = `${'a'.repeat(900)} ${keyHeader}\nLEAKED_TAIL_BYTES`;
+    const scrubbedUnterm = sanitizeSessionEvent({
+      sessionId: 's-key2', eventId: 'e-key2', ts: '2026-12-28T15:00:01.000Z', eventType: 'turn.user',
+      excerpt: unterminated,
+    }, { sourceId: 'h1', allowTextExcerpts: true });
+    assert.ok(!scrubbedUnterm.event.excerpt.includes('LEAKED_TAIL_BYTES'));
+
+    // 2. Re-sanitizing an already-redacted event preserves redacted: true (even when excerpts are denied).
+    const reSanitized = sanitizeSessionEvent(scrubbedLong.event, { sourceId: 'h1', allowTextExcerpts: false });
+    assert.equal(reSanitized.event.redacted, true);
+
+    // 3. Collision-resistant cursors keep host/a, host:a, and host_a completely isolated.
+    const dir = makeTmp('sl-reg-');
+    const spoolDir = join(dir, 'spool');
+    const srcA = join(dir, 'a.jsonl');
+    const srcB = join(dir, 'b.jsonl');
+    writeFileSync(srcA, `${JSON.stringify({ sessionId: 'sa', eventId: 'ea1', ts: '2026-12-28T15:00:00.000Z', eventType: 'session.start' })}\n`);
+    writeFileSync(srcB, `${JSON.stringify({ sessionId: 'sb', eventId: 'eb1', ts: '2026-12-28T15:00:00.000Z', eventType: 'session.start' })}\n`);
+    const rA = ingestSessionSourceDelta({ spoolDir, sourceId: 'host/a', sourcePath: srcA });
+    const rB = ingestSessionSourceDelta({ spoolDir, sourceId: 'host:a', sourcePath: srcB });
+    assert.equal(rA.sealed, true);
+    assert.equal(rB.sealed, true, 'host:a must not inherit cursor state from host/a');
+
+    // 4. Equal-size file replacement is detected as rotation via head hash/inode.
+    writeFileSync(srcA, `${JSON.stringify({ sessionId: 'sa', eventId: 'ea9', ts: '2026-12-28T15:05:00.000Z', eventType: 'session.start' })}\n`);
+    const rRot = ingestSessionSourceDelta({ spoolDir, sourceId: 'host/a', sourcePath: srcA });
+    assert.equal(rRot.sealed, true);
+    assert.equal(rRot.cursor.sourceGeneration, 2);
+    assert.ok(rRot.batch.gaps.some(g => g.reason === 'source-truncated-or-rotated'));
+
+    // 5. Oversized JSONL record > maxBatchBytes is omitted with a gap-only batch without blocking later lines.
+    const srcBig = join(dir, 'big.jsonl');
+    const bigLine = JSON.stringify({ sessionId: 'sb', eventId: 'big1', ts: '2026-12-28T15:00:00.000Z', eventType: 'tool.result', toolOutput: 'Z'.repeat(4000) });
+    const afterBig = JSON.stringify({ sessionId: 'sb', eventId: 'ok2', ts: '2026-12-28T15:00:05.000Z', eventType: 'turn.assistant' });
+    writeFileSync(srcBig, `${bigLine}\n${afterBig}\n`);
+    const rBig1 = ingestSessionSourceDelta({ spoolDir, sourceId: 'big-src', sourcePath: srcBig, maxBatchBytes: 512 });
+    assert.equal(rBig1.sealed, true);
+    assert.equal(rBig1.gapOnly, true);
+    assert.ok(rBig1.batch.gaps.some(g => g.reason === 'oversized-source-record-omitted'));
+    const rBig2 = ingestSessionSourceDelta({ spoolDir, sourceId: 'big-src', sourcePath: srcBig, maxBatchBytes: 512 });
+    assert.equal(rBig2.sealed, true);
+    assert.equal(rBig2.recordCount, 1, 'Records after an oversized line must ingest cleanly');
+
+    // 6. Malformed-only delta seals a gap-only batch so the catalog records the omission.
+    const srcBad = join(dir, 'bad.jsonl');
+    writeFileSync(srcBad, '{not-valid-json\n');
+    const rBad = ingestSessionSourceDelta({ spoolDir, sourceId: 'bad-src', sourcePath: srcBad });
+    assert.equal(rBad.sealed, true);
+    assert.equal(rBad.gapOnly, true);
+    assert.ok(rBad.batch.gaps.some(g => g.reason === 'invalid-source-json'));
+
+    // 7. Pruning an unacknowledged terminal batch blocks retirement until the eviction gap batch is acknowledged.
+    const evSpool = join(dir, 'ev-spool');
+    const evSrc = join(dir, 'ev.jsonl');
+    writeFileSync(evSrc, `${JSON.stringify({ sessionId: 'sev', eventId: 'e1', ts: '2026-12-28T15:00:00.000Z', eventType: 'turn.user' })}\n`);
+    const evBatch = ingestSessionSourceDelta({ spoolDir: evSpool, sourceId: 'ev-src', sourcePath: evSrc });
+    assert.equal(evBatch.sealed, true);
+    markSourceTerminal({ spoolDir: evSpool, sourceId: 'ev-src', sourcePath: evSrc });
+    assert.equal(isTerminalBoundaryAccounted(evSpool, 'ev-src'), true);
+
+    // Force-evict the unacknowledged batch via zero byte budget.
+    const prunedSpool = pruneProducerSpool(evSpool, { maxBytes: 0 });
+    assert.equal(prunedSpool.expiredCount, 1);
+    assert.equal(isTerminalBoundaryAccounted(evSpool, 'ev-src'), false, 'Retirement must NOT succeed after unacknowledged batch eviction');
+
+    // Re-ingest seals a gap-only batch carrying the eviction omission; acknowledging it settles the omission.
+    const gapBatch = ingestSessionSourceDelta({ spoolDir: evSpool, sourceId: 'ev-src', sourcePath: evSrc });
+    assert.equal(gapBatch.sealed, true);
+    assert.equal(gapBatch.gapOnly, true);
+    assert.ok(gapBatch.batch.gaps.some(g => g.reason === 'spool-batch-evicted-unacknowledged'));
+    acknowledgeBatchReceipt(evSpool, gapBatch.batchId);
+    assert.equal(isTerminalBoundaryAccounted(evSpool, 'ev-src'), true, 'Retirement succeeds once eviction omission is durably acknowledged');
+  });
+
+  test('regression: scope-isolated gaps & deletion, partial token omissions, expiry replay watermark, and catalog budget enforcement', () => {
+    const dir = makeTmp('sl-cat-reg-');
+    const spoolDir = join(dir, 'spool');
+    const dbPath = join(dir, 'cat.sqlite');
+    const srcA = join(dir, 'fa.jsonl');
+    const srcB = join(dir, 'fb.jsonl');
+
+    writeFileSync(srcA, `${[
+      JSON.stringify({ sessionId: 'shared-ses', eventId: 'a1', ts: '2026-12-28T10:00:00.000Z', eventType: 'model.request', model: 'gpt-5', inputTokens: 400 }),
+      JSON.stringify({ sessionId: 'shared-ses', eventId: 'a2', ts: '2026-12-28T10:01:00.000Z', eventType: 'model.request', model: 'gpt-5', cacheReadTokens: 150 }),
+      '{bad-json-scope-a',
+    ].join('\n')}\n`);
+    writeFileSync(srcB, `${JSON.stringify({ sessionId: 'shared-ses', eventId: 'b1', ts: '2026-12-28T10:00:00.000Z', eventType: 'turn.user', model: 'gpt-5', excerpt: 'Fleet B private excerpt' })}\n`);
+
+    const batchA = ingestSessionSourceDelta({ spoolDir, sourceId: 'src-a', sourcePath: srcA, scopeKey: 'fleet-a', allowTextExcerpts: true });
+    const batchB = ingestSessionSourceDelta({ spoolDir, sourceId: 'src-b', sourcePath: srcB, scopeKey: 'fleet-b', allowTextExcerpts: true });
+
+    const cat = openSessionLogCatalog(dbPath);
+    try {
+      cat.compactBatch(batchA.batch);
+      cat.compactBatch(batchB.batch);
+
+      // Gaps are strictly scope-bound (fleet-b must not see fleet-a's invalid-source-json gap).
+      assert.equal(cat.query({ scopeKey: 'fleet-a' }).gaps.length, 1);
+      assert.equal(cat.query({ scopeKey: 'fleet-b' }).gaps.length, 0);
+
+      // Partial token usage: inputTokens=400, outputTokens=null (NOT 0), cacheReadTokens=150 (NOT ignored), missingUsageEvents=2.
+      const anA = cat.analytics({ scopeKey: 'fleet-a' });
+      const m = anA.byModel.find(x => x.model === 'gpt-5');
+      assert.equal(m.inputTokens, 400);
+      assert.equal(m.outputTokens, null, 'Missing outputTokens must remain null, never 0');
+      assert.equal(m.cacheReadTokens, 150, 'Cache-only usage must not be ignored');
+      assert.equal(anA.omissions.missingUsageEvents, 2);
+
+      // Deleting `shared-ses` in fleet-a must NOT delete or tombstone `shared-ses` in fleet-b.
+      cat.deleteSession('shared-ses', { scopeKey: 'fleet-a' });
+      assert.equal(cat.query({ scopeKey: 'fleet-a' }).events.length, 0);
+      assert.equal(cat.query({ scopeKey: 'fleet-b', ftsQuery: 'Fleet' }).events.length, 1);
+
+      // Pruning sets an expiry watermark so replaying expired events under a new batchId cannot resurrect them.
+      const pr = cat.prune({ retentionDays: 1, scopeKey: 'fleet-b', nowMs: Date.parse('2027-01-05T00:00:00.000Z') });
+      assert.equal(pr.expiredEvents, 1);
+      const replayExpired = cat.compactBatch({ ...batchB.batch, batchId: 'slb-replay-expired' });
+      assert.equal(replayExpired.skippedExpired, 1);
+      assert.equal(cat.query({ scopeKey: 'fleet-b' }).events.length, 0);
+    } finally {
+      cat.close();
+    }
+
+    // Catalog storage budget defers acceptance when incoming batch cannot fit.
+    const tinyCat = openSessionLogCatalog(':memory:', { maxBudgetBytes: 4096 });
+    try {
+      const bigSrc = join(dir, 'budget.jsonl');
+      const many = [];
+      for (let i = 0; i < 30; i++) {
+        many.push(JSON.stringify({ sessionId: 'sb', eventId: `eb-${i}`, ts: new Date(Date.parse('2026-12-28T10:00:00.000Z') + i * 1000).toISOString(), eventType: 'turn.user' }));
+      }
+      writeFileSync(bigSrc, `${many.join('\n')}\n`);
+      const bigBatch = ingestSessionSourceDelta({ spoolDir, sourceId: 'budget-src', sourcePath: bigSrc });
+      const res = tinyCat.compactBatch(bigBatch.batch);
+      assert.equal(res.accepted, false);
+      assert.equal(res.reason, 'catalog-budget-exceeded');
+    } finally {
+      tinyCat.close();
+    }
   });
 });

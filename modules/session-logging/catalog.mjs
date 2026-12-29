@@ -28,22 +28,24 @@ function escapeFtsQuery(raw) {
   return tokens.map(t => `"${t}"`).join(' AND ');
 }
 
-function percentile(sortedNums, p) {
-  if (!sortedNums.length) return null;
-  const idx = Math.min(sortedNums.length - 1, Math.max(0, Math.ceil((p / 100) * sortedNums.length) - 1));
-  return sortedNums[idx];
-}
-
 /**
- * Single-writer SQLite + FTS5 Session Logging analytical catalog.
+ * Single-writer SQLite + contentless FTS5 Session Logging analytical catalog.
  * Designed behind a clean repository interface so local/prototype deployments run zero-dep on
  * `node:sqlite`, while full Gateway pods can plug in PostgreSQL under the exact same contract.
  */
-export function openSessionLogCatalog(dbPath) {
+export function openSessionLogCatalog(dbPath, {
+  maxBudgetBytes = DEFAULT_CATALOG_BUDGET_BYTES,
+} = {}) {
+  const safeMaxBudgetBytes = Number.isFinite(maxBudgetBytes) && maxBudgetBytes >= 4096
+    ? Math.floor(maxBudgetBytes)
+    : DEFAULT_CATALOG_BUDGET_BYTES;
+
   if (dbPath !== ':memory:') {
     const dir = dirname(dbPath);
+    const existed = existsSync(dir);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
-    if (process.platform !== 'win32') {
+    // Never chmod an existing caller-supplied parent directory (such as /tmp).
+    if (!existed && process.platform !== 'win32') {
       try { chmodSync(dir, 0o700); } catch { /* Best-effort POSIX tightening. */ }
     }
   }
@@ -71,17 +73,19 @@ export function openSessionLogCatalog(dbPath) {
     );
 
     CREATE TABLE IF NOT EXISTS sessions (
-      session_id TEXT PRIMARY KEY,
+      scope_key TEXT NOT NULL,
+      session_id TEXT NOT NULL,
       source_id TEXT NOT NULL,
       machine_id TEXT NOT NULL,
-      scope_key TEXT NOT NULL,
       first_ts TEXT NOT NULL,
       last_ts TEXT NOT NULL,
       turn_count INTEGER NOT NULL DEFAULT 0,
-      request_count INTEGER NOT NULL DEFAULT 0
+      request_count INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (scope_key, session_id)
     );
 
     CREATE TABLE IF NOT EXISTS events (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
       source_id TEXT NOT NULL,
       event_id TEXT NOT NULL,
       session_id TEXT NOT NULL,
@@ -101,18 +105,18 @@ export function openSessionLogCatalog(dbPath) {
       blob_hash TEXT,
       redacted INTEGER NOT NULL DEFAULT 0,
       sampled INTEGER NOT NULL DEFAULT 0,
-      PRIMARY KEY (source_id, event_id)
+      UNIQUE (scope_key, source_id, event_id)
     );
-    CREATE INDEX IF NOT EXISTS idx_events_session_ts ON events(session_id, ts);
-    CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
-    CREATE INDEX IF NOT EXISTS idx_events_model ON events(model);
+    CREATE INDEX IF NOT EXISTS idx_events_scope_session_ts ON events(scope_key, session_id, ts);
+    CREATE INDEX IF NOT EXISTS idx_events_scope_ts ON events(scope_key, ts);
+    CREATE INDEX IF NOT EXISTS idx_events_scope_model ON events(scope_key, model);
+    CREATE INDEX IF NOT EXISTS idx_events_scope_dur ON events(scope_key, duration_ms);
 
+    -- Contentless FTS5 index (zero duplicate plaintext excerpts; compressed blobs stay the sole text corpus).
     CREATE VIRTUAL TABLE IF NOT EXISTS excerpts_fts USING fts5(
-      source_id UNINDEXED,
-      event_id UNINDEXED,
-      session_id UNINDEXED,
-      scope_key UNINDEXED,
-      excerpt
+      excerpt,
+      content='',
+      contentless_delete=1
     );
 
     CREATE TABLE IF NOT EXISTS ingest_batches (
@@ -124,19 +128,30 @@ export function openSessionLogCatalog(dbPath) {
       uncompressed_bytes INTEGER NOT NULL,
       compressed_bytes INTEGER NOT NULL
     );
+    CREATE INDEX IF NOT EXISTS idx_batches_scope_accepted ON ingest_batches(scope_key, accepted_at);
 
     CREATE TABLE IF NOT EXISTS gaps (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
+      scope_key TEXT NOT NULL,
       source_id TEXT NOT NULL,
       batch_id TEXT,
       reason TEXT NOT NULL,
       recorded_at TEXT NOT NULL
     );
+    CREATE INDEX IF NOT EXISTS idx_gaps_scope_id ON gaps(scope_key, id);
 
     CREATE TABLE IF NOT EXISTS tombstones (
-      session_id TEXT PRIMARY KEY,
+      scope_key TEXT NOT NULL,
+      session_id TEXT NOT NULL,
       deleted_at TEXT NOT NULL,
-      reason TEXT NOT NULL
+      reason TEXT NOT NULL,
+      PRIMARY KEY (scope_key, session_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS retention_watermarks (
+      scope_key TEXT PRIMARY KEY,
+      expired_before_ts TEXT NOT NULL,
+      updated_at TEXT NOT NULL
     );
   `);
 
@@ -151,39 +166,146 @@ export function openSessionLogCatalog(dbPath) {
     }
   }
 
+  // Contentless FTS5 shadow-table updates set SQLite's connection-wide last_insert_rowid to a
+  // 64-bit internal key > Number.MAX_SAFE_INTEGER; enabling BigInt reads on write statements
+  // prevents subsequent UPDATE/DELETE calls on the same connection from throwing ERR_OUT_OF_RANGE.
+  const prepWrite = (sql) => {
+    const stmt = db.prepare(sql);
+    stmt.setReadBigInts(true);
+    return stmt;
+  };
+
   const stmtBatchExists = db.prepare('SELECT batch_id, record_count FROM ingest_batches WHERE batch_id = ?');
-  const stmtInsertBatch = db.prepare(`
+  const stmtInsertBatch = prepWrite(`
     INSERT INTO ingest_batches (batch_id, source_id, scope_key, accepted_at, record_count, uncompressed_bytes, compressed_bytes)
     VALUES (?, ?, ?, ?, ?, ?, ?)
   `);
-  const stmtIsTombstoned = db.prepare('SELECT 1 FROM tombstones WHERE session_id = ?');
-  const stmtEventExists = db.prepare('SELECT 1 FROM events WHERE source_id = ? AND event_id = ?');
-  const stmtUpsertBlob = db.prepare(`
+  const stmtIsTombstoned = db.prepare('SELECT 1 FROM tombstones WHERE scope_key = ? AND session_id = ?');
+  const stmtGetWatermark = db.prepare('SELECT expired_before_ts FROM retention_watermarks WHERE scope_key = ?');
+  const stmtUpsertWatermark = prepWrite(`
+    INSERT INTO retention_watermarks (scope_key, expired_before_ts, updated_at) VALUES (?, ?, ?)
+    ON CONFLICT(scope_key) DO UPDATE SET
+      expired_before_ts = CASE WHEN excluded.expired_before_ts > retention_watermarks.expired_before_ts
+                               THEN excluded.expired_before_ts ELSE retention_watermarks.expired_before_ts END,
+      updated_at = excluded.updated_at
+  `);
+  const stmtEventExists = db.prepare('SELECT 1 FROM events WHERE scope_key = ? AND source_id = ? AND event_id = ?');
+  const stmtUpsertBlob = prepWrite(`
     INSERT INTO blobs (blob_hash, scope_key, codec, uncompressed_bytes, compressed_bytes, payload, ref_count)
     VALUES (?, ?, ?, ?, ?, ?, 1)
     ON CONFLICT(blob_hash, scope_key) DO UPDATE SET ref_count = ref_count + 1
   `);
-  const stmtInsertEvent = db.prepare(`
+  const stmtInsertEvent = prepWrite(`
     INSERT INTO events (
       source_id, event_id, session_id, machine_id, scope_key, ts, event_type, outcome,
       model, duration_ms, input_tokens, output_tokens, cache_read_tokens,
       provider_cost_usd, estimated_cost_usd, pricing_basis, blob_hash, redacted, sampled
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
-  const stmtInsertFts = db.prepare(`
-    INSERT INTO excerpts_fts (source_id, event_id, session_id, scope_key, excerpt)
-    VALUES (?, ?, ?, ?, ?)
-  `);
-  const stmtUpsertSession = db.prepare(`
-    INSERT INTO sessions (session_id, source_id, machine_id, scope_key, first_ts, last_ts, turn_count, request_count)
+  const stmtInsertFts = prepWrite('INSERT INTO excerpts_fts (rowid, excerpt) VALUES (?, ?)');
+  const stmtDeleteFtsById = prepWrite('DELETE FROM excerpts_fts WHERE rowid = ?');
+  const stmtUpsertSession = prepWrite(`
+    INSERT INTO sessions (scope_key, session_id, source_id, machine_id, first_ts, last_ts, turn_count, request_count)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(session_id) DO UPDATE SET
+    ON CONFLICT(scope_key, session_id) DO UPDATE SET
       first_ts = CASE WHEN excluded.first_ts < sessions.first_ts THEN excluded.first_ts ELSE sessions.first_ts END,
       last_ts = CASE WHEN excluded.last_ts > sessions.last_ts THEN excluded.last_ts ELSE sessions.last_ts END,
       turn_count = sessions.turn_count + excluded.turn_count,
       request_count = sessions.request_count + excluded.request_count
   `);
-  const stmtInsertGap = db.prepare('INSERT INTO gaps (source_id, batch_id, reason, recorded_at) VALUES (?, ?, ?, ?)');
+  const stmtInsertGap = prepWrite('INSERT INTO gaps (scope_key, source_id, batch_id, reason, recorded_at) VALUES (?, ?, ?, ?, ?)');
+  const stmtDecBlob = prepWrite('UPDATE blobs SET ref_count = ref_count - 1 WHERE blob_hash = ? AND scope_key = ?');
+  const stmtDelZeroBlob = prepWrite('DELETE FROM blobs WHERE blob_hash = ? AND scope_key = ? AND ref_count <= 0');
+  const stmtDelEventById = prepWrite('DELETE FROM events WHERE id = ?');
+  const stmtDelOrphanSessions = prepWrite(`
+    DELETE FROM sessions WHERE scope_key = ? AND NOT EXISTS (
+      SELECT 1 FROM events e WHERE e.scope_key = sessions.scope_key AND e.session_id = sessions.session_id
+    )
+  `);
+  const stmtCapGaps = prepWrite(`
+    DELETE FROM gaps WHERE scope_key = ? AND id NOT IN (
+      SELECT id FROM gaps WHERE scope_key = ? ORDER BY id DESC LIMIT 100
+    )
+  `);
+  const stmtCapBatches = prepWrite(`
+    DELETE FROM ingest_batches WHERE scope_key = ? AND batch_id NOT IN (
+      SELECT batch_id FROM ingest_batches WHERE scope_key = ? ORDER BY accepted_at DESC LIMIT 1000
+    )
+  `);
+  const stmtDelEventsBySession = prepWrite('DELETE FROM events WHERE scope_key = ? AND session_id = ?');
+  const stmtDelSession = prepWrite('DELETE FROM sessions WHERE scope_key = ? AND session_id = ?');
+  const stmtUpsertTombstone = prepWrite(`
+    INSERT INTO tombstones (scope_key, session_id, deleted_at, reason) VALUES (?, ?, ?, ?)
+    ON CONFLICT(scope_key, session_id) DO UPDATE SET deleted_at = excluded.deleted_at, reason = excluded.reason
+  `);
+  const stmtPruneEventsScope = prepWrite('DELETE FROM events WHERE scope_key = ? AND ts < ?');
+  const stmtPruneSessionsScope = prepWrite('DELETE FROM sessions WHERE scope_key = ? AND last_ts < ?');
+  const stmtPruneBatchesScope = prepWrite('DELETE FROM ingest_batches WHERE scope_key = ? AND accepted_at < ?');
+  const stmtPruneGapsScope = prepWrite('DELETE FROM gaps WHERE scope_key = ? AND recorded_at < ?');
+  const stmtPruneEventsAll = prepWrite('DELETE FROM events WHERE ts < ?');
+  const stmtPruneSessionsAll = prepWrite('DELETE FROM sessions WHERE last_ts < ?');
+  const stmtPruneBatchesAll = prepWrite('DELETE FROM ingest_batches WHERE accepted_at < ?');
+  const stmtPruneGapsAll = prepWrite('DELETE FROM gaps WHERE recorded_at < ?');
+
+  function measureCatalogDiskBytes() {
+    if (dbPath === ':memory:') {
+      const pc = db.prepare('PRAGMA page_count').get()?.page_count || 0;
+      const ps = db.prepare('PRAGMA page_size').get()?.page_size || 4096;
+      return pc * ps;
+    }
+    let total = 0;
+    for (const p of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
+      if (existsSync(p)) {
+        try { total += statSync(p).size; } catch { /* Ignore transient file change. */ }
+      }
+    }
+    return total;
+  }
+
+  function measureLogicalScopeBytes(scopeKey) {
+    const b = db.prepare('SELECT COALESCE(SUM(compressed_bytes + 96), 0) AS bytes FROM blobs WHERE scope_key = ?').get(scopeKey)?.bytes || 0;
+    const e = db.prepare('SELECT COUNT(*) AS cnt FROM events WHERE scope_key = ?').get(scopeKey)?.cnt || 0;
+    const g = db.prepare('SELECT COUNT(*) AS cnt FROM gaps WHERE scope_key = ?').get(scopeKey)?.cnt || 0;
+    const ib = db.prepare('SELECT COUNT(*) AS cnt FROM ingest_batches WHERE scope_key = ?').get(scopeKey)?.cnt || 0;
+    return b + e * 384 + g * 192 + ib * 192;
+  }
+
+  function decrementAndReclaimBlob(blobHash, scopeKey) {
+    if (!blobHash) return;
+    stmtDecBlob.run(blobHash, scopeKey);
+    stmtDelZeroBlob.run(blobHash, scopeKey);
+  }
+
+  function evictOldestForBudget(scopeKey, targetBytes, nowIso) {
+    // Reclaim oldest events + blobs + excess gaps/receipts inside a single transaction until within budget.
+    let evictedEvents = 0;
+    let maxEvictedTs = null;
+    while (measureLogicalScopeBytes(scopeKey) > targetBytes) {
+      const oldest = db.prepare(
+        'SELECT id, ts, blob_hash FROM events WHERE scope_key = ? ORDER BY ts ASC, id ASC LIMIT 64',
+      ).all(scopeKey);
+      if (oldest.length === 0) break;
+      for (const row of oldest) {
+        if (row.blob_hash) {
+          stmtDeleteFtsById.run(row.id);
+          decrementAndReclaimBlob(row.blob_hash, scopeKey);
+        }
+        stmtDelEventById.run(row.id);
+        if (!maxEvictedTs || row.ts > maxEvictedTs) maxEvictedTs = row.ts;
+        evictedEvents++;
+      }
+    }
+    if (evictedEvents > 0) {
+      // Clean orphaned sessions with zero remaining events.
+      stmtDelOrphanSessions.run(scopeKey);
+      if (maxEvictedTs) stmtUpsertWatermark.run(scopeKey, maxEvictedTs, nowIso);
+      stmtInsertGap.run(scopeKey, 'catalog', null, `budget-evicted-events:${evictedEvents}`, nowIso);
+    }
+    // Cap historical gap and receipt rows per scope so metadata can never grow unbounded under pressure.
+    stmtCapGaps.run(scopeKey, scopeKey);
+    stmtCapBatches.run(scopeKey, scopeKey);
+    return evictedEvents;
+  }
 
   function compactBatch(batchEnvelope, { nowMs = Date.now(), allowTextExcerpts = true } = {}) {
     if (!batchEnvelope || typeof batchEnvelope !== 'object' || Array.isArray(batchEnvelope)) {
@@ -204,27 +326,64 @@ export function openSessionLogCatalog(dbPath) {
     }
 
     const compressedBuf = Buffer.from(String(batchEnvelope.payloadB64 || ''), 'base64');
-    const rawBuf = decompressPayload(compressedBuf, {
-      codec: batchEnvelope.codec || 'zstd',
-      expectedSha256: batchEnvelope.payloadSha256 || null,
-    });
+    const rawBuf = compressedBuf.length > 0
+      ? decompressPayload(compressedBuf, {
+        codec: batchEnvelope.codec || 'zstd',
+        expectedSha256: batchEnvelope.payloadSha256 || null,
+      })
+      : Buffer.alloc(0);
 
-    const lines = rawBuf.toString('utf8').split(/\r?\n/u);
+    const lines = rawBuf.length > 0 ? rawBuf.toString('utf8').split(/\r?\n/u) : [];
+    const estimatedIncomingBytes = compressedBuf.length + lines.length * 384 + 256;
     const nowIso = new Date(nowMs).toISOString();
+
+    // Enforce catalog storage budget before accepting new history (defer acceptance if batch cannot fit).
+    if (estimatedIncomingBytes > safeMaxBudgetBytes) {
+      return {
+        accepted: false,
+        reason: 'catalog-budget-exceeded',
+        batchId,
+        currentBytes: Math.max(measureLogicalScopeBytes(scopeKey), measureCatalogDiskBytes()),
+        estimatedIncomingBytes,
+        maxBudgetBytes: safeMaxBudgetBytes,
+      };
+    }
+
     let insertedCount = 0;
     let skippedDuplicates = 0;
     let skippedTombstoned = 0;
+    let skippedExpired = 0;
     let skippedInvalid = 0;
+    let budgetEvicted = 0;
 
     db.exec('BEGIN IMMEDIATE');
     try {
+      const targetBefore = Math.max(0, safeMaxBudgetBytes - estimatedIncomingBytes);
+      if (measureLogicalScopeBytes(scopeKey) > targetBefore) {
+        budgetEvicted = evictOldestForBudget(scopeKey, targetBefore, nowIso);
+      }
+      if (measureLogicalScopeBytes(scopeKey) + estimatedIncomingBytes > safeMaxBudgetBytes) {
+        db.exec('ROLLBACK');
+        return {
+          accepted: false,
+          reason: 'catalog-budget-exceeded',
+          batchId,
+          currentBytes: measureLogicalScopeBytes(scopeKey),
+          estimatedIncomingBytes,
+          maxBudgetBytes: safeMaxBudgetBytes,
+        };
+      }
+
+      const watermarkRow = stmtGetWatermark.get(scopeKey);
+      const expiredBeforeTs = watermarkRow?.expired_before_ts || null;
+
       for (const line of lines) {
         const trimmed = line.trim();
         if (!trimmed) continue;
         let parsed;
         try { parsed = JSON.parse(trimmed); } catch { skippedInvalid++; continue; }
 
-        // Gateway verifies admitted shape and scrubbing before accepting any record into the catalog.
+        // Gateway verifies admitted shape and scrubbing while preserving incoming redaction flags.
         const check = sanitizeSessionEvent(parsed, {
           sourceId,
           machineId: batchEnvelope.machineId || parsed.machineId || 'unknown',
@@ -233,13 +392,18 @@ export function openSessionLogCatalog(dbPath) {
         if (!check.ok) { skippedInvalid++; continue; }
         const ev = check.event;
 
-        // Respect deletion/expiry tombstones so late replay never resurrects deleted history.
-        if (stmtIsTombstoned.get(ev.sessionId)) {
+        // Respect scope-bound operator deletion tombstones.
+        if (stmtIsTombstoned.get(scopeKey, ev.sessionId)) {
           skippedTombstoned++;
           continue;
         }
-        // Retry is never another event: deduplicate by (source_id, event_id).
-        if (stmtEventExists.get(ev.sourceId, ev.eventId)) {
+        // Respect retention expiry watermark so pruned events cannot be resurrected by late replay.
+        if (expiredBeforeTs && ev.ts < expiredBeforeTs) {
+          skippedExpired++;
+          continue;
+        }
+        // Retry is never another event: deduplicate by (scope_key, source_id, event_id).
+        if (stmtEventExists.get(scopeKey, ev.sourceId, ev.eventId)) {
           skippedDuplicates++;
           continue;
         }
@@ -256,10 +420,9 @@ export function openSessionLogCatalog(dbPath) {
             packedExcerpt.compressedBytes,
             packedExcerpt.compressed,
           );
-          stmtInsertFts.run(ev.sourceId, ev.eventId, ev.sessionId, scopeKey, ev.excerpt);
         }
 
-        stmtInsertEvent.run(
+        const insRes = stmtInsertEvent.run(
           ev.sourceId,
           ev.eventId,
           ev.sessionId,
@@ -281,21 +444,25 @@ export function openSessionLogCatalog(dbPath) {
           ev.sampled ? 1 : 0,
         );
 
+        if (ev.excerpt) {
+          stmtInsertFts.run(insRes.lastInsertRowid, ev.excerpt);
+        }
+
         const turnInc = ev.eventType === 'turn.user' || ev.eventType === 'turn.assistant' ? 1 : 0;
         const reqInc = ev.eventType === 'model.request' ? 1 : 0;
-        stmtUpsertSession.run(ev.sessionId, ev.sourceId, ev.machineId, scopeKey, ev.ts, ev.ts, turnInc, reqInc);
+        stmtUpsertSession.run(scopeKey, ev.sessionId, ev.sourceId, ev.machineId, ev.ts, ev.ts, turnInc, reqInc);
         insertedCount++;
       }
 
       if (Array.isArray(batchEnvelope.gaps)) {
         for (const g of batchEnvelope.gaps) {
           if (g && typeof g.reason === 'string') {
-            stmtInsertGap.run(sourceId, batchId, g.reason.slice(0, 128), nowIso);
+            stmtInsertGap.run(scopeKey, sourceId, batchId, g.reason.slice(0, 128), nowIso);
           }
         }
       }
       if (skippedInvalid > 0) {
-        stmtInsertGap.run(sourceId, batchId, `skipped-invalid-records:${skippedInvalid}`, nowIso);
+        stmtInsertGap.run(scopeKey, sourceId, batchId, `skipped-invalid-records:${skippedInvalid}`, nowIso);
       }
 
       stmtInsertBatch.run(
@@ -320,7 +487,9 @@ export function openSessionLogCatalog(dbPath) {
       insertedCount,
       skippedDuplicates,
       skippedTombstoned,
+      skippedExpired,
       skippedInvalid,
+      budgetEvicted,
     };
   }
 
@@ -335,9 +504,10 @@ export function openSessionLogCatalog(dbPath) {
     includeExcerpts = false,
     limit = 100,
   } = {}) {
+    const safeScope = assertSafeId(scopeKey, 'scopeKey');
     const safeLimit = Number.isInteger(limit) && limit > 0 ? Math.min(limit, 1000) : 100;
     const where = ['e.scope_key = ?'];
-    const params = [scopeKey];
+    const params = [safeScope];
 
     if (sessionId) { where.push('e.session_id = ?'); params.push(assertSafeId(sessionId, 'sessionId')); }
     if (sourceId) { where.push('e.source_id = ?'); params.push(assertSafeId(sourceId, 'sourceId')); }
@@ -350,7 +520,7 @@ export function openSessionLogCatalog(dbPath) {
     if (safeFts) {
       sql = `
         SELECT e.* FROM events e
-        JOIN excerpts_fts f ON f.source_id = e.source_id AND f.event_id = e.event_id AND f.scope_key = e.scope_key
+        JOIN excerpts_fts f ON f.rowid = e.id
         WHERE ${where.join(' AND ')} AND excerpts_fts MATCH ?
         ORDER BY e.ts ASC
         LIMIT ?
@@ -374,7 +544,7 @@ export function openSessionLogCatalog(dbPath) {
     const events = rows.map(r => {
       let excerpt = null;
       if (includeExcerpts && r.blob_hash) {
-        const b = blobStmt.get(r.blob_hash, scopeKey);
+        const b = blobStmt.get(r.blob_hash, safeScope);
         if (b) {
           excerpt = decompressPayload(Buffer.from(b.payload), { codec: b.codec, expectedSha256: b.blob_hash }).toString('utf8');
         }
@@ -401,8 +571,13 @@ export function openSessionLogCatalog(dbPath) {
       };
     });
 
-    const range = db.prepare('SELECT MIN(ts) AS minTs, MAX(ts) AS maxTs, COUNT(*) AS totalEvents FROM events WHERE scope_key = ?').get(scopeKey);
-    const gaps = db.prepare('SELECT source_id AS sourceId, batch_id AS batchId, reason, recorded_at AS recordedAt FROM gaps ORDER BY id DESC LIMIT 50').all();
+    const range = db.prepare(
+      'SELECT MIN(ts) AS minTs, MAX(ts) AS maxTs, COUNT(*) AS totalEvents FROM events WHERE scope_key = ?',
+    ).get(safeScope);
+    // Strictly scope-bound gaps query so no cross-scope metadata ever leaks.
+    const gaps = db.prepare(
+      'SELECT source_id AS sourceId, batch_id AS batchId, reason, recorded_at AS recordedAt FROM gaps WHERE scope_key = ? ORDER BY id DESC LIMIT 50',
+    ).all(safeScope);
 
     return {
       indexedFrom: range?.minTs || null,
@@ -415,101 +590,95 @@ export function openSessionLogCatalog(dbPath) {
   }
 
   /**
-   * Honest usage and latency analytics: keeps provider-reported charges strictly distinct from estimates,
-   * reports missing usage/pricing as `null` (never `0`), and surfaces sampling/redaction omissions.
+   * Streaming/SQL-aggregated usage and latency analytics (O(1) JS memory regardless of corpus size):
+   * keeps provider-reported charges strictly distinct from estimates, aggregates each token field
+   * independently (never turning missing measurements into 0), and surfaces incomplete-usage omissions.
    */
   function analytics({ scopeKey = 'default', since = null, until = null, model = null } = {}) {
+    const safeScope = assertSafeId(scopeKey, 'scopeKey');
     const where = ['scope_key = ?'];
-    const params = [scopeKey];
+    const params = [safeScope];
     if (since) { where.push('ts >= ?'); params.push(new Date(Date.parse(since)).toISOString()); }
     if (until) { where.push('ts <= ?'); params.push(new Date(Date.parse(until)).toISOString()); }
     if (model) { where.push('model = ?'); params.push(assertSafeId(model, 'model')); }
+    const whereSql = where.join(' AND ');
 
-    const rows = db.prepare(`SELECT * FROM events WHERE ${where.join(' AND ')}`).all(...params);
-    const byModel = new Map();
-    const durations = [];
-    let turnCount = 0;
-    let requestCount = 0;
-    let redactedCount = 0;
-    let sampledCount = 0;
-    let missingUsageEvents = 0;
-    let missingPricingEvents = 0;
+    const totals = db.prepare(`
+      SELECT
+        COUNT(*) AS eventCount,
+        COALESCE(SUM(CASE WHEN event_type IN ('turn.user', 'turn.assistant') THEN 1 ELSE 0 END), 0) AS turnCount,
+        COALESCE(SUM(CASE WHEN event_type = 'model.request' THEN 1 ELSE 0 END), 0) AS requestCount,
+        COALESCE(SUM(CASE WHEN redacted != 0 THEN 1 ELSE 0 END), 0) AS redactedCount,
+        COALESCE(SUM(CASE WHEN sampled != 0 THEN 1 ELSE 0 END), 0) AS sampledCount,
+        COALESCE(SUM(CASE WHEN event_type = 'model.request' AND (input_tokens IS NULL OR output_tokens IS NULL) THEN 1 ELSE 0 END), 0) AS missingUsageEvents,
+        COALESCE(SUM(CASE WHEN event_type = 'model.request' AND provider_cost_usd IS NULL AND estimated_cost_usd IS NULL THEN 1 ELSE 0 END), 0) AS missingPricingEvents,
+        COUNT(duration_ms) AS durCount,
+        MAX(duration_ms) AS durMax
+      FROM events WHERE ${whereSql}
+    `).get(...params);
 
-    for (const r of rows) {
-      if (r.event_type === 'turn.user' || r.event_type === 'turn.assistant') turnCount++;
-      if (r.event_type === 'model.request') requestCount++;
-      if (r.redacted) redactedCount++;
-      if (r.sampled) sampledCount++;
-      if (r.duration_ms !== null && r.duration_ms !== undefined) durations.push(r.duration_ms);
+    const durAt = (p) => {
+      if (!totals.durCount) return null;
+      const offset = Math.min(totals.durCount - 1, Math.max(0, Math.ceil((p / 100) * totals.durCount) - 1));
+      const row = db.prepare(
+        `SELECT duration_ms AS d FROM events WHERE ${whereSql} AND duration_ms IS NOT NULL ORDER BY duration_ms ASC LIMIT 1 OFFSET ?`,
+      ).get(...params, offset);
+      return row ? row.d : null;
+    };
 
-      const mKey = r.model || 'unknown';
-      if (!byModel.has(mKey)) {
-        byModel.set(mKey, {
-          model: mKey,
-          eventCount: 0,
-          inputTokens: null,
-          outputTokens: null,
-          cacheReadTokens: null,
-          providerCostUsd: null,
-          estimatedCostUsd: null,
-          pricingBases: new Set(),
-          unknownUsageCount: 0,
-          unknownPricingCount: 0,
-        });
-      }
-      const bucket = byModel.get(mKey);
-      bucket.eventCount++;
-      if (r.input_tokens !== null || r.output_tokens !== null) {
-        bucket.inputTokens = (bucket.inputTokens ?? 0) + (r.input_tokens ?? 0);
-        bucket.outputTokens = (bucket.outputTokens ?? 0) + (r.output_tokens ?? 0);
-        if (r.cache_read_tokens !== null) {
-          bucket.cacheReadTokens = (bucket.cacheReadTokens ?? 0) + r.cache_read_tokens;
-        }
-      } else if (r.event_type === 'model.request') {
-        bucket.unknownUsageCount++;
-        missingUsageEvents++;
-      }
+    const modelRows = db.prepare(`
+      SELECT
+        COALESCE(model, 'unknown') AS model,
+        COUNT(*) AS eventCount,
+        SUM(input_tokens) AS inputTokens,
+        SUM(output_tokens) AS outputTokens,
+        SUM(cache_read_tokens) AS cacheReadTokens,
+        SUM(provider_cost_usd) AS providerCostUsd,
+        SUM(estimated_cost_usd) AS estimatedCostUsd,
+        COALESCE(SUM(CASE WHEN event_type = 'model.request' AND (input_tokens IS NULL OR output_tokens IS NULL) THEN 1 ELSE 0 END), 0) AS unknownUsageCount,
+        COALESCE(SUM(CASE WHEN event_type = 'model.request' AND provider_cost_usd IS NULL AND estimated_cost_usd IS NULL THEN 1 ELSE 0 END), 0) AS unknownPricingCount
+      FROM events WHERE ${whereSql}
+      GROUP BY COALESCE(model, 'unknown')
+      ORDER BY model ASC
+    `).all(...params);
 
-      if (r.provider_cost_usd !== null) {
-        bucket.providerCostUsd = (bucket.providerCostUsd ?? 0) + r.provider_cost_usd;
-      }
-      if (r.estimated_cost_usd !== null) {
-        bucket.estimatedCostUsd = (bucket.estimatedCostUsd ?? 0) + r.estimated_cost_usd;
-      }
-      if (r.pricing_basis) bucket.pricingBases.add(r.pricing_basis);
-      if (r.event_type === 'model.request' && r.provider_cost_usd === null && r.estimated_cost_usd === null) {
-        bucket.unknownPricingCount++;
-        missingPricingEvents++;
-      }
+    const basisRows = db.prepare(`
+      SELECT DISTINCT COALESCE(model, 'unknown') AS model, pricing_basis AS pricingBasis
+      FROM events WHERE ${whereSql} AND pricing_basis IS NOT NULL
+      ORDER BY pricing_basis ASC
+    `).all(...params);
+    const basesByModel = new Map();
+    for (const br of basisRows) {
+      if (!basesByModel.has(br.model)) basesByModel.set(br.model, []);
+      basesByModel.get(br.model).push(br.pricingBasis);
     }
 
-    durations.sort((a, b) => a - b);
     const batchStats = db.prepare(`
       SELECT COALESCE(SUM(uncompressed_bytes), 0) AS uncompressedBytes,
              COALESCE(SUM(compressed_bytes), 0) AS compressedBytes
       FROM ingest_batches WHERE scope_key = ?
-    `).get(scopeKey);
+    `).get(safeScope);
     const blobStats = db.prepare(`
       SELECT COALESCE(SUM(uncompressed_bytes), 0) AS uncompressedBytes,
              COALESCE(SUM(compressed_bytes), 0) AS compressedBytes,
              COUNT(*) AS blobCount
       FROM blobs WHERE scope_key = ?
-    `).get(scopeKey);
+    `).get(safeScope);
 
     return {
-      eventCount: rows.length,
-      turnCount,
-      requestCount,
+      eventCount: totals.eventCount,
+      turnCount: totals.turnCount,
+      requestCount: totals.requestCount,
       latencyMs: {
-        p50: percentile(durations, 50),
-        p95: percentile(durations, 95),
-        max: durations.length ? durations[durations.length - 1] : null,
+        p50: durAt(50),
+        p95: durAt(95),
+        max: totals.durCount ? totals.durMax : null,
       },
       omissions: {
-        redactedCount,
-        sampledCount,
-        missingUsageEvents,
-        missingPricingEvents,
+        redactedCount: totals.redactedCount,
+        sampledCount: totals.sampledCount,
+        missingUsageEvents: totals.missingUsageEvents,
+        missingPricingEvents: totals.missingPricingEvents,
       },
       compression: {
         ingestUncompressedBytes: batchStats.uncompressedBytes,
@@ -519,37 +688,44 @@ export function openSessionLogCatalog(dbPath) {
         blobUncompressedBytes: blobStats.uncompressedBytes,
         blobCompressedBytes: blobStats.compressedBytes,
       },
-      byModel: [...byModel.values()].map(b => ({ ...b, pricingBases: [...b.pricingBases].sort() })),
+      byModel: modelRows.map(m => ({
+        model: m.model,
+        eventCount: m.eventCount,
+        inputTokens: m.inputTokens ?? null,
+        outputTokens: m.outputTokens ?? null,
+        cacheReadTokens: m.cacheReadTokens ?? null,
+        providerCostUsd: m.providerCostUsd ?? null,
+        estimatedCostUsd: m.estimatedCostUsd ?? null,
+        pricingBases: basesByModel.get(m.model) || [],
+        unknownUsageCount: m.unknownUsageCount,
+        unknownPricingCount: m.unknownPricingCount,
+      })),
     };
   }
 
-  function decrementAndReclaimBlob(blobHash, scopeKey) {
-    if (!blobHash) return;
-    db.prepare('UPDATE blobs SET ref_count = ref_count - 1 WHERE blob_hash = ? AND scope_key = ?').run(blobHash, scopeKey);
-    db.prepare('DELETE FROM blobs WHERE blob_hash = ? AND scope_key = ? AND ref_count <= 0').run(blobHash, scopeKey);
-  }
-
   /**
-   * Deletes all retained rows, FTS5 entries, and unreferenced Zstd blobs for a session,
-   * recording a tombstone so late replay never resurrects deleted history.
+   * Deletes all retained rows, contentless FTS5 entries, and unreferenced Zstd blobs for one
+   * scope-bound session, recording a scope-bound tombstone so late replay never resurrects history.
    */
-  function deleteSession(sessionId, { reason = 'operator-delete', nowMs = Date.now() } = {}) {
+  function deleteSession(sessionId, { scopeKey = 'default', reason = 'operator-delete', nowMs = Date.now() } = {}) {
+    const safeScope = assertSafeId(scopeKey, 'scopeKey');
     const safeSession = assertSafeId(sessionId, 'sessionId');
     db.exec('BEGIN IMMEDIATE');
     try {
-      const evs = db.prepare('SELECT source_id, event_id, scope_key, blob_hash FROM events WHERE session_id = ?').all(safeSession);
+      const evs = db.prepare(
+        'SELECT id, blob_hash FROM events WHERE scope_key = ? AND session_id = ?',
+      ).all(safeScope, safeSession);
       for (const e of evs) {
-        if (e.blob_hash) decrementAndReclaimBlob(e.blob_hash, e.scope_key);
+        if (e.blob_hash) {
+          stmtDeleteFtsById.run(e.id);
+          decrementAndReclaimBlob(e.blob_hash, safeScope);
+        }
       }
-      db.prepare('DELETE FROM excerpts_fts WHERE session_id = ?').run(safeSession);
-      db.prepare('DELETE FROM events WHERE session_id = ?').run(safeSession);
-      db.prepare('DELETE FROM sessions WHERE session_id = ?').run(safeSession);
-      db.prepare(`
-        INSERT INTO tombstones (session_id, deleted_at, reason) VALUES (?, ?, ?)
-        ON CONFLICT(session_id) DO UPDATE SET deleted_at = excluded.deleted_at, reason = excluded.reason
-      `).run(safeSession, new Date(nowMs).toISOString(), String(reason).slice(0, 128));
+      stmtDelEventsBySession.run(safeScope, safeSession);
+      stmtDelSession.run(safeScope, safeSession);
+      stmtUpsertTombstone.run(safeScope, safeSession, new Date(nowMs).toISOString(), String(reason).slice(0, 128));
       db.exec('COMMIT');
-      return { deleted: true, sessionId: safeSession, deletedEvents: evs.length };
+      return { deleted: true, scopeKey: safeScope, sessionId: safeSession, deletedEvents: evs.length };
     } catch (err) {
       db.exec('ROLLBACK');
       throw err;
@@ -557,21 +733,52 @@ export function openSessionLogCatalog(dbPath) {
   }
 
   /**
-   * Enforces finite catalog age retention (default 90 days), removing events, FTS5 entries,
-   * and unreferenced Zstd blobs together in one transactional boundary.
+   * Enforces finite catalog age retention (default 90 days), removing events, contentless FTS5 entries,
+   * unreferenced Zstd blobs, and stale receipts/gaps in one transactional boundary while advancing
+   * per-scope expiry watermarks so late replay of expired events can never resurrect them.
    */
-  function prune({ retentionDays = DEFAULT_CATALOG_RETENTION_DAYS, nowMs = Date.now() } = {}) {
+  function prune({ retentionDays = DEFAULT_CATALOG_RETENTION_DAYS, scopeKey = null, nowMs = Date.now() } = {}) {
     const cutoffIso = new Date(nowMs - retentionDays * 86_400_000).toISOString();
+    const nowIso = new Date(nowMs).toISOString();
+    const safeScope = scopeKey ? assertSafeId(scopeKey, 'scopeKey') : null;
     db.exec('BEGIN IMMEDIATE');
     try {
-      const expired = db.prepare('SELECT source_id, event_id, scope_key, blob_hash FROM events WHERE ts < ?').all(cutoffIso);
-      const delFts = db.prepare('DELETE FROM excerpts_fts WHERE source_id = ? AND event_id = ?');
+      const scopes = safeScope
+        ? [safeScope]
+        : [
+          ...new Set([
+            ...db.prepare('SELECT DISTINCT scope_key AS s FROM events').all().map(r => r.s),
+            ...db.prepare('SELECT DISTINCT scope_key AS s FROM ingest_batches').all().map(r => r.s),
+            ...db.prepare('SELECT DISTINCT scope_key AS s FROM retention_watermarks').all().map(r => r.s),
+          ]),
+        ];
+
+      const expired = safeScope
+        ? db.prepare('SELECT id, scope_key, blob_hash FROM events WHERE scope_key = ? AND ts < ?').all(safeScope, cutoffIso)
+        : db.prepare('SELECT id, scope_key, blob_hash FROM events WHERE ts < ?').all(cutoffIso);
+
       for (const e of expired) {
-        delFts.run(e.source_id, e.event_id);
-        if (e.blob_hash) decrementAndReclaimBlob(e.blob_hash, e.scope_key);
+        if (e.blob_hash) {
+          stmtDeleteFtsById.run(e.id);
+          decrementAndReclaimBlob(e.blob_hash, e.scope_key);
+        }
       }
-      db.prepare('DELETE FROM events WHERE ts < ?').run(cutoffIso);
-      db.prepare('DELETE FROM sessions WHERE last_ts < ?').run(cutoffIso);
+      if (safeScope) {
+        stmtPruneEventsScope.run(safeScope, cutoffIso);
+        stmtPruneSessionsScope.run(safeScope, cutoffIso);
+        stmtPruneBatchesScope.run(safeScope, cutoffIso);
+        stmtPruneGapsScope.run(safeScope, cutoffIso);
+      } else {
+        stmtPruneEventsAll.run(cutoffIso);
+        stmtPruneSessionsAll.run(cutoffIso);
+        stmtPruneBatchesAll.run(cutoffIso);
+        stmtPruneGapsAll.run(cutoffIso);
+      }
+
+      for (const s of scopes) {
+        stmtUpsertWatermark.run(s, cutoffIso, nowIso);
+      }
+
       db.exec('COMMIT');
       return { expiredEvents: expired.length, cutoffIso };
     } catch (err) {
@@ -589,11 +796,11 @@ export function openSessionLogCatalog(dbPath) {
     const counts = db.prepare('SELECT COUNT(*) AS events FROM events').get();
     const sess = db.prepare('SELECT COUNT(*) AS sessions FROM sessions').get();
     const blobs = db.prepare('SELECT COUNT(*) AS blobs, COALESCE(SUM(compressed_bytes), 0) AS blobBytes FROM blobs').get();
-    const fileBytes = dbPath !== ':memory:' && existsSync(dbPath) ? statSync(dbPath).size : 0;
     return {
       schemaVersion: SESSION_LOG_SCHEMA_VERSION,
       dbPath,
-      fileBytes,
+      fileBytes: measureCatalogDiskBytes(),
+      maxBudgetBytes: safeMaxBudgetBytes,
       events: counts.events,
       sessions: sess.sessions,
       blobs: blobs.blobs,

@@ -167,6 +167,7 @@ export function runSessionLogCli(argv, { stdout = process.stdout, stderr = proce
         return 2;
       }
       const res = catalog.deleteSession(flags['session-id'], {
+        scopeKey: typeof flags.scope === 'string' ? flags.scope : 'default',
         reason: typeof flags.reason === 'string' ? flags.reason : 'operator-delete',
       });
       emit({ ok: true, ...res });
