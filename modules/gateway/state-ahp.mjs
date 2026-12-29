@@ -314,8 +314,10 @@ export function createAhpControlOps({
     }
     const venues = ensureCollection('venues');
     const existing = venues[venueId] || null;
-    if (existing) checkExpectedRevision(existing, expectedRevision, `venues/${venueId}`);
-    else if (expectedRevision !== undefined && expectedRevision !== 0) {
+    if (existing) {
+      assertCompatibleAhpSchema(existing, `Venue ${venueId}`);
+      checkExpectedRevision(existing, expectedRevision, `venues/${venueId}`);
+    } else if (expectedRevision !== undefined && expectedRevision !== 0) {
       checkExpectedRevision(null, expectedRevision, `venues/${venueId}`);
     }
 
@@ -591,6 +593,7 @@ export function createAhpControlOps({
     const venues = ensureCollection('venues');
     const venue = venues[venueId];
     if (!venue) throw new StateStoreError('not-found', `Venue not found: ${venueId}`);
+    assertCompatibleAhpSchema(venue, `Venue ${venueId}`);
 
     const now = nowMs();
     const nowIso = currentIso();
@@ -677,6 +680,7 @@ export function createAhpControlOps({
           );
         }
         if (runtimeConfirmed && att.status === 'pending') {
+          assertCompatibleAhpSchema(att, `Attachment ${att.attachmentId}`);
           const prevAtt = att;
           attachments[att.attachmentId] = deepMergePreservingUnknown(att, {
             status: 'attached',
@@ -779,6 +783,7 @@ export function createAhpControlOps({
     const venues = ensureCollection('venues');
     const existing = attachments[attachmentId];
     if (!existing) throw new StateStoreError('not-found', `Attachment not found: ${attachmentId}`);
+    assertCompatibleAhpSchema(existing, `Attachment ${attachmentId}`);
     if (existing.status === 'attached') return structuredClone(existing);
     if (existing.status !== 'pending') {
       throw new StateStoreError('conflict', `Attachment "${attachmentId}" is "${existing.status}" and can no longer be confirmed`);
@@ -788,6 +793,7 @@ export function createAhpControlOps({
     if (!venue || !isLeaseLive(venue.lease, now) || (venue.lease?.sessionId && venue.lease.sessionId !== existing.sessionId)) {
       throw new StateStoreError('conflict', `Lease for attachment "${attachmentId}" is no longer held by session "${existing.sessionId}"`);
     }
+    assertCompatibleAhpSchema(venue, `Venue ${existing.venueId}`);
     const nowIso = currentIso();
     const prevVenue = venue;
     attachments[attachmentId] = deepMergePreservingUnknown(existing, {
@@ -828,6 +834,7 @@ export function createAhpControlOps({
     assertWritable();
     const target = findAttachmentForDetach({ attachmentId, sessionId, venueId });
     if (!target) throw new StateStoreError('not-found', 'Venue attachment not found');
+    assertCompatibleAhpSchema(target, `Attachment ${target.attachmentId}`);
     // Idempotent repeated detach: return already-detached record unchanged without touching newer venue leases!
     if (target.status === 'detached') {
       return structuredClone(target);
@@ -839,6 +846,7 @@ export function createAhpControlOps({
     const prevAtt = target;
     const venues = ensureCollection('venues');
     const prevVenue = venues[target.venueId] || null;
+    if (prevVenue) assertCompatibleAhpSchema(prevVenue, `Venue ${target.venueId}`);
 
     attachments[target.attachmentId] = deepMergePreservingUnknown(target, {
       status: 'detached',
@@ -906,9 +914,11 @@ export function createAhpControlOps({
     if (!target) {
       throw new StateStoreError('not-found', 'Active venue attachment not found for renewal');
     }
+    assertCompatibleAhpSchema(target, `Attachment ${target.attachmentId}`);
     if (target.status !== 'pending' && target.status !== 'attached') {
       throw new StateStoreError('conflict', `Attachment "${target.attachmentId}" is "${target.status}" and cannot be renewed`);
     }
+    if (venues[target.venueId]) assertCompatibleAhpSchema(venues[target.venueId], `Venue ${target.venueId}`);
     const venue = venues[target.venueId];
     if (!venue) {
       throw new StateStoreError('not-found', `Venue not found: ${target.venueId}`);

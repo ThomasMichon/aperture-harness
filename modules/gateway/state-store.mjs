@@ -1231,9 +1231,9 @@ export function createGatewayStateStore({
     const prevDirty = dirty;
     doc.recoveryAutonomyPaused = false;
     commitMutation(() => { doc = prevDoc; });
-    if (resolvedPath) {
+    if (resolvedPath && dirty) {
       try {
-        // Always flush recovery resume durably even under flushMode='manual' before caller clears transition markers!
+        // Flush recovery resume durably when commitMutation deferred flush (flushMode='manual')!
         writePersistedStateFenced();
         dirty = false;
       } catch (err) {

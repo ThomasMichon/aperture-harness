@@ -783,12 +783,12 @@ export async function createWholeSystemBackup({
   let artPreRefs = [];
 
   const captureCut = async () => {
-    // 1. Pre-pin Tier 2 non-regenerable artifacts BEFORE reading Tier 1 (guards against GC deletion)
-    //    and snapshot reference metadata immediately so concurrent ref removals never drop original scope/expiry!
+    // 1. Pre-pin Tier 2 non-regenerable artifacts BEFORE reading Tier 1 (guards against GC deletion).
+    //    `pinForBackup()` returns `refs` from the exact same BEGIN IMMEDIATE transaction!
     if (artifactStoreDir && existsSync(resolve(artifactStoreDir))) {
       artStore = openArtifactStore(resolve(artifactStoreDir), { nowMs: () => nowMs });
       artCutPre = artStore.pinForBackup(pinIdPre, { includeCache: false });
-      artPreRefs = await readArtifactRefsSnapshot(artifactStoreDir, new Set(artCutPre.hashes || []), createdAt);
+      artPreRefs = Array.isArray(artCutPre.refs) ? artCutPre.refs : [];
     }
 
     // 2. Capture Tier 1 control-plane snapshot (JSON, SQLite, or PostgreSQL custom dump).
@@ -843,12 +843,12 @@ export async function createWholeSystemBackup({
     }
 
     // 3. Post-pin Tier 2 AFTER Tier 1 snapshot so any artifact written just before Tier 1 was read
-    //    is guaranteed to be included in the pinned union, then export verified SHA-256 bytes!
+    //    is guaranteed to be included in the pinned union, using transactional refs returned by pinForBackup!
     if (artStore && artCutPre) {
       artCutPost = artStore.pinForBackup(pinIdPost, { includeCache: false });
       const combinedHashes = [...new Set([...(artCutPre.hashes || []), ...(artCutPost.hashes || [])])].sort();
       const combinedHashSet = new Set(combinedHashes);
-      const postRefs = await readArtifactRefsSnapshot(artifactStoreDir, combinedHashSet, createdAt);
+      const postRefs = Array.isArray(artCutPost.refs) ? artCutPost.refs : [];
       const mergedRefMap = new Map();
       for (const r of [...artPreRefs, ...postRefs]) {
         if (!combinedHashSet.has(r.sha256)) continue;
@@ -931,8 +931,6 @@ export async function createWholeSystemBackup({
     // 5. Capture Session Logging analytical catalog snapshot + retained sealed blobs/cursors + tombstones & watermarks.
     if (sessionLogDbPath && existsSync(resolve(sessionLogDbPath))) {
       const slAbs = resolve(sessionLogDbPath);
-      const slBytes = await readConsistentSqliteSnapshotBytes(slAbs);
-      const parsedMeta = await readSessionLoggingMetadata(slBytes);
       let resolvedBlobDir = null;
       if (sessionLogBlobDir) {
         resolvedBlobDir = resolve(sessionLogBlobDir);
@@ -953,8 +951,31 @@ export async function createWholeSystemBackup({
       } else if (existsSync(join(dirname(slAbs), 'cursors'))) {
         resolvedCursorsDir = join(dirname(slAbs), 'cursors');
       }
+      // Capture pre-cut file digests when running without an external coordinator so concurrent
+      // ingestion/reclamation between catalog snapshot and blob/cursor capture is detected and aborted!
+      const preCursorDigest = typeof withConsistentCut !== 'function' && resolvedCursorsDir
+        ? sha256Hex(JSON.stringify(collectSafeRelativeFiles(resolvedCursorsDir).map(f => [f.relPath, f.sha256])))
+        : null;
+      const slBytes = await readConsistentSqliteSnapshotBytes(slAbs);
+      const parsedMeta = await readSessionLoggingMetadata(slBytes);
       const blobFiles = resolvedBlobDir ? collectSafeRelativeFiles(resolvedBlobDir) : [];
       const cursorFiles = resolvedCursorsDir ? collectSafeRelativeFiles(resolvedCursorsDir) : [];
+      if (typeof withConsistentCut !== 'function') {
+        if (preCursorDigest !== null) {
+          const postCursorDigest = sha256Hex(JSON.stringify(cursorFiles.map(f => [f.relPath, f.sha256])));
+          if (postCursorDigest !== preCursorDigest) {
+            throw new Error(
+              'Consistent cross-tier backup cut aborted: Session Logging cursors changed concurrently during snapshot; pause ingestion or pass withConsistentCut',
+            );
+          }
+        }
+        const slPostBytes = await readConsistentSqliteSnapshotBytes(slAbs);
+        if (sha256Hex(slPostBytes) !== sha256Hex(slBytes)) {
+          throw new Error(
+            'Consistent cross-tier backup cut aborted: Session Logging catalog changed concurrently during snapshot; pause ingestion or pass withConsistentCut',
+          );
+        }
+      }
       sessionLogBlobsB64 = {};
       sessionLogCursorsB64 = {};
       for (const bf of blobFiles) sessionLogBlobsB64[bf.relPath] = bf.b64;
@@ -1447,6 +1468,60 @@ async function applySafeStartToSqliteTier1(sqlitePath, {
   return { pausedRoutines, pausedAutopilotItems, openExternalRefs, trackedDiskAssets, incompatibleRecords };
 }
 
+function acquireRenewableStateWriterLock(lockPath, { purpose, lockTtlMs = 15_000 } = {}) {
+  const ownerId = `${purpose}-${randomUUID()}`;
+  const writePayload = () => {
+    const now = Date.now();
+    return {
+      ownerId,
+      pid: process.pid,
+      purpose,
+      acquiredAt: new Date(now).toISOString(),
+      expiresAtMs: now + lockTtlMs,
+    };
+  };
+  let fd = null;
+  try {
+    fd = openSync(lockPath, 'wx', 0o600);
+    writeFileSync(fd, `${JSON.stringify(writePayload())}\n`, 'utf8');
+    closeSync(fd);
+    fd = null;
+  } catch (lockErr) {
+    if (fd !== null) { try { closeSync(fd); } catch {} }
+    if (lockErr?.code === 'EEXIST') {
+      throw new Error(`Refusing ${purpose}: active Gateway Hub or writer holds lock "${lockPath}"`);
+    }
+    throw lockErr;
+  }
+
+  let released = false;
+  const renewTimer = setInterval(() => {
+    if (released) return;
+    try {
+      const cur = JSON.parse(readFileSync(lockPath, 'utf8'));
+      if (cur?.ownerId !== ownerId) return;
+      const tmp = `${lockPath}.renew.${process.pid}.${randomBytes(4).toString('hex')}`;
+      writeFileSync(tmp, `${JSON.stringify(writePayload())}\n`, { encoding: 'utf8', mode: 0o600 });
+      renameSync(tmp, lockPath);
+    } catch { /* Best-effort lock renewal; release checks ownership before unlink. */ }
+  }, Math.max(1000, Math.floor(lockTtlMs / 3)));
+  renewTimer.unref();
+
+  return () => {
+    if (released) return;
+    released = true;
+    clearInterval(renewTimer);
+    try {
+      if (existsSync(lockPath)) {
+        const cur = JSON.parse(readFileSync(lockPath, 'utf8'));
+        if (cur?.ownerId === ownerId) {
+          rmSync(lockPath, { force: true });
+        }
+      }
+    } catch { /* Never unlink a lock whose ownership cannot be verified. */ }
+  };
+}
+
 export async function restoreWholeSystemBackup({
   archivePath = null,
   archiveBuffer = null,
@@ -1491,30 +1566,10 @@ export async function restoreWholeSystemBackup({
   }
 
   const absTarget = assertCleanTargetDir(targetDir, { allowOverwrite });
-  // Acquire and hold Gateway's exclusive JSON writer lock THROUGHOUT restore (staging + publication)
-  // so no Gateway Hub can start on this target mid-restore or overwrite restored state!
+  // Acquire and renew Gateway's exclusive JSON writer lock (with valid expiresAtMs & ownership check)
+  // THROUGHOUT restore staging and publication so no Hub can reclaim or overwrite state mid-restore!
   const targetStateLock = join(absTarget, 'gateway-state.json.lock');
-  let restoreLockFd = null;
-  try {
-    restoreLockFd = openSync(targetStateLock, 'wx', 0o600);
-    writeFileSync(restoreLockFd, JSON.stringify({
-      ownerId: `restore-${randomUUID()}`,
-      pid: process.pid,
-      purpose: 'whole-system-restore',
-      acquiredAt: new Date(nowMs).toISOString(),
-    }), 'utf8');
-    closeSync(restoreLockFd);
-    restoreLockFd = null;
-  } catch (lockErr) {
-    if (restoreLockFd !== null) { try { closeSync(restoreLockFd); } catch {} }
-    if (lockErr?.code === 'EEXIST') {
-      throw new Error(`Refusing restore into "${absTarget}": active Gateway Hub or restore holds writer lock "${targetStateLock}"`);
-    }
-    throw lockErr;
-  }
-  const releaseRestoreLock = () => {
-    try { if (existsSync(targetStateLock)) rmSync(targetStateLock, { force: true }); } catch {}
-  };
+  const releaseRestoreLock = acquireRenewableStateWriterLock(targetStateLock, { purpose: 'whole-system-restore' });
   try {
   // With allowOverwrite, refuse partial-tier archives OR backend-mismatched Tier 1 restores over
   // existing managed tiers (preventing mixed-authority / unreplaced-backend state)!
@@ -2091,16 +2146,18 @@ export async function restoreWholeSystemBackup({
       || !Array.isArray(pgSafe.pausedAutopilotItems)
       || !Array.isArray(pgSafe.externalRefs)
       || !Array.isArray(pgSafe.diskAssets)
+      || typeof pgSafe.commit !== 'function'
+      || typeof pgSafe.rollback !== 'function'
     ) {
       if (typeof pgSafe?.rollback === 'function') {
         try { await pgSafe.rollback(); } catch {}
       }
       throw new Error(
-        'PostgreSQL pgRestoreFn must return an explicit safe-start inventory object with arrays: pausedRoutines, pausedAutopilotItems, externalRefs, diskAssets',
+        'PostgreSQL pgRestoreFn must return an explicit safe-start inventory object with arrays (pausedRoutines, pausedAutopilotItems, externalRefs, diskAssets) AND transaction-backed commit()/rollback() callbacks',
       );
     }
-    if (typeof pgSafe.rollback === 'function') pgRollbackFn = pgSafe.rollback;
-    if (typeof pgSafe.commit === 'function') pgCommitFn = pgSafe.commit;
+    pgRollbackFn = pgSafe.rollback;
+    pgCommitFn = pgSafe.commit;
     pausedRoutines.push(...pgSafe.pausedRoutines);
     pausedAutopilotItems.push(...pgSafe.pausedAutopilotItems);
     openExternalRefs.push(...pgSafe.externalRefs);
@@ -2593,11 +2650,11 @@ export async function resumeRestoredAutonomy({
       throw new Error(`Cannot resume restored autonomy: configured Tier 1 state file "${state.tier1Path}" is missing`);
     }
     if (state.tier1BackendKind === 'json') {
-      // Refuse offline file mutation while a live Gateway Hub holds the state-store writer lock!
+      // Acquire and hold the actual renewable Tier 1 writer lock across offline read -> mutate -> atomic write
+      // so no Gateway Hub can start mid-resume and race with or overwrite the resumed file!
       const lockPath = `${state.tier1Path}.lock`;
-      if (existsSync(lockPath)) {
-        throw new Error(`Refusing offline JSON resume while active Gateway Hub holds "${lockPath}"; supply applyLiveResume to mutate through the live state store`);
-      }
+      const releaseResumeLock = acquireRenewableStateWriterLock(lockPath, { purpose: 'offline-json-resume' });
+      try {
       const stateObj = JSON.parse(readFileSync(state.tier1Path, 'utf8').replace(/^\uFEFF/u, ''));
       // Require recoveryEpochId, authorityIdentity, AND authorityIncarnation to be PRESENT and EQUAL
       // so a stale recovery file can NEVER unpause a replaced or reinitialized JSON state file!
@@ -2655,6 +2712,9 @@ export async function resumeRestoredAutonomy({
       recoveryPublished = true;
       renameSync(stagedTier1Path, state.tier1Path);
       stagedTier1Path = null;
+      } finally {
+        releaseResumeLock();
+      }
     } else if (state.tier1BackendKind === 'sqlite') {
       const DatabaseSync = await getDatabaseSync();
       const db = new DatabaseSync(state.tier1Path);

@@ -623,7 +623,14 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
       backupKey: readFileSync(keyFile, 'utf8').trim(),
       pgRestoreFn: async (buf, meta) => {
         receivedPgRestore = { buf, meta };
-        return { pausedRoutines: [], pausedAutopilotItems: [], externalRefs: [], diskAssets: [] };
+        return {
+          pausedRoutines: [],
+          pausedAutopilotItems: [],
+          externalRefs: [],
+          diskAssets: [],
+          commit: async () => {},
+          rollback: async () => {},
+        };
       },
     });
     assert.ok(receivedPgRestore);
