@@ -18,7 +18,8 @@ import { openResourceFence } from './resource-fence.mjs';
 import { openWriteBroker } from './write-broker.mjs';
 import { createArtifactApiHandler, openArtifactStore } from './artifact-store.mjs';
 import { createBrowserAuthHandler } from './browser-auth.mjs';
-import { resolve as resolvePath } from 'node:path';
+import { dirname as dirnamePath, join as joinPath, resolve as resolvePath } from 'node:path';
+import { existsSync, realpathSync } from 'node:fs';
 import { createWs101SubprotocolInjector, renderObservatoryHtml } from './web-ui.mjs';
 
 // Aperture Gateway Tunnel Hub (container-ready, zero external dependencies).
@@ -60,17 +61,25 @@ export function createGatewayHub({
   if (!VALID_HEALTHZ_MODES.has(healthzMode)) {
     throw new Error(`Invalid healthzMode "${healthzMode}": expected "full" or "minimal"`);
   }
+  const canonicalizeDbIdentity = (rawPath) => {
+    const abs = resolvePath(rawPath);
+    let cursor = abs;
+    const tail = [];
+    while (!existsSync(cursor)) {
+      const parent = dirnamePath(cursor);
+      if (parent === cursor) break;
+      tail.unshift(cursor.slice(parent.length).replace(/^[/\\]+/u, ''));
+      cursor = parent;
+    }
+    const base = existsSync(cursor) ? realpathSync(cursor) : cursor;
+    const resolved = tail.length > 0 ? joinPath(base, ...tail) : base;
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  };
   if (
     typeof resourceFencePath === 'string' && resourceFencePath.trim() && resourceFencePath !== ':memory:'
     && typeof writeBrokerPath === 'string' && writeBrokerPath.trim() && writeBrokerPath !== ':memory:'
   ) {
-    const normFence = process.platform === 'win32'
-      ? resolvePath(resourceFencePath).toLowerCase()
-      : resolvePath(resourceFencePath);
-    const normBroker = process.platform === 'win32'
-      ? resolvePath(writeBrokerPath).toLowerCase()
-      : resolvePath(writeBrokerPath);
-    if (normFence === normBroker) {
+    if (canonicalizeDbIdentity(resourceFencePath) === canonicalizeDbIdentity(writeBrokerPath)) {
       throw new Error('resourceFencePath and writeBrokerPath must refer to distinct SQLite database paths');
     }
   }
@@ -83,10 +92,23 @@ export function createGatewayHub({
   const shouldCloseStore = closeStateStore ?? ownsStateStore;
   const ownsResourceFence = !resourceFence && Boolean(resourceFencePath);
   const ownsWriteBroker = !writeBroker && Boolean(writeBrokerPath);
-  // Defer opening file-backed fence/broker handles while in standby so a promoted successor Hub
-  // always opens them at the latest persisted incarnation after writer ownership is acquired!
-  let activeResourceFence = resourceFence || (resourceFencePath && !activeStateStore?.standby ? openResourceFence(resourceFencePath) : null);
-  let activeWriteBroker = writeBroker || (writeBrokerPath && !activeStateStore?.standby ? openWriteBroker(writeBrokerPath) : null);
+  const authoritySchemaWarnings = [];
+  const safeOpenAuthorityDb = (kind, opener, dbPath) => {
+    try {
+      return opener(dbPath);
+    } catch (err) {
+      if (/Unsupported .* schemaVersion/iu.test(err?.message || '')) {
+        authoritySchemaWarnings.push({ component: kind, dbPath, message: err.message });
+        return null;
+      }
+      throw err;
+    }
+  };
+  const isStateRestricted = () => Boolean(activeStateStore?.standby || activeStateStore?.readOnly);
+  // Defer opening file-backed fence/broker handles while in standby or read-only mode so a promoted
+  // successor Hub opens them at the latest persisted incarnation and read-only Hubs never mutate them!
+  let activeResourceFence = resourceFence || (resourceFencePath && !isStateRestricted() ? safeOpenAuthorityDb('resource-fence', openResourceFence, resourceFencePath) : null);
+  let activeWriteBroker = writeBroker || (writeBrokerPath && !isStateRestricted() ? safeOpenAuthorityDb('write-broker', openWriteBroker, writeBrokerPath) : null);
 
   async function runBrokerProviderWrite(writeReq, actor) {
     if (typeof executeBrokerWrite === 'function') {
@@ -1143,9 +1165,9 @@ export function createGatewayHub({
           res.end(JSON.stringify({ ok: false, code: 'forbidden', message: 'Custody synchronization requires write permission' }));
           return;
         }
-        if (!activeResourceFence || activeStateStore?.standby) {
-          res.writeHead(activeStateStore?.standby ? 503 : 404, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-          res.end(JSON.stringify({ ok: false, code: activeStateStore?.standby ? 'standby-writer' : 'not-found', message: 'Resource fence unavailable' }));
+        if (!activeResourceFence || isStateRestricted()) {
+          res.writeHead(isStateRestricted() || authoritySchemaWarnings.length > 0 ? 503 : 404, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: isStateRestricted() ? 'read-only-or-standby' : 'not-found', message: 'Resource fence unavailable for mutations' }));
           return;
         }
         let body;
@@ -1200,9 +1222,9 @@ export function createGatewayHub({
           res.end(JSON.stringify({ ok: false, code: 'forbidden', message: 'Issuing broker write grants requires admin role' }));
           return;
         }
-        if (!activeWriteBroker || activeStateStore?.standby) {
-          res.writeHead(activeStateStore?.standby ? 503 : 404, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-          res.end(JSON.stringify({ ok: false, code: activeStateStore?.standby ? 'standby-writer' : 'not-found', message: 'Write broker unavailable' }));
+        if (!activeWriteBroker || isStateRestricted()) {
+          res.writeHead(isStateRestricted() || authoritySchemaWarnings.length > 0 ? 503 : 404, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: isStateRestricted() ? 'read-only-or-standby' : 'not-found', message: 'Write broker unavailable for mutations' }));
           return;
         }
         let body;
@@ -1240,9 +1262,9 @@ export function createGatewayHub({
           res.end(JSON.stringify({ ok: false, code: 'forbidden', message: 'External write execution requires write permission' }));
           return;
         }
-        if (!activeWriteBroker || activeStateStore?.standby) {
-          res.writeHead(activeStateStore?.standby ? 503 : 404, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-          res.end(JSON.stringify({ ok: false, code: activeStateStore?.standby ? 'standby-writer' : 'not-found', message: 'Write broker unavailable' }));
+        if (!activeWriteBroker || isStateRestricted()) {
+          res.writeHead(isStateRestricted() || authoritySchemaWarnings.length > 0 ? 503 : 404, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: isStateRestricted() ? 'read-only-or-standby' : 'not-found', message: 'Write broker unavailable for mutations' }));
           return;
         }
         let body;
@@ -1289,9 +1311,9 @@ export function createGatewayHub({
           res.end(JSON.stringify({ ok: false, code: 'forbidden', message: 'Reconciling unknown writes requires admin role' }));
           return;
         }
-        if (!activeWriteBroker || activeStateStore?.standby) {
-          res.writeHead(activeStateStore?.standby ? 503 : 404, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-          res.end(JSON.stringify({ ok: false, code: activeStateStore?.standby ? 'standby-writer' : 'not-found', message: 'Write broker unavailable' }));
+        if (!activeWriteBroker || isStateRestricted()) {
+          res.writeHead(isStateRestricted() || authoritySchemaWarnings.length > 0 ? 503 : 404, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, code: isStateRestricted() ? 'read-only-or-standby' : 'not-found', message: 'Write broker unavailable for mutations' }));
           return;
         }
         let body;
@@ -1682,19 +1704,22 @@ export function createGatewayHub({
    * advances both atomically so the promoted Hub holds usable, current authority handles.
    */
   function activateAuthority() {
+    if (isStateRestricted()) {
+      throw new Error('Cannot activate Gateway authority while state store is in standby or read-only mode');
+    }
     if (ownsResourceFence && resourceFencePath) {
       if (activeResourceFence) {
         try { activeResourceFence.close(); } catch {}
         activeResourceFence = null;
       }
-      activeResourceFence = openResourceFence(resourceFencePath);
+      activeResourceFence = safeOpenAuthorityDb('resource-fence', openResourceFence, resourceFencePath);
     }
     if (ownsWriteBroker && writeBrokerPath) {
       if (activeWriteBroker) {
         try { activeWriteBroker.close(); } catch {}
         activeWriteBroker = null;
       }
-      activeWriteBroker = openWriteBroker(writeBrokerPath);
+      activeWriteBroker = safeOpenAuthorityDb('write-broker', openWriteBroker, writeBrokerPath);
     }
     if (!activeResourceFence && !activeWriteBroker) return null;
     return advanceAuthorityIncarnation();
@@ -1705,6 +1730,7 @@ export function createGatewayHub({
     stateStore: activeStateStore,
     get resourceFence() { return activeResourceFence; },
     get writeBroker() { return activeWriteBroker; },
+    get authoritySchemaWarnings() { return [...authoritySchemaWarnings]; },
     artifactStore: activeArtifactStore,
     advanceAuthorityIncarnation,
     activateAuthority,

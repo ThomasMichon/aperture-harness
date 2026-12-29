@@ -8,15 +8,18 @@ import { join } from 'node:path';
  */
 export function isOsProcessAlive(pid, { asProcessGroup = false, platform = process.platform } = {}) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
-  const target = asProcessGroup && platform !== 'win32' ? -pid : pid;
-  try {
-    process.kill(target, 0);
-    return true;
-  } catch (err) {
-    if (err?.code === 'ESRCH') return false;
-    // EPERM means the process exists under another privilege context -> treat as still alive (fail-closed).
-    return true;
+  // On POSIX, check BOTH the process group (-pid) AND the direct PID so a live tracked process
+  // that is not a group leader can NEVER be falsely certified as stopped!
+  const targets = asProcessGroup && platform !== 'win32' ? [-pid, pid] : [pid];
+  for (const target of targets) {
+    try {
+      process.kill(target, 0);
+      return true;
+    } catch (err) {
+      if (err?.code !== 'ESRCH') return true;
+    }
   }
+  return false;
 }
 
 function killWindowsProcessTree(pid, timeoutMs = 3000) {
@@ -124,8 +127,8 @@ export function createVenueProcessBoundary({
     const errors = [];
 
     for (const rec of [...entries.values()]) {
-      if (!isOsProcessAlive(rec.pid, { asProcessGroup: rec.asProcessGroup, platform })) continue;
       if (platform === 'win32') {
+        // Always invoke taskkill /T /F on Windows even if the root PID already exited so surviving descendants are killed!
         const res = await killWindowsProcessTree(rec.pid, Math.max(1000, graceMs));
         if (!res.ok && isOsProcessAlive(rec.pid, { asProcessGroup: false, platform })) {
           try { process.kill(rec.pid, 'SIGKILL'); } catch {}
@@ -133,23 +136,28 @@ export function createVenueProcessBoundary({
         const dead = await waitForExit(() => isOsProcessAlive(rec.pid, { asProcessGroup: false, platform }), graceMs);
         if (!dead) errors.push(`PID ${rec.pid} remained alive after Windows process-tree termination`);
       } else {
-        const target = rec.asProcessGroup ? -rec.pid : rec.pid;
-        try { process.kill(target, 'SIGTERM'); } catch (err) {
-          if (err?.code !== 'ESRCH') errors.push(`SIGTERM(${target}) failed: ${err?.message || err}`);
+        if (!isOsProcessAlive(rec.pid, { asProcessGroup: rec.asProcessGroup, platform })) continue;
+        const targets = rec.asProcessGroup ? [-rec.pid, rec.pid] : [rec.pid];
+        for (const target of targets) {
+          try { process.kill(target, 'SIGTERM'); } catch (err) {
+            if (err?.code !== 'ESRCH') errors.push(`SIGTERM(${target}) failed: ${err?.message || err}`);
+          }
         }
         const exitedGracefully = await waitForExit(
           () => isOsProcessAlive(rec.pid, { asProcessGroup: rec.asProcessGroup, platform }),
           graceMs,
         );
         if (!exitedGracefully) {
-          try { process.kill(target, 'SIGKILL'); } catch (err) {
-            if (err?.code !== 'ESRCH') errors.push(`SIGKILL(${target}) failed: ${err?.message || err}`);
+          for (const target of targets) {
+            try { process.kill(target, 'SIGKILL'); } catch (err) {
+              if (err?.code !== 'ESRCH') errors.push(`SIGKILL(${target}) failed: ${err?.message || err}`);
+            }
           }
           const killed = await waitForExit(
             () => isOsProcessAlive(rec.pid, { asProcessGroup: rec.asProcessGroup, platform }),
             Math.max(500, Math.floor(graceMs / 2)),
           );
-          if (!killed) errors.push(`Process group ${target} remained alive after SIGKILL`);
+          if (!killed) errors.push(`Process boundary member ${rec.pid} remained alive after SIGKILL`);
         }
       }
     }

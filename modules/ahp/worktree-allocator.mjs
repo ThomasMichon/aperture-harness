@@ -196,13 +196,22 @@ export function createWorktreeAllocator({
       if (!custody) return false;
       try {
         const cur = activeFence.getCustody(custody.resourceKey);
-        return Boolean(
-          cur
-          && cur.state === 'active'
-          && cur.ownerId === custody.ownerId
-          && cur.containmentToken === custody.containmentToken
-          && cur.authorityIncarnation === activeFence.authorityIncarnation,
-        );
+        if (
+          !cur
+          || cur.state !== 'active'
+          || cur.ownerId !== custody.ownerId
+          || cur.containmentToken !== custody.containmentToken
+          || cur.authorityIncarnation !== activeFence.authorityIncarnation
+        ) {
+          return false;
+        }
+        // Enforce bounded local mutation lease expiry so a partitioned host whose Hub sync fails
+        // cannot continue mutating indefinitely after its lease expires!
+        const expMs = Date.parse(cur.leaseExpiresAt);
+        if (!Number.isFinite(expMs) || Date.now() >= expMs) {
+          return false;
+        }
+        return true;
       } catch {
         return false;
       }
@@ -870,6 +879,16 @@ export function createWorktreeAllocator({
           // Retain the managed Venue & held custody when shutdown cannot be verified!
           failedTerminations.push({ venueId: entry.venueId, error: err?.message || String(err) });
         }
+      } else if (Array.isArray(reply?.acceptedKeys) && reply.acceptedKeys.includes(entry.custody?.resourceKey)) {
+        // Renew bounded local mutation lease strictly after Hub acknowledges current authority sync!
+        try {
+          activeFence.acquireWriteCustody({
+            resource: entry.custody.resourceKey,
+            ownerId: entry.custody.ownerId,
+            ownerKind: entry.custody.ownerKind,
+            processGroupId: entry.custody.processGroupId,
+          });
+        } catch {}
       }
     }
     return {

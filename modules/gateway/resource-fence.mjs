@@ -555,6 +555,8 @@ export function openResourceFence(dbPath = ':memory:', {
     const nowIso = currentIso();
     db.exec('BEGIN IMMEDIATE');
     try {
+      const persisted = readPersistedIncarnation();
+      assertHandleCurrent(persisted, handleIncarnation);
       const existing = db.prepare('SELECT * FROM resource_custody WHERE resource_key = ?').get(resourceKey);
       if (!existing || existing.state === 'released') {
         assertValidStopProof(null, proofOfStop);
@@ -566,6 +568,9 @@ export function openResourceFence(dbPath = ':memory:', {
       }
       assertValidStopProof(existing, proofOfStop);
       db.prepare("UPDATE resource_custody SET state = 'released', updated_at = ? WHERE resource_key = ?").run(nowIso, resourceKey);
+      db.prepare(
+        'INSERT OR IGNORE INTO consumed_releases (resource_key, containment_token, released_at) VALUES (?, ?, ?)',
+      ).run(resourceKey, existing.containment_token, nowIso);
       db.exec('COMMIT');
       return { released: true, resourceKey, previousOwner: existing.owner_id };
     } catch (err) {
@@ -790,6 +795,13 @@ export function openResourceFence(dbPath = ':memory:', {
           const parsed = assertCanonicalResourceKey(entry.resourceKey);
           if (parsed.machineId !== safeMachine) {
             throw new Error(`Host "${safeMachine}" cannot report custody for foreign machine "${parsed.machineId}"`);
+          }
+          // Ignore delayed custody snapshots whose containment token was already consumed by a verified release!
+          if (typeof entry.containmentToken === 'string' && entry.containmentToken) {
+            const alreadyReleased = db.prepare(
+              'SELECT 1 FROM consumed_releases WHERE resource_key = ? AND containment_token = ?',
+            ).get(parsed.resourceKey, entry.containmentToken);
+            if (alreadyReleased) continue;
           }
           const entryInc = Number(entry.authorityIncarnation);
           // Admit host custody ONLY when reported incarnation EXACTLY matches Hub's authoritative incarnation!
