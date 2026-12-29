@@ -73,14 +73,19 @@ function canonicalizeForDigest(val) {
   return `{${keys.map(k => `${JSON.stringify(k)}:${canonicalizeForDigest(val[k])}`).join(',')}}`;
 }
 
+// Process-wide per-file FIFO queue so multiple SQLite handles opening the same file serialize
+// transactions asynchronously without starving the Node.js event loop or throwing SQLITE_BUSY.
+const SQLITE_FILE_QUEUES = new Map();
+
 /**
  * Lightweight SQLite `SqlExecutor` adapter backed by built-in `node:sqlite`.
  * Serves minimal/bootstrap deployments and fast zero-container unit tests under the
  * exact same relational schema, migration, safe-start, and drain contract as PostgreSQL.
- * Serializes all queries and complete transactions through one FIFO queue so concurrent
- * async callers can never interleave statements or trigger nested `BEGIN IMMEDIATE`.
+ * Serializes all queries and complete transactions through one per-file FIFO queue so concurrent
+ * async callers and multiple local handles can never interleave statements or trigger SQLITE_BUSY.
  */
 export function createSqliteExecutor(dbPath = ':memory:') {
+  const fileKey = dbPath === ':memory:' ? null : resolve(dbPath);
   if (dbPath !== ':memory:') {
     const dir = dirname(dbPath);
     const existed = existsSync(dir);
@@ -103,10 +108,22 @@ export function createSqliteExecutor(dbPath = ':memory:') {
     tightenPrivateFile(`${dbPath}-shm`);
   }
 
-  let queueTail = Promise.resolve();
+  let localTail = Promise.resolve();
   function enqueue(fn) {
-    const run = queueTail.then(fn, fn);
-    queueTail = run.catch(() => {});
+    if (!fileKey) {
+      const run = localTail.then(fn, fn);
+      localTail = run.catch(() => {});
+      return run;
+    }
+    const prev = SQLITE_FILE_QUEUES.get(fileKey) || Promise.resolve();
+    const run = prev.then(fn, fn);
+    const nextTail = run.catch(() => {});
+    SQLITE_FILE_QUEUES.set(fileKey, nextTail);
+    nextTail.then(() => {
+      if (SQLITE_FILE_QUEUES.get(fileKey) === nextTail) {
+        SQLITE_FILE_QUEUES.delete(fileKey);
+      }
+    });
     return run;
   }
 

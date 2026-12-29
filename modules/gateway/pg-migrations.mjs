@@ -5,34 +5,23 @@
 export const GATEWAY_RELATIONAL_SCHEMA_VERSION = 1;
 const GATEWAY_MIGRATION_XACT_LOCK_KEY = 4_910_722_831_102n;
 
-// Strip SQL line (`-- ...`) and nested block (`/* ... */`) comments while preserving quoted strings,
-// then collapse whitespace so comment-obfuscated destructive DDL can never bypass expand-phase checks.
-function stripSqlComments(sql) {
+// PostgreSQL-aware SQL normalizer for DDL validation:
+// - Strips SQL line (`-- ...`) and nested block (`/* ... */`) comments
+// - Masks contents of standard single-quoted (`'...'`), PostgreSQL escape (`E'...'` / `e'...'` with `\'`/`\\`),
+//   and dollar-quoted (`$$...$$` / `$tag$...$tag$`) string literals as `''` so literal values such as
+//   `DEFAULT 'DROP TABLE archived'` never trigger false positives and escaped quotes inside `E'...'` can
+//   never hide trailing destructive statements as comments
+// - Preserves double-quoted identifiers (`"..."`) intact so quoted-identifier destructive DDL is always caught.
+function normalizeSqlForDdlValidation(sql) {
   let out = '';
   let i = 0;
   let blockDepth = 0;
-  let inSingle = false;
-  let inDouble = false;
   while (i < sql.length) {
     const ch = sql[i];
     const next = sql[i + 1];
     if (blockDepth > 0) {
       if (ch === '/' && next === '*') { blockDepth++; i += 2; continue; }
       if (ch === '*' && next === '/') { blockDepth--; i += 2; out += ' '; continue; }
-      i++;
-      continue;
-    }
-    if (inSingle) {
-      out += ch;
-      if (ch === "'" && next === "'") { out += next; i += 2; continue; }
-      if (ch === "'") inSingle = false;
-      i++;
-      continue;
-    }
-    if (inDouble) {
-      out += ch;
-      if (ch === '"' && next === '"') { out += next; i += 2; continue; }
-      if (ch === '"') inDouble = false;
       i++;
       continue;
     }
@@ -47,8 +36,57 @@ function stripSqlComments(sql) {
       i += 2;
       continue;
     }
-    if (ch === "'") inSingle = true;
-    else if (ch === '"') inDouble = true;
+    // PostgreSQL escape string literal: E'...' or e'...' (not preceded by an identifier char)
+    if ((ch === 'E' || ch === 'e') && next === "'" && (i === 0 || !/[A-Za-z0-9_$]/u.test(sql[i - 1]))) {
+      i += 2;
+      while (i < sql.length) {
+        if (sql[i] === '\\' && i + 1 < sql.length) { i += 2; continue; }
+        if (sql[i] === "'" && sql[i + 1] === "'") { i += 2; continue; }
+        if (sql[i] === "'") { i++; break; }
+        i++;
+      }
+      out += "''";
+      continue;
+    }
+    // Standard SQL single-quoted string literal: '...'
+    if (ch === "'") {
+      i++;
+      while (i < sql.length) {
+        if (sql[i] === "'" && sql[i + 1] === "'") { i += 2; continue; }
+        if (sql[i] === "'") { i++; break; }
+        i++;
+      }
+      out += "''";
+      continue;
+    }
+    // PostgreSQL dollar-quoted string literal: $$...$$ or $tag$...$tag$
+    if (ch === '$') {
+      const rest = sql.slice(i);
+      const m = /^\$([A-Za-z_][A-Za-z0-9_]*)?\$/u.exec(rest);
+      if (m) {
+        const tag = m[0];
+        const endIdx = sql.indexOf(tag, i + tag.length);
+        i = endIdx === -1 ? sql.length : endIdx + tag.length;
+        out += "''";
+        continue;
+      }
+    }
+    // Double-quoted SQL identifier: preserve verbatim (handling escaped "" pairs)
+    if (ch === '"') {
+      out += ch;
+      i++;
+      while (i < sql.length) {
+        out += sql[i];
+        if (sql[i] === '"' && sql[i + 1] === '"') {
+          out += sql[i + 1];
+          i += 2;
+          continue;
+        }
+        if (sql[i] === '"') { i++; break; }
+        i++;
+      }
+      continue;
+    }
     out += ch;
     i++;
   }
@@ -265,7 +303,7 @@ export function validateMigrationPlan(migrations = GATEWAY_RELATIONAL_MIGRATIONS
       throw new Error(`Migration ${m.id} missing SQL for dialect "${dialect}"`);
     }
     if (m.phase === 'expand') {
-      const stripped = stripSqlComments(ddl);
+      const stripped = normalizeSqlForDdlValidation(ddl);
       if (FORBIDDEN_EXPAND_DDL_RE.test(stripped)) {
         throw new Error(`Expand-phase migration ${m.id} contains forbidden destructive DDL that breaks N-1/N+1 rollback safety`);
       }
