@@ -1164,8 +1164,8 @@ export function createControlPlane({
   }
 
   function pendingIdleRetirement(session) {
-    const intent = session.metadata?.idleRetirement;
-    return session.status === 'draining' && intent && typeof intent.id === 'string'
+    const intent = session?.metadata?.idleRetirement;
+    return session?.status === 'draining' && intent && typeof intent.id === 'string'
       && ['active', 'idle', 'starting', 'suspended'].includes(intent.priorStatus)
       && typeof intent.idleOnly === 'boolean' ? intent : null;
   }
@@ -2674,7 +2674,8 @@ export function createControlPlane({
               }
               hostClose = await closeHostSession(sess, actor, { required: true, idleOnly: intent.idleOnly, admin, retirementId: intent.id });
             } catch (err) {
-              if (err.detail?.explicitRejection && store.getSession(sid)?.status === 'draining') restore();
+              const hostRefused = err.code === 'session-not-idle' || err.detail?.explicitRejection === true;
+              if (hostRefused && pendingIdleRetirement(store.getSession(sid))?.id === intent.id) restore();
               if (err.code === 'session-not-idle') {
                 return { retired: false, session: store.getSession(sid), evaluation: { eligible: false, reason: 'host-session-not-idle' } };
               }

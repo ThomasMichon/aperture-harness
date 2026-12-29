@@ -1060,7 +1060,7 @@ export function createAhpControlOps({
       throw new StateStoreError('invalid-input', 'Advancing executionRevision requires threadId and an expected revision');
     }
     const threads = ensureCollection('threads');
-    const existing = threads[id] || null;
+    const existing = Object.hasOwn(threads, id) ? threads[id] : null;
     if (expectedExecutionRevision !== undefined && (existing?.executionRevision ?? 1) !== expectedExecutionRevision) {
       throw new StateStoreError('conflict', `Thread "${id}" execution revision has changed`);
     }
@@ -1130,7 +1130,7 @@ export function createAhpControlOps({
     assertOpen();
     assertValidId(threadId, 'threadId');
     const threads = ensureCollection('threads');
-    return threads[threadId] ? structuredClone(threads[threadId]) : null;
+    return Object.hasOwn(threads, threadId) ? structuredClone(threads[threadId]) : null;
   }
 
   function listThreads(filter = {}) {
@@ -1153,7 +1153,7 @@ export function createAhpControlOps({
     assertWritable();
     assertValidId(threadId, 'threadId');
     const threads = ensureCollection('threads');
-    const existing = threads[threadId];
+    const existing = Object.hasOwn(threads, threadId) ? threads[threadId] : null;
     if (!existing) throw new StateStoreError('not-found', `Thread not found: ${threadId}`);
     if (existing.activeSessionId != null && (!Number.isSafeInteger(expectedRevision) || expectedRevision < 1)) {
       throw new StateStoreError('invalid-input', 'Archiving a leased Thread requires expectedRevision');
@@ -1181,7 +1181,7 @@ export function createAhpControlOps({
     assertWritable();
     assertValidId(threadId, 'threadId');
     const threads = ensureCollection('threads');
-    const existing = threads[threadId];
+    const existing = Object.hasOwn(threads, threadId) ? threads[threadId] : null;
     if (!existing) throw new StateStoreError('not-found', `Thread not found: ${threadId}`);
     const nowIso = currentIso();
     const normalized = normalizeLeasedHandback(existing, handback, { sessionId, expectedRevision, expectedExecutionRevision, nowIso });
@@ -1411,7 +1411,7 @@ export function createAhpControlOps({
       throw new StateStoreError('conflict', `Claim "${claimId}" is already "${existing.status}" and cannot be transferred`);
     }
 
-    const targetThread = toThreadId ? threads[toThreadId] : null;
+    const targetThread = toThreadId && Object.hasOwn(threads, toThreadId) ? threads[toThreadId] : null;
     if (toThreadId && !targetThread) {
       throw new StateStoreError('not-found', `Target thread "${toThreadId}" not found`);
     }

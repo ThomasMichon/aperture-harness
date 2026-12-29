@@ -19,6 +19,7 @@ export const GATEWAY_STATE_SCHEMA_VERSION = SUPPORTED_STATE_SCHEMA_VERSION;
 export const COLLECTIONS = Object.freeze([
   'machines', 'sessions', 'tasks', 'handoffs', 'assets',
   'hosts', 'venueSources', 'venues', 'attachments',
+  'threads',
 ]);
 
 const MACHINE_STATUSES = new Set(['online', 'offline', 'draining', 'unknown']);
@@ -492,6 +493,7 @@ function makeEmptyStore(nowIso, version = GATEWAY_STATE_SCHEMA_VERSION) {
     venueSources: Object.create(null),
     venues: Object.create(null),
     attachments: Object.create(null),
+    threads: Object.create(null),
   };
 }
 

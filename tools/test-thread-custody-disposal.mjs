@@ -754,6 +754,33 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
     assert.equal(evaluateIdleSessionRetirement({ session }).eligible, true);
   });
 
+  test('[os-boundary] prototype-named Thread IDs work on an empty store and after reopening it', () => {
+    const statePath = join(makeTmp('p84-thread-ids-'), 'gateway.json');
+    const ids = ['constructor', 'toString'];
+    let store = createGatewayStateStore({ statePath });
+    try {
+      assert.deepEqual(readVersionedState(statePath).threads, {});
+      for (const threadId of ids) {
+        assert.equal(store.getThread(threadId), null);
+        assert.throws(() => store.archiveThread(threadId), { code: 'not-found' });
+        const record = store.upsertThread({ threadId });
+        assert.equal(record.title, threadId);
+        assert.equal(record.status, 'active');
+        assert.ok(record.createdAt);
+      }
+      store.close();
+      store = createGatewayStateStore({ statePath });
+      assert.equal(store.getThread('hasOwnProperty'), null);
+      assert.deepEqual(new Set(store.listThreads({}).map(t => t.threadId)), new Set(ids));
+      const claim = store.upsertClaim({ threadId: 'constructor', resourceId: 'worktree' });
+      assert.throws(() => store.transferClaim(claim.claimId, { toThreadId: 'hasOwnProperty' }), { code: 'not-found' });
+      assert.equal(store.transferClaim(claim.claimId, { toThreadId: 'toString' }).claim.threadId, 'toString');
+      assert.equal(store.archiveThread('constructor').thread.status, 'archived');
+    } finally {
+      store.close();
+    }
+  });
+
   test('reassignment and lease removal require a current Thread revision', async () => {
     const store = createGatewayStateStore();
     const actor = { principal: 'operator' };
@@ -1323,7 +1350,7 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
           assert.equal((await dispatcher.dispatch({ op: 'sessions.send', params: { sessionId: req.sessionId, text: 'new turn' } }, admin)).code, 'conflict');
           assert.equal((await dispatcher.dispatch({ op: 'venues.attach', params: { sessionId: req.sessionId, venueId: 'venue-idle' } }, admin)).code, 'conflict');
           hostCloses.push(req.sessionId);
-          return busy ? { ok: false, code: 'session-not-idle', ahpIdle: false, queuedTurns: 1 }
+          return busy ? { code: 'session-not-idle', ahpIdle: false, queuedTurns: 1 }
             : { ok: acceptClose, ahpIdle: true, queuedTurns: 0, closed: true, retirementId: req.retirementId,
               terminalBoundary: { sourceId: req.sessionId, scopeKey: 'default', sourceGeneration: 2, terminalPosition: 8192 } };
         }),
@@ -1390,6 +1417,7 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
       }, admin);
       assert.equal(busyRetirement.evaluation.reason, 'host-session-not-idle');
       assert.equal(busyRetirement.session.status, 'idle');
+      assert.equal(store.getSession('sess-idle').metadata.idleRetirement, null);
       busy = false;
       const retired = await callOp(dispatcher, 'sessions.retireIdle', {
         sessionId: 'sess-idle',
