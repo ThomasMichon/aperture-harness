@@ -32,18 +32,22 @@ function parseCsv(raw) {
  */
 export async function runGatewayStateCli(subArgs, flags, { resolvePipe }) {
   const [sub] = subArgs;
+  const agendaStorePath = flags['agenda-store-path'] ?? process.env.APERTURE_AGENDA_STORE_PATH;
   if (!sub) {
     throw new Error(
       'Usage: gateway state <summary|machines|sessions|session-upsert|tasks|task-create|task-claim|task-renew|task-release|task-complete|task-fail|task-cancel|handoffs|handoff-create|handoff-claim|handoff-consume|handoff-cancel|assets|asset-upsert|asset-reconcile|asset-lease|asset-renew|asset-release|backup|restore>',
     );
   }
   if (sub === 'restore') {
-    if (typeof flags['state-file'] !== 'string' || !subArgs[1]) {
-      throw new Error('Usage: gateway state restore <backup.json> --state-file <new-state.json> [--forum-store-path <new-forum.sqlite>]');
+    const backupPath = flags['backup-file'] ?? subArgs[1];
+    if (typeof flags['state-file'] !== 'string' || typeof backupPath !== 'string') {
+      throw new Error('Usage: gateway state restore <backup.json> --state-file <new-state.json> [--agenda-store-path <path>] [--forum-store-path <path>]');
     }
-    const restored = restoreGatewayStateBackup({ backupPath: subArgs[1], statePath: flags['state-file'],
-      forumStorePath: flags['forum-store-path'], routinesStorePath: flags['routines-store-path'] });
-    console.log(JSON.stringify(restored, null, 2));
+    const output = restoreGatewayStateBackup({
+      statePath: flags['state-file'], backupPath, agendaStorePath, forumStorePath: flags['forum-store-path'],
+      routinesStorePath: flags['routines-store-path'],
+    });
+    console.log(JSON.stringify(output, null, 2));
     return;
   }
 
@@ -85,8 +89,10 @@ export async function runGatewayStateCli(subArgs, flags, { resolvePipe }) {
 
       case 'backup':
         output = localStore
-          ? localStore.createBackup(flags.reason || 'cli', { forumStorePath: flags['forum-store-path'],
-            routinesStorePath: flags['routines-store-path'] ? resolve(flags['routines-store-path']) : undefined })
+          ? localStore.createBackup(flags.reason || 'cli', {
+            agendaStorePath: agendaStorePath ? resolve(agendaStorePath) : undefined, forumStorePath: flags['forum-store-path'],
+            routinesStorePath: flags['routines-store-path'] ? resolve(flags['routines-store-path']) : undefined,
+          })
           : await client.createBackup(flags.reason || 'cli');
         break;
 

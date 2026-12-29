@@ -5,6 +5,7 @@ import { hostname } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { createGatewayControlClient } from '../gateway/control-api.mjs';
+import { createGatewayStateClient } from '../gateway/state-client.mjs';
 import { mergeVersionedState, readVersionedState, SUPPORTED_STATE_SCHEMA_VERSION, writeVersionedStateAtomic } from '../state-contract.mjs';
 import { requestVaultOverGatewayStream } from '../vault/client.mjs';
 import { askHostDecision } from './host-decisions.mjs';
@@ -573,7 +574,7 @@ export async function lookupHostSession(connector, sessionId) {
   }
 }
 
-export function createHostSessionCloseGate(sessions, onClosed, { maxClosedIds = 512, lookupSession = null } = {}) {
+export function createHostSessionCloseGate(sessions, onClosed, { maxClosedIds = 512, lookupSession = null, onTerminalClose } = {}) {
   const closing = new Map();
   const closed = new Set();
   const operations = new Map();
@@ -590,11 +591,12 @@ export function createHostSessionCloseGate(sessions, onClosed, { maxClosedIds = 
     const code = closing.has(id) ? 'session-closing' : closed.has(id) ? 'session-closed' : null;
     if (code) throw Object.assign(new Error(`Session "${id}" is ${code === 'session-closing' ? 'closing' : 'closed'} on this Host`), { code });
   }
-  async function verifyPublication(id, { allowCompensatedCreate = false } = {}) {
+  async function verifyPublication(id, { allowCompensatedCreate = false, recoverPendingClose = false } = {}) {
     assertCanPublish(id);
     const central = lookupSession ? await lookupSession(id) : null;
     assertCanPublish(id);
-    if (central?.metadata?.hostClosePending === true
+    const settling = recoverPendingClose && central?.status === 'suspended' && central.retirementNeedsSettlement === true;
+    if ((central?.metadata?.hostClosePending === true && !settling)
       || (central?.status === 'draining' && central.metadata?.hostCloseAcknowledged === true)
       || (central?.status === 'closed' && !(allowCompensatedCreate && central.metadata?.instantiationFailed === true))) {
       throw Object.assign(new Error(`Gateway session "${id}" is closed or closing`), { code: 'session-closed' });
@@ -617,30 +619,51 @@ export function createHostSessionCloseGate(sessions, onClosed, { maxClosedIds = 
       if (code) throw Object.assign(new Error(`Session "${id}" is ${code === 'session-closing' ? 'closing' : 'not active'} on this Host`), { code });
       return session;
     },
-    close(id, { terminal = true } = {}) {
+    close(id, { terminal = true, preserveState = false, authorize, onConfirmed } = {}) {
       const existing = closing.get(id);
       if (existing) {
-        existing.terminal ||= terminal;
+        if (!authorize) existing.terminal ||= terminal;
         return existing.pending;
       }
       if (closed.has(id)) return Promise.resolve();
       const request = { terminal };
       request.pending = run(id, async () => {
+        if (authorize) await authorize();
         // Resolve the live handle after any in-flight create, resume, or publication finishes.
         const record = sessions.get(id);
         if (record) {
-          if (typeof record.session?.destroy === 'function') await record.session.destroy();
+          if (!preserveState && typeof record.session?.destroy === 'function') await record.session.destroy();
           else if (typeof record.session?.disconnect === 'function') await record.session.disconnect();
+          else if (preserveState && typeof record.session?.abort === 'function') await record.session.abort();
+          else if (preserveState) throw new Error('Session handle cannot be retired without losing state');
           if (sessions.get(id) === record) sessions.delete(id);
         }
         onClosed?.(record, id);
+        onConfirmed?.();
         if (request.terminal) {
+          onTerminalClose?.(id);
           closed.add(id);
           if (closed.size > maxClosedIds) closed.delete(closed.values().next().value);
         }
       }).finally(() => { closing.delete(id); });
       closing.set(id, request);
       return request.pending;
+    },
+  };
+}
+
+export function hostLifecycleOptions(request, metadata, assertAuthority) {
+  const { op, lifecycleGeneration: generation, authorityToken } = request;
+  const allowLegacy = metadata?.via === 'hub-control' && metadata.lifecycleProtocol === undefined && generation === undefined;
+  return {
+    generation, allowLegacy,
+    recoverPendingClose: request.recoverPendingClose === true,
+    allowPendingClose: typeof authorityToken === 'string' && authorityToken.length > 0,
+    authorize: async central => {
+      if (authorityToken || (central?.forumBound && !(allowLegacy && op === 'session.close'))
+        || (request.recoverPendingClose === true && central?.metadata?.hostClosePending === true)) {
+        await assertAuthority(op, request.sessionId.trim(), authorityToken);
+      }
     },
   };
 }
@@ -1032,44 +1055,205 @@ function buildControlToolsForSession({
   }));
 }
 
-export function createHostSessionLifecycle({ maxTerminalEntries = 1024, serialize = null } = {}) {
-  const locks = new Map();
-  const suspended = new Set();
-  const terminal = new Set();
+export function createHostSessionLifecycle({
+  sessionCache = new Map(), resumeSession, getSessionStatus, getSessionRecord, onLog = () => {}, maxTerminalEntries = 1024, serialize,
+} = {}) {
+  const tails = new Map();
+  const lifecycleGenerations = new Map();
+  // A Gateway snapshot may still report active after the Host has acknowledged a stop.
+  const stoppedLocally = new Set();
+  const awaitingClosure = new Set();
+  let pruneTimer = null;
+  let pruning = false;
+  let disposed = false;
 
-  async function withSessionLifecycleLock(sessionId, fn) {
-    if (serialize) return serialize(sessionId, fn);
-    const previous = locks.get(sessionId) || Promise.resolve();
-    const next = previous.catch(() => {}).then(fn);
-    locks.set(sessionId, next);
+  function withSessionLifecycleLock(sessionId, run) {
+    if (serialize) return serialize(sessionId, run);
+    const next = (tails.get(sessionId) ?? Promise.resolve()).then(run);
+    const tail = next.catch(() => {});
+    tails.set(sessionId, tail);
+    return next.finally(() => {
+      if (tails.get(sessionId) === tail) tails.delete(sessionId);
+    });
+  }
+
+  async function checkLifecycle(sessionId, generation, { discardUnregistered = false, authorize, allowLegacy } = {}) {
+    if (!getSessionRecord) {
+      await authorize?.(null);
+      return null;
+    }
+    const lastGeneration = lifecycleGenerations.get(sessionId) ?? 0;
+    const session = await getSessionRecord(sessionId);
+    await authorize?.(session);
+    if (!session) {
+      if (discardUnregistered && generation === undefined && lastGeneration === 0) return null;
+      return { ok: false, code: 'not-found', message: 'Gateway has no record for this session' };
+    }
+    if (generation === undefined && (allowLegacy === true
+      || (allowLegacy === undefined && lastGeneration === 0 && session.lifecycleGeneration == null))) return session;
+    if (!Number.isSafeInteger(generation) || generation < 1 || generation < lastGeneration || generation !== session.lifecycleGeneration) {
+      return { ok: false, code: 'stale-lifecycle-generation', message: 'Gateway has superseded this session lifecycle request' };
+    }
+    lifecycleGenerations.set(sessionId, generation);
+    return session;
+  }
+
+  function markClosed(sessionId) {
+    stoppedLocally.add(sessionId);
+    awaitingClosure.add(sessionId);
+    if (!getSessionStatus && awaitingClosure.size > maxTerminalEntries) {
+      const oldest = awaitingClosure.values().next().value;
+      awaitingClosure.delete(oldest);
+      stoppedLocally.delete(oldest);
+    }
+    armClosurePrune();
+  }
+
+  function restore(sessionId, fn, explicit = false, freshCreate = false) {
+    return withSessionLifecycleLock(sessionId, async () => {
+      const closed = awaitingClosure.has(sessionId);
+      if ((closed && !freshCreate) || (!closed && !explicit && stoppedLocally.has(sessionId))) return null;
+      const result = await fn();
+      if ((explicit && result && result.ok !== false) || (freshCreate && result?.ok)) {
+        stoppedLocally.delete(sessionId);
+        awaitingClosure.delete(sessionId);
+      }
+      return result;
+    });
+  }
+
+  function suspend(sessionId, options = {}, terminal = false) {
+    return withSessionLifecycleLock(sessionId, async () => {
+      if (typeof options === 'function') {
+        const reply = await options();
+        if (reply?.ok && terminal) markClosed(sessionId);
+        else if (reply?.ok) stoppedLocally.add(sessionId);
+        return reply;
+      }
+      const { generation, authorize, allowLegacy } = options;
+      const central = await checkLifecycle(sessionId, generation, { authorize, allowLegacy });
+      if (central?.ok === false) return central;
+      const record = sessionCache.get(sessionId);
+      if (record) {
+        try {
+          if (typeof record.session?.disconnect === 'function') await record.session.disconnect();
+          else if (typeof record.session?.abort === 'function') await record.session.abort();
+          else return { ok: false, code: 'host-suspend-failed', message: 'Session handle cannot be suspended' };
+        } catch (error) {
+          return { ok: false, code: 'host-suspend-failed', message: error.message };
+        }
+        sessionCache.delete(sessionId);
+      }
+      stoppedLocally.add(sessionId);
+      onLog({ event: 'host-session-suspended', sessionId });
+      return { ok: true, sessionId, suspended: true, resumable: true };
+    });
+  }
+
+  function resume(sessionId, { recoverPendingClose = false, generation, authorize, allowLegacy, allowPendingClose = false } = {}) {
+    return withSessionLifecycleLock(sessionId, async () => {
+      const central = await checkLifecycle(sessionId, generation, { authorize, allowLegacy });
+      if (central?.ok === false) return central;
+      if (central || getSessionStatus) {
+        const status = central?.status ?? await getSessionStatus(sessionId);
+        if (status === 'closed') return { ok: false, code: 'conflict', message: 'Session is closed' };
+        if (!status) return { ok: false, code: 'not-found', message: 'Gateway has no record for this session' };
+      }
+      const settling = recoverPendingClose && allowPendingClose && typeof authorize === 'function';
+      if ((awaitingClosure.has(sessionId) && !recoverPendingClose)
+        || (central?.metadata?.hostClosePending === true && !(settling && central.status === 'suspended' && central.retirementNeedsSettlement === true))) {
+        return { ok: false, code: 'conflict', message: 'Session is closing' };
+      }
+      const existing = sessionCache.get(sessionId);
+      if (existing && existing.published !== false) {
+        return { ok: true, sessionId, sessionUri: existing.sessionUri, resumed: true, alreadyActive: true };
+      }
+      const record = await resumeSession(sessionId, { recoverPendingClose: settling });
+      sessionCache.set(sessionId, record);
+      awaitingClosure.delete(sessionId);
+      stoppedLocally.delete(sessionId);
+      onLog({ event: 'host-session-resumed', sessionId, sessionUri: record.sessionUri });
+      return { ok: true, sessionId, sessionUri: record.sessionUri, resumed: true };
+    });
+  }
+
+  function armClosurePrune(delay = 1000) {
+    if (disposed || pruning || pruneTimer || !getSessionStatus || !awaitingClosure.size) return;
+    pruneTimer = setTimeout(() => { pruneTimer = null; void pruneClosedTombstones(); }, delay);
+    pruneTimer.unref();
+  }
+
+  async function pruneClosedTombstones() {
+    if (disposed || pruning || !getSessionStatus) return;
+    pruning = true;
+    let removed = 0;
     try {
-      return await next;
+      const batch = [];
+      for (const sessionId of awaitingClosure) {
+        batch.push(sessionId);
+        if (batch.length === 32) break;
+      }
+      for (const sessionId of batch) {
+        if (disposed) break;
+        await withSessionLifecycleLock(sessionId, async () => {
+          if (!awaitingClosure.has(sessionId)) return;
+          let status;
+          try { status = await getSessionStatus(sessionId); } catch { /* Keep the tombstone until closure is confirmed. */ }
+          awaitingClosure.delete(sessionId);
+          if (status === 'closed') {
+            stoppedLocally.delete(sessionId);
+            lifecycleGenerations.delete(sessionId);
+            removed += 1;
+          } else {
+            awaitingClosure.add(sessionId);
+          }
+        });
+      }
     } finally {
-      if (locks.get(sessionId) === next) locks.delete(sessionId);
+      pruning = false;
+      armClosurePrune(removed > 0 ? 1000 : 30_000);
     }
   }
 
+  function rehydrate(sessionId, isStillActive) {
+    return withSessionLifecycleLock(sessionId, async () => {
+      const existing = sessionCache.get(sessionId);
+      if ((existing && existing.published !== false) || stoppedLocally.has(sessionId) || !await isStillActive(sessionId)) return null;
+      const record = await resumeSession(sessionId);
+      sessionCache.set(sessionId, record);
+      return record;
+    });
+  }
+
+  function close(sessionId, { preserveState = false, generation, discardUnregistered = false, authorize } = {}) {
+    return withSessionLifecycleLock(sessionId, async () => {
+      const central = await checkLifecycle(sessionId, generation, { discardUnregistered, authorize });
+      if (central?.ok === false) return central;
+      const record = sessionCache.get(sessionId);
+      if (record) {
+        try {
+          if (!preserveState && typeof record.session?.destroy === 'function') await record.session.destroy();
+          else if (typeof record.session?.disconnect === 'function') await record.session.disconnect();
+          else if (preserveState && typeof record.session?.abort === 'function') await record.session.abort();
+          else return { ok: false, code: 'host-close-failed', message: 'Session handle cannot be retired' };
+        } catch (error) {
+          return { ok: false, code: 'host-close-failed', message: error.message };
+        }
+        sessionCache.delete(sessionId);
+      }
+      markClosed(sessionId);
+      onLog({ event: 'host-session-closed', sessionId });
+      return { ok: true, sessionId, closed: true };
+    });
+  }
+
   return {
-    run: withSessionLifecycleLock,
-    pendingSessionIds: () => [...locks.keys()],
-    forgetSuspended: sessionId => suspended.delete(sessionId),
-    restore: (sessionId, fn, explicit = false, freshCreate = false) => withSessionLifecycleLock(sessionId, async () => {
-      if ((!explicit && suspended.has(sessionId)) || (!freshCreate && terminal.has(sessionId))) return null;
-      const result = await fn();
-      if (explicit && result && result.ok !== false) suspended.delete(sessionId);
-      if (freshCreate && result?.ok) terminal.delete(sessionId);
-      return result;
-    }),
-    suspend: (sessionId, fn, closed = false) => withSessionLifecycleLock(sessionId, async () => {
-      const result = await fn();
-      if (result?.ok && closed) {
-        suspended.delete(sessionId);
-        terminal.delete(sessionId);
-        terminal.add(sessionId);
-        if (terminal.size > maxTerminalEntries) terminal.delete(terminal.values().next().value);
-      } else if (result?.ok && !terminal.has(sessionId)) suspended.add(sessionId);
-      return result;
-    }),
+    withSessionLifecycleLock, suspend, resume, rehydrate, close, pruneClosedTombstones,
+    run: withSessionLifecycleLock, restore, pendingSessionIds: () => [...tails.keys()],
+    isStoppedLocally: sessionId => stoppedLocally.has(sessionId),
+    forgetSuspended: sessionId => stoppedLocally.delete(sessionId),
+    checkLifecycle, markClosed,
+    dispose() { disposed = true; clearTimeout(pruneTimer); },
   };
 }
 
@@ -1130,6 +1314,7 @@ export async function startProductionAhpHost({
   let initPromise = null;
 
   const controlClient = createGatewayControlClient({ connector });
+  const stateClient = createGatewayStateClient({ connector });
   // Authority callbacks must not wait behind the Host's own rollout.resume request.
   const lifecycleAuthorityClient = createGatewayControlClient({ connector });
   const effectiveHarnessMode = harnessMode || (pluginDir ? 'ro-slot' : 'checkout-free');
@@ -1141,9 +1326,17 @@ export async function startProductionAhpHost({
     sessionLifecycle.forgetSuspended(sessionId);
   }, {
     lookupSession: sessionId => lookupHostSession(connector, sessionId),
+    onTerminalClose: sessionId => sessionLifecycle.markClosed(sessionId),
   });
   const withSessionOpLock = sessionClose.run;
-  const sessionLifecycle = createHostSessionLifecycle({ serialize: withSessionOpLock });
+  const sessionLifecycle = createHostSessionLifecycle({
+    sessionCache, serialize: withSessionOpLock,
+    getSessionRecord: sessionId => stateClient.getSession(sessionId),
+    getSessionStatus: async sessionId => (await stateClient.getSession(sessionId))?.status,
+    resumeSession: async (sessionId, options) =>
+      resumeManagedSessionUnderLock(sessionId, { publish: true }, await sessionClose.verifyPublication(sessionId, options)),
+    onLog: event => log({ hostId, ...event }),
+  });
   const activeDecisions = new Set();
   const sendDeduper = createSendDeduplicator();
   let hostDraining = false;
@@ -1304,20 +1497,26 @@ export async function startProductionAhpHost({
       log({ event: 'host-reconcile-sessions-error', hostId, error: err?.message || String(err) });
       return;
     }
-    const candidates = (Array.isArray(sessions) ? sessions : []).filter(s =>
+    const isActiveOnHost = s =>
       s
       && s.provider === 'ahp'
       && (s.status === 'active' || s.status === 'idle' || s.status === 'starting')
       && s.metadata?.hostClosePending !== true
-      && (!s.metadata?.pendingMigrationTargetHostId || s.metadata.pendingMigrationTargetHostId === hostId)
-      && ((s.metadata?.hostId || s.machineId) === hostId || (!s.metadata?.hostId && s.machineId === machineId)),
-    );
+      && (!s.metadata?.pendingMigrationTargetHostId
+        || (s.metadata.pendingMigrationTargetHostId === hostId && s.metadata.migrationStateTransferred === true))
+      && ((s.metadata?.hostId || s.machineId) === hostId || (!s.metadata?.hostId && s.machineId === machineId));
+    const candidates = (Array.isArray(sessions) ? sessions : []).filter(isActiveOnHost);
     let restored = 0;
     for (const s of candidates) {
       try {
-        const rec = await resumeManagedSession(s.sessionId, { publish: true, checkCentralOwnership: true });
+        const record = await sessionLifecycle.rehydrate(s.sessionId, async sid => {
+          if (!isActiveOnHost(await stateClient.getSession(sid))) return false;
+          await assertRawRestoreAuthority(sid);
+          return true;
+        });
+        if (!record) continue;
         restored += 1;
-        log({ event: 'host-session-rehydrated', hostId, sessionId: s.sessionId, sessionUri: rec.sessionUri });
+        log({ event: 'host-session-rehydrated', hostId, sessionId: s.sessionId, sessionUri: record.sessionUri });
       } catch (err) {
         log({ event: 'host-session-rehydrate-skipped', hostId, sessionId: s.sessionId, reason: err?.message || String(err) });
       }
@@ -1529,7 +1728,7 @@ export async function startProductionAhpHost({
   });
 
   // 2. Register the NDJSON Host control RPC provider, gated strictly to Hub mediation.
-  async function handleControlRpc(req) {
+  async function handleControlRpc(req, metadata) {
     if (!req || typeof req !== 'object') return { ok: false, message: 'Invalid Host control request' };
     try {
       if (req.op === 'ping') {
@@ -1649,13 +1848,32 @@ export async function startProductionAhpHost({
         }, false, req.recreateCompensated === true);
         return result || { ok: false, code: 'session-suspended', message: 'Session is suspended; resume it through Gateway' };
       }
-      if (req.op === 'session.suspend') {
+      if (['session.suspend', 'session.resume', 'session.close'].includes(req.op)) {
         const sid = typeof req.sessionId === 'string' ? req.sessionId.trim() : '';
-        if (!sid) return { ok: false, code: 'invalid-input', message: 'session.suspend requires sessionId' };
-        if (sessionClose.isClosing(sid)) return { ok: false, code: 'session-closing', message: `Session "${sid}" is closing` };
-        const suspended = await suspendManagedSession(sid, () => assertLifecycleAuthority(req.op, sid, req.authorityToken));
-        if (suspended.ok) log({ event: 'host-session-suspended', hostId, sessionId: sid });
-        return suspended;
+        if (!sid) return { ok: false, code: 'invalid-input', message: `${req.op} requires sessionId` };
+        const options = hostLifecycleOptions(req, metadata, assertLifecycleAuthority);
+        if (req.op !== 'session.close') {
+          if (sessionClose.isClosing(sid)) return { ok: false, code: 'session-closing', message: `Session "${sid}" is closing` };
+          if (req.op === 'session.suspend') return await sessionLifecycle.suspend(sid, options);
+          return await sessionLifecycle.resume(sid, options);
+        }
+        const preserveState = req.preserveState === true;
+        try {
+          await sessionClose.close(sid, {
+            terminal: req.terminal !== false && !preserveState, preserveState,
+            authorize: async () => {
+              const central = await sessionLifecycle.checkLifecycle(sid, options.generation, {
+                ...options, discardUnregistered: req.discardUnregistered === true,
+              });
+              if (central?.ok === false) throw Object.assign(new Error(central.message), { code: central.code });
+            },
+            onConfirmed: preserveState ? () => sessionLifecycle.markClosed(sid) : undefined,
+          });
+        } catch (err) {
+          return { ok: false, code: err.code || 'close-failed', message: err.message };
+        }
+        log({ event: 'host-session-closed', hostId, sessionId: sid });
+        return { ok: true, sessionId: sid, closed: true };
       }
       if (req.op === 'session.state.export') {
         const sid = typeof req.sessionId === 'string' ? req.sessionId.trim() : '';
@@ -1712,27 +1930,6 @@ export async function startProductionAhpHost({
           log({ event: 'host-session-state-imported', hostId, sessionId: sid, ...(transferId ? { transferId } : {}), written: imported.written, totalBytes: imported.totalBytes });
           return { ok: true, ...(transferId ? { transferId } : {}), ...imported };
         });
-      }
-      if (req.op === 'session.resume') {
-        const sid = typeof req.sessionId === 'string' ? req.sessionId.trim() : '';
-        if (!sid) return { ok: false, code: 'invalid-input', message: 'session.resume requires sessionId' };
-        const entry = await resumeManagedSession(sid, {
-          publish: true,
-          authorize: () => assertLifecycleAuthority(req.op, sid, req.authorityToken),
-        });
-        log({ event: 'host-session-resumed', hostId, sessionId: sid, sessionUri: entry.sessionUri });
-        return { ok: true, sessionId: sid, sessionUri: entry.sessionUri, resumed: true };
-      }
-      if (req.op === 'session.close') {
-        const sid = typeof req.sessionId === 'string' ? req.sessionId.trim() : '';
-        if (!sid) return { ok: false, code: 'invalid-input', message: 'session.close requires sessionId' };
-        try {
-          await sessionClose.close(sid, { terminal: req.terminal !== false });
-        } catch (err) {
-          return { ok: false, code: 'close-failed', message: `Failed to close session "${sid}": ${err?.message || String(err)}` };
-        }
-        log({ event: 'host-session-closed', hostId, sessionId: sid });
-        return { ok: true, sessionId: sid, closed: true };
       }
       if (req.op === 'session.send' || req.op === 'session.transcript') {
         const sid = typeof req.sessionId === 'string' ? req.sessionId.trim() : '';
@@ -1812,7 +2009,7 @@ export async function startProductionAhpHost({
               gwStream.write(Buffer.from(`${JSON.stringify({ ok: false, message: err.message })}\n`, 'utf8'));
               return;
             }
-            const reply = await handleControlRpc(req);
+            const reply = await handleControlRpc(req, streamMeta.metadata);
             gwStream.write(Buffer.from(`${JSON.stringify(reply)}\n`, 'utf8'));
           }).catch(() => {});
         }
@@ -1843,8 +2040,10 @@ export async function startProductionAhpHost({
     ahpReg,
     controlReg,
     async dispose() {
+      sessionLifecycle.dispose();
       try { await upsertHostRecord('offline'); } catch {}
       controlClient.close();
+      stateClient.close();
       lifecycleAuthorityClient.close();
       try { await host?.dispose?.(); } catch {}
       try { await client?.stop?.(); } catch {}
