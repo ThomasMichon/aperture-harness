@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { createServer as createHttpServer } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
 import {
@@ -127,6 +127,18 @@ export function createGatewayHub({
       reportStateError(err, { subsystem: 'routines-store' });
       return null;
     }
+  }
+  function getRoutinesRecoveryStatus() {
+    const store = getRoutinesStore(false);
+    if (store) return store.getRecoveryStatus();
+    if (!routinesStore && !resolvedRoutinesPath) return null;
+    if (!routinesStore && resolvedRoutinesPath) {
+      try { statSync(resolvedRoutinesPath); }
+      catch (err) {
+        if (err?.code === 'ENOENT') return null;
+      }
+    }
+    throw new StateStoreError('routines-store-unavailable', 'The routines database cannot be inspected; recovery status is unknown');
   }
   const defaultAskDecisionHostFn = async ({ task, payload, actor = null, stateless, transcript }) => {
     const callerActor = actor || { principal: hubMachineId, roles: ['admin'] };
@@ -497,6 +509,7 @@ export function createGatewayHub({
     openHubStream,
     statePolicy,
     getRoutinesStore,
+    getRoutinesRecoveryStatus,
     onRoutineTickError: (err, context) => reportStateError(err, { subsystem: 'routines-tick', ...context }),
     getStatelessRouter: () => activeStatelessRouter,
     getModeratorCoordinator: () => activeModeratorCoordinator,

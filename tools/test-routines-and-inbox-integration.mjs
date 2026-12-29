@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -177,6 +177,7 @@ test('[os-boundary] standby and read-only Inbox queries never initialize or migr
     await conn.start();
     await assert.rejects(client.call('inbox.query'), { code: 'not-found' });
     assert.equal(existsSync(path), false);
+    assert.equal((await client.call('routines.recovery.status')).phase, 'not-required');
     const writer = openRoutinesAndInboxStore(path);
     try {
       writer.upsertInboxItem({ itemId: 'from-writer', title: 'Live WAL item' });
@@ -205,6 +206,28 @@ test('[os-boundary] standby and read-only Inbox queries never initialize or migr
     assert.equal(existsSync(`${path}-wal`), false);
     assert.equal(existsSync(`${path}-shm`), false);
     assert.deepEqual(readFileSync(path), before);
+  } finally {
+    await client.close();
+    await conn.close();
+    await hub.close();
+  }
+});
+
+test('[os-boundary] recovery inspection rejects an existing unavailable database, including during open backoff', async t => {
+  const path = fixtureDb(t);
+  writeFileSync(path, 'not a SQLite database');
+  const errors = [];
+  const hub = createGatewayHub({
+    stateStore: createGatewayStateStore(), routinesStorePath: path, verifyAuth, closeStateStore: true,
+    onStateError: err => errors.push(err),
+  });
+  const { conn, client } = await connect(hub);
+  try {
+    await conn.start();
+    for (let i = 0; i < 2; i++) {
+      await assert.rejects(client.call('routines.recovery.status'), { code: 'routines-store-unavailable' });
+    }
+    assert.ok(errors.length >= 1);
   } finally {
     await client.close();
     await conn.close();

@@ -521,23 +521,56 @@ export function createSendDeduplicator({ maxEntries = AHP_SEND_DEDUPE_MAX } = {}
     }
   };
   return {
-    async run(sessionId, key, fn) {
+    async run(sessionId, key, fn, retry) {
       const mapKey = `${sessionId}\0${key}`;
       const existing = entries.get(mapKey);
-      if (existing) return { result: await existing.promise, deduplicated: true };
+      if (existing) {
+        const result = await existing.promise;
+        const current = entries.get(mapKey);
+        if (current && current !== existing) return { result: await current.promise, deduplicated: true };
+        const retryFn = retry?.(result);
+        if (!retryFn) return { result, deduplicated: true };
+        fn = retryFn;
+      }
       const entry = { promise: Promise.resolve().then(fn), settled: false };
       entries.set(mapKey, entry);
       evict();
       try {
         const result = await entry.promise;
         entry.settled = true;
-        return { result, deduplicated: false };
+        return { result, deduplicated: Boolean(existing) };
       } catch (err) {
-        if (entries.get(mapKey) === entry) entries.delete(mapKey);
+        if (entries.get(mapKey) === entry) {
+          if (existing) entries.set(mapKey, existing);
+          else entries.delete(mapKey);
+        }
         throw err;
       }
     },
   };
+}
+
+export function runHostSessionSend(deduper, sessionId, key, wait, sendTurn) {
+  if (!key) return sendTurn().then(result => ({ result, deduplicated: false }));
+  return deduper.run(sessionId, key, sendTurn, result => {
+    if (!wait) return null;
+    if (result.status === 'dispatched') return () => sendTurn(false);
+    if (result.status === 'started' || result.code === 'turn-timeout') return () => sendTurn(true);
+    return null;
+  });
+}
+
+export async function lookupHostSession(connector, sessionId) {
+  // A rollout can be waiting for this Host on the shared control stream.
+  const lookup = createGatewayControlClient({ connector });
+  try {
+    return await lookup.call('sessions.get', { sessionId });
+  } catch (err) {
+    if (err?.code !== 'not-found') throw err;
+    return null;
+  } finally {
+    lookup.close();
+  }
 }
 
 export function createHostSessionCloseGate(sessions, onClosed, { maxClosedIds = 512, lookupSession = null } = {}) {
@@ -1060,13 +1093,7 @@ export async function startProductionAhpHost({
   const sessionClose = createHostSessionCloseGate(sessionCache, record => {
     if (record.idempotencyKey) idempotencyMap.delete(record.idempotencyKey);
   }, {
-    async lookupSession(sessionId) {
-      try { return await controlClient.call('sessions.get', { sessionId }); }
-      catch (err) {
-        if (err?.code !== 'not-found') throw err;
-        return null;
-      }
-    },
+    lookupSession: sessionId => lookupHostSession(connector, sessionId),
   });
   const withSessionOpLock = sessionClose.run;
   const activeDecisions = new Set();
@@ -1658,17 +1685,7 @@ export async function startProductionAhpHost({
             idempotencyKey: idemKey, requireAcknowledgement: req.requireAcknowledgement === true, replayOnly,
             beforeDispatch: () => sessionClose.forSend(sid, rec),
           });
-          const firstReply = idemKey
-            ? sendDeduper.run(sid, idemKey, sendTurn)
-            : sendTurn().then(result => ({ result, deduplicated: false }));
-          const runPromise = firstReply.then(async ({ result, deduplicated }) => {
-            if (deduplicated && req.wait === true
-              && (['started', 'dispatched'].includes(result.status) || result.code === 'turn-timeout')) {
-              sessionClose.forSend(sid, rec);
-              return { result: await sendTurn(true), deduplicated };
-            }
-            return { result, deduplicated };
-          });
+          const runPromise = runHostSessionSend(sendDeduper, sid, idemKey, req.wait === true, sendTurn);
           activeSendPromises.add(runPromise);
           try {
             const { result: reply, deduplicated } = await runPromise;

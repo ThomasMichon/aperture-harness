@@ -893,6 +893,7 @@ export function createControlPlane({
   statePolicy = {},
   onEvent = null,
   getRoutinesStore = null,
+  getRoutinesRecoveryStatus = null,
   onRoutineTickError = null,
   getStatelessRouter = null,
   getModeratorCoordinator = null,
@@ -3914,7 +3915,8 @@ export function createControlPlane({
         }
         case 'routines.recovery.status': {
           assertFleetAdmin(actor, admin, op);
-          result = getRoutinesStore?.(false)?.getRecoveryStatus() ?? { phase: 'not-required', paused: false, occurrences: [] };
+          const recovery = getRoutinesRecoveryStatus ? getRoutinesRecoveryStatus() : getRoutinesStore?.(false)?.getRecoveryStatus();
+          result = recovery ?? { phase: 'not-required', paused: false, occurrences: [] };
           break;
         }
         case 'routines.recovery.reconcile': {

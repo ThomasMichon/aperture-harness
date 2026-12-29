@@ -210,7 +210,8 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
     #view-inbox { flex: 1; min-height: 0; display: none; flex-direction: column; overflow: hidden; padding: 14px 16px; gap: 12px; }
     #view-inbox.active { display: flex; }
     .inbox-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
-    .inbox-list { flex: 1; min-height: 0; overflow: auto; display: grid; gap: 8px; align-content: start; }
+    .inbox-list { flex: 1; min-height: 0; overflow: auto; display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; align-content: start; }
+    .inbox-item-title, .inbox-card-prompt { min-width: 0; overflow-wrap: anywhere; }
     .topo-bar { padding: 10px 18px; border-bottom: 1px solid var(--border); background: var(--panel); display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; flex-shrink: 0; min-width: 0; }
     .topo-controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0; max-width: 100%; }
     #topo-focus-session { max-width: 100%; min-width: 0; width: min(320px, 100%); text-overflow: ellipsis; }
@@ -658,7 +659,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       const row = el('div', '', 'entity-pill');
       row.style.borderLeftColor = item.escalated ? '#f85149' : (item.kind === 'steering-card' ? '#d29922' : '#58a6ff');
       const top = el('div', '', 'ep-top');
-      top.append(el('span', item.title), el('span', item.statusChip, 'pill ' + (item.escalated ? 'bad' : 'ok')));
+      top.append(el('span', item.title, 'inbox-item-title'), el('span', item.statusChip, 'pill ' + (item.escalated ? 'bad' : 'ok')));
       row.append(top, el('div', item.kind + ' · priority ' + item.priority, 'ep-sub'));
       const doc = item.doc || {};
       if (item.kind === 'routine-exception') {
@@ -690,7 +691,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
         if (activeTab === 'inbox' && activeLens === 'operator-inbox') await loadInboxPage(true, true);
       }
       const form = el('form', '', 'steering-response');
-      if (typeof doc.prompt === 'string') row.append(el('div', doc.prompt));
+      if (typeof doc.prompt === 'string') row.append(el('div', doc.prompt, 'inbox-card-prompt'));
       row.append(form);
       if (item.answered) {
         renderAdvanceControls();

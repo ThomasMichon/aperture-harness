@@ -145,6 +145,11 @@ async function auditPage(page, label) {
     if (drawer && drRect.width > 0 && drawer.scrollWidth > drawer.clientWidth + 1) {
       issues.push({ kind: 'drawer-horizontal-overflow', scrollWidth: drawer.scrollWidth, clientWidth: drawer.clientWidth });
     }
+    for (const el of document.querySelectorAll('#view-inbox.active .inbox-list, #view-inbox.active .inbox-item-title, #view-inbox.active .inbox-card-prompt')) {
+      if (el.scrollWidth > el.clientWidth + 1) {
+        issues.push({ kind: 'inbox-horizontal-overflow', target: el.className, scrollWidth: el.scrollWidth, clientWidth: el.clientWidth });
+      }
+    }
     const els = document.querySelectorAll('button, [role="button"], input, select, textarea, .tab');
     for (const el of els) {
       const st = getComputedStyle(el);
@@ -226,9 +231,10 @@ async function launchBrowser(pw, name) {
 }
 
 async function installInboxFixture(page) {
+  const longUrl = 'https://example.invalid/' + 'x'.repeat(176);
   const cards = [
-    { itemId: 'steer-first', cardId: 'card-first', kind: 'steering-card', title: 'Review next steps', statusChip: 'Needs answer', priority: 90,
-      doc: { prompt: 'How should this work proceed?', actions: [{ id: 'plan', label: 'Make a plan', requiresText: true }] } },
+    { itemId: 'steer-first', cardId: 'card-first', kind: 'steering-card', title: `Review next steps: ${longUrl}`, statusChip: 'Needs answer', priority: 90,
+      doc: { prompt: `How should this work proceed? ${longUrl}`, actions: [{ id: 'plan', label: 'Make a plan', requiresText: true }] } },
     { itemId: 'steer-second', cardId: 'card-second', kind: 'steering-card', title: 'Confirm timing', statusChip: 'Needs answer', priority: 85, doc: {} },
   ];
   const exception = {

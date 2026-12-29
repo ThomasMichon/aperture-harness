@@ -645,7 +645,7 @@ describe('Routine and Inbox regression cases', () => {
     }
   });
 
-  test('pending remediation survives callback failure and restart and reuses its dispatch key', async t => {
+  test('[os-boundary] pending remediation survives callback failure and restart and reuses its dispatch key', async t => {
     const path = fixtureDb(t);
     let now = Date.UTC(2026, 0, 1);
     const options = { nowMs: () => now };

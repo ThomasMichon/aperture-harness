@@ -1,6 +1,90 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { assertDirectSessionResumable, createHostSessionCloseGate, sendAhpChatTurn } from '../modules/ahp/host-runtime.mjs';
+import {
+  assertDirectSessionResumable, createHostSessionCloseGate, createSendDeduplicator,
+  lookupHostSession, runHostSessionSend, sendAhpChatTurn,
+} from '../modules/ahp/host-runtime.mjs';
+import { createGatewayControlClient } from '../modules/gateway/control-api.mjs';
+
+test('Host session lookup uses an independent stream while rollout is blocked and closes after lookup', async () => {
+  const opened = [];
+  const rolloutEntered = Promise.withResolvers();
+  let finishRollout;
+  const connector = {
+    async openStream() {
+      let onData;
+      const record = { closed: false };
+      opened.push(record);
+      return { stream: {
+        onData(fn) { onData = fn; }, onClose() {}, end() { record.closed = true; },
+        write(bytes) {
+          const { id, op, params } = JSON.parse(bytes.toString());
+          const reply = result => onData(Buffer.from(`${JSON.stringify({ id, ...result })}\n`));
+          if (op === 'rollout.resume') {
+            finishRollout = () => reply({ ok: true, result: { resumed: true } });
+            rolloutEntered.resolve();
+          } else if (params.sessionId === 'worker') reply({ ok: true, result: { sessionId: 'worker' } });
+          else reply({ ok: false, code: 'not-found' });
+        },
+      } };
+    },
+  };
+  const shared = createGatewayControlClient({ connector });
+  const rollout = shared.call('rollout.resume', {});
+  try {
+    await rolloutEntered.promise;
+    assert.equal((await lookupHostSession(connector, 'worker')).sessionId, 'worker');
+    assert.equal(await lookupHostSession(connector, 'missing'), null);
+    assert.deepEqual(opened.map(stream => stream.closed), [false, true, true]);
+    finishRollout();
+    assert.equal((await rollout).resumed, true);
+  } finally {
+    shared.close();
+    await rollout.catch(() => {});
+  }
+});
+
+test('waited retries recover a cached unconfirmed dispatch with one deterministic replay', async () => {
+  const deduper = createSendDeduplicator();
+  let sends = 0;
+  const request = (wait, work) => runHostSessionSend(deduper, 'worker', 'retry-key', wait, work);
+  const first = await request(false, async () => ({ ok: true, status: 'dispatched', turnId: 'host-send-retry-key' }));
+  assert.equal(first.result.status, 'dispatched');
+  const send = replayOnly => {
+    assert.equal(replayOnly, false);
+    return sendAhpChatTurn({
+      hostUrl: 'ws://127.0.0.1:9999', sessionId: 'worker', text: 'Verify checks', wait: true, idempotencyKey: 'retry-key', replayOnly,
+      WebSocketTransport: { async connect() { return {}; } },
+      AhpClient: class {
+        actions = [];
+        connect() {}
+        async initialize() {}
+        async subscribe(uri) {
+          if (uri.startsWith('ahp-session:')) return {};
+          const client = this;
+          return { result: { snapshot: { state: { turns: [] } } }, subscription: {
+            async *[Symbol.asyncIterator]() {
+              await Promise.resolve();
+              yield* client.actions;
+            },
+          } };
+        }
+        dispatch(_, action) {
+          sends++;
+          assert.equal(action.turnId, first.result.turnId);
+          for (const event of [action,
+            { type: 'chat/responsePart', turnId: action.turnId, part: { kind: 'markdown', id: 'result', content: 'Recovered' } },
+            { type: 'chat/turnComplete', turnId: action.turnId }]) this.actions.push({ params: { action: event } });
+        }
+      },
+    });
+  };
+  const replies = await Promise.all([request(true, send), request(true, send)]);
+  assert.equal(sends, 1);
+  assert.deepEqual(replies[0], replies[1]);
+  assert.equal(replies[0].result.reply, 'Recovered');
+  assert.equal(replies[0].result.status, 'completed');
+});
 
 test('evicted Host tombstones still block publication using the durable Gateway state', async () => {
   const state = new Map();
