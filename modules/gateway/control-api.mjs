@@ -583,6 +583,7 @@ function isPlainObject(v) {
 export function createControlPlane({
   stateStore,
   listLiveProviders,
+  isAuthenticatedProviderPrincipal = null,
   openHubStream = null,
   statePolicy = {},
   onEvent = null,
@@ -937,8 +938,15 @@ export function createControlPlane({
             const allocRole = typeof existing.metadata?.allocatorRole === 'string' && existing.metadata.allocatorRole.trim()
               ? existing.metadata.allocatorRole.trim()
               : 'provider';
-            const liveAllocators = listLiveProviders({ service: allocSvc, role: allocRole, machineId: existing.machineId });
-            const isRegisteredAllocator = liveAllocators.some(p => p && p.principal && p.principal === actor.principal);
+            const isRegisteredAllocator = typeof isAuthenticatedProviderPrincipal === 'function'
+              ? Boolean(isAuthenticatedProviderPrincipal({
+                service: allocSvc,
+                role: allocRole,
+                machineId: existing.machineId,
+                principal: actor.principal,
+              }))
+              : listLiveProviders({ service: allocSvc, role: allocRole, machineId: existing.machineId })
+                .some(p => p && p.principal && p.principal === actor.principal);
             if (existing.owner !== actor.principal && !isRegisteredAllocator) {
               throw new StateStoreError(
                 'forbidden',
@@ -2225,6 +2233,8 @@ export function createControlPlane({
           const scopedIdemKey = provIdemKey ? `${actor.principal}\0${provIdemKey}` : null;
           const provFingerprint = JSON.stringify({
             sourceId: source.sourceId,
+            machineId: source.machineId,
+            repoKey: source.metadata?.repoKey || null,
             sessionId: targetSessionId,
             branch: reqBranch,
             baseRef: reqBaseRef,
@@ -2304,8 +2314,14 @@ export function createControlPlane({
             // Replay existing pending or completed commissioning operations for the same principal + idempotencyKey!
             const matchingOp = listCommOps({ owner: actor.principal, idempotencyKey: provIdemKey })[0] || null;
             if (matchingOp) {
-              if (matchingOp.fingerprint && matchingOp.fingerprint !== provFingerprint) {
-                throw new StateStoreError('conflict', `Idempotency key "${provIdemKey}" was already used with different provisioning parameters`);
+              assertMachineAuthorized(matchingOp.machineId, actor, admin);
+              if (
+                matchingOp.sourceId !== source.sourceId
+                || matchingOp.machineId !== source.machineId
+                || (matchingOp.repoKey || null) !== (source.metadata?.repoKey || null)
+                || (matchingOp.fingerprint && matchingOp.fingerprint !== provFingerprint)
+              ) {
+                throw new StateStoreError('conflict', `Idempotency key "${provIdemKey}" was already used with different provisioning parameters, machine, or repository identity`);
               }
               if (matchingOp.status === 'ready' && matchingOp.terminalResult) {
                 return { ...matchingOp.terminalResult, deduplicated: true };

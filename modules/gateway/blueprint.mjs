@@ -111,9 +111,12 @@ function assertTreeContainsNoSecrets(val, path = 'blueprint', depth = 0) {
   if (typeof val === 'object') {
     for (const [k, v] of Object.entries(val)) {
       const childPath = `${path}.${k}`;
-      if (SECRET_PROP_NAME_RE.test(k) && typeof v === 'string' && v.trim()) {
+      if (SECRET_PROP_NAME_RE.test(k) && v !== null && v !== undefined) {
+        if (typeof v !== 'string') {
+          throw new Error(`${childPath} must not contain a non-string credential value; reference a Vault accountBinding (vault:...) instead`);
+        }
         const trimmed = v.trim();
-        if (!/^vault:[a-z0-9][a-z0-9._:/@-]{1,127}$/iu.test(trimmed)) {
+        if (trimmed && !/^vault:[a-z0-9][a-z0-9._:/@-]{1,127}$/iu.test(trimmed)) {
           throw new Error(`${childPath} must not contain a literal credential value; reference a Vault accountBinding (vault:...) instead`);
         }
       }
@@ -487,7 +490,7 @@ export function validateKnowledgeBlueprint(rawDoc) {
   // Reject dynamic Gateway runtime collections/fields if someone tries to commit live state into Git Blueprint!
   const forbiddenRuntimeFields = [
     'venues', 'attachments', 'sessions', 'assets', 'claims', 'tasks', 'handoffs',
-    'liveAllocations', 'activeLeases', 'activeAttachments', 'ephemeralSessions',
+    'commissioningOps', 'liveAllocations', 'activeLeases', 'activeAttachments', 'ephemeralSessions',
   ];
   for (const forbidden of forbiddenRuntimeFields) {
     if (rawDoc[forbidden] !== undefined) {

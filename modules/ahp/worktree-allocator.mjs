@@ -338,10 +338,10 @@ export function createWorktreeAllocator({
       const clearFields = new Set(Array.isArray(req.clearFields) ? req.clearFields : []);
       const localCfg = localConfiguredSources.get(sid) || null;
       const hasExplicitReqPath = typeof req.path === 'string' && req.path.trim().length > 0;
-      if (!clearFields.has('path') && !hasExplicitReqPath && localCfg?.repoKey && reqRepoKey && localCfg.repoKey !== reqRepoKey) {
+      if (!clearFields.has('path') && !hasExplicitReqPath && localCfg?.path && reqRepoKey && localCfg.repoKey !== reqRepoKey) {
         throw new StateStoreError(
           'conflict',
-          `Blueprint repoKey "${reqRepoKey}" conflicts with allocator-local anchor repoKey "${localCfg.repoKey}" for source "${sid}"; supply an explicit replacement path`,
+          `Blueprint repoKey "${reqRepoKey}" does not match allocator-local anchor repoKey "${localCfg.repoKey || '(unverified legacy source)'}" for source "${sid}"; supply an explicit replacement path`,
         );
       }
       const nextPath = clearFields.has('path')
