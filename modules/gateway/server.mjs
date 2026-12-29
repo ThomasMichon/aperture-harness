@@ -1136,6 +1136,7 @@ export function createGatewayHub({
           ...(liveRecovery ? {
             recovery: {
               mode: liveRecovery.mode,
+              recoveryEpochId: liveRecovery.recoveryEpochId,
               interactiveReady: true,
               unattendedAutonomyPaused: Boolean(liveRecovery.unattendedAutonomyPaused),
               rpoHuman: liveRecovery.rpoHuman,

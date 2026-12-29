@@ -18,7 +18,7 @@ const SAFE_NETWORK_RE = /^[a-zA-Z0-9._:-]{1,64}$/u;
 
 export const SATELLITE_SPECS = Object.freeze({
   bridge: {
-    moduleDirs: ['gateway', 'vault', 'bridge'],
+    moduleDirs: ['gateway', 'session-logging', 'vault', 'bridge'],
     configDir: '/etc/aperture-bridge',
     configFile: 'bridge.json',
     tokenDir: '/run/aperture-bridge-auth',
@@ -28,7 +28,7 @@ export const SATELLITE_SPECS = Object.freeze({
     validateConfig: validateBridgeConfig,
   },
   chamber: {
-    moduleDirs: ['containers', 'gateway', 'vault', 'chamber'],
+    moduleDirs: ['containers', 'gateway', 'session-logging', 'vault', 'chamber'],
     configDir: '/etc/aperture-chamber',
     configFile: 'chamber.json',
     tokenDir: '/run/aperture-chamber-auth',
@@ -38,7 +38,7 @@ export const SATELLITE_SPECS = Object.freeze({
     validateConfig: validateChamberConfig,
   },
   search: {
-    moduleDirs: ['gateway', 'vault', 'search'],
+    moduleDirs: ['gateway', 'session-logging', 'vault', 'search'],
     configDir: '/etc/aperture-search',
     configFile: 'search.json',
     tokenDir: '/run/aperture-search-auth',
@@ -50,7 +50,7 @@ export const SATELLITE_SPECS = Object.freeze({
     validateConfig: validateSearchConfig,
   },
   chronicle: {
-    moduleDirs: ['gateway', 'vault', 'chronicle'],
+    moduleDirs: ['gateway', 'session-logging', 'vault', 'chronicle'],
     configDir: '/etc/aperture-chronicle',
     configFile: 'chronicle.json',
     tokenDir: '/run/aperture-chronicle-auth',

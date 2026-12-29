@@ -17,6 +17,10 @@ export function readTaskDispatch(task) {
   };
 }
 
+export function isInteractiveRecoveryTask(task) {
+  return task.kind === 'ask' && !readTaskDispatch(task).autopilot;
+}
+
 /**
  * Queued task/ask dispatch and exactly-once handoff baton operations
  * backed by Gateway's central versioned state store.
@@ -141,7 +145,7 @@ export function createWorkRoutingOps({
     const autonomyPaused = doc.recoveryAutonomyPaused === true
       || (typeof isAutonomyPaused === 'function' && Boolean(isAutonomyPaused()));
     // Interactive operator questions (`kind === 'ask'` without autopilot) remain available during safe-start recovery!
-    const interactiveAskAllowed = existing.kind === 'ask' && !readTaskDispatch(existing).autopilot;
+    const interactiveAskAllowed = isInteractiveRecoveryTask(existing);
     if (autonomyPaused && operatorDirectedRepair !== true && !interactiveAskAllowed) {
       throw new StateStoreError(
         'recovery-paused',

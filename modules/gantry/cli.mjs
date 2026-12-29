@@ -83,13 +83,13 @@ function resolveBastionFlags(flags) {
   };
 }
 
-export async function main(argv) {
+export async function main(argv, { drivers = null, platform = process.platform } = {}) {
   const { positional, flags } = parseArgs(argv);
   const [command] = positional;
 
   const suiteOverlays = discoverSwitchframeSuiteOverlays();
   const externalDrivers = loadExternalDriverConfig(flags['drivers-config'] ? resolve(flags['drivers-config']) : null);
-  const registry = createDriverRegistry({ externalDrivers });
+  const registry = drivers || createDriverRegistry({ externalDrivers });
 
   if (!command || command === 'status') {
     const az = findAzInvocation();
@@ -437,7 +437,7 @@ export async function main(argv) {
     const sub = positional[1] || 'help';
     const {
       createWholeSystemBackup,
-      inspectBackupEnvelopeHeader,
+      inspectBackupFileHeader,
       reconcileRestoredGateway,
       restoreWholeSystemBackup,
       resumeRestoredAutonomy,
@@ -524,9 +524,13 @@ export async function main(argv) {
       const gatewayConfig = typeof flags['gateway-config'] === 'string' && flags['gateway-config'].trim()
         ? resolve(flags['gateway-config'].trim()) : null;
       if (offline === Boolean(gatewayConfig)) {
-        throw new Error('Specify --gateway-config to start the restored Hub in the foreground, or --offline to restore files only');
+        throw new Error('Specify --gateway-config to deploy the restored Hub as a container, or --offline to restore files only');
       }
-      if (gatewayConfig) JSON.parse(readFileSync(gatewayConfig, 'utf8').replace(/^\uFEFF/u, ''));
+      const config = gatewayConfig ? JSON.parse(readFileSync(gatewayConfig, 'utf8').replace(/^\uFEFF/u, '')) : null;
+      if (gatewayConfig) {
+        if (platform === 'win32') throw new Error('Deploy the restored Gateway from Linux or WSL, or use --offline');
+        if (!config?.auth || typeof config.auth !== 'object') throw new Error('Gateway config must specify authentication');
+      }
       const readOptionalPath = name => {
         if (flags[name] === undefined) return null;
         if (typeof flags[name] !== 'string' || !flags[name].trim()) throw new Error(`--${name} expects a path`);
@@ -559,20 +563,37 @@ export async function main(argv) {
         report();
         return;
       }
-      const { main: runGateway } = await import('../gateway/cli.mjs');
-      await runGateway([
-        'serve', '--config', gatewayConfig,
-        '--state-file', res.paths.tier1Path,
-        '--recovery-state', res.paths.recoveryStatePath,
-        ...(res.paths.artifactStoreDir ? ['--artifact-store-dir', res.paths.artifactStoreDir] : []),
-      ], { onListening: report });
+      const gateway = deployGatewayRole({
+        driver: registry.get('local'),
+        machineSpec: { id: 'local', target: 'local', driver: 'local' },
+        namespace: typeof flags.namespace === 'string' ? flags.namespace : 'default',
+        restoredStateDir: resolve(flags['target-dir']),
+        recoveryEpochId: res.recoveryState.recoveryEpochId,
+        roleSpec: {
+          port: config.port,
+          path: config.path,
+          bindHost: config.host,
+          auth: config.auth,
+          browserAuth: config.browserAuth,
+          heartbeatTimeoutMs: config.heartbeatTimeoutMs,
+          providerPolicy: config.providerPolicy,
+          state: { path: '/var/lib/aperture-gateway/gateway-state.json', policy: config.state?.policy, machineId: config.state?.machineId },
+          artifactStoreDir: res.paths.artifactStoreDir ? '/var/lib/aperture-gateway/artifacts' : false,
+          engine: typeof flags.engine === 'string' ? flags.engine : (suiteOverlays.containerPolicy?.preferredEngine || 'auto'),
+          allowedEngines: suiteOverlays.containerPolicy?.allowedEngines || undefined,
+          replace: parseStrictBoolFlag(flags.replace, 'replace'),
+        },
+      });
+      if (gateway.healthz?.recovery?.recoveryEpochId !== res.recoveryState.recoveryEpochId
+        || gateway.healthz.recovery.interactiveReady !== true) throw new Error('Gateway health check did not confirm the restored recovery epoch');
+      report(gateway);
       return;
     }
 
     if (sub === 'inspect-backup') {
       const archiveArg = positional[2] || (typeof flags.archive === 'string' ? flags.archive : null);
       if (!archiveArg) throw new Error('Usage: gantry gateway inspect-backup <archive>');
-      const { header } = inspectBackupEnvelopeHeader(readFileSync(resolve(archiveArg)));
+      const { header } = inspectBackupFileHeader(resolve(archiveArg));
       console.log(JSON.stringify({ ok: true, header }, null, 2));
       return;
     }

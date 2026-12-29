@@ -104,6 +104,7 @@ describe('gantry fleet manager, Bastion, carriers, and state contracts', () => {
   assert.ok(files['modules/state-contract.mjs']);
   assert.ok(files['modules/gateway/cli.mjs']);
   assert.ok(files['modules/gateway/server.mjs']);
+  assert.ok(files['modules/session-logging/catalog.mjs']);
   assert.ok(files['modules/gateway/state-store.mjs']);
   const h1 = computeGatewayRoleConfigHash({
     containerName: 'aperture-gateway',
@@ -280,6 +281,9 @@ describe('gantry fleet manager, Bastion, carriers, and state contracts', () => {
 
   test('Gantry declarative Bridge and Chamber OCI satellite deployment', () => {
     const bridgeFiles = collectSatelliteBuildFiles('bridge');
+    for (const kind of ['bridge', 'chamber', 'search', 'chronicle']) {
+      assert.ok(collectSatelliteBuildFiles(kind)['modules/session-logging/catalog.mjs'], `${kind} build context must include Session Logging`);
+    }
     assert.ok(bridgeFiles['Containerfile']);
     assert.ok(bridgeFiles['modules/state-contract.mjs']);
     assert.ok(bridgeFiles['modules/bridge/cli.mjs']);

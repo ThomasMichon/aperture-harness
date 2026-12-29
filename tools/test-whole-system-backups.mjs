@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { after, describe, test } from 'node:test';
-import { spawn, spawnSync } from 'node:child_process';
-import { once } from 'node:events';
+import { spawnSync } from 'node:child_process';
+import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { openArtifactStore } from '../modules/gateway/artifact-store.mjs';
 import { openWorkingWiki } from '../modules/gateway/working-wiki.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
@@ -14,12 +14,14 @@ import { createGatewayStateStore } from '../modules/gateway/state-store.mjs';
 import { dispatchStateRpc } from '../modules/gateway/state-service.mjs';
 import { openRelationalGatewayStore } from '../modules/gateway/pg-state-store.mjs';
 import { openSessionLogCatalog } from '../modules/session-logging/catalog.mjs';
-import { ingestSessionSourceDelta, loadSourceCursor } from '../modules/session-logging/ingest.mjs';
+import { ingestSessionSourceDelta, isTerminalBoundaryAccounted, loadSourceCursor, markSourceTerminal } from '../modules/session-logging/ingest.mjs';
+import { main as runGantry } from '../modules/gantry/cli.mjs';
 import {
   createWholeSystemBackup,
   decryptBackupEnvelope,
   encryptBackupEnvelope,
   inspectBackupEnvelopeHeader,
+  inspectBackupFileHeader,
   reconcileRestoredGateway,
   restoreWholeSystemBackup,
   resumeRestoredAutonomy,
@@ -124,7 +126,7 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
         'task-auto-1': {
           taskId: 'task-auto-1',
           title: 'Merged upstream PR',
-          autopilot: true,
+          kind: 'review',
           status: 'queued',
           repo: 'example/app',
           prNumber: 101,
@@ -133,7 +135,7 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
         'task-auto-2': {
           taskId: 'task-auto-2',
           title: 'Diverged post-backup PR',
-          autopilot: true,
+          kind: 'task',
           status: 'queued',
           repo: 'example/app',
           prNumber: 102,
@@ -191,7 +193,10 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
         {
           kind: 'object-store',
           uploadFn: async (rec) => {
-            uploadedReceipts.push({ archiveId: rec.archiveId, sha256: rec.sha256, bytes: rec.envelope.length });
+            let bytes = 0;
+            for await (const chunk of rec.openStream()) bytes += chunk.length;
+            assert.equal(bytes, rec.sizeBytes);
+            uploadedReceipts.push({ archiveId: rec.archiveId, sha256: rec.sha256, bytes });
             return { etag: rec.sha256.slice(0, 12) };
           },
         },
@@ -827,6 +832,110 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     assert.deepEqual(readdirSync(dir), ['unreadable.apbk']);
   });
 
+  test('[os-boundary] corrupt newer archives cannot evict complete backups, and unlimited sinks skip existing archives', async (t) => {
+    const dir = makeTmp('sink-integrity-');
+    const backupKey = randomBytes(32);
+    const fixture = (archiveId, createdAt) => encryptBackupEnvelope({}, { archiveId, createdAt, backupKey }).envelope;
+    const newer = fixture('truncated', '2026-01-04T00:00:00Z');
+    const truncatedPath = join(dir, 'truncated.apbk');
+    writeFileSync(truncatedPath, newer);
+    truncateSync(truncatedPath, inspectBackupFileHeader(truncatedPath).headerEnd);
+    newer[newer.length - 1] ^= 1;
+    writeFileSync(join(dir, 'damaged.apbk'), newer);
+    const archiveId = 'complete';
+    const envelope = fixture(archiveId, '2026-01-03T00:00:00Z');
+    const [kept] = await shipBackupToSinks({ archiveId, envelope, sinks: [{ dir, maxArchives: 1 }] });
+    assert.equal(kept.retained, true);
+    assert.deepEqual(readdirSync(dir).sort(), ['complete.apbk', 'damaged.apbk', 'truncated.apbk']);
+    const fs = createRequire(import.meta.url)('node:fs');
+    const scan = t.mock.method(fs, 'readdirSync');
+    syncBuiltinESMExports();
+    try {
+      const [unlimited] = await shipBackupToSinks({ archiveId, envelope, sinks: [{ dir }] });
+      assert.deepEqual(unlimited.pruned, []);
+      assert.equal(scan.mock.calls.filter(({ arguments: [path] }) => path === dir).length, 0);
+    } finally {
+      scan.mock.restore();
+      syncBuiltinESMExports();
+    }
+  });
+
+  test('[os-boundary] file-backed archives stream raw payloads across chunk boundaries and reject truncation before restore', async () => {
+    const dir = makeTmp('packed-archive-');
+    const backupKey = randomBytes(32);
+    const sinkDir = join(dir, 'sync');
+    mkdirSync(sinkDir);
+    const outputPath = join(sinkDir, 'multi-chunk.apbk');
+    const artifactStoreDir = join(dir, 'artifacts');
+    const data = randomBytes(2 * 1024 * 1024 + 7);
+    const store = openArtifactStore(artifactStoreDir);
+    const { sha256 } = store.put(data, { scopeKey: 'default', retentionClass: 'non-regenerable' });
+    store.close();
+    const packed = await createWholeSystemBackup({
+      backupKey, outputPath, artifactStoreDir,
+      async withConsistentCut(cut) {
+        await cut();
+        assert.deepEqual(readdirSync(sinkDir), [], 'Plaintext staging must not enter the output directory');
+      },
+    });
+    assert.equal(packed.envelope, undefined);
+    const { header, headerEnd } = inspectBackupFileHeader(outputPath);
+    assert.equal(header.formatVersion, 2);
+    assert.ok(header.ciphertextBytes >= data.length && header.ciphertextBytes < data.length + 4096);
+    assert.equal(packed.archiveBytes, headerEnd + header.ciphertextBytes);
+    const restored = await restoreWholeSystemBackup({ archivePath: outputPath, backupKey, targetDir: join(dir, 'restored') });
+    const restoredStore = openArtifactStore(restored.paths.artifactStoreDir);
+    try { assert.deepEqual(restoredStore.get(sha256).data, data); }
+    finally { restoredStore.close(); }
+    truncateSync(outputPath, packed.archiveBytes - 1);
+    const targetDir = join(dir, 'truncated');
+    await assert.rejects(restoreWholeSystemBackup({ archivePath: outputPath, backupKey, targetDir }), /truncated archive/iu);
+    assert.equal(existsSync(targetDir), false);
+  });
+
+  test('[os-boundary] offline backup reclaims expired writer locks but rejects a live Hub', async () => {
+    const dir = makeTmp('backup-offline-lock-');
+    const statePath = join(dir, 'gateway-state.json');
+    writeFileSync(statePath, '{"schemaVersion":1}');
+    const lockPath = `${statePath}.lock`;
+    const options = { backupKey: randomBytes(32), tier1: { statePath } };
+    writeFileSync(lockPath, JSON.stringify({ ownerId: 'live', expiresAtMs: Date.now() + 60_000 }));
+    await assert.rejects(createWholeSystemBackup(options), /locked by active writer/iu);
+    writeFileSync(lockPath, JSON.stringify({ ownerId: 'crashed', expiresAtMs: 1 }));
+    assert.equal((await createWholeSystemBackup(options)).manifest.tier1.backendKind, 'json');
+    assert.equal(existsSync(lockPath), false);
+  });
+
+  test('[os-boundary] overwrite clears a prior resume marker, but unknown Git cleanliness still needs triage', async () => {
+    const dir = makeTmp('restore-prior-resume-');
+    const backupKey = randomBytes(32);
+    const { envelope } = await createWholeSystemBackup({ backupKey, tier1: { snapshot: {
+      schemaVersion: 1,
+      assets: { work: { assetId: 'work', kind: 'worktree', machineId: 'worker-a', path: '/workspace/app', branch: 'dev', headSha: 'abcd1234' } },
+      tasks: { repair: { taskId: 'repair', kind: 'maintenance', status: 'queued', payload: { repo: 'example/app', prNumber: 7 } } },
+    } } });
+    const targetDir = join(dir, 'restored');
+    const restoreOpts = { backupKey, archiveBuffer: envelope, targetDir };
+    await restoreWholeSystemBackup(restoreOpts);
+    const marker = join(targetDir, '.resume-transition.json');
+    writeFileSync(marker, '{"status":"committing"}');
+    const { paths } = await restoreWholeSystemBackup({ ...restoreOpts, allowOverwrite: true });
+    assert.equal(existsSync(marker), false);
+    const rec = {
+      recoveryStatePath: paths.recoveryStatePath,
+      verifyPriorGatewayFenced: async () => ({ stoppedOrFenced: true, grantsRevoked: true }),
+      probeForgeState: async () => ({ state: 'closed' }),
+    };
+    const probe = { machineId: 'worker-a', path: '/workspace/app', branch: 'dev', headSha: 'abcd1234' };
+    const unresolved = await reconcileRestoredGateway({ ...rec, probeHostDisk: async () => [probe] });
+    assert.ok(unresolved.recoveryState.triageDeltas.some(d => d.kind === 'disk-cleanliness-unavailable'));
+    assert.equal(unresolved.recoveryState.externalRefs[0].status, 'skipped-closed');
+    await assert.rejects(resumeRestoredAutonomy(rec), /unresolved post-backup delta/iu);
+    await reconcileRestoredGateway({ ...rec, probeHostDisk: async () => [{ ...probe, dirty: false }] });
+    assert.equal((await resumeRestoredAutonomy(rec)).resumed, true);
+    assert.equal(JSON.parse(readFileSync(paths.tier1Path, 'utf8')).tasks.repair.status, 'skipped-on-recovery');
+  });
+
   test('[os-boundary] replays default Session Logging spool batches under fractional policy before publishing their cursors', async () => {
     const dir = makeTmp('restore-spool-');
     const nowMs = Date.parse('2026-12-29T12:00:00Z');
@@ -843,6 +952,8 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     })).join('\n') + '\n');
     const sealed = ingestSessionSourceDelta({ spoolDir, sourceId: 'source', sourcePath, nowMs });
     assert.equal(sealed.recordCount, 3);
+    markSourceTerminal({ spoolDir, sourceId: 'source', sourcePath });
+    assert.equal(isTerminalBoundaryAccounted(spoolDir, 'source', 'default', { includePendingSpool: false }), false);
     const options = { backupKey, sessionLogDbPath, nowMs };
     const short = await createWholeSystemBackup({ ...options, sessionLogRetentionDays: 0.5 });
     assert.equal(short.manifest.sessionLogging.retentionDays, 0.5);
@@ -858,7 +969,9 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
       try {
         assert.deepEqual(restoredCatalog.prepare('SELECT session_id FROM events').all().map(r => r.session_id), ['live']);
       } finally { restoredCatalog.close(); }
-      assert.deepEqual(loadSourceCursor(restored.paths.sessionLogSpoolDir, 'source'), loadSourceCursor(spoolDir, 'source'));
+      const cursor = loadSourceCursor(restored.paths.sessionLogSpoolDir, 'source');
+      assert.ok(cursor.acknowledgedThroughOffset > 0);
+      assert.equal(isTerminalBoundaryAccounted(restored.paths.sessionLogSpoolDir, 'source', 'default', { includePendingSpool: false }), true);
       assert.deepEqual(readdirSync(restored.paths.sessionLogBatchesDir), []);
     }
     const cutting = createWholeSystemBackup(options);
@@ -894,7 +1007,7 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     const backupKey = randomBytes(32);
     const sqlitePath = join(dir, 'source.sqlite');
     const source = await openRelationalGatewayStore({ sqlitePath });
-    await source.putRecord('tasks', 'queued', { taskId: 'queued', status: 'queued', payload: { autopilot: true } });
+    await source.putRecord('tasks', 'queued', { taskId: 'queued', kind: 'maintenance', status: 'queued' });
     await source.close();
     const targetDir = join(dir, 'restored');
     const sessionLogDbPath = join(dir, 'catalog.sqlite');
@@ -1031,7 +1144,7 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     } finally { live.close(); }
   });
 
-  test('[os-boundary] Gantry starts the restored Gateway with its recovery document before reporting readiness', { timeout: 20_000 }, async () => {
+  test('[os-boundary] Gantry mounts restored state through the OCI deployer and requires matching recovery health', async (t) => {
     const dir = makeTmp('restore-launch-');
     const backupKey = randomBytes(32).toString('hex');
     const archivePath = join(dir, 'source.apbk');
@@ -1039,34 +1152,38 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     const configPath = join(dir, 'gateway-hub.json');
     writeFileSync(keyPath, backupKey);
     const tokens = { [randomBytes(32).toString('hex')]: { principal: 'operator', roles: ['admin'] } };
-    writeFileSync(configPath, JSON.stringify({ port: 0, auth: { scheme: 'static-tokens', tokens } }));
+    writeFileSync(configPath, JSON.stringify({ port: 8798, auth: { scheme: 'static-tokens', tokens } }));
     await createWholeSystemBackup({ backupKey, outputPath: archivePath, tier1: { snapshot: { schemaVersion: 1 } } });
-    const child = spawn(process.execPath, [
-      join(process.cwd(), 'modules', 'gantry', 'cli.mjs'), 'gateway', 'restore', archivePath,
-      '--key-file', keyPath, '--target-dir', join(dir, 'restored'), '--gateway-config', configPath,
-    ], { stdio: ['ignore', 'pipe', 'pipe'] });
-    const exited = once(child, 'exit');
-    try {
-      let stderr = '';
-      child.stderr.on('data', data => { stderr += data; });
-      const ready = await Promise.race([
-        new Promise(resolve => {
-          let stdout = '';
-          child.stdout.on('data', data => {
-            stdout += data;
-            try { resolve(JSON.parse(stdout)); } catch { /* Wait for the rest of the JSON report. */ }
-          });
-        }),
-        exited.then(([code]) => { throw new Error(`Gateway exited before readiness (${code}): ${stderr}`); }),
-      ]);
-      assert.equal(ready.recoveryState.gatewayStarted, true);
-      assert.equal(ready.recoveryState.interactiveReady, true);
-      const health = await (await fetch(`http://127.0.0.1:${ready.gateway.port}/healthz`)).json();
-      assert.equal(health.recovery.unattendedAutonomyPaused, true);
-      assert.equal(health.recovery.mode, 'safe-start-recovery');
-    } finally {
-      child.kill();
-      await exited;
-    }
+    const targetDir = join(dir, 'restored');
+    const args = ['gateway', 'restore', archivePath, '--key-file', keyPath, '--target-dir', targetDir,
+      '--gateway-config', configPath, '--engine', 'podman'];
+    let healthy = false;
+    const driver = {
+      id: 'local', ensure: () => ({ event: 'ready' }),
+      exec(_machine, { stdinText, pythonScript }) {
+        const deployment = JSON.parse(stdinText);
+        assert.match(pythonScript, /payload\.get\("restoredStateDir"\)/u);
+        assert.equal(deployment.restoredStateDir, targetDir);
+        assert.equal(deployment.engine, 'podman');
+        const config = JSON.parse(deployment.hubConfigJson);
+        assert.equal(config.state.path, '/var/lib/aperture-gateway/gateway-state.json');
+        assert.equal(config.recoveryStatePath, '/var/lib/aperture-gateway/recovery-state.json');
+        assert.equal(config.artifactStoreDir, undefined);
+        const saved = JSON.parse(readFileSync(join(targetDir, 'recovery-state.json'), 'utf8'));
+        assert.equal(saved.recoveryEpochId, deployment.recoveryEpochId);
+        assert.equal(saved.tier1Path, 'gateway-state.json');
+        const recovery = { recoveryEpochId: healthy ? saved.recoveryEpochId : 'wrong', interactiveReady: true };
+        return { status: 0, stdout: JSON.stringify({ healthz: { recovery } }) };
+      },
+    };
+    const output = t.mock.method(console, 'log', () => {});
+    const opts = { drivers: new Map([['local', driver]]), platform: 'linux' };
+    await assert.rejects(runGantry(args, opts), /health check did not confirm/iu);
+    assert.equal(output.mock.callCount(), 0);
+    healthy = true;
+    await runGantry([...args, '--allow-overwrite'], opts);
+    const ready = JSON.parse(output.mock.calls[0].arguments[0]);
+    assert.equal(ready.recoveryState.gatewayStarted, true);
+    assert.equal(ready.recoveryState.interactiveReady, true);
   });
 });

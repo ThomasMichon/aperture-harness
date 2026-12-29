@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes, randomInt, randomUUID } from 'node:crypto';
 import {
-  chmodSync, closeSync, copyFileSync, existsSync, fsyncSync, mkdirSync, mkdtempSync,
+  chmodSync, closeSync, copyFileSync, createReadStream, existsSync, fsyncSync, mkdirSync, mkdtempSync,
   openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync,
 } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
@@ -10,8 +10,13 @@ import { gunzipSync, gzipSync } from 'node:zlib';
 import { openArtifactStore } from './artifact-store.mjs';
 import { openWorkingWiki } from './working-wiki.mjs';
 import { acquireGatewayFileLock, assertNoInterruptedRestore } from './state-store.mjs';
-import { readTaskDispatch } from './state-work.mjs';
+import { isInteractiveRecoveryTask, readTaskDispatch } from './state-work.mjs';
 import { openSessionLogCatalog } from '../session-logging/catalog.mjs';
+import { acknowledgeBatchReceipt } from '../session-logging/ingest.mjs';
+import {
+  decodePackedIndex, describeSource, encodePackedIndex, fileSource, MAX_PACKED_BYTES,
+  readExact, readSource, visitSource, writeAll, writeSource,
+} from './backup-stream.mjs';
 
 let cachedDatabaseSync = null;
 async function getDatabaseSync() {
@@ -42,6 +47,8 @@ const SAFE_ARCHIVE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
 const SHA256_RE = /^[0-9a-f]{64}$/u;
 const MAX_ARCHIVE_HEADER_BYTES = 64 * 1024;
 const MAX_ARCHIVE_PAYLOAD_BYTES = 512 * 1024 * 1024;
+const PACKED_VERSION = 2;
+const PACKED_HEADER_BYTES = 4096;
 const AUTHORITY_INC_GAP = 1000;
 const positiveDays = value => Number.isFinite(value) && value > 0;
 
@@ -99,11 +106,11 @@ function iterateCollection(collection) {
 }
 
 function recoverTask(task, taskId, pausedAutopilotItems, openExternalRefs) {
-  const { autopilot, repo, prNumber, targetRef, expectedHeadSha } = readTaskDispatch(task);
+  const { repo, prNumber, targetRef, expectedHeadSha } = readTaskDispatch(task);
   let changed = Boolean(task.lease || task.claim);
   if (task.lease) task.lease = null;
   if (task.claim) task.claim = null;
-  if (autopilot && ['queued', 'running', 'claimed', 'waiting'].includes(task.status)) {
+  if (!isInteractiveRecoveryTask(task) && ['queued', 'running', 'claimed', 'waiting'].includes(task.status)) {
     task.status = 'paused-for-recovery';
     changed = true;
     pausedAutopilotItems.push({ taskId, title: task.title || taskId, repo, prNumber, targetRef });
@@ -213,7 +220,7 @@ async function readSqliteTier1Incarnation(sqliteBytes) {
   const stageDir = mkdtempSync(join(tmpdir(), 'apbk-t1-inc-'));
   const tmpFile = join(stageDir, 't1.sqlite');
   try {
-    writeFileSync(tmpFile, sqliteBytes);
+    writeSource(tmpFile, sqliteBytes);
     const db = new DatabaseSync(tmpFile, { readOnly: true });
     let maxInc = 1;
     try {
@@ -428,7 +435,7 @@ export function encryptBackupEnvelope(bundleObj, {
 /**
  * Inspects ONLY the unencrypted outer routing header of an `.apbk` archive without decrypting it.
  */
-export function inspectBackupEnvelopeHeader(envelopeBuf) {
+function headerEndFromPrefix(envelopeBuf) {
   if (!Buffer.isBuffer(envelopeBuf) || envelopeBuf.length < ARCHIVE_MAGIC.length + 4) {
     throw new Error('Invalid backup archive: truncated envelope');
   }
@@ -439,8 +446,12 @@ export function inspectBackupEnvelopeHeader(envelopeBuf) {
   if (headerLen === 0 || headerLen > MAX_ARCHIVE_HEADER_BYTES) {
     throw new Error(`Invalid backup archive header length: ${headerLen}`);
   }
+  return ARCHIVE_MAGIC.length + 4 + headerLen;
+}
+
+export function inspectBackupEnvelopeHeader(envelopeBuf) {
   const headerStart = ARCHIVE_MAGIC.length + 4;
-  const headerEnd = headerStart + headerLen;
+  const headerEnd = headerEndFromPrefix(envelopeBuf);
   if (envelopeBuf.length < headerEnd) {
     throw new Error('Invalid backup archive: header truncated');
   }
@@ -450,8 +461,11 @@ export function inspectBackupEnvelopeHeader(envelopeBuf) {
   } catch {
     throw new Error('Invalid backup archive: malformed JSON outer header');
   }
-  if (header?.formatVersion !== BACKUP_ARCHIVE_FORMAT_VERSION) {
+  if (![BACKUP_ARCHIVE_FORMAT_VERSION, PACKED_VERSION].includes(header?.formatVersion)) {
     throw new Error(`Unsupported backup archive formatVersion: ${String(header?.formatVersion)}`);
+  }
+  if (header.compression !== (header.formatVersion === PACKED_VERSION ? 'none' : 'gzip')) {
+    throw new Error('Unsupported backup archive compression');
   }
   if (header.cipher !== 'aes-256-gcm' || header.kdf !== 'hkdf-sha256') {
     throw new Error(`Unsupported backup cipher/kdf: ${String(header.cipher)}/${String(header.kdf)}`);
@@ -460,15 +474,25 @@ export function inspectBackupEnvelopeHeader(envelopeBuf) {
   return { header, ciphertext };
 }
 
-/**
- * Decrypts and authenticates an `.apbk` backup archive using a Vault backup key (or async resolver).
- * Fails closed on any ciphertext tampering, header AAD mismatch, or wrong key.
- */
-export async function decryptBackupEnvelope(envelopeBuf, { backupKey = null, resolveBackupKey = null } = {}) {
-  const { header, ciphertext } = inspectBackupEnvelopeHeader(envelopeBuf);
-  if (ciphertext.length !== header.ciphertextBytes || sha256Hex(ciphertext) !== header.ciphertextSha256) {
+export function inspectBackupFileHeader(path) {
+  const fd = openSync(path, 'r');
+  try {
+    const headerEnd = headerEndFromPrefix(readExact(fd, ARCHIVE_MAGIC.length + 4, 0));
+    return { header: inspectBackupEnvelopeHeader(readExact(fd, headerEnd, 0)).header, headerEnd };
+  } finally { closeSync(fd); }
+}
+
+function verifiedCiphertext(path, { header, headerEnd } = inspectBackupFileHeader(path)) {
+  const payload = fileSource(path, headerEnd, statSync(path).size - headerEnd);
+  const limit = header.formatVersion === PACKED_VERSION ? MAX_PACKED_BYTES : MAX_ARCHIVE_PAYLOAD_BYTES;
+  if (payload.size <= 0 || payload.size > limit || payload.size !== header.ciphertextBytes
+    || describeSource(payload).sha256 !== header.ciphertextSha256) {
     throw new Error('Backup archive ciphertext checksum mismatch (corrupt or truncated archive)');
   }
+  return payload;
+}
+
+async function createBackupDecipher(header, { backupKey = null, resolveBackupKey = null }) {
   const rawKey = typeof resolveBackupKey === 'function' ? await resolveBackupKey(header.keyId) : backupKey;
   const masterKey = normalizeBackupKey(rawKey);
   const salt = Buffer.from(header.saltB64, 'base64');
@@ -490,29 +514,133 @@ export async function decryptBackupEnvelope(envelopeBuf, { backupKey = null, res
     ivB64: header.ivB64,
   };
   const derivedKey = deriveArchiveKey(masterKey, salt, header.keyId);
+  const decipher = createDecipheriv('aes-256-gcm', derivedKey, iv);
+  decipher.setAAD(Buffer.from(JSON.stringify(aadHeader), 'utf8'));
+  decipher.setAuthTag(authTag);
+  return decipher;
+}
+
+function bundleFromPacked(input, materialize = false) {
+  const { manifest, entries } = decodePackedIndex(input);
+  const payloads = Object.create(null);
+  for (const [name, source] of entries) {
+    const split = name.indexOf('/');
+    const key = split === -1 ? name : name.slice(0, split);
+    const value = materialize ? readSource(source).toString('base64') : source;
+    if (split === -1) payloads[key] = value;
+    else (payloads[key] ??= Object.create(null))[name.slice(split + 1)] = value;
+  }
+  return { manifest, payloads };
+}
+
+export async function decryptBackupEnvelope(envelopeBuf, keyOptions = {}) {
+  const { header, ciphertext } = inspectBackupEnvelopeHeader(envelopeBuf);
+  if (ciphertext.length !== header.ciphertextBytes || sha256Hex(ciphertext) !== header.ciphertextSha256) {
+    throw new Error('Backup archive ciphertext checksum mismatch (corrupt or truncated archive)');
+  }
+  const decipher = await createBackupDecipher(header, keyOptions);
   let compressed;
   try {
-    const decipher = createDecipheriv('aes-256-gcm', derivedKey, iv);
-    decipher.setAAD(Buffer.from(JSON.stringify(aadHeader), 'utf8'));
-    decipher.setAuthTag(authTag);
     compressed = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
   } catch {
     throw new Error('Backup archive authentication/decryption failed (wrong Vault key or tampered archive)');
   }
 
-  const plain = gunzipSync(compressed, { maxOutputLength: MAX_ARCHIVE_PAYLOAD_BYTES });
-  const bundle = JSON.parse(plain.toString('utf8'));
+  const bundle = header.formatVersion === PACKED_VERSION
+    ? bundleFromPacked(compressed, true)
+    : JSON.parse(gunzipSync(compressed, { maxOutputLength: MAX_ARCHIVE_PAYLOAD_BYTES }).toString('utf8'));
   return { header, bundle };
 }
 
-async function readConsistentSqliteSnapshotBytes(dbPath) {
+async function openBackupBundle(path, keyOptions) {
+  const parsed = inspectBackupFileHeader(path);
+  if (parsed.header.formatVersion !== PACKED_VERSION) {
+    if (statSync(path).size > MAX_ARCHIVE_PAYLOAD_BYTES + parsed.headerEnd) throw new Error('Legacy backup archive exceeds its size limit');
+    return decryptBackupEnvelope(readSource(fileSource(path)), keyOptions);
+  }
+  const { header } = parsed;
+  const decipher = await createBackupDecipher(header, keyOptions);
+  const payload = fileSource(path, parsed.headerEnd, statSync(path).size - parsed.headerEnd);
+  if (payload.size <= 0 || payload.size > MAX_PACKED_BYTES || payload.size !== header.ciphertextBytes) {
+    throw new Error('Backup archive ciphertext checksum mismatch (corrupt or truncated archive)');
+  }
+  const temp = mkdtempSync(join(tmpdir(), 'apbk-decode-'));
+  const cleanup = () => rmSync(temp, { recursive: true, force: true });
+  const plain = join(temp, 'payload');
+  try {
+    const fd = openSync(plain, 'wx', 0o600);
+    try {
+      const hash = createHash('sha256');
+      visitSource(payload, bytes => { hash.update(bytes); writeAll(fd, decipher.update(bytes)); });
+      if (hash.digest('hex') !== header.ciphertextSha256) throw new Error('Backup archive ciphertext checksum mismatch (corrupt or truncated archive)');
+      try { writeAll(fd, decipher.final()); }
+      catch { throw new Error('Backup archive authentication/decryption failed (wrong Vault key or tampered archive)'); }
+    } finally { closeSync(fd); }
+    return { header, bundle: bundleFromPacked(plain), cleanup };
+  } catch (err) {
+    cleanup();
+    throw err;
+  }
+}
+
+function packBackupFile(path, bundle, { archiveId, createdAt, keyId, backupKey }) {
+  const salt = randomBytes(32);
+  const iv = randomBytes(12);
+  const aadHeader = {
+    formatVersion: PACKED_VERSION, archiveId, createdAt, keyId,
+    cipher: 'aes-256-gcm', kdf: 'hkdf-sha256', compression: 'none',
+    saltB64: salt.toString('base64'), ivB64: iv.toString('base64'),
+  };
+  const entries = Object.entries(bundle.payloads).flatMap(([name, payload]) => {
+    if (payload === null) return [];
+    if (Buffer.isBuffer(payload) || typeof payload.file === 'string') return [[name, payload]];
+    return Object.entries(payload).map(([key, source]) => [`${name}/${key}`, source]);
+  });
+  const index = encodePackedIndex(bundle.manifest, entries);
+  const cipher = createCipheriv('aes-256-gcm', deriveArchiveKey(backupKey, salt, keyId), iv);
+  cipher.setAAD(Buffer.from(JSON.stringify(aadHeader)));
+  const out = resolve(path);
+  ensurePrivateDir(dirname(out));
+  const part = `${out}.part-${randomUUID()}`;
+  const hash = createHash('sha256');
+  let size = 0;
+  try {
+    const fd = openSync(part, 'wx', 0o600);
+    try {
+      const prefix = Buffer.alloc(ARCHIVE_MAGIC.length + 4 + PACKED_HEADER_BYTES, 0x20);
+      ARCHIVE_MAGIC.copy(prefix);
+      prefix.writeUInt32BE(PACKED_HEADER_BYTES, ARCHIVE_MAGIC.length);
+      writeAll(fd, prefix);
+      const writeCiphertext = ciphertext => {
+        hash.update(ciphertext);
+        size += ciphertext.length;
+        writeAll(fd, ciphertext);
+      };
+      for (const source of [...index, ...entries.map(([, data]) => data)]) {
+        visitSource(source, bytes => writeCiphertext(cipher.update(bytes)));
+      }
+      writeCiphertext(cipher.final());
+      const header = Buffer.from(JSON.stringify({
+        ...aadHeader, authTagB64: cipher.getAuthTag().toString('base64'),
+        ciphertextSha256: hash.digest('hex'), ciphertextBytes: size,
+      }));
+      if (header.length > PACKED_HEADER_BYTES) throw new Error('Packed archive header is too large');
+      writeAll(fd, header, ARCHIVE_MAGIC.length + 4);
+      fsyncSync(fd);
+    } finally { closeSync(fd); }
+    renameSync(part, out);
+    return { path: out, ...describeSource(fileSource(out)) };
+  } finally { rmSync(part, { force: true }); }
+}
+
+async function readConsistentSqliteSnapshotBytes(dbPath, snapshotPath = null) {
   const DatabaseSync = await getDatabaseSync();
   const absPath = resolve(dbPath);
   if (!existsSync(absPath)) {
     throw new Error(`SQLite database not found for backup snapshot: ${absPath}`);
   }
-  const stageDir = mkdtempSync(join(dirname(absPath), '.apbk-sqlite-'));
-  const snapFile = join(stageDir, 'snapshot.sqlite');
+  const stageDir = snapshotPath ? null : mkdtempSync(join(dirname(absPath), '.apbk-sqlite-'));
+  const snapFile = snapshotPath || join(stageDir, 'snapshot.sqlite');
   try {
     const src = new DatabaseSync(absPath, { readOnly: true });
     try {
@@ -522,18 +650,18 @@ async function readConsistentSqliteSnapshotBytes(dbPath) {
     } finally {
       src.close();
     }
-    return readFileSync(snapFile);
+    return snapshotPath ? fileSource(snapFile) : readFileSync(snapFile);
   } finally {
-    try { rmSync(stageDir, { recursive: true, force: true }); } catch {}
+    if (stageDir) rmSync(stageDir, { recursive: true, force: true });
   }
 }
 
 async function readSessionLoggingMetadata(sqliteBytes) {
   const DatabaseSync = await getDatabaseSync();
   const stageDir = mkdtempSync(join(tmpdir(), 'apbk-sl-meta-'));
-  const tmpFile = join(stageDir, 'sl.sqlite');
+  const tmpFile = Buffer.isBuffer(sqliteBytes) ? join(stageDir, 'sl.sqlite') : sqliteBytes.file;
   try {
-    writeFileSync(tmpFile, sqliteBytes);
+    if (Buffer.isBuffer(sqliteBytes)) writeFileSync(tmpFile, sqliteBytes);
     const db = new DatabaseSync(tmpFile, { readOnly: true });
     try {
       const hasTable = (name) => Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name));
@@ -633,7 +761,7 @@ async function readArtifactRefsSnapshot(artifactStoreDir, hashSet, createdAt) {
   return refs;
 }
 
-function collectSafeRelativeFiles(rootDir, { maxFiles = 20_000 } = {}) {
+function collectSafeRelativeFiles(rootDir, { maxFiles = 20_000, store = null, fingerprintOnly = false } = {}) {
   const absRoot = resolve(rootDir);
   if (!existsSync(absRoot)) return [];
   const entries = [];
@@ -649,12 +777,13 @@ function collectSafeRelativeFiles(rootDir, { maxFiles = 20_000 } = {}) {
         if (entries.length >= maxFiles) {
           throw new Error(`Session Logging tree "${absRoot}" exceeds maximum archive file limit (${maxFiles}); refusing silently truncated backup`);
         }
-        const buf = readFileSync(full);
+        const source = fileSource(full);
+        const packed = store ? store(source) : null;
+        const data = packed || (fingerprintOnly ? source : readFileSync(full));
         entries.push({
           relPath: rel,
-          sizeBytes: buf.length,
-          sha256: sha256Hex(buf),
-          b64: buf.toString('base64'),
+          ...describeSource(data),
+          data: packed || (fingerprintOnly ? null : data.toString('base64')),
         });
       }
     }
@@ -733,17 +862,6 @@ export async function createWholeSystemBackup({
   const rawKey = typeof resolveBackupKey === 'function' ? await resolveBackupKey(safeKeyId) : backupKey;
   const masterKey = normalizeBackupKey(rawKey);
 
-  // Refuse uncoordinated live-writer snapshots when capturing Tier 1 JSON alongside other tiers
-  // (or when a live Gateway writer lock is held without a `withConsistentCut` coordinator).
-  if (tier1 && typeof tier1 === 'object' && (tier1.backendKind || 'json') === 'json' && tier1.statePath && typeof withConsistentCut !== 'function') {
-    const lockPath = `${resolve(tier1.statePath)}.lock`;
-    if (existsSync(lockPath)) {
-      throw new Error(
-        `Cannot take consistent whole-system backup while live Gateway writer holds "${lockPath}"; stop the writer or pass withConsistentCut`,
-      );
-    }
-  }
-
   // Reject explicitly configured but missing backup source paths instead of silently omitting tiers!
   if (artifactStoreDir && !existsSync(resolve(artifactStoreDir))) {
     throw new Error(`Configured Tier 2 artifactStoreDir not found: ${resolve(artifactStoreDir)}`);
@@ -770,6 +888,27 @@ export async function createWholeSystemBackup({
     );
   }
 
+  const packed = Boolean(outputPath || (Array.isArray(sinks) && sinks.length));
+  // Output may be a sync root. Only encrypted bytes may appear there.
+  const stage = packed ? mkdtempSync(join(tmpdir(), 'apbk-capture-')) : null;
+  let entryId = 0;
+  let stagedBytes = 0;
+  let jsonCutLock;
+  let lastRenewal = 0;
+  const nextStageFile = () => join(stage, `entry-${++entryId}`);
+  const store = source => {
+    if (jsonCutLock && Date.now() - lastRenewal >= 5000) {
+      jsonCutLock.assertOwnership();
+      lastRenewal = Date.now();
+    }
+    stagedBytes += Buffer.isBuffer(source) ? source.length : source.size;
+    if (stagedBytes > MAX_PACKED_BYTES) throw new Error('Whole-system backup exceeds the packed archive capacity');
+    const path = nextStageFile();
+    writeSource(path, source);
+    return fileSource(path);
+  };
+  const storeBytes = bytes => packed ? (Buffer.isBuffer(bytes) ? store(bytes) : bytes) : bytes.toString('base64');
+  try {
   let artStore = null;
   let artCutPre = null;
   let artCutPost = null;
@@ -831,7 +970,7 @@ export async function createWholeSystemBackup({
         }
       } else if (backendKind === 'sqlite') {
         if (!tier1.sqlitePath) throw new Error('Tier 1 sqlite backup requires sqlitePath');
-        bytes = await readConsistentSqliteSnapshotBytes(tier1.sqlitePath);
+        bytes = await readConsistentSqliteSnapshotBytes(tier1.sqlitePath, packed ? nextStageFile() : null);
       } else {
         if (typeof tier1.pgDumpFn !== 'function') {
           throw new Error('Tier 1 postgres backup requires pgDumpFn returning custom-format dump Buffer');
@@ -844,10 +983,9 @@ export async function createWholeSystemBackup({
         backendKind,
         schemaVersion,
         revision,
-        sizeBytes: bytes.length,
-        sha256: sha256Hex(bytes),
+        ...describeSource(bytes),
       };
-      tier1PayloadB64 = bytes.toString('base64');
+      tier1PayloadB64 = storeBytes(bytes);
     }
 
     // 3. Post-pin Tier 2 AFTER Tier 1 snapshot so any artifact written just before Tier 1 was read
@@ -889,7 +1027,7 @@ export async function createWholeSystemBackup({
           throw new Error(`Tier 2 artifact checksum mismatch during backup for ${hash}`);
         }
         objects.push({ sha256: hash, sizeBytes: blobBytes.length });
-        tier2BlobsB64[hash] = blobBytes.toString('base64');
+        tier2BlobsB64[hash] = storeBytes(blobBytes);
         totalBytes += blobBytes.length;
       }
       tier2Meta = {
@@ -912,15 +1050,16 @@ export async function createWholeSystemBackup({
         const bundlePath = join(stageDir, 'working-wiki.bundle');
         const bRes = wiki.createBundle(bundlePath);
         if (bRes.bundled) {
-          const bundleBytes = readFileSync(bundlePath);
+          const bundleBytes = packed ? store(fileSource(bundlePath)) : readFileSync(bundlePath);
+          const bundleData = describeSource(bundleBytes);
           tier3Meta = {
             included: true,
             headOid: bRes.headOid,
             branch: bRes.branch,
-            bundleSha256: sha256Hex(bundleBytes),
-            sizeBytes: bundleBytes.length,
+            bundleSha256: bundleData.sha256,
+            sizeBytes: bundleData.sizeBytes,
           };
-          tier3BundleB64 = bundleBytes.toString('base64');
+          tier3BundleB64 = storeBytes(bundleBytes);
         } else {
           tier3Meta = {
             included: true,
@@ -958,35 +1097,37 @@ export async function createWholeSystemBackup({
           throw new Error(`Configured sessionLogSpoolDir does not exist or is not a directory: ${absSpool}`);
         }
       }
-      const scan = (primary, legacy) => collectSafeRelativeFiles(
+      const scan = (primary, legacy, scanOptions) => collectSafeRelativeFiles(
         !sessionLogSpoolDir && !existsSync(dirname(primary)) ? legacy : primary,
+        scanOptions,
       );
-      const scanFiles = () => [
-        collectSafeRelativeFiles(resolvedBlobDir || join(dirname(slAbs), 'blobs')),
-        scan(resolvedCursorsDir, legacyCursorsDir),
-        scan(resolvedBatchesDir, legacyBatchesDir).filter(f => !f.relPath.includes('/') && f.relPath.endsWith('.json')),
+      const scanFiles = scanOptions => [
+        collectSafeRelativeFiles(resolvedBlobDir || join(dirname(slAbs), 'blobs'), scanOptions),
+        scan(resolvedCursorsDir, legacyCursorsDir, scanOptions),
+        scan(resolvedBatchesDir, legacyBatchesDir, scanOptions).filter(f => !f.relPath.includes('/') && f.relPath.endsWith('.json')),
       ];
       const fingerprint = (files) => JSON.stringify(files.map(group => group.map(f => [f.relPath, f.sha256])));
       // Bracket the catalog cut with filesystem scans, including paths that do not yet exist.
-      const beforeFiles = typeof withConsistentCut !== 'function' ? fingerprint(scanFiles()) : null;
-      const slBytes = await readConsistentSqliteSnapshotBytes(slAbs);
+      const beforeFiles = typeof withConsistentCut !== 'function' ? fingerprint(scanFiles({ fingerprintOnly: true })) : null;
+      const slBytes = await readConsistentSqliteSnapshotBytes(slAbs, packed ? nextStageFile() : null);
+      const slData = describeSource(slBytes);
       const parsedMeta = await readSessionLoggingMetadata(slBytes);
-      const capturedFiles = scanFiles();
+      const capturedFiles = scanFiles({ store: packed ? store : null });
       const [blobFiles, cursorFiles, batchFiles] = capturedFiles;
       if (beforeFiles !== null) {
-        const slPostBytes = await readConsistentSqliteSnapshotBytes(slAbs);
-        if (beforeFiles !== fingerprint(capturedFiles) || !slPostBytes.equals(slBytes)) {
+        const slPostBytes = await readConsistentSqliteSnapshotBytes(slAbs, packed ? nextStageFile() : null);
+        if (beforeFiles !== fingerprint(capturedFiles) || describeSource(slPostBytes).sha256 !== slData.sha256) {
           throw new Error(
             'Consistent cross-tier backup cut aborted: Session Logging files or catalog changed concurrently during snapshot; pause ingestion or pass withConsistentCut',
           );
         }
       }
-      sessionLogBlobsB64 = {};
-      sessionLogCursorsB64 = {};
-      sessionLogBatchesB64 = {};
-      for (const bf of blobFiles) sessionLogBlobsB64[bf.relPath] = bf.b64;
-      for (const cf of cursorFiles) sessionLogCursorsB64[cf.relPath] = cf.b64;
-      for (const sf of batchFiles) sessionLogBatchesB64[sf.relPath] = sf.b64;
+      sessionLogBlobsB64 = Object.create(null);
+      sessionLogCursorsB64 = Object.create(null);
+      sessionLogBatchesB64 = Object.create(null);
+      for (const bf of blobFiles) sessionLogBlobsB64[bf.relPath] = bf.data;
+      for (const cf of cursorFiles) sessionLogCursorsB64[cf.relPath] = cf.data;
+      for (const sf of batchFiles) sessionLogBatchesB64[sf.relPath] = sf.data;
       sessionLogMeta = {
         included: true,
         schemaVersion: parsedMeta.schemaVersion,
@@ -994,13 +1135,12 @@ export async function createWholeSystemBackup({
         eventCount: parsedMeta.eventCount,
         tombstones: parsedMeta.tombstones,
         watermarks: parsedMeta.watermarks,
-        sizeBytes: slBytes.length,
-        sha256: sha256Hex(slBytes),
+        ...slData,
         blobs: blobFiles.map(({ relPath, sizeBytes, sha256 }) => ({ relPath, sizeBytes, sha256 })),
         cursors: cursorFiles.map(({ relPath, sizeBytes, sha256 }) => ({ relPath, sizeBytes, sha256 })),
         batches: batchFiles.map(({ relPath, sizeBytes, sha256 }) => ({ relPath, sizeBytes, sha256 })),
       };
-      sessionLogSqliteB64 = slBytes.toString('base64');
+      sessionLogSqliteB64 = storeBytes(slBytes);
     }
 
     // 6. Verify Tier 1 file did not mutate mid-cut when running without an external coordinator!
@@ -1018,9 +1158,17 @@ export async function createWholeSystemBackup({
     if (typeof withConsistentCut === 'function') {
       await withConsistentCut(captureCut);
     } else {
+      if ((tier1?.backendKind || 'json') === 'json' && tier1?.statePath) {
+        const path = resolve(tier1.statePath);
+        assertNoInterruptedRestore(path);
+        jsonCutLock = acquireGatewayFileLock(path, { purpose: 'offline-backup', lockTtlMs: packed ? 300_000 : undefined });
+        assertNoInterruptedRestore(path);
+      }
       await captureCut();
+      jsonCutLock?.assertOwnership();
     }
   } finally {
+    jsonCutLock?.release();
     if (artStore) {
       try { artStore.unpin(pinIdPre); } catch {}
       try { artStore.unpin(pinIdPost); } catch {}
@@ -1053,33 +1201,34 @@ export async function createWholeSystemBackup({
     },
   };
 
-  const { envelope, header, envelopeSha256 } = encryptBackupEnvelope(bundle, {
+  const keyOptions = {
     archiveId,
     createdAt,
-    keyId,
+    keyId: safeKeyId,
     backupKey: masterKey,
-  });
-
-  let writtenPath = null;
-  if (outputPath) {
-    writtenPath = writeFilePrivateAtomic(outputPath, envelope);
-  }
+  };
+  const file = packed ? packBackupFile(outputPath || join(stage, 'archive.apbk'), bundle, keyOptions) : null;
+  const legacy = !file ? encryptBackupEnvelope(bundle, keyOptions) : null;
+  const envelopeSha256 = file?.sha256 || legacy.envelopeSha256;
 
   const sinkResults = Array.isArray(sinks) && sinks.length > 0
-    ? await shipBackupToSinks({ archiveId, envelope, envelopeSha256, createdAt, sinks, nowMs })
+    ? await shipBackupToSinks({ archiveId, envelopePath: file.path, envelopeSha256, createdAt, sinks, nowMs })
     : [];
 
   return {
     archiveId,
     createdAt,
-    keyId: header.keyId,
+    keyId: safeKeyId,
     envelopeSha256,
-    archiveBytes: envelope.length,
-    outputPath: writtenPath,
+    archiveBytes: file?.sizeBytes ?? legacy.envelope.length,
+    outputPath: outputPath ? file.path : null,
     manifest,
     sinks: sinkResults,
-    envelope: outputPath ? undefined : envelope,
+    envelope: legacy?.envelope,
   };
+  } finally {
+    if (stage) rmSync(stage, { recursive: true, force: true });
+  }
 }
 
 /**
@@ -1090,18 +1239,21 @@ export async function createWholeSystemBackup({
 export async function shipBackupToSinks({
   archiveId,
   envelope,
+  envelopePath = null,
   envelopeSha256 = null,
   createdAt = new Date().toISOString(),
   sinks = [],
   nowMs = Date.now(),
 } = {}) {
-  if (!Buffer.isBuffer(envelope) || envelope.length === 0) {
-    throw new Error('shipBackupToSinks requires a non-empty encrypted archive Buffer');
+  const source = envelopePath ? fileSource(resolve(envelopePath)) : Buffer.isBuffer(envelope) ? envelope : null;
+  if (!source || !(Buffer.isBuffer(source) ? source.length : source.size)) {
+    throw new Error('shipBackupToSinks requires a non-empty encrypted archive');
   }
   const safeId = archiveId !== undefined && archiveId !== null
     ? assertSafeArchiveId(archiveId)
     : `bk-${randomUUID()}`;
-  const expectedSha = envelopeSha256 || sha256Hex(envelope);
+  const expectedSha = envelopeSha256 || describeSource(source).sha256;
+  const size = Buffer.isBuffer(source) ? source.length : source.size;
   const results = [];
 
   for (const sink of sinks) {
@@ -1119,22 +1271,30 @@ export async function shipBackupToSinks({
       if (rel.startsWith('..') || isAbsolute(rel) || rel.includes('/') || rel.includes('\\')) {
         throw new Error(`Backup archive destination "${destPath}" escapes sink directory "${absDir}"`);
       }
-      writeFilePrivateAtomic(destPath, envelope);
-      const verifiedSha = sha256Hex(readFileSync(destPath));
-      if (verifiedSha !== expectedSha) {
-        throw new Error(`Off-host sink checksum mismatch after write to ${destPath}`);
+      const part = `${destPath}.part-${randomUUID()}`;
+      try {
+        writeSource(part, source);
+        if (describeSource(fileSource(part)).sha256 !== expectedSha) {
+          throw new Error(`Off-host sink checksum mismatch after write to ${destPath}`);
+        }
+        verifiedCiphertext(part);
+        renameSync(part, destPath);
+      } finally {
+        rmSync(part, { force: true });
       }
 
       // Ignore unreadable archives: retention cannot determine where they belong.
       const pruned = [];
       const maxArchives = Number.isInteger(sink.maxArchives) && sink.maxArchives >= 1 ? sink.maxArchives : null;
       const maxAgeDays = Number.isFinite(sink.maxAgeDays) && sink.maxAgeDays > 0 ? sink.maxAgeDays : null;
-      const files = readdirSync(absDir)
+      const files = maxArchives === null && maxAgeDays === null ? [] : readdirSync(absDir)
         .filter(f => f.endsWith('.apbk'))
         .map(f => {
           const full = join(absDir, f);
           try {
-            const { header } = inspectBackupEnvelopeHeader(readFileSync(full));
+            const parsed = inspectBackupFileHeader(full);
+            verifiedCiphertext(full, parsed);
+            const { header } = parsed;
             return { name: f, full, createdMs: Date.parse(header.createdAt) };
           } catch { return null; }
         })
@@ -1161,22 +1321,24 @@ export async function shipBackupToSinks({
         retained,
         destination: retained ? destPath : null,
         ...(retained ? {} : { prunedIncoming: true }),
-        sha256: verifiedSha,
-        bytes: envelope.length,
+        sha256: expectedSha,
+        bytes: size,
         pruned,
       });
     } else if (kind === 'object-store' || kind === 'custom') {
       if (typeof sink.uploadFn !== 'function') {
-        throw new Error(`Backup sink (${kind}) requires an uploadFn({ archiveId, fileName, envelope, sha256, createdAt })`);
+        throw new Error(`Backup sink (${kind}) requires an uploadFn({ archiveId, fileName, openStream, sha256, createdAt })`);
       }
       const receipt = await sink.uploadFn({
         archiveId: safeId,
         fileName: `${safeId}.apbk`,
         envelope,
+        ...(envelopePath ? { envelopePath, openStream: () => createReadStream(envelopePath) } : {}),
+        sizeBytes: size,
         sha256: expectedSha,
         createdAt,
       });
-      results.push({ kind, sha256: expectedSha, bytes: envelope.length, receipt: receipt ?? { uploaded: true } });
+      results.push({ kind, sha256: expectedSha, bytes: size, receipt: receipt ?? { uploaded: true } });
     } else {
       throw new Error(`Unsupported backup sink kind: "${kind}"`);
     }
@@ -1195,6 +1357,8 @@ function assertCleanTargetDir(abs, { allowOverwrite = false } = {}) {
   }
 }
 
+const payloadSource = payload => typeof payload === 'string' ? Buffer.from(payload, 'base64') : payload;
+
 function verifyRestoredBundleChecksums(bundle) {
   if (!bundle || typeof bundle !== 'object' || !bundle.manifest || !bundle.payloads) {
     throw new Error('Malformed backup archive bundle: missing manifest or payloads');
@@ -1203,64 +1367,28 @@ function verifyRestoredBundleChecksums(bundle) {
   if (manifest.schemaVersion > BACKUP_MANIFEST_SCHEMA_VERSION) {
     throw new Error(`Unsupported backup manifest schemaVersion ${manifest.schemaVersion}`);
   }
-  if (manifest.tier1) {
-    if (typeof payloads.tier1B64 !== 'string') throw new Error('Backup missing Tier 1 payload bytes');
-    const b = Buffer.from(payloads.tier1B64, 'base64');
-    if (b.length !== manifest.tier1.sizeBytes || sha256Hex(b) !== manifest.tier1.sha256) {
-      throw new Error('Tier 1 backup payload checksum verification failed');
-    }
-  }
+  const verify = (entry, payload, label) => {
+    if (payload === undefined || payload === null) throw new Error(`Backup missing ${label}`);
+    const { sizeBytes, sha256 } = describeSource(payloadSource(payload));
+    if (sizeBytes !== entry.sizeBytes || sha256 !== entry.sha256) throw new Error(`${label} checksum verification failed`);
+  };
+  if (manifest.tier1) verify(manifest.tier1, payloads.tier1B64, 'Tier 1 backup payload');
   if (manifest.tier2?.included) {
     const blobMap = payloads.tier2BlobsB64 || {};
     for (const obj of (manifest.tier2.objects || [])) {
       if (!SHA256_RE.test(obj.sha256)) throw new Error(`Invalid Tier 2 object hash in manifest: ${obj.sha256}`);
-      if (typeof blobMap[obj.sha256] !== 'string') {
-        throw new Error(`Missing Tier 2 artifact bytes in backup archive for ${obj.sha256}`);
-      }
-      const b = Buffer.from(blobMap[obj.sha256], 'base64');
-      if (b.length !== obj.sizeBytes || sha256Hex(b) !== obj.sha256) {
-        throw new Error(`Tier 2 artifact checksum mismatch before restore activation for ${obj.sha256}`);
-      }
+      verify(obj, blobMap[obj.sha256], `Tier 2 artifact ${obj.sha256}`);
     }
   }
   if (manifest.tier3?.included && !manifest.tier3.empty) {
-    if (typeof payloads.tier3BundleB64 !== 'string') throw new Error('Backup missing Tier 3 Working Wiki bundle bytes');
-    const b = Buffer.from(payloads.tier3BundleB64, 'base64');
-    if (b.length !== manifest.tier3.sizeBytes || sha256Hex(b) !== manifest.tier3.bundleSha256) {
-      throw new Error('Tier 3 Working Wiki bundle checksum verification failed');
-    }
+    verify({ ...manifest.tier3, sha256: manifest.tier3.bundleSha256 }, payloads.tier3BundleB64, 'Tier 3 Working Wiki bundle');
   }
   if (manifest.sessionLogging?.included) {
-    if (typeof payloads.sessionLogSqliteB64 !== 'string') throw new Error('Backup missing Session Logging catalog bytes');
-    const b = Buffer.from(payloads.sessionLogSqliteB64, 'base64');
-    if (b.length !== manifest.sessionLogging.sizeBytes || sha256Hex(b) !== manifest.sessionLogging.sha256) {
-      throw new Error('Session Logging catalog checksum verification failed');
-    }
-    const blobMap = payloads.sessionLogBlobsB64 || {};
-    for (const bf of (manifest.sessionLogging.blobs || [])) {
-      const b64 = blobMap[bf.relPath];
-      if (typeof b64 !== 'string') throw new Error(`Backup missing Session Logging blob: ${bf.relPath}`);
-      const buf = Buffer.from(b64, 'base64');
-      if (buf.length !== bf.sizeBytes || sha256Hex(buf) !== bf.sha256) {
-        throw new Error(`Session Logging blob checksum verification failed: ${bf.relPath}`);
-      }
-    }
-    const cursorMap = payloads.sessionLogCursorsB64 || {};
-    for (const cf of (manifest.sessionLogging.cursors || [])) {
-      const b64 = cursorMap[cf.relPath];
-      if (typeof b64 !== 'string') throw new Error(`Backup missing Session Logging cursor: ${cf.relPath}`);
-      const buf = Buffer.from(b64, 'base64');
-      if (buf.length !== cf.sizeBytes || sha256Hex(buf) !== cf.sha256) {
-        throw new Error(`Session Logging cursor checksum verification failed: ${cf.relPath}`);
-      }
-    }
-    const batchMap = payloads.sessionLogBatchesB64 || {};
-    for (const sf of (manifest.sessionLogging.batches || [])) {
-      const b64 = batchMap[sf.relPath];
-      if (typeof b64 !== 'string') throw new Error(`Backup missing Session Logging batch: ${sf.relPath}`);
-      const buf = Buffer.from(b64, 'base64');
-      if (buf.length !== sf.sizeBytes || sha256Hex(buf) !== sf.sha256) {
-        throw new Error(`Session Logging batch checksum verification failed: ${sf.relPath}`);
+    verify(manifest.sessionLogging, payloads.sessionLogSqliteB64, 'Session Logging catalog');
+    for (const [kind, key] of [['blob', 'Blobs'], ['cursor', 'Cursors'], ['batch', 'Batches']]) {
+      const data = payloads[`sessionLog${key}B64`] || {};
+      for (const item of (manifest.sessionLogging[`${kind}${kind === 'batch' ? 'es' : 's'}`] || [])) {
+        verify(item, data[item.relPath], `Session Logging ${kind}: ${item.relPath}`);
       }
     }
   }
@@ -1531,6 +1659,7 @@ async function applySafeStartToSqliteTier1(sqlitePath, {
           if (payload.machineId && payload.path) {
             trackedDiskAssets.push({
               assetId: payload.assetId || r.record_id,
+              kind: payload.kind || null,
               machineId: payload.machineId,
               path: payload.path,
               branch: payload.branch || null,
@@ -1714,9 +1843,27 @@ function finishRestoreJournal(targetDir, journalPath, journal) {
 export async function restoreWholeSystemBackup({
   archivePath = null,
   archiveBuffer = null,
-  targetDir,
   backupKey = null,
   resolveBackupKey = null,
+  ...options
+} = {}) {
+  if (!options.targetDir || typeof options.targetDir !== 'string') {
+    throw new Error('restoreWholeSystemBackup requires targetDir');
+  }
+  const keyOptions = { backupKey, resolveBackupKey };
+  const opened = Buffer.isBuffer(archiveBuffer) ? await decryptBackupEnvelope(archiveBuffer, keyOptions)
+    : archivePath ? await openBackupBundle(resolve(archivePath), keyOptions) : null;
+  if (!opened) throw new Error('restoreWholeSystemBackup requires archivePath or archiveBuffer');
+  try {
+    verifyRestoredBundleChecksums(opened.bundle);
+    return await restoreVerifiedWholeSystemBackup({ ...options, ...opened });
+  } finally { opened.cleanup?.(); }
+}
+
+async function restoreVerifiedWholeSystemBackup({
+  header,
+  bundle,
+  targetDir,
   pgRestoreFn = null,
   resolveInterruptedPostgresCommit = null,
   allowedTier1Backends = null,
@@ -1731,20 +1878,6 @@ export async function restoreWholeSystemBackup({
   maxCoalescedTicks = 1,
   nowMs = Date.now(),
 } = {}) {
-  if (!targetDir || typeof targetDir !== 'string') {
-    throw new Error('restoreWholeSystemBackup requires targetDir');
-  }
-  const envelopeBuf = Buffer.isBuffer(archiveBuffer)
-    ? archiveBuffer
-    : (archivePath ? readFileSync(resolve(archivePath)) : null);
-  if (!envelopeBuf) {
-    throw new Error('restoreWholeSystemBackup requires archivePath or archiveBuffer');
-  }
-
-  // 1. Decrypt, authenticate, and verify EVERY tier checksum BEFORE touching targetDir!
-  const { header, bundle } = await decryptBackupEnvelope(envelopeBuf, { backupKey, resolveBackupKey });
-  verifyRestoredBundleChecksums(bundle);
-
   const { manifest, payloads } = bundle;
   if (requireTier1 && !manifest.tier1) throw new Error('Starting a restored Gateway requires a Tier 1 backup');
   if (
@@ -1834,7 +1967,7 @@ export async function restoreWholeSystemBackup({
   let tier1ObservedIncarnation = 1;
   let parsedJsonTier1 = null;
   if (manifest.tier1?.backendKind === 'json') {
-    parsedJsonTier1 = JSON.parse(Buffer.from(payloads.tier1B64, 'base64').toString('utf8').replace(/^\uFEFF/u, ''));
+    parsedJsonTier1 = JSON.parse(readSource(payloadSource(payloads.tier1B64)).toString('utf8').replace(/^\uFEFF/u, ''));
     if (!parsedJsonTier1 || typeof parsedJsonTier1 !== 'object' || Array.isArray(parsedJsonTier1)) {
       throw new Error('Restored Tier 1 JSON payload is not a valid JSON object');
     }
@@ -1851,7 +1984,7 @@ export async function restoreWholeSystemBackup({
       tier1ObservedIncarnation = parsedJsonTier1.authorityIncarnation;
     }
   } else if (manifest.tier1?.backendKind === 'sqlite') {
-    tier1ObservedIncarnation = await readSqliteTier1Incarnation(Buffer.from(payloads.tier1B64, 'base64'));
+    tier1ObservedIncarnation = await readSqliteTier1Incarnation(payloadSource(payloads.tier1B64));
   }
   const restoredIncarnation = Math.max(
     Number.isInteger(manifest.authorityIncarnation) ? manifest.authorityIncarnation : 1,
@@ -1917,7 +2050,6 @@ export async function restoreWholeSystemBackup({
   //    normalizing array-backed JSON collections to ID-keyed maps for `state-store.mjs`, revoking restored
   //    claims/asset leases/attachments, and pausing unattended autonomy!
   if (manifest.tier1) {
-    const t1Bytes = Buffer.from(payloads.tier1B64, 'base64');
     if (manifest.tier1.backendKind === 'json') {
       const stateObj = parsedJsonTier1;
       stateObj.authorityIncarnation = freshAuthorityIncarnation;
@@ -1987,6 +2119,7 @@ export async function restoreWholeSystemBackup({
         if (a.machineId && a.path) {
           trackedDiskAssets.push({
             assetId: a.assetId || `${a.machineId}:${a.path}`,
+            kind: a.kind || null,
             machineId: a.machineId,
             path: a.path,
             branch: a.branch || null,
@@ -2019,7 +2152,7 @@ export async function restoreWholeSystemBackup({
         sidecarTargets: [`${tier1Out}-wal`, `${tier1Out}-shm`],
       });
       // Transform and validate inside a clean staged SQLite file BEFORE publishing!
-      writeFilePrivateAtomic(tier1Stage, t1Bytes);
+      writeSource(tier1Stage, payloadSource(payloads.tier1B64));
       const sqliteSafe = await applySafeStartToSqliteTier1(tier1Stage, {
         freshAuthorityIncarnation,
         recoveryEpochId,
@@ -2066,7 +2199,7 @@ export async function restoreWholeSystemBackup({
         refsByHash.get(r.sha256).push(r);
       }
       for (const obj of (manifest.tier2.objects || [])) {
-        const data = Buffer.from(blobMap[obj.sha256], 'base64');
+        const data = readSource(payloadSource(blobMap[obj.sha256]));
         const refs = refsByHash.get(obj.sha256)
           || (hasExplicitRefs ? [] : [{ scopeKey: 'default', mediaType: 'application/octet-stream', retentionClass: 'non-regenerable', expiresAt: null }]);
         let restoredAnyRef = false;
@@ -2118,7 +2251,7 @@ export async function restoreWholeSystemBackup({
       const stageBundleDir = mkdtempSync(join(absTarget, '.restore-wiki-bundle-'));
       try {
         const bundleFile = join(stageBundleDir, 'wiki.bundle');
-        writeFilePrivateAtomic(bundleFile, Buffer.from(payloads.tier3BundleB64, 'base64'));
+        writeSource(bundleFile, payloadSource(payloads.tier3BundleB64));
         runGit(['bundle', 'verify', bundleFile], { cwd: stageWikiDir });
         const headsOut = runGit(['bundle', 'list-heads', bundleFile], { cwd: stageWikiDir }).stdout.trim();
         const firstLine = headsOut.split(/\r?\n/u)[0] || '';
@@ -2161,7 +2294,7 @@ export async function restoreWholeSystemBackup({
           throw new Error(`Session Logging path escapes stage directory: ${safeRel}`);
         }
         ensurePrivateDir(dirname(dest));
-        writeFilePrivateAtomic(dest, Buffer.from(b64Map[f.relPath], 'base64'));
+        writeSource(dest, payloadSource(b64Map[f.relPath]));
       }
       return stageDir;
     };
@@ -2199,7 +2332,7 @@ export async function restoreWholeSystemBackup({
       const DatabaseSync = await getDatabaseSync();
       const slStage = join(absTarget, `.restore-sl-${randomBytes(4).toString('hex')}.sqlite`);
       stagedTempFiles.push(slStage);
-      writeFilePrivateAtomic(slStage, Buffer.from(payloads.sessionLogSqliteB64, 'base64'));
+      writeSource(slStage, payloadSource(payloads.sessionLogSqliteB64));
       const archivedRetentionDays = positiveDays(manifest.sessionLogging.retentionDays) ? manifest.sessionLogging.retentionDays : 90;
       const effectiveRetentionDays = positiveDays(effectiveRetentionEvidence.retentionDays)
         ? Math.min(effectiveRetentionEvidence.retentionDays, archivedRetentionDays)
@@ -2259,18 +2392,29 @@ export async function restoreWholeSystemBackup({
         db.close();
       }
       if (!quarantineReason) {
+        const spoolStage = join(absTarget, `.restore-sl-spool-${randomBytes(4).toString('hex')}`);
+        stagedTempFiles.push(spoolStage);
+        ensurePrivateDir(spoolStage);
+        for (const [kind, files] of [['cursors', payloads.sessionLogCursorsB64], ['batches', payloads.sessionLogBatchesB64]]) {
+          const stage = stageSafeFileTree(manifest.sessionLogging[kind] || [], files || {}, `sl-${kind}`);
+          if (stage) {
+            stagedTempFiles.push(stage);
+            renameSync(stage, join(spoolStage, kind));
+          } else ensurePrivateDir(join(spoolStage, kind));
+        }
         const rawBatchesMeta = Array.isArray(manifest.sessionLogging.batches) ? manifest.sessionLogging.batches : [];
         if (rawBatchesMeta.length > 0) {
           // Commit sealed deltas with their original receipt IDs before publishing their
           // cursors. The catalog applies current expiry, watermarks, and tombstones to replay.
           const catalog = openSessionLogCatalog(slStage, { retentionDays: effectiveRetentionDays });
           try {
-            const batches = rawBatchesMeta.map(({ relPath }) => JSON.parse(
-              Buffer.from(payloads.sessionLogBatchesB64[relPath], 'base64').toString('utf8'),
-            ));
-            batches.sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || ''))
-              || String(a.batchId).localeCompare(String(b.batchId)));
-            for (const batch of batches) catalog.compactBatch(batch, { nowMs });
+            for (const { relPath } of rawBatchesMeta) {
+              if (relPath.includes('/') || relPath.includes('\\')) throw new Error('Invalid sealed batch filename');
+              const batch = JSON.parse(readFileSync(join(spoolStage, 'batches', relPath), 'utf8'));
+              if (relPath !== `${batch.batchId}.json`) throw new Error('Sealed batch filename does not match its ID');
+              if (!catalog.compactBatch(batch, { nowMs }).accepted) throw new Error('Session Logging batch replay was not committed');
+              if (!acknowledgeBatchReceipt(spoolStage, batch.batchId).reclaimed) throw new Error('Session Logging batch receipt was not recorded');
+            }
           } finally {
             catalog.close();
           }
@@ -2325,14 +2469,6 @@ export async function restoreWholeSystemBackup({
         stagedPublications.push({ stagePath: blobsStage, targetPath: blobsOut, isDir: true });
         restoredPaths.sessionLogBlobDir = blobsOut;
 
-        const rawCursorsMeta = Array.isArray(manifest.sessionLogging.cursors) ? manifest.sessionLogging.cursors : [];
-        const cursorsStage = stageSafeFileTree(rawCursorsMeta, payloads.sessionLogCursorsB64 || {}, 'sl-cursors')
-          || (() => { const d = join(absTarget, `.restore-sl-cursors-${randomBytes(4).toString('hex')}`); ensurePrivateDir(d); return d; })();
-        stagedTempFiles.push(cursorsStage);
-        const spoolStage = join(absTarget, `.restore-sl-spool-${randomBytes(4).toString('hex')}`);
-        stagedTempFiles.push(spoolStage);
-        ensurePrivateDir(join(spoolStage, 'batches'));
-        renameSync(cursorsStage, join(spoolStage, 'cursors'));
         const spoolOut = join(absTarget, 'spool');
         stagedPublications.push({
           stagePath: spoolStage, targetPath: spoolOut, isDir: true,
@@ -2348,7 +2484,7 @@ export async function restoreWholeSystemBackup({
     if (quarantineReason) {
       const quarantinePath = join(absTarget, 'session-logging.quarantined.sqlite');
       const quarantineStage = join(absTarget, `.restore-sl-q-${randomBytes(4).toString('hex')}.sqlite`);
-      writeFilePrivateAtomic(quarantineStage, Buffer.from(payloads.sessionLogSqliteB64, 'base64'));
+      writeSource(quarantineStage, payloadSource(payloads.sessionLogSqliteB64));
       stagedPublications.push({
         stagePath: quarantineStage,
         targetPath: quarantinePath,
@@ -2367,7 +2503,7 @@ export async function restoreWholeSystemBackup({
   // Execute deferred PostgreSQL Tier 1 restore ONLY now that ALL filesystem tiers (Tier 2, Tier 3,
   // Session Logging) have been completely staged and validated!
   if (manifest.tier1 && manifest.tier1.backendKind === 'postgres') {
-    const t1Bytes = Buffer.from(payloads.tier1B64, 'base64');
+    const t1Bytes = readSource(payloadSource(payloads.tier1B64));
     const pgSafe = await pgRestoreFn(t1Bytes, {
       freshAuthorityIncarnation,
       recoveryEpochId,
@@ -2424,7 +2560,8 @@ export async function restoreWholeSystemBackup({
     rpoHuman: formatRpoHuman(rpoMs),
     restoredAuthorityIncarnation: restoredIncarnation,
     freshAuthorityIncarnation,
-    tier1Path: restoredPaths.tier1Path,
+    tier1Path: manifest.tier1?.backendKind === 'json' ? 'gateway-state.json'
+      : (manifest.tier1?.backendKind === 'sqlite' ? 'gateway-state.sqlite' : restoredPaths.tier1Path),
     tier1BackendKind: restoredPaths.tier1BackendKind,
     filesRestored: true,
     gatewayStarted: false,
@@ -2458,7 +2595,10 @@ export async function restoreWholeSystemBackup({
   };
   const recoveryStage = join(absTarget, `.restore-recovery-${randomBytes(4).toString('hex')}.json`);
   writeFilePrivateAtomic(recoveryStage, JSON.stringify(recoveryState, null, 2));
-  stagedPublications.push({ stagePath: recoveryStage, targetPath: recoveryPath });
+  stagedPublications.push({
+    stagePath: recoveryStage, targetPath: recoveryPath,
+    retireTargets: [join(absTarget, '.resume-transition.json')],
+  });
   restoredPaths.recoveryStatePath = recoveryPath;
 
   const swapTag = randomBytes(4).toString('hex');
@@ -2690,6 +2830,15 @@ export async function reconcileRestoredGateway({
             ? `Worktree on ${asset.machineId} switched branch ("${live.branch}" != "${asset.branch}") post-backup (${asset.path})`
             : `Worktree on ${asset.machineId} diverged post-backup (${asset.path})`,
         });
+      } else if ((asset.kind === 'worktree' || asset.kind === 'repo' || asset.headSha || asset.branch) && live.dirty !== false) {
+        asset.status = 'ambiguous-on-disk';
+        nextDiskDeltas.push({
+          deltaId: `disk-cleanliness-unavailable:${k}`,
+          scope: 'disk',
+          kind: 'disk-cleanliness-unavailable',
+          itemId: asset.assetId,
+          detail: `Git probe did not confirm a clean worktree on ${asset.machineId}: ${asset.path}`,
+        });
       } else {
         asset.status = 'reconciled-clean';
       }
@@ -2863,6 +3012,8 @@ export async function resumeRestoredAutonomy({
   let unpausedRoutines = 0;
   const skippedIncompatibleRecords = [];
   const SUPPORTED_RECORD_SCHEMA_VERSION = 1;
+  const tier1Path = state.tier1Path && state.tier1BackendKind !== 'postgres'
+    ? resolve(dirname(absPath), state.tier1Path) : state.tier1Path;
 
   const verifyCurrentRevision = () => {
     assertRecoveryOwnership();
@@ -2881,7 +3032,7 @@ export async function resumeRestoredAutonomy({
     renameSync(stagedRecoveryPath, absPath);
     recoveryPublished = true;
     const liveRes = await applyLiveResume({
-      state,
+      state: { ...state, tier1Path },
       skippedTaskIds: [...skippedTaskIds],
       coalesceMissedTicks,
       maxCoalescedTicks,
@@ -2907,17 +3058,17 @@ export async function resumeRestoredAutonomy({
     unpausedRoutines = Number(pgRes?.unpausedRoutines || 0);
     unpausedTasks = Number(pgRes?.unpausedTasks || 0);
     skippedMergedTasks = Number(pgRes?.skippedMergedTasks || 0);
-  } else if (state.tier1Path) {
-    if (!existsSync(state.tier1Path)) {
-      throw new Error(`Cannot resume restored autonomy: configured Tier 1 state file "${state.tier1Path}" is missing`);
+  } else if (tier1Path) {
+    if (!existsSync(tier1Path)) {
+      throw new Error(`Cannot resume restored autonomy: configured Tier 1 state file "${tier1Path}" is missing`);
     }
     if (state.tier1BackendKind === 'json') {
       // Acquire and hold the actual renewable Tier 1 writer lock across offline read -> mutate -> atomic write
       // so no Gateway Hub can start mid-resume and race with or overwrite the resumed file!
-      const resumeLock = acquireGatewayFileLock(state.tier1Path, { purpose: 'offline-json-resume' });
+      const resumeLock = acquireGatewayFileLock(tier1Path, { purpose: 'offline-json-resume' });
       const releaseResumeLock = resumeLock.release;
       try {
-      const stateObj = JSON.parse(readFileSync(state.tier1Path, 'utf8').replace(/^\uFEFF/u, ''));
+      const stateObj = JSON.parse(readFileSync(tier1Path, 'utf8').replace(/^\uFEFF/u, ''));
       // Require recoveryEpochId, authorityIdentity, AND authorityIncarnation to be PRESENT and EQUAL
       // so a stale recovery file can NEVER unpause a replaced or reinitialized JSON state file!
       if (!state.recoveryEpochId || !stateObj.recoveryEpochId || state.recoveryEpochId !== stateObj.recoveryEpochId) {
@@ -2965,7 +3116,7 @@ export async function resumeRestoredAutonomy({
       stateObj.recoveryAutonomyPaused = false;
       stateObj.revision = (Number.isInteger(stateObj.revision) ? stateObj.revision : 0) + 1;
       stateObj.updatedAt = resumeIso;
-      stagedTier1Path = `${state.tier1Path}.resume-${randomBytes(4).toString('hex')}.tmp`;
+      stagedTier1Path = `${tier1Path}.resume-${randomBytes(4).toString('hex')}.tmp`;
       writeFilePrivateAtomic(stagedTier1Path, JSON.stringify(stateObj, null, 2));
       verifyCurrentRevision();
       // Fence final JSON publication against writer-lock ownership under the reclaim mutex!
@@ -2974,18 +3125,18 @@ export async function resumeRestoredAutonomy({
       // if Tier 1 rename fails, catch restores recoveryBackupPath -> absPath so both remain paused!
       renameSync(stagedRecoveryPath, absPath);
       recoveryPublished = true;
-      renameSync(stagedTier1Path, state.tier1Path);
+      renameSync(stagedTier1Path, tier1Path);
       stagedTier1Path = null;
       } finally {
         releaseResumeLock();
       }
     } else if (state.tier1BackendKind === 'sqlite') {
       const DatabaseSync = await getDatabaseSync();
-      const gate = acquireGatewayFileLock(`${state.tier1Path}.restore`, { purpose: 'offline-sqlite-resume' });
+      const gate = acquireGatewayFileLock(`${tier1Path}.restore`, { purpose: 'offline-sqlite-resume' });
       let db;
       const nowIso = new Date(nowMs).toISOString();
       try {
-        db = new DatabaseSync(state.tier1Path);
+        db = new DatabaseSync(tier1Path);
         db.exec('BEGIN IMMEDIATE');
         assertSqliteWriterOffline(readSqliteWriter(db));
         // Verify `gateway_meta` inside the transaction matches the recovery document's incarnation,

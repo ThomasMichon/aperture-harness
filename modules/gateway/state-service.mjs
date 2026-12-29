@@ -1,5 +1,5 @@
 import { StateStoreError, createNdjsonLineParser, deriveAssetId } from './state-store.mjs';
-import { readTaskDispatch } from './state-work.mjs';
+import { isInteractiveRecoveryTask } from './state-work.mjs';
 
 export const GATEWAY_STATE_SERVICE = 'gateway-state';
 export const GATEWAY_STATE_PROTOCOL = 'gateway-state/1';
@@ -247,7 +247,7 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, { isAu
         const machineId = resolveTargetMachine(stateStore, params.machineId, actor, admin, policy);
         const repairAuthorized = Boolean(admin && params.operatorDirectedRepair === true);
         const targetTask = stateStore.getTask(params.taskId);
-        const interactiveAskAllowed = Boolean(targetTask && targetTask.kind === 'ask' && !readTaskDispatch(targetTask).autopilot);
+        const interactiveAskAllowed = Boolean(targetTask && isInteractiveRecoveryTask(targetTask));
         if (typeof isAutonomyPaused === 'function' && isAutonomyPaused() && !repairAuthorized && !interactiveAskAllowed) {
           throw new StateStoreError(
             'recovery-paused',

@@ -40,10 +40,12 @@ export function collectGatewayBuildFiles(gatewaySourceDir = defaultGatewaySource
   const files = {};
   files['Containerfile'] = readFileSync(join(srcDir, 'Containerfile'), 'utf8');
   files['modules/state-contract.mjs'] = readFileSync(stateContractPath, 'utf8');
-  for (const entry of readdirSync(srcDir, { withFileTypes: true })) {
-    if (!entry.isFile()) continue;
-    if (entry.name.endsWith('.mjs')) {
-      files[`modules/gateway/${entry.name}`] = readFileSync(join(srcDir, entry.name), 'utf8');
+  for (const [name, dir] of [['gateway', srcDir], ['session-logging', join(srcDir, '..', 'session-logging')]]) {
+    if (name !== 'gateway' && !files.Containerfile.includes(`COPY modules/${name} `)) continue;
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.isFile() && entry.name.endsWith('.mjs')) {
+        files[`modules/${name}/${entry.name}`] = readFileSync(join(dir, entry.name), 'utf8');
+      }
     }
   }
   return files;
@@ -144,6 +146,9 @@ def probe_healthz(p, timeout_s=3):
         with urllib.request.urlopen(url, timeout=timeout_s) as resp:
             body = json.loads(resp.read().decode("utf-8"))
             ok = resp.status == 200 and body.get("ok") is True and body.get("protocol") == "aperture-gw/1"
+            if payload.get("recoveryEpochId"):
+                recovery = body.get("recovery") or {}
+                ok = ok and recovery.get("interactiveReady") is True and recovery.get("recoveryEpochId") == payload["recoveryEpochId"]
             return ok, body
     except Exception as exc:
         return False, {"ok": False, "error": str(exc)}
@@ -252,11 +257,14 @@ create_args += [
     "-v", f"{cfg_path}:/etc/aperture-gateway/gateway-hub.json:ro",
 ]
 if payload.get("stateMount"):
-    state_dir = os.path.join(role_dir, "state")
+    state_dir = payload.get("restoredStateDir") or os.path.join(role_dir, "state")
+    if payload.get("restoredStateDir") and not os.path.isfile(os.path.join(state_dir, "recovery-state.json")):
+        raise RuntimeError("Restored Gateway recovery document is missing from its state mount")
     os.makedirs(state_dir, mode=0o700, exist_ok=True)
     os.makedirs(os.path.join(state_dir, "backups"), mode=0o700, exist_ok=True)
-    os.makedirs(os.path.join(state_dir, "artifacts"), mode=0o700, exist_ok=True)
-    os.makedirs(os.path.join(state_dir, "working-wiki.git"), mode=0o700, exist_ok=True)
+    if not payload.get("restoredStateDir"):
+        os.makedirs(os.path.join(state_dir, "artifacts"), mode=0o700, exist_ok=True)
+        os.makedirs(os.path.join(state_dir, "working-wiki.git"), mode=0o700, exist_ok=True)
     create_args += ["-v", f"{state_dir}:/var/lib/aperture-gateway:rw"]
 create_args += [image_id]
 
@@ -796,6 +804,8 @@ export function deployGatewayRole({
   namespace = 'default',
   gatewaySourceDir = defaultGatewaySourceDir(),
   dryRun = false,
+  restoredStateDir = null,
+  recoveryEpochId = null,
 }) {
   const ns = assertValidName(roleSpec.namespace || namespace || 'default', 'namespace');
   const roleId = assertValidName(roleSpec.id || 'gateway', 'role.id');
@@ -830,13 +840,18 @@ export function deployGatewayRole({
     artifactStoreDir: roleSpec.artifactStoreDir ?? null,
     providerPolicy: roleSpec.providerPolicy || null,
   });
+  if (restoredStateDir) {
+    if (driver.id !== 'local' || !recoveryEpochId) throw new Error('Restored Gateway deployment requires a local state mount and recovery epoch');
+    hubConfig.recoveryStatePath = `${GATEWAY_STATE_MOUNT_DIR}/recovery-state.json`;
+    if (roleSpec.browserAuth) hubConfig.browserAuth = roleSpec.browserAuth;
+  }
   const stateMount = Boolean(stateOpt) || Boolean(hubConfig.artifactStoreDir);
   const hubConfigJson = `${JSON.stringify(hubConfig, null, 2)}\n`;
   const configHash = computeGatewayRoleConfigHash({
     containerName,
     port,
     path: gwPath,
-    restart: `${restart}:${bindHost}:${ns}:${stateMount ? 'state' : 'nostate'}`,
+    restart: `${restart}:${bindHost}:${ns}:${stateMount ? 'state' : 'nostate'}${restoredStateDir ? `:${resolve(restoredStateDir)}:${recoveryEpochId}` : ''}`,
     hubConfigJson,
     files,
   });
@@ -871,6 +886,7 @@ export function deployGatewayRole({
     path: gwPath,
     restart,
     stateMount,
+    ...(restoredStateDir ? { restoredStateDir: resolve(restoredStateDir), recoveryEpochId } : {}),
     engine: roleSpec.engine || 'auto',
     allowedEngines: Array.isArray(roleSpec.allowedEngines) ? roleSpec.allowedEngines : ['podman', 'nerdctl', 'docker'],
     configHash,

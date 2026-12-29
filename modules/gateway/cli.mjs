@@ -185,7 +185,6 @@ export function waitForValidConfig({
   selectionFile = null,
   backupIntervalMs = 15_000,
   onRetired = null,
-  requireValid = false,
 }) {
   const tryLoad = () => {
     if (!cfgPath || !existsSync(cfgPath)) return { ok: false, reason: 'missing', detail: `Config not found: ${cfgPath}` };
@@ -202,7 +201,6 @@ export function waitForValidConfig({
 
   const immediate = tryLoad();
   if (immediate.ok) return Promise.resolve(immediate.config);
-  if (requireValid) return Promise.reject(new Error(immediate.detail));
 
   writePeerHeartbeat(runtimeDir, appId, generation, 'ready', { standby: true, reason: immediate.reason, detail: immediate.detail });
   console.log(JSON.stringify({ event: 'service-awaiting-config', appId, cfgPath, reason: immediate.reason, detail: immediate.detail }));
@@ -707,7 +705,7 @@ function buildVerifierFromConfig(authCfg) {
   throw new Error(`Unsupported auth scheme: ${authCfg.scheme}`);
 }
 
-export async function main(argv, { onListening = null } = {}) {
+export async function main(argv) {
   const { positional, flags } = parseArgs(argv);
   const [command] = positional;
   const dataDir = flags['data-dir'] || null;
@@ -744,7 +742,6 @@ export async function main(argv, { onListening = null } = {}) {
     while (!terminating) {
       const cfg = await waitForValidConfig({
         cfgPath,
-        requireValid: Boolean(onListening),
         runtimeDir,
         appId: 'gateway-hub',
         generation,
@@ -1083,7 +1080,7 @@ export async function main(argv, { onListening = null } = {}) {
         ...(stateStore ? { statePath: stateStore.statePath, stateSchemaVersion: stateStore.schemaVersion, stateStandby: stateStore.standby } : {}),
         ...(relationalStore ? { relationalDialect: relationalStore.dialect, relationalIncarnation: relationalStore.authorityIncarnation, relationalStandby } : {}),
       });
-      const listening = {
+      console.log(JSON.stringify({
         event: 'gateway-hub-listening',
         host: addr.address,
         port: addr.port,
@@ -1091,13 +1088,7 @@ export async function main(argv, { onListening = null } = {}) {
         healthzMode,
         ...(stateStore ? { statePath: stateStore.statePath, stateRevision: stateStore.revision, stateStandby: stateStore.standby } : {}),
         ...(relationalStore ? { relationalDialect: relationalStore.dialect, relationalIncarnation: relationalStore.authorityIncarnation, relationalStandby } : {}),
-      };
-      if (onListening) {
-        onListening(listening);
-        onListening = null;
-      } else {
-        console.log(JSON.stringify(listening));
-      }
+      }));
 
       await new Promise(resolveReload => {
         let done = false;
