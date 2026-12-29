@@ -1,0 +1,494 @@
+import { createHash, createHmac, pbkdf2Sync, randomBytes, timingSafeEqual } from 'node:crypto';
+import net from 'node:net';
+import tls from 'node:tls';
+
+// Zero-dependency PostgreSQL Wire Protocol v3.0 client for Node.js 22+.
+// Supports trust, cleartext, MD5, and SASL/SCRAM-SHA-256 authentication,
+// Simple Query, parameterized Extended Query (Parse/Bind/Execute/Sync),
+// transactions, and PostgreSQL session advisory locks.
+
+const PROTOCOL_VERSION_3_0 = 196608; // 0x00030000
+const SSL_REQUEST_CODE = 80877103;   // 0x04d2162f
+
+function sha256(buf) {
+  return createHash('sha256').update(buf).digest();
+}
+
+function hmacSha256(key, msg) {
+  return createHmac('sha256', key).update(msg).digest();
+}
+
+function xorBuffers(a, b) {
+  const out = Buffer.allocUnsafe(a.length);
+  for (let i = 0; i < a.length; i++) out[i] = a[i] ^ b[i];
+  return out;
+}
+
+function encodeCString(str) {
+  return Buffer.concat([Buffer.from(String(str), 'utf8'), Buffer.from([0])]);
+}
+
+function frameMessage(typeChar, payload) {
+  const body = payload || Buffer.alloc(0);
+  const len = 4 + body.length;
+  const buf = Buffer.allocUnsafe(1 + len);
+  buf[0] = typeChar.charCodeAt(0);
+  buf.writeInt32BE(len, 1);
+  if (body.length > 0) body.copy(buf, 5);
+  return buf;
+}
+
+function buildStartupPacket(params) {
+  const parts = [];
+  for (const [k, v] of Object.entries(params)) {
+    if (v === undefined || v === null) continue;
+    parts.push(encodeCString(k), encodeCString(v));
+  }
+  parts.push(Buffer.from([0]));
+  const body = Buffer.concat(parts);
+  const out = Buffer.allocUnsafe(8 + body.length);
+  out.writeInt32BE(8 + body.length, 0);
+  out.writeInt32BE(PROTOCOL_VERSION_3_0, 4);
+  body.copy(out, 8);
+  return out;
+}
+
+function parseErrorFields(payload) {
+  const fields = {};
+  let off = 0;
+  while (off < payload.length && payload[off] !== 0) {
+    const code = String.fromCharCode(payload[off++]);
+    const end = payload.indexOf(0, off);
+    if (end === -1) break;
+    fields[code] = payload.subarray(off, end).toString('utf8');
+    off = end + 1;
+  }
+  return fields;
+}
+
+function parseRowDescription(payload) {
+  const count = payload.readInt16BE(0);
+  const cols = [];
+  let off = 2;
+  for (let i = 0; i < count; i++) {
+    const end = payload.indexOf(0, off);
+    const name = payload.subarray(off, end).toString('utf8');
+    off = end + 1;
+    // tableOid(4) + attrNum(2) + typeOid(4) + typeSize(2) + typeMod(4) + formatCode(2) = 18 bytes
+    const typeOid = payload.readInt32BE(off + 6);
+    off += 18;
+    cols.push({ name, typeOid });
+  }
+  return cols;
+}
+
+function decodePgValue(text, typeOid) {
+  if (text === null) return null;
+  // Common PostgreSQL built-in OIDs: bool(16), int2(21), int4(23), float4(700), float8(701), json(114), jsonb(3802)
+  if (typeOid === 16) return text === 't' || text === 'true';
+  if (typeOid === 21 || typeOid === 23) return Number.parseInt(text, 10);
+  if (typeOid === 700 || typeOid === 701) return Number.parseFloat(text);
+  if (typeOid === 20) {
+    const n = Number(text);
+    return Number.isSafeInteger(n) ? n : text;
+  }
+  if (typeOid === 114 || typeOid === 3802) {
+    try { return JSON.parse(text); } catch { return text; }
+  }
+  return text;
+}
+
+function parseDataRow(payload, cols) {
+  const count = payload.readInt16BE(0);
+  let off = 2;
+  const row = {};
+  for (let i = 0; i < count; i++) {
+    const len = payload.readInt32BE(off);
+    off += 4;
+    let rawVal = null;
+    if (len >= 0) {
+      rawVal = payload.subarray(off, off + len).toString('utf8');
+      off += len;
+    }
+    const col = cols[i] || { name: `col_${i}`, typeOid: 25 };
+    row[col.name] = decodePgValue(rawVal, col.typeOid);
+  }
+  return row;
+}
+
+function parseScramAttrs(str) {
+  const out = {};
+  for (const part of str.split(',')) {
+    const eq = part.indexOf('=');
+    if (eq > 0) out[part.slice(0, eq)] = part.slice(eq + 1);
+  }
+  return out;
+}
+
+function encodeParamValue(val) {
+  if (val === undefined || val === null) return null;
+  if (typeof val === 'boolean') return Buffer.from(val ? 't' : 'f', 'utf8');
+  if (typeof val === 'number' || typeof val === 'bigint') return Buffer.from(String(val), 'utf8');
+  if (typeof val === 'string') return Buffer.from(val, 'utf8');
+  if (Buffer.isBuffer(val)) return Buffer.from(`\\x${val.toString('hex')}`, 'utf8');
+  return Buffer.from(JSON.stringify(val), 'utf8');
+}
+
+export function parsePgConnectionUrl(dsn) {
+  const u = new URL(dsn);
+  if (u.protocol !== 'postgres:' && u.protocol !== 'postgresql:') {
+    throw new Error(`Unsupported PostgreSQL URL scheme: ${u.protocol}`);
+  }
+  const database = u.pathname.replace(/^\//u, '') || 'postgres';
+  const user = decodeURIComponent(u.username || 'postgres');
+  const password = u.password ? decodeURIComponent(u.password) : '';
+  const host = u.hostname || '127.0.0.1';
+  const port = u.port ? Number.parseInt(u.port, 10) : 5432;
+  const sslMode = u.searchParams.get('sslmode') || 'disable';
+  return {
+    host,
+    port,
+    database,
+    user,
+    password,
+    tls: sslMode === 'require' || sslMode === 'verify-full' || sslMode === 'verify-ca',
+    rejectUnauthorized: sslMode === 'verify-full' || sslMode === 'verify-ca',
+    displayUrl: `postgresql://${user}@${host}:${port}/${database}`,
+  };
+}
+
+export class PgWireError extends Error {
+  constructor(fields) {
+    const msg = fields.M || 'PostgreSQL error';
+    super(msg);
+    this.name = 'PgWireError';
+    this.code = fields.C || null;
+    this.severity = fields.S || null;
+    this.detail = fields.D || null;
+    this.hint = fields.H || null;
+  }
+}
+
+export async function createPgWireClient({
+  dsn = null,
+  host = '127.0.0.1',
+  port = 5432,
+  socketPath = null,
+  database = 'aperture',
+  user = 'aperture',
+  password = '',
+  useTls = false,
+  rejectUnauthorized = true,
+  connectTimeoutMs = 10_000,
+  queryTimeoutMs = 30_000,
+} = {}) {
+  const cfg = dsn ? parsePgConnectionUrl(dsn) : {
+    host,
+    port,
+    database,
+    user,
+    password,
+    tls: useTls,
+    rejectUnauthorized,
+    displayUrl: socketPath ? `postgresql://${user}@unix/${database}` : `postgresql://${user}@${host}:${port}/${database}`,
+  };
+
+  let sock = await new Promise((resolveConn, rejectConn) => {
+    const s = socketPath ? net.createConnection({ path: socketPath }) : net.createConnection({ host: cfg.host, port: cfg.port });
+    const timer = setTimeout(() => {
+      s.destroy();
+      rejectConn(new Error(`PostgreSQL connect timeout (${connectTimeoutMs} ms) to ${cfg.displayUrl}`));
+    }, connectTimeoutMs);
+    timer.unref();
+    s.once('connect', () => { clearTimeout(timer); resolveConn(s); });
+    s.once('error', (err) => { clearTimeout(timer); rejectConn(err); });
+  });
+
+  if (cfg.tls && !socketPath) {
+    const sslReq = Buffer.allocUnsafe(8);
+    sslReq.writeInt32BE(8, 0);
+    sslReq.writeInt32BE(SSL_REQUEST_CODE, 4);
+    const replyByte = await new Promise((resolveByte, rejectByte) => {
+      const onData = (chunk) => { sock.off('error', onErr); resolveByte(chunk[0]); };
+      const onErr = (err) => { sock.off('data', onData); rejectByte(err); };
+      sock.once('data', onData);
+      sock.once('error', onErr);
+      sock.write(sslReq);
+    });
+    if (replyByte !== 0x53 /* 'S' */) {
+      sock.destroy();
+      throw new Error(`PostgreSQL server at ${cfg.displayUrl} refused TLS upgrade`);
+    }
+    sock = await new Promise((resolveTls, rejectTls) => {
+      const t = tls.connect({ socket: sock, servername: cfg.host, rejectUnauthorized: cfg.rejectUnauthorized });
+      t.once('secureConnect', () => resolveTls(t));
+      t.once('error', rejectTls);
+    });
+  }
+
+  let rxBuf = Buffer.alloc(0);
+  const waiters = [];
+  let closed = false;
+  let fatalErr = null;
+
+  function drainMessages() {
+    while (waiters.length > 0 && rxBuf.length >= 5) {
+      const type = String.fromCharCode(rxBuf[0]);
+      const len = rxBuf.readInt32BE(1);
+      if (len < 4) {
+        fatalErr = new Error(`Malformed PostgreSQL frame length: ${len}`);
+        break;
+      }
+      const total = 1 + len;
+      if (rxBuf.length < total) break;
+      const payload = Buffer.from(rxBuf.subarray(5, total));
+      rxBuf = rxBuf.subarray(total);
+      const w = waiters.shift();
+      w.resolve({ type, payload });
+    }
+    if (fatalErr) {
+      while (waiters.length > 0) waiters.shift().reject(fatalErr);
+    }
+  }
+
+  sock.on('data', (chunk) => {
+    rxBuf = rxBuf.length > 0 ? Buffer.concat([rxBuf, chunk]) : chunk;
+    drainMessages();
+  });
+  sock.on('error', (err) => {
+    fatalErr = err;
+    while (waiters.length > 0) waiters.shift().reject(err);
+  });
+  sock.on('close', () => {
+    closed = true;
+    const err = fatalErr || new Error('PostgreSQL connection closed');
+    while (waiters.length > 0) waiters.shift().reject(err);
+  });
+
+  function nextMessage(timeoutMs = queryTimeoutMs) {
+    if (fatalErr) return Promise.reject(fatalErr);
+    if (rxBuf.length >= 5) {
+      const len = rxBuf.readInt32BE(1);
+      if (rxBuf.length >= 1 + len) {
+        const type = String.fromCharCode(rxBuf[0]);
+        const payload = Buffer.from(rxBuf.subarray(5, 1 + len));
+        rxBuf = rxBuf.subarray(1 + len);
+        return Promise.resolve({ type, payload });
+      }
+    }
+    if (closed) return Promise.reject(new Error('PostgreSQL connection closed'));
+    return new Promise((res, rej) => {
+      const timer = setTimeout(() => {
+        const idx = waiters.findIndex(w => w.resolve === wrappedResolve);
+        if (idx >= 0) waiters.splice(idx, 1);
+        rej(new Error(`PostgreSQL response timeout (${timeoutMs} ms)`));
+      }, timeoutMs);
+      timer.unref();
+      const wrappedResolve = (m) => { clearTimeout(timer); res(m); };
+      const wrappedReject = (e) => { clearTimeout(timer); rej(e); };
+      waiters.push({ resolve: wrappedResolve, reject: wrappedReject });
+    });
+  }
+
+  // Startup & authentication handshake.
+  sock.write(buildStartupPacket({ user: cfg.user, database: cfg.database, client_encoding: 'UTF8' }));
+  let scramState = null;
+
+  while (true) {
+    const msg = await nextMessage(connectTimeoutMs);
+    if (msg.type === 'E') {
+      sock.destroy();
+      throw new PgWireError(parseErrorFields(msg.payload));
+    }
+    if (msg.type === 'R') {
+      const authCode = msg.payload.readInt32BE(0);
+      if (authCode === 0) continue; // AuthenticationOk
+      if (authCode === 3) {
+        // CleartextPassword
+        sock.write(frameMessage('p', encodeCString(cfg.password)));
+      } else if (authCode === 5) {
+        // MD5Password
+        const salt = msg.payload.subarray(4, 8);
+        const inner = createHash('md5').update(`${cfg.password}${cfg.user}`, 'utf8').digest('hex');
+        const outer = createHash('md5').update(Buffer.concat([Buffer.from(inner, 'utf8'), salt])).digest('hex');
+        sock.write(frameMessage('p', encodeCString(`md5${outer}`)));
+      } else if (authCode === 10) {
+        // AuthenticationSASL (SCRAM-SHA-256)
+        const mechs = msg.payload.subarray(4).toString('utf8').split('\0').filter(Boolean);
+        if (!mechs.includes('SCRAM-SHA-256')) {
+          sock.destroy();
+          throw new Error(`Unsupported PostgreSQL SASL mechanisms: ${mechs.join(', ')}`);
+        }
+        const clientNonce = randomBytes(18).toString('base64');
+        const clientFirstBare = `n=,r=${clientNonce}`;
+        const clientFirst = `n,,${clientFirstBare}`;
+        scramState = { clientNonce, clientFirstBare };
+        const mechBuf = encodeCString('SCRAM-SHA-256');
+        const firstBuf = Buffer.from(clientFirst, 'utf8');
+        const lenBuf = Buffer.allocUnsafe(4);
+        lenBuf.writeInt32BE(firstBuf.length, 0);
+        sock.write(frameMessage('p', Buffer.concat([mechBuf, lenBuf, firstBuf])));
+      } else if (authCode === 11 && scramState) {
+        // AuthenticationSASLContinue
+        const serverFirst = msg.payload.subarray(4).toString('utf8');
+        const attrs = parseScramAttrs(serverFirst);
+        if (!attrs.r || !attrs.r.startsWith(scramState.clientNonce)) {
+          sock.destroy();
+          throw new Error('SCRAM-SHA-256 server nonce mismatch');
+        }
+        const salt = Buffer.from(attrs.s, 'base64');
+        const iter = Number.parseInt(attrs.i, 10);
+        if (!Number.isInteger(iter) || iter < 1) {
+          sock.destroy();
+          throw new Error('Invalid SCRAM-SHA-256 iteration count');
+        }
+        const saltedPassword = pbkdf2Sync(cfg.password, salt, iter, 32, 'sha256');
+        const clientKey = hmacSha256(saltedPassword, 'Client Key');
+        const storedKey = sha256(clientKey);
+        const serverKey = hmacSha256(saltedPassword, 'Server Key');
+        const clientFinalWithoutProof = `c=biws,r=${attrs.r}`;
+        const authMessage = `${scramState.clientFirstBare},${serverFirst},${clientFinalWithoutProof}`;
+        const clientSig = hmacSha256(storedKey, authMessage);
+        const clientProof = xorBuffers(clientKey, clientSig).toString('base64');
+        scramState.expectedServerSig = hmacSha256(serverKey, authMessage);
+        const clientFinal = `${clientFinalWithoutProof},p=${clientProof}`;
+        sock.write(frameMessage('p', Buffer.from(clientFinal, 'utf8')));
+      } else if (authCode === 12 && scramState) {
+        // AuthenticationSASLFinal — verify server signature in constant time.
+        const serverFinal = msg.payload.subarray(4).toString('utf8');
+        const attrs = parseScramAttrs(serverFinal);
+        const gotSig = attrs.v ? Buffer.from(attrs.v, 'base64') : Buffer.alloc(0);
+        if (gotSig.length !== scramState.expectedServerSig.length || !timingSafeEqual(gotSig, scramState.expectedServerSig)) {
+          sock.destroy();
+          throw new Error('SCRAM-SHA-256 server signature verification failed');
+        }
+      } else {
+        sock.destroy();
+        throw new Error(`Unsupported PostgreSQL authentication method code: ${authCode}`);
+      }
+    } else if (msg.type === 'Z') {
+      break; // ReadyForQuery
+    }
+    // Ignore ParameterStatus ('S'), BackendKeyData ('K'), NoticeResponse ('N').
+  }
+
+  // Serialize queries strictly on a single connection.
+  let queueTail = Promise.resolve();
+  function enqueue(fn) {
+    const run = queueTail.then(fn, fn);
+    queueTail = run.catch(() => {});
+    return run;
+  }
+
+  function execSimple(sql) {
+    return enqueue(async () => {
+      sock.write(frameMessage('Q', encodeCString(sql)));
+      let cols = [];
+      const rows = [];
+      let errObj = null;
+      while (true) {
+        const msg = await nextMessage();
+        if (msg.type === 'T') cols = parseRowDescription(msg.payload);
+        else if (msg.type === 'D') rows.push(parseDataRow(msg.payload, cols));
+        else if (msg.type === 'E') errObj = new PgWireError(parseErrorFields(msg.payload));
+        else if (msg.type === 'Z') break;
+      }
+      if (errObj) throw errObj;
+      return { rows };
+    });
+  }
+
+  function query(sql, params = []) {
+    if (!params || params.length === 0) return execSimple(sql);
+    return enqueue(async () => {
+      // Parse (unnamed stmt) + Bind (unnamed portal, text params) + Describe portal + Execute + Sync
+      const parseBody = Buffer.concat([encodeCString(''), encodeCString(sql), Buffer.from([0, 0])]);
+      const paramCountBuf = Buffer.allocUnsafe(2);
+      paramCountBuf.writeInt16BE(params.length, 0);
+      const paramParts = [encodeCString(''), encodeCString(''), Buffer.from([0, 0]), paramCountBuf];
+      for (const p of params) {
+        const encoded = encodeParamValue(p);
+        const lenBuf = Buffer.allocUnsafe(4);
+        if (encoded === null) {
+          lenBuf.writeInt32BE(-1, 0);
+          paramParts.push(lenBuf);
+        } else {
+          lenBuf.writeInt32BE(encoded.length, 0);
+          paramParts.push(lenBuf, encoded);
+        }
+      }
+      // Result column format codes: 0 (all text)
+      paramParts.push(Buffer.from([0, 0]));
+      const bindBody = Buffer.concat(paramParts);
+      const describeBody = Buffer.concat([Buffer.from('P', 'ascii'), encodeCString('')]);
+      const executeBody = Buffer.concat([encodeCString(''), Buffer.from([0, 0, 0, 0])]);
+
+      sock.write(Buffer.concat([
+        frameMessage('P', parseBody),
+        frameMessage('B', bindBody),
+        frameMessage('D', describeBody),
+        frameMessage('E', executeBody),
+        frameMessage('S', Buffer.alloc(0)),
+      ]));
+
+      let cols = [];
+      const rows = [];
+      let errObj = null;
+      while (true) {
+        const msg = await nextMessage();
+        if (msg.type === 'T') cols = parseRowDescription(msg.payload);
+        else if (msg.type === 'D') rows.push(parseDataRow(msg.payload, cols));
+        else if (msg.type === 'E') errObj = new PgWireError(parseErrorFields(msg.payload));
+        else if (msg.type === 'Z') break;
+      }
+      if (errObj) throw errObj;
+      return { rows };
+    });
+  }
+
+  async function queryOne(sql, params = []) {
+    const res = await query(sql, params);
+    return res.rows[0] || null;
+  }
+
+  async function transaction(fn) {
+    await execSimple('BEGIN');
+    try {
+      const result = await fn({ exec: execSimple, query, queryOne });
+      await execSimple('COMMIT');
+      return result;
+    } catch (err) {
+      try { await execSimple('ROLLBACK'); } catch { /* Best-effort rollback. */ }
+      throw err;
+    }
+  }
+
+  async function tryAdvisoryLock(lockKey) {
+    const row = await queryOne('SELECT pg_try_advisory_lock($1) AS locked', [BigInt(lockKey)]);
+    return Boolean(row?.locked);
+  }
+
+  async function unlockAdvisoryLock(lockKey) {
+    const row = await queryOne('SELECT pg_advisory_unlock($1) AS unlocked', [BigInt(lockKey)]);
+    return Boolean(row?.unlocked);
+  }
+
+  async function close() {
+    if (closed) return;
+    closed = true;
+    try { sock.write(frameMessage('X', Buffer.alloc(0))); } catch { /* Ignore write error on close. */ }
+    sock.end();
+  }
+
+  return {
+    dialect: 'postgres',
+    displayUrl: cfg.displayUrl,
+    exec: execSimple,
+    query,
+    queryOne,
+    transaction,
+    tryAdvisoryLock,
+    unlockAdvisoryLock,
+    close,
+  };
+}
