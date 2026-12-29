@@ -35,10 +35,14 @@ export function buildTelemetryPodSpec({
   grafanaDatasourcesFile = null,
   metricsRetentionDays = 90,
   logsRetentionDays = 30,
-  logsMaxDiskGiB = 10,
+  fleetMaxDiskGiB = 10,
+  metricsMaxDiskGiB = 3,
+  logsMaxDiskGiB = 6,
+  grafanaMaxDiskGiB = 1,
   grafanaBindHost = '127.0.0.1',
   grafanaPort = 3000,
   grafanaUsernsMode = 'keep-id:uid=472,gid=472',
+  grafanaHostUser = null,
   victoriaMetricsImage = DEFAULT_VICTORIA_METRICS_IMAGE,
   victoriaLogsImage = DEFAULT_VICTORIA_LOGS_IMAGE,
   grafanaImage = DEFAULT_GRAFANA_IMAGE,
@@ -79,8 +83,22 @@ export function buildTelemetryPodSpec({
   if (!Number.isInteger(logsRetentionDays) || logsRetentionDays < 1 || logsRetentionDays > 365) {
     throw new Error(`Invalid logsRetentionDays: ${String(logsRetentionDays)}`);
   }
+  if (!Number.isInteger(fleetMaxDiskGiB) || fleetMaxDiskGiB < 3 || fleetMaxDiskGiB > 1024) {
+    throw new Error(`Invalid fleetMaxDiskGiB: ${String(fleetMaxDiskGiB)}`);
+  }
+  if (!Number.isInteger(metricsMaxDiskGiB) || metricsMaxDiskGiB < 1) {
+    throw new Error(`Invalid metricsMaxDiskGiB: ${String(metricsMaxDiskGiB)}`);
+  }
   if (!Number.isInteger(logsMaxDiskGiB) || logsMaxDiskGiB < 1 || logsMaxDiskGiB > 1024) {
     throw new Error(`Invalid logsMaxDiskGiB: ${String(logsMaxDiskGiB)}`);
+  }
+  if (!Number.isInteger(grafanaMaxDiskGiB) || grafanaMaxDiskGiB < 1) {
+    throw new Error(`Invalid grafanaMaxDiskGiB: ${String(grafanaMaxDiskGiB)}`);
+  }
+  if (metricsMaxDiskGiB + logsMaxDiskGiB + grafanaMaxDiskGiB > fleetMaxDiskGiB) {
+    throw new Error(
+      `Combined telemetry store quotas (${metricsMaxDiskGiB} + ${logsMaxDiskGiB} + ${grafanaMaxDiskGiB} GiB) exceed fleetMaxDiskGiB (${fleetMaxDiskGiB} GiB)`,
+    );
   }
   if (grafanaBindHost !== '127.0.0.1' && grafanaBindHost !== '::1') {
     throw new Error(`Grafana must bind strictly to loopback (127.0.0.1 or ::1) behind Gateway proxy; got ${grafanaBindHost}`);
@@ -136,6 +154,12 @@ export function buildTelemetryPodSpec({
       grafanaUi: `http://${bindHostFormatted}:${grafanaPort}`,
     }),
     datasourcesYaml,
+    storageQuotas: Object.freeze({
+      fleetMaxDiskGiB,
+      metricsMaxDiskGiB,
+      logsMaxDiskGiB,
+      grafanaMaxDiskGiB,
+    }),
     containers: Object.freeze({
       victoriaMetrics: Object.freeze({
         name: vmName,
@@ -143,9 +167,11 @@ export function buildTelemetryPodSpec({
         image: victoriaMetricsImage,
         publishPort: false,
         dataDir: `${effectiveDataRoot}/victoriametrics`,
+        maxDiskGiB: metricsMaxDiskGiB,
         args: Object.freeze([
           '-storageDataPath=/victoria-metrics-data',
           `-retentionPeriod=${metricsRetentionDays}d`,
+          '-storage.minFreeDiskSpaceBytes=1GiB',
           '-httpListenAddr=:8428',
           '-dedup.minScrapeInterval=1ms',
           '-opentelemetry.usePrometheusNaming=true',
@@ -157,6 +183,7 @@ export function buildTelemetryPodSpec({
         image: victoriaLogsImage,
         publishPort: false,
         dataDir: `${effectiveDataRoot}/victorialogs`,
+        maxDiskGiB: logsMaxDiskGiB,
         args: Object.freeze([
           '-storageDataPath=/victoria-logs-data',
           `-retentionPeriod=${logsRetentionDays}d`,
@@ -172,6 +199,8 @@ export function buildTelemetryPodSpec({
         bindHostFormatted,
         port: grafanaPort,
         usernsMode: grafanaUsernsMode || null,
+        hostUser: grafanaHostUser || (typeof process.getuid === 'function' && typeof process.getgid === 'function' ? `${process.getuid()}:${process.getgid()}` : '1000:1000'),
+        maxDiskGiB: grafanaMaxDiskGiB,
         dataDir: `${effectiveDataRoot}/grafana`,
         passwordFile: effectivePasswordFile,
         datasourcesFile: effectiveDatasourcesFile,
@@ -276,8 +305,10 @@ export function buildTelemetryPodRunArgs(spec, {
       '--restart', spec.restart,
       ...baseLabels(gf.role),
       ...netArgs,
-      // Gate Podman-only `--userns` strictly on Podman (Docker rejects keep-id:uid=...); omit both when joining a pod.
+      // On Podman, map UID 472 -> host operator via `--userns keep-id`; on Docker/nerdctl, run Grafana
+      // directly as the host operator's `uid:gid` (`--user`) so owner-only 0600 password & data mounts work cleanly!
       ...(!spec.podName && isPodman && gf.usernsMode ? ['--userns', gf.usernsMode] : []),
+      ...(!isPodman && gf.hostUser ? ['--user', gf.hostUser] : []),
       ...(spec.podName ? [] : ['-p', `${gf.bindHostFormatted || gf.bindHost}:${gf.port}:3000`]),
       '-v', `${gf.dataDir}:/var/lib/grafana`,
       '-v', `${gf.passwordFile}:/run/secrets/grafana_admin_password:ro`,

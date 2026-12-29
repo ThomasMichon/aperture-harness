@@ -508,9 +508,12 @@ function pruneLocalJournalUnlocked(stateDir, {
       ...(prev.closedSegmentFinalSizes && typeof prev.closedSegmentFinalSizes === 'object' ? prev.closedSegmentFinalSizes : {}),
       ...evictedFinalSizes,
     };
+    // Bound retained final-size metadata relative to localBudgetBytes (<= 5% of budget, capped at 512 entries,
+    // ~40 bytes per entry) so tiny 4 KiB budgets can NEVER be exhausted by historical segment-size metadata!
+    const maxFinalEntries = Math.max(4, Math.min(512, Math.floor((maxBytes * 0.05) / 40)));
     const finalKeys = Object.keys(mergedFinalSizes);
-    const boundedFinalSizes = finalKeys.length > 512
-      ? Object.fromEntries(finalKeys.slice(-512).map(k => [k, mergedFinalSizes[k]]))
+    const boundedFinalSizes = finalKeys.length > maxFinalEntries
+      ? Object.fromEntries(finalKeys.slice(-maxFinalEntries).map(k => [k, mergedFinalSizes[k]]))
       : mergedFinalSizes;
     saveJournalState(stateDir, {
       evictedSegments: (prev.evictedSegments || 0) + evictedCount,

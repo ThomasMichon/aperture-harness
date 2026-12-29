@@ -942,7 +942,10 @@ export function evaluateCandidateTelemetryHealth(records, {
   }
   const effectiveTrack = typeof track === 'string' && track.trim().length > 0 ? track.trim() : 'current';
   const normCandidateRev = candidateRevision.trim().toLowerCase();
-  const safeMinPilots = Number.isInteger(minPilots) && minPilots >= 1 ? minPilots : 1;
+  if (typeof minPilots !== 'number' || !Number.isInteger(minPilots) || minPilots < 1) {
+    throw new Error(`Invalid minPilots cohort size: expected positive integer (got ${String(minPilots)})`);
+  }
+  const safeMinPilots = minPilots;
   const failureWindowStartMs = Number.isFinite(sinceMs) ? sinceMs : (nowMs - maxAgeMs);
   // Enforce the freshness cutoff (`maxAgeMs`) independently of `sinceMs` when counting readiness,
   // while keeping the full declared observation window (`sinceMs`) for failure detection.

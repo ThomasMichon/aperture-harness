@@ -212,9 +212,9 @@ export function runTelemetryCli(argv, { stdout = process.stdout, stderr = proces
   if (cmd === 'seal') {
     const cfg = loadTelemetryConfig(stateDir);
     const syncRoot = resolveEffectiveSyncRoot(flags, cfg);
-    const machineId = typeof flags['machine-id'] === 'string'
-      ? flags['machine-id']
-      : resolveLocalMachineId({});
+    const machineId = resolveLocalMachineId({
+      explicitMachineId: typeof flags['machine-id'] === 'string' ? flags['machine-id'] : undefined,
+    });
     const res = sealTelemetryArchive({ stateDir, syncRoot, machineId });
     emit({ ok: true, ...res });
     return 0;
@@ -296,9 +296,9 @@ export function runTelemetryCli(argv, { stdout = process.stdout, stderr = proces
   }
 
   if (cmd === 'ship') {
-    const machineId = typeof flags['machine-id'] === 'string'
-      ? flags['machine-id']
-      : resolveLocalMachineId({});
+    const machineId = resolveLocalMachineId({
+      explicitMachineId: typeof flags['machine-id'] === 'string' ? flags['machine-id'] : undefined,
+    });
     const metricsEndpoint = typeof flags['metrics-url'] === 'string' ? flags['metrics-url'] : '';
     const logsEndpoint = typeof flags['logs-url'] === 'string' ? flags['logs-url'] : '';
     const authToken = typeof flags['auth-token-env'] === 'string' ? (process.env[flags['auth-token-env']] || '') : '';
