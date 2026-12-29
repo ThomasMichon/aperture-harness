@@ -1,7 +1,7 @@
 import {
   closeSync, constants, fstatSync, ftruncateSync, openSync, readSync, readdirSync, writeSync,
 } from 'node:fs';
-import { isAbsolute, relative, resolve } from 'node:path';
+import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const MAX_BYTES = 512 * 1024;
@@ -116,15 +116,17 @@ export const WORKSPACE_FILE_TOOLS = [
 const helperPath = fileURLToPath(import.meta.url);
 
 export function createWorkspaceFileTools(workspace, boundary) {
+  const root = resolve(workspace);
+  const rootSegments = root.split(sep).filter(Boolean);
+  if (!rootSegments.length) throw new Error('Venue workspace cannot be the filesystem root');
+  checkSegments(rootSegments);
   if (process.platform !== 'linux' || !boundary.workerIdentity || typeof boundary.spawnContained !== 'function') {
     throw new Error('Venue file tools require Linux descriptor traversal under the contained worker account');
   }
-  const root = resolve(workspace);
   const systemRoot = openSync('/', DIR_FLAGS);
   let rootFd;
   try {
-    rootFd = openDirectory(systemRoot, root.split('/').filter(Boolean));
-    if (rootFd === systemRoot) throw new Error('Venue workspace cannot be the filesystem root');
+    rootFd = openDirectory(systemRoot, rootSegments);
   } finally { closeSync(systemRoot); }
 
   return {

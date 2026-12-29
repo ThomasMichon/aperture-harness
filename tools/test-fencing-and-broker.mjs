@@ -13,7 +13,7 @@ import {
   assertWorkspacePathSafe, buildVenueWorkerEnv, selectBoundarySafeNativeTools, startVenueRuntime,
 } from '../modules/ahp/venue-runtime.mjs';
 import { createLinuxVenueProcessBoundary, createVenueProcessBoundary } from '../modules/ahp/process-boundary.mjs';
-import { executeWorkspaceFileTool } from '../modules/ahp/workspace-file-tools.mjs';
+import { createWorkspaceFileTools, executeWorkspaceFileTool } from '../modules/ahp/workspace-file-tools.mjs';
 import { createHostWorkspaceLockManager, createWorktreeAllocator, defaultGitRunner, defaultVenueCustodyPath, resolveHostFenceDir, workspaceMountRoots } from '../modules/ahp/worktree-allocator.mjs';
 import { reserveStandaloneWorkspace } from '../modules/ahp/cli.mjs';
 import { attestCustodyReleases, createCustodyReleaseVerifier } from '../modules/gateway/custody-attestation.mjs';
@@ -881,6 +881,95 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
     });
   }
 
+  test('[os-boundary] failed startup retains a non-admitting Venue and retries runtime and worktree cleanup', async () => {
+    const dir = makeTmp('fence-startup-cleanup-');
+    const repo = join(dir, 'repo');
+    mkdirSync(repo);
+    let attempts = 0;
+    let branchDeletes = 0;
+    let worktreeRemovals = 0;
+    let launched;
+    const allocator = createWorktreeAllocator({
+      worktreesRoot: join(dir, 'worktrees'), hostFenceDir: join(dir, 'locks'),
+      sources: [{ sourceId: 'repo', repo: 'example/repo', kind: 'worktree-root', path: repo }],
+      async gitRunner(args) {
+        if (args.includes('add')) mkdirSync(args.at(-2));
+        if (args.includes('remove')) {
+          worktreeRemovals += 1;
+          rmdirSync(args.at(-1));
+        }
+        if (args.includes('-D') && ++branchDeletes === 1) return { status: 1 };
+        return { status: 0 };
+      },
+      async launchVenue(details) {
+        launched = details;
+        return {
+          async status() { throw new Error('startup status failed'); },
+          async dispose() {
+            if (++attempts === 1) throw new Error('runtime disposal failed');
+          },
+          async attach() { assert.fail('Unsettled Venue admitted an attachment'); },
+        };
+      },
+    });
+    try {
+      const reply = await allocator.handleAllocatorRpc({ op: 'venue.provision', sourceId: 'repo' });
+      assert.match(reply.message, /startup status failed/u);
+      const { venueId, workspace, custody } = launched;
+      assert.equal(allocator.managedVenues.get(venueId).processBoundary, launched.processBoundary);
+      assert.equal((await allocator.handleVenueRpc({ op: 'venue.attach', venueId })).code, 'venue-unsettled');
+      assert.equal(allocator.resourceFence.getCustody(custody.resourceKey).state, 'active');
+      assert.equal(existsSync(workspace), true);
+      const firstDestroy = await allocator.handleAllocatorRpc({ op: 'venue.destroy', venueId });
+      assert.match(firstDestroy.message, /failed Venue branch/u);
+      assert.ok(allocator.managedVenues.has(venueId));
+      assert.equal((await allocator.handleAllocatorRpc({ op: 'venue.destroy', venueId })).ok, true);
+      assert.equal(allocator.managedVenues.has(venueId), false);
+      assert.equal(allocator.resourceFence.getCustody(custody.resourceKey).state, 'released');
+      assert.deepEqual([attempts, branchDeletes, worktreeRemovals], [2, 2, 1]);
+    } finally { await allocator.disposeAll(); }
+  });
+
+  test('failed rehydration retains custody until allocator shutdown can retry release', async () => {
+    const dir = makeTmp('fence-rehydration-cleanup-');
+    const worktreesRoot = join(dir, 'worktrees');
+    const workspace = join(worktreesRoot, 'venue');
+    mkdirSync(workspace, { recursive: true });
+    const fence = openResourceFence(join(dir, 'custody.sqlite'));
+    const release = fence.releaseCustody;
+    let failRelease = true;
+    fence.releaseCustody = request => {
+      if (failRelease) throw new Error('custody database temporarily unavailable');
+      return release(request);
+    };
+    let disposed = 0;
+    let custody;
+    const allocator = createWorktreeAllocator({
+      machineId: 'allocator', worktreesRoot, hostFenceDir: join(dir, 'locks'), resourceFence: fence,
+      async launchVenue(details) {
+        custody = details.custody;
+        return {
+          async status() { return { venueModelRequests: 1 }; },
+          async dispose() { disposed += 1; },
+        };
+      },
+    });
+    try {
+      const request = { venueId: 'rehydrated-venue', workspace };
+      await assert.rejects(allocator.rehydrateVenue(request), /venueModelRequests=1/u);
+      await assert.rejects(allocator.rehydrateVenue(request), /shutdown cleanup is pending/u);
+      assert.equal(fence.getCustody(custody.resourceKey).state, 'active');
+      failRelease = false;
+      await allocator.disposeAll();
+      assert.equal(fence.getCustody(custody.resourceKey).state, 'released');
+      assert.equal(allocator.managedVenues.size, 0);
+      assert.equal(disposed, 1);
+    } finally {
+      await allocator.disposeAll();
+      fence.close();
+    }
+  });
+
   test('allocator rejects executable filters from a bare Git source before running any Git command', async () => {
     const dir = makeTmp('fence-bare-source-');
     const anchor = join(dir, 'bare');
@@ -928,6 +1017,13 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
       const localKey = normalizeResourceKey({ ...remotePath, machineId: 'gateway-box' });
       assert.throws(() => fence.getCustody(localKey), /symlink alias/u);
     } finally { fence.close(); }
+  });
+
+  test('descriptor file tools reject a credential directory as the workspace root', () => {
+    const root = makeTmp('fence-credential-root-');
+    for (const segments of [['.ssh'], ['.AWS', 'workspace'], ['.config', 'gh']]) {
+      assert.throws(() => createWorkspaceFileTools(join(root, ...segments), {}), /credential boundary/u);
+    }
   });
 
   test('descriptor file tools reject traversal and credential paths before touching the filesystem', () => {
