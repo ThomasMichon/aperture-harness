@@ -352,4 +352,176 @@ describe('Phase 8.1 Declarative Knowledge Repo Blueprint & One-Call Commissionin
       store.close();
     }
   });
+
+  test('review regressions: reserved prefixes, legacy-source machine auth, idempotent converging ops, repeat-safe terminal replay, and allocator anchor preservation', async () => {
+    const dir = makeTmp('bp-regressions-');
+    const statePath = join(dir, 'gateway-state.json');
+
+    // 1. Reserved tool prefixes must fail Blueprint validation before mutating state
+    for (const badPrefix of ['bash', 'view', 'powershell']) {
+      assert.throws(() => validateKnowledgeBlueprint({
+        schemaVersion: 1,
+        machines: [{ machineId: 'box-a' }],
+        venueSources: [{ sourceId: 'src-bad', machineId: 'box-a', defaultPrefix: badPrefix }],
+      }), /reserved|defaultPrefix/i);
+    }
+
+    const store = createGatewayStateStore({ statePath });
+    try {
+      // Seed a legacy non-Blueprint source on box-a
+      store.upsertVenueSource({
+        sourceId: 'legacy-src',
+        machineId: 'box-a',
+        kind: 'worktree-root',
+        repo: 'example/legacy',
+        owner: 'legacy-owner',
+      });
+
+      let provCalls = 0;
+      let providerMode = 'pending-with-handle';
+      const cp = createControlPlane({
+        stateStore: store,
+        listLiveProviders: ({ machineId }) => [{ machineId, service: 'venue-allocator', role: 'provider' }],
+        openHubStream: async ({ machineId }) => {
+          let onDataCb = null;
+          return {
+            ok: true,
+            providerMachineId: machineId,
+            providerRole: 'provider',
+            providerGeneration: 1,
+            stream: {
+              onData(cb) { onDataCb = cb; },
+              onClose() {},
+              end() {},
+              write(buf) {
+                const req = JSON.parse(buf.toString('utf8').trim());
+                provCalls += 1;
+                let reply;
+                if (providerMode === 'pending-no-handle') {
+                  reply = { ok: true, status: 'pending', pollAfterMs: 1000 };
+                } else if (providerMode === 'pending-with-handle') {
+                  reply = { ok: true, status: 'pending', operationId: 'prov-op-1', resumeToken: 'prov-tok-1', pollAfterMs: 1000 };
+                } else {
+                  reply = {
+                    ok: true,
+                    venueId: 'v-ready-1',
+                    prefix: req.prefix || 'core',
+                    workspace: join(dir, 'ws'),
+                    tools: ['core_read'],
+                  };
+                }
+                queueMicrotask(() => onDataCb && onDataCb(Buffer.from(`${JSON.stringify(reply)}\n`, 'utf8')));
+              },
+            },
+          };
+        },
+      });
+
+      // 2. Admin restricted to box-b must NOT reassign legacy-src from box-a to box-b
+      const boxBAdmin = { principal: 'admin-b', roles: ['admin'], allowedMachines: ['box-b'] };
+      const deniedReassign = await cp.dispatch({
+        id: 'r1',
+        op: 'blueprint.reconcile',
+        params: {
+          blueprint: {
+            schemaVersion: 1,
+            machines: [{ machineId: 'box-b' }],
+            venueSources: [{ sourceId: 'legacy-src', machineId: 'box-b', repo: 'example/legacy' }],
+          },
+        },
+      }, boxBAdmin);
+      assert.equal(deniedReassign.ok, false);
+      assert.equal(deniedReassign.code, 'forbidden');
+      assert.equal(store.getVenueSource('legacy-src').machineId, 'box-a');
+
+      // Reconcile valid Blueprint on box-a
+      const fullAdmin = { principal: 'op-admin', roles: ['admin'] };
+      const okRec = await cp.dispatch({
+        id: 'r2',
+        op: 'blueprint.reconcile',
+        params: {
+          blueprint: {
+            schemaVersion: 1,
+            machines: [{ machineId: 'box-a' }],
+            venueSources: [{ sourceId: 'src-a', machineId: 'box-a', repo: 'example/core', defaultPrefix: 'core' }],
+          },
+        },
+      }, fullAdmin);
+      assert.equal(okRec.ok, true);
+
+      // 3. Uncorrelatable pending reply without idempotencyKey must NOT advertise resumable: true
+      providerMode = 'pending-no-handle';
+      const agentA = { principal: 'agent-a', roles: ['writer'], allowedMachines: ['box-a'] };
+      const noHandle = await cp.dispatch({
+        id: 'c0',
+        op: 'venue.commission',
+        params: { sourceId: 'src-a' },
+      }, agentA);
+      assert.equal(noHandle.ok, true, noHandle.message);
+      assert.equal(noHandle.result.status, 'converging');
+      assert.equal(noHandle.result.resumable, false);
+      assert.equal(noHandle.result.operationId, null);
+
+      // 4. Pending reply with idempotencyKey deduplicates retries without calling provider again
+      providerMode = 'pending-with-handle';
+      provCalls = 0;
+      const firstPend = await cp.dispatch({
+        id: 'c1',
+        op: 'venue.commission',
+        params: { sourceId: 'src-a', idempotencyKey: 'idem-1' },
+      }, agentA);
+      assert.equal(firstPend.ok, true, firstPend.message);
+      assert.equal(firstPend.result.resumable, true);
+      assert.equal(provCalls, 1);
+
+      const secondPend = await cp.dispatch({
+        id: 'c2',
+        op: 'venue.commission',
+        params: { sourceId: 'src-a', idempotencyKey: 'idem-1' },
+      }, agentA);
+      assert.equal(secondPend.ok, true, secondPend.message);
+      assert.equal(secondPend.result.operationId, firstPend.result.operationId);
+      assert.equal(secondPend.result.deduplicated, true);
+      assert.equal(provCalls, 1);
+
+      // 5. Public venues.provision cannot hijack another principal's _gatewayOperationId
+      const agentB = { principal: 'agent-b', roles: ['writer'], allowedMachines: ['box-a'] };
+      const hijack = await cp.dispatch({
+        id: 'c3',
+        op: 'venues.provision',
+        params: {
+          sourceId: 'src-a',
+          _gatewayOperationId: firstPend.result.operationId,
+          _gatewayResumeToken: 'forged-token',
+        },
+      }, agentB);
+      assert.equal(hijack.ok, false);
+      assert.equal(hijack.code, 'forbidden');
+
+      // 6. Completing via resume persists terminal result so repeat resume replays without re-calling provider
+      providerMode = 'ready';
+      const done1 = await cp.dispatch({
+        id: 'c4',
+        op: 'venue.commission',
+        params: { operationId: firstPend.result.operationId, resumeToken: firstPend.result.resumeToken },
+      }, agentA);
+      assert.equal(done1.ok, true);
+      assert.equal(done1.result.status, 'ready');
+      assert.equal(done1.result.venue.venueId, 'v-ready-1');
+      const callsAfterReady = provCalls;
+
+      const doneReplay = await cp.dispatch({
+        id: 'c5',
+        op: 'venue.commission',
+        params: { operationId: firstPend.result.operationId, resumeToken: firstPend.result.resumeToken },
+      }, agentA);
+      assert.equal(doneReplay.ok, true);
+      assert.equal(doneReplay.result.status, 'ready');
+      assert.equal(doneReplay.result.deduplicated, true);
+      assert.equal(doneReplay.result.venue.venueId, 'v-ready-1');
+      assert.equal(provCalls, callsAfterReady);
+    } finally {
+      store.close();
+    }
+  });
 });

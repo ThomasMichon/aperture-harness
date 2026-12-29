@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { assertValidName } from './protocol.mjs';
+import { assertValidVenuePrefix } from './state-ahp.mjs';
 import {
   mergeVersionedState, readVersionedState, writeVersionedStateAtomic,
 } from '../state-contract.mjs';
@@ -385,6 +386,11 @@ function validateVenueSourceEntry(s, idx) {
   if (s.defaultPrefix !== undefined && s.defaultPrefix !== null) {
     if (typeof s.defaultPrefix !== 'string' || !SAFE_PREFIX_RE.test(s.defaultPrefix.trim())) {
       throw new Error(`Invalid venueSources[${idx}].defaultPrefix: "${String(s.defaultPrefix)}"`);
+    }
+    try {
+      assertValidVenuePrefix(s.defaultPrefix.trim(), Error);
+    } catch (err) {
+      throw new Error(`Invalid venueSources[${idx}].defaultPrefix: ${err?.message || String(s.defaultPrefix)}`);
     }
   }
   if (typeof s.path === 'string') {
@@ -961,17 +967,19 @@ export async function commissionDeclaredVenue({
   if (out && (out.status === 'pending' || out.status === 'converging')) {
     const hasProviderHandle = typeof out.operationId === 'string' && out.operationId.trim().length > 0
       && typeof out.resumeToken === 'string' && out.resumeToken.trim().length > 0;
+    const canResume = out.resumable !== false && hasProviderHandle;
     return {
       status: 'converging',
       commissioned: false,
-      resumable: hasProviderHandle,
-      operationId: hasProviderHandle ? out.operationId.trim() : operationId,
-      ...(hasProviderHandle ? { resumeToken: out.resumeToken.trim() } : {}),
+      resumable: canResume,
+      operationId: canResume ? out.operationId.trim() : null,
+      ...(canResume ? { resumeToken: out.resumeToken.trim() } : {}),
       pollAfterMs: Number.isInteger(out.pollAfterMs) && out.pollAfterMs >= 500 ? out.pollAfterMs : 3000,
       sourceId: matched.sourceId,
       repoKey: matched.repoKey || matched.metadata?.repoKey || null,
       machineId: matched.machineId,
-      detail: out.detail || (hasProviderHandle
+      ...(out.deduplicated ? { deduplicated: true } : {}),
+      detail: out.detail || (canResume
         ? 'Compute is converging; resume with operationId and resumeToken'
         : 'Compute is converging; provider did not return a resumable handle'),
     };

@@ -2216,6 +2216,56 @@ export function createControlPlane({
             prefix: explicitPrefix,
           });
 
+          const getCommOp = (opId) => (typeof store.getCommissioningOp === 'function'
+            ? store.getCommissioningOp(opId)
+            : (pendingCommissioningOps.get(opId) || null));
+          const listCommOps = (filter) => (typeof store.listCommissioningOps === 'function'
+            ? store.listCommissioningOps(filter)
+            : [...pendingCommissioningOps.values()].filter(op =>
+              (!filter?.owner || op.owner === filter.owner)
+              && (!filter?.idempotencyKey || op.idempotencyKey === filter.idempotencyKey)));
+          const saveCommOp = (record) => {
+            if (typeof store.upsertCommissioningOp === 'function') {
+              return store.upsertCommissioningOp(record);
+            }
+            pendingCommissioningOps.set(record.operationId, structuredClone(record));
+            const terminal = [...pendingCommissioningOps.values()]
+              .filter(o => o && o.status === 'ready')
+              .sort((a, b) => String(a.completedAt || a.updatedAt || '').localeCompare(String(b.completedAt || b.updatedAt || '')));
+            while (terminal.length > 256) {
+              const victim = terminal.shift();
+              if (victim) pendingCommissioningOps.delete(victim.operationId);
+            }
+            return record;
+          };
+
+          const resumeGwOpId = typeof params._gatewayOperationId === 'string' && params._gatewayOperationId.trim()
+            ? params._gatewayOperationId.trim()
+            : null;
+          let existingResumeOp = null;
+          if (resumeGwOpId) {
+            existingResumeOp = getCommOp(resumeGwOpId);
+            if (!existingResumeOp) {
+              throw new StateStoreError('not-found', `Unknown commissioning operationId: "${resumeGwOpId}"`);
+            }
+            if (!admin && existingResumeOp.owner !== actor.principal) {
+              throw new StateStoreError('forbidden', `Commissioning operation "${resumeGwOpId}" belongs to another principal`);
+            }
+            if (typeof params._gatewayResumeToken !== 'string' || params._gatewayResumeToken.trim() !== existingResumeOp.resumeToken) {
+              throw new StateStoreError('forbidden', `Invalid resumeToken for commissioning operation "${resumeGwOpId}"`);
+            }
+            if (existingResumeOp.sourceId !== source.sourceId || existingResumeOp.machineId !== source.machineId) {
+              throw new StateStoreError(
+                'forbidden',
+                `Commissioning operation "${resumeGwOpId}" does not match source "${source.sourceId}" on "${source.machineId}"`,
+              );
+            }
+            if (existingResumeOp.status === 'ready' && existingResumeOp.terminalResult) {
+              result = { ...existingResumeOp.terminalResult, deduplicated: true };
+              break;
+            }
+          }
+
           const resolvePersistedReplay = () => {
             if (!scopedIdemKey) return null;
             const cached = completedProvisions.get(scopedIdemKey);
@@ -2228,6 +2278,29 @@ export function createControlPlane({
                 ? store.listAttachments({ sessionId: cached.result.attachment.sessionId }).find(a => a.attachmentId === cached.result.attachment.attachmentId) || cached.result.attachment
                 : null;
               return { ...cached.result, venue: liveVenue, attachment: liveAtt, deduplicated: true };
+            }
+            // Replay existing pending or completed commissioning operations for the same principal + idempotencyKey!
+            const matchingOp = listCommOps({ owner: actor.principal, idempotencyKey: provIdemKey })[0] || null;
+            if (matchingOp) {
+              if (matchingOp.fingerprint && matchingOp.fingerprint !== provFingerprint) {
+                throw new StateStoreError('conflict', `Idempotency key "${provIdemKey}" was already used with different provisioning parameters`);
+              }
+              if (matchingOp.status === 'ready' && matchingOp.terminalResult) {
+                return { ...matchingOp.terminalResult, deduplicated: true };
+              }
+              if (matchingOp.status === 'converging' && (!resumeGwOpId || matchingOp.operationId !== resumeGwOpId)) {
+                return {
+                  status: 'converging',
+                  resumable: true,
+                  operationId: matchingOp.operationId,
+                  resumeToken: matchingOp.resumeToken,
+                  pollAfterMs: matchingOp.pollAfterMs || 3000,
+                  sourceId: matchingOp.sourceId,
+                  machineId: matchingOp.machineId,
+                  detail: matchingOp.detail || 'Compute is converging; resume with venue.commission(operationId, resumeToken)',
+                  deduplicated: true,
+                };
+              }
             }
             // Recover across Hub restarts from persisted venue metadata.
             const persistedVenue = store.listVenues({ sourceId: source.sourceId }).find(
@@ -2352,9 +2425,9 @@ export function createControlPlane({
                 sourceId: source.sourceId,
                 repo: source.repo || reqRepo || null,
                 repoKey: source.metadata?.repoKey || null,
-                path: source.path || null,
+                ...(source.path ? { path: source.path } : {}),
                 kind: source.kind,
-                defaultPrefix: source.defaultPrefix || null,
+                ...(source.defaultPrefix ? { defaultPrefix: source.defaultPrefix } : {}),
                 branch: reqBranch,
                 baseRef: reqBaseRef,
                 prefix: requestedPrefix,
@@ -2371,24 +2444,39 @@ export function createControlPlane({
             if (allocReply.ok && (allocReply.status === 'pending' || allocReply.status === 'converging')) {
               const hasProviderHandle = typeof allocReply.operationId === 'string' && allocReply.operationId.trim().length > 0
                 && typeof allocReply.resumeToken === 'string' && allocReply.resumeToken.trim().length > 0;
-              // Always use a Gateway-generated handle (never trusting provider-scoped operationIds as global keys)
-              // and persist the correlation in Gateway's versioned state so resume survives restarts & handovers!
-              const existingGwOpId = typeof params._gatewayOperationId === 'string' && params._gatewayOperationId.trim()
-                ? params._gatewayOperationId.trim()
-                : null;
-              const opId = existingGwOpId || `comm-${randomUUID()}`;
-              const rTok = (typeof params._gatewayResumeToken === 'string' && params._gatewayResumeToken.trim())
-                ? params._gatewayResumeToken.trim()
-                : `res-${randomUUID()}`;
+              const hasStableDedup = Boolean(provIdemKey);
+              const pollAfterMs = Number.isInteger(allocReply.pollAfterMs) && allocReply.pollAfterMs >= 500 ? allocReply.pollAfterMs : 3000;
+              if (!hasProviderHandle && !hasStableDedup) {
+                return {
+                  status: 'converging',
+                  resumable: false,
+                  operationId: null,
+                  resumeToken: null,
+                  pollAfterMs,
+                  sourceId: source.sourceId,
+                  machineId: source.machineId,
+                  detail: allocReply.detail || 'Compute is converging, but provider returned no resumable handle and no idempotencyKey was supplied; cannot safely resume',
+                };
+              }
+              // Always use a Gateway-generated handle (reusing only a verified existing resume handle)
+              // and persist correlation + idempotencyKey/fingerprint so retries and restarts are deduplicated!
+              const opId = existingResumeOp ? existingResumeOp.operationId : `comm-${randomUUID()}`;
+              const rTok = existingResumeOp ? existingResumeOp.resumeToken : `res-${randomUUID()}`;
+              const detail = allocReply.detail || 'Compute is converging; resume with venue.commission(operationId, resumeToken)';
               const opRecord = {
                 operationId: opId,
                 resumeToken: rTok,
-                owner: actor.principal,
+                status: 'converging',
+                owner: existingResumeOp ? existingResumeOp.owner : actor.principal,
                 sourceId: source.sourceId,
                 machineId: source.machineId,
                 repoKey: source.metadata?.repoKey || null,
-                providerOperationId: hasProviderHandle ? allocReply.operationId.trim() : null,
-                providerResumeToken: hasProviderHandle ? allocReply.resumeToken.trim() : null,
+                idempotencyKey: provIdemKey || existingResumeOp?.idempotencyKey || null,
+                fingerprint: provFingerprint,
+                pollAfterMs,
+                detail,
+                providerOperationId: hasProviderHandle ? allocReply.operationId.trim() : (existingResumeOp?.providerOperationId || null),
+                providerResumeToken: hasProviderHandle ? allocReply.resumeToken.trim() : (existingResumeOp?.providerResumeToken || null),
                 params: {
                   sourceId: source.sourceId,
                   machineId: source.machineId,
@@ -2402,22 +2490,18 @@ export function createControlPlane({
                   ...(provIdemKey ? { idempotencyKey: provIdemKey } : {}),
                   ...(isPlainObject(params.metadata) ? { metadata: params.metadata } : {}),
                 },
-                createdAt: new Date().toISOString(),
+                createdAt: existingResumeOp?.createdAt || new Date().toISOString(),
               };
-              if (typeof store.upsertCommissioningOp === 'function') {
-                store.upsertCommissioningOp(opRecord);
-              } else {
-                pendingCommissioningOps.set(opId, opRecord);
-              }
+              saveCommOp(opRecord);
               return {
                 status: 'converging',
                 resumable: true,
                 operationId: opId,
                 resumeToken: rTok,
-                pollAfterMs: Number.isInteger(allocReply.pollAfterMs) && allocReply.pollAfterMs >= 500 ? allocReply.pollAfterMs : 3000,
+                pollAfterMs,
                 sourceId: source.sourceId,
                 machineId: source.machineId,
-                detail: allocReply.detail || 'Compute is converging; resume with venue.commission(operationId, resumeToken)',
+                detail,
               };
             }
             if (!allocReply.ok || typeof allocReply.venueId !== 'string' || !allocReply.venueId.trim()) {
@@ -3029,8 +3113,8 @@ export function createControlPlane({
             affectedMachines.add(s.machineId);
           }
           for (const ex of store.listVenueSources({})) {
-            if (ex?.metadata?.blueprintManaged !== true) continue;
-            if (!declaredIds.has(ex.sourceId) || validatedBp.venueSources.some(s => s.sourceId === ex.sourceId)) {
+            const inIncoming = declaredIds.has(ex.sourceId);
+            if (inIncoming || ex?.metadata?.blueprintManaged === true) {
               if (ex.machineId) affectedMachines.add(ex.machineId);
             }
           }
@@ -3068,6 +3152,12 @@ export function createControlPlane({
             if (typeof params.resumeToken !== 'string' || params.resumeToken.trim() !== opRecord.resumeToken) {
               throw new StateStoreError('forbidden', `Invalid resumeToken for commissioning operation "${opRecord.operationId}"`);
             }
+            // Replay persisted terminal result on authenticated retries so lost completion responses are repeat-safe!
+            if (opRecord.status === 'ready' && opRecord.terminalResult) {
+              result = { ...opRecord.terminalResult, deduplicated: true };
+              emitChange('venue.commissioned', { status: result.status, operationId: result.operationId, sourceId: result.sourceId });
+              break;
+            }
             const resumedResp = await dispatch({
               id: `${request.id ?? 'comm'}:resume`,
               op: 'venues.provision',
@@ -3091,11 +3181,6 @@ export function createControlPlane({
                 resumeToken: opRecord.resumeToken,
               };
             } else {
-              if (typeof store.deleteCommissioningOp === 'function') {
-                store.deleteCommissioningOp(opRecord.operationId);
-              } else {
-                pendingCommissioningOps.delete(opRecord.operationId);
-              }
               result = {
                 status: 'ready',
                 commissioned: true,
@@ -3105,6 +3190,24 @@ export function createControlPlane({
                 machineId: opRecord.machineId,
                 ...resumedResp.result,
               };
+              const completedRecord = {
+                ...opRecord,
+                status: 'ready',
+                completedAt: new Date().toISOString(),
+                terminalResult: result,
+              };
+              if (typeof store.upsertCommissioningOp === 'function') {
+                store.upsertCommissioningOp(completedRecord);
+              } else {
+                pendingCommissioningOps.set(opRecord.operationId, completedRecord);
+                const terminal = [...pendingCommissioningOps.values()]
+                  .filter(o => o && o.status === 'ready')
+                  .sort((a, b) => String(a.completedAt || a.updatedAt || '').localeCompare(String(b.completedAt || b.updatedAt || '')));
+                while (terminal.length > 256) {
+                  const victim = terminal.shift();
+                  if (victim) pendingCommissioningOps.delete(victim.operationId);
+                }
+              }
             }
             emitChange('venue.commissioned', { status: result.status, operationId: result.operationId, sourceId: result.sourceId });
             break;

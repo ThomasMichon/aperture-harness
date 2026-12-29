@@ -1199,6 +1199,8 @@ export function createAhpControlOps({
     };
   }
 
+  const MAX_TERMINAL_COMMISSIONING_OPS = 256;
+
   function upsertCommissioningOp(record) {
     assertWritable();
     if (!record || typeof record !== 'object') throw new StateStoreError('invalid-input', 'Commissioning operation must be an object');
@@ -1206,14 +1208,29 @@ export function createAhpControlOps({
     const ops = ensureCollection('commissioningOps');
     const existing = ops[opId] || null;
     const nowIso = currentIso();
+    const pruned = [];
     ops[opId] = deepMergePreservingUnknown(existing || { createdAt: nowIso }, {
       ...record,
       operationId: opId,
       updatedAt: nowIso,
     });
+    // Enforce bounded retention for completed terminal handles while never evicting active converging ops.
+    const terminalEntries = Object.values(ops)
+      .filter(o => o && o.status === 'ready' && o.operationId !== opId)
+      .sort((a, b) => String(a.completedAt || a.updatedAt || '').localeCompare(String(b.completedAt || b.updatedAt || '')));
+    const totalTerminal = terminalEntries.length + (ops[opId].status === 'ready' ? 1 : 0);
+    if (totalTerminal > MAX_TERMINAL_COMMISSIONING_OPS) {
+      const toEvict = totalTerminal - MAX_TERMINAL_COMMISSIONING_OPS;
+      for (let i = 0; i < toEvict && i < terminalEntries.length; i += 1) {
+        const victim = terminalEntries[i];
+        pruned.push(victim);
+        delete ops[victim.operationId];
+      }
+    }
     commitMutation(() => {
       if (existing) ops[opId] = existing;
       else delete ops[opId];
+      for (const victim of pruned) ops[victim.operationId] = victim;
     });
     return structuredClone(ops[opId]);
   }
@@ -1223,6 +1240,20 @@ export function createAhpControlOps({
     assertValidId(operationId, 'operationId');
     const ops = ensureCollection('commissioningOps');
     return ops[operationId] ? structuredClone(ops[operationId]) : null;
+  }
+
+  function listCommissioningOps(filter = {}) {
+    assertOpen();
+    const ops = ensureCollection('commissioningOps');
+    const out = [];
+    for (const op of Object.values(ops)) {
+      if (!op) continue;
+      if (filter.owner && op.owner !== filter.owner) continue;
+      if (filter.idempotencyKey && op.idempotencyKey !== filter.idempotencyKey) continue;
+      if (filter.status && op.status !== filter.status) continue;
+      out.push(structuredClone(op));
+    }
+    return out;
   }
 
   function deleteCommissioningOp(operationId) {
@@ -1260,6 +1291,7 @@ export function createAhpControlOps({
     transferClaim,
     upsertCommissioningOp,
     getCommissioningOp,
+    listCommissioningOps,
     deleteCommissioningOp,
   };
 }
