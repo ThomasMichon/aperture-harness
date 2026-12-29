@@ -3,7 +3,7 @@ import { createServer as createHttpServer } from 'node:http';
 import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { homedir, hostname, tmpdir } from 'node:os';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { openPipeStream } from '../gateway/ssh-bridge.mjs';
 import { buildWorkerCredentialEnv } from '../gateway/write-broker.mjs';
@@ -49,7 +49,7 @@ function resolveNearestRealPath(absTarget, depth = 0) {
     }
     const parent = dirname(cursor);
     if (parent === cursor) break;
-    tail.unshift(cursor.slice(parent.length).replace(/^[/\\]+/u, ''));
+    tail.unshift(basename(cursor));
     cursor = parent;
   }
   return tail.length > 0 ? join(cursor, ...tail) : cursor;
@@ -67,11 +67,12 @@ export function assertWorkspacePathSafe(rawPath, workspaceRoot, { realHomeDir = 
   const candidate = isAbsolute(rawPath) ? resolve(rawPath) : resolve(realWorkspace, rawPath);
   const resolvedCandidate = resolveNearestRealPath(candidate);
   const rel = relative(realWorkspace, resolvedCandidate);
-  if (rel.startsWith('..') || isAbsolute(rel)) {
+  if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
     throw new Error(`Venue filesystem boundary violation: path "${rawPath}" escapes workspace "${realWorkspace}"`);
   }
-  const normalized = resolvedCandidate.replaceAll('\\', '/').toLowerCase();
-  const segments = [candidate, resolvedCandidate].flatMap(p => p.replaceAll('\\', '/').toLowerCase().split('/').filter(Boolean));
+  const displaySeparators = p => process.platform === 'win32' ? p.replaceAll('\\', '/') : p;
+  const normalized = displaySeparators(resolvedCandidate).toLowerCase();
+  const segments = [candidate, resolvedCandidate].flatMap(p => displaySeparators(p).toLowerCase().split('/').filter(Boolean));
   for (const seg of segments) {
     if (CREDENTIAL_SENSITIVE_SEGMENTS.has(seg)) {
       throw new Error(`Venue credential boundary violation: refusing access to sensitive segment "${seg}"`);
@@ -81,7 +82,7 @@ export function assertWorkspacePathSafe(rawPath, workspaceRoot, { realHomeDir = 
     throw new Error('Venue credential boundary violation: refusing access to forge CLI credential store');
   }
   if (realHomeDir) {
-    const normHome = resolve(realHomeDir).replaceAll('\\', '/').toLowerCase();
+    const normHome = displaySeparators(resolve(realHomeDir)).toLowerCase();
     for (const sensitive of ['/.ssh', '/.git-credentials', '/.netrc', '/.config/gh', '/.gnupg']) {
       if (normalized === `${normHome}${sensitive}` || normalized.startsWith(`${normHome}${sensitive}/`)) {
         throw new Error(`Venue credential boundary violation: refusing access to host credential path under "${sensitive}"`);

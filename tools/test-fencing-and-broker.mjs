@@ -43,6 +43,40 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
     for (const d of tempDirs) rmSync(d, { recursive: true, force: true });
   });
 
+  test('resource keys preserve POSIX filename backslashes but normalize Windows drive and UNC separators', () => {
+    const key = resolvedPath => normalizeResourceKey({ kind: 'worktree', machineId: 'box-a', resolvedPath });
+    const literal = key(String.raw`/srv/repo\one`);
+    assert.equal(literal, String.raw`worktree:box-a:/srv/repo\one`);
+    assert.equal(assertCanonicalResourceKey(literal).resourceKey, literal);
+    assert.notEqual(literal, key('/srv/repo/one'));
+    assert.equal(key(String.raw`C:\Repo\One`), 'worktree:box-a:c:/repo/one');
+    assert.equal(key(String.raw`\\Server\Share\One`), 'worktree:box-a://server/share/one');
+    assert.equal(key('//Server/Share/One'), 'worktree:box-a://server/share/one');
+    assert.throws(() => assertCanonicalResourceKey(String.raw`worktree:box-a:c:\repo\one`), /non-canonical/iu);
+    assert.throws(() => assertCanonicalResourceKey(String.raw`worktree:box-a:\\server\share\one`), /non-canonical/iu);
+  });
+
+  test('[os-boundary] POSIX locks and file tools keep literal backslashes distinct from subdirectories', {
+    skip: process.platform === 'win32',
+  }, () => {
+    const dir = makeTmp('fence-posix-path-');
+    const literalName = String.raw`repo\one`;
+    const literal = join(dir, literalName);
+    const nested = join(dir, 'repo', 'one');
+    mkdirSync(literal);
+    mkdirSync(nested, { recursive: true });
+    const key = path => normalizeResourceKey({ kind: 'worktree', machineId: 'box-a', path });
+    const locks = createHostWorkspaceLockManager({ hostFenceDir: join(dir, 'locks') });
+    try {
+      assert.notEqual(locks.acquire(key(literal), 'worker-a', 'ct-a'), locks.acquire(key(nested), 'worker-b', 'ct-b'));
+      assert.deepEqual(workspaceFileSegments(dir, literalName), [literalName]);
+      assert.deepEqual(workspaceFileSegments(dir, 'repo/one'), ['repo', 'one']);
+      assert.equal(assertWorkspacePathSafe(String.raw`\new-file`, dir), join(realpathSync(dir), String.raw`\new-file`));
+      locks.release(key(literal), 'ct-a');
+      locks.release(key(nested), 'ct-b');
+    } finally { locks.close(); }
+  });
+
   test('[os-boundary] resource-boundary fence resolves host identities (symlinks, UNC, drive casing), rejects non-canonical string keys, binds stop proofs, and fences stale handles', () => {
     const dir = makeTmp('fence-');
     const realRepo = join(dir, 'repo-real');

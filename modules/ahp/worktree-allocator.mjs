@@ -192,7 +192,7 @@ export function defaultVenueCustodyPath(hostFenceDir, authorityId) {
 }
 
 function hostLockTarget(resourceKey) {
-  const raw = String(resourceKey || '').trim();
+  const raw = String(resourceKey || '');
   const c1 = raw.indexOf(':');
   const c2 = c1 !== -1 ? raw.indexOf(':', c1 + 1) : -1;
   if (c1 !== -1 && c2 !== -1) {
@@ -266,7 +266,9 @@ function workspaceLockFootprint(resourceKey, { allowMissing = false } = {}) {
     dirId: location.existing ? dirs[0] : null,
     ancestorIds: location.existing ? dirs.slice(1) : dirs,
     mountRoots,
-    ...(process.platform !== 'linux' ? { resolvedPath: realPath.replaceAll('\\', '/').toLowerCase() } : {}),
+    ...(process.platform !== 'linux' ? {
+      resolvedPath: process.platform === 'win32' ? realPath.replaceAll('\\', '/').toLowerCase() : realPath,
+    } : {}),
   };
 }
 

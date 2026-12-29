@@ -53,14 +53,16 @@ export function isLocalProcessStopped(pid) {
 }
 
 function canonicalizePathString(rawPath, label = 'resource.path') {
-  if (typeof rawPath !== 'string' || rawPath.trim().length === 0) {
+  if (typeof rawPath !== 'string' || rawPath.trim().length === 0 || rawPath.includes('\0')) {
     throw new Error(`${label} is required`);
   }
-  const trimmed = rawPath.trim();
-  const slashed = trimmed.replaceAll('\\', '/');
+  // Paths can come from another OS. Recognize Windows roots from their spelling,
+  // not from the Gateway's OS; a backslash beneath a POSIX root is a filename character.
+  const windowsPath = /^[A-Za-z]:[/\\]/u.test(rawPath) || /^(?:\\\\|\/\/)[^/\\]+[/\\][^/\\]+(?:[/\\]|$)/u.test(rawPath);
+  const slashed = windowsPath ? rawPath.replaceAll('\\', '/') : rawPath;
 
   // Windows UNC path: //server/share[/rest] -> case-insensitive normalized //server/share[/rest]
-  const unc = slashed.match(/^\/\/([^/]+)\/([^/]+)(\/.*)?$/u);
+  const unc = windowsPath && slashed.match(/^\/\/([^/]+)\/([^/]+)(\/.*)?$/u);
   if (unc) {
     const server = unc[1].toLowerCase();
     const share = unc[2].toLowerCase();
@@ -127,9 +129,6 @@ export function assertCanonicalResourceKey(resourceKey) {
     }
     return { resourceKey, kind, machineId };
   }
-  if (rest.includes('\\')) {
-    throw new Error(`Non-canonical resource key (contains backslash): "${resourceKey}"`);
-  }
   const canonicalRest = canonicalizePathString(rest, 'resourceKey.path');
   const expected = `${kind}:${machineId}:${canonicalRest}`;
   if (resourceKey !== expected) {
@@ -161,9 +160,9 @@ export function normalizeResourceKey(resource, { resolvePath = null } = {}) {
       throw new Error(`Host path resolver could not resolve resource path: ${String(resource.path || '')}`);
     }
   } else if (typeof resource.resolvedPath === 'string' && resource.resolvedPath.trim().length > 0) {
-    resolved = resource.resolvedPath.trim();
+    resolved = resource.resolvedPath;
   } else if (typeof resource.path === 'string' && resource.path.trim().length > 0) {
-    const raw = resource.path.trim();
+    const raw = resource.path;
     if (!existsSync(raw)) {
       throw new Error(
         `Unresolved resource path "${raw}": supply a host-resolved resolvedPath, an existing local path, or a resolvePath hook`,

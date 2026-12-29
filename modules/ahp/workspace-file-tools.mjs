@@ -11,7 +11,8 @@ const DIR_FLAGS = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOL
 const fdPath = fd => `/proc/self/fd/${fd}`;
 
 function checkSegments(segments) {
-  if (!segments.length || segments.some(p => typeof p !== 'string' || !p || p === '.' || p === '..' || /[/\\\0]/u.test(p))) {
+  if (!segments.length || segments.some(p => typeof p !== 'string' || !p || p === '.' || p === '..'
+      || /[/\0]/u.test(p) || (sep === '\\' && p.includes('\\')))) {
     throw new Error('Expected a workspace-relative file path');
   }
   const lower = segments.map(p => p.toLowerCase());
