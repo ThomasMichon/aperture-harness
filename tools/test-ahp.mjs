@@ -59,3 +59,60 @@ test('a send preparing its loopback connection cannot dispatch after teardown st
     await closing;
   }
 });
+
+test('close waits for a pending create even before a session handle exists, then fences stale publication', async () => {
+  const sessions = new Map();
+  const gate = createHostSessionCloseGate(sessions);
+  const enterCreate = Promise.withResolvers();
+  const finishCreate = Promise.withResolvers();
+  const destroyed = [];
+  const creation = assert.rejects(gate.publish('worker', async () => {
+    enterCreate.resolve();
+    await finishCreate.promise;
+    sessions.set('worker', { session: { async destroy() { destroyed.push('worker'); } } });
+    gate.assertCanPublish('worker');
+    assert.fail('Do not publish the newly created handle once closing has started');
+  }), { code: 'session-closing' });
+  await enterCreate.promise;
+  let acknowledged = false;
+  const closing = gate.close('worker').then(() => { acknowledged = true; });
+  try {
+    await Promise.resolve();
+    assert.equal(acknowledged, false);
+    assert.equal(sessions.has('worker'), false);
+  } finally {
+    finishCreate.resolve();
+    await Promise.all([creation, closing]);
+  }
+  assert.deepEqual(destroyed, ['worker']);
+  assert.equal(sessions.has('worker'), false);
+  await assert.rejects(gate.publish('worker', () => assert.fail('Do not rehydrate a closed session')), { code: 'session-closed' });
+});
+
+test('close drains publication already in flight and blocks later rehydration of the closed ID', async () => {
+  const sessions = new Map();
+  const gate = createHostSessionCloseGate(sessions);
+  const enterPublish = Promise.withResolvers();
+  const finishPublish = Promise.withResolvers();
+  const order = [];
+  const publishing = gate.publish('resumed', async () => {
+    sessions.set('resumed', { session: { async destroy() { order.push('destroy'); } } });
+    enterPublish.resolve();
+    await finishPublish.promise;
+    order.push('published');
+  });
+  await enterPublish.promise;
+  const closing = gate.close('resumed').then(() => order.push('closed'));
+  try {
+    assert.equal(gate.isClosing('resumed'), true);
+    await assert.rejects(gate.publish('resumed', () => assert.fail('Do not queue fresh publication during close')), { code: 'session-closing' });
+    assert.deepEqual(order, []);
+  } finally {
+    finishPublish.resolve();
+    await Promise.all([publishing, closing]);
+  }
+  assert.deepEqual(order, ['published', 'destroy', 'closed']);
+  await assert.rejects(gate.publish('resumed', () => assert.fail('Do not reopen a closed session')), { code: 'session-closed' });
+  await gate.close('reservation', { terminal: false });
+  assert.equal(await gate.publish('reservation', () => 'retried'), 'retried');
+});

@@ -29,6 +29,25 @@ function start(store, routine, scheduleSlotKey) {
 }
 
 describe('Routine and Inbox regression cases', () => {
+  test('an occurrence idempotency key can replay its slot but cannot identify a different slot', async () => {
+    const store = openRoutinesAndInboxStore(':memory:');
+    try {
+      const { routineId } = store.registerRoutine({ routineId: 'daily-checks', title: 'Daily checks', maxConcurrentOccurrences: 2 });
+      const params = { routineId, scheduleSlotKey: 'first-slot', idempotencyKey: 'occurrence-key' };
+      const first = await store.startOccurrence({ ...params, spawnFreshSessionFn: () => ({ sessionId: 'first-worker' }) });
+      const mustNotSpawn = () => assert.fail('A replay or key conflict must not create another Host session');
+      const replay = await store.startOccurrence({ ...params, spawnFreshSessionFn: mustNotSpawn });
+      assert.equal(replay.deduplicated, true);
+      assert.equal(replay.occurrence.occurrenceId, first.occurrence.occurrenceId);
+      await assert.rejects(store.startOccurrence({
+        ...params, scheduleSlotKey: 'second-slot', spawnFreshSessionFn: mustNotSpawn,
+      }), { code: 'conflict' });
+      assert.equal(store.getOccurrence(deriveLogicalOccurrenceId(routineId, 'second-slot')), null);
+    } finally {
+      store.close();
+    }
+  });
+
   test('[os-boundary] Routine registration keys survive reopen and reject conflicting replays', async t => {
     const path = fixtureDb(t);
     const params = { idempotencyKey: 'register-daily', title: 'Daily checks', metadata: { owner: 'operator', team: 'example' } };

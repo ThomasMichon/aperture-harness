@@ -587,12 +587,11 @@ export function openRoutinesAndInboxStore(dbPath, {
     return transaction(() => {
       const routine = getRoutine(routineId);
       if (!routine) throw makeError('not-found', `Routine not found: ${routineId}`);
-      const row = db.prepare('SELECT doc_json FROM routine_occurrences WHERE idempotency_key = ?').get(idemKey);
-      const byKey = row ? JSON.parse(row.doc_json) : null;
-      if (byKey && byKey.occurrenceId !== occurrenceId && byKey.routineId !== routine.routineId) {
-        throw makeError('conflict', 'Occurrence idempotency key belongs to another routine');
+      const bound = db.prepare('SELECT occurrence_id FROM routine_occurrences WHERE idempotency_key = ?').get(idemKey);
+      if (bound && bound.occurrence_id !== occurrenceId) {
+        throw makeError('conflict', 'Occurrence idempotency key already belongs to a different occurrence');
       }
-      const existing = getOccurrence(occurrenceId) ?? byKey;
+      const existing = getOccurrence(occurrenceId);
       const now = nowMs();
       if (existing) {
         authorizeStart?.(existing, routine);
