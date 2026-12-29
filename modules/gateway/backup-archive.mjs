@@ -1360,12 +1360,14 @@ async function applySafeStartToSqliteTier1(sqlitePath, {
     if (hasTable('gateway_records')) {
       const recordCols = db.prepare('PRAGMA table_info(gateway_records)').all().map(c => c.name);
       const hasSchemaVersionCol = recordCols.includes('schema_version');
-      const rows = db.prepare(
-        hasSchemaVersionCol
-          ? 'SELECT collection, record_id, payload, schema_version FROM gateway_records'
-          : 'SELECT collection, record_id, payload FROM gateway_records',
-      ).all();
-      const stmtUpdate = db.prepare('UPDATE gateway_records SET status = ?, payload = ?, updated_at = ? WHERE collection = ? AND record_id = ?');
+      const hasRevisionCol = recordCols.includes('revision');
+      const selectCols = ['collection', 'record_id', 'payload'];
+      if (hasSchemaVersionCol) selectCols.push('schema_version');
+      if (hasRevisionCol) selectCols.push('revision');
+      const rows = db.prepare(`SELECT ${selectCols.join(', ')} FROM gateway_records`).all();
+      const stmtUpdate = hasRevisionCol
+        ? db.prepare('UPDATE gateway_records SET status = ?, revision = ?, payload = ?, updated_at = ? WHERE collection = ? AND record_id = ?')
+        : db.prepare('UPDATE gateway_records SET status = ?, payload = ?, updated_at = ? WHERE collection = ? AND record_id = ?');
       for (const r of rows) {
         const colVer = hasSchemaVersionCol && r.schema_version !== null && r.schema_version !== undefined
           ? Number(r.schema_version)
@@ -1454,7 +1456,17 @@ async function applySafeStartToSqliteTier1(sqlitePath, {
           }
         }
         if (changed) {
-          stmtUpdate.run(typeof payload.status === 'string' ? payload.status : null, JSON.stringify(payload), nowIso, r.collection, r.record_id);
+          const baseRev = hasRevisionCol && Number.isInteger(r.revision)
+            ? r.revision
+            : (Number.isInteger(payload.revision) ? payload.revision : 0);
+          const nextRev = baseRev + 1;
+          payload.revision = nextRev;
+          payload.updatedAt = nowIso;
+          if (hasRevisionCol) {
+            stmtUpdate.run(typeof payload.status === 'string' ? payload.status : null, nextRev, JSON.stringify(payload), nowIso, r.collection, r.record_id);
+          } else {
+            stmtUpdate.run(typeof payload.status === 'string' ? payload.status : null, JSON.stringify(payload), nowIso, r.collection, r.record_id);
+          }
         }
       }
     }
@@ -1470,6 +1482,7 @@ async function applySafeStartToSqliteTier1(sqlitePath, {
 
 function acquireRenewableStateWriterLock(lockPath, { purpose, lockTtlMs = 15_000 } = {}) {
   const ownerId = `${purpose}-${randomUUID()}`;
+  const reclaimPath = `${lockPath}.reclaim`;
   const writePayload = () => {
     const now = Date.now();
     return {
@@ -1495,19 +1508,56 @@ function acquireRenewableStateWriterLock(lockPath, { purpose, lockTtlMs = 15_000
   }
 
   let released = false;
+  let lost = false;
+  const renewOnce = () => {
+    const cur = JSON.parse(readFileSync(lockPath, 'utf8'));
+    if (cur?.ownerId !== ownerId || !Number.isFinite(cur?.expiresAtMs) || Date.now() >= cur.expiresAtMs) {
+      lost = true;
+      return false;
+    }
+    const tmp = `${lockPath}.renew.${process.pid}.${randomBytes(4).toString('hex')}`;
+    writeFileSync(tmp, `${JSON.stringify(writePayload())}\n`, { encoding: 'utf8', mode: 0o600 });
+    renameSync(tmp, lockPath);
+    return true;
+  };
   const renewTimer = setInterval(() => {
-    if (released) return;
-    try {
-      const cur = JSON.parse(readFileSync(lockPath, 'utf8'));
-      if (cur?.ownerId !== ownerId) return;
-      const tmp = `${lockPath}.renew.${process.pid}.${randomBytes(4).toString('hex')}`;
-      writeFileSync(tmp, `${JSON.stringify(writePayload())}\n`, { encoding: 'utf8', mode: 0o600 });
-      renameSync(tmp, lockPath);
-    } catch { /* Best-effort lock renewal; release checks ownership before unlink. */ }
+    if (released || lost) return;
+    try { renewOnce(); } catch { lost = true; }
   }, Math.max(1000, Math.floor(lockTtlMs / 3)));
   renewTimer.unref();
 
-  return () => {
+  // Fences final publication under the state-store reclaim mutex so a Hub cannot concurrently reclaim
+  // the writer lock while restore or offline JSON resume renames staged state!
+  const assertOwnership = () => {
+    if (released || lost) {
+      throw new Error(`Writer lock ownership lost for "${lockPath}" during ${purpose}; aborting publication`);
+    }
+    let recFd = null;
+    try {
+      recFd = openSync(reclaimPath, 'wx', 0o600);
+      writeFileSync(recFd, `${JSON.stringify({ ownerId, expiresAtMs: Date.now() + lockTtlMs })}\n`, 'utf8');
+      closeSync(recFd);
+      recFd = null;
+      if (!existsSync(lockPath) || !renewOnce()) {
+        throw new Error(`Writer lock ownership lost for "${lockPath}" during ${purpose}; aborting publication`);
+      }
+    } catch (err) {
+      if (recFd !== null) { try { closeSync(recFd); } catch {} }
+      if (err?.code === 'EEXIST') {
+        throw new Error(`Concurrent writer lock reclaim in progress for "${lockPath}" during ${purpose}; aborting publication`);
+      }
+      throw err;
+    } finally {
+      try {
+        if (existsSync(reclaimPath)) {
+          const h = JSON.parse(readFileSync(reclaimPath, 'utf8'));
+          if (h?.ownerId === ownerId) rmSync(reclaimPath, { force: true });
+        }
+      } catch {}
+    }
+  };
+
+  const release = () => {
     if (released) return;
     released = true;
     clearInterval(renewTimer);
@@ -1520,6 +1570,8 @@ function acquireRenewableStateWriterLock(lockPath, { purpose, lockTtlMs = 15_000
       }
     } catch { /* Never unlink a lock whose ownership cannot be verified. */ }
   };
+
+  return { release, assertOwnership };
 }
 
 export async function restoreWholeSystemBackup({
@@ -1569,7 +1621,8 @@ export async function restoreWholeSystemBackup({
   // Acquire and renew Gateway's exclusive JSON writer lock (with valid expiresAtMs & ownership check)
   // THROUGHOUT restore staging and publication so no Hub can reclaim or overwrite state mid-restore!
   const targetStateLock = join(absTarget, 'gateway-state.json.lock');
-  const releaseRestoreLock = acquireRenewableStateWriterLock(targetStateLock, { purpose: 'whole-system-restore' });
+  const restoreLock = acquireRenewableStateWriterLock(targetStateLock, { purpose: 'whole-system-restore' });
+  const releaseRestoreLock = restoreLock.release;
   try {
   // With allowOverwrite, refuse partial-tier archives OR backend-mismatched Tier 1 restores over
   // existing managed tiers (preventing mixed-authority / unreplaced-backend state)!
@@ -2232,6 +2285,8 @@ export async function restoreWholeSystemBackup({
   const transitionJournalPath = join(absTarget, '.restore-transition.json');
   const movedBackups = []; // { targetPath, backupPath }
   const publishedTargets = []; // { targetPath, stagePath }
+  // Verify and renew writer-lock ownership under the reclaim mutex BEFORE publishing any staged tier!
+  restoreLock.assertOwnership();
   writeFilePrivateAtomic(transitionJournalPath, JSON.stringify({
     status: 'committing',
     swapTag,
@@ -2239,6 +2294,7 @@ export async function restoreWholeSystemBackup({
     startedAt: new Date(nowMs).toISOString(),
     targets: stagedPublications.map(p => p.targetPath),
   }, null, 2));
+  let transitionCommitted = false;
   try {
     for (let i = 0; i < stagedPublications.length; i++) {
       const pub = stagedPublications[i];
@@ -2262,10 +2318,7 @@ export async function restoreWholeSystemBackup({
       pgCommitFn = null;
       pgRollbackFn = null;
     }
-    try { rmSync(transitionJournalPath, { force: true }); } catch {}
-    for (const m of movedBackups) {
-      try { rmSync(m.backupPath, { recursive: true, force: true }); } catch {}
-    }
+    transitionCommitted = true;
   } catch (commitErr) {
     // Roll back PostgreSQL AND every published filesystem target; keep .restore-transition.json if ANY
     // rollback step fails so Gateway startup stays blocked instead of opening mixed-tier state!
@@ -2289,6 +2342,14 @@ export async function restoreWholeSystemBackup({
       try { rmSync(transitionJournalPath, { force: true }); } catch {}
     }
     throw commitErr;
+  }
+  // Treat transition marker removal as required finalization: retain previous-tier backups if removal fails
+  // (without rolling back an already-committed transition)!
+  if (transitionCommitted) {
+    if (existsSync(transitionJournalPath)) rmSync(transitionJournalPath);
+    for (const m of movedBackups) {
+      try { rmSync(m.backupPath, { recursive: true, force: true }); } catch {}
+    }
   }
 
   return {
@@ -2422,14 +2483,25 @@ export async function reconcileRestoredGateway({
           itemId: asset.assetId,
           detail: `Worktree on ${asset.machineId} missing live headSha to compare against recorded ${asset.headSha} (${asset.path})`,
         });
-      } else if ((asset.headSha && live.headSha !== asset.headSha) || live.dirty === true) {
+      } else if (asset.branch && !live.branch) {
+        asset.status = 'ambiguous-on-disk';
+        nextDiskDeltas.push({
+          deltaId: `disk-branch-unavailable:${k}`,
+          scope: 'disk',
+          kind: 'disk-branch-unavailable',
+          itemId: asset.assetId,
+          detail: `Worktree on ${asset.machineId} missing live branch to compare against recorded "${asset.branch}" (${asset.path})`,
+        });
+      } else if ((asset.headSha && live.headSha !== asset.headSha) || (asset.branch && live.branch !== asset.branch) || live.dirty === true) {
         asset.status = 'diverged-on-disk';
         nextDiskDeltas.push({
           deltaId: `disk-diverged:${k}`,
           scope: 'disk',
           kind: 'disk-asset-diverged',
           itemId: asset.assetId,
-          detail: `Worktree on ${asset.machineId} diverged post-backup (${asset.path})`,
+          detail: asset.branch && live.branch && live.branch !== asset.branch
+            ? `Worktree on ${asset.machineId} switched branch ("${live.branch}" != "${asset.branch}") post-backup (${asset.path})`
+            : `Worktree on ${asset.machineId} diverged post-backup (${asset.path})`,
         });
       } else {
         asset.status = 'reconciled-clean';
@@ -2574,6 +2646,7 @@ export async function resumeRestoredAutonomy({
   writeFilePrivateAtomic(stagedRecoveryPath, JSON.stringify(nextRecoveryState, null, 2));
   writeFilePrivateAtomic(recoveryBackupPath, readFileSync(absPath));
   let recoveryPublished = false;
+  let tier1Committed = false;
   let stagedTier1Path = null;
   try {
   // Record an authoritative crash-safe resume transition journal BEFORE publishing either side.
@@ -2653,7 +2726,8 @@ export async function resumeRestoredAutonomy({
       // Acquire and hold the actual renewable Tier 1 writer lock across offline read -> mutate -> atomic write
       // so no Gateway Hub can start mid-resume and race with or overwrite the resumed file!
       const lockPath = `${state.tier1Path}.lock`;
-      const releaseResumeLock = acquireRenewableStateWriterLock(lockPath, { purpose: 'offline-json-resume' });
+      const resumeLock = acquireRenewableStateWriterLock(lockPath, { purpose: 'offline-json-resume' });
+      const releaseResumeLock = resumeLock.release;
       try {
       const stateObj = JSON.parse(readFileSync(state.tier1Path, 'utf8').replace(/^\uFEFF/u, ''));
       // Require recoveryEpochId, authorityIdentity, AND authorityIncarnation to be PRESENT and EQUAL
@@ -2706,6 +2780,8 @@ export async function resumeRestoredAutonomy({
       stagedTier1Path = `${state.tier1Path}.resume-${randomBytes(4).toString('hex')}.tmp`;
       writeFilePrivateAtomic(stagedTier1Path, JSON.stringify(stateObj, null, 2));
       verifyCurrentRevision();
+      // Fence final JSON publication against writer-lock ownership under the reclaim mutex!
+      resumeLock.assertOwnership();
       // Publish recovery-state BEFORE swapping Tier 1: if recovery rename fails, Tier 1 is untouched;
       // if Tier 1 rename fails, catch restores recoveryBackupPath -> absPath so both remain paused!
       renameSync(stagedRecoveryPath, absPath);
@@ -2749,12 +2825,26 @@ export async function resumeRestoredAutonomy({
         if (hasRecords) {
           const recordCols = db.prepare('PRAGMA table_info(gateway_records)').all().map(c => c.name);
           const hasSchemaVersionCol = recordCols.includes('schema_version');
+          const hasRevisionCol = recordCols.includes('revision');
+          const selCols = ['record_id', 'payload'];
+          if (hasSchemaVersionCol) selCols.push('schema_version');
+          if (hasRevisionCol) selCols.push('revision');
           const taskRows = db.prepare(
-            hasSchemaVersionCol
-              ? "SELECT record_id, payload, schema_version FROM gateway_records WHERE collection = 'tasks' AND status = 'paused-for-recovery'"
-              : "SELECT record_id, payload FROM gateway_records WHERE collection = 'tasks' AND status = 'paused-for-recovery'",
+            `SELECT ${selCols.join(', ')} FROM gateway_records WHERE collection = 'tasks' AND status = 'paused-for-recovery'`,
           ).all();
-          const stmtUp = db.prepare('UPDATE gateway_records SET status = ?, payload = ?, updated_at = ? WHERE collection = ? AND record_id = ?');
+          const stmtUp = hasRevisionCol
+            ? db.prepare('UPDATE gateway_records SET status = ?, revision = ?, payload = ?, updated_at = ? WHERE collection = ? AND record_id = ?')
+            : db.prepare('UPDATE gateway_records SET status = ?, payload = ?, updated_at = ? WHERE collection = ? AND record_id = ?');
+          const runUp = (statusVal, row, payload, col) => {
+            const baseRev = hasRevisionCol && Number.isInteger(row.revision)
+              ? row.revision
+              : (Number.isInteger(payload.revision) ? payload.revision : 0);
+            const nextRev = baseRev + 1;
+            payload.revision = nextRev;
+            payload.updatedAt = nowIso;
+            if (hasRevisionCol) stmtUp.run(statusVal, nextRev, JSON.stringify(payload), nowIso, col, row.record_id);
+            else stmtUp.run(statusVal, JSON.stringify(payload), nowIso, col, row.record_id);
+          };
           for (const r of taskRows) {
             const colVer = hasSchemaVersionCol && r.schema_version !== null && r.schema_version !== undefined ? Number(r.schema_version) : 1;
             const payload = JSON.parse(String(r.payload));
@@ -2766,14 +2856,12 @@ export async function resumeRestoredAutonomy({
             const tid = payload.taskId || r.record_id;
             const nextStatus = skippedTaskIds.has(tid) ? 'skipped-on-recovery' : 'queued';
             payload.status = nextStatus;
-            stmtUp.run(nextStatus, JSON.stringify(payload), nowIso, 'tasks', r.record_id);
+            runUp(nextStatus, r, payload, 'tasks');
             if (nextStatus === 'queued') unpausedTasks++;
             else skippedMergedTasks++;
           }
           const routineRows = db.prepare(
-            hasSchemaVersionCol
-              ? "SELECT record_id, payload, schema_version FROM gateway_records WHERE collection = 'routines'"
-              : "SELECT record_id, payload FROM gateway_records WHERE collection = 'routines'",
+            `SELECT ${selCols.join(', ')} FROM gateway_records WHERE collection = 'routines'`,
           ).all();
           for (const r of routineRows) {
             const colVer = hasSchemaVersionCol && r.schema_version !== null && r.schema_version !== undefined ? Number(r.schema_version) : 1;
@@ -2786,7 +2874,7 @@ export async function resumeRestoredAutonomy({
             if (payload.pausedForRecovery) {
               applyMissedTickPolicy(payload, { nowMs, coalesceMissedTicks, maxCoalescedTicks });
               payload.pausedForRecovery = false;
-              stmtUp.run(typeof payload.status === 'string' ? payload.status : null, JSON.stringify(payload), nowIso, 'routines', r.record_id);
+              runUp(typeof payload.status === 'string' ? payload.status : null, r, payload, 'routines');
               unpausedRoutines++;
             }
           }
@@ -2810,7 +2898,10 @@ export async function resumeRestoredAutonomy({
     recoveryPublished = true;
   }
 
-  try { rmSync(resumeTransitionPath, { force: true }); } catch {}
+  // Remove resume transition marker as required finalization BEFORE deleting recoveryBackupPath;
+  // do NOT roll back an already-committed Tier 1 resume if marker removal fails!
+  tier1Committed = true;
+  if (existsSync(resumeTransitionPath)) rmSync(resumeTransitionPath);
   try { rmSync(recoveryBackupPath, { force: true }); } catch {}
   return {
     resumed: true,
@@ -2824,22 +2915,24 @@ export async function resumeRestoredAutonomy({
     recoveryState: nextRecoveryState,
   };
   } catch (err) {
-    let rolledBackRecovery = !recoveryPublished;
-    if (recoveryPublished && existsSync(recoveryBackupPath)) {
-      try {
-        renameSync(recoveryBackupPath, absPath);
-        rolledBackRecovery = true;
-      } catch {
-        rolledBackRecovery = false;
+    if (!tier1Committed) {
+      let rolledBackRecovery = !recoveryPublished;
+      if (recoveryPublished && existsSync(recoveryBackupPath)) {
+        try {
+          renameSync(recoveryBackupPath, absPath);
+          rolledBackRecovery = true;
+        } catch {
+          rolledBackRecovery = false;
+        }
       }
-    }
-    try { if (stagedTier1Path && existsSync(stagedTier1Path)) rmSync(stagedTier1Path, { force: true }); } catch {}
-    try { if (existsSync(stagedRecoveryPath)) rmSync(stagedRecoveryPath, { force: true }); } catch {}
-    // Keep recoveryBackupPath AND .resume-transition.json whenever rollback of recovery-state failed so
-    // Gateway remains safely paused and the operator can repair the interrupted transition!
-    if (rolledBackRecovery) {
-      try { if (existsSync(recoveryBackupPath)) rmSync(recoveryBackupPath, { force: true }); } catch {}
-      try { if (existsSync(resumeTransitionPath)) rmSync(resumeTransitionPath, { force: true }); } catch {}
+      try { if (stagedTier1Path && existsSync(stagedTier1Path)) rmSync(stagedTier1Path, { force: true }); } catch {}
+      try { if (existsSync(stagedRecoveryPath)) rmSync(stagedRecoveryPath, { force: true }); } catch {}
+      // Keep recoveryBackupPath AND .resume-transition.json whenever rollback of recovery-state failed so
+      // Gateway remains safely paused and the operator can repair the interrupted transition!
+      if (rolledBackRecovery) {
+        try { if (existsSync(recoveryBackupPath)) rmSync(recoveryBackupPath, { force: true }); } catch {}
+        try { if (existsSync(resumeTransitionPath)) rmSync(resumeTransitionPath, { force: true }); } catch {}
+      }
     }
     throw err;
   }

@@ -440,6 +440,7 @@ export function createAhpControlOps({
       if (att.venueId !== venueId) continue;
       if (att.status !== 'pending' && att.status !== 'attached') continue;
       if (!leaseLive || (activeLeaseSession && att.sessionId !== activeLeaseSession)) {
+        assertCompatibleAhpSchema(att, `Attachment ${att.attachmentId}`);
         attachments[att.attachmentId] = deepMergePreservingUnknown(att, {
           status: 'detached',
           detachedAt: nowIso,
@@ -627,6 +628,7 @@ export function createAhpControlOps({
         }
         const keyStillLive = liveLease && (!venue.lease?.sessionId || venue.lease.sessionId === sessionId);
         if (!keyStillLive) {
+          assertCompatibleAhpSchema(existingByKey, `Attachment ${existingByKey.attachmentId}`);
           const prevExpired = existingByKey;
           attachments[existingByKey.attachmentId] = deepMergePreservingUnknown(existingByKey, {
             status: 'detached',

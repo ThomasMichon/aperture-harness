@@ -203,7 +203,8 @@ export function openArtifactStore(rootDir, {
 
       CREATE TABLE IF NOT EXISTS pin_cuts (
         pin_id TEXT PRIMARY KEY,
-        created_at TEXT NOT NULL
+        created_at TEXT NOT NULL,
+        refs_json TEXT
       );
 
       CREATE TABLE IF NOT EXISTS pins (
@@ -436,7 +437,11 @@ export function openArtifactStore(rootDir, {
     // (including empty cuts) so retries return the exact original backup cut idempotently.
     db.exec('BEGIN IMMEDIATE');
     try {
-      const existingCut = db.prepare('SELECT pin_id FROM pin_cuts WHERE pin_id = ?').get(pinId);
+      const pinCutCols = db.prepare('PRAGMA table_info(pin_cuts)').all().map(c => c.name);
+      if (!pinCutCols.includes('refs_json')) {
+        db.exec('ALTER TABLE pin_cuts ADD COLUMN refs_json TEXT');
+      }
+      const existingCut = db.prepare('SELECT pin_id, refs_json FROM pin_cuts WHERE pin_id = ?').get(pinId);
       if (existingCut) {
         const stored = db.prepare(`
           SELECT p.sha256, b.size_bytes FROM pins p
@@ -444,24 +449,21 @@ export function openArtifactStore(rootDir, {
           WHERE p.pin_id = ?
           ORDER BY p.sha256 ASC
         `).all(pinId);
-        const refWhere = ['(r.expires_at IS NULL OR r.expires_at > ?)', 'r.sha256 IN (SELECT sha256 FROM pins WHERE pin_id = ?)'];
-        const refParams = [nowIso, pinId];
-        if (scopeKey) { refWhere.push('r.scope_key = ?'); refParams.push(assertSafeScope(scopeKey)); }
-        if (!includeCache) { refWhere.push("r.retention_class = 'non-regenerable'"); }
-        const refRows = db.prepare(`
-          SELECT r.scope_key, r.sha256, r.media_type, r.retention_class, r.created_at, r.updated_at, r.expires_at, r.ref_count
-          FROM artifact_refs r
-          WHERE ${refWhere.join(' AND ')}
-          ORDER BY r.scope_key ASC, r.sha256 ASC
-        `).all(...refParams);
-        db.exec('COMMIT');
-        return {
-          pinId,
-          reusedCut: true,
-          pinnedCount: stored.length,
-          totalBytes: stored.reduce((s, r) => s + r.size_bytes, 0),
-          hashes: stored.map(r => r.sha256),
-          refs: refRows.map(r => ({
+        let storedRefs = [];
+        if (typeof existingCut.refs_json === 'string' && existingCut.refs_json.length > 0) {
+          storedRefs = JSON.parse(existingCut.refs_json);
+        } else {
+          const refWhere = ['(r.expires_at IS NULL OR r.expires_at > ?)', 'r.sha256 IN (SELECT sha256 FROM pins WHERE pin_id = ?)'];
+          const refParams = [nowIso, pinId];
+          if (scopeKey) { refWhere.push('r.scope_key = ?'); refParams.push(assertSafeScope(scopeKey)); }
+          if (!includeCache) { refWhere.push("r.retention_class = 'non-regenerable'"); }
+          const refRows = db.prepare(`
+            SELECT r.scope_key, r.sha256, r.media_type, r.retention_class, r.created_at, r.updated_at, r.expires_at, r.ref_count
+            FROM artifact_refs r
+            WHERE ${refWhere.join(' AND ')}
+            ORDER BY r.scope_key ASC, r.sha256 ASC
+          `).all(...refParams);
+          storedRefs = refRows.map(r => ({
             scopeKey: r.scope_key,
             sha256: r.sha256,
             mediaType: r.media_type,
@@ -470,7 +472,16 @@ export function openArtifactStore(rootDir, {
             updatedAt: r.updated_at,
             expiresAt: r.expires_at,
             refCount: r.ref_count,
-          })),
+          }));
+        }
+        db.exec('COMMIT');
+        return {
+          pinId,
+          reusedCut: true,
+          pinnedCount: stored.length,
+          totalBytes: stored.reduce((s, r) => s + r.size_bytes, 0),
+          hashes: stored.map(r => r.sha256),
+          refs: storedRefs,
         };
       }
 
@@ -494,7 +505,18 @@ export function openArtifactStore(rootDir, {
         ORDER BY r.scope_key ASC, r.sha256 ASC
       `).all(...params);
 
-      db.prepare('INSERT INTO pin_cuts (pin_id, created_at) VALUES (?, ?)').run(pinId, nowIso);
+      const refs = refRows.map(r => ({
+        scopeKey: r.scope_key,
+        sha256: r.sha256,
+        mediaType: r.media_type,
+        retentionClass: r.retention_class,
+        createdAt: r.created_at,
+        updatedAt: r.updated_at,
+        expiresAt: r.expires_at,
+        refCount: r.ref_count,
+      }));
+
+      db.prepare('INSERT INTO pin_cuts (pin_id, created_at, refs_json) VALUES (?, ?, ?)').run(pinId, nowIso, JSON.stringify(refs));
       const ins = db.prepare('INSERT OR IGNORE INTO pins (pin_id, sha256, created_at) VALUES (?, ?, ?)');
       for (const r of rows) ins.run(pinId, r.sha256, nowIso);
       db.exec('COMMIT');
@@ -505,16 +527,7 @@ export function openArtifactStore(rootDir, {
         pinnedCount: rows.length,
         totalBytes: rows.reduce((s, r) => s + r.size_bytes, 0),
         hashes: rows.map(r => r.sha256),
-        refs: refRows.map(r => ({
-          scopeKey: r.scope_key,
-          sha256: r.sha256,
-          mediaType: r.media_type,
-          retentionClass: r.retention_class,
-          createdAt: r.created_at,
-          updatedAt: r.updated_at,
-          expiresAt: r.expires_at,
-          refCount: r.ref_count,
-        })),
+        refs,
       };
     } catch (err) {
       db.exec('ROLLBACK');
