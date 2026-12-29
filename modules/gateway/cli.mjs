@@ -799,6 +799,10 @@ export async function main(argv) {
               throw new Error('gateway-hub recoveryStatePath must be a non-empty string');
             }
           }
+          const wikiPath = flags['working-wiki-path'] ?? c.workingWikiDir;
+          if (wikiPath != null && (typeof wikiPath !== 'string' || !wikiPath.trim())) {
+            throw new Error('Gateway Working Wiki path must be a non-empty string');
+          }
           buildVerifierFromConfig(c.auth);
         },
       });
@@ -807,6 +811,8 @@ export async function main(argv) {
       const recoveryStatePath = flags['recovery-state']
         ? resolve(flags['recovery-state'])
         : (cfg.recoveryStatePath ? resolve(cfg.recoveryStatePath) : null);
+      const wikiPath = flags['working-wiki-path'] ?? cfg.workingWikiDir;
+      const workingWikiDir = wikiPath ? resolve(wikiPath.trim()) : null;
       const isCliRecoveryPaused = () => {
         if (!recoveryStatePath) return false;
         const transitionMarker = join(dirname(recoveryStatePath), '.resume-transition.json');
@@ -831,7 +837,7 @@ export async function main(argv) {
       const relCfg = cfg.relationalState && typeof cfg.relationalState === 'object' ? cfg.relationalState : null;
       const relSqlitePath = flags['relational-state-sqlite'] || relCfg?.sqlitePath || null;
       const { assertNoInterruptedRestore } = await import('./state-store.mjs');
-      assertNoInterruptedRestore(statePath, relSqlitePath, recoveryStatePath, artifactStoreDir);
+      assertNoInterruptedRestore(statePath, relSqlitePath, recoveryStatePath, artifactStoreDir, workingWikiDir);
       let stateStore = null;
       if (statePath) {
         const { createGatewayStateStore } = await import('./state-store.mjs');
@@ -905,6 +911,7 @@ export async function main(argv) {
         stateStore,
         artifactStoreDir,
         recoveryStatePath,
+        workingWikiDir,
         statePolicy: stateCfg?.policy || {},
         providerPolicy: cfg.providerPolicy || {},
         hubMachineId: stateCfg?.machineId || 'gateway-hub',

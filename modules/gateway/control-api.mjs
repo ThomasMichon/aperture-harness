@@ -892,8 +892,8 @@ export function createControlPlane({
     return pressure;
   }
 
-  async function runModeratorSweep(params, actor) {
-    assertMaintenanceWritable();
+  async function runModeratorSweep(params, actor, assertAllowed = assertMaintenanceWritable) {
+    assertAllowed();
     const coordinator = getModeratorCoordinator?.();
     if (!coordinator) throw new StateStoreError('not-found', 'Moderator coordinator is not configured on this Gateway Hub');
     const dist = getKnowledgeDistiller?.();
@@ -902,24 +902,27 @@ export function createControlPlane({
       actor,
       getQuotaPressureLevel: readQuotaPressureLevel,
       ...(dist ? {
-        enqueueDistillationFn: job => dist.enqueueDistillation(job),
+        enqueueDistillationFn: job => {
+          assertAllowed();
+          return dist.enqueueDistillation(job);
+        },
         listDistillationTopicKeysFn: () => dist.listTopicKeys?.(),
       } : {}),
       ...(typeof archiveSweepThreadFn === 'function' ? {
         archiveThreadFn: req => {
-          assertMaintenanceWritable();
+          assertAllowed();
           return archiveSweepThreadFn(req);
         },
       } : {}),
       ...(typeof emitPlanSweepCardFn === 'function' ? {
         emitPlanSweepCardFn: spec => {
-          assertMaintenanceWritable();
+          assertAllowed();
           return emitPlanSweepCardFn(spec);
         },
       } : {}),
     });
     if (result.stalledAutopilot?.length) {
-      assertMaintenanceWritable();
+      assertAllowed();
       for (const { threadId, executionStatus, stalledHours } of result.stalledAutopilot) {
         emitChange('moderator.thread-stalled', { threadId, executionStatus, stalledHours });
       }
@@ -927,15 +930,15 @@ export function createControlPlane({
     return result;
   }
 
-  async function processIdleDistillation({ quotaPressureLevel = 'normal', maxJobs } = {}) {
-    assertMaintenanceWritable();
+  async function processIdleDistillation({ quotaPressureLevel = 'normal', maxJobs } = {}, assertAllowed = assertMaintenanceWritable) {
+    assertAllowed();
     const dist = getKnowledgeDistiller?.();
     if (!dist) throw new StateStoreError('not-found', 'Knowledge Distiller is not configured on this Gateway Hub');
     const requested = pressureLevels.indexOf(quotaPressureLevel);
     if (requested < 0) throw new StateStoreError('invalid-input', 'Invalid quotaPressureLevel');
     const authoritative = pressureLevels.indexOf(await readQuotaPressureLevel());
-    assertMaintenanceWritable();
-    return dist.processIdleBatch({ maxJobs, quotaPressureLevel: pressureLevels[Math.max(authoritative, requested)] });
+    assertAllowed();
+    return dist.processIdleBatch({ maxJobs, quotaPressureLevel: pressureLevels[Math.max(authoritative, requested)], assertAllowed });
   }
 
   function buildObservatorySnapshot(filter = {}) {

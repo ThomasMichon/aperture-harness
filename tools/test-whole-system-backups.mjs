@@ -531,7 +531,7 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     const dir = makeTmp('backup-wiki-');
     const keyHex = randomBytes(32).toString('hex');
     const wikiDir = join(dir, 'wiki-src.git');
-    const wiki = openWorkingWiki(wikiDir);
+    const wiki = openWorkingWiki(wikiDir, { branch: 'refs/heads/briefs' });
     const c1 = wiki.putPage('topics/recovery.md', '# Recovery Runbook\n\nVerified fresh-host restore.\n', {
       message: 'Add recovery dossier',
     });
@@ -1033,6 +1033,31 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     }
   });
 
+  test('[os-boundary] a standalone file backup syncs its published output directory', async (t) => {
+    const dir = makeTmp('backup-output-sync-');
+    const outputPath = join(dir, 'backup.apbk');
+    const fs = createRequire(import.meta.url)('node:fs');
+    const original = { open: fs.openSync, fsync: fs.fsyncSync, close: fs.closeSync };
+    let synced = false;
+    const mocks = [
+      t.mock.method(fs, 'openSync', (path, ...args) => path === dir ? -1 : original.open(path, ...args)),
+      t.mock.method(fs, 'closeSync', fd => { if (fd !== -1) original.close(fd); }),
+      t.mock.method(fs, 'fsyncSync', fd => {
+        if (fd !== -1) return original.fsync(fd);
+        assert.equal(inspectBackupFileHeader(outputPath).header.formatVersion, 2);
+        synced = true;
+      }),
+    ];
+    syncBuiltinESMExports();
+    try {
+      await createWholeSystemBackup({ backupKey: randomBytes(32), outputPath, tier1: { snapshot: { schemaVersion: 1 } } });
+      assert.equal(synced, true);
+    } finally {
+      for (const mock of mocks) mock.mock.restore();
+      syncBuiltinESMExports();
+    }
+  });
+
   test('[os-boundary] corrupt newer archives cannot evict complete backups, and unlimited sinks skip existing archives', async (t) => {
     const dir = makeTmp('sink-integrity-');
     const backupKey = randomBytes(32);
@@ -1366,7 +1391,10 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     const backupKey = randomBytes(32);
     const sqlitePath = join(dir, 'source.sqlite');
     const source = await openRelationalGatewayStore({ sqlitePath });
-    await source.putRecord('tasks', 'queued', { taskId: 'queued', kind: 'maintenance', status: 'queued' });
+    await source.putRecord('tasks', 'queued', { taskId: 'queued', kind: 'maintenance', status: 'paused-for-recovery' });
+    await source.putRecord('assets', 'missing', {
+      assetId: 'missing', kind: 'worktree', status: 'missing', machineId: 'worker-a', path: '/workspace/missing',
+    });
     await source.putRecord('tasks', 'completed', { taskId: 'completed', status: 'completed', payload: { repo: 'example/app', prNumber: 125 } });
     await source.close();
     const targetDir = join(dir, 'restored');
@@ -1379,9 +1407,12 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     const restoreOpts = { targetDir, backupKey, archiveBuffer: backup.envelope };
     const { paths, recoveryState } = await restoreWholeSystemBackup(restoreOpts);
     assert.deepEqual(recoveryState.externalRefs, []);
+    assert.equal(recoveryState.pausedAutopilotItems[0].taskId, 'queued');
+    assert.equal(recoveryState.diskAssets[0].status, 'missing');
     await reconcileRestoredGateway({
       recoveryStatePath: paths.recoveryStatePath,
       verifyPriorGatewayFenced: async () => ({ stoppedOrFenced: true, grantsRevoked: true }),
+      probeHostDisk: async () => [],
     });
     const writer = await openRelationalGatewayStore({ sqlitePath: paths.tier1Path, writerId: 'live-writer' });
     try {
@@ -1510,6 +1541,7 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     const assets = {
       work: { assetId: 'work', kind: 'worktree', machineId: 'worker-a', path: '/workspace/app' },
       repo: { assetId: 'repo', kind: 'repo', machineId: 'worker-a', path: '/workspace/source' },
+      missing: { assetId: 'missing', kind: 'worktree', status: 'missing', machineId: 'worker-a', path: '/workspace/missing' },
     };
     const { envelope } = await createWholeSystemBackup({ backupKey, tier1: { snapshot: { schemaVersion: 1, assets } } });
     const { paths } = await restoreWholeSystemBackup({ archiveBuffer: envelope, backupKey, targetDir: join(dir, 'restored') });
@@ -1517,11 +1549,13 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     const reconciled = await reconcileRestoredGateway({
       ...options,
       verifyPriorGatewayFenced: async () => ({ stoppedOrFenced: true, grantsRevoked: true }),
-      probeHostDisk: async () => Object.values(assets).map(asset => ({ ...asset, headSha: 'aaa111', dirty: false })),
+      probeHostDisk: async () => Object.values(assets).filter(asset => asset.status !== 'missing')
+        .map(asset => ({ ...asset, headSha: 'aaa111', dirty: false })),
     });
     assert.deepEqual(reconciled.unresolvedDeltas.map(delta => delta.kind), [
       'disk-head-baseline-missing', 'disk-head-baseline-missing',
     ]);
+    assert.equal(reconciled.recoveryState.diskAssets.find(asset => asset.assetId === 'missing').status, 'missing');
     await assert.rejects(resumeRestoredAutonomy(options), /unresolved post-backup delta/iu);
     assert.equal((await resumeRestoredAutonomy({
       ...options, operatorOverrides: reconciled.unresolvedDeltas.map(delta => delta.deltaId),
@@ -1578,7 +1612,9 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     writeFileSync(keyPath, backupKey);
     const tokens = { [randomBytes(32).toString('hex')]: { principal: 'operator', roles: ['admin'] } };
     writeFileSync(configPath, JSON.stringify({ port: 8798, auth: { scheme: 'static-tokens', tokens } }));
-    await createWholeSystemBackup({ backupKey, outputPath: archivePath, tier1: { snapshot: { schemaVersion: 1 } } });
+    const wikiRepoDir = join(dir, 'source-wiki.git');
+    openWorkingWiki(wikiRepoDir);
+    await createWholeSystemBackup({ backupKey, outputPath: archivePath, wikiRepoDir, tier1: { snapshot: { schemaVersion: 1 } } });
     const targetDir = join(dir, 'restored');
     const args = ['gateway', 'restore', archivePath, '--key-file', keyPath, '--target-dir', ` ${targetDir} `,
       '--gateway-config', configPath, '--engine', 'podman'];
@@ -1593,6 +1629,8 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
         const config = JSON.parse(deployment.hubConfigJson);
         assert.equal(config.state.path, '/var/lib/aperture-gateway/gateway-state.json');
         assert.equal(config.recoveryStatePath, '/var/lib/aperture-gateway/recovery-state.json');
+        assert.equal(config.workingWikiDir, '/var/lib/aperture-gateway/working-wiki.git');
+        assert.ok(existsSync(join(targetDir, 'working-wiki.git', 'HEAD')));
         assert.equal(config.artifactStoreDir, undefined);
         const saved = JSON.parse(readFileSync(join(targetDir, 'recovery-state.json'), 'utf8'));
         assert.equal(saved.recoveryEpochId, deployment.recoveryEpochId);
@@ -1657,7 +1695,8 @@ subprocess.run = oci
 urllib.request.urlopen = lambda *a, **kw: Health()
 payload = {"action": "deploy", "namespace": "default", "roleId": "gateway", "containerName": "aperture-gateway",
            "port": 8797, "configHash": "desired-a", "files": {"Containerfile": ""}, "stateMount": True,
-           "restoredStateDir": source, "recoveryEpochId": "epoch-a", "hubConfigJson": "{}"}
+           "restoredStateDir": source, "recoveryEpochId": "epoch-a",
+           "hubConfigJson": json.dumps({"workingWikiDir": "/var/lib/aperture-gateway/working-wiki.git"})}
 script = compile(fixture["script"], "<reconciler>", "exec")
 def deploy(overrides):
     sys.stdin = io.StringIO(json.dumps({**payload, **overrides}))
@@ -1683,7 +1722,10 @@ os.close = lambda fd: None if fd == -1 else original_close(fd)
 assert deploy({})["event"] == "unchanged"
 assert commands == ["inspect"], commands
 assert syncs == ["epoch-a"], syncs
-with open(binding, encoding="utf-8") as f: assert json.load(f)["stateDir"] == source
+with open(binding, encoding="utf-8") as f:
+    saved = json.load(f)
+    assert saved["stateDir"] == source
+    assert saved["workingWikiDir"] == "/var/lib/aperture-gateway/working-wiki.git"
 commands.clear()
 assert deploy({"replace": True})["event"] == "redeployed"
 assert "build" in commands and "stop" in commands, commands

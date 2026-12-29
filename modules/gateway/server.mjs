@@ -79,7 +79,7 @@ export function createGatewayHub({
   const browserAuthHandler = createBrowserAuthHandler(browserAuth);
 
   // Refuse startup if an interrupted restore publication journal exists in the target state/recovery dir!
-  for (const checkPath of [statePath, recoveryStatePath, artifactStoreDir]) {
+  for (const checkPath of [statePath, recoveryStatePath, artifactStoreDir, workingWikiDir]) {
     if (!checkPath) continue;
     const candidateDirs = [dirname(checkPath), checkPath];
     for (const d of candidateDirs) {
@@ -1691,14 +1691,18 @@ export function createGatewayHub({
     if (maintenanceClosed || !activeStateStore || activeStateStore.closed || activeStateStore.standby || activeStateStore.readOnly) return false;
     try { activeStateStore.assertWritable?.(); }
     catch { return false; }
-    return true;
+    return !activeStateStore.autonomyPaused && !readLiveRecoveryState()?.unattendedAutonomyPaused;
+  }
+
+  function assertAutomaticMaintenanceAllowed() {
+    if (!canRunMaintenance()) throw new StateStoreError('recovery-paused', 'Automatic maintenance is paused');
   }
 
   async function sweepBackendThreads() {
     const threads = await listSweepThreads();
     if (!canRunMaintenance()) return;
     if (!Array.isArray(threads)) throw new StateStoreError('invalid-input', 'Moderator thread scan must return an array of threads');
-    await controlPlane.runModeratorSweep({ threads }, { principal: hubMachineId, roles: ['admin'] });
+    await controlPlane.runModeratorSweep({ threads }, { principal: hubMachineId, roles: ['admin'] }, assertAutomaticMaintenanceAllowed);
   }
 
   // Evict dead/half-open connections promptly (teardown + destroy socket).
@@ -1743,7 +1747,7 @@ export function createGatewayHub({
     }
     if (!distillationInFlight && (lazyKnowledgeDistiller?.queueLength() ?? distillationJobStore?.countDistillationJobs() ?? 0) > 0) {
       distillationInFlight = true;
-      controlPlane.processIdleDistillation({ maxJobs: 2 })
+      controlPlane.processIdleDistillation({ maxJobs: 2 }, assertAutomaticMaintenanceAllowed)
         .catch(err => reportStateError(err, { subsystem: 'working-wiki' }))
         .finally(() => { distillationInFlight = false; });
     }

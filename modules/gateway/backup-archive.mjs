@@ -115,9 +115,11 @@ function recoverTask(task, taskId, pausedAutopilotItems, openExternalRefs) {
   let changed = Boolean(task.lease || task.claim);
   if (task.lease) task.lease = null;
   if (task.claim) task.claim = null;
-  if (!isInteractiveRecoveryTask(task) && runnable && !alreadyPaused) {
-    task.status = 'paused-for-recovery';
-    changed = true;
+  if (alreadyPaused || (!isInteractiveRecoveryTask(task) && runnable)) {
+    if (!alreadyPaused) {
+      task.status = 'paused-for-recovery';
+      changed = true;
+    }
     pausedAutopilotItems.push({ taskId, title: task.title || taskId, repo, prNumber, targetRef });
   }
   if (runnable && repo && prNumber !== null) {
@@ -668,6 +670,7 @@ function packBackupFile(path, bundle, { archiveId, createdAt, keyId, backupKey }
       fsyncSync(fd);
     } finally { closeSync(fd); }
     renameSync(part, out);
+    syncDirectory(dirname(out));
     return { path: out, ...describeSource(fileSource(out)) };
   } finally { rmSync(part, { force: true }); }
 }
@@ -1961,7 +1964,8 @@ async function applySafeStartToSqliteTier1(sqlitePath, {
               path: payload.path,
               branch: payload.branch || null,
               headSha: payload.headSha || null,
-              status: 'pending-reconciliation',
+              archivedStatus: payload.status ?? null,
+              status: payload.status === 'missing' ? 'missing' : 'pending-reconciliation',
             });
           }
         } else if (r.collection === 'tasks') {
@@ -2459,7 +2463,8 @@ async function restoreVerifiedWholeSystemBackup({
             path: a.path,
             branch: a.branch || null,
             headSha: a.headSha || null,
-            status: 'pending-reconciliation',
+            archivedStatus: a.status ?? null,
+            status: a.status === 'missing' ? 'missing' : 'pending-reconciliation',
           });
         }
       }
@@ -3041,6 +3046,10 @@ export async function reconcileRestoredGateway({
       trackedKeys.add(k);
       const live = liveByKey.get(k);
       if (!live) {
+        if (asset.archivedStatus === 'missing') {
+          asset.status = 'missing';
+          continue;
+        }
         asset.status = 'missing-on-disk';
         nextDiskDeltas.push({
           deltaId: `disk-missing:${k}`,
@@ -3048,6 +3057,15 @@ export async function reconcileRestoredGateway({
           kind: 'disk-asset-missing',
           itemId: asset.assetId,
           detail: `Restored worktree/asset missing on ${asset.machineId}: ${asset.path}`,
+        });
+      } else if (asset.archivedStatus === 'missing') {
+        asset.status = 'ambiguous-on-disk';
+        nextDiskDeltas.push({
+          deltaId: `disk-reappeared:${k}`,
+          scope: 'disk',
+          kind: 'disk-asset-reappeared',
+          itemId: asset.assetId,
+          detail: `Previously missing asset is now present on ${asset.machineId}: ${asset.path}`,
         });
       } else if ((asset.kind === 'worktree' || asset.kind === 'repo' || asset.branch)
         && (typeof asset.headSha !== 'string' || !asset.headSha.trim())) {

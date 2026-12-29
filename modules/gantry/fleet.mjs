@@ -188,6 +188,7 @@ if adopting:
         "epoch": payload["recoveryEpochId"],
         "state": {key: value for key, value in (recovery_config.get("state") or {}).items() if key in layout_keys},
         "artifactStoreDir": recovery_config.get("artifactStoreDir"),
+        "workingWikiDir": recovery_config.get("workingWikiDir"),
     }
 elif os.path.exists(adoption_path):
     with open(adoption_path, encoding="utf-8") as fh:
@@ -210,6 +211,11 @@ if adoption is not None:
     saved_layout = {key: value for key, value in (adoption.get("state") or {}).items() if key in ("backupDir", "machineId", "autoMigrate")}
     cfg["state"] = {**saved_layout, **(cfg.get("state") or {}), "path": "/var/lib/aperture-gateway/gateway-state.json"}
     cfg["recoveryStatePath"] = "/var/lib/aperture-gateway/recovery-state.json"
+    wiki_dir = adoption.get("workingWikiDir")
+    if "workingWikiDir" not in adoption and os.path.isdir(os.path.join(state_dir, "working-wiki.git")):
+        wiki_dir = "/var/lib/aperture-gateway/working-wiki.git"
+    if wiki_dir:
+        cfg["workingWikiDir"] = wiki_dir
     cfg.pop("artifactStoreDir", None)
     if adoption.get("artifactStoreDir"):
         cfg["artifactStoreDir"] = adoption["artifactStoreDir"]
@@ -924,6 +930,7 @@ export function deployGatewayRole({
     hubConfig.recoveryStatePath = `${GATEWAY_STATE_MOUNT_DIR}/recovery-state.json`;
   }
   if (roleSpec.browserAuth !== undefined) hubConfig.browserAuth = roleSpec.browserAuth;
+  if (roleSpec.workingWikiDir) hubConfig.workingWikiDir = assertGatewayStateContainerPath(roleSpec.workingWikiDir, 'workingWikiDir');
   const stateMount = Boolean(stateOpt) || Boolean(hubConfig.artifactStoreDir);
   const hubConfigJson = `${JSON.stringify(hubConfig, null, 2)}\n`;
   const configHash = computeGatewayRoleConfigHash({

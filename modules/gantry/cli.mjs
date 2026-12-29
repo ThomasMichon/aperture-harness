@@ -589,6 +589,7 @@ export async function main(argv, { drivers = null, platform = process.platform }
           providerPolicy: config.providerPolicy,
           state: { path: '/var/lib/aperture-gateway/gateway-state.json', policy: config.state?.policy, machineId: config.state?.machineId },
           artifactStoreDir: res.paths.artifactStoreDir ? '/var/lib/aperture-gateway/artifacts' : false,
+          workingWikiDir: res.paths.wikiRepoDir ? '/var/lib/aperture-gateway/working-wiki.git' : null,
           engine: typeof flags.engine === 'string' ? flags.engine : (suiteOverlays.containerPolicy?.preferredEngine || 'auto'),
           allowedEngines: suiteOverlays.containerPolicy?.allowedEngines || undefined,
           replace: parseStrictBoolFlag(flags.replace, 'replace'),
