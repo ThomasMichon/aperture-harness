@@ -1,6 +1,6 @@
 import { chmodSync, closeSync, existsSync, mkdirSync, openSync, statSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { dirname } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import { compressPayload, decompressPayload, SESSION_LOG_SCHEMA_VERSION, sha256Hex } from './codec.mjs';
 import { assertSafeBatchId, sanitizeSessionEvent } from './ingest.mjs';
 
@@ -9,12 +9,25 @@ export const DEFAULT_CATALOG_BUDGET_BYTES = 10 * 1024 * 1024 * 1024; // 10 GiB p
 
 const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$/u;
 
+let cachedDatabaseSync = null;
+function getDatabaseSync() {
+  if (cachedDatabaseSync) return cachedDatabaseSync;
+  try {
+    const req = createRequire(import.meta.url);
+    const mod = req('node:sqlite');
+    cachedDatabaseSync = mod.DatabaseSync;
+    return cachedDatabaseSync;
+  } catch (err) {
+    throw new Error(`Session Logging catalog requires built-in node:sqlite (Node.js >= 22.13, or 22.5+ with --experimental-sqlite): ${err.message}`);
+  }
+}
+
 function tightenPrivateFile(filePath) {
   if (process.platform === 'win32' || !existsSync(filePath)) return;
   try { chmodSync(filePath, 0o600); } catch { /* Best-effort POSIX tightening. */ }
 }
 
-function precheckExistingSchemaVersion(dbPath) {
+function precheckExistingSchemaVersion(dbPath, DatabaseSync) {
   if (dbPath === ':memory:' || !existsSync(dbPath)) return;
   const ro = new DatabaseSync(dbPath, { readOnly: true });
   try {
@@ -57,10 +70,15 @@ function escapeFtsQuery(raw) {
  */
 export function openSessionLogCatalog(dbPath, {
   maxBudgetBytes = DEFAULT_CATALOG_BUDGET_BYTES,
+  maxPhysicalBytes = null,
 } = {}) {
+  const DatabaseSync = getDatabaseSync();
   const safeMaxBudgetBytes = Number.isFinite(maxBudgetBytes) && maxBudgetBytes >= 4096
     ? Math.floor(maxBudgetBytes)
     : DEFAULT_CATALOG_BUDGET_BYTES;
+  const safeMaxPhysicalBytes = Number.isFinite(maxPhysicalBytes) && maxPhysicalBytes >= 4096
+    ? Math.floor(maxPhysicalBytes)
+    : null;
 
   if (dbPath !== ':memory:') {
     const dir = dirname(dbPath);
@@ -72,7 +90,7 @@ export function openSessionLogCatalog(dbPath, {
     }
     if (existsSync(dbPath)) {
       // Inspect existing schemaVersion read-only BEFORE running mutating pragmas or DDL.
-      precheckExistingSchemaVersion(dbPath);
+      precheckExistingSchemaVersion(dbPath, DatabaseSync);
       tightenPrivateFile(dbPath);
     } else if (process.platform !== 'win32') {
       // Create new DB file with 0600 permissions before SQLite initializes it.
@@ -158,6 +176,7 @@ export function openSessionLogCatalog(dbPath, {
       source_id TEXT NOT NULL,
       scope_key TEXT NOT NULL,
       payload_sha256 TEXT NOT NULL DEFAULT '',
+      meta_sha256 TEXT NOT NULL DEFAULT '',
       accepted_at TEXT NOT NULL,
       record_count INTEGER NOT NULL,
       uncompressed_bytes INTEGER NOT NULL,
@@ -221,10 +240,10 @@ export function openSessionLogCatalog(dbPath, {
     return stmt;
   };
 
-  const stmtBatchExists = db.prepare('SELECT batch_id, source_id, scope_key, payload_sha256, record_count FROM ingest_batches WHERE batch_id = ?');
+  const stmtBatchExists = db.prepare('SELECT batch_id, source_id, scope_key, payload_sha256, meta_sha256, record_count FROM ingest_batches WHERE batch_id = ?');
   const stmtInsertBatch = prepWrite(`
-    INSERT INTO ingest_batches (batch_id, source_id, scope_key, payload_sha256, accepted_at, record_count, uncompressed_bytes, compressed_bytes)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO ingest_batches (batch_id, source_id, scope_key, payload_sha256, meta_sha256, accepted_at, record_count, uncompressed_bytes, compressed_bytes)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   const stmtSessionExists = db.prepare('SELECT 1 FROM sessions WHERE scope_key = ? AND session_id = ?');
   const stmtTrimOldestReceipt = prepWrite(`
@@ -362,42 +381,46 @@ export function openSessionLogCatalog(dbPath, {
     stmtDelZeroBlob.run(blobHash, scopeKey);
   }
 
-  // Measure initial empty-schema baseline so measured SQLite page/WAL growth enforces budgets accurately.
-  const initialEvents = db.prepare('SELECT COUNT(*) AS cnt FROM events').get()?.cnt || 0;
-  const baselineSchemaBytes = initialEvents === 0 ? measureCatalogDiskBytes() : 0;
-
-  function measureEffectiveStorageBytes(scopeKey) {
-    const logical = measureLogicalScopeBytes(scopeKey);
-    const diskGrowth = Math.max(0, measureCatalogDiskBytes() - baselineSchemaBytes);
-    // For full-scale fleet budgets (>= 1 MiB), enforce the raw on-disk DB+WAL+SHM ceiling directly as well.
-    if (safeMaxBudgetBytes >= 1024 * 1024 && dbPath !== ':memory:') {
-      return Math.max(logical, measureCatalogDiskBytes());
-    }
-    return Math.max(logical, diskGrowth);
+  function computeEnvelopeMetaSha256(env) {
+    return sha256Hex(Buffer.from(JSON.stringify({
+      sourceGeneration: env.sourceGeneration ?? null,
+      startOffset: env.startOffset ?? null,
+      endOffset: env.endOffset ?? null,
+      gaps: Array.isArray(env.gaps) ? env.gaps : [],
+    }), 'utf8'));
   }
 
   function evictOldestForBudget(scopeKey, targetBytes, nowIso) {
-    // Stop deleting as soon as targetBytes is met (reserving 256 B for the eviction gap record),
-    // never wiping an entire 64-row fetch chunk when removing fewer events suffices.
+    // Measure once and update a running byte balance O(k) as rows/blobs are reclaimed (zero O(kN) rescans).
+    let currentBytes = measureLogicalScopeBytes(scopeKey);
+    const effectiveTarget = Math.max(0, targetBytes - 256);
+    if (currentBytes <= effectiveTarget) return 0;
+
     let evictedEvents = 0;
     let maxEvictedTs = null;
-    const effectiveTarget = Math.max(0, targetBytes - 256);
-    while (measureLogicalScopeBytes(scopeKey) > effectiveTarget) {
+    const stmtBlobMeta = db.prepare('SELECT compressed_bytes, ref_count FROM blobs WHERE blob_hash = ? AND scope_key = ?');
+
+    while (currentBytes > effectiveTarget) {
       const oldest = db.prepare(
         'SELECT id, ts, blob_hash FROM events WHERE scope_key = ? ORDER BY ts ASC, id ASC LIMIT 64',
       ).all(scopeKey);
       if (oldest.length === 0) break;
       for (const row of oldest) {
-        if (measureLogicalScopeBytes(scopeKey) <= effectiveTarget) break;
+        if (currentBytes <= effectiveTarget) break;
         if (row.blob_hash) {
+          const bInfo = stmtBlobMeta.get(row.blob_hash, scopeKey);
           stmtDeleteFtsById.run(row.id);
           decrementAndReclaimBlob(row.blob_hash, scopeKey);
+          if (bInfo && bInfo.ref_count <= 1) {
+            currentBytes = Math.max(0, currentBytes - (bInfo.compressed_bytes + 128));
+          }
         }
         stmtDelEventById.run(row.id);
+        currentBytes = Math.max(0, currentBytes - 512);
         if (!maxEvictedTs || row.ts > maxEvictedTs) maxEvictedTs = row.ts;
         evictedEvents++;
       }
-      if (measureLogicalScopeBytes(scopeKey) <= effectiveTarget) break;
+      if (currentBytes <= effectiveTarget) break;
     }
     if (evictedEvents > 0) {
       // Clean orphaned sessions with zero remaining events.
@@ -431,16 +454,18 @@ export function openSessionLogCatalog(dbPath, {
     if (typeof batchEnvelope.payloadSha256 !== 'string' || !/^[0-9a-f]{64}$/u.test(batchEnvelope.payloadSha256)) {
       throw new Error('Batch envelope requires valid 64-hex payloadSha256');
     }
+    const metaSha256 = computeEnvelopeMetaSha256(batchEnvelope);
 
-    // Idempotent repeat acknowledgement ONLY when source, scope, and payload digest match the original receipt.
+    // Idempotent repeat acknowledgement ONLY when source, scope, payload digest, AND range/gap metadata match.
     const existingBatch = stmtBatchExists.get(batchId);
     if (existingBatch) {
       if (
         existingBatch.source_id !== sourceId
         || existingBatch.scope_key !== scopeKey
         || existingBatch.payload_sha256 !== batchEnvelope.payloadSha256
+        || existingBatch.meta_sha256 !== metaSha256
       ) {
-        throw new Error(`Batch ID "${batchId}" already accepted with different source, scope, or payload digest`);
+        throw new Error(`Batch ID "${batchId}" already accepted with different source, scope, range/gaps, or payload digest`);
       }
       return { accepted: true, duplicateBatch: true, batchId, insertedCount: 0, skippedDuplicates: existingBatch.record_count };
     }
@@ -455,6 +480,21 @@ export function openSessionLogCatalog(dbPath, {
     });
     if (Number.isInteger(batchEnvelope.recordCount) && batchEnvelope.recordCount > 0 && rawBuf.length === 0) {
       throw new Error('Batch declares records but decompressed payload is empty');
+    }
+
+    // If an explicit global physical storage limit is configured and currently near/over ceiling,
+    // checkpoint & vacuum freed pages BEFORE beginning the ingest transaction.
+    if (safeMaxPhysicalBytes !== null && measureCatalogDiskBytes() + compressedBuf.length * 2 > safeMaxPhysicalBytes) {
+      reclaimFreedPages();
+      if (measureCatalogDiskBytes() + compressedBuf.length * 2 > safeMaxPhysicalBytes) {
+        return {
+          accepted: false,
+          reason: 'catalog-physical-budget-exceeded',
+          batchId,
+          currentPhysicalBytes: measureCatalogDiskBytes(),
+          maxPhysicalBytes: safeMaxPhysicalBytes,
+        };
+      }
     }
 
     const lines = rawBuf.length > 0 ? rawBuf.toString('utf8').split(/\r?\n/u) : [];
@@ -658,20 +698,21 @@ export function openSessionLogCatalog(dbPath, {
         sourceId,
         scopeKey,
         batchEnvelope.payloadSha256,
+        metaSha256,
         nowIso,
         insertedCount,
         rawBuf.length,
         compressedBuf.length,
       );
 
-      // Post-insert measured storage verification guarantees no committed batch exceeds safeMaxBudgetBytes.
-      if (measureEffectiveStorageBytes(scopeKey) > safeMaxBudgetBytes) {
+      // Post-insert per-scope budget verification guarantees no committed batch exceeds this fleet's quota.
+      if (measureLogicalScopeBytes(scopeKey) > safeMaxBudgetBytes) {
         db.exec('ROLLBACK');
         return {
           accepted: false,
           reason: 'catalog-budget-exceeded',
           batchId,
-          currentBytes: measureEffectiveStorageBytes(scopeKey),
+          currentBytes: measureLogicalScopeBytes(scopeKey),
           estimatedIncomingBytes: exactIncomingBytes,
           maxBudgetBytes: safeMaxBudgetBytes,
         };
@@ -960,7 +1001,8 @@ export function openSessionLogCatalog(dbPath, {
     }
     const cutoffIso = new Date(nowMs - retentionDays * 86_400_000).toISOString();
     const nowIso = new Date(nowMs).toISOString();
-    const safeScope = scopeKey ? assertSafeId(scopeKey, 'scopeKey') : null;
+    // Reserve all-scope pruning strictly for omitted (null/undefined) scope; reject explicitly empty scope strings.
+    const safeScope = (scopeKey === null || scopeKey === undefined) ? null : assertSafeId(scopeKey, 'scopeKey');
     db.exec('BEGIN IMMEDIATE');
     try {
       const scopes = safeScope

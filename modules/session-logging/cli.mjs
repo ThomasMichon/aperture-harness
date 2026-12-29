@@ -75,16 +75,17 @@ export function runSessionLogCli(argv, { stdout = process.stdout, stderr = proce
       stderr.write('ingest requires --source-id and --source-path\n');
       return 2;
     }
+    const scopeKey = typeof flags.scope === 'string' ? flags.scope : 'default';
     const res = ingestSessionSourceDelta({
       spoolDir,
       sourceId: flags['source-id'],
       sourcePath: resolve(flags['source-path']),
       machineId: typeof flags['machine-id'] === 'string' ? flags['machine-id'] : 'unknown',
-      scopeKey: typeof flags.scope === 'string' ? flags.scope : 'default',
+      scopeKey,
       allowTextExcerpts: flags['allow-excerpts'] === true,
     });
     if (flags['mark-terminal'] === true) {
-      markSourceTerminal({ spoolDir, sourceId: flags['source-id'], sourcePath: resolve(flags['source-path']) });
+      markSourceTerminal({ spoolDir, sourceId: flags['source-id'], sourcePath: resolve(flags['source-path']), scopeKey });
     }
     emit({ ok: true, ...res, batch: undefined });
     return 0;
@@ -94,7 +95,9 @@ export function runSessionLogCli(argv, { stdout = process.stdout, stderr = proce
   try {
     if (cmd === 'status') {
       const pending = listPendingBatches(spoolDir);
-      const cursor = typeof flags['source-id'] === 'string' ? loadSourceCursor(spoolDir, flags['source-id']) : null;
+      const cursor = typeof flags['source-id'] === 'string'
+        ? loadSourceCursor(spoolDir, flags['source-id'], typeof flags.scope === 'string' ? flags.scope : 'default')
+        : null;
       emit({
         ok: true,
         spoolDir,

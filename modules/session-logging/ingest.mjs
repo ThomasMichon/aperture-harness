@@ -37,8 +37,9 @@ const SCRUB_PATTERNS = [
   // Consume the entire remainder of an unmatched private-key block so key material never leaks.
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*/gu,
   /[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/\s@]+@/gu,
-  /[A-Za-z]:[\\/]Users[\\/][^\s"'`]+/giu,
-  /(?:^|[\s"'`=:(\/])(?:\/(?:Users|home)\/[A-Za-z0-9._-]+(?:\/[^\s"'`]*)?|\/root(?:\/[^\s"'`]*)?|~\/[^\s"'`]*)/gu,
+  // Scrub complete private user paths including spaces and Unicode characters (stop only at line/quote/delimiter boundaries).
+  /[A-Za-z]:[\\/]Users[\\/][^\r\n"'`{}[\],;]+/giu,
+  /(?:^|[\s"'`=:(\/])(?:\/(?:Users|home)\/[^\r\n"'`{}[\],;]+|\/root(?:\/[^\r\n"'`{}[\],;]*)?|~\/[^\r\n"'`{}[\],;]+)/gu,
 ];
 
 function safeDecodeUri(s) {
@@ -208,9 +209,10 @@ export function sanitizeSessionEvent(raw, {
   return { ok: true, event };
 }
 
-function cursorPath(spoolDir, sourceId) {
+function cursorPath(spoolDir, sourceId, scopeKey = 'default') {
   const safeId = assertSafeId(sourceId, 'sourceId');
-  const digest = sha256Hex(Buffer.from(safeId, 'utf8')).slice(0, 32);
+  const safeScope = assertSafeId(scopeKey || 'default', 'scopeKey');
+  const digest = sha256Hex(Buffer.from(`${safeScope}\0${safeId}`, 'utf8')).slice(0, 32);
   return join(spoolDir, 'cursors', `cur-${digest}.json`);
 }
 
@@ -280,12 +282,14 @@ function isSourceReplaced(cur, ident) {
   return false;
 }
 
-export function loadSourceCursor(spoolDir, sourceId) {
-  const p = cursorPath(spoolDir, sourceId);
+export function loadSourceCursor(spoolDir, sourceId, scopeKey = 'default') {
+  const safeScope = assertSafeId(scopeKey || 'default', 'scopeKey');
+  const p = cursorPath(spoolDir, sourceId, safeScope);
   if (!existsSync(p)) {
     return {
       schemaVersion: SESSION_LOG_SCHEMA_VERSION,
       sourceId: assertSafeId(sourceId, 'sourceId'),
+      scopeKey: safeScope,
       sourceGeneration: 1,
       byteOffset: 0,
       sourceIno: null,
@@ -303,11 +307,12 @@ export function loadSourceCursor(spoolDir, sourceId) {
   return readVersionedState(p, { supportedVersion: SESSION_LOG_SCHEMA_VERSION, label: 'session-log cursor' });
 }
 
-function saveSourceCursor(spoolDir, sourceId, patch) {
+function saveSourceCursor(spoolDir, sourceId, patch, scopeKey = 'default') {
+  const safeScope = assertSafeId(scopeKey || 'default', 'scopeKey');
   ensurePrivateDir(join(spoolDir, 'cursors'));
-  const p = cursorPath(spoolDir, sourceId);
-  const existing = loadSourceCursor(spoolDir, sourceId);
-  const merged = mergeVersionedState(existing, patch, {
+  const p = cursorPath(spoolDir, sourceId, safeScope);
+  const existing = loadSourceCursor(spoolDir, sourceId, safeScope);
+  const merged = mergeVersionedState(existing, { ...patch, scopeKey: safeScope }, {
     supportedVersion: SESSION_LOG_SCHEMA_VERSION,
     label: 'session-log cursor',
   });
@@ -324,8 +329,9 @@ function saveSourceCursor(spoolDir, sourceId, patch) {
  * Detects source replacement/rotation before binding `terminalGeneration` so stale prior-generation
  * coverage can never satisfy retirement for an unlogged replacement file.
  */
-export function markSourceTerminal({ spoolDir, sourceId, sourcePath, sourceGeneration = null } = {}) {
-  const cur = loadSourceCursor(spoolDir, sourceId);
+export function markSourceTerminal({ spoolDir, sourceId, sourcePath, scopeKey = 'default', sourceGeneration = null } = {}) {
+  const safeScope = assertSafeId(scopeKey || 'default', 'scopeKey');
+  const cur = loadSourceCursor(spoolDir, sourceId, safeScope);
   const ident = readSourceFileIdentity(sourcePath, cur.headBytes || 256, cur.byteOffset);
   let targetGen = sourceGeneration ?? cur.sourceGeneration;
   const patch = {};
@@ -363,7 +369,7 @@ export function markSourceTerminal({ spoolDir, sourceId, sourcePath, sourceGener
     ...patch,
     terminalPosition: ident.size,
     terminalGeneration: targetGen,
-  });
+  }, safeScope);
 }
 
 /**
@@ -371,8 +377,9 @@ export function markSourceTerminal({ spoolDir, sourceId, sourcePath, sourceGener
  * from offset 0 through `terminalPosition` by Gateway-acknowledged ranges, surviving un-evicted
  * spool batches, or durably acknowledged omission gaps (never permitting retirement after silent loss).
  */
-export function isTerminalBoundaryAccounted(spoolDir, sourceId) {
-  const cur = loadSourceCursor(spoolDir, sourceId);
+export function isTerminalBoundaryAccounted(spoolDir, sourceId, scopeKey = 'default') {
+  const safeScope = assertSafeId(scopeKey || 'default', 'scopeKey');
+  const cur = loadSourceCursor(spoolDir, sourceId, safeScope);
   if (cur.terminalPosition === null || cur.terminalPosition === undefined) return false;
   if (cur.sourceGeneration !== cur.terminalGeneration) return false;
   if (cur.byteOffset < cur.terminalPosition) return false;
@@ -402,7 +409,12 @@ export function isTerminalBoundaryAccounted(spoolDir, sourceId) {
         supportedVersion: SESSION_LOG_SCHEMA_VERSION,
         label: 'session-log batch',
       });
-      if (env.sourceId === cur.sourceId && env.sourceGeneration === gen && env.endOffset > env.startOffset) {
+      if (
+        env.sourceId === cur.sourceId
+        && (env.scopeKey || 'default') === safeScope
+        && env.sourceGeneration === gen
+        && env.endOffset > env.startOffset
+      ) {
         covered.push({ start: env.startOffset, end: env.endOffset });
       }
     } catch { /* Ignore unreadable batch when computing coverage. */ }
@@ -541,7 +553,8 @@ function recordEvictedBatchGap(spoolDir, item) {
     return { evicted: false, gap: null };
   }
 
-  const cur = loadSourceCursor(spoolDir, env.sourceId);
+  const envScope = assertSafeId(env.scopeKey || 'default', 'scopeKey');
+  const cur = loadSourceCursor(spoolDir, env.sourceId, envScope);
   const gen = env.sourceGeneration ?? cur.sourceGeneration;
   const carriedGaps = Array.isArray(env.gaps) ? env.gaps.filter(g => g && typeof g === 'object') : [];
   const hasRange = Number.isInteger(env.startOffset) && Number.isInteger(env.endOffset) && env.endOffset > env.startOffset;
@@ -582,7 +595,7 @@ function recordEvictedBatchGap(spoolDir, item) {
     pendingGaps: nextPendingGaps,
     evictedRanges: nextEvictedRanges,
     gaps: dedupeGaps([...(cur.gaps || []), ...carriedGaps, ...(newGap ? [newGap] : [])]).slice(-200),
-  });
+  }, envScope);
   rmSync(item.fullPath, { force: true });
   return { evicted: true, gap: newGap || carriedGaps[0] || null };
 }
@@ -670,11 +683,12 @@ export function ingestSessionSourceDelta({
   maxSpoolBytes = DEFAULT_PRODUCER_BUDGET_BYTES,
   nowMs = Date.now(),
 } = {}) {
+  const safeScope = assertSafeId(scopeKey || 'default', 'scopeKey');
   ensurePrivateDir(batchesDir(spoolDir));
   // Prune expired spool batches BEFORE loading cursor/scanning so idle sources also expire old batches
   // and immediately forward any newly recorded eviction omissions.
   pruneProducerSpool(spoolDir, { nowMs, maxBytes: maxSpoolBytes });
-  const cur = loadSourceCursor(spoolDir, sourceId);
+  const cur = loadSourceCursor(spoolDir, sourceId, safeScope);
   const ident = readSourceFileIdentity(sourcePath, cur.headBytes || 256, cur.byteOffset);
 
   let effectiveGen = sourceGeneration ?? cur.sourceGeneration;
@@ -733,7 +747,7 @@ export function ingestSessionSourceDelta({
                 endOffset: nextOffset,
                 detail: `bytes=${nextOffset - startOff}`,
               });
-            } else {
+            } else if (gaps.length === 0) {
               return { sealed: false, reason: 'partial-record-pending', cursor: cur, gaps };
             }
           } else {
@@ -758,8 +772,8 @@ export function ingestSessionSourceDelta({
             endOffset: nextOffset,
             detail: `bytes=${nextOffset - startOff}`,
           });
-        } else {
-          // Wait for partial record at EOF to complete; never advance cursor past an unterminated line.
+        } else if (gaps.length === 0) {
+          // Wait for partial record at EOF to complete when no pending gaps need forwarding.
           return { sealed: false, reason: 'partial-record-pending', cursor: cur, gaps };
         }
       } else {
@@ -914,7 +928,7 @@ export function ingestSessionSourceDelta({
       batchBytes: actualEnvelopeBytes,
       spoolBytes: pruneRes.totalBytes,
       maxSpoolBytes,
-      cursor: loadSourceCursor(spoolDir, sourceId),
+      cursor: loadSourceCursor(spoolDir, sourceId, safeScope),
     };
   }
 
@@ -925,7 +939,7 @@ export function ingestSessionSourceDelta({
   });
 
   // Reload cursor after pruneProducerSpool so any brand-new eviction gaps created during prune are preserved in pendingGaps!
-  const postPruneCur = loadSourceCursor(spoolDir, sourceId);
+  const postPruneCur = loadSourceCursor(spoolDir, sourceId, safeScope);
   const sentKeys = new Set(gaps.map(g => `${g.reason || ''}|${g.batchId || ''}|${g.sourceGeneration ?? ''}|${g.startOffset ?? ''}|${g.endOffset ?? ''}`));
   const newEvictionGaps = (postPruneCur.pendingGaps || []).filter(g => {
     const k = `${g.reason || ''}|${g.batchId || ''}|${g.sourceGeneration ?? ''}|${g.startOffset ?? ''}|${g.endOffset ?? ''}`;
@@ -937,7 +951,7 @@ export function ingestSessionSourceDelta({
     ...cursorIdentPatch,
     pendingGaps: coalescePendingGaps(newEvictionGaps),
     gaps: dedupeGaps([...(postPruneCur.gaps || []), ...gaps]).slice(-200),
-  });
+  }, safeScope);
 
   return {
     sealed: true,
@@ -961,7 +975,8 @@ export function acknowledgeBatchReceipt(spoolDir, batchId) {
   const p = join(batchesDir(spoolDir), `${safeId}.json`);
   if (!existsSync(p)) return { reclaimed: false, reason: 'already-reclaimed' };
   const batch = readVersionedState(p, { supportedVersion: SESSION_LOG_SCHEMA_VERSION, label: 'session-log batch' });
-  const cur = loadSourceCursor(spoolDir, batch.sourceId);
+  const batchScope = assertSafeId(batch.scopeKey || 'default', 'scopeKey');
+  const cur = loadSourceCursor(spoolDir, batch.sourceId, batchScope);
   const gen = batch.sourceGeneration ?? cur.sourceGeneration;
   const patch = {};
 
@@ -1041,7 +1056,7 @@ export function acknowledgeBatchReceipt(spoolDir, batchId) {
 
   // Persist acknowledgement coverage BEFORE deleting the spool batch file (crash-safe reclamation).
   if (Object.keys(patch).length > 0) {
-    saveSourceCursor(spoolDir, batch.sourceId, patch);
+    saveSourceCursor(spoolDir, batch.sourceId, patch, batchScope);
   }
   rmSync(p, { force: true });
   return { reclaimed: true, batchId: safeId };
