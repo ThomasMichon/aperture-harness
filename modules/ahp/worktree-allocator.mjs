@@ -765,6 +765,11 @@ export function createWorktreeAllocator({
         const res = await entry.runtime.attach(req);
         return { ok: true, venueId: entry.venueId, sessionId: req.sessionId, ...res };
       }
+      if (req.op === 'venue.verifyQuiescent') {
+        const quiescent = typeof entry.runtime?.verifyQuiescent === 'function'
+          && await entry.runtime.verifyQuiescent() === true;
+        return { ok: true, venueId: entry.venueId, quiescent };
+      }
       if (req.op === 'venue.detach') {
         if (typeof entry.runtime?.detach === 'function') {
           await entry.runtime.detach(req);

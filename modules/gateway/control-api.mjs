@@ -5156,9 +5156,32 @@ export function createControlPlane({
             ? getComputeDriver(inst.profileId, { actor, providerMachineId: instMachineId, driverRole: inst.metadata?.driverRole || null, engine: inst.engine })
             : null;
           const venueId = inst?.engine === 'worktree' ? inst.metadata?.venueId : null;
-          const acquire = () => {
-            if (venueId && store.listAttachments({ venueId }).some(a => a.status === 'pending' || a.status === 'attached')) {
-              throw new StateStoreError('venue-attached', `Venue "${venueId}" has a session attachment; detach it before taking an exclusive lease`);
+          const acquire = async () => {
+            assertComputeWritable();
+            if (venueId) {
+              if (store.listAttachments({ venueId }).some(a => a.status === 'pending' || a.status === 'attached')) {
+                throw new StateStoreError('venue-attached', `Venue "${venueId}" has a session attachment; detach it before taking an exclusive lease`);
+              }
+              const venue = store.getVenue(venueId);
+              if (!venue || (instMachineId && venue.machineId !== instMachineId)) {
+                throw new StateStoreError('venue-not-quiescent', `Cannot establish the runtime bound to Venue "${venueId}"`);
+              }
+              const routing = { service: venue.metadata?.service || 'venue', role: venue.metadata?.role || 'provider', machineId: venue.machineId };
+              const providers = () => listLiveProviders?.(routing) || [];
+              const [provider, competing] = providers();
+              if (!provider || competing) {
+                throw new StateStoreError('venue-not-quiescent', `Cannot verify a single live runtime for Venue "${venueId}"`);
+              }
+              const reply = await requestProviderJsonRpc({
+                ...routing, registrationId: provider.registrationId, actor,
+                request: { op: 'venue.verifyQuiescent', venueId },
+              });
+              assertComputeWritable();
+              const [current, overlap] = providers();
+              if (!reply.ok || reply.venueId !== venueId || reply.quiescent !== true
+                || !current || current.registrationId !== provider.registrationId || overlap) {
+                throw new StateStoreError('venue-not-quiescent', `Venue "${venueId}" has not confirmed that its executions have drained`);
+              }
             }
             return pools.acquireExclusiveLease({
               ...params,
@@ -5203,6 +5226,12 @@ export function createControlPlane({
           const machineId = computeProviderMachine(inst);
           if (machineId) assertMachineAuthorized(machineId, actor, admin);
           assertComputeWritable();
+          const driver = inst?.profileId ? getComputeDriver?.(inst.profileId, {
+            actor, providerMachineId: machineId, driverRole: inst.metadata?.driverRole || null, engine: inst.engine,
+          }) : null;
+          if (typeof driver?.stopAttributablePids !== 'function') {
+            throw new StateStoreError('process-tracking-unavailable', 'The creating compute driver cannot clean up reported PIDs');
+          }
           pools.registerLeaseProcess(params.leaseId, params.pid, {
             ownerId: actor.principal,
             fenceToken: params.fenceToken,
@@ -5226,6 +5255,9 @@ export function createControlPlane({
             ? getComputeDriver(inst.profileId, { actor, providerMachineId: instMachineId, driverRole: inst.metadata?.driverRole || null, engine: inst.engine })
             : null;
           const releaseSubVenue = driver?.releaseSubVenue ?? driver?.deleteSubVenue;
+          if (Array.isArray(params.pids) && params.pids.length && typeof driver?.stopAttributablePids !== 'function') {
+            throw new StateStoreError('process-tracking-unavailable', 'The creating compute driver cannot clean up reported PIDs');
+          }
           result = await pools.releaseLease({
             leaseId: params.leaseId,
             dirtyState: params.dirtyState,

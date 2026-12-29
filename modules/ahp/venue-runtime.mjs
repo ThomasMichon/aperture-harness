@@ -265,6 +265,7 @@ export async function startVenueRuntime({
   const desiredAttachments = new Map(); // sessionId -> { req, leaseId, health, reconnectCount, consecutiveFailures, lastConnectedAt, lastError, retryTimer, renewTimer }
   const sessionAttachGen = new Map(); // sessionId -> monotonic generation counter (cancels stale/concurrent attaches on detach!)
   const inFlightToolCalls = new Map(); // `${sessionId}:${leaseId || ''}:${toolCallId}` -> Promise<result> (NEVER evicted!)
+  let inFlightAttachments = 0;
   const completedToolCalls = new Map(); // `${sessionId}:${leaseId || ''}:${toolCallId}` -> result (LRU bounded)
   const MAX_COMPLETED_TOOL_CACHE = 500;
   const RECONNECT_BACKOFF_MS = [1000, 2000, 4000, 8000, 15_000, 30_000];
@@ -420,7 +421,16 @@ export async function startVenueRuntime({
     }
   }
 
-  async function attach(req, { isReconnect = false } = {}) {
+  async function attach(req, options) {
+    inFlightAttachments += 1;
+    try {
+      return await attachInternal(req, options);
+    } finally {
+      inFlightAttachments -= 1;
+    }
+  }
+
+  async function attachInternal(req, { isReconnect = false } = {}) {
     const sessionId = String(req.sessionId || '').trim();
     if (!sessionId) throw new Error('venue.attach requires sessionId');
     const leaseId = typeof req.leaseId === 'string' && req.leaseId.trim() ? req.leaseId.trim() : null;
@@ -906,6 +916,9 @@ export async function startVenueRuntime({
     detach,
     drainInFlight,
     resumeAdmission,
+    verifyQuiescent() {
+      return !inFlightAttachments && !activeAttachments.size && !desiredAttachments.size && !inFlightToolCalls.size;
+    },
     async status() {
       const connectivity = {};
       for (const [sid, d] of desiredAttachments.entries()) {

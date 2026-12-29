@@ -726,7 +726,9 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
       const { assertWritable, verify } = fence(read, before, after);
       const control = createControlPlane({
         stateStore: { ...stateStore, assertWritable }, getComputePoolStore: () => pools,
-        getComputeDriver: () => ({ verifyCustody: async () => ({ workspaceClean: true }) }),
+        getComputeDriver: () => ({
+          verifyCustody: async () => ({ workspaceClean: true }), stopAttributablePids: async () => {},
+        }),
       });
       assert.equal((await control.dispatch({ op, params }, actor)).code, 'concurrent-writer', op);
       verify();
@@ -1236,7 +1238,8 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
 
   test('[os-boundary] Tier A dispatches to a declared worktree allocator without a registered compute driver', async () => {
     const pools = openComputePoolStore();
-    const stateStore = createGatewayStateStore({ statePath: null });
+    let clock = Date.now();
+    const stateStore = createGatewayStateStore({ statePath: null, nowMs: () => clock });
     const machineId = 'allocator-test';
     const routing = { allocatorService: 'custom-allocator', allocatorRole: 'authority' };
     pools.upsertProfile({ profileId: 'declared-worktree', engine: 'worktree', machineId });
@@ -1271,14 +1274,22 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
       const allocations = new Map();
       let changeSourceBeforeSend = true;
       let allocatorPaused = true;
+      const stillExecuting = new Set();
       await peer.registerProvider({
         service: 'venue', role: 'provider',
         onStream: async stream => {
           stream.onData(chunk => {
             const request = JSON.parse(chunk.toString('utf8'));
-            assert.equal(request.op, 'venue.attach');
-            assert.equal(request.workspace, stateStore.getVenue(request.venueId).workspace);
-            stream.write(Buffer.from('{"ok":true}\n'));
+            if (request.op === 'venue.attach') {
+              assert.equal(request.workspace, stateStore.getVenue(request.venueId).workspace);
+              stillExecuting.add(request.venueId);
+              stream.write(Buffer.from('{"ok":true}\n'));
+            } else {
+              assert.equal(request.op, 'venue.verifyQuiescent');
+              stream.write(Buffer.from(`${JSON.stringify({
+                ok: true, venueId: request.venueId, quiescent: !stillExecuting.has(request.venueId),
+              })}\n`));
+            }
           });
           return { ok: true };
         },
@@ -1358,6 +1369,12 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
       stateStore.upsertSession({ sessionId: 'compute-session', machineId, owner: 'operator@example.org', status: 'active' });
       assert.equal((await client.call('venues.attach', { sessionId: 'compute-session', venueId: venue.venueId })).status, 'attached');
       await assert.rejects(client.call('compute.lease.exclusive', { instanceId: result.instance.instanceId }), { code: 'venue-attached' });
+      clock += 24 * 60 * 60 * 1_000;
+      assert.equal(stateStore.listAttachments({ venueId: venue.venueId })[0].status, 'detached');
+      await assert.rejects(client.call('compute.lease.exclusive', { instanceId: result.instance.instanceId }), { code: 'venue-not-quiescent' });
+      assert.deepEqual(pools.listActiveLeases(result.instance.instanceId), []);
+      stillExecuting.delete(venue.venueId);
+      assert.equal((await client.call('compute.lease.exclusive', { instanceId: result.instance.instanceId })).lease.status, 'active');
       assert.equal(operations[0].sourceId, 'declared-worktree');
       assert.equal(operations[0].branch, `aperture/compute/${result.instance.correlationId}`);
       assert.equal(operations[0].worktreeOnly, true);
@@ -1373,6 +1390,13 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
       assert.equal(operations.at(-1).op, 'venue.lookupProvisioned');
       assert.equal(stateStore.getVenue(recovered.instance.metadata.venueId).workspace, recovered.instance.metadata.workspace);
       const { lease } = await client.call('compute.lease.exclusive', { instanceId: recovered.instance.instanceId });
+      await assert.rejects(client.call('compute.lease.registerProcess', {
+        leaseId: lease.leaseId, fenceToken: lease.fenceToken, pid: 4321,
+      }), { code: 'process-tracking-unavailable' });
+      await assert.rejects(client.call('compute.lease.release', {
+        leaseId: lease.leaseId, fenceToken: lease.fenceToken, dirtyState: 'clean', pids: [4321],
+      }), { code: 'process-tracking-unavailable' });
+      assert.deepEqual(pools.getLease(lease.leaseId).trackedPids, []);
       const attachRecovered = () => client.call('venues.attach', { sessionId: 'compute-session', venueId: recovered.instance.metadata.venueId });
       await assert.rejects(attachRecovered(), { code: 'exclusive-lease-held' });
       assert.equal((await client.call('compute.lease.release', { leaseId: lease.leaseId, dirtyState: 'clean' })).disposable, true);
