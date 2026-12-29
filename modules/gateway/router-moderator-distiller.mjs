@@ -276,6 +276,7 @@ export function createModeratorCoordinator({
 
   async function runAntiGraveyardSweep({
     threads = [],
+    actor = null,
     discussQuietDays = 7,
     planQuietDays = 14,
     autopilotStallHours = 24,
@@ -328,6 +329,7 @@ export function createModeratorCoordinator({
           const routed = await router.routeEvent({
             eventType: 'sweep-classify',
             task: 'knowledge-gate',
+            actor,
             payload: { threadId: thr.threadId, title: thr.title, summary: thr.summary || '' },
           });
           knowledgeCheck = routed.decision;
@@ -437,6 +439,7 @@ export function createModeratorCoordinator({
 export function createKnowledgeDistiller({
   workingWiki,
   emitPromotionCardFn = null,
+  assertWritableFn = null,
   maturityMinSightings = 3,
   maxQueueSize = 256,
 } = {}) {
@@ -577,6 +580,7 @@ export function createKnowledgeDistiller({
         }
 
         if (content !== existingContent) {
+          if (typeof assertWritableFn === 'function') assertWritableFn();
           const writePage = typeof workingWiki.putPage === 'function' ? workingWiki.putPage : workingWiki.writeEntry;
           const expectedOid = headBeforeRead || existingCommitRev || null;
           wikiRes = await writePage(relPath, content, {

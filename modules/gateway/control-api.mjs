@@ -3126,6 +3126,7 @@ export function createControlPlane({
           const dist = typeof getKnowledgeDistiller === 'function' ? getKnowledgeDistiller() : null;
           result = await coord.runAntiGraveyardSweep({
             ...params,
+            actor,
             ...(dist ? { enqueueDistillationFn: (j) => dist.enqueueDistillation(j) } : {}),
             ...(typeof archiveSweepThreadFn === 'function' ? { archiveThreadFn: archiveSweepThreadFn } : {}),
             ...(typeof emitPlanSweepCardFn === 'function' ? { emitPlanSweepCardFn } : {}),

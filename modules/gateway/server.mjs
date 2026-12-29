@@ -112,9 +112,11 @@ export function createGatewayHub({
     if (!opened?.ok) {
       throw new Error(opened?.message || 'AHP Host rejected decision.ask stream');
     }
+    const MAX_DECISION_REPLY_BYTES = 64 * 1024;
     return new Promise((resolveCall, rejectCall) => {
       let settled = false;
       const chunks = [];
+      let totalBytes = 0;
       const finish = (err, val) => {
         if (settled) return;
         settled = true;
@@ -126,10 +128,17 @@ export function createGatewayHub({
       const t = setTimeout(() => finish(new Error('decision.ask host RPC timed out')), 15_000);
       t.unref();
       opened.stream.onData(buf => {
-        chunks.push(Buffer.isBuffer(buf) ? buf : Buffer.from(buf));
-        const text = Buffer.concat(chunks).toString('utf8');
-        const nl = text.indexOf('\n');
-        if (nl !== -1) {
+        if (settled) return;
+        const b = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
+        totalBytes += b.length;
+        if (totalBytes > MAX_DECISION_REPLY_BYTES) {
+          finish(new Error(`decision.ask host reply exceeded ${MAX_DECISION_REPLY_BYTES} bytes`));
+          return;
+        }
+        chunks.push(b);
+        if (b.includes(0x0a)) {
+          const text = Buffer.concat(chunks).toString('utf8');
+          const nl = text.indexOf('\n');
           try {
             const parsed = JSON.parse(text.slice(0, nl).trim());
             if (parsed?.ok === false) finish(new Error(parsed.message || 'decision.ask failed'));
@@ -156,10 +165,17 @@ export function createGatewayHub({
       commitProposalFn: commitAgendaProposalFn,
     })
     : null);
+  const assertDistillerWritable = () => {
+    if (!activeStateStore || activeStateStore.closed || activeStateStore.standby || activeStateStore.readOnly) {
+      throw new Error('Gateway state store is not writable; refusing Working Wiki distillation write');
+    }
+    if (typeof activeStateStore.assertWritable === 'function') activeStateStore.assertWritable();
+  };
   let lazyWorkingWiki = activeWorkingWiki;
   let lazyKnowledgeDistiller = knowledgeDistiller || (activeWorkingWiki
     ? createKnowledgeDistiller({
       workingWiki: activeWorkingWiki,
+      assertWritableFn: assertDistillerWritable,
       ...(typeof emitPromotionCardFn === 'function' ? { emitPromotionCardFn } : {}),
     })
     : null);
@@ -171,6 +187,7 @@ export function createGatewayHub({
       lazyWorkingWiki = openWorkingWiki(derivedWikiDir);
       lazyKnowledgeDistiller = createKnowledgeDistiller({
         workingWiki: lazyWorkingWiki,
+        assertWritableFn: assertDistillerWritable,
         ...(typeof emitPromotionCardFn === 'function' ? { emitPromotionCardFn } : {}),
       });
       return lazyKnowledgeDistiller;
