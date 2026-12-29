@@ -13,9 +13,15 @@ import {
 import {
   GATEWAY_STATE_PROTOCOL, GATEWAY_STATE_SERVICE, canActorWriteState, createGatewayStateStreamSession, isAdminActor,
 } from './state-service.mjs';
-import { createGatewayStateStore } from './state-store.mjs';
+import { createGatewayStateStore, StateStoreError } from './state-store.mjs';
 import { createArtifactApiHandler, openArtifactStore } from './artifact-store.mjs';
 import { openForumStore } from './forum-store.mjs';
+import {
+  createKnowledgeDistiller,
+  createModeratorCoordinator,
+  createStatelessRouter,
+} from './router-moderator-distiller.mjs';
+import { openWorkingWiki } from './working-wiki.mjs';
 import { createBrowserAuthHandler } from './browser-auth.mjs';
 import { createWs101SubprotocolInjector, renderObservatoryHtml } from './web-ui.mjs';
 
@@ -42,6 +48,19 @@ export function createGatewayHub({
   forumStore = null,
   forumStorePath = null,
   steeringDecisionHandlers,
+  workingWiki = null,
+  workingWikiDir = null,
+  statelessRouter = null,
+  askDecisionHostFn = null,
+  moderatorCoordinator = null,
+  commitAgendaProposalFn = null,
+  archiveSweepThreadFn = null,
+  emitPlanSweepCardFn = null,
+  listSweepThreadsFn = null,
+  moderatorSweepIntervalMs = 60 * 60_000,
+  emitPromotionCardFn = null,
+  getQuotaPressureLevel = null,
+  knowledgeDistiller = null,
   statePolicy = {},
   providerPolicy = {},
   hubMachineId = 'gateway-hub',
@@ -55,6 +74,9 @@ export function createGatewayHub({
   if (!VALID_HEALTHZ_MODES.has(healthzMode)) {
     throw new Error(`Invalid healthzMode "${healthzMode}": expected "full" or "minimal"`);
   }
+  if (!Number.isSafeInteger(moderatorSweepIntervalMs) || moderatorSweepIntervalMs < 1) {
+    throw new Error('moderatorSweepIntervalMs must be a positive integer');
+  }
   const browserAuthHandler = createBrowserAuthHandler(browserAuth);
 
   const ownsStateStore = !stateStore && Boolean(statePath);
@@ -62,6 +84,7 @@ export function createGatewayHub({
     ? createGatewayStateStore({ statePath, backupDir: stateBackupDir })
     : null);
   const shouldCloseStore = closeStateStore ?? ownsStateStore;
+  const listSweepThreads = listSweepThreadsFn ?? activeStateStore?.listThreads?.bind(activeStateStore);
   if (browserAuthHandler && !activeStateStore) {
     throw new Error('browserAuth requires a Gateway stateStore (statePath or stateStore) to serve /ui and /api/v1/*');
   }
@@ -90,6 +113,125 @@ export function createGatewayHub({
   }
   if (activeStateStore?.withWriterLease) activeForumStore?.bindWriterLease?.(activeStateStore.withWriterLease);
   initializeForumStore();
+  const defaultAskDecisionHostFn = async ({ task, payload, actor = null, stateless, transcript }) => {
+    const callerActor = actor || { principal: hubMachineId, roles: ['admin'] };
+    const allowedByActor = (machineId) => {
+      if (!Array.isArray(callerActor.allowedMachines) || callerActor.allowedMachines.length === 0 || callerActor.allowedMachines.includes('*')) {
+        return true;
+      }
+      return callerActor.allowedMachines.includes(machineId);
+    };
+    // Target the structured Host control service (`ahp-host-control` or configured controlService), NEVER raw TCP tunnels!
+    const supportsDecision = p => p.capabilities.includes('ahp-host-control/1') && p.capabilities.includes('ahp-host-decision/1');
+    const controlCandidates = listProviders()
+      .filter(p => p.service === 'ahp-host-control' || supportsDecision(p))
+      .filter(p => allowedByActor(p.machineId) && isMachineAuthorizedForPrincipal({
+        machineId: p.machineId,
+        principal: callerActor.principal,
+        roles: Array.isArray(callerActor.roles) ? callerActor.roles : [],
+        allowedMachines: Array.isArray(callerActor.allowedMachines) ? callerActor.allowedMachines : null,
+      }).ok);
+    const prov = controlCandidates.find(supportsDecision) || controlCandidates[0];
+    if (!prov) {
+      throw new StateStoreError('not-found', 'No authorized live AHP Host control service registered for stateless decision.ask routing');
+    }
+    const opened = await openHubStream({
+      service: prov.service,
+      role: prov.role,
+      machineId: prov.machineId,
+      actor: callerActor,
+      timeoutMs: 10_000,
+    });
+    if (!opened?.ok) {
+      throw new StateStoreError(opened?.code || 'decision-unavailable', opened?.message || 'AHP Host rejected decision.ask stream');
+    }
+    const MAX_DECISION_REPLY_BYTES = 64 * 1024;
+    return new Promise((resolveCall, rejectCall) => {
+      let settled = false;
+      const chunks = [];
+      let totalBytes = 0;
+      const finish = (err, val) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(t);
+        try { opened.stream.end(0, 'done'); } catch {}
+        if (err) rejectCall(err);
+        else resolveCall(val);
+      };
+      const t = setTimeout(() => finish(new Error('decision.ask host RPC timed out')), 15_000);
+      t.unref();
+      opened.stream.onData(buf => {
+        if (settled) return;
+        const b = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
+        totalBytes += b.length;
+        if (totalBytes > MAX_DECISION_REPLY_BYTES) {
+          finish(new Error(`decision.ask host reply exceeded ${MAX_DECISION_REPLY_BYTES} bytes`));
+          return;
+        }
+        chunks.push(b);
+        if (b.includes(0x0a)) {
+          const text = Buffer.concat(chunks).toString('utf8');
+          const nl = text.indexOf('\n');
+          try {
+            const parsed = JSON.parse(text.slice(0, nl).trim());
+            if (parsed?.ok === false) {
+              const code = typeof parsed.code === 'string' && parsed.code ? parsed.code : 'host-error';
+              finish(new StateStoreError(code, parsed.message || 'decision.ask failed'));
+            } else finish(null, parsed?.result !== undefined ? parsed.result : parsed);
+          } catch {
+            finish(new Error('Invalid JSON from decision.ask AHP Host'));
+          }
+        }
+      });
+      opened.stream.onClose(() => { if (!settled) finish(new Error('decision.ask stream closed without reply')); });
+      try {
+        opened.stream.write(Buffer.from(`${JSON.stringify({ op: 'decision.ask', task, payload, stateless, transcript })}\n`, 'utf8'));
+      } catch (err) {
+        finish(err);
+      }
+    });
+  };
+  const activeStatelessRouter = statelessRouter || createStatelessRouter({
+    askHostFn: typeof askDecisionHostFn === 'function' ? askDecisionHostFn : defaultAskDecisionHostFn,
+  });
+  const activeModeratorCoordinator = moderatorCoordinator || (activeStateStore
+    ? createModeratorCoordinator({
+      router: activeStatelessRouter,
+      commitProposalFn: commitAgendaProposalFn ?? (({ kind }) => {
+        throw new StateStoreError('unsupported-mutation', `Cannot commit Agenda mutation "${kind}": no Forum/Agenda transaction backend is configured`);
+      }),
+    })
+    : null);
+  const assertDistillerWritable = () => {
+    if (!activeStateStore || activeStateStore.closed || activeStateStore.standby || activeStateStore.readOnly) {
+      throw new StateStoreError('standby-writer', 'Gateway state store is not writable; refusing Working Wiki distillation write');
+    }
+    if (typeof activeStateStore.assertWritable === 'function') activeStateStore.assertWritable();
+  };
+  const distillationJobStore = activeStateStore?.statePath && typeof activeStateStore.queueDistillationJob === 'function'
+    ? activeStateStore
+    : null;
+  const makeDistiller = (wiki) => createKnowledgeDistiller({
+    workingWiki: wiki,
+    jobStore: distillationJobStore,
+    assertWritableFn: assertDistillerWritable,
+    emitPromotionCardFn: emitPromotionCardFn ?? (activeStateStore?.publishPromotionNomination
+      ? (card) => activeStateStore.publishPromotionNomination(card)
+      : null),
+  });
+  let lazyKnowledgeDistiller = knowledgeDistiller;
+  const derivedWikiDir = workingWikiDir || (statePath ? `${statePath}.working-wiki` : (activeStateStore?.statePath ? `${activeStateStore.statePath}.working-wiki` : null));
+  function getEffectiveKnowledgeDistiller() {
+    if (lazyKnowledgeDistiller) return lazyKnowledgeDistiller;
+    if (!workingWiki && !derivedWikiDir) return null;
+    try {
+      lazyKnowledgeDistiller = makeDistiller(workingWiki || openWorkingWiki(derivedWikiDir));
+      return lazyKnowledgeDistiller;
+    } catch (err) {
+      reportStateError(err, { subsystem: 'working-wiki' });
+      return null;
+    }
+  }
   const resolveArtifactScope = (actor) => {
     const raw = typeof actor.scopeKey === 'string' && actor.scopeKey.length > 0
       ? `scope:${actor.scopeKey}`
@@ -343,6 +485,12 @@ export function createGatewayHub({
     getForumStoreError: () => forumStoreError,
     getArtifactStore: () => activeArtifactStore,
     steeringDecisionHandlers,
+    getStatelessRouter: () => activeStatelessRouter,
+    getModeratorCoordinator: () => activeModeratorCoordinator,
+    getKnowledgeDistiller: () => getEffectiveKnowledgeDistiller(),
+    getQuotaPressureLevel,
+    archiveSweepThreadFn: archiveSweepThreadFn ?? activeStateStore?.archiveDiscussThread?.bind(activeStateStore),
+    emitPlanSweepCardFn: emitPlanSweepCardFn ?? activeStateStore?.publishPlanSweepCard?.bind(activeStateStore),
   }) : null;
 
   function reportStateError(err, ctx) {
@@ -1390,6 +1538,24 @@ export function createGatewayHub({
     }
   });
 
+  let moderatorSweepInFlight = false;
+  let distillationInFlight = false;
+  let maintenanceClosed = false;
+  let nextModeratorSweepAt = 0;
+  function canRunMaintenance() {
+    if (maintenanceClosed || !activeStateStore || activeStateStore.closed || activeStateStore.standby || activeStateStore.readOnly) return false;
+    try { activeStateStore.assertWritable?.(); }
+    catch { return false; }
+    return true;
+  }
+
+  async function sweepBackendThreads() {
+    const threads = await listSweepThreads();
+    if (!canRunMaintenance()) return;
+    if (!Array.isArray(threads)) throw new StateStoreError('invalid-input', 'Moderator thread scan must return an array of threads');
+    await controlPlane.runModeratorSweep({ threads }, { principal: hubMachineId, roles: ['admin'] });
+  }
+
   // Evict dead/half-open connections promptly (teardown + destroy socket).
   const sweepTimer = setInterval(() => {
     const now = Date.now();
@@ -1422,6 +1588,20 @@ export function createGatewayHub({
     if (browserAuthHandler && (activeAhpProxies.size > 0 || activeSseClients.size > 0)) {
       browserAuthHandler.checkSecretRotation();
     }
+    if (!canRunMaintenance()) return;
+    if (typeof listSweepThreads === 'function' && activeModeratorCoordinator && !moderatorSweepInFlight && now >= nextModeratorSweepAt) {
+      nextModeratorSweepAt = now + moderatorSweepIntervalMs;
+      moderatorSweepInFlight = true;
+      sweepBackendThreads()
+        .catch(err => reportStateError(err, { subsystem: 'moderator-sweep' }))
+        .finally(() => { moderatorSweepInFlight = false; });
+    }
+    if (!distillationInFlight && (lazyKnowledgeDistiller?.queueLength() ?? distillationJobStore?.countDistillationJobs() ?? 0) > 0) {
+      distillationInFlight = true;
+      controlPlane.processIdleDistillation({ maxJobs: 2 })
+        .catch(err => reportStateError(err, { subsystem: 'working-wiki' }))
+        .finally(() => { distillationInFlight = false; });
+    }
   }, Math.min(30_000, Math.max(5_000, Math.floor(heartbeatTimeoutMs / 3))));
   sweepTimer.unref();
 
@@ -1432,6 +1612,9 @@ export function createGatewayHub({
     get forumStore() { return activeForumStore || (!forumStoreError ? initializeForumStore() : null); },
     get forumStoreError() { return forumStoreError; },
     initializeForumStore,
+    statelessRouter: activeStatelessRouter,
+    moderatorCoordinator: activeModeratorCoordinator,
+    get knowledgeDistiller() { return getEffectiveKnowledgeDistiller(); },
     reconcileLivePresence,
     listProviders,
     attachStdio(readable, writable) {
@@ -1458,6 +1641,7 @@ export function createGatewayHub({
       });
     },
     close() {
+      maintenanceClosed = true;
       clearInterval(sweepTimer);
       if (browserAuthHandler) {
         try { browserAuthHandler.close(); } catch {}

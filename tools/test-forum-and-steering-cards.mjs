@@ -684,6 +684,37 @@ test('Stale standalone answers clear operator attention only after all cards set
   );
 });
 
+test('Padded and canonical card IDs share the answer handoff and deduplication key', async t => {
+  const forum = openForumStore(':memory:');
+  t.after(() => forum.close());
+  const { threadId } = forum.createThread({ title: 'One decision' });
+  const { card: { cardId } } = await forum.emitSteeringCard({ threadId, ...cardDetails, kind: 'standalone' });
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const keys = [];
+  const answer = (id, idempotencyKey = 'same-answer') => forum.answerSteeringCard({
+    cardId: id, idempotencyKey, answers: { confirm: true },
+    resolveDecisionRevisionsFn: () => ({ proposalRevision: 1, targetRevisions: {} }),
+    commitDecisionFn: async request => {
+      keys.push(request.idempotencyKey);
+      entered.resolve();
+      await release.promise;
+      return { accepted: true };
+    },
+  });
+  const first = answer(` ${cardId} `);
+  await entered.promise;
+  const replay = answer(cardId);
+  const concurrent = answer(cardId, 'separate-request');
+  release.resolve();
+  const [original, repeated, alsoRepeated] = await Promise.all([first, replay, concurrent]);
+  assert.equal(original.committed, true);
+  assert.equal(repeated.deduplicated, true);
+  assert.equal(alsoRepeated.deduplicated, true);
+  assert.deepEqual(keys, [cardId]);
+  assert.equal(forum.listInputs(threadId).length, 1);
+});
+
 describe('Phase 9.1 Forum Threads, Typed Inputs, Execution Contracts, Mode Fencing & Steering Cards', () => {
   after(() => {
     for (const d of tempDirs) rmSync(d, { recursive: true, force: true });

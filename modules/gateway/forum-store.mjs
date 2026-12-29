@@ -1411,6 +1411,7 @@ export function openForumStore(dbPath, {
     commitDecisionFn = null,
     idempotencyKey,
   } = {}) {
+    cardId = assertSafeId(cardId, 'cardId');
     function assertSuspended(card) {
       if (!confirmedCardSuspension(card, isSuspensionCurrentFn)) {
         throw makeError('suspend-unconfirmed', 'Confirm worker suspension again before answering this Steering Card');
