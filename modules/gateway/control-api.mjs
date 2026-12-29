@@ -615,6 +615,37 @@ export const CONTROL_OPERATIONS = Object.freeze([
     inputSchema: { type: 'object', properties: {} },
   },
   {
+    op: 'routines.recovery.status',
+    mcpName: 'routines_recovery_status',
+    mutating: false,
+    description: 'Inspect the restore hold and the routine occurrences that need reconciliation.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    op: 'routines.recovery.reconcile',
+    mcpName: 'routines_recovery_reconcile',
+    mutating: true,
+    description: 'Record operator verification of Host and forge state and settle the listed restored occurrences.',
+    inputSchema: {
+      type: 'object',
+      required: ['recoveryId', 'priorGatewayFenced', 'hostAndForgeReconciled', 'settledOccurrenceIds', 'evidence'],
+      properties: {
+        recoveryId: { type: 'string' },
+        priorGatewayFenced: { type: 'boolean', const: true },
+        hostAndForgeReconciled: { type: 'boolean', const: true },
+        settledOccurrenceIds: { type: 'array', items: { type: 'string' } },
+        evidence: { type: 'string' },
+      },
+    },
+  },
+  {
+    op: 'routines.recovery.resume',
+    mcpName: 'routines_recovery_resume',
+    mutating: true,
+    description: 'Resume unattended routine scheduling after operator reconciliation of the current restore.',
+    inputSchema: { type: 'object', required: ['recoveryId'], properties: { recoveryId: { type: 'string' } } },
+  },
+  {
     op: 'inbox.upsert',
     mcpName: 'inbox_upsert_item',
     mutating: true,
@@ -1006,6 +1037,7 @@ export function createControlPlane({
     if (routinesDraining) throw new StateStoreError('hub-shutdown', 'Gateway is shutting down');
     const store = requireStore();
     const rs = routineStore(store);
+    if (rs.recoveryPaused?.()) throw new StateStoreError('recovery-paused', 'Reconcile and resume the restored routines before ticking');
     const options = {
       ...routineHostCallbacks(store), dispatchRemediationFn: remediationDispatcher(rs), retireSessionFn: routineSessionRetirer(store),
     };
@@ -3669,12 +3701,30 @@ export function createControlPlane({
           result = await tickRoutines();
           break;
         }
+        case 'routines.recovery.status': {
+          assertFleetAdmin(actor, admin, op);
+          result = getRoutinesStore?.(false)?.getRecoveryStatus() ?? { phase: 'not-required', paused: false, occurrences: [] };
+          break;
+        }
+        case 'routines.recovery.reconcile': {
+          assertFleetAdmin(actor, admin, op);
+          result = routineStore(store).reconcileRecovery({ ...params, operator: actor.principal });
+          break;
+        }
+        case 'routines.recovery.resume': {
+          assertFleetAdmin(actor, admin, op);
+          result = routineStore(store).resumeRecovery({ recoveryId: params.recoveryId, operator: actor.principal });
+          break;
+        }
         case 'inbox.upsert': {
           assertFleetAdmin(actor, admin, op);
           result = routineStore(store).upsertInboxItem(params);
           break;
         }
         case 'inbox.query': {
+          if (actor.allowedMachines?.length && !actor.allowedMachines.includes('*')) {
+            throw new StateStoreError('forbidden', 'The fleet Inbox does not support machine-scoped queries');
+          }
           const rs = getRoutinesStore?.();
           if (!rs) throw new StateStoreError('not-found', 'Routines/Inbox store is not configured on this Gateway Hub');
           result = rs.queryInbox(params);

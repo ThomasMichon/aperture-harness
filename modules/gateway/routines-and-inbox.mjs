@@ -35,7 +35,7 @@ function loadDatabaseSync() {
 export const ROUTINES_SCHEMA_VERSION = 1;
 
 export const ROUTINE_STATES = Object.freeze(new Set([
-  'idle', 'starting', 'start-failed', 'running', 'awaiting-eval', 'paused', 'completed', 'escalated',
+  'idle', 'starting', 'start-failed', 'running', 'awaiting-eval', 'paused', 'completed', 'escalated', 'recovery-skipped',
 ]));
 
 export const EVALUATOR_VERDICTS = Object.freeze(new Set([
@@ -50,6 +50,8 @@ const SAFE_ID_RE = /^[a-z0-9][a-z0-9._:/-]{0,127}$/iu;
 const ROUTINE_WORK_BATCH = 4;
 const ACTIVE_OCCURRENCE = `state IN ('starting', 'running', 'awaiting-eval', 'escalated', 'paused')
   OR (state = 'completed' AND session_id <> '' AND json_extract(doc_json, '$.sessionRetiredAt') IS NULL)`;
+const RECOVERY_META_KEY = 'routineRecovery';
+const RECOVERY_INBOX_ITEM = 'routine-recovery';
 
 function makeError(code, message, detail = null) {
   const err = new Error(message);
@@ -174,6 +176,14 @@ function writeSqliteSnapshot(db, destination) {
   closeSync(openSync(destination, 'wx', 0o600));
   try {
     db.prepare('VACUUM INTO ?').run(destination);
+    const copy = new (loadDatabaseSync())(destination);
+    try {
+      copy.prepare('INSERT OR REPLACE INTO routines_meta (key, value) VALUES (?, ?)').run(RECOVERY_META_KEY, JSON.stringify({
+        recoveryId: randomUUID(), phase: 'paused', backedUpAt: new Date().toISOString(),
+      }));
+    } finally {
+      copy.close();
+    }
   } catch (err) {
     rmSync(destination, { force: true });
     throw err;
@@ -226,7 +236,10 @@ export function openRoutinesAndInboxStore(dbPath, {
       }
     };
     read(reader => reader.prepare('SELECT 1 FROM inbox_items LIMIT 1').get());
-    return { dbPath, queryInbox: opts => read(reader => readInbox(opts, reader)), close() { closed = true; } };
+    return {
+      dbPath, queryInbox: opts => read(reader => readInbox(opts, reader)),
+      getRecoveryStatus: () => read(reader => recoveryStatus(reader)), close() { closed = true; },
+    };
   }
   const db = withWriterFence(() => {
     if (!isMemory) {
@@ -343,6 +356,8 @@ export function openRoutinesAndInboxStore(dbPath, {
           SELECT occurrence_id, execution_revision, artifact_revision, last_evidence_digest
           FROM routine_occurrences WHERE last_evidence_digest IS NOT NULL`);
       }
+      const recovery = readRecovery(db);
+      if (recovery && recovery.phase !== 'resumed') projectRecovery(recovery, recovery.backedUpAt);
     });
   }
 
@@ -399,6 +414,98 @@ export function openRoutinesAndInboxStore(dbPath, {
     const next = getInboxSnapshotRev() + 1;
     db.prepare('UPDATE routines_meta SET value = ? WHERE key = ?').run(String(next), 'inboxSnapshotRev');
     return next;
+  }
+
+  function readRecovery(connection) {
+    const row = connection.prepare('SELECT value FROM routines_meta WHERE key = ?').get(RECOVERY_META_KEY);
+    return row ? JSON.parse(row.value) : null;
+  }
+
+  function unreconciledOccurrences(connection) {
+    return connection.prepare(`SELECT doc_json FROM routine_occurrences
+      WHERE (${ACTIVE_OCCURRENCE}) OR state = 'start-failed'
+        OR occurrence_id IN (SELECT occurrence_id FROM routine_remediation WHERE dispatched = 0)
+      ORDER BY occurrence_id`).all().map(row => JSON.parse(row.doc_json));
+  }
+
+  function recoveryStatus(connection = db) {
+    const recovery = readRecovery(connection);
+    if (!recovery) return { paused: false, phase: 'not-required', occurrences: [] };
+    const paused = recovery.phase !== 'resumed';
+    return { ...recovery, paused, occurrences: recovery.phase === 'paused' ? unreconciledOccurrences(connection).map(occ => ({
+      occurrenceId: occ.occurrenceId, routineId: occ.routineId, sessionId: occ.sessionId,
+      scheduleSlotKey: occ.scheduleSlotKey, hostId: occ.hostId, state: occ.state, lastVerdict: occ.lastVerdict,
+    })) : [] };
+  }
+
+  function getRecoveryStatus() {
+    return transaction(() => recoveryStatus(), 'DEFERRED');
+  }
+
+  function recoveryPaused() {
+    const recovery = readRecovery(db);
+    return recovery !== null && recovery.phase !== 'resumed';
+  }
+
+  function projectRecovery(recovery, nowIso) {
+    upsertInboxItemInternal({
+      itemId: RECOVERY_INBOX_ITEM, kind: 'routine-exception', priority: 100, escalated: true,
+      title: 'Restored routine work is paused',
+      statusChip: recovery.phase === 'reconciled' ? 'Operator resume required' : 'Reconciliation required',
+      doc: { recoveryId: recovery.recoveryId, detail: recovery.phase === 'reconciled'
+        ? 'Run routines.recovery.resume to resume unattended work.'
+        : 'Fence the previous Gateway and reconcile restored work against the live Hosts and forges. Use routines.recovery.status to inspect the work.' },
+      nowIso,
+    });
+  }
+
+  function reconcileRecovery({ recoveryId, priorGatewayFenced, hostAndForgeReconciled, settledOccurrenceIds, evidence, operator }) {
+    if (priorGatewayFenced !== true || hostAndForgeReconciled !== true || typeof evidence !== 'string'
+      || !evidence.trim() || evidence.length > 4000 || !Array.isArray(settledOccurrenceIds)) {
+      throw makeError('invalid-input', 'Confirm prior Gateway fencing and live Host/forge reconciliation, then supply evidence and settled occurrence IDs');
+    }
+    return transaction(() => {
+      const recovery = readRecovery(db);
+      if (!recovery || recovery.recoveryId !== recoveryId) throw makeError('conflict', 'Recovery ID does not match the restored snapshot');
+      if (recovery.phase === 'reconciled') return recoveryStatus();
+      if (recovery.phase !== 'paused') throw makeError('conflict', 'Routine recovery is not paused');
+      const unsettled = unreconciledOccurrences(db);
+      const ids = new Set(settledOccurrenceIds.map(id => assertSafeId(id, 'settledOccurrenceId')));
+      if (ids.size !== settledOccurrenceIds.length || ids.size !== unsettled.length || unsettled.some(occ => !ids.has(occ.occurrenceId))) {
+        throw makeError('conflict', 'Settle every occurrence listed in the current recovery status before resuming');
+      }
+      const now = currentIso();
+      for (const occ of unsettled) {
+        db.prepare('DELETE FROM routine_remediation WHERE occurrence_id = ? AND dispatched = 0').run(occ.occurrenceId);
+        if (occ.state !== 'completed') occ.state = 'recovery-skipped';
+        else occ.sessionRetiredAt ??= now;
+        Object.assign(occ, { updatedAt: now, recoveryId, startRetryAt: null, startUnconfirmed: false,
+          retireRetryAt: null, retireError: null, retireErrorDetail: null, custodyIssue: null, escalatedToInbox: false });
+        const routine = getRoutine(occ.routineId);
+        updateOccurrence(occ);
+        updateRoutineState(routine, 'idle', now);
+        projectOccurrence(occ, routine);
+      }
+      Object.assign(recovery, { phase: 'reconciled', reconciledAt: now, reconciledBy: operator, evidence: evidence.trim() });
+      db.prepare('UPDATE routines_meta SET value = ? WHERE key = ?').run(JSON.stringify(recovery), RECOVERY_META_KEY);
+      projectRecovery(recovery, now);
+      return recoveryStatus();
+    });
+  }
+
+  function resumeRecovery({ recoveryId, operator }) {
+    return transaction(() => {
+      const recovery = readRecovery(db);
+      if (!recovery || recovery.recoveryId !== recoveryId || !['reconciled', 'resumed'].includes(recovery.phase)) {
+        throw makeError('conflict', 'Reconcile this restored snapshot before resuming routine work');
+      }
+      if (recovery.phase !== 'resumed') {
+        Object.assign(recovery, { phase: 'resumed', resumedAt: currentIso(), resumedBy: operator });
+        db.prepare('UPDATE routines_meta SET value = ? WHERE key = ?').run(JSON.stringify(recovery), RECOVERY_META_KEY);
+        if (db.prepare('DELETE FROM inbox_items WHERE item_id = ?').run(RECOVERY_INBOX_ITEM).changes) bumpInboxSnapshotRev();
+      }
+      return recoveryStatus();
+    });
   }
 
   // --- Automated Routines & Graduation ---
@@ -549,7 +656,7 @@ export function openRoutinesAndInboxStore(dbPath, {
     const status = {
       starting: 'Starting', 'start-failed': 'Could not start',
       running: 'Running · fresh session', 'awaiting-eval': 'Awaiting evidence',
-      completed: 'Completed', escalated: 'Escalated',
+      completed: 'Completed', escalated: 'Escalated', 'recovery-skipped': 'Skipped after restore',
     };
     const custodyUnresolved = occ.state === 'completed' && Boolean(occ.custodyIssue);
     const retirementFailed = occ.state === 'completed' && !occ.sessionRetiredAt && Boolean(occ.retireError);
@@ -602,6 +709,7 @@ export function openRoutinesAndInboxStore(dbPath, {
     const occurrenceId = deriveLogicalOccurrenceId(routineId, scheduleSlotKey);
     const idemKey = idempotencyKey == null ? occurrenceId : assertSafeId(idempotencyKey, 'idempotencyKey');
     return transaction(() => {
+      if (recoveryPaused()) throw makeError('recovery-paused', 'Reconcile and resume restored routine work before starting occurrences');
       const routine = getRoutine(routineId);
       if (!routine) throw makeError('not-found', `Routine not found: ${routineId}`);
       const existing = getOccurrence(occurrenceId);
@@ -769,7 +877,7 @@ export function openRoutinesAndInboxStore(dbPath, {
         const attempt = occ.remediationAttempts + (enqueue ? 1 : 0);
         const delay = enqueue ? backoffMs * attempt : verdict === 'cannot-verify' ? cannotVerifyBackoffMs : 0;
         const nextBackoffAt = delay ? new Date(now + delay).toISOString()
-          : pending && verdict !== 'pass' ? occ.nextBackoffAt : null;
+          : pending && verdict === 'fail' ? occ.nextBackoffAt : null;
         const escalatedToInbox = state === 'escalated' && !occ.escalatedToInbox;
         const updated = {
           ...occ, state, remediationAttempts: attempt, lastEvidenceDigest: evidenceDigest,
@@ -777,7 +885,7 @@ export function openRoutinesAndInboxStore(dbPath, {
           escalatedToInbox: state === 'escalated', updatedAt: new Date(now).toISOString(),
         };
         db.prepare('INSERT INTO occurrence_evidence VALUES (?, ?, ?, ?)').run(...evidenceKey);
-        if (verdict === 'pass') {
+        if (verdict !== 'fail') {
           db.prepare('DELETE FROM routine_remediation WHERE occurrence_id = ? AND dispatched = 0').run(id);
         } else if (enqueue) {
           const dispatch = {
@@ -792,7 +900,7 @@ export function openRoutinesAndInboxStore(dbPath, {
         updateRoutineState(routine, state === 'completed' ? 'idle' : state, updated.updatedAt);
         projectOccurrence(updated, routine);
         return { evaluated: true, verdict, occurrence: updated, remediationDispatched: false,
-          remediationPending: verdict !== 'pass' && (pending || enqueue), escalatedToInbox, nextBackoffAt };
+          remediationPending: verdict === 'fail' && (pending || enqueue), escalatedToInbox, nextBackoffAt };
       });
       if (result.evaluated) {
         if (result.verdict === 'fail') Object.assign(result, await dispatchPending(id, dispatchRemediationFn));
@@ -808,8 +916,17 @@ export function openRoutinesAndInboxStore(dbPath, {
 
   async function dispatchPending(id, dispatch) {
     const row = transaction(() => {
+      if (recoveryPaused()) return null;
       const pending = db.prepare('SELECT * FROM routine_remediation WHERE occurrence_id = ? AND dispatched = 0 ORDER BY attempt LIMIT 1').get(id);
-      if (!pending || pending.due_at > nowMs() || typeof dispatch !== 'function') return pending;
+      if (!pending) return null;
+      const occ = getOccurrence(id);
+      const job = JSON.parse(pending.doc_json);
+      if (occ?.state !== 'running' || occ.lastVerdict !== 'fail'
+        || occ.executionRevision !== job.executionRevision || occ.artifactRevision !== job.artifactRevision) {
+        db.prepare('DELETE FROM routine_remediation WHERE occurrence_id = ? AND attempt = ? AND dispatched = 0').run(id, pending.attempt);
+        return null;
+      }
+      if (pending.due_at > nowMs() || typeof dispatch !== 'function') return pending;
       // A lost process leaves an expiring claim, not an acknowledged dispatch.
       const lease = nowMs() + 30_000;
       db.prepare('UPDATE routine_remediation SET due_at = ? WHERE occurrence_id = ? AND attempt = ?').run(lease, id, pending.attempt);
@@ -846,6 +963,7 @@ export function openRoutinesAndInboxStore(dbPath, {
   async function retireCompletedSession(id, retire) {
     if (!retire) return;
     const claim = transaction(() => {
+      if (recoveryPaused()) return null;
       const occ = getOccurrence(id);
       if (occ?.state !== 'completed' || !occ.sessionId || occ.sessionRetiredAt || (occ.retireRetryAt ?? 0) > nowMs()) return null;
       occ.retireRetryAt = nowMs() + 30_000;
@@ -885,6 +1003,9 @@ export function openRoutinesAndInboxStore(dbPath, {
     const scheduleSlotKey = slot.toISOString();
     const errors = [];
     const skipped = [];
+    const recovery = readRecovery(db);
+    if (recovery && recovery.phase !== 'resumed') return { errors, skipped, paused: true };
+    if (recovery && slot.getTime() < Date.parse(recovery.resumedAt)) return { errors, skipped };
     for (const row of db.prepare("SELECT * FROM routines WHERE state <> 'paused'").all()) {
       const routine = routineDocument(row);
       try {
@@ -902,7 +1023,7 @@ export function openRoutinesAndInboxStore(dbPath, {
     const started = [];
     const errors = [];
     const skipped = [];
-    if (!options.spawnFreshSessionFn) return { started, errors, skipped };
+    if (!options.spawnFreshSessionFn || recoveryPaused()) return { started, errors, skipped };
     const rows = db.prepare(`SELECT o.doc_json FROM routine_occurrences o JOIN routines r USING (routine_id)
       WHERE o.state IN ('starting', 'start-failed') AND r.state <> 'paused'
         AND coalesce(json_extract(o.doc_json, '$.startQueued'), 0) = ?
@@ -923,6 +1044,7 @@ export function openRoutinesAndInboxStore(dbPath, {
   }
 
   async function retryPendingWork(options = {}) {
+    if (recoveryPaused()) return { started: [], errors: [], skipped: [], remediationsDispatched: 0, paused: true };
     const { dispatchRemediationFn, retireSessionFn } = options;
     const due = dispatchRemediationFn ? db.prepare(`SELECT occurrence_id FROM routine_remediation
       WHERE dispatched = 0 AND due_at <= ? ORDER BY due_at LIMIT ?`).all(nowMs(), ROUTINE_WORK_BATCH) : [];
@@ -940,6 +1062,7 @@ export function openRoutinesAndInboxStore(dbPath, {
 
   async function tick(options = {}) {
     const admission = admitScheduledOccurrences(options);
+    if (admission.paused) return { ...admission, started: [], remediationsDispatched: 0 };
     const [fresh, retries] = await finishJobs([runPendingStarts(options, true), retryPendingWork(options)]);
     return {
       started: [...fresh.started, ...retries.started],
@@ -1157,6 +1280,10 @@ export function openRoutinesAndInboxStore(dbPath, {
 
   return {
     dbPath,
+    getRecoveryStatus,
+    recoveryPaused,
+    reconcileRecovery,
+    resumeRecovery,
     bindWriterAuthority(authority) { writerAuthority = authority; },
     snapshot: destination => writeSqliteSnapshot(db, destination),
     registerRoutine,

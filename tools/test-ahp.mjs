@@ -1,6 +1,13 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { createHostSessionCloseGate, sendAhpChatTurn } from '../modules/ahp/host-runtime.mjs';
+import { assertDirectSessionResumable, createHostSessionCloseGate, sendAhpChatTurn } from '../modules/ahp/host-runtime.mjs';
+
+test('a restarted Host refuses direct reconnect after acknowledged close while custody remains unsettled', () => {
+  const persisted = { status: 'draining', metadata: { hostCloseAcknowledged: true } };
+  assert.throws(() => assertDirectSessionResumable(persisted, 'worker', 'host-one'), /stopped pending custody settlement/u);
+  assert.doesNotThrow(() => assertDirectSessionResumable({ status: 'draining', metadata: {} }, 'worker', 'host-one'));
+  assert.doesNotThrow(() => assertDirectSessionResumable({ status: 'active', metadata: { hostCloseAcknowledged: false } }, 'worker', 'host-one'));
+});
 
 test('Host close rejects new sends, shares teardown, and can retry after failure', async () => {
   let teardown = Promise.withResolvers();

@@ -1434,8 +1434,15 @@ export function createGatewayHub({
     if (browserAuthHandler && (activeAhpProxies.size > 0 || activeSseClients.size > 0)) {
       browserAuthHandler.checkSecretRotation();
     }
-    if (activeStateStore && !activeStateStore.closed && !activeStateStore.readOnly && !activeStateStore.standby && getRoutinesStore(false)) {
-      controlPlane.tickRoutines({ waitForWork: false }).catch(err => reportStateError(err, { subsystem: 'routines-tick' }));
+    if (activeStateStore && !activeStateStore.closed && !activeStateStore.readOnly && !activeStateStore.standby) {
+      try {
+        const routines = getRoutinesStore(false);
+        if (routines && !routines.recoveryPaused?.()) {
+          controlPlane.tickRoutines({ waitForWork: false }).catch(err => reportStateError(err, { subsystem: 'routines-tick' }));
+        }
+      } catch (err) {
+        reportStateError(err, { subsystem: 'routines-recovery' });
+      }
     }
   }, Math.min(30_000, Math.max(5_000, Math.floor(heartbeatTimeoutMs / 3))));
   sweepTimer.unref();

@@ -598,6 +598,13 @@ export function createHostSessionCloseGate(sessions, onClosed) {
   };
 }
 
+export function assertDirectSessionResumable(session, sessionId, hostId) {
+  const stopped = session.status === 'draining' && session.metadata?.hostCloseAcknowledged === true;
+  if (session.status === 'closed' || session.status === 'suspended' || stopped) {
+    throw new Error(`Session "${sessionId}" is ${stopped ? 'stopped pending custody settlement' : session.status} and cannot be resumed directly on "${hostId}"`);
+  }
+}
+
 function waitFor(promise, ms) {
   let timer = null;
   const timeout = new Promise(resolveTimeout => {
@@ -1125,9 +1132,7 @@ export async function startProductionAhpHost({
         if (err?.code !== 'not-found') throw err;
       }
       if (central) {
-        if (central.status === 'closed' || central.status === 'suspended') {
-          throw new Error(`Session "${targetSessionId}" is ${central.status} and cannot be resumed directly on "${hostId}"`);
-        }
+        assertDirectSessionResumable(central, targetSessionId, hostId);
         const pendingTarget = typeof central.metadata?.pendingMigrationTargetHostId === 'string'
           ? central.metadata.pendingMigrationTargetHostId.trim() : null;
         if (pendingTarget && pendingTarget !== hostId) {

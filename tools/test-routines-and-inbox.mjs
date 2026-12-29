@@ -85,6 +85,7 @@ describe('Routine and Inbox regression cases', () => {
       const routine = store.registerRoutine({
         routineId: 'pending-retry', title: 'Follow fresh evidence', maxRemediationAttempts: 2, remediationBackoffMs: 2_000,
       });
+
       const { occurrence } = await start(store, routine, 'first');
       let sends = 0;
       const failed = await store.evaluateOccurrence({
@@ -109,6 +110,51 @@ describe('Routine and Inbox regression cases', () => {
       const tick = await store.tick({ dispatchRemediationFn: () => { sends++; return { ok: true }; } });
       assert.equal(tick.remediationsDispatched, 0);
       assert.equal(sends, 1);
+    } finally {
+      store.close();
+    }
+  });
+
+  test('[os-boundary] Waiting and unverifiable evidence cancel retries, and dispatch checks the persisted verdict', async t => {
+    const path = fixtureDb(t);
+    let now = Date.UTC(2026, 0, 1);
+    const store = openRoutinesAndInboxStore(path, { nowMs: () => now });
+    try {
+      const routine = store.registerRoutine({
+        routineId: 'supersede-retry', title: 'Wait for verified evidence', maxConcurrentOccurrences: 3, remediationBackoffMs: 2_000,
+      });
+      let sends = 0;
+      const dispatchRemediationFn = () => { sends++; throw new Error('Host unavailable'); };
+      for (const verdict of ['not-yet', 'cannot-verify']) {
+        const { occurrence } = await start(store, routine, verdict);
+        const failure = await store.evaluateOccurrence({
+          ...makeEvidence(occurrence, { status: 'failed' }), evaluateFn: () => 'fail', dispatchRemediationFn,
+        });
+        assert.equal(failure.remediationPending, true);
+        const update = await store.evaluateOccurrence({
+          ...makeEvidence(occurrence, { status: verdict }), evaluateFn: () => verdict, dispatchRemediationFn,
+        });
+        assert.equal(update.remediationPending, false);
+        const raw = new DatabaseSync(path, { readOnly: true });
+        try {
+          assert.equal(raw.prepare('SELECT count(*) AS count FROM routine_remediation WHERE occurrence_id = ?')
+            .get(occurrence.occurrenceId).count, 0);
+        } finally {
+          raw.close();
+        }
+      }
+      const { occurrence: legacy } = await start(store, routine, 'legacy');
+      await store.evaluateOccurrence({ ...makeEvidence(legacy, { status: 'failed' }), evaluateFn: () => 'fail' });
+      const raw = new DatabaseSync(path);
+      try {
+        raw.prepare(`UPDATE routine_occurrences SET state = 'awaiting-eval',
+          doc_json = json_set(doc_json, '$.lastVerdict', 'not-yet') WHERE occurrence_id = ?`).run(legacy.occurrenceId);
+      } finally {
+        raw.close();
+      }
+      now += 5_000;
+      assert.equal((await store.tick({ dispatchRemediationFn })).remediationsDispatched, 0);
+      assert.equal(sends, 2);
     } finally {
       store.close();
     }
@@ -593,6 +639,13 @@ describe('Routine and Inbox regression cases', () => {
       const principal = { principal: 'operator@example.invalid', roles: ['admin'] };
       const scoped = { ...principal, allowedMachines: ['other-machine'] };
       const fleet = { ...principal, allowedMachines: ['*'] };
+      const query = { op: 'inbox.query', params: { limit: 1, cursor: 'opaque-cursor' } };
+      for (const reader of [scoped, { ...scoped, roles: ['readonly'] }]) {
+        const response = await control.dispatch(query, reader);
+        assert.equal(response.code, 'forbidden');
+        assert.equal(response.result, undefined);
+      }
+      assert.equal((await control.dispatch({ ...query, params: {} }, fleet)).result.items[0].title, 'Needs action');
       const refused = await control.dispatch(request, scoped);
       assert.equal(refused.code, 'forbidden');
       assert.equal(routinesStore.queryInbox().items[0].title, 'Needs action');
@@ -839,7 +892,8 @@ describe('Routine and Inbox regression cases', () => {
       const restored = openRoutinesAndInboxStore(snapshot.routinesBackupPath);
       try {
         assert.equal(restored.getRoutine(routine.routineId).title, 'Backup test');
-        assert.equal(restored.queryInbox().items[0].cardId, 'card-backup');
+        assert.equal(restored.queryInbox({ onlySteeringCards: true }).items[0].cardId, 'card-backup');
+        assert.equal(restored.getRecoveryStatus().paused, true);
         assert.equal(restored.answerSteeringCard({ cardId: 'card-backup', text: 'Proceed' }).answeredBy, 'operator@example.invalid');
       } finally {
         restored.close();
@@ -865,6 +919,86 @@ describe('Routine and Inbox regression cases', () => {
       confirmBackup(offline.createBackup('offline-routines'));
     } finally {
       offline.close();
+    }
+  });
+
+  test('[os-boundary] restored routine sweeps stay paused until reconciliation and explicit operator resume', async t => {
+    const path = fixtureDb(t);
+    const source = openRoutinesAndInboxStore(':memory:');
+    const routine = source.registerRoutine({ routineId: 'restored-checks', title: 'Restored checks', scheduleCron: '* * * * *' });
+    const { occurrence } = await start(source, routine, 'before-backup');
+    await source.evaluateOccurrence({ ...makeEvidence(occurrence, { failed: true }), evaluateFn: () => 'fail' });
+    source.snapshot(path);
+    assert.equal(source.getRecoveryStatus().paused, false);
+    source.close();
+
+    let now = Date.UTC(2026, 0, 1, 9, 0, 30);
+    const routinesStore = openRoutinesAndInboxStore(path, { nowMs: () => now });
+    let sweep;
+    const originalSetInterval = globalThis.setInterval;
+    const timer = t.mock.method(globalThis, 'setInterval', (fn, delay) => {
+      sweep = fn;
+      return originalSetInterval(fn, delay);
+    });
+    const hub = createGatewayHub({
+      stateStore: createGatewayStateStore(), routinesStore, closeStateStore: true,
+      verifyAuth: () => ({ ok: true, principal: 'operator@example.invalid', roles: ['admin'] }),
+    });
+    timer.mock.restore();
+    const { port } = await hub.listen();
+    const conn = createGatewayConnector({
+      machineId: 'worker-machine', endpoints: [`ws://127.0.0.1:${port}/gw`], auth: { scheme: 'bearer', token: 'fixture' },
+    });
+    const client = createGatewayControlClient({ connector: conn });
+    const hostRequests = [];
+    try {
+      await conn.start();
+      await conn.registerProvider({
+        service: 'ahp-host', role: 'provider', generation: 1,
+        onStream(stream) {
+          stream.onData(bytes => {
+            const req = JSON.parse(bytes.toString());
+            hostRequests.push(req);
+            stream.write(Buffer.from(`${JSON.stringify(req.op === 'session.create'
+              ? { ok: true, sessionId: req.sessionId } : { ok: true, turnId: 'assignment', status: 'started' })}\n`));
+          });
+          return { ok: true };
+        },
+      });
+      await client.call('hosts.upsert', { hostId: 'worker-host', machineId: 'worker-machine', service: 'ahp-host', role: 'provider' });
+      const status = await client.call('routines.recovery.status');
+      assert.equal(status.phase, 'paused');
+      assert.deepEqual(status.occurrences.map(occ => occ.occurrenceId), [occurrence.occurrenceId]);
+      assert.equal((await client.call('inbox.query')).items[0].statusChip, 'Reconciliation required');
+      const { recoveryId } = status;
+      await assert.rejects(client.call('routines.recovery.resume', { recoveryId }), { code: 'conflict' });
+      await assert.rejects(client.call('routines.tick'), { code: 'recovery-paused' });
+      sweep();
+      await new Promise(setImmediate);
+      assert.deepEqual(hostRequests, []);
+      const receipt = {
+        recoveryId, priorGatewayFenced: true, hostAndForgeReconciled: true,
+        settledOccurrenceIds: [occurrence.occurrenceId], evidence: 'Confirmed previous worker stopped and checked forge state.',
+      };
+      await assert.rejects(client.call('routines.recovery.reconcile', { ...receipt, settledOccurrenceIds: [] }), { code: 'conflict' });
+      assert.equal((await client.call('routines.recovery.reconcile', receipt)).phase, 'reconciled');
+      sweep();
+      await new Promise(setImmediate);
+      assert.deepEqual(hostRequests, []);
+      assert.equal(hub.routinesStore.getOccurrence(occurrence.occurrenceId).state, 'recovery-skipped');
+      assert.equal((await client.call('routines.recovery.resume', { recoveryId })).paused, false);
+      assert.deepEqual((await client.call('routines.tick')).started, []);
+      now += 60_000;
+      const tick = await client.call('routines.tick');
+      assert.equal(tick.started.length, 1);
+      assert.notEqual(tick.started[0], occurrence.occurrenceId);
+      assert.deepEqual(hostRequests.map(req => req.op), ['session.create', 'session.send']);
+      assert.equal((await client.call('inbox.query')).items.some(item => item.itemId === 'routine-recovery'), false);
+    } finally {
+      await client.close();
+      await conn.close();
+      await hub.close();
+      routinesStore.close();
     }
   });
 });

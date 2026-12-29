@@ -473,6 +473,15 @@ A fresh Gateway Hub starts with `Machines` online but `AHP Hosts: 0`, `Repo Sour
 
 To restore on a fresh Host, stop the Hub before copying the backup files. Copy `backupPath` to the configured central state path and `routinesBackupPath` to the same path with `.routines.sqlite` appended. Then start the Hub. Do not replace only one file from a different backup.
 
+The restored SQLite backup pauses routine starts and retries. The Operator Inbox shows a recovery notice. You can still read the Inbox and repair sessions and ownership claims while the hold is active.
+
+1. Call `routines.recovery.status` to get the `recoveryId` and the occurrences that need review.
+2. Fence the previous Gateway. Check the live Hosts and forges for work done after the backup. Settle or transfer claims and stop any workers for the restored occurrences. Use the inspection and repair APIs if the records do not match.
+3. Call `routines.recovery.reconcile` with the `recoveryId`, `priorGatewayFenced: true`, `hostAndForgeReconciled: true`, a `settledOccurrenceIds` list, and a short `evidence` note. This records your verification and prevents restored starts and remediation from replaying. Gateway does not verify the forge on your behalf.
+4. Call `routines.recovery.resume` with the same `recoveryId`. Unattended scheduling starts with the next UTC slot and skips older slots.
+
+For backups created before the recovery hold was added, do not start the Hub on the old files. First make a new backup from the old pair offline with `aperture gateway state backup --state-file <archived-state-file>` (with its SQLite companion next to it). Restore the new pair.
+
 ---
 
 ## 9. End-to-End Verification Checklist
