@@ -943,27 +943,24 @@ export async function startProductionAhpHost({
           if (err?.code !== 'not-found') throw err;
         }
         if (central) {
-          const evictStale = () => { sessionCache.delete(targetSessionId); };
+          // Reject unauthorized/suspended/closed direct AHP reconnects WITHOUT deleting an existing
+          // live handle from sessionCache so subsequent suspend/close/export/import still see it.
           if (central.status === 'closed' || central.status === 'suspended') {
-            evictStale();
             throw new Error(`Session "${targetSessionId}" is ${central.status} and cannot be resumed directly on "${hostId}"`);
           }
           const pendingTarget = typeof central.metadata?.pendingMigrationTargetHostId === 'string' && central.metadata.pendingMigrationTargetHostId.trim()
             ? central.metadata.pendingMigrationTargetHostId.trim()
             : null;
           if (pendingTarget && pendingTarget !== hostId) {
-            evictStale();
             throw new Error(`Session "${targetSessionId}" is migrating to "${pendingTarget}"; refusing resume on "${hostId}"`);
           }
           if (pendingTarget === hostId && central.metadata?.migrationStateTransferred !== true) {
-            evictStale();
             throw new Error(`Session "${targetSessionId}" state transfer to "${hostId}" has not completed yet; refusing premature resume`);
           }
           const ownerHost = typeof central.metadata?.hostId === 'string' && central.metadata.hostId.trim()
             ? central.metadata.hostId.trim()
             : null;
           if (ownerHost && ownerHost !== hostId && pendingTarget !== hostId) {
-            evictStale();
             throw new Error(`Session "${targetSessionId}" is owned by Host "${ownerHost}"; refusing resume on "${hostId}"`);
           }
         }

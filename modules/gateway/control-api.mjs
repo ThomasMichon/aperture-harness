@@ -1031,20 +1031,25 @@ export function createControlPlane({
             break;
           }
 
+          const deterministicSessionId = requestedSessionId || (
+            idemKey
+              ? `sess-${createHash('sha256').update(`${actor.principal}:${host.hostId}:${idemKey}`).digest('hex').slice(0, 12)}`
+              : null
+          );
+
           const runInstantiation = async () => {
             const cachedAfterQueue = findCachedByIdem();
             if (cachedAfterQueue) return cachedAfterQueue;
 
-            // Compute deterministic session ID ONCE before pre-validation so retries after Hub restarts
-            // recognize their own existing reservation/lease rather than conflicting with themselves!
-            const deterministicSessionId = requestedSessionId || (
-              idemKey
-                ? `sess-${createHash('sha256').update(`${actor.principal}:${host.hostId}:${idemKey}`).digest('hex').slice(0, 12)}`
-                : null
-            );
             const preExistingSession = deterministicSessionId ? store.getSession(deterministicSessionId) : null;
             if (preExistingSession) {
               assertOwnedOrAdmin(preExistingSession, actor, admin, `session "${deterministicSessionId}"`);
+              if (preExistingSession.metadata?.pendingMigrationTargetHostId) {
+                throw new StateStoreError(
+                  'conflict',
+                  `Session "${preExistingSession.sessionId}" has an in-flight migration to "${preExistingSession.metadata.pendingMigrationTargetHostId}" and cannot be re-instantiated`,
+                );
+              }
               if (
                 preExistingSession.machineId !== host.machineId
                 || (preExistingSession.metadata?.hostId && preExistingSession.metadata.hostId !== host.hostId)
@@ -1312,18 +1317,8 @@ export function createControlPlane({
             };
           };
 
-          const explicitSessionId = typeof params.sessionId === 'string' && params.sessionId.trim() ? params.sessionId.trim() : null;
-          const runGuardedInstantiation = () => (explicitSessionId
-            ? withSessionLifecycleLock(explicitSessionId, async () => {
-              const lockedExisting = store.getSession(explicitSessionId);
-              if (lockedExisting?.metadata?.pendingMigrationTargetHostId) {
-                throw new StateStoreError(
-                  'conflict',
-                  `Session "${lockedExisting.sessionId}" has an in-flight migration to "${lockedExisting.metadata.pendingMigrationTargetHostId}" and cannot be re-instantiated`,
-                );
-              }
-              return runInstantiation();
-            })
+          const runGuardedInstantiation = () => (deterministicSessionId
+            ? withSessionLifecycleLock(deterministicSessionId, runInstantiation)
             : runInstantiation());
 
           if (flightKey) {
