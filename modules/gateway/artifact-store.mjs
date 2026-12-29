@@ -1,0 +1,560 @@
+import { createHash, randomBytes } from 'node:crypto';
+import {
+  chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync,
+  renameSync, rmSync, statSync, writeFileSync,
+} from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+
+// Tier 2 Content-Addressed Object Store (CAS) for Aperture Gateway:
+// - Immutable SHA-256 keyed object storage with instant cross-upload deduplication.
+// - Scope-isolated references, retention classes (`non-regenerable` vs `cache`),
+//   export pins (preventing GC during whole-system backup cuts), TTL GC, and checksum verification.
+// - Exposes `/api/v1/artifacts` HTTP handler adapter with strict byte bounds.
+
+export const DEFAULT_MAX_OBJECT_BYTES = 32 * 1024 * 1024; // 32 MiB per object
+export const DEFAULT_STORE_BUDGET_BYTES = 4 * 1024 * 1024 * 1024; // 4 GiB default volume budget
+
+const SAFE_SCOPE_RE = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$/u;
+const SHA256_RE = /^[0-9a-f]{64}$/u;
+const SAFE_MEDIA_TYPE_RE = /^[a-z0-9][a-z0-9!#$&^_.+-]{0,63}\/[a-z0-9][a-z0-9!#$&^_.+-]{0,63}$/iu;
+const ALLOWED_RETENTION_CLASSES = new Set(['non-regenerable', 'cache']);
+
+function sha256Hex(buf) {
+  return createHash('sha256').update(buf).digest('hex');
+}
+
+function assertSafeScope(scopeKey) {
+  if (typeof scopeKey !== 'string' || !SAFE_SCOPE_RE.test(scopeKey)) {
+    throw new Error('Invalid scopeKey');
+  }
+  return scopeKey;
+}
+
+function assertSha256(hash) {
+  if (typeof hash !== 'string' || !SHA256_RE.test(hash)) {
+    throw new Error('Invalid SHA-256 digest');
+  }
+  return hash;
+}
+
+function assertMediaType(mediaType) {
+  const val = typeof mediaType === 'string' && mediaType.trim() ? mediaType.trim() : 'application/octet-stream';
+  if (!SAFE_MEDIA_TYPE_RE.test(val)) throw new Error(`Invalid mediaType: ${val}`);
+  return val;
+}
+
+function assertRetentionClass(cls) {
+  const val = cls || 'non-regenerable';
+  if (!ALLOWED_RETENTION_CLASSES.has(val)) {
+    throw new Error(`Invalid retentionClass: ${String(cls)} (expected non-regenerable|cache)`);
+  }
+  return val;
+}
+
+function ensurePrivateDir(dirPath) {
+  const existed = existsSync(dirPath);
+  mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+  if (!existed && process.platform !== 'win32') {
+    try { chmodSync(dirPath, 0o700); } catch { /* Best-effort POSIX tightening. */ }
+  }
+}
+
+function tightenPrivateFile(filePath) {
+  if (process.platform === 'win32' || !existsSync(filePath)) return;
+  try { chmodSync(filePath, 0o600); } catch { /* Best-effort POSIX tightening. */ }
+}
+
+function atomicWriteBlob(blobPath, dataBuf) {
+  if (existsSync(blobPath)) return false;
+  ensurePrivateDir(dirname(blobPath));
+  const tmp = `${blobPath}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`;
+  try {
+    writeFileSync(tmp, dataBuf, { mode: 0o600, flag: 'wx' });
+    tightenPrivateFile(tmp);
+    try {
+      renameSync(tmp, blobPath);
+    } catch (err) {
+      // Another writer may have published the identical content-addressed blob concurrently.
+      if (existsSync(blobPath)) {
+        try { rmSync(tmp, { force: true }); } catch {}
+        return false;
+      }
+      throw err;
+    }
+    return true;
+  } catch (err) {
+    try { rmSync(tmp, { force: true }); } catch {}
+    throw err;
+  }
+}
+
+export function openArtifactStore(rootDir, {
+  maxObjectBytes = DEFAULT_MAX_OBJECT_BYTES,
+  maxStoreBytes = DEFAULT_STORE_BUDGET_BYTES,
+  nowMs = () => Date.now(),
+} = {}) {
+  const root = resolve(rootDir);
+  const blobsRoot = join(root, 'blobs');
+  const dbPath = join(root, 'artifacts.sqlite');
+  ensurePrivateDir(root);
+  ensurePrivateDir(blobsRoot);
+
+  if (!existsSync(dbPath) && process.platform !== 'win32') {
+    try {
+      const fd = openSync(dbPath, 'wx', 0o600);
+      closeSync(fd);
+    } catch { /* Proceed if created concurrently. */ }
+  }
+
+  const db = new DatabaseSync(dbPath);
+  db.exec(`
+    PRAGMA journal_mode = WAL;
+    PRAGMA foreign_keys = ON;
+    PRAGMA busy_timeout = 5000;
+
+    CREATE TABLE IF NOT EXISTS blobs (
+      sha256 TEXT PRIMARY KEY,
+      size_bytes INTEGER NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS artifact_refs (
+      scope_key TEXT NOT NULL,
+      sha256 TEXT NOT NULL,
+      media_type TEXT NOT NULL,
+      retention_class TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      expires_at TEXT,
+      ref_count INTEGER NOT NULL DEFAULT 1,
+      PRIMARY KEY (scope_key, sha256),
+      FOREIGN KEY (sha256) REFERENCES blobs(sha256)
+    );
+    CREATE INDEX IF NOT EXISTS idx_artifact_refs_expires ON artifact_refs(expires_at);
+    CREATE INDEX IF NOT EXISTS idx_artifact_refs_retention ON artifact_refs(scope_key, retention_class);
+
+    CREATE TABLE IF NOT EXISTS pins (
+      pin_id TEXT NOT NULL,
+      sha256 TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (pin_id, sha256),
+      FOREIGN KEY (sha256) REFERENCES blobs(sha256)
+    );
+  `);
+  tightenPrivateFile(dbPath);
+  tightenPrivateFile(`${dbPath}-wal`);
+  tightenPrivateFile(`${dbPath}-shm`);
+
+  const blobPathFor = (hash) => join(blobsRoot, hash.slice(0, 2), hash.slice(2, 4), hash);
+  const currentIso = () => new Date(nowMs()).toISOString();
+
+  function totalStoredBytes() {
+    return db.prepare('SELECT COALESCE(SUM(size_bytes), 0) AS bytes FROM blobs').get()?.bytes || 0;
+  }
+
+  function put(data, {
+    scopeKey = 'default',
+    mediaType = 'application/octet-stream',
+    retentionClass = 'non-regenerable',
+    ttlSec = null,
+  } = {}) {
+    const safeScope = assertSafeScope(scopeKey);
+    const safeMedia = assertMediaType(mediaType);
+    const safeRet = assertRetentionClass(retentionClass);
+    const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
+    if (buf.length > maxObjectBytes) {
+      throw new Error(`Artifact exceeds maxObjectBytes (${buf.length} > ${maxObjectBytes})`);
+    }
+    let expiresAt = null;
+    if (ttlSec !== null && ttlSec !== undefined) {
+      const n = Number(ttlSec);
+      if (!Number.isFinite(n) || n <= 0) throw new Error('ttlSec must be a positive number');
+      expiresAt = new Date(nowMs() + Math.floor(n * 1000)).toISOString();
+    }
+
+    const hash = sha256Hex(buf);
+    const nowIso = currentIso();
+    const existingBlob = db.prepare('SELECT size_bytes FROM blobs WHERE sha256 = ?').get(hash);
+
+    if (!existingBlob && totalStoredBytes() + buf.length > maxStoreBytes) {
+      throw new Error(`Artifact store budget exceeded (${totalStoredBytes() + buf.length} > ${maxStoreBytes})`);
+    }
+
+    const targetPath = blobPathFor(hash);
+    if (!existsSync(targetPath)) {
+      atomicWriteBlob(targetPath, buf);
+    }
+
+    let deduplicated = false;
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const blobRow = db.prepare('SELECT sha256 FROM blobs WHERE sha256 = ?').get(hash);
+      if (!blobRow) {
+        db.prepare('INSERT INTO blobs (sha256, size_bytes, created_at) VALUES (?, ?, ?)').run(hash, buf.length, nowIso);
+      } else {
+        deduplicated = true;
+      }
+
+      const existingRef = db.prepare(
+        'SELECT retention_class, expires_at, ref_count FROM artifact_refs WHERE scope_key = ? AND sha256 = ?',
+      ).get(safeScope, hash);
+
+      if (existingRef) {
+        deduplicated = true;
+        // Upgrading retention from cache -> non-regenerable or extending expiry preserves stronger durability.
+        const nextRet = existingRef.retention_class === 'non-regenerable' || safeRet === 'non-regenerable'
+          ? 'non-regenerable'
+          : 'cache';
+        const nextExp = (!existingRef.expires_at || !expiresAt)
+          ? null
+          : (expiresAt > existingRef.expires_at ? expiresAt : existingRef.expires_at);
+        db.prepare(`
+          UPDATE artifact_refs
+          SET retention_class = ?, expires_at = ?, updated_at = ?, ref_count = ref_count + 1
+          WHERE scope_key = ? AND sha256 = ?
+        `).run(nextRet, nextExp, nowIso, safeScope, hash);
+      } else {
+        db.prepare(`
+          INSERT INTO artifact_refs (scope_key, sha256, media_type, retention_class, created_at, updated_at, expires_at, ref_count)
+          VALUES (?, ?, ?, ?, ?, ?, ?, 1)
+        `).run(safeScope, hash, safeMedia, safeRet, nowIso, nowIso, expiresAt);
+      }
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+
+    return {
+      sha256: hash,
+      scopeKey: safeScope,
+      sizeBytes: buf.length,
+      mediaType: safeMedia,
+      retentionClass: safeRet,
+      expiresAt,
+      deduplicated,
+    };
+  }
+
+  function stat(sha256, { scopeKey = 'default' } = {}) {
+    const safeScope = assertSafeScope(scopeKey);
+    const hash = assertSha256(sha256);
+    const row = db.prepare(`
+      SELECT r.scope_key, r.sha256, r.media_type, r.retention_class, r.created_at, r.updated_at, r.expires_at, r.ref_count, b.size_bytes
+      FROM artifact_refs r
+      JOIN blobs b ON b.sha256 = r.sha256
+      WHERE r.scope_key = ? AND r.sha256 = ?
+    `).get(safeScope, hash);
+    if (!row) return null;
+    if (row.expires_at && row.expires_at <= currentIso()) return null;
+    return {
+      sha256: row.sha256,
+      scopeKey: row.scope_key,
+      sizeBytes: row.size_bytes,
+      mediaType: row.media_type,
+      retentionClass: row.retention_class,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+      expiresAt: row.expires_at,
+      refCount: row.ref_count,
+    };
+  }
+
+  function get(sha256, { scopeKey = 'default', verifyChecksum = true } = {}) {
+    const meta = stat(sha256, { scopeKey });
+    if (!meta) return null;
+    const filePath = blobPathFor(meta.sha256);
+    if (!existsSync(filePath)) {
+      throw new Error(`Missing Tier 2 CAS blob on disk for ${meta.sha256}`);
+    }
+    const data = readFileSync(filePath);
+    if (verifyChecksum) {
+      const actual = sha256Hex(data);
+      if (actual !== meta.sha256) {
+        throw new Error(`Tier 2 CAS checksum mismatch for ${meta.sha256} (got ${actual})`);
+      }
+    }
+    return { ...meta, data };
+  }
+
+  function remove(sha256, { scopeKey = 'default' } = {}) {
+    const safeScope = assertSafeScope(scopeKey);
+    const hash = assertSha256(sha256);
+    let unlinkBlob = false;
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const existing = db.prepare('SELECT 1 FROM artifact_refs WHERE scope_key = ? AND sha256 = ?').get(safeScope, hash);
+      if (!existing) {
+        db.exec('COMMIT');
+        return { deleted: false, sha256: hash };
+      }
+      db.prepare('DELETE FROM artifact_refs WHERE scope_key = ? AND sha256 = ?').run(safeScope, hash);
+      const remRefs = db.prepare('SELECT COUNT(*) AS cnt FROM artifact_refs WHERE sha256 = ?').get(hash).cnt;
+      const remPins = db.prepare('SELECT COUNT(*) AS cnt FROM pins WHERE sha256 = ?').get(hash).cnt;
+      if (remRefs === 0 && remPins === 0) {
+        db.prepare('DELETE FROM blobs WHERE sha256 = ?').run(hash);
+        unlinkBlob = true;
+      }
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+    if (unlinkBlob) {
+      try { rmSync(blobPathFor(hash), { force: true }); } catch { /* Best-effort file cleanup. */ }
+    }
+    return { deleted: true, sha256: hash, blobReclaimed: unlinkBlob };
+  }
+
+  function pinForBackup(pinId, { scopeKey = null, includeCache = false } = {}) {
+    if (typeof pinId !== 'string' || !SAFE_SCOPE_RE.test(pinId)) throw new Error('Invalid pinId');
+    const nowIso = currentIso();
+    const where = ['(r.expires_at IS NULL OR r.expires_at > ?)'];
+    const params = [nowIso];
+    if (scopeKey) { where.push('r.scope_key = ?'); params.push(assertSafeScope(scopeKey)); }
+    if (!includeCache) { where.push("r.retention_class = 'non-regenerable'"); }
+
+    const rows = db.prepare(`
+      SELECT DISTINCT r.sha256, b.size_bytes
+      FROM artifact_refs r
+      JOIN blobs b ON b.sha256 = r.sha256
+      WHERE ${where.join(' AND ')}
+      ORDER BY r.sha256 ASC
+    `).all(...params);
+
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const ins = db.prepare('INSERT OR IGNORE INTO pins (pin_id, sha256, created_at) VALUES (?, ?, ?)');
+      for (const r of rows) ins.run(pinId, r.sha256, nowIso);
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+    return {
+      pinId,
+      pinnedCount: rows.length,
+      totalBytes: rows.reduce((s, r) => s + r.size_bytes, 0),
+      hashes: rows.map(r => r.sha256),
+    };
+  }
+
+  function unpin(pinId) {
+    if (typeof pinId !== 'string' || !SAFE_SCOPE_RE.test(pinId)) throw new Error('Invalid pinId');
+    db.prepare('DELETE FROM pins WHERE pin_id = ?').run(pinId);
+    return { unpinned: true, pinId };
+  }
+
+  function runGc() {
+    const nowIso = currentIso();
+    const toUnlink = [];
+    let expiredRefs = 0;
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const exp = db.prepare('SELECT scope_key, sha256 FROM artifact_refs WHERE expires_at IS NOT NULL AND expires_at <= ?').all(nowIso);
+      expiredRefs = exp.length;
+      if (expiredRefs > 0) {
+        db.prepare('DELETE FROM artifact_refs WHERE expires_at IS NOT NULL AND expires_at <= ?').run(nowIso);
+      }
+      const orphans = db.prepare(`
+        SELECT b.sha256 FROM blobs b
+        WHERE NOT EXISTS (SELECT 1 FROM artifact_refs r WHERE r.sha256 = b.sha256)
+          AND NOT EXISTS (SELECT 1 FROM pins p WHERE p.sha256 = b.sha256)
+      `).all();
+      for (const o of orphans) {
+        db.prepare('DELETE FROM blobs WHERE sha256 = ?').run(o.sha256);
+        toUnlink.push(o.sha256);
+      }
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+    for (const hash of toUnlink) {
+      try { rmSync(blobPathFor(hash), { force: true }); } catch { /* Best-effort file cleanup. */ }
+    }
+    return { expiredRefs, reclaimedBlobs: toUnlink.length, reclaimedHashes: toUnlink };
+  }
+
+  function verifyAll() {
+    const blobs = db.prepare('SELECT sha256, size_bytes FROM blobs ORDER BY sha256 ASC').all();
+    const failures = [];
+    for (const b of blobs) {
+      const p = blobPathFor(b.sha256);
+      if (!existsSync(p)) {
+        failures.push({ sha256: b.sha256, reason: 'missing-blob-file' });
+        continue;
+      }
+      const data = readFileSync(p);
+      if (data.length !== b.size_bytes) {
+        failures.push({ sha256: b.sha256, reason: 'size-mismatch', expected: b.size_bytes, actual: data.length });
+        continue;
+      }
+      if (sha256Hex(data) !== b.sha256) {
+        failures.push({ sha256: b.sha256, reason: 'checksum-mismatch' });
+      }
+    }
+    return { ok: failures.length === 0, checkedBlobs: blobs.length, failures };
+  }
+
+  function list({ scopeKey = 'default', retentionClass = null, limit = 500 } = {}) {
+    const safeScope = assertSafeScope(scopeKey);
+    const nowIso = currentIso();
+    const where = ['r.scope_key = ?', '(r.expires_at IS NULL OR r.expires_at > ?)'];
+    const params = [safeScope, nowIso];
+    if (retentionClass) {
+      where.push('r.retention_class = ?');
+      params.push(assertRetentionClass(retentionClass));
+    }
+    const safeLimit = Number.isInteger(limit) && limit > 0 ? Math.min(limit, 5000) : 500;
+    params.push(safeLimit);
+    return db.prepare(`
+      SELECT r.sha256, r.media_type AS mediaType, r.retention_class AS retentionClass,
+             r.created_at AS createdAt, r.expires_at AS expiresAt, r.ref_count AS refCount,
+             b.size_bytes AS sizeBytes
+      FROM artifact_refs r
+      JOIN blobs b ON b.sha256 = r.sha256
+      WHERE ${where.join(' AND ')}
+      ORDER BY r.created_at DESC
+      LIMIT ?
+    `).all(...params);
+  }
+
+  function stats() {
+    const b = db.prepare('SELECT COUNT(*) AS blobs, COALESCE(SUM(size_bytes), 0) AS bytes FROM blobs').get();
+    const r = db.prepare('SELECT COUNT(*) AS refs FROM artifact_refs').get();
+    const p = db.prepare('SELECT COUNT(*) AS pins FROM pins').get();
+    return {
+      rootDir: root,
+      blobs: b.blobs,
+      totalBytes: b.bytes,
+      maxStoreBytes,
+      refs: r.refs,
+      activePins: p.pins,
+    };
+  }
+
+  function close() {
+    db.close();
+  }
+
+  return {
+    put,
+    stat,
+    get,
+    remove,
+    pinForBackup,
+    unpin,
+    runGc,
+    verifyAll,
+    list,
+    stats,
+    close,
+  };
+}
+
+/**
+ * Reusable HTTP route handler for Gateway `/api/v1/artifacts` endpoints.
+ * Expects caller to supply `authenticate(req)` returning `{ scopeKey, admin }` or null.
+ */
+export function createArtifactApiHandler(store, {
+  authenticate,
+  maxObjectBytes = DEFAULT_MAX_OBJECT_BYTES,
+} = {}) {
+  async function readBoundedBody(req, limit) {
+    const chunks = [];
+    let total = 0;
+    for await (const chunk of req) {
+      total += chunk.length;
+      if (total > limit) throw Object.assign(new Error('Artifact payload too large'), { statusCode: 413 });
+      chunks.push(chunk);
+    }
+    return Buffer.concat(chunks);
+  }
+
+  function sendJson(res, status, obj) {
+    const body = `${JSON.stringify(obj)}\n`;
+    res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+    res.end(body);
+  }
+
+  return async function handleArtifactsHttp(req, res) {
+    const url = new URL(req.url || '/', 'http://127.0.0.1');
+    if (!url.pathname.startsWith('/api/v1/artifacts')) return false;
+
+    const auth = typeof authenticate === 'function' ? await authenticate(req) : null;
+    if (!auth || typeof auth.scopeKey !== 'string') {
+      sendJson(res, 401, { ok: false, error: 'Unauthorized' });
+      return true;
+    }
+
+    try {
+      if (req.method === 'POST' && url.pathname === '/api/v1/artifacts') {
+        const body = await readBoundedBody(req, maxObjectBytes);
+        const mediaType = String(req.headers['content-type'] || 'application/octet-stream').split(';')[0].trim();
+        const retentionClass = url.searchParams.get('retention') || 'non-regenerable';
+        const ttlRaw = url.searchParams.get('ttlSec');
+        const resObj = store.put(body, {
+          scopeKey: auth.scopeKey,
+          mediaType,
+          retentionClass,
+          ttlSec: ttlRaw !== null ? Number(ttlRaw) : null,
+        });
+        sendJson(res, resObj.deduplicated ? 200 : 201, { ok: true, ...resObj });
+        return true;
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/v1/artifacts/gc') {
+        if (!auth.admin) {
+          sendJson(res, 403, { ok: false, error: 'Admin role required for artifact GC' });
+          return true;
+        }
+        sendJson(res, 200, { ok: true, ...store.runGc() });
+        return true;
+      }
+
+      const m = url.pathname.match(/^\/api\/v1\/artifacts\/([0-9a-f]{64})$/u);
+      if (m) {
+        const sha = m[1];
+        if (req.method === 'HEAD') {
+          const meta = store.stat(sha, { scopeKey: auth.scopeKey });
+          if (!meta) { res.writeHead(404); res.end(); return true; }
+          res.writeHead(200, {
+            'content-type': meta.mediaType,
+            'content-length': String(meta.sizeBytes),
+            'etag': `"${meta.sha256}"`,
+            'x-aperture-retention': meta.retentionClass,
+          });
+          res.end();
+          return true;
+        }
+        if (req.method === 'GET') {
+          const item = store.get(sha, { scopeKey: auth.scopeKey, verifyChecksum: true });
+          if (!item) { sendJson(res, 404, { ok: false, error: 'Artifact not found' }); return true; }
+          res.writeHead(200, {
+            'content-type': item.mediaType,
+            'content-length': String(item.data.length),
+            'etag': `"${item.sha256}"`,
+            'cache-control': 'private, immutable',
+            'x-content-type-options': 'nosniff',
+          });
+          res.end(item.data);
+          return true;
+        }
+        if (req.method === 'DELETE') {
+          const del = store.remove(sha, { scopeKey: auth.scopeKey });
+          sendJson(res, del.deleted ? 200 : 404, { ok: del.deleted, ...del });
+          return true;
+        }
+      }
+
+      sendJson(res, 404, { ok: false, error: 'Unknown artifacts endpoint' });
+      return true;
+    } catch (err) {
+      const code = err?.statusCode || 400;
+      sendJson(res, code, { ok: false, error: err?.message || 'Artifact request failed' });
+      return true;
+    }
+  };
+}
