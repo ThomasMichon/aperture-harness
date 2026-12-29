@@ -316,6 +316,7 @@ export function openForumStore(dbPath, {
       doc_json TEXT NOT NULL,
       created_at TEXT NOT NULL
     );
+    CREATE INDEX IF NOT EXISTS idx_forum_active_session ON forum_threads(active_session_id) WHERE active_session_id IS NOT NULL;
     CREATE INDEX IF NOT EXISTS idx_forum_inputs_thread ON forum_inputs(thread_id, seq);
     CREATE TABLE IF NOT EXISTS forum_attachments (
       attachment_id TEXT PRIMARY KEY,
@@ -371,16 +372,32 @@ export function openForumStore(dbPath, {
     }
   };
 
-  function transaction(fn) {
-    db.exec('BEGIN IMMEDIATE');
-    try {
-      const result = fn();
-      db.exec('COMMIT');
-      return result;
-    } catch (err) {
-      db.exec('ROLLBACK');
-      throw err;
+  const unguardedTransaction = fn => fn(() => {});
+  let withWriterLease = unguardedTransaction;
+  function bindWriterLease(guard) {
+    if (typeof guard !== 'function') throw new TypeError('Forum writer lease guard must be a function');
+    if (withWriterLease !== unguardedTransaction && withWriterLease !== guard) {
+      throw makeError('conflict', 'Forum store is already bound to another Gateway writer lease');
     }
+    withWriterLease = guard;
+  }
+
+  const assertWriterLease = () => withWriterLease(check => check());
+
+  function transaction(fn) {
+    return withWriterLease(assertWritable => {
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        assertWritable();
+        const result = fn();
+        assertWritable();
+        db.exec('COMMIT');
+        return result;
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
+    });
   }
 
   function mutate(operation, actor, key, request, fn) {
@@ -770,7 +787,13 @@ export function openForumStore(dbPath, {
       if (thr.quiescenceState === 'pending-quiescence' || thr.activeSessionId) {
         throw makeError('conflict', 'Cannot admit a new contract while an existing worker is bound; fence it first');
       }
-      if (activeSessionId) validateActiveSessionFn?.(activeSessionId);
+      const worker = activeSessionId ? assertSafeId(activeSessionId, 'activeSessionId') : null;
+      if (worker) {
+        validateActiveSessionFn?.(worker);
+        const existing = db.prepare('SELECT thread_id FROM forum_threads WHERE active_session_id = ? AND thread_id <> ? LIMIT 1')
+          .get(worker, thr.threadId);
+        if (existing) throw makeError('conflict', 'Session is already bound to another Forum Thread');
+      }
       const nextExecRev = thr.executionStatus === 'unadmitted' ? thr.executionRevision : thr.executionRevision + 1;
       supersedeWorkerBlockingCards(thr.threadId, thr.executionRevision, 'superseded-by-contract', nowIso);
       const contract = {
@@ -789,7 +812,7 @@ export function openForumStore(dbPath, {
         conversationStatus: 'triaged',
         executionStatus: activeSessionId ? 'running' : 'queued',
         executionRevision: nextExecRev,
-        activeSessionId: activeSessionId ? assertSafeId(activeSessionId, 'activeSessionId') : null,
+        activeSessionId: worker,
         statusChip: activeSessionId ? `Active: worker running (${thr.mode})` : `Queued · ${thr.mode}`,
         contract,
         quiescenceState: activeSessionId ? 'active' : 'quiescent',
@@ -882,6 +905,7 @@ export function openForumStore(dbPath, {
     const lockKey = `${threadId}\0${executionRevision}\0${mode}\0${sessionId}`;
     return singleFlight(writerStops, lockKey, async () => {
       if (!matchesFence(getThread(threadId))) return resultFor(getThread(threadId));
+      assertWriterLease();
       let stopped = false;
       let detail = 'Worker suspension not confirmed';
       try {
@@ -998,6 +1022,9 @@ export function openForumStore(dbPath, {
       `).run(attachmentId, thr.threadId, executionRevision, artifactRevision, sha256, sizeBytes, JSON.stringify(attachment), nowIso);
 
       const invalidatedVerification = bumpArtifactRevision && thr.deliverableVerified;
+      const resume = bumpArtifactRevision && db.prepare('SELECT doc_json FROM forum_steering_resumes WHERE thread_id = ?').get(thr.threadId);
+      const invalidatedResume = resume && JSON.parse(resume.doc_json).artifactRevision !== null;
+      if (invalidatedResume) db.prepare('DELETE FROM forum_steering_resumes WHERE thread_id = ?').run(thr.threadId);
       const thread = saveThread({
         ...thr,
         artifactRevision: nextArtRev,
@@ -1008,14 +1035,13 @@ export function openForumStore(dbPath, {
           statusChip: 'Artifact changed · awaiting evaluation',
         } : {}),
         ...(cleanStatus ? { statusChip: cleanStatus } : {}),
+        ...(invalidatedResume ? {
+          ...revokeWriters(thr, nowIso, { reason: 'artifact-changed-after-steering', previousMode: thr.mode, runnableAfterStop: true }),
+          executionStatus: 'parked',
+          statusChip: 'Artifact changed · confirm worker suspension to requeue',
+        } : {}),
         updatedAt: nowIso,
       });
-      if (bumpArtifactRevision) {
-        const resume = db.prepare('SELECT doc_json FROM forum_steering_resumes WHERE thread_id = ?').get(thr.threadId);
-        if (resume && JSON.parse(resume.doc_json).artifactRevision !== null) {
-          db.prepare('DELETE FROM forum_steering_resumes WHERE thread_id = ?').run(thr.threadId);
-        }
-      }
       return { thread, attachment };
     });
     if (!replayed) emit('forum.attachment.added', { threadId, attachmentId: result.attachment.attachmentId, sha256: result.attachment.sha256 });
@@ -1043,6 +1069,7 @@ export function openForumStore(dbPath, {
     proposalAction = null,
     suspendWorkerFn = null,
     isActiveWorkerFn = null,
+    isSuspensionCurrentFn = null,
     actor = 'worker',
     idempotencyKey,
   } = {}) {
@@ -1070,11 +1097,12 @@ export function openForumStore(dbPath, {
         if (effSession && thr.executionStatus === 'blocked-on-steer') {
           const existing = db.prepare(`
             SELECT doc_json FROM forum_steering_cards
-            WHERE thread_id = ? AND kind = 'worker-blocking' AND status = 'pending' AND execution_revision = ? AND session_id = ?
+            WHERE thread_id = ? AND kind = 'worker-blocking' AND status IN ('pending', 'answered') AND execution_revision = ? AND session_id = ?
             ORDER BY rowid DESC LIMIT 1
           `).get(thr.threadId, thr.executionRevision, effSession);
           const card = existing && JSON.parse(existing.doc_json);
-          if (card && !workerCardStaleReason(card, thr)) return { card, thread: thr, recovered: true };
+          if (card && (card.status === 'pending' || card.handoffPending)
+            && !workerCardStaleReason(card, thr)) return { card, thread: thr, recovered: true };
         }
         if (thr.mode === 'Discuss' || !thr.contract || thr.executionStatus !== 'running'
           || thr.quiescenceState !== 'active' || !effSession || effSession !== thr.activeSessionId
@@ -1154,7 +1182,7 @@ export function openForumStore(dbPath, {
       return { card: cardDoc, thread: updatedThread, workerSuspended: false };
     });
     if (!replayed && !result.recovered) emit('forum.steering_card.emitted', { cardId: result.card.cardId, threadId, kind });
-    return kind === 'worker-blocking' ? finishCardSuspension(result.card.cardId, suspendWorkerFn) : result;
+    return kind === 'worker-blocking' ? finishCardSuspension(result.card.cardId, suspendWorkerFn, isSuspensionCurrentFn) : result;
   }
 
   function saveCard(card) {
@@ -1172,14 +1200,20 @@ export function openForumStore(dbPath, {
   }
 
   const cardSuspensions = new Map();
-  function finishCardSuspension(cardId, suspendWorkerFn) {
+  function confirmedCardSuspension(card, isSuspensionCurrentFn) {
+    return card.workerSuspended === true && (!isSuspensionCurrentFn || isSuspensionCurrentFn(card));
+  }
+
+  function finishCardSuspension(cardId, suspendWorkerFn, isSuspensionCurrentFn) {
     return singleFlight(cardSuspensions, cardId, async () => {
       let card = getSteeringCard(cardId);
       let thread = getThread(card.threadId);
       let suspensionDetail = card.suspensionDetail ?? null;
-      if (card.status === 'pending' && !card.workerSuspended && !workerCardStaleReason(card, thread)
+      if ((card.status === 'pending' || card.handoffPending) && !confirmedCardSuspension(card, isSuspensionCurrentFn) && !workerCardStaleReason(card, thread)
         && typeof suspendWorkerFn === 'function') {
+        assertWriterLease();
         let stopped = false;
+        let suspensionBinding = null;
         try {
           const res = await suspendWorkerFn({
             sessionId: card.sessionId,
@@ -1188,6 +1222,7 @@ export function openForumStore(dbPath, {
             reason: `steering-card:${cardId}`,
           });
           stopped = confirmedStop(res);
+          suspensionBinding = stopped ? res?.suspensionBinding ?? null : null;
           suspensionDetail = stopped ? null : (res?.detail || 'Worker suspension not confirmed');
         } catch (err) {
           suspensionDetail = err?.message || String(err);
@@ -1195,12 +1230,12 @@ export function openForumStore(dbPath, {
         transaction(() => {
           card = getSteeringCard(cardId);
           thread = getThread(card.threadId);
-          if (card.status === 'pending' && !card.workerSuspended && !workerCardStaleReason(card, thread)) {
-            card = saveCard({ ...card, workerSuspended: stopped, suspensionDetail, updatedAt: currentIso() });
+          if ((card.status === 'pending' || card.handoffPending) && !workerCardStaleReason(card, thread)) {
+            card = saveCard({ ...card, workerSuspended: stopped, suspensionBinding, suspensionDetail, updatedAt: currentIso() });
           }
         });
       }
-      return { card, thread, workerSuspended: card.workerSuspended === true, suspensionDetail };
+      return { card, thread, workerSuspended: confirmedCardSuspension(card, isSuspensionCurrentFn), suspensionDetail };
     });
   }
 
@@ -1221,10 +1256,16 @@ export function openForumStore(dbPath, {
     answers,
     actor = 'operator',
     queueResumeFn = null,
+    isSuspensionCurrentFn = null,
     resolveDecisionRevisionsFn = null,
     commitDecisionFn = null,
     idempotencyKey,
   } = {}) {
+    function assertSuspended(card) {
+      if (!confirmedCardSuspension(card, isSuspensionCurrentFn)) {
+        throw makeError('suspend-unconfirmed', 'Confirm worker suspension again before answering this Steering Card');
+      }
+    }
     const { result: alreadyAnswered, replayed } = mutate('answerSteeringCard', actor, idempotencyKey, { cardId, answers }, () => {
       const card = getSteeringCard(cardId);
       if (!card) throw makeError('not-found', `Steering Card not found: ${cardId}`);
@@ -1239,9 +1280,7 @@ export function openForumStore(dbPath, {
         if (card.kind === 'standalone' && typeof commitDecisionFn !== 'function') {
           throw makeError('unsupported-action', 'No trusted decision handler is registered for this Steering Card');
         }
-        if (card.kind === 'worker-blocking' && !card.workerSuspended) {
-          throw makeError('suspend-unconfirmed', 'Confirm worker suspension before answering this Steering Card');
-        }
+        if (card.kind === 'worker-blocking') assertSuspended(card);
         if (card.kind === 'worker-blocking' && typeof queueResumeFn !== 'function') {
           throw makeError('resume-unavailable', 'No durable worker resume queue is configured');
         }
@@ -1279,6 +1318,7 @@ export function openForumStore(dbPath, {
     const result = await singleFlight(cardHandoffs, cardId, async () => {
       const card = getSteeringCard(cardId);
       if (!card.handoffPending) return cardAnswerResult(card);
+      assertWriterLease();
       const request = {
         threadId: card.threadId,
         cardId,
@@ -1292,6 +1332,7 @@ export function openForumStore(dbPath, {
       if (card.kind === 'worker-blocking') {
         staleReason = workerCardStaleReason(card, getThread(card.threadId));
         if (!staleReason) {
+          assertSuspended(card);
           if (typeof queueResumeFn !== 'function') throw makeError('resume-unavailable', 'No durable worker resume queue is configured');
           resumeRequest = { ...request, sessionId: card.sessionId, executionRevision: card.executionRevision, artifactRevision: card.artifactRevision };
           if (!localQueue) {
@@ -1311,6 +1352,7 @@ export function openForumStore(dbPath, {
           staleReason = 'targetRevision-mismatch';
         } else {
           // Handlers must compare the expected revisions at commit time and deduplicate by card ID.
+          assertWriterLease();
           commitResult = await commitDecisionFn({ ...request, proposalAction: card.proposalAction, proposalRevision: card.proposalRevision, targetRevisions: card.targetRevisions });
           if (commitResult?.stale === true) staleReason = 'authoritative-revisions-changed';
           else if (commitResult === false || commitResult?.accepted === false) throw makeError('decision-unavailable', 'Decision handler did not accept the handoff');
@@ -1320,7 +1362,10 @@ export function openForumStore(dbPath, {
         const latest = getSteeringCard(cardId);
         if (!latest.handoffPending) return latest;
         const thr = getThread(latest.threadId);
-        if (latest.kind === 'worker-blocking') staleReason ||= workerCardStaleReason(latest, thr);
+        if (latest.kind === 'worker-blocking') {
+          staleReason ||= workerCardStaleReason(latest, thr);
+          if (!staleReason) assertSuspended(latest);
+        }
         // The Hub's local outbox and the applied answer become visible together.
         if (!staleReason && resumeRequest && localQueue) enqueueSteeringResume(resumeRequest);
         const nowIso = currentIso();
@@ -1420,6 +1465,7 @@ export function openForumStore(dbPath, {
     dbPath,
     createThread,
     getThread,
+    bindWriterLease,
     listThreads,
     listInputs,
     listAttachments,

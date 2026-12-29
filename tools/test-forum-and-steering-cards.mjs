@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { copyFileSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { after, describe, test } from 'node:test';
 import { openArtifactStore } from '../modules/gateway/artifact-store.mjs';
 import { createStaticTokenVerifier } from '../modules/gateway/auth.mjs';
+import { resolveForumStorePath } from '../modules/gateway/cli.mjs';
 import { createGatewayConnector } from '../modules/gateway/connector.mjs';
 import { CONTROL_OPERATIONS, createControlPlane, createGatewayControlClient } from '../modules/gateway/control-api.mjs';
 import { openForumStore, sanitizeExecutionAttachment } from '../modules/gateway/forum-store.mjs';
@@ -361,6 +362,15 @@ describe('Phase 9.1 Forum Threads, Typed Inputs, Execution Contracts, Mode Fenci
       });
       assert.equal((await ctrl.call('sessions.stop', { sessionId: 'worker-mode' })).hostSuspended, false);
 
+      stateStore.updateSessionStatus('worker-card', { status: 'active' });
+      await assert.rejects(() => ctrl.call('forum.steeringCards.answer', answer), { code: 'suspend-unconfirmed' });
+      assert.equal(hub.forumStore.listSteeringResumes().length, 0);
+      const resuspended = await ctrl.call('forum.steeringCards.emit', cardRequest);
+      assert.equal(resuspended.card.cardId, cardId);
+      assert.equal(resuspended.workerSuspended, true);
+      stateStore.upsertHost({ hostId: 'worker-host', machineId: 'worker-host', service: 'ahp-host', harnessMode: 'checkout-free' });
+      await assert.rejects(() => ctrl.call('forum.steeringCards.answer', answer), { code: 'suspend-unconfirmed' });
+      assert.equal((await ctrl.call('forum.steeringCards.emit', cardRequest)).workerSuspended, true);
       const ans = await ctrl.call('forum.steeringCards.answer', answer);
       assert.equal(ans.applied, true);
       assert.equal(ans.resumed, true);
@@ -396,8 +406,21 @@ describe('Phase 9.1 Forum Threads, Typed Inputs, Execution Contracts, Mode Fenci
       assert.equal(resume.cardId, cardId);
       assert.equal(resume.sessionId, 'worker-card');
       assert.deepEqual(resume.answers.answers.confirm, { value: true });
-      assert.equal(reopened.acknowledgeSteeringResume(cardId), true);
+      const bumped = reopened.attachSanitizedExecutionArtifact({
+        threadId: resume.threadId, executionRevision: resume.executionRevision, artifactRevision: resume.artifactRevision,
+        payload: { summary: 'Updated evidence' }, bumpArtifactRevision: true,
+      });
+      assert.equal(bumped.thread.executionStatus, 'parked');
+      assert.equal(bumped.thread.quiescenceState, 'pending-quiescence');
+      assert.equal(bumped.thread.activeSessionId, resume.sessionId);
+      assert.equal(reopened.acknowledgeSteeringResume(cardId), false);
       assert.deepEqual(reopened.listSteeringResumes(), []);
+      const recovered = await reopened.setThreadMode({
+        threadId: resume.threadId, mode: bumped.thread.mode, stopActiveWritersFn: () => true,
+      });
+      assert.equal(recovered.thread.executionStatus, 'queued');
+      assert.equal(recovered.thread.activeSessionId, null);
+      assert.equal(recovered.thread.artifactRevision, 2);
     } finally {
       reopened.close();
     }
@@ -489,6 +512,55 @@ describe('Phase 9.1 Forum Threads, Typed Inputs, Execution Contracts, Mode Fenci
     assert.equal(forum.getSteeringCard(cardId).answer, null);
     const accepted = await forum.answerSteeringCard({ cardId, answers: { text: ' Ready ', choices: [' test '] }, queueResumeFn: () => true });
     assert.equal(accepted.applied, true);
+  });
+
+  test('Only one Thread can bind a Session, including during pending quiescence', async t => {
+    const forum = openForumStore(':memory:');
+    t.after(() => forum.close());
+    const first = forum.createThread({ title: 'First contract', mode: 'Autopilot' });
+    const second = forum.createThread({ title: 'Second contract', mode: 'Plan' });
+    const admitSecond = () => forum.admitExecutionContract({ threadId: second.threadId, activeSessionId: 'worker' });
+    forum.admitExecutionContract({ threadId: first.threadId, activeSessionId: 'worker' });
+    assert.throws(admitSecond, { code: 'conflict' });
+    await forum.setThreadMode({ threadId: first.threadId, mode: 'Plan', stopActiveWritersFn: () => false });
+    assert.throws(admitSecond, { code: 'conflict' });
+    await forum.setThreadMode({ threadId: first.threadId, mode: 'Plan', stopActiveWritersFn: () => true });
+    assert.equal(admitSecond().activeSessionId, 'worker');
+  });
+
+  test('[os-boundary] Expired Gateway writer cannot commit Forum writes or a pending suspension completion', async t => {
+    const statePath = join(makeTmp('forum-lease-'), 'state.json');
+    let now = Date.now();
+    const options = { statePath, lockTtlMs: 15_000, lockNowMs: () => now };
+    const first = createGatewayHub({ stateStore: createGatewayStateStore(options), closeStateStore: true, verifyAuth: () => null });
+    const socketClosed = hub => hub.close();
+    t.after(() => socketClosed(first));
+    const { threadId } = first.forumStore.createThread({ title: 'Fenced writer', mode: 'Autopilot' });
+    first.forumStore.admitExecutionContract({ threadId, activeSessionId: 'old-worker' });
+    const began = Promise.withResolvers();
+    const confirmation = Promise.withResolvers();
+    const stopping = first.forumStore.setThreadMode({
+      threadId, mode: 'Plan', stopActiveWritersFn: () => { began.resolve(); return confirmation.promise; },
+    });
+    await began.promise;
+    now += 16_000;
+    const next = createGatewayHub({ stateStore: createGatewayStateStore(options), closeStateStore: true, verifyAuth: () => null });
+    t.after(() => socketClosed(next));
+    const rejectedStop = assert.rejects(stopping, { code: 'concurrent-writer' });
+    confirmation.resolve(true);
+    assert.equal(first.stateStore.standby, false);
+    assert.throws(() => first.forumStore.createThread({ title: 'Stale write' }), { code: 'concurrent-writer' });
+    await rejectedStop;
+    assert.equal(next.forumStore.getThread(threadId).activeSessionId, 'old-worker');
+    const settled = await next.forumStore.setThreadMode({ threadId, mode: 'Plan', stopActiveWritersFn: () => true });
+    assert.equal(settled.thread.activeSessionId, null);
+  });
+
+  test('Serve resolves the custom Forum database path, with the flag overriding config', () => {
+    assert.equal(resolveForumStorePath(undefined, 'restored.sqlite'), resolve('restored.sqlite'));
+    assert.equal(resolveForumStorePath('override.sqlite', 'restored.sqlite'), resolve('override.sqlite'));
+    assert.equal(resolveForumStorePath(), null);
+    assert.throws(() => resolveForumStorePath(true), /must be a non-empty string/u);
   });
 
   test('[os-boundary] Thread history is bounded and only its owner or an admin can retrieve Tier 2 attachment bytes', async t => {

@@ -82,6 +82,7 @@ export function createGatewayHub({
         : { code: 'forum-unavailable', message: 'Forum store could not be opened; check Gateway diagnostics' };
       reportStateError(err, { op: 'forum.open' });
     }
+    if (activeStateStore?.withWriterLease) activeForumStore?.bindWriterLease?.(activeStateStore.withWriterLease);
   }
   const resolveArtifactScope = (actor) => {
     const raw = typeof actor.scopeKey === 'string' && actor.scopeKey.length > 0

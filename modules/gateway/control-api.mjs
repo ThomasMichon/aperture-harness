@@ -1076,17 +1076,33 @@ export function createControlPlane({
     const forum = getForumStore?.();
     if (!forum) throw new StateStoreError(forumStoreError?.code || 'not-found',
       forumStoreError?.message || 'Forum store is not configured on this Gateway Hub');
+    if (stateStore.withWriterLease) forum.bindWriterLease?.(stateStore.withWriterLease);
     return forum;
   }
 
   async function stopForumWorker({ sessionId, reason }, actor) {
     const response = await dispatch({ op: 'sessions.stop', params: { sessionId, reason, confirmHostSuspension: true } }, actor);
     const stopped = response.ok === true && response.result?.hostSuspended === true;
-    return { stopped, detail: stopped ? null : (response.message || 'Worker suspension not confirmed by its Host') };
+    return {
+      stopped,
+      suspensionBinding: stopped ? response.result.suspensionBinding : null,
+      detail: stopped ? null : (response.message || 'Worker suspension not confirmed by its Host'),
+    };
   }
 
   // Confirmation is Hub-owned. A restart or a change to the session or Host invalidates it.
   const confirmedHostStops = new Map();
+  function currentSuspensionBinding(store, session) {
+    if (session?.status !== 'suspended') return null;
+    const confirmed = confirmedHostStops.get(session.sessionId);
+    return confirmed?.revision === session.revision && confirmed.identity === suspensionHost(store, session)?.identity
+      ? confirmed.binding : null;
+  }
+
+  function isCardSuspensionCurrent(store, card) {
+    return Boolean(card.suspensionBinding && card.suspensionBinding === currentSuspensionBinding(store, store.getSession(card.sessionId)));
+  }
+
   function suspensionHost(store, session) {
     const metadata = session.metadata ?? {};
     const hostId = Object.hasOwn(metadata, 'hostId') && typeof metadata.hostId === 'string' ? metadata.hostId.trim() : '';
@@ -1654,13 +1670,13 @@ export function createControlPlane({
             if (sess.status === 'closed') {
               throw new StateStoreError('conflict', `Session "${sid}" is already closed and cannot be suspended`);
             }
-            const confirmed = confirmedHostStops.get(sid);
-            const hostConfirmed = Boolean(confirmed && confirmed.revision === sess.revision
-              && confirmed.identity === suspensionHost(store, sess)?.identity);
+            const priorBinding = currentSuspensionBinding(store, sess);
+            const hostConfirmed = Boolean(priorBinding);
             if (sess.status === 'suspended' && (!params.confirmHostSuspension || hostConfirmed)) {
               return {
                 session: sess,
                 hostSuspended: hostConfirmed,
+                suspensionBinding: priorBinding,
                 detachedVenueIds: [],
                 preservedClaims: store.listClaims({ sessionId: sid }).filter(c => c.status === 'active' || c.status === 'requires-settlement'),
                 resumable: true,
@@ -1767,9 +1783,10 @@ export function createControlPlane({
               },
             });
             confirmedHostStops.delete(sid);
+            const suspensionBinding = hostSuspended ? randomUUID() : null;
             if (hostSuspended) {
               if (confirmedHostStops.size >= 1024) confirmedHostStops.delete(confirmedHostStops.keys().next().value);
-              confirmedHostStops.set(sid, { revision: updatedSess.revision, identity: targetHost.identity });
+              confirmedHostStops.set(sid, { revision: updatedSess.revision, identity: targetHost.identity, binding: suspensionBinding });
             }
             const preservedClaims = typeof store.listClaims === 'function'
               ? store.listClaims({ sessionId: sid }).filter(c => c.status === 'active' || c.status === 'requires-settlement')
@@ -1778,6 +1795,7 @@ export function createControlPlane({
             return {
               session: updatedSess,
               hostSuspended,
+              suspensionBinding,
               detachedVenueIds: savedVenueIds,
               preservedClaims,
               resumable: true,
@@ -3375,6 +3393,7 @@ export function createControlPlane({
             ...params,
             actor: actor.principal,
             suspendWorkerFn: info => stopForumWorker(info, actor),
+            isSuspensionCurrentFn: card => isCardSuspensionCurrent(store, card),
             isActiveWorkerFn: sessionId => ['active', 'idle'].includes(store.getSession(sessionId)?.status),
           });
           emitChange('forum.steering_card.emitted', { cardId: result.card.cardId, threadId: result.card.threadId, kind: result.card.kind });
@@ -3398,17 +3417,20 @@ export function createControlPlane({
             throw new StateStoreError('forbidden', 'Only an authorized operator/admin principal can answer a Steering Card');
           }
           const decision = card.kind === 'standalone' ? steeringDecisionHandlers.get(card.proposalAction) : null;
-          result = await forum.answerSteeringCard({
+          const answer = () => forum.answerSteeringCard({
             cardId: card.cardId,
             answers: params.answers,
             idempotencyKey: params.idempotencyKey,
             actor: actor.principal,
             queueResumeFn: onQueueSteeringResume,
+            isSuspensionCurrentFn: workerCard => isCardSuspensionCurrent(store, workerCard),
             resolveDecisionRevisionsFn: typeof decision?.resolveRevisions === 'function'
               ? () => decision.resolveRevisions({ card, stateStore: store, forum }) : null,
             commitDecisionFn: typeof decision?.commit === 'function'
               ? handoff => decision.commit({ ...handoff, stateStore: store, forum, actor }) : null,
           });
+          result = card.kind === 'worker-blocking' && card.sessionId
+            ? await withSessionLifecycleLock(card.sessionId, answer) : await answer();
           emitChange('forum.steering_card.answered', { cardId: result.card.cardId, applied: result.applied });
           break;
         }

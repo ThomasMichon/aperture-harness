@@ -811,6 +811,21 @@ export function createGatewayStateStore({
     }
   }
 
+  function withWriterLease(fn) {
+    assertWritable();
+    if (!lockPath) return fn(assertWritable);
+    const reclaimPath = `${resolvedPath}.lock.reclaim`;
+    if (!tryAcquireReclaimMutex(reclaimPath, lockOwnerId, lockTtlMs, lockNowMs)) {
+      throw new StateStoreError('concurrent-writer', 'Gateway writer lock takeover is in progress');
+    }
+    try {
+      assertWritable();
+      return fn(assertWritable);
+    } finally {
+      releaseReclaimMutex(reclaimPath, lockOwnerId);
+    }
+  }
+
   function writePersistedStateFenced() {
     if (!resolvedPath) return;
     if (!lockPath) {
@@ -1212,6 +1227,7 @@ export function createGatewayStateStore({
 
     summary,
     createBackup,
+    withWriterLease,
     promoteToWriter,
     flush,
     close,
