@@ -1037,7 +1037,8 @@ export function createAhpControlOps({
 
   function upsertClaim({
     claimId = null,
-    sessionId,
+    sessionId = null,
+    forumThreadId = null,
     resourceKind = 'worktree',
     resourceId,
     machineId = null,
@@ -1051,7 +1052,14 @@ export function createAhpControlOps({
     metadata = undefined,
   }) {
     assertWritable();
-    assertValidId(sessionId, 'sessionId');
+    if (forumThreadId !== null) {
+      assertValidId(forumThreadId, 'forumThreadId');
+      if (resourceKind !== 'pr' || sessionId !== null) {
+        throw new StateStoreError('invalid-input', 'A Forum-owned claim must be a PR claim without a session owner');
+      }
+    } else {
+      assertValidId(sessionId, 'sessionId');
+    }
     assertValidEnum(resourceKind, CLAIM_RESOURCE_KINDS, 'claim resourceKind');
     assertValidId(resourceId, 'resourceId');
     assertValidEnum(dirtyState, CLAIM_DIRTY_STATES, 'claim dirtyState');
@@ -1062,9 +1070,13 @@ export function createAhpControlOps({
     if (claimId) {
       assertValidId(claimId, 'claimId');
       existing = claims[claimId] || null;
+      if (existing && (existing.forumThreadId || null) !== forumThreadId) {
+        throw new StateStoreError('forbidden', 'Cannot overwrite a claim with a different Forum owner');
+      }
     } else {
       existing = Object.values(claims).find(
         c => c.sessionId === sessionId && c.resourceKind === resourceKind && c.resourceId === resourceId
+          && (c.forumThreadId || null) === forumThreadId
           && (c.status === 'active' || c.status === 'requires-settlement'),
       ) || null;
     }
@@ -1079,6 +1091,7 @@ export function createAhpControlOps({
     const base = existing || {
       claimId: id,
       sessionId,
+      ...(forumThreadId !== null ? { forumThreadId } : {}),
       resourceKind,
       resourceId,
       machineId: machineId || null,
@@ -1133,6 +1146,7 @@ export function createAhpControlOps({
     const out = [];
     for (const c of Object.values(claims)) {
       if (filter.sessionId && c.sessionId !== filter.sessionId) continue;
+      if (filter.forumThreadId && c.forumThreadId !== filter.forumThreadId) continue;
       if (filter.machineId && c.machineId !== filter.machineId) continue;
       if (filter.resourceKind && c.resourceKind !== filter.resourceKind) continue;
       if (filter.resourceId && c.resourceId !== filter.resourceId) continue;
@@ -1182,6 +1196,9 @@ export function createAhpControlOps({
     const existing = claims[claimId];
     if (!existing) throw new StateStoreError('not-found', `Claim not found: ${claimId}`);
     assertCompatibleAhpSchema(existing, `Claim ${claimId}`);
+    if (existing.forumThreadId) {
+      throw new StateStoreError('invalid-state', 'Forum PR custody cannot be transferred to a session');
+    }
     if (existing.status === 'released' || existing.status === 'transferred') {
       throw new StateStoreError('conflict', `Claim "${claimId}" is already "${existing.status}" and cannot be transferred`);
     }

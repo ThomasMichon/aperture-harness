@@ -313,6 +313,29 @@ export function normalizeForgeRepo(input, {
 const URL_USERINFO_RE = /(?:[a-z][a-z0-9+.-]*:)?\/\/[^/\s@<>"']+@/iu;
 const SECRET_URL_PARAM_RE = /[?#&;](?:token|access[_-]?token|refresh[_-]?token|api[_-]?key|key|password|passwd|pwd|secret|sig|signature|x-amz-signature|x-goog-signature|auth|authorization|pat|client[_-]?secret)=[^&#;\s<>"']+/iu;
 
+// Named references that decode to ASCII or whitespace relevant to URL and credential scanning.
+const HTML_REFERENCE_TEXT = new Map(Object.entries({
+  AMP: '&', amp: '&', apos: "'", QUOT: '"', quot: '"', LT: '<', lt: '<', GT: '>', gt: '>',
+  excl: '!', num: '#', dollar: '$', percnt: '%', lpar: '(', rpar: ')', ast: '*', midast: '*',
+  plus: '+', comma: ',', period: '.', sol: '/', colon: ':', semi: ';', equals: '=', quest: '?', commat: '@',
+  lsqb: '[', lbrack: '[', bsol: '\\', rsqb: ']', rbrack: ']', Hat: '^', lowbar: '_', UnderBar: '_',
+  grave: '`', DiacriticalGrave: '`', lcub: '{', lbrace: '{', verbar: '|', vert: '|', VerticalLine: '|',
+  rcub: '}', rbrace: '}', fjlig: 'fj', Tab: '\t', NewLine: '\n', nbsp: '\u00a0', NonBreakingSpace: '\u00a0',
+  ensp: '\u2002', emsp: '\u2003', emsp13: '\u2004', emsp14: '\u2005', numsp: '\u2007', puncsp: '\u2008',
+  thinsp: '\u2009', ThinSpace: '\u2009', hairsp: '\u200a', VeryThinSpace: '\u200a',
+  MediumSpace: '\u205f', ThickSpace: '\u205f\u200a',
+}));
+
+export function decodeForgeHtmlReferences(value) {
+  return value.replace(/&(?:#([0-9]{1,7})|#[xX]([0-9a-fA-F]{1,6})|([A-Za-z][A-Za-z0-9]{1,31}));/gu,
+    (reference, decimal, hex, name) => {
+      if (name) return HTML_REFERENCE_TEXT.get(name) ?? reference;
+      const point = decimal ? Number(decimal) : Number.parseInt(hex, 16);
+      return point > 0 && point <= 0x10ffff && !(point >= 0xd800 && point <= 0xdfff)
+        ? String.fromCodePoint(point) : '\ufffd';
+    });
+}
+
 export function containsForgeCredential(text) {
   const raw = String(text ?? '');
   const hasBasicAuth = value => {
@@ -328,11 +351,11 @@ export function containsForgeCredential(text) {
   const scan = value => RAW_SECRET_RE.test(value)
     || hasBasicAuth(value)
     || URL_USERINFO_RE.test(value)
-    || SECRET_URL_PARAM_RE.test(value.replaceAll('&amp;', '&'))
+    || SECRET_URL_PARAM_RE.test(value)
     || /\b(?:pat|personal access token)\s*[:=]\s*[a-z0-9_-]{20,}\b/iu.test(value)
     || /(?:^|[^a-z0-9])(?:glpat-|gitea_|ado_)[a-z0-9_-]{20,}\b/iu.test(value)
     || /\b[a-z0-9]{75}AZDO[a-z0-9]{5}\b/iu.test(value);
-  const decode = value => value
+  const decode = value => decodeForgeHtmlReferences(value)
     .replace(/(?:%[0-9a-f]{2})+/giu, encoded => {
       try { return decodeURIComponent(encoded); } catch {
         return encoded.replace(/%([0-7][0-9a-f])/giu, (_, octet) => String.fromCharCode(parseInt(octet, 16)));

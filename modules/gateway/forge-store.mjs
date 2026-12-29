@@ -11,6 +11,7 @@ import {
   assertValidBranchName,
   checkCrossRepoLinkVisibility,
   containsForgeCredential,
+  decodeForgeHtmlReferences,
   normalizeForgeRepo,
   normalizePrId,
   normalizePrProfile,
@@ -31,6 +32,25 @@ import {
 const DEFAULT_RECENCY_HALF_LIFE_HOURS = 72;
 const PR_POLL_INTERVAL_MS = 60_000;
 const CREDENTIAL_POLL_INTERVAL_MS = 15_000;
+
+export function resolvePrOwningThread(threadId, { state, forum, ownerType } = {}) {
+  if (typeof threadId !== 'string' || !/^[a-z0-9][a-z0-9._:-]{0,127}$/iu.test(threadId)) return null;
+  const thread = ownerType !== 'session' ? forum?.getThread(threadId) : null;
+  if (thread) return {
+    forumThreadId: thread.threadId,
+    owner: thread.owner,
+    closed: ['resolved', 'archived'].includes(thread.conversationStatus),
+  };
+  if (ownerType === 'forum') return null;
+  const session = state?.getSession(threadId);
+  return session ? {
+    sessionId: session.sessionId,
+    machineId: session.machineId,
+    owner: session.owner,
+    closed: session.status === 'closed',
+    worker: session.forumBound === true || Boolean(forum?.getWorkerBinding(threadId)?.threadId),
+  } : null;
+}
 
 function isPlainObject(v) {
   return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
@@ -231,6 +251,7 @@ export function openForgeStore(dbPath = ':memory:', {
   const shutdown = new AbortController();
   const activeWrites = new Set();
   let gatewayState = null;
+  let getForumStore = () => null;
   let closed = false;
 
   function assertWritable() {
@@ -240,8 +261,9 @@ export function openForgeStore(dbPath = ':memory:', {
     gatewayState?.assertWritable?.();
   }
 
-  function bindGatewayState(store) {
+  function bindGatewayState(store, { getForumStore: getForum = () => null } = {}) {
     gatewayState = store;
+    getForumStore = getForum;
   }
 
   let sqliteWriteActive = false;
@@ -951,7 +973,8 @@ export function openForgeStore(dbPath = ':memory:', {
       if (existing?.status === 'active') return existing;
       const ownerThread = requireEligibleThread(threadId);
       return centralClaimView(gatewayState.upsertClaim({
-        sessionId: ownerThread.sessionId,
+        sessionId: ownerThread.sessionId ?? null,
+        forumThreadId: ownerThread.forumThreadId,
         resourceKind: 'pr',
         resourceId: prClaimResourceId(prId),
         repo: repoKey,
@@ -987,10 +1010,20 @@ export function openForgeStore(dbPath = ':memory:', {
   }
 
   function requireEligibleThread(threadId) {
-    const thread = gatewayState.getSession(threadId);
+    const thread = resolvePrOwningThread(threadId, { state: gatewayState, forum: getForumStore() });
     if (!thread) throw makeError('not-found', 'Owning Thread does not exist');
-    if (thread.status === 'closed') throw makeError('invalid-state', 'Cannot assign a PR to a closed Thread');
+    if (thread.closed) throw makeError('invalid-state', 'Cannot assign a PR to a closed Thread');
+    if (thread.worker) throw makeError('invalid-input', 'Use the durable Forum Thread ID instead of its worker session ID');
     return thread;
+  }
+
+  function assertRestorableThread(threadId, claim = null) {
+    const owner = resolvePrOwningThread(threadId, {
+      state: gatewayState, forum: getForumStore(), ownerType: claim?.forumThreadId ? 'forum' : undefined,
+    });
+    if (!owner || owner.closed || owner.worker) {
+      throw makeError('thread-reassignment-required', 'The owning Thread is unavailable; supply a new threadId');
+    }
   }
 
   function settleThreadPrClaim(prId, reason) {
@@ -1093,7 +1126,8 @@ export function openForgeStore(dbPath = ':memory:', {
       prId: record.metadata?.prId,
       repoKey: record.repo,
       ownerKind: 'thread',
-      ownerId: record.sessionId,
+      ownerId: record.forumThreadId ?? record.sessionId,
+      ...(record.forumThreadId ? { forumThreadId: record.forumThreadId } : {}),
       status: record.status === 'released' ? 'settled' : 'active',
       createdAt: record.createdAt,
       settledAt: record.settledAt || null,
@@ -1119,7 +1153,9 @@ export function openForgeStore(dbPath = ':memory:', {
       if (resolveRepo(ref).descriptor.visibility !== 'public') fail();
     }
     // Canonicalize only the URL authority; keep repository paths and mount case intact.
-    const content = fields.filter(value => value != null).map(value => decodeReference(value).replace(
+    const content = fields.filter(value => value != null).map(value => decodeForgeHtmlReferences(
+      decodeReference(decodeForgeHtmlReferences(String(value))),
+    ).replace(
       /(?:\bhttps?:\/\/|(?<![A-Za-z0-9_./:-])\/\/)[a-z0-9.-]+:\d+(?=$|[/?#\s<>"'`()[\],;])/giu,
       authority => {
         try {
@@ -1432,10 +1468,7 @@ export function openForgeStore(dbPath = ':memory:', {
     const threadId = claimRestorationThread(pr, claim, replacementThreadId);
     if (threadId) {
       if (gatewayState && !replacementThreadId) {
-        const owner = gatewayState.getSession(threadId);
-        if (!owner || owner.status === 'closed') {
-          throw makeError('thread-reassignment-required', 'The owning Thread is unavailable; supply a new threadId');
-        }
+        assertRestorableThread(threadId, claim);
       }
       return ensureThreadPrClaim(pr.prId, pr.repoKey, threadId);
     }
@@ -1486,10 +1519,7 @@ export function openForgeStore(dbPath = ':memory:', {
         throw makeError('invalid-state', 'Thread reassignment requires an open or reopening PR without an active claim');
       }
       if (gatewayState && (threadId != null || state === 'open') && owningThreadId != null) {
-        const owner = gatewayState.getSession(owningThreadId);
-        if (!owner || owner.status === 'closed') {
-          throw makeError('thread-reassignment-required', 'The owning Thread is unavailable; supply a new threadId');
-        }
+        assertRestorableThread(owningThreadId, threadId == null ? priorClaim : null);
       }
 
       let next;

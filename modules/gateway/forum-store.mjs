@@ -101,7 +101,13 @@ function tightenPrivateFile(filePath) {
 }
 
 export function assertSafeDatabasePaths(path, error = makeError) {
-  for (const file of [dirname(path), path, `${path}-wal`, `${path}-shm`, `${path}-journal`]) {
+  const absolute = resolve(path);
+  const directories = [];
+  for (let dir = dirname(absolute); ; dir = dirname(dir)) {
+    directories.push(dir);
+    if (dir === dirname(dir)) break;
+  }
+  for (const file of [...directories.reverse(), absolute, `${absolute}-wal`, `${absolute}-shm`, `${absolute}-journal`]) {
     if (lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) {
       throw error('unsafe-path', 'SQLite files and their directory must not be symbolic links');
     }
@@ -137,7 +143,9 @@ export function makeSnapshotStagingPrivate(path, error = makeError) {
 function writeDatabaseSnapshot(db, destination) {
   const path = resolve(destination);
   const dir = dirname(path);
+  assertSafeDatabasePaths(path);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
+  assertSafeDatabasePaths(path);
   const staging = mkdtempSync(join(dir, '.forum-'));
   const temporary = join(staging, 'snapshot');
   try {
@@ -153,8 +161,9 @@ function writeDatabaseSnapshot(db, destination) {
 
 export function snapshotSqliteDatabase(source, destination) {
   const DatabaseSync = loadDatabaseSync();
-  assertSafeDatabasePaths(resolve(source));
-  const db = new DatabaseSync(source, { readOnly: true });
+  const path = resolve(source);
+  assertSafeDatabasePaths(path);
+  const db = new DatabaseSync(path, { readOnly: true });
   try {
     return writeDatabaseSnapshot(db, destination);
   } finally {
@@ -315,6 +324,7 @@ export function openForumStore(dbPath, {
     const absPath = resolve(dbPath);
     assertSafeDatabasePaths(absPath);
     mkdirSync(dirname(absPath), { recursive: true, mode: 0o700 });
+    assertSafeDatabasePaths(absPath);
     dbPath = absPath;
   }
   const db = new DatabaseSync(dbPath);

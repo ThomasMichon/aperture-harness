@@ -34,7 +34,9 @@ Malformed responses from a readable GitHub policy endpoint stop the refresh; the
 
 After GitHub or Gitea accepts an inline review or reply, Gateway keeps the submitted comment locations and blocking flags until a refresh finds the native threads. New replies are nonblocking unless explicitly marked blocking. Azure DevOps team rollup votes do not count toward the required number of individual approvals.
 
-Opening a PR with a Thread ID requires an existing Thread. Reopening restores its claim only if the owning Thread is still eligible, including when Gateway detects the reopen during polling. If the previous Thread has closed, supply a new `threadId` to `prs.update`. For an Azure DevOps review that includes multiple writes, supply an `idempotencyKey` and reuse it on retry.
+For a Forum-owned pull request, pass the `threadId` returned by `forum.threads.create`, not the current worker's session ID. Replacing or closing a worker session does not affect the Thread's claim. Use `claims.list` with `forumThreadId` to list those claims.
+
+Reopening a PR restores its claim only if the owning Thread is still eligible, including when Gateway detects the reopen during polling. If the previous Thread has closed, supply a new `threadId` to `prs.update`. For an Azure DevOps review that includes multiple writes, supply an `idempotencyKey` and reuse it on retry.
 
 Version 1 Blueprints can still load legacy references such as `vault:github/personal`. Before using a legacy reference for forge authentication, replace it with the actual registered Vault binding ID; Gateway does not guess which account it names.
 

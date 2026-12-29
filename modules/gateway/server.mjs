@@ -252,7 +252,7 @@ export function createGatewayHub({
         allowOfflineSimulation: Boolean(forgeAllowOfflineSimulation),
         checkWriterLease,
       }));
-      activeForgeStore.bindGatewayState(activeStateStore);
+      activeForgeStore.bindGatewayState(activeStateStore, { getForumStore });
     } catch (err) {
       forgeStoreError = {
         code: err.code === 'unsupported-schema' ? 'unsupported-schema' : 'forge-unavailable',
@@ -262,7 +262,7 @@ export function createGatewayHub({
     }
     return activeForgeStore;
   }
-  if (forgeStore) forgeStore.bindGatewayState?.(activeStateStore);
+  if (forgeStore) forgeStore.bindGatewayState?.(activeStateStore, { getForumStore });
   else getForgeStore();
   const derivedStatePath = statePath || activeStateStore?.statePath || null;
   const resolvedRoutinesPath = routinesStorePath || routinesStore?.dbPath || (derivedStatePath ? `${derivedStatePath}.routines.sqlite` : null);
@@ -318,6 +318,9 @@ export function createGatewayHub({
   const ownsForumStore = !forumStore && Boolean(resolvedForumPath);
   let activeForumStore = forumStore;
   let forumStoreError = null;
+  function getForumStore() {
+    return activeForumStore || (!forumStoreError ? initializeForumStore() : null);
+  }
   function initializeForumStore() {
     if (!ownsForumStore || activeForumStore || activeStateStore?.standby || activeStateStore?.readOnly) return activeForumStore;
     try {
@@ -746,7 +749,7 @@ export function createGatewayHub({
     getRoutinesStore,
     getRoutinesStoreForInspection,
     onRoutineTickError: (err, context) => reportStateError(err, { subsystem: 'routines-tick', ...context }),
-    getForumStore: () => activeForumStore || (!forumStoreError ? initializeForumStore() : null),
+    getForumStore,
     getForumStoreError: () => forumStoreError,
     getArtifactStore: () => activeArtifactStore,
     steeringDecisionHandlers,
@@ -2046,7 +2049,7 @@ export function createGatewayHub({
     get forgeStore() { return getForgeStore(); },
     get forgeStoreError() { return forgeStoreError; },
     get routinesStore() { return getRoutinesStore(false); },
-    get forumStore() { return activeForumStore || (!forumStoreError ? initializeForumStore() : null); },
+    get forumStore() { return getForumStore(); },
     get forumStoreError() { return forumStoreError; },
     initializeForumStore,
     statelessRouter: activeStatelessRouter,

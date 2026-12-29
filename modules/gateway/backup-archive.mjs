@@ -1120,6 +1120,7 @@ export async function createWholeSystemBackup({
       try {
         const path = packed ? nextStageFile() : join(stageDir, 'snapshot.sqlite');
         if (artifactStoreDir) {
+          assertSafeDatabasePaths(source);
           forumIdentity = statSync(source, { bigint: true });
           const DatabaseSync = await getDatabaseSync();
           forumProbe = new DatabaseSync(source, { readOnly: true });

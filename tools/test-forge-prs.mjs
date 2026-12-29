@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { normalizeRepoKey } from '../modules/gateway/blueprint.mjs';
+import { snapshotSqliteDatabase } from '../modules/gateway/forum-store.mjs';
 import { createControlPlane } from '../modules/gateway/control-api.mjs';
 import { createGatewayConnector } from '../modules/gateway/connector.mjs';
 import { createForgeAdapterRegistry, runWithForgeRequestContext } from '../modules/gateway/forge-adapters.mjs';
@@ -260,6 +261,33 @@ test('signed object-storage URLs never reach forge writes', async () => {
     await assert.rejects(store.submitPrReview({
       prId, reviewer: 'other', verdict: 'comment', comments: [{ path: 'x.mjs', line: 1, body: goog }],
     }), blocked);
+    assert.equal(writes, 1);
+  } finally { store.close(); }
+});
+
+test('Markdown character references cannot hide credentials or private repository links from PR guards', async () => {
+  let writes = 0;
+  const adapterRegistry = registry(github, async () => {
+    writes++;
+    return response(prPayload);
+  });
+  const store = openForgeStore(':memory:', { adapterRegistry });
+  try {
+    store.upsertRepo({ ...github, visibility: 'public' });
+    store.upsertRepo({ cloneUrl: 'https://code.example.org/private/service', forgeKind: 'gitea', visibility: 'private' });
+    const args = { repo: github.repoKey, title: 'Feature', headRef: 'feature' };
+    const { pr: { prId } } = await store.openPr({ ...args, body: 'Build &amp; run the tests.' });
+    const signed = '[report](https&colon;&sol;&sol;objects.example.org/report?alt=media&amp;X-Amz-&#83;ignature&equals;fixture)';
+    const privateLink = '[private](https&#x3a;&sol;&sol;code&period;example.org/private/s&#x65;rvice)';
+    for (const [body, code] of [[signed, 'credential-in-content'], [privateLink, 'visibility-violation']]) {
+      await assert.rejects(store.openPr({ ...args, body }), { code });
+      await assert.rejects(store.updatePr({ prId, body }), { code });
+      await assert.rejects(store.replyToPrThread({ prId, body }), { code });
+      await assert.rejects(store.submitPrReview({ prId, reviewer: 'other', verdict: 'comment', body }), { code });
+      await assert.rejects(store.submitPrReview({
+        prId, reviewer: 'other', verdict: 'comment', comments: [{ path: 'x.mjs', line: 1, body }],
+      }), { code });
+    }
     assert.equal(writes, 1);
   } finally { store.close(); }
 });
@@ -1098,6 +1126,13 @@ test('[os-boundary] Forge refuses linked SQLite paths without touching the targe
   symlinkSync(dir, linkedDir, 'junction');
   assert.throws(() => openForgeStore(join(linkedDir, 'new.sqlite')), { code: 'unsafe-path' });
   assert.equal(existsSync(join(dir, 'new.sqlite')), false);
+  mkdirSync(join(dir, 'subdir'));
+  const nestedPath = join(linkedDir, 'subdir', 'new.sqlite');
+  assert.throws(() => openForgeStore(nestedPath), { code: 'unsafe-path' });
+  assert.throws(() => snapshotSqliteDatabase(nestedPath, join(root, 'snapshot.sqlite')), { code: 'unsafe-path' });
+  assert.throws(() => openForgeStore(join(linkedDir, 'subdir', 'missing', 'new.sqlite')), { code: 'unsafe-path' });
+  assert.equal(existsSync(join(dir, 'subdir', 'new.sqlite')), false);
+  assert.equal(existsSync(join(dir, 'subdir', 'missing')), false);
 
   for (const suffix of ['', '-wal', '-shm', '-journal']) {
     const file = join(root, `forge-${suffix.length}.sqlite`);

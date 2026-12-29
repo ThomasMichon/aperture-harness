@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { generateApertureCodename, isApertureCodename } from './codenames.mjs';
 import { runWithForgeRequestContext } from './forge-adapters.mjs';
+import { resolvePrOwningThread } from './forge-store.mjs';
 import { evaluateRoutineEvidence, MAX_ROUTINE_EXIT_CRITERIA, queryEmptyInbox } from './routines-and-inbox.mjs';
 import { openPipeStream } from './ssh-bridge.mjs';
 import { assertValidVenuePrefix } from './state-ahp.mjs';
@@ -496,11 +497,12 @@ export const CONTROL_OPERATIONS = Object.freeze([
     op: 'claims.list',
     mcpName: 'aperture_claims_list',
     mutating: false,
-    description: 'List durable ownership claims connecting sessions to allocated worktrees, containers, Codespaces, and PRs.',
+    description: 'List durable ownership claims for sessions and Forum-owned PRs.',
     inputSchema: {
       type: 'object',
       properties: {
         sessionId: { type: 'string' },
+        forumThreadId: { type: 'string' },
         machineId: { type: 'string' },
         resourceKind: { type: 'string', enum: ['worktree', 'container', 'codespace', 'pr', 'venue', 'external'] },
         status: { type: 'string', enum: ['active', 'requires-settlement', 'released', 'transferred'] },
@@ -2177,13 +2179,16 @@ export function createControlPlane({
 
       const { admin } = authorizeControlRequest({ op, actor, refresh: Boolean(params.refresh) });
       const store = requireStore();
+      const resolveOwningThread = (threadId, ownerType) =>
+        resolvePrOwningThread(threadId, { state: store, forum: getForumStore?.(), ownerType });
       const validateOwningThread = (threadId, { allowClosed = false } = {}) => {
         if (threadId == null) return;
-        const session = typeof threadId === 'string' ? store.getSession(threadId) : null;
-        if (!session) throw new StateStoreError('not-found', 'Owning Thread does not exist');
-        if (!allowClosed && session.status === 'closed') throw new StateStoreError('invalid-state', 'Cannot assign a PR to a closed Thread');
-        assertMachineAuthorized(session.machineId, actor, admin);
-        assertOwnedOrAdmin(session, actor, admin, `Thread "${threadId}"`);
+        const thread = resolveOwningThread(threadId);
+        if (!thread) throw new StateStoreError('not-found', 'Owning Thread does not exist');
+        assertMachineAuthorized(thread.machineId, actor, admin);
+        assertOwnedOrAdmin(thread, actor, admin, `Thread "${threadId}"`);
+        if (thread.worker) throw new StateStoreError('invalid-input', 'Use the durable Forum Thread ID instead of its worker session ID');
+        if (!allowClosed && thread.closed) throw new StateStoreError('invalid-state', 'Cannot assign a PR to a closed Thread');
       };
       const authorizePrClaim = claim => {
         if (!claim) return;
@@ -2192,7 +2197,13 @@ export function createControlPlane({
           assertOwnedOrAdmin(record, actor, admin, `claim "${record.claimId}"`);
           if (record.machineId) assertMachineAuthorized(record.machineId, actor, admin);
         }
-        const thread = store.getSession(claim.ownerId);
+        const forumThreadId = record?.forumThreadId || claim.forumThreadId;
+        const thread = resolveOwningThread(
+          forumThreadId || claim.ownerId, forumThreadId ? 'forum' : record?.sessionId ? 'session' : undefined,
+        );
+        if (forumThreadId && !thread) {
+          throw new StateStoreError('forum-unavailable', 'Owning Forum Thread cannot be verified');
+        }
         if (thread) {
           assertOwnedOrAdmin(thread, actor, admin, `Thread "${claim.ownerId}"`);
           assertMachineAuthorized(thread.machineId, actor, admin);
@@ -4692,6 +4703,9 @@ export function createControlPlane({
           result = store.listClaims(params);
           break;
         case 'claims.upsert': {
+          if (params.forumThreadId != null) {
+            throw new StateStoreError('forbidden', 'Create Forum PR claims through prs.open or prs.update');
+          }
           const sess = typeof params.sessionId === 'string' ? store.getSession(params.sessionId) : null;
           if (!sess) throw new StateStoreError('not-found', `Session not found: ${params.sessionId}`);
           assertMachineAuthorized(sess.machineId, actor, admin);
@@ -4709,6 +4723,7 @@ export function createControlPlane({
           if (!existing) throw new StateStoreError('not-found', `Claim not found: ${params.claimId}`);
           assertOwnedOrAdmin(existing, actor, admin, `claim "${params.claimId}"`);
           if (existing.machineId) assertMachineAuthorized(existing.machineId, actor, admin);
+          if (existing.forumThreadId) authorizePrClaim(existing);
           result = store.releaseClaim(params.claimId, {
             force: Boolean(params.force),
             reason: typeof params.reason === 'string' ? params.reason : null,
