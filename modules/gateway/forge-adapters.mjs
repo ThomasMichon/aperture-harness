@@ -498,6 +498,7 @@ function computeNormalizedPr({
     name: String(c.name || 'check'),
     status: normalizeCheckState(c.status || c.conclusion || c.state),
     required: Boolean(c.required),
+    ...(typeof c.requiredByForge === 'boolean' ? { requiredByForge: c.requiredByForge } : {}),
     url: c.url || null,
   }));
   const normThreads = (Array.isArray(threads) ? threads : []).map((t, idx) => ({
@@ -826,10 +827,8 @@ function createGitHubAdapter({ fetchFn = globalThis.fetch, accountBindings = {},
       const base = buildApiBaseUrl(repo);
       const root = `${base}/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.repo)}`;
       const prData = await requestJson(fetchFn, `${root}/pulls/${number}`, { headers });
-      const required = new Set([
-        ...normalizePrProfile(prProfile).requiredChecks,
-        ...await requiredChecksForBranch(root, prData.base?.ref, headers),
-      ]);
+      const requiredByForge = new Set(await requiredChecksForBranch(root, prData.base?.ref, headers));
+      const required = new Set([...requiredByForge, ...normalizePrProfile(prProfile).requiredChecks]);
       const reviewsRaw = await requestPaginatedItems(fetchFn, `${root}/pulls/${number}/reviews?per_page=100`, {
         headers, extractItems: extractReviews,
       });
@@ -838,13 +837,13 @@ function createGitHubAdapter({ fetchFn = globalThis.fetch, accountBindings = {},
       const checkRunsRaw = prData.head?.sha
         ? await requestPaginatedItems(fetchFn, `${root}/commits/${encodeURIComponent(prData.head.sha)}/check-runs?filter=latest&per_page=100`, {
             headers,
-            extractItems: d => (Array.isArray(d?.check_runs) ? d.check_runs : []),
+            extractItems: d => requireForgeList(d?.check_runs, 'GitHub check runs'),
           })
         : [];
       const commitStatusesRaw = prData.head?.sha
         ? await requestPaginatedItems(fetchFn, `${root}/commits/${encodeURIComponent(prData.head.sha)}/status?per_page=100`, {
             headers,
-            extractItems: d => (Array.isArray(d?.statuses) ? d.statuses : (Array.isArray(d) ? d : [])),
+            extractItems: d => requireForgeList(Array.isArray(d) ? d : d?.statuses, 'GitHub commit statuses'),
           })
         : [];
 
@@ -854,18 +853,20 @@ function createGitHubAdapter({ fetchFn = globalThis.fetch, accountBindings = {},
           name: c.name,
           status: c.status === 'completed' && c.conclusion ? c.conclusion : 'pending',
           required: required.has(c.name),
+          requiredByForge: requiredByForge.has(c.name),
           url: c.html_url || null,
         })),
         ...latestGitHubStatuses(commitStatusesRaw).map(s => ({
           name: s.context || s.name || 'commit-status',
           status: s.state || s.status || 'pending',
           required: required.has(s.context || s.name || 'commit-status'),
+          requiredByForge: requiredByForge.has(s.context || s.name || 'commit-status'),
           url: s.target_url || s.url || null,
         })),
       ];
       const reported = new Set(checks.map(check => check.name));
       for (const name of required) {
-        if (!reported.has(name)) checks.push({ name, status: 'pending', required: true, url: null });
+        if (!reported.has(name)) checks.push({ name, status: 'pending', required: true, requiredByForge: requiredByForge.has(name), url: null });
       }
       const reviews = reviewsRaw.map(r => ({
         reviewId: String(r.id),
@@ -1202,7 +1203,7 @@ function createAdoAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, re
       const statusesRaw = await requestPaginatedItems(fetchFn, `${base}/pullrequests/${number}/statuses?api-version=7.1`, {
         headers,
         mode: 'ado',
-        extractItems: d => (Array.isArray(d?.value) ? d.value : []),
+        extractItems: d => requireForgeList(d?.value, 'Azure DevOps statuses'),
       });
       return mapAdoPr(repo, prData, { threadsRaw, statusesRaw, prProfile });
     },
@@ -1244,11 +1245,15 @@ function createAdoAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, re
       const { headers } = await authContextFor(repo, explicitBinding);
       const base = buildApiBaseUrl(repo);
       const numericId = String(threadId || '').replace(/^ado-thr-/u, '');
-      await requestJson(fetchFn, `${base}/pullrequests/${number}/threads/${encodeURIComponent(numericId)}?api-version=7.1`, {
+      const status = resolved ? 'fixed' : 'active';
+      const data = await requestJson(fetchFn, `${base}/pullrequests/${number}/threads/${encodeURIComponent(numericId)}?api-version=7.1`, {
         method: 'PATCH',
         headers,
-        body: { status: resolved ? 'fixed' : 'active' },
+        body: { status },
       });
+      if (!hasNativeId(data) || String(data.id) !== numericId || data.status !== status) {
+        throw Object.assign(new Error('Azure DevOps did not confirm the requested thread resolution'), { code: 'forge-invalid-response' });
+      }
       return { threadId, resolved: Boolean(resolved) };
     },
     async submitReview(repo, number, { verdict, body = '', comments = [], explicitBinding = null, prAuthor, prAuthorId, checkpoint = runWrite }) {
@@ -1560,7 +1565,9 @@ function createGiteaAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, 
       }
       const commentsRaw = await requestPaginatedItems(fetchFn, `${root}/issues/${number}/comments`, { headers });
       const statusesRaw = prData.head?.sha
-        ? await requestPaginatedItems(fetchFn, `${root}/commits/${encodeURIComponent(prData.head.sha)}/statuses`, { headers })
+        ? await requestPaginatedItems(fetchFn, `${root}/commits/${encodeURIComponent(prData.head.sha)}/statuses`, {
+            headers, extractItems: data => requireForgeList(Array.isArray(data) ? data : data?.statuses, 'Gitea commit statuses'),
+          })
         : [];
       return mapGiteaPr(repo, prData, { reviewsRaw, reviewCommentsRaw, commentsRaw, statusesRaw, prProfile });
     },

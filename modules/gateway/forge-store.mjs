@@ -80,6 +80,19 @@ export function openForgeStore(dbPath = ':memory:', {
   } catch (err) {
     throw new Error('The forge store requires node:sqlite (Node.js 22.13+, or 22.5+ with --experimental-sqlite)', { cause: err });
   }
+  if (dbPath !== ':memory:' && existsSync(dbPath)) {
+    const probe = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      if (probe.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'meta'").get()) {
+        const version = probe.prepare("SELECT value FROM meta WHERE key = 'schemaVersion'").get()?.value;
+        if (version !== undefined && Number(version) > FORGE_SCHEMA_VERSION) {
+          throw makeError('unsupported-schema', `Unsupported forge store schemaVersion ${version} (supported <= ${FORGE_SCHEMA_VERSION})`);
+        }
+      }
+    } finally {
+      probe.close();
+    }
+  }
   if (dbPath !== ':memory:') {
     const dir = dirname(dbPath);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -200,9 +213,6 @@ export function openForgeStore(dbPath = ':memory:', {
   const existingVer = db.prepare('SELECT value FROM meta WHERE key = ?').get('schemaVersion');
   if (!existingVer) {
     db.prepare('INSERT INTO meta (key, value) VALUES (?, ?)').run('schemaVersion', String(FORGE_SCHEMA_VERSION));
-  } else if (Number(existingVer.value) > FORGE_SCHEMA_VERSION) {
-    db.close();
-    throw makeError('unsupported-schema', `Unsupported forge store schemaVersion ${existingVer.value} (supported <= ${FORGE_SCHEMA_VERSION})`);
   }
 
   const waitListeners = new Map(); // prId -> Set<{ onEvent, onError, cancel }>
@@ -1141,12 +1151,13 @@ export function openForgeStore(dbPath = ':memory:', {
     }
     const desc = resolved.descriptor;
     const adapter = adapterRegistry.getAdapter(desc);
-    const effectiveProfile = strengthenPrProfile(desc.prProfile || {}, localDoc?.prProfile || null);
+    const prProfileOverride = localDoc?.prProfileOverride ?? null;
+    const effectiveProfile = strengthenPrProfile(desc.prProfile || {}, prProfileOverride);
     const remote = await adapter.getPr(desc, parsed.number, {
       explicitBinding: explicitBinding || desc.accountBinding || null,
       prProfile: effectiveProfile,
     });
-    const saved = savePrDoc({ ...remote, prProfile: effectiveProfile }, { threadId: localDoc?.threadId || null });
+    const saved = savePrDoc({ ...remote, prProfile: effectiveProfile, prProfileOverride }, { threadId: localDoc?.threadId || null });
     if (reconcileClaims) {
       const ownerToRestore = claimRestorationThread(saved, getPrClaim(parsed.prId));
       const reconcile = () => {
@@ -1259,7 +1270,7 @@ export function openForgeStore(dbPath = ':memory:', {
         };
       }
 
-      const saved = savePrDoc({ ...prDoc, prProfile: effectiveProfile }, { threadId });
+      const saved = savePrDoc({ ...prDoc, prProfile: effectiveProfile, prProfileOverride: prProfile }, { threadId });
       const terminal = saved.state === 'merged' || saved.state === 'closed';
       const claim = terminal ? reconcilePrClaim(saved) : ensureThreadPrClaim(saved.prId, saved.repoKey, threadId);
       touchRepoActivity(desc.repoKey, { weight: 2 });
@@ -2024,7 +2035,7 @@ export function openForgeStore(dbPath = ':memory:', {
           throw makeError('conflict', `Head SHA mismatch on ${parsed.prId}: expected ${expectedHeadSha}, actual ${pr.headSha}`);
         }
 
-        const profile = strengthenPrProfile(repoDesc.prProfile || {}, pr.prProfile || null);
+        const profile = strengthenPrProfile(repoDesc.prProfile || {}, pr.prProfileOverride ?? null);
         const chosenMethod = method ? String(method).toLowerCase() : profile.mergeMethod;
         if (!ALLOWED_MERGE_METHODS.has(chosenMethod)) {
           throw makeError('invalid-input', `Unsupported merge method "${chosenMethod}"`);
@@ -2047,7 +2058,7 @@ export function openForgeStore(dbPath = ':memory:', {
           }
         }
         for (const chk of (pr.checks || [])) {
-          if (chk.required && chk.status !== 'success') {
+          if ((chk.requiredByForge ?? chk.required) && chk.status !== 'success') {
             throw makeError('merge-blocked', `Required CI check "${chk.name}" is not passing on ${parsed.prId} (status=${chk.status})`);
           }
         }

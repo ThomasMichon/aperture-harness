@@ -26,6 +26,7 @@ The Hub defaults to `<state-file>.forges.sqlite`. Set `forges.storePath` to reus
 `prs.wait` reads recorded events without contacting the forge or modifying Gateway state. The visible Workbench drawer uses it to watch the selected Thread's open pull requests. Authorized writers can use `prs.waitReconcile` to poll the forge, update snapshots, and reconcile claims. Before returning a merge or close event, `prs.waitReconcile` settles any outstanding claim if the stored PR is still merged or closed.
 
 For GitHub, Gateway combines the checks in the repository's PR profile with required check names from readable base-branch protection and active rulesets. Keep required checks in the local profile if Vault or GitHub does not allow those policy reads.
+Pull requests use the current repository policy plus any explicit policy overrides supplied at creation. Replacing a repository check does not retain the old check unless the PR explicitly requires it.
 Malformed responses from a readable GitHub policy endpoint stop the refresh; they do not mean the branch has no required checks.
 
 After GitHub or Gitea accepts an inline review or reply, Gateway keeps the submitted comment locations and blocking flags until a refresh finds the native threads. New replies are nonblocking unless explicitly marked blocking. Azure DevOps team rollup votes do not count toward the required number of individual approvals.

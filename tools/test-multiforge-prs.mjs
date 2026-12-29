@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { describe, test } from 'node:test';
 import {
   checkCrossRepoLinkVisibility,
+  containsForgeCredential,
   normalizeForgeRepo,
   normalizePrId,
   normalizePrProfile,
@@ -27,6 +32,60 @@ function makeJsonResponse(status, body) {
 }
 
 describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-Conversations', () => {
+  test('an unsupported newer SQLite schema is refused without altering database bytes or creating sidecars', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'forge-future-schema-'));
+    const file = join(dir, 'future.sqlite');
+    try {
+      const future = new DatabaseSync(file);
+      try {
+        future.exec("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT); INSERT INTO meta VALUES ('schemaVersion', '99');");
+      } finally { future.close(); }
+      const original = readFileSync(file);
+      assert.throws(() => openForgeStore(file), { code: 'unsupported-schema' });
+      assert.deepEqual(readFileSync(file), original);
+      assert.equal(existsSync(`${file}-wal`), false);
+      assert.equal(existsSync(`${file}-shm`), false);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  test('ordinary basic prose is publishable, while recognizable Basic credentials are rejected', async () => {
+    const store = openForgeStore(':memory:', { allowOfflineSimulation: true });
+    try {
+      const repo = store.upsertRepo({ repoKey: 'github:github.com/example/app', visibility: 'public' });
+      const text = 'This PR adds basic support for Gitea.';
+      const args = { repo: repo.repoKey, title: text, body: text, headRef: 'feature' };
+      assert.equal((await store.openPr(args)).pr.body, text);
+      const payload = Buffer.from('example:fixture-value', 'utf8').toString('base64');
+      for (const value of [
+        ['Basic', payload].join(' '), ['Authorization: Basic', 'Zml4dHVyZQ=='].join(' '),
+        ['Authorization:', 'Basic', payload].map(encodeURIComponent).join('%20'),
+      ]) {
+        assert.equal(containsForgeCredential(value), true);
+        await assert.rejects(store.openPr({ ...args, body: value }), { code: 'credential-in-content' });
+      }
+    } finally { store.close(); }
+  });
+
+  test('a PR keeps only its caller override when the repository replaces its check profile', async () => {
+    const store = openForgeStore(':memory:', { allowOfflineSimulation: true });
+    const profile = requiredChecks => ({ mergePolicy: 'self-merge', requiredChecks, requiredApprovals: 0 });
+    try {
+      const repo = store.upsertRepo({ repoKey: 'github:github.com/example/app', prProfile: profile(['old-ci']) });
+      const args = { repo: repo.repoKey, title: 'Feature', headRef: 'feature' };
+      const inherited = await store.openPr(args);
+      const explicit = await store.openPr({ ...args, headRef: 'feature-2', prProfile: { requiredChecks: ['pr-ci'] } });
+      assert.deepEqual(explicit.pr.prProfileOverride, { requiredChecks: ['pr-ci'] });
+      store.upsertRepo({ repoKey: repo.repoKey, prProfile: profile(['new-ci']) });
+      for (const entry of [inherited, explicit]) {
+        await store.updatePr({ prId: entry.pr.prId, checks: [{ name: 'new-ci', status: 'success' }] });
+      }
+      assert.equal((await store.mergePr({ prId: inherited.pr.prId })).merged, true);
+      await assert.rejects(store.mergePr({ prId: explicit.pr.prId }), /pr-ci.*missing/u);
+      await store.updatePr({ prId: explicit.pr.prId, checks: [{ name: 'new-ci', status: 'success' }, { name: 'pr-ci', status: 'success' }] });
+      assert.deepEqual((await store.mergePr({ prId: explicit.pr.prId })).pr.prProfile.requiredChecks, ['new-ci', 'pr-ci']);
+    } finally { store.close(); }
+  });
+
   test('canonical repoKey, prId, 4-level Vault accountBinding precedence, and public-vs-private isolation', () => {
     // 1. GitHub (personal, EMU, GHE), ADO (dev.azure.com, visualstudio.com, SSH v3), Gitea (port + case-sensitive basePath)
     const ghHttps = normalizeForgeRepo(['https://', 'user:pass', '@github.com:443/ExampleOrg/App.git'].join(''));
@@ -588,6 +647,82 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
         }
       } finally { store.close(); }
     }
+  });
+
+  test('malformed check lists from each forge retain the last good CI snapshot', async () => {
+    for (const [forgeKind, endpoint, invalid, valid] of [
+      ['github', '/check-runs', { message: 'Unavailable' }, { check_runs: [{ name: 'ci', status: 'completed', conclusion: 'failure' }] }],
+      ['github', '/status', { statuses: {} }, { statuses: [{ context: 'ci', state: 'failure' }] }],
+      ['gitea', '/statuses', {}, { statuses: [{ context: 'ci', state: 'failure' }] }],
+      ['ado', '/statuses', { value: {} }, { value: [{ context: { name: 'ci' }, state: 'failed' }] }],
+    ]) {
+      const repo = normalizeForgeRepo({
+        github: 'github:github.com/example/app', gitea: 'gitea:forge.example.org/example/app', ado: 'ado:dev.azure.com/example/web/app',
+      }[forgeKind]);
+      const raw = forgeKind === 'ado'
+        ? { pullRequestId: 1, title: 'Feature', status: 'active' }
+        : { number: 1, title: 'Feature', state: 'open', head: { ref: 'feature', sha: 'head-sha' } };
+      let bad = false;
+      const adapterRegistry = createForgeAdapterRegistry({
+        accountBindings: { [repo.repoKey]: 'example-forge' },
+        resolveVaultCredential: async () => ({ token: 'fixture-token' }),
+        async fetchFn(url) {
+          const path = new URL(url).pathname;
+          if (path.endsWith(endpoint)) return makeJsonResponse(200, bad ? invalid : valid);
+          if (path.endsWith('/check-runs')) return makeJsonResponse(200, { check_runs: [] });
+          if (path.endsWith('/status')) return makeJsonResponse(200, { statuses: [] });
+          if (path.endsWith('/threads')) return makeJsonResponse(200, { value: [] });
+          if (path.endsWith('/reviews') || path.endsWith('/comments')) return makeJsonResponse(200, []);
+          if (path.endsWith('/graphql')) {
+            return makeJsonResponse(200, { data: { repository: { pullRequest: { reviewThreads: { pageInfo: {}, nodes: [] } } } } });
+          }
+          return makeJsonResponse(200, raw);
+        },
+      });
+      const store = openForgeStore(':memory:', { adapterRegistry });
+      try {
+        store.upsertRepo(repo);
+        const { pr: { prId } } = await store.openPr({ repo: repo.repoKey, title: raw.title, headRef: 'feature' });
+        const snapshot = await store.getPr(prId, { refresh: true });
+        assert.equal(snapshot.pr.checks[0].status, 'failure');
+        bad = true;
+        await assert.rejects(store.getPr(prId, { refresh: true }), { code: 'forge-invalid-response' });
+        assert.deepEqual(await store.getPr(prId), snapshot);
+      } finally { store.close(); }
+    }
+  });
+
+  test('Azure DevOps thread resolution must confirm the requested thread and state before caching', async () => {
+    const repo = normalizeForgeRepo('ado:dev.azure.com/example/web/app');
+    const thread = { id: 17, status: 'active', threadContext: { filePath: '/x.mjs' }, comments: [{ id: 1, content: 'Blocking thread' }] };
+    let reply = {};
+    const adapterRegistry = createForgeAdapterRegistry({
+      accountBindings: { [repo.repoKey]: 'example-ado' },
+      resolveVaultCredential: async () => ({ token: 'fixture-token' }),
+      async fetchFn(url, { method }) {
+        const path = new URL(url).pathname;
+        if (method === 'PATCH') return makeJsonResponse(200, reply);
+        if (path.endsWith('/threads')) return makeJsonResponse(200, { value: [thread] });
+        if (path.endsWith('/statuses')) return makeJsonResponse(200, { value: [] });
+        return makeJsonResponse(200, { pullRequestId: 1, title: 'Feature', status: 'active' });
+      },
+    });
+    const store = openForgeStore(':memory:', { adapterRegistry });
+    try {
+      store.upsertRepo(repo);
+      const { pr: { prId } } = await store.openPr({ repo: repo.repoKey, title: 'Feature', headRef: 'feature' });
+      await store.getPr(prId, { refresh: true });
+      const params = { prId, threadId: 'ado-thr-17' };
+      for (const invalid of [{}, { id: 17, status: 'active' }, { id: 18, status: 'fixed' }]) {
+        reply = invalid;
+        await assert.rejects(store.resolvePrThread(params), { code: 'forge-invalid-response' });
+        assert.equal((await store.getPr(prId)).pr.unresolvedBlockingCount, 1);
+      }
+      reply = { id: 17, status: 'fixed' };
+      assert.equal((await store.resolvePrThread(params)).pr.unresolvedBlockingCount, 0);
+      reply = { id: 17, status: 'active' };
+      assert.equal((await store.resolvePrThread({ ...params, resolved: false })).pr.unresolvedBlockingCount, 1);
+    } finally { store.close(); }
   });
 
   test('invalid successful GitHub policy and discussion responses cannot erase a good snapshot', async () => {

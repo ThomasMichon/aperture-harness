@@ -216,7 +216,7 @@ test('outgoing writes reject recognizable credentials even for private repositor
     await assert.rejects(store.replyToPrThread({ prId, body: header('Bearer', 'fixture') }), blocked);
     await assert.rejects(store.replyToPrThread({ prId, body: ['\\u0042earer%20', 'fixture'].join('') }), blocked);
     await assert.rejects(store.replyToPrThread({ prId, body: ['\\u{0067}hp_', 'x'.repeat(24)].join('') }), blocked);
-    await assert.rejects(store.submitPrReview({ prId, reviewer: 'other', verdict: 'comment', body: header('Basic', 'Zml4dHVyZQ==') }), blocked);
+    await assert.rejects(store.submitPrReview({ prId, reviewer: 'other', verdict: 'comment', body: header('Authorization: Basic', 'Zml4dHVyZQ==') }), blocked);
     await assert.rejects(store.submitPrReview({
       prId, reviewer: 'other', verdict: 'comment',
       comments: [{ path: 'x', line: 1, body: ['ghp_', 'x'.repeat(24)].join('') }],
@@ -300,6 +300,7 @@ test('GitHub verifies the forge author before approval and keeps acknowledged re
       }
       return response([{ id: 51, body: 'Flat comment' }]);
     }
+    if (pathname.endsWith('/check-runs')) return response({ check_runs: [] });
     if (pathname.includes('/commits/')) return response([]);
     return response(merged ? { ...prPayload, state: 'closed', merged, merge_commit_sha: 'merged-sha' } : prPayload);
   }, async ({ bindingId, targetUrl }) => {
@@ -352,7 +353,8 @@ test('empty or malformed forge merge acknowledgments do not settle claims', asyn
       if (url.endsWith('/graphql')) {
         return response({ data: { repository: { pullRequest: { reviewThreads: { pageInfo: {}, nodes: [] } } } } });
       }
-      if (/\/(?:comments|reviews|check-runs|status(?:es)?)(?:\?|$)/u.test(url)) return response([]);
+      if (url.includes('/check-runs?')) return response({ check_runs: [] });
+      if (/\/(?:comments|reviews|status(?:es)?)(?:\?|$)/u.test(url)) return response([]);
       return response({ ...prPayload, state: remoteMerged ? 'closed' : 'open', merged: remoteMerged, merge_commit_sha: 'merged-head' });
     });
     const store = openForgeStore(':memory:', { adapterRegistry });

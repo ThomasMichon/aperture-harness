@@ -20,7 +20,7 @@ const SAFE_ADO_SEGMENT_RE = /^[A-Za-z0-9._-](?:[A-Za-z0-9 ._-]{0,126}[A-Za-z0-9.
 const SAFE_HOST_RE = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/iu;
 const SAFE_BRANCH_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,119}$/u;
 const SAFE_VAULT_BINDING_RE = /^(?:vault:)?[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u;
-const RAW_SECRET_RE = /(?:gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,}|sk-[A-Za-z0-9_-]{12,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|bearer\s+\S+|basic\s+\S+)/iu;
+const RAW_SECRET_RE = /(?:gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,}|sk-[A-Za-z0-9_-]{12,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|bearer\s+\S+)/iu;
 
 function safeDecodeSegment(val, label) {
   if (typeof val !== 'string') {
@@ -300,7 +300,18 @@ const SECRET_URL_PARAM_RE = /[?#&;](?:token|access[_-]?token|refresh[_-]?token|a
 
 export function containsForgeCredential(text) {
   const raw = String(text ?? '');
+  const hasBasicAuth = value => {
+    if (/\bauthorization\s*:\s*basic\s+[A-Za-z0-9+/]+={0,2}(?![A-Za-z0-9+/=])/iu.test(value)) return true;
+    for (const [, candidate] of value.matchAll(/\bbasic\s+([A-Za-z0-9+/]+={0,2})(?![A-Za-z0-9+/=])/giu)) {
+      const bytes = Buffer.from(candidate, 'base64');
+      if (bytes.toString('base64') !== candidate && bytes.toString('base64').replace(/=+$/u, '') !== candidate) continue;
+      const decoded = bytes.toString('utf8');
+      if (Buffer.from(decoded, 'utf8').equals(bytes) && /^[^:\p{Cc}]*:[^\p{Cc}]+$/u.test(decoded)) return true;
+    }
+    return false;
+  };
   const scan = value => RAW_SECRET_RE.test(value)
+    || hasBasicAuth(value)
     || URL_USERINFO_RE.test(value)
     || SECRET_URL_PARAM_RE.test(value.replaceAll('&amp;', '&'))
     || /\b(?:pat|personal access token)\s*[:=]\s*[a-z0-9_-]{20,}\b/iu.test(value)
