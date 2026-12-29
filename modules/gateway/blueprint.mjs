@@ -33,6 +33,9 @@ const SAFE_HOST_RE = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/iu;
 const SAFE_PREFIX_RE = /^[a-z][a-z0-9_]{1,31}$/u;
 const SAFE_BRANCH_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,119}$/u;
 const SAFE_VAULT_BINDING_RE = /^(?:vault:)?[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u;
+const LEGACY_VAULT_BINDING_RE = /^[A-Za-z0-9][A-Za-z0-9._:/@-]{1,127}$/u;
+const isVaultBindingReference = value => SAFE_VAULT_BINDING_RE.test(value)
+  || (LEGACY_VAULT_BINDING_RE.test(value) && !value.includes('..') && !value.includes('://'));
 const RAW_SECRET_RE = /(?:gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,}|sk-[A-Za-z0-9_-]{12,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|bearer\s+\S+|basic\s+\S+)/iu;
 const SECRET_PROP_NAME_RE = /^(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret|auth[_-]?header|authorization|cookie|credential|pat|webhook[_-]?secret|signing[_-]?key|session[_-]?secret|refresh[_-]?token|access[_-]?token)$/iu;
 const SECRET_QUERY_PARAM_RE = /^(?:token|access_token|api_key|apikey|key|password|passwd|pwd|secret|sig|signature|auth|authorization|pat|client_secret)$/iu;
@@ -116,7 +119,7 @@ function assertTreeContainsNoSecrets(val, path = 'blueprint', depth = 0) {
           throw new Error(`${childPath} must not contain a non-string credential value; reference a Vault accountBinding (vault:...) instead`);
         }
         const trimmed = v.trim();
-        if (trimmed && (!trimmed.startsWith('vault:') || !SAFE_VAULT_BINDING_RE.test(trimmed))) {
+        if (trimmed && (!trimmed.startsWith('vault:') || !isVaultBindingReference(trimmed))) {
           throw new Error(`${childPath} must not contain a literal credential value; reference a Vault accountBinding (vault:...) instead`);
         }
       }
@@ -160,7 +163,7 @@ function assertSafeVaultBinding(val, label = 'accountBinding') {
   }
   const trimmed = val.trim();
   assertNoRawSecret(trimmed, label);
-  if (!SAFE_VAULT_BINDING_RE.test(trimmed)) {
+  if (!isVaultBindingReference(trimmed)) {
     throw new Error(`Invalid ${label} reference "${trimmed}": expected Vault binding identifier (e.g. vault:github-personal)`);
   }
   return trimmed;

@@ -182,6 +182,8 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
 
     .chat-shell { flex: 1; display: none; flex-direction: column; min-height: 0; min-width: 0; }
     .chat-shell.active { display: flex; }
+    .pr-drawer { flex: 0 0 auto; min-width: 0; }
+    .pr-conversations-list { display: grid; gap: 8px; margin-top: 8px; max-height: min(14rem, 24vh); overflow: auto; overscroll-behavior: contain; overflow-wrap: anywhere; }
     .session-header { padding: 12px 18px; border-bottom: 1px solid var(--border); background: var(--panel); display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; flex-shrink: 0; min-width: 0; }
     .session-header-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; min-width: 0; }
     .session-title-group { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0; }
@@ -384,7 +386,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
             <span>Pull Requests as Conversations (GitHub · ADO · Gitea)</span>
             <span id="pr-drawer-summary" class="pill">0 open</span>
           </summary>
-          <div id="pr-conversations-list" style="display:grid;gap:8px;margin-top:8px;"></div>
+          <div id="pr-conversations-list" class="pr-conversations-list" tabindex="0" aria-label="Open pull requests"></div>
         </details>
 
         <div class="chat-transcript" id="chat-transcript"></div>

@@ -136,8 +136,9 @@ export function createGatewayHub({
         try {
           const reply = JSON.parse(line);
           if (!reply?.ok || typeof reply?.token !== 'string' || !reply.token.trim()) {
-            const err = new Error(reply?.message || `Vault provider rejected credential lookup for "${bindingId}"`);
+            const err = new Error(reply?.error || reply?.message || `Vault provider rejected credential lookup for "${bindingId}"`);
             err.code = reply?.code || 'vault-credential-unavailable';
+            if (typeof reply?.hint === 'string') err.detail = { hint: reply.hint };
             done(rejectCred, err);
             return;
           }

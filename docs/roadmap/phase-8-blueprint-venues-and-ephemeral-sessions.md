@@ -25,6 +25,10 @@ The Hub defaults to `<state-file>.forges.sqlite`. Set `forges.storePath` to reus
 
 `prs.wait` requires write access because it can update snapshots and settle claims. The Workbench watches only the selected Thread's open pull requests while the drawer is visible. Opening a PR with a Thread ID requires an existing Thread. Reopening restores its claim; if the previous Thread has closed, supply a new `threadId` to `prs.update`. For an Azure DevOps review that includes multiple writes, supply an `idempotencyKey` and reuse it on retry.
 
+Version 1 Blueprints can still load legacy references such as `vault:github/personal`. Before using a legacy reference for forge authentication, replace it with the actual registered Vault binding ID; Gateway does not guess which account it names.
+
+For repeat-safe PR creation, comments, and reviews, supply an `idempotencyKey`. On a lost response, retry with the same key: Gateway looks for the original write on the forge rather than submitting it again. If Gateway cannot confirm the result, it reports `forge-write-unconfirmed`; do not switch to a new key until you confirm the previous write did not take effect.
+
 ### 8.3 — Tiered Compute Provisioning & Managed Container/Codespace Reuse Pools
 - Implement Tier A (1-call worktrees & declared OCI containers), Tier B (quota/permission-gated cloud Linux dev-environment drivers), and Tier C (guided programmatic wrappers for interactive cloud VMs recording creation intent, budget, expiry, and provider correlation in Gateway **before** calling billable providers, with crash reconciliation and billing-exception surfacing).
 - Add two explicit reuse modes for containers and Codespaces within compatible trust scopes: **Exclusive Commandeer** (stopping prior processes and fencing handles between leases; fresh compute required across incompatible trust/credential scopes) and **Shared Compute / Sub-Venue** (isolated scratch/config, assigned endpoints, attributable process lifetimes, per-operation Vault binding; blocking in-place exclusive upgrade while siblings are attached, running, or hold unsettled dirty custody).

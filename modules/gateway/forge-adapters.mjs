@@ -155,8 +155,66 @@ function createAuthContext(repo, explicitBinding, options, extraHeaders = {}) {
   return { cred, headers };
 }
 
-async function requestJsonWithMeta(fetchFn, url, { method = 'GET', headers = {}, body = undefined } = {}) {
-  const { signal: shutdownSignal, timeoutMs = 15_000, assertWritable } = getForgeRequestContext();
+const requestMarker = id => `<!-- aperture-request:${id} -->`;
+const markerPattern = /\n\n<!-- aperture-request:[a-f0-9-]{36} -->$/u;
+
+function visitForgeText(value, fn) {
+  if (Array.isArray(value)) return value.map(item => visitForgeText(item, fn));
+  if (!value || typeof value !== 'object') return value;
+  return Object.fromEntries(Object.entries(value).map(([field, child]) => [
+    field,
+    typeof child === 'string' && ['body', 'description', 'content'].includes(field) ? fn(child) : visitForgeText(child, fn),
+  ]));
+}
+
+function addRequestMarker(body, marker) {
+  const suffix = `\n\n${marker}`;
+  if (typeof body?.body === 'string') return { ...body, body: body.body + suffix };
+  if (typeof body?.description === 'string') return { ...body, description: body.description + suffix };
+  if (typeof body?.content === 'string') return { ...body, content: body.content + suffix };
+  if (typeof body?.comments?.[0]?.content === 'string') {
+    const [first, ...rest] = body.comments;
+    return { ...body, comments: [{ ...first, content: first.content + suffix }, ...rest] };
+  }
+  throw Object.assign(new Error('This forge write has no recovery marker field'), { code: 'unsupported-operation' });
+}
+
+async function recoverForgeCreate(fetchFn, url, headers, marker) {
+  const endpoint = new URL(url);
+  const ado = /\/_apis\/git\//iu.test(endpoint.pathname);
+  if (endpoint.pathname.endsWith('/replies')) {
+    endpoint.pathname = endpoint.pathname.replace(/\/[^/]+\/replies$/u, '');
+  }
+  if (ado && /\/threads\/\d+\/comments$/u.test(endpoint.pathname)) {
+    endpoint.pathname = endpoint.pathname.replace(/\/comments$/u, '');
+  }
+  if (endpoint.pathname.endsWith('/pulls')) endpoint.searchParams.set('state', 'all');
+  if (ado && endpoint.pathname.endsWith('/pullrequests')) endpoint.searchParams.set('searchCriteria.status', 'all');
+  const findMarked = value => {
+    let found = false;
+    visitForgeText(value, text => { if (text.endsWith(`\n\n${marker}`)) found = true; return text; });
+    return found;
+  };
+  const candidates = await requestPaginatedItems(fetchFn, endpoint.href, {
+    headers, mode: ado ? 'ado' : 'link', preserveMarkers: true,
+    extractItems: data => Array.isArray(data) ? data : data?.value || data?.comments || [],
+  });
+  const matching = candidates.filter(findMarked);
+  return matching.length === 1 ? visitForgeText(matching[0], text => text.replace(markerPattern, '')) : null;
+}
+
+async function requestJsonWithMeta(fetchFn, url, { method = 'GET', headers = {}, body = undefined, preserveMarkers = false } = {}) {
+  const { signal: shutdownSignal, timeoutMs = 15_000, assertWritable, writeTracker } = getForgeRequestContext();
+  const tracked = method === 'POST' && writeTracker;
+  if (tracked?.uncertain) {
+    let recovered;
+    try { recovered = await recoverForgeCreate(fetchFn, url, headers, requestMarker(tracked.marker)); }
+    catch (err) {
+      if (err?.code && !['forge-api-error', 'forge-incomplete-snapshot'].includes(err.code)) throw err;
+    }
+    if (recovered) return { data: recovered, headers: null, status: 200 };
+    throw Object.assign(new Error('The forge has not confirmed the previous write; reuse the same key to retry reconciliation without repeating the write'), { code: 'forge-write-unconfirmed' });
+  }
   const deadline = AbortSignal.timeout(timeoutMs);
   const signal = shutdownSignal ? AbortSignal.any([shutdownSignal, deadline]) : deadline;
   const { [scopedCredential]: authorize, ...requestHeaders } = headers;
@@ -165,6 +223,10 @@ async function requestJsonWithMeta(fetchFn, url, { method = 'GET', headers = {},
   const authorization = authorize ? await authorize(url, signal) : null;
   signal.throwIfAborted();
   assertWritable?.();
+  if (tracked) {
+    body = addRequestMarker(body, requestMarker(tracked.marker));
+    tracked.begin();
+  }
   const res = await fetchFn(url, {
     method,
     headers: {
@@ -183,6 +245,7 @@ async function requestJsonWithMeta(fetchFn, url, { method = 'GET', headers = {},
     try { data = JSON.parse(text); } catch { data = { raw: text }; }
   }
   if (!res.ok) {
+    if (tracked && [400, 401, 403, 404, 405, 413, 415, 422, 429].includes(res.status)) tracked.refused();
     const errText = String(data?.message || text || res.statusText || 'unknown error');
     const rateRemaining = getHeaderValue(res.headers, 'x-ratelimit-remaining');
     const retryAfterMs = parseRetryAfterMs(res.headers);
@@ -200,7 +263,10 @@ async function requestJsonWithMeta(fetchFn, url, { method = 'GET', headers = {},
     }
     throw err;
   }
-  return { data, headers: res.headers || null, status: res.status };
+  if (tracked && (!data || Array.isArray(data) || Object.hasOwn(data, 'raw'))) {
+    throw Object.assign(new Error('The forge did not return a usable write acknowledgment; retry with the same key to reconcile'), { code: 'forge-write-unconfirmed' });
+  }
+  return { data: preserveMarkers ? data : visitForgeText(data, text => text.replace(markerPattern, '')), headers: res.headers || null, status: res.status };
 }
 
 function assertNotSelfApproval(author, authorId, identity, identityId = null) {
@@ -246,7 +312,7 @@ async function requestJson(fetchFn, url, opts = {}) {
 
 const MAX_PAGINATION_PAGES = 50;
 
-async function requestPaginatedItems(fetchFn, initialUrl, { headers = {}, extractItems = d => (Array.isArray(d) ? d : []), mode = 'link' } = {}) {
+async function requestPaginatedItems(fetchFn, initialUrl, { headers = {}, extractItems = d => (Array.isArray(d) ? d : []), mode = 'link', preserveMarkers = false } = {}) {
   const initialOrigin = new URL(initialUrl).origin;
   const items = [];
   let nextUrl = initialUrl;
@@ -264,7 +330,7 @@ async function requestPaginatedItems(fetchFn, initialUrl, { headers = {}, extrac
       err.code = 'forge-unsafe-pagination';
       throw err;
     }
-    const { data, headers: resHeaders } = await requestJsonWithMeta(fetchFn, nextUrl, { headers });
+    const { data, headers: resHeaders } = await requestJsonWithMeta(fetchFn, nextUrl, { headers, preserveMarkers });
     const batch = extractItems(data);
     if (Array.isArray(batch)) items.push(...batch);
     if (mode === 'ado') {
@@ -386,6 +452,7 @@ function computeNormalizedPr({
   const normThreads = (Array.isArray(threads) ? threads : []).map((t, idx) => ({
     threadId: String(t.threadId || t.id || `thr-${idx + 1}`),
     ...(t.replyTargetId ? { replyTargetId: String(t.replyTargetId) } : {}),
+    ...(t.sourceReviewId ? { sourceReviewId: String(t.sourceReviewId) } : {}),
     kind: t.kind === 'inline' ? 'inline' : 'discussion',
     resolved: Boolean(t.resolved),
     rawStatus: t.rawStatus || (t.resolved ? 'resolved' : 'active'),
@@ -995,7 +1062,7 @@ function createAdoAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, re
       });
       return mapAdoPr(repo, prData, { threadsRaw, statusesRaw, prProfile });
     },
-    async replyToThread(repo, number, { threadId = null, body, path = null, line = null, explicitBinding = null }) {
+    async replyToThread(repo, number, { threadId = null, body, path = null, line = null, explicitBinding = null, checkpoint = runWrite }) {
       const { cred, headers } = await authContextFor(repo, explicitBinding);
       const base = buildApiBaseUrl(repo);
       if (threadId && !/^ado-thr-\d+$/u.test(String(threadId))) {
@@ -1015,7 +1082,7 @@ function createAdoAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, re
             status: 'active',
             ...(threadContext ? { threadContext } : {}),
           };
-      const data = await requestJson(fetchFn, url, { method: 'POST', headers, body: payload });
+      const data = await checkpoint('reply', () => requestJson(fetchFn, url, { method: 'POST', headers, body: payload }));
       const firstComment = Array.isArray(data?.comments) ? data.comments[0] : data;
       return {
         commentId: String(firstComment?.id || data?.id || `c-${Date.now()}`),
@@ -1201,6 +1268,7 @@ function createGiteaAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, 
     }));
     const inlineThreads = (Array.isArray(reviewCommentsRaw) ? reviewCommentsRaw : []).map(c => ({
       threadId: `gt-rev-thr-${c.id}`,
+      sourceReviewId: c.sourceReviewId,
       kind: 'inline',
       resolved: Boolean(c.resolved),
       path: c.path || null,
@@ -1319,7 +1387,7 @@ function createGiteaAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, 
       for (const rev of reviewsRaw) {
         if (rev?.id === undefined || rev?.id === null) continue;
         const revComments = await requestPaginatedItems(fetchFn, `${root}/pulls/${number}/reviews/${encodeURIComponent(rev.id)}/comments`, { headers });
-        reviewCommentsRaw.push(...revComments);
+        reviewCommentsRaw.push(...revComments.map(comment => ({ ...comment, sourceReviewId: rev.id })));
       }
       const commentsRaw = await requestPaginatedItems(fetchFn, `${root}/issues/${number}/comments`, { headers });
       const statusesRaw = prData.head?.sha
@@ -1358,6 +1426,7 @@ function createGiteaAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, 
         return {
           commentId: String(nativeCommentId ?? fallbackId),
           threadId: nativeCommentId != null ? `gt-rev-thr-${nativeCommentId}` : fallbackId,
+          sourceReviewId: data?.id,
           kind: 'inline',
           path: postedComment?.path || path,
           line: Number.isInteger(postedComment?.line) ? postedComment.line : line,

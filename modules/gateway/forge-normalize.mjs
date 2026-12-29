@@ -298,13 +298,25 @@ const URL_USERINFO_RE = /(?:[a-z][a-z0-9+.-]*:)?\/\/[^/\s@<>"']+@/iu;
 const SECRET_URL_PARAM_RE = /[?#&;](?:token|access[_-]?token|refresh[_-]?token|api[_-]?key|key|password|passwd|pwd|secret|sig|signature|auth|authorization|pat|client[_-]?secret)=[^&#;\s<>"']+/iu;
 
 export function containsForgeCredential(text) {
-  const value = String(text ?? '');
-  return RAW_SECRET_RE.test(value)
+  const raw = String(text ?? '');
+  const scan = value => RAW_SECRET_RE.test(value)
     || URL_USERINFO_RE.test(value)
     || SECRET_URL_PARAM_RE.test(value.replaceAll('&amp;', '&'))
     || /\b(?:pat|personal access token)\s*[:=]\s*[a-z0-9_-]{20,}\b/iu.test(value)
     || /(?:^|[^a-z0-9])(?:glpat-|gitea_|ado_)[a-z0-9_-]{20,}\b/iu.test(value)
     || /\b[a-z0-9]{75}AZDO[a-z0-9]{5}\b/iu.test(value);
+  const decode = value => value
+    .replace(/(?:%[0-9a-f]{2})+/giu, encoded => {
+      try { return decodeURIComponent(encoded); } catch {
+        return encoded.replace(/%([0-7][0-9a-f])/giu, (_, octet) => String.fromCharCode(parseInt(octet, 16)));
+      }
+    })
+    .replace(/\\(?:u\{([0-9a-f]{1,6})\}|u([0-9a-f]{4})|x([0-9a-f]{2}))/giu, (match, point, unit, octet) => {
+      const code = parseInt(point || unit || octet, 16);
+      return code <= 0x10ffff ? String.fromCodePoint(code) : match;
+    });
+  const decoded = decode(raw);
+  return scan(raw) || scan(decoded) || scan(decode(decoded));
 }
 
 /**

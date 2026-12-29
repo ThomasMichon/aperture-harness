@@ -1151,6 +1151,19 @@ export function createControlPlane({
         assertMachineAuthorized(session.machineId, actor, admin);
         assertOwnedOrAdmin(session, actor, admin, `Thread "${threadId}"`);
       };
+      const authorizePrClaim = claim => {
+        if (!claim) return;
+        const record = claim.claimId ? store.getClaim(claim.claimId) : null;
+        if (record) {
+          assertOwnedOrAdmin(record, actor, admin, `claim "${record.claimId}"`);
+          if (record.machineId) assertMachineAuthorized(record.machineId, actor, admin);
+        }
+        const thread = store.getSession(claim.ownerId);
+        if (thread) {
+          assertOwnedOrAdmin(thread, actor, admin, `Thread "${claim.ownerId}"`);
+          assertMachineAuthorized(thread.machineId, actor, admin);
+        }
+      };
       let result;
 
       switch (op) {
@@ -3500,7 +3513,7 @@ export function createControlPlane({
           const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
           if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
           const { explicitBinding: _eb, ...safeParams } = params;
-          result = await forge.updatePr({ ...safeParams, actor: actor.principal, idempotencyKey: params.idempotencyKey });
+          result = await forge.updatePr({ ...safeParams, actor: actor.principal, idempotencyKey: params.idempotencyKey, authorizeClaim: authorizePrClaim });
           emitChange('pr.updated', { prId: result.pr.prId, state: result.pr.state });
           break;
         }
@@ -3581,6 +3594,7 @@ export function createControlPlane({
             until: params.until || 'any',
             timeoutMs: Math.min(60_000, Math.max(50, Number(params.timeoutMs || 5000))),
             signal,
+            authorizeClaim: authorizePrClaim,
           });
           break;
         }
@@ -3599,6 +3613,7 @@ export function createControlPlane({
             actorKind,
             operatorConsent: Boolean(params.operatorConsent && admin),
             idempotencyKey: params.idempotencyKey,
+            authorizeClaim: authorizePrClaim,
           });
           emitChange('pr.merged', { prId: result.pr.prId, mergeSha: result.pr.mergeSha, claimSettled: Boolean(result.claim) });
           break;

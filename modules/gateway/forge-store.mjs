@@ -160,6 +160,13 @@ export function openForgeStore(dbPath = ':memory:', {
       PRIMARY KEY (pr_id, thread_id)
     );
 
+    CREATE TABLE IF NOT EXISTS pr_thread_blocking (
+      pr_id TEXT NOT NULL,
+      identity TEXT NOT NULL,
+      blocking INTEGER NOT NULL,
+      PRIMARY KEY (pr_id, identity)
+    );
+
     CREATE TABLE IF NOT EXISTS pr_idempotency (
       principal TEXT NOT NULL,
       op TEXT NOT NULL,
@@ -256,6 +263,7 @@ export function openForgeStore(dbPath = ':memory:', {
       'SELECT request_hash, response_json FROM pr_idempotency WHERE principal = ? AND op = ? AND idempotency_key = ?',
     ).get(cleanPrincipal, op, cleanKey);
     let progress = {};
+    let pending = {};
     if (existing) {
       if (existing.request_hash !== requestHash) {
         throw makeError('idempotency-conflict', `Idempotency key "${cleanKey}" for ${op} was already used with different request parameters`);
@@ -263,6 +271,7 @@ export function openForgeStore(dbPath = ':memory:', {
       const record = JSON.parse(String(existing.response_json));
       if (!record._progress) return record;
       progress = record._progress;
+      pending = record._pending || {};
     }
 
     const memKey = `${cleanPrincipal}\0${op}\0${cleanKey}`;
@@ -284,9 +293,23 @@ export function openForgeStore(dbPath = ':memory:', {
     const checkpoint = async (name, write) => {
       if (Object.hasOwn(progress, name)) return progress[name];
       assertWritable();
-      const result = await write();
+      const marker = pending[name] || randomUUID();
+      const tracker = {
+        marker,
+        uncertain: Object.hasOwn(pending, name),
+        begin() {
+          pending[name] = marker;
+          save({ _progress: progress, _pending: pending });
+        },
+        refused() {
+          delete pending[name];
+          save({ _progress: progress, _pending: pending });
+        },
+      };
+      const result = await runWithForgeRequestContext({ ...getForgeRequestContext(), writeTracker: tracker }, write);
       progress[name] = result ?? null;
-      save({ _progress: progress });
+      delete pending[name];
+      save({ _progress: progress, _pending: pending });
       return result;
     };
     const promise = runWithWriter(async () => {
@@ -545,7 +568,11 @@ export function openForgeStore(dbPath = ':memory:', {
     const reposList = [];
     const repoVisByKey = new Map();
     for (const entry of (Array.isArray(input.repos) ? input.repos : (existingDoc.repos || []))) {
-      const norm = normalizeForgeRepo(entry.repoKey || entry.repo || entry);
+      const structured = entry.owner || entry.org;
+      const norm = normalizeForgeRepo(entry.repoKey || entry.cloneUrl || (structured ? entry : (entry.repo || entry)), {
+        defaultForgeKind: entry.forgeKind || 'github',
+        defaultHost: entry.host || (entry.forgeKind === 'ado' ? 'dev.azure.com' : 'github.com'),
+      });
       const role = typeof entry.role === 'string' && ALLOWED_REPO_ROLES.has(entry.role.trim()) ? entry.role.trim() : 'library';
       const stored = getRepo(norm.repoKey, { atMs });
       let entryVis = null;
@@ -662,6 +689,12 @@ export function openForgeStore(dbPath = ':memory:', {
     `).run(prId, threadId, resolved ? 1 : 0, currentIso());
   }
 
+  function blockingIdentity(thread) {
+    if (thread.replyTargetId) return `gh-comment:${thread.replyTargetId}`;
+    if (thread.sourceReviewId) return `gt-review:${thread.sourceReviewId}`;
+    return `thread:${thread.threadId}`;
+  }
+
   function savePrDoc(prDoc, { threadId = null } = {}) {
     assertWritable();
     const existing = db.prepare('SELECT * FROM prs WHERE pr_id = ?').get(prDoc.prId);
@@ -689,6 +722,14 @@ export function openForgeStore(dbPath = ':memory:', {
           rawStatus: ov ? 'resolved' : 'active',
           fallbackResolved: true,
         };
+      });
+    }
+    if (Array.isArray(merged.threads)) {
+      const flags = new Map(db.prepare('SELECT identity, blocking FROM pr_thread_blocking WHERE pr_id = ?')
+        .all(merged.prId).map(row => [row.identity, Boolean(row.blocking)]));
+      merged.threads = merged.threads.map(thread => {
+        const flag = flags.get(blockingIdentity(thread));
+        return flag === undefined ? thread : { ...thread, blocking: flag };
       });
     }
 
@@ -885,7 +926,7 @@ export function openForgeStore(dbPath = ':memory:', {
         try { return decodeURIComponent(encoded); } catch { return encoded; }
     });
     const content = fields.filter(value => value != null).map(decodeReference);
-    if (fields.some(containsForgeCredential) || content.some(containsForgeCredential)) {
+    if (fields.some(containsForgeCredential)) {
       throw makeError('credential-in-content', 'Pull request content must not include credentials or credential-bearing URLs');
     }
     if (source.visibility !== 'public') return;
@@ -903,12 +944,17 @@ export function openForgeStore(dbPath = ':memory:', {
               `${host}/${org}/${project}/${repo}`, `${host}/${org}/${project}/_apis/git/repositories/${repo}`,
               ...(host === 'dev.azure.com' ? [`${org}.visualstudio.com/${project}/_git/${repo}`, `ssh.dev.azure.com/v3/${org}/${project}/${repo}`] : []),
             ]
-          : [`${owner}/${repo}`]),
+          : [`${host}:${owner}/${repo}`]),
       ];
       for (const alias of aliases) {
         const escaped = decodeReference(alias).replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
         const reference = new RegExp(`(?:^|[^a-z0-9_.-])${escaped}(?=$|[^a-z0-9_.-]|\\.git\\b|\\.(?=\\s|$))`, 'iu');
         if (content.some(text => reference.test(text))) fail();
+      }
+      if (forgeKind !== 'ado') {
+        const slug = `${owner}/${repo}`.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+        const bare = new RegExp(`(?:^|[^a-z0-9_./:@-])${slug}(?=$|[^a-z0-9_.-]|\\.git\\b|\\.(?=\\s|$))`, 'iu');
+        if (content.some(text => bare.test(text.replace(/(?:[a-z][a-z0-9+.-]*:\/\/|(?:github|ado|gitea):|[a-z0-9_.-]+\.[a-z]{2,}[:/])[^\s<>"'`()[\]]+/giu, ' ')))) fail();
       }
     }
   }
@@ -978,7 +1024,7 @@ export function openForgeStore(dbPath = ':memory:', {
     }
   }
 
-  async function refreshPrUnlocked(parsed, { explicitBinding = null, reconcileClaims = false } = {}) {
+  async function refreshPrUnlocked(parsed, { explicitBinding = null, reconcileClaims = false, authorizeClaim = null } = {}) {
     assertWritable();
     const row = db.prepare('SELECT * FROM prs WHERE pr_id = ?').get(parsed.prId);
     const localDoc = row ? JSON.parse(String(row.doc_json)) : null;
@@ -999,6 +1045,7 @@ export function openForgeStore(dbPath = ':memory:', {
     });
     const saved = savePrDoc({ ...remote, prProfile: effectiveProfile }, { threadId: localDoc?.threadId || null });
     if (reconcileClaims) {
+      authorizeClaim?.(getPrClaim(parsed.prId) || (saved.threadId ? { ownerId: saved.threadId } : null));
       try { reconcilePrClaim(saved); }
       catch (err) {
         if (err.code !== 'thread-reassignment-required') throw err;
@@ -1122,7 +1169,7 @@ export function openForgeStore(dbPath = ':memory:', {
     return claim;
   }
 
-  async function updatePr({ prId, title, body, state, baseRef, headSha, checks, threadId = null, explicitBinding = null, actor = 'agent', idempotencyKey = null } = {}) {
+  async function updatePr({ prId, title, body, state, baseRef, headSha, checks, threadId = null, explicitBinding = null, actor = 'agent', idempotencyKey = null, authorizeClaim = null } = {}) {
     return await withIdempotency({
       principal: actor,
       op: 'prs.update',
@@ -1148,6 +1195,7 @@ export function openForgeStore(dbPath = ':memory:', {
         const desc = resolvedRepo.descriptor;
         assertOutgoingVisibility(desc, [title, body, baseRef]);
         const priorClaim = getPrClaim(parsed.prId);
+        authorizeClaim?.(priorClaim || (current.threadId ? { ownerId: current.threadId } : null));
         if (threadId && (!gatewayState || priorClaim?.status === 'active' || (state ?? current.state) !== 'open')) {
           throw makeError('invalid-state', 'Thread reassignment requires an open or reopening PR without an active claim');
         }
@@ -1193,6 +1241,7 @@ export function openForgeStore(dbPath = ':memory:', {
           }, { threadId: threadId || current.threadId });
         }
 
+        authorizeClaim?.(getPrClaim(parsed.prId) || (current.threadId ? { ownerId: current.threadId } : null));
         const claim = reconcilePrClaim(updated, threadId);
         const evType = updated.state === 'closed' ? 'pr.closed' : (checks !== undefined ? 'checks_changed' : 'pr.updated');
         const ev = emitPrEvent(updated.prId, evType, { state: updated.state, headSha: updated.headSha });
@@ -1213,9 +1262,9 @@ export function openForgeStore(dbPath = ':memory:', {
     return await withPrLock(parsed.prId, async () => refreshPrUnlocked(parsed, { explicitBinding, reconcileClaims: false }));
   }
 
-  async function syncPrBackground(prId, { explicitBinding = null } = {}) {
+  async function syncPrBackground(prId, { explicitBinding = null, authorizeClaim = null } = {}) {
     const parsed = parsePrId(prId);
-    return await withPrLock(parsed.prId, async () => refreshPrUnlocked(parsed, { explicitBinding, reconcileClaims: true }));
+    return await withPrLock(parsed.prId, async () => refreshPrUnlocked(parsed, { explicitBinding, reconcileClaims: true, authorizeClaim }));
   }
 
   function listPrs({ repoKey = null, forgeKind = null, state = null, threadId = null, limit = 50 } = {}) {
@@ -1251,12 +1300,12 @@ export function openForgeStore(dbPath = ':memory:', {
     return pr.threads || [];
   }
 
-  async function replyToPrThread({ prId, threadId = null, body, author = 'agent', isBot = false, path = null, line = null, blocking = false, explicitBinding = null, idempotencyKey = null } = {}) {
+  async function replyToPrThread({ prId, threadId = null, body, author = 'agent', isBot = false, path = null, line = null, blocking = undefined, explicitBinding = null, idempotencyKey = null } = {}) {
     return await withIdempotency({
       principal: author,
       op: 'prs.reply',
       idempotencyKey,
-      requestPayload: { prId, threadId, body, path, line, blocking },
+      requestPayload: { prId, threadId, body, path, line, blocking: blocking ?? false },
     }, async checkpoint => {
       assertRemoteOrOfflineAllowed('prs.reply');
       if (typeof body !== 'string' || !body.trim()) throw makeError('invalid-input', 'prs.reply requires non-empty body');
@@ -1307,6 +1356,7 @@ export function openForgeStore(dbPath = ':memory:', {
           targetThread = {
             threadId: newTid,
             ...(remoteReply?.replyTargetId ? { replyTargetId: String(remoteReply.replyTargetId) } : {}),
+            ...(remoteReply?.sourceReviewId ? { sourceReviewId: String(remoteReply.sourceReviewId) } : {}),
             kind: (remoteReply?.kind || (path ? 'inline' : 'discussion')) === 'inline' ? 'inline' : 'discussion',
             resolved: false,
             rawStatus: 'active',
@@ -1318,6 +1368,12 @@ export function openForgeStore(dbPath = ':memory:', {
           threads.push(targetThread);
         }
         if (!targetThread.comments.some(existing => existing.commentId === comment.commentId)) targetThread.comments.push(comment);
+        if (typeof blocking === 'boolean') {
+          targetThread.blocking = blocking;
+          db.prepare(`INSERT INTO pr_thread_blocking (pr_id, identity, blocking) VALUES (?, ?, ?)
+            ON CONFLICT(pr_id, identity) DO UPDATE SET blocking = excluded.blocking`)
+            .run(parsed.prId, blockingIdentity(targetThread), Number(blocking));
+        }
 
         const saved = savePrDoc({ ...pr, threads, updatedAt: currentIso() }, { threadId: pr.threadId });
         const ev = emitPrEvent(saved.prId, 'commented', { threadId: targetThread.threadId, commentId: comment.commentId, author: comment.author, authorKind: comment.authorKind });
@@ -1476,6 +1532,8 @@ export function openForgeStore(dbPath = ':memory:', {
     'vault-binding-unconfigured',
     'vault-resolver-unavailable',
     'vault-credential-unavailable',
+    'policy_denied',
+    'sign_in_required',
     'forge-auth-failed',
     'repo-not-registered',
     'forge-unsafe-pagination',
@@ -1484,14 +1542,14 @@ export function openForgeStore(dbPath = ':memory:', {
     'concurrent-writer',
   ]);
 
-  function ensureSharedPoller(parsed, { intervalMs, refreshFn, onError }) {
+  function ensureSharedPoller(parsed, { intervalMs, refreshFn, onError, authorizeClaim }) {
     const { prId, repoKey } = parsed;
     const repo = getRepo(repoKey);
     const binding = repo && (adapterRegistry?.resolveAccountBinding?.(repo, { explicitBinding: repo.accountBinding })
       || resolveVaultAccountBinding(repo, accountBindings, { explicitBinding: repo.accountBinding }));
     const testRefresh = typeof refreshFn === 'function';
     const key = testRefresh ? `test:${prId}` : `credential:${binding?.bindingId?.replace(/^vault:/u, '') || repo?.instance || repoKey}`;
-    const subscriber = { context: getForgeRequestContext(), refreshFn, onError };
+    const subscriber = { context: getForgeRequestContext(), refreshFn, onError, authorizeClaim };
     let group = pollSchedules.get(key);
     if (!group) {
       group = { key, testRefresh, queue: new Map(), timer: null, running: null };
@@ -1558,7 +1616,7 @@ export function openForgeStore(dbPath = ':memory:', {
     runWithForgeRequestContext({ ...current.context, signal: controller.signal }, async () => {
       assertWritable();
       if (group.testRefresh) await current.refreshFn(job.prId);
-      else await syncPrBackground(job.prId);
+      else await syncPrBackground(job.prId, { authorizeClaim: current.authorizeClaim });
     }).catch(err => {
       if (err?.code === 'forge-rate-limited' || err?.status === 429) {
         const hinted = Number.isFinite(err.retryAfterMs) ? err.retryAfterMs : 0;
@@ -1592,11 +1650,13 @@ export function openForgeStore(dbPath = ':memory:', {
     pollIntervalMs = PR_POLL_INTERVAL_MS,
     refreshFn = null,
     signal = null,
+    authorizeClaim = null,
   } = {}) {
     if (closed || shutdown.signal.aborted || signal?.aborted) {
       return { prId: parsePrId(prId).prId, timedOut: true, cancelled: true, cursor: Number(sinceCursor || 0), events: [] };
     }
     const parsed = parsePrId(prId);
+    authorizeClaim?.(getPrClaim(parsed.prId));
     const minCursor = Number.isInteger(Number(sinceCursor)) && Number(sinceCursor) >= 0 ? Number(sinceCursor) : 0;
     const untilList = (Array.isArray(until) ? until : String(until || 'any').split(','))
       .map(s => String(s).trim().toLowerCase())
@@ -1677,7 +1737,7 @@ export function openForgeStore(dbPath = ':memory:', {
 
       if (typeof refreshFn === 'function' || adapterRegistry) {
         try {
-          releasePoller = ensureSharedPoller(parsed, { intervalMs: pollIntervalMs, refreshFn, onError: listenerEntry.onError });
+          releasePoller = ensureSharedPoller(parsed, { intervalMs: pollIntervalMs, refreshFn, onError: listenerEntry.onError, authorizeClaim });
         } catch (err) {
           listenerEntry.onError(err);
           return;
@@ -1709,6 +1769,7 @@ export function openForgeStore(dbPath = ':memory:', {
     expectedHeadSha = null,
     explicitBinding = null,
     idempotencyKey = null,
+    authorizeClaim = null,
   } = {}) {
     return await withIdempotency({
       principal: actor,
@@ -1722,6 +1783,7 @@ export function openForgeStore(dbPath = ':memory:', {
         const row = db.prepare('SELECT * FROM prs WHERE pr_id = ?').get(parsed.prId);
         if (!row) throw makeError('not-found', `PR not found: ${parsed.prId}`);
         let pr = JSON.parse(String(row.doc_json));
+        authorizeClaim?.(getPrClaim(parsed.prId));
         const repoDesc = getRepo(pr.repoKey);
         if (!repoDesc) {
           throw makeError('repo-not-registered', `Repository "${pr.repoKey}" is no longer registered; refusing to evaluate merge gates without authoritative policy`);
@@ -1730,7 +1792,7 @@ export function openForgeStore(dbPath = ':memory:', {
 
         // Refresh authoritative remote forge state BEFORE evaluating merge gates when a forge adapter is active.
         if (adapterRegistry) {
-          const refreshed = await refreshPrUnlocked(parsed, { explicitBinding: explicitBinding || repoDesc.accountBinding || null, reconcileClaims: true });
+          const refreshed = await refreshPrUnlocked(parsed, { explicitBinding: explicitBinding || repoDesc.accountBinding || null, reconcileClaims: false });
           if (!refreshed?.pr) {
             throw makeError('not-found', `Unable to fetch authoritative state for PR ${parsed.prId}`);
           }
@@ -1738,6 +1800,7 @@ export function openForgeStore(dbPath = ':memory:', {
         }
 
         if (pr.state === 'merged') {
+          authorizeClaim?.(getPrClaim(parsed.prId));
           const claim = settleThreadPrClaim(parsed.prId, 'pr-merged');
           const cursor = Number(db.prepare('SELECT COALESCE(MAX(cursor), 0) AS c FROM pr_events WHERE pr_id = ?').get(parsed.prId).c);
           return { merged: true, alreadyMerged: true, pr, claim, cursor };
@@ -1799,6 +1862,7 @@ export function openForgeStore(dbPath = ':memory:', {
 
         let mergeResult = { merged: true, sha: pr.headSha || null, message: 'merged' };
         if (adapterRegistry) {
+          authorizeClaim?.(getPrClaim(parsed.prId));
           const adapter = adapterRegistry.getAdapter(repoDesc);
           if (!commitTitle) assertOutgoingVisibility(repoDesc, [pr.title]);
           mergeResult = await adapter.mergePr(repoDesc, parsed.number, {
@@ -1822,6 +1886,7 @@ export function openForgeStore(dbPath = ':memory:', {
           mergedAt: currentIso(),
           updatedAt: currentIso(),
         }, { threadId: pr.threadId });
+        authorizeClaim?.(getPrClaim(parsed.prId));
         const settledClaim = settleThreadPrClaim(saved.prId, 'pr-merged');
         touchRepoActivity(repoDesc.repoKey, { weight: 3 });
         const ev = emitPrEvent(saved.prId, 'pr.merged', {

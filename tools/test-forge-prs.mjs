@@ -59,6 +59,24 @@ test('partial project updates preserve the display name', () => {
   } finally { store.close(); }
 });
 
+test('project descriptors preserve forge defaults and qualified public URLs do not match private slugs', async () => {
+  const store = openForgeStore(':memory:', { allowOfflineSimulation: true });
+  const privateRepo = { forgeKind: 'gitea', host: 'code.example.org', owner: 'example', repo: 'app' };
+  try {
+    const registered = store.upsertRepo({ ...privateRepo, visibility: 'private' });
+    store.upsertRepo({ ...github, visibility: 'public' });
+    for (const entry of [privateRepo, { forgeKind: 'gitea', repo: 'https://code.example.org/example/app' }]) {
+      const project = store.upsertProject({ projectId: 'release', repos: [entry] });
+      assert.equal(project.repos[0].repoKey, registered.repoKey);
+      assert.equal(project.repos[0].visibility, 'private');
+    }
+    const args = { repo: github.repoKey, title: 'Feature', headRef: 'feature' };
+    await store.openPr({ ...args, body: 'Public URL: https://github.com/example/app' });
+    await assert.rejects(store.openPr({ ...args, body: 'Private URL: https://code.example.org/example/app' }), { code: 'visibility-violation' });
+    await assert.rejects(store.openPr({ ...args, body: 'Ambiguous slug: example/app' }), { code: 'visibility-violation' });
+  } finally { store.close(); }
+});
+
 test('public write surfaces reject registered private references before publishing', async () => {
   const writes = [];
   const adapterRegistry = registry(github, async (url, { method }) => {
@@ -102,6 +120,8 @@ test('outgoing writes reject recognizable credentials even for private repositor
     const { pr: { prId } } = await store.openPr(args);
     await assert.rejects(store.updatePr({ prId, title: 'See https://example.org/project?%74oken=fixture' }), blocked);
     await assert.rejects(store.replyToPrThread({ prId, body: header('Bearer', 'fixture') }), blocked);
+    await assert.rejects(store.replyToPrThread({ prId, body: ['\\u0042earer%20', 'fixture'].join('') }), blocked);
+    await assert.rejects(store.replyToPrThread({ prId, body: ['\\u{0067}hp_', 'x'.repeat(24)].join('') }), blocked);
     await assert.rejects(store.submitPrReview({ prId, reviewer: 'other', verdict: 'comment', body: header('Basic', 'Zml4dHVyZQ==') }), blocked);
     await assert.rejects(store.submitPrReview({
       prId, reviewer: 'other', verdict: 'comment',
@@ -193,7 +213,7 @@ test('GitHub verifies the forge author before approval and keeps acknowledged re
   });
   const store = openForgeStore(':memory:', { adapterRegistry });
   try {
-    store.upsertRepo({ ...github, prProfile: { mergePolicy: 'self-merge', requiredApprovals: 0 } });
+    store.upsertRepo({ ...github, prProfile: { mergePolicy: 'self-merge', requiredApprovals: 0, requireZeroBlockingThreads: false } });
     const { pr: { prId } } = await store.openPr({ repo: github.repoKey, title: 'Feature', headRef: 'feature', threadId: 'thread-a' });
     await assert.rejects(store.submitPrReview({ prId, reviewer: 'worker', verdict: 'approve' }), { code: 'self-approval-forbidden' });
     assert.equal(reviewPosts, 0);
@@ -201,10 +221,10 @@ test('GitHub verifies the forge author before approval and keeps acknowledged re
     assert.equal((await store.replyToPrThread(inline)).thread.threadId, 'gh-thr-50');
     assert.equal((await store.replyToPrThread(inline)).thread.threadId, 'gh-thr-50');
     assert.equal(inlinePosts, 1);
-    const flat = await store.replyToPrThread({ prId, threadId: 'gh-disc-7', body: 'Flat comment' });
+    const flat = await store.replyToPrThread({ prId, threadId: 'gh-disc-7', body: 'Flat comment', blocking: true });
     assert.equal(flat.thread.threadId, 'gh-disc-51');
     graphAvailable = true;
-    assert.ok((await store.getPr(prId, { refresh: true })).pr.threads.some(t => t.threadId === flat.thread.threadId));
+    assert.equal((await store.getPr(prId, { refresh: true })).pr.threads.find(t => t.threadId === flat.thread.threadId)?.blocking, true);
     assert.equal(discussionPosts, 1);
     assert.ok(targets.includes('https://api.github.com/repos/example/app/pulls/1/comments'));
     assert.ok(targets.includes('https://api.github.com/graphql'));
@@ -217,6 +237,50 @@ test('GitHub verifies the forge author before approval and keeps acknowledged re
     assert.equal(retry.claim.settledReason, 'pr-merged');
     assert.equal(mergeRequests, 1);
   } finally { store.close(); }
+});
+
+test('lost create acknowledgments recover PRs, comments and reviews without resending', async () => {
+  const resources = new Map();
+  let posts = 0;
+  let visible = false;
+  const adapterRegistry = registry(github, async (value, { method, body }) => {
+    const url = new URL(value);
+    if (method === 'GET') return response(visible ? [resources.get(url.pathname)] : []);
+    const payload = JSON.parse(body);
+    const item = url.pathname.endsWith('/pulls')
+      ? { ...prPayload, body: payload.body }
+      : { id: 42, body: payload.body, user: { login: 'reviewer' } };
+    posts++;
+    resources.set(url.pathname, item);
+    throw new Error('Response lost');
+  });
+  const dir = mkdtempSync(join(tmpdir(), 'forge-recovery-'));
+  const file = join(dir, 'forges.sqlite');
+  let store = openForgeStore(file, { adapterRegistry });
+  try {
+    store.upsertRepo(github);
+    const open = { repo: github.repoKey, title: 'Feature', body: 'Original body', headRef: 'feature', threadId: 'thread-1', idempotencyKey: 'open-key' };
+    await assert.rejects(store.openPr(open), /Response lost/u);
+    store.close();
+    store = openForgeStore(file, { adapterRegistry });
+    await assert.rejects(store.openPr(open), { code: 'forge-write-unconfirmed' });
+    assert.equal(posts, 1);
+    visible = true;
+    const opened = await store.openPr(open);
+    assert.equal(opened.pr.body, open.body);
+    assert.equal(opened.claim.ownerId, 'thread-1');
+    const { prId } = opened.pr;
+    const reply = { prId, body: 'A reply', idempotencyKey: 'reply-key' };
+    const review = { prId, reviewer: 'worker', verdict: 'comment', body: 'A review', idempotencyKey: 'review-key' };
+    await assert.rejects(store.replyToPrThread(reply), /Response lost/u);
+    assert.equal((await store.replyToPrThread(reply)).comment.body, reply.body);
+    await assert.rejects(store.submitPrReview(review), /Response lost/u);
+    assert.equal((await store.submitPrReview(review)).review.reviewId, '42');
+    assert.equal(posts, 3);
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('a standby Hub creates no writable forge DB until the Gateway writer is promoted', async () => {
@@ -239,16 +303,21 @@ test('a standby Hub creates no writable forge DB until the Gateway writer is pro
 
 test('Gitea retains acknowledged writes when native comment discovery fails', async () => {
   let posts = 0;
+  let discover = false;
   const store = openForgeStore(':memory:', { adapterRegistry: registry(gitea, async (url, { method }) => {
     if (url.endsWith('/reviews') && method === 'POST') return response({ id: ++posts, user: { login: 'reviewer' } }, 201);
-    if (/\/reviews\/\d+\/comments$/u.test(url)) return response({ message: 'Unavailable' }, 503);
+    if (/\/reviews\/\d+\/comments$/u.test(url)) return discover
+      ? response(url.endsWith('/1/comments') ? [{ id: 99, path: 'source.mjs', line: 3, body: 'Inline comment' }] : [])
+      : response({ message: 'Unavailable' }, 503);
+    if (url.endsWith('/reviews')) return response([{ id: 1 }, { id: 2 }]);
+    if (url.endsWith('/comments') || url.endsWith('/statuses')) return response([]);
     return response(prPayload);
   }) });
   try {
     store.upsertRepo(gitea);
     const { pr: { prId } } = await store.openPr({ repo: gitea.repoKey, title: 'Feature', headRef: 'feature' });
     const inline = { path: 'source.mjs', line: 3, body: 'Inline comment' };
-    const reply = { prId, ...inline, idempotencyKey: 'reply' };
+    const reply = { prId, ...inline, blocking: false, idempotencyKey: 'reply' };
     const review = { prId, reviewer: 'worker', verdict: 'comment', comments: [inline], idempotencyKey: 'review' };
     assert.equal((await store.replyToPrThread(reply)).thread.threadId, 'gt-rev-pending-1');
     assert.equal((await store.replyToPrThread(reply)).thread.threadId, 'gt-rev-pending-1');
@@ -256,6 +325,9 @@ test('Gitea retains acknowledged writes when native comment discovery fails', as
     assert.equal((await store.submitPrReview(review)).review.reviewId, '2');
     assert.equal((await store.submitPrReview(review)).review.reviewId, '2');
     assert.equal(posts, 2);
+    discover = true;
+    const refreshed = await store.getPr(prId, { refresh: true });
+    assert.equal(refreshed.pr.threads.find(thread => thread.threadId === 'gt-rev-thr-99')?.blocking, false);
   } finally { store.close(); }
 });
 
@@ -271,9 +343,9 @@ test('ADO resumes at the first unacknowledged write after reopening the store', 
       return response({ id: 'reviewer-id', uniqueName: 'reviewer' });
     }
     if (url.includes('/threads?')) {
-      const text = JSON.parse(body).comments[0].content;
+      const text = JSON.parse(body).comments[0].content.split('\n\n')[0];
       calls.push(text);
-      if (text === 'Second' && failLast) return response({ message: 'Unavailable' }, 503);
+      if (text === 'Second' && failLast) return response({ message: 'Unavailable' }, 429);
       return response({ id: calls.length, comments: [{ id: 1 }] });
     }
     return response({ pullRequestId: 1, title: 'Feature', status: 'active', createdBy: { id: 'author-id' } });
@@ -353,6 +425,10 @@ test('forge polling needs write access and settles the central Thread-owned clai
     state.upsertSession({ sessionId: 'thread-1', machineId: 'example-machine', owner: 'writer' });
     const opened = await dispatch('prs.open', { repo: github.repoKey, title: 'Feature', headRef: 'feature', threadId: 'thread-1' });
     const { pr: { prId }, claim } = opened.result;
+    assert.equal((await dispatch('prs.update', { prId, state: 'closed' }, { principal: 'other', roles: [] })).code, 'forbidden');
+    assert.equal((await dispatch('prs.wait', { prId }, { principal: 'other', roles: [] })).code, 'forbidden');
+    assert.equal((await dispatch('prs.update', { prId, state: 'closed' }, { principal: 'writer', roles: [], allowedMachines: ['other-machine'] })).code, 'forbidden');
+    assert.equal(state.getClaim(claim.claimId).status, 'requires-settlement');
     const snapshot = await dispatch('observatory.snapshot', {});
     const record = snapshot.result.claims.find(c => c.claimId === claim.claimId);
     assert.equal(record.sessionId, 'thread-1');
@@ -443,6 +519,7 @@ test('Hub Vault streams use the requester machine policy and preserve split UTF-
   });
   let lookup;
   let consumer;
+  let refusal = false;
   const token = 'caf\u00e9';
   try {
     await provider.start();
@@ -452,7 +529,10 @@ test('Hub Vault streams use the requester machine policy and preserve split UTF-
         consumer = context.consumerPrincipal;
         stream.onData(chunk => {
           lookup = JSON.parse(chunk.toString('utf8'));
-          const reply = Buffer.from(JSON.stringify({ ok: true, token, scheme: 'token' }) + '\n', 'utf8');
+          const reply = Buffer.from(JSON.stringify(refusal
+            ? { ok: false, code: 'policy_denied', error: 'Allow this repository path in the Vault binding', hint: 'Update allowedPathPrefixes' }
+            : { ok: true, token, scheme: 'token' }) + '\n', 'utf8');
+          if (refusal) { stream.write(reply); return; }
           const splitAt = reply.indexOf(Buffer.from('\u00e9')) + 1;
           stream.write(reply.subarray(0, splitAt));
           stream.write(reply.subarray(splitAt));
@@ -476,6 +556,12 @@ test('Hub Vault streams use the requester machine policy and preserve split UTF-
     assert.equal(lookup.bindingId, 'Example-Binding');
     assert.equal(lookup.targetUrl, `http://127.0.0.1:${forgePort}/api/v1/repos/example/app/pulls`);
     assert.deepEqual(seen, [{ url: '/api/v1/repos/example/app/pulls', authorization: `token ${token}` }]);
+    refusal = true;
+    const denied = await rpc('prs.open', args, 'worker');
+    assert.equal(denied.code, 'policy_denied');
+    assert.match(denied.message, /Allow this repository path/u);
+    assert.equal(denied.detail.hint, 'Update allowedPathPrefixes');
+    assert.equal(seen.length, 1);
   } finally {
     await provider.close();
     await hub.close();
