@@ -53,15 +53,20 @@ function safeDecodeUri(s) {
 function decodeSupportedEscapes(text) {
   // Decode JSON/JS Unicode, hex, and escaped path separators (`\\`, `\/`) before credential/path inspection
   // so obfuscated keys/paths like `pass\u0077ord`, `C:\\Users\\alice`, or `\/Users\/alice` cannot bypass scrubbers.
+  // Keep decoded quote characters escaped (`\"` / `\'`) so escape-aware quoted credential matching NEVER
+  // terminates early on `\u0022` / `\x22` and leaks secret tails!
+  const decodeCodePoint = (cp, fallback) => {
+    if (!Number.isFinite(cp) || cp > 0x10ffff) return fallback;
+    if (cp === 0x22) return '\\"';
+    if (cp === 0x27) return "\\'";
+    if (cp === 0x5c) return '\\\\';
+    try { return String.fromCodePoint(cp); } catch { return fallback; }
+  };
   return text
-    .replace(/\\u\{([0-9a-fA-F]{1,6})\}/gu, (m, hex) => {
-      const cp = parseInt(hex, 16);
-      if (!Number.isFinite(cp) || cp > 0x10ffff) return m;
-      try { return String.fromCodePoint(cp); } catch { return m; }
-    })
-    .replace(/\\u([0-9a-fA-F]{4})/gu, (_m, hex) => String.fromCharCode(parseInt(hex, 16)))
-    .replace(/\\x([0-9a-fA-F]{2})/gu, (_m, hex) => String.fromCharCode(parseInt(hex, 16)))
-    .replaceAll('\\\\', '\\')
+    .replace(/\\u\{([0-9a-fA-F]{1,6})\}/gu, (m, hex) => decodeCodePoint(parseInt(hex, 16), m))
+    .replace(/\\u([0-9a-fA-F]{4})/gu, (m, hex) => decodeCodePoint(parseInt(hex, 16), m))
+    .replace(/\\x([0-9a-fA-F]{2})/gu, (m, hex) => decodeCodePoint(parseInt(hex, 16), m))
+    .replace(/(?<=[:A-Za-z0-9._-])\\\\(?=[A-Za-z0-9._-])/gu, '\\')
     .replaceAll('\\/', '/');
 }
 

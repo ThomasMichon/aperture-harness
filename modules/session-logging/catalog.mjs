@@ -694,17 +694,6 @@ export function openSessionLogCatalog(dbPath, {
           };
         }
 
-        if (admittedStaged.length > 0 && safeMaxPhysicalBytes !== null && measureCatalogDiskBytes() + estimatedPhysicalDelta > safeMaxPhysicalBytes) {
-          db.exec('ROLLBACK');
-          return {
-            accepted: false,
-            reason: 'catalog-physical-budget-exceeded',
-            batchId,
-            currentPhysicalBytes: measureCatalogDiskBytes(),
-            maxPhysicalBytes: safeMaxPhysicalBytes,
-          };
-        }
-
         if (admittedStaged.length > 0 || gapCount > 0) {
           const stmtOldestExisting = db.prepare(`
             SELECT id, ts, source_id, event_id, session_id, machine_id, event_type, outcome,
@@ -729,7 +718,8 @@ export function openSessionLogCatalog(dbPath, {
                 skippedExpired++;
                 budgetDroppedStaged++;
                 if (!maxCutoffTs || dropped.ev.ts > maxCutoffTs) maxCutoffTs = dropped.ev.ts;
-                exactIncomingBytes = Math.max(0, exactIncomingBytes - estimateEventRowBytes(dropped.ev, dropped.packedExcerpt?.sha256 || null));
+                // Recalculate full remaining staged cost so now-unused staged sessions/blobs are no longer charged.
+                exactIncomingBytes = computeStagedCost(admittedStaged);
               } else if (oldestExisting) {
                 const rowBytes = (
                   Buffer.byteLength(oldestExisting.source_id, 'utf8') + Buffer.byteLength(oldestExisting.event_id, 'utf8')
@@ -812,6 +802,69 @@ export function openSessionLogCatalog(dbPath, {
               estimatedIncomingBytes: exactIncomingBytes,
               maxBudgetBytes: safeMaxBudgetBytes,
             };
+          }
+
+          // After logical retention selection, if the physical database file ceiling would still be
+          // exceeded, evict strictly older existing history to free pages before rejecting!
+          if (admittedStaged.length > 0 && safeMaxPhysicalBytes !== null && measureCatalogDiskBytes() + estimatedPhysicalDelta > safeMaxPhysicalBytes) {
+            let physicalOverage = (measureCatalogDiskBytes() + estimatedPhysicalDelta) - safeMaxPhysicalBytes;
+            let freedForPhysical = 0;
+            const newestStagedTs = admittedStaged[admittedStaged.length - 1].ev.ts;
+            while (freedForPhysical < physicalOverage) {
+              const oldestExisting = stmtOldestExisting.get(scopeKey);
+              if (!oldestExisting || oldestExisting.ts >= newestStagedTs) break;
+              const rowBytes = (
+                Buffer.byteLength(oldestExisting.source_id, 'utf8') + Buffer.byteLength(oldestExisting.event_id, 'utf8')
+                + Buffer.byteLength(oldestExisting.session_id, 'utf8') + Buffer.byteLength(oldestExisting.machine_id, 'utf8')
+                + scopeKeyLen + Buffer.byteLength(oldestExisting.ts, 'utf8')
+                + Buffer.byteLength(oldestExisting.event_type, 'utf8') + Buffer.byteLength(oldestExisting.outcome, 'utf8')
+                + (oldestExisting.model ? Buffer.byteLength(oldestExisting.model, 'utf8') : 0)
+                + (oldestExisting.pricing_basis ? Buffer.byteLength(oldestExisting.pricing_basis, 'utf8') : 0)
+                + (oldestExisting.blob_hash ? Buffer.byteLength(oldestExisting.blob_hash, 'utf8') : 0)
+                + 384
+              );
+              let freedBlobBytes = 0;
+              if (oldestExisting.blob_hash) {
+                const bInfo = stmtBlobMeta.get(oldestExisting.blob_hash, scopeKey);
+                stmtDeleteFtsById.run(oldestExisting.id);
+                decrementAndReclaimBlob(oldestExisting.blob_hash, scopeKey);
+                if (bInfo && bInfo.ref_count <= 1) {
+                  freedBlobBytes = bInfo.compressed_bytes + oldestExisting.blob_hash.length + scopeKeyLen + 128;
+                }
+              }
+              stmtDelEventById.run(oldestExisting.id);
+              freedForPhysical += rowBytes + freedBlobBytes;
+              if (!maxCutoffTs || oldestExisting.ts > maxCutoffTs) maxCutoffTs = oldestExisting.ts;
+              budgetEvicted++;
+            }
+            if (freedForPhysical > 0) {
+              stmtDelOrphanSessions.run(scopeKey);
+              if (maxCutoffTs && maxCutoffTs !== budgetEvictedThroughTs) {
+                stmtUpsertBudgetWatermark.run(scopeKey, maxCutoffTs, nowIso);
+                budgetEvictedThroughTs = maxCutoffTs;
+              }
+              // Drop any staged events now at or below the raised physical eviction cutoff.
+              const nextAdmitted = [];
+              for (const item of admittedStaged) {
+                if (maxCutoffTs && item.ev.ts <= maxCutoffTs) {
+                  skippedExpired++;
+                  budgetDroppedStaged++;
+                } else {
+                  nextAdmitted.push(item);
+                }
+              }
+              admittedStaged = nextAdmitted;
+            }
+            if (admittedStaged.length > 0 && freedForPhysical < physicalOverage && budgetEvicted === 0) {
+              db.exec('ROLLBACK');
+              return {
+                accepted: false,
+                reason: 'catalog-physical-budget-exceeded',
+                batchId,
+                currentPhysicalBytes: measureCatalogDiskBytes(),
+                maxPhysicalBytes: safeMaxPhysicalBytes,
+              };
+            }
           }
         } else {
           // Receipt-only batch (e.g. replay under a new batchId): trim oldest receipts using exact incoming receipt cost.
@@ -1313,7 +1366,7 @@ export function openSessionLogCatalog(dbPath, {
           ...(includeExcerpts ? { excerpt } : {}),
         });
         const lineBytes = Buffer.byteLength(line, 'utf8') + 1;
-        if (out.length > 0 && totalBytes + lineBytes > maxExportBytes) {
+        if (totalBytes + lineBytes > maxExportBytes) {
           totalBytes = maxExportBytes;
           break;
         }
