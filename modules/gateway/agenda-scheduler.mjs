@@ -131,6 +131,8 @@ function initializeDatabase(db, dbPath, nowMs, fleetBudgetUsd, fleetSoftBudgetUs
       updated_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_agenda_status ON agenda_items(status, priority DESC);
+    CREATE INDEX IF NOT EXISTS idx_agenda_assigned_worker ON agenda_items(worker_id)
+      WHERE status IN ('running', 'suspended');
     CREATE INDEX IF NOT EXISTS idx_agenda_completed_worker ON agenda_items(json_extract(doc_json, '$.completedWorkerId'));
     CREATE TABLE IF NOT EXISTS budget_caps (
       scope_kind TEXT NOT NULL,
@@ -292,6 +294,15 @@ export function openAgendaScheduler(dbPath, {
   function getItem(itemId) {
     const row = db.prepare('SELECT doc_json FROM agenda_items WHERE item_id = ?').get(assertSafeId(itemId, 'itemId'));
     return row ? JSON.parse(String(row.doc_json)) : null;
+  }
+
+  function getWorkerAssignment(workerId) {
+    const row = db.prepare(`
+      SELECT doc_json FROM agenda_items WHERE worker_id = ? AND status IN ('running', 'suspended') LIMIT 1
+    `).get(workerId);
+    if (!row) return null;
+    const item = JSON.parse(row.doc_json);
+    return { status: item.status, resumePending: item.resumePending, transitioning: transitions.has(item.itemId) };
   }
 
   function listItems({ status = null, lineageId = null, routineId = null } = {}) {
@@ -1357,6 +1368,7 @@ export function openAgendaScheduler(dbPath, {
     configureWriterFence,
     admitAgendaItem,
     getItem,
+    getWorkerAssignment,
     listItems,
     setBudgetCap: input => transaction(() => setBudgetCap(input)),
     getAccountedSpendUsd,

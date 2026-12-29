@@ -857,7 +857,8 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     assert.equal((await call('agenda.complete', evidence)).code, 'requires-settlement');
     assert.equal(sched.getItem('done').status, 'running');
     assert.equal(store.getSession('used').status, 'suspended');
-    const recovery = (await call('sessions.resume', { sessionId: 'used' })).result;
+    assert.equal((await call('sessions.resume', { sessionId: 'used' })).code, 'agenda-continuation-required');
+    const recovery = (await call('sessions.resume', { sessionId: 'used', recoverForSettlement: true })).result;
     assert.equal(recovery.session.status, 'active');
     assert.deepEqual(recovery.attachments.map(att => [att.venueId, att.prefix, att.status]), [['venue', 'recovery_prefix', 'attached']]);
     dirtyDuringClose = false;
@@ -1120,6 +1121,47 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     assert.equal(confirmed.result.dispatched.reservationId, assignment.reservationId);
     assert.equal(confirmed.result.dispatched.item.resumePending, false);
     assert.equal(attached, true);
+  });
+
+  test('Public session resume cannot bypass an Agenda continuation or forge settlement recovery', async t => {
+    const store = createGatewayStateStore();
+    const sched = openAgendaScheduler(':memory:', { maxPoolWorkers: 1 });
+    t.after(() => { sched.close(); store.close(); });
+    const admin = { principal: 'operator', roles: ['admin'] };
+    store.upsertHost({ hostId: 'host', machineId: 'host', service: 'ahp-host', owner: admin.principal });
+    store.upsertSession({ sessionId: 'worker', machineId: 'host', owner: admin.principal, metadata: { hostId: 'host' } });
+    let resumeCalls = 0;
+    const api = createControlPlane({
+      stateStore: store, getAgendaScheduler: () => sched,
+      ...agendaProviders(({ op }) => {
+        assert.equal(op, 'session.resume');
+        resumeCalls += 1;
+        return { ok: true, resumed: true };
+      }),
+    });
+    const call = (op, params) => api.dispatch({ op, params }, admin);
+    const contract = { requiredVenueLocks: ['shared'] };
+    admit(sched, 'preempted', contract);
+    const original = sched.dispatchNext(asWorker('worker')).dispatched;
+    admit(sched, 'replacement', contract);
+    await sched.requestPreempt({ itemId: 'replacement', ...asWorker('spare'), suspendWorkerFn: async () => true });
+    assert.equal(dispatchStateRpc(store, { op: 'sessions.updateStatus', params: {
+      sessionId: 'worker', status: 'suspended', retirementNeedsSettlement: true,
+      metadata: { retirementNeedsSettlement: true },
+    } }, admin).ok, true);
+    assert.equal(store.getSession('worker').retirementNeedsSettlement, undefined);
+    store.upsertClaim({ sessionId: 'worker', resourceId: 'worktree', dirtyState: 'dirty' });
+    for (const params of [{}, { recoverForSettlement: true }, { targetHostId: 'other-host', reattachVenues: false }]) {
+      assert.equal((await call('sessions.resume', { sessionId: 'worker', ...params })).code, 'agenda-continuation-required');
+    }
+    assert.equal((await call('agenda.dispatchNext', { availableWorkerIds: ['worker'] })).result.reason, 'pool-concurrency-full');
+    assert.equal(resumeCalls, 0);
+    sched.completeItem(resultFor(sched, 'replacement'));
+    assert.equal((await call('sessions.resume', { sessionId: 'worker' })).code, 'agenda-continuation-required');
+    const continued = (await call('agenda.dispatchNext', { availableWorkerIds: ['worker'] })).result.dispatched;
+    assert.equal(continued.item.resumePending, false);
+    assert.equal(continued.reservationId, original.reservationId);
+    assert.equal(resumeCalls, 1);
   });
 
   test('Review continuation rechecks trusted author and reviewer after Host resume', async t => {

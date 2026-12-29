@@ -53,6 +53,11 @@ locks until its child-success predicate is met. Set `requiresLlm: false` for
 work that can run during a model-provider outage; by default, zero-cost work
 is treated as non-LLM work.
 
+Resume preempted Agenda work through the scheduler, not `sessions.resume`.
+If retirement stops a worker but a dirty claim blocks closure, send
+`recoverForSettlement: true` to `sessions.resume` to settle the claim. This
+requires the original assignment to still hold its slot and Venue locks.
+
 Only `outcome: "confirmed"` can refund unused spend. Other outcomes retain at
 least the reservation, including any known spend above it.
 

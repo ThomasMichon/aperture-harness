@@ -235,7 +235,9 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, create
             `sessions.updateStatus cannot reassign session "${params.sessionId}" machineId; use sessions.resume with targetHostId`,
           );
         }
-        result = stateStore.updateSessionStatus(params.sessionId, { ...params, hostCloseConfirmed: false });
+        result = stateStore.updateSessionStatus(params.sessionId, {
+          ...params, hostCloseConfirmed: false, retirementNeedsSettlement: undefined,
+        });
         break;
       }
 

@@ -1165,6 +1165,7 @@ export function createGatewayStateStore({
     metadata = undefined,
     agendaProvenance = undefined,
     hostCloseConfirmed = false,
+    retirementNeedsSettlement = undefined,
     expectedRevision = undefined,
   }) {
     assertWritable();
@@ -1185,6 +1186,7 @@ export function createGatewayStateStore({
       revision: existing.revision + 1,
     };
     const nextSession = deepMergePreservingUnknown(existing, patch);
+    if (retirementNeedsSettlement !== undefined) nextSession.retirementNeedsSettlement = retirementNeedsSettlement === true;
     if (existing.hostCloseConfirmed === true || hostCloseConfirmed) {
       nextSession.hostCloseConfirmed = status === 'closed'
         && ((existing.status === 'closed' && existing.hostCloseConfirmed === true) || hostCloseConfirmed === true);

@@ -284,6 +284,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
       properties: {
         sessionId: { type: 'string' },
         targetHostId: { type: 'string', description: 'Optional target online AHP Host ID to migrate a suspended session to (exports durable session state from source Host, imports onto target Host, resumes, and reattaches Venues).' },
+        recoverForSettlement: { type: 'boolean', description: 'Resume an Agenda worker only to settle a blocking claim after interrupted retirement while its assignment still holds its Venue locks.' },
         skipStateTransfer: { type: 'boolean', description: 'When migrating with targetHostId, skip host-to-host state export/import if the target Host already shares or received /state out-of-band.' },
         reattachVenues: { type: 'boolean', description: 'Reattach previously attached Venues (default true).' },
         venueIds: { type: 'array', items: { type: 'string' } },
@@ -1036,6 +1037,11 @@ export function createControlPlane({
   }
 
   const agendaLifecycleAuthority = Symbol('agenda-lifecycle');
+  const agendaContinuationAuthority = Symbol('agenda-continuation');
+
+  function needsClaimSettlement(claim) {
+    return claim.status === 'requires-settlement' || (claim.status === 'active' && ['dirty', 'ahead'].includes(claim.dirtyState));
+  }
 
   function agendaWorker(store, sessionId) {
     if (typeof sessionId !== 'string' || !sessionId.trim()) return null;
@@ -1079,13 +1085,17 @@ export function createControlPlane({
 
   async function retireAgendaWorker(actor, { workerId, reason, assertWriter }, authority = null) {
     const store = requireStore();
-    if (['agenda-canceled', 'agenda-superseded', 'agenda-parked'].includes(reason)
-      && store.getSession(workerId)?.status !== 'closed') {
+    const interrupting = ['agenda-canceled', 'agenda-superseded', 'agenda-parked'].includes(reason);
+    if (interrupting && store.getSession(workerId)?.status !== 'closed') {
       await stopAgendaWorker(store, actor, { workerId, reason, assertWriter }, authority);
     }
     const reply = await dispatch({
       op: 'sessions.close', params: { sessionId: workerId, reason, requireHostConfirmation: true },
     }, actor, authority, assertWriter);
+    if (interrupting && reply.code === 'requires-settlement' && store.getSession(workerId)?.status === 'suspended') {
+      assertWriter?.();
+      store.updateSessionStatus(workerId, { status: 'suspended', retirementNeedsSettlement: true });
+    }
     if (!reply.ok || reply.result?.closed !== true || reply.result.session?.status !== 'closed') {
       throw new StateStoreError(reply.code || 'retirement-unconfirmed',
         reply.message || `Agenda worker "${workerId}" did not confirm retirement`);
@@ -1108,7 +1118,7 @@ export function createControlPlane({
       resolveAuthor: item => agendaAuthor(store, item),
       suspendWorkerFn: worker => stopAgendaWorker(store, actor, worker),
       resumeWorkerFn: async ({ workerId, assertWriter }) => {
-        const reply = await dispatch({ op: 'sessions.resume', params: { sessionId: workerId } }, actor, null, assertWriter);
+        const reply = await dispatch({ op: 'sessions.resume', params: { sessionId: workerId } }, actor, agendaContinuationAuthority, assertWriter);
         if (!reply.ok || reply.result?.session?.status !== 'active' || reply.result.reattachErrors?.length
           || !Array.isArray(reply.result.attachments) || reply.result.attachments.some(att => att?.status !== 'attached')) {
           throw new StateStoreError(reply.code || 'resume-unconfirmed', reply.message || `Agenda worker "${workerId}" did not resume with its Venues`);
@@ -1913,6 +1923,18 @@ export function createControlPlane({
             if (sess.status === 'closed') {
               throw new StateStoreError('conflict', `Session "${sid}" is closed (terminal) and cannot be resumed; start a new session instead`);
             }
+            if (authority !== agendaContinuationAuthority) {
+              const assignment = getAgendaScheduler?.()?.getWorkerAssignment(sid);
+              const settlementRecovery = params.recoverForSettlement === true && sess.status === 'suspended'
+                && sess.retirementNeedsSettlement === true && assignment?.status === 'running'
+                && !assignment.resumePending && !assignment.transitioning
+                && params.targetHostId === undefined && params.venueIds === undefined
+                && typeof store.listClaims === 'function' && store.listClaims({ sessionId: sid }).some(needsClaimSettlement);
+              if (assignment && !settlementRecovery) {
+                throw new StateStoreError('agenda-continuation-required',
+                  `Session "${sid}" belongs to a live Agenda assignment; resume it through the Agenda scheduler`);
+              }
+            }
             const sourceHostId = typeof sess.metadata?.hostId === 'string' ? sess.metadata.hostId.trim() : null;
             const pendingTargetHostId = typeof sess.metadata?.pendingMigrationTargetHostId === 'string' && sess.metadata.pendingMigrationTargetHostId.trim()
               ? sess.metadata.pendingMigrationTargetHostId.trim()
@@ -2067,7 +2089,7 @@ export function createControlPlane({
               request: {
                 op: 'session.resume',
                 sessionId: sid,
-                recoverPendingClose: migrating || sess.metadata?.retirementNeedsSettlement === true,
+                recoverPendingClose: migrating || sess.retirementNeedsSettlement === true,
               },
               timeoutMs: 10_000,
             });
@@ -2087,7 +2109,6 @@ export function createControlPlane({
               migrationStateTransferred: false,
               migrationTransferId: null,
               hostSuspended: false,
-              retirementNeedsSettlement: false,
               ...(migrating ? {
                 hostId: hostRec.hostId,
                 computeId: hostRec.computeId || hostRec.hostId,
@@ -2102,7 +2123,7 @@ export function createControlPlane({
             };
             const updatedSess = migrating
               ? store.migrateSessionHost(sid, { status: 'active', machineId: hostRec.machineId, metadata: resumedMeta })
-              : store.updateSessionStatus(sid, { status: 'active', metadata: resumedMeta });
+              : store.updateSessionStatus(sid, { status: 'active', retirementNeedsSettlement: false, metadata: resumedMeta });
 
             const shouldReattach = params.reattachVenues !== false;
             const savedSpecsMap = new Map();
@@ -2233,9 +2254,7 @@ export function createControlPlane({
               const currentOpen = typeof store.listClaims === 'function'
                 ? store.listClaims({ sessionId: sid }).filter(c => c.status === 'active' || c.status === 'requires-settlement')
                 : [];
-              const blocking = currentOpen.filter(
-                c => c.dirtyState === 'dirty' || c.dirtyState === 'ahead' || c.status === 'requires-settlement',
-              );
+              const blocking = currentOpen.filter(needsClaimSettlement);
               if (blocking.length > 0 && !force) {
                 const labels = blocking.map(c => `${c.claimId} (${c.repo || c.resourceId}: ${c.dirtyState})`).join(', ');
                 throw new StateStoreError(
@@ -2362,9 +2381,7 @@ export function createControlPlane({
               openClaimsAfterDrain = checkBlockingClaims();
             } catch (error) {
               if (error.code !== 'requires-settlement' || !hostClosed) throw error;
-              store.updateSessionStatus(sid, { status: 'suspended', metadata: {
-                retirementNeedsSettlement: true,
-              } });
+              store.updateSessionStatus(sid, { status: 'suspended', retirementNeedsSettlement: true });
               throw error;
             }
             const releaseClean = params.releaseCleanClaims !== false;
@@ -2376,6 +2393,7 @@ export function createControlPlane({
             const closedSess = store.updateSessionStatus(sid, {
               status: 'closed',
               hostCloseConfirmed: requireHostConfirmation,
+              retirementNeedsSettlement: false,
               metadata: {
                 ...(latestSess.metadata || {}),
                 pendingMigrationTargetHostId: null,
