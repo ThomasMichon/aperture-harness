@@ -923,8 +923,74 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     const start = bad.indexOf(Buffer.from(header.authTagB64));
     bad[start] = bad[start] === 65 ? 66 : 65;
     await assert.rejects(shipBackupToSinks({ ...options, envelope: bad }), /authenticate/iu);
+    const unkeyed = { archiveId, sinks: [{ dir }] };
+    await assert.rejects(shipBackupToSinks({ ...unkeyed, envelope: bad }), /without archive authentication/iu);
+    assert.equal((await shipBackupToSinks({ ...unkeyed, envelope }))[0].destination, first.destination);
     assert.deepEqual(readFileSync(first.destination), envelope);
     assert.deepEqual(readdirSync(dir), ['retry.apbk']);
+  });
+
+  test('[os-boundary] custom uploaders receive only the bytes that passed archive verification', async () => {
+    const dir = makeTmp('sink-upload-integrity-');
+    const archiveId = 'upload';
+    const backupKey = randomBytes(32);
+    const { envelope, header } = encryptBackupEnvelope({}, { archiveId, backupKey });
+    let uploads = 0;
+    const uploadFn = async ({ envelope: data, openStream }) => {
+      const chunks = [];
+      if (openStream) for await (const chunk of openStream()) chunks.push(chunk);
+      assert.deepEqual(data || Buffer.concat(chunks), envelope);
+      uploads++;
+    };
+    const objectSink = { kind: 'object-store', uploadFn };
+    const customSink = { kind: 'custom', uploadFn };
+    const bad = Buffer.from(envelope);
+    const start = bad.indexOf(Buffer.from(header.authTagB64));
+    bad[start] = bad[start] === 65 ? 66 : 65;
+    await assert.rejects(shipBackupToSinks({ archiveId, backupKey, envelope: bad, sinks: [objectSink] }), /authenticate/iu);
+    await assert.rejects(shipBackupToSinks({
+      archiveId, envelope: envelope.subarray(0, -1), sinks: [customSink],
+    }), /checksum mismatch/iu);
+    assert.equal(uploads, 0);
+    const envelopePath = join(dir, 'source.apbk');
+    writeFileSync(envelopePath, envelope);
+    await shipBackupToSinks({
+      archiveId, envelopePath, sinks: [customSink],
+      resolveBackupKey: () => {
+        writeFileSync(envelopePath, bad);
+        return backupKey;
+      },
+    });
+    await shipBackupToSinks({ archiveId, envelope, sinks: [objectSink], backupKey });
+    assert.equal(uploads, 2);
+  });
+
+  test('[os-boundary] retention preserves an explicit output inside its sink for later uploads', async () => {
+    const dir = makeTmp('sink-output-retention-');
+    const backupKey = randomBytes(32);
+    const oldTime = Date.parse('2026-01-01T00:00:00Z');
+    const newTime = Date.parse('2026-01-02T00:00:00Z');
+    const outputPath = join(dir, 'requested.apbk');
+    const newer = encryptBackupEnvelope({}, { archiveId: 'newer', backupKey, createdAt: new Date(newTime).toISOString() });
+    writeFileSync(join(dir, 'newer.apbk'), newer.envelope);
+    const result = await createWholeSystemBackup({
+      backupKey, outputPath, nowMs: oldTime, tier1: { snapshot: { schemaVersion: 1 } },
+      sinks: [{ dir, maxArchives: 1 }, { kind: 'object-store', async uploadFn({ openStream }) {
+        for await (const _ of openStream()) { /* Drain the verified archive. */ }
+        return { uploaded: true };
+      } }],
+    });
+    assert.equal(result.outputPath, outputPath);
+    assert.deepEqual(readdirSync(dir).sort(), ['newer.apbk', 'requested.apbk']);
+    assert.equal(result.sinks[0].prunedIncoming, true);
+    assert.deepEqual(result.sinks[1].receipt, { uploaded: true });
+
+    // The same protection applies when the file is already at the final same-ID sink path.
+    await shipBackupToSinks({
+      archiveId: 'requested', envelopePath: outputPath, backupKey, nowMs: newTime + 86_400_000,
+      sinks: [{ dir, maxAgeDays: 1 }],
+    });
+    assert.equal(existsSync(outputPath), true);
   });
 
   test('[os-boundary] corrupt newer archives cannot evict complete backups, and unlimited sinks skip existing archives', async (t) => {
@@ -1244,6 +1310,36 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
       assert.equal(denied.code, 'recovery-paused');
       assert.equal(dispatchStateRpc(live, request, { ...actor, roles: ['admin'] }).ok, true);
     } finally { live.close(); }
+  });
+
+  test('[os-boundary] open PRs without a saved head SHA block unattended replay until explicitly overridden', async () => {
+    const dir = makeTmp('restore-missing-forge-head-');
+    const backupKey = randomBytes(32);
+    const tasks = Object.fromEntries([1, 2, 3].map(prNumber => [`task-${prNumber}`, {
+      taskId: `task-${prNumber}`, kind: 'review', status: 'queued', payload: { repo: 'example/app', prNumber },
+    }]));
+    const { envelope } = await createWholeSystemBackup({ backupKey, tier1: { snapshot: { schemaVersion: 1, tasks } } });
+    const { paths } = await restoreWholeSystemBackup({ archiveBuffer: envelope, backupKey, targetDir: join(dir, 'restored') });
+    const options = { recoveryStatePath: paths.recoveryStatePath };
+    const reconciled = await reconcileRestoredGateway({
+      ...options,
+      verifyPriorGatewayFenced: async () => ({ stoppedOrFenced: true, grantsRevoked: true }),
+      probeForgeState: async ({ prNumber }) => [
+        { state: 'open', headSha: 'aaa111' }, { state: 'open' }, { state: 'merged' },
+      ][prNumber - 1],
+    });
+    assert.deepEqual(reconciled.recoveryState.externalRefs.map(ref => ref.status), [
+      'ambiguous-delta', 'ambiguous-delta', 'skipped-already-merged',
+    ]);
+    assert.deepEqual(reconciled.unresolvedDeltas.map(delta => delta.kind), [
+      'forge-head-baseline-missing', 'forge-head-baseline-missing',
+    ]);
+    await assert.rejects(resumeRestoredAutonomy(options), /unresolved post-backup delta/iu);
+    const resumed = await resumeRestoredAutonomy({
+      ...options, operatorOverrides: reconciled.unresolvedDeltas.map(delta => delta.deltaId),
+    });
+    assert.equal(resumed.unpausedTasks, 2);
+    assert.equal(resumed.skippedMergedTasks, 1);
   });
 
   test('[os-boundary] rejects a different recovery epoch at the same incarnation and write-blocks restored newer records', async () => {

@@ -4,8 +4,8 @@ import { rename } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes, randomInt, randomUUID } from 'node:crypto';
 import {
-  chmodSync, closeSync, copyFileSync, createReadStream, existsSync, fsyncSync, mkdirSync, mkdtempSync,
-  openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync,
+  chmodSync, closeSync, copyFileSync, createReadStream, existsSync, fsyncSync, linkSync, mkdirSync, mkdtempSync,
+  openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync,
 } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -518,10 +518,11 @@ export function inspectBackupFileHeader(path) {
   } finally { closeSync(fd); }
 }
 
-function verifiedCiphertext(path, { header, headerEnd } = inspectBackupFileHeader(path), decipher = null) {
-  const payload = fileSource(path, headerEnd, statSync(path).size - headerEnd);
+function verifiedCiphertext(source, { header, headerEnd, ciphertext }, decipher = null) {
+  const payload = ciphertext || fileSource(source, headerEnd, statSync(source).size - headerEnd);
+  const size = Buffer.isBuffer(payload) ? payload.length : payload.size;
   const limit = header.formatVersion === PACKED_VERSION ? MAX_PACKED_BYTES : MAX_ARCHIVE_PAYLOAD_BYTES;
-  if (payload.size <= 0 || payload.size > limit || payload.size !== header.ciphertextBytes) {
+  if (size <= 0 || size > limit || size !== header.ciphertextBytes) {
     throw new Error('Backup archive ciphertext checksum mismatch (corrupt or truncated archive)');
   }
   const hash = createHash('sha256');
@@ -532,15 +533,22 @@ function verifiedCiphertext(path, { header, headerEnd } = inspectBackupFileHeade
   decipher?.final();
 }
 
+function backupCryptoParameters(header) {
+  const fields = [['saltB64', 32], ['ivB64', 12], ['authTagB64', 16]];
+  return fields.map(([field, length]) => {
+    const value = header[field];
+    const bytes = typeof value === 'string' && Buffer.from(value, 'base64');
+    if (!bytes || bytes.length !== length || bytes.toString('base64') !== value) {
+      throw new Error('Invalid cryptographic parameters in backup archive header');
+    }
+    return bytes;
+  });
+}
+
 async function createBackupDecipher(header, { backupKey = null, resolveBackupKey = null }) {
   const rawKey = typeof resolveBackupKey === 'function' ? await resolveBackupKey(header.keyId) : backupKey;
   const masterKey = normalizeBackupKey(rawKey);
-  const salt = Buffer.from(header.saltB64, 'base64');
-  const iv = Buffer.from(header.ivB64, 'base64');
-  const authTag = Buffer.from(header.authTagB64, 'base64');
-  if (salt.length !== 32 || iv.length !== 12 || authTag.length !== 16) {
-    throw new Error('Invalid cryptographic parameters in backup archive header');
-  }
+  const [salt, iv, authTag] = backupCryptoParameters(header);
 
   const aadHeader = {
     formatVersion: header.formatVersion,
@@ -1300,7 +1308,7 @@ export async function shipBackupToSinks({
   sinks = [],
   nowMs = Date.now(),
 } = {}) {
-  const source = envelopePath ? fileSource(resolve(envelopePath)) : Buffer.isBuffer(envelope) ? envelope : null;
+  const source = envelopePath ? fileSource(resolve(envelopePath)) : Buffer.isBuffer(envelope) ? Buffer.from(envelope) : null;
   if (!source || !(Buffer.isBuffer(source) ? source.length : source.size)) {
     throw new Error('shipBackupToSinks requires a non-empty encrypted archive');
   }
@@ -1319,6 +1327,21 @@ export async function shipBackupToSinks({
     return createBackupDecipher(header, { backupKey: hasResolver ? await keyCache.get(header.keyId) : backupKey });
   };
   const canAuthenticate = backupKey !== null || hasResolver;
+  const pathKey = path => process.platform === 'win32' ? path.toLowerCase() : path;
+  const protectedPaths = envelopePath ? new Set([pathKey(source.file), pathKey(realpathSync.native(source.file))]) : null;
+  const verifyIncoming = async archive => {
+    const isBuffer = Buffer.isBuffer(archive);
+    if (describeSource(isBuffer ? archive : fileSource(archive)).sha256 !== expectedSha) {
+      throw new Error('Off-host sink archive checksum mismatch');
+    }
+    const inspected = isBuffer ? inspectBackupEnvelopeHeader(archive) : inspectBackupFileHeader(archive);
+    assertSafeArchiveId(inspected.header.archiveId);
+    assertValidKeyId(inspected.header.keyId);
+    if (!Number.isFinite(Date.parse(inspected.header.createdAt))) throw new Error('Invalid backup archive creation time');
+    const decipher = canAuthenticate ? await getDecipher(inspected.header) : null;
+    if (!decipher) backupCryptoParameters(inspected.header);
+    verifiedCiphertext(archive, inspected, decipher);
+  };
 
   for (const sink of sinks) {
     if (!sink || typeof sink !== 'object') continue;
@@ -1338,13 +1361,19 @@ export async function shipBackupToSinks({
       const part = `${destPath}.part-${randomUUID()}`;
       try {
         writeSource(part, source);
-        if (describeSource(fileSource(part)).sha256 !== expectedSha) {
-          throw new Error(`Off-host sink checksum mismatch after write to ${destPath}`);
+        await verifyIncoming(part);
+        if (canAuthenticate) {
+          renameSync(part, destPath);
+        } else {
+          try {
+            linkSync(part, destPath);
+          } catch (err) {
+            if (err.code !== 'EEXIST') throw err;
+            if (describeSource(fileSource(destPath)).sha256 !== expectedSha) {
+              throw new Error(`Refusing to replace different bytes at "${destPath}" without archive authentication`);
+            }
+          }
         }
-        const incoming = inspectBackupFileHeader(part);
-        const decipher = canAuthenticate ? await getDecipher(incoming.header) : null;
-        verifiedCiphertext(part, incoming, decipher);
-        renameSync(part, destPath);
       } finally {
         rmSync(part, { force: true });
       }
@@ -1379,6 +1408,7 @@ export async function shipBackupToSinks({
         const overAge = ageCutoffMs !== null && f.createdMs < ageCutoffMs;
         if (overCount || overAge) {
           try {
+            if (protectedPaths && (protectedPaths.has(pathKey(f.full)) || protectedPaths.has(pathKey(realpathSync.native(f.full))))) continue;
             rmSync(f.full, { force: true });
             pruned.push(f.name);
           } catch {}
@@ -1398,16 +1428,26 @@ export async function shipBackupToSinks({
       if (typeof sink.uploadFn !== 'function') {
         throw new Error(`Backup sink (${kind}) requires an uploadFn({ archiveId, fileName, openStream, sha256, createdAt })`);
       }
-      const receipt = await sink.uploadFn({
-        archiveId: safeId,
-        fileName: `${safeId}.apbk`,
-        envelope,
-        ...(envelopePath ? { envelopePath, openStream: () => createReadStream(envelopePath) } : {}),
-        sizeBytes: size,
-        sha256: expectedSha,
-        createdAt,
-      });
-      results.push({ kind, sha256: expectedSha, bytes: size, receipt: receipt ?? { uploaded: true } });
+      // Snapshot file inputs before verification so the uploader cannot reopen an unverified source.
+      const stageDir = envelopePath ? mkdtempSync(join(tmpdir(), 'apbk-upload-')) : null;
+      try {
+        const staged = stageDir ? join(stageDir, `${safeId}.apbk`) : null;
+        if (staged) writeSource(staged, source);
+        const uploadBytes = staged || Buffer.from(source);
+        await verifyIncoming(uploadBytes);
+        const receipt = await sink.uploadFn({
+          archiveId: safeId,
+          fileName: `${safeId}.apbk`,
+          envelope: staged ? undefined : uploadBytes,
+          ...(staged ? { envelopePath: staged, openStream: () => createReadStream(staged) } : {}),
+          sizeBytes: size,
+          sha256: expectedSha,
+          createdAt,
+        });
+        results.push({ kind, sha256: expectedSha, bytes: size, receipt: receipt ?? { uploaded: true } });
+      } finally {
+        if (stageDir) rmSync(stageDir, { recursive: true, force: true });
+      }
     } else {
       throw new Error(`Unsupported backup sink kind: "${kind}"`);
     }
@@ -2902,7 +2942,17 @@ export async function reconcileRestoredGateway({
       } else if (live.state === 'closed') {
         ref.status = 'skipped-closed';
         ref.liveState = 'closed';
-      } else if (ref.expectedHeadSha && !live.headSha) {
+      } else if (typeof ref.expectedHeadSha !== 'string' || !ref.expectedHeadSha.trim()) {
+        ref.status = 'ambiguous-delta';
+        ref.liveState = 'open';
+        nextForgeDeltas.push({
+          deltaId: `forge:${ref.repo}#${ref.prNumber}`,
+          scope: 'forge',
+          kind: 'forge-head-baseline-missing',
+          itemId: ref.itemId,
+          detail: `Open PR ${ref.repo}#${ref.prNumber} has no archived head SHA for comparison`,
+        });
+      } else if (!live.headSha) {
         ref.status = 'ambiguous-delta';
         nextForgeDeltas.push({
           deltaId: `forge:${ref.repo}#${ref.prNumber}`,
@@ -2911,7 +2961,7 @@ export async function reconcileRestoredGateway({
           itemId: ref.itemId,
           detail: `PR ${ref.repo}#${ref.prNumber} live headSha unavailable to compare against expected ${ref.expectedHeadSha}`,
         });
-      } else if (ref.expectedHeadSha && live.headSha !== ref.expectedHeadSha) {
+      } else if (live.headSha !== ref.expectedHeadSha) {
         ref.status = 'ambiguous-delta';
         ref.liveHeadSha = live.headSha;
         nextForgeDeltas.push({
