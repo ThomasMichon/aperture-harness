@@ -21,14 +21,16 @@ const ALLOWED_OPERATIONS = new Set([
 const REVISION_REQUIRED_OPS = new Set(['git.push', 'pr.merge', 'pr.update']);
 const runningIntentIds = new Set();
 const EMBEDDED_HTTP_CREDENTIAL = /https?:\/\/[^/\s@]+@/iu;
-const WRITE_CREDENTIAL_FIELD = /^(?:auth(?:entication|orization)?|proxyauthorization|headers?|cookies?|credentials?|password|passwd|(?:client)?secret|apikey|privatekey)$/iu;
+const WRITE_CREDENTIAL_FIELD = /^(?:auth(?:entication|orization)?|proxyauthorization|headers?|cookies?|credentials?|password|passwd|(?:client)?secret|apikey|privatekey|pat)$/iu;
 const WRITE_CREDENTIAL_LITERAL = /\b(?:proxy-)?authorization\s*:\s*(?:basic|bearer)\s+\S|-----BEGIN [A-Z ]*PRIVATE KEY-----/iu;
 const WRITE_CREDENTIAL_URL_PARAM = /^(?:token|accesstoken|refreshtoken|apikey|key|password|passwd|pwd|secret|sig|signature|auth|authorization|pat|clientsecret|xamz(?:signature|credential|securitytoken)|xgoog(?:signature|credential))$/iu;
 
-function hasCredentialUrlParams(text) {
+function hasCredentialUrl(text) {
+  if (EMBEDDED_HTTP_CREDENTIAL.test(text)) return true;
   for (const match of text.replace(/&amp;/giu, '&').matchAll(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>]+/giu)) {
     let url;
     try { url = new URL(match[0]); } catch { continue; }
+    if (url.password) return true;
     const fragment = url.hash.slice(1);
     const parameters = [url.searchParams, new URLSearchParams(fragment)];
     if (fragment.includes('?')) parameters.push(new URLSearchParams(fragment.slice(fragment.indexOf('?') + 1)));
@@ -67,8 +69,7 @@ function serializeWritePayload(payload) {
   }
   const json = JSON.stringify(payload, (key, value) => {
     if (isCredentialName(key, WRITE_CREDENTIAL_FIELD)
-      || (typeof value === 'string' && (EMBEDDED_HTTP_CREDENTIAL.test(value)
-        || WRITE_CREDENTIAL_LITERAL.test(value) || hasCredentialUrlParams(value)))) {
+      || (typeof value === 'string' && (WRITE_CREDENTIAL_LITERAL.test(value) || hasCredentialUrl(value)))) {
       throw new Error('Broker payload must not contain authentication material');
     }
     return value;
@@ -120,7 +121,7 @@ function checkGitConfig(raw, cfgPath) {
         throw new Error(`Refusing workspace Git config includes: ${cfgPath}`);
       }
       const rewriteBase = (header[2] ?? header[3] ?? '').replace(/\\(.)/gu, '$1');
-      if (section === 'url' && (EMBEDDED_HTTP_CREDENTIAL.test(rewriteBase) || hasCredentialUrlParams(rewriteBase))) {
+      if (section === 'url' && hasCredentialUrl(rewriteBase)) {
         throw new Error(`Refusing workspace Git config with embedded remote credentials: ${cfgPath}`);
       }
       line = line.slice(header[0].length).trim();
@@ -129,7 +130,7 @@ function checkGitConfig(raw, cfgPath) {
     if (!entry) continue;
     const key = entry[1].toLowerCase();
     const value = (entry[2] ?? '').replace(/"/gu, '');
-    if ((key === 'url' || key === 'pushurl') && (EMBEDDED_HTTP_CREDENTIAL.test(value) || hasCredentialUrlParams(value))) {
+    if ((key === 'url' || key === 'pushurl') && hasCredentialUrl(value)) {
       throw new Error(`Refusing workspace Git config with embedded remote credentials: ${cfgPath}`);
     }
     if (section === 'credential' && key === 'helper' && !/^(?:"")?\s*(?:[#;].*)?$/u.test(entry[2] ?? '')) {

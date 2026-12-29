@@ -862,7 +862,11 @@ export function createWorktreeAllocator({
   async function rehydrateVenueImpl(req) {
     const venueId = typeof req?.venueId === 'string' ? req.venueId.trim() : '';
     if (!venueId) return null;
-    if (managedVenues.has(venueId)) return managedVenues.get(venueId);
+    const managed = managedVenues.get(venueId);
+    if (managed?.finishProvisioning) {
+      throw new StateStoreError('venue-unsettled', 'Venue provisioning boundary has not been verified stopped');
+    }
+    if (managed) return managed;
     if (inFlightRehydrations.has(venueId)) return inFlightRehydrations.get(venueId);
 
     const declared = resolveSource({ sourceId: req.sourceId, repo: req.repo });
@@ -1086,6 +1090,15 @@ export function createWorktreeAllocator({
       let custody = null;
       let runtime = null;
       let status = {};
+      const finishProvisioning = async () => {
+        if (provisioningBoundary) {
+          await provisioningBoundary.terminateAll();
+          if (provisioningBoundary.verifyStopped().stopped !== true) {
+            throw new Error('Venue provisioning boundary has not been verified stopped');
+          }
+        }
+        hostLockManager.releaseReservation(reservation);
+      };
       try {
         if (sourceKind === 'worktree-root') {
           assertWorkspaceGitConfigSafe(repoPath);
@@ -1146,17 +1159,12 @@ export function createWorktreeAllocator({
             else await cleanup?.();
           } catch {}
         }
-        throw err;
-      } finally {
-        let settled = !provisioningBoundary;
         try {
-          if (provisioningBoundary) {
-            await provisioningBoundary.terminateAll();
-            settled = provisioningBoundary.verifyStopped().stopped === true;
-          }
-        } finally {
-          hostLockManager.releaseReservation(reservation, { settled });
+          await finishProvisioning();
+        } catch {
+          hostLockManager.releaseReservation(reservation, { settled: false });
         }
+        throw err;
       }
 
       const record = {
@@ -1174,6 +1182,14 @@ export function createWorktreeAllocator({
         tools: Array.isArray(status.tools) ? status.tools : (Array.isArray(runtime.tools) ? runtime.tools : []),
         runtime,
       };
+      try {
+        await finishProvisioning();
+      } catch (err) {
+        // The runtime has started, but neither custody nor the reservation may be released yet.
+        record.finishProvisioning = finishProvisioning;
+        managedVenues.set(venueId, record);
+        throw err;
+      }
       managedVenues.set(venueId, record);
 
       const response = {
@@ -1216,6 +1232,15 @@ export function createWorktreeAllocator({
   function setVenueRouting({ service, role }) {
     if (typeof service === 'string' && service.trim()) activeVenueService = service.trim();
     if (typeof role === 'string' && role.trim()) activeVenueRole = role.trim();
+  }
+
+  async function stopManagedVenue(entry) {
+    if (typeof entry.runtime?.dispose === 'function') await entry.runtime.dispose();
+    await entry.processBoundary.terminateAll();
+    if (entry.finishProvisioning) {
+      await entry.finishProvisioning();
+      entry.finishProvisioning = null;
+    }
   }
 
   async function handleAllocatorRpc(req) {
@@ -1269,7 +1294,7 @@ export function createWorktreeAllocator({
       if (req.op === 'allocator.undrain') {
         allocatorDraining = false;
         for (const entry of managedVenues.values()) {
-          if (typeof entry.runtime?.resumeAdmission === 'function') entry.runtime.resumeAdmission();
+          if (!entry.finishProvisioning && typeof entry.runtime?.resumeAdmission === 'function') entry.runtime.resumeAdmission();
         }
         return { ok: true, machineId, draining: false };
       }
@@ -1277,9 +1302,7 @@ export function createWorktreeAllocator({
         const entry = managedVenues.get(req.venueId);
         if (!entry) return { ok: false, code: 'not-found', message: `Managed venue not found: ${req.venueId}` };
         // Require verified runtime disposal AND whole-boundary OS process termination before releasing custody!
-        if (typeof entry.runtime?.dispose === 'function') {
-          await entry.runtime.dispose();
-        }
+        await stopManagedVenue(entry);
         await releaseWorkspaceCustody(entry.custody, entry.processBoundary, 'process-tree-exit');
         managedVenues.delete(req.venueId);
         return { ok: true, venueId: req.venueId, disposed: true };
@@ -1333,8 +1356,7 @@ export function createWorktreeAllocator({
           hostLockManager.assertTransferAllowed(canonicalTargetKey, expectedOldToken, { managedLocally: Boolean(entry) });
         }
         if (entry) {
-          if (typeof entry.runtime?.dispose === 'function') await entry.runtime.dispose();
-          await entry.processBoundary.terminateAll();
+          await stopManagedVenue(entry);
           settledProof = entry.processBoundary.verifyStopped({
             containmentToken: entry.custody.containmentToken,
             authorityIncarnation: entry.custody.authorityIncarnation,
@@ -1406,6 +1428,9 @@ export function createWorktreeAllocator({
           return { ok: true, venueId: req.venueId, sessionId: req.sessionId, detached: true, alreadyUnloaded: true };
         }
         return { ok: false, code: 'not-found', message: `Managed venue not found on ${machineId}: ${req.venueId}` };
+      }
+      if (entry.finishProvisioning && req.op !== 'venue.detach') {
+        return { ok: false, code: 'venue-unsettled', message: 'Venue provisioning boundary has not been verified stopped' };
       }
       if (req.op === 'status') {
         const st = typeof entry.runtime?.status === 'function' ? await entry.runtime.status() : {};
@@ -1588,9 +1613,9 @@ export function createWorktreeAllocator({
       const stillValid = makeCustodyValidator(entry.custody)();
       // Check per-custody validity (token-bound!) rather than raw resourceKey so a delayed sync reply
       // for a previous owner on the same workspace never terminates a newly acquired replacement Venue!
-      if (!stillValid) {
+      if (!stillValid || entry.finishProvisioning) {
         try {
-          if (typeof entry.runtime?.dispose === 'function') await entry.runtime.dispose();
+          await stopManagedVenue(entry);
           await releaseWorkspaceCustody(entry.custody, entry.processBoundary, 'process-tree-exit');
           managedVenues.delete(entry.venueId);
           terminatedVenues.push(entry.venueId);
@@ -1631,20 +1656,11 @@ export function createWorktreeAllocator({
   async function disposeAdmittedVenues() {
     await Promise.allSettled([...pendingWork]);
     for (const entry of [...managedVenues.values()]) {
-      let stopped = false;
       try {
-        if (typeof entry.runtime?.dispose === 'function') await entry.runtime.dispose();
-        await entry.processBoundary.terminateAll();
-        stopped = true;
-      } catch {
-        stopped = false;
-      }
-      if (stopped) {
-        try {
-          await releaseWorkspaceCustody(entry.custody, entry.processBoundary, 'process-tree-exit');
-          managedVenues.delete(entry.venueId);
-        } catch {}
-      }
+        await stopManagedVenue(entry);
+        await releaseWorkspaceCustody(entry.custody, entry.processBoundary, 'process-tree-exit');
+        managedVenues.delete(entry.venueId);
+      } catch {}
     }
   }
 

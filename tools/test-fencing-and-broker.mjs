@@ -368,7 +368,7 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
       assert.equal(reconciled.status, 'not-applied');
       assert.deepEqual(reconciled.payload, comment);
 
-      for (const key of ['access_token', 'client_secret', 'clientSecret', 'auth_token', 'authToken', 'oauth_token', 'oauthToken', 'providerToken']) {
+      for (const key of ['access_token', 'client_secret', 'clientSecret', 'auth_token', 'authToken', 'oauth_token', 'oauthToken', 'providerToken', 'pat']) {
         await assert.rejects(broker.submitExternalWrite({
           grantId: grant.grantId, actor: 'worker-1', idempotencyKey: 'reject-secret',
           target: { repo: 'example/repo' }, operation: 'pr.comment',
@@ -378,6 +378,8 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
       }
       assert.equal(broker.listIntents().some(i => i.idempotencyKey === 'reject-secret'), false);
       for (const url of [
+        'ftp://example-user:example-value@example.org/file',
+        'git+ssh://example-user:example%2Dvalue@example.org/repo.git',
         'https://forge.example.org/api?format=json&%61ccess_token=example-value',
         'https://forge.example.org/#token=example-value',
         'https://forge.example.org/#/callback?client_secret=example-value',
@@ -817,6 +819,68 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
     }
   });
 
+  for (const failure of ['termination', 'stop verification']) {
+    test(`[os-boundary] failed provisioning ${failure} retains the runtime for shutdown`, async () => {
+      const dir = makeTmp('fence-provision-finalize-');
+      const repo = join(dir, 'repo');
+      const worktreesRoot = join(dir, 'worktrees');
+      const hostFenceDir = join(dir, 'locks');
+      mkdirSync(repo);
+      let attempts = 0;
+      let disposed = 0;
+      let launched;
+      const allocator = createWorktreeAllocator({
+        worktreesRoot, hostFenceDir,
+        sources: [{ sourceId: 'repo', repo: 'example/repo', kind: 'worktree-root', path: repo }],
+        async gitRunner(args) {
+          assert.ok(args.includes('add'));
+          mkdirSync(args.at(-2));
+          return { status: 0 };
+        },
+        createProvisioningBoundary: () => ({
+          boundaryId: 'provision-boundary',
+          async terminateAll() {
+            attempts += 1;
+            if (attempts === 1 && failure === 'termination') throw new Error('provisioning termination failed');
+          },
+          verifyStopped: () => ({ stopped: failure !== 'stop verification' || attempts > 1 }),
+        }),
+        async launchVenue(details) {
+          launched = details;
+          return {
+            async dispose() { disposed += 1; },
+            async attach() { assert.fail('Unsettled Venue must not admit attachments'); },
+          };
+        },
+      });
+      const peer = createHostWorkspaceLockManager({ hostFenceDir });
+      try {
+        const reply = await allocator.handleAllocatorRpc({ op: 'venue.provision', sourceId: 'repo' });
+        assert.equal(reply.ok, false);
+        assert.match(reply.message, /provisioning (?:termination failed|boundary has not been verified stopped)/u);
+        assert.ok(allocator.managedVenues.has(launched.venueId));
+        assert.equal(allocator.resourceFence.getCustody(launched.custody.resourceKey).state, 'active');
+        assert.equal((await allocator.handleVenueRpc({
+          op: 'venue.attach', venueId: launched.venueId,
+        })).code, 'venue-unsettled');
+        assert.throws(() => peer.acquire(launched.custody.resourceKey, 'peer-worker', 'ct-peer'), /overlaps a workspace/u);
+        await allocator.disposeAll({
+          beforeClose() {
+            assert.equal(disposed, 1);
+            assert.equal(allocator.resourceFence.getCustody(launched.custody.resourceKey).state, 'released');
+          },
+        });
+        assert.equal(attempts, 2);
+        assert.equal(allocator.managedVenues.size, 0);
+        peer.acquire(launched.custody.resourceKey, 'peer-worker', 'ct-peer');
+        peer.release(launched.custody.resourceKey, 'ct-peer');
+      } finally {
+        peer.close();
+        await allocator.disposeAll();
+      }
+    });
+  }
+
   test('allocator rejects executable filters from a bare Git source before running any Git command', async () => {
     const dir = makeTmp('fence-bare-source-');
     const anchor = join(dir, 'bare');
@@ -877,6 +941,8 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
     mkdirSync(join(workspace, '.git'));
     const config = join(workspace, '.git', 'config');
     for (const text of [
+      '[remote "origin"]\n url = "ftp://example-user:example-value@example.org/repo.git"\n',
+      '[url "git+ssh://example-user:example%2Dvalue@example.org/repo.git"]\n insteadOf = repo:\n',
       '[remote "origin"]\n url = "https://forge.example.org/repo.git?%61ccess_token=example-value"\n',
       '[remote "origin"]\n pushurl = https://forge.example.org/repo.git#token=example-value\n',
       '[url "https://forge.example.org/repo.git?sig=example-value"]\n insteadOf = repo:\n',
@@ -888,6 +954,8 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
       assert.throws(() => buildWorkerCredentialEnv({}, { workspaceDir: workspace }), /embedded remote credentials/u);
     }
     writeFileSync(config, '[remote "origin"]\n url = "https://forge.example.org/repo.git?format=json"\n');
+    assert.doesNotThrow(() => buildWorkerCredentialEnv({}, { workspaceDir: workspace }));
+    writeFileSync(config, '[remote "origin"]\n url = "ssh://git@example.org/repo.git"\n');
     assert.doesNotThrow(() => buildWorkerCredentialEnv({}, { workspaceDir: workspace }));
   });
 
