@@ -902,6 +902,7 @@ export function createControlPlane({
   }
 
   const activeDispatches = new Set();
+  const shutdownController = new AbortController();
   let controlDraining = false;
 
   async function dispatch(request, actor) {
@@ -923,10 +924,29 @@ export function createControlPlane({
     }
   }
 
-  async function drain() {
+  async function drain({ timeoutMs = 5000 } = {}) {
     controlDraining = true;
+    const deadline = Date.now() + Math.max(50, Number(timeoutMs || 5000));
     while (activeDispatches.size > 0) {
-      await Promise.allSettled([...activeDispatches]);
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        try { shutdownController.abort(new Error('Gateway control plane drain timed out')); } catch {}
+        break;
+      }
+      let timer;
+      const timeoutPromise = new Promise(resolve => {
+        timer = setTimeout(resolve, remaining);
+        timer.unref();
+      });
+      await Promise.race([Promise.allSettled([...activeDispatches]), timeoutPromise]);
+      clearTimeout(timer);
+    }
+    // Durably settle any unfinished pending broker writes as outcome-unknown BEFORE SQLite closes!
+    if (activeDispatches.size > 0 && typeof getWriteBroker === 'function') {
+      const broker = getWriteBroker();
+      if (broker && typeof broker.recoverAbandonedPendingWrites === 'function') {
+        try { broker.recoverAbandonedPendingWrites({ maxAgeMs: 0 }); } catch {}
+      }
     }
   }
 

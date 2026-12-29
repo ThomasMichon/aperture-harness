@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import {
-  closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync,
+  closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync,
 } from 'node:fs';
 import { homedir, hostname, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
@@ -158,15 +158,23 @@ export function defaultHostFenceDir() {
 }
 
 function deriveHostPhysicalLockKey(resourceKey) {
-  // Strip logical Gateway `machineId` from `<kind>:<machineId>:<canonicalTarget>` so an allocator
-  // (`<host>-allocator`) and a standalone Venue (`<host>-venue`) on the same OS host ALWAYS hash
-  // to the exact same host lockfile for the same canonical workspace!
+  // Strip logical Gateway `machineId` from `<kind>:<machineId>:<canonicalTarget>` AND resolve the
+  // underlying OS filesystem `(dev, ino)` identity when the target exists on disk so two containers
+  // bind-mounting the same host repository at different mount paths hash to the exact same host lock!
   const raw = String(resourceKey || '').trim();
   const c1 = raw.indexOf(':');
   const c2 = c1 !== -1 ? raw.indexOf(':', c1 + 1) : -1;
   if (c1 !== -1 && c2 !== -1) {
     const kind = raw.slice(0, c1).toLowerCase();
     const target = raw.slice(c2 + 1);
+    if (target && existsSync(target)) {
+      try {
+        const st = statSync(target, { bigint: true });
+        if (st.dev !== undefined && st.ino !== undefined && (st.dev !== 0n || st.ino !== 0n)) {
+          return `${kind}:fs:${st.dev.toString()}:${st.ino.toString()}`;
+        }
+      } catch {}
+    }
     const normTarget = process.platform === 'win32' ? target.toLowerCase() : target;
     return `${kind}:${normTarget}`;
   }
@@ -216,7 +224,6 @@ export function createHostWorkspaceLockManager({
     const txPath = `${lockPath}.tx.lock`;
     const txToken = randomUUID();
     const deadline = Date.now() + 5000;
-    const staleGuardMs = 2000;
     const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
     let acquired = false;
     while (!acquired) {
@@ -226,26 +233,7 @@ export function createHostWorkspaceLockManager({
         acquired = true;
       } catch (err) {
         if (err?.code !== 'EEXIST') throw err;
-        // Safe atomic recovery for an abandoned crash-left `.tx.lock` guard: ONLY reclaim via atomic
-        // rename when the recorded guard holder PID is dead AND the guard has aged past staleGuardMs,
-        // retaining the actual workspace custody lock untouched until verified settlement!
-        const { holder } = readHostLock(txPath);
-        const isDeadAbandoned = Boolean(
-          holder
-          && Number.isInteger(holder.pid)
-          && holder.pid !== process.pid
-          && !isHostPidAlive(holder.pid)
-          && Number.isFinite(holder.at)
-          && (Date.now() - holder.at) >= staleGuardMs,
-        );
-        if (isDeadAbandoned) {
-          const reclaimedPath = `${txPath}.reclaimed.${process.pid}.${txToken}`;
-          try {
-            renameSync(txPath, reclaimedPath);
-            try { rmSync(reclaimedPath, { force: true }); } catch {}
-            continue;
-          } catch { /* Another process reclaimed or released it concurrently; retry normally. */ }
-        }
+        // Fail closed rather than unconditionally renaming/unlinking a guard whose owner may have changed!
         if (Date.now() >= deadline) {
           throw new StateStoreError('custody-conflict', `Timed out serializing host workspace lock mutation for "${lockPath}" (guard "${txPath}" remains held)`);
         }
@@ -255,7 +243,6 @@ export function createHostWorkspaceLockManager({
     try {
       return fn();
     } finally {
-      // Remove `.tx.lock` ONLY if we still own the exact guard token so we never delete a replacement guard.
       try {
         const { holder } = readHostLock(txPath);
         if (!holder || holder.token === txToken) {
@@ -918,6 +905,13 @@ export function createWorktreeAllocator({
         return { ok: true, ...activeFence.reportMachineDisconnect(req.machineId || machineId, req.graceMs !== undefined ? { graceMs: req.graceMs } : {}) };
       }
       if (req.op === 'custody.takeover') {
+        // Validate takeover inputs BEFORE disposing any live managed Venue or mutating custody!
+        if (typeof req.operatorId !== 'string' || !req.operatorId.trim()) {
+          throw new StateStoreError('invalid-input', 'custody.takeover requires a non-empty operatorId');
+        }
+        if (req.ttlMs !== undefined && (!Number.isFinite(Number(req.ttlMs)) || Number(req.ttlMs) <= 0)) {
+          throw new StateStoreError('invalid-input', `Invalid custody.takeover ttlMs: "${String(req.ttlMs)}"`);
+        }
         const entry = req.venueId ? managedVenues.get(req.venueId) : null;
         let settledProof = req.settledProof;
         const targetResource = entry?.custody?.resourceKey || req.resource;
@@ -942,13 +936,18 @@ export function createWorktreeAllocator({
             processGroupId: entry.custody.processGroupId,
             method: 'operator-settled',
           });
-          managedVenues.delete(entry.venueId);
+        }
+        // Durably queue the old resource's verified release proof BEFORE replacing custody (for BOTH
+        // managed-Venue and resource-based takeovers) so the Hub always settles the prior token!
+        const releaseKey = entry?.custody?.resourceKey || existingCur?.resourceKey || null;
+        if (releaseKey && settledProof && settledProof.stopped === true) {
+          queueHubRelease(releaseKey, settledProof);
         }
         const res = activeFence.operatorTakeover({
           resource: targetResource,
-          operatorId: req.operatorId,
+          operatorId: req.operatorId.trim(),
           settledProof,
-          ...(req.ttlMs !== undefined ? { ttlMs: req.ttlMs } : {}),
+          ...(req.ttlMs !== undefined ? { ttlMs: Number(req.ttlMs) } : {}),
         });
         if (res?.custody) {
           // Transfer host-wide lockfile to the operator's new custody token only after ownership/token checks pass.
@@ -960,8 +959,9 @@ export function createWorktreeAllocator({
             { managedLocally: Boolean(entry) },
           );
         }
-        if (entry?.custody && settledProof) {
-          queueHubRelease(entry.custody.resourceKey, settledProof);
+        // Forget the managed Venue ONLY AFTER custody takeover and host-lock transfer have both succeeded!
+        if (entry) {
+          managedVenues.delete(entry.venueId);
         }
         return { ok: true, ...res };
       }
@@ -1140,9 +1140,11 @@ export function createWorktreeAllocator({
     if (typeof syncFn !== 'function') {
       throw new Error('syncWithHubAuthority requires a syncFn callback');
     }
+    const canonicalMach = String(machineId || '').trim().toLowerCase();
     const activeEntries = activeFence.listCustody({ state: 'active', machineId });
     const sentTokensByResource = new Map(activeEntries.map(e => [e.resourceKey, e.containmentToken]));
-    const releasesToSend = readQueuedHubReleases();
+    const releasesToSend = readQueuedHubReleases()
+      .filter(r => String(r.resourceKey || '').split(':')[1]?.toLowerCase() === canonicalMach);
     const reply = await syncFn({
       machineId,
       custodyEntries: activeEntries,

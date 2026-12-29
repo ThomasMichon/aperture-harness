@@ -1879,7 +1879,7 @@ export function createGatewayHub({
           // Await ALL in-flight async Gateway control dispatches (including broker.write on closed streams)
           // BEFORE closing SQLite handles for resource fence, write broker, and artifact store!
           if (controlPlane && typeof controlPlane.drain === 'function') {
-            try { await controlPlane.drain(); } catch {}
+            try { await controlPlane.drain({ timeoutMs: 5000 }); } catch {}
           }
           if (ownsResourceFence && activeResourceFence) {
             try { activeResourceFence.close(); } catch (err) { if (!storeErr) storeErr = err; }

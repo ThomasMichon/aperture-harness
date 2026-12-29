@@ -369,9 +369,12 @@ export async function main(argv) {
     };
 
     const syncStandaloneWithHub = async () => {
+      const canonicalMach = String(effectiveMachineId || '').trim().toLowerCase();
       const activeEntries = standaloneCustody ? standaloneFence.listCustody({ state: 'active', machineId: effectiveMachineId }) : [];
       const sentTokens = new Map(activeEntries.map(e => [e.resourceKey, e.containmentToken]));
-      const queuedReleases = standaloneFence.listPendingHubReleases();
+      // Filter shared-DB pending releases strictly to this machine's canonical ID so other machines' proofs are never lost!
+      const queuedReleases = standaloneFence.listPendingHubReleases()
+        .filter(r => String(r.resourceKey || '').split(':')[1]?.toLowerCase() === canonicalMach);
       const reply = await controlClient.call('fence.sync', {
         machineId: effectiveMachineId,
         custodyEntries: activeEntries,

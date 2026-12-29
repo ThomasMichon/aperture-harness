@@ -89,6 +89,7 @@ export function createVenueProcessBoundary({
   const id = boundaryId || `pb-${safeVenueId}-${randomUUID().slice(0, 8)}`;
   const entries = new Map(); // pid -> { pid, asProcessGroup, child, exited }
   let closed = false;
+  let verifiedTerminated = false;
   let lastTerminationError = null;
   const checkPidAlive = (pid, opts = {}) => (
     typeof isAliveFn === 'function'
@@ -97,17 +98,17 @@ export function createVenueProcessBoundary({
   );
 
   function readCgroupLivePids() {
-    if (typeof cgroupProcsPath !== 'string' || !cgroupProcsPath.trim() || !existsSync(cgroupProcsPath)) {
+    if (typeof cgroupProcsPath !== 'string' || !cgroupProcsPath.trim()) {
       return [];
     }
-    try {
-      return readFileSync(cgroupProcsPath, 'utf8')
-        .split(/\s+/u)
-        .map(s => Number(s.trim()))
-        .filter(n => Number.isInteger(n) && n > 0);
-    } catch {
-      return [];
+    if (!existsSync(cgroupProcsPath)) {
+      throw new Error(`Configured cgroupProcsPath "${cgroupProcsPath}" is missing; cannot verify containment is empty`);
     }
+    const raw = readFileSync(cgroupProcsPath, 'utf8');
+    return raw
+      .split(/\s+/u)
+      .map(s => Number(s.trim()))
+      .filter(n => Number.isInteger(n) && n > 0);
   }
 
   function isProcessGroupLeader(pid) {
@@ -141,6 +142,7 @@ export function createVenueProcessBoundary({
     }
     const rec = { pid, asProcessGroup: wantGroup, child, exited: false };
     entries.set(pid, rec);
+    verifiedTerminated = false;
     if (child && typeof child.once === 'function') {
       child.once('exit', () => { rec.exited = true; });
     }
@@ -180,6 +182,23 @@ export function createVenueProcessBoundary({
 
   async function terminateAll({ graceMs = 1500 } = {}) {
     closed = true;
+    // Reuse verified shutdown state on idempotent repeat calls (e.g. dispose() followed by releaseWorkspaceCustody())
+    // so Windows taskkill is not re-invoked against already-exited PIDs!
+    if (verifiedTerminated && !lastTerminationError) {
+      if (typeof verifyContainmentEmptyFn === 'function') {
+        const empty = Boolean(await verifyContainmentEmptyFn());
+        if (!empty) {
+          lastTerminationError = `Enforced containment boundary "${id}" is no longer empty`;
+          verifiedTerminated = false;
+          throw new Error(lastTerminationError);
+        }
+      }
+      const stillLive = getLivePids();
+      if (stillLive.length === 0) {
+        return { stopped: true, boundaryId: id, pids: [...entries.keys()], livePids: [] };
+      }
+      verifiedTerminated = false;
+    }
     lastTerminationError = null;
     const errors = [];
 
@@ -254,8 +273,10 @@ export function createVenueProcessBoundary({
         ? errors.join('; ')
         : `Process boundary "${id}" still has live PIDs: ${stillAlive.join(', ')}`;
       lastTerminationError = msg;
+      verifiedTerminated = false;
       throw new Error(msg);
     }
+    verifiedTerminated = true;
     return {
       stopped: true,
       boundaryId: id,
