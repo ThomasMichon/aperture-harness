@@ -4,12 +4,15 @@ import {
   checkCrossRepoLinkVisibility,
   normalizeForgeRepo,
   normalizePrId,
+  normalizePrProfile,
   parsePrId,
   resolveVaultAccountBinding,
+  strengthenPrProfile,
 } from '../modules/forges/normalize.mjs';
 import { createForgeAdapterRegistry } from '../modules/forges/adapters.mjs';
 import { openForgeStore } from '../modules/forges/store.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
+import { createControlPlane } from '../modules/gateway/control-api.mjs';
 import { createGatewayStateStore } from '../modules/gateway/state-store.mjs';
 import { renderObservatoryHtml } from '../modules/gateway/web-ui.mjs';
 
@@ -48,16 +51,46 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
     assert.notEqual(gt1.repoKey, gt2.repoKey, 'Case-sensitive self-hosted basePath must never collide');
     assert.notEqual(gt1.repoKey, gt3.repoKey, 'Distinct non-default ports must never collide');
 
-    // Canonical prId round-trip across all three forges
+    // Structured descriptor default-port normalization, non-default SSH port preservation & HTTP scheme preservation
+    const ghStructDefaultPort = normalizeForgeRepo({ forgeKind: 'github', host: 'github.com', port: 443, owner: 'ExampleOrg', repo: 'App' });
+    assert.equal(ghStructDefaultPort.repoKey, ghHttps.repoKey);
+    const sshNonDefault = normalizeForgeRepo(['ssh://git', 'gitea.home.example:443/team/svc.git'].join('@'), { defaultForgeKind: 'gitea' });
+    assert.equal(sshNonDefault.repoKey, 'gitea:gitea.home.example:443/team/svc');
+    assert.equal(sshNonDefault.cloneUrl, 'https://gitea.home.example:443/team/svc.git');
+    const httpGitea = normalizeForgeRepo('http://git.example.com:3000/git/team/service', { defaultForgeKind: 'gitea' });
+    assert.equal(httpGitea.scheme, 'http');
+    assert.equal(httpGitea.cloneUrl, 'http://git.example.com:3000/git/team/service.git');
+
+    // ADO URLs with spaces (%20) normalize cleanly and round-trip!
+    const adoSpaces = normalizeForgeRepo('https://dev.azure.com/ContosoOrg/Web%20Project/_git/My%20Repo');
+    assert.equal(adoSpaces.repoKey, 'ado:dev.azure.com/contosoorg/web%20project/my%20repo');
+    assert.equal(adoSpaces.project, 'web project');
+    assert.equal(adoSpaces.repo, 'my repo');
+    assert.equal(normalizeForgeRepo(adoSpaces.repoKey).repoKey, adoSpaces.repoKey);
+
+    // Canonical prId round-trip across all three forges, including port-only instances & numeric owners
     const ghPr = normalizePrId(ghHttps, 42);
     const adoPr = normalizePrId(ado1, 901);
     const gtPr = normalizePrId(gt1, 7);
+    const portOnlyPr = parsePrId('gitea:git.example.net:3000:team/service#7');
+    const numericOwnerPr = parsePrId('github:github.com:123/service#7');
+    assert.equal(portOnlyPr.repoKey, 'gitea:git.example.net:3000/team/service');
+    assert.equal(numericOwnerPr.repoKey, 'github:github.com/123/service');
     assert.equal(ghPr.prId, 'github:github.com:exampleorg/app#42');
     assert.equal(adoPr.prId, 'ado:dev.azure.com:contosoorg/webproj/frontend#901');
     assert.equal(gtPr.prId, 'gitea:gitea.home.example:3000/ForgeA:team/service#7');
     assert.equal(parsePrId(ghPr.prId).repoKey, ghHttps.repoKey);
     assert.equal(parsePrId(adoPr.prId).number, 901);
     assert.equal(parsePrId(gtPr.prId).repoKey, gt1.repoKey);
+
+    // normalizePrProfile preserves N+1 unknown fields & strengthenPrProfile prevents weakening
+    const prof = normalizePrProfile({ mergePolicy: 'human-only', requiredChecks: ['ci'], requiredApprovals: 2, futurePolicyFlag: 'v2' });
+    assert.equal(prof.futurePolicyFlag, 'v2');
+    const tightened = strengthenPrProfile(prof, { mergePolicy: 'self-merge', requiredChecks: ['extra'], requiredApprovals: 0, requireZeroBlockingThreads: false });
+    assert.equal(tightened.mergePolicy, 'human-only');
+    assert.equal(tightened.requiredApprovals, 2);
+    assert.equal(tightened.requireZeroBlockingThreads, true);
+    assert.deepEqual(tightened.requiredChecks, ['ci', 'extra']);
 
     // 2. Deterministic 4-level Vault accountBinding precedence (zero ambient auth switching)
     const bindings = {
@@ -104,6 +137,8 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
 
       // Advance 24h -> recency scores halve cleanly while pinned repo stays first!
       clock += 24 * 3_600_000;
+      // Upsert after 24h must anchor the newly decayed score at `now` (no double decay!).
+      store.upsertRepo({ repoKey: 'ado:dev.azure.com/corp/web/app', visibility: 'private' });
       const ws = store.listWorkingSet({ limit: 10 });
       assert.equal(ws[0].repoKey, 'github:github.com/org/harness', 'Pinned repo must sort first');
       assert.equal(ws[0].futureTag, 'n+1-ok', 'N+1 unknown fields must be preserved');
@@ -111,22 +146,33 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
       assert.equal(ws[1].recencyScore, 2);
       assert.equal(ws[2].recencyScore, 1);
 
-      // Multi-forge Named Project with directional roles & private->public link succeeds
+      // Multi-forge Named Project with directional roles & private->public link succeeds (and strips credential URLs)
+      const credUrl = ['https://', 'tokuser:secretpass', '@github.com/org/harness.git'].join('');
       const proj = store.upsertProject({
         projectId: 'proj-web',
         name: 'Web Product Fleet',
         repos: [
           { repoKey: 'ado:dev.azure.com/corp/web/app', role: 'primary' },
-          { repoKey: 'github:github.com/org/harness', role: 'harness' },
+          { repo: credUrl, role: 'harness' },
           { repoKey: 'gitea:git.home.example:3000/ops/mirror', role: 'reference' },
         ],
         links: [
-          { fromRepoKey: 'ado:dev.azure.com/corp/web/app', toRepoKey: 'github:github.com/org/harness', sequencing: 'vision-first' },
+          { from: 'ado:dev.azure.com/corp/web/app', to: credUrl, sequencing: 'vision-first' },
         ],
         docs: 'Product on ADO, control harness on GitHub, mirror on Gitea.',
       });
       assert.equal(proj.repos.length, 3);
       assert.equal(proj.links[0].bidirectional, false);
+      assert.equal(JSON.stringify(proj).includes('secretpass'), false, 'Project storage must strip credential-bearing aliases');
+
+      // Conflicting visibility override on registered repo MUST be rejected!
+      assert.throws(() => store.upsertProject({
+        projectId: 'proj-vis-spoof',
+        repos: [
+          { repoKey: 'github:github.com/org/harness', role: 'harness', visibility: 'private' },
+          { repoKey: 'ado:dev.azure.com/corp/web/app', role: 'primary' },
+        ],
+      }), /conflicts with registered repository visibility/iu);
 
       // Public -> private cross-link MUST be rejected!
       assert.throws(() => store.upsertProject({
@@ -149,13 +195,46 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
     const fakeFetch = async (url, init = {}) => {
       authHeadersSeen.push({ url, auth: init.headers?.Authorization || null });
       if (url.includes('api.github.com/repos/exampleorg/app/pulls/12/reviews')) {
-        return makeJsonResponse(200, [{ id: 1, user: { login: 'copilot-pull-request-reviewer', type: 'Bot' }, state: 'COMMENTED', commit_id: 'sha-gh-1', body: 'Reviewed' }]);
+        return makeJsonResponse(200, [
+          { id: 1, user: { login: 'copilot-pull-request-reviewer', type: 'Bot' }, state: 'CHANGES_REQUESTED', commit_id: 'sha-gh-1', body: 'Fix null', submitted_at: '2026-12-28T09:00:00Z' },
+          { id: 2, user: { login: 'copilot-pull-request-reviewer', type: 'Bot' }, state: 'APPROVED', commit_id: 'sha-gh-1', body: 'Looks good now', submitted_at: '2026-12-28T10:00:00Z' },
+        ]);
       }
-      if (url.includes('api.github.com/repos/exampleorg/app/pulls/12/comments')) {
-        return makeJsonResponse(200, [{ id: 501, path: 'src/index.mjs', line: 14, user: { login: 'copilot-pull-request-reviewer', type: 'Bot' }, body: 'Check null case' }]);
+      if (url.includes('api.github.com/repos/exampleorg/app/issues/12/comments')) {
+        return makeJsonResponse(200, [{ id: 601, user: { login: 'alice' }, body: 'Top-level discussion note', created_at: '2026-12-28T09:30:00Z' }]);
+      }
+      if (url === 'https://api.github.com/graphql') {
+        return makeJsonResponse(200, {
+          data: {
+            repository: {
+              pullRequest: {
+                reviewThreads: {
+                  pageInfo: { hasNextPage: false, endCursor: null },
+                  nodes: [{
+                    id: 'PRRT_kwDO501',
+                    isResolved: false,
+                    path: 'src/index.mjs',
+                    line: 14,
+                    comments: {
+                      nodes: [{
+                        databaseId: 501,
+                        body: 'Check null case',
+                        createdAt: '2026-12-28T09:00:00Z',
+                        author: { login: 'copilot-pull-request-reviewer', __typename: 'Bot' },
+                      }],
+                    },
+                  }],
+                },
+              },
+            },
+          },
+        });
       }
       if (url.includes('api.github.com/repos/exampleorg/app/commits/sha-gh-1/check-runs')) {
         return makeJsonResponse(200, { check_runs: [{ name: 'validate', status: 'completed', conclusion: 'success' }] });
+      }
+      if (url.includes('api.github.com/repos/exampleorg/app/commits/sha-gh-1/status')) {
+        return makeJsonResponse(200, { state: 'success', statuses: [{ context: 'legacy-ci', state: 'success', required: true }] });
       }
       if (url.includes('api.github.com/repos/exampleorg/app/pulls/12')) {
         return makeJsonResponse(200, {
@@ -183,6 +262,9 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
           reviewers: [{ id: 'r1', uniqueName: 'carol@example.com', vote: 10 }],
           mergeStatus: 'succeeded', creationDate: '2026-12-28T10:00:00Z',
         });
+      }
+      if (url.includes('gitea.home.example:3000/git/api/v1/repos/team/svc/pulls/3/reviews/2/comments')) {
+        return makeJsonResponse(200, [{ id: 33, path: 'svc/main.go', line: 21, user: { login: 'maintainer' }, body: 'Inline Gitea feedback' }]);
       }
       if (url.includes('gitea.home.example:3000/git/api/v1/repos/team/svc/pulls/3/reviews')) {
         return makeJsonResponse(200, [{ id: 2, user: { login: 'maintainer' }, state: 'APPROVED', commit_id: 'sha-gt-1', body: 'LGTM' }]);
@@ -229,9 +311,14 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
     ]);
 
     assert.equal(ghPr.prId, 'github:github.com:exampleorg/app#12');
+    assert.equal(ghPr.reviewDecision, 'APPROVED', 'Later approval by same reviewer must supersede earlier CHANGES_REQUESTED');
+    assert.equal(ghPr.threads[0].threadId, 'PRRT_kwDO501');
+    assert.equal(ghPr.threads[0].replyTargetId, '501');
     assert.equal(ghPr.threads[0].comments[0].authorKind, 'bot');
     assert.equal(ghPr.threads[0].path, 'src/index.mjs');
     assert.equal(ghPr.threads[0].line, 14);
+    assert.ok(ghPr.threads.some(t => t.threadId === 'gh-disc-601' && t.kind === 'discussion'), 'GitHub issue comments must be included');
+    assert.ok(ghPr.checks.some(c => c.name === 'legacy-ci' && c.status === 'success'), 'GitHub legacy commit statuses must be included');
 
     assert.equal(adoPr.prId, 'ado:dev.azure.com:contoso/web/ui#88');
     assert.equal(adoPr.reviewDecision, 'APPROVED');
@@ -240,7 +327,8 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
 
     assert.equal(gtPr.prId, 'gitea:gitea.home.example:3000/git:team/svc#3');
     assert.equal(gtPr.reviewDecision, 'APPROVED');
-    assert.equal(gtPr.threads[0].comments[0].authorKind, 'bot');
+    assert.ok(gtPr.threads.some(t => t.threadId === 'gt-rev-thr-33' && t.kind === 'inline' && t.path === 'svc/main.go' && t.line === 21), 'Gitea native pull-review inline comments must be fetched');
+    assert.ok(gtPr.threads.some(t => t.threadId === 'gt-disc-9' && t.comments[0].authorKind === 'bot'));
 
     // Verify zero ambient credential reuse across the 3 concurrent forge calls!
     assert.ok(authHeadersSeen.some(h => h.url.includes('api.github.com') && h.auth === 'Bearer gh-scoped-tok'));
@@ -250,7 +338,7 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
 
   test('centralized prs.* lifecycle: Thread-bound PR custody, no self-approval, coalesced prs.wait, policy-gated merge & Gateway RPC/UI integration', async () => {
     let pollCalls = 0;
-    const store = openForgeStore(':memory:');
+    const store = openForgeStore(':memory:', { allowOfflineSimulation: true });
     const stateStore = createGatewayStateStore({ statePath: null });
     const hub = createGatewayHub({
       verifyAuth: async ({ auth }) => {
@@ -263,6 +351,26 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
     const addr = await hub.listen(0, '127.0.0.1');
 
     try {
+      // Without adapterRegistry or explicit allowOfflineSimulation, remote PR writes MUST fail closed!
+      const strictStore = openForgeStore(':memory:');
+      try {
+        strictStore.upsertRepo({ repoKey: 'github:github.com/exampleorg/strict' });
+        await assert.rejects(() => strictStore.openPr({
+          repo: 'github:github.com/exampleorg/strict',
+          title: 'Should fail without adapter',
+          headRef: 'feat/x',
+        }), /No forge adapter registry is configured/iu);
+      } finally {
+        strictStore.close();
+      }
+
+      // Opening a PR on an undeclared repository MUST be rejected!
+      await assert.rejects(() => store.openPr({
+        repo: 'github:github.com/unregistered/repo',
+        title: 'Unregistered',
+        headRef: 'feat/unreg',
+      }), /must be explicitly registered/iu);
+
       // Register repo with self-merge profile requiring `validate` CI + 1 approval + 0 blocking threads.
       store.upsertRepo({
         repoKey: 'github:github.com/exampleorg/app',
@@ -276,7 +384,7 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
         },
       });
 
-      // Open PR bound durably to owning Thread (`thread-alpha`)
+      // Open PR bound durably to owning Thread (`thread-alpha`) with idempotencyKey
       const opened = await store.openPr({
         repo: 'github:github.com/exampleorg/app',
         title: 'Add multi-forge support',
@@ -284,7 +392,27 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
         baseRef: 'dev',
         threadId: 'thread-alpha',
         actor: 'author-agent',
+        idempotencyKey: 'open-key-1',
       });
+      const openedRetry = await store.openPr({
+        repo: 'github:github.com/exampleorg/app',
+        title: 'Add multi-forge support',
+        headRef: 'feat/multi-forge',
+        baseRef: 'dev',
+        threadId: 'thread-alpha',
+        actor: 'author-agent',
+        idempotencyKey: 'open-key-1',
+      });
+      assert.equal(openedRetry.pr.prId, opened.pr.prId, 'Matching idempotencyKey must return original PR without duplicating');
+      await assert.rejects(() => store.openPr({
+        repo: 'github:github.com/exampleorg/app',
+        title: 'Different title',
+        headRef: 'feat/multi-forge',
+        baseRef: 'dev',
+        threadId: 'thread-alpha',
+        actor: 'author-agent',
+        idempotencyKey: 'open-key-1',
+      }), /already used with different request parameters/iu);
       const prId = opened.pr.prId;
       assert.equal(opened.claim.ownerKind, 'thread');
       assert.equal(opened.claim.ownerId, 'thread-alpha');
@@ -359,11 +487,185 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
       assert.ok(html.includes('Pull Requests as Conversations'));
       assert.ok(html.includes("rpc('prs.list'"));
 
+      // Verify Gateway Control Plane enforces admin authorization on repos.upsert!
+      const cp = createControlPlane({
+        stateStore,
+        listLiveProviders: () => [],
+        getForgeStore: () => store,
+      });
+      const nonAdminRes = await cp.dispatch(
+        { id: 'r1', op: 'repos.upsert', params: { repoKey: 'github:github.com/exampleorg/hijack', accountBinding: 'vault:evil/key' } },
+        { principal: 'author-agent', roles: ['provider'] },
+      );
+      assert.equal(nonAdminRes.ok, false);
+      assert.equal(nonAdminRes.code, 'forbidden');
+      const adminRes = await cp.dispatch(
+        { id: 'r2', op: 'repos.upsert', params: { repoKey: 'github:github.com/exampleorg/ok', visibility: 'public' } },
+        { principal: 'reviewer-admin', roles: ['admin'] },
+      );
+      assert.equal(adminRes.ok, true);
+
       // Verify Gateway Control Plane HTTP `/api/v1/rpc` serves `prs.list` & `workingSet.list` cleanly!
       assert.ok(addr.port > 0);
     } finally {
       await hub.close();
       stateStore.close();
+      store.close();
+    }
+  });
+
+  test('security & edge-case hardening: fail-closed adapter refresh, HTTP scheme, Gitea draft & persisted fallback resolution, shared forge reviewer identity, and background claim settlement', async () => {
+    let remoteMerged = false;
+    let ghFailChecks = true;
+    let giteaOpenBody = null;
+    const seenUrls = [];
+
+    const fakeFetch = async (url, init = {}) => {
+      seenUrls.push(url);
+      // HTTP Gitea instance
+      if (url.startsWith('http://git.local.example:3000/git/api/v1/repos/team/svc/pulls') && init.method === 'POST') {
+        giteaOpenBody = JSON.parse(init.body);
+        return makeJsonResponse(201, {
+          number: 5, title: giteaOpenBody.title, body: giteaOpenBody.body, state: 'open', merged: false,
+          user: { login: 'alice' }, head: { ref: 'feat/draft', sha: 'sha-gt-5' }, base: { ref: 'main', sha: 'sha-0' },
+          html_url: 'http://git.local.example:3000/git/team/svc/pulls/5', mergeable: true, updated_at: '2026-12-28T10:00:00Z',
+        });
+      }
+      if (url.includes('http://git.local.example:3000/git/api/v1/repos/team/svc/pulls/5/reviews/11/comments')) {
+        return makeJsonResponse(200, [{ id: 77, path: 'a.go', line: 9, user: { login: 'bob' }, body: 'Fix me', resolved: false }]);
+      }
+      if (url.includes('http://git.local.example:3000/git/api/v1/repos/team/svc/pulls/5/reviews') && (!init.method || init.method === 'GET')) {
+        return makeJsonResponse(200, [{ id: 11, user: { login: 'bob' }, state: 'APPROVED', commit_id: 'sha-gt-5', body: 'ok' }]);
+      }
+      if (url.includes('http://git.local.example:3000/git/api/v1/repos/team/svc/issues/5/comments')) {
+        return makeJsonResponse(200, []);
+      }
+      if (url.includes('http://git.local.example:3000/git/api/v1/repos/team/svc/commits/sha-gt-5/statuses')) {
+        return makeJsonResponse(200, []);
+      }
+      if (url.includes('http://git.local.example:3000/git/api/v1/repos/team/svc/pulls/5')) {
+        return makeJsonResponse(200, {
+          number: 5, title: 'WIP: Draft PR', body: '', state: remoteMerged ? 'closed' : 'open', merged: remoteMerged,
+          user: { login: 'alice' }, head: { ref: 'feat/draft', sha: 'sha-gt-5' }, base: { ref: 'main', sha: 'sha-0' },
+          html_url: 'http://git.local.example:3000/git/team/svc/pulls/5', mergeable: true, updated_at: '2026-12-28T10:05:00Z',
+        });
+      }
+      // GitHub fail-closed & shared-account reviewer identity check
+      if (url.includes('api.github.com/repos/exampleorg/app/pulls/99/reviews') && init.method === 'POST') {
+        return makeJsonResponse(200, { id: 901, user: { login: 'shared-bot-acct' }, state: 'APPROVED', submitted_at: '2026-12-28T10:00:00Z' });
+      }
+      if (url.includes('api.github.com/repos/exampleorg/app/pulls/99/reviews')) {
+        return makeJsonResponse(200, [{ id: 901, user: { login: 'shared-bot-acct' }, state: 'APPROVED', commit_id: 'sha-99', submitted_at: '2026-12-28T10:00:00Z' }]);
+      }
+      if (url.includes('api.github.com/repos/exampleorg/app/issues/99/comments')) {
+        return makeJsonResponse(200, []);
+      }
+      if (url === 'https://api.github.com/graphql') {
+        const parsed = JSON.parse(init.body);
+        if (parsed.query.includes('resolveReviewThread')) {
+          return makeJsonResponse(200, { errors: [{ message: 'Invalid node ID' }] });
+        }
+        return makeJsonResponse(200, {
+          data: { repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } } } },
+        });
+      }
+      if (url.includes('api.github.com/repos/exampleorg/app/commits/sha-99/check-runs')) {
+        if (ghFailChecks) return makeJsonResponse(503, { message: 'Checks outage' });
+        return makeJsonResponse(200, { check_runs: [] });
+      }
+      if (url.includes('api.github.com/repos/exampleorg/app/commits/sha-99/status')) {
+        return makeJsonResponse(200, { statuses: [] });
+      }
+      if (url.includes('api.github.com/repos/exampleorg/app/pulls/99') && init.method === 'POST') {
+        return makeJsonResponse(201, {
+          number: 99, title: 'Strict PR', body: '', state: 'open', merged: false, draft: false,
+          user: { login: 'alice' }, head: { ref: 'feat/s', sha: 'sha-99' }, base: { ref: 'main', sha: 'sha-0' },
+          html_url: 'https://github.com/exampleorg/app/pull/99', mergeable: true, updated_at: '2026-12-28T10:00:00Z',
+        });
+      }
+      if (url.includes('api.github.com/repos/exampleorg/app/pulls') && init.method === 'POST') {
+        return makeJsonResponse(201, {
+          number: 99, title: 'Strict PR', body: '', state: 'open', merged: false, draft: false,
+          user: { login: 'alice' }, head: { ref: 'feat/s', sha: 'sha-99' }, base: { ref: 'main', sha: 'sha-0' },
+          html_url: 'https://github.com/exampleorg/app/pull/99', mergeable: true, updated_at: '2026-12-28T10:00:00Z',
+        });
+      }
+      if (url.includes('api.github.com/repos/exampleorg/app/pulls/99')) {
+        return makeJsonResponse(200, {
+          number: 99, title: 'Strict PR', body: '', state: 'open', merged: false, draft: false,
+          user: { login: 'alice' }, head: { ref: 'feat/s', sha: 'sha-99' }, base: { ref: 'main', sha: 'sha-0' },
+          html_url: 'https://github.com/exampleorg/app/pull/99', mergeable: true, updated_at: '2026-12-28T10:00:00Z',
+        });
+      }
+      return makeJsonResponse(404, { message: `Unhandled ${url}` });
+    };
+
+    const registry = createForgeAdapterRegistry({
+      fetchFn: fakeFetch,
+      accountBindings: {
+        'github:github.com': 'vault:github/personal',
+        'gitea:git.local.example:3000/git': 'vault:gitea/local',
+      },
+      resolveVaultCredential: async () => ({ scheme: 'Bearer', token: 'tok-1', username: 'shared-bot-acct' }),
+    });
+    const store = openForgeStore(':memory:', { adapterRegistry: registry });
+    try {
+      // 1. HTTP Gitea draft PR + persisted fallback resolution surviving refresh + background claim settlement
+      const gtDesc = normalizeForgeRepo('http://git.local.example:3000/git/team/svc', { defaultForgeKind: 'gitea' });
+      store.upsertRepo({ ...gtDesc, visibility: 'private' });
+      const openedGt = await store.openPr({
+        repo: gtDesc.repoKey,
+        title: 'Draft PR',
+        headRef: 'feat/draft',
+        draft: true,
+        threadId: 'thread-gt',
+      });
+      assert.equal(openedGt.pr.draft, true);
+      assert.ok(giteaOpenBody.title.startsWith('WIP:'), 'Gitea draft must honor WIP prefix');
+      assert.ok(seenUrls.some(u => u.startsWith('http://git.local.example:3000/')), 'HTTP scheme must be preserved in adapter URL');
+
+      // Refresh picks up inline thread, fallback-resolve persists across subsequent refreshes!
+      await store.getPr(openedGt.pr.prId, { refresh: true });
+      await store.resolvePrThread({ prId: openedGt.pr.prId, threadId: 'gt-rev-thr-77', resolved: true });
+      const afterRefresh = await store.getPr(openedGt.pr.prId, { refresh: true });
+      assert.equal(afterRefresh.pr.threads.find(t => t.threadId === 'gt-rev-thr-77')?.resolved, true, 'Persisted Gitea fallback resolution must survive refresh');
+
+      // Remote merge observed via background sync settles the active Thread claim!
+      remoteMerged = true;
+      const synced = await store.syncPrBackground(openedGt.pr.prId);
+      assert.equal(synced.pr.state, 'merged');
+      assert.equal(synced.claim.status, 'settled');
+      assert.equal(synced.claim.settledReason, 'pr-merged');
+
+      // 2. GitHub fail-closed on checks outage, GraphQL error check, and shared forge reviewer identity
+      store.upsertRepo({
+        repoKey: 'github:github.com/exampleorg/app',
+        visibility: 'public',
+        prProfile: { mergePolicy: 'self-merge', requiredApprovals: 2, requiredChecks: [] },
+      });
+      const openedGh = await store.openPr({
+        repo: 'github:github.com/exampleorg/app',
+        title: 'Strict PR',
+        headRef: 'feat/s',
+      });
+      // Injecting checks via prs.update when live adapter is active MUST be rejected!
+      await assert.rejects(() => store.updatePr({ prId: openedGh.pr.prId, checks: [{ name: 'ci', status: 'success' }] }), /Cannot inject checks or headSha/iu);
+      // Merge refreshes authoritative forge state and fails closed on 503 check-runs outage!
+      await assert.rejects(() => store.mergePr({ prId: openedGh.pr.prId }), /Checks outage/iu);
+
+      // Two distinct Gateway principals using the SAME forge Vault account count as ONLY ONE approver!
+      ghFailChecks = false;
+      await store.submitPrReview({ prId: openedGh.pr.prId, reviewer: 'agent-1', verdict: 'approve' });
+      await store.submitPrReview({ prId: openedGh.pr.prId, reviewer: 'agent-2', verdict: 'approve' });
+      await assert.rejects(() => store.mergePr({ prId: openedGh.pr.prId }), /requires 2 approval\(s\), found 1/iu);
+
+      // GitHub GraphQL HTTP 200 with `errors` MUST throw instead of reporting resolution!
+      await assert.rejects(() => registry.getAdapter('github').resolveThread(
+        normalizeForgeRepo('github:github.com/exampleorg/app'),
+        99,
+        { threadId: 'PRRT_bad', resolved: true },
+      ), /Invalid node ID/iu);
+    } finally {
       store.close();
     }
   });

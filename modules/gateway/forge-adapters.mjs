@@ -26,16 +26,53 @@ export function classifyParticipantKind(login, explicitBot = false) {
 }
 
 function buildApiBaseUrl(repo) {
+  const scheme = repo.scheme === 'http' ? 'http' : 'https';
   const portPart = repo.port ? `:${repo.port}` : '';
   if (repo.forgeKind === 'github') {
-    if (repo.host === 'github.com' && !repo.port) return 'https://api.github.com';
-    return `https://${repo.host}${portPart}/api/v3`;
+    if (repo.host === 'github.com' && !repo.port && scheme === 'https') return 'https://api.github.com';
+    return `${scheme}://${repo.host}${portPart}/api/v3`;
   }
   if (repo.forgeKind === 'ado') {
-    return `https://${repo.host}${portPart}/${encodeURIComponent(repo.org)}/${encodeURIComponent(repo.project)}/_apis/git/repositories/${encodeURIComponent(repo.repo)}`;
+    return `${scheme}://${repo.host}${portPart}/${encodeURIComponent(repo.org)}/${encodeURIComponent(repo.project)}/_apis/git/repositories/${encodeURIComponent(repo.repo)}`;
   }
   const base = repo.basePath ? repo.basePath : '';
-  return `https://${repo.host}${portPart}${base}/api/v1`;
+  return `${scheme}://${repo.host}${portPart}${base}/api/v1`;
+}
+
+function buildGitHubGraphqlUrl(repo) {
+  const scheme = repo.scheme === 'http' ? 'http' : 'https';
+  const portPart = repo.port ? `:${repo.port}` : '';
+  if (repo.host === 'github.com' && !repo.port && scheme === 'https') return 'https://api.github.com/graphql';
+  return `${scheme}://${repo.host}${portPart}/api/graphql`;
+}
+
+function getHeaderValue(headers, name) {
+  if (!headers) return null;
+  if (typeof headers.get === 'function') return headers.get(name);
+  const lower = name.toLowerCase();
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === lower) return v;
+  }
+  return null;
+}
+
+function parseNextLinkUrl(linkHeader) {
+  if (typeof linkHeader !== 'string' || !linkHeader.trim()) return null;
+  for (const part of linkHeader.split(',')) {
+    const match = /<([^>]+)>\s*;\s*rel="?next"?/iu.exec(part.trim());
+    if (match) return match[1];
+  }
+  return null;
+}
+
+function parseRetryAfterMs(headers) {
+  const raw = getHeaderValue(headers, 'retry-after');
+  if (!raw) return null;
+  const secs = Number(raw);
+  if (Number.isFinite(secs) && secs >= 0) return Math.round(secs * 1000);
+  const ts = Date.parse(raw);
+  if (Number.isFinite(ts)) return Math.max(0, ts - Date.now());
+  return null;
 }
 
 async function resolveScopedCredential(repo, { accountBindings = {}, explicitBinding = null, resolveVaultCredential } = {}) {
@@ -81,7 +118,7 @@ function buildAuthHeader(forgeKind, cred) {
   return [scheme, cred.token].join(' ');
 }
 
-async function requestJson(fetchFn, url, { method = 'GET', headers = {}, body = undefined } = {}) {
+async function requestJsonWithMeta(fetchFn, url, { method = 'GET', headers = {}, body = undefined } = {}) {
   const res = await fetchFn(url, {
     method,
     headers: {
@@ -101,9 +138,43 @@ async function requestJson(fetchFn, url, { method = 'GET', headers = {}, body = 
     const err = new Error(`Forge API ${method} ${url} failed (${res.status}): ${data?.message || text || res.statusText || 'unknown error'}`);
     err.code = res.status === 401 || res.status === 403 ? 'forge-auth-failed' : (res.status === 429 ? 'forge-rate-limited' : 'forge-api-error');
     err.status = res.status;
+    const retryAfterMs = parseRetryAfterMs(res.headers);
+    if (retryAfterMs !== null) err.retryAfterMs = retryAfterMs;
     throw err;
   }
+  return { data, headers: res.headers || null, status: res.status };
+}
+
+async function requestJson(fetchFn, url, opts = {}) {
+  const { data } = await requestJsonWithMeta(fetchFn, url, opts);
   return data;
+}
+
+const MAX_PAGINATION_PAGES = 50;
+
+async function requestPaginatedItems(fetchFn, initialUrl, { headers = {}, extractItems = d => (Array.isArray(d) ? d : []), mode = 'link' } = {}) {
+  const items = [];
+  let nextUrl = initialUrl;
+  let pages = 0;
+  while (nextUrl && pages < MAX_PAGINATION_PAGES) {
+    pages += 1;
+    const { data, headers: resHeaders } = await requestJsonWithMeta(fetchFn, nextUrl, { headers });
+    const batch = extractItems(data);
+    if (Array.isArray(batch)) items.push(...batch);
+    if (mode === 'ado') {
+      const token = getHeaderValue(resHeaders, 'x-ms-continuationtoken');
+      if (token) {
+        const u = new URL(initialUrl);
+        u.searchParams.set('continuationToken', token);
+        nextUrl = u.toString();
+      } else {
+        nextUrl = null;
+      }
+    } else {
+      nextUrl = parseNextLinkUrl(getHeaderValue(resHeaders, 'link'));
+    }
+  }
+  return items;
 }
 
 function normalizeCheckState(raw) {
@@ -113,11 +184,62 @@ function normalizeCheckState(raw) {
   return 'pending';
 }
 
-function normalizeReviewVerdict(raw) {
+export function normalizeReviewVerdict(raw) {
   const s = String(raw || '').toLowerCase();
   if (['approved', 'approve', '10', '5'].includes(s)) return 'approve';
   if (['changes_requested', 'request_changes', 'request-changes', 'rejected', '-10', '-5'].includes(s)) return 'request-changes';
+  if (['dismissed', 'dismiss', '0'].includes(s)) return 'dismissed';
   return 'comment';
+}
+
+/**
+ * Computes the effective review decision and non-author approval count from each reviewer's
+ * latest effective verdict (approve, request-changes, or dismissed), while retaining complete
+ * chronological review history separately.
+ */
+export function computeReviewDecision(reviews = [], prAuthor = '') {
+  const authorLower = String(prAuthor || '').trim().toLowerCase();
+  const indexed = (Array.isArray(reviews) ? reviews : []).map((r, idx) => ({
+    review: r,
+    idx,
+    ts: Date.parse(r?.submittedAt || '') || 0,
+  }));
+  indexed.sort((a, b) => (a.ts - b.ts) || (a.idx - b.idx));
+
+  const effectiveByReviewer = new Map();
+  for (const { review } of indexed) {
+    const reviewerKey = String(review?.author || '').trim().toLowerCase();
+    if (!reviewerKey) continue;
+    const verdict = normalizeReviewVerdict(review?.verdict || review?.state || review?.vote);
+    if (verdict === 'approve' || verdict === 'request-changes') {
+      effectiveByReviewer.set(reviewerKey, verdict);
+    } else if (verdict === 'dismissed') {
+      effectiveByReviewer.delete(reviewerKey);
+    }
+  }
+
+  let changesRequestedCount = 0;
+  let approvalCount = 0;
+  let nonAuthorApprovalCount = 0;
+  for (const [reviewerKey, verdict] of effectiveByReviewer.entries()) {
+    if (verdict === 'request-changes') changesRequestedCount += 1;
+    if (verdict === 'approve') {
+      approvalCount += 1;
+      if (!authorLower || reviewerKey !== authorLower) nonAuthorApprovalCount += 1;
+    }
+  }
+
+  const reviewDecision = changesRequestedCount > 0
+    ? 'CHANGES_REQUESTED'
+    : (approvalCount > 0 ? 'APPROVED' : 'REVIEW_REQUIRED');
+
+  return {
+    reviewDecision,
+    effectiveByReviewer,
+    approvalCount,
+    nonAuthorApprovalCount,
+    changesRequestedCount,
+  };
 }
 
 function computeNormalizedPr({
@@ -152,6 +274,7 @@ function computeNormalizedPr({
   }));
   const normThreads = (Array.isArray(threads) ? threads : []).map((t, idx) => ({
     threadId: String(t.threadId || t.id || `thr-${idx + 1}`),
+    ...(t.replyTargetId ? { replyTargetId: String(t.replyTargetId) } : {}),
     kind: t.kind === 'inline' ? 'inline' : 'discussion',
     resolved: Boolean(t.resolved),
     rawStatus: t.rawStatus || (t.resolved ? 'resolved' : 'active'),
@@ -176,6 +299,7 @@ function computeNormalizedPr({
       reviewId: String(r.reviewId || r.id || `rev-${idx + 1}`),
       author: rAuthor,
       authorKind: classifyParticipantKind(rAuthor, r.isBot === true),
+      ...(r.submittedByPrincipal ? { submittedByPrincipal: String(r.submittedByPrincipal) } : {}),
       verdict: normalizeReviewVerdict(r.verdict || r.state || r.vote),
       commitSha: r.commitSha || null,
       body: String(r.body || ''),
@@ -183,11 +307,7 @@ function computeNormalizedPr({
     };
   });
 
-  const approvals = normReviews.filter(r => r.verdict === 'approve');
-  const changesRequested = normReviews.filter(r => r.verdict === 'request-changes');
-  const reviewDecision = changesRequested.length > 0
-    ? 'CHANGES_REQUESTED'
-    : (approvals.length > 0 ? 'APPROVED' : 'REVIEW_REQUIRED');
+  const { reviewDecision } = computeReviewDecision(normReviews, author);
   const unresolvedBlockingCount = normThreads.filter(t => !t.resolved && t.blocking).length;
 
   return {
@@ -226,12 +346,15 @@ function computeNormalizedPr({
  * Aperture's canonical PRs-as-Conversations schema.
  */
 function createGitHubAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, resolveVaultCredential } = {}) {
-  const headersFor = async (repo, explicitBinding) => {
+  const authContextFor = async (repo, explicitBinding) => {
     const cred = await resolveScopedCredential(repo, { accountBindings, explicitBinding, resolveVaultCredential });
     return {
-      Authorization: buildAuthHeader('github', cred),
-      'X-GitHub-Api-Version': '2022-11-28',
-      'User-Agent': 'aperture-harness-forge-adapter/1',
+      cred,
+      headers: {
+        Authorization: buildAuthHeader('github', cred),
+        'X-GitHub-Api-Version': '2022-11-28',
+        'User-Agent': 'aperture-harness-forge-adapter/1',
+      },
     };
   };
 
@@ -259,12 +382,86 @@ function createGitHubAdapter({ fetchFn = globalThis.fetch, accountBindings = {},
     });
   }
 
+  async function fetchGitHubReviewThreadsGraphql(repo, number, headers, fallbackUpdatedAt) {
+    const gqlUrl = buildGitHubGraphqlUrl(repo);
+    const query = `query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
+      repository(owner: $owner, name: $repo) {
+        pullRequest(number: $number) {
+          reviewThreads(first: 100, after: $cursor) {
+            pageInfo { hasNextPage endCursor }
+            nodes {
+              id
+              isResolved
+              path
+              line
+              originalLine
+              comments(first: 100) {
+                nodes {
+                  databaseId
+                  body
+                  createdAt
+                  author { login __typename }
+                }
+              }
+            }
+          }
+        }
+      }
+    }`;
+    const threads = [];
+    let cursor = null;
+    let pages = 0;
+    while (pages < MAX_PAGINATION_PAGES) {
+      pages += 1;
+      const gqlRes = await requestJson(fetchFn, gqlUrl, {
+        method: 'POST',
+        headers,
+        body: { query, variables: { owner: repo.owner, repo: repo.repo, number: Number(number), cursor } },
+      });
+      if (Array.isArray(gqlRes?.errors) && gqlRes.errors.length > 0) {
+        const err = new Error(`GitHub GraphQL reviewThreads query failed: ${gqlRes.errors.map(e => e?.message || 'error').join('; ')}`);
+        err.code = 'forge-graphql-error';
+        throw err;
+      }
+      const conn = gqlRes?.data?.repository?.pullRequest?.reviewThreads;
+      if (!conn || !Array.isArray(conn.nodes)) {
+        const err = new Error(`GitHub GraphQL reviewThreads response missing thread data for ${repo.owner}/${repo.repo}#${number}`);
+        err.code = 'forge-graphql-error';
+        throw err;
+      }
+      for (const node of conn.nodes) {
+        const commentNodes = Array.isArray(node.comments?.nodes) ? node.comments.nodes : [];
+        const rootDbId = commentNodes[0]?.databaseId !== undefined && commentNodes[0]?.databaseId !== null
+          ? String(commentNodes[0].databaseId)
+          : null;
+        threads.push({
+          threadId: String(node.id),
+          ...(rootDbId ? { replyTargetId: rootDbId } : {}),
+          kind: 'inline',
+          resolved: Boolean(node.isResolved),
+          path: node.path || null,
+          line: Number.isInteger(node.line) ? node.line : (Number.isInteger(node.originalLine) ? node.originalLine : null),
+          comments: commentNodes.map((c, idx) => ({
+            commentId: String(c.databaseId ?? `${node.id}-c-${idx + 1}`),
+            author: c.author?.login || 'unknown',
+            isBot: c.author?.__typename === 'Bot',
+            body: c.body || '',
+            createdAt: c.createdAt || fallbackUpdatedAt,
+          })),
+        });
+      }
+      if (!conn.pageInfo?.hasNextPage || !conn.pageInfo?.endCursor) break;
+      cursor = conn.pageInfo.endCursor;
+    }
+    return threads;
+  }
+
   return {
     forgeKind: 'github',
     async openPr(repo, { title, body = '', headRef, baseRef, draft = false, explicitBinding = null, prProfile = {} }) {
       const safeHead = assertValidBranchName(headRef, 'headRef');
       const safeBase = assertValidBranchName(baseRef, 'baseRef');
-      const headers = await headersFor(repo, explicitBinding);
+      const { headers } = await authContextFor(repo, explicitBinding);
       const base = buildApiBaseUrl(repo);
       const data = await requestJson(fetchFn, `${base}/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.repo)}/pulls`, {
         method: 'POST',
@@ -274,7 +471,7 @@ function createGitHubAdapter({ fetchFn = globalThis.fetch, accountBindings = {},
       return mapPrPayload(repo, data, { prProfile });
     },
     async updatePr(repo, number, { title, body, state, baseRef, explicitBinding = null, prProfile = {} }) {
-      const headers = await headersFor(repo, explicitBinding);
+      const { headers } = await authContextFor(repo, explicitBinding);
       const base = buildApiBaseUrl(repo);
       const patch = {
         ...(title !== undefined ? { title } : {}),
@@ -290,23 +487,41 @@ function createGitHubAdapter({ fetchFn = globalThis.fetch, accountBindings = {},
       return mapPrPayload(repo, data, { prProfile });
     },
     async getPr(repo, number, { explicitBinding = null, prProfile = {} } = {}) {
-      const headers = await headersFor(repo, explicitBinding);
+      const { headers } = await authContextFor(repo, explicitBinding);
       const base = buildApiBaseUrl(repo);
       const root = `${base}/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.repo)}`;
       const prData = await requestJson(fetchFn, `${root}/pulls/${number}`, { headers });
-      const reviewsRaw = await requestJson(fetchFn, `${root}/pulls/${number}/reviews`, { headers }).catch(() => []);
-      const commentsRaw = await requestJson(fetchFn, `${root}/pulls/${number}/comments`, { headers }).catch(() => []);
-      const checksRaw = prData.head?.sha
-        ? await requestJson(fetchFn, `${root}/commits/${encodeURIComponent(prData.head.sha)}/check-runs`, { headers }).catch(() => ({ check_runs: [] }))
-        : { check_runs: [] };
+      const reviewsRaw = await requestPaginatedItems(fetchFn, `${root}/pulls/${number}/reviews?per_page=100`, { headers });
+      const issueCommentsRaw = await requestPaginatedItems(fetchFn, `${root}/issues/${number}/comments?per_page=100`, { headers });
+      const inlineThreads = await fetchGitHubReviewThreadsGraphql(repo, number, headers, prData.updated_at);
+      const checkRunsRaw = prData.head?.sha
+        ? await requestPaginatedItems(fetchFn, `${root}/commits/${encodeURIComponent(prData.head.sha)}/check-runs?per_page=100`, {
+            headers,
+            extractItems: d => (Array.isArray(d?.check_runs) ? d.check_runs : []),
+          })
+        : [];
+      const commitStatusesRaw = prData.head?.sha
+        ? await requestPaginatedItems(fetchFn, `${root}/commits/${encodeURIComponent(prData.head.sha)}/status?per_page=100`, {
+            headers,
+            extractItems: d => (Array.isArray(d?.statuses) ? d.statuses : (Array.isArray(d) ? d : [])),
+          })
+        : [];
 
-      const checks = (checksRaw?.check_runs || []).map(c => ({
-        name: c.name,
-        status: c.status === 'completed' ? (c.conclusion || 'success') : 'pending',
-        required: Boolean(c.required),
-        url: c.html_url || null,
-      }));
-      const reviews = (Array.isArray(reviewsRaw) ? reviewsRaw : []).map(r => ({
+      const checks = [
+        ...checkRunsRaw.map(c => ({
+          name: c.name,
+          status: c.status === 'completed' ? (c.conclusion || 'success') : 'pending',
+          required: Boolean(c.required),
+          url: c.html_url || null,
+        })),
+        ...commitStatusesRaw.map(s => ({
+          name: s.context || s.name || 'commit-status',
+          status: s.state || s.status || 'pending',
+          required: Boolean(s.required),
+          url: s.target_url || s.url || null,
+        })),
+      ];
+      const reviews = reviewsRaw.map(r => ({
         reviewId: String(r.id),
         author: r.user?.login || 'unknown',
         isBot: r.user?.type === 'Bot',
@@ -315,72 +530,135 @@ function createGitHubAdapter({ fetchFn = globalThis.fetch, accountBindings = {},
         body: r.body || '',
         submittedAt: r.submitted_at || prData.updated_at,
       }));
-      // Group inline review comments into threads by in_reply_to_id / root id.
-      const byRoot = new Map();
-      for (const c of (Array.isArray(commentsRaw) ? commentsRaw : [])) {
-        const rootId = String(c.in_reply_to_id || c.id);
-        if (!byRoot.has(rootId)) {
-          byRoot.set(rootId, {
-            threadId: `gh-thr-${rootId}`,
-            kind: 'inline',
-            resolved: Boolean(c.resolved || c.is_resolved),
-            path: c.path || null,
-            line: Number.isInteger(c.line) ? c.line : (Number.isInteger(c.original_line) ? c.original_line : null),
-            comments: [],
-          });
-        }
-        byRoot.get(rootId).comments.push({
+      const discussionThreads = issueCommentsRaw.map(c => ({
+        threadId: `gh-disc-${c.id}`,
+        kind: 'discussion',
+        resolved: false,
+        blocking: false,
+        path: null,
+        line: null,
+        comments: [{
           commentId: String(c.id),
           author: c.user?.login || 'unknown',
           isBot: c.user?.type === 'Bot',
           body: c.body || '',
           createdAt: c.created_at || prData.updated_at,
-        });
-      }
-      return mapPrPayload(repo, prData, { checks, threads: [...byRoot.values()], reviews, prProfile });
+        }],
+      }));
+      return mapPrPayload(repo, prData, { checks, threads: [...inlineThreads, ...discussionThreads], reviews, prProfile });
     },
-    async replyToThread(repo, number, { threadId, body, explicitBinding = null }) {
-      const headers = await headersFor(repo, explicitBinding);
+    async replyToThread(repo, number, { threadId = null, replyTargetId = null, body, path = null, line = null, commitId = null, explicitBinding = null }) {
+      const { cred, headers } = await authContextFor(repo, explicitBinding);
       const base = buildApiBaseUrl(repo);
       const root = `${base}/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.repo)}`;
-      const isInline = typeof threadId === 'string' && threadId.startsWith('gh-thr-');
-      const url = isInline
-        ? `${root}/pulls/${number}/comments/${encodeURIComponent(threadId.slice('gh-thr-'.length))}/replies`
-        : `${root}/issues/${number}/comments`;
-      const data = await requestJson(fetchFn, url, { method: 'POST', headers, body: { body } });
+
+      // New anchored inline review comment
+      if (!threadId && path) {
+        if (!Number.isInteger(line) || line < 1 || !commitId) {
+          const err = new Error('GitHub anchored inline review comments require path, positive integer line, and head commitId');
+          err.code = 'invalid-input';
+          throw err;
+        }
+        const data = await requestJson(fetchFn, `${root}/pulls/${number}/comments`, {
+          method: 'POST',
+          headers,
+          body: { body, commit_id: commitId, path, line, side: 'RIGHT' },
+        });
+        return {
+          commentId: String(data?.id || `c-${Date.now()}`),
+          threadId: `gh-thr-${data?.id || Date.now()}`,
+          replyTargetId: data?.id !== undefined ? String(data.id) : null,
+          kind: 'inline',
+          path,
+          line,
+          author: data?.user?.login || cred.username || null,
+          authorIsBot: data?.user?.type === 'Bot',
+          body: data?.body || body,
+          createdAt: data?.created_at || new Date().toISOString(),
+        };
+      }
+
+      // Reply to an existing inline review thread using its root REST comment ID
+      const rootCommentId = replyTargetId
+        || (typeof threadId === 'string' && /^gh-thr-\d+$/u.test(threadId) ? threadId.slice('gh-thr-'.length) : null);
+      if (rootCommentId) {
+        const data = await requestJson(fetchFn, `${root}/pulls/${number}/comments/${encodeURIComponent(rootCommentId)}/replies`, {
+          method: 'POST',
+          headers,
+          body: { body },
+        });
+        return {
+          commentId: String(data?.id || `c-${Date.now()}`),
+          threadId: threadId || `gh-thr-${rootCommentId}`,
+          replyTargetId: rootCommentId,
+          author: data?.user?.login || cred.username || null,
+          authorIsBot: data?.user?.type === 'Bot',
+          body: data?.body || body,
+          createdAt: data?.created_at || new Date().toISOString(),
+        };
+      }
+
+      if (threadId && threadId !== 'discussion' && !String(threadId).startsWith('gh-disc-')) {
+        const err = new Error(`Cannot reply to GitHub thread "${threadId}" without a root REST review comment ID (refresh PR first or omit threadId for a top-level discussion comment)`);
+        err.code = 'unsupported-operation';
+        throw err;
+      }
+
+      const data = await requestJson(fetchFn, `${root}/issues/${number}/comments`, { method: 'POST', headers, body: { body } });
       return {
         commentId: String(data?.id || `c-${Date.now()}`),
-        threadId: threadId || 'discussion',
+        threadId: threadId && String(threadId).startsWith('gh-disc-') ? threadId : `gh-disc-${data?.id || Date.now()}`,
+        author: data?.user?.login || cred.username || null,
+        authorIsBot: data?.user?.type === 'Bot',
         body: data?.body || body,
         createdAt: data?.created_at || new Date().toISOString(),
       };
     },
     async resolveThread(repo, _number, { threadId, resolved = true, explicitBinding = null }) {
-      const headers = await headersFor(repo, explicitBinding);
-      const gqlUrl = repo.host === 'github.com' && !repo.port
-        ? 'https://api.github.com/graphql'
-        : `https://${repo.host}${repo.port ? `:${repo.port}` : ''}/api/graphql`;
+      const { headers } = await authContextFor(repo, explicitBinding);
+      const gqlUrl = buildGitHubGraphqlUrl(repo);
       const mutation = resolved
         ? 'mutation($id: ID!) { resolveReviewThread(input: { threadId: $id }) { thread { id isResolved } } }'
         : 'mutation($id: ID!) { unresolveReviewThread(input: { threadId: $id }) { thread { id isResolved } } }';
-      await requestJson(fetchFn, gqlUrl, {
+      const data = await requestJson(fetchFn, gqlUrl, {
         method: 'POST',
         headers,
         body: { query: mutation, variables: { id: threadId } },
       });
-      return { threadId, resolved: Boolean(resolved) };
+      if (Array.isArray(data?.errors) && data.errors.length > 0) {
+        const err = new Error(`GitHub GraphQL thread resolution failed: ${data.errors.map(e => e?.message || 'error').join('; ')}`);
+        err.code = 'forge-graphql-error';
+        throw err;
+      }
+      const returnedThread = resolved ? data?.data?.resolveReviewThread?.thread : data?.data?.unresolveReviewThread?.thread;
+      if (!returnedThread || Boolean(returnedThread.isResolved) !== Boolean(resolved)) {
+        const err = new Error(`GitHub GraphQL did not confirm thread "${threadId}" isResolved=${Boolean(resolved)}`);
+        err.code = 'forge-graphql-error';
+        throw err;
+      }
+      return { threadId: String(returnedThread.id || threadId), resolved: Boolean(returnedThread.isResolved) };
     },
     async submitReview(repo, number, { verdict, body = '', comments = [], explicitBinding = null }) {
-      const headers = await headersFor(repo, explicitBinding);
+      const { cred, headers } = await authContextFor(repo, explicitBinding);
       const base = buildApiBaseUrl(repo);
       const event = verdict === 'approve' ? 'APPROVE' : (verdict === 'request-changes' ? 'REQUEST_CHANGES' : 'COMMENT');
+      const formattedComments = (Array.isArray(comments) ? comments : []).map(c => {
+        if (!c?.path || !Number.isInteger(c?.line) || !c?.body) {
+          const err = new Error('GitHub inline review comments require path, integer line, and body');
+          err.code = 'invalid-input';
+          throw err;
+        }
+        return { path: c.path, line: c.line, body: c.body };
+      });
       const data = await requestJson(fetchFn, `${base}/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.repo)}/pulls/${number}/reviews`, {
         method: 'POST',
         headers,
-        body: { event, body, ...(comments.length > 0 ? { comments } : {}) },
+        body: { event, body, ...(formattedComments.length > 0 ? { comments: formattedComments } : {}) },
       });
       return {
         reviewId: String(data?.id || `rev-${Date.now()}`),
+        author: data?.user?.login || cred.username || null,
+        authorIsBot: data?.user?.type === 'Bot',
         verdict,
         body,
         submittedAt: data?.submitted_at || new Date().toISOString(),
@@ -388,7 +666,7 @@ function createGitHubAdapter({ fetchFn = globalThis.fetch, accountBindings = {},
     },
     async mergePr(repo, number, { method = 'squash', commitTitle = null, expectedHeadSha = null, explicitBinding = null }) {
       if (!ALLOWED_MERGE_METHODS.has(method)) throw new Error(`Unsupported merge method: ${method}`);
-      const headers = await headersFor(repo, explicitBinding);
+      const { headers } = await authContextFor(repo, explicitBinding);
       const base = buildApiBaseUrl(repo);
       const data = await requestJson(fetchFn, `${base}/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.repo)}/pulls/${number}/merge`, {
         method: 'PUT',
@@ -409,14 +687,27 @@ function createGitHubAdapter({ fetchFn = globalThis.fetch, accountBindings = {},
  * policy statuses, and PR completion into Aperture's canonical PRs-as-Conversations schema.
  */
 function createAdoAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, resolveVaultCredential } = {}) {
-  const headersFor = async (repo, explicitBinding) => {
+  const authContextFor = async (repo, explicitBinding) => {
     const cred = await resolveScopedCredential(repo, { accountBindings, explicitBinding, resolveVaultCredential });
-    return { Authorization: buildAuthHeader('ado', cred) };
+    return { cred, headers: { Authorization: buildAuthHeader('ado', cred) } };
   };
 
   const ADO_RESOLVED_STATUSES = new Set(['fixed', 'wontFix', 'closed', 'byDesign']);
 
+  function buildAdoThreadContext(path, line) {
+    if (!path) return undefined;
+    const normalizedPath = path.startsWith('/') ? path : `/${path}`;
+    return {
+      filePath: normalizedPath,
+      ...(Number.isInteger(line) && line >= 1
+        ? { rightFileStart: { line, offset: 1 }, rightFileEnd: { line, offset: 1 } }
+        : {}),
+    };
+  }
+
   function mapAdoPr(repo, raw, { threadsRaw = [], statusesRaw = [], prProfile = {} } = {}) {
+    const scheme = repo.scheme === 'http' ? 'http' : 'https';
+    const portPart = repo.port ? `:${repo.port}` : '';
     const merged = String(raw.status || '').toLowerCase() === 'completed';
     const state = merged ? 'merged' : (String(raw.status || '').toLowerCase() === 'abandoned' ? 'closed' : 'open');
     const stripRef = r => String(r || '').replace(/^refs\/heads\//u, '');
@@ -473,7 +764,7 @@ function createAdoAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, re
       headSha: raw.lastMergeSourceCommit?.commitId || '',
       baseRef: stripRef(raw.targetRefName),
       baseSha: raw.lastMergeTargetCommit?.commitId || '',
-      url: raw.url || `https://${repo.host}/${repo.org}/${repo.project}/_git/${repo.repo}/pullrequest/${raw.pullRequestId}`,
+      url: raw.url || `${scheme}://${repo.host}${portPart}/${encodeURIComponent(repo.org)}/${encodeURIComponent(repo.project)}/_git/${encodeURIComponent(repo.repo)}/pullrequest/${raw.pullRequestId}`,
       mergeable: raw.mergeStatus !== 'conflicts' && raw.mergeStatus !== 'rejectedByPolicy',
       checks,
       threads,
@@ -488,7 +779,7 @@ function createAdoAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, re
     async openPr(repo, { title, body = '', headRef, baseRef, draft = false, explicitBinding = null, prProfile = {} }) {
       const safeHead = assertValidBranchName(headRef, 'headRef');
       const safeBase = assertValidBranchName(baseRef, 'baseRef');
-      const headers = await headersFor(repo, explicitBinding);
+      const { headers } = await authContextFor(repo, explicitBinding);
       const base = buildApiBaseUrl(repo);
       const data = await requestJson(fetchFn, `${base}/pullrequests?api-version=7.1`, {
         method: 'POST',
@@ -503,8 +794,8 @@ function createAdoAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, re
       });
       return mapAdoPr(repo, data, { prProfile });
     },
-    async updatePr(repo, number, { title, body, state, explicitBinding = null, prProfile = {} }) {
-      const headers = await headersFor(repo, explicitBinding);
+    async updatePr(repo, number, { title, body, state, baseRef, explicitBinding = null, prProfile = {} }) {
+      const { headers } = await authContextFor(repo, explicitBinding);
       const base = buildApiBaseUrl(repo);
       const data = await requestJson(fetchFn, `${base}/pullrequests/${number}?api-version=7.1`, {
         method: 'PATCH',
@@ -512,43 +803,62 @@ function createAdoAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, re
         body: {
           ...(title !== undefined ? { title } : {}),
           ...(body !== undefined ? { description: body } : {}),
-          ...(state === 'closed' ? { status: 'abandoned' } : {}),
+          ...(baseRef !== undefined ? { targetRefName: `refs/heads/${assertValidBranchName(baseRef, 'baseRef')}` } : {}),
+          ...(state === 'closed' ? { status: 'abandoned' } : (state === 'open' ? { status: 'active' } : {})),
         },
       });
       return mapAdoPr(repo, data, { prProfile });
     },
     async getPr(repo, number, { explicitBinding = null, prProfile = {} } = {}) {
-      const headers = await headersFor(repo, explicitBinding);
+      const { headers } = await authContextFor(repo, explicitBinding);
       const base = buildApiBaseUrl(repo);
       const prData = await requestJson(fetchFn, `${base}/pullrequests/${number}?api-version=7.1`, { headers });
-      const threadsRes = await requestJson(fetchFn, `${base}/pullrequests/${number}/threads?api-version=7.1`, { headers }).catch(() => ({ value: [] }));
-      const statusesRes = await requestJson(fetchFn, `${base}/pullrequests/${number}/statuses?api-version=7.1`, { headers }).catch(() => ({ value: [] }));
-      return mapAdoPr(repo, prData, {
-        threadsRaw: threadsRes?.value || [],
-        statusesRaw: statusesRes?.value || [],
-        prProfile,
+      const threadsRaw = await requestPaginatedItems(fetchFn, `${base}/pullrequests/${number}/threads?api-version=7.1`, {
+        headers,
+        mode: 'ado',
+        extractItems: d => (Array.isArray(d?.value) ? d.value : []),
       });
+      const statusesRaw = await requestPaginatedItems(fetchFn, `${base}/pullrequests/${number}/statuses?api-version=7.1`, {
+        headers,
+        mode: 'ado',
+        extractItems: d => (Array.isArray(d?.value) ? d.value : []),
+      });
+      return mapAdoPr(repo, prData, { threadsRaw, statusesRaw, prProfile });
     },
-    async replyToThread(repo, number, { threadId, body, explicitBinding = null }) {
-      const headers = await headersFor(repo, explicitBinding);
+    async replyToThread(repo, number, { threadId = null, body, path = null, line = null, explicitBinding = null }) {
+      const { cred, headers } = await authContextFor(repo, explicitBinding);
       const base = buildApiBaseUrl(repo);
-      const numericId = String(threadId || '').replace(/^ado-thr-/u, '');
+      if (threadId && !/^ado-thr-\d+$/u.test(String(threadId))) {
+        const err = new Error(`Invalid ADO threadId "${threadId}": expected ado-thr-<id> or omit threadId for a new thread`);
+        err.code = 'unsupported-operation';
+        throw err;
+      }
+      const numericId = threadId ? String(threadId).replace(/^ado-thr-/u, '') : '';
       const url = numericId
         ? `${base}/pullrequests/${number}/threads/${encodeURIComponent(numericId)}/comments?api-version=7.1`
         : `${base}/pullrequests/${number}/threads?api-version=7.1`;
+      const threadContext = !numericId ? buildAdoThreadContext(path, line) : undefined;
       const payload = numericId
         ? { content: body, commentType: 'text' }
-        : { comments: [{ content: body, commentType: 'text' }], status: 'active' };
+        : {
+            comments: [{ content: body, commentType: 'text' }],
+            status: 'active',
+            ...(threadContext ? { threadContext } : {}),
+          };
       const data = await requestJson(fetchFn, url, { method: 'POST', headers, body: payload });
+      const firstComment = Array.isArray(data?.comments) ? data.comments[0] : data;
       return {
-        commentId: String(data?.id || `c-${Date.now()}`),
+        commentId: String(firstComment?.id || data?.id || `c-${Date.now()}`),
         threadId: threadId || `ado-thr-${data?.id || 'new'}`,
+        ...(path ? { kind: 'inline', path, line: Number.isInteger(line) ? line : null } : {}),
+        author: firstComment?.author?.uniqueName || firstComment?.author?.displayName || cred.username || null,
+        authorIsBot: Boolean(firstComment?.author?.isContainer),
         body,
-        createdAt: data?.publishedDate || new Date().toISOString(),
+        createdAt: firstComment?.publishedDate || data?.publishedDate || new Date().toISOString(),
       };
     },
     async resolveThread(repo, number, { threadId, resolved = true, explicitBinding = null }) {
-      const headers = await headersFor(repo, explicitBinding);
+      const { headers } = await authContextFor(repo, explicitBinding);
       const base = buildApiBaseUrl(repo);
       const numericId = String(threadId || '').replace(/^ado-thr-/u, '');
       await requestJson(fetchFn, `${base}/pullrequests/${number}/threads/${encodeURIComponent(numericId)}?api-version=7.1`, {
@@ -558,26 +868,90 @@ function createAdoAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, re
       });
       return { threadId, resolved: Boolean(resolved) };
     },
-    async submitReview(repo, number, { verdict, body = '', reviewerId = 'me', explicitBinding = null }) {
-      const headers = await headersFor(repo, explicitBinding);
+    async submitReview(repo, number, { verdict, body = '', comments = [], reviewerId = 'me', explicitBinding = null }) {
+      const { cred, headers } = await authContextFor(repo, explicitBinding);
       const base = buildApiBaseUrl(repo);
+      const validComments = (Array.isArray(comments) ? comments : []).map(ic => {
+        if (!ic || typeof ic.body !== 'string' || !ic.body.trim()) {
+          const err = new Error('ADO review comments require a non-empty body');
+          err.code = 'invalid-input';
+          throw err;
+        }
+        return ic;
+      });
       const vote = verdict === 'approve' ? 10 : (verdict === 'request-changes' ? -10 : 0);
-      await requestJson(fetchFn, `${base}/pullrequests/${number}/reviewers/${encodeURIComponent(reviewerId)}?api-version=7.1`, {
+      const revData = await requestJson(fetchFn, `${base}/pullrequests/${number}/reviewers/${encodeURIComponent(reviewerId)}?api-version=7.1`, {
         method: 'PUT',
         headers,
         body: { vote },
       });
+      const reviewAuthor = revData?.uniqueName || revData?.displayName || cred.username || null;
+      const authorIsBot = Boolean(revData?.isContainer);
+      const createdThreads = [];
       if (body) {
-        await requestJson(fetchFn, `${base}/pullrequests/${number}/threads?api-version=7.1`, {
+        const t = await requestJson(fetchFn, `${base}/pullrequests/${number}/threads?api-version=7.1`, {
           method: 'POST',
           headers,
           body: { comments: [{ content: body, commentType: 'text' }], status: verdict === 'request-changes' ? 'active' : 'closed' },
         });
+        createdThreads.push({
+          threadId: `ado-thr-${t?.id || Date.now()}`,
+          kind: 'discussion',
+          resolved: verdict !== 'request-changes',
+          rawStatus: verdict === 'request-changes' ? 'active' : 'closed',
+          path: null,
+          line: null,
+          blocking: verdict === 'request-changes',
+          comments: [{
+            commentId: String(t?.comments?.[0]?.id || `c-${Date.now()}`),
+            author: reviewAuthor || 'unknown',
+            isBot: authorIsBot,
+            body,
+            createdAt: t?.publishedDate || new Date().toISOString(),
+          }],
+        });
       }
-      return { reviewId: `ado-rev-${Date.now()}`, verdict, body, submittedAt: new Date().toISOString() };
+      for (const ic of validComments) {
+        const threadContext = buildAdoThreadContext(ic.path, ic.line);
+        const isBlocking = ic.blocking !== undefined ? Boolean(ic.blocking) : (verdict === 'request-changes' || Boolean(ic.path));
+        const t = await requestJson(fetchFn, `${base}/pullrequests/${number}/threads?api-version=7.1`, {
+          method: 'POST',
+          headers,
+          body: {
+            comments: [{ content: ic.body.trim(), commentType: 'text' }],
+            status: 'active',
+            ...(threadContext ? { threadContext } : {}),
+          },
+        });
+        createdThreads.push({
+          threadId: `ado-thr-${t?.id || Date.now()}`,
+          kind: ic.path ? 'inline' : 'discussion',
+          resolved: false,
+          rawStatus: 'active',
+          path: ic.path || null,
+          line: Number.isInteger(ic.line) ? ic.line : null,
+          blocking: isBlocking,
+          comments: [{
+            commentId: String(t?.comments?.[0]?.id || `c-${Date.now()}`),
+            author: reviewAuthor || 'unknown',
+            isBot: authorIsBot,
+            body: ic.body.trim(),
+            createdAt: t?.publishedDate || new Date().toISOString(),
+          }],
+        });
+      }
+      return {
+        reviewId: `ado-rev-${revData?.id || Date.now()}`,
+        author: reviewAuthor,
+        authorIsBot,
+        verdict,
+        body,
+        createdThreads,
+        submittedAt: new Date().toISOString(),
+      };
     },
     async mergePr(repo, number, { method = 'squash', commitTitle = null, expectedHeadSha = null, explicitBinding = null }) {
-      const headers = await headersFor(repo, explicitBinding);
+      const { headers } = await authContextFor(repo, explicitBinding);
       const base = buildApiBaseUrl(repo);
       const mergeStrategy = method === 'squash' ? 'squash' : (method === 'rebase' ? 'rebase' : 'noFastForward');
       const data = await requestJson(fetchFn, `${base}/pullrequests/${number}?api-version=7.1`, {
@@ -602,12 +976,16 @@ function createAdoAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, re
  * Stateless self-hosted Gitea / Forgejo adapter supporting custom ports and sub-path mounts.
  */
 function createGiteaAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, resolveVaultCredential } = {}) {
-  const headersFor = async (repo, explicitBinding) => {
+  const authContextFor = async (repo, explicitBinding) => {
     const cred = await resolveScopedCredential(repo, { accountBindings, explicitBinding, resolveVaultCredential });
-    return { Authorization: buildAuthHeader('gitea', cred) };
+    return { cred, headers: { Authorization: buildAuthHeader('gitea', cred) } };
   };
 
-  function mapGiteaPr(repo, raw, { reviewsRaw = [], commentsRaw = [], statusesRaw = [], prProfile = {} } = {}) {
+  function isGiteaWipTitle(title) {
+    return /^(?:\[?wip\]?|draft)\s*:/iu.test(String(title || '').trim());
+  }
+
+  function mapGiteaPr(repo, raw, { reviewsRaw = [], reviewCommentsRaw = [], commentsRaw = [], statusesRaw = [], prProfile = {} } = {}) {
     const merged = Boolean(raw.merged || raw.merged_at);
     const reviews = (Array.isArray(reviewsRaw) ? reviewsRaw : []).map(r => ({
       reviewId: String(r.id),
@@ -618,12 +996,27 @@ function createGiteaAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, 
       body: r.body || '',
       submittedAt: r.submitted_at || raw.updated_at,
     }));
-    const threads = (Array.isArray(commentsRaw) ? commentsRaw : []).map(c => ({
-      threadId: `gt-thr-${c.id}`,
-      kind: c.path ? 'inline' : 'discussion',
+    const inlineThreads = (Array.isArray(reviewCommentsRaw) ? reviewCommentsRaw : []).map(c => ({
+      threadId: `gt-rev-thr-${c.id}`,
+      kind: 'inline',
       resolved: Boolean(c.resolved),
       path: c.path || null,
-      line: Number.isInteger(c.line) ? c.line : null,
+      line: Number.isInteger(c.line) ? c.line : (Number.isInteger(c.position) ? c.position : (Number.isInteger(c.original_position) ? c.original_position : null)),
+      comments: [{
+        commentId: String(c.id),
+        author: c.user?.login || 'unknown',
+        isBot: Boolean(c.user?.is_bot),
+        body: c.body || '',
+        createdAt: c.created_at || raw.updated_at,
+      }],
+    }));
+    const discussionThreads = (Array.isArray(commentsRaw) ? commentsRaw : []).map(c => ({
+      threadId: `gt-disc-${c.id}`,
+      kind: 'discussion',
+      resolved: Boolean(c.resolved),
+      blocking: false,
+      path: null,
+      line: null,
       comments: [{
         commentId: String(c.id),
         author: c.user?.login || 'unknown',
@@ -645,7 +1038,7 @@ function createGiteaAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, 
       body: raw.body || '',
       state: raw.state,
       merged,
-      draft: Boolean(raw.draft || raw.work_in_progress),
+      draft: Boolean(raw.draft || raw.work_in_progress || isGiteaWipTitle(raw.title)),
       author: raw.user?.login || 'unknown',
       headRef: raw.head?.ref || '',
       headSha: raw.head?.sha || '',
@@ -654,7 +1047,7 @@ function createGiteaAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, 
       url: raw.html_url || '',
       mergeable: raw.mergeable !== false,
       checks,
-      threads,
+      threads: [...inlineThreads, ...discussionThreads],
       reviews,
       prProfile,
       updatedAt: raw.updated_at || new Date().toISOString(),
@@ -663,20 +1056,27 @@ function createGiteaAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, 
 
   return {
     forgeKind: 'gitea',
-    async openPr(repo, { title, body = '', headRef, baseRef, explicitBinding = null, prProfile = {} }) {
+    async openPr(repo, { title, body = '', headRef, baseRef, draft = false, explicitBinding = null, prProfile = {} }) {
       const safeHead = assertValidBranchName(headRef, 'headRef');
       const safeBase = assertValidBranchName(baseRef, 'baseRef');
-      const headers = await headersFor(repo, explicitBinding);
+      const { headers } = await authContextFor(repo, explicitBinding);
       const base = buildApiBaseUrl(repo);
+      const effectiveTitle = draft && !isGiteaWipTitle(title) ? `WIP: ${title}` : title;
       const data = await requestJson(fetchFn, `${base}/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.repo)}/pulls`, {
         method: 'POST',
         headers,
-        body: { title, body, head: safeHead, base: safeBase },
+        body: { title: effectiveTitle, body, head: safeHead, base: safeBase },
       });
-      return mapGiteaPr(repo, data, { prProfile });
+      const mapped = mapGiteaPr(repo, data, { prProfile });
+      if (draft && !mapped.draft) {
+        const err = new Error('Gitea instance did not honor WIP/draft PR state');
+        err.code = 'unsupported-operation';
+        throw err;
+      }
+      return mapped;
     },
     async updatePr(repo, number, { title, body, state, baseRef, explicitBinding = null, prProfile = {} }) {
-      const headers = await headersFor(repo, explicitBinding);
+      const { headers } = await authContextFor(repo, explicitBinding);
       const base = buildApiBaseUrl(repo);
       const data = await requestJson(fetchFn, `${base}/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.repo)}/pulls/${number}`, {
         method: 'PATCH',
@@ -691,54 +1091,138 @@ function createGiteaAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, 
       return mapGiteaPr(repo, data, { prProfile });
     },
     async getPr(repo, number, { explicitBinding = null, prProfile = {} } = {}) {
-      const headers = await headersFor(repo, explicitBinding);
+      const { headers } = await authContextFor(repo, explicitBinding);
       const base = buildApiBaseUrl(repo);
       const root = `${base}/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.repo)}`;
       const prData = await requestJson(fetchFn, `${root}/pulls/${number}`, { headers });
-      const reviewsRaw = await requestJson(fetchFn, `${root}/pulls/${number}/reviews`, { headers }).catch(() => []);
-      const commentsRaw = await requestJson(fetchFn, `${root}/issues/${number}/comments`, { headers }).catch(() => []);
+      const reviewsRaw = await requestPaginatedItems(fetchFn, `${root}/pulls/${number}/reviews`, { headers });
+      const reviewCommentsRaw = [];
+      for (const rev of reviewsRaw) {
+        if (rev?.id === undefined || rev?.id === null) continue;
+        const revComments = await requestPaginatedItems(fetchFn, `${root}/pulls/${number}/reviews/${encodeURIComponent(rev.id)}/comments`, { headers });
+        reviewCommentsRaw.push(...revComments);
+      }
+      const commentsRaw = await requestPaginatedItems(fetchFn, `${root}/issues/${number}/comments`, { headers });
       const statusesRaw = prData.head?.sha
-        ? await requestJson(fetchFn, `${root}/commits/${encodeURIComponent(prData.head.sha)}/statuses`, { headers }).catch(() => [])
+        ? await requestPaginatedItems(fetchFn, `${root}/commits/${encodeURIComponent(prData.head.sha)}/statuses`, { headers })
         : [];
-      return mapGiteaPr(repo, prData, { reviewsRaw, commentsRaw, statusesRaw, prProfile });
+      return mapGiteaPr(repo, prData, { reviewsRaw, reviewCommentsRaw, commentsRaw, statusesRaw, prProfile });
     },
-    async replyToThread(repo, number, { threadId, body, explicitBinding = null }) {
-      const headers = await headersFor(repo, explicitBinding);
+    async replyToThread(repo, number, { threadId = null, body, path = null, line = null, commitId = null, explicitBinding = null }) {
+      const { cred, headers } = await authContextFor(repo, explicitBinding);
       const base = buildApiBaseUrl(repo);
-      const data = await requestJson(fetchFn, `${base}/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.repo)}/issues/${number}/comments`, {
+      const root = `${base}/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.repo)}`;
+
+      if (!threadId && path) {
+        if (!Number.isInteger(line) || line < 1) {
+          const err = new Error('Gitea anchored inline comments require path and positive integer line');
+          err.code = 'invalid-input';
+          throw err;
+        }
+        const data = await requestJson(fetchFn, `${root}/pulls/${number}/reviews`, {
+          method: 'POST',
+          headers,
+          body: {
+            event: 'COMMENT',
+            body: '',
+            ...(commitId ? { commit_id: commitId } : {}),
+            comments: [{ path, new_position: line, body }],
+          },
+        });
+        return {
+          commentId: String(data?.id || `c-${Date.now()}`),
+          threadId: `gt-rev-thr-${data?.id || Date.now()}`,
+          kind: 'inline',
+          path,
+          line,
+          author: data?.user?.login || cred.username || null,
+          authorIsBot: Boolean(data?.user?.is_bot),
+          body,
+          createdAt: data?.submitted_at || new Date().toISOString(),
+        };
+      }
+
+      if (threadId && threadId !== 'discussion' && !String(threadId).startsWith('gt-disc-')) {
+        const err = new Error(`Gitea REST API does not support replying inside existing inline review thread "${threadId}"; omit threadId to post a top-level discussion comment`);
+        err.code = 'unsupported-operation';
+        throw err;
+      }
+
+      const data = await requestJson(fetchFn, `${root}/issues/${number}/comments`, {
         method: 'POST',
         headers,
         body: { body },
       });
       return {
         commentId: String(data?.id || `c-${Date.now()}`),
-        threadId: threadId || 'discussion',
+        threadId: threadId && String(threadId).startsWith('gt-disc-') ? threadId : `gt-disc-${data?.id || Date.now()}`,
+        author: data?.user?.login || cred.username || null,
+        authorIsBot: Boolean(data?.user?.is_bot),
         body: data?.body || body,
         createdAt: data?.created_at || new Date().toISOString(),
       };
     },
     async resolveThread(_repo, _number, { threadId, resolved = true }) {
-      // Normalized fallback when a Gitea instance lacks native comment resolution endpoints.
+      // Normalized fallback persisted by stable threadId in Gateway store when Gitea lacks native thread resolution.
       return { threadId, resolved: Boolean(resolved), fallbackNormalized: true };
     },
-    async submitReview(repo, number, { verdict, body = '', explicitBinding = null }) {
-      const headers = await headersFor(repo, explicitBinding);
+    async submitReview(repo, number, { verdict, body = '', comments = [], commitId = null, explicitBinding = null }) {
+      const { cred, headers } = await authContextFor(repo, explicitBinding);
       const base = buildApiBaseUrl(repo);
+      const root = `${base}/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.repo)}`;
+      const formattedComments = (Array.isArray(comments) ? comments : []).map(c => {
+        if (!c || typeof c.body !== 'string' || !c.body.trim() || !c.path || !Number.isInteger(c.line) || c.line < 1) {
+          const err = new Error('Gitea inline review comments require path, positive integer line, and non-empty body');
+          err.code = 'invalid-input';
+          throw err;
+        }
+        return { path: c.path, new_position: c.line, body: c.body.trim() };
+      });
       const event = verdict === 'approve' ? 'APPROVED' : (verdict === 'request-changes' ? 'REQUEST_CHANGES' : 'COMMENT');
-      const data = await requestJson(fetchFn, `${base}/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.repo)}/pulls/${number}/reviews`, {
+      const data = await requestJson(fetchFn, `${root}/pulls/${number}/reviews`, {
         method: 'POST',
         headers,
-        body: { event, body },
+        body: {
+          event,
+          body,
+          ...(commitId ? { commit_id: commitId } : {}),
+          ...(formattedComments.length > 0 ? { comments: formattedComments } : {}),
+        },
       });
+      const author = data?.user?.login || cred.username || null;
+      const authorIsBot = Boolean(data?.user?.is_bot);
+      let createdThreads = [];
+      if (formattedComments.length > 0 && data?.id !== undefined && data?.id !== null) {
+        const postedComments = await requestPaginatedItems(fetchFn, `${root}/pulls/${number}/reviews/${encodeURIComponent(data.id)}/comments`, { headers });
+        createdThreads = postedComments.map(c => ({
+          threadId: `gt-rev-thr-${c.id}`,
+          kind: 'inline',
+          resolved: Boolean(c.resolved),
+          rawStatus: c.resolved ? 'resolved' : 'active',
+          path: c.path || null,
+          line: Number.isInteger(c.line) ? c.line : (Number.isInteger(c.position) ? c.position : null),
+          blocking: verdict === 'request-changes' || !c.resolved,
+          comments: [{
+            commentId: String(c.id),
+            author: c.user?.login || author || 'unknown',
+            isBot: Boolean(c.user?.is_bot ?? authorIsBot),
+            body: c.body || '',
+            createdAt: c.created_at || data?.submitted_at || new Date().toISOString(),
+          }],
+        }));
+      }
       return {
         reviewId: String(data?.id || `rev-${Date.now()}`),
+        author,
+        authorIsBot,
         verdict,
         body,
+        createdThreads,
         submittedAt: data?.submitted_at || new Date().toISOString(),
       };
     },
     async mergePr(repo, number, { method = 'squash', commitTitle = null, expectedHeadSha = null, explicitBinding = null }) {
-      const headers = await headersFor(repo, explicitBinding);
+      const { headers } = await authContextFor(repo, explicitBinding);
       const base = buildApiBaseUrl(repo);
       const Do = method === 'squash' ? 'squash' : (method === 'rebase' ? 'rebase' : 'merge');
       await requestJson(fetchFn, `${base}/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.repo)}/pulls/${number}/merge`, {

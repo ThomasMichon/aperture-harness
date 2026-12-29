@@ -14,6 +14,7 @@ import {
   GATEWAY_STATE_PROTOCOL, GATEWAY_STATE_SERVICE, canActorWriteState, createGatewayStateStreamSession, isAdminActor,
 } from './state-service.mjs';
 import { createGatewayStateStore } from './state-store.mjs';
+import { createForgeAdapterRegistry } from './forge-adapters.mjs';
 import { openForgeStore } from './forge-store.mjs';
 import { createArtifactApiHandler, openArtifactStore } from './artifact-store.mjs';
 import { createBrowserAuthHandler } from './browser-auth.mjs';
@@ -43,6 +44,10 @@ export function createGatewayHub({
   forgeStorePath = null,
   forgeAdapterRegistry = null,
   forgeAccountBindings = {},
+  forgeVaultService = 'vault',
+  forgeVaultRole = null,
+  forgeVaultMachineId = null,
+  forgeAllowOfflineSimulation = false,
   statePolicy = {},
   providerPolicy = {},
   hubMachineId = 'gateway-hub',
@@ -70,8 +75,84 @@ export function createGatewayHub({
   const ownsArtifactStore = !artifactStore && Boolean(artifactStoreDir);
   const activeArtifactStore = artifactStore || (artifactStoreDir ? openArtifactStore(artifactStoreDir) : null);
   const ownsForgeStore = !forgeStore && Boolean(forgeStorePath);
+  const resolveHubVaultCredential = async ({ bindingId, repoKey, forgeKind, instance }) => {
+    const candidates = listProviders({
+      service: forgeVaultService || 'vault',
+      ...(forgeVaultRole ? { role: forgeVaultRole } : {}),
+      ...(forgeVaultMachineId ? { machineId: forgeVaultMachineId } : {}),
+    });
+    const target = candidates[0] || null;
+    if (!target) {
+      const err = new Error(`No registered Vault provider "${forgeVaultService || 'vault'}" available on Gateway Hub for "${bindingId}" (${repoKey})`);
+      err.code = 'vault-credential-unavailable';
+      throw err;
+    }
+    const opened = await openHubStream({
+      service: target.service,
+      role: target.role,
+      machineId: target.machineId,
+      actor: { principal: hubMachineId, roles: ['admin', 'gateway-hub'], machineId: hubMachineId },
+      timeoutMs: 5000,
+    });
+    const { stream } = opened;
+    return await new Promise((resolveCred, rejectCred) => {
+      let buf = '';
+      let settled = false;
+      const done = (fn, val) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        try { stream.close?.(); } catch {}
+        fn(val);
+      };
+      const timer = setTimeout(() => {
+        const err = new Error(`Timed out resolving Vault binding "${bindingId}" via Hub provider "${target.machineId}"`);
+        err.code = 'vault-credential-unavailable';
+        done(rejectCred, err);
+      }, 5000);
+      timer.unref();
+      stream.onData((chunk) => {
+        buf += Buffer.from(chunk).toString('utf8');
+        const nl = buf.indexOf('\n');
+        if (nl === -1) return;
+        const line = buf.slice(0, nl).trim();
+        try {
+          const reply = JSON.parse(line);
+          if (!reply?.ok || typeof reply?.token !== 'string' || !reply.token.trim()) {
+            const err = new Error(reply?.message || `Vault provider rejected credential lookup for "${bindingId}"`);
+            err.code = reply?.code || 'vault-credential-unavailable';
+            done(rejectCred, err);
+            return;
+          }
+          done(resolveCred, {
+            token: reply.token.trim(),
+            scheme: reply.scheme || null,
+            username: reply.username || null,
+          });
+        } catch (parseErr) {
+          done(rejectCred, parseErr);
+        }
+      });
+      stream.onClose(() => {
+        const err = new Error(`Vault provider stream closed before returning credential for "${bindingId}"`);
+        err.code = 'vault-credential-unavailable';
+        done(rejectCred, err);
+      });
+      stream.write(Buffer.from(`${JSON.stringify({ op: 'get-credential', bindingId, repoKey, forgeKind, instance })}\n`, 'utf8'));
+    });
+  };
+  const effectiveForgeAdapterRegistry = forgeAdapterRegistry || (forgeStorePath && !forgeAllowOfflineSimulation
+    ? createForgeAdapterRegistry({
+        accountBindings: forgeAccountBindings,
+        resolveVaultCredential: resolveHubVaultCredential,
+      })
+    : null);
   const activeForgeStore = forgeStore || (forgeStorePath
-    ? openForgeStore(forgeStorePath, { adapterRegistry: forgeAdapterRegistry, accountBindings: forgeAccountBindings })
+    ? openForgeStore(forgeStorePath, {
+        adapterRegistry: effectiveForgeAdapterRegistry,
+        accountBindings: forgeAccountBindings,
+        allowOfflineSimulation: Boolean(forgeAllowOfflineSimulation),
+      })
     : null);
   const resolveArtifactScope = (actor) => {
     const raw = typeof actor.scopeKey === 'string' && actor.scopeKey.length > 0

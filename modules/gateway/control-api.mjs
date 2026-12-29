@@ -629,6 +629,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
         threadId: { type: 'string' },
         prProfile: { type: 'object' },
         linkedRepoKeys: { type: 'array', items: { type: 'string' } },
+        idempotencyKey: { type: 'string' },
       },
     },
   },
@@ -648,6 +649,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
         baseRef: { type: 'string' },
         headSha: { type: 'string' },
         checks: { type: 'array' },
+        idempotencyKey: { type: 'string' },
       },
     },
   },
@@ -700,6 +702,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
         path: { type: 'string' },
         line: { type: 'integer' },
         blocking: { type: 'boolean' },
+        idempotencyKey: { type: 'string' },
       },
     },
   },
@@ -711,7 +714,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
     inputSchema: {
       type: 'object',
       required: ['prId', 'threadId'],
-      properties: { prId: { type: 'string' }, threadId: { type: 'string' }, resolved: { type: 'boolean' } },
+      properties: { prId: { type: 'string' }, threadId: { type: 'string' }, resolved: { type: 'boolean' }, idempotencyKey: { type: 'string' } },
     },
   },
   {
@@ -727,6 +730,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
         verdict: { type: 'string', enum: ['approve', 'comment', 'request-changes'] },
         body: { type: 'string' },
         comments: { type: 'array' },
+        idempotencyKey: { type: 'string' },
       },
     },
   },
@@ -760,6 +764,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
         operatorConsent: { type: 'boolean' },
         commitTitle: { type: 'string' },
         expectedHeadSha: { type: 'string' },
+        idempotencyKey: { type: 'string' },
       },
     },
   },
@@ -3088,6 +3093,9 @@ export function createControlPlane({
           break;
         }
         case 'repos.upsert': {
+          if (!admin) {
+            throw new StateStoreError('forbidden', 'Operator/admin authorization is required to register or modify repository descriptors, Vault bindings, visibility, or merge policies');
+          }
           const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
           if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
           result = forge.upsertRepo(params);
@@ -3130,14 +3138,14 @@ export function createControlPlane({
         case 'prs.open': {
           const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
           if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
-          result = await forge.openPr({ ...params, actor: actor.principal });
+          result = await forge.openPr({ ...params, actor: actor.principal, idempotencyKey: params.idempotencyKey });
           emitChange('pr.opened', { prId: result.pr.prId, repoKey: result.pr.repoKey, threadId: result.pr.threadId });
           break;
         }
         case 'prs.update': {
           const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
           if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
-          result = await forge.updatePr(params);
+          result = await forge.updatePr({ ...params, actor: actor.principal, idempotencyKey: params.idempotencyKey });
           emitChange('pr.updated', { prId: result.pr.prId, state: result.pr.state });
           break;
         }
@@ -3164,7 +3172,7 @@ export function createControlPlane({
         case 'prs.reply': {
           const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
           if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
-          result = await forge.replyToPrThread({ ...params, author: actor.principal });
+          result = await forge.replyToPrThread({ ...params, author: actor.principal, idempotencyKey: params.idempotencyKey });
           emitChange('pr.replied', { prId: result.pr.prId, threadId: result.thread.threadId });
           break;
         }
@@ -3175,6 +3183,8 @@ export function createControlPlane({
             prId: params.prId,
             threadId: params.threadId,
             resolved: params.resolved !== false,
+            actor: actor.principal,
+            idempotencyKey: params.idempotencyKey,
           });
           emitChange('pr.thread.resolved', { prId: result.pr.prId, threadId: result.thread.threadId, resolved: result.thread.resolved });
           break;
@@ -3182,7 +3192,7 @@ export function createControlPlane({
         case 'prs.review': {
           const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
           if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
-          result = await forge.submitPrReview({ ...params, reviewer: actor.principal });
+          result = await forge.submitPrReview({ ...params, reviewer: actor.principal, idempotencyKey: params.idempotencyKey });
           emitChange('pr.reviewed', { prId: result.pr.prId, verdict: result.review.verdict });
           break;
         }
@@ -3206,6 +3216,7 @@ export function createControlPlane({
             actor: actor.principal,
             actorKind,
             operatorConsent: Boolean(params.operatorConsent && admin),
+            idempotencyKey: params.idempotencyKey,
           });
           emitChange('pr.merged', { prId: result.pr.prId, mergeSha: result.pr.mergeSha, claimSettled: Boolean(result.claim) });
           break;
@@ -3216,7 +3227,9 @@ export function createControlPlane({
 
       return { ok: true, id: request.id ?? null, op, result };
     } catch (err) {
-      const code = err instanceof StateStoreError ? err.code : 'internal-error';
+      const code = err instanceof StateStoreError
+        ? err.code
+        : (typeof err?.code === 'string' && err.code ? err.code : 'internal-error');
       return {
         ok: false,
         id: request?.id ?? null,

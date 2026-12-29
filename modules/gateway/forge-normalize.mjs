@@ -15,16 +15,36 @@ export const ALLOWED_MERGE_POLICIES = Object.freeze(new Set(['self-merge', 'cons
 export const ALLOWED_MERGE_METHODS = Object.freeze(new Set(['squash', 'merge', 'rebase']));
 
 const SAFE_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
+const SAFE_ADO_SEGMENT_RE = /^[A-Za-z0-9](?:[A-Za-z0-9 ._-]{0,126}[A-Za-z0-9._-])?$/u;
 const SAFE_HOST_RE = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/iu;
 const SAFE_BRANCH_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,119}$/u;
 const SAFE_VAULT_BINDING_RE = /^[a-z0-9][a-z0-9._:/@-]{1,127}$/iu;
 const RAW_SECRET_RE = /(?:gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,}|sk-[A-Za-z0-9_-]{12,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|bearer\s+\S+|basic\s+\S+)/iu;
+
+function safeDecodeSegment(val, label) {
+  if (typeof val !== 'string') {
+    throw new Error(`Invalid ${label} path segment: "${String(val)}"`);
+  }
+  try {
+    return decodeURIComponent(val);
+  } catch {
+    throw new Error(`Invalid percent-encoded ${label} path segment: "${val}"`);
+  }
+}
 
 function assertSafeSegment(val, label) {
   if (typeof val !== 'string' || !SAFE_SEGMENT_RE.test(val) || val === '.' || val === '..') {
     throw new Error(`Invalid ${label} path segment: "${String(val)}"`);
   }
   return val;
+}
+
+function assertSafeAdoSegment(val, label) {
+  const decoded = safeDecodeSegment(val, label);
+  if (!SAFE_ADO_SEGMENT_RE.test(decoded) || decoded === '.' || decoded === '..' || decoded.includes('..') || /[/\\:#?%]/u.test(decoded)) {
+    throw new Error(`Invalid ${label} path segment: "${String(val)}"`);
+  }
+  return decoded;
 }
 
 export function assertSafeVaultBindingId(val, label = 'accountBinding') {
@@ -49,13 +69,26 @@ function defaultPortForScheme(protocol) {
 }
 
 function buildCanonicalCloneUrl({ forgeKind, host, port, basePath, org, project, owner, repo, scheme = 'https' }) {
-  const defaultPort = defaultPortForScheme(`${scheme}:`);
-  const hostPort = port !== null && port !== defaultPort ? `${host}:${port}` : host;
+  // `port` is already normalized against the original transport scheme, so any non-null port is preserved.
+  const hostPort = port !== null ? `${host}:${port}` : host;
   if (forgeKind === 'ado') {
-    return `${scheme}://${hostPort}/${org}/${project}/_git/${repo}`;
+    return `${scheme}://${hostPort}/${encodeURIComponent(org)}/${encodeURIComponent(project)}/_git/${encodeURIComponent(repo)}`;
   }
   const base = basePath ? basePath : '';
   return `${scheme}://${hostPort}${base}/${owner}/${repo}.git`;
+}
+
+function normalizeSchemeOption(rawScheme, fallback = 'https') {
+  const s = String(rawScheme || fallback).trim().toLowerCase().replace(/:$/u, '');
+  if (s === 'http' || s === 'https') return s;
+  if (s === 'ssh') return 'https';
+  throw new Error(`Unsupported repository transport scheme: "${String(rawScheme)}"`);
+}
+
+function normalizeTransportScheme(rawScheme, fallback = 'https') {
+  const s = String(rawScheme || fallback).trim().toLowerCase().replace(/:$/u, '');
+  if (s === 'http' || s === 'https' || s === 'ssh') return s;
+  throw new Error(`Unsupported repository transport scheme: "${String(rawScheme)}"`);
 }
 
 /**
@@ -75,6 +108,7 @@ export function normalizeForgeRepo(input, {
   defaultForgeKind = 'github',
   defaultHost = 'github.com',
   cloneScheme = 'https',
+  transportScheme = null,
 } = {}) {
   if (!input) {
     throw new Error('normalizeForgeRepo requires a canonical repoKey, repository URL, owner/repo slug, or structured object');
@@ -87,22 +121,27 @@ export function normalizeForgeRepo(input, {
     }
     const rawHost = String(input.host || (forgeKind === 'ado' ? 'dev.azure.com' : defaultHost)).trim().toLowerCase();
     if (!SAFE_HOST_RE.test(rawHost)) throw new Error(`Invalid forge host: "${rawHost}"`);
-    const portNum = input.port !== undefined && input.port !== null && input.port !== '' ? Number(input.port) : null;
-    if (portNum !== null && (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535)) {
+    const effectiveTransport = normalizeTransportScheme(input.transportScheme || input.scheme || transportScheme || cloneScheme);
+    const effectiveScheme = normalizeSchemeOption(input.scheme || cloneScheme);
+    const rawPort = input.port !== undefined && input.port !== null && input.port !== '' ? Number(input.port) : null;
+    if (rawPort !== null && (!Number.isInteger(rawPort) || rawPort < 1 || rawPort > 65535)) {
       throw new Error(`Invalid forge port: "${String(input.port)}"`);
     }
+    const defPort = defaultPortForScheme(`${effectiveTransport}:`);
+    const portNum = rawPort !== null && rawPort !== defPort ? rawPort : null;
     const hostPort = portNum !== null ? `${rawHost}:${portNum}` : rawHost;
 
     if (forgeKind === 'ado') {
-      const org = assertSafeSegment(String(input.org || input.owner || '').trim(), 'ado org').toLowerCase();
-      const project = assertSafeSegment(String(input.project || '').trim(), 'ado project').toLowerCase();
-      const repo = assertSafeSegment(String(input.repo || '').trim().replace(/\.git$/iu, ''), 'ado repo').toLowerCase();
+      const org = assertSafeSegment(safeDecodeSegment(String(input.org || input.owner || '').trim(), 'ado org'), 'ado org').toLowerCase();
+      const project = assertSafeAdoSegment(String(input.project || '').trim(), 'ado project').toLowerCase();
+      const repo = assertSafeAdoSegment(String(input.repo || '').trim().replace(/\.git$/iu, ''), 'ado repo').toLowerCase();
       const instance = hostPort;
-      const slug = `${org}/${project}/${repo}`;
+      const slug = `${encodeURIComponent(org)}/${encodeURIComponent(project)}/${encodeURIComponent(repo)}`;
       const repoKey = `ado:${instance}/${slug}`;
       return {
         repoKey,
         forgeKind: 'ado',
+        scheme: effectiveScheme,
         instance,
         host: rawHost,
         port: portNum,
@@ -113,15 +152,15 @@ export function normalizeForgeRepo(input, {
         owner: org,
         repo,
         slug,
-        cloneUrl: buildCanonicalCloneUrl({ forgeKind: 'ado', host: rawHost, port: portNum, org, project, repo, scheme: cloneScheme }),
+        cloneUrl: buildCanonicalCloneUrl({ forgeKind: 'ado', host: rawHost, port: portNum, org, project, repo, scheme: effectiveScheme }),
       };
     }
 
     const baseSegs = typeof input.basePath === 'string' && input.basePath.trim()
-      ? input.basePath.trim().replace(/^\/+|\/+$/gu, '').split('/').filter(Boolean).map(s => assertSafeSegment(s, 'basePath'))
+      ? input.basePath.trim().replace(/^\/+|\/+$/gu, '').split('/').filter(Boolean).map(s => assertSafeSegment(safeDecodeSegment(s, 'basePath'), 'basePath'))
       : [];
-    const owner = assertSafeSegment(String(input.owner || input.org || '').trim(), 'owner').toLowerCase();
-    const repo = assertSafeSegment(String(input.repo || '').trim().replace(/\.git$/iu, ''), 'repo').toLowerCase();
+    const owner = assertSafeSegment(safeDecodeSegment(String(input.owner || input.org || '').trim(), 'owner'), 'owner').toLowerCase();
+    const repo = assertSafeSegment(safeDecodeSegment(String(input.repo || '').trim().replace(/\.git$/iu, ''), 'repo'), 'repo').toLowerCase();
     const basePath = baseSegs.length > 0 ? `/${baseSegs.join('/')}` : null;
     const instance = basePath ? `${hostPort}${basePath}` : hostPort;
     const slug = `${owner}/${repo}`;
@@ -129,6 +168,7 @@ export function normalizeForgeRepo(input, {
     return {
       repoKey,
       forgeKind,
+      scheme: effectiveScheme,
       instance,
       host: rawHost,
       port: portNum,
@@ -139,7 +179,7 @@ export function normalizeForgeRepo(input, {
       owner,
       repo,
       slug,
-      cloneUrl: buildCanonicalCloneUrl({ forgeKind, host: rawHost, port: portNum, basePath, owner, repo, scheme: cloneScheme }),
+      cloneUrl: buildCanonicalCloneUrl({ forgeKind, host: rawHost, port: portNum, basePath, owner, repo, scheme: effectiveScheme }),
     };
   }
 
@@ -163,7 +203,7 @@ export function normalizeForgeRepo(input, {
       if (parts.length !== 3) {
         throw new Error(`Invalid ADO repoKey "${raw}": expected ado:<host>/<org>/<project>/<repo>`);
       }
-      return normalizeForgeRepo({ forgeKind: 'ado', host: hostPart, port, org: parts[0], project: parts[1], repo: parts[2] }, { cloneScheme });
+      return normalizeForgeRepo({ forgeKind: 'ado', host: hostPart, port, org: parts[0], project: parts[1], repo: parts[2] }, { cloneScheme, transportScheme: transportScheme || cloneScheme });
     }
     if (parts.length < 2) {
       throw new Error(`Invalid ${forgeKind} repoKey "${raw}": expected ${forgeKind}:<host>[/<basePath>]/<owner>/<repo>`);
@@ -171,7 +211,7 @@ export function normalizeForgeRepo(input, {
     const repo = parts[parts.length - 1];
     const owner = parts[parts.length - 2];
     const basePath = parts.length > 2 ? parts.slice(0, -2).join('/') : null;
-    return normalizeForgeRepo({ forgeKind, host: hostPart, port, basePath, owner, repo }, { cloneScheme });
+    return normalizeForgeRepo({ forgeKind, host: hostPart, port, basePath, owner, repo }, { cloneScheme, transportScheme: transportScheme || cloneScheme });
   }
 
   // 2. SCP-style SSH remote (`<user>@<host>:org/repo.git`, `<user>@<ado-host>:v3/org/proj/repo`)
@@ -180,17 +220,17 @@ export function normalizeForgeRepo(input, {
     const host = scpMatch[1].toLowerCase();
     const pathParts = scpMatch[2].replace(/\.git$/iu, '').replace(/^\/+|\/+$/gu, '').split('/').filter(Boolean);
     if (host === 'ssh.dev.azure.com' && pathParts[0] === 'v3' && pathParts.length === 4) {
-      return normalizeForgeRepo({ forgeKind: 'ado', host: 'dev.azure.com', org: pathParts[1], project: pathParts[2], repo: pathParts[3] }, { cloneScheme });
+      return normalizeForgeRepo({ forgeKind: 'ado', host: 'dev.azure.com', org: pathParts[1], project: pathParts[2], repo: pathParts[3] }, { cloneScheme, transportScheme: 'ssh' });
     }
     const inferredForge = host.includes('github') ? 'github' : (host.includes('azure.com') || host.includes('visualstudio.com') ? 'ado' : defaultForgeKind);
     if (inferredForge === 'ado' && pathParts.length >= 3) {
-      return normalizeForgeRepo({ forgeKind: 'ado', host, org: pathParts[0], project: pathParts[1], repo: pathParts[2] }, { cloneScheme });
+      return normalizeForgeRepo({ forgeKind: 'ado', host, org: pathParts[0], project: pathParts[1], repo: pathParts[2] }, { cloneScheme, transportScheme: 'ssh' });
     }
     if (pathParts.length < 2) throw new Error(`Cannot parse SSH repository remote "${raw}"`);
     const repo = pathParts[pathParts.length - 1];
     const owner = pathParts[pathParts.length - 2];
     const basePath = pathParts.length > 2 ? pathParts.slice(0, -2).join('/') : null;
-    return normalizeForgeRepo({ forgeKind: inferredForge, host, basePath, owner, repo }, { cloneScheme });
+    return normalizeForgeRepo({ forgeKind: inferredForge, host, basePath, owner, repo }, { cloneScheme, transportScheme: 'ssh' });
   }
 
   // 3. Full URL (`https://`, `http://`, `ssh://`) — strip userinfo & omit only scheme default ports!
@@ -200,22 +240,23 @@ export function normalizeForgeRepo(input, {
       throw new Error(`Invalid repository URL: "${raw}"`);
     }
     const host = parsed.hostname.toLowerCase();
+    const origTransport = normalizeTransportScheme(parsed.protocol);
     const rawPort = parsed.port ? Number(parsed.port) : null;
     const defPort = defaultPortForScheme(parsed.protocol);
     const port = rawPort !== null && rawPort !== defPort ? rawPort : null;
     const scheme = parsed.protocol === 'http:' ? 'http' : 'https';
     const segs = parsed.pathname.replace(/\.git$/iu, '').replace(/^\/+|\/+$/gu, '').split('/').filter(Boolean);
     if (host === 'ssh.dev.azure.com' && segs[0] === 'v3' && segs.length === 4) {
-      return normalizeForgeRepo({ forgeKind: 'ado', host: 'dev.azure.com', port, org: segs[1], project: segs[2], repo: segs[3] }, { cloneScheme: 'https' });
+      return normalizeForgeRepo({ forgeKind: 'ado', host: 'dev.azure.com', port, org: segs[1], project: segs[2], repo: segs[3] }, { cloneScheme: 'https', transportScheme: origTransport });
     }
     if (host === 'dev.azure.com' || host.endsWith('.visualstudio.com')) {
       const gitIdx = segs.indexOf('_git');
       if (host === 'dev.azure.com' && gitIdx >= 2 && segs[gitIdx + 1]) {
-        return normalizeForgeRepo({ forgeKind: 'ado', host: 'dev.azure.com', port, org: segs[0], project: segs[1], repo: segs[gitIdx + 1] }, { cloneScheme: scheme });
+        return normalizeForgeRepo({ forgeKind: 'ado', host: 'dev.azure.com', port, org: segs[0], project: segs[1], repo: segs[gitIdx + 1] }, { cloneScheme: scheme, transportScheme: origTransport });
       }
       if (host.endsWith('.visualstudio.com') && gitIdx >= 1 && segs[gitIdx + 1]) {
         const org = host.slice(0, -'.visualstudio.com'.length);
-        return normalizeForgeRepo({ forgeKind: 'ado', host: 'dev.azure.com', port, org, project: segs[0], repo: segs[gitIdx + 1] }, { cloneScheme: scheme });
+        return normalizeForgeRepo({ forgeKind: 'ado', host: 'dev.azure.com', port, org, project: segs[0], repo: segs[gitIdx + 1] }, { cloneScheme: scheme, transportScheme: origTransport });
       }
       throw new Error(`Unsupported Azure DevOps repository URL shape: "${raw}"`);
     }
@@ -224,7 +265,7 @@ export function normalizeForgeRepo(input, {
     const repo = segs[segs.length - 1];
     const owner = segs[segs.length - 2];
     const basePath = segs.length > 2 ? segs.slice(0, -2).join('/') : null;
-    return normalizeForgeRepo({ forgeKind: inferredForge, host, port, basePath, owner, repo }, { cloneScheme: scheme });
+    return normalizeForgeRepo({ forgeKind: inferredForge, host, port, basePath, owner, repo }, { cloneScheme: scheme, transportScheme: origTransport });
   }
 
   // 4. Shorthand `owner/repo` (or ADO `org/project/repo`)
@@ -267,7 +308,7 @@ export function resolveVaultAccountBinding(repoInput, bindings = {}, { explicitB
   const candidates = [
     desc.repoKey,
     ...(desc.forgeKind === 'ado'
-      ? [`ado:${desc.instance}/${desc.org}/${desc.project}/*`, `ado:${desc.instance}/${desc.org}/*`]
+      ? [`ado:${desc.instance}/${encodeURIComponent(desc.org)}/${encodeURIComponent(desc.project)}/*`, `ado:${desc.instance}/${encodeURIComponent(desc.org)}/*`]
       : [`${desc.forgeKind}:${desc.instance}/${desc.owner}/*`]),
     `${desc.forgeKind}:${desc.instance}`,
     `${desc.forgeKind}:*`,
@@ -335,16 +376,9 @@ export function parsePrId(prId) {
   const forgeKind = head.slice(0, firstColon).toLowerCase();
   if (!ALLOWED_FORGE_KINDS.has(forgeKind)) throw new Error(`Unsupported forge in prId "${prId}"`);
   const rest = head.slice(firstColon + 1);
-  // Find the colon separating `<instance>` from `<slug>` (skipping optional `:port` digits inside instance!).
-  let splitIdx = -1;
-  for (let i = 0; i < rest.length; i++) {
-    if (rest[i] !== ':') continue;
-    const after = rest.slice(i + 1);
-    if (/^\d+(?:\/|$)/u.test(after)) continue; // host:port inside instance
-    splitIdx = i;
-    break;
-  }
-  if (splitIdx === -1) throw new Error(`Invalid canonical prId "${prId}": missing :<slug> separator`);
+  // Normalized slugs never contain ':', so the final colon always separates `<instance>` from `<slug>`.
+  const splitIdx = rest.lastIndexOf(':');
+  if (splitIdx <= 0 || splitIdx === rest.length - 1) throw new Error(`Invalid canonical prId "${prId}": missing :<slug> separator`);
   const instance = rest.slice(0, splitIdx);
   const slug = rest.slice(splitIdx + 1);
   const repo = normalizeForgeRepo(`${forgeKind}:${instance}/${slug}`);
@@ -376,8 +410,14 @@ export function checkCrossRepoLinkVisibility({ sourceVisibility = 'private', tar
   };
 }
 
+const MERGE_POLICY_STRICTNESS = Object.freeze({
+  'self-merge': 0,
+  'consent-gated': 1,
+  'human-only': 2,
+});
+
 export function normalizePrProfile(raw = {}) {
-  const p = raw && typeof raw === 'object' ? raw : {};
+  const p = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
   const mergePolicy = ALLOWED_MERGE_POLICIES.has(String(p.mergePolicy || '').toLowerCase())
     ? String(p.mergePolicy).toLowerCase()
     : 'consent-gated';
@@ -389,6 +429,7 @@ export function normalizePrProfile(raw = {}) {
     : [];
   const requiredApprovals = Number.isInteger(p.requiredApprovals) && p.requiredApprovals >= 0 ? p.requiredApprovals : 0;
   return {
+    ...p,
     mergePolicy,
     mergeMethod,
     requiredChecks,
@@ -397,6 +438,41 @@ export function normalizePrProfile(raw = {}) {
     allowSelfApproval: false, // Self-approval is unconditionally forbidden across all profiles.
     aiAttributionMode: typeof p.aiAttributionMode === 'string' && p.aiAttributionMode.trim() ? p.aiAttributionMode.trim() : 'disclose-to-other-parties',
   };
+}
+
+/**
+ * Merges a per-PR profile override onto a repository's mandatory `prProfile` such that
+ * per-PR options may ONLY strengthen (never weaken) mandatory merge gates.
+ */
+export function strengthenPrProfile(repoProfile = {}, overrideProfile = null) {
+  const base = normalizePrProfile(repoProfile);
+  if (!overrideProfile || typeof overrideProfile !== 'object' || Array.isArray(overrideProfile)) {
+    return base;
+  }
+  const over = normalizePrProfile(overrideProfile);
+  const baseRank = MERGE_POLICY_STRICTNESS[base.mergePolicy] ?? 1;
+  const overRank = MERGE_POLICY_STRICTNESS[over.mergePolicy] ?? 1;
+  const mergePolicy = overRank > baseRank ? over.mergePolicy : base.mergePolicy;
+  const requiredChecks = [...new Set([...(base.requiredChecks || []), ...(over.requiredChecks || [])])];
+  const requiredApprovals = Math.max(base.requiredApprovals, over.requiredApprovals);
+  const requireZeroBlockingThreads = Boolean(base.requireZeroBlockingThreads || over.requireZeroBlockingThreads);
+  const mergeMethod = overrideProfile.mergeMethod !== undefined && ALLOWED_MERGE_METHODS.has(String(overrideProfile.mergeMethod).toLowerCase())
+    ? String(overrideProfile.mergeMethod).toLowerCase()
+    : base.mergeMethod;
+  const aiAttributionMode = typeof overrideProfile.aiAttributionMode === 'string' && overrideProfile.aiAttributionMode.trim()
+    ? overrideProfile.aiAttributionMode.trim()
+    : base.aiAttributionMode;
+  return normalizePrProfile({
+    ...base,
+    ...overrideProfile,
+    mergePolicy,
+    mergeMethod,
+    requiredChecks,
+    requiredApprovals,
+    requireZeroBlockingThreads,
+    allowSelfApproval: false,
+    aiAttributionMode,
+  });
 }
 
 export function assertValidBranchName(branch, label = 'branch') {

@@ -794,6 +794,17 @@ export async function main(argv) {
               throw new Error('gateway-hub artifactStoreDir must be a non-empty string');
             }
           }
+          if (c.forges !== undefined && c.forges !== null) {
+            if (typeof c.forges !== 'object' || Array.isArray(c.forges)) {
+              throw new Error('gateway-hub forges must be an object { enabled?, storePath?, accountBindings?, vaultService?, vaultRole?, vaultMachineId? }');
+            }
+            if (c.forges.storePath !== undefined && c.forges.storePath !== null && (typeof c.forges.storePath !== 'string' || !c.forges.storePath.trim())) {
+              throw new Error('gateway-hub forges.storePath must be a non-empty string');
+            }
+            if (c.forges.accountBindings !== undefined && c.forges.accountBindings !== null && (typeof c.forges.accountBindings !== 'object' || Array.isArray(c.forges.accountBindings))) {
+              throw new Error('gateway-hub forges.accountBindings must be an object mapping repo rules to Vault binding IDs');
+            }
+          }
           buildVerifierFromConfig(c.auth);
         },
       });
@@ -873,6 +884,13 @@ export async function main(argv) {
         ? resolve(flags['artifact-store-dir'])
         : (cfg.artifactStoreDir ? resolve(cfg.artifactStoreDir) : null);
 
+      const forgeCfg = cfg.forges && typeof cfg.forges === 'object' ? cfg.forges : null;
+      const forgeStorePath = flags['forge-store-file']
+        ? resolve(flags['forge-store-file'])
+        : (forgeCfg?.storePath
+          ? resolve(forgeCfg.storePath)
+          : (statePath && forgeCfg?.enabled !== false ? join(dirname(resolve(statePath)), 'forges.sqlite') : null));
+
       const hub = createGatewayHub({
         verifyAuth: buildVerifierFromConfig(cfg.auth),
         browserAuth: cfg.browserAuth === undefined ? null : cfg.browserAuth,
@@ -881,6 +899,11 @@ export async function main(argv) {
         healthzMode,
         stateStore,
         artifactStoreDir,
+        forgeStorePath,
+        forgeAccountBindings: forgeCfg?.accountBindings || {},
+        forgeVaultService: forgeCfg?.vaultService || 'vault',
+        forgeVaultRole: forgeCfg?.vaultRole || null,
+        forgeVaultMachineId: forgeCfg?.vaultMachineId || null,
         statePolicy: stateCfg?.policy || {},
         providerPolicy: cfg.providerPolicy || {},
         hubMachineId: stateCfg?.machineId || 'gateway-hub',

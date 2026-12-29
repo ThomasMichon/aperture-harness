@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync, closeSync, existsSync, mkdirSync, openSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -14,8 +14,9 @@ import {
   normalizePrProfile,
   parsePrId,
   resolveVaultAccountBinding,
+  strengthenPrProfile,
 } from './forge-normalize.mjs';
-import { classifyParticipantKind } from './forge-adapters.mjs';
+import { classifyParticipantKind, computeReviewDecision } from './forge-adapters.mjs';
 
 // Phase 8.2: Centralized Multi-Forge State Manager & PRs-as-Conversations Engine.
 // Stores canonical multi-forge repository descriptors, Working Set short-lists (`pinned` + decaying
@@ -53,9 +54,17 @@ function makeError(code, message) {
   return err;
 }
 
+function canonicalJson(value) {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(v => canonicalJson(v)).join(',')}]`;
+  const keys = Object.keys(value).filter(k => value[k] !== undefined).sort();
+  return `{${keys.map(k => `${JSON.stringify(k)}:${canonicalJson(value[k])}`).join(',')}}`;
+}
+
 export function openForgeStore(dbPath = ':memory:', {
   adapterRegistry = null,
   accountBindings = {},
+  allowOfflineSimulation = false,
   recencyHalfLifeHours = DEFAULT_RECENCY_HALF_LIFE_HOURS,
   nowMs = () => Date.now(),
   onEvent = null,
@@ -137,6 +146,24 @@ export function openForgeStore(dbPath = ':memory:', {
       created_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_pr_events_pr ON pr_events(pr_id, cursor);
+
+    CREATE TABLE IF NOT EXISTS pr_thread_overrides (
+      pr_id TEXT NOT NULL,
+      thread_id TEXT NOT NULL,
+      resolved INTEGER NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (pr_id, thread_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS pr_idempotency (
+      principal TEXT NOT NULL,
+      op TEXT NOT NULL,
+      idempotency_key TEXT NOT NULL,
+      request_hash TEXT NOT NULL,
+      response_json TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (principal, op, idempotency_key)
+    );
   `);
 
   if (dbPath !== ':memory:') {
@@ -154,7 +181,75 @@ export function openForgeStore(dbPath = ':memory:', {
   }
 
   const waitListeners = new Map(); // prId -> Set<(event) => void>
-  const inFlightPolls = new Map(); // prId -> Promise<pr>
+  const pollSchedules = new Map(); // prId -> { timer, running, intervalMs, backoffMs, refreshFns: Set<fn> }
+  const prLocks = new Map(); // prId -> Promise<void>
+  const inFlightIdempotency = new Map(); // `${principal}\0${op}\0${key}` -> { requestHash, promise }
+  let closed = false;
+
+  async function withPrLock(prId, fn) {
+    const prev = prLocks.get(prId) || Promise.resolve();
+    let release;
+    const next = new Promise(r => { release = r; });
+    const tail = prev.then(() => next);
+    prLocks.set(prId, tail);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (prLocks.get(prId) === tail) prLocks.delete(prId);
+    }
+  }
+
+  function assertRemoteOrOfflineAllowed(opName) {
+    if (!adapterRegistry && !allowOfflineSimulation) {
+      throw makeError('forge-unavailable', `No forge adapter registry is configured for ${opName}; remote PR mutations require a configured forge adapter`);
+    }
+  }
+
+  async function withIdempotency({ principal = 'default', op, idempotencyKey = null, requestPayload = {} }, fn) {
+    if (idempotencyKey === undefined || idempotencyKey === null || idempotencyKey === '') {
+      return await fn();
+    }
+    if (typeof idempotencyKey !== 'string' || !idempotencyKey.trim() || idempotencyKey.length > 128) {
+      throw makeError('invalid-input', 'idempotencyKey must be a non-empty string up to 128 characters');
+    }
+    const cleanKey = idempotencyKey.trim();
+    const cleanPrincipal = String(principal || 'default').trim() || 'default';
+    const requestHash = createHash('sha256').update(canonicalJson(requestPayload), 'utf8').digest('hex');
+
+    const existing = db.prepare(
+      'SELECT request_hash, response_json FROM pr_idempotency WHERE principal = ? AND op = ? AND idempotency_key = ?',
+    ).get(cleanPrincipal, op, cleanKey);
+    if (existing) {
+      if (existing.request_hash !== requestHash) {
+        throw makeError('idempotency-conflict', `Idempotency key "${cleanKey}" for ${op} was already used with different request parameters`);
+      }
+      return JSON.parse(String(existing.response_json));
+    }
+
+    const memKey = `${cleanPrincipal}\0${op}\0${cleanKey}`;
+    const inflight = inFlightIdempotency.get(memKey);
+    if (inflight) {
+      if (inflight.requestHash !== requestHash) {
+        throw makeError('idempotency-conflict', `Idempotency key "${cleanKey}" for ${op} is in flight with different request parameters`);
+      }
+      return await inflight.promise;
+    }
+
+    const promise = (async () => {
+      const res = await fn();
+      db.prepare(`
+        INSERT OR IGNORE INTO pr_idempotency (principal, op, idempotency_key, request_hash, response_json, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+      `).run(cleanPrincipal, op, cleanKey, requestHash, JSON.stringify(res), currentIso());
+      return res;
+    })().finally(() => {
+      inFlightIdempotency.delete(memKey);
+    });
+    inFlightIdempotency.set(memKey, { requestHash, promise });
+    return await promise;
+  }
 
   function emitPrEvent(prId, eventType, payload = {}) {
     const createdAt = currentIso();
@@ -194,12 +289,17 @@ export function openForgeStore(dbPath = ':memory:', {
     if (!input || typeof input !== 'object') {
       throw makeError('invalid-input', 'upsertRepo requires a repository descriptor object');
     }
-    const norm = normalizeForgeRepo(input.repoKey || input.cloneUrl || input.repo || input, {
+    const preliminaryNorm = normalizeForgeRepo(input.repoKey || input.cloneUrl || input.repo || input, {
       defaultForgeKind: input.forgeKind || 'github',
       defaultHost: input.host || (input.forgeKind === 'ado' ? 'dev.azure.com' : 'github.com'),
+      ...(input.scheme ? { cloneScheme: input.scheme } : {}),
     });
-    const existingRow = db.prepare('SELECT * FROM repos WHERE repo_key = ?').get(norm.repoKey);
+    const existingRow = db.prepare('SELECT * FROM repos WHERE repo_key = ?').get(preliminaryNorm.repoKey);
     const existingDoc = existingRow ? JSON.parse(String(existingRow.doc_json)) : {};
+    const effectiveScheme = input.scheme || (typeof input.cloneUrl === 'string' && input.cloneUrl.startsWith('http://') ? 'http' : null) || existingDoc.scheme || preliminaryNorm.scheme || 'https';
+    const norm = effectiveScheme !== preliminaryNorm.scheme
+      ? normalizeForgeRepo(preliminaryNorm.repoKey, { cloneScheme: effectiveScheme })
+      : preliminaryNorm;
 
     const visibility = input.visibility !== undefined
       ? String(input.visibility).trim().toLowerCase()
@@ -256,7 +356,7 @@ export function openForgeStore(dbPath = ':memory:', {
       visibility,
       pinned ? 1 : 0,
       recencyScore,
-      existingRow ? Number(existingRow.last_activity_ms || now) : now,
+      now,
       JSON.stringify(mergedDoc),
       updatedAt,
     );
@@ -386,10 +486,21 @@ export function openForgeStore(dbPath = ':memory:', {
       const norm = normalizeForgeRepo(entry.repoKey || entry.repo || entry);
       const role = typeof entry.role === 'string' && ALLOWED_REPO_ROLES.has(entry.role.trim()) ? entry.role.trim() : 'library';
       const stored = getRepo(norm.repoKey, { atMs });
-      const visibility = entry.visibility || stored?.visibility || 'private';
+      let entryVis = null;
+      if (entry.visibility !== undefined && entry.visibility !== null) {
+        entryVis = String(entry.visibility).trim().toLowerCase();
+        if (!ALLOWED_VISIBILITIES.has(entryVis)) {
+          throw makeError('invalid-input', `Invalid visibility "${entry.visibility}" for project repo ${norm.repoKey}`);
+        }
+        if (stored && entryVis !== stored.visibility) {
+          throw makeError('visibility-violation', `Project "${projectId}" repo ${norm.repoKey} visibility "${entryVis}" conflicts with registered repository visibility "${stored.visibility}"`);
+        }
+      }
+      const visibility = stored ? stored.visibility : (entryVis || 'private');
       repoVisByKey.set(norm.repoKey, visibility);
+      const { repo: _rawRepo, cloneUrl: _rawCloneUrl, url: _rawUrl, ...safeEntry } = (isPlainObject(entry) ? entry : {});
       reposList.push({
-        ...entry,
+        ...safeEntry,
         repoKey: norm.repoKey,
         forgeKind: norm.forgeKind,
         role,
@@ -398,21 +509,40 @@ export function openForgeStore(dbPath = ':memory:', {
       });
     }
 
-    // Validate public-vs-private isolation on directional cross-repo links!
+    // Validate public-vs-private isolation on directional cross-repo links using authoritative visibility!
     const links = [];
     for (const lnk of (Array.isArray(input.links) ? input.links : (existingDoc.links || []))) {
       const fromNorm = normalizeForgeRepo(lnk.fromRepoKey || lnk.from);
       const toNorm = normalizeForgeRepo(lnk.toRepoKey || lnk.to);
-      const srcVis = lnk.fromVisibility || repoVisByKey.get(fromNorm.repoKey) || getRepo(fromNorm.repoKey)?.visibility || 'private';
-      const dstVis = lnk.toVisibility || repoVisByKey.get(toNorm.repoKey) || getRepo(toNorm.repoKey)?.visibility || 'private';
-      const visCheck = checkCrossRepoLinkVisibility({ sourceVisibility: srcVis, targetVisibility: dstVis });
+      const storedFrom = getRepo(fromNorm.repoKey, { atMs });
+      const storedTo = getRepo(toNorm.repoKey, { atMs });
+      const authSrcVis = storedFrom?.visibility || repoVisByKey.get(fromNorm.repoKey) || 'private';
+      const authDstVis = storedTo?.visibility || repoVisByKey.get(toNorm.repoKey) || 'private';
+      if (lnk.fromVisibility !== undefined && lnk.fromVisibility !== null) {
+        const reqSrcVis = String(lnk.fromVisibility).trim().toLowerCase();
+        if (!ALLOWED_VISIBILITIES.has(reqSrcVis)) throw makeError('invalid-input', `Invalid fromVisibility "${lnk.fromVisibility}"`);
+        if (reqSrcVis !== authSrcVis) {
+          throw makeError('visibility-violation', `Project "${projectId}" link fromVisibility "${reqSrcVis}" conflicts with authoritative visibility "${authSrcVis}" for ${fromNorm.repoKey}`);
+        }
+      }
+      if (lnk.toVisibility !== undefined && lnk.toVisibility !== null) {
+        const reqDstVis = String(lnk.toVisibility).trim().toLowerCase();
+        if (!ALLOWED_VISIBILITIES.has(reqDstVis)) throw makeError('invalid-input', `Invalid toVisibility "${lnk.toVisibility}"`);
+        if (reqDstVis !== authDstVis) {
+          throw makeError('visibility-violation', `Project "${projectId}" link toVisibility "${reqDstVis}" conflicts with authoritative visibility "${authDstVis}" for ${toNorm.repoKey}`);
+        }
+      }
+      const visCheck = checkCrossRepoLinkVisibility({ sourceVisibility: authSrcVis, targetVisibility: authDstVis });
       if (!visCheck.allowed) {
         throw makeError('visibility-violation', `Project "${projectId}" link ${fromNorm.repoKey} -> ${toNorm.repoKey} rejected: ${visCheck.reason}`);
       }
+      const { from: _rawFrom, to: _rawTo, ...safeLink } = (isPlainObject(lnk) ? lnk : {});
       links.push({
-        ...lnk,
+        ...safeLink,
         fromRepoKey: fromNorm.repoKey,
         toRepoKey: toNorm.repoKey,
+        fromVisibility: authSrcVis,
+        toVisibility: authDstVis,
         bidirectional: visCheck.bidirectional,
         sequencing: typeof lnk.sequencing === 'string' ? lnk.sequencing : 'independent',
       });
@@ -453,6 +583,23 @@ export function openForgeStore(dbPath = ':memory:', {
 
   // --- Centralized PRs-as-Conversations State & Thread-Bound Claims ---
 
+  function loadThreadOverrides(prId) {
+    const rows = db.prepare('SELECT thread_id, resolved FROM pr_thread_overrides WHERE pr_id = ?').all(prId);
+    const map = new Map();
+    for (const r of rows) map.set(String(r.thread_id), Boolean(r.resolved));
+    return map;
+  }
+
+  function saveThreadOverride(prId, threadId, resolved) {
+    db.prepare(`
+      INSERT INTO pr_thread_overrides (pr_id, thread_id, resolved, updated_at)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(pr_id, thread_id) DO UPDATE SET
+        resolved = excluded.resolved,
+        updated_at = excluded.updated_at
+    `).run(prId, threadId, resolved ? 1 : 0, currentIso());
+  }
+
   function savePrDoc(prDoc, { threadId = null } = {}) {
     const existing = db.prepare('SELECT * FROM prs WHERE pr_id = ?').get(prDoc.prId);
     const prevDoc = existing ? JSON.parse(String(existing.doc_json)) : {};
@@ -466,6 +613,22 @@ export function openForgeStore(dbPath = ':memory:', {
     if (Array.isArray(prDoc.checks)) merged.checks = prDoc.checks;
     if (Array.isArray(prDoc.threads)) merged.threads = prDoc.threads;
     if (Array.isArray(prDoc.reviews)) merged.reviews = prDoc.reviews;
+
+    // Reapply Gateway-persisted fallback thread resolution overrides (e.g. Gitea instances without native resolution).
+    const overrides = loadThreadOverrides(merged.prId);
+    if (overrides.size > 0 && Array.isArray(merged.threads)) {
+      merged.threads = merged.threads.map(t => {
+        if (!overrides.has(t.threadId)) return t;
+        const ov = overrides.get(t.threadId);
+        return {
+          ...t,
+          resolved: ov,
+          rawStatus: ov ? 'resolved' : 'active',
+          fallbackResolved: true,
+        };
+      });
+    }
+
     merged.unresolvedThreadCount = (merged.threads || []).filter(t => !t.resolved).length;
     merged.unresolvedBlockingCount = (merged.threads || []).filter(t => !t.resolved && t.blocking).length;
 
@@ -589,6 +752,91 @@ export function openForgeStore(dbPath = ':memory:', {
     }));
   }
 
+  function emitSnapshotDiffEvents(prevDoc, nextDoc) {
+    if (!prevDoc) {
+      const evType = nextDoc.merged ? 'pr.merged' : (nextDoc.state === 'closed' ? 'pr.closed' : 'pr.updated');
+      emitPrEvent(nextDoc.prId, evType, { state: nextDoc.state, headSha: nextDoc.headSha, reviewDecision: nextDoc.reviewDecision });
+      return;
+    }
+
+    if (nextDoc.merged && !prevDoc.merged) {
+      emitPrEvent(nextDoc.prId, 'pr.merged', { state: nextDoc.state, headSha: nextDoc.headSha });
+    } else if (nextDoc.state === 'closed' && prevDoc.state !== 'closed') {
+      emitPrEvent(nextDoc.prId, 'pr.closed', { state: nextDoc.state, headSha: nextDoc.headSha });
+    }
+
+    const normChecksKey = (doc) => canonicalJson(
+      (doc.checks || [])
+        .map(c => ({ name: c.name, status: c.status, required: Boolean(c.required) }))
+        .sort((a, b) => a.name.localeCompare(b.name)),
+    );
+    if (normChecksKey(prevDoc) !== normChecksKey(nextDoc)) {
+      emitPrEvent(nextDoc.prId, 'checks_changed', { headSha: nextDoc.headSha, checks: nextDoc.checks });
+    }
+
+    const prevThreadsById = new Map((prevDoc.threads || []).map(t => [t.threadId, t]));
+    let anyResolved = false;
+    let anyUnresolved = false;
+    let anyCommented = false;
+    for (const t of (nextDoc.threads || [])) {
+      const prevT = prevThreadsById.get(t.threadId);
+      if (!prevT) {
+        if ((t.comments || []).length > 0) anyCommented = true;
+      } else {
+        if (!prevT.resolved && t.resolved) anyResolved = true;
+        if (prevT.resolved && !t.resolved) anyUnresolved = true;
+        const prevIds = new Set((prevT.comments || []).map(c => c.commentId));
+        if ((t.comments || []).some(c => !prevIds.has(c.commentId)) || (t.comments || []).length > (prevT.comments || []).length) {
+          anyCommented = true;
+        }
+      }
+    }
+    if (anyResolved) emitPrEvent(nextDoc.prId, 'thread.resolved', { unresolvedThreadCount: nextDoc.unresolvedThreadCount });
+    if (anyUnresolved) emitPrEvent(nextDoc.prId, 'thread.unresolved', { unresolvedThreadCount: nextDoc.unresolvedThreadCount });
+    if (anyCommented) emitPrEvent(nextDoc.prId, 'commented', { threadCount: (nextDoc.threads || []).length });
+
+    const normReviewsKey = (doc) => canonicalJson(
+      (doc.reviews || []).map(r => ({ id: r.reviewId, author: r.author, verdict: r.verdict, commitSha: r.commitSha || null })),
+    );
+    const reviewsChanged = normReviewsKey(prevDoc) !== normReviewsKey(nextDoc) || prevDoc.reviewDecision !== nextDoc.reviewDecision;
+    if (reviewsChanged) {
+      const prevApproved = prevDoc.reviewDecision === 'APPROVED';
+      const nextApproved = nextDoc.reviewDecision === 'APPROVED';
+      const prevApproveIds = new Set((prevDoc.reviews || []).filter(r => r.verdict === 'approve').map(r => `${r.reviewId}:${r.author}`));
+      const hasNewApproval = (nextDoc.reviews || []).some(r => r.verdict === 'approve' && !prevApproveIds.has(`${r.reviewId}:${r.author}`));
+      if ((nextApproved && !prevApproved) || hasNewApproval) {
+        emitPrEvent(nextDoc.prId, 'approved', { reviewDecision: nextDoc.reviewDecision, headSha: nextDoc.headSha });
+      }
+      emitPrEvent(nextDoc.prId, 'review_changed', { reviewDecision: nextDoc.reviewDecision, headSha: nextDoc.headSha });
+    }
+
+    if (prevDoc.headSha !== nextDoc.headSha || prevDoc.title !== nextDoc.title || prevDoc.baseRef !== nextDoc.baseRef || prevDoc.draft !== nextDoc.draft) {
+      emitPrEvent(nextDoc.prId, 'pr.updated', { state: nextDoc.state, headSha: nextDoc.headSha });
+    }
+  }
+
+  async function refreshPrUnlocked(parsed, { explicitBinding = null, reconcileClaims = false } = {}) {
+    const row = db.prepare('SELECT * FROM prs WHERE pr_id = ?').get(parsed.prId);
+    const localDoc = row ? JSON.parse(String(row.doc_json)) : null;
+    if (!adapterRegistry) {
+      if (!localDoc) return null;
+      return { pr: localDoc, claim: getPrClaim(parsed.prId) };
+    }
+    const desc = resolveRepo(parsed.repoKey).descriptor;
+    const adapter = adapterRegistry.getAdapter(desc);
+    const effectiveProfile = strengthenPrProfile(desc.prProfile || {}, localDoc?.prProfile || null);
+    const remote = await adapter.getPr(desc, parsed.number, {
+      explicitBinding: explicitBinding || desc.accountBinding || null,
+      prProfile: effectiveProfile,
+    });
+    const saved = savePrDoc({ ...remote, prProfile: effectiveProfile }, { threadId: localDoc?.threadId || null });
+    if (reconcileClaims && (saved.state === 'merged' || saved.state === 'closed')) {
+      settleThreadPrClaim(saved.prId, saved.state === 'merged' ? 'pr-merged' : 'pr-closed');
+    }
+    emitSnapshotDiffEvents(localDoc, saved);
+    return { pr: saved, claim: getPrClaim(parsed.prId) };
+  }
+
   async function openPr({
     repo,
     title,
@@ -603,155 +851,173 @@ export function openForgeStore(dbPath = ':memory:', {
     linkedRepoKeys = [],
     number = null,
     headSha = null,
+    idempotencyKey = null,
   } = {}) {
-    if (typeof title !== 'string' || !title.trim()) throw makeError('invalid-input', 'prs.open requires a non-empty title');
-    const safeHead = assertValidBranchName(headRef, 'headRef');
-    const resolved = resolveRepo(repo);
-    const desc = resolved.descriptor;
-    const safeBase = assertValidBranchName(baseRef || desc.defaultBranch || 'main', 'baseRef');
-
-    // Enforce public-vs-private cross-link isolation before creating any PR on a public forge!
-    for (const linked of (Array.isArray(linkedRepoKeys) ? linkedRepoKeys : [])) {
-      const target = resolveRepo(linked).descriptor;
-      const check = checkCrossRepoLinkVisibility({
-        sourceVisibility: desc.visibility || 'private',
-        targetVisibility: target.visibility || 'private',
-      });
-      if (!check.allowed) {
-        throw makeError('visibility-violation', `Refusing to open PR on "${desc.repoKey}" linking to "${target.repoKey}": ${check.reason}`);
+    return await withIdempotency({
+      principal: actor,
+      op: 'prs.open',
+      idempotencyKey,
+      requestPayload: { repo, title, body, headRef, baseRef, draft, threadId, prProfile, linkedRepoKeys },
+    }, async () => {
+      assertRemoteOrOfflineAllowed('prs.open');
+      if (typeof title !== 'string' || !title.trim()) throw makeError('invalid-input', 'prs.open requires a non-empty title');
+      const safeHead = assertValidBranchName(headRef, 'headRef');
+      const resolved = resolveRepo(repo);
+      if (!resolved.declared) {
+        throw makeError('repo-not-registered', `Repository "${resolved.repoKey}" must be explicitly registered via repos.upsert with verified visibility and merge policy before opening pull requests`);
       }
-    }
+      const desc = resolved.descriptor;
+      const safeBase = assertValidBranchName(baseRef || desc.defaultBranch || 'main', 'baseRef');
 
-    const effectiveProfile = normalizePrProfile(prProfile || desc.prProfile || {});
-    let prDoc;
-    if (adapterRegistry) {
-      const adapter = adapterRegistry.getAdapter(desc);
-      prDoc = await adapter.openPr(desc, {
-        title: title.trim(),
-        body: String(body || ''),
-        headRef: safeHead,
-        baseRef: safeBase,
-        draft: Boolean(draft),
-        explicitBinding: explicitBinding || desc.accountBinding || null,
-        prProfile: effectiveProfile,
-      });
-    } else {
-      // Pure local/offline prototype mode when no remote forge adapter is attached.
-      const nextNum = Number.isInteger(number) && number >= 1
-        ? number
-        : ((db.prepare('SELECT COALESCE(MAX(number), 0) AS m FROM prs WHERE repo_key = ?').get(desc.repoKey)?.m || 0) + 1);
-      const idInfo = normalizePrId(desc, nextNum);
-      prDoc = {
-        schemaVersion: FORGE_SCHEMA_VERSION,
-        prId: idInfo.prId,
-        repoKey: desc.repoKey,
-        forgeKind: desc.forgeKind,
-        instance: desc.instance,
-        number: nextNum,
-        title: title.trim(),
-        body: String(body || ''),
-        state: 'open',
-        merged: false,
-        draft: Boolean(draft),
-        author: String(actor || 'agent'),
-        headRef: safeHead,
-        headSha: headSha || `sha-${randomUUID().slice(0, 8)}`,
-        baseRef: safeBase,
-        baseSha: '',
-        url: `${desc.cloneUrl.replace(/\.git$/u, '')}/pull/${nextNum}`,
-        mergeable: true,
-        reviewDecision: 'REVIEW_REQUIRED',
-        checks: [],
-        threads: [],
-        reviews: [],
-        unresolvedThreadCount: 0,
-        unresolvedBlockingCount: 0,
-        prProfile: effectiveProfile,
-        updatedAt: currentIso(),
-      };
-    }
+      // Enforce public-vs-private cross-link isolation before creating any PR on a public forge!
+      for (const linked of (Array.isArray(linkedRepoKeys) ? linkedRepoKeys : [])) {
+        const target = resolveRepo(linked).descriptor;
+        const check = checkCrossRepoLinkVisibility({
+          sourceVisibility: desc.visibility || 'private',
+          targetVisibility: target.visibility || 'private',
+        });
+        if (!check.allowed) {
+          throw makeError('visibility-violation', `Refusing to open PR on "${desc.repoKey}" linking to "${target.repoKey}": ${check.reason}`);
+        }
+      }
 
-    const saved = savePrDoc(prDoc, { threadId });
-    const claim = ensureThreadPrClaim(saved.prId, saved.repoKey, threadId);
-    touchRepoActivity(desc.repoKey, { weight: 2 });
-    const ev = emitPrEvent(saved.prId, 'pr.opened', { number: saved.number, headSha: saved.headSha, threadId });
-    return { pr: saved, claim, cursor: ev.cursor };
+      // Per-PR options may ONLY strengthen the repository's mandatory merge gates.
+      const effectiveProfile = strengthenPrProfile(desc.prProfile || {}, prProfile);
+      let prDoc;
+      if (adapterRegistry) {
+        const adapter = adapterRegistry.getAdapter(desc);
+        prDoc = await adapter.openPr(desc, {
+          title: title.trim(),
+          body: String(body || ''),
+          headRef: safeHead,
+          baseRef: safeBase,
+          draft: Boolean(draft),
+          explicitBinding: explicitBinding || desc.accountBinding || null,
+          prProfile: effectiveProfile,
+        });
+      } else {
+        // Explicit test-only offline simulation mode.
+        const nextNum = Number.isInteger(number) && number >= 1
+          ? number
+          : ((db.prepare('SELECT COALESCE(MAX(number), 0) AS m FROM prs WHERE repo_key = ?').get(desc.repoKey)?.m || 0) + 1);
+        const idInfo = normalizePrId(desc, nextNum);
+        prDoc = {
+          schemaVersion: FORGE_SCHEMA_VERSION,
+          prId: idInfo.prId,
+          repoKey: desc.repoKey,
+          forgeKind: desc.forgeKind,
+          instance: desc.instance,
+          number: nextNum,
+          title: title.trim(),
+          body: String(body || ''),
+          state: 'open',
+          merged: false,
+          draft: Boolean(draft),
+          author: String(actor || 'agent'),
+          headRef: safeHead,
+          headSha: headSha || `sha-${randomUUID().slice(0, 8)}`,
+          baseRef: safeBase,
+          baseSha: '',
+          url: `${desc.cloneUrl.replace(/\.git$/u, '')}/pull/${nextNum}`,
+          mergeable: true,
+          reviewDecision: 'REVIEW_REQUIRED',
+          checks: [],
+          threads: [],
+          reviews: [],
+          unresolvedThreadCount: 0,
+          unresolvedBlockingCount: 0,
+          prProfile: effectiveProfile,
+          updatedAt: currentIso(),
+        };
+      }
+
+      const saved = savePrDoc({ ...prDoc, prProfile: effectiveProfile }, { threadId });
+      const claim = ensureThreadPrClaim(saved.prId, saved.repoKey, threadId);
+      touchRepoActivity(desc.repoKey, { weight: 2 });
+      const ev = emitPrEvent(saved.prId, 'pr.opened', { number: saved.number, headSha: saved.headSha, threadId });
+      return { pr: saved, claim, cursor: ev.cursor };
+    });
   }
 
-  async function updatePr({ prId, title, body, state, baseRef, headSha, checks, explicitBinding = null } = {}) {
-    const parsed = parsePrId(prId);
-    const row = db.prepare('SELECT * FROM prs WHERE pr_id = ?').get(parsed.prId);
-    if (!row) throw makeError('not-found', `PR not found: ${parsed.prId}`);
-    const current = JSON.parse(String(row.doc_json));
-    const desc = resolveRepo(current.repoKey).descriptor;
+  async function updatePr({ prId, title, body, state, baseRef, headSha, checks, explicitBinding = null, actor = 'agent', idempotencyKey = null } = {}) {
+    return await withIdempotency({
+      principal: actor,
+      op: 'prs.update',
+      idempotencyKey,
+      requestPayload: { prId, title, body, state, baseRef, headSha, checks },
+    }, async () => {
+      assertRemoteOrOfflineAllowed('prs.update');
+      const parsed = parsePrId(prId);
+      if (adapterRegistry && (checks !== undefined || headSha !== undefined)) {
+        throw makeError('forbidden', 'Cannot inject checks or headSha via prs.update when a live forge adapter is active; refresh from the forge instead');
+      }
+      return await withPrLock(parsed.prId, async () => {
+        const row = db.prepare('SELECT * FROM prs WHERE pr_id = ?').get(parsed.prId);
+        if (!row) throw makeError('not-found', `PR not found: ${parsed.prId}`);
+        const current = JSON.parse(String(row.doc_json));
+        const desc = resolveRepo(current.repoKey).descriptor;
 
-    let updated;
-    if (adapterRegistry && (title !== undefined || body !== undefined || state !== undefined || baseRef !== undefined)) {
-      const adapter = adapterRegistry.getAdapter(desc);
-      const remote = await adapter.updatePr(desc, parsed.number, {
-        title,
-        body,
-        state,
-        baseRef,
-        explicitBinding: explicitBinding || desc.accountBinding || null,
-        prProfile: current.prProfile,
+        let updated;
+        if (adapterRegistry && (title !== undefined || body !== undefined || state !== undefined || baseRef !== undefined)) {
+          const adapter = adapterRegistry.getAdapter(desc);
+          const remote = await adapter.updatePr(desc, parsed.number, {
+            title,
+            body,
+            state,
+            baseRef,
+            explicitBinding: explicitBinding || desc.accountBinding || null,
+            prProfile: current.prProfile,
+          });
+          // Metadata-only update responses do not include reviews; preserve both existing reviews AND their effective decision!
+          const retainedReviews = current.reviews || [];
+          const { reviewDecision } = computeReviewDecision(retainedReviews, remote.author || current.author);
+          updated = savePrDoc({
+            ...current,
+            ...remote,
+            checks: current.checks || [],
+            threads: current.threads || [],
+            reviews: retainedReviews,
+            reviewDecision,
+          }, { threadId: current.threadId });
+        } else {
+          updated = savePrDoc({
+            ...current,
+            ...(title !== undefined ? { title: String(title) } : {}),
+            ...(body !== undefined ? { body: String(body) } : {}),
+            ...(state !== undefined ? { state: String(state), merged: state === 'merged' } : {}),
+            ...(baseRef !== undefined ? { baseRef: assertValidBranchName(baseRef, 'baseRef') } : {}),
+            ...(headSha !== undefined ? { headSha: String(headSha) } : {}),
+            ...(checks !== undefined ? { checks } : {}),
+            updatedAt: currentIso(),
+          }, { threadId: current.threadId });
+        }
+
+        let settledClaim = null;
+        if (updated.state === 'closed' || updated.state === 'merged') {
+          settledClaim = settleThreadPrClaim(updated.prId, updated.state === 'merged' ? 'pr-merged' : 'pr-closed');
+        }
+        const evType = updated.state === 'closed' ? 'pr.closed' : (checks !== undefined ? 'checks_changed' : 'pr.updated');
+        const ev = emitPrEvent(updated.prId, evType, { state: updated.state, headSha: updated.headSha });
+        return { pr: updated, claim: settledClaim || getPrClaim(updated.prId), cursor: ev.cursor };
       });
-      updated = savePrDoc({
-        ...current,
-        ...remote,
-        checks: checks !== undefined ? checks : current.checks,
-        threads: current.threads,
-        reviews: current.reviews,
-      }, { threadId: current.threadId });
-    } else {
-      updated = savePrDoc({
-        ...current,
-        ...(title !== undefined ? { title: String(title) } : {}),
-        ...(body !== undefined ? { body: String(body) } : {}),
-        ...(state !== undefined ? { state: String(state), merged: state === 'merged' } : {}),
-        ...(baseRef !== undefined ? { baseRef: assertValidBranchName(baseRef, 'baseRef') } : {}),
-        ...(headSha !== undefined ? { headSha: String(headSha) } : {}),
-        ...(checks !== undefined ? { checks } : {}),
-        updatedAt: currentIso(),
-      }, { threadId: current.threadId });
-    }
-
-    let settledClaim = null;
-    if (updated.state === 'closed' || updated.state === 'merged') {
-      settledClaim = settleThreadPrClaim(updated.prId, updated.state === 'merged' ? 'pr-merged' : 'pr-closed');
-    }
-    const evType = updated.state === 'closed' ? 'pr.closed' : (checks !== undefined ? 'checks_changed' : 'pr.updated');
-    const ev = emitPrEvent(updated.prId, evType, { state: updated.state, headSha: updated.headSha });
-    return { pr: updated, claim: settledClaim || getPrClaim(updated.prId), cursor: ev.cursor };
+    });
   }
 
   // Strictly read-only inspection (never triggers forge writes or claim mutations).
   async function getPr(prId, { refresh = false, explicitBinding = null } = {}) {
     const parsed = parsePrId(prId);
-    const row = db.prepare('SELECT * FROM prs WHERE pr_id = ?').get(parsed.prId);
-    const localDoc = row ? JSON.parse(String(row.doc_json)) : null;
-
     if (!refresh) {
+      const row = db.prepare('SELECT * FROM prs WHERE pr_id = ?').get(parsed.prId);
+      const localDoc = row ? JSON.parse(String(row.doc_json)) : null;
       if (!localDoc) return null;
       return { pr: localDoc, claim: getPrClaim(parsed.prId) };
     }
-    if (!adapterRegistry) {
-      if (!localDoc) return null;
-      return { pr: localDoc, claim: getPrClaim(parsed.prId) };
-    }
-    const desc = resolveRepo(parsed.repoKey).descriptor;
-    const adapter = adapterRegistry.getAdapter(desc);
-    const remote = await adapter.getPr(desc, parsed.number, {
-      explicitBinding: explicitBinding || desc.accountBinding || null,
-      prProfile: localDoc?.prProfile || desc.prProfile || {},
-    });
-    const saved = savePrDoc(remote, { threadId: localDoc?.threadId || null });
-    // Read-only refresh reports current state cleanly; emit change event if head/state/threads changed.
-    if (!localDoc || localDoc.state !== saved.state || localDoc.headSha !== saved.headSha || localDoc.unresolvedThreadCount !== saved.unresolvedThreadCount || (localDoc.reviews || []).length !== (saved.reviews || []).length) {
-      const evType = saved.merged ? 'pr.merged' : (saved.state === 'closed' ? 'pr.closed' : 'review_changed');
-      emitPrEvent(saved.prId, evType, { state: saved.state, headSha: saved.headSha, reviewDecision: saved.reviewDecision });
-    }
-    return { pr: saved, claim: getPrClaim(parsed.prId) };
+    return await withPrLock(parsed.prId, async () => refreshPrUnlocked(parsed, { explicitBinding, reconcileClaims: false }));
+  }
+
+  async function syncPrBackground(prId, { explicitBinding = null } = {}) {
+    const parsed = parsePrId(prId);
+    return await withPrLock(parsed.prId, async () => refreshPrUnlocked(parsed, { explicitBinding, reconcileClaims: true }));
   }
 
   function listPrs({ repoKey = null, forgeKind = null, state = null, threadId = null, limit = 50 } = {}) {
@@ -781,156 +1047,277 @@ export function openForgeStore(dbPath = ':memory:', {
     return pr.threads || [];
   }
 
-  async function replyToPrThread({ prId, threadId = null, body, author = 'agent', isBot = false, path = null, line = null, blocking = false, explicitBinding = null } = {}) {
-    if (typeof body !== 'string' || !body.trim()) throw makeError('invalid-input', 'prs.reply requires non-empty body');
-    const parsed = parsePrId(prId);
-    const row = db.prepare('SELECT * FROM prs WHERE pr_id = ?').get(parsed.prId);
-    if (!row) throw makeError('not-found', `PR not found: ${parsed.prId}`);
-    const pr = JSON.parse(String(row.doc_json));
-    const desc = resolveRepo(pr.repoKey).descriptor;
+  async function replyToPrThread({ prId, threadId = null, body, author = 'agent', isBot = false, path = null, line = null, blocking = false, explicitBinding = null, idempotencyKey = null } = {}) {
+    return await withIdempotency({
+      principal: author,
+      op: 'prs.reply',
+      idempotencyKey,
+      requestPayload: { prId, threadId, body, path, line, blocking },
+    }, async () => {
+      assertRemoteOrOfflineAllowed('prs.reply');
+      if (typeof body !== 'string' || !body.trim()) throw makeError('invalid-input', 'prs.reply requires non-empty body');
+      const parsed = parsePrId(prId);
+      return await withPrLock(parsed.prId, async () => {
+        const row = db.prepare('SELECT * FROM prs WHERE pr_id = ?').get(parsed.prId);
+        if (!row) throw makeError('not-found', `PR not found: ${parsed.prId}`);
+        const pr = JSON.parse(String(row.doc_json));
+        const desc = resolveRepo(pr.repoKey).descriptor;
+        const existingTarget = threadId ? (pr.threads || []).find(t => t.threadId === threadId) : null;
 
-    let remoteReply = null;
-    if (adapterRegistry) {
-      const adapter = adapterRegistry.getAdapter(desc);
-      remoteReply = await adapter.replyToThread(desc, parsed.number, {
-        threadId,
-        body: body.trim(),
-        explicitBinding: explicitBinding || desc.accountBinding || null,
+        let remoteReply = null;
+        if (adapterRegistry) {
+          const adapter = adapterRegistry.getAdapter(desc);
+          remoteReply = await adapter.replyToThread(desc, parsed.number, {
+            threadId,
+            replyTargetId: existingTarget?.replyTargetId || null,
+            body: body.trim(),
+            path,
+            line,
+            commitId: pr.headSha || null,
+            explicitBinding: explicitBinding || desc.accountBinding || null,
+          });
+        }
+
+        const threads = (pr.threads || []).map(t => ({ ...t, comments: [...(t.comments || [])] }));
+        const commentAuthor = remoteReply?.author || String(author || 'agent');
+        const commentIsBot = remoteReply?.authorIsBot !== undefined ? Boolean(remoteReply.authorIsBot) : (isBot === true);
+        const comment = {
+          commentId: remoteReply?.commentId || `c-${randomUUID().slice(0, 8)}`,
+          author: commentAuthor,
+          authorKind: classifyParticipantKind(commentAuthor, commentIsBot),
+          ...(remoteReply?.author ? { submittedByPrincipal: String(author || 'agent') } : {}),
+          body: body.trim(),
+          createdAt: remoteReply?.createdAt || currentIso(),
+        };
+
+        let targetThread = threadId ? threads.find(t => t.threadId === threadId) : null;
+        if (!targetThread) {
+          const newTid = remoteReply?.threadId || threadId || `thr-${randomUUID().slice(0, 8)}`;
+          targetThread = {
+            threadId: newTid,
+            ...(remoteReply?.replyTargetId ? { replyTargetId: String(remoteReply.replyTargetId) } : {}),
+            kind: (remoteReply?.kind || (path ? 'inline' : 'discussion')) === 'inline' ? 'inline' : 'discussion',
+            resolved: false,
+            rawStatus: 'active',
+            path: remoteReply?.path ?? (path || null),
+            line: Number.isInteger(remoteReply?.line) ? remoteReply.line : (Number.isInteger(line) ? line : null),
+            blocking: Boolean(blocking),
+            comments: [],
+          };
+          threads.push(targetThread);
+        }
+        targetThread.comments.push(comment);
+
+        const saved = savePrDoc({ ...pr, threads, updatedAt: currentIso() }, { threadId: pr.threadId });
+        const ev = emitPrEvent(saved.prId, 'commented', { threadId: targetThread.threadId, commentId: comment.commentId, author: comment.author, authorKind: comment.authorKind });
+        return { pr: saved, thread: targetThread, comment, cursor: ev.cursor };
       });
-    }
+    });
+  }
 
-    const threads = [...(pr.threads || [])];
-    const comment = {
-      commentId: remoteReply?.commentId || `c-${randomUUID().slice(0, 8)}`,
-      author: String(author || 'agent'),
-      authorKind: classifyParticipantKind(author, isBot === true),
-      body: body.trim(),
-      createdAt: remoteReply?.createdAt || currentIso(),
-    };
+  async function resolvePrThread({ prId, threadId, resolved = true, explicitBinding = null, actor = 'agent', idempotencyKey = null } = {}) {
+    return await withIdempotency({
+      principal: actor,
+      op: 'prs.resolve',
+      idempotencyKey,
+      requestPayload: { prId, threadId, resolved: Boolean(resolved) },
+    }, async () => {
+      assertRemoteOrOfflineAllowed('prs.resolve');
+      const parsed = parsePrId(prId);
+      return await withPrLock(parsed.prId, async () => {
+        const row = db.prepare('SELECT * FROM prs WHERE pr_id = ?').get(parsed.prId);
+        if (!row) throw makeError('not-found', `PR not found: ${parsed.prId}`);
+        const pr = JSON.parse(String(row.doc_json));
+        const desc = resolveRepo(pr.repoKey).descriptor;
 
-    let targetThread = threadId ? threads.find(t => t.threadId === threadId) : null;
-    if (!targetThread) {
-      const newTid = threadId || remoteReply?.threadId || `thr-${randomUUID().slice(0, 8)}`;
-      targetThread = {
-        threadId: newTid,
-        kind: path ? 'inline' : 'discussion',
-        resolved: false,
-        rawStatus: 'active',
-        path: path || null,
-        line: Number.isInteger(line) ? line : null,
-        blocking: Boolean(blocking),
-        comments: [],
+        const threads = (pr.threads || []).map(t => ({ ...t }));
+        const target = threads.find(t => t.threadId === threadId);
+        if (!target) throw makeError('not-found', `Thread "${threadId}" not found on ${parsed.prId}`);
+
+        let resInfo = null;
+        if (adapterRegistry) {
+          const adapter = adapterRegistry.getAdapter(desc);
+          resInfo = await adapter.resolveThread(desc, parsed.number, {
+            threadId,
+            resolved: Boolean(resolved),
+            explicitBinding: explicitBinding || desc.accountBinding || null,
+          });
+          if (resInfo?.fallbackNormalized) {
+            saveThreadOverride(parsed.prId, threadId, Boolean(resolved));
+          }
+        }
+
+        target.resolved = Boolean(resolved);
+        target.rawStatus = resolved ? 'resolved' : 'active';
+        if (resInfo?.fallbackNormalized) target.fallbackResolved = true;
+        const saved = savePrDoc({ ...pr, threads, updatedAt: currentIso() }, { threadId: pr.threadId });
+        const ev = emitPrEvent(saved.prId, resolved ? 'thread.resolved' : 'thread.unresolved', { threadId, resolved: Boolean(resolved) });
+        return { pr: saved, thread: target, cursor: ev.cursor };
+      });
+    });
+  }
+
+  async function submitPrReview({ prId, reviewer, verdict, body = '', comments = [], isBot = false, explicitBinding = null, idempotencyKey = null } = {}) {
+    return await withIdempotency({
+      principal: reviewer,
+      op: 'prs.review',
+      idempotencyKey,
+      requestPayload: { prId, verdict, body, comments },
+    }, async () => {
+      assertRemoteOrOfflineAllowed('prs.review');
+      const parsed = parsePrId(prId);
+      const cleanReviewer = String(reviewer || '').trim();
+      if (!cleanReviewer) throw makeError('invalid-input', 'prs.review requires reviewer identity');
+
+      const normVerdict = String(verdict || '').trim().toLowerCase();
+      if (!['approve', 'comment', 'request-changes'].includes(normVerdict)) {
+        throw makeError('invalid-input', `Invalid review verdict "${verdict}" (expected approve|comment|request-changes)`);
+      }
+
+      return await withPrLock(parsed.prId, async () => {
+        const row = db.prepare('SELECT * FROM prs WHERE pr_id = ?').get(parsed.prId);
+        if (!row) throw makeError('not-found', `PR not found: ${parsed.prId}`);
+        const pr = JSON.parse(String(row.doc_json));
+
+        // Enforce no self-approval unconditionally across every forge & repo profile!
+        if (normVerdict === 'approve' && cleanReviewer.toLowerCase() === String(pr.author || '').trim().toLowerCase()) {
+          throw makeError('self-approval-forbidden', `Reviewer "${cleanReviewer}" cannot self-approve their own PR ${parsed.prId}`);
+        }
+
+        const desc = resolveRepo(pr.repoKey).descriptor;
+        let remoteRev = null;
+        if (adapterRegistry) {
+          const adapter = adapterRegistry.getAdapter(desc);
+          remoteRev = await adapter.submitReview(desc, parsed.number, {
+            verdict: normVerdict,
+            body: String(body || ''),
+            comments: Array.isArray(comments) ? comments : [],
+            commitId: pr.headSha || null,
+            explicitBinding: explicitBinding || desc.accountBinding || null,
+          });
+        }
+
+        const effectiveAuthor = remoteRev?.author || cleanReviewer;
+        const effectiveIsBot = remoteRev?.authorIsBot !== undefined ? Boolean(remoteRev.authorIsBot) : (isBot === true);
+        const review = {
+          reviewId: remoteRev?.reviewId || `rev-${randomUUID().slice(0, 8)}`,
+          author: effectiveAuthor,
+          authorKind: classifyParticipantKind(effectiveAuthor, effectiveIsBot),
+          submittedByPrincipal: cleanReviewer,
+          verdict: normVerdict,
+          commitSha: pr.headSha || null,
+          body: String(body || ''),
+          submittedAt: remoteRev?.submittedAt || currentIso(),
+        };
+        const reviews = [...(pr.reviews || []), review];
+        const threads = [...(pr.threads || [])];
+        if (Array.isArray(remoteRev?.createdThreads) && remoteRev.createdThreads.length > 0) {
+          threads.push(...remoteRev.createdThreads);
+        } else if (!adapterRegistry) {
+          for (const ic of (Array.isArray(comments) ? comments : [])) {
+            if (!ic || typeof ic.body !== 'string' || !ic.body.trim()) continue;
+            threads.push({
+              threadId: `thr-${randomUUID().slice(0, 8)}`,
+              kind: ic.path ? 'inline' : 'discussion',
+              resolved: false,
+              rawStatus: 'active',
+              path: ic.path || null,
+              line: Number.isInteger(ic.line) ? ic.line : null,
+              blocking: ic.blocking !== undefined ? Boolean(ic.blocking) : (normVerdict === 'request-changes'),
+              comments: [{
+                commentId: `c-${randomUUID().slice(0, 8)}`,
+                author: effectiveAuthor,
+                authorKind: review.authorKind,
+                body: ic.body.trim(),
+                createdAt: review.submittedAt,
+              }],
+            });
+          }
+        }
+
+        const { reviewDecision } = computeReviewDecision(reviews, pr.author);
+        const saved = savePrDoc({ ...pr, reviews, threads, reviewDecision, updatedAt: currentIso() }, { threadId: pr.threadId });
+        const evType = normVerdict === 'approve' ? 'approved' : 'review_changed';
+        const ev = emitPrEvent(saved.prId, evType, { reviewId: review.reviewId, reviewer: effectiveAuthor, submittedByPrincipal: cleanReviewer, verdict: normVerdict, reviewDecision });
+        return { pr: saved, review, cursor: ev.cursor };
+      });
+    });
+  }
+
+  function ensureSharedPoller(prId, { intervalMs, refreshFn }) {
+    let sched = pollSchedules.get(prId);
+    if (!sched) {
+      sched = {
+        timer: null,
+        running: false,
+        intervalMs: Math.max(50, Number(intervalMs || 250)),
+        backoffMs: 0,
+        refreshFns: new Set(),
+        subscribers: 0,
       };
-      threads.push(targetThread);
+      pollSchedules.set(prId, sched);
+    } else {
+      sched.intervalMs = Math.min(sched.intervalMs, Math.max(50, Number(intervalMs || 250)));
     }
-    targetThread.comments.push(comment);
+    sched.subscribers += 1;
+    if (typeof refreshFn === 'function') sched.refreshFns.add(refreshFn);
 
-    const saved = savePrDoc({ ...pr, threads, updatedAt: currentIso() }, { threadId: pr.threadId });
-    const ev = emitPrEvent(saved.prId, 'commented', { threadId: targetThread.threadId, commentId: comment.commentId, author: comment.author, authorKind: comment.authorKind });
-    return { pr: saved, thread: targetThread, comment, cursor: ev.cursor };
-  }
-
-  async function resolvePrThread({ prId, threadId, resolved = true, explicitBinding = null } = {}) {
-    const parsed = parsePrId(prId);
-    const row = db.prepare('SELECT * FROM prs WHERE pr_id = ?').get(parsed.prId);
-    if (!row) throw makeError('not-found', `PR not found: ${parsed.prId}`);
-    const pr = JSON.parse(String(row.doc_json));
-    const desc = resolveRepo(pr.repoKey).descriptor;
-
-    const threads = [...(pr.threads || [])];
-    const target = threads.find(t => t.threadId === threadId);
-    if (!target) throw makeError('not-found', `Thread "${threadId}" not found on ${parsed.prId}`);
-
-    if (adapterRegistry) {
-      const adapter = adapterRegistry.getAdapter(desc);
-      await adapter.resolveThread(desc, parsed.number, {
-        threadId,
-        resolved: Boolean(resolved),
-        explicitBinding: explicitBinding || desc.accountBinding || null,
-      });
-    }
-
-    target.resolved = Boolean(resolved);
-    target.rawStatus = resolved ? 'resolved' : 'active';
-    const saved = savePrDoc({ ...pr, threads, updatedAt: currentIso() }, { threadId: pr.threadId });
-    const ev = emitPrEvent(saved.prId, resolved ? 'thread.resolved' : 'thread.unresolved', { threadId, resolved: Boolean(resolved) });
-    return { pr: saved, thread: target, cursor: ev.cursor };
-  }
-
-  async function submitPrReview({ prId, reviewer, verdict, body = '', comments = [], isBot = false, explicitBinding = null } = {}) {
-    const parsed = parsePrId(prId);
-    const row = db.prepare('SELECT * FROM prs WHERE pr_id = ?').get(parsed.prId);
-    if (!row) throw makeError('not-found', `PR not found: ${parsed.prId}`);
-    const pr = JSON.parse(String(row.doc_json));
-    const cleanReviewer = String(reviewer || '').trim();
-    if (!cleanReviewer) throw makeError('invalid-input', 'prs.review requires reviewer identity');
-
-    const normVerdict = String(verdict || '').trim().toLowerCase();
-    if (!['approve', 'comment', 'request-changes'].includes(normVerdict)) {
-      throw makeError('invalid-input', `Invalid review verdict "${verdict}" (expected approve|comment|request-changes)`);
-    }
-    // Enforce no self-approval unconditionally across every forge & repo profile!
-    if (normVerdict === 'approve' && cleanReviewer.toLowerCase() === String(pr.author || '').trim().toLowerCase()) {
-      throw makeError('self-approval-forbidden', `Reviewer "${cleanReviewer}" cannot self-approve their own PR ${parsed.prId}`);
-    }
-
-    const desc = resolveRepo(pr.repoKey).descriptor;
-    let remoteRev = null;
-    if (adapterRegistry) {
-      const adapter = adapterRegistry.getAdapter(desc);
-      remoteRev = await adapter.submitReview(desc, parsed.number, {
-        verdict: normVerdict,
-        body: String(body || ''),
-        comments: Array.isArray(comments) ? comments : [],
-        explicitBinding: explicitBinding || desc.accountBinding || null,
-      });
-    }
-
-    const review = {
-      reviewId: remoteRev?.reviewId || `rev-${randomUUID().slice(0, 8)}`,
-      author: cleanReviewer,
-      authorKind: classifyParticipantKind(cleanReviewer, isBot === true),
-      verdict: normVerdict,
-      commitSha: pr.headSha || null,
-      body: String(body || ''),
-      submittedAt: remoteRev?.submittedAt || currentIso(),
+    const scheduleNext = (delayMs) => {
+      if (closed || sched.subscribers <= 0 || sched.timer) return;
+      sched.timer = setTimeout(() => {
+        sched.timer = null;
+        runTick();
+      }, delayMs);
+      sched.timer.unref();
     };
-    const reviews = [...(pr.reviews || []), review];
-    const threads = [...(pr.threads || [])];
-    for (const ic of (Array.isArray(comments) ? comments : [])) {
-      if (!ic || typeof ic.body !== 'string' || !ic.body.trim()) continue;
-      threads.push({
-        threadId: `thr-${randomUUID().slice(0, 8)}`,
-        kind: ic.path ? 'inline' : 'discussion',
-        resolved: false,
-        rawStatus: 'active',
-        path: ic.path || null,
-        line: Number.isInteger(ic.line) ? ic.line : null,
-        blocking: ic.blocking !== undefined ? Boolean(ic.blocking) : (normVerdict === 'request-changes'),
-        comments: [{
-          commentId: `c-${randomUUID().slice(0, 8)}`,
-          author: cleanReviewer,
-          authorKind: review.authorKind,
-          body: ic.body.trim(),
-          createdAt: review.submittedAt,
-        }],
+
+    const runTick = () => {
+      if (closed || sched.subscribers <= 0 || sched.running) return;
+      sched.running = true;
+      const customFn = sched.refreshFns.size > 0 ? sched.refreshFns.values().next().value : null;
+      (async () => {
+        if (typeof customFn === 'function') {
+          await customFn(prId);
+        } else if (adapterRegistry) {
+          await syncPrBackground(prId);
+        }
+        sched.backoffMs = 0;
+      })().catch((err) => {
+        if (err?.code === 'forge-rate-limited' || err?.status === 429) {
+          const hinted = Number.isFinite(err.retryAfterMs) ? err.retryAfterMs : 0;
+          sched.backoffMs = Math.min(60_000, Math.max(hinted, sched.backoffMs ? sched.backoffMs * 2 : sched.intervalMs * 2));
+        }
+      }).finally(() => {
+        sched.running = false;
+        if (!closed && sched.subscribers > 0) {
+          scheduleNext(sched.backoffMs > 0 ? sched.backoffMs : sched.intervalMs);
+        }
       });
+    };
+
+    // Trigger immediately ONLY when this is the first subscriber and no poll is active/scheduled yet!
+    if (sched.subscribers === 1 && !sched.running && !sched.timer) {
+      runTick();
     }
 
-    const hasRequestChanges = reviews.some(r => r.verdict === 'request-changes');
-    const hasApproval = reviews.some(r => r.verdict === 'approve');
-    const reviewDecision = hasRequestChanges ? 'CHANGES_REQUESTED' : (hasApproval ? 'APPROVED' : 'REVIEW_REQUIRED');
-    const saved = savePrDoc({ ...pr, reviews, threads, reviewDecision, updatedAt: currentIso() }, { threadId: pr.threadId });
-    const evType = normVerdict === 'approve' ? 'approved' : 'review_changed';
-    const ev = emitPrEvent(saved.prId, evType, { reviewId: review.reviewId, reviewer: cleanReviewer, verdict: normVerdict, reviewDecision });
-    return { pr: saved, review, cursor: ev.cursor };
+    return () => {
+      if (typeof refreshFn === 'function') sched.refreshFns.delete(refreshFn);
+      sched.subscribers = Math.max(0, sched.subscribers - 1);
+      if (sched.subscribers === 0) {
+        if (sched.timer) {
+          clearTimeout(sched.timer);
+          sched.timer = null;
+        }
+        pollSchedules.delete(prId);
+      }
+    };
   }
 
   /**
    * Centralized, cursor-based coalesced PR event waiter (`prs.wait`):
    * - Returns immediately when any persisted event with `cursor > sinceCursor` matches `until`.
-   * - Otherwise coalesces concurrent upstream refresh polls per `prId` across all waiting sessions
-   *   so N watchers generate at most ONE upstream forge request per poll window!
+   * - Maintains ONE shared rate-bounded poll schedule per `prId` across all waiting sessions
+   *   (with 429 rate-limit backoff and background claim reconciliation on terminal PR states).
    */
   async function waitForPrEvents({
     prId,
@@ -967,28 +1354,13 @@ export function openForgeStore(dbPath = ':memory:', {
       };
     }
 
-    const doCoalescedRefresh = () => {
-      if (inFlightPolls.has(parsed.prId)) return inFlightPolls.get(parsed.prId);
-      const p = (async () => {
-        if (typeof refreshFn === 'function') {
-          await refreshFn(parsed.prId);
-        } else if (adapterRegistry) {
-          await getPr(parsed.prId, { refresh: true });
-        }
-      })().finally(() => {
-        inFlightPolls.delete(parsed.prId);
-      });
-      inFlightPolls.set(parsed.prId, p);
-      return p;
-    };
-
     return await new Promise((resolveWait) => {
       let settled = false;
-      let pollTimer = null;
+      let releasePoller = null;
       let timeoutTimer = null;
       const cleanup = () => {
-        if (pollTimer) clearInterval(pollTimer);
-        if (timeoutTimer) clearTimeout(timeoutTimer);
+        if (releasePoller) { releasePoller(); releasePoller = null; }
+        if (timeoutTimer) { clearTimeout(timeoutTimer); timeoutTimer = null; }
         const set = waitListeners.get(parsed.prId);
         if (set) {
           set.delete(onLiveEvent);
@@ -1014,16 +1386,7 @@ export function openForgeStore(dbPath = ':memory:', {
       waitListeners.get(parsed.prId).add(onLiveEvent);
 
       if (typeof refreshFn === 'function' || adapterRegistry) {
-        const triggerPoll = () => {
-          doCoalescedRefresh().then(() => {
-            if (settled) return;
-            const found = queryPending();
-            if (found.length > 0) finish(found, false);
-          }).catch(() => {});
-        };
-        triggerPoll();
-        pollTimer = setInterval(triggerPoll, Math.max(50, Number(pollIntervalMs || 250)));
-        pollTimer.unref();
+        releasePoller = ensureSharedPoller(parsed.prId, { intervalMs: pollIntervalMs, refreshFn });
       }
 
       timeoutTimer = setTimeout(() => {
@@ -1036,7 +1399,7 @@ export function openForgeStore(dbPath = ':memory:', {
 
   /**
    * Policy-gated PR merge (`prs.merge`):
-   * - Honors normalized `prProfile` merge gates (`self-merge`, `consent-gated`, `human-only`).
+   * - Refreshes authoritative forge state and current repository policy before evaluating merge gates.
    * - Never bypasses required CI checks, unresolved blocking threads, required approvals, or human-only gates.
    * - Upon confirmed merge, automatically settles the linked Thread-bound `pr` ownership claim!
    */
@@ -1049,110 +1412,137 @@ export function openForgeStore(dbPath = ':memory:', {
     commitTitle = null,
     expectedHeadSha = null,
     explicitBinding = null,
+    idempotencyKey = null,
   } = {}) {
-    const parsed = parsePrId(prId);
-    const row = db.prepare('SELECT * FROM prs WHERE pr_id = ?').get(parsed.prId);
-    if (!row) throw makeError('not-found', `PR not found: ${parsed.prId}`);
-    const pr = JSON.parse(String(row.doc_json));
-    if (pr.state !== 'open') {
-      throw makeError('invalid-state', `Cannot merge PR ${parsed.prId}: state is "${pr.state}"`);
-    }
-    if (pr.draft) {
-      throw makeError('merge-blocked', `Cannot merge draft PR ${parsed.prId}`);
-    }
-    if (pr.mergeable === false) {
-      throw makeError('merge-blocked', `Cannot merge PR ${parsed.prId}: mergeable is false (resolve conflicts first)`);
-    }
-    if (expectedHeadSha && pr.headSha && expectedHeadSha !== pr.headSha) {
-      throw makeError('conflict', `Head SHA mismatch on ${parsed.prId}: expected ${expectedHeadSha}, actual ${pr.headSha}`);
-    }
+    return await withIdempotency({
+      principal: actor,
+      op: 'prs.merge',
+      idempotencyKey,
+      requestPayload: { prId, method, actorKind, operatorConsent, commitTitle, expectedHeadSha },
+    }, async () => {
+      assertRemoteOrOfflineAllowed('prs.merge');
+      const parsed = parsePrId(prId);
+      return await withPrLock(parsed.prId, async () => {
+        const row = db.prepare('SELECT * FROM prs WHERE pr_id = ?').get(parsed.prId);
+        if (!row) throw makeError('not-found', `PR not found: ${parsed.prId}`);
+        let pr = JSON.parse(String(row.doc_json));
+        const repoDesc = getRepo(pr.repoKey);
+        if (!repoDesc) {
+          throw makeError('repo-not-registered', `Repository "${pr.repoKey}" is no longer registered; refusing to evaluate merge gates without authoritative policy`);
+        }
 
-    const profile = normalizePrProfile(pr.prProfile || {});
-    const chosenMethod = method ? String(method).toLowerCase() : profile.mergeMethod;
-    if (!ALLOWED_MERGE_METHODS.has(chosenMethod)) {
-      throw makeError('invalid-input', `Unsupported merge method "${chosenMethod}"`);
-    }
+        // Refresh authoritative remote forge state BEFORE evaluating merge gates when a forge adapter is active.
+        if (adapterRegistry) {
+          const refreshed = await refreshPrUnlocked(parsed, { explicitBinding: explicitBinding || repoDesc.accountBinding || null, reconcileClaims: true });
+          if (!refreshed?.pr) {
+            throw makeError('not-found', `Unable to fetch authoritative state for PR ${parsed.prId}`);
+          }
+          pr = refreshed.pr;
+        }
 
-    // 1. Merge policy gate (human-only / consent-gated / self-merge)
-    if (profile.mergePolicy === 'human-only' && actorKind !== 'human') {
-      throw makeError('merge-blocked', `PR ${parsed.prId} is human-only; agent "${actor}" cannot bypass human-only merge gate`);
-    }
-    if (profile.mergePolicy === 'consent-gated' && operatorConsent !== true && actorKind !== 'human') {
-      throw makeError('merge-blocked', `PR ${parsed.prId} is consent-gated; explicit operatorConsent is required before merge`);
-    }
+        if (pr.state !== 'open') {
+          throw makeError('invalid-state', `Cannot merge PR ${parsed.prId}: state is "${pr.state}"`);
+        }
+        if (pr.draft) {
+          throw makeError('merge-blocked', `Cannot merge draft PR ${parsed.prId}`);
+        }
+        if (pr.mergeable === false) {
+          throw makeError('merge-blocked', `Cannot merge PR ${parsed.prId}: mergeable is false (resolve conflicts first)`);
+        }
+        if (expectedHeadSha && pr.headSha && expectedHeadSha !== pr.headSha) {
+          throw makeError('conflict', `Head SHA mismatch on ${parsed.prId}: expected ${expectedHeadSha}, actual ${pr.headSha}`);
+        }
 
-    // 2. Required CI checks gate (never bypass required checks!)
-    const checksByName = new Map((pr.checks || []).map(c => [c.name, c]));
-    for (const reqName of (profile.requiredChecks || [])) {
-      const found = checksByName.get(reqName);
-      if (!found || found.status !== 'success') {
-        throw makeError('merge-blocked', `Required CI check "${reqName}" is not passing on ${parsed.prId} (status=${found?.status || 'missing'})`);
-      }
-    }
-    for (const chk of (pr.checks || [])) {
-      if (chk.required && chk.status !== 'success') {
-        throw makeError('merge-blocked', `Required CI check "${chk.name}" is not passing on ${parsed.prId} (status=${chk.status})`);
-      }
-    }
+        const profile = strengthenPrProfile(repoDesc.prProfile || {}, pr.prProfile || null);
+        const chosenMethod = method ? String(method).toLowerCase() : profile.mergeMethod;
+        if (!ALLOWED_MERGE_METHODS.has(chosenMethod)) {
+          throw makeError('invalid-input', `Unsupported merge method "${chosenMethod}"`);
+        }
 
-    // 3. Unresolved blocking review threads gate
-    if (profile.requireZeroBlockingThreads && pr.unresolvedBlockingCount > 0) {
-      throw makeError('merge-blocked', `PR ${parsed.prId} has ${pr.unresolvedBlockingCount} unresolved blocking review thread(s)`);
-    }
+        // 1. Merge policy gate (human-only / consent-gated / self-merge)
+        if (profile.mergePolicy === 'human-only' && actorKind !== 'human') {
+          throw makeError('merge-blocked', `PR ${parsed.prId} is human-only; agent "${actor}" cannot bypass human-only merge gate`);
+        }
+        if (profile.mergePolicy === 'consent-gated' && operatorConsent !== true && actorKind !== 'human') {
+          throw makeError('merge-blocked', `PR ${parsed.prId} is consent-gated; explicit operatorConsent is required before merge`);
+        }
 
-    // 4. Review approvals / changes-requested gate
-    if (pr.reviewDecision === 'CHANGES_REQUESTED') {
-      throw makeError('merge-blocked', `PR ${parsed.prId} has active CHANGES_REQUESTED review verdict`);
-    }
-    const nonAuthorApprovals = new Set(
-      (pr.reviews || [])
-        .filter(r => r.verdict === 'approve' && String(r.author || '').toLowerCase() !== String(pr.author || '').toLowerCase())
-        .map(r => String(r.author).toLowerCase()),
-    ).size;
-    if (profile.requiredApprovals > 0 && nonAuthorApprovals < profile.requiredApprovals) {
-      throw makeError('merge-blocked', `PR ${parsed.prId} requires ${profile.requiredApprovals} approval(s), found ${nonAuthorApprovals}`);
-    }
+        // 2. Required CI checks gate (never bypass required checks!)
+        const checksByName = new Map((pr.checks || []).map(c => [c.name, c]));
+        for (const reqName of (profile.requiredChecks || [])) {
+          const found = checksByName.get(reqName);
+          if (!found || found.status !== 'success') {
+            throw makeError('merge-blocked', `Required CI check "${reqName}" is not passing on ${parsed.prId} (status=${found?.status || 'missing'})`);
+          }
+        }
+        for (const chk of (pr.checks || [])) {
+          if (chk.required && chk.status !== 'success') {
+            throw makeError('merge-blocked', `Required CI check "${chk.name}" is not passing on ${parsed.prId} (status=${chk.status})`);
+          }
+        }
 
-    const desc = resolveRepo(pr.repoKey).descriptor;
-    let mergeResult = { merged: true, sha: pr.headSha || null, message: 'merged' };
-    if (adapterRegistry) {
-      const adapter = adapterRegistry.getAdapter(desc);
-      mergeResult = await adapter.mergePr(desc, parsed.number, {
-        method: chosenMethod,
-        commitTitle: commitTitle || `${pr.title} (#${pr.number})`,
-        expectedHeadSha: expectedHeadSha || pr.headSha || null,
-        explicitBinding: explicitBinding || desc.accountBinding || null,
+        // 3. Unresolved blocking review threads gate
+        if (profile.requireZeroBlockingThreads && pr.unresolvedBlockingCount > 0) {
+          throw makeError('merge-blocked', `PR ${parsed.prId} has ${pr.unresolvedBlockingCount} unresolved blocking review thread(s)`);
+        }
+
+        // 4. Effective review approvals & changes-requested gate (using latest effective verdict per forge reviewer)
+        const reviewSummary = computeReviewDecision(pr.reviews || [], pr.author);
+        if (reviewSummary.reviewDecision === 'CHANGES_REQUESTED') {
+          throw makeError('merge-blocked', `PR ${parsed.prId} has active CHANGES_REQUESTED review verdict`);
+        }
+        if (profile.requiredApprovals > 0 && reviewSummary.nonAuthorApprovalCount < profile.requiredApprovals) {
+          throw makeError('merge-blocked', `PR ${parsed.prId} requires ${profile.requiredApprovals} approval(s), found ${reviewSummary.nonAuthorApprovalCount}`);
+        }
+
+        let mergeResult = { merged: true, sha: pr.headSha || null, message: 'merged' };
+        if (adapterRegistry) {
+          const adapter = adapterRegistry.getAdapter(repoDesc);
+          mergeResult = await adapter.mergePr(repoDesc, parsed.number, {
+            method: chosenMethod,
+            commitTitle: commitTitle || `${pr.title} (#${pr.number})`,
+            expectedHeadSha: expectedHeadSha || pr.headSha || null,
+            explicitBinding: explicitBinding || repoDesc.accountBinding || null,
+          });
+        }
+        if (!mergeResult?.merged) {
+          throw makeError('merge-failed', `Forge did not confirm merge for ${parsed.prId}: ${mergeResult?.message || 'unconfirmed'}`);
+        }
+
+        const saved = savePrDoc({
+          ...pr,
+          prProfile: profile,
+          state: 'merged',
+          merged: true,
+          mergeSha: mergeResult.sha || pr.headSha || null,
+          mergedBy: String(actor || 'agent'),
+          mergedAt: currentIso(),
+          updatedAt: currentIso(),
+        }, { threadId: pr.threadId });
+        const settledClaim = settleThreadPrClaim(saved.prId, 'pr-merged');
+        touchRepoActivity(repoDesc.repoKey, { weight: 3 });
+        const ev = emitPrEvent(saved.prId, 'pr.merged', {
+          mergeSha: saved.mergeSha,
+          mergedBy: saved.mergedBy,
+          claimSettled: Boolean(settledClaim),
+        });
+        return {
+          merged: true,
+          pr: saved,
+          claim: settledClaim,
+          cursor: ev.cursor,
+        };
       });
-    }
-    if (!mergeResult?.merged) {
-      throw makeError('merge-failed', `Forge did not confirm merge for ${parsed.prId}: ${mergeResult?.message || 'unconfirmed'}`);
-    }
-
-    const saved = savePrDoc({
-      ...pr,
-      state: 'merged',
-      merged: true,
-      mergeSha: mergeResult.sha || pr.headSha || null,
-      mergedBy: String(actor || 'agent'),
-      mergedAt: currentIso(),
-      updatedAt: currentIso(),
-    }, { threadId: pr.threadId });
-    const settledClaim = settleThreadPrClaim(saved.prId, 'pr-merged');
-    touchRepoActivity(desc.repoKey, { weight: 3 });
-    const ev = emitPrEvent(saved.prId, 'pr.merged', {
-      mergeSha: saved.mergeSha,
-      mergedBy: saved.mergedBy,
-      claimSettled: Boolean(settledClaim),
     });
-    return {
-      merged: true,
-      pr: saved,
-      claim: settledClaim,
-      cursor: ev.cursor,
-    };
   }
 
   function close() {
+    closed = true;
+    for (const sched of pollSchedules.values()) {
+      if (sched.timer) clearTimeout(sched.timer);
+    }
+    pollSchedules.clear();
+    waitListeners.clear();
     db.close();
   }
 
@@ -1171,6 +1561,7 @@ export function openForgeStore(dbPath = ':memory:', {
     openPr,
     updatePr,
     getPr,
+    syncPrBackground,
     listPrs,
     listPrThreads,
     replyToPrThread,
@@ -1180,6 +1571,7 @@ export function openForgeStore(dbPath = ':memory:', {
     mergePr,
     getPrClaim,
     listPrClaims,
+    withIdempotency,
     close,
   };
 }
