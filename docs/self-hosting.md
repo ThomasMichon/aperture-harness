@@ -527,7 +527,7 @@ If the Gateway restarts during idle retirement, its next sweep retries the recor
 
 If `sessions.close` cannot confirm whether the Host closed the session, the Gateway leaves it `draining` and blocks new work. Retry `sessions.close` to confirm the outcome.
 
-While a session is `draining`, an authorized reporter can update the dirtiness of an existing claim without changing its owner or resource. A late dirty report can stop the close from releasing that claim.
+While a session is `draining`, the Host refuses reconnects, but an authorized reporter can update the dirtiness of an existing claim without changing its owner or resource. If a standalone claim becomes dirty before the Host acknowledges idle retirement, the session stays `draining`. Settle the claim, then retry `sessions.retireIdle`.
 
 After a forced close, retry `sessions.close` when the remaining Hosts are available. If session state moved to a new Host, only that Host can report the terminal log boundary. If it confirmed closure without a boundary, supply the fallback `terminalBoundary` after all Hosts confirm closure. Verified log batches can cover records intentionally omitted by sanitization, but unresolved gaps still block reclamation.
 

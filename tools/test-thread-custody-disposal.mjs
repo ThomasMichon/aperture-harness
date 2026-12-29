@@ -1402,6 +1402,53 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
     }
   });
 
+  test('idle retirement retains late dirty standalone custody after a Host acknowledgment', async t => {
+    const store = createGatewayStateStore();
+    t.after(() => store.close());
+    const actor = { principal: 'operator', machineId: 'machine' };
+    const sessionId = 'worker';
+    store.upsertHost({ hostId: 'host', machineId: 'machine' });
+    store.upsertSession({ sessionId, provider: 'ahp', machineId: 'machine', status: 'idle', metadata: { hostId: 'host' } });
+    store.upsertThread({ threadId: 'thread', activeSessionId: sessionId });
+    const claim = store.upsertClaim({ sessionId, owner: actor.principal, resourceKind: 'external',
+      resourceId: 'output', dirtyState: 'clean' });
+    const stillClean = store.upsertClaim({ sessionId, resourceKind: 'external', resourceId: 'other-output', dirtyState: 'clean' });
+    const entered = Promise.withResolvers();
+    const acknowledge = Promise.withResolvers();
+    const requests = [];
+    const plane = createControlPlane({ stateStore: store, openHubStream: mockProvider(async req => {
+      requests.push(req.retirementId);
+      entered.resolve();
+      await acknowledge.promise;
+      return { ok: true, sessionId, closed: true, ahpIdle: true, queuedTurns: 0, retirementId: req.retirementId };
+    }) });
+    const retire = () => callOp(plane, 'sessions.retireIdle', { sessionId, quietBoundary: { ahpIdle: true } }, actor);
+    const retirement = retire();
+    try {
+      await Promise.race([entered.promise, retirement.then(() => assert.fail('Retirement did not send the close'))]);
+      const report = dirtyState => callOp(plane, 'claims.upsert', {
+        sessionId, claimId: claim.claimId, resourceKind: claim.resourceKind, resourceId: claim.resourceId, dirtyState,
+      }, actor);
+      await report('dirty');
+      acknowledge.resolve();
+      const blocked = await retirement;
+      assert.equal(blocked.retired, false);
+      assert.equal(blocked.session.status, 'draining');
+      assert.deepEqual(blocked.blockingClaims.map(record => record.claimId), [claim.claimId]);
+      assert.equal(store.getClaim(claim.claimId).status, 'requires-settlement');
+      assert.equal(store.getClaim(stillClean.claimId).status, 'active');
+      assert.equal(store.getThread('thread').activeSessionId, sessionId);
+      await report('clean');
+      assert.equal((await retire()).retired, true);
+      assert.deepEqual(requests, [blocked.session.metadata.idleRetirement.id, blocked.session.metadata.idleRetirement.id]);
+      assert.equal(store.getClaim(claim.claimId).status, 'released');
+      assert.equal(store.getThread('thread').activeSessionId, null);
+    } finally {
+      acknowledge.resolve();
+      await retirement.catch(() => {});
+    }
+  });
+
   test('explicit close clears the Thread lease only after the Host acknowledges closure', async () => {
     const store = createGatewayStateStore();
     const actor = { principal: 'operator', machineId: 'machine' };
@@ -1435,6 +1482,34 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
     } finally {
       store.close();
     }
+  });
+
+  test('a failed Host teardown is not a refusal and keeps the worker fenced', async t => {
+    const store = createGatewayStateStore();
+    t.after(() => store.close());
+    const actor = { principal: 'operator', machineId: 'machine' };
+    const sessionId = 'worker';
+    store.upsertHost({ hostId: 'host', machineId: 'machine' });
+    store.upsertSession({ sessionId, provider: 'ahp', machineId: 'machine', metadata: { hostId: 'host' } });
+    store.upsertThread({ threadId: 'thread', activeSessionId: sessionId });
+    let attempt = 0;
+    const plane = createControlPlane({ stateStore: store, openHubStream: mockProvider(() => {
+      switch (++attempt) {
+        case 1: return { ok: false, code: 'close-failed' };
+        case 2: return { ok: false, code: 'session-not-idle', explicitRejection: true };
+        default: return { ok: true, closed: true, sessionId };
+      }
+    }) });
+    const close = () => plane.dispatch({ op: 'sessions.close', params: { sessionId } }, actor);
+    for (let i = 0; i < 2; i++) {
+      assert.equal((await close()).code, 'host-close-failed');
+      assert.equal(store.getSession(sessionId).status, 'draining');
+      assert.equal(store.getSession(sessionId).metadata.hostClosePending, true);
+      assert.equal(store.getThread('thread').activeSessionId, sessionId);
+    }
+    assert.equal((await close()).result.hostClosed, true);
+    assert.equal(store.getSession(sessionId).status, 'closed');
+    assert.equal(store.getThread('thread').activeSessionId, null);
   });
 
   test('an uncertain Host close stays fenced until a retry confirms closure', async () => {

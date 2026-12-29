@@ -134,10 +134,25 @@ test('waited AHP send replays completed snapshot results and waits for a running
   }
 });
 
-test('a restarted Host refuses direct reconnect after acknowledged close while custody remains unsettled', () => {
+test('publication rejects a reconnect authorized before the session started draining', async () => {
+  const lookupEntered = Promise.withResolvers();
+  const lookupResult = Promise.withResolvers();
+  const gate = createHostSessionCloseGate(new Map(), null, {
+    lookupSession() {
+      lookupEntered.resolve();
+      return lookupResult.promise;
+    },
+  });
+  const publication = gate.publish('worker', () => assert.fail('Do not publish a draining worker'));
+  await lookupEntered.promise;
+  lookupResult.resolve({ status: 'draining', metadata: {} });
+  await assert.rejects(publication, { code: 'session-closed' });
+});
+
+test('a restarted Host refuses direct reconnect as soon as the session is draining', () => {
   const persisted = { status: 'draining', metadata: { hostCloseAcknowledged: true } };
   assert.throws(() => assertDirectSessionResumable(persisted, 'worker', 'host-one'), /stopped pending custody settlement/u);
-  assert.doesNotThrow(() => assertDirectSessionResumable({ status: 'draining', metadata: {} }, 'worker', 'host-one'));
+  assert.throws(() => assertDirectSessionResumable({ status: 'draining', metadata: {} }, 'worker', 'host-one'), /is closing/u);
   assert.doesNotThrow(() => assertDirectSessionResumable({ status: 'active', metadata: { hostCloseAcknowledged: false } }, 'worker', 'host-one'));
 });
 

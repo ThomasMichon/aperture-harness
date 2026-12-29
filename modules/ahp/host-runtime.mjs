@@ -598,8 +598,7 @@ export function createHostSessionCloseGate(sessions, onClosed, { maxClosedIds = 
     const central = lookupSession ? await lookupSession(id) : null;
     assertCanPublish(id);
     if (central?.metadata?.hostClosePending === true
-      || (central?.status === 'draining' && central.metadata?.hostCloseAcknowledged === true)
-      || (central?.status === 'draining' && central.metadata?.idleRetirement)
+      || central?.status === 'draining'
       || (central?.status === 'closed' && !(allowCompensatedCreate && central.compensatedInstantiationRevision === central.revision))) {
       throw Object.assign(new Error(`Gateway session "${id}" is closed or closing`), { code: 'session-closed' });
     }
@@ -651,8 +650,9 @@ export function createHostSessionCloseGate(sessions, onClosed, { maxClosedIds = 
 
 export function assertDirectSessionResumable(session, sessionId, hostId) {
   const stopped = session.status === 'draining' && session.metadata?.hostCloseAcknowledged === true;
-  if (session.status === 'closed' || session.status === 'suspended' || stopped || session.metadata?.hostClosePending === true) {
-    const status = stopped ? 'stopped pending custody settlement' : session.metadata?.hostClosePending === true ? 'closing' : session.status;
+  const closing = session.status === 'draining' || session.metadata?.hostClosePending === true;
+  if (session.status === 'closed' || session.status === 'suspended' || closing) {
+    const status = stopped ? 'stopped pending custody settlement' : closing ? 'closing' : session.status;
     throw new Error(`Session "${sessionId}" is ${status} and cannot be resumed directly on "${hostId}"`);
   }
 }

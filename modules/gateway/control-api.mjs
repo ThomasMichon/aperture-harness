@@ -1839,7 +1839,8 @@ export function createControlPlane({
             ...parsed,
             ok: parsed?.ok === true,
             explicitRejection: parsed?.ok === false,
-            closeRefused: parsed?.ok !== true && parsed?.code !== 'retirement-outcome-unconfirmed'
+            closeRefused: request.op === 'session.close' && parsed?.ok === false
+              && parsed.code !== 'close-failed' && parsed.code !== 'retirement-outcome-unconfirmed'
               && (parsed?.explicitRejection === true || parsed?.code === 'session-not-idle'),
             providerMachineId: opened.providerMachineId,
             providerRole: opened.providerRole,
@@ -3829,8 +3830,7 @@ export function createControlPlane({
                 const { remaining, errors, confirmed } = hostOutcome;
                 knownOpen = confirmed.size === 0 && remaining.every(id => {
                   const ack = errors.get(id);
-                  return ack?.closeRefused === true || ack?.explicitRejection === true
-                    || (ack?.notSent === true && ack.code !== 'host-unreachable');
+                  return ack?.closeRefused === true || (ack?.notSent === true && ack.code !== 'host-unreachable');
                 });
                 const unreachable = [...errors.values()].some(ack => ack?.code === 'host-unreachable');
                 const failed = [...errors.values()].some(ack => ack?.code === 'close-failed');
@@ -3853,7 +3853,7 @@ export function createControlPlane({
               }
             } catch (err) {
               // A refusal on a retry cannot prove an earlier close did not reach the Host.
-              if (!retryingClose && (!closingHosts || knownOpen || err.code === 'forbidden' || err.code === 'unauthorized')
+              if (!retryingClose && (!closingHosts || knownOpen)
                 && store.getSession(sid)?.status === 'draining') {
                 store.updateSessionStatus(sid, { status: sess.status, metadata: {
                   hostClosePending: false, hostCloseForumLease: null, terminalLoggingHostId: null,
@@ -3991,6 +3991,10 @@ export function createControlPlane({
             }
             if (hostClose && !hostClose.stillCurrent()) {
               throw new StateStoreError('host-close-failed', `AHP Host or Session changed during closure of "${sid}"; retry retirement`);
+            }
+            const lateBlocking = getBlockingClaims();
+            if (lateBlocking.length) {
+              return { ...blockedByClaims(lateBlocking), session: store.getSession(sid) };
             }
             const latestClaims = store.listClaims({ sessionId: sid });
             const preservedThreadClaims = listSessionCustody(store, sid, forumLease?.threadId).filter(c => !isStandaloneClaim(c));
