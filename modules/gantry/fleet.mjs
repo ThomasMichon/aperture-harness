@@ -180,13 +180,13 @@ adoption_path = os.path.join(role_dir, "restored-state.json")
 adopting = bool(payload.get("restoredStateDir"))
 if adopting:
     recovery_config = json.loads(payload["hubConfigJson"])
+    layout_keys = ("backupDir", "machineId", "autoMigrate")
     adoption = {
         "schemaVersion": 1,
         "stateDir": payload["restoredStateDir"],
         "epoch": payload["recoveryEpochId"],
-        "state": recovery_config.get("state"),
+        "state": {key: value for key, value in (recovery_config.get("state") or {}).items() if key in layout_keys},
         "artifactStoreDir": recovery_config.get("artifactStoreDir"),
-        "browserAuth": recovery_config.get("browserAuth"),
     }
 elif os.path.exists(adoption_path):
     with open(adoption_path, encoding="utf-8") as fh:
@@ -205,13 +205,13 @@ if adoption is not None:
         if json.load(fh).get("recoveryEpochId") != adoption["epoch"]:
             raise RuntimeError("Restored Gateway state mount has a different recovery epoch")
     cfg = json.loads(payload["hubConfigJson"])
-    cfg["state"] = {**(cfg.get("state") or {}), **(adoption.get("state") or {}), "path": "/var/lib/aperture-gateway/gateway-state.json"}
+    # Older bindings may contain superseded authorization. Only reuse layout defaults.
+    saved_layout = {key: value for key, value in (adoption.get("state") or {}).items() if key in ("backupDir", "machineId", "autoMigrate")}
+    cfg["state"] = {**saved_layout, **(cfg.get("state") or {}), "path": "/var/lib/aperture-gateway/gateway-state.json"}
     cfg["recoveryStatePath"] = "/var/lib/aperture-gateway/recovery-state.json"
     cfg.pop("artifactStoreDir", None)
     if adoption.get("artifactStoreDir"):
         cfg["artifactStoreDir"] = adoption["artifactStoreDir"]
-    if adoption.get("browserAuth") and not cfg.get("browserAuth"):
-        cfg["browserAuth"] = adoption["browserAuth"]
     payload["hubConfigJson"] = json.dumps(cfg, sort_keys=True)
     payload["stateMount"] = True
     payload["restoredStateDir"] = state_dir
@@ -897,8 +897,8 @@ export function deployGatewayRole({
   if (restoredStateDir) {
     if (driver.id !== 'local' || !recoveryEpochId) throw new Error('Restored Gateway deployment requires a local state mount and recovery epoch');
     hubConfig.recoveryStatePath = `${GATEWAY_STATE_MOUNT_DIR}/recovery-state.json`;
-    if (roleSpec.browserAuth) hubConfig.browserAuth = roleSpec.browserAuth;
   }
+  if (roleSpec.browserAuth !== undefined) hubConfig.browserAuth = roleSpec.browserAuth;
   const stateMount = Boolean(stateOpt) || Boolean(hubConfig.artifactStoreDir);
   const hubConfigJson = `${JSON.stringify(hubConfig, null, 2)}\n`;
   const configHash = computeGatewayRoleConfigHash({

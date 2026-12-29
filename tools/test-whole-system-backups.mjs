@@ -833,6 +833,22 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     assert.deepEqual(readdirSync(dir), ['unreadable.apbk']);
   });
 
+  test('[os-boundary] rejects a same-ID sink retry with a bad authentication tag before replacing the valid archive', async () => {
+    const dir = makeTmp('sink-retry-');
+    const archiveId = 'retry';
+    const backupKey = randomBytes(32);
+    const { envelope } = encryptBackupEnvelope({}, { archiveId, backupKey });
+    const options = { archiveId, sinks: [{ dir }], resolveBackupKey: async () => backupKey };
+    const [first] = await shipBackupToSinks({ ...options, envelope });
+    const { header } = inspectBackupEnvelopeHeader(envelope);
+    const bad = Buffer.from(envelope);
+    const start = bad.indexOf(Buffer.from(header.authTagB64));
+    bad[start] = bad[start] === 65 ? 66 : 65;
+    await assert.rejects(shipBackupToSinks({ ...options, envelope: bad }), /authenticate/iu);
+    assert.deepEqual(readFileSync(first.destination), envelope);
+    assert.deepEqual(readdirSync(dir), ['retry.apbk']);
+  });
+
   test('[os-boundary] corrupt newer archives cannot evict complete backups, and unlimited sinks skip existing archives', async (t) => {
     const dir = makeTmp('sink-integrity-');
     const backupKey = randomBytes(32);
@@ -931,9 +947,16 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     const targetDir = join(dir, 'restored');
     const restoreOpts = { backupKey, archiveBuffer: envelope, targetDir };
     await restoreWholeSystemBackup(restoreOpts);
+    const targetStatePath = join(targetDir, 'gateway-state.json');
+    const incumbent = JSON.parse(readFileSync(targetStatePath, 'utf8'));
+    writeFileSync(targetStatePath, `\uFEFF${JSON.stringify({ ...incumbent, authorityIncarnation: 4_000_000_000 })}`);
     const marker = join(targetDir, '.resume-transition.json');
     writeFileSync(marker, '{"status":"committing"}');
-    const { paths } = await restoreWholeSystemBackup({ ...restoreOpts, allowOverwrite: true });
+    const { paths, recoveryState } = await restoreWholeSystemBackup({
+      ...restoreOpts, allowOverwrite: true, authorityCounterPath: join(dir, 'new-counter.json'),
+      allocateAuthorityIncarnation: ({ minAllowed }) => minAllowed,
+    });
+    assert.ok(recoveryState.freshAuthorityIncarnation > 4_000_000_000);
     assert.equal(existsSync(marker), false);
     const rec = {
       recoveryStatePath: paths.recoveryStatePath,
@@ -966,6 +989,14 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     const catalog = openSessionLogCatalog(sessionLogDbPath);
     try { catalog.deleteSession('deleted', { nowMs }); }
     finally { catalog.close(); }
+    const db = new DatabaseSync(sessionLogDbPath);
+    try {
+      for (const [name, ageHours] of [['old', 13], ['recent', 1]]) {
+        const timestamp = new Date(nowMs - ageHours * 3_600_000).toISOString();
+        db.prepare("INSERT INTO gaps (scope_key, source_id, reason, recorded_at) VALUES ('default', ?, 'test-gap', ?)").run(name, timestamp);
+        db.prepare("INSERT INTO ingest_batches (batch_id, source_id, scope_key, accepted_at, record_count, uncompressed_bytes, compressed_bytes) VALUES (?, ?, 'default', ?, 0, 0, 0)").run(name, name, timestamp);
+      }
+    } finally { db.close(); }
     writeFileSync(sourcePath, ['expired', 'deleted', 'live'].map((sessionId, i) => JSON.stringify({
       sessionId, eventId: `event-${i}`, eventType: 'session.start',
       ts: new Date(nowMs - (i === 0 ? 13 : 1) * 3_600_000).toISOString(),
@@ -988,6 +1019,8 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
       const restoredCatalog = new DatabaseSync(restored.paths.sessionLogDbPath, { readOnly: true });
       try {
         assert.deepEqual(restoredCatalog.prepare('SELECT session_id FROM events').all().map(r => r.session_id), ['live']);
+        assert.deepEqual(restoredCatalog.prepare("SELECT source_id FROM gaps WHERE reason = 'test-gap'").all().map(r => r.source_id), ['recent']);
+        assert.deepEqual(restoredCatalog.prepare("SELECT batch_id FROM ingest_batches WHERE batch_id IN ('old', 'recent')").all().map(r => r.batch_id), ['recent']);
       } finally { restoredCatalog.close(); }
       const cursor = loadSourceCursor(restored.paths.sessionLogSpoolDir, 'source');
       assert.ok(cursor.acknowledgedThroughOffset > 0);
@@ -1028,6 +1061,7 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     const sqlitePath = join(dir, 'source.sqlite');
     const source = await openRelationalGatewayStore({ sqlitePath });
     await source.putRecord('tasks', 'queued', { taskId: 'queued', kind: 'maintenance', status: 'queued' });
+    await source.putRecord('tasks', 'completed', { taskId: 'completed', status: 'completed', payload: { repo: 'example/app', prNumber: 125 } });
     await source.close();
     const targetDir = join(dir, 'restored');
     const sessionLogDbPath = join(dir, 'catalog.sqlite');
@@ -1037,7 +1071,8 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
       backupKey, sessionLogDbPath, tier1: { backendKind: 'sqlite', sqlitePath, quiesced: true },
     });
     const restoreOpts = { targetDir, backupKey, archiveBuffer: backup.envelope };
-    const { paths } = await restoreWholeSystemBackup(restoreOpts);
+    const { paths, recoveryState } = await restoreWholeSystemBackup(restoreOpts);
+    assert.deepEqual(recoveryState.externalRefs, []);
     await reconcileRestoredGateway({
       recoveryStatePath: paths.recoveryStatePath,
       verifyPriorGatewayFenced: async () => ({ stoppedOrFenced: true, grantsRevoked: true }),

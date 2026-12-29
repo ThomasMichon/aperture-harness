@@ -110,15 +110,17 @@ function iterateCollection(collection) {
 
 function recoverTask(task, taskId, pausedAutopilotItems, openExternalRefs) {
   const { repo, prNumber, targetRef, expectedHeadSha } = readTaskDispatch(task);
+  const alreadyPaused = task.status === 'paused-for-recovery';
+  const runnable = alreadyPaused || ['queued', 'running', 'claimed', 'waiting'].includes(task.status);
   let changed = Boolean(task.lease || task.claim);
   if (task.lease) task.lease = null;
   if (task.claim) task.claim = null;
-  if (!isInteractiveRecoveryTask(task) && ['queued', 'running', 'claimed', 'waiting'].includes(task.status)) {
+  if (!isInteractiveRecoveryTask(task) && runnable && !alreadyPaused) {
     task.status = 'paused-for-recovery';
     changed = true;
     pausedAutopilotItems.push({ taskId, title: task.title || taskId, repo, prNumber, targetRef });
   }
-  if (repo && prNumber !== null) {
+  if (runnable && repo && prNumber !== null) {
     openExternalRefs.push({ itemId: taskId, kind: 'pr', repo, prNumber, expectedHeadSha, status: 'pending-reconciliation' });
   }
   return changed;
@@ -1299,6 +1301,14 @@ export async function shipBackupToSinks({
   const size = Buffer.isBuffer(source) ? source.length : source.size;
   const results = [];
   const keyCache = new Map();
+  const hasResolver = typeof resolveBackupKey === 'function';
+  const getDecipher = async header => {
+    if (hasResolver && !keyCache.has(header.keyId)) {
+      keyCache.set(header.keyId, Promise.resolve().then(() => resolveBackupKey(header.keyId)));
+    }
+    return createBackupDecipher(header, { backupKey: hasResolver ? await keyCache.get(header.keyId) : backupKey });
+  };
+  const canAuthenticate = backupKey !== null || hasResolver;
 
   for (const sink of sinks) {
     if (!sink || typeof sink !== 'object') continue;
@@ -1321,7 +1331,9 @@ export async function shipBackupToSinks({
         if (describeSource(fileSource(part)).sha256 !== expectedSha) {
           throw new Error(`Off-host sink checksum mismatch after write to ${destPath}`);
         }
-        verifiedCiphertext(part);
+        const incoming = inspectBackupFileHeader(part);
+        const decipher = canAuthenticate ? await getDecipher(incoming.header) : null;
+        verifiedCiphertext(part, incoming, decipher);
         renameSync(part, destPath);
       } finally {
         rmSync(part, { force: true });
@@ -1332,7 +1344,7 @@ export async function shipBackupToSinks({
       const maxArchives = Number.isInteger(sink.maxArchives) && sink.maxArchives >= 1 ? sink.maxArchives : null;
       const maxAgeDays = Number.isFinite(sink.maxAgeDays) && sink.maxAgeDays > 0 ? sink.maxAgeDays : null;
       const files = [];
-      if ((maxArchives !== null || maxAgeDays !== null) && (backupKey !== null || resolveBackupKey)) {
+      if ((maxArchives !== null || maxAgeDays !== null) && canAuthenticate) {
         for (const name of readdirSync(absDir).filter(f => f.endsWith('.apbk'))) {
           const full = join(absDir, name);
           try {
@@ -1340,11 +1352,7 @@ export async function shipBackupToSinks({
             const { header } = parsed;
             const createdMs = Date.parse(header.createdAt);
             if (!Number.isFinite(createdMs)) continue;
-            if (resolveBackupKey && !keyCache.has(header.keyId)) {
-              keyCache.set(header.keyId, Promise.resolve().then(() => resolveBackupKey(header.keyId)));
-            }
-            const key = resolveBackupKey ? await keyCache.get(header.keyId) : backupKey;
-            const decipher = await createBackupDecipher(header, { backupKey: key });
+            const decipher = await getDecipher(header);
             verifiedCiphertext(full, parsed, decipher);
             files.push({ name, full, createdMs });
           } catch { /* Never count or delete an archive that could not be authenticated. */ }
@@ -1662,6 +1670,9 @@ async function enforceSessionLogDeletionPolicy(sqlitePath, { manifestSessionLog,
       if (hasScopeUsage) {
         db.prepare('DELETE FROM scope_usage').run();
       }
+    }
+    for (const [table, column] of [['gaps', 'recorded_at'], ['ingest_batches', 'accepted_at']]) {
+      if (hasTable(table)) db.prepare(`DELETE FROM ${table} WHERE ${column} < ?`).run(retentionCutoffIso);
     }
     db.exec('COMMIT');
   } catch (err) {
@@ -2063,7 +2074,8 @@ async function restoreVerifiedWholeSystemBackup({
 
   const absTarget = resolve(targetDir);
   ensurePrivateDir(absTarget);
-  const restoreLock = acquireGatewayFileLock(join(absTarget, 'gateway-state.json'), { purpose: 'whole-system-restore' });
+  const existingJsonPath = join(absTarget, 'gateway-state.json');
+  const restoreLock = acquireGatewayFileLock(existingJsonPath, { purpose: 'whole-system-restore' });
   const existingSqlitePath = join(absTarget, 'gateway-state.sqlite');
   const transitionJournalPath = join(absTarget, '.restore-transition.json');
   const recoveryPath = join(absTarget, 'recovery-state.json');
@@ -2099,13 +2111,14 @@ async function restoreVerifiedWholeSystemBackup({
     }
   }
   assertCleanTargetDir(absTarget, { allowOverwrite });
+  let jsonAuthorityFloor = 0;
   if (allowOverwrite && existsSync(existingSqlitePath)) {
     sqliteLease = await holdSqliteRestoreLease(existingSqlitePath);
   }
   // With allowOverwrite, refuse partial-tier archives OR backend-mismatched Tier 1 restores over
   // existing managed tiers (preventing mixed-authority / unreplaced-backend state)!
   if (allowOverwrite) {
-    const hasJsonT1 = existsSync(join(absTarget, 'gateway-state.json'));
+    const hasJsonT1 = existsSync(existingJsonPath);
     const hasSqliteT1 = existsSync(join(absTarget, 'gateway-state.sqlite'));
     if (manifest.tier1?.backendKind === 'json' && hasSqliteT1) {
       throw new Error(`Refusing overwrite restore into "${absTarget}": target contains gateway-state.sqlite but archive Tier 1 backend is "json"`);
@@ -2127,6 +2140,18 @@ async function restoreVerifiedWholeSystemBackup({
       throw new Error(
         `Refusing partial overwrite restore into "${absTarget}": archive omits existing managed tier(s) (${unreplaced.join(', ')})`,
       );
+    }
+    if (hasJsonT1) {
+      const incumbent = JSON.parse(readFileSync(existingJsonPath, 'utf8').replace(/^\uFEFF/u, ''));
+      if (!incumbent || typeof incumbent !== 'object' || Array.isArray(incumbent)) {
+        throw new Error('Cannot establish the authority floor of the existing Tier 1 JSON state');
+      }
+      if (incumbent.authorityIncarnation !== undefined) {
+        if (!Number.isSafeInteger(incumbent.authorityIncarnation) || incumbent.authorityIncarnation < 1) {
+          throw new Error('Existing Tier 1 JSON state has an invalid authorityIncarnation');
+        }
+        jsonAuthorityFloor = incumbent.authorityIncarnation;
+      }
     }
   }
   const restoredAt = new Date(nowMs).toISOString();
@@ -2169,7 +2194,7 @@ async function restoreVerifiedWholeSystemBackup({
     allocateAuthorityIncarnation,
     restoredIncarnation,
     tier1Incarnation: tier1ObservedIncarnation,
-    authorityFloor: Math.max(Number.isFinite(authorityFloor) ? authorityFloor : 0, sqliteLease?.incarnation || 0),
+    authorityFloor: Math.max(Number.isFinite(authorityFloor) ? authorityFloor : 0, jsonAuthorityFloor, sqliteLease?.incarnation || 0),
   });
   const recoveryEpochId = `rec-${randomUUID()}`;
   const authorityIdentity = `${freshAuthorityIncarnation}:${recoveryEpochId}`;

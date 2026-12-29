@@ -173,6 +173,7 @@ describe('gantry fleet manager, Bastion, carriers, and state contracts', () => {
       port: 8797,
       dedupeKey: 'repeat-key',
       auth: { scheme: 'static-tokens', tokens: { 'tok-1': { principal: 'op', roles: ['authority'] } } },
+      state: { policy: { allowedPrincipals: ['op'] } },
     }],
   };
 
@@ -188,6 +189,7 @@ describe('gantry fleet manager, Bastion, carriers, and state contracts', () => {
   assert.equal(deployedPayload.containerName, 'aperture-gateway-test-fleet');
   assert.equal(deployedPayload.stateMount, true);
   assert.equal(JSON.parse(deployedPayload.hubConfigJson).state.path, '/var/lib/aperture-gateway/state.json');
+  assert.deepEqual(JSON.parse(deployedPayload.hubConfigJson).state.policy.allowedPrincipals, ['op']);
   assert.ok(deployedPayload.files['Containerfile']);
   assert.ok(deployedPayload.files['modules/state-contract.mjs']);
 
