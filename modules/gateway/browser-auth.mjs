@@ -235,7 +235,26 @@ function hasValidJwtTimestamps(claims) {
   return true;
 }
 
-function createReloadableSecret({ inlineValue = null, filePath = null, label = 'secret', fallbackBytes = null, minLength = 1 }) {
+function decodeSessionKeyMaterial(raw, label) {
+  if (typeof raw !== 'string') {
+    throw new Error(`${label} must be a hex or base64url encoded string of at least 32 random bytes`);
+  }
+  const val = raw.replace(/^\uFEFF/u, '').trim();
+  let buf = null;
+  if (/^[0-9a-f]+$/iu.test(val) && val.length % 2 === 0 && val.length >= 64) {
+    buf = Buffer.from(val, 'hex');
+  } else if (/^[A-Za-z0-9_-]{43,}={0,2}$/u.test(val)) {
+    buf = Buffer.from(val, 'base64url');
+  } else if (/^[A-Za-z0-9+/]{43,}={0,2}$/u.test(val)) {
+    buf = Buffer.from(val, 'base64');
+  }
+  if (!buf || buf.length < 32 || new Set(buf).size < 8) {
+    throw new Error(`${label} must encode at least 32 random bytes (hex or base64/base64url)`);
+  }
+  return buf;
+}
+
+function createReloadableSecret({ inlineValue = null, filePath = null, label = 'secret', fallbackBytes = null, decodeKey = false }) {
   if (filePath !== undefined && filePath !== null) {
     if (typeof filePath !== 'string' || !filePath.trim()) {
       throw new Error(`${label} file path must be a non-empty string`);
@@ -251,11 +270,12 @@ function createReloadableSecret({ inlineValue = null, filePath = null, label = '
       const sig = `${st.dev}:${st.ino}:${st.ctimeMs}:${st.mtimeMs}:${st.size}`;
       if (sig === lastSig && lastRaw !== null) return;
       const cur = (await readFile(abs, 'utf8')).replace(/^\uFEFF/u, '').trim();
-      if (cur.length < minLength) throw new Error(`${label} file must contain at least ${minLength} characters`);
+      if (!cur) throw new Error(`${label} file is empty`);
+      const nextKey = decodeKey ? decodeSessionKeyMaterial(cur, label) : createHash('sha256').update(cur, 'utf8').digest();
       lastSig = sig;
       if (cur !== lastRaw) {
         lastRaw = cur;
-        lastKeyBuf = createHash('sha256').update(cur, 'utf8').digest();
+        lastKeyBuf = nextKey;
       }
     }
     return {
@@ -269,7 +289,14 @@ function createReloadableSecret({ inlineValue = null, filePath = null, label = '
       },
     };
   }
-  const fixed = loadSecretString({ inlineValue, label, minLength });
+  if (decodeKey) {
+    if (inlineValue === undefined || inlineValue === null) {
+      return { getString: async () => null, getKeyBuffer: async () => fallbackBytes };
+    }
+    const keyBuf = decodeSessionKeyMaterial(inlineValue, label);
+    return { getString: async () => inlineValue.trim(), getKeyBuffer: async () => keyBuf };
+  }
+  const fixed = loadSecretString({ inlineValue, label });
   const keyBuf = fixed ? createHash('sha256').update(fixed, 'utf8').digest() : fallbackBytes;
   return {
     getString: async () => fixed,
@@ -479,7 +506,7 @@ export function createBrowserAuthHandler(config = null) {
       filePath: o.sessionSecretFile,
       label: 'browserAuth.oidc.sessionSecret',
       fallbackBytes: randomBytes(32),
-      minLength: 32,
+      decodeKey: true,
     });
     const sessionTtlSec = Number.isSafeInteger(o.sessionTtlSec) && o.sessionTtlSec >= 60 && o.sessionTtlSec <= 7 * 86400
       ? o.sessionTtlSec
@@ -695,12 +722,11 @@ export function createBrowserAuthHandler(config = null) {
           ? claims[edgeJwtCfg.subjectClaim]
           : '';
         const edgeMatchVal = edgeJwtCfg.subjectClaim === 'email' ? rawClaimVal.trim() : rawClaimVal;
-        if (verdict?.ok && hasValidJwtTimestamps(claims) && edgeMatchVal && edgeMatchVal.trim() && isPrincipalAllowed(edgeMatchVal, edgeJwtCfg.allowRule)) {
-          const principal = edgeJwtCfg.subjectClaim === 'email'
-            ? edgeMatchVal
-            : `${edgeJwtCfg.issuer}#${edgeMatchVal}`;
+        const immutableSub = claims && typeof claims.sub === 'string' && claims.sub.trim() ? claims.sub : '';
+        if (verdict?.ok && hasValidJwtTimestamps(claims) && immutableSub && edgeMatchVal && edgeMatchVal.trim() && isPrincipalAllowed(edgeMatchVal, edgeJwtCfg.allowRule)) {
+          // Key Gateway resource ownership by immutable issuer + sub (matching OIDC) rather than a mutable email claim.
           actor = {
-            principal,
+            principal: `${edgeJwtCfg.issuer}#${immutableSub}`,
             roles: [...edgeJwtCfg.assignedRoles],
             allowedMachines: null,
             machineId: null,

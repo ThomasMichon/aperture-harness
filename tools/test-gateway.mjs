@@ -1094,7 +1094,7 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
         verifyAuth: verify,
         browserAuth: { oidc: { issuer: 'https://idp.example.org', clientId: 'c1', redirectUri: 'https://gw.example.org/auth/callback', requiredGroup: 'admins', sessionSecret: 'too-short' } },
       }),
-      /at least 32 characters/u,
+      /at least 32 random bytes/u,
     );
 
     const idpKeys = generateKeyPairSync('ed25519');
@@ -1190,9 +1190,9 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
 
       // Valid edge JWT for allowed email passes /ui, /api/v1/observatory, and /api/v1/rpc with CSRF+Origin.
       const nowSec = Math.floor(Date.now() / 1000);
-      const mkEdgeJwt = email => {
+      const mkEdgeJwt = (email, sub = 'edge-user-sub-1') => {
         const h = Buffer.from(JSON.stringify({ alg: 'EdDSA', typ: 'JWT', kid: 'idp-k1' })).toString('base64url');
-        const p = Buffer.from(JSON.stringify({ iss: oidcIssuer, aud: 'edge-aud', email, iat: nowSec - 5, exp: nowSec + 300 })).toString('base64url');
+        const p = Buffer.from(JSON.stringify({ iss: oidcIssuer, aud: 'edge-aud', sub, email, iat: nowSec - 5, exp: nowSec + 300 })).toString('base64url');
         const s = cryptoSign(null, Buffer.from(`${h}.${p}`, 'utf8'), idpKeys.privateKey).toString('base64url');
         return `${h}.${p}.${s}`;
       };
@@ -1260,6 +1260,7 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
       assert.equal(bearerObs.status, 200);
 
       // 2. OIDC Auth Code + PKCE S256 mode (with special chars in client creds for RFC 6749 form-encoding).
+      const testSessionKeyHex = '0123456789abcdef1023456789abcdef2023456789abcdef3023456789abcdef';
       oidcHub = createGatewayHub({
         verifyAuth: verify,
         statePath: join(tmpState, 'oidc-state.json'),
@@ -1269,7 +1270,7 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
             issuer: oidcIssuer,
             clientId: 'gw:client+1',
             clientSecret: 'sec:ret+val',
-            sessionSecret: 'fixed-test-session-secret-with-32-plus-bytes',
+            sessionSecret: testSessionKeyHex,
             redirectUri: 'http://127.0.0.1/auth/callback',
             requiredGroup: 'admins',
             allowInsecureHttp: true,
@@ -1360,7 +1361,7 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
           oidc: {
             issuer: oidcIssuer,
             clientId: 'gw:client+1',
-            sessionSecret: 'fixed-test-session-secret-with-32-plus-bytes',
+            sessionSecret: testSessionKeyHex,
             redirectUri: 'http://127.0.0.1/auth/callback',
             requiredGroup: 'super-admins',
             allowInsecureHttp: true,
