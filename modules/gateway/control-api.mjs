@@ -700,6 +700,7 @@ export function createControlPlane({
   getStatelessRouter = null,
   getModeratorCoordinator = null,
   getKnowledgeDistiller = null,
+  getQuotaPressureLevel = null,
   archiveSweepThreadFn = null,
   emitPlanSweepCardFn = null,
 }) {
@@ -851,6 +852,61 @@ export function createControlPlane({
       throw new StateStoreError('store-unavailable', 'Gateway central state store is unavailable');
     }
     return stateStore;
+  }
+
+  function assertMaintenanceWritable() {
+    const store = requireStore();
+    if (store.readOnly || store.standby) {
+      throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing maintenance');
+    }
+    store.assertWritable?.();
+  }
+
+  async function runModeratorSweep(params, actor) {
+    assertMaintenanceWritable();
+    const coordinator = getModeratorCoordinator?.();
+    if (!coordinator) throw new StateStoreError('not-found', 'Moderator coordinator is not configured on this Gateway Hub');
+    const dist = getKnowledgeDistiller?.();
+    const result = await coordinator.runAntiGraveyardSweep({
+      ...params,
+      actor,
+      ...(dist ? {
+        enqueueDistillationFn: job => dist.enqueueDistillation(job),
+        listDistillationTopicKeysFn: () => dist.listTopicKeys?.(),
+      } : {}),
+      ...(typeof archiveSweepThreadFn === 'function' ? {
+        archiveThreadFn: req => {
+          assertMaintenanceWritable();
+          return archiveSweepThreadFn(req);
+        },
+      } : {}),
+      ...(typeof emitPlanSweepCardFn === 'function' ? {
+        emitPlanSweepCardFn: spec => {
+          assertMaintenanceWritable();
+          return emitPlanSweepCardFn(spec);
+        },
+      } : {}),
+    });
+    if (result.stalledAutopilot?.length) {
+      assertMaintenanceWritable();
+      for (const { threadId, executionStatus, stalledHours } of result.stalledAutopilot) {
+        emitChange('moderator.thread-stalled', { threadId, executionStatus, stalledHours });
+      }
+    }
+    return result;
+  }
+
+  async function processIdleDistillation({ quotaPressureLevel = 'normal', maxJobs } = {}) {
+    assertMaintenanceWritable();
+    const dist = getKnowledgeDistiller?.();
+    if (!dist) throw new StateStoreError('not-found', 'Knowledge Distiller is not configured on this Gateway Hub');
+    const levels = ['normal', 'elevated', 'critical'];
+    const requested = levels.indexOf(quotaPressureLevel);
+    if (requested < 0) throw new StateStoreError('invalid-input', 'Invalid quotaPressureLevel');
+    const authoritative = levels.indexOf((await getQuotaPressureLevel?.()) ?? 'normal');
+    if (authoritative < 0) throw new StateStoreError('invalid-quota-pressure', 'Gateway returned an invalid quota pressure level');
+    assertMaintenanceWritable();
+    return dist.processIdleBatch({ maxJobs, quotaPressureLevel: levels[Math.max(authoritative, requested)] });
   }
 
   function buildObservatorySnapshot(filter = {}) {
@@ -3385,20 +3441,8 @@ export function createControlPlane({
           break;
         }
         case 'moderator.sweep': {
-          if (store.readOnly || store.standby) {
-            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing moderator sweep');
-          }
-          const coord = typeof getModeratorCoordinator === 'function' ? getModeratorCoordinator() : null;
-          if (!coord) throw new StateStoreError('not-found', 'Moderator coordinator is not configured on this Gateway Hub');
           if (!admin) throw new StateStoreError('forbidden', 'moderator.sweep requires admin/moderator authority');
-          const dist = typeof getKnowledgeDistiller === 'function' ? getKnowledgeDistiller() : null;
-          result = await coord.runAntiGraveyardSweep({
-            ...params,
-            actor,
-            ...(dist ? { enqueueDistillationFn: (j) => dist.enqueueDistillation(j) } : {}),
-            ...(typeof archiveSweepThreadFn === 'function' ? { archiveThreadFn: archiveSweepThreadFn } : {}),
-            ...(typeof emitPlanSweepCardFn === 'function' ? { emitPlanSweepCardFn } : {}),
-          });
+          result = await runModeratorSweep(params, actor);
           break;
         }
         case 'distiller.enqueue': {
@@ -3412,13 +3456,8 @@ export function createControlPlane({
           break;
         }
         case 'distiller.processIdle': {
-          if (store.readOnly || store.standby) {
-            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing distillation processing');
-          }
-          const dist = typeof getKnowledgeDistiller === 'function' ? getKnowledgeDistiller() : null;
-          if (!dist) throw new StateStoreError('not-found', 'Knowledge Distiller is not configured on this Gateway Hub');
           if (!admin) throw new StateStoreError('forbidden', 'distiller.processIdle requires admin/moderator authority');
-          result = await dist.processIdleBatch(params);
+          result = await processIdleDistillation(params);
           break;
         }
         case 'distiller.listNominations': {
@@ -3826,6 +3865,8 @@ export function createControlPlane({
     authorizeHostTunnel,
     createStreamSession,
     subscribeEvents,
+    runModeratorSweep,
+    processIdleDistillation,
     buildObservatorySnapshot,
   };
 }

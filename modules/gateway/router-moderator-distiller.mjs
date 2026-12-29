@@ -38,6 +38,12 @@ export const PROPOSAL_KINDS = Object.freeze(new Set([
 ]));
 
 const SAFE_ID_RE = /^[a-z0-9][a-z0-9._:/-]{0,127}$/iu;
+const SAFE_TOPIC_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,79}$/u;
+const WIKI_ENTRY_HEADING = '## Entry from `([A-Za-z0-9][A-Za-z0-9._:/-]{0,127})`';
+
+function topicSlug(value) {
+  return String(value || '').trim().toLowerCase().replace(/[^a-z0-9_-]+/gu, '-').replace(/^-+|-+$/gu, '');
+}
 
 function isPlainObject(v) {
   return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
@@ -279,6 +285,7 @@ export function createModeratorCoordinator({
     autopilotStallHours = 24,
     archiveThreadFn = null,
     enqueueDistillationFn = null,
+    listDistillationTopicKeysFn = null,
     emitPlanSweepCardFn = null,
     proposalRevision = 1,
   } = {}) {
@@ -292,6 +299,7 @@ export function createModeratorCoordinator({
     const quietPlans = [];
     const stalledAutopilot = [];
     const distillationJobs = [];
+    let topicKeys;
 
     for (const thr of (Array.isArray(threads) ? threads : [])) {
       if (!thr || !thr.threadId) continue;
@@ -323,11 +331,17 @@ export function createModeratorCoordinator({
         }
         let knowledgeCheck;
         try {
+          topicKeys ??= new Set((await listDistillationTopicKeysFn?.() ?? []).filter(key => SAFE_TOPIC_SLUG_RE.test(key)));
+          const suggestedTopic = topicSlug(thr.topicKey || thr.title).slice(0, 80);
+          const topicKey = SAFE_TOPIC_SLUG_RE.test(suggestedTopic) ? suggestedTopic : null;
+          const topicTerms = new Set((topicKey || '').split(/[-_]/u));
+          const overlap = key => key.split(/[-_]/u).filter(term => topicTerms.has(term)).length;
+          const candidateTopicKeys = [...topicKeys].sort((a, b) => overlap(b) - overlap(a)).slice(0, 15);
           const routed = await router.routeEvent({
             eventType: 'sweep-classify',
             task: 'knowledge-gate',
             actor,
-            payload: { threadId: thr.threadId, title: thr.title, summary: thr.summary || '' },
+            payload: { threadId: thr.threadId, title: thr.title, summary: thr.summary || '', topicKey, candidateTopicKeys },
           });
           knowledgeCheck = routed.decision;
         } catch (err) {
@@ -347,6 +361,7 @@ export function createModeratorCoordinator({
               suggestExternalPromotion: Boolean(knowledgeCheck.suggestExternalPromotion),
             });
             distillationJobs.push(job);
+            if (SAFE_TOPIC_SLUG_RE.test(job?.topicKey || '')) topicKeys.add(job.topicKey);
             if (job?.durable !== true) {
               deferredDiscuss.push({ threadId: thr.threadId, reason: 'distillation-not-durable' });
               continue;
@@ -452,10 +467,8 @@ export function createKnowledgeDistiller({
   const pendingJobs = [];
   let activeJob = null;
   const queueLength = () => jobStore ? jobStore.countDistillationJobs() : pendingJobs.length;
-  const topicSightings = new Map(); // topicKey -> Set<sourceThreadId>
   const promotedNominations = new Map(); // topicKey -> { commitRev, proposalRevision }
   const pendingNominations = new Map(); // topicKey -> { topicKey, commitRev, proposalRevision, card }
-  const SAFE_TOPIC_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,79}$/u;
   let batchTail = Promise.resolve();
 
   function enqueueDistillation({
@@ -479,7 +492,7 @@ export function createKnowledgeDistiller({
     if (rawTopic.includes('..') || rawTopic.includes('/') || rawTopic.includes('\\') || rawTopic.startsWith('.')) {
       throw new StateStoreError('invalid-input', `Invalid topicKey "${String(topicKey)}": path traversal or leading dot is forbidden`);
     }
-    const cleanTopic = rawTopic.replace(/[^a-z0-9_-]+/gu, '-').replace(/^-+|-+$/gu, '');
+    const cleanTopic = topicSlug(rawTopic);
     if (!cleanTopic || !SAFE_TOPIC_SLUG_RE.test(cleanTopic)) {
       throw new StateStoreError('invalid-input', `Invalid topicKey "${String(topicKey)}": must normalize to a valid slug`);
     }
@@ -567,19 +580,25 @@ export function createKnowledgeDistiller({
         if (!existingCommitRev && headBeforeRead) existingCommitRev = headBeforeRead;
 
         const sectionHeader = `## Entry from \`${job.sourceThreadId}\``;
+        const escapedHeader = sectionHeader.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+        const entryPattern = new RegExp(`^${escapedHeader}(?=\\r?$)[\\s\\S]*?(?=^${WIKI_ENTRY_HEADING}(?=\\r?$)|(?![\\s\\S]))`, 'mu');
+        const escapedSummary = job.summary.replace(new RegExp(`^${WIKI_ENTRY_HEADING}(?=\\r?$)`, 'gmu'), heading => `\\${heading}`);
         const newSection = [
           sectionHeader,
-          ...(job.tags.length > 0 ? [`- **Tags:** ${job.tags.join(', ')}`] : []),
+          ...(job.tags.length > 0 ? [`- **Tags:** ${job.tags.join(', ').replace(/[\r\n]+/gu, ' ')}`] : []),
           '',
-          job.summary,
+          escapedSummary,
           '',
         ].join('\n');
 
         let content;
         if (existingContent.trim()) {
-          if (existingContent.includes(sectionHeader)) {
-            const re = new RegExp(`${sectionHeader.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}[\\s\\S]*?(?=\\n## Entry from |$)`, 'u');
-            content = existingContent.replace(re, newSection.trimEnd()) + '\n';
+          if (entryPattern.test(existingContent)) {
+            content = existingContent.replace(entryPattern, matched => {
+              const newline = matched.match(/\r?\n/u)?.[0] || '\n';
+              const trailing = matched.match(/(?:\r?\n)+$/u)?.[0] || '';
+              return newSection.trimEnd().replace(/\r?\n/gu, newline) + trailing;
+            });
           } else {
             content = `${existingContent.trimEnd()}\n\n${newSection}`;
           }
@@ -606,25 +625,22 @@ export function createKnowledgeDistiller({
         } else if (existingCommitRev) {
           job.lastCommitRev = existingCommitRev;
         }
+        job.sightings = new Set([...content.matchAll(new RegExp(`^${WIKI_ENTRY_HEADING}(?=\\r?$)`, 'gmu'))].map(match => match[1])).size;
         job.wikiWritten = true;
       }
-
-      let set = topicSightings.get(job.topicKey);
-      if (!set) { set = new Set(); topicSightings.set(job.topicKey, set); }
-      set.add(job.sourceThreadId);
 
       const prevNom = promotedNominations.get(job.topicKey) || null;
       const currentCommitRev = job.lastCommitRev || prevNom?.commitRev || null;
       let nominationCard = null;
       let nominationPublished = false;
-      const isMature = set.size >= maturityMinSightings || job.suggestExternalPromotion;
+      const isMature = job.sightings >= maturityMinSightings || job.suggestExternalPromotion;
       const revisionChanged = Boolean(currentCommitRev) && (!prevNom || (job.contentChanged && prevNom.commitRev !== currentCommitRev));
       if (isMature && revisionChanged) {
         const nextProposalRev = (prevNom?.proposalRevision || 0) + 1;
         const cardSpec = {
           kind: 'standalone',
           title: `Promote distilled rule "${job.topicKey}" to external Knowledge Repo?`,
-          contextBrief: `Topic "${job.topicKey}" has ${set.size} independent sighting(s) in the local Working Wiki. Explicit operator approval is required before opening a Knowledge Repo promotion PR.`,
+          contextBrief: `Topic "${job.topicKey}" has ${job.sightings} independent sighting(s) in the local Working Wiki. Explicit operator approval is required before opening a Knowledge Repo promotion PR.`,
           proposalRevision: nextProposalRev,
           targetRevisions: { [`wiki:${relPath}`]: currentCommitRev },
           proposalAction: 'knowledge.promote',
@@ -686,10 +702,18 @@ export function createKnowledgeDistiller({
     return { published, remaining: pendingNominations.size };
   }
 
+  async function listTopicKeys() {
+    const pages = await workingWiki.listPages?.({ prefix: 'topics' }) ?? [];
+    const queuedTopics = jobStore ? jobStore.listDistillationJobTopicKeys?.() ?? [] : pendingJobs.map(job => job.topicKey);
+    const wikiTopics = pages.map(path => /^topics\/([a-z0-9][a-z0-9_-]{0,79})\.md$/u.exec(path)?.[1]).filter(Boolean);
+    return [...new Set([...queuedTopics, ...wikiTopics])];
+  }
+
   return {
     enqueueDistillation,
     processIdleBatch,
     flushPendingNominations,
+    listTopicKeys,
     listPendingNominations: () => [...pendingNominations.values()],
     queueLength,
   };

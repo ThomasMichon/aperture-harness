@@ -55,7 +55,7 @@ async function startFixtureHub(tmp, options = {}) {
   };
   const hub = createGatewayHub({
     verifyAuth: createStaticTokenVerifier(tokens),
-    statePath: join(tmp, 'gateway-state.json'),
+    statePath: tmp ? join(tmp, 'gateway-state.json') : null,
     ...options,
   });
   const addr = await hub.listen(0, '127.0.0.1');
@@ -252,6 +252,8 @@ test('[os-boundary] bundled AHP Host routes decisions through its Vault-authenti
   const ctrl = createGatewayControlClient({ connector: conn });
   const calls = [];
   let refuseKnowledge = false;
+  let duplicateOf = 'thread-b';
+  let topicKey = 'writer-recovery';
   let host;
   try {
     await conn.start();
@@ -276,8 +278,12 @@ test('[os-boundary] bundled AHP Host routes decisions through its Vault-authenti
           decisions = {
             ask: async (request) => {
               calls.push(request);
-              return { answers: request.questions.map(({ name }) => {
+              return { answers: request.questions.map(({ name, options }) => {
                 if (name === 'domainShard') return { name, kind: 'choice', value: 'platform', confidence: 0.95 };
+                if (name === 'classification') return { name, kind: 'choice', value: options.some(o => o.value === 'duplicate') ? 'duplicate' : 'actionable', confidence: 0.95 };
+                if (name === 'priorityBand') return { name, kind: 'choice', value: 'normal', confidence: 0.95 };
+                if (name === 'duplicateOf') return { name, kind: 'choice', value: duplicateOf, confidence: 0.95 };
+                if (name === 'topicKey') return { name, kind: 'choice', value: topicKey, confidence: 0.95 };
                 if (refuseKnowledge) return { name, kind: 'refused' };
                 return { name, kind: 'boolean', probability: name === 'valuable' ? 0.8 : 0.1 };
               }) };
@@ -294,16 +300,140 @@ test('[os-boundary] bundled AHP Host routes decisions through its Vault-authenti
     assert.equal(route.decision.domainShard, 'platform');
     assert.equal(route.decision.confidence, 0.95);
     assert.deepEqual(JSON.parse(calls[0].context.text), payload);
-    const gate = await ctrl.call('router.route', { eventType: 'knowledge-gate', payload });
+    const topics = { ...payload, topicKey: 'storage-issue', candidateTopicKeys: ['writer-recovery', '../bad'] };
+    const gate = await ctrl.call('router.route', { eventType: 'knowledge-gate', payload: topics });
     assert.equal(gate.decision.valuable, true);
     assert.equal(gate.decision.suggestExternalPromotion, false);
+    assert.equal(gate.decision.topicKey, 'writer-recovery');
+    assert.deepEqual(calls.at(-1).questions.find(q => q.name === 'topicKey').options.map(o => o.value),
+      ['writer-recovery', 'storage-issue']);
+    topicKey = '../bad';
+    await assert.rejects(ctrl.call('router.route', { eventType: 'knowledge-gate', payload: topics }), { code: 'invalid-router-output' });
     refuseKnowledge = true;
-    await assert.rejects(ctrl.call('router.route', { eventType: 'knowledge-gate', payload }), { code: 'invalid-router-output' });
+    await assert.rejects(ctrl.call('router.route', { eventType: 'knowledge-gate', payload: topics }), { code: 'invalid-router-output' });
+    const triage = input => ctrl.call('router.route', { eventType: 'triage-overlap', payload: input });
+    const candidates = { threadId: 'thread-self', candidateThreadIds: ['thread-a', 'thread-b', 'thread-a', 'thread-self', 'bad id'] };
+    assert.equal((await triage(candidates)).decision.duplicateOf, 'thread-b');
+    assert.deepEqual(calls.at(-1).questions.find(q => q.name === 'duplicateOf').options.map(o => o.value),
+      ['thread-a', 'thread-b', '__none__']);
+    duplicateOf = 'thread-other';
+    await assert.rejects(triage(candidates), { code: 'invalid-router-output' });
+    assert.deepEqual((await triage(payload)).decision, { classification: 'actionable', priorityBand: 'normal', duplicateOf: null });
   } finally {
     await host?.dispose();
     ctrl.close();
     await conn.close();
     await hub.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Gateway runs recurring backend sweeps only on the writer and does not overlap scans', async (t) => {
+  const start = Date.parse('2026-01-20T00:00:00.000Z');
+  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: start });
+  const store = createGatewayStateStore({ standby: true });
+  const threads = [
+    { threadId: 'quiet-discuss', title: 'Discuss', mode: 'Discuss', updatedAt: '2026-01-01T00:00:00.000Z' },
+    { threadId: 'quiet-plan', title: 'Plan', mode: 'Plan', executionRevision: 2, updatedAt: '2026-01-01T00:00:00.000Z' },
+  ];
+  const locks = [];
+  const archived = [];
+  const cards = [];
+  const errors = [];
+  store.listThreads = () => new Promise(resolve => locks.push(() => resolve(threads)));
+  store.archiveDiscussThread = ({ threadId }) => { archived.push(threadId); };
+  const hub = createGatewayHub({
+    stateStore: store, verifyAuth: async () => null, heartbeatTimeoutMs: 15_000, moderatorSweepIntervalMs: 10_000,
+    askDecisionHostFn: async () => ({ valuable: false }),
+    emitPlanSweepCardFn: card => { cards.push(card); return card; },
+    onStateError: err => { errors.push(err); },
+  });
+  const tick = async ms => {
+    t.mock.timers.tick(ms);
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  try {
+    await tick(5_000);
+    assert.equal(locks.length, 0);
+    store.promoteToWriter();
+    await tick(5_000);
+    assert.equal(locks.length, 1);
+    await tick(10_000);
+    assert.equal(locks.length, 1);
+    locks.shift()();
+    await tick(0);
+    assert.deepEqual(archived, ['quiet-discuss']);
+    assert.deepEqual(cards[0].targetRevisions, { 'quiet-plan': 2 });
+    await tick(5_000);
+    assert.equal(locks.length, 1);
+    locks.shift()();
+    await tick(0);
+    assert.equal(cards.length, 2);
+    assert.deepEqual(errors, []);
+  } finally {
+    await hub.close();
+    store.close();
+  }
+});
+
+test('distiller.processIdle RPC cannot override Gateway quota pressure', async () => {
+  const stateStore = createGatewayStateStore();
+  let pressure = 'critical';
+  let writes = 0;
+  const { hub, wsUrl } = await startFixtureHub(null, {
+    statePath: null, stateStore, closeStateStore: true,
+    getQuotaPressureLevel: () => pressure,
+    workingWiki: { putPage() { writes += 1; return { commitOid: 'oid-1' }; } },
+  });
+  const conn = createGatewayConnector({
+    machineId: 'operator-box', endpoints: [wsUrl], auth: { scheme: 'bearer', token: 'tok-op' },
+  });
+  const ctrl = createGatewayControlClient({ connector: conn });
+  try {
+    await conn.start();
+    await ctrl.call('distiller.enqueue', { sourceThreadId: 'thread-a', topicKey: 'writer-recovery', summary: 'Preserve the writer state.' });
+    for (const params of [{}, { quotaPressureLevel: 'normal' }]) {
+      const result = await ctrl.call('distiller.processIdle', params);
+      assert.equal(result.reason, 'quota-pressure:critical');
+      assert.equal(result.remainingQueue, 1);
+    }
+    assert.equal(writes, 0);
+    pressure = 'normal';
+    assert.equal((await ctrl.call('distiller.processIdle')).remainingQueue, 0);
+    assert.equal(writes, 1);
+  } finally {
+    ctrl.close();
+    await conn.close();
+    await hub.close();
+  }
+});
+
+test('[os-boundary] coalescing a persisted distillation job preserves newer fields', () => {
+  const tmp = makeTempDir('ap-dist-job-');
+  const statePath = join(tmp, 'state.json');
+  const job = { sourceThreadId: 'thread-a', topicKey: 'writer-recovery', summary: 'Initial summary' };
+  const workingWiki = { putPage() { assert.fail('Coalescing must not write to the Wiki'); } };
+  let store;
+  try {
+    store = createGatewayStateStore({ statePath });
+    const original = createKnowledgeDistiller({ workingWiki, jobStore: store }).enqueueDistillation(job);
+    store.close();
+    const snapshot = JSON.parse(readFileSync(statePath, 'utf8'));
+    const [record] = Object.values(snapshot.distillationJobs);
+    record.newerReleaseHint = { pinned: true };
+    writeFileSync(statePath, JSON.stringify(snapshot), 'utf8');
+    store = createGatewayStateStore({ statePath });
+    const replacement = createKnowledgeDistiller({ workingWiki, jobStore: store }).enqueueDistillation({ ...job, summary: 'Updated summary' });
+    assert.notEqual(original.jobId, replacement.jobId);
+    assert.equal(store.countDistillationJobs(), 1);
+    store.close();
+    store = createGatewayStateStore({ statePath, readOnly: true });
+    const saved = store.peekDistillationJob();
+    assert.deepEqual(saved.newerReleaseHint, { pinned: true });
+    assert.equal(saved.jobId, replacement.jobId);
+    assert.equal(saved.summary, 'Updated summary');
+  } finally {
+    store?.close();
     rmSync(tmp, { recursive: true, force: true });
   }
 });

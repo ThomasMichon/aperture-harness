@@ -52,6 +52,8 @@ export function createGatewayHub({
   commitAgendaProposalFn = null,
   archiveSweepThreadFn = null,
   emitPlanSweepCardFn = null,
+  listSweepThreadsFn = null,
+  moderatorSweepIntervalMs = 60 * 60_000,
   emitPromotionCardFn = null,
   getQuotaPressureLevel = null,
   knowledgeDistiller = null,
@@ -68,6 +70,9 @@ export function createGatewayHub({
   if (!VALID_HEALTHZ_MODES.has(healthzMode)) {
     throw new Error(`Invalid healthzMode "${healthzMode}": expected "full" or "minimal"`);
   }
+  if (!Number.isSafeInteger(moderatorSweepIntervalMs) || moderatorSweepIntervalMs < 1) {
+    throw new Error('moderatorSweepIntervalMs must be a positive integer');
+  }
   const browserAuthHandler = createBrowserAuthHandler(browserAuth);
 
   const ownsStateStore = !stateStore && Boolean(statePath);
@@ -75,6 +80,7 @@ export function createGatewayHub({
     ? createGatewayStateStore({ statePath, backupDir: stateBackupDir })
     : null);
   const shouldCloseStore = closeStateStore ?? ownsStateStore;
+  const listSweepThreads = listSweepThreadsFn ?? activeStateStore?.listThreads?.bind(activeStateStore);
   if (browserAuthHandler && !activeStateStore) {
     throw new Error('browserAuth requires a Gateway stateStore (statePath or stateStore) to serve /ui and /api/v1/*');
   }
@@ -455,7 +461,8 @@ export function createGatewayHub({
     getStatelessRouter: () => activeStatelessRouter,
     getModeratorCoordinator: () => activeModeratorCoordinator,
     getKnowledgeDistiller: () => getEffectiveKnowledgeDistiller(),
-    archiveSweepThreadFn,
+    getQuotaPressureLevel,
+    archiveSweepThreadFn: archiveSweepThreadFn ?? activeStateStore?.archiveDiscussThread?.bind(activeStateStore),
     emitPlanSweepCardFn,
   }) : null;
 
@@ -1502,6 +1509,24 @@ export function createGatewayHub({
     }
   });
 
+  let moderatorSweepInFlight = false;
+  let distillationInFlight = false;
+  let maintenanceClosed = false;
+  let nextModeratorSweepAt = 0;
+  function canRunMaintenance() {
+    if (maintenanceClosed || !activeStateStore || activeStateStore.closed || activeStateStore.standby || activeStateStore.readOnly) return false;
+    try { activeStateStore.assertWritable?.(); }
+    catch { return false; }
+    return true;
+  }
+
+  async function sweepBackendThreads() {
+    const threads = await listSweepThreads();
+    if (!canRunMaintenance()) return;
+    if (!Array.isArray(threads)) throw new StateStoreError('invalid-input', 'Moderator thread scan must return an array of threads');
+    await controlPlane.runModeratorSweep({ threads }, { principal: hubMachineId, roles: ['admin'] });
+  }
+
   // Evict dead/half-open connections promptly (teardown + destroy socket).
   const sweepTimer = setInterval(() => {
     const now = Date.now();
@@ -1534,21 +1559,19 @@ export function createGatewayHub({
     if (browserAuthHandler && (activeAhpProxies.size > 0 || activeSseClients.size > 0)) {
       browserAuthHandler.checkSecretRotation();
     }
-    if (
-      activeStateStore
-      && !activeStateStore.closed
-      && !activeStateStore.standby
-      && !activeStateStore.readOnly
-      && (lazyKnowledgeDistiller?.queueLength() ?? distillationJobStore?.countDistillationJobs() ?? 0) > 0
-    ) {
-      const pressure = typeof getQuotaPressureLevel === 'function' ? String(getQuotaPressureLevel() || 'normal') : 'normal';
-      let canWrite = true;
-      if (typeof activeStateStore.assertWritable === 'function') {
-        try { activeStateStore.assertWritable(); } catch { canWrite = false; }
-      }
-      if (canWrite) {
-        getEffectiveKnowledgeDistiller()?.processIdleBatch({ quotaPressureLevel: pressure, maxJobs: 2 }).catch(() => {});
-      }
+    if (!canRunMaintenance()) return;
+    if (typeof listSweepThreads === 'function' && activeModeratorCoordinator && !moderatorSweepInFlight && now >= nextModeratorSweepAt) {
+      nextModeratorSweepAt = now + moderatorSweepIntervalMs;
+      moderatorSweepInFlight = true;
+      sweepBackendThreads()
+        .catch(err => reportStateError(err, { subsystem: 'moderator-sweep' }))
+        .finally(() => { moderatorSweepInFlight = false; });
+    }
+    if (!distillationInFlight && (lazyKnowledgeDistiller?.queueLength() ?? distillationJobStore?.countDistillationJobs() ?? 0) > 0) {
+      distillationInFlight = true;
+      controlPlane.processIdleDistillation({ maxJobs: 2 })
+        .catch(err => reportStateError(err, { subsystem: 'working-wiki' }))
+        .finally(() => { distillationInFlight = false; });
     }
   }, Math.min(30_000, Math.max(5_000, Math.floor(heartbeatTimeoutMs / 3))));
   sweepTimer.unref();
@@ -1586,6 +1609,7 @@ export function createGatewayHub({
       });
     },
     close() {
+      maintenanceClosed = true;
       clearInterval(sweepTimer);
       if (browserAuthHandler) {
         try { browserAuthHandler.close(); } catch {}

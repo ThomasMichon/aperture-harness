@@ -845,7 +845,7 @@ export function createGatewayStateStore({
     if (!previous && Object.keys(jobs).length >= limit) {
       throw new StateStoreError('queue-full', `Knowledge Distillation queue is full (${limit}); deferring new distillation job`);
     }
-    jobs[key] = record;
+    jobs[key] = { ...previous, ...record };
     commitMutation(() => {
       if (previous) jobs[key] = previous;
       else delete jobs[key];
@@ -872,6 +872,11 @@ export function createGatewayStateStore({
   function countDistillationJobs() {
     assertOpen();
     return Object.keys(doc.distillationJobs).length;
+  }
+
+  function listDistillationJobTopicKeys() {
+    assertOpen();
+    return [...new Set(Object.values(doc.distillationJobs).map(job => job.topicKey))];
   }
 
   function publishPromotionNomination(spec) {
@@ -1274,6 +1279,7 @@ export function createGatewayStateStore({
     peekDistillationJob,
     completeDistillationJob,
     countDistillationJobs,
+    listDistillationJobTopicKeys,
 
     ...workOps,
     ...assetOps,

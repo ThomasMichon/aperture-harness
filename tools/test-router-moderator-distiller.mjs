@@ -202,6 +202,76 @@ describe('Phase 9.3 Stateless decision.ask Router, Sharded Moderators & Knowledg
     assert.ok(docs[0].content.includes('Verify zero open leases'));
   });
 
+  test('replays a non-final Wiki entry without changing its separators or expanding replacement tokens', async () => {
+    const pages = new Map();
+    let writes = 0;
+    const wiki = {
+      getPage: path => pages.get(path),
+      putPage(path, content) {
+        const page = { content, commitOid: `oid-${++writes}` };
+        pages.set(path, page);
+        return page;
+      },
+    };
+    const distiller = createKnowledgeDistiller({ workingWiki: wiki });
+    const job = { sourceThreadId: 'Thread-A', topicKey: 'writer-recovery', summary: "Keep the literal $& and $' tokens." };
+    distiller.enqueueDistillation(job);
+    distiller.enqueueDistillation({ ...job, sourceThreadId: 'thread-b', summary: 'Preserve the second entry.' });
+    await distiller.processIdleBatch();
+    const path = 'topics/writer-recovery.md';
+    const original = pages.get(path).content;
+    distiller.enqueueDistillation(job);
+    assert.equal((await distiller.processIdleBatch()).processed[0].contentChanged, false);
+    assert.equal(writes, 2);
+    assert.equal(pages.get(path).content, original);
+    distiller.enqueueDistillation({ ...job, summary: `Updated: ${job.summary}` });
+    await distiller.processIdleBatch();
+    assert.equal(pages.get(path).content, original.replace(job.summary, () => `Updated: ${job.summary}`));
+  });
+
+  test('a restarted distiller counts three distinct threads already recorded under a shared topic', async () => {
+    const pages = new Map();
+    let rev = 0;
+    const wiki = {
+      listPages: () => [...pages.keys()],
+      getPage: path => pages.get(path),
+      putPage(path, content) {
+        const page = { content, commitOid: `oid-${++rev}` };
+        pages.set(path, page);
+        return page;
+      },
+    };
+    const topicKey = 'writer-recovery';
+    const distiller = createKnowledgeDistiller({ workingWiki: wiki });
+    for (const sourceThreadId of ['thread-a', 'thread-b']) {
+      distiller.enqueueDistillation({ sourceThreadId, topicKey, summary: `Context from ${sourceThreadId}` });
+    }
+    assert.deepEqual((await distiller.processIdleBatch()).nominations, []);
+    const restarted = createKnowledgeDistiller({ workingWiki: wiki });
+    restarted.enqueueDistillation({ sourceThreadId: 'thread-a', topicKey, summary: 'Context from thread-a' });
+    assert.deepEqual((await restarted.processIdleBatch()).nominations, []);
+
+    const coordinator = createModeratorCoordinator({
+      router: createStatelessRouter({
+        askHostFn: async ({ payload }) => {
+          assert.ok(payload.candidateTopicKeys.includes(topicKey));
+          return { valuable: true, topicKey };
+        },
+      }),
+      commitProposalFn: () => assert.fail('Sweep must not commit an Agenda proposal'),
+      nowMs: () => Date.parse('2026-01-20T00:00:00.000Z'),
+    });
+    await coordinator.runAntiGraveyardSweep({
+      threads: [{ threadId: 'thread-c', mode: 'Discuss', title: 'Restore the writer', updatedAt: '2026-01-01T00:00:00.000Z' }],
+      listDistillationTopicKeysFn: restarted.listTopicKeys,
+      enqueueDistillationFn: restarted.enqueueDistillation,
+    });
+    const result = await restarted.processIdleBatch();
+    assert.deepEqual([...pages.keys()], ['topics/writer-recovery.md']);
+    assert.equal(result.nominations.length, 1);
+    assert.match(result.nominations[0].card.contextBrief, /3 independent sighting/u);
+  });
+
   test('regression: strict router output validation, idempotent proposalId, archived Autopilot stall detection, router-absent deferral, and retryable nomination emission', async () => {
     const pages = new Map();
     let revCounter = 0;
