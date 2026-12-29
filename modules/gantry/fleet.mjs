@@ -256,6 +256,7 @@ if payload.get("stateMount"):
     os.makedirs(state_dir, mode=0o700, exist_ok=True)
     os.makedirs(os.path.join(state_dir, "backups"), mode=0o700, exist_ok=True)
     os.makedirs(os.path.join(state_dir, "artifacts"), mode=0o700, exist_ok=True)
+    os.makedirs(os.path.join(state_dir, "working-wiki.git"), mode=0o700, exist_ok=True)
     create_args += ["-v", f"{state_dir}:/var/lib/aperture-gateway:rw"]
 create_args += [image_id]
 

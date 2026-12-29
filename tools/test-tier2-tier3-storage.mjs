@@ -220,6 +220,39 @@ describe('Phase 7.2 Tier 2 Content-Addressed Object Store & Tier 3 Local Working
       });
       assert.equal(literalGet.status, 404);
 
+      // Active HTML/SVG uploads are served strictly as sandboxed downloads (`attachment` + CSP + application/octet-stream).
+      const htmlUp = await fetch(`http://127.0.0.1:${addr.port}/api/v1/artifacts`, {
+        method: 'POST',
+        headers: { authorization: 'Bearer tok-scope-a', 'content-type': 'text/html' },
+        body: '<script>alert(1)</script>',
+      });
+      assert.equal(htmlUp.status, 201);
+      const htmlMeta = await htmlUp.json();
+      const htmlGet = await fetch(`http://127.0.0.1:${addr.port}/api/v1/artifacts/${htmlMeta.sha256}`, {
+        headers: { authorization: 'Bearer tok-scope-a' },
+      });
+      assert.equal(htmlGet.status, 200);
+      assert.equal(htmlGet.headers.get('content-type'), 'application/octet-stream');
+      assert.match(htmlGet.headers.get('content-disposition') || '', /^attachment;/u);
+      assert.match(htmlGet.headers.get('content-security-policy') || '', /default-src 'none'/u);
+
+      // Safe-start schema compatibility: opening a future schemaVersion=2 store succeeds read-only and blocks writes.
+      const v2Dir = makeTmp('tier2-v2-');
+      const seedStore = openArtifactStore(join(v2Dir, 'cas'));
+      seedStore.put(Buffer.from('v1-record'), { scopeKey: 's1' });
+      seedStore.close();
+      const { DatabaseSync } = await import('node:sqlite');
+      const rawDb = new DatabaseSync(join(v2Dir, 'cas', 'artifacts.sqlite'));
+      rawDb.prepare("UPDATE meta SET value = '2' WHERE key = 'schemaVersion'").run();
+      rawDb.close();
+      const roFuture = openArtifactStore(join(v2Dir, 'cas'));
+      try {
+        assert.equal(roFuture.safeStartReadOnly, true);
+        assert.throws(() => roFuture.put(Buffer.from('blocked'), { scopeKey: 's1' }), /read-only/iu);
+      } finally {
+        roFuture.close();
+      }
+
       // Gateway deployment config wires artifactStoreDir by default, honors explicit disabling, and mounts volume when enabled.
       const deployCfg = buildDefaultGatewayHubConfig({ state: true });
       assert.equal(deployCfg.artifactStoreDir, '/var/lib/aperture-gateway/artifacts');

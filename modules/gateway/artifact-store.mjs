@@ -273,11 +273,18 @@ export function openArtifactStore(rootDir, {
     // BEGIN IMMEDIATE so concurrent uploads cannot exceed maxStoreBytes or race with remove()/runGc().
     db.exec('BEGIN IMMEDIATE');
     try {
+      const existingRef = db.prepare(
+        'SELECT media_type, retention_class, expires_at, ref_count FROM artifact_refs WHERE scope_key = ? AND sha256 = ?',
+      ).get(safeScope, hash);
+
+      // Enforce admission budget uniformly BEFORE checking global blob presence so cross-scope
+      // blob existence can never be probed through budget-exceeded vs success side channels.
+      if (!existingRef && totalStoredBytes() + buf.length > maxStoreBytes) {
+        throw new Error(`Artifact store budget exceeded (${totalStoredBytes() + buf.length} > ${maxStoreBytes})`);
+      }
+
       const blobRow = db.prepare('SELECT sha256, size_bytes FROM blobs WHERE sha256 = ?').get(hash);
       if (!blobRow) {
-        if (totalStoredBytes() + buf.length > maxStoreBytes) {
-          throw new Error(`Artifact store budget exceeded (${totalStoredBytes() + buf.length} > ${maxStoreBytes})`);
-        }
         atomicWriteBlob(targetPath, buf);
         db.prepare('INSERT INTO blobs (sha256, size_bytes, created_at) VALUES (?, ?, ?)').run(hash, buf.length, nowIso);
       } else {
@@ -286,10 +293,6 @@ export function openArtifactStore(rootDir, {
           atomicWriteBlob(targetPath, buf);
         }
       }
-
-      const existingRef = db.prepare(
-        'SELECT media_type, retention_class, expires_at, ref_count FROM artifact_refs WHERE scope_key = ? AND sha256 = ?',
-      ).get(safeScope, hash);
 
       if (existingRef) {
         deduplicated = true;
@@ -509,7 +512,10 @@ export function openArtifactStore(rootDir, {
         const p2 = join(p1, d2.name);
         for (const f of readdirSync(p2, { withFileTypes: true })) {
           if (!f.isFile()) continue;
-          if (SHA256_RE.test(f.name) && !stmtHasBlob.get(f.name)) {
+          const isOrphanBlob = SHA256_RE.test(f.name) && !stmtHasBlob.get(f.name);
+          // Safe to remove abandoned `.tmp.` staging files because this runs exclusively inside BEGIN IMMEDIATE.
+          const isAbandonedStaging = f.name.includes('.tmp.');
+          if (isOrphanBlob || isAbandonedStaging) {
             try { rmSync(join(p2, f.name), { force: true }); reclaimed++; } catch { /* Ignore transient error. */ }
           }
         }
@@ -746,9 +752,13 @@ export function createArtifactApiHandler(store, {
         if (req.method === 'GET') {
           const item = store.get(sha, { scopeKey: auth.scopeKey, verifyChecksum: true });
           if (!item) { sendJson(res, 404, { ok: false, error: 'Artifact not found' }); return true; }
+          const ACTIVE_MEDIA_RE = /^(?:text\/html|application\/xhtml\+xml|image\/svg\+xml|text\/javascript|application\/javascript|application\/ecmascript|text\/xml|application\/xml)$/iu;
+          const safeContentType = ACTIVE_MEDIA_RE.test(item.mediaType) ? 'application/octet-stream' : item.mediaType;
           res.writeHead(200, {
-            'content-type': item.mediaType,
+            'content-type': safeContentType,
             'content-length': String(item.data.length),
+            'content-disposition': `attachment; filename="${item.sha256}"`,
+            'content-security-policy': "default-src 'none'; sandbox",
             'etag': `"${item.sha256}"`,
             'cache-control': 'private, immutable',
             'x-content-type-options': 'nosniff',

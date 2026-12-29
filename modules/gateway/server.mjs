@@ -74,8 +74,17 @@ export function createGatewayHub({
   const handleArtifactsHttp = activeArtifactStore
     ? createArtifactApiHandler(activeArtifactStore, {
       authenticate: async (req) => {
-        const authRes = await authenticateHttpActor(req);
-        if (!authRes.ok) return null;
+        const isMutation = req.method !== 'GET' && req.method !== 'HEAD';
+        const authRes = await authenticateHttpActor(req, {
+          requireCsrf: isMutation,
+          requireSameOrigin: isMutation,
+        });
+        if (!authRes.ok) {
+          if (authRes.status === 403) {
+            return { forbidden: true, error: authRes.message || 'Forbidden' };
+          }
+          return null;
+        }
         if (Array.isArray(statePolicy?.allowedPrincipals) && statePolicy.allowedPrincipals.length > 0) {
           if (!statePolicy.allowedPrincipals.includes(authRes.actor.principal)) {
             return {
