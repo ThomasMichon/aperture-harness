@@ -814,6 +814,7 @@ export function openRoutinesAndInboxStore(dbPath, {
     executionRevision,
     artifactRevision,
     evidence,
+    authorizeOccurrence = null,
     evaluateFn,
     dispatchRemediationFn = null,
     retireSessionFn = null,
@@ -831,6 +832,7 @@ export function openRoutinesAndInboxStore(dbPath, {
     const noChange = (reason, occurrence) => ({ evaluated: false, reason, occurrence, remediationDispatched: false });
     function check(occ) {
       if (!occ) throw makeError('not-found', `Routine occurrence not found: ${id}`);
+      authorizeOccurrence?.(occ);
       if (evidenceKey[1] !== occ.executionRevision || evidenceKey[2] !== occ.artifactRevision) return 'stale-revision';
       if (occ.state === 'completed') return 'completed';
       if (!['running', 'awaiting-eval', 'escalated'].includes(occ.state)) return 'not-running';
@@ -1188,8 +1190,12 @@ export function openRoutinesAndInboxStore(dbPath, {
       params.push(afterPriority, afterPriority, afterSeq);
     }
 
+    const hasResponses = connection.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'steering_responses'").get();
+    const answeredExpr = hasResponses
+      ? "kind = 'steering-card' AND EXISTS (SELECT 1 FROM steering_responses AS s WHERE s.card_id = inbox_items.card_id)"
+      : '0';
     const rows = connection.prepare(`
-      SELECT * FROM inbox_items
+      SELECT *, (${answeredExpr}) AS steering_answered FROM inbox_items
       WHERE ${clauses.join(' AND ')}
       ORDER BY priority DESC, seq DESC
       LIMIT ?
@@ -1209,6 +1215,7 @@ export function openRoutinesAndInboxStore(dbPath, {
       threadId: r.thread_id,
       routineId: r.routine_id,
       cardId: r.card_id,
+      ...(r.kind === 'steering-card' ? { answered: Boolean(r.steering_answered) } : {}),
       doc: JSON.parse(String(r.doc_json)),
       updatedAt: r.updated_at,
     }));
@@ -1256,6 +1263,7 @@ export function openRoutinesAndInboxStore(dbPath, {
       if (action?.requiresText && !answer.text) throw makeError('invalid-input', 'This action requires a written response');
       const response = { ...answer, threadId: row.thread_id, answeredAt: currentIso() };
       db.prepare('INSERT INTO steering_responses VALUES (?, ?)').run(id, JSON.stringify(response));
+      bumpInboxSnapshotRev();
       return response;
     });
   }

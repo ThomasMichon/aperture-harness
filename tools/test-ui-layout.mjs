@@ -236,6 +236,8 @@ async function installInboxFixture(page) {
     priority: 90, escalated: true, doc: { detail: 'Transfer claim check-output before closing.', sessionId: 'worker-checks' },
   };
   let snapshotRev = 4;
+  let loseFirstAdvance = true;
+  let prioritizeThreads = false;
   const oldRequest = Promise.withResolvers();
   const oldResponse = Promise.withResolvers();
   const oldDelivered = Promise.withResolvers();
@@ -256,20 +258,35 @@ async function installInboxFixture(page) {
         result = { items: [item('old-lens', 'Old lens response')], snapshotRev: 2, nextCursor: null };
       } else if (params.lens === 'automated-routines') {
         result = { items: [item('current-lens', 'Current routine')], snapshotRev: 3, nextCursor: null };
+      } else if (params.onlySteeringCards) {
+        result = { items: cards.slice(0, 1), snapshotRev, nextCursor: null };
       } else if (params.cursor) {
         pageRequest.resolve();
         await finishPage.promise;
         result = { items: [item('next-page', 'Next Inbox page')], snapshotRev, nextCursor: null };
       } else {
-        result = { items: [...cards, exception], snapshotRev, nextCursor: 'next' };
+        const items = prioritizeThreads
+          ? Array.from({ length: 25 }, (_, i) => ({ ...item('priority-' + i, 'Priority item ' + i), priority: 99 }))
+          : [...cards, exception];
+        result = { items, snapshotRev, nextCursor: 'next' };
       }
     } else if (op === 'inbox.answerSteeringCard') {
       if (params.text !== 'Proceed tomorrow') error = 'Answer was rejected';
-      else result = { cardId: params.cardId };
+      else {
+        cards.find(card => card.cardId === params.cardId).answered = true;
+        snapshotRev++;
+        result = { cardId: params.cardId };
+      }
     } else if (op === 'inbox.advanceSteeringTriage') {
-      cards.shift();
-      result = { snapshotRev: ++snapshotRev, nextCard: cards[0] };
-      snapshotRev++; // A separate Inbox update lands before the refreshed first page.
+      if (loseFirstAdvance) {
+        loseFirstAdvance = false;
+        error = 'Advancement did not commit';
+      } else {
+        cards.shift();
+        result = { snapshotRev: ++snapshotRev, nextCard: cards[0] };
+        prioritizeThreads = true;
+        snapshotRev++; // A different Inbox change hides the next card beyond the mixed first page.
+      }
     }
     await route.fulfill({ json: error ? { ok: false, message: error } : { ok: true, result } });
     if (params.lens === 'global-agenda') oldDelivered.resolve();
@@ -444,14 +461,22 @@ async function main() {
             await page.selectOption('#view-inbox select', 'plan');
             await page.locator('#view-inbox textarea').first().fill('Try again');
             await page.getByRole('button', { name: 'Submit Response' }).first().click();
-            await page.getByText('Could not submit or advance: Answer was rejected').waitFor();
+            await page.getByText('Could not submit: Answer was rejected').waitFor();
             assert.equal(inbox.calls.some(c => c.op === 'inbox.advanceSteeringTriage'), false);
             await page.locator('#view-inbox textarea').first().fill('Proceed tomorrow');
             await page.getByRole('button', { name: 'Submit Response' }).first().click();
+            await page.getByText('Could not advance: Advancement did not commit').waitFor();
+            await page.reload({ waitUntil: 'domcontentloaded' });
+            await page.getByText('Response saved.').waitFor();
+            assert.equal(await page.locator('#view-inbox textarea').count(), 1);
+            await page.getByRole('button', { name: 'Continue Triage' }).click();
             await page.getByText('Review next steps').waitFor({ state: 'detached' });
             await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === 'Steering response');
+            await page.getByText('Confirm timing').waitFor();
             assert.deepEqual(inbox.calls.find(c => c.op === 'inbox.advanceSteeringTriage')?.params, { answeredCardId: 'card-first' });
-            assert.equal(await page.locator('#inbox-snapshot-rev').textContent(), 'rev 6');
+            assert.equal(await page.locator('#inbox-snapshot-rev').textContent(), 'rev 7');
+            assert.equal(inbox.calls.filter(c => c.op === 'inbox.answerSteeringCard' && c.params.cardId === 'card-first').length, 2);
+            assert.ok(inbox.calls.some(c => c.op === 'inbox.query' && c.params.onlySteeringCards && c.params.limit === 1));
             await page.locator('#view-inbox textarea').fill('Proceed tomorrow');
             await page.getByRole('button', { name: 'Submit Response' }).click();
             await page.getByText('Confirm timing').waitFor({ state: 'detached' });

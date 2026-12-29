@@ -56,6 +56,12 @@ export function isAdminActor(actor, policy = {}) {
   return roles.some(r => adminRoles.includes(r));
 }
 
+export function assertPublicSessionMetadata(metadata) {
+  if (isPlainObject(metadata) && Object.hasOwn(metadata, 'hostCloseAcknowledged')) {
+    throw new StateStoreError('invalid-input', 'hostCloseAcknowledged is reserved for Gateway-confirmed session teardown');
+  }
+}
+
 export function canActorWriteState(actor, policy = {}) {
   if (!actor || typeof actor.principal !== 'string' || !actor.principal) return false;
   if (Array.isArray(policy.allowedPrincipals) && policy.allowedPrincipals.length > 0) {
@@ -211,6 +217,7 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, create
         if (existing && !admin && (existing.machineId !== actor.machineId || (existing.owner && existing.owner !== actor.principal))) {
           throw new StateStoreError('forbidden', `Refusing overwrite of session "${params.sessionId}" owned by another machine/principal`);
         }
+        assertPublicSessionMetadata(params.metadata);
         result = stateStore.upsertSession({
           ...params,
           machineId,
@@ -232,6 +239,7 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, create
             `sessions.updateStatus cannot reassign session "${params.sessionId}" machineId; use sessions.resume with targetHostId`,
           );
         }
+        assertPublicSessionMetadata(params.metadata);
         result = stateStore.updateSessionStatus(params.sessionId, params);
         break;
       }

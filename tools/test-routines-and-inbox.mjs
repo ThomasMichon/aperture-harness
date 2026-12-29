@@ -9,6 +9,7 @@ import { createGatewayConnector } from '../modules/gateway/connector.mjs';
 import { createControlPlane, createGatewayControlClient } from '../modules/gateway/control-api.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
 import { createGatewayStateClient } from '../modules/gateway/state-client.mjs';
+import { dispatchStateRpc } from '../modules/gateway/state-service.mjs';
 import { createGatewayStateStore } from '../modules/gateway/state-store.mjs';
 import {
   deriveLogicalOccurrenceId,
@@ -29,6 +30,106 @@ function start(store, routine, scheduleSlotKey) {
 }
 
 describe('Routine and Inbox regression cases', () => {
+  test('public session writes cannot forge the Host close receipt', async () => {
+    const store = createGatewayStateStore();
+    try {
+      const actor = { principal: 'operator@example.invalid', machineId: 'machine-a', roles: ['admin'] };
+      store.upsertHost({ hostId: 'host-a', machineId: 'machine-a', owner: actor.principal });
+      store.upsertSession({ sessionId: 'worker', machineId: 'machine-a', owner: actor.principal, provider: 'ahp',
+        status: 'active', metadata: { hostId: 'host-a' } });
+      const metadata = { hostCloseAcknowledged: true };
+      const forged = { sessionId: 'worker', status: 'draining', metadata };
+      for (const op of ['sessions.upsert', 'sessions.updateStatus']) {
+        assert.equal(dispatchStateRpc(store, { op, params: forged }, { ...actor, roles: [] }).code, 'invalid-input');
+      }
+      let contacted = 0;
+      const control = createControlPlane({
+        stateStore: store, listLiveProviders: () => [],
+        openHubStream: () => { contacted++; return { ok: false, code: 'host-unreachable' }; },
+      });
+      assert.equal((await control.dispatch({ op: 'sessions.instantiate', params: { hostId: 'host-a', metadata } }, actor)).code, 'invalid-input');
+      assert.equal(contacted, 0);
+      const close = await control.dispatch({ op: 'sessions.close', params: { sessionId: 'worker' } }, actor);
+      assert.equal(close.code, 'host-close-unconfirmed');
+      assert.equal(contacted, 1);
+      assert.equal(store.getSession('worker').status, 'active');
+    } finally {
+      store.close();
+    }
+  });
+
+  test('routine evaluation, remediation and retirement authorize the current Host after migration', async () => {
+    let now = Date.UTC(2026, 0, 1);
+    const routinesStore = openRoutinesAndInboxStore(':memory:', { nowMs: () => now });
+    const stateStore = createGatewayStateStore();
+    const requestLog = [];
+    try {
+      for (const suffix of ['a', 'b']) {
+        stateStore.upsertHost({ hostId: 'host-' + suffix, machineId: 'machine-' + suffix, service: 'ahp-host', role: 'provider' });
+      }
+      const control = createControlPlane({
+        stateStore, getRoutinesStore: () => routinesStore, listLiveProviders: () => [],
+        async openHubStream({ machineId }) {
+          let onData;
+          return { ok: true, stream: {
+            onData(fn) { onData = fn; }, onClose() {}, end() {},
+            write(bytes) {
+              const { op } = JSON.parse(bytes.toString());
+              requestLog.push([op, machineId]);
+              const result = op === 'session.send' ? { ok: true, turnId: 'remediation', status: 'started' } : { ok: true, closed: true };
+              onData(Buffer.from(`${JSON.stringify(result)}\n`));
+            },
+          } };
+        },
+      });
+      const routine = routinesStore.registerRoutine({ routineId: 'moved-routine', title: 'Moved worker',
+        exitCriteria: [{ kind: 'checks' }], remediationBackoffMs: 1000 });
+      const { occurrence } = await routinesStore.startOccurrence({
+        routineId: routine.routineId, scheduleSlotKey: 'first', selectHost: () => 'host-a',
+        spawnFreshSessionFn: () => ({ sessionId: 'worker' }),
+      });
+      const metadata = { hostId: 'host-a', occurrenceId: occurrence.occurrenceId };
+      stateStore.upsertSession({ sessionId: 'worker', machineId: 'machine-a', owner: 'gateway-routines', provider: 'ahp', status: 'active', metadata });
+      stateStore.migrateSessionHost('worker', { machineId: 'machine-b', status: 'active', metadata: { ...metadata, hostId: 'host-b' } });
+      const evaluate = (suffix, status) => control.dispatch({
+        op: 'routines.evaluateOccurrence', params: makeEvidence(occurrence, { checks: { checks: status } }),
+      }, { principal: 'operator@example.invalid', roles: ['admin'], allowedMachines: ['machine-' + suffix] });
+      assert.equal((await evaluate('a', 'failed')).code, 'forbidden');
+      assert.equal((await evaluate('a', 'passed')).code, 'forbidden');
+      assert.deepEqual(requestLog, []);
+      assert.equal((await evaluate('b', 'failed')).result.remediationDispatched, true);
+      now += 1000;
+      assert.equal((await evaluate('b', 'passed')).result.occurrence.state, 'completed');
+      assert.deepEqual(requestLog, [['session.send', 'machine-b'], ['session.close', 'machine-b']]);
+    } finally {
+      routinesStore.close();
+      stateStore.close();
+    }
+  });
+
+  test('graduation replay does not disclose another machine’s or fleet-wide routine', async () => {
+    const store = createGatewayStateStore();
+    const routines = openRoutinesAndInboxStore(':memory:');
+    try {
+      const control = createControlPlane({ stateStore: store, getRoutinesStore: () => routines, listLiveProviders: () => [] });
+      const request = (key, allowedMachines) => control.dispatch({
+        op: 'routines.graduate', params: { threadId: 'forum-one', title: 'Daily check', idempotencyKey: key,
+          instructions: 'Run approved checks' },
+      }, { principal: 'operator@example.invalid', roles: ['admin'], allowedMachines });
+      for (const [key, scope] of [['for-machine-b', ['machine-b']], ['for-fleet', ['*']]]) {
+        const created = await request(key, scope);
+        assert.equal(created.ok, true);
+        const replay = await request(key, ['machine-a']);
+        assert.equal(replay.code, 'forbidden');
+        assert.equal(replay.result, undefined);
+        assert.equal((await request(key, scope)).result.routineId, created.result.routineId);
+      }
+    } finally {
+      store.close();
+      routines.close();
+    }
+  });
+
   test('an occurrence idempotency key can replay its slot but cannot identify a different slot', async () => {
     const store = openRoutinesAndInboxStore(':memory:');
     try {
@@ -892,7 +993,9 @@ describe('Routine and Inbox regression cases', () => {
       const restored = openRoutinesAndInboxStore(snapshot.routinesBackupPath);
       try {
         assert.equal(restored.getRoutine(routine.routineId).title, 'Backup test');
-        assert.equal(restored.queryInbox({ onlySteeringCards: true }).items[0].cardId, 'card-backup');
+        const [card] = restored.queryInbox({ onlySteeringCards: true }).items;
+        assert.equal(card.cardId, 'card-backup');
+        assert.equal(card.answered, true);
         assert.equal(restored.getRecoveryStatus().paused, true);
         assert.equal(restored.answerSteeringCard({ cardId: 'card-backup', text: 'Proceed' }).answeredBy, 'operator@example.invalid');
       } finally {
@@ -1264,6 +1367,10 @@ describe('Phase 9.4 Automated Routines, 4-State Evaluators & Prioritized Slow-Ch
       assert.throws(() => store.answerSteeringCard({ cardId: 'sc-1', actionId: 'plan' }), { code: 'invalid-input' });
       assert.throws(() => store.answerSteeringCard({ cardId: 'sc-1', actionId: 'unknown', text: 'Proceed' }), { code: 'invalid-input' });
       const answer = store.answerSteeringCard({ cardId: 'sc-1', actionId: 'plan', text: 'Proceed' });
+      const afterAnswer = store.queryInbox({ onlySteeringCards: true });
+      assert.equal(afterAnswer.items[0].answered, true);
+      assert.equal(afterAnswer.items[1].answered, false);
+      assert.notEqual(afterAnswer.snapshotRev, p1.snapshotRev);
       const t1 = store.advanceSteeringCardTriage('sc-1');
       assert.equal(t1.nextCard.cardId, 'sc-2');
       assert.deepEqual(store.answerSteeringCard({ cardId: 'sc-1', actionId: 'plan', text: 'Proceed' }), answer);

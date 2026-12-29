@@ -3,7 +3,7 @@ import { generateApertureCodename, isApertureCodename } from './codenames.mjs';
 import { evaluateRoutineEvidence } from './routines-and-inbox.mjs';
 import { openPipeStream } from './ssh-bridge.mjs';
 import { assertValidVenuePrefix } from './state-ahp.mjs';
-import { isAdminActor } from './state-service.mjs';
+import { assertPublicSessionMetadata, isAdminActor } from './state-service.mjs';
 import { StateStoreError, createNdjsonLineParser } from './state-store.mjs';
 
 export const GATEWAY_CONTROL_SERVICE = 'gateway-control';
@@ -929,6 +929,10 @@ export function createControlPlane({
     }
     return {
       authorizeStart(occurrence, routine) {
+        if (occurrence.sessionId) {
+          assertOccurrenceMachineScope(store, occurrence, caller);
+          return;
+        }
         const host = occurrence.hostId && store.getHost(occurrence.hostId);
         if (host) assertHostScope(host, routine);
         else if (caller.allowedMachines?.length && !caller.allowedMachines.includes('*')) {
@@ -975,32 +979,32 @@ export function createControlPlane({
           `Exit criteria: ${JSON.stringify(occ.exitCriteria ?? occ.routine.exitCriteria ?? [])}`,
           'Complete the assignment and provide evidence for each exit criterion.',
         ].filter(Boolean).join('\n\n');
-        await sendRoutineTurn(occ.sessionId, occ.idempotencyKey, text);
+        await sendRoutineTurn(occ.sessionId, occ.idempotencyKey, text, caller);
       },
     };
   }
 
-  async function sendRoutineTurn(sessionId, idempotencyKey, text) {
-    const reply = await dispatch({ op: 'sessions.send', params: { sessionId, idempotencyKey, text } }, routinesActor);
+  async function sendRoutineTurn(sessionId, idempotencyKey, text, caller) {
+    const reply = await dispatchRequest({ op: 'sessions.send', params: { sessionId, idempotencyKey, text } }, routinesActor, caller);
     if (!reply.ok || !reply.result?.turnId || !['started', 'completed'].includes(reply.result.status)) {
       throw new StateStoreError(reply.code || 'dispatch-rejected', reply.message || 'AHP Host did not acknowledge the routine turn');
     }
   }
 
-  function remediationDispatcher(rs) {
+  function remediationDispatcher(rs, caller = routinesActor) {
     return async ({ occurrenceId, attempt, idempotencyKey, detail }) => {
       const occ = rs.getOccurrence(occurrenceId);
-      await sendRoutineTurn(occ.sessionId, idempotencyKey, `Routine remediation attempt ${attempt}. Resolve the failing exit criteria and provide updated evidence.${detail ? `\n\n${detail}` : ''}`);
+      await sendRoutineTurn(occ.sessionId, idempotencyKey, `Routine remediation attempt ${attempt}. Resolve the failing exit criteria and provide updated evidence.${detail ? `\n\n${detail}` : ''}`, caller);
     };
   }
 
-  function routineSessionRetirer(store) {
+  function routineSessionRetirer(store, caller = routinesActor) {
     return async ({ sessionId, occurrenceId }) => {
       const session = store.getSession(sessionId);
       if (!session || session.owner !== routinesActor.principal || session.metadata?.occurrenceId !== occurrenceId) {
         throw new StateStoreError('not-found', 'No matching Gateway-owned routine session');
       }
-      const reply = await dispatch({ op: 'sessions.close', params: { sessionId, reason: 'routine-completed' } }, routinesActor);
+      const reply = await dispatchRequest({ op: 'sessions.close', params: { sessionId, reason: 'routine-completed' } }, routinesActor, caller);
       if (!reply.ok || !reply.result?.closed) {
         throw new StateStoreError(reply.code || 'session-close-failed', reply.message || 'Routine session is still open', reply.detail);
       }
@@ -1058,6 +1062,29 @@ export function createControlPlane({
   function assertFleetAdmin(actor, admin, op) {
     if (!admin || (actor.allowedMachines?.length && !actor.allowedMachines.includes('*'))) {
       throw new StateStoreError('forbidden', `${op} requires fleet-wide operator/admin authority`);
+    }
+  }
+
+  function assertRoutineMachineScope(routine, actor) {
+    const allowed = actor.allowedMachines;
+    if (routine && allowed?.length && !allowed.includes('*')
+      && (!routine.machineScope?.length || routine.machineScope.some(machine => !allowed.includes(machine)))) {
+      throw new StateStoreError('forbidden', 'Routine is outside the caller’s machine scope');
+    }
+  }
+
+  function assertOccurrenceMachineScope(store, occurrence, actor) {
+    if (!occurrence || !actor.allowedMachines?.length || actor.allowedMachines.includes('*')) return;
+    const session = occurrence.sessionId && store.getSession(occurrence.sessionId);
+    const hostId = occurrence.sessionId ? session?.metadata?.hostId : occurrence.hostId;
+    const host = hostId && store.getHost(hostId);
+    const pendingHostId = session?.metadata?.pendingMigrationTargetHostId;
+    const pendingHost = pendingHostId && store.getHost(pendingHostId);
+    if (!host || (occurrence.sessionId && !session?.machineId) || (pendingHostId && !pendingHost)) {
+      throw new StateStoreError('forbidden', 'Cannot verify the occurrence’s current machine scope');
+    }
+    for (const machineId of [session?.machineId, host.machineId, pendingHost?.machineId].filter(Boolean)) {
+      assertMachineAuthorized(machineId, actor, true);
     }
   }
 
@@ -1246,7 +1273,7 @@ export function createControlPlane({
     return dispatchRequest(request, actor);
   }
 
-  async function dispatchRequest(request, actor) {
+  async function dispatchRequest(request, actor, routineCaller = null) {
     try {
       if (!isPlainObject(request)) {
         throw new StateStoreError('invalid-input', 'Control request must be a JSON object');
@@ -1441,6 +1468,7 @@ export function createControlPlane({
             if (Buffer.byteLength(JSON.stringify(params.metadata), 'utf8') > 120 * 1024) {
               throw new StateStoreError('invalid-input', 'metadata exceeds maximum size limit');
             }
+            assertPublicSessionMetadata(params.metadata);
           }
 
           const requestedSessionId = typeof params.sessionId === 'string' && params.sessionId.trim()
@@ -2316,6 +2344,7 @@ export function createControlPlane({
             const sess = store.getSession(sid);
             if (!sess) throw new StateStoreError('not-found', `Session not found: ${sid}`);
             assertMachineAuthorized(sess.machineId, actor, admin);
+            if (routineCaller) assertMachineAuthorized(sess.machineId, routineCaller, true);
             assertOwnedOrAdmin(sess, actor, admin, `session "${sid}"`);
             const hostId = typeof sess.metadata?.hostId === 'string' ? sess.metadata.hostId.trim() : null;
             const pendingTarget = typeof sess.metadata?.pendingMigrationTargetHostId === 'string' ? sess.metadata.pendingMigrationTargetHostId.trim() : null;
@@ -2324,6 +2353,7 @@ export function createControlPlane({
             for (const { host } of closeTargets) {
               if (!host) continue;
               assertMachineAuthorized(host.machineId, actor, admin);
+              if (routineCaller) assertMachineAuthorized(host.machineId, routineCaller, true);
               assertOwnedOrAdmin(host, actor, admin, `host "${host.hostId}"`);
             }
             const notifyHostClose = async () => {
@@ -2487,6 +2517,10 @@ export function createControlPlane({
           }
           const wait = params.wait === true;
           const { sess, hostRec, hostControlService } = resolveChatHost(store, sid, actor, admin);
+          if (routineCaller) {
+            assertMachineAuthorized(sess.machineId, routineCaller, true);
+            assertMachineAuthorized(hostRec.machineId, routineCaller, true);
+          }
           if (sess.status === 'closed' || sess.status === 'suspended') {
             throw new StateStoreError('conflict', `Session "${sid}" is ${sess.status}; resume it before sending messages`);
           }
@@ -3647,11 +3681,7 @@ export function createControlPlane({
           if (!admin) throw new StateStoreError('forbidden', 'routines.register requires operator/admin authority');
           const rs = routineStore(store);
           const { allowedMachines } = actor;
-          const existing = params.routineId && rs.getRoutine(params.routineId);
-          if (existing && allowedMachines?.length && !allowedMachines.includes('*')
-            && (!existing.machineScope?.length || existing.machineScope.some(machine => !allowedMachines.includes(machine)))) {
-            throw new StateStoreError('forbidden', 'Routine is outside the caller’s machine scope');
-          }
+          assertRoutineMachineScope(params.routineId && rs.getRoutine(params.routineId), actor);
           result = rs.registerRoutine({
             ...params, owner: actor.principal, machineScope: allowedMachines?.length && !allowedMachines.includes('*') ? allowedMachines : null,
           });
@@ -3664,6 +3694,7 @@ export function createControlPlane({
           result = rs.graduateThreadToRoutine({
             ...params, approvedBy: actor.principal, machineScope: allowedMachines?.length && !allowedMachines.includes('*') ? allowedMachines : null,
           });
+          assertRoutineMachineScope(result, actor);
           break;
         }
         case 'routines.startOccurrence': {
@@ -3683,16 +3714,12 @@ export function createControlPlane({
             || Object.values(evidence.checks).some(status => !['passed', 'failed', 'pending', 'unavailable'].includes(status))) {
             throw new StateStoreError('invalid-input', 'Submit positive revisions and a checks object with supported observation states');
           }
-          const occ = rs.getOccurrence(occurrenceId);
-          const host = occ?.hostId && store.getHost(occ.hostId);
-          if (host) assertMachineAuthorized(host.machineId, actor, admin);
-          else if (occ && actor.allowedMachines?.length && !actor.allowedMachines.includes('*')) {
-            throw new StateStoreError('forbidden', 'Cannot verify the occurrence’s machine scope');
-          }
+          const authorizeOccurrence = occ => assertOccurrenceMachineScope(store, occ, actor);
           result = await rs.evaluateOccurrence({
             occurrenceId, executionRevision, artifactRevision,
             evidence: { checks: evidence.checks, ...(evidence.evidenceId ? { evidenceId: evidence.evidenceId.trim() } : {}) },
-            evaluateFn: evaluateRoutineEvidence, dispatchRemediationFn: remediationDispatcher(rs), retireSessionFn: routineSessionRetirer(store),
+            authorizeOccurrence, evaluateFn: evaluateRoutineEvidence,
+            dispatchRemediationFn: remediationDispatcher(rs, actor), retireSessionFn: routineSessionRetirer(store, actor),
           });
           break;
         }
