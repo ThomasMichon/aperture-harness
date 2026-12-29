@@ -726,7 +726,7 @@ export async function openRelationalGatewayStore({
                 recordId,
                 schemaVersion: Number(existing.schema_version),
                 revision: Number(existing.revision),
-                payload: existingPayload,
+                payload: prevPayload,
                 backedUpAt: nowIso,
               }),
             ]);

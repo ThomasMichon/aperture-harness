@@ -106,11 +106,47 @@ function normalizeSqlForDdlValidation(sql) {
 // Matches either a double-quoted SQL identifier (preserving spaces and escaped quotes) or an unquoted identifier.
 const SQL_IDENT = '(?:"(?:""|[^"])+"|[^\\s,;()]+)';
 // Forbidden destructive DDL inside any expand-phase migration (any DROP, TRUNCATE, executable DO block,
-// schema move, partition detach, enum/type/index rename, or destructive ALTER TABLE DROP/RENAME/TYPE/NOT NULL).
+// schema move, partition detach, enum/type/domain/index/view/materialized-view/sequence rename, or
+// destructive ALTER TABLE DROP/RENAME/TYPE/NOT NULL).
 const FORBIDDEN_EXPAND_DDL_RE = new RegExp(
-  `\\b(?:DO\\s+(?:LANGUAGE\\s+${SQL_IDENT}\\s+)?''|DO\\s+''|DROP\\s+${SQL_IDENT}|TRUNCATE\\s+(?:TABLE\\s+)?${SQL_IDENT}|ALTER\\s+(?:TYPE|DOMAIN|INDEX)\\s+[\\s\\S]*?\\b(?:RENAME\\b|DROP\\b|SET\\s+NOT\\s+NULL\\b)|ALTER\\s+TABLE\\s+[\\s\\S]*?\\b(?:SET\\s+SCHEMA\\b|DETACH\\s+PARTITION\\b|DROP\\s+(?:COLUMN\\s+)?(?:IF\\s+EXISTS\\s+)?${SQL_IDENT}|RENAME\\s+(?:TO\\b|COLUMN\\b|CONSTRAINT\\b|${SQL_IDENT}\\s+TO\\b)|ALTER\\s+(?:COLUMN\\s+)?${SQL_IDENT}\\s+(?:(?:SET\\s+DATA\\s+)?TYPE|SET\\s+NOT\\s+NULL)\\b))`,
+  `\\b(?:DO\\s+(?:LANGUAGE\\s+${SQL_IDENT}\\s+)?''|DO\\s+''|DROP\\s+${SQL_IDENT}|TRUNCATE\\s+(?:TABLE\\s+)?${SQL_IDENT}|ALTER\\s+(?:TYPE|DOMAIN|INDEX|(?:MATERIALIZED\\s+)?VIEW|SEQUENCE)\\s+[\\s\\S]*?\\b(?:RENAME\\b|DROP\\b|SET\\s+SCHEMA\\b|SET\\s+NOT\\s+NULL\\b)|ALTER\\s+TABLE\\s+[\\s\\S]*?\\b(?:SET\\s+SCHEMA\\b|DETACH\\s+PARTITION\\b|DROP\\s+(?:COLUMN\\s+)?(?:IF\\s+EXISTS\\s+)?${SQL_IDENT}|RENAME\\s+(?:TO\\b|COLUMN\\b|CONSTRAINT\\b|${SQL_IDENT}\\s+TO\\b)|ALTER\\s+(?:COLUMN\\s+)?${SQL_IDENT}\\s+(?:(?:SET\\s+DATA\\s+)?TYPE|SET\\s+NOT\\s+NULL)\\b))`,
   'iu',
 );
+
+// Detects NULL-valued SQL DEFAULT expressions (e.g., `DEFAULT NULL`, `DEFAULT (NULL)`,
+// `DEFAULT ((NULL)::text)`, `DEFAULT CAST(NULL AS TEXT)`).
+function isNullSqlDefaultExpression(clause) {
+  const m = /\bDEFAULT\s+([\s\S]+)$/iu.exec(clause);
+  if (!m) return true;
+  // Trim trailing column constraints that may follow the DEFAULT expression.
+  let expr = m[1]
+    .replace(/\b(?:NOT\s+NULL|NULL|CONSTRAINT\b|PRIMARY\s+KEY\b|UNIQUE\b|CHECK\b|REFERENCES\b|GENERATED\b|COLLATE\b)[\s\S]*$/iu, '')
+    .trim();
+  const stripOuterParens = (s) => {
+    let cur = s.trim();
+    while (cur.startsWith('(') && cur.endsWith(')')) {
+      let depth = 0;
+      let wrapsWhole = true;
+      for (let i = 0; i < cur.length; i++) {
+        if (cur[i] === '(') depth++;
+        else if (cur[i] === ')') {
+          depth--;
+          if (depth === 0 && i < cur.length - 1) { wrapsWhole = false; break; }
+        }
+      }
+      if (!wrapsWhole) break;
+      cur = cur.slice(1, -1).trim();
+    }
+    return cur;
+  };
+  expr = stripOuterParens(expr);
+  // Handle PostgreSQL `::type` casts wrapping a NULL expression, e.g. `(NULL)::text` or `NULL::integer`.
+  const withoutCast = stripOuterParens(expr.replace(/(?:\s*::\s*(?:"(?:""|[^"])+"|[A-Za-z0-9_.\s[\]()]+))+$/u, ''));
+  if (/^NULL$/iu.test(withoutCast)) return true;
+  const castMatch = /^CAST\s*\(\s*([\s\S]+?)\s+AS\s+[\s\S]+\)$/iu.exec(withoutCast);
+  if (castMatch && /^NULL$/iu.test(stripOuterParens(castMatch[1]))) return true;
+  return false;
+}
 // Splits top-level SQL clauses on `,` or `;` while respecting parentheses (e.g. NUMERIC(10,2)) and quoted strings.
 function splitTopLevelSqlClauses(sql) {
   const out = [];
@@ -322,7 +358,7 @@ export function validateMigrationPlan(migrations = GATEWAY_RELATIONAL_MIGRATIONS
         for (const clause of splitTopLevelSqlClauses(stripped)) {
           if (/\bADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(?:"(?:""|[^"])+"|[^\s,;()]+)/iu.test(clause)
             && !/\bADD\s+(?:CONSTRAINT|PRIMARY\s+KEY|UNIQUE|CHECK|FOREIGN\s+KEY)\b/iu.test(clause)) {
-            if (/\bNOT\s+NULL\b/iu.test(clause) && (!/\bDEFAULT\b/iu.test(clause) || /\bDEFAULT\s+NULL\b/iu.test(clause))) {
+            if (/\bNOT\s+NULL\b/iu.test(clause) && (!/\bDEFAULT\b/iu.test(clause) || isNullSqlDefaultExpression(clause))) {
               throw new Error(`Expand-phase migration ${m.id} adds a NOT NULL column without a backward-compatible non-NULL DEFAULT`);
             }
           }

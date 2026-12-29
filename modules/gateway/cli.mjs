@@ -969,16 +969,22 @@ export async function main(argv) {
       const startRelationalLeaseRenewal = () => {
         if (!relationalStore || leaseRenewTimer) return;
         const renewIntervalMs = Math.max(200, Math.floor(relLeaseTtlMs / 3));
+        let renewingLease = false;
         leaseRenewTimer = setInterval(async () => {
-          if (terminating || !relationalStore || relationalStandby) return;
+          if (renewingLease || terminating || !relationalStore || relationalStandby) return;
+          renewingLease = true;
           try {
             const renewed = await relationalStore.renewLease();
             if (!renewed) {
-              console.error(JSON.stringify({ event: 'gateway-relational-lease-lost', generation, writerId: relationalStore.writerId }));
-              if (leaseRenewTimer) { clearInterval(leaseRenewTimer); leaseRenewTimer = null; }
+              await resetRelationalConnectionAndReconnect(
+                'gateway-relational-lease-lost',
+                new Error(`Relational writer lease lost for writer ${relationalStore?.writerId || 'unknown'}`),
+              );
             }
           } catch (err) {
             await resetRelationalConnectionAndReconnect('gateway-relational-renew-error', err);
+          } finally {
+            renewingLease = false;
           }
         }, renewIntervalMs);
         leaseRenewTimer.unref();
