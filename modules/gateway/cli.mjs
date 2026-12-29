@@ -705,6 +705,15 @@ function buildVerifierFromConfig(authCfg) {
   throw new Error(`Unsupported auth scheme: ${authCfg.scheme}`);
 }
 
+export function resolveForumStorePath(override, configured) {
+  const path = override ?? configured;
+  if (path === undefined) return null;
+  if (typeof path !== 'string' || !path.trim()) {
+    throw new Error('Forum store path (--forum-store or forumStorePath) must be a non-empty string');
+  }
+  return resolve(path);
+}
+
 export async function main(argv) {
   const { positional, flags } = parseArgs(argv);
   const [command] = positional;
@@ -719,6 +728,7 @@ export async function main(argv) {
   if (command === 'serve') {
     const cfgPath = flags.config || (dataDir ? join(dataDir, 'gateway-hub.json') : null);
     if (!cfgPath) throw new Error('Usage: gateway serve --config <gateway-hub.json>');
+    if (flags['forum-store'] !== undefined) resolveForumStorePath(flags['forum-store']);
     if (flags['healthz-mode'] !== undefined) {
       const cliHealthzMode = String(flags['healthz-mode']);
       if (cliHealthzMode !== 'full' && cliHealthzMode !== 'minimal') {
@@ -749,6 +759,7 @@ export async function main(argv) {
         onRetired: () => shutdown('generation-retired'),
         validate(c) {
           if (!c || typeof c !== 'object') throw new Error('gateway-hub.json must be an object');
+          resolveForumStorePath(flags['forum-store'], c.forumStorePath);
           if (c.port !== undefined) {
             const p = Number(c.port);
             if (!Number.isSafeInteger(p) || p < 0 || p > 65535) throw new Error(`Invalid gateway-hub port: ${c.port}`);
@@ -892,6 +903,7 @@ export async function main(argv) {
         stateStore,
         artifactStoreDir,
         computePoolStorePath,
+        forumStorePath: resolveForumStorePath(flags['forum-store'], cfg.forumStorePath),
         statePolicy: stateCfg?.policy || {},
         providerPolicy: cfg.providerPolicy || {},
         hubMachineId: stateCfg?.machineId || 'gateway-hub',
@@ -1011,6 +1023,7 @@ export async function main(argv) {
           if (stateStore && !stateStore.closed && stateStore.standby) {
             try {
               stateStore.promoteToWriter();
+              hub.initializeForumStore();
               hub.reconcileLivePresence();
               console.log(JSON.stringify({ event: 'gateway-state-writer-promoted', generation, revision: stateStore.revision }));
             } catch (err) {
