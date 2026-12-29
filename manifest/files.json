@@ -1,7 +1,7 @@
 {
   "format": 1,
-  "fileCount": 83,
-  "totalBytes": 2285586,
+  "fileCount": 87,
+  "totalBytes": 2431967,
   "files": {
     "modules/ahp/cli.mjs": "3eb76781d22ea0fe8aa14c7d0e069cb3b636c988bc344b94068763911844f74d",
     "modules/ahp/codenames.mjs": "5ed00a41e14872468727556531fa060148159c9b9a93bdf7fa9682140d7f9e9c",
@@ -72,6 +72,10 @@
     "modules/search/engine.mjs": "0131afb450039372f446c0649b9ac67c6770e6e1f26ba19b3848ed628b82440f",
     "modules/search/protocol.mjs": "ca4a4a4d4c96fbd4dacda6f41670e8115cc9ecaf2b54b73a0016c5e58aee6e29",
     "modules/search/satellite.mjs": "e842178ab4ece0cb2c30835ecac325809bc11d02910da344f72de192f3c51b01",
+    "modules/session-logging/catalog.mjs": "fa7467ef85233a6af3d8c462c501ab1865d49860dd3a28fc078e1c947abeedb3",
+    "modules/session-logging/cli.mjs": "9ce36ff8474193f6e45a09f8218fe0cea86cfbc5d15f60843a3e2773ed1dbdfe",
+    "modules/session-logging/codec.mjs": "57eec2af27286c093a5f33e2a4d5c50e9304b1c1b2c5506da67c9860bce77ec9",
+    "modules/session-logging/ingest.mjs": "d91125d8c29657043d0e807088c38e147dea786d9d8073abc4ce1c80908241cf",
     "modules/state-contract.mjs": "b14ab79f4256e87fb9a7950d1e6d05563e3967bcb574b1f8cd146235eaa49cad",
     "modules/telemetry/archive.mjs": "e6d6fb322fc6cdb169e6e882c6302981dcd15a83c6b1f6bd5a8617f801b100df",
     "modules/telemetry/cli.mjs": "1890a4524b3c132560fc1500b737230bc7affc235f7e95415458ba097a17c0fa",

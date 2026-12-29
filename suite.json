@@ -11,12 +11,12 @@
   "manifestDir": "manifest",
   "release": {
     "version": "0.4.0",
-    "promotedAt": "2026-12-29T07:37:15.741Z"
+    "promotedAt": "2026-12-29T09:46:58.139Z"
   },
   "budgets": {
     "maxFileCount": 500,
-    "totalBytes": 2285586,
-    "fileCount": 86
+    "totalBytes": 2431967,
+    "fileCount": 90
   },
   "resources": {
     "stateDirs": [
@@ -47,6 +47,13 @@
         "class": "cache",
         "scope": "suite-runtime",
         "description": "Local-first rolling operational telemetry journal and writer cursor outside immutable slots"
+      },
+      {
+        "id": "session-logging-spool",
+        "path": "session-logging",
+        "class": "cache",
+        "scope": "suite-runtime",
+        "description": "Local crash-safe session-logging cursors and bounded Zstd delta spool outside immutable slots"
       }
     ],
     "systemDeps": [
@@ -178,6 +185,15 @@
       "entrypoint": "modules/telemetry/cli.mjs",
       "commands": [
         "telemetry"
+      ]
+    },
+    {
+      "id": "session-log",
+      "kind": "command",
+      "runtime": "node",
+      "entrypoint": "modules/session-logging/cli.mjs",
+      "commands": [
+        "session-log"
       ]
     },
     {
