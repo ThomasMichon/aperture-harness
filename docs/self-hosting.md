@@ -45,25 +45,57 @@ It combines:
 
 ## 2. Generate Local Machine-Auth & Browser-Session Keys
 
-Store generated secrets on your Gateway host's persistent `/data` volume (for example `/data/keys`, mode `0700` dir / `0600` files) so backups preserve state without committing credentials to Git.
+Store generated secrets inside the host directory you will bind-mount into the container at `/data` (for example `/srv/aperture-gateway/data/keys`, mode `0700` dir / `0600` files) so backups preserve state without committing credentials to Git. Keep `fleet-jwt.key.pem` strictly on the signing/operator host—never mount the private signing key inside the Gateway container.
 
 ```bash
+install -d -m 0700 /srv/aperture-gateway/signing /srv/aperture-gateway/data/keys /srv/aperture-gateway/data/state/backups /var/lib/aperture/my-fleet
+
 # 1. Ed25519 keypair for local machine-connector JWTs
-openssl genpkey -algorithm ED25519 -out /data/keys/fleet-jwt.key.pem
-openssl pkey -in /data/keys/fleet-jwt.key.pem -pubout -out /data/keys/fleet-jwt.pub.pem
-chmod 600 /data/keys/fleet-jwt.key.pem
+#    Keep fleet-jwt.key.pem off the Gateway container (e.g. in an operator key directory)
+#    and place only the public key under /srv/aperture-gateway/data/keys/.
+openssl genpkey -algorithm ED25519 -out /srv/aperture-gateway/signing/fleet-jwt.key.pem
+chmod 600 /srv/aperture-gateway/signing/fleet-jwt.key.pem
+openssl pkey -in /srv/aperture-gateway/signing/fleet-jwt.key.pem -pubout \
+  -out /srv/aperture-gateway/data/keys/fleet-jwt.pub.pem
 
 # 2. 32-byte random HMAC key for OIDC browser session cookies
 #    (rotating this file automatically invalidates active browser sessions & SSE/AHP sockets)
-openssl rand -hex 32 > /data/keys/oidc-session.secret
-chmod 600 /data/keys/oidc-session.secret
+openssl rand -hex 32 > /srv/aperture-gateway/data/keys/oidc-session.secret
+chmod 600 /srv/aperture-gateway/data/keys/oidc-session.secret
 ```
+
+### Mint machine-connector JWTs (`EdDSA`)
+
+Gateway's `jwt` verifier authenticates connectors independently of Cloudflare Access Service Tokens. Mint a short-lived or scheduled-rotation EdDSA JWT per principal/machine using Node.js (`crypto.sign`) and distribute **only the signed token** (or run a local `auth.command` mint helper backed by your Vault):
+
+```bash
+node -e '
+const fs = require("node:fs"), crypto = require("node:crypto");
+const b64u = x => Buffer.from(typeof x === "string" ? x : JSON.stringify(x)).toString("base64url");
+const now = Math.floor(Date.now() / 1000);
+const hdr = b64u({ alg: "EdDSA", typ: "JWT" });
+const pay = b64u({
+  iss: "https://gateway.example.com",
+  aud: "aperture-gw:my-fleet",
+  sub: "operator",
+  roles: ["provider", "user", "admin"],
+  iat: now,
+  exp: now + 30 * 86400, // rotate before expiry via auth.command or cron
+});
+const key = crypto.createPrivateKey(fs.readFileSync("/srv/aperture-gateway/signing/fleet-jwt.key.pem"));
+const sig = crypto.sign(null, Buffer.from(`${hdr}.${pay}`), key).toString("base64url");
+console.log(`${hdr}.${pay}.${sig}`);
+' > /var/lib/aperture/my-fleet/gateway-token.jwt
+chmod 600 /var/lib/aperture/my-fleet/gateway-token.jwt
+```
+
+For ongoing renewal without distributing long-lived files, configure `auth: { "scheme": "jwt", "command": "<mint-helper>", "args": [...] }` in the connector drop-in so Gateway Connector fetches a fresh short-lived token on every reconnect.
 
 ---
 
 ## 3. Configure Aperture Gateway Hub (`gateway-hub.json`)
 
-Create `/data/gateway-hub.json` on your Gateway host (or generate it from your container/appliance entrypoint):
+Create `/srv/aperture-gateway/data/gateway-hub.json` on the host (mounted into the container as `/data/gateway-hub.json`; all paths **inside** the JSON refer to container-side `/data/...` paths):
 
 ```json
 {
@@ -133,13 +165,14 @@ Create `/data/gateway-hub.json` on your Gateway host (or generate it from your c
 
 ### Run the Gateway OCI container
 
-Build from `modules/gateway/Containerfile` and run rootless with `--read-only` and a persistent `/data` volume:
+Build from `modules/gateway/Containerfile` and run rootless with `--read-only`, `--userns=keep-id`, and `--user "$(id -u):$(id -g)"` so the container runs with the invoking user's UID/GID and can read the host-owned `0700`/`0600` files under `/srv/aperture-gateway/data` and write `/data/state`:
 
 ```bash
 podman build -f modules/gateway/Containerfile -t aperture-gateway:local .
 
 podman run -d --name aperture-gateway \
   --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+  --userns=keep-id --user "$(id -u):$(id -g)" \
   -p 127.0.0.1:8765:8765 \
   -v /srv/aperture-gateway/data:/data:Z \
   aperture-gateway:local \
@@ -172,11 +205,21 @@ identity_providers:
         - 'introspection'
         - 'userinfo'
       allowed_origins_from_client_redirect_uris: true
+    # Authelia omits `groups` from ID tokens by default in authorization_code flow;
+    # Gateway verifies `requiredGroup` against ID-token claims, so include `groups` explicitly.
+    claims_policies:
+      aperture_gateway:
+        id_token:
+          - 'groups'
+          - 'email'
+          - 'preferred_username'
+          - 'name'
     clients:
       - client_id: 'aperture-gateway'
         client_name: 'Aperture Gateway Workbench'
         public: true
         authorization_policy: 'two_factor' # or 'one_factor' for LAN-only setups
+        claims_policy: 'aperture_gateway'
         require_pkce: true
         pkce_challenge_method: 'S256'
         redirect_uris:
@@ -287,6 +330,8 @@ Store your Cloudflare Access Service Token headers in a mode-`0600` file (never 
 
 ### 7.2 Drop-in connector config (`gateway-connectors.d/my-fleet.json`)
 
+Use **absolute paths** in JSON fields (`tokenFile`, `wsHeaders.headersFile`); connector configs resolve paths with `path.resolve()` and do **not** shell-expand `~`:
+
 ```json
 {
   "schemaVersion": 1,
@@ -297,10 +342,10 @@ Store your Cloudflare Access Service Token headers in a mode-`0600` file (never 
   ],
   "auth": {
     "scheme": "jwt",
-    "tokenFile": "~/.aperture/my-fleet/gateway-token.jwt"
+    "tokenFile": "/var/lib/aperture/my-fleet/gateway-token.jwt"
   },
   "wsHeaders": {
-    "headersFile": "~/.aperture/my-fleet/cf-access-headers.json"
+    "headersFile": "/var/lib/aperture/my-fleet/cf-access-headers.json"
   },
   "ssh": {
     "userPort": 22
@@ -354,7 +399,7 @@ A **knowledge repository** (your private fleet/ops repo) holds the declarative b
    }
    ```
 
-2. **`config/aperture/fleet.json`** — Discovered automatically by `aperture maintain` to generate `~/.ssh/config.d/60-aperture-gw-<namespace>.conf` with 3-tier connectivity (LAN Gateway -> Cloud Gateway -> optional `directFallback` for `user` role):
+2. **`config/aperture/fleet.json`** — Discovered automatically by `aperture maintain` to generate `~/.ssh/config.d/60-aperture-gw-<namespace>.conf` for Gateway-tunneled SSH connectivity (if you also want a direct LAN fallback host when Gateway is unreachable, emit SSH fragments directly with `aperture gateway ssh-config --manifest <manifest.json>` where per-machine `directFallback` is supported):
 
    ```json
    {
@@ -372,8 +417,7 @@ A **knowledge repository** (your private fleet/ops repo) holds the declarative b
          "user": "operator",
          "roles": ["user", "admin"],
          "platform": "linux",
-         "shortAlias": false,
-         "directFallback": { "host": "server-1.lan.example.com", "port": 22 }
+         "shortAlias": false
        }
      }
    }
@@ -398,8 +442,9 @@ A fresh Gateway Hub starts with `Machines` online but `AHP Hosts: 0`, `Repo Sour
   ```
 
 - **Launch a containerized AHP Host & Worktree Venue Allocator** (see [`visions/ahp-hosts-and-venues.md`](../visions/ahp-hosts-and-venues.md)):
-  - `aperture ahp host --host-id <id> --workspace <dir> --base-dir <dir> --connector-config <path>`
-  - `aperture ahp allocator --sources-file <json> --worktrees-root <dir> --connector-config <path>`
+  - Note: `modules/ahp/cli.mjs` does **not** forward `wsHeaders` from a connector config. Point AHP containers at a container-reachable private/LAN Gateway route (such as your split-horizon LAN reverse proxy or internal Gateway endpoint, bypassing Cloudflare Access while retaining Gateway JWT authentication):
+  - `aperture ahp host --host-id <id> --workspace <dir> --base-dir <dir> --gateway-ws wss://gateway.lan.example.com/gw --gateway-token-file /var/lib/aperture/my-fleet/gateway-token.jwt`
+  - `aperture ahp allocator --sources-file <json> --worktrees-root <dir> --gateway-ws wss://gateway.lan.example.com/gw --gateway-token-file /var/lib/aperture/my-fleet/gateway-token.jwt`
 
 ---
 
@@ -412,4 +457,4 @@ A fresh Gateway Hub starts with `Machines` online but `AHP Hosts: 0`, `Repo Sour
    - Open `https://gateway.example.com/ui` in a fresh browser profile (test both a LAN-DNS browser and a DoH-enabled browser such as Firefox).
    - Confirm automatic sign-in via Authelia OIDC and/or Cloudflare Access with **zero Bearer token prompt**.
    - Click **Validate All Connections** in the Observatory tab (`PASS gateway-hub`, `PASS gateway-state`).
-   - Confirm logout (`POST /auth/logout`) returns `200 {"ok":true}` and redirects back to sign-in on reload.
+   - **OIDC logout check (when `browserAuth.oidc` is enabled):** Confirm `POST /auth/logout` returns `200 {"ok":true}` and clears the Gateway OIDC session cookie. On a LAN OIDC-only path, reloading `/ui` redirects back to sign-in; when `browserAuth.edgeJwt` is also active via Cloudflare Access, reloading with a still-valid Cloudflare Access session re-authenticates via the edge JWT until you also sign out of your Cloudflare Access / upstream IdP session.
