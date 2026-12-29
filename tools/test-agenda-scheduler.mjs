@@ -394,6 +394,7 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     assert.equal(first.result.dispatched.worker.workerId, 'valid');
     const session = store.getSession('valid');
     assert.equal((await call('sessions.stop', { sessionId: 'valid', requireHostConfirmation: true })).code, 'agenda-stop-required');
+    assert.equal((await call('sessions.close', { sessionId: 'valid' })).code, 'agenda-completion-required');
     assert.deepEqual(store.getSession('valid'), session);
     admit(sched, 'urgent', contract);
     const preempt = availableWorkerIds => call('agenda.preempt', { itemId: 'urgent', availableWorkerIds });
@@ -404,6 +405,91 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     assert.equal((await preempt(['replacement'])).result.preempted, true);
     assert.deepEqual(hostOps, ['session.suspend']);
     assert.equal(sched.getItem('first').status, 'suspended');
+    assert.equal((await call('sessions.close', { sessionId: 'valid' })).code, 'agenda-completion-required');
+  });
+
+  test('Rollout suspends and resumes Agenda work with the existing reservation', async t => {
+    const store = createGatewayStateStore();
+    const sched = openAgendaScheduler(':memory:', { maxPoolWorkers: 1 });
+    t.after(() => { sched.close(); store.close(); });
+    const actor = { principal: 'operator', roles: ['admin'] };
+    store.upsertHost({ hostId: 'host', machineId: 'host', service: 'ahp-host', owner: actor.principal });
+    store.upsertSession({ sessionId: 'worker', machineId: 'host', provider: 'ahp', owner: actor.principal, metadata: { hostId: 'host' } });
+    const generations = [];
+    const api = createControlPlane({
+      stateStore: store, getAgendaScheduler: () => sched,
+      ...agendaProviders(req => {
+        if (req.op === 'session.suspend' || req.op === 'session.resume') {
+          assert.equal(req.lifecycleGeneration, store.getSession('worker').lifecycleGeneration);
+          generations.push(req.lifecycleGeneration);
+        }
+        return { ok: true, suspended: true, resumed: true, drained: true };
+      }),
+    });
+    const call = (op, params) => api.dispatch({ op, params }, actor);
+    const next = () => call('agenda.dispatchNext', { availableWorkerIds: ['worker'] });
+    admit(sched, 'work', { requiredVenueLocks: ['shared'], estimatedCostUsd: 4 });
+    const original = (await next()).result.dispatched;
+    assert.equal(store.getSession('worker').agendaAssignmentId, original.item.assignmentId);
+    assert.deepEqual((await call('rollout.pause', { hostId: 'host' })).result.pausedSessionIds, ['worker']);
+    assert.equal(sched.getItem('work').status, 'suspended');
+    assert.equal((await next()).result.skipped[0].reason, 'rollout-paused');
+    const resumed = await call('rollout.resume', { hostId: 'host' });
+    assert.deepEqual(resumed.result.resumeErrors, []);
+    assert.deepEqual(resumed.result.resumedSessionIds, ['worker']);
+    assert.equal(sched.getItem('work').activeReservationId, original.reservationId);
+    assert.equal(sched.getItem('work').status, 'running');
+    assert.equal(sched.getAccountedSpendUsd('fleet', 'global'), 4);
+    assert.deepEqual(generations, [1, 2]);
+  });
+
+  test('An unavailable Agenda sidecar fences only previously assigned sessions', async t => {
+    const store = createGatewayStateStore();
+    t.after(() => store.close());
+    const actor = { principal: 'operator', roles: ['admin'] };
+    store.upsertHost({ hostId: 'host', machineId: 'host', service: 'ahp-host', owner: actor.principal });
+    for (const sessionId of ['ordinary', 'assigned']) {
+      store.upsertSession({ sessionId, machineId: 'host', owner: actor.principal, metadata: { hostId: 'host' } });
+    }
+    store.updateSessionStatus('assigned', { status: 'active', agendaAssignmentId: 'assignment' });
+    const api = createControlPlane({
+      stateStore: store, getAgendaScheduler: () => { throw new StateStoreError('agenda-unavailable', 'Agenda cannot open'); },
+      ...agendaProviders(() => ({ ok: true, suspended: true, resumed: true })),
+    });
+    for (const op of ['sessions.stop', 'sessions.resume']) {
+      assert.equal((await api.dispatch({ op, params: { sessionId: 'ordinary' } }, actor)).ok, true);
+      assert.equal((await api.dispatch({ op, params: { sessionId: 'assigned' } }, actor)).code, 'agenda-unavailable');
+    }
+    assert.equal((await api.dispatch({ op: 'agenda.list' }, actor)).code, 'agenda-unavailable');
+  });
+
+  test('A dirty claim after deadline suspension authorizes settlement recovery', async t => {
+    const store = createGatewayStateStore();
+    let now = 1000;
+    const sched = openAgendaScheduler(':memory:', { nowMs: () => now, nonLlmCaps: { maxWallClockMs: 100 } });
+    t.after(() => { sched.close(); store.close(); });
+    const actor = { principal: 'operator', roles: ['admin'] };
+    store.upsertHost({ hostId: 'host', machineId: 'host', service: 'ahp-host', owner: actor.principal });
+    store.upsertSession({ sessionId: 'worker', machineId: 'host', owner: actor.principal, metadata: { hostId: 'host' } });
+    store.upsertClaim({ sessionId: 'worker', resourceId: 'worktree', dirtyState: 'dirty' });
+    const hostOps = [];
+    const api = createControlPlane({
+      stateStore: store, getAgendaScheduler: () => sched,
+      ...agendaProviders(req => {
+        hostOps.push(req.op);
+        return { ok: true, suspended: true, resumed: true };
+      }),
+    });
+    admit(sched, 'zero', { estimatedCostUsd: 0, requiredVenueLocks: ['shared'] });
+    const original = (await api.dispatch({ op: 'agenda.dispatchNext', params: { availableWorkerIds: ['worker'] } }, actor)).result.dispatched;
+    now += 100;
+    assert.deepEqual(await sched.expireNonLlmWork(api.stopExpiredAgendaWorker), []);
+    assert.equal(store.getSession('worker').retirementNeedsSettlement, true);
+    assert.equal(store.getSession('worker').status, 'suspended');
+    assert.equal(sched.getItem('zero').activeReservationId, original.reservationId);
+    const recovered = await api.dispatch({ op: 'sessions.resume', params: { sessionId: 'worker', recoverForSettlement: true } }, actor);
+    assert.equal(recovered.result.session.status, 'active');
+    assert.deepEqual(hostOps, ['session.suspend', 'session.resume']);
   });
 
   test('The same dispatch key cannot start new work while a continuation is pending', async t => {
@@ -735,6 +821,7 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     t.after(() => { sched.close(); store.close(); });
     const admin = { principal: 'operator', roles: ['admin'] };
     store.upsertHost({ hostId: 'host', machineId: 'host', service: 'ahp-host', owner: admin.principal });
+    store.upsertMachine({ machineId: 'host', principal: 'host-connector', status: 'online' });
     let closing;
     let closeCount = 0;
     const api = createControlPlane({
@@ -776,15 +863,16 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     assert.equal(forged.result.dispatched, null);
     const result = await call('agenda.dispatchNext', { availableWorkerIds: ['reviewer'] });
     const assignmentId = result.result.dispatched.item.assignmentId;
-    const reviewerActor = { principal: 'reviewer-agent', machineId: 'host' };
+    const reviewerActor = { principal: 'reviewer-agent', machineId: 'host', allowedMachines: ['host'] };
     const verified = (params, actor = reviewerActor) => call('agenda.complete', { itemId, status: 'verified', ...params }, actor);
     assert.equal((await verified({})).code, 'review-evidence-required');
     assert.equal((await verified({ assignmentId, reviewerSessionId: 'alternate-reviewer', prHeadSha: head }, {
-      principal: 'alternate-agent', machineId: 'host',
-    })).code, 'review-evidence-required');
+      principal: 'alternate-agent', machineId: 'host', allowedMachines: ['host'],
+    })).code, 'forbidden');
     assert.equal((await verified({ assignmentId: 'stale-id', reviewerSessionId: 'reviewer', prHeadSha: head })).code, 'review-evidence-required');
     const proof = { assignmentId, reviewerSessionId: 'reviewer', prHeadSha: head };
     assert.equal((await verified(proof, admin)).code, 'forbidden');
+    assert.equal((await verified(proof, { ...reviewerActor, allowedMachines: ['elsewhere'] })).code, 'forbidden');
     assert.equal((await verified({ ...proof, workerId: 'reviewer', principal: 'reviewer-agent' }, {
       principal: 'reviewer-owner', machineId: 'host',
     })).code, 'forbidden');
@@ -818,7 +906,7 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     const completion = call('agenda.complete', {
       itemId: 'racing-review', assignmentId: race.result.dispatched.item.assignmentId,
       reviewerSessionId: 'racing-reviewer', prHeadSha: nextHead,
-    }, { principal: 'race-agent', machineId: 'host' });
+    }, { principal: 'race-agent', machineId: 'host', allowedMachines: ['host'] });
     await closing.started.promise;
     assert.equal(revise('racing-reviewer', { lineageId: 'author-lineage', agentPrincipal: 'race-agent' }).ok, true);
     closing.ack.resolve({ ok: true, closed: true });
@@ -831,7 +919,7 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     const retried = await call('agenda.complete', {
       itemId: 'racing-review', assignmentId: race.result.dispatched.item.assignmentId,
       reviewerSessionId: 'racing-reviewer', prHeadSha: nextHead,
-    }, { principal: 'race-agent', machineId: 'host' });
+    }, { principal: 'race-agent', machineId: 'host', allowedMachines: ['host'] });
     assert.equal(retried.result.item.status, 'verified');
     assert.equal(closeCount, closesBeforeRetry);
 
@@ -839,7 +927,7 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     assert.equal((await admitReview({ itemId: noProof, authorProvenance: author })).ok, true);
     await call('agenda.dispatchNext', { availableWorkerIds: ['reviewer'] });
     assert.equal(sched.getItem(noProof).status, 'paused-missing-provenance');
-    assert.equal((await call('agenda.complete', { itemId: noProof, ...proof }, reviewerActor)).code, 'review-evidence-required');
+    assert.equal((await call('agenda.complete', { itemId: noProof, ...proof }, reviewerActor)).code, 'forbidden');
   });
 
   test('Refreshing Agenda provenance preserves future fields and clears stale authority', t => {

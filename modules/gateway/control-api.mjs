@@ -574,6 +574,21 @@ export const CONTROL_OPERATIONS = Object.freeze([
     },
   },
   {
+    op: 'router.route',
+    mcpName: 'aperture_router_route',
+    mutating: false,
+    description: 'Route an event deterministically first, falling back to the stateless AHP Host decision.ask router only for natural-language ambiguity.',
+    inputSchema: {
+      type: 'object',
+      required: ['eventType'],
+      properties: {
+        eventType: { type: 'string' },
+        task: { type: 'string' },
+        payload: { type: 'object' },
+      },
+    },
+  },
+  {
     op: 'agenda.dispatchNext',
     mcpName: 'agenda_dispatch_next',
     mutating: true,
@@ -583,6 +598,26 @@ export const CONTROL_OPERATIONS = Object.freeze([
       properties: {
         availableWorkerIds: { type: 'array', items: { type: 'string' } },
         idempotencyKey: { type: 'string' },
+      },
+    },
+  },
+  {
+    op: 'moderator.propose',
+    mcpName: 'aperture_moderator_propose',
+    mutating: true,
+    description: 'Submit an Agenda proposal from a registered Moderator or stateless Router for Gateway transactional validation and commit.',
+    inputSchema: {
+      type: 'object',
+      required: ['proposerId', 'kind', 'threadId'],
+      properties: {
+        proposalId: { type: 'string' },
+        proposerId: { type: 'string' },
+        proposerRole: { type: 'string' },
+        domainShard: { type: 'string' },
+        kind: { type: 'string' },
+        threadId: { type: 'string' },
+        payload: { type: 'object' },
+        expectedRevision: { type: 'integer', minimum: 0 },
       },
     },
   },
@@ -597,6 +632,21 @@ export const CONTROL_OPERATIONS = Object.freeze([
       properties: {
         itemId: { type: 'string' },
         availableWorkerIds: { type: 'array', items: { type: 'string' } },
+      },
+    },
+  },
+  {
+    op: 'moderator.sweep',
+    mcpName: 'aperture_moderator_sweep',
+    mutating: true,
+    description: 'Run the scheduled anti-graveyard sweep over quiet Discuss/Plan threads and stalled Autopilot executions.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        threads: { type: 'array', items: { type: 'object' } },
+        discussQuietDays: { type: 'number' },
+        planQuietDays: { type: 'number' },
+        autopilotStallHours: { type: 'number' },
       },
     },
   },
@@ -618,6 +668,32 @@ export const CONTROL_OPERATIONS = Object.freeze([
         operatorOverride: { type: 'boolean' },
         reviewerSessionId: { type: 'string' },
         prHeadSha: { type: 'string' },
+      },
+    },
+  },
+  {
+    op: 'moderator.getPlanSweepCard',
+    mcpName: 'aperture_moderator_get_plan_sweep_card',
+    mutating: false,
+    description: 'Get the latest persisted Plan sweep Steering Card for operator review.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    op: 'distiller.enqueue',
+    mcpName: 'aperture_distiller_enqueue',
+    mutating: true,
+    description: 'Enqueue a low-priority idle-capacity Knowledge Distillation job targeting Gateway local Tier 3 Working Wiki (rejecting silent external writes).',
+    inputSchema: {
+      type: 'object',
+      required: ['sourceThreadId', 'topicKey', 'summary'],
+      properties: {
+        sourceThreadId: { type: 'string' },
+        topicKey: { type: 'string' },
+        summary: { type: 'string' },
+        title: { type: 'string' },
+        tags: { type: 'array', items: { type: 'string' } },
+        suggestExternalPromotion: { type: 'boolean' },
+        directExternalWrite: { type: 'boolean' },
       },
     },
   },
@@ -664,6 +740,32 @@ export const CONTROL_OPERATIONS = Object.freeze([
         scopeId: { type: 'string' },
         hardLimitUsd: { type: 'number' },
         softLimitUsd: { type: 'number' },
+      },
+    },
+  },
+  {
+    op: 'distiller.processIdle',
+    mcpName: 'aperture_distiller_process_idle',
+    mutating: true,
+    description: 'Process queued idle-capacity Knowledge Distillation jobs (shedding automatically under quota pressure).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        quotaPressureLevel: { type: 'string', enum: ['normal', 'elevated', 'critical'] },
+        maxJobs: { type: 'integer' },
+      },
+    },
+  },
+  {
+    op: 'distiller.listNominations',
+    mcpName: 'aperture_distiller_list_nominations',
+    mutating: false,
+    description: 'List persisted Working Wiki promotion nominations for operator review; listing does not approve a promotion.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        limit: { type: 'integer', minimum: 1, maximum: 100 },
+        offset: { type: 'integer', minimum: 0 },
       },
     },
   },
@@ -747,6 +849,12 @@ export function createControlPlane({
   statePolicy = {},
   onEvent = null,
   getAgendaScheduler = null,
+  getStatelessRouter = null,
+  getModeratorCoordinator = null,
+  getKnowledgeDistiller = null,
+  getQuotaPressureLevel = null,
+  archiveSweepThreadFn = null,
+  emitPlanSweepCardFn = null,
 }) {
   const sseListeners = new Set();
   const inFlightInstantiations = new Map(); // `${principal}\0${idempotencyKey}` -> Promise<result>
@@ -867,7 +975,7 @@ export function createControlPlane({
     }
   }
 
-  function assertMachineAuthorized(machineId, actor, admin) {
+  function assertMachineAuthorized(machineId, actor, admin, { assignedReview = false } = {}) {
     if (!machineId) return;
     if (Array.isArray(actor?.allowedMachines) && actor.allowedMachines.length > 0 && !actor.allowedMachines.includes('*')) {
       if (!actor.allowedMachines.includes(machineId)) {
@@ -885,6 +993,8 @@ export function createControlPlane({
       }
       return;
     }
+    if (assignedReview && Array.isArray(actor.allowedMachines)
+      && (actor.allowedMachines.includes(machineId) || actor.allowedMachines.includes('*'))) return;
     const existingMachine = requireStore().getMachine(machineId);
     if (existingMachine?.principal && existingMachine.principal !== actor.principal) {
       throw new StateStoreError('forbidden', `Machine "${machineId}" is bound to principal "${existingMachine.principal}"`);
@@ -896,6 +1006,69 @@ export function createControlPlane({
       throw new StateStoreError('store-unavailable', 'Gateway central state store is unavailable');
     }
     return stateStore;
+  }
+
+  function assertMaintenanceWritable() {
+    const store = requireStore();
+    if (store.readOnly || store.standby) {
+      throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing maintenance');
+    }
+    store.assertWritable?.();
+  }
+
+  const pressureLevels = ['normal', 'elevated', 'critical'];
+  async function readQuotaPressureLevel() {
+    const pressure = (await getQuotaPressureLevel?.()) ?? 'normal';
+    if (!pressureLevels.includes(pressure)) {
+      throw new StateStoreError('invalid-quota-pressure', 'Gateway returned an invalid quota pressure level');
+    }
+    return pressure;
+  }
+
+  async function runModeratorSweep(params, actor) {
+    assertMaintenanceWritable();
+    const coordinator = getModeratorCoordinator?.();
+    if (!coordinator) throw new StateStoreError('not-found', 'Moderator coordinator is not configured on this Gateway Hub');
+    const dist = getKnowledgeDistiller?.();
+    const result = await coordinator.runAntiGraveyardSweep({
+      ...params,
+      actor,
+      getQuotaPressureLevel: readQuotaPressureLevel,
+      ...(dist ? {
+        enqueueDistillationFn: job => dist.enqueueDistillation(job),
+        listDistillationTopicKeysFn: () => dist.listTopicKeys?.(),
+      } : {}),
+      ...(typeof archiveSweepThreadFn === 'function' ? {
+        archiveThreadFn: req => {
+          assertMaintenanceWritable();
+          return archiveSweepThreadFn(req);
+        },
+      } : {}),
+      ...(typeof emitPlanSweepCardFn === 'function' ? {
+        emitPlanSweepCardFn: spec => {
+          assertMaintenanceWritable();
+          return emitPlanSweepCardFn(spec);
+        },
+      } : {}),
+    });
+    if (result.stalledAutopilot?.length) {
+      assertMaintenanceWritable();
+      for (const { threadId, executionStatus, stalledHours } of result.stalledAutopilot) {
+        emitChange('moderator.thread-stalled', { threadId, executionStatus, stalledHours });
+      }
+    }
+    return result;
+  }
+
+  async function processIdleDistillation({ quotaPressureLevel = 'normal', maxJobs } = {}) {
+    assertMaintenanceWritable();
+    const dist = getKnowledgeDistiller?.();
+    if (!dist) throw new StateStoreError('not-found', 'Knowledge Distiller is not configured on this Gateway Hub');
+    const requested = pressureLevels.indexOf(quotaPressureLevel);
+    if (requested < 0) throw new StateStoreError('invalid-input', 'Invalid quotaPressureLevel');
+    const authoritative = pressureLevels.indexOf(await readQuotaPressureLevel());
+    assertMaintenanceWritable();
+    return dist.processIdleBatch({ maxJobs, quotaPressureLevel: pressureLevels[Math.max(authoritative, requested)] });
   }
 
   function buildObservatorySnapshot(filter = {}) {
@@ -1040,6 +1213,27 @@ export function createControlPlane({
   const agendaContinuationAuthority = Symbol('agenda-continuation');
   const agendaSuspensionAuthority = Symbol('agenda-suspension');
   const agendaReviewRetirementAuthority = Symbol('agenda-review-retirement');
+  const agendaRetirementAuthority = Symbol('agenda-retirement');
+  const agendaRolloutAuthority = Symbol('agenda-rollout');
+
+  function findAgendaAssignment(session) {
+    try {
+      const scheduler = getAgendaScheduler?.();
+      if (scheduler) return scheduler.getWorkerAssignment(session.sessionId);
+      if (session.agendaAssignmentId) throw new StateStoreError('agenda-unavailable', 'Agenda is unavailable for this assigned session');
+    } catch (error) {
+      if (session.agendaAssignmentId || !['agenda-unavailable', 'unsupported-schema'].includes(error.code)) throw error;
+    }
+    return null;
+  }
+
+  function advanceSessionLifecycle(store, session, assertWriter) {
+    assertWriter?.();
+    const lifecycleGeneration = (session.lifecycleGeneration ?? 0) + 1;
+    if (!Number.isSafeInteger(lifecycleGeneration)) throw new StateStoreError('conflict', 'Session lifecycle generation is exhausted');
+    store.updateSessionStatus(session.sessionId, { status: session.status, lifecycleGeneration });
+    return lifecycleGeneration;
+  }
 
   function needsClaimSettlement(claim) {
     return claim.status === 'requires-settlement' || (claim.status === 'active' && ['dirty', 'ahead'].includes(claim.dirtyState));
@@ -1092,12 +1286,13 @@ export function createControlPlane({
     const store = requireStore();
     const interrupting = ['agenda-canceled', 'agenda-superseded', 'agenda-parked'].includes(reason);
     if (interrupting && store.getSession(workerId)?.status !== 'closed') {
-      await stopAgendaWorker(store, actor, { workerId, reason, assertWriter }, authority);
+      await stopAgendaWorker(store, actor, { workerId, reason, assertWriter },
+        authority === agendaLifecycleAuthority ? authority : agendaSuspensionAuthority);
     }
     const reply = await dispatch({
       op: 'sessions.close', params: { sessionId: workerId, reason, requireHostConfirmation: true },
     }, actor, authority, assertWriter);
-    if (interrupting && reply.code === 'requires-settlement' && store.getSession(workerId)?.status === 'suspended') {
+    if (reply.code === 'requires-settlement' && store.getSession(workerId)?.status === 'suspended') {
       assertWriter?.();
       store.updateSessionStatus(workerId, { status: 'suspended', retirementNeedsSettlement: true });
     }
@@ -1119,13 +1314,17 @@ export function createControlPlane({
       const session = store.getSession(worker.workerId);
       const hostId = typeof session.metadata?.hostId === 'string' ? session.metadata.hostId.trim() : null;
       const host = hostId ? store.getHost(hostId) : null;
-      if (!host || host.machineId !== worker.machineId) return null;
+      if (!host || host.machineId !== worker.machineId || host.status === 'draining') return null;
       return worker;
     };
     ids.forEach(resolveWorker);
     return {
       availableWorkers: ids,
       resolveWorker,
+      bindWorker: (workerId, agendaAssignmentId) => {
+        const session = store.getSession(workerId);
+        store.updateSessionStatus(workerId, { status: session.status, agendaAssignmentId });
+      },
       resolveAuthor: item => agendaAuthor(store, item),
       suspendWorkerFn: worker => stopAgendaWorker(store, actor, worker),
       resumeWorkerFn: async ({ workerId, assertWriter }) => {
@@ -1743,8 +1942,8 @@ export function createControlPlane({
             if (sess.status === 'closed') {
               throw new StateStoreError('conflict', `Session "${sid}" is already closed and cannot be suspended`);
             }
-            if (authority !== agendaSuspensionAuthority && authority !== agendaLifecycleAuthority
-              && getAgendaScheduler?.()?.getWorkerAssignment(sid)?.status === 'running') {
+            if (![agendaSuspensionAuthority, agendaLifecycleAuthority, agendaRolloutAuthority].includes(authority)
+              && findAgendaAssignment(sess)?.status === 'running') {
               throw new StateStoreError('agenda-stop-required',
                 `Session "${sid}" belongs to a running Agenda assignment; suspend or complete it through Agenda`);
             }
@@ -1760,6 +1959,7 @@ export function createControlPlane({
                 deduplicated: true,
               };
             }
+            const lifecycleGeneration = advanceSessionLifecycle(store, sess, assertAgendaWriter);
 
             const activeAtts = store.listAttachments({ sessionId: sid }).filter(a => a.status === 'attached' || a.status === 'pending');
             const detachedSpecs = [];
@@ -1853,7 +2053,7 @@ export function createControlPlane({
                   role: hostRec.role,
                   machineId: hostRec.machineId,
                   actor,
-                  request: { op: 'session.suspend', sessionId: sid },
+                  request: { op: 'session.suspend', sessionId: sid, lifecycleGeneration },
                   timeoutMs: 5000,
                 });
                 if (suspAck.ok !== true || (requireHostConfirmation && suspAck.suspended !== true)) {
@@ -1890,6 +2090,7 @@ export function createControlPlane({
               : (sourceHostSuspended || latestBeforeWrite.metadata?.hostSuspended === true);
             const suspendedMeta = {
               ...(latestBeforeWrite.metadata || {}),
+              ...(authority === agendaRolloutAuthority && { pauseKind: 'upgrade' }),
               ...(promotedTargetRec ? {
                 hostId: promotedTargetRec.hostId,
                 computeId: promotedTargetRec.computeId || promotedTargetRec.hostId,
@@ -1940,7 +2141,7 @@ export function createControlPlane({
               throw new StateStoreError('conflict', `Session "${sid}" is closed (terminal) and cannot be resumed; start a new session instead`);
             }
             if (authority !== agendaContinuationAuthority) {
-              const assignment = getAgendaScheduler?.()?.getWorkerAssignment(sid);
+              const assignment = findAgendaAssignment(sess);
               const settlementRecovery = params.recoverForSettlement === true && sess.status === 'suspended'
                 && sess.retirementNeedsSettlement === true && assignment?.status === 'running'
                 && !assignment.resumePending && !assignment.transitioning
@@ -1976,6 +2177,7 @@ export function createControlPlane({
             if (migrating && hostRec.status !== 'online') {
               throw new StateStoreError('conflict', `Target AHP Host "${hostRec.hostId}" is not online (status=${hostRec.status})`);
             }
+            const lifecycleGeneration = advanceSessionLifecycle(store, sess, assertAgendaWriter);
 
             const hostControlService = typeof hostRec.metadata?.controlService === 'string' && hostRec.metadata.controlService.trim()
               ? hostRec.metadata.controlService.trim()
@@ -2020,7 +2222,7 @@ export function createControlPlane({
                         role: sourceHostRec.role,
                         machineId: sourceHostRec.machineId,
                         actor,
-                        request: { op: 'session.suspend', sessionId: sid },
+                        request: { op: 'session.suspend', sessionId: sid, lifecycleGeneration },
                         timeoutMs: 5000,
                       });
                       if (srcSusp.ok !== true) {
@@ -2105,6 +2307,7 @@ export function createControlPlane({
               request: {
                 op: 'session.resume',
                 sessionId: sid,
+                lifecycleGeneration,
                 recoverPendingClose: migrating || sess.retirementNeedsSettlement === true,
               },
               timeoutMs: 10_000,
@@ -2260,13 +2463,17 @@ export function createControlPlane({
             assertAgendaWriter?.();
             const sess = store.getSession(sid);
             if (!sess) throw new StateStoreError('not-found', `Session not found: ${sid}`);
-            assertMachineAuthorized(sess.machineId, actor, admin);
+            assertMachineAuthorized(sess.machineId, actor, admin, { assignedReview: authority === agendaReviewRetirementAuthority });
             if (authority === agendaReviewRetirementAuthority) {
               if (agendaWorker(store, sid)?.principal !== actor.principal) {
                 throw new StateStoreError('forbidden', 'Only the assigned reviewer principal may retire the review session');
               }
             } else {
               assertOwnedOrAdmin(sess, actor, admin, `session "${sid}"`);
+            }
+            if (![agendaRetirementAuthority, agendaReviewRetirementAuthority, agendaLifecycleAuthority].includes(authority)
+              && findAgendaAssignment(sess)) {
+              throw new StateStoreError('agenda-completion-required', `Session "${sid}" belongs to a live Agenda assignment; use agenda.complete`);
             }
             if (sess.status === 'closed' && (!requireHostConfirmation || sess.hostCloseConfirmed === true)) {
               return { session: sess, closed: true, deduplicated: true, releasedClaims: [], detachedVenueIds: [] };
@@ -2364,7 +2571,9 @@ export function createControlPlane({
                 }
                 continue;
               }
-              assertMachineAuthorized(hostRec.machineId, actor, admin);
+              assertMachineAuthorized(hostRec.machineId, actor, admin, {
+                assignedReview: authority === agendaReviewRetirementAuthority && hostRec.machineId === sess.machineId,
+              });
               if (!assertAgendaWriter || targetId === pendingCloseTarget || hostRec.machineId !== sess.machineId) {
                 assertOwnedOrAdmin(hostRec, actor, admin, `host "${hostRec.hostId}"`);
               }
@@ -2555,6 +2764,7 @@ export function createControlPlane({
 
           // 2. Mark target Host(s) draining, wait for Host quiet boundaries, detach live Venues, and mark active sessions suspended (pauseKind=upgrade).
           const pausedSessionIds = [];
+          const pauseErrors = [];
           const hostDrainResults = [];
           const hostIds = new Set(targetHosts.map(h => h.hostId));
           for (const h of targetHosts) {
@@ -2592,6 +2802,20 @@ export function createControlPlane({
 
           for (const s of allSessions) {
             assertMachineAuthorized(s.machineId, actor, admin);
+            try {
+              const assignment = findAgendaAssignment(s);
+              if (assignment) {
+                if (assignment.status === 'running') {
+                  await requireAgendaScheduler(store, true).pauseWorkerForRollout(s.sessionId,
+                    worker => stopAgendaWorker(store, actor, worker, agendaRolloutAuthority));
+                  pausedSessionIds.push(s.sessionId);
+                }
+                continue;
+              }
+            } catch (error) {
+              pauseErrors.push({ sessionId: s.sessionId, code: error.code ?? 'pause-error', message: error.message });
+              continue;
+            }
             await withSessionLifecycleLock(s.sessionId, async () => {
               const latest = store.getSession(s.sessionId);
               if (!latest || latest.status === 'closed' || latest.status === 'suspended') return;
@@ -2659,6 +2883,7 @@ export function createControlPlane({
             hostDrainResults,
             allocatorDrained,
             pausedSessionIds,
+            pauseErrors,
           };
           break;
         }
@@ -2729,13 +2954,18 @@ export function createControlPlane({
           const resumeErrors = [];
           for (const s of pausedCandidates) {
             try {
-              const out = await dispatch({
-                op: 'sessions.resume',
-                params: { sessionId: s.sessionId, reattachVenues: true, ...(params.ttlSec ? { ttlSec: params.ttlSec } : {}) },
-              }, actor);
-              if (!out.ok) {
-                resumeErrors.push({ sessionId: s.sessionId, code: out.code, message: out.message });
-                continue;
+              if (findAgendaAssignment(s)) {
+                await requireAgendaScheduler(store, true).resumeWorkerForRollout(s.sessionId,
+                  agendaDispatchOptions(store, actor, admin, { availableWorkerIds: [s.sessionId] }));
+              } else {
+                const out = await dispatch({
+                  op: 'sessions.resume',
+                  params: { sessionId: s.sessionId, reattachVenues: true, ...(params.ttlSec ? { ttlSec: params.ttlSec } : {}) },
+                }, actor);
+                if (!out.ok) {
+                  resumeErrors.push({ sessionId: s.sessionId, code: out.code, message: out.message });
+                  continue;
+                }
               }
               const latest = store.getSession(s.sessionId);
               if (latest) {
@@ -3652,14 +3882,14 @@ export function createControlPlane({
             if (!reviewer.principal || reviewer.principal !== actor.principal) {
               throw new StateStoreError('forbidden', 'Review evidence requires the authenticated reviewer session principal');
             }
-            assertMachineAuthorized(reviewer.machineId, actor, admin);
+            assertMachineAuthorized(reviewer.machineId, actor, admin, { assignedReview: reviewer.workerId === (item.workerId ?? item.completedWorkerId) });
             return reviewer;
           };
           const reviewer = verifyingReview ? resolveReviewer(params.reviewerSessionId) : null;
           const assignedWorkerId = item?.workerId ?? item?.completedWorkerId;
-          if (assignedWorkerId) {
+          if (assignedWorkerId && (!verifyingReview || reviewer)) {
             const worker = agendaWorker(store, assignedWorkerId);
-            if (worker) assertMachineAuthorized(worker.machineId, actor, admin);
+            if (worker) assertMachineAuthorized(worker.machineId, actor, admin, { assignedReview: reviewer?.workerId === worker.workerId });
             else if (actor.allowedMachines?.length && !actor.allowedMachines.includes('*')) {
               throw new StateStoreError('forbidden', 'Cannot authorize the machine of the missing Agenda worker');
             }
@@ -3673,7 +3903,7 @@ export function createControlPlane({
               const current = resolveReviewer(sessionId);
               return current?.status === 'closed' ? current : null;
             },
-            retireWorkerFn: worker => retireAgendaWorker(actor, worker, verifyingReview ? agendaReviewRetirementAuthority : null),
+            retireWorkerFn: worker => retireAgendaWorker(actor, worker, verifyingReview ? agendaReviewRetirementAuthority : agendaRetirementAuthority),
           });
           break;
         }
@@ -3691,6 +3921,53 @@ export function createControlPlane({
           if (op === 'agenda.provider.reportHealth') result = sched.reportProviderHealth(params);
           else if (op === 'agenda.provider.claimProbe') result = sched.claimProviderProbe(params);
           else result = sched.setQuotaPressure(params.level);
+          break;
+        }
+        case 'router.route': {
+          const router = typeof getStatelessRouter === 'function' ? getStatelessRouter() : null;
+          if (!router) throw new StateStoreError('not-found', 'Stateless decision.ask router is not configured on this Gateway Hub');
+          result = await router.routeEvent({ ...params, actor });
+          break;
+        }
+        case 'moderator.propose': {
+          if (!admin) throw new StateStoreError('forbidden', 'moderator.propose requires admin/moderator authority');
+          const coord = typeof getModeratorCoordinator === 'function' ? getModeratorCoordinator() : null;
+          if (!coord) throw new StateStoreError('not-found', 'Moderator coordinator is not configured on this Gateway Hub');
+          assertMaintenanceWritable();
+          result = await coord.submitAgendaProposal(params);
+          break;
+        }
+        case 'moderator.sweep': {
+          if (!admin) throw new StateStoreError('forbidden', 'moderator.sweep requires admin/moderator authority');
+          result = await runModeratorSweep(params, actor);
+          break;
+        }
+        case 'moderator.getPlanSweepCard': {
+          if (!admin) throw new StateStoreError('forbidden', 'moderator.getPlanSweepCard requires admin authority');
+          result = store.getPlanSweepCard?.() ?? null;
+          break;
+        }
+        case 'distiller.enqueue': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing distillation enqueue');
+          }
+          const dist = typeof getKnowledgeDistiller === 'function' ? getKnowledgeDistiller() : null;
+          if (!dist) throw new StateStoreError('not-found', 'Knowledge Distiller is not configured on this Gateway Hub');
+          if (!admin) throw new StateStoreError('forbidden', 'distiller.enqueue requires admin/moderator authority');
+          result = dist.enqueueDistillation(params);
+          break;
+        }
+        case 'distiller.processIdle': {
+          if (!admin) throw new StateStoreError('forbidden', 'distiller.processIdle requires admin/moderator authority');
+          result = await processIdleDistillation(params);
+          break;
+        }
+        case 'distiller.listNominations': {
+          if (!admin) throw new StateStoreError('forbidden', 'distiller.listNominations requires admin authority');
+          if (typeof store.listPromotionNominations !== 'function') {
+            throw new StateStoreError('not-found', 'Promotion nomination store is not configured on this Gateway Hub');
+          }
+          result = store.listPromotionNominations(params);
           break;
         }
         case 'connections.validate': {
@@ -4100,6 +4377,8 @@ export function createControlPlane({
     authorizeHostTunnel,
     createStreamSession,
     subscribeEvents,
+    runModeratorSweep,
+    processIdleDistillation,
     buildObservatorySnapshot,
   };
 }

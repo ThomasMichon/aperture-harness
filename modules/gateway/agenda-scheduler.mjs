@@ -302,7 +302,7 @@ export function openAgendaScheduler(dbPath, {
     `).get(workerId);
     if (!row) return null;
     const item = JSON.parse(row.doc_json);
-    return { status: item.status, resumePending: item.resumePending, transitioning: transitions.has(item.itemId) };
+    return { itemId: item.itemId, status: item.status, resumePending: item.resumePending, transitioning: transitions.has(item.itemId) };
   }
 
   function listItems({ status = null, lineageId = null, routineId = null } = {}) {
@@ -799,6 +799,7 @@ export function openAgendaScheduler(dbPath, {
     const lockConflicts = getVenueLockConflicts(item.requiredVenueLocks, victims);
     if (lockConflicts.length) return { reason: 'venue-lock-held', blocker: 'venue-lock', lockConflicts };
     const continuing = item.status === 'suspended';
+    if (item.rolloutPaused && options.rolloutResume !== true) return { reason: 'rollout-paused' };
     if (continuing && (!item.workerId || !item.activeReservationId || typeof resumeWorkerFn !== 'function')) {
       return { reason: 'continuation-unavailable' };
     }
@@ -829,7 +830,7 @@ export function openAgendaScheduler(dbPath, {
     // Existing holds already count toward spend in all scopes.
     const budget = checkBudgetAvailability(reservationId ? { ...item, estimatedCostUsd: 0 } : item);
     if (!budget.allowed) return { reason: budget.reason, blocker: 'budget', status: 'blocked-on-budget', blockedScope: budget.blockedScope, budget };
-    return { worker: pick.worker, budget, continuing, author };
+    return { worker: pick.worker, budget, continuing, author, bindWorker: options.bindWorker };
   }
 
   function recordBlocker(item, check, preemptRequested = item.preemptRequested) {
@@ -852,10 +853,11 @@ export function openAgendaScheduler(dbPath, {
   }
 
   // Promote an existing hold and acquire the locks in the transaction that starts the execution.
-  function startItem(item, { worker, budget, continuing, author }, hold = null) {
+  function startItem(item, { worker, budget, continuing, author, bindWorker }, hold = null) {
     const now = nowMs();
     const nowIso = new Date(now).toISOString();
     const assignmentId = randomUUID();
+    bindWorker?.(worker.workerId, assignmentId);
     let reservationId = item.activeReservationId;
     if (hold) {
       reservationId = hold.reservationId;
@@ -892,12 +894,12 @@ export function openAgendaScheduler(dbPath, {
       message: error?.message ?? 'Agenda continuation did not complete; use a new dispatch key' }), item.assignmentId);
   }
 
-  function suspendAssignment(item, error) {
+  function suspendAssignment(item, error, { rolloutPaused = item.rolloutPaused } = {}) {
     const current = getItem(item.itemId);
     if (!sameExecution(current, item)) return false;
     db.prepare('DELETE FROM venue_locks WHERE item_id = ?').run(item.itemId);
     saveItem({
-      ...current, status: 'suspended', resumePending: false,
+      ...current, status: 'suspended', resumePending: false, ...(rolloutPaused && { rolloutPaused: true }),
       nonLlmActiveMs: isNonLlm(current) ? elapsedMs(current, nowMs()) : 0,
       activeSinceMs: null, updatedAt: currentIso(),
     });
@@ -958,7 +960,7 @@ export function openAgendaScheduler(dbPath, {
         if (!budget.allowed) throw makeError('blocked-on-budget', budget.reason, budget);
         dispatched.softLimitExceeded = budget.softLimitExceeded;
         dispatched.softAlerts = budget.softAlerts;
-        dispatched.item = saveItem({ ...current, resumePending: false, softLimitAlerts: budget.softAlerts, updatedAt: currentIso() });
+        dispatched.item = saveItem({ ...current, resumePending: false, rolloutPaused: false, softLimitAlerts: budget.softAlerts, updatedAt: currentIso() });
         if (receipt) saveDispatchReceipt(receipt, 'done', { dispatched, skipped: receipt.skipped });
       }, fence);
       return publishDispatch(dispatched);
@@ -1003,6 +1005,42 @@ export function openAgendaScheduler(dbPath, {
       armDeadline();
     }
     return recovered;
+  }
+
+  async function pauseWorkerForRollout(workerId, suspendWorkerFn) {
+    const fence = captureWriterFence();
+    const item = transaction(() => {
+      const assignment = getWorkerAssignment(workerId);
+      if (!assignment || assignment.status !== 'running' || assignment.transitioning) {
+        throw makeError('agenda-rollout-conflict', 'Agenda worker is not available to pause for rollout');
+      }
+      return getItem(assignment.itemId);
+    }, fence);
+    transitions.set(item.itemId, workerId);
+    try {
+      await callWorker(suspendWorkerFn, item, 'upgrade-pause', 'suspend-unconfirmed', fence);
+      if (!transaction(() => suspendAssignment(item, null, { rolloutPaused: true }), fence)) {
+        throw makeError('execution-changed', 'Agenda assignment changed while pausing for rollout');
+      }
+    } finally {
+      transitions.delete(item.itemId);
+      armDeadline();
+    }
+  }
+
+  async function resumeWorkerForRollout(workerId, options) {
+    const fence = captureWriterFence();
+    const dispatched = transaction(() => {
+      const assignment = getWorkerAssignment(workerId);
+      const item = assignment && getItem(assignment.itemId);
+      if (!item?.rolloutPaused || item.status !== 'suspended' || assignment.transitioning) {
+        throw makeError('agenda-rollout-conflict', 'Agenda worker was not paused for rollout');
+      }
+      const check = eligibility(item, { ...options, rolloutResume: true }, executionItems());
+      if (!check.worker) throw makeError(check.blocker ?? 'agenda-rollout-blocked', check.reason);
+      return startItem(item, check);
+    }, fence);
+    return resumeDispatch(dispatched, options, fence);
   }
 
   function saveDispatchReceipt(receipt, state, result) {
@@ -1386,6 +1424,8 @@ export function openAgendaScheduler(dbPath, {
     acceptReviewEvidence,
     dispatchNext,
     reconcilePendingResumes,
+    pauseWorkerForRollout,
+    resumeWorkerForRollout,
     requestPreempt,
     completeItem,
     configureDeadlineStop,

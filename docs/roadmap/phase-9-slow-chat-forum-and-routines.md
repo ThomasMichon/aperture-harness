@@ -57,6 +57,9 @@ is treated as non-LLM work.
 Resume preempted Agenda work through the scheduler, not `sessions.resume`.
 Stop running Agenda work through preemption or Agenda completion, not
 `sessions.stop`. Dispatch requires a worker with a registered lifecycle Host.
+Use `agenda.complete` rather than `sessions.close` for a live assignment.
+During a rollout, the scheduler keeps the suspended item's reservation and
+checks eligibility before the worker resumes.
 If retirement stops a worker but a dirty claim blocks closure, send
 `recoverForSettlement: true` to `sessions.resume` to settle the claim. This
 requires the original assignment to still hold its slot and Venue locks.
@@ -75,6 +78,14 @@ The circuit stays open until an observer confirms recovery.
 - Deploy the stateless Copilot SDK **`decision.ask` Router** on an AHP Host container (invoked strictly for natural-language ambiguity; zero deterministic state or budget decisions routed through LLM).
 - Deploy sharded/rolling domain **Moderators** as Agenda proposers (with Gateway remaining sole transactional commit and dispatch authority) plus scheduled anti-graveyard sweeps (`Discuss` auto-archive after knowledge check, batched `Plan` Sweep Steering Cards, stalled `Autopilot` surfacing).
 - Wire low-priority idle-capacity **Knowledge Distiller** jobs updating Gateway's Tier 3 Internal Working Wiki (indexed by Aperture Search for recency-weighted contextual ramp-in—strictly rejecting silent auto-memory—and nominating mature rules for deliberate promotion to the external GitHub Knowledge Repo via Steering Card).
+
+On builds without a Forum/Agenda transaction backend, `moderator.propose` returns `unsupported-mutation` instead of queuing a task. A configured backend must validate the target and check `expectedRevision` in the same transaction as the change.
+
+The bundled Host uses its Vault-authenticated Copilot SDK's stateless decision API. It does not create a chat session. If the installed SDK lacks that API, routing returns `decision-unavailable`. Gateway persists promotion nominations by default; operators can list them with `distiller.listNominations`. A nomination does not write to the external Knowledge Repo.
+
+The writable Gateway scans for quiet or stalled threads at startup and then hourly when a thread backend is available. Operators can read the latest saved Plan sweep card with `moderator.getPlanSweepCard`. At elevated or critical quota pressure, both scheduled and manual sweeps defer knowledge checks but still report stalled `Autopilot` threads. The sweep archives a valuable `Discuss` thread only after Gateway saves its distillation job. A successor Gateway reads saved jobs and processes them when there is spare capacity. An RPC caller can ask Gateway to apply stricter quota pressure but cannot override its current level.
+
+Send `candidateThreadIds` with a `triage-overlap` request so the Host can identify a duplicate. For `knowledge-gate`, the Host selects a shared topic key from the existing topics and a suggested key. The Working Wiki retains the source threads used to decide when a topic is ready for promotion review.
 
 ### 9.4 — Automated Routines, 4-State Evaluators & Prioritized Slow-Chat Inbox UI
 - Implement Gateway-owned **Automated Routines** (typed state machines, stable logical occurrence IDs, idempotency, fresh AHP session per occurrence, graceful Forum-to-Routine graduation) and deterministic **four-state programmatic evaluators** (`pass`, `fail`, `not-yet`, `cannot-verify`) executing strictly on new evidence.

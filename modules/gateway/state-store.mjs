@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import {
   chmodSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync,
   renameSync, rmSync, statSync, writeFileSync,
@@ -55,7 +55,7 @@ export function restoreGatewayStateBackup({ backupPath, statePath, agendaStorePa
 }
 export const COLLECTIONS = Object.freeze([
   'machines', 'sessions', 'tasks', 'handoffs', 'assets',
-  'hosts', 'venueSources', 'venues', 'attachments',
+  'hosts', 'venueSources', 'venues', 'attachments', 'knowledgePromotionNominations', 'distillationJobs',
 ]);
 
 const MACHINE_STATUSES = new Set(['online', 'offline', 'draining', 'unknown']);
@@ -525,6 +525,8 @@ function makeEmptyStore(nowIso, version = GATEWAY_STATE_SCHEMA_VERSION) {
     venueSources: Object.create(null),
     venues: Object.create(null),
     attachments: Object.create(null),
+    knowledgePromotionNominations: Object.create(null),
+    distillationJobs: Object.create(null),
   };
 }
 
@@ -578,6 +580,7 @@ export function createGatewayStateStore({
     : (resolvedPath ? join(dirname(resolvedPath), 'backups') : null);
   const lockOwnerId = randomUUID();
   let writerLeaseId = Symbol('writer-lease');
+  let insideWriterFence = false;
   let lockPath = null;
   let lockTimer = null;
   let lastLockRefreshMs = 0;
@@ -822,15 +825,17 @@ export function createGatewayStateStore({
       assert,
       run(fn) {
         assert();
-        if (!lockPath) return fn();
+        if (!lockPath || insideWriterFence) return fn();
         const reclaimPath = `${resolvedPath}.lock.reclaim`;
         if (!tryAcquireReclaimMutex(reclaimPath, lockOwnerId, lockTtlMs, lockNowMs)) {
           throw new StateStoreError('concurrent-writer', 'Gateway state writer takeover is in progress');
         }
         try {
           assert();
+          insideWriterFence = true;
           return fn();
         } finally {
+          insideWriterFence = false;
           releaseReclaimMutex(reclaimPath, lockOwnerId);
         }
       },
@@ -845,11 +850,7 @@ export function createGatewayStateStore({
     }
     // Serialize the final ownership check + disk write under the reclaim mutex so an expired
     // writer cannot overwrite a successor's committed snapshot during or after synchronous I/O.
-    const reclaimPath = `${resolvedPath}.lock.reclaim`;
-    if (!tryAcquireReclaimMutex(reclaimPath, lockOwnerId, lockTtlMs, lockNowMs)) {
-      throw new StateStoreError('concurrent-writer', `Gateway state ${resolvedPath} lock takeover is in progress`);
-    }
-    try {
+    captureWriterFence().run(() => {
       const now = lockNowMs();
       const holder = readLockFile(lockPath);
       if (!holder || holder.ownerId !== lockOwnerId || isLockExpired(holder, now, lockPath, lockTtlMs)) {
@@ -870,12 +871,10 @@ export function createGatewayStateStore({
           lastLockRefreshMs = now;
         } catch { /* Next write verifies lock ownership explicitly. */ }
       }
-    } finally {
-      releaseReclaimMutex(reclaimPath, lockOwnerId);
-    }
+    });
   }
 
-  function commitMutation(rollback = null) {
+  function commitMutation(rollback = null, { flushNow = false } = {}) {
     try {
       assertWritable();
     } catch (err) {
@@ -886,23 +885,124 @@ export function createGatewayStateStore({
     }
     const prevRevision = doc.revision;
     const prevUpdatedAt = doc.updatedAt;
+    const prevDirty = dirty;
     doc.revision += 1;
     doc.updatedAt = currentIso();
     dirty = true;
-    if (resolvedPath && flushMode === 'sync') {
+    if (resolvedPath && (flushMode === 'sync' || flushNow)) {
       try {
         writePersistedStateFenced();
         dirty = false;
       } catch (err) {
         doc.revision = prevRevision;
         doc.updatedAt = prevUpdatedAt;
-        dirty = false;
+        dirty = prevDirty;
         if (typeof rollback === 'function') {
           try { rollback(); } catch {}
         }
         throw err;
       }
     }
+  }
+
+  // --- Knowledge Distillation ---
+
+  const distillationJobKey = ({ topicKey, sourceThreadId }) => `${topicKey}/${sourceThreadId}`;
+
+  function queueDistillationJob(job, limit) {
+    assertWritable();
+    const record = assertBoundedJson(job, 'distillation job');
+    const jobs = doc.distillationJobs;
+    const key = distillationJobKey(record);
+    const previous = jobs[key];
+    if (!previous && Object.keys(jobs).length >= limit) {
+      throw new StateStoreError('queue-full', `Knowledge Distillation queue is full (${limit}); deferring new distillation job`);
+    }
+    jobs[key] = { ...previous, ...record };
+    commitMutation(() => {
+      if (previous) jobs[key] = previous;
+      else delete jobs[key];
+    }, { flushNow: true });
+    return { durable: Boolean(resolvedPath) };
+  }
+
+  function peekDistillationJob() {
+    assertOpen();
+    const key = Object.keys(doc.distillationJobs)[0];
+    return key === undefined ? null : structuredClone(doc.distillationJobs[key]);
+  }
+
+  function completeDistillationJob(job) {
+    assertWritable();
+    const jobs = doc.distillationJobs;
+    const key = distillationJobKey(job);
+    const existing = jobs[key];
+    if (existing?.jobId !== job.jobId) return;
+    delete jobs[key];
+    commitMutation(() => { jobs[key] = existing; }, { flushNow: true });
+  }
+
+  function countDistillationJobs() {
+    assertOpen();
+    return Object.keys(doc.distillationJobs).length;
+  }
+
+  function listDistillationJobTopicKeys() {
+    assertOpen();
+    return [...new Set(Object.values(doc.distillationJobs).map(job => job.topicKey))];
+  }
+
+  function publishPromotionNomination(spec) {
+    assertWritable();
+    const card = assertBoundedJson(spec, 'promotion nomination');
+    const targets = Object.entries(card.targetRevisions || {});
+    if (card.kind !== 'standalone' || card.proposalAction !== 'knowledge.promote' || targets.length !== 1
+      || !/^wiki:topics\/[a-z0-9_-]+\.md$/u.test(targets[0][0]) || typeof targets[0][1] !== 'string' || !targets[0][1]) {
+      throw new StateStoreError('invalid-input', 'Promotion nomination must target one Working Wiki topic revision');
+    }
+    const nominationId = `promotion-${createHash('sha256').update(JSON.stringify(targets)).digest('hex')}`;
+    const nominations = doc.knowledgePromotionNominations;
+    if (nominations[nominationId]) return structuredClone(nominations[nominationId]);
+    const record = { ...card, nominationId, createdAt: currentIso(), revision: 1 };
+    nominations[nominationId] = record;
+    commitMutation(() => { delete nominations[nominationId]; });
+    return structuredClone(record);
+  }
+
+  function listPromotionNominations({ limit = 100, offset = 0 } = {}) {
+    assertOpen();
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100 || !Number.isSafeInteger(offset) || offset < 0) {
+      throw new StateStoreError('invalid-input', 'Expected a nomination limit of 1–100 and a non-negative offset');
+    }
+    const newestFirst = Object.values(doc.knowledgePromotionNominations).reverse();
+    return structuredClone(newestFirst.slice(offset, offset + limit));
+  }
+
+  function publishPlanSweepCard(spec) {
+    assertWritable();
+    const card = assertBoundedJson(spec, 'Plan sweep card');
+    const previous = doc.latestPlanSweepCard;
+    const targets = revisions => JSON.stringify(Object.entries(revisions || {}).sort(([a], [b]) => a.localeCompare(b)));
+    if (previous && targets(previous.targetRevisions) === targets(card.targetRevisions)) {
+      return structuredClone(previous);
+    }
+    doc.latestPlanSweepCard = {
+      ...previous,
+      ...card,
+      cardId: 'plan-sweep',
+      proposalRevision: (previous?.proposalRevision ?? 0) + 1,
+      createdAt: currentIso(),
+    };
+    commitMutation(() => {
+      if (previous === undefined) delete doc.latestPlanSweepCard;
+      else doc.latestPlanSweepCard = previous;
+    }, { flushNow: true });
+    return structuredClone(doc.latestPlanSweepCard);
+  }
+
+  function getPlanSweepCard() {
+    assertOpen();
+    return structuredClone(doc.latestPlanSweepCard ?? null);
   }
 
   // --- Summary & Lifecycle ---
@@ -1166,6 +1266,8 @@ export function createGatewayStateStore({
     agendaProvenance = undefined,
     hostCloseConfirmed = false,
     retirementNeedsSettlement = undefined,
+    lifecycleGeneration = undefined,
+    agendaAssignmentId = undefined,
     expectedRevision = undefined,
   }) {
     assertWritable();
@@ -1187,6 +1289,8 @@ export function createGatewayStateStore({
     };
     const nextSession = deepMergePreservingUnknown(existing, patch);
     if (retirementNeedsSettlement !== undefined) nextSession.retirementNeedsSettlement = retirementNeedsSettlement === true;
+    if (lifecycleGeneration !== undefined) nextSession.lifecycleGeneration = lifecycleGeneration;
+    if (agendaAssignmentId !== undefined) nextSession.agendaAssignmentId = agendaAssignmentId;
     if (existing.hostCloseConfirmed === true || hostCloseConfirmed) {
       nextSession.hostCloseConfirmed = status === 'closed'
         && ((existing.status === 'closed' && existing.hostCloseConfirmed === true) || hostCloseConfirmed === true);
@@ -1293,6 +1397,7 @@ export function createGatewayStateStore({
 
     captureWriterFence,
     summary,
+    assertWritable,
     createBackup,
     promoteToWriter,
     flush,
@@ -1307,6 +1412,16 @@ export function createGatewayStateStore({
     migrateSessionHost,
     getSession,
     listSessions,
+
+    publishPromotionNomination,
+    listPromotionNominations,
+    publishPlanSweepCard,
+    getPlanSweepCard,
+    queueDistillationJob,
+    peekDistillationJob,
+    completeDistillationJob,
+    countDistillationJobs,
+    listDistillationJobTopicKeys,
 
     ...workOps,
     ...assetOps,

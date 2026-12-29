@@ -51,6 +51,7 @@ test('Only explicit Gateway recovery can resume a pending retirement', async t =
     } }]]),
     resumeSession: async sessionId => ({ sessionUri: sessionId }),
   });
+
   t.after(() => lifecycle.dispose());
   assert.equal((await lifecycle.close('worker', { preserveState: true })).closed, true);
   assert.equal(disconnected, true);
@@ -58,4 +59,21 @@ test('Only explicit Gateway recovery can resume a pending retirement', async t =
   assert.equal((await lifecycle.resume('worker')).code, 'conflict');
   assert.equal((await lifecycle.resume('worker', { recoverPendingClose: true })).resumed, true);
   assert.equal(lifecycle.isStoppedLocally('worker'), false);
+});
+
+test('Late suspension cannot disconnect a newer resumed handle', async t => {
+  let record = { status: 'active', lifecycleGeneration: 1 };
+  let disconnected = 0;
+  const handle = { sessionUri: 'worker', session: { disconnect: async () => { disconnected += 1; } } };
+  const sessionCache = new Map([['worker', handle]]);
+  const lifecycle = createHostSessionLifecycle({ sessionCache, getSessionRecord: () => record, resumeSession: async () => handle });
+  t.after(() => lifecycle.dispose());
+  assert.equal((await lifecycle.suspend('worker', { generation: 1 })).suspended, true);
+  record = { status: 'suspended', lifecycleGeneration: 2 };
+  assert.equal((await lifecycle.resume('worker', { generation: 2 })).resumed, true);
+  assert.equal((await lifecycle.suspend('worker', { generation: 1 })).code, 'stale-lifecycle-generation');
+  record = { status: 'active', lifecycleGeneration: 1 };
+  assert.equal((await lifecycle.suspend('worker', { generation: 1 })).code, 'stale-lifecycle-generation');
+  assert.equal(sessionCache.get('worker'), handle);
+  assert.equal(disconnected, 1);
 });

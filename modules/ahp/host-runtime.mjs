@@ -8,6 +8,7 @@ import { createGatewayControlClient } from '../gateway/control-api.mjs';
 import { createGatewayStateClient } from '../gateway/state-client.mjs';
 import { mergeVersionedState, readVersionedState, SUPPORTED_STATE_SCHEMA_VERSION, writeVersionedStateAtomic } from '../state-contract.mjs';
 import { requestVaultOverGatewayStream } from '../vault/client.mjs';
+import { askHostDecision } from './host-decisions.mjs';
 import { loadAhpSdkPackages } from './venue-runtime.mjs';
 
 const SAFE_SESSION_DIR_RE = /^[A-Za-z0-9._-]{1,128}$/u;
@@ -889,8 +890,9 @@ function buildControlToolsForSession({
   }));
 }
 
-export function createHostSessionLifecycle({ sessionCache, resumeSession, getSessionStatus, onLog = () => {} }) {
+export function createHostSessionLifecycle({ sessionCache, resumeSession, getSessionStatus, getSessionRecord, onLog = () => {} }) {
   const tails = new Map();
+  const lifecycleGenerations = new Map();
   // A Gateway snapshot may still report active after the Host has acknowledged a stop.
   const stoppedLocally = new Set();
   const awaitingClosure = new Set();
@@ -907,8 +909,22 @@ export function createHostSessionLifecycle({ sessionCache, resumeSession, getSes
     });
   }
 
-  function suspend(sessionId) {
+  async function checkLifecycle(sessionId, generation) {
+    if (!getSessionRecord) return null;
+    const lastGeneration = lifecycleGenerations.get(sessionId) ?? 0;
+    const session = await getSessionRecord(sessionId);
+    if (!session) return { ok: false, code: 'not-found', message: 'Gateway has no record for this session' };
+    if (!Number.isSafeInteger(generation) || generation < lastGeneration || generation !== session.lifecycleGeneration) {
+      return { ok: false, code: 'stale-lifecycle-generation', message: 'Gateway has superseded this session lifecycle request' };
+    }
+    lifecycleGenerations.set(sessionId, generation);
+    return session;
+  }
+
+  function suspend(sessionId, { generation } = {}) {
     return withSessionLifecycleLock(sessionId, async () => {
+      const central = await checkLifecycle(sessionId, generation);
+      if (central?.ok === false) return central;
       const record = sessionCache.get(sessionId);
       if (record) {
         try {
@@ -926,10 +942,12 @@ export function createHostSessionLifecycle({ sessionCache, resumeSession, getSes
     });
   }
 
-  function resume(sessionId, { recoverPendingClose = false } = {}) {
+  function resume(sessionId, { recoverPendingClose = false, generation } = {}) {
     return withSessionLifecycleLock(sessionId, async () => {
-      if (getSessionStatus) {
-        const status = await getSessionStatus(sessionId);
+      const central = await checkLifecycle(sessionId, generation);
+      if (central?.ok === false) return central;
+      if (central || getSessionStatus) {
+        const status = central?.status ?? await getSessionStatus(sessionId);
         if (status === 'closed') return { ok: false, code: 'conflict', message: 'Session is closed' };
         if (!status) return { ok: false, code: 'not-found', message: 'Gateway has no record for this session' };
       }
@@ -974,6 +992,7 @@ export function createHostSessionLifecycle({ sessionCache, resumeSession, getSes
           awaitingClosure.delete(sessionId);
           if (status === 'closed') {
             stoppedLocally.delete(sessionId);
+            lifecycleGenerations.delete(sessionId);
             removed += 1;
           } else {
             awaitingClosure.add(sessionId);
@@ -1029,7 +1048,7 @@ export function createHostSessionLifecycle({ sessionCache, resumeSession, getSes
  * Starts a production Aperture AHP Host:
  * - Acquires Copilot inference credentials on demand via Aperture Vault over Gateway (or explicit env var).
  * - Runs `@microsoft/copilot-sdk` `startAhpHost` on loopback with durable `0700` state storage.
- * - Registers BOTH `ahp-host` (raw AHP WebSocket tunnel) and `ahp-host-control` (`ping` / `session.create` / `session.close`)
+ * - Registers BOTH `ahp-host` (raw AHP WebSocket tunnel) and `ahp-host-control` (including stateless `decision.ask`)
  *   on Gateway and upserts itself into `gateway-control/1` (`hosts.upsert`).
  * - Equips every session with live Gateway Control Plane tools (`aperture_venues_provision`, etc.) so agents
  *   can dynamically provision and attach additional repo worktree Venues on demand.
@@ -1054,6 +1073,7 @@ export async function startProductionAhpHost({
   vaultTargetUrl = 'https://api.github.com',
   githubTokenEnv = null,
   sdkDir = null,
+  loadSdkPackages = loadAhpSdkPackages,
   onLog = null,
 } = {}) {
   if (!connector || !hostId || !machineId || !workspace || !baseDir) {
@@ -1088,11 +1108,13 @@ export async function startProductionAhpHost({
   const idempotencyMap = new Map(); // idempotencyKey -> sessionId
   const sessionLifecycle = createHostSessionLifecycle({
     sessionCache,
+    getSessionRecord: sessionId => stateClient.getSession(sessionId),
     getSessionStatus: async sessionId => (await stateClient.getSession(sessionId))?.status,
     resumeSession: sessionId => resumeManagedSessionUnlocked(sessionId, { publish: true }),
     onLog: event => log({ hostId, ...event }),
   });
   const withSessionOpLock = sessionLifecycle.withSessionLifecycleLock;
+  const activeDecisions = new Set();
   const sendDeduper = createSendDeduplicator();
   let hostDraining = false;
   const activeSendPromises = new Set();
@@ -1331,15 +1353,14 @@ export async function startProductionAhpHost({
   }
 
   async function ensureHostReady() {
-    // Only recycle the SDK client for proactive credential refresh when NO sessions are active so
-    // live chats and Venue transports are never interrupted mid-session.
-    const nearExpiry = tokenExpiresAtMs > 0 && Date.now() >= (tokenExpiresAtMs - 120_000);
-    if (host && client && (!nearExpiry || sessionCache.size > 0)) return;
     if (initPromise) return initPromise;
+    // Do not recycle the SDK client during active sessions or decisions.
+    const nearExpiry = tokenExpiresAtMs > 0 && Date.now() >= (tokenExpiresAtMs - 120_000);
+    if (host && client && (!nearExpiry || sessionCache.size > 0 || activeDecisions.size > 0)) return;
 
     initPromise = (async () => {
       const copilotToken = await acquireCopilotToken();
-      if (!sdkPackages) sdkPackages = await loadAhpSdkPackages({ sdkDir });
+      if (!sdkPackages) sdkPackages = await loadSdkPackages({ sdkDir });
 
       // Recycle idle client cleanly and clear stale session/idempotency caches.
       if (host || client) {
@@ -1445,7 +1466,7 @@ export async function startProductionAhpHost({
     },
   });
 
-  // 2. Register NDJSON Host control RPC provider (`ping`, `session.create`, `session.close`, `host.drain`), gated strictly to Hub mediation.
+  // 2. Register the NDJSON Host control RPC provider, gated strictly to Hub mediation.
   async function handleControlRpc(req) {
     if (!req || typeof req !== 'object') return { ok: false, message: 'Invalid Host control request' };
     try {
@@ -1472,9 +1493,9 @@ export async function startProductionAhpHost({
         hostDraining = true;
         const waitIdleMs = Number.isFinite(Number(req.waitIdleMs)) ? Math.max(100, Number(req.waitIdleMs)) : 30_000;
         let timedOut = false;
-        if (activeSendPromises.size > 0) {
+        if (activeSendPromises.size > 0 || activeDecisions.size > 0) {
           await Promise.race([
-            Promise.allSettled([...activeSendPromises]),
+            Promise.allSettled([...activeSendPromises, ...activeDecisions]),
             new Promise(r => {
               const t = setTimeout(() => { timedOut = true; r(); }, waitIdleMs);
               t.unref();
@@ -1515,6 +1536,19 @@ export async function startProductionAhpHost({
         hostDraining = false;
         log({ event: 'host-undrained', hostId });
         return { ok: true, hostId, draining: false };
+      }
+      if (req.op === 'decision.ask') {
+        if (hostDraining) return { ok: false, code: 'host-draining', message: 'AHP Host is draining for upgrade' };
+        const decision = askHostDecision(req, async () => {
+          await ensureHostReady();
+          return client?.decisions ?? client?.rpc?.decisions;
+        });
+        activeDecisions.add(decision);
+        try {
+          return await decision;
+        } finally {
+          activeDecisions.delete(decision);
+        }
       }
       if (req.op === 'session.create') {
         if (hostDraining) {
@@ -1565,8 +1599,9 @@ export async function startProductionAhpHost({
       if (['session.suspend', 'session.resume', 'session.close'].includes(req.op)) {
         const sid = typeof req.sessionId === 'string' ? req.sessionId.trim() : '';
         if (!sid) return { ok: false, code: 'invalid-input', message: `${req.op} requires sessionId` };
-        if (req.op === 'session.suspend') return await sessionLifecycle.suspend(sid);
-        if (req.op === 'session.resume') return await sessionLifecycle.resume(sid, { recoverPendingClose: req.recoverPendingClose === true });
+        const generation = req.lifecycleGeneration;
+        if (req.op === 'session.suspend') return await sessionLifecycle.suspend(sid, { generation });
+        if (req.op === 'session.resume') return await sessionLifecycle.resume(sid, { generation, recoverPendingClose: req.recoverPendingClose === true });
         return await sessionLifecycle.close(sid, { preserveState: req.preserveState === true });
       }
       if (req.op === 'session.state.export') {
@@ -1674,7 +1709,7 @@ export async function startProductionAhpHost({
     service: controlService,
     role,
     generation,
-    capabilities: ['ahp-host-control/1'],
+    capabilities: ['ahp-host-control/1', 'ahp-host-decision/1'],
     metadata: { hostId, ahpService: service },
     async onStream(gwStream, streamMeta) {
       if (streamMeta?.metadata?.via !== 'hub-control') {

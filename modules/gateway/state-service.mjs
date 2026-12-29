@@ -237,6 +237,7 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}, create
         }
         result = stateStore.updateSessionStatus(params.sessionId, {
           ...params, hostCloseConfirmed: false, retirementNeedsSettlement: undefined,
+          lifecycleGeneration: undefined, agendaAssignmentId: undefined,
         });
         break;
       }
