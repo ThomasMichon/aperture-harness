@@ -350,6 +350,7 @@ export function createGatewayHub({
     openHubStream,
     statePolicy,
     getRoutinesStore,
+    onRoutineTickError: (err, context) => reportStateError(err, { subsystem: 'routines-tick', ...context }),
   }) : null;
 
   function reportStateError(err, ctx) {
@@ -1429,7 +1430,7 @@ export function createGatewayHub({
       browserAuthHandler.checkSecretRotation();
     }
     if (activeStateStore && !activeStateStore.closed && !activeStateStore.readOnly && !activeStateStore.standby && getRoutinesStore(false)) {
-      controlPlane.tickRoutines().catch(err => reportStateError(err, { subsystem: 'routines-tick' }));
+      controlPlane.tickRoutines({ waitForWork: false }).catch(err => reportStateError(err, { subsystem: 'routines-tick' }));
     }
   }, Math.min(30_000, Math.max(5_000, Math.floor(heartbeatTimeoutMs / 3))));
   sweepTimer.unref();

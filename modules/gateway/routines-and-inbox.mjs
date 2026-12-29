@@ -47,6 +47,7 @@ export const FORUM_LENSES = Object.freeze(new Set([
 ]));
 
 const SAFE_ID_RE = /^[a-z0-9][a-z0-9._:/-]{0,127}$/iu;
+const ROUTINE_WORK_BATCH = 4;
 const ACTIVE_OCCURRENCE = `state IN ('starting', 'running', 'awaiting-eval', 'escalated', 'paused')
   OR (state = 'completed' AND session_id <> '' AND json_extract(doc_json, '$.sessionRetiredAt') IS NULL)`;
 
@@ -56,6 +57,13 @@ function makeError(code, message, detail = null) {
   err.code = code;
   if (detail) err.detail = detail;
   return err;
+}
+
+async function finishJobs(jobs) {
+  const results = await Promise.allSettled(jobs);
+  const failure = results.find(result => result.status === 'rejected');
+  if (failure) throw failure.reason;
+  return results.map(result => result.value);
 }
 
 function isPlainObject(v) {
@@ -521,19 +529,18 @@ export function openRoutinesAndInboxStore(dbPath, {
     });
   }
 
-  async function startOccurrence({
+  function claimStart({
     routineId,
     scheduleSlotKey,
     idempotencyKey = null,
     spawnFreshSessionFn = null,
     selectHost = null,
     authorizeStart = null,
-    dispatchAssignmentFn = null,
     recoverStart = false,
-  } = {}) {
+  }, queueOnly = false) {
     const occurrenceId = deriveLogicalOccurrenceId(routineId, scheduleSlotKey);
     const idemKey = idempotencyKey == null ? occurrenceId : assertSafeId(idempotencyKey, 'idempotencyKey');
-    const claim = transaction(() => {
+    return transaction(() => {
       const routine = getRoutine(routineId);
       if (!routine) throw makeError('not-found', `Routine not found: ${routineId}`);
       const row = db.prepare('SELECT doc_json FROM routine_occurrences WHERE idempotency_key = ?').get(idemKey);
@@ -546,7 +553,7 @@ export function openRoutinesAndInboxStore(dbPath, {
       if (existing) {
         authorizeStart?.(existing, routine);
         const retryable = existing.state === 'start-failed' || (recoverStart && existing.state === 'starting');
-        if (!retryable || (existing.startRetryAt ?? 0) > now) return { existing };
+        if (queueOnly || !retryable || (existing.startRetryAt ?? 0) > now) return { existing };
       }
       if (routine.state === 'paused') throw makeError('conflict', `Routine "${routine.routineId}" is paused`);
       if (existing?.state !== 'starting') {
@@ -566,9 +573,10 @@ export function openRoutinesAndInboxStore(dbPath, {
       };
       occ.hostId = existing?.hostId ?? selectHost?.(routine) ?? null;
       occ.state = 'starting';
-      occ.startUnconfirmed = existing?.state === 'starting';
-      occ.startToken = randomUUID();
-      occ.startRetryAt = now + 30_000;
+      occ.startUnconfirmed = existing?.state === 'starting' && !existing.startQueued;
+      occ.startQueued = queueOnly;
+      occ.startToken = queueOnly ? null : randomUUID();
+      occ.startRetryAt = queueOnly ? now : now + 30_000;
       occ.updatedAt = nowIso;
       if (existing) updateOccurrence(occ);
       else db.prepare(`INSERT INTO routine_occurrences
@@ -579,6 +587,11 @@ export function openRoutinesAndInboxStore(dbPath, {
       projectOccurrence(occ, routine);
       return { occ, routine };
     });
+  }
+
+  async function startOccurrence(options = {}) {
+    const { spawnFreshSessionFn, dispatchAssignmentFn } = options;
+    const claim = claimStart(options);
     if (claim.existing) return { occurrence: claim.existing, deduplicated: true, freshSessionSpawned: false };
     const { occ, routine } = claim;
     let spawned = null;
@@ -784,51 +797,73 @@ export function openRoutinesAndInboxStore(dbPath, {
     });
   }
 
-  async function tick({ spawnFreshSessionFn, selectHost, authorizeStart, dispatchAssignmentFn, dispatchRemediationFn, retireSessionFn } = {}) {
+  function admitScheduledOccurrences(options = {}) {
     const slot = new Date(Math.floor(nowMs() / 60_000) * 60_000);
-    const started = [];
+    const scheduleSlotKey = slot.toISOString();
     const errors = [];
     const skipped = [];
-    const due = db.prepare('SELECT occurrence_id FROM routine_remediation WHERE dispatched = 0 AND due_at <= ? ORDER BY due_at LIMIT 50').all(nowMs());
-    let remediationsDispatched = 0;
-    for (const { occurrence_id: id } of due) {
-      const result = await serializeOccurrence(id, () => dispatchPending(id, dispatchRemediationFn));
-      if (result.remediationDispatched) remediationsDispatched++;
-    }
-    if (spawnFreshSessionFn) {
-      for (const row of db.prepare(`SELECT doc_json FROM routine_occurrences WHERE state IN ('starting', 'start-failed')
-        AND coalesce(json_extract(doc_json, '$.startRetryAt'), 0) <= ? ORDER BY updated_at LIMIT 50`).all(nowMs())) {
-        const { routineId, scheduleSlotKey, idempotencyKey } = JSON.parse(row.doc_json);
-        try {
-          const result = await startOccurrence({ routineId, scheduleSlotKey, idempotencyKey, selectHost,
-            spawnFreshSessionFn, authorizeStart, dispatchAssignmentFn, recoverStart: true });
-          if (result.occurrence.state === 'running') started.push(result.occurrence.occurrenceId);
-        } catch (err) {
-          if (err.code === 'routine-capacity') skipped.push({ routineId, scheduleSlotKey, reason: err.code });
-          else errors.push({ routineId, code: err.code || 'start-failed', message: err.message });
-        }
-      }
-    }
-    if (retireSessionFn) {
-      for (const { occurrence_id: id } of db.prepare(`SELECT occurrence_id FROM routine_occurrences WHERE state = 'completed'
-        AND json_extract(doc_json, '$.sessionRetiredAt') IS NULL
-        AND coalesce(json_extract(doc_json, '$.retireRetryAt'), 0) <= ? ORDER BY updated_at LIMIT 50`).all(nowMs())) {
-        await serializeOccurrence(id, () => retireCompletedSession(id, retireSessionFn));
-      }
-    }
-    const scheduleSlotKey = slot.toISOString();
     for (const row of db.prepare("SELECT * FROM routines WHERE state <> 'paused'").all()) {
       const routine = routineDocument(row);
       try {
         if (routine.triggerKind !== 'schedule' || !routine.scheduleCron || !matchesSchedule(routine.scheduleCron, slot)) continue;
-        const result = await startOccurrence({ routineId: routine.routineId, scheduleSlotKey, selectHost, spawnFreshSessionFn, dispatchAssignmentFn });
-        if (result.freshSessionSpawned) started.push(result.occurrence.occurrenceId);
+        claimStart({ ...options, routineId: routine.routineId, scheduleSlotKey }, true);
       } catch (err) {
         if (err.code === 'routine-capacity') skipped.push({ routineId: routine.routineId, scheduleSlotKey, reason: err.code });
-        else errors.push({ routineId: routine.routineId, code: err.code || 'start-failed', message: err.message });
+        else errors.push({ routineId: routine.routineId, scheduleSlotKey, code: err.code || 'start-failed', message: err.message });
       }
     }
-    return { started, errors, skipped, remediationsDispatched };
+    return { errors, skipped };
+  }
+
+  async function runPendingStarts(options, queued) {
+    const started = [];
+    const errors = [];
+    const skipped = [];
+    if (!options.spawnFreshSessionFn) return { started, errors, skipped };
+    const rows = db.prepare(`SELECT o.doc_json FROM routine_occurrences o JOIN routines r USING (routine_id)
+      WHERE o.state IN ('starting', 'start-failed') AND r.state <> 'paused'
+        AND coalesce(json_extract(o.doc_json, '$.startQueued'), 0) = ?
+        AND coalesce(json_extract(o.doc_json, '$.startRetryAt'), 0) <= ?
+      ORDER BY coalesce(json_extract(o.doc_json, '$.startRetryAt'), 0), o.created_at LIMIT ?`)
+      .all(Number(queued), nowMs(), ROUTINE_WORK_BATCH);
+    await finishJobs(rows.map(async row => {
+      const { routineId, scheduleSlotKey, idempotencyKey } = JSON.parse(row.doc_json);
+      try {
+        const result = await startOccurrence({ ...options, routineId, scheduleSlotKey, idempotencyKey, recoverStart: true });
+        if (result.occurrence.state === 'running') started.push(result.occurrence.occurrenceId);
+      } catch (err) {
+        if (err.code === 'routine-capacity') skipped.push({ routineId, scheduleSlotKey, reason: err.code });
+        else errors.push({ routineId, scheduleSlotKey, code: err.code || 'start-failed', message: err.message });
+      }
+    }));
+    return { started, errors, skipped };
+  }
+
+  async function retryPendingWork(options = {}) {
+    const { dispatchRemediationFn, retireSessionFn } = options;
+    const due = dispatchRemediationFn ? db.prepare(`SELECT occurrence_id FROM routine_remediation
+      WHERE dispatched = 0 AND due_at <= ? ORDER BY due_at LIMIT ?`).all(nowMs(), ROUTINE_WORK_BATCH) : [];
+    const completed = retireSessionFn ? db.prepare(`SELECT occurrence_id FROM routine_occurrences WHERE state = 'completed'
+      AND json_extract(doc_json, '$.sessionRetiredAt') IS NULL
+      AND coalesce(json_extract(doc_json, '$.retireRetryAt'), 0) <= ?
+      ORDER BY coalesce(json_extract(doc_json, '$.retireRetryAt'), 0), updated_at LIMIT ?`).all(nowMs(), ROUTINE_WORK_BATCH) : [];
+    const [recovery, remediations] = await finishJobs([
+      runPendingStarts(options, false),
+      finishJobs(due.map(({ occurrence_id: id }) => serializeOccurrence(id, () => dispatchPending(id, dispatchRemediationFn)))),
+      finishJobs(completed.map(({ occurrence_id: id }) => serializeOccurrence(id, () => retireCompletedSession(id, retireSessionFn)))),
+    ]);
+    return { ...recovery, remediationsDispatched: remediations.filter(result => result.remediationDispatched).length };
+  }
+
+  async function tick(options = {}) {
+    const admission = admitScheduledOccurrences(options);
+    const [fresh, retries] = await finishJobs([runPendingStarts(options, true), retryPendingWork(options)]);
+    return {
+      started: [...fresh.started, ...retries.started],
+      errors: [...admission.errors, ...fresh.errors, ...retries.errors],
+      skipped: [...admission.skipped, ...fresh.skipped, ...retries.skipped],
+      remediationsDispatched: retries.remediationsDispatched,
+    };
   }
 
   // --- Cheap Paginated Inbox Projection & Forum Lenses ---
@@ -1047,6 +1082,9 @@ export function openRoutinesAndInboxStore(dbPath, {
     startOccurrence,
     evaluateOccurrence,
     tick,
+    admitScheduledOccurrences,
+    dispatchScheduledStarts: options => runPendingStarts(options, true),
+    retryPendingWork,
     upsertInboxItem,
     answerSteeringCard,
     queryInbox,

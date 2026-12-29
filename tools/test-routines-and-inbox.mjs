@@ -369,7 +369,8 @@ describe('Routine and Inbox regression cases', () => {
       now += 60_000;
       assert.equal((await store.tick(options)).skipped.length, 1, 'A completed occurrence still occupies capacity before close');
       now += 60_000;
-      assert.equal((await store.tick({ ...options, retireSessionFn: () => ({ ok: true }) })).started.length, 1);
+      await store.tick({ ...options, retireSessionFn: () => ({ ok: true }) });
+      assert.equal((await store.tick(options)).started.length, 1);
       assert.equal(store.queryInbox({ lens: 'automated-routines' }).items.length, 2);
     } finally {
       peer.close();
@@ -377,7 +378,7 @@ describe('Routine and Inbox regression cases', () => {
     }
   });
 
-  test('only fleet-wide administrators can overwrite fleet Inbox projections', async () => {
+  test('only fleet-wide administrators can change fleet Inbox projections and triage Steering Cards', async () => {
     const routinesStore = openRoutinesAndInboxStore(':memory:');
     const stateStore = createGatewayStateStore();
     try {
@@ -385,12 +386,114 @@ describe('Routine and Inbox regression cases', () => {
       const control = createControlPlane({ stateStore, getRoutinesStore: () => routinesStore, listLiveProviders: () => [] });
       const request = { op: 'inbox.upsert', params: { itemId: 'esc:one', lens: 'global-agenda', title: 'Ordinary item' } };
       const principal = { principal: 'operator@example.invalid', roles: ['admin'] };
-      const refused = await control.dispatch(request, { ...principal, allowedMachines: ['other-machine'] });
+      const scoped = { ...principal, allowedMachines: ['other-machine'] };
+      const fleet = { ...principal, allowedMachines: ['*'] };
+      const refused = await control.dispatch(request, scoped);
       assert.equal(refused.code, 'forbidden');
       assert.equal(routinesStore.queryInbox().items[0].title, 'Needs action');
-      assert.equal((await control.dispatch(request, { ...principal, allowedMachines: ['*'] })).ok, true);
+      assert.equal((await control.dispatch(request, fleet)).ok, true);
+      routinesStore.upsertInboxItem({ itemId: 'card-fleet-item', cardId: 'card-fleet', kind: 'steering-card', title: 'Choose how to proceed' });
+      const answer = { op: 'inbox.answerSteeringCard', params: { cardId: 'card-fleet', text: 'Proceed' } };
+      const advance = { op: 'inbox.advanceSteeringTriage', params: { answeredCardId: 'card-fleet' } };
+      assert.equal((await control.dispatch(answer, scoped)).code, 'forbidden');
+      assert.equal((await control.dispatch(advance, fleet)).code, 'conflict');
+      assert.equal((await control.dispatch(answer, fleet)).ok, true);
+      assert.equal((await control.dispatch(advance, scoped)).code, 'forbidden');
+      assert.equal(routinesStore.queryInbox({ onlySteeringCards: true }).items.length, 1);
+      assert.equal((await control.dispatch(advance, fleet)).ok, true);
+      assert.equal(routinesStore.queryInbox({ onlySteeringCards: true }).items.length, 0);
     } finally {
       stateStore.close();
+      routinesStore.close();
+    }
+  });
+
+  test('cron admits and starts later slots while a remediation Host reply is pending', async () => {
+    const minute = 60_000;
+    let now = Date.UTC(2026, 0, 1, 9);
+    const routinesStore = openRoutinesAndInboxStore(':memory:', { nowMs: () => now });
+    const stateStore = createGatewayStateStore();
+    const retryEntered = Promise.withResolvers();
+    const releaseRetry = Promise.withResolvers();
+    let retryStarts = 0;
+    const control = createControlPlane({
+      stateStore,
+      listLiveProviders: () => [{ machineId: 'test-machine' }],
+      getRoutinesStore: () => routinesStore,
+      async openHubStream() {
+        let onData = null;
+        return { ok: true, stream: {
+          onData(fn) { onData = fn; }, onClose() {}, end() {},
+          write(bytes) {
+            const { op, sessionId } = JSON.parse(bytes.toString());
+            const reply = data => onData(Buffer.from(`${JSON.stringify(data)}\n`));
+            if (op === 'session.send' && sessionId === 'seed-worker') {
+              retryStarts++;
+              retryEntered.resolve();
+              void releaseRetry.promise.then(() => reply({ ok: true, turnId: 'recovered-remediation', status: 'started' }));
+            } else if (op === 'session.create') reply({ ok: true, sessionId });
+            else reply({ ok: true, turnId: 'assignment', status: 'started' });
+          },
+        } };
+      },
+    });
+    try {
+      stateStore.upsertHost({ hostId: 'host-one', machineId: 'test-machine', service: 'ahp-host', role: 'provider' });
+      stateStore.upsertSession({
+        sessionId: 'seed-worker', machineId: 'test-machine', provider: 'ahp', status: 'active',
+        owner: 'gateway-routines', metadata: { hostId: 'host-one' },
+      });
+      const interrupted = routinesStore.registerRoutine({ title: 'Interrupted', triggerKind: 'event' });
+      const { occurrence } = await routinesStore.startOccurrence({
+        routineId: interrupted.routineId, scheduleSlotKey: 'manual', spawnFreshSessionFn: () => ({ sessionId: 'seed-worker' }),
+      });
+      await routinesStore.evaluateOccurrence({ ...makeEvidence(occurrence, { failed: true }), evaluateFn: () => 'fail' });
+      const cron = routinesStore.registerRoutine({ title: 'Every minute', scheduleCron: '* * * * *', maxConcurrentOccurrences: 3 });
+      for (let i = 0; i < 3; i++) {
+        now += minute;
+        const slot = new Date(now).toISOString();
+        await control.tickRoutines({ waitForWork: false });
+        if (i === 0) await retryEntered.promise;
+        const id = deriveLogicalOccurrenceId(cron.routineId, slot);
+        await new Promise(setImmediate);
+        assert.equal(routinesStore.getOccurrence(id)?.state, 'running', slot);
+      }
+      assert.equal(retryStarts, 1);
+    } finally {
+      control.stopRoutineAdmission();
+      releaseRetry.resolve();
+      await control.drainRoutines();
+      routinesStore.close();
+      stateStore.close();
+    }
+  });
+
+  test('Hub timer reports scheduled start failures with the routine and UTC slot', async t => {
+    const now = Date.UTC(2026, 0, 1, 9);
+    const reports = [];
+    const routinesStore = openRoutinesAndInboxStore(':memory:', { nowMs: () => now });
+    const routine = routinesStore.registerRoutine({ title: 'No live Host', scheduleCron: '* * * * *' });
+    let sweep;
+    const originalSetInterval = globalThis.setInterval;
+    const timer = t.mock.method(globalThis, 'setInterval', (fn, delay) => {
+      sweep = fn;
+      return originalSetInterval(fn, delay);
+    });
+    const hub = createGatewayHub({
+      stateStore: createGatewayStateStore(), routinesStore, closeStateStore: true,
+      heartbeatTimeoutMs: 15_000, verifyAuth: () => ({ ok: false }),
+      onStateError: (err, context) => reports.push({ code: err.code, ...context }),
+    });
+    timer.mock.restore();
+    await hub.listen();
+    try {
+      sweep();
+      assert.deepEqual(reports, [{
+        code: 'host-unreachable', subsystem: 'routines-tick', routineId: routine.routineId,
+        scheduleSlotKey: new Date(now).toISOString(),
+      }]);
+    } finally {
+      await hub.close();
       routinesStore.close();
     }
   });

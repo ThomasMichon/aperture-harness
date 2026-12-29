@@ -744,12 +744,14 @@ export function createControlPlane({
   statePolicy = {},
   onEvent = null,
   getRoutinesStore = null,
+  onRoutineTickError = null,
 }) {
   const sseListeners = new Set();
   const inFlightInstantiations = new Map(); // `${principal}\0${idempotencyKey}` -> Promise<result>
   // Object identity marks Hub-owned work, not a principal/role supplied over the wire.
   const routinesActor = Object.freeze({ principal: 'gateway-routines' });
-  let routineTick = null;
+  let scheduledStarts = null;
+  let routineRetries = null;
   let routinesDraining = false;
   const routineOperations = new Set();
   const inFlightProvisions = new Map(); // `${principal}\0${idempotencyKey}` -> { fingerprint, promise }
@@ -965,15 +967,49 @@ export function createControlPlane({
     return pending;
   }
 
-  function tickRoutines() {
-    if (routineTick) return routineTick;
-    if (routinesDraining) return Promise.resolve();
-    routineTick = trackRoutineOperation(() => {
-      const store = requireStore();
-      const rs = routineStore(store);
-      return rs.tick({ ...routineHostCallbacks(store), dispatchRemediationFn: remediationDispatcher(rs), retireSessionFn: routineSessionRetirer(store) });
-    }).finally(() => { routineTick = null; });
-    return routineTick;
+  function reportRoutineTickErrors(result) {
+    for (const { code, message, ...context } of result.errors) {
+      onRoutineTickError?.(new StateStoreError(code, message), context);
+    }
+    return result;
+  }
+
+  function runRoutineLane(work, lane) {
+    return trackRoutineOperation(async () => {
+      try {
+        return reportRoutineTickErrors(await work());
+      } catch (err) {
+        onRoutineTickError?.(err, { lane });
+        return { started: [], errors: [{ code: err.code || 'routine-tick-failed', message: err.message, lane }], skipped: [], remediationsDispatched: 0 };
+      }
+    });
+  }
+
+  async function tickRoutines({ waitForWork = true } = {}) {
+    if (routinesDraining) throw new StateStoreError('hub-shutdown', 'Gateway is shutting down');
+    const store = requireStore();
+    const rs = routineStore(store);
+    const options = {
+      ...routineHostCallbacks(store), dispatchRemediationFn: remediationDispatcher(rs), retireSessionFn: routineSessionRetirer(store),
+    };
+    // Admission runs on every timer tick; neither Host lane can block the next minute.
+    const admission = reportRoutineTickErrors(rs.admitScheduledOccurrences(options));
+    scheduledStarts ??= runRoutineLane(() => rs.dispatchScheduledStarts(options), 'scheduled-starts').finally(() => { scheduledStarts = null; });
+    routineRetries ??= runRoutineLane(() => rs.retryPendingWork(options), 'retries').finally(() => { routineRetries = null; });
+    if (!waitForWork) return admission;
+    const [fresh, retries] = await Promise.all([scheduledStarts, routineRetries]);
+    return {
+      started: [...fresh.started, ...retries.started],
+      errors: [...admission.errors, ...fresh.errors, ...retries.errors],
+      skipped: [...admission.skipped, ...fresh.skipped, ...retries.skipped],
+      remediationsDispatched: retries.remediationsDispatched,
+    };
+  }
+
+  function assertFleetAdmin(actor, admin, op) {
+    if (!admin || (actor.allowedMachines?.length && !actor.allowedMachines.includes('*'))) {
+      throw new StateStoreError('forbidden', `${op} requires fleet-wide operator/admin authority`);
+    }
   }
 
   function assertOwnedOrAdmin(record, actor, admin, label) {
@@ -3374,16 +3410,12 @@ export function createControlPlane({
           break;
         }
         case 'routines.tick': {
-          if (!admin || (actor.allowedMachines?.length && !actor.allowedMachines.includes('*'))) {
-            throw new StateStoreError('forbidden', 'routines.tick requires fleet-wide operator/admin authority');
-          }
+          assertFleetAdmin(actor, admin, op);
           result = await tickRoutines();
           break;
         }
         case 'inbox.upsert': {
-          if (!admin || (actor.allowedMachines?.length && !actor.allowedMachines.includes('*'))) {
-            throw new StateStoreError('forbidden', 'inbox.upsert requires fleet-wide operator/admin authority');
-          }
+          assertFleetAdmin(actor, admin, op);
           result = routineStore(store).upsertInboxItem(params);
           break;
         }
@@ -3394,14 +3426,14 @@ export function createControlPlane({
           break;
         }
         case 'inbox.answerSteeringCard': {
-          if (!admin) throw new StateStoreError('forbidden', 'inbox.answerSteeringCard requires operator/admin authority');
+          assertFleetAdmin(actor, admin, op);
           const { cardId, actionId, text } = params;
           result = routineStore(store).answerSteeringCard({ cardId, actionId, text, answeredBy: actor.principal });
           emitChange('inbox.steering-card.answered', { cardId: result.cardId, threadId: result.threadId });
           break;
         }
         case 'inbox.advanceSteeringTriage': {
-          if (!admin) throw new StateStoreError('forbidden', 'inbox.advanceSteeringTriage requires operator/admin authority');
+          assertFleetAdmin(actor, admin, op);
           result = routineStore(store).advanceSteeringCardTriage(params.answeredCardId);
           break;
         }
