@@ -1345,9 +1345,17 @@ describe('Phase 9.1 Forum Threads, Typed Inputs, Execution Contracts, Mode Fenci
     const first = createGatewayHub({ stateStore: createGatewayStateStore(options), closeStateStore: true, verifyAuth: () => null });
     const socketClosed = hub => hub.close();
     t.after(() => socketClosed(first));
+    first.stateStore.upsertHost({ hostId: 'host', machineId: 'host' });
+    first.stateStore.upsertSession({ sessionId: 'active-session', machineId: 'host', metadata: { hostId: 'host' } });
+    const checkRestore = stateStore => createControlPlane({ stateStore, listLiveProviders: () => [] }).dispatch({
+      op: 'sessions.checkRestoreAuthority',
+      params: { sessionId: 'active-session', hostId: 'host' },
+    }, { principal: 'operator', roles: ['admin'] });
+    assert.equal((await checkRestore(first.stateStore)).result.allowed, true);
     const standby = createGatewayStateStore({ ...options, standby: true });
     try {
       assert.throws(() => standby.createBackup('standby', { forumStore: first.forumStore }), { code: 'standby-writer' });
+      assert.equal((await checkRestore(standby)).code, 'standby-writer');
     } finally {
       standby.close();
     }
@@ -1365,6 +1373,9 @@ describe('Phase 9.1 Forum Threads, Typed Inputs, Execution Contracts, Mode Fenci
     const rejectedStop = assert.rejects(stopping, { code: 'concurrent-writer' });
     confirmation.resolve(true);
     assert.equal(first.stateStore.standby, false);
+    next.stateStore.updateSessionStatus('active-session', { status: 'suspended' });
+    assert.equal(first.stateStore.getSession('active-session').status, 'active');
+    assert.equal((await checkRestore(first.stateStore)).code, 'concurrent-writer');
     assert.throws(() => first.forumStore.createThread({ title: 'Stale write' }), { code: 'concurrent-writer' });
     assert.throws(() => first.stateStore.createBackup('stale', { forumStore: first.forumStore }), { code: 'concurrent-writer' });
     await rejectedStop;

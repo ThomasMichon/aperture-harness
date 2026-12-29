@@ -1548,6 +1548,7 @@ export function createControlPlane({
             throw new StateStoreError('forbidden', 'Session is not active; use an authorized Gateway resume');
           }
           assertForumWorkerAuthority(sess.sessionId);
+          store.withWriterLease(check => check());
           result = { allowed: true };
           break;
         }
