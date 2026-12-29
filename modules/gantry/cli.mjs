@@ -475,11 +475,17 @@ export async function main(argv) {
       if (typeof flags.state === 'string' && flags.state.trim()) {
         tier1 = { backendKind: 'json', statePath: resolve(flags.state.trim()) };
       }
+      const artifactStoreDir = typeof flags['artifacts-dir'] === 'string' && flags['artifacts-dir'].trim() ? resolve(flags['artifacts-dir'].trim()) : null;
+      const wikiRepoDir = typeof flags['wiki-dir'] === 'string' && flags['wiki-dir'].trim() ? resolve(flags['wiki-dir'].trim()) : null;
+      const sessionLogDbPath = typeof flags['session-log-db'] === 'string' && flags['session-log-db'].trim() ? resolve(flags['session-log-db'].trim()) : null;
+      if (!tier1 && !artifactStoreDir && !wikiRepoDir && !sessionLogDbPath) {
+        throw new Error('gantry gateway backup requires at least one backup source (--state, --artifacts-dir, --wiki-dir, or --session-log-db)');
+      }
       const res = await createWholeSystemBackup({
         tier1,
-        artifactStoreDir: typeof flags['artifacts-dir'] === 'string' ? resolve(flags['artifacts-dir']) : null,
-        wikiRepoDir: typeof flags['wiki-dir'] === 'string' ? resolve(flags['wiki-dir']) : null,
-        sessionLogDbPath: typeof flags['session-log-db'] === 'string' ? resolve(flags['session-log-db']) : null,
+        artifactStoreDir,
+        wikiRepoDir,
+        sessionLogDbPath,
         authorityIncarnation: flags.incarnation ? Number(flags.incarnation) : 1,
         releaseVersion: typeof flags['release-version'] === 'string' ? flags['release-version'] : '0.0.0-dev',
         keyId,

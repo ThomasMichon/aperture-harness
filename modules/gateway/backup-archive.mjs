@@ -578,7 +578,8 @@ async function withRecoveryStateLock(recoveryStatePath, fn, { timeoutMs = 15_000
         if (RECOVERY_MUTEXES.get(absPath) === tail) RECOVERY_MUTEXES.delete(absPath);
         throw new Error(`Timed out acquiring recovery state lock "${lockPath}"`);
       }
-      Atomics.wait(RECOVERY_LOCK_SLEEP_BUF, 0, 0, 15);
+      // Yield asynchronously instead of blocking Node's event loop with Atomics.wait!
+      await new Promise(r => setTimeout(r, 15));
     }
   }
 
@@ -631,7 +632,6 @@ function collectSafeRelativeFiles(rootDir, { maxFiles = 20_000 } = {}) {
   const entries = [];
   const walk = (cur) => {
     for (const ent of readdirSync(cur, { withFileTypes: true })) {
-      if (entries.length >= maxFiles) break;
       const full = join(cur, ent.name);
       if (ent.isSymbolicLink()) continue;
       if (ent.isDirectory()) {
@@ -639,6 +639,9 @@ function collectSafeRelativeFiles(rootDir, { maxFiles = 20_000 } = {}) {
       } else if (ent.isFile()) {
         const rel = relative(absRoot, full).replace(/\\/gu, '/');
         if (!rel || rel.startsWith('..') || isAbsolute(rel)) continue;
+        if (entries.length >= maxFiles) {
+          throw new Error(`Session Logging tree "${absRoot}" exceeds maximum archive file limit (${maxFiles}); refusing silently truncated backup`);
+        }
         const buf = readFileSync(full);
         entries.push({
           relPath: rel,
@@ -1629,6 +1632,10 @@ export async function restoreWholeSystemBackup({
       stagedPublications.push({ stagePath: tier1Stage, targetPath: tier1Out });
       restoredPaths.tier1Path = tier1Out;
     } else if (manifest.tier1.backendKind === 'sqlite') {
+      const sqliteSchemaVer = Number(manifest.tier1.schemaVersion ?? 1);
+      if (!Number.isInteger(sqliteSchemaVer) || sqliteSchemaVer < 1 || sqliteSchemaVer > 1) {
+        throw new Error(`Unsupported Tier 1 SQLite schemaVersion ${String(manifest.tier1.schemaVersion)} (supported <= 1)`);
+      }
       const tier1Out = join(absTarget, 'gateway-state.sqlite');
       const tier1Stage = join(absTarget, `.restore-t1-${randomBytes(4).toString('hex')}.sqlite`);
       stagedPublications.push({
@@ -1652,33 +1659,15 @@ export async function restoreWholeSystemBackup({
       trackedDiskAssets.push(...sqliteSafe.trackedDiskAssets);
       restoredPaths.tier1Path = tier1Out;
     } else if (manifest.tier1.backendKind === 'postgres') {
+      const pgSchemaVer = Number(manifest.tier1.schemaVersion ?? 1);
+      if (!Number.isInteger(pgSchemaVer) || pgSchemaVer < 1 || pgSchemaVer > 1) {
+        throw new Error(`Unsupported Tier 1 PostgreSQL schemaVersion ${String(manifest.tier1.schemaVersion)} (supported <= 1)`);
+      }
       if (typeof pgRestoreFn !== 'function') {
         throw new Error('Restoring a PostgreSQL Tier 1 backup requires pgRestoreFn(dumpBuffer, { freshAuthorityIncarnation, recoveryEpochId, authorityIdentity }) returning safe-start recovery inventory');
       }
-      const pgSafe = await pgRestoreFn(t1Bytes, {
-        freshAuthorityIncarnation,
-        recoveryEpochId,
-        authorityIdentity,
-        coalesceMissedTicks,
-        maxCoalescedTicks,
-        nowMs,
-      });
-      if (
-        !pgSafe
-        || typeof pgSafe !== 'object'
-        || !Array.isArray(pgSafe.pausedRoutines)
-        || !Array.isArray(pgSafe.pausedAutopilotItems)
-        || !Array.isArray(pgSafe.externalRefs)
-        || !Array.isArray(pgSafe.diskAssets)
-      ) {
-        throw new Error(
-          'PostgreSQL pgRestoreFn must return an explicit safe-start inventory object with arrays: pausedRoutines, pausedAutopilotItems, externalRefs, diskAssets',
-        );
-      }
-      pausedRoutines.push(...pgSafe.pausedRoutines);
-      pausedAutopilotItems.push(...pgSafe.pausedAutopilotItems);
-      openExternalRefs.push(...pgSafe.externalRefs);
-      trackedDiskAssets.push(...pgSafe.diskAssets);
+      // Defer invoking external PostgreSQL restore until ALL filesystem tiers (Tier 2, Tier 3, Session Logging)
+      // have been staged and validated so a late validation error never mutates PostgreSQL!
       restoredPaths.tier1Path = 'postgres://restored';
     }
   }
@@ -1881,24 +1870,61 @@ export async function restoreWholeSystemBackup({
           manifestSessionLog: { ...manifest.sessionLogging, retentionDays: effectiveRetentionDays },
           nowMs,
         });
+        // Collect surviving blob hashes from the filtered catalog so expired or tombstoned text blobs
+        // are NEVER restored into the active blobs directory!
+        let permittedBlobHashes = null;
+        if ((manifest.sessionLogging.blobs || []).length > 0) {
+          const slDbCheck = new DatabaseSync(slStage, { readOnly: true });
+          try {
+            const hasEvents = Boolean(slDbCheck.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='events'").get());
+            if (hasEvents) {
+              const cols = slDbCheck.prepare('PRAGMA table_info(events)').all().map(c => c.name);
+              if (cols.includes('blob_hash')) {
+                const rows = slDbCheck.prepare('SELECT DISTINCT blob_hash FROM events WHERE blob_hash IS NOT NULL').all();
+                permittedBlobHashes = new Set(rows.map(r => String(r.blob_hash)));
+              }
+            }
+          } finally {
+            slDbCheck.close();
+          }
+        }
         stagedPublications.push({
           stagePath: slStage,
           targetPath: slOut,
           sidecarTargets: [`${slOut}-wal`, `${slOut}-shm`],
         });
         restoredPaths.sessionLogDbPath = slOut;
-        const blobsStage = stageSafeFileTree(manifest.sessionLogging.blobs, payloads.sessionLogBlobsB64 || {}, 'sl-blobs');
-        if (blobsStage) {
-          const blobsOut = join(absTarget, 'blobs');
-          stagedPublications.push({ stagePath: blobsStage, targetPath: blobsOut, isDir: true });
-          restoredPaths.sessionLogBlobDir = blobsOut;
+
+        // Filter blobs against surviving catalog references; if deletion purged events and blobs cannot
+        // be matched by hash, quarantine those blobs rather than restoring deleted text!
+        const purgedCount = (sessionLogPolicyResult?.purgedExpired || 0) + (sessionLogPolicyResult?.purgedTombstoned || 0);
+        const rawBlobsMeta = Array.isArray(manifest.sessionLogging.blobs) ? manifest.sessionLogging.blobs : [];
+        let filteredBlobsMeta = rawBlobsMeta;
+        if (rawBlobsMeta.length > 0) {
+          if (permittedBlobHashes !== null) {
+            filteredBlobsMeta = rawBlobsMeta.filter(b => {
+              const base = String(b.relPath || '').split('/').pop() || '';
+              const stem = base.replace(/\.(?:zst|json|bin)$/iu, '');
+              return permittedBlobHashes.has(base) || permittedBlobHashes.has(stem) || permittedBlobHashes.has(b.sha256);
+            });
+          } else if (purgedCount > 0) {
+            filteredBlobsMeta = [];
+          }
         }
-        const cursorsStage = stageSafeFileTree(manifest.sessionLogging.cursors, payloads.sessionLogCursorsB64 || {}, 'sl-cursors');
-        if (cursorsStage) {
-          const cursorsOut = join(absTarget, 'cursors');
-          stagedPublications.push({ stagePath: cursorsStage, targetPath: cursorsOut, isDir: true });
-          restoredPaths.sessionLogCursorDir = cursorsOut;
-        }
+        // Always stage a replacement directory (even when empty!) so `allowOverwrite` cleanly replaces
+        // any prior `blobs/` and `cursors/` directories instead of leaving stale files active!
+        const blobsStage = stageSafeFileTree(filteredBlobsMeta, payloads.sessionLogBlobsB64 || {}, 'sl-blobs')
+          || (() => { const d = join(absTarget, `.restore-sl-blobs-${randomBytes(4).toString('hex')}`); ensurePrivateDir(d); return d; })();
+        const blobsOut = join(absTarget, 'blobs');
+        stagedPublications.push({ stagePath: blobsStage, targetPath: blobsOut, isDir: true });
+        restoredPaths.sessionLogBlobDir = blobsOut;
+
+        const rawCursorsMeta = Array.isArray(manifest.sessionLogging.cursors) ? manifest.sessionLogging.cursors : [];
+        const cursorsStage = stageSafeFileTree(rawCursorsMeta, payloads.sessionLogCursorsB64 || {}, 'sl-cursors')
+          || (() => { const d = join(absTarget, `.restore-sl-cursors-${randomBytes(4).toString('hex')}`); ensurePrivateDir(d); return d; })();
+        const cursorsOut = join(absTarget, 'cursors');
+        stagedPublications.push({ stagePath: cursorsStage, targetPath: cursorsOut, isDir: true });
+        restoredPaths.sessionLogCursorDir = cursorsOut;
       } else {
         try { rmSync(slStage, { force: true }); } catch {}
       }
@@ -1910,7 +1936,8 @@ export async function restoreWholeSystemBackup({
       stagedPublications.push({
         stagePath: quarantineStage,
         targetPath: quarantinePath,
-        retireTargets: [slOut, `${slOut}-wal`, `${slOut}-shm`],
+        // Retire active catalog AND managed blobs/cursors trees when Session Logging is quarantined!
+        retireTargets: [slOut, `${slOut}-wal`, `${slOut}-shm`, join(absTarget, 'blobs'), join(absTarget, 'cursors')],
       });
       sessionLogQuarantined = true;
       restoredPaths.quarantinedSessionLogPath = quarantinePath;
@@ -1919,6 +1946,39 @@ export async function restoreWholeSystemBackup({
         reason: quarantineReason,
       };
     }
+  }
+
+  // Execute deferred PostgreSQL Tier 1 restore ONLY now that ALL filesystem tiers (Tier 2, Tier 3,
+  // Session Logging) have been completely staged and validated!
+  if (manifest.tier1 && manifest.tier1.backendKind === 'postgres') {
+    const t1Bytes = Buffer.from(payloads.tier1B64, 'base64');
+    const pgSafe = await pgRestoreFn(t1Bytes, {
+      freshAuthorityIncarnation,
+      recoveryEpochId,
+      authorityIdentity,
+      coalesceMissedTicks,
+      maxCoalescedTicks,
+      nowMs,
+    });
+    if (
+      !pgSafe
+      || typeof pgSafe !== 'object'
+      || !Array.isArray(pgSafe.pausedRoutines)
+      || !Array.isArray(pgSafe.pausedAutopilotItems)
+      || !Array.isArray(pgSafe.externalRefs)
+      || !Array.isArray(pgSafe.diskAssets)
+    ) {
+      if (typeof pgSafe?.rollback === 'function') {
+        try { await pgSafe.rollback(); } catch {}
+      }
+      throw new Error(
+        'PostgreSQL pgRestoreFn must return an explicit safe-start inventory object with arrays: pausedRoutines, pausedAutopilotItems, externalRefs, diskAssets',
+      );
+    }
+    pausedRoutines.push(...pgSafe.pausedRoutines);
+    pausedAutopilotItems.push(...pgSafe.pausedAutopilotItems);
+    openExternalRefs.push(...pgSafe.externalRefs);
+    trackedDiskAssets.push(...pgSafe.diskAssets);
   }
 
   // 6. Stage durable Safe-Start Recovery Banner / Steering Card state, then publish ALL staged tiers
@@ -1975,9 +2035,19 @@ export async function restoreWholeSystemBackup({
   restoredPaths.recoveryStatePath = recoveryPath;
 
   // Recoverable all-or-nothing publication commit across every staged tier and recovery-state file!
+  // Persist a crash-recovery transition journal BEFORE swapping targets and unlink it ONLY after
+  // every target has published cleanly so an interrupted restore is detectable and recoverable.
   const swapTag = randomBytes(4).toString('hex');
+  const transitionJournalPath = join(absTarget, '.restore-transition.json');
   const movedBackups = []; // { targetPath, backupPath }
   const publishedTargets = []; // { targetPath, stagePath }
+  writeFilePrivateAtomic(transitionJournalPath, JSON.stringify({
+    status: 'committing',
+    swapTag,
+    archiveId: manifest.archiveId,
+    startedAt: new Date(nowMs).toISOString(),
+    targets: stagedPublications.map(p => p.targetPath),
+  }, null, 2));
   try {
     for (let i = 0; i < stagedPublications.length; i++) {
       const pub = stagedPublications[i];
@@ -1996,6 +2066,7 @@ export async function restoreWholeSystemBackup({
       renameSync(pub.stagePath, pub.targetPath);
       publishedTargets.push({ targetPath: pub.targetPath, stagePath: pub.stagePath });
     }
+    try { rmSync(transitionJournalPath, { force: true }); } catch {}
     for (const m of movedBackups) {
       try { rmSync(m.backupPath, { recursive: true, force: true }); } catch {}
     }
@@ -2011,6 +2082,7 @@ export async function restoreWholeSystemBackup({
         }
       } catch {}
     }
+    try { rmSync(transitionJournalPath, { force: true }); } catch {}
     throw commitErr;
   }
 
@@ -2246,6 +2318,30 @@ export async function resumeRestoredAutonomy({
       `Cannot resume unattended autonomy: ${remainingDeltas.length} unresolved post-backup delta(s) require triage or explicit operatorOverrides (${remainingDeltas.map(d => d.deltaId).join(', ')})`,
     );
   }
+  const transitionMarker = join(dirname(absPath), '.restore-transition.json');
+  if (existsSync(transitionMarker)) {
+    throw new Error(`Cannot resume restored autonomy: incomplete restore transition journal "${transitionMarker}" detected`);
+  }
+
+  // Pre-stage the resumed recovery-state JSON on disk BEFORE mutating Tier 1 so ENOSPC or permission
+  // failures abort BEFORE any task/routine becomes claimable!
+  const resumedAtIso = new Date(nowMs).toISOString();
+  const nextRecoveryState = {
+    ...state,
+    unattendedAutonomyPaused: false,
+    mode: 'active',
+    recoveryRevision: startRevision + 1,
+    resumedAt: resumedAtIso,
+    operatorOverrides: [...new Set([...(state.operatorOverrides || []), ...overrideSet])],
+    steeringCard: {
+      ...(state.steeringCard || {}),
+      status: 'resumed',
+      resumedAt: resumedAtIso,
+    },
+  };
+  const stagedRecoveryPath = `${absPath}.resume-${randomBytes(4).toString('hex')}.tmp`;
+  writeFilePrivateAtomic(stagedRecoveryPath, JSON.stringify(nextRecoveryState, null, 2));
+  try {
 
   // Transition eligible restored Tier 1 routines & tasks out of `paused-for-recovery` while keeping
   // already-merged or closed PR tasks skipped and applying missed-tick policy through resume time!
@@ -2400,26 +2496,20 @@ export async function resumeRestoredAutonomy({
   if (latestRevBeforePublish !== startRevision) {
     throw new Error(`Resume conflict: recoveryRevision changed concurrently (${startRevision} -> ${latestRevBeforePublish}); retry resume`);
   }
-  state.unattendedAutonomyPaused = false;
-  state.mode = 'active';
-  state.recoveryRevision = startRevision + 1;
-  state.resumedAt = new Date(nowMs).toISOString();
-  state.operatorOverrides = [...new Set([...(state.operatorOverrides || []), ...overrideSet])];
-  state.steeringCard = {
-    ...(state.steeringCard || {}),
-    status: 'resumed',
-    resumedAt: state.resumedAt,
-  };
-  writeFilePrivateAtomic(absPath, JSON.stringify(state, null, 2));
+  renameSync(stagedRecoveryPath, absPath);
   return {
     resumed: true,
-    authorityIncarnation: state.freshAuthorityIncarnation,
-    resumedAt: state.resumedAt,
+    authorityIncarnation: nextRecoveryState.freshAuthorityIncarnation,
+    resumedAt: nextRecoveryState.resumedAt,
     unpausedRoutines,
     unpausedTasks,
     skippedMergedTasks,
-    overriddenDeltas: state.operatorOverrides,
-    recoveryState: state,
+    overriddenDeltas: nextRecoveryState.operatorOverrides,
+    recoveryState: nextRecoveryState,
   };
+  } catch (err) {
+    try { if (existsSync(stagedRecoveryPath)) rmSync(stagedRecoveryPath, { force: true }); } catch {}
+    throw err;
+  }
   });
 }
