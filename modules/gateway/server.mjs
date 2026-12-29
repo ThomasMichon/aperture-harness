@@ -362,6 +362,16 @@ export function createGatewayHub({
     }
   };
   configureAgendaDeadlines();
+  let closing = false;
+
+  async function reconcileAgendaContinuations() {
+    if (closing || !controlPlane || activeStateStore.closed || activeStateStore.standby || activeStateStore.readOnly) return;
+    try {
+      await activeAgendaScheduler?.reconcilePendingResumes?.(controlPlane.suspendOrphanedAgendaWorker);
+    } catch (error) {
+      if (error.code !== 'concurrent-writer') reportStateError(error, { store: 'agenda', op: 'resume-reconcile' });
+    }
+  }
 
   function reportStateError(err, ctx) {
     if (err?.code === 'standby-writer') return;
@@ -724,6 +734,9 @@ export function createGatewayHub({
             conn.regIds.add(registrationId);
             syncMachinePresence(machineId);
             conn.sendFrame(encodeControl({ op: 'register-ok', reqId: msg.reqId ?? null, registrationId, service, role, generation }));
+            if (registrations.get(registrationId).capabilities.includes('ahp-host-control/1')) {
+              void reconcileAgendaContinuations();
+            }
           } catch (err) {
             conn.sendFrame(encodeControl({ op: 'register-err', reqId: msg.reqId ?? null, code: 'invalid-register', message: err.message }));
           }
@@ -1413,6 +1426,7 @@ export function createGatewayHub({
   // Evict dead/half-open connections promptly (teardown + destroy socket).
   const sweepTimer = setInterval(() => {
     openAgendaIfWritable();
+    void reconcileAgendaContinuations();
     const now = Date.now();
     for (const conn of [...connections.values()]) {
       if (now - conn.lastSeenMs > heartbeatTimeoutMs) {
@@ -1451,6 +1465,7 @@ export function createGatewayHub({
     stateStore: activeStateStore,
     artifactStore: activeArtifactStore,
     get agendaScheduler() { return activeAgendaScheduler; },
+    reconcileAgendaContinuations,
     reconcileLivePresence,
     listProviders,
     attachStdio(readable, writable) {
@@ -1477,6 +1492,7 @@ export function createGatewayHub({
       });
     },
     close() {
+      closing = true;
       clearInterval(sweepTimer);
       stopAgendaDeadlines?.();
       if (browserAuthHandler) {

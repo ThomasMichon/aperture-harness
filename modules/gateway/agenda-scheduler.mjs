@@ -183,6 +183,8 @@ function initializeDatabase(db, dbPath, nowMs, fleetBudgetUsd, fleetSoftBudgetUs
       state TEXT NOT NULL,
       result_json TEXT NOT NULL
     );
+    CREATE INDEX IF NOT EXISTS idx_dispatch_pending_assignment
+      ON dispatch_receipts(json_extract(result_json, '$.dispatched.item.assignmentId')) WHERE state = 'pending';
   `);
 
   if (!db.prepare("PRAGMA table_info('wake_dedup')").all().some(column => column.name === 'accepted')) {
@@ -255,6 +257,7 @@ export function openAgendaScheduler(dbPath, {
   let deadlineTimer = null;
   let deadlineStop = null;
   let deadlineSweep = false;
+  let reconcilingResumes = false;
   let closed = false;
   const emit = (type, detail = {}) => {
     if (typeof onEvent === 'function') {
@@ -797,7 +800,8 @@ export function openAgendaScheduler(dbPath, {
     const pick = selectEligibleWorker(item, workers, author);
     if (pick.pauseSelfDispatch) return { reason: pick.reason, status: 'paused-missing-provenance' };
     if (!pick.worker) return { reason: pick.reason };
-    if (continuing && item.excludeAuthor && !isDeepStrictEqual(item.assignedReviewerIdentity, workerIdentity(pick.worker))) {
+    if (continuing && item.excludeAuthor && (!isDeepStrictEqual(item.assignedReviewerIdentity, workerIdentity(pick.worker))
+      || (item.assignedReviewerOwner && item.assignedReviewerOwner !== pick.worker.owner))) {
       return { reason: 'reviewer-identity-changed' };
     }
     if (running.length >= maxPoolWorkers) return { reason: 'pool-concurrency-full' };
@@ -865,7 +869,16 @@ export function openAgendaScheduler(dbPath, {
     return { item: runningItem, worker, reservationId, softLimitExceeded: budget.softLimitExceeded, softAlerts: budget.softAlerts };
   }
 
-  function suspendAssignment(item) {
+  function failPendingResumeReceipt(item, error) {
+    if (!item.resumePending) return;
+    db.prepare(`
+      UPDATE dispatch_receipts SET state = 'failed', result_json = ?
+      WHERE state = 'pending' AND json_extract(result_json, '$.dispatched.item.assignmentId') = ?
+    `).run(JSON.stringify({ code: error?.code ?? 'resume-unconfirmed',
+      message: error?.message ?? 'Agenda continuation did not complete; use a new dispatch key' }), item.assignmentId);
+  }
+
+  function suspendAssignment(item, error) {
     const current = getItem(item.itemId);
     if (!sameExecution(current, item)) return false;
     db.prepare('DELETE FROM venue_locks WHERE item_id = ?').run(item.itemId);
@@ -874,6 +887,7 @@ export function openAgendaScheduler(dbPath, {
       nonLlmActiveMs: isNonLlm(current) ? elapsedMs(current, nowMs()) : 0,
       activeSinceMs: null, updatedAt: currentIso(),
     });
+    failPendingResumeReceipt(current, error);
     return true;
   }
 
@@ -890,6 +904,28 @@ export function openAgendaScheduler(dbPath, {
     return dispatched;
   }
 
+  function checkResumedReview(item, options) {
+    if (!item.excludeAuthor) return;
+    const author = (options.resolveAuthor ?? savedAuthor)(item);
+    if (!isDeepStrictEqual(item.assignedAuthorProvenance, author)) {
+      throw makeError('author-provenance-changed', 'Review author provenance changed while resuming');
+    }
+    const candidate = options.availableWorkers?.find(worker =>
+      (typeof worker === 'string' ? worker : worker?.workerId) === item.workerId);
+    const reviewer = options.resolveWorker ? options.resolveWorker(candidate ?? item.workerId) : candidate;
+    if (!reviewer || reviewer.workerId !== item.workerId || (reviewer.status && reviewer.status !== 'active')
+      || !isDeepStrictEqual(item.assignedReviewerIdentity, workerIdentity(reviewer))
+      || (item.assignedReviewerOwner && item.assignedReviewerOwner !== reviewer.owner)
+      || !selectEligibleWorker(item, [reviewer], author).worker) {
+      throw makeError('reviewer-identity-changed', 'Review worker no longer matches its assigned independent identity');
+    }
+  }
+
+  async function confirmResumeSuspended(item, suspendWorkerFn, fence, error) {
+    await callWorker(suspendWorkerFn, item, 'resume-recovery', 'suspend-unconfirmed', fence);
+    return transaction(() => suspendAssignment(item, error), fence);
+  }
+
   async function resumeDispatch(dispatched, options, fence, receipt = null) {
     const { item } = dispatched;
     transitions.set(item.itemId, item.workerId);
@@ -897,7 +933,10 @@ export function openAgendaScheduler(dbPath, {
       await callWorker(options.resumeWorkerFn, item, 'agenda-continuation', 'resume-unconfirmed', fence);
       transaction(() => {
         const current = getItem(item.itemId);
-        if (!sameExecution(current, item)) throw makeError('execution-changed', 'Agenda execution changed while resuming');
+        if (!sameExecution(current, item) || !current.resumePending) {
+          throw makeError('execution-changed', 'Agenda execution changed while resuming');
+        }
+        checkResumedReview(current, options);
         if (!hasReservation(current.itemId, current.activeReservationId)) {
           throw makeError('reservation-lost', 'Agenda continuation no longer owns its budget reservation');
         }
@@ -912,23 +951,44 @@ export function openAgendaScheduler(dbPath, {
     } catch (err) {
       // A lost resume acknowledgement is not proof the session is still suspended.
       try {
-        await callWorker(options.suspendWorkerFn, item, 'resume-recovery', 'suspend-unconfirmed', fence);
-        transaction(() => suspendAssignment(item), fence);
+        await confirmResumeSuspended(item, options.suspendWorkerFn, fence, err);
       } catch {
         emit('agenda.resume.unconfirmed', { itemId: item.itemId, workerId: item.workerId });
-      }
-      if (receipt) {
-        try {
-          transaction(() => saveDispatchReceipt(receipt, 'failed', { code: err.code ?? 'resume-unconfirmed', message: err.message }), fence);
-        } catch {
-          // A successor keeps the original pending receipt fenced rather than dispatching a second item.
-        }
       }
       throw err;
     } finally {
       transitions.delete(item.itemId);
       armDeadline();
     }
+  }
+
+  async function reconcilePendingResumes(suspendWorkerFn) {
+    if (closed || reconcilingResumes || !suspendWorkerFn) return [];
+    reconcilingResumes = true;
+    const recovered = [];
+    try {
+      const fence = captureWriterFence();
+      for (const item of listItems({ status: 'running' })) {
+        if (closed || !item.resumePending || transitions.has(item.itemId)) continue;
+        const current = getItem(item.itemId);
+        if (!sameExecution(current, item) || !current.resumePending) continue;
+        transitions.set(item.itemId, item.workerId);
+        try {
+          if (await confirmResumeSuspended(item, suspendWorkerFn, fence)) {
+            recovered.push(item.itemId);
+            emit('agenda.resume.reconciled', { itemId: item.itemId, workerId: item.workerId });
+          }
+        } catch (error) {
+          emit('agenda.resume.unconfirmed', { itemId: item.itemId, workerId: item.workerId, code: error.code });
+        } finally {
+          transitions.delete(item.itemId);
+        }
+      }
+    } finally {
+      reconcilingResumes = false;
+      armDeadline();
+    }
+    return recovered;
   }
 
   function saveDispatchReceipt(receipt, state, result) {
@@ -1085,6 +1145,7 @@ export function openAgendaScheduler(dbPath, {
     db.prepare('DELETE FROM venue_locks WHERE item_id = ?').run(item.itemId);
     const settlement = item.activeReservationId
       ? settleReservation({ reservationId: item.activeReservationId, actualCostUsd, outcome }) : null;
+    failPendingResumeReceipt(item);
     const updated = saveItem({
       ...item, status, workerId: null, activeReservationId: null, activeSinceMs: null, resumePending: false,
       completedWorkerId: item.workerId,
@@ -1211,7 +1272,7 @@ export function openAgendaScheduler(dbPath, {
     let retry = false;
     try {
       for (const item of listItems({ status: 'running' })) {
-        if (closed || transitions.has(item.itemId) || !isNonLlm(item) || elapsedMs(item, nowMs()) < maxWallClockMs
+        if (closed || item.resumePending || transitions.has(item.itemId) || !isNonLlm(item) || elapsedMs(item, nowMs()) < maxWallClockMs
           || !sameExecution(getItem(item.itemId), item)) continue;
         transitions.set(item.itemId, item.workerId);
         try {
@@ -1241,7 +1302,7 @@ export function openAgendaScheduler(dbPath, {
     clearTimeout(deadlineTimer);
     if (closed || !deadlineStop || deadlineSweep) return;
     const now = nowMs();
-    const remaining = listItems({ status: 'running' }).filter(item => isNonLlm(item) && !transitions.has(item.itemId))
+    const remaining = listItems({ status: 'running' }).filter(item => !item.resumePending && isNonLlm(item) && !transitions.has(item.itemId))
       .reduce((min, item) => Math.min(min, maxWallClockMs - elapsedMs(item, now)), Infinity);
     if (!Number.isFinite(remaining)) return;
     const delay = Math.min(2_147_483_647, Math.max(minDelayMs, remaining));
@@ -1308,6 +1369,7 @@ export function openAgendaScheduler(dbPath, {
     evaluateParentCompletion,
     acceptReviewEvidence,
     dispatchNext,
+    reconcilePendingResumes,
     requestPreempt,
     completeItem,
     configureDeadlineStop,

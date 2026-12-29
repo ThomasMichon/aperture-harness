@@ -16,7 +16,7 @@ import { createGatewayConnector } from '../modules/gateway/connector.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
 import { createGatewayStateClient } from '../modules/gateway/state-client.mjs';
 import { dispatchStateRpc } from '../modules/gateway/state-service.mjs';
-import { createGatewayStateStore, restoreGatewayStateBackup } from '../modules/gateway/state-store.mjs';
+import { createGatewayStateStore, restoreGatewayStateBackup, StateStoreError } from '../modules/gateway/state-store.mjs';
 
 const worker = workerId => ({ workerId });
 const asWorker = (...ids) => ({ availableWorkers: ids.map(worker) });
@@ -1120,6 +1120,137 @@ describe('Phase 9.2 Deterministic Global Agenda DAG Scheduler & Pre-Dispatch Bud
     assert.equal(confirmed.result.dispatched.reservationId, assignment.reservationId);
     assert.equal(confirmed.result.dispatched.item.resumePending, false);
     assert.equal(attached, true);
+  });
+
+  test('Review continuation rechecks trusted author and reviewer after Host resume', async t => {
+    const store = createGatewayStateStore();
+    const sched = openAgendaScheduler(':memory:');
+    t.after(() => { sched.close(); store.close(); });
+    const actor = { principal: 'operator', roles: ['admin'] };
+    store.upsertHost({ hostId: 'host', machineId: 'host', service: 'ahp-host', owner: actor.principal });
+    for (const sessionId of ['author', 'reviewer']) {
+      store.upsertSession({ sessionId, owner: actor.principal, machineId: 'host', metadata: { hostId: 'host' } });
+    }
+    const authorFact = { threadId: 'review', lineageId: 'author-lineage', prHeadSha: head };
+    const authorRevision = fact => store.updateSessionStatus('author', { status: 'active', agendaProvenance: fact });
+    const reviewerRevision = lineageId => store.updateSessionStatus('reviewer', { status: 'suspended', agendaProvenance: { lineageId } });
+    authorRevision(authorFact);
+    store.updateSessionStatus('reviewer', { status: 'active', agendaProvenance: { lineageId: 'reviewer-lineage' } });
+    let duringResume = () => {};
+    let stops = 0;
+    const api = createControlPlane({
+      stateStore: store, getAgendaScheduler: () => sched,
+      ...agendaProviders(req => {
+        if (req.op === 'session.resume') {
+          duringResume();
+          return { ok: true, resumed: true };
+        }
+        assert.equal(req.op, 'session.suspend');
+        stops += 1;
+        return { ok: true, suspended: true };
+      }),
+    });
+    const call = (op, params) => api.dispatch({ op, params }, actor);
+    const next = idempotencyKey => call('agenda.dispatchNext', { availableWorkerIds: ['reviewer'], idempotencyKey });
+    const contract = { requiredVenueLocks: ['shared'] };
+    assert.equal((await call('agenda.admit', { itemId: 'review', threadId: 'review', excludeAuthor: true, authorSessionId: 'author', ...contract })).ok, true);
+    const original = (await next('first')).result.dispatched;
+    admit(sched, 'preempting', contract);
+    await sched.requestPreempt({ itemId: 'preempting', ...asWorker('spare'), suspendWorkerFn: async () => true });
+    sched.completeItem(resultFor(sched, 'preempting'));
+    reviewerRevision('reviewer-lineage');
+
+    duringResume = () => reviewerRevision('author-lineage');
+    assert.equal((await next('reviewer-drift')).code, 'reviewer-identity-changed');
+    assert.equal(sched.getItem('review').status, 'suspended');
+    assert.equal((await next('reviewer-drift')).code, 'reviewer-identity-changed');
+    reviewerRevision('reviewer-lineage');
+    duringResume = () => authorRevision({ ...authorFact, prHeadSha: nextHead });
+    assert.equal((await next('author-drift')).code, 'author-provenance-changed');
+    assert.equal(stops, 2);
+    assert.equal(sched.getItem('review').activeReservationId, original.reservationId);
+    authorRevision(authorFact);
+    duringResume = () => {};
+    assert.equal((await next('confirmed')).result.dispatched.item.resumePending, false);
+  });
+
+  test('[os-boundary] Successor Hub suspends an orphaned continuation before allowing a new attempt', { timeout: 12_000 }, async t => {
+    let newStore;
+    let old;
+    let newHub;
+    let newAgenda;
+    let connector;
+    t.after(async () => {
+      await connector?.close();
+      old?.close();
+      await newHub?.close();
+      newAgenda?.close();
+      newStore?.close();
+    });
+    const dbPath = join(scratch(t), 'agenda.sqlite');
+    const token = 'fixture-token';
+    const verifyAuth = createStaticTokenVerifier({ [token]: { principal: 'operator', roles: ['admin'] } });
+    let oldWriter = true;
+    const assertOldWriter = () => {
+      if (!oldWriter) throw new StateStoreError('concurrent-writer', 'Writer lease expired');
+    };
+    const oldFence = { id: 'old-writer', assert: assertOldWriter, run: fn => { assertOldWriter(); return fn(); } };
+    old = openAgendaScheduler(dbPath, { captureWriterFence: () => oldFence });
+    const contract = { requiredVenueLocks: ['shared'] };
+    admit(old, 'original', contract);
+    const assignment = old.dispatchNext(asWorker('worker')).dispatched;
+    admit(old, 'replacement', contract);
+    await old.requestPreempt({ itemId: 'replacement', ...asWorker('spare'), suspendWorkerFn: async () => true });
+    old.completeItem(resultFor(old, 'replacement'));
+    const lost = Promise.withResolvers();
+    const dispatchOptions = { ...asWorker('worker'), idempotencyKey: 'orphan', resumeWorkerFn: () => lost.promise };
+    const waiting = assert.rejects(old.dispatchNext(dispatchOptions), { code: 'concurrent-writer' });
+    const lostAssignment = old.getItem('original').assignmentId;
+    oldWriter = false;
+    newStore = createGatewayStateStore();
+    newStore.upsertHost({ hostId: 'host', machineId: 'host', service: 'ahp-host', owner: 'operator', metadata: { controlService: 'ahp-host-control' } });
+    newStore.upsertSession({ sessionId: 'worker', machineId: 'host', owner: 'operator', metadata: { hostId: 'host' } });
+    const reconciled = Promise.withResolvers();
+    newAgenda = openAgendaScheduler(dbPath, {
+      captureWriterFence: newStore.captureWriterFence,
+      onEvent: ev => { if (ev.type === 'agenda.resume.reconciled') reconciled.resolve(ev); },
+    });
+    newHub = createGatewayHub({ stateStore: newStore, agendaScheduler: newAgenda, verifyAuth });
+    lost.resolve(true);
+    await waiting;
+    await newHub.reconcileAgendaContinuations();
+    assert.equal(newAgenda.dispatchNext(dispatchOptions).reason, 'dispatch-in-progress');
+    admit(newAgenda, 'contender', contract);
+    assert.equal(newAgenda.dispatchNext(asWorker('different')).dispatched, null);
+    assert.equal(newAgenda.getItem('original').resumePending, true);
+    const address = await newHub.listen(0, '127.0.0.1');
+    connector = createGatewayConnector({
+      machineId: 'host', endpoints: [`ws://127.0.0.1:${address.port}/gw`], auth: { scheme: 'bearer', token },
+    });
+    await connector.start();
+    await connector.registerProvider({
+      service: 'ahp-host-control', role: 'provider', capabilities: ['ahp-host-control/1'],
+      onStream(stream) {
+        stream.onData(chunk => {
+          const req = JSON.parse(chunk.toString('utf8'));
+          assert.equal(req.op, 'session.suspend');
+          assert.equal(req.sessionId, 'worker');
+          stream.write(Buffer.from(`${JSON.stringify({ ok: true, suspended: true })}\n`));
+        });
+        return { ok: true };
+      },
+    });
+    assert.equal((await reconciled.promise).itemId, 'original');
+    assert.throws(() => newAgenda.dispatchNext(dispatchOptions), { code: 'resume-unconfirmed' });
+    assert.equal(newStore.getSession('worker').status, 'suspended');
+    const suspended = newAgenda.getItem('original');
+    assert.equal(suspended.status, 'suspended');
+    assert.equal(suspended.resumePending, false);
+    assert.equal(suspended.activeReservationId, assignment.reservationId);
+    assert.equal(newAgenda.getAccountedSpendUsd('threadLineage', 'original'), 1);
+    const resumed = await newAgenda.dispatchNext({ ...dispatchOptions, idempotencyKey: 'retry', resumeWorkerFn: async () => true });
+    assert.equal(resumed.dispatched.reservationId, assignment.reservationId);
+    assert.notEqual(resumed.dispatched.item.assignmentId, lostAssignment);
   });
 
   test('Autopilot backpressure counts blocked, paused and suspended obligations, but not terminal work', async t => {

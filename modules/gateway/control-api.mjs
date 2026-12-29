@@ -1035,7 +1035,7 @@ export function createControlPlane({
     return { sess, hostRec, hostControlService };
   }
 
-  const deadlineLifecycleAuthority = Symbol('agenda-deadline-lifecycle');
+  const agendaLifecycleAuthority = Symbol('agenda-lifecycle');
 
   function agendaWorker(store, sessionId) {
     if (typeof sessionId !== 'string' || !sessionId.trim()) return null;
@@ -1144,7 +1144,7 @@ export function createControlPlane({
         throw new StateStoreError('invalid-input', 'Control request params must be a JSON object');
       }
 
-      const admin = (op === 'sessions.stop' || op === 'sessions.close') && authority === deadlineLifecycleAuthority
+      const admin = (op === 'sessions.stop' || op === 'sessions.close') && authority === agendaLifecycleAuthority
         ? true : authorizeControlRequest({ op, actor }).admin;
       const store = requireStore();
       let result;
@@ -4047,13 +4047,15 @@ export function createControlPlane({
   return {
     operations: CONTROL_OPERATIONS,
     dispatch,
+    suspendOrphanedAgendaWorker: worker =>
+      stopAgendaWorker(requireStore(), { principal: 'gateway-agenda' }, worker, agendaLifecycleAuthority),
     stopExpiredAgendaWorker: async worker => {
       const store = requireStore();
       const actor = { principal: 'gateway-agenda' };
       if (store.getSession(worker.workerId)?.status !== 'closed') {
-        await stopAgendaWorker(store, actor, worker, deadlineLifecycleAuthority);
+        await stopAgendaWorker(store, actor, worker, agendaLifecycleAuthority);
       }
-      return retireAgendaWorker(actor, worker, deadlineLifecycleAuthority);
+      return retireAgendaWorker(actor, worker, agendaLifecycleAuthority);
     },
     authorizeHostTunnel,
     createStreamSession,
