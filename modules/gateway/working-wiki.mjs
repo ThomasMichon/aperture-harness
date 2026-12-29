@@ -123,7 +123,7 @@ export function openWorkingWiki(repoDir, {
     message = null,
     authorName = defaultAuthorName,
     authorEmail = defaultAuthorEmail,
-    expectedCommitOid = null,
+    expectedCommitOid,
   } = {}) {
     assertLocalOnlyNoRemotes();
     const pagePath = normalizeWikiPagePath(rawPath);
@@ -135,7 +135,8 @@ export function openWorkingWiki(repoDir, {
     }
 
     const parent = headOid();
-    if (expectedCommitOid !== null && expectedCommitOid !== undefined && expectedCommitOid !== parent) {
+    // An explicit null expects an unborn branch; an omitted value imposes no precondition.
+    if (expectedCommitOid !== undefined && expectedCommitOid !== parent) {
       throw new Error(`Wiki commit conflict: expected HEAD ${String(expectedCommitOid)}, actual ${String(parent)}`);
     }
 

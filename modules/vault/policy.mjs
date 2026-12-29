@@ -186,6 +186,10 @@ export function validateVaultBinding(raw, { label = 'vault binding' } = {}) {
     throw new Error(`Binding "${id}" allowInsecureLoopback must be a boolean`);
   }
   const allowInsecureLoopback = raw.allowInsecureLoopback === true;
+  if (raw.allowReusable !== undefined && raw.allowReusable !== null && typeof raw.allowReusable !== 'boolean') {
+    throw new Error(`Binding "${id}" allowReusable must be a boolean`);
+  }
+  const allowReusable = raw.allowReusable === true;
   const params = raw.params && typeof raw.params === 'object' && !Array.isArray(raw.params)
     ? { ...raw.params }
     : {};
@@ -206,6 +210,7 @@ export function validateVaultBinding(raw, { label = 'vault binding' } = {}) {
     maxTtlSec,
     account,
     allowInsecureLoopback,
+    allowReusable,
     params,
   };
   // Keep extendedMaxTtlSec strictly storage-only so read/modify/write callers can lower maxTtlSec to <=3600 cleanly.
