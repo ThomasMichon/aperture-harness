@@ -1075,7 +1075,7 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
           lookupByCorrelation: async ({ intent }) => ({
             state: 'stopped', unused: true, operationsSettled: true, settledOperationId: intent.providerOperation.operationId,
           }),
-          deleteProvisional: async req => { deleted.push(req.providerHandle); },
+          deleteProvisional: async req => { deleted.push(req.providerHandle); return { deleted: true }; },
         };
       },
     });
@@ -1087,6 +1087,34 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     } finally {
       await hub.close();
     }
+  });
+
+  test('pending deletion retains budget and capacity until the provider confirms removal', async t => {
+    const pools = openComputePoolStore();
+    t.after(() => pools.close());
+    const profileId = 'delete-ack';
+    pools.upsertProfile({ profileId, tier: 'C', estimatedCostUsd: 1, cleanupPreauthorized: true,
+      quota: { budgetLimitUsd: 1, maxActive: 2 } });
+    const create = t.mock.fn(async () => ({ status: 'pending-create', providerHandle: 'billable-vm', operationsSettled: true }));
+    await pools.provisionCompute({ profileId, idempotencyKey: 'first', driver: { create } });
+    let observation = { state: 'stopped', unused: true };
+    const deleteProvisional = t.mock.fn(async () => ({ status: 'pending', deleted: false }));
+    const sweep = () => pools.reconcileProvisionalIntents({ profileId, lookupByCorrelation: async () => observation, deleteProvisional });
+    assert.equal((await sweep()).cleanedUp.length, 0);
+    assert.equal(pools.listIntents()[0].status, 'cleaning-up');
+    const next = { profileId, idempotencyKey: 'second', driver: { create } };
+    assert.equal((await pools.provisionCompute(next)).reason, 'budget-exhausted');
+    pools.upsertProfile({ profileId, quota: { budgetLimitUsd: 2, maxActive: 1 } });
+    assert.equal((await pools.provisionCompute(next)).reason, 'quota-exhausted');
+    observation = { state: 'deleting' };
+    assert.equal((await sweep()).cleanedUp.length, 0);
+    observation = { exists: false };
+    assert.equal((await sweep()).cleanedUp.length, 0);
+    assert.equal(pools.listIntents()[0].status, 'cleaning-up');
+    observation = { exists: false, terminal: true };
+    assert.equal((await sweep()).cleanedUp[0].status, 'cleaned-up');
+    assert.equal((await pools.provisionCompute(next)).status, 'pending-create');
+    assert.equal(deleteProvisional.mock.callCount(), 1);
   });
 
   test('[os-boundary] damaged and future compute stores do not prevent Hub startup', async t => {
@@ -1144,8 +1172,9 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     const pools = openComputePoolStore();
     const stateStore = createGatewayStateStore({ statePath: null });
     const machineId = 'allocator-test';
+    const routing = { allocatorService: 'custom-allocator', allocatorRole: 'authority' };
     pools.upsertProfile({ profileId: 'declared-worktree', engine: 'worktree', machineId });
-    stateStore.upsertVenueSource({ sourceId: 'declared-worktree', machineId, kind: 'worktree-root' });
+    stateStore.upsertVenueSource({ sourceId: 'declared-worktree', machineId, kind: 'worktree-root', metadata: routing });
     const hub = createGatewayHub({
       stateStore, computePoolStore: pools,
       statePolicy: { machineOwners: { [machineId]: 'member@example.org' } },
@@ -1188,7 +1217,7 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
         },
       });
       const allocator = await peer.registerProvider({
-        service: 'venue-allocator', role: 'provider', capabilities: ['venue-allocator.compute-worktree/1'],
+        service: routing.allocatorService, role: routing.allocatorRole, capabilities: ['venue-allocator.compute-worktree/1'],
         onStream: async stream => {
           if (changeSourceBeforeSend) {
             changeSourceBeforeSend = false;
@@ -1221,12 +1250,12 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
         ['delegated-source', { delegate: { via: 'agent-bridge' } }],
         ['removed-source', { decommissioned: true }],
       ]) {
-        stateStore.upsertVenueSource({ sourceId, machineId, kind: 'worktree-root', metadata });
+        stateStore.upsertVenueSource({ sourceId, machineId, kind: 'worktree-root', metadata: { ...routing, ...metadata } });
         const profileId = `profile-${sourceId}`;
         pools.upsertProfile({ profileId, engine: 'worktree', sourceId, machineId });
         await assert.rejects(client.call('compute.provision', { profileId }), { code: 'forbidden' });
       }
-      stateStore.upsertVenueSource({ sourceId: 'private-source', machineId, kind: 'worktree-root', owner: 'other@example.org' });
+      stateStore.upsertVenueSource({ sourceId: 'private-source', machineId, kind: 'worktree-root', owner: 'other@example.org', metadata: routing });
       pools.upsertProfile({ profileId: 'private-profile', engine: 'worktree', sourceId: 'private-source', machineId });
       await memberPeer.start();
       await assert.rejects(member.call('compute.provision', { profileId: 'private-profile' }), /owned by/u);
@@ -1238,7 +1267,7 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
       assert.deepEqual(operations, []);
       const result = await client.call('compute.provision', request);
       assert.equal(result.instance.correlationId, notSent.correlationId);
-      assert.equal(result.instance.metadata.driverRole, 'builtin-worktree');
+      assert.equal(result.instance.metadata.driverRole, 'builtin-worktree:custom-allocator:authority');
       assert.equal(result.instance.metadata.providerMachineId, machineId);
       const venue = stateStore.getVenue(result.instance.metadata.venueId);
       assert.equal(venue.workspace, result.instance.metadata.workspace);
@@ -1254,6 +1283,10 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
       const recovery = { ...request, idempotencyKey: 'reconcile-worktree' };
       await assert.rejects(client.call('compute.provision', recovery), { code: 'lost-reply' });
       assert.equal(pools.listIntents({ profileId: request.profileId, status: 'pending-create' }).length, 1);
+      stateStore.upsertVenueSource({
+        sourceId: 'declared-worktree', machineId, kind: 'worktree-root',
+        metadata: { allocatorService: 'replacement-allocator', allocatorRole: 'provider' },
+      });
       const recovered = await client.call('compute.provision', recovery);
       assert.equal(operations.at(-1).op, 'venue.lookupProvisioned');
       assert.equal(stateStore.getVenue(recovered.instance.metadata.venueId).workspace, recovered.instance.metadata.workspace);
@@ -1519,6 +1552,7 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
         stateStore, computePoolStore: pools, statePolicy: { allowedEngines: ['podman', 'docker'] },
         verifyAuth: async () => ({ ok: true, principal: 'operator@example.org', roles: ['admin'] }),
       });
+
       const { port } = await hub.listen(0, '127.0.0.1');
       const peer = createGatewayConnector({
         machineId, endpoints: [`ws://127.0.0.1:${port}/gw`], auth: { scheme: 'bearer', token: 'test' },
@@ -1559,6 +1593,49 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
       }
   });
 
+  test('[os-boundary] revoking local engine policy during inspection prevents launch', async () => {
+    const pools = openComputePoolStore();
+    const stateStore = createGatewayStateStore({ statePath: null });
+    const hubMachineId = 'compute-hub';
+    const commands = [];
+    pools.upsertProfile({ profileId: 'local-docker', engine: 'docker', imageDigest: `sha256:${'a'.repeat(64)}` });
+    stateStore.upsertMachine({ machineId: hubMachineId, metadata: { allowedEngines: ['docker'] } });
+    const hub = createGatewayHub({
+      stateStore, computePoolStore: pools, hubMachineId,
+      verifyAuth: async () => ({ ok: true, principal: 'operator@example.org', roles: ['admin'] }),
+      createOciDriver: options => createLocalOciDriver({
+        ...options,
+        run: async (_engine, args) => {
+          commands.push(args[0]);
+          if (args[0] === 'inspect') {
+            stateStore.upsertMachine({ machineId: hubMachineId, metadata: { allowedEngines: ['podman'] } });
+            throw Object.assign(new Error('not found'), { stderr: 'no such container' });
+          }
+          assert.fail('Launch command must not run after policy revocation');
+        },
+      }),
+    });
+    const { port } = await hub.listen(0, '127.0.0.1');
+    const peer = createGatewayConnector({
+      machineId: 'operator', endpoints: [`ws://127.0.0.1:${port}/gw`], auth: { scheme: 'bearer', token: 'test' },
+    });
+    const client = createGatewayControlClient({ connector: peer });
+    try {
+      await peer.start();
+      await assert.rejects(client.call('compute.provision', { profileId: 'local-docker', idempotencyKey: 'local-key' }), {
+        code: 'engine-disallowed',
+      });
+      assert.deepEqual(commands, ['inspect']);
+      assert.equal(pools.listIntents()[0].status, 'confirmed-absent');
+    } finally {
+      client.close();
+      await peer.close();
+      await hub.close();
+      stateStore.close();
+      pools.close();
+    }
+  });
+
   test('[os-boundary] an outgoing writer cannot claim cleanup while the new writer continues enrollment', async t => {
     const dir = mkdtempSync(join(tmpdir(), 'ap-pools-handover-'));
     const statePath = join(dir, 'state.json');
@@ -1585,7 +1662,7 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     });
     const lookup = Promise.withResolvers();
     const enrollment = Promise.withResolvers();
-    const deleteProvisional = t.mock.fn(async () => {});
+    const deleteProvisional = t.mock.fn(async () => ({ status: 'deleted' }));
     const sweeping = oldPool.reconcileProvisionalIntents({
       lookupByCorrelation: () => lookup.promise, deleteProvisional, assertWritable: outgoing.assertWritable,
     });
@@ -1644,7 +1721,7 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     ].map(result => assert.rejects(result, { code: 'concurrent-writer' }));
     const operationIds = await Promise.all(operations.map(op => op.entered.promise));
     writable = false;
-    const deleteProvisional = t.mock.fn(async () => {});
+    const deleteProvisional = t.mock.fn(async () => ({ status: 'deleted' }));
     const reconcile = (settledOperationId) => successor.reconcileProvisionalIntents({
       profileId, deleteProvisional,
       lookupByCorrelation: async ({ intent }) => ({

@@ -1143,6 +1143,13 @@ export function openComputePoolStore(dbPath = ':memory:', {
           if (intent.providerOperation) saveIntentIfStatusIn(intent, reconcilableStatuses, clearProviderOperation, assertWritable);
           continue;
         }
+        if (intent.status === 'cleaning-up') {
+          const cleaned = saveIntentIfStatusIn(intent, 'cleaning-up', {
+            status: 'cleaned-up', cleanedAt: currentIso(), ...clearProviderOperation,
+          }, assertWritable);
+          if (cleaned) cleanedUp.push(cleaned);
+          continue;
+        }
         const absent = saveIntentIfStatusIn(intent, reconcilableStatuses, { status: 'confirmed-absent', ...clearProviderOperation }, assertWritable);
         if (absent) confirmedAbsent.push(absent);
         continue;
@@ -1200,9 +1207,10 @@ export function openComputePoolStore(dbPath = ':memory:', {
         if (!claimedForDelete) continue;
         assertWritable();
         try {
-          await whileWritable(assertWritable, () =>
+          const reply = await whileWritable(assertWritable, () =>
             deleteProvisional({ providerHandle, correlationId: intent.correlationId, intent: claimedForDelete }));
           assertWritable();
+          if (reply?.deleted !== true && reply?.status !== 'deleted' && reply?.status !== 'absent') continue;
           const cleaned = saveIntentIfStatusIn(claimedForDelete, 'cleaning-up', {
             status: 'cleaned-up',
             cleanedAt: currentIso(),
@@ -1212,7 +1220,6 @@ export function openComputePoolStore(dbPath = ':memory:', {
         } catch (delErr) {
           assertWritable();
           const ex = saveIntentIfStatusIn(claimedForDelete, 'cleaning-up', {
-            status: 'billing-exception',
             billingException: intent.billingException || {
               reason: `Preauthorized cleanup failed: ${delErr?.message || String(delErr)}`,
               providerState: found.state || 'unknown',
@@ -1224,6 +1231,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
           continue;
         }
       }
+      if (intent.status === 'cleaning-up') continue;
 
       // Preserve a single billing exception record without duplicating it on repeated reconciliation!
       if (intent.status === 'billing-exception' && intent.billingException) {

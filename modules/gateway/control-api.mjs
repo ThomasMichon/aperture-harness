@@ -832,6 +832,14 @@ function isPlainObject(v) {
  * Runs inside `createGatewayHub` and serves every management read/mutation identically across
  * multiplexed Gateway streams, authenticated HTTP/SSE routes, CLI, and MCP.
  */
+export function getVenueAllocatorRouting(source) {
+  const { allocatorService, allocatorRole } = source?.metadata || {};
+  return {
+    service: typeof allocatorService === 'string' && allocatorService.trim() ? allocatorService.trim() : 'venue-allocator',
+    role: typeof allocatorRole === 'string' && allocatorRole.trim() ? allocatorRole.trim() : 'provider',
+  };
+}
+
 export function assertVenueSourceAllocatable(source, actor, admin) {
   if (!source) throw new StateStoreError('not-found', 'Declared Venue source not found');
   // Blueprint sources are available to authorized fleet members; other sources retain their owner restriction.
@@ -3079,12 +3087,7 @@ export function createControlPlane({
               }
             }
 
-            const allocatorSvc = typeof source.metadata?.allocatorService === 'string' && source.metadata.allocatorService.trim()
-              ? source.metadata.allocatorService.trim()
-              : 'venue-allocator';
-            const allocatorRole = typeof source.metadata?.allocatorRole === 'string' && source.metadata.allocatorRole.trim()
-              ? source.metadata.allocatorRole.trim()
-              : 'provider';
+            const { service: allocatorSvc, role: allocatorRole } = getVenueAllocatorRouting(source);
             const liveAllocator = listLiveProviders({ service: allocatorSvc, role: allocatorRole, machineId: source.machineId })[0];
             if (!liveAllocator) {
               throw new StateStoreError(

@@ -8,7 +8,7 @@ import {
   encodeControl, encodeData, encodeWsFrame, packLengthPrefixed,
 } from './protocol.mjs';
 import {
-  GATEWAY_CONTROL_PROTOCOL, GATEWAY_CONTROL_SERVICE, assertVenueSourceAllocatable, createControlPlane, registerProvisionedVenue,
+  GATEWAY_CONTROL_PROTOCOL, GATEWAY_CONTROL_SERVICE, assertVenueSourceAllocatable, createControlPlane, getVenueAllocatorRouting, registerProvisionedVenue,
 } from './control-api.mjs';
 import {
   GATEWAY_STATE_PROTOCOL, GATEWAY_STATE_SERVICE, canActorWriteState, createGatewayStateStreamSession, isAdminActor,
@@ -49,6 +49,7 @@ export function createGatewayHub({
   computePoolStore = null,
   computePoolStorePath = null,
   getComputeDriver = null,
+  createOciDriver = createLocalOciDriver,
   workingWiki = null,
   workingWikiDir = null,
   statelessRouter = null,
@@ -557,18 +558,18 @@ export function createGatewayHub({
     }
   }
 
-  function autonomousDriver(engine, { profile, actor, machineId, podmanConnection = null }) {
+  function autonomousDriver(engine, { profile, actor, machineId, podmanConnection = null, allocatorRouting = null }) {
     if (engine === 'worktree') {
-      if (!machineId) {
-        const sourceId = profile?.sourceId || profile?.profileId;
-        machineId = sourceId ? activeStateStore?.getVenueSource(sourceId)?.machineId : null;
-      }
+      const sourceId = profile?.sourceId || profile?.profileId;
+      const source = sourceId ? activeStateStore?.getVenueSource(sourceId) : null;
+      machineId ||= source?.machineId;
       if (!machineId) {
         throw new StateStoreError('invalid-input', 'Declare a worktree allocator machine on the compute profile or its venue source');
       }
       const capability = 'venue-allocator.compute-worktree/1';
+      const routing = allocatorRouting || getVenueAllocatorRouting(source);
       const allocator = findProvider({
-        service: 'venue-allocator', role: 'provider', machineId,
+        ...routing, machineId,
         predicate: reg => isProviderMachineAllowedForActor(reg.machineId, actor),
       });
       if (!allocator?.capabilities.includes(capability)) {
@@ -622,7 +623,8 @@ export function createGatewayHub({
       }
       return {
         providerMachineId: allocator.machineId,
-        driverRole: 'builtin-worktree',
+        driverRole: routing.service === 'venue-allocator' && routing.role === 'provider'
+          ? 'builtin-worktree' : `builtin-worktree:${routing.service}:${routing.role}`,
         async create({ profile: template, correlationId }) {
           const { sourceId = template.profileId, baseRef } = template;
           const checkSource = latest => assertVenueSourceAllocatable(latest, actor, Boolean(actor && isAdminActor(actor, statePolicy)));
@@ -669,7 +671,13 @@ export function createGatewayHub({
       throw new StateStoreError('engine-unavailable', 'No authorized local OCI runtime is available for the selected machine');
     }
     assertComputeEngineAllowed(engine, hubMachineId);
-    const driver = createLocalOciDriver({ engine, machineId: hubMachineId, assertWritable: assertComputeWritable, podmanConnection });
+    const driver = createOciDriver({
+      engine, machineId: hubMachineId, podmanConnection,
+      assertWritable() {
+        assertComputeWritable();
+        assertComputeEngineAllowed(engine, hubMachineId);
+      },
+    });
     return {
       ...driver,
       stopAttributablePids: req => {
@@ -689,6 +697,10 @@ export function createGatewayHub({
       if (!role) return null;
       const machineId = providerMachineId || profile?.machineId || null;
       if (driverRole === 'builtin-worktree') return autonomousDriver('worktree', { actor, machineId });
+      if (driverRole?.startsWith('builtin-worktree:')) {
+        const [, service, role] = driverRole.split(':');
+        return autonomousDriver('worktree', { actor, machineId, allocatorRouting: { service, role } });
+      }
       if (driverRole?.startsWith('builtin-oci-')) {
         const [engine, connection = null] = driverRole.slice('builtin-oci-'.length).split(':');
         return autonomousDriver(engine, { actor, machineId, podmanConnection: connection });
@@ -1134,7 +1146,7 @@ export function createGatewayHub({
           try {
             const service = assertValidName(msg.service, 'service');
             const role = assertValidRole(msg.role, service);
-            if (service === 'compute-driver' && (role.toLowerCase() === 'builtin-worktree' || role.toLowerCase().startsWith('builtin-oci-'))) {
+            if (service === 'compute-driver' && /^builtin-(?:worktree(?:$|:)|oci-)/iu.test(role)) {
               throw new Error('This compute driver role is reserved by the Gateway Hub');
             }
             if ((service === GATEWAY_STATE_SERVICE || service === GATEWAY_CONTROL_SERVICE) && role === 'authority') {
@@ -1295,6 +1307,7 @@ export function createGatewayHub({
             || providerReg.service === 'compute-driver'
             || providerReg.capabilities.includes('ahp-host-control/1')
             || providerReg.capabilities.includes('venue-allocator/1')
+            || providerReg.capabilities.includes('venue-allocator.compute-worktree/1')
             || providerReg.capabilities.includes('tools-only')
           );
           if (isInternalControlProvider) {

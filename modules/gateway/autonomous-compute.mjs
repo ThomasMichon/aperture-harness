@@ -26,8 +26,12 @@ export function createLocalOciDriver({ engine, machineId, assertWritable, podman
       throw new StateStoreError('engine-unavailable', 'Local Podman requires an explicitly configured connection on this platform');
     }
   }
-  async function command(args) {
-    assertWritable();
+  async function command(args, { launch = false } = {}) {
+    try {
+      assertWritable();
+    } catch (err) {
+      throw launch ? new ComputeCreateNotSentError(err) : err;
+    }
     try {
       const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => engineEnvironment.has(key.toUpperCase())));
       if (engine === 'docker') {
@@ -122,10 +126,10 @@ export function createLocalOciDriver({ engine, machineId, assertWritable, podman
       if (existing.state === 'running') return { ...existing, imageDigest: image };
       try {
         if (existing.exists) {
-          await command(['start', name]);
+          await command(['start', name], { launch: true });
         } else {
           await command(['run', '--detach', '--pull=never', '--network=none', '--name', name,
-            '--label', `aperture.compute.correlation=${correlationId}`, image]);
+            '--label', `aperture.compute.correlation=${correlationId}`, image], { launch: true });
         }
       } catch (err) {
         if (err instanceof StateStoreError) throw err;
