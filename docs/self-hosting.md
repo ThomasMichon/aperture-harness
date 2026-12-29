@@ -185,7 +185,7 @@ If you host Gateway inside an appliance platform (such as a Home Assistant Add-o
 
 ## 4. BYO Authelia OIDC Provider (`auth.example.com`)
 
-Configure a public Authorization Code + PKCE (`S256`) client in Authelia's `configuration.yml`:
+Configure a public Authorization Code + PKCE (`S256`) client in Authelia's `configuration.yml`. If you use `{{ secret "..." }}` file expressions below, enable Authelia's `template` configuration filter (for example `X_AUTHELIA_CONFIG_FILTERS=template` or `--config.experimental.filters template`)—or pass secrets via Authelia's `*_FILE` environment variables:
 
 ```yaml
 identity_providers:
@@ -251,9 +251,11 @@ Using Cloudflare Tunnel removes any need to forward inbound ports on your router
 
 ### 5.1 Tunnel ingress route
 
-Add a public hostname ingress rule in your Cloudflare Tunnel configuration pointing `gateway.example.com` to your Gateway listener (typically `http://127.0.0.1:8765` or your container network hostname `http://aperture-gateway:8765`).
+Add a public hostname ingress rule in your Cloudflare Tunnel configuration pointing `gateway.example.com` to your Gateway listener:
+- For a **co-located** `cloudflared` connector on the Gateway host (or same container network), route to `http://127.0.0.1:8765` (or `http://aperture-gateway:8765`).
+- For **off-host active-active `cloudflared` replicas** on a second LAN host, route to a LAN-reachable TLS endpoint (such as your Gateway host's LAN NGINX reverse proxy `https://198.51.100.10:443` with `originServerName: gateway.example.com`) so traffic stays encrypted across the LAN and reaches the same Gateway Hub.
 
-If you run **multiple active-active `cloudflared` connectors** for high availability (for example a primary connector on your Gateway host plus a replica on another LAN host), add **every connector's source IP or container subnet CIDR** to `browserAuth.trustedProxyIps` in `gateway-hub.json`.
+Add **every** TLS reverse proxy and **every** active `cloudflared` connector's source IP (or container subnet CIDR) to `browserAuth.trustedProxyIps` in `gateway-hub.json`.
 
 > **Troubleshooting tip (DNS-over-HTTPS / `400 https-required`):** Browsers such as Firefox often default to DNS-over-HTTPS (DoH), bypassing your LAN split-horizon DNS and routing through Cloudflare's public edge even while on your LAN. Cloudflare load-balances requests across all healthy tunnel connectors. If any replica connector's IP is missing from `trustedProxyIps`, requests landing on that replica drop `X-Forwarded-Proto: https` and return `400 HTTPS is required for browser authentication` even though the address bar displays `https://`.
 
@@ -297,9 +299,12 @@ server {
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto https;
 
-        # WebSocket upgrade support for /gw and /api/v1/hosts/:id/ahp
+        # WebSocket upgrade support for /gw and /api/v1/hosts/:id/ahp,
+        # plus unbuffered streaming for SSE (/api/v1/events)
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection "upgrade";
+        proxy_buffering off;
+        proxy_cache off;
         proxy_read_timeout 3600s;
         proxy_send_timeout 3600s;
     }
@@ -442,9 +447,9 @@ A fresh Gateway Hub starts with `Machines` online but `AHP Hosts: 0`, `Repo Sour
   ```
 
 - **Launch a containerized AHP Host & Worktree Venue Allocator** (see [`visions/ahp-hosts-and-venues.md`](../visions/ahp-hosts-and-venues.md)):
-  - Note: `modules/ahp/cli.mjs` does **not** forward `wsHeaders` from a connector config. Point AHP containers at a container-reachable private/LAN Gateway route (such as your split-horizon LAN reverse proxy or internal Gateway endpoint, bypassing Cloudflare Access while retaining Gateway JWT authentication):
-  - `aperture ahp host --host-id <id> --workspace <dir> --base-dir <dir> --gateway-ws wss://gateway.lan.example.com/gw --gateway-token-file /var/lib/aperture/my-fleet/gateway-token.jwt`
-  - `aperture ahp allocator --sources-file <json> --worktrees-root <dir> --gateway-ws wss://gateway.lan.example.com/gw --gateway-token-file /var/lib/aperture/my-fleet/gateway-token.jwt`
+  - Note: `modules/ahp/cli.mjs` does **not** forward `wsHeaders` from a connector config. Point AHP containers at a container-reachable private/LAN Gateway route (such as your split-horizon LAN reverse proxy or internal Gateway endpoint, bypassing Cloudflare Access while retaining Gateway JWT authentication), and pass `--machine <machineId>` matching your canonical host ID so registered `venueSources` align cleanly:
+  - `aperture ahp host --host-id ahp-host-1 --machine server-1 --workspace <dir> --base-dir <dir> --gateway-ws wss://gateway.lan.example.com/gw --gateway-token-file /var/lib/aperture/my-fleet/gateway-token.jwt`
+  - `aperture ahp allocator --machine server-1 --sources-file <json> --worktrees-root <dir> --gateway-ws wss://gateway.lan.example.com/gw --gateway-token-file /var/lib/aperture/my-fleet/gateway-token.jwt`
 
 ---
 
