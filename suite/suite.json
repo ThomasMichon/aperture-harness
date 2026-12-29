@@ -34,6 +34,13 @@
         "class": "durable",
         "scope": "user-home",
         "description": "Operator-owned ~/.aperture configuration and key material"
+      },
+      {
+        "id": "telemetry-local",
+        "path": "telemetry",
+        "class": "cache",
+        "scope": "suite-runtime",
+        "description": "Local-first rolling operational telemetry journal and writer cursor outside immutable slots"
       }
     ],
     "systemDeps": [
@@ -156,6 +163,15 @@
       "entrypoint": "modules/ahp/cli.mjs",
       "commands": [
         "ahp"
+      ]
+    },
+    {
+      "id": "telemetry",
+      "kind": "command",
+      "runtime": "node",
+      "entrypoint": "modules/telemetry/cli.mjs",
+      "commands": [
+        "telemetry"
       ]
     },
     {

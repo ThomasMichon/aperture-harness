@@ -12,6 +12,7 @@ import {
 import {
   createAutheliaVerifier, createJwtVerifier, createMultiVerifier, createStaticTokenVerifier, generateAdminKeyPair, signAdminGrant,
 } from './auth.mjs';
+import { createBrowserAuthHandler } from './browser-auth.mjs';
 import { mergeUpgradeHeaders, normalizeUpgradeHeaders, openStdioCommandCarrier } from './carriers.mjs';
 import { readVersionedState } from '../state-contract.mjs';
 import { createGatewayConnector, defaultConnectorPipe } from './connector.mjs';
@@ -758,6 +759,13 @@ export async function main(argv) {
           if (c.healthzMode !== undefined && c.healthzMode !== 'full' && c.healthzMode !== 'minimal') {
             throw new Error(`Invalid gateway-hub healthzMode: ${c.healthzMode} (expected "full" or "minimal")`);
           }
+          if (c.browserAuth !== undefined && c.browserAuth !== null) {
+            const hasState = Boolean(flags['state-file'] || (typeof c.state === 'string' && c.state.trim()) || (c.state && typeof c.state === 'object' && typeof c.state.path === 'string' && c.state.path.trim()));
+            if (!hasState) {
+              throw new Error('gateway-hub browserAuth requires state (or --state-file) to enable /ui and /api/v1/*');
+            }
+            createBrowserAuthHandler(c.browserAuth);
+          }
           if (c.state !== undefined && c.state !== null) {
             if (typeof c.state !== 'string' && typeof c.state !== 'object') {
               throw new Error('gateway-hub state must be a file path string or object { path, backupDir?, autoMigrate?, policy?, machineId? }');
@@ -834,6 +842,7 @@ export async function main(argv) {
 
       const hub = createGatewayHub({
         verifyAuth: buildVerifierFromConfig(cfg.auth),
+        browserAuth: cfg.browserAuth === undefined ? null : cfg.browserAuth,
         heartbeatTimeoutMs: cfg.heartbeatTimeoutMs ?? 90_000,
         path: cfg.path || '/gw',
         healthzMode,
