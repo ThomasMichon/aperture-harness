@@ -171,6 +171,7 @@ export function buildTelemetryPodSpec({
           GF_SECURITY_ADMIN_USER: 'aperture-admin',
           GF_SECURITY_ADMIN_PASSWORD__FILE: '/run/secrets/grafana_admin_password',
           GF_INSTALL_PLUGINS: DEFAULT_VICTORIA_LOGS_PLUGIN,
+          GF_PLUGINS_ALLOW_LOADING_UNSIGNED_PLUGINS: 'victoriametrics-logs-datasource',
           GF_ANALYTICS_REPORTING_ENABLED: 'false',
           GF_ANALYTICS_CHECK_FOR_UPDATES: 'false',
         }),
@@ -218,7 +219,11 @@ export function computeTelemetryPodConfigHash(spec) {
  * Generates deterministic zero-secret OCI `run` argv arrays for VictoriaMetrics, VictoriaLogs,
  * and Grafana containers inside the Gateway Telemetry Pod.
  */
-export function buildTelemetryPodRunArgs(spec, { configHash = computeTelemetryPodConfigHash(spec) } = {}) {
+export function buildTelemetryPodRunArgs(spec, {
+  configHash = computeTelemetryPodConfigHash(spec),
+  engine = 'podman',
+} = {}) {
+  const isPodman = String(engine || 'podman').toLowerCase() === 'podman';
   const netArgs = spec.podName ? ['--pod', spec.podName] : ['--network', spec.network];
   const baseLabels = (role) => [
     '--label', 'aperture.managed=true',
@@ -258,8 +263,8 @@ export function buildTelemetryPodRunArgs(spec, { configHash = computeTelemetryPo
       '--restart', spec.restart,
       ...baseLabels(gf.role),
       ...netArgs,
-      // Omit container-level `--userns` and `-p` when joining a Podman pod (both must be declared on the pod).
-      ...(!spec.podName && gf.usernsMode ? ['--userns', gf.usernsMode] : []),
+      // Gate Podman-only `--userns` strictly on Podman (Docker rejects keep-id:uid=...); omit both when joining a pod.
+      ...(!spec.podName && isPodman && gf.usernsMode ? ['--userns', gf.usernsMode] : []),
       ...(spec.podName ? [] : ['-p', `${gf.bindHostFormatted || gf.bindHost}:${gf.port}:3000`]),
       '-v', `${gf.dataDir}:/var/lib/grafana`,
       '-v', `${gf.passwordFile}:/run/secrets/grafana_admin_password:ro`,

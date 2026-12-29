@@ -292,6 +292,35 @@ function saveShipperState(stateDir, doc) {
   });
 }
 
+const SECRET_URL_PARAM_RE = /(?:token|secret|key|pass|auth|sig|cred|pwd|session|cookie)/iu;
+
+function assertSafeTelemetryEndpointUrl(rawUrl, label) {
+  if (typeof rawUrl !== 'string' || rawUrl.trim().length === 0) {
+    throw new Error(`${label} is required for telemetry shipping`);
+  }
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error(`Invalid ${label} URL`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`${label} must use http: or https: scheme`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error(`${label} must not embed credentials in URL; pass authHeader instead`);
+  }
+  if (parsed.hash) {
+    throw new Error(`${label} must not include a URL fragment`);
+  }
+  for (const key of parsed.searchParams.keys()) {
+    if (SECRET_URL_PARAM_RE.test(key)) {
+      throw new Error(`${label} must not pass secret query parameter "${key}"; use authHeader instead`);
+    }
+  }
+  return `${parsed.origin}${parsed.pathname}`;
+}
+
 async function inspectOtlpPartialSuccess(res, kind) {
   // Propagate response-body read errors so truncated/disconnected 2xx responses remain retryable.
   const text = typeof res.text === 'function' ? await res.text() : '';
@@ -311,10 +340,10 @@ async function inspectOtlpPartialSuccess(res, kind) {
   if (!ps || typeof ps !== 'object') return null;
   const rejected = Number(kind === 'metric' ? ps.rejectedDataPoints : ps.rejectedLogRecords) || 0;
   if (rejected > 0) {
+    // Keep strictly classified rejection reason and count (never persist untrusted collector free text).
     return {
       reason: `otlp-partial-rejection-${kind}`,
       rejectedCount: rejected,
-      errorMessage: typeof ps.errorMessage === 'string' ? ps.errorMessage.slice(0, 128) : null,
     };
   }
   return null;
@@ -343,6 +372,8 @@ async function postWithDeadline({ fetchImpl, url, headers, body, kind, timeoutMs
       signal: controller.signal,
     });
     if (!res.ok) {
+      try { await res.body?.cancel?.(); } catch {}
+      controller.abort();
       throw new Error(`${kind} push failed with HTTP ${res.status}`);
     }
     const psGap = await Promise.race([
@@ -403,6 +434,14 @@ export async function shipJournalBackfill({
   if (!metricsEndpoint || !logsEndpoint) {
     throw new Error('Both metricsEndpoint and logsEndpoint are required for telemetry shipping');
   }
+  const safeMetricsKey = assertSafeTelemetryEndpointUrl(metricsEndpoint, 'metricsEndpoint');
+  const safeLogsKey = assertSafeTelemetryEndpointUrl(logsEndpoint, 'logsEndpoint');
+  if (!Number.isInteger(maxRecords) || maxRecords < 1) {
+    throw new Error(`Invalid maxRecords budget: expected positive integer (got ${String(maxRecords)})`);
+  }
+  if (!Number.isInteger(maxBytes) || maxBytes < 1) {
+    throw new Error(`Invalid maxBytes budget: expected positive integer (got ${String(maxBytes)})`);
+  }
   if (typeof fetchImpl !== 'function') {
     throw new Error('fetch implementation is required for telemetry shipping');
   }
@@ -415,7 +454,7 @@ export async function shipJournalBackfill({
 
   const identity = ensureWriterIdentity(stateDir);
   const journalState = loadJournalState(stateDir);
-  const destKey = `${metricsEndpoint}|${logsEndpoint}`;
+  const destKey = `${safeMetricsKey}|${safeLogsKey}`;
   const state = loadShipperState(stateDir);
   const destState = state.destinations?.[destKey] || {
     shippedOffsets: {},
@@ -540,6 +579,8 @@ export async function shipJournalBackfill({
           oversizedSegment = seg.name;
         } else if (reachedSegmentEof && unscanned > 0 && (seg.name !== newestSegName || (seg.mtimeMs && seg.mtimeMs < nowMs - 60_000))) {
           newGaps.push({ segment: seg.name, reason: 'unterminated-journal-tail', bytes: unscanned });
+          // Advance consumed past the classified abandoned tail so it is not re-reported on every run!
+          consumed = slice.length;
         }
         break;
       }
@@ -805,9 +846,19 @@ export function evaluateCandidateTelemetryHealth(records, {
     if (candidateSuite && rec.release?.suite !== candidateSuite) continue;
     if (candidateDigest && rec.release?.digest !== candidateDigest) continue;
 
-    // Apply observation-window bounds to failure detection; enforce maxAgeMs freshness for readiness.
+    // Apply observation-window bounds to failure detection; classify missing/invalid failure timestamps
+    // as evidence gaps instead of silently discarding them!
     const tsMs = typeof rec.ts === 'string' ? Date.parse(rec.ts) : NaN;
-    const isInFailureWindow = Number.isFinite(tsMs) && tsMs >= failureWindowStartMs && tsMs <= nowMs + 300_000;
+    if (!Number.isFinite(tsMs)) {
+      if (isPriorityFailureRecord(rec) || rec.attrs?.squawking === true) {
+        schemaGapReasons.push({
+          reason: 'invalid-failure-timestamp',
+          component: rec.component || 'telemetry',
+        });
+      }
+      continue;
+    }
+    const isInFailureWindow = tsMs >= failureWindowStartMs && tsMs <= nowMs + 300_000;
     if (!isInFailureWindow) continue;
 
     // Reject unsupported or invalid schemaVersion records as evidence gaps (preserving unversioned records).

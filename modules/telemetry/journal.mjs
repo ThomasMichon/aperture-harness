@@ -453,6 +453,7 @@ function pruneLocalJournalUnlocked(stateDir, {
   let totalBytes = segmentBytes + metadataBytes;
   let evictedCount = 0;
   let evictedBytes = 0;
+  const evictedFinalSizes = {};
   const remaining = [];
 
   // 1. Expire by age first (applies to all segments independent of byte pressure).
@@ -465,6 +466,7 @@ function pruneLocalJournalUnlocked(stateDir, {
         totalBytes -= seg.size;
         evictedCount++;
         evictedBytes += seg.size;
+        evictedFinalSizes[seg.name] = seg.size;
       } catch {
         remaining.push(seg);
       }
@@ -488,14 +490,24 @@ function pruneLocalJournalUnlocked(stateDir, {
         totalBytes -= seg.size;
         evictedCount++;
         evictedBytes += seg.size;
+        evictedFinalSizes[seg.name] = seg.size;
       } catch { /* Continue attempting older segments. */ }
     }
   }
 
   if (evictedCount > 0) {
     const prev = loadJournalState(stateDir);
+    const mergedFinalSizes = {
+      ...(prev.closedSegmentFinalSizes && typeof prev.closedSegmentFinalSizes === 'object' ? prev.closedSegmentFinalSizes : {}),
+      ...evictedFinalSizes,
+    };
+    const finalKeys = Object.keys(mergedFinalSizes);
+    const boundedFinalSizes = finalKeys.length > 512
+      ? Object.fromEntries(finalKeys.slice(-512).map(k => [k, mergedFinalSizes[k]]))
+      : mergedFinalSizes;
     saveJournalState(stateDir, {
       evictedSegments: (prev.evictedSegments || 0) + evictedCount,
+      closedSegmentFinalSizes: boundedFinalSizes,
       lastGapReason: ageOnly ? 'local-age-expiry' : 'local-budget-eviction',
       lastPrunedAt: new Date(nowMs).toISOString(),
     });
