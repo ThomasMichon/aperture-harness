@@ -23,7 +23,7 @@ describe('Phase 7.2 Tier 2 Content-Addressed Object Store & Tier 3 Local Working
     for (const d of tempDirs) rmSync(d, { recursive: true, force: true });
   });
 
-  test('Tier 2 CAS enforces SHA-256 dedup, scope isolation, backup export pins, TTL GC, and checksum verification', () => {
+  test('[os-boundary] Tier 2 CAS enforces SHA-256 dedup, scope isolation, backup export pins, TTL GC, and checksum verification', () => {
     const dir = makeTmp('tier2-cas-');
     let clock = Date.parse('2026-12-28T12:00:00.000Z');
     const store = openArtifactStore(join(dir, 'cas'), { nowMs: () => clock });
@@ -84,7 +84,7 @@ describe('Phase 7.2 Tier 2 Content-Addressed Object Store & Tier 3 Local Working
     }
   });
 
-  test('Tier 2 /api/v1/artifacts HTTP handler supports POST, HEAD, GET, DELETE, and admin GC', async () => {
+  test('[os-boundary] Tier 2 /api/v1/artifacts HTTP handler supports POST, HEAD, GET, DELETE, and admin GC', async () => {
     const dir = makeTmp('tier2-http-');
     const store = openArtifactStore(join(dir, 'cas'));
     const handler = createArtifactApiHandler(store, {
