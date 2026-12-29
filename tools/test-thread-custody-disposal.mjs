@@ -882,12 +882,7 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
     assert.equal(acknowledged, true);
   });
 
-  test('[os-boundary] detach revokes a reconnect paused in old subscription cleanup without disturbing a replacement lease', { timeout: 4_000 }, async () => {
-    const root = makeTmp('p84-venue-reconnect-detach-');
-    const cleanupEntered = Promise.withResolvers();
-    const finishCleanup = Promise.withResolvers();
-    const toolStarted = Promise.withResolvers();
-    const finishTool = Promise.withResolvers();
+  async function startFixtureVenue(root, { beforeClose = async () => {}, execute = async () => {}, ...options } = {}) {
     const published = [];
     const clients = [];
     class FakeAhpClient {
@@ -917,10 +912,7 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
             return new Promise(resolveNext => { this.waiting = resolveNext; });
           },
           close: async () => {
-            if (this === clients[0]) {
-              cleanupEntered.resolve();
-              await finishCleanup.promise;
-            }
+            await beforeClose(this, clients);
             this.ended = true;
             this.waiting?.({ done: true });
           },
@@ -940,7 +932,7 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
       async createSession() {
         return { rpc: { tools: {
           initializeAndValidate: async () => {},
-          execute: async () => { toolStarted.resolve(); await finishTool.promise; return { textResultForLlm: 'done' }; },
+          execute,
         } } };
       }
     }
@@ -951,6 +943,25 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
         AhpClient: FakeAhpClient, CopilotClient: FakeCopilotClient,
         RuntimeConnection: { forDefault: () => ({}) }, WebSocketTransport: { connect: async () => ({}) },
       },
+      ...options,
+    });
+    return { venue, clients, published };
+  }
+
+  test('[os-boundary] detach revokes a reconnect paused in old subscription cleanup without disturbing a replacement lease', { timeout: 4_000 }, async () => {
+    const root = makeTmp('p84-venue-reconnect-detach-');
+    const cleanupEntered = Promise.withResolvers();
+    const finishCleanup = Promise.withResolvers();
+    const toolStarted = Promise.withResolvers();
+    const finishTool = Promise.withResolvers();
+    const { venue, clients, published } = await startFixtureVenue(root, {
+      beforeClose: async (client, all) => {
+        if (client === all[0]) {
+          cleanupEntered.resolve();
+          await finishCleanup.promise;
+        }
+      },
+      execute: async () => { toolStarted.resolve(); await finishTool.promise; return { textResultForLlm: 'done' }; },
     });
     const request = { sessionId: 'worker', leaseId: 'lease-old' };
     let reconnect;
@@ -982,6 +993,46 @@ describe('Phase 8.4 Thread-Level Custody, True-Clean Worktree Disposal & Aggress
       finishCleanup.resolve();
       finishTool.resolve();
       await Promise.allSettled([reconnect, detach]);
+      await venue.dispose();
+    }
+  });
+
+  test('[os-boundary] a Gateway renewal restores a locally expired lease but not a deliberately detached lease', { timeout: 4_000 }, async () => {
+    const localExpiry = Promise.withResolvers();
+    const renewal = Promise.withResolvers();
+    const renewalStarted = Promise.withResolvers();
+    const restored = Promise.withResolvers();
+    let attaches = 0;
+    const { venue, published } = await startFixtureVenue(makeTmp('p84-venue-expiry-renew-'), {
+      controlClient: { call(op) {
+        assert.equal(op, 'venues.renew');
+        renewalStarted.resolve();
+        return renewal.promise;
+      } },
+      onLog(event) {
+        if (event.event === 'venue-lease-expired') localExpiry.resolve();
+        if (event.event === 'venue-attached' && ++attaches === 2) restored.resolve();
+      },
+    });
+    const request = { sessionId: 'worker', leaseId: 'lease-shared' };
+    try {
+      assert.equal((await venue.reconcileAttachment({ ...request, expiresAt: new Date(Date.now() + 500).toISOString() })).connected, true);
+      await renewalStarted.promise;
+      await localExpiry.promise;
+      assert.deepEqual((await venue.status()).attachedSessions, []);
+      await assert.rejects(venue.attach(request), /requires an updated Gateway expiry/u);
+      const expiresAt = new Date(Date.now() + 60_000).toISOString();
+      renewal.resolve({ leaseExpiresAt: expiresAt });
+      await restored.promise;
+      assert.deepEqual((await venue.status()).attachedSessions, ['worker']);
+      assert.equal(published.length, 2);
+      await venue.detach(request);
+      const deliberate = await venue.reconcileAttachment({ ...request, expiresAt });
+      assert.equal(deliberate.reconnecting, false);
+      assert.deepEqual((await venue.status()).attachedSessions, []);
+      assert.equal(published.length, 2);
+    } finally {
+      renewal.resolve({});
       await venue.dispose();
     }
   });

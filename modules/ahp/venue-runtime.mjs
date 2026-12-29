@@ -247,6 +247,7 @@ export async function startVenueRuntime({
   const desiredAttachments = new Map(); // sessionId -> { req, leaseId, health, reconnectCount, consecutiveFailures, lastConnectedAt, lastError, retryTimer, renewTimer }
   const attachingLeases = new Map();
   const revokedLeases = new Map(); // sessionId -> exact lease IDs that can no longer attach
+  const locallyExpiredLeases = new Map(); // sessionId -> Map(leaseId -> local teardown)
   const sessionAttachGen = new Map(); // sessionId -> monotonic generation counter (cancels stale/concurrent attaches on detach!)
   const inFlightToolCalls = new Map(); // call key -> { sessionId, leaseId, promise } (NEVER evicted!)
   const completedToolCalls = new Map(); // call key -> result (LRU bounded)
@@ -264,6 +265,19 @@ export async function startVenueRuntime({
     let leases = revokedLeases.get(sessionId);
     if (!leases) revokedLeases.set(sessionId, leases = new Set());
     leases.add(leaseId);
+  }
+
+  function expireLocalLease(sessionId, leaseId) {
+    if (revokedLeases.get(sessionId)?.has(leaseId)) return Promise.resolve();
+    let expiries = locallyExpiredLeases.get(sessionId);
+    if (!expiries) locallyExpiredLeases.set(sessionId, expiries = new Map());
+    const existing = expiries.get(leaseId);
+    if (existing) return existing.cleanup;
+    const { promise: cleanup, resolve: done, reject: failed } = Promise.withResolvers();
+    expiries.set(leaseId, { desired: desiredAttachments.get(sessionId), cleanup });
+    detach({ sessionId, leaseId }, { localExpiry: true }).then(done, failed);
+    log({ event: 'venue-lease-expired', venueId, sessionId, leaseId });
+    return cleanup;
   }
 
   function clearDesiredTimers(desired) {
@@ -284,7 +298,19 @@ export async function startVenueRuntime({
         reconnectCount: desired.reconnectCount,
         ...(desired.lastError ? { lastError: desired.lastError } : {}),
       });
-      if (desiredAttachments.get(sessionId) !== desired) return null;
+      if (desiredAttachments.get(sessionId) !== desired) {
+        const expiry = locallyExpiredLeases.get(sessionId)?.get(desired.leaseId);
+        // The Gateway can extend the lease before its reply reaches the locally expired Venue.
+        if (expiry?.desired === desired && Date.parse(renewed?.leaseExpiresAt) > Date.now()) {
+          await expiry.cleanup;
+          if (locallyExpiredLeases.get(sessionId)?.get(desired.leaseId) === expiry
+            && !activeAttachments.has(sessionId) && !desiredAttachments.has(sessionId) && !attachingLeases.has(sessionId)
+            && !revokedLeases.get(sessionId)?.has(desired.leaseId)) {
+            await reconcileAttachment({ ...desired.req, expiresAt: renewed.leaseExpiresAt });
+          }
+        }
+        return null;
+      }
       if (renewed?.leaseExpiresAt) {
         const nextExp = Date.parse(renewed.leaseExpiresAt);
         if (Number.isFinite(nextExp)) {
@@ -295,8 +321,7 @@ export async function startVenueRuntime({
             if (liveAtt.expiryTimer) clearTimeout(liveAtt.expiryTimer);
             const delayMs = Math.max(0, nextExp - Date.now());
             liveAtt.expiryTimer = setTimeout(() => {
-              log({ event: 'venue-lease-expired', venueId, sessionId, leaseId: liveAtt.leaseId });
-              detach({ sessionId, leaseId: liveAtt.leaseId }).catch(() => {});
+              expireLocalLease(sessionId, liveAtt.leaseId).catch(() => {});
             }, Math.min(delayMs, 2_147_483_647));
             liveAtt.expiryTimer.unref();
           }
@@ -304,7 +329,13 @@ export async function startVenueRuntime({
       }
       return renewed;
     } catch (err) {
-      if (desiredAttachments.get(sessionId) !== desired) return null;
+      if (desiredAttachments.get(sessionId) !== desired) {
+        if ((err?.code === 'not-found' || err?.code === 'conflict')
+          && locallyExpiredLeases.get(sessionId)?.get(desired.leaseId)?.desired === desired) {
+          await detach({ sessionId, leaseId: desired.leaseId }).catch(() => {});
+        }
+        return null;
+      }
       if (err?.code === 'not-found' || err?.code === 'conflict') {
         // Deliberately detached or session closed at the Gateway: stop desired-state reconciliation cleanly.
         log({ event: 'venue-desired-state-ended', venueId, sessionId, reason: err.message });
@@ -376,18 +407,30 @@ export async function startVenueRuntime({
     } catch {}
   }
 
-  async function detach({ sessionId, leaseId = null, force = false } = {}) {
+  async function detach({ sessionId, leaseId = null, force = false } = {}, { localExpiry = false } = {}) {
     const keys = sessionId ? [sessionId] : [...new Set([...activeAttachments.keys(), ...desiredAttachments.keys(), ...sessionAttachGen.keys()])];
     const matches = record => record && (force || !leaseId || record.leaseId === leaseId);
     const retiringAttachments = [];
     const cancelledAttaches = [];
+    const expiring = [];
     for (const sid of keys) {
-      revokeLease(sid, leaseId);
+      if (!localExpiry) revokeLease(sid, leaseId);
       const att = activeAttachments.get(sid);
       const desired = desiredAttachments.get(sid);
       const attaching = attachingLeases.get(sid);
+      const expiries = locallyExpiredLeases.get(sid);
+      if (!localExpiry && expiries) {
+        for (const expiredId of leaseId && !force ? [leaseId] : expiries.keys()) {
+          const expiry = expiries.get(expiredId);
+          if (!expiry) continue;
+          revokeLease(sid, expiredId);
+          expiries.delete(expiredId);
+          expiring.push(expiry.cleanup);
+        }
+        if (!expiries.size) locallyExpiredLeases.delete(sid);
+      }
       for (const record of [att, desired, attaching]) {
-        if (matches(record)) revokeLease(sid, record.leaseId);
+        if (!localExpiry && matches(record)) revokeLease(sid, record.leaseId);
       }
       if (matches(desired)) {
         clearDesiredTimers(desired);
@@ -407,7 +450,7 @@ export async function startVenueRuntime({
     }
     // Everything above is synchronous: no matching reconnect can admit work while cleanup waits.
     const drains = keys.map(sid => drainVenueLeaseTools(sid, force ? null : leaseId, inFlightToolCalls));
-    await Promise.all([...drains, ...cancelledAttaches, ...retiringAttachments.map(async ([sid, att]) => {
+    await Promise.all([...drains, ...expiring, ...cancelledAttaches, ...retiringAttachments.map(async ([sid, att]) => {
       clearProjectedTools(att);
       try { await att.subscription?.close?.(); } catch {}
       try { await att.ahp?.close?.(); } catch {}
@@ -430,6 +473,17 @@ export async function startVenueRuntime({
     const expiresAtMs = typeof req.expiresAt === 'string' && Number.isFinite(Date.parse(req.expiresAt))
       ? Date.parse(req.expiresAt)
       : null;
+    const expiry = locallyExpiredLeases.get(sessionId)?.get(leaseId);
+    if (expiry) {
+      if (expiresAtMs === null) throw new Error('Restoring a locally expired lease requires an updated Gateway expiry');
+      const generation = sessionAttachGen.get(sessionId);
+      await expiry.cleanup;
+      if (revokedLeases.get(sessionId)?.has(leaseId) || generation !== sessionAttachGen.get(sessionId)
+        || [activeAttachments, attachingLeases, desiredAttachments].some(records => {
+          const current = records.get(sessionId);
+          return current && current.leaseId !== leaseId;
+        })) throw revokedAttachError();
+    }
     if (expiresAtMs !== null && Date.now() >= expiresAtMs) {
       throw new Error(`Refusing attachment with already-expired lease "${leaseId || ''}" (${req.expiresAt})`);
     }
@@ -699,7 +753,7 @@ export async function startVenueRuntime({
               error: { message: `Venue "${venueId}" attachment lease "${leaseId || ''}" expired` },
             },
           });
-          detach({ sessionId, leaseId }).catch(() => {});
+          expireLocalLease(sessionId, leaseId).catch(() => {});
           return;
         }
 
@@ -837,13 +891,15 @@ export async function startVenueRuntime({
       if (expiresAtMs !== null) {
         const delayMs = Math.max(0, expiresAtMs - Date.now());
         attRecord.expiryTimer = setTimeout(() => {
-          log({ event: 'venue-lease-expired', venueId, sessionId, leaseId });
-          detach({ sessionId, leaseId }).catch(() => {});
+          expireLocalLease(sessionId, leaseId).catch(() => {});
         }, Math.min(delayMs, 2_147_483_647));
         attRecord.expiryTimer.unref();
       }
 
       activeAttachments.set(sessionId, attRecord);
+      const expiries = locallyExpiredLeases.get(sessionId);
+      expiries?.delete(leaseId);
+      if (expiries && !expiries.size) locallyExpiredLeases.delete(sessionId);
 
       // Register or refresh desired-state tracking + automatic lease renewal heartbeat so deliberate
       // attachments remain healthy and never silently drop out from under an active session!
