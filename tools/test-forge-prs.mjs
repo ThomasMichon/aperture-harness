@@ -17,6 +17,7 @@ import { createGatewayStateStore } from '../modules/gateway/state-store.mjs';
 const github = normalizeForgeRepo('https://github.com/example/app');
 const gitea = normalizeForgeRepo('https://forge.example.org/example/app', { defaultForgeKind: 'gitea' });
 const ado = normalizeForgeRepo('https://dev.azure.com/example/project/_git/app');
+const adoRevision = { lastMergeSourceCommit: { commitId: 'head-sha' }, targetRefName: 'refs/heads/main' };
 const prPayload = {
   number: 1, title: 'Add a feature', state: 'open', user: { id: 41, login: 'author' },
   head: { ref: 'feature', sha: 'head-sha' }, base: { ref: 'main' },
@@ -234,6 +235,31 @@ test('public PR writes treat explicit HTTP and HTTPS default ports as the same p
     await assert.rejects(store.submitPrReview({ prId, reviewer: 'other', verdict: 'comment', body: https }), blocked);
     await assert.rejects(store.mergePr({ prId, commitTitle: `Merge ${http}` }), blocked);
     assert.equal((await store.getPr(prId)).pr.state, 'open');
+  } finally { store.close(); }
+});
+
+test('signed object-storage URLs never reach forge writes', async () => {
+  let writes = 0;
+  const adapterRegistry = registry(github, async () => {
+    writes++;
+    return response(prPayload);
+  });
+  const store = openForgeStore(':memory:', { adapterRegistry });
+  try {
+    store.upsertRepo({ ...github, visibility: 'public' });
+    const args = { repo: github.repoKey, title: 'Feature', headRef: 'feature' };
+    const { pr: { prId } } = await store.openPr(args);
+    const amz = 'https://objects.example.org/report?X-Amz-Signature=fixture';
+    const goog = 'https://objects.example.org/report?alt=media&x-goog-%53ignature=fixture';
+    const blocked = { code: 'credential-in-content' };
+    await assert.rejects(store.openPr({ ...args, body: amz }), blocked);
+    await assert.rejects(store.updatePr({ prId, body: goog }), blocked);
+    await assert.rejects(store.replyToPrThread({ prId, body: goog }), blocked);
+    await assert.rejects(store.submitPrReview({ prId, reviewer: 'other', verdict: 'comment', body: amz }), blocked);
+    await assert.rejects(store.submitPrReview({
+      prId, reviewer: 'other', verdict: 'comment', comments: [{ path: 'x.mjs', line: 1, body: goog }],
+    }), blocked);
+    assert.equal(writes, 1);
   } finally { store.close(); }
 });
 
@@ -598,7 +624,7 @@ test('ADO resumes at the first unacknowledged write after reopening the store', 
 
 test('Azure DevOps review threads keep blocking decisions and normalized authors after refresh', async () => {
   const remoteThreads = [];
-  const remote = { pullRequestId: 1, title: 'Feature', status: 'active', createdBy: { id: 'author-id' } };
+  const remote = { ...adoRevision, pullRequestId: 1, title: 'Feature', status: 'active', createdBy: { id: 'author-id' } };
   const adapterRegistry = registry(ado, async (url, { method, body }) => {
     if (url.includes('/connectionData?')) return response({ authenticatedUser: { id: 'reviewer-id' } });
     if (method === 'PUT') return response({ id: 'reviewer-id', uniqueName: 'reviewer' });
@@ -639,7 +665,7 @@ test('Azure DevOps comment reviews leave an existing changes-requested vote inta
   let vote = -10;
   let votesWritten = 0;
   const remote = () => ({
-    pullRequestId: 1, title: 'Feature', status: 'active', createdBy: { id: 'author-id', uniqueName: 'author' },
+    ...adoRevision, pullRequestId: 1, title: 'Feature', status: 'active', createdBy: { id: 'author-id', uniqueName: 'author' },
     reviewers: [{ id: 'reviewer-id', uniqueName: 'reviewer', vote }],
   });
   const adapterRegistry = registry(ado, async (url, { method, body }) => {
@@ -768,7 +794,7 @@ test('reconciling waits settle claims before returning stored terminal events, w
   const adapterRegistry = registry(ado, async (url, { method }) => {
     if (method === 'GET') upstreamReads++;
     if (/\/(threads|statuses)\?/u.test(url)) return response({ value: [] });
-    return response({ pullRequestId: 1, title: 'Feature', status, createdBy: { id: 'author-id' } });
+    return response({ ...adoRevision, pullRequestId: 1, title: 'Feature', status, createdBy: { id: 'author-id' } });
   });
   const state = createGatewayStateStore({ statePath: null });
   const store = openForgeStore(':memory:', { adapterRegistry });
@@ -919,7 +945,7 @@ test('background reconciliation restores a closed PR claim when the forge reopen
   let status = 'active';
   const adapterRegistry = registry(ado, async url => {
     if (/\/(threads|statuses)\?/u.test(url)) return response({ value: [] });
-    return response({ pullRequestId: 1, title: 'Feature', status, createdBy: { id: 'author-id' } });
+    return response({ ...adoRevision, pullRequestId: 1, title: 'Feature', status, createdBy: { id: 'author-id' } });
   });
   const state = createGatewayStateStore({ statePath: null });
   const store = openForgeStore(':memory:', { adapterRegistry });

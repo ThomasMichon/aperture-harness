@@ -25,6 +25,7 @@ The Hub defaults to `<state-file>.forges.sqlite`. Set `forges.storePath` to reus
 
 `prs.wait` reads recorded events without contacting the forge or modifying Gateway state. The visible Workbench drawer uses it to watch the selected Thread's open pull requests. Authorized writers can use `prs.waitReconcile` to poll the forge, update snapshots, and reconcile claims. Before returning a merge or close event, `prs.waitReconcile` settles any outstanding claim if the stored PR is still merged or closed.
 Gateway commits each PR snapshot and its cursor events in the same transaction. If ownership changes while a forge operation is in flight, subscribers can still observe the committed event, and the current owner can reconcile the claim.
+Gateway rejects refresh responses with a mismatched PR ID or an open PR without a head commit and base branch. PR content cannot include signed object-storage URLs.
 
 For GitHub, Gateway combines the checks in the repository's PR profile with required check names from readable base-branch protection and active rulesets. Keep required checks in the local profile if Vault or GitHub does not allow those policy reads.
 For Azure DevOps, Gateway uses checks from the iteration that matches the current PR head, plus checks that apply to the whole PR.

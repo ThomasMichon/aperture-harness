@@ -300,7 +300,7 @@ export function normalizeForgeRepo(input, {
 }
 
 const URL_USERINFO_RE = /(?:[a-z][a-z0-9+.-]*:)?\/\/[^/\s@<>"']+@/iu;
-const SECRET_URL_PARAM_RE = /[?#&;](?:token|access[_-]?token|refresh[_-]?token|api[_-]?key|key|password|passwd|pwd|secret|sig|signature|auth|authorization|pat|client[_-]?secret)=[^&#;\s<>"']+/iu;
+const SECRET_URL_PARAM_RE = /[?#&;](?:token|access[_-]?token|refresh[_-]?token|api[_-]?key|key|password|passwd|pwd|secret|sig|signature|x-amz-signature|x-goog-signature|auth|authorization|pat|client[_-]?secret)=[^&#;\s<>"']+/iu;
 
 export function containsForgeCredential(text) {
   const raw = String(text ?? '');

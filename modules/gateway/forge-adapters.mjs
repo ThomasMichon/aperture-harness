@@ -516,6 +516,22 @@ function hasMergeConfirmation(raw) {
   return raw?.merged === true || (typeof raw?.merged_at === 'string' && Number.isFinite(Date.parse(raw.merged_at)));
 }
 
+function validatePrRead(forge, number, { nativeNumber, state, activeState, terminalStates, headSha, baseRef }) {
+  const nonEmpty = value => typeof value === 'string' && value.trim() !== '';
+  if (!hasNativeNumericId(nativeNumber) || String(nativeNumber) !== String(number)
+      || (state !== activeState && !terminalStates.includes(state))
+      || (state === activeState && (!nonEmpty(headSha) || !nonEmpty(baseRef)))) {
+    throw Object.assign(new Error(`${forge} returned an invalid pull request identity, state, or revision`), { code: 'forge-invalid-response' });
+  }
+}
+
+function validateGitHubStylePrRead(forge, number, pr) {
+  validatePrRead(forge, number, {
+    nativeNumber: pr?.number, state: pr?.state, activeState: 'open', terminalStates: ['closed'],
+    headSha: pr?.head?.sha, baseRef: pr?.base?.ref,
+  });
+}
+
 function computeNormalizedPr({
   repo,
   number,
@@ -874,6 +890,7 @@ function createGitHubAdapter({ fetchFn = globalThis.fetch, accountBindings = {},
       const base = buildApiBaseUrl(repo);
       const root = `${base}/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.repo)}`;
       const prData = await requestJson(fetchFn, `${root}/pulls/${number}`, { headers });
+      validateGitHubStylePrRead('GitHub', number, prData);
       const requiredByForge = new Set(await requiredChecksForBranch(root, prData.base?.ref, headers));
       const required = new Set([...requiredByForge, ...normalizePrProfile(prProfile).requiredChecks]);
       const reviewsRaw = await requestPaginatedItems(fetchFn, `${root}/pulls/${number}/reviews?per_page=100`, {
@@ -1252,6 +1269,11 @@ function createAdoAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, re
       const { headers } = await authContextFor(repo, explicitBinding);
       const base = buildApiBaseUrl(repo);
       const prData = await requestJson(fetchFn, `${base}/pullrequests/${number}?api-version=7.1`, { headers });
+      validatePrRead('Azure DevOps', number, {
+        nativeNumber: prData?.pullRequestId, state: prData?.status, activeState: 'active', terminalStates: ['abandoned', 'completed'],
+        headSha: prData?.lastMergeSourceCommit?.commitId,
+        baseRef: typeof prData?.targetRefName === 'string' ? prData.targetRefName.replace(/^refs\/heads\//u, '') : null,
+      });
       const threadsRaw = await requestPaginatedItems(fetchFn, `${base}/pullrequests/${number}/threads?api-version=7.1`, {
         headers,
         mode: 'ado',
@@ -1623,6 +1645,7 @@ function createGiteaAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, 
       const base = buildApiBaseUrl(repo);
       const root = `${base}/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.repo)}`;
       const prData = await requestJson(fetchFn, `${root}/pulls/${number}`, { headers });
+      validateGitHubStylePrRead('Gitea', number, prData);
       const reviewsRaw = await requestPaginatedItems(fetchFn, `${root}/pulls/${number}/reviews`, {
         headers,
         extractItems(data) {

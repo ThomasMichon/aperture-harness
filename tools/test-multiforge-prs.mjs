@@ -21,6 +21,9 @@ import { createControlPlane } from '../modules/gateway/control-api.mjs';
 import { createGatewayStateStore } from '../modules/gateway/state-store.mjs';
 import { renderObservatoryHtml } from '../modules/gateway/web-ui.mjs';
 
+const gitStyleRevision = { head: { ref: 'feature', sha: 'head-sha' }, base: { ref: 'main' } };
+const adoRevision = { lastMergeSourceCommit: { commitId: 'head-sha' }, targetRefName: 'refs/heads/main' };
+
 function makeJsonResponse(status, body) {
   return {
     ok: status >= 200 && status < 300,
@@ -29,6 +32,13 @@ function makeJsonResponse(status, body) {
     async text() { return body === undefined ? '' : JSON.stringify(body); },
     async json() { return body; },
   };
+}
+
+function emptyForgeRevisionData(path) {
+  if (path.includes('/branches/')) return makeJsonResponse(404, {});
+  if (path.endsWith('/check-runs')) return makeJsonResponse(200, { check_runs: [] });
+  if (path.endsWith('/status') || path.endsWith('/statuses')) return makeJsonResponse(200, []);
+  return null;
 }
 
 describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-Conversations', () => {
@@ -693,8 +703,8 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
           if (url === expectedGraphql) {
             return makeJsonResponse(200, { data: { repository: { pullRequest: { reviewThreads: { pageInfo: {}, nodes: [] } } } } });
           }
-          if (url.endsWith('/pulls/1')) return makeJsonResponse(200, { number: 1, title: 'Feature' });
-          return makeJsonResponse(200, []);
+          if (url.endsWith('/pulls/1')) return makeJsonResponse(200, { ...gitStyleRevision, number: 1, title: 'Feature', state: 'open' });
+          return emptyForgeRevisionData(new URL(url).pathname) || makeJsonResponse(200, []);
         },
       });
       await adapters.getAdapter(repo).getPr(repo, 1);
@@ -719,7 +729,7 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
         const path = new URL(url).pathname;
         if (path.endsWith('/statuses')) return makeJsonResponse(200, { value: entries });
         if (path.endsWith('/threads')) return makeJsonResponse(200, { value: [] });
-        return makeJsonResponse(200, { pullRequestId: 1, title: 'Feature', status: method === 'PATCH' ? 'completed' : 'active' });
+        return makeJsonResponse(200, { ...adoRevision, pullRequestId: 1, title: 'Feature', status: method === 'PATCH' ? 'completed' : 'active' });
       },
     });
     const store = openForgeStore(':memory:', { adapterRegistry: adapters });
@@ -757,6 +767,7 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
         return makeJsonResponse(200, {
           pullRequestId: 1, title: 'Feature', status: method === 'PATCH' ? 'completed' : 'active',
           lastMergeSourceCommit: { commitId: 'current-head' },
+          targetRefName: 'refs/heads/main',
         });
       },
     });
@@ -793,7 +804,8 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
         }
         if (path.endsWith('/reviews')) return makeJsonResponse(200, [{ id: 1, state: 'COMMENT' }]);
         if (path.endsWith('/comments')) return makeJsonResponse(200, []);
-        return makeJsonResponse(200, { number: 1, title: 'Feature', state: 'open' });
+        if (path.endsWith('/statuses')) return makeJsonResponse(200, []);
+        return makeJsonResponse(200, { ...gitStyleRevision, number: 1, title: 'Feature', state: 'open' });
       },
     });
     const stateStore = createGatewayStateStore({ statePath: null });
@@ -963,7 +975,8 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
         if (path.endsWith('/reviews')) return makeJsonResponse(200, method === 'POST' ? { id: 3 } : reviews);
         if (/\/reviews\/[123]\/comments$/u.test(path)) return makeJsonResponse(200, path.endsWith('/2/comments') ? [] : [comment]);
         if (path.endsWith('/comments')) return makeJsonResponse(200, []);
-        return makeJsonResponse(200, { number: 1, title: 'Feature', state: 'open' });
+        if (path.endsWith('/statuses')) return makeJsonResponse(200, []);
+        return makeJsonResponse(200, { ...gitStyleRevision, number: 1, title: 'Feature', state: 'open' });
       },
     });
     const adapter = registry.getAdapter(repo);
@@ -990,7 +1003,7 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
         const nativeBody = initiallyAvailable ? body : 'Edited inline note';
         const rawPr = {
           number: 1, title: 'Feature', state: 'open', user: { login: 'author' },
-          head: { ref: 'feature' }, base: { ref: 'main' },
+          ...gitStyleRevision,
         };
         let discover = initiallyAvailable;
         let reviewPosts = 0;
@@ -1020,6 +1033,8 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
             if (path.endsWith('/reviews')) return makeJsonResponse(200, [{ id: 20, state: github ? 'COMMENTED' : 'COMMENT', user: { login: 'reviewer' } }]);
             if (path.endsWith('/comments')) return makeJsonResponse(200, []);
             if (path.includes('/protection/') || path.includes('/rules/branches/')) return makeJsonResponse(404, {});
+            if (path.endsWith('/check-runs')) return makeJsonResponse(200, { check_runs: [] });
+            if (path.endsWith('/status') || path.endsWith('/statuses')) return makeJsonResponse(200, []);
             return makeJsonResponse(200, rawPr);
           },
         });
@@ -1066,7 +1081,7 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
 
   test('malformed Gitea review lists cannot clear a cached changes-requested verdict or permit merges', async () => {
     const repo = normalizeForgeRepo('gitea:forge.example.org/team/app');
-    const raw = { number: 1, title: 'Feature', state: 'open', head: { ref: 'feature' } };
+    const raw = { ...gitStyleRevision, number: 1, title: 'Feature', state: 'open' };
     let reviews = makeJsonResponse(200, [{ id: 1, state: 'REQUEST_CHANGES', user: { login: 'reviewer' } }]);
     let mergePosts = 0;
     const adapterRegistry = createForgeAdapterRegistry({
@@ -1077,7 +1092,7 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
         if (path.endsWith('/reviews')) return reviews;
         if (path.endsWith('/comments')) return makeJsonResponse(200, []);
         if (path.endsWith('/merge')) mergePosts++;
-        return makeJsonResponse(200, raw);
+        return emptyForgeRevisionData(path) || makeJsonResponse(200, raw);
       },
     });
     const store = openForgeStore(':memory:', { adapterRegistry });
@@ -1108,8 +1123,8 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
       let malformed = false;
       let invalidReview;
       const raw = forgeKind === 'ado'
-        ? { pullRequestId: 1, title: 'Feature', status: 'active', createdBy: { uniqueName: 'author' } }
-        : { number: 1, title: 'Feature', state: 'open', head: { ref: 'feature' } };
+        ? { ...adoRevision, pullRequestId: 1, title: 'Feature', status: 'active', createdBy: { uniqueName: 'author' } }
+        : { ...gitStyleRevision, number: 1, title: 'Feature', state: 'open' };
       const adapterRegistry = createForgeAdapterRegistry({
         accountBindings: { [repo.repoKey]: 'example-forge' },
         resolveVaultCredential: async () => ({ token: 'fixture-token' }),
@@ -1129,8 +1144,8 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
             return makeJsonResponse(200, invalidReview ?? (malformed ? {} : [{ id: 1, state: 'CHANGES_REQUESTED', user: { login: 'reviewer' } }]));
           }
           if (path.endsWith('/comments')) return makeJsonResponse(200, []);
-          if (path.endsWith('/statuses')) return makeJsonResponse(200, { value: [] });
-          return makeJsonResponse(200, raw);
+          if (path.endsWith('/statuses')) return makeJsonResponse(200, forgeKind === 'ado' ? { value: [] } : []);
+          return emptyForgeRevisionData(path) || makeJsonResponse(200, raw);
         },
       });
       const store = openForgeStore(':memory:', { adapterRegistry });
@@ -1154,6 +1169,56 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
     }
   });
 
+  test('invalid PR identities and missing active revisions stop the refresh before dependent reads', async () => {
+    for (const kind of ['github', 'ado', 'gitea']) {
+      const repo = normalizeForgeRepo({
+        github: 'github:github.com/example/app', ado: 'ado:dev.azure.com/example/web/app', gitea: 'gitea:forge.example.org/example/app',
+      }[kind]);
+      const ado = kind === 'ado';
+      const valid = ado ? { ...adoRevision, pullRequestId: 1, status: 'active' }
+        : { ...gitStyleRevision, number: 1, state: 'open' };
+      let current = valid;
+      let dependentReads = 0;
+      const registry = createForgeAdapterRegistry({
+        accountBindings: { default: 'example-forge' },
+        resolveVaultCredential: async () => ({ token: 'fixture-token' }),
+        async fetchFn(url) {
+          const path = new URL(url).pathname;
+          if (path.endsWith('/pulls') || path.endsWith('/pullrequests') || /\/(?:pulls|pullrequests)\/1$/u.test(path)) {
+            return makeJsonResponse(200, current);
+          }
+          dependentReads++;
+          if (path.endsWith('/check-runs')) return makeJsonResponse(200, { check_runs: [{ name: 'validate', status: 'completed', conclusion: 'failure' }] });
+          if (ado && path.endsWith('/statuses')) return makeJsonResponse(200, { value: [{ context: { name: 'validate' }, state: 'failed' }] });
+          if (path.endsWith('/statuses')) return makeJsonResponse(200, [{ context: 'validate', state: 'failure' }]);
+          if (path.endsWith('/graphql')) {
+            return makeJsonResponse(200, { data: { repository: { pullRequest: { reviewThreads: { pageInfo: {}, nodes: [] } } } } });
+          }
+          return emptyForgeRevisionData(path) || makeJsonResponse(200, ado ? { value: [] } : []);
+        },
+      });
+      const store = openForgeStore(':memory:', { adapterRegistry: registry });
+      try {
+        store.upsertRepo(repo);
+        const { pr: { prId } } = await store.openPr({ repo: repo.repoKey, title: 'Feature', headRef: 'feature' });
+        const good = await store.getPr(prId, { refresh: true });
+        assert.equal(good.pr.checks[0].status, 'failure');
+        const readsBefore = dependentReads;
+        const invalidResponses = ado
+          ? [{ ...valid, pullRequestId: 2 }, { ...valid, status: '' }, { ...valid, lastMergeSourceCommit: {} }, { ...valid, targetRefName: 'refs/heads/' }]
+          : [{ ...valid, number: 2 }, { ...valid, state: 'unknown' }, { ...valid, head: { sha: ' ' } }, { ...valid, base: {} }];
+        for (const invalid of invalidResponses) {
+          current = invalid;
+          await assert.rejects(store.getPr(prId, { refresh: true }), { code: 'forge-invalid-response' });
+          assert.equal(dependentReads, readsBefore);
+          assert.deepEqual(await store.getPr(prId), good);
+        }
+        current = ado ? { pullRequestId: 1, status: 'abandoned' } : { number: 1, state: 'closed' };
+        assert.equal((await store.getPr(prId, { refresh: true })).pr.state, 'closed');
+      } finally { store.close(); }
+    }
+  });
+
   test('malformed check lists from each forge retain the last good CI snapshot', async () => {
     for (const [forgeKind, endpoint, invalid, valid] of [
       ['github', '/check-runs', { message: 'Unavailable' }, { check_runs: [{ name: 'ci', status: 'completed', conclusion: 'failure' }] }],
@@ -1165,8 +1230,8 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
         github: 'github:github.com/example/app', gitea: 'gitea:forge.example.org/example/app', ado: 'ado:dev.azure.com/example/web/app',
       }[forgeKind]);
       const raw = forgeKind === 'ado'
-        ? { pullRequestId: 1, title: 'Feature', status: 'active' }
-        : { number: 1, title: 'Feature', state: 'open', head: { ref: 'feature', sha: 'head-sha' } };
+        ? { ...adoRevision, pullRequestId: 1, title: 'Feature', status: 'active' }
+        : { ...gitStyleRevision, number: 1, title: 'Feature', state: 'open' };
       let bad = false;
       const adapterRegistry = createForgeAdapterRegistry({
         accountBindings: { [repo.repoKey]: 'example-forge' },
@@ -1181,7 +1246,7 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
           if (path.endsWith('/graphql')) {
             return makeJsonResponse(200, { data: { repository: { pullRequest: { reviewThreads: { pageInfo: {}, nodes: [] } } } } });
           }
-          return makeJsonResponse(200, raw);
+          return emptyForgeRevisionData(path) || makeJsonResponse(200, raw);
         },
       });
       const store = openForgeStore(':memory:', { adapterRegistry });
@@ -1209,7 +1274,7 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
         if (method === 'PATCH') return makeJsonResponse(200, reply);
         if (path.endsWith('/threads')) return makeJsonResponse(200, { value: [thread] });
         if (path.endsWith('/statuses')) return makeJsonResponse(200, { value: [] });
-        return makeJsonResponse(200, { pullRequestId: 1, title: 'Feature', status: 'active' });
+        return makeJsonResponse(200, { ...adoRevision, pullRequestId: 1, title: 'Feature', status: 'active' });
       },
     });
     const store = openForgeStore(':memory:', { adapterRegistry });
@@ -1232,7 +1297,7 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
 
   test('invalid successful GitHub policy and discussion responses cannot erase a good snapshot', async () => {
     const repo = normalizeForgeRepo('github:github.com/example/app');
-    const raw = { number: 1, title: 'Feature', state: 'open', head: { ref: 'feature' }, base: { ref: 'main' } };
+    const raw = { ...gitStyleRevision, number: 1, title: 'Feature', state: 'open' };
     let classic = makeJsonResponse(200, { checks: [{ context: 'classic-ci' }] });
     let rules = makeJsonResponse(200, []);
     let discussions = makeJsonResponse(200, [{ id: 1, body: 'Existing discussion' }]);
@@ -1248,7 +1313,7 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
         }
         if (path.endsWith('/reviews')) return makeJsonResponse(200, []);
         if (path.endsWith('/comments')) return discussions;
-        return makeJsonResponse(200, raw);
+        return emptyForgeRevisionData(path) || makeJsonResponse(200, raw);
       },
     });
     const store = openForgeStore(':memory:', { adapterRegistry });
@@ -1298,7 +1363,7 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
         if (path.endsWith('/reviews')) return makeJsonResponse(200, reviews);
         if (path.endsWith('/comments')) return makeJsonResponse(200, []);
         if (path.endsWith('/merge')) return makeJsonResponse(200, { merged: true });
-        return makeJsonResponse(200, { number: 1, title: 'Feature', state: 'open', user: { login: 'author' } });
+        return emptyForgeRevisionData(path) || makeJsonResponse(200, { ...gitStyleRevision, number: 1, title: 'Feature', state: 'open', user: { login: 'author' } });
       },
     });
     const store = openForgeStore(':memory:', { adapterRegistry });
@@ -1317,7 +1382,7 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
     const repo = normalizeForgeRepo('github:github.com/example/app');
     const selfMerge = { mergePolicy: 'self-merge', requiredApprovals: 0 };
     const humanOnly = { ...selfMerge, mergePolicy: 'human-only' };
-    const raw = { number: 1, title: 'Feature', state: 'open', head: { ref: 'feature', sha: 'head-sha' } };
+    const raw = { ...gitStyleRevision, number: 1, title: 'Feature', state: 'open' };
     let duringRefresh;
     let duringCredential;
     let mergeWrites = 0;
@@ -1337,7 +1402,7 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
         if (path.endsWith('/comments') || path.endsWith('/reviews')) return makeJsonResponse(200, []);
         if (path.endsWith('/merge')) { mergeWrites++; return makeJsonResponse(200, { merged: true }); }
         if (method === 'GET' && path.endsWith('/pulls/1')) await duringRefresh?.();
-        return makeJsonResponse(200, raw);
+        return emptyForgeRevisionData(path) || makeJsonResponse(200, raw);
       },
     });
     const store = openForgeStore(':memory:', { adapterRegistry });
@@ -1473,7 +1538,7 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
         if (path.endsWith('/reviews') || path.endsWith('/comments')) return makeJsonResponse(200, []);
         if (path.endsWith('/check-runs')) return makeJsonResponse(200, { check_runs: [] });
         if (path.endsWith('/status')) return makeJsonResponse(200, { statuses: [] });
-        return makeJsonResponse(200, { number: 1, title: 'Feature', state: 'open', head: { ref: 'feature', sha: 'head-sha' } });
+        return emptyForgeRevisionData(path) || makeJsonResponse(200, { ...gitStyleRevision, number: 1, title: 'Feature', state: 'open' });
       },
     });
     const store = openForgeStore(':memory:', { adapterRegistry });
@@ -1503,7 +1568,7 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
 
   test('GitHub resolves blocking discussions locally with claim and Vault authorization but keeps inline resolution native', async () => {
     const repo = normalizeForgeRepo('github:github.com/example/app');
-    const raw = { number: 1, title: 'Feature', state: 'open', head: { ref: 'feature' }, base: { ref: 'main' } };
+    const raw = { ...gitStyleRevision, number: 1, title: 'Feature', state: 'open' };
     let vaultAllowed = true;
     let nativeMutations = 0;
     const adapterRegistry = createForgeAdapterRegistry({
@@ -1529,7 +1594,7 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
         }
         if (path.endsWith('/reviews')) return makeJsonResponse(200, []);
         if (path.includes('/protection/') || path.includes('/rules/branches/')) return makeJsonResponse(404, {});
-        return makeJsonResponse(200, raw);
+        return emptyForgeRevisionData(path) || makeJsonResponse(200, raw);
       },
     });
     const stateStore = createGatewayStateStore({ statePath: null });
@@ -1580,7 +1645,7 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
         }
         if (path.endsWith('/reviews/20/comments')) return available ? makeJsonResponse(200, available) : makeJsonResponse(503, {});
         if (path.endsWith('/comments')) return makeJsonResponse(200, []);
-        return makeJsonResponse(200, { number: 1, title: 'Feature', state: 'open', head: { ref: 'feature' } });
+        return emptyForgeRevisionData(path) || makeJsonResponse(200, { ...gitStyleRevision, number: 1, title: 'Feature', state: 'open' });
       },
     });
     const store = openForgeStore(':memory:', { adapterRegistry });
@@ -1625,7 +1690,7 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
           if (path.endsWith('/comments') || path.endsWith('/reviews')) return makeJsonResponse(200, []);
           if (path.endsWith('/check-runs')) return makeJsonResponse(200, { check_runs: [] });
           if (path.endsWith('/status')) return makeJsonResponse(200, { statuses: [] });
-          return makeJsonResponse(200, { number: 1, title: 'Feature', state: 'open', head: { ref: 'feature', sha: 'head-sha' } });
+          return emptyForgeRevisionData(path) || makeJsonResponse(200, { ...gitStyleRevision, number: 1, title: 'Feature', state: 'open' });
         },
       });
       const store = openForgeStore(':memory:', { adapterRegistry });
@@ -1648,7 +1713,7 @@ describe('Phase 8.2 Multi-Forge Repository Normalization, Working Sets & PRs-as-
   test('Azure DevOps team rollups do not satisfy individual approval gates', async () => {
     const repo = normalizeForgeRepo('ado:dev.azure.com/example/web/app');
     const raw = {
-      pullRequestId: 1, title: 'Feature', status: 'active', createdBy: { uniqueName: 'author' },
+      ...adoRevision, pullRequestId: 1, title: 'Feature', status: 'active', createdBy: { uniqueName: 'author' },
       reviewers: [
         { id: 'member-a', uniqueName: 'member-a', vote: 10 },
         { id: 'team', uniqueName: 'review-team', vote: 10, isContainer: true },
