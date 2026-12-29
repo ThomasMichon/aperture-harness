@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { AgendaSchedulerError } from './agenda-scheduler.mjs';
 import { generateApertureCodename, isApertureCodename } from './codenames.mjs';
 import { evaluateRoutineEvidence, MAX_ROUTINE_EXIT_CRITERIA, queryEmptyInbox } from './routines-and-inbox.mjs';
 import { openPipeStream } from './ssh-bridge.mjs';
@@ -27,7 +28,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
       type: 'object', required: ['sessionId', 'hostId', 'operation', 'authorityToken'],
       properties: {
         sessionId: { type: 'string' }, hostId: { type: 'string' },
-        operation: { type: 'string', enum: ['session.suspend', 'session.resume'] },
+        operation: { type: 'string', enum: ['session.suspend', 'session.resume', 'session.close'] },
         authorityToken: { type: 'string' },
       },
     },
@@ -304,6 +305,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
       required: ['sessionId'],
       properties: {
         sessionId: { type: 'string' },
+        agendaAction: { type: 'boolean', description: 'Use the Agenda operator pause path for assigned sessions.' },
         reason: { type: 'string' },
       },
     },
@@ -319,6 +321,8 @@ export const CONTROL_OPERATIONS = Object.freeze([
       properties: {
         sessionId: { type: 'string' },
         targetHostId: { type: 'string', description: 'Optional target online AHP Host ID to migrate a suspended session to (exports durable session state from source Host, imports onto target Host, resumes, and reattaches Venues).' },
+        agendaAction: { type: 'boolean', description: 'Resume assigned work through Agenda eligibility and Venue lock checks.' },
+        recoverForSettlement: { type: 'boolean', description: 'Resume an Agenda worker only to settle a blocking claim after interrupted retirement while its assignment still holds its Venue locks.' },
         skipStateTransfer: { type: 'boolean', description: 'When migrating with targetHostId, skip host-to-host state export/import if the target Host already shares or received /state out-of-band.' },
         reattachVenues: { type: 'boolean', description: 'Reattach previously attached Venues (default true).' },
         venueIds: { type: 'array', items: { type: 'string' } },
@@ -336,6 +340,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
       required: ['sessionId'],
       properties: {
         sessionId: { type: 'string' },
+        agendaAction: { type: 'boolean', description: 'Cancel the Agenda assignment before closing its session.' },
         releaseCleanClaims: { type: 'boolean', description: 'Automatically release clean/active claims on close (default true).' },
         force: { type: 'boolean', description: 'Force-release dirty/ahead claims on close (requires reason).' },
         reason: { type: 'string' },
@@ -560,6 +565,40 @@ export const CONTROL_OPERATIONS = Object.freeze([
     },
   },
   {
+    op: 'agenda.admit',
+    mcpName: 'agenda_admit_item',
+    mutating: true,
+    description: 'Admit an explicit Thread execution contract into the Global Agenda DAG (rejecting un-admitted external issues, Discuss mode, and dependency cycles).',
+    inputSchema: {
+      type: 'object',
+      required: ['threadId'],
+      oneOf: [{ required: ['itemId'] }, { required: ['idempotencyKey'] }],
+      properties: {
+        itemId: { type: 'string' },
+        idempotencyKey: { type: 'string' },
+        threadId: { type: 'string' },
+        lineageId: { type: 'string' },
+        routineId: { type: 'string' },
+        mode: { type: 'string', enum: ['Plan', 'Autopilot'] },
+        workClass: { type: 'string' },
+        priority: { type: 'number' },
+        estimatedCostUsd: { type: 'number' },
+        requiresLlm: { type: 'boolean' },
+        dependsOn: { type: 'array', items: { type: 'string' } },
+        childIds: { type: 'array', items: { type: 'string' } },
+        childSuccessPredicate: { type: 'string' },
+        requiredVenueLocks: { type: 'array', items: { type: 'string' } },
+        preferredWorkerId: { type: 'string' },
+        excludeAuthor: { type: 'boolean' },
+        authorSessionId: { type: 'string' },
+        providerId: { type: 'string' },
+        evictable: { type: 'boolean' },
+        isExternalTrackerIssue: { type: 'boolean' },
+        explicitAdmission: { type: 'boolean' },
+      },
+    },
+  },
+  {
     op: 'routines.register',
     mcpName: 'routines_register',
     mutating: true,
@@ -715,6 +754,20 @@ export const CONTROL_OPERATIONS = Object.freeze([
     },
   },
   {
+    op: 'agenda.list',
+    mcpName: 'agenda_list_items',
+    mutating: false,
+    description: 'List Global Agenda DAG items ordered by priority.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        status: { type: 'string' },
+        lineageId: { type: 'string' },
+        routineId: { type: 'string' },
+      },
+    },
+  },
+  {
     op: 'forum.threads.getAttachment',
     mcpName: 'forum_get_thread_attachment',
     mutating: false,
@@ -773,7 +826,21 @@ export const CONTROL_OPERATIONS = Object.freeze([
       properties: {
         eventType: { type: 'string' },
         task: { type: 'string' },
+        threadId: { type: 'string', description: 'Forum Thread whose Agenda budget accounts for model routing.' },
         payload: { type: 'object' },
+      },
+    },
+  },
+  {
+    op: 'agenda.dispatchNext',
+    mcpName: 'agenda_dispatch_next',
+    mutating: true,
+    description: 'Deterministically dispatch the highest-priority eligible Agenda item with atomic pre-dispatch spend reservation and Venue lock acquisition.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        availableWorkerIds: { type: 'array', items: { type: 'string' } },
+        idempotencyKey: { type: 'string' },
       },
     },
   },
@@ -883,6 +950,20 @@ export const CONTROL_OPERATIONS = Object.freeze([
     },
   },
   {
+    op: 'agenda.preempt',
+    mcpName: 'agenda_request_preempt',
+    mutating: true,
+    description: 'Eligibility-checked Preempt: verifies dependencies, budget, and Venue locks before suspending the lowest-priority compatible worker.',
+    inputSchema: {
+      type: 'object',
+      required: ['itemId'],
+      properties: {
+        itemId: { type: 'string' },
+        availableWorkerIds: { type: 'array', items: { type: 'string' } },
+      },
+    },
+  },
+  {
     op: 'inbox.answerSteeringCard',
     mcpName: 'inbox_answer_steering_card',
     mutating: true,
@@ -936,6 +1017,28 @@ export const CONTROL_OPERATIONS = Object.freeze([
         discussQuietDays: { type: 'number' },
         planQuietDays: { type: 'number' },
         autopilotStallHours: { type: 'number' },
+      },
+    },
+  },
+  {
+    op: 'agenda.complete',
+    mcpName: 'agenda_complete_item',
+    mutating: true,
+    description: 'Complete an Agenda item, releasing Venue locks and settling its reservation. Verified Forum work requires the evaluated artifactRevision.',
+    inputSchema: {
+      type: 'object',
+      required: ['itemId'],
+      properties: {
+        itemId: { type: 'string' },
+        status: { type: 'string', enum: ['verified', 'failed', 'canceled', 'superseded', 'parked'] },
+        actualCostUsd: { type: 'number' },
+        outcome: { type: 'string' },
+        assignmentId: { type: 'string' },
+        workerId: { type: 'string' },
+        artifactRevision: { type: 'integer', minimum: 1 },
+        operatorOverride: { type: 'boolean' },
+        reviewerSessionId: { type: 'string' },
+        prHeadSha: { type: 'string' },
       },
     },
   },
@@ -1020,6 +1123,52 @@ export const CONTROL_OPERATIONS = Object.freeze([
         tags: { type: 'array', items: { type: 'string' } },
         suggestExternalPromotion: { type: 'boolean' },
         directExternalWrite: { type: 'boolean' },
+      },
+    },
+  },
+  {
+    op: 'agenda.provider.reportHealth',
+    mcpName: 'agenda_report_provider_health',
+    mutating: true,
+    description: 'Report an observed model-provider failure or recovery. Include the probe ID when reporting a claimed recovery probe.',
+    inputSchema: {
+      type: 'object', required: ['healthy'],
+      properties: { providerId: { type: 'string' }, healthy: { type: 'boolean' }, probeId: { type: 'string' }, probeCooldownMs: { type: 'integer' } },
+    },
+  },
+  {
+    op: 'agenda.provider.claimProbe',
+    mcpName: 'agenda_claim_provider_probe',
+    mutating: true,
+    description: 'Claim one bounded recovery probe for an open model-provider circuit without dispatching model work.',
+    inputSchema: {
+      type: 'object',
+      properties: { providerId: { type: 'string' }, probeCooldownMs: { type: 'integer' } },
+    },
+  },
+  {
+    op: 'agenda.quota.setPressure',
+    mcpName: 'agenda_set_quota_pressure',
+    mutating: true,
+    description: 'Report the current provider quota pressure so Agenda can shed lower-priority work.',
+    inputSchema: {
+      type: 'object', required: ['level'],
+      properties: { level: { type: 'string', enum: ['normal', 'elevated', 'critical'] } },
+    },
+  },
+  {
+    op: 'agenda.budget.setCap',
+    mcpName: 'agenda_set_budget_cap',
+    mutating: true,
+    description: 'Configure hard and soft budget caps for a threadLineage, routine, or fleet scope.',
+    inputSchema: {
+      type: 'object',
+      required: ['scopeKind', 'hardLimitUsd'],
+      properties: {
+        scopeKind: { type: 'string', enum: ['threadLineage', 'routine', 'fleet'] },
+        scopeId: { type: 'string' },
+        hardLimitUsd: { type: 'number' },
+        softLimitUsd: { type: 'number' },
       },
     },
   },
@@ -1377,6 +1526,7 @@ export function createControlPlane({
   getComputePoolStore = null,
   getComputeDriver = null,
   assertComputeWritable = () => stateStore.assertWritable(),
+  getAgendaScheduler = null,
   getRoutinesStore = null,
   getRoutinesStoreForInspection = getRoutinesStore,
   onRoutineTickError = null,
@@ -1744,7 +1894,7 @@ export function createControlPlane({
     }
   }
 
-  function assertMachineAuthorized(machineId, actor, admin) {
+  function assertMachineAuthorized(machineId, actor, admin, { assignedReview = false } = {}) {
     if (!machineId) return;
     if (Array.isArray(actor?.allowedMachines) && actor.allowedMachines.length > 0 && !actor.allowedMachines.includes('*')) {
       if (!actor.allowedMachines.includes(machineId)) {
@@ -1762,6 +1912,8 @@ export function createControlPlane({
       }
       return;
     }
+    if (assignedReview && Array.isArray(actor.allowedMachines)
+      && (actor.allowedMachines.includes(machineId) || actor.allowedMachines.includes('*'))) return;
     const existingMachine = requireStore().getMachine(machineId);
     if (existingMachine?.principal && existingMachine.principal !== actor.principal) {
       throw new StateStoreError('forbidden', `Machine "${machineId}" is bound to principal "${existingMachine.principal}"`);
@@ -1789,7 +1941,13 @@ export function createControlPlane({
     if (!pressureLevels.includes(pressure)) {
       throw new StateStoreError('invalid-quota-pressure', 'Gateway returned an invalid quota pressure level');
     }
-    return pressure;
+    let agendaPressure = 'normal';
+    try {
+      agendaPressure = getAgendaScheduler?.()?.getQuotaPressureLevel() ?? 'normal';
+    } catch (error) {
+      if (!['agenda-unavailable', 'unsupported-schema'].includes(error.code)) throw error;
+    }
+    return pressureLevels[Math.max(pressureLevels.indexOf(pressure), pressureLevels.indexOf(agendaPressure))];
   }
 
   async function runModeratorSweep(params, actor, assertAllowed = assertMaintenanceWritable) {
@@ -1987,13 +2145,269 @@ export function createControlPlane({
     return { sess, hostRec, hostControlService };
   }
 
-  function dispatch(request, actor, heldSessionId = null) {
+  const agendaLifecycleAuthority = Symbol('agenda-lifecycle');
+  const agendaContinuationAuthority = Symbol('agenda-continuation');
+  const agendaSuspensionAuthority = Symbol('agenda-suspension');
+  const agendaReviewRetirementAuthority = Symbol('agenda-review-retirement');
+  const agendaRetirementAuthority = Symbol('agenda-retirement');
+  const agendaRolloutAuthority = Symbol('agenda-rollout');
+
+  function findAgendaAssignment(session) {
+    try {
+      const scheduler = getAgendaScheduler?.();
+      if (scheduler) {
+        const current = scheduler.getWorkerAssignment(session.sessionId);
+        if (!session.agendaAssignmentId || current?.assignmentId === session.agendaAssignmentId
+          || (current?.bindingPending && current.previousAssignmentId === session.agendaAssignmentId)) return current;
+        if (!current && scheduler.hasCompletedAssignment(session.sessionId, session.agendaAssignmentId)) return null;
+        throw new StateStoreError('agenda-assignment-unmatched', 'The durable session assignment does not match Agenda; restore or repair the Agenda store');
+      }
+      if (session.agendaAssignmentId) throw new StateStoreError('agenda-unavailable', 'Agenda is unavailable for this assigned session');
+    } catch (error) {
+      if (session.agendaAssignmentId || !['agenda-unavailable', 'unsupported-schema'].includes(error.code)) throw error;
+    }
+    return null;
+  }
+
+  function resolveAgendaThread(threadId) {
+    return getForumStore?.()?.getThread(threadId);
+  }
+
+  function finishAgendaExecution(item, status, artifactRevision) {
+    if (item.executionRevision == null) return;
+    const finished = requireForumStore().finishAgendaExecution(item.threadId, item.executionRevision, item.workerId, status, artifactRevision);
+    if (!finished && status === 'verified') {
+      throw new StateStoreError('stale-revision', 'The Forum execution revision or worker no longer matches this Agenda assignment');
+    }
+  }
+
+  function advanceSessionLifecycle(store, session, assertWriter) {
+    assertWriter?.();
+    const lifecycleGeneration = (session.lifecycleGeneration ?? 0) + 1;
+    if (!Number.isSafeInteger(lifecycleGeneration)) throw new StateStoreError('conflict', 'Session lifecycle generation is exhausted');
+    store.updateSessionStatus(session.sessionId, { status: session.status, lifecycleGeneration });
+    return lifecycleGeneration;
+  }
+
+  function needsClaimSettlement(claim) {
+    return claim.status === 'requires-settlement' || (claim.status === 'active' && ['dirty', 'ahead'].includes(claim.dirtyState));
+  }
+
+  function isSettlingClaims(store, session) {
+    return session?.status === 'active' && session.settlementRecoveryActive === true
+      && store.listClaims({ sessionId: session.sessionId }).some(needsClaimSettlement);
+  }
+
+  async function routeOperatorAgendaAction(op, store, sid, actor, admin, params) {
+    if (params.agendaAction !== true) return null;
+    const session = store.getSession(sid);
+    if (!session) return null;
+    assertMachineAuthorized(session.machineId, actor, admin);
+    assertOwnedOrAdmin(session, actor, admin, `session "${sid}"`);
+    const assignment = findAgendaAssignment(session);
+    if (!assignment) return null;
+    if (!admin) throw new StateStoreError('forbidden', 'Agenda lifecycle controls require operator/admin authority');
+    const sched = requireAgendaScheduler(store, true);
+    if (op === 'sessions.stop') {
+      if (assignment.status === 'suspended' && assignment.operatorPaused && !assignment.transitioning && session.status === 'suspended') {
+        return { session, resumable: true, deduplicated: true };
+      }
+      await sched.pauseWorker(sid, worker => stopAgendaWorker(store, actor, worker));
+      return { session: store.getSession(sid), resumable: true };
+    }
+    if (op === 'sessions.resume') {
+      if (params.targetHostId !== undefined || params.venueIds !== undefined || params.reattachVenues === false) {
+        throw new StateStoreError('invalid-input', 'Agenda resume must use the assigned session and its original Venues');
+      }
+      if (assignment.status === 'running' && session.status === 'suspended' && session.retirementNeedsSettlement) {
+        const reply = await dispatch({ op, params: {
+          sessionId: sid, recoverForSettlement: true, ...(params.ttlSec ? { ttlSec: params.ttlSec } : {}),
+        } }, actor);
+        if (!reply.ok) throw new StateStoreError(reply.code, reply.message, reply.detail);
+        return reply.result;
+      }
+      if (store.autonomyPaused || getRecoveryState?.()?.unattendedAutonomyPaused === true) {
+        throw new StateStoreError('recovery-paused', 'Resume Gateway recovery before resuming an Agenda worker');
+      }
+      if (assignment.status === 'running' && !assignment.resumePending && !assignment.transitioning && session.status === 'active') {
+        return { session, reattachErrors: [], deduplicated: true, alreadyActive: true };
+      }
+      await sched.resumeWorker(sid, agendaDispatchOptions(store, actor, admin, {
+        availableWorkerIds: [sid], ttlSec: params.ttlSec,
+      }));
+      return { session: store.getSession(sid), reattachErrors: [] };
+    }
+    if (params.force === true || params.releaseCleanClaims === false) {
+      throw new StateStoreError('invalid-input', 'Agenda closure releases clean claims only');
+    }
+    const completion = await sched.completeItem({
+      itemId: assignment.itemId, status: 'canceled', operatorOverride: true,
+      retireWorkerFn: worker => retireAgendaWorker(actor, worker, agendaRetirementAuthority),
+      finishExecution: finishAgendaExecution,
+    });
+    return { session: store.getSession(sid), closed: true, agendaItem: completion.item };
+  }
+
+  function agendaWorker(store, sessionId) {
+    if (typeof sessionId !== 'string' || !sessionId.trim()) return null;
+    const session = store.getSession(sessionId.trim());
+    if (!session) return null;
+    const lineageId = session.agendaProvenance?.lineageId;
+    const agentPrincipal = session.agendaProvenance?.agentPrincipal;
+    return {
+      workerId: session.sessionId,
+      owner: typeof session.owner === 'string' ? session.owner : null,
+      principal: typeof agentPrincipal === 'string' && agentPrincipal.trim() ? agentPrincipal.trim() : null,
+      lineageId: typeof lineageId === 'string' && lineageId.trim() ? lineageId.trim() : null,
+      status: session.status,
+      machineId: session.machineId,
+    };
+  }
+
+  function agendaAuthor(store, item) {
+    if (!item.authorSessionId) return null;
+    const session = store.getSession(item.authorSessionId);
+    const fact = session?.agendaProvenance;
+    if (!fact || fact.threadId !== item.threadId || typeof fact.prHeadSha !== 'string'
+      || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(fact.prHeadSha)) return null;
+    const worker = agendaWorker(store, item.authorSessionId);
+    if (!worker || (!worker.principal && !worker.lineageId)) return null;
+    return {
+      authoringLineageId: worker.lineageId, authoringPrincipal: worker.principal,
+      authoringOwner: worker.owner, prHeadSha: fact.prHeadSha,
+    };
+  }
+
+  async function stopAgendaWorker(store, actor, { workerId, reason, assertWriter }, authority = null) {
+    if (!workerId || !store.getSession(workerId)) {
+      throw new StateStoreError('not-found', `Agenda worker session not found: ${workerId}`);
+    }
+    const reply = await dispatch({
+      op: 'sessions.stop', params: { sessionId: workerId, reason, requireHostConfirmation: true },
+    }, actor, authority ?? agendaSuspensionAuthority, assertWriter);
+    if (!reply.ok || reply.result?.hostSuspended !== true || reply.result.session?.status !== 'suspended') {
+      throw new StateStoreError(reply.code || 'suspend-unconfirmed', reply.message || `Agenda worker "${workerId}" did not confirm suspension`);
+    }
+    return true;
+  }
+
+  async function retireAgendaWorker(actor, { workerId, reason, assertWriter }, authority = null) {
+    const store = requireStore();
+    const interrupting = ['agenda-canceled', 'agenda-superseded', 'agenda-parked'].includes(reason);
+    if (interrupting && store.getSession(workerId)?.status !== 'closed') {
+      await stopAgendaWorker(store, actor, { workerId, reason, assertWriter },
+        authority === agendaLifecycleAuthority ? authority : agendaSuspensionAuthority);
+    }
+    const reply = await dispatch({
+      op: 'sessions.close', params: { sessionId: workerId, reason, requireHostConfirmation: true },
+    }, actor, authority, assertWriter);
+    if (reply.code === 'requires-settlement' && store.getSession(workerId)?.status === 'suspended') {
+      assertWriter?.();
+      store.updateSessionStatus(workerId, { status: 'suspended', retirementNeedsSettlement: true });
+    }
+    if (!reply.ok || reply.result?.closed !== true || reply.result.session?.status !== 'closed') {
+      throw new StateStoreError(reply.code || 'retirement-unconfirmed',
+        reply.message || `Agenda worker "${workerId}" did not confirm retirement`);
+    }
+    return true;
+  }
+
+  function agendaDispatchOptions(store, actor, admin, params) {
+    const ids = params.availableWorkerIds ?? params.availableWorkers ?? [];
+    if (!Array.isArray(ids)) throw new StateStoreError('invalid-input', 'Available Agenda workers must be a list of session IDs');
+    const resolveWorker = candidate => {
+      const workerId = typeof candidate === 'string' ? candidate : candidate?.workerId;
+      const worker = agendaWorker(store, workerId);
+      if (!worker) return null;
+      assertMachineAuthorized(worker.machineId, actor, admin);
+      const session = store.getSession(worker.workerId);
+      const hostId = typeof session.metadata?.hostId === 'string' ? session.metadata.hostId.trim() : null;
+      const host = hostId ? store.getHost(hostId) : null;
+      if (!host || host.machineId !== worker.machineId || host.status !== 'online') return null;
+      const service = typeof host.metadata?.controlService === 'string' && host.metadata.controlService.trim()
+        ? host.metadata.controlService.trim() : host.service;
+      if (!listLiveProviders?.({ service, role: host.role, machineId: host.machineId }).length) return null;
+      return worker;
+    };
+    ids.forEach(resolveWorker);
+    const forum = getForumStore?.();
+    const steeringResume = item => ({
+      cardId: item.steeringCardId, threadId: item.threadId, executionRevision: item.executionRevision, sessionId: item.workerId,
+    });
+    return {
+      availableWorkers: ids,
+      resolveWorker,
+      ...(forum && { resolveThread: threadId => forum.getThread(threadId) }),
+      canBindWorker: (item, workerId) => {
+        const session = store.getSession(workerId);
+        if (session?.agendaAssignmentId && session.agendaAssignmentId !== item.assignmentId) return false;
+        const binding = forum?.getWorkerBinding(workerId);
+        if (!binding) return session?.forumBound !== true;
+        return binding.threadId === item.threadId && binding.executionRevision === item.executionRevision
+          && binding.mode === item.mode && forum.getThread(item.threadId)?.activeSessionId === workerId;
+      },
+      ...(forum && {
+        hasSteeringResume: item => forum.hasSteeringResume(steeringResume(item)),
+        finishSteeringResume: item => {
+          if (!forum.acknowledgeSteeringResume(item.steeringCardId) && !forum.hasSteeringResume(steeringResume(item))) {
+            throw new StateStoreError('stale-revision', 'Forum Steering Card continuation is no longer current');
+          }
+        },
+      }),
+      bindWorker: bindAgendaWorker,
+      resolveAuthor: item => agendaAuthor(store, item),
+      suspendWorkerFn: worker => stopAgendaWorker(store, actor, worker),
+      resumeWorkerFn: async ({ workerId, assertWriter }) => {
+        const reply = await dispatch({
+          op: 'sessions.resume', params: { sessionId: workerId, ...(params.ttlSec ? { ttlSec: params.ttlSec } : {}) },
+        }, actor, agendaContinuationAuthority, assertWriter);
+        if (!reply.ok || reply.result?.session?.status !== 'active' || reply.result.reattachErrors?.length
+          || !Array.isArray(reply.result.attachments) || reply.result.attachments.some(att => att?.status !== 'attached')) {
+          throw new StateStoreError(reply.code || 'resume-unconfirmed', reply.message || `Agenda worker "${workerId}" did not resume with its Venues`);
+        }
+        return true;
+      },
+    };
+  }
+
+  function bindAgendaWorker(workerId, agendaAssignmentId, item) {
+    const store = requireStore();
+    const session = store.getSession(workerId);
+    if (!session || session.status === 'closed' || (session.agendaAssignmentId && session.agendaAssignmentId !== agendaAssignmentId
+      && session.agendaAssignmentId !== item.previousAssignmentId)) {
+      throw new StateStoreError('agenda-assignment-unmatched', 'Cannot bind this Agenda assignment to the current session');
+    }
+    const forum = item.executionRevision != null ? requireForumStore() : null;
+    if (session.agendaAssignmentId !== agendaAssignmentId || (forum && !session.forumBound)) {
+      store.updateSessionStatus(workerId, { status: session.status, agendaAssignmentId }, forum ? { forumBound: true } : undefined);
+    }
+    forum?.bindDispatchedWorker(item.threadId, item.executionRevision, workerId);
+  }
+
+  function requireAgendaScheduler(store, write = false) {
+    if (write && (store.readOnly || store.standby)) {
+      throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing Agenda mutation');
+    }
+    const sched = getAgendaScheduler?.();
+    if (!sched) throw new StateStoreError('not-found', 'Agenda scheduler is not configured on this Gateway Hub');
+    if (write) {
+      if (typeof store.captureWriterFence !== 'function') {
+        throw new StateStoreError('writer-unavailable', 'Agenda mutations require a Gateway writer lease');
+      }
+      sched.configureWriterFence(store.captureWriterFence);
+      sched.configureAutonomyPause?.(() => Boolean(store.autonomyPaused || getRecoveryState?.()?.unattendedAutonomyPaused));
+    }
+    return sched;
+  }
+
+  function dispatch(request, actor, authority = null, assertAgendaWriter = null, heldSessionOverride = null) {
+    const heldSessionId = heldSessionOverride ?? (typeof authority === 'string' ? authority : null);
     const op = request?.op;
     if (typeof op === 'string' && (op.startsWith('routines.') || op.startsWith('inbox.'))) {
       if (routinesDraining) return Promise.resolve({ ok: false, id: request.id ?? null, op, code: 'hub-shutdown', message: 'Gateway is shutting down' });
-      return trackRoutineOperation(() => dispatchRequest(request, actor, null, heldSessionId));
+      return trackRoutineOperation(() => dispatchRequest(request, actor, null, heldSessionId, authority, assertAgendaWriter));
     }
-    return dispatchRequest(request, actor, null, heldSessionId);
+    return dispatchRequest(request, actor, null, heldSessionId, authority, assertAgendaWriter);
   }
 
   function requireForumStore() {
@@ -2006,7 +2420,23 @@ export function createControlPlane({
   }
 
   async function stopForumWorker({ sessionId, reason, cardId }, actor, heldSessionId = null) {
-    const response = await dispatch({ op: 'sessions.stop', params: { sessionId, reason, confirmHostSuspension: true } }, actor, heldSessionId);
+    const store = requireStore();
+    const session = store.getSession(sessionId);
+    const assignment = session && findAgendaAssignment(session);
+    const req = { op: 'sessions.stop', params: { sessionId, reason, confirmHostSuspension: true } };
+    let response;
+    if (assignment?.status === 'running') {
+      try {
+        await requireAgendaScheduler(store, true).pauseWorker(sessionId, async worker => {
+          response = await dispatch(req, actor, agendaSuspensionAuthority, worker.assertWriter, heldSessionId);
+          return response.ok && response.result?.hostSuspended === true;
+        }, { steeringCardId: cardId });
+      } catch (error) {
+        return { stopped: false, suspensionBinding: null, detail: response?.message || error.message };
+      }
+    } else {
+      response = await dispatch(req, actor, heldSessionId);
+    }
     const stopped = response.ok === true && (response.result?.hostSuspended === true || (!cardId && response.result?.hostClosed === true));
     return {
       stopped,
@@ -2029,7 +2459,7 @@ export function createControlPlane({
   }
 
   const lifecycleCommands = new Map();
-  async function requestSessionLifecycle(store, sessionId, host, actor, operation, timeoutMs, registrationId = null) {
+  async function requestSessionLifecycle(store, sessionId, host, actor, operation, timeoutMs, registrationId = null, options = {}) {
     const session = store.getSession(sessionId);
     if (!session) throw new StateStoreError('not-found', `Session not found: ${sessionId}`);
     store.withWriterLease(check => check());
@@ -2042,7 +2472,7 @@ export function createControlPlane({
         ? host.metadata.controlService.trim() : host.service;
       return await requestProviderJsonRpc({
         service, role: host.role, machineId: host.machineId, registrationId, actor, timeoutMs,
-        request: { op: operation, sessionId, authorityToken },
+        request: { op: operation, sessionId, authorityToken, ...options },
       });
     } finally {
       lifecycleCommands.delete(authorityToken);
@@ -2056,31 +2486,43 @@ export function createControlPlane({
       .filter(id => typeof id === 'string' && id.trim()).map(id => id.trim()))];
   }
 
-  async function closeSessionHosts(store, session, actor, admin, targetIds) {
+  async function closeSessionHosts(store, session, actor, admin, targetIds, {
+    lifecycleGeneration, assertWriter, assignedReview = false, agenda = false,
+  } = {}) {
     const confirmed = new Map();
     const errors = new Map();
     for (const id of targetIds) {
       const host = store.getHost(id);
       if (!host) continue;
-      assertMachineAuthorized(host.machineId, actor, admin);
-      assertOwnedOrAdmin(host, actor, admin, `host "${id}"`);
+      const sameHost = id === session.metadata?.hostId && host.machineId === session.machineId;
+      assertMachineAuthorized(host.machineId, actor, admin, { assignedReview: assignedReview && sameHost });
+      if (!agenda || !sameHost) assertOwnedOrAdmin(host, actor, admin, `host "${id}"`);
       const target = suspensionHost(store, { ...session, machineId: host.machineId, metadata: { hostId: id } });
-      if (!target) continue;
-      const ack = await requestProviderJsonRpc({
-        ...target, actor, request: { op: 'session.close', sessionId: session.sessionId }, timeoutMs: 4000,
-      });
-      if (ack.ok && ack.closed === true && ack.sessionId === session.sessionId) confirmed.set(id, target);
+      if (!target && !agenda) continue;
+      assertWriter?.();
+      const ack = await requestSessionLifecycle(store, session.sessionId, host, actor, 'session.close', 4000,
+        target?.registrationId, { lifecycleGeneration, preserveState: agenda && sameHost });
+      if (ack.ok && ack.closed === true && (ack.sessionId === session.sessionId || (agenda && !target && ack.sessionId === undefined))) {
+        confirmed.set(id, target ?? null);
+      }
       else errors.set(id, ack);
     }
     const current = store.getSession(session.sessionId);
-    if (current?.revision !== session.revision) {
+    // Agenda revalidates the reviewer's provenance after retirement. A provenance-only
+    // refresh does not invalidate the Host close acknowledgement for this execution.
+    const sameAgendaExecution = agenda && assertWriter && session.forumBound === current?.forumBound
+      && current?.lifecycleGeneration === lifecycleGeneration && current.agendaAssignmentId === session.agendaAssignmentId
+      && current.status === session.status && current.machineId === session.machineId && current.owner === session.owner
+      && current.metadata?.hostId === session.metadata?.hostId
+      && current.metadata?.pendingMigrationTargetHostId === session.metadata?.pendingMigrationTargetHostId;
+    if (current?.revision !== session.revision && !sameAgendaExecution) {
       throw new StateStoreError('conflict', 'Session changed while closing its Hosts; retry to confirm');
     }
     const remaining = targetIds.filter(id => {
       const target = confirmed.get(id);
-      return !target || suspensionHost(store, {
+      return !confirmed.has(id) || (target && suspensionHost(store, {
         ...current, machineId: target.machineId, metadata: { hostId: id },
-      })?.identity !== target.identity;
+      })?.identity !== target.identity);
     });
     return { remaining, errors };
   }
@@ -2089,7 +2531,9 @@ export function createControlPlane({
     if (session.hostClosedRevision === session.revision) return { session, hostClosed: true };
     const ids = closeTargetIds(session);
     if (!ids.length) return { session, hostClosed: false };
-    const { remaining } = await closeSessionHosts(store, session, actor, admin, ids);
+    const lifecycleGeneration = advanceSessionLifecycle(store, session);
+    session = store.getSession(session.sessionId);
+    const { remaining } = await closeSessionHosts(store, session, actor, admin, ids, { lifecycleGeneration });
     const hostClosed = remaining.length === 0;
     const metadata = { ...session.metadata };
     if (!remaining.includes(metadata.pendingMigrationTargetHostId)) metadata.pendingMigrationTargetHostId = null;
@@ -2120,11 +2564,18 @@ export function createControlPlane({
   function assertForumWorkerAuthority(sessionId, { resume = false } = {}) {
     const forum = getForumStore?.();
     const binding = forum?.getWorkerBinding(sessionId);
+    const session = stateStore.getSession(sessionId);
     if (!binding || !binding.threadId) {
-      if (stateStore.getSession(sessionId)?.forumBound === true) {
+      if (session?.forumBound === true) {
         throw new StateStoreError('forum-unavailable', 'Forum worker binding cannot be verified; repair the Forum store before restoring authority');
       }
       return;
+    }
+    if (session?.agendaAssignmentId) {
+      const assignment = findAgendaAssignment(session);
+      if (!assignment || assignment.status !== 'running' || (!resume && (assignment.resumePending || assignment.transitioning))) {
+        throw new StateStoreError('agenda-continuation-required', 'The Forum worker has no confirmed Agenda assignment');
+      }
     }
     const thread = forum.getThread(binding.threadId);
     const allowed = resume ? ['queued', 'running'] : ['running'];
@@ -2150,7 +2601,7 @@ export function createControlPlane({
     });
   }
 
-  async function dispatchRequest(request, actor, routineCaller = null, heldSessionId = null) {
+  async function dispatchRequest(request, actor, routineCaller = null, heldSessionId = null, authority = null, assertAgendaWriter = null) {
     try {
       if (!isPlainObject(request)) {
         throw new StateStoreError('invalid-input', 'Control request must be a JSON object');
@@ -2161,7 +2612,8 @@ export function createControlPlane({
         throw new StateStoreError('invalid-input', 'Control request params must be a JSON object');
       }
 
-      const { admin } = authorizeControlRequest({ op, actor });
+      const admin = (op === 'sessions.stop' || op === 'sessions.close') && authority === agendaLifecycleAuthority
+        ? true : authorizeControlRequest({ op, actor }).admin;
       const store = requireStore();
       let result;
 
@@ -2243,6 +2695,10 @@ export function createControlPlane({
             check();
             if (store.autonomyPaused || getRecoveryState?.()?.unattendedAutonomyPaused === true) {
               throw new StateStoreError('recovery-paused', 'Automatic Session restoration is paused during Gateway recovery');
+            }
+            const assignment = findAgendaAssignment(sess);
+            if (assignment && (assignment.status !== 'running' || assignment.resumePending || assignment.transitioning)) {
+              throw new StateStoreError('agenda-continuation-required', 'The assigned session must resume through Agenda');
             }
             assertForumWorkerAuthority(sess.sessionId);
           });
@@ -2771,12 +3227,14 @@ export function createControlPlane({
                 });
               }
               if (createdHostSession) {
+                const known = store.getSession(sessionId);
+                const lifecycleGeneration = known ? advanceSessionLifecycle(store, known) : undefined;
                 const hostCloseAck = await requestProviderJsonRpc({
                   service: hostControlService,
                   role: host.role,
                   machineId: host.machineId,
                   actor,
-                  request: { op: 'session.close', sessionId, terminal: false },
+                  request: { op: 'session.close', sessionId, lifecycleGeneration, discardUnregistered: !known, terminal: false },
                   timeoutMs: 2000,
                 });
                 if (!hostCloseAck.ok || hostCloseAck.closed !== true || hostCloseAck.sessionId !== sessionId) cleanupPending = true;
@@ -2839,7 +3297,11 @@ export function createControlPlane({
             throw new StateStoreError('invalid-input', 'sessions.stop requires sessionId');
           }
           const sid = params.sessionId.trim();
+          result = await routeOperatorAgendaAction(op, store, sid, actor, admin, params);
+          if (result) break;
+          const requireHostConfirmation = params.requireHostConfirmation === true;
           const stop = async () => {
+            assertAgendaWriter?.();
             const sess = store.getSession(sid);
             if (!sess) throw new StateStoreError('not-found', `Session not found: ${sid}`);
             assertMachineAuthorized(sess.machineId, actor, admin);
@@ -2850,12 +3312,20 @@ export function createControlPlane({
               }
               throw new StateStoreError('conflict', `Session "${sid}" is already closed and cannot be suspended`);
             }
+            if (authority === agendaLifecycleAuthority && params.reason === 'non-llm-wall-clock-cap-reached' && isSettlingClaims(store, sess)) {
+              throw new StateStoreError('settlement-recovery-active', 'Deadline retirement is deferred during claim settlement');
+            }
+            if (![agendaSuspensionAuthority, agendaLifecycleAuthority, agendaRolloutAuthority].includes(authority)
+              && findAgendaAssignment(sess)?.status === 'running') {
+              throw new StateStoreError('agenda-stop-required',
+                `Session "${sid}" belongs to a running Agenda assignment; suspend or complete it through Agenda`);
+            }
             const priorBinding = currentSuspensionBinding(store, sess);
             const hostConfirmed = Boolean(priorBinding);
             const pendingMigHostId = typeof sess.metadata?.pendingMigrationTargetHostId === 'string' && sess.metadata.pendingMigrationTargetHostId.trim()
               ? sess.metadata.pendingMigrationTargetHostId.trim()
               : null;
-            if (sess.status === 'suspended' && !pendingMigHostId && (!params.confirmHostSuspension || hostConfirmed)) {
+            if (sess.status === 'suspended' && !pendingMigHostId && (!(params.confirmHostSuspension || requireHostConfirmation) || hostConfirmed)) {
               return {
                 session: sess,
                 hostSuspended: hostConfirmed,
@@ -2866,15 +3336,20 @@ export function createControlPlane({
                 deduplicated: true,
               };
             }
+            const lifecycleGeneration = advanceSessionLifecycle(store, sess, assertAgendaWriter);
 
             const activeAtts = store.listAttachments({ sessionId: sid }).filter(a => a.status === 'attached' || a.status === 'pending');
             const detachedSpecs = [];
             for (const att of activeAtts) {
               await withVenueLock(att.venueId, async () => {
+                assertAgendaWriter?.();
                 const liveAtt = store.findAttachmentForDetach({ attachmentId: att.attachmentId });
                 if (!liveAtt || liveAtt.status === 'detached') return;
                 const v = store.getVenue(liveAtt.venueId);
                 const requiresRuntimeCleanup = liveAtt.status === 'attached' || (liveAtt.status === 'pending' && v?.state === 'draining');
+                if (requireHostConfirmation && requiresRuntimeCleanup && !v) {
+                  throw new StateStoreError('detach-unconfirmed', `Venue "${liveAtt.venueId}" is missing; cannot confirm detach`);
+                }
                 if (requiresRuntimeCleanup && v) {
                   const venueSvc = typeof v.metadata?.service === 'string' ? v.metadata.service : 'venue';
                   const venueRole = typeof v.metadata?.role === 'string' ? v.metadata.role : 'provider';
@@ -2886,6 +3361,7 @@ export function createControlPlane({
                       `Venue "${v.venueId}" provider is absent; retained lease and marked venue draining until runtime detach is confirmed`,
                     );
                   }
+                  assertAgendaWriter?.();
                   const detAck = await requestProviderJsonRpc({
                     service: venueSvc,
                     role: venueRole,
@@ -2894,6 +3370,7 @@ export function createControlPlane({
                     request: { op: 'venue.detach', sessionId: sid, venueId: liveAtt.venueId, leaseId: liveAtt.leaseId },
                     timeoutMs: 4000,
                   });
+                  assertAgendaWriter?.();
                   if (detAck.ok !== true) {
                     try { store.transitionVenueState(v.venueId, { state: 'draining' }); } catch {}
                     throw new StateStoreError(
@@ -2920,6 +3397,7 @@ export function createControlPlane({
             if (!latestBeforeHost || latestBeforeHost.status === 'closed') {
               throw new StateStoreError('conflict', `Session "${sid}" became closed before suspension completed`);
             }
+            assertAgendaWriter?.();
             if (detachedSpecs.length > 0) {
               latestBeforeHost = store.updateSessionStatus(sid, {
                 status: latestBeforeHost.status,
@@ -2946,8 +3424,9 @@ export function createControlPlane({
                 : hostRec.service;
               const target = suspensionHost(store, { ...latestBeforeHost, machineId: hostRec.machineId, metadata: { hostId: targetId } });
               if (target || listLiveProviders({ service: hostControlService, role: hostRec.role, machineId: hostRec.machineId })[0]) {
-                const suspAck = await requestSessionLifecycle(store, sid, hostRec, actor, 'session.suspend', 5000, target?.registrationId);
-                if (suspAck.ok !== true) {
+                assertAgendaWriter?.();
+                const suspAck = await requestSessionLifecycle(store, sid, hostRec, actor, 'session.suspend', 5000, target?.registrationId, { lifecycleGeneration });
+                if (suspAck.ok !== true || (requireHostConfirmation && suspAck.suspended !== true)) {
                   throw new StateStoreError(
                     'host-suspend-failed',
                     `AHP Host "${hostRec.hostId}" did not confirm suspension of session "${sid}": ${suspAck.message || 'no reply'}`,
@@ -2966,6 +3445,10 @@ export function createControlPlane({
               }
             }
 
+            if (requireHostConfirmation && !(sourceHostSuspended && pendingMigSuspended)) {
+              throw new StateStoreError('host-suspend-failed', `No live AHP Host confirmed suspension of session "${sid}"`);
+            }
+            assertAgendaWriter?.();
             const latestBeforeWrite = store.getSession(sid);
             if (latestBeforeWrite?.revision !== latestBeforeHost.revision
               || [...confirmedHosts].some(([id, target]) => suspensionHost(store, {
@@ -2982,6 +3465,8 @@ export function createControlPlane({
               : (sourceHostSuspended || latestBeforeWrite.metadata?.hostSuspended === true);
             const suspendedMeta = {
               ...(latestBeforeWrite.metadata || {}),
+              ...((authority === agendaRolloutAuthority || (authority === agendaLifecycleAuthority && params.reason === 'upgrade-pause'))
+                && { pauseKind: 'upgrade' }),
               ...(promotedTargetRec ? {
                 hostId: promotedTargetRec.hostId,
                 computeId: promotedTargetRec.computeId || promotedTargetRec.hostId,
@@ -3001,10 +3486,11 @@ export function createControlPlane({
               ? store.migrateSessionHost(sid, { status: 'suspended', machineId: promotedTargetRec.machineId, metadata: suspendedMeta, expectedRevision: latestBeforeWrite.revision })
               : store.updateSessionStatus(sid, { status: 'suspended', metadata: suspendedMeta, expectedRevision: latestBeforeWrite.revision });
             const identity = suspensionHost(store, updatedSess)?.identity;
-            const hostSuspended = Boolean(identity && hostIdsToSuspend.length && hostIdsToSuspend.every(id => confirmedHosts.has(id)));
+            const confirmedBinding = Boolean(identity && hostIdsToSuspend.length && hostIdsToSuspend.every(id => confirmedHosts.has(id)));
+            const hostSuspended = confirmedBinding || (requireHostConfirmation && !identity && sourceHostSuspended && pendingMigSuspended);
             confirmedHostStops.delete(sid);
-            const suspensionBinding = hostSuspended ? randomUUID() : null;
-            if (hostSuspended) {
+            const suspensionBinding = confirmedBinding ? randomUUID() : null;
+            if (confirmedBinding) {
               if (confirmedHostStops.size >= 1024) confirmedHostStops.delete(confirmedHostStops.keys().next().value);
               confirmedHostStops.set(sid, { revision: updatedSess.revision, identity, binding: suspensionBinding });
             }
@@ -3032,14 +3518,33 @@ export function createControlPlane({
             throw new StateStoreError('invalid-input', 'sessions.resume requires sessionId');
           }
           const sid = params.sessionId.trim();
+          result = await routeOperatorAgendaAction(op, store, sid, actor, admin, params);
+          if (result) break;
           result = await withSessionLifecycleLock(sid, async () => {
+            assertAgendaWriter?.();
             const sess = store.getSession(sid);
             if (!sess) throw new StateStoreError('not-found', `Session not found: ${sid}`);
             assertMachineAuthorized(sess.machineId, actor, admin);
             assertOwnedOrAdmin(sess, actor, admin, `session "${sid}"`);
-            if (sess.status === 'closed' || sess.metadata?.hostClosePending === true
+            if (sess.status === 'closed'
               || (sess.status === 'draining' && sess.metadata?.hostCloseAcknowledged === true)) {
               throw new StateStoreError('conflict', `Session "${sid}" is closed or closing and cannot be resumed; start a new session instead`);
+            }
+            let settlementRecovery = false;
+            if (authority !== agendaContinuationAuthority) {
+              const assignment = findAgendaAssignment(sess);
+              settlementRecovery = params.recoverForSettlement === true && sess.status === 'suspended'
+                && sess.retirementNeedsSettlement === true && assignment?.status === 'running'
+                && !assignment.resumePending && !assignment.transitioning
+                && params.targetHostId === undefined && params.venueIds === undefined
+                && typeof store.listClaims === 'function' && store.listClaims({ sessionId: sid }).some(needsClaimSettlement);
+              if (assignment && !settlementRecovery) {
+                throw new StateStoreError('agenda-continuation-required',
+                  `Session "${sid}" belongs to a live Agenda assignment; resume it through the Agenda scheduler`);
+              }
+            }
+            if (sess.metadata?.hostClosePending === true && !settlementRecovery) {
+              throw new StateStoreError('conflict', `Session "${sid}" has a pending close and cannot be resumed`);
             }
             assertForumWorkerAuthority(sid, { resume: true });
             const sourceHostId = typeof sess.metadata?.hostId === 'string' ? sess.metadata.hostId.trim() : null;
@@ -3067,6 +3572,7 @@ export function createControlPlane({
             if (migrating && hostRec.status !== 'online') {
               throw new StateStoreError('conflict', `Target AHP Host "${hostRec.hostId}" is not online (status=${hostRec.status})`);
             }
+            const lifecycleGeneration = advanceSessionLifecycle(store, sess, assertAgendaWriter);
 
             const hostControlService = typeof hostRec.metadata?.controlService === 'string' && hostRec.metadata.controlService.trim()
               ? hostRec.metadata.controlService.trim()
@@ -3106,7 +3612,7 @@ export function createControlPlane({
                       : sourceHostRec.service;
                     const liveSrc = listLiveProviders({ service: srcCtrl, role: sourceHostRec.role, machineId: sourceHostRec.machineId })[0];
                     if (liveSrc) {
-                      const srcSusp = await requestSessionLifecycle(store, sid, sourceHostRec, actor, 'session.suspend', 5000, liveSrc.registrationId);
+                      const srcSusp = await requestSessionLifecycle(store, sid, sourceHostRec, actor, 'session.suspend', 5000, liveSrc.registrationId, { lifecycleGeneration });
                       if (srcSusp.ok !== true) {
                         throw new StateStoreError('host-suspend-failed', `Source AHP Host "${sourceHostRec.hostId}" did not confirm suspension before skipStateTransfer migration: ${srcSusp.message || 'no reply'}`);
                       }
@@ -3181,12 +3687,16 @@ export function createControlPlane({
               }
             }
 
-            const resumeAck = await requestSessionLifecycle(store, sid, hostRec, actor, 'session.resume', 10_000);
+            assertForumWorkerAuthority(sid, { resume: true });
+            const resumeAck = await requestSessionLifecycle(store, sid, hostRec, actor, 'session.resume', 10_000, null, {
+              lifecycleGeneration, recoverPendingClose: migrating || sess.retirementNeedsSettlement === true,
+            });
             if (!resumeAck.ok) {
               throw new StateStoreError('host-unreachable', `AHP Host "${hostRec.hostId}" failed to resume session "${sid}": ${resumeAck.message || 'unknown error'}`);
             }
             assertForumWorkerAuthority(sid, { resume: true });
 
+            assertAgendaWriter?.();
             const latestBeforeWrite = store.getSession(sid);
             if (!latestBeforeWrite || latestBeforeWrite.status === 'closed') {
               throw new StateStoreError('conflict', `Session "${sid}" was closed concurrently and cannot be resumed`);
@@ -3199,6 +3709,7 @@ export function createControlPlane({
               migrationTransferId: null,
               hostSuspended: false,
               hostCloseAcknowledged: false,
+              ...(settlementRecovery && { hostClosePending: false }),
               ...(migrating ? {
                 hostId: hostRec.hostId,
                 computeId: hostRec.computeId || hostRec.hostId,
@@ -3213,7 +3724,9 @@ export function createControlPlane({
             };
             const updatedSess = migrating
               ? store.migrateSessionHost(sid, { status: 'active', machineId: hostRec.machineId, metadata: resumedMeta })
-              : store.updateSessionStatus(sid, { status: 'active', metadata: resumedMeta });
+              : store.updateSessionStatus(sid, {
+                  status: 'active', retirementNeedsSettlement: false, settlementRecoveryActive: settlementRecovery, metadata: resumedMeta,
+                });
 
             const shouldReattach = params.reattachVenues !== false;
             const savedSpecsMap = new Map();
@@ -3239,6 +3752,7 @@ export function createControlPlane({
               const vid = spec.venueId;
               try {
                 const att = await withVenueLock(vid, async () => {
+                  assertAgendaWriter?.();
                   const v = store.getVenue(vid);
                   if (!v) throw new StateStoreError('not-found', `Venue not found: ${vid}`);
                   assertMachineAuthorized(v.machineId, actor, admin);
@@ -3283,6 +3797,7 @@ export function createControlPlane({
                     },
                     timeoutMs: 15_000,
                   });
+                  assertAgendaWriter?.();
                   if (ack.ok === true) return store.confirmAttachment(reserved.attachmentId);
                   if (ack.explicitRejection) {
                     try { store.detachVenue({ attachmentId: reserved.attachmentId, reason: 'resume-reattach-rejected' }); } catch {}
@@ -3320,6 +3835,9 @@ export function createControlPlane({
             throw new StateStoreError('invalid-input', 'sessions.close force parameter must be a boolean');
           }
           const sid = params.sessionId.trim();
+          result = await routeOperatorAgendaAction(op, store, sid, actor, admin, params);
+          if (result) break;
+          const requireHostConfirmation = params.requireHostConfirmation === true;
           const force = params.force === true;
           const reason = typeof params.reason === 'string' && params.reason.trim()
             ? params.reason.trim().slice(0, 256)
@@ -3329,22 +3847,39 @@ export function createControlPlane({
           }
 
           result = await withSessionLifecycleLock(sid, async () => {
+            assertAgendaWriter?.();
             const sess = store.getSession(sid);
             if (!sess) throw new StateStoreError('not-found', `Session not found: ${sid}`);
-            assertMachineAuthorized(sess.machineId, actor, admin);
+            assertMachineAuthorized(sess.machineId, actor, admin, { assignedReview: authority === agendaReviewRetirementAuthority });
+            if (authority === agendaReviewRetirementAuthority) {
+              if (agendaWorker(store, sid)?.principal !== actor.principal) {
+                throw new StateStoreError('forbidden', 'Only the assigned reviewer principal may retire the review session');
+              }
+            } else {
+              assertOwnedOrAdmin(sess, actor, admin, `session "${sid}"`);
+            }
+            if (![agendaRetirementAuthority, agendaReviewRetirementAuthority, agendaLifecycleAuthority].includes(authority)
+              && findAgendaAssignment(sess)) {
+              throw new StateStoreError('agenda-completion-required', `Session "${sid}" belongs to a live Agenda assignment; use agenda.complete`);
+            }
+            if (sess.status === 'closed' && (!requireHostConfirmation || sess.hostCloseConfirmed === true)) {
+              const reconciled = requireHostConfirmation ? { session: sess, hostClosed: true }
+                : await reconcileClosedHosts(store, sess, actor, admin);
+              return { ...reconciled, closed: true, deduplicated: true, releasedClaims: [], detachedVenueIds: [] };
+            }
             if (routineCaller) assertMachineAuthorized(sess.machineId, routineCaller, true);
-            assertOwnedOrAdmin(sess, actor, admin, `session "${sid}"`);
             const hostId = typeof sess.metadata?.hostId === 'string' ? sess.metadata.hostId.trim() : null;
             const pendingTarget = typeof sess.metadata?.pendingMigrationTargetHostId === 'string' ? sess.metadata.pendingMigrationTargetHostId.trim() : null;
             const targetsToClose = closeTargetIds(sess);
             let remaining = targetsToClose;
-            const requireHostAck = actor === routinesActor || (sess.provider === 'ahp' && Boolean(hostId)) || Boolean(pendingTarget);
+            const requireHostAck = requireHostConfirmation || actor === routinesActor || (sess.provider === 'ahp' && Boolean(hostId)) || Boolean(pendingTarget);
             for (const id of targetsToClose) {
               const host = store.getHost(id);
               if (!host) continue;
-              assertMachineAuthorized(host.machineId, actor, admin);
+              const assignedReview = authority === agendaReviewRetirementAuthority && id === hostId && host.machineId === sess.machineId;
+              assertMachineAuthorized(host.machineId, actor, admin, { assignedReview });
               if (routineCaller) assertMachineAuthorized(host.machineId, routineCaller, true);
-              assertOwnedOrAdmin(host, actor, admin, `host "${host.hostId}"`);
+              if (!assignedReview) assertOwnedOrAdmin(host, actor, admin, `host "${host.hostId}"`);
             }
             const notifyHostClose = async () => {
               if (sess.status === 'draining' && sess.metadata?.hostCloseAcknowledged === true) {
@@ -3354,29 +3889,28 @@ export function createControlPlane({
               if (!targetsToClose.length && requireHostAck && !force) {
                 throw new StateStoreError('host-close-unconfirmed', `AHP Host did not confirm closure of session "${sid}"`);
               }
-              const { remaining: unclosed, errors } = await closeSessionHosts(store, store.getSession(sid), actor, admin, targetsToClose);
+              const lifecycleGeneration = advanceSessionLifecycle(store, store.getSession(sid), assertAgendaWriter);
+              const { remaining: unclosed, errors } = await closeSessionHosts(store, store.getSession(sid), actor, admin, targetsToClose, {
+                lifecycleGeneration, assertWriter: assertAgendaWriter, agenda: requireHostConfirmation,
+                assignedReview: authority === agendaReviewRetirementAuthority,
+              });
               remaining = unclosed;
               for (const id of remaining) {
                 const ack = errors.get(id);
-                if (!force && (requireHostAck || ack?.code === 'close-failed')) {
-                  const code = ack?.code === 'close-failed' ? 'host-close-failed'
+                if (!force && (requireHostAck || ['close-failed', 'host-close-failed'].includes(ack?.code))) {
+                  const code = requireHostConfirmation || ['close-failed', 'host-close-failed'].includes(ack?.code) ? 'host-close-failed'
                     : id === pendingTarget ? 'host-unreachable' : 'host-close-unconfirmed';
                   throw new StateStoreError(code, `AHP Host "${id}" did not confirm closure of session "${sid}": ${ack?.message || 'no reply'}`);
                 }
               }
               return targetsToClose.length > 0 && remaining.length === 0;
             };
-            if (sess.status === 'closed') {
-              return { ...await reconcileClosedHosts(store, sess, actor, admin), closed: true, deduplicated: true, releasedClaims: [], detachedVenueIds: [] };
-            }
 
             const checkBlockingClaims = () => {
               const currentOpen = typeof store.listClaims === 'function'
                 ? store.listClaims({ sessionId: sid }).filter(c => c.status === 'active' || c.status === 'requires-settlement')
                 : [];
-              const blocking = currentOpen.filter(
-                c => c.dirtyState === 'dirty' || c.dirtyState === 'ahead' || c.status === 'requires-settlement',
-              );
+              const blocking = currentOpen.filter(needsClaimSettlement);
               if (blocking.length > 0 && !force) {
                 const labels = blocking.map(c => `${c.claimId} (${c.repo || c.resourceId}: ${c.dirtyState})`).join(', ');
                 throw new StateStoreError(
@@ -3396,10 +3930,14 @@ export function createControlPlane({
             const detachedVenueIds = [];
             for (const att of activeAtts) {
               await withVenueLock(att.venueId, async () => {
+                assertAgendaWriter?.();
                 const liveAtt = store.findAttachmentForDetach({ attachmentId: att.attachmentId });
                 if (!liveAtt || liveAtt.status === 'detached') return;
                 const v = store.getVenue(liveAtt.venueId);
                 const requiresRuntimeCleanup = liveAtt.status === 'attached' || (liveAtt.status === 'pending' && v?.state === 'draining');
+                if (requireHostConfirmation && requiresRuntimeCleanup && !v) {
+                  throw new StateStoreError('detach-unconfirmed', `Venue "${liveAtt.venueId}" is missing; cannot confirm detach`);
+                }
                 if (requiresRuntimeCleanup && v) {
                   const venueSvc = typeof v.metadata?.service === 'string' ? v.metadata.service : 'venue';
                   const venueRole = typeof v.metadata?.role === 'string' ? v.metadata.role : 'provider';
@@ -3419,6 +3957,7 @@ export function createControlPlane({
                     request: { op: 'venue.detach', sessionId: sid, venueId: liveAtt.venueId, leaseId: liveAtt.leaseId },
                     timeoutMs: 4000,
                   });
+                  assertAgendaWriter?.();
                   if (detAck.ok !== true) {
                     try { store.transitionVenueState(v.venueId, { state: 'draining' }); } catch {}
                     throw new StateStoreError(
@@ -3427,6 +3966,15 @@ export function createControlPlane({
                     );
                   }
                 }
+                const latest = store.getSession(sid);
+                const prior = Array.isArray(latest.metadata?.suspendedVenues) ? latest.metadata.suspendedVenues
+                  : Array.isArray(latest.metadata?.suspendedVenueIds)
+                    ? latest.metadata.suspendedVenueIds.map(venueId => ({ venueId, prefix: null })) : [];
+                const saved = new Map(prior.filter(spec => typeof spec?.venueId === 'string').map(spec => [spec.venueId, spec]));
+                saved.set(liveAtt.venueId, { venueId: liveAtt.venueId, prefix: liveAtt.prefix });
+                store.updateSessionStatus(sid, { status: latest.status, metadata: {
+                  suspendedVenues: [...saved.values()], suspendedVenueIds: [...saved.keys()],
+                } });
                 store.detachVenue({ attachmentId: liveAtt.attachmentId, reason: 'session-closed' });
                 detachedVenueIds.push(liveAtt.venueId);
               });
@@ -3437,10 +3985,11 @@ export function createControlPlane({
               const latest = store.getSession(sid);
               if (latest.status !== 'draining' || latest.metadata?.hostClosePending !== true) {
                 // Persist intent before the RPC: a lost reply must not let a Host restart rehydrate the worker.
-                store.updateSessionStatus(sid, { status: 'draining', metadata: { hostClosePending: true } });
+                store.updateSessionStatus(sid, { status: requireHostConfirmation ? latest.status : 'draining', metadata: { hostClosePending: true } });
               }
             }
             const hostCloseAcknowledged = await notifyHostClose();
+            assertAgendaWriter?.();
             // A late claim update must not permit release or make Host reconciliation restart a stopped worker.
             let claimsAfterClose;
             try {
@@ -3448,7 +3997,11 @@ export function createControlPlane({
             } catch (err) {
               if (hostCloseAcknowledged) {
                 const latest = store.getSession(sid) || sess;
-                store.updateSessionStatus(sid, { status: 'draining', metadata: { ...latest.metadata, hostCloseAcknowledged: true } });
+                store.updateSessionStatus(sid, {
+                  status: requireHostConfirmation ? 'suspended' : 'draining',
+                  ...(requireHostConfirmation && { retirementNeedsSettlement: true }),
+                  metadata: { ...latest.metadata, hostCloseAcknowledged: true, hostClosePending: !requireHostConfirmation },
+                });
               }
               throw err;
             }
@@ -3464,6 +4017,9 @@ export function createControlPlane({
             const latestSess = store.getSession(sid) || sess;
             const closedSess = store.updateSessionStatus(sid, {
               status: 'closed',
+              hostCloseConfirmed: requireHostConfirmation && hostCloseAcknowledged,
+              retirementNeedsSettlement: false,
+              settlementRecoveryActive: false,
               expectedRevision: latestSess.revision,
               metadata: {
                 ...(latestSess.metadata || {}),
@@ -3648,7 +4204,7 @@ export function createControlPlane({
 
           const allSessions = store.listSessions({}).filter(s => {
             if (s.provider !== 'ahp') return false;
-            if (s.status !== 'active' && s.status !== 'idle' && s.status !== 'starting') return false;
+            if (!['active', 'idle', 'starting'].includes(s.status) && !(s.status === 'suspended' && s.agendaAssignmentId)) return false;
             if (!admin && s.owner && s.owner !== actor.principal) return false;
             const sHostId = s.metadata?.hostId || s.machineId;
             if (hostIds.size > 0 && hostIds.has(sHostId)) return true;
@@ -3662,6 +4218,15 @@ export function createControlPlane({
 
           for (const s of allSessions) {
             assertMachineAuthorized(s.machineId, actor, admin);
+            const assignment = findAgendaAssignment(s);
+            if (assignment) {
+              if (assignment.status === 'running') {
+                await requireAgendaScheduler(store, true).pauseWorker(s.sessionId,
+                  worker => stopAgendaWorker(store, actor, worker, agendaRolloutAuthority), { rollout: true });
+                pausedSessionIds.push(s.sessionId);
+              }
+              continue;
+            }
             await withSessionLifecycleLock(s.sessionId, async () => {
               const latest = store.getSession(s.sessionId);
               if (!latest || latest.status === 'closed' || latest.status === 'suspended') return;
@@ -3729,6 +4294,7 @@ export function createControlPlane({
             hostDrainResults,
             allocatorDrained,
             pausedSessionIds,
+            pauseErrors: [],
           };
           break;
         }
@@ -3799,13 +4365,18 @@ export function createControlPlane({
           const resumeErrors = [];
           for (const s of pausedCandidates) {
             try {
-              const out = await dispatch({
-                op: 'sessions.resume',
-                params: { sessionId: s.sessionId, reattachVenues: true, ...(params.ttlSec ? { ttlSec: params.ttlSec } : {}) },
-              }, actor);
-              if (!out.ok) {
-                resumeErrors.push({ sessionId: s.sessionId, code: out.code, message: out.message });
-                continue;
+              if (findAgendaAssignment(s)) {
+                await requireAgendaScheduler(store, true).resumeWorker(s.sessionId,
+                  agendaDispatchOptions(store, actor, admin, { availableWorkerIds: [s.sessionId], ttlSec: params.ttlSec }), { rollout: true });
+              } else {
+                const out = await dispatch({
+                  op: 'sessions.resume',
+                  params: { sessionId: s.sessionId, reattachVenues: true, ...(params.ttlSec ? { ttlSec: params.ttlSec } : {}) },
+                }, actor);
+                if (!out.ok) {
+                  resumeErrors.push({ sessionId: s.sessionId, code: out.code, message: out.message });
+                  continue;
+                }
               }
               const latest = store.getSession(s.sessionId);
               if (latest) {
@@ -4606,6 +5177,126 @@ export function createControlPlane({
           emitChange('claim.transferred', { fromClaimId: params.claimId, toClaimId: result.claim.claimId, toSessionId: params.toSessionId });
           break;
         }
+        case 'agenda.admit': {
+          if (!admin) throw new StateStoreError('forbidden', 'agenda.admit requires admin/moderator authority');
+          const sched = requireAgendaScheduler(store, true);
+          const thread = requireForumStore().getThread(params.threadId);
+          if (!thread) throw new StateStoreError('not-found', `Forum Thread "${params.threadId}" does not exist`);
+          if (thread.mode === 'Discuss') throw new StateStoreError('forbidden', 'Discuss-mode Threads cannot enter Agenda');
+          if (!thread.contract || thread.contract.mode !== thread.mode || thread.contract.executionRevision !== thread.executionRevision) {
+            throw new StateStoreError('conflict', 'Forum Thread has no current admitted execution contract');
+          }
+          if (params.mode !== undefined && params.mode !== thread.mode) {
+            throw new StateStoreError('invalid-input', 'Agenda mode must match the Forum execution contract');
+          }
+          const dependsOn = [...new Set(thread.contract.dependsOn ?? [])];
+          const budgetUsd = thread.contract.budgetUsd ?? null;
+          const predicate = thread.contract.childSuccessPredicate;
+          if (params.dependsOn !== undefined && (!Array.isArray(params.dependsOn)
+            || new Set(params.dependsOn).size !== dependsOn.length || !dependsOn.every(id => params.dependsOn.includes(id)))) {
+            throw new StateStoreError('invalid-input', 'Agenda dependencies must match the Forum prerequisite Thread IDs');
+          }
+          if ([params.budgetUsd, params.contractBudgetUsd].some(value => value !== undefined && value !== budgetUsd)) {
+            throw new StateStoreError('invalid-input', 'Agenda budget must match the Forum execution contract');
+          }
+          if (predicate != null && params.childSuccessPredicate !== undefined && params.childSuccessPredicate !== predicate) {
+            throw new StateStoreError('invalid-input', 'Agenda child success predicate must match the Forum execution contract');
+          }
+          const unvisited = [...dependsOn];
+          const visited = new Set();
+          while (unvisited.length) {
+            const prerequisite = unvisited.pop();
+            if (prerequisite === thread.threadId) throw new StateStoreError('dag-cycle', 'Forum prerequisites form a cycle');
+            if (visited.has(prerequisite)) continue;
+            visited.add(prerequisite);
+            unvisited.push(...(resolveAgendaThread(prerequisite)?.contract?.dependsOn ?? []));
+          }
+          result = sched.admitAgendaItem({
+            ...params, mode: thread.mode, executionRevision: thread.executionRevision, dependsOn, contractBudgetUsd: budgetUsd,
+            childSuccessPredicate: predicate ?? params.childSuccessPredicate, authorProvenance: null,
+          }, { resolveThread: resolveAgendaThread });
+          if (!result.deduplicated) emitChange('agenda.item.admitted', { itemId: result.item.itemId, backpressure: result.backpressure });
+          break;
+        }
+        case 'agenda.list': {
+          const sched = requireAgendaScheduler(store);
+          result = sched.listItems(params);
+          break;
+        }
+        case 'agenda.dispatchNext': {
+          if (!admin) throw new StateStoreError('forbidden', 'agenda.dispatchNext requires admin/scheduler authority');
+          const sched = requireAgendaScheduler(store, true);
+          result = await sched.dispatchNext({
+            ...agendaDispatchOptions(store, actor, admin, params),
+            idempotencyKey: params.idempotencyKey,
+            idempotencyScope: actor.principal,
+          });
+          break;
+        }
+        case 'agenda.preempt': {
+          if (!admin) throw new StateStoreError('forbidden', 'agenda.preempt requires operator/admin authority');
+          const sched = requireAgendaScheduler(store, true);
+          result = await sched.requestPreempt({ itemId: params.itemId, ...agendaDispatchOptions(store, actor, admin, params) });
+          break;
+        }
+        case 'agenda.complete': {
+          const sched = requireAgendaScheduler(store, true);
+          const item = sched.getItem(params.itemId);
+          const verifyingReview = (params.status === undefined || params.status === 'verified') && item?.excludeAuthor;
+          if (!verifyingReview && !admin) {
+            throw new StateStoreError('forbidden', 'agenda.complete requires admin/scheduler authority outside review verification');
+          }
+          const resolveReviewer = sessionId => {
+            const reviewer = agendaWorker(store, sessionId);
+            if (!reviewer?.owner) return null;
+            if (!reviewer.principal || reviewer.principal !== actor.principal) {
+              throw new StateStoreError('forbidden', 'Review evidence requires the authenticated reviewer session principal');
+            }
+            assertMachineAuthorized(reviewer.machineId, actor, admin, { assignedReview: reviewer.workerId === (item.workerId ?? item.completedWorkerId) });
+            return reviewer;
+          };
+          const reviewer = verifyingReview ? resolveReviewer(params.reviewerSessionId) : null;
+          const assignedWorkerId = item?.workerId ?? item?.completedWorkerId;
+          if (assignedWorkerId && (!verifyingReview || reviewer)) {
+            const worker = agendaWorker(store, assignedWorkerId);
+            if (worker) assertMachineAuthorized(worker.machineId, actor, admin, { assignedReview: reviewer?.workerId === worker.workerId });
+            else if (actor.allowedMachines?.length && !actor.allowedMachines.includes('*')) {
+              throw new StateStoreError('forbidden', 'Cannot authorize the machine of the missing Agenda worker');
+            }
+          }
+          result = await sched.completeItem({
+            ...params,
+            reviewerWorker: reviewer?.status === 'active' || reviewer?.status === 'closed'
+              ? reviewer : null,
+            resolveAuthor: item => agendaAuthor(store, item),
+            resolveThread: resolveAgendaThread,
+            hasCommittedForumCompletion: (item, status, artifactRevision) =>
+              requireForumStore().hasAgendaCompletion(item.threadId, item.executionRevision, item.workerId, status, artifactRevision),
+            finishExecution: finishAgendaExecution,
+            resolveReviewer: sessionId => {
+              const current = resolveReviewer(sessionId);
+              return current?.status === 'closed' ? current : null;
+            },
+            retireWorkerFn: worker => retireAgendaWorker(actor, worker, verifyingReview ? agendaReviewRetirementAuthority : agendaRetirementAuthority),
+          });
+          break;
+        }
+        case 'agenda.budget.setCap': {
+          if (!admin) throw new StateStoreError('forbidden', 'agenda.budget.setCap requires operator/admin authority');
+          const sched = requireAgendaScheduler(store, true);
+          result = sched.setBudgetCap(params);
+          break;
+        }
+        case 'agenda.provider.reportHealth':
+        case 'agenda.provider.claimProbe':
+        case 'agenda.quota.setPressure': {
+          if (!admin) throw new StateStoreError('forbidden', `${op} requires operator/admin authority`);
+          const sched = requireAgendaScheduler(store, true);
+          if (op === 'agenda.provider.reportHealth') result = sched.reportProviderHealth(params);
+          else if (op === 'agenda.provider.claimProbe') result = sched.claimProviderProbe(params);
+          else result = sched.setQuotaPressure(params.level);
+          break;
+        }
         case 'routines.register': {
           if (!admin) throw new StateStoreError('forbidden', 'routines.register requires operator/admin authority');
           const rs = routineStore(store);
@@ -4942,7 +5633,11 @@ export function createControlPlane({
         case 'router.route': {
           const router = typeof getStatelessRouter === 'function' ? getStatelessRouter() : null;
           if (!router) throw new StateStoreError('not-found', 'Stateless decision.ask router is not configured on this Gateway Hub');
-          result = await router.routeEvent({ ...params, actor });
+          const { eventType, task, payload, threadId = payload?.threadId } = params;
+          if (payload?.threadId !== undefined && payload.threadId !== threadId) {
+            throw new StateStoreError('invalid-input', 'Routing Thread IDs must match');
+          }
+          result = await router.routeEvent({ eventType, task, payload, threadId, actor, workClass: 'interactive' });
           break;
         }
         case 'moderator.propose': {
@@ -5534,7 +6229,8 @@ export function createControlPlane({
 
       return { ok: true, id: request.id ?? null, op, result };
     } catch (err) {
-      const code = err instanceof StateStoreError || err instanceof ForumStoreError || err?.name === 'RoutinesStoreError' ? err.code : 'internal-error';
+      const code = err instanceof StateStoreError || err instanceof AgendaSchedulerError || err instanceof ForumStoreError
+        || err?.name === 'RoutinesStoreError' ? err.code : 'internal-error';
       return {
         ok: false,
         id: request?.id ?? null,
@@ -5615,6 +6311,22 @@ export function createControlPlane({
   return {
     operations: CONTROL_OPERATIONS,
     dispatch,
+    bindAgendaWorker,
+    suspendOrphanedAgendaWorker: worker =>
+      stopAgendaWorker(requireStore(), { principal: 'gateway-agenda' }, worker, agendaLifecycleAuthority),
+    stopExpiredAgendaWorker: async worker => {
+      const store = requireStore();
+      const actor = { principal: 'gateway-agenda' };
+      const session = store.getSession(worker.workerId);
+      if (isSettlingClaims(store, session)) {
+        throw new StateStoreError('settlement-recovery-active', 'Deadline retirement is deferred during claim settlement');
+      }
+      if (session?.status !== 'closed') {
+        await stopAgendaWorker(store, actor, worker, agendaLifecycleAuthority);
+      }
+      return retireAgendaWorker(actor, worker, agendaLifecycleAuthority);
+    },
+    finishAgendaExecution,
     tickRoutines,
     stopRoutineAdmission: () => { routinesDraining = true; },
     drainRoutines: () => Promise.allSettled([...routineOperations]),

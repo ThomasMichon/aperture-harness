@@ -326,7 +326,7 @@ describe('Phase 7.1 Tier 1 PostgreSQL control store, expand-and-contract migrati
     }
   });
 
-  test('expand-and-contract migration validator blocks destructive expand DDL and ungated contract steps', async () => {
+  test('[os-boundary] expand-and-contract migration validator blocks destructive expand DDL and ungated contract steps', async () => {
     const badExpand = [{
       id: '900_bad',
       schemaVersion: 1,
