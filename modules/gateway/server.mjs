@@ -1406,6 +1406,9 @@ export function createGatewayHub({
     if (browserAuthHandler && (activeAhpProxies.size > 0 || activeSseClients.size > 0)) {
       browserAuthHandler.checkSecretRotation();
     }
+    if (activeRoutinesStore && activeStateStore && !activeStateStore.closed && !activeStateStore.readOnly && !activeStateStore.standby) {
+      controlPlane.tickRoutines().catch(err => reportStateError(err, { subsystem: 'routines-tick' }));
+    }
   }, Math.min(30_000, Math.max(5_000, Math.floor(heartbeatTimeoutMs / 3))));
   sweepTimer.unref();
 
@@ -1462,19 +1465,20 @@ export function createGatewayHub({
       connections.clear();
       registrations.clear();
       let storeErr = null;
-      if (activeStateStore && !activeStateStore.closed) {
-        for (const machineId of departedMachines) {
-          syncMachinePresence(machineId);
-        }
-        try {
-          if (shouldCloseStore) activeStateStore.close();
-          else activeStateStore.flush();
-        } catch (err) {
-          storeErr = err;
-        }
-      }
       return new Promise((resolve, reject) => {
-        server.close(() => {
+        server.close(async () => {
+          try { await controlPlane?.drainRoutines(); } catch {}
+          if (activeStateStore && !activeStateStore.closed) {
+            for (const machineId of departedMachines) {
+              syncMachinePresence(machineId);
+            }
+            try {
+              if (shouldCloseStore) activeStateStore.close();
+              else activeStateStore.flush();
+            } catch (err) {
+              storeErr = err;
+            }
+          }
           // Close owned artifact & routines stores ONLY after active HTTP requests finish draining.
           if (ownsRoutinesStore && activeRoutinesStore) {
             try { activeRoutinesStore.close(); } catch (err) { if (!storeErr) storeErr = err; }

@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { generateApertureCodename, isApertureCodename } from './codenames.mjs';
+import { evaluateRoutineEvidence } from './routines-and-inbox.mjs';
 import { openPipeStream } from './ssh-bridge.mjs';
 import { assertValidVenuePrefix } from './state-ahp.mjs';
 import { isAdminActor } from './state-service.mjs';
@@ -525,6 +526,8 @@ export const CONTROL_OPERATIONS = Object.freeze([
         exitCriteria: { type: 'array', items: { type: 'object' } },
         maxRemediationAttempts: { type: 'integer' },
         remediationBackoffMs: { type: 'integer' },
+        cannotVerifyBackoffMs: { type: 'integer' },
+        metadata: { type: 'object' },
       },
     },
   },
@@ -539,6 +542,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
       properties: {
         threadId: { type: 'string' },
         title: { type: 'string' },
+        idempotencyKey: { type: 'string' },
         scheduleCron: { type: 'string' },
         exitCriteria: { type: 'array', items: { type: 'object' } },
         maxRemediationAttempts: { type: 'integer' },
@@ -561,6 +565,36 @@ export const CONTROL_OPERATIONS = Object.freeze([
     },
   },
   {
+    op: 'routines.evaluateOccurrence',
+    mcpName: 'routines_evaluate_occurrence',
+    mutating: true,
+    description: 'Submit revision-bound observations about a routine’s declared exit criteria.',
+    inputSchema: {
+      type: 'object',
+      required: ['occurrenceId', 'executionRevision', 'artifactRevision', 'evidence'],
+      properties: {
+        occurrenceId: { type: 'string' },
+        executionRevision: { type: 'integer' },
+        artifactRevision: { type: 'integer' },
+        evidence: {
+          type: 'object',
+          required: ['checks'],
+          properties: {
+            evidenceId: { type: 'string', description: 'Stable upstream observation ID; reuse it when retrying the same delivery.' },
+            checks: { type: 'object', additionalProperties: { enum: ['passed', 'failed', 'pending', 'unavailable'] } },
+          },
+        },
+      },
+    },
+  },
+  {
+    op: 'routines.tick',
+    mcpName: 'routines_tick',
+    mutating: true,
+    description: 'Start due scheduled occurrences and retry pending remediation dispatches.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
     op: 'inbox.upsert',
     mcpName: 'inbox_upsert_item',
     mutating: true,
@@ -579,6 +613,22 @@ export const CONTROL_OPERATIONS = Object.freeze([
         threadId: { type: 'string' },
         routineId: { type: 'string' },
         cardId: { type: 'string' },
+        doc: { type: 'object' },
+      },
+    },
+  },
+  {
+    op: 'inbox.answerSteeringCard',
+    mcpName: 'inbox_answer_steering_card',
+    mutating: true,
+    description: 'Save the operator’s response to a pending Steering Card.',
+    inputSchema: {
+      type: 'object',
+      required: ['cardId'],
+      properties: {
+        cardId: { type: 'string' },
+        actionId: { type: 'string' },
+        text: { type: 'string' },
       },
     },
   },
@@ -693,6 +743,9 @@ export function createControlPlane({
 }) {
   const sseListeners = new Set();
   const inFlightInstantiations = new Map(); // `${principal}\0${idempotencyKey}` -> Promise<result>
+  // Object identity marks Hub-owned work, not a principal/role supplied over the wire.
+  const routinesActor = Object.freeze({ principal: 'gateway-routines' });
+  let routineTick = null;
   const inFlightProvisions = new Map(); // `${principal}\0${idempotencyKey}` -> { fingerprint, promise }
   const completedProvisions = new Map(); // `${principal}\0${idempotencyKey}` -> { fingerprint, result }
   const RESERVED_BLUEPRINT_META_KEYS = new Set([
@@ -777,6 +830,7 @@ export function createControlPlane({
     if (!spec) {
       throw new StateStoreError('unknown-op', `Unknown gateway-control operation: ${String(op)}`);
     }
+    if (actor === routinesActor && ['sessions.instantiate', 'sessions.send'].includes(op)) return { admin: true, spec };
     if (!actor || typeof actor.principal !== 'string' || !actor.principal) {
       throw new StateStoreError('unauthorized', 'Authenticated principal is required for gateway-control');
     }
@@ -801,6 +855,83 @@ export function createControlPlane({
       }
     }
     return { admin, spec };
+  }
+
+  function routineStore(store) {
+    if (store.readOnly || store.standby) throw new StateStoreError('standby-writer', 'Refusing routine or Inbox mutation on a standby Gateway');
+    const rs = getRoutinesStore?.();
+    if (!rs) throw new StateStoreError('not-found', 'Routines/Inbox store is not configured on this Gateway Hub');
+    return rs;
+  }
+
+  function routineHostCallbacks(store, caller = routinesActor) {
+    function assertHostScope(host, routine) {
+      if (routine.machineScope?.length && !routine.machineScope.includes(host.machineId)) {
+        throw new StateStoreError('forbidden', 'AHP Host is outside the routine’s machine scope');
+      }
+      assertMachineAuthorized(host.machineId, caller, true);
+    }
+    return {
+      selectHost(routine) {
+        const host = store.listHosts({}).find(host => {
+          if (host.status === 'offline' || host.status === 'draining') return false;
+          try { assertHostScope(host, routine); } catch { return false; }
+          return listLiveProviders({ service: host.metadata?.controlService || host.service, role: host.role, machineId: host.machineId }).length > 0;
+        });
+        if (!host) throw new StateStoreError('host-unreachable', 'No eligible live AHP Host is available');
+        return host.hostId;
+      },
+      async spawnFreshSessionFn({ occurrenceId, routine, hostId }) {
+        const host = store.getHost(hostId);
+        try {
+          if (!host || ['offline', 'draining'].includes(host.status)) {
+            throw new StateStoreError('host-unreachable', 'The selected AHP Host is no longer available');
+          }
+          assertHostScope(host, routine);
+        } catch (err) {
+          err.beforeSessionCreate = true;
+          throw err;
+        }
+        const reply = await dispatch({
+          op: 'sessions.instantiate',
+          params: {
+            hostId, idempotencyKey: occurrenceId, title: routine.title,
+            metadata: { routineId: routine.routineId, occurrenceId },
+          },
+        }, routinesActor);
+        if (!reply.ok || !reply.result?.hostAcknowledged) {
+          throw new StateStoreError(reply.code || 'host-unreachable', reply.message || 'AHP Host did not acknowledge session creation');
+        }
+        return { sessionId: reply.result.session.sessionId, deduplicated: reply.result.deduplicated };
+      },
+      findAcknowledgedSession(occ) {
+        return store.listSessions({}).find(s => s.owner === routinesActor.principal && s.metadata?.idempotencyKey === occ.occurrenceId
+          && s.metadata?.hostId === occ.hostId && s.metadata?.hostAcknowledged && s.metadata?.instantiationComplete
+          && !s.metadata?.instantiationFailed)?.sessionId;
+      },
+    };
+  }
+
+  function remediationDispatcher(rs) {
+    return async ({ occurrenceId, attempt, idempotencyKey, detail }) => {
+      const occ = rs.getOccurrence(occurrenceId);
+      const reply = await dispatch({
+        op: 'sessions.send',
+        params: { sessionId: occ.sessionId, idempotencyKey, text: `Routine remediation attempt ${attempt}. Resolve the failing exit criteria and provide updated evidence.${detail ? `\n\n${detail}` : ''}` },
+      }, routinesActor);
+      if (!reply.ok || !reply.result?.turnId) {
+        throw new StateStoreError(reply.code || 'dispatch-rejected', reply.message || 'AHP Host did not acknowledge the remediation turn');
+      }
+    };
+  }
+
+  function tickRoutines() {
+    const store = requireStore();
+    const rs = routineStore(store);
+    if (routineTick) return routineTick;
+    routineTick = rs.tick({ ...routineHostCallbacks(store), dispatchRemediationFn: remediationDispatcher(rs) })
+      .finally(() => { routineTick = null; });
+    return routineTick;
   }
 
   function assertOwnedOrAdmin(record, actor, admin, label) {
@@ -3124,7 +3255,15 @@ export function createControlPlane({
           const rs = typeof getRoutinesStore === 'function' ? getRoutinesStore() : null;
           if (!rs) throw new StateStoreError('not-found', 'Routines store is not configured on this Gateway Hub');
           if (!admin) throw new StateStoreError('forbidden', 'routines.register requires operator/admin authority');
-          result = rs.registerRoutine({ ...params, owner: actor.principal });
+          const { allowedMachines } = actor;
+          const existing = params.routineId && rs.getRoutine(params.routineId);
+          if (existing && allowedMachines?.length && !allowedMachines.includes('*')
+            && (!existing.machineScope?.length || existing.machineScope.some(machine => !allowedMachines.includes(machine)))) {
+            throw new StateStoreError('forbidden', 'Routine is outside the caller’s machine scope');
+          }
+          result = rs.registerRoutine({
+            ...params, owner: actor.principal, machineScope: allowedMachines?.length && !allowedMachines.includes('*') ? allowedMachines : null,
+          });
           break;
         }
         case 'routines.graduate': {
@@ -3134,7 +3273,10 @@ export function createControlPlane({
           const rs = typeof getRoutinesStore === 'function' ? getRoutinesStore() : null;
           if (!rs) throw new StateStoreError('not-found', 'Routines store is not configured on this Gateway Hub');
           if (!admin) throw new StateStoreError('forbidden', 'routines.graduate requires operator/admin authority');
-          result = rs.graduateThreadToRoutine({ ...params, approvedBy: actor.principal });
+          const { allowedMachines } = actor;
+          result = rs.graduateThreadToRoutine({
+            ...params, approvedBy: actor.principal, machineScope: allowedMachines?.length && !allowedMachines.includes('*') ? allowedMachines : null,
+          });
           break;
         }
         case 'routines.startOccurrence': {
@@ -3144,7 +3286,38 @@ export function createControlPlane({
           const rs = typeof getRoutinesStore === 'function' ? getRoutinesStore() : null;
           if (!rs) throw new StateStoreError('not-found', 'Routines store is not configured on this Gateway Hub');
           if (!admin) throw new StateStoreError('forbidden', 'routines.startOccurrence requires operator/admin authority');
-          result = await rs.startOccurrence(params);
+          const { routineId, scheduleSlotKey, idempotencyKey } = params;
+          result = await rs.startOccurrence({ routineId, scheduleSlotKey, idempotencyKey, ...routineHostCallbacks(store, actor) });
+          break;
+        }
+        case 'routines.evaluateOccurrence': {
+          if (!admin) throw new StateStoreError('forbidden', 'routines.evaluateOccurrence requires operator/admin authority');
+          const rs = routineStore(store);
+          const { occurrenceId, executionRevision, artifactRevision, evidence } = params;
+          if (!Number.isSafeInteger(executionRevision) || executionRevision < 1
+            || !Number.isSafeInteger(artifactRevision) || artifactRevision < 1 || !isPlainObject(evidence?.checks)
+            || (evidence.evidenceId !== undefined && (typeof evidence.evidenceId !== 'string' || !evidence.evidenceId.trim() || evidence.evidenceId.length > 256))
+            || Object.values(evidence.checks).some(status => !['passed', 'failed', 'pending', 'unavailable'].includes(status))) {
+            throw new StateStoreError('invalid-input', 'Submit positive revisions and a checks object with supported observation states');
+          }
+          const occ = rs.getOccurrence(occurrenceId);
+          const host = occ?.hostId && store.getHost(occ.hostId);
+          if (host) assertMachineAuthorized(host.machineId, actor, admin);
+          else if (occ && actor.allowedMachines?.length && !actor.allowedMachines.includes('*')) {
+            throw new StateStoreError('forbidden', 'Cannot verify the occurrence’s machine scope');
+          }
+          result = await rs.evaluateOccurrence({
+            occurrenceId, executionRevision, artifactRevision,
+            evidence: { checks: evidence.checks, ...(evidence.evidenceId ? { evidenceId: evidence.evidenceId.trim() } : {}) },
+            evaluateFn: evaluateRoutineEvidence, dispatchRemediationFn: remediationDispatcher(rs),
+          });
+          break;
+        }
+        case 'routines.tick': {
+          if (!admin || (actor.allowedMachines?.length && !actor.allowedMachines.includes('*'))) {
+            throw new StateStoreError('forbidden', 'routines.tick requires fleet-wide operator/admin authority');
+          }
+          result = await tickRoutines();
           break;
         }
         case 'inbox.upsert': {
@@ -3161,6 +3334,13 @@ export function createControlPlane({
           const rs = typeof getRoutinesStore === 'function' ? getRoutinesStore() : null;
           if (!rs) throw new StateStoreError('not-found', 'Routines/Inbox store is not configured on this Gateway Hub');
           result = rs.queryInbox(params);
+          break;
+        }
+        case 'inbox.answerSteeringCard': {
+          if (!admin) throw new StateStoreError('forbidden', 'inbox.answerSteeringCard requires operator/admin authority');
+          const { cardId, actionId, text } = params;
+          result = routineStore(store).answerSteeringCard({ cardId, actionId, text, answeredBy: actor.principal });
+          emitChange('inbox.steering-card.answered', { cardId: result.cardId, threadId: result.threadId });
           break;
         }
         case 'inbox.advanceSteeringTriage': {
@@ -3486,7 +3666,7 @@ export function createControlPlane({
 
       return { ok: true, id: request.id ?? null, op, result };
     } catch (err) {
-      const code = err instanceof StateStoreError ? err.code : 'internal-error';
+      const code = err instanceof StateStoreError || err?.name === 'RoutinesStoreError' ? err.code : 'internal-error';
       return {
         ok: false,
         id: request?.id ?? null,
@@ -3567,6 +3747,8 @@ export function createControlPlane({
   return {
     operations: CONTROL_OPERATIONS,
     dispatch,
+    tickRoutines,
+    drainRoutines: () => routineTick,
     authorizeHostTunnel,
     createStreamSession,
     subscribeEvents,

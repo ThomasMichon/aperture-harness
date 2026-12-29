@@ -12,6 +12,7 @@
  * Usage:
  *   node tools/test-ui-layout.mjs [--browsers firefox,msedge] [--screenshots <dir>] [--playwright-path <pkg.json>]
  */
+import assert from 'node:assert/strict';
 import { existsSync, mkdirSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
@@ -224,6 +225,52 @@ async function launchBrowser(pw, name) {
   throw new Error(`Unsupported browser "${name}" (expected firefox, msedge, or chromium)`);
 }
 
+async function installInboxFixture(page) {
+  const cards = [
+    { itemId: 'steer-first', cardId: 'card-first', kind: 'steering-card', title: 'Review next steps', statusChip: 'Needs answer', priority: 90,
+      doc: { prompt: 'How should this work proceed?', actions: [{ id: 'plan', label: 'Make a plan', requiresText: true }] } },
+    { itemId: 'steer-second', cardId: 'card-second', kind: 'steering-card', title: 'Confirm timing', statusChip: 'Needs answer', priority: 85, doc: {} },
+  ];
+  const oldRequest = Promise.withResolvers();
+  const oldResponse = Promise.withResolvers();
+  const oldDelivered = Promise.withResolvers();
+  const pageRequest = Promise.withResolvers();
+  const finishPage = Promise.withResolvers();
+  const calls = [];
+  function item(itemId, title) { return { itemId, title, kind: 'thread', statusChip: 'Open', priority: 40 }; }
+  await page.route('**/api/v1/rpc', async route => {
+    const { op, params } = route.request().postDataJSON();
+    if (!op.startsWith('inbox.')) return route.fallback();
+    calls.push({ op, params });
+    let result;
+    let error;
+    if (op === 'inbox.query') {
+      if (params.lens === 'global-agenda') {
+        oldRequest.resolve();
+        await oldResponse.promise;
+        result = { items: [item('old-lens', 'Old lens response')], snapshotRev: 2, nextCursor: null };
+      } else if (params.lens === 'automated-routines') {
+        result = { items: [item('current-lens', 'Current routine')], snapshotRev: 3, nextCursor: null };
+      } else if (params.cursor) {
+        pageRequest.resolve();
+        await finishPage.promise;
+        result = { items: [item('next-page', 'Next Inbox page')], snapshotRev: 4, nextCursor: null };
+      } else {
+        result = { items: cards, snapshotRev: 4, nextCursor: 'next' };
+      }
+    } else if (op === 'inbox.answerSteeringCard') {
+      if (params.text !== 'Proceed tomorrow') error = 'Answer was rejected';
+      else result = { cardId: params.cardId };
+    } else if (op === 'inbox.advanceSteeringTriage') {
+      cards.shift();
+      result = { snapshotRev: 4, nextCard: cards[0] };
+    }
+    await route.fulfill({ json: error ? { ok: false, message: error } : { ok: true, result } });
+    if (params.lens === 'global-agenda') oldDelivered.resolve();
+  });
+  return { oldRequest, oldResponse, oldDelivered, pageRequest, finishPage, calls };
+}
+
 async function main() {
   const flags = parseArgs(process.argv.slice(2));
   const pw = loadPlaywright(typeof flags['playwright-path'] === 'string' ? flags['playwright-path'] : null);
@@ -376,6 +423,50 @@ async function main() {
           report.push(await auditPage(page, `${bName}/${vp.name}/observatory`));
           if (shotDir && (vp.name === '1280x800' || vp.name === '390x844')) {
             await page.screenshot({ path: join(shotDir, `${bName}-${vp.name}-observatory.png`) });
+          }
+
+          const inbox = await installInboxFixture(page);
+          await page.click('#tab-inbox');
+          await page.waitForSelector('#view-inbox .steering-response');
+          report.push(await auditPage(page, `${bName}/${vp.name}/inbox-steering`));
+          if (shotDir && (vp.name === '1280x800' || vp.name === '390x844')) {
+            await page.screenshot({ path: join(shotDir, `${bName}-${vp.name}-inbox.png`) });
+          }
+          if (vp === VIEWPORTS[0]) {
+            await page.selectOption('#view-inbox select', 'plan');
+            await page.locator('#view-inbox textarea').first().fill('Try again');
+            await page.getByRole('button', { name: 'Submit Response' }).first().click();
+            await page.getByText('Could not submit or advance: Answer was rejected').waitFor();
+            assert.equal(inbox.calls.some(c => c.op === 'inbox.advanceSteeringTriage'), false);
+            await page.locator('#view-inbox textarea').first().fill('Proceed tomorrow');
+            await page.getByRole('button', { name: 'Submit Response' }).first().click();
+            await page.getByText('Review next steps').waitFor({ state: 'detached' });
+            await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === 'Steering response');
+            assert.deepEqual(inbox.calls.find(c => c.op === 'inbox.advanceSteeringTriage')?.params, { answeredCardId: 'card-first' });
+
+            await page.click('#btn-inbox-more');
+            await inbox.pageRequest.promise;
+            await page.dispatchEvent('#btn-inbox-more', 'click');
+            inbox.finishPage.resolve();
+            await page.getByText('Next Inbox page').waitFor();
+            assert.equal(inbox.calls.filter(c => c.op === 'inbox.query' && c.params.cursor).length, 1);
+
+            await page.click('#lens-global-agenda');
+            await inbox.oldRequest.promise;
+            await page.click('#lens-automated-routines');
+            await page.getByText('Current routine').waitFor();
+            const staleResponse = page.waitForResponse(response => response.request().postDataJSON()?.params?.lens === 'global-agenda');
+            inbox.oldResponse.resolve();
+            await inbox.oldDelivered.promise;
+            await (await staleResponse).finished();
+            await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+            assert.equal(await page.getByText('Old lens response').count(), 0);
+            await page.click('#lens-fleet-topology');
+            await page.waitForSelector('#view-topology.active');
+            await page.click('#tab-inbox');
+            await page.getByText('Current routine').waitFor();
+            assert.equal(await page.getByText('Old lens response').count(), 0);
+            assert.equal(await page.locator('#lens-automated-routines.active').count(), 1);
           }
 
           trace(`${bName}/${vp.name}: closing ctx`);

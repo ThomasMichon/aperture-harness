@@ -34,7 +34,7 @@ function loadDatabaseSync() {
 export const ROUTINES_SCHEMA_VERSION = 1;
 
 export const ROUTINE_STATES = Object.freeze(new Set([
-  'idle', 'running', 'awaiting-eval', 'paused', 'completed', 'escalated',
+  'idle', 'starting', 'start-failed', 'running', 'awaiting-eval', 'paused', 'completed', 'escalated',
 ]));
 
 export const EVALUATOR_VERDICTS = Object.freeze(new Set([
@@ -49,6 +49,7 @@ const SAFE_ID_RE = /^[a-z0-9][a-z0-9._:/-]{0,127}$/iu;
 
 function makeError(code, message, detail = null) {
   const err = new Error(message);
+  err.name = 'RoutinesStoreError';
   err.code = code;
   if (detail) err.detail = detail;
   return err;
@@ -56,6 +57,32 @@ function makeError(code, message, detail = null) {
 
 function isPlainObject(v) {
   return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+}
+
+function mergeFields(old, updates) {
+  const merged = isPlainObject(old) ? { ...old } : {};
+  for (const [key, value] of Object.entries(updates)) {
+    if (['__proto__', 'constructor', 'prototype'].includes(key)) continue;
+    merged[key] = isPlainObject(value) ? mergeFields(Object.hasOwn(merged, key) ? merged[key] : {}, value) : value;
+  }
+  return merged;
+}
+
+function digest(value) {
+  return createHash('sha256').update(JSON.stringify(value ?? null, (_, v) => {
+    if (!isPlainObject(v)) return v;
+    return Object.fromEntries(Object.keys(v).sort().map(key => [key, v[key]]));
+  })).digest('hex');
+}
+
+function checkSchema(db) {
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'routines_meta'").get()) return;
+  const row = db.prepare("SELECT value FROM routines_meta WHERE key = 'schemaVersion'").get();
+  if (!row) return;
+  const version = Number(row.value);
+  if (!Number.isInteger(version) || version < 1 || version > ROUTINES_SCHEMA_VERSION) {
+    throw makeError('unsupported-schema', `Unsupported routines schemaVersion ${row.value}`);
+  }
 }
 
 function assertSafeId(val, label) {
@@ -82,6 +109,52 @@ export function deriveLogicalOccurrenceId(routineId, scheduleSlotKey) {
   return `occ-${safeRoutine.slice(0, 32)}-${digest}`;
 }
 
+function parseSchedule(cron) {
+  const fields = cron.trim().split(/\s+/u);
+  const bounds = [[0, 59], [0, 23], [1, 31], [1, 12], [0, 7]];
+  const invalid = () => makeError('invalid-input', 'scheduleCron must be a five-field numeric UTC cron expression');
+  if (fields.length !== bounds.length) throw invalid();
+  return fields.map((field, i) => {
+    const [min, max] = bounds[i];
+    const values = new Set();
+    for (const term of field.split(',')) {
+      const match = /^(\*|\d+)(?:-(\d+))?(?:\/(\d+))?$/u.exec(term);
+      if (!match || (match[1] === '*' && match[2])) throw invalid();
+      const start = match[1] === '*' ? min : Number(match[1]);
+      const end = match[2] ? Number(match[2]) : (match[1] === '*' || match[3]) ? max : start;
+      const step = Number(match[3] ?? 1);
+      if (start < min || end > max || start > end || step < 1 || !Number.isSafeInteger(step)) throw invalid();
+      for (let n = start; n <= end; n += step) values.add(i === 4 && n === 7 ? 0 : n);
+    }
+    return { values, wildcard: field.startsWith('*') };
+  });
+}
+
+function matchesSchedule(cron, slot) {
+  const [minute, hour, day, month, weekday] = parseSchedule(cron);
+  const byDay = day.values.has(slot.getUTCDate());
+  const byWeekday = weekday.values.has(slot.getUTCDay());
+  return minute.values.has(slot.getUTCMinutes()) && hour.values.has(slot.getUTCHours())
+    && month.values.has(slot.getUTCMonth()) && (day.wildcard || weekday.wildcard ? byDay && byWeekday : byDay || byWeekday);
+}
+
+export function evaluateRoutineEvidence({ occurrence, evidence }) {
+  const criteria = occurrence.exitCriteria ?? [];
+  if (!criteria.length) return { verdict: 'cannot-verify', detail: 'No exit criteria are configured' };
+  const results = criteria.map(criterion => {
+    const key = criterion?.id ?? criterion?.kind;
+    const status = typeof key === 'string' && isPlainObject(evidence?.checks) && Object.hasOwn(evidence.checks, key)
+      ? evidence.checks[key] : null;
+    if (status === 'passed') return 'pass';
+    if (status === 'failed') return 'fail';
+    return status === 'pending' ? 'not-yet' : 'cannot-verify';
+  });
+  if (results.includes('fail')) return 'fail';
+  if (results.includes('cannot-verify')) return 'cannot-verify';
+  if (results.includes('not-yet')) return 'not-yet';
+  return 'pass';
+}
+
 export function openRoutinesAndInboxStore(dbPath, {
   nowMs = () => Date.now(),
   onEvent = null,
@@ -90,12 +163,16 @@ export function openRoutinesAndInboxStore(dbPath, {
   const isMemory = dbPath === ':memory:';
   if (!isMemory) {
     const absPath = resolve(dbPath);
+    if (existsSync(absPath)) {
+      const readOnly = new DatabaseSync(absPath, { readOnly: true });
+      try { checkSchema(readOnly); } finally { readOnly.close(); }
+    }
     mkdirSync(dirname(absPath), { recursive: true, mode: 0o700 });
     dbPath = absPath;
   }
   const db = new DatabaseSync(dbPath);
   if (!isMemory) {
-    db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 5000;');
+    db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;');
     tightenPrivateFile(dbPath);
   }
   db.exec(`
@@ -127,6 +204,32 @@ export function openRoutinesAndInboxStore(dbPath, {
       updated_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_occ_routine ON routine_occurrences(routine_id, created_at DESC);
+    CREATE TABLE IF NOT EXISTS occurrence_evidence (
+      occurrence_id TEXT NOT NULL,
+      execution_revision INTEGER NOT NULL,
+      artifact_revision INTEGER NOT NULL,
+      digest TEXT NOT NULL,
+      PRIMARY KEY (occurrence_id, execution_revision, artifact_revision, digest)
+    );
+    CREATE TABLE IF NOT EXISTS routine_remediation (
+      occurrence_id TEXT NOT NULL,
+      attempt INTEGER NOT NULL,
+      due_at INTEGER NOT NULL,
+      dispatched INTEGER NOT NULL DEFAULT 0,
+      doc_json TEXT NOT NULL,
+      PRIMARY KEY (occurrence_id, attempt)
+    );
+    CREATE INDEX IF NOT EXISTS idx_remediation_due ON routine_remediation(dispatched, due_at);
+    CREATE TABLE IF NOT EXISTS routine_graduations (
+      source_thread_id TEXT NOT NULL,
+      proposal_key TEXT NOT NULL,
+      routine_id TEXT NOT NULL,
+      PRIMARY KEY (source_thread_id, proposal_key)
+    );
+    CREATE TABLE IF NOT EXISTS steering_responses (
+      card_id TEXT PRIMARY KEY,
+      doc_json TEXT NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS inbox_items (
       item_id TEXT PRIMARY KEY,
       seq INTEGER NOT NULL,
@@ -145,17 +248,42 @@ export function openRoutinesAndInboxStore(dbPath, {
     CREATE INDEX IF NOT EXISTS idx_inbox_lens_rank ON inbox_items(lens, priority DESC, seq DESC);
   `);
 
-  const curVer = db.prepare('SELECT value FROM routines_meta WHERE key = ?').get('schemaVersion');
-  if (!curVer) {
-    db.prepare('INSERT INTO routines_meta (key, value) VALUES (?, ?)').run('schemaVersion', String(ROUTINES_SCHEMA_VERSION));
-  } else if (Number(curVer.value) > ROUTINES_SCHEMA_VERSION) {
-    db.close();
-    throw makeError('unsupported-schema', `Unsupported routines schemaVersion ${curVer.value}`);
-  }
+  db.prepare('INSERT OR IGNORE INTO routines_meta (key, value) VALUES (?, ?)').run('schemaVersion', String(ROUTINES_SCHEMA_VERSION));
   db.prepare('INSERT OR IGNORE INTO routines_meta (key, value) VALUES (?, ?)').run('inboxSnapshotRev', '1');
   db.prepare('INSERT OR IGNORE INTO routines_meta (key, value) VALUES (?, ?)').run('inboxSeq', '0');
+  db.exec(`UPDATE routines SET doc_json = json_set(doc_json, '$.state', state, '$.updatedAt', updated_at)
+    WHERE json_extract(doc_json, '$.state') IS NOT state OR json_extract(doc_json, '$.updatedAt') IS NOT updated_at`);
 
   const currentIso = () => new Date(nowMs()).toISOString();
+  const occurrenceWork = new Map();
+  function transaction(fn, mode = 'IMMEDIATE') {
+    db.exec(`BEGIN ${mode}`);
+    try {
+      const result = fn();
+      db.exec('COMMIT');
+      return result;
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  transaction(() => {
+    const migration = db.prepare("INSERT OR IGNORE INTO routines_meta VALUES ('evidenceHistoryReady', '1')").run();
+    if (migration.changes) {
+      db.exec(`INSERT OR IGNORE INTO occurrence_evidence
+        SELECT occurrence_id, execution_revision, artifact_revision, last_evidence_digest
+        FROM routine_occurrences WHERE last_evidence_digest IS NOT NULL`);
+    }
+  });
+
+  function serializeOccurrence(id, fn) {
+    const work = (occurrenceWork.get(id) ?? Promise.resolve()).catch(() => {}).then(fn);
+    occurrenceWork.set(id, work);
+    return work.finally(() => {
+      if (occurrenceWork.get(id) === work) occurrenceWork.delete(id);
+    });
+  }
   const emit = (type, detail = {}) => {
     if (typeof onEvent === 'function') {
       try { onEvent({ type, timestamp: currentIso(), ...detail }); } catch {}
@@ -181,186 +309,215 @@ export function openRoutinesAndInboxStore(dbPath, {
 
   // --- Automated Routines & Graduation ---
 
-  function registerRoutine({
-    routineId = null,
-    title,
-    sourceThreadId = null,
-    triggerKind = 'schedule',
-    scheduleCron = null,
-    exitCriteria = [],
-    maxRemediationAttempts = 2,
-    remediationBackoffMs = 60_000,
-    cannotVerifyBackoffMs = 300_000,
-    owner = 'operator',
-    metadata = {},
-  } = {}) {
+  function writeRoutine({
+    routineId, title, sourceThreadId, triggerKind, scheduleCron, exitCriteria,
+    maxRemediationAttempts, remediationBackoffMs, cannotVerifyBackoffMs, owner, metadata, machineScope,
+  }) {
     const id = routineId ? assertSafeId(routineId, 'routineId') : `rtn-${randomUUID().slice(0, 12)}`;
+    const existing = getRoutine(id);
+    title ??= existing?.title;
     if (typeof title !== 'string' || !title.trim()) throw makeError('invalid-input', 'Routine title must be non-empty');
     const nowIso = currentIso();
+    const policy = existing?.remediationPolicy ?? {};
+    const integer = (value, fallback, min, max = Number.MAX_SAFE_INTEGER) => {
+      const number = Number(value ?? fallback);
+      if (!Number.isSafeInteger(number)) throw makeError('invalid-input', 'Remediation policy values must be integers');
+      return Math.max(min, Math.min(max, number));
+    };
     const doc = {
+      ...existing,
       schemaVersion: ROUTINES_SCHEMA_VERSION,
       routineId: id,
       title: title.trim().slice(0, 256),
-      sourceThreadId: sourceThreadId ? assertSafeId(sourceThreadId, 'sourceThreadId') : null,
-      triggerKind: String(triggerKind || 'schedule'),
-      scheduleCron: typeof scheduleCron === 'string' ? scheduleCron.trim() : null,
-      exitCriteria: Array.isArray(exitCriteria) ? exitCriteria.slice(0, 20) : [],
+      sourceThreadId: sourceThreadId === undefined ? existing?.sourceThreadId ?? null
+        : sourceThreadId ? assertSafeId(sourceThreadId, 'sourceThreadId') : null,
+      triggerKind: String(triggerKind ?? existing?.triggerKind ?? 'schedule'),
+      scheduleCron: scheduleCron === undefined ? existing?.scheduleCron ?? null : typeof scheduleCron === 'string' ? scheduleCron.trim() || null : null,
+      exitCriteria: Array.isArray(exitCriteria) ? exitCriteria.slice(0, 20) : existing?.exitCriteria ?? [],
       remediationPolicy: {
-        maxAttempts: Math.max(0, Math.min(20, Number(maxRemediationAttempts ?? 2))),
-        backoffMs: Math.max(1000, Number(remediationBackoffMs ?? 60_000)),
-        cannotVerifyBackoffMs: Math.max(1000, Number(cannotVerifyBackoffMs ?? 300_000)),
+        ...policy,
+        maxAttempts: integer(maxRemediationAttempts, policy.maxAttempts ?? 2, 0, 20),
+        backoffMs: integer(remediationBackoffMs, policy.backoffMs ?? 60_000, 1000, 86_400_000),
+        cannotVerifyBackoffMs: integer(cannotVerifyBackoffMs, policy.cannotVerifyBackoffMs ?? 300_000, 1000, 86_400_000),
       },
-      state: 'idle',
-      owner: String(owner || 'operator'),
-      metadata: isPlainObject(metadata) ? metadata : {},
-      createdAt: nowIso,
+      state: existing?.state ?? 'idle',
+      owner: existing?.owner ?? String(owner || 'operator'),
+      machineScope: existing ? existing.machineScope ?? null : machineScope ?? null,
+      metadata: mergeFields(existing?.metadata ?? {}, isPlainObject(metadata) ? metadata : {}),
+      createdAt: existing?.createdAt ?? nowIso,
       updatedAt: nowIso,
     };
+    if (doc.triggerKind === 'schedule' && doc.scheduleCron) parseSchedule(doc.scheduleCron);
     db.prepare(`
       INSERT INTO routines (routine_id, title, source_thread_id, state, doc_json, created_at, updated_at)
-      VALUES (?, ?, ?, 'idle', ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(routine_id) DO UPDATE SET
         title = excluded.title,
+        source_thread_id = excluded.source_thread_id,
         doc_json = excluded.doc_json,
         updated_at = excluded.updated_at
-    `).run(id, doc.title, doc.sourceThreadId, JSON.stringify(doc), nowIso, nowIso);
-    emit('routine.registered', { routineId: id, sourceThreadId: doc.sourceThreadId });
+    `).run(id, doc.title, doc.sourceThreadId, doc.state, JSON.stringify(doc), doc.createdAt, nowIso);
     return doc;
   }
 
-  /**
-   * Graceful Forum-to-Routine graduation: binds an approved exploratory Forum Thread into a
-   * Gateway-managed Routine while keeping mechanical occurrences in `automated-routines` lens!
-   */
-  function graduateThreadToRoutine({ threadId, title, scheduleCron, exitCriteria = [], approvedBy = 'operator', maxRemediationAttempts = 2 }) {
+  function registerRoutine(params = {}) {
+    const doc = transaction(() => writeRoutine(params));
+    emit('routine.registered', { routineId: doc.routineId, sourceThreadId: doc.sourceThreadId });
+    return doc;
+  }
+
+  function graduateThreadToRoutine({ threadId, title, idempotencyKey, scheduleCron, exitCriteria, approvedBy = 'operator', maxRemediationAttempts, machineScope }) {
     const safeThread = assertSafeId(threadId, 'threadId');
-    return registerRoutine({
-      title,
-      sourceThreadId: safeThread,
-      triggerKind: 'schedule',
-      scheduleCron,
-      exitCriteria,
-      maxRemediationAttempts,
-      owner: approvedBy,
-      metadata: { graduatedFromThreadId: safeThread, graduatedAt: currentIso() },
+    if (typeof title !== 'string' || !title.trim()) throw makeError('invalid-input', 'Routine title must be non-empty');
+    const key = idempotencyKey == null ? `title:${title.trim()}` : `key:${assertSafeId(idempotencyKey, 'idempotencyKey')}`;
+    const { routine, created } = transaction(() => {
+      const prior = db.prepare('SELECT routine_id FROM routine_graduations WHERE source_thread_id = ? AND proposal_key = ?').get(safeThread, key);
+      if (prior) return { routine: getRoutine(prior.routine_id), created: false };
+      const routine = writeRoutine({
+        title, sourceThreadId: safeThread, triggerKind: 'schedule', scheduleCron, exitCriteria, maxRemediationAttempts,
+        owner: approvedBy, machineScope, metadata: { graduatedFromThreadId: safeThread, graduatedAt: currentIso() },
+      });
+      db.prepare('INSERT INTO routine_graduations VALUES (?, ?, ?)').run(safeThread, key, routine.routineId);
+      return { routine, created: true };
     });
+    if (created) emit('routine.registered', { routineId: routine.routineId, sourceThreadId: safeThread });
+    return routine;
+  }
+
+  function routineDocument(row) {
+    return { ...JSON.parse(row.doc_json), state: row.state, createdAt: row.created_at, updatedAt: row.updated_at };
   }
 
   function getRoutine(routineId) {
-    const row = db.prepare('SELECT doc_json FROM routines WHERE routine_id = ?').get(assertSafeId(routineId, 'routineId'));
-    return row ? JSON.parse(String(row.doc_json)) : null;
+    const row = db.prepare('SELECT * FROM routines WHERE routine_id = ?').get(assertSafeId(routineId, 'routineId'));
+    return row ? routineDocument(row) : null;
+  }
+
+  function updateRoutineState(routine, state, updatedAt) {
+    if (routine.state === 'paused') return;
+    const doc = { ...routine, state, updatedAt };
+    db.prepare('UPDATE routines SET state = ?, doc_json = ?, updated_at = ? WHERE routine_id = ?')
+      .run(state, JSON.stringify(doc), updatedAt, routine.routineId);
   }
 
   function getOccurrence(occurrenceId) {
-    const row = db.prepare('SELECT doc_json FROM routine_occurrences WHERE occurrence_id = ?').get(assertSafeId(occurrenceId, 'occurrenceId'));
-    return row ? JSON.parse(String(row.doc_json)) : null;
+    const row = db.prepare('SELECT * FROM routine_occurrences WHERE occurrence_id = ?').get(assertSafeId(occurrenceId, 'occurrenceId'));
+    return row ? {
+      ...JSON.parse(row.doc_json), state: row.state, executionRevision: row.execution_revision,
+      artifactRevision: row.artifact_revision, remediationAttempts: row.remediation_attempts,
+      lastEvidenceDigest: row.last_evidence_digest,
+    } : null;
   }
 
-  /**
-   * Starts a Routine occurrence with:
-   * - Stable logical `occurrenceId` derived from `(routineId, scheduleSlotKey)` (recovery-incarnation independent!).
-   * - Strict idempotency deduplication (replaying same slot or `idempotencyKey` NEVER spawns a duplicate session!).
-   * - Dedicated fresh AHP session per occurrence by default (never appending occurrence after occurrence into one long session!).
-   */
+  function updateOccurrence(occ) {
+    db.prepare(`UPDATE routine_occurrences SET session_id = ?, state = ?, remediation_attempts = ?,
+      last_evidence_digest = ?, doc_json = ?, updated_at = ? WHERE occurrence_id = ?`)
+      .run(occ.sessionId ?? '', occ.state, occ.remediationAttempts, occ.lastEvidenceDigest,
+        JSON.stringify(occ), occ.updatedAt, occ.occurrenceId);
+  }
+
+  function projectOccurrence(occ, routine) {
+    const status = {
+      starting: 'Starting', 'start-failed': 'Could not start',
+      running: 'Running · fresh session', 'awaiting-eval': 'Awaiting evidence',
+      completed: 'Completed', escalated: 'Escalated',
+    };
+    upsertInboxItemInternal({
+      itemId: `occ:${occ.occurrenceId}`, lens: 'automated-routines',
+      kind: 'routine-occurrence', priority: 30, title: `${routine.title} (${occ.scheduleSlotKey})`,
+      statusChip: occ.startUnconfirmed ? 'Start not confirmed' : status[occ.state] ?? occ.state,
+      threadId: routine.sourceThreadId, routineId: occ.routineId,
+      doc: { occurrenceId: occ.occurrenceId, sessionId: occ.sessionId, state: occ.state, verdict: occ.lastVerdict, detail: occ.lastVerdictDetail },
+      nowIso: occ.updatedAt,
+    });
+    const itemId = `esc:${occ.occurrenceId}`;
+    if (occ.state !== 'escalated') {
+      if (db.prepare('DELETE FROM inbox_items WHERE item_id = ?').run(itemId).changes) bumpInboxSnapshotRev();
+      return;
+    }
+    upsertInboxItemInternal({
+      itemId, lens: 'operator-inbox', kind: 'routine-exception', priority: 90, escalated: true,
+      title: `Routine exception (${occ.lastVerdict}): ${routine.title}`,
+      statusChip: `${occ.lastVerdict} · ${occ.lastVerdictDetail || 'action required'}`.slice(0, 120),
+      threadId: routine.sourceThreadId, routineId: occ.routineId,
+      doc: { occurrenceId: occ.occurrenceId, verdict: occ.lastVerdict, detail: occ.lastVerdictDetail, nextBackoffAt: occ.nextBackoffAt },
+      nowIso: occ.updatedAt,
+    });
+  }
+
   async function startOccurrence({
     routineId,
     scheduleSlotKey,
     idempotencyKey = null,
     spawnFreshSessionFn = null,
+    selectHost = null,
   } = {}) {
-    const routine = getRoutine(routineId);
-    if (!routine) throw makeError('not-found', `Routine not found: ${routineId}`);
-    if (routine.state === 'paused') {
-      throw makeError('conflict', `Routine "${routine.routineId}" is paused`);
-    }
-    const occurrenceId = deriveLogicalOccurrenceId(routine.routineId, scheduleSlotKey);
-    const idemKey = idempotencyKey ? String(idempotencyKey).trim() : occurrenceId;
-
-    const existing = getOccurrence(occurrenceId)
-      || (() => {
-        const byKey = db.prepare('SELECT doc_json FROM routine_occurrences WHERE idempotency_key = ?').get(idemKey);
-        return byKey ? JSON.parse(String(byKey.doc_json)) : null;
-      })();
-    if (existing) {
-      return { occurrence: existing, deduplicated: true, freshSessionSpawned: false };
-    }
-
-    // Spawn a dedicated fresh AHP session for this occurrence!
-    const spawned = typeof spawnFreshSessionFn === 'function'
-      ? await spawnFreshSessionFn({ routineId: routine.routineId, occurrenceId, scheduleSlotKey })
-      : { sessionId: `ahp-fresh-${randomUUID().slice(0, 12)}` };
-    const sessionId = assertSafeId(spawned?.sessionId || `ahp-fresh-${randomUUID().slice(0, 12)}`, 'sessionId');
-
-    const nowIso = currentIso();
-    const occ = {
-      schemaVersion: ROUTINES_SCHEMA_VERSION,
-      occurrenceId,
-      routineId: routine.routineId,
-      scheduleSlotKey: String(scheduleSlotKey),
-      idempotencyKey: idemKey,
-      sessionId,
-      freshSession: true,
-      state: 'running',
-      executionRevision: 1,
-      artifactRevision: 1,
-      remediationAttempts: 0,
-      lastEvidenceDigest: null,
-      lastVerdict: null,
-      escalatedToInbox: false,
-      createdAt: nowIso,
-      updatedAt: nowIso,
-    };
-
-    db.exec('BEGIN IMMEDIATE');
-    try {
-      const race = db.prepare('SELECT doc_json FROM routine_occurrences WHERE occurrence_id = ? OR idempotency_key = ?').get(occurrenceId, idemKey);
-      if (race) {
-        db.exec('COMMIT');
-        return { occurrence: JSON.parse(String(race.doc_json)), deduplicated: true, freshSessionSpawned: false };
+    const occurrenceId = deriveLogicalOccurrenceId(routineId, scheduleSlotKey);
+    const idemKey = idempotencyKey == null ? occurrenceId : assertSafeId(idempotencyKey, 'idempotencyKey');
+    const claim = transaction(() => {
+      const routine = getRoutine(routineId);
+      if (!routine) throw makeError('not-found', `Routine not found: ${routineId}`);
+      const row = db.prepare('SELECT doc_json FROM routine_occurrences WHERE idempotency_key = ?').get(idemKey);
+      const byKey = row ? JSON.parse(row.doc_json) : null;
+      if (byKey && byKey.occurrenceId !== occurrenceId && byKey.routineId !== routine.routineId) {
+        throw makeError('conflict', 'Occurrence idempotency key belongs to another routine');
       }
-      db.prepare(`
-        INSERT INTO routine_occurrences (
-          occurrence_id, routine_id, idempotency_key, session_id, state,
-          execution_revision, artifact_revision, remediation_attempts, last_evidence_digest,
-          doc_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, 'running', 1, 1, 0, NULL, ?, ?, ?)
-      `).run(occurrenceId, routine.routineId, idemKey, sessionId, JSON.stringify(occ), nowIso, nowIso);
-      db.prepare('UPDATE routines SET state = ?, updated_at = ? WHERE routine_id = ?').run('running', nowIso, routine.routineId);
-      // Mechanical Routine occurrences route to `automated-routines` lens (kept out of default Operator Inbox unless escalated!).
-      upsertInboxItemInternal({
-        itemId: `occ:${occurrenceId}`,
-        lens: 'automated-routines',
-        kind: 'routine-occurrence',
-        priority: 30,
-        escalated: false,
-        title: `${routine.title} (${scheduleSlotKey})`,
-        statusChip: 'Running · fresh session',
-        threadId: routine.sourceThreadId,
-        routineId: routine.routineId,
-        doc: { occurrenceId, sessionId, state: 'running' },
-        nowIso,
-      });
-      db.exec('COMMIT');
+      const existing = getOccurrence(occurrenceId) ?? byKey;
+      if (existing && (existing.state !== 'start-failed' || existing.occurrenceId !== occurrenceId)) return { existing };
+      if (routine.state === 'paused') throw makeError('conflict', `Routine "${routine.routineId}" is paused`);
+      if (typeof spawnFreshSessionFn !== 'function') throw makeError('host-unreachable', 'No AHP session creation callback is configured');
+      const nowIso = currentIso();
+      const occ = existing ?? {
+        schemaVersion: ROUTINES_SCHEMA_VERSION, occurrenceId, routineId: routine.routineId,
+        scheduleSlotKey: String(scheduleSlotKey).trim(), idempotencyKey: idemKey, sessionId: null, freshSession: false,
+        executionRevision: 1, artifactRevision: 1, remediationAttempts: 0, lastEvidenceDigest: null,
+        lastVerdict: null, escalatedToInbox: false, createdAt: nowIso,
+        exitCriteria: routine.exitCriteria,
+      };
+      occ.hostId = existing?.hostId ?? selectHost?.(routine) ?? null;
+      occ.state = 'starting';
+      occ.startUnconfirmed = false;
+      occ.updatedAt = nowIso;
+      if (existing) updateOccurrence(occ);
+      else db.prepare(`INSERT INTO routine_occurrences
+        (occurrence_id, routine_id, idempotency_key, session_id, state, doc_json, created_at, updated_at)
+        VALUES (?, ?, ?, '', 'starting', ?, ?, ?)`)
+        .run(occurrenceId, routine.routineId, idemKey, JSON.stringify(occ), nowIso, nowIso);
+      updateRoutineState(routine, 'starting', nowIso);
+      projectOccurrence(occ, routine);
+      return { occ, routine };
+    });
+    if (claim.existing) return { occurrence: claim.existing, deduplicated: true, freshSessionSpawned: false };
+    const { occ, routine } = claim;
+    let spawned;
+    try {
+      spawned = await spawnFreshSessionFn({ ...occ, routine, idempotencyKey: occurrenceId });
+      assertSafeId(spawned?.sessionId, 'acknowledged sessionId');
     } catch (err) {
-      db.exec('ROLLBACK');
+      // A lost reply can hide a live session. Keep the claim until Gateway can prove the outcome.
+      finishStart(occurrenceId, null, err?.beforeSessionCreate !== true);
       throw err;
     }
-
-    emit('routine.occurrence.started', { routineId: routine.routineId, occurrenceId, sessionId });
-    return { occurrence: occ, deduplicated: false, freshSessionSpawned: true };
+    const occurrence = finishStart(occurrenceId, spawned.sessionId.trim());
+    return { occurrence, deduplicated: Boolean(spawned.deduplicated), freshSessionSpawned: !spawned.deduplicated };
   }
 
-  /**
-   * Deterministic 4-State Programmatic Evaluator (`pass | fail | not-yet | cannot-verify`):
-   * - Bound strictly to `(executionRevision, artifactRevision)` — stale evidence is ignored safely.
-   * - Runs STRICTLY on NEW evidence (checked by SHA-256 digest of evidence payload — identical evidence
-   *   NEVER re-triggers evaluator execution or remediation loops!).
-   * - `pass`: closes occurrence cleanly (`completed`).
-   * - `fail`: dispatches remediation ONLY while `remediationAttempts < maxAttempts` (with explicit backoff);
-   *   when cap exhausted, escalates ONE actionable exception into `operator-inbox`!
-   * - `not-yet`: stays in `awaiting-eval` waiting for external event or bounded timer — NEVER redispatches worker!
-   * - `cannot-verify`: backs off cleanly and escalates ONE actionable exception into `operator-inbox` (zero retry storm!).
-   */
+  function finishStart(occurrenceId, sessionId, unconfirmed = false) {
+    const result = transaction(() => {
+      const occ = getOccurrence(occurrenceId);
+      if (occ?.state !== 'starting') return { occ, changed: false };
+      const routine = getRoutine(occ.routineId);
+      const state = sessionId ? 'running' : unconfirmed ? 'starting' : 'start-failed';
+      Object.assign(occ, { sessionId, freshSession: Boolean(sessionId), state, startUnconfirmed: unconfirmed, updatedAt: currentIso() });
+      updateOccurrence(occ);
+      updateRoutineState(routine, occ.state, occ.updatedAt);
+      projectOccurrence(occ, routine);
+      return { occ, changed: true };
+    });
+    if (sessionId && result.changed) emit('routine.occurrence.started', { routineId: result.occ.routineId, occurrenceId, sessionId });
+    return result.occ;
+  }
+
   async function evaluateOccurrence({
     occurrenceId,
     executionRevision,
@@ -372,133 +529,147 @@ export function openRoutinesAndInboxStore(dbPath, {
     if (typeof evaluateFn !== 'function') {
       throw makeError('invalid-input', 'evaluateOccurrence requires evaluateFn({ occurrence, evidence })');
     }
-    const occ = getOccurrence(occurrenceId);
-    if (!occ) throw makeError('not-found', `Routine occurrence not found: ${occurrenceId}`);
-    const routine = getRoutine(occ.routineId);
-    if (!routine) throw makeError('not-found', `Routine not found: ${occ.routineId}`);
-
-    if (Number(executionRevision) !== occ.executionRevision || Number(artifactRevision) !== occ.artifactRevision) {
-      return {
-        evaluated: false,
-        reason: 'stale-revision',
-        occurrence: occ,
-        remediationDispatched: false,
-      };
-    }
-
-    const evidenceDigest = createHash('sha256').update(JSON.stringify(evidence ?? null), 'utf8').digest('hex');
-    if (occ.lastEvidenceDigest === evidenceDigest) {
-      // Non-looping guarantee: identical evidence NEVER re-executes the evaluator or redispatches work!
-      return {
-        evaluated: false,
-        reason: 'no-new-evidence',
-        occurrence: occ,
-        remediationDispatched: false,
-      };
-    }
-
-    const rawVerdict = await evaluateFn({ occurrence: occ, evidence });
-    const verdict = typeof rawVerdict === 'string' ? rawVerdict : String(rawVerdict?.verdict || '');
-    const detail = isPlainObject(rawVerdict) && typeof rawVerdict.detail === 'string' ? rawVerdict.detail.slice(0, 1000) : '';
-    if (!EVALUATOR_VERDICTS.has(verdict)) {
-      throw makeError('invalid-verdict', `Evaluator returned unsupported verdict "${verdict}" (expected pass|fail|not-yet|cannot-verify)`);
-    }
-
-    const now = nowMs();
-    const nowIso = new Date(now).toISOString();
-    let nextState = occ.state;
-    let nextAttempts = occ.remediationAttempts;
-    let shouldDispatchRemediation = false;
-    let nextBackoffAt = null;
-    let escalatedNow = false;
-
-    if (verdict === 'pass') {
-      nextState = 'completed';
-    } else if (verdict === 'not-yet') {
-      nextState = 'awaiting-eval';
-      nextBackoffAt = new Date(now + routine.remediationPolicy.backoffMs).toISOString();
-    } else if (verdict === 'fail') {
-      if (occ.remediationAttempts < routine.remediationPolicy.maxAttempts) {
-        nextAttempts = occ.remediationAttempts + 1;
-        nextState = 'running';
-        shouldDispatchRemediation = true;
-        nextBackoffAt = new Date(now + routine.remediationPolicy.backoffMs * nextAttempts).toISOString();
-      } else {
-        nextState = 'escalated';
-        escalatedNow = !occ.escalatedToInbox;
+    const id = assertSafeId(occurrenceId, 'occurrenceId');
+    const evidenceDigest = digest(evidence);
+    const legacyDigest = createHash('sha256').update(JSON.stringify(evidence ?? null)).digest('hex');
+    const evidenceKey = [id, Number(executionRevision), Number(artifactRevision), evidenceDigest];
+    const seenEvidence = db.prepare(`SELECT 1 FROM occurrence_evidence WHERE occurrence_id = ?
+      AND execution_revision = ? AND artifact_revision = ? AND digest IN (?, ?)`);
+    const noChange = (reason, occurrence) => ({ evaluated: false, reason, occurrence, remediationDispatched: false });
+    function check(occ) {
+      if (!occ) throw makeError('not-found', `Routine occurrence not found: ${id}`);
+      if (evidenceKey[1] !== occ.executionRevision || evidenceKey[2] !== occ.artifactRevision) return 'stale-revision';
+      if (occ.state === 'completed') return 'completed';
+      if (!['running', 'awaiting-eval', 'escalated'].includes(occ.state)) return 'not-running';
+      if (seenEvidence.get(...evidenceKey, legacyDigest)) {
+        return 'no-new-evidence';
       }
-    } else if (verdict === 'cannot-verify') {
-      nextState = 'escalated';
-      nextBackoffAt = new Date(now + routine.remediationPolicy.cannotVerifyBackoffMs).toISOString();
-      escalatedNow = !occ.escalatedToInbox;
+      if (occ.nextBackoffAt && nowMs() < Date.parse(occ.nextBackoffAt)) return 'backoff';
+      if (db.prepare('SELECT 1 FROM routine_remediation WHERE occurrence_id = ? AND dispatched = 0').get(id)) return 'remediation-pending';
+      return null;
     }
 
-    const updatedOcc = {
-      ...occ,
-      state: nextState,
-      remediationAttempts: nextAttempts,
-      lastEvidenceDigest: evidenceDigest,
-      lastVerdict: verdict,
-      lastVerdictDetail: detail,
-      nextBackoffAt,
-      escalatedToInbox: occ.escalatedToInbox || escalatedNow,
-      updatedAt: nowIso,
-    };
-
-    db.exec('BEGIN IMMEDIATE');
-    try {
-      db.prepare(`
-        UPDATE routine_occurrences
-        SET state = ?, remediation_attempts = ?, last_evidence_digest = ?, doc_json = ?, updated_at = ?
-        WHERE occurrence_id = ?
-      `).run(nextState, nextAttempts, evidenceDigest, JSON.stringify(updatedOcc), nowIso, occ.occurrenceId);
-
-      // Update Routine state & surface escalated exception into Operator Inbox (at most ONE card per occurrence)!
-      const routineState = nextState === 'completed' ? 'idle' : nextState;
-      db.prepare('UPDATE routines SET state = ?, updated_at = ? WHERE routine_id = ?').run(routineState, nowIso, routine.routineId);
-
-      if (escalatedNow) {
-        upsertInboxItemInternal({
-          itemId: `esc:${occ.occurrenceId}`,
-          lens: 'operator-inbox',
-          kind: 'routine-exception',
-          priority: 90,
-          escalated: true,
-          title: `Routine exception (${verdict}): ${routine.title}`,
-          statusChip: `${verdict} · ${detail || 'action required'}`.slice(0, 120),
-          threadId: routine.sourceThreadId,
-          routineId: routine.routineId,
-          doc: { occurrenceId: occ.occurrenceId, verdict, detail, nextBackoffAt },
-          nowIso,
-        });
+    return serializeOccurrence(id, async () => {
+      const before = getOccurrence(id);
+      const reason = check(before);
+      if (reason) {
+        const reply = noChange(reason, before);
+        if (reason === 'no-new-evidence' || reason === 'remediation-pending') {
+          Object.assign(reply, await dispatchPending(id, dispatchRemediationFn));
+        }
+        return reply;
       }
-      db.exec('COMMIT');
-    } catch (err) {
-      db.exec('ROLLBACK');
-      throw err;
-    }
+      const beforeSnapshot = JSON.stringify(before);
+      const rawVerdict = await evaluateFn({ occurrence: before, evidence });
+      const verdict = typeof rawVerdict === 'string' ? rawVerdict : rawVerdict?.verdict;
+      const detail = typeof rawVerdict?.detail === 'string' ? rawVerdict.detail.slice(0, 1000) : '';
+      if (!EVALUATOR_VERDICTS.has(verdict)) throw makeError('invalid-verdict', 'Evaluator must return pass, fail, not-yet, or cannot-verify');
 
-    let remediationDispatched = false;
-    if (shouldDispatchRemediation && typeof dispatchRemediationFn === 'function') {
-      await dispatchRemediationFn({
-        routineId: routine.routineId,
-        occurrenceId: occ.occurrenceId,
-        attempt: nextAttempts,
-        backoffUntil: nextBackoffAt,
-        detail,
+      const result = transaction(() => {
+        const occ = getOccurrence(id);
+        const reason = check(occ);
+        if (reason) return noChange(reason, occ);
+        if (beforeSnapshot !== JSON.stringify(occ)) return noChange('superseded', occ);
+        const routine = getRoutine(occ.routineId);
+        const { maxAttempts, backoffMs, cannotVerifyBackoffMs } = routine.remediationPolicy;
+        const now = nowMs();
+        const enqueue = verdict === 'fail' && occ.remediationAttempts < maxAttempts;
+        const state = verdict === 'pass' ? 'completed' : verdict === 'not-yet' ? 'awaiting-eval' : enqueue ? 'running' : 'escalated';
+        const attempt = occ.remediationAttempts + (enqueue ? 1 : 0);
+        const delay = enqueue ? backoffMs * attempt : verdict === 'cannot-verify' ? cannotVerifyBackoffMs : 0;
+        const nextBackoffAt = delay ? new Date(now + delay).toISOString() : null;
+        const escalatedToInbox = state === 'escalated' && !occ.escalatedToInbox;
+        const updated = {
+          ...occ, state, remediationAttempts: attempt, lastEvidenceDigest: evidenceDigest,
+          lastVerdict: verdict, lastVerdictDetail: detail, nextBackoffAt,
+          escalatedToInbox: state === 'escalated', updatedAt: new Date(now).toISOString(),
+        };
+        db.prepare('INSERT INTO occurrence_evidence VALUES (?, ?, ?, ?)').run(...evidenceKey);
+        if (enqueue) {
+          const dispatch = {
+            routineId: occ.routineId, occurrenceId: id, hostId: occ.hostId,
+            executionRevision: occ.executionRevision, artifactRevision: occ.artifactRevision,
+            attempt, idempotencyKey: `${id}:remediation:${attempt}`, detail, backoffMs: delay, backoffUntil: nextBackoffAt,
+          };
+          db.prepare('INSERT INTO routine_remediation (occurrence_id, attempt, due_at, doc_json) VALUES (?, ?, ?, ?)')
+            .run(id, attempt, now, JSON.stringify(dispatch));
+        }
+        updateOccurrence(updated);
+        updateRoutineState(routine, state === 'completed' ? 'idle' : state, updated.updatedAt);
+        projectOccurrence(updated, routine);
+        return { evaluated: true, verdict, occurrence: updated, remediationDispatched: false, escalatedToInbox, nextBackoffAt };
       });
-      remediationDispatched = true;
-    }
+      if (result.evaluated) {
+        Object.assign(result, await dispatchPending(id, dispatchRemediationFn));
+        result.occurrence = getOccurrence(id);
+        result.nextBackoffAt = result.occurrence.nextBackoffAt;
+        emit('routine.occurrence.evaluated', { occurrenceId: id, verdict, nextState: result.occurrence.state,
+          remediationDispatched: result.remediationDispatched, escalated: result.escalatedToInbox });
+      }
+      return result;
+    });
+  }
 
-    emit('routine.occurrence.evaluated', { occurrenceId: occ.occurrenceId, verdict, nextState, remediationDispatched, escalated: escalatedNow });
-    return {
-      evaluated: true,
-      verdict,
-      occurrence: updatedOcc,
-      remediationDispatched,
-      escalatedToInbox: escalatedNow,
-      nextBackoffAt,
-    };
+  async function dispatchPending(id, dispatch) {
+    const row = transaction(() => {
+      const pending = db.prepare('SELECT * FROM routine_remediation WHERE occurrence_id = ? AND dispatched = 0 ORDER BY attempt LIMIT 1').get(id);
+      if (!pending || pending.due_at > nowMs() || typeof dispatch !== 'function') return pending;
+      // A lost process leaves an expiring claim, not an acknowledged dispatch.
+      const lease = nowMs() + 30_000;
+      db.prepare('UPDATE routine_remediation SET due_at = ? WHERE occurrence_id = ? AND attempt = ?').run(lease, id, pending.attempt);
+      return { ...pending, lease };
+    });
+    if (!row) return { remediationPending: false };
+    if (!row.lease) return { remediationPending: true };
+    const job = JSON.parse(row.doc_json);
+    try {
+      const ack = await dispatch(job);
+      if (ack === false || ack?.ok === false) throw makeError('dispatch-rejected', 'Remediation was not acknowledged');
+    } catch (err) {
+      db.prepare('UPDATE routine_remediation SET due_at = ? WHERE occurrence_id = ? AND attempt = ? AND dispatched = 0 AND due_at = ?')
+        .run(nowMs() + job.backoffMs, id, row.attempt, row.lease);
+      emit('routine.remediation.pending', { occurrenceId: id, attempt: row.attempt, code: err.code || 'dispatch-failed' });
+      return { remediationPending: true, remediationDispatched: false };
+    }
+    transaction(() => {
+      if (!db.prepare('UPDATE routine_remediation SET dispatched = 1 WHERE occurrence_id = ? AND attempt = ? AND dispatched = 0')
+        .run(id, row.attempt).changes) return;
+      const occ = getOccurrence(id);
+      occ.nextBackoffAt = new Date(nowMs() + job.backoffMs).toISOString();
+      updateOccurrence(occ);
+    });
+    return { remediationPending: false, remediationDispatched: true };
+  }
+
+  async function tick({ spawnFreshSessionFn, selectHost, findAcknowledgedSession, dispatchRemediationFn } = {}) {
+    const slot = new Date(Math.floor(nowMs() / 60_000) * 60_000);
+    const due = db.prepare('SELECT occurrence_id FROM routine_remediation WHERE dispatched = 0 AND due_at <= ? ORDER BY due_at LIMIT 50').all(nowMs());
+    let remediationsDispatched = 0;
+    for (const { occurrence_id: id } of due) {
+      const result = await serializeOccurrence(id, () => dispatchPending(id, dispatchRemediationFn));
+      if (result.remediationDispatched) remediationsDispatched++;
+    }
+    if (findAcknowledgedSession) {
+      for (const row of db.prepare("SELECT doc_json FROM routine_occurrences WHERE state = 'starting'").all()) {
+        const occ = JSON.parse(row.doc_json);
+        const sessionId = findAcknowledgedSession(occ);
+        if (sessionId) finishStart(occ.occurrenceId, assertSafeId(sessionId, 'acknowledged sessionId'));
+      }
+    }
+    const scheduleSlotKey = slot.toISOString();
+    const started = [];
+    const errors = [];
+    for (const row of db.prepare("SELECT * FROM routines WHERE state <> 'paused'").all()) {
+      const routine = routineDocument(row);
+      try {
+        if (routine.triggerKind !== 'schedule' || !routine.scheduleCron || !matchesSchedule(routine.scheduleCron, slot)) continue;
+        const result = await startOccurrence({ routineId: routine.routineId, scheduleSlotKey, selectHost, spawnFreshSessionFn });
+        if (result.freshSessionSpawned) started.push(result.occurrence.occurrenceId);
+      } catch (err) {
+        errors.push({ routineId: routine.routineId, code: err.code || 'start-failed', message: err.message });
+      }
+    }
+    return { started, errors, remediationsDispatched };
   }
 
   // --- Cheap Paginated Inbox Projection & Forum Lenses ---
@@ -542,20 +713,15 @@ export function openRoutinesAndInboxStore(dbPath, {
       String(title || safeId).slice(0, 256), String(statusChip || 'Open').slice(0, 160),
       threadId || null, routineId || null, cardId || null, JSON.stringify(doc), nowIso,
     );
+    bumpInboxSnapshotRev();
     return seq;
   }
 
   function upsertInboxItem(opts) {
-    db.exec('BEGIN IMMEDIATE');
-    try {
+    return transaction(() => {
       const seq = upsertInboxItemInternal(opts);
-      const snapshotRev = bumpInboxSnapshotRev();
-      db.exec('COMMIT');
-      return { itemId: opts.itemId, seq, snapshotRev };
-    } catch (err) {
-      db.exec('ROLLBACK');
-      throw err;
-    }
+      return { itemId: opts.itemId, seq, snapshotRev: getInboxSnapshotRev() };
+    });
   }
 
   /**
@@ -565,7 +731,11 @@ export function openRoutinesAndInboxStore(dbPath, {
    *   and returns `{ reloadRequired: true, snapshotRev, items: [] }` so clients reload a consistent
    *   snapshot rather than duplicating or skipping Inbox items!
    */
-  function queryInbox({
+  function queryInbox(opts) {
+    return transaction(() => readInbox(opts), 'DEFERRED');
+  }
+
+  function readInbox({
     lens = 'operator-inbox',
     limit = 25,
     cursor = null,
@@ -585,7 +755,8 @@ export function openRoutinesAndInboxStore(dbPath, {
         return { lens, snapshotRev: currentSnapshotRev, reloadRequired: true, reason: 'invalid-cursor', items: [], nextCursor: null };
       }
       // Consistent snapshot reload on cursor gap / snapshot revision drift!
-      if (!parsed || Number(parsed.snapshotRev) !== currentSnapshotRev || !Number.isFinite(Number(parsed.priority)) || !Number.isInteger(Number(parsed.seq))) {
+      if (!parsed || parsed.lens !== lens || parsed.onlySteeringCards !== Boolean(onlySteeringCards)
+        || Number(parsed.snapshotRev) !== currentSnapshotRev || !Number.isFinite(Number(parsed.priority)) || !Number.isInteger(Number(parsed.seq))) {
         return {
           lens,
           snapshotRev: currentSnapshotRev,
@@ -636,7 +807,9 @@ export function openRoutinesAndInboxStore(dbPath, {
 
     const last = items[items.length - 1];
     const nextCursor = hasMore && last
-      ? Buffer.from(JSON.stringify({ snapshotRev: currentSnapshotRev, priority: last.priority, seq: last.seq }), 'utf8').toString('base64url')
+      ? Buffer.from(JSON.stringify({
+        lens, onlySteeringCards: Boolean(onlySteeringCards), snapshotRev: currentSnapshotRev, priority: last.priority, seq: last.seq,
+      }), 'utf8').toString('base64url')
       : null;
 
     return {
@@ -648,27 +821,49 @@ export function openRoutinesAndInboxStore(dbPath, {
     };
   }
 
-  /**
-   * Sequential Steering Card triage helper: after answering `answeredCardId`, removes it from the
-   * pending Inbox queue and returns the next highest-priority pending Steering Card cleanly!
-   */
+  function answerSteeringCard({ cardId, actionId, text, answeredBy = 'operator' } = {}) {
+    const id = assertSafeId(cardId, 'cardId');
+    const answer = {
+      cardId: id, actionId: actionId == null ? null : assertSafeId(actionId, 'actionId'),
+      text: typeof text === 'string' ? text.trim() : '', answeredBy,
+    };
+    if (answer.text.length > 4000 || (!answer.actionId && !answer.text)) {
+      throw makeError('invalid-input', 'Choose an action or enter a response of at most 4000 characters');
+    }
+    return transaction(() => {
+      const prior = db.prepare('SELECT doc_json FROM steering_responses WHERE card_id = ?').get(id);
+      if (prior) {
+        const persisted = JSON.parse(prior.doc_json);
+        if (persisted.actionId !== answer.actionId || persisted.text !== answer.text) {
+          throw makeError('conflict', 'Steering Card already has a different response');
+        }
+        return persisted;
+      }
+      const row = db.prepare("SELECT * FROM inbox_items WHERE card_id = ? AND lens = 'operator-inbox' AND kind = 'steering-card'").get(id);
+      if (!row) throw makeError('not-found', 'Pending Steering Card not found');
+      const doc = JSON.parse(row.doc_json);
+      const actions = Array.isArray(doc.actions) ? doc.actions : [];
+      const action = actions.find(candidate => candidate?.id === answer.actionId);
+      if (actions.length ? !action : answer.actionId !== null) throw makeError('invalid-input', 'Choose an action offered by this Steering Card');
+      if (action?.requiresText && !answer.text) throw makeError('invalid-input', 'This action requires a written response');
+      const response = { ...answer, threadId: row.thread_id, answeredAt: currentIso() };
+      db.prepare('INSERT INTO steering_responses VALUES (?, ?)').run(id, JSON.stringify(response));
+      return response;
+    });
+  }
+
   function advanceSteeringCardTriage(answeredCardId) {
     const safeCard = assertSafeId(answeredCardId, 'answeredCardId');
-    db.exec('BEGIN IMMEDIATE');
-    try {
-      db.prepare("DELETE FROM inbox_items WHERE card_id = ? AND kind = 'steering-card'").run(safeCard);
-      bumpInboxSnapshotRev();
-      db.exec('COMMIT');
-    } catch (err) {
-      db.exec('ROLLBACK');
-      throw err;
-    }
-    const nextPage = queryInbox({ lens: 'operator-inbox', onlySteeringCards: true, limit: 1 });
-    return {
-      answeredCardId: safeCard,
-      nextCard: nextPage.items[0] || null,
-      snapshotRev: nextPage.snapshotRev,
-    };
+    return transaction(() => {
+      if (!db.prepare('SELECT 1 FROM steering_responses WHERE card_id = ?').get(safeCard)) {
+        throw makeError('conflict', 'Submit a Steering Card response before advancing triage');
+      }
+      if (db.prepare("DELETE FROM inbox_items WHERE card_id = ? AND lens = 'operator-inbox' AND kind = 'steering-card'").run(safeCard).changes) {
+        bumpInboxSnapshotRev();
+      }
+      const nextPage = readInbox({ lens: 'operator-inbox', onlySteeringCards: true, limit: 1 });
+      return { answeredCardId: safeCard, nextCard: nextPage.items[0] || null, snapshotRev: nextPage.snapshotRev };
+    });
   }
 
   function close() {
@@ -683,7 +878,9 @@ export function openRoutinesAndInboxStore(dbPath, {
     getOccurrence,
     startOccurrence,
     evaluateOccurrence,
+    tick,
     upsertInboxItem,
+    answerSteeringCard,
     queryInbox,
     advanceSteeringCardTriage,
     getInboxSnapshotRev,

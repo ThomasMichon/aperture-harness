@@ -245,6 +245,9 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
     .entity-pill:hover { border-color: #58a6ffaa; }
     .entity-pill .ep-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; font-weight: 600; }
     .entity-pill .ep-sub { font-size: 11px; color: var(--muted); font-family: ui-monospace, Consolas, monospace; word-break: break-all; }
+    .steering-response { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; max-width: 36rem; margin-top: 6px; }
+    .steering-response select, .steering-response textarea { width: 100%; min-width: 0; }
+    .steering-response button { justify-self: start; }
 
     /* Design A: Spatial Machine Swimlanes */
     .topo-lanes { position: relative; z-index: 3; display: flex; gap: 28px; align-items: flex-start; min-height: 460px; flex-wrap: nowrap; }
@@ -407,7 +410,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
         <button type="button" id="btn-inbox-reload" class="small">Reload Snapshot</button>
       </div>
     </div>
-    <div id="inbox-triage-banner" class="card" style="display:none;padding:10px 12px;"></div>
+    <div id="inbox-triage-banner" class="card" role="status" style="display:none;padding:10px 12px;"></div>
     <div id="inbox-list" class="inbox-list"></div>
     <div style="display:flex;justify-content:flex-end;">
       <button type="button" id="btn-inbox-more" class="small" style="display:none;">Load Next Page</button>
@@ -639,43 +642,135 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
     let activeTab = uiGet('activeTab', 'workbench');
     if (!['workbench', 'inbox', 'topology', 'observatory'].includes(activeTab)) activeTab = 'workbench';
     let activeLens = uiGet('activeLens', 'operator-inbox');
+    if (!['operator-inbox', 'automated-routines', 'global-agenda'].includes(activeLens)) {
+      activeLens = 'operator-inbox';
+      uiSet('activeLens', activeLens);
+    }
     let inboxCursor = null;
-    async function loadInboxPage(reset = true) {
+    let inboxRequest = 0;
+    let inboxLoading = false;
+    let steeringSubmitting = false;
+    const renderedInboxItems = new Map();
+
+    function renderInboxItem(item) {
+      const row = el('div', '', 'entity-pill');
+      row.style.borderLeftColor = item.escalated ? '#f85149' : (item.kind === 'steering-card' ? '#d29922' : '#58a6ff');
+      const top = el('div', '', 'ep-top');
+      top.append(el('span', item.title), el('span', item.statusChip, 'pill ' + (item.escalated ? 'bad' : 'ok')));
+      row.append(top, el('div', item.kind + ' · priority ' + item.priority, 'ep-sub'));
+      if (item.kind !== 'steering-card' || !item.cardId) return row;
+      const doc = item.doc || {};
+      const form = el('form', '', 'steering-response');
+      const actions = Array.isArray(doc.actions) ? doc.actions.filter(a => a && typeof a.id === 'string') : [];
+      const select = el('select');
+      if (actions.length) {
+        select.required = true;
+        select.setAttribute('aria-label', 'Steering action');
+        const placeholder = el('option', 'Choose an action');
+        placeholder.value = '';
+        select.append(placeholder);
+        for (const action of actions) {
+          const option = el('option', action.label || action.id);
+          option.value = action.id;
+          select.append(option);
+        }
+        form.append(select);
+      }
+      const text = el('textarea');
+      text.rows = 2;
+      text.maxLength = 4000;
+      text.required = !actions.length;
+      text.setAttribute('aria-label', 'Steering response');
+      text.placeholder = text.required ? 'Enter a response' : 'Add a note (optional)';
+      select.addEventListener('change', () => {
+        text.required = Boolean(actions.find(a => a.id === select.value)?.requiresText);
+        text.placeholder = text.required ? 'Enter a response' : 'Add a note (optional)';
+      });
+      const submit = el('button', 'Submit Response', 'small');
+      submit.type = 'submit';
+      const status = el('span', '', 'ep-sub');
+      status.setAttribute('role', 'status');
+      form.append(text, submit, status);
+      if (typeof doc.prompt === 'string') row.append(el('div', doc.prompt));
+      row.append(form);
+      form.addEventListener('submit', async ev => {
+        ev.preventDefault();
+        if (steeringSubmitting) return;
+        steeringSubmitting = true;
+        submit.disabled = true;
+        status.textContent = '';
+        try {
+          await rpc('inbox.answerSteeringCard', { cardId: item.cardId, text: text.value, ...(select.value ? { actionId: select.value } : {}) });
+          const triage = await rpc('inbox.advanceSteeringTriage', { answeredCardId: item.cardId });
+          if (activeTab === 'inbox' && activeLens === 'operator-inbox') await loadInboxPage(true, triage);
+        } catch (err) {
+          status.textContent = 'Could not submit or advance: ' + err.message;
+        } finally {
+          steeringSubmitting = false;
+          submit.disabled = false;
+        }
+      });
+      return row;
+    }
+
+    async function loadInboxPage(reset = true, triage = null) {
       const listEl = document.getElementById('inbox-list');
       const revEl = document.getElementById('inbox-snapshot-rev');
       const moreBtn = document.getElementById('btn-inbox-more');
       const bannerEl = document.getElementById('inbox-triage-banner');
-      if (reset) { inboxCursor = null; listEl.replaceChildren(); }
-      if (activeLens === 'fleet-topology') { selectTab('topology'); return; }
+      if (!reset && (inboxLoading || !inboxCursor)) return;
+      const lens = activeLens;
+      const request = ++inboxRequest;
+      const isCurrent = () => request === inboxRequest && lens === activeLens && activeTab === 'inbox';
+      if (reset) {
+        inboxCursor = null;
+        listEl.replaceChildren();
+        renderedInboxItems.clear();
+        moreBtn.style.display = 'none';
+      }
+      inboxLoading = true;
+      moreBtn.disabled = true;
       try {
-        const res = await rpc('inbox.query', { lens: activeLens, limit: 25, ...(inboxCursor ? { cursor: inboxCursor } : {}) });
+        const res = await rpc('inbox.query', { lens, limit: 25, ...(inboxCursor ? { cursor: inboxCursor } : {}) });
+        if (!isCurrent()) return;
         if (res.reloadRequired) {
           bannerEl.style.display = 'block';
-          bannerEl.textContent = 'Snapshot advanced (' + res.reason + '); reloading consistent Inbox snapshot...';
-          return await loadInboxPage(true);
+          if (!reset) {
+            bannerEl.textContent = 'Inbox changed. Reloading…';
+            return await loadInboxPage(true, triage);
+          }
+          bannerEl.textContent = 'Reload the Inbox to get the current snapshot.';
+          return;
         }
         bannerEl.style.display = 'none';
         revEl.textContent = 'rev ' + res.snapshotRev;
-        if (reset && res.items.length === 0) {
-          listEl.append(el('div', 'No items in lens "' + activeLens + '".', 'ep-sub'));
-        }
-        for (const it of res.items) {
-          const row = el('div', '', 'entity-pill');
-          row.style.borderLeftColor = it.escalated ? '#f85149' : (it.kind === 'steering-card' ? '#d29922' : '#58a6ff');
-          const top = el('div', '', 'ep-top');
-          top.append(el('span', it.title), el('span', it.statusChip, 'pill ' + (it.escalated ? 'bad' : 'ok')));
-          row.append(top, el('div', it.kind + ' · priority ' + it.priority, 'ep-sub'));
+        const nextCard = triage && triage.snapshotRev === res.snapshotRev ? triage.nextCard : null;
+        if (reset && !res.items.length && !nextCard) listEl.append(el('div', 'No items in this lens.', 'ep-sub'));
+        for (const item of nextCard ? [nextCard, ...res.items] : res.items) {
+          if (renderedInboxItems.has(item.itemId)) continue;
+          const row = renderInboxItem(item);
+          renderedInboxItems.set(item.itemId, row);
           listEl.append(row);
         }
+        if (nextCard) renderedInboxItems.get(nextCard.itemId)?.querySelector('select, textarea')?.focus();
         inboxCursor = res.nextCursor;
         moreBtn.style.display = inboxCursor ? 'inline-block' : 'none';
       } catch (err) {
-        listEl.replaceChildren(el('div', 'Inbox unavailable: ' + err.message, 'ep-sub'));
+        if (!isCurrent()) return;
+        bannerEl.style.display = 'block';
+        bannerEl.textContent = 'Inbox unavailable: ' + err.message;
+      } finally {
+        if (isCurrent()) {
+          inboxLoading = false;
+          moreBtn.disabled = false;
+        }
       }
     }
     document.querySelectorAll('[data-lens]').forEach(btn => {
+      btn.classList.toggle('active', btn.dataset.lens === activeLens);
       btn.addEventListener('click', () => {
-        activeLens = btn.getAttribute('data-lens') || 'operator-inbox';
+        if (btn.dataset.lens === 'fleet-topology') { selectTab('topology'); return; }
+        activeLens = btn.dataset.lens;
         uiSet('activeLens', activeLens);
         document.querySelectorAll('[data-lens]').forEach(b => b.classList.toggle('active', b === btn));
         loadInboxPage(true);
@@ -685,6 +780,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
     document.getElementById('btn-inbox-more').addEventListener('click', () => loadInboxPage(false));
 
     function selectTab(which) {
+      if (which !== 'inbox') inboxRequest++;
       activeTab = which;
       uiSet('activeTab', which);
       tabWb.classList.toggle('active', which === 'workbench');
