@@ -1024,4 +1024,381 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test('browserAuth edgeJwt and OIDC PKCE gate /ui, authenticate /api/v1/* without Bearer prompt, and enforce CSRF/Origin', async () => {
+    const { createServer: createHttpServer } = await import('node:http');
+    const { createHash } = await import('node:crypto');
+    const verify = createStaticTokenVerifier({ 'api-tok': { principal: 'cli@example.org', roles: ['user', 'admin'] } });
+
+    // Fail closed when browserAuth is invalid/falsy (non-null), lacks stateStore, has malformed allowedPrincipals, or embeds URL userinfo.
+    assert.throws(() => createGatewayHub({ verifyAuth: verify, browserAuth: '' }), /browserAuth config must be an object/u);
+    assert.throws(() => createGatewayHub({ verifyAuth: verify, browserAuth: 0 }), /browserAuth config must be an object/u);
+    assert.throws(
+      () => createGatewayHub({
+        verifyAuth: verify,
+        browserAuth: { edgeJwt: { issuer: 'https://edge.example.org', audience: 'aud-1', jwksUri: 'https://edge.example.org/certs', allowedPrincipals: ['a@example.org'] } },
+      }),
+      /requires a Gateway stateStore/u,
+    );
+    assert.throws(
+      () => createGatewayHub({
+        verifyAuth: verify,
+        browserAuth: { edgeJwt: { issuer: 'https://edge.example.org', audience: 'aud-1', jwksUri: 'https://edge.example.org/certs' } },
+      }),
+      /allowedPrincipals or requiredGroup/u,
+    );
+    assert.throws(
+      () => createGatewayHub({
+        verifyAuth: verify,
+        browserAuth: { edgeJwt: { issuer: 'https://edge.example.org', audience: 'aud-1', jwksUri: 'https://edge.example.org/certs', requiredGroup: 'admins', allowedPrincipals: 'not-an-array' } },
+      }),
+      /must be a non-empty array/u,
+    );
+    assert.throws(
+      () => createGatewayHub({
+        verifyAuth: verify,
+        browserAuth: { trustProxy: true, edgeJwt: { issuer: 'https://edge.example.org', audience: 'aud-1', jwksUri: 'https://edge.example.org/certs', allowedPrincipals: ['a@example.org'] } },
+      }),
+      /trustedProxyIps/u,
+    );
+    assert.throws(
+      () => createGatewayHub({
+        verifyAuth: verify,
+        browserAuth: { trustedProxyIps: ['198.51.100.0/'], edgeJwt: { issuer: 'https://edge.example.org', audience: 'aud-1', jwksUri: 'https://edge.example.org/certs', allowedPrincipals: ['a@example.org'] } },
+      }),
+      /Invalid IPv4 CIDR/u,
+    );
+    assert.throws(
+      () => createGatewayHub({
+        verifyAuth: verify,
+        browserAuth: { edgeJwt: { issuer: 'https://edge.example.org', audience: 'aud-1', jwksUri: 'https://edge.example.org/certs', allowedPrincipals: ['a@example.org'], requiredGroup: '' } },
+      }),
+      /requiredGroup must be a non-empty string/u,
+    );
+    assert.throws(
+      () => createGatewayHub({
+        verifyAuth: verify,
+        browserAuth: { edgeJwt: { issuer: 'https://edge.example.org', audience: 'aud-1', jwksUri: 'https://edge.example.org/certs', allowedPrincipals: ['a@example.org'], clockSkewSec: '30' } },
+      }),
+      /clockSkewSec must be a finite number/u,
+    );
+    assert.throws(
+      () => createGatewayHub({
+        verifyAuth: verify,
+        browserAuth: { oidc: { issuer: 'https://acct:pw@example.org', clientId: 'c1', redirectUri: 'https://gw.example.org/auth/callback', requiredGroup: 'admins' } },
+      }),
+      /userinfo/u,
+    );
+    assert.throws(
+      () => createGatewayHub({
+        verifyAuth: verify,
+        browserAuth: { oidc: { issuer: 'https://idp.example.org', clientId: 'c1', redirectUri: 'https://gw.example.org/auth/callback', requiredGroup: 'admins', sessionSecret: 'too-short' } },
+      }),
+      /at least 32 random bytes/u,
+    );
+    assert.throws(
+      () => createGatewayHub({
+        verifyAuth: verify,
+        browserAuth: { edgeJwt: { issuer: 'https://edge.example.org', audience: 'aud-1', jwksUri: 'https://edge.example.org/certs', allowedPrincipals: ['a@example.org'], roles: 'readonly' } },
+      }),
+      /roles must be a non-empty array/u,
+    );
+
+    const idpKeys = generateKeyPairSync('ed25519');
+    const idpJwk = { ...idpKeys.publicKey.export({ format: 'jwk' }), kid: 'idp-k1', use: 'sig', alg: 'EdDSA' };
+    let expectedChallenge = null;
+    let issuedNonce = null;
+    let forceBadNonce = false;
+    let forceBadDiscoveryIssuer = false;
+    let forceExtraUntrustedAud = false;
+    let lastTokenAuthHeader = null;
+    let oidcIssuer = '';
+    let oidcIdp = null;
+    let tmpState = null;
+    let edgeHub = null;
+    let oidcHub = null;
+
+    try {
+      oidcIdp = createHttpServer((req, res) => {
+        const url = new URL(req.url, oidcIssuer);
+        if (url.pathname === '/.well-known/openid-configuration') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            issuer: forceBadDiscoveryIssuer ? 'https://rogue.example.org' : oidcIssuer,
+            authorization_endpoint: `${oidcIssuer}/authorize`,
+            token_endpoint: `${oidcIssuer}/token`,
+            jwks_uri: `${oidcIssuer}/jwks.json`,
+          }));
+          return;
+        }
+        if (url.pathname === '/jwks.json') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ keys: [idpJwk] }));
+          return;
+        }
+        if (url.pathname === '/token' && req.method === 'POST') {
+          lastTokenAuthHeader = req.headers.authorization || null;
+          const chunks = [];
+          req.on('data', c => chunks.push(c));
+          req.on('end', () => {
+            const params = new URLSearchParams(Buffer.concat(chunks).toString('utf8'));
+            const verifier = params.get('code_verifier') || '';
+            const computed = createHash('sha256').update(verifier, 'ascii').digest('base64url');
+            if (!expectedChallenge || computed !== expectedChallenge) {
+              res.writeHead(400, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ error: 'invalid_grant' }));
+              return;
+            }
+            const nowSec = Math.floor(Date.now() / 1000);
+            const hdr = Buffer.from(JSON.stringify({ alg: 'EdDSA', typ: 'JWT', kid: 'idp-k1' })).toString('base64url');
+            const pay = Buffer.from(JSON.stringify({
+              iss: oidcIssuer,
+              aud: forceExtraUntrustedAud ? ['gw:client+1', 'untrusted-aud'] : 'gw:client+1',
+              sub: 'alice-sub',
+              preferred_username: 'alice',
+              groups: ['admins'],
+              nonce: forceBadNonce ? 'wrong-nonce' : issuedNonce,
+              iat: nowSec - 5,
+              exp: nowSec + 300,
+            })).toString('base64url');
+            const sig = cryptoSign(null, Buffer.from(`${hdr}.${pay}`, 'utf8'), idpKeys.privateKey).toString('base64url');
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ id_token: `${hdr}.${pay}.${sig}`, token_type: 'Bearer' }));
+          });
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+      await new Promise(r => oidcIdp.listen(0, '127.0.0.1', r));
+      oidcIssuer = `http://127.0.0.1:${oidcIdp.address().port}`;
+
+      tmpState = mkdtempSync(join(tmpdir(), 'gw-sso-'));
+      edgeHub = createGatewayHub({
+        verifyAuth: verify,
+        statePath: join(tmpState, 'edge-state.json'),
+        browserAuth: {
+          allowInsecureHttp: true,
+          edgeJwt: {
+            issuer: oidcIssuer,
+            audience: 'edge-aud',
+            jwksUri: `${oidcIssuer}/jwks.json`,
+            subjectClaim: 'email',
+            allowedPrincipals: ['operator@example.org'],
+            allowInsecureHttp: true,
+          },
+        },
+      });
+      const edgeAddr = await edgeHub.listen(0, '127.0.0.1');
+      const edgeBase = `http://127.0.0.1:${edgeAddr.port}`;
+      // 1. Edge JWT mode: unauthenticated /ui returns 401 (never leaks SPA HTML!).
+      const unauthUi = await fetch(`${edgeBase}/ui/`);
+      assert.equal(unauthUi.status, 401);
+
+      // Valid edge JWT for allowed email passes /ui, /api/v1/observatory, and /api/v1/rpc with CSRF+Origin.
+      const nowSec = Math.floor(Date.now() / 1000);
+      const mkEdgeJwt = (email, sub = 'edge-user-sub-1') => {
+        const h = Buffer.from(JSON.stringify({ alg: 'EdDSA', typ: 'JWT', kid: 'idp-k1' })).toString('base64url');
+        const p = Buffer.from(JSON.stringify({ iss: oidcIssuer, aud: 'edge-aud', sub, email, iat: nowSec - 5, exp: nowSec + 300 })).toString('base64url');
+        const s = cryptoSign(null, Buffer.from(`${h}.${p}`, 'utf8'), idpKeys.privateKey).toString('base64url');
+        return `${h}.${p}.${s}`;
+      };
+      const goodEdgeJwt = mkEdgeJwt('Operator@Example.org');
+      const otherEdgeJwt = mkEdgeJwt('intruder@example.org');
+      // JWT missing configured `email` claim (only `sub`) MUST be rejected rather than falling back to `sub`.
+      const subOnlyEdgeJwt = (() => {
+        const h = Buffer.from(JSON.stringify({ alg: 'EdDSA', typ: 'JWT', kid: 'idp-k1' })).toString('base64url');
+        const p = Buffer.from(JSON.stringify({ iss: oidcIssuer, aud: 'edge-aud', sub: 'operator@example.org', iat: nowSec - 5, exp: nowSec + 300 })).toString('base64url');
+        const s = cryptoSign(null, Buffer.from(`${h}.${p}`, 'utf8'), idpKeys.privateKey).toString('base64url');
+        return `${h}.${p}.${s}`;
+      })();
+
+      assert.equal((await fetch(`${edgeBase}/ui/`, { headers: { 'Cf-Access-Jwt-Assertion': otherEdgeJwt } })).status, 401);
+      assert.equal((await fetch(`${edgeBase}/ui/`, { headers: { 'Cf-Access-Jwt-Assertion': subOnlyEdgeJwt } })).status, 401);
+      const okUi = await fetch(`${edgeBase}/ui/`, { headers: { 'Cf-Access-Jwt-Assertion': goodEdgeJwt } });
+      assert.equal(okUi.status, 200);
+      const html = await okUi.text();
+      assert.ok(html.includes('const uiAuthMode = "sso";'));
+
+      // Plain HTTP without allowInsecureHttp rejects browser auth with 400 (never issues/accepts insecure cookies).
+      const httpsOnlyHub = createGatewayHub({
+        verifyAuth: verify,
+        statePath: join(tmpState, 'https-only-state.json'),
+        browserAuth: {
+          edgeJwt: {
+            issuer: 'https://edge.example.org',
+            audience: 'edge-aud',
+            publicKeyPem: idpKeys.publicKey.export({ type: 'spki', format: 'pem' }).toString(),
+            subjectClaim: 'email',
+            allowedPrincipals: ['operator@example.org'],
+          },
+        },
+      });
+      const httpsOnlyAddr = await httpsOnlyHub.listen(0, '127.0.0.1');
+      try {
+        assert.equal((await fetch(`http://127.0.0.1:${httpsOnlyAddr.port}/ui/`)).status, 400);
+      } finally {
+        await httpsOnlyHub.close();
+      }
+
+      // CSRF & Origin guards enforced on POST /api/v1/rpc for browser credentials.
+      const noCsrf = await fetch(`${edgeBase}/api/v1/rpc`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Cf-Access-Jwt-Assertion': goodEdgeJwt, Origin: edgeBase },
+        body: JSON.stringify({ op: 'observatory.snapshot', params: {} }),
+      });
+      assert.equal(noCsrf.status, 403);
+      const badOrigin = await fetch(`${edgeBase}/api/v1/rpc`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Cf-Access-Jwt-Assertion': goodEdgeJwt, 'X-Aperture-CSRF': '1', Origin: 'https://evil.example' },
+        body: JSON.stringify({ op: 'observatory.snapshot', params: {} }),
+      });
+      assert.equal(badOrigin.status, 403);
+      const okRpc = await fetch(`${edgeBase}/api/v1/rpc`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Cf-Access-Jwt-Assertion': goodEdgeJwt, 'X-Aperture-CSRF': '1', Origin: edgeBase },
+        body: JSON.stringify({ op: 'observatory.snapshot', params: {} }),
+      });
+      assert.equal(okRpc.status, 200);
+      assert.equal((await okRpc.json()).ok, true);
+
+      // Explicit Bearer API clients still work alongside browserAuth.
+      const bearerObs = await fetch(`${edgeBase}/api/v1/observatory`, { headers: { Authorization: 'Bearer api-tok' } });
+      assert.equal(bearerObs.status, 200);
+
+      // 2. OIDC Auth Code + PKCE S256 mode (with special chars in client creds for RFC 6749 form-encoding).
+      const testSessionKeyHex = '0123456789abcdef1023456789abcdef2023456789abcdef3023456789abcdef';
+      oidcHub = createGatewayHub({
+        verifyAuth: verify,
+        statePath: join(tmpState, 'oidc-state.json'),
+        browserAuth: {
+          allowInsecureHttp: true,
+          oidc: {
+            issuer: oidcIssuer,
+            clientId: 'gw:client+1',
+            clientSecret: 'sec:ret+val',
+            sessionSecret: testSessionKeyHex,
+            redirectUri: 'http://127.0.0.1/auth/callback',
+            requiredGroup: 'admins',
+            allowInsecureHttp: true,
+          },
+        },
+      });
+      const oidcAddr = await oidcHub.listen(0, '127.0.0.1');
+      const oidcBase = `http://127.0.0.1:${oidcAddr.port}`;
+
+      // Mismatched discovery issuer fails closed with sanitized 502 before redirecting.
+      forceBadDiscoveryIssuer = true;
+      assert.equal((await fetch(`${oidcBase}/auth/login?next=%2Fui%2F`, { redirect: 'manual' })).status, 502);
+      forceBadDiscoveryIssuer = false;
+
+      const uiRedir = await fetch(`${oidcBase}/ui/`, { redirect: 'manual' });
+      assert.equal(uiRedir.status, 302);
+      assert.equal(uiRedir.headers.get('location'), '/auth/login?next=%2Fui%2F#');
+
+      const loginRes = await fetch(`${oidcBase}/auth/login?next=%2Fui%2F`, { redirect: 'manual' });
+      assert.equal(loginRes.status, 302);
+      const txCookie = (loginRes.headers.getSetCookie?.() || [loginRes.headers.get('set-cookie')])[0].split(';')[0];
+      const rawAuthLoc = loginRes.headers.get('location');
+      assert.ok(rawAuthLoc.endsWith('#'));
+      const authLoc = new URL(rawAuthLoc);
+      assert.equal(authLoc.searchParams.get('code_challenge_method'), 'S256');
+      assert.equal(authLoc.searchParams.get('scope'), 'openid profile email');
+      expectedChallenge = authLoc.searchParams.get('code_challenge');
+      issuedNonce = authLoc.searchParams.get('nonce');
+      const stateVal = authLoc.searchParams.get('state');
+
+      // Wrong state rejected WITHOUT clearing the active tab's transaction cookie.
+      const badStateRes = await fetch(`${oidcBase}/auth/callback?code=c1&state=wrong`, {
+        headers: { Cookie: txCookie },
+        redirect: 'manual',
+      });
+      assert.equal(badStateRes.status, 400);
+      assert.equal(badStateRes.headers.get('set-cookie'), null);
+
+      // Wrong nonce rejected.
+      forceBadNonce = true;
+      const badNonceRes = await fetch(`${oidcBase}/auth/callback?code=c1&state=${encodeURIComponent(stateVal)}`, {
+        headers: { Cookie: txCookie },
+        redirect: 'manual',
+      });
+      assert.equal(badNonceRes.status, 401);
+      forceBadNonce = false;
+
+      // Untrusted extra audience in ID token rejected.
+      forceExtraUntrustedAud = true;
+      const badAudRes = await fetch(`${oidcBase}/auth/callback?code=c1&state=${encodeURIComponent(stateVal)}`, {
+        headers: { Cookie: txCookie },
+        redirect: 'manual',
+      });
+      assert.equal(badAudRes.status, 401);
+      forceExtraUntrustedAud = false;
+
+      // Valid callback issues policy-bound session cookie, form-encodes Basic auth, and redirects to /ui/.
+      const cbRes = await fetch(`${oidcBase}/auth/callback?code=c1&state=${encodeURIComponent(stateVal)}`, {
+        headers: { Cookie: txCookie },
+        redirect: 'manual',
+      });
+      assert.equal(cbRes.status, 302);
+      assert.equal(cbRes.headers.get('location'), '/ui/');
+      assert.equal(
+        lastTokenAuthHeader,
+        `Basic ${Buffer.from('gw%3Aclient%2B1:sec%3Aret%2Bval', 'utf8').toString('base64')}`,
+      );
+      const setCookies = cbRes.headers.getSetCookie?.() || [];
+      const sessionCookie = setCookies.find(c => c.startsWith('aperture_ui_session_'))?.split(';')[0];
+      assert.ok(sessionCookie);
+
+      const authedUi = await fetch(`${oidcBase}/ui/`, { headers: { Cookie: sessionCookie }, redirect: 'manual' });
+      assert.equal(authedUi.status, 200);
+      const authedRpc = await fetch(`${oidcBase}/api/v1/rpc`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: sessionCookie, 'X-Aperture-CSRF': '1', Origin: oidcBase },
+        body: JSON.stringify({ op: 'observatory.snapshot', params: {} }),
+      });
+      assert.equal(authedRpc.status, 200);
+      assert.equal((await authedRpc.json()).ok, true);
+
+      // Policy change (tightened requiredGroup) invalidates previously signed session cookies even with same sessionSecret.
+      const tightenedHub = createGatewayHub({
+        verifyAuth: verify,
+        statePath: join(tmpState, 'oidc-tightened-state.json'),
+        browserAuth: {
+          allowInsecureHttp: true,
+          oidc: {
+            issuer: oidcIssuer,
+            clientId: 'gw:client+1',
+            sessionSecret: testSessionKeyHex,
+            redirectUri: 'http://127.0.0.1/auth/callback',
+            requiredGroup: 'super-admins',
+            allowInsecureHttp: true,
+          },
+        },
+      });
+      const tightenedAddr = await tightenedHub.listen(0, '127.0.0.1');
+      try {
+        const staleCookieRes = await fetch(`http://127.0.0.1:${tightenedAddr.port}/ui/`, {
+          headers: { Cookie: sessionCookie },
+          redirect: 'manual',
+        });
+        assert.equal(staleCookieRes.status, 302);
+      } finally {
+        await tightenedHub.close();
+      }
+
+      // Logout revokes session server-side so replaying the prior cookie fails closed.
+      const logoutRes = await fetch(`${oidcBase}/auth/logout`, {
+        method: 'POST',
+        headers: { Cookie: sessionCookie, 'X-Aperture-CSRF': '1', Origin: oidcBase },
+      });
+      assert.equal(logoutRes.status, 200);
+      const afterLogoutUi = await fetch(`${oidcBase}/ui/`, { headers: { Cookie: sessionCookie }, redirect: 'manual' });
+      assert.equal(afterLogoutUi.status, 302);
+    } finally {
+      if (oidcHub) await oidcHub.close();
+      if (edgeHub) await edgeHub.close();
+      if (oidcIdp) await new Promise(r => oidcIdp.close(r));
+      if (tmpState) rmSync(tmpState, { recursive: true, force: true });
+    }
+  });
 });
