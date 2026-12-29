@@ -985,6 +985,9 @@ export async function startProductionAhpHost({
 
   async function resumeManagedSession(targetSessionId, { config = {}, publish = false, checkCentralOwnership = false } = {}) {
     return withSessionOpLock(targetSessionId, async () => {
+      if (hostDraining) {
+        throw new Error(`AHP Host "${hostId}" is briefly paused for upgrade; retry shortly`);
+      }
       await ensureHostReady();
       // For direct native AHP client reconnects and boot rehydration (not Hub-mediated session.resume /
       // rollout.resume, which already verify ownership on the serialized control stream), perform a targeted
@@ -1323,6 +1326,9 @@ export async function startProductionAhpHost({
           return { ok: false, code: 'host-draining', message: `AHP Host "${hostId}" is briefly paused for upgrade; retry shortly` };
         }
         const runCreate = async () => {
+          if (hostDraining) {
+            return { ok: false, code: 'host-draining', message: `AHP Host "${hostId}" is briefly paused for upgrade; retry shortly` };
+          }
           await ensureHostReady();
           const idemKey = typeof req.idempotencyKey === 'string' && req.idempotencyKey.trim() ? req.idempotencyKey.trim() : null;
           if (idemKey && idempotencyMap.has(idemKey)) {
@@ -1407,11 +1413,11 @@ export async function startProductionAhpHost({
           return { ok: false, code: 'digest-mismatch', message: `Bundle digest mismatch for session "${sid}"` };
         }
         return await withSessionOpLock(sid, async () => {
+          if (importedBundles.get(sid) === actualSha) {
+            log({ event: 'host-session-state-import-deduplicated', hostId, sessionId: sid, bundleSha256: actualSha });
+            return { ok: true, sessionId: sid, bundleSha256: actualSha, deduplicated: true, alreadyActive: sessionCache.has(sid), written: 0, totalBytes: 0 };
+          }
           if (sessionCache.has(sid)) {
-            if (importedBundles.get(sid) === actualSha) {
-              log({ event: 'host-session-state-import-deduplicated', hostId, sessionId: sid, bundleSha256: actualSha });
-              return { ok: true, sessionId: sid, bundleSha256: actualSha, deduplicated: true, alreadyActive: true, written: 0, totalBytes: 0 };
-            }
             return { ok: false, code: 'session-active', message: `Session "${sid}" is already active on "${hostId}"` };
           }
           const imported = importSessionStateFiles(absBaseDir, sid, req.files);
