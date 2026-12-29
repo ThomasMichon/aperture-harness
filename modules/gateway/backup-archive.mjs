@@ -1816,10 +1816,11 @@ async function applySafeStartToSqliteTier1(sqlitePath, {
     db.exec('BEGIN IMMEDIATE');
     if (hasTable('gateway_writer_lease')) {
       db.prepare(`
-        UPDATE gateway_writer_lease
-        SET state = 'drained', authority_incarnation = ?, heartbeat_at = ?
-        WHERE slot_id = 1
-      `).run(freshAuthorityIncarnation, nowIso);
+        INSERT INTO gateway_writer_lease (slot_id, writer_id, generation, authority_incarnation, state, acquired_at, heartbeat_at, lease_expires_at)
+        VALUES (1, ?, 1, ?, 'drained', ?, ?, ?)
+        ON CONFLICT(slot_id) DO UPDATE SET
+          state = excluded.state, authority_incarnation = excluded.authority_incarnation, heartbeat_at = excluded.heartbeat_at
+      `).run(`restore-${recoveryEpochId}`, freshAuthorityIncarnation, nowIso, nowIso, nowIso);
     }
     if (hasTable('gateway_meta')) {
       db.prepare(`

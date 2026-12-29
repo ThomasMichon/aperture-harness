@@ -1775,6 +1775,27 @@ assert "build" in commands and "stop" in commands, commands
     }
   });
 
+  test('[os-boundary] the first writer on a restored standby SQLite store advances the restored incarnation', async () => {
+    const dir = makeTmp('restore-sqlite-standby-');
+    const sqlitePath = join(dir, 'standby.sqlite');
+    const source = await openRelationalGatewayStore({ sqlitePath, standby: true });
+    await source.close();
+    const db = new DatabaseSync(sqlitePath, { readOnly: true });
+    try {
+      assert.equal(db.prepare('SELECT COUNT(*) AS count FROM gateway_writer_lease').get().count, 0);
+    } finally { db.close(); }
+    const backupKey = randomBytes(32);
+    const { envelope } = await createWholeSystemBackup({ backupKey, tier1: { backendKind: 'sqlite', sqlitePath } });
+    const restored = await restoreWholeSystemBackup({
+      archiveBuffer: envelope, backupKey, targetDir: join(dir, 'restored'),
+      allocateAuthorityIncarnation: ({ minAllowed }) => minAllowed,
+    });
+    const writer = await openRelationalGatewayStore({ sqlitePath: restored.paths.tier1Path });
+    try {
+      assert.equal(writer.authorityIncarnation, restored.recoveryState.freshAuthorityIncarnation + 1);
+    } finally { await writer.close(); }
+  });
+
   test('[os-boundary] SQLite overwrite honors the incumbent metadata incarnation even without a writer lease table', async () => {
     const dir = makeTmp('restore-sqlite-authority-');
     const sqlitePath = join(dir, 'source.sqlite');
