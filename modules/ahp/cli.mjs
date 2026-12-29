@@ -315,6 +315,7 @@ export async function main(argv) {
           custodyEntries: [],
           releasedKeys: [{ resourceKey, proofOfStop }],
         });
+        standaloneFence.clearPendingHubReleases([{ resourceKey, containmentToken: proofOfStop.containmentToken }]);
       } catch (err) {
         log({ event: 'standalone-venue-fence-release-sync-error', venueId, machineId: effectiveMachineId, error: err?.message || String(err) });
       }
@@ -349,6 +350,7 @@ export async function main(argv) {
             ownerId: standaloneCustody.ownerId,
             proofOfStop,
           });
+          standaloneFence.recordPendingHubRelease(standaloneCustody.resourceKey, proofOfStop);
           hostLockManager.release(standaloneCustody.resourceKey, standaloneCustody.containmentToken);
           await publishStandaloneRelease(standaloneCustody.resourceKey, proofOfStop);
           standaloneCustody = null;
@@ -362,10 +364,11 @@ export async function main(argv) {
     const syncStandaloneWithHub = async () => {
       const activeEntries = standaloneCustody ? standaloneFence.listCustody({ state: 'active', machineId: effectiveMachineId }) : [];
       const sentTokens = new Map(activeEntries.map(e => [e.resourceKey, e.containmentToken]));
+      const queuedReleases = standaloneFence.listPendingHubReleases();
       const reply = await controlClient.call('fence.sync', {
         machineId: effectiveMachineId,
         custodyEntries: activeEntries,
-        releasedKeys: [],
+        releasedKeys: queuedReleases.map(r => ({ resourceKey: r.resourceKey, proofOfStop: r.proofOfStop })),
       });
       const authInc = Number(reply?.authorityIncarnation);
       if (Number.isInteger(authInc) && authInc >= 1) {
@@ -375,6 +378,9 @@ export async function main(argv) {
           fencedTargets: Array.isArray(reply?.fencedTargets) ? reply.fencedTargets : [],
           expectedTokensByResource: sentTokens,
         });
+      }
+      if (queuedReleases.length > 0) {
+        standaloneFence.clearPendingHubReleases(queuedReleases);
       }
       if (standaloneCustody) {
         if (!isCustodyValid()) {
@@ -401,10 +407,9 @@ export async function main(argv) {
     };
 
     try {
-      // Sync local fence with Hub incarnation BEFORE acquiring custody so the grant starts at Hub's incarnation.
-      await syncStandaloneWithHub().catch(err => {
-        log({ event: 'standalone-venue-initial-fence-sync-error', venueId, machineId: effectiveMachineId, error: err?.message || String(err) });
-      });
+      // Fail closed if initial Hub authority synchronization fails: never acquire writable custody
+      // or start a standalone Venue under a potentially stale local authority incarnation!
+      await syncStandaloneWithHub();
 
       const custodyRes = standaloneFence.acquireWriteCustody({
         resource: { kind: 'worktree', machineId: effectiveMachineId, path: venueWorkspace, resolvedPath: venueWorkspace },

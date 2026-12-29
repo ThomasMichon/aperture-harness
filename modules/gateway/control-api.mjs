@@ -635,6 +635,7 @@ export function createControlPlane({
   getResourceFence = null,
   getWriteBroker = null,
   isAuthorityRestricted = null,
+  hasBrokerExecutor = null,
   executeBrokerWrite = null,
 }) {
   const sseListeners = new Set();
@@ -728,23 +729,28 @@ export function createControlPlane({
 
   function assertMachineAuthorized(machineId, actor, admin) {
     if (!machineId) return;
+    const mLower = String(machineId).trim().toLowerCase();
     if (Array.isArray(actor?.allowedMachines) && actor.allowedMachines.length > 0 && !actor.allowedMachines.includes('*')) {
-      if (!actor.allowedMachines.includes(machineId)) {
+      const allowedLower = new Set(actor.allowedMachines.map(m => String(m).trim().toLowerCase()));
+      if (!allowedLower.has(mLower)) {
         throw new StateStoreError('forbidden', `Principal "${actor.principal}" is not authorized for machine "${machineId}"`);
       }
     }
     if (admin) return;
-    const configuredOwner = statePolicy?.machineOwners && Object.hasOwn(statePolicy.machineOwners, machineId)
-      ? statePolicy.machineOwners[machineId]
-      : null;
-    if (configuredOwner) {
-      const owners = Array.isArray(configuredOwner) ? configuredOwner : [configuredOwner];
-      if (!owners.includes(actor.principal)) {
-        throw new StateStoreError('forbidden', `Principal "${actor.principal}" is not authorized for machine "${machineId}"`);
+    if (statePolicy?.machineOwners && typeof statePolicy.machineOwners === 'object') {
+      for (const [k, configuredOwner] of Object.entries(statePolicy.machineOwners)) {
+        if (k.toLowerCase() !== mLower) continue;
+        const owners = Array.isArray(configuredOwner) ? configuredOwner : [configuredOwner];
+        if (!owners.includes(actor.principal)) {
+          throw new StateStoreError('forbidden', `Principal "${actor.principal}" is not authorized for machine "${machineId}"`);
+        }
+        return;
       }
-      return;
     }
-    const existingMachine = requireStore().getMachine(machineId);
+    const storeRef = requireStore();
+    const existingMachine = storeRef.getMachine(machineId)
+      || storeRef.listMachines().find(m => typeof m.machineId === 'string' && m.machineId.toLowerCase() === mLower)
+      || null;
     if (existingMachine?.principal && existingMachine.principal !== actor.principal) {
       throw new StateStoreError('forbidden', `Machine "${machineId}" is bound to principal "${existingMachine.principal}"`);
     }
@@ -2986,8 +2992,11 @@ export function createControlPlane({
           if (store.readOnly || store.standby || (typeof isAuthorityRestricted === 'function' && isAuthorityRestricted())) {
             throw new StateStoreError('standby-writer', 'Gateway Hub authority admissions are closed; refusing broker write');
           }
-          if (typeof executeBrokerWrite !== 'function') {
-            throw new StateStoreError('unavailable', 'Gateway Hub has no configured provider write executor');
+          const executorAvailable = typeof hasBrokerExecutor === 'function'
+            ? hasBrokerExecutor(params.operation)
+            : typeof executeBrokerWrite === 'function';
+          if (!executorAvailable || typeof executeBrokerWrite !== 'function') {
+            throw new StateStoreError('unavailable', `Gateway Hub has no configured provider write executor for operation "${String(params.operation || '')}"`);
           }
           result = await broker.submitExternalWrite({
             grantId: params.grantId,

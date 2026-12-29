@@ -494,9 +494,19 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
     assert.throws(() => assertWorkspacePathSafe('../outside-secret.txt', ws), /escapes workspace/iu);
     assert.throws(() => assertWorkspacePathSafe(join(ws, '.ssh', 'id_ed25519'), ws), /credential boundary/iu);
 
-    // 2. Real per-Venue OS process boundary: spawns a real sleeping child process, refuses stop proof while alive,
-    //    terminates the entire boundary, and emits verified stop proof only after OS confirms ESRCH!
-    const boundary = createVenueProcessBoundary({ venueId: 'venue-proc-test' });
+    // 2. Per-Venue process boundary: pure in-process verification in Tier 1 (plus real OS child-process
+    //    spawn/termination when running inside Tier 2 disposable container via APERTURE_IN_CONTAINER=1).
+    const fakeLivePids = new Set();
+    const boundary = createVenueProcessBoundary({
+      venueId: 'venue-proc-test',
+      spawnFn: () => {
+        const pid = 99001;
+        fakeLivePids.add(pid);
+        return { pid, once() {} };
+      },
+      isAliveFn: (pid) => fakeLivePids.has(pid),
+      killPidFn: async (pid) => { fakeLivePids.delete(pid); },
+    });
     const sleeper = boundary.spawnContained(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: 'ignore' });
     try {
       assert.ok(Number.isInteger(sleeper.pid) && sleeper.pid > 0);
@@ -517,6 +527,17 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
       assert.ok(proof.pids.includes(sleeper.pid));
     } finally {
       await boundary.terminateAll({ graceMs: 1000 });
+    }
+    if (process.env.APERTURE_IN_CONTAINER === '1') {
+      const realBoundary = createVenueProcessBoundary({ venueId: 'venue-proc-container-test' });
+      const realChild = realBoundary.spawnContained(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: 'ignore' });
+      try {
+        assert.ok(realBoundary.getLivePids().includes(realChild.pid));
+        await realBoundary.terminateAll({ graceMs: 1000 });
+        assert.deepEqual(realBoundary.getLivePids(), []);
+      } finally {
+        await realBoundary.terminateAll({ graceMs: 1000 });
+      }
     }
 
     // 3. Shared fence & broker SQLite path MUST be rejected before opening/listening.

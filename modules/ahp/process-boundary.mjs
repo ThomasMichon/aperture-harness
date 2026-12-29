@@ -76,15 +76,24 @@ export function createVenueProcessBoundary({
   venueId,
   boundaryId = null,
   platform = process.platform,
+  spawnFn = spawn,
+  isAliveFn = null,
+  killPidFn = null,
 } = {}) {
   const safeVenueId = typeof venueId === 'string' && venueId.trim() ? venueId.trim() : 'venue';
   const id = boundaryId || `pb-${safeVenueId}-${randomUUID().slice(0, 8)}`;
   const entries = new Map(); // pid -> { pid, asProcessGroup, child, exited }
   let closed = false;
   let lastTerminationError = null;
+  const checkPidAlive = (pid, opts = {}) => (
+    typeof isAliveFn === 'function'
+      ? Boolean(isAliveFn(pid, opts))
+      : isOsProcessAlive(pid, opts)
+  );
 
   function isProcessGroupLeader(pid) {
     if (platform === 'win32') return false;
+    if (typeof isAliveFn === 'function') return Boolean(isAliveFn(pid, { asProcessGroup: true, platform }));
     try {
       process.kill(-pid, 0);
       return true;
@@ -128,7 +137,7 @@ export function createVenueProcessBoundary({
       windowsHide: true,
       ...(platform !== 'win32' ? { detached: true } : {}),
     };
-    const child = spawn(command, args, spawnOpts);
+    const child = spawnFn(command, args, spawnOpts);
     if (Number.isInteger(child.pid) && child.pid > 0) {
       registerPid(child.pid, { asProcessGroup: platform !== 'win32', child });
     }
@@ -138,7 +147,7 @@ export function createVenueProcessBoundary({
   function getLivePids() {
     const live = [];
     for (const rec of entries.values()) {
-      if (isOsProcessAlive(rec.pid, { asProcessGroup: rec.asProcessGroup, platform })) {
+      if (checkPidAlive(rec.pid, { asProcessGroup: rec.asProcessGroup, platform })) {
         live.push(rec.pid);
       }
     }
@@ -151,16 +160,20 @@ export function createVenueProcessBoundary({
     const errors = [];
 
     for (const rec of [...entries.values()]) {
-      if (platform === 'win32') {
+      if (typeof killPidFn === 'function') {
+        await killPidFn(rec.pid, { asProcessGroup: rec.asProcessGroup, platform, graceMs });
+        const dead = await waitForExit(() => checkPidAlive(rec.pid, { asProcessGroup: rec.asProcessGroup, platform }), graceMs);
+        if (!dead) errors.push(`PID ${rec.pid} remained alive after process-boundary termination`);
+      } else if (platform === 'win32') {
         // Always invoke taskkill /T /F on Windows even if the root PID already exited so surviving descendants are killed!
         const res = await killWindowsProcessTree(rec.pid, Math.max(1000, graceMs));
-        if (!res.ok && isOsProcessAlive(rec.pid, { asProcessGroup: false, platform })) {
+        if (!res.ok && checkPidAlive(rec.pid, { asProcessGroup: false, platform })) {
           try { process.kill(rec.pid, 'SIGKILL'); } catch {}
         }
-        const dead = await waitForExit(() => isOsProcessAlive(rec.pid, { asProcessGroup: false, platform }), graceMs);
+        const dead = await waitForExit(() => checkPidAlive(rec.pid, { asProcessGroup: false, platform }), graceMs);
         if (!dead) errors.push(`PID ${rec.pid} remained alive after Windows process-tree termination`);
       } else {
-        if (!isOsProcessAlive(rec.pid, { asProcessGroup: rec.asProcessGroup, platform })) continue;
+        if (!checkPidAlive(rec.pid, { asProcessGroup: rec.asProcessGroup, platform })) continue;
         const targets = rec.asProcessGroup ? [-rec.pid, rec.pid] : [rec.pid];
         for (const target of targets) {
           try { process.kill(target, 'SIGTERM'); } catch (err) {
@@ -168,7 +181,7 @@ export function createVenueProcessBoundary({
           }
         }
         const exitedGracefully = await waitForExit(
-          () => isOsProcessAlive(rec.pid, { asProcessGroup: rec.asProcessGroup, platform }),
+          () => checkPidAlive(rec.pid, { asProcessGroup: rec.asProcessGroup, platform }),
           graceMs,
         );
         if (!exitedGracefully) {
@@ -178,7 +191,7 @@ export function createVenueProcessBoundary({
             }
           }
           const killed = await waitForExit(
-            () => isOsProcessAlive(rec.pid, { asProcessGroup: rec.asProcessGroup, platform }),
+            () => checkPidAlive(rec.pid, { asProcessGroup: rec.asProcessGroup, platform }),
             Math.max(500, Math.floor(graceMs / 2)),
           );
           if (!killed) errors.push(`Process boundary member ${rec.pid} remained alive after SIGKILL`);

@@ -379,6 +379,8 @@ export function createGatewayHub({
     getResourceFence: () => activeResourceFence,
     getWriteBroker: () => activeWriteBroker,
     isAuthorityRestricted,
+    hasBrokerExecutor: (operation) => typeof executeBrokerWrite === 'function'
+      || Boolean(providerExecutors && typeof providerExecutors === 'object' && typeof providerExecutors[operation] === 'function'),
     executeBrokerWrite: runBrokerProviderWrite,
   }) : null;
 

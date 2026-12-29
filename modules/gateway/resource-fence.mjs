@@ -254,6 +254,13 @@ export function openResourceFence(dbPath = ':memory:', {
         released_at TEXT NOT NULL,
         PRIMARY KEY (resource_key, containment_token)
       );
+      CREATE TABLE IF NOT EXISTS pending_hub_releases (
+        resource_key TEXT NOT NULL,
+        containment_token TEXT NOT NULL,
+        proof_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (resource_key, containment_token)
+      );
       CREATE INDEX IF NOT EXISTS idx_custody_machine ON resource_custody(machine_id, state);
     `);
 
@@ -1021,6 +1028,46 @@ export function openResourceFence(dbPath = ':memory:', {
     return db.prepare(sql).all(...params).map(formatRow);
   }
 
+  function recordPendingHubRelease(resourceKey, proofOfStop) {
+    const parsed = assertCanonicalResourceKey(resourceKey);
+    const token = typeof proofOfStop?.containmentToken === 'string' && proofOfStop.containmentToken.trim()
+      ? proofOfStop.containmentToken.trim()
+      : null;
+    if (!token) throw new Error('recordPendingHubRelease requires proofOfStop.containmentToken');
+    db.prepare(`
+      INSERT OR REPLACE INTO pending_hub_releases (resource_key, containment_token, proof_json, created_at)
+      VALUES (?, ?, ?, ?)
+    `).run(parsed.resourceKey, token, JSON.stringify(proofOfStop), currentIso());
+  }
+
+  function listPendingHubReleases() {
+    const rows = db.prepare('SELECT resource_key, containment_token, proof_json FROM pending_hub_releases ORDER BY created_at ASC').all();
+    return rows.map(r => ({
+      resourceKey: r.resource_key,
+      containmentToken: r.containment_token,
+      proofOfStop: JSON.parse(String(r.proof_json)),
+    }));
+  }
+
+  function clearPendingHubReleases(entries = []) {
+    if (!Array.isArray(entries) || entries.length === 0) return;
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const stmt = db.prepare('DELETE FROM pending_hub_releases WHERE resource_key = ? AND containment_token = ?');
+      for (const e of entries) {
+        const rk = typeof e?.resourceKey === 'string' ? e.resourceKey : null;
+        const tok = typeof e?.containmentToken === 'string'
+          ? e.containmentToken
+          : (typeof e?.proofOfStop?.containmentToken === 'string' ? e.proofOfStop.containmentToken : null);
+        if (rk && tok) stmt.run(rk, tok);
+      }
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
   function close() {
     db.close();
   }
@@ -1029,6 +1076,9 @@ export function openResourceFence(dbPath = ':memory:', {
     get authorityIncarnation() { return readPersistedIncarnation(); },
     get handleIncarnation() { return handleIncarnation; },
     advanceIncarnation,
+    recordPendingHubRelease,
+    listPendingHubReleases,
+    clearPendingHubReleases,
     acquireWriteCustody,
     releaseCustody,
     transferCustody,

@@ -149,7 +149,25 @@ function defaultGitRunner(args, { cwd = null, timeoutMs = 30_000 } = {}) {
 }
 
 export function defaultHostFenceDir() {
-  return join(tmpdir(), 'aperture-host-custody-locks');
+  // Per-user lock directory under homedir (never a shared `/tmp` mode-0700 folder) so independent
+  // OS accounts on multi-user POSIX hosts never block each other's workspace custody locks!
+  return join(homedir(), '.aperture', 'host-custody-locks');
+}
+
+function deriveHostPhysicalLockKey(resourceKey) {
+  // Strip logical Gateway `machineId` from `<kind>:<machineId>:<canonicalTarget>` so an allocator
+  // (`<host>-allocator`) and a standalone Venue (`<host>-venue`) on the same OS host ALWAYS hash
+  // to the exact same host lockfile for the same canonical workspace!
+  const raw = String(resourceKey || '').trim();
+  const c1 = raw.indexOf(':');
+  const c2 = c1 !== -1 ? raw.indexOf(':', c1 + 1) : -1;
+  if (c1 !== -1 && c2 !== -1) {
+    const kind = raw.slice(0, c1).toLowerCase();
+    const target = raw.slice(c2 + 1);
+    const normTarget = process.platform === 'win32' ? target.toLowerCase() : target;
+    return `${kind}:${normTarget}`;
+  }
+  return process.platform === 'win32' ? raw.toLowerCase() : raw;
 }
 
 function isHostPidAlive(pid) {
@@ -175,7 +193,8 @@ export function createHostWorkspaceLockManager({
   const heldHostLocks = new Map(); // resourceKey -> { lockPath, ownerId, containmentToken }
 
   function hostLockPathFor(resourceKey) {
-    const hash = createHash('sha256').update(resourceKey, 'utf8').digest('hex').slice(0, 32);
+    const physicalKey = deriveHostPhysicalLockKey(resourceKey);
+    const hash = createHash('sha256').update(physicalKey, 'utf8').digest('hex').slice(0, 32);
     return join(resolvedHostFenceDir, `${hash}.lock`);
   }
 
@@ -331,7 +350,26 @@ export function createWorktreeAllocator({
 
   const ownsResourceFence = !resourceFence;
   const activeFence = resourceFence || openResourceFence(resourceFencePath || ':memory:');
-  const pendingHubReleases = [];
+  const pendingHubReleases = []; // fallback when custom mock fence lacks durable release queue
+  const queueHubRelease = (resourceKey, proofOfStop) => {
+    if (typeof activeFence.recordPendingHubRelease === 'function') {
+      activeFence.recordPendingHubRelease(resourceKey, proofOfStop);
+    } else {
+      pendingHubReleases.push({ resourceKey, proofOfStop });
+    }
+  };
+  const readQueuedHubReleases = () => (
+    typeof activeFence.listPendingHubReleases === 'function'
+      ? activeFence.listPendingHubReleases()
+      : [...pendingHubReleases]
+  );
+  const ackQueuedHubReleases = (entries) => {
+    if (typeof activeFence.clearPendingHubReleases === 'function') {
+      activeFence.clearPendingHubReleases(entries);
+    } else {
+      pendingHubReleases.splice(0, entries.length);
+    }
+  };
   const hostLockManager = createHostWorkspaceLockManager({ hostFenceDir, machineId });
 
   function acquireHostWorkspaceLock(resourceKey, ownerId, containmentToken) {
@@ -417,7 +455,7 @@ export function createWorktreeAllocator({
       proofOfStop,
     });
     releaseHostWorkspaceLock(custody.resourceKey, custody.containmentToken);
-    pendingHubReleases.push({ resourceKey: custody.resourceKey, proofOfStop });
+    queueHubRelease(custody.resourceKey, proofOfStop);
     return proofOfStop;
   }
 
@@ -863,7 +901,7 @@ export function createWorktreeAllocator({
           );
         }
         if (entry?.custody && settledProof) {
-          pendingHubReleases.push({ resourceKey: entry.custody.resourceKey, proofOfStop: settledProof });
+          queueHubRelease(entry.custody.resourceKey, settledProof);
         }
         return { ok: true, ...res };
       }
@@ -1044,36 +1082,27 @@ export function createWorktreeAllocator({
     }
     const activeEntries = activeFence.listCustody({ state: 'active', machineId });
     const sentTokensByResource = new Map(activeEntries.map(e => [e.resourceKey, e.containmentToken]));
-    const releasesToSend = pendingHubReleases.splice(0, pendingHubReleases.length);
-    let reply;
-    try {
-      reply = await syncFn({
-        machineId,
-        custodyEntries: activeEntries,
-        releasedKeys: releasesToSend,
-      });
-    } catch (err) {
-      // Restore unsent releases on transport failure so next sync delivers them.
-      pendingHubReleases.unshift(...releasesToSend);
-      throw err;
-    }
+    const releasesToSend = readQueuedHubReleases();
+    const reply = await syncFn({
+      machineId,
+      custodyEntries: activeEntries,
+      releasedKeys: releasesToSend.map(r => ({ resourceKey: r.resourceKey, proofOfStop: r.proofOfStop })),
+    });
     const authInc = Number(reply?.authorityIncarnation);
     const fencedKeys = Array.isArray(reply?.fencedResourceKeys) ? reply.fencedResourceKeys : [];
     const fencedTargets = Array.isArray(reply?.fencedTargets) ? reply.fencedTargets : [];
     let syncOut = { authorityIncarnation: activeFence.authorityIncarnation, fencedResourceKeys: [] };
     if (Number.isInteger(authInc) && authInc >= 1) {
-      try {
-        syncOut = activeFence.syncFromAuthority({
-          authorityIncarnation: authInc,
-          fencedResourceKeys: fencedKeys,
-          fencedTargets,
-          expectedTokensByResource: sentTokensByResource,
-        });
-      } catch (err) {
-        // Restore queued releases if the Hub reply was stale/rejected so no verified release is lost!
-        pendingHubReleases.unshift(...releasesToSend);
-        throw err;
-      }
+      syncOut = activeFence.syncFromAuthority({
+        authorityIncarnation: authInc,
+        fencedResourceKeys: fencedKeys,
+        fencedTargets,
+        expectedTokensByResource: sentTokensByResource,
+      });
+    }
+    // Clear persisted pending stop-proof releases ONLY after Hub acknowledged and authority sync succeeded!
+    if (releasesToSend.length > 0) {
+      ackQueuedHubReleases(releasesToSend);
     }
     const fencedSet = new Set([...syncOut.fencedResourceKeys]);
     const terminatedVenues = [];

@@ -197,6 +197,7 @@ async function main() {
   try {
     for (const k of Object.keys(process.env)) delete process.env[k];
     Object.assign(process.env, sandboxEnv);
+    if (opts.inContainer) process.env.APERTURE_IN_CONTAINER = '1';
 
     const leafCases = [runHygieneLint(sandboxEnv)];
     const suiteFailures = [];

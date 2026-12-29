@@ -814,8 +814,21 @@ export async function main(argv) {
         throw new Error(`Invalid --healthz-mode value: "${healthzMode}" (expected "full" or "minimal")`);
       }
 
-      const resourceFencePath = flags['resource-fence-db'] || cfg.resourceFencePath || null;
-      const writeBrokerPath = flags['write-broker-db'] || cfg.writeBrokerPath || null;
+      const defaultStateDir = stateStore?.statePath ? dirname(resolve(stateStore.statePath)) : runtimeDir;
+      const resourceFencePath = flags['resource-fence-db']
+        ? resolve(flags['resource-fence-db'])
+        : (cfg.resourceFencePath === false
+          ? null
+          : resolve(typeof cfg.resourceFencePath === 'string' && cfg.resourceFencePath.trim()
+            ? cfg.resourceFencePath.trim()
+            : join(defaultStateDir, 'resource-fence.sqlite')));
+      const writeBrokerPath = flags['write-broker-db']
+        ? resolve(flags['write-broker-db'])
+        : (cfg.writeBrokerPath === false
+          ? null
+          : resolve(typeof cfg.writeBrokerPath === 'string' && cfg.writeBrokerPath.trim()
+            ? cfg.writeBrokerPath.trim()
+            : join(defaultStateDir, 'write-broker.sqlite')));
       const artifactStoreDir = flags['artifact-store-dir']
         ? resolve(flags['artifact-store-dir'])
         : (cfg.artifactStoreDir ? resolve(cfg.artifactStoreDir) : null);
