@@ -11,6 +11,7 @@ import { openArtifactStore } from '../modules/gateway/artifact-store.mjs';
 import { openWorkingWiki } from '../modules/gateway/working-wiki.mjs';
 import { openForumStore } from '../modules/gateway/forum-store.mjs';
 import { openRoutinesAndInboxStore } from '../modules/gateway/routines-and-inbox.mjs';
+import { openAgendaScheduler } from '../modules/gateway/agenda-scheduler.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
 import { createGatewayStateStore, resumeGuardPath } from '../modules/gateway/state-store.mjs';
 import { fileSource } from '../modules/gateway/backup-stream.mjs';
@@ -662,24 +663,173 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     } finally { await hub.close(); }
   });
 
-  test('[os-boundary] overwrite restores the incumbent namespaced authority stores', async () => {
+  test('[os-boundary] authority-only overwrite excludes incumbents and fences startups through publication', async (t) => {
     const dir = makeTmp('restore-authority-overwrite-');
     const statePath = join(dir, 'state.json');
     const paths = gatewayAuthorityStorePaths({ statePath });
-    const fence = openResourceFence(paths.resourceFencePath);
-    fence.advanceIncarnation(7);
-    fence.close();
-    const broker = openWriteBroker(paths.writeBrokerPath);
-    broker.close();
     const backupKey = randomBytes(32);
-    const { envelope } = await createWholeSystemBackup({ backupKey, ...paths });
-    const restored = await restoreWholeSystemBackup({ backupKey, archiveBuffer: envelope, targetDir: dir, allowOverwrite: true });
+    const fence = openResourceFence(paths.resourceFencePath);
+    const broker = openWriteBroker(paths.writeBrokerPath);
+    let archiveBuffer;
+    const restore = options => restoreWholeSystemBackup({ backupKey, archiveBuffer, targetDir: dir, allowOverwrite: true, ...options });
+    try {
+      ({ envelope: archiveBuffer } = await createWholeSystemBackup({ backupKey, ...paths }));
+      await assert.rejects(restore(), /incumbent Gateway authority handles are open/u);
+      fence.advanceIncarnation(7);
+      broker.advanceIncarnation(12);
+    } finally {
+      fence.close();
+      broker.close();
+    }
+
+    // An open handle from before the restore protocol uses WAL but not the companion guard.
+    const legacy = new DatabaseSync(paths.resourceFencePath);
+    try {
+      legacy.exec('PRAGMA journal_mode = WAL');
+      await assert.rejects(restore(), /cannot overwrite open authority database/iu);
+    } finally { legacy.close(); }
+
+    const assertStartupExcluded = () => {
+      assert.throws(() => openResourceFence(paths.resourceFencePath), /unavailable during restore/u);
+      assert.throws(() => openWriteBroker(paths.writeBrokerPath), /unavailable during restore/u);
+    };
+    let triedDuringPublish = false;
+    const fsPromises = createRequire(import.meta.url)('node:fs/promises');
+    const originalRename = fsPromises.rename;
+    const spy = t.mock.method(fsPromises, 'rename', (...args) => {
+      if (args[0].endsWith('.sqlite') && args[1].includes('.restore-prev-')) {
+        assertStartupExcluded();
+        triedDuringPublish = true;
+      }
+      return originalRename(...args);
+    });
+    syncBuiltinESMExports();
+    let restored;
+    try {
+      restored = await restore({
+        allocateAuthorityIncarnation({ authorityFloor, minAllowed }) {
+          assert.equal(authorityFloor, 12);
+          assertStartupExcluded();
+          for (const path of Object.values(paths)) {
+            const incumbent = new DatabaseSync(path);
+            try { assert.throws(() => incumbent.exec('BEGIN IMMEDIATE'), /database is locked/u); }
+            finally { incumbent.close(); }
+          }
+          return minAllowed;
+        },
+      });
+    } finally {
+      spy.mock.restore();
+      syncBuiltinESMExports();
+    }
+    assert.equal(triedDuringPublish, true);
+    assert.throws(() => fence.advanceIncarnation(13), /closed|not open/iu);
+    assert.throws(() => broker.advanceIncarnation(13), /closed|not open/iu);
     const restoredPaths = gatewayAuthorityStorePaths({ statePath, recoveryStatePath: restored.paths.recoveryStatePath });
     for (const key of Object.keys(paths)) {
       assert.equal(realpathSync.native(restoredPaths[key]), realpathSync.native(paths[key]));
       assert.equal(realpathSync.native(restored.paths[key]), realpathSync.native(paths[key]));
     }
-    assert.ok(restored.recoveryState.freshAuthorityIncarnation > 7);
+    assert.ok(restored.recoveryState.freshAuthorityIncarnation > 12);
+    openResourceFence(restoredPaths.resourceFencePath).close();
+    openWriteBroker(restoredPaths.writeBrokerPath).close();
+  });
+
+  test('[os-boundary] whole-system restore preserves custom Agenda reservations, locks and dispatch receipts under the recovery pause', async () => {
+    const dir = makeTmp('restore-agenda-');
+    const statePath = join(dir, 'state.json');
+    const agendaStorePath = join(dir, 'custom.sqlite');
+    const backupKey = randomBytes(32);
+    const outputPath = join(dir, 'agenda.apbk');
+    const store = createGatewayStateStore({ statePath });
+    const agenda = openAgendaScheduler(agendaStorePath);
+    const originalDispatch = { availableWorkers: [{ workerId: 'first' }], idempotencyKey: 'first-dispatch' };
+    const nextDispatch = { availableWorkers: [{ workerId: 'second' }], idempotencyKey: 'next-dispatch' };
+    let running;
+    let backup;
+    try {
+      store.upsertHost({ hostId: 'host', machineId: 'host' });
+      store.upsertSession({ sessionId: 'first', machineId: 'host', metadata: { hostId: 'host' } });
+      agenda.admitAgendaItem({ itemId: 'running', threadId: 'source', requiredVenueLocks: ['shared'] });
+      running = agenda.dispatchNext({
+        ...originalDispatch,
+        bindWorker: (workerId, assignmentId) => store.updateSessionStatus(workerId, { status: 'active', agendaAssignmentId: assignmentId }),
+      }).dispatched;
+      agenda.admitAgendaItem({ itemId: 'queued', threadId: 'dependent', requiredVenueLocks: ['shared'] });
+      store.close();
+      await assert.rejects(createWholeSystemBackup({ backupKey, tier1: { statePath } }), /require a matching Agenda SQLite snapshot/u);
+      await assert.rejects(createWholeSystemBackup({
+        backupKey, tier1: { statePath }, agendaStorePath, outputPath: agendaStorePath,
+      }), /overlaps a configured source/u);
+      backup = await createWholeSystemBackup({ backupKey, tier1: { statePath }, agendaStorePath, outputPath });
+    } finally {
+      agenda.close();
+      store.close();
+    }
+    assert.ok(backup.manifest.agenda.sizeBytes > 0);
+    const restored = await restoreWholeSystemBackup({ backupKey, archivePath: outputPath, targetDir: join(dir, 'restored') });
+    const { tier1Path, recoveryStatePath } = restored.paths;
+    assert.equal(restored.paths.agendaStorePath, `${tier1Path}.agenda.sqlite`);
+    const hub = createGatewayHub({
+      verifyAuth: async () => ({ ok: true, principal: 'operator' }),
+      statePath: tier1Path, recoveryStatePath,
+    });
+    try {
+      const live = hub.agendaScheduler;
+      assert.equal(live.getItem('running').activeReservationId, running.reservationId);
+      assert.equal(hub.stateStore.getSession('first').agendaAssignmentId, running.item.assignmentId);
+      assert.equal(live.getAccountedSpendUsd('fleet', 'global'), 1);
+      assert.throws(() => live.dispatchNext(originalDispatch), { code: 'recovery-paused' });
+      const actor = { principal: 'operator', roles: ['admin'] };
+      const control = createControlPlane({ stateStore: hub.stateStore, getAgendaScheduler: () => live });
+      assert.equal((await control.dispatch({ op: 'agenda.list', params: {} }, actor)).result.length, 2);
+      assert.equal((await control.dispatch({ op: 'agenda.dispatchNext', params: {} }, actor)).code, 'recovery-paused');
+      assert.equal((await control.dispatch({ op: 'agenda.preempt', params: { itemId: 'queued' } }, actor)).code, 'recovery-paused');
+      assert.equal((await control.dispatch({
+        op: 'sessions.resume', params: { sessionId: 'first', agendaAction: true },
+      }, actor)).code, 'recovery-paused');
+      assert.throws(() => live.dispatchNext(nextDispatch), { code: 'recovery-paused' });
+      assert.equal(live.getItem('queued').status, 'queued');
+      assert.equal(live.getAccountedSpendUsd('fleet', 'global'), 1);
+      await reconcileRestoredGateway({
+        recoveryStatePath, verifyPriorGatewayFenced: async () => ({ stoppedOrFenced: true, grantsRevoked: true }),
+      });
+      assert.throws(() => live.dispatchNext(nextDispatch), { code: 'recovery-paused' });
+      await resumeRestoredAutonomy({ recoveryStatePath, applyLiveResume: ctx => hub.stateStore.applyRecoveryResume(ctx) });
+      assert.equal(live.dispatchNext(originalDispatch).dispatched.item.assignmentId, running.item.assignmentId);
+      const result = live.dispatchNext(nextDispatch);
+      assert.equal(result.dispatched, null);
+      assert.equal(result.skipped[0].reason, 'venue-lock-held');
+    } finally { await hub.close(); }
+  });
+
+  test('[os-boundary] overwrite restore rejects an archive that omits the incumbent Agenda store', async () => {
+    const dir = makeTmp('restore-omit-agenda-');
+    const backupKey = randomBytes(32);
+    const { envelope: archiveBuffer } = await createWholeSystemBackup({ backupKey, tier1: { snapshot: { schemaVersion: 1 } } });
+    const targetDir = join(dir, 'target');
+    const { paths } = await restoreWholeSystemBackup({ backupKey, archiveBuffer, targetDir });
+    const agendaPath = `${paths.tier1Path}.agenda.sqlite`;
+    const live = openAgendaScheduler(agendaPath);
+    live.admitAgendaItem({ itemId: 'keep', threadId: 'keep' });
+    live.close();
+    await assert.rejects(restoreWholeSystemBackup({
+      backupKey, archiveBuffer, targetDir, allowOverwrite: true,
+    }), /archive omits existing managed tier\(s\) \(Agenda SQLite\)/u);
+    const incumbent = openAgendaScheduler(agendaPath);
+    try { assert.equal(incumbent.getItem('keep').status, 'queued'); } finally { incumbent.close(); }
+    const backup = await createWholeSystemBackup({ backupKey, tier1: { statePath: paths.tier1Path } });
+    assert.ok(backup.manifest.agenda.sizeBytes > 0);
+  });
+
+  test('[os-boundary] backup refuses an Agenda snapshot from a different assignment ledger', async () => {
+    const dir = makeTmp('backup-agenda-mismatch-');
+    const agendaStorePath = join(dir, 'unrelated.sqlite');
+    openAgendaScheduler(agendaStorePath).close();
+    await assert.rejects(createWholeSystemBackup({
+      backupKey: randomBytes(32), agendaStorePath,
+      tier1: { snapshot: { schemaVersion: 1, sessions: { worker: { sessionId: 'worker', agendaAssignmentId: 'assignment' } } } },
+    }), /snapshot does not match the assigned sessions in Tier 1/u);
   });
 
   describe('Forum and CAS backup coordination', () => {

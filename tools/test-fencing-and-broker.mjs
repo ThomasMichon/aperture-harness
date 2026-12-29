@@ -1122,6 +1122,44 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
     }
   });
 
+  test('[os-boundary] rehydration does not automatically release operator custody with a matching Venue ID', async () => {
+    const dir = makeTmp('fence-operator-rehydrate-');
+    const worktreesRoot = join(dir, 'worktrees');
+    const workspace = join(worktreesRoot, 'venue');
+    mkdirSync(workspace, { recursive: true });
+    const fence = openResourceFence(join(dir, 'custody.sqlite'), { localMachineId: 'box' });
+    const makeAllocator = () => createWorktreeAllocator({
+      machineId: 'box', worktreesRoot, hostFenceDir: join(dir, 'locks'), resourceFence: fence,
+      custodyScope: 'gateway-a',
+      launchVenue: async () => ({ async dispose() {} }),
+      recoverProcessBoundary: boundaryId => createVenueProcessBoundary({ boundaryId, verifyContainmentEmptyFn: () => true }),
+    });
+    const initial = makeAllocator();
+    const request = { venueId: 'held-venue', workspace };
+    let replacement;
+    try {
+      assert.ok(await initial.rehydrateVenue(request));
+      const [worker] = fence.listCustody();
+      const takeover = await initial.handleAllocatorRpc({
+        op: 'custody.takeover', resource: worker.resourceKey, operatorId: request.venueId,
+      });
+      assert.equal(takeover.ok, true, takeover.message);
+      await initial.disposeAll();
+      fence.advanceIncarnation(2);
+      replacement = makeAllocator();
+      await assert.rejects(replacement.rehydrateVenue(request), /unsettled prior-incarnation custody/u);
+      const hold = fence.getCustody(worker.resourceKey);
+      assert.equal(hold.ownerKind, 'operator');
+      assert.equal(hold.containmentToken, takeover.custody.containmentToken);
+      assert.equal(hold.state, 'fenced-prior-incarnation');
+    } finally {
+      try {
+        await initial.disposeAll();
+        await replacement?.disposeAll();
+      } finally { fence.close(); }
+    }
+  });
+
   test('[os-boundary] standalone creation does not modify a held workspace and keeps its reservation until cleanup', () => {
     const dir = makeTmp('standalone-reserve-');
     const root = join(dir, 'workspace');

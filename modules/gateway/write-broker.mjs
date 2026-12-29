@@ -4,6 +4,7 @@ import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { scrubSessionExcerpt } from '../excerpt-scrubber.mjs';
 import { assertPrincipal } from './principal.mjs';
+import { withAuthorityDatabase } from './authority-restore-guard.mjs';
 
 // Phase 7.3: External & Forge Write Broker for Aperture Gateway.
 // - Holds external/forge write credentials strictly outside autonomous worker reach
@@ -332,11 +333,15 @@ export function buildWorkerCredentialEnv(baseEnv = {}, {
   return out;
 }
 
-export function openWriteBroker(dbPath = ':memory:', {
+export function openWriteBroker(dbPath = ':memory:', opts = {}) {
+  return withAuthorityDatabase(dbPath, release => openGuardedWriteBroker(dbPath, opts, release));
+}
+
+function openGuardedWriteBroker(dbPath, {
   initialIncarnation = undefined,
   executorId = `broker-${randomUUID()}`,
   nowMs = () => Date.now(),
-} = {}) {
+}, releaseRestoreGuard) {
   if (initialIncarnation !== undefined && (!Number.isInteger(initialIncarnation) || initialIncarnation < 1)) {
     throw new Error('initialIncarnation must be a positive integer');
   }
@@ -1035,6 +1040,7 @@ export function openWriteBroker(dbPath = ':memory:', {
       if (!dbClosed) {
         dbClosed = true;
         db.close();
+        releaseRestoreGuard();
       }
     };
     const settling = shutdown({ reason: 'broker-closed' });

@@ -4,6 +4,7 @@ import { dirname, posix as posixPath } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { isLocalBoundaryStopProof } from './custody-attestation.mjs';
 import { assertPrincipal } from './principal.mjs';
+import { withAuthorityDatabase } from './authority-restore-guard.mjs';
 
 // Phase 7.3: Resource-Boundary Fencing & Custody Manager for Aperture Gateway.
 // Separates execution lease, resource custody, and mutation permission keyed strictly to the
@@ -183,14 +184,18 @@ function tightenPrivateFile(filePath) {
   try { chmodSync(filePath, 0o600); } catch { /* Best-effort POSIX tightening. */ }
 }
 
-export function openResourceFence(dbPath = ':memory:', {
+export function openResourceFence(dbPath = ':memory:', opts = {}) {
+  return withAuthorityDatabase(dbPath, release => openGuardedResourceFence(dbPath, opts, release));
+}
+
+function openGuardedResourceFence(dbPath, {
   initialIncarnation = undefined,
   disconnectGraceMs = DEFAULT_DISCONNECT_GRACE_MS,
   nowMs = () => Date.now(),
   localMachineId = null,
   resolvePath = null,
   verifyStopProof = null,
-} = {}) {
+}, releaseRestoreGuard) {
   const localMachine = localMachineId === null ? null : assertSafeId(localMachineId, 'localMachineId').toLowerCase();
   if (initialIncarnation !== undefined && (!Number.isInteger(initialIncarnation) || initialIncarnation < 1)) {
     throw new Error('initialIncarnation must be a positive integer');
@@ -1130,6 +1135,7 @@ export function openResourceFence(dbPath = ':memory:', {
 
   function close() {
     db.close();
+    releaseRestoreGuard();
   }
 
   return {

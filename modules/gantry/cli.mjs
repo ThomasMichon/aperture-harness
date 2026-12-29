@@ -501,16 +501,22 @@ export async function main(argv, { drivers = null, platform = process.platform }
       for (const [flag, path] of [['resource-fence-db', resourceFencePath], ['write-broker-db', writeBrokerPath]]) {
         if (path !== null && (typeof path !== 'string' || !path.trim())) throw new Error(`--${flag} expects a SQLite path`);
       }
+      const agendaStorePath = flags['agenda-store-path'] ?? process.env.APERTURE_AGENDA_STORE_PATH ?? null;
+      if (agendaStorePath !== null && (typeof agendaStorePath !== 'string' || !agendaStorePath.trim())) {
+        throw new Error('--agenda-store-path expects an Agenda SQLite path');
+      }
       const retentionDays = flags['session-log-retention-days'] === undefined ? 90 : Number(flags['session-log-retention-days']);
       if (flags['session-log-retention-days'] === true || !Number.isFinite(retentionDays) || retentionDays <= 0) {
         throw new Error('--session-log-retention-days expects a positive number of days');
       }
-      if (!tier1 && !artifactStoreDir && !wikiRepoDir && !sessionLogDbPath && !forumStorePath && !routinesStorePath && !resourceFencePath && !writeBrokerPath) {
-        throw new Error('gantry gateway backup requires at least one source (--state, --forum-store, --routines-store-path, --resource-fence-db, --write-broker-db, --artifacts-dir, --wiki-dir, or --session-log-db)');
+      if (!tier1 && !artifactStoreDir && !wikiRepoDir && !sessionLogDbPath && !agendaStorePath
+          && !forumStorePath && !routinesStorePath && !resourceFencePath && !writeBrokerPath) {
+        throw new Error('gantry gateway backup requires at least one source (--state, --agenda-store-path, --forum-store, --routines-store-path, --resource-fence-db, --write-broker-db, --artifacts-dir, --wiki-dir, or --session-log-db)');
       }
       const res = await createWholeSystemBackup({
         tier1,
         forumStorePath: forumStorePath ? resolve(forumStorePath.trim()) : null,
+        agendaStorePath: agendaStorePath ? resolve(agendaStorePath.trim()) : null,
         routinesStorePath: routinesStorePath ? resolve(routinesStorePath.trim()) : null,
         resourceFencePath: resourceFencePath ? resolve(resourceFencePath.trim()) : null,
         writeBrokerPath: writeBrokerPath ? resolve(writeBrokerPath.trim()) : null,

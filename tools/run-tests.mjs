@@ -31,6 +31,7 @@ const UNIT_FILES = [
   join(REPO_ROOT, 'tools', 'test-containers.mjs'),
   join(REPO_ROOT, 'tools', 'test-gantry.mjs'),
   join(REPO_ROOT, 'tools', 'test-blueprint.mjs'),
+  join(REPO_ROOT, 'tools', 'test-agenda-scheduler.mjs'),
   join(REPO_ROOT, 'tools', 'test-routines-and-inbox.mjs'),
   join(REPO_ROOT, 'tools', 'test-forum-and-steering-cards.mjs'),
   join(REPO_ROOT, 'tools', 'test-router-moderator-distiller.mjs'),

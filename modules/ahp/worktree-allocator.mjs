@@ -813,7 +813,7 @@ export function createWorktreeAllocator({
     if (previous) {
       if (previous.state === 'released') {
         hostLockManager.releaseRecovered(previous.resourceKey, previous.containmentToken);
-      } else if (rehydrate && previous.ownerId === venueId && recoverProcessBoundary) {
+      } else if (rehydrate && previous.ownerKind === 'worker' && previous.ownerId === venueId && recoverProcessBoundary) {
         hostLockManager.assertTransferAllowed(previous.resourceKey, previous.containmentToken);
         const proof = await recoverStoppedCustody(previous, 'process-tree-exit');
         queueHubRelease(previous.resourceKey, proof);
