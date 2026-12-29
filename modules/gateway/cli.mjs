@@ -885,11 +885,14 @@ export async function main(argv) {
         : (cfg.artifactStoreDir ? resolve(cfg.artifactStoreDir) : null);
 
       const forgeCfg = cfg.forges && typeof cfg.forges === 'object' ? cfg.forges : null;
+      const forgeEnabled = forgeCfg?.enabled !== false;
       const forgeStorePath = flags['forge-store-file']
         ? resolve(flags['forge-store-file'])
-        : (forgeCfg?.storePath
-          ? resolve(forgeCfg.storePath)
-          : (statePath && forgeCfg?.enabled !== false ? join(dirname(resolve(statePath)), 'forges.sqlite') : null));
+        : (forgeEnabled
+          ? (forgeCfg?.storePath
+            ? resolve(forgeCfg.storePath)
+            : (statePath ? join(dirname(resolve(statePath)), 'forges.sqlite') : null))
+          : null);
 
       const hub = createGatewayHub({
         verifyAuth: buildVerifierFromConfig(cfg.auth),

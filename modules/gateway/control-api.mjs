@@ -3407,6 +3407,9 @@ export function createControlPlane({
           break;
         }
         case 'repos.upsert': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing forge mutation');
+          }
           if (!admin) {
             throw new StateStoreError('forbidden', 'Operator/admin authorization is required to register or modify repository descriptors, Vault bindings, visibility, or merge policies');
           }
@@ -3423,6 +3426,9 @@ export function createControlPlane({
           break;
         }
         case 'workingSet.pin': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing forge mutation');
+          }
           const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
           if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
           result = forge.pinRepo(params.repo);
@@ -3430,6 +3436,9 @@ export function createControlPlane({
           break;
         }
         case 'workingSet.unpin': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing forge mutation');
+          }
           const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
           if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
           result = forge.unpinRepo(params.repo);
@@ -3437,6 +3446,9 @@ export function createControlPlane({
           break;
         }
         case 'projects.upsert': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing forge mutation');
+          }
           const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
           if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
           result = forge.upsertProject(params);
@@ -3450,6 +3462,9 @@ export function createControlPlane({
           break;
         }
         case 'prs.open': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing forge mutation');
+          }
           if (params.explicitBinding !== undefined) throw new StateStoreError('forbidden', 'Overriding repository Vault accountBinding via explicitBinding is not permitted');
           const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
           if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
@@ -3459,6 +3474,9 @@ export function createControlPlane({
           break;
         }
         case 'prs.update': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing forge mutation');
+          }
           if (params.explicitBinding !== undefined) throw new StateStoreError('forbidden', 'Overriding repository Vault accountBinding via explicitBinding is not permitted');
           const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
           if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
@@ -3475,6 +3493,9 @@ export function createControlPlane({
         }
         case 'prs.get': {
           if (params.explicitBinding !== undefined) throw new StateStoreError('forbidden', 'Overriding repository Vault accountBinding via explicitBinding is not permitted');
+          if (params.refresh && (store.readOnly || store.standby)) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing forge refresh');
+          }
           const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
           if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
           const got = await forge.getPr(params.prId, { refresh: Boolean(params.refresh) });
@@ -3489,6 +3510,9 @@ export function createControlPlane({
           break;
         }
         case 'prs.reply': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing forge mutation');
+          }
           if (params.explicitBinding !== undefined) throw new StateStoreError('forbidden', 'Overriding repository Vault accountBinding via explicitBinding is not permitted');
           const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
           if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
@@ -3498,6 +3522,9 @@ export function createControlPlane({
           break;
         }
         case 'prs.resolve': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing forge mutation');
+          }
           if (params.explicitBinding !== undefined) throw new StateStoreError('forbidden', 'Overriding repository Vault accountBinding via explicitBinding is not permitted');
           const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
           if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
@@ -3512,6 +3539,9 @@ export function createControlPlane({
           break;
         }
         case 'prs.review': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing forge mutation');
+          }
           if (params.explicitBinding !== undefined) throw new StateStoreError('forbidden', 'Overriding repository Vault accountBinding via explicitBinding is not permitted');
           const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
           if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
@@ -3521,6 +3551,9 @@ export function createControlPlane({
           break;
         }
         case 'prs.wait': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing forge background polling');
+          }
           const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
           if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
           result = await forge.waitForPrEvents({
@@ -3532,6 +3565,9 @@ export function createControlPlane({
           break;
         }
         case 'prs.merge': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing forge mutation');
+          }
           if (params.explicitBinding !== undefined) throw new StateStoreError('forbidden', 'Overriding repository Vault accountBinding via explicitBinding is not permitted');
           const forge = typeof getForgeStore === 'function' ? getForgeStore() : null;
           if (!forge) throw new StateStoreError('not-found', 'Multi-forge store is not configured on this Gateway Hub');
@@ -3930,9 +3966,11 @@ export function createGatewayControlClient({
     const id = randomUUID();
     const defaultOpTimeout = op === 'venues.provision' || op === 'venue.commission' || op === 'rollout.pause' || op === 'rollout.resume'
       ? Math.max(timeoutMs, 65_000)
-      : (op === 'sessions.send' && params.wait === true)
-        ? Math.max(timeoutMs, (Number.isInteger(params.timeoutMs) ? params.timeoutMs : 60_000) + 10_000)
-        : (['venues.attach', 'sessions.instantiate', 'sessions.resume', 'sessions.stop', 'sessions.close'].includes(op) ? Math.max(timeoutMs, 25_000) : timeoutMs);
+      : op === 'prs.wait'
+        ? Math.max(timeoutMs, Math.min(60_000, Math.max(50, Number(params.timeoutMs || 5000))) + 10_000)
+        : (op === 'sessions.send' && params.wait === true)
+          ? Math.max(timeoutMs, (Number.isInteger(params.timeoutMs) ? params.timeoutMs : 60_000) + 10_000)
+          : (['venues.attach', 'sessions.instantiate', 'sessions.resume', 'sessions.stop', 'sessions.close'].includes(op) ? Math.max(timeoutMs, 25_000) : timeoutMs);
     const effectiveTimeoutMs = Number.isFinite(callOpts.timeoutMs) ? callOpts.timeoutMs : defaultOpTimeout;
     const payload = Buffer.from(`${JSON.stringify({ id, op, params })}\n`, 'utf8');
     return new Promise((resolve, reject) => {

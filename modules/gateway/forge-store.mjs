@@ -180,8 +180,9 @@ export function openForgeStore(dbPath = ':memory:', {
     throw makeError('unsupported-schema', `Unsupported forge store schemaVersion ${existingVer.value} (supported <= ${FORGE_SCHEMA_VERSION})`);
   }
 
-  const waitListeners = new Map(); // prId -> Set<(event) => void>
-  const pollSchedules = new Map(); // prId -> { timer, running, intervalMs, backoffMs, refreshFns: Set<fn> }
+  const waitListeners = new Map(); // prId -> Set<{ onEvent, onError, cancel }>
+  const pollSchedules = new Map(); // prId -> { timer, running, intervalMs, backoffMs, refreshFns: Set<fn>, subscribers }
+  const rateLimitUntilByPr = new Map(); // prId -> epochMs preserved across waiter lifetimes
   const prLocks = new Map(); // prId -> Promise<void>
   const inFlightIdempotency = new Map(); // `${principal}\0${op}\0${key}` -> { requestHash, promise }
   let closed = false;
@@ -265,8 +266,8 @@ export function openForgeStore(dbPath = ':memory:', {
     };
     const listeners = waitListeners.get(prId);
     if (listeners) {
-      for (const fn of [...listeners]) {
-        try { fn(ev); } catch {}
+      for (const entry of [...listeners]) {
+        try { entry.onEvent(ev); } catch {}
       }
     }
     if (typeof onEvent === 'function') {
@@ -289,7 +290,9 @@ export function openForgeStore(dbPath = ':memory:', {
     if (!input || typeof input !== 'object') {
       throw makeError('invalid-input', 'upsertRepo requires a repository descriptor object');
     }
-    const preliminaryNorm = normalizeForgeRepo(input.repoKey || input.cloneUrl || input.repo || input, {
+    const isStructuredDescriptor = Boolean((input.owner || input.org) && input.repo && !input.repoKey && !input.cloneUrl);
+    const repoSpecifier = input.repoKey || input.cloneUrl || (isStructuredDescriptor ? input : (input.repo || input));
+    const preliminaryNorm = normalizeForgeRepo(repoSpecifier, {
       defaultForgeKind: input.forgeKind || 'github',
       defaultHost: input.host || (input.forgeKind === 'ado' ? 'dev.azure.com' : 'github.com'),
       ...(input.scheme ? { cloneScheme: input.scheme } : {}),
@@ -310,9 +313,13 @@ export function openForgeStore(dbPath = ':memory:', {
     const defaultBranch = input.defaultBranch !== undefined
       ? assertValidBranchName(input.defaultBranch, 'defaultBranch')
       : (existingDoc.defaultBranch || 'main');
-    const bindingRes = resolveVaultAccountBinding(norm, accountBindings, {
-      explicitBinding: input.accountBinding || existingDoc.accountBinding || null,
-    });
+    // Only persist an explicit repository-level accountBinding override; never freeze derived wildcard bindings!
+    const explicitBinding = input.accountBinding !== undefined
+      ? (input.accountBinding ? String(input.accountBinding).trim() : null)
+      : (existingDoc.explicitAccountBinding || null);
+    if (explicitBinding) {
+      resolveVaultAccountBinding(norm, accountBindings, { explicitBinding });
+    }
     const prProfile = normalizePrProfile(input.prProfile !== undefined ? input.prProfile : (existingDoc.prProfile || {}));
     const pinned = input.pinned !== undefined ? Boolean(input.pinned) : Boolean(existingRow?.pinned);
     const baseScore = existingRow
@@ -327,7 +334,8 @@ export function openForgeStore(dbPath = ':memory:', {
       ...norm,
       visibility,
       defaultBranch,
-      accountBinding: bindingRes.ok ? bindingRes.bindingId : (input.accountBinding || existingDoc.accountBinding || null),
+      explicitAccountBinding: explicitBinding,
+      accountBinding: explicitBinding,
       locus: input.locus || existingDoc.locus || 'worktree-root',
       delegate: input.delegate && typeof input.delegate === 'object' ? input.delegate : (existingDoc.delegate || { via: 'none' }),
       prProfile,
@@ -379,18 +387,20 @@ export function openForgeStore(dbPath = ':memory:', {
   function resolveRepo(repoInput, { defaultForgeKind = 'github', defaultHost = 'github.com', atMs = nowMs() } = {}) {
     const norm = normalizeForgeRepo(repoInput, { defaultForgeKind, defaultHost });
     const existing = getRepo(norm.repoKey, { atMs });
+    const explicitOverride = existing?.explicitAccountBinding || null;
     const binding = resolveVaultAccountBinding(norm, accountBindings, {
-      explicitBinding: existing?.accountBinding || null,
+      explicitBinding: explicitOverride,
     });
     return {
       declared: Boolean(existing),
       repoKey: norm.repoKey,
-      descriptor: existing || {
+      descriptor: existing ? { ...existing, accountBinding: explicitOverride } : {
         schemaVersion: FORGE_SCHEMA_VERSION,
         ...norm,
         visibility: 'private',
         defaultBranch: 'main',
-        accountBinding: binding.ok ? binding.bindingId : null,
+        explicitAccountBinding: null,
+        accountBinding: null,
         locus: 'worktree-root',
         delegate: { via: 'none' },
         prProfile: normalizePrProfile({}),
@@ -1264,20 +1274,29 @@ export function openForgeStore(dbPath = ':memory:', {
     });
   }
 
+  const PERMANENT_WAIT_ERROR_CODES = new Set([
+    'vault-binding-unconfigured',
+    'vault-resolver-unavailable',
+    'vault-credential-unavailable',
+    'forge-auth-failed',
+    'repo-not-registered',
+    'forge-unsafe-pagination',
+  ]);
+
   function ensureSharedPoller(prId, { intervalMs, refreshFn }) {
     let sched = pollSchedules.get(prId);
     if (!sched) {
       sched = {
         timer: null,
         running: false,
-        intervalMs: Math.max(50, Number(intervalMs || 250)),
+        intervalMs: Math.max(50, Number(intervalMs || 5000)),
         backoffMs: 0,
         refreshFns: new Set(),
         subscribers: 0,
       };
       pollSchedules.set(prId, sched);
     } else {
-      sched.intervalMs = Math.min(sched.intervalMs, Math.max(50, Number(intervalMs || 250)));
+      sched.intervalMs = Math.min(sched.intervalMs, Math.max(50, Number(intervalMs || 5000)));
     }
     sched.subscribers += 1;
     if (typeof refreshFn === 'function') sched.refreshFns.add(refreshFn);
@@ -1293,6 +1312,12 @@ export function openForgeStore(dbPath = ':memory:', {
 
     const runTick = () => {
       if (closed || sched.subscribers <= 0 || sched.running) return;
+      const blockedUntil = rateLimitUntilByPr.get(prId) || 0;
+      const remainingBlock = blockedUntil - Date.now();
+      if (remainingBlock > 0) {
+        scheduleNext(remainingBlock);
+        return;
+      }
       sched.running = true;
       const customFn = sched.refreshFns.size > 0 ? sched.refreshFns.values().next().value : null;
       (async () => {
@@ -1302,10 +1327,19 @@ export function openForgeStore(dbPath = ':memory:', {
           await syncPrBackground(prId);
         }
         sched.backoffMs = 0;
+        rateLimitUntilByPr.delete(prId);
       })().catch((err) => {
         if (err?.code === 'forge-rate-limited' || err?.status === 429) {
           const hinted = Number.isFinite(err.retryAfterMs) ? err.retryAfterMs : 0;
           sched.backoffMs = Math.min(60_000, Math.max(hinted, sched.backoffMs ? sched.backoffMs * 2 : sched.intervalMs * 2));
+          rateLimitUntilByPr.set(prId, Date.now() + sched.backoffMs);
+        } else if (PERMANENT_WAIT_ERROR_CODES.has(err?.code)) {
+          const listeners = waitListeners.get(prId);
+          if (listeners) {
+            for (const entry of [...listeners]) {
+              try { entry.onError(err); } catch {}
+            }
+          }
         }
       }).finally(() => {
         sched.running = false;
@@ -1316,7 +1350,9 @@ export function openForgeStore(dbPath = ':memory:', {
           }
           if (pollSchedules.get(prId) === sched) pollSchedules.delete(prId);
         } else {
-          scheduleNext(sched.backoffMs > 0 ? sched.backoffMs : sched.intervalMs);
+          const retryUntil = rateLimitUntilByPr.get(prId) || 0;
+          const nextDelay = Math.max(sched.backoffMs > 0 ? sched.backoffMs : sched.intervalMs, retryUntil - Date.now());
+          scheduleNext(nextDelay);
         }
       });
     };
@@ -1347,16 +1383,19 @@ export function openForgeStore(dbPath = ':memory:', {
    * Centralized, cursor-based coalesced PR event waiter (`prs.wait`):
    * - Returns immediately when any persisted event with `cursor > sinceCursor` matches `until`.
    * - Maintains ONE shared rate-bounded poll schedule per `prId` across all waiting sessions
-   *   (with 429 rate-limit backoff and background claim reconciliation on terminal PR states).
+   *   (with persistent 429 rate-limit backoff and background claim reconciliation on terminal PR states).
    */
   async function waitForPrEvents({
     prId,
     sinceCursor = 0,
     until = ['any'],
     timeoutMs = 5000,
-    pollIntervalMs = 250,
+    pollIntervalMs = 5000,
     refreshFn = null,
   } = {}) {
+    if (closed) {
+      return { prId: parsePrId(prId).prId, timedOut: true, cancelled: true, cursor: Number(sinceCursor || 0), events: [] };
+    }
     const parsed = parsePrId(prId);
     const minCursor = Number.isInteger(Number(sinceCursor)) && Number(sinceCursor) >= 0 ? Number(sinceCursor) : 0;
     const untilList = (Array.isArray(until) ? until : String(until || 'any').split(','))
@@ -1364,15 +1403,18 @@ export function openForgeStore(dbPath = ':memory:', {
       .filter(Boolean);
     const matchesEvent = (ev) => untilList.includes('any') || untilList.includes(String(ev.eventType).toLowerCase());
 
-    const queryPending = () => db.prepare(
-      'SELECT cursor, pr_id, event_type, payload_json, created_at FROM pr_events WHERE pr_id = ? AND cursor > ? ORDER BY cursor ASC',
-    ).all(parsed.prId, minCursor).map(r => ({
-      cursor: Number(r.cursor),
-      prId: r.pr_id,
-      eventType: r.event_type,
-      payload: JSON.parse(String(r.payload_json)),
-      createdAt: r.created_at,
-    })).filter(matchesEvent);
+    const queryPending = () => {
+      if (closed) return [];
+      return db.prepare(
+        'SELECT cursor, pr_id, event_type, payload_json, created_at FROM pr_events WHERE pr_id = ? AND cursor > ? ORDER BY cursor ASC',
+      ).all(parsed.prId, minCursor).map(r => ({
+        cursor: Number(r.cursor),
+        prId: r.pr_id,
+        eventType: r.event_type,
+        payload: JSON.parse(String(r.payload_json)),
+        createdAt: r.created_at,
+      })).filter(matchesEvent);
+    };
 
     const immediate = queryPending();
     if (immediate.length > 0) {
@@ -1384,36 +1426,52 @@ export function openForgeStore(dbPath = ':memory:', {
       };
     }
 
-    return await new Promise((resolveWait) => {
+    return await new Promise((resolveWait, rejectWait) => {
       let settled = false;
       let releasePoller = null;
       let timeoutTimer = null;
+      const listenerEntry = {
+        onEvent(ev) {
+          if (ev.cursor > minCursor && matchesEvent(ev)) {
+            finish([ev], false, false);
+          }
+        },
+        onError(err) {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          rejectWait(err);
+        },
+        cancel() {
+          finish([], true, true);
+        },
+      };
       const cleanup = () => {
         if (releasePoller) { releasePoller(); releasePoller = null; }
         if (timeoutTimer) { clearTimeout(timeoutTimer); timeoutTimer = null; }
         const set = waitListeners.get(parsed.prId);
         if (set) {
-          set.delete(onLiveEvent);
+          set.delete(listenerEntry);
           if (set.size === 0) waitListeners.delete(parsed.prId);
         }
       };
-      const finish = (events, timedOut) => {
+      const finish = (events, timedOut, cancelled = false) => {
         if (settled) return;
         settled = true;
         cleanup();
-        const latestCursor = events.length > 0
-          ? events[events.length - 1].cursor
-          : Number(db.prepare('SELECT COALESCE(MAX(cursor), 0) AS c FROM pr_events WHERE pr_id = ?').get(parsed.prId)?.c || minCursor);
-        resolveWait({ prId: parsed.prId, timedOut, cursor: latestCursor, events });
-      };
-      const onLiveEvent = (ev) => {
-        if (ev.cursor > minCursor && matchesEvent(ev)) {
-          finish([ev], false);
+        let latestCursor = minCursor;
+        if (events.length > 0) {
+          latestCursor = events[events.length - 1].cursor;
+        } else if (!closed) {
+          try {
+            latestCursor = Number(db.prepare('SELECT COALESCE(MAX(cursor), 0) AS c FROM pr_events WHERE pr_id = ?').get(parsed.prId)?.c || minCursor);
+          } catch {}
         }
+        resolveWait({ prId: parsed.prId, timedOut, ...(cancelled ? { cancelled: true } : {}), cursor: latestCursor, events });
       };
 
       if (!waitListeners.has(parsed.prId)) waitListeners.set(parsed.prId, new Set());
-      waitListeners.get(parsed.prId).add(onLiveEvent);
+      waitListeners.get(parsed.prId).add(listenerEntry);
 
       if (typeof refreshFn === 'function' || adapterRegistry) {
         releasePoller = ensureSharedPoller(parsed.prId, { intervalMs: pollIntervalMs, refreshFn });
@@ -1421,7 +1479,7 @@ export function openForgeStore(dbPath = ':memory:', {
 
       timeoutTimer = setTimeout(() => {
         const finalEvents = queryPending();
-        finish(finalEvents, finalEvents.length === 0);
+        finish(finalEvents, finalEvents.length === 0, false);
       }, Math.max(10, Number(timeoutMs || 5000)));
       timeoutTimer.unref();
     });
@@ -1544,7 +1602,7 @@ export function openForgeStore(dbPath = ':memory:', {
           prProfile: profile,
           state: 'merged',
           merged: true,
-          mergeSha: mergeResult.sha || pr.headSha || null,
+          mergeSha: mergeResult.sha || (adapterRegistry ? null : (pr.headSha || null)),
           mergedBy: String(actor || 'agent'),
           mergedAt: currentIso(),
           updatedAt: currentIso(),
@@ -1566,13 +1624,22 @@ export function openForgeStore(dbPath = ':memory:', {
     });
   }
 
-  function close() {
-    closed = true;
+  function cancelWaits() {
     for (const sched of pollSchedules.values()) {
       if (sched.timer) clearTimeout(sched.timer);
     }
     pollSchedules.clear();
+    for (const listeners of [...waitListeners.values()]) {
+      for (const entry of [...listeners]) {
+        try { entry.cancel(); } catch {}
+      }
+    }
     waitListeners.clear();
+  }
+
+  function close() {
+    closed = true;
+    cancelWaits();
     db.close();
   }
 
@@ -1602,6 +1669,7 @@ export function openForgeStore(dbPath = ':memory:', {
     getPrClaim,
     listPrClaims,
     withIdempotency,
+    cancelWaits,
     close,
   };
 }

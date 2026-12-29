@@ -133,7 +133,9 @@ export function createGatewayHub({
           done(resolveCred, {
             token: reply.token.trim(),
             scheme: reply.scheme || null,
+            authorization: reply.authorization || null,
             username: reply.account || reply.username || null,
+            identityId: reply.identityId || null,
           });
         } catch (parseErr) {
           done(rejectCred, parseErr);
@@ -1560,6 +1562,11 @@ export function createGatewayHub({
         } catch (err) {
           storeErr = err;
         }
+      }
+      // Cancel any long-lived prs.wait requests BEFORE waiting for active HTTP requests to drain
+      // so idle Workbench drawers never stall Hub shutdown or Switchframe reload!
+      if (activeForgeStore && typeof activeForgeStore.cancelWaits === 'function') {
+        try { activeForgeStore.cancelWaits(); } catch {}
       }
       return new Promise((resolve, reject) => {
         server.close(() => {

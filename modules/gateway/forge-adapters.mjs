@@ -105,11 +105,17 @@ async function resolveScopedCredential(repo, { accountBindings = {}, explicitBin
     matchedRule: binding.matchedRule,
     scheme: cred.scheme || (repo.forgeKind === 'gitea' ? 'token' : 'Bearer'),
     token: cred.token.trim(),
+    authorization: typeof cred.authorization === 'string' && cred.authorization.trim() ? cred.authorization.trim() : null,
     username: cred.username || null,
+    identityId: cred.identityId || null,
   };
 }
 
 function buildAuthHeader(forgeKind, cred) {
+  // Use pre-formed Vault authorization header directly when supplied (avoiding double-encoding Basic credentials!).
+  if (typeof cred.authorization === 'string' && cred.authorization.trim()) {
+    return cred.authorization.trim();
+  }
   // Separate scheme and secret cleanly to avoid accidental static redaction or secret-pattern coupling.
   if (forgeKind === 'ado' && cred.scheme.toLowerCase() === 'basic') {
     const encoded = Buffer.from(`${cred.username || ''}:${cred.token}`, 'utf8').toString('base64');
@@ -167,11 +173,23 @@ async function requestJson(fetchFn, url, opts = {}) {
 const MAX_PAGINATION_PAGES = 50;
 
 async function requestPaginatedItems(fetchFn, initialUrl, { headers = {}, extractItems = d => (Array.isArray(d) ? d : []), mode = 'link' } = {}) {
+  const initialOrigin = new URL(initialUrl).origin;
   const items = [];
   let nextUrl = initialUrl;
   let pages = 0;
   while (nextUrl && pages < MAX_PAGINATION_PAGES) {
     pages += 1;
+    let parsedNext;
+    try { parsedNext = new URL(nextUrl); } catch {
+      const err = new Error(`Forge returned malformed pagination link: "${nextUrl}"`);
+      err.code = 'forge-unsafe-pagination';
+      throw err;
+    }
+    if (parsedNext.origin !== initialOrigin) {
+      const err = new Error(`Refusing cross-origin forge pagination redirect (${parsedNext.origin} != ${initialOrigin}) to protect Vault credentials`);
+      err.code = 'forge-unsafe-pagination';
+      throw err;
+    }
     const { data, headers: resHeaders } = await requestJsonWithMeta(fetchFn, nextUrl, { headers });
     const batch = extractItems(data);
     if (Array.isArray(batch)) items.push(...batch);
@@ -951,7 +969,7 @@ function createAdoAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, re
       });
       return { threadId, resolved: Boolean(resolved) };
     },
-    async submitReview(repo, number, { verdict, body = '', comments = [], reviewerId = 'me', explicitBinding = null }) {
+    async submitReview(repo, number, { verdict, body = '', comments = [], reviewerId = null, explicitBinding = null }) {
       const { cred, headers } = await authContextFor(repo, explicitBinding);
       const base = buildApiBaseUrl(repo);
       const validComments = (Array.isArray(comments) ? comments : []).map(ic => {
@@ -962,8 +980,21 @@ function createAdoAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, re
         }
         return ic;
       });
+      let effectiveReviewerId = (reviewerId && reviewerId !== 'me') ? String(reviewerId) : (cred.identityId || null);
+      if (!effectiveReviewerId) {
+        const scheme = repo.scheme === 'http' ? 'http' : 'https';
+        const portPart = repo.port ? `:${repo.port}` : '';
+        const connUrl = `${scheme}://${repo.host}${portPart}/${encodeURIComponent(repo.org)}/_apis/connectionData?api-version=7.1-preview`;
+        const connData = await requestJson(fetchFn, connUrl, { headers });
+        effectiveReviewerId = connData?.authenticatedUser?.id || null;
+        if (!effectiveReviewerId) {
+          const err = new Error('Unable to resolve authenticated Azure DevOps reviewer UUID for prs.review');
+          err.code = 'forge-auth-failed';
+          throw err;
+        }
+      }
       const vote = verdict === 'approve' ? 10 : (verdict === 'request-changes' ? -10 : 0);
-      const revData = await requestJson(fetchFn, `${base}/pullrequests/${number}/reviewers/${encodeURIComponent(reviewerId)}?api-version=7.1`, {
+      const revData = await requestJson(fetchFn, `${base}/pullrequests/${number}/reviewers/${encodeURIComponent(effectiveReviewerId)}?api-version=7.1`, {
         method: 'PUT',
         headers,
         body: { vote },
@@ -1108,7 +1139,22 @@ function createGiteaAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, 
         createdAt: c.created_at || raw.updated_at,
       }],
     }));
-    const checks = (Array.isArray(statusesRaw) ? statusesRaw : []).map(s => ({
+    // Gitea returns historical commit statuses newest-first; keep only the latest status per context!
+    const latestStatusByContext = new Map();
+    for (const s of (Array.isArray(statusesRaw) ? statusesRaw : [])) {
+      const ctx = String(s.context || 'gitea-status');
+      const existing = latestStatusByContext.get(ctx);
+      if (!existing) {
+        latestStatusByContext.set(ctx, s);
+      } else {
+        const curTs = Date.parse(s.updated_at || s.created_at || '') || 0;
+        const prevTs = Date.parse(existing.updated_at || existing.created_at || '') || 0;
+        if (curTs > prevTs || (curTs === prevTs && Number(s.id || 0) > Number(existing.id || 0))) {
+          latestStatusByContext.set(ctx, s);
+        }
+      }
+    }
+    const checks = [...latestStatusByContext.values()].map(s => ({
       name: s.context || 'gitea-status',
       status: s.status || s.state || 'pending',
       required: Boolean(s.required),
@@ -1317,8 +1363,9 @@ function createGiteaAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, 
     async mergePr(repo, number, { method = 'squash', commitTitle = null, expectedHeadSha = null, explicitBinding = null }) {
       const { headers } = await authContextFor(repo, explicitBinding);
       const base = buildApiBaseUrl(repo);
+      const root = `${base}/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.repo)}`;
       const Do = method === 'squash' ? 'squash' : (method === 'rebase' ? 'rebase' : 'merge');
-      await requestJson(fetchFn, `${base}/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.repo)}/pulls/${number}/merge`, {
+      await requestJson(fetchFn, `${root}/pulls/${number}/merge`, {
         method: 'POST',
         headers,
         body: {
@@ -1328,7 +1375,12 @@ function createGiteaAdapter({ fetchFn = globalThis.fetch, accountBindings = {}, 
           delete_branch_after_merge: true,
         },
       });
-      return { merged: true, sha: expectedHeadSha || null, message: 'merged' };
+      let mergeSha = null;
+      try {
+        const afterPr = await requestJson(fetchFn, `${root}/pulls/${number}`, { headers });
+        mergeSha = afterPr?.merge_commit_sha || null;
+      } catch { /* Leave mergeSha null rather than substituting source headSha. */ }
+      return { merged: true, sha: mergeSha, message: 'merged' };
     },
   };
 }
