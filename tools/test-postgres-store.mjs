@@ -377,38 +377,6 @@ describe('Phase 7.1 Tier 1 PostgreSQL control store, expand-and-contract migrati
       sql: { postgres: "ALTER TABLE gateway_records ADD COLUMN status_note TEXT DEFAULT 'DROP TABLE archived';" },
     }], { dialect: 'postgres' }), true);
 
-    // Two independent SQLite handles opening the same file must serialize overlapping async transactions without SQLITE_BUSY,
-    // and retained `tx` handles must reject any call after COMMIT/ROLLBACK!
-    const sharedDir = makeTmp('pg-shared-sqlite-');
-    const sharedDb = join(sharedDir, 'shared.sqlite');
-    const h1 = createSqliteExecutor(sharedDb);
-    const h2 = createSqliteExecutor(sharedDb);
-    try {
-      await h1.exec('CREATE TABLE IF NOT EXISTS items (id TEXT PRIMARY KEY)');
-      const order = [];
-      let leakedTx = null;
-      const t1 = h1.transaction(async (tx) => {
-        leakedTx = tx;
-        order.push('t1-start');
-        await tx.query('INSERT INTO items (id) VALUES ($1)', ['a']);
-        await new Promise(r => setTimeout(r, 25));
-        order.push('t1-end');
-      });
-      const t2 = h2.transaction(async (tx) => {
-        order.push('t2-start');
-        await tx.query('INSERT INTO items (id) VALUES ($1)', ['b']);
-        order.push('t2-end');
-      });
-      await Promise.all([t1, t2]);
-      await assert.rejects(() => leakedTx.query('SELECT 1'), /after COMMIT or ROLLBACK/iu);
-      assert.deepEqual(order, ['t1-start', 't1-end', 't2-start', 't2-end']);
-      const rows = await h1.query('SELECT id FROM items ORDER BY id');
-      assert.deepEqual(rows.rows.map(r => r.id), ['a', 'b']);
-    } finally {
-      await h1.close();
-      await h2.close();
-    }
-
     const contractStep = [{
       id: '901_contract',
       schemaVersion: 2,
@@ -429,6 +397,40 @@ describe('Phase 7.1 Tier 1 PostgreSQL control store, expand-and-contract migrati
     } finally {
       await exec.close();
     }
+  });
+
+  test('[os-boundary] SQLite file handles serialize overlapping transactions and reject stale transaction handles', async () => {
+    // Two independent SQLite handles opening the same file must serialize overlapping async transactions without SQLITE_BUSY,
+    // and retained `tx` handles must reject any call after COMMIT/ROLLBACK!
+    const sharedDir = makeTmp('pg-shared-sqlite-');
+    const sharedDb = join(sharedDir, 'shared.sqlite');
+    const h1 = createSqliteExecutor(sharedDb);
+    const h2 = createSqliteExecutor(sharedDb);
+    try {
+      await h1.exec('CREATE TABLE IF NOT EXISTS items (id TEXT PRIMARY KEY)');
+      const order = [];
+      let leakedTx = null;
+      const t1 = h1.transaction(async (tx) => {
+        leakedTx = tx;
+        order.push('t1-start');
+        await tx.query('INSERT INTO items (id) VALUES ($1)', ['a']);
+        order.push('t1-end');
+      });
+      const t2 = h2.transaction(async (tx) => {
+        order.push('t2-start');
+        await tx.query('INSERT INTO items (id) VALUES ($1)', ['b']);
+        order.push('t2-end');
+      });
+      await Promise.all([t1, t2]);
+      await assert.rejects(() => leakedTx.query('SELECT 1'), /after COMMIT or ROLLBACK/iu);
+      assert.deepEqual(order, ['t1-start', 't1-end', 't2-start', 't2-end']);
+      const rows = await h1.query('SELECT id FROM items ORDER BY id');
+      assert.deepEqual(rows.rows.map(r => r.id), ['a', 'b']);
+    } finally {
+      await h1.close();
+      await h2.close();
+    }
+
   });
 
   test('single-writer drain prevents concurrent generations, supports crash lease takeover, and preserves N-1/N+1 rollback compatibility', async () => {

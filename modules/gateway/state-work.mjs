@@ -4,6 +4,23 @@ import { assertValidName } from './protocol.mjs';
 
 const TASK_KINDS = new Set(['task', 'ask', 'review', 'maintenance']);
 
+export function readTaskDispatch(task) {
+  const sources = [task.payload, task.metadata, task];
+  const field = (key, valid) => sources.map(source => source?.[key]).find(valid) ?? null;
+  const text = value => typeof value === 'string' && value.length > 0;
+  return {
+    autopilot: sources.some(source => source?.autopilot === true),
+    repo: field('repo', text),
+    prNumber: field('prNumber', value => Number.isSafeInteger(value) && value > 0),
+    targetRef: field('targetRef', text),
+    expectedHeadSha: field('expectedHeadSha', text),
+  };
+}
+
+export function isInteractiveRecoveryTask(task) {
+  return task.kind === 'ask' && !readTaskDispatch(task).autopilot;
+}
+
 /**
  * Queued task/ask dispatch and exactly-once handoff baton operations
  * backed by Gateway's central versioned state store.
@@ -15,6 +32,7 @@ export function createWorkRoutingOps({
   commitMutation,
   nowMs,
   currentIso,
+  isAutonomyPaused = null,
   helpers,
 }) {
   const {
@@ -26,6 +44,7 @@ export function createWorkRoutingOps({
     parseTtlSec,
     normalizeStringList,
     isLeaseLive,
+    newLeaseId,
     checkExpectedRevision,
     applyPagination,
   } = helpers;
@@ -88,6 +107,18 @@ export function createWorkRoutingOps({
     return structuredClone(rec);
   }
 
+  function assertCompatibleTaskSchema(task, taskId) {
+    if (task && task.schemaVersion !== undefined) {
+      const ver = Number(task.schemaVersion);
+      if (!Number.isInteger(ver) || ver < 1 || ver > 1) {
+        throw new StateStoreError(
+          'incompatible-schema',
+          `Task ${taskId} uses unsupported schemaVersion=${String(task.schemaVersion)} and is write-blocked pending version-aware repair`,
+        );
+      }
+    }
+  }
+
   function claimTask(taskId, {
     owner,
     machineId,
@@ -95,6 +126,7 @@ export function createWorkRoutingOps({
     ttlSec = 300,
     claimKey = null,
     expectedRevision = undefined,
+    operatorDirectedRepair = false,
   }) {
     assertWritable();
     assertValidId(taskId, 'taskId');
@@ -109,6 +141,17 @@ export function createWorkRoutingOps({
     const doc = getDoc();
     const existing = doc.tasks[taskId];
     if (!existing) throw new StateStoreError('not-found', `Task not found: ${taskId}`);
+    assertCompatibleTaskSchema(existing, taskId);
+    const autonomyPaused = doc.recoveryAutonomyPaused === true
+      || (typeof isAutonomyPaused === 'function' && Boolean(isAutonomyPaused()));
+    // Interactive operator questions (`kind === 'ask'` without autopilot) remain available during safe-start recovery!
+    const interactiveAskAllowed = isInteractiveRecoveryTask(existing);
+    if (autonomyPaused && operatorDirectedRepair !== true && !interactiveAskAllowed) {
+      throw new StateStoreError(
+        'recovery-paused',
+        `Unattended task claim for ${taskId} is blocked while Gateway is in safe-start recovery or interrupted resume transition`,
+      );
+    }
 
     const now = nowMs();
     const liveClaim = isLeaseLive(existing.claim, now);
@@ -130,7 +173,8 @@ export function createWorkRoutingOps({
     }
 
     if (existing.status !== 'queued') {
-      const reclaimable = (existing.status === 'claimed' || existing.status === 'running' || existing.status === 'waiting') && !liveClaim;
+      const repairClaimable = operatorDirectedRepair === true && existing.status === 'paused-for-recovery' && !liveClaim;
+      const reclaimable = repairClaimable || ((existing.status === 'claimed' || existing.status === 'running' || existing.status === 'waiting') && !liveClaim);
       if (!reclaimable) {
         throw new StateStoreError(
           'lease-conflict',
@@ -142,7 +186,7 @@ export function createWorkRoutingOps({
 
     const nowIso = new Date(now).toISOString();
     const lease = {
-      leaseId: `lease-${randomUUID().slice(0, 12)}`,
+      leaseId: newLeaseId(),
       owner: normOwner,
       machineId,
       sessionId: normSession,
@@ -169,6 +213,7 @@ export function createWorkRoutingOps({
     const doc = getDoc();
     const existing = doc.tasks[taskId];
     if (!existing) throw new StateStoreError('not-found', `Task not found: ${taskId}`);
+    assertCompatibleTaskSchema(existing, taskId);
     if (!existing.claim || existing.claim.leaseId !== leaseId) {
       throw new StateStoreError('lease-conflict', `Task ${taskId} lease mismatch`);
     }
@@ -198,6 +243,7 @@ export function createWorkRoutingOps({
     const doc = getDoc();
     const existing = doc.tasks[taskId];
     if (!existing) throw new StateStoreError('not-found', `Task not found: ${taskId}`);
+    assertCompatibleTaskSchema(existing, taskId);
     if (!['claimed', 'running', 'waiting'].includes(existing.status)) {
       throw new StateStoreError('conflict', `Task ${taskId} is not active (status="${existing.status}")`);
     }
@@ -223,6 +269,7 @@ export function createWorkRoutingOps({
     const doc = getDoc();
     const existing = doc.tasks[taskId];
     if (!existing) throw new StateStoreError('not-found', `Task not found: ${taskId}`);
+    assertCompatibleTaskSchema(existing, taskId);
     if (['completed', 'failed', 'cancelled'].includes(existing.status)) {
       throw new StateStoreError('conflict', `Task ${taskId} is already terminal (status="${existing.status}")`);
     }
