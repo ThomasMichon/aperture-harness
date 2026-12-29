@@ -465,7 +465,7 @@ A fresh Gateway Hub starts with `Machines` online but `AHP Hosts: 0`, `Repo Sour
 - If you supply an `idempotencyKey` to `routines.startOccurrence`, reuse it only for the same routine and slot. The Hub rejects that key for any other occurrence.
 - Define `exitCriteria` with a unique `id` (or `kind`) for each check. A trusted producer calls `routines.evaluateOccurrence` with `occurrenceId`, `executionRevision`, `artifactRevision`, and evidence such as `{"evidenceId":"check-run-42","checks":{"required-checks":"passed"}}`. Check states are `passed`, `failed`, `pending`, and `unavailable`. Reuse the same `evidenceId` when redelivering an observation. Send a new ID for a new upstream observation, even if its check states have not changed. If the Hub returns `backoff`, wait until the occurrence's `nextBackoffAt` before resending.
 - Review progress in **Slow-Chat Inbox → Automated / Routines**. Actionable exceptions and Steering Cards appear in **Operator Inbox**. Submit a Steering Card response to save it and proceed to the next pending card.
-- Once a routine passes, the Hub confirms session closure before releasing ownership claims. If claims still need settlement, the Operator Inbox keeps an exception separate from the verified deliverable. Settle or transfer those claims. The Hub retries closure without rerunning the work.
+- Passing evidence cancels remediation that has not been delivered. The Hub confirms session closure before releasing ownership claims. If closure fails, the Operator Inbox shows the session and error until closure succeeds. Settle or transfer claims if the exception requests it. The Hub retries closure without rerunning the work.
 
 ### 8.4 Back Up and Restore Routine State
 

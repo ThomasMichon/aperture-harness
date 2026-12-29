@@ -231,6 +231,11 @@ async function installInboxFixture(page) {
       doc: { prompt: 'How should this work proceed?', actions: [{ id: 'plan', label: 'Make a plan', requiresText: true }] } },
     { itemId: 'steer-second', cardId: 'card-second', kind: 'steering-card', title: 'Confirm timing', statusChip: 'Needs answer', priority: 85, doc: {} },
   ];
+  const exception = {
+    itemId: 'routine-exception', kind: 'routine-exception', title: 'Routine custody needs settlement', statusChip: 'Needs action',
+    priority: 90, escalated: true, doc: { detail: 'Transfer claim check-output before closing.', sessionId: 'worker-checks' },
+  };
+  let snapshotRev = 4;
   const oldRequest = Promise.withResolvers();
   const oldResponse = Promise.withResolvers();
   const oldDelivered = Promise.withResolvers();
@@ -254,16 +259,17 @@ async function installInboxFixture(page) {
       } else if (params.cursor) {
         pageRequest.resolve();
         await finishPage.promise;
-        result = { items: [item('next-page', 'Next Inbox page')], snapshotRev: 4, nextCursor: null };
+        result = { items: [item('next-page', 'Next Inbox page')], snapshotRev, nextCursor: null };
       } else {
-        result = { items: cards, snapshotRev: 4, nextCursor: 'next' };
+        result = { items: [...cards, exception], snapshotRev, nextCursor: 'next' };
       }
     } else if (op === 'inbox.answerSteeringCard') {
       if (params.text !== 'Proceed tomorrow') error = 'Answer was rejected';
       else result = { cardId: params.cardId };
     } else if (op === 'inbox.advanceSteeringTriage') {
       cards.shift();
-      result = { snapshotRev: 4, nextCard: cards[0] };
+      result = { snapshotRev: ++snapshotRev, nextCard: cards[0] };
+      snapshotRev++; // A separate Inbox update lands before the refreshed first page.
     }
     await route.fulfill({ json: error ? { ok: false, message: error } : { ok: true, result } });
     if (params.lens === 'global-agenda') oldDelivered.resolve();
@@ -428,6 +434,8 @@ async function main() {
           const inbox = await installInboxFixture(page);
           await page.click('#tab-inbox');
           await page.waitForSelector('#view-inbox .steering-response');
+          await page.getByText('Transfer claim check-output before closing.').waitFor();
+          await page.getByText('Session: worker-checks').waitFor();
           report.push(await auditPage(page, `${bName}/${vp.name}/inbox-steering`));
           if (shotDir && (vp.name === '1280x800' || vp.name === '390x844')) {
             await page.screenshot({ path: join(shotDir, `${bName}-${vp.name}-inbox.png`) });
@@ -443,6 +451,11 @@ async function main() {
             await page.getByText('Review next steps').waitFor({ state: 'detached' });
             await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === 'Steering response');
             assert.deepEqual(inbox.calls.find(c => c.op === 'inbox.advanceSteeringTriage')?.params, { answeredCardId: 'card-first' });
+            assert.equal(await page.locator('#inbox-snapshot-rev').textContent(), 'rev 6');
+            await page.locator('#view-inbox textarea').fill('Proceed tomorrow');
+            await page.getByRole('button', { name: 'Submit Response' }).click();
+            await page.getByText('Confirm timing').waitFor({ state: 'detached' });
+            await page.waitForFunction(() => document.activeElement?.id === 'btn-inbox-reload');
 
             await page.click('#btn-inbox-more');
             await inbox.pageRequest.promise;

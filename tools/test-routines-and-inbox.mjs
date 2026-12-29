@@ -40,9 +40,106 @@ describe('Routine and Inbox regression cases', () => {
       assert.equal(replay.deduplicated, true);
       assert.equal(replay.occurrence.occurrenceId, first.occurrence.occurrenceId);
       await assert.rejects(store.startOccurrence({
+        ...params, idempotencyKey: 'unused-alias', spawnFreshSessionFn: mustNotSpawn,
+      }), { code: 'conflict' });
+      const slotOnly = await store.startOccurrence({ routineId, scheduleSlotKey: params.scheduleSlotKey, spawnFreshSessionFn: mustNotSpawn });
+      assert.equal(slotOnly.occurrence.occurrenceId, first.occurrence.occurrenceId);
+      await assert.rejects(store.startOccurrence({
         ...params, scheduleSlotKey: 'second-slot', spawnFreshSessionFn: mustNotSpawn,
       }), { code: 'conflict' });
       assert.equal(store.getOccurrence(deriveLogicalOccurrenceId(routineId, 'second-slot')), null);
+      const second = await store.startOccurrence({
+        ...params, idempotencyKey: 'unused-alias', scheduleSlotKey: 'second-slot', spawnFreshSessionFn: () => ({ sessionId: 'second-worker' }),
+      });
+      assert.notEqual(second.occurrence.occurrenceId, first.occurrence.occurrenceId);
+    } finally {
+      store.close();
+    }
+  });
+
+  test('known pre-creation failures on retries never reserve active capacity', async () => {
+    let now = Date.UTC(2026, 0, 1);
+    const store = openRoutinesAndInboxStore(':memory:', { nowMs: () => now });
+    try {
+      const routine = store.registerRoutine({ routineId: 'fixed-capacity', title: 'Routine with only one worker' });
+      const spawnFreshSessionFn = () => { throw Object.assign(new Error('Host became unavailable'), { beforeSessionCreate: true }); };
+      const options = { routineId: routine.routineId, scheduleSlotKey: 'unavailable-slot', spawnFreshSessionFn, recoverStart: true };
+      const id = deriveLogicalOccurrenceId(routine.routineId, options.scheduleSlotKey);
+      for (let i = 0; i < 2; i++) {
+        await assert.rejects(store.startOccurrence(options), /Host became unavailable/u);
+        assert.equal(store.getOccurrence(id).state, 'start-failed');
+        assert.equal(store.getOccurrence(id).startUnconfirmed, false);
+        now += 5_000;
+      }
+      const next = await start(store, routine, 'next-slot');
+      assert.equal(next.occurrence.state, 'running');
+    } finally {
+      store.close();
+    }
+  });
+
+  test('fresh evidence can supersede failed delivery without overlapping remediation and a pass cancels the retry', async () => {
+    let now = Date.UTC(2026, 0, 1);
+    const store = openRoutinesAndInboxStore(':memory:', { nowMs: () => now });
+    try {
+      const routine = store.registerRoutine({
+        routineId: 'pending-retry', title: 'Follow fresh evidence', maxRemediationAttempts: 2, remediationBackoffMs: 2_000,
+      });
+      const { occurrence } = await start(store, routine, 'first');
+      let sends = 0;
+      const failed = await store.evaluateOccurrence({
+        ...makeEvidence(occurrence, { observed: 'fail-1' }), evaluateFn: () => 'fail',
+        dispatchRemediationFn: () => { sends++; throw new Error('Host unavailable'); },
+      });
+      assert.equal(failed.remediationPending, true);
+      const laterFailure = await store.evaluateOccurrence({
+        ...makeEvidence(occurrence, { observed: 'fail-2' }), evaluateFn: () => 'fail',
+        dispatchRemediationFn: () => assert.fail('Must observe the pending delivery deadline'),
+      });
+      assert.equal(laterFailure.evaluated, true);
+      assert.equal(laterFailure.remediationPending, true);
+      assert.equal(laterFailure.occurrence.remediationAttempts, 1);
+      const pass = await store.evaluateOccurrence({
+        ...makeEvidence(occurrence, { observed: 'pass-3' }), evaluateFn: () => 'pass',
+        dispatchRemediationFn: () => assert.fail('Passing evidence must not dispatch obsolete work'),
+      });
+      assert.equal(pass.occurrence.state, 'completed');
+      assert.equal(pass.remediationPending, false);
+      now += 5_000;
+      const tick = await store.tick({ dispatchRemediationFn: () => { sends++; return { ok: true }; } });
+      assert.equal(tick.remediationsDispatched, 0);
+      assert.equal(sends, 1);
+    } finally {
+      store.close();
+    }
+  });
+
+  test('retirement failures keep one actionable exception and preserve extension data on reprojection', async () => {
+    let now = Date.UTC(2026, 0, 1);
+    const store = openRoutinesAndInboxStore(':memory:', { nowMs: () => now });
+    try {
+      const routine = store.registerRoutine({ routineId: 'retire-session', title: 'Verify and retire' });
+      const { occurrence } = await start(store, routine, 'first');
+      const failClose = () => { throw Object.assign(new Error('Host no longer reachable'), { code: 'host-unreachable' }); };
+      await store.evaluateOccurrence({ ...makeEvidence(occurrence, { passed: true }), evaluateFn: () => 'pass', retireSessionFn: failClose });
+      const pending = store.queryInbox().items;
+      assert.equal(pending.length, 1);
+      assert.equal(pending[0].doc.sessionId, occurrence.sessionId);
+      assert.equal(pending[0].doc.detail, 'Host no longer reachable');
+      assert.equal(pending[0].doc.retireError, 'host-unreachable');
+      const extension = { futureData: { handoff: 'example' } };
+      store.upsertInboxItem({ ...pending[0], doc: { ...pending[0].doc, ...extension, custodyIssue: 'Stale projection detail' } });
+      now += 30_000;
+      await store.tick({ retireSessionFn: failClose });
+      const retry = store.queryInbox().items;
+      assert.equal(retry.length, 1);
+      assert.equal(retry[0].itemId, pending[0].itemId);
+      assert.deepEqual(retry[0].doc.futureData, extension.futureData);
+      assert.equal(Object.hasOwn(retry[0].doc, 'custodyIssue'), false);
+      now += 30_000;
+      await store.tick({ retireSessionFn: () => ({ ok: true }) });
+      assert.deepEqual(store.queryInbox().items, []);
+      assert.equal(store.queryInbox({ lens: 'automated-routines' }).items[0].statusChip, 'Completed');
     } finally {
       store.close();
     }

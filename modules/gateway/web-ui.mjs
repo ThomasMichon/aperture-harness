@@ -248,6 +248,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
     .steering-response { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; max-width: 36rem; margin-top: 6px; }
     .steering-response select, .steering-response textarea { width: 100%; min-width: 0; }
     .steering-response button { justify-self: start; }
+    .inbox-exception-detail { white-space: pre-wrap; overflow-wrap: anywhere; }
 
     /* Design A: Spatial Machine Swimlanes */
     .topo-lanes { position: relative; z-index: 3; display: flex; gap: 28px; align-items: flex-start; min-height: 460px; flex-wrap: nowrap; }
@@ -658,8 +659,12 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       const top = el('div', '', 'ep-top');
       top.append(el('span', item.title), el('span', item.statusChip, 'pill ' + (item.escalated ? 'bad' : 'ok')));
       row.append(top, el('div', item.kind + ' · priority ' + item.priority, 'ep-sub'));
-      if (item.kind !== 'steering-card' || !item.cardId) return row;
       const doc = item.doc || {};
+      if (item.kind === 'routine-exception') {
+        if (typeof doc.detail === 'string' && doc.detail) row.append(el('div', doc.detail, 'inbox-exception-detail'));
+        if (typeof doc.sessionId === 'string' && doc.sessionId) row.append(el('div', 'Session: ' + doc.sessionId, 'ep-sub'));
+      }
+      if (item.kind !== 'steering-card' || !item.cardId) return row;
       const form = el('form', '', 'steering-response');
       const actions = Array.isArray(doc.actions) ? doc.actions.filter(a => a && typeof a.id === 'string') : [];
       const select = el('select');
@@ -701,8 +706,8 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
         status.textContent = '';
         try {
           await rpc('inbox.answerSteeringCard', { cardId: item.cardId, text: text.value, ...(select.value ? { actionId: select.value } : {}) });
-          const triage = await rpc('inbox.advanceSteeringTriage', { answeredCardId: item.cardId });
-          if (activeTab === 'inbox' && activeLens === 'operator-inbox') await loadInboxPage(true, triage);
+          await rpc('inbox.advanceSteeringTriage', { answeredCardId: item.cardId });
+          if (activeTab === 'inbox' && activeLens === 'operator-inbox') await loadInboxPage(true, true);
         } catch (err) {
           status.textContent = 'Could not submit or advance: ' + err.message;
         } finally {
@@ -713,7 +718,7 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       return row;
     }
 
-    async function loadInboxPage(reset = true, triage = null) {
+    async function loadInboxPage(reset = true, restoreSteeringFocus = false) {
       const listEl = document.getElementById('inbox-list');
       const revEl = document.getElementById('inbox-snapshot-rev');
       const moreBtn = document.getElementById('btn-inbox-more');
@@ -737,22 +742,20 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
           bannerEl.style.display = 'block';
           if (!reset) {
             bannerEl.textContent = 'Inbox changed. Reloading…';
-            return await loadInboxPage(true, triage);
+            return await loadInboxPage(true, restoreSteeringFocus);
           }
           bannerEl.textContent = 'Reload the Inbox to get the current snapshot.';
           return;
         }
         bannerEl.style.display = 'none';
         revEl.textContent = 'rev ' + res.snapshotRev;
-        const nextCard = triage && triage.snapshotRev === res.snapshotRev ? triage.nextCard : null;
-        if (reset && !res.items.length && !nextCard) listEl.append(el('div', 'No items in this lens.', 'ep-sub'));
-        for (const item of nextCard ? [nextCard, ...res.items] : res.items) {
+        if (reset && !res.items.length) listEl.append(el('div', 'No items in this lens.', 'ep-sub'));
+        for (const item of res.items) {
           if (renderedInboxItems.has(item.itemId)) continue;
           const row = renderInboxItem(item);
           renderedInboxItems.set(item.itemId, row);
           listEl.append(row);
         }
-        if (nextCard) renderedInboxItems.get(nextCard.itemId)?.querySelector('select, textarea')?.focus();
         inboxCursor = res.nextCursor;
         moreBtn.style.display = inboxCursor ? 'inline-block' : 'none';
       } catch (err) {
@@ -763,6 +766,10 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
         if (isCurrent()) {
           inboxLoading = false;
           moreBtn.disabled = false;
+          if (restoreSteeringFocus) {
+            (listEl.querySelector('.steering-response select, .steering-response textarea')
+              || document.getElementById('btn-inbox-reload')).focus();
+          }
         }
       }
     }

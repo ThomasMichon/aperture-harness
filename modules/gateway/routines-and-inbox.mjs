@@ -539,6 +539,12 @@ export function openRoutinesAndInboxStore(dbPath, {
         JSON.stringify(occ), occ.updatedAt, occ.occurrenceId);
   }
 
+  function upsertOccurrenceProjection({ itemId, doc, ...item }) {
+    const previous = db.prepare('SELECT doc_json FROM inbox_items WHERE item_id = ?').get(itemId);
+    const existingDoc = previous ? JSON.parse(previous.doc_json) : {};
+    upsertInboxItemInternal({ ...item, itemId, doc: { ...existingDoc, ...doc } });
+  }
+
   function projectOccurrence(occ, routine) {
     const status = {
       starting: 'Starting', 'start-failed': 'Could not start',
@@ -546,29 +552,40 @@ export function openRoutinesAndInboxStore(dbPath, {
       completed: 'Completed', escalated: 'Escalated',
     };
     const custodyUnresolved = occ.state === 'completed' && Boolean(occ.custodyIssue);
-    upsertInboxItemInternal({
+    const retirementFailed = occ.state === 'completed' && !occ.sessionRetiredAt && Boolean(occ.retireError);
+    const retirementDetail = retirementFailed
+      ? [...new Set([occ.custodyIssue, occ.retireErrorDetail || `Session closure failed (${occ.retireError}).`].filter(Boolean))].join('\n')
+      : undefined;
+    const retirementFields = {
+      custodyIssue: custodyUnresolved ? occ.custodyIssue : undefined,
+      retireError: retirementFailed ? occ.retireError : undefined,
+    };
+    upsertOccurrenceProjection({
       itemId: `occ:${occ.occurrenceId}`, lens: 'automated-routines',
       kind: 'routine-occurrence', priority: 30, title: `${routine.title} (${occ.scheduleSlotKey})`,
       statusChip: custodyUnresolved ? 'Deliverable verified · custody unresolved'
-        : occ.startUnconfirmed ? 'Start not confirmed' : status[occ.state] ?? occ.state,
+        : retirementFailed ? 'Deliverable verified · session close failed'
+          : occ.startUnconfirmed ? 'Start not confirmed' : status[occ.state] ?? occ.state,
       threadId: routine.sourceThreadId, routineId: occ.routineId,
       doc: { occurrenceId: occ.occurrenceId, sessionId: occ.sessionId, state: occ.state, verdict: occ.lastVerdict,
-        detail: occ.lastVerdictDetail, ...(custodyUnresolved ? { custodyIssue: occ.custodyIssue } : {}) },
+        detail: retirementDetail ?? occ.lastVerdictDetail, ...retirementFields },
       nowIso: occ.updatedAt,
     });
     const itemId = `esc:${occ.occurrenceId}`;
-    if (occ.state !== 'escalated' && !custodyUnresolved) {
+    if (occ.state !== 'escalated' && !retirementFailed && !custodyUnresolved) {
       if (db.prepare('DELETE FROM inbox_items WHERE item_id = ?').run(itemId).changes) bumpInboxSnapshotRev();
       return;
     }
-    upsertInboxItemInternal({
+    upsertOccurrenceProjection({
       itemId, lens: 'operator-inbox', kind: 'routine-exception', priority: 90, escalated: true,
       title: custodyUnresolved ? `Routine custody needs settlement: ${routine.title} (${occ.scheduleSlotKey})`
-        : `Routine exception (${occ.lastVerdict}): ${routine.title}`,
-      statusChip: custodyUnresolved ? 'Settle or transfer ownership claims' : `${occ.lastVerdict} · ${occ.lastVerdictDetail || 'action required'}`.slice(0, 120),
+        : retirementFailed ? `Routine session could not close: ${routine.title} (${occ.scheduleSlotKey})`
+          : `Routine exception (${occ.lastVerdict}): ${routine.title}`,
+      statusChip: custodyUnresolved ? 'Settle or transfer ownership claims'
+        : retirementFailed ? 'Session closure will retry' : `${occ.lastVerdict} · ${occ.lastVerdictDetail || 'action required'}`.slice(0, 120),
       threadId: routine.sourceThreadId, routineId: occ.routineId,
-      doc: { occurrenceId: occ.occurrenceId, sessionId: occ.sessionId, verdict: occ.lastVerdict,
-        detail: custodyUnresolved ? occ.custodyIssue : occ.lastVerdictDetail, nextBackoffAt: occ.nextBackoffAt },
+      doc: { occurrenceId: occ.occurrenceId, sessionId: occ.sessionId, state: occ.state, verdict: occ.lastVerdict,
+        detail: retirementDetail ?? occ.custodyIssue ?? occ.lastVerdictDetail, nextBackoffAt: occ.nextBackoffAt, ...retirementFields },
       nowIso: occ.updatedAt,
     });
   }
@@ -587,14 +604,19 @@ export function openRoutinesAndInboxStore(dbPath, {
     return transaction(() => {
       const routine = getRoutine(routineId);
       if (!routine) throw makeError('not-found', `Routine not found: ${routineId}`);
-      const bound = db.prepare('SELECT occurrence_id FROM routine_occurrences WHERE idempotency_key = ?').get(idemKey);
-      if (bound && bound.occurrence_id !== occurrenceId) {
-        throw makeError('conflict', 'Occurrence idempotency key already belongs to a different occurrence');
-      }
       const existing = getOccurrence(occurrenceId);
+      if (idempotencyKey != null || !existing) {
+        const bound = db.prepare('SELECT occurrence_id FROM routine_occurrences WHERE idempotency_key = ?').get(idemKey);
+        if (bound && bound.occurrence_id !== occurrenceId) {
+          throw makeError('conflict', 'Occurrence idempotency key already belongs to a different occurrence');
+        }
+      }
       const now = nowMs();
       if (existing) {
         authorizeStart?.(existing, routine);
+        if (idempotencyKey != null && existing.idempotencyKey !== idemKey) {
+          throw makeError('conflict', 'Occurrence already has a different idempotency key');
+        }
         const retryable = existing.state === 'start-failed' || (recoverStart && existing.state === 'starting');
         if (queueOnly || !retryable || (existing.startRetryAt ?? 0) > now) return { existing };
       }
@@ -615,8 +637,8 @@ export function openRoutinesAndInboxStore(dbPath, {
         exitCriteria: routine.exitCriteria, instructions: routine.instructions, assignmentTitle: routine.title,
       };
       occ.hostId = existing?.hostId ?? selectHost?.(routine) ?? null;
-      occ.state = 'starting';
       occ.startUnconfirmed = existing?.state === 'starting' && !existing.startQueued;
+      occ.state = 'starting';
       occ.startQueued = queueOnly;
       occ.startToken = queueOnly ? null : randomUUID();
       occ.startRetryAt = queueOnly ? now : now + 30_000;
@@ -697,6 +719,7 @@ export function openRoutinesAndInboxStore(dbPath, {
     const evidenceKey = [id, Number(executionRevision), Number(artifactRevision), evidenceDigest];
     const seenEvidence = db.prepare(`SELECT 1 FROM occurrence_evidence WHERE occurrence_id = ?
       AND execution_revision = ? AND artifact_revision = ? AND digest IN (?, ?)`);
+    const hasPendingRemediation = db.prepare('SELECT 1 FROM routine_remediation WHERE occurrence_id = ? AND dispatched = 0');
     const noChange = (reason, occurrence) => ({ evaluated: false, reason, occurrence, remediationDispatched: false });
     function check(occ) {
       if (!occ) throw makeError('not-found', `Routine occurrence not found: ${id}`);
@@ -706,8 +729,8 @@ export function openRoutinesAndInboxStore(dbPath, {
       if (seenEvidence.get(...evidenceKey, legacyDigest)) {
         return 'no-new-evidence';
       }
-      if (occ.nextBackoffAt && nowMs() < Date.parse(occ.nextBackoffAt)) return 'backoff';
-      if (db.prepare('SELECT 1 FROM routine_remediation WHERE occurrence_id = ? AND dispatched = 0').get(id)) return 'remediation-pending';
+      // A pending send must not prevent newer evidence from making it unnecessary.
+      if (occ.nextBackoffAt && nowMs() < Date.parse(occ.nextBackoffAt) && !hasPendingRemediation.get(id)) return 'backoff';
       return null;
     }
 
@@ -716,7 +739,7 @@ export function openRoutinesAndInboxStore(dbPath, {
       const reason = check(before);
       if (reason) {
         const reply = noChange(reason, before);
-        if (reason === 'no-new-evidence' || reason === 'remediation-pending') {
+        if (reason === 'no-new-evidence') {
           Object.assign(reply, await dispatchPending(id, dispatchRemediationFn));
         }
         if (reason === 'completed') {
@@ -739,11 +762,14 @@ export function openRoutinesAndInboxStore(dbPath, {
         const routine = getRoutine(occ.routineId);
         const { maxAttempts, backoffMs, cannotVerifyBackoffMs } = routine.remediationPolicy;
         const now = nowMs();
-        const enqueue = verdict === 'fail' && occ.remediationAttempts < maxAttempts;
-        const state = verdict === 'pass' ? 'completed' : verdict === 'not-yet' ? 'awaiting-eval' : enqueue ? 'running' : 'escalated';
+        const pending = Boolean(hasPendingRemediation.get(id));
+        const enqueue = verdict === 'fail' && !pending && occ.remediationAttempts < maxAttempts;
+        const state = verdict === 'pass' ? 'completed' : verdict === 'not-yet' ? 'awaiting-eval'
+          : verdict === 'fail' && (enqueue || pending) ? 'running' : 'escalated';
         const attempt = occ.remediationAttempts + (enqueue ? 1 : 0);
         const delay = enqueue ? backoffMs * attempt : verdict === 'cannot-verify' ? cannotVerifyBackoffMs : 0;
-        const nextBackoffAt = delay ? new Date(now + delay).toISOString() : null;
+        const nextBackoffAt = delay ? new Date(now + delay).toISOString()
+          : pending && verdict !== 'pass' ? occ.nextBackoffAt : null;
         const escalatedToInbox = state === 'escalated' && !occ.escalatedToInbox;
         const updated = {
           ...occ, state, remediationAttempts: attempt, lastEvidenceDigest: evidenceDigest,
@@ -751,7 +777,9 @@ export function openRoutinesAndInboxStore(dbPath, {
           escalatedToInbox: state === 'escalated', updatedAt: new Date(now).toISOString(),
         };
         db.prepare('INSERT INTO occurrence_evidence VALUES (?, ?, ?, ?)').run(...evidenceKey);
-        if (enqueue) {
+        if (verdict === 'pass') {
+          db.prepare('DELETE FROM routine_remediation WHERE occurrence_id = ? AND dispatched = 0').run(id);
+        } else if (enqueue) {
           const dispatch = {
             routineId: occ.routineId, occurrenceId: id, hostId: occ.hostId,
             executionRevision: occ.executionRevision, artifactRevision: occ.artifactRevision,
@@ -763,10 +791,11 @@ export function openRoutinesAndInboxStore(dbPath, {
         updateOccurrence(updated);
         updateRoutineState(routine, state === 'completed' ? 'idle' : state, updated.updatedAt);
         projectOccurrence(updated, routine);
-        return { evaluated: true, verdict, occurrence: updated, remediationDispatched: false, escalatedToInbox, nextBackoffAt };
+        return { evaluated: true, verdict, occurrence: updated, remediationDispatched: false,
+          remediationPending: verdict !== 'pass' && (pending || enqueue), escalatedToInbox, nextBackoffAt };
       });
       if (result.evaluated) {
-        Object.assign(result, await dispatchPending(id, dispatchRemediationFn));
+        if (result.verdict === 'fail') Object.assign(result, await dispatchPending(id, dispatchRemediationFn));
         if (result.verdict === 'pass') await retireCompletedSession(id, retireSessionFn);
         result.occurrence = getOccurrence(id);
         result.nextBackoffAt = result.occurrence.nextBackoffAt;
@@ -793,21 +822,25 @@ export function openRoutinesAndInboxStore(dbPath, {
       const ack = await dispatch(job);
       if (ack === false || ack?.ok === false) throw makeError('dispatch-rejected', 'Remediation was not acknowledged');
     } catch (err) {
-      transaction(() => {
-        db.prepare('UPDATE routine_remediation SET due_at = ? WHERE occurrence_id = ? AND attempt = ? AND dispatched = 0 AND due_at = ?')
-          .run(nowMs() + job.backoffMs, id, row.attempt, row.lease);
-      });
-      emit('routine.remediation.pending', { occurrenceId: id, attempt: row.attempt, code: err.code || 'dispatch-failed' });
-      return { remediationPending: true, remediationDispatched: false };
+      const retry = transaction(() => db.prepare(`UPDATE routine_remediation SET due_at = ?
+        WHERE occurrence_id = ? AND attempt = ? AND dispatched = 0 AND due_at = ?`)
+        .run(nowMs() + job.backoffMs, id, row.attempt, row.lease).changes);
+      if (retry) emit('routine.remediation.pending', { occurrenceId: id, attempt: row.attempt, code: err?.code || 'dispatch-failed' });
+      return { remediationPending: Boolean(retry || pendingRemediation(id)), remediationDispatched: false };
     }
-    transaction(() => {
+    const acknowledged = transaction(() => {
       if (!db.prepare('UPDATE routine_remediation SET dispatched = 1 WHERE occurrence_id = ? AND attempt = ? AND dispatched = 0')
-        .run(id, row.attempt).changes) return;
+        .run(id, row.attempt).changes) return false;
       const occ = getOccurrence(id);
       occ.nextBackoffAt = new Date(nowMs() + job.backoffMs).toISOString();
       updateOccurrence(occ);
+      return true;
     });
-    return { remediationPending: false, remediationDispatched: true };
+    return { remediationPending: !acknowledged && pendingRemediation(id), remediationDispatched: acknowledged };
+  }
+
+  function pendingRemediation(id) {
+    return Boolean(db.prepare('SELECT 1 FROM routine_remediation WHERE occurrence_id = ? AND dispatched = 0').get(id));
   }
 
   async function retireCompletedSession(id, retire) {
@@ -821,19 +854,24 @@ export function openRoutinesAndInboxStore(dbPath, {
     });
     if (!claim) return;
     let failure = null;
+    let failureDetail = null;
     let custodyIssue;
     try {
       const ack = await retire(claim);
-      if (ack === false || ack?.ok === false) throw makeError('host-close-unconfirmed', 'Closure was not acknowledged');
+      if (ack === false || ack?.ok === false) {
+        throw makeError(ack?.code || 'host-close-unconfirmed', ack?.message || 'Closure was not acknowledged');
+      }
     } catch (err) {
-      failure = err.code || 'session-close-failed';
-      if (failure === 'requires-settlement') custodyIssue = String(err.message || 'Settle or transfer ownership claims before closing the session.').slice(0, 2000);
+      failure = err?.code || 'session-close-failed';
+      failureDetail = String(err?.message || err || 'Closure failed').slice(0, 2000);
+      if (failure === 'requires-settlement') custodyIssue = failureDetail;
     }
     transaction(() => {
       const occ = getOccurrence(id);
       if (occ.retireRetryAt !== claim.retireRetryAt) return;
       occ.retireRetryAt = failure ? nowMs() + 30_000 : null;
       occ.retireError = failure;
+      occ.retireErrorDetail = failureDetail;
       occ.custodyIssue = failure ? custodyIssue ?? occ.custodyIssue ?? null : null;
       if (!failure) occ.sessionRetiredAt = currentIso();
       occ.updatedAt = currentIso();
