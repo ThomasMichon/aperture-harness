@@ -291,7 +291,7 @@ async function main() {
                       id: 'turn-1',
                       userMessage: { text: 'Inspect the attached worktree and verify responsive alignment.' },
                       responseParts: [
-                        { type: 'text', text: 'Worktree attached and verified cleanly across desktop and mobile viewports.' },
+                        { kind: 'markdown', content: 'Worktree attached and verified cleanly across desktop and mobile viewports.' },
                       ],
                     },
                   ],
@@ -355,6 +355,7 @@ async function main() {
           await page.locator('.session-card').first().click();
           await page.waitForSelector('#chat-shell.active');
           await page.waitForSelector('#btn-chat-send:not([disabled])');
+          await page.waitForSelector('#chat-transcript .msg.assistant');
           report.push(await auditPage(page, `${bName}/${vp.name}/workbench-chat-active`));
           if (shotDir && (vp.name === '1280x800' || vp.name === '390x844')) {
             await page.screenshot({ path: join(shotDir, `${bName}-${vp.name}-chat.png`) });
