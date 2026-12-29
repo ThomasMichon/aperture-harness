@@ -54,6 +54,8 @@ export function createGatewayHub({
   writeBrokerPath = null,
   executeBrokerWrite = null,
   providerExecutors = null,
+  verifyHostRelease = null,
+  requireAuthorityActivation = false,
 } = {}) {
   if (typeof verifyAuth !== 'function') {
     throw new Error('createGatewayHub requires a pluggable verifyAuth callback');
@@ -104,12 +106,14 @@ export function createGatewayHub({
       throw err;
     }
   };
-  const isStateRestricted = () => Boolean(activeStateStore?.standby || activeStateStore?.readOnly);
+  let retiring = false;
+  let authorityReady = !requireAuthorityActivation;
+  const isStateRestricted = () => Boolean(retiring || activeStateStore?.standby || activeStateStore?.readOnly);
   let authorityTransitionError = null;
   // Defer opening file-backed fence/broker handles while in standby or read-only mode so a promoted
   // successor Hub opens them at the latest persisted incarnation and read-only Hubs never mutate them!
-  let activeResourceFence = resourceFence || (resourceFencePath && !isStateRestricted() ? safeOpenAuthorityDb('resource-fence', openResourceFence, resourceFencePath) : null);
-  let activeWriteBroker = writeBroker || (writeBrokerPath && !isStateRestricted() ? safeOpenAuthorityDb('write-broker', openWriteBroker, writeBrokerPath) : null);
+  let activeResourceFence = resourceFence || (resourceFencePath && authorityReady && !isStateRestricted() ? safeOpenAuthorityDb('resource-fence', openResourceFence, resourceFencePath) : null);
+  let activeWriteBroker = writeBroker || (writeBrokerPath && authorityReady && !isStateRestricted() ? safeOpenAuthorityDb('write-broker', openWriteBroker, writeBrokerPath) : null);
 
   const isAuthorityAligned = () => {
     if (activeResourceFence && activeWriteBroker) {
@@ -118,6 +122,7 @@ export function createGatewayHub({
     return true;
   };
   const isAuthorityRestricted = () => isStateRestricted()
+    || !authorityReady
     || Boolean(authorityTransitionError)
     || authoritySchemaWarnings.length > 0
     || !isAuthorityAligned();
@@ -396,6 +401,7 @@ export function createGatewayHub({
     hasBrokerExecutor: (operation) => typeof executeBrokerWrite === 'function'
       || Boolean(providerExecutors && typeof providerExecutors === 'object' && typeof providerExecutors[operation] === 'function'),
     executeBrokerWrite: runBrokerProviderWrite,
+    verifyHostRelease,
   }) : null;
 
   function reportStateError(err, ctx) {
@@ -1162,8 +1168,20 @@ export function createGatewayHub({
     });
   }
 
+  const activeHttpRequests = new Set();
+  function refuseLateAuthorityAdmission(res) {
+    if (!isAuthorityRestricted()) return false;
+    res.writeHead(503, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify({ ok: false, code: 'authority-unavailable' }));
+    return true;
+  }
   const requestHandler = (req, res) => {
-    Promise.resolve((async () => {
+    const run = (async () => {
+      if (retiring) {
+        res.writeHead(503, { Connection: 'close' });
+        res.end('Gateway is shutting down');
+        return;
+      }
       const reqPath = (req.url || '/').split('?')[0];
       if (reqPath === '/healthz') {
         res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
@@ -1246,6 +1264,7 @@ export function createGatewayHub({
           res.end(JSON.stringify({ ok: false, code: 'invalid-json', message: err.message }));
           return;
         }
+        if (refuseLateAuthorityAdmission(res)) return;
         const mId = typeof body?.machineId === 'string' ? body.machineId.trim().toLowerCase() : '';
         if (!mId) {
           res.writeHead(400, { 'Content-Type': 'application/json' });
@@ -1270,7 +1289,7 @@ export function createGatewayHub({
             machineId: mId,
             custodyEntries: Array.isArray(body.custodyEntries) ? body.custodyEntries : [],
             releasedKeys: Array.isArray(body.releasedKeys) ? body.releasedKeys : [],
-          });
+          }, verifyHostRelease);
           res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
           res.end(JSON.stringify({ ok: true, ...synced }));
         } catch (err) {
@@ -1311,6 +1330,7 @@ export function createGatewayHub({
           return;
         }
         try {
+          if (refuseLateAuthorityAdmission(res)) return;
           const grant = activeWriteBroker.issueGrant({
             actor: body.actor,
             provider: body.provider || 'github',
@@ -1357,6 +1377,7 @@ export function createGatewayHub({
           res.end(JSON.stringify({ ok: false, code: 'invalid-json', message: err.message }));
           return;
         }
+        if (refuseLateAuthorityAdmission(res)) return;
         const hasExecutor = typeof executeBrokerWrite === 'function'
           || Boolean(providerExecutors && typeof providerExecutors === 'object' && typeof providerExecutors[body?.operation] === 'function');
         if (!hasExecutor) {
@@ -1414,6 +1435,7 @@ export function createGatewayHub({
           return;
         }
         try {
+          if (refuseLateAuthorityAdmission(res)) return;
           const intent = activeWriteBroker.reconcileUnknownOutcome(body.intentId, {
             resolvedStatus: body.resolvedStatus,
             evidence: body.evidence || {},
@@ -1582,7 +1604,7 @@ export function createGatewayHub({
       }
       res.writeHead(404);
       res.end('Not found');
-    })()).catch(err => {
+    })().catch(err => {
       if (!res.headersSent) {
         res.writeHead(500, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: false, code: 'internal-error', message: err?.message || 'Internal error' }));
@@ -1590,6 +1612,9 @@ export function createGatewayHub({
         res.end();
       }
     });
+    activeHttpRequests.add(run);
+    const forget = () => activeHttpRequests.delete(run);
+    run.then(forget, forget);
   };
 
   const server = tls
@@ -1597,6 +1622,7 @@ export function createGatewayHub({
     : createHttpServer(requestHandler);
 
   server.on('upgrade', (req, socket, head) => {
+    if (retiring) { socket.destroy(); return; }
     const reqPath = (req.url || '/').split('?')[0];
     const wsKey = req.headers['sec-websocket-key'];
     const upgrade = String(req.headers.upgrade || '').toLowerCase();
@@ -1792,8 +1818,8 @@ export function createGatewayHub({
     // SQLite databases (fence advanced while broker failed) keeps all write admissions closed!
     authorityTransitionError = `authority incarnation transition to ${nextInc} incomplete`;
     try {
-      if (activeResourceFence) activeResourceFence.advanceIncarnation(nextInc);
       if (activeWriteBroker) activeWriteBroker.advanceIncarnation(nextInc);
+      if (activeResourceFence) activeResourceFence.advanceIncarnation(nextInc);
       if (!isAuthorityAligned()) {
         throw new Error('Authority incarnation mismatch between resource-fence and write-broker after transition');
       }
@@ -1816,31 +1842,35 @@ export function createGatewayHub({
     }
     authorityTransitionError = 'authority activation in progress';
     try {
-      if (ownsResourceFence && resourceFencePath) {
-        if (activeResourceFence) {
-          try { activeResourceFence.close(); } catch {}
-          activeResourceFence = null;
-        }
+      if (ownsResourceFence && activeResourceFence && activeResourceFence.handleIncarnation !== activeResourceFence.authorityIncarnation) {
+        activeResourceFence.close();
+        activeResourceFence = null;
+      }
+      if (ownsWriteBroker && activeWriteBroker && activeWriteBroker.handleIncarnation !== activeWriteBroker.authorityIncarnation) {
+        activeWriteBroker.close();
+        activeWriteBroker = null;
+      }
+      if (ownsResourceFence && resourceFencePath && !activeResourceFence) {
         activeResourceFence = safeOpenAuthorityDb('resource-fence', openResourceFence, resourceFencePath);
       }
-      if (ownsWriteBroker && writeBrokerPath) {
-        if (activeWriteBroker) {
-          try { activeWriteBroker.close(); } catch {}
-          activeWriteBroker = null;
-        }
+      if (ownsWriteBroker && writeBrokerPath && !activeWriteBroker) {
         activeWriteBroker = safeOpenAuthorityDb('write-broker', openWriteBroker, writeBrokerPath);
       }
       if (!activeResourceFence && !activeWriteBroker) {
         authorityTransitionError = null;
+        authorityReady = true;
         return null;
       }
-      return advanceAuthorityIncarnation();
+      const next = advanceAuthorityIncarnation();
+      authorityReady = true;
+      return next;
     } catch (err) {
       authorityTransitionError = err?.message || String(err);
       throw err;
     }
   }
 
+  let closePromise;
   return {
     server,
     stateStore: activeStateStore,
@@ -1850,6 +1880,10 @@ export function createGatewayHub({
     artifactStore: activeArtifactStore,
     advanceAuthorityIncarnation,
     activateAuthority,
+    suspendAuthority() {
+      authorityReady = false;
+      activeWriteBroker?.abortInFlightExecutions?.('Gateway writer ownership lost');
+    },
     reconcileLivePresence,
     listProviders,
     attachStdio(readable, writable) {
@@ -1876,6 +1910,16 @@ export function createGatewayHub({
       });
     },
     close() {
+      if (closePromise) return closePromise;
+      retiring = true;
+      const controlDrain = controlPlane?.drain({ timeoutMs: 5000 });
+      const brokerDrain = activeWriteBroker?.shutdown?.();
+      const httpDrain = new Promise(resolveClose => {
+        const timer = setTimeout(() => server.closeAllConnections?.(), 1000);
+        timer.unref();
+        server.close(() => { clearTimeout(timer); resolveClose(); });
+        server.closeIdleConnections?.();
+      });
       clearInterval(sweepTimer);
       if (browserAuthHandler) {
         try { browserAuthHandler.close(); } catch {}
@@ -1883,6 +1927,7 @@ export function createGatewayHub({
       for (const sse of [...activeSseClients]) {
         try { sse.close(); } catch {}
       }
+      server.closeIdleConnections?.();
       for (const proxy of [...activeAhpProxies]) {
         try { proxy.close(); } catch {}
       }
@@ -1897,43 +1942,16 @@ export function createGatewayHub({
       }
       connections.clear();
       registrations.clear();
-      let storeErr = null;
-      if (activeStateStore && !activeStateStore.closed) {
-        for (const machineId of departedMachines) {
-          syncMachinePresence(machineId);
+      closePromise = (async () => {
+        await Promise.allSettled([controlDrain, brokerDrain, httpDrain, ...activeHttpRequests]);
+        let storeErr = null;
+        if (activeStateStore && !activeStateStore.closed) {
+          for (const machineId of departedMachines) syncMachinePresence(machineId);
+          try {
+            if (shouldCloseStore) activeStateStore.close();
+            else activeStateStore.flush();
+          } catch (err) { storeErr = err; }
         }
-        try {
-          if (shouldCloseStore) activeStateStore.close();
-          else activeStateStore.flush();
-        } catch (err) {
-          storeErr = err;
-        }
-      }
-      return (async () => {
-        // Begin bounded draining and broker cancellation BEFORE waiting for active HTTP handlers
-        // (such as an in-flight /api/v1/broker/writes call) so hanging executors can never block Hub shutdown!
-        if (controlPlane && typeof controlPlane.drain === 'function') {
-          try { await controlPlane.drain({ timeoutMs: 5000 }); } catch {}
-        }
-        if (activeWriteBroker && typeof activeWriteBroker.shutdown === 'function') {
-          try { activeWriteBroker.shutdown(); } catch {}
-        }
-        await new Promise((resolveClose) => {
-          let settled = false;
-          const done = () => {
-            if (settled) return;
-            settled = true;
-            clearTimeout(closeTimer);
-            resolveClose();
-          };
-          const closeTimer = setTimeout(() => {
-            try { server.closeAllConnections?.(); } catch {}
-            done();
-          }, 5000);
-          closeTimer.unref();
-          try { server.closeIdleConnections?.(); } catch {}
-          server.close(done);
-        });
         if (ownsResourceFence && activeResourceFence) {
           try { activeResourceFence.close(); } catch (err) { if (!storeErr) storeErr = err; }
         }
@@ -1945,6 +1963,7 @@ export function createGatewayHub({
         }
         if (storeErr) throw storeErr;
       })();
+      return closePromise;
     },
   };
 }

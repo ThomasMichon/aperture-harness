@@ -22,6 +22,7 @@ import {
 } from './multi-connect.mjs';
 import { assertValidName } from './protocol.mjs';
 import { createGatewayHub } from './server.mjs';
+import { createCustodyReleaseVerifier, readCustodyKeyFile } from './custody-attestation.mjs';
 import { openPipeStream, registerDualTierSshProviders, sendLocalGatewayIpc } from './ssh-bridge.mjs';
 import { assertValidNamespace, emitSshConfigFragments, scanExternalSshAliases } from './ssh-config.mjs';
 
@@ -45,6 +46,25 @@ export function parseArgs(argv) {
     }
   }
   return { positional, flags };
+}
+
+export function gatewayAuthorityStorePaths({ statePath, runtimeDir, cfg = {}, flags = {} } = {}) {
+  const stateDir = statePath ? dirname(resolve(statePath)) : runtimeDir;
+  function pathFor(flag, configured, filename) {
+    if (flags[flag]) return resolve(flags[flag]);
+    if (configured === false) return null;
+    if (typeof configured === 'string' && configured.trim()) return resolve(configured.trim());
+    return stateDir ? join(stateDir, filename) : null;
+  }
+  return {
+    resourceFencePath: pathFor('resource-fence-db', cfg.resourceFencePath, 'resource-fence.sqlite'),
+    writeBrokerPath: pathFor('write-broker-db', cfg.writeBrokerPath, 'write-broker.sqlite'),
+  };
+}
+
+export function gatewayAuthorityWritersReady({ stateStore, relationalConfigured, relationalStore, relationalStandby } = {}) {
+  return (!stateStore || (!stateStore.closed && !stateStore.standby && !stateStore.readOnly))
+    && (!relationalConfigured || Boolean(relationalStore && !relationalStandby && !relationalStore.safeStartMode));
 }
 
 function readJsonFile(filePath) {
@@ -869,21 +889,9 @@ export async function main(argv) {
         throw new Error(`Invalid --healthz-mode value: "${healthzMode}" (expected "full" or "minimal")`);
       }
 
-      const defaultStateDir = stateStore?.statePath ? dirname(resolve(stateStore.statePath)) : runtimeDir;
-      const resourceFencePath = flags['resource-fence-db']
-        ? resolve(flags['resource-fence-db'])
-        : (cfg.resourceFencePath === false
-          ? null
-          : resolve(typeof cfg.resourceFencePath === 'string' && cfg.resourceFencePath.trim()
-            ? cfg.resourceFencePath.trim()
-            : join(defaultStateDir, 'resource-fence.sqlite')));
-      const writeBrokerPath = flags['write-broker-db']
-        ? resolve(flags['write-broker-db'])
-        : (cfg.writeBrokerPath === false
-          ? null
-          : resolve(typeof cfg.writeBrokerPath === 'string' && cfg.writeBrokerPath.trim()
-            ? cfg.writeBrokerPath.trim()
-            : join(defaultStateDir, 'write-broker.sqlite')));
+      const { resourceFencePath, writeBrokerPath } = gatewayAuthorityStorePaths({
+        statePath: stateStore?.statePath, runtimeDir, cfg, flags,
+      });
       const artifactStoreDir = flags['artifact-store-dir']
         ? resolve(flags['artifact-store-dir'])
         : (cfg.artifactStoreDir ? resolve(cfg.artifactStoreDir) : null);
@@ -903,16 +911,31 @@ export async function main(argv) {
         closeStateStore: true,
         resourceFencePath: resourceFencePath ? resolve(resourceFencePath) : null,
         writeBrokerPath: writeBrokerPath ? resolve(writeBrokerPath) : null,
+        requireAuthorityActivation: Boolean(resourceFencePath || writeBrokerPath),
+        verifyHostRelease: createCustodyReleaseVerifier(cfg.custodyAttestationKeyFiles, file =>
+          readCustodyKeyFile(resolve(dirname(cfgPath), file))),
         onStateError(err, ctx) {
           console.error(JSON.stringify({ event: 'gateway-state-error', ...ctx, code: err?.code || 'error', message: err?.message || String(err) }));
         },
       });
       const addr = await hub.listen(cfg.port ?? 0, cfg.host || '127.0.0.1');
       let authorityActivated = !(resourceFencePath || writeBrokerPath || hub.resourceFence || hub.writeBroker);
-      if (!stateStore?.standby && !authorityActivated) {
-        hub.activateAuthority();
-        authorityActivated = true;
-      }
+      const relationalConfigured = Boolean(relSqlitePath || relPg);
+      const writersReady = () => gatewayAuthorityWritersReady({
+        stateStore, relationalConfigured, relationalStore, relationalStandby,
+      });
+      const tryActivateAuthority = () => {
+        if (authorityActivated || !writersReady()) return;
+        try {
+          hub.activateAuthority();
+          authorityActivated = true;
+          hub.reconcileLivePresence();
+        } catch (err) {
+          console.error(JSON.stringify({ event: 'gateway-authority-activate-error', code: err?.code || 'error', message: err?.message || String(err) }));
+        }
+      };
+      tryActivateAuthority();
+      if (writeBrokerPath) console.log(JSON.stringify({ event: 'gateway-broker-execution-unavailable', reason: 'no-provider-executor-configured' }));
       let promoteTimer = null;
       let leaseRenewTimer = null;
       let relReconnectTimer = null;
@@ -963,6 +986,8 @@ export async function main(argv) {
             relationalStandby = candidateStandby;
             if (!relationalStandby) {
               startRelationalLeaseRenewal();
+              tryActivateAuthority();
+              if (!authorityActivated) ensurePromoteTimer();
             } else {
               ensurePromoteTimer();
             }
@@ -983,6 +1008,10 @@ export async function main(argv) {
         const failed = relationalStore;
         relationalStore = null;
         relationalStandby = false;
+        if (resourceFencePath || writeBrokerPath) {
+          authorityActivated = false;
+          hub.suspendAuthority();
+        }
         if (failed) {
           try { await failed.close(); } catch {}
         }
@@ -993,7 +1022,7 @@ export async function main(argv) {
         const renewIntervalMs = Math.max(200, Math.floor(relLeaseTtlMs / 3));
         let renewingLease = false;
         leaseRenewTimer = setInterval(async () => {
-          if (renewingLease || terminating || !relationalStore || relationalStandby) return;
+          if (renewingLease || !relationalStore || relationalStandby) return;
           renewingLease = true;
           try {
             const renewed = await relationalStore.renewLease();
@@ -1022,23 +1051,11 @@ export async function main(argv) {
           if (stateStore && !stateStore.closed && stateStore.standby) {
             try {
               stateStore.promoteToWriter();
-              if (!authorityActivated) {
-                hub.activateAuthority();
-                authorityActivated = true;
-              }
-              hub.reconcileLivePresence();
               console.log(JSON.stringify({ event: 'gateway-state-writer-promoted', generation, revision: stateStore.revision }));
             } catch (err) {
               if (err?.code !== 'concurrent-writer') {
                 console.error(JSON.stringify({ event: 'gateway-state-promote-error', code: err?.code || 'error', message: err?.message || String(err) }));
               }
-            }
-          } else if (!authorityActivated && (!stateStore || (!stateStore.closed && !stateStore.standby))) {
-            try {
-              hub.activateAuthority();
-              authorityActivated = true;
-            } catch (err) {
-              console.error(JSON.stringify({ event: 'gateway-authority-activate-error', code: err?.code || 'error', message: err?.message || String(err) }));
             }
           }
           if (relationalStore && relationalStandby) {
@@ -1059,9 +1076,8 @@ export async function main(argv) {
               }
             }
           }
-          const jsonDone = !stateStore || stateStore.closed || !stateStore.standby;
-          const relDone = !relationalStore || !relationalStandby;
-          if (jsonDone && relDone && authorityActivated) {
+          tryActivateAuthority();
+          if (writersReady() && authorityActivated) {
             clearInterval(promoteTimer);
             promoteTimer = null;
           }
@@ -1073,7 +1089,7 @@ export async function main(argv) {
       } else if (!relationalStore && (relSqlitePath || relPg)) {
         scheduleRelationalReconnect();
       }
-      if (stateStore?.standby || relationalStandby) {
+      if (stateStore?.standby || relationalStandby || !authorityActivated) {
         ensurePromoteTimer();
       }
       writePeerHeartbeat(runtimeDir, 'gateway-hub', generation, 'ready', {
@@ -1099,14 +1115,17 @@ export async function main(argv) {
           done = true;
           cycleClosed = true;
           if (promoteTimer) { clearInterval(promoteTimer); promoteTimer = null; }
-          if (leaseRenewTimer) { clearInterval(leaseRenewTimer); leaseRenewTimer = null; }
           if (relReconnectTimer) { clearInterval(relReconnectTimer); relReconnectTimer = null; }
           stopConfigWatch();
-          if (relationalStore) {
-            try { await relationalStore.beginDrain(); } catch {}
-            try { await relationalStore.close(); } catch {}
+          try {
+            await hub.close();
+          } finally {
+            if (leaseRenewTimer) { clearInterval(leaseRenewTimer); leaseRenewTimer = null; }
+            if (relationalStore) {
+              try { await relationalStore.beginDrain(); } catch {}
+              try { await relationalStore.close(); } catch {}
+            }
           }
-          await hub.close();
           resolveReload();
         };
         activeClose = closeHub;

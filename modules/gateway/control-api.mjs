@@ -681,6 +681,7 @@ export function createControlPlane({
   isAuthorityRestricted = null,
   hasBrokerExecutor = null,
   executeBrokerWrite = null,
+  verifyHostRelease = null,
 }) {
   const sseListeners = new Set();
   const inFlightInstantiations = new Map(); // `${principal}\0${idempotencyKey}` -> Promise<result>
@@ -818,15 +819,13 @@ export function createControlPlane({
         if (!owners.includes(actor.principal)) {
           throw new StateStoreError('forbidden', `Principal "${actor.principal}" is not authorized for machine "${machineId}"`);
         }
-        return;
       }
     }
     const storeRef = requireStore();
-    const existingMachine = storeRef.getMachine(machineId)
-      || storeRef.listMachines().find(m => typeof m.machineId === 'string' && m.machineId.toLowerCase() === mLower)
-      || null;
-    if (existingMachine?.principal && existingMachine.principal !== actor.principal) {
-      throw new StateStoreError('forbidden', `Machine "${machineId}" is bound to principal "${existingMachine.principal}"`);
+    for (const machine of storeRef.listMachines?.() ?? [storeRef.getMachine?.(machineId)].filter(Boolean)) {
+      if (machine.machineId?.trim().toLowerCase() === mLower && machine.principal && machine.principal !== actor.principal) {
+        throw new StateStoreError('forbidden', `Machine "${machineId}" is bound to principal "${machine.principal}"`);
+      }
     }
   }
 
@@ -1015,15 +1014,8 @@ export function createControlPlane({
       await Promise.race([Promise.allSettled([...activeDispatches]), timeoutPromise]);
       clearTimeout(timer);
     }
-    // Durably settle any unfinished pending broker writes as outcome-unknown BEFORE SQLite closes!
-    if (activeDispatches.size > 0 && typeof getWriteBroker === 'function') {
-      const broker = getWriteBroker();
-      if (broker && typeof broker.shutdown === 'function') {
-        try { broker.shutdown({ reason: 'server-closing-drain-timeout' }); } catch {}
-      } else if (broker && typeof broker.recoverAbandonedIntents === 'function') {
-        try { broker.recoverAbandonedIntents({ stoppedExecutorIds: [broker.executorId], reason: 'server-closing-drain-timeout' }); } catch {}
-      }
-    }
+    // Cancellation is not settlement. Keep writer ownership until outstanding dispatches exit.
+    await Promise.allSettled([...activeDispatches]);
   }
 
   async function dispatchInternal(request, actor) {
@@ -3336,7 +3328,7 @@ export function createControlPlane({
             machineId: mId,
             custodyEntries: Array.isArray(params.custodyEntries) ? params.custodyEntries : [],
             releasedKeys: Array.isArray(params.releasedKeys) ? params.releasedKeys : [],
-          });
+          }, verifyHostRelease);
           emitChange('fence.synced', { machineId: mId, authorityIncarnation: result.authorityIncarnation });
           break;
         }

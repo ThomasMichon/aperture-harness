@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { chmodSync, closeSync, existsSync, mkdirSync, openSync, realpathSync } from 'node:fs';
 import { dirname, posix as posixPath } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { isLocalBoundaryStopProof } from './custody-attestation.mjs';
 
 // Phase 7.3: Resource-Boundary Fencing & Custody Manager for Aperture Gateway.
 // Separates execution lease, resource custody, and mutation permission keyed strictly to the
@@ -413,6 +414,10 @@ export function openResourceFence(dbPath = ':memory:', {
           throw new Error(`Host/container stop verifier rejected proofOfStop for "${existing.resource_key}"`);
         }
       } else {
+        if (!remoteHostVerified && (!isLocalBoundaryStopProof(proof)
+            || (existing.process_group_id !== null && proof.boundaryId !== existing.process_group_id))) {
+          throw new Error(`proofOfStop for "${existing.resource_key}" requires trusted process-boundary verification`);
+        }
         if (typeof proof.verifiedBy !== 'string' || !ALLOWED_STOP_VERIFIERS.has(proof.verifiedBy)) {
           throw new Error(
             `proofOfStop for "${existing.resource_key}" requires trusted verifiedBy (${[...ALLOWED_STOP_VERIFIERS].join('|')}) or a configured verifyStopProof hook`,
@@ -620,6 +625,8 @@ export function openResourceFence(dbPath = ':memory:', {
         throw new Error(`Cannot transfer "${resourceKey}": owned by "${existing.owner_id}", not "${fromOwnerId}"`);
       }
       assertValidStopProof(existing, proofOfStop);
+      db.prepare('INSERT OR IGNORE INTO consumed_releases (resource_key, containment_token, released_at) VALUES (?, ?, ?)')
+        .run(resourceKey, existing.containment_token, nowIso);
 
       db.prepare(`
         UPDATE resource_custody
@@ -798,7 +805,7 @@ export function openResourceFence(dbPath = ':memory:', {
     return { authorityIncarnation: handleIncarnation, fencedResourceKeys: fencedKeys };
   }
 
-  function reconcileHostCustody({ machineId, custodyEntries = [], releasedKeys = [] } = {}) {
+  function reconcileHostCustody({ machineId, custodyEntries = [], releasedKeys = [] } = {}, verifyHostRelease = null) {
     const safeMachine = assertSafeId(machineId, 'machineId').toLowerCase();
     const nowIso = currentIso();
     const fencedResourceKeys = [];
@@ -820,6 +827,9 @@ export function openResourceFence(dbPath = ':memory:', {
           if (!rel || typeof rel !== 'object' || typeof rel.resourceKey !== 'string') continue;
           const parsed = assertCanonicalResourceKey(rel.resourceKey);
           if (parsed.machineId !== safeMachine) continue;
+          if (verifyHostRelease?.(safeMachine, parsed.resourceKey, rel.proofOfStop) !== true) {
+            throw new Error(`Trusted host stop verifier rejected release for "${parsed.resourceKey}"`);
+          }
           const proofToken = typeof rel.proofOfStop?.containmentToken === 'string' ? rel.proofOfStop.containmentToken : null;
           if (proofToken) {
             const alreadyConsumed = db.prepare(
@@ -990,6 +1000,8 @@ export function openResourceFence(dbPath = ':memory:', {
       const existing = db.prepare('SELECT * FROM resource_custody WHERE resource_key = ?').get(resourceKey);
       if (existing && existing.state !== 'released') {
         assertValidStopProof(existing, settledProof);
+        db.prepare('INSERT OR IGNORE INTO consumed_releases (resource_key, containment_token, released_at) VALUES (?, ?, ?)')
+          .run(resourceKey, existing.containment_token, nowIso);
         // Atomically enqueue the validated old-owner stop proof inside the SAME transaction as custody replacement!
         if (recordReleaseOutbox && settledProof && typeof settledProof.containmentToken === 'string' && settledProof.containmentToken) {
           db.prepare(`
@@ -1038,6 +1050,18 @@ export function openResourceFence(dbPath = ':memory:', {
   function getCustody(resource) {
     const { resourceKey } = resolveKeyAndMachine(resource);
     return formatRow(db.prepare('SELECT * FROM resource_custody WHERE resource_key = ?').get(resourceKey));
+  }
+
+  function withCustodyWriteLock(fn) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = fn();
+      db.exec('COMMIT');
+      return result;
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
   }
 
   function listCustody({ state = null, machineId = null } = {}) {
@@ -1112,6 +1136,7 @@ export function openResourceFence(dbPath = ':memory:', {
     canScheduleWork,
     operatorTakeover,
     getCustody,
+    withCustodyWriteLock,
     listCustody,
     close,
   };

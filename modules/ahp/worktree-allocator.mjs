@@ -1,12 +1,13 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import {
-  closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync,
+  chownSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync,
 } from 'node:fs';
 import { homedir, hostname, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { assertValidVenuePrefix } from '../gateway/state-ahp.mjs';
-import { openResourceFence } from '../gateway/resource-fence.mjs';
+import { normalizeResourceKey, openResourceFence } from '../gateway/resource-fence.mjs';
 import { StateStoreError } from '../gateway/state-store.mjs';
 import { generateApertureCodename, isApertureCodename } from './codenames.mjs';
 import { createVenueProcessBoundary } from './process-boundary.mjs';
@@ -107,12 +108,13 @@ export function assertContainedPath(rootDir, targetPath) {
   return absTarget;
 }
 
-function defaultGitRunner(args, { cwd = null, timeoutMs = 30_000 } = {}) {
+function defaultGitRunner(args, { cwd = null, timeoutMs = 30_000, workerIdentity = null } = {}) {
   const gitExe = resolveGitExecutable();
   const extraPath = gitExe !== 'git' ? [dirname(gitExe)] : [];
   return new Promise(resolveGit => {
     const child = spawn(gitExe, args, {
       ...(cwd ? { cwd } : {}),
+      ...(workerIdentity || {}),
       env: buildCleanGitEnv(process.env, { extraPath }),
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -148,13 +150,36 @@ function defaultGitRunner(args, { cwd = null, timeoutMs = 30_000 } = {}) {
   });
 }
 
-export function defaultHostFenceDir() {
-  // Prefer an explicitly mounted shared per-host custody-lock directory (required for cross-container
-  // exclusivity on container hosts), falling back to a per-user host directory on native workstations.
-  if (typeof process.env.APERTURE_HOST_FENCE_DIR === 'string' && process.env.APERTURE_HOST_FENCE_DIR.trim()) {
-    return resolve(process.env.APERTURE_HOST_FENCE_DIR.trim());
+export function isRunningInOciContainer() {
+  return ['podman', 'oci', 'docker'].includes(process.env.container)
+    || existsSync('/run/.containerenv') || existsSync('/.dockerenv');
+}
+
+export function resolveHostFenceDir({
+  configured = process.env.APERTURE_HOST_FENCE_DIR,
+  container = isRunningInOciContainer(),
+  readMounts = () => readFileSync('/proc/self/mountinfo', 'utf8'),
+  canonicalize = realpathSync,
+} = {}) {
+  if (!configured?.trim()) {
+    if (container) throw new Error('OCI Venue requires a shared host custody mount (--host-fence-dir or APERTURE_HOST_FENCE_DIR)');
+    return join(homedir(), '.aperture', 'host-custody-locks');
   }
-  return join(homedir(), '.aperture', 'host-custody-locks');
+  const dir = resolve(configured.trim());
+  if (!container) return dir;
+  const canonical = canonicalize(dir);
+  const mounts = readMounts().split('\n').map(line =>
+    line.split(' ')[4]?.replace(/\\([0-7]{3})/gu, (_, octal) => String.fromCharCode(Number.parseInt(octal, 8))));
+  if (!mounts.includes(canonical)) throw new Error('OCI host custody directory must be a dedicated shared host mount');
+  return canonical;
+}
+
+export function defaultVenueCustodyPath(hostFenceDir, authorityId) {
+  if (typeof authorityId !== 'string' || !authorityId.trim()) {
+    throw new Error('Venue custody requires a stable Gateway authority identity');
+  }
+  const scope = createHash('sha256').update(authorityId).digest('hex').slice(0, 32);
+  return join(hostFenceDir, `custody-${scope}.sqlite`);
 }
 
 function deriveHostPhysicalLockKey(resourceKey) {
@@ -200,7 +225,7 @@ export function createHostWorkspaceLockManager({
   hostFenceDir = null,
   machineId = hostname(),
 } = {}) {
-  const resolvedHostFenceDir = resolve(hostFenceDir || defaultHostFenceDir());
+  const resolvedHostFenceDir = resolve(hostFenceDir || resolveHostFenceDir());
   const heldHostLocks = new Map(); // resourceKey -> { lockPath, ownerId, containmentToken }
 
   function hostLockPathFor(resourceKey) {
@@ -219,43 +244,35 @@ export function createHostWorkspaceLockManager({
     }
   }
 
-  function withLockMutationGuard(lockPath, fn) {
+  function withLockMutationGuard(fn) {
     mkdirSync(resolvedHostFenceDir, { recursive: true, mode: 0o700 });
-    const txPath = `${lockPath}.tx.lock`;
-    const txToken = randomUUID();
-    const deadline = Date.now() + 5000;
-    const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
-    let acquired = false;
-    while (!acquired) {
-      try {
-        const fd = openSync(txPath, 'wx', 0o600);
-        try { writeFileSync(fd, JSON.stringify({ pid: process.pid, token: txToken, at: Date.now() }), 'utf8'); } finally { closeSync(fd); }
-        acquired = true;
-      } catch (err) {
-        if (err?.code !== 'EEXIST') throw err;
-        // Fail closed rather than unconditionally renaming/unlinking a guard whose owner may have changed!
-        if (Date.now() >= deadline) {
-          throw new StateStoreError('custody-conflict', `Timed out serializing host workspace lock mutation for "${lockPath}" (guard "${txPath}" remains held)`);
-        }
-        Atomics.wait(sleepBuf, 0, 0, 10);
-      }
-    }
+    // An OS-backed SQLite writer lock is released on process exit, even if the lockfile
+    // mutation was interrupted.
+    const guard = new DatabaseSync(join(resolvedHostFenceDir, '.lock-mutations.sqlite'));
     try {
-      return fn();
+      guard.exec('PRAGMA busy_timeout = 5000; BEGIN EXCLUSIVE');
+      const result = fn();
+      guard.exec('COMMIT');
+      return result;
     } finally {
-      try {
-        const { holder } = readHostLock(txPath);
-        if (!holder || holder.token === txToken) {
-          rmSync(txPath, { force: true });
-        }
-      } catch {}
+      guard.close();
+    }
+  }
+
+  function writeLock(lockPath, holder) {
+    const next = `${lockPath}.${randomUUID()}.new`;
+    try {
+      writeFileSync(next, JSON.stringify(holder), { flag: 'wx', mode: 0o600, flush: true });
+      renameSync(next, lockPath);
+    } finally {
+      rmSync(next, { force: true });
     }
   }
 
   function acquire(resourceKey, ownerId, containmentToken) {
     mkdirSync(resolvedHostFenceDir, { recursive: true, mode: 0o700 });
     const lockPath = hostLockPathFor(resourceKey);
-    return withLockMutationGuard(lockPath, () => {
+    return withLockMutationGuard(() => {
       try {
         const fd = openSync(lockPath, 'wx', 0o600);
         try {
@@ -310,12 +327,13 @@ export function createHostWorkspaceLockManager({
     return { exists: true, lockPath, holder };
   }
 
-  function transfer(resourceKey, oldToken, newOwnerId, newToken, { managedLocally = false } = {}) {
+  function stageTransfer(resourceKey, oldToken, newOwnerId, newToken, { managedLocally = false, scope } = {}) {
+    if (!scope) throw new StateStoreError('custody-conflict', 'Host lock transfer requires a durable custody store identity');
     mkdirSync(resolvedHostFenceDir, { recursive: true, mode: 0o700 });
     const lockPath = hostLockPathFor(resourceKey);
-    return withLockMutationGuard(lockPath, () => {
-      const { exists } = assertTransferAllowed(resourceKey, oldToken, { managedLocally });
-      const payload = JSON.stringify({
+    return withLockMutationGuard(() => {
+      const { holder } = assertTransferAllowed(resourceKey, oldToken, { managedLocally });
+      const next = {
         pid: process.pid,
         machineId,
         resourceKey,
@@ -323,18 +341,28 @@ export function createHostWorkspaceLockManager({
         containmentToken: newToken,
         transferredFrom: oldToken || null,
         acquiredAt: new Date().toISOString(),
-      });
-      if (!exists) {
-        const fd = openSync(lockPath, 'wx', 0o600);
-        try { writeFileSync(fd, payload, 'utf8'); } finally { closeSync(fd); }
-      } else {
-        const tmpPath = `${lockPath}.tmp.${process.pid}.${Date.now()}`;
-        const fd = openSync(tmpPath, 'wx', 0o600);
-        try { writeFileSync(fd, payload, 'utf8'); } finally { closeSync(fd); }
-        renameSync(tmpPath, lockPath);
+      };
+      writeLock(lockPath, { pendingTransfer: { scope, previous: holder, next } });
+    });
+  }
+
+  function settleTransfer(resourceKey, scope, readCustody) {
+    const lockPath = hostLockPathFor(resourceKey);
+    return withLockMutationGuard(() => {
+      const pending = readHostLock(lockPath).holder?.pendingTransfer;
+      if (!pending) return;
+      if (!scope || pending.scope !== scope || pending.next?.resourceKey !== resourceKey) {
+        throw new StateStoreError('custody-conflict', `Workspace "${resourceKey}" has an unsettled transfer in a different custody store`);
       }
-      heldHostLocks.set(resourceKey, { lockPath, ownerId: newOwnerId, containmentToken: newToken });
-      return lockPath;
+      const current = readCustody(resourceKey);
+      const commit = current?.containmentToken === pending.next.containmentToken;
+      if (!commit && pending.previous && current?.containmentToken !== pending.previous.containmentToken) {
+        throw new StateStoreError('custody-conflict', `Cannot match staged workspace transfer for "${resourceKey}" to persisted custody`);
+      }
+      const holder = commit ? pending.next : pending.previous;
+      if (holder) writeLock(lockPath, holder);
+      else rmSync(lockPath, { force: true });
+      if (commit) heldHostLocks.set(resourceKey, { lockPath, ownerId: holder.ownerId, containmentToken: holder.containmentToken });
     });
   }
 
@@ -342,9 +370,9 @@ export function createHostWorkspaceLockManager({
     const held = heldHostLocks.get(resourceKey);
     if (!held) return;
     if (containmentToken && held.containmentToken !== containmentToken) return;
-    withLockMutationGuard(held.lockPath, () => {
+    withLockMutationGuard(() => {
       const { exists, holder } = readHostLock(held.lockPath);
-      if (exists && (!holder || holder.containmentToken === held.containmentToken)) {
+      if (exists && holder?.containmentToken === held.containmentToken) {
         rmSync(held.lockPath, { force: true });
       }
     });
@@ -352,13 +380,22 @@ export function createHostWorkspaceLockManager({
     heldHostLocks.delete(resourceKey);
   }
 
+  function releaseRecovered(resourceKey, containmentToken) {
+    const lockPath = hostLockPathFor(resourceKey);
+    withLockMutationGuard(() => {
+      if (readHostLock(lockPath).holder?.containmentToken === containmentToken) rmSync(lockPath, { force: true });
+    });
+  }
+
   return {
     dir: resolvedHostFenceDir,
     hostLockPathFor,
     acquire,
     assertTransferAllowed,
-    transfer,
+    stageTransfer,
+    settleTransfer,
     release,
+    releaseRecovered,
   };
 }
 
@@ -383,6 +420,10 @@ export function createWorktreeAllocator({
   resourceFence = null,
   resourceFencePath = null,
   hostFenceDir = null,
+  custodyScope = null,
+  createProcessBoundary = createVenueProcessBoundary,
+  recoverProcessBoundary = null,
+  workerIdentity = null,
 } = {}) {
   if (!worktreesRoot || typeof worktreesRoot !== 'string') {
     throw new Error('createWorktreeAllocator requires worktreesRoot');
@@ -395,7 +436,9 @@ export function createWorktreeAllocator({
   const canonicalRoot = existsSync(absRoot) ? realpathSync(absRoot) : absRoot;
 
   const ownsResourceFence = !resourceFence;
-  const activeFence = resourceFence || openResourceFence(resourceFencePath || ':memory:');
+  const dbPath = resourceFencePath || join(canonicalRoot, '.aperture-custody.sqlite');
+  const activeFence = resourceFence || openResourceFence(dbPath);
+  const transferScope = custodyScope || (resourceFence ? null : resolve(dbPath));
   const pendingHubReleases = []; // fallback when custom mock fence lacks durable release queue
   const queueHubRelease = (resourceKey, proofOfStop) => {
     if (typeof activeFence.recordPendingHubRelease === 'function') {
@@ -422,18 +465,42 @@ export function createWorktreeAllocator({
     return hostLockManager.acquire(resourceKey, ownerId, containmentToken);
   }
 
-  function transferHostWorkspaceLock(resourceKey, oldToken, newOwnerId, newToken, opts = {}) {
-    return hostLockManager.transfer(resourceKey, oldToken, newOwnerId, newToken, opts);
+  function settleHostTransfer(resourceKey) {
+    const settle = () => hostLockManager.settleTransfer(resourceKey, transferScope, activeFence.getCustody);
+    return typeof activeFence.withCustodyWriteLock === 'function' ? activeFence.withCustodyWriteLock(settle) : settle();
   }
 
   function releaseHostWorkspaceLock(resourceKey, containmentToken = null) {
     return hostLockManager.release(resourceKey, containmentToken);
   }
 
-  function acquireWorkspaceCustody(venueId, workspacePath, processBoundary) {
+  async function recoverStoppedCustody(custody, method) {
+    if (!recoverProcessBoundary || !custody.processGroupId) {
+      throw new StateStoreError('custody-conflict', 'Unsettled custody: no recoverable process boundary');
+    }
+    const prior = recoverProcessBoundary(custody.processGroupId);
+    await prior.terminateAll();
+    return prior.verifyStopped({ ...custody, method });
+  }
+
+  async function acquireWorkspaceCustody(venueId, workspacePath, processBoundary, { rehydrate = false } = {}) {
     const resolvedWs = existsSync(workspacePath) ? realpathSync(workspacePath) : resolve(workspacePath);
+    const resource = { kind: 'worktree', machineId, path: resolvedWs, resolvedPath: resolvedWs };
+    settleHostTransfer(normalizeResourceKey(resource));
+    const previous = activeFence.getCustody(resource);
+    if (previous) {
+      if (previous.state === 'released') {
+        hostLockManager.releaseRecovered(previous.resourceKey, previous.containmentToken);
+      } else if (rehydrate && previous.ownerId === venueId && recoverProcessBoundary) {
+        hostLockManager.assertTransferAllowed(previous.resourceKey, previous.containmentToken);
+        const proof = await recoverStoppedCustody(previous, 'process-tree-exit');
+        queueHubRelease(previous.resourceKey, proof);
+        activeFence.releaseCustody({ resource, ownerId: venueId, proofOfStop: proof });
+        hostLockManager.releaseRecovered(previous.resourceKey, previous.containmentToken);
+      }
+    }
     const res = activeFence.acquireWriteCustody({
-      resource: { kind: 'worktree', machineId, path: resolvedWs, resolvedPath: resolvedWs },
+      resource,
       ownerId: venueId,
       ownerKind: 'worker',
       processGroupId: processBoundary.boundaryId,
@@ -484,11 +551,14 @@ export function createWorktreeAllocator({
   }
 
   async function releaseWorkspaceCustody(custody, processBoundary, method = 'process-tree-exit') {
-    if (!custody) return null;
     if (!processBoundary) {
-      throw new Error(`Cannot release custody for "${custody.resourceKey}": missing OS process boundary`);
+      throw new Error(`Cannot release custody for "${custody?.resourceKey}": missing OS process boundary`);
     }
     await processBoundary.terminateAll();
+    if (!custody) {
+      processBoundary.verifyStopped();
+      return null;
+    }
     const proofOfStop = processBoundary.verifyStopped({
       containmentToken: custody.containmentToken,
       authorityIncarnation: custody.authorityIncarnation,
@@ -578,11 +648,12 @@ export function createWorktreeAllocator({
         ? assertValidVenuePrefix(String(req.prefix).trim(), StateStoreError)
         : deriveVenuePrefix(declared?.defaultPrefix || repoLabel);
       const branch = typeof req.branch === 'string' && req.branch.trim() ? req.branch.trim() : null;
-      const processBoundary = createVenueProcessBoundary({ venueId });
-      const custody = acquireWorkspaceCustody(venueId, safeWorkspace, processBoundary);
+      const processBoundary = createProcessBoundary({ venueId });
+      let custody = null;
       let runtime = null;
       let status = {};
       try {
+        custody = await acquireWorkspaceCustody(venueId, safeWorkspace, processBoundary, { rehydrate: true });
         runtime = await launchVenue({
           venueId,
           sourceId: req.sourceId || declared?.sourceId || null,
@@ -592,6 +663,7 @@ export function createWorktreeAllocator({
           branch,
           platform,
           source: declared || null,
+          custody,
           processBoundary,
           isCustodyValid: makeCustodyValidator(custody),
         });
@@ -674,8 +746,8 @@ export function createWorktreeAllocator({
   }
 
   async function cleanupCreatedWorktree(repoPath, workspace, branch) {
-    try { await gitRunner(['-C', repoPath, 'worktree', 'remove', '--force', workspace]); } catch {}
-    try { await gitRunner(['-C', repoPath, 'branch', '-D', branch]); } catch {}
+    try { await gitRunner(['-C', repoPath, 'worktree', 'remove', '--force', workspace], { workerIdentity }); } catch {}
+    try { await gitRunner(['-C', repoPath, 'branch', '-D', branch], { workerIdentity }); } catch {}
   }
 
   async function provision(req) {
@@ -778,6 +850,9 @@ export function createWorktreeAllocator({
         mkdirSync(repoWorktreeBase, { recursive: true });
         // Resolve realpath after mkdir to defeat pre-existing symlink escapes under worktreesRoot!
         const canonicalRepoBase = assertContainedPath(canonicalRoot, realpathSync(repoWorktreeBase));
+        if (workerIdentity) {
+          chownSync(canonicalRepoBase, workerIdentity.uid, workerIdentity.gid);
+        }
         workspace = assertContainedPath(canonicalRepoBase, join(canonicalRepoBase, `${repoSlug}-${codename}`));
         if (existsSync(workspace)) {
           const st = lstatSync(workspace);
@@ -785,7 +860,7 @@ export function createWorktreeAllocator({
             throw new StateStoreError('invalid-input', `Refusing pre-existing symlink at worktree destination: ${workspace}`);
           }
         }
-        const addRes = await gitRunner(['-C', repoPath, 'worktree', 'add', '-b', branch, workspace, baseRef]);
+        const addRes = await gitRunner(['-C', repoPath, 'worktree', 'add', '-b', branch, workspace, baseRef], { workerIdentity });
         if (addRes.status !== 0) {
           throw new StateStoreError(
             'git-worktree-failed',
@@ -798,12 +873,12 @@ export function createWorktreeAllocator({
       }
 
       const venueId = `venue-${repoSlug}-${codename}`;
-      const processBoundary = createVenueProcessBoundary({ venueId });
+      const processBoundary = createProcessBoundary({ venueId });
       let custody = null;
       let runtime = null;
       let status = {};
       try {
-        custody = acquireWorkspaceCustody(venueId, workspace, processBoundary);
+        custody = await acquireWorkspaceCustody(venueId, workspace, processBoundary);
         runtime = await launchVenue({
           venueId,
           sourceId: declared.sourceId,
@@ -813,6 +888,7 @@ export function createWorktreeAllocator({
           branch: createdWorktree ? branch : null,
           platform,
           source: declared,
+          custody,
           processBoundary,
           isCustodyValid: makeCustodyValidator(custody),
         });
@@ -969,22 +1045,21 @@ export function createWorktreeAllocator({
         if (typeof req.operatorId !== 'string' || !req.operatorId.trim()) {
           throw new StateStoreError('invalid-input', 'custody.takeover requires a non-empty operatorId');
         }
-        if (req.ttlMs !== undefined && (!Number.isFinite(Number(req.ttlMs)) || Number(req.ttlMs) <= 0)) {
+        if (req.ttlMs !== undefined && (!Number.isFinite(Number(req.ttlMs)) || Number(req.ttlMs) < 1000)) {
           throw new StateStoreError('invalid-input', `Invalid custody.takeover ttlMs: "${String(req.ttlMs)}"`);
         }
-        const entry = req.venueId ? managedVenues.get(req.venueId) : null;
-        let settledProof = req.settledProof;
-        const targetResource = entry?.custody?.resourceKey || req.resource;
+        const namedEntry = req.venueId ? managedVenues.get(req.venueId) : null;
+        const targetResource = namedEntry?.custody?.resourceKey || req.resource;
         const existingCur = activeFence.getCustody(targetResource);
-        const expectedOldToken = entry?.custody?.containmentToken
-          || existingCur?.containmentToken
-          || settledProof?.containmentToken
-          || null;
+        const entry = namedEntry || [...managedVenues.values()].find(v => v.custody?.resourceKey === existingCur?.resourceKey);
+        const expectedOldToken = existingCur?.containmentToken || null;
+        let settledProof;
         // Verify host-wide workspace lock ownership/token and holder shutdown BEFORE mutating DB custody
         // so an allocator with a separate custody DB can NEVER clobber another live allocator's host lock!
         const canonicalTargetKey = existingCur?.resourceKey
           || (typeof targetResource === 'string' ? targetResource : null);
         if (canonicalTargetKey) {
+          settleHostTransfer(canonicalTargetKey);
           hostLockManager.assertTransferAllowed(canonicalTargetKey, expectedOldToken, { managedLocally: Boolean(entry) });
         }
         if (entry) {
@@ -996,11 +1071,12 @@ export function createWorktreeAllocator({
             processGroupId: entry.custody.processGroupId,
             method: 'operator-settled',
           });
+        } else if (existingCur && existingCur.state !== 'released') {
+          settledProof = await recoverStoppedCustody(existingCur, 'operator-settled');
+        } else {
+          settledProof = { stopped: true, method: 'operator-settled' };
         }
-        // Validate the stop proof, transfer the host-wide workspace lockfile inside beforeCommitFn, and
-        // atomically persist the Hub release outbox INSIDE operatorTakeover's transaction. If SQLite COMMIT
-        // subsequently throws after lock transfer, compensate the host lockfile back to the prior token!
-        let transferredLock = null;
+        let stagedKey = null;
         let res;
         try {
           res = activeFence.operatorTakeover({
@@ -1010,34 +1086,18 @@ export function createWorktreeAllocator({
             recordReleaseOutbox: true,
             ...(req.ttlMs !== undefined ? { ttlMs: Number(req.ttlMs) } : {}),
             beforeCommitFn: (nextCustody) => {
-              transferHostWorkspaceLock(
+              stagedKey = nextCustody.resourceKey;
+              hostLockManager.stageTransfer(
                 nextCustody.resourceKey,
                 expectedOldToken,
                 nextCustody.ownerId,
                 nextCustody.containmentToken,
-                { managedLocally: Boolean(entry) },
+                { managedLocally: Boolean(entry), scope: transferScope },
               );
-              transferredLock = {
-                resourceKey: nextCustody.resourceKey,
-                newToken: nextCustody.containmentToken,
-                oldOwner: entry?.custody?.ownerId || currentCustody?.ownerId || 'previous-owner',
-                oldToken: expectedOldToken,
-              };
             },
           });
-        } catch (takeoverErr) {
-          if (transferredLock && transferredLock.oldToken) {
-            try {
-              transferHostWorkspaceLock(
-                transferredLock.resourceKey,
-                transferredLock.newToken,
-                transferredLock.oldOwner,
-                transferredLock.oldToken,
-                { managedLocally: Boolean(entry) },
-              );
-            } catch {}
-          }
-          throw takeoverErr;
+        } finally {
+          if (stagedKey) settleHostTransfer(stagedKey);
         }
         // Forget the managed Venue ONLY AFTER custody takeover and host-lock transfer have both succeeded!
         if (entry) {

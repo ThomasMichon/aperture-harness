@@ -19,6 +19,7 @@ const ALLOWED_OPERATIONS = new Set([
   'git.push', 'pr.create', 'pr.update', 'pr.merge', 'pr.comment', 'issue.create', 'issue.comment',
 ]);
 const REVISION_REQUIRED_OPS = new Set(['git.push', 'pr.merge', 'pr.update']);
+const runningIntentIds = new Set();
 
 // Strict allowlist of non-credential runtime environment keys safe to forward into worker shells.
 const WORKER_ENV_ALLOWLIST = new Set([
@@ -46,8 +47,40 @@ function tightenPrivateFile(filePath) {
   try { chmodSync(filePath, 0o600); } catch { /* Best-effort POSIX tightening. */ }
 }
 
-const CREDENTIAL_URL_CONFIG_RE = /(?:^|\r?\n)\s*(?:extraheader\s*=|helper\s*=|url\s*=\s*https?:\/\/[^/\s@]+:[^/\s@]+@)/imu;
-const SCOPED_HTTP_HEADER_SECTION_RE = /\[(?:http|credential)\s+"[^"]+"\][\s\S]*?(?=\r?\n\[|$)/giu;
+const EMBEDDED_HTTP_CREDENTIAL = /https?:\/\/[^/\s@]+@/iu;
+
+function checkGitConfig(raw, cfgPath) {
+  let section = '';
+  let scoped = false;
+  // Do not guess whether a multi-line value hides a URL or changes section parsing.
+  if (/\\\r?\n/u.test(raw)) throw new Error(`Refusing workspace Git config continuations: ${cfgPath}`);
+  for (let line of raw.split(/\r?\n/u)) {
+    line = line.trim();
+    if (!line || /^[#;]/u.test(line)) continue;
+    if (line.startsWith('[')) {
+      const header = /^\[([a-z0-9-]+)(?:(?:\s+"((?:\\.|[^"\\])*)")|(?:\.([^\]]+)))?\s*\]/iu.exec(line);
+      if (!header) throw new Error(`Unable to inspect workspace Git config section: ${cfgPath}`);
+      section = header[1].toLowerCase();
+      scoped = header[2] !== undefined || header[3] !== undefined;
+      if (section === 'include' || section === 'includeif') {
+        throw new Error(`Refusing workspace Git config includes: ${cfgPath}`);
+      }
+      if (section === 'url' && EMBEDDED_HTTP_CREDENTIAL.test((header[2] ?? header[3] ?? '').replace(/\\(.)/gu, '$1'))) {
+        throw new Error(`Refusing workspace Git config with embedded remote credentials: ${cfgPath}`);
+      }
+      line = line.slice(header[0].length).trim();
+    }
+    const entry = /^([a-z][a-z0-9-]*)(?:\s*=\s*(.*))?$/iu.exec(line) ?? /^([a-z][a-z0-9-]*)\s*[#;]/iu.exec(line);
+    if (!entry) continue;
+    const key = entry[1].toLowerCase();
+    if ((key === 'url' || key === 'pushurl') && EMBEDDED_HTTP_CREDENTIAL.test((entry[2] ?? '').replace(/"/gu, ''))) {
+      throw new Error(`Refusing workspace Git config with embedded remote credentials: ${cfgPath}`);
+    }
+    if (scoped && ((section === 'http' && key === 'extraheader') || (section === 'credential' && key === 'helper'))) {
+      throw new Error(`Refusing workspace Git config with URL-scoped credential/extraHeader override: ${cfgPath}`);
+    }
+  }
+}
 
 /**
  * Inspects a workspace's `.git/config` (and linked worktree commondir config) for URL-scoped
@@ -56,27 +89,34 @@ const SCOPED_HTTP_HEADER_SECTION_RE = /\[(?:http|credential)\s+"[^"]+"\][\s\S]*?
  */
 export function assertWorkspaceGitConfigSafe(workspaceDir) {
   if (typeof workspaceDir !== 'string' || !workspaceDir.trim()) return { ok: true, checkedFiles: [] };
-  const dotGit = join(resolve(workspaceDir), '.git');
-  if (!existsSync(dotGit)) return { ok: true, checkedFiles: [] };
+  let root = resolve(workspaceDir);
+  while (!existsSync(join(root, '.git'))) {
+    const parent = dirname(root);
+    if (parent === root) return { ok: true, checkedFiles: [] };
+    root = parent;
+  }
+  const dotGit = join(root, '.git');
 
   const configPaths = new Set();
   try {
     const st = statSync(dotGit);
     if (st.isDirectory()) {
       configPaths.add(join(dotGit, 'config'));
+      configPaths.add(join(dotGit, 'config.worktree'));
     } else if (st.isFile()) {
       const content = readFileSync(dotGit, 'utf8');
       const m = /^gitdir:\s*(.+)$/imu.exec(content);
       if (m) {
-        const gitDir = isAbsolute(m[1].trim()) ? m[1].trim() : resolve(resolve(workspaceDir), m[1].trim());
+        const gitDir = isAbsolute(m[1].trim()) ? m[1].trim() : resolve(root, m[1].trim());
         configPaths.add(join(gitDir, 'config'));
+        configPaths.add(join(gitDir, 'config.worktree'));
         const commonFile = join(gitDir, 'commondir');
         if (existsSync(commonFile)) {
           const commonRel = readFileSync(commonFile, 'utf8').trim();
           const commonDir = isAbsolute(commonRel) ? commonRel : resolve(gitDir, commonRel);
           configPaths.add(join(commonDir, 'config'));
-        }
-      }
+        } else throw new Error('Invalid .git pointer');
+      } else throw new Error('Invalid .git entry');
     }
   } catch (err) {
     throw new Error(`Unable to inspect workspace Git config at "${workspaceDir}": ${err?.message || err}`);
@@ -86,18 +126,7 @@ export function assertWorkspaceGitConfigSafe(workspaceDir) {
   for (const cfgPath of configPaths) {
     if (!existsSync(cfgPath)) continue;
     checkedFiles.push(cfgPath);
-    const raw = readFileSync(cfgPath, 'utf8');
-    // 1. Reject embedded user:pass@ credentials in any remote/url entry
-    if (/^\s*(?:url|pushurl)\s*=\s*https?:\/\/[^/\s@]+:[^/\s@]+@/imu.test(raw)) {
-      throw new Error(`Refusing workspace Git config with embedded remote credentials: ${cfgPath}`);
-    }
-    // 2. Reject URL-scoped `[http "<url>"]` extraHeader or `[credential "<url>"]` helper overrides
-    const matches = raw.match(SCOPED_HTTP_HEADER_SECTION_RE) || [];
-    for (const section of matches) {
-      if (CREDENTIAL_URL_CONFIG_RE.test(section)) {
-        throw new Error(`Refusing workspace Git config with URL-scoped credential/extraHeader override: ${cfgPath}`);
-      }
-    }
+    checkGitConfig(readFileSync(cfgPath, 'utf8'), cfgPath);
   }
   return { ok: true, checkedFiles };
 }
@@ -290,15 +319,11 @@ export function openWriteBroker(dbPath = ':memory:', {
         handleIncarnation = persisted ?? 1;
       }
       if (persisted === null || handleIncarnation > persisted) {
+        assertExecutorsSettled(handleIncarnation);
         db.prepare('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
           .run('authorityIncarnation', String(handleIncarnation));
         if (persisted !== null && handleIncarnation > persisted) {
           db.prepare('UPDATE grants SET revoked = 1 WHERE authority_incarnation < ?').run(handleIncarnation);
-          db.prepare(`
-            UPDATE write_intents
-            SET status = 'outcome-unknown', error_detail = 'abandoned-prior-incarnation', updated_at = ?
-            WHERE status = 'pending' AND authority_incarnation < ?
-          `).run(currentIso(), handleIncarnation);
         }
       }
       db.exec('COMMIT');
@@ -354,11 +379,15 @@ export function openWriteBroker(dbPath = ':memory:', {
 
   const activeInFlightControllers = new Map(); // intentId -> { controller: AbortController, grantId }
 
+  function assertExecutorsSettled(nextIncarnation) {
+    if (db.prepare("SELECT 1 FROM write_intents WHERE status = 'pending' AND authority_incarnation < ? LIMIT 1").get(nextIncarnation)) {
+      throw new Error('Cannot advance write broker while prior executors are unsettled');
+    }
+  }
+
   function abortInFlightExecutions(reason = 'authority-incarnation-advanced') {
-    for (const [id, entry] of [...activeInFlightControllers.entries()]) {
-      const ctrl = entry?.controller || entry;
-      try { ctrl.abort(new Error(reason)); } catch {}
-      activeInFlightControllers.delete(id);
+    for (const { controller } of activeInFlightControllers.values()) {
+      controller.abort(new Error(reason));
     }
   }
 
@@ -366,10 +395,6 @@ export function openWriteBroker(dbPath = ':memory:', {
     if (!Number.isInteger(nextIncarnation) || nextIncarnation < 1) {
       throw new Error(`nextIncarnation (${String(nextIncarnation)}) must be a positive integer`);
     }
-    // Abort every in-flight local provider execution BEFORE advancing the incarnation so stale
-    // executors receive immediate cancellation at the provider-send boundary!
-    abortInFlightExecutions(`authority incarnation advancing to ${nextIncarnation}`);
-    const nowIso = currentIso();
     db.exec('BEGIN IMMEDIATE');
     try {
       const persisted = readPersistedIncarnation();
@@ -379,19 +404,15 @@ export function openWriteBroker(dbPath = ':memory:', {
       if (nextIncarnation <= persisted) {
         throw new Error(`nextIncarnation (${nextIncarnation}) must exceed persisted (${persisted})`);
       }
+      assertExecutorsSettled(nextIncarnation);
       db.prepare('UPDATE meta SET value = ? WHERE key = ?').run(String(nextIncarnation), 'authorityIncarnation');
       // Revoke every grant issued under any prior authority incarnation (prevents dual-Gateway external mutations).
       db.prepare('UPDATE grants SET revoked = 1 WHERE authority_incarnation < ?').run(nextIncarnation);
-      // Transition abandoned pending intents from prior incarnations to outcome-unknown for explicit reconciliation.
-      db.prepare(`
-        UPDATE write_intents
-        SET status = 'outcome-unknown', error_detail = 'abandoned-prior-incarnation', updated_at = ?
-        WHERE status = 'pending' AND authority_incarnation < ?
-      `).run(nowIso, nextIncarnation);
       db.exec('COMMIT');
       handleIncarnation = nextIncarnation;
     } catch (err) {
       db.exec('ROLLBACK');
+      if (activeInFlightControllers.size > 0) abortInFlightExecutions(`authority incarnation advancing to ${nextIncarnation}`);
       throw err;
     }
     return { authorityIncarnation: handleIncarnation };
@@ -489,6 +510,7 @@ export function openWriteBroker(dbPath = ':memory:', {
         const placeholders = cleanIds.map(() => '?').join(', ');
         rows = db.prepare(`SELECT intent_id FROM write_intents WHERE status = 'pending' AND executor_id IN (${placeholders})`)
           .all(...cleanIds);
+        if (rows.some(row => runningIntentIds.has(row.intent_id))) throw new Error('Cannot recover intents from a running executor');
         if (rows.length > 0) {
           db.prepare(`
             UPDATE write_intents
@@ -499,6 +521,7 @@ export function openWriteBroker(dbPath = ':memory:', {
       } else if (includeAllPriorExecutors) {
         rows = db.prepare("SELECT intent_id FROM write_intents WHERE status = 'pending' AND executor_id != ?")
           .all(safeExecutorId);
+        if (rows.some(row => runningIntentIds.has(row.intent_id))) throw new Error('Cannot recover intents from a running executor');
         if (rows.length > 0) {
           db.prepare(`
             UPDATE write_intents
@@ -634,7 +657,10 @@ export function openWriteBroker(dbPath = ':memory:', {
     // response can NEVER overwrite a recovery, reconciliation, or prior-incarnation hold.
     const admittedIncarnation = handleIncarnation;
     const execController = new AbortController();
-    activeInFlightControllers.set(intentId, { controller: execController, grantId });
+    let settleExecution;
+    const settled = new Promise(resolveSettled => { settleExecution = resolveSettled; });
+    activeInFlightControllers.set(intentId, { controller: execController, grantId, settled });
+    runningIntentIds.add(intentId);
     const assertIncarnationCurrent = () => {
       if (brokerClosed) {
         throw new Error(`External write intent "${intentId}" cancelled: write broker is shutting down`);
@@ -660,9 +686,6 @@ export function openWriteBroker(dbPath = ':memory:', {
         assertIncarnationCurrent,
       });
 
-      if (brokerClosed) {
-        return { deduplicated: false, intent: { intentId, status: 'outcome-unknown', errorDetail: 'broker-closed-during-write' } };
-      }
       const doneIso = currentIso();
       if (outcome && outcome.ok === true) {
         db.prepare(`
@@ -690,9 +713,6 @@ export function openWriteBroker(dbPath = ':memory:', {
       `).run(String(outcome?.reason || 'ambiguous-provider-response').slice(0, 256), doneIso, intentId, safeExecutorId, admittedIncarnation);
       return { deduplicated: false, intent: formatIntent(db.prepare('SELECT * FROM write_intents WHERE intent_id = ?').get(intentId)) };
     } catch (err) {
-      if (brokerClosed) {
-        return { deduplicated: false, intent: { intentId, status: 'outcome-unknown', errorDetail: String(err?.message || 'broker-closed') } };
-      }
       const failIso = currentIso();
       const confirmedNotSent = err?.confirmedNotApplied === true;
       const nextStatus = confirmedNotSent ? 'rejected' : 'outcome-unknown';
@@ -704,6 +724,8 @@ export function openWriteBroker(dbPath = ':memory:', {
       return { deduplicated: false, intent: formatIntent(db.prepare('SELECT * FROM write_intents WHERE intent_id = ?').get(intentId)) };
     } finally {
       activeInFlightControllers.delete(intentId);
+      runningIntentIds.delete(intentId);
+      settleExecution();
     }
   }
 
@@ -748,34 +770,35 @@ export function openWriteBroker(dbPath = ':memory:', {
 
   let brokerClosed = false;
   let dbClosed = false;
+  let shutdownPromise;
 
   function shutdown({ reason = 'broker-shutdown' } = {}) {
-    const wasClosed = brokerClosed;
-    brokerClosed = true;
-    for (const entry of activeInFlightControllers.values()) {
-      const ctrl = entry?.controller || entry;
-      try { ctrl.abort(new Error(reason)); } catch {}
+    if (!shutdownPromise) {
+      brokerClosed = true;
+      const settling = [...activeInFlightControllers.values()].map(entry => entry.settled);
+      shutdownPromise = Promise.all(settling);
+      abortInFlightExecutions(reason);
     }
-    activeInFlightControllers.clear();
-    if (!wasClosed && !dbClosed) {
-      try {
-        recoverAbandonedIntents({ stoppedExecutorIds: [safeExecutorId], reason });
-      } catch {}
-    }
+    return shutdownPromise;
   }
 
   function close() {
-    if (!brokerClosed) shutdown({ reason: 'broker-closed' });
-    if (!dbClosed) {
-      dbClosed = true;
-      db.close();
-    }
+    const finish = () => {
+      if (!dbClosed) {
+        dbClosed = true;
+        db.close();
+      }
+    };
+    const settling = shutdown({ reason: 'broker-closed' });
+    if (activeInFlightControllers.size === 0) finish();
+    else return settling.then(finish);
   }
 
   return {
     get authorityIncarnation() { return readPersistedIncarnation(); },
     get handleIncarnation() { return handleIncarnation; },
     get executorId() { return safeExecutorId; },
+    abortInFlightExecutions,
     advanceIncarnation,
     issueGrant,
     revokeGrant,

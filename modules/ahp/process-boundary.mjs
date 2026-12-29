@@ -1,7 +1,102 @@
 import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
+import { accessSync, chownSync, constants, existsSync, mkdirSync, readFileSync, rmdirSync, statSync, statfsSync, writeFileSync } from 'node:fs';
+import { isAbsolute, join, resolve } from 'node:path';
+import { sealLocalBoundaryStopProof } from '../gateway/custody-attestation.mjs';
+
+const CGROUP2_MAGIC = 0x63677270;
+
+export function linuxVenueContainmentOptions(env = process.env) {
+  if (process.platform !== 'linux') throw new Error('Writable Venues require Linux cgroup v2 containment');
+  const root = env.APERTURE_VENUE_CGROUP_ROOT;
+  const uid = Number(env.APERTURE_VENUE_WORKER_UID);
+  const gid = Number(env.APERTURE_VENUE_WORKER_GID ?? uid);
+  if (!root || !isAbsolute(root) || !Number.isSafeInteger(uid) || uid <= 0 || !Number.isSafeInteger(gid) || gid <= 0) {
+    throw new Error('Venue containment requires an absolute APERTURE_VENUE_CGROUP_ROOT and non-root APERTURE_VENUE_WORKER_UID/GID');
+  }
+  return { root: resolve(root), uid, gid };
+}
+
+export function createLinuxVenueProcessBoundary({ root, uid, gid, boundaryId = null, fs = {
+  accessSync, chownSync, mkdirSync, readFileSync, rmdirSync, statSync, statfsSync, writeFileSync,
+} } = {}) {
+  const rootStat = fs.statSync(root);
+  if (fs.statfsSync(root).type !== CGROUP2_MAGIC || rootStat.uid === uid || (rootStat.mode & 0o077) !== 0) {
+    throw new Error('Venue containment root must be a private delegated cgroup v2 directory inaccessible to the worker UID');
+  }
+  const rootId = createHash('sha256').update(`${rootStat.dev}:${rootStat.ino}`).digest('hex').slice(0, 16);
+  const id = boundaryId ?? `cg-${rootId}-${randomUUID()}`;
+  if (!/^cg-[a-f0-9]{16}-[a-f0-9-]{36}$/u.test(id) || !id.startsWith(`cg-${rootId}-`)) {
+    throw new Error(`Venue boundary "${id}" does not belong to this delegated cgroup root`);
+  }
+  const group = join(root, id);
+  const procsPath = join(group, 'cgroup.procs');
+  const eventsPath = join(group, 'cgroup.events');
+  const killPath = join(group, 'cgroup.kill');
+  if (!boundaryId) fs.mkdirSync(group);
+  let closed = Boolean(boundaryId);
+  let removed = false;
+  const populated = () => {
+    if (removed) return false;
+    let raw;
+    try { raw = fs.readFileSync(eventsPath, 'utf8'); } catch (err) {
+      if (boundaryId && err.code === 'ENOENT') {
+        removed = true;
+        return false;
+      }
+      throw err;
+    }
+    const m = /^populated ([01])$/mu.exec(raw);
+    if (!m) throw new Error(`Cannot read populated status for Venue cgroup "${id}"`);
+    return m[1] === '1';
+  };
+  const getLivePids = () => removed ? [] : fs.readFileSync(procsPath, 'utf8').trim().split(/\s+/u).filter(Boolean).map(Number);
+  // Check these interfaces before spawning anything. cgroup.kill also stops writers
+  // that fork or start a new process group during shutdown.
+  populated();
+  if (!removed) fs.accessSync(killPath, constants.W_OK);
+  return {
+    get boundaryId() { return id; },
+    get closed() { return closed; },
+    workerIdentity: { uid, gid },
+    prepareWorkerDirectory(path) { fs.chownSync(path, uid, gid); },
+    getLivePids,
+    createSdkConnection(RuntimeConnection, { runtimePath, baseDirectory, env }) {
+      if (closed || !runtimePath || !isAbsolute(runtimePath)) {
+        throw new Error('A contained Venue requires an absolute Copilot runtime executable (--runtime-executable)');
+      }
+      return RuntimeConnection.forSpawnedStdio({
+        path: '/bin/sh',
+        args: ['-ec', 'printf "%s\\n" "$$" > "$1"; uid=$2 gid=$3; shift 3; exec /usr/bin/setpriv --no-new-privs --reuid "$uid" --regid "$gid" --clear-groups --inh-caps=-all --ambient-caps=-all --bounding-set=-all -- "$@"', 'aperture-venue', procsPath, String(uid), String(gid), runtimePath],
+        env,
+        baseDirectory,
+      });
+    },
+    assertSdkEnrolled() {
+      if (closed || getLivePids().length === 0 || !populated()) {
+        throw new Error(`SDK runtime was not enrolled in Venue cgroup "${id}"`);
+      }
+    },
+    async terminateAll({ graceMs = 3000 } = {}) {
+      closed = true;
+      if (populated()) fs.writeFileSync(killPath, '1');
+      if (!await waitForExit(populated, graceMs)) throw new Error(`Venue cgroup "${id}" is still populated`);
+    },
+    verifyStopped({ containmentToken, authorityIncarnation, processGroupId = id, method = 'process-tree-exit' } = {}) {
+      if (populated()) throw new Error(`Cannot certify stop proof: Venue cgroup "${id}" is still populated`);
+      // Removing the empty group also prevents a delayed launcher from joining after verification.
+      if (!removed) {
+        fs.rmdirSync(group);
+        removed = true;
+      }
+      closed = true;
+      return sealLocalBoundaryStopProof({
+        stopped: true, method, boundaryId: id, containmentToken, authorityIncarnation, processGroupId,
+        containmentKind: 'cgroup', pids: [], verifiedBy: 'os-process-boundary', verifiedAt: new Date().toISOString(),
+      });
+    },
+  };
+}
 
 /**
  * Probes whether a local OS PID (or POSIX process group when `asProcessGroup: true`) is still alive.
@@ -314,7 +409,7 @@ export function createVenueProcessBoundary({
         throw new Error(`Cannot certify stop proof for "${id}": enforced containment boundary is not verified empty`);
       }
     }
-    return {
+    return sealLocalBoundaryStopProof({
       stopped: true,
       method,
       boundaryId: id,
@@ -325,7 +420,7 @@ export function createVenueProcessBoundary({
       pids: [...entries.keys()],
       verifiedBy: 'os-process-boundary',
       verifiedAt: new Date().toISOString(),
-    };
+    });
   }
 
   return {

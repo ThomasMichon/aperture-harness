@@ -7,7 +7,7 @@ import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { openPipeStream } from '../gateway/ssh-bridge.mjs';
 import { buildWorkerCredentialEnv } from '../gateway/write-broker.mjs';
-import { createVenueProcessBoundary } from './process-boundary.mjs';
+import { createLinuxVenueProcessBoundary, linuxVenueContainmentOptions } from './process-boundary.mjs';
 
 const CREDENTIAL_SENSITIVE_SEGMENTS = new Set([
   '.ssh', '.gnupg', '.aws', '.azure', '.kube',
@@ -102,7 +102,8 @@ export function selectBoundarySafeNativeTools({
   dedicatedOsAccount = false,
   unsafeAllowSameUserShell = false,
 } = {}) {
-  const fileTools = ['view', 'grep', 'glob', 'edit', 'create'];
+  // The SDK's recursive tools cannot apply our path policy to every traversed file.
+  const fileTools = ['view', 'edit', 'create'];
   const shellTools = platform === 'win32'
     ? ['powershell', 'read_powershell']
     : ['bash', 'read_bash'];
@@ -269,7 +270,7 @@ export async function loadAhpSdkPackages({ sdkDir = null } = {}) {
 /**
  * Starts a zero-inference tools-only `@microsoft/copilot-sdk` Venue adapter bound to `workspace`.
  * - Enforces `venueModelRequests === 0` via a counting loopback 503 dummy provider (zero Copilot auth!).
- * - Exposes `<prefix>_{view,grep,glob,edit,create,bash|powershell}` over AHP 1.0 `session/activeClientSet`.
+ * - Exposes confined file tools and, within an OS credential boundary, shell tools over AHP.
  * - Supports dynamic `attach(...)` and `detach(...)` driven by Gateway Control Plane `venues.provision` / `venues.attach`.
  */
 export async function startVenueRuntime({
@@ -290,10 +291,15 @@ export async function startVenueRuntime({
   containerIsolated = null,
   dedicatedOsAccount = false,
   unsafeAllowSameUserShell = false,
+  runtimeExecutable = process.env.COPILOT_CLI_PATH,
+  loadSdk = loadAhpSdkPackages,
   onLog = null,
 } = {}) {
   if (!venueId || !prefix || !workspace) {
     throw new Error('startVenueRuntime requires venueId, prefix, and workspace');
+  }
+  if (typeof isCustodyValid !== 'function' || !isCustodyValid()) {
+    throw new Error('Venue startup requires active workspace custody');
   }
   const log = ev => { if (typeof onLog === 'function') onLog(ev); };
   const stateDir = resolve(baseDir || join(tmpdir(), `aperture-venue-state-${venueId}-${process.pid}`));
@@ -301,14 +307,6 @@ export async function startVenueRuntime({
   mkdirSync(workspace, { recursive: true });
   mkdirSync(stateDir, { recursive: true, mode: 0o700 });
   mkdirSync(workerHomeDir, { recursive: true, mode: 0o700 });
-  const boundary = processBoundary || createVenueProcessBoundary({ venueId });
-  const toolPolicy = selectBoundarySafeNativeTools({
-    platform: process.platform,
-    containerIsolated: containerIsolated ?? isRunningInContainerBoundary(),
-    dedicatedOsAccount,
-    unsafeAllowSameUserShell,
-  });
-
   // Build an allowlisted, Git-isolated read-only worker environment with an isolated HOME so Venue shells
   // never read ambient ~/.git-credentials, ~/.ssh, or repository-local credential helpers.
   const workerEnv = buildVenueWorkerEnv({
@@ -316,12 +314,17 @@ export async function startVenueRuntime({
     readOnlyToken,
     readOnlyCredentialHelper,
     isolatedHomeDir: workerHomeDir,
+    workspaceDir: workspace,
   });
-  if (workerEnv.PATH) {
-    process.env.PATH = workerEnv.PATH;
-  }
 
-  const { CopilotClient, RuntimeConnection, AhpClient, WebSocketTransport } = await loadAhpSdkPackages({ sdkDir });
+  const { CopilotClient, RuntimeConnection, AhpClient, WebSocketTransport } = await loadSdk({ sdkDir });
+  const boundary = processBoundary || createLinuxVenueProcessBoundary(linuxVenueContainmentOptions());
+  const toolPolicy = selectBoundarySafeNativeTools({
+    platform: process.platform,
+    containerIsolated: containerIsolated ?? isRunningInContainerBoundary(),
+    dedicatedOsAccount: dedicatedOsAccount || Boolean(boundary.workerIdentity),
+    unsafeAllowSameUserShell,
+  });
 
   // Zero-inference proof server: any unexpected model call increments venueModelRequests and fails closed with 503.
   let venueModelRequests = 0;
@@ -339,22 +342,18 @@ export async function startVenueRuntime({
   const nativeMap = new Map();
   const projectedTools = [];
   try {
+    boundary.prepareWorkerDirectory?.(stateDir);
+    boundary.prepareWorkerDirectory?.(workerHomeDir);
     venueSdk = new CopilotClient({
       mode: 'coding-agent',
-      runtime: RuntimeConnection.forDefault({ baseDirectory: stateDir, env: workerEnv }),
+      runtime: boundary.createSdkConnection(RuntimeConnection, {
+        runtimePath: runtimeExecutable, baseDirectory: stateDir, env: workerEnv,
+      }),
       github: { useLoggedInUser: false },
     });
     await venueSdk.start();
-    const sdkPid = venueSdk?.process?.pid ?? venueSdk?.runtime?.pid ?? venueSdk?._process?.pid ?? null;
-    if (Number.isInteger(sdkPid) && sdkPid > 0) {
-      try {
-        boundary.registerPid(sdkPid, { asProcessGroup: process.platform !== 'win32' });
-      } catch (regErr) {
-        if (toolPolicy.credentialBoundary !== 'container') {
-          boundary.markContainmentUnverified?.(regErr?.message || 'sdk-child-not-pgid-leader');
-        }
-      }
-    }
+    boundary.assertSdkEnrolled();
+    if (!isCustodyValid()) throw new Error('Workspace custody was lost during SDK startup');
 
     const listedTools = await venueSdk.rpc.tools.list({});
     const nativeCandidates = toolPolicy.nativeCandidates;
@@ -391,6 +390,7 @@ export async function startVenueRuntime({
     });
     await venueSession.rpc.tools.initializeAndValidate();
   } catch (initErr) {
+    try { await boundary.terminateAll(); } catch {}
     if (venueSdk) { try { await venueSdk.stop(); } catch {} }
     try { await new Promise(r => dummyServer.close(() => r())); } catch {}
     throw initErr;
@@ -569,7 +569,7 @@ export async function startVenueRuntime({
   let runtimeDisposing = false;
 
   async function attach(req, { isReconnect = false } = {}) {
-    if (runtimeDisposing) {
+    if (runtimeDisposing || boundary.closed || !isCustodyValid()) {
       throw new Error(`Venue "${venueId}" is disposing/shutting down; refusing new attachment`);
     }
     const sessionId = String(req.sessionId || '').trim();
@@ -623,8 +623,11 @@ export async function startVenueRuntime({
         await Promise.allSettled([...existing.inFlightExecutions]);
       }
     }
+    if (runtimeDisposing || boundary.closed || !isCustodyValid()) {
+      throw new Error('Venue closed admissions during attachment');
+    }
     const myGen = bumpSessionGen(sessionId);
-    const isCurrent = () => sessionAttachGen.get(sessionId) === myGen;
+    const isCurrent = () => !runtimeDisposing && !boundary.closed && sessionAttachGen.get(sessionId) === myGen;
     const clientId = `aperture-venue-${venueId}-${process.pid}`;
 
     // Build projected tool list for the requested prefix (normally matches venue prefix).
@@ -1105,6 +1108,7 @@ export async function startVenueRuntime({
   }
 
   function resumeAdmission() {
+    if (runtimeDisposing || boundary.closed) return;
     for (const att of activeAttachments.values()) {
       if (!att.explicitlyDetached && !att.disconnected) att.admitting = true;
     }
@@ -1118,6 +1122,7 @@ export async function startVenueRuntime({
       if (!isCustodyValid()) {
         clearInterval(custodyWatchdog);
         custodyWatchdog = null;
+        runtimeDisposing = true;
         for (const att of activeAttachments.values()) att.admitting = false;
         boundary.terminateAll().catch(() => {});
         detach({ force: true }).catch(() => {});
@@ -1179,7 +1184,9 @@ export async function startVenueRuntime({
       // Stop admissions, terminate contained processes, and stop SDK BEFORE awaiting in-flight tool drain
       // so a hanging foreground shell never deadlocks venue.destroy, operator takeover, or allocator shutdown!
       try { await boundary.terminateAll(); } catch (err) { errors.push(`processBoundary.terminateAll: ${err?.message || err}`); }
-      try { await venueSdk.stop(); } catch (err) { errors.push(`venueSdk.stop: ${err?.message || err}`); }
+      try { await venueSdk.stop(); } catch (err) {
+        log({ event: 'venue-sdk-close-error', venueId, error: err?.message || String(err) });
+      }
       try {
         let timer = null;
         await Promise.race([
@@ -1190,7 +1197,7 @@ export async function startVenueRuntime({
           }),
         ]).finally(() => { if (timer) clearTimeout(timer); });
       } catch (err) {
-        errors.push(`detach: ${err?.message || err}`);
+        log({ event: 'venue-detach-close-error', venueId, error: err?.message || String(err) });
       }
       try { await new Promise(r => dummyServer.close(() => r())); } catch {}
       if (errors.length > 0) {

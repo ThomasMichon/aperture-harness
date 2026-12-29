@@ -1,25 +1,21 @@
-import { existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { hostname, homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { openStdioCommandCarrier } from '../gateway/carriers.mjs';
+import { attestCustodyReleases, readCustodyKeyFile } from '../gateway/custody-attestation.mjs';
+import { normalizeResourceKey, openResourceFence } from '../gateway/resource-fence.mjs';
 import { resolveConnectorAuthOnDemand } from '../gateway/cli.mjs';
 import { createGatewayConnector } from '../gateway/connector.mjs';
 import { createGatewayControlClient } from '../gateway/control-api.mjs';
 import { startProductionAhpHost } from './host-runtime.mjs';
 import { startVenueRuntime } from './venue-runtime.mjs';
+import { createLinuxVenueProcessBoundary, linuxVenueContainmentOptions } from './process-boundary.mjs';
 import {
-  createHostWorkspaceLockManager, createWorktreeAllocator, registerWorktreeAllocatorOnGateway,
+  createHostWorkspaceLockManager, createWorktreeAllocator, defaultVenueCustodyPath,
+  isRunningInOciContainer, registerWorktreeAllocatorOnGateway, resolveHostFenceDir,
 } from './worktree-allocator.mjs';
-
-function isRunningInOciContainer() {
-  return Boolean(
-    process.env.container === 'podman'
-    || process.env.container === 'oci'
-    || existsSync('/run/.containerenv')
-    || existsSync('/.dockerenv'),
-  );
-}
 
 function parseArgs(argv) {
   const positional = [];
@@ -92,10 +88,38 @@ function resolveConnectorOptions(flags, fallbackMachineId) {
   }
   return {
     machineId,
+    authorityId: raw.authorityId,
     ...(raw.endpoints ? { endpoints: raw.endpoints } : {}),
     ...(openCarrier ? { openCarrier } : {}),
     getAuth,
   };
+}
+
+function resolveVenueCustodyOptions(flags, connOpts, container) {
+  const hostFenceDir = resolveHostFenceDir({
+    configured: flags['host-fence-dir'] || process.env.APERTURE_HOST_FENCE_DIR,
+    container,
+  });
+  const authorityId = flags['authority-id'] || connOpts.authorityId
+    || (connOpts.endpoints?.length && [...connOpts.endpoints].sort().join('\n'));
+  const defaultDb = defaultVenueCustodyPath(hostFenceDir, authorityId);
+  const fencePath = flags['resource-fence-db'] ? resolve(flags['resource-fence-db']) : defaultDb;
+  if (container && fencePath !== defaultDb) {
+    throw new Error('OCI Venue custody database must use the shared host mount and Gateway authority identity');
+  }
+  const custodyScope = JSON.stringify(fencePath === defaultDb ? ['gateway', authorityId] : ['database', fencePath]);
+  const keyFile = flags['custody-attestation-key-file'] || process.env.APERTURE_CUSTODY_ATTESTATION_KEY_FILE;
+  if (!keyFile) throw new Error('Venue requires a private --custody-attestation-key-file');
+  const containment = linuxVenueContainmentOptions();
+  const attestationKey = readCustodyKeyFile(keyFile, { excludedUid: containment.uid });
+  mkdirSync(hostFenceDir, { recursive: true, mode: 0o700 });
+  const lockRoot = statSync(hostFenceDir);
+  if (!lockRoot.isDirectory() || lockRoot.uid === containment.uid || (lockRoot.mode & 0o077) !== 0) {
+    throw new Error('Venue host custody mount must be private and inaccessible to the worker UID');
+  }
+  const runtimeExecutable = flags['runtime-executable'] || process.env.COPILOT_CLI_PATH;
+  if (!runtimeExecutable || !existsSync(runtimeExecutable)) throw new Error('Venue requires --runtime-executable or COPILOT_CLI_PATH');
+  return { hostFenceDir, custodyScope, fencePath, attestationKey, containment, runtimeExecutable: resolve(runtimeExecutable) };
 }
 
 function waitForShutdown(onShutdown) {
@@ -121,6 +145,7 @@ export async function main(argv) {
     console.log('  host       --host-id <id> --workspace <dir> --base-dir <dir> [--gateway-ws <url> --gateway-token-file <f> | --connector-config <f>] [--model <m>] [--sdk-dir <d>]');
     console.log('  allocator  --sources-file <json> --worktrees-root <dir> [--machine <id>] [--gateway-ws <url> --gateway-token-file <f> | --connector-config <f>] [--sdk-dir <d>]');
     console.log('  venue      --venue-id <id> --prefix <p> --workspace <dir> [--gateway-ws <url> --gateway-token-file <f> | --connector-config <f>] [--sdk-dir <d>]');
+    console.log('  For allocator and venue: --host-fence-dir <shared-mount> --custody-attestation-key-file <key-file> --runtime-executable <file> [--authority-id <id>]. See docs/self-hosting.md for Linux cgroup setup.');
     return;
   }
 
@@ -169,7 +194,8 @@ export async function main(argv) {
   }
 
   if (command === 'allocator') {
-    if (!isRunningInOciContainer() && !flags['allow-native-venue']) {
+    const container = isRunningInOciContainer();
+    if (!container && !flags['allow-native-venue']) {
       throw new Error('Worktree Venue Allocator defaults to OCI container execution (visions/ahp-hosts-and-venues.md). Run inside a container with mounted repositories or pass --allow-native-venue for an explicit workstation-resident Venue.');
     }
     if (typeof flags['sources-file'] !== 'string' || typeof flags['worktrees-root'] !== 'string') {
@@ -179,38 +205,38 @@ export async function main(argv) {
     const sources = Array.isArray(sourcesDoc) ? sourcesDoc : (Array.isArray(sourcesDoc.sources) ? sourcesDoc.sources : []);
     const machineId = typeof flags.machine === 'string' ? flags.machine : `${hostname().toLowerCase()}-allocator`;
     const connOpts = resolveConnectorOptions(flags, machineId);
+    const custodyOptions = resolveVenueCustodyOptions(flags, connOpts, container);
     const connector = createGatewayConnector(connOpts);
     await connector.start();
     const controlClient = createGatewayControlClient({ connector });
 
-    const allocatorHostFenceDir = typeof flags['host-fence-dir'] === 'string' && flags['host-fence-dir'].trim()
-      ? resolve(flags['host-fence-dir'].trim())
-      : (process.env.APERTURE_HOST_FENCE_DIR ? resolve(process.env.APERTURE_HOST_FENCE_DIR) : null);
     const allocator = createWorktreeAllocator({
       machineId: connOpts.machineId,
       worktreesRoot: resolve(flags['worktrees-root']),
-      resourceFencePath: typeof flags['resource-fence-db'] === 'string'
-        ? resolve(flags['resource-fence-db'])
-        : join(resolve(flags['worktrees-root']), '.aperture-custody.sqlite'),
-      ...(allocatorHostFenceDir ? { hostFenceDir: allocatorHostFenceDir } : {}),
+      resourceFencePath: custodyOptions.fencePath,
+      hostFenceDir: custodyOptions.hostFenceDir,
+      custodyScope: custodyOptions.custodyScope,
+      workerIdentity: { uid: custodyOptions.containment.uid, gid: custodyOptions.containment.gid },
+      createProcessBoundary: () => createLinuxVenueProcessBoundary(custodyOptions.containment),
+      recoverProcessBoundary: boundaryId => createLinuxVenueProcessBoundary({ ...custodyOptions.containment, boundaryId }),
       sources,
-      launchVenue: ({ venueId, prefix, workspace, repo, branch, processBoundary, isCustodyValid }) => startVenueRuntime({
-        venueId,
-        prefix,
-        workspace,
-        repo,
-        branch,
-        processBoundary,
-        isCustodyValid,
-        sdkDir,
-        connector,
-        controlClient,
-        onLog: log,
-      }),
+      async launchVenue({ venueId, prefix, workspace, repo, branch, processBoundary, isCustodyValid, custody }) {
+        const reply = await performCustodySync();
+        if (!reply.acceptedKeys.includes(custody.resourceKey) || !isCustodyValid()) {
+          throw new Error('Gateway did not admit the Venue custody grant');
+        }
+        return startVenueRuntime({
+          venueId, prefix, workspace, repo, branch, processBoundary, isCustodyValid, sdkDir,
+          runtimeExecutable: custodyOptions.runtimeExecutable, connector, controlClient, onLog: log,
+        });
+      },
     });
 
     const performCustodySync = () => allocator.syncWithHubAuthority({
-      syncFn: payload => controlClient.call('fence.sync', payload),
+      syncFn: payload => controlClient.call('fence.sync', {
+        ...payload,
+        releasedKeys: attestCustodyReleases(payload.releasedKeys, custodyOptions.attestationKey),
+      }),
     });
     const runCustodySync = () => performCustodySync().catch(err => {
       log({ event: 'venue-allocator-fence-sync-error', machineId: connOpts.machineId, error: err?.message || String(err) });
@@ -258,15 +284,16 @@ export async function main(argv) {
   }
 
   if (command === 'venue') {
-    if (!isRunningInOciContainer() && !flags['allow-native-venue']) {
+    const container = isRunningInOciContainer();
+    if (!container && !flags['allow-native-venue']) {
       throw new Error('Standalone Venue runtime defaults to OCI container execution (visions/ahp-hosts-and-venues.md). Run inside a container or pass --allow-native-venue for an explicit workstation-resident Venue.');
     }
     if (typeof flags.prefix !== 'string' || typeof flags.workspace !== 'string') {
       throw new Error('aperture ahp venue requires --prefix <p> and --workspace <dir>');
     }
-    const venueId = typeof flags['venue-id'] === 'string' ? flags['venue-id'] : `venue-${flags.prefix}-${process.pid}`;
     const fallbackMachineId = typeof flags.machine === 'string' ? flags.machine : `${hostname().toLowerCase()}-venue`;
     const connOpts = resolveConnectorOptions(flags, fallbackMachineId);
+    const custodyOptions = resolveVenueCustodyOptions(flags, connOpts, container);
     const effectiveMachineId = connOpts.machineId;
     const connector = createGatewayConnector(connOpts);
     await connector.start();
@@ -275,20 +302,15 @@ export async function main(argv) {
     // Resolve the realpath of the workspace on the host FIRST so symlinks/junctions always collapse
     // to the exact same canonical custody key, then acquire BOTH local DB custody AND the shared
     // host-wide workspace lock used by createWorktreeAllocator().
-    const { openResourceFence } = await import('../gateway/resource-fence.mjs');
-    const { createVenueProcessBoundary } = await import('./process-boundary.mjs');
     const rawWorkspace = resolve(flags.workspace);
     if (!existsSync(rawWorkspace)) mkdirSync(rawWorkspace, { recursive: true });
     const venueWorkspace = realpathSync(rawWorkspace);
-    const fencePath = typeof flags['resource-fence-db'] === 'string' && flags['resource-fence-db'].trim()
-      ? resolve(flags['resource-fence-db'].trim())
-      : join(homedir(), '.aperture', 'resource-fence.sqlite');
-    const hostFenceDir = typeof flags['host-fence-dir'] === 'string' && flags['host-fence-dir'].trim()
-      ? resolve(flags['host-fence-dir'].trim())
-      : null;
-    const standaloneFence = openResourceFence(fencePath);
-    const hostLockManager = createHostWorkspaceLockManager({ hostFenceDir, machineId: effectiveMachineId });
-    const processBoundary = createVenueProcessBoundary({ venueId });
+    const venueId = typeof flags['venue-id'] === 'string' ? flags['venue-id']
+      : `venue-${flags.prefix}-${createHash('sha256').update(venueWorkspace).digest('hex').slice(0, 12)}`;
+    const standaloneFence = openResourceFence(custodyOptions.fencePath);
+    const hostLockManager = createHostWorkspaceLockManager({ hostFenceDir: custodyOptions.hostFenceDir, machineId: effectiveMachineId });
+    const processBoundary = createLinuxVenueProcessBoundary(custodyOptions.containment);
+    const resource = { kind: 'worktree', machineId: effectiveMachineId, path: venueWorkspace, resolvedPath: venueWorkspace };
 
     let standaloneCustody = null;
     let runtime = null;
@@ -318,7 +340,7 @@ export async function main(argv) {
         await controlClient.call('fence.sync', {
           machineId: effectiveMachineId,
           custodyEntries: [],
-          releasedKeys: [{ resourceKey, proofOfStop }],
+          releasedKeys: attestCustodyReleases([{ resourceKey, proofOfStop }], custodyOptions.attestationKey),
         });
         standaloneFence.clearPendingHubReleases([{ resourceKey, containmentToken: proofOfStop.containmentToken }]);
       } catch (err) {
@@ -364,13 +386,16 @@ export async function main(argv) {
         } catch (err) {
           log({ event: 'standalone-venue-custody-release-error', venueId, error: err?.message || String(err) });
         }
+      } else if (verifiedStopped) {
+        try { processBoundary.verifyStopped(); } catch {}
       }
       try { standaloneFence.close(); } catch {}
     };
 
     const syncStandaloneWithHub = async () => {
       const canonicalMach = String(effectiveMachineId || '').trim().toLowerCase();
-      const activeEntries = standaloneCustody ? standaloneFence.listCustody({ state: 'active', machineId: effectiveMachineId }) : [];
+      const current = standaloneCustody ? standaloneFence.getCustody(resource) : null;
+      const activeEntries = current?.state === 'active' && current.containmentToken === standaloneCustody.containmentToken ? [current] : [];
       const sentTokens = new Map(activeEntries.map(e => [e.resourceKey, e.containmentToken]));
       // Filter shared-DB pending releases strictly to this machine's canonical ID so other machines' proofs are never lost!
       const queuedReleases = standaloneFence.listPendingHubReleases()
@@ -378,7 +403,7 @@ export async function main(argv) {
       const reply = await controlClient.call('fence.sync', {
         machineId: effectiveMachineId,
         custodyEntries: activeEntries,
-        releasedKeys: queuedReleases.map(r => ({ resourceKey: r.resourceKey, proofOfStop: r.proofOfStop })),
+        releasedKeys: attestCustodyReleases(queuedReleases, custodyOptions.attestationKey),
       });
       const authInc = Number(reply?.authorityIncarnation);
       if (Number.isInteger(authInc) && authInc >= 1) {
@@ -414,15 +439,31 @@ export async function main(argv) {
           } catch {}
         }
       }
+      return reply;
     };
 
     try {
       // Fail closed if initial Hub authority synchronization fails: never acquire writable custody
       // or start a standalone Venue under a potentially stale local authority incarnation!
       await syncStandaloneWithHub();
+      const resourceKey = normalizeResourceKey(resource);
+      standaloneFence.withCustodyWriteLock(() =>
+        hostLockManager.settleTransfer(resourceKey, custodyOptions.custodyScope, standaloneFence.getCustody));
+      const previous = standaloneFence.getCustody(resourceKey);
+      if (previous?.state === 'released') {
+        hostLockManager.releaseRecovered(resourceKey, previous.containmentToken);
+      } else if (previous?.ownerId === venueId && previous.processGroupId) {
+        hostLockManager.assertTransferAllowed(resourceKey, previous.containmentToken);
+        const prior = createLinuxVenueProcessBoundary({ ...custodyOptions.containment, boundaryId: previous.processGroupId });
+        await prior.terminateAll();
+        const proof = prior.verifyStopped(previous);
+        standaloneFence.recordPendingHubRelease(resourceKey, proof);
+        standaloneFence.releaseCustody({ resource: resourceKey, ownerId: venueId, proofOfStop: proof });
+        hostLockManager.releaseRecovered(resourceKey, previous.containmentToken);
+      }
 
       const custodyRes = standaloneFence.acquireWriteCustody({
-        resource: { kind: 'worktree', machineId: effectiveMachineId, path: venueWorkspace, resolvedPath: venueWorkspace },
+        resource,
         ownerId: venueId,
         ownerKind: 'worker',
         processGroupId: processBoundary.boundaryId,
@@ -449,6 +490,10 @@ export async function main(argv) {
         throw lockErr;
       }
 
+      const admission = await syncStandaloneWithHub();
+      if (!admission?.acceptedKeys?.includes(standaloneCustody?.resourceKey) || !isCustodyValid()) {
+        throw new Error('Gateway did not admit the Venue custody grant');
+      }
       runtime = await startVenueRuntime({
         venueId,
         prefix: flags.prefix,
@@ -456,6 +501,7 @@ export async function main(argv) {
         repo: typeof flags.repo === 'string' ? flags.repo : null,
         branch: typeof flags.branch === 'string' ? flags.branch : null,
         sdkDir,
+        runtimeExecutable: custodyOptions.runtimeExecutable,
         connector,
         controlClient,
         processBoundary,
