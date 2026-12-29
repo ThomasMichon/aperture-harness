@@ -282,8 +282,15 @@ export function admitTelemetryRecord(raw, { defaultInstallationId = null } = {})
   return record;
 }
 
+function isSecretFieldName(key) {
+  if (typeof key !== 'string' || key.length === 0) return false;
+  const decoded = safeDecodeUriComponent(key).toLowerCase().replace(/[^a-z0-9]/gu, '');
+  return SECRET_PARAM_KEY_RE.test(decoded);
+}
+
 function scanPreservedForUnsafe(val, depth = 0) {
-  if (depth > 8 || val === null || val === undefined) return null;
+  if (depth > 8) return 'max-depth-exceeded';
+  if (val === null || val === undefined) return null;
   if (typeof val === 'string') return detectUnsafeTelemetryValue(val);
   if (Array.isArray(val)) {
     for (const item of val) {
@@ -294,6 +301,7 @@ function scanPreservedForUnsafe(val, depth = 0) {
   }
   if (typeof val === 'object') {
     for (const [k, v] of Object.entries(val)) {
+      if (isSecretFieldName(k)) return 'secret-field-name';
       const kHit = detectUnsafeTelemetryValue(k);
       if (kHit) return kHit;
       const vHit = scanPreservedForUnsafe(v, depth + 1);

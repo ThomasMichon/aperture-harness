@@ -554,12 +554,23 @@ export function recordLocalTelemetry(rawRecord, {
     const neededBytes = lineBytes + projectedMetaDelta;
 
     const segsBefore = listLocalSegments(stateDir);
-    const currentTotal = segsBefore.reduce((sum, s) => sum + s.size, 0) + measureMetadataAndHeadroomBytes(stateDir);
+    const metadataOverhead = measureMetadataAndHeadroomBytes(stateDir);
+    const currentTotal = segsBefore.reduce((sum, s) => sum + s.size, 0) + metadataOverhead;
     const routineCap = Math.floor(cfg.localBudgetBytes * (1 - FAILURE_RESERVE_RATIO));
     const priorityFailure = isPriorityFailureRecord(record);
     const segClass = priorityFailure ? 'f' : 'r';
 
     if (!priorityFailure) {
+      // Reject oversized routine records BEFORE pruning so retained evidence is never deleted for a record that cannot fit.
+      const failureSegBytes = segsBefore.filter(s => s.segClass === 'f').reduce((sum, s) => sum + s.size, 0);
+      if (metadataOverhead + failureSegBytes + neededBytes > routineCap) {
+        const prev = loadJournalState(stateDir);
+        saveJournalState(stateDir, {
+          droppedCount: (prev.droppedCount || 0) + 1,
+          lastGapReason: 'routine-sample-dropped-for-failure-headroom',
+        });
+        return { recorded: false, reason: 'dropped-routine-headroom', recordId: record.recordId };
+      }
       if (currentTotal + neededBytes > routineCap) {
         const pruned = pruneLocalJournalUnlocked(stateDir, {
           nowMs,
@@ -576,20 +587,31 @@ export function recordLocalTelemetry(rawRecord, {
           return { recorded: false, reason: 'dropped-routine-headroom', recordId: record.recordId };
         }
       }
-    } else if (currentTotal + neededBytes > cfg.localBudgetBytes) {
-      const pruned = pruneLocalJournalUnlocked(stateDir, {
-        nowMs,
-        budgetBytes: cfg.localBudgetBytes,
-        reserveBytes: neededBytes,
-        allowEvictFailures: true,
-      });
-      if (pruned.totalBytes + neededBytes > cfg.localBudgetBytes) {
+    } else {
+      // Reject oversized failure records BEFORE pruning so retained failure evidence is never deleted for a record that cannot fit.
+      if (metadataOverhead + neededBytes > cfg.localBudgetBytes) {
         const prev = loadJournalState(stateDir);
         saveJournalState(stateDir, {
           droppedCount: (prev.droppedCount || 0) + 1,
           lastGapReason: 'local-budget-exhausted',
         });
         return { recorded: false, reason: 'dropped-budget-exhausted', recordId: record.recordId };
+      }
+      if (currentTotal + neededBytes > cfg.localBudgetBytes) {
+        const pruned = pruneLocalJournalUnlocked(stateDir, {
+          nowMs,
+          budgetBytes: cfg.localBudgetBytes,
+          reserveBytes: neededBytes,
+          allowEvictFailures: true,
+        });
+        if (pruned.totalBytes + neededBytes > cfg.localBudgetBytes) {
+          const prev = loadJournalState(stateDir);
+          saveJournalState(stateDir, {
+            droppedCount: (prev.droppedCount || 0) + 1,
+            lastGapReason: 'local-budget-exhausted',
+          });
+          return { recorded: false, reason: 'dropped-budget-exhausted', recordId: record.recordId };
+        }
       }
     }
 
@@ -669,29 +691,45 @@ export function normalizeQueryFilter(raw = {}) {
 }
 
 /**
- * On-demand local query over the rolling NDJSON journal with recordId deduplication
- * and explicit reporting of available window, unread/incompatible gaps, and drops.
+ * Maintain at most `limit` newest records in a binary min-heap keyed by ascending `ts`
+ * so `windowArr[0]` is always the oldest retained record (O(log limit) per update).
  */
 export function pushBoundedRecordWindow(windowArr, rec, limit) {
-  // Maintain at most `limit` newest records in sorted ascending `ts` order without retaining unbounded matches.
   if (windowArr.length < limit) {
+    let idx = windowArr.length;
     windowArr.push(rec);
-    if (windowArr.length === limit) windowArr.sort((a, b) => a.ts.localeCompare(b.ts));
+    while (idx > 0) {
+      const parent = (idx - 1) >> 1;
+      if (windowArr[parent].ts <= windowArr[idx].ts) break;
+      const tmp = windowArr[parent];
+      windowArr[parent] = windowArr[idx];
+      windowArr[idx] = tmp;
+      idx = parent;
+    }
     return;
   }
   if (rec.ts <= windowArr[0].ts) return;
   windowArr[0] = rec;
-  // Bubble into position (O(limit) worst-case, O(1) for chronological input).
-  for (let i = 0; i + 1 < windowArr.length && windowArr[i].ts > windowArr[i + 1].ts; i++) {
-    const tmp = windowArr[i];
-    windowArr[i] = windowArr[i + 1];
-    windowArr[i + 1] = tmp;
+  let idx = 0;
+  const len = windowArr.length;
+  while (true) {
+    const left = (idx << 1) + 1;
+    const right = left + 1;
+    let smallest = idx;
+    if (left < len && windowArr[left].ts < windowArr[smallest].ts) smallest = left;
+    if (right < len && windowArr[right].ts < windowArr[smallest].ts) smallest = right;
+    if (smallest === idx) break;
+    const tmp = windowArr[idx];
+    windowArr[idx] = windowArr[smallest];
+    windowArr[smallest] = tmp;
+    idx = smallest;
   }
 }
 
 export function queryLocalTelemetry(rawFilter = {}, {
   stateDir = defaultTelemetryStateDir(),
   nowMs = Date.now(),
+  maxSeenIds = 100_000,
 } = {}) {
   const filter = normalizeQueryFilter(rawFilter);
   // Enforce age retention across ALL segments even on idle low-volume devices before serving queries.
@@ -707,7 +745,7 @@ export function queryLocalTelemetry(rawFilter = {}, {
   const segments = listLocalSegments(stateDir);
   const state = loadJournalState(stateDir);
   const seenHashes = new Set();
-  const MAX_SEEN_HASHES = 100_000;
+  const MAX_SEEN_HASHES = Math.max(1, Number.isInteger(maxSeenIds) ? maxSeenIds : 100_000);
   const MAX_GAPS = 500;
   const records = [];
   const gaps = [];
@@ -715,8 +753,9 @@ export function queryLocalTelemetry(rawFilter = {}, {
   let availableTo = null;
   let totalRead = 0;
   let matchedCount = 0;
+  let scanIncomplete = false;
 
-  for (const seg of segments) {
+  outer: for (const seg of segments) {
     let text;
     try {
       text = readFileSync(seg.fullPath, 'utf8');
@@ -739,7 +778,17 @@ export function queryLocalTelemetry(rawFilter = {}, {
       if (!availableTo || rec.ts > availableTo) availableTo = rec.ts;
       const h = hashRecordId(rec.recordId);
       if (seenHashes.has(h)) continue;
-      if (seenHashes.size < MAX_SEEN_HASHES) seenHashes.add(h);
+      if (seenHashes.size >= MAX_SEEN_HASHES) {
+        scanIncomplete = true;
+        gaps.push({
+          segment: seg.name,
+          line: i + 1,
+          reason: 'replay-dedup-cap-reached',
+          maxTrackedIds: MAX_SEEN_HASHES,
+        });
+        break outer;
+      }
+      seenHashes.add(h);
       if (matchesTelemetryFilter(rec, filter)) {
         matchedCount++;
         pushBoundedRecordWindow(records, rec, filter.limit);
@@ -748,7 +797,7 @@ export function queryLocalTelemetry(rawFilter = {}, {
   }
 
   records.sort((a, b) => a.ts.localeCompare(b.ts));
-  const truncated = matchedCount > filter.limit;
+  const truncated = matchedCount > filter.limit || scanIncomplete;
 
   const writerId = identity?.writerId || null;
   const droppedCount = state.droppedCount || 0;
@@ -761,6 +810,7 @@ export function queryLocalTelemetry(rawFilter = {}, {
     totalRead,
     matchedCount,
     truncated,
+    scanIncomplete,
     availableFrom,
     availableTo,
     droppedCount,

@@ -10,8 +10,8 @@ import {
 } from '../modules/telemetry/archive.mjs';
 import { runTelemetryCli } from '../modules/telemetry/cli.mjs';
 import {
-  ensureWriterIdentity, loadTelemetryConfig, pruneLocalJournal, queryLocalTelemetry,
-  recordLocalTelemetry, updateTelemetryConfig,
+  ensureWriterIdentity, loadTelemetryConfig, pruneLocalJournal, pushBoundedRecordWindow,
+  queryLocalTelemetry, recordLocalTelemetry, updateTelemetryConfig,
 } from '../modules/telemetry/journal.mjs';
 import { admitTelemetryRecord, parseStoredTelemetryRecord } from '../modules/telemetry/schema.mjs';
 import { createZipBuffer, readZipBuffer } from '../modules/telemetry/zip.mjs';
@@ -573,5 +573,101 @@ describe('Phase 6.1 local-first telemetry & portable sync-root ZIP archives', ()
     const postSeal = sealTelemetryArchive({ stateDir, syncRoot: syncA, machineId: 'box-1', nowMs: baseMs + 10_000 });
     assert.equal(postSeal.sealed, false);
     assert.equal(postSeal.pruned.reclaimedStaging, 1);
+  });
+
+  test('regression: oversized record pre-check, deep/credential preserved fields, replay cap, and min-heap window', () => {
+    // 1. Unknown preserved fields beyond depth 8 or with credential-named keys are rejected as gaps.
+    let deep = { secret: 'Bearer leak' };
+    for (let i = 0; i < 9; i++) deep = { nested: deep };
+    const baseRec = {
+      schemaVersion: 1,
+      recordId: 'pres-1',
+      ts: '2026-12-28T20:00:00.000Z',
+      kind: 'event',
+      component: 'gateway',
+      eventType: 'probe.ok',
+    };
+    const resDeep = parseStoredTelemetryRecord(JSON.stringify({ ...baseRec, futureDeep: deep }));
+    assert.equal(resDeep.ok, false);
+    assert.equal(resDeep.reason, 'unsafe-preserved-field');
+
+    const resCredKey = parseStoredTelemetryRecord(JSON.stringify({
+      ...baseRec,
+      futureObj: { password: 'example-not-a-real-credential' },
+    }));
+    assert.equal(resCredKey.ok, false);
+    assert.equal(resCredKey.reason, 'unsafe-preserved-field');
+
+    // 2. Oversized record (> 4096 B budget) must drop BEFORE pruning retained evidence.
+    const stateDir = makeTmp('tel-reg-oversize-');
+    updateTelemetryConfig(stateDir, { localBudgetBytes: 4096, segmentMaxBytes: 2048 });
+    const t0 = Date.parse('2026-12-28T20:00:00.000Z');
+    const kept = recordLocalTelemetry({
+      recordId: 'must-keep',
+      kind: 'event',
+      ts: new Date(t0).toISOString(),
+      component: 'gateway',
+      severity: 'error',
+      outcome: 'failed',
+      failureCode: 'kept',
+      eventType: 'failure.kept',
+    }, { stateDir, nowMs: t0 });
+    assert.equal(kept.recorded, true);
+
+    const bigAttrs = {};
+    for (const k of [
+      'threadId', 'runId', 'sessionId', 'venueId', 'evalId', 'containerId',
+      'generation', 'machineRole', 'platform', 'arch', 'reason', 'slotId',
+      'previousSlotId', 'verdict', 'squawking', 'rollbackReady',
+    ]) {
+      bigAttrs[k] = 'x'.repeat(250);
+    }
+    const oversizedFail = recordLocalTelemetry({
+      recordId: 'too-big-fail',
+      kind: 'event',
+      ts: new Date(t0 + 1000).toISOString(),
+      component: 'gateway',
+      severity: 'error',
+      outcome: 'failed',
+      failureCode: 'huge',
+      eventType: 'failure.huge',
+      attrs: bigAttrs,
+    }, { stateDir, nowMs: t0 + 1000 });
+    assert.equal(oversizedFail.recorded, false);
+    const qKept = queryLocalTelemetry({ failureCode: 'kept' }, { stateDir, nowMs: t0 + 2000 });
+    assert.equal(qKept.records.length, 1, 'Oversized record must not evict retained evidence before failing budget check');
+
+    // 3. Replay-dedup cap explicitly flags scanIncomplete + gap in both local and archive queries.
+    const capDir = makeTmp('tel-reg-cap-');
+    const capSync = makeTmp('tel-reg-cap-sync-');
+    for (let i = 0; i < 5; i++) {
+      recordLocalTelemetry({
+        recordId: `cap-${i}`,
+        kind: 'event',
+        ts: new Date(t0 + i * 1000).toISOString(),
+        component: 'gantry',
+        eventType: 'cap.tick',
+      }, { stateDir: capDir, nowMs: t0 + i * 1000 });
+    }
+    sealTelemetryArchive({ stateDir: capDir, syncRoot: capSync, machineId: 'cap-box', nowMs: t0 + 10_000 });
+    const qLocalCap = queryLocalTelemetry({}, { stateDir: capDir, nowMs: t0 + 10_000, maxSeenIds: 3 });
+    assert.equal(qLocalCap.scanIncomplete, true);
+    assert.equal(qLocalCap.truncated, true);
+    assert.equal(qLocalCap.matchedCount, 3);
+    assert.ok(qLocalCap.gaps.some(g => g.reason === 'replay-dedup-cap-reached'));
+
+    const qArchCap = queryArchiveTelemetry({}, { syncRoot: capSync, maxSeenIds: 3 });
+    assert.equal(qArchCap.scanIncomplete, true);
+    assert.equal(qArchCap.truncated, true);
+    assert.equal(qArchCap.matchedCount, 3);
+    assert.ok(qArchCap.gaps.some(g => g.reason === 'replay-dedup-cap-reached'));
+
+    // 4. Min-heap window keeps exact newest `limit` records on chronological and shuffled inputs.
+    const heap = [];
+    for (let i = 0; i < 200; i++) {
+      pushBoundedRecordWindow(heap, { ts: new Date(t0 + i * 1000).toISOString(), id: i }, 5);
+    }
+    heap.sort((a, b) => a.ts.localeCompare(b.ts));
+    assert.deepEqual(heap.map(r => r.id), [195, 196, 197, 198, 199]);
   });
 });

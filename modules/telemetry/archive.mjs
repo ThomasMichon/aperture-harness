@@ -532,6 +532,7 @@ export function queryArchiveTelemetry(rawFilter = {}, {
   machineId = null,
   writerId = null,
   maxArchiveBytes = 32 * 1024 * 1024,
+  maxSeenIds = 100_000,
 } = {}) {
   if (!syncRoot) throw new Error('syncRoot is required to query telemetry archives');
   const filter = normalizeQueryFilter(rawFilter);
@@ -544,10 +545,12 @@ export function queryArchiveTelemetry(rawFilter = {}, {
       verifiedCount: 0,
       matchedCount: 0,
       truncated: false,
+      scanIncomplete: false,
       availableFrom: null,
       availableTo: null,
       droppedCount: 0,
       evictedSegments: 0,
+      lossByWriter: {},
       gaps: [],
       records: [],
     };
@@ -562,7 +565,7 @@ export function queryArchiveTelemetry(rawFilter = {}, {
     : readdirSync(telemetryRoot, { withFileTypes: true }).filter(d => d.isDirectory()).map(d => d.name).sort();
 
   const seenHashes = new Set();
-  const MAX_SEEN_HASHES = 100_000;
+  const MAX_SEEN_HASHES = Math.max(1, Number.isInteger(maxSeenIds) ? maxSeenIds : 100_000);
   const MAX_GAPS = 500;
   const records = [];
   const gaps = [];
@@ -572,8 +575,9 @@ export function queryArchiveTelemetry(rawFilter = {}, {
   let matchedCount = 0;
   let availableFrom = null;
   let availableTo = null;
+  let scanIncomplete = false;
 
-  for (const mId of machineDirs) {
+  outerArchive: for (const mId of machineDirs) {
     const mDir = join(telemetryRoot, mId);
     if (!existsSync(mDir)) continue;
     const writers = writerId
@@ -681,7 +685,17 @@ export function queryArchiveTelemetry(rawFilter = {}, {
           if (!availableTo || rec.ts > availableTo) availableTo = rec.ts;
           const idHash = createHash('sha256').update(rec.recordId).digest('hex').slice(0, 16);
           if (seenHashes.has(idHash)) continue;
-          if (seenHashes.size < MAX_SEEN_HASHES) seenHashes.add(idHash);
+          if (seenHashes.size >= MAX_SEEN_HASHES) {
+            scanIncomplete = true;
+            gaps.push({
+              archive: archiveRef,
+              line: i + 1,
+              reason: 'replay-dedup-cap-reached',
+              maxTrackedIds: MAX_SEEN_HASHES,
+            });
+            break outerArchive;
+          }
+          seenHashes.add(idHash);
           if (matchesTelemetryFilter(rec, filter)) {
             matchedCount++;
             pushBoundedRecordWindow(records, rec, filter.limit);
@@ -701,7 +715,7 @@ export function queryArchiveTelemetry(rawFilter = {}, {
   }
 
   records.sort((a, b) => a.ts.localeCompare(b.ts));
-  const truncated = matchedCount > filter.limit;
+  const truncated = matchedCount > filter.limit || scanIncomplete;
 
   return {
     source: 'archive',
@@ -709,6 +723,7 @@ export function queryArchiveTelemetry(rawFilter = {}, {
     verifiedCount,
     matchedCount,
     truncated,
+    scanIncomplete,
     availableFrom,
     availableTo,
     droppedCount,
