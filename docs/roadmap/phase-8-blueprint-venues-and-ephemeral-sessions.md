@@ -23,7 +23,7 @@ Part of the [Aperture Harness Roadmap](../../ROADMAP.md).
 
 The Hub defaults to `<state-file>.forges.sqlite`. Set `forges.storePath` to reuse an existing forge database. For a Gantry-deployed Hub, set `forges` on the Gateway role and keep the database inside the persistent state mount. Use a registered, case-sensitive Vault binding ID such as `GitHub-Personal` (also accepted as `vault:GitHub-Personal`). Allow the required repository API paths, GitHub GraphQL for discussions, and the forge identity endpoint for approvals and Azure DevOps votes.
 
-`prs.wait` reads recorded events without contacting the forge or modifying Gateway state. The visible Workbench drawer uses it to watch the selected Thread's open pull requests. Authorized writers can use `prs.waitReconcile` to poll the forge, update snapshots, and reconcile claims.
+`prs.wait` reads recorded events without contacting the forge or modifying Gateway state. The visible Workbench drawer uses it to watch the selected Thread's open pull requests. Authorized writers can use `prs.waitReconcile` to poll the forge, update snapshots, and reconcile claims. Before returning a merge or close event, `prs.waitReconcile` settles any outstanding claim if the stored PR is still merged or closed.
 
 Opening a PR with a Thread ID requires an existing Thread. Reopening restores its claim; if the previous Thread has closed, supply a new `threadId` to `prs.update`. For an Azure DevOps review that includes multiple writes, supply an `idempotencyKey` and reuse it on retry.
 

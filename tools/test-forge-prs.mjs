@@ -118,11 +118,14 @@ test('public PRs reject private canonical PR IDs and bare ADO slugs without conf
   try {
     store.upsertRepo({ ...github, visibility: 'public' });
     store.upsertRepo({ ...privateAdo, visibility: 'private' });
+    store.upsertRepo({ cloneUrl: 'https://dev.azure.com/example/web/_git/public-app', visibility: 'public' });
     store.upsertRepo({ ...upperMount, visibility: 'private' });
     store.upsertRepo({ ...lowerMount, visibility: 'public' });
     const open = body => store.openPr({ repo: github.repoKey, title: 'Feature', headRef: 'feature', body });
     for (const ref of [
       normalizePrId(privateAdo, 88).prId, privateAdo.slug.toUpperCase(),
+      ['git', 'ssh.dev.azure.com:v3/example/web/private-app'].join('@'),
+      ['git', 'SSH.dev.azure.com:V3/Example/Web/Private-App%2Egit'].join('@'),
       normalizePrId(upperMount, 2).prId, upperMount.repoKey,
       'https://FORGE.example.org/ForgeA/TEAM/Service%2Egit',
       'forge.example.org:ForgeA/TEAM/Service',
@@ -130,6 +133,7 @@ test('public PRs reject private canonical PR IDs and bare ADO slugs without conf
       await assert.rejects(open(`See ${ref}`), { code: 'visibility-violation' });
     }
     const publicRefs = [
+      ['git', 'ssh.dev.azure.com:v3/example/web/public-app'].join('@'),
       normalizePrId(lowerMount, 3).prId, lowerMount.repoKey,
       'https://FORGE.example.org/forgea/TEAM/Service',
       'forge.example.org:forgea/TEAM/Service',
@@ -708,6 +712,52 @@ test('read-only wait observes recorded events without starting the claim reconci
     assert.equal(state.getClaim(opened.claim.claimId).status, 'released');
   } finally {
     clearInterval(keepAlive);
+    store.close();
+    state.close();
+  }
+});
+
+test('reconciling waits settle claims before returning stored terminal events, without another forge read', async () => {
+  let status = 'active';
+  let upstreamReads = 0;
+  const adapterRegistry = registry(ado, async (url, { method }) => {
+    if (method === 'GET') upstreamReads++;
+    if (/\/(threads|statuses)\?/u.test(url)) return response({ value: [] });
+    return response({ pullRequestId: 1, title: 'Feature', status, createdBy: { id: 'author-id' } });
+  });
+  const state = createGatewayStateStore({ statePath: null });
+  const store = openForgeStore(':memory:', { adapterRegistry });
+  store.bindGatewayState(state);
+  const control = createControlPlane({ stateStore: state, listLiveProviders: () => [], getForgeStore: () => store });
+  const owner = { principal: 'writer' };
+  const reader = { principal: 'reader', roles: ['state-reader'] };
+  const dispatch = (op, params, actor = owner) => control.dispatch({ op, params }, actor);
+  try {
+    state.upsertSession({ sessionId: 'thread-1', machineId: 'example-machine', owner: owner.principal });
+    store.upsertRepo(ado);
+    const opened = await store.openPr({ repo: ado.repoKey, title: 'Feature', headRef: 'feature', threadId: 'thread-1' });
+    const { pr: { prId }, claim } = opened;
+    status = 'abandoned';
+    assert.equal((await dispatch('prs.get', { prId, refresh: true })).result.pr.state, 'closed');
+    const wait = { prId, sinceCursor: opened.cursor, until: 'pr.closed' };
+    const passive = await dispatch('prs.wait', wait, reader);
+    assert.equal(passive.result.events[0].eventType, 'pr.closed');
+    assert.equal(state.getClaim(claim.claimId).status, 'requires-settlement');
+    status = 'active';
+    assert.equal((await dispatch('prs.get', { prId, refresh: true })).result.pr.state, 'open');
+    assert.equal((await dispatch('prs.waitReconcile', wait)).ok, true);
+    assert.equal(state.getClaim(claim.claimId).status, 'requires-settlement', 'An old close event must not settle a reopened PR');
+    status = 'completed';
+    assert.equal((await dispatch('prs.get', { prId, refresh: true })).result.pr.state, 'merged');
+    const readsBeforeWait = upstreamReads;
+    const mergeWait = { ...wait, sinceCursor: passive.result.cursor, until: 'pr.merged' };
+    assert.equal((await dispatch('prs.waitReconcile', mergeWait, { principal: 'other' })).code, 'forbidden');
+    assert.equal(state.getClaim(claim.claimId).status, 'requires-settlement');
+    const reconciled = await dispatch('prs.waitReconcile', mergeWait);
+    assert.equal(reconciled.result.events[0].eventType, 'pr.merged');
+    assert.equal(state.getClaim(claim.claimId).settlementReason, 'pr-merged');
+    assert.equal(upstreamReads, readsBeforeWait);
+  } finally {
     store.close();
     state.close();
   }

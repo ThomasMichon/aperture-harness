@@ -979,6 +979,9 @@ export function openForgeStore(dbPath = ':memory:', {
                 `${hostPort}/${org}/${project}/_apis/git/repositories/${repo}`,
                 ...(host === 'dev.azure.com' ? [`${org}.visualstudio.com/${project}/_git/${repo}`, `ssh.dev.azure.com/v3/${org}/${project}/${repo}`] : []),
               ].map(alias => scheme + foldPattern(alias)),
+              ...(host === 'dev.azure.com'
+                ? [`(?:[A-Za-z0-9._-]+@)?${foldPattern('ssh.dev.azure.com:v3/')}${slugPattern}`]
+                : []),
             ]
           : [
               `${scheme}${instance}/${slugPattern}`,
@@ -1724,6 +1727,21 @@ export function openForgeStore(dbPath = ':memory:', {
       .filter(Boolean);
     const matchesEvent = (ev) => untilList.includes('any') || untilList.includes(String(ev.eventType).toLowerCase());
 
+    async function reconcileTerminalEvents(result) {
+      if (reconcile && result.events.some(event => event.eventType === 'pr.merged' || event.eventType === 'pr.closed')) {
+        await withPrLock(parsed.prId, () => {
+          signal?.throwIfAborted();
+          const row = db.prepare('SELECT state FROM prs WHERE pr_id = ?').get(parsed.prId);
+          if (row?.state !== 'closed' && row?.state !== 'merged') return;
+          const claim = getPrClaim(parsed.prId);
+          if (claim?.status !== 'active') return;
+          authorizeClaim?.(claim);
+          settleThreadPrClaim(parsed.prId, row.state === 'merged' ? 'pr-merged' : 'pr-closed');
+        });
+      }
+      return result;
+    }
+
     const queryPending = () => {
       if (closed) return [];
       return db.prepare(
@@ -1739,15 +1757,15 @@ export function openForgeStore(dbPath = ':memory:', {
 
     const immediate = queryPending();
     if (immediate.length > 0) {
-      return {
+      return await reconcileTerminalEvents({
         prId: parsed.prId,
         timedOut: false,
         cursor: immediate[immediate.length - 1].cursor,
         events: immediate,
-      };
+      });
     }
 
-    return await new Promise((resolveWait, rejectWait) => {
+    const result = await new Promise((resolveWait, rejectWait) => {
       let settled = false;
       let releasePoller = null;
       let timeoutTimer = null;
@@ -1812,6 +1830,7 @@ export function openForgeStore(dbPath = ':memory:', {
       }, Math.max(10, Number(timeoutMs || 5000)));
       timeoutTimer.unref();
     });
+    return await reconcileTerminalEvents(result);
   }
 
   /**
