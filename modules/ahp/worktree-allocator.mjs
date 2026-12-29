@@ -142,9 +142,9 @@ export function defaultGitRunner(args, { cwd = null, timeoutMs = 30_000, workerI
       child.stderr.destroy();
       const reason = `git timed out after ${timeoutMs}ms`;
       if (stopError) {
-        finish({ ...capture(1, `${reason}; process termination failed: ${stopError.message}`), terminationUnverified: true });
+        finish({ ...capture(1, `${reason}; process termination failed: ${stopError.message}`), timedOut: true, terminationUnverified: true });
       } else {
-        finish(capture(1, reason));
+        finish({ ...capture(1, reason), timedOut: true });
       }
     }, timeoutMs);
     timer.unref();
@@ -1169,18 +1169,48 @@ export function createWorktreeAllocator({
       };
       let worktreeRemoved = false;
       let branchRemoved = false;
+      let verifyWorktreeRemoval = false;
+      let verifyBranchRemoval = false;
+      const pathIdentity = path => platform === 'windows' ? resolve(path).toLowerCase() : resolve(path);
+      const worktreeAlreadyRemoved = async () => {
+        if (lstatSync(workspace, { throwIfNoEntry: false })) return false;
+        const listing = await runProvisioningGit(['worktree', 'list', '--porcelain', '-z']);
+        if (listing.status !== 0 || typeof listing.stdout !== 'string' || !listing.stdout.endsWith('\0\0')) {
+          throw new Error('Could not verify registration of the failed Venue worktree');
+        }
+        const records = listing.stdout.slice(0, -2).split('\0\0');
+        const roots = records.map(r => /^worktree ([^\0]+)/u.exec(r)?.[1]);
+        if (roots.some(root => !root || !isAbsolute(root))) throw new Error('Git returned an invalid worktree listing');
+        return roots.every(root => pathIdentity(root) !== pathIdentity(workspace));
+      };
+      const branchAlreadyRemoved = async () => {
+        const check = await runProvisioningGit(['show-ref', '--verify', '--quiet', `refs/heads/${branch}`]);
+        if (check.status === 0) return false;
+        if (check.status === 1 && !check.timedOut && !check.error && !check.stderr) return true;
+        throw new Error('Could not verify the failed Venue branch');
+      };
       const cleanupProvisioning = async () => {
         if (createdWorktree) {
           if (!worktreeRemoved) {
             await ensureCleanupBoundary();
-            const result = await runProvisioningGit(['worktree', 'remove', '--force', workspace]);
-            if (result.status !== 0) throw new Error('Could not remove the failed Venue worktree');
+            if (!verifyWorktreeRemoval || !await worktreeAlreadyRemoved()) {
+              const result = await runProvisioningGit(['worktree', 'remove', '--force', workspace]);
+              if (result.status !== 0) {
+                verifyWorktreeRemoval = Boolean(result.timedOut || provisioningBoundary?.closed);
+                throw new Error('Could not remove the failed Venue worktree');
+              }
+            }
             worktreeRemoved = true;
           }
           if (!branchRemoved) {
             await ensureCleanupBoundary();
-            const result = await runProvisioningGit(['branch', '-D', branch]);
-            if (result.status !== 0) throw new Error('Could not remove the failed Venue branch');
+            if (!verifyBranchRemoval || !await branchAlreadyRemoved()) {
+              const result = await runProvisioningGit(['branch', '-D', branch]);
+              if (result.status !== 0) {
+                verifyBranchRemoval = Boolean(result.timedOut || provisioningBoundary?.closed);
+                throw new Error('Could not remove the failed Venue branch');
+              }
+            }
             branchRemoved = true;
           }
         }

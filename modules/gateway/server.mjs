@@ -491,8 +491,9 @@ export function createGatewayHub({
         message: `No live provider for service="${service}"${role ? ` role="${role}"` : ''}${machineId ? ` machine="${machineId}"` : ''}`,
       });
     }
-    if (Array.isArray(actor?.allowedMachines) && actor.allowedMachines.length > 0 && !actor.allowedMachines.includes('*')) {
-      if (!actor.allowedMachines.includes(providerReg.machineId)) {
+    if (Array.isArray(actor?.allowedMachines) && actor.allowedMachines.length > 0) {
+      const allowed = actor.allowedMachines.map(id => String(id).trim().toLowerCase());
+      if (!allowed.includes('*') && !allowed.includes(providerReg.machineId.trim().toLowerCase())) {
         return Promise.resolve({
           ok: false,
           code: 'forbidden',

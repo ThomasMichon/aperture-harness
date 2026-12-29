@@ -173,18 +173,26 @@ function resolveVenueCustodyOptions(flags, connOpts, container) {
   return { hostFenceDir, custodyScope, fencePath, attestationKey, containment, runtimeExecutable: resolve(runtimeExecutable) };
 }
 
-function waitForShutdown(onShutdown) {
+export function waitForShutdown(onShutdown, signalTarget = process) {
   const keepAlive = setInterval(() => {}, 60_000);
-  let shuttingDown = false;
-  const run = async () => {
-    if (shuttingDown) return;
-    shuttingDown = true;
+  let pendingShutdown;
+  const run = () => pendingShutdown ??= Promise.resolve().then(async () => {
     clearInterval(keepAlive);
     try { await onShutdown(); } catch {}
-    process.exit(0);
-  };
-  process.once('SIGINT', run);
-  process.once('SIGTERM', run);
+    signalTarget.removeListener('SIGINT', run);
+    signalTarget.removeListener('SIGTERM', run);
+    signalTarget.exit(0);
+  });
+  signalTarget.on('SIGINT', run);
+  signalTarget.on('SIGTERM', run);
+  return run;
+}
+
+export function createStandaloneShutdown(settle, controlClient, connector) {
+  let cleanup;
+  return options => cleanup ??= Promise.resolve().then(() => settle(options)).finally(async () => {
+    try { controlClient.close(); } finally { await connector.close(); }
+  });
 }
 
 export async function main(argv) {
@@ -393,7 +401,8 @@ export async function main(argv) {
     let workspaceSetup = null;
     let runtime = null;
     let fenceSyncTimer = null;
-    let cleanedUp = false;
+    let retireStandalone = null;
+    let cleanupStarted = false;
 
     const isCustodyValid = () => {
       if (!standaloneCustody) return false;
@@ -426,9 +435,8 @@ export async function main(argv) {
       }
     };
 
-    const releaseAndCloseStandalone = async ({ startupFailed = false } = {}) => {
-      if (cleanedUp) return;
-      cleanedUp = true;
+    const releaseAndCloseStandalone = createStandaloneShutdown(async ({ startupFailed = false } = {}) => {
+      cleanupStarted = true;
       if (fenceSyncTimer) {
         clearInterval(fenceSyncTimer);
         fenceSyncTimer = null;
@@ -475,9 +483,10 @@ export async function main(argv) {
       }
       hostLockManager.close();
       try { standaloneFence.close(); } catch {}
-    };
+    }, controlClient, connector);
 
     const syncStandaloneWithHub = async () => {
+      if (cleanupStarted) return;
       const canonicalMach = String(effectiveMachineId || '').trim().toLowerCase();
       const current = standaloneCustody ? standaloneFence.getCustody(resource) : null;
       const activeEntries = current?.state === 'active' && current.containmentToken === standaloneCustody.containmentToken ? [current] : [];
@@ -490,6 +499,7 @@ export async function main(argv) {
         custodyEntries: activeEntries,
         releasedKeys: attestCustodyReleases(queuedReleases, custodyOptions.attestationKey),
       });
+      if (cleanupStarted) return;
       const authInc = Number(reply?.authorityIncarnation);
       if (Number.isInteger(authInc) && authInc >= 1) {
         standaloneFence.syncFromAuthority({
@@ -506,7 +516,8 @@ export async function main(argv) {
         if (!isCustodyValid()) {
           // Hub fenced or superseded this standalone Venue: stop boundary and release custody cleanly.
           log({ event: 'standalone-venue-fenced-by-hub', venueId, resourceKey: standaloneCustody.resourceKey });
-          await releaseAndCloseStandalone();
+          if (!retireStandalone) throw new Error('Standalone Venue was fenced during startup');
+          await retireStandalone();
           return;
         }
         if (
@@ -661,6 +672,7 @@ export async function main(argv) {
 
       // Publish active standalone custody to Hub and periodically renew lease / pull Hub fencing updates.
       await syncStandaloneWithHub().catch(err => {
+        if (!isCustodyValid()) throw err;
         log({ event: 'standalone-venue-fence-sync-error', venueId, machineId: effectiveMachineId, error: err?.message || String(err) });
       });
       fenceSyncTimer = setInterval(() => {
@@ -674,18 +686,12 @@ export async function main(argv) {
         workspaceSetup = null;
       }
     } catch (startupErr) {
-      await releaseAndCloseStandalone({ startupFailed: true });
-      controlClient.close();
-      await connector.close().catch(() => {});
+      await releaseAndCloseStandalone({ startupFailed: true }).catch(() => {});
       throw startupErr;
     }
 
     log({ event: 'standalone-venue-ready', venueId, machineId: effectiveMachineId, prefix: flags.prefix, tools: runtime.tools });
-    waitForShutdown(async () => {
-      await releaseAndCloseStandalone();
-      controlClient.close();
-      await connector.close();
-    });
+    retireStandalone = waitForShutdown(releaseAndCloseStandalone);
     return;
   }
 

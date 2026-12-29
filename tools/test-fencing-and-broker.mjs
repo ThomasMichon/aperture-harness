@@ -16,9 +16,9 @@ import {
 import { createLinuxVenueProcessBoundary, createVenueProcessBoundary } from '../modules/ahp/process-boundary.mjs';
 import { createWorkspaceFileDispatcher, createWorkspaceFileTools, executeWorkspaceFileTool, workspaceFileSegments } from '../modules/ahp/workspace-file-tools.mjs';
 import { createHostWorkspaceLockManager, createWorktreeAllocator, defaultGitRunner, defaultVenueCustodyPath, resolveHostFenceDir, workspaceMountRoots } from '../modules/ahp/worktree-allocator.mjs';
-import { reserveStandaloneWorkspace, startAllocatorAuthority } from '../modules/ahp/cli.mjs';
+import { createStandaloneShutdown, reserveStandaloneWorkspace, startAllocatorAuthority, waitForShutdown } from '../modules/ahp/cli.mjs';
 import { attestCustodyReleases, createCustodyReleaseVerifier } from '../modules/gateway/custody-attestation.mjs';
-import { createControlPlane } from '../modules/gateway/control-api.mjs';
+import { createControlPlane, createGatewayControlClient } from '../modules/gateway/control-api.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
 import { createHubCloseOnce, gatewayAuthorityStorePaths, gatewayAuthorityWritersReady, promoteGatewayStateWriter } from '../modules/gateway/cli.mjs';
 import { createGatewayConnector } from '../modules/gateway/connector.mjs';
@@ -972,11 +972,39 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
       assert.equal(child.stdout.destroyed, false);
       stop();
       const out = await running;
-      assert.deepEqual(out, { status: 1, stdout: '', stderr: '', error: 'git timed out after 15ms' });
+      assert.deepEqual(out, { status: 1, stdout: '', stderr: '', error: 'git timed out after 15ms', timedOut: true });
       assert.equal(child.stdout.destroyed, true);
       assert.equal(child.stderr.destroyed, true);
     } finally { stop(); clearTimeout(keepAlive); }
   });
+
+  for (const reason of ['fence revocation', 'fence revocation with concurrent SIGTERM']) {
+    test(`standalone ${reason} waits for disposal and unregisters before exit`, async () => {
+      const processLike = new EventEmitter();
+      const events = [];
+      processLike.exit = code => events.push(`exit:${code}`);
+      let finishDisposal;
+      const disposal = new Promise(resolve => { finishDisposal = resolve; });
+      const cleanup = createStandaloneShutdown(async () => {
+        events.push('disposing');
+        await disposal;
+        events.push('settled');
+      }, { close() { events.push('control'); } }, { async close() { events.push('connector'); } });
+      const retire = waitForShutdown(cleanup, processLike);
+      const fenced = retire();
+      const inProgress = cleanup();
+      await Promise.resolve();
+      if (reason.includes('SIGTERM')) processLike.emit('SIGTERM');
+      try {
+        assert.equal(cleanup(), inProgress);
+        assert.deepEqual(events, ['disposing']);
+      } finally {
+        finishDisposal();
+        await fenced;
+      }
+      assert.deepEqual(events, ['disposing', 'settled', 'control', 'connector', 'exit:0']);
+    });
+  }
 
   test('initial allocator sync failure closes startup resources and preserves the original error', async () => {
     const events = [];
@@ -1329,6 +1357,90 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
         denyStopProof = false;
         await allocator.disposeAll();
       }
+    });
+  }
+
+  for (const timedOutStep of ['worktree', 'branch']) {
+    test(`[os-boundary] uncertain ${timedOutStep} removal is settled only after Git confirms absence`, async () => {
+      const dir = makeTmp('fence-cleanup-verify-');
+      const repo = join(dir, 'repo');
+      mkdirSync(repo);
+      let path, branch, launched;
+      let boundaryNumber = 0;
+      let registered = true;
+      let branchPresent = true;
+      let stopVerified = false;
+      let failedProbe = false;
+      const operations = [];
+      const allocator = createWorktreeAllocator({
+        worktreesRoot: join(dir, 'worktrees'), hostFenceDir: join(dir, 'locks'),
+        sources: [{ sourceId: 'repo', repo: 'example/repo', kind: 'worktree-root', path: repo }],
+        createProvisioningBoundary() {
+          const number = ++boundaryNumber;
+          return {
+            boundaryId: `git-boundary-${number}`,
+            closed: false,
+            async terminateAll() { this.closed = true; },
+            verifyStopped() {
+              if (number === 1) stopVerified = true;
+              return { stopped: true };
+            },
+          };
+        },
+        async gitRunner(args, { processBoundary: boundary }) {
+          if (args.includes('add')) {
+            branch = args.at(-3);
+            path = args.at(-2);
+            mkdirSync(path);
+          } else if (args.includes('list')) {
+            assert.equal(stopVerified, true);
+            operations.push('list');
+            if (failedProbe) return { status: 128 };
+            return { status: 0, stdout: `worktree ${repo}\0HEAD example\0\0${registered ? `worktree ${path}\0HEAD example\0\0` : ''}` };
+          } else if (args.includes('show-ref')) {
+            assert.equal(stopVerified, true);
+            assert.equal(args.at(-1), `refs/heads/${branch}`);
+            operations.push('show-ref');
+            if (failedProbe) return { status: 128 };
+            return { status: branchPresent ? 0 : 1, stderr: '' };
+          } else if (args.includes('remove')) {
+            operations.push('remove');
+            assert.equal(registered, true, 'do not remove an unregistered worktree again');
+            rmdirSync(path);
+            registered = false;
+            if (timedOutStep === 'worktree') {
+              await boundary.terminateAll();
+              return { status: 1, timedOut: true };
+            }
+          } else if (args.includes('-D')) {
+            operations.push('delete');
+            assert.equal(branchPresent, true, 'do not delete an absent branch again');
+            branchPresent = false;
+            if (timedOutStep === 'branch') {
+              await boundary.terminateAll();
+              return { status: 1, timedOut: true };
+            }
+          }
+          return { status: 0 };
+        },
+        async launchVenue(details) {
+          launched = details;
+          return { async status() { throw new Error('startup failed'); }, async dispose() {} };
+        },
+      });
+      try {
+        assert.equal((await allocator.handleAllocatorRpc({ op: 'venue.provision', sourceId: 'repo' })).ok, false);
+        const destroy = () => allocator.handleAllocatorRpc({ op: 'venue.destroy', venueId: launched.venueId });
+        failedProbe = true;
+        const pending = await destroy();
+        assert.match(pending.message, /Could not verify/u);
+        assert.equal(allocator.resourceFence.getCustody(launched.custody.resourceKey).state, 'active');
+        failedProbe = false;
+        const released = await destroy();
+        assert.equal(released.ok, true, released.message);
+        assert.deepEqual(operations, timedOutStep === 'worktree' ? ['remove', 'list', 'list', 'delete'] : ['remove', 'delete', 'show-ref', 'show-ref']);
+        assert.equal(allocator.resourceFence.getCustody(launched.custody.resourceKey).state, 'released');
+      } finally { await allocator.disposeAll(); }
     });
   }
 
@@ -1689,6 +1801,47 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
       assert.equal((await sync('carol')).ok, true);
       assert.equal((await sync('other')).code, 'forbidden');
     } finally {
+      fence.close();
+    }
+  });
+
+  test('[os-boundary] Hub opens custody streams for matching machine scope regardless of casing', async () => {
+    const fence = openResourceFence();
+    const { custody } = fence.acquireWriteCustody({
+      resource: { kind: 'worktree', machineId: 'box-a', resolvedPath: '/srv/venue' }, ownerId: 'operator-a', ownerKind: 'operator',
+    });
+    const hub = createGatewayHub({
+      resourceFence: fence,
+      statePath: join(makeTmp('fence-provider-case-'), 'state.json'),
+      async verifyAuth({ auth }) {
+        return auth.token === 'provider'
+          ? { ok: true, principal: 'provider-a', roles: ['provider'] }
+          : { ok: true, principal: 'operator-a', roles: ['admin'], allowedMachines: [' box-a ', 'console-a'] };
+      },
+    });
+    const { port } = await hub.listen();
+    const endpoints = [`ws://127.0.0.1:${port}/gw`];
+    const provider = createGatewayConnector({ machineId: 'Box-A', endpoints, auth: { scheme: 'bearer', token: 'provider' } });
+    const consumer = createGatewayConnector({ machineId: 'console-a', endpoints, auth: { scheme: 'bearer', token: 'operator' } });
+    const control = createGatewayControlClient({ connector: consumer });
+    try {
+      await Promise.all([provider.start(), consumer.start()]);
+      await provider.registerProvider({
+        service: 'venue-allocator', role: 'provider', generation: 1,
+        onStream(stream) {
+          stream.onData(chunk => {
+            const request = JSON.parse(chunk.toString('utf8'));
+            assert.equal(request.op, 'custody.release');
+            stream.write(Buffer.from('{"ok":true,"released":true}\n'));
+          });
+          return { ok: true };
+        },
+      });
+      assert.equal((await control.call('custody.release', { resourceKey: custody.resourceKey, confirmStopped: true })).released, true);
+    } finally {
+      control.close();
+      await Promise.allSettled([provider.close(), consumer.close()]);
+      await hub.close();
       fence.close();
     }
   });
