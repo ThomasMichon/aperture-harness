@@ -487,6 +487,7 @@ export function markSourceTerminal({ spoolDir, sourceId, sourcePath, scopeKey = 
       patch.sourceGeneration = sourceGeneration;
       patch.byteOffset = 0;
       patch.acknowledgedThroughOffset = 0;
+      patch.acknowledgedRanges = [];
       patch.tailHash = null;
       patch.tailBytes = 0;
     } else if (isSourceReplaced(cur, ident)) {
@@ -495,6 +496,7 @@ export function markSourceTerminal({ spoolDir, sourceId, sourcePath, scopeKey = 
       patch.sourceGeneration = targetGen;
       patch.byteOffset = 0;
       patch.acknowledgedThroughOffset = 0;
+      patch.acknowledgedRanges = [];
       patch.sourceIno = freshIdent.ino;
       patch.headHash = freshIdent.headHash;
       patch.headBytes = freshIdent.headBytes;
@@ -516,6 +518,8 @@ export function markSourceTerminal({ spoolDir, sourceId, sourcePath, scopeKey = 
       ...patch,
       terminalPosition: ident.size,
       terminalGeneration: targetGen,
+      terminalRetired: false,
+      cleanupConfirmed: false,
     }, safeScope);
   });
 }
@@ -523,12 +527,12 @@ export function markSourceTerminal({ spoolDir, sourceId, sourcePath, scopeKey = 
 /**
  * Returns true ONLY once the terminal boundary for `terminalGeneration` is continuously covered
  * from offset 0 through `terminalPosition` by Gateway-acknowledged ranges, surviving un-evicted
- * spool batches, or durably acknowledged omission gaps (never permitting retirement after silent loss).
+ * spool batches (when `includePendingSpool` is true), or durably acknowledged omission gaps (never
+ * permitting retirement after silent loss or across a generation reset).
  */
-export function isTerminalBoundaryAccounted(spoolDir, sourceId, scopeKey = 'default') {
+export function isTerminalBoundaryAccounted(spoolDir, sourceId, scopeKey = 'default', { includePendingSpool = true } = {}) {
   const safeScope = assertSafeId(scopeKey || 'default', 'scopeKey');
   const cur = loadSourceCursor(spoolDir, sourceId, safeScope);
-  if (cur.terminalRetired === true) return true;
   if (cur.terminalPosition === null || cur.terminalPosition === undefined) return false;
   if (cur.sourceGeneration !== cur.terminalGeneration) return false;
   if (cur.byteOffset < cur.terminalPosition) return false;
@@ -552,29 +556,31 @@ export function isTerminalBoundaryAccounted(spoolDir, sourceId, scopeKey = 'defa
       covered.push({ start: r.startOffset, end: r.endOffset });
     }
   }
-  for (const item of listPendingBatches(spoolDir)) {
-    try {
-      const env = readVersionedState(item.fullPath, {
-        supportedVersion: SESSION_LOG_SCHEMA_VERSION,
-        label: 'session-log batch',
-      });
-      if (
-        env.sourceId === cur.sourceId
-        && (env.scopeKey || 'default') === safeScope
-        && env.sourceGeneration === gen
-        && env.endOffset > env.startOffset
-        && typeof env.payloadB64 === 'string'
-        && env.payloadB64.length > 0
-        && typeof env.payloadSha256 === 'string'
-      ) {
-        // Verify pending batch payload integrity (decompress + SHA-256) before counting it toward terminal coverage!
-        decompressPayload(Buffer.from(env.payloadB64, 'base64'), {
-          codec: env.codec || 'zstd',
-          expectedSha256: env.payloadSha256,
+  if (includePendingSpool) {
+    for (const item of listPendingBatches(spoolDir)) {
+      try {
+        const env = readVersionedState(item.fullPath, {
+          supportedVersion: SESSION_LOG_SCHEMA_VERSION,
+          label: 'session-log batch',
         });
-        covered.push({ start: env.startOffset, end: env.endOffset });
-      }
-    } catch { /* Ignore unreadable batch when computing coverage. */ }
+        if (
+          env.sourceId === cur.sourceId
+          && (env.scopeKey || 'default') === safeScope
+          && env.sourceGeneration === gen
+          && env.endOffset > env.startOffset
+          && typeof env.payloadB64 === 'string'
+          && env.payloadB64.length > 0
+          && typeof env.payloadSha256 === 'string'
+        ) {
+          // Verify pending batch payload integrity (decompress + SHA-256) before counting it toward terminal coverage!
+          decompressPayload(Buffer.from(env.payloadB64, 'base64'), {
+            codec: env.codec || 'zstd',
+            expectedSha256: env.payloadSha256,
+          });
+          covered.push({ start: env.startOffset, end: env.endOffset });
+        }
+      } catch { /* Ignore unreadable batch when computing coverage. */ }
+    }
   }
 
   const merged = mergeIntervals(covered);
@@ -972,22 +978,26 @@ function pruneProducerSpoolUnlocked(spoolDir, {
           && Number.isInteger(cdoc.terminalPosition)
           && Array.isArray(cdoc.pendingGaps) && cdoc.pendingGaps.length === 0
           && typeof cdoc.sourceId === 'string'
-          && isTerminalBoundaryAccounted(spoolDir, cdoc.sourceId, cdoc.scopeKey || 'default')
+          && isTerminalBoundaryAccounted(spoolDir, cdoc.sourceId, cdoc.scopeKey || 'default', { includePendingSpool: false })
         ) {
           if (cdoc.cleanupConfirmed === true) {
             rmSync(cf.full, { force: true });
           } else if (cdoc.terminalRetired !== true) {
-            // Compact settled terminal cursor into a tiny receipt preserving terminal accounting
-            // until the source owner confirms cleanup!
+            // Compact ONLY genuinely Gateway-acknowledged terminal coverage while preserving
+            // source fingerprints (`sourceIno`, `headHash`, `tailHash`, etc.) and any unknown
+            // forward-compatible extension fields!
             writeVersionedStateDurable(cf.full, {
+              ...cdoc,
               schemaVersion: SESSION_LOG_SCHEMA_VERSION,
               sourceId: cdoc.sourceId,
               scopeKey: cdoc.scopeKey || 'default',
-              sourceGeneration: cdoc.sourceGeneration,
-              terminalGeneration: cdoc.terminalGeneration,
-              terminalPosition: cdoc.terminalPosition,
-              byteOffset: cdoc.terminalPosition,
-              acknowledgedThroughOffset: cdoc.terminalPosition,
+              byteOffset: Math.max(Number.isInteger(cdoc.byteOffset) ? cdoc.byteOffset : 0, cdoc.terminalPosition),
+              acknowledgedThroughOffset: Math.max(
+                Number.isInteger(cdoc.acknowledgedThroughOffset) ? cdoc.acknowledgedThroughOffset : 0,
+                cdoc.terminalPosition,
+              ),
+              acknowledgedRanges: [],
+              evictedRanges: [],
               terminalRetired: true,
               pendingGaps: [],
               gaps: [],
@@ -1238,14 +1248,21 @@ function ingestSessionSourceDeltaUnlocked({
     return { sealed: false, reason: 'nothing-new', cursor: cur, gaps };
   }
 
-  const cursorIdentPatch = nextIdent ? {
-    sourceIno: nextIdent.ino ?? cur.sourceIno,
-    headHash: nextIdent.headHash ?? cur.headHash,
-    headBytes: nextIdent.headBytes || cur.headBytes || 0,
-    tailHash: nextIdent.tailHash ?? cur.tailHash ?? null,
-    tailBytes: nextIdent.tailBytes || cur.tailBytes || 0,
-    ...(generationChanged ? { acknowledgedThroughOffset: 0 } : {}),
-  } : {};
+  const cursorIdentPatch = {
+    ...(nextIdent ? {
+      sourceIno: nextIdent.ino ?? cur.sourceIno,
+      headHash: nextIdent.headHash ?? cur.headHash,
+      headBytes: nextIdent.headBytes || cur.headBytes || 0,
+      tailHash: nextIdent.tailHash ?? cur.tailHash ?? null,
+      tailBytes: nextIdent.tailBytes || cur.tailBytes || 0,
+    } : {}),
+    ...(generationChanged ? {
+      acknowledgedThroughOffset: 0,
+      acknowledgedRanges: [],
+      terminalRetired: false,
+      cleanupConfirmed: false,
+    } : {}),
+  };
 
   // Seal coverage for EVERY consumed byte range (including rejected-only, whitespace-only, and gap-only deltas)
   // so the catalog records omissions and terminal retirement coverage stays continuous.
