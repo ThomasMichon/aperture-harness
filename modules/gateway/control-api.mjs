@@ -5152,19 +5152,18 @@ export function createControlPlane({
           const inst = params.instanceId ? pools.getInstance(params.instanceId) : null;
           const instMachineId = computeProviderMachine(inst);
           if (instMachineId) assertMachineAuthorized(instMachineId, actor, admin);
-          const driver = inst?.profileId && typeof getComputeDriver === 'function'
-            ? getComputeDriver(inst.profileId, { actor, providerMachineId: instMachineId, driverRole: inst.metadata?.driverRole || null, engine: inst.engine })
-            : null;
           const venueId = inst?.engine === 'worktree' ? inst.metadata?.venueId : null;
           const acquire = async () => {
             assertComputeWritable();
             if (venueId) {
-              if (store.listAttachments({ venueId }).some(a => a.status === 'pending' || a.status === 'attached')) {
-                throw new StateStoreError('venue-attached', `Venue "${venueId}" has a session attachment; detach it before taking an exclusive lease`);
-              }
               const venue = store.getVenue(venueId);
               if (!venue || (instMachineId && venue.machineId !== instMachineId)) {
                 throw new StateStoreError('venue-not-quiescent', `Cannot establish the runtime bound to Venue "${venueId}"`);
+              }
+              assertMachineAuthorized(venue.machineId, actor, admin);
+              assertOwnedOrAdmin(venue, actor, admin, `venue "${venueId}"`);
+              if (store.listAttachments({ venueId }).some(a => a.status === 'pending' || a.status === 'attached')) {
+                throw new StateStoreError('venue-attached', `Venue "${venueId}" has a session attachment; detach it before taking an exclusive lease`);
               }
               const routing = { service: venue.metadata?.service || 'venue', role: venue.metadata?.role || 'provider', machineId: venue.machineId };
               const providers = () => listLiveProviders?.(routing) || [];
@@ -5183,6 +5182,9 @@ export function createControlPlane({
                 throw new StateStoreError('venue-not-quiescent', `Venue "${venueId}" has not confirmed that its executions have drained`);
               }
             }
+            const driver = inst?.profileId && typeof getComputeDriver === 'function'
+              ? getComputeDriver(inst.profileId, { actor, providerMachineId: instMachineId, driverRole: inst.metadata?.driverRole || null, engine: inst.engine })
+              : null;
             return pools.acquireExclusiveLease({
               ...params,
               ownerId: actor.principal,
@@ -5251,11 +5253,12 @@ export function createControlPlane({
           const inst = pools.getInstance(targetLease.instanceId);
           const instMachineId = computeProviderMachine(inst);
           if (instMachineId) assertMachineAuthorized(instMachineId, actor, admin);
-          const driver = inst?.profileId && typeof getComputeDriver === 'function'
+          const terminalLease = targetLease.status === 'released' || targetLease.status === 'materialization-failed';
+          const driver = !terminalLease && inst?.profileId && typeof getComputeDriver === 'function'
             ? getComputeDriver(inst.profileId, { actor, providerMachineId: instMachineId, driverRole: inst.metadata?.driverRole || null, engine: inst.engine })
             : null;
           const releaseSubVenue = driver?.releaseSubVenue ?? driver?.deleteSubVenue;
-          if (Array.isArray(params.pids) && params.pids.length && typeof driver?.stopAttributablePids !== 'function') {
+          if (!terminalLease && Array.isArray(params.pids) && params.pids.length && typeof driver?.stopAttributablePids !== 'function') {
             throw new StateStoreError('process-tracking-unavailable', 'The creating compute driver cannot clean up reported PIDs');
           }
           result = await pools.releaseLease({

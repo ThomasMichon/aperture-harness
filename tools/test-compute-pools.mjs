@@ -1040,6 +1040,11 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
       await control.call('compute.lease.registerProcess', { leaseId, fenceToken, pid: 4322 });
       await assert.rejects(control.call('compute.lease.release', { leaseId, dirtyState: 'clean', pids: [4323] }), { code: 'forbidden' });
       assert.equal((await control.call('compute.lease.release', { leaseId, fenceToken, dirtyState: 'clean', pids: [4323] })).disposable, true);
+      assert.equal((await control.call('compute.lease.release', { leaseId, fenceToken, dirtyState: 'clean', pids: [4323] })).alreadyReleased, true);
+      await assert.rejects(control.call('compute.lease.release', { leaseId, fenceToken, pids: [4323, 4324] }), {
+        code: 'conflict', message: /new PIDs/u,
+      });
+      assert.deepEqual(store.getLease(leaseId).releasedPids, [4322, 4323]);
       const request = { instanceId, idempotencyKey: 'subvenue-key', threadId: 'thread-one', accountBinding: 'vault:github/team', trustScope: 'original-trust' };
       const sub = await control.call('compute.lease.subvenue', request);
       assert.equal(sub.lease.status, 'active');
@@ -1152,6 +1157,35 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     observation = { exists: false, terminal: true };
     assert.equal((await sweep()).cleanedUp[0].status, 'cleaned-up');
     assert.equal((await pools.provisionCompute(next)).status, 'pending-create');
+    assert.equal(deleteProvisional.mock.callCount(), 1);
+  });
+
+  test('an expired stopped VM raises a billing exception without clearing its unsettled operation', async t => {
+    let clock = Date.now();
+    const pools = openComputePoolStore(':memory:', { nowMs: () => clock });
+    t.after(() => pools.close());
+    const profileId = 'expired-operation';
+    pools.upsertProfile({ profileId, tier: 'C', estimatedCostUsd: 1, cleanupPreauthorized: true, quota: { budgetLimitUsd: 1 } });
+    const create = t.mock.fn(async () => ({ status: 'pending-create' }));
+    const request = { profileId, idempotencyKey: 'first', driver: { create }, ttlSec: 60 };
+    const { intent } = await pools.provisionCompute(request);
+    let observation = { state: 'stopped', unused: true, providerHandle: 'orphan-vm' };
+    const deleteProvisional = t.mock.fn(async () => ({ deleted: true }));
+    const sweep = () => pools.reconcileProvisionalIntents({ profileId, lookupByCorrelation: async () => observation, deleteProvisional });
+    assert.equal((await sweep()).billingExceptions.length, 0);
+    clock = Date.parse(intent.expiresAt);
+    const [exception] = (await sweep()).billingExceptions;
+    assert.equal(exception.status, 'billing-exception');
+    assert.equal(exception.providerHandle, 'orphan-vm');
+    assert.deepEqual(exception.providerOperation, intent.providerOperation);
+    assert.match(exception.billingException.actionRequired, /finished or was cancelled/u);
+    clock += 1_000;
+    assert.deepEqual((await sweep()).billingExceptions, [exception]);
+    assert.equal(deleteProvisional.mock.callCount(), 0);
+    assert.equal((await pools.provisionCompute({ ...request, idempotencyKey: 'another' })).reason, 'budget-exhausted');
+
+    observation = { ...observation, operationsSettled: true, settledOperationId: intent.providerOperation.operationId };
+    assert.equal((await sweep()).cleanedUp[0].status, 'cleaned-up');
     assert.equal(deleteProvisional.mock.callCount(), 1);
   });
 
@@ -1275,6 +1309,7 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
       let changeSourceBeforeSend = true;
       let allocatorPaused = true;
       const stillExecuting = new Set();
+      let quiescenceChecks = 0;
       await peer.registerProvider({
         service: 'venue', role: 'provider',
         onStream: async stream => {
@@ -1286,6 +1321,7 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
               stream.write(Buffer.from('{"ok":true}\n'));
             } else {
               assert.equal(request.op, 'venue.verifyQuiescent');
+              quiescenceChecks += 1;
               stream.write(Buffer.from(`${JSON.stringify({
                 ok: true, venueId: request.venueId, quiescent: !stillExecuting.has(request.venueId),
               })}\n`));
@@ -1374,6 +1410,12 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
       await assert.rejects(client.call('compute.lease.exclusive', { instanceId: result.instance.instanceId }), { code: 'venue-not-quiescent' });
       assert.deepEqual(pools.listActiveLeases(result.instance.instanceId), []);
       stillExecuting.delete(venue.venueId);
+      const beforeCheck = quiescenceChecks;
+      await assert.rejects(member.call('compute.lease.exclusive', { instanceId: result.instance.instanceId }), {
+        code: 'forbidden', message: /owned by/u,
+      });
+      assert.equal(quiescenceChecks, beforeCheck);
+      assert.deepEqual(pools.listActiveLeases(result.instance.instanceId), []);
       assert.equal((await client.call('compute.lease.exclusive', { instanceId: result.instance.instanceId })).lease.status, 'active');
       assert.equal(operations[0].sourceId, 'declared-worktree');
       assert.equal(operations[0].branch, `aperture/compute/${result.instance.correlationId}`);

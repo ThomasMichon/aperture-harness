@@ -1215,7 +1215,24 @@ export function openComputePoolStore(dbPath = ':memory:', {
       // Automatic deletion requires BOTH cleanupPreauthorized AND positive `found.unused === true`
       // identification, AND atomically claiming status='cleaning-up' BEFORE deleting so an interactive
       // resume or adoption can NEVER race with VM deletion!
-      if (intent.providerOperation !== null && !providerOperationsSettled) continue;
+      if (intent.providerOperation !== null && !providerOperationsSettled) {
+        if (intent.status === 'billing-exception' && intent.billingException) {
+          billingExceptions.push(intent);
+        } else if (intent.status === 'pending-create' && expired && found.state === 'stopped' && found.unused === true) {
+          const ex = saveIntentIfStatusIn(intent, 'pending-create', {
+            status: 'billing-exception',
+            providerHandle,
+            billingException: {
+              reason: 'Provisional cloud VM expired before the provider confirmed the operation settled',
+              providerState: 'stopped',
+              stoppedIsNotZeroCost: true,
+              actionRequired: 'Confirm that provisioning finished or was cancelled before authorizing deletion. A stopped VM can still incur charges.',
+            },
+          }, assertWritable);
+          if (ex) billingExceptions.push(ex);
+        }
+        continue;
+      }
       if (found.unused === true && providerHandle && intent.cleanupPreauthorized === true && typeof deleteProvisional === 'function') {
         const claimedForDelete = saveIntentIfStatusIn(intent, reconcilableStatuses, {
           status: 'cleaning-up',
@@ -1779,6 +1796,10 @@ export function openComputePoolStore(dbPath = ':memory:', {
       }
       if (row.status === 'commandeering' || row.status === 'materializing') {
         throw makeError('conflict', `Compute lease "${safeLeaseId}" is not active: ${row.status}`);
+      }
+      if ((row.status === 'released' || row.status === 'materialization-failed')
+        && finalPids.some(pid => !doc.releasedPids?.includes(pid))) {
+        throw makeError('conflict', `Cannot report new PIDs after releasing lease "${safeLeaseId}"`);
       }
       if (row.status === 'materialization-failed') {
         return { released: true, alreadyReleased: true, disposable: false, custodyRetained: false, lease: doc };
