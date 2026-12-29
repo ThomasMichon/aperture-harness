@@ -192,7 +192,11 @@ export function parsePgConnectionUrl(dsn) {
   const host = rawHost.replace(/^\[|\]$/gu, '');
   const displayHost = host.includes(':') ? `[${host}]` : host;
   const port = u.port ? Number.parseInt(u.port, 10) : 5432;
-  const sslMode = u.searchParams.get('sslmode') || 'disable';
+  const rawSslMode = u.searchParams.get('sslmode');
+  const sslMode = rawSslMode ? rawSslMode.toLowerCase() : 'disable';
+  if (!['disable', 'require', 'verify-ca', 'verify-full'].includes(sslMode)) {
+    throw new Error(`Unsupported PostgreSQL sslmode "${rawSslMode}" (supported: disable, require, verify-ca, verify-full)`);
+  }
   return {
     host,
     port,

@@ -11,7 +11,7 @@ export const DEFAULT_POSTGRES_IMAGE = 'docker.io/library/postgres:16-alpine';
 const SAFE_IDENT_RE = /^[a-z][a-z0-9_]{0,62}$/u;
 const SAFE_NAMESPACE_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/iu;
 const SAFE_NETWORK_RE = /^[a-zA-Z0-9._:-]{1,64}$/u;
-const SAFE_IMAGE_RE = /^[a-zA-Z0-9._:/@-]{1,256}$/u;
+const SAFE_IMAGE_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:/@-]{0,255}$/u;
 
 function assertSafePgIdentifier(val, label) {
   if (typeof val !== 'string' || !SAFE_IDENT_RE.test(val)) {

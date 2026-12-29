@@ -905,56 +905,11 @@ export async function main(argv) {
         leaseRenewTimer.unref();
       };
       let relReconnectTimer = null;
-      if (relationalStore && !relationalStandby) {
-        startRelationalLeaseRenewal();
-      } else if (!relationalStore && (relSqlitePath || relPg)) {
-        // Schedule bounded reconnection attempts if PostgreSQL sibling starts after Gateway Hub.
-        const pgOpt = typeof relPg === 'string' ? { dsn: relPg } : relPg;
-        const retryOpts = {
-          ...(pgOpt ? { pg: pgOpt } : { sqlitePath: resolve(relSqlitePath) }),
-          generation,
-          writerId: `gw-gen${generation}-${process.pid}`,
-          leaseTtlMs: relLeaseTtlMs,
-          ...(relCfg?.drainTimeoutMs ? { drainTimeoutMs: relCfg.drainTimeoutMs } : {}),
-        };
-        let reconnecting = false;
-        relReconnectTimer = setInterval(async () => {
-          if (terminating || relationalStore || reconnecting) {
-            if (terminating || relationalStore) {
-              clearInterval(relReconnectTimer);
-              relReconnectTimer = null;
-            }
-            return;
-          }
-          reconnecting = true;
-          try {
-            const { openRelationalGatewayStore } = await import('./pg-state-store.mjs');
-            try {
-              relationalStore = await openRelationalGatewayStore(retryOpts);
-              relationalStandby = false;
-              startRelationalLeaseRenewal();
-            } catch (err) {
-              if (err?.code === 'concurrent-writer' && selectionFile) {
-                relationalStore = await openRelationalGatewayStore({ ...retryOpts, standby: true });
-                relationalStandby = true;
-              } else {
-                throw err;
-              }
-            }
-            clearInterval(relReconnectTimer);
-            relReconnectTimer = null;
-            console.log(JSON.stringify({ event: 'gateway-relational-store-connected', generation, dialect: relationalStore.dialect, standby: relationalStandby }));
-          } catch (err) {
-            console.error(JSON.stringify({ event: 'gateway-relational-reconnect-error', code: err?.code || 'error', message: err?.message || String(err) }));
-          } finally {
-            reconnecting = false;
-          }
-        }, 15_000);
-        relReconnectTimer.unref();
-      }
-      if (stateStore?.standby || relationalStandby) {
+      let cycleClosed = false;
+      const ensurePromoteTimer = () => {
+        if (promoteTimer || cycleClosed || terminating) return;
         promoteTimer = setInterval(async () => {
-          if (terminating) {
+          if (terminating || cycleClosed) {
             clearInterval(promoteTimer);
             promoteTimer = null;
             return;
@@ -973,6 +928,12 @@ export async function main(argv) {
           if (relationalStore && relationalStandby) {
             try {
               const promoted = await relationalStore.promoteToWriter();
+              if (cycleClosed || terminating) {
+                try { await relationalStore.beginDrain(); } catch {}
+                try { await relationalStore.close(); } catch {}
+                relationalStore = null;
+                return;
+              }
               relationalStandby = false;
               startRelationalLeaseRenewal();
               console.log(JSON.stringify({ event: 'gateway-relational-writer-promoted', generation, incarnation: promoted.incarnation }));
@@ -990,6 +951,72 @@ export async function main(argv) {
           }
         }, 500);
         promoteTimer.unref();
+      };
+      if (relationalStore && !relationalStandby) {
+        startRelationalLeaseRenewal();
+      } else if (!relationalStore && (relSqlitePath || relPg)) {
+        // Schedule bounded reconnection attempts if PostgreSQL sibling starts after Gateway Hub.
+        const pgOpt = typeof relPg === 'string' ? { dsn: relPg } : relPg;
+        const retryOpts = {
+          ...(pgOpt ? { pg: pgOpt } : { sqlitePath: resolve(relSqlitePath) }),
+          generation,
+          writerId: `gw-gen${generation}-${process.pid}`,
+          leaseTtlMs: relLeaseTtlMs,
+          ...(relCfg?.drainTimeoutMs ? { drainTimeoutMs: relCfg.drainTimeoutMs } : {}),
+        };
+        let reconnecting = false;
+        relReconnectTimer = setInterval(async () => {
+          if (terminating || cycleClosed || relationalStore || reconnecting) {
+            if (terminating || cycleClosed || relationalStore) {
+              clearInterval(relReconnectTimer);
+              relReconnectTimer = null;
+            }
+            return;
+          }
+          reconnecting = true;
+          try {
+            const { openRelationalGatewayStore } = await import('./pg-state-store.mjs');
+            let candidate = null;
+            let candidateStandby = false;
+            try {
+              candidate = await openRelationalGatewayStore(retryOpts);
+              candidateStandby = false;
+            } catch (err) {
+              if (err?.code === 'concurrent-writer' && selectionFile) {
+                candidate = await openRelationalGatewayStore({ ...retryOpts, standby: true });
+                candidateStandby = true;
+              } else {
+                throw err;
+              }
+            }
+            if (cycleClosed || terminating) {
+              // Cycle was cancelled while opening: drain and close late connection instead of installing it!
+              try { await candidate.beginDrain(); } catch {}
+              try { await candidate.close(); } catch {}
+              clearInterval(relReconnectTimer);
+              relReconnectTimer = null;
+              return;
+            }
+            relationalStore = candidate;
+            relationalStandby = candidateStandby;
+            if (!relationalStandby) {
+              startRelationalLeaseRenewal();
+            } else {
+              ensurePromoteTimer();
+            }
+            clearInterval(relReconnectTimer);
+            relReconnectTimer = null;
+            console.log(JSON.stringify({ event: 'gateway-relational-store-connected', generation, dialect: relationalStore.dialect, standby: relationalStandby }));
+          } catch (err) {
+            console.error(JSON.stringify({ event: 'gateway-relational-reconnect-error', code: err?.code || 'error', message: err?.message || String(err) }));
+          } finally {
+            reconnecting = false;
+          }
+        }, 15_000);
+        relReconnectTimer.unref();
+      }
+      if (stateStore?.standby || relationalStandby) {
+        ensurePromoteTimer();
       }
       writePeerHeartbeat(runtimeDir, 'gateway-hub', generation, 'ready', {
         host: addr.address,
@@ -1012,6 +1039,7 @@ export async function main(argv) {
         const closeHub = async () => {
           if (done) return;
           done = true;
+          cycleClosed = true;
           if (promoteTimer) { clearInterval(promoteTimer); promoteTimer = null; }
           if (leaseRenewTimer) { clearInterval(leaseRenewTimer); leaseRenewTimer = null; }
           if (relReconnectTimer) { clearInterval(relReconnectTimer); relReconnectTimer = null; }
