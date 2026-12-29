@@ -524,6 +524,47 @@ export const CONTROL_OPERATIONS = Object.freeze([
       },
     },
   },
+  {
+    op: 'blueprint.reconcile',
+    mcpName: 'aperture_blueprint_reconcile',
+    mutating: true,
+    description: 'Reconcile a declarative Knowledge Repo Blueprint one-way into Gateway state (upserting declared machines and Venue Sources, marking removed Blueprint sources decommissioned without deleting live assets).',
+    inputSchema: {
+      type: 'object',
+      required: ['blueprint'],
+      properties: {
+        blueprint: { type: 'object', description: 'Validated Knowledge Repo Blueprint document (schemaVersion: 1).' },
+      },
+    },
+  },
+  {
+    op: 'venue.commission',
+    mcpName: 'aperture_venue_commission',
+    mutating: true,
+    description: 'Single-call commissioning for Blueprint-declared spaces (returns ready Venue or resumable converging operation; returns operator scope-expansion proposal for undeclared repositories).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sourceId: { type: 'string', description: 'Declared venueSource ID.' },
+        repoKey: { type: 'string', description: 'Canonical multi-forge repoKey (github:..., ado:..., gitea:...).' },
+        repo: { type: 'string', description: 'Repository URL or owner/repo slug.' },
+        forgeKind: { type: 'string', enum: ['github', 'ado', 'gitea'] },
+        forgeHost: { type: 'string' },
+        machineId: { type: 'string' },
+        branch: { type: 'string' },
+        baseRef: { type: 'string' },
+        prefix: { type: 'string' },
+        sessionId: { type: 'string' },
+        ttlSec: { type: 'integer' },
+        readOnly: { type: 'boolean' },
+        proposedAccountBinding: { type: 'string' },
+        proposedRole: { type: 'string', enum: ['writable', 'read-only', 'reference', 'delegated'] },
+        proposedLocus: { type: 'string', enum: ['worktree-root', 'singleton-repo', 'static-dir', 'container-template', 'codespace'] },
+        idempotencyKey: { type: 'string' },
+        metadata: { type: 'object' },
+      },
+    },
+  },
 ]);
 
 const OP_MAP = new Map(CONTROL_OPERATIONS.map(entry => [entry.op, entry]));
@@ -2081,6 +2122,9 @@ export function createControlPlane({
 
           assertMachineAuthorized(source.machineId, actor, admin);
           assertOwnedOrAdmin(source, actor, admin, `venueSource "${source.sourceId}"`);
+          if (source.metadata?.decommissioned === true) {
+            throw new StateStoreError('forbidden', `Venue source "${source.sourceId}" was removed from the Blueprint (decommissioned); refusing new allocation`);
+          }
 
           const targetSessionId = typeof params.sessionId === 'string' && params.sessionId.trim() ? params.sessionId.trim() : null;
           const explicitPrefix = typeof params.prefix === 'string' && params.prefix.trim() ? params.prefix.trim() : null;
@@ -2835,6 +2879,71 @@ export function createControlPlane({
             checks,
           };
           emitChange('connection.validated', { ok: allOk, hops: checks.length });
+          break;
+        }
+        case 'blueprint.reconcile': {
+          if (!admin) {
+            throw new StateStoreError('forbidden', 'blueprint.reconcile requires admin role');
+          }
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing Blueprint reconciliation');
+          }
+          const { reconcileBlueprintToGateway } = await import('./blueprint.mjs');
+          result = reconcileBlueprintToGateway({
+            blueprint: params.blueprint,
+            stateStore: store,
+            actor: actor.principal,
+          });
+          emitChange('blueprint.reconciled', {
+            blueprintDigest: result.blueprintDigest,
+            sourcesUpserted: result.sourcesUpserted.length,
+            sourcesDecommissioned: result.sourcesDecommissioned.length,
+          });
+          break;
+        }
+        case 'venue.commission': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing Venue commissioning');
+          }
+          const { commissionDeclaredVenue } = await import('./blueprint.mjs');
+          const declaredSources = store.listVenueSources({});
+          result = await commissionDeclaredVenue({
+            venueSources: declaredSources,
+            request: params,
+            provisionFn: async ({ request: resolvedReq }) => {
+              const provResp = await dispatch({
+                id: `${request.id ?? 'comm'}:provision`,
+                op: 'venues.provision',
+                params: {
+                  sourceId: resolvedReq.sourceId,
+                  machineId: resolvedReq.machineId,
+                  ...(params.branch ? { branch: params.branch } : {}),
+                  ...(params.baseRef ? { baseRef: params.baseRef } : {}),
+                  ...(params.prefix ? { prefix: params.prefix } : {}),
+                  ...(params.sessionId ? { sessionId: params.sessionId } : {}),
+                  ...(params.ttlSec !== undefined ? { ttlSec: params.ttlSec } : {}),
+                  ...(params.idempotencyKey ? { idempotencyKey: params.idempotencyKey } : {}),
+                  ...(params.metadata ? { metadata: params.metadata } : {}),
+                },
+              }, actor);
+              if (!provResp.ok) {
+                throw new StateStoreError(provResp.code || 'provision-failed', provResp.message || 'Venue provisioning failed');
+              }
+              return provResp.result;
+            },
+          });
+          if (result.status === 'scope-expansion-required') {
+            emitChange('blueprint.scope_expansion_proposed', {
+              proposalId: result.proposalId,
+              repoKey: result.proposedSource?.repoKey || null,
+            });
+          } else {
+            emitChange('venue.commissioned', {
+              status: result.status,
+              operationId: result.operationId,
+              sourceId: result.sourceId,
+            });
+          }
           break;
         }
         default:
