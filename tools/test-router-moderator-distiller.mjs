@@ -222,10 +222,48 @@ describe('Phase 9.3 Stateless decision.ask Router, Sharded Moderators & Knowledg
     assert.equal(sw2.stalledAutopilot.length, 1);
     assert.equal(sw2.stalledAutopilot[0].threadId, 'thr-auto-arch');
 
+    // Concurrent duplicate proposalId calls invoke commitProposalFn strictly ONCE!
+    let slowCommits = 0;
+    const concCoord = createModeratorCoordinator({
+      router: null,
+      registeredModerators: ['mod-platform'],
+      commitProposalFn: async () => {
+        slowCommits += 1;
+        await new Promise(r => setTimeout(r, 15));
+        return { ok: true };
+      },
+    });
+    const [cA, cB] = await Promise.all([
+      concCoord.submitAgendaProposal({ proposalId: 'prop-conc-1', proposerId: 'mod-platform', kind: 'admit', threadId: 't-c' }),
+      concCoord.submitAgendaProposal({ proposalId: 'prop-conc-1', proposerId: 'mod-platform', kind: 'admit', threadId: 't-c' }),
+    ]);
+    assert.equal(slowCommits, 1);
+    assert.equal(cA.committed, true);
+    assert.equal(cB.deduplicated, true);
+
+    // Missing `valuable` field in knowledge-gate rejects rather than silently archiving;
+    // omitted archiveThreadFn defers rather than reporting archived!
+    const emptyRouter = createStatelessRouter({ askHostFn: async () => ({}) });
+    await assert.rejects(() => emptyRouter.routeEvent({ eventType: 'knowledge-gate', payload: {} }), /required and must be a boolean/iu);
+    const valRouter = createStatelessRouter({ askHostFn: async () => ({ valuable: false }) });
+    const noArchiveCoord = createModeratorCoordinator({
+      router: valRouter,
+      commitProposalFn: async () => ({ ok: true }),
+      nowMs: () => Date.parse('2026-12-29T12:00:00.000Z'),
+    });
+    const noArchSw = await noArchiveCoord.runAntiGraveyardSweep({
+      threads: [{ threadId: 'thr-d1', title: 'Old', mode: 'Discuss', conversationStatus: 'open', updatedAt: '2026-12-01T00:00:00.000Z' }],
+    });
+    assert.equal(noArchSw.archivedDiscuss.length, 0);
+    assert.equal(noArchSw.deferredDiscuss.length, 1);
+
+    // Failed nomination retains the job in queue for retry without re-enqueueing,
+    // unchanged summary does NOT emit duplicate promotion cards, and queue cap bounds memory!
     let emitAttempt = 0;
     const retryDistiller = createKnowledgeDistiller({
       workingWiki: memWiki,
       maturityMinSightings: 1,
+      maxQueueSize: 2,
       emitPromotionCardFn: async (card) => {
         emitAttempt += 1;
         if (emitAttempt === 1) throw new Error('transient card emit failure');
@@ -235,14 +273,34 @@ describe('Phase 9.3 Stateless decision.ask Router, Sharded Moderators & Knowledg
     assert.throws(() => retryDistiller.enqueueDistillation({ sourceThreadId: 'thr-1', topicKey: '../escape', summary: 'bad' }), /Invalid topicKey/iu);
     retryDistiller.enqueueDistillation({ sourceThreadId: 'thr-r1', topicKey: 'retry-topic', summary: 'First insight' });
     await assert.rejects(() => retryDistiller.processIdleBatch(), /transient card emit failure/iu);
-    retryDistiller.enqueueDistillation({ sourceThreadId: 'thr-r2', topicKey: 'retry-topic', summary: 'Second insight' });
+    assert.equal(retryDistiller.queueLength(), 1);
     const retryOk = await retryDistiller.processIdleBatch();
     assert.equal(retryOk.nominations.length, 1);
     assert.equal(retryOk.nominations[0].card.proposalRevision, 1);
-    // Updating topic again refreshes the nomination card with incremented proposalRevision!
+    // Re-enqueueing identical summary from same thread does NOT emit a duplicate card!
+    retryDistiller.enqueueDistillation({ sourceThreadId: 'thr-r1', topicKey: 'retry-topic', summary: 'First insight' });
+    const unchanged = await retryDistiller.processIdleBatch();
+    assert.equal(unchanged.nominations.length, 0);
+    // New insight DOES refresh nomination with incremented proposalRevision!
     retryDistiller.enqueueDistillation({ sourceThreadId: 'thr-r3', topicKey: 'retry-topic', summary: 'Third insight' });
     const refreshed = await retryDistiller.processIdleBatch();
     assert.equal(refreshed.nominations.length, 1);
     assert.equal(refreshed.nominations[0].card.proposalRevision, 2);
+
+    // Bounded queue cap prevents unbounded growth under sustained quota pressure!
+    retryDistiller.enqueueDistillation({ sourceThreadId: 't-a', topicKey: 'cap-1', summary: 's1' });
+    retryDistiller.enqueueDistillation({ sourceThreadId: 't-b', topicKey: 'cap-2', summary: 's2' });
+    retryDistiller.enqueueDistillation({ sourceThreadId: 't-c', topicKey: 'cap-3', summary: 's3' });
+    assert.equal(retryDistiller.queueLength(), 2);
+
+    // Transient wiki read errors propagate rather than overwriting existing pages!
+    const failingReadWiki = {
+      getPage: async () => { throw new Error('transient disk read error'); },
+      putPage: async () => { throw new Error('must not overwrite on read error'); },
+    };
+    const errDistiller = createKnowledgeDistiller({ workingWiki: failingReadWiki });
+    errDistiller.enqueueDistillation({ sourceThreadId: 't-err', topicKey: 'err-topic', summary: 'safe' });
+    await assert.rejects(() => errDistiller.processIdleBatch(), /transient disk read error/iu);
+    assert.equal(errDistiller.queueLength(), 1);
   });
 });

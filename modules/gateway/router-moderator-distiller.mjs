@@ -116,8 +116,13 @@ export function createStatelessRouter({
     };
   }
 
-  function parseStrictBoolean(val, field, defaultVal = false) {
-    if (val === undefined) return defaultVal;
+  function parseStrictBoolean(val, field, defaultVal = undefined) {
+    if (val === undefined) {
+      if (defaultVal === undefined) {
+        throw makeError('invalid-router-output', `decision.ask field "${field}" is required and must be a boolean`);
+      }
+      return defaultVal;
+    }
     if (typeof val !== 'boolean') {
       throw makeError('invalid-router-output', `decision.ask field "${field}" must be a boolean (got ${typeof val})`);
     }
@@ -151,7 +156,7 @@ export function createStatelessRouter({
     }
     if (task === 'knowledge-gate') {
       return {
-        valuable: parseStrictBoolean(raw.valuable, 'valuable', false),
+        valuable: parseStrictBoolean(raw.valuable, 'valuable'),
         topicKey: typeof raw.topicKey === 'string' && raw.topicKey.trim() ? raw.topicKey.trim().toLowerCase().slice(0, 80) : null,
         summary: typeof raw.summary === 'string' ? raw.summary.trim().slice(0, 1000) : '',
         suggestExternalPromotion: parseStrictBoolean(raw.suggestExternalPromotion, 'suggestExternalPromotion', false),
@@ -197,6 +202,7 @@ export function createModeratorCoordinator({
   const allowedProposers = new Set(['router', ...registeredModerators]);
   const proposals = [];
   const proposalsById = new Map();
+  const inFlightProposals = new Map();
 
   async function submitAgendaProposal({
     proposalId = null,
@@ -229,6 +235,14 @@ export function createModeratorCoordinator({
       }
       return { ...prior, deduplicated: true };
     }
+    if (inFlightProposals.has(effectiveId)) {
+      const inflight = inFlightProposals.get(effectiveId);
+      if (inflight.proposerId !== safeProposer || inflight.kind !== kind || inflight.threadId !== safeThread) {
+        throw makeError('conflict', `proposalId "${effectiveId}" is in flight with different proposer, kind, or threadId`);
+      }
+      const res = await inflight.promise;
+      return { ...res, deduplicated: true };
+    }
 
     const proposal = {
       proposalId: effectiveId,
@@ -242,12 +256,20 @@ export function createModeratorCoordinator({
       createdAt: new Date(nowMs()).toISOString(),
     };
 
-    // Gateway alone validates & commits transactionally!
-    const committed = await commitProposalFn(proposal);
-    const record = { ...proposal, committed: true, commitResult: committed };
-    proposals.push(record);
-    proposalsById.set(effectiveId, record);
-    return record;
+    // Reserve effectiveId synchronously before awaiting commitProposalFn so overlapping retries deduplicate cleanly!
+    const commitPromise = (async () => {
+      const committed = await commitProposalFn(proposal);
+      const record = { ...proposal, committed: true, commitResult: committed };
+      proposals.push(record);
+      proposalsById.set(effectiveId, record);
+      return record;
+    })();
+    inFlightProposals.set(effectiveId, { proposerId: safeProposer, kind, threadId: safeThread, promise: commitPromise });
+    try {
+      return await commitPromise;
+    } finally {
+      inFlightProposals.delete(effectiveId);
+    }
   }
 
   async function runAntiGraveyardSweep({
@@ -322,8 +344,10 @@ export function createModeratorCoordinator({
         }
         if (typeof archiveThreadFn === 'function') {
           await archiveThreadFn({ threadId: thr.threadId, reason: 'discuss-quiet-auto-archive', knowledgeChecked: true });
+          archivedDiscuss.push({ threadId: thr.threadId, knowledgeValuable: knowledgeCheck.valuable });
+        } else {
+          deferredDiscuss.push({ threadId: thr.threadId, reason: 'archive-handler-unavailable' });
         }
-        archivedDiscuss.push({ threadId: thr.threadId, knowledgeValuable: knowledgeCheck.valuable });
       } else if (thr.mode === 'Plan' && updatedMs <= planCutoff) {
         quietPlans.push(thr);
       }
@@ -391,14 +415,17 @@ export function createKnowledgeDistiller({
   workingWiki,
   emitPromotionCardFn = null,
   maturityMinSightings = 3,
+  maxQueueSize = 256,
 } = {}) {
   if (!workingWiki || (typeof workingWiki.putPage !== 'function' && typeof workingWiki.writeEntry !== 'function')) {
     throw makeError('invalid-input', 'createKnowledgeDistiller requires a Tier 3 workingWiki instance with putPage()');
   }
+  const boundedQueueCap = Math.max(1, Number(maxQueueSize || 256));
   const pendingJobs = [];
   const topicSightings = new Map(); // topicKey -> Set<sourceThreadId>
   const promotedNominations = new Map(); // topicKey -> { commitRev, proposalRevision }
   const SAFE_TOPIC_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,79}$/u;
+  let batchTail = Promise.resolve();
 
   function enqueueDistillation({
     sourceThreadId,
@@ -437,13 +464,26 @@ export function createKnowledgeDistiller({
       summary: cleanSummary,
       tags: Array.isArray(tags) ? tags.slice(0, 10).map(t => String(t).trim()).filter(Boolean) : [],
       suggestExternalPromotion: Boolean(suggestExternalPromotion),
+      wikiWritten: false,
+      contentChanged: false,
+      lastCommitRev: null,
       status: 'queued',
     };
-    pendingJobs.push(job);
+
+    // Coalesce duplicate queued jobs for the same (topicKey, sourceThreadId) and enforce bounded queue cap!
+    const existingIdx = pendingJobs.findIndex(j => j.topicKey === cleanTopic && j.sourceThreadId === safeThread);
+    if (existingIdx !== -1) {
+      pendingJobs[existingIdx] = job;
+    } else {
+      if (pendingJobs.length >= boundedQueueCap) {
+        pendingJobs.shift(); // Evict oldest queued low-priority job to prevent unbounded memory growth under sustained pressure!
+      }
+      pendingJobs.push(job);
+    }
     return job;
   }
 
-  async function processIdleBatch({ quotaPressureLevel = 'normal', maxJobs = 5 } = {}) {
+  async function processIdleBatchInternal({ quotaPressureLevel = 'normal', maxJobs = 5 } = {}) {
     // Shed low-priority Knowledge Distillation automatically under quota pressure!
     if (quotaPressureLevel === 'elevated' || quotaPressureLevel === 'critical') {
       return { processed: [], shed: true, reason: `quota-pressure:${quotaPressureLevel}`, remainingQueue: pendingJobs.length };
@@ -451,12 +491,13 @@ export function createKnowledgeDistiller({
     const processed = [];
     const nominations = [];
     while (pendingJobs.length > 0 && processed.length < maxJobs) {
-      const job = pendingJobs.shift();
+      const job = pendingJobs[0]; // Peek until BOTH wiki write and nomination complete so failures remain retryable!
       const relPath = `topics/${job.topicKey}.md`;
+      let wikiRes = null;
 
-      // Consolidate existing topic brief instead of overwriting prior accumulated knowledge!
-      let existingContent = '';
-      try {
+      if (!job.wikiWritten) {
+        // Propagate transient wiki read errors rather than treating them as a missing page and overwriting accumulated entries!
+        let existingContent = '';
         const readFn = typeof workingWiki.getPage === 'function'
           ? workingWiki.getPage
           : (typeof workingWiki.readPage === 'function' ? workingWiki.readPage : null);
@@ -464,49 +505,54 @@ export function createKnowledgeDistiller({
           const prev = await readFn(relPath);
           if (prev && typeof prev.content === 'string') existingContent = prev.content;
         }
-      } catch { /* First brief for this topic. */ }
 
-      const sectionHeader = `## Entry from \`${job.sourceThreadId}\``;
-      const newSection = [
-        sectionHeader,
-        ...(job.tags.length > 0 ? [`- **Tags:** ${job.tags.join(', ')}`] : []),
-        '',
-        job.summary,
-        '',
-      ].join('\n');
-
-      let content;
-      if (existingContent.trim()) {
-        if (existingContent.includes(sectionHeader)) {
-          const re = new RegExp(`${sectionHeader.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}[\\s\\S]*?(?=\\n## Entry from |$)`, 'u');
-          content = existingContent.replace(re, newSection.trimEnd()) + '\n';
-        } else {
-          content = `${existingContent.trimEnd()}\n\n${newSection}`;
-        }
-      } else {
-        content = [
-          `# ${job.title}`,
+        const sectionHeader = `## Entry from \`${job.sourceThreadId}\``;
+        const newSection = [
+          sectionHeader,
+          ...(job.tags.length > 0 ? [`- **Tags:** ${job.tags.join(', ')}`] : []),
           '',
-          '> Recency-weighted contextual ramp-in brief (local Working Wiki; never silent standing authority).',
+          job.summary,
           '',
-          newSection,
         ].join('\n');
-      }
 
-      const writePage = typeof workingWiki.putPage === 'function' ? workingWiki.putPage : workingWiki.writeEntry;
-      const wikiRes = await writePage(relPath, content, {
-        message: `distill(${job.topicKey}): consolidate brief from ${job.sourceThreadId}`,
-      });
+        let content;
+        if (existingContent.trim()) {
+          if (existingContent.includes(sectionHeader)) {
+            const re = new RegExp(`${sectionHeader.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}[\\s\\S]*?(?=\\n## Entry from |$)`, 'u');
+            content = existingContent.replace(re, newSection.trimEnd()) + '\n';
+          } else {
+            content = `${existingContent.trimEnd()}\n\n${newSection}`;
+          }
+        } else {
+          content = [
+            `# ${job.title}`,
+            '',
+            '> Recency-weighted contextual ramp-in brief (local Working Wiki; never silent standing authority).',
+            '',
+            newSection,
+          ].join('\n');
+        }
+
+        if (content !== existingContent) {
+          const writePage = typeof workingWiki.putPage === 'function' ? workingWiki.putPage : workingWiki.writeEntry;
+          wikiRes = await writePage(relPath, content, {
+            message: `distill(${job.topicKey}): consolidate brief from ${job.sourceThreadId}`,
+          });
+          job.contentChanged = true;
+          job.lastCommitRev = wikiRes?.commitOid || wikiRes?.commitSha || null;
+        }
+        job.wikiWritten = true;
+      }
 
       let set = topicSightings.get(job.topicKey);
       if (!set) { set = new Set(); topicSightings.set(job.topicKey, set); }
       set.add(job.sourceThreadId);
 
-      const currentCommitRev = wikiRes?.commitOid || wikiRes?.commitSha || String(set.size);
       const prevNom = promotedNominations.get(job.topicKey) || null;
+      const currentCommitRev = job.lastCommitRev || prevNom?.commitRev || String(set.size);
       let nominationCard = null;
       const isMature = set.size >= maturityMinSightings || job.suggestExternalPromotion;
-      const revisionChanged = !prevNom || prevNom.commitRev !== currentCommitRev;
+      const revisionChanged = !prevNom || (job.contentChanged && prevNom.commitRev !== currentCommitRev);
       if (isMature && revisionChanged) {
         const nextProposalRev = (prevNom?.proposalRevision || 0) + 1;
         const cardSpec = {
@@ -533,14 +579,22 @@ export function createKnowledgeDistiller({
         } else {
           nominationCard = cardSpec;
         }
-        // Only record nomination marker AFTER card emission succeeds so failed callbacks remain retryable!
         promotedNominations.set(job.topicKey, { commitRev: currentCommitRev, proposalRevision: nextProposalRev });
         nominations.push({ topicKey: job.topicKey, card: nominationCard });
       }
 
-      processed.push({ jobId: job.jobId, topicKey: job.topicKey, relPath, wikiRes, nominated: Boolean(nominationCard) });
+      // Remove job ONLY after wiki write AND optional nomination emission both succeed!
+      pendingJobs.shift();
+      processed.push({ jobId: job.jobId, topicKey: job.topicKey, relPath, wikiRes, contentChanged: job.contentChanged, nominated: Boolean(nominationCard) });
     }
     return { processed, nominations, shed: false, remainingQueue: pendingJobs.length };
+  }
+
+  // Serialize overlapping processIdleBatch() calls so concurrent runs never read/overwrite the same wiki topic!
+  function processIdleBatch(opts = {}) {
+    const run = batchTail.catch(() => {}).then(() => processIdleBatchInternal(opts));
+    batchTail = run.catch(() => {});
+    return run;
   }
 
   return {
