@@ -23,7 +23,10 @@ const SASLPREP_NON_ASCII_SPACE_RE = /[\u00A0\u1680\u2000-\u200A\u202F\u205F\u300
 const SASLPREP_PROHIBITED_RE = /[\p{Cn}\p{Co}\p{Cs}\p{Cc}\u0000-\u001F\u007F-\u009F\u06DD\u070F\u180E\u200E\u200F\u202A-\u202E\u2061-\u2063\u206A-\u206F\uFDD0-\uFDEF\uFFF9-\uFFFF\u{1D173}-\u{1D17A}\u{E0001}\u{E0020}-\u{E007F}]/u;
 // RFC 3454 Table D.1 RandALCat (strictly excludes Arabic-Indic digits U+0660..U+0669 and other non-RandAL codepoints).
 const SASLPREP_RANDAL_RE = /[\u05BE\u05C0\u05C3\u05D0-\u05EA\u05F0-\u05F4\u061B\u061F\u0621-\u063A\u0640-\u064A\u066D-\u066F\u0671-\u06D5\u06DD\u06E5-\u06E6\u06FA-\u06FE\u0700-\u070D\u0710\u0712-\u072C\u0780-\u07A5\u07B1\uFB1D\uFB1F-\uFB28\uFB2A-\uFB36\uFB38-\uFB3C\uFB3E\uFB40-\uFB41\uFB43-\uFB44\uFB46-\uFBB1\uFBD3-\uFD3D\uFD50-\uFD8F\uFD92-\uFDC7\uFDF0-\uFDFC\uFE70-\uFE74\uFE76-\uFEFC]/u;
-const SASLPREP_LETTER_RE = /\p{L}/u;
+// RFC 3454 Table D.2 LCat covers left-to-right letters AND non-ASCII/non-Arabic left-to-right scripts/digits
+// (e.g. Devanagari digits U+0966..U+096F), strictly excluding RandALCat and European/Arabic-Indic digits.
+const SASLPREP_LCAT_CANDIDATE_RE = /[\p{L}\p{Nl}\p{Nd}]/u;
+const SASLPREP_NON_LCAT_DIGIT_RE = /[0-9\u0660-\u0669\u06F0-\u06F9]/u;
 
 function isNonCharacterCodePoint(cp) {
   return (cp >= 0xFDD0 && cp <= 0xFDEF) || ((cp & 0xFFFF) === 0xFFFE) || ((cp & 0xFFFF) === 0xFFFF);
@@ -43,9 +46,13 @@ function saslPrepPassword(rawPassword) {
     if (isNonCharacterCodePoint(ch.codePointAt(0))) return s;
   }
   // RFC 3454 Section 6: if string contains RandALCat, it must NOT contain any LCat (including
-  // non-Latin scripts such as Cyrillic, Greek, CJK, Devanagari) and must start & end with RandALCat.
+  // non-Latin scripts/digits such as Cyrillic, Greek, CJK, Devanagari digits) and must start & end with RandALCat.
   if (SASLPREP_RANDAL_RE.test(mapped)) {
-    const hasLCat = chars.some(ch => SASLPREP_LETTER_RE.test(ch) && !SASLPREP_RANDAL_RE.test(ch));
+    const hasLCat = chars.some(ch => (
+      SASLPREP_LCAT_CANDIDATE_RE.test(ch)
+      && !SASLPREP_NON_LCAT_DIGIT_RE.test(ch)
+      && !SASLPREP_RANDAL_RE.test(ch)
+    ));
     if (
       hasLCat
       || !SASLPREP_RANDAL_RE.test(chars[0] || '')
@@ -213,8 +220,10 @@ export function parsePgConnectionUrl(dsn) {
     database,
     user,
     password,
+    sslMode,
     tls: sslMode === 'require' || sslMode === 'verify-full' || sslMode === 'verify-ca',
     rejectUnauthorized: sslMode === 'verify-full' || sslMode === 'verify-ca',
+    verifyHostname: sslMode === 'verify-full',
     displayUrl: `postgresql://${user}@${displayHost}:${port}/${database}`,
   };
 }
@@ -313,7 +322,13 @@ export async function createPgWireClient({
         rejectTls(new Error(`PostgreSQL TLS handshake timeout (${connectTimeoutMs} ms) to ${cfg.displayUrl}`));
         return;
       }
-      const t = tls.connect({ socket: sock, servername: cfg.host, rejectUnauthorized: cfg.rejectUnauthorized });
+      const tlsOpts = {
+        socket: sock,
+        servername: cfg.host,
+        rejectUnauthorized: cfg.rejectUnauthorized,
+        ...(cfg.rejectUnauthorized && cfg.verifyHostname === false ? { checkServerIdentity: () => undefined } : {}),
+      };
+      const t = tls.connect(tlsOpts);
       const cleanup = () => {
         clearTimeout(timer);
         t.off('secureConnect', onSecure);

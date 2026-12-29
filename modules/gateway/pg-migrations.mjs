@@ -106,9 +106,9 @@ function normalizeSqlForDdlValidation(sql) {
 // Matches either a double-quoted SQL identifier (preserving spaces and escaped quotes) or an unquoted identifier.
 const SQL_IDENT = '(?:"(?:""|[^"])+"|[^\\s,;()]+)';
 // Forbidden destructive DDL inside any expand-phase migration (any DROP, TRUNCATE, executable DO block,
-// schema move, partition detach, or destructive ALTER TABLE DROP/RENAME/TYPE/NOT NULL including double-quoted identifiers).
+// schema move, partition detach, enum/type/index rename, or destructive ALTER TABLE DROP/RENAME/TYPE/NOT NULL).
 const FORBIDDEN_EXPAND_DDL_RE = new RegExp(
-  `\\b(?:DO\\s+(?:LANGUAGE\\s+${SQL_IDENT}\\s+)?''|DO\\s+''|DROP\\s+${SQL_IDENT}|TRUNCATE\\s+(?:TABLE\\s+)?${SQL_IDENT}|ALTER\\s+TABLE\\s+[\\s\\S]*?\\b(?:SET\\s+SCHEMA\\b|DETACH\\s+PARTITION\\b|DROP\\s+(?:COLUMN\\s+)?(?:IF\\s+EXISTS\\s+)?${SQL_IDENT}|RENAME\\s+(?:TO\\b|COLUMN\\b|CONSTRAINT\\b|${SQL_IDENT}\\s+TO\\b)|ALTER\\s+(?:COLUMN\\s+)?${SQL_IDENT}\\s+(?:(?:SET\\s+DATA\\s+)?TYPE|SET\\s+NOT\\s+NULL)\\b))`,
+  `\\b(?:DO\\s+(?:LANGUAGE\\s+${SQL_IDENT}\\s+)?''|DO\\s+''|DROP\\s+${SQL_IDENT}|TRUNCATE\\s+(?:TABLE\\s+)?${SQL_IDENT}|ALTER\\s+(?:TYPE|DOMAIN|INDEX)\\s+[\\s\\S]*?\\b(?:RENAME\\b|DROP\\b|SET\\s+NOT\\s+NULL\\b)|ALTER\\s+TABLE\\s+[\\s\\S]*?\\b(?:SET\\s+SCHEMA\\b|DETACH\\s+PARTITION\\b|DROP\\s+(?:COLUMN\\s+)?(?:IF\\s+EXISTS\\s+)?${SQL_IDENT}|RENAME\\s+(?:TO\\b|COLUMN\\b|CONSTRAINT\\b|${SQL_IDENT}\\s+TO\\b)|ALTER\\s+(?:COLUMN\\s+)?${SQL_IDENT}\\s+(?:(?:SET\\s+DATA\\s+)?TYPE|SET\\s+NOT\\s+NULL)\\b))`,
   'iu',
 );
 // Splits top-level SQL clauses on `,` or `;` while respecting parentheses (e.g. NUMERIC(10,2)) and quoted strings.
@@ -299,6 +299,7 @@ export function validateMigrationPlan(migrations = GATEWAY_RELATIONAL_MIGRATIONS
   dialect = 'postgres',
   allowContract = false,
   rollbackWindowClosed = false,
+  checkContractGate = true,
 } = {}) {
   const seen = new Set();
   for (const m of migrations) {
@@ -321,14 +322,14 @@ export function validateMigrationPlan(migrations = GATEWAY_RELATIONAL_MIGRATIONS
         for (const clause of splitTopLevelSqlClauses(stripped)) {
           if (/\bADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(?:"(?:""|[^"])+"|[^\s,;()]+)/iu.test(clause)
             && !/\bADD\s+(?:CONSTRAINT|PRIMARY\s+KEY|UNIQUE|CHECK|FOREIGN\s+KEY)\b/iu.test(clause)) {
-            if (/\bNOT\s+NULL\b/iu.test(clause) && !/\bDEFAULT\b/iu.test(clause)) {
-              throw new Error(`Expand-phase migration ${m.id} adds a NOT NULL column without a backward-compatible DEFAULT`);
+            if (/\bNOT\s+NULL\b/iu.test(clause) && (!/\bDEFAULT\b/iu.test(clause) || /\bDEFAULT\s+NULL\b/iu.test(clause))) {
+              throw new Error(`Expand-phase migration ${m.id} adds a NOT NULL column without a backward-compatible non-NULL DEFAULT`);
             }
           }
         }
       }
     }
-    if (m.phase === 'contract' && (!allowContract || !rollbackWindowClosed)) {
+    if (checkContractGate && m.phase === 'contract' && (!allowContract || !rollbackWindowClosed)) {
       throw new Error(`Contract-phase migration ${m.id} refused while rollback window remains open (requires allowContract && rollbackWindowClosed)`);
     }
   }
@@ -337,7 +338,8 @@ export function validateMigrationPlan(migrations = GATEWAY_RELATIONAL_MIGRATIONS
 
 /**
  * Applies pending expand-and-contract migrations idempotently inside transactions.
- * Always checks `validateMigrationPlan` before executing any DDL.
+ * Always validates structural plan safety up front, and gates contract migrations strictly
+ * when they are still unapplied so repeat restarts after an applied contract step stay safe!
  */
 export async function applyRelationalMigrations(executor, {
   migrations = GATEWAY_RELATIONAL_MIGRATIONS,
@@ -346,7 +348,7 @@ export async function applyRelationalMigrations(executor, {
   nowIso = new Date().toISOString(),
 } = {}) {
   const dialect = executor.dialect || 'postgres';
-  validateMigrationPlan(migrations, { dialect, allowContract, rollbackWindowClosed });
+  validateMigrationPlan(migrations, { dialect, allowContract, rollbackWindowClosed, checkContractGate: false });
 
   // Serialize migration check + apply across connections inside one locked transaction so
   // concurrent Gateway startups never collide on migration_id.
@@ -369,6 +371,9 @@ export async function applyRelationalMigrations(executor, {
 
     for (const m of migrations) {
       if (applied.has(m.id)) continue;
+      if (m.phase === 'contract' && (!allowContract || !rollbackWindowClosed)) {
+        throw new Error(`Contract-phase migration ${m.id} refused while rollback window remains open (requires allowContract && rollbackWindowClosed)`);
+      }
       const ddl = typeof m.sql === 'string' ? m.sql : m.sql[dialect];
       await tx.exec(ddl);
       const insertSql = dialect === 'postgres'

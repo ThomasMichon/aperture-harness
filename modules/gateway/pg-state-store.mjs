@@ -376,7 +376,19 @@ export async function openRelationalGatewayStore({
   // Close internally created executors on ANY initialization failure (migrations, metadata, schema scan, or lease).
   let migrationResult;
   try {
-    migrationResult = await applyRelationalMigrations(execClient, { nowIso: currentIso() });
+    if (readOnly) {
+      // Never mutate schema or apply pending DDL when opened read-only; inspect schema non-mutatingly instead!
+      const checkSql = dialect === 'postgres'
+        ? "SELECT table_name AS name FROM information_schema.tables WHERE table_schema = 'public' AND table_name IN ('gateway_meta', 'gateway_records')"
+        : "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('gateway_meta', 'gateway_records')";
+      const tables = new Set((await q(checkSql)).rows.map(r => r.name));
+      if (!tables.has('gateway_meta') || !tables.has('gateway_records')) {
+        throw new StateStoreError('schema-missing', 'Relational Gateway store schema has not been initialized (cannot migrate in readOnly mode)');
+      }
+      migrationResult = { dialect, newlyApplied: [], totalApplied: 0, readOnlySkipped: true };
+    } else {
+      migrationResult = await applyRelationalMigrations(execClient, { nowIso: currentIso() });
+    }
 
     let storeIdRow = await q1('SELECT value FROM gateway_meta WHERE key = $1', ['storeId']);
     if (!storeIdRow && !readOnly) {
@@ -696,12 +708,28 @@ export async function openRelationalGatewayStore({
         const payloadText = JSON.stringify(merged);
 
         if (existing) {
-          // Automatic pre-migration snapshot backup before bumping an existing record's schema version.
+          // Record-scoped atomic pre-migration backup before bumping an existing record's schema version
+          // (avoids quadratic full-store snapshots when updating many records individually).
           if (Number(existing.schema_version) !== recordSchemaVersion) {
-            await createSnapshotBackupInTx(
-              tx,
+            const bkId = `bk-${randomUUID()}`;
+            await txQ(`
+              INSERT INTO gateway_backups (backup_id, reason, schema_version, created_at, snapshot)
+              VALUES ($1, $2, $3, $4, $5)
+            `, [
+              bkId,
               `pre-schema-bump:${collection}/${recordId}:v${existing.schema_version}->v${recordSchemaVersion}`,
-            );
+              Number(existing.schema_version),
+              nowIso,
+              JSON.stringify({
+                scope: 'record',
+                collection,
+                recordId,
+                schemaVersion: Number(existing.schema_version),
+                revision: Number(existing.revision),
+                payload: existingPayload,
+                backedUpAt: nowIso,
+              }),
+            ]);
           }
           await txQ(`
             UPDATE gateway_records
