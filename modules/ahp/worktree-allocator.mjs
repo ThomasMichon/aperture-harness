@@ -338,6 +338,24 @@ export function createHostWorkspaceLockManager({
     }
   }
 
+  function findRecordedHostLock(resourceKey, matches) {
+    const currentPath = hostLockPathFor(resourceKey);
+    const found = readHostLock(currentPath);
+    if (matches(found.holder)) return { ...found, lockPath: currentPath };
+    // Cleanup may remove the workspace before the supervisor releases the lock.
+    // In that case we cannot recompute the original device/inode-based name.
+    if (existsSync(resolvedHostFenceDir)) {
+      for (const filename of readdirSync(resolvedHostFenceDir)) {
+        if (!/^[a-f0-9]{32}\.lock$/u.test(filename)) continue;
+        const lockPath = join(resolvedHostFenceDir, filename);
+        if (lockPath === currentPath) continue;
+        const original = readHostLock(lockPath);
+        if (matches(original.holder)) return { ...original, lockPath };
+      }
+    }
+    return { ...found, lockPath: currentPath };
+  }
+
   function withLockMutationGuard(fn) {
     mkdirSync(resolvedHostFenceDir, { recursive: true, mode: 0o700 });
     // An OS-backed SQLite writer lock is released on process exit, even if the lockfile
@@ -523,8 +541,8 @@ export function createHostWorkspaceLockManager({
   }
 
   function assertTransferAllowed(resourceKey, oldToken, { managedLocally = false, inspectOnly = false } = {}) {
-    const lockPath = hostLockPathFor(resourceKey);
-    const { exists, holder } = readHostLock(lockPath);
+    const { exists, holder, lockPath } = findRecordedHostLock(resourceKey,
+      row => row?.resourceKey === resourceKey && row.containmentToken === oldToken);
     if (!exists) return { exists: false, lockPath, holder: null };
     if (!holder || typeof holder.containmentToken !== 'string' || !holder.containmentToken) {
       throw new StateStoreError(
@@ -565,9 +583,10 @@ export function createHostWorkspaceLockManager({
   }
 
   function settleTransfer(resourceKey, scope, readCustody) {
-    const lockPath = hostLockPathFor(resourceKey);
     return withLockMutationGuard(() => {
-      const pending = readHostLock(lockPath).holder?.pendingTransfer;
+      const { holder: stored, lockPath } = findRecordedHostLock(resourceKey,
+        row => row?.pendingTransfer?.next?.resourceKey === resourceKey);
+      const pending = stored?.pendingTransfer;
       if (!pending) return;
       if (!scope || pending.scope !== scope || pending.next?.resourceKey !== resourceKey) {
         throw new StateStoreError('custody-conflict', `Workspace "${resourceKey}" has an unsettled transfer in a different custody store`);
@@ -600,12 +619,13 @@ export function createHostWorkspaceLockManager({
   }
 
   function releaseRecovered(resourceKey, containmentToken) {
-    const lockPath = hostLockPathFor(resourceKey);
     withLockMutationGuard(() => {
-      const { holder } = readHostLock(lockPath);
-      if (holder?.containmentToken === containmentToken) {
+      const { holder, lockPath } = findRecordedHostLock(resourceKey,
+        row => row?.resourceKey === resourceKey && row.containmentToken === containmentToken);
+      if (holder?.resourceKey === resourceKey && holder.containmentToken === containmentToken) {
         assertSupervisorStopped(holder.supervisorId, { managedLocally: true });
         rmSync(lockPath, { force: true });
+        heldHostLocks.delete(resourceKey);
       }
     });
   }
@@ -704,6 +724,22 @@ export function createWorktreeAllocator({
     const prior = recoverProcessBoundary(custody.processGroupId);
     await prior.terminateAll();
     return prior.verifyStopped({ ...custody, method });
+  }
+
+  async function settleRemovedWorkspaceCustody(resourceKey) {
+    settleHostTransfer(resourceKey);
+    const previous = activeFence.getCustody(resourceKey);
+    if (!previous) return;
+    if (previous.state !== 'released') {
+      if (previous.ownerKind !== 'worker') {
+        throw new StateStoreError('custody-conflict', 'Current operator must settle and release custody');
+      }
+      hostLockManager.assertTransferAllowed(resourceKey, previous.containmentToken);
+      const proof = await recoverStoppedCustody(previous, 'process-tree-exit');
+      queueHubRelease(resourceKey, proof);
+      activeFence.releaseCustody({ resource: resourceKey, ownerId: previous.ownerId, proofOfStop: proof });
+    }
+    hostLockManager.releaseRecovered(resourceKey, previous.containmentToken);
   }
 
   async function acquireWorkspaceCustody(venueId, workspacePath, processBoundary, { rehydrate = false, reservation = null } = {}) {
@@ -820,6 +856,7 @@ export function createWorktreeAllocator({
   }
 
   const managedVenues = new Map(); // venueId -> { venueId, sourceId, prefix, workspace, branch, repo, codename, runtime }
+  const recoveringVenues = new Map(); // venueId -> previous custody
   const operatorBoundaries = new Map(); // containmentToken -> recoverable boundary
   const inFlightRehydrations = new Map(); // venueId -> Promise<record>
   const venueDetachGen = new Map(); // venueId -> monotonic detach generation to cancel stale startup reconciliations
@@ -883,6 +920,10 @@ export function createWorktreeAllocator({
     const venueId = typeof req?.venueId === 'string' ? req.venueId.trim() : '';
     if (!venueId) return null;
     const managed = managedVenues.get(venueId);
+    if (recoveringVenues.has(venueId) && readQueuedHubReleases().some(r =>
+      (r.containmentToken ?? r.proofOfStop?.containmentToken) === recoveringVenues.get(venueId).containmentToken)) {
+      throw new StateStoreError('venue-unsettled', 'Previous Venue custody release has not been acknowledged');
+    }
     if (managed?.cleanupPending) {
       throw new StateStoreError('venue-unsettled', 'Venue shutdown cleanup is pending');
     }
@@ -1156,8 +1197,12 @@ export function createWorktreeAllocator({
           if (lstatSync(workspace, { throwIfNoEntry: false })) {
             throw new StateStoreError('invalid-input', `Refusing pre-existing worktree destination: ${workspace}`);
           }
+          await settleRemovedWorkspaceCustody(resourceKey);
           provisioningBoundary = createProvisioningBoundary?.({ venueId });
           reservation = hostLockManager.reserve(resourceKey, venueId, provisioningBoundary?.boundaryId);
+          if (lstatSync(workspace, { throwIfNoEntry: false })) {
+            throw new StateStoreError('invalid-input', `Refusing pre-existing worktree destination: ${workspace}`);
+          }
           mkdirSync(repoWorktreeBase, { recursive: true });
           if (realpathSync(repoWorktreeBase) !== repoWorktreeBase) {
             throw new StateStoreError('invalid-input', 'Worktree base changed during provisioning');
@@ -1556,10 +1601,18 @@ export function createWorktreeAllocator({
    * state store across Switchframe version updates or allocator restarts: rehydrates on-disk
    * worktree Venues and reconnects them to their live Host sessions automatically.
    */
-  async function reconcileActiveAttachmentsImpl({ controlClient, onLog = null } = {}) {
+  async function reconcileActiveAttachmentsImpl({ controlClient, onLog = null, recoveredOnly = false } = {}) {
+    const readyRecoveries = new Set();
+    if (recoveringVenues.size) {
+      const unacknowledged = new Set(readQueuedHubReleases().map(r => r.containmentToken ?? r.proofOfStop?.containmentToken));
+      for (const [venueId, custody] of recoveringVenues) {
+        if (!managedVenues.get(venueId)?.cleanupPending && !unacknowledged.has(custody.containmentToken)) readyRecoveries.add(venueId);
+      }
+    }
     if (!controlClient || typeof controlClient.call !== 'function') {
       return { attempted: 0, connected: 0, reconnecting: 0, skipped: 0 };
     }
+    if (recoveredOnly && !readyRecoveries.size) return { attempted: 0, connected: 0, reconnecting: 0, skipped: 0 };
     const log = ev => { if (typeof onLog === 'function') onLog(ev); };
     const snap = await controlClient.call('observatory.snapshot', {});
     const venuesById = new Map((snap.venues || []).map(v => [v.venueId, v]));
@@ -1568,8 +1621,10 @@ export function createWorktreeAllocator({
 
     const activeAtts = (snap.attachments || []).filter(a => {
       if (a.status !== 'attached' && a.status !== 'pending') return false;
+      if (recoveredOnly && !readyRecoveries.has(a.venueId)) return false;
+      if (recoveringVenues.has(a.venueId) && !readyRecoveries.has(a.venueId)) return false;
       const v = venuesById.get(a.venueId);
-      if (!v || v.machineId !== machineId || v.state === 'draining' || !v.workspace) return false;
+      if (!v || v.machineId?.trim().toLowerCase() !== machineId.trim().toLowerCase() || v.state === 'draining' || !v.workspace) return false;
       const s = sessionsById.get(a.sessionId);
       if (!s || s.status === 'closed' || s.status === 'suspended' || s.status === 'draining') return false;
       return true;
@@ -1578,6 +1633,7 @@ export function createWorktreeAllocator({
     let connected = 0;
     let reconnecting = 0;
     let skipped = 0;
+    const pendingRecoveries = new Set();
 
     for (const att of activeAtts) {
       const v = venuesById.get(att.venueId);
@@ -1597,6 +1653,7 @@ export function createWorktreeAllocator({
         });
         if (!entry) {
           skipped += 1;
+          pendingRecoveries.add(v.venueId);
           log({ event: 'venue-reconcile-skipped', venueId: v.venueId, reason: 'workspace-missing-or-unconfined', workspace: v.workspace });
           continue;
         }
@@ -1645,11 +1702,15 @@ export function createWorktreeAllocator({
         }
         log({ event: 'venue-reconciled', venueId: v.venueId, sessionId: att.sessionId, prefix: attachReq.prefix });
       } catch (err) {
+        pendingRecoveries.add(v.venueId);
         skipped += 1;
         log({ event: 'venue-reconcile-failed', venueId: v.venueId, sessionId: att.sessionId, error: err?.message || String(err) });
       }
     }
 
+    for (const id of readyRecoveries) {
+      if (!pendingRecoveries.has(id)) recoveringVenues.delete(id);
+    }
     const summary = { attempted: activeAtts.length, connected, reconnecting, skipped };
     if (activeAtts.length > 0) log({ event: 'venue-allocator-reconcile-complete', machineId, ...summary });
     return summary;
@@ -1701,6 +1762,7 @@ export function createWorktreeAllocator({
       // Check per-custody validity (token-bound!) rather than raw resourceKey so a delayed sync reply
       // for a previous owner on the same workspace never terminates a newly acquired replacement Venue!
       if (!stillValid || entry.cleanupPending) {
+        if (!stillValid && !entry.cleanupPending) recoveringVenues.set(entry.venueId, entry.custody);
         try {
           await cleanupManagedVenue(entry);
           terminatedVenues.push(entry.venueId);

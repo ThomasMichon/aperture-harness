@@ -58,6 +58,16 @@ function removeEmptyStandaloneDirectories(created) {
   }
 }
 
+export async function startAllocatorAuthority({ allocator, controlClient, connector, initialize }) {
+  try { return await initialize(); }
+  catch (err) {
+    try { await allocator.disposeAll(); } catch {}
+    try { controlClient.close(); } catch {}
+    try { await connector.close(); } catch {}
+    throw err;
+  }
+}
+
 function parseArgs(argv) {
   const positional = [];
   const flags = {};
@@ -288,20 +298,34 @@ export async function main(argv) {
     const runCustodySync = () => performCustodySync().catch(err => {
       log({ event: 'venue-allocator-fence-sync-error', machineId: connOpts.machineId, error: err?.message || String(err) });
     });
+    let backgroundCycle = null;
     const syncInBackground = () => {
-      if (backgroundSyncEnabled) return runCustodySync();
+      if (!backgroundSyncEnabled || backgroundCycle) return;
+      // Rehydration calls performCustodySync itself to admit the new grant.
+      // Keep it outside the serialized sync so it cannot wait on itself.
+      backgroundCycle = runCustodySync().then(reply => {
+        if (reply && backgroundSyncEnabled) {
+          return allocator.reconcileActiveAttachments({ controlClient, onLog: log, recoveredOnly: true });
+        }
+      }).catch(err => {
+        log({ event: 'venue-allocator-reconcile-error', machineId: connOpts.machineId, error: err?.message || String(err) });
+      }).finally(() => { backgroundCycle = null; });
     };
 
     // Establish initial authority fence with Gateway Hub BEFORE registering or rehydrating Venues:
     // fail closed if initial fence.sync is rejected or Hub is unreachable!
-    await performCustodySync();
-
-    const reg = await registerWorktreeAllocatorOnGateway({
-      connector,
-      allocator,
-      controlClient,
-      registerSources: flags['no-register-sources'] ? false : true,
-      generation: flags.generation ? Number(flags.generation) : Math.floor(Date.now() / 1000),
+    const reg = await startAllocatorAuthority({
+      allocator, controlClient, connector,
+      async initialize() {
+        await performCustodySync();
+        return registerWorktreeAllocatorOnGateway({
+          connector,
+          allocator,
+          controlClient,
+          registerSources: flags['no-register-sources'] ? false : true,
+          generation: flags.generation ? Number(flags.generation) : Math.floor(Date.now() / 1000),
+        });
+      },
     });
     log({
       event: 'venue-allocator-ready',
@@ -326,6 +350,7 @@ export async function main(argv) {
       backgroundSyncEnabled = false;
       clearInterval(fenceSyncTimer);
       try {
+        await backgroundCycle;
         await lastCustodySync.catch(() => {});
         await allocator.disposeAll({ beforeClose: runCustodySync });
       } finally {

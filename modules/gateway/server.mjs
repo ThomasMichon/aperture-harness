@@ -590,6 +590,10 @@ export function createGatewayHub({
     }
   }
 
+  function canMutateFence() {
+    return activeResourceFence && !activeStateStore?.closed && !isAuthorityRestricted();
+  }
+
   function reconcileLivePresence() {
     if (!activeStateStore || activeStateStore.closed || activeStateStore.standby || activeStateStore.readOnly) return;
     const liveMachineIds = new Set();
@@ -608,7 +612,7 @@ export function createGatewayHub({
             status: 'offline',
             providers: [],
           });
-          if (activeResourceFence && !liveCanonicalIds.has(String(stale.machineId).trim().toLowerCase())) {
+          if (canMutateFence() && !liveCanonicalIds.has(String(stale.machineId).trim().toLowerCase())) {
             try { activeResourceFence.reportMachineDisconnect(stale.machineId); } catch {}
           }
         }
@@ -672,7 +676,7 @@ export function createGatewayHub({
     }
     // Only the selected active writable authority reports global machine disconnects, counting by the
     // fence's canonical (case-insensitive) machine identity so mixed-case siblings do not prematurely disconnect!
-    if (canonicalLiveCount === 0 && activeResourceFence && !isStateRestricted()) {
+    if (canonicalLiveCount === 0 && canMutateFence()) {
       try { activeResourceFence.reportMachineDisconnect(targetMachineId); } catch {}
     }
     if (!activeStateStore || activeStateStore.closed || activeStateStore.readOnly) return;
@@ -718,9 +722,6 @@ export function createGatewayHub({
           status: 'offline',
           providers: [],
         });
-        if (canonicalLiveCount === 0 && activeResourceFence) {
-          try { activeResourceFence.reportMachineDisconnect(targetMachineId); } catch {}
-        }
       }
       pendingPresenceResync.delete(targetMachineId);
     } catch (err) {
@@ -1988,7 +1989,7 @@ export function createGatewayHub({
         syncMachinePresence(machineId);
       }
     }
-    if (activeResourceFence && !isStateRestricted()) {
+    if (canMutateFence()) {
       try { activeResourceFence.evaluatePartitions(); } catch {}
     }
     if (browserAuthHandler && (activeAhpProxies.size > 0 || activeSseClients.size > 0)) {

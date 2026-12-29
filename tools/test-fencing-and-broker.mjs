@@ -16,7 +16,7 @@ import {
 import { createLinuxVenueProcessBoundary, createVenueProcessBoundary } from '../modules/ahp/process-boundary.mjs';
 import { createWorkspaceFileDispatcher, createWorkspaceFileTools, executeWorkspaceFileTool, workspaceFileSegments } from '../modules/ahp/workspace-file-tools.mjs';
 import { createHostWorkspaceLockManager, createWorktreeAllocator, defaultGitRunner, defaultVenueCustodyPath, resolveHostFenceDir, workspaceMountRoots } from '../modules/ahp/worktree-allocator.mjs';
-import { reserveStandaloneWorkspace } from '../modules/ahp/cli.mjs';
+import { reserveStandaloneWorkspace, startAllocatorAuthority } from '../modules/ahp/cli.mjs';
 import { attestCustodyReleases, createCustodyReleaseVerifier } from '../modules/gateway/custody-attestation.mjs';
 import { createControlPlane } from '../modules/gateway/control-api.mjs';
 import { createGatewayHub } from '../modules/gateway/server.mjs';
@@ -882,6 +882,68 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
     } finally { stop(); clearTimeout(keepAlive); }
   });
 
+  test('initial allocator sync failure closes startup resources and preserves the original error', async () => {
+    const events = [];
+    const failure = new Error('fence.sync rejected');
+    await assert.rejects(startAllocatorAuthority({
+      allocator: { async disposeAll() { events.push('allocator'); throw new Error('cleanup failed'); } },
+      controlClient: { close() { events.push('control'); } },
+      connector: { async close() { events.push('connector'); } },
+      async initialize() { throw failure; },
+    }), err => err === failure);
+    assert.deepEqual(events, ['allocator', 'control', 'connector']);
+  });
+
+  test('[os-boundary] a missing worktree recovers its old inode lock only after supervisor and boundary stop', async () => {
+    const dir = makeTmp('fence-removed-worktree-');
+    const anchor = join(dir, 'anchor');
+    const worktreesRoot = join(dir, 'generated');
+    const workspace = join(worktreesRoot, 'repo', 'repo-calm-river-1000');
+    const hostFenceDir = join(dir, 'locks');
+    mkdirSync(anchor);
+    mkdirSync(workspace, { recursive: true });
+    const fence = openResourceFence(join(dir, 'custody.sqlite'), { localMachineId: 'box' });
+    const locks = createHostWorkspaceLockManager({ hostFenceDir, machineId: 'box' });
+    let boundaryStopped = false;
+    let launched = 0;
+    const allocator = createWorktreeAllocator({
+      machineId: 'box', worktreesRoot, hostFenceDir, resourceFence: fence,
+      sources: [{ sourceId: 'repo', repo: 'example/repo', kind: 'worktree-root', path: anchor }],
+      recoverProcessBoundary: boundaryId => createVenueProcessBoundary({
+        boundaryId, verifyContainmentEmptyFn: () => boundaryStopped,
+      }),
+      async gitRunner(args) { mkdirSync(args.at(-2)); return { status: 0 }; },
+      async launchVenue() { launched += 1; return {}; },
+    });
+    try {
+      const { custody } = fence.acquireWriteCustody({
+        resource: { kind: 'worktree', machineId: 'box', path: workspace },
+        ownerId: 'prior-venue', processGroupId: 'prior-boundary',
+      });
+      const lockPath = locks.acquire(custody.resourceKey, custody.ownerId, custody.containmentToken);
+      rmdirSync(workspace);
+      assert.notEqual(locks.hostLockPathFor(custody.resourceKey), lockPath);
+      const provision = () => allocator.handleAllocatorRpc({
+        op: 'venue.provision', sourceId: 'repo', codename: 'calm-river-1000',
+      });
+      assert.match((await provision()).message, /supervisor is still active/u);
+      locks.close();
+      assert.match((await provision()).message, /not empty/u);
+      assert.equal(existsSync(lockPath), true);
+      assert.equal(launched, 0);
+      boundaryStopped = true;
+      const reply = await provision();
+      assert.equal(reply.ok, true, reply.message);
+      assert.equal(existsSync(workspace), true);
+      assert.equal(existsSync(lockPath), false);
+      assert.notEqual(fence.getCustody(custody.resourceKey).containmentToken, custody.containmentToken);
+      assert.equal(launched, 1);
+    } finally {
+      locks.close();
+      try { await allocator.disposeAll(); } finally { fence.close(); }
+    }
+  });
+
   test('provisioning refuses a held ancestor before creating any directories or running Git', async () => {
     const dir = makeTmp('fence-provision-overlap-');
     const anchor = join(dir, 'anchor');
@@ -904,8 +966,11 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
       assert.equal(result.code, 'custody-conflict', result.message);
       assert.equal(existsSync(worktreesRoot), false);
     } finally {
-      await allocator.disposeAll();
-      locks.release(heldKey, 'ct-held');
+      try { await allocator.disposeAll(); }
+      finally {
+        try { locks.release(heldKey, 'ct-held'); }
+        finally { locks.close(); }
+      }
     }
   });
 
@@ -949,7 +1014,7 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
       peer.acquire(rootKey, 'peer-worker', 'ct-peer');
       peer.release(rootKey, 'ct-peer');
     } finally {
-      await allocator.disposeAll();
+      try { await allocator.disposeAll(); } finally { peer.close(); }
     }
   });
 
@@ -1285,6 +1350,8 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
     for (const text of [
       '[remote "origin"]\n url = "ftp://example-user:example-value@example.org/repo.git"\n',
       '[url "git+ssh://example-user:example%2Dvalue@example.org/repo.git"]\n insteadOf = repo:\n',
+      '[http]\n proxy = "http://example-user:example-value@example.org:8080"\n',
+      '[remote "origin"]\n proxy = "https://example.org/proxy?access_token=example-value"\n',
       '[remote "origin"]\n url = "https://forge.example.org/repo.git?%61ccess_token=example-value"\n',
       '[remote "origin"]\n pushurl = https://forge.example.org/repo.git#token=example-value\n',
       '[url "https://forge.example.org/repo.git?sig=example-value"]\n insteadOf = repo:\n',
@@ -1672,6 +1739,39 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
     }
   });
 
+  test('[os-boundary] a suspended authority does not change custody on disconnect or sweep', async t => {
+    t.mock.timers.enable({ apis: ['setInterval'] });
+    const fence = openResourceFence();
+    const { custody } = fence.acquireWriteCustody({
+      resource: { kind: 'worktree', machineId: 'box-a', resolvedPath: '/srv/venue' }, ownerId: 'worker-a',
+    });
+    const disconnects = t.mock.method(fence, 'reportMachineDisconnect');
+    const partitions = t.mock.method(fence, 'evaluatePartitions');
+    const hub = createGatewayHub({
+      resourceFence: fence,
+      verifyAuth: async () => ({ ok: true, principal: 'operator-a', roles: ['provider'] }),
+    });
+    const { port } = await hub.listen();
+    const connector = createGatewayConnector({
+      machineId: 'box-a', endpoints: [`ws://127.0.0.1:${port}/gw`],
+      getAuth: () => ({ scheme: 'bearer', token: 'test-token' }),
+    });
+    try {
+      await connector.start();
+      hub.suspendAuthority();
+      await connector.close();
+      t.mock.timers.tick(31_000);
+      assert.equal(disconnects.mock.callCount(), 0);
+      assert.equal(partitions.mock.callCount(), 0);
+      assert.equal(fence.getCustody(custody.resourceKey).state, 'active');
+    } finally {
+      t.mock.timers.reset();
+      await connector.close();
+      await hub.close();
+      fence.close();
+    }
+  });
+
   test('promoting a state writer reconciles stale presence even with no authority databases', async () => {
     const statePath = join(makeTmp('presence-promotion-'), 'gateway.json');
     const oldWriter = createGatewayStateStore({ statePath });
@@ -2054,18 +2154,39 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
     const remoteWtRoot = join(dir, 'remote-wt');
     mkdirSync(remoteWtRoot, { recursive: true });
     let remoteDisposed = 0;
+    let remoteLaunches = 0;
+    const attachments = [];
+    const syncRemote = () => remoteAllocator.syncWithHubAuthority({ syncFn: syncViaHttp });
     const remoteAllocator = createWorktreeAllocator({
       machineId: 'remote-host',
       worktreesRoot: remoteWtRoot,
       hostFenceDir: join(dir, 'host-locks'),
       resourceFencePath: remoteFenceDb,
       sources: [{ sourceId: 's1', repo: 'example/svc', kind: 'static-dir', path: ws }],
-      launchVenue: async () => ({
-        tools: ['svc_view'],
-        status: async () => ({ venueModelRequests: 0, tools: ['svc_view'] }),
-        dispose: async () => { remoteDisposed += 1; },
-      }),
+      async launchVenue({ custody }) {
+        assert.ok((await syncRemote()).acceptedKeys.includes(custody.resourceKey));
+        remoteLaunches += 1;
+        return {
+          tools: ['svc_view'],
+          status: async () => ({ venueModelRequests: 0, tools: ['svc_view'] }),
+          dispose: async () => { remoteDisposed += 1; },
+          async attach(req) { attachments.push({ sessionId: req.sessionId, token: custody.containmentToken }); },
+        };
+      },
     });
+
+    async function syncViaHttp(payload, { sign = true, expectedStatus = 200 } = {}) {
+      const res = await fetch(`${baseUrl}/api/v1/fence/sync`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer worker-tok', 'Content-Type': 'application/json' },
+        body: JSON.stringify(sign ? {
+          ...payload, releasedKeys: attestCustodyReleases(payload.releasedKeys, attestationKey),
+        } : payload),
+      });
+      const data = await res.json();
+      assert.equal(res.status, expectedStatus, `Unexpected response from /api/v1/fence/sync: ${JSON.stringify(data)}`);
+      return data;
+    }
 
     try {
       // Another authority advances both DBs to incarnation 3 while our Hub is still in standby!
@@ -2084,19 +2205,6 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
 
       // 5. Remote host syncs local custody to Hub via authenticated POST /api/v1/fence/sync ->
       //    Hub advances remote host to incarnation 4, then new provision syncs active custody onto Hub!
-      const syncViaHttp = async (payload, { sign = true, expectedStatus = 200 } = {}) => {
-        const res = await fetch(`${baseUrl}/api/v1/fence/sync`, {
-          method: 'POST',
-          headers: { Authorization: 'Bearer worker-tok', 'Content-Type': 'application/json' },
-          body: JSON.stringify(sign ? {
-            ...payload, releasedKeys: attestCustodyReleases(payload.releasedKeys, attestationKey),
-          } : payload),
-        });
-        const data = await res.json();
-        assert.equal(res.status, expectedStatus, `Unexpected response from /api/v1/fence/sync: ${JSON.stringify(data)}`);
-        return data;
-      };
-
       const initialSync = await remoteAllocator.syncWithHubAuthority({ syncFn: syncViaHttp });
       assert.equal(initialSync.authorityIncarnation, 4);
 
@@ -2118,8 +2226,31 @@ describe('Phase 7.3 Resource-Boundary Fencing & External/Forge Write Broker', ()
       assert.equal(afterFenceSync.authorityIncarnation, 5);
       assert.deepEqual(afterFenceSync.terminatedVenues, [prov.venueId]);
       assert.equal(remoteDisposed, 1);
-      await remoteAllocator.syncWithHubAuthority({ syncFn: syncViaHttp });
+      const recovery = {
+        recoveredOnly: true,
+        controlClient: { async call(op) {
+          assert.equal(op, 'observatory.snapshot');
+          return {
+            venues: [{ venueId: prov.venueId, sourceId: 's1', workspace: ws, prefix: 'svc', machineId: 'remote-host' }],
+            sessions: [{ sessionId: 'desired-session', status: 'running' }, { sessionId: 'detached-session', status: 'running' }],
+            attachments: [
+              { sessionId: 'desired-session', venueId: prov.venueId, status: 'attached' },
+              { sessionId: 'detached-session', venueId: prov.venueId, status: 'detached' },
+            ],
+          };
+        } },
+      };
+      assert.equal((await remoteAllocator.reconcileActiveAttachments(recovery)).attempted, 0);
+      assert.equal(remoteLaunches, 1);
+      await syncRemote();
       assert.equal(hub.resourceFence.getCustody(held.resourceKey).state, 'released');
+      assert.equal((await remoteAllocator.reconcileActiveAttachments(recovery)).connected, 1);
+      const replacement = hub.resourceFence.getCustody(held.resourceKey);
+      assert.equal(replacement.authorityIncarnation, 5);
+      assert.equal(replacement.state, 'active');
+      assert.notEqual(replacement.containmentToken, held.containmentToken);
+      assert.deepEqual(attachments, [{ sessionId: 'desired-session', token: replacement.containmentToken }]);
+      assert.equal(remoteLaunches, 2);
 
       // 6. Authenticated broker HTTP routes: worker cannot issue grants (403); admin grants -> worker executes brokered write!
       const forbiddenGrant = await fetch(`${baseUrl}/api/v1/broker/grants`, {

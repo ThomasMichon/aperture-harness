@@ -149,7 +149,7 @@ function checkGitConfig(raw, cfgPath) {
     if (!entry) continue;
     const key = entry[1].toLowerCase();
     const value = (entry[2] ?? '').replace(/"/gu, '');
-    if ((key === 'url' || key === 'pushurl') && hasCredentialUrl(value)) {
+    if (hasCredentialUrl(value)) {
       throw new Error(`Refusing workspace Git config with embedded remote credentials: ${cfgPath}`);
     }
     if (section === 'credential' && key === 'helper' && !/^(?:"")?\s*(?:[#;].*)?$/u.test(entry[2] ?? '')) {
