@@ -501,6 +501,7 @@ async function postWithDeadline({ fetchImpl, url, headers, body, kind, timeoutMs
       method: 'POST',
       headers,
       body,
+      redirect: 'error',
       signal: controller.signal,
     });
     if (!res.ok) {

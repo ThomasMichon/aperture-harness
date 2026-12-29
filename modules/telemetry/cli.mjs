@@ -313,8 +313,9 @@ export function runTelemetryCli(argv, { stdout = process.stdout, stderr = proces
       maxRecords: flags['max-records'] !== undefined ? Number(flags['max-records']) : undefined,
       maxBytes: flags['max-bytes'] !== undefined ? Number(flags['max-bytes']) : undefined,
     }).then(res => {
-      emit({ ok: true, ...res });
-      return 0;
+      const failedBudget = res && res.shipped === false && res.reason === 'record-exceeds-max-bytes';
+      emit({ ok: !failedBudget, ...res });
+      return failedBudget ? 1 : 0;
     });
   }
 

@@ -1,6 +1,6 @@
-import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { createHash, randomBytes } from 'node:crypto';
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { assertContainerName } from '../containers/manager.mjs';
 
 // Phase 6.2: Gantry Gateway Telemetry Pod Specification (`VictoriaMetrics` + `VictoriaLogs` + `Grafana`).
@@ -232,19 +232,30 @@ export function writeTelemetryPodProvisioningFiles(spec, { verifyPasswordFile = 
     if (!existsSync(gf.passwordFile)) {
       throw new Error(`Grafana admin password file not found: ${gf.passwordFile}`);
     }
+    const st = statSync(gf.passwordFile);
+    if (!st.isFile()) {
+      throw new Error(`Grafana admin password path must be a regular file: ${gf.passwordFile}`);
+    }
     if (process.platform !== 'win32') {
-      const mode = statSync(gf.passwordFile).mode & 0o777;
+      const mode = st.mode & 0o777;
       if ((mode & 0o077) !== 0) {
         throw new Error(`Refusing group/world-readable Grafana password file (${mode.toString(8)}): ${gf.passwordFile}`);
       }
     }
+    // Grafana strips trailing newlines from __FILE and falls back to default `admin` if empty!
+    const stripped = readFileSync(gf.passwordFile, 'utf8').replace(/[\r\n]+$/gu, '');
+    if (!stripped.length) {
+      throw new Error(`Grafana admin password file must not be empty or newline-only: ${gf.passwordFile}`);
+    }
   }
   const dir = dirname(gf.datasourcesFile);
   mkdirSync(dir, { recursive: true, mode: 0o755 });
-  writeFileSync(gf.datasourcesFile, spec.datasourcesYaml, { encoding: 'utf8', mode: 0o644 });
+  const tmpFile = join(dir, `.aperture-ds-${process.pid}-${randomBytes(4).toString('hex')}.tmp`);
+  writeFileSync(tmpFile, spec.datasourcesYaml, { encoding: 'utf8', mode: 0o644 });
   if (process.platform !== 'win32') {
-    try { chmodSync(gf.datasourcesFile, 0o644); } catch { /* Best-effort POSIX permissions. */ }
+    try { chmodSync(tmpFile, 0o644); } catch { /* Best-effort POSIX permissions. */ }
   }
+  renameSync(tmpFile, gf.datasourcesFile);
   return { datasourcesFile: gf.datasourcesFile, bytes: Buffer.byteLength(spec.datasourcesYaml, 'utf8') };
 }
 
