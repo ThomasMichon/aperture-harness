@@ -509,6 +509,172 @@ export const CONTROL_OPERATIONS = Object.freeze([
     },
   },
   {
+    op: 'forum.threads.create',
+    mcpName: 'forum_create_thread',
+    mutating: true,
+    description: 'Create a unified Forum Thread (defaults to Discuss mode; separate conversation, execution, and custody lifecycles).',
+    inputSchema: {
+      type: 'object',
+      required: ['title'],
+      properties: {
+        threadId: { type: 'string' },
+        title: { type: 'string' },
+        mode: { type: 'string', enum: ['Discuss', 'Plan', 'Autopilot'] },
+        parentThreadId: { type: 'string' },
+        initialBody: { type: 'string' },
+        metadata: { type: 'object' },
+      },
+    },
+  },
+  {
+    op: 'forum.threads.get',
+    mcpName: 'forum_get_thread',
+    mutating: false,
+    description: 'Get a Forum Thread with its typed inputs, sanitized execution attachments, and Steering Cards.',
+    inputSchema: {
+      type: 'object',
+      required: ['threadId'],
+      properties: {
+        threadId: { type: 'string' },
+      },
+    },
+  },
+  {
+    op: 'forum.threads.list',
+    mcpName: 'forum_list_threads',
+    mutating: false,
+    description: 'List Forum Threads filtered by mode, conversation status, or execution status.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        mode: { type: 'string', enum: ['Discuss', 'Plan', 'Autopilot'] },
+        conversationStatus: { type: 'string' },
+        executionStatus: { type: 'string' },
+        limit: { type: 'integer' },
+      },
+    },
+  },
+  {
+    op: 'forum.threads.postInput',
+    mcpName: 'forum_post_input',
+    mutating: true,
+    description: 'Post a typed input (reply, steer, approval, or external-evidence) to a Forum Thread with strict authority & revision checks.',
+    inputSchema: {
+      type: 'object',
+      required: ['threadId', 'inputType'],
+      properties: {
+        threadId: { type: 'string' },
+        inputType: { type: 'string', enum: ['reply', 'steer', 'approval', 'external-evidence'] },
+        body: { type: 'string' },
+        payload: { type: 'object' },
+        expectedExecutionRevision: { type: 'integer' },
+        expectedArtifactRevision: { type: 'integer' },
+      },
+    },
+  },
+  {
+    op: 'forum.threads.setMode',
+    mcpName: 'forum_set_thread_mode',
+    mutating: true,
+    description: 'Switch Forum Thread execution mode (Discuss <-> Plan <-> Autopilot); downgrades increment executionRevision, revoke mutation grants, supersede pending Steering Cards, and stop active writers.',
+    inputSchema: {
+      type: 'object',
+      required: ['threadId', 'mode'],
+      properties: {
+        threadId: { type: 'string' },
+        mode: { type: 'string', enum: ['Discuss', 'Plan', 'Autopilot'] },
+        reason: { type: 'string' },
+      },
+    },
+  },
+  {
+    op: 'forum.threads.admitContract',
+    mcpName: 'forum_admit_execution_contract',
+    mutating: true,
+    description: 'Admit a versioned Execution Contract on a Plan or Autopilot Thread (rejected in Discuss mode).',
+    inputSchema: {
+      type: 'object',
+      required: ['threadId'],
+      properties: {
+        threadId: { type: 'string' },
+        exitCriteria: { type: 'array', items: { type: 'object' } },
+        venuePolicy: { type: 'object' },
+        dependsOn: { type: 'array', items: { type: 'string' } },
+        childSuccessPredicate: { type: 'string' },
+        budgetUsd: { type: 'number' },
+        activeSessionId: { type: 'string' },
+      },
+    },
+  },
+  {
+    op: 'forum.threads.attachArtifact',
+    mcpName: 'forum_attach_execution_artifact',
+    mutating: true,
+    description: 'Attach a source-side sanitized Execution Attachment (stored in Tier 2 CAS Object Store with Session Logging exclusions).',
+    inputSchema: {
+      type: 'object',
+      required: ['threadId', 'payload'],
+      properties: {
+        threadId: { type: 'string' },
+        payload: { type: 'object' },
+        bumpArtifactRevision: { type: 'boolean' },
+        statusChip: { type: 'string' },
+      },
+    },
+  },
+  {
+    op: 'forum.steeringCards.emit',
+    mcpName: 'forum_emit_steering_card',
+    mutating: true,
+    description: 'Emit a first-class Steering Card (worker-blocking bound to executionRevision+artifactRevision suspending the worker, or standalone bound to proposalRevision).',
+    inputSchema: {
+      type: 'object',
+      required: ['threadId', 'title', 'contextBrief', 'questions'],
+      properties: {
+        threadId: { type: 'string' },
+        kind: { type: 'string', enum: ['worker-blocking', 'standalone'] },
+        title: { type: 'string' },
+        contextBrief: { type: 'string' },
+        evidenceLinks: { type: 'array', items: { type: 'string' } },
+        questions: { type: 'array', items: { type: 'object' } },
+        sessionId: { type: 'string' },
+        bindArtifactRevision: { type: 'boolean' },
+        proposalRevision: { type: 'integer' },
+        targetRevisions: { type: 'object' },
+        proposalAction: { type: 'string' },
+      },
+    },
+  },
+  {
+    op: 'forum.steeringCards.list',
+    mcpName: 'forum_list_steering_cards',
+    mutating: false,
+    description: 'List Steering Cards filtered by threadId or status.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        threadId: { type: 'string' },
+        status: { type: 'string', enum: ['pending', 'answered', 'superseded', 'stale'] },
+      },
+    },
+  },
+  {
+    op: 'forum.steeringCards.answer',
+    mcpName: 'forum_answer_steering_card',
+    mutating: true,
+    description: 'Submit structured operator answers to a Steering Card with strict revision gating (stale answers record visibly without resuming old authority).',
+    inputSchema: {
+      type: 'object',
+      required: ['cardId', 'answers'],
+      properties: {
+        cardId: { type: 'string' },
+        answers: { type: 'object' },
+        currentProposalRevision: { type: 'integer' },
+        currentTargetRevisions: { type: 'object' },
+      },
+    },
+  },
+  {
     op: 'connections.validate',
     mcpName: 'aperture_connections_validate',
     mutating: false,
@@ -587,6 +753,10 @@ export function createControlPlane({
   openHubStream = null,
   statePolicy = {},
   onEvent = null,
+  getForumStore = null,
+  getArtifactStore = null,
+  onQueueSteeringResume = null,
+  onStopActiveWriters = null,
 }) {
   const sseListeners = new Set();
   const inFlightInstantiations = new Map(); // `${principal}\0${idempotencyKey}` -> Promise<result>
@@ -3012,6 +3182,172 @@ export function createControlPlane({
             reason: typeof params.reason === 'string' ? params.reason : null,
           });
           emitChange('claim.transferred', { fromClaimId: params.claimId, toClaimId: result.claim.claimId, toSessionId: params.toSessionId });
+          break;
+        }
+        case 'forum.threads.create': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing forum mutation');
+          }
+          const forum = typeof getForumStore === 'function' ? getForumStore() : null;
+          if (!forum) throw new StateStoreError('not-found', 'Forum store is not configured on this Gateway Hub');
+          result = forum.createThread({
+            ...params,
+            owner: admin && params.owner ? params.owner : actor.principal,
+          });
+          emitChange('forum.thread.created', { threadId: result.threadId, mode: result.mode });
+          break;
+        }
+        case 'forum.threads.get': {
+          const forum = typeof getForumStore === 'function' ? getForumStore() : null;
+          if (!forum) throw new StateStoreError('not-found', 'Forum store is not configured on this Gateway Hub');
+          const thr = forum.getThread(params.threadId);
+          if (!thr) throw new StateStoreError('not-found', `Forum thread not found: ${params.threadId}`);
+          result = {
+            ...thr,
+            inputs: forum.listInputs(thr.threadId),
+            attachments: forum.listAttachments(thr.threadId),
+            steeringCards: forum.listSteeringCards({ threadId: thr.threadId }),
+          };
+          break;
+        }
+        case 'forum.threads.list': {
+          const forum = typeof getForumStore === 'function' ? getForumStore() : null;
+          if (!forum) throw new StateStoreError('not-found', 'Forum store is not configured on this Gateway Hub');
+          result = forum.listThreads(params);
+          break;
+        }
+        case 'forum.threads.postInput': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing forum mutation');
+          }
+          const forum = typeof getForumStore === 'function' ? getForumStore() : null;
+          if (!forum) throw new StateStoreError('not-found', 'Forum store is not configured on this Gateway Hub');
+          const target = forum.getThread(params.threadId);
+          if (!target) throw new StateStoreError('not-found', `Forum thread not found: ${params.threadId}`);
+          assertOwnedOrAdmin(target, actor, admin, `forum thread "${params.threadId}"`);
+          result = forum.postInput({
+            ...params,
+            actor: actor.principal,
+            isOperator: admin,
+          });
+          emitChange('forum.input.posted', { threadId: result.thread.threadId, inputId: result.input.inputId });
+          break;
+        }
+        case 'forum.threads.setMode': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing forum mutation');
+          }
+          const forum = typeof getForumStore === 'function' ? getForumStore() : null;
+          if (!forum) throw new StateStoreError('not-found', 'Forum store is not configured on this Gateway Hub');
+          const target = forum.getThread(params.threadId);
+          if (!target) throw new StateStoreError('not-found', `Forum thread not found: ${params.threadId}`);
+          assertOwnedOrAdmin(target, actor, admin, `forum thread "${params.threadId}"`);
+          result = await forum.setThreadMode({
+            ...params,
+            actor: actor.principal,
+            stopActiveWritersFn: async (stopInfo) => {
+              if (typeof onStopActiveWriters === 'function') {
+                return await onStopActiveWriters(stopInfo);
+              }
+              if (stopInfo.sessionId && store.getSession(stopInfo.sessionId)) {
+                const stopRes = await dispatch({ op: 'sessions.stop', params: { sessionId: stopInfo.sessionId, reason: stopInfo.reason } }, actor);
+                return { stopped: stopRes.ok === true, detail: stopRes.ok ? null : (stopRes.message || stopRes.code) };
+              }
+              return { stopped: true };
+            },
+          });
+          emitChange('forum.thread.mode_changed', { threadId: result.thread.threadId, mode: result.thread.mode, downgraded: result.downgraded });
+          break;
+        }
+        case 'forum.threads.admitContract': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing forum mutation');
+          }
+          const forum = typeof getForumStore === 'function' ? getForumStore() : null;
+          if (!forum) throw new StateStoreError('not-found', 'Forum store is not configured on this Gateway Hub');
+          const target = forum.getThread(params.threadId);
+          if (!target) throw new StateStoreError('not-found', `Forum thread not found: ${params.threadId}`);
+          assertOwnedOrAdmin(target, actor, admin, `forum thread "${params.threadId}"`);
+          if (params.activeSessionId) {
+            const sess = store.getSession(params.activeSessionId);
+            if (!sess) throw new StateStoreError('not-found', `Session not found: ${params.activeSessionId}`);
+            assertMachineAuthorized(sess.machineId, actor, admin);
+            assertOwnedOrAdmin(sess, actor, admin, `session "${params.activeSessionId}"`);
+          }
+          result = forum.admitExecutionContract({ ...params, actor: actor.principal });
+          emitChange('forum.contract.admitted', { threadId: result.threadId, executionRevision: result.executionRevision });
+          break;
+        }
+        case 'forum.threads.attachArtifact': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing forum mutation');
+          }
+          const forum = typeof getForumStore === 'function' ? getForumStore() : null;
+          if (!forum) throw new StateStoreError('not-found', 'Forum store is not configured on this Gateway Hub');
+          const target = forum.getThread(params.threadId);
+          if (!target) throw new StateStoreError('not-found', `Forum thread not found: ${params.threadId}`);
+          assertOwnedOrAdmin(target, actor, admin, `forum thread "${params.threadId}"`);
+          const artStore = typeof getArtifactStore === 'function' ? getArtifactStore() : null;
+          result = forum.attachSanitizedExecutionArtifact({ ...params, artifactStore: artStore });
+          emitChange('forum.attachment.added', { threadId: result.thread.threadId, attachmentId: result.attachment.attachmentId });
+          break;
+        }
+        case 'forum.steeringCards.emit': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing Steering Card emission');
+          }
+          const forum = typeof getForumStore === 'function' ? getForumStore() : null;
+          if (!forum) throw new StateStoreError('not-found', 'Forum store is not configured on this Gateway Hub');
+          const target = forum.getThread(params.threadId);
+          if (!target) throw new StateStoreError('not-found', `Forum thread not found: ${params.threadId}`);
+          assertOwnedOrAdmin(target, actor, admin, `forum thread "${params.threadId}"`);
+          const effSessId = params.sessionId || target.activeSessionId || null;
+          if (effSessId && (params.kind || 'worker-blocking') === 'worker-blocking') {
+            const sess = store.getSession(effSessId);
+            if (sess) {
+              assertMachineAuthorized(sess.machineId, actor, admin);
+              assertOwnedOrAdmin(sess, actor, admin, `session "${effSessId}"`);
+            }
+          }
+          result = await forum.emitSteeringCard({
+            ...params,
+            suspendWorkerFn: async ({ sessionId, reason }) => {
+              if (sessionId && store.getSession(sessionId)) {
+                const stopRes = await dispatch({ op: 'sessions.stop', params: { sessionId, reason } }, actor);
+                if (!stopRes.ok) {
+                  throw new StateStoreError(stopRes.code || 'suspend-failed', stopRes.message || 'Failed to suspend worker for Steering Card');
+                }
+              }
+            },
+          });
+          emitChange('forum.steering_card.emitted', { cardId: result.card.cardId, threadId: result.card.threadId, kind: result.card.kind });
+          break;
+        }
+        case 'forum.steeringCards.list': {
+          const forum = typeof getForumStore === 'function' ? getForumStore() : null;
+          if (!forum) throw new StateStoreError('not-found', 'Forum store is not configured on this Gateway Hub');
+          result = forum.listSteeringCards(params);
+          break;
+        }
+        case 'forum.steeringCards.answer': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing Steering Card answer');
+          }
+          const forum = typeof getForumStore === 'function' ? getForumStore() : null;
+          if (!forum) throw new StateStoreError('not-found', 'Forum store is not configured on this Gateway Hub');
+          const card = forum.getSteeringCard(params.cardId);
+          if (!card) throw new StateStoreError('not-found', `Steering Card not found: ${params.cardId}`);
+          const target = forum.getThread(card.threadId);
+          if (target) assertOwnedOrAdmin(target, actor, admin, `forum thread "${card.threadId}"`);
+          if (!admin) {
+            throw new StateStoreError('forbidden', 'Only an authorized operator/admin principal can answer a Steering Card');
+          }
+          result = await forum.answerSteeringCard({
+            ...params,
+            actor: actor.principal,
+            queueResumeFn: typeof onQueueSteeringResume === 'function' ? onQueueSteeringResume : null,
+          });
+          emitChange('forum.steering_card.answered', { cardId: result.card.cardId, applied: result.applied });
           break;
         }
         case 'connections.validate': {
