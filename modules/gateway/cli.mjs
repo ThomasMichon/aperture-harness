@@ -778,6 +778,16 @@ export async function main(argv) {
             if (typeof c.relationalState !== 'object' || Array.isArray(c.relationalState)) {
               throw new Error('gateway-hub relationalState must be an object { pg?, sqlitePath?, leaseTtlMs?, drainTimeoutMs? }');
             }
+            if (c.relationalState.sqlitePath !== undefined && c.relationalState.sqlitePath !== null) {
+              if (typeof c.relationalState.sqlitePath !== 'string' || !c.relationalState.sqlitePath.trim()) {
+                throw new Error('gateway-hub relationalState.sqlitePath must be a non-empty string');
+              }
+            }
+            if (c.relationalState.pg !== undefined && c.relationalState.pg !== null) {
+              if (typeof c.relationalState.pg !== 'string' && (typeof c.relationalState.pg !== 'object' || Array.isArray(c.relationalState.pg))) {
+                throw new Error('gateway-hub relationalState.pg must be a DSN string or connection options object');
+              }
+            }
           }
           if (c.artifactStoreDir !== undefined && c.artifactStoreDir !== null) {
             if (typeof c.artifactStoreDir !== 'string' || !c.artifactStoreDir.trim()) {
@@ -837,7 +847,13 @@ export async function main(argv) {
             relationalStore = await openRelationalGatewayStore({ ...relOpts, standby: true });
             relationalStandby = true;
           } else {
-            throw err;
+            // Keep the Gateway Hub operational even if the PostgreSQL sibling is temporarily unavailable.
+            console.error(JSON.stringify({
+              event: 'gateway-relational-store-unavailable',
+              code: err?.code || 'error',
+              message: err?.message || String(err),
+            }));
+            relationalStore = null;
           }
         }
       }

@@ -58,11 +58,13 @@ function stripSqlComments(sql) {
 // Matches either a double-quoted SQL identifier (preserving spaces and escaped quotes) or an unquoted identifier.
 const SQL_IDENT = '(?:"(?:""|[^"])+"|[^\\s,;()]+)';
 // Forbidden destructive DDL inside any expand-phase migration (any DROP, TRUNCATE, schema move,
-// or destructive ALTER TABLE DROP/RENAME/TYPE/NOT NULL including double-quoted identifiers).
+// partition detach, or destructive ALTER TABLE DROP/RENAME/TYPE/NOT NULL including double-quoted identifiers).
 const FORBIDDEN_EXPAND_DDL_RE = new RegExp(
-  `\\b(?:DROP\\s+${SQL_IDENT}|TRUNCATE\\s+(?:TABLE\\s+)?${SQL_IDENT}|ALTER\\s+TABLE\\s+[\\s\\S]*?\\b(?:SET\\s+SCHEMA\\b|DROP\\s+(?:COLUMN\\s+)?(?:IF\\s+EXISTS\\s+)?${SQL_IDENT}|RENAME\\s+(?:TO\\b|COLUMN\\b|${SQL_IDENT}\\s+TO\\b)|ALTER\\s+(?:COLUMN\\s+)?${SQL_IDENT}\\s+(?:(?:SET\\s+DATA\\s+)?TYPE|SET\\s+NOT\\s+NULL)\\b))`,
+  `\\b(?:DROP\\s+${SQL_IDENT}|TRUNCATE\\s+(?:TABLE\\s+)?${SQL_IDENT}|ALTER\\s+TABLE\\s+[\\s\\S]*?\\b(?:SET\\s+SCHEMA\\b|DETACH\\s+PARTITION\\b|DROP\\s+(?:COLUMN\\s+)?(?:IF\\s+EXISTS\\s+)?${SQL_IDENT}|RENAME\\s+(?:TO\\b|COLUMN\\b|CONSTRAINT\\b|${SQL_IDENT}\\s+TO\\b)|ALTER\\s+(?:COLUMN\\s+)?${SQL_IDENT}\\s+(?:(?:SET\\s+DATA\\s+)?TYPE|SET\\s+NOT\\s+NULL)\\b))`,
   'iu',
 );
+// Reject ADD [COLUMN] ... NOT NULL without a backward-compatible DEFAULT during expand migrations.
+const ADD_COLUMN_CLAUSE_RE = /\bADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(?:"(?:""|[^"])+"|[^\s,;()]+)\s+[^,;]+/giu;
 
 export const GATEWAY_RELATIONAL_MIGRATIONS = Object.freeze([
   {
@@ -228,8 +230,21 @@ export function validateMigrationPlan(migrations = GATEWAY_RELATIONAL_MIGRATIONS
     if (typeof ddl !== 'string' || !ddl.trim()) {
       throw new Error(`Migration ${m.id} missing SQL for dialect "${dialect}"`);
     }
-    if (m.phase === 'expand' && FORBIDDEN_EXPAND_DDL_RE.test(stripSqlComments(ddl))) {
-      throw new Error(`Expand-phase migration ${m.id} contains forbidden destructive DDL that breaks N-1/N+1 rollback safety`);
+    if (m.phase === 'expand') {
+      const stripped = stripSqlComments(ddl);
+      if (FORBIDDEN_EXPAND_DDL_RE.test(stripped)) {
+        throw new Error(`Expand-phase migration ${m.id} contains forbidden destructive DDL that breaks N-1/N+1 rollback safety`);
+      }
+      if (/\bALTER\s+TABLE\b/iu.test(stripped)) {
+        ADD_COLUMN_CLAUSE_RE.lastIndex = 0;
+        let match;
+        while ((match = ADD_COLUMN_CLAUSE_RE.exec(stripped)) !== null) {
+          const clause = match[0];
+          if (/\bNOT\s+NULL\b/iu.test(clause) && !/\bDEFAULT\b/iu.test(clause)) {
+            throw new Error(`Expand-phase migration ${m.id} adds a NOT NULL column without a backward-compatible DEFAULT`);
+          }
+        }
+      }
     }
     if (m.phase === 'contract' && (!allowContract || !rollbackWindowClosed)) {
       throw new Error(`Contract-phase migration ${m.id} refused while rollback window remains open (requires allowContract && rollbackWindowClosed)`);

@@ -38,8 +38,8 @@ export function buildPostgresSiblingSpec({
     throw new Error(`Invalid PostgreSQL namespace: "${String(namespace)}"`);
   }
   const effectiveContainerName = containerName ?? (namespace === 'default' ? 'aperture-gateway-pg' : `aperture-gateway-pg-${namespace}`);
-  const effectiveDataDir = dataDir ?? `/var/lib/aperture-gateway/pgdata/${namespace}`;
-  const effectivePasswordFile = passwordFile ?? `/run/aperture-gateway-pg/${namespace}/pg.password`;
+  const effectiveDataDir = dataDir ?? `~/.aperture/roles/gateway-pg-${namespace}/data`;
+  const effectivePasswordFile = passwordFile ?? `~/.aperture/roles/gateway-pg-${namespace}/secrets/pg.password`;
   const effectiveNetwork = network ?? `aperture-gateway-internal-${namespace}`;
 
   assertContainerName(effectiveContainerName);
@@ -49,11 +49,11 @@ export function buildPostgresSiblingSpec({
   if (!podName && (!effectiveNetwork || !SAFE_NETWORK_RE.test(effectiveNetwork))) {
     throw new Error(`Invalid private network name for PostgreSQL sibling: ${String(effectiveNetwork)}`);
   }
-  if (typeof effectiveDataDir !== 'string' || !effectiveDataDir.startsWith('/')) {
-    throw new Error(`PostgreSQL dataDir must be an absolute path: ${String(effectiveDataDir)}`);
+  if (typeof effectiveDataDir !== 'string' || (!effectiveDataDir.startsWith('/') && !effectiveDataDir.startsWith('~/'))) {
+    throw new Error(`PostgreSQL dataDir must be an absolute or ~/ user-role path: ${String(effectiveDataDir)}`);
   }
-  if (typeof effectivePasswordFile !== 'string' || !effectivePasswordFile.startsWith('/')) {
-    throw new Error(`PostgreSQL passwordFile must be an absolute path: ${String(effectivePasswordFile)}`);
+  if (typeof effectivePasswordFile !== 'string' || (!effectivePasswordFile.startsWith('/') && !effectivePasswordFile.startsWith('~/'))) {
+    throw new Error(`PostgreSQL passwordFile must be an absolute or ~/ user-role path: ${String(effectivePasswordFile)}`);
   }
 
   return Object.freeze({
@@ -209,11 +209,11 @@ def inspect_container(cname):
     }
 
 def check_storage_conflicts():
-    target_data = os.path.realpath(spec["dataDir"])
-    target_pw = os.path.realpath(spec["passwordFile"])
-    rc, out, err = run_oci(["ps", "-a", "--filter", f"label=aperture.role={spec['kind']}", "--format", "{{.Names}}"], timeout=20)
+    target_data = os.path.realpath(os.path.expanduser(spec["dataDir"]))
+    target_pw = os.path.realpath(os.path.expanduser(spec["passwordFile"]))
+    rc, out, err = run_oci(["ps", "-a", "--format", "{{.Names}}"], timeout=20)
     if rc != 0:
-        raise RuntimeError(f"Failed enumerating PostgreSQL containers for storage-conflict check: {err or out}")
+        raise RuntimeError(f"Failed enumerating containers for storage-conflict check: {err or out}")
     if not out:
         return
     for other in [ln.strip() for ln in out.splitlines() if ln.strip()]:
@@ -221,6 +221,18 @@ def check_storage_conflicts():
             continue
         info = inspect_container(other)
         if not info:
+            continue
+        # Clean up owned stopped backup predecessors left behind if a prior reconciliation failed after swap.
+        if (
+            other.startswith(f"{name}-prev-")
+            and info["managed"]
+            and info["role"] == spec["kind"]
+            and info["namespace"] == spec["namespace"]
+            and not info["running"]
+        ):
+            rc_rm, out_rm, err_rm = run_oci(["rm", "-f", other], timeout=20)
+            if rc_rm != 0:
+                raise RuntimeError(f"Failed cleaning up stopped predecessor '{other}': {err_rm or out_rm}")
             continue
         for m in info["mounts"]:
             src = m.get("Source") or m.get("source") or ""
@@ -297,6 +309,8 @@ def restore_backup(bname):
         raise RuntimeError(f"Failed restarting restored PostgreSQL container {name}: {err_st or out_st}")
 
 # Perform all host secret, storage-isolation, and network/pod safety checks BEFORE any no-op return.
+spec["dataDir"] = os.path.expanduser(spec["dataDir"])
+spec["passwordFile"] = os.path.expanduser(spec["passwordFile"])
 os.makedirs(spec["dataDir"], mode=0o700, exist_ok=True)
 if not os.path.isfile(spec["passwordFile"]):
     raise RuntimeError(f"Missing PostgreSQL secret file: {spec['passwordFile']}")

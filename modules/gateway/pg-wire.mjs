@@ -1,6 +1,37 @@
-import { createHash, createHmac, pbkdf2Sync, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, pbkdf2, randomBytes, timingSafeEqual } from 'node:crypto';
 import net from 'node:net';
 import tls from 'node:tls';
+
+const MIN_SCRAM_ITERATIONS = 4096;
+const MAX_SCRAM_ITERATIONS = 100_000;
+
+function pbkdf2Async(password, salt, iterations, keylen, digest) {
+  return new Promise((resolveKey, rejectKey) => {
+    pbkdf2(password, salt, iterations, keylen, digest, (err, derived) => {
+      if (err) rejectKey(err);
+      else resolveKey(derived);
+    });
+  });
+}
+
+// PostgreSQL-compatible SASLprep (RFC 4013): maps commonly-mapped-to-nothing characters and
+// non-ASCII spaces, applies NFKC, and falls back to the raw password on prohibited characters
+// (matching PostgreSQL 16 libpq/backend behavior).
+const SASLPREP_MAP_NOTHING_RE = /[\u00AD\u034F\u1806\u180B-\u180D\u200B-\u200D\u2060\uFE00-\uFE0F\uFEFF]/gu;
+const SASLPREP_NON_ASCII_SPACE_RE = /[\u00A0\u1680\u2000-\u200A\u202F\u205F\u3000]/gu;
+const SASLPREP_PROHIBITED_RE = /[\u0000-\u001F\u007F-\u009F\u06DD\u070F\u180E\u200E\u200F\u202A-\u202E\u2061-\u2063\u206A-\u206F\uD800-\uDFFF\uE000-\uF8FF\uFDD0-\uFDEF\uFFF9-\uFFFF]/u;
+
+function saslPrepPassword(rawPassword) {
+  const s = String(rawPassword ?? '');
+  // Pure printable ASCII needs no transformation.
+  if (/^[\x20-\x7E]*$/u.test(s)) return s;
+  const mapped = s
+    .replace(SASLPREP_MAP_NOTHING_RE, '')
+    .replace(SASLPREP_NON_ASCII_SPACE_RE, ' ')
+    .normalize('NFKC');
+  if (SASLPREP_PROHIBITED_RE.test(mapped)) return s;
+  return mapped;
+}
 
 // Zero-dependency PostgreSQL Wire Protocol v3.0 client for Node.js 22+.
 // Supports trust, cleartext, MD5, and SASL/SCRAM-SHA-256 authentication,
@@ -352,12 +383,17 @@ export async function createPgWireClient({
     });
   }
 
-  // Startup & authentication handshake.
+  // Startup & authentication handshake bounded by the remaining connect deadline.
   sock.write(buildStartupPacket({ user: cfg.user, database: cfg.database, client_encoding: 'UTF8' }));
   let scramState = null;
 
   while (true) {
-    const msg = await nextMessage(connectTimeoutMs);
+    const authRemMs = connectDeadline - Date.now();
+    if (authRemMs <= 0) {
+      sock.destroy();
+      throw new Error(`PostgreSQL authentication timeout (${connectTimeoutMs} ms) to ${cfg.displayUrl}`);
+    }
+    const msg = await nextMessage(authRemMs);
     if (msg.type === 'E') {
       sock.destroy();
       throw new PgWireError(parseErrorFields(msg.payload));
@@ -400,11 +436,12 @@ export async function createPgWireClient({
         }
         const salt = Buffer.from(attrs.s, 'base64');
         const iter = Number.parseInt(attrs.i, 10);
-        if (!Number.isInteger(iter) || iter < 1) {
+        if (!Number.isInteger(iter) || iter < MIN_SCRAM_ITERATIONS || iter > MAX_SCRAM_ITERATIONS) {
           sock.destroy();
-          throw new Error('Invalid SCRAM-SHA-256 iteration count');
+          throw new Error(`SCRAM-SHA-256 iteration count (${String(attrs.i)}) outside safe bounds [${MIN_SCRAM_ITERATIONS}, ${MAX_SCRAM_ITERATIONS}]`);
         }
-        const saltedPassword = pbkdf2Sync(cfg.password, salt, iter, 32, 'sha256');
+        const preppedPassword = saslPrepPassword(cfg.password);
+        const saltedPassword = await pbkdf2Async(preppedPassword, salt, iter, 32, 'sha256');
         const clientKey = hmacSha256(saltedPassword, 'Client Key');
         const storedKey = sha256(clientKey);
         const serverKey = hmacSha256(saltedPassword, 'Server Key');

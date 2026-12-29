@@ -699,6 +699,12 @@ export async function openRelationalGatewayStore({
           authorityIncarnation,
         };
       });
+    }).then(async (res) => {
+      if (recordSchemaVersion > supportedVersion || schemaWarnings.length > 0) {
+        schemaWarnings = await scanSchemaWarnings();
+        safeStartMode = schemaWarnings.length > 0;
+      }
+      return res;
     });
   }
 
@@ -715,6 +721,9 @@ export async function openRelationalGatewayStore({
     assertValidRecordId(recordId);
     if (!isPlainObject(nextPayload)) {
       throw new StateStoreError('invalid-input', 'nextPayload must be a plain JSON object');
+    }
+    if (!Number.isInteger(nextSchemaVersion) || nextSchemaVersion < 1) {
+      throw new StateStoreError('invalid-input', `Invalid nextSchemaVersion: ${String(nextSchemaVersion)}`);
     }
 
     return withMutationTracking(async () => {
@@ -970,6 +979,12 @@ export async function openRelationalGatewayStore({
           verifiedDigestSha256: actualDigest,
         };
       });
+    }).then(async (res) => {
+      if (sourceSchemaVersion > supportedVersion || schemaWarnings.length > 0) {
+        schemaWarnings = await scanSchemaWarnings();
+        safeStartMode = schemaWarnings.length > 0;
+      }
+      return res;
     });
   }
 
