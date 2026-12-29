@@ -1123,6 +1123,34 @@ export function createGatewayStateStore({
     return structuredClone(doc.sessions[sessionId]);
   }
 
+  function migrateSessionHost(sessionId, {
+    machineId,
+    status,
+    metadata = undefined,
+    expectedRevision = undefined,
+  }) {
+    assertWritable();
+    assertValidId(sessionId, 'sessionId');
+    assertValidName(machineId, 'machineId');
+    assertValidEnum(status, SESSION_STATUSES, 'session status');
+    const existing = doc.sessions[sessionId];
+    if (!existing) throw new StateStoreError('not-found', `Session not found: ${sessionId}`);
+    checkExpectedRevision(existing, expectedRevision, `sessions/${sessionId}`);
+
+    const nowIso = currentIso();
+    const patch = {
+      machineId,
+      status,
+      ...(metadata !== undefined ? { metadata: assertBoundedJson(metadata, 'metadata') } : {}),
+      lastHeartbeatAt: nowIso,
+      updatedAt: nowIso,
+      revision: existing.revision + 1,
+    };
+    doc.sessions[sessionId] = deepMergePreservingUnknown(existing, patch);
+    commitMutation(() => { doc.sessions[sessionId] = existing; });
+    return structuredClone(doc.sessions[sessionId]);
+  }
+
   function getSession(sessionId) {
     assertOpen();
     assertValidId(sessionId, 'sessionId');
@@ -1192,6 +1220,7 @@ export function createGatewayStateStore({
 
     upsertSession,
     updateSessionStatus,
+    migrateSessionHost,
     getSession,
     listSessions,
 
