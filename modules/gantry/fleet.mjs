@@ -230,32 +230,56 @@ if adoption is not None:
     payload["recoveryEpochId"] = adoption["epoch"]
     config_hash = hashlib.sha256((config_hash + "\0" + state_dir + "\0" + adoption["epoch"] + "\0" + payload["hubConfigJson"]).encode()).hexdigest()[:16]
 
+def replace_adoption(contents):
+    adoption_tmp = f"{adoption_path}.tmp.{os.getpid()}"
+    fd = os.open(adoption_tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(contents)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(adoption_tmp, adoption_path)
+    finally:
+        try:
+            os.unlink(adoption_tmp)
+        except FileNotFoundError:
+            pass
+
+def sync_adoption_directory():
+    try:
+        dir_fd = os.open(role_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError as err:
+        if err.errno not in (errno.EISDIR, errno.EINVAL, errno.ENOTSUP, errno.EBADF) and not (
+            os.name == "nt" and err.errno in (errno.EACCES, errno.EPERM)
+        ):
+            raise
+
 def persist_adoption():
     if not adopting:
         return
     os.makedirs(role_dir, mode=0o700, exist_ok=True)
-    adoption_tmp = f"{adoption_path}.tmp.{os.getpid()}"
-    fd = os.open(adoption_tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(adoption, fh)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(adoption_tmp, adoption_path)
+        with open(adoption_path, "rb") as fh:
+            previous = fh.read()
+    except FileNotFoundError:
+        previous = None
+    replace_adoption(json.dumps(adoption).encode("utf-8"))
+    try:
+        sync_adoption_directory()
+    except OSError as publish_error:
         try:
-            dir_fd = os.open(role_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-            try:
-                os.fsync(dir_fd)
-            finally:
-                os.close(dir_fd)
-        except OSError as err:
-            if err.errno not in (errno.EISDIR, errno.EINVAL, errno.ENOTSUP, errno.EBADF) and not (
-                os.name == "nt" and err.errno in (errno.EACCES, errno.EPERM)
-            ):
-                raise
-    finally:
-        if os.path.exists(adoption_tmp):
-            os.unlink(adoption_tmp)
+            if previous is None:
+                os.unlink(adoption_path)
+            else:
+                replace_adoption(previous)
+            sync_adoption_directory()
+        except OSError as rollback_error:
+            raise RuntimeError(f"Could not roll back restored Gateway state binding: {rollback_error}") from publish_error
+        raise
 
 dedupe_key = payload.get("dedupeKey")
 replace = bool(payload.get("replace", False))

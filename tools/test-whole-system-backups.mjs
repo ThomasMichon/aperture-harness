@@ -1796,10 +1796,10 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
     assert.equal(ready.recoveryState.interactiveReady, true);
   });
 
-  test('[os-boundary] an identical healthy OCI adoption repairs its missing binding without replacing the Hub', (t) => {
+  test('[os-boundary] OCI adoption preserves the Hub on a healthy retry and rolls back a failed binding sync', (t) => {
     const dir = makeTmp('restore-adoption-retry-');
     const driverHarness = String.raw`
-import contextlib, io, json, os, shutil, subprocess, sys, types, urllib.request
+import contextlib, errno, io, json, os, shutil, subprocess, sys, types, urllib.request
 
 fixture = json.load(sys.stdin)
 root = fixture["dir"]
@@ -1877,6 +1877,33 @@ with open(binding, encoding="utf-8") as f:
 commands.clear()
 assert deploy({"replace": True})["event"] == "redeployed"
 assert "build" in commands and "stop" in commands, commands
+
+replacement = os.path.join(root, "replacement")
+shutil.copytree(source, replacement)
+with open(binding, "rb") as f: previous = f.read()
+for had_binding in (True, False):
+    if not had_binding:
+        os.unlink(binding)
+    commands.clear()
+    directory_syncs = []
+    def fail_first_directory_sync(fd):
+        if fd != -1: return original_fsync(fd)
+        directory_syncs.append(os.path.exists(binding))
+        if len(directory_syncs) == 1:
+            with open(binding, encoding="utf-8") as f: assert json.load(f)["stateDir"] == replacement
+            raise OSError(errno.EIO, "injected binding directory sync failure")
+    os.fsync = fail_first_directory_sync
+    try:
+        deploy({"replace": True, "restoredStateDir": replacement})
+        raise AssertionError("deployment should fail")
+    except OSError as err:
+        assert err.errno == errno.EIO
+    assert directory_syncs == [True, had_binding], directory_syncs
+    assert commands[-3:] == ["rm", "rename", "start"], commands
+    if had_binding:
+        with open(binding, "rb") as f: assert f.read() == previous
+    else:
+        assert not os.path.exists(binding)
 `;
     const python = spawnSync('uv', ['run', '--no-project', '--no-python-downloads', '--managed-python', 'python', '-c', driverHarness], {
       input: JSON.stringify({ dir, script: REMOTE_GATEWAY_RECONCILER_PY }),
