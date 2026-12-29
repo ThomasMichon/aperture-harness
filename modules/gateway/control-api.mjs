@@ -1451,7 +1451,16 @@ export function createControlPlane({
               throw new StateStoreError('conflict', `Session "${sid}" is closed (terminal) and cannot be resumed; start a new session instead`);
             }
             const sourceHostId = typeof sess.metadata?.hostId === 'string' ? sess.metadata.hostId.trim() : null;
+            const pendingTargetHostId = typeof sess.metadata?.pendingMigrationTargetHostId === 'string' && sess.metadata.pendingMigrationTargetHostId.trim()
+              ? sess.metadata.pendingMigrationTargetHostId.trim()
+              : null;
             const reqTargetHostId = typeof params.targetHostId === 'string' && params.targetHostId.trim() ? params.targetHostId.trim() : null;
+            if (pendingTargetHostId && reqTargetHostId !== pendingTargetHostId) {
+              throw new StateStoreError(
+                'conflict',
+                `Session "${sid}" has an unconfirmed migration to "${pendingTargetHostId}"; retry sessions.resume with targetHostId="${pendingTargetHostId}" to reconcile instead of creating a second active runtime`,
+              );
+            }
             const migrating = Boolean(reqTargetHostId && reqTargetHostId !== sourceHostId);
             if (migrating && sess.status !== 'suspended') {
               throw new StateStoreError('conflict', `Session "${sid}" must be suspended before migrating to targetHostId "${reqTargetHostId}" (current status: ${sess.status})`);
@@ -1512,6 +1521,18 @@ export function createControlPlane({
               migratedState = { fileCount: imported.written ?? exported.files.length, totalBytes: imported.totalBytes ?? exported.totalBytes ?? 0 };
             }
 
+            if (migrating && pendingTargetHostId !== hostRec.hostId) {
+              // Durably fence the pending migration destination BEFORE invoking session.resume on targetHost
+              // so a lost acknowledgement cannot allow resuming a duplicate runtime on the source Host.
+              store.updateSessionStatus(sid, {
+                status: 'suspended',
+                metadata: {
+                  ...(store.getSession(sid)?.metadata || {}),
+                  pendingMigrationTargetHostId: hostRec.hostId,
+                },
+              });
+            }
+
             const resumeAck = await requestProviderJsonRpc({
               service: hostControlService,
               role: hostRec.role,
@@ -1534,6 +1555,7 @@ export function createControlPlane({
               ...(migrating ? { machineId: hostRec.machineId } : {}),
               metadata: {
                 ...(latestBeforeWrite.metadata || {}),
+                pendingMigrationTargetHostId: null,
                 ...(migrating ? {
                   hostId: hostRec.hostId,
                   computeId: hostRec.computeId || hostRec.hostId,

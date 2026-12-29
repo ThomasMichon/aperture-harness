@@ -226,6 +226,12 @@ export function dispatchStateRpc(stateStore, request, actor, policy = {}) {
             `Refusing update to session "${params.sessionId}" owned by another machine/principal`,
           );
         }
+        if (params.machineId !== undefined && !admin && params.machineId !== actor.machineId) {
+          throw new StateStoreError(
+            'forbidden',
+            `Refusing to reassign session "${params.sessionId}" to unauthorized machine "${params.machineId}"`,
+          );
+        }
         result = stateStore.updateSessionStatus(params.sessionId, params);
         break;
       }

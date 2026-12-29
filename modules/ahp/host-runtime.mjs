@@ -3,6 +3,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync,
 import { createConnection } from 'node:net';
 import { hostname } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import { createGatewayControlClient } from '../gateway/control-api.mjs';
 import { requestVaultOverGatewayStream } from '../vault/client.mjs';
 import { loadAhpSdkPackages } from './venue-runtime.mjs';
@@ -909,6 +910,9 @@ export async function startProductionAhpHost({
     });
     boundSession = session;
     boundSessionId = session.sessionId;
+    if (!sessionCache.has(session.sessionId)) {
+      sessionCache.set(session.sessionId, { sessionId: session.sessionId, sessionUri: `ahp-session:/${session.sessionId}`, session });
+    }
     return session;
   }
 
@@ -932,6 +936,9 @@ export async function startProductionAhpHost({
       systemMessage: { mode: 'append', content: HOST_SYSTEM_GUIDANCE },
       permissions: { onRequest: approveAll },
     });
+    if (!sessionCache.has(targetSessionId)) {
+      sessionCache.set(targetSessionId, { sessionId: targetSessionId, sessionUri: `ahp-session:/${targetSessionId}`, session: resumedRef });
+    }
     return resumedRef;
   }
 
@@ -1329,9 +1336,9 @@ export async function startProductionAhpHost({
         return { ok: false, code: 'forbidden', message: 'Host control provider requires Hub gateway-control/1 mediation' };
       }
       let buf = '';
+      const decoder = new StringDecoder('utf8');
       let chain = Promise.resolve();
-      gwStream.onData(chunk => {
-        buf += (Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)).toString('utf8');
+      const drainLines = () => {
         let nl;
         while ((nl = buf.indexOf('\n')) !== -1) {
           const line = buf.slice(0, nl).trim();
@@ -1348,7 +1355,17 @@ export async function startProductionAhpHost({
             gwStream.write(Buffer.from(`${JSON.stringify(reply)}\n`, 'utf8'));
           }).catch(() => {});
         }
+      };
+      gwStream.onData(chunk => {
+        buf += decoder.write(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        drainLines();
       });
+      if (typeof gwStream.onClose === 'function') {
+        gwStream.onClose(() => {
+          buf += decoder.end();
+          drainLines();
+        });
+      }
       return { ok: true };
     },
   });
