@@ -281,7 +281,7 @@ export function openArtifactStore(rootDir, {
         atomicWriteBlob(targetPath, buf);
         db.prepare('INSERT INTO blobs (sha256, size_bytes, created_at) VALUES (?, ?, ?)').run(hash, buf.length, nowIso);
       } else {
-        deduplicated = true;
+        // Deduplicate physical blob storage transparently without leaking cross-scope existence via `deduplicated`.
         if (!existsSync(targetPath)) {
           atomicWriteBlob(targetPath, buf);
         }
@@ -691,6 +691,10 @@ export function createArtifactApiHandler(store, {
 
     try {
       const auth = typeof authenticate === 'function' ? await authenticate(req) : null;
+      if (auth?.forbidden) {
+        sendJson(res, 403, { ok: false, error: auth.error || 'Forbidden' });
+        return true;
+      }
       if (!auth || typeof auth.scopeKey !== 'string') {
         sendJson(res, 401, { ok: false, error: 'Unauthorized' });
         return true;

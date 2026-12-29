@@ -70,6 +70,14 @@ export function createGatewayHub({
       authenticate: async (req) => {
         const authRes = await authenticateHttpActor(req);
         if (!authRes.ok) return null;
+        if (Array.isArray(statePolicy?.allowedPrincipals) && statePolicy.allowedPrincipals.length > 0) {
+          if (!statePolicy.allowedPrincipals.includes(authRes.actor.principal)) {
+            return {
+              forbidden: true,
+              error: `Principal "${authRes.actor.principal}" is not in gateway-state allowedPrincipals`,
+            };
+          }
+        }
         return {
           scopeKey: resolveArtifactScope(authRes.actor),
           admin: isAdminActor(authRes.actor, statePolicy),

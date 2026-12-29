@@ -198,6 +198,15 @@ describe('Phase 7.2 Tier 2 Content-Addressed Object Store & Tier 3 Local Working
       });
       assert.equal(crossScope.status, 404);
 
+      // Cross-scope upload of identical bytes must report 201 (deduplicated: false) so another tenant cannot probe content existence.
+      const crossUp = await fetch(`http://127.0.0.1:${addr.port}/api/v1/artifacts`, {
+        method: 'POST',
+        headers: { authorization: 'Bearer tok-scope-b', 'content-type': 'text/plain' },
+        body: 'via-gateway-hub',
+      });
+      assert.equal(crossUp.status, 201);
+      assert.equal((await crossUp.json()).deduplicated, false);
+
       // Principal 'a+b' and literal 'principal:<digest>' MUST NOT collide in artifact namespace.
       const plusUp = await fetch(`http://127.0.0.1:${addr.port}/api/v1/artifacts`, {
         method: 'POST',
