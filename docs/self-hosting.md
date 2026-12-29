@@ -113,7 +113,7 @@ Create `/data/gateway-hub.json` on your Gateway host (or generate it from your c
       "issuer": "https://auth.example.com",
       "clientId": "aperture-gateway",
       "redirectUri": "https://gateway.example.com/auth/callback",
-      "scopes": ["openid", "profile", "email", "groups"],
+      "scopes": "openid profile email groups",
       "requiredGroup": "admins",
       "sessionSecretFile": "/data/keys/oidc-session.secret",
       "sessionTtlSec": 28800,
