@@ -917,12 +917,42 @@ export async function startProductionAhpHost({
     return session;
   }
 
-  async function resumeManagedSession(targetSessionId, { config = {} } = {}) {
+  async function resumeManagedSession(targetSessionId, { config = {}, publish = false } = {}) {
     if (inFlightResumes.has(targetSessionId)) {
-      return await inFlightResumes.get(targetSessionId);
+      const joined = await inFlightResumes.get(targetSessionId);
+      if (publish && !joined.published) {
+        const pub = await host.publishSession(targetSessionId);
+        joined.sessionUri = pub?.resource || pub?.sessionUri || joined.sessionUri;
+        joined.published = true;
+      }
+      return joined;
     }
     const run = (async () => {
       await ensureHostReady();
+      // Verify central Gateway ownership before resuming so a reconnecting Window on a former source
+      // Host cannot resurrect a session that has already migrated or has a pending migration elsewhere.
+      try {
+        const central = await controlClient.call('sessions.get', { sessionId: targetSessionId });
+        if (central) {
+          if (central.status === 'closed') {
+            throw new Error(`Session "${targetSessionId}" is closed and cannot be resumed on "${hostId}"`);
+          }
+          const pendingTarget = typeof central.metadata?.pendingMigrationTargetHostId === 'string' && central.metadata.pendingMigrationTargetHostId.trim()
+            ? central.metadata.pendingMigrationTargetHostId.trim()
+            : null;
+          if (pendingTarget && pendingTarget !== hostId) {
+            throw new Error(`Session "${targetSessionId}" is migrating to "${pendingTarget}"; refusing resume on "${hostId}"`);
+          }
+          const ownerHost = typeof central.metadata?.hostId === 'string' && central.metadata.hostId.trim()
+            ? central.metadata.hostId.trim()
+            : null;
+          if (ownerHost && ownerHost !== hostId && pendingTarget !== hostId) {
+            throw new Error(`Session "${targetSessionId}" is owned by Host "${ownerHost}"; refusing resume on "${hostId}"`);
+          }
+        }
+      } catch (err) {
+        if (err?.code !== 'not-found') throw err;
+      }
       let resumedRef = null;
       const tools = buildControlToolsForSession({
         defineTool: sdkPackages.defineTool,
@@ -941,10 +971,16 @@ export async function startProductionAhpHost({
         systemMessage: { mode: 'append', content: HOST_SYSTEM_GUIDANCE },
         permissions: { onRequest: approveAll },
       });
-      if (!sessionCache.has(targetSessionId)) {
-        sessionCache.set(targetSessionId, { sessionId: targetSessionId, sessionUri: `ahp-session:/${targetSessionId}`, session: resumedRef, published: false });
+      let sessionUri = `ahp-session:/${targetSessionId}`;
+      let isPublished = false;
+      if (publish) {
+        const pub = await host.publishSession(targetSessionId);
+        sessionUri = pub?.resource || pub?.sessionUri || sessionUri;
+        isPublished = true;
       }
-      return resumedRef;
+      const entry = { sessionId: targetSessionId, sessionUri, session: resumedRef, published: isPublished };
+      sessionCache.set(targetSessionId, entry);
+      return entry;
     })();
     inFlightResumes.set(targetSessionId, run);
     try {
@@ -973,12 +1009,9 @@ export async function startProductionAhpHost({
     for (const s of candidates) {
       if (sessionCache.has(s.sessionId)) continue;
       try {
-        const sess = await resumeManagedSession(s.sessionId);
-        const pub = await host.publishSession(s.sessionId);
-        const sessionUri = pub?.resource || pub?.sessionUri || `ahp-session:/${s.sessionId}`;
-        sessionCache.set(s.sessionId, { sessionId: s.sessionId, sessionUri, session: sess });
+        const rec = await resumeManagedSession(s.sessionId, { publish: true });
         restored += 1;
-        log({ event: 'host-session-rehydrated', hostId, sessionId: s.sessionId, sessionUri });
+        log({ event: 'host-session-rehydrated', hostId, sessionId: s.sessionId, sessionUri: rec.sessionUri });
       } catch (err) {
         log({ event: 'host-session-rehydrate-skipped', hostId, sessionId: s.sessionId, reason: err?.message || String(err) });
       }
@@ -1065,7 +1098,7 @@ export async function startProductionAhpHost({
         localServer: { hostname: '127.0.0.1', port: 0, requireConnectionToken: false },
         allowCreatingNewSessions: true,
         createSession: async ({ config }) => createManagedSession({ config }),
-        resumeSession: async ({ sessionId, config }) => resumeManagedSession(sessionId, { config }),
+        resumeSession: async ({ sessionId, config }) => (await resumeManagedSession(sessionId, { config, publish: false })).session,
         onExit: exit => log({ event: 'ahp-host-exit', hostId, exit }),
       });
 
@@ -1290,21 +1323,12 @@ export async function startProductionAhpHost({
         const sid = typeof req.sessionId === 'string' ? req.sessionId.trim() : '';
         if (!sid) return { ok: false, code: 'invalid-input', message: 'session.resume requires sessionId' };
         const existing = sessionCache.get(sid);
-        if (existing) {
-          await ensureHostReady();
-          if (!existing.published) {
-            const pub = await host.publishSession(existing.sessionId);
-            existing.sessionUri = pub?.resource || pub?.sessionUri || existing.sessionUri;
-            existing.published = true;
-          }
+        if (existing && existing.published) {
           return { ok: true, sessionId: existing.sessionId, sessionUri: existing.sessionUri, resumed: true, alreadyActive: true };
         }
-        const sess = await resumeManagedSession(sid);
-        const pub = await host.publishSession(sid);
-        const sessionUri = pub?.resource || pub?.sessionUri || `ahp-session:/${sid}`;
-        sessionCache.set(sid, { sessionId: sid, sessionUri, session: sess, published: true });
-        log({ event: 'host-session-resumed', hostId, sessionId: sid, sessionUri });
-        return { ok: true, sessionId: sid, sessionUri, resumed: true };
+        const entry = await resumeManagedSession(sid, { publish: true });
+        log({ event: 'host-session-resumed', hostId, sessionId: sid, sessionUri: entry.sessionUri });
+        return { ok: true, sessionId: sid, sessionUri: entry.sessionUri, resumed: true };
       }
       if (req.op === 'session.close') {
         const sid = typeof req.sessionId === 'string' ? req.sessionId.trim() : '';

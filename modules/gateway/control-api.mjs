@@ -1502,7 +1502,10 @@ export function createControlPlane({
             if (migrating && !alreadyTransferredToTarget) {
               const sourceHostRec = sourceHostId ? store.getHost(sourceHostId) : null;
               if (params.skipStateTransfer === true) {
-                if (sourceHostRec && sess.metadata?.hostSuspended !== true) {
+                if (sess.metadata?.hostSuspended !== true) {
+                  if (!sourceHostRec) {
+                    throw new StateStoreError('host-suspend-failed', `Source AHP Host "${sourceHostId || 'unknown'}" has not confirmed suspension and is unavailable for skipStateTransfer migration`);
+                  }
                   assertMachineAuthorized(sourceHostRec.machineId, actor, admin);
                   const srcCtrl = typeof sourceHostRec.metadata?.controlService === 'string' && sourceHostRec.metadata.controlService.trim()
                     ? sourceHostRec.metadata.controlService.trim()
