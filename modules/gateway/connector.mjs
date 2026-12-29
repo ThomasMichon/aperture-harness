@@ -665,7 +665,7 @@ export function createGatewayConnector({
 
     async registerProvider({ service, role, generation = 1, capabilities = [], metadata = {}, onStream, beforeRegister = null }) {
       assertValidName(service, 'service');
-      assertValidRole(role);
+      assertValidRole(role, service);
       if (typeof onStream !== 'function') throw new Error('registerProvider requires onStream handler');
       const key = `${service}:${role}:${generation}:${randomUUID().slice(0, 8)}`;
       const entry = {

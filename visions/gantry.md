@@ -42,6 +42,8 @@ Compute provisioning spans three friction tiers—keeping routine container chur
 | **Tier C — Guided Programmatic Wrapper** | High-friction cloud VMs (such as enterprise virtual workstations requiring interactive browser sign-in, MFA, and initial OS bootstrap). | Encapsulated in a programmatic wrapper: the agent initiates the operation, hands the operator **only** the irreducible interactive login/bootstrap prompts, and automatically receives the provisioned machine handle to finish onboarding and Blueprint registration. |
 
 - **Record cloud creation intent before spending (Tier B & C):** Before invoking any billable cloud provider create call, Gateway durably records the authorized creation attempt, budget/quota scope, expiry, and provider correlation ID. If the wrapper crashes, restarts, or is abandoned mid-provision, Gateway reconciles against the provider before retrying (preventing duplicate billable VMs), resumes enrollment if healthy, applies preauthorized cleanup to positively identified unused provisional VMs, or surfaces one actionable billing exception (noting that a stopped VM is not necessarily zero-cost). Neither stale Blueprint state nor an orphaned provisional VM ever blocks Gateway startup or operator-directed repair.
+- **Gate spend on a known estimate:** When neither the request nor the profile supplies a valid estimate, Gateway returns a Steering Card instead of reserving zero cost. Interactive authorization cannot create compute after the intent expires.
+- **Keep provider routing bound to the resource:** Reconciliation, continuation, and cleanup use the original provider machine and driver role. Profile edits affect new attempts, not existing intents or instances.
 
 ## Declarative fleet reconciliation & safe container cutover
 

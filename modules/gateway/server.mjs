@@ -369,15 +369,13 @@ export function createGatewayHub({
 
   const effectiveGetComputeDriver = typeof getComputeDriver === 'function'
     ? getComputeDriver
-    : (profileId, { actor = null, providerMachineId = null } = {}) => {
+    : (profileId, { actor = null, providerMachineId = null, driverRole = null } = {}) => {
       if (!activeComputePoolStore || !profileId) return null;
-      const profile = activeComputePoolStore.getProfile(profileId);
-      if (!profile) return null;
-      // Require exact configured driver role; never fall back to a wildcard role that could route
-      // Codespaces requests to Podman or vice versa!
-      const driverRole = profile.driver || profile.engine;
-      if (!driverRole) return null;
-      const candidates = listProviders({ service: 'compute-driver', role: driverRole })
+      const profile = driverRole ? null : activeComputePoolStore.getProfile(profileId);
+      // A stored role takes precedence over the current profile.
+      const role = driverRole || profile?.driver || profile?.engine;
+      if (!role) return null;
+      const candidates = listProviders({ service: 'compute-driver', role })
         .filter(p => isProviderMachineAllowedForActor(p.machineId, actor));
       const liveProv = providerMachineId
         ? candidates.find(p => p.machineId === providerMachineId) || null
@@ -395,6 +393,7 @@ export function createGatewayHub({
       };
       return {
         providerMachineId: liveProv.machineId,
+        driverRole: liveProv.role,
         create: (req) => callComputeDriverProvider({ ...callOpts, payload: { op: 'compute.create', ...req } }),
         lookupByCorrelation: (req) => callComputeDriverProvider({ ...callOpts, payload: { op: 'compute.lookup', ...req } }),
         resumeInteractive: (req) => callComputeDriverProvider({ ...callOpts, payload: { op: 'compute.resume', ...req } }),
@@ -414,30 +413,26 @@ export function createGatewayHub({
     computeReconcileInFlight = true;
     const profileIds = [...new Set(pending.map(i => i.profileId))];
     Promise.allSettled(profileIds.map(async (pid) => {
-      const drv = effectiveGetComputeDriver(pid);
-      if (!drv || typeof drv.lookupByCorrelation !== 'function') return;
+      const resolveIntentDriver = intent => effectiveGetComputeDriver(pid, {
+        providerMachineId: intent.providerMachineId || null,
+        driverRole: intent.driverRole || null,
+      });
       await activeComputePoolStore.reconcileProvisionalIntents({
         profileId: pid,
         lookupByCorrelation: (req) => {
-          const targetDrv = req?.intent?.providerMachineId
-            ? effectiveGetComputeDriver(pid, { providerMachineId: req.intent.providerMachineId })
-            : drv;
-          if (!targetDrv || typeof targetDrv.lookupByCorrelation !== 'function') {
-            throw new Error(`Creating compute provider "${req?.intent?.providerMachineId}" is currently unavailable`);
+          const targetDrv = resolveIntentDriver(req.intent);
+          if (typeof targetDrv?.lookupByCorrelation !== 'function') {
+            throw new Error(`Creating compute provider for intent "${req.intent.intentId}" is currently unavailable`);
           }
           return targetDrv.lookupByCorrelation(req);
         },
-        deleteProvisional: typeof drv.deleteProvisional === 'function'
-          ? (req) => {
-              const targetDrv = req?.intent?.providerMachineId
-                ? effectiveGetComputeDriver(pid, { providerMachineId: req.intent.providerMachineId })
-                : drv;
-              if (!targetDrv || typeof targetDrv.deleteProvisional !== 'function') {
-                throw new Error(`Creating compute provider "${req?.intent?.providerMachineId}" is currently unavailable for cleanup`);
-              }
-              return targetDrv.deleteProvisional(req);
-            }
-          : null,
+        deleteProvisional: (req) => {
+          const targetDrv = resolveIntentDriver(req.intent);
+          if (typeof targetDrv?.deleteProvisional !== 'function') {
+            throw new Error(`Creating compute provider for intent "${req.intent.intentId}" is currently unavailable for cleanup`);
+          }
+          return targetDrv.deleteProvisional(req);
+        },
       });
     })).catch(() => {}).finally(() => { computeReconcileInFlight = false; });
   }
@@ -783,7 +778,7 @@ export function createGatewayHub({
         if (msg.op === 'register') {
           try {
             const service = assertValidName(msg.service, 'service');
-            const role = assertValidRole(msg.role);
+            const role = assertValidRole(msg.role, service);
             if ((service === GATEWAY_STATE_SERVICE || service === GATEWAY_CONTROL_SERVICE) && role === 'authority') {
               throw new Error(`Service "${service}" role "authority" is reserved by the Gateway Hub`);
             }

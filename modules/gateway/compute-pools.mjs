@@ -218,6 +218,18 @@ export function openComputePoolStore(dbPath = ':memory:', {
     }
   }
 
+  function transaction(write) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = write();
+      db.exec('COMMIT');
+      return result;
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
   // --- Profiles & Quotas ---
 
   function upsertProfile(input) {
@@ -249,8 +261,11 @@ export function openComputePoolStore(dbPath = ':memory:', {
       quota: {
         maxActive: Number.isInteger(input.quota?.maxActive) ? input.quota.maxActive : (prev.quota?.maxActive ?? 4),
         budgetLimitUsd: Number.isFinite(Number(input.quota?.budgetLimitUsd)) ? Number(input.quota.budgetLimitUsd) : (prev.quota?.budgetLimitUsd ?? 100),
+        defaultEstimatedCostUsd: input.quota?.defaultEstimatedCostUsd,
       },
-      permissionGrant: input.permissionGrant !== undefined ? Boolean(input.permissionGrant) : Boolean(prev.permissionGrant ?? (tier === 'A')),
+      permissionGrant: input.permissionGrant !== undefined
+        ? Boolean(input.permissionGrant)
+        : tier === 'B' && prev.tier !== 'B' ? false : Boolean(prev.permissionGrant ?? (tier === 'A')),
       cleanupPreauthorized: input.cleanupPreauthorized !== undefined ? Boolean(input.cleanupPreauthorized) : Boolean(prev.cleanupPreauthorized ?? false),
       updatedAt: nowIso,
     });
@@ -324,6 +339,14 @@ export function openComputePoolStore(dbPath = ':memory:', {
         : (Array.isArray(prevDoc.activeProcesses) ? prevDoc.activeProcesses : []),
       updatedAt: nowIso,
     });
+    if (existing && (
+      (doc.providerHandle || null) !== (prevDoc.providerHandle || null)
+      || (doc.metadata?.providerMachineId || null) !== (prevDoc.metadata?.providerMachineId || null)
+      || (doc.providerMachineId || null) !== (prevDoc.providerMachineId || null)
+      || (doc.metadata?.driverRole || null) !== (prevDoc.metadata?.driverRole || null)
+    )) {
+      throw makeError('conflict', `Cannot mutate provider identity on existing compute instance "${instanceId}"`);
+    }
     db.prepare(`
       INSERT INTO compute_instances (instance_id, profile_id, engine, trust_scope, data_scope, credential_scope, mode, incarnation, status, doc_json, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -407,6 +430,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
   const inFlightCreations = new Map(); // scopedIdemKey -> { profileId, trustScope, dataScope, credentialScope, promise }
   const inFlightResumes = new Map(); // `${actor}\0${intentId}` -> Promise<result>
   const liveCreateIntentCounts = new Map(); // intentId -> refCount while driver.create/resumeInteractive runs
+  const inProcessCommandeeringLeases = new Map(); // leaseId -> Promise<result>
   const inProcessReleasingLeases = new Set(); // leaseIds currently stopping PIDs in this process
 
   function acquireLiveIntentGuard(intentId) {
@@ -427,8 +451,8 @@ export function openComputePoolStore(dbPath = ':memory:', {
     const doc = { ...intent, updatedAt: nowIso };
     const placeholders = allowed.map(() => '?').join(', ');
     const res = db.prepare(
-      `UPDATE compute_intents SET status = ?, doc_json = ?, updated_at = ? WHERE intent_id = ? AND status IN (${placeholders})`,
-    ).run(doc.status, JSON.stringify(doc), nowIso, doc.intentId, ...allowed);
+      `UPDATE compute_intents SET status = ?, provider_handle = ?, doc_json = ?, updated_at = ? WHERE intent_id = ? AND status IN (${placeholders})`,
+    ).run(doc.status, doc.providerHandle || null, JSON.stringify(doc), nowIso, doc.intentId, ...allowed);
     if (!res || Number(res.changes || 0) === 0) return null;
     return doc;
   }
@@ -442,6 +466,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
     const effTrust = String(opts.trustScope || profile.trustScope || 'default').trim().toLowerCase();
     const effData = String(opts.dataScope || profile.dataScope || 'default').trim().toLowerCase();
     const effCred = String(opts.credentialScope || profile.credentialScope || 'default').trim().toLowerCase();
+    if (opts.resumeToken) return provisionComputeInternal(opts, profile, safeActor, rawIdemKey, scopedIdemKey);
     if (scopedIdemKey && inFlightCreations.has(scopedIdemKey)) {
       const inflight = inFlightCreations.get(scopedIdemKey);
       if (
@@ -469,15 +494,59 @@ export function openComputePoolStore(dbPath = ':memory:', {
     return run;
   }
 
-  function applyInteractiveResumeResult({ intent, resRes, profile, tier, effTrust, effData, effCred, providerMachineId = null }) {
+  function finalizeProvisionedInstance(intent, profile, result, { allowedStatuses = null } = {}) {
+    const instanceId = result.instanceId || `comp-${intent.correlationId}`;
+    const providerHandle = result.providerHandle || result.instanceId || intent.providerHandle || null;
+    const ready = { ...intent, status: 'ready', providerHandle, instanceId };
+    return transaction(() => {
+      const done = allowedStatuses
+        ? saveIntentIfStatusIn({ ...ready, reconciledAt: currentIso() }, allowedStatuses)
+        : saveIntent(ready);
+      if (!done) return null;
+      const instance = registerInstance({
+        instanceId,
+        profileId: intent.profileId,
+        engine: intent.engine || profile?.engine || 'cloud-vm',
+        imageDigest: result.imageDigest || profile?.imageDigest || null,
+        trustScope: intent.trustScope || 'default',
+        dataScope: intent.dataScope || 'default',
+        credentialScope: intent.credentialScope || 'default',
+        status: 'running',
+        providerHandle,
+        correlationId: intent.correlationId,
+        metadata: {
+          ...(result.metadata || {}),
+          providerMachineId: intent.providerMachineId || null,
+          driverRole: intent.driverRole || profile?.driver || profile?.engine || null,
+        },
+      });
+      return { intent: done, instance };
+    });
+  }
+
+  function replayIntent(intent) {
+    return {
+      status: intent.status,
+      tier: intent.tier,
+      deduplicated: true,
+      intent,
+      instance: intent.instanceId ? getInstance(intent.instanceId) : null,
+      ...(intent.status === 'awaiting-interactive' ? {
+        interactivePrompt: intent.interactivePrompt,
+        resumeToken: intent.resumeToken,
+      } : {}),
+    };
+  }
+
+  function applyInteractiveResumeResult({ intent, resRes, profile }) {
     if (!resRes || typeof resRes !== 'object') return null;
+    const { tier } = intent;
     const explicitStatus = typeof resRes.status === 'string' ? resRes.status.trim().toLowerCase() : null;
     if (explicitStatus === 'awaiting-interactive') {
       const updated = saveIntent({
         ...intent,
         status: 'awaiting-interactive',
         providerHandle: resRes.providerHandle ?? intent.providerHandle ?? null,
-        ...(providerMachineId || intent.providerMachineId ? { providerMachineId: providerMachineId || intent.providerMachineId } : {}),
         interactivePrompt: resRes.interactivePrompt || intent.interactivePrompt || 'Complete interactive sign-in / MFA to finish VM enrollment',
         resumeToken: resRes.resumeToken || intent.resumeToken,
       });
@@ -489,45 +558,21 @@ export function openComputePoolStore(dbPath = ':memory:', {
         resumeToken: updated.resumeToken,
       };
     }
-    const isReady = explicitStatus === 'ready' || explicitStatus === 'running'
-      || (explicitStatus === null && Boolean(resRes.instanceId || resRes.providerHandle));
+    const isReady = Boolean(resRes.instanceId || resRes.providerHandle)
+      && (explicitStatus === null || explicitStatus === 'ready' || explicitStatus === 'running');
     if (!isReady) return null;
-    const inst = registerInstance({
-      instanceId: resRes.instanceId || `comp-${intent.correlationId}`,
-      profileId: profile.profileId,
-      engine: profile.engine,
-      imageDigest: resRes.imageDigest || profile.imageDigest || null,
-      trustScope: effTrust,
-      dataScope: effData,
-      credentialScope: effCred,
-      status: 'running',
-      providerHandle: resRes.providerHandle || resRes.instanceId || null,
-      correlationId: intent.correlationId,
-      metadata: {
-        ...(resRes.metadata || {}),
-        ...((providerMachineId || intent.providerMachineId) ? { providerMachineId: providerMachineId || intent.providerMachineId } : {}),
-      },
-    });
-    const done = saveIntent({
-      ...intent,
-      status: 'ready',
-      providerHandle: resRes.providerHandle || inst.instanceId,
-      ...(providerMachineId || intent.providerMachineId ? { providerMachineId: providerMachineId || intent.providerMachineId } : {}),
-      instanceId: inst.instanceId,
-    });
-    emit('compute.provisioned', { tier, profileId: profile.profileId, instanceId: inst.instanceId, intentId: done.intentId });
-    return { status: 'ready', tier, intent: done, instance: inst };
+    const done = finalizeProvisionedInstance(intent, profile, resRes);
+    emit('compute.provisioned', { tier, profileId: profile.profileId, instanceId: done.instance.instanceId, intentId: intent.intentId });
+    return { status: 'ready', tier, ...done };
   }
 
   async function provisionComputeInternal({
-    profileId,
-    idempotencyKey = null,
     resumeToken = null,
-    estimatedCostUsd = 0,
+    estimatedCostUsd,
     ttlSec = 3600,
     operatorGrant = false,
     driver = null,
-    actor = 'agent',
+    resolveDriver = null,
     trustScope = null,
     dataScope = null,
     credentialScope = null,
@@ -536,7 +581,12 @@ export function openComputePoolStore(dbPath = ':memory:', {
     const effTrust = String(trustScope || profile.trustScope || 'default').trim().toLowerCase();
     const effData = String(dataScope || profile.dataScope || 'default').trim().toLowerCase();
     const effCred = String(credentialScope || profile.credentialScope || 'default').trim().toLowerCase();
-    const driverMachineId = driver?.providerMachineId || null;
+    const getDriver = intent => {
+      const selected = resolveDriver ? resolveDriver(intent) : driver;
+      if (intent?.providerMachineId && selected?.providerMachineId !== intent.providerMachineId) return null;
+      if (intent?.driverRole && selected?.driverRole && selected.driverRole !== intent.driverRole) return null;
+      return selected;
+    };
 
     // Resolve interactive continuation by resumeToken independently of whether an idempotencyKey was
     // supplied (rejecting conflicting token/key pairs so a continuation can never create a duplicate VM!).
@@ -568,63 +618,45 @@ export function openComputePoolStore(dbPath = ':memory:', {
         ) {
           throw makeError('conflict', 'resumeToken scope does not match requested trust/data/credential scopes');
         }
-        if (matchingByToken.status === 'ready') {
-          return {
-            status: 'ready',
-            deduplicated: true,
-            tier,
-            intent: matchingByToken,
-            instance: matchingByToken.instanceId ? getInstance(matchingByToken.instanceId) : null,
-          };
-        }
+        const resumeDriver = getDriver(matchingByToken);
+        if (matchingByToken.status === 'ready') return replayIntent(matchingByToken);
         if (matchingByToken.status !== 'awaiting-interactive') {
           throw makeError('conflict', `Compute intent "${matchingByToken.intentId}" is "${matchingByToken.status}" and can no longer be resumed`);
         }
-        if (driver && typeof driver.resumeInteractive === 'function') {
+        if (Date.parse(matchingByToken.expiresAt) <= nowMs()) {
+          throw makeError('expired', `Compute intent "${matchingByToken.intentId}" has expired and can no longer be resumed`);
+        }
+        if (typeof resumeDriver?.resumeInteractive === 'function') {
           const resumeKey = `${safeActor}\0${matchingByToken.intentId}`;
           if (inFlightResumes.has(resumeKey)) {
             const shared = await inFlightResumes.get(resumeKey);
             return { ...shared, deduplicated: true };
           }
-          const resumePromise = (async () => {
-            acquireLiveIntentGuard(matchingByToken.intentId);
-            let resRes;
+          acquireLiveIntentGuard(matchingByToken.intentId);
+          const resumePromise = Promise.resolve().then(async () => {
             try {
-              resRes = await driver.resumeInteractive({ intent: matchingByToken, resumeToken: tokStr, profile });
+              if (Date.parse(matchingByToken.expiresAt) <= nowMs()) {
+                throw makeError('expired', `Compute intent "${matchingByToken.intentId}" has expired and can no longer be resumed`);
+              }
+              const resRes = await resumeDriver.resumeInteractive({
+                intent: matchingByToken,
+                resumeToken: tokStr,
+                profile: {
+                  ...profile,
+                  tier: matchingByToken.tier,
+                  engine: matchingByToken.engine || profile.engine,
+                  driver: matchingByToken.driverRole || profile.driver,
+                },
+              });
+              return applyInteractiveResumeResult({ intent: matchingByToken, resRes, profile }) || replayIntent(matchingByToken);
             } finally {
               releaseLiveIntentGuard(matchingByToken.intentId);
             }
-            const handled = applyInteractiveResumeResult({
-              intent: matchingByToken,
-              resRes,
-              profile,
-              tier,
-              effTrust,
-              effData,
-              effCred,
-              providerMachineId: driverMachineId || matchingByToken.providerMachineId || null,
-            });
-            if (handled) return handled;
-            return {
-              status: 'awaiting-interactive',
-              deduplicated: true,
-              tier,
-              intent: matchingByToken,
-              interactivePrompt: matchingByToken.interactivePrompt,
-              resumeToken: matchingByToken.resumeToken,
-            };
-          })().finally(() => { inFlightResumes.delete(resumeKey); });
+          }).finally(() => { inFlightResumes.delete(resumeKey); });
           inFlightResumes.set(resumeKey, resumePromise);
           return await resumePromise;
         }
-        return {
-          status: 'awaiting-interactive',
-          deduplicated: true,
-          tier,
-          intent: matchingByToken,
-          interactivePrompt: matchingByToken.interactivePrompt,
-          resumeToken: matchingByToken.resumeToken,
-        };
+        return replayIntent(matchingByToken);
       }
     }
 
@@ -645,108 +677,31 @@ export function openComputePoolStore(dbPath = ':memory:', {
         ) {
           throw makeError('conflict', `idempotencyKey "${rawIdemKey}" was already used with a different profile or trust/data/credential scope`);
         }
-        // Interactive continuation when caller supplies matching resumeToken + driver.resumeInteractive!
-        if (
-          existingIntent.status === 'awaiting-interactive'
-          && resumeToken
-          && existingIntent.resumeToken === String(resumeToken)
-          && driver
-          && typeof driver.resumeInteractive === 'function'
-        ) {
-          const resumeKey = `${safeActor}\0${existingIntent.intentId}`;
-          if (inFlightResumes.has(resumeKey)) {
-            const shared = await inFlightResumes.get(resumeKey);
-            return { ...shared, deduplicated: true };
-          }
-          const resumePromise = (async () => {
-            acquireLiveIntentGuard(existingIntent.intentId);
-            let resRes;
-            try {
-              resRes = await driver.resumeInteractive({ intent: existingIntent, resumeToken: String(resumeToken), profile });
-            } finally {
-              releaseLiveIntentGuard(existingIntent.intentId);
-            }
-            const handled = applyInteractiveResumeResult({
-              intent: existingIntent,
-              resRes,
-              profile,
-              tier,
-              effTrust,
-              effData,
-              effCred,
-              providerMachineId: driverMachineId,
-            });
-            if (handled) return handled;
-            return {
-              status: 'awaiting-interactive',
-              deduplicated: true,
-              tier,
-              intent: existingIntent,
-              interactivePrompt: existingIntent.interactivePrompt,
-              resumeToken: existingIntent.resumeToken,
-            };
-          })().finally(() => { inFlightResumes.delete(resumeKey); });
-          inFlightResumes.set(resumeKey, resumePromise);
-          return await resumePromise;
-        }
+        const retryDriver = getDriver(existingIntent);
+        if (isLiveIntentGuarded(existingIntent.intentId)) return replayIntent(existingIntent);
         // Correlation-based reconciliation on retry for pending-create / awaiting-interactive intents!
         if (
           (existingIntent.status === 'pending-create' || existingIntent.status === 'awaiting-interactive')
-          && driver
-          && typeof driver.lookupByCorrelation === 'function'
+          && typeof retryDriver?.lookupByCorrelation === 'function'
         ) {
           acquireLiveIntentGuard(existingIntent.intentId);
           let found;
           try {
-            found = await driver.lookupByCorrelation({ correlationId: existingIntent.correlationId, intent: existingIntent });
+            found = await retryDriver.lookupByCorrelation({ correlationId: existingIntent.correlationId, intent: existingIntent });
           } finally {
             releaseLiveIntentGuard(existingIntent.intentId);
           }
+          const refreshedRow = db.prepare('SELECT doc_json FROM compute_intents WHERE intent_id = ?').get(existingIntent.intentId);
+          if (isLiveIntentGuarded(existingIntent.intentId) || refreshedRow?.doc_json !== existingRow.doc_json) {
+            return replayIntent(refreshedRow ? JSON.parse(String(refreshedRow.doc_json)) : existingIntent);
+          }
           if (found && found.exists !== false && found.state === 'running' && found.unused !== true) {
-            const candidateInstanceId = found.instanceId || `comp-${existingIntent.correlationId}`;
-            const adoptedProviderMachineId = existingIntent.providerMachineId || driverMachineId || null;
-            // Atomically claim the still-provisional intent AND register the instance inside one SQLite TX so
-            // retry adoption can NEVER overwrite a cleanup claim or leave an orphaned ready intent/instance!
-            let done = null;
-            let inst = null;
-            db.exec('BEGIN IMMEDIATE');
-            try {
-              done = saveIntentIfStatusIn({
-                ...existingIntent,
-                status: 'ready',
-                providerHandle: found.providerHandle || candidateInstanceId,
-                ...(adoptedProviderMachineId ? { providerMachineId: adoptedProviderMachineId } : {}),
-                instanceId: candidateInstanceId,
-                reconciledAt: currentIso(),
-              }, ['pending-create', 'awaiting-interactive']);
-              if (done) {
-                inst = registerInstance({
-                  instanceId: candidateInstanceId,
-                  profileId: profile.profileId,
-                  engine: profile.engine,
-                  imageDigest: found.imageDigest || profile.imageDigest || null,
-                  trustScope: effTrust,
-                  dataScope: effData,
-                  credentialScope: effCred,
-                  status: 'running',
-                  providerHandle: found.providerHandle || found.instanceId,
-                  correlationId: existingIntent.correlationId,
-                  metadata: {
-                    ...(found.metadata || {}),
-                    ...(adoptedProviderMachineId ? { providerMachineId: adoptedProviderMachineId } : {}),
-                  },
-                });
-              }
-              db.exec('COMMIT');
-            } catch (txErr) {
-              db.exec('ROLLBACK');
-              throw txErr;
-            }
-            if (done && inst) {
-              return { status: 'ready', deduplicated: true, tier, intent: done, instance: inst };
-            }
-            const refreshedRow = db.prepare('SELECT doc_json FROM compute_intents WHERE intent_id = ?').get(existingIntent.intentId);
-            if (refreshedRow) Object.assign(existingIntent, JSON.parse(String(refreshedRow.doc_json)));
+            const done = finalizeProvisionedInstance(existingIntent, profile, found, {
+              allowedStatuses: ['pending-create', 'awaiting-interactive'],
+            });
+            if (done) return { status: 'ready', deduplicated: true, tier: existingIntent.tier, ...done };
+            const currentRow = db.prepare('SELECT doc_json FROM compute_intents WHERE intent_id = ?').get(existingIntent.intentId);
+            if (currentRow) return replayIntent(JSON.parse(String(currentRow.doc_json)));
           }
           if (!found || found.exists === false) {
             const isExpiredInteractive = existingIntent.status === 'awaiting-interactive' && Date.parse(existingIntent.expiresAt) <= nowMs();
@@ -757,15 +712,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
           }
         }
         // Allow retry creation ONLY after confirmed absence; otherwise replay the existing intent!
-        if (existingIntent.status !== 'confirmed-absent') {
-          return {
-            status: existingIntent.status,
-            deduplicated: true,
-            tier,
-            intent: existingIntent,
-            instance: existingIntent.instanceId ? getInstance(existingIntent.instanceId) : null,
-          };
-        }
+        if (existingIntent.status !== 'confirmed-absent') return replayIntent(existingIntent);
         // Clear old confirmed-absent idempotency key in BOTH SQL column and doc_json so the fresh creation attempt can safely own it.
         const clearedDoc = { ...existingIntent, idempotencyKey: null, updatedAt: currentIso() };
         db.prepare('UPDATE compute_intents SET idempotency_key = NULL, doc_json = ?, updated_at = ? WHERE intent_id = ?')
@@ -773,16 +720,23 @@ export function openComputePoolStore(dbPath = ':memory:', {
       }
     }
 
+    const getBinding = selectedDriver => ({
+      engine: profile.engine,
+      driverRole: selectedDriver?.driverRole || profile.driver || profile.engine,
+      providerMachineId: selectedDriver?.providerMachineId || null,
+    });
+
     // Tier A: 1-call autonomous provisioning (requires a usable creation driver; persists idempotency key & providerMachineId!).
     if (tier === 'A') {
-      if (!driver || typeof driver.create !== 'function') {
+      const selectedDriver = getDriver(null);
+      if (typeof selectedDriver?.create !== 'function') {
         throw makeError('driver-unavailable', `No compute driver supplied for Tier A profile "${profile.profileId}"`);
       }
       const intentId = `cint-${randomUUID().slice(0, 12)}`;
       const correlationId = `corr-${randomUUID().slice(0, 12)}`;
       const createdAt = currentIso();
       const expiresAt = new Date(nowMs() + Math.max(60, Number(ttlSec || 3600)) * 1000).toISOString();
-      const preIntent = scopedIdemKey ? saveIntent({
+      const preIntent = saveIntent({
         schemaVersion: COMPUTE_POOL_SCHEMA_VERSION,
         intentId,
         idempotencyKey: scopedIdemKey,
@@ -794,18 +748,18 @@ export function openComputePoolStore(dbPath = ':memory:', {
         expiresAt,
         status: 'pending-create',
         providerHandle: null,
-        ...(driverMachineId ? { providerMachineId: driverMachineId } : {}),
+        ...getBinding(selectedDriver),
         instanceId: null,
         trustScope: effTrust,
         dataScope: effData,
         credentialScope: effCred,
         cleanupPreauthorized: Boolean(profile.cleanupPreauthorized),
         createdAt,
-      }) : null;
+      });
       acquireLiveIntentGuard(intentId);
       let createdMeta;
       try {
-        createdMeta = await driver.create({ profile, correlationId, trustScope: effTrust, dataScope: effData, credentialScope: effCred });
+        createdMeta = await selectedDriver.create({ profile, correlationId, trustScope: effTrust, dataScope: effData, credentialScope: effCred });
       } finally {
         releaseLiveIntentGuard(intentId);
       }
@@ -816,31 +770,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
       if (explicitTierAStatus && explicitTierAStatus !== 'running' && explicitTierAStatus !== 'ready') {
         throw makeError('driver-failed', `Tier A driver for "${profile.profileId}" returned non-ready status "${explicitTierAStatus}"`);
       }
-      const instance = registerInstance({
-        instanceId: createdMeta.instanceId || `tierA-${randomUUID().slice(0, 10)}`,
-        profileId: profile.profileId,
-        engine: profile.engine,
-        imageDigest: createdMeta.imageDigest || profile.imageDigest || null,
-        trustScope: effTrust,
-        dataScope: effData,
-        credentialScope: effCred,
-        status: 'running',
-        providerHandle: createdMeta.providerHandle || createdMeta.instanceId || null,
-        correlationId,
-        metadata: {
-          ...(createdMeta.metadata || {}),
-          ...(driverMachineId ? { providerMachineId: driverMachineId } : {}),
-        },
-      });
-      if (preIntent) {
-        saveIntent({
-          ...preIntent,
-          status: 'ready',
-          providerHandle: createdMeta.providerHandle || instance.instanceId,
-          ...(driverMachineId ? { providerMachineId: driverMachineId } : {}),
-          instanceId: instance.instanceId,
-        });
-      }
+      const { instance } = finalizeProvisionedInstance(preIntent, profile, createdMeta);
       emit('compute.provisioned', { tier: 'A', profileId: profile.profileId, instanceId: instance.instanceId });
       return { status: 'ready', tier: 'A', instance };
     }
@@ -849,11 +779,29 @@ export function openComputePoolStore(dbPath = ':memory:', {
     // and operator permission grant AND reserve the pre-spend intent inside BEGIN IMMEDIATE BEFORE calling driver!
     const maxActive = Number(profile.quota?.maxActive ?? 4);
     const budgetLimitUsd = Number(profile.quota?.budgetLimitUsd ?? 100);
-    const rawCost = (estimatedCostUsd === undefined || estimatedCostUsd === null || estimatedCostUsd === '') ? 0 : Number(estimatedCostUsd);
-    if (!Number.isFinite(rawCost) || rawCost < 0) {
-      throw makeError('invalid-input', `Invalid estimatedCostUsd "${String(estimatedCostUsd)}": expected a finite non-negative number`);
+    let cost;
+    if (estimatedCostUsd === undefined || estimatedCostUsd === null || estimatedCostUsd === '') {
+      cost = [profile.quota?.defaultEstimatedCostUsd, profile.estimatedCostUsd]
+        .find(value => Number.isFinite(value) && value >= 0);
+      if (cost === undefined) {
+        return {
+          status: 'steering-required',
+          tier,
+          reason: 'cost-estimate-required',
+          steeringCard: {
+            title: `Cost estimate required for ${profile.profileId}`,
+            profileId: profile.profileId,
+            summary: `Supply a cost estimate before provisioning billable Tier ${tier} compute.`,
+          },
+        };
+      }
+    } else {
+      cost = typeof estimatedCostUsd === 'number' || (typeof estimatedCostUsd === 'string' && estimatedCostUsd.trim())
+        ? Number(estimatedCostUsd) : NaN;
+      if (!Number.isFinite(cost) || cost < 0) {
+        throw makeError('invalid-input', `Invalid estimatedCostUsd "${String(estimatedCostUsd)}": expected a finite non-negative number`);
+      }
     }
-    const cost = rawCost;
 
     if (tier === 'B' && !profile.permissionGrant && operatorGrant !== true) {
       return {
@@ -869,7 +817,8 @@ export function openComputePoolStore(dbPath = ':memory:', {
     }
 
     // Validate compute driver availability BEFORE reserving quota/budget so missing drivers never leak reservations!
-    if (!driver || typeof driver.create !== 'function') {
+    const selectedDriver = getDriver(null);
+    if (typeof selectedDriver?.create !== 'function') {
       throw makeError('driver-unavailable', `No compute driver supplied for Tier ${tier} profile "${profile.profileId}"`);
     }
 
@@ -923,7 +872,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
           expiresAt,
           status: 'pending-create',
           providerHandle: null,
-          ...(driverMachineId ? { providerMachineId: driverMachineId } : {}),
+          ...getBinding(selectedDriver),
           instanceId: null,
           trustScope: effTrust,
           dataScope: effData,
@@ -945,7 +894,7 @@ export function openComputePoolStore(dbPath = ':memory:', {
     acquireLiveIntentGuard(intentId);
     let createRes;
     try {
-      createRes = await driver.create({
+      createRes = await selectedDriver.create({
         intentId,
         correlationId,
         profile,
@@ -999,30 +948,9 @@ export function openComputePoolStore(dbPath = ':memory:', {
       throw makeError('driver-failed', `Compute driver for "${profile.profileId}" returned neither instanceId nor providerHandle; provisional intent "${intentId}" remains reconcilable`);
     }
 
-    const instance = registerInstance({
-      instanceId: createRes.instanceId || `comp-${randomUUID().slice(0, 10)}`,
-      profileId: profile.profileId,
-      engine: profile.engine,
-      imageDigest: createRes.imageDigest || profile.imageDigest || null,
-      trustScope: effTrust,
-      dataScope: effData,
-      credentialScope: effCred,
-      status: 'running',
-      providerHandle: createRes.providerHandle || null,
-      correlationId,
-      metadata: {
-        ...(createRes.metadata || {}),
-        ...(driverMachineId ? { providerMachineId: driverMachineId } : {}),
-      },
-    });
-    const finalized = saveIntent({
-      ...preIntent,
-      status: 'ready',
-      providerHandle: createRes?.providerHandle || instance.instanceId,
-      instanceId: instance.instanceId,
-    });
-    emit('compute.provisioned', { tier, profileId: profile.profileId, instanceId: instance.instanceId, intentId });
-    return { status: 'ready', tier, intent: finalized, instance };
+    const done = finalizeProvisionedInstance(preIntent, profile, createRes);
+    emit('compute.provisioned', { tier, profileId: profile.profileId, instanceId: done.instance.instanceId, intentId });
+    return { status: 'ready', tier, ...done };
   }
 
   /**
@@ -1081,44 +1009,19 @@ export function openComputePoolStore(dbPath = ':memory:', {
 
       const healthyAndUsable = intent.status !== 'billing-exception' && intent.status !== 'cleaning-up' && found.state === 'running' && !expired && found.unused !== true;
       if (healthyAndUsable) {
-        const candidateInstanceId = found.instanceId || `comp-${intent.correlationId}`;
-        let done = null;
-        let inst = null;
-        db.exec('BEGIN IMMEDIATE');
         try {
-          done = saveIntentIfStatusIn({
-            ...intent,
-            status: 'ready',
-            providerHandle: found.providerHandle || candidateInstanceId,
-            instanceId: candidateInstanceId,
-            reconciledAt: currentIso(),
-          }, ['pending-create', 'awaiting-interactive']);
-          if (done) {
-            inst = registerInstance({
-              instanceId: candidateInstanceId,
-              profileId: intent.profileId,
-              engine: profile?.engine || 'cloud-vm',
-              trustScope: intent.trustScope || 'default',
-              dataScope: intent.dataScope || 'default',
-              credentialScope: intent.credentialScope || 'default',
-              status: 'running',
-              providerHandle: found.providerHandle || found.instanceId,
-              correlationId: intent.correlationId,
-              metadata: intent.providerMachineId ? { providerMachineId: intent.providerMachineId } : {},
-            });
-          }
-          db.exec('COMMIT');
+          const done = finalizeProvisionedInstance(intent, profile, found, {
+            allowedStatuses: ['pending-create', 'awaiting-interactive'],
+          });
+          if (done) resumed.push(done);
         } catch (txErr) {
-          db.exec('ROLLBACK');
           errors.push({
             intentId: intent.intentId,
             profileId: intent.profileId,
             correlationId: intent.correlationId,
             error: txErr?.message || String(txErr),
           });
-          continue;
         }
-        if (done && inst) resumed.push({ intent: done, instance: inst });
         continue;
       }
 
@@ -1298,40 +1201,40 @@ export function openComputePoolStore(dbPath = ':memory:', {
     }
 
     const scopedLeaseKey = idempotencyKey ? `${safeOwner}\0${String(idempotencyKey).trim()}` : null;
-    if (scopedLeaseKey) {
-      const existingLeaseRow = db.prepare('SELECT * FROM compute_leases WHERE idempotency_key = ?').get(scopedLeaseKey);
-      if (existingLeaseRow) {
-        const existingLease = JSON.parse(String(existingLeaseRow.doc_json));
-        if (existingLeaseRow.instance_id !== instanceId || existingLeaseRow.mode !== 'exclusive') {
-          throw makeError('conflict', `Lease idempotencyKey "${idempotencyKey}" already used for a different instance or mode`);
-        }
-        return { lease: existingLease, instance: inst, deduplicated: true, fencedPriorIncarnation: Math.max(0, Number(existingLease.incarnation || 1) - 1) };
+
+    function activateLease(freshInst, reservation) {
+      const { priorPids, ...lease } = reservation;
+      const nextIncarnation = reservation.incarnation + 1;
+      const nowIso = currentIso();
+      const updatedInst = { ...freshInst, mode: 'exclusive', incarnation: nextIncarnation, activeProcesses: [], updatedAt: nowIso };
+      const leaseDoc = { ...lease, incarnation: nextIncarnation, status: 'active', updatedAt: nowIso };
+      const upd = db.prepare(`
+        UPDATE compute_leases
+        SET incarnation = ?, status = 'active', doc_json = ?, updated_at = ?
+        WHERE lease_id = ? AND status = 'commandeering'
+      `).run(nextIncarnation, JSON.stringify(leaseDoc), nowIso, lease.leaseId);
+      if (Number(upd.changes) === 0) {
+        throw makeError('conflict', `Exclusive lease reservation "${lease.leaseId}" was lost before activation`);
       }
+      db.prepare('UPDATE compute_instances SET mode = ?, incarnation = ?, doc_json = ?, updated_at = ? WHERE instance_id = ?')
+        .run('exclusive', nextIncarnation, JSON.stringify(updatedInst), nowIso, instanceId);
+      return { lease: leaseDoc, instance: updatedInst, fencedPriorIncarnation: reservation.incarnation };
     }
 
-    // Atomically check leases, unsettled custody, and reserve the instance BEFORE stopping prior processes!
-    const leaseId = `lease-ex-${randomUUID().slice(0, 12)}`;
-    const fenceToken = `ft-${randomUUID()}`;
-    let priorPids = [];
-    let reservedInDb = false;
-    let committedImmediate = null;
-    let initialIncarnation = Number(inst.incarnation || 1);
-
-    db.exec('BEGIN IMMEDIATE');
-    try {
+    // Check conflicts and persist the takeover inputs before calling the provider.
+    const reserved = transaction(() => {
       const freshInst = getInstance(instanceId);
       if (!freshInst) throw makeError('not-found', `Compute instance not found: ${instanceId}`);
-      initialIncarnation = Number(freshInst.incarnation || 1);
 
       if (scopedLeaseKey) {
         const existingLeaseRow = db.prepare('SELECT * FROM compute_leases WHERE idempotency_key = ?').get(scopedLeaseKey);
         if (existingLeaseRow) {
           const existingLease = JSON.parse(String(existingLeaseRow.doc_json));
-          if (existingLeaseRow.instance_id !== instanceId || existingLeaseRow.mode !== 'exclusive') {
+          if (existingLeaseRow.instance_id !== instanceId || existingLeaseRow.mode !== 'exclusive' || existingLeaseRow.owner_id !== safeOwner) {
             throw makeError('conflict', `Lease idempotencyKey "${idempotencyKey}" already used for a different instance or mode`);
           }
-          db.exec('COMMIT');
-          return { lease: existingLease, instance: freshInst, deduplicated: true, fencedPriorIncarnation: Math.max(0, Number(existingLease.incarnation || 1) - 1) };
+          if (existingLeaseRow.status === 'commandeering') return { reservation: existingLease };
+          return { result: { lease: existingLease, instance: freshInst, deduplicated: true, fencedPriorIncarnation: Math.max(0, Number(existingLease.incarnation || 1) - 1) } };
         }
       }
 
@@ -1353,133 +1256,82 @@ export function openComputePoolStore(dbPath = ':memory:', {
         );
       }
 
-      priorPids = Array.isArray(freshInst.activeProcesses) ? [...freshInst.activeProcesses] : [];
+      const priorPids = Array.isArray(freshInst.activeProcesses) ? [...freshInst.activeProcesses] : [];
       if (priorPids.length > 0 && typeof stopPriorProcesses !== 'function') {
         throw makeError('prior-processes-active', `Cannot commandeer "${instanceId}": ${priorPids.length} prior process(es) still active and no stopPriorProcesses verifier supplied`);
       }
 
       const nowIso = currentIso();
-      if (priorPids.length === 0) {
-        const nextIncarnation = initialIncarnation + 1;
-        const updatedInst = { ...freshInst, mode: 'exclusive', incarnation: nextIncarnation, activeProcesses: [], updatedAt: nowIso };
-        const leaseDoc = {
-          schemaVersion: COMPUTE_POOL_SCHEMA_VERSION,
-          leaseId,
-          instanceId,
-          mode: 'exclusive',
-          ownerId: safeOwner,
-          threadId: threadId || null,
-          fenceToken,
-          incarnation: nextIncarnation,
-          status: 'active',
-          trackedPids: [],
-          createdAt: nowIso,
-          updatedAt: nowIso,
-        };
-        db.prepare('UPDATE compute_instances SET mode = ?, incarnation = ?, doc_json = ?, updated_at = ? WHERE instance_id = ?')
-          .run('exclusive', nextIncarnation, JSON.stringify(updatedInst), nowIso, instanceId);
-        db.prepare(`
-          INSERT INTO compute_leases (lease_id, instance_id, mode, owner_id, thread_id, idempotency_key, fence_token, incarnation, status, doc_json, created_at, updated_at)
-          VALUES (?, ?, 'exclusive', ?, ?, ?, ?, ?, 'active', ?, ?, ?)
-        `).run(leaseId, instanceId, safeOwner, threadId || null, scopedLeaseKey, fenceToken, nextIncarnation, JSON.stringify(leaseDoc), nowIso, nowIso);
-        committedImmediate = { lease: leaseDoc, instance: updatedInst, fencedPriorIncarnation: nextIncarnation - 1 };
-      } else {
-        const reserveDoc = {
-          schemaVersion: COMPUTE_POOL_SCHEMA_VERSION,
-          leaseId,
-          instanceId,
-          mode: 'exclusive',
-          ownerId: safeOwner,
-          threadId: threadId || null,
-          fenceToken,
-          incarnation: initialIncarnation,
-          status: 'commandeering',
-          trackedPids: [],
-          createdAt: nowIso,
-          updatedAt: nowIso,
-        };
-        db.prepare(`
-          INSERT INTO compute_leases (lease_id, instance_id, mode, owner_id, thread_id, idempotency_key, fence_token, incarnation, status, doc_json, created_at, updated_at)
-          VALUES (?, ?, 'exclusive', ?, ?, NULL, ?, ?, 'commandeering', ?, ?, ?)
-        `).run(leaseId, instanceId, safeOwner, threadId || null, fenceToken, initialIncarnation, JSON.stringify(reserveDoc), nowIso, nowIso);
-        reservedInDb = true;
-      }
-      db.exec('COMMIT');
-    } catch (err) {
-      db.exec('ROLLBACK');
-      throw err;
-    }
-
-    if (committedImmediate) {
-      emit('compute.lease.exclusive', { instanceId, leaseId, incarnation: committedImmediate.instance.incarnation });
-      return committedImmediate;
-    }
-
-    // Stop lingering prior tracked processes while holding the durable 'commandeering' reservation!
-    try {
-      await stopPriorProcesses({ instanceId, pids: priorPids });
-    } catch (stopErr) {
-      if (reservedInDb) {
-        db.prepare("DELETE FROM compute_leases WHERE lease_id = ? AND status = 'commandeering'").run(leaseId);
-      }
-      throw stopErr;
-    }
-
-    // Atomically re-verify reservation, absence of other leases/dirty custody, and incarnation before granting exclusivity!
-    let updatedInst;
-    let leaseDoc;
-    let nextIncarnation;
-    db.exec('BEGIN IMMEDIATE');
-    try {
-      const freshInst = getInstance(instanceId);
-      if (!freshInst) throw makeError('not-found', `Compute instance not found: ${instanceId}`);
-      if (Number(freshInst.incarnation || 1) !== initialIncarnation) {
-        throw makeError('conflict', `Compute instance "${instanceId}" incarnation changed during exclusive takeover`);
-      }
-      const otherLeases = listActiveLeases(instanceId).filter(l => l.leaseId !== leaseId);
-      if (otherLeases.length > 0) {
-        throw makeError('shared-siblings-active', `Cannot finalize exclusive lease on "${instanceId}": competing lease(s) became active`, { activeLeaseIds: otherLeases.map(l => l.leaseId) });
-      }
-      const unsettled = listUnsettledCustody(instanceId).filter(c => c.dirtyState !== 'clean');
-      if (unsettled.length > 0) {
-        throw makeError('unsettled-sibling-custody', `Cannot finalize exclusive lease on "${instanceId}": unsettled dirty custody appeared`, { custodyIds: unsettled.map(c => c.custodyId) });
-      }
-      nextIncarnation = initialIncarnation + 1;
-      const nowIso = currentIso();
-      updatedInst = { ...freshInst, mode: 'exclusive', incarnation: nextIncarnation, activeProcesses: [], updatedAt: nowIso };
-      leaseDoc = {
+      const reservation = {
         schemaVersion: COMPUTE_POOL_SCHEMA_VERSION,
-        leaseId,
+        leaseId: `lease-ex-${randomUUID().slice(0, 12)}`,
         instanceId,
         mode: 'exclusive',
         ownerId: safeOwner,
         threadId: threadId || null,
-        fenceToken,
-        incarnation: nextIncarnation,
-        status: 'active',
+        fenceToken: `ft-${randomUUID()}`,
+        incarnation: Number(freshInst.incarnation || 1),
+        status: 'commandeering',
         trackedPids: [],
+        priorPids,
         createdAt: nowIso,
         updatedAt: nowIso,
       };
-      db.prepare('UPDATE compute_instances SET mode = ?, incarnation = ?, doc_json = ?, updated_at = ? WHERE instance_id = ?')
-        .run('exclusive', nextIncarnation, JSON.stringify(updatedInst), nowIso, instanceId);
-      const upd = db.prepare(`
-        UPDATE compute_leases
-        SET idempotency_key = ?, incarnation = ?, status = 'active', doc_json = ?, updated_at = ?
-        WHERE lease_id = ? AND status = 'commandeering'
-      `).run(scopedLeaseKey, nextIncarnation, JSON.stringify(leaseDoc), nowIso, leaseId);
-      if (!upd || Number(upd.changes || 0) === 0) {
-        throw makeError('conflict', `Exclusive lease reservation "${leaseId}" was lost before activation`);
+      db.prepare(`
+        INSERT INTO compute_leases (lease_id, instance_id, mode, owner_id, thread_id, idempotency_key, fence_token, incarnation, status, doc_json, created_at, updated_at)
+        VALUES (?, ?, 'exclusive', ?, ?, ?, ?, ?, 'commandeering', ?, ?, ?)
+      `).run(reservation.leaseId, instanceId, safeOwner, reservation.threadId, scopedLeaseKey, reservation.fenceToken,
+        reservation.incarnation, JSON.stringify(reservation), nowIso, nowIso);
+      return priorPids.length ? { reservation } : { result: activateLease(freshInst, reservation) };
+    });
+
+    if (reserved.result) {
+      if (!reserved.result.deduplicated) {
+        emit('compute.lease.exclusive', { instanceId, leaseId: reserved.result.lease.leaseId, incarnation: reserved.result.instance.incarnation });
       }
-      db.exec('COMMIT');
-    } catch (err) {
-      db.exec('ROLLBACK');
-      db.prepare("DELETE FROM compute_leases WHERE lease_id = ? AND status = 'commandeering'").run(leaseId);
-      throw err;
+      return reserved.result;
     }
 
-    emit('compute.lease.exclusive', { instanceId, leaseId, incarnation: nextIncarnation });
-    return { lease: leaseDoc, instance: updatedInst, fencedPriorIncarnation: nextIncarnation - 1 };
+    const { reservation } = reserved;
+    const { leaseId, priorPids } = reservation;
+    if (inProcessCommandeeringLeases.has(leaseId)) {
+      return { ...await inProcessCommandeeringLeases.get(leaseId), deduplicated: true };
+    }
+    if (typeof stopPriorProcesses !== 'function') {
+      throw makeError('prior-processes-active', `Cannot resume commandeering "${instanceId}" without a stopPriorProcesses verifier`);
+    }
+
+    const takeover = Promise.resolve().then(async () => {
+      try {
+        await stopPriorProcesses({ instanceId, pids: priorPids });
+        const result = transaction(() => {
+          const freshInst = getInstance(instanceId);
+          if (!freshInst) throw makeError('not-found', `Compute instance not found: ${instanceId}`);
+          if (freshInst.incarnation !== reservation.incarnation) {
+            throw makeError('conflict', `Compute instance "${instanceId}" incarnation changed during exclusive takeover`);
+          }
+          const otherLeases = listActiveLeases(instanceId).filter(l => l.leaseId !== leaseId);
+          if (otherLeases.length > 0) {
+            throw makeError('shared-siblings-active', `Cannot finalize exclusive lease on "${instanceId}": competing lease(s) became active`, { activeLeaseIds: otherLeases.map(l => l.leaseId) });
+          }
+          const unsettled = listUnsettledCustody(instanceId).filter(c => c.dirtyState !== 'clean');
+          if (unsettled.length > 0) {
+            throw makeError('unsettled-sibling-custody', `Cannot finalize exclusive lease on "${instanceId}": unsettled dirty custody appeared`, { custodyIds: unsettled.map(c => c.custodyId) });
+          }
+          return activateLease(freshInst, reservation);
+        });
+        emit('compute.lease.exclusive', { instanceId, leaseId, incarnation: result.instance.incarnation });
+        return result;
+      } catch (err) {
+        // Keep keyed reservations so ambiguous provider failures can be retried with the original PIDs.
+        if (!scopedLeaseKey) db.prepare("DELETE FROM compute_leases WHERE lease_id = ? AND status = 'commandeering'").run(leaseId);
+        throw err;
+      } finally {
+        inProcessCommandeeringLeases.delete(leaseId);
+      }
+    });
+    inProcessCommandeeringLeases.set(leaseId, takeover);
+    return takeover;
   }
 
   /**
@@ -1661,6 +1513,9 @@ export function openComputePoolStore(dbPath = ':memory:', {
         throw makeError('not-found', `Compute lease not found: ${safeLeaseId}`);
       }
       doc = JSON.parse(String(row.doc_json));
+      if (row.status === 'commandeering') {
+        throw makeError('conflict', `Compute lease "${safeLeaseId}" is still being commandeered`);
+      }
       if (row.status === 'released') {
         db.exec('COMMIT');
         return {

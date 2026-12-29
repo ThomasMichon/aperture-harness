@@ -588,6 +588,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
       properties: {
         instanceId: { type: 'string' },
         threadId: { type: 'string' },
+        idempotencyKey: { type: 'string' },
         trustScope: { type: 'string' },
         dataScope: { type: 'string' },
         credentialScope: { type: 'string' },
@@ -605,6 +606,7 @@ export const CONTROL_OPERATIONS = Object.freeze([
       properties: {
         instanceId: { type: 'string' },
         threadId: { type: 'string' },
+        idempotencyKey: { type: 'string' },
         repoKey: { type: 'string' },
         accountBinding: { type: 'string' },
         trustScope: { type: 'string' },
@@ -3293,29 +3295,17 @@ export function createControlPlane({
           }
           const pools = typeof getComputePoolStore === 'function' ? getComputePoolStore() : null;
           if (!pools) throw new StateStoreError('not-found', 'Compute pool store is not configured on this Gateway Hub');
-          let existingProviderMachineId = null;
-          if (params.resumeToken || params.idempotencyKey) {
-            const intents = pools.listIntents({ profileId: params.profileId });
-            const matched = intents.find(i =>
-              (params.resumeToken && i.resumeToken === String(params.resumeToken))
-              || (params.idempotencyKey && (i.idempotencyKey === `${actor.principal}\0${String(params.idempotencyKey).trim()}` || i.idempotencyKey === String(params.idempotencyKey).trim())),
-            );
-            if (matched?.providerMachineId) existingProviderMachineId = matched.providerMachineId;
-          }
-          if (existingProviderMachineId) {
-            assertMachineAuthorized(existingProviderMachineId, actor, admin);
-          }
-          const driver = typeof getComputeDriver === 'function'
-            ? getComputeDriver(params.profileId, { actor, providerMachineId: existingProviderMachineId })
-            : null;
-          if (driver?.providerMachineId) {
-            assertMachineAuthorized(driver.providerMachineId, actor, admin);
-          }
           result = await pools.provisionCompute({
             ...params,
             actor: actor.principal,
             operatorGrant: Boolean(params.operatorGrant && admin),
-            driver,
+            resolveDriver: intent => {
+              const { providerMachineId = null, driverRole = null } = intent || {};
+              if (providerMachineId) assertMachineAuthorized(providerMachineId, actor, admin);
+              const driver = getComputeDriver?.(params.profileId, { actor, providerMachineId, driverRole });
+              if (driver?.providerMachineId) assertMachineAuthorized(driver.providerMachineId, actor, admin);
+              return driver;
+            },
           });
           emitChange('compute.provisioned', { profileId: params.profileId, status: result.status });
           break;
@@ -3330,7 +3320,7 @@ export function createControlPlane({
           const instMachineId = inst?.providerMachineId || inst?.metadata?.providerMachineId || null;
           if (instMachineId) assertMachineAuthorized(instMachineId, actor, admin);
           const driver = inst?.profileId && typeof getComputeDriver === 'function'
-            ? getComputeDriver(inst.profileId, { actor, providerMachineId: instMachineId })
+            ? getComputeDriver(inst.profileId, { actor, providerMachineId: instMachineId, driverRole: inst.metadata?.driverRole || null })
             : null;
           result = await pools.acquireExclusiveLease({
             ...params,
@@ -3365,11 +3355,10 @@ export function createControlPlane({
             throw new StateStoreError('forbidden', `Compute lease "${params.leaseId}" belongs to "${targetLease.ownerId}", not "${actor.principal}"`);
           }
           const inst = pools.getInstance(targetLease.instanceId);
-          if (inst?.metadata?.providerMachineId) {
-            assertMachineAuthorized(inst.metadata.providerMachineId, actor, admin);
-          }
+          const instMachineId = inst?.providerMachineId || inst?.metadata?.providerMachineId || null;
+          if (instMachineId) assertMachineAuthorized(instMachineId, actor, admin);
           const driver = inst?.profileId && typeof getComputeDriver === 'function'
-            ? getComputeDriver(inst.profileId, { actor, providerMachineId: inst?.metadata?.providerMachineId || null })
+            ? getComputeDriver(inst.profileId, { actor, providerMachineId: instMachineId, driverRole: inst.metadata?.driverRole || null })
             : null;
           result = await pools.releaseLease({
             ...params,
@@ -3777,7 +3766,7 @@ export function createGatewayControlClient({
   async function call(op, params = {}, callOpts = {}) {
     const t = await ensureTransport();
     const id = randomUUID();
-    const defaultOpTimeout = op === 'venues.provision' || op === 'venue.commission' || op === 'compute.provision' || op === 'rollout.pause' || op === 'rollout.resume'
+    const defaultOpTimeout = ['venues.provision', 'venue.commission', 'compute.provision', 'compute.lease.exclusive', 'compute.lease.release', 'rollout.pause', 'rollout.resume'].includes(op)
       ? Math.max(timeoutMs, 65_000)
       : (op === 'sessions.send' && params.wait === true)
         ? Math.max(timeoutMs, (Number.isInteger(params.timeoutMs) ? params.timeoutMs : 60_000) + 10_000)
