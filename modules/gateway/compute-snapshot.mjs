@@ -1,7 +1,7 @@
-import { closeSync, existsSync, lstatSync, openSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, linkSync, lstatSync, mkdtempSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { resolve } from 'node:path';
-import { assertSafeDatabasePaths } from './forum-store.mjs';
+import { dirname, join, resolve } from 'node:path';
+import { assertSafeDatabasePaths, makeSnapshotStagingPrivate } from './forum-store.mjs';
 
 export const COMPUTE_POOL_SCHEMA_VERSION = 1;
 const requiredTables = ['compute_profiles', 'compute_intents', 'compute_instances', 'compute_leases', 'subvenue_custody'];
@@ -33,14 +33,17 @@ export function validateComputeSnapshot(path) {
 export function snapshotComputeConnection(db, target) {
   target = resolve(target);
   assertSafeDatabasePaths(target);
-  const fd = openSync(target, 'wx', 0o600);
+  const staging = mkdtempSync(join(dirname(target), '.compute-'));
+  const temporary = join(staging, 'snapshot.sqlite');
   try {
-    closeSync(fd);
-    db.prepare('VACUUM INTO ?').run(target);
-    validateComputeSnapshot(target);
-  } catch (err) {
-    rmSync(target, { force: true });
-    throw err;
+    makeSnapshotStagingPrivate(staging);
+    db.prepare('VACUUM INTO ?').run(temporary);
+    if (process.platform !== 'win32') chmodSync(temporary, 0o600);
+    validateComputeSnapshot(temporary);
+    assertSafeDatabasePaths(target);
+    linkSync(temporary, target);
+  } finally {
+    rmSync(staging, { recursive: true, force: true });
   }
   return true;
 }

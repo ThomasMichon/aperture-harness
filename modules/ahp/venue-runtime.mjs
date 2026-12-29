@@ -1,6 +1,6 @@
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer as createHttpServer } from 'node:http';
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { homedir, hostname, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -148,6 +148,39 @@ export async function drainVenueAttachments(attachments, waitIdleMs = 30_000) {
   }
 }
 
+const SHELL_TOOLS = new Set(['bash', 'powershell', 'read_bash', 'read_powershell']);
+
+export function createVenueShellActivityFence(workspace) {
+  const canonical = realpathSync(workspace);
+  const identity = process.platform === 'win32' ? canonical.toLowerCase() : canonical;
+  const directory = join(dirname(canonical), '.aperture-venue-shell-activity');
+  const marker = join(directory, createHash('sha256').update(identity).digest('hex'));
+  let recorded = false;
+  return {
+    beforeToolCall(nativeName) {
+      if (!SHELL_TOOLS.has(nativeName) || recorded) return;
+      mkdirSync(directory, { recursive: true, mode: 0o700 });
+      if (!lstatSync(directory).isDirectory()) throw new Error('Venue shell activity directory must not be a symbolic link');
+      try {
+        writeFileSync(marker, 'Shell process termination is unverified.\n', { flag: 'wx', mode: 0o600, flush: true });
+      } catch (err) {
+        if (err.code !== 'EEXIST' || !lstatSync(marker).isFile()) throw err;
+      }
+      recorded = true;
+    },
+    verifyQuiescent() {
+      if (recorded) return false;
+      try {
+        const parent = lstatSync(directory, { throwIfNoEntry: false });
+        // A restarted SDK cannot prove that descendants of an earlier shell have exited.
+        return (!parent || parent.isDirectory()) && !lstatSync(marker, { throwIfNoEntry: false });
+      } catch {
+        return false;
+      }
+    },
+  };
+}
+
 /**
  * Starts a zero-inference tools-only `@microsoft/copilot-sdk` Venue adapter bound to `workspace`.
  * - Enforces `venueModelRequests === 0` via a counting loopback 503 dummy provider (zero Copilot auth!).
@@ -174,6 +207,7 @@ export async function startVenueRuntime({
   const stateDir = resolve(baseDir || join(tmpdir(), `aperture-venue-state-${venueId}-${process.pid}`));
   mkdirSync(workspace, { recursive: true });
   mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  const shellActivity = createVenueShellActivityFence(workspace);
 
   // Restore standard developer tool dirs (`git`, `gh`, `node`) onto PATH before spawning the Venue SDK
   // so `*_powershell` / `*_bash` inherit them even when launched under Switchframe's sanitized `suite-cmd` PATH.
@@ -703,6 +737,7 @@ export async function startVenueRuntime({
           log({ event: 'venue-tool-executing', venueId, toolName, nativeName: mapped.nativeName, venueModelRequests });
           let finalResult;
           try {
+            shellActivity.beforeToolCall(mapped.nativeName);
             const execRes = await venueSession.rpc.tools.execute({
               name: mapped.nativeName,
               arguments: parsedArgs,
@@ -917,7 +952,8 @@ export async function startVenueRuntime({
     drainInFlight,
     resumeAdmission,
     verifyQuiescent() {
-      return !inFlightAttachments && !activeAttachments.size && !desiredAttachments.size && !inFlightToolCalls.size;
+      return !inFlightAttachments && !activeAttachments.size && !desiredAttachments.size && !inFlightToolCalls.size
+        && shellActivity.verifyQuiescent();
     },
     async status() {
       const connectivity = {};

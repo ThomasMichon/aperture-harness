@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -9,6 +9,7 @@ import { spawnSync } from 'node:child_process';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { openArtifactStore } from '../modules/gateway/artifact-store.mjs';
 import { openComputePoolStore } from '../modules/gateway/compute-pools.mjs';
+import { snapshotComputeDatabase } from '../modules/gateway/compute-snapshot.mjs';
 import { openWorkingWiki } from '../modules/gateway/working-wiki.mjs';
 import { openForumStore } from '../modules/gateway/forum-store.mjs';
 import { openRoutinesAndInboxStore } from '../modules/gateway/routines-and-inbox.mjs';
@@ -623,6 +624,33 @@ describe('Phase 7.4 Consistent Whole-System Encrypted Archival Backups & Safe-St
       pools.close();
     }
     assert.equal(backup.computeBackupPath, `${backup.backupPath}.compute-pools.sqlite`);
+    if (process.platform === 'win32') {
+      const sysRoot = process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows';
+      const script = `
+        $ErrorActionPreference = 'Stop'
+        $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
+        $acl = [IO.File]::GetAccessControl($env:COMPUTE_SNAPSHOT_TEST_PATH)
+        $permissions = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
+        if (!$permissions.Count) { throw 'Expected an owner access rule' }
+        foreach ($entry in $permissions) {
+          if ($entry.IdentityReference -ne $user) {
+            throw 'Snapshot has an access rule for another principal'
+          }
+        }
+      `;
+      const acl = spawnSync(join(sysRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+        ['-NoProfile', '-NonInteractive', '-Command', script], {
+          env: { ...process.env, COMPUTE_SNAPSHOT_TEST_PATH: backup.computeBackupPath }, encoding: 'utf8', windowsHide: true,
+        });
+      assert.equal(acl.status, 0, acl.stderr || acl.error?.message);
+    } else {
+      assert.equal(statSync(backup.computeBackupPath).mode & 0o777, 0o600);
+    }
+    const incumbent = join(dir, 'existing.sqlite');
+    writeFileSync(incumbent, 'Keep this file');
+    assert.throws(() => snapshotComputeDatabase(backup.computeBackupPath, incumbent), { code: 'EEXIST' });
+    assert.equal(readFileSync(incumbent, 'utf8'), 'Keep this file');
+    assert.equal(readdirSync(dir).some(name => name.startsWith('.compute-')), false);
     const incomplete = join(dir, 'incomplete.json');
     writeFileSync(incomplete, readFileSync(backup.backupPath));
     assert.throws(() => restoreGatewayStateBackup({ backupPath: incomplete, statePath: join(dir, 'incomplete-restore.json') }),

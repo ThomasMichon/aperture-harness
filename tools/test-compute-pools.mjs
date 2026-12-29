@@ -7,7 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { describe, test } from 'node:test';
 import { createStaticTokenVerifier } from '../modules/gateway/auth.mjs';
 import { createWorktreeAllocator } from '../modules/ahp/worktree-allocator.mjs';
-import { drainVenueAttachments } from '../modules/ahp/venue-runtime.mjs';
+import { createVenueShellActivityFence, drainVenueAttachments } from '../modules/ahp/venue-runtime.mjs';
 import { computeWorktreeBranch, createLocalOciDriver } from '../modules/gateway/autonomous-compute.mjs';
 import { isTrustScopeCompatible, openComputePoolStore } from '../modules/gateway/compute-pools.mjs';
 import { snapshotComputeDatabase } from '../modules/gateway/compute-snapshot.mjs';
@@ -602,6 +602,9 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
       { endpoint: `https://example.org/#/signin?client_secret=${marker}` },
       { endpoint: `https://example.org/#access_token=${marker}&redirect=/next?view=1` },
       { endpoint: `https://example.org/#/signin?api_key=${marker}&redirect=/next?view=1` },
+      { options: { SASToken: marker } },
+      { options: { azureSASToken: marker } },
+      { endpoint: `https://example.org/?APIToken=${marker}` },
       { customValue: ['basic ' + marker] },
     ]) {
       const reply = await control.dispatch({ op: 'compute.profiles.upsert', params: { profileId, ...invalid } }, admin);
@@ -1929,6 +1932,21 @@ describe('Phase 8.3 Tiered Compute Provisioning & Managed Container/Codespace Re
     git('-C', created.workspace, '-c', 'user.name=Test', '-c', 'user.email=test@example.org', '-c', 'commit.gpgsign=false',
       'commit', '--allow-empty', '-m', 'Unpushed work');
     assert.equal((await verify()).workspaceClean, false);
+  });
+
+  test('[os-boundary] shell activity prevents reuse even after tool return and runtime restart', t => {
+    const root = mkdtempSync(join(tmpdir(), 'shell-fence-'));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const workspace = mkdtempSync(join(root, 'work-'));
+    const unrelated = mkdtempSync(join(root, 'work-'));
+    const fence = createVenueShellActivityFence(workspace);
+    fence.beforeToolCall('view');
+    assert.equal(fence.verifyQuiescent(), true);
+    fence.beforeToolCall(process.platform === 'win32' ? 'powershell' : 'bash');
+    // Returning from a shell tool is not proof that the process tree stopped.
+    assert.equal(fence.verifyQuiescent(), false);
+    assert.equal(createVenueShellActivityFence(workspace).verifyQuiescent(), false);
+    assert.equal(createVenueShellActivityFence(unrelated).verifyQuiescent(), true);
   });
 
   test('[os-boundary] allocator timeout closes running Venue admission when a launch remains pending', async t => {

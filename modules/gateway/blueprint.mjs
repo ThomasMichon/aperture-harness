@@ -55,7 +55,9 @@ function assertValidMachineId(val, label) {
 }
 
 function isSecretProperty(name) {
-  return SECRET_PROP_NAME_RE.test(name.replace(/([a-z0-9])([A-Z])/gu, '$1_$2'));
+  return SECRET_PROP_NAME_RE.test(name
+    .replace(/([A-Z]+)([A-Z][a-z])/gu, '$1_$2')
+    .replace(/([a-z0-9])([A-Z])/gu, '$1_$2'));
 }
 
 function assertNoUrlCredentials(val, label) {
