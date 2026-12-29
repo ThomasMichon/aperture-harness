@@ -729,7 +729,7 @@ export function openSessionLogCatalog(dbPath, {
                 skippedExpired++;
                 budgetDroppedStaged++;
                 if (!maxCutoffTs || dropped.ev.ts > maxCutoffTs) maxCutoffTs = dropped.ev.ts;
-                exactIncomingBytes = computeStagedCost(admittedStaged);
+                exactIncomingBytes = Math.max(0, exactIncomingBytes - estimateEventRowBytes(dropped.ev, dropped.packedExcerpt?.sha256 || null));
               } else if (oldestExisting) {
                 const rowBytes = (
                   Buffer.byteLength(oldestExisting.source_id, 'utf8') + Buffer.byteLength(oldestExisting.event_id, 'utf8')
@@ -1176,7 +1176,8 @@ export function openSessionLogCatalog(dbPath, {
         }
       }
       stmtDelSession.run(safeScope, safeSession);
-      stmtUpsertTombstone.run(safeScope, safeSession, new Date(nowMs).toISOString(), String(reason).slice(0, 128));
+      const safeDeleteReason = sanitizeGapDetail(reason) || 'operator-delete';
+      stmtUpsertTombstone.run(safeScope, safeSession, new Date(nowMs).toISOString(), safeDeleteReason);
       db.exec('COMMIT');
       if (deletedEvents > 0) reclaimFreedPages();
       return { deleted: true, scopeKey: safeScope, sessionId: safeSession, deletedEvents };
@@ -1252,21 +1253,27 @@ export function openSessionLogCatalog(dbPath, {
   }
 
   function exportJsonl(filter = {}) {
-    const requestedLimit = Number.isInteger(filter.limit) && filter.limit > 0 ? filter.limit : 1000;
+    const requestedLimit = Math.min(10_000, Number.isInteger(filter.limit) && filter.limit > 0 ? filter.limit : 1000);
+    const maxExportBytes = Number.isInteger(filter.maxBytes) && filter.maxBytes > 0
+      ? Math.min(filter.maxBytes, 16 * 1024 * 1024)
+      : 16 * 1024 * 1024;
     const safeScope = assertSafeId(filter.scopeKey || 'default', 'scopeKey');
     const includeExcerpts = Boolean(filter.includeExcerpts);
+    const sinceIso = filter.since ? new Date(Date.parse(String(filter.since))).toISOString() : null;
+    const untilIso = filter.until ? new Date(Date.parse(String(filter.until))).toISOString() : null;
     const out = [];
+    let totalBytes = 0;
     let afterId = Number.isInteger(filter.afterId) && filter.afterId > 0 ? filter.afterId : 0;
     const pageSize = Math.min(1000, requestedLimit);
 
-    while (out.length < requestedLimit) {
+    while (out.length < requestedLimit && totalBytes < maxExportBytes) {
       const remaining = requestedLimit - out.length;
       const where = ['e.scope_key = ?', 'e.id > ?'];
       const params = [safeScope, afterId];
       if (filter.sessionId) { where.push('e.session_id = ?'); params.push(assertSafeId(filter.sessionId, 'sessionId')); }
       if (filter.sourceId) { where.push('e.source_id = ?'); params.push(assertSafeId(filter.sourceId, 'sourceId')); }
-      if (filter.since) { where.push('e.ts >= ?'); params.push(String(filter.since)); }
-      if (filter.until) { where.push('e.ts <= ?'); params.push(String(filter.until)); }
+      if (sinceIso) { where.push('e.ts >= ?'); params.push(sinceIso); }
+      if (untilIso) { where.push('e.ts <= ?'); params.push(untilIso); }
       const rows = db.prepare(`
         SELECT e.*, b.codec AS blob_codec, b.payload AS blob_payload
         FROM events e
@@ -1280,9 +1287,12 @@ export function openSessionLogCatalog(dbPath, {
         afterId = r.id;
         let excerpt = null;
         if (includeExcerpts && r.blob_payload) {
-          excerpt = decompressPayload(Buffer.from(r.blob_payload), { codec: r.blob_codec || 'zstd' }).toString('utf8');
+          excerpt = decompressPayload(Buffer.from(r.blob_payload), {
+            codec: r.blob_codec || 'zstd',
+            expectedSha256: r.blob_hash || null,
+          }).toString('utf8');
         }
-        out.push(JSON.stringify({
+        const line = JSON.stringify({
           sourceId: r.source_id,
           eventId: r.event_id,
           sessionId: r.session_id,
@@ -1301,7 +1311,14 @@ export function openSessionLogCatalog(dbPath, {
           redacted: Boolean(r.redacted),
           sampled: Boolean(r.sampled),
           ...(includeExcerpts ? { excerpt } : {}),
-        }));
+        });
+        const lineBytes = Buffer.byteLength(line, 'utf8') + 1;
+        if (out.length > 0 && totalBytes + lineBytes > maxExportBytes) {
+          totalBytes = maxExportBytes;
+          break;
+        }
+        out.push(line);
+        totalBytes += lineBytes;
       }
       if (rows.length < Math.min(pageSize, remaining)) break;
     }

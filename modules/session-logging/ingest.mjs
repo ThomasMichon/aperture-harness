@@ -5,7 +5,7 @@ import {
 } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { mergeVersionedState, readVersionedState, writeVersionedStateAtomic } from '../state-contract.mjs';
-import { compressPayload, SESSION_LOG_SCHEMA_VERSION, sha256Hex } from './codec.mjs';
+import { compressPayload, decompressPayload, SESSION_LOG_SCHEMA_VERSION, sha256Hex } from './codec.mjs';
 
 export const DEFAULT_PRODUCER_RETENTION_HOURS = 72;
 export const DEFAULT_PRODUCER_BUDGET_BYTES = 64 * 1024 * 1024; // 64 MiB per device
@@ -51,8 +51,8 @@ function safeDecodeUri(s) {
 }
 
 function decodeSupportedEscapes(text) {
-  // Decode JSON/JS Unicode and hex escapes (\uXXXX, \u{XXXX}, \xXX) before credential inspection
-  // so obfuscated keys/delimiters like `pass\u0077ord` or `\u002dBEGIN PRIVATE KEY` cannot bypass scrubbers.
+  // Decode JSON/JS Unicode, hex, and escaped path separators (`\\`, `\/`) before credential/path inspection
+  // so obfuscated keys/paths like `pass\u0077ord`, `C:\\Users\\alice`, or `\/Users\/alice` cannot bypass scrubbers.
   return text
     .replace(/\\u\{([0-9a-fA-F]{1,6})\}/gu, (m, hex) => {
       const cp = parseInt(hex, 16);
@@ -60,7 +60,9 @@ function decodeSupportedEscapes(text) {
       try { return String.fromCodePoint(cp); } catch { return m; }
     })
     .replace(/\\u([0-9a-fA-F]{4})/gu, (_m, hex) => String.fromCharCode(parseInt(hex, 16)))
-    .replace(/\\x([0-9a-fA-F]{2})/gu, (_m, hex) => String.fromCharCode(parseInt(hex, 16)));
+    .replace(/\\x([0-9a-fA-F]{2})/gu, (_m, hex) => String.fromCharCode(parseInt(hex, 16)))
+    .replaceAll('\\\\', '\\')
+    .replaceAll('\\/', '/');
 }
 
 const METADATA_CREDENTIAL_RE = /(?:gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{10,}|sk-[A-Za-z0-9_-]{12,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[A-Za-z0-9-]{8,}|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.|bearer[\s:_-]|basic[\s:_-]|password|passwd|secret|apikey|api_key|access_token|private_key)/iu;
@@ -497,7 +499,15 @@ export function isTerminalBoundaryAccounted(spoolDir, sourceId, scopeKey = 'defa
         && (env.scopeKey || 'default') === safeScope
         && env.sourceGeneration === gen
         && env.endOffset > env.startOffset
+        && typeof env.payloadB64 === 'string'
+        && env.payloadB64.length > 0
+        && typeof env.payloadSha256 === 'string'
       ) {
+        // Verify pending batch payload integrity (decompress + SHA-256) before counting it toward terminal coverage!
+        decompressPayload(Buffer.from(env.payloadB64, 'base64'), {
+          codec: env.codec || 'zstd',
+          expectedSha256: env.payloadSha256,
+        });
         covered.push({ start: env.startOffset, end: env.endOffset });
       }
     } catch { /* Ignore unreadable batch when computing coverage. */ }
@@ -715,10 +725,22 @@ export function pruneProducerSpool(spoolDir, {
   reserveBytes = 0,
 } = {}) {
   const cutoffMs = nowMs - maxAgeHours * 3_600_000;
+  const cursorDir = join(spoolDir, 'cursors');
   const tempBytes = reclaimOrphanedSpoolTempFiles(batchesDir(spoolDir), nowMs)
-    + reclaimOrphanedSpoolTempFiles(join(spoolDir, 'cursors'), nowMs);
+    + reclaimOrphanedSpoolTempFiles(cursorDir, nowMs);
+  let cursorBytes = 0;
+  if (existsSync(cursorDir)) {
+    for (const name of readdirSync(cursorDir)) {
+      if (!name.endsWith('.json')) continue;
+      try {
+        const st = statSync(join(cursorDir, name));
+        if (st.isFile()) cursorBytes += st.size;
+      } catch { /* Ignore vanished cursor. */ }
+    }
+  }
   const items = listPendingBatches(spoolDir);
-  let totalBytes = tempBytes + items.reduce((s, i) => s + i.size, 0);
+  // Account for cursor files (plus 1x atomic-write staging headroom) alongside pending batches and temp files.
+  let totalBytes = tempBytes + cursorBytes * 2 + items.reduce((s, i) => s + i.size, 0);
   const expiredBatchIds = [];
   const evictionGaps = [];
   const remaining = [];
