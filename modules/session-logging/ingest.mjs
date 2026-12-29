@@ -22,17 +22,17 @@ const SAFE_BATCH_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
 const MAX_INSPECTABLE_EXCERPT_CHARS = 65_536;
 
 // Source-side secret and user-path scrubbers (applied strictly in memory BEFORE truncation).
-const COMPLETE_PRIVATE_KEY_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/gu;
-const UNTERMINATED_PRIVATE_KEY_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*/gu;
+const COMPLETE_PRIVATE_KEY_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/gu;
+const UNTERMINATED_PRIVATE_KEY_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*/gu;
 const AUTH_SCHEME_RE = /\b(?:bearer|basic)\s+\S+/giu;
 const URL_PARAM_RE = /([?&#])([^=&#\s]+)=([^&#\s]+)/gu;
 const HEADER_SECRET_RE = /\b(authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token)\s*:\s*[^\r\n]+/giu;
 const QUOTED_KV_SECRET_RE = /(^|[\s,;{(\[])(["']?)(?:\$[A-Za-z0-9_]+:)?([A-Za-z0-9._%-]+)\2(\s*(?:=(?!=)|:(?!\/\/))\s*)(["'])((?:\\.|(?!\5)[^\\])*)\5/gu;
 const UNTERMINATED_QUOTED_KV_SECRET_RE = /(^|[\s,;{(\[])(["']?)(?:\$[A-Za-z0-9_]+:)?([A-Za-z0-9._%-]+)\2(\s*(?:=(?!=)|:(?!\/\/))\s*)(["'])(?:\\.|(?!\5)[^\\])*\\?$/gu;
 const ESCAPED_QUOTE_CODEPOINT_RE = /\\(?:u002[27]|u\{0*2[27]\}|x2[27])|\\["']/iu;
-const STRUCTURED_KV_CANDIDATE_RE = /(["']?)(?:\$[A-Za-z0-9_]+:)?([A-Za-z0-9._%-]+)\1\s*(?:=|:(?!\/\/))\s*[\[{]/gu;
+const STRUCTURED_KV_CANDIDATE_RE = /(["']?)(?:\$[A-Za-z0-9_]+:)?([A-Za-z0-9._%-]+)\1\s*(?:=|:(?!\/\/))\s*(?:[\[{]|[|>][+-]?\d*(?:\s*(?:#[^\r\n]*)?(?:\r?\n|$)))/gu;
 const KV_SECRET_ASSIGN_RE = /(^|[\s,;{(\[])(["']?)(?:\$[A-Za-z0-9_]+:)?([A-Za-z0-9._%-]+)\2(\s*(?:=(?!=)|:(?!\/\/))\s*)(["']?)([^,\s;}"'\)\]]+)(["']?)/gu;
-const SECRET_PARAM_KEY_RE = /(?:token|secret|password|passwd|pwd|apikey|auth|authorization|credential|sig|signature|privatekey|accesskey|sessionkey|cookie)$/u;
+const SECRET_PARAM_KEY_RE = /(?:token|secret|secretkey|password|passwd|pwd|apikey|auth|authorization|credential|sig|signature|privatekey|accesskey|sessionkey|cookie)$/u;
 
 function hasStructuredCredentialValue(text) {
   STRUCTURED_KV_CANDIDATE_RE.lastIndex = 0;
@@ -54,7 +54,8 @@ const SCRUB_PATTERNS = [
   /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/gu,
   COMPLETE_PRIVATE_KEY_RE,
   UNTERMINATED_PRIVATE_KEY_RE,
-  /[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/\s@]+@/gu,
+  // Consume URL userinfo through the LAST `@` within the URL authority so passwords containing `@` never leak!
+  /[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/\s]+@/gu,
   // Scrub complete private user paths including spaces and Unicode characters (stop only at line/quote/delimiter boundaries).
   /[A-Za-z]:[\\/]Users[\\/][^\r\n"'`{}[\],;]+/giu,
   /(?:^|[\s"'`=:(\/])(?:\/(?:Users|home)\/[^\r\n"'`{}[\],;]+|\/root(?:\/[^\r\n"'`{}[\],;]*)?|~\/[^\r\n"'`{}[\],;]+)/gu,
