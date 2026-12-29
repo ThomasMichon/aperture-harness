@@ -1,0 +1,226 @@
+import { randomUUID } from 'node:crypto';
+
+// Phase 8.4: Thread-Level Custody, Durable Thread Handback, Aggressive Idle Session Retirement
+// & Host `/state` Session-Logging Reclamation Gate.
+// Realizes the core separation in `visions/ownership-and-topology.md`:
+//   - Thread --owns--> Durable Resource (worktree, container, Codespace, branch, PR)
+//   - Session --holds--> Short-lived revocable execution lease
+//   - Archiving a Thread or superseding `executionRevision` NEVER erases open custody.
+//   - Non-suspended idle sessions retire aggressively at a true quiet boundary once all Venues
+//     are deliberately detached (never blocking on Thread custody or Search/Chronicle indexing).
+//   - Intentionally `suspended` sessions remain excluded from idle retirement with saved Venue
+//     `(repoKey, ref)` descriptors or preserved dirty-worktree claim IDs for seamless resume.
+//   - Host `/state` is protected strictly until Session Logging accounts for the terminal
+//     `(sourceGeneration, terminalPosition)` boundary via durable batch, Gateway receipt, or policy omission.
+
+export const THREAD_STATUSES = Object.freeze(new Set(['active', 'paused', 'archived', 'done']));
+export const CLAIM_OWNER_KINDS = Object.freeze(new Set(['thread', 'session']));
+
+const MAX_HANDBACK_ITEMS = 50;
+const MAX_HANDBACK_TEXT_LEN = 2000;
+
+function trimBoundedList(items, limit = MAX_HANDBACK_ITEMS) {
+  if (!Array.isArray(items)) return [];
+  return items
+    .map(v => (typeof v === 'string' ? v.trim().slice(0, MAX_HANDBACK_TEXT_LEN) : null))
+    .filter(Boolean)
+    .slice(0, limit);
+}
+
+export function normalizeThreadHandback(input = {}, { updatedBySessionId = null, nowIso = new Date().toISOString() } = {}) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new Error('Thread handback must be a structured object');
+  }
+  return {
+    summary: typeof input.summary === 'string' ? input.summary.trim().slice(0, MAX_HANDBACK_TEXT_LEN) : '',
+    decisions: trimBoundedList(input.decisions),
+    pendingWork: trimBoundedList(input.pendingWork),
+    custodyClaimIds: trimBoundedList(input.custodyClaimIds),
+    artifactRefs: trimBoundedList(input.artifactRefs),
+    updatedBySessionId: updatedBySessionId ? String(updatedBySessionId) : (input.updatedBySessionId || null),
+    updatedAt: nowIso,
+  };
+}
+
+/**
+ * Evaluates whether a Worker Session is eligible for aggressive idle retirement at a true quiet boundary:
+ * - `suspended` sessions are strictly EXCLUDED (resumable until resumed, closed, or explicit suspension TTL).
+ * - `closed` sessions are already retired.
+ * - Requires ALL attached Venues to be **deliberately detached** (never merely transiently reconnecting/degraded).
+ * - Requires a **true quiet boundary**: AHP idle event observed AND zero queued continuation turns.
+ * - NEVER blocks on open Thread-level custody (open PRs, dirty worktrees) or Search/Chronicle indexing!
+ */
+export function evaluateIdleSessionRetirement({
+  session,
+  attachments = [],
+  quietBoundary = {},
+  nowMs = Date.now(),
+} = {}) {
+  if (!session || typeof session !== 'object') {
+    return { eligible: false, reason: 'missing-session' };
+  }
+  const status = String(session.status || '').toLowerCase();
+  if (status === 'closed') {
+    return { eligible: false, reason: 'already-closed' };
+  }
+  if (status === 'suspended') {
+    const ttlExpiresAtMs = session.metadata?.suspensionExpiresAt ? Date.parse(session.metadata.suspensionExpiresAt) : NaN;
+    if (!Number.isFinite(ttlExpiresAtMs) || nowMs < ttlExpiresAtMs) {
+      return { eligible: false, reason: 'suspended-excluded-from-idle-retirement' };
+    }
+    return { eligible: true, reason: 'suspension-ttl-expired', closeImmediately: true };
+  }
+
+  // Check active or transiently disconnected Venue attachments: ONLY deliberately detached Venues permit retirement!
+  const sessionAtts = (Array.isArray(attachments) ? attachments : []).filter(a => a && a.sessionId === session.sessionId);
+  const nonDetached = sessionAtts.filter(a => a.status !== 'detached' && a.status !== 'failed');
+  if (nonDetached.length > 0) {
+    const transient = nonDetached.some(a => a.health === 'reconnecting' || a.health === 'degraded');
+    return {
+      eligible: false,
+      reason: transient ? 'venue-transiently-disconnected-not-deliberately-detached' : 'venues-still-attached',
+      blockingAttachmentIds: nonDetached.map(a => a.attachmentId),
+    };
+  }
+  // Also reject if any detached record lacks deliberate detach (e.g. only transport drop without explicit detach).
+  const nonDeliberate = sessionAtts.filter(a => a.status === 'detached' && a.detachReason === 'transport-drop');
+  if (nonDeliberate.length > 0) {
+    return {
+      eligible: false,
+      reason: 'venue-transiently-disconnected-not-deliberately-detached',
+      blockingAttachmentIds: nonDeliberate.map(a => a.attachmentId),
+    };
+  }
+
+  // Require a true quiet boundary: AHP idle event + zero queued continuation turns!
+  const ahpIdle = quietBoundary?.ahpIdle === true || session.metadata?.ahpIdle === true;
+  const queuedTurns = Number(quietBoundary?.queuedTurns ?? session.metadata?.queuedTurns ?? 0);
+  if (!ahpIdle) {
+    return { eligible: false, reason: 'awaiting-ahp-idle-quiet-boundary' };
+  }
+  if (!Number.isInteger(queuedTurns) || queuedTurns > 0) {
+    return { eligible: false, reason: 'queued-continuation-turns-present', queuedTurns };
+  }
+
+  return {
+    eligible: true,
+    reason: 'true-quiet-boundary-deliberately-detached',
+    closeImmediately: true,
+    blocksOnThreadCustody: false,
+    blocksOnSearchOrChronicle: false,
+  };
+}
+
+/**
+ * Evaluates whether protected Host `/state` for a retired session may be reclaimed safely:
+ * - Protects Host `/state` until Session Logging accounts for `(terminalSourceGeneration, terminalPosition)`
+ *   through ONE of:
+ *     1. A durable sanitized spool batch covering `(sourceGeneration, endPosition >= terminalPosition)`
+ *        that survives the cleanup being attempted (`survivesCleanup === true`).
+ *     2. A confirmed Gateway Session Logging ingest receipt covering `(sourceGeneration, endPosition >= terminalPosition)`.
+ *     3. Explicit policy omission (`policyOmitted === true`, e.g. opt-out / metadata-only omission).
+ * - If retention expires during prolonged disconnect before coverage arrives, reports an explicit
+ *   unrecoverable gap rather than silently dropping turns!
+ */
+export function evaluateHostStateReclamation({
+  terminalBoundary,
+  accounting = {},
+  retentionExpiresAtMs = null,
+  nowMs = Date.now(),
+} = {}) {
+  if (!terminalBoundary || typeof terminalBoundary !== 'object') {
+    return { reclaimable: false, reason: 'missing-terminal-boundary', unrecoverableGap: false };
+  }
+  const reqGen = Number(terminalBoundary.sourceGeneration);
+  const reqPos = Number(terminalBoundary.terminalPosition);
+  if (!Number.isInteger(reqGen) || reqGen < 1 || !Number.isInteger(reqPos) || reqPos < 0) {
+    return { reclaimable: false, reason: 'invalid-terminal-boundary', unrecoverableGap: false };
+  }
+
+  // 1. Explicit policy omission
+  if (accounting.policyOmitted === true) {
+    return { reclaimable: true, reason: 'explicit-policy-omission', unrecoverableGap: false };
+  }
+
+  // 2. Confirmed Gateway ingest receipt covering terminal boundary
+  if (accounting.gatewayReceipt && typeof accounting.gatewayReceipt === 'object') {
+    const rGen = Number(accounting.gatewayReceipt.sourceGeneration);
+    const rPos = Number(accounting.gatewayReceipt.endPosition);
+    if (rGen === reqGen && Number.isInteger(rPos) && rPos >= reqPos) {
+      return {
+        reclaimable: true,
+        reason: 'gateway-receipt-covered',
+        receiptId: accounting.gatewayReceipt.batchId || null,
+        unrecoverableGap: false,
+      };
+    }
+  }
+
+  // 3. Durable sanitized batch that survives the attempted Host `/state` cleanup!
+  if (accounting.durableSanitizedBatch && typeof accounting.durableSanitizedBatch === 'object') {
+    const b = accounting.durableSanitizedBatch;
+    const bGen = Number(b.sourceGeneration);
+    const bPos = Number(b.endPosition);
+    if (b.survivesCleanup === true && bGen === reqGen && Number.isInteger(bPos) && bPos >= reqPos) {
+      return {
+        reclaimable: true,
+        reason: 'durable-sanitized-batch-covered',
+        batchId: b.batchId || null,
+        unrecoverableGap: false,
+      };
+    }
+  }
+
+  // 4. Retention expiry during prolonged disconnect -> surface explicit unrecoverable gap!
+  if (Number.isFinite(retentionExpiresAtMs) && nowMs >= retentionExpiresAtMs) {
+    return {
+      reclaimable: true,
+      reason: 'retention-expired-unrecoverable-gap',
+      unrecoverableGap: true,
+      gap: {
+        sourceGeneration: reqGen,
+        missingThroughPosition: reqPos,
+        recordedAt: new Date(nowMs).toISOString(),
+        detail: `Host /state retention expired before Session Logging accounted for gen=${reqGen} pos=${reqPos}`,
+      },
+    };
+  }
+
+  return {
+    reclaimable: false,
+    reason: 'awaiting-session-logging-accounting',
+    unrecoverableGap: false,
+    requiredBoundary: { sourceGeneration: reqGen, terminalPosition: reqPos },
+  };
+}
+
+/**
+ * Normalizes saved Venue descriptors retained on `suspended` sessions so `sessions.resume` can:
+ * - Reattach preserved dirty-worktree Venues by `claimId` / `venueId`, OR
+ * - Transparently re-provision clean disposed worktree Venues from `(repoKey, ref)`.
+ */
+export function normalizeSuspendedVenueDescriptors(descriptors = []) {
+  if (!Array.isArray(descriptors)) return [];
+  const out = [];
+  for (const d of descriptors) {
+    if (!d || typeof d !== 'object') continue;
+    const repoKey = typeof d.repoKey === 'string' && d.repoKey.trim() ? d.repoKey.trim() : null;
+    const ref = typeof d.ref === 'string' && d.ref.trim() ? d.ref.trim() : (typeof d.branch === 'string' && d.branch.trim() ? d.branch.trim() : null);
+    const venueId = typeof d.venueId === 'string' && d.venueId.trim() ? d.venueId.trim() : null;
+    const claimId = typeof d.claimId === 'string' && d.claimId.trim() ? d.claimId.trim() : null;
+    if (!repoKey && !venueId && !claimId) continue;
+    out.push({
+      descriptorId: d.descriptorId || `svd-${randomUUID().slice(0, 8)}`,
+      kind: d.disposedClean ? 'reprovision-clean' : 'reattach-preserved',
+      repoKey,
+      ref,
+      sourceId: typeof d.sourceId === 'string' ? d.sourceId : null,
+      machineId: typeof d.machineId === 'string' ? d.machineId : null,
+      prefix: typeof d.prefix === 'string' ? d.prefix : null,
+      venueId,
+      claimId,
+      disposedClean: Boolean(d.disposedClean),
+    });
+  }
+  return out;
+}

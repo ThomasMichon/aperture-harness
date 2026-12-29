@@ -1,0 +1,573 @@
+import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import {
+  existsSync, lstatSync, mkdirSync, readdirSync, readFileSync,
+  realpathSync, rmSync, statSync, writeFileSync,
+} from 'node:fs';
+import { isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
+
+// Phase 8.4: Strict True-Clean Worktree Disposal & Out-of-Worktree Reproducible Cache Manager.
+// Enforces the "losing nothing unique" contract from `visions/ownership-and-topology.md`:
+//   1. Stop Venue-owned writers BEFORE inspecting the worktree.
+//   2. Check for in-progress Git operations (rebase, merge, cherry-pick, revert, bisect).
+//   3. Check staged, unstaged, untracked, AND unknown ignored files (never treating directory names
+//      like `node_modules` or `target/` as blindly disposable outside explicitly declared paths).
+//   4. Check stashes touching the worktree or branch (never pruning shared stashes).
+//   5. Verify HEAD / branch tips against an INTENDED upstream ref or explicit durable recovery ref
+//      (detecting unfetched tracking refs and squash-merge local commits that would be stranded).
+//   6. Keep reproducible dependency/build caches strictly OUTSIDE disposable worktrees under
+//      separate trust/platform/toolchain-scoped quotas and LRU eviction.
+
+const SAFE_ID_RE = /^[a-z0-9][a-z0-9._:-]{0,127}$/iu;
+const SAFE_REF_RE = /^[A-Za-z0-9@][A-Za-z0-9._/@{}-]{0,200}$/u;
+
+const IN_PROGRESS_GIT_MARKERS = Object.freeze([
+  { path: 'rebase-merge', kind: 'rebase' },
+  { path: 'rebase-apply', kind: 'rebase' },
+  { path: 'MERGE_HEAD', kind: 'merge' },
+  { path: 'CHERRY_PICK_HEAD', kind: 'cherry-pick' },
+  { path: 'REVERT_HEAD', kind: 'revert' },
+  { path: 'BISECT_LOG', kind: 'bisect' },
+  { path: 'sequencer', kind: 'sequencer' },
+]);
+
+export function defaultGitRunner(args, { cwd = undefined, timeoutMs = 15_000 } = {}) {
+  return new Promise((resolveRun, rejectRun) => {
+    execFile('git', args, {
+      cwd,
+      timeout: timeoutMs,
+      windowsHide: true,
+      maxBuffer: 8 * 1024 * 1024,
+    }, (err, stdout, stderr) => {
+      if (err) {
+        const e = new Error(`git ${args.join(' ')} failed: ${String(stderr || err.message || '').trim()}`);
+        e.code = err.code ?? 1;
+        e.stdout = String(stdout || '');
+        e.stderr = String(stderr || '');
+        rejectRun(e);
+        return;
+      }
+      resolveRun({ stdout: String(stdout || ''), stderr: String(stderr || '') });
+    });
+  });
+}
+
+function assertSafeRef(ref, label = 'ref') {
+  if (typeof ref !== 'string' || !ref.trim()) {
+    throw new Error(`${label} must be a non-empty Git ref`);
+  }
+  const clean = ref.trim();
+  if (clean.startsWith('-') || clean.includes('..') || clean.includes('\0') || /\s/u.test(clean) || !SAFE_REF_RE.test(clean)) {
+    throw new Error(`Invalid Git ${label}: "${clean}"`);
+  }
+  return clean;
+}
+
+function resolveWorktreeGitDir(workspaceDir) {
+  const absWs = resolve(workspaceDir);
+  const dotGit = join(absWs, '.git');
+  if (!existsSync(dotGit)) return null;
+  const st = lstatSync(dotGit);
+  if (st.isDirectory()) return dotGit;
+  if (st.isFile()) {
+    const content = readFileSync(dotGit, 'utf8');
+    const match = /^gitdir:\s*(.+)$/imu.exec(content);
+    if (!match) return null;
+    const raw = match[1].trim();
+    return isAbsolute(raw) ? raw : resolve(absWs, raw);
+  }
+  return null;
+}
+
+function normalizeRelativePosix(p) {
+  return String(p || '').replace(/\\/gu, '/').replace(/^\/+|\/+$/gu, '');
+}
+
+function isDeclaredDisposablePath(relPath, declaredDisposablePaths = []) {
+  const norm = normalizeRelativePosix(relPath);
+  if (!norm) return false;
+  for (const rawDecl of (Array.isArray(declaredDisposablePaths) ? declaredDisposablePaths : [])) {
+    const decl = normalizeRelativePosix(rawDecl);
+    if (!decl || decl.includes('..')) continue;
+    if (norm === decl || norm.startsWith(`${decl}/`)) return true;
+  }
+  return false;
+}
+
+function parsePorcelainStatus(stdout) {
+  const staged = [];
+  const unstaged = [];
+  const untracked = [];
+  const ignored = [];
+  // Parse NUL-terminated `git status --porcelain=v1 -z` entries cleanly (handles spaces/quotes safely).
+  const tokens = String(stdout || '').split('\0');
+  for (let i = 0; i < tokens.length; i++) {
+    const entry = tokens[i];
+    if (!entry) continue;
+    const xy = entry.slice(0, 2);
+    const filePath = entry.slice(3);
+    if (xy === '??') {
+      untracked.push(filePath);
+    } else if (xy === '!!') {
+      ignored.push(filePath);
+    } else {
+      const x = xy[0];
+      const y = xy[1];
+      if (x && x !== ' ') staged.push(filePath);
+      if (y && y !== ' ') unstaged.push(filePath);
+      // Renames/copies in `-z` format carry an extra NUL-separated source path token.
+      if (x === 'R' || x === 'C' || y === 'R' || y === 'C') i += 1;
+    }
+  }
+  return { staged, unstaged, untracked, ignored };
+}
+
+/**
+ * Verifies whether a Git worktree is strictly **true-clean** ("losing nothing unique") and therefore
+ * eligible for immediate automatic teardown upon Venue detach:
+ * - Stops Venue-owned writers FIRST via `stopWritersFn` when provided.
+ * - Rejects in-progress Git operations (rebase, merge, cherry-pick, revert, bisect).
+ * - Rejects staged, unstaged, untracked, and ANY unknown ignored files outside `declaredDisposablePaths`.
+ * - Rejects stashes referencing this worktree's branch/HEAD (or any unverified stash when `strictStashes: true`).
+ * - Verifies HEAD is strictly an ancestor of the verified `intendedUpstreamRef` OR an approved durable
+ *   `recoveryRefs` entry (preventing silent loss of local commits after an upstream squash merge or
+ *   when tracking refs are missing/unfetched).
+ */
+export async function verifyWorktreeTrueClean({
+  workspaceDir,
+  intendedUpstreamRef = null,
+  recoveryRefs = [],
+  declaredDisposablePaths = [],
+  stopWritersFn = null,
+  verifyUpstreamFetched = true,
+  strictStashes = false,
+  gitRunner = defaultGitRunner,
+} = {}) {
+  if (typeof workspaceDir !== 'string' || !workspaceDir.trim()) {
+    throw new Error('verifyWorktreeTrueClean requires workspaceDir');
+  }
+  const absWs = resolve(workspaceDir);
+  if (!existsSync(absWs) || !statSync(absWs).isDirectory()) {
+    return {
+      clean: false,
+      dirtyState: 'unknown',
+      reasons: ['workspace-missing'],
+      workspaceDir: absWs,
+      headSha: null,
+      branch: null,
+      upstreamRef: null,
+      inProgressOps: [],
+      stagedFiles: [],
+      unstagedFiles: [],
+      untrackedFiles: [],
+      unknownIgnoredFiles: [],
+      matchingStashes: [],
+      unpushedCommitCount: null,
+    };
+  }
+
+  // 1. Stop Venue-owned writers BEFORE probing workspace state!
+  if (typeof stopWritersFn === 'function') {
+    try {
+      const stopRes = await stopWritersFn();
+      if (stopRes === false || (stopRes && stopRes.stopped === false)) {
+        return {
+          clean: false,
+          dirtyState: 'unknown',
+          reasons: ['writers-not-stopped'],
+          workspaceDir: absWs,
+          headSha: null,
+          branch: null,
+          upstreamRef: null,
+          inProgressOps: [],
+          stagedFiles: [],
+          unstagedFiles: [],
+          untrackedFiles: [],
+          unknownIgnoredFiles: [],
+          matchingStashes: [],
+          unpushedCommitCount: null,
+        };
+      }
+    } catch (err) {
+      return {
+        clean: false,
+        dirtyState: 'unknown',
+        reasons: [`writers-stop-failed:${err?.message || String(err)}`],
+        workspaceDir: absWs,
+        headSha: null,
+        branch: null,
+        upstreamRef: null,
+        inProgressOps: [],
+        stagedFiles: [],
+        unstagedFiles: [],
+        untrackedFiles: [],
+        unknownIgnoredFiles: [],
+        matchingStashes: [],
+        unpushedCommitCount: null,
+      };
+    }
+  }
+
+  const reasons = [];
+  const inProgressOps = [];
+
+  // 2. Inspect worktree gitdir for in-progress Git operations (rebase/merge/cherry-pick/revert/bisect).
+  const gitDir = resolveWorktreeGitDir(absWs);
+  if (!gitDir) {
+    return {
+      clean: false,
+      dirtyState: 'unknown',
+      reasons: ['not-a-git-worktree'],
+      workspaceDir: absWs,
+      headSha: null,
+      branch: null,
+      upstreamRef: null,
+      inProgressOps: [],
+      stagedFiles: [],
+      unstagedFiles: [],
+      untrackedFiles: [],
+      unknownIgnoredFiles: [],
+      matchingStashes: [],
+      unpushedCommitCount: null,
+    };
+  }
+  for (const marker of IN_PROGRESS_GIT_MARKERS) {
+    if (existsSync(join(gitDir, marker.path))) {
+      inProgressOps.push(marker.kind);
+      reasons.push(`in-progress-git-op:${marker.kind}`);
+    }
+  }
+
+  // 3. Check staged, unstaged, untracked, AND ignored files (never blindly allowing node_modules/target!).
+  let statusParsed = { staged: [], unstaged: [], untracked: [], ignored: [] };
+  try {
+    const st = await gitRunner(['-C', absWs, 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignored=matching']);
+    statusParsed = parsePorcelainStatus(st.stdout);
+  } catch (err) {
+    reasons.push(`git-status-failed:${err?.message || String(err)}`);
+  }
+
+  if (statusParsed.staged.length > 0) reasons.push('staged-changes');
+  if (statusParsed.unstaged.length > 0) reasons.push('unstaged-changes');
+  if (statusParsed.untracked.length > 0) reasons.push('untracked-files');
+
+  const unknownIgnoredFiles = statusParsed.ignored.filter(p => !isDeclaredDisposablePath(p, declaredDisposablePaths));
+  if (unknownIgnoredFiles.length > 0) {
+    reasons.push('unknown-ignored-files');
+  }
+
+  // 4. Resolve current HEAD and branch name.
+  let headSha = null;
+  let branch = null;
+  try {
+    const headRes = await gitRunner(['-C', absWs, 'rev-parse', '--verify', 'HEAD']);
+    headSha = headRes.stdout.trim() || null;
+  } catch {
+    reasons.push('unborn-or-missing-head');
+  }
+  try {
+    const brRes = await gitRunner(['-C', absWs, 'symbolic-ref', '--quiet', '--short', 'HEAD']);
+    branch = brRes.stdout.trim() || null;
+  } catch {
+    branch = null; // Detached HEAD
+  }
+
+  // 5. Check stashes touching this worktree's branch/HEAD (never pruning shared stashes).
+  const matchingStashes = [];
+  try {
+    const stashRes = await gitRunner(['-C', absWs, 'stash', 'list', '--format=%H\t%P\t%gs']);
+    const lines = stashRes.stdout.split(/\r?\n/u).filter(Boolean);
+    for (const line of lines) {
+      const [stashHash, parentsRaw = '', msg = ''] = line.split('\t');
+      const parents = parentsRaw.split(/\s+/u).filter(Boolean);
+      const matchesHead = Boolean(headSha && parents.includes(headSha));
+      const matchesBranch = Boolean(branch && (msg.includes(`On ${branch}:`) || msg.includes(`WIP on ${branch}:`)));
+      if (strictStashes || matchesHead || matchesBranch) {
+        matchingStashes.push({ stashHash, message: msg });
+      }
+    }
+    if (matchingStashes.length > 0) {
+      reasons.push('stash-present');
+    }
+  } catch (err) {
+    reasons.push(`stash-check-failed:${err?.message || String(err)}`);
+  }
+
+  // 6. Verify HEAD against intended upstream ref OR explicit durable recovery refs (strictly handling
+  //    unfetched/missing tracking refs and squash-merge commit loss!).
+  let resolvedUpstream = null;
+  let unpushedCommitCount = null;
+  if (headSha) {
+    const candidateRefs = [];
+    if (intendedUpstreamRef) {
+      candidateRefs.push({ ref: assertSafeRef(intendedUpstreamRef, 'intendedUpstreamRef'), kind: 'intended-upstream' });
+    } else if (branch) {
+      try {
+        const upRes = await gitRunner(['-C', absWs, 'rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}']);
+        const tracked = upRes.stdout.trim();
+        if (tracked) candidateRefs.push({ ref: assertSafeRef(tracked, 'trackingUpstream'), kind: 'tracking-upstream' });
+      } catch { /* No configured tracking upstream. */ }
+    }
+    for (const recRef of (Array.isArray(recoveryRefs) ? recoveryRefs : [])) {
+      if (typeof recRef === 'string' && recRef.trim()) {
+        candidateRefs.push({ ref: assertSafeRef(recRef, 'recoveryRef'), kind: 'recovery-ref' });
+      }
+    }
+
+    if (candidateRefs.length === 0) {
+      if (verifyUpstreamFetched) {
+        reasons.push('upstream-unverified');
+      }
+    } else {
+      let coveredByRef = null;
+      let minAhead = null;
+      let anyRefResolved = false;
+      for (const cand of candidateRefs) {
+        try {
+          await gitRunner(['-C', absWs, 'rev-parse', '--verify', `${cand.ref}^{commit}`]);
+          anyRefResolved = true;
+          const cntRes = await gitRunner(['-C', absWs, 'rev-list', '--count', `${cand.ref}..HEAD`]);
+          const ahead = Number(cntRes.stdout.trim());
+          if (Number.isInteger(ahead)) {
+            if (minAhead === null || ahead < minAhead) minAhead = ahead;
+            if (ahead === 0) {
+              coveredByRef = cand.ref;
+              break;
+            }
+          }
+        } catch { /* Ref not yet fetched or does not exist locally. */ }
+      }
+      if (!anyRefResolved) {
+        reasons.push('upstream-ref-unfetched-or-missing');
+      } else if (coveredByRef) {
+        resolvedUpstream = coveredByRef;
+        unpushedCommitCount = 0;
+      } else {
+        unpushedCommitCount = minAhead;
+        reasons.push('commits-not-in-upstream-or-recovery-ref');
+      }
+    }
+  }
+
+  const clean = reasons.length === 0;
+  let dirtyState = 'clean';
+  if (!clean) {
+    if (
+      reasons.includes('staged-changes')
+      || reasons.includes('unstaged-changes')
+      || reasons.includes('untracked-files')
+      || reasons.includes('unknown-ignored-files')
+      || inProgressOps.length > 0
+      || matchingStashes.length > 0
+    ) {
+      dirtyState = 'dirty';
+    } else if (reasons.includes('commits-not-in-upstream-or-recovery-ref')) {
+      dirtyState = 'ahead';
+    } else {
+      dirtyState = 'unknown';
+    }
+  }
+
+  return {
+    clean,
+    dirtyState,
+    reasons,
+    workspaceDir: absWs,
+    headSha,
+    branch,
+    upstreamRef: resolvedUpstream,
+    inProgressOps,
+    stagedFiles: statusParsed.staged,
+    unstagedFiles: statusParsed.unstaged,
+    untrackedFiles: statusParsed.untracked,
+    unknownIgnoredFiles,
+    matchingStashes,
+    unpushedCommitCount,
+  };
+}
+
+/**
+ * Safely disposes a verified true-clean Git worktree upon Venue detach:
+ * - Refuses disposal unless `verification.clean === true`.
+ * - Removes ONLY the target worktree (never `--force`, never pruning shared refs, stashes, or remotes).
+ * - Optionally deletes ONLY the worktree's own local branch using safe `-d` (never `-D`) when verified merged.
+ */
+export async function disposeCleanWorktree({
+  repoPath,
+  workspaceDir,
+  branch = null,
+  deleteBranch = false,
+  verification,
+  gitRunner = defaultGitRunner,
+} = {}) {
+  if (!verification || verification.clean !== true) {
+    const err = new Error(
+      `Refusing worktree disposal for "${workspaceDir}": worktree is not verified true-clean (dirtyState=${verification?.dirtyState || 'unknown'}, reasons=${(verification?.reasons || []).join(',') || 'unverified'})`,
+    );
+    err.code = 'requires-settlement';
+    throw err;
+  }
+  const absRepo = resolve(repoPath);
+  const absWs = resolve(workspaceDir);
+  if (absRepo.toLowerCase() === absWs.toLowerCase()) {
+    const err = new Error('Refusing to dispose primary repository anchor directory');
+    err.code = 'forbidden';
+    throw err;
+  }
+
+  await gitRunner(['-C', absRepo, 'worktree', 'remove', absWs]);
+  let branchDeleted = false;
+  if (deleteBranch && typeof branch === 'string' && branch.trim()) {
+    const safeBranch = assertSafeRef(branch, 'branch');
+    try {
+      // Strictly lowercase `-d` (merged-only); never force-delete (`-D`) a branch!
+      await gitRunner(['-C', absRepo, 'branch', '-d', safeBranch]);
+      branchDeleted = true;
+    } catch {
+      branchDeleted = false;
+    }
+  }
+  return {
+    disposed: true,
+    workspaceDir: absWs,
+    branchDeleted,
+    headSha: verification.headSha || null,
+    upstreamRef: verification.upstreamRef || null,
+  };
+}
+
+/**
+ * Out-of-worktree reproducible dependency/build cache pool:
+ * - Lives strictly OUTSIDE disposable worktrees under an independent disk quota & LRU eviction policy.
+ * - Scoped by `(trustScope, platform, toolchain)` so incompatible trust boundaries never share caches.
+ * - Entries are addressed by verified input manifest SHA-256 digest rather than arbitrary writable output.
+ */
+export function createExternalCachePool({
+  cacheRoot,
+  maxBytes = 512 * 1024 * 1024,
+  nowMs = () => Date.now(),
+} = {}) {
+  if (typeof cacheRoot !== 'string' || !cacheRoot.trim()) {
+    throw new Error('createExternalCachePool requires cacheRoot');
+  }
+  if (!Number.isFinite(maxBytes) || maxBytes < 1024) {
+    throw new Error('createExternalCachePool maxBytes must be >= 1024');
+  }
+  const absRoot = resolve(cacheRoot);
+  mkdirSync(absRoot, { recursive: true, mode: 0o700 });
+  const indexPath = join(absRoot, 'cache-index.json');
+
+  function assertSafeScopePart(val, label) {
+    const s = String(val || '').trim().toLowerCase();
+    if (!SAFE_ID_RE.test(s) || s.includes('..') || s.includes('/') || s.includes('\\')) {
+      throw new Error(`Invalid cache ${label}: "${String(val)}"`);
+    }
+    return s;
+  }
+
+  function loadIndex() {
+    if (!existsSync(indexPath)) return { entries: {} };
+    try {
+      const parsed = JSON.parse(readFileSync(indexPath, 'utf8'));
+      return parsed && typeof parsed.entries === 'object' ? parsed : { entries: {} };
+    } catch {
+      return { entries: {} };
+    }
+  }
+
+  function saveIndex(idx) {
+    writeFileSync(indexPath, `${JSON.stringify(idx, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+  }
+
+  function assertOutsideWorktree(worktreeDir) {
+    if (!worktreeDir) return;
+    const absWt = resolve(worktreeDir);
+    const rel = relative(absWt, absRoot);
+    if (!rel || (!rel.startsWith('..') && !isAbsolute(rel))) {
+      throw new Error(`External cacheRoot "${absRoot}" must live strictly outside disposable worktree "${absWt}"`);
+    }
+  }
+
+  function scopeKeyFor({ trustScope, platform, toolchain, inputManifestHash }) {
+    const t = assertSafeScopePart(trustScope || 'default', 'trustScope');
+    const p = assertSafeScopePart(platform || process.platform, 'platform');
+    const tc = assertSafeScopePart(toolchain || 'default', 'toolchain');
+    const digest = typeof inputManifestHash === 'string' && /^[a-f0-9]{16,64}$/iu.test(inputManifestHash.trim())
+      ? inputManifestHash.trim().toLowerCase()
+      : createHash('sha256').update(String(inputManifestHash || ''), 'utf8').digest('hex').slice(0, 32);
+    return { key: `${t}/${p}/${tc}/${digest}`, relDir: join(t, p, tc, digest), trustScope: t, platform: p, toolchain: tc, digest };
+  }
+
+  function put({ trustScope, platform, toolchain, inputManifestHash, payload, worktreeDir = null }) {
+    assertOutsideWorktree(worktreeDir);
+    const bytes = Buffer.isBuffer(payload) ? payload : Buffer.from(String(payload || ''), 'utf8');
+    if (bytes.length > maxBytes) {
+      const err = new Error(`Cache artifact (${bytes.length} bytes) exceeds external cache pool quota (${maxBytes} bytes)`);
+      err.code = 'quota-exceeded';
+      throw err;
+    }
+    const sc = scopeKeyFor({ trustScope, platform, toolchain, inputManifestHash });
+    const entryDir = join(absRoot, sc.relDir);
+    mkdirSync(entryDir, { recursive: true, mode: 0o700 });
+    const dataFile = join(entryDir, 'artifact.bin');
+    writeFileSync(dataFile, bytes, { mode: 0o600 });
+
+    const idx = loadIndex();
+    idx.entries[sc.key] = {
+      key: sc.key,
+      relPath: normalize(join(sc.relDir, 'artifact.bin')),
+      trustScope: sc.trustScope,
+      platform: sc.platform,
+      toolchain: sc.toolchain,
+      digest: sc.digest,
+      sizeBytes: bytes.length,
+      lastAccessedMs: nowMs(),
+    };
+
+    // Enforce independent external-cache quota via strict LRU eviction!
+    const evicted = [];
+    const totalBytes = () => Object.values(idx.entries).reduce((sum, e) => sum + Number(e.sizeBytes || 0), 0);
+    while (totalBytes() > maxBytes) {
+      const victims = Object.values(idx.entries)
+        .filter(e => e.key !== sc.key)
+        .sort((a, b) => (a.lastAccessedMs - b.lastAccessedMs) || a.key.localeCompare(b.key));
+      if (victims.length === 0) break;
+      const victim = victims[0];
+      const victimPath = resolve(absRoot, victim.relPath);
+      try { rmSync(victimPath, { force: true }); } catch {}
+      delete idx.entries[victim.key];
+      evicted.push(victim.key);
+    }
+    saveIndex(idx);
+    return { key: sc.key, path: dataFile, sizeBytes: bytes.length, evicted };
+  }
+
+  function get({ trustScope, platform, toolchain, inputManifestHash }) {
+    const sc = scopeKeyFor({ trustScope, platform, toolchain, inputManifestHash });
+    const idx = loadIndex();
+    const entry = idx.entries[sc.key];
+    if (!entry) return null;
+    const dataFile = resolve(absRoot, entry.relPath);
+    if (!existsSync(dataFile)) {
+      delete idx.entries[sc.key];
+      saveIndex(idx);
+      return null;
+    }
+    entry.lastAccessedMs = nowMs();
+    saveIndex(idx);
+    return { ...entry, path: dataFile, data: readFileSync(dataFile) };
+  }
+
+  function stats() {
+    const idx = loadIndex();
+    const entries = Object.values(idx.entries);
+    return {
+      cacheRoot: absRoot,
+      maxBytes,
+      entryCount: entries.length,
+      usedBytes: entries.reduce((sum, e) => sum + Number(e.sizeBytes || 0), 0),
+    };
+  }
+
+  return { put, get, stats, assertOutsideWorktree };
+}

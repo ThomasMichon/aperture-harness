@@ -4,6 +4,11 @@ import { openPipeStream } from './ssh-bridge.mjs';
 import { assertValidVenuePrefix } from './state-ahp.mjs';
 import { isAdminActor } from './state-service.mjs';
 import { StateStoreError, createNdjsonLineParser } from './state-store.mjs';
+import {
+  evaluateHostStateReclamation,
+  evaluateIdleSessionRetirement,
+  normalizeSuspendedVenueDescriptors,
+} from './thread-custody.mjs';
 
 export const GATEWAY_CONTROL_SERVICE = 'gateway-control';
 export const GATEWAY_CONTROL_PROTOCOL = 'gateway-control/1';
@@ -497,14 +502,120 @@ export const CONTROL_OPERATIONS = Object.freeze([
     op: 'claims.transfer',
     mcpName: 'aperture_claims_transfer',
     mutating: true,
-    description: 'Transfer an open resource ownership claim atomically from one session to another live session.',
+    description: 'Transfer an open resource ownership claim atomically to another Thread or live session.',
     inputSchema: {
       type: 'object',
-      required: ['claimId', 'toSessionId'],
+      required: ['claimId'],
       properties: {
         claimId: { type: 'string' },
+        toThreadId: { type: 'string' },
         toSessionId: { type: 'string' },
         reason: { type: 'string' },
+      },
+    },
+  },
+  {
+    op: 'threads.list',
+    mcpName: 'aperture_threads_list',
+    mutating: false,
+    description: 'List durable Threads (custody owners) across the fleet with their status, active session, executionRevision, and handback.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        status: { type: 'string', enum: ['active', 'paused', 'archived', 'done'] },
+        owner: { type: 'string' },
+        activeSessionId: { type: 'string' },
+      },
+    },
+  },
+  {
+    op: 'threads.get',
+    mcpName: 'aperture_threads_get',
+    mutating: false,
+    description: 'Get a single Thread with its durable handback and open custody claims.',
+    inputSchema: {
+      type: 'object',
+      required: ['threadId'],
+      properties: {
+        threadId: { type: 'string' },
+      },
+    },
+  },
+  {
+    op: 'threads.upsert',
+    mcpName: 'aperture_threads_upsert',
+    mutating: true,
+    description: 'Create or update a durable Thread custody owner (preserving open custody across executionRevision increments).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        threadId: { type: 'string' },
+        title: { type: 'string' },
+        status: { type: 'string', enum: ['active', 'paused', 'archived', 'done'] },
+        activeSessionId: { type: ['string', 'null'] },
+        incrementExecutionRevision: { type: 'boolean' },
+        handback: { type: 'object' },
+        metadata: { type: 'object' },
+      },
+    },
+  },
+  {
+    op: 'threads.archive',
+    mcpName: 'aperture_threads_archive',
+    mutating: true,
+    description: 'Archive a Thread while strictly preserving all open Thread-level resource ownership claims.',
+    inputSchema: {
+      type: 'object',
+      required: ['threadId'],
+      properties: {
+        threadId: { type: 'string' },
+        reason: { type: 'string' },
+      },
+    },
+  },
+  {
+    op: 'threads.handback',
+    mcpName: 'aperture_threads_handback',
+    mutating: true,
+    description: 'Write a concise durable Thread handback (decisions, pending work, custody pointers, artifact refs) for fast fresh-session ramp-in.',
+    inputSchema: {
+      type: 'object',
+      required: ['threadId', 'handback'],
+      properties: {
+        threadId: { type: 'string' },
+        sessionId: { type: 'string' },
+        handback: { type: 'object' },
+      },
+    },
+  },
+  {
+    op: 'sessions.retireIdle',
+    mcpName: 'aperture_sessions_retire_idle',
+    mutating: true,
+    description: 'Aggressively retire a non-suspended idle session at a true quiet boundary once all Venues are deliberately detached (never blocking on Thread custody or Search/Chronicle indexing).',
+    inputSchema: {
+      type: 'object',
+      required: ['sessionId'],
+      properties: {
+        sessionId: { type: 'string' },
+        quietBoundary: { type: 'object' },
+        terminalBoundary: { type: 'object' },
+        reason: { type: 'string' },
+      },
+    },
+  },
+  {
+    op: 'sessions.checkStateReclamation',
+    mcpName: 'aperture_sessions_check_state_reclamation',
+    mutating: false,
+    description: 'Check whether protected Host /state for a retired session may be reclaimed based on Session Logging terminal boundary accounting.',
+    inputSchema: {
+      type: 'object',
+      required: ['sessionId'],
+      properties: {
+        sessionId: { type: 'string' },
+        accounting: { type: 'object' },
+        retentionExpiresAtMs: { type: 'number' },
       },
     },
   },
@@ -767,6 +878,7 @@ export function createControlPlane({
     const claims = filter.machineId
       ? allClaims.filter(c => c.machineId === filter.machineId || sessionIdSet.has(c.sessionId))
       : allClaims;
+    const threads = typeof store.listThreads === 'function' ? store.listThreads({}) : [];
 
     return {
       protocol: GATEWAY_CONTROL_PROTOCOL,
@@ -781,6 +893,7 @@ export function createControlPlane({
       worktrees,
       sessions,
       attachments,
+      threads,
       claims,
     };
   }
@@ -1530,24 +1643,45 @@ export function createControlPlane({
             if (!latestBeforeWrite || latestBeforeWrite.status === 'closed') {
               throw new StateStoreError('conflict', `Session "${sid}" was closed concurrently and cannot transition to suspended`);
             }
+            const preservedClaims = typeof store.listClaims === 'function'
+              ? store.listClaims({ sessionId: sid }).filter(c => c.status === 'active' || c.status === 'requires-settlement')
+              : [];
+            const claimByVenue = new Map(preservedClaims.filter(c => c.venueId).map(c => [c.venueId, c]));
+            const rawDescriptors = Array.isArray(params.venueDescriptors)
+              ? params.venueDescriptors
+              : savedVenues.map(sp => {
+                const v = store.getVenue(sp.venueId);
+                const cl = claimByVenue.get(sp.venueId) || null;
+                return {
+                  venueId: sp.venueId,
+                  prefix: sp.prefix || v?.prefix || null,
+                  machineId: v?.machineId || cl?.machineId || null,
+                  sourceId: v?.sourceId || null,
+                  repoKey: v?.metadata?.repoKey || v?.metadata?.repo || cl?.repo || null,
+                  ref: v?.metadata?.branch || v?.metadata?.ref || cl?.branch || null,
+                  claimId: cl?.claimId || null,
+                  disposedClean: Boolean(v?.metadata?.disposedClean),
+                };
+              });
+            const suspendedVenueDescriptors = normalizeSuspendedVenueDescriptors(rawDescriptors);
             const updatedSess = store.updateSessionStatus(sid, {
               status: 'suspended',
               metadata: {
                 ...(latestBeforeWrite.metadata || {}),
                 suspendedAt: new Date().toISOString(),
+                ...(typeof params.suspensionExpiresAt === 'string' ? { suspensionExpiresAt: params.suspensionExpiresAt } : {}),
                 suspendReason: typeof params.reason === 'string' && params.reason.trim() ? params.reason.trim().slice(0, 256) : 'operator-stop',
                 suspendedVenues: savedVenues,
                 suspendedVenueIds: savedVenueIds,
+                suspendedVenueDescriptors,
               },
             });
-            const preservedClaims = typeof store.listClaims === 'function'
-              ? store.listClaims({ sessionId: sid }).filter(c => c.status === 'active' || c.status === 'requires-settlement')
-              : [];
             emitChange('session.suspended', { sessionId: sid, detachedVenueIds: savedVenueIds, preservedClaimCount: preservedClaims.length });
             return {
               session: updatedSess,
               hostSuspended,
               detachedVenueIds: savedVenueIds,
+              suspendedVenueDescriptors,
               preservedClaims,
               resumable: true,
             };
@@ -1731,18 +1865,22 @@ export function createControlPlane({
               const currentOpen = typeof store.listClaims === 'function'
                 ? store.listClaims({ sessionId: sid }).filter(c => c.status === 'active' || c.status === 'requires-settlement')
                 : [];
-              const blocking = currentOpen.filter(
+              // Thread-owned custody survives session retirement and NEVER blocks retiring the worker session!
+              // Standalone session-only claims (without a Thread owner) still gate closure unless force=true.
+              const sessionOnlyOpen = currentOpen.filter(c => c.ownerKind !== 'thread' && !c.threadId);
+              const threadOwnedOpen = currentOpen.filter(c => c.ownerKind === 'thread' || Boolean(c.threadId));
+              const blocking = sessionOnlyOpen.filter(
                 c => c.dirtyState === 'dirty' || c.dirtyState === 'ahead' || c.status === 'requires-settlement',
               );
               if (blocking.length > 0 && !force) {
                 const labels = blocking.map(c => `${c.claimId} (${c.repo || c.resourceId}: ${c.dirtyState})`).join(', ');
                 throw new StateStoreError(
                   'requires-settlement',
-                  `Cannot close session "${sid}" while ${blocking.length} ownership claim(s) require settlement: ${labels}. Reattach and settle or transfer claims first (or pass force=true with a reason).`,
+                  `Cannot close session "${sid}" while ${blocking.length} standalone ownership claim(s) require settlement: ${labels}. Reattach and settle or transfer claims first (or pass force=true with a reason).`,
                   { blockingClaims: blocking },
                 );
               }
-              return currentOpen;
+              return { sessionOnlyOpen, threadOwnedOpen };
             };
 
             // Pre-flight claim check before draining Venues.
@@ -1789,14 +1927,21 @@ export function createControlPlane({
               });
             }
 
-            // Re-read open claims AFTER Venue drain so any claim that became dirty mid-drain blocks closure!
-            const openClaimsAfterDrain = checkBlockingClaims();
+            // Re-read open claims AFTER Venue drain so any standalone claim that became dirty mid-drain blocks closure!
+            const { sessionOnlyOpen, threadOwnedOpen } = checkBlockingClaims();
             const releaseClean = params.releaseCleanClaims !== false;
             const releasedClaims = [];
-            for (const c of openClaimsAfterDrain) {
+            for (const c of sessionOnlyOpen) {
               if (force || releaseClean) {
                 const rel = store.releaseClaim(c.claimId, { force, reason });
                 releasedClaims.push(rel);
+              }
+            }
+
+            // Release short-lived execution lease on any Threads referencing this retired session (preserving Thread custody!).
+            if (typeof store.listThreads === 'function') {
+              for (const thr of store.listThreads({ activeSessionId: sid })) {
+                store.upsertThread({ threadId: thr.threadId, activeSessionId: null });
               }
             }
 
@@ -1818,6 +1963,13 @@ export function createControlPlane({
             }
 
             const latestSess = store.getSession(sid) || sess;
+            const terminalBoundary = params.terminalBoundary && typeof params.terminalBoundary === 'object'
+              ? {
+                sourceGeneration: Number(params.terminalBoundary.sourceGeneration),
+                terminalPosition: Number(params.terminalBoundary.terminalPosition),
+                recordedAt: new Date().toISOString(),
+              }
+              : (latestSess.metadata?.terminalBoundary || null);
             const closedSess = store.updateSessionStatus(sid, {
               status: 'closed',
               metadata: {
@@ -1826,15 +1978,108 @@ export function createControlPlane({
                 closeReason: reason,
                 suspendedVenues: [],
                 suspendedVenueIds: [],
+                ...(terminalBoundary ? { terminalBoundary } : {}),
               },
             });
-            emitChange('session.closed', { sessionId: sid, detachedVenueIds, releasedClaimCount: releasedClaims.length });
+            emitChange('session.closed', {
+              sessionId: sid,
+              detachedVenueIds,
+              releasedClaimCount: releasedClaims.length,
+              preservedThreadClaimCount: threadOwnedOpen.length,
+            });
             return {
               session: closedSess,
               closed: true,
               detachedVenueIds,
               releasedClaims,
+              preservedThreadClaims: threadOwnedOpen,
             };
+          });
+          break;
+        }
+        case 'sessions.retireIdle': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing idle session retirement');
+          }
+          const sid = typeof params.sessionId === 'string' ? params.sessionId.trim() : '';
+          if (!sid) throw new StateStoreError('invalid-input', 'sessions.retireIdle requires sessionId');
+          result = await withSessionLifecycleLock(sid, async () => {
+            const sess = store.getSession(sid);
+            if (!sess) throw new StateStoreError('not-found', `Session not found: ${sid}`);
+            assertMachineAuthorized(sess.machineId, actor, admin);
+            assertOwnedOrAdmin(sess, actor, admin, `session "${sid}"`);
+            const atts = store.listAttachments({ sessionId: sid });
+            const evaluation = evaluateIdleSessionRetirement({
+              session: sess,
+              attachments: atts,
+              quietBoundary: params.quietBoundary || {},
+            });
+            if (!evaluation.eligible) {
+              return { retired: false, session: sess, evaluation };
+            }
+            const openClaims = store.listClaims({ sessionId: sid }).filter(c => c.status === 'active' || c.status === 'requires-settlement');
+            const sessionOnlyDirty = openClaims.filter(
+              c => c.ownerKind !== 'thread' && !c.threadId && (c.dirtyState === 'dirty' || c.dirtyState === 'ahead' || c.status === 'requires-settlement'),
+            );
+            if (sessionOnlyDirty.length > 0) {
+              return {
+                retired: false,
+                session: sess,
+                evaluation: { eligible: false, reason: 'standalone-session-dirty-claims-require-settlement' },
+                blockingClaims: sessionOnlyDirty,
+              };
+            }
+            for (const c of openClaims.filter(c => c.ownerKind !== 'thread' && !c.threadId)) {
+              store.releaseClaim(c.claimId, { force: false, reason: 'idle-retirement-clean' });
+            }
+            if (typeof store.listThreads === 'function') {
+              for (const thr of store.listThreads({ activeSessionId: sid })) {
+                store.upsertThread({ threadId: thr.threadId, activeSessionId: null });
+              }
+            }
+            const terminalBoundary = params.terminalBoundary && typeof params.terminalBoundary === 'object'
+              ? {
+                sourceGeneration: Number(params.terminalBoundary.sourceGeneration),
+                terminalPosition: Number(params.terminalBoundary.terminalPosition),
+                recordedAt: new Date().toISOString(),
+              }
+              : (sess.metadata?.terminalBoundary || null);
+            const closedSess = store.updateSessionStatus(sid, {
+              status: 'closed',
+              metadata: {
+                ...(sess.metadata || {}),
+                closedAt: new Date().toISOString(),
+                closeReason: typeof params.reason === 'string' && params.reason.trim() ? params.reason.trim().slice(0, 256) : evaluation.reason,
+                ...(terminalBoundary ? { terminalBoundary } : {}),
+              },
+            });
+            const preservedThreadClaims = openClaims.filter(c => c.ownerKind === 'thread' || Boolean(c.threadId));
+            emitChange('session.retired_idle', { sessionId: sid, reason: evaluation.reason, preservedThreadClaimCount: preservedThreadClaims.length });
+            return {
+              retired: true,
+              session: closedSess,
+              evaluation,
+              preservedThreadClaims,
+            };
+          });
+          break;
+        }
+        case 'sessions.checkStateReclamation': {
+          const sid = typeof params.sessionId === 'string' ? params.sessionId.trim() : '';
+          if (!sid) throw new StateStoreError('invalid-input', 'sessions.checkStateReclamation requires sessionId');
+          const sess = store.getSession(sid);
+          if (!sess) throw new StateStoreError('not-found', `Session not found: ${sid}`);
+          assertMachineAuthorized(sess.machineId, actor, admin);
+          assertOwnedOrAdmin(sess, actor, admin, `session "${sid}"`);
+          if (sess.status !== 'closed') {
+            result = { reclaimable: false, reason: 'session-not-closed', unrecoverableGap: false };
+            break;
+          }
+          const tb = params.terminalBoundary || sess.metadata?.terminalBoundary || null;
+          result = evaluateHostStateReclamation({
+            terminalBoundary: tb,
+            accounting: params.accounting || {},
+            retentionExpiresAtMs: params.retentionExpiresAtMs ?? null,
           });
           break;
         }
@@ -2971,20 +3216,85 @@ export function createControlPlane({
           });
           break;
         }
+        case 'threads.list':
+          result = store.listThreads(params);
+          break;
+        case 'threads.get': {
+          const thr = typeof params.threadId === 'string' ? store.getThread(params.threadId) : null;
+          if (!thr) throw new StateStoreError('not-found', `Thread not found: ${params.threadId}`);
+          const claims = store.listClaims({ threadId: thr.threadId }).filter(c => c.status === 'active' || c.status === 'requires-settlement');
+          result = { ...thr, openClaims: claims };
+          break;
+        }
+        case 'threads.upsert': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing thread mutation');
+          }
+          if (typeof params.threadId === 'string') {
+            const existing = store.getThread(params.threadId);
+            if (existing) assertOwnedOrAdmin(existing, actor, admin, `thread "${params.threadId}"`);
+          }
+          if (typeof params.activeSessionId === 'string') {
+            const sess = store.getSession(params.activeSessionId);
+            if (!sess) throw new StateStoreError('not-found', `Session not found: ${params.activeSessionId}`);
+            assertMachineAuthorized(sess.machineId, actor, admin);
+            assertOwnedOrAdmin(sess, actor, admin, `session "${params.activeSessionId}"`);
+          }
+          result = store.upsertThread({
+            ...params,
+            owner: admin && params.owner ? params.owner : actor.principal,
+          });
+          emitChange('thread.upserted', { threadId: result.threadId, status: result.status, executionRevision: result.executionRevision });
+          break;
+        }
+        case 'threads.archive': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing thread archive');
+          }
+          const existing = typeof params.threadId === 'string' ? store.getThread(params.threadId) : null;
+          if (!existing) throw new StateStoreError('not-found', `Thread not found: ${params.threadId}`);
+          assertOwnedOrAdmin(existing, actor, admin, `thread "${params.threadId}"`);
+          result = store.archiveThread(params.threadId, { reason: typeof params.reason === 'string' ? params.reason : null });
+          emitChange('thread.archived', { threadId: params.threadId, openClaimsCount: result.openClaimsCount });
+          break;
+        }
+        case 'threads.handback': {
+          if (store.readOnly || store.standby) {
+            throw new StateStoreError('standby-writer', 'Gateway state store is read-only or in standby; refusing thread handback');
+          }
+          const existing = typeof params.threadId === 'string' ? store.getThread(params.threadId) : null;
+          if (!existing) throw new StateStoreError('not-found', `Thread not found: ${params.threadId}`);
+          assertOwnedOrAdmin(existing, actor, admin, `thread "${params.threadId}"`);
+          result = store.recordThreadHandback(params.threadId, params.handback, {
+            sessionId: typeof params.sessionId === 'string' ? params.sessionId : null,
+          });
+          emitChange('thread.handback', { threadId: params.threadId });
+          break;
+        }
         case 'claims.list':
           result = store.listClaims(params);
           break;
         case 'claims.upsert': {
-          const sess = typeof params.sessionId === 'string' ? store.getSession(params.sessionId) : null;
-          if (!sess) throw new StateStoreError('not-found', `Session not found: ${params.sessionId}`);
-          assertMachineAuthorized(sess.machineId, actor, admin);
-          assertOwnedOrAdmin(sess, actor, admin, `session "${params.sessionId}"`);
+          if (params.threadId) {
+            const thr = typeof params.threadId === 'string' ? store.getThread(params.threadId) : null;
+            if (!thr) throw new StateStoreError('not-found', `Thread not found: ${params.threadId}`);
+            assertOwnedOrAdmin(thr, actor, admin, `thread "${params.threadId}"`);
+          }
+          if (params.sessionId) {
+            const sess = typeof params.sessionId === 'string' ? store.getSession(params.sessionId) : null;
+            if (!sess) throw new StateStoreError('not-found', `Session not found: ${params.sessionId}`);
+            assertMachineAuthorized(sess.machineId, actor, admin);
+            assertOwnedOrAdmin(sess, actor, admin, `session "${params.sessionId}"`);
+          }
+          if (!params.threadId && !params.sessionId) {
+            throw new StateStoreError('invalid-input', 'claims.upsert requires threadId or sessionId');
+          }
           if (params.machineId) assertMachineAuthorized(params.machineId, actor, admin);
           result = store.upsertClaim({
             ...params,
             owner: admin && params.owner ? params.owner : actor.principal,
           });
-          emitChange('claim.upserted', { claimId: result.claimId, sessionId: result.sessionId, status: result.status });
+          emitChange('claim.upserted', { claimId: result.claimId, threadId: result.threadId, sessionId: result.sessionId, status: result.status });
           break;
         }
         case 'claims.release': {
@@ -2996,22 +3306,39 @@ export function createControlPlane({
             force: Boolean(params.force),
             reason: typeof params.reason === 'string' ? params.reason : null,
           });
-          emitChange('claim.released', { claimId: result.claimId, sessionId: result.sessionId });
+          emitChange('claim.released', { claimId: result.claimId, threadId: result.threadId, sessionId: result.sessionId });
           break;
         }
         case 'claims.transfer': {
           const existing = typeof params.claimId === 'string' ? store.getClaim(params.claimId) : null;
           if (!existing) throw new StateStoreError('not-found', `Claim not found: ${params.claimId}`);
           assertOwnedOrAdmin(existing, actor, admin, `claim "${params.claimId}"`);
-          const targetSess = typeof params.toSessionId === 'string' ? store.getSession(params.toSessionId) : null;
-          if (!targetSess) throw new StateStoreError('not-found', `Target session not found: ${params.toSessionId}`);
-          assertMachineAuthorized(targetSess.machineId, actor, admin);
-          assertOwnedOrAdmin(targetSess, actor, admin, `session "${params.toSessionId}"`);
+          if (existing.machineId) assertMachineAuthorized(existing.machineId, actor, admin);
+          if (!params.toThreadId && !params.toSessionId) {
+            throw new StateStoreError('invalid-input', 'claims.transfer requires toThreadId or toSessionId');
+          }
+          if (params.toThreadId) {
+            const targetThread = typeof params.toThreadId === 'string' ? store.getThread(params.toThreadId) : null;
+            if (!targetThread) throw new StateStoreError('not-found', `Target thread not found: ${params.toThreadId}`);
+            assertOwnedOrAdmin(targetThread, actor, admin, `thread "${params.toThreadId}"`);
+          }
+          if (params.toSessionId) {
+            const targetSess = typeof params.toSessionId === 'string' ? store.getSession(params.toSessionId) : null;
+            if (!targetSess) throw new StateStoreError('not-found', `Target session not found: ${params.toSessionId}`);
+            assertMachineAuthorized(targetSess.machineId, actor, admin);
+            assertOwnedOrAdmin(targetSess, actor, admin, `session "${params.toSessionId}"`);
+          }
           result = store.transferClaim(params.claimId, {
-            toSessionId: params.toSessionId,
+            toThreadId: typeof params.toThreadId === 'string' ? params.toThreadId : null,
+            toSessionId: typeof params.toSessionId === 'string' ? params.toSessionId : null,
             reason: typeof params.reason === 'string' ? params.reason : null,
           });
-          emitChange('claim.transferred', { fromClaimId: params.claimId, toClaimId: result.claim.claimId, toSessionId: params.toSessionId });
+          emitChange('claim.transferred', {
+            fromClaimId: params.claimId,
+            toClaimId: result.claim.claimId,
+            toThreadId: result.claim.threadId,
+            toSessionId: result.claim.sessionId,
+          });
           break;
         }
         case 'connections.validate': {

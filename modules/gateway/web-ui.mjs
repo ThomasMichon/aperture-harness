@@ -1440,6 +1440,14 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       const hostsById = new Map((snap.hosts || []).map(h => [h.hostId, h]));
       const venuesById = new Map((snap.venues || []).map(v => [v.venueId, v]));
       const claims = (snap.claims || []).filter(c => c.status === 'active' || c.status === 'requires-settlement');
+      const threadsById = new Map((snap.threads || []).map(t => [t.threadId, t]));
+      for (const c of claims) {
+        if (c.threadId && !threadsById.has(c.threadId)) {
+          threadsById.set(c.threadId, { threadId: c.threadId, title: c.threadId, status: 'active', executionRevision: 1, activeSessionId: null, handback: null });
+        }
+      }
+      const threads = [...threadsById.values()]
+        .sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
       const liveAttachments = [];
       for (const s of ahpSessions) {
         for (const a of (s.attachments || [])) {
@@ -1513,19 +1521,21 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       for (const c of claims) {
         const targetNodeId = c.venueId && resources.has('venue:' + c.venueId) ? ('venue:' + c.venueId) : ('claim:' + c.claimId);
         if (!resources.has(targetNodeId)) continue;
-        if (attachedPairs.has(c.sessionId + '->' + targetNodeId)) continue;
+        if (!c.threadId && attachedPairs.has(c.sessionId + '->' + targetNodeId)) continue;
+        const fromId = c.threadId ? ('thread:' + c.threadId) : ('sess:' + c.sessionId);
         edges.push({
           id: 'own:' + c.claimId,
-          fromNodeId: 'sess:' + c.sessionId,
+          fromNodeId: fromId,
           toNodeId: targetNodeId,
           kind: 'owned-detached',
           color: '#f778ba',
           label: 'owned (' + (c.dirtyState || c.status) + ')',
-          sessionId: c.sessionId,
+          threadId: c.threadId || null,
+          sessionId: c.sessionId || null,
         });
       }
 
-      return { ahpSessions, hostsById, venuesById, claims, resources: [...resources.values()], edges };
+      return { ahpSessions, threads, hostsById, venuesById, claims, resources: [...resources.values()], edges };
     }
 
     function applyHoverIsolation(focusNodeId) {
@@ -1653,8 +1663,78 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       idsRow.style.flexWrap = 'wrap';
       if (r.venue?.venueId) idsRow.append(makeCopyPill('venue: ' + r.venue.venueId, r.venue.venueId, 'Copy Venue ID'));
       if (r.claim?.claimId) idsRow.append(makeCopyPill('claim: ' + r.claim.claimId, r.claim.claimId, 'Copy Claim ID'));
+      if (r.claim?.threadId) idsRow.append(makeCopyPill('thread: ' + r.claim.threadId, r.claim.threadId, 'Copy owning Thread ID'));
       node.append(top, el('div', r.subtitle, 'ep-sub'), idsRow);
       node.addEventListener('mouseenter', () => applyHoverIsolation(r.nodeId));
+      node.addEventListener('mouseleave', () => applyHoverIsolation(null));
+      return node;
+    }
+
+    function makeThreadNode(t, threadClaims) {
+      const node = el('div', '', 'entity-pill topo-node thread-node');
+      node.setAttribute('data-topo-node', 'thread:' + t.threadId);
+      const hasDirty = threadClaims.some(c => c.dirtyState === 'dirty' || c.dirtyState === 'ahead' || c.status === 'requires-settlement');
+      node.style.borderLeftColor = hasDirty ? '#f778ba' : '#58a6ff';
+      const top = el('div', '', 'ep-top');
+      top.append(
+        el('span', '🧵 ' + (t.title || t.threadId)),
+        el('span', t.status + ' · rev ' + (t.executionRevision || 1), 'pill ' + (hasDirty ? 'bad' : (t.status === 'active' ? 'ok' : ''))),
+      );
+      const sub = el('div', '', 'ep-sub');
+      sub.style.display = 'flex';
+      sub.style.alignItems = 'center';
+      sub.style.gap = '6px';
+      sub.style.flexWrap = 'wrap';
+      sub.append(
+        makeCopyPill(t.threadId, t.threadId, 'Copy Thread ID'),
+        el('span', threadClaims.length + ' open claim(s)'),
+        el('span', t.activeSessionId ? ('lease: ' + t.activeSessionId.slice(0, 8)) : 'idle (0 sessions)'),
+      );
+      node.append(top, sub);
+
+      // Inline Thread Obligation Drawer (durable custody survives session retirement & Thread archival)
+      const drawer = document.createElement('details');
+      drawer.className = 'thread-obligation-drawer';
+      if (hasDirty) drawer.open = true;
+      const summary = document.createElement('summary');
+      summary.className = 'ep-sub';
+      summary.style.cursor = 'pointer';
+      summary.textContent = 'Thread Obligation Drawer (' + threadClaims.length + ' claim(s)' + (t.handback?.summary ? ' · handback ready' : '') + ')';
+      drawer.append(summary);
+
+      if (t.handback?.summary) {
+        const hb = el('div', 'Handback: ' + t.handback.summary, 'ep-sub');
+        hb.style.marginTop = '4px';
+        drawer.append(hb);
+      }
+      if (threadClaims.length === 0) {
+        drawer.append(el('div', 'No open resource custody obligations on this Thread.', 'ep-sub'));
+      } else {
+        for (const c of threadClaims) {
+          const row = el('div', '', 'ep-sub');
+          row.style.display = 'flex';
+          row.style.alignItems = 'center';
+          row.style.justifyContent = 'space-between';
+          row.style.gap = '6px';
+          row.style.marginTop = '4px';
+          const lbl = el('span', (c.repo || c.resourceId) + ' (' + c.resourceKind + ' · ' + c.dirtyState + ')');
+          const relBtn = el('button', 'Release', 'small');
+          relBtn.type = 'button';
+          relBtn.addEventListener('click', async ev => {
+            ev.stopPropagation();
+            try {
+              await rpc('claims.release', { claimId: c.claimId, reason: 'operator-thread-drawer-release' });
+              await refresh();
+            } catch (err) {
+              window.alert('Cannot release claim: ' + err.message);
+            }
+          });
+          row.append(lbl, relBtn);
+          drawer.append(row);
+        }
+      }
+      node.append(drawer);
+      node.addEventListener('mouseenter', () => applyHoverIsolation('thread:' + t.threadId));
       node.addEventListener('mouseleave', () => applyHoverIsolation(null));
       return node;
     }
@@ -1679,7 +1759,19 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
         // DESIGN B: Split Machine Tree (Left: Host Compute) + Center Tendril Rail + (Right: Target Venues & Cloud)
         const grid = el('div', '', 'topo-split');
         const leftCol = el('div', '', 'topo-col');
-        leftCol.append(el('div', 'Host Machines → Containers → Agent Sessions', 'topo-col-title'));
+        leftCol.append(el('div', 'Threads (Custody Owners) & Host Compute → Sessions', 'topo-col-title'));
+
+        if (model.threads.length > 0) {
+          const thrBox = el('div', '', 'machine-box');
+          const thrHdr = el('div', '', 'machine-hdr');
+          thrHdr.append(el('span', '🧵 Durable Threads (Custody Owners)'), el('span', model.threads.length + ' thread(s)', 'pill'));
+          thrBox.append(thrHdr);
+          for (const t of model.threads) {
+            const tClaims = model.claims.filter(c => c.threadId === t.threadId);
+            thrBox.append(makeThreadNode(t, tClaims));
+          }
+          leftCol.append(thrBox);
+        }
 
         const hostMachines = new Map();
         for (const h of (activeSnap.hosts || [])) {

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { assertValidName } from './protocol.mjs';
+import { CLAIM_OWNER_KINDS, normalizeThreadHandback, THREAD_STATUSES } from './thread-custody.mjs';
 
 export const HOST_STATUSES = new Set(['online', 'starting', 'draining', 'offline']);
 export const HARNESS_MODES = new Set(['ro-slot', 'resident-sidecar', 'checkout-free']);
@@ -1002,11 +1003,147 @@ export function createAhpControlOps({
     return applyPagination(out, filter);
   }
 
-  // --- Central Resource Ownership & Claims ---
+  // --- Durable Threads (Custody Owners) ---
+
+  function upsertThread({
+    threadId = null,
+    title = null,
+    status = undefined,
+    activeSessionId = undefined,
+    incrementExecutionRevision = false,
+    owner = null,
+    handback = undefined,
+    metadata = undefined,
+    expectedRevision = undefined,
+  } = {}) {
+    assertWritable();
+    const id = threadId ? (assertValidId(threadId, 'threadId'), threadId) : `thr-${randomUUID().slice(0, 12)}`;
+    const threads = ensureCollection('threads');
+    const existing = threads[id] || null;
+    if (existing) checkExpectedRevision(existing, expectedRevision, `threads/${id}`);
+    else if (expectedRevision !== undefined && expectedRevision !== 0) {
+      checkExpectedRevision(null, expectedRevision, `threads/${id}`);
+    }
+    if (status !== undefined) assertValidEnum(status, THREAD_STATUSES, 'thread status');
+    if (activeSessionId !== undefined && activeSessionId !== null) {
+      assertValidId(activeSessionId, 'activeSessionId');
+    }
+
+    const nowIso = currentIso();
+    const nextExecRev = (existing?.executionRevision ?? 1) + (incrementExecutionRevision ? 1 : 0);
+    const normalizedHandback = handback !== undefined
+      ? normalizeThreadHandback(handback, { updatedBySessionId: activeSessionId ?? existing?.activeSessionId ?? null, nowIso })
+      : undefined;
+
+    const base = existing || {
+      threadId: id,
+      title: title ? String(title).trim().slice(0, 256) : id,
+      status: status || 'active',
+      executionRevision: 1,
+      activeSessionId: activeSessionId ?? null,
+      owner: owner ? String(owner) : null,
+      handback: null,
+      metadata: {},
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      revision: 0,
+    };
+
+    const patch = {
+      threadId: id,
+      ...(title !== null ? { title: String(title).trim().slice(0, 256) } : {}),
+      ...(status !== undefined ? { status } : {}),
+      executionRevision: nextExecRev,
+      ...(activeSessionId !== undefined ? { activeSessionId: activeSessionId ?? null } : {}),
+      ...(owner !== null ? { owner: String(owner) } : {}),
+      ...(normalizedHandback !== undefined ? { handback: normalizedHandback } : {}),
+      ...(metadata !== undefined ? { metadata: assertBoundedJson(metadata, 'metadata') } : {}),
+      updatedAt: nowIso,
+      revision: (existing?.revision ?? 0) + 1,
+    };
+
+    threads[id] = deepMergePreservingUnknown(base, patch);
+    commitMutation(() => {
+      if (existing) threads[id] = existing;
+      else delete threads[id];
+    });
+    return structuredClone(threads[id]);
+  }
+
+  function getThread(threadId) {
+    assertOpen();
+    assertValidId(threadId, 'threadId');
+    const threads = ensureCollection('threads');
+    return threads[threadId] ? structuredClone(threads[threadId]) : null;
+  }
+
+  function listThreads(filter = {}) {
+    assertOpen();
+    const threads = ensureCollection('threads');
+    const out = [];
+    for (const t of Object.values(threads)) {
+      if (!t) continue;
+      if (filter.status && t.status !== filter.status) continue;
+      if (filter.owner && t.owner !== filter.owner) continue;
+      if (filter.activeSessionId && t.activeSessionId !== filter.activeSessionId) continue;
+      out.push(structuredClone(t));
+    }
+    out.sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
+    return applyPagination(out, filter);
+  }
+
+  // Archiving a Thread or superseding executionRevision NEVER erases open Thread-level custody!
+  function archiveThread(threadId, { reason = null } = {}) {
+    assertWritable();
+    assertValidId(threadId, 'threadId');
+    const threads = ensureCollection('threads');
+    const existing = threads[threadId];
+    if (!existing) throw new StateStoreError('not-found', `Thread not found: ${threadId}`);
+    const nowIso = currentIso();
+    const openClaims = listClaims({ threadId }).filter(c => c.status === 'active' || c.status === 'requires-settlement');
+    threads[threadId] = deepMergePreservingUnknown(existing, {
+      status: 'archived',
+      activeSessionId: null,
+      archivedAt: nowIso,
+      ...(reason ? { archiveReason: String(reason).slice(0, 256) } : {}),
+      updatedAt: nowIso,
+      revision: existing.revision + 1,
+    });
+    commitMutation(() => { threads[threadId] = existing; });
+    return {
+      thread: structuredClone(threads[threadId]),
+      preservedClaims: openClaims,
+      openClaimsCount: openClaims.length,
+    };
+  }
+
+  function recordThreadHandback(threadId, handback, { sessionId = null } = {}) {
+    assertWritable();
+    assertValidId(threadId, 'threadId');
+    const threads = ensureCollection('threads');
+    const existing = threads[threadId];
+    if (!existing) throw new StateStoreError('not-found', `Thread not found: ${threadId}`);
+    const nowIso = currentIso();
+    const normalized = normalizeThreadHandback(handback, {
+      updatedBySessionId: sessionId || existing.activeSessionId || null,
+      nowIso,
+    });
+    threads[threadId] = deepMergePreservingUnknown(existing, {
+      handback: normalized,
+      updatedAt: nowIso,
+      revision: existing.revision + 1,
+    });
+    commitMutation(() => { threads[threadId] = existing; });
+    return structuredClone(threads[threadId]);
+  }
+
+  // --- Central Resource Ownership & Claims (Thread Custody + Standalone Session Fallback) ---
 
   function upsertClaim({
     claimId = null,
-    sessionId,
+    threadId = null,
+    sessionId = null,
+    ownerKind = undefined,
     resourceKind = 'worktree',
     resourceId,
     machineId = null,
@@ -1020,7 +1157,11 @@ export function createAhpControlOps({
     metadata = undefined,
   }) {
     assertWritable();
-    assertValidId(sessionId, 'sessionId');
+    if (!threadId && !sessionId) {
+      throw new StateStoreError('invalid-input', 'upsertClaim requires threadId or sessionId');
+    }
+    if (threadId) assertValidId(threadId, 'threadId');
+    if (sessionId) assertValidId(sessionId, 'sessionId');
     assertValidEnum(resourceKind, CLAIM_RESOURCE_KINDS, 'claim resourceKind');
     assertValidId(resourceId, 'resourceId');
     assertValidEnum(dirtyState, CLAIM_DIRTY_STATES, 'claim dirtyState');
@@ -1033,9 +1174,22 @@ export function createAhpControlOps({
       existing = claims[claimId] || null;
     } else {
       existing = Object.values(claims).find(
-        c => c.sessionId === sessionId && c.resourceKind === resourceKind && c.resourceId === resourceId
-          && (c.status === 'active' || c.status === 'requires-settlement'),
+        c => (
+          (threadId ? c.threadId === threadId : c.sessionId === sessionId)
+          && c.resourceKind === resourceKind
+          && c.resourceId === resourceId
+          && (c.status === 'active' || c.status === 'requires-settlement')
+        ),
       ) || null;
+    }
+
+    const effectiveThreadId = threadId || existing?.threadId || null;
+    const effectiveSessionId = sessionId || existing?.sessionId || null;
+    const effectiveOwnerKind = ownerKind !== undefined
+      ? (assertValidEnum(ownerKind, CLAIM_OWNER_KINDS, 'claim ownerKind'), ownerKind)
+      : (effectiveThreadId ? 'thread' : (existing?.ownerKind || 'session'));
+    if (effectiveOwnerKind === 'thread' && !effectiveThreadId) {
+      throw new StateStoreError('invalid-input', 'ownerKind="thread" requires a non-empty threadId');
     }
 
     const id = existing?.claimId || claimId || `claim-${randomUUID().slice(0, 12)}`;
@@ -1046,7 +1200,9 @@ export function createAhpControlOps({
 
     const base = existing || {
       claimId: id,
-      sessionId,
+      ownerKind: effectiveOwnerKind,
+      threadId: effectiveThreadId,
+      sessionId: effectiveSessionId,
       resourceKind,
       resourceId,
       machineId: machineId || null,
@@ -1064,7 +1220,9 @@ export function createAhpControlOps({
     };
 
     const patch = {
-      sessionId,
+      ownerKind: effectiveOwnerKind,
+      threadId: effectiveThreadId,
+      sessionId: effectiveSessionId,
       resourceKind,
       resourceId,
       ...(machineId !== null ? { machineId } : {}),
@@ -1100,6 +1258,8 @@ export function createAhpControlOps({
     const claims = ensureCollection('claims');
     const out = [];
     for (const c of Object.values(claims)) {
+      if (filter.threadId && c.threadId !== filter.threadId) continue;
+      if (filter.ownerKind && (c.ownerKind || (c.threadId ? 'thread' : 'session')) !== filter.ownerKind) continue;
       if (filter.sessionId && c.sessionId !== filter.sessionId) continue;
       if (filter.machineId && c.machineId !== filter.machineId) continue;
       if (filter.resourceKind && c.resourceKind !== filter.resourceKind) continue;
@@ -1140,26 +1300,41 @@ export function createAhpControlOps({
     return structuredClone(claims[claimId]);
   }
 
-  function transferClaim(claimId, { toSessionId, reason = null } = {}) {
+  function transferClaim(claimId, { toThreadId = null, toSessionId = null, reason = null } = {}) {
     assertWritable();
     assertValidId(claimId, 'claimId');
-    assertValidId(toSessionId, 'toSessionId');
+    if (!toThreadId && !toSessionId) {
+      throw new StateStoreError('invalid-input', 'transferClaim requires toThreadId or toSessionId');
+    }
+    if (toThreadId) assertValidId(toThreadId, 'toThreadId');
+    if (toSessionId) assertValidId(toSessionId, 'toSessionId');
+
     const claims = ensureCollection('claims');
     const sessions = ensureCollection('sessions');
+    const threads = ensureCollection('threads');
     const existing = claims[claimId];
     if (!existing) throw new StateStoreError('not-found', `Claim not found: ${claimId}`);
     if (existing.status === 'released' || existing.status === 'transferred') {
       throw new StateStoreError('conflict', `Claim "${claimId}" is already "${existing.status}" and cannot be transferred`);
     }
-    const targetSession = sessions[toSessionId];
-    if (!targetSession || targetSession.status === 'closed') {
+
+    const targetThread = toThreadId ? threads[toThreadId] : null;
+    if (toThreadId && !targetThread) {
+      throw new StateStoreError('not-found', `Target thread "${toThreadId}" not found`);
+    }
+    const targetSession = toSessionId ? sessions[toSessionId] : null;
+    if (toSessionId && (!targetSession || targetSession.status === 'closed')) {
       throw new StateStoreError('not-found', `Target session "${toSessionId}" not found or closed`);
     }
+
     const nowIso = currentIso();
     const nextClaimId = `claim-${randomUUID().slice(0, 12)}`;
+    const nextOwnerKind = toThreadId ? 'thread' : 'session';
     const nextRecord = {
       claimId: nextClaimId,
-      sessionId: toSessionId,
+      ownerKind: nextOwnerKind,
+      threadId: toThreadId || null,
+      sessionId: toSessionId || targetThread?.activeSessionId || null,
       resourceKind: existing.resourceKind,
       resourceId: existing.resourceId,
       machineId: existing.machineId || null,
@@ -1169,11 +1344,12 @@ export function createAhpControlOps({
       venueId: existing.venueId || null,
       dirtyState: existing.dirtyState || 'unknown',
       status: existing.status,
-      owner: targetSession.owner || existing.owner || null,
+      owner: targetThread?.owner || targetSession?.owner || existing.owner || null,
       metadata: {
         ...(existing.metadata || {}),
         transferredFromClaimId: claimId,
-        transferredFromSessionId: existing.sessionId,
+        ...(existing.threadId ? { transferredFromThreadId: existing.threadId } : {}),
+        ...(existing.sessionId ? { transferredFromSessionId: existing.sessionId } : {}),
       },
       createdAt: nowIso,
       updatedAt: nowIso,
@@ -1181,7 +1357,8 @@ export function createAhpControlOps({
     };
     claims[claimId] = deepMergePreservingUnknown(existing, {
       status: 'transferred',
-      transferredToSessionId: toSessionId,
+      ...(toThreadId ? { transferredToThreadId: toThreadId } : {}),
+      ...(toSessionId ? { transferredToSessionId: toSessionId } : {}),
       transferredToClaimId: nextClaimId,
       settlementReason: reason ? String(reason).slice(0, 512) : 'transferred',
       settledAt: nowIso,
@@ -1284,6 +1461,11 @@ export function createAhpControlOps({
     findAttachmentForDetach,
     detachVenue,
     listAttachments,
+    upsertThread,
+    getThread,
+    listThreads,
+    archiveThread,
+    recordThreadHandback,
     upsertClaim,
     getClaim,
     listClaims,
