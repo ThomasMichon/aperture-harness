@@ -519,13 +519,15 @@ export function renderObservatoryHtml({ title = 'Aperture Fleet Observatory', na
       node.classList.add('show');
     }
 
-    // --- Stateless non-secret UI state & F5 draft cache (NEVER stores auth tokens!) ---
+    // --- Stateless non-secret UI state & F5 draft cache (NEVER stores auth tokens; disabled in SSO mode so shared browser profiles do not leak drafts across operators) ---
     const UI_PREFIX = 'aperture.ui.';
     function uiGet(key, fallback = '') {
+      if (uiAuthMode === 'sso' && (key === 'createDraft' || key.startsWith('draft.'))) return fallback;
       try { const v = window.localStorage.getItem(UI_PREFIX + key); return v === null ? fallback : v; }
       catch { return fallback; }
     }
     function uiSet(key, val) {
+      if (uiAuthMode === 'sso' && (key === 'createDraft' || key.startsWith('draft.'))) return;
       try {
         if (val === null || val === undefined || val === '') window.localStorage.removeItem(UI_PREFIX + key);
         else window.localStorage.setItem(UI_PREFIX + key, String(val));

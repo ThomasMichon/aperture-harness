@@ -967,11 +967,25 @@ export function createGatewayHub({
         return;
       }
       if (browserAuthHandler?.hasOidc && reqPath === '/auth/login' && req.method === 'GET') {
-        await browserAuthHandler.handleOidcLogin(req, res);
+        try {
+          await browserAuthHandler.handleOidcLogin(req, res);
+        } catch {
+          if (!res.headersSent) {
+            res.writeHead(502, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+            res.end(JSON.stringify({ ok: false, code: 'oidc-provider-error', message: 'OIDC login failed' }));
+          }
+        }
         return;
       }
       if (browserAuthHandler?.hasOidc && reqPath === '/auth/callback' && req.method === 'GET') {
-        await browserAuthHandler.handleOidcCallback(req, res);
+        try {
+          await browserAuthHandler.handleOidcCallback(req, res);
+        } catch {
+          if (!res.headersSent) {
+            res.writeHead(502, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+            res.end(JSON.stringify({ ok: false, code: 'oidc-provider-error', message: 'OIDC callback failed' }));
+          }
+        }
         return;
       }
       if (browserAuthHandler?.hasOidc && reqPath === '/auth/logout' && req.method === 'POST') {
@@ -980,7 +994,8 @@ export function createGatewayHub({
       }
       if (controlPlane && req.method === 'GET' && (reqPath === '/ui' || reqPath === '/ui/')) {
         if (browserAuthHandler) {
-          const authRes = await authenticateHttpActor(req, { requireCsrf: false, requireSameOrigin: false });
+          // Always require browser SSO credentials on `/ui` when browserAuth is enabled (never admit Bearer alone to SSO UI).
+          const authRes = await browserAuthHandler.authenticateRequest(req, { requireCsrf: false, requireSameOrigin: false });
           if (!authRes.ok) {
             if (authRes.status === 401 && browserAuthHandler.hasOidc) {
               // Append `#` to clear any browser URL fragment before redirecting through `/auth/login` to the IdP.

@@ -217,22 +217,36 @@ function loadSecretString({ inlineValue = null, filePath = null, label = 'secret
   return null;
 }
 
+function parseOptionalStrictBool(val, label, fallback = false) {
+  if (val === undefined) return fallback;
+  if (typeof val !== 'boolean') {
+    throw new Error(`${label} must be a boolean`);
+  }
+  return val;
+}
+
+function hasValidJwtTimestamps(claims) {
+  if (!claims || typeof claims !== 'object') return false;
+  if (typeof claims.exp !== 'number' || !Number.isFinite(claims.exp)) return false;
+  if (claims.nbf !== undefined && (typeof claims.nbf !== 'number' || !Number.isFinite(claims.nbf))) return false;
+  return true;
+}
+
 function createReloadableSecret({ inlineValue = null, filePath = null, label = 'secret', fallbackBytes = null }) {
   if (filePath !== undefined && filePath !== null) {
     if (typeof filePath !== 'string' || !filePath.trim()) {
       throw new Error(`${label} file path must be a non-empty string`);
     }
     const abs = resolve(filePath.trim());
-    // Fail fast at startup if missing/empty; subsequent rotations reload asynchronously on demand
-    // without blocking the event loop or closing unrelated Gateway connections.
-    const initial = loadSecretString({ filePath: abs, label });
+    // Defer first read to OIDC handlers so a temporarily missing secret file fails OIDC closed
+    // without putting unrelated Gateway Hub tunnel/Bearer routes into standby.
     let lastSig = '';
-    let lastRaw = initial;
-    let lastKeyBuf = createHash('sha256').update(initial, 'utf8').digest();
+    let lastRaw = null;
+    let lastKeyBuf = null;
     async function refreshIfChanged() {
       const st = await stat(abs);
-      const sig = `${st.mtimeMs}:${st.size}`;
-      if (sig === lastSig) return;
+      const sig = `${st.dev}:${st.ino}:${st.ctimeMs}:${st.mtimeMs}:${st.size}`;
+      if (sig === lastSig && lastRaw !== null) return;
       const cur = (await readFile(abs, 'utf8')).replace(/^\uFEFF/u, '').trim();
       if (!cur) throw new Error(`${label} file is empty`);
       lastSig = sig;
@@ -363,7 +377,7 @@ export function createBrowserAuthHandler(config = null) {
   if (typeof config !== 'object' || Array.isArray(config)) {
     throw new Error('browserAuth config must be an object');
   }
-  const allowInsecureHttp = Boolean(config.allowInsecureHttp);
+  const allowInsecureHttp = parseOptionalStrictBool(config.allowInsecureHttp, 'browserAuth.allowInsecureHttp', false);
   if (config.trustProxy !== undefined) {
     throw new Error('browserAuth.trustProxy is not supported; configure browserAuth.trustedProxyIps with explicit proxy IP/CIDR entries');
   }
@@ -385,10 +399,15 @@ export function createBrowserAuthHandler(config = null) {
     if (!e || typeof e !== 'object' || Array.isArray(e)) {
       throw new Error('browserAuth.edgeJwt must be an object');
     }
-    const edgeAllowInsecure = Boolean(e.allowInsecureHttp ?? allowInsecureHttp);
+    const edgeAllowInsecure = parseOptionalStrictBool(e.allowInsecureHttp, 'browserAuth.edgeJwt.allowInsecureHttp', allowInsecureHttp);
+    const exactEdgeIssuer = assertHttpsUrl(e.issuer, 'browserAuth.edgeJwt.issuer', { allowInsecureHttp: edgeAllowInsecure });
+    const validatedEdgeJwksUri = e.jwksUri
+      ? assertHttpsUrl(e.jwksUri, 'browserAuth.edgeJwt.jwksUri', { allowInsecureHttp: edgeAllowInsecure })
+      : null;
     const subjectClaim = typeof e.subjectClaim === 'string' && e.subjectClaim.trim() ? e.subjectClaim.trim() : 'email';
     const allowRule = normalizeAllowedPrincipals(e.allowedPrincipals, {
       caseInsensitive: subjectClaim === 'email',
+      exactRaw: subjectClaim !== 'email',
       label: 'browserAuth.edgeJwt.allowedPrincipals',
     });
     const requiredGroup = parseOptionalRequiredGroup(e.requiredGroup, 'browserAuth.edgeJwt.requiredGroup');
@@ -397,9 +416,9 @@ export function createBrowserAuthHandler(config = null) {
     }
     const clockSkewSec = parseClockSkewSec(e.clockSkewSec, 'browserAuth.edgeJwt.clockSkewSec');
     const verifier = createAutheliaVerifier({
-      issuer: e.issuer,
+      issuer: exactEdgeIssuer,
       audience: e.audience,
-      jwksUri: e.jwksUri || null,
+      jwksUri: validatedEdgeJwksUri,
       publicKeyPem: e.publicKeyPem || null,
       requiredGroup,
       groupsClaim: e.groupsClaim || 'groups',
@@ -415,7 +434,7 @@ export function createBrowserAuthHandler(config = null) {
     const assignedRoles = Array.isArray(e.roles) && e.roles.length > 0
       ? [...new Set(e.roles.map(r => String(r).trim()).filter(Boolean))]
       : ['user'];
-    edgeJwtCfg = { verifier, subjectClaim, allowRule, headerName, cookieName, assignedRoles };
+    edgeJwtCfg = { issuer: exactEdgeIssuer, verifier, subjectClaim, allowRule, headerName, cookieName, assignedRoles };
   }
 
   // --- OIDC Authorization Code + PKCE (e.g. Authelia OIDC) ---
@@ -425,7 +444,7 @@ export function createBrowserAuthHandler(config = null) {
     if (!o || typeof o !== 'object' || Array.isArray(o)) {
       throw new Error('browserAuth.oidc must be an object');
     }
-    const oidcAllowInsecure = Boolean(o.allowInsecureHttp ?? allowInsecureHttp);
+    const oidcAllowInsecure = parseOptionalStrictBool(o.allowInsecureHttp, 'browserAuth.oidc.allowInsecureHttp', allowInsecureHttp);
     const exactIssuer = assertHttpsUrl(o.issuer, 'browserAuth.oidc.issuer', { allowInsecureHttp: oidcAllowInsecure });
     const discoveryBase = exactIssuer.replace(/\/+$/u, '');
     const clientId = typeof o.clientId === 'string' && o.clientId.trim() ? o.clientId.trim() : '';
@@ -477,9 +496,13 @@ export function createBrowserAuthHandler(config = null) {
     const assignedRoles = Array.isArray(o.roles) && o.roles.length > 0
       ? [...new Set(o.roles.map(r => String(r).trim()).filter(Boolean))]
       : ['user'];
+    const verificationSource = o.publicKeyPem
+      ? `pem:${createHash('sha256').update(String(o.publicKeyPem), 'utf8').digest('hex').slice(0, 32)}`
+      : (explicitJwksUri ? `jwks:${explicitJwksUri}` : 'discovery');
     const policyHash = createHash('sha256').update(JSON.stringify({
       issuer: exactIssuer,
       clientId,
+      verificationSource,
       trustedAudiences: [...trustedAudiences].sort(),
       requiredGroup,
       groupsClaim,
@@ -583,6 +606,11 @@ export function createBrowserAuthHandler(config = null) {
     };
   }
 
+  const gatewayCookieTag = createHash('sha256')
+    .update(publicOriginUrl?.origin || oidcCfg?.redirectUri || oidcCfg?.clientId || edgeJwtCfg?.issuer || 'default')
+    .digest('hex')
+    .slice(0, 8);
+
   function resolveTransportSecurity(req) {
     const https = isRequestHttps(req, isTrustedProxy);
     if (https) return { ok: true, secure: true };
@@ -591,11 +619,14 @@ export function createBrowserAuthHandler(config = null) {
   }
 
   function sessionCookieName(secure) {
-    return secure ? `__Host-${SESSION_COOKIE_BASE}` : SESSION_COOKIE_BASE;
+    const base = `${SESSION_COOKIE_BASE}_${gatewayCookieTag}`;
+    return secure ? `__Host-${base}` : base;
   }
 
-  function txCookieName(secure) {
-    return secure ? `__Host-${TX_COOKIE_BASE}` : TX_COOKIE_BASE;
+  function txCookieName(secure, stateToken) {
+    const suffix = createHash('sha256').update(String(stateToken || ''), 'utf8').digest('hex').slice(0, 12);
+    const base = `${TX_COOKIE_BASE}_${gatewayCookieTag}_${suffix}`;
+    return secure ? `__Host-${base}` : base;
   }
 
   async function authenticateRequest(req, { requireCsrf = false, requireSameOrigin = false } = {}) {
@@ -656,12 +687,16 @@ export function createBrowserAuthHandler(config = null) {
           instanceId: 'edge-jwt',
         });
         const claims = verdict?.ok ? decodeJwtClaims(jwtTok) : null;
-        const exactPrincipal = claims && typeof claims[edgeJwtCfg.subjectClaim] === 'string'
-          ? claims[edgeJwtCfg.subjectClaim].trim()
+        const rawClaimVal = claims && typeof claims[edgeJwtCfg.subjectClaim] === 'string'
+          ? claims[edgeJwtCfg.subjectClaim]
           : '';
-        if (verdict?.ok && exactPrincipal && isPrincipalAllowed(exactPrincipal, edgeJwtCfg.allowRule)) {
+        const edgeMatchVal = edgeJwtCfg.subjectClaim === 'email' ? rawClaimVal.trim() : rawClaimVal;
+        if (verdict?.ok && hasValidJwtTimestamps(claims) && edgeMatchVal && edgeMatchVal.trim() && isPrincipalAllowed(edgeMatchVal, edgeJwtCfg.allowRule)) {
+          const principal = edgeJwtCfg.subjectClaim === 'email'
+            ? edgeMatchVal
+            : `${edgeJwtCfg.issuer}#${edgeMatchVal}`;
           actor = {
-            principal: exactPrincipal,
+            principal,
             roles: [...edgeJwtCfg.assignedRoles],
             allowedMachines: null,
             machineId: null,
@@ -714,11 +749,12 @@ export function createBrowserAuthHandler(config = null) {
     const codeVerifier = randomBytes(32).toString('base64url');
     const codeChallenge = createHash('sha256').update(codeVerifier, 'ascii').digest('base64url');
     const secure = transport.secure;
-    // Bind transaction cookie to current issuer + clientId so provider changes mid-login never forward codes across IdPs.
+    // Bind transaction cookie to current issuer, clientId, and redirectUri; isolate per-tab cookie name by state hash.
     const txToken = signCookiePayload(
       {
         iss: oidcCfg.issuer,
         cid: oidcCfg.clientId,
+        red: oidcCfg.redirectUri,
         state,
         nonce,
         codeVerifier,
@@ -740,7 +776,7 @@ export function createBrowserAuthHandler(config = null) {
     res.writeHead(302, {
       Location: `${authUrl.href}#`,
       'Cache-Control': 'no-store',
-      'Set-Cookie': formatSetCookie(txCookieName(secure), txToken, { maxAge: TX_TTL_SEC, secure, sameSite: 'Lax' }),
+      'Set-Cookie': formatSetCookie(txCookieName(secure, state), txToken, { maxAge: TX_TTL_SEC, secure, sameSite: 'Lax' }),
     });
     res.end();
   }
@@ -758,11 +794,12 @@ export function createBrowserAuthHandler(config = null) {
       return;
     }
     const secure = transport.secure;
-    const clearTx = formatSetCookie(txCookieName(secure), '', { maxAge: 0, secure, sameSite: 'Lax' });
     const reqUrl = new URL(req.url || '/auth/callback', 'http://localhost');
     const state = reqUrl.searchParams.get('state') || '';
+    const thisTxCookieName = txCookieName(secure, state);
+    const clearTx = formatSetCookie(thisTxCookieName, '', { maxAge: 0, secure, sameSite: 'Lax' });
     const cookies = parseCookies(req?.headers?.cookie || '');
-    const txRaw = cookies[txCookieName(secure)];
+    const txRaw = state ? cookies[thisTxCookieName] : undefined;
     let sessionKeyBuf;
     try {
       sessionKeyBuf = await oidcCfg.sessionSecretHolder.getKeyBuffer();
@@ -777,7 +814,8 @@ export function createBrowserAuthHandler(config = null) {
       && state
       && safeEqualText(state, tx.state)
       && safeEqualText(tx.iss, oidcCfg.issuer)
-      && safeEqualText(tx.cid, oidcCfg.clientId),
+      && safeEqualText(tx.cid, oidcCfg.clientId)
+      && safeEqualText(tx.red, oidcCfg.redirectUri),
     );
     const oauthErr = reqUrl.searchParams.get('error');
     if (oauthErr) {
@@ -856,15 +894,22 @@ export function createBrowserAuthHandler(config = null) {
       res.end(JSON.stringify({ ok: false, code: 'oidc-id-token-missing', message: 'OIDC provider did not return an id_token' }));
       return;
     }
-    // Verify cryptographic signature, exact issuer, audience (clientId), exp, nbf, and requiredGroup via validated JWKS.
-    const verifier = await oidcCfg.getIdTokenVerifier(jwksUri);
-    const verdict = await verifier({
-      auth: { scheme: 'jwt', token: idToken },
-      machineId: 'browser-sso',
-      instanceId: 'oidc',
-    });
+    // Verify cryptographic signature, exact issuer, audience (clientId), finite exp/nbf, and requiredGroup via validated JWKS.
+    let verdict;
+    try {
+      const verifier = await oidcCfg.getIdTokenVerifier(jwksUri);
+      verdict = await verifier({
+        auth: { scheme: 'jwt', token: idToken },
+        machineId: 'browser-sso',
+        instanceId: 'oidc',
+      });
+    } catch {
+      res.writeHead(502, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'Set-Cookie': clearTx });
+      res.end(JSON.stringify({ ok: false, code: 'oidc-provider-error', message: 'OIDC identity provider error' }));
+      return;
+    }
     const idClaims = verdict?.ok ? decodeJwtClaims(idToken) : null;
-    if (!verdict?.ok || !idClaims) {
+    if (!verdict?.ok || !idClaims || !hasValidJwtTimestamps(idClaims)) {
       res.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'Set-Cookie': clearTx });
       res.end(JSON.stringify({ ok: false, code: 'oidc-unauthorized', message: 'Authenticated identity is not authorized for this Gateway' }));
       return;
@@ -944,10 +989,7 @@ export function createBrowserAuthHandler(config = null) {
     res.writeHead(200, {
       'Content-Type': 'application/json',
       'Cache-Control': 'no-store',
-      'Set-Cookie': [
-        formatSetCookie(sessionCookieName(secure), '', { maxAge: 0, secure, sameSite: 'Lax' }),
-        formatSetCookie(txCookieName(secure), '', { maxAge: 0, secure, sameSite: 'Lax' }),
-      ],
+      'Set-Cookie': formatSetCookie(sessionCookieName(secure), '', { maxAge: 0, secure, sameSite: 'Lax' }),
     });
     res.end(JSON.stringify({ ok: true }));
   }

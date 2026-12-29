@@ -1331,7 +1331,7 @@ describe('gateway protocol, dual-tier SSH, and regressions', () => {
         `Basic ${Buffer.from('gw%3Aclient%2B1:sec%3Aret%2Bval', 'utf8').toString('base64')}`,
       );
       const setCookies = cbRes.headers.getSetCookie?.() || [];
-      const sessionCookie = setCookies.find(c => c.startsWith('aperture_ui_session='))?.split(';')[0];
+      const sessionCookie = setCookies.find(c => c.startsWith('aperture_ui_session_'))?.split(';')[0];
       assert.ok(sessionCookie);
 
       const authedUi = await fetch(`${oidcBase}/ui/`, { headers: { Cookie: sessionCookie }, redirect: 'manual' });
